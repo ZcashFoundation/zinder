@@ -12,6 +12,7 @@ mod accumulator_hashing;
 mod build;
 mod build_lock;
 mod error;
+mod lease_renewal;
 mod projection_load;
 mod secondary;
 mod store;

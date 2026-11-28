@@ -41,6 +41,7 @@ use crate::{
     RocksDbWalletError, WalletProjectionReplaySource, WalletSecondaryRowDerivationPhaseDurations,
     WalletSstWriteDurations,
     accumulator_hashing::ConstructionAccumulators,
+    lease_renewal::{BuildProgress, PROGRESS_RECORD_INTERVAL, record_progress},
     store::{
         BLOCK_HASH_BY_HEIGHT_COLUMN_FAMILY, REORG_UNDO_COLUMN_FAMILY,
         TRANSPARENT_ADDRESS_BALANCE_COLUMN_FAMILY, TRANSPARENT_ADDRESS_TRANSACTION_COLUMN_FAMILY,
@@ -358,6 +359,9 @@ pub(crate) struct WalletProjectionLoadConfig<'options> {
     pub(crate) max_accounted_reorg_undo_bytes: u64,
     pub(crate) accumulator_hashing_workers: NonZeroU32,
     pub(crate) scan_chunk_blocks: NonZeroU32,
+    /// Receives one record per block scanned and per batch of rows written, so
+    /// the build lease can follow this phase's progress.
+    pub(crate) progress: Option<&'options BuildProgress>,
 }
 
 /// Counts proving the build used one authenticated scan and no prevout reads.
@@ -970,22 +974,28 @@ struct ChunkWindowState {
     stopped: bool,
 }
 
-struct ChunkWindow {
+struct ChunkWindow<'progress> {
     chunks: Vec<BlockHeightRange>,
     max_in_flight: usize,
     stop_flag: AtomicBool,
+    progress: Option<&'progress BuildProgress>,
     #[cfg(test)]
     panic_on_chunk: std::sync::atomic::AtomicUsize,
     state: Mutex<ChunkWindowState>,
     available: Condvar,
 }
 
-impl ChunkWindow {
-    fn new(chunks: Vec<BlockHeightRange>, max_in_flight: usize) -> Self {
+impl<'progress> ChunkWindow<'progress> {
+    fn new(
+        chunks: Vec<BlockHeightRange>,
+        max_in_flight: usize,
+        progress: Option<&'progress BuildProgress>,
+    ) -> Self {
         Self {
             chunks,
             max_in_flight: max_in_flight.max(1),
             stop_flag: AtomicBool::new(false),
+            progress,
             #[cfg(test)]
             panic_on_chunk: std::sync::atomic::AtomicUsize::new(
                 NEXT_WINDOW_PANIC_CHUNK.take().unwrap_or(usize::MAX),
@@ -1061,7 +1071,7 @@ fn arm_next_window_panic_chunk(chunk_index: usize) -> PanicChunkArmGuard {
 }
 
 #[cfg(test)]
-impl ChunkWindow {
+impl ChunkWindow<'_> {
     #[expect(
         clippy::panic,
         reason = "intentional unwind injection for testing worker-panic recovery"
@@ -1079,7 +1089,7 @@ impl ChunkWindow {
 
 /// Stops and wakes the shared [`ChunkWindow`] if a scan worker unwinds so
 /// sibling workers exit instead of filling the claim window and deadlocking.
-struct StopWindowOnUnwind<'a>(&'a ChunkWindow);
+struct StopWindowOnUnwind<'a>(&'a ChunkWindow<'a>);
 
 impl Drop for StopWindowOnUnwind<'_> {
     fn drop(&mut self) {
@@ -1362,12 +1372,10 @@ fn scan_canonical_replay_parallel(
         CanonicalBlockFactsSequenceDigestBuilder::new(CanonicalBlockFactsSequenceDigestVersion::V1);
     let mut block_hash_sink = BlockHashStageSink::new(config)?;
     let mut settled = run_parallel_settled_chunks(
+        config,
         &outpoint_sorter,
-        config.staging_path,
         slice_source,
-        chunks,
-        worker_count,
-        config.first_retained_block,
+        (chunks, worker_count),
         &mut sequence_digest,
         &mut block_hash_sink,
     )?;
@@ -1467,21 +1475,21 @@ fn scan_unsettled_suffix(
     reason = "coordinates scoped parallel scan workers and ordered sequence verification"
 )]
 fn run_parallel_settled_chunks(
+    config: WalletProjectionLoadConfig<'_>,
     outpoint_sorter: &ShardedKeyPrefixSorter<OUTPOINT_EVENT_KEY_BYTES>,
-    staging_path: &Path,
     slice_source: &CanonicalReplaySliceSource<'_>,
-    chunks: Vec<BlockHeightRange>,
-    worker_count: NonZeroU32,
-    first_retained_block: BlockId,
+    (chunks, worker_count): (Vec<BlockHeightRange>, NonZeroU32),
     sequence_digest: &mut CanonicalBlockFactsSequenceDigestBuilder,
     block_hash_sink: &mut BlockHashStageSink<'_>,
 ) -> Result<ParallelSettledScan, RocksDbWalletError> {
+    let staging_path = config.staging_path;
+    let first_retained_block = config.first_retained_block;
     let total_chunks = chunks.len();
     let worker_threads = usize::try_from(worker_count.get()).unwrap_or(1);
     let max_in_flight = worker_threads
         .saturating_mul(4)
         .clamp(worker_threads, MAX_IN_FLIGHT_SCAN_CHUNKS);
-    let window = ChunkWindow::new(chunks, max_in_flight);
+    let window = ChunkWindow::new(chunks, max_in_flight, config.progress);
     let window_ref = &window;
     let (completed_tx, completed_rx) = mpsc::sync_channel::<
         Result<CompletedReplayChunk, RocksDbWalletError>,
@@ -1553,7 +1561,7 @@ fn run_parallel_settled_chunks(
 
 fn scan_worker_chunks(
     slice_source: &CanonicalReplaySliceSource<'_>,
-    window: &ChunkWindow,
+    window: &ChunkWindow<'_>,
     staging_path: &Path,
     mut writer: ShardedKeyPrefixWriter<'_, OUTPOINT_EVENT_KEY_BYTES>,
     completed_tx: &SyncSender<Result<CompletedReplayChunk, RocksDbWalletError>>,
@@ -1582,7 +1590,7 @@ fn scan_worker_chunks(
 
 fn scan_one_settled_chunk(
     slice_source: &CanonicalReplaySliceSource<'_>,
-    window: &ChunkWindow,
+    window: &ChunkWindow<'_>,
     staging_path: &Path,
     chunk: (usize, BlockHeightRange),
     sink: &mut impl OutpointEventSink,
@@ -1633,6 +1641,7 @@ fn scan_one_settled_chunk(
         digests.push(reference_digest);
         counters.blocks = increment(counters.blocks)?;
         stage_settled_block_transactions(&facts, block, sink, &mut counters)?;
+        record_progress(window.progress);
     }
     hashes_writer
         .flush()
@@ -1656,7 +1665,7 @@ fn scan_one_settled_chunk(
 }
 
 fn verify_completed_chunks(
-    window: &ChunkWindow,
+    window: &ChunkWindow<'_>,
     completed_rx: &Receiver<Result<CompletedReplayChunk, RocksDbWalletError>>,
     bounds: (BlockId, usize),
     sequence_digest: &mut CanonicalBlockFactsSequenceDigestBuilder,
@@ -1792,6 +1801,7 @@ fn stage_serial_block(
     )?;
     first_block.get_or_insert(block);
     block_hash_sink.append_block(block)?;
+    record_progress(config.progress);
     let source_sequence_digest_before = sequence_digest.clone().finish();
     sequence_digest.try_append(reference_digest)?;
     let source_sequence_digest_after = sequence_digest.clone().finish();
@@ -3500,10 +3510,7 @@ fn shard_projection_writer<'options>(
             config.sst_target_logical_bytes,
         )?
     };
-    Ok(TimedSstWriter {
-        writer,
-        write_duration: Duration::ZERO,
-    })
+    Ok(TimedSstWriter::new(writer, config.progress))
 }
 
 fn ordered_writer<'options>(
@@ -3511,31 +3518,52 @@ fn ordered_writer<'options>(
     family: WalletProjectionRowFamily,
     artifact_label: &'static str,
 ) -> Result<TimedSstWriter<'options>, RocksDbWalletError> {
-    Ok(TimedSstWriter {
-        writer: OrderedSstWriter::new(
+    Ok(TimedSstWriter::new(
+        OrderedSstWriter::new(
             config.staging_path,
             artifact_label,
             config.options.for_bulk_sst(family),
             config.sst_target_logical_bytes,
         )?,
-        write_duration: Duration::ZERO,
-    })
+        config.progress,
+    ))
 }
 
 /// Ordered SST writer that keeps the wall time spent inside it.
 ///
 /// The time covers each row's encoding, file rotation, and the final file
 /// close, so the build can separate SST writing from the drain that feeds it.
+/// Every row of the derivation phase passes through here, so it also reports
+/// that phase's progress.
 struct TimedSstWriter<'options> {
     writer: OrderedSstWriter<'options>,
     write_duration: Duration,
+    progress: Option<&'options BuildProgress>,
+    rows_since_progress_record: u64,
 }
 
-impl TimedSstWriter<'_> {
+impl<'options> TimedSstWriter<'options> {
+    const fn new(
+        writer: OrderedSstWriter<'options>,
+        progress: Option<&'options BuildProgress>,
+    ) -> Self {
+        Self {
+            writer,
+            write_duration: Duration::ZERO,
+            progress,
+            rows_since_progress_record: 0,
+        }
+    }
+
     fn put(&mut self, key: &[u8], encoded_value: &[u8]) -> Result<(), BulkLoadError> {
         let started = Instant::now();
         let outcome = self.writer.put(key, encoded_value);
         self.write_duration = self.write_duration.saturating_add(started.elapsed());
+        self.rows_since_progress_record += 1;
+        if self.rows_since_progress_record >= PROGRESS_RECORD_INTERVAL {
+            self.rows_since_progress_record = 0;
+            record_progress(self.progress);
+        }
         outcome
     }
 
@@ -3655,6 +3683,7 @@ mod tests {
 
     use rust_rocksdb::Cache;
     use tempfile::TempDir;
+    use zinder_core::UnixTimestampMillis;
     use zinder_core::{
         BlockHeaderArtifact, CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
         CanonicalBlockReplayFormatVersion, CanonicalTransactionFacts, LockTime, PrivacyShape,
@@ -3665,9 +3694,15 @@ mod tests {
     };
     use zinder_rocksdb_bulk_load::BulkLoadError;
     use zinder_store::RocksDbResourceBudget;
-    use zinder_wallet_projection::WalletProjectionSerialOracle;
+    use zinder_wallet_projection::{
+        WalletProjectionBuildLease, WalletProjectionBuildLeaseRequest, WalletProjectionBuildOwner,
+        WalletProjectionRetainedEventAnchor, WalletProjectionSerialOracle,
+    };
 
     use super::*;
+    use crate::{
+        WalletBuildLeaseHeartbeat, WalletBuildLeasePhase, WalletProjectionBuildLeaseExecution,
+    };
 
     const TEST_SORT_MEMORY_BYTES: u64 = 1024 * 1024;
     const TEST_TEMPORARY_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -4287,6 +4322,7 @@ mod tests {
             max_accounted_reorg_undo_bytes: TEST_REORG_UNDO_BYTES,
             accumulator_hashing_workers: NonZeroU32::new(2).unwrap_or(NonZeroU32::MIN),
             scan_chunk_blocks: DEFAULT_CANONICAL_SCAN_CHUNK_BLOCKS,
+            progress: None,
         }
     }
 
@@ -5646,6 +5682,142 @@ mod tests {
         )?;
         assert_ne!(completed.block_hash_files.paths, [] as [PathBuf; 0]);
         assert!(completed.block_hash_finish_duration <= completed.canonical_scan);
+        Ok(())
+    }
+
+    const BUILD_LEASE: Duration = Duration::from_secs(1);
+
+    /// Heartbeat that renews to a full lease past the clock, and records each call.
+    struct RecordingHeartbeat {
+        phases: Vec<WalletBuildLeasePhase>,
+    }
+
+    impl RecordingHeartbeat {
+        fn beat(
+            &mut self,
+            phase: WalletBuildLeasePhase,
+            lease: WalletProjectionBuildLease,
+        ) -> WalletBuildLeaseHeartbeat {
+            self.phases.push(phase);
+            let now = UnixTimestampMillis::now();
+            let renew_until = UnixTimestampMillis::new(
+                now.value()
+                    .saturating_add(u64::try_from(BUILD_LEASE.as_millis()).unwrap_or(u64::MAX)),
+            );
+            if renew_until > lease.expires_at() {
+                WalletBuildLeaseHeartbeat::renew(now, renew_until)
+            } else {
+                WalletBuildLeaseHeartbeat::at(now)
+            }
+        }
+
+        fn in_progress_count(&self) -> usize {
+            self.phases
+                .iter()
+                .filter(|phase| {
+                    matches!(
+                        phase,
+                        WalletBuildLeasePhase::CanonicalReplayInProgress
+                            | WalletBuildLeasePhase::ColdValidationInProgress
+                    )
+                })
+                .count()
+        }
+    }
+
+    /// Builds a wallet from the multi-chunk fixture under a one-second lease with
+    /// `progress`, which controls how long the replay phase runs.
+    fn build_under_short_lease(
+        directory: &TempDir,
+        progress: &BuildProgress,
+        heartbeat: &mut RecordingHeartbeat,
+    ) -> Result<crate::RocksDbWalletBuildOutcome, RocksDbWalletError> {
+        let blocks = multi_chunk_canonical_blocks();
+        let canonical =
+            build_ready_test_canonical_store(&directory.path().join("canonical"), &blocks, 11, 5)
+                .map_err(|error| RocksDbWalletError::BuildLeaseCleanup {
+                build_error: Box::new(RocksDbWalletError::AdmissionChanged {
+                    reason: "test canonical fixture",
+                }),
+                cleanup_error: Box::new(RocksDbWalletError::PathUnavailable {
+                    path: directory.path().to_path_buf(),
+                    source: std::io::Error::other(error.to_string()),
+                }),
+            })?;
+        let now = UnixTimestampMillis::now();
+        let request = WalletProjectionBuildLeaseRequest::new(
+            WalletProjectionBuildOwner::from_bytes([0x42; 16]),
+            crate::build::canonical_source_identity(&canonical.ready_evidence()),
+            WalletProjectionRetainedEventAnchor::new(
+                canonical.ready_evidence().visible_event_sequence,
+            ),
+            UnixTimestampMillis::new(
+                now.value()
+                    .saturating_add(u64::try_from(BUILD_LEASE.as_millis()).unwrap_or(u64::MAX)),
+            ),
+        );
+        let options = crate::RocksDbWalletBuildOptions {
+            supported_reorg_depth: 5,
+            accumulator_hashing_workers: NonZeroU32::MIN,
+            ..crate::RocksDbWalletBuildOptions::for_local_tests()
+        };
+        let mut beat = |phase, lease: WalletProjectionBuildLease| Ok(heartbeat.beat(phase, lease));
+        crate::build::build_wallet_observing_progress(
+            &canonical,
+            directory.path().join("wallet"),
+            options,
+            WalletProjectionBuildLeaseExecution::new(request, now),
+            (&mut beat, progress),
+        )
+    }
+
+    #[test]
+    fn a_replay_phase_longer_than_the_lease_still_publishes_ready() -> Result<(), Box<dyn Error>> {
+        let directory = TempDir::new()?;
+        let progress = BuildProgress::with_record_delay(Duration::from_millis(100), u64::MAX);
+        let mut heartbeat = RecordingHeartbeat { phases: Vec::new() };
+        let started = Instant::now();
+
+        let outcome = build_under_short_lease(&directory, &progress, &mut heartbeat)?;
+
+        assert!(
+            outcome.report.phase_durations.canonical_scan > BUILD_LEASE,
+            "the replay phase must outlast the lease, ran {:?}",
+            outcome.report.phase_durations.canonical_scan
+        );
+        assert!(started.elapsed() > BUILD_LEASE);
+        assert!(
+            heartbeat.in_progress_count() >= 2,
+            "renewals during the phase: {:?}",
+            heartbeat.phases
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_replay_phase_that_stalls_past_the_lease_fails_naming_the_phase()
+    -> Result<(), Box<dyn Error>> {
+        let directory = TempDir::new()?;
+        let progress = BuildProgress::with_record_delay(3 * BUILD_LEASE, 1);
+        let mut heartbeat = RecordingHeartbeat { phases: Vec::new() };
+
+        let failure = build_under_short_lease(&directory, &progress, &mut heartbeat);
+
+        let Err(RocksDbWalletError::WalletProjectionBuildLeaseExpiredDuringPhase {
+            phase,
+            expires_at,
+        }) = failure
+        else {
+            return Err(format!("expected a named lease expiry, got {:?}", failure.err()).into());
+        };
+        assert_eq!(phase, "canonical replay and projection staging");
+        assert!(expires_at < UnixTimestampMillis::now());
+        assert!(
+            heartbeat.in_progress_count() <= 1,
+            "a stalled phase is asked to renew only after its first unit finishes, and the \
+             expired lease refuses it: {:?}",
+            heartbeat.phases
+        );
         Ok(())
     }
 }

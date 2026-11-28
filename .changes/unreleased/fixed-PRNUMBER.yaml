@@ -1,0 +1,7 @@
+kind: fixed
+body: A wallet build whose canonical replay or row validation runs longer than its build lease no longer fails with `wallet projection build lease expired`. Both phases renew the lease while they keep finishing work. A phase that stops finishing work still loses its lease within one lease duration, and the error now names the phase that was running.
+time: 2026-11-28T20:00:00.000000000Z
+custom:
+    Bump: patch
+    PR: "PRNUMBER"
+    Upgrade: compatible

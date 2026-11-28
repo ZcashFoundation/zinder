@@ -45,7 +45,11 @@ use zinder_wallet_projection::{
 
 use crate::{
     RocksDbWalletError, WalletBuildLeaseHeartbeat, WalletColdReopenPhaseDurations,
-    WalletColdValidationPhaseDurations, WalletTransitionFootprint, build_lock::WalletBuildLock,
+    WalletColdValidationPhaseDurations, WalletTransitionFootprint,
+    build_lock::WalletBuildLock,
+    lease_renewal::{
+        AppliedHeartbeat, BuildProgress, LeaseRenewal, record_progress_every_interval,
+    },
     projection_load::PreparedWalletProjectionLoad,
 };
 
@@ -198,8 +202,11 @@ pub(crate) struct ValidatedRocksDbWalletBuild {
 
 /// Explicit bounded resources for one cold digest and row-count readback.
 #[derive(Clone, Copy)]
-pub(crate) struct WalletColdValidationConfig {
+pub(crate) struct WalletColdValidationConfig<'progress> {
     pub(crate) max_accounted_reorg_undo_bytes: u64,
+    /// Receives one record per batch of rows read back, so the build lease can
+    /// follow this phase's progress.
+    pub(crate) progress: Option<&'progress BuildProgress>,
     /// Requested hash-prefix key ranges the primary output and
     /// address-transaction families are each read back in, each on its own
     /// thread.
@@ -796,21 +803,15 @@ impl ColdRocksDbWalletBuild {
     /// values emitted while the SST files were written. It also re-checks every
     /// invariant that a streaming scan can establish without sorting a family a
     /// second time.
+    ///
+    /// Production builds use [`Self::validate_rows_renewing_lease`].
+    #[cfg(test)]
     pub(crate) fn validate_rows(
         self,
         ready_evidence: WalletProjectionReadyEvidence,
-        config: WalletColdValidationConfig,
+        config: WalletColdValidationConfig<'_>,
     ) -> Result<ValidatedRocksDbWalletBuild, RocksDbWalletError> {
-        let WalletProjectionBuildState::Building(plan) = &self.control.build_state else {
-            return Err(RocksDbWalletError::AdmissionChanged {
-                reason: "cold validation requires a BUILDING control record",
-            });
-        };
-        if ready_evidence.source_position != plan.target_source_position {
-            return Err(RocksDbWalletError::AdmissionChanged {
-                reason: "READY source position differs from the BUILDING target",
-            });
-        }
+        self.require_building_target(&ready_evidence)?;
         let validation_evidence = validate_ready_rows_by_readback(
             &self.bounded_open,
             self.control.network,
@@ -824,6 +825,59 @@ impl ColdRocksDbWalletBuild {
             ready_evidence,
             validation_evidence,
         })
+    }
+
+    /// Runs [`Self::validate_rows`] while `renewal` keeps the build lease alive.
+    ///
+    /// The readback runs on a worker thread. Each renewal applies to this
+    /// store's own control record, so the lease the validated build carries is
+    /// the last one the renewals persisted.
+    pub(crate) fn validate_rows_renewing_lease(
+        self,
+        ready_evidence: WalletProjectionReadyEvidence,
+        config: WalletColdValidationConfig<'_>,
+        renewal: LeaseRenewal<'_>,
+    ) -> Result<ValidatedRocksDbWalletBuild, RocksDbWalletError> {
+        self.require_building_target(&ready_evidence)?;
+        let Self {
+            bounded_open,
+            mut control,
+            mut lease,
+        } = self;
+        let network = control.network;
+        let validation_evidence = renewal.supervise(
+            lease,
+            || validate_ready_rows_by_readback(&bounded_open, network, &ready_evidence, config),
+            |requested| {
+                let outcome =
+                    apply_build_lease_heartbeat(&bounded_open, &mut control, &mut lease, requested);
+                AppliedHeartbeat { lease, outcome }
+            },
+        )?;
+        Ok(ValidatedRocksDbWalletBuild {
+            bounded_open,
+            control,
+            lease,
+            ready_evidence,
+            validation_evidence,
+        })
+    }
+
+    fn require_building_target(
+        &self,
+        ready_evidence: &WalletProjectionReadyEvidence,
+    ) -> Result<(), RocksDbWalletError> {
+        let WalletProjectionBuildState::Building(plan) = &self.control.build_state else {
+            return Err(RocksDbWalletError::AdmissionChanged {
+                reason: "cold validation requires a BUILDING control record",
+            });
+        };
+        if ready_evidence.source_position != plan.target_source_position {
+            return Err(RocksDbWalletError::AdmissionChanged {
+                reason: "READY source position differs from the BUILDING target",
+            });
+        }
+        Ok(())
     }
 }
 
@@ -2754,7 +2808,7 @@ fn validate_ready_rows_by_readback(
     bounded_open: &BoundedRocksDbOpen,
     network: Network,
     evidence: &WalletProjectionReadyEvidence,
-    config: WalletColdValidationConfig,
+    config: WalletColdValidationConfig<'_>,
 ) -> Result<WalletColdValidationEvidence, RocksDbWalletError> {
     let counts = evidence.row_counts;
     require_address_index_covers_unspent_outputs(&counts)?;
@@ -2784,6 +2838,7 @@ fn validate_ready_rows_by_readback(
             validation_context: PrimaryValidationContext {
                 retained_heights: block_hash_table.retained_heights,
                 unsettled_hashes: &block_hash_table.unsettled_hashes,
+                progress: config.progress,
             },
         },
     )?;
@@ -2829,6 +2884,7 @@ struct FamilyScanRanges {
 struct PrimaryValidationContext<'a> {
     retained_heights: BlockHeightRange,
     unsettled_hashes: &'a BTreeMap<BlockHeight, BlockHash>,
+    progress: Option<&'a BuildProgress>,
 }
 
 #[derive(Clone, Copy)]
@@ -2862,8 +2918,12 @@ fn read_back_large_families(
         let address_index_worker = spawn_validation_scan(scope, || {
             let started = Instant::now();
             let mut family_digest = WalletProjectionDigestBuilder::new();
-            let balance_total_zat =
-                read_back_address_index_and_balance_rows(bounded_open, &mut family_digest, counts)?;
+            let balance_total_zat = read_back_address_index_and_balance_rows(
+                bounded_open,
+                &mut family_digest,
+                counts,
+                validation_context.progress,
+            )?;
             Ok::<_, RocksDbWalletError>((family_digest, balance_total_zat, started.elapsed()))
         })?;
         let address_transaction_worker = spawn_validation_scan(scope, || {
@@ -2873,6 +2933,7 @@ fn read_back_large_families(
                 counts.transparent_address_transaction_count,
                 validation_context.retained_heights,
                 scan_ranges.address_transaction,
+                validation_context.progress,
             )?;
             Ok::<_, RocksDbWalletError>((family_digest, started.elapsed()))
         })?;
@@ -2995,6 +3056,7 @@ fn validate_ready_rows_by_semantic_rederivation(
     let validation_context = PrimaryValidationContext {
         retained_heights: block_hash_table.retained_heights,
         unsettled_hashes: &block_hash_table.unsettled_hashes,
+        progress: None,
     };
     let (mut digest, utxo_summary) = validate_primary_output_rows(
         bounded_open,
@@ -3044,6 +3106,7 @@ fn read_back_address_index_and_balance_rows(
     bounded_open: &BoundedRocksDbOpen,
     digest: &mut WalletProjectionDigestBuilder,
     counts: &zinder_wallet_projection::WalletProjectionFamilyRowCounts,
+    progress: Option<&BuildProgress>,
 ) -> Result<u64, RocksDbWalletError> {
     let address_family = column_family(
         bounded_open,
@@ -3071,6 +3134,7 @@ fn read_back_address_index_and_balance_rows(
         )?;
         address_count =
             increment_validation_count(address_count, "address unspent row count overflow")?;
+        record_progress_every_interval(progress, address_count);
     }
     if address_count != counts.transparent_unspent_output_by_address_count {
         return Err(RocksDbWalletError::AdmissionChanged {
@@ -3107,6 +3171,7 @@ fn read_back_address_index_and_balance_rows(
         )?;
         balance_count =
             increment_validation_count(balance_count, "address balance row count overflow")?;
+        record_progress_every_interval(progress, balance_count);
     }
     if balance_count != counts.transparent_address_balance_count {
         return Err(RocksDbWalletError::AdmissionChanged {
@@ -3167,11 +3232,13 @@ fn read_back_address_transaction_rows(
     expected_count: u64,
     retained_heights: BlockHeightRange,
     ranges: NonZeroU32,
+    progress: Option<&BuildProgress>,
 ) -> Result<WalletProjectionDigestBuilder, RocksDbWalletError> {
     let ranges = hash_prefix_key_ranges(ranges);
     let stop = AtomicBool::new(false);
     let scan = |keys: &HashPrefixKeyRange| {
-        let scanned = scan_address_transaction_range(bounded_open, keys, retained_heights, &stop);
+        let scanned =
+            scan_address_transaction_range(bounded_open, keys, retained_heights, (&stop, progress));
         if scanned.is_err() {
             stop.store(true, Ordering::Relaxed);
         }
@@ -3225,7 +3292,7 @@ fn scan_address_transaction_range(
     bounded_open: &BoundedRocksDbOpen,
     keys: &HashPrefixKeyRange,
     retained_heights: BlockHeightRange,
-    stop: &AtomicBool,
+    (stop, progress): (&AtomicBool, Option<&BuildProgress>),
 ) -> Result<Option<AddressTransactionTotals>, RocksDbWalletError> {
     let family = column_family(bounded_open, TRANSPARENT_ADDRESS_TRANSACTION_COLUMN_FAMILY)?;
     let mut totals = AddressTransactionTotals::new();
@@ -3254,6 +3321,7 @@ fn scan_address_transaction_range(
         )?;
         totals.row_count =
             increment_validation_count(totals.row_count, "address transaction row count overflow")?;
+        record_progress_every_interval(progress, totals.row_count);
     }
     Ok(Some(totals))
 }
@@ -3442,7 +3510,7 @@ fn scan_range_count(
 /// Returns how many outpoint key ranges cold validation reads the primary
 /// output families in.
 fn primary_output_scan_range_count(
-    config: &WalletColdValidationConfig,
+    config: &WalletColdValidationConfig<'_>,
     counts: &zinder_wallet_projection::WalletProjectionFamilyRowCounts,
 ) -> NonZeroU32 {
     let primary_rows = counts
@@ -3458,7 +3526,7 @@ fn primary_output_scan_range_count(
 /// Returns how many address-prefix key ranges cold validation reads the
 /// address-transaction family in.
 fn address_transaction_scan_range_count(
-    config: &WalletColdValidationConfig,
+    config: &WalletColdValidationConfig<'_>,
     counts: &zinder_wallet_projection::WalletProjectionFamilyRowCounts,
 ) -> NonZeroU32 {
     scan_range_count(
@@ -3648,6 +3716,7 @@ fn scan_primary_output_range(
             )?;
             unspent_count =
                 increment_validation_count(unspent_count, "unspent row count overflow")?;
+            record_progress_every_interval(range.context.progress, unspent_count);
             total_value_zat = total_value_zat.checked_add(output.value_zat).ok_or(
                 RocksDbWalletError::AdmissionChanged {
                     reason: "unspent value total overflow",
@@ -3706,6 +3775,7 @@ fn scan_primary_output_range(
                 &value_bytes,
             )?;
             spent_count = increment_validation_count(spent_count, "spent row count overflow")?;
+            record_progress_every_interval(range.context.progress, spent_count);
             next_spent = next_validation_row(&mut spent_rows, "spent validation scan")?;
         }
     }
@@ -4127,6 +4197,8 @@ fn validation_read_options() -> ReadOptions {
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error;
+
     use rust_rocksdb::statistics::Ticker;
     use tempfile::TempDir;
     use zinder_core::wire::UtxoSetCommitmentElement;
@@ -4142,6 +4214,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::{WalletBuildLeasePhase, build::FailedWalletBuildLeaseCleanup};
 
     const TEST_VALIDATION_SORT_MEMORY_BYTES: u64 = 16 * 1024 * 1024;
     const TEST_VALIDATION_TEMPORARY_FILE_BYTES: u64 = 256 * 1024 * 1024;
@@ -4221,11 +4294,12 @@ mod tests {
         Ok(())
     }
 
-    const fn validation_config() -> WalletColdValidationConfig {
+    const fn validation_config() -> WalletColdValidationConfig<'static> {
         WalletColdValidationConfig {
             max_accounted_reorg_undo_bytes: TEST_VALIDATION_REORG_UNDO_BYTES,
             family_scan_ranges: NonZeroU32::MIN.saturating_add(1),
             min_rows_per_scan_range: NonZeroU64::MIN,
+            progress: None,
         }
     }
 
@@ -4235,7 +4309,7 @@ mod tests {
 
     fn validation_config_with_ranges(
         ranges: u32,
-    ) -> Result<WalletColdValidationConfig, Box<dyn std::error::Error>> {
+    ) -> Result<WalletColdValidationConfig<'static>, Box<dyn std::error::Error>> {
         Ok(WalletColdValidationConfig {
             family_scan_ranges: NonZeroU32::new(ranges).ok_or("zero scan ranges")?,
             ..validation_config()
@@ -5270,6 +5344,58 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn supervised_cold_validation_publishes_the_same_ready_store() -> Result<(), Box<dyn Error>> {
+        let network = Network::ZcashRegtest;
+        let unspent = sample_output(0x22, 12_345)?;
+        let spent = WalletSpentOutput::new(
+            sample_output(0x33, 45_678)?,
+            WalletTransactionPosition::new(
+                TransactionId::from_bytes([0x44; 32]),
+                1,
+                source_position().tip,
+            ),
+            0,
+        );
+        let balance = WalletAddressBalance {
+            address_script_hash: unspent.address_script_hash,
+            balance_zat: unspent.value_zat,
+        };
+        let fixture = semantic_validation_fixture(network, &unspent, &spent, balance)?;
+        let evidence = ready_evidence(network, &unspent, &spent, balance)?;
+        let temporary = TempDir::new()?;
+        let wallet_path = temporary.path().join("wallet");
+        let builder = cold_store_for(&wallet_path, &fixture)?;
+        let (cold, _) = builder.reopen_for_validation()?;
+        let progress = BuildProgress::new();
+        let mut heartbeat = |_, _| Err(RocksDbWalletError::ProjectionBuildCancelled);
+        let mut cleanup = FailedWalletBuildLeaseCleanup::new(
+            &wallet_path,
+            network,
+            RocksDbResourceBudget::for_local_tests(),
+            UnixTimestampMillis::new(0),
+        );
+
+        let validated = cold.validate_rows_renewing_lease(
+            evidence.clone(),
+            WalletColdValidationConfig {
+                progress: Some(&progress),
+                ..validation_config()
+            },
+            LeaseRenewal::new(
+                &progress,
+                Duration::from_secs(60),
+                WalletBuildLeasePhase::ColdValidationInProgress,
+                &mut heartbeat,
+                &mut cleanup,
+            ),
+        )?;
+
+        let published = validated.publish_ready_at(UnixTimestampMillis::new(1))?;
+        assert_eq!(published.ready_evidence(), &evidence);
+        Ok(())
+    }
+
     #[derive(Clone, Copy, Debug)]
     enum StoredRowCorruption {
         DeleteFirst,
@@ -5687,6 +5813,7 @@ mod tests {
                 max_accounted_reorg_undo_bytes: TEST_VALIDATION_REORG_UNDO_BYTES,
                 family_scan_ranges: NonZeroU32::new(requested).unwrap_or(NonZeroU32::MIN),
                 min_rows_per_scan_range: NonZeroU64::new(min_rows).unwrap_or(NonZeroU64::MIN),
+                progress: None,
             };
             let counts = WalletProjectionFamilyRowCounts {
                 transparent_unspent_output_count: primary_rows / 2,
@@ -5700,6 +5827,7 @@ mod tests {
                 max_accounted_reorg_undo_bytes: TEST_VALIDATION_REORG_UNDO_BYTES,
                 family_scan_ranges: NonZeroU32::new(requested).unwrap_or(NonZeroU32::MIN),
                 min_rows_per_scan_range: NonZeroU64::new(min_rows).unwrap_or(NonZeroU64::MIN),
+                progress: None,
             };
             let counts = WalletProjectionFamilyRowCounts {
                 transparent_address_transaction_count: address_tx_rows,
@@ -5785,6 +5913,7 @@ mod tests {
                 expected_count,
                 retained_heights,
                 eight,
+                None,
             );
             REFUSED_VALIDATION_THREAD.set(None);
             assert!(
@@ -5800,6 +5929,7 @@ mod tests {
             expected_count,
             retained_heights,
             eight,
+            None,
         )?;
         assert_eq!(
             digest.row_counts().transparent_address_transaction_count,
@@ -5865,6 +5995,7 @@ mod tests {
             expected_count,
             retained_heights,
             NonZeroU32::MIN,
+            None,
         )?;
         for ranges in [2, 3, 8, 64] {
             let partitioned = read_back_address_transaction_rows(
@@ -5872,6 +6003,7 @@ mod tests {
                 expected_count,
                 retained_heights,
                 NonZeroU32::new(ranges).ok_or("zero ranges")?,
+                None,
             )?;
             assert_eq!(partitioned.row_counts(), single.row_counts(), "{ranges}");
             assert_eq!(partitioned.accumulator(), single.accumulator(), "{ranges}");
@@ -5889,6 +6021,7 @@ mod tests {
                 expected_count.saturating_add(1),
                 retained_heights,
                 NonZeroU32::new(ranges).ok_or("zero ranges")?,
+                None,
             );
             assert_eq!(
                 admission_reason(wrong_count)?,
