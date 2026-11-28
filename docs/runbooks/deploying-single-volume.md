@@ -16,6 +16,9 @@ Public multi-arch (`amd64`, `arm64`) release images are published without creden
 ghcr.io/zcashfoundation/zinder:vX.Y.Z
 ```
 
+On AMD64 hosts that lack the [optimized CPU features](deploying.md#private-or-standard-mainnet-vm),
+use `ghcr.io/zcashfoundation/zinder:vX.Y.Z-portable`.
+
 To build an unreleased commit:
 
 ```bash

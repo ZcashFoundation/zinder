@@ -48,13 +48,13 @@ You need an archive Zebra or Zakura node on the same network. Ingest reads every
 
 ### Private or standard Mainnet VM
 
-- **CPU:** 8+ vCPUs (Broadwell+/Zen+ `x86-64` supporting `x86-64-v3` + `ADX`, or `AArch64`). The AMD64 image uses the optimized archive; choose the baseline GNU/Linux archive if your CPU lacks the optimized build's features (pass `DEPLOY_PASTA_ASM=0` only when building Compose images from source for `x86-64-v3` CPUs without `ADX` such as Haswell, and pair `DEPLOY_PASTA_ASM=0` with `DEPLOY_X86_64_CPU_BASELINE=x86-64` for pre-Haswell CPUs without `AVX2`). Optimized wallet accumulators can use AVX-512F/VL when available. Hosts with fewer than 8 logical CPUs take longer to sync; see [First sync on fewer than 8 logical CPUs](bulk-catchup-resource-tuning.md#first-sync-on-fewer-than-8-logical-cpus).
+- **CPU:** 8+ vCPUs on x86-64 or AArch64. The default AMD64 image requires x86-64-v3, ADX, and PCLMULQDQ. If your host lacks any of these, use `ghcr.io/zcashfoundation/zinder:vX.Y.Z-portable` or install the baseline GNU/Linux archive. Both image variants use the same ARM64 binary. Optimized wallet accumulators can use AVX-512F/VL when available. Hosts with fewer than 8 logical CPUs take longer to sync. See [First sync on fewer than 8 logical CPUs](bulk-catchup-resource-tuning.md#first-sync-on-fewer-than-8-logical-cpus).
 - **RAM:** 32 GiB RAM. Give `zinder-index` enough memory for canonical + wallet construction (`14g`–`24g` on Mainnet), keep `4g`+ on `zinder-serve` for private endpoints (raise for high-concurrency range reads), and give single-volume containers (`zinder serve`) at least 8–16 GB.
 - **Disk:** Fast local SSD/NVMe formatted **`ext4 -O verity`** (when protecting canonical settled segments with optional Linux fs-verity). Reserve **240+ GB free** for `wallet` (pre-v2 Schema `v1` steady-state was ~102 GB canonical + wallet at Mainnet height 3,593,347 and growing, plus ~130 GB temporary sort spill headroom during initial wallet construction). Enabling `--full-blocks` (`storage.full_blocks = true`, `raw_blob_policy = "all"`) stores a single Zstd-compressed copy of full consensus blocks plus 40-byte transaction slice descriptors (`ZSBLKB01` + `live_tail_raw_block`), so budget additional free NVMe capacity beyond the ~250+ GiB raw chain data and wallet sort spill headroom.
 
 ### Public high-concurrency Mainnet endpoint
 
-- **CPU:** 8–16+ vCPUs (Broadwell+/Zen+ `x86-64` with `BMI2 + ADX`, or `AArch64`). Release images and optimized binary archives enable `pasta_curves/asm` (pass `--features pasta_curves/asm` when compiling directly with Cargo; `DEPLOY_PASTA_ASM=0` disables it in source Compose builds for `x86-64-v3` CPUs without `ADX`, paired with `DEPLOY_X86_64_CPU_BASELINE=x86-64` for pre-Haswell CPUs without `AVX2`), saving ~6.7–8.2% on Orchard Merkle hashing and canonical construction benchmarks while failing closed at startup if `ADX` is missing.
+- **CPU:** 8–16+ vCPUs on an x86-64 host that meets the optimized build requirements above, or AArch64. The optimized builds enable `pasta_curves/asm`, saving ~6.7–8.2% on Orchard Merkle hashing and canonical construction benchmarks. To enable it when compiling directly with Cargo, pass `--features pasta_curves/asm`.
 - **RAM:** **64+ GiB RAM** and size `zinder-serve`'s cgroup memory limit above **32 GiB** (`DEPLOY_SERVE_MEMORY_LIMIT`). Allow room for the active settled-segment working set and the rest of the process. If range-stream `wait_timeout` refusals rise alongside disk read saturation, check the [settled-segment memory gauges](../reference/metrics.md#storage) and raise the limit to accommodate the serving workload.
 - **Node feed:** Set `ZINDER_NODE__INDEXER_GRPC_ADDR` in `zinder.env` (and `ZINDER_INGEST__SOURCE=zebra-indexer-grpc`, plus any `ZINDER_NODE__INDEXER_TLS__*` PEMs, in writer-only `index.env` pointed to by `DEPLOY_INDEX_ENV`) to stream mempool events and fetch blocks as binary protobufs instead of polling the full mempool over JSON-RPC on every block.
 - **Edge proxy:** Put a TLS proxy with per-client connection, request, and stream limits in front of the listeners ([Exposing over TLS](exposing-over-tls.md)).
@@ -75,8 +75,8 @@ disabled speculative readahead and drop-behind of consumed payload pages.
 
 ## Personal-node Compose
 
-Use Docker Engine with the Compose plugin on AMD64 Linux that supports the
-optimized CPU baseline, ARM64 Linux, or Apple Silicon with Docker Desktop.
+Use Docker Engine with the Compose plugin on AMD64 or ARM64 Linux, or Docker
+Desktop on Apple Silicon.
 The bundle starts an archive Zebra node and `zinder serve` with `ZINDER_DEPLOYMENT__PROFILE=light-wallet`.
 Give the stack at least 12 GiB of container memory plus headroom for the host
 or Docker VM. The manifest caps Zebra at 4 GiB and Zinder at 8 GiB by default.
@@ -84,21 +84,24 @@ Use `DEPLOY_SERVE_MEMORY_LIMIT=4g` for a small Regtest stack. For Mainnet,
 reserve the [Zinder disk space above](#choose-a-profile), plus initial-sync
 headroom and [Zebra's separate disk budget](https://zebra.zfnd.org/user/requirements.html).
 
-1. Download the manifest from a release that includes it. Verify the downloaded
-   asset with GitHub CLI before you start it.
+1. Choose a release that includes the manifest for your CPU. If your AMD64
+   host lacks the [optimized CPU features](#private-or-standard-mainnet-vm),
+   set `manifest=zinder-personal-compose-portable.yaml` in the commands below.
+   Verify the downloaded asset with GitHub CLI before you start it.
 
    ```bash
    release=vX.Y.Z
+   manifest=zinder-personal-compose.yaml
    gh release download "$release" --repo ZcashFoundation/zinder \
-     --pattern zinder-personal-compose.yaml
-   gh release verify-asset "$release" zinder-personal-compose.yaml \
+     --pattern "$manifest"
+   gh release verify-asset "$release" "$manifest" \
      --repo ZcashFoundation/zinder
    ```
 
 2. Start the bundle. The release manifest pins both images by digest.
 
    ```bash
-   docker compose -f zinder-personal-compose.yaml up -d
+   docker compose -f "$manifest" up -d
    ```
 
    The defaults use Mainnet and `http://zebra:8232`. For Testnet, export
@@ -114,7 +117,7 @@ headroom and [Zebra's separate disk budget](https://zebra.zfnd.org/user/requirem
    while the node syncs and Zinder builds its canonical store.
 
    ```bash
-   docker compose -f zinder-personal-compose.yaml ps
+   docker compose -f "$manifest" ps
    curl -fsS http://127.0.0.1:9108/readyz
    ```
 
@@ -126,7 +129,7 @@ headroom and [Zebra's separate disk budget](https://zebra.zfnd.org/user/requirem
    live in separate named volumes.
 
    ```bash
-   docker compose -f zinder-personal-compose.yaml down
+   docker compose -f "$manifest" down
    ```
 
 <a id="what-you-deploy"></a>
@@ -185,7 +188,8 @@ This quickstart runs Zinder on Testnet beside a Zebra node from the [Z3 stack](h
    head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' | sudo install -o root -g 10001 -m 0440 /dev/stdin /etc/zinder/control-secrets/checkpoint.token
    ```
 
-4. Pull the signed release image for your tag and start Zinder (select the runtime profile via `ZINDER_DEPLOYMENT__PROFILE=light-wallet|wallet|explorer` in `zinder.env`, defaulting to `wallet`; keep `--no-build` so Compose uses the published image; add `--profile observability` to also start Prometheus on `19095` and Grafana on `13002`):
+4. Set `DEPLOY_VERSION` to your release tag, adding `-portable` for a baseline
+   x86-64 host. Pull the signed image and start Zinder (select the runtime profile via `ZINDER_DEPLOYMENT__PROFILE=light-wallet|wallet|explorer` in `zinder.env`, defaulting to `wallet`; keep `--no-build` so Compose uses the published image; add `--profile observability` to also start Prometheus on `19095` and Grafana on `13002`):
 
    ```bash
    export DEPLOY_VERSION=vX.Y.Z

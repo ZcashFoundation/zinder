@@ -756,6 +756,22 @@ expect_rejected \
   "a release workflow whose manifest matrix bypasses the validated catalog" \
   --release-workflow "$static_merge_workflow"
 
+missing_portable_image_workflow="$temporary_directory/missing-portable-image.yml"
+sed '/^  images:/,/^  binary-archives:/ { /- name: x86_64-unknown-linux-gnu$/d; }' \
+  "$repository_root/.github/workflows/release.yml" > "$missing_portable_image_workflow"
+expect_rejected_because \
+  "a release workflow that skips packaging the baseline x86-64 archive" \
+  'release admission rejected: the optimized and portable image tags must use' \
+  --release-workflow "$missing_portable_image_workflow"
+
+mixed_portable_manifest_workflow="$temporary_directory/mixed-portable-manifest.yml"
+sed 's/amd64: x86_64-unknown-linux-gnu$/amd64: x86_64-v3-unknown-linux-gnu/' \
+  "$repository_root/.github/workflows/release.yml" > "$mixed_portable_manifest_workflow"
+expect_rejected_because \
+  "a release workflow that publishes the optimized build under the portable tag" \
+  'release admission rejected: the optimized and portable image tags must use' \
+  --release-workflow "$mixed_portable_manifest_workflow"
+
 manual_release_workflow="$temporary_directory/manual-release.yml"
 sed '/^on:/a\  workflow_dispatch:' \
   "$repository_root/.github/workflows/release.yml" \
@@ -780,15 +796,28 @@ expect_rejected \
   "a release workflow assembling assets before binary archives succeed" \
   --release-workflow "$late_binary_assets_workflow"
 
-early_latest_workflow="$temporary_directory/early-latest-release.yml"
-# The literal workflow expression is the unsafe fixture insertion target.
-# shellcheck disable=SC2016
-sed '/-t "${image}:${RELEASE_TAG}"/a\            -t "${image}:latest"' \
-  "$repository_root/.github/workflows/release.yml" \
-  > "$early_latest_workflow"
-expect_rejected \
-  "a release workflow that promotes latest before final publication" \
-  --release-workflow "$early_latest_workflow"
+for latest_tag in latest latest-portable; do
+  early_latest_workflow="$temporary_directory/early-${latest_tag}-release.yml"
+  awk -v tag="$latest_tag" '
+    { print }
+    /docker buildx imagetools create/ && !injected {
+      print "            -t \"ghcr.io/zcashfoundation/zinder:" tag "\" \\"
+      injected = 1
+    }
+  ' "$repository_root/.github/workflows/release.yml" > "$early_latest_workflow"
+  expect_rejected_because \
+    "a release workflow that promotes ${latest_tag} before final publication" \
+    'release admission rejected: latest may only move' \
+    --release-workflow "$early_latest_workflow"
+done
+
+unsigned_portable_compose_workflow="$temporary_directory/unsigned-portable-compose.yml"
+sed '/^[[:space:]]*zinder-personal-compose-portable\.yaml /d' \
+  "$repository_root/.github/workflows/release.yml" > "$unsigned_portable_compose_workflow"
+expect_rejected_because \
+  "a release workflow that omits the portable Compose asset from signed checksums" \
+  'release admission rejected: zinder-personal-compose-portable.yaml must be in the exact catalog and signed checksums' \
+  --release-workflow "$unsigned_portable_compose_workflow"
 
 unprotected_release_workflow="$temporary_directory/unprotected-release.yml"
 awk '
@@ -1470,6 +1499,15 @@ sed '/scripts\/verify-release-image-attestations.sh/,/--commit "\$BUILD_GIT_COMM
 expect_rejected \
   "a release workflow that does not bind image attestations to the validated commit" \
   --release-workflow "$unbound_image_attestations_workflow"
+
+unchecked_variant_promotion_workflow="$temporary_directory/unchecked-variant-promotion.yml"
+# shellcheck disable=SC2016
+sed 's/ \&\& "\$exact_digest" == "\$verified_digest"//' \
+  "$repository_root/.github/workflows/release.yml" > "$unchecked_variant_promotion_workflow"
+expect_rejected_because \
+  "a release workflow that accepts release and commit tags pointing to the other signed variant" \
+  'release admission rejected: immutable release verification and signed exact' \
+  --release-workflow "$unchecked_variant_promotion_workflow"
 
 latest_without_identity_workflow="$temporary_directory/latest-without-identity-release.yml"
 sed '/--deny-self-hosted-runners/d' \

@@ -13,6 +13,9 @@ fi
 
 release_tag="$1"
 [[ "$release_tag" == v* ]] || fail "tag must start with v"
+[[ "$release_tag" != *-portable ]] || fail "the -portable suffix is reserved for OCI image tags"
+portable_tag="${release_tag}-portable"
+(( ${#portable_tag} <= 128 )) || fail "the portable OCI image tag exceeds 128 characters"
 release_version="${release_tag#v}"
 
 semver_pattern='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-([0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*))?$'

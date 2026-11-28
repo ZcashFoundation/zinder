@@ -13,16 +13,22 @@ Every first-party crate and service shares one product version, the root
 
 | Artifact | Contents |
 | --- | --- |
-| Runtime image | The single distroless OCI image in `deploy/release-images.json` (`ghcr.io/zcashfoundation/zinder`), for amd64 and arm64 |
+| Runtime image | `ghcr.io/zcashfoundation/zinder` with default and portable tags, each for amd64 and arm64 |
 | Binary archives | One archive per [release platform](../adrs/0022-release-artifacts.md#decision) with the unified `bin/zinder` executable, plus an SPDX 2.3 SBOM for each |
-| Personal-node Compose | `zinder-personal-compose.yaml` |
+| Personal-node Compose | `zinder-personal-compose.yaml` and `zinder-personal-compose-portable.yaml`, each pinned to its verified image index |
 | Rust SDK | `zinder-core`, `zinder-proto`, and `zinder-client` on crates.io |
 | API artifacts | `zinder.v1.descriptor.bin` and a [standalone protobuf contract archive](../reference/integration-surfaces.md#generate-bindings-from-a-pinned-release) with native and vendored schemas, descriptors, and OpenAPI documents |
 | GitHub Release | All of the above files, `SHA256SUMS`, and its signature `SHA256SUMS.sigstore.json` |
 
 The tag must be `v` followed by the workspace version. A prerelease adds a
 SemVer suffix, such as `v0.28.0-rc.1`. Build metadata (`+...`) is rejected,
-because an OCI image tag cannot carry it.
+because an OCI image tag cannot carry it. The workflow reserves a trailing
+`-portable` for OCI tags. For example, the Git tag `v1.2.3-rc.1` produces
+image tags `v1.2.3-rc.1` and `v1.2.3-rc.1-portable`. A Git tag such as
+`v1.2.3-portable` would collide with the portable image tag for `v1.2.3`
+and is rejected. The full image tag including its suffix must fit in 128
+characters. Each variant also receives a commit tag, `sha-<commit>` or
+`sha-<commit>-portable`.
 
 ## Before you start
 
@@ -165,10 +171,11 @@ approve the release only after all four jobs pass on the tag's commit.
      expected in that dry run.
    - Per platform, `compile release binaries` and
      `reproduce release binaries` build the archive twice in independent,
-     uncached jobs. For the two platforms used by the OCI image, the reproduction also packages
-     the image from its archive without pushing, with `scripts/package-release-images.sh
-     check`. Each image binary must match its archive binary byte for byte
-     and be a root-owned file with mode `0755`. It must run `--version` and
+     uncached jobs. For each of the three Linux archives, the reproduction
+     also packages the image without pushing, with
+     `scripts/package-release-images.sh check`. Each image binary must match
+     its archive binary byte for byte and be a root-owned file with mode
+     `0755`. It must run `--version` and
      `--help` as UID 10001, and its `healthcheck` subcommand must exit 1
      against a port with no listener. `compare independent release builds`
      then requires identical archive and binary hashes.
@@ -188,10 +195,11 @@ approve the release only after all four jobs pass on the tag's commit.
    expire, rerun all jobs, which requests a new approval.
 
 4. After approval, the workflow publishes the missing SDK crates and checks
-   them from the registry, packages and pushes the unified `zinder` image from
-   the compared archive binary, attests and signs it, signs `SHA256SUMS`, and
-   publishes the GitHub Release. For a stable tag only, it then moves the `latest`
-   image tag. Prereleases never move `latest`.
+   them from the registry, packages and pushes the three Linux images from
+   their compared archives, then signs and attests the default and portable
+   multi-platform indexes. It signs `SHA256SUMS` and publishes the GitHub
+   Release. After verifying a stable release, it moves `latest` and
+   `latest-portable` to their respective verified indexes.
 
 The workflow publishes one tag at a time and has no manual trigger. For a
 build-only smoke test that publishes nothing, run the `build-images` workflow
@@ -199,36 +207,45 @@ by hand.
 
 ## Verify the publication
 
-Check out the tag, so the SDK smoke test compiles against that version's API.
-Then verify the Release, the archives, the crates, and each image:
+Set `release` to the Git tag you published. Both image variants use this tag
+in their signing identity. Check out the tag so the SDK smoke test compiles
+against that version's API.
 
 ```bash
-git switch --detach v0.28.0
-gh release view v0.28.0
-gh release verify v0.28.0
+release=vX.Y.Z
+version=${release#v}
+identity="https://github.com/ZcashFoundation/zinder/.github/workflows/release.yml@refs/tags/${release}"
+git switch --detach "$release"
+gh release view "$release"
+gh release verify "$release"
 
-gh release download v0.28.0 \
-  --pattern 'zinder-0.28.0-*.tar.gz' \
-  --pattern 'zinder-0.28.0-*.spdx.json' \
-  --pattern zinder-personal-compose.yaml \
+gh release download "$release" \
+  --pattern "zinder-${version}-*.tar.gz" \
+  --pattern "zinder-${version}-*.spdx.json" \
+  --pattern 'zinder-personal-compose*.yaml' \
   --pattern SHA256SUMS \
   --pattern SHA256SUMS.sigstore.json
-sha256sum --ignore-missing --check SHA256SUMS
 cosign verify-blob \
   --bundle SHA256SUMS.sigstore.json \
-  --certificate-identity \
-    'https://github.com/ZcashFoundation/zinder/.github/workflows/release.yml@refs/tags/v0.28.0' \
+  --certificate-identity "$identity" \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   SHA256SUMS
+sha256sum --ignore-missing --check SHA256SUMS
 
-scripts/verify-published-sdk.sh 0.28.0
+scripts/verify-published-sdk.sh "$version"
 
-for image in $(jq -r '.[]' deploy/release-images.json); do
-  docker buildx imagetools inspect "ghcr.io/zcashfoundation/${image}:v0.28.0"
+image=ghcr.io/zcashfoundation/zinder
+for tag in "$release" "${release}-portable"; do
+  docker buildx imagetools inspect "${image}:${tag}"
+  digest="$(docker buildx imagetools inspect "${image}:${tag}" --format '{{json .Manifest}}' | jq -er '.digest')"
+  cosign verify --certificate-identity "$identity" \
+    --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+    "${image}@${digest}"
 done
 ```
 
-Each image must list amd64 and arm64 manifests. Each binary archive contains
+Both indexes must list amd64 and arm64 manifests. Their amd64 digests
+differ and their arm64 digests match. Each binary archive contains
 `bin/zinder`, `BUILD-INFO.json`, `LICENSE`, `README.md`, and its own `SHA256SUMS`.
 GNU/Linux archives also contain the native units and environment sample under
 `systemd/`.
@@ -237,8 +254,7 @@ When a release publishes an image name for the first time, GHCR creates the
 package as private. An organization admin must make it public once. An
 anonymous `docker pull` of the new image confirms it.
 
-Deployments should pin a verified image digest or archive checksum, not
-`latest`.
+Pin a verified image digest or archive checksum for deployments.
 
 ### Inspect an image
 
@@ -290,7 +306,7 @@ tags from the same commit.
 | Exact and commit image tags do not converge in GHCR | Inspect both tags in GHCR before you retry. Do not bypass the topology check. |
 | Image SBOM evidence reports an unexpected runtime package | Regenerate the SBOM from the exact child digest and compare it with `deploy/release-images.json`. The distroless image must report only `bin/zinder` copied from the archive. Do not widen the allowed package set. |
 | A prerelease published crates or images but no GitHub Release | Leave the tag and artifacts as they are. Merge the fix and publish the next release candidate. |
-| Only `promote stable image tags` failed | Rerun that job. It checks the verified manifests before moving `latest`. |
+| Only `promote stable image tags` failed | Rerun that job. It checks the verified manifests before moving `latest` and `latest-portable`. |
 
 Never move a release tag or rebuild it from another commit. A published
 GitHub Release is immutable, and the workflow refuses to change it.

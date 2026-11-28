@@ -4,7 +4,7 @@ set -euo pipefail
 usage() {
   cat >&2 <<'EOF'
 usage: resolve-release-image-manifest.sh \
-  --image IMAGE --tag TAG --commit SHA \
+  --image IMAGE --tag TAG [--tag-suffix -portable] --commit SHA \
   --amd64-build-digest DIGEST --arm64-build-digest DIGEST \
   --output FILE
 EOF
@@ -13,6 +13,7 @@ EOF
 
 image=""
 tag=""
+tag_suffix=""
 commit=""
 amd64_build_digest=""
 arm64_build_digest=""
@@ -21,6 +22,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --image) image="$2"; shift 2 ;;
     --tag) tag="$2"; shift 2 ;;
+    --tag-suffix) tag_suffix="$2"; shift 2 ;;
     --commit) commit="$2"; shift 2 ;;
     --amd64-build-digest) amd64_build_digest="$2"; shift 2 ;;
     --arm64-build-digest) arm64_build_digest="$2"; shift 2 ;;
@@ -32,6 +34,7 @@ done
 digest_pattern='^sha256:[0-9a-f]{64}$'
 [[ "$image" =~ ^ghcr\.io/[a-z0-9][a-z0-9._-]*/zinder(-[a-z0-9-]+)?$ ]] || usage
 [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]] || usage
+[[ -z "$tag_suffix" || "$tag_suffix" == -portable ]] || usage
 [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || usage
 [[ "$amd64_build_digest" =~ $digest_pattern ]] || usage
 [[ "$arm64_build_digest" =~ $digest_pattern ]] || usage
@@ -72,8 +75,8 @@ expected_arm64_digest="$(platform_digest "$arm64_build_manifest" arm64)"
 [[ "$expected_amd64_digest" =~ $digest_pattern ]] || usage
 [[ "$expected_arm64_digest" =~ $digest_pattern ]] || usage
 
-tag_reference="${image}:${tag}"
-commit_reference="${image}:sha-${commit}"
+tag_reference="${image}:${tag}${tag_suffix}"
+commit_reference="${image}:sha-${commit}${tag_suffix}"
 tag_manifest="$scratch/tag.json"
 commit_manifest="$scratch/commit.json"
 attempt=1

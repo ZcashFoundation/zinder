@@ -20,8 +20,10 @@ Single-container deployments run `zinder serve --preset <preset>` (writer + read
 alongside `zinder serve` with `ZINDER_DEPLOYMENT__PROFILE=light-wallet`. It
 limits Zinder to 8 GiB by default, gives Zinder one persistent volume, and
 publishes wallet and ops ports on host loopback. Download
-`zinder-personal-compose.yaml` from the release for a signed manifest with both
-images pinned by digest. Follow the
+`zinder-personal-compose.yaml` from the release, or
+`zinder-personal-compose-portable.yaml` for x86-64 CPUs that lack the
+optimized build's features. Both manifests pin Zinder and Zebra by digest.
+Follow the
 [personal-node runbook](../docs/runbooks/deploying.md#personal-node-compose)
 to size, start, verify, and stop the stack.
 
