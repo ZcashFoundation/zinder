@@ -1023,6 +1023,7 @@ write_lifecycle_evidence() {
           supported_reorg_depth: 100,
           wallet_max_outpoint_sort_memory_bytes: 4294967296,
           wallet_max_secondary_sort_memory_bytes_per_sorter: 1073741824,
+          wallet_max_address_transaction_sort_memory_bytes: 2147483648,
           wallet_max_temporary_file_bytes_per_sorter: 206158430208,
           wallet_sst_target_logical_bytes: 134217728,
           wallet_max_accounted_reorg_undo_bytes: 536870912,
@@ -1115,7 +1116,7 @@ write_lifecycle_evidence() {
         construction: {
           outpoint_sort: empty_sort(4294967296),
           address_index_sort: empty_sort(1073741824),
-          address_transaction_sort: empty_sort(1073741824),
+          address_transaction_sort: empty_sort(2147483648),
           peak_accounted_reorg_undo_bytes: 1024,
           max_accounted_reorg_undo_bytes: 536870912,
           cold_validation_peak_accounted_reorg_undo_bytes: 1024,
@@ -1333,6 +1334,7 @@ expect_lifecycle_rejected excess-build-stages-total '.wallet_storage_ready.build
 expect_lifecycle_rejected legacy-wallet-wal-budget '.resource_limits.wallet_rocksdb.max_wal_bytes = 268435456'
 expect_lifecycle_rejected legacy-canonical-cache-budget '.resource_limits.canonical_rocksdb.block_cache_bytes = 67108864'
 expect_lifecycle_rejected legacy-sorter-temp-budget '.resource_limits.wallet_max_temporary_file_bytes_per_sorter = 68719476736 | .wallet_storage_ready.construction.outpoint_sort.max_temporary_file_bytes = 68719476736 | .wallet_storage_ready.construction.address_index_sort.max_temporary_file_bytes = 68719476736 | .wallet_storage_ready.construction.address_transaction_sort.max_temporary_file_bytes = 68719476736'
+expect_lifecycle_rejected secondary-budget-address-transaction-ceiling '.resource_limits.wallet_max_address_transaction_sort_memory_bytes = 1073741824 | .wallet_storage_ready.construction.address_transaction_sort.max_accounted_sort_memory_bytes = 1073741824'
 for obsolete_version in 4 5 6; do
   expect_lifecycle_rejected "obsolete-version-$obsolete_version" ".report_format_version = $obsolete_version"
 done

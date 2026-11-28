@@ -409,6 +409,7 @@ jq -e \
             "source_segment_target_response_bytes",
             "supported_reorg_depth",
             "wallet_max_accounted_reorg_undo_bytes",
+            "wallet_max_address_transaction_sort_memory_bytes",
             "wallet_max_outpoint_sort_memory_bytes",
             "wallet_max_secondary_sort_memory_bytes_per_sorter",
             "wallet_max_temporary_file_bytes_per_sorter",
@@ -444,6 +445,7 @@ jq -e \
         .supported_reorg_depth,
         .wallet_max_outpoint_sort_memory_bytes,
         .wallet_max_secondary_sort_memory_bytes_per_sorter,
+        .wallet_max_address_transaction_sort_memory_bytes,
         .wallet_max_temporary_file_bytes_per_sorter,
         .wallet_sst_target_logical_bytes,
         .wallet_max_accounted_reorg_undo_bytes
@@ -484,6 +486,7 @@ jq -e \
         and .memtable_budget_bytes == 536870912)
       and .wallet_max_outpoint_sort_memory_bytes == 4294967296
       and .wallet_max_secondary_sort_memory_bytes_per_sorter == 1073741824
+      and .wallet_max_address_transaction_sort_memory_bytes == 2147483648
       and .wallet_max_temporary_file_bytes_per_sorter == 206158430208
       and .wallet_sst_target_logical_bytes == 134217728
       and .wallet_max_accounted_reorg_undo_bytes == 536870912)
@@ -635,7 +638,7 @@ jq -e \
             ))
         and (.address_transaction_sort
           | sort_evidence(
-              $report.resource_limits.wallet_max_secondary_sort_memory_bytes_per_sorter;
+              $report.resource_limits.wallet_max_address_transaction_sort_memory_bytes;
               $report.resource_limits.wallet_max_temporary_file_bytes_per_sorter
             ))
         and .outpoint_sort.record_count

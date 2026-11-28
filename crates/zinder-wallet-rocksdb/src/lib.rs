@@ -28,6 +28,7 @@ pub use build::{
     validate_wallet_projection_pre_promotion_fence,
 };
 pub use error::RocksDbWalletError;
+pub use projection_load::address_transaction_sort_memory_bytes;
 pub use secondary::{RocksDbWalletSecondary, WalletSecondaryCatchupOutcome};
 pub use store::{
     RocksDbWalletBuildStore, RocksDbWalletFollowingStore, RocksDbWalletStore,
