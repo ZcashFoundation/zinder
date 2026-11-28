@@ -30,8 +30,8 @@ producer_lifecycle_report_format_version="$(sed -n \
 producer_segmented_report_format_version="$(sed -n \
   's/^pub const POSTGRES_SEGMENTED_REPORT_FORMAT_VERSION: u32 = \([0-9][0-9]*\);$/\1/p' \
   "$repository_root/services/zinder-bench/src/report.rs")"
-[[ "$producer_segmented_report_format_version" == "1" ]] ||
-  fail "postgres-segmented-storage producer report format version must be v1"
+[[ "$producer_segmented_report_format_version" == "2" ]] ||
+  fail "postgres-segmented-storage producer report format version must be v2"
 grep -Fq ".report_format_version == $producer_segmented_report_format_version" \
   "$validator" ||
   fail "$(basename "$validator") does not require segmented report format $producer_segmented_report_format_version"
@@ -1344,7 +1344,7 @@ cat >"$segmented_valid_report" <<'JSON'
 {
   "contract_identity": "benchmark-report",
   "measurement_kind": "postgres-segmented-storage",
-  "report_format_version": 1,
+  "report_format_version": 2,
   "storage_candidate": {
     "id": "postgres-segmented-storage",
     "canonical_engine": "postgres",
@@ -1413,7 +1413,7 @@ cat >"$segmented_valid_report" <<'JSON'
     "bulk_copy_seconds": 0.3,
     "finalize_seconds": 0.2,
     "bulk_build_seconds": 1.1,
-    "streaming_blocks_per_second": 42.0
+    "range_streaming_seconds": 0.0
   },
   "tip_follow": {
     "uncontended_commit_latencies_ms": { "sample_count": 2, "max_ms": 8.0 },
@@ -1433,11 +1433,16 @@ cat >"$segmented_valid_report" <<'JSON'
     "max_segment_byte_len": 4096,
     "live_tail_rows": 2
   },
+  "range_streaming": null,
   "adr0004_gate_evaluation": {
     "tip_commit_latency_under_2s": true,
     "max_segment_bytes_respected": true,
     "live_tail_bounded": true,
-    "concurrent_readers_zero_errors": true
+    "concurrent_readers_zero_errors": true,
+    "streaming_gate_statistic": "per-reader-mean-blocks-per-second",
+    "streaming_output_digest_matches_rocksdb": null,
+    "streaming_throughput_ratio_vs_rocksdb": null,
+    "streaming_throughput_gate_passed": null
   }
 }
 JSON
@@ -1467,7 +1472,7 @@ expect_segmented_rejected non-overlapping-reader-workers '.reader_workload.overl
 expect_segmented_rejected non-durable-fsync '.server_settings.fsync = false'
 expect_segmented_rejected oversized-segment '.footprint.max_segment_byte_len = 268435457'
 expect_segmented_rejected unbounded-live-tail '.footprint.live_tail_rows = 5'
-expect_segmented_rejected wrong-report-version '.report_format_version = 2'
+expect_segmented_rejected wrong-report-version '.report_format_version = 1'
 expect_segmented_rejected zero-reader-throughput '.reader_workload.per_reader_blocks_per_second_mean = 0'
 expect_segmented_rejected storage-mismatch '.footprint.total_storage_bytes = 999'
 expect_segmented_rejected zero-tip-samples-claiming-pass '.tip_follow.contended_commit_latencies_ms.sample_count = 0'
@@ -1476,5 +1481,60 @@ expect_segmented_rejected threshold-boundary-uncontended-latency '.tip_follow.un
 expect_segmented_rejected missing-pooler-cpu-budget '.runtime_evidence.pooler_cpu_limit_cores = null'
 expect_segmented_rejected pooler-memory-budget-mismatch '.runtime_evidence.pooler_memory_limit_bytes = 1073741824'
 expect_segmented_rejected missing-wallet-projection-timing 'del(.timings.wallet_projection_seconds)'
+expect_segmented_rejected streaming-time-without-measurement '.timings.range_streaming_seconds = 1.0'
+expect_segmented_rejected streaming-gate-without-measurement '.adr0004_gate_evaluation.streaming_throughput_ratio_vs_rocksdb = 0.8 | .adr0004_gate_evaluation.streaming_throughput_gate_passed = true'
+
+segmented_streaming_report="$scratch_directory/segmented-streaming.json"
+jq '
+  .timings.range_streaming_seconds = 0.4
+  | .range_streaming = {
+      start_height: 2,
+      end_height: 10,
+      block_count: 9,
+      reader_count: 2,
+      chunk_blocks: 4,
+      wall_clock_seconds: 0.3,
+      per_reader_blocks_per_second_mean: 30.0,
+      per_reader_blocks_per_second_min: 30.0,
+      per_reader_bytes_per_second_mean: 3000.0,
+      aggregate_blocks_per_second: 60.0,
+      aggregate_bytes_per_second: 6000.0,
+      output: {
+        block_count: 9,
+        first_height: 2,
+        last_height: 10,
+        stored_bytes: 900,
+        structured_artifact_bytes: 800,
+        digest_sha256: "abababababababababababababababababababababababababababababababab"
+      },
+      readers: [
+        {worker_index: 0, block_count: 9, output_bytes: 900, fetched_bytes: 1200, chunk_count: 3, elapsed_seconds: 0.3, blocks_per_second: 30.0, bytes_per_second: 3000.0},
+        {worker_index: 1, block_count: 9, output_bytes: 900, fetched_bytes: 1200, chunk_count: 3, elapsed_seconds: 0.3, blocks_per_second: 30.0, bytes_per_second: 3000.0}
+      ]
+    }
+  | .adr0004_gate_evaluation.streaming_output_digest_matches_rocksdb = true
+  | .adr0004_gate_evaluation.streaming_throughput_ratio_vs_rocksdb = 0.6
+  | .adr0004_gate_evaluation.streaming_throughput_gate_passed = true
+' "$segmented_valid_report" >"$segmented_streaming_report"
+"$validator" --segmented-report "$segmented_streaming_report" >/dev/null ||
+  fail "valid postgres-segmented-storage streaming report was rejected"
+
+expect_streaming_rejected() {
+  local name="$1" mutation="$2"
+  local mutated="$scratch_directory/segmented-streaming-$name.json"
+  jq "$mutation" "$segmented_streaming_report" >"$mutated"
+  if "$validator" --segmented-report "$mutated" >/dev/null 2>&1; then
+    fail "segmented streaming report $name was accepted"
+  fi
+}
+
+expect_streaming_rejected range-not-at-tip '.range_streaming.end_height = 9 | .range_streaming.block_count = 8'
+expect_streaming_rejected block-count-mismatch '.range_streaming.output.block_count = 8'
+expect_streaming_rejected missing-reader '.range_streaming.readers |= .[0:1]'
+expect_streaming_rejected zero-reader-rate '.range_streaming.readers[1].blocks_per_second = 0'
+expect_streaming_rejected mean-mismatch '.range_streaming.per_reader_blocks_per_second_mean = 99.0'
+expect_streaming_rejected malformed-output-digest '.range_streaming.output.digest_sha256 = "ABAB"'
+expect_streaming_rejected digest-mismatch-claiming-ratio '.adr0004_gate_evaluation.streaming_output_digest_matches_rocksdb = false'
+expect_streaming_rejected gate-inconsistent-with-ratio '.adr0004_gate_evaluation.streaming_throughput_ratio_vs_rocksdb = 0.4'
 
 printf 'storage benchmark campaign validator tests passed\n'

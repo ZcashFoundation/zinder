@@ -20,52 +20,7 @@ use super::loader::{
 use super::segment_builder::{PreparedSegmentedBlock, seal_settled_segments};
 use super::wallet_projection::ProvisionalWalletProjection;
 
-/// Nearest-rank latency percentiles in milliseconds (`p50`, `p95`, `p99`, `max`).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct LatencyPercentilesMillis {
-    /// Number of observations included.
-    pub sample_count: u64,
-    /// Median latency (`p50`).
-    pub p50_ms: f64,
-    /// 95th-percentile latency (`p95`).
-    pub p95_ms: f64,
-    /// 99th-percentile latency (`p99`).
-    pub p99_ms: f64,
-    /// Maximum observed latency (`max`).
-    pub max_ms: f64,
-}
-
-impl LatencyPercentilesMillis {
-    /// Computes deterministic nearest-rank percentiles over millisecond samples.
-    #[must_use]
-    pub fn from_samples(raw_samples: &[f64]) -> Self {
-        if raw_samples.is_empty() {
-            return Self::default();
-        }
-        let mut sorted = raw_samples.to_vec();
-        sorted.sort_by(f64::total_cmp);
-        let sample_count = u64::try_from(sorted.len()).unwrap_or(u64::MAX);
-        Self {
-            sample_count,
-            p50_ms: nearest_rank(&sorted, 50),
-            p95_ms: nearest_rank(&sorted, 95),
-            p99_ms: nearest_rank(&sorted, 99),
-            max_ms: sorted.last().copied().unwrap_or(0.0),
-        }
-    }
-}
-
-fn nearest_rank(sorted: &[f64], percentile: usize) -> f64 {
-    let len = sorted.len();
-    if len == 0 {
-        return 0.0;
-    }
-    let idx = (len.saturating_mul(percentile))
-        .div_ceil(100)
-        .saturating_sub(1)
-        .min(len - 1);
-    sorted[idx]
-}
+pub use crate::latency::LatencyPercentilesMillis;
 
 /// Configuration constructing [`TipFollowState`].
 pub struct TipFollowParameters {
@@ -401,31 +356,4 @@ fn synthetic_mempool_txid(height: BlockHeight, counter: u64) -> [u8; 32] {
     hasher.update(height.value().to_le_bytes());
     hasher.update(counter.to_le_bytes());
     hasher.finalize().into()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::LatencyPercentilesMillis;
-
-    #[test]
-    fn nearest_rank_percentiles_match_standard_boundaries() {
-        let empty = LatencyPercentilesMillis::from_samples(&[]);
-        assert_eq!(empty.sample_count, 0);
-        assert_eq!(empty.max_ms, 0.0);
-
-        let one = LatencyPercentilesMillis::from_samples(&[4.2]);
-        assert_eq!(one.sample_count, 1);
-        assert_eq!(one.p50_ms, 4.2);
-        assert_eq!(one.p95_ms, 4.2);
-        assert_eq!(one.p99_ms, 4.2);
-        assert_eq!(one.max_ms, 4.2);
-
-        let samples: Vec<f64> = (1..=100).rev().map(f64::from).collect();
-        let stats = LatencyPercentilesMillis::from_samples(&samples);
-        assert_eq!(stats.sample_count, 100);
-        assert_eq!(stats.p50_ms, 50.0);
-        assert_eq!(stats.p95_ms, 95.0);
-        assert_eq!(stats.p99_ms, 99.0);
-        assert_eq!(stats.max_ms, 100.0);
-    }
 }

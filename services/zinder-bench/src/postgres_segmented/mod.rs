@@ -3,6 +3,7 @@
 
 pub mod database;
 pub mod loader;
+pub mod range_reader;
 pub mod reader;
 pub mod schema;
 pub mod segment_builder;
@@ -11,6 +12,7 @@ pub mod tip_follow;
 pub mod wallet_projection;
 
 use std::fmt;
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -19,6 +21,7 @@ use zinder_core::{BlockHash, BlockHeight, Network};
 use crate::canonical_replay_storage::postgres::PostgresServerSettings;
 use crate::error::BenchError;
 use crate::fixture::{FixtureManifest, FixtureNodeSource};
+use crate::range_streaming::{RangeStreamingPlan, RangeStreamingSummary, run_range_streaming};
 
 use database::{
     PostgresConnection, WalLsn, close_postgres, connect_postgres, measure_wal_lsn,
@@ -28,6 +31,7 @@ use loader::{
     BulkStreamConfig, BulkStreamOutcome, WriterFenceHandle, execute_streaming_bulk_load,
     mark_schema_completed,
 };
+use range_reader::PostgresRangeChunkReader;
 use reader::{
     ConcurrentReaderPoolConfig, ConcurrentReaderSummary, PersistedValidationSummary,
     ReaderConnectionMode, ValidationExpectations, spawn_concurrent_readers,
@@ -70,6 +74,19 @@ pub struct PostgresSegmentedConfig {
     pub concurrent_readers: u32,
     /// Synthetic mempool transactions admitted+evicted per tip block.
     pub mempool_churn_txs_per_block: u32,
+    /// Optional long-range streaming measurement run with no writer active.
+    pub range_streaming: Option<RangeStreamingConfig>,
+}
+
+/// Long-range compact-block streaming measured after the build completes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RangeStreamingConfig {
+    /// First streamed height; the range ends at the persisted tip.
+    pub start_height: BlockHeight,
+    /// Concurrent readers that each stream the complete range.
+    pub reader_count: NonZeroU32,
+    /// Maximum blocks read in one short read-only transaction.
+    pub chunk_blocks: NonZeroU32,
 }
 
 impl fmt::Debug for PostgresSegmentedConfig {
@@ -94,6 +111,7 @@ impl fmt::Debug for PostgresSegmentedConfig {
                 "mempool_churn_txs_per_block",
                 &self.mempool_churn_txs_per_block,
             )
+            .field("range_streaming", &self.range_streaming)
             .finish()
     }
 }
@@ -125,6 +143,8 @@ pub struct PostgresSegmentedBuildTimings {
     pub fresh_validation_seconds: f64,
     /// Relation/TOAST/index/WAL footprint query duration.
     pub footprint_measurement_seconds: f64,
+    /// Long-range streaming measurement duration, including reader connects.
+    pub range_streaming_seconds: f64,
 }
 
 /// Complete domain output produced by [`run_postgres_segmented_benchmark`].
@@ -182,6 +202,8 @@ pub struct PostgresSegmentedRunReport {
     pub reader_latencies_ms: LatencyPercentilesMillis,
     /// Non-double-counted relation/TOAST/index/WAL footprint.
     pub footprint: StorageFootprintSummary,
+    /// Long-range compact-block streaming with no writer active, when configured.
+    pub range_streaming: Option<RangeStreamingSummary>,
 }
 
 struct PreparedSourceInputs {
@@ -249,8 +271,12 @@ pub async fn run_postgres_segmented_benchmark(
         .unwrap_or(&config.database_url);
     let (validation, fresh_val_duration) =
         run_fresh_reader_validation(validation_url, &expectations).await?;
+    let streaming_started = Instant::now();
+    let range_streaming =
+        run_configured_range_streaming(&config, prepared.network, tip_outcome.tip_height).await?;
+    let range_streaming_duration = streaming_started.elapsed();
 
-    Ok(assemble_run_report(
+    let mut report = assemble_run_report(
         &config,
         &prepared,
         bulk.server_settings,
@@ -259,7 +285,41 @@ pub async fn run_postgres_segmented_benchmark(
         fresh_val_duration,
         tip_outcome,
         validation,
-    ))
+    );
+    if range_streaming.is_some() {
+        report.timings.range_streaming_seconds = range_streaming_duration.as_secs_f64();
+    }
+    report.range_streaming = range_streaming;
+    Ok(report)
+}
+
+/// Streams the configured range through `config.range_streaming.reader_count`
+/// fresh reader connections, or returns `None` when streaming is not configured.
+async fn run_configured_range_streaming(
+    config: &PostgresSegmentedConfig,
+    network: Network,
+    tip_height: BlockHeight,
+) -> Result<Option<RangeStreamingSummary>, BenchError> {
+    let Some(streaming) = config.range_streaming else {
+        return Ok(None);
+    };
+    let plan = RangeStreamingPlan::new(
+        streaming.start_height,
+        tip_height,
+        streaming.reader_count,
+        streaming.chunk_blocks,
+    )?;
+    let reader_url = config
+        .reader_database_url
+        .as_deref()
+        .unwrap_or(&config.database_url);
+    let mut readers = Vec::with_capacity(usize::try_from(plan.reader_count.get()).unwrap_or(1));
+    for _ in 0..plan.reader_count.get() {
+        readers.push(
+            PostgresRangeChunkReader::connect(reader_url, &config.schema_name, network).await?,
+        );
+    }
+    run_range_streaming(plan, readers).await.map(Some)
 }
 
 async fn open_streaming_source(
@@ -274,6 +334,11 @@ async fn open_streaming_source(
     if tip_count < 2 && config.concurrent_readers > 0 {
         return Err(BenchError::invalid_argument(
             "--concurrent-readers must be 0 when fewer than 2 tip-follow blocks are configured (no contended tip-follow phase)",
+        ));
+    }
+    if tip_count > 0 && config.range_streaming.is_some() {
+        return Err(BenchError::invalid_argument(
+            "range streaming in a build run requires --tip-follow-blocks 0 so the streamed tip is the fixture tip",
         ));
     }
     let bulk_count = total_blocks - tip_count;
@@ -687,6 +752,7 @@ fn assemble_run_report(
         contended_tip_follow_seconds: tip_outcome.contended_duration.as_secs_f64(),
         fresh_validation_seconds: fresh_val_duration.as_secs_f64(),
         footprint_measurement_seconds: tip_outcome.footprint_duration.as_secs_f64(),
+        range_streaming_seconds: 0.0,
     };
     PostgresSegmentedRunReport {
         schema_name: config.schema_name.clone(),
@@ -715,5 +781,6 @@ fn assemble_run_report(
         reader_workload: tip_outcome.reader_workload,
         reader_latencies_ms: tip_outcome.reader_latencies_ms,
         footprint: tip_outcome.footprint,
+        range_streaming: None,
     }
 }

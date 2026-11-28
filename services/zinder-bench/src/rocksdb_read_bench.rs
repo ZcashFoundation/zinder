@@ -164,6 +164,24 @@ impl ReadStoreArgs {
     }
 }
 
+#[cfg(test)]
+impl ReadEnvironment {
+    /// Builds an environment for a test store without a fixture manifest.
+    pub(crate) fn for_tests(store: &ReadStore) -> Self {
+        Self {
+            software_revision: "test".to_owned(),
+            fixture_manifest_digest_sha256: "00".repeat(32),
+            canonical_store: store.primary.clone(),
+            build: BuildProvenance::of_this_binary(),
+            host_cpu_model: None,
+            statistics_level: store.budget.statistics_level.as_str(),
+            preferred_io_mode: store.budget.preferred_io_mode.as_str(),
+            page_cache_eviction: page_cache_eviction_label(store.evict_page_cache),
+            block_cache_bytes: store.budget.block_cache_bytes,
+        }
+    }
+}
+
 fn output_path(path: &Path, primary: &Path) -> Result<PathBuf, BenchError> {
     let name = path
         .file_name()

@@ -38,7 +38,7 @@ use super::schema::{
     POSTGRES_SEGMENTED_CONTRACT_IDENTITY, POSTGRES_SEGMENTED_SCHEMA_VERSION, validate_schema_name,
 };
 
-const SEGMENT_HEADER_LEN: usize = 128;
+pub(super) const SEGMENT_HEADER_LEN: usize = 128;
 const READER_RANGE_WINDOW_BLOCKS: u32 = 16;
 
 /// Pooler topology declared for concurrent reader connections.
@@ -187,14 +187,14 @@ pub struct PersistedValidationSummary {
     pub raw_blocks_verified: u64,
 }
 
-struct SegmentRowDescriptor {
-    start_height: BlockHeight,
-    end_height: BlockHeight,
-    artifact_schema_version: u16,
-    segment_sha256: [u8; 32],
-    index_sha256: [u8; 32],
-    segment_byte_len: u64,
-    header_bytes: [u8; SEGMENT_HEADER_LEN],
+pub(super) struct SegmentRowDescriptor {
+    pub(super) start_height: BlockHeight,
+    pub(super) end_height: BlockHeight,
+    pub(super) artifact_schema_version: u16,
+    pub(super) segment_sha256: [u8; 32],
+    pub(super) index_sha256: [u8; 32],
+    pub(super) segment_byte_len: u64,
+    pub(super) header_bytes: [u8; SEGMENT_HEADER_LEN],
 }
 
 struct ValidationCursor {
@@ -930,7 +930,7 @@ async fn fetch_block_hash_by_height_txn(
         .map_err(|err| candidate_error(format!("invalid segment end block hash: {err}")))
 }
 
-async fn fetch_settled_slice_txn(
+pub(super) async fn fetch_settled_slice_txn(
     txn: &Transaction<'_>,
     schema: &str,
     segment_kind: &str,
@@ -976,7 +976,9 @@ async fn fetch_settled_slice_client(
     Ok(slice)
 }
 
-fn parse_segment_descriptor(row: &tokio_postgres::Row) -> Result<SegmentRowDescriptor, BenchError> {
+pub(super) fn parse_segment_descriptor(
+    row: &tokio_postgres::Row,
+) -> Result<SegmentRowDescriptor, BenchError> {
     let start_h = BlockHeight::new(i64_to_u32(row.get(0), "start_height")?);
     let end_h = BlockHeight::new(i64_to_u32(row.get(1), "end_height")?);
     let schema_ver = u16::try_from(i32_to_u32(row.get(2), "artifact_schema_version")?)

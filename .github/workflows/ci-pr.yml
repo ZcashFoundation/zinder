@@ -290,6 +290,37 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 12
+      postgres17:
+        image: postgres:17.10-bookworm@sha256:9b18b78397054fce88a9552e9d5a3ad5bb7fd258c5b3cc1c5028e46373d6ea8f
+        env:
+          POSTGRES_DB: zinder_bench
+          POSTGRES_USER: zinder_bench
+          POSTGRES_PASSWORD: zinder_bench_ci_only
+          POSTGRES_INITDB_ARGS: --data-checksums --encoding=UTF8 --locale=C --auth-host=scram-sha-256
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready --username zinder_bench --dbname zinder_bench"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+      # Transaction-mode pooler in front of the PostgreSQL 18 service. No
+      # DB_NAME, so the wildcard entry forwards any database name.
+      pgbouncer:
+        image: edoburu/pgbouncer:v1.26.0-p0@sha256:b17551c776ef7e5769ef80b956d20f85e2fd25dd8912d31d58f782aad495b711
+        env:
+          DB_HOST: postgres
+          DB_PORT: "5432"
+          DB_USER: zinder_bench
+          DB_PASSWORD: zinder_bench_ci_only
+          POOL_MODE: transaction
+          AUTH_TYPE: scram-sha-256
+          MAX_PREPARED_STATEMENTS: "200"
+          DEFAULT_POOL_SIZE: "32"
+          MAX_CLIENT_CONN: "256"
+          ADMIN_USERS: zinder_bench
+        ports:
+          - 6432:5432
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -343,9 +374,26 @@ jobs:
             --bench "${NEXTEST_EXTRACTED}/target/debug/zinder-bench" \
             --writer "${RUNNER_TEMP}/nextest-archive/wallet-reader-fixture"
 
-      - name: Test (PostgreSQL driver)
+      - name: Test (PostgreSQL 18 driver)
         env:
           ZINDER_TEST_POSTGRES_DATABASE_URL: postgresql://zinder_bench:zinder_bench_ci_only@127.0.0.1:5432/zinder_bench
+        run: archived-nextest run --profile=ci-postgres --run-ignored=all -E 'package(=zinder-bench)'
+
+      # The segmented tests reject a reused schema, so the pooled run writes
+      # to its own database on the same PostgreSQL 18 server.
+      - name: Test (PostgreSQL 18 through PgBouncer)
+        env:
+          PGPASSWORD: zinder_bench_ci_only
+          ZINDER_TEST_POSTGRES_DATABASE_URL: postgresql://zinder_bench:zinder_bench_ci_only@127.0.0.1:5432/zinder_bench_pooled
+          ZINDER_TEST_POSTGRES_READER_DATABASE_URL: postgresql://zinder_bench:zinder_bench_ci_only@127.0.0.1:6432/zinder_bench_pooled
+        run: |
+          psql --host 127.0.0.1 --port 5432 --username zinder_bench --dbname zinder_bench \
+            --command 'CREATE DATABASE zinder_bench_pooled'
+          archived-nextest run --profile=ci-postgres --run-ignored=all -E 'package(=zinder-bench)'
+
+      - name: Test (PostgreSQL 17 driver)
+        env:
+          ZINDER_TEST_POSTGRES_DATABASE_URL: postgresql://zinder_bench:zinder_bench_ci_only@127.0.0.1:5433/zinder_bench
         run: archived-nextest run --profile=ci-postgres --run-ignored=all -E 'package(=zinder-bench)'
 
       - name: Test (consumer parity)

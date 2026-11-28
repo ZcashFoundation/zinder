@@ -1,11 +1,23 @@
 //! Compact-block range measurements through the admitted canonical secondary
 //! API and through the canonical reader `zinder-query` serves from.
+//!
+//! The default mode times fixed ranges ending at the READY tip. The
+//! range-streaming mode instead streams one contiguous ascending range from a
+//! start height to the tip with concurrent readers, the `RocksDB` baseline for
+//! the segmented `PostgreSQL` streaming gate.
 
-use std::sync::Arc;
+use std::{num::NonZeroU32, sync::Arc};
 
+use clap::Args;
 use serde::Serialize;
-use sha2::{Digest, Sha256};
-use zinder_bench::BenchError;
+use zinder_bench::{
+    BenchError,
+    compact_block_range_output::{CompactBlockRangeOutputEvidence, compact_block_range_output},
+    range_streaming::{
+        DEFAULT_RANGE_STREAMING_CHUNK_BLOCKS, RangeChunk, RangeChunkReader, RangeStreamingPlan,
+        RangeStreamingSummary, run_range_streaming,
+    },
+};
 use zinder_compat_lightwalletd::{BLOCK_RANGE_CHUNK_MAX_BYTES, BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES};
 use zinder_core::{BlockHeight, BlockHeightRange, CompactBlockArtifact};
 use zinder_query::{
@@ -20,17 +32,39 @@ use crate::rocksdb_read_bench::{
 };
 
 const RANGE_BLOCK_COUNTS: [u32; 3] = [128, 512, 1_024];
-const OUTPUT_DIGEST_DOMAIN: &[u8] = b"zinder-bench-compact-block-range-output-v2\0";
+const REPORT_FORMAT_VERSION: u16 = 5;
+
+/// CLI contract for `rocksdb-compact-block-range`.
+#[derive(Args)]
+pub(crate) struct CompactBlockRangeArgs {
+    #[command(flatten)]
+    pub(crate) store: ReadStoreArgs,
+    /// Stream one contiguous ascending range from this height to the READY
+    /// tip instead of timing the fixed ranges.
+    #[arg(long)]
+    streaming_start_height: Option<u32>,
+    /// Concurrent readers that each stream the complete range.
+    #[arg(long, default_value_t = 1, requires = "streaming_start_height")]
+    streaming_readers: u32,
+    /// Maximum blocks per streamed chunk.
+    #[arg(long, default_value_t = DEFAULT_RANGE_STREAMING_CHUNK_BLOCKS, requires = "streaming_start_height")]
+    streaming_chunk_blocks: u32,
+}
 
 #[derive(Serialize)]
 pub(crate) struct RocksDbCompactBlockRangeReport {
     contract_identity: &'static str,
     report_format_version: u16,
+    /// `fixed-cases` or `range-streaming`.
+    mode: &'static str,
+    /// Raw-blob retention persisted in the measured store, which fixes its stored module set.
+    raw_blob_retention: &'static str,
     #[serde(flatten)]
     environment: ReadEnvironment,
     ready_fence: ReadyFenceSummary,
     cases: Vec<CompactBlockRangeCase>,
     bounded_cases: Vec<CompactBlockRangeCase>,
+    range_streaming: Option<RangeStreamingSummary>,
 }
 
 #[derive(Serialize)]
@@ -67,16 +101,6 @@ struct CompactBlockRangeMeasurement {
     output: CompactBlockRangeOutputEvidence,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-struct CompactBlockRangeOutputEvidence {
-    block_count: u32,
-    first_height: u32,
-    last_height: u32,
-    stored_bytes: u64,
-    structured_artifact_bytes: u64,
-    digest_sha256: String,
-}
-
 #[derive(Clone, Copy)]
 struct RangeRead {
     block_count: u32,
@@ -85,9 +109,27 @@ struct RangeRead {
 }
 
 pub(crate) async fn run_rocksdb_compact_block_range(
-    args: &ReadStoreArgs,
+    args: &CompactBlockRangeArgs,
 ) -> Result<RocksDbCompactBlockRangeReport, BenchError> {
-    let (store, environment) = args.prepare()?;
+    let streaming = args
+        .streaming_start_height
+        .map(|start_height| {
+            Ok::<_, BenchError>((
+                BlockHeight::new(start_height),
+                nonzero(args.streaming_readers, "--streaming-readers")?,
+                nonzero(args.streaming_chunk_blocks, "--streaming-chunk-blocks")?,
+            ))
+        })
+        .transpose()?;
+    let (store, environment) = args.store.prepare()?;
+    if let Some((start_height, readers, chunk_blocks)) = streaming {
+        return run_range_streaming_mode(
+            &store,
+            environment,
+            (start_height, readers, chunk_blocks),
+        )
+        .await;
+    }
     let mut ready = None;
     let mut cases = Vec::new();
     for block_count in RANGE_BLOCK_COUNTS {
@@ -115,11 +157,82 @@ pub(crate) async fn run_rocksdb_compact_block_range(
     let ready = ready.ok_or_else(|| BenchError::report_format("no compact-block cases"))?;
     Ok(RocksDbCompactBlockRangeReport {
         contract_identity: "rocksdb-compact-block-range",
-        report_format_version: 4,
+        report_format_version: REPORT_FORMAT_VERSION,
+        mode: "fixed-cases",
+        raw_blob_retention: store.raw_blob_retention.as_kebab_case(),
         environment,
         ready_fence: ready.into(),
         cases,
         bounded_cases,
+        range_streaming: None,
+    })
+}
+
+fn nonzero(count: u32, flag: &str) -> Result<NonZeroU32, BenchError> {
+    NonZeroU32::new(count)
+        .ok_or_else(|| BenchError::invalid_argument(format!("{flag} must be greater than zero")))
+}
+
+/// One streaming reader sharing the process-wide canonical reader, as
+/// concurrent `zinder-query` requests do.
+struct RocksDbRangeChunkReader {
+    reader: Arc<RocksDbCanonicalReader>,
+}
+
+impl RangeChunkReader for RocksDbRangeChunkReader {
+    async fn read_chunk(&mut self, range: BlockHeightRange) -> Result<RangeChunk, BenchError> {
+        let reader = Arc::clone(&self.reader);
+        let blocks = tokio::task::spawn_blocking(move || {
+            read_on_blocking_thread(reader.compact_blocks_in_range(range))
+        })
+        .await
+        .map_err(|error| BenchError::canonical_read(error.to_string()))?
+        .map_err(|error| BenchError::canonical_read(error.to_string()))?;
+        Ok(RangeChunk {
+            blocks,
+            fetched_bytes: 0,
+        })
+    }
+}
+
+async fn run_range_streaming_mode(
+    store: &ReadStore,
+    environment: ReadEnvironment,
+    (start_height, reader_count, chunk_blocks): (BlockHeight, NonZeroU32, NonZeroU32),
+) -> Result<RocksDbCompactBlockRangeReport, BenchError> {
+    let (secondary, _open_seconds) = store.open("range-streaming", None)?;
+    let ready = secondary.ready_evidence();
+    if start_height < ready.first_retained_block.height {
+        return Err(BenchError::invalid_argument(
+            "--streaming-start-height precedes the retained canonical history",
+        ));
+    }
+    let plan = RangeStreamingPlan::new(
+        start_height,
+        ready.visible_tip.height,
+        reader_count,
+        chunk_blocks,
+    )?;
+    let reader = Arc::new(
+        RocksDbCanonicalReader::new(secondary)
+            .map_err(|error| BenchError::canonical_read(error.to_string()))?,
+    );
+    let readers = (0..reader_count.get())
+        .map(|_| RocksDbRangeChunkReader {
+            reader: Arc::clone(&reader),
+        })
+        .collect();
+    let summary = run_range_streaming(plan, readers).await?;
+    Ok(RocksDbCompactBlockRangeReport {
+        contract_identity: "rocksdb-compact-block-range",
+        report_format_version: REPORT_FORMAT_VERSION,
+        mode: "range-streaming",
+        raw_blob_retention: store.raw_blob_retention.as_kebab_case(),
+        environment,
+        ready_fence: ready.into(),
+        cases: Vec::new(),
+        bounded_cases: Vec::new(),
+        range_streaming: Some(summary),
     })
 }
 
@@ -285,167 +398,14 @@ fn range_ending_at_ready_tip(
     ))
 }
 
-fn compact_block_range_output(
-    blocks: &[CompactBlockArtifact],
-    range: BlockHeightRange,
-    expected_block_count: u32,
-) -> Result<CompactBlockRangeOutputEvidence, BenchError> {
-    let observed_count = u32::try_from(blocks.len())
-        .map_err(|_| BenchError::report_format("compact-block range exceeds u32::MAX rows"))?;
-    if observed_count != expected_block_count {
-        return Err(BenchError::report_format(format!(
-            "compact-block range returned {observed_count} rows; expected {expected_block_count}"
-        )));
-    }
-
-    let mut digest = StructuredArtifactDigest::new();
-    let mut stored_bytes = 0_u64;
-    for (height, block) in range.into_iter().zip(blocks) {
-        if block.height() != height {
-            return Err(BenchError::report_format(format!(
-                "compact-block range returned height {} where {} was expected",
-                block.height().value(),
-                height.value()
-            )));
-        }
-        digest.update_block(block)?;
-        stored_bytes += u64::try_from(zinder_store::encode_compact_block_artifact(block).len())
-            .map_err(|_| {
-                BenchError::report_format("stored compact block exceeds u64::MAX bytes")
-            })?;
-    }
-
-    Ok(CompactBlockRangeOutputEvidence {
-        block_count: observed_count,
-        first_height: range.start.value(),
-        last_height: range.end.value(),
-        stored_bytes,
-        structured_artifact_bytes: digest.structured_artifact_bytes,
-        digest_sha256: hex::encode(digest.hasher.finalize()),
-    })
-}
-
-struct StructuredArtifactDigest {
-    hasher: Sha256,
-    structured_artifact_bytes: u64,
-}
-
-impl StructuredArtifactDigest {
-    fn new() -> Self {
-        let mut hasher = Sha256::new();
-        hasher.update(OUTPUT_DIGEST_DOMAIN);
-        Self {
-            hasher,
-            structured_artifact_bytes: 0,
-        }
-    }
-
-    fn update(&mut self, bytes: &[u8]) -> Result<(), BenchError> {
-        let byte_count = u64::try_from(bytes.len()).map_err(|_| {
-            BenchError::report_format("structured compact-block field exceeds u64::MAX bytes")
-        })?;
-        self.structured_artifact_bytes = self
-            .structured_artifact_bytes
-            .checked_add(byte_count)
-            .ok_or_else(|| {
-                BenchError::report_format("structured compact-block byte total exceeds u64::MAX")
-            })?;
-        self.hasher.update(bytes);
-        Ok(())
-    }
-
-    fn update_count(&mut self, count: usize) -> Result<(), BenchError> {
-        let count = u64::try_from(count).map_err(|_| {
-            BenchError::report_format("structured compact-block count exceeds u64::MAX")
-        })?;
-        self.update(&count.to_be_bytes())
-    }
-
-    fn update_block(&mut self, block: &CompactBlockArtifact) -> Result<(), BenchError> {
-        self.update(&block.height().value().to_be_bytes())?;
-        self.update(&block.block_hash().as_bytes())?;
-        self.update(&block.previous_block_hash().as_bytes())?;
-        self.update(&block.time().to_be_bytes())?;
-        let metadata = block.chain_metadata();
-        self.update(&metadata.sapling_commitment_tree_size.to_be_bytes())?;
-        self.update(&metadata.orchard_commitment_tree_size.to_be_bytes())?;
-        self.update(&metadata.ironwood_commitment_tree_size.to_be_bytes())?;
-        self.update_count(block.transactions().len())?;
-        for transaction in block.transactions() {
-            self.update(&transaction.index.to_be_bytes())?;
-            self.update(&transaction.transaction_id.as_bytes())?;
-            match transaction.data.fee_zat {
-                Some(fee_zat) => {
-                    self.update(&[1])?;
-                    self.update(&fee_zat.to_be_bytes())?;
-                }
-                None => self.update(&[0])?,
-            }
-            self.update_count(transaction.data.sapling_spends.len())?;
-            for spend in &transaction.data.sapling_spends {
-                self.update(&spend.nullifier)?;
-            }
-            self.update_count(transaction.data.sapling_outputs.len())?;
-            for output in &transaction.data.sapling_outputs {
-                self.update(&output.commitment)?;
-                self.update(&output.ephemeral_key)?;
-                self.update(&output.ciphertext)?;
-            }
-            self.update_count(transaction.data.orchard_actions.len())?;
-            for action in &transaction.data.orchard_actions {
-                self.update(&action.nullifier)?;
-                self.update(&action.commitment)?;
-                self.update(&action.ephemeral_key)?;
-                self.update(&action.ciphertext)?;
-            }
-            self.update_count(transaction.data.ironwood_actions.len())?;
-            for action in &transaction.data.ironwood_actions {
-                self.update(&action.nullifier)?;
-                self.update(&action.commitment)?;
-                self.update(&action.ephemeral_key)?;
-                self.update(&action.ciphertext)?;
-            }
-            self.update_count(transaction.data.transparent_inputs.len())?;
-            for input in &transaction.data.transparent_inputs {
-                self.update(&input.previous_transaction_id.as_bytes())?;
-                self.update(&input.previous_output_index.to_be_bytes())?;
-            }
-            self.update_count(transaction.data.transparent_outputs.len())?;
-            for output in &transaction.data.transparent_outputs {
-                self.update(&output.value_zat.to_be_bytes())?;
-                self.update_count(output.script_pub_key.len())?;
-                self.update(&output.script_pub_key)?;
-            }
-        }
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use zinder_core::{
-        BlockHash, BlockId, CompactBlockArtifact, CompactChainMetadata, CompactSaplingOutput,
-        CompactSaplingSpend, CompactShieldedAction, CompactTransaction, CompactTransactionData,
-        CompactTransparentInput, CompactTransparentOutput, TransactionId,
+    use std::num::NonZeroU32;
+
+    use super::{
+        BenchError, BlockHeight, BlockHeightRange, ReadStore, compact_block_range_output,
+        run_range_streaming_mode,
     };
-
-    use super::{BenchError, BlockHeight, BlockHeightRange, ReadStore, compact_block_range_output};
-
-    fn empty_block(height: u32, hash_byte: u8, parent_byte: u8, time: u32) -> CompactBlockArtifact {
-        CompactBlockArtifact::empty(
-            BlockId::new(
-                BlockHeight::new(height),
-                BlockHash::from_bytes([hash_byte; 32]),
-            ),
-            BlockHash::from_bytes([parent_byte; 32]),
-            time,
-            CompactChainMetadata {
-                sapling_commitment_tree_size: 0,
-                orchard_commitment_tree_size: 0,
-                ironwood_commitment_tree_size: 0,
-            },
-        )
-    }
 
     /// The canonical-reader measurement reads only a secondary at the READY
     /// fence the direct measurement read, so a writer that moved between the
@@ -620,89 +580,71 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn output_digest_binds_order_identity_time_and_metadata()
+    /// Every streaming reader returns the canonical compact blocks from the
+    /// start height through the READY tip, so the output digest equals the
+    /// digest of the chain's own compact blocks over that range.
+    #[tokio::test]
+    async fn range_streaming_returns_the_canonical_blocks_to_every_reader()
     -> Result<(), Box<dyn std::error::Error>> {
-        let first = empty_block(10, 1, 0, 100);
-        let second = empty_block(11, 4, 1, 101);
-        let range = BlockHeightRange::inclusive(BlockHeight::new(10), BlockHeight::new(11));
-
-        let evidence = compact_block_range_output(&[first.clone(), second.clone()], range, 2)?;
-        let repeated = compact_block_range_output(&[first, second], range, 2)?;
-        let changed = compact_block_range_output(
-            &[empty_block(10, 1, 0, 100), empty_block(11, 4, 1, 102)],
-            range,
-            2,
+        let chain = zinder_testkit::ChainFixture::new(zinder_core::Network::ZcashRegtest)
+            .with_raw_blob_retention(zinder_store::RawBlobRetention::None)
+            .extend_blocks(7);
+        let activations = zinder_testkit::sample_regtest_upgrade_activations();
+        let writer = zinder_testkit::CanonicalWriterFixture::publish(
+            &zinder_testkit::CanonicalBaseline::new(&chain),
+            &activations,
         )?;
+        let scratch = tempfile::TempDir::new()?;
+        let store = ReadStore {
+            primary: writer.canonical_primary_path().to_path_buf(),
+            secondary_root: scratch.path().into(),
+            activations,
+            reorg_policy: writer.canonical_primary()?.reorg_policy(),
+            raw_blob_retention: zinder_store::RawBlobRetention::None,
+            budget: zinder_store::RocksDbResourceBudget::canonical_reader_defaults(),
+            evict_page_cache: false,
+        };
+        let readers = NonZeroU32::new(3).ok_or("three readers")?;
+        let chunk = NonZeroU32::new(2).ok_or("two-block chunks")?;
+        let report = run_range_streaming_mode(
+            &store,
+            sample_environment(&store),
+            (BlockHeight::new(2), readers, chunk),
+        )
+        .await?;
+        let streamed = report.range_streaming.ok_or("streaming summary present")?;
+        let tip = BlockHeight::new(streamed.end_height);
+        let expected_blocks: Vec<_> = chain
+            .compact_block_artifacts()
+            .into_iter()
+            .filter(|block| block.height() >= BlockHeight::new(2) && block.height() <= tip)
+            .collect();
+        let expected_count = u32::try_from(expected_blocks.len())?;
+        let oracle = compact_block_range_output(
+            &expected_blocks,
+            BlockHeightRange::inclusive(BlockHeight::new(2), tip),
+            expected_count,
+        )?;
+        assert_eq!(streamed.output, oracle);
+        assert_eq!(streamed.reader_count, 3);
+        assert_eq!(streamed.readers.len(), 3);
+        assert!(report.cases.is_empty() && report.bounded_cases.is_empty());
+        assert_eq!(report.mode, "range-streaming");
 
-        assert_eq!(evidence, repeated);
-        assert_ne!(evidence, changed);
-        assert_eq!(evidence.structured_artifact_bytes, 184);
+        let before_history = run_range_streaming_mode(
+            &store,
+            sample_environment(&store),
+            (BlockHeight::new(0), readers, chunk),
+        )
+        .await;
+        assert!(matches!(
+            before_history,
+            Err(BenchError::InvalidArgument { .. })
+        ));
         Ok(())
     }
 
-    #[test]
-    fn output_digest_binds_every_transaction_field() -> Result<(), Box<dyn std::error::Error>> {
-        let block = structured_block(0x51)?;
-        let changed = structured_block(0x52)?;
-        let range = BlockHeightRange::inclusive(BlockHeight::new(10), BlockHeight::new(10));
-
-        let evidence = compact_block_range_output(&[block], range, 1)?;
-        let changed = compact_block_range_output(&[changed], range, 1)?;
-
-        assert_ne!(evidence.digest_sha256, changed.digest_sha256);
-        assert_eq!(
-            evidence.structured_artifact_bytes,
-            changed.structured_artifact_bytes
-        );
-        Ok(())
-    }
-
-    fn structured_block(
-        script_byte: u8,
-    ) -> Result<CompactBlockArtifact, Box<dyn std::error::Error>> {
-        Ok(CompactBlockArtifact::new(
-            BlockId::new(BlockHeight::new(10), BlockHash::from_bytes([1; 32])),
-            BlockHash::from_bytes([0; 32]),
-            100,
-            vec![CompactTransaction {
-                index: 0,
-                transaction_id: TransactionId::from_bytes([2; 32]),
-                data: CompactTransactionData {
-                    fee_zat: Some(1_000),
-                    sapling_spends: vec![CompactSaplingSpend { nullifier: [3; 32] }],
-                    sapling_outputs: vec![CompactSaplingOutput {
-                        commitment: [4; 32],
-                        ephemeral_key: [5; 32],
-                        ciphertext: [6; 52],
-                    }],
-                    orchard_actions: vec![CompactShieldedAction {
-                        nullifier: [7; 32],
-                        commitment: [8; 32],
-                        ephemeral_key: [9; 32],
-                        ciphertext: [10; 52],
-                    }],
-                    ironwood_actions: vec![CompactShieldedAction {
-                        nullifier: [11; 32],
-                        commitment: [12; 32],
-                        ephemeral_key: [13; 32],
-                        ciphertext: [14; 52],
-                    }],
-                    transparent_inputs: vec![CompactTransparentInput {
-                        previous_transaction_id: TransactionId::from_bytes([15; 32]),
-                        previous_output_index: 1,
-                    }],
-                    transparent_outputs: vec![CompactTransparentOutput {
-                        value_zat: 500,
-                        script_pub_key: vec![script_byte],
-                    }],
-                },
-            }],
-            CompactChainMetadata {
-                sapling_commitment_tree_size: 1,
-                orchard_commitment_tree_size: 2,
-                ironwood_commitment_tree_size: 3,
-            },
-        )?)
+    fn sample_environment(store: &ReadStore) -> crate::rocksdb_read_bench::ReadEnvironment {
+        crate::rocksdb_read_bench::ReadEnvironment::for_tests(store)
     }
 }

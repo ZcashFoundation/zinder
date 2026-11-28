@@ -18,16 +18,17 @@ use zinder_bench::{
         RocksDbCanonicalReplayConfig, run_rocksdb_canonical_replay_storage,
     },
     capture::measure_fixture_blocks,
+    compact_block_range_output::{CompactBlockRangeOutputEvidence, compact_block_range_output},
     fixture::{
         FIXTURE_CONTRACT_IDENTITY, FIXTURE_FORMAT_VERSION, FixtureManifest, FixtureNodeSource,
         SubtreeRootSet, write_segment,
     },
     postgres_segmented::{
-        PostgresSegmentedConfig,
+        PostgresSegmentedConfig, RangeStreamingConfig,
         database::{close_postgres, connect_postgres},
         loader::{
-            BulkStreamConfig, PendingSealTransition, TipCommitPayload, WriterFenceHandle,
-            acquire_post_finalize_writer_term, execute_streaming_bulk_load,
+            BulkStreamConfig, PendingSealTransition, StreamingPrepareState, TipCommitPayload,
+            WriterFenceHandle, acquire_post_finalize_writer_term, execute_streaming_bulk_load,
             persist_sealed_tail_transition, persist_tip_block_in_txn,
             prepare_block_range_from_source,
         },
@@ -42,12 +43,12 @@ use zinder_bench::{
     },
     report::{
         FixtureSummary, PostgresSegmentedReportInputs, PostgresSegmentedRuntimeEvidence,
-        build_postgres_segmented_storage_report,
+        PostgresSegmentedStreamingBaselineInput, build_postgres_segmented_storage_report,
     },
     rss::peak_rss,
 };
 use zinder_core::{
-    BlockHeight, Network, NetworkUpgradeActivations, UnixTimestampMillis,
+    BlockHeight, BlockHeightRange, Network, NetworkUpgradeActivations, UnixTimestampMillis,
     wire::encode_zinder_native_chain_name,
 };
 use zinder_source::SourceBlock;
@@ -207,6 +208,7 @@ async fn postgres_segmented_matches_rocksdb_digest_and_rejects_schema_reuse() ->
         tip_follow_blocks: Some(6),
         concurrent_readers: 4,
         mempool_churn_txs_per_block: 4,
+        range_streaming: None,
     };
 
     let run_started = UnixTimestampMillis::now().value();
@@ -276,6 +278,7 @@ async fn verify_compact_report_and_schema_reuse(ctx: CompactVerificationContext<
         PostgresSegmentedReportInputs {
             run: ctx.seg_run,
             baseline: None,
+            streaming_baseline: None,
             runtime_evidence: PostgresSegmentedRuntimeEvidence {
                 database_image_reference: None,
                 pooler_image_reference: None,
@@ -427,6 +430,147 @@ async fn assert_wallet_utxo_spent_and_live_counts(
     Ok(())
 }
 
+/// Positions every fixture block once and returns the output evidence a
+/// correct engine must stream for `range`.
+async fn fixture_compact_block_oracle(
+    fixture_path: &Path,
+    range: BlockHeightRange,
+) -> Result<CompactBlockRangeOutputEvidence> {
+    let manifest = FixtureManifest::read(fixture_path)?;
+    let source = FixtureNodeSource::open(fixture_path, &manifest)?;
+    let mut prepare_state = StreamingPrepareState::new(
+        manifest.activations_typed()?,
+        false,
+        BlockHeight::new(manifest.from_height),
+    );
+    let prepared = prepare_block_range_from_source(
+        &source,
+        &mut prepare_state,
+        manifest.from_height,
+        manifest.to_height,
+    )
+    .await?;
+    let blocks: Vec<_> = prepared
+        .into_iter()
+        .filter(|block| block.height >= range.start && block.height <= range.end)
+        .map(|block| block.compact_block)
+        .collect();
+    let count = u32::try_from(blocks.len())?;
+    Ok(compact_block_range_output(&blocks, range, count)?)
+}
+
+/// Report inputs carrying no provenance, resource partition, or baseline.
+fn bare_report_inputs(
+    run: zinder_bench::postgres_segmented::PostgresSegmentedRunReport,
+) -> PostgresSegmentedReportInputs {
+    PostgresSegmentedReportInputs {
+        run,
+        baseline: None,
+        streaming_baseline: None,
+        runtime_evidence: PostgresSegmentedRuntimeEvidence {
+            database_image_reference: None,
+            pooler_image_reference: None,
+            client_cpu_limit_cores: None,
+            client_memory_limit_bytes: None,
+            database_cpu_limit_cores: None,
+            database_memory_limit_bytes: None,
+            pooler_cpu_limit_cores: None,
+            pooler_memory_limit_bytes: None,
+        },
+        benchmark_client_peak_rss: peak_rss(),
+        software_revision: None,
+        trial_id: None,
+        fixture_cache_policy: None,
+        run_started_at_unix_millis: UnixTimestampMillis::now().value(),
+        run_completed_at_unix_millis: UnixTimestampMillis::now().value(),
+        runner_id: None,
+        cpu_limit_cores: None,
+        memory_limit_bytes: None,
+        storage_class: None,
+        image_reference: None,
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh disposable PostgreSQL database"]
+async fn postgres_segmented_streams_a_contiguous_range_matching_the_fixture_oracle() -> Result<()> {
+    let database_url = std::env::var(DATABASE_URL_ENV)
+        .map_err(|_| eyre!("set {DATABASE_URL_ENV} to a fresh disposable database"))?;
+    let reader_url = std::env::var(READER_DATABASE_URL_ENV).ok();
+    let reader_mode = if reader_url.is_some() {
+        ReaderConnectionMode::PgbouncerTransaction
+    } else {
+        ReaderConnectionMode::Direct
+    };
+    let fixture_dir = write_segmented_regtest_fixture(12)?;
+    let streaming = RangeStreamingConfig {
+        start_height: BlockHeight::new(2),
+        reader_count: NonZeroU32::new(3).ok_or_else(|| eyre!("three readers"))?,
+        chunk_blocks: NonZeroU32::new(4).ok_or_else(|| eyre!("four-block chunks"))?,
+    };
+    let run = run_postgres_segmented_benchmark(PostgresSegmentedConfig {
+        fixture_directory: fixture_dir.path().to_path_buf(),
+        database_url,
+        reader_database_url: reader_url,
+        schema_name: "zinder_bench_seg_stream".to_owned(),
+        reader_mode,
+        full_blocks: false,
+        max_segment_bytes: MAX_SETTLED_SEGMENT_BYTES,
+        settled_segment_blocks: 3,
+        live_tail_max_blocks: 3,
+        tip_follow_blocks: Some(0),
+        concurrent_readers: 0,
+        mempool_churn_txs_per_block: 0,
+        range_streaming: Some(streaming),
+    })
+    .await?;
+    let streamed = run
+        .range_streaming
+        .clone()
+        .ok_or_else(|| eyre!("streaming summary must be present"))?;
+    let range = BlockHeightRange::inclusive(BlockHeight::new(2), BlockHeight::new(12));
+    let oracle = fixture_compact_block_oracle(fixture_dir.path(), range).await?;
+    assert_eq!(streamed.output, oracle);
+    assert_eq!(streamed.readers.len(), 3);
+    assert!(
+        streamed
+            .readers
+            .iter()
+            .all(|reader| reader.fetched_bytes > 0)
+    );
+    assert_eq!(streamed.chunk_latencies_ms.sample_count, 9);
+
+    let manifest = FixtureManifest::read(fixture_dir.path())?;
+    let fixture_summary = FixtureSummary::try_from(&manifest)?;
+    let streaming_baseline = PostgresSegmentedStreamingBaselineInput {
+        fixture_manifest_sha256: fixture_summary.digest_sha256.clone(),
+        full_blocks: false,
+        start_height: 2,
+        end_height: 12,
+        reader_count: 3,
+        chunk_blocks: 4,
+        per_reader_blocks_per_second_mean: streamed.per_reader_blocks_per_second_mean / 2.0,
+        per_reader_bytes_per_second_mean: streamed.per_reader_bytes_per_second_mean / 2.0,
+        output_block_count: oracle.block_count,
+        output_digest_sha256: oracle.digest_sha256,
+    };
+    let mut inputs = bare_report_inputs(run);
+    inputs.streaming_baseline = Some(streaming_baseline);
+    let report = build_postgres_segmented_storage_report(fixture_summary, inputs);
+    report.validate()?;
+    let gate = &report
+        .postgres_segmented_storage()
+        .ok_or_else(|| eyre!("expected segmented report variant"))?
+        .adr0004_gate_evaluation;
+    assert_eq!(gate.streaming_output_digest_matches_rocksdb, Some(true));
+    assert_eq!(gate.streaming_throughput_gate_passed, Some(true));
+    assert!(
+        gate.streaming_throughput_ratio_vs_rocksdb
+            .is_some_and(|ratio| (ratio - 2.0).abs() < 1e-9)
+    );
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires a fresh disposable PostgreSQL database"]
 async fn postgres_segmented_full_blocks_verifies_raw_block_segments() -> Result<()> {
@@ -447,6 +591,7 @@ async fn postgres_segmented_full_blocks_verifies_raw_block_segments() -> Result<
         tip_follow_blocks: Some(4),
         concurrent_readers: 2,
         mempool_churn_txs_per_block: 2,
+        range_streaming: None,
     })
     .await?;
 
@@ -461,6 +606,7 @@ async fn postgres_segmented_full_blocks_verifies_raw_block_segments() -> Result<
         PostgresSegmentedReportInputs {
             run: run_report,
             baseline: None,
+            streaming_baseline: None,
             runtime_evidence: PostgresSegmentedRuntimeEvidence {
                 database_image_reference: None,
                 pooler_image_reference: None,

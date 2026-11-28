@@ -2,6 +2,7 @@
 
 use std::{
     env, fs,
+    num::NonZeroU32,
     path::{Path, PathBuf},
 };
 
@@ -10,7 +11,7 @@ use zinder_bench::{
     BenchError,
     fixture::FixtureManifest,
     postgres_segmented::{
-        PostgresSegmentedConfig,
+        PostgresSegmentedConfig, RangeStreamingConfig,
         reader::ReaderConnectionMode,
         run_postgres_segmented_benchmark,
         schema::{
@@ -18,15 +19,20 @@ use zinder_bench::{
             DEFAULT_SETTLED_SEGMENT_BLOCKS, MAX_SETTLED_SEGMENT_BYTES,
         },
     },
+    range_streaming::DEFAULT_RANGE_STREAMING_CHUNK_BLOCKS,
     report::{
         BenchmarkReport, FixtureCachePolicy, FixtureSummary, PostgresSegmentedBaselineInput,
         PostgresSegmentedReportInputs, PostgresSegmentedRuntimeEvidence,
-        build_postgres_segmented_storage_report, is_immutable_image_reference,
-        is_valid_benchmark_trial_id,
+        PostgresSegmentedStreamingBaselineInput, build_postgres_segmented_storage_report,
+        is_immutable_image_reference, is_valid_benchmark_trial_id,
     },
     rss::peak_rss,
 };
-use zinder_core::UnixTimestampMillis;
+use zinder_core::{BlockHeight, UnixTimestampMillis};
+
+/// Report contract and format the streaming baseline parser accepts.
+const ROCKSDB_COMPACT_BLOCK_RANGE_CONTRACT: &str = "rocksdb-compact-block-range";
+const ROCKSDB_COMPACT_BLOCK_RANGE_STREAMING_FORMAT_VERSION: u64 = 5;
 
 const DEFAULT_POSTGRES_DATABASE_URL_ENV: &str = "ZINDER_BENCH_POSTGRES_DATABASE_URL";
 
@@ -92,6 +98,18 @@ pub(super) struct PostgresSegmentedArgs {
     /// Optional `RocksDB` lifecycle baseline report JSON (`rocksdb-storage-lifecycle`) matching the fixture network, range, retention, and canonical-plus-wallet scope for ADR-0004 Decision 7 build/storage comparison.
     #[arg(long)]
     rocksdb_baseline_report: Option<PathBuf>,
+    /// First height of the long-range streaming measurement; the range ends at the persisted tip.
+    #[arg(long)]
+    streaming_start_height: Option<u32>,
+    /// Concurrent readers that each stream the complete range.
+    #[arg(long, default_value_t = 1, requires = "streaming_start_height")]
+    streaming_readers: u32,
+    /// Maximum blocks per streamed chunk, each read in one short read-only transaction.
+    #[arg(long, default_value_t = DEFAULT_RANGE_STREAMING_CHUNK_BLOCKS, requires = "streaming_start_height")]
+    streaming_chunk_blocks: u32,
+    /// Optional `rocksdb-compact-block-range` streaming report over the same fixture, range, reader count, and chunk size.
+    #[arg(long, requires = "streaming_start_height")]
+    rocksdb_streaming_baseline_report: Option<PathBuf>,
     /// CPU limit applied to the benchmark client container, in logical cores.
     #[arg(long)]
     client_cpu_limit_cores: Option<f64>,
@@ -166,19 +184,7 @@ pub(super) async fn run_postgres_segmented_cli(
     validate_cli_provenance_and_partitions(&args, run_started_at_unix_millis)?;
     let manifest = FixtureManifest::read(&args.fixture)?;
     let fixture_summary = FixtureSummary::try_from(&manifest)?;
-    let baseline = args
-        .rocksdb_baseline_report
-        .as_deref()
-        .map(|path| {
-            read_rocksdb_baseline_report(
-                path,
-                &BaselineExpectation {
-                    fixture: &fixture_summary,
-                    full_blocks: args.full_blocks,
-                },
-            )
-        })
-        .transpose()?;
+    let baselines = read_baselines(&args, &fixture_summary)?;
 
     let writer_url = read_env_url(&args.database_url_env, "--database-url-env")?;
     let reader_url = args
@@ -188,10 +194,10 @@ pub(super) async fn run_postgres_segmented_cli(
         .transpose()?;
 
     let run_report = run_postgres_segmented_benchmark(PostgresSegmentedConfig {
-        fixture_directory: args.fixture,
+        fixture_directory: args.fixture.clone(),
         database_url: writer_url,
         reader_database_url: reader_url,
-        schema_name: args.schema,
+        schema_name: args.schema.clone(),
         reader_mode: args.reader_mode.into(),
         full_blocks: args.full_blocks,
         max_segment_bytes: args.max_segment_bytes,
@@ -200,12 +206,78 @@ pub(super) async fn run_postgres_segmented_cli(
         tip_follow_blocks: args.tip_follow_blocks,
         concurrent_readers: args.concurrent_readers,
         mempool_churn_txs_per_block: args.mempool_churn_txs_per_block,
+        range_streaming: baselines.range_streaming,
     })
     .await?;
+    require_streaming_digest_parity(&run_report, baselines.streaming_baseline.as_ref())?;
 
-    let inputs = PostgresSegmentedReportInputs {
-        run: run_report,
+    let report_path = args.report.clone();
+    let inputs = report_inputs(args, run_report, baselines, run_started_at_unix_millis);
+    let report = build_postgres_segmented_storage_report(fixture_summary, inputs);
+    report.validate()?;
+    Ok(PostgresSegmentedCommandOutput {
+        report,
+        report_path,
+    })
+}
+
+/// Baselines and streaming configuration validated before any database work.
+struct ValidatedBaselines {
+    baseline: Option<PostgresSegmentedBaselineInput>,
+    streaming_baseline: Option<PostgresSegmentedStreamingBaselineInput>,
+    range_streaming: Option<RangeStreamingConfig>,
+}
+
+fn read_baselines(
+    args: &PostgresSegmentedArgs,
+    fixture_summary: &FixtureSummary,
+) -> Result<ValidatedBaselines, BenchError> {
+    let baseline = args
+        .rocksdb_baseline_report
+        .as_deref()
+        .map(|path| {
+            read_rocksdb_baseline_report(
+                path,
+                &BaselineExpectation {
+                    fixture: fixture_summary,
+                    full_blocks: args.full_blocks,
+                },
+            )
+        })
+        .transpose()?;
+    let range_streaming = streaming_config(args)?;
+    let streaming_baseline = args
+        .rocksdb_streaming_baseline_report
+        .as_deref()
+        .zip(range_streaming)
+        .map(|(path, streaming)| {
+            read_rocksdb_streaming_baseline_report(
+                path,
+                &StreamingBaselineExpectation {
+                    fixture: fixture_summary,
+                    full_blocks: args.full_blocks,
+                    streaming,
+                },
+            )
+        })
+        .transpose()?;
+    Ok(ValidatedBaselines {
         baseline,
+        streaming_baseline,
+        range_streaming,
+    })
+}
+
+fn report_inputs(
+    args: PostgresSegmentedArgs,
+    run: zinder_bench::postgres_segmented::PostgresSegmentedRunReport,
+    baselines: ValidatedBaselines,
+    run_started_at_unix_millis: u64,
+) -> PostgresSegmentedReportInputs {
+    PostgresSegmentedReportInputs {
+        run,
+        baseline: baselines.baseline,
+        streaming_baseline: baselines.streaming_baseline,
         runtime_evidence: PostgresSegmentedRuntimeEvidence {
             database_image_reference: args.database_image_reference,
             pooler_image_reference: args.pooler_image_reference,
@@ -227,14 +299,44 @@ pub(super) async fn run_postgres_segmented_cli(
         memory_limit_bytes: args.memory_limit_bytes,
         storage_class: args.storage_class,
         image_reference: args.image_reference,
-    };
+    }
+}
 
-    let report = build_postgres_segmented_storage_report(fixture_summary, inputs);
-    report.validate()?;
-    Ok(PostgresSegmentedCommandOutput {
-        report,
-        report_path: args.report,
-    })
+fn streaming_config(
+    args: &PostgresSegmentedArgs,
+) -> Result<Option<RangeStreamingConfig>, BenchError> {
+    let Some(start_height) = args.streaming_start_height else {
+        return Ok(None);
+    };
+    let reader_count = NonZeroU32::new(args.streaming_readers).ok_or_else(|| {
+        BenchError::invalid_argument("--streaming-readers must be greater than zero")
+    })?;
+    let chunk_blocks = NonZeroU32::new(args.streaming_chunk_blocks).ok_or_else(|| {
+        BenchError::invalid_argument("--streaming-chunk-blocks must be greater than zero")
+    })?;
+    Ok(Some(RangeStreamingConfig {
+        start_height: BlockHeight::new(start_height),
+        reader_count,
+        chunk_blocks,
+    }))
+}
+
+/// Fails the run when both engines streamed the same range but returned
+/// different blocks: the throughput ratio would then compare unequal work.
+fn require_streaming_digest_parity(
+    run: &zinder_bench::postgres_segmented::PostgresSegmentedRunReport,
+    baseline: Option<&PostgresSegmentedStreamingBaselineInput>,
+) -> Result<(), BenchError> {
+    let (Some(streamed), Some(base)) = (run.range_streaming.as_ref(), baseline) else {
+        return Ok(());
+    };
+    if streamed.output.digest_sha256 != base.output_digest_sha256 {
+        return Err(BenchError::report_format(format!(
+            "PostgreSQL streamed output digest {} differs from the RocksDB baseline digest {} over the same range",
+            streamed.output.digest_sha256, base.output_digest_sha256
+        )));
+    }
+    Ok(())
 }
 
 fn validate_cli_provenance_and_partitions(
@@ -447,6 +549,12 @@ struct BaselineExpectation<'a> {
     full_blocks: bool,
 }
 
+struct StreamingBaselineExpectation<'a> {
+    fixture: &'a FixtureSummary,
+    full_blocks: bool,
+    streaming: RangeStreamingConfig,
+}
+
 fn json_req_f64(doc: &serde_json::Value, ptr: &str) -> Result<f64, BenchError> {
     let number = doc
         .pointer(ptr)
@@ -559,7 +667,6 @@ fn parse_rocksdb_lifecycle_baseline(
     Ok(PostgresSegmentedBaselineInput {
         build_seconds: Some(total_secs),
         storage_bytes: Some(total_bytes),
-        streaming_blocks_per_second: None,
         network: expected.fixture.network.clone(),
         first_height: expected.fixture.from_height,
         tip_height: expected.fixture.to_height,
@@ -572,6 +679,100 @@ fn parse_rocksdb_lifecycle_baseline(
         full_blocks: false,
         includes_wallet_projection: true,
     })
+}
+
+fn read_rocksdb_streaming_baseline_report(
+    path: &Path,
+    expected: &StreamingBaselineExpectation<'_>,
+) -> Result<PostgresSegmentedStreamingBaselineInput, BenchError> {
+    let raw = fs::read(path).map_err(|err| BenchError::io(path, err))?;
+    let json_doc: serde_json::Value = serde_json::from_slice(&raw).map_err(|err| {
+        BenchError::report_format(format!("invalid streaming baseline report JSON: {err}"))
+    })?;
+    if json_req_str(&json_doc, "/contract_identity")? != ROCKSDB_COMPACT_BLOCK_RANGE_CONTRACT
+        || json_req_u64(&json_doc, "/report_format_version")?
+            != ROCKSDB_COMPACT_BLOCK_RANGE_STREAMING_FORMAT_VERSION
+        || json_req_str(&json_doc, "/mode")? != "range-streaming"
+    {
+        return Err(BenchError::report_format(
+            "streaming baseline must be a rocksdb-compact-block-range v5 range-streaming report",
+        ));
+    }
+    validate_streaming_baseline_corpus(&json_doc, expected)?;
+    let start_height = json_req_u64(&json_doc, "/range_streaming/start_height")?;
+    let end_height = json_req_u64(&json_doc, "/range_streaming/end_height")?;
+    let reader_count = json_req_u64(&json_doc, "/range_streaming/reader_count")?;
+    let chunk_blocks = json_req_u64(&json_doc, "/range_streaming/chunk_blocks")?;
+    let wanted = (
+        u64::from(expected.streaming.start_height.value()),
+        u64::from(expected.fixture.to_height),
+        u64::from(expected.streaming.reader_count.get()),
+        u64::from(expected.streaming.chunk_blocks.get()),
+    );
+    if (start_height, end_height, reader_count, chunk_blocks) != wanted {
+        return Err(BenchError::report_format(format!(
+            "streaming baseline range {start_height}..={end_height} with {reader_count} readers in {chunk_blocks}-block chunks differs from the configured {}..={} with {} readers in {}-block chunks",
+            wanted.0, wanted.1, wanted.2, wanted.3
+        )));
+    }
+    let output_digest = json_req_str(&json_doc, "/range_streaming/output/digest_sha256")?;
+    if !is_lowercase_sha256_hex(output_digest) {
+        return Err(BenchError::report_format(
+            "streaming baseline output digest is not lowercase SHA-256 hex",
+        ));
+    }
+    Ok(PostgresSegmentedStreamingBaselineInput {
+        fixture_manifest_sha256: expected.fixture.digest_sha256.clone(),
+        full_blocks: expected.full_blocks,
+        start_height: expected.streaming.start_height.value(),
+        end_height: expected.fixture.to_height,
+        reader_count: expected.streaming.reader_count.get(),
+        chunk_blocks: expected.streaming.chunk_blocks.get(),
+        per_reader_blocks_per_second_mean: json_req_f64(
+            &json_doc,
+            "/range_streaming/per_reader_blocks_per_second_mean",
+        )?,
+        per_reader_bytes_per_second_mean: json_req_f64(
+            &json_doc,
+            "/range_streaming/per_reader_bytes_per_second_mean",
+        )?,
+        output_block_count: u32::try_from(json_req_u64(
+            &json_doc,
+            "/range_streaming/output/block_count",
+        )?)
+        .map_err(|_| BenchError::report_format("streaming baseline block count exceeds u32"))?,
+        output_digest_sha256: output_digest.to_owned(),
+    })
+}
+
+fn validate_streaming_baseline_corpus(
+    json_doc: &serde_json::Value,
+    expected: &StreamingBaselineExpectation<'_>,
+) -> Result<(), BenchError> {
+    let fixture = expected.fixture;
+    let expected_retention = if expected.full_blocks { "all" } else { "none" };
+    if json_req_str(json_doc, "/fixture_manifest_digest_sha256")? != fixture.digest_sha256 {
+        return Err(BenchError::report_format(
+            "streaming baseline was built from a different fixture manifest digest",
+        ));
+    }
+    if json_req_str(json_doc, "/raw_blob_retention")? != expected_retention {
+        return Err(BenchError::report_format(format!(
+            "streaming baseline stored module set differs: PostgreSQL full_blocks={} needs RocksDB raw_blob_retention {expected_retention}",
+            expected.full_blocks
+        )));
+    }
+    if json_req_u64(json_doc, "/ready_fence/first_retained_height")?
+        != u64::from(fixture.from_height)
+        || json_req_u64(json_doc, "/ready_fence/visible_tip_height")?
+            != u64::from(fixture.to_height)
+        || json_req_str(json_doc, "/ready_fence/visible_tip_hash_hex")? != fixture.tip_hash_hex
+    {
+        return Err(BenchError::report_format(
+            "streaming baseline READY fence does not cover the fixture height range and tip",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_lifecycle_baseline_dataset(
@@ -629,7 +830,8 @@ fn validate_lifecycle_baseline_dataset(
 #[cfg(test)]
 mod tests {
     use super::{
-        BaselineExpectation, CliReaderMode, PostgresSegmentedArgs, read_rocksdb_baseline_report,
+        BaselineExpectation, CliReaderMode, PostgresSegmentedArgs, StreamingBaselineExpectation,
+        read_rocksdb_baseline_report, read_rocksdb_streaming_baseline_report,
         validate_cli_provenance_and_partitions,
     };
     use clap::Parser;
@@ -735,7 +937,6 @@ mod tests {
         )?;
         assert_eq!(parsed.build_seconds, Some(12.5));
         assert_eq!(parsed.storage_bytes, Some(987_654));
-        assert_eq!(parsed.streaming_blocks_per_second, None);
         assert!(parsed.includes_wallet_projection);
         assert!(!parsed.full_blocks);
         Ok(())
@@ -826,6 +1027,100 @@ mod tests {
             read_rocksdb_baseline_report(
                 write_json_temp(&valid_lifecycle_baseline_json())?.path(),
                 &full_blocks_expected
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    fn valid_streaming_baseline_json() -> serde_json::Value {
+        serde_json::json!({
+            "contract_identity": "rocksdb-compact-block-range",
+            "report_format_version": 5,
+            "mode": "range-streaming",
+            "fixture_manifest_digest_sha256": "33".repeat(32),
+            "raw_blob_retention": "none",
+            "ready_fence": {
+                "first_retained_height": 1,
+                "visible_tip_height": 10,
+                "visible_tip_hash_hex": "11".repeat(32)
+            },
+            "range_streaming": {
+                "start_height": 4,
+                "end_height": 10,
+                "reader_count": 2,
+                "chunk_blocks": 3,
+                "per_reader_blocks_per_second_mean": 900.0,
+                "per_reader_bytes_per_second_mean": 90_000.0,
+                "output": { "block_count": 7, "digest_sha256": "ab".repeat(32) }
+            }
+        })
+    }
+
+    fn streaming_expectation(
+        fixture: &zinder_bench::report::FixtureSummary,
+        full_blocks: bool,
+    ) -> Result<StreamingBaselineExpectation<'_>, crate::BenchError> {
+        let nonzero = |value| {
+            std::num::NonZeroU32::new(value)
+                .ok_or_else(|| crate::BenchError::invalid_argument("zero"))
+        };
+        Ok(StreamingBaselineExpectation {
+            fixture,
+            full_blocks,
+            streaming: zinder_bench::postgres_segmented::RangeStreamingConfig {
+                start_height: zinder_core::BlockHeight::new(4),
+                reader_count: nonzero(2)?,
+                chunk_blocks: nonzero(3)?,
+            },
+        })
+    }
+
+    #[test]
+    fn streaming_baseline_parses_matching_range_and_rejects_other_work()
+    -> Result<(), crate::BenchError> {
+        let fixture = test_fixture_summary();
+        let expected = streaming_expectation(&fixture, false)?;
+        let parsed = read_rocksdb_streaming_baseline_report(
+            write_json_temp(&valid_streaming_baseline_json())?.path(),
+            &expected,
+        )?;
+        assert_eq!(parsed.output_block_count, 7);
+        assert_eq!(parsed.per_reader_blocks_per_second_mean, 900.0);
+        assert_eq!(parsed.output_digest_sha256, "ab".repeat(32));
+
+        for (pointer, replacement) in [
+            ("/range_streaming/reader_count", serde_json::json!(4)),
+            ("/range_streaming/start_height", serde_json::json!(1)),
+            ("/range_streaming/chunk_blocks", serde_json::json!(1000)),
+            (
+                "/fixture_manifest_digest_sha256",
+                serde_json::json!("44".repeat(32)),
+            ),
+            ("/raw_blob_retention", serde_json::json!("all")),
+            ("/ready_fence/visible_tip_height", serde_json::json!(9)),
+            ("/report_format_version", serde_json::json!(4)),
+            ("/mode", serde_json::json!("fixed-cases")),
+        ] {
+            let mut tampered = valid_streaming_baseline_json();
+            if let Some(slot) = tampered.pointer_mut(pointer) {
+                *slot = replacement;
+            }
+            assert!(
+                read_rocksdb_streaming_baseline_report(
+                    write_json_temp(&tampered)?.path(),
+                    &expected
+                )
+                .is_err(),
+                "baseline with tampered {pointer} must be rejected"
+            );
+        }
+
+        let full_blocks = streaming_expectation(&fixture, true)?;
+        assert!(
+            read_rocksdb_streaming_baseline_report(
+                write_json_temp(&valid_streaming_baseline_json())?.path(),
+                &full_blocks
             )
             .is_err()
         );
