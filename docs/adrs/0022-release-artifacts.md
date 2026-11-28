@@ -46,10 +46,12 @@ the release claiming precision it does not have for native libraries.
    build machine's CPU. Each platform is built twice in separate jobs without
    caches. Their binary and archive hashes must match before anyone is asked
    to approve the release.
-4. **The single image reuses the proven binary.**
-   `ghcr.io/zcashfoundation/zinder` copies `bin/zinder` from the compared
-   archive instead of compiling again, and the image binary matches its
-   archive binary byte for byte.
+4. **Both image variants reuse the proven binaries.** The default tags of
+   `ghcr.io/zcashfoundation/zinder` package the optimized x86-64 archive on
+   AMD64. Tags ending in `-portable` package the baseline x86-64 archive.
+   Both variants reference the same Armv8-A image on ARM64. Each image binary
+   matches its archive byte for byte, so offering both CPU baselines requires
+   no additional Rust build.
 5. **System libraries stay dynamic.** RocksDB and its compression libraries
    are linked statically. On Linux, the release checker rejects GNU libc and
    `libstdc++` symbols newer than `GLIBC_2.34` and `GLIBCXX_3.4.30`, and CI
@@ -63,13 +65,13 @@ the release claiming precision it does not have for native libraries.
 7. **Every artifact carries provenance and an SBOM.** Each archive gets an
    SPDX 2.3 SBOM built from the dependency graph that `cargo-auditable`
    embeds, plus SLSA provenance and SBOM attestations. Each image platform
-   gets an SBOM, and the multi-platform image gets provenance and a keyless
+   gets an SBOM, and each multi-platform index gets provenance and a keyless
    Cosign signature. The release checksum file is signed with a Sigstore
    bundle. Verification binds each signature to the repository, the release
    workflow, the tag, and the commit.
 8. **Published releases are immutable.** The workflow fails if the published
-   GitHub Release is not immutable, and the stable `latest` image tag moves
-   only after every artifact passes verification.
+   GitHub Release is not immutable. The stable `latest` and `latest-portable`
+   tags move only after every artifact passes verification.
 9. **The release image holds only `bin/zinder`.**
    `ghcr.io/zcashfoundation/zinder` runs on a digest-pinned
    `gcr.io/distroless/cc-debian12:nonroot` base (`USER 10001:10001`,
@@ -120,11 +122,11 @@ The release procedure and how operators verify a download are in
 - Operators run any preset (`light-wallet`, `wallet`, `explorer`) or
   individual role from the single `bin/zinder` binary without extracting a
   container image.
-- x86 hosts without AVX2 or ADX can use the baseline GNU/Linux archive.
-  The AMD64 OCI image continues to use the optimized x86-64-v3 archive.
-- The personal-node Compose manifest is a release asset covered by the signed
-  `SHA256SUMS`. It pins both images by digest. The Zinder image digest comes
-  from the verified multi-platform release index. See [Deploying
+- x86-64 Linux hosts without AVX2 or ADX can run the signed portable image
+  or install the baseline archive.
+- The signed `SHA256SUMS` covers both personal-node Compose manifests.
+  Each pins the verified index for its Zinder variant and the same Zebra
+  image by digest. See [Deploying
   Zinder](../runbooks/deploying.md#personal-node-compose) for sizing and
   operating instructions.
 - A binary that fails to build, reproduce, or package stops the whole
@@ -174,6 +176,7 @@ The release procedure and how operators verify a download are in
 
 ## Revision history
 
+- 2026-11-28. Added portable image tags and a digest-pinned personal-node Compose manifest for baseline x86-64 hosts.
 - 2026-11-28. Decisions 10 and 11 record the implemented contract packaging, remaining SDK rollout gate, and workspace MSRV policy.
 - 2026-11-27. Added Apple Silicon and baseline x86-64 archives to the reproducible release workflow and included the personal-node Compose manifest in the signed asset catalog.
 - 2026-11-27. Removed the retired shielded history publisher role from decision 2 after Canonical Schema v2 cutover.

@@ -56,6 +56,19 @@ expect_rejected "v1.2.3-01"
 expect_rejected "v1.2"
 expect_rejected "vlatest"
 
+for release_tag in "v${base_version}-portable" "v${base_version}-rc.1-portable"; do
+  if rejection="$(bash "$validator" "$release_tag" 2>&1)" \
+    || [[ "$rejection" != *"the -portable suffix is reserved for OCI image tags"* ]]; then
+    fail "$release_tag must be rejected as a reserved image tag"
+  fi
+done
+
+long_tag="v1.2.3-$(printf 'a%.0s' {1..114})"
+if rejection="$(bash "$validator" "$long_tag" 2>&1)" \
+  || [[ "$rejection" != *"the portable OCI image tag exceeds 128 characters"* ]]; then
+  fail "a release tag too long for its portable image tag was not rejected"
+fi
+
 bash "$dependency_requirement_validator" \
   "0.6.0-rc.1" \
   zinder-proto \

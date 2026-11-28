@@ -500,7 +500,7 @@ jobs:
       # job packages after approval, so this no-push run of the same packaging
       # catches an image defect before approval and before any crate publishes.
       - name: Package every release image without pushing
-        if: matrix.platform.name == 'x86_64-v3-unknown-linux-gnu' || matrix.platform.name == 'aarch64-unknown-linux-gnu'
+        if: runner.os == 'Linux'
         env:
           RELEASE_IMAGES_JSON: ${{ needs.validate.outputs.release_images }}
         run: |
@@ -643,11 +643,12 @@ jobs:
       matrix:
         platform:
           - name: x86_64-v3-unknown-linux-gnu
-            arch: amd64
+            docker: linux/amd64
+            runner: ubuntu-latest
+          - name: x86_64-unknown-linux-gnu
             docker: linux/amd64
             runner: ubuntu-latest
           - name: aarch64-unknown-linux-gnu
-            arch: arm64
             docker: linux/arm64
             runner: ubuntu-24.04-arm
     env:
@@ -708,7 +709,7 @@ jobs:
       - name: Upload image digests
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: digests-${{ matrix.platform.arch }}
+          name: digests-${{ matrix.platform.name }}
           path: /tmp/digests/**
           if-no-files-found: error
           retention-days: 1
@@ -818,7 +819,7 @@ jobs:
           retention-days: 7
 
   merge:
-    name: attest and publish exact ${{ matrix.image }} manifest
+    name: attest and publish exact ${{ matrix.image }}${{ matrix.variant.suffix }} manifest
     needs:
       - validate
       - images
@@ -830,12 +831,20 @@ jobs:
       packages: write
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    outputs:
-      verified_zinder_image_digest: ${{ steps.verified-image.outputs.zinder_image_digest }}
     strategy:
       fail-fast: false
+      # Both variants attach SBOM attestations to the same arm64 manifest.
+      max-parallel: 1
       matrix:
         image: ${{ fromJSON(needs.validate.outputs.release_images) }}
+        variant:
+          - suffix: ''
+            amd64: x86_64-v3-unknown-linux-gnu
+          - suffix: '-portable'
+            amd64: x86_64-unknown-linux-gnu
+    env:
+      IMAGE_NAME: ${{ matrix.image }}
+      TAG_SUFFIX: ${{ matrix.variant.suffix }}
     steps:
       - name: Checkout validated commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -847,7 +856,6 @@ jobs:
         with:
           path: /tmp/digests
           pattern: digests-*
-          merge-multiple: true
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -877,7 +885,7 @@ jobs:
         env:
           BUILD_GIT_COMMIT: ${{ needs.validate.outputs.commit }}
           GH_TOKEN: ${{ github.token }}
-          IMAGE_NAME: ${{ matrix.image }}
+          AMD64_PLATFORM: ${{ matrix.variant.amd64 }}
           OWNER_RAW: ${{ github.repository_owner }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
@@ -885,14 +893,13 @@ jobs:
 
           owner_lc="$(printf '%s' "$OWNER_RAW" | tr '[:upper:]' '[:lower:]')"
           image="ghcr.io/${owner_lc}/${IMAGE_NAME}"
-          digest_directory="/tmp/digests/${IMAGE_NAME}"
-          amd64_build_digest="sha256:$(basename "${digest_directory}"/amd64-* | sed 's/^amd64-//')"
-          arm64_build_digest="sha256:$(basename "${digest_directory}"/arm64-* | sed 's/^arm64-//')"
+          amd64_build_digest="sha256:$(basename "/tmp/digests/digests-${AMD64_PLATFORM}/${IMAGE_NAME}"/amd64-* | sed 's/^amd64-//')"
+          arm64_build_digest="sha256:$(basename "/tmp/digests/digests-aarch64-unknown-linux-gnu/${IMAGE_NAME}"/arm64-* | sed 's/^arm64-//')"
           [[ "$amd64_build_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           [[ "$arm64_build_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
 
           existing_manifest="$(
-            docker buildx imagetools inspect "${image}:${RELEASE_TAG}" --raw 2>/dev/null \
+            docker buildx imagetools inspect "${image}:${RELEASE_TAG}${TAG_SUFFIX}" --raw 2>/dev/null \
               || true
           )"
           if [[ -n "$existing_manifest" ]]; then
@@ -906,8 +913,8 @@ jobs:
           fi
 
           docker buildx imagetools create \
-            -t "${image}:${RELEASE_TAG}" \
-            -t "${image}:sha-${BUILD_GIT_COMMIT}" \
+            -t "${image}:${RELEASE_TAG}${TAG_SUFFIX}" \
+            -t "${image}:sha-${BUILD_GIT_COMMIT}${TAG_SUFFIX}" \
             "${image}@${amd64_build_digest}" \
             "${image}@${arm64_build_digest}"
 
@@ -916,6 +923,7 @@ jobs:
           scripts/resolve-release-image-manifest.sh \
             --image "$image" \
             --tag "$RELEASE_TAG" \
+            --tag-suffix "$TAG_SUFFIX" \
             --commit "$BUILD_GIT_COMMIT" \
             --amd64-build-digest "$amd64_build_digest" \
             --arm64-build-digest "$arm64_build_digest" \
@@ -978,7 +986,6 @@ jobs:
         run: cosign sign --yes "${IMAGE}@${ROOT_DIGEST}"
 
       - name: Verify image signature and attestations
-        id: verified-image
         env:
           AMD64_DIGEST: ${{ steps.evidence.outputs.amd64_digest }}
           ARM64_DIGEST: ${{ steps.evidence.outputs.arm64_digest }}
@@ -999,9 +1006,16 @@ jobs:
             --workflow release.yml \
             --tag "$RELEASE_TAG" \
             --commit "$BUILD_GIT_COMMIT"
-          if [[ "$IMAGE" == */zinder ]]; then
-            printf 'zinder_image_digest=%s\n' "$ROOT_DIGEST" >> "$GITHUB_OUTPUT"
-          fi
+          mkdir -p verified-digests
+          printf '%s\n' "$ROOT_DIGEST" > "verified-digests/${IMAGE_NAME}${TAG_SUFFIX}"
+
+      - name: Upload verified image digest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verified-digest-${{ matrix.image }}${{ matrix.variant.suffix }}
+          path: verified-digests/
+          if-no-files-found: error
+          retention-days: 7
 
   assemble-and-sign:
     name: assemble and sign release assets
@@ -1042,13 +1056,19 @@ jobs:
           scripts/install-release-gh.sh "$RUNNER_TEMP/release-tools"
           printf '%s\n' "$RUNNER_TEMP/release-tools" >> "$GITHUB_PATH"
 
+      - name: Download verified image digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: verified-digest-*
+          merge-multiple: true
+          path: verified-digests
+
       - name: Verify attestations and assemble the exact catalog
         env:
           BUILD_GIT_COMMIT: ${{ needs.validate.outputs.commit }}
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
           RELEASE_VERSION: ${{ needs.validate.outputs.version }}
-          ZINDER_IMAGE_DIGEST: ${{ needs.merge.outputs.verified_zinder_image_digest }}
         run: |
           set -euo pipefail
 
@@ -1063,11 +1083,14 @@ jobs:
               "zinder-${RELEASE_VERSION}-x86_64-v3-unknown-linux-gnu.spdx.json" \
               "zinder-${RELEASE_VERSION}-x86_64-v3-unknown-linux-gnu.tar.gz" \
               "zinder-api-docs-${RELEASE_TAG}.tar.gz" \
+              "zinder-personal-compose-portable.yaml" \
               "zinder-personal-compose.yaml" \
               "zinder.v1.descriptor.bin"
           })"
-          scripts/render-personal-compose.sh "$ZINDER_IMAGE_DIGEST" \
-            > dist/release-assets/zinder-personal-compose.yaml
+          for suffix in '' -portable; do
+            scripts/render-personal-compose.sh "$(<"verified-digests/zinder${suffix}")" \
+              > "dist/release-assets/zinder-personal-compose${suffix}.yaml"
+          done
           actual="$(find dist/release-assets -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort)"
           [[ "$actual" == "$expected" ]] || {
             echo "release asset candidates differ from the exact catalog" >&2
@@ -1103,6 +1126,7 @@ jobs:
             sha256sum \
               zinder-*.tar.gz \
               zinder-*.spdx.json \
+              zinder-personal-compose-portable.yaml \
               zinder-personal-compose.yaml \
               zinder.v1.descriptor.bin \
               | sort -k2 > SHA256SUMS
@@ -1315,6 +1339,13 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Download verified image digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: verified-digest-*
+          merge-multiple: true
+          path: verified-digests
+
       - name: Verify exact manifests and promote latest
         env:
           BUILD_GIT_COMMIT: ${{ needs.validate.outputs.commit }}
@@ -1329,33 +1360,38 @@ jobs:
           image_names="$(jq -r '.[]' <<< "$RELEASE_IMAGES_JSON")"
           certificate_identity="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@refs/tags/${RELEASE_TAG}"
 
+          declare -A latest_digests
           while IFS= read -r image_name; do
             image="ghcr.io/${owner_lc}/${image_name}"
-            exact_digest="$(docker buildx imagetools inspect "${image}:${RELEASE_TAG}" --format '{{json .Manifest}}' | jq -r '.digest')"
-            commit_digest="$(docker buildx imagetools inspect "${image}:sha-${BUILD_GIT_COMMIT}" --format '{{json .Manifest}}' | jq -r '.digest')"
-            [[ "$exact_digest" =~ ^sha256:[0-9a-f]{64}$ && "$exact_digest" == "$commit_digest" ]]
-            cosign verify \
-              --certificate-identity "$certificate_identity" \
-              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-              "${image}@${exact_digest}"
-            gh attestation verify "oci://${image}@${exact_digest}" \
-              --repo "$GITHUB_REPOSITORY" \
-              --cert-identity "$certificate_identity" \
-              --deny-self-hosted-runners \
-              --signer-digest "$BUILD_GIT_COMMIT" \
-              --source-ref "refs/tags/${RELEASE_TAG}" \
-              --source-digest "$BUILD_GIT_COMMIT"
+            for suffix in '' -portable; do
+              verified_digest="$(<"verified-digests/${image_name}${suffix}")"
+              exact_digest="$(docker buildx imagetools inspect "${image}:${RELEASE_TAG}${suffix}" --format '{{json .Manifest}}' | jq -r '.digest')"
+              commit_digest="$(docker buildx imagetools inspect "${image}:sha-${BUILD_GIT_COMMIT}${suffix}" --format '{{json .Manifest}}' | jq -r '.digest')"
+              [[ "$exact_digest" =~ ^sha256:[0-9a-f]{64}$ && "$exact_digest" == "$verified_digest" && "$exact_digest" == "$commit_digest" ]]
+              cosign verify \
+                --certificate-identity "$certificate_identity" \
+                --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+                "${image}@${exact_digest}"
+              gh attestation verify "oci://${image}@${exact_digest}" \
+                --repo "$GITHUB_REPOSITORY" \
+                --cert-identity "$certificate_identity" \
+                --deny-self-hosted-runners \
+                --signer-digest "$BUILD_GIT_COMMIT" \
+                --source-ref "refs/tags/${RELEASE_TAG}" \
+                --source-digest "$BUILD_GIT_COMMIT"
+              latest_digests["${image}:latest${suffix}"]="$exact_digest"
+            done
           done <<< "$image_names"
-          while IFS= read -r image_name; do
-            image="ghcr.io/${owner_lc}/${image_name}"
-            exact_digest="$(docker buildx imagetools inspect "${image}:${RELEASE_TAG}" --format '{{json .Manifest}}' | jq -r '.digest')"
+          for latest_reference in "${!latest_digests[@]}"; do
+            image="${latest_reference%:*}"
+            exact_digest="${latest_digests[$latest_reference]}"
             docker buildx imagetools create \
-              -t "${image}:latest" \
+              -t "$latest_reference" \
               "${image}@${exact_digest}"
-            latest_digest="$(docker buildx imagetools inspect "${image}:latest" --format '{{json .Manifest}}' | jq -r '.digest')"
+            latest_digest="$(docker buildx imagetools inspect "$latest_reference" --format '{{json .Manifest}}' | jq -r '.digest')"
             [[ "$latest_digest" == "$exact_digest" ]]
             cosign verify \
               --certificate-identity "$certificate_identity" \
               --certificate-oidc-issuer https://token.actions.githubusercontent.com \
               "${image}@${latest_digest}"
-          done <<< "$image_names"
+          done

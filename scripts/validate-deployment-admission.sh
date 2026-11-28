@@ -1052,6 +1052,38 @@ EOF
     exit 1
   fi
 
+  image_platforms="$(sed -n 's/^          - name: //p' <<< "$image_job" | LC_ALL=C sort)"
+  manifest_variants="$(awk '
+    /^          - suffix:/ { suffix = $3 }
+    /^            amd64:/ { print suffix, $2 }
+  ' <<< "$merge_job" | LC_ALL=C sort)"
+  expected_variants="$(printf '%s\n' "'' x86_64-v3-unknown-linux-gnu" "'-portable' x86_64-unknown-linux-gnu")"
+  # shellcheck disable=SC2016
+  if [[ "$image_platforms" != $'aarch64-unknown-linux-gnu\nx86_64-unknown-linux-gnu\nx86_64-v3-unknown-linux-gnu' ]] \
+    || [[ "$manifest_variants" != "$expected_variants" ]] \
+    || ! grep -Fq 'name: digests-${{ matrix.platform.name }}' <<< "$image_job" \
+    || ! grep -Fq 'TAG_SUFFIX: ${{ matrix.variant.suffix }}' <<< "$merge_job" \
+    || ! grep -Fq 'AMD64_PLATFORM: ${{ matrix.variant.amd64 }}' <<< "$merge_job" \
+    || ! grep -Fq '/tmp/digests/digests-${AMD64_PLATFORM}/${IMAGE_NAME}' <<< "$merge_job" \
+    || ! grep -Fq '/tmp/digests/digests-aarch64-unknown-linux-gnu/${IMAGE_NAME}' <<< "$merge_job" \
+    || ! grep -Fq -- '--tag-suffix "$TAG_SUFFIX"' <<< "$merge_job"; then
+    cat >&2 <<'EOF'
+release admission rejected: the optimized and portable image tags must use
+their respective proven AMD64 archives and the shared ARM64 build.
+EOF
+    exit 1
+  fi
+
+  checksum_inputs="$(shell_invocation 'sha256sum \' <<< "$assemble_release_job")"
+  for suffix in '' -portable; do
+    compose_asset="zinder-personal-compose${suffix}.yaml"
+    if ! grep -Fq "\"$compose_asset\"" <<< "$assemble_release_job" \
+      || ! grep -Fwq "$compose_asset" <<< "$checksum_inputs"; then
+      echo >&2 "release admission rejected: $compose_asset must be in the exact catalog and signed checksums"
+      exit 1
+    fi
+  done
+
   # These literals are workflow expressions and shell variables being inspected.
   # shellcheck disable=SC2016
   archive_build_line="$(grep -nF 'scripts/build-release-binary-archive.sh' <<< "$reproduction_job" | head -n 1 | cut -d: -f1 || true)"
@@ -1061,7 +1093,7 @@ EOF
   expected_reproduction_conditions="$(cat <<'CONDITIONS'
         if: runner.os == 'macOS'
         if: runner.os == 'Linux'
-        if: matrix.platform.name == 'x86_64-v3-unknown-linux-gnu' || matrix.platform.name == 'aarch64-unknown-linux-gnu'
+        if: runner.os == 'Linux'
 CONDITIONS
   )"
   image_smoke_line="$(grep -nF 'scripts/package-release-images.sh check ' <<< "$reproduction_job" | head -n 1 | cut -d: -f1 || true)"
@@ -1212,6 +1244,8 @@ EOF
     || ! grep -Fq -- '--cert-identity "$certificate_identity"' \
       <<< "$promote_latest_job" \
     || grep -Fq -- '--signer-workflow' <<< "$promote_latest_job" \
+    || ! grep -Fq '"$exact_digest" == "$verified_digest"' <<< "$promote_latest_job" \
+    || ! grep -Fq '"$exact_digest" == "$commit_digest"' <<< "$promote_latest_job" \
     || ! grep -Fq '[[ "$latest_digest" == "$exact_digest" ]]' <<< "$promote_latest_job"; then
     cat >&2 <<'EOF'
 release admission rejected: immutable release verification and signed exact

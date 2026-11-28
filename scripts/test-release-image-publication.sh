@@ -63,7 +63,15 @@ cat > "$fake_docker" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 [[ "$1" == buildx && "$2" == imagetools && "$3" == inspect ]]
-reference="$4"
+fixture="$FAKE_DOCKER_STATE/${4##*/}"
+if [[ -f "$fixture.stale" ]]; then
+  cat "$fixture.stale"
+  rm -- "$fixture.stale"
+else
+  cat "$fixture"
+fi
+EOF
+chmod 0755 "$fake_docker"
 
 manifest() {
   jq -c -n \
@@ -73,86 +81,58 @@ manifest() {
       schemaVersion: 2,
       mediaType: "application/vnd.oci.image.index.v1+json",
       digest: $root,
-      manifests: [
+      manifests: ([
         {digest:$amd64,platform:{os:"linux",architecture:"amd64"}},
         {digest:$arm64,platform:{os:"linux",architecture:"arm64"}}
-      ]
+      ] | map(select(.digest != "")))
     }'
 }
 
-case "$reference" in
-  *@"$FAKE_AMD64_BUILD_DIGEST")
-    manifest "$FAKE_AMD64_BUILD_DIGEST" "$FAKE_AMD64_DIGEST" "$FAKE_UNUSED_DIGEST"
-    ;;
-  *@"$FAKE_ARM64_BUILD_DIGEST")
-    manifest "$FAKE_ARM64_BUILD_DIGEST" "$FAKE_UNUSED_DIGEST" "$FAKE_ARM64_DIGEST"
-    ;;
-  *:"$FAKE_RELEASE_TAG")
-    counter="$FAKE_DOCKER_STATE/tag"
-    count="$(cat "$counter" 2>/dev/null || printf 0)"
-    printf '%s\n' "$((count + 1))" > "$counter"
-    if [[ "$count" -eq 0 ]]; then
-      manifest "$FAKE_STALE_ROOT_DIGEST" "$FAKE_STALE_AMD64_DIGEST" "$FAKE_STALE_ARM64_DIGEST"
-    else
-      manifest "$FAKE_ROOT_DIGEST" "$FAKE_AMD64_DIGEST" "$FAKE_ARM64_DIGEST"
-    fi
-    ;;
-  *:sha-"$FAKE_COMMIT")
-    counter="$FAKE_DOCKER_STATE/commit"
-    count="$(cat "$counter" 2>/dev/null || printf 0)"
-    printf '%s\n' "$((count + 1))" > "$counter"
-    if [[ "$count" -eq 0 ]]; then
-      manifest "$FAKE_STALE_ROOT_DIGEST" "$FAKE_STALE_AMD64_DIGEST" "$FAKE_STALE_ARM64_DIGEST"
-    else
-      manifest "$FAKE_ROOT_DIGEST" "$FAKE_AMD64_DIGEST" "$FAKE_ARM64_DIGEST"
-    fi
-    ;;
-  *)
-    echo >&2 "unexpected image reference: $reference"
-    exit 1
-    ;;
-esac
-EOF
-chmod 0755 "$fake_docker"
-
 build_amd64_digest="sha256:$(printf build-amd64 | sha256sum | awk '{print $1}')"
+build_portable_digest="sha256:$(printf build-portable | sha256sum | awk '{print $1}')"
 build_arm64_digest="sha256:$(printf build-arm64 | sha256sum | awk '{print $1}')"
-stale_root_digest="sha256:$(printf stale-root | sha256sum | awk '{print $1}')"
-stale_amd64_digest="sha256:$(printf stale-amd64 | sha256sum | awk '{print $1}')"
-stale_arm64_digest="sha256:$(printf stale-arm64 | sha256sum | awk '{print $1}')"
-unused_digest="sha256:$(printf unused | sha256sum | awk '{print $1}')"
-manifest="$scratch/converged.manifest.json"
+portable_root_digest="sha256:$(printf portable-root | sha256sum | awk '{print $1}')"
+portable_amd64_digest="sha256:$(printf portable-amd64 | sha256sum | awk '{print $1}')"
+release_tag=v0.5.0-rc.4
+release_ref="$fake_docker_state/zinder:${release_tag}"
+commit_ref="$fake_docker_state/zinder:sha-${commit}"
+manifest "$build_amd64_digest" "$amd64_digest" '' > "$fake_docker_state/zinder@${build_amd64_digest}"
+manifest "$build_portable_digest" "$portable_amd64_digest" '' > "$fake_docker_state/zinder@${build_portable_digest}"
+manifest "$build_arm64_digest" '' "$arm64_digest" > "$fake_docker_state/zinder@${build_arm64_digest}"
+manifest "$root_digest" "$amd64_digest" "$arm64_digest" > "$release_ref"
+manifest "$portable_root_digest" "$portable_amd64_digest" "$arm64_digest" > "${release_ref}-portable"
+cp "$release_ref" "$commit_ref"
+cp "${release_ref}-portable" "${commit_ref}-portable"
+cp "${release_ref}-portable" "$release_ref.stale"
+cp "${commit_ref}-portable" "$commit_ref.stale"
 
-FAKE_AMD64_BUILD_DIGEST="$build_amd64_digest" \
-FAKE_ARM64_BUILD_DIGEST="$build_arm64_digest" \
-FAKE_AMD64_DIGEST="$amd64_digest" \
-FAKE_ARM64_DIGEST="$arm64_digest" \
-FAKE_COMMIT="$commit" \
-FAKE_DOCKER_STATE="$fake_docker_state" \
-FAKE_RELEASE_TAG=v0.5.0-rc.4 \
-FAKE_ROOT_DIGEST="$root_digest" \
-FAKE_STALE_AMD64_DIGEST="$stale_amd64_digest" \
-FAKE_STALE_ARM64_DIGEST="$stale_arm64_digest" \
-FAKE_STALE_ROOT_DIGEST="$stale_root_digest" \
-FAKE_UNUSED_DIGEST="$unused_digest" \
-ZINDER_DOCKER="$fake_docker" \
-ZINDER_MANIFEST_POLL_ATTEMPTS=2 \
-ZINDER_MANIFEST_POLL_DELAY=0 \
-  "$repository_root/scripts/resolve-release-image-manifest.sh" \
-    --image "$image" \
-    --tag v0.5.0-rc.4 \
-    --commit "$commit" \
-    --amd64-build-digest "$build_amd64_digest" \
-    --arm64-build-digest "$build_arm64_digest" \
-    --output "$manifest"
+resolve_manifest() {
+  local amd64_build="$1"
+  shift
+  FAKE_DOCKER_STATE="$fake_docker_state" \
+  ZINDER_DOCKER="$fake_docker" \
+  ZINDER_MANIFEST_POLL_ATTEMPTS=2 \
+  ZINDER_MANIFEST_POLL_DELAY=0 \
+    "$repository_root/scripts/resolve-release-image-manifest.sh" \
+      --image "$image" --tag "$release_tag" --commit "$commit" \
+      --amd64-build-digest "$amd64_build" --arm64-build-digest "$build_arm64_digest" \
+      --output "$scratch/converged.manifest.json" "$@"
+}
 
-jq -e \
-  --arg root "$root_digest" \
-  --arg amd64 "$amd64_digest" \
-  --arg arm64 "$arm64_digest" '
-    .digest == $root
-    and ([.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest] == [$amd64])
-    and ([.manifests[] | select(.platform.os == "linux" and .platform.architecture == "arm64") | .digest] == [$arm64])
-  ' "$manifest" >/dev/null || fail "the converged release manifest was not written"
-[[ "$(cat "$fake_docker_state/tag")" -eq 2 && "$(cat "$fake_docker_state/commit")" -eq 2 ]] \
-  || fail "manifest inspection did not retry stale registry responses"
+resolve_manifest "$build_amd64_digest"
+cmp "$release_ref" "$scratch/converged.manifest.json" || fail "the optimized index did not converge"
+resolve_manifest "$build_portable_digest" --tag-suffix -portable
+cmp "${release_ref}-portable" "$scratch/converged.manifest.json" || fail "the portable index did not converge"
+
+if resolve_manifest "$build_amd64_digest" --tag-suffix -other 2>/dev/null; then
+  fail "an unknown image tag suffix was accepted"
+else
+  [[ "$?" -eq 2 ]] || fail "an unknown image tag suffix reached manifest resolution"
+fi
+if resolve_manifest "$build_amd64_digest" --tag-suffix -portable 2>/dev/null; then
+  fail "the portable tags were accepted with the optimized amd64 build"
+fi
+cp "$commit_ref" "${commit_ref}-portable"
+if resolve_manifest "$build_portable_digest" --tag-suffix -portable 2>/dev/null; then
+  fail "a portable commit tag pointing to the optimized index was accepted"
+fi
