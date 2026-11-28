@@ -14,9 +14,31 @@ validate_segmented_report() {
     def close_to($actual; $expected):
       (($actual - $expected) | fabs)
       <= ([($actual | fabs), ($expected | fabs), 1] | max) * 0.000000001;
+    def range_streaming_consistent($tip_height):
+      . as $streamed
+      | ($streamed.output) as $output
+      | ($streamed.reader_count | type == "number" and . >= 1)
+      and ($streamed.chunk_blocks | type == "number" and . >= 1)
+      and $streamed.end_height == $tip_height
+      and $streamed.start_height <= $streamed.end_height
+      and $streamed.block_count == ($streamed.end_height - $streamed.start_height + 1)
+      and $output.block_count == $streamed.block_count
+      and $output.first_height == $streamed.start_height
+      and $output.last_height == $streamed.end_height
+      and ($output.digest_sha256 | lowercase_sha256)
+      and ($streamed.readers | type == "array" and length == $streamed.reader_count)
+      and all($streamed.readers[];
+        .block_count == $streamed.block_count
+        and .output_bytes == $output.stored_bytes
+        and (.blocks_per_second | type == "number" and . > 0)
+        and (.bytes_per_second | type == "number" and . > 0))
+      and close_to(
+        $streamed.per_reader_blocks_per_second_mean;
+        ([$streamed.readers[].blocks_per_second] | add) / $streamed.reader_count
+      );
     .contract_identity == "benchmark-report"
     and .measurement_kind == "postgres-segmented-storage"
-    and .report_format_version == 1
+    and .report_format_version == 2
     and .storage_candidate.id == "postgres-segmented-storage"
     and .storage_candidate.canonical_engine == "postgres"
     and .storage_candidate.topology == "postgres-segmented"
@@ -60,7 +82,32 @@ validate_segmented_report() {
         + .timings.finalize_seconds)
     )
     and (if .configuration.tip_follow_block_count == 0 then .timings.tip_prepare_seconds == 0 else true end)
-    and (.timings.streaming_blocks_per_second | type == "number" and . >= 0)
+    and (.timings.range_streaming_seconds | type == "number" and . >= 0)
+    and .adr0004_gate_evaluation.streaming_gate_statistic == "per-reader-mean-blocks-per-second"
+    and (
+      if .range_streaming == null then
+        .timings.range_streaming_seconds == 0
+        and .adr0004_gate_evaluation.streaming_throughput_ratio_vs_rocksdb == null
+        and .adr0004_gate_evaluation.streaming_throughput_gate_passed == null
+        and .adr0004_gate_evaluation.streaming_output_digest_matches_rocksdb == null
+      else true end
+    )
+    and (
+      if .range_streaming != null then
+        (.validation.tip_height) as $tip
+        | (.range_streaming | range_streaming_consistent($tip))
+      else true end
+    )
+    and (
+      if .adr0004_gate_evaluation.streaming_throughput_ratio_vs_rocksdb != null
+        or .adr0004_gate_evaluation.streaming_throughput_gate_passed != null then
+        .range_streaming != null
+        and .adr0004_gate_evaluation.streaming_output_digest_matches_rocksdb == true
+        and (.adr0004_gate_evaluation.streaming_throughput_ratio_vs_rocksdb | type == "number" and . > 0)
+        and .adr0004_gate_evaluation.streaming_throughput_gate_passed
+          == (.adr0004_gate_evaluation.streaming_throughput_ratio_vs_rocksdb >= 0.5)
+      else true end
+    )
     and (.reader_workload.ready_workers | type == "number" and . >= 0)
     and (.reader_workload.ready_workers <= .configuration.concurrent_readers)
     and (.reader_workload.overlapping_workers | type == "number" and . >= 0)

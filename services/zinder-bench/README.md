@@ -851,8 +851,9 @@ file in `--canonical-store` and drop its cached pages with
 Reproducible cold measurements require a quiescent store because concurrent
 reads or writes can repopulate the OS page cache.
 
-The compact-block report (version 4) retains the 128-, 512-, and 1,024-block
-unbounded calls in `cases`. Each entry in `bounded_cases` measures one
+The compact-block report (version 5) states its `mode`, the store's
+`raw_blob_retention`, and the READY fence. In the default `fixed-cases` mode it
+retains the 128-, 512-, and 1,024-block unbounded calls in `cases`. Each entry in `bounded_cases` measures one
 `compact_blocks_in_range_up_to` call over the same final 1,000 heights. The
 256 KiB opening budget and the 2 MiB steady budget each run independently in
 both directions. Descending reads select the high end of the range and return
@@ -860,6 +861,17 @@ their rows in height order. A single oversized block occupies a whole chunk.
 Use `output.block_count`, `first_height`, `last_height`, and `stored_bytes` to
 see what fit. Throughput uses the returned block count. The structured digest
 checks that all four reads of a case agree.
+
+Pass `--streaming-start-height H` to stream one contiguous ascending range from
+`H` to the READY tip instead (`mode: "range-streaming"`, empty `cases`). Every
+one of `--streaming-readers` (default 1) concurrent readers streams the whole
+range through one shared `RocksDbCanonicalReader`, as concurrent `zinder-query`
+requests do, in `--streaming-chunk-blocks` chunks (default 1,000, the largest
+range `zinder-query` serves). `range_streaming` reports per-reader and
+aggregate blocks/s and output bytes/s, per-chunk latency, and the output
+evidence every reader returned identically. This is the `RocksDB` streaming
+baseline that [section 8](#8-compare-the-segmented-postgresql-arm-with-rocksdb)
+consumes.
 
 The subtree command measures one page in `--protocol` (`sapling` by default,
 `orchard`, or `ironwood`). Its default start is the first root completed in
@@ -1412,6 +1424,55 @@ no samples. The summary uses nearest rank and is absent without eligible
 requests. For the first oracle job, the pointer is
 `/by_job/0/max_frame_gap_ms/p95`. Add `/config/record_frame_arrivals` to the
 campaign case's `match` list when comparing reports that expose this flag.
+
+## 8. Compare the segmented PostgreSQL arm with RocksDB
+
+`postgres-segmented` builds the `v2` settled-segment PostgreSQL schema from a
+captured fixture, follows the tip under mempool churn and concurrent readers,
+and measures the four ADR-0004 Decision 7 thresholds against `RocksDB`
+reports from the same fixture and host.
+
+### Stream a long range
+
+The streaming threshold compares the per-reader rate of one contiguous
+ascending compact-block range, from a start height (Sapling activation,
+419,200 on Mainnet) to the store tip, with no writer running. Both engines
+stream the same range with the same reader count and chunk size, and fold
+every returned block into the same output digest, so the ratio compares
+identical work.
+
+```bash
+zinder-bench rocksdb-compact-block-range \
+  --fixture "$fixture" --canonical-store "$rocksdb/canonical" \
+  --secondary-root "$results/rocksdb-streaming-16" \
+  --software-revision "$revision" --evict-page-cache \
+  --streaming-start-height 419200 --streaming-readers 16 \
+  --report "$results/rocksdb-streaming-16.json"
+
+zinder-bench postgres-segmented --fixture "$fixture" ... \
+  --streaming-start-height 419200 --streaming-readers 16 \
+  --rocksdb-streaming-baseline-report "$results/rocksdb-streaming-16.json"
+```
+
+Each PostgreSQL reader opens its own connection, to `--reader-database-url-env`
+when set (the `PgBouncer` endpoint) and otherwise to the writer URL, and reads
+each chunk in one short `REPEATABLE READ READ ONLY` transaction. Settled
+heights are rebuilt from the `ZSHRNG02` and `ZSTSUP01` segments with
+positioned `substring()` reads, one per segment section; heights above the
+settled tip come from `canonical_live_tail`. Both engines return structured
+compact blocks, not the wire-splice fast path.
+
+The run rejects a streaming baseline before any database work unless it is a
+version 5 `range-streaming` report over the same fixture manifest digest,
+stored module set (`raw_blob_retention` `none` without `--full-blocks`, `all`
+with it), READY range and tip, start height, reader count, and chunk size. A
+build run streams only with `--tip-follow-blocks 0`, so the streamed tip is
+the fixture tip. When both engines stream, the run fails if their output
+digests differ. Otherwise `adr0004_gate_evaluation` records
+`streaming_output_digest_matches_rocksdb`, the per-reader mean ratio
+`streaming_throughput_ratio_vs_rocksdb`, the output byte-rate ratio, and
+`streaming_throughput_gate_passed` (`>= 0.5`). `streaming_gate_statistic`
+names the compared statistic.
 
 ## Report fields
 

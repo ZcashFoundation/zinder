@@ -21,6 +21,7 @@ use crate::{
         PostgresSegmentedRunReport, schema::MAX_SETTLED_SEGMENT_BYTES,
         tip_follow::LatencyPercentilesMillis,
     },
+    range_streaming::RangeStreamingSummary,
     rss::PeakRss,
 };
 use zinder_core::wire::encode_zinder_native_chain_name;
@@ -32,7 +33,11 @@ pub const ROCKSDB_CANONICAL_FIXTURE_REPLAY_REPORT_FORMAT_VERSION: u32 = 1;
 /// Machine-readable report schema version for `rocksdb-storage-lifecycle` reports.
 pub const ROCKSDB_STORAGE_LIFECYCLE_REPORT_FORMAT_VERSION: u32 = 1;
 /// Machine-readable report schema version for `postgres-segmented-storage` reports.
-pub const POSTGRES_SEGMENTED_REPORT_FORMAT_VERSION: u32 = 1;
+pub const POSTGRES_SEGMENTED_REPORT_FORMAT_VERSION: u32 = 2;
+/// Minimum ratio of the `PostgreSQL` to `RocksDB` per-reader streaming rate (ADR-0004 Decision 7).
+pub const STREAMING_THROUGHPUT_MIN_RATIO: f64 = 0.5;
+/// Statistic the streaming gate compares across engines.
+pub const STREAMING_GATE_STATISTIC: &str = "per-reader-mean-blocks-per-second";
 /// Stable identity stamped into every benchmark report.
 pub const REPORT_CONTRACT_IDENTITY: &str = "benchmark-report";
 /// CPU envelope used to derive canonical fixture replay defaults.
@@ -1629,10 +1634,10 @@ pub struct PostgresSegmentedTimingSummary {
     pub fresh_validation_seconds: f64,
     /// Relation/TOAST/index/WAL footprint query duration.
     pub footprint_measurement_seconds: f64,
+    /// Long-range streaming measurement duration, including reader connects.
+    pub range_streaming_seconds: f64,
     /// Bulk build rate in blocks per second over initial prefix.
     pub bulk_build_blocks_per_second: f64,
-    /// Per-reader streaming throughput mean in blocks per second.
-    pub streaming_blocks_per_second: f64,
 }
 
 /// Tip-follow commit latency, live-tail sealing, and mempool churn summary.
@@ -1736,8 +1741,6 @@ pub struct PostgresSegmentedBaselineInput {
     pub build_seconds: Option<f64>,
     /// Measured `RocksDB` physical store footprint in bytes, when available.
     pub storage_bytes: Option<u64>,
-    /// Measured `RocksDB` per-reader streaming rate in blocks/s, when available.
-    pub streaming_blocks_per_second: Option<f64>,
     /// Zinder-native network identifier covered by the baseline.
     pub network: String,
     /// First retained block height covered by the baseline.
@@ -1752,6 +1755,31 @@ pub struct PostgresSegmentedBaselineInput {
     pub full_blocks: bool,
     /// Whether the baseline includes both canonical storage and wallet projection.
     pub includes_wallet_projection: bool,
+}
+
+/// `RocksDB` long-range streaming baseline parsed from `--rocksdb-streaming-baseline-report`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PostgresSegmentedStreamingBaselineInput {
+    /// Manifest digest of the fixture the `RocksDB` store was built from.
+    pub fixture_manifest_sha256: String,
+    /// Whether the `RocksDB` store retained raw consensus blocks.
+    pub full_blocks: bool,
+    /// First streamed height.
+    pub start_height: u32,
+    /// Last streamed height.
+    pub end_height: u32,
+    /// Concurrent readers.
+    pub reader_count: u32,
+    /// Maximum blocks per chunk.
+    pub chunk_blocks: u32,
+    /// Mean of the `RocksDB` per-reader block rates.
+    pub per_reader_blocks_per_second_mean: f64,
+    /// Mean of the `RocksDB` per-reader output byte rates.
+    pub per_reader_bytes_per_second_mean: f64,
+    /// Blocks the `RocksDB` readers returned.
+    pub output_block_count: u32,
+    /// Output digest the `RocksDB` readers returned.
+    pub output_digest_sha256: String,
 }
 
 /// ADR-0004 Decision 7 diagnostic gate evaluation recorded in segmented reports.
@@ -1775,8 +1803,16 @@ pub struct PostgresSegmentedGateEvaluation {
     pub rocksdb_build_seconds: Option<f64>,
     /// Baseline `RocksDB` physical store bytes, if supplied.
     pub rocksdb_storage_bytes: Option<u64>,
-    /// Baseline `RocksDB` streaming blocks/s from a range-read measurement, if supplied.
+    /// Baseline `RocksDB` per-reader mean streaming blocks/s over the same range, if supplied.
     pub rocksdb_streaming_blocks_per_second: Option<f64>,
+    /// Baseline `RocksDB` per-reader mean streaming output bytes/s, if supplied.
+    pub rocksdb_streaming_bytes_per_second: Option<f64>,
+    /// Statistic compared by the streaming gate.
+    pub streaming_gate_statistic: &'static str,
+    /// Whether both engines returned the same output digest for the streamed range.
+    pub streaming_output_digest_matches_rocksdb: Option<bool>,
+    /// Per-reader output byte-rate ratio (`postgres / rocksdb`), informational.
+    pub streaming_bytes_ratio_vs_rocksdb: Option<f64>,
     /// Build duration ratio (`postgres_build / rocksdb_build`, target `<= 4.0`).
     pub build_time_ratio_vs_rocksdb: Option<f64>,
     /// Whether build-time ratio satisfied `<= 4.0` (`None` when unmeasured).
@@ -1824,6 +1860,8 @@ pub struct PostgresSegmentedStorageReport {
     pub reader_workload: PostgresSegmentedReaderWorkloadSummary,
     /// Non-double-counted relation/TOAST/index/WAL footprint.
     pub footprint: PostgresSegmentedFootprintSummary,
+    /// Long-range compact-block streaming with no writer active, when measured.
+    pub range_streaming: Option<RangeStreamingSummary>,
     /// ADR-0004 Decision 7 diagnostic evaluation.
     pub adr0004_gate_evaluation: PostgresSegmentedGateEvaluation,
     /// Benchmark client process peak RSS.
@@ -1837,6 +1875,8 @@ pub struct PostgresSegmentedReportInputs {
     pub run: PostgresSegmentedRunReport,
     /// Optional `RocksDB` baseline report comparison inputs.
     pub baseline: Option<PostgresSegmentedBaselineInput>,
+    /// Optional `RocksDB` long-range streaming baseline over the same range and reader count.
+    pub streaming_baseline: Option<PostgresSegmentedStreamingBaselineInput>,
     /// Runtime container resource partition and DB/pooler image evidence.
     pub runtime_evidence: PostgresSegmentedRuntimeEvidence,
     /// Benchmark client process peak RSS.
@@ -2052,7 +2092,42 @@ impl PostgresSegmentedStorageReport {
         self.validate_server_and_config()?;
         self.validate_validation_and_footprint()?;
         self.validate_timings_and_rates()?;
+        self.validate_range_streaming()?;
         self.validate_gates_and_resources()
+    }
+
+    fn validate_range_streaming(&self) -> Result<(), BenchError> {
+        let gate = &self.adr0004_gate_evaluation;
+        let Some(streamed) = self.range_streaming.as_ref() else {
+            if self.timings.range_streaming_seconds != 0.0
+                || gate.streaming_throughput_ratio_vs_rocksdb.is_some()
+                || gate.streaming_throughput_gate_passed.is_some()
+                || gate.streaming_output_digest_matches_rocksdb.is_some()
+            {
+                return Err(BenchError::report_format(
+                    "postgres-segmented streaming timings or gates require a range_streaming measurement",
+                ));
+            }
+            return Ok(());
+        };
+        validate_range_streaming_summary(streamed, self.validation.tip_height)?;
+        match (
+            gate.streaming_throughput_ratio_vs_rocksdb,
+            gate.streaming_throughput_gate_passed,
+        ) {
+            (None, None) => Ok(()),
+            (Some(ratio), Some(passed))
+                if ratio.is_finite()
+                    && ratio > 0.0
+                    && gate.streaming_output_digest_matches_rocksdb == Some(true)
+                    && passed == (ratio >= STREAMING_THROUGHPUT_MIN_RATIO) =>
+            {
+                Ok(())
+            }
+            _ => Err(BenchError::report_format(
+                "postgres-segmented streaming gate requires a matching RocksDB digest and a ratio consistent with the 0.5 threshold",
+            )),
+        }
     }
 
     fn validate_gates_and_resources(&self) -> Result<(), BenchError> {
@@ -2316,12 +2391,12 @@ impl PostgresSegmentedStorageReport {
                 self.timings.footprint_measurement_seconds,
             ),
             (
-                "bulk_build_blocks_per_second",
-                self.timings.bulk_build_blocks_per_second,
+                "range_streaming_seconds",
+                self.timings.range_streaming_seconds,
             ),
             (
-                "streaming_blocks_per_second",
-                self.timings.streaming_blocks_per_second,
+                "bulk_build_blocks_per_second",
+                self.timings.bulk_build_blocks_per_second,
             ),
             (
                 "per_reader_blocks_per_second_mean",
@@ -2400,6 +2475,49 @@ impl PostgresSegmentedStorageReport {
     }
 }
 
+/// Validates internal consistency of one long-range streaming measurement whose
+/// range must end at `expected_tip_height`.
+pub fn validate_range_streaming_summary(
+    streamed: &RangeStreamingSummary,
+    expected_tip_height: u32,
+) -> Result<(), BenchError> {
+    let expected_blocks = u64::from(streamed.end_height)
+        .checked_sub(u64::from(streamed.start_height))
+        .map(|span| span + 1);
+    let output = &streamed.output;
+    let returned_bytes = output.stored_bytes;
+    let readers_consistent = streamed.reader_count > 0
+        && streamed.chunk_blocks > 0
+        && streamed.readers.len() == usize::try_from(streamed.reader_count).unwrap_or(0)
+        && streamed.readers.iter().all(|reader| {
+            reader.block_count == streamed.block_count
+                && reader.output_bytes == returned_bytes
+                && reader.blocks_per_second.is_finite()
+                && reader.blocks_per_second > 0.0
+                && reader.bytes_per_second.is_finite()
+                && reader.bytes_per_second > 0.0
+        });
+    let mean = streamed
+        .readers
+        .iter()
+        .map(|reader| reader.blocks_per_second)
+        .sum::<f64>()
+        / f64::from(streamed.reader_count.max(1));
+    if streamed.end_height != expected_tip_height
+        || expected_blocks != Some(streamed.block_count)
+        || u64::from(output.block_count) != streamed.block_count
+        || (output.first_height, output.last_height) != (streamed.start_height, streamed.end_height)
+        || !is_lowercase_sha256(&output.digest_sha256)
+        || !readers_consistent
+        || (mean - streamed.per_reader_blocks_per_second_mean).abs() > mean.abs().max(1.0) * 1e-9
+    {
+        return Err(BenchError::report_format(
+            "range streaming measurement is internally inconsistent or does not end at the persisted tip",
+        ));
+    }
+    Ok(())
+}
+
 /// Builds a closed [`BenchmarkReport::PostgresSegmentedStorage`] report from a
 /// completed segmented benchmark run and optional `RocksDB` comparison baseline.
 #[must_use]
@@ -2427,27 +2545,22 @@ pub fn build_postgres_segmented_storage_report(
     } else {
         0.0
     };
-    let streaming_blocks_per_second = run.reader_workload.per_reader_blocks_per_second_mean;
     let adr0004_gate_evaluation = evaluate_adr0004_gates(
         &fixture,
         &run,
         bulk_build_seconds,
-        streaming_blocks_per_second,
-        inputs.baseline.as_ref(),
+        (inputs.baseline.as_ref(), inputs.streaming_baseline.as_ref()),
     );
 
     let configuration = build_segmented_config_summary(&run);
     let validation =
         build_segmented_validation_summary(&run, tip_hash_hex, fixture_sequence_digest_match);
-    let timings = build_segmented_timing_summary(
-        &run,
-        bulk_build_seconds,
-        bulk_build_blocks_per_second,
-        streaming_blocks_per_second,
-    );
+    let timings =
+        build_segmented_timing_summary(&run, bulk_build_seconds, bulk_build_blocks_per_second);
     let tip_follow = build_segmented_tip_follow_summary(&run);
     let reader_workload = build_segmented_reader_summary(&run);
     let footprint = build_segmented_footprint_summary(run.footprint);
+    let range_streaming = run.range_streaming;
 
     BenchmarkReport::PostgresSegmentedStorage(Box::new(PostgresSegmentedStorageReport {
         contract_identity: REPORT_CONTRACT_IDENTITY.to_owned(),
@@ -2463,6 +2576,7 @@ pub fn build_postgres_segmented_storage_report(
         tip_follow,
         reader_workload,
         footprint,
+        range_streaming,
         adr0004_gate_evaluation,
         benchmark_client_peak_rss: inputs.benchmark_client_peak_rss,
     }))
@@ -2532,7 +2646,6 @@ fn build_segmented_timing_summary(
     run: &PostgresSegmentedRunReport,
     bulk_build_seconds: f64,
     bulk_build_blocks_per_second: f64,
-    streaming_blocks_per_second: f64,
 ) -> PostgresSegmentedTimingSummary {
     PostgresSegmentedTimingSummary {
         wall_clock_seconds: run.timings.wall_clock_seconds,
@@ -2548,8 +2661,8 @@ fn build_segmented_timing_summary(
         contended_tip_follow_seconds: run.timings.contended_tip_follow_seconds,
         fresh_validation_seconds: run.timings.fresh_validation_seconds,
         footprint_measurement_seconds: run.timings.footprint_measurement_seconds,
+        range_streaming_seconds: run.timings.range_streaming_seconds,
         bulk_build_blocks_per_second,
-        streaming_blocks_per_second,
     }
 }
 
@@ -2623,12 +2736,19 @@ fn build_segmented_footprint_summary(
 struct BaselineGateComparison {
     rocksdb_build_seconds: Option<f64>,
     rocksdb_storage_bytes: Option<u64>,
-    rocksdb_streaming_blocks_per_second: Option<f64>,
     build_time_ratio_vs_rocksdb: Option<f64>,
     build_time_gate_passed: Option<bool>,
     storage_size_ratio_vs_rocksdb: Option<f64>,
     storage_size_gate_passed: Option<bool>,
+}
+
+#[derive(Default)]
+struct StreamingGateComparison {
+    rocksdb_streaming_blocks_per_second: Option<f64>,
+    rocksdb_streaming_bytes_per_second: Option<f64>,
+    streaming_output_digest_matches_rocksdb: Option<bool>,
     streaming_throughput_ratio_vs_rocksdb: Option<f64>,
+    streaming_bytes_ratio_vs_rocksdb: Option<f64>,
     streaming_throughput_gate_passed: Option<bool>,
 }
 
@@ -2636,7 +2756,6 @@ fn evaluate_baseline_comparison(
     fixture: &FixtureSummary,
     run: &PostgresSegmentedRunReport,
     bulk_build_seconds: f64,
-    streaming_blocks_per_second: f64,
     baseline: Option<&PostgresSegmentedBaselineInput>,
 ) -> BaselineGateComparison {
     let matched_baseline = baseline.filter(|base| {
@@ -2655,13 +2774,10 @@ fn evaluate_baseline_comparison(
         return BaselineGateComparison {
             rocksdb_build_seconds: None,
             rocksdb_storage_bytes: None,
-            rocksdb_streaming_blocks_per_second: None,
             build_time_ratio_vs_rocksdb: None,
             build_time_gate_passed: None,
             storage_size_ratio_vs_rocksdb: None,
             storage_size_gate_passed: None,
-            streaming_throughput_ratio_vs_rocksdb: None,
-            streaming_throughput_gate_passed: None,
         };
     };
 
@@ -2682,37 +2798,67 @@ fn evaluate_baseline_comparison(
         .map(|b| u64_to_f64(run.footprint.total_storage_bytes) / u64_to_f64(b));
     let storage_size_gate_passed = storage_size_ratio_vs_rocksdb.map(|r| r < 2.0);
 
-    let rocksdb_streaming_blocks_per_second = base
-        .streaming_blocks_per_second
-        .filter(|&b| b.is_finite() && b > 0.0);
-    let streaming_throughput_ratio_vs_rocksdb =
-        rocksdb_streaming_blocks_per_second.map(|b| streaming_blocks_per_second / b);
-    let streaming_throughput_gate_passed = streaming_throughput_ratio_vs_rocksdb.map(|r| r >= 0.5);
-
     BaselineGateComparison {
         rocksdb_build_seconds,
         rocksdb_storage_bytes,
-        rocksdb_streaming_blocks_per_second,
         build_time_ratio_vs_rocksdb,
         build_time_gate_passed,
         storage_size_ratio_vs_rocksdb,
         storage_size_gate_passed,
-        streaming_throughput_ratio_vs_rocksdb,
-        streaming_throughput_gate_passed,
     }
 }
 
-fn evaluate_adr0004_gates(
+/// Compares the `PostgreSQL` streaming measurement with a `RocksDB` baseline
+/// over the same fixture, stored set, range, reader count, and chunk size.
+fn evaluate_streaming_comparison(
     fixture: &FixtureSummary,
     run: &PostgresSegmentedRunReport,
-    bulk_build_seconds: f64,
-    streaming_blocks_per_second: f64,
-    baseline: Option<&PostgresSegmentedBaselineInput>,
-) -> PostgresSegmentedGateEvaluation {
+    baseline: Option<&PostgresSegmentedStreamingBaselineInput>,
+) -> StreamingGateComparison {
+    let (Some(streamed), Some(base)) = (run.range_streaming.as_ref(), baseline) else {
+        return StreamingGateComparison::default();
+    };
+    let fixture_manifest_sha256 = &fixture.digest_sha256;
+    let matched = base.fixture_manifest_sha256 == *fixture_manifest_sha256
+        && base.full_blocks == run.full_blocks
+        && (
+            base.start_height,
+            base.end_height,
+            base.reader_count,
+            base.chunk_blocks,
+        ) == (
+            streamed.start_height,
+            streamed.end_height,
+            streamed.reader_count,
+            streamed.chunk_blocks,
+        )
+        && base.output_block_count == streamed.output.block_count
+        && base.per_reader_blocks_per_second_mean.is_finite()
+        && base.per_reader_blocks_per_second_mean > 0.0
+        && base.per_reader_bytes_per_second_mean.is_finite()
+        && base.per_reader_bytes_per_second_mean > 0.0;
+    if !matched {
+        return StreamingGateComparison::default();
+    }
+    let digest_match = base.output_digest_sha256 == streamed.output.digest_sha256;
+    let ratio = streamed.per_reader_blocks_per_second_mean / base.per_reader_blocks_per_second_mean;
+    let bytes_ratio =
+        streamed.per_reader_bytes_per_second_mean / base.per_reader_bytes_per_second_mean;
+    StreamingGateComparison {
+        rocksdb_streaming_blocks_per_second: Some(base.per_reader_blocks_per_second_mean),
+        rocksdb_streaming_bytes_per_second: Some(base.per_reader_bytes_per_second_mean),
+        streaming_output_digest_matches_rocksdb: Some(digest_match),
+        streaming_throughput_ratio_vs_rocksdb: digest_match.then_some(ratio),
+        streaming_bytes_ratio_vs_rocksdb: digest_match.then_some(bytes_ratio),
+        streaming_throughput_gate_passed: digest_match
+            .then_some(ratio >= STREAMING_THROUGHPUT_MIN_RATIO),
+    }
+}
+
+fn evaluate_tip_commit_latency(run: &PostgresSegmentedRunReport) -> Option<bool> {
     let uncontended = &run.tip_follow.uncontended_commit_latencies_ms;
     let contended = &run.tip_follow.contended_commit_latencies_ms;
-    let tip_commit_latency_under_2s = if (uncontended.sample_count > 0
-        && uncontended.max_ms >= 2_000.0)
+    if (uncontended.sample_count > 0 && uncontended.max_ms >= 2_000.0)
         || (contended.sample_count > 0 && contended.max_ms >= 2_000.0)
     {
         Some(false)
@@ -2720,7 +2866,20 @@ fn evaluate_adr0004_gates(
         Some(true)
     } else {
         None
-    };
+    }
+}
+
+fn evaluate_adr0004_gates(
+    fixture: &FixtureSummary,
+    run: &PostgresSegmentedRunReport,
+    bulk_build_seconds: f64,
+    (baseline, streaming_baseline): (
+        Option<&PostgresSegmentedBaselineInput>,
+        Option<&PostgresSegmentedStreamingBaselineInput>,
+    ),
+) -> PostgresSegmentedGateEvaluation {
+    let contended = &run.tip_follow.contended_commit_latencies_ms;
+    let tip_commit_latency_under_2s = evaluate_tip_commit_latency(run);
 
     let max_segment_bytes_respected = run.footprint.max_segment_byte_len <= run.max_segment_bytes
         && run.max_segment_bytes <= MAX_SETTLED_SEGMENT_BYTES;
@@ -2735,21 +2894,16 @@ fn evaluate_adr0004_gates(
         && live_tail_bounded
         && concurrent_readers_zero_errors;
 
-    let cmp = evaluate_baseline_comparison(
-        fixture,
-        run,
-        bulk_build_seconds,
-        streaming_blocks_per_second,
-        baseline,
-    );
-    let baseline_provided = baseline.is_some();
+    let cmp = evaluate_baseline_comparison(fixture, run, bulk_build_seconds, baseline);
+    let streaming = evaluate_streaming_comparison(fixture, run, streaming_baseline);
+    let baseline_provided = baseline.is_some() || streaming_baseline.is_some();
     let standalone_failed = tip_commit_latency_under_2s == Some(false)
         || !max_segment_bytes_respected
         || !live_tail_bounded
         || !concurrent_readers_zero_errors;
     let any_baseline_failed = cmp.build_time_gate_passed == Some(false)
         || cmp.storage_size_gate_passed == Some(false)
-        || cmp.streaming_throughput_gate_passed == Some(false);
+        || streaming.streaming_throughput_gate_passed == Some(false);
     let all_baseline_gates_passed = if !baseline_provided {
         None
     } else if standalone_failed || any_baseline_failed {
@@ -2757,7 +2911,7 @@ fn evaluate_adr0004_gates(
     } else if all_standalone_gates_passed
         && cmp.build_time_gate_passed == Some(true)
         && cmp.storage_size_gate_passed == Some(true)
-        && cmp.streaming_throughput_gate_passed == Some(true)
+        && streaming.streaming_throughput_gate_passed == Some(true)
     {
         Some(true)
     } else {
@@ -2772,13 +2926,17 @@ fn evaluate_adr0004_gates(
         baseline_provided,
         rocksdb_build_seconds: cmp.rocksdb_build_seconds,
         rocksdb_storage_bytes: cmp.rocksdb_storage_bytes,
-        rocksdb_streaming_blocks_per_second: cmp.rocksdb_streaming_blocks_per_second,
+        rocksdb_streaming_blocks_per_second: streaming.rocksdb_streaming_blocks_per_second,
+        rocksdb_streaming_bytes_per_second: streaming.rocksdb_streaming_bytes_per_second,
+        streaming_gate_statistic: STREAMING_GATE_STATISTIC,
+        streaming_output_digest_matches_rocksdb: streaming.streaming_output_digest_matches_rocksdb,
+        streaming_bytes_ratio_vs_rocksdb: streaming.streaming_bytes_ratio_vs_rocksdb,
         build_time_ratio_vs_rocksdb: cmp.build_time_ratio_vs_rocksdb,
         build_time_gate_passed: cmp.build_time_gate_passed,
         storage_size_ratio_vs_rocksdb: cmp.storage_size_ratio_vs_rocksdb,
         storage_size_gate_passed: cmp.storage_size_gate_passed,
-        streaming_throughput_ratio_vs_rocksdb: cmp.streaming_throughput_ratio_vs_rocksdb,
-        streaming_throughput_gate_passed: cmp.streaming_throughput_gate_passed,
+        streaming_throughput_ratio_vs_rocksdb: streaming.streaming_throughput_ratio_vs_rocksdb,
+        streaming_throughput_gate_passed: streaming.streaming_throughput_gate_passed,
         all_standalone_gates_passed,
         all_baseline_gates_passed,
     }
@@ -5211,6 +5369,7 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
                 contended_tip_follow_seconds: 0.4,
                 fresh_validation_seconds: 0.1,
                 footprint_measurement_seconds: 0.1,
+                range_streaming_seconds: 0.0,
             },
             tip_follow: TipFollowRunMetrics {
                 uncontended_commit_latencies_ms: LatencyPercentilesMillis::from_samples(&[
@@ -5225,7 +5384,170 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
             reader_workload: sample_postgres_segmented_reader_workload(),
             reader_latencies_ms: LatencyPercentilesMillis::from_samples(&[2.0, 3.0]),
             footprint: sample_postgres_segmented_footprint(),
+            range_streaming: None,
         }
+    }
+
+    fn sample_range_streaming(
+        digest_sha256: &str,
+        blocks_per_second: f64,
+    ) -> crate::range_streaming::RangeStreamingSummary {
+        let reader = crate::range_streaming::RangeStreamingReaderResult {
+            worker_index: 0,
+            block_count: 6,
+            output_bytes: 600,
+            fetched_bytes: 900,
+            chunk_count: 2,
+            elapsed_seconds: 6.0 / blocks_per_second,
+            blocks_per_second,
+            bytes_per_second: blocks_per_second * 100.0,
+        };
+        crate::range_streaming::RangeStreamingSummary {
+            start_height: 5,
+            end_height: 10,
+            block_count: 6,
+            reader_count: 2,
+            chunk_blocks: 4,
+            wall_clock_seconds: 6.0 / blocks_per_second,
+            per_reader_blocks_per_second_mean: blocks_per_second,
+            per_reader_blocks_per_second_min: blocks_per_second,
+            per_reader_bytes_per_second_mean: blocks_per_second * 100.0,
+            aggregate_blocks_per_second: blocks_per_second * 2.0,
+            aggregate_bytes_per_second: blocks_per_second * 200.0,
+            chunk_latencies_ms: crate::latency::LatencyPercentilesMillis::from_samples(&[1.0, 2.0]),
+            output: crate::compact_block_range_output::CompactBlockRangeOutputEvidence {
+                block_count: 6,
+                first_height: 5,
+                last_height: 10,
+                stored_bytes: 600,
+                structured_artifact_bytes: 500,
+                digest_sha256: digest_sha256.to_owned(),
+            },
+            readers: vec![
+                reader.clone(),
+                crate::range_streaming::RangeStreamingReaderResult {
+                    worker_index: 1,
+                    ..reader
+                },
+            ],
+        }
+    }
+
+    fn sample_streaming_baseline(
+        digest_sha256: &str,
+        blocks_per_second: f64,
+    ) -> super::PostgresSegmentedStreamingBaselineInput {
+        super::PostgresSegmentedStreamingBaselineInput {
+            fixture_manifest_sha256: "33".repeat(32),
+            full_blocks: false,
+            start_height: 5,
+            end_height: 10,
+            reader_count: 2,
+            chunk_blocks: 4,
+            per_reader_blocks_per_second_mean: blocks_per_second,
+            per_reader_bytes_per_second_mean: blocks_per_second * 100.0,
+            output_block_count: 6,
+            output_digest_sha256: digest_sha256.to_owned(),
+        }
+    }
+
+    #[test]
+    fn postgres_segmented_streaming_gate_compares_matched_rocksdb_range()
+    -> Result<(), crate::BenchError> {
+        let digest = "ab".repeat(32);
+        let mut inputs = sample_postgres_segmented_inputs();
+        inputs.run.range_streaming = Some(sample_range_streaming(&digest, 60.0));
+        inputs.run.timings.range_streaming_seconds = 0.2;
+        inputs.streaming_baseline = Some(sample_streaming_baseline(&digest, 100.0));
+        let report = super::build_postgres_segmented_storage_report(
+            sample_fixture_summary(),
+            inputs.clone(),
+        );
+        report.validate()?;
+        let gate = &report
+            .postgres_segmented_storage()
+            .ok_or_else(|| crate::BenchError::report_format("expected segmented variant"))?
+            .adr0004_gate_evaluation;
+        assert_eq!(gate.streaming_output_digest_matches_rocksdb, Some(true));
+        assert_eq!(gate.streaming_throughput_ratio_vs_rocksdb, Some(0.6));
+        assert_eq!(gate.streaming_throughput_gate_passed, Some(true));
+        assert_eq!(gate.rocksdb_streaming_blocks_per_second, Some(100.0));
+
+        let mut slow = inputs.clone();
+        slow.streaming_baseline = Some(sample_streaming_baseline(&digest, 200.0));
+        let slow_report =
+            super::build_postgres_segmented_storage_report(sample_fixture_summary(), slow);
+        slow_report.validate()?;
+        assert_eq!(
+            slow_report
+                .postgres_segmented_storage()
+                .and_then(|seg| seg.adr0004_gate_evaluation.streaming_throughput_gate_passed),
+            Some(false)
+        );
+
+        let mut other_digest = inputs.clone();
+        other_digest.streaming_baseline = Some(sample_streaming_baseline(&"cd".repeat(32), 100.0));
+        let differing =
+            super::build_postgres_segmented_storage_report(sample_fixture_summary(), other_digest);
+        let differing_gate = &differing
+            .postgres_segmented_storage()
+            .ok_or_else(|| crate::BenchError::report_format("expected segmented variant"))?
+            .adr0004_gate_evaluation;
+        assert_eq!(
+            differing_gate.streaming_output_digest_matches_rocksdb,
+            Some(false)
+        );
+        assert_eq!(differing_gate.streaming_throughput_ratio_vs_rocksdb, None);
+
+        let mut other_readers = inputs;
+        if let Some(ref mut base) = other_readers.streaming_baseline {
+            base.reader_count = 4;
+        }
+        let unmatched =
+            super::build_postgres_segmented_storage_report(sample_fixture_summary(), other_readers);
+        assert_eq!(
+            unmatched.postgres_segmented_storage().and_then(|seg| seg
+                .adr0004_gate_evaluation
+                .streaming_throughput_ratio_vs_rocksdb),
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn postgres_segmented_validation_rejects_inconsistent_streaming_evidence()
+    -> Result<(), crate::BenchError> {
+        let digest = "ab".repeat(32);
+        let mut inputs = sample_postgres_segmented_inputs();
+        inputs.run.range_streaming = Some(sample_range_streaming(&digest, 60.0));
+        inputs.run.timings.range_streaming_seconds = 0.2;
+        inputs.streaming_baseline = Some(sample_streaming_baseline(&digest, 100.0));
+        let report =
+            super::build_postgres_segmented_storage_report(sample_fixture_summary(), inputs);
+        let super::BenchmarkReport::PostgresSegmentedStorage(seg) = report else {
+            return Err(crate::BenchError::report_format(
+                "expected segmented variant",
+            ));
+        };
+        seg.validate_segmented()?;
+
+        let mut wrong_tip = seg.clone();
+        if let Some(ref mut streamed) = wrong_tip.range_streaming {
+            streamed.end_height = 9;
+            streamed.block_count = 5;
+        }
+        assert!(wrong_tip.validate_segmented().is_err());
+
+        let mut claimed_pass = seg.clone();
+        claimed_pass
+            .adr0004_gate_evaluation
+            .streaming_output_digest_matches_rocksdb = Some(false);
+        assert!(claimed_pass.validate_segmented().is_err());
+
+        let mut missing_measurement = seg;
+        missing_measurement.range_streaming = None;
+        assert!(missing_measurement.validate_segmented().is_err());
+        Ok(())
     }
 
     fn sample_postgres_segmented_reader_workload()
@@ -5272,7 +5594,6 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
             baseline: Some(super::PostgresSegmentedBaselineInput {
                 build_seconds: Some(1.0),
                 storage_bytes: Some(100_000),
-                streaming_blocks_per_second: Some(80.0),
                 network: "zcash-regtest".to_owned(),
                 first_height: 1,
                 tip_height: 10,
@@ -5281,6 +5602,7 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
                 full_blocks: false,
                 includes_wallet_projection: true,
             }),
+            streaming_baseline: None,
             runtime_evidence: super::PostgresSegmentedRuntimeEvidence {
                 database_image_reference: None,
                 pooler_image_reference: None,
