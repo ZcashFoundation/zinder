@@ -8,6 +8,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [0.30.0] - 2026-11-28
+
+**Upgrade class:** `compatible` — Reversible by redeploying the previous release against the same store and schema.
+
+### Added
+
+- x86-64 Linux hosts without ADX or AVX2 can run the signed Zinder image using the `-portable` tag suffix. The `zinder-personal-compose-portable.yaml` release asset pins that image by digest. ([#771](https://github.com/ZcashFoundation/zinder/pull/771))
+
+
 ## [0.29.1] - 2026-11-28
 
 **Upgrade class:** `compatible` — Reversible by redeploying the previous release against the same store and schema.
