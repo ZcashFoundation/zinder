@@ -1,7 +1,0 @@
-kind: added
-body: x86-64 Linux hosts without ADX or AVX2 can run the signed Zinder image using the `-portable` tag suffix. The `zinder-personal-compose-portable.yaml` release asset pins that image by digest.
-time: 2026-11-28T18:41:16.361906103Z
-custom:
-    Bump: minor
-    PR: "771"
-    Upgrade: compatible
