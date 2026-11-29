@@ -39,8 +39,8 @@ use database::{
     run_durable_checkpoint, vacuum_built_schema, validate_required_posture, wal_bytes_delta,
 };
 use loader::{
-    BulkStreamConfig, BulkStreamOutcome, WriterFenceHandle, execute_streaming_bulk_load,
-    mark_schema_build_report_validated, mark_schema_completed,
+    BulkStreamConfig, BulkStreamOutcome, WriterFenceHandle, acquire_post_finalize_writer_term,
+    execute_streaming_bulk_load, mark_schema_build_report_validated, mark_schema_completed,
 };
 use preparation::{
     CheckpointPolicy, PreparationTimers, StreamingPrepareState, seed_commitment_trees,
@@ -764,7 +764,7 @@ async fn execute_writer_bulk_phase(
         seed_lease_duration_ms: BENCHMARK_LEASE_DURATION_MS,
         post_finalize_lease_duration_ms: BENCHMARK_LEASE_DURATION_MS,
     };
-    let bulk_stream = execute_streaming_bulk_load(
+    let mut bulk_stream = execute_streaming_bulk_load(
         &mut writer_conn.client,
         &prepared.source,
         &stream_cfg,
@@ -777,9 +777,13 @@ async fn execute_writer_bulk_phase(
     let durable_checkpoint = (checkpoint_started.elapsed(), checkpoint_performed);
     let wal_after_build = measure_wal_lsn(&writer_conn.client).await?;
     let bulk_wal_bytes = wal_bytes_delta(&writer_conn.client, &wal_start, &wal_after_build).await?;
-    let vacuum_started = Instant::now();
-    vacuum_built_schema(&writer_conn.client, &config.schema_name).await?;
-    let post_build_vacuum = vacuum_started.elapsed();
+    let (post_build_vacuum, writer_epoch) = vacuum_build_and_renew_writer_term(
+        &writer_conn.client,
+        &config.schema_name,
+        bulk_stream.writer_epoch,
+    )
+    .await?;
+    bulk_stream.writer_epoch = writer_epoch;
     let wal_after_bulk = measure_wal_lsn(&writer_conn.client).await?;
     let build_recorded_at_unix_micros =
         read_build_recorded_at_unix_micros(&writer_conn.client, &config.schema_name).await?;
@@ -795,6 +799,28 @@ async fn execute_writer_bulk_phase(
         durable_checkpoint,
         post_build_vacuum,
     })
+}
+
+/// Freezes the built tables and takes a fresh writer term for tip following.
+///
+/// The vacuum and its `CHECKPOINT` can outlast the lease the build granted,
+/// so the term follows them. Returns the vacuum's duration and the new epoch.
+pub async fn vacuum_build_and_renew_writer_term(
+    client: &tokio_postgres::Client,
+    schema_name: &str,
+    writer_epoch: i64,
+) -> Result<(Duration, i64), BenchError> {
+    let vacuum_started = Instant::now();
+    vacuum_built_schema(client, schema_name).await?;
+    let post_build_vacuum = vacuum_started.elapsed();
+    let renewed_epoch = acquire_post_finalize_writer_term(
+        client,
+        schema_name,
+        writer_epoch,
+        BENCHMARK_LEASE_DURATION_MS,
+    )
+    .await?;
+    Ok((post_build_vacuum, renewed_epoch))
 }
 
 /// Seeds preparation for the fixture: commitment trees when they can be

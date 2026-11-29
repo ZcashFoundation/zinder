@@ -1,6 +1,8 @@
 //! Credential-safe PostgreSQL connection management, posture checks, WAL LSN
 //! diffing, and checked numeric/substring conversions.
 
+use std::time::Duration;
+
 use tokio::task::JoinHandle;
 use tokio_postgres::{Client, NoTls};
 
@@ -238,35 +240,63 @@ pub async fn vacuum_built_schema(client: &Client, schema_name: &str) -> Result<(
 /// Waits until no `VACUUM` runs in any database of the cluster, so a
 /// background vacuum of the build database does not share the measured
 /// attach run's database CPUs. Returns how long it waited.
+///
+/// `timeout` bounds the whole wait, database responses included.
 pub async fn wait_for_cluster_vacuums(
     client: &Client,
-    timeout: std::time::Duration,
-) -> Result<std::time::Duration, BenchError> {
-    let started = std::time::Instant::now();
-    loop {
-        let running: Vec<String> = client
+    timeout: Duration,
+) -> Result<Duration, BenchError> {
+    wait_until_no_vacuum_runs(timeout, || async move {
+        client
             .query(
                 "SELECT COALESCE(datname, datid::TEXT) FROM pg_stat_progress_vacuum ORDER BY 1",
                 &[],
             )
             .await
-            .map_err(|err| postgres_error("reading pg_stat_progress_vacuum", &err))?
-            .iter()
-            .map(|row| row.get(0))
-            .collect();
+            .map(|rows| rows.iter().map(|row| row.get(0)).collect())
+            .map_err(|err| postgres_error("reading pg_stat_progress_vacuum", &err))
+    })
+    .await
+}
+
+/// Polls `running_vacuums`, which lists the databases a `VACUUM` runs in,
+/// until it lists none or `timeout` passes.
+async fn wait_until_no_vacuum_runs<F, Fut>(
+    timeout: Duration,
+    mut running_vacuums: F,
+) -> Result<Duration, BenchError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Vec<String>, BenchError>>,
+{
+    let started = tokio::time::Instant::now();
+    loop {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        let running = tokio::time::timeout(remaining, running_vacuums())
+            .await
+            .map_err(|_| {
+                candidate_error(format!(
+                    "pg_stat_progress_vacuum did not answer within the {} s an attach run waits for the cluster to be idle",
+                    timeout.as_secs()
+                ))
+            })??;
         if running.is_empty() {
             return Ok(started.elapsed());
         }
-        if started.elapsed() >= timeout {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
             return Err(candidate_error(format!(
                 "a VACUUM is still running in database {} after {} s; an attach run waits for the cluster to be idle",
                 running.join(", "),
                 timeout.as_secs()
             )));
         }
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        tokio::time::sleep(VACUUM_POLL_INTERVAL.min(remaining)).await;
     }
 }
+
+/// How often an attach run checks for running vacuums.
+const VACUUM_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Reads `schema_meta.recorded_at`, set once when the build created the
 /// schema, in Unix microseconds. A database copy keeps it, so it links an
@@ -511,6 +541,53 @@ mod tests {
         );
         assert!(recovery_wal_segment_bytes(200, 100, segment).is_err());
         assert!(recovery_wal_segment_bytes(0, 1, 0).is_err());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn vacuum_wait_bounds_a_query_that_never_answers() {
+        let waited = wait_until_no_vacuum_runs(Duration::from_secs(600), || {
+            std::future::pending::<Result<Vec<String>, BenchError>>()
+        })
+        .await;
+        assert!(
+            waited
+                .as_ref()
+                .is_err_and(|err| err.to_string().contains("did not answer within the 600 s")),
+            "{waited:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn vacuum_wait_refuses_a_vacuum_that_outlasts_the_limit() {
+        let started = tokio::time::Instant::now();
+        let waited = wait_until_no_vacuum_runs(Duration::from_secs(5), || async {
+            Ok(vec!["zinder_bench".to_owned()])
+        })
+        .await;
+        assert!(
+            waited
+                .as_ref()
+                .is_err_and(|err| err.to_string().contains("still running in database")),
+            "{waited:?}"
+        );
+        assert_eq!(started.elapsed(), Duration::from_secs(5));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn vacuum_wait_returns_once_no_vacuum_runs() -> Result<(), BenchError> {
+        let mut polls = 0_u32;
+        let waited = wait_until_no_vacuum_runs(Duration::from_secs(5), || {
+            polls += 1;
+            let running = if polls < 3 {
+                vec!["zinder_bench".to_owned()]
+            } else {
+                Vec::new()
+            };
+            async move { Ok(running) }
+        })
+        .await?;
+        assert_eq!(waited, 2 * VACUUM_POLL_INTERVAL);
         Ok(())
     }
 

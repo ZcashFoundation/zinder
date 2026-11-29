@@ -39,6 +39,7 @@ use zinder_bench::{
         schema::{BENCHMARK_LEASE_DURATION_MS, MAX_SETTLED_SEGMENT_BYTES},
         segment_builder::seal_settled_segments,
         tip_follow::{TipAdvanceTarget, TipFollowParameters, TipFollowState},
+        vacuum_build_and_renew_writer_term,
         wallet_projection::ProvisionalWalletProjection,
     },
     range_streaming::{RANGE_STREAMING_WARM_CACHE_TREATMENT, RangeStreamingSummary},
@@ -961,6 +962,90 @@ async fn postgres_segmented_renews_lease_after_long_build_and_fences_settlement(
     verify_expired_tip_rejection(&mut conn.client, schema, fence, &mut target).await?;
     verify_settlement_fence_rejections(&mut conn.client, schema, fence, &tail_for_seal_test)
         .await?;
+    close_postgres(conn).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh disposable PostgreSQL database"]
+async fn postgres_segmented_renews_the_writer_term_after_post_build_maintenance() -> Result<()> {
+    let database_url = std::env::var(DATABASE_URL_ENV)
+        .map_err(|_| eyre!("set {DATABASE_URL_ENV} to a fresh disposable database"))?;
+    let fixture_dir = write_segmented_regtest_fixture(10)?;
+    let manifest = FixtureManifest::read(fixture_dir.path())?;
+    let manifest_sha256 = manifest.digest_sha256()?;
+    let source = FixtureNodeSource::open(fixture_dir.path(), &manifest)?;
+    let schema = "zinder_bench_seg_maintenance_lease";
+
+    let mut conn = connect_postgres(&database_url, "connect maintenance lease test").await?;
+    let mut wallet_projection = ProvisionalWalletProjection::new();
+    // The build grants a lease shorter than any maintenance, as a long
+    // VACUUM and CHECKPOINT outlast the real 30-second lease.
+    let mut bulk = execute_streaming_bulk_load(
+        &mut conn.client,
+        &source,
+        &BulkStreamConfig {
+            manifest: &manifest,
+            manifest_sha256: &manifest_sha256,
+            schema_name: schema,
+            full_blocks: false,
+            max_segment_bytes: MAX_SETTLED_SEGMENT_BYTES,
+            settled_segment_blocks: 3,
+            live_tail_max_blocks: 3,
+            bulk_block_count: 6,
+            seed_lease_duration_ms: 1,
+            post_finalize_lease_duration_ms: 1,
+        },
+        StreamingPrepareState::new(
+            manifest.activations_typed()?,
+            false,
+            BlockHeight::new(manifest.from_height),
+        ),
+        &mut wallet_projection,
+    )
+    .await?;
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let lease_expired: bool = conn
+        .client
+        .query_one(
+            &format!(
+                "SELECT lease_expires_at <= clock_timestamp() FROM {schema}.canonical_writer_fence WHERE singleton"
+            ),
+            &[],
+        )
+        .await?
+        .get(0);
+    assert!(lease_expired, "the build's 1 ms lease must have expired");
+    let (_, renewed_epoch) =
+        vacuum_build_and_renew_writer_term(&conn.client, schema, bulk.writer_epoch).await?;
+    assert_eq!(renewed_epoch, bulk.writer_epoch + 1);
+
+    let mut tip_state = TipFollowState::new(
+        TipFollowParameters {
+            network: Network::ZcashRegtest,
+            schema_name: schema.to_owned(),
+            fence: WriterFenceHandle {
+                writer_epoch: renewed_epoch,
+                lease_duration_ms: BENCHMARK_LEASE_DURATION_MS,
+            },
+            full_blocks: false,
+            max_segment_bytes: MAX_SETTLED_SEGMENT_BYTES,
+            settled_segment_blocks: 3,
+            live_tail_max_blocks: 3,
+            mempool_churn_txs_per_block: 1,
+        },
+        std::mem::take(&mut bulk.initial_tail),
+        bulk.initial_max_segment_bytes,
+    );
+    let mut target = TipAdvanceTarget {
+        source: &source,
+        prepare_state: &mut bulk.prepare_state,
+        wallet_projection: &mut wallet_projection,
+    };
+    let phase = tip_state
+        .advance_height_range(&mut conn.client, &mut target, Some((7, 8)))
+        .await?;
+    assert_commits_timed_by_height(&phase, &[7, 8]);
     close_postgres(conn).await?;
     Ok(())
 }
