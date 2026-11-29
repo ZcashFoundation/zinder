@@ -1,7 +1,0 @@
-kind: changed
-body: Zinder now certifies Zakura 1.9.0 in place of 1.8.6, with no store rebuild. Zakura 1.8.6 halts on Mainnet at its end-of-support height around 5 December 2026, so upgrade the node before then. Zakura 1.9.0 supports Mainnet up to height 3,660,343, around 10 December 2026. The Zakura upgrade moves its state to format 32 and is one-way; copy the node's state directory first, because an older release started on upgraded state resyncs from genesis. Every later backup must include the node's `static_files` directory. See the node upgrade runbook for the steps.
-time: 2026-11-29T00:00:00.000000000Z
-custom:
-    Bump: patch
-    PR: "821"
-    Upgrade: compatible

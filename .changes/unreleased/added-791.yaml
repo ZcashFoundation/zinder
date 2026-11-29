@@ -1,7 +1,0 @@
-kind: added
-body: Serve WalletQuery, lightwalletd compatibility, and ExplorerQuery over built-in PEM TLS. Zinder rereads PEM files every 60 seconds and on Unix SIGHUP without interrupting active streams. WalletQuery can require client certificates.
-time: 2026-11-29T08:14:12.553517043Z
-custom:
-    Bump: minor
-    PR: "791"
-    Upgrade: compatible

@@ -1,7 +1,0 @@
-kind: added
-body: A native `WalletQuery.CompactBlocksInRange` call now streams any range of retained history up to the visible tip, so a wallet first sync takes one call instead of one per 1,000 blocks and no longer fails when its epoch leaves retention. Servers advertise `wallet.read.wide_compact_block_range_v1` at contract revision 17, the same revision that changes Explorer `at_epoch_id` handling, and `zinder-client` sends a wide range as one call to them. Upgrade zinder-ingest together with zinder-query and wallet-mode zinder-compat-lightwalletd, because each admits ingest control only at its own contract revision.
-time: 2026-11-29T08:42:42.255021428Z
-custom:
-    Bump: minor
-    PR: "794"
-    Upgrade: compatible

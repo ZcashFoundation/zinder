@@ -1,7 +1,0 @@
-kind: fixed
-body: The explorer creates its configured `storage.secondary_path`, including missing parent directories, before opening its RocksDB secondaries. A fresh `zinder serve --preset explorer` or `zinder run explorer` deployment now starts with canonical and materialized-view capabilities enabled instead of exiting or silently disabling the materialized views, and a path that cannot be created fails startup with an error that names it.
-time: 2026-11-29T08:09:34.000000000Z
-custom:
-    Bump: patch
-    PR: "789"
-    Upgrade: compatible
