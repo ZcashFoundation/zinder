@@ -48,6 +48,7 @@ use super::canonical_read::encode_intrinsic_value_balances;
 use super::error::ExplorerError;
 use super::freshness::{
     UpstreamObservationCache, attach_upstream_observation, build_explorer_freshness,
+    withhold_view_freshness,
 };
 use super::transparent_input::encode_unresolved_transparent_inputs;
 
@@ -97,13 +98,28 @@ pub(crate) async fn query_transaction_detail(
             ExplorerError::internal("WalletQuery.Transaction response missing location")
         })?;
 
+    // A view read that fails leaves out the views' parts; only the
+    // canonical facts can fail the response.
     let mut response = transaction_detail_response(
         materialized_view_store,
         network_upgrade_activations,
         transaction_id,
-        chain_epoch,
-        location,
-    )?;
+        chain_epoch.clone(),
+        location.clone(),
+    )
+    .or_else(|error| {
+        if materialized_view_store.is_some() {
+            transaction_detail_response(
+                None,
+                network_upgrade_activations,
+                transaction_id,
+                chain_epoch,
+                location,
+            )
+        } else {
+            Err(error)
+        }
+    })?;
     if !include_intrinsic_value_balances {
         response.intrinsic_value_balances = None;
     }
@@ -200,6 +216,41 @@ fn resolve_transparent_rows(
         outputs,
         output_spends_known,
     })
+}
+
+/// Removes from `response` what it read from the views.
+///
+/// That is the fee record's paid fee, prevout resolution, and input values,
+/// and the outputs' spends, which it then names unavailable.
+pub(crate) fn withhold_transaction_detail_view_parts(response: &mut TransactionDetailResponse) {
+    response.paid_fee_zat = None;
+    response.prevout_resolution_status = 0;
+    for input in &mut response.transparent_inputs {
+        input.value_zat = None;
+    }
+    for output in &mut response.transparent_outputs {
+        output.spent_by = None;
+    }
+    let mined = matches!(
+        response
+            .location
+            .as_ref()
+            .and_then(|location| location.location.as_ref()),
+        Some(wire_location::Location::Mined(_))
+    );
+    let spends_withheld = mined && !response.transparent_outputs.is_empty();
+    if let Some(freshness) = response.freshness.as_mut() {
+        withhold_view_freshness(freshness);
+        let named = freshness
+            .unavailable
+            .iter()
+            .any(|field| field.field_path == TRANSPARENT_OUTPUT_SPENT_BY_FIELD_PATH);
+        if spends_withheld && !named {
+            freshness
+                .unavailable
+                .push(transparent_output_spend_status_unavailable());
+        }
+    }
 }
 
 fn transparent_output_spend_status_unavailable() -> UnavailableField {
@@ -332,11 +383,10 @@ fn resolve_transparent_output_spends(
         .into());
     }
 
-    let materialized_view_store = materialized_view_store.ok_or_else(|| {
-        ExplorerError::dependency_not_configured(
-            "TransactionDetail requires the explorer materialized-view store",
-        )
-    })?;
+    // Without the views the spends are unknown, which the response names.
+    let Some(materialized_view_store) = materialized_view_store else {
+        return Ok(None);
+    };
     resolve_materialized_transparent_output_spends(
         materialized_view_store,
         chain_epoch,
@@ -351,9 +401,6 @@ fn resolve_materialized_transparent_output_spends(
     transaction: &ResolvedTransactionDetail,
     requested_outpoints: &[TransparentOutPoint],
 ) -> Result<TransparentOutputSpends, Status> {
-    materialized_view_store
-        .try_catch_up()
-        .map_err(|error| ExplorerError::internal(error.to_string()))?;
     let expected_epoch = chain_epoch_from_message(chain_epoch.clone())
         .map_err(|error| ExplorerError::internal(error.to_string()))?;
     let mined_height = transaction

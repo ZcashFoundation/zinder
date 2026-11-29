@@ -45,15 +45,17 @@ use zinder_materializer::{
 use zinder_proto::ZINDER_ERROR_DOMAIN;
 use zinder_proto::capabilities::{
     EXPLORER_BLOCK_FINAL_NOTE_COMMITMENT_ROOTS_V1, EXPLORER_BLOCK_PRODUCTION_SERIES_V2,
-    EXPLORER_BLOCK_PRODUCTION_TIME_RANGE_V1, EXPLORER_BLOCK_TRANSACTIONS_V2,
-    EXPLORER_CHAIN_DISPLACED_BLOCK_DETAIL_V1, EXPLORER_CHAIN_DISPLACED_BLOCK_HISTORY_V1,
-    EXPLORER_COMMITMENT_ROOT_DISPLACED_MATCHES_V1, EXPLORER_COMMITMENT_ROOT_SEARCH_V1,
-    EXPLORER_PAID_FEE_DISTRIBUTION_V1, EXPLORER_TRANSACTION_INTRINSIC_VALUE_BALANCES_V1,
+    EXPLORER_BLOCK_PRODUCTION_TIME_RANGE_V1, EXPLORER_BLOCK_SUMMARY_V1,
+    EXPLORER_BLOCK_TRANSACTIONS_V2, EXPLORER_CHAIN_DISPLACED_BLOCK_DETAIL_V1,
+    EXPLORER_CHAIN_DISPLACED_BLOCK_HISTORY_V1, EXPLORER_COMMITMENT_ROOT_DISPLACED_MATCHES_V1,
+    EXPLORER_COMMITMENT_ROOT_SEARCH_V1, EXPLORER_PAID_FEE_DISTRIBUTION_V1,
+    EXPLORER_TRANSACTION_INTRINSIC_VALUE_BALANCES_V1,
 };
 use zinder_proto::v1::explorer::{
     BlockDetailRequest, BlockProductionInTimeRangeRequest, BlockProductionSeriesRequest,
     BlockSummariesInRangeRequest, CommitmentRootSearchRequest, DisplacedBlockDetailRequest,
-    DisplacedBlockHistoryRequest, ExplorerFreshness, PaidFeeDistributionRequest, ServerInfoRequest,
+    DisplacedBlockHistoryRequest, ExplorerFreshness, FeeSummaryRequest, OverviewSnapshotRequest,
+    PaidFeeDistributionRequest, RecentTransactionsRequest, ServerInfoRequest,
     TransactionDetailRequest, TransactionHistoryRequest, TransparentAddressDeltasRequest,
     block_detail_request, explorer_query_client::ExplorerQueryClient,
 };
@@ -77,6 +79,7 @@ use zinder_testkit::{
     open_test_materialized_view_store_for_canonical, sample_regtest_upgrade_activations,
 };
 
+mod ahead_views;
 mod retained_epoch;
 
 const TEST_REORG_WINDOW: u32 = 4;
@@ -120,7 +123,7 @@ struct AccumulatedCommitments {
 }
 
 struct ChainFixtureBundle {
-    _canonical_dir: TempDir,
+    canonical_dir: TempDir,
     _secondary_dir: TempDir,
     wallet_fixture: Option<WalletServingStoreFixture>,
     canonical_secondary: Option<RocksDbCanonicalSecondary>,
@@ -1015,7 +1018,7 @@ fn setup_canonical_chain_fixture() -> Result<ChainFixtureBundle> {
         open_explorer_secondaries(&canonical_path, secondary_dir.path())?;
 
     Ok(ChainFixtureBundle {
-        _canonical_dir: canonical_dir,
+        canonical_dir,
         _secondary_dir: secondary_dir,
         wallet_fixture: Some(wallet_fixture),
         canonical_secondary: Some(canonical_secondary),
@@ -1492,6 +1495,70 @@ async fn explorer_canonical_rpcs_and_paid_fee_unserved_end_to_end() -> Result<()
     Ok(())
 }
 
+#[tokio::test]
+async fn transaction_detail_without_views_reports_spends_unknown() -> Result<()> {
+    let mut fixture = setup_canonical_chain_fixture()?;
+    let wallet_fixture = fixture
+        .wallet_fixture
+        .take()
+        .ok_or_else(|| eyre!("missing wallet fixture"))?;
+    let (wallet_server, _wallet_fixtures) = spawn_wallet_server(wallet_fixture).await?;
+    // Before attachment the Explorer has no view store at all.
+    let unattached = ExplorerQueryGrpcAdapter::new(ExplorerServerInfoSettings {
+        network: Network::ZcashRegtest,
+    })
+    .with_wallet_query_endpoint(format!("http://{}", wallet_server.addr));
+    // After withdrawal its views are attached but stopped.
+    let primary = open_test_materialized_view_store_for_canonical(
+        &fixture.canonical_dir.path().join("canonical"),
+    )?;
+    primary.record_replay_stop(
+        zinder_materialized_views::MaterializedViewReplayStop::TransitionReplaced,
+    )?;
+    drop(primary);
+    fixture.mv_secondary.try_catch_up()?;
+    let withdrawn = ExplorerQueryGrpcAdapter::new(ExplorerServerInfoSettings {
+        network: Network::ZcashRegtest,
+    })
+    .with_materialized_view_store(fixture.mv_secondary.clone())
+    .with_wallet_query_endpoint(format!("http://{}", wallet_server.addr));
+
+    for adapter in [unattached, withdrawn] {
+        let (explorer_server, mut client) = spawn_explorer_server(adapter).await?;
+        let detail = client
+            .transaction_detail(TransactionDetailRequest {
+                transaction_id: encode_rpc_transaction_id_hex(fixture.tx_b2_spend_id),
+                at_epoch_id: None,
+            })
+            .await;
+        explorer_server.shutdown().await?;
+        let detail = detail
+            .map_err(|status| eyre!("TransactionDetail refused without views: {status:?}"))?
+            .into_inner();
+        assert!(
+            !detail.transparent_outputs.is_empty(),
+            "the spend pays a transparent output"
+        );
+        assert!(
+            detail
+                .transparent_outputs
+                .iter()
+                .all(|output| output.spent_by.is_none())
+        );
+        let unavailable = detail
+            .freshness
+            .map_or_else(Vec::new, |freshness| freshness.unavailable);
+        assert!(
+            unavailable.iter().any(|field| {
+                field.field_path == zinder_proto::wire::TRANSPARENT_OUTPUT_SPENT_BY_FIELD_PATH
+            }),
+            "the unknown spends are named: {unavailable:?}"
+        );
+    }
+    wallet_server.shutdown().await?;
+    Ok(())
+}
+
 /// Freshness epochs of every wallet-composed block and delta read at one pin.
 async fn epoch_pinned_read_epochs(
     client: &mut ExplorerQueryClient<AuthenticatedChannel>,
@@ -1774,6 +1841,199 @@ async fn lagging_mv_after_same_height_reorg_reports_incomplete_coverage() -> Res
 
     explorer_server.shutdown().await?;
     wallet_server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn views_that_end_on_a_replaced_block_serve_no_recent_transactions() -> Result<()> {
+    let activations = sample_regtest_upgrade_activations();
+    let canonical_dir = TempDir::new()?;
+    let canonical_path = canonical_dir.path().join("canonical");
+    let secondary_dir = TempDir::new()?;
+
+    let (canonical_primary, mut baseline) =
+        publish_baseline_store(&canonical_path, secondary_dir.path(), &activations)?;
+    let (canonical_primary, _, _, _) =
+        commit_reorg_block2(&mut baseline, &activations, canonical_primary)?;
+    // The views keep the replaced block 2 at the canonical tip's height, with
+    // no replay-stop marker: only block identity tells them apart.
+    let (canonical_secondary, mv_secondary) =
+        open_explorer_secondaries(&canonical_path, secondary_dir.path())?;
+    let wallet_dir = TempDir::new()?;
+    let wallet_fixture = WalletServingStoreFixture::from_published_canonical(
+        wallet_dir,
+        &canonical_path,
+        canonical_primary,
+        &activations,
+    )?;
+    let (wallet_server, _wallet_fixtures) = spawn_wallet_server(wallet_fixture).await?;
+    let canonical_secondary = Arc::new(RwLock::new(canonical_secondary));
+    let with_canonical = ExplorerQueryGrpcAdapter::new(ExplorerServerInfoSettings {
+        network: Network::ZcashRegtest,
+    })
+    .with_canonical_store(Arc::clone(&canonical_secondary))
+    .with_materialized_view_store(mv_secondary.clone())
+    .with_wallet_query_endpoint(format!("http://{}", wallet_server.addr));
+    let views_only = ExplorerQueryGrpcAdapter::new(ExplorerServerInfoSettings {
+        network: Network::ZcashRegtest,
+    })
+    .with_materialized_view_store(mv_secondary)
+    .with_wallet_query_endpoint(format!("http://{}", wallet_server.addr));
+    let (explorer_server, mut client) = spawn_explorer_server(with_canonical).await?;
+    let (views_only_server, mut views_only_client) = spawn_explorer_server(views_only).await?;
+
+    for client in [&mut client, &mut views_only_client] {
+        let recent = client
+            .recent_transactions(RecentTransactionsRequest {
+                max_entries: 10,
+                from_cursor: Vec::new(),
+            })
+            .await;
+        assert_eq!(
+            recent.err().map(|status| status.code()),
+            Some(tonic::Code::Unavailable),
+            "rows of a replaced block must not be served as the reported chain's"
+        );
+    }
+    let overview = client
+        .overview_snapshot(OverviewSnapshotRequest::default())
+        .await;
+    assert_eq!(
+        overview.err().map(|status| status.code()),
+        Some(tonic::Code::Unavailable)
+    );
+
+    views_only_server.shutdown().await?;
+    explorer_server.shutdown().await?;
+    wallet_server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn views_behind_a_longer_replacing_branch_serve_no_recent_transactions() -> Result<()> {
+    let activations = sample_regtest_upgrade_activations();
+    let canonical_dir = TempDir::new()?;
+    let canonical_path = canonical_dir.path().join("canonical");
+    let secondary_dir = TempDir::new()?;
+
+    let (canonical_primary, mut baseline) =
+        publish_baseline_store(&canonical_path, secondary_dir.path(), &activations)?;
+    // This secondary never catches up, so it still resolves the replaced
+    // block 2 the views end on.
+    let (lagging_canonical, mv_secondary) =
+        open_explorer_secondaries(&canonical_path, secondary_dir.path())?;
+    let script_hash: [u8; 32] = Sha256::digest(&baseline.tx_b1_script).into();
+    let (canonical_primary, _, _, tx_b2_spend_id) =
+        commit_reorg_block2(&mut baseline, &activations, canonical_primary)?;
+    let (canonical_primary, _) = commit_append_block3(
+        &mut baseline.base_acc,
+        &activations,
+        canonical_primary,
+        tx_b2_spend_id,
+    )?;
+    let wallet_dir = TempDir::new()?;
+    let wallet_fixture = WalletServingStoreFixture::from_published_canonical(
+        wallet_dir,
+        &canonical_path,
+        canonical_primary,
+        &activations,
+    )?;
+    let (wallet_server, _wallet_fixtures) = spawn_wallet_server(wallet_fixture).await?;
+    let lagging = ExplorerQueryGrpcAdapter::new(ExplorerServerInfoSettings {
+        network: Network::ZcashRegtest,
+    })
+    .with_canonical_store(Arc::new(RwLock::new(lagging_canonical)))
+    .with_materialized_view_store(mv_secondary.clone())
+    .with_wallet_query_endpoint(format!("http://{}", wallet_server.addr));
+    let absent = ExplorerQueryGrpcAdapter::new(ExplorerServerInfoSettings {
+        network: Network::ZcashRegtest,
+    })
+    .with_materialized_view_store(mv_secondary)
+    .with_wallet_query_endpoint(format!("http://{}", wallet_server.addr));
+    let unadmitted_capabilities = lagging.advertised_capabilities();
+    let (lagging_server, mut lagging_client) = spawn_explorer_server(lagging).await?;
+    let (absent_server, mut absent_client) = spawn_explorer_server(absent).await?;
+
+    for client in [&mut lagging_client, &mut absent_client] {
+        assert_view_reads_refuse_the_displaced_branch(client, script_hash).await?;
+    }
+
+    // Current views would advertise their capabilities; off the reported
+    // chain, ServerInfo withholds them.
+    assert!(unadmitted_capabilities.contains(&EXPLORER_BLOCK_SUMMARY_V1));
+    let advertised = lagging_client
+        .server_info(ServerInfoRequest {})
+        .await?
+        .into_inner()
+        .info
+        .and_then(|server_info| server_info.common)
+        .map(|common| common.capabilities)
+        .ok_or_else(|| eyre!("server info missing common"))?;
+    assert!(
+        !advertised
+            .iter()
+            .any(|capability| capability == EXPLORER_BLOCK_SUMMARY_V1),
+        "{advertised:?}"
+    );
+
+    absent_server.shutdown().await?;
+    lagging_server.shutdown().await?;
+    wallet_server.shutdown().await?;
+    Ok(())
+}
+
+/// Asserts that each method serving view rows as current-chain data refuses
+/// views that are not on the reported chain.
+async fn assert_view_reads_refuse_the_displaced_branch(
+    client: &mut ExplorerQueryClient<AuthenticatedChannel>,
+    script_hash: [u8; 32],
+) -> Result<()> {
+    let recent = client
+        .recent_transactions(RecentTransactionsRequest {
+            max_entries: 10,
+            from_cursor: Vec::new(),
+        })
+        .await;
+    assert_eq!(
+        recent.err().map(|status| status.code()),
+        Some(tonic::Code::Unavailable),
+        "block 2 of the replaced branch is not on the reported chain ending at block 3"
+    );
+    let overview = client
+        .overview_snapshot(OverviewSnapshotRequest::default())
+        .await;
+    assert_eq!(
+        overview.err().map(|status| status.code()),
+        Some(tonic::Code::Unavailable)
+    );
+    // No replay-stop marker is needed: with the marker's write lost,
+    // every view read refuses the displaced branch on its own.
+    let fees = client
+        .fee_summary(FeeSummaryRequest {
+            start_height: 1,
+            end_height: 2,
+        })
+        .await;
+    assert_eq!(
+        fees.err().map(|status| status.code()),
+        Some(tonic::Code::Unavailable)
+    );
+    let deltas = client
+        .transparent_address_deltas(TransparentAddressDeltasRequest {
+            address: Some(AddressLookup {
+                selector: Some(address_lookup::Selector::ScriptHash(script_hash.to_vec())),
+            }),
+            start_height: 0,
+            end_height: 3,
+            max_entries: 0,
+            from_cursor: Vec::new(),
+            at_epoch_id: None,
+        })
+        .await;
+    assert_eq!(
+        deltas.err().map(|status| status.code()),
+        Some(tonic::Code::Unavailable)
+    );
     Ok(())
 }
 

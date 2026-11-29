@@ -47,7 +47,10 @@ use zinder_proto::v1::explorer::{
     TransparentDeltaKind, UnavailableReason, explorer_query_client::ExplorerQueryClient,
 };
 use zinder_proto::v1::ops::ErrorReason;
-use zinder_proto::v1::wallet::{AddressLookup, address_lookup::Selector as AddressSelector};
+use zinder_proto::v1::wallet::{
+    AddressLookup, MaterializedViewHealth, MaterializedViewStatus,
+    address_lookup::Selector as AddressSelector,
+};
 use zinder_proto::wire::{TRANSPARENT_DELTA_KIND_RECEIVED_BYTE, TRANSPARENT_DELTA_KIND_SPENT_BYTE};
 use zinder_query::{
     AdmittedIngestControl, RocksDbCanonicalReader, RocksDbWalletReader, WalletEndpointMetadata,
@@ -277,6 +280,15 @@ async fn a_replay_stop_marker_withdraws_the_block_views() -> Result<()> {
     let secondary = seeded.secondary_store.clone();
     let (mut client, explorer_handle) =
         spawn_explorer_query_server(seeded.secondary_store.clone(), wallet_addr).await?;
+    let primary = reopen_seeded_primary(&seeded)?;
+    // The materializer last reported the views live, just now.
+    primary.put_materialized_view_status(&live_status_now()?.encode_to_vec())?;
+    secondary.try_catch_up()?;
+    assert_eq!(
+        server_info_health(&mut client).await?,
+        Some(MaterializedViewHealth::Live as i32),
+        "admitted, current views report the persisted health"
+    );
     let advertised = client
         .server_info(ServerInfoRequest {})
         .await?
@@ -301,17 +313,14 @@ async fn a_replay_stop_marker_withdraws_the_block_views() -> Result<()> {
         1
     );
 
-    let primary = MaterializedViewStore::open(
-        seeded.tempdir.path().join("materialized-view-primary"),
-        MaterializedViewStoreOptions {
-            sync_writes: false,
-            consumers: MaterializedViewStore::bundled_consumers(),
-            rocksdb_resource_budget: zinder_store::RocksDbResourceBudget::for_local_tests(),
-            reorg_policy: None,
-        },
-    )?;
+    // The materializer stops, and exits before it rewrites its status.
     primary.record_replay_stop(MaterializedViewReplayStop::TransitionReplaced)?;
     secondary.try_catch_up()?;
+    assert_ne!(
+        server_info_health(&mut client).await?,
+        Some(MaterializedViewHealth::Live as i32),
+        "a stopped view is never reported live, whatever the materializer last wrote"
+    );
 
     let withdrawn = client
         .block_summaries_in_range(summaries())
@@ -960,6 +969,53 @@ fn seed_block_summary(
     Ok(())
 }
 
+fn reopen_seeded_primary(seeded: &SeededMaterializedViewStore) -> Result<MaterializedViewStore> {
+    Ok(MaterializedViewStore::open(
+        seeded.tempdir.path().join("materialized-view-primary"),
+        MaterializedViewStoreOptions {
+            sync_writes: false,
+            consumers: MaterializedViewStore::bundled_consumers(),
+            rocksdb_resource_budget: zinder_store::RocksDbResourceBudget::for_local_tests(),
+            reorg_policy: None,
+        },
+    )?)
+}
+
+fn live_status_now() -> Result<MaterializedViewStatus> {
+    let observed_at_millis = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis(),
+    )?;
+    Ok(MaterializedViewStatus {
+        health: MaterializedViewHealth::Live as i32,
+        indexed_height: 1,
+        lag_blocks: 0,
+        observed_at_millis,
+    })
+}
+
+/// Returns the view health `ServerInfo` reports, after checking that its
+/// freshness envelope reports the same.
+async fn server_info_health(client: &mut ExplorerQueryClient<Channel>) -> Result<Option<i32>> {
+    let response = client.server_info(ServerInfoRequest {}).await?.into_inner();
+    let reported = response
+        .info
+        .and_then(|server_info| server_info.materialized_view_status)
+        .map(|status| status.health);
+    let envelope = response
+        .freshness
+        .and_then(|freshness| freshness.chain_view)
+        .and_then(|chain_view| chain_view.materialized_views)
+        .map(|status| status.health);
+    if envelope != reported {
+        return Err(eyre!(
+            "the freshness envelope reports {envelope:?} beside {reported:?}"
+        ));
+    }
+    Ok(reported)
+}
+
 async fn spawn_explorer_query_server(
     materialized_view_store: MaterializedViewStore,
     wallet_addr: SocketAddr,
@@ -1423,16 +1479,28 @@ fn seeded_deltas() -> [SeedDelta; 3] {
     ]
 }
 
+/// Returns the view store's directory too: the Explorer's secondary catches
+/// up from the primary inside it for as long as the test runs.
 async fn spawn_deltas_explorer(
     deltas: &[SeedDelta],
-) -> Result<(ExplorerQueryClient<Channel>, ServerHandle, ServerHandle)> {
-    let chain_fixture = ChainFixture::new(Network::ZcashRegtest).extend_blocks(1);
+) -> Result<(
+    ExplorerQueryClient<Channel>,
+    ServerHandle,
+    ServerHandle,
+    tempfile::TempDir,
+)> {
+    // The reported chain reaches the seeded deltas, which the method reads
+    // only through the reported tip.
+    let chain_fixture = ChainFixture::new(Network::ZcashRegtest).extend_blocks(12);
     let (_store_fixture, wallet_addr, wallet_handle) =
         spawn_wallet_query_server(&chain_fixture).await?;
-    let seeded = seeded_deltas_materialized_view_store(DELTAS_TEST_ADDRESS, deltas)?;
+    let SeededMaterializedViewStore {
+        tempdir,
+        secondary_store,
+    } = seeded_deltas_materialized_view_store(DELTAS_TEST_ADDRESS, deltas)?;
     let (client, explorer_handle) =
-        spawn_explorer_query_server(seeded.secondary_store, wallet_addr).await?;
-    Ok((client, explorer_handle, wallet_handle))
+        spawn_explorer_query_server(secondary_store, wallet_addr).await?;
+    Ok((client, explorer_handle, wallet_handle, tempdir))
 }
 
 /// Per-event rows arrive ascending by height with correct signs and indices,
@@ -1440,7 +1508,8 @@ async fn spawn_deltas_explorer(
 #[tokio::test]
 async fn explorer_query_serves_transparent_address_deltas_ascending() -> Result<()> {
     let deltas = seeded_deltas();
-    let (mut client, explorer_handle, wallet_handle) = spawn_deltas_explorer(&deltas).await?;
+    let (mut client, explorer_handle, wallet_handle, _views_directory) =
+        spawn_deltas_explorer(&deltas).await?;
 
     let common = client
         .server_info(ServerInfoRequest {})
@@ -1484,7 +1553,8 @@ async fn explorer_query_serves_transparent_address_deltas_ascending() -> Result<
 #[tokio::test]
 async fn explorer_query_pages_transparent_address_deltas() -> Result<()> {
     let deltas = seeded_deltas();
-    let (mut client, explorer_handle, wallet_handle) = spawn_deltas_explorer(&deltas).await?;
+    let (mut client, explorer_handle, wallet_handle, _views_directory) =
+        spawn_deltas_explorer(&deltas).await?;
 
     let ranged = client
         .transparent_address_deltas(deltas_request(DELTAS_TEST_ADDRESS, 11, 100, 0, Vec::new()))

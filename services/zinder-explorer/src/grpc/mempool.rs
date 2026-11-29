@@ -37,7 +37,7 @@ use zinder_runtime::AuthenticatedChannel;
 use super::clamp_max_entries;
 use super::error::ExplorerError;
 use super::freshness::{
-    UpstreamObservationCache, attach_upstream_observation, build_explorer_freshness,
+    UpstreamObservationCache, attach_upstream_observation, optional_view_freshness,
 };
 use super::transaction_detail::encode_component_counts;
 use zinder_materialized_views::MaterializedViewStore;
@@ -184,12 +184,12 @@ pub(crate) async fn query_mempool_summary(
     let summary = drained.output.finish(current_unix_millis());
     let freshness = attach_upstream_observation(
         upstream_observation_cache,
-        build_explorer_freshness(
+        optional_view_freshness(
             materialized_view_store,
             EXPLORER_MEMPOOL_SUMMARY_V1,
             Some(drained.chain_epoch),
             drained.snapshot_age_millis,
-        )?,
+        ),
     )
     .await;
 
@@ -232,12 +232,12 @@ pub(crate) async fn query_mempool_snapshot(
         finish_mempool_snapshot_page(summary_builder, rows, max_entries, current_unix_millis());
     let freshness = attach_upstream_observation(
         upstream_observation_cache,
-        build_explorer_freshness(
+        optional_view_freshness(
             materialized_view_store,
             zinder_proto::capabilities::EXPLORER_MEMPOOL_SNAPSHOT_V1,
             Some(drained.chain_epoch),
             drained.snapshot_age_millis,
-        )?,
+        ),
     )
     .await;
 
@@ -363,12 +363,12 @@ pub(crate) async fn query_mempool_activity(
     let (entries, next_cursor) = select_activity_rows(drained.output, max_entries);
     let freshness = attach_upstream_observation(
         upstream_observation_cache,
-        build_explorer_freshness(
+        optional_view_freshness(
             materialized_view_store,
             EXPLORER_MEMPOOL_ACTIVITY_V1,
             Some(drained.chain_epoch),
             drained.snapshot_age_millis,
-        )?,
+        ),
     )
     .await;
 

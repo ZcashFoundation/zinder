@@ -46,9 +46,10 @@ use zinder_proto::wire::{
 };
 use zinder_runtime::AuthenticatedChannel;
 
+use super::chain_epoch::within_wallet_query_deadline;
 use super::error::ExplorerError;
 use super::freshness::{
-    UpstreamObservationCache, attach_upstream_observation, build_explorer_freshness,
+    UpstreamObservationCache, attach_upstream_observation, fenced_view_freshness,
 };
 use super::mempool::{MAX_MEMPOOL_SNAPSHOT_ENTRIES_PER_REQUEST, drain_wallet_mempool_snapshot};
 use super::mempool_event_counts::{clamp_window, read_mempool_event_counts};
@@ -92,18 +93,22 @@ pub(crate) async fn query_overview_snapshot(
     let tip_block_time_unix_seconds = recent_blocks
         .first()
         .map_or(0, |summary| summary.block_time_unix_seconds);
-    let recent_transactions =
-        read_recent_transactions(materialized_view_store, limits.recent_transactions)?;
+    let recent_transactions = read_recent_transactions(
+        materialized_view_store,
+        anchor.tip_height,
+        limits.recent_transactions,
+    )?;
     let mempool_events =
         read_mempool_event_counts(materialized_view_store, limits.mempool_window_seconds)?;
     let mempool = aggregate_mempool_summary(wallet_client).await?;
     let available_value_pools = read_value_pools(wallet_client).await?;
-    let mut freshness = build_explorer_freshness(
-        Some(materialized_view_store),
+    let mut freshness = fenced_view_freshness(
+        materialized_view_store,
         EXPLORER_OVERVIEW_SNAPSHOT_V1,
-        Some(anchor.chain_epoch),
-        0,
-    )?;
+        anchor.chain_epoch,
+        wallet_client,
+    )
+    .await?;
     if mempool.is_none() {
         freshness
             .unavailable
@@ -189,10 +194,12 @@ struct WalletAnchor {
 async fn anchor_to_wallet_tip(
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
 ) -> Result<WalletAnchor, Status> {
-    let response = wallet_client
-        .visible_tip_block(Request::new(VisibleTipBlockRequest { at_epoch_id: None }))
-        .await?
-        .into_inner();
+    let response = within_wallet_query_deadline(
+        "VisibleTipBlock",
+        wallet_client.visible_tip_block(Request::new(VisibleTipBlockRequest { at_epoch_id: None })),
+    )
+    .await??
+    .into_inner();
     let chain_epoch = response
         .chain_view
         .clone()
@@ -291,11 +298,17 @@ fn aggregate_fee_summary(records: &[BlockSummaryRecord], limit: u32) -> Overview
     }
 }
 
+/// Reads the newest transactions at or below `through_height`, the reported
+/// tip, which bounds the rows the reported chain vouches for.
 fn read_recent_transactions(
     materialized_view_store: &MaterializedViewStore,
+    through_height: u32,
     limit: u32,
 ) -> Result<Vec<TransactionHistoryEntry>, Status> {
-    let start_key = [0u8; zinder_materialized_views::TRANSACTION_HISTORY_KEY_LEN];
+    let start_key = zinder_materialized_views::TransactionHistoryConsumer::key_for_row(
+        BlockHeight::new(through_height),
+        0,
+    );
     let end_key = [0xFFu8; zinder_materialized_views::TRANSACTION_HISTORY_KEY_LEN];
     let cap = usize::try_from(limit).unwrap_or(MAX_RECENT_TRANSACTIONS_LIMIT as usize);
     let rows = materialized_view_store
@@ -375,9 +388,11 @@ async fn read_value_pools(
     // Value pools are optional in the Overview bundle. An absent capability
     // is distinguished from an observed empty pool list by
     // `ExplorerFreshness.unavailable`.
-    match wallet_client
-        .chain_value_pools_at_tip(Request::new(ChainValuePoolsAtTipRequest {}))
-        .await
+    match within_wallet_query_deadline(
+        "ChainValuePoolsAtTip",
+        wallet_client.chain_value_pools_at_tip(Request::new(ChainValuePoolsAtTipRequest {})),
+    )
+    .await?
     {
         Ok(response) => Ok(Some(response.into_inner().pools)),
         Err(status)

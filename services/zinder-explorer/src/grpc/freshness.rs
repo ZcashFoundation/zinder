@@ -11,7 +11,7 @@
 //! absence as "unknown", not zero.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use prost::Message as _;
 use tokio::sync::RwLock;
@@ -19,12 +19,20 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tonic::Status;
 use zinder_materialized_views::{
-    BLOCK_SUMMARY_COLUMN_FAMILY, BLOCK_SUMMARY_CONSUMER_NAME, MaterializedViewStore,
+    BLOCK_SUMMARY_COLUMN_FAMILY, BLOCK_SUMMARY_CONSUMER_NAME, BlockSummaryConsumer,
+    MaterializedViewStore,
 };
 
+use super::chain_epoch::epoch_block;
 use super::error::ExplorerError;
+use zinder_core::BlockHeight;
+use zinder_core::wire::encode_rpc_block_hash_hex;
 use zinder_proto::v1::explorer::{BlockSummaryRecord, ExplorerFreshness};
-use zinder_proto::v1::wallet::{self, ChainView, IndexedTip, MaterializedViewStatus, UpstreamTip};
+use zinder_proto::v1::wallet::{
+    self, ChainView, IndexedTip, MaterializedViewHealth, MaterializedViewStatus, UpstreamTip,
+    block_selector, wallet_query_client::WalletQueryClient,
+};
+use zinder_runtime::AuthenticatedChannel;
 use zinder_source::{NodeSource, UpstreamHealthSnapshot};
 
 /// Shared, lock-protected handle to the most recent
@@ -55,6 +63,14 @@ impl UpstreamObservationCache {
 
     async fn store(&self, snapshot: UpstreamHealthSnapshot) {
         *self.inner.write().await = Some(snapshot);
+    }
+
+    /// Holds the cache, so a test can park a handler at its first await.
+    #[cfg(test)]
+    pub(crate) async fn hold(
+        &self,
+    ) -> tokio::sync::RwLockWriteGuard<'_, Option<UpstreamHealthSnapshot>> {
+        self.inner.write().await
     }
 }
 
@@ -159,10 +175,19 @@ pub(crate) fn build_explorer_freshness(
     snapshot_age_millis: u64,
 ) -> Result<ExplorerFreshness, Status> {
     let (indexed_tip, materialized_views) = match materialized_view_store {
-        Some(store) => (
-            read_indexed_tip(store)?,
-            read_materialized_view_status(Some(store))?,
-        ),
+        Some(store) => {
+            let indexed_tip = read_indexed_tip(store)?;
+            let on_reported_tip = chain_epoch.as_ref().map(|epoch| {
+                indexed_tip
+                    .as_ref()
+                    .and_then(|indexed| indexed.tip.as_ref())
+                    == epoch.visible_tip.as_ref()
+            });
+            let current = !store.replay_stop_watch().stopped();
+            let status = read_materialized_view_status(Some(store))?
+                .map(|status| vouched_view_status(status, current, on_reported_tip));
+            (indexed_tip, status)
+        }
         None => (None, None),
     };
     Ok(explorer_freshness(
@@ -172,6 +197,32 @@ pub(crate) fn build_explorer_freshness(
         chain_epoch,
         snapshot_age_millis,
     ))
+}
+
+/// Like [`build_explorer_freshness`], for a response whose payload is
+/// canonical: a view read that fails leaves out the views' parts instead of
+/// failing the response.
+pub(crate) fn optional_view_freshness(
+    materialized_view_store: Option<&MaterializedViewStore>,
+    capability_version: &str,
+    chain_epoch: Option<wallet::ChainEpoch>,
+    snapshot_age_millis: u64,
+) -> ExplorerFreshness {
+    build_explorer_freshness(
+        materialized_view_store,
+        capability_version,
+        chain_epoch.clone(),
+        snapshot_age_millis,
+    )
+    .unwrap_or_else(|_| {
+        explorer_freshness(
+            None,
+            None,
+            capability_version,
+            chain_epoch,
+            snapshot_age_millis,
+        )
+    })
 }
 
 fn explorer_freshness(
@@ -200,6 +251,266 @@ fn explorer_freshness(
     }
 }
 
+/// Whether, and how far, the views are on the chain a response reports, up
+/// to a fence height.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ViewAdmission {
+    /// The views end on the reported chain, at or below the fence.
+    OnReportedChain,
+    /// The views extend past the fence and hold the reported chain's block
+    /// at it, so only their rows at or below the fence are on the reported
+    /// chain.
+    AheadOfFence,
+    /// Membership could not be established.
+    NotEstablished,
+}
+
+/// Builds the freshness of a response that serves view rows as data of the
+/// chain `chain_epoch` reports and cannot fence its reads at a height,
+/// admitting the views only while they end on that chain.
+///
+/// This is the view admission every such handler shares. The adapter's view
+/// watch, taken before the handler's first view read and confirmed after its
+/// last, refuses a response whose reads spanned a view write; this function
+/// refuses one whose views are not on the reported chain, including views
+/// ahead of its tip, whose higher rows the reported chain cannot vouch for.
+/// Neither depends on the materializer having written, or the Explorer having
+/// observed, a replay-stop marker.
+pub(crate) async fn admitted_view_freshness(
+    materialized_view_store: &MaterializedViewStore,
+    capability_version: &'static str,
+    chain_epoch: wallet::ChainEpoch,
+    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+) -> Result<ExplorerFreshness, Status> {
+    match view_admission(materialized_view_store, &chain_epoch, wallet_client).await? {
+        ViewAdmission::OnReportedChain => build_explorer_freshness(
+            Some(materialized_view_store),
+            capability_version,
+            Some(chain_epoch),
+            0,
+        ),
+        admission @ (ViewAdmission::AheadOfFence | ViewAdmission::NotEstablished) => {
+            Err(view_admission_refused(capability_version, admission))
+        }
+    }
+}
+
+/// The freshness of a response fenced at a height, and that height.
+pub(crate) struct FencedViewFreshness {
+    /// The response's freshness.
+    pub(crate) freshness: ExplorerFreshness,
+    /// The highest height whose view rows the response may read.
+    pub(crate) read_through: u32,
+}
+
+/// Like [`admitted_view_freshness`], for a handler that reads view rows only
+/// at or below `end_height` and the reported tip.
+///
+/// The handler reads nothing above the returned `read_through`, so views
+/// that extend past it are admitted when their block at it is the reported
+/// chain's, however far they extend. The freshness then reports the views'
+/// block at that height as their indexed tip, because that is the state the
+/// response's rows describe.
+pub(crate) async fn view_freshness_through(
+    materialized_view_store: &MaterializedViewStore,
+    capability_version: &'static str,
+    chain_epoch: wallet::ChainEpoch,
+    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    end_height: u32,
+) -> Result<FencedViewFreshness, Status> {
+    let tip_fence = chain_epoch
+        .visible_tip
+        .as_ref()
+        .map_or(end_height, |tip| tip.height);
+    let range_fence = end_height.min(tip_fence);
+    let mut fence = tip_fence;
+    let mut admission =
+        view_admission_through(materialized_view_store, &chain_epoch, wallet_client, fence).await?;
+    // Views that are not on the reported chain at its tip may still hold its
+    // block at a lower range end, below a displaced or unconfirmed suffix.
+    if admission == ViewAdmission::NotEstablished && range_fence < tip_fence {
+        fence = range_fence;
+        admission =
+            view_admission_through(materialized_view_store, &chain_epoch, wallet_client, fence)
+                .await?;
+    }
+    if admission == ViewAdmission::NotEstablished {
+        return Err(view_admission_refused(capability_version, admission));
+    }
+    let mut freshness = build_explorer_freshness(
+        Some(materialized_view_store),
+        capability_version,
+        Some(chain_epoch),
+        0,
+    )?;
+    if admission == ViewAdmission::AheadOfFence
+        && let Some(chain_view) = freshness.chain_view.as_mut()
+    {
+        chain_view.indexed_tip = read_indexed_tip_at(materialized_view_store, fence)?;
+    }
+    Ok(FencedViewFreshness {
+        freshness,
+        read_through: end_height.min(fence),
+    })
+}
+
+/// Like [`view_freshness_through`], for a handler fenced at the reported tip.
+pub(crate) async fn fenced_view_freshness(
+    materialized_view_store: &MaterializedViewStore,
+    capability_version: &'static str,
+    chain_epoch: wallet::ChainEpoch,
+    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+) -> Result<ExplorerFreshness, Status> {
+    Ok(view_freshness_through(
+        materialized_view_store,
+        capability_version,
+        chain_epoch,
+        wallet_client,
+        u32::MAX,
+    )
+    .await?
+    .freshness)
+}
+
+fn view_admission_refused(capability_version: &'static str, admission: ViewAdmission) -> Status {
+    let reason = if admission == ViewAdmission::AheadOfFence {
+        "the materialized views are ahead of the chain the response reports"
+    } else {
+        "the materialized views are not on the chain the response reports"
+    };
+    ExplorerError::upstream_unreachable(format!(
+        "{capability_version} is unavailable because {reason}; retry once they agree"
+    ))
+    .into()
+}
+
+/// Returns whether, and how far, the views are on the chain `chain_epoch`
+/// reports, up to its tip.
+pub(crate) async fn view_admission(
+    materialized_view_store: &MaterializedViewStore,
+    chain_epoch: &wallet::ChainEpoch,
+    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+) -> Result<ViewAdmission, Status> {
+    view_admission_through(
+        materialized_view_store,
+        chain_epoch,
+        wallet_client,
+        u32::MAX,
+    )
+    .await
+}
+
+/// Returns whether, and how far, the views are on the chain `chain_epoch`
+/// reports, up to `fence_height` or its tip, whichever is lower.
+///
+/// Heights alone cannot tell a lagging view from a displaced one, so one
+/// view block is checked by hash: the views' newest block when it is at or
+/// below the fence, otherwise their block at the fence, which vouches only
+/// for rows at or below it. The reported tip is compared directly, and a
+/// lower block through `WalletQuery.BlockIdBySelector` pinned to the epoch.
+/// Views with no block yet hold no rows to refuse.
+pub(crate) async fn view_admission_through(
+    materialized_view_store: &MaterializedViewStore,
+    chain_epoch: &wallet::ChainEpoch,
+    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    fence_height: u32,
+) -> Result<ViewAdmission, Status> {
+    let Some(indexed) = read_indexed_tip(materialized_view_store)?.and_then(|tip| tip.tip) else {
+        return Ok(ViewAdmission::OnReportedChain);
+    };
+    let Some(visible) = chain_epoch.visible_tip.as_ref() else {
+        return Ok(ViewAdmission::NotEstablished);
+    };
+    let fence = fence_height.min(visible.height);
+    let (checked, admitted) = if indexed.height <= fence {
+        (indexed, ViewAdmission::OnReportedChain)
+    } else {
+        let Some(at_fence) =
+            read_indexed_tip_at(materialized_view_store, fence)?.and_then(|tip| tip.tip)
+        else {
+            return Ok(ViewAdmission::NotEstablished);
+        };
+        (at_fence, ViewAdmission::AheadOfFence)
+    };
+    let on_reported_chain = if checked.height == visible.height {
+        checked.hash == visible.hash
+    } else {
+        epoch_block(
+            wallet_client,
+            chain_epoch,
+            block_selector::Selector::Height(checked.height),
+        )
+        .await
+        .is_ok_and(|block| encode_rpc_block_hash_hex(block.hash) == checked.hash)
+    };
+    Ok(if on_reported_chain {
+        admitted
+    } else {
+        ViewAdmission::NotEstablished
+    })
+}
+
+/// Removes the view-derived parts of a freshness envelope, the views' indexed
+/// tip and status, from a response whose canonical payload stands without
+/// them.
+pub(crate) fn withhold_view_freshness(freshness: &mut ExplorerFreshness) {
+    if let Some(chain_view) = freshness.chain_view.as_mut() {
+        chain_view.indexed_tip = None;
+        chain_view.materialized_views = None;
+        if chain_view.chain_epoch.is_none() && chain_view.upstream_tip.is_none() {
+            freshness.chain_view = None;
+        }
+    }
+}
+
+/// Sets the view status a freshness envelope reports, so every field that
+/// reports view health carries the same one.
+pub(crate) fn set_view_status(
+    freshness: &mut ExplorerFreshness,
+    status: Option<MaterializedViewStatus>,
+) {
+    if status.is_some() {
+        freshness
+            .chain_view
+            .get_or_insert_with(ChainView::default)
+            .materialized_views = status;
+    } else if let Some(chain_view) = freshness.chain_view.as_mut() {
+        chain_view.materialized_views = None;
+        if chain_view == &ChainView::default() {
+            freshness.chain_view = None;
+        }
+    }
+}
+
+/// Returns whether the views end on the chain `chain_epoch` reports, at or
+/// below its tip.
+pub(crate) async fn views_on_reported_chain(
+    materialized_view_store: &MaterializedViewStore,
+    chain_epoch: &wallet::ChainEpoch,
+    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+) -> Result<bool, Status> {
+    Ok(
+        view_admission(materialized_view_store, chain_epoch, wallet_client).await?
+            == ViewAdmission::OnReportedChain,
+    )
+}
+
+fn read_indexed_tip_at(
+    materialized_view_store: &MaterializedViewStore,
+    height: u32,
+) -> Result<Option<IndexedTip>, Status> {
+    let Some(payload) = materialized_view_store
+        .get_consumer(
+            BLOCK_SUMMARY_COLUMN_FAMILY,
+            &BlockSummaryConsumer::key_for_height(BlockHeight::new(height)),
+        )
+        .map_err(|error| ExplorerError::internal(error.to_string()))?
+    else {
+        return Ok(None);
+    };
+    decode_indexed_tip(&payload).map(Some)
+}
+
 /// Returns true when the materialized-view indexed tip is the visible tip of the
 /// supplied canonical chain epoch.
 pub(crate) fn indexed_tip_matches_chain_epoch(
@@ -213,6 +524,51 @@ pub(crate) fn indexed_tip_matches_chain_epoch(
         .and_then(|indexed_tip| indexed_tip.tip.as_ref())
         .zip(chain_epoch.visible_tip.as_ref())
         .is_some_and(|(indexed_tip, visible_tip)| indexed_tip == visible_tip)
+}
+
+/// How old a persisted view status may be before a response stops vouching.
+///
+/// The materializer refreshes it every second, so an older one means the
+/// writer stopped observing, not that the views stopped changing.
+const MATERIALIZED_VIEW_STATUS_STALE_AFTER: Duration = Duration::from_secs(30);
+
+/// Returns the view status a response reports, never `LIVE` for unvouched
+/// views.
+///
+/// Withdrawn views and a status the materializer stopped refreshing report an
+/// unspecified health. `on_reported_chain` is whether the views are on the
+/// chain the response reports, or `None` when it reports no chain: views off
+/// it report that they are catching up, and without a chain the Explorer
+/// cannot vouch for them at all.
+pub(crate) fn vouched_view_status(
+    status: MaterializedViewStatus,
+    current: bool,
+    on_reported_chain: Option<bool>,
+) -> MaterializedViewStatus {
+    let now_millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        });
+    vouched_view_status_at(status, current, on_reported_chain, now_millis)
+}
+
+fn vouched_view_status_at(
+    mut status: MaterializedViewStatus,
+    current: bool,
+    on_reported_chain: Option<bool>,
+    now_millis: u64,
+) -> MaterializedViewStatus {
+    let stale_after =
+        u64::try_from(MATERIALIZED_VIEW_STATUS_STALE_AFTER.as_millis()).unwrap_or(u64::MAX);
+    let stale = now_millis.saturating_sub(status.observed_at_millis) > stale_after;
+    let live = status.health == MaterializedViewHealth::Live as i32;
+    if !current || stale || (live && on_reported_chain.is_none()) {
+        status.health = MaterializedViewHealth::Unspecified as i32;
+    } else if live && on_reported_chain == Some(false) {
+        status.health = MaterializedViewHealth::CatchingUp as i32;
+    }
+    status
 }
 
 /// Reads the persisted materialized-view status.
@@ -300,6 +656,53 @@ mod tests {
     )]
 
     use super::*;
+
+    #[test]
+    fn a_response_reports_live_only_for_current_vouched_and_fresh_views() {
+        let now = 1_000_000;
+        let reported = |health: MaterializedViewHealth, observed_at_millis, current, on_chain| {
+            vouched_view_status_at(
+                MaterializedViewStatus {
+                    health: health as i32,
+                    indexed_height: 7,
+                    lag_blocks: 0,
+                    observed_at_millis,
+                },
+                current,
+                on_chain,
+                now,
+            )
+            .health
+        };
+        let live = MaterializedViewHealth::Live;
+        let unspecified = MaterializedViewHealth::Unspecified as i32;
+        assert_eq!(reported(live, now, true, Some(true)), live as i32);
+        assert_eq!(
+            reported(live, now, false, Some(true)),
+            unspecified,
+            "withdrawn views"
+        );
+        assert_eq!(
+            reported(live, now - 31_000, true, Some(true)),
+            unspecified,
+            "a stale status"
+        );
+        assert_eq!(
+            reported(live, now, true, None),
+            unspecified,
+            "no reported chain"
+        );
+        assert_eq!(
+            reported(live, now, true, Some(false)),
+            MaterializedViewHealth::CatchingUp as i32,
+            "views off the reported chain"
+        );
+        assert_eq!(
+            reported(MaterializedViewHealth::Paused, now, true, Some(false)),
+            MaterializedViewHealth::Paused as i32
+        );
+    }
+
     use zinder_source::UPSTREAM_HEALTH_SOURCE_ZEBRA_READY_ENDPOINT;
 
     fn synthetic_freshness(chain_view: Option<ChainView>) -> ExplorerFreshness {

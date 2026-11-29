@@ -20,9 +20,10 @@ use zinder_proto::v1::wallet::{
 };
 use zinder_runtime::AuthenticatedChannel;
 
+use super::chain_epoch::within_wallet_query_deadline;
 use super::error::ExplorerError;
 use super::freshness::{
-    UpstreamObservationCache, attach_upstream_observation, build_explorer_freshness,
+    UpstreamObservationCache, attach_upstream_observation, view_freshness_through,
 };
 
 /// Server-side ceiling for one request-time activity aggregate.
@@ -44,16 +45,28 @@ pub(crate) async fn query_block_activity_distribution(
     let request = request.into_inner();
     let requested_block_count = validate_requested_range(request.start_height, request.end_height)?;
     let (chain_epoch, _) = read_canonical_tip(wallet_client).await?;
-    let start_key = encode_height_key_ascending(BlockHeight::new(request.start_height));
-    let end_key = encode_height_key_ascending(BlockHeight::new(request.end_height));
-    let entries = materialized_view_store
-        .range_iterate_consumer(
-            BLOCK_SUMMARY_COLUMN_FAMILY,
-            &start_key,
-            &end_key,
-            usize::try_from(requested_block_count).unwrap_or(usize::MAX),
-        )
-        .map_err(|error| ExplorerError::internal(error.to_string()))?;
+    let fenced = view_freshness_through(
+        materialized_view_store,
+        EXPLORER_BLOCK_ACTIVITY_DISTRIBUTION_V1,
+        chain_epoch,
+        wallet_client,
+        request.end_height,
+    )
+    .await?;
+    // Blocks above the fence are not the reported chain's, so they count as
+    // missing rather than materialized.
+    let entries = if request.start_height <= fenced.read_through {
+        materialized_view_store
+            .range_iterate_consumer(
+                BLOCK_SUMMARY_COLUMN_FAMILY,
+                &encode_height_key_ascending(BlockHeight::new(request.start_height)),
+                &encode_height_key_ascending(BlockHeight::new(fenced.read_through)),
+                usize::try_from(requested_block_count).unwrap_or(usize::MAX),
+            )
+            .map_err(|error| ExplorerError::internal(error.to_string()))?
+    } else {
+        Vec::new()
+    };
     let materialized_block_count = u32::try_from(entries.len()).unwrap_or(u32::MAX);
     let summaries = entries
         .into_iter()
@@ -67,16 +80,7 @@ pub(crate) async fn query_block_activity_distribution(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let aggregate = aggregate_block_activity(&summaries)?;
-    let freshness = attach_upstream_observation(
-        upstream_observation_cache,
-        build_explorer_freshness(
-            Some(materialized_view_store),
-            EXPLORER_BLOCK_ACTIVITY_DISTRIBUTION_V1,
-            Some(chain_epoch),
-            0,
-        )?,
-    )
-    .await;
+    let freshness = attach_upstream_observation(upstream_observation_cache, fenced.freshness).await;
 
     Ok(Response::new(BlockActivityDistributionResponse {
         freshness: Some(freshness),
@@ -109,10 +113,12 @@ fn validate_requested_range(start_height: u32, end_height: u32) -> Result<u32, S
 async fn read_canonical_tip(
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
 ) -> Result<(wallet::ChainEpoch, u32), Status> {
-    let latest = wallet_client
-        .visible_tip_block(Request::new(VisibleTipBlockRequest { at_epoch_id: None }))
-        .await?
-        .into_inner();
+    let latest = within_wallet_query_deadline(
+        "VisibleTipBlock",
+        wallet_client.visible_tip_block(Request::new(VisibleTipBlockRequest { at_epoch_id: None })),
+    )
+    .await??
+    .into_inner();
     let chain_epoch = latest
         .chain_view
         .and_then(|chain_view| chain_view.chain_epoch)

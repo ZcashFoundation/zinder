@@ -15,6 +15,7 @@ use zinder_proto::v1::explorer::{
 use zinder_proto::v1::wallet::{VisibleTipBlockRequest, wallet_query_client::WalletQueryClient};
 use zinder_runtime::AuthenticatedChannel;
 
+use super::chain_epoch::within_wallet_query_deadline;
 use super::error::ExplorerError;
 use super::freshness::{
     UpstreamObservationCache, attach_upstream_observation, build_explorer_freshness,
@@ -44,11 +45,13 @@ pub(crate) async fn query_mempool_event_counts(
     let counts = read_mempool_event_counts(materialized_view_store, window_seconds)?
         .ok_or_else(|| ExplorerError::not_materialized(MEMPOOL_EVENT_COUNTS_NOT_INDEXED))?;
 
-    let latest = wallet_client
-        .await?
-        .visible_tip_block(Request::new(VisibleTipBlockRequest { at_epoch_id: None }))
-        .await?
-        .into_inner();
+    let mut client = wallet_client.await?;
+    let latest = within_wallet_query_deadline(
+        "VisibleTipBlock",
+        client.visible_tip_block(Request::new(VisibleTipBlockRequest { at_epoch_id: None })),
+    )
+    .await??
+    .into_inner();
     let chain_epoch = latest
         .chain_view
         .and_then(|chain_view| chain_view.chain_epoch)

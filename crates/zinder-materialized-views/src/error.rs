@@ -36,6 +36,38 @@ pub enum MaterializedViewError {
     UnsupportedChainEvent,
 }
 
+impl MaterializedViewError {
+    /// Returns whether retrying the same write can never succeed.
+    ///
+    /// A view that refuses its input, such as a revert whose undo entry is
+    /// missing or a row it cannot decode, refuses it again on every retry. A
+    /// failure anywhere in the error's source chain that `RocksDB` or the
+    /// canonical secondary raised can heal on retry and is not deterministic.
+    #[must_use]
+    pub fn refuses_deterministically(&self) -> bool {
+        match self {
+            Self::Store(error) => !error.may_heal_on_retry(),
+            Self::Consumer(error) => !source_chain_may_heal(error.as_ref()),
+            Self::Decode(_) | Self::CursorMismatch | Self::UnsupportedChainEvent => true,
+        }
+    }
+}
+
+fn source_chain_may_heal(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(error);
+    while let Some(error) = current {
+        if error.is::<rust_rocksdb::Error>()
+            || error
+                .downcast_ref::<MaterializedViewStoreError>()
+                .is_some_and(MaterializedViewStoreError::may_heal_on_retry)
+        {
+            return true;
+        }
+        current = error.source();
+    }
+    false
+}
+
 /// `RocksDB`-shaped failure surfaced from `MaterializedViewStore`.
 ///
 /// Variants are independent from `zinder_store::StoreError` because the
@@ -265,6 +297,12 @@ pub enum MaterializedViewStoreError {
         #[source]
         source: rust_rocksdb::Error,
     },
+    /// A secondary catch-up has held the store past the settle bound, so the
+    /// read was refused instead of waiting behind it.
+    #[error(
+        "a materialized-view secondary catch-up is stalled; the views are withdrawn until it returns"
+    )]
+    CatchUpStalled,
     /// Canonical secondary storage operation failed.
     #[error("canonical secondary store failed during {operation}: {source}")]
     CanonicalSecondary {
@@ -274,6 +312,39 @@ pub enum MaterializedViewStoreError {
         #[source]
         source: zinder_store::CanonicalStoreError,
     },
+}
+
+impl MaterializedViewStoreError {
+    /// Returns whether the failure can heal on retry: storage I/O, an open, or
+    /// a canonical secondary read, rather than a refusal of the data itself.
+    #[must_use]
+    pub const fn may_heal_on_retry(&self) -> bool {
+        match self {
+            Self::Open { .. }
+            | Self::Operation { .. }
+            | Self::ConsumerOperation { .. }
+            | Self::Checkpoint { .. }
+            | Self::CanonicalSecondary { .. }
+            | Self::CatchUpStalled => true,
+            Self::InvalidOptions { .. }
+            | Self::ConsumerColumnFamilyConflict { .. }
+            | Self::UndeclaredHeightUndoIndex { .. }
+            | Self::Decode { .. }
+            | Self::InvalidMaterializedViewCoverage { .. }
+            | Self::SchemaMismatch { .. }
+            | Self::ExplorerViewManifestRequiresFreshStore
+            | Self::ConsumerNotSelected { .. }
+            | Self::ConsumerSchemaMismatch { .. }
+            | Self::ConsumerNotDeclared { .. }
+            | Self::ColumnFamilyIdentityMismatch { .. }
+            | Self::ConsumerManifest { .. }
+            | Self::ColumnFamilyMissing { .. }
+            | Self::ConsumerColumnFamilyMissing { .. }
+            | Self::ConsumerCursorInvalid { .. }
+            | Self::ConsumerPayloadDecode { .. }
+            | Self::CheckpointRequiresPrimary { .. } => false,
+        }
+    }
 }
 
 /// Column-family identifier surfaced in `MaterializedViewStoreError` variants.
@@ -302,5 +373,38 @@ impl MaterializedViewStoreColumnFamily {
             Self::MempoolEventCursor => "mempool_event_cursor",
             Self::ConsumerMetadata => "consumer_metadata",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MaterializedViewError, MaterializedViewStoreError};
+
+    #[test]
+    fn a_view_refusal_is_deterministic_and_a_storage_failure_is_not()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let refusal = MaterializedViewError::Consumer(Box::new(
+            MaterializedViewStoreError::ConsumerPayloadDecode {
+                name: "rows",
+                reason: "truncated row".to_owned(),
+            },
+        ));
+        assert!(refusal.refuses_deterministically());
+
+        let directory = tempfile::tempdir()?;
+        let not_a_directory = directory.path().join("file");
+        std::fs::write(&not_a_directory, b"")?;
+        let Err(source) = rust_rocksdb::DB::open_default(&not_a_directory) else {
+            return Err("opening a file as a database must fail".into());
+        };
+        let storage = MaterializedViewError::Consumer(Box::new(
+            MaterializedViewStoreError::ConsumerOperation {
+                operation: "get",
+                name: "rows",
+                source,
+            },
+        ));
+        assert!(!storage.refuses_deterministically());
+        Ok(())
     }
 }

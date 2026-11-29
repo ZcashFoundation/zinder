@@ -118,7 +118,7 @@ Clients reach `<service>.railway.internal:9067` and `:9102` over Railway private
 
 ## What a fresh sync looks like
 
-While building on empty `/var/lib/zinder`, `/healthz` answers HTTP 200 and `/readyz` reports `{"status":"not_ready","phase":"bootstrapping_canonical",...}` -> `"catching_up_wallet_projection"` -> `"waiting_for_explorer_views"` (under `explorer`) -> `"waiting_for_serving_listeners"` -> `"ready"`. Poll `:9108/readyz` (or exec `zinder healthcheck --ready`) to inspect per-role progress. See [Initial sync](initial-sync.md) for construction mechanics.
+While building on empty `/var/lib/zinder`, `/healthz` answers HTTP 200 and `/readyz` reports `{"status":"not_ready","phase":"bootstrapping_canonical",...}` -> `"catching_up_wallet_projection"` -> `"waiting_for_serving_listeners"` -> `"ready"`. Under `explorer`, `ready` does not wait for the views: the Explorer attaches them once the materializer records the view store's manifest. Poll `:9108/readyz` (or exec `zinder healthcheck --ready`) to inspect per-role progress. See [Initial sync](initial-sync.md) for construction mechanics.
 
 ## Private backups
 

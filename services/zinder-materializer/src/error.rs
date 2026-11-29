@@ -94,8 +94,16 @@ pub enum MaterializerError {
         next_height: BlockHeight,
     },
 
-    /// Block replay stopped earlier on a transition it could not continue,
-    /// and stays stopped until the views are rebuilt on a fresh path.
+    /// A view refused a write that no retry can heal, such as a revert whose
+    /// undo entry is missing; block replay stops until the views are rebuilt.
+    #[error("a materialized view refused a write it cannot accept on retry: {reason}")]
+    ViewWriteRefused {
+        /// The view's refusal.
+        reason: String,
+    },
+
+    /// Block replay stopped earlier on a state it could not continue, and
+    /// stays stopped until the views are rebuilt on a fresh path.
     #[error(
         "materialized-view block replay is stopped ({reason}); rebuild the views on a fresh path"
     )]
@@ -145,6 +153,7 @@ impl MaterializerError {
             Self::InterruptedTransitionReplaced { .. } => "interrupted_transition_replaced",
             Self::InterruptedRollbackUnsupported { .. } => "interrupted_rollback_unsupported",
             Self::TransitionRecordMismatch { .. } => "transition_record_mismatch",
+            Self::ViewWriteRefused { .. } => "view_write_refused",
             Self::ReplayStopped { .. } => "replay_stopped",
             Self::CanonicalStore(_) => "canonical_store",
             Self::BlockingTaskFailed { .. } => "blocking_task_failed",

@@ -30,7 +30,7 @@ use zinder_proto::{
     v1::{
         explorer::{
             BlockSummary, BlockSummaryRecord, MempoolActivityRequest, MempoolSnapshotRequest,
-            MempoolSummaryRequest, OverviewSnapshotRequest,
+            MempoolSummaryRequest, OverviewSnapshotRequest, RecentTransactionsRequest,
             explorer_query_client::ExplorerQueryClient,
         },
         ops::ErrorReason,
@@ -437,14 +437,22 @@ enum WalletSnapshotBehavior {
     StalledEmptyCursor,
 }
 
+/// Runs inside one scripted wallet call, as the named method answers.
+type WalletCallHook = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+
 #[derive(Clone)]
-struct ScriptedWalletQuery {
+pub(super) struct ScriptedWalletQuery {
     behavior: WalletSnapshotBehavior,
     recorded_max_entries: Arc<Mutex<Vec<u32>>>,
+    during_call: Option<(&'static str, WalletCallHook)>,
+    /// The tip `VisibleTipBlock` reports for the current epoch.
+    reported_tip: wallet::BlockTip,
+    /// Whether a `VisibleTipBlock` pinned to an epoch never answers.
+    stalls_epoch_pins: bool,
 }
 
 impl ScriptedWalletQuery {
-    fn three_page_snapshot(
+    pub(super) fn three_page_snapshot(
         first: Vec<wallet::MempoolEntry>,
         second: Vec<wallet::MempoolEntry>,
         third: Vec<wallet::MempoolEntry>,
@@ -452,6 +460,9 @@ impl ScriptedWalletQuery {
         Self {
             behavior: WalletSnapshotBehavior::ThreePages([first, second, third]),
             recorded_max_entries: Arc::new(Mutex::new(Vec::new())),
+            during_call: None,
+            reported_tip: test_block_tip(),
+            stalls_epoch_pins: false,
         }
     }
 
@@ -465,6 +476,9 @@ impl ScriptedWalletQuery {
                 pages: [first, second],
             },
             recorded_max_entries: Arc::new(Mutex::new(Vec::new())),
+            during_call: None,
+            reported_tip: test_block_tip(),
+            stalls_epoch_pins: false,
         }
     }
 
@@ -475,6 +489,9 @@ impl ScriptedWalletQuery {
         Self {
             behavior: WalletSnapshotBehavior::TwoPinnedPages([vec![first], vec![second]]),
             recorded_max_entries: Arc::new(Mutex::new(Vec::new())),
+            during_call: None,
+            reported_tip: test_block_tip(),
+            stalls_epoch_pins: false,
         }
     }
 
@@ -489,6 +506,9 @@ impl ScriptedWalletQuery {
                 entries: Arc::new([entry_a, entry_b, entry_c]),
             },
             recorded_max_entries: Arc::new(Mutex::new(Vec::new())),
+            during_call: None,
+            reported_tip: test_block_tip(),
+            stalls_epoch_pins: false,
         }
     }
 
@@ -496,6 +516,9 @@ impl ScriptedWalletQuery {
         Self {
             behavior: WalletSnapshotBehavior::FixedError(status),
             recorded_max_entries: Arc::new(Mutex::new(Vec::new())),
+            during_call: None,
+            reported_tip: test_block_tip(),
+            stalls_epoch_pins: false,
         }
     }
 
@@ -503,6 +526,36 @@ impl ScriptedWalletQuery {
         Self {
             behavior: WalletSnapshotBehavior::PerpetualEpochMismatch(entries),
             recorded_max_entries: Arc::new(Mutex::new(Vec::new())),
+            during_call: None,
+            reported_tip: test_block_tip(),
+            stalls_epoch_pins: false,
+        }
+    }
+
+    /// Runs `hook` while `method` answers, as a view catch-up that lands
+    /// during the Explorer's await on that call.
+    fn during(mut self, method: &'static str, hook: WalletCallHook) -> Self {
+        self.during_call = Some((method, hook));
+        self
+    }
+
+    /// Reports `tip` as the current epoch's visible tip; earlier blocks keep
+    /// the fixture's block 1.
+    pub(super) fn reporting_tip(mut self, tip: wallet::BlockTip) -> Self {
+        self.reported_tip = tip;
+        self
+    }
+
+    /// Never answers a `VisibleTipBlock` pinned to an epoch.
+    fn stalling_epoch_pins(mut self) -> Self {
+        self.stalls_epoch_pins = true;
+        self
+    }
+
+    fn run_hook(&self, method: &'static str) -> Result<(), Status> {
+        match &self.during_call {
+            Some((hooked, hook)) if *hooked == method => hook().map_err(Status::internal),
+            Some(_) | None => Ok(()),
         }
     }
 
@@ -510,6 +563,9 @@ impl ScriptedWalletQuery {
         Self {
             behavior: WalletSnapshotBehavior::StalledEmptyCursor,
             recorded_max_entries: Arc::new(Mutex::new(Vec::new())),
+            during_call: None,
+            reported_tip: test_block_tip(),
+            stalls_epoch_pins: false,
         }
     }
 }
@@ -578,9 +634,26 @@ impl WalletQuery for ScriptedWalletQuery {
 
     async fn block_id_by_selector(
         &self,
-        _request: Request<wallet::BlockSelectorRequest>,
+        request: Request<wallet::BlockSelectorRequest>,
     ) -> Result<Response<wallet::BlockIdResponse>, Status> {
-        unused_wallet_method()
+        let Some(wallet::block_selector::Selector::Height(height)) = request
+            .into_inner()
+            .selector
+            .and_then(|selector| selector.selector)
+        else {
+            return unused_wallet_method();
+        };
+        let block_hash = if height == self.reported_tip.height {
+            self.reported_tip.hash.clone()
+        } else if height == test_block_tip().height {
+            test_block_tip().hash
+        } else {
+            return Err(Status::not_found("no block at that height"));
+        };
+        Ok(Response::new(wallet::BlockIdResponse {
+            chain_view: None,
+            block_id: Some(wallet::BlockId { height, block_hash }),
+        }))
     }
 
     async fn block_header_by_selector(
@@ -692,6 +765,7 @@ impl WalletQuery for ScriptedWalletQuery {
         &self,
         _request: Request<wallet::ServerInfoRequest>,
     ) -> Result<Response<wallet::ServerInfoResponse>, Status> {
+        self.run_hook("ServerInfo")?;
         unused_wallet_method()
     }
 
@@ -704,13 +778,29 @@ impl WalletQuery for ScriptedWalletQuery {
 
     async fn visible_tip_block(
         &self,
-        _request: Request<VisibleTipBlockRequest>,
+        request: Request<VisibleTipBlockRequest>,
     ) -> Result<Response<VisibleTipBlockResponse>, Status> {
+        self.run_hook("VisibleTipBlock")?;
+        let at_epoch_id = request.into_inner().at_epoch_id;
+        if at_epoch_id.is_some() && self.stalls_epoch_pins {
+            std::future::pending::<()>().await;
+        }
+        // This reader retains only its current epoch, 1.
+        if at_epoch_id.is_some_and(|epoch_id| epoch_id != 1) {
+            return Err(zinder_proto::status_for_reason(
+                ErrorReason::ChainEpochPinUnavailable,
+                "the epoch is no longer retained",
+            ));
+        }
+        let mut chain_view = test_chain_view(1);
+        if let Some(chain_epoch) = chain_view.chain_epoch.as_mut() {
+            chain_epoch.visible_tip = Some(self.reported_tip.clone());
+        }
         Ok(Response::new(VisibleTipBlockResponse {
-            chain_view: Some(test_chain_view(1)),
+            chain_view: Some(chain_view),
             visible_tip_block: Some(wallet::BlockId {
-                height: 1,
-                block_hash: "11".repeat(32),
+                height: self.reported_tip.height,
+                block_hash: self.reported_tip.hash.clone(),
             }),
         }))
     }
@@ -731,6 +821,7 @@ impl WalletQuery for ScriptedWalletQuery {
         request: Request<WalletMempoolSnapshotRequest>,
     ) -> Result<Response<WalletMempoolSnapshotResponse>, Status> {
         let inner = request.into_inner();
+        self.run_hook("MempoolSnapshot")?;
         self.recorded_max_entries
             .lock()
             .await
@@ -878,6 +969,806 @@ fn serve_resume_cursor_shift(
     }
 }
 
+/// A hook that applies one replay write to the seeded views and catches the
+/// Explorer's secondary up to it, the first time it runs.
+fn replay_write_hook(
+    primary_path: std::path::PathBuf,
+    secondary: MaterializedViewStore,
+) -> WalletCallHook {
+    let fired = Arc::new(AtomicBool::new(false));
+    Arc::new(move || {
+        if fired.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        let primary = MaterializedViewStore::open(
+            &primary_path,
+            MaterializedViewStoreOptions {
+                sync_writes: false,
+                consumers: MaterializedViewStore::bundled_consumers(),
+                rocksdb_resource_budget: zinder_store::RocksDbResourceBudget::for_local_tests(),
+                reorg_policy: None,
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        primary
+            .put_chain_event_cursor(BLOCK_SUMMARY_CONSUMER_NAME, &[2])
+            .map_err(|error| error.to_string())?;
+        drop(primary);
+        secondary.try_catch_up().map_err(|error| error.to_string())
+    })
+}
+
+/// Writes, once, a view row no mempool read covers, as a backfill batch would.
+fn backfill_write_hook(
+    primary_path: std::path::PathBuf,
+    secondary: MaterializedViewStore,
+) -> WalletCallHook {
+    let fired = Arc::new(AtomicBool::new(false));
+    Arc::new(move || {
+        if fired.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        let primary = MaterializedViewStore::open(
+            &primary_path,
+            MaterializedViewStoreOptions {
+                sync_writes: false,
+                consumers: MaterializedViewStore::bundled_consumers(),
+                rocksdb_resource_budget: zinder_store::RocksDbResourceBudget::for_local_tests(),
+                reorg_policy: None,
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        primary
+            .put_consumer(
+                zinder_materialized_views::TRANSACTION_FEES_COLUMN_FAMILY,
+                &[0; 8],
+                &[],
+            )
+            .map_err(|error| error.to_string())?;
+        drop(primary);
+        secondary.try_catch_up().map_err(|error| error.to_string())
+    })
+}
+
+async fn mempool_snapshot_page(
+    client: &mut ExplorerQueryClient<Channel>,
+) -> std::result::Result<zinder_proto::v1::explorer::MempoolSnapshotResponse, Status> {
+    client
+        .mempool_snapshot(MempoolSnapshotRequest {
+            max_entries: 120,
+            from_cursor: Vec::new(),
+        })
+        .await
+        .map(Response::into_inner)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_write_during_a_mempool_snapshot_serves_the_canonical_page() -> Result<()> {
+    let chain_fixture = ChainFixture::new(Network::ZcashRegtest).extend_blocks(1);
+    let (tempdir, secondary) = open_seeded_materialized_view_store(&chain_fixture)?;
+    let hook = backfill_write_hook(tempdir.path().join("mv-primary"), secondary.clone());
+    let activations = NetworkUpgradeActivations::empty(Network::ZcashRegtest);
+    let wallet = ScriptedWalletQuery::three_page_snapshot(
+        build_wallet_entries(0, 1, 1_750_000_000_000, &activations)?,
+        build_wallet_entries(1, 1, 1_750_000_100_000, &activations)?,
+        build_wallet_entries(2, 1, 1_750_000_200_000, &activations)?,
+    )
+    .during("MempoolSnapshot", hook);
+    let wallet_calls = wallet.recorded_max_entries.clone();
+    let (mut client, guard) = spawn_explorer_over_views(wallet, tempdir, secondary).await?;
+
+    // The snapshot's payload is WalletQuery's; a view write during it drops
+    // only the views' optional contribution.
+    let snapshot = mempool_snapshot_page(&mut client).await;
+    guard.shutdown().await;
+
+    let snapshot = snapshot.map_err(|status| eyre!("the snapshot was refused: {status:?}"))?;
+    assert_eq!(
+        snapshot.entries.len(),
+        3,
+        "the first walk's payload: {snapshot:?}"
+    );
+    assert_eq!(
+        wallet_calls.lock().await.len(),
+        3,
+        "one wallet walk over three pages, never repeated"
+    );
+    let chain_view = snapshot
+        .freshness
+        .and_then(|freshness| freshness.chain_view)
+        .ok_or_else(|| eyre!("the snapshot reports its chain"))?;
+    assert!(chain_view.chain_epoch.is_some());
+    assert_eq!(
+        (chain_view.indexed_tip, chain_view.materialized_views),
+        (None, None),
+        "the views' parts are withheld"
+    );
+    Ok(())
+}
+
+/// A view catch-up held past the settle bound, which the test releases.
+struct StalledCatchUp {
+    current: std::path::PathBuf,
+    contents: Arc<std::sync::OnceLock<Vec<u8>>>,
+    worker: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
+}
+
+impl StalledCatchUp {
+    /// Restores the store's `CURRENT`, feeds the blocked catch-up, and waits
+    /// for it to return.
+    async fn release(self) -> Result<()> {
+        let contents = self
+            .contents
+            .get()
+            .cloned()
+            .ok_or_else(|| eyre!("the catch-up never stalled"))?;
+        let fifo = self.current.with_file_name("CURRENT.stalled");
+        std::fs::hard_link(&self.current, &fifo)?;
+        let restored = self.current.with_file_name("CURRENT.restored");
+        std::fs::write(&restored, &contents)?;
+        std::fs::rename(&restored, &self.current)?;
+        let fed = tokio::task::spawn_blocking(move || {
+            let fed = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&fifo)
+                .and_then(|mut writer| std::io::Write::write_all(&mut writer, &contents));
+            drop(std::fs::remove_file(&fifo));
+            fed
+        });
+        fed.await??;
+        let worker = self.worker.lock().await.take();
+        if let Some(worker) = worker {
+            tokio::task::spawn_blocking(move || worker.join())
+                .await?
+                .map_err(|_| eyre!("the stalled catch-up panicked"))?;
+        }
+        Ok(())
+    }
+}
+
+/// Starts, once, a view catch-up that blocks reading the primary's `CURRENT`
+/// and holds the catch-up barrier past the settle bound, then lets the
+/// wallet call answer.
+fn stalled_catch_up_hook(
+    primary_path: &std::path::Path,
+    secondary: MaterializedViewStore,
+) -> (WalletCallHook, StalledCatchUp) {
+    let stall = StalledCatchUp {
+        current: primary_path.join("CURRENT"),
+        contents: Arc::new(std::sync::OnceLock::new()),
+        worker: Arc::new(Mutex::new(None)),
+    };
+    let current = stall.current.clone();
+    let contents = Arc::clone(&stall.contents);
+    let worker = Arc::clone(&stall.worker);
+    let hook: WalletCallHook = Arc::new(move || {
+        if contents.get().is_some() {
+            return Ok(());
+        }
+        let saved = std::fs::read(&current).map_err(|error| error.to_string())?;
+        let _saved = contents.set(saved);
+        std::fs::remove_file(&current).map_err(|error| error.to_string())?;
+        let made = std::process::Command::new("mkfifo")
+            .arg(&current)
+            .status()
+            .map_err(|error| error.to_string())?;
+        if !made.success() {
+            return Err("mkfifo failed".to_owned());
+        }
+        let secondary = secondary.clone();
+        let catch_up = std::thread::spawn(move || drop(secondary.try_catch_up()));
+        let mut slot = worker
+            .try_lock()
+            .map_err(|_| "the stall slot is busy".to_owned())?;
+        *slot = Some(catch_up);
+        drop(slot);
+        std::thread::sleep(
+            zinder_materialized_views::MATERIALIZED_VIEW_CATCH_UP_SETTLE_WAIT
+                + Duration::from_millis(100),
+        );
+        Ok(())
+    });
+    (hook, stall)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stalled_view_read_after_the_mempool_walk_serves_the_wallet_page() -> Result<()> {
+    let chain_fixture = ChainFixture::new(Network::ZcashRegtest).extend_blocks(1);
+    let (tempdir, secondary) = open_seeded_materialized_view_store(&chain_fixture)?;
+    let (hook, stall) =
+        stalled_catch_up_hook(&tempdir.path().join("mv-primary"), secondary.clone());
+    let activations = NetworkUpgradeActivations::empty(Network::ZcashRegtest);
+    let wallet = ScriptedWalletQuery::three_page_snapshot(
+        build_wallet_entries(0, 1, 1_750_000_000_000, &activations)?,
+        build_wallet_entries(1, 1, 1_750_000_100_000, &activations)?,
+        build_wallet_entries(2, 1, 1_750_000_200_000, &activations)?,
+    )
+    .during("MempoolSnapshot", hook);
+    let wallet_calls = wallet.recorded_max_entries.clone();
+    let (mut client, guard) = spawn_explorer_over_views(wallet, tempdir, secondary).await?;
+
+    // The walk completes while a catch-up holds the barrier past the bound,
+    // so the snapshot's view read cannot settle.
+    let snapshot = mempool_snapshot_page(&mut client).await;
+    stall.release().await?;
+    guard.shutdown().await;
+
+    let snapshot = snapshot.map_err(|status| eyre!("the snapshot was refused: {status:?}"))?;
+    assert_eq!(snapshot.entries.len(), 3, "{snapshot:?}");
+    assert_eq!(wallet_calls.lock().await.len(), 3, "one wallet walk");
+    let chain_view = snapshot
+        .freshness
+        .and_then(|freshness| freshness.chain_view)
+        .ok_or_else(|| eyre!("the snapshot reports its chain"))?;
+    assert!(chain_view.chain_epoch.is_some());
+    assert_eq!(
+        (chain_view.indexed_tip, chain_view.materialized_views),
+        (None, None),
+        "the views' parts are withheld"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stalled_view_read_during_search_serves_the_candidates() -> Result<()> {
+    let chain_fixture = ChainFixture::new(Network::ZcashRegtest).extend_blocks(1);
+    let (tempdir, secondary) = open_seeded_materialized_view_store(&chain_fixture)?;
+    let (hook, stall) =
+        stalled_catch_up_hook(&tempdir.path().join("mv-primary"), secondary.clone());
+    let wallet = ScriptedWalletQuery::three_page_snapshot(Vec::new(), Vec::new(), Vec::new())
+        .during("VisibleTipBlock", hook);
+    let (mut client, guard) = spawn_explorer_over_views(wallet, tempdir, secondary).await?;
+
+    let search = client
+        .search(zinder_proto::v1::explorer::SearchRequest {
+            query: "1".to_owned(),
+        })
+        .await;
+    stall.release().await?;
+    guard.shutdown().await;
+
+    let search = search
+        .map_err(|status| eyre!("the search was refused: {status:?}"))?
+        .into_inner();
+    assert!(!search.candidates.is_empty(), "{search:?}");
+    let indexed_tip = search
+        .freshness
+        .and_then(|freshness| freshness.chain_view)
+        .and_then(|chain_view| chain_view.indexed_tip);
+    assert_eq!(indexed_tip, None, "the views' parts are withheld");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_status_that_ages_out_during_capability_discovery_is_not_reported_live() -> Result<()> {
+    // The status is 29.9 seconds old when ServerInfo admits the views, and
+    // past the 30-second cutoff once WalletQuery's capabilities answer.
+    let mut status = live_status_now()?;
+    status.observed_at_millis = status.observed_at_millis.saturating_sub(29_900);
+    let (tempdir, secondary) = views_with_history_at_epoch(1, Some(&status))?;
+    let slow_probe: WalletCallHook = Arc::new(|| {
+        std::thread::sleep(Duration::from_millis(500));
+        Ok(())
+    });
+    let wallet = ScriptedWalletQuery::three_page_snapshot(Vec::new(), Vec::new(), Vec::new())
+        .during("ServerInfo", slow_probe);
+    let (mut client, guard) = spawn_explorer_over_views(wallet, tempdir, secondary).await?;
+
+    let info = client
+        .server_info(zinder_proto::v1::explorer::ServerInfoRequest {})
+        .await?
+        .into_inner();
+    guard.shutdown().await;
+
+    let health = info
+        .info
+        .and_then(|server_info| server_info.materialized_view_status)
+        .map(|status| status.health);
+    let envelope_health = info
+        .freshness
+        .and_then(|freshness| freshness.chain_view)
+        .and_then(|chain_view| chain_view.materialized_views)
+        .map(|status| status.health);
+    assert_eq!(
+        health,
+        Some(wallet::MaterializedViewHealth::Unspecified as i32),
+        "a status older than 30 seconds at the return is not live"
+    );
+    assert_eq!(envelope_health, health);
+    Ok(())
+}
+
+/// Records a replay stop once, as a materializer that stops would.
+fn replay_stop_hook(
+    primary_path: std::path::PathBuf,
+    secondary: MaterializedViewStore,
+) -> WalletCallHook {
+    let fired = Arc::new(AtomicBool::new(false));
+    Arc::new(move || {
+        if fired.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        let primary = MaterializedViewStore::open(
+            &primary_path,
+            MaterializedViewStoreOptions {
+                sync_writes: false,
+                consumers: MaterializedViewStore::bundled_consumers(),
+                rocksdb_resource_budget: zinder_store::RocksDbResourceBudget::for_local_tests(),
+                reorg_policy: None,
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        primary
+            .record_replay_stop(
+                zinder_materialized_views::MaterializedViewReplayStop::TransitionReplaced,
+            )
+            .map_err(|error| error.to_string())?;
+        drop(primary);
+        secondary.try_catch_up().map_err(|error| error.to_string())
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_stop_during_wallet_capability_discovery_withholds_the_views() -> Result<()> {
+    let (tempdir, secondary) = views_with_history_at_epoch(1, Some(&live_status_now()?))?;
+    let hook = replay_stop_hook(tempdir.path().join("mv-primary"), secondary.clone());
+    let wallet = ScriptedWalletQuery::three_page_snapshot(Vec::new(), Vec::new(), Vec::new())
+        .during("ServerInfo", hook);
+    let (mut client, guard) = spawn_explorer_over_views(wallet, tempdir, secondary).await?;
+
+    // ServerInfo admits the live views, then the views stop while it awaits
+    // WalletQuery's capabilities.
+    let info = client
+        .server_info(zinder_proto::v1::explorer::ServerInfoRequest {})
+        .await?
+        .into_inner();
+    guard.shutdown().await;
+
+    let server_info = info
+        .info
+        .ok_or_else(|| eyre!("ServerInfo carries its info"))?;
+    assert_eq!(server_info.materialized_view_status, None);
+    let capabilities = server_info
+        .common
+        .map_or_else(Vec::new, |common| common.capabilities);
+    assert!(
+        !capabilities
+            .iter()
+            .any(|capability| capability == zinder_proto::capabilities::EXPLORER_BLOCK_SUMMARY_V1),
+        "{capabilities:?}"
+    );
+    assert!(!advertises_history(&capabilities), "{capabilities:?}");
+    let envelope_status = info
+        .freshness
+        .and_then(|freshness| freshness.chain_view)
+        .and_then(|chain_view| chain_view.materialized_views);
+    assert_eq!(envelope_status, None);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_store_attached_during_a_mempool_snapshot_serves_the_canonical_page() -> Result<()> {
+    let chain_fixture = ChainFixture::new(Network::ZcashRegtest).extend_blocks(1);
+    let (tempdir, secondary) = open_seeded_materialized_view_store(&chain_fixture)?;
+    let attach_to = Arc::new(std::sync::OnceLock::<ExplorerQueryGrpcAdapter>::new());
+    let attaches: WalletCallHook = {
+        let attach_to = Arc::clone(&attach_to);
+        Arc::new(move || {
+            let adapter = attach_to
+                .get()
+                .ok_or_else(|| "the adapter is not serving yet".to_owned())?;
+            // Later calls of the same request find the store attached.
+            let _attached = adapter.attach_materialized_view_store(secondary.clone());
+            Ok(())
+        })
+    };
+    let activations = NetworkUpgradeActivations::empty(Network::ZcashRegtest);
+    let wallet = ScriptedWalletQuery::three_page_snapshot(
+        build_wallet_entries(0, 1, 1_750_000_000_000, &activations)?,
+        build_wallet_entries(1, 1, 1_750_000_100_000, &activations)?,
+        build_wallet_entries(2, 1, 1_750_000_200_000, &activations)?,
+    )
+    .during("MempoolSnapshot", attaches);
+    let (mut client, guard) = spawn_explorer(wallet, tempdir, |adapter| {
+        let _ = attach_to.set(adapter.clone());
+        adapter
+    })
+    .await?;
+
+    let snapshot = mempool_snapshot_page(&mut client).await;
+    guard.shutdown().await;
+
+    let snapshot = snapshot.map_err(|status| eyre!("the snapshot was refused: {status:?}"))?;
+    assert!(!snapshot.entries.is_empty(), "{snapshot:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replay_write_during_the_overview_wallet_await_refuses_the_overview() -> Result<()> {
+    let chain_fixture = ChainFixture::new(Network::ZcashRegtest).extend_blocks(1);
+    let (tempdir, secondary) = open_seeded_materialized_view_store(&chain_fixture)?;
+    let hook = replay_write_hook(tempdir.path().join("mv-primary"), secondary.clone());
+    let activations = NetworkUpgradeActivations::empty(Network::ZcashRegtest);
+    let wallet = ScriptedWalletQuery::three_page_snapshot(
+        build_wallet_entries(0, 1, 1_750_000_000_000, &activations)?,
+        build_wallet_entries(1, 1, 1_750_000_100_000, &activations)?,
+        build_wallet_entries(2, 1, 1_750_000_200_000, &activations)?,
+    )
+    .during("MempoolSnapshot", hook);
+    let (mut client, guard) = spawn_explorer_over_views(wallet, tempdir, secondary).await?;
+
+    // The overview read its rows before the mempool call; a view catch-up
+    // during that call would otherwise let its freshness describe a later
+    // view state than its rows.
+    let overview = client
+        .overview_snapshot(OverviewSnapshotRequest::default())
+        .await;
+    guard.shutdown().await;
+
+    assert_eq!(
+        overview.as_ref().err().map(tonic::Status::code),
+        Some(tonic::Code::Unavailable),
+        "{overview:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replay_write_during_the_recent_transactions_tip_call_refuses_the_page() -> Result<()> {
+    let chain_fixture = ChainFixture::new(Network::ZcashRegtest).extend_blocks(1);
+    let (tempdir, secondary) = open_seeded_materialized_view_store(&chain_fixture)?;
+    let hook = replay_write_hook(tempdir.path().join("mv-primary"), secondary.clone());
+    let wallet = ScriptedWalletQuery::three_page_snapshot(Vec::new(), Vec::new(), Vec::new())
+        .during("VisibleTipBlock", hook);
+    let (mut client, guard) = spawn_explorer_over_views(wallet, tempdir, secondary).await?;
+
+    let recent = client
+        .recent_transactions(RecentTransactionsRequest {
+            max_entries: 10,
+            from_cursor: Vec::new(),
+        })
+        .await;
+    let retried = client
+        .recent_transactions(RecentTransactionsRequest {
+            max_entries: 10,
+            from_cursor: Vec::new(),
+        })
+        .await;
+    guard.shutdown().await;
+
+    assert_eq!(
+        recent.err().map(|status| status.code()),
+        Some(tonic::Code::Unavailable),
+        "a page whose view reads spanned a replay write is refused"
+    );
+    assert!(
+        retried.is_ok(),
+        "the retry reads one view state: {retried:?}"
+    );
+    Ok(())
+}
+
+/// Seeds view rows for `height` on a branch whose block there is `hash`.
+fn seed_view_block(
+    primary: &MaterializedViewStore,
+    height: u32,
+    hash: &str,
+    transaction_id: &str,
+) -> Result<()> {
+    primary.put_consumer(
+        BLOCK_SUMMARY_COLUMN_FAMILY,
+        &BlockSummaryConsumer::key_for_height(BlockHeight::new(height)),
+        &BlockSummaryRecord {
+            summary: Some(BlockSummary {
+                block_height: height,
+                block_hash: hash.to_owned(),
+                transaction_count: 1,
+                confirmations: 1,
+                is_canonical: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+        .encode_to_vec(),
+    )?;
+    primary.put_consumer(
+        zinder_materialized_views::RECENT_TRANSACTIONS_COLUMN_FAMILY,
+        &zinder_materialized_views::RecentTransactionsConsumer::key_for_row(
+            BlockHeight::new(height),
+            0,
+        ),
+        &zinder_proto::v1::explorer::RecentTransactionEntry {
+            transaction_id: transaction_id.to_owned(),
+            block_height: height,
+            block_hash: hash.to_owned(),
+            is_coinbase: true,
+            ..Default::default()
+        }
+        .encode_to_vec(),
+    )?;
+    primary.put_consumer(
+        zinder_materialized_views::TRANSACTION_HISTORY_COLUMN_FAMILY,
+        &zinder_materialized_views::TransactionHistoryConsumer::key_for_row(
+            BlockHeight::new(height),
+            0,
+        ),
+        &zinder_proto::v1::explorer::TransactionHistoryEntry {
+            transaction_id: transaction_id.to_owned(),
+            block_height: height,
+            block_hash: hash.to_owned(),
+            is_coinbase: true,
+            ..Default::default()
+        }
+        .encode_to_vec(),
+    )?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn views_ahead_of_the_reported_tip_serve_only_rows_at_or_below_it() -> Result<()> {
+    let chain_fixture = ChainFixture::new(Network::ZcashRegtest).extend_blocks(1);
+    let (tempdir, secondary) = open_seeded_materialized_view_store(&chain_fixture)?;
+    {
+        // WalletQuery reports P at height 1. The views hold P and a block A
+        // above it on a branch the canonical chain may already have replaced.
+        let primary = MaterializedViewStore::open(
+            tempdir.path().join("mv-primary"),
+            MaterializedViewStoreOptions {
+                sync_writes: false,
+                consumers: MaterializedViewStore::bundled_consumers(),
+                rocksdb_resource_budget: zinder_store::RocksDbResourceBudget::for_local_tests(),
+                reorg_policy: None,
+            },
+        )?;
+        seed_view_block(&primary, 1, &test_block_tip().hash, &"c1".repeat(32))?;
+        seed_view_block(&primary, 2, &"a2".repeat(32), &"a2".repeat(32))?;
+    }
+    secondary.try_catch_up()?;
+    let activations = NetworkUpgradeActivations::empty(Network::ZcashRegtest);
+    let wallet = ScriptedWalletQuery::three_page_snapshot(
+        build_wallet_entries(0, 1, 1_750_000_000_000, &activations)?,
+        build_wallet_entries(1, 1, 1_750_000_100_000, &activations)?,
+        build_wallet_entries(2, 1, 1_750_000_200_000, &activations)?,
+    );
+    let (mut client, guard) = spawn_explorer_over_views(wallet, tempdir, secondary).await?;
+
+    let recent = client
+        .recent_transactions(RecentTransactionsRequest {
+            max_entries: 10,
+            from_cursor: Vec::new(),
+        })
+        .await?
+        .into_inner();
+    let mut recent_heights = Vec::new();
+    let mut recent_stream = recent;
+    while let Some(chunk) = recent_stream.message().await? {
+        recent_heights.extend(chunk.entries.iter().map(|entry| entry.block_height));
+    }
+    let overview = client
+        .overview_snapshot(OverviewSnapshotRequest::default())
+        .await?
+        .into_inner();
+    let fees = client
+        .fee_summary(zinder_proto::v1::explorer::FeeSummaryRequest {
+            start_height: 1,
+            end_height: 2,
+        })
+        .await?
+        .into_inner();
+    guard.shutdown().await;
+
+    assert_eq!(recent_heights, vec![1], "A's row is above the reported tip");
+    assert_eq!(
+        overview
+            .recent_transactions
+            .iter()
+            .map(|entry| entry.block_height)
+            .collect::<Vec<_>>(),
+        vec![1]
+    );
+    assert_eq!(
+        fees.block_count, 1,
+        "the fee summary stops at the reported tip"
+    );
+    assert_eq!(
+        fees.freshness
+            .and_then(|freshness| freshness.chain_view)
+            .and_then(|chain_view| chain_view.indexed_tip)
+            .and_then(|indexed| indexed.tip)
+            .map(|tip| tip.height),
+        Some(1),
+        "the rows describe the views through the reported tip"
+    );
+    Ok(())
+}
+
+async fn server_info_capabilities_over_history_at_epoch(epoch_id: u64) -> Result<Vec<String>> {
+    let (tempdir, secondary) = views_with_history_at_epoch(epoch_id, None)?;
+    let activations = NetworkUpgradeActivations::empty(Network::ZcashRegtest);
+    let wallet = ScriptedWalletQuery::three_page_snapshot(
+        build_wallet_entries(0, 1, 1_750_000_000_000, &activations)?,
+        build_wallet_entries(1, 1, 1_750_000_100_000, &activations)?,
+        build_wallet_entries(2, 1, 1_750_000_200_000, &activations)?,
+    );
+    let (mut client, guard) = spawn_explorer_over_views(wallet, tempdir, secondary).await?;
+    let capabilities = server_info_capabilities(&mut client).await?;
+    guard.shutdown().await;
+    Ok(capabilities)
+}
+
+async fn server_info_capabilities(
+    client: &mut ExplorerQueryClient<Channel>,
+) -> Result<Vec<String>> {
+    client
+        .server_info(zinder_proto::v1::explorer::ServerInfoRequest {})
+        .await?
+        .into_inner()
+        .info
+        .and_then(|server_info| server_info.common)
+        .map(|common| common.capabilities)
+        .ok_or_else(|| eyre!("server info missing common"))
+}
+
+/// Seeds views at block 1 whose transaction history records `epoch_id`, and
+/// `status` as their persisted status.
+fn views_with_history_at_epoch(
+    epoch_id: u64,
+    status: Option<&wallet::MaterializedViewStatus>,
+) -> Result<(tempfile::TempDir, MaterializedViewStore)> {
+    let chain_fixture = ChainFixture::new(Network::ZcashRegtest).extend_blocks(1);
+    let (tempdir, secondary) = open_seeded_materialized_view_store(&chain_fixture)?;
+    {
+        let primary = MaterializedViewStore::open(
+            tempdir.path().join("mv-primary"),
+            MaterializedViewStoreOptions {
+                sync_writes: false,
+                consumers: MaterializedViewStore::bundled_consumers(),
+                rocksdb_resource_budget: zinder_store::RocksDbResourceBudget::for_local_tests(),
+                reorg_policy: None,
+            },
+        )?;
+        let tip_hash = zinder_core::wire::decode_rpc_block_hash_hex(&test_block_tip().hash)?;
+        primary.put_consumer_state(
+            zinder_materialized_views::TRANSACTION_HISTORY_CONSUMER_NAME,
+            zinder_materialized_views::MaterializedViewState {
+                chain_epoch_id: zinder_core::ChainEpochId::new(epoch_id),
+                tip_height: BlockHeight::new(1),
+                tip_hash,
+                revision: 1,
+                coverage: Some(zinder_materialized_views::MaterializedViewCoverage {
+                    complete_from_height: BlockHeight::new(1),
+                    complete_through_height: BlockHeight::new(1),
+                    complete_through_hash: tip_hash,
+                }),
+            },
+        )?;
+        if let Some(status) = status {
+            primary.put_materialized_view_status(&status.encode_to_vec())?;
+        }
+    }
+    secondary.try_catch_up()?;
+    Ok((tempdir, secondary))
+}
+
+fn advertises_history(capabilities: &[String]) -> bool {
+    capabilities.iter().any(|capability| {
+        capability == zinder_proto::capabilities::EXPLORER_TRANSACTION_HISTORY_V1
+            || capability == zinder_proto::capabilities::EXPLORER_TRANSACTION_HISTORY_V2
+    })
+}
+
+fn live_status_now() -> Result<wallet::MaterializedViewStatus> {
+    let observed_at_millis = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis(),
+    )?;
+    Ok(wallet::MaterializedViewStatus {
+        health: wallet::MaterializedViewHealth::Live as i32,
+        indexed_height: 1,
+        lag_blocks: 0,
+        observed_at_millis,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn views_behind_a_newer_reported_tip_are_not_reported_live() -> Result<()> {
+    // The views end on block 1 with a fresh LIVE status, while WalletQuery
+    // has advanced to block 2 on the same chain.
+    let (tempdir, secondary) = views_with_history_at_epoch(1, Some(&live_status_now()?))?;
+    let wallet = ScriptedWalletQuery::three_page_snapshot(Vec::new(), Vec::new(), Vec::new())
+        .reporting_tip(wallet::BlockTip {
+            height: 2,
+            hash: "22".repeat(32),
+        });
+    let (mut client, guard) = spawn_explorer_over_views(wallet, tempdir, secondary).await?;
+    let info = client
+        .server_info(zinder_proto::v1::explorer::ServerInfoRequest {})
+        .await?
+        .into_inner();
+    guard.shutdown().await;
+
+    let health = info
+        .info
+        .as_ref()
+        .and_then(|server_info| server_info.materialized_view_status.as_ref())
+        .map(|status| status.health);
+    let envelope_health = info
+        .freshness
+        .as_ref()
+        .and_then(|freshness| freshness.chain_view.as_ref())
+        .and_then(|chain_view| chain_view.materialized_views.as_ref())
+        .map(|status| status.health);
+    let capabilities = info
+        .info
+        .and_then(|server_info| server_info.common)
+        .map_or_else(Vec::new, |common| common.capabilities);
+    assert_eq!(
+        health,
+        Some(wallet::MaterializedViewHealth::CatchingUp as i32),
+        "views below the reported tip are catching up, whatever their status says"
+    );
+    assert_eq!(envelope_health, health);
+    assert!(
+        advertises_history(&capabilities),
+        "views on the reported chain below its tip still serve: {capabilities:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stalled_history_pin_bounds_server_info_and_the_history() -> Result<()> {
+    let (tempdir, secondary) = views_with_history_at_epoch(1, None)?;
+    let wallet = ScriptedWalletQuery::three_page_snapshot(Vec::new(), Vec::new(), Vec::new())
+        .stalling_epoch_pins();
+    let (mut client, guard) = spawn_explorer_over_views(wallet, tempdir, secondary).await?;
+
+    let started = tokio::time::Instant::now();
+    let capabilities = server_info_capabilities(&mut client).await?;
+    let server_info_elapsed = started.elapsed();
+    let started = tokio::time::Instant::now();
+    let history = client
+        .transaction_history(zinder_proto::v1::explorer::TransactionHistoryRequest::default())
+        .await;
+    let history_elapsed = started.elapsed();
+    guard.shutdown().await;
+
+    assert!(
+        server_info_elapsed < Duration::from_secs(4),
+        "ServerInfo waited {server_info_elapsed:?} on the stalled pin"
+    );
+    assert!(!advertises_history(&capabilities), "{capabilities:?}");
+    assert!(
+        capabilities
+            .iter()
+            .any(|capability| capability == zinder_proto::capabilities::EXPLORER_BLOCK_SUMMARY_V1),
+        "the stalled pin withholds only the history: {capabilities:?}"
+    );
+    assert_eq!(
+        history.as_ref().err().map(Status::code),
+        Some(Code::Unavailable),
+        "{history:?}"
+    );
+    assert!(
+        history_elapsed < Duration::from_secs(7),
+        "TransactionHistory waited {history_elapsed:?} on the stalled pin"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn history_recorded_at_an_expired_epoch_is_not_advertised() -> Result<()> {
+    let current = server_info_capabilities_over_history_at_epoch(1).await?;
+    let expired = server_info_capabilities_over_history_at_epoch(7).await?;
+
+    assert!(advertises_history(&current), "{current:?}");
+    assert!(
+        !advertises_history(&expired),
+        "the history method fails while its epoch no longer resolves: {expired:?}"
+    );
+    Ok(())
+}
+
 struct RunningServers {
     _tempdir: tempfile::TempDir,
     explorer_handle: tokio::task::JoinHandle<std::result::Result<(), tonic::transport::Error>>,
@@ -898,7 +1789,26 @@ async fn spawn_explorer_over_scripted_wallet(
 ) -> Result<(ExplorerQueryClient<Channel>, RunningServers)> {
     let chain_fixture = ChainFixture::new(Network::ZcashRegtest).extend_blocks(1);
     let (tempdir, secondary_store) = open_seeded_materialized_view_store(&chain_fixture)?;
+    spawn_explorer_over_views(wallet_service, tempdir, secondary_store).await
+}
 
+async fn spawn_explorer_over_views(
+    wallet_service: ScriptedWalletQuery,
+    tempdir: tempfile::TempDir,
+    secondary_store: MaterializedViewStore,
+) -> Result<(ExplorerQueryClient<Channel>, RunningServers)> {
+    spawn_explorer(wallet_service, tempdir, |adapter| {
+        adapter.with_materialized_view_store(secondary_store)
+    })
+    .await
+}
+
+/// Serves `wallet_service` and an Explorer over it, configured by `configure`.
+async fn spawn_explorer(
+    wallet_service: ScriptedWalletQuery,
+    tempdir: tempfile::TempDir,
+    configure: impl FnOnce(ExplorerQueryGrpcAdapter) -> ExplorerQueryGrpcAdapter,
+) -> Result<(ExplorerQueryClient<Channel>, RunningServers)> {
     let wallet_listener = TcpListener::bind("127.0.0.1:0").await?;
     let wallet_addr = wallet_listener.local_addr()?;
     let wallet_handle = tokio::spawn(async move {
@@ -910,10 +1820,9 @@ async fn spawn_explorer_over_scripted_wallet(
 
     let explorer_listener = TcpListener::bind("127.0.0.1:0").await?;
     let explorer_addr = explorer_listener.local_addr()?;
-    let adapter = ExplorerQueryGrpcAdapter::new(ExplorerServerInfoSettings {
+    let adapter = configure(ExplorerQueryGrpcAdapter::new(ExplorerServerInfoSettings {
         network: Network::ZcashRegtest,
-    })
-    .with_materialized_view_store(secondary_store)
+    }))
     .with_wallet_query_endpoint(format!("http://{wallet_addr}"))
     .with_prevout_resolution_online(true);
     let explorer_handle = tokio::spawn(async move {
@@ -955,7 +1864,8 @@ fn open_seeded_materialized_view_store(
     let record = BlockSummaryRecord {
         summary: Some(BlockSummary {
             block_height: 1,
-            block_hash: encode_rpc_block_hash_hex(fixture_block.hash),
+            // The fake WalletQuery reports this block as its canonical tip.
+            block_hash: test_block_tip().hash,
             block_time_unix_seconds: i64::from(fixture_block.block_time_seconds),
             transaction_count: 1,
             previous_block_hash: encode_rpc_block_hash_hex(fixture_block.parent_hash),

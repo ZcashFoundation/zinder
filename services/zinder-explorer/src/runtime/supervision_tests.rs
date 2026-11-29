@@ -22,7 +22,8 @@ use zinder_proto::v1::explorer::{
     explorer_query_server::SERVICE_NAME,
 };
 use zinder_runtime::{
-    AuthenticatedChannel, BearerTokenClientInterceptor, RuntimeSupervisionError, RuntimeTaskFailure,
+    AuthenticatedChannel, BearerTokenClientInterceptor, ReadinessCause, RuntimeSupervisionError,
+    RuntimeTaskFailure,
 };
 use zinder_testkit::{PROBE_WAIT_LIMIT, PublicListenerProbe, next_watch_status, watch_ends};
 
@@ -74,7 +75,7 @@ async fn an_early_exit_or_panic_names_the_task_and_drains_before_exit_one() -> R
                 matches!(
                     &error,
                     RuntimeSupervisionError::TaskStopped {
-                        task: "materialized-view catch-up"
+                        task: "secondary catch-up"
                     }
                 ),
                 "{error}"

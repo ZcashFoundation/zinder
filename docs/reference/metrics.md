@@ -285,7 +285,7 @@ This series appears with or without fallbacks.
 | `zinder_materialized_view_replay_caught_up` | gauge | | 1 when every view has replayed every canonical block. |
 | `zinder_materialized_view_backfill_gate_open` | gauge | | 1 when the writer follows the tip, replay has caught up, and no memory or free-space pause holds, so view backfills may run. |
 | `zinder_materialized_view_replay_paused` | gauge | | 1 while replay is paused for any reason. |
-| `zinder_materialized_view_replay_stopped` | gauge | `reason` | 1 while block replay is stopped on an interrupted transition it cannot continue (`transition_replaced` or `transition_unsupported`); the views must be rebuilt. |
+| `zinder_materialized_view_replay_stopped` | gauge | `reason` | 1 while block replay is stopped on an interrupted transition it cannot continue (`transition_replaced` or `transition_unsupported`), or because a view refused a write no retry can accept (`view_write_refused`); the views must be rebuilt. |
 | `zinder_materialized_view_replay_phase_gate` | gauge | | 1 while replay waits because `IngestControl.WriterStatus` does not report `FOLLOWING_TIP` or cannot be reached. |
 | `zinder_materialized_view_replay_volume_space_low` | gauge | | 1 while replay is paused for low disk space. |
 | `zinder_materialized_view_replay_volume_available_bytes` | gauge | | Last sample of free space on the store volume. |

@@ -23,9 +23,10 @@ use zinder_proto::v1::wallet::{
 };
 use zinder_runtime::AuthenticatedChannel;
 
+use super::chain_epoch::within_wallet_query_deadline;
 use super::error::ExplorerError;
 use super::freshness::{
-    UpstreamObservationCache, attach_upstream_observation, build_explorer_freshness,
+    UpstreamObservationCache, admitted_view_freshness, attach_upstream_observation,
 };
 
 /// Executes one `ExplorerQuery.TransactionComponentSummary` request.
@@ -52,12 +53,13 @@ pub(crate) async fn query_transaction_component_summary(
     let (chain_epoch, visible_tip_height) = fetch_current_chain_epoch(wallet_client).await?;
     let freshness = attach_upstream_observation(
         upstream_observation_cache,
-        build_explorer_freshness(
-            Some(materialized_view_store),
+        admitted_view_freshness(
+            materialized_view_store,
             EXPLORER_TRANSACTION_COMPONENT_SUMMARY_V2,
-            Some(chain_epoch),
-            0,
-        )?,
+            chain_epoch,
+            wallet_client,
+        )
+        .await?,
     )
     .await;
 
@@ -83,15 +85,17 @@ fn validate_time_range(start: i64, end: i64) -> Result<(), Status> {
 async fn fetch_current_chain_epoch(
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
 ) -> Result<(wallet::ChainEpoch, u32), Status> {
-    let chain_epoch = wallet_client
-        .visible_tip_block(Request::new(VisibleTipBlockRequest { at_epoch_id: None }))
-        .await?
-        .into_inner()
-        .chain_view
-        .and_then(|chain_view| chain_view.chain_epoch)
-        .ok_or_else(|| {
-            ExplorerError::internal("VisibleTipBlockResponse.chain_view.chain_epoch missing")
-        })?;
+    let chain_epoch = within_wallet_query_deadline(
+        "VisibleTipBlock",
+        wallet_client.visible_tip_block(Request::new(VisibleTipBlockRequest { at_epoch_id: None })),
+    )
+    .await??
+    .into_inner()
+    .chain_view
+    .and_then(|chain_view| chain_view.chain_epoch)
+    .ok_or_else(|| {
+        ExplorerError::internal("VisibleTipBlockResponse.chain_view.chain_epoch missing")
+    })?;
     let visible_tip_height = chain_epoch
         .visible_tip
         .as_ref()

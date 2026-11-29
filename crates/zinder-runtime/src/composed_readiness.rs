@@ -36,6 +36,9 @@ pub enum ReadinessInput {
     NodeSource,
     /// Health of the admitted authenticated ingest-control channel.
     IngestControl,
+    /// Outcome of the latest canonical secondary catch-up of a reader that
+    /// serves canonical reads from its own secondary.
+    CanonicalCatchup,
     /// Outcome of the latest materialized-view secondary catch-up.
     MaterializedViewCatchup,
 }
@@ -48,6 +51,7 @@ impl ReadinessInput {
         match self {
             Self::NodeSource => "node_source",
             Self::IngestControl => "ingest_control",
+            Self::CanonicalCatchup => "canonical_catchup",
             Self::MaterializedViewCatchup => "materialized_view_catchup",
         }
     }
@@ -110,6 +114,25 @@ impl ComposedReadiness {
         Self::compose(
             runtime,
             dependency_inputs,
+            dependency_inputs.iter().copied().collect(),
+        )
+    }
+
+    /// Starts with the admission state and every required input in
+    /// `starting`, and declares `dependency_inputs` as dependencies.
+    ///
+    /// A dependency input reports nothing until its first publication, so a
+    /// dependency the runtime may never acquire, such as a store it attaches
+    /// later, does not appear as degraded before it exists.
+    #[must_use]
+    pub fn with_required_and_dependency_inputs(
+        runtime: Readiness,
+        required_inputs: &[ReadinessInput],
+        dependency_inputs: &[ReadinessInput],
+    ) -> Self {
+        Self::compose(
+            runtime,
+            required_inputs,
             dependency_inputs.iter().copied().collect(),
         )
     }

@@ -189,7 +189,7 @@ docker compose --env-file /etc/zinder/deploy.env \
   -f deploy/docker-compose.yml up -d --no-build
 ```
 
-`zinder-index` adds `zinder-materializer`, which builds the views, and `zinder-serve` adds `zinder-explorer` (`:9068`) and `zinder-compat-cipherscan` (`:9070`). Wallet roles never wait for the materializer, and `zinder-index` reports ready without it. The Explorer waits at most two minutes for the materializer to record the view store's manifest, then serves only its canonical methods until you restart `zinder-serve` over built views. Views live under `<data_dir>/canonical/materialized-views` and pause automatically on low free space ([Explorer plane](../architecture/explorer-plane.md#what-it-needs)). Canonical-only displaced-block RPCs (`DisplacedBlockHistory`, `DisplacedBlockDetail`) begin serving once `zinder-index` reaches canonical READY (restart `zinder-serve` if `zinder-explorer` started before canonical primary became READY); `BlockDetail`, block production, `BlockTransactions`, `CommitmentRootSearch`, and aggregate/search methods additionally depend on the materializer's catch-up/backfill coverage and `WalletQuery` readiness. If an upgrade changes the view store format or view schemas, the materializer exits with `materializer_run_failed` and a schema mismatch, the supervisor drops it, and the Explorer logs `materialized_view_store_refused` and serves only its canonical methods. Rebuild the views on a fresh path:
+`zinder-index` adds `zinder-materializer`, which builds the views, and `zinder-serve` adds `zinder-explorer` (`:9068`) and `zinder-compat-cipherscan` (`:9070`). Wallet roles never wait for the materializer, and `zinder-index` reports ready without it. The Explorer starts on its canonical methods and attaches the views within seconds of the materializer recording the view store's manifest. A view fault never makes it unready: it withdraws the view-backed methods and lists `materialized_view_catchup` under `degraded` on `/readyz`. Views live under `<data_dir>/canonical/materialized-views` and pause automatically on low free space ([Explorer plane](../architecture/explorer-plane.md#what-it-needs)). Canonical-only displaced-block RPCs (`DisplacedBlockHistory`, `DisplacedBlockDetail`) begin serving once `zinder-index` reaches canonical READY (restart `zinder-serve` if `zinder-explorer` started before canonical primary became READY); `BlockDetail`, block production, `BlockTransactions`, `CommitmentRootSearch`, and aggregate/search methods additionally depend on the materializer's catch-up/backfill coverage and `WalletQuery` readiness. If an upgrade changes the view store format or view schemas, the materializer exits with `materializer_run_failed` and a schema mismatch, the supervisor drops it, and the Explorer logs `materialized_view_store_refused`, serves only its canonical methods, and attaches the rebuilt views once they exist. Rebuild the views on a fresh path:
 
 1. Record capabilities from `ExplorerQuery.ServerInfo`.
 2. Stop `zinder-serve` and `zinder-index` (or restart cleanly after moving views).
@@ -201,15 +201,16 @@ To roll back before step 5, stop both services, restore the moved directory, res
 
 ### Recover views stopped on a transition
 
-The materializer stops block replay, instead of guessing, when an interrupted multi-batch transition cannot continue:
+The materializer stops block replay, instead of guessing, when an interrupted multi-batch transition cannot continue or a view refuses a write that no retry can accept. Storage and canonical-read failures are not stops: replay retries them each pass.
 
 | Error | Cause |
 | --- | --- |
 | `InterruptedTransitionReplaced` | A reorg replaced the block the interrupted transition last applied, or its target. |
 | `InterruptedRollbackUnsupported` | The record is in a phase, or a record version, this release cannot continue, as after rolling back from a later release. |
 | `TransitionRecordMismatch` | The record names a different transition than the one replay reaches next. |
+| `ViewWriteRefused` | A view refused its input, such as a revert whose undo entry is missing or a row it cannot decode. |
 
-You see `zinder_materialized_view_replay_stopped{reason}` at 1 on the materializer's `/metrics` (`transition_replaced` or `transition_unsupported`), one `materialized_view_replay_stopped` error log, and a `materialized_view_tailer_replay_failed` warning naming the stop reason on every later pass. The materializer stays ready; Explorer view-backed methods fail with `UNAVAILABLE`, their capabilities are unadvertised, and canonical and wallet serving keep running. The stop is terminal: replay never clears it, even when a later reorg restores the stopped branch. Rebuild the views with steps 1 to 5 above. The rebuild keeps no reorg incidents older than canonical event retention (`retention.chain_event_retention_hours`).
+You see `zinder_materialized_view_replay_stopped{reason}` at 1 on the materializer's `/metrics` (`transition_replaced`, `transition_unsupported`, or `view_write_refused`), one `materialized_view_replay_stopped` error log, and a `materialized_view_tailer_replay_failed` warning naming the stop reason on every later pass. The materializer stays ready; Explorer view-backed methods fail with `UNAVAILABLE`, their capabilities are unadvertised, and canonical and wallet serving keep running. The stop is terminal: replay never clears it, even when a later reorg restores the stopped branch. Rebuild the views with steps 1 to 5 above. The rebuild keeps no reorg incidents older than canonical event retention (`retention.chain_event_retention_hours`).
 
 ## Upgrade, restart, and roll back
 
@@ -470,12 +471,9 @@ Explorer's `ServerInfo` for available capabilities while views backfill.
 See [Explorer plane](../architecture/explorer-plane.md#what-it-needs) for
 storage and coverage requirements.
 
-The wallet services never wait for the materializer. Only the Explorer unit
-does: it waits for the materializer to report ready, which it does once it has
-recorded the view store's manifest, for two minutes of elapsed time plus at most
-one three-second readiness probe, then starts either way.
-Without an admitted view store it serves only its canonical methods until you
-restart it over built views.
+No service waits for the materializer. The Explorer starts on its canonical
+methods and attaches the views once the materializer has recorded the view
+store's manifest.
 
 The materializer runs in its own cgroup, but the shipped unit sets no memory
 limit, so an out-of-memory condition on the host can still reach the other

@@ -18,12 +18,12 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 
-use parking_lot::{RwLock, RwLockReadGuard};
+use parking_lot::{Mutex, RwLock, RwLockReadGuard};
 use rust_rocksdb::{
     BottommostLevelCompaction, Cache, ColumnFamilyDescriptor, CompactOptions, DB,
     DBCompressionType, IteratorMode, Options, ReadOptions, Snapshot, WriteBatch, WriteOptions,
@@ -94,6 +94,15 @@ const MATERIALIZED_VIEW_STATE_VERSION: u8 = 1;
 const MATERIALIZED_VIEW_STATE_LEN: usize = 94;
 const CHAIN_EVENT_TRANSITION_KEY: &[u8] = b"\x00\x05chain_event_transition";
 const REPLAY_STOP_KEY: &[u8] = b"\x00\x06materialized_view_replay_stop";
+/// Longest a reader waits for an in-progress secondary catch-up.
+///
+/// Past it the reader treats the views as unsettled instead of blocking its
+/// thread, and a catch-up still running counts as stalled.
+pub const MATERIALIZED_VIEW_CATCH_UP_SETTLE_WAIT: Duration = Duration::from_millis(100);
+const CATCH_UP_SETTLE_WAIT: Duration = MATERIALIZED_VIEW_CATCH_UP_SETTLE_WAIT;
+/// Revision of the view data, which every commit but a status refresh moves
+/// in the same batch, so a reader can tell whether its reads spanned a write.
+const VIEW_DATA_REVISION_KEY: &[u8] = b"\x00\x07view_data_revision";
 const REPLAY_STOP_VERSION: u8 = 1;
 const CHAIN_EVENT_TRANSITION_VERSION: u8 = 1;
 const MATERIALIZED_VIEW_ROCKSDB_PROPERTIES: [&str; 7] = [
@@ -486,7 +495,7 @@ pub struct MaterializedViewTransitionProgress {
     pub reverted: bool,
 }
 
-/// Why block replay stopped on a recorded transition instead of continuing it.
+/// Why block replay stopped instead of continuing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum MaterializedViewReplayStop {
@@ -495,6 +504,18 @@ pub enum MaterializedViewReplayStop {
     /// The record is in a phase, version, or pairing this release cannot
     /// continue.
     TransitionUnsupported,
+    /// A view refused a write in a way retrying cannot heal, such as a revert
+    /// whose undo entry is missing.
+    ViewWriteRefused,
+}
+
+/// Whether a commit changes what readers see of the view data.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ViewDataWrite {
+    /// Every write but a status refresh.
+    Revises,
+    /// The status record, which describes the writer rather than the views.
+    LeavesRevision,
 }
 
 /// How far one chain-event write takes its transition.
@@ -602,28 +623,36 @@ pub struct MaterializedViewStore {
     io_mode: RocksDbIoMode,
     resource_gauge_throttle: Arc<ResourceGaugeThrottle>,
     logical_write_bytes: Arc<AtomicU64>,
-    /// Counts the secondary catch-ups that observed a change in whether the
-    /// replay-stop marker is present, so a reader can tell whether its view
-    /// reads spanned one.
-    replay_stop_generation: Arc<AtomicU64>,
-    /// Counts completed secondary catch-ups, so a reader can tell whether its
-    /// direct reads all came from one secondary state.
-    catch_up_generation: Arc<AtomicU64>,
+    /// Counts the secondary catch-ups that failed or recovered, which the
+    /// persisted view-data revision cannot record.
+    view_state_generation: Arc<AtomicU64>,
+    /// The view-data revision the last commit stamped. Held while a commit
+    /// stamps the next one, so every revision is written once.
+    view_data_revision: Arc<Mutex<u64>>,
+    /// Whether the latest secondary catch-up failed, so readers serve no view
+    /// from a state the secondary could not refresh or validate.
+    catch_up_failed: Arc<AtomicBool>,
+    /// When the secondary catch-up in progress started, so a reader can tell
+    /// a stalled catch-up without waiting on the barrier again.
+    catch_up_started: Arc<Mutex<Option<Instant>>>,
 }
 
-/// Whether the replay-stop marker was absent when a reader admitted the views,
-/// and the catch-up generation it saw.
+/// Whether the views were current when a reader admitted them: the
+/// replay-stop marker absent and the latest secondary catch-up successful. It
+/// also records the generation of those observations.
 ///
 /// See [`MaterializedViewStore::replay_stop_watch`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MaterializedViewReplayStopWatch {
     generation: u64,
+    revision: Option<u64>,
+    unsettled: bool,
     stopped: bool,
 }
 
 impl MaterializedViewReplayStopWatch {
-    /// Returns whether the views were stopped, or the marker unreadable, when
-    /// the watch was taken.
+    /// Returns whether the views were stopped, the marker unreadable, or the
+    /// latest secondary catch-up failed when the watch was taken.
     #[must_use]
     pub const fn stopped(self) -> bool {
         self.stopped
@@ -643,11 +672,24 @@ pub struct MaterializedViewStoreReadSnapshot<'store> {
 enum MaterializedViewReadConsistency<'store> {
     Primary(Snapshot<'store>),
     Secondary {
-        _catch_up_guard: RwLockReadGuard<'store, ()>,
+        _catch_up_guard: Option<RwLockReadGuard<'store, ()>>,
     },
 }
 
 impl MaterializedViewStoreReadSnapshot<'_> {
+    /// Refuses a read from a snapshot taken while a catch-up was stalled.
+    fn require_settled(&self) -> Result<(), MaterializedViewStoreError> {
+        if matches!(
+            self.consistency,
+            MaterializedViewReadConsistency::Secondary {
+                _catch_up_guard: None
+            }
+        ) {
+            return Err(MaterializedViewStoreError::CatchUpStalled);
+        }
+        Ok(())
+    }
+
     fn read_options(&self) -> ReadOptions {
         let mut options = ReadOptions::default();
         if let MaterializedViewReadConsistency::Primary(snapshot) = &self.consistency {
@@ -661,6 +703,7 @@ impl MaterializedViewStoreReadSnapshot<'_> {
         &self,
         consumer: MaterializedViewConsumerName,
     ) -> Result<Option<MaterializedViewState>, MaterializedViewStoreError> {
+        self.require_settled()?;
         let column_family = self
             .store
             .column_family(MaterializedViewStoreTable::ConsumerMetadata)?;
@@ -685,6 +728,7 @@ impl MaterializedViewStoreReadSnapshot<'_> {
     pub fn replay_stop(
         &self,
     ) -> Result<Option<MaterializedViewReplayStop>, MaterializedViewStoreError> {
+        self.require_settled()?;
         let column_family = self
             .store
             .column_family(MaterializedViewStoreTable::ConsumerMetadata)?;
@@ -705,6 +749,7 @@ impl MaterializedViewStoreReadSnapshot<'_> {
         &self,
         consumer: MaterializedViewConsumerName,
     ) -> Result<Option<Vec<u8>>, MaterializedViewStoreError> {
+        self.require_settled()?;
         let column_family = self
             .store
             .column_family(MaterializedViewStoreTable::ChainEventCursor)?;
@@ -728,6 +773,7 @@ impl MaterializedViewStoreReadSnapshot<'_> {
         column_family: &'static str,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, MaterializedViewStoreError> {
+        self.require_settled()?;
         let handle = self.store.consumer_column_family(column_family)?;
         self.store
             .db
@@ -743,6 +789,7 @@ impl MaterializedViewStoreReadSnapshot<'_> {
     pub fn get_materialized_view_status(
         &self,
     ) -> Result<Option<Vec<u8>>, MaterializedViewStoreError> {
+        self.require_settled()?;
         let column_family = self
             .store
             .column_family(MaterializedViewStoreTable::ConsumerMetadata)?;
@@ -769,6 +816,7 @@ impl MaterializedViewStoreReadSnapshot<'_> {
     where
         K: AsRef<[u8]>,
     {
+        self.require_settled()?;
         if keys.is_empty() {
             return Ok(Vec::new());
         }
@@ -799,6 +847,7 @@ impl MaterializedViewStoreReadSnapshot<'_> {
         end_key_inclusive: &[u8],
         entries_cap: usize,
     ) -> Result<Vec<ConsumerEntry>, MaterializedViewStoreError> {
+        self.require_settled()?;
         if entries_cap == 0 {
             return Ok(Vec::new());
         }
@@ -832,6 +881,7 @@ impl MaterializedViewStoreReadSnapshot<'_> {
         &self,
         column_family: &'static str,
     ) -> Result<Option<Vec<u8>>, MaterializedViewStoreError> {
+        self.require_settled()?;
         self.consumer_edge_key(column_family, IteratorMode::Start, "first_key")
     }
 
@@ -840,6 +890,7 @@ impl MaterializedViewStoreReadSnapshot<'_> {
         &self,
         column_family: &'static str,
     ) -> Result<Option<Vec<u8>>, MaterializedViewStoreError> {
+        self.require_settled()?;
         self.consumer_edge_key(column_family, IteratorMode::End, "last_key")
     }
 
@@ -848,6 +899,7 @@ impl MaterializedViewStoreReadSnapshot<'_> {
         &self,
         column_family: &'static str,
     ) -> Result<Option<ConsumerEntry>, MaterializedViewStoreError> {
+        self.require_settled()?;
         let handle = self.store.consumer_column_family(column_family)?;
         let mut iterator =
             self.store
@@ -871,6 +923,7 @@ impl MaterializedViewStoreReadSnapshot<'_> {
         &self,
         column_family: &'static str,
     ) -> Result<Option<BlockHeight>, MaterializedViewStoreError> {
+        self.require_settled()?;
         let Some(key) = self.last_consumer_key(column_family)? else {
             return Ok(None);
         };
@@ -889,6 +942,7 @@ impl MaterializedViewStoreReadSnapshot<'_> {
         &self,
         column_family: &'static str,
     ) -> Result<Option<BlockHeight>, MaterializedViewStoreError> {
+        self.require_settled()?;
         let key = self.last_consumer_key(column_family)?;
         decode_descending_height_prefix(key.as_deref(), column_family, "last")
     }
@@ -898,6 +952,7 @@ impl MaterializedViewStoreReadSnapshot<'_> {
         &self,
         column_family: &'static str,
     ) -> Result<Option<BlockHeight>, MaterializedViewStoreError> {
+        self.require_settled()?;
         let key = self.first_consumer_key(column_family)?;
         decode_descending_height_prefix(key.as_deref(), column_family, "first")
     }
@@ -907,6 +962,7 @@ impl MaterializedViewStoreReadSnapshot<'_> {
         &self,
         column_family: &'static str,
     ) -> Result<u64, MaterializedViewStoreError> {
+        self.require_settled()?;
         let handle = self.store.consumer_column_family(column_family)?;
         let mut row_count = 0_u64;
         for entry in
@@ -930,6 +986,7 @@ impl MaterializedViewStoreReadSnapshot<'_> {
         column_family: &'static str,
         mut predicate: impl FnMut(&[u8], &[u8]) -> Result<bool, String>,
     ) -> Result<u64, MaterializedViewStoreError> {
+        self.require_settled()?;
         let handle = self.store.consumer_column_family(column_family)?;
         let mut matching_count = 0_u64;
         for entry in
@@ -1039,8 +1096,11 @@ impl MaterializedViewStore {
     #[must_use]
     pub fn read_snapshot(&self) -> MaterializedViewStoreReadSnapshot<'_> {
         let consistency = if self.is_secondary {
+            // A stalled catch-up must not block a reader: past the bound it
+            // reads without the guard, and the response's view watch, which
+            // records the catch-up as unsettled, refuses it.
             MaterializedViewReadConsistency::Secondary {
-                _catch_up_guard: self.catch_up_barrier.read(),
+                _catch_up_guard: self.settled_read(),
             }
         } else {
             MaterializedViewReadConsistency::Primary(Snapshot::new(self.db.as_ref()))
@@ -1162,28 +1222,6 @@ impl MaterializedViewStore {
         Self::open_primary(path.as_ref(), options, ManifestAdmission::ExactBundled)
     }
 
-    /// Returns whether `path` holds a view store whose writer has recorded
-    /// its manifest, so a reader that opens it now sees its final admission.
-    ///
-    /// A store this release would refuse, such as an older format, counts as
-    /// recorded, because waiting cannot change the reader's answer; a store
-    /// that cannot be read yet does not.
-    #[must_use]
-    pub fn manifest_recorded_at_path(path: impl AsRef<Path>) -> bool {
-        match Self::probe_existing_store_at_path(
-            path.as_ref(),
-            RocksDbResourceBudget::read_only_probe_defaults(),
-        ) {
-            Ok(Some(probed)) => !probed.recorded_consumers.is_empty(),
-            Ok(None)
-            | Err(
-                MaterializedViewStoreError::Open { .. }
-                | MaterializedViewStoreError::Operation { .. },
-            ) => false,
-            Err(_) => true,
-        }
-    }
-
     /// Reports whether `path` holds an initialized materialized-view store,
     /// without opening it for writes.
     ///
@@ -1293,9 +1331,12 @@ impl MaterializedViewStore {
             io_mode: bounded_open.io_mode,
             resource_gauge_throttle: Arc::new(ResourceGaugeThrottle::default()),
             logical_write_bytes: Arc::new(AtomicU64::new(0)),
-            replay_stop_generation: Arc::new(AtomicU64::new(0)),
-            catch_up_generation: Arc::new(AtomicU64::new(0)),
+            view_state_generation: Arc::new(AtomicU64::new(0)),
+            view_data_revision: Arc::new(Mutex::new(0)),
+            catch_up_failed: Arc::new(AtomicBool::new(false)),
+            catch_up_started: Arc::new(Mutex::new(None)),
         };
+        *store.view_data_revision.lock() = store.persisted_view_data_revision()?;
         store.admit_locked_primary(is_fresh_store, manifest_admission)?;
         store.record_rocksdb_properties();
         Ok(store)
@@ -1398,8 +1439,10 @@ impl MaterializedViewStore {
             io_mode: bounded_open.io_mode,
             resource_gauge_throttle: Arc::new(ResourceGaugeThrottle::default()),
             logical_write_bytes: Arc::new(AtomicU64::new(0)),
-            replay_stop_generation: Arc::new(AtomicU64::new(0)),
-            catch_up_generation: Arc::new(AtomicU64::new(0)),
+            view_state_generation: Arc::new(AtomicU64::new(0)),
+            view_data_revision: Arc::new(Mutex::new(0)),
+            catch_up_failed: Arc::new(AtomicBool::new(false)),
+            catch_up_started: Arc::new(Mutex::new(None)),
         };
         store.admit_open_secondary_store(manifest_admission)?;
         store.record_rocksdb_properties();
@@ -1439,15 +1482,65 @@ impl MaterializedViewStore {
         if !self.is_secondary {
             return Ok(());
         }
-        let _catch_up_guard = self.catch_up_barrier.write();
-        Self::retry_secondary_validation(
+        *self.catch_up_started.lock() = Some(Instant::now());
+        let catch_up_guard = self.catch_up_barrier.write();
+        let outcome = Self::retry_secondary_validation(
             true,
             || self.catch_up_secondary(),
             || {
                 self.require_matching_store_format_version()?;
                 self.validate_consumer_schemas()
             },
-        )
+        );
+        // A failed catch-up withdraws the views until one succeeds, and
+        // either change moves the generation a reader's watch compares.
+        if self
+            .catch_up_failed
+            .swap(outcome.is_err(), Ordering::AcqRel)
+            != outcome.is_err()
+        {
+            self.view_state_generation.fetch_add(1, Ordering::AcqRel);
+        }
+        *self.catch_up_started.lock() = None;
+        drop(catch_up_guard);
+        outcome
+    }
+
+    /// Waits a bounded time for an in-progress secondary catch-up, or not at
+    /// all once one has held the barrier past the bound, and returns the read
+    /// guard when the catch-up settled. `None` means the views are unsettled.
+    fn settled_read(&self) -> Option<RwLockReadGuard<'_, ()>> {
+        if self.catch_up_stalled() {
+            return None;
+        }
+        self.catch_up_barrier.try_read_for(CATCH_UP_SETTLE_WAIT)
+    }
+
+    /// Holds the catch-up barrier for one secondary read, or refuses the read
+    /// while a catch-up is stalled, because a stalled catch-up can hold
+    /// `RocksDB`'s database lock that the read would wait on.
+    fn settled_for_read(
+        &self,
+    ) -> Result<Option<RwLockReadGuard<'_, ()>>, MaterializedViewStoreError> {
+        if !self.is_secondary {
+            return Ok(None);
+        }
+        self.settled_read()
+            .map(Some)
+            .ok_or(MaterializedViewStoreError::CatchUpStalled)
+    }
+
+    /// Returns whether a secondary catch-up has held the barrier past the
+    /// settle bound.
+    ///
+    /// A stalled catch-up can hold `RocksDB`'s own database lock, so a read
+    /// started meanwhile may block too: while this holds, readers withdraw the
+    /// views instead of reading the store.
+    #[must_use]
+    pub fn catch_up_stalled(&self) -> bool {
+        self.catch_up_started
+            .lock()
+            .is_some_and(|started| started.elapsed() >= CATCH_UP_SETTLE_WAIT)
     }
 
     fn retry_secondary_validation(
@@ -1475,33 +1568,33 @@ impl MaterializedViewStore {
     }
 
     fn catch_up_secondary(&self) -> Result<(), MaterializedViewStoreError> {
-        let stopped_before = !matches!(self.replay_stop(), Ok(None));
-        let caught_up = self.db.try_catch_up_with_primary().map_err(|source| {
+        self.db.try_catch_up_with_primary().map_err(|source| {
             MaterializedViewStoreError::Operation {
                 operation: "try_catch_up_with_primary",
                 column_family: MaterializedViewStoreColumnFamily::ConsumerMetadata,
                 source,
             }
-        });
-        // A catch-up that observes the marker change, either way, moves the
-        // generation, so a reader whose reads spanned it refuses its response.
-        if stopped_before != !matches!(self.replay_stop(), Ok(None)) {
-            self.replay_stop_generation.fetch_add(1, Ordering::AcqRel);
-        }
-        self.catch_up_generation.fetch_add(1, Ordering::AcqRel);
-        caught_up
+        })
     }
 
-    /// Returns the number of secondary catch-ups completed so far, after
-    /// waiting for one in progress.
-    ///
-    /// A reader that reads views without one snapshot compares the value
-    /// before and after its reads: equal values mean every read saw one
-    /// secondary state. A primary never catches up and always reports zero.
-    #[must_use]
-    pub fn read_generation(&self) -> u64 {
-        let _settled = self.is_secondary.then(|| self.catch_up_barrier.read());
-        self.catch_up_generation.load(Ordering::Acquire)
+    /// Reads the view-data revision the store's data was last committed at.
+    fn persisted_view_data_revision(&self) -> Result<u64, MaterializedViewStoreError> {
+        let Some(bytes) = self.get(
+            MaterializedViewStoreTable::ConsumerMetadata,
+            VIEW_DATA_REVISION_KEY,
+        )?
+        else {
+            return Ok(0);
+        };
+        let bytes: [u8; 8] =
+            bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| MaterializedViewStoreError::Decode {
+                    column_family: MaterializedViewStoreColumnFamily::ConsumerMetadata,
+                    reason: "view-data revision requires 8 bytes".to_owned(),
+                })?;
+        Ok(u64::from_be_bytes(bytes))
     }
 
     /// Admits the views for one response: records whether the replay-stop
@@ -1512,11 +1605,33 @@ impl MaterializedViewStore {
     /// it to [`Self::replay_stop_unchanged_since`] after the response's view
     /// reads.
     #[must_use]
+    #[allow(
+        clippy::significant_drop_tightening,
+        reason = "the read guard keeps a catch-up from landing between the watch's reads"
+    )]
     pub fn replay_stop_watch(&self) -> MaterializedViewReplayStopWatch {
-        let _settled = self.is_secondary.then(|| self.catch_up_barrier.read());
+        let settled = self.is_secondary.then(|| self.settled_read());
+        // A catch-up that holds the barrier past the bound leaves the views
+        // unsettled: they are withdrawn, and the watch reads nothing from a
+        // store whose reads could block behind it.
+        let unsettled = matches!(settled, Some(None));
+        if unsettled {
+            return MaterializedViewReplayStopWatch {
+                generation: self.view_state_generation.load(Ordering::Acquire),
+                revision: None,
+                unsettled,
+                stopped: true,
+            };
+        }
+        let revision = self.persisted_view_data_revision();
         MaterializedViewReplayStopWatch {
-            generation: self.replay_stop_generation.load(Ordering::Acquire),
-            stopped: !matches!(self.replay_stop(), Ok(None)),
+            generation: self.view_state_generation.load(Ordering::Acquire),
+            revision: revision.as_ref().ok().copied(),
+            unsettled,
+            stopped: unsettled
+                || self.catch_up_failed.load(Ordering::Acquire)
+                || revision.is_err()
+                || !matches!(self.replay_stop_under_guard(), Ok(None)),
         }
     }
 
@@ -2099,6 +2214,7 @@ impl MaterializedViewStore {
         &self,
         consumer: MaterializedViewConsumerName,
     ) -> Result<Option<Vec<u8>>, MaterializedViewStoreError> {
+        let _settled = self.settled_for_read()?;
         self.get(
             MaterializedViewStoreTable::ChainEventCursor,
             consumer.as_str().as_bytes(),
@@ -2288,6 +2404,7 @@ impl MaterializedViewStore {
         column_family: &'static str,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, MaterializedViewStoreError> {
+        let _settled = self.settled_for_read()?;
         let handle = self.consumer_column_family(column_family)?;
         self.db.get_cf(&handle, key).map_err(|source| {
             MaterializedViewStoreError::ConsumerOperation {
@@ -2333,11 +2450,17 @@ impl MaterializedViewStore {
         &self,
         bytes: &[u8],
     ) -> Result<(), MaterializedViewStoreError> {
-        self.put(
-            MaterializedViewStoreTable::ConsumerMetadata,
-            MATERIALIZED_VIEW_STATUS_KEY,
-            bytes,
-        )
+        // The status changes every second and describes the writer, not the
+        // view data, so it leaves the view-data revision as it is.
+        let column_family = self.column_family(MaterializedViewStoreTable::ConsumerMetadata)?;
+        let mut batch = WriteBatch::default();
+        batch.put_cf(&column_family, MATERIALIZED_VIEW_STATUS_KEY, bytes);
+        self.commit(&batch, ViewDataWrite::LeavesRevision)
+            .map_err(|source| MaterializedViewStoreError::Operation {
+                operation: "put",
+                column_family: MaterializedViewStoreColumnFamily::ConsumerMetadata,
+                source,
+            })
     }
 
     /// Reads the materialized-view status record the ingest plane writes each replay
@@ -2345,6 +2468,7 @@ impl MaterializedViewStore {
     pub fn get_materialized_view_status(
         &self,
     ) -> Result<Option<Vec<u8>>, MaterializedViewStoreError> {
+        let _settled = self.settled_for_read()?;
         self.get(
             MaterializedViewStoreTable::ConsumerMetadata,
             MATERIALIZED_VIEW_STATUS_KEY,
@@ -2356,6 +2480,7 @@ impl MaterializedViewStore {
     pub fn chain_event_transition(
         &self,
     ) -> Result<Option<MaterializedViewTransitionProgress>, MaterializedViewStoreError> {
+        let _settled = self.settled_for_read()?;
         self.get(
             MaterializedViewStoreTable::ConsumerMetadata,
             CHAIN_EVENT_TRANSITION_KEY,
@@ -2389,6 +2514,15 @@ impl MaterializedViewStore {
     pub fn replay_stop(
         &self,
     ) -> Result<Option<MaterializedViewReplayStop>, MaterializedViewStoreError> {
+        let _settled = self.settled_for_read()?;
+        self.replay_stop_under_guard()
+    }
+
+    /// Reads the replay-stop marker for a caller that already holds the
+    /// catch-up barrier.
+    fn replay_stop_under_guard(
+        &self,
+    ) -> Result<Option<MaterializedViewReplayStop>, MaterializedViewStoreError> {
         Ok(self
             .get(
                 MaterializedViewStoreTable::ConsumerMetadata,
@@ -2402,6 +2536,7 @@ impl MaterializedViewStore {
         &self,
         consumer: MaterializedViewConsumerName,
     ) -> Result<Option<MaterializedViewState>, MaterializedViewStoreError> {
+        let _settled = self.settled_for_read()?;
         let key = consumer_state_key(consumer.as_str());
         self.get(MaterializedViewStoreTable::ConsumerMetadata, &key)?
             .map(|payload| decode_materialized_view_state(consumer, &payload))
@@ -2451,6 +2586,7 @@ impl MaterializedViewStore {
     where
         K: AsRef<[u8]>,
     {
+        let _settled = self.settled_for_read()?;
         if keys.is_empty() {
             return Ok(Vec::new());
         }
@@ -2484,6 +2620,7 @@ impl MaterializedViewStore {
         end_key_inclusive: &[u8],
         entries_cap: usize,
     ) -> Result<Vec<ConsumerEntry>, MaterializedViewStoreError> {
+        let _settled = self.settled_for_read()?;
         if entries_cap == 0 {
             return Ok(Vec::new());
         }
@@ -2522,6 +2659,7 @@ impl MaterializedViewStore {
         offset: u64,
         limit: usize,
     ) -> Result<Vec<ConsumerEntry>, MaterializedViewStoreError> {
+        let _settled = self.settled_for_read()?;
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -2561,6 +2699,7 @@ impl MaterializedViewStore {
         &self,
         column_family: &'static str,
     ) -> Result<u64, MaterializedViewStoreError> {
+        let _settled = self.settled_for_read()?;
         let handle = self.consumer_column_family(column_family)?;
         let mut row_count = 0_u64;
         for entry in self.db.iterator_cf(&handle, IteratorMode::Start) {
@@ -2585,6 +2724,7 @@ impl MaterializedViewStore {
         column_family: &'static str,
         mut visitor: impl FnMut(&[u8], &[u8]) -> Result<(), String>,
     ) -> Result<(), MaterializedViewStoreError> {
+        let _settled = self.settled_for_read()?;
         let handle = self.consumer_column_family(column_family)?;
         for entry in self.db.iterator_cf(&handle, IteratorMode::Start) {
             let (key, payload) =
@@ -2615,6 +2755,7 @@ impl MaterializedViewStore {
         key_range: std::ops::RangeInclusive<&[u8]>,
         mut visitor: impl FnMut(&[u8], &[u8]) -> Result<(), String>,
     ) -> Result<(), MaterializedViewStoreError> {
+        let _settled = self.settled_for_read()?;
         let handle = self.consumer_column_family(column_family)?;
         let (start_key, end_key_inclusive) = key_range.into_inner();
         let iterator = self.db.iterator_cf(
@@ -2651,6 +2792,7 @@ impl MaterializedViewStore {
         column_family: &'static str,
         mut predicate: impl FnMut(&[u8], &[u8]) -> Result<bool, String>,
     ) -> Result<u64, MaterializedViewStoreError> {
+        let _settled = self.settled_for_read()?;
         let handle = self.consumer_column_family(column_family)?;
         let mut matching_count = 0_u64;
         for entry in self.db.iterator_cf(&handle, IteratorMode::Start) {
@@ -2684,6 +2826,7 @@ impl MaterializedViewStore {
         &self,
         column_family: &'static str,
     ) -> Result<Option<Vec<u8>>, MaterializedViewStoreError> {
+        let _settled = self.settled_for_read()?;
         let handle = self.consumer_column_family(column_family)?;
         let mut iterator = self.db.iterator_cf(&handle, IteratorMode::End);
         let Some(entry) = iterator.next() else {
@@ -2709,6 +2852,7 @@ impl MaterializedViewStore {
         &self,
         column_family: &'static str,
     ) -> Result<Option<ConsumerEntry>, MaterializedViewStoreError> {
+        let _settled = self.settled_for_read()?;
         let handle = self.consumer_column_family(column_family)?;
         let mut iterator = self.db.iterator_cf(&handle, IteratorMode::End);
         let Some(entry) = iterator.next() else {
@@ -2764,6 +2908,7 @@ impl MaterializedViewStore {
         &self,
         column_family: &'static str,
     ) -> Result<Option<BlockHeight>, MaterializedViewStoreError> {
+        let _settled = self.settled_for_read()?;
         let handle = self.consumer_column_family(column_family)?;
         let mut iterator = self.db.iterator_cf(&handle, IteratorMode::Start);
         let Some(entry) = iterator.next() else {
@@ -3076,11 +3221,43 @@ impl MaterializedViewStore {
             })
     }
 
+    /// Commits `batch` and stamps the next view-data revision into it.
+    ///
+    /// Every write of view rows, coverage, cursors, records, or markers goes
+    /// through here, so no write path can leave the revision unchanged.
     fn write(&self, batch: &WriteBatch) -> Result<(), rust_rocksdb::Error> {
+        self.commit(batch, ViewDataWrite::Revises)
+    }
+
+    fn commit(&self, batch: &WriteBatch, write: ViewDataWrite) -> Result<(), rust_rocksdb::Error> {
         let batch_bytes = u64::try_from(batch.size_in_bytes()).unwrap_or(u64::MAX);
         let mut write_options = WriteOptions::default();
         write_options.set_sync(self.sync_writes);
-        self.db.write_opt(batch, &write_options)?;
+        let mut revision = self.view_data_revision.lock();
+        let next_revision = revision.wrapping_add(1);
+        // The metadata family exists for as long as the store is open: open
+        // refuses a store without it.
+        let stamped = (write == ViewDataWrite::Revises)
+            .then(|| {
+                self.db
+                    .cf_handle(MaterializedViewStoreTable::ConsumerMetadata.column_family_name())
+            })
+            .flatten()
+            .map(|metadata| {
+                let mut stamped = WriteBatch::from_data(batch.data());
+                stamped.put_cf(
+                    &metadata,
+                    VIEW_DATA_REVISION_KEY,
+                    next_revision.to_be_bytes(),
+                );
+                stamped
+            });
+        self.db
+            .write_opt(stamped.as_ref().unwrap_or(batch), &write_options)?;
+        if stamped.is_some() {
+            *revision = next_revision;
+        }
+        drop(revision);
         self.logical_write_bytes
             .fetch_add(batch_bytes, Ordering::Relaxed);
         if self.resource_gauge_throttle.should_sample() {
@@ -3589,12 +3766,14 @@ const fn encode_replay_stop(stop: MaterializedViewReplayStop) -> u8 {
     match stop {
         MaterializedViewReplayStop::TransitionReplaced => 1,
         MaterializedViewReplayStop::TransitionUnsupported => 2,
+        MaterializedViewReplayStop::ViewWriteRefused => 3,
     }
 }
 
 const fn decode_replay_stop(payload: &[u8]) -> MaterializedViewReplayStop {
     match payload {
         [REPLAY_STOP_VERSION, 1] => MaterializedViewReplayStop::TransitionReplaced,
+        [REPLAY_STOP_VERSION, 3] => MaterializedViewReplayStop::ViewWriteRefused,
         _ => MaterializedViewReplayStop::TransitionUnsupported,
     }
 }
@@ -3977,34 +4156,88 @@ mod tests {
     }
 
     #[test]
-    fn the_read_generation_moves_with_every_secondary_catch_up() -> Result<()> {
+    fn every_commit_but_a_status_refresh_moves_the_view_data_revision() -> Result<()> {
         let directory = tempdir()?;
         let primary_path = directory.path().join("primary");
-        let primary = MaterializedViewStore::open(
-            &primary_path,
-            MaterializedViewStoreOptions {
-                consumers: &[TEST_CONSUMER_SCHEMA],
-                ..MaterializedViewStoreOptions::default()
-            },
-        )?;
+        let options = || MaterializedViewStoreOptions {
+            consumers: MaterializedViewStore::bundled_consumers(),
+            ..MaterializedViewStoreOptions::default()
+        };
+        let primary = MaterializedViewStore::open(&primary_path, options())?;
         let secondary = MaterializedViewStore::open_secondary(
             &primary_path,
             directory.path().join("secondary"),
-            MaterializedViewStoreOptions {
-                consumers: &[TEST_CONSUMER_SCHEMA],
-                ..MaterializedViewStoreOptions::default()
-            },
+            options(),
         )?;
-        let before = secondary.read_generation();
-        assert_eq!(secondary.read_generation(), before, "reads alone keep it");
-        primary.put_consumer(TEST_CONSUMER_CF, b"row", b"value")?;
-        secondary.try_catch_up()?;
-        assert_ne!(
-            secondary.read_generation(),
-            before,
-            "reads spanning a catch-up must see the generation move"
+        let watch_after = |write: &dyn Fn() -> Result<()>| -> Result<bool> {
+            let before = secondary.replay_stop_watch();
+            write()?;
+            secondary.try_catch_up()?;
+            Ok(secondary.replay_stop_watch() != before)
+        };
+
+        assert!(
+            !watch_after(&|| Ok(primary.put_materialized_view_status(b"status")?))?,
+            "a status refresh is not a view write"
         );
+        // A backfill batch moves no cursor, transition record, or marker.
+        let mut backfill = WriteBatch::default();
+        let rows =
+            primary.consumer_column_family(crate::CONVENTIONAL_FEE_DISTRIBUTION_COLUMN_FAMILY)?;
+        backfill.put_cf(&rows, b"bucket", b"count");
+        assert!(watch_after(&|| Ok(primary.write_consumer_batch(
+            crate::CONVENTIONAL_FEE_DISTRIBUTION_CONSUMER_NAME,
+            &backfill,
+        )?))?);
+        for (path, write) in [
+            (
+                "put_chain_event_cursor",
+                &(|| Ok(primary.put_chain_event_cursor(crate::BLOCK_SUMMARY_CONSUMER_NAME, &[1])?))
+                    as &dyn Fn() -> Result<()>,
+            ),
+            ("put_consumer", &|| {
+                Ok(primary.put_consumer(crate::BLOCK_SUMMARY_COLUMN_FAMILY, b"row", b"v")?)
+            }),
+            ("record_replay_stop", &|| {
+                Ok(primary.record_replay_stop(MaterializedViewReplayStop::TransitionReplaced)?)
+            }),
+        ] {
+            assert!(
+                watch_after(write)?,
+                "{path} must move the view-data revision"
+            );
+        }
         Ok(())
+    }
+
+    #[test]
+    fn the_store_commits_view_data_only_through_the_revision_stamping_write() {
+        // Every write path calls `commit`, which stamps the revision unless
+        // the batch is a status refresh. A second direct write would let a
+        // path commit without it.
+        let source = include_str!("store.rs");
+        let commits = source.matches(concat!(".write", "_opt(")).count();
+        assert_eq!(commits, 1, "only `commit` may write to the database");
+        for direct in [
+            concat!(".put", "_cf_opt("),
+            concat!(".delete", "_cf_opt("),
+            concat!(".merge", "_cf("),
+            concat!("db.put", "("),
+            concat!("db.delete", "("),
+            concat!(".ingest", "_external_file"),
+        ] {
+            assert!(
+                !source.contains(direct),
+                "{direct} would bypass the revision"
+            );
+        }
+        assert_eq!(
+            source
+                .matches(concat!("ViewDataWrite::", "LeavesRevision"))
+                .count(),
+            1,
+            "only the status refresh leaves the revision as it is"
+        );
     }
 
     #[test]
@@ -4040,6 +4273,97 @@ mod tests {
     }
 
     #[test]
+    fn a_stalled_catch_up_leaves_readers_unblocked_and_the_views_unsettled() -> Result<()> {
+        let directory = tempdir()?;
+        let primary_path = directory.path().join("primary");
+        let primary =
+            MaterializedViewStore::open(&primary_path, MaterializedViewStoreOptions::default())?;
+        let secondary = MaterializedViewStore::open_secondary(
+            &primary_path,
+            directory.path().join("secondary"),
+            MaterializedViewStoreOptions::default(),
+        )?;
+        drop(primary);
+        // Reading a FIFO blocks until a writer opens it, as a stalled
+        // file read does.
+        let current = primary_path.join("CURRENT");
+        std::fs::remove_file(&current)?;
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&current)
+                .status()?
+                .success()
+        );
+        let stalled = secondary.clone();
+        let catch_up = std::thread::spawn(move || drop(stalled.try_catch_up()));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !secondary.replay_stop_watch().stopped() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let started = Instant::now();
+        let watch = secondary.replay_stop_watch();
+        drop(secondary.read_snapshot().replay_stop());
+        assert!(
+            watch.stopped(),
+            "views a stalled catch-up holds are withdrawn"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "readers must not wait for the stalled catch-up"
+        );
+        // Release the stalled read so the catch-up thread ends.
+        drop(std::fs::OpenOptions::new().write(true).open(&current)?);
+        assert!(catch_up.join().is_ok(), "the catch-up thread panicked");
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_secondary_catch_up_withdraws_the_views_until_one_succeeds() -> Result<()> {
+        let directory = tempdir()?;
+        let primary_path = directory.path().join("primary");
+        let primary =
+            MaterializedViewStore::open(&primary_path, MaterializedViewStoreOptions::default())?;
+        let secondary = MaterializedViewStore::open_secondary(
+            &primary_path,
+            directory.path().join("secondary"),
+            MaterializedViewStoreOptions::default(),
+        )?;
+        let admitted = secondary.replay_stop_watch();
+        assert!(!admitted.stopped());
+
+        let other_format = MATERIALIZED_VIEW_STORE_FORMAT_VERSION.wrapping_add(1);
+        primary.put(
+            MaterializedViewStoreTable::ConsumerMetadata,
+            STORE_FORMAT_VERSION_KEY,
+            &other_format.to_be_bytes(),
+        )?;
+        assert!(secondary.try_catch_up().is_err());
+        assert!(
+            secondary.replay_stop_watch().stopped(),
+            "views the secondary could not validate are not current"
+        );
+        assert!(!secondary.replay_stop_unchanged_since(admitted));
+
+        primary.put(
+            MaterializedViewStoreTable::ConsumerMetadata,
+            STORE_FORMAT_VERSION_KEY,
+            &MATERIALIZED_VIEW_STORE_FORMAT_VERSION.to_be_bytes(),
+        )?;
+        secondary.try_catch_up()?;
+        let recovered = secondary.replay_stop_watch();
+        assert!(
+            !recovered.stopped(),
+            "a successful catch-up restores the views"
+        );
+        assert_ne!(
+            recovered, admitted,
+            "a watch from before the fault stays invalid"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_replay_stop_marker_reads_back_and_no_page_write_clears_it() -> Result<()> {
         let directory = tempdir()?;
         let store =
@@ -4048,6 +4372,7 @@ mod tests {
         for stop in [
             MaterializedViewReplayStop::TransitionReplaced,
             MaterializedViewReplayStop::TransitionUnsupported,
+            MaterializedViewReplayStop::ViewWriteRefused,
         ] {
             store.record_replay_stop(stop)?;
             assert_eq!(store.replay_stop()?, Some(stop));

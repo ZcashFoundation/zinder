@@ -56,9 +56,6 @@ pub(crate) async fn query_chain_reorg_history(
     let end_key = [0xFFu8; REORG_INCIDENTS_KEY_LEN];
     let scan_cap = (max_events as usize).saturating_add(1);
 
-    materialized_view_store
-        .try_catch_up()
-        .map_err(|error| ExplorerError::internal(error.to_string()))?;
     let mut rows = materialized_view_store
         .range_iterate_consumer(
             REORG_INCIDENTS_COLUMN_FAMILY,

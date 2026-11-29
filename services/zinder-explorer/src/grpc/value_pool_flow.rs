@@ -32,10 +32,11 @@ use zinder_proto::v1::explorer::{
 use zinder_proto::v1::wallet::{VisibleTipBlockRequest, wallet_query_client::WalletQueryClient};
 use zinder_runtime::AuthenticatedChannel;
 
+use super::chain_epoch::within_wallet_query_deadline;
 use super::clamp_max_entries;
 use super::error::ExplorerError;
 use super::freshness::{
-    UpstreamObservationCache, attach_upstream_observation, build_explorer_freshness,
+    UpstreamObservationCache, admitted_view_freshness, attach_upstream_observation,
     indexed_tip_matches_chain_epoch,
 };
 
@@ -92,12 +93,13 @@ pub(crate) async fn query_value_pool_flow_history(
         history_total_count(materialized_view_store, filter, count_domain_complete).await?;
     let freshness = attach_upstream_observation(
         upstream_observation_cache,
-        build_explorer_freshness(
-            Some(materialized_view_store),
+        admitted_view_freshness(
+            materialized_view_store,
             EXPLORER_VALUE_POOL_FLOW_HISTORY_V1,
-            Some(chain_epoch),
-            0,
-        )?,
+            chain_epoch,
+            wallet_client,
+        )
+        .await?,
     )
     .await;
 
@@ -168,14 +170,17 @@ pub(crate) async fn query_value_pool_flow_events_in_range(
         if observed_chain_epoch != chain_epoch {
             continue;
         }
+        // The method promises canonical events; the completeness flag below
+        // describes coverage only, so displaced views are refused outright.
         let freshness = attach_upstream_observation(
             upstream_observation_cache,
-            build_explorer_freshness(
-                Some(materialized_view_store),
+            admitted_view_freshness(
+                materialized_view_store,
                 EXPLORER_VALUE_POOL_FLOW_EVENTS_IN_RANGE_V1,
-                Some(chain_epoch.clone()),
-                0,
-            )?,
+                chain_epoch.clone(),
+                wallet_client,
+            )
+            .await?,
         )
         .await;
         let requested_range_complete =
@@ -241,12 +246,13 @@ pub(crate) async fn query_value_pool_flow_summary(
     .await?;
     let freshness = attach_upstream_observation(
         upstream_observation_cache,
-        build_explorer_freshness(
-            Some(materialized_view_store),
+        admitted_view_freshness(
+            materialized_view_store,
             EXPLORER_VALUE_POOL_FLOW_SUMMARY_V1,
-            Some(chain_epoch),
-            0,
-        )?,
+            chain_epoch,
+            wallet_client,
+        )
+        .await?,
     )
     .await;
     Ok(Response::new(ValuePoolFlowSummaryResponse {
@@ -295,12 +301,13 @@ pub(crate) async fn query_value_pool_flow_amount_threshold_summary(
     .await?;
     let freshness = attach_upstream_observation(
         upstream_observation_cache,
-        build_explorer_freshness(
-            Some(materialized_view_store),
+        admitted_view_freshness(
+            materialized_view_store,
             EXPLORER_VALUE_POOL_FLOW_AMOUNT_THRESHOLD_SUMMARY_V1,
-            Some(chain_epoch),
-            0,
-        )?,
+            chain_epoch,
+            wallet_client,
+        )
+        .await?,
     )
     .await;
 
@@ -353,12 +360,13 @@ pub(crate) async fn query_value_pool_flow_rounded_amount_summary(
     .await?;
     let freshness = attach_upstream_observation(
         upstream_observation_cache,
-        build_explorer_freshness(
-            Some(materialized_view_store),
+        admitted_view_freshness(
+            materialized_view_store,
             EXPLORER_VALUE_POOL_FLOW_ROUNDED_AMOUNT_SUMMARY_V1,
-            Some(chain_epoch),
-            0,
-        )?,
+            chain_epoch,
+            wallet_client,
+        )
+        .await?,
     )
     .await;
 
@@ -376,15 +384,17 @@ pub(crate) async fn query_value_pool_flow_rounded_amount_summary(
 async fn fetch_current_chain_epoch(
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
 ) -> Result<zinder_proto::v1::wallet::ChainEpoch, Status> {
-    wallet_client
-        .visible_tip_block(Request::new(VisibleTipBlockRequest { at_epoch_id: None }))
-        .await?
-        .into_inner()
-        .chain_view
-        .and_then(|chain_view| chain_view.chain_epoch)
-        .ok_or_else(|| {
-            ExplorerError::internal("VisibleTipBlockResponse.chain_view.chain_epoch missing").into()
-        })
+    within_wallet_query_deadline(
+        "VisibleTipBlock",
+        wallet_client.visible_tip_block(Request::new(VisibleTipBlockRequest { at_epoch_id: None })),
+    )
+    .await??
+    .into_inner()
+    .chain_view
+    .and_then(|chain_view| chain_view.chain_epoch)
+    .ok_or_else(|| {
+        ExplorerError::internal("VisibleTipBlockResponse.chain_view.chain_epoch missing").into()
+    })
 }
 
 fn visible_tip_height(chain_epoch: &zinder_proto::v1::wallet::ChainEpoch) -> Result<u32, Status> {

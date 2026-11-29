@@ -14,7 +14,7 @@ use zinder_runtime::AuthenticatedChannel;
 
 use super::error::ExplorerError;
 use super::freshness::{
-    UpstreamObservationCache, attach_upstream_observation, build_explorer_freshness,
+    UpstreamObservationCache, attach_upstream_observation, optional_view_freshness,
 };
 use zinder_materialized_views::MaterializedViewStore;
 
@@ -41,12 +41,12 @@ pub(crate) async fn query_value_pool_summary(
 
     let freshness = attach_upstream_observation(
         upstream_observation_cache,
-        build_explorer_freshness(
+        optional_view_freshness(
             materialized_view_store,
             EXPLORER_VALUE_POOL_SUMMARY_V1,
             Some(chain_epoch),
             0,
-        )?,
+        ),
     )
     .await;
     Ok(Response::new(ValuePoolSummaryResponse {

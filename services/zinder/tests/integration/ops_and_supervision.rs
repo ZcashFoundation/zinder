@@ -487,6 +487,152 @@ async fn the_explorer_serves_its_canonical_methods_with_a_view_store_it_refuses(
     outcome
 }
 
+/// Starts a standalone Explorer over `canonical_path` and returns it with its
+/// ops and `ExplorerQuery` addresses.
+fn start_explorer(
+    sandbox: &Path,
+    canonical_path: &Path,
+) -> eyre::Result<(std::process::Child, SocketAddr, SocketAddr)> {
+    let ops_addr = allocate_free_port()?;
+    let explorer_addr = allocate_free_port()?;
+    let cfg_path = sandbox.join("explorer.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "[network]\nname = \"zcash-regtest\"\n\n\
+             [ops]\nlisten_addr = \"{ops_addr}\"\n\n\
+             [storage]\npath = \"{}\"\nsecondary_path = \"{}\"\n\n\
+             [explorer]\nlisten_addr = \"{explorer_addr}\"\n",
+            canonical_path.display(),
+            sandbox.join("explorer-secondary").display(),
+        ),
+    )?;
+    let cfg_str = cfg_path.to_str().ok_or_else(|| eyre::eyre!("path"))?;
+    let child = clean_zinder_command(&["run", "explorer", "--config", cfg_str])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    Ok((child, ops_addr, explorer_addr))
+}
+
+/// Polls `condition` every 100 ms for up to 30 s, failing early if `child`
+/// exits.
+async fn poll_until<F, Fut>(
+    child: &mut std::process::Child,
+    what: &str,
+    mut condition: F,
+) -> eyre::Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let mut stderr = String::new();
+            if let Some(mut pipe) = child.stderr.take() {
+                pipe.read_to_string(&mut stderr)?;
+            }
+            eyre::bail!("the Explorer exited while waiting for {what} ({status}): {stderr}");
+        }
+        if condition().await {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            eyre::bail!("timed out waiting for {what}");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn explorer_server_info(
+    explorer_addr: SocketAddr,
+) -> Option<zinder_proto::v1::explorer::ExplorerServerInfo> {
+    let mut explorer =
+        zinder_proto::v1::explorer::explorer_query_client::ExplorerQueryClient::connect(format!(
+            "http://{explorer_addr}"
+        ))
+        .await
+        .ok()?;
+    explorer
+        .server_info(zinder_proto::v1::explorer::ServerInfoRequest {})
+        .await
+        .ok()?
+        .into_inner()
+        .info
+}
+
+async fn readyz_views_degraded(ops_addr: SocketAddr) -> Option<(u16, bool)> {
+    let (code, body) = http_get(ops_addr, "/readyz").await.ok()?;
+    let readiness: serde_json::Value = serde_json::from_str(&body).ok()?;
+    let degraded = readiness["degraded"].as_array().is_some_and(|entries| {
+        entries
+            .iter()
+            .any(|entry| entry["input"] == "materialized_view_catchup")
+    });
+    Some((code, degraded))
+}
+
+#[tokio::test]
+async fn the_explorer_stays_ready_without_views_attaches_them_late_and_survives_their_fault()
+-> eyre::Result<()> {
+    let sandbox = TempDir::new()?;
+    let canonical = publish_canonical_fixture()?;
+    let view_path = MaterializedViewStore::path_for_canonical(canonical.canonical_primary_path());
+    let (mut child, ops_addr, explorer_addr) =
+        start_explorer(sandbox.path(), canonical.canonical_primary_path())?;
+    let outcome = async {
+        // No materializer has run: the Explorer is ready on its canonical methods.
+        poll_until(&mut child, "readiness without views", || async {
+            matches!(http_get(ops_addr, "/readyz").await, Ok((200, _)))
+        })
+        .await?;
+        let mut explorer =
+            zinder_proto::v1::explorer::explorer_query_client::ExplorerQueryClient::connect(
+                format!("http://{explorer_addr}"),
+            )
+            .await?;
+        explorer
+            .displaced_block_history(
+                zinder_proto::v1::explorer::DisplacedBlockHistoryRequest::default(),
+            )
+            .await?;
+
+        // The views appear after the Explorer started: it attaches them
+        // without a restart.
+        let writer = MaterializedViewStore::open_explorer_views(
+            &view_path,
+            MaterializedViewStoreOptions::default(),
+        )?;
+        poll_until(&mut child, "the late view attachment", || async {
+            explorer_server_info(explorer_addr)
+                .await
+                .is_some_and(|info| !info.materialized_view_identities.is_empty())
+        })
+        .await?;
+
+        // A view fault withdraws the views and leaves the Explorer ready.
+        drop(writer);
+        std::fs::remove_dir_all(&view_path)?;
+        poll_until(&mut child, "the view fault", || async {
+            matches!(readyz_views_degraded(ops_addr).await, Some((_, true)))
+        })
+        .await?;
+        assert_eq!(readyz_views_degraded(ops_addr).await, Some((200, true)));
+        explorer
+            .displaced_block_history(
+                zinder_proto::v1::explorer::DisplacedBlockHistoryRequest::default(),
+            )
+            .await?;
+        stop_supervisor(&mut child).await
+    }
+    .await;
+    if outcome.is_err() {
+        let _ = child.kill();
+    }
+    outcome
+}
+
 async fn await_phase(
     ops_addr: SocketAddr,
     child: &mut std::process::Child,

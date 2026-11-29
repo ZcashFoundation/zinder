@@ -12,22 +12,24 @@ use prost::Message as _;
 use tokio_stream::Stream;
 use tonic::{Request, Response, Status};
 use zinder_core::wire::decode_rpc_transaction_id_hex;
-use zinder_core::{PrivacyShape, TransactionId};
+use zinder_core::{BlockHeight, PrivacyShape, TransactionId};
 use zinder_proto::capabilities::EXPLORER_TRANSACTION_RECENT_V1;
 use zinder_proto::v1::explorer::{
     RecentTransactionEntry, RecentTransactionsChunk, RecentTransactionsRequest,
 };
-use zinder_proto::v1::wallet::{VisibleTipBlockRequest, wallet_query_client::WalletQueryClient};
+use zinder_proto::v1::wallet::wallet_query_client::WalletQueryClient;
 use zinder_proto::wire::decode_privacy_shape;
 use zinder_runtime::AuthenticatedChannel;
 
+use super::chain_epoch::resolve_chain_epoch;
 use super::clamp_max_entries;
 use super::error::ExplorerError;
 use super::freshness::{
-    UpstreamObservationCache, attach_upstream_observation, build_explorer_freshness,
+    UpstreamObservationCache, attach_upstream_observation, fenced_view_freshness,
 };
 use zinder_materialized_views::{
-    MaterializedViewStore, RECENT_TRANSACTIONS_COLUMN_FAMILY, TransactionFeesConsumer,
+    MaterializedViewStore, RECENT_TRANSACTIONS_COLUMN_FAMILY, RecentTransactionsConsumer,
+    TransactionFeesConsumer,
 };
 
 /// Server-side maximum entries the handler ever returns in one stream.
@@ -76,21 +78,20 @@ pub(crate) async fn query_recent_transactions(
     // Cursor rows are exclusive, so request one extra row to skip the
     // resume row without short-changing the page.
     let scan_cap = (max_entries as usize).saturating_add(usize::from(cursor_start.is_some()));
-    let latest = wallet_client
-        .visible_tip_block(Request::new(VisibleTipBlockRequest { at_epoch_id: None }))
-        .await?
-        .into_inner();
-    let chain_epoch = latest
-        .chain_view
-        .and_then(|chain_view| chain_view.chain_epoch)
-        .ok_or_else(|| {
-            ExplorerError::internal("VisibleTipBlockResponse.chain_view.chain_epoch missing")
-        })?;
-    let read_generation = materialized_view_store.read_generation();
+    let chain_epoch = resolve_chain_epoch(wallet_client, None).await?;
+    // Only rows at or below the reported tip are on the reported chain; the
+    // keys run newest first, so the scan starts no higher than that tip.
+    let fence_key = chain_epoch
+        .visible_tip
+        .as_ref()
+        .map_or([0u8; ROW_KEY_LEN], |tip| {
+            RecentTransactionsConsumer::key_for_row(BlockHeight::new(tip.height), 0)
+        });
+    let scan_start = start_key.max(fence_key);
     let rows = materialized_view_store
         .range_iterate_consumer(
             RECENT_TRANSACTIONS_COLUMN_FAMILY,
-            &start_key,
+            &scan_start,
             &end_key,
             scan_cap,
         )
@@ -117,19 +118,13 @@ pub(crate) async fn query_recent_transactions(
 
     join_paid_fees(materialized_view_store, &mut entries)?;
     let cursor = last_key.map_or_else(Vec::new, |key| key.to_vec());
-    let freshness = build_explorer_freshness(
-        Some(materialized_view_store),
+    let freshness = fenced_view_freshness(
+        materialized_view_store,
         EXPLORER_TRANSACTION_RECENT_V1,
-        Some(chain_epoch),
-        0,
-    )?;
-    // Rows, fees, and the indexed tip must describe one view state.
-    if materialized_view_store.read_generation() != read_generation {
-        return Err(ExplorerError::upstream_unreachable(
-            "RecentTransactions read views across a secondary catch-up; retry",
-        )
-        .into());
-    }
+        chain_epoch,
+        wallet_client,
+    )
+    .await?;
     let freshness = attach_upstream_observation(upstream_observation_cache, freshness).await;
     let chunk = RecentTransactionsChunk {
         freshness: Some(freshness),

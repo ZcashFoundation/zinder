@@ -34,7 +34,8 @@ use zinder_runtime::AuthenticatedChannel;
 use super::chain_epoch::resolve_chain_epoch;
 use super::error::ExplorerError;
 use super::freshness::{
-    UpstreamObservationCache, attach_upstream_observation, build_explorer_freshness,
+    UpstreamObservationCache, admitted_view_freshness, attach_upstream_observation,
+    view_freshness_through,
 };
 
 /// Hard cap on the block span one cohort or denomination request may cover.
@@ -63,31 +64,42 @@ pub(crate) async fn query_migration_overview(
     {
         return Err(ExplorerError::invalid_request("end_height must be >= start_height").into());
     }
-    let end_height = match inner.end_height {
-        Some(end) => Some(end),
-        None => read_latest_pool_totals(materialized_view_store)?.map(|totals| totals.block_height),
+    let chain_epoch = resolve_chain_epoch(wallet_client, None).await?;
+    // A bounded range reads nothing above its fence; an unbounded one reads
+    // through the views' tip.
+    let (freshness, end_height) = match inner.end_height {
+        Some(end) => {
+            let fenced = view_freshness_through(
+                materialized_view_store,
+                EXPLORER_MIGRATION_OVERVIEW_V1,
+                chain_epoch,
+                wallet_client,
+                end,
+            )
+            .await?;
+            (fenced.freshness, Some(fenced.read_through))
+        }
+        None => (
+            admitted_view_freshness(
+                materialized_view_store,
+                EXPLORER_MIGRATION_OVERVIEW_V1,
+                chain_epoch,
+                wallet_client,
+            )
+            .await?,
+            read_latest_pool_totals(materialized_view_store)?.map(|totals| totals.block_height),
+        ),
     };
-    let (aggregate, delta) = match end_height {
+    let start_height = inner.start_height.unwrap_or(0);
+    let (aggregate, delta) = match end_height.filter(|end_height| start_height <= *end_height) {
         Some(end_height) => {
-            let start_height = inner.start_height.unwrap_or(0);
             let migrations = read_migrations(materialized_view_store, start_height, end_height)?;
             let delta = read_range_pool_delta(materialized_view_store, start_height, end_height)?;
             (aggregate_overview(&migrations), delta)
         }
         None => (OverviewAggregate::default(), PoolDelta::default()),
     };
-
-    let chain_epoch = resolve_chain_epoch(wallet_client, None).await?;
-    let freshness = attach_upstream_observation(
-        upstream_observation_cache,
-        build_explorer_freshness(
-            Some(materialized_view_store),
-            EXPLORER_MIGRATION_OVERVIEW_V1,
-            Some(chain_epoch),
-            0,
-        )?,
-    )
-    .await;
+    let freshness = attach_upstream_observation(upstream_observation_cache, freshness).await;
     Ok(Response::new(MigrationOverviewResponse {
         freshness: Some(freshness),
         total_migrated_ironwood_zat: aggregate.total_migrated_ironwood_zat,
@@ -108,24 +120,22 @@ pub(crate) async fn query_migration_cohorts(
 ) -> Result<Response<MigrationCohortsResponse>, Status> {
     let inner = request.into_inner();
     validate_span(inner.start_height, inner.end_height)?;
-    let migrations = read_migrations(
+    let chain_epoch = resolve_chain_epoch(wallet_client, inner.at_epoch_id).await?;
+    let fenced = view_freshness_through(
+        materialized_view_store,
+        EXPLORER_MIGRATION_COHORTS_V1,
+        chain_epoch,
+        wallet_client,
+        inner.end_height,
+    )
+    .await?;
+    let migrations = read_migrations_through(
         materialized_view_store,
         inner.start_height,
-        inner.end_height,
+        fenced.read_through,
     )?;
     let (cohorts, stats) = group_cohorts(&migrations);
-
-    let chain_epoch = resolve_chain_epoch(wallet_client, inner.at_epoch_id).await?;
-    let freshness = attach_upstream_observation(
-        upstream_observation_cache,
-        build_explorer_freshness(
-            Some(materialized_view_store),
-            EXPLORER_MIGRATION_COHORTS_V1,
-            Some(chain_epoch),
-            0,
-        )?,
-    )
-    .await;
+    let freshness = attach_upstream_observation(upstream_observation_cache, fenced.freshness).await;
     Ok(Response::new(MigrationCohortsResponse {
         freshness: Some(freshness),
         cohorts,
@@ -145,24 +155,22 @@ pub(crate) async fn query_migration_denominations(
 ) -> Result<Response<MigrationDenominationsResponse>, Status> {
     let inner = request.into_inner();
     validate_span(inner.start_height, inner.end_height)?;
-    let migrations = read_migrations(
+    let chain_epoch = resolve_chain_epoch(wallet_client, inner.at_epoch_id).await?;
+    let fenced = view_freshness_through(
+        materialized_view_store,
+        EXPLORER_MIGRATION_DENOMINATIONS_V1,
+        chain_epoch,
+        wallet_client,
+        inner.end_height,
+    )
+    .await?;
+    let migrations = read_migrations_through(
         materialized_view_store,
         inner.start_height,
-        inner.end_height,
+        fenced.read_through,
     )?;
     let (bins, total_tx) = bin_denominations(&migrations);
-
-    let chain_epoch = resolve_chain_epoch(wallet_client, inner.at_epoch_id).await?;
-    let freshness = attach_upstream_observation(
-        upstream_observation_cache,
-        build_explorer_freshness(
-            Some(materialized_view_store),
-            EXPLORER_MIGRATION_DENOMINATIONS_V1,
-            Some(chain_epoch),
-            0,
-        )?,
-    )
-    .await;
+    let freshness = attach_upstream_observation(upstream_observation_cache, fenced.freshness).await;
     Ok(Response::new(MigrationDenominationsResponse {
         freshness: Some(freshness),
         bins,
@@ -332,6 +340,19 @@ fn saturating_negative_magnitude(end: i64, base: i64) -> u64 {
         .checked_neg()
         .and_then(|negated_delta| u64::try_from(negated_delta).ok())
         .unwrap_or(0)
+}
+
+/// Reads the migrations from `start_height` through a fence that may lie
+/// below it, which leaves nothing to read.
+fn read_migrations_through(
+    materialized_view_store: &MaterializedViewStore,
+    start_height: u32,
+    read_through: u32,
+) -> Result<Vec<Migration>, Status> {
+    if start_height > read_through {
+        return Ok(Vec::new());
+    }
+    read_migrations(materialized_view_store, start_height, read_through)
 }
 
 fn read_migrations(

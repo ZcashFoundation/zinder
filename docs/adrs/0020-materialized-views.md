@@ -51,21 +51,23 @@ this one, or [ADR-0019](0019-explorer-plane.md) for Explorer paging.
    ([#777](https://github.com/ZcashFoundation/zinder/issues/777)); this layer
    runs only on the `rocksdb` topology. The materializer holds no construction
    lease and no canonical retention lease.
-   The projector and the wallet readers never wait for the materializer, and
-   an Explorer that cannot admit the view store serves only its canonical
-   methods. Isolation beyond that depends on the deployment layout. As a
+   No role waits for the materializer. The Explorer serves its canonical
+   methods before it opens the view store and attaches the store once the
+   materializer has recorded its manifest, retrying while it cannot admit
+   one; view catch-ups run apart from canonical ones. A view fault never makes the
+   Explorer unready: its readiness follows only what its canonical methods
+   read, so the views cannot take an aggregated readiness probe, or the
+   wallet listeners behind it, out of rotation. Isolation beyond that depends
+   on the deployment layout. As a
    separate service, such as a native systemd unit or its own container, the
    materializer's crash and restart are its own, and a canonical writer
    restart does not restart it. Its out-of-memory kill is its own only when
    the operator gives that service a memory limit; the shipped native units
    set none, and a separate service alone gives a separate cgroup, not a
-   limit. Every layout starts the Explorer once the materializer has recorded
-   the view store's manifest or two minutes pass, whichever comes first.
-   Under a unified supervisor (`zinder index` or `zinder serve`) the roles
-   share one process group and one container memory limit: the supervisor
-   also starts the Explorer as soon as a supervised materializer exits, drops
-   an exited materializer without stopping the other roles, and never
-   requires it for readiness. The materializer there makes itself
+   limit. Under a unified supervisor (`zinder index` or `zinder serve`) the
+   roles share one process group and one container memory limit: the
+   supervisor drops an exited materializer without stopping the other roles
+   and never requires it for readiness. The materializer there makes itself
    the kernel's first out-of-memory victim and pauses replay as the
    container nears its limit, which does not cap its memory. Any other
    role's exit, ingest's included, still drains the whole group; that shared
@@ -189,7 +191,12 @@ this one, or [ADR-0019](0019-explorer-plane.md) for Explorer paging.
    with `InterruptedRollbackUnsupported`, a record this release cannot
    decode, such as a later record version, stops it with a decode error, and
    any other pairing of a record with the next transition stops it with
-   `TransitionRecordMismatch`. On a stop, the materializer writes a
+   `TransitionRecordMismatch`. A write that a view refuses in a way no retry
+   can heal, such as a revert whose undo entry is missing or a row the view
+   cannot decode, stops it with `ViewWriteRefused`; a failure that `RocksDB`
+   or the canonical secondary raised anywhere in the refusal's cause is not
+   one, and replay retries it, as it retries a block it cannot read. On a
+   stop, the materializer writes a
    replay-stop marker with the reason into the view store in a batch of its
    own and reports it in `zinder_materialized_view_replay_stopped`. The
    marker is terminal: no later write clears it, and every later pass stops
@@ -264,11 +271,47 @@ this one, or [ADR-0019](0019-explorer-plane.md) for Explorer paging.
     observed the marker appear or clear; a writer-side batch boundary alone
     does not order a reader's check before its row reads. A response that
     combines several views without one snapshot, such as `RecentTransactions`,
-    is also refused when any catch-up lands between its view reads. While the marker is
-    present, a request that requires a view fails as retryably unavailable, an
-    optional view-backed field is left empty and named unavailable (ADR-0019
-    decision 4), and view capabilities are withheld. Canonical methods keep
-    serving.
+    is also refused when any catch-up lands between its view reads. A failed
+    secondary catch-up withdraws the views as the marker does, until a
+    catch-up succeeds. While the views are withdrawn, a request that requires
+    a view fails as retryably unavailable, an optional view-backed field is
+    left empty and named unavailable (ADR-0019 decision 4), and view
+    capabilities are withheld. The view store never refuses a canonical
+    method: a method whose required payload is canonical and whose view
+    contribution is optional, such as freshness or enrichment, reads its
+    canonical payload once and drops that contribution when a view read fails
+    or the views change state during the request, and `ServerInfo` then withholds view
+    capabilities and status instead of failing. The reader guarantee does not depend on the marker: every
+    response that serves view rows as data of the chain it reports passes one
+    admission. Its watch compares a view-data revision that every commit but
+    the status refresh moves, so a response whose view rows span any view
+    write, or the view store's attachment, is refused. Its views must be on
+    the reported epoch's chain, as `WalletQuery` answers for that epoch,
+    because equal heights cannot tell a displaced view from a current one. A
+    method that reads only through a height, its range end or the reported
+    tip, whichever is lower, is admitted when the views' block at that height
+    is the reported chain's, however far the views extend above it, and reads
+    nothing above it. A method that reads an aggregate it cannot fence is
+    admitted only while the views end on the reported chain. While the epoch
+    `WalletQuery` publishes trails the views, as when all its generation
+    slots are pinned, those methods are therefore unavailable and retryable,
+    and the fenced methods keep serving. Every response reports the epoch
+    `WalletQuery` published. When membership cannot be established, the response is refused as
+    retryably unavailable. Methods that join on canonical block identity and
+    block summaries that mark other rows non-canonical are exempt.
+    `ServerInfo` advertises each view capability only while its method's
+    admission passes, within the two seconds it gives wallet capability
+    discovery, and reports views live only while they are admitted, end at
+    the reported tip, and carry a status younger than 30 seconds; the materializer reports them live only while their
+    newest block is the canonical tip by height and hash. A secondary
+    catch-up that holds the view store's catch-up barrier for more than 100
+    ms counts as stalled. Each view read waits up to that long for a catch-up
+    in progress, so a response whose reads straddle the start of a catch-up
+    can be refused even when it does not stall; once a catch-up stalls, the
+    views are withdrawn, no read waits behind it, the readiness report lists
+    the views as degraded until it returns, and shutdown waits at most one
+    second for it. A canonical catch-up has no such bound: canonical reads
+    wait for one in progress.
 
 ### Inputs later layers use
 
@@ -388,6 +431,31 @@ observes in this layer.
   and the chain moves to B and back to A before replay applies B's event.
   Recovery finds every canonical height already applied and completes in a
   metadata-only write that moves the cursors to its fence.
+- **A view on a replaced block.** The views hold A, the chain replaced it
+  with B at the same height or with a longer branch, and no marker is
+  present, as when the marker's write failed. Every admitted method, such as
+  `RecentTransactions`, `OverviewSnapshot`, `FeeSummary`, and
+  `TransparentAddressDeltas`, refuses with `UNAVAILABLE` instead of serving
+  A's rows beside B, whether the Explorer's canonical secondary is absent or
+  still sees A, and `ServerInfo` neither advertises the views nor reports
+  them live.
+- **Views ahead of the reported tip.** WalletQuery holds its prior tip P
+  while the views move to a block A above it. Methods that read through a
+  height serve the rows at or below P and report P's epoch, and aggregates
+  refuse with `UNAVAILABLE` until WalletQuery publishes A or the views
+  replay its replacement.
+- **A view write during a canonical method.** A backfill page lands while
+  `MempoolSnapshot` walks `WalletQuery`; the response returns that walk's
+  page without its view-derived parts, and the walk is not repeated.
+- **A replay write during a wallet call.** A view catch-up lands while a
+  method awaits `WalletQuery` between its view reads; the response is
+  refused instead of pairing one view state's rows with another's freshness.
+- **A revert whose undo entry is missing.** The write fails without moving
+  any view's rows, state, or cursor, replay stops with `ViewWriteRefused`,
+  and the Explorer withdraws the views.
+- **A view fault in a running Explorer.** The view store disappears or stops
+  validating. The Explorer withdraws the views, lists the view catch-up
+  under `degraded`, and stays ready on its canonical methods.
 - **A record that skips its successor.** A record whose next height is not
   one above its surviving tip does not decode; replay stops and writes no
   rows.
@@ -471,6 +539,8 @@ observes in this layer.
   saturate the volume that ingest and wallet serving share.
 
 ## Revision history
+
+- 2026-11-29. Decision 1 drops the Explorer's wait for the view store: the Explorer attaches it once it is admissible, keeps view work off its listener startup and canonical refresh, and view faults never make it unready. Decision 8 stops replay with `ViewWriteRefused` on a write a view refuses deterministically. Decision 11 withdraws the views while a secondary catch-up fails or stalls, admits view rows within one view-data revision and only on the reported chain, through a fence height where the method has one, keeps the view store from refusing canonical methods, and limits `ServerInfo` capabilities and health to what the handlers' admissions allow.
 
 - 2026-11-29. Decision 1 starts the Explorer once the view store's manifest is recorded. Decision 6 validates the record's height invariants and continues a recovery over a displaced retained event. Decision 8 makes the replay-stop marker terminal, fails the whole write on a missing undo entry, and completes every recovery at its fence. Decision 10 rechecks the gates after a batch's reads and under the write lock, gates the backfills on the views' tip identity, and runs the ranking build beside replay. Decision 11 refuses a multi-view response that spans a catch-up.
 - 2026-11-29. Decision 1 states that a separate service gives the materializer its own cgroup but not a memory limit, which the operator sets, and that every layout bounds the Explorer's wait for the view store.
