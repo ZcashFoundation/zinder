@@ -1639,6 +1639,54 @@ fn a_handoff_against_a_writer_that_settles_elsewhere_is_refused() -> TestResult 
     Ok(())
 }
 
+#[test]
+fn a_handoff_against_a_writer_with_other_facts_at_the_same_position_is_refused() -> TestResult {
+    let temporary = TempDir::new()?;
+    // Both stores record the same epochs, events, and visible and settled
+    // tips, but block 8 pays a different value on the writer, so the two
+    // histories differ only in their sequence digest.
+    let view = followed_canonical(&temporary, "canonical", 0, u32::MAX)?;
+    let mut blocks = chain(10, 0, u32::MAX);
+    blocks[7].transactions[0]
+        .transparent_outputs
+        .get_mut(1)
+        .ok_or("block 8 pays two outputs")?
+        .value_zat += 1_000;
+    let writer = construct_canonical(
+        &temporary.path().join("canonical-other-facts"),
+        &blocks[..6],
+    )?;
+    let writer = append_blocks(writer, &blocks[6..])?;
+    let (view_fence, writer_fence) = (view.event_fence(), writer.event_fence());
+    assert_eq!(view_fence.chain_epoch_id(), writer_fence.chain_epoch_id());
+    assert_eq!(
+        view_fence.chain_event_sequence(),
+        writer_fence.chain_event_sequence()
+    );
+    assert_eq!(view_fence.visible_tip(), writer_fence.visible_tip());
+    assert_eq!(
+        view.sequence_checkpoint().through(),
+        writer.sequence_checkpoint().through()
+    );
+    assert_ne!(view_fence.sequence_digest(), writer_fence.sequence_digest());
+    let wallet_path = temporary.path().join("wallet");
+    let fenced =
+        build_wallet_at_settled_fence(&view, &wallet_path, options(), BlockHeight::new(3))?.store;
+    assert!(matches!(
+        fenced.advance_to_ready(&view, advance_options(2)?, &mut writer_authority(&writer)),
+        Err(RocksDbWalletError::ReadyHandoffNotAdmitted { .. })
+    ));
+    assert_eq!(
+        open_fenced(&wallet_path, &view)?
+            .fence()
+            .through()
+            .height
+            .value(),
+        3
+    );
+    Ok(())
+}
+
 /// Reports a writer window other than the store's own, delegating the rest.
 struct ShallowWindow<'writer>(RocksDbCanonicalHandoffAuthority<'writer>, u32);
 

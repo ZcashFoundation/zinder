@@ -1,11 +1,11 @@
 //! Live canonical-writer authority over a FENCED wallet's READY handoff.
 
-use std::time::Duration;
+use std::{num::NonZeroU32, time::Duration};
 
 use zinder_core::{Network, UnixTimestampMillis};
 use zinder_store::{
-    CanonicalEventCursor, ProjectionBuildAnchor, ProjectionBuildLease, ProjectionBuildLeaseId,
-    RocksDbCanonicalStore,
+    CanonicalEventCursor, CanonicalEventHistoryRequest, ProjectionBuildAnchor,
+    ProjectionBuildLease, ProjectionBuildLeaseId, RocksDbCanonicalStore,
 };
 use zinder_wallet_projection::WalletCanonicalSourceIdentity;
 
@@ -51,9 +51,10 @@ pub trait WalletReadyHandoffAuthority {
 
     /// Proves that the current writer still admits `source`'s event.
     ///
-    /// The writer must be on `network`, still retain the event, and record
-    /// the same visible and settled tips for its epoch, so following can
-    /// resume from that event with the undo rows the wallet holds.
+    /// The writer must be on `network`, still retain the event, report the
+    /// reorg window the wallet adopted, and record the same epoch, visible
+    /// tip, settled tip, and sequence digest at that event, so following can
+    /// resume from it with the undo rows the wallet holds.
     fn admit_ready(
         &mut self,
         network: Network,
@@ -64,7 +65,7 @@ pub trait WalletReadyHandoffAuthority {
 /// Handoff authority backed by the in-process canonical primary.
 ///
 /// It retains the handoff's event with a projection retention lease on the
-/// primary and checks the primary's own epoch record before READY.
+/// primary and checks the primary's own epoch and event records before READY.
 pub struct RocksDbCanonicalHandoffAuthority<'writer> {
     writer: &'writer RocksDbCanonicalStore,
     lease_id: ProjectionBuildLeaseId,
@@ -114,13 +115,16 @@ impl<'writer> RocksDbCanonicalHandoffAuthority<'writer> {
         Ok(())
     }
 
-    /// Requires the writer's record of `source`'s epoch to name the same
-    /// visible and settled tips.
+    /// Requires the writer to record `source`'s position exactly.
     ///
-    /// The settled tip decides which blocks the wallet keeps undo for, so a
-    /// writer that settles the epoch elsewhere, for example under a different
-    /// reorg window, could later replace a block the wallet holds no undo for.
-    fn require_epoch(
+    /// Following resumes after the handoff's event and chains every later
+    /// event from the handoff's tip and sequence digest, and the settled tip
+    /// decides which blocks the wallet keeps undo for. A writer that settles
+    /// the epoch elsewhere, for example under a different reorg window, could
+    /// later replace a block the wallet holds no undo for, and replacement
+    /// history at the same position would publish a READY wallet that its
+    /// first reconciliation rejects.
+    fn require_position(
         &self,
         source: WalletCanonicalSourceIdentity,
     ) -> Result<(), RocksDbWalletError> {
@@ -145,6 +149,53 @@ impl<'writer> RocksDbCanonicalHandoffAuthority<'writer> {
         if self.writer.ready_evidence().visible_event_sequence < position.event_sequence {
             return Err(RocksDbWalletError::ReadyHandoffNotAdmitted {
                 reason: "the current writer has not reached the handoff's event",
+            });
+        }
+        self.require_event(source)
+    }
+
+    /// Requires the writer's retained event at `source`'s sequence to produce
+    /// `source`'s epoch, visible tip, and sequence digest.
+    fn require_event(
+        &self,
+        source: WalletCanonicalSourceIdentity,
+    ) -> Result<(), RocksDbWalletError> {
+        let position = source.source_position();
+        // History resumes strictly after a cursor, so the read starts from
+        // the preceding event. The first event has none.
+        let preceding = position
+            .event_sequence
+            .checked_sub(1)
+            .filter(|sequence| *sequence > 0)
+            .map(CanonicalEventCursor::at)
+            .transpose()
+            .map_err(|error| RocksDbWalletError::ReadyHandoffRetention { source: error })?
+            .map(CanonicalEventCursor::as_bytes);
+        let events = self
+            .writer
+            .canonical_event_history(CanonicalEventHistoryRequest::new(
+                preceding.as_ref().map(AsRef::<[u8]>::as_ref),
+                NonZeroU32::MIN,
+            ))
+            .map_err(|error| RocksDbWalletError::ReadyHandoffRetention { source: error })?;
+        let Some(event) = events.first() else {
+            return Err(RocksDbWalletError::ReadyHandoffNotAdmitted {
+                reason: "the current writer has not reached the handoff's event",
+            });
+        };
+        let fence = event.resulting_fence();
+        if event.cursor().event_sequence() != position.event_sequence
+            || fence.chain_event_sequence() != position.event_sequence
+            || fence.chain_epoch_id() != position.chain_epoch_id
+            || fence.visible_tip() != position.tip
+        {
+            return Err(RocksDbWalletError::ReadyHandoffNotAdmitted {
+                reason: "the current writer's event at the handoff position produces a different epoch or tip",
+            });
+        }
+        if fence.sequence_digest() != source.source_sequence_digest() {
+            return Err(RocksDbWalletError::ReadyHandoffNotAdmitted {
+                reason: "the current writer's chain at the handoff position has a different sequence digest",
             });
         }
         Ok(())
@@ -178,7 +229,7 @@ impl WalletReadyHandoffAuthority for RocksDbCanonicalHandoffAuthority<'_> {
                 now,
             )
             .map_err(|source| RocksDbWalletError::ReadyHandoffRetention { source })?;
-        if let Err(error) = self.require_epoch(source) {
+        if let Err(error) = self.require_position(source) {
             // Leave no retention behind for an event the handoff cannot use.
             self.writer
                 .release_projection_build_lease(lease)
@@ -231,6 +282,6 @@ impl WalletReadyHandoffAuthority for RocksDbCanonicalHandoffAuthority<'_> {
         // Renewal re-validates on the live writer that the anchored event is
         // still retained and still produces the anchored epoch.
         self.renew_retention()?;
-        self.require_epoch(source)
+        self.require_position(source)
     }
 }

@@ -327,17 +327,20 @@ fits the undo rows, and the writer retains the view's chain event. The store
 then advances to the view's settled tip, renewing that retention after each
 step. One more transition applies the unsettled blocks through the view's
 visible tip with their undo rows and records the view's epoch, tip, and chain
-event. Immediately before that write, the writer must still retain the event,
-record the same visible and settled tips for its epoch, and report the reorg
-window the store adopted, so following can resume from it with the undo rows
-the store holds. After
-the write, the retention is renewed once more; an expired or reclaimed lease
-cannot be renewed, so success proves the writer kept the event across the
-write, and a failure is reported as `ReadyHandoffRetentionLapsed` on a store
-that is already READY. The READY store then follows canonical events, and its evidence (projection
-digest and accumulator, row counts, UTXO summary, undo rows, and source
-position) equals a READY build at the same canonical fence. The RocksDB files
-themselves can differ.
+event. When it retains the event, and again immediately before that write,
+the writer must record the same epoch, visible tip, settled tip, and sequence
+digest at that event. Following chains every later event from that tip and
+digest, so replacement history at the same position is refused while the store
+is still FENCED. Before the write the writer must also still retain the event
+and report the reorg window the store adopted, so following can resume with the
+undo rows the store holds. After the write, the retention is renewed once more;
+an expired or reclaimed lease cannot be renewed, so success proves the writer
+kept the event across the write, and a failure is reported as
+`ReadyHandoffRetentionLapsed` on a store that is already READY. The READY store
+then follows canonical events, and its evidence (projection digest and
+accumulator, row counts, UTXO summary, undo rows, and source position) equals a
+READY build at the same canonical fence. The RocksDB files themselves can
+differ.
 
 The caller's block and logical-byte limits bind that last transition and the
 undo-depth change too, including when either writes only the control record,
