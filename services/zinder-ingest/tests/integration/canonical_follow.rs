@@ -2999,8 +2999,8 @@ async fn construction_refuses_subtree_roots_read_from_a_sibling_chain()
 /// The node switches to a sibling chain before construction reads the loaded
 /// blocks' subtree roots, and back before it reads the fixed tip by hash.
 ///
-/// The node holds the fixed tip at that read, so construction reads the roots
-/// once more and stores the roots derived from the loaded blocks.
+/// Construction repeats the root reads and authenticates them against the
+/// fixed tip again before storing the roots derived from the loaded blocks.
 #[tokio::test]
 async fn construction_reads_subtree_roots_again_after_a_switch_away_and_back()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -3043,9 +3043,7 @@ fn subtree_and_checkpoint_calls(source: &RecordingParseableSource) -> Vec<Source
         .collect()
 }
 
-/// Returns the reads of a construction whose first subtree-root reads differ
-/// from the derived roots: both ranges, the fixed tip by hash, and both
-/// ranges again.
+/// Returns both authenticated root observations after an initial mismatch.
 fn construction_reread_calls() -> Vec<SourceCall> {
     let ranges = [
         SourceCall::Subtree(subtree_zero(ShieldedProtocol::Sapling)),
@@ -3055,6 +3053,7 @@ fn construction_reread_calls() -> Vec<SourceCall> {
         ranges.as_slice(),
         &[SourceCall::Checkpoint(BlockHeight::new(4))],
         ranges.as_slice(),
+        &[SourceCall::Checkpoint(BlockHeight::new(4))],
     ]
     .concat()
 }
