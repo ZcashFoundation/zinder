@@ -4450,13 +4450,19 @@ mod tests {
     }
 
     fn test_lease_request() -> WalletProjectionBuildLeaseRequest {
+        test_lease_request_until(UnixTimestampMillis::new(u64::MAX))
+    }
+
+    fn test_lease_request_until(
+        expires_at: UnixTimestampMillis,
+    ) -> WalletProjectionBuildLeaseRequest {
         WalletProjectionBuildLeaseRequest::new(
             WalletProjectionBuildOwner::from_bytes([0x55; 16]),
             source_identity(),
             WalletProjectionRetainedEventAnchor::new(
                 source_identity().source_position().event_sequence,
             ),
-            UnixTimestampMillis::new(u64::MAX),
+            expires_at,
         )
     }
 
@@ -5160,10 +5166,10 @@ mod tests {
         let mut commitment = TransparentUtxoSetCommitment::empty();
         let mut total_value_zat = 0u64;
         for (index, transaction_id) in transaction_ids.iter().copied().enumerate() {
-            let index = u8::try_from(index)?;
-            let address_byte = index % 5 + 1;
+            let index = u32::try_from(index)?;
+            let address_byte = u8::try_from(index % 5 + 1)?;
             let address = TransparentAddressScriptHash::from_bytes([address_byte; 32]);
-            let created_at = WalletTransactionPosition::new(transaction_id, u32::from(index), tip);
+            let created_at = WalletTransactionPosition::new(transaction_id, index, tip);
             let output_count = if index % 4 == 0 { 2 } else { 1 };
             for output_index in 0..output_count {
                 let output = WalletUnspentOutput::new(
@@ -5178,8 +5184,8 @@ mod tests {
                     let spent = WalletSpentOutput::new(
                         output.clone(),
                         WalletTransactionPosition::new(
-                            TransactionId::from_bytes([index + 100; 32]),
-                            u32::from(index) + 100,
+                            TransactionId::from_bytes(spending_transaction_bytes(index)),
+                            index + 100,
                             tip,
                         ),
                         0,
@@ -5261,6 +5267,20 @@ mod tests {
         };
         refresh_prepared_evidence(&mut fixture, &mut evidence)?;
         Ok((fixture, evidence))
+    }
+
+    /// Spending transaction of the fixture output at `index`. Indexes that fit
+    /// a byte keep the `[byte; 32]` ids the small fixtures were written with.
+    fn spending_transaction_bytes(index: u32) -> [u8; 32] {
+        let spending_index = index + 100;
+        u8::try_from(spending_index).map_or_else(
+            |_| {
+                let mut bytes = [0xee; 32];
+                bytes[..4].copy_from_slice(&spending_index.to_be_bytes());
+                bytes
+            },
+            |byte| [byte; 32],
+        )
     }
 
     fn cold_store_for(
@@ -5393,6 +5413,168 @@ mod tests {
 
         let published = validated.publish_ready_at(UnixTimestampMillis::new(1))?;
         assert_eq!(published.ready_evidence(), &evidence);
+        Ok(())
+    }
+
+    const COLD_VALIDATION_LEASE: Duration = Duration::from_millis(600);
+
+    /// A valid cold store with enough rows for its readback to record progress
+    /// several times, held under a [`COLD_VALIDATION_LEASE`] from the current clock.
+    struct LeasedColdStore {
+        _directory: TempDir,
+        cold: ColdRocksDbWalletBuild,
+        evidence: WalletProjectionReadyEvidence,
+        cleanup: FailedWalletBuildLeaseCleanup,
+        initial_expiry: UnixTimestampMillis,
+    }
+
+    impl LeasedColdStore {
+        fn create() -> Result<Self, Box<dyn Error>> {
+            let transaction_ids = (0_u32..4_096)
+                .map(|index| {
+                    let mut bytes = [0x0c; 32];
+                    bytes[..4].copy_from_slice(&index.to_be_bytes());
+                    TransactionId::from_bytes(bytes)
+                })
+                .collect::<Vec<_>>();
+            let (fixture, evidence) = fixture_for_transactions(false, &transaction_ids)?;
+            let directory = TempDir::new()?;
+            let wallet_path = directory.path().join("wallet");
+            let now = UnixTimestampMillis::now();
+            let initial_expiry = lease_until(now, COLD_VALIDATION_LEASE);
+            let build_store = RocksDbWalletBuildStore::create_fresh(
+                &wallet_path,
+                Network::ZcashRegtest,
+                source_identity(),
+                fixture.supported_reorg_depth,
+                RocksDbResourceBudget::for_local_tests(),
+            )?;
+            let builder = RocksDbWalletBuilder::create_fresh(
+                build_store,
+                test_lease_request_until(initial_expiry),
+                now,
+            )?;
+            load_semantic_validation_fixture(&builder, &fixture)?;
+            let (cold, _) = builder.reopen_for_validation()?;
+            let cleanup = FailedWalletBuildLeaseCleanup::new(
+                &wallet_path,
+                Network::ZcashRegtest,
+                RocksDbResourceBudget::for_local_tests(),
+                now,
+            );
+            Ok(Self {
+                _directory: directory,
+                cold,
+                evidence,
+                cleanup,
+                initial_expiry,
+            })
+        }
+    }
+
+    fn lease_until(now: UnixTimestampMillis, duration: Duration) -> UnixTimestampMillis {
+        UnixTimestampMillis::new(
+            now.value()
+                .saturating_add(u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)),
+        )
+    }
+
+    #[test]
+    fn cold_validation_longer_than_the_lease_renews_it_and_publishes_ready()
+    -> Result<(), Box<dyn Error>> {
+        let LeasedColdStore {
+            _directory,
+            cold,
+            evidence,
+            mut cleanup,
+            initial_expiry,
+        } = LeasedColdStore::create()?;
+        let progress = BuildProgress::with_record_delay(Duration::from_millis(200), u64::MAX);
+        let mut renewed_phases = Vec::new();
+        let mut heartbeat = |phase, lease: WalletProjectionBuildLease| {
+            renewed_phases.push(phase);
+            let now = UnixTimestampMillis::now();
+            let renew_until = lease_until(now, COLD_VALIDATION_LEASE);
+            Ok(if renew_until > lease.expires_at() {
+                WalletBuildLeaseHeartbeat::renew(now, renew_until)
+            } else {
+                WalletBuildLeaseHeartbeat::at(now)
+            })
+        };
+
+        let validated = cold.validate_rows_renewing_lease(
+            evidence.clone(),
+            WalletColdValidationConfig {
+                progress: Some(&progress),
+                family_scan_ranges: NonZeroU32::MIN,
+                ..validation_config()
+            },
+            LeaseRenewal::new(
+                &progress,
+                COLD_VALIDATION_LEASE,
+                WalletBuildLeasePhase::ColdValidationInProgress,
+                &mut heartbeat,
+                &mut cleanup,
+            ),
+        )?;
+
+        let promotion_now = UnixTimestampMillis::now();
+        assert!(
+            promotion_now > initial_expiry,
+            "cold validation must outlast the lease it started with"
+        );
+        assert!(
+            renewed_phases.len() >= 2,
+            "renewals during cold validation: {renewed_phases:?}"
+        );
+        assert!(
+            renewed_phases
+                .iter()
+                .all(|phase| *phase == WalletBuildLeasePhase::ColdValidationInProgress)
+        );
+        assert!(validated.lease().expires_at() > promotion_now);
+        let published = validated.publish_ready_at(promotion_now)?;
+        assert_eq!(published.ready_evidence(), &evidence);
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_cold_validation_renewal_leaves_nothing_to_publish() -> Result<(), Box<dyn Error>> {
+        let LeasedColdStore {
+            _directory,
+            cold,
+            evidence,
+            mut cleanup,
+            ..
+        } = LeasedColdStore::create()?;
+        let progress = BuildProgress::with_record_delay(Duration::from_millis(200), u64::MAX);
+        let mut renewals = 0_u32;
+        let mut heartbeat = |_, _| {
+            renewals += 1;
+            Err(RocksDbWalletError::ProjectionBuildCancelled)
+        };
+
+        let validated = cold.validate_rows_renewing_lease(
+            evidence,
+            WalletColdValidationConfig {
+                progress: Some(&progress),
+                family_scan_ranges: NonZeroU32::MIN,
+                ..validation_config()
+            },
+            LeaseRenewal::new(
+                &progress,
+                COLD_VALIDATION_LEASE,
+                WalletBuildLeasePhase::ColdValidationInProgress,
+                &mut heartbeat,
+                &mut cleanup,
+            ),
+        );
+
+        assert!(matches!(
+            validated,
+            Err(RocksDbWalletError::ProjectionBuildCancelled)
+        ));
+        assert_eq!(renewals, 1);
         Ok(())
     }
 
