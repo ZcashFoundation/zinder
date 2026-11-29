@@ -79,6 +79,29 @@ struct SourceBlockStreamState<'a, Source> {
 }
 
 impl<Source: Sync> SourceBlockStreamState<'_, Source> {
+    fn validate_completed_segment(
+        &self,
+        prefetched: &PrefetchedSourceSegment,
+    ) -> Result<(), IngestError> {
+        prefetched.reject_reversions()?;
+        // Only the head has a known predecessor in the emitted chain.
+        if Some(prefetched.start_height) == self.next_emit_height
+            && let Some(first_block) =
+                prefetched
+                    .segment
+                    .updates()
+                    .iter()
+                    .find_map(|update| match update {
+                        SourceChainUpdate::ConnectedBlock { block, .. } => Some(block),
+                        SourceChainUpdate::RevertedBlock { .. }
+                        | SourceChainUpdate::SettledTip { .. } => None,
+                    })
+        {
+            validate_prefetched_block_link(self.last_connected_block_id, first_block)?;
+        }
+        Ok(())
+    }
+
     async fn drain_after_failure(
         &mut self,
         failure: SourceRetryFailure,
@@ -108,7 +131,7 @@ impl<Source: Sync> SourceBlockStreamState<'_, Source> {
                         reason: join_error.to_string(),
                     });
                 }
-                Ok(Ok(prefetched)) => prefetched.reject_reversions()?,
+                Ok(Ok(prefetched)) => self.validate_completed_segment(&prefetched)?,
                 Ok(Err(_)) | Err(_) => {}
             }
         }
@@ -423,11 +446,11 @@ fn pop_next_completed_source_segment<Source>(
     Some(prefetched_segment)
 }
 
-fn insert_completed_source_segment<Source>(
+fn insert_completed_source_segment<Source: Sync>(
     state: &mut SourceBlockStreamState<'_, Source>,
     prefetched_segment: PrefetchedSourceSegment,
 ) -> Result<(), IngestError> {
-    prefetched_segment.reject_reversions()?;
+    state.validate_completed_segment(&prefetched_segment)?;
     if prefetched_segment.start_height < state.from_height
         || prefetched_segment.start_height > state.to_height
     {
@@ -1110,9 +1133,9 @@ mod tests {
     use futures_util::{future, stream::FuturesUnordered};
     use parking_lot::Mutex;
     use tokio_util::task::AbortOnDropHandle;
-    use zinder_core::{BlockHeight, BlockId, Network, NetworkUpgradeActivations};
+    use zinder_core::{BlockHash, BlockHeight, BlockId, Network, NetworkUpgradeActivations};
     use zinder_source::{
-        SourceChainSegment, SourceChainSegmentStats, SourceChainUpdate, SourceError,
+        SourceBlock, SourceChainSegment, SourceChainSegmentStats, SourceChainUpdate, SourceError,
         SourceFailureClass,
     };
 
@@ -1150,21 +1173,59 @@ mod tests {
     async fn completed_reversion_wins_over_transport_failure_in_either_order()
     -> Result<(), Box<dyn std::error::Error>> {
         let reverted = BlockId::new(BlockHeight::new(4), Network::ZcashRegtest.genesis_hash());
-        for reversion_first in [true, false] {
+        assert_chain_mismatch_wins_over_transport(
+            reverted,
+            SourceChainSegment::new([SourceChainUpdate::reverted_block(reverted)]),
+            reverted.height,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn completed_head_with_wrong_parent_wins_over_transport_failure_in_either_order()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let predecessor = BlockId::new(BlockHeight::new(4), Network::ZcashRegtest.genesis_hash());
+        let head = SourceBlock {
+            network: Network::ZcashRegtest,
+            height: BlockHeight::new(5),
+            hash: BlockHash::from_bytes([5; 32]),
+            parent_hash: BlockHash::from_bytes([9; 32]),
+            block_time_seconds: 0,
+            raw_block_bytes: Vec::new(),
+        };
+        let height = head.height;
+        assert_chain_mismatch_wins_over_transport(
+            predecessor,
+            SourceChainSegment::connected_blocks([head]),
+            height,
+        )
+        .await
+    }
+
+    async fn assert_chain_mismatch_wins_over_transport(
+        predecessor: BlockId,
+        segment: SourceChainSegment,
+        mismatch_height: BlockHeight,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for mismatch_first in [true, false] {
             let mut state = test_source_prefetch_state()?;
+            state.last_connected_block_id = Some(predecessor);
+            state.next_emit_height = predecessor.height.next();
             let prefetched = PrefetchedSourceSegment {
-                start_height: BlockHeight::new(5),
+                start_height: state
+                    .next_emit_height
+                    .ok_or("test segment must have a height")?,
                 max_connected_blocks: NonZeroU32::MIN,
-                segment: SourceChainSegment::new([SourceChainUpdate::reverted_block(reverted)]),
+                segment: segment.clone(),
                 queued_response_bytes: 1,
                 feedback_action: None,
                 reservation: state
                     .source_fetch_watermark
                     .try_reserve(1)
-                    .ok_or("reversion should fit")?,
+                    .ok_or("mismatched segment should fit")?,
             };
             let transport = exhausted_prefetch(SourceFailureClass::NodeUnreachable);
-            let stopped = if reversion_first {
+            let stopped = if mismatch_first {
                 queue_completed_prefetch(&state, Err(transport)).await;
                 insert_completed_source_segment(&mut state, prefetched)
             } else {
@@ -1174,7 +1235,7 @@ mod tests {
             assert!(matches!(
                 stopped,
                 Err(IngestError::Source(SourceError::BlockReorgDuringFetch { height, .. }))
-                    if height == reverted.height
+                    if height == mismatch_height
             ));
         }
         Ok(())

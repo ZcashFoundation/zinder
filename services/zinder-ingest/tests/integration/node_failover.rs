@@ -291,6 +291,14 @@ impl NodeSource for FailoverEndpoint {
     }
 
     async fn probe_capabilities(&self) -> Result<NodeCapabilities, SourceError> {
+        if let Some(fault) = &self.require_cancelled_prefetch
+            && fault.failure_started.load(Ordering::SeqCst)
+            && !fault.head_cancelled.load(Ordering::SeqCst)
+        {
+            return Err(SourceError::SourceProtocolMismatch {
+                reason: "standby admission began before the stalled primary fetch finished",
+            });
+        }
         let probe_delay = *self.probe_delay.lock();
         tokio::time::sleep(probe_delay).await;
         if let Some(gate) = &self.probe_gate {
@@ -392,13 +400,6 @@ impl NodeSource for FailoverEndpoint {
 
     async fn tip_id(&self) -> Result<BlockId, SourceError> {
         self.answer().await?;
-        if let Some(fault) = &self.require_cancelled_prefetch
-            && !fault.head_cancelled.load(Ordering::SeqCst)
-        {
-            return Err(SourceError::SourceProtocolMismatch {
-                reason: "standby checked its tip before the stalled primary fetch was cancelled",
-            });
-        }
         if let Some(source) = &self.tip_source {
             return source.tip_id().await;
         }
@@ -1036,10 +1037,12 @@ async fn follower_switches_when_the_node_reports_no_blocks_in_state() -> TestRes
         store,
         _directory,
     } = published_store().await?;
-    let server = JsonRpcTestServer::start((0..3).map(|_| {
-        method("getbestblockheightandhash")
-            .reply(RpcReply::error_with_code(-1, "No blocks in state"))
-    }))?;
+    let run = FailoverRun::to_height(4);
+    let threshold = run.policy.transport_failures_before_switch.get();
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let _local_recorder = metrics::set_default_local_recorder(&recorder);
+    let server = JsonRpcTestServer::start([method("getbestblockheightandhash")
+        .reply_with(|_| RpcReply::error_with_code(-1, "No blocks in state"))])?;
     let mut primary = FailoverEndpoint::serving(&blocks, 2)?;
     primary.tip_source = Some(ZebraJsonRpcSource::new(
         Network::ZcashRegtest,
@@ -1048,25 +1051,19 @@ async fn follower_switches_when_the_node_reports_no_blocks_in_state() -> TestRes
         Duration::from_secs(5),
     )?);
     let standby = FailoverEndpoint::serving(&blocks, 4)?;
-    let followed = follow_with_failover(
-        store,
-        vec![primary, standby],
-        FailoverRun::to_height(4),
-        || {},
-    )
-    .await?;
+    let followed = follow_with_failover(store, vec![primary, standby], run, || {}).await?;
     assert_eq!(followed.failover.active_position(), 1);
     assert_eq!(
         followed.store.event_fence().visible_tip(),
         block_id(&blocks, 4)?
     );
-    let requests = server.requests()?;
-    assert!(requests.len() >= 3);
+    let metrics = recorder.handle().render();
     assert!(
-        requests
-            .iter()
-            .take(3)
-            .all(|request| request.method == "getbestblockheightandhash")
+        metrics.lines().any(|line| line
+            == format!(
+                "zinder_ingest_canonical_source_recoveries_total{{failure_class=\"node_unreachable\"}} {threshold}"
+            )),
+        "{metrics}"
     );
     Ok(())
 }
