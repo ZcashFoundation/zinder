@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::future::Future;
 use std::num::NonZeroU32;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -43,7 +44,7 @@ use zinder_proto::wire::{
 
 use crate::error::ZINDER_ERROR_DOMAIN;
 use crate::proxy::Socks5Proxy;
-use crate::retry::{MAX_READ_ATTEMPTS, ReadBackoff};
+use crate::retry::{MAX_READ_ATTEMPTS, ReadBackoff, ReadRetry};
 use crate::tls::{self, TlsRoots};
 use crate::{
     BlockId, Capability, CapabilityDescriptor, ChainEpochCommitted, ChainEvent, ChainEventCursor,
@@ -295,8 +296,8 @@ impl RemoteChainIndex {
                         if retry_policy(&status) != Some(RetryPolicy::RetryWithBackoff) {
                             return Err(status);
                         }
-                        let Some(delay) = backoff.delay(&status, has_zinder_error_info(&status))
-                        else {
+                        let retry = ReadRetry::from_status(&status, has_zinder_error_info(&status));
+                        let Some(delay) = backoff.delay(retry, true) else {
                             return Err(status);
                         };
                         self.recover_channel(&status);
@@ -321,7 +322,7 @@ impl RemoteChainIndex {
     }
 
     /// Reads the endpoint's descriptor for a capability check.
-    async fn capability_descriptor(&self) -> Result<ServerInfo, IndexerError> {
+    pub(super) async fn capability_descriptor(&self) -> Result<ServerInfo, IndexerError> {
         tokio::time::timeout(CONNECT_TIMEOUT, self.server_info())
             .await
             .map_err(|_| IndexerError::ServiceUnavailable {
@@ -334,16 +335,34 @@ impl RemoteChainIndex {
         &self,
         query: CompactRangeQuery,
     ) -> Result<IndexStream<CompactBlockArtifact>, IndexerError> {
-        self.compact_block_range_call(query, None).await
+        self.compact_block_range_call(query, None, false).await
     }
 
-    /// Opens one `CompactBlocksInRange` call for `query` whose header must
-    /// report `settled_tip`, when given.
     async fn compact_block_range_call(
         &self,
         query: CompactRangeQuery,
         settled_tip: Option<BlockId>,
+        bounded: bool,
     ) -> Result<IndexStream<CompactBlockArtifact>, IndexerError> {
+        let blocks = self
+            .compact_block_range_call_with_retry_hint(query, settled_tip, bounded)
+            .await
+            .map_err(|failure| failure.error)?;
+        Ok(Box::pin(
+            blocks.map(|block| block.map_err(|failure| failure.error)),
+        ))
+    }
+
+    /// Opens one `CompactBlocksInRange` call for `query` whose header must
+    /// report `settled_tip`, when given. Bounded range calls also check a
+    /// cutoff reported before the header against the known settled tip.
+    pub(super) async fn compact_block_range_call_with_retry_hint(
+        &self,
+        query: CompactRangeQuery,
+        settled_tip: Option<BlockId>,
+        bounded: bool,
+    ) -> Result<CompactRangeStream<CompactBlockArtifact>, CompactRangeFailure> {
+        let pre_header_cutoff = settled_tip.filter(|_| bounded);
         let response = self
             .read_rpc(
                 wallet::CompactBlocksInRangeRequest {
@@ -355,21 +374,33 @@ impl RemoteChainIndex {
                 async |mut client, request| client.compact_blocks_in_range(request).await,
             )
             .await
-            .map_err(|status| pre_header_error(self.map_status(status), settled_tip))?;
+            .map_err(|status| {
+                self.compact_range_failure(status)
+                    .map_error(|error| pre_header_error(error, pre_header_cutoff))
+            })?;
         let recovery = self.clone();
         let wire_stream =
             tokio_stream::StreamExt::map(response.into_inner(), move |chunk_result| {
-                chunk_result.map_err(|status| recovery.map_status(status))
+                chunk_result.map_err(|status| recovery.compact_range_failure(status))
             });
-        Ok(compact_block_range_stream(
+        Ok(compact_range_stream(
             Box::pin(wire_stream),
             CompactBlockRangeStreamState::new(
                 self.network,
                 query.at_epoch_id,
                 BlockHeightRange::inclusive(query.start_height, query.end_height),
             )
-            .with_settled_tip(settled_tip),
+            .with_settled_tip(settled_tip, pre_header_cutoff),
+            CompactBlockRangeStreamState::accept,
         ))
+    }
+
+    fn compact_range_failure(&self, status: tonic::Status) -> CompactRangeFailure {
+        let retry = ReadRetry::from_status(&status, has_zinder_error_info(&status));
+        CompactRangeFailure {
+            error: self.map_status(status),
+            retry,
+        }
     }
 
     /// Streams `query` as consecutive calls of at most
@@ -410,7 +441,7 @@ impl RemoteChainIndex {
             .map(&request)
             .ok_or_else(|| IndexerError::invalid_request("compact block range is empty"))?;
         let first = self
-            .compact_block_range_call(first, Some(settled_tip))
+            .compact_block_range_call(first, Some(settled_tip), true)
             .await?;
         let index = self.clone();
         let rest = futures_util::StreamExt::then(futures_util::stream::iter(bounds), move |next| {
@@ -418,7 +449,7 @@ impl RemoteChainIndex {
             let next = request(next);
             async move {
                 index
-                    .compact_block_range_call(next, Some(settled_tip))
+                    .compact_block_range_call(next, Some(settled_tip), true)
                     .await
             }
         });
@@ -854,17 +885,13 @@ impl ChainIndex for RemoteChainIndex {
         query: CompactRangeQuery,
     ) -> Result<IndexStream<CompactBlockArtifact>, IndexerError> {
         let scan = query.start_height > query.end_height || !query.pools.is_empty();
-        let wide = query
-            .start_height
-            .value()
-            .abs_diff(query.end_height.value())
-            >= zinder_proto::BOUNDED_RANGE_MAX_BLOCKS.get();
+        let wide = compact_range_needs_wide(query.start_height, query.end_height);
         if scan || wide {
             let descriptor = self.capability_descriptor().await?;
             if scan {
                 ensure_advertised_capability(&descriptor, Capability::CompactBlockScan)?;
             }
-            if wide && !descriptor.supports(Capability::WideCompactBlockRange) {
+            if wide && descriptor.compact_block_range_limit().is_some() {
                 return self.bounded_compact_block_requests(query).await;
             }
         }
@@ -896,9 +923,9 @@ impl ChainIndex for RemoteChainIndex {
             .map_err(|status| pre_header_error(self.map_status(status), None))?;
         let recovery = self.clone();
         let wire_stream = tokio_stream::StreamExt::map(response.into_inner(), move |chunk| {
-            chunk.map_err(|status| recovery.map_status(status))
+            chunk.map_err(|status| recovery.compact_range_failure(status))
         });
-        Ok(compact_range_stream(
+        let blocks = compact_range_stream(
             Box::pin(wire_stream),
             CompactBlockRangeStreamState::new(
                 self.network,
@@ -906,6 +933,9 @@ impl ChainIndex for RemoteChainIndex {
                 BlockHeightRange::inclusive(query.start_height, query.end_height),
             ),
             CompactBlockRangeStreamState::accept_nullifiers,
+        );
+        Ok(Box::pin(
+            blocks.map(|block| block.map_err(|failure| failure.error)),
         ))
     }
 
@@ -2302,18 +2332,22 @@ fn transparent_unspent_output_stream_item(
 /// Consecutive request bounds of at most
 /// [`zinder_proto::BOUNDED_RANGE_MAX_BLOCKS`] heights that cover an inclusive
 /// range in the order of its endpoints.
-struct BoundedRangeRequests {
+pub(super) struct BoundedRangeRequests {
     next_start: Option<BlockHeight>,
     end: BlockHeight,
 }
 
 impl BoundedRangeRequests {
-    const fn new(start: BlockHeight, end: BlockHeight) -> Self {
+    pub(super) const fn new(start: BlockHeight, end: BlockHeight) -> Self {
         Self {
             next_start: Some(start),
             end,
         }
     }
+}
+
+pub(super) fn compact_range_needs_wide(start: BlockHeight, end: BlockHeight) -> bool {
+    start.value().abs_diff(end.value()) >= zinder_proto::BOUNDED_RANGE_MAX_BLOCKS.get()
 }
 
 impl Iterator for BoundedRangeRequests {
@@ -2343,8 +2377,9 @@ impl Iterator for BoundedRangeRequests {
 struct CompactBlockRangeStreamState {
     expected_network: Network,
     expected_epoch_id: Option<ChainEpochId>,
-    /// Settled tip the header must report, for one call of a bounded range.
+    /// Settled tip a header must report when opening from a known pin.
     expected_settled_tip: Option<BlockId>,
+    pre_header_cutoff: Option<BlockId>,
     block_range: BlockHeightRange,
     chain_epoch: Option<ChainEpoch>,
     next_height: Option<BlockHeight>,
@@ -2360,6 +2395,7 @@ impl CompactBlockRangeStreamState {
             expected_network,
             expected_epoch_id,
             expected_settled_tip: None,
+            pre_header_cutoff: None,
             block_range,
             chain_epoch: None,
             next_height: Some(block_range.start),
@@ -2367,8 +2403,13 @@ impl CompactBlockRangeStreamState {
     }
 
     /// Requires the header to report `settled_tip`, when given.
-    const fn with_settled_tip(mut self, settled_tip: Option<BlockId>) -> Self {
+    const fn with_settled_tip(
+        mut self,
+        settled_tip: Option<BlockId>,
+        pre_header_cutoff: Option<BlockId>,
+    ) -> Self {
         self.expected_settled_tip = settled_tip;
+        self.pre_header_cutoff = pre_header_cutoff;
         self
     }
 
@@ -2434,7 +2475,7 @@ impl CompactBlockRangeStreamState {
         {
             return Err(IndexerError::malformed(
                 "chain_view.chain_epoch.settled_tip",
-                "a bounded range call reported a settled tip other than the range's",
+                "the call reported a settled tip other than the pinned range's",
             ));
         }
         self.chain_epoch = Some(chain_epoch);
@@ -2493,7 +2534,7 @@ impl CompactBlockRangeStreamState {
                 error,
                 BlockId::new(chain_epoch.settled_tip_height, chain_epoch.settled_tip_hash),
             ),
-            None => pre_header_error(error, self.expected_settled_tip),
+            None => pre_header_error(error, self.pre_header_cutoff),
         }
     }
 
@@ -2518,22 +2559,38 @@ impl CompactBlockRangeStreamState {
     }
 }
 
-/// Decodes a `CompactBlocksInRange` wire stream into compact blocks.
-///
-/// The stream ends after its first error, so a transport or protocol failure
-/// is reported once and never followed by a completeness error.
-fn compact_block_range_stream(
-    wire_stream: IndexStream<wallet::CompactBlocksInRangeChunk>,
-    state: CompactBlockRangeStreamState,
-) -> IndexStream<CompactBlockArtifact> {
-    compact_range_stream(wire_stream, state, CompactBlockRangeStreamState::accept)
+pub(super) struct CompactRangeFailure {
+    pub(super) error: IndexerError,
+    pub(super) retry: ReadRetry,
 }
 
+impl CompactRangeFailure {
+    pub(super) fn map_error(self, map: impl FnOnce(IndexerError) -> IndexerError) -> Self {
+        Self {
+            error: map(self.error),
+            retry: self.retry,
+        }
+    }
+}
+
+impl From<IndexerError> for CompactRangeFailure {
+    fn from(error: IndexerError) -> Self {
+        Self {
+            error,
+            retry: ReadRetry::Default,
+        }
+    }
+}
+
+pub(super) type CompactRangeStream<T> =
+    Pin<Box<dyn futures_core::Stream<Item = Result<T, CompactRangeFailure>> + Send + 'static>>;
+
+/// Decodes a compact range, ending after its first error.
 fn compact_range_stream<Chunk, Block>(
-    wire_stream: IndexStream<Chunk>,
+    wire_stream: CompactRangeStream<Chunk>,
     state: CompactBlockRangeStreamState,
     accept: fn(&mut CompactBlockRangeStreamState, Chunk) -> Result<Option<Block>, IndexerError>,
-) -> IndexStream<Block>
+) -> CompactRangeStream<Block>
 where
     Chunk: Send + 'static,
     Block: Send + 'static,
@@ -2545,16 +2602,23 @@ where
             loop {
                 let Some(chunk_result) = futures_util::StreamExt::next(&mut wire_stream).await
                 else {
-                    return state.end_of_stream_error().map(|error| (Err(error), None));
+                    return state
+                        .end_of_stream_error()
+                        .map(|error| (Err(error.into()), None));
                 };
                 let chunk = match chunk_result {
                     Ok(chunk) => chunk,
-                    Err(error) => return Some((Err(state.interrupted(error)), None)),
+                    Err(failure) => {
+                        return Some((
+                            Err(failure.map_error(|error| state.interrupted(error))),
+                            None,
+                        ));
+                    }
                 };
                 match accept(&mut state, chunk) {
                     Ok(None) => {}
                     Ok(Some(artifact)) => return Some((Ok(artifact), Some((wire_stream, state)))),
-                    Err(error) => return Some((Err(error), None)),
+                    Err(error) => return Some((Err(error.into()), None)),
                 }
             }
         },
@@ -2572,18 +2636,18 @@ where
 /// cutoff applies. Any other failure, such as a dropped connection, keeps
 /// its cause inside [`IndexerError::CompactRangeInterrupted`]. A contract
 /// violation is left as it is, because the stream it ended is not trusted.
-fn settled_tip_error(error: IndexerError, settled_tip: BlockId) -> IndexerError {
+pub(super) fn settled_tip_error(error: IndexerError, settled_tip: BlockId) -> IndexerError {
     if matches!(error, IndexerError::ChainEpochPinUnavailable) {
         return IndexerError::CompactRangeEpochUnavailable { settled_tip };
     }
-    if let IndexerError::CompactRangeEpochUnavailable { settled_tip: named } = &error
-        && *named != settled_tip
+    if let Some(reported) = error.compact_range_settled_tip()
+        && reported != settled_tip
     {
         return IndexerError::malformed(
             "error_info.metadata.settled_tip",
             format!(
                 "the reported settled tip at height {} is not the range's settled tip at height {}",
-                named.height.value(),
+                reported.height.value(),
                 settled_tip.height.value()
             ),
         );
@@ -2631,7 +2695,7 @@ fn pre_header_error(error: IndexerError, known: Option<BlockId>) -> IndexerError
 /// contract error travels as the cause; the later call's blocks are then
 /// not trusted, which [`IndexerError::compact_range_settled_tip`] reports
 /// by returning `None`.
-fn later_call_error(error: IndexerError, settled_tip: BlockId) -> IndexerError {
+pub(super) fn later_call_error(error: IndexerError, settled_tip: BlockId) -> IndexerError {
     let error = settled_tip_error(error, settled_tip);
     if error.reported_compact_range_settled_tip() == Some(settled_tip) {
         return error;
@@ -4786,14 +4850,21 @@ mod tests {
         chunks: Vec<Result<wallet::CompactBlocksInRangeChunk, IndexerError>>,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Vec<Result<BlockHeight, IndexerError>> {
-        let compact_blocks = compact_block_range_stream(
-            Box::pin(futures_util::stream::iter(chunks)),
+        let compact_blocks = compact_range_stream(
+            Box::pin(futures_util::stream::iter(
+                chunks.into_iter().map(|chunk| chunk.map_err(Into::into)),
+            )),
             CompactBlockRangeStreamState::new(EXPECTED_NETWORK, at_epoch_id, block_range),
+            CompactBlockRangeStreamState::accept,
         );
         futures_util::StreamExt::collect::<Vec<_>>(compact_blocks)
             .await
             .into_iter()
-            .map(|decoded| decoded.map(|artifact| artifact.height()))
+            .map(|decoded| {
+                decoded
+                    .map(|artifact| artifact.height())
+                    .map_err(|failure| failure.error)
+            })
             .collect()
     }
 
