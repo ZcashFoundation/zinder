@@ -362,6 +362,48 @@ impl OrchardCandidateScanRange {
     }
 }
 
+/// Reports whether the Explorer found no history row at a request's anchor.
+fn is_missing_history_anchor(status: &tonic::Status) -> bool {
+    status.code() == Code::FailedPrecondition
+        && status
+            .message()
+            .contains("transaction-history cursor or anchor is no longer canonical")
+}
+
+/// Chooses where a candidate scan opens.
+///
+/// A scan that starts above height 1 reads newer pages from the block before
+/// it and continues to the tip, so a range far below a tip with many Orchard
+/// transactions can use the whole page budget. The history view has no row at
+/// height 0, so a scan that starts at 0 or 1 reads older pages from the block
+/// after its end instead, which stays within the range and genesis.
+fn orchard_scan_opening(
+    range: OrchardCandidateScanRange,
+) -> (
+    TransactionHistoryDirection,
+    Option<transaction_history_request::Start>,
+) {
+    let anchor = |block_height| {
+        Some(transaction_history_request::Start::Anchor(
+            TransactionHistoryAnchor {
+                block_height,
+                transaction_index: 0,
+            },
+        ))
+    };
+    if range.start_height <= 1 {
+        (
+            TransactionHistoryDirection::Older,
+            anchor(range.end_height.saturating_add(1)),
+        )
+    } else {
+        (
+            TransactionHistoryDirection::Newer,
+            anchor(range.start_height - 1),
+        )
+    }
+}
+
 #[derive(Default)]
 struct OrchardCandidateScan {
     entries: Vec<explorer::TransactionHistoryEntry>,
@@ -1667,34 +1709,43 @@ impl CipherscanRestAdapter {
         };
         let mut scan = OrchardCandidateScan::default();
         let mut cursor = None;
-        let (direction, initial_start) = if range.start_height == 0 {
-            (TransactionHistoryDirection::Older, None)
-        } else {
-            (
-                TransactionHistoryDirection::Newer,
-                Some(transaction_history_request::Start::Anchor(
-                    TransactionHistoryAnchor {
-                        block_height: range.start_height - 1,
-                        transaction_index: 0,
-                    },
-                )),
-            )
-        };
+        let (mut direction, initial_start) = orchard_scan_opening(range);
+        let mut opened_from_anchor = initial_start.is_some();
 
         for _ in 0..MAX_ORCHARD_CANDIDATE_SCAN_PAGES {
-            let response = self
-                .fetch_transaction_history(TransactionHistoryRequest {
+            let start = cursor.clone().map_or_else(
+                || initial_start.clone(),
+                |cursor| Some(transaction_history_request::Start::Cursor(cursor)),
+            );
+            let request =
+                |direction: TransactionHistoryDirection, start| TransactionHistoryRequest {
                     page_size: TRANSACTION_HISTORY_PAGE_SIZE,
-                    start: cursor.clone().map_or_else(
-                        || initial_start.clone(),
-                        |cursor| Some(transaction_history_request::Start::Cursor(cursor)),
-                    ),
+                    start,
                     direction: direction as i32,
                     filter: Some(filter.clone()),
                     include_total_count: false,
                     read_fence: scan.read_fence.clone(),
-                })
-                .await?;
+                };
+            let response = match self
+                .fetch_transaction_history(request(direction, start))
+                .await
+            {
+                // The view has no row at the opening anchor, so its tip is
+                // below the anchor. Read the newest page instead: its coverage
+                // either includes the range, when the range ends at the tip,
+                // or refuses it as lying beyond covered history.
+                Err(CipherscanRestError::Upstream(status))
+                    if cursor.is_none()
+                        && opened_from_anchor
+                        && is_missing_history_anchor(&status) =>
+                {
+                    opened_from_anchor = false;
+                    direction = TransactionHistoryDirection::Older;
+                    self.fetch_transaction_history(request(direction, None))
+                        .await?
+                }
+                response => response?,
+            };
             let (has_more, next_cursor) = if direction == TransactionHistoryDirection::Newer {
                 (response.has_newer, response.newer_cursor.clone())
             } else {
@@ -16870,6 +16921,48 @@ mod tests {
                 start_height: 10,
                 end_height: 10,
             })
+        );
+    }
+
+    #[test]
+    fn only_a_missing_anchor_row_triggers_the_tip_fallback() {
+        let missing_anchor = tonic::Status::failed_precondition(
+            "transaction-history cursor or anchor is no longer canonical",
+        );
+        assert!(is_missing_history_anchor(&missing_anchor));
+        assert!(!is_missing_history_anchor(
+            &tonic::Status::failed_precondition(
+                "transaction-history cursor was invalidated by a chain change",
+            )
+        ));
+        assert!(!is_missing_history_anchor(&tonic::Status::unavailable(
+            "transaction-history cursor or anchor is no longer canonical",
+        )));
+    }
+
+    #[test]
+    fn orchard_scan_opens_beside_the_range_not_at_the_tip() {
+        let anchor = |block_height| {
+            Some(transaction_history_request::Start::Anchor(
+                TransactionHistoryAnchor {
+                    block_height,
+                    transaction_index: 0,
+                },
+            ))
+        };
+        let scan = |start_height, end_height| {
+            orchard_scan_opening(OrchardCandidateScanRange {
+                start_height,
+                end_height,
+            })
+        };
+
+        assert_eq!(scan(0, 2), (TransactionHistoryDirection::Older, anchor(3)));
+        assert_eq!(scan(1, 2), (TransactionHistoryDirection::Older, anchor(3)));
+        assert_eq!(scan(2, 9), (TransactionHistoryDirection::Newer, anchor(1)));
+        assert_eq!(
+            scan(10, 12),
+            (TransactionHistoryDirection::Newer, anchor(9))
         );
     }
 
