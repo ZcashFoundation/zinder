@@ -1,14 +1,21 @@
 # Upgrading the node
 
-Use this runbook to upgrade Zebra or Zakura under a running Zinder deployment, including node releases that add a network upgrade. Both stores stay intact with no rebuild.
+Use this runbook to upgrade Zebra or Zakura under a running Zinder deployment, including node releases that add a network upgrade. The Zinder stores stay intact with no rebuild.
 
 Ingest admits network-upgrade table changes strictly above the store's tip (assigning a new revision number) and refuses changes at or below it ([ADR-0008](../adrs/0008-consensus-parameters-from-the-node.md)).
 
 ## Before you start
 
 - Run the same Zinder release across ingest, projector, query, compat, and Explorer.
-- Confirm in the release notes that your Zinder release decodes blocks for every upgrade the new node activates (certified runtimes: **Zebra 7.1.0**, **Zakura 1.8.6**).
+- Confirm in the release notes that your Zinder release decodes blocks for every upgrade the new node activates (certified runtimes: **Zebra 7.1.0**, **Zakura 1.9.0**).
 - Confirm the store's tip (`current_height` on ingest `/readyz`) is below any newly activated upgrade's activation height.
+- Upgrade Zakura before Mainnet passes the release's end-of-support height. Zakura halts once the chain tip passes that height. Check `end_of_support.last_supported_height` for the height and `end_of_support.remaining_blocks` for the blocks left.
+- Before a Zakura state format upgrade, let the [non-finalized state backup](testing.md#regtest-through-nu7) catch up with the tip so your copy includes the most recent blocks.
+  Then stop the node and copy or snapshot its whole state directory. Roll back only from that backup.
+  If the upgrade moves the database to a new format path, an older release creates a fresh database at the old path and starts syncing from genesis without an error.
+  It can report healthy while serving only the genesis block.
+- Include `static_files` in every backup of the upgraded state. It sits inside the node's database directory and holds finalized transaction bodies that a RocksDB checkpoint no longer contains. Copy the whole state directory with the node stopped or take a filesystem snapshot. Do not hard link static files into a restore.
+- The state upgrade needs free disk space while it moves transaction bodies. Check the [Zakura release notes](https://github.com/zakura-core/zakura/blob/v1.9.0/CHANGELOG.md#L177-L193) for the amount.
 - If you may roll Zinder back to an older release later, plan a separate store for rollback: an older release can refuse a store whose schedule revision was raised (`unexpected default-column-family key`).
 
 ## Upgrade the node
