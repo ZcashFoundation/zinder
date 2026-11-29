@@ -29,6 +29,8 @@ use crate::{
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const STEADY_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(20);
+#[cfg(target_os = "linux")]
+const SUPERVISOR_PID_ENV: &str = "_ZINDER_SUPERVISOR_PID";
 
 /// Error returned when supervising preset roles fails.
 #[derive(Debug, Error)]
@@ -73,7 +75,7 @@ struct ManagedChild {
     ops_addr: SocketAddr,
     process: Option<tokio::process::Child>,
     snapshot: RoleOpsSnapshot,
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     isolated_process_group: bool,
 }
 
@@ -165,7 +167,7 @@ fn prepare_managed_children(
     ops_ports: &[u16],
     isolated_process_group: bool,
 ) -> Result<Vec<ManagedChild>, SupervisorError> {
-    #[cfg(not(unix))]
+    #[cfg(not(target_os = "linux"))]
     let _ = isolated_process_group;
     let mut children = Vec::with_capacity(plan.roles.len());
     for (spec, port) in plan.roles.iter().zip(ops_ports) {
@@ -180,7 +182,7 @@ fn prepare_managed_children(
             ops_addr,
             process: None,
             snapshot,
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             isolated_process_group,
         });
     }
@@ -279,12 +281,12 @@ const fn tls_reload_signal(_plan: &SupervisionPlan) -> std::io::Result<TlsReload
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const fn isolate_tls_children(reload: &TlsReloadSignal) -> bool {
     reload.is_some()
 }
 
-#[cfg(not(unix))]
+#[cfg(not(target_os = "linux"))]
 const fn isolate_tls_children(_: &TlsReloadSignal) -> bool {
     false
 }
@@ -447,16 +449,46 @@ fn spawn_role_process(
         .stdin(Stdio::null())
         .kill_on_drop(true);
 
-    #[cfg(unix)]
-    if entry.isolated_process_group {
-        // The supervisor receives terminal signals for TLS deployments and
-        // forwards reloads or shutdown only to the children that need them.
-        cmd.process_group(0);
+    #[cfg(target_os = "linux")]
+    {
+        cmd.env_remove(SUPERVISOR_PID_ENV);
+        if entry.isolated_process_group {
+            cmd.process_group(0).env(
+                SUPERVISOR_PID_ENV,
+                rustix::process::getpid().as_raw_pid().to_string(),
+            );
+        }
     }
     cmd.spawn().map_err(|source| SupervisorError::Spawn {
         role: entry.spec.role.label(),
         source,
     })
+}
+
+/// Requests shutdown on supervisor death for an isolated role before role startup.
+#[cfg(target_os = "linux")]
+pub(crate) fn bind_to_supervisor() -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+
+    use rustix::process::{Pid, Signal, getppid, set_parent_process_death_signal};
+
+    let Some(pid) = std::env::var_os(SUPERVISOR_PID_ENV) else {
+        return Ok(());
+    };
+    let supervisor = pid
+        .to_str()
+        .and_then(|pid| pid.parse().ok())
+        .and_then(Pid::from_raw)
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "invalid supervisor PID"))?;
+    set_parent_process_death_signal(Some(Signal::TERM))?;
+    // The kernel cannot signal us if the supervisor died before registration.
+    if getppid() != Some(supervisor) {
+        return Err(Error::new(
+            ErrorKind::NotConnected,
+            "supervisor exited before role startup",
+        ));
+    }
+    Ok(())
 }
 
 async fn poll_children_and_publish(

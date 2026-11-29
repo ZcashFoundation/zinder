@@ -40,8 +40,13 @@ gRPC probe above checks certificate trust and the serving route separately.
 To rotate the certificate, replace the PEM files. After the TLS listener
 starts serving, send `SIGHUP` to the `zinder serve` supervisor PID on Unix.
 The supervisor forwards the signal to serving roles with file-backed TLS.
-For a standalone role, send it to that role's PID. Address the specific PID
-when deploying under a service manager.
+For a standalone role, send it to that role's PID.
+
+On Linux, a TLS-enabled `zinder serve` starts each child in a separate process
+group. The kernel sends `SIGTERM` to the children if the supervisor dies. On
+other Unix platforms, the supervisor and children share a process group, and a
+group-wide `SIGHUP` can stop roles. Target the specific PID when reloading under
+a service manager.
 
 Zinder also checks the files every 60 seconds. Verify the new certificate from
 a fresh connection. If a reload fails, check for `grpc_tls_reload_failed`,

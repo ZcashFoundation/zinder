@@ -84,6 +84,10 @@ async fn run_supervised_scope(scope: &ConfigScope, print_config: bool) -> ExitCo
 }
 
 async fn run_single_role(args: cli::RunArgs) -> ExitCode {
+    #[cfg(target_os = "linux")]
+    if let Err(error) = supervisor::bind_to_supervisor() {
+        return emit_cli_error(args.role.label(), &error.to_string());
+    }
     let forwarded: Vec<OsString> = std::iter::once(OsString::from(args.role.binary_name()))
         .chain(args.args)
         .collect();

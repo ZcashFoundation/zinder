@@ -812,7 +812,7 @@ async fn explorer_query_serves_server_info_over_tls() -> Result<()> {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn tls_supervisor_handles_process_group_sighup_and_reloads_files() -> Result<()> {
+async fn tls_supervisor_reloads_files_and_keeps_plaintext_role_running() -> Result<()> {
     let chain = ChainFixture::new(NETWORK)
         .extend_blocks(2)
         .with_raw_blob_retention(zinder_store::RawBlobRetention::All);
@@ -831,7 +831,6 @@ async fn tls_supervisor_handles_process_group_sighup_and_reloads_files() -> Resu
 
     let mut command = wallet_supervisor_command(&fixture, [query_addr, compat_addr])?;
     command
-        .envs(listener_identity_env("QUERY", &first))
         .env("ZINDER_COMPAT__TLS__CERT_PATH", &cert_path)
         .env("ZINDER_COMPAT__TLS__KEY_PATH", &key_path);
     drop(listeners);
@@ -841,19 +840,17 @@ async fn tls_supervisor_handles_process_group_sighup_and_reloads_files() -> Resu
         .ok_or_eyre("invalid Zinder supervisor PID")?;
 
     let observed = tokio::time::timeout(WAIT, async {
-        let query = wait_for_tls_channel(query_addr, &first.cert).await?;
-        WalletQueryClient::new(query)
-            .server_info(wallet::ServerInfoRequest {})
-            .await?;
+        let query = Endpoint::from_shared(format!("http://{query_addr}"))?;
+        wallet_server_info(&query).await?;
         wait_for_tls_channel(compat_addr, &first.cert).await?;
         std::fs::write(&cert_path, renewed.cert.pem())?;
         std::fs::write(&key_path, renewed.signing_key.serialize_pem())?;
+        #[cfg(target_os = "linux")]
         rustix::process::kill_process_group(pid, rustix::process::Signal::HUP)?;
+        #[cfg(not(target_os = "linux"))]
+        rustix::process::kill_process(pid, rustix::process::Signal::HUP)?;
         wait_for_tls_channel(compat_addr, &renewed.cert).await?;
-        let query = wait_for_tls_channel(query_addr, &first.cert).await?;
-        WalletQueryClient::new(query)
-            .server_info(wallet::ServerInfoRequest {})
-            .await?;
+        wallet_server_info(&query).await?;
         Ok::<(), eyre::Report>(())
     })
     .await;
@@ -987,9 +984,109 @@ async fn wait_for_tls_channel(
 ) -> Result<tonic::transport::Channel> {
     let (endpoint, tls) = tls_endpoint(addr, ca)?;
     let endpoint = endpoint.tls_config(tls)?;
+    Ok(wait_for_channel(&endpoint).await)
+}
+
+#[cfg(unix)]
+async fn wallet_server_info(endpoint: &Endpoint) -> Result<()> {
+    WalletQueryClient::new(wait_for_channel(endpoint).await)
+        .server_info(wallet::ServerInfoRequest {})
+        .await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn wait_for_channel(endpoint: &Endpoint) -> tonic::transport::Channel {
     loop {
         if let Ok(channel) = endpoint.connect().await {
-            return Ok(channel);
+            return channel;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn tls_supervisor_sigkill_terminates_all_children() -> Result<()> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use rustix::process::{Signal, pidfd_send_signal};
+
+    let chain = ChainFixture::new(NETWORK)
+        .extend_blocks(2)
+        .with_raw_blob_retention(zinder_store::RawBlobRetention::All);
+    let fixture = WalletFixture::new(&chain).await?;
+    let listeners = [
+        TcpListener::bind("127.0.0.1:0").await?,
+        TcpListener::bind("127.0.0.1:0").await?,
+    ];
+    let [query_addr, compat_addr] = [listeners[0].local_addr()?, listeners[1].local_addr()?];
+    let identity = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()])?;
+    let mut command = wallet_supervisor_command(&fixture, [query_addr, compat_addr])?;
+    command.envs(listener_identity_env("QUERY", &identity));
+
+    drop(listeners);
+    let mut supervisor = command.spawn()?;
+    let supervisor_pid = supervisor
+        .id()
+        .ok_or_eyre("missing Zinder supervisor PID")?;
+    let children = tokio::time::timeout(WAIT, wait_for_wallet_child_fds(supervisor_pid)).await??;
+
+    let observed = async {
+        tokio::time::timeout(WAIT, async {
+            wait_for_tls_channel(query_addr, &identity.cert).await?;
+            while TcpStream::connect(compat_addr).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Ok::<(), eyre::Report>(())
+        })
+        .await??;
+        supervisor.kill().await?;
+        tokio::time::timeout(WAIT, async {
+            let mut fds: Vec<_> = children
+                .iter()
+                .map(|child| PollFd::new(child, PollFlags::IN))
+                .collect();
+            while poll(&mut fds, Some(&Timespec::default()))? != children.len() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Ok::<(), rustix::io::Errno>(())
+        })
+        .await
+        .wrap_err("a role stayed alive after SIGKILL of its supervisor")??;
+        Ok::<(), eyre::Report>(())
+    }
+    .await;
+
+    if observed.is_err() {
+        let _ = supervisor.kill().await;
+        for child in &children {
+            let _ = pidfd_send_signal(child, Signal::KILL);
+        }
+    }
+    observed
+}
+
+#[cfg(target_os = "linux")]
+async fn wait_for_wallet_child_fds(supervisor_pid: u32) -> Result<Vec<std::os::fd::OwnedFd>> {
+    use rustix::process::{Pid, PidfdFlags, pidfd_open};
+
+    loop {
+        let mut pids = Vec::new();
+        for thread in std::fs::read_dir(format!("/proc/{supervisor_pid}/task"))? {
+            let children = match std::fs::read_to_string(thread?.path().join("children")) {
+                Ok(children) => children,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            for child in children.split_whitespace() {
+                pids.push(Pid::from_raw(child.parse()?).ok_or_eyre("invalid role PID")?);
+            }
+        }
+        if pids.len() == 2 {
+            return pids
+                .into_iter()
+                .map(|pid| Ok(pidfd_open(pid, PidfdFlags::empty())?))
+                .collect();
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
