@@ -30,7 +30,15 @@ impl RemoteChainIndex {
     /// with wallet state. It may immediately precede the range. The SDK starts
     /// at the first unread height and verifies the saved block before keeping
     /// progress, even after a clean stream end. On pin expiry or a tail change,
-    /// it refreshes the epoch and verifies the checkpoint again.
+    /// it refreshes the epoch and verifies the checkpoint again. A server or
+    /// transport failure after the header returns
+    /// [`IndexerError::CompactRangeInterrupted`], with the opening cutoff and
+    /// its original retry policy. When retrying, pass the last saved checkpoint.
+    /// The SDK verifies any applied tail against the refreshed chain.
+    ///
+    /// A [`IndexerError::MalformedResponse`] leaves the partial response
+    /// untrusted. Restore the checkpoint from before the sync and discard the
+    /// wallet changes applied by that attempt.
     ///
     /// Apply each block and persist its checkpoint in one wallet transaction.
     /// Reopening from an older checkpoint can redeliver a block. If you apply
@@ -66,6 +74,7 @@ impl RemoteChainIndex {
     ///     mut rewind_and_save: impl AsyncFnMut(Option<CompactBlockSyncCheckpoint>) -> Result<(), E>,
     /// ) -> Result<(), E> {
     ///     'resume: loop {
+    ///         let starting_checkpoint = saved;
     ///         let mut blocks = index.sync_compact_blocks(range, saved);
     ///         while let Some(block) = blocks.next().await {
     ///             match block {
@@ -74,6 +83,10 @@ impl RemoteChainIndex {
     ///                     saved = rewind_to.map(|checkpoint| *checkpoint);
     ///                     rewind_and_save(saved).await?;
     ///                     continue 'resume;
+    ///                 }
+    ///                 Err(error @ IndexerError::MalformedResponse { .. }) => {
+    ///                     rewind_and_save(starting_checkpoint).await?;
+    ///                     return Err(error.into());
     ///                 }
     ///                 Err(error) => return Err(error.into()),
     ///             }
@@ -286,7 +299,7 @@ const fn settled_tip(epoch: ChainEpoch) -> BlockId {
 }
 
 fn range_error(error: IndexerError, epoch: ChainEpoch) -> IndexerError {
-    if matches!(error, IndexerError::CompactRangeEpochUnavailable { .. }) {
+    if error.compact_range_settled_tip().is_some() {
         return settled_tip_error(error, settled_tip(epoch));
     }
     error

@@ -3,7 +3,7 @@
 use std::{
     collections::HashSet,
     fs::OpenOptions,
-    io::Write,
+    io::{self, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
@@ -15,6 +15,8 @@ use thiserror::Error;
 use tokio::{net::TcpStream, process::Command};
 use tokio_util::sync::CancellationToken;
 use zinder_runtime::cancel_on_terminating_signal;
+use zinder_store::{CanonicalStoreError, RocksDbCanonicalStore, is_missing_table_file_error};
+use zinder_wallet_rocksdb::{RocksDbWalletError, RocksDbWalletSecondary};
 
 use crate::{
     cli::ServiceRole,
@@ -27,6 +29,8 @@ use crate::{
 };
 
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const STORE_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const STORE_PROBE_ATTEMPTS: u8 = 3;
 const STEADY_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -39,6 +43,15 @@ pub enum SupervisorError {
     /// Failed to prepare private temporary runtime config files or reserve sockets.
     #[error("supervisor setup failed: {0}")]
     Setup(#[from] std::io::Error),
+    /// The blocking task for a readers-only startup probe failed.
+    #[error("startup store probe task failed: {0}")]
+    StoreProbeTask(#[from] tokio::task::JoinError),
+    /// Failed to read canonical store readiness before launching readers.
+    #[error("canonical startup readiness probe failed: {0}")]
+    CanonicalStoreProbe(#[from] CanonicalStoreError),
+    /// Failed to read wallet store readiness before launching readers.
+    #[error("wallet startup readiness probe failed: {0}")]
+    WalletStoreProbe(#[from] RocksDbWalletError),
     /// Failed to resolve or spawn the `zinder` binary for a child role.
     #[error("failed to launch child role `{role}`: {source}")]
     Spawn {
@@ -81,9 +94,7 @@ enum StartupGate {
         canonical_path: PathBuf,
         control_addr: SocketAddr,
     },
-    WalletPrimary {
-        wallet_path: PathBuf,
-    },
+    ProjectorReady,
     TcpEndpoint {
         addr: SocketAddr,
     },
@@ -203,6 +214,10 @@ async fn supervise_lifecycle(
     shared_ops: &SharedOpsState,
     cancel: &CancellationToken,
 ) -> Result<(), SupervisorError> {
+    if plan.readers_only {
+        wait_for_reader_stores(plan, shared_ops, cancel).await?;
+    }
+
     for idx in 0..managed.len() {
         if cancel.is_cancelled() {
             return Ok(());
@@ -229,6 +244,79 @@ async fn supervise_lifecycle(
     }
 }
 
+async fn wait_for_reader_stores(
+    plan: &SupervisionPlan,
+    shared_ops: &SharedOpsState,
+    cancel: &CancellationToken,
+) -> Result<(), SupervisorError> {
+    let canonical_path = plan.canonical_path.clone();
+    wait_for_store_ready(cancel, move || {
+        Ok(RocksDbCanonicalStore::read_ready_summary(&canonical_path)?.is_some())
+    })
+    .await?;
+
+    if let Some(wallet_path) = &plan.wallet_path
+        && !cancel.is_cancelled()
+    {
+        shared_ops.set_stage(StartupStage::CatchingUpWalletProjection);
+        let wallet_path = wallet_path.clone();
+        let network = plan.network;
+        wait_for_store_ready(cancel, move || {
+            Ok(RocksDbWalletSecondary::primary_is_ready(
+                &wallet_path,
+                network,
+            )?)
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+async fn wait_for_store_ready(
+    cancel: &CancellationToken,
+    probe: impl Fn() -> Result<bool, SupervisorError> + Clone + Send + 'static,
+) -> Result<(), SupervisorError> {
+    let wait = async move {
+        let mut consecutive_errors = 0;
+        loop {
+            match tokio::task::spawn_blocking(probe.clone()).await? {
+                Ok(true) => return Ok(()),
+                Ok(false) => consecutive_errors = 0,
+                Err(error)
+                    if consecutive_errors + 1 < STORE_PROBE_ATTEMPTS
+                        && can_retry_store_probe(&error) =>
+                {
+                    consecutive_errors += 1;
+                }
+                Err(error) => return Err(error),
+            }
+            tokio::time::sleep(STORE_POLL_INTERVAL).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Ok(()),
+        outcome = wait => outcome,
+    }
+}
+
+fn can_retry_store_probe(error: &SupervisorError) -> bool {
+    matches!(
+        error,
+        SupervisorError::CanonicalStoreProbe(CanonicalStoreError::RocksDbOperation {
+            source, ..
+        })
+        | SupervisorError::WalletStoreProbe(RocksDbWalletError::RocksDbOperation {
+            source, ..
+        }) if is_missing_table_file_error(source)
+    ) || matches!(
+        error,
+        SupervisorError::CanonicalStoreProbe(CanonicalStoreError::PathUnavailable {
+            source, ..
+        }) if source.kind() == io::ErrorKind::NotFound
+    )
+}
+
 fn startup_gate_after(role: ServiceRole, plan: &SupervisionPlan) -> StartupGate {
     match role {
         ServiceRole::Ingest => plan
@@ -239,15 +327,7 @@ fn startup_gate_after(role: ServiceRole, plan: &SupervisionPlan) -> StartupGate 
                     control_addr: loopback_connect_addr(control_addr),
                 }
             }),
-        ServiceRole::Projector => {
-            plan.wallet_path
-                .as_ref()
-                .map_or(StartupGate::None, |wallet_path| {
-                    StartupGate::WalletPrimary {
-                        wallet_path: wallet_path.clone(),
-                    }
-                })
-        }
+        ServiceRole::Projector => StartupGate::ProjectorReady,
         ServiceRole::Query => {
             plan.query_listen_addr
                 .map_or(StartupGate::None, |addr| StartupGate::TcpEndpoint {
@@ -272,7 +352,7 @@ async fn wait_for_gate(
 ) -> Result<(), SupervisorError> {
     while !cancel.is_cancelled() {
         poll_children_and_publish(managed, shared_ops).await?;
-        if gate_satisfied(gate).await {
+        if gate_satisfied(gate, managed.iter().map(|entry| &entry.snapshot)).await {
             return Ok(());
         }
         tokio::select! {
@@ -283,7 +363,10 @@ async fn wait_for_gate(
     Ok(())
 }
 
-async fn gate_satisfied(gate: &StartupGate) -> bool {
+async fn gate_satisfied<'a>(
+    gate: &StartupGate,
+    mut snapshots: impl Iterator<Item = &'a RoleOpsSnapshot>,
+) -> bool {
     match gate {
         StartupGate::None => true,
         StartupGate::CanonicalPrimaryAndControl {
@@ -293,7 +376,9 @@ async fn gate_satisfied(gate: &StartupGate) -> bool {
             canonical_path.join("CURRENT").exists()
                 && TcpStream::connect(*control_addr).await.is_ok()
         }
-        StartupGate::WalletPrimary { wallet_path } => wallet_path.join("CURRENT").exists(),
+        StartupGate::ProjectorReady => {
+            snapshots.any(|snapshot| snapshot.role_kind == ServiceRole::Projector && snapshot.ready)
+        }
         StartupGate::TcpEndpoint { addr } => TcpStream::connect(*addr).await.is_ok(),
     }
 }
@@ -472,5 +557,59 @@ const fn loopback_connect_addr(addr: SocketAddr) -> SocketAddr {
             SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), addr.port())
         }
         IpAddr::V4(_) | IpAddr::V6(_) => addr,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    };
+
+    use super::*;
+
+    #[tokio::test]
+    async fn readers_retry_transient_canonical_probe_errors_within_budget() {
+        for failures in [1, STORE_PROBE_ATTEMPTS] {
+            let attempts = Arc::new(AtomicU8::new(0));
+            let probe_attempts = Arc::clone(&attempts);
+            let outcome = wait_for_store_ready(&CancellationToken::new(), move || {
+                let attempt = probe_attempts.fetch_add(1, Ordering::Relaxed);
+                if attempt < failures {
+                    return Err(CanonicalStoreError::PathUnavailable {
+                        path: PathBuf::from("canonical"),
+                        source: io::Error::from(io::ErrorKind::NotFound),
+                    }
+                    .into());
+                }
+                Ok(true)
+            })
+            .await;
+
+            assert_eq!(outcome.is_ok(), failures < STORE_PROBE_ATTEMPTS);
+            assert_eq!(
+                attempts.load(Ordering::Relaxed),
+                (failures + 1).min(STORE_PROBE_ATTEMPTS)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn wallet_current_does_not_release_readers_before_projector_is_ready()
+    -> std::io::Result<()> {
+        let directory = TempDir::new()?;
+        let wallet_path = directory.path().join("wallet");
+        std::fs::create_dir(&wallet_path)?;
+        std::fs::write(wallet_path.join("CURRENT"), "MANIFEST-000001\n")?;
+        let gate = StartupGate::ProjectorReady;
+        let mut projector = RoleOpsSnapshot::starting(ServiceRole::Projector, true, None);
+        let mut ingest = RoleOpsSnapshot::starting(ServiceRole::Ingest, true, None);
+        ingest.ready = true;
+
+        assert!(!gate_satisfied(&gate, [&ingest, &projector].into_iter()).await);
+        projector.ready = true;
+        assert!(gate_satisfied(&gate, [&ingest, &projector].into_iter()).await);
+        Ok(())
     }
 }

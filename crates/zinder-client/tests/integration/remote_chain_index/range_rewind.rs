@@ -1,10 +1,11 @@
 //! Rewinding a compact-block range whose already-sent blocks a reorg
 //! replaced.
 //!
-//! The endpoint serves branch A at epoch 7 and branch B at epoch 8, which
-//! forks from A at height 12 above their shared settled tip at height 10.
-//! A range read at epoch 7 sends A's blocks through height 14 and then ends,
-//! as a server does when the next block no longer matches its epoch.
+//! The endpoint serves branch A at epoch 7, settled through height 10, and
+//! branch B at epoch 8, which forks from A at height 12 and is settled
+//! through height 16. A range read at epoch 7 sends A's blocks through
+//! height 14 and then ends, as a server does when the next block no longer
+//! matches its epoch or as a dropped connection does.
 
 use std::{
     convert::Infallible,
@@ -37,14 +38,27 @@ use zinder_proto::{
 const OPENING_EPOCH: u64 = 7;
 const REORGED_EPOCH: u64 = 8;
 const SETTLED_TIP: u32 = 10;
+const REORGED_SETTLED_TIP: u32 = 16;
 const FORK_HEIGHT: u32 = 12;
 const LAST_SENT: u32 = 14;
 const TIP: u32 = 20;
 
-/// The endpoint, with the settled tip it reports when the opening range
-/// ends: a revision 17 server names one, and a revision 16 server none.
+/// How the endpoint ends a range read at the opening epoch.
 #[derive(Clone, Copy)]
-struct ReorgedEndpoint(Option<BlockId>);
+enum OpeningEnd {
+    /// `CHAIN_EPOCH_PIN_UNAVAILABLE` reporting this settled tip, as a
+    /// revision 17 server ends it.
+    Reports(BlockId),
+    /// `CHAIN_EPOCH_PIN_UNAVAILABLE` reporting no settled tip, as a revision
+    /// 16 server ends it.
+    Silent,
+    /// A transport failure without Zinder error details, as a dropped
+    /// connection ends it.
+    Disconnects,
+}
+
+#[derive(Clone, Copy)]
+struct ReorgedEndpoint(OpeningEnd);
 
 fn hash_hex(epoch: u64, height: u32) -> String {
     let branch = if epoch == REORGED_EPOCH && height >= FORK_HEIGHT {
@@ -79,7 +93,11 @@ fn chain_view(epoch: u64) -> wallet::ChainView {
             artifact_schema_version: 1,
             created_at_millis: 1_774_670_400_000,
             visible_tip: Some(tip(TIP)),
-            settled_tip: Some(tip(SETTLED_TIP)),
+            settled_tip: Some(tip(if epoch == REORGED_EPOCH {
+                REORGED_SETTLED_TIP
+            } else {
+                SETTLED_TIP
+            })),
             sapling_commitment_tree_size: 0,
             orchard_commitment_tree_size: 0,
             ironwood_commitment_tree_size: 0,
@@ -106,7 +124,7 @@ fn block_chunk(epoch: u64, height: u32) -> wallet::CompactBlocksInRangeChunk {
 }
 
 impl ReorgedEndpoint {
-    async fn spawn(named: Option<BlockId>) -> Result<RemoteChainIndex> {
+    async fn spawn(named: OpeningEnd) -> Result<RemoteChainIndex> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let endpoint = format!("http://{}", listener.local_addr()?);
         tokio::spawn(
@@ -121,11 +139,16 @@ impl ReorgedEndpoint {
     }
 
     fn opening_end(self) -> Status {
+        let settled_tip = match self.0 {
+            OpeningEnd::Reports(settled_tip) => Some(settled_tip),
+            OpeningEnd::Silent => None,
+            OpeningEnd::Disconnects => return Status::unavailable("connection reset by peer"),
+        };
         status_with_reason_and_metadata(
             ErrorReason::ChainEpochPinUnavailable,
             "the chain changed above the settled tip",
             tonic_types::ErrorDetails::new(),
-            self.0
+            settled_tip
                 .into_iter()
                 .flat_map(encode_compact_range_settled_tip),
         )
@@ -195,7 +218,7 @@ impl ServerStreamingService<wallet::CompactBlocksInRangeRequest> for ReorgedEndp
 
     fn call(&mut self, request: Request<wallet::CompactBlocksInRangeRequest>) -> Self::Future {
         let request = request.into_inner();
-        let epoch = request.at_epoch_id.unwrap_or(REORGED_EPOCH);
+        let epoch = request.at_epoch_id.unwrap_or(OPENING_EPOCH);
         let last = if epoch == OPENING_EPOCH {
             request.end_height.min(LAST_SENT)
         } else {
@@ -217,13 +240,17 @@ impl ServerStreamingService<wallet::CompactBlocksInRangeRequest> for ReorgedEndp
     }
 }
 
-/// Reads a range at the opening epoch until it ends, returning the blocks it
-/// sent and its error.
-async fn read_opening_range(index: &RemoteChainIndex) -> Result<(Vec<BlockId>, IndexerError)> {
+/// Reads heights 1 through the tip until the range ends, returning the
+/// blocks it sent and its error. An unpinned range opens at the opening
+/// epoch, as the endpoint's current epoch when the call starts.
+async fn read_opening_range(
+    index: &RemoteChainIndex,
+    at_epoch_id: Option<ChainEpochId>,
+) -> Result<(Vec<BlockId>, IndexerError)> {
     let mut blocks = index
         .compact_blocks_in_range(
             BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(TIP)),
-            Some(ChainEpochId::new(OPENING_EPOCH)),
+            at_epoch_id,
         )
         .await?;
     let mut sent = Vec::new();
@@ -238,13 +265,77 @@ async fn read_opening_range(index: &RemoteChainIndex) -> Result<(Vec<BlockId>, I
     }
 }
 
+/// Resumes as the range contract says: keeps the sent blocks at or below
+/// `settled_tip` and reads every other requested height from a new snapshot.
+async fn resume(
+    index: &RemoteChainIndex,
+    sent: Vec<BlockId>,
+    settled_tip: BlockId,
+) -> Result<Vec<BlockId>> {
+    let mut scanned: Vec<_> = sent
+        .into_iter()
+        .filter(|block| block.height <= settled_tip.height)
+        .collect();
+    let first_unkept = scanned.last().map_or(1, |kept| kept.height.value() + 1);
+    let snapshot = index.snapshot().await?;
+    let rest: Vec<_> = snapshot
+        .compact_blocks_in_range(BlockHeightRange::inclusive(
+            BlockHeight::new(first_unkept),
+            BlockHeight::new(TIP),
+        ))
+        .await?
+        .try_collect()
+        .await?;
+    scanned.extend(
+        rest.iter()
+            .map(|block| BlockId::new(block.height(), block.block_hash())),
+    );
+    Ok(scanned)
+}
+
+/// An unpinned range that a dropped connection ends still reports the
+/// cutoff of the epoch it opened on.
+///
+/// The newer epoch settles through height 16, past the sent blocks at
+/// heights 12 through 14 that its fork replaced, so a caller that took the
+/// newer cutoff would keep them. Resuming from the range's own cutoff ends
+/// on the replacement branch.
+#[tokio::test]
+async fn a_dropped_unpinned_range_reports_its_opening_cutoff() -> Result<()> {
+    let index = ReorgedEndpoint::spawn(OpeningEnd::Disconnects).await?;
+    let (sent, error) = read_opening_range(&index, None).await?;
+    assert_eq!(sent, branch(OPENING_EPOCH, 1..=LAST_SENT)?);
+    let IndexerError::CompactRangeInterrupted { settled_tip, cause } = &error else {
+        return Err(eyre::eyre!("unexpected range end {error:?}"));
+    };
+    assert_eq!(*settled_tip, block_id(OPENING_EPOCH, SETTLED_TIP)?);
+    assert!(matches!(**cause, IndexerError::ServiceUnavailable { .. }));
+    assert_eq!(error.retry_policy(), RetryPolicy::RetryWithBackoff);
+    assert_eq!(error.compact_range_settled_tip(), Some(*settled_tip));
+
+    let newer_cutoff = index.snapshot().await?.chain_epoch().settled_tip_height;
+    assert_eq!(newer_cutoff, BlockHeight::new(REORGED_SETTLED_TIP));
+    let reorged = branch(REORGED_EPOCH, 1..=TIP)?;
+    assert!(
+        sent.iter()
+            .any(|block| block.height <= newer_cutoff && !reorged.contains(block)),
+        "the newer cutoff would keep a block the fork replaced"
+    );
+    assert_eq!(resume(&index, sent, *settled_tip).await?, reorged);
+    Ok(())
+}
+
 /// A client that follows the rewind contract ends on the replacement
 /// branch alone, although the range had sent blocks the reorg replaced.
 #[tokio::test]
 async fn rewinding_to_the_settled_tip_ends_on_one_branch() -> Result<()> {
-    for named in [Some(block_id(OPENING_EPOCH, SETTLED_TIP)?), None] {
+    for named in [
+        OpeningEnd::Reports(block_id(OPENING_EPOCH, SETTLED_TIP)?),
+        OpeningEnd::Silent,
+    ] {
         let index = ReorgedEndpoint::spawn(named).await?;
-        let (sent, error) = read_opening_range(&index).await?;
+        let (sent, error) =
+            read_opening_range(&index, Some(ChainEpochId::new(OPENING_EPOCH))).await?;
         assert_eq!(sent, branch(OPENING_EPOCH, 1..=LAST_SENT)?);
         assert!(
             !sent.contains(&block_id(REORGED_EPOCH, FORK_HEIGHT)?),
@@ -256,24 +347,7 @@ async fn rewinding_to_the_settled_tip_ends_on_one_branch() -> Result<()> {
         assert_eq!(settled_tip, block_id(OPENING_EPOCH, SETTLED_TIP)?);
         assert_eq!(error.retry_policy(), RetryPolicy::RefreshChainEpoch);
 
-        let mut scanned: Vec<_> = sent
-            .into_iter()
-            .filter(|block| block.height <= settled_tip.height)
-            .collect();
-        let first_unkept = scanned.last().map_or(1, |kept| kept.height.value() + 1);
-        let snapshot = index.snapshot().await?;
-        let rest: Vec<_> = snapshot
-            .compact_blocks_in_range(BlockHeightRange::inclusive(
-                BlockHeight::new(first_unkept),
-                BlockHeight::new(TIP),
-            ))
-            .await?
-            .try_collect()
-            .await?;
-        scanned.extend(
-            rest.iter()
-                .map(|block| BlockId::new(block.height(), block.block_hash())),
-        );
+        let scanned = resume(&index, sent, settled_tip).await?;
         assert_eq!(scanned, branch(REORGED_EPOCH, 1..=TIP)?);
     }
     Ok(())
@@ -283,8 +357,9 @@ async fn rewinding_to_the_settled_tip_ends_on_one_branch() -> Result<()> {
 /// the contract.
 #[tokio::test]
 async fn a_reported_settled_tip_off_the_header_is_malformed() -> Result<()> {
-    let index = ReorgedEndpoint::spawn(Some(block_id(OPENING_EPOCH, LAST_SENT)?)).await?;
-    let (_, error) = read_opening_range(&index).await?;
+    let index =
+        ReorgedEndpoint::spawn(OpeningEnd::Reports(block_id(OPENING_EPOCH, LAST_SENT)?)).await?;
+    let (_, error) = read_opening_range(&index, Some(ChainEpochId::new(OPENING_EPOCH))).await?;
     assert!(
         matches!(error, IndexerError::MalformedResponse { field, .. } if field == "error_info.metadata.settled_tip"),
         "unexpected range end {error:?}"

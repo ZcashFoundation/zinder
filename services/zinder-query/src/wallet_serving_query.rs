@@ -3780,7 +3780,7 @@ mod compact_block_stream_tests {
         header: zinder_core::ChainEpoch,
     ) -> Result<(), Box<dyn Error>> {
         match failure {
-            Some(QueryError::CompactRangeTailChanged {
+            Some(QueryError::CompactRangeEpochUnavailable {
                 chain_epoch_id,
                 settled_tip,
             }) if *chain_epoch_id == header.id

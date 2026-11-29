@@ -339,9 +339,18 @@ async fn compact_range_retries_opening_but_surfaces_errors_after_a_block() -> ey
     assert!(
         matches!(stream.next().await, Some(Ok(block)) if block.height() == first_block.height())
     );
+    let Some(Err(IndexerError::CompactRangeInterrupted { settled_tip, cause })) =
+        stream.next().await
+    else {
+        return Err(eyre::eyre!("the range did not report its interruption"));
+    };
+    assert_eq!(
+        settled_tip,
+        zinder_client::BlockId::new(epoch.settled_tip_height, epoch.settled_tip_hash)
+    );
     assert!(matches!(
-        stream.next().await,
-        Some(Err(IndexerError::ServiceUnavailable { reason }))
+        *cause,
+        IndexerError::ServiceUnavailable { ref reason }
             if reason.contains("range interrupted after the first block")
     ));
     assert!(stream.next().await.is_none());

@@ -1,0 +1,7 @@
+kind: fixed
+body: Cipherscan `/api/scan/orchard` no longer returns 502 for a scan that starts at height 1 or above the indexed tip. A scan above the tip now reports 503 `candidate_scan_unavailable`.
+time: 2026-11-29T00:00:00.000000000Z
+custom:
+    Bump: patch
+    PR: "797"
+    Upgrade: compatible

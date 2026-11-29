@@ -6392,6 +6392,7 @@ dependencies = [
  "zinder-runtime",
  "zinder-store",
  "zinder-testkit",
+ "zinder-wallet-projection",
  "zinder-wallet-rocksdb",
 ]
 
@@ -6629,6 +6630,7 @@ dependencies = [
  "zinder-source",
  "zinder-store",
  "zinder-testkit",
+ "zinder-wallet-rocksdb",
 ]
 
 [[package]]

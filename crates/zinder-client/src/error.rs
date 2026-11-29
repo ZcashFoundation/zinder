@@ -115,6 +115,29 @@ pub enum IndexerError {
         settled_tip: BlockId,
     },
 
+    /// A compact-block or nullifier range stopped after its header because
+    /// of a server or transport failure, such as a dropped connection.
+    ///
+    /// `settled_tip` is the range's settlement cutoff, as for
+    /// [`Self::CompactRangeEpochUnavailable`]. An unpinned range exposes its
+    /// header epoch only here. Once `cause` allows another attempt, keep the
+    /// sent blocks at or below `settled_tip.height`, discard the sent blocks
+    /// above it, and read every requested height you did not keep from a
+    /// new snapshot. A cutoff from a newer epoch is not a substitute: its
+    /// settled tip can include heights a reorg replaced after this range sent
+    /// them. [`Self::retry_policy`] and [`Self::reason`] follow `cause`.
+    #[error(
+        "compact range interrupted after its header; keep sent blocks at or below settled height {}: {cause}",
+        settled_tip.height.value()
+    )]
+    CompactRangeInterrupted {
+        /// Settled tip of the range's header epoch.
+        settled_tip: BlockId,
+        /// The failure that ended the range.
+        #[source]
+        cause: Box<Self>,
+    },
+
     /// The wallet must roll back compact-block sync state before resuming.
     #[error("compact-block sync requires a rewind from {last_applied:?} to {rewind_to:?}")]
     CompactBlockSyncRewindRequired {
@@ -410,6 +433,7 @@ impl IndexerError {
             Self::ChainEpochPinUnavailable | Self::CompactRangeEpochUnavailable { .. } => {
                 Some(ErrorReason::ChainEpochPinUnavailable)
             }
+            Self::CompactRangeInterrupted { cause, .. } => cause.reason(),
             Self::ChainEventCursorExpired { .. } => Some(ErrorReason::ChainEventCursorExpired),
             Self::ReorgWindowExceeded { .. } => Some(ErrorReason::ReorgWindowExceeded),
             Self::ArtifactUnavailable { .. } => Some(ErrorReason::ArtifactUnavailable),
@@ -445,6 +469,7 @@ impl IndexerError {
             Self::ChainEpochPinUnavailable | Self::CompactRangeEpochUnavailable { .. } => {
                 RetryPolicy::RefreshChainEpoch
             }
+            Self::CompactRangeInterrupted { cause, .. } => cause.retry_policy(),
             Self::ChainEventCursorExpired { .. } => RetryPolicy::RestartFromEarliestRetained,
             Self::NoVisibleChainEpoch
             | Self::CompactBlockSyncTargetNotVisible { .. }
@@ -465,6 +490,25 @@ impl IndexerError {
             Self::InvalidRequest { .. } | Self::MalformedResponse { .. } => {
                 RetryPolicy::ClientError
             }
+        }
+    }
+
+    /// Returns the settlement cutoff of the compact-block or nullifier range
+    /// this error ended, when the range had received its header.
+    ///
+    /// Keep the blocks the range sent at or below the returned height and
+    /// read every other requested height from a new snapshot. `None` means
+    /// the range ended before its header, so it sent no blocks, or the
+    /// server broke the stream contract
+    /// ([`Self::MalformedResponse`]); then discard the partial range.
+    #[must_use]
+    pub const fn compact_range_settled_tip(&self) -> Option<BlockId> {
+        if let Self::CompactRangeEpochUnavailable { settled_tip }
+        | Self::CompactRangeInterrupted { settled_tip, .. } = self
+        {
+            Some(*settled_tip)
+        } else {
+            None
         }
     }
 

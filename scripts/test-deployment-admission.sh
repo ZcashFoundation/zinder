@@ -392,6 +392,11 @@ jq -e '
   || fail "DEPLOY_X86_64_CPU_BASELINE=x86-64 DEPLOY_PASTA_ASM=0 did not override build args"
 
 invalid_compose="$temporary_directory/invalid-compose.json"
+jq '.services["zinder-index"].healthcheck.test -= ["--ready"]' \
+  "$resolved_compose" > "$invalid_compose"
+expect_rejected "a Compose contract starting readers based on writer liveness" \
+  --compose-contract "$invalid_compose"
+
 jq '.services["zinder-history-publisher"] = .services["zinder-serve"]' \
   "$resolved_compose" > "$invalid_compose"
 expect_rejected "a Compose contract declaring retired zinder-history-publisher" \

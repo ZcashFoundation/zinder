@@ -141,8 +141,8 @@ if [[ -n "$compose_contract" ]]; then
   jq -e '
     .services as $services
     |
-    def exact_healthcheck($addr):
-      .test == ["CMD", "/usr/local/bin/zinder", "healthcheck", "--addr", $addr]
+    def exact_healthcheck($args):
+      .test == (["CMD", "/usr/local/bin/zinder", "healthcheck"] + $args)
       and .interval == "30s"
       and .timeout == "5s"
       and .retries == 3;
@@ -243,7 +243,7 @@ if [[ -n "$compose_contract" ]]; then
     and ($services["zinder-index"].environment.ZINDER_PROJECTOR_CONTROL__BEARER_TOKEN_PATH == "/var/run/zinder-checkpoint/checkpoint.token")
     and ($services["zinder-index"].environment.ZINDER_OPS__LISTEN_ADDR == "[::]:9105")
     and ($services["zinder-index"].environment.ZINDER_SECURITY__ALLOW_PUBLIC_BIND == "true")
-    and ($services["zinder-index"].healthcheck | exact_healthcheck("127.0.0.1:9105"))
+    and ($services["zinder-index"].healthcheck | exact_healthcheck(["--ready", "--addr", "127.0.0.1:9105"]))
     and ($services["zinder-serve"].environment.ZINDER_STORAGE__DATA_DIR == "/var/lib/zinder")
     and ($services["zinder-serve"].environment.ZINDER_INGEST_CONTROL__ADDR == "http://127.0.0.1:9100")
     and ($services["zinder-serve"].environment.ZINDER_INGEST_CONTROL__BEARER_TOKEN_PATH == "/var/run/zinder-control/ingest.token")
@@ -258,7 +258,7 @@ if [[ -n "$compose_contract" ]]; then
     and ($services["zinder-serve"].environment.ZINDER_EXPLORER__LISTEN_ADDR == "[::]:9068")
     and ($services["zinder-serve"].environment.ZINDER_CIPHERSCAN__LISTEN_ADDR == "[::]:9070")
     and ($services["zinder-serve"].environment.ZINDER_SECURITY__ALLOW_PUBLIC_BIND == "true")
-    and ($services["zinder-serve"].healthcheck | exact_healthcheck("127.0.0.1:9108"))
+    and ($services["zinder-serve"].healthcheck | exact_healthcheck(["--addr", "127.0.0.1:9108"]))
     and (($services | has("zinder-prometheus") | not)
       or (exact_read_only_bind("zinder-prometheus"; "/etc/prometheus/prometheus.yml"; "/deploy/observability/prometheus.yml")
         and (($services["zinder-prometheus"].networks.observability.aliases // []) | index("prometheus") != null)))

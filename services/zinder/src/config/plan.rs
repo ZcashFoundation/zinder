@@ -93,6 +93,7 @@ pub(super) fn build_supervision_plan(
         query_listen_addr: wiring.query_listen_addr,
         explorer_listen_addr: wiring.explorer_listen_addr,
         roles,
+        readers_only: scope.readers_only,
         redacted_sections: ValidatedRoleRenderings::default(),
     })
 }

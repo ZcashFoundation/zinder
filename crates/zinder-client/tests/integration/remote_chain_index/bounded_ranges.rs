@@ -64,6 +64,8 @@ struct TestChain {
     publications: Arc<AtomicU64>,
     retire_after: Option<u32>,
     tail_error_at_start: Option<u32>,
+    disconnect_at_start: Option<u32>,
+    server_error_at_start: Option<u32>,
     fork_start: Option<u32>,
     after: TestTips,
     omit_trailers: bool,
@@ -410,6 +412,17 @@ impl ServerStreamingService<wallet::CompactBlocksInRangeRequest> for RangeEndpoi
             Ok(epoch) => epoch,
             Err(status) => return ready(Err(status)),
         };
+        if epoch == EPOCH_ID && self.chain.disconnect_at_start == Some(start) {
+            self.chain.publish();
+            return ready(Ok(Response::new(futures_util::stream::iter(Vec::new()))));
+        }
+        if epoch == EPOCH_ID && self.chain.server_error_at_start == Some(start) {
+            self.chain.publish();
+            return ready(Err(zinder_proto::status_for_reason(
+                zinder_proto::v1::ops::ErrorReason::StorageUnavailable,
+                "storage temporarily unavailable",
+            )));
+        }
         if epoch == EPOCH_ID && self.chain.tail_error_at_start == Some(start) {
             self.chain.publish();
             return ready(Err(self.chain.tail_changed(epoch)));
@@ -997,6 +1010,10 @@ async fn assert_trailerless_reconnect(fork_start: u32) -> Result<()> {
         retire_after: Some(SETTLED_TIP + 4),
         fork_start: Some(fork_start),
         omit_trailers: true,
+        after: TestTips {
+            settled: SETTLED_TIP + 6,
+            ..TestTips::default()
+        },
         ..TestChain::default()
     };
     let (index, mut requests) = RangeEndpoint::spawn_with_chain(true, None, chain.clone()).await?;
@@ -1014,9 +1031,15 @@ async fn assert_trailerless_reconnect(fork_start: u32) -> Result<()> {
             Err(error) => break error,
         }
     };
+    let opening_cutoff = chain.block_id(SETTLED_TIP, EPOCH_ID)?;
+    assert_eq!(
+        disconnected.compact_range_settled_tip(),
+        Some(opening_cutoff)
+    );
     assert!(matches!(
-        disconnected,
-        IndexerError::ServiceUnavailable { .. }
+        &disconnected,
+        IndexerError::CompactRangeInterrupted { cause, .. }
+            if matches!(cause.as_ref(), IndexerError::ServiceUnavailable { .. })
     ));
     assert_eq!(
         disconnected.retry_policy(),
@@ -1361,5 +1384,102 @@ async fn compact_block_sync_rejects_a_resume_before_the_saved_range_start() -> R
         Some(Err(IndexerError::InvalidRequest { .. }))
     ));
     assert_eq!(recorded(&mut requests), Vec::<RecordedRange>::new());
+    Ok(())
+}
+
+#[tokio::test]
+async fn compact_block_sync_can_reopen_after_a_disconnect_before_the_header() -> Result<()> {
+    let chain = TestChain {
+        disconnect_at_start: Some(1),
+        omit_trailers: true,
+        ..TestChain::default()
+    };
+    let (index, mut requests) = RangeEndpoint::spawn_with_chain(true, None, chain.clone()).await?;
+    let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(3));
+    let mut first = index.sync_compact_blocks(range, None);
+
+    let error = first
+        .next()
+        .await
+        .ok_or_eyre("expected a disconnect")?
+        .err()
+        .ok_or_eyre("no block should arrive before a range header")?;
+    assert!(matches!(error, IndexerError::ServiceUnavailable { .. }));
+    assert_eq!(error.compact_range_settled_tip(), None);
+    assert!(first.next().await.is_none());
+
+    let blocks: Vec<_> = index.sync_compact_blocks(range, None).try_collect().await?;
+    assert_eq!(blocks.len(), 3);
+    assert_chain(&chain, &blocks, 1)?;
+    assert_eq!(
+        recorded(&mut requests),
+        [(1, 3, Some(EPOCH_ID)), (1, 3, Some(EPOCH_ID + 1))]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn compact_block_sync_keeps_the_opening_cutoff_when_a_later_bounded_call_fails() -> Result<()>
+{
+    let chain = TestChain {
+        server_error_at_start: Some(1_001),
+        after: TestTips {
+            settled: SETTLED_TIP + 6,
+            ..TestTips::default()
+        },
+        ..TestChain::default()
+    };
+    let (index, mut requests) = RangeEndpoint::spawn_with_chain(false, None, chain.clone()).await?;
+    let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(RANGE_END));
+    let mut first = index.sync_compact_blocks(range, None);
+    let mut applied = Vec::new();
+    let error = loop {
+        match first
+            .next()
+            .await
+            .ok_or_eyre("expected a bounded call to fail")?
+        {
+            Ok(block) => applied.push(block),
+            Err(error) => break error,
+        }
+    };
+    assert!(matches!(
+        &error,
+        IndexerError::CompactRangeInterrupted { .. }
+    ));
+    assert_eq!(
+        error.reason(),
+        Some(zinder_client::ErrorReason::StorageUnavailable)
+    );
+    assert_eq!(
+        error.retry_policy(),
+        zinder_client::RetryPolicy::RetryWithBackoff
+    );
+    assert_eq!(
+        error.compact_range_settled_tip(),
+        Some(chain.block_id(SETTLED_TIP, EPOCH_ID)?)
+    );
+    assert_eq!(applied.len(), 1_000);
+    let saved = applied
+        .last()
+        .ok_or_eyre("missing checkpoint from first bounded call")?
+        .checkpoint;
+
+    let resumed: Vec<_> = index
+        .sync_compact_blocks(range, Some(saved))
+        .try_collect()
+        .await?;
+    applied.extend(resumed);
+    assert_eq!(applied.len(), usize::try_from(RANGE_END)?);
+    assert_chain(&chain, &applied, 1)?;
+    assert_eq!(
+        recorded(&mut requests),
+        [
+            (1, 1_000, Some(EPOCH_ID)),
+            (1_001, 2_000, Some(EPOCH_ID)),
+            (1_001, 2_000, Some(EPOCH_ID + 1)),
+            (2_001, RANGE_END, Some(EPOCH_ID + 1)),
+        ]
+    );
     Ok(())
 }

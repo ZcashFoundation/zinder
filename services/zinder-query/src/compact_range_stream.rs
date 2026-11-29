@@ -210,7 +210,7 @@ impl OpeningView {
     /// The error that ends a range this view can no longer answer,
     /// reporting the view's settled tip as the cutoff.
     const fn tail_changed(&self) -> QueryError {
-        QueryError::CompactRangeTailChanged {
+        QueryError::CompactRangeEpochUnavailable {
             chain_epoch_id: self.chain_epoch.id,
             settled_tip: BlockId::new(
                 self.chain_epoch.settled_tip_height,

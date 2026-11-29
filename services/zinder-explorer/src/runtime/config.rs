@@ -87,6 +87,16 @@ pub enum ExplorerConfigError {
     #[error(transparent)]
     Store(#[from] crate::MaterializedViewStoreError),
 
+    /// Creating the `storage.secondary_path` directory failed.
+    #[error("could not create explorer secondary directory {path:?}: {source}")]
+    SecondaryDirectoryCreate {
+        /// Configured `storage.secondary_path` directory.
+        path: PathBuf,
+        /// Underlying filesystem creation failure.
+        #[source]
+        source: std::io::Error,
+    },
+
     /// Explorer materialized-view execution failed.
     #[error("explorer runtime failed: {0}")]
     Runtime(#[from] crate::MaterializedViewError),

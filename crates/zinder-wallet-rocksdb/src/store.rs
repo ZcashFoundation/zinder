@@ -4846,6 +4846,10 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let temporary = TempDir::new()?;
         let path = temporary.path().join("wallet");
+        assert!(!crate::RocksDbWalletSecondary::primary_is_ready(
+            &path,
+            Network::ZcashRegtest,
+        )?);
         let builder = fresh_builder(
             &path,
             Network::ZcashRegtest,
@@ -4853,6 +4857,11 @@ mod tests {
             0,
             RocksDbResourceBudget::for_local_tests(),
         )?;
+        assert!(path.join("CURRENT").is_file());
+        assert!(!crate::RocksDbWalletSecondary::primary_is_ready(
+            &path,
+            Network::ZcashRegtest,
+        )?);
         drop(builder);
 
         assert!(matches!(
@@ -6160,6 +6169,13 @@ mod tests {
             .validate_rows(evidence.clone(), validation_config())?
             .publish_ready_at(UnixTimestampMillis::new(1))?;
 
+        assert!(crate::RocksDbWalletSecondary::primary_is_ready(
+            &path, network,
+        )?);
+        assert!(matches!(
+            crate::RocksDbWalletSecondary::primary_is_ready(&path, Network::ZcashMainnet),
+            Err(RocksDbWalletError::NetworkMismatch { .. })
+        ));
         assert_eq!(store.ready_evidence(), &evidence);
         assert_eq!(
             store.find_unspent_output(unspent.outpoint)?,

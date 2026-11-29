@@ -791,7 +791,7 @@ fn query_error_class(error: Option<&QueryError>) -> &'static str {
         }
         Some(QueryError::InvalidAddress { .. }) => "invalid_address",
         Some(QueryError::ChainEpochPinUnavailable { .. }) => "chain_epoch_pin_unavailable",
-        Some(QueryError::CompactRangeTailChanged { .. }) => "compact_range_tail_changed",
+        Some(QueryError::CompactRangeEpochUnavailable { .. }) => "compact_range_epoch_unavailable",
         Some(QueryError::CanonicalHistoryUnavailable { .. }) => "canonical_history_unavailable",
         Some(QueryError::UnsupportedChainEvent { .. }) => "unsupported_chain_event",
         Some(QueryError::UnsupportedBlockSelector { .. }) => "unsupported_block_selector",
@@ -1341,7 +1341,7 @@ pub enum QueryError {
         "chain epoch {chain_epoch_id:?} no longer matches the current chain above its settled height {}",
         settled_tip.height.value()
     )]
-    CompactRangeTailChanged {
+    CompactRangeEpochUnavailable {
         /// Header epoch of the range.
         chain_epoch_id: ChainEpochId,
         /// Header epoch's settled tip.
@@ -1583,7 +1583,7 @@ impl zinder_proto::BoundaryError for QueryError {
                 ErrorReason::EndpointCapabilityUnavailable
             }
             Self::ChainEventCursorExpired { .. } => ErrorReason::ChainEventCursorExpired,
-            Self::ChainEpochPinUnavailable { .. } | Self::CompactRangeTailChanged { .. } => {
+            Self::ChainEpochPinUnavailable { .. } | Self::CompactRangeEpochUnavailable { .. } => {
                 ErrorReason::ChainEpochPinUnavailable
             }
             Self::CanonicalHistoryUnavailable { .. } => ErrorReason::CanonicalHistoryUnavailable,
