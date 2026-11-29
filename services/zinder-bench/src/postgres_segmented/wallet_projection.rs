@@ -8,8 +8,10 @@
 //! live unspent UTXO set plus the bounded flush batch.
 
 use std::collections::{HashMap, HashSet};
+use std::pin::pin;
 
-use tokio_postgres::Client;
+use futures_util::TryStreamExt;
+use tokio_postgres::{Client, types::ToSql};
 use zinder_core::{
     BlockHeight, CanonicalBlockFacts, CanonicalTransactionFacts, TransactionId,
     TransparentAddressScriptHash, TransparentOutPoint,
@@ -126,19 +128,40 @@ impl ProvisionalWalletProjection {
     /// Loads the projection a completed build persisted: every unspent
     /// `wallet_utxo` row becomes a live output, and the row totals continue
     /// from the persisted counts.
+    ///
+    /// Rows stream into a map sized from a count taken first, so the load
+    /// holds one copy of the unspent set and never rehashes it.
     pub async fn from_persisted(client: &Client, schema: &str) -> Result<Self, BenchError> {
-        let rows = client
-            .query(
+        let totals = client
+            .query_one(
                 &format!(
-                    "SELECT script_hash, txid, output_index, block_height, value_zatoshis
-                     FROM {schema}.wallet_utxo WHERE spent_at_height IS NULL"
+                    "SELECT (SELECT COUNT(*) FROM {schema}.wallet_utxo),
+                            (SELECT COUNT(*) FROM {schema}.wallet_address_tx),
+                            (SELECT COUNT(*) FROM {schema}.wallet_utxo
+                             WHERE spent_at_height IS NULL)"
                 ),
                 &[],
             )
             .await
+            .map_err(|err| postgres_error("counting persisted wallet rows", &err))?;
+        let unspent_count = i64_to_u64(totals.get(2), "unspent wallet_utxo count")?;
+        let rows = client
+            .query_raw(
+                &format!(
+                    "SELECT script_hash, txid, output_index, block_height, value_zatoshis
+                     FROM {schema}.wallet_utxo WHERE spent_at_height IS NULL"
+                ),
+                std::iter::empty::<&(dyn ToSql + Sync)>(),
+            )
+            .await
             .map_err(|err| postgres_error("loading persisted unspent wallet outputs", &err))?;
-        let mut live_utxos = HashMap::with_capacity(rows.len());
-        for row in rows {
+        let mut rows = pin!(rows);
+        let mut live_utxos = HashMap::with_capacity(usize::try_from(unspent_count).unwrap_or(0));
+        while let Some(row) = rows
+            .try_next()
+            .await
+            .map_err(|err| postgres_error("loading persisted unspent wallet outputs", &err))?
+        {
             let script_hash = decode_address_script_hash(row.get(0)).map_err(|err| {
                 candidate_error(format!("invalid wallet_utxo.script_hash: {err}"))
             })?;
@@ -158,16 +181,6 @@ impl ProvisionalWalletProjection {
                 },
             );
         }
-        let totals = client
-            .query_one(
-                &format!(
-                    "SELECT (SELECT COUNT(*) FROM {schema}.wallet_utxo),
-                            (SELECT COUNT(*) FROM {schema}.wallet_address_tx)"
-                ),
-                &[],
-            )
-            .await
-            .map_err(|err| postgres_error("counting persisted wallet rows", &err))?;
         let peak_live_utxo_count = u64::try_from(live_utxos.len()).unwrap_or(u64::MAX);
         Ok(Self {
             live_utxos,
