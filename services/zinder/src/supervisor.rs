@@ -3,7 +3,7 @@
 use std::{
     collections::HashSet,
     fs::OpenOptions,
-    io::Write,
+    io::{self, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
@@ -15,7 +15,7 @@ use thiserror::Error;
 use tokio::{net::TcpStream, process::Command};
 use tokio_util::sync::CancellationToken;
 use zinder_runtime::cancel_on_terminating_signal;
-use zinder_store::{CanonicalStoreError, RocksDbCanonicalStore};
+use zinder_store::{CanonicalStoreError, RocksDbCanonicalStore, is_missing_table_file_error};
 use zinder_wallet_rocksdb::{RocksDbWalletError, RocksDbWalletSecondary};
 
 use crate::{
@@ -30,6 +30,7 @@ use crate::{
 
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const STORE_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const STORE_PROBE_ATTEMPTS: u8 = 3;
 const STEADY_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -276,16 +277,44 @@ async fn wait_for_store_ready(
     probe: impl Fn() -> Result<bool, SupervisorError> + Clone + Send + 'static,
 ) -> Result<(), SupervisorError> {
     let wait = async move {
-        while !tokio::task::spawn_blocking(probe.clone()).await?? {
+        let mut consecutive_errors = 0;
+        loop {
+            match tokio::task::spawn_blocking(probe.clone()).await? {
+                Ok(true) => return Ok(()),
+                Ok(false) => consecutive_errors = 0,
+                Err(error)
+                    if consecutive_errors + 1 < STORE_PROBE_ATTEMPTS
+                        && can_retry_store_probe(&error) =>
+                {
+                    consecutive_errors += 1;
+                }
+                Err(error) => return Err(error),
+            }
             tokio::time::sleep(STORE_POLL_INTERVAL).await;
         }
-        Ok(())
     };
     tokio::select! {
         biased;
         () = cancel.cancelled() => Ok(()),
         outcome = wait => outcome,
     }
+}
+
+fn can_retry_store_probe(error: &SupervisorError) -> bool {
+    matches!(
+        error,
+        SupervisorError::CanonicalStoreProbe(CanonicalStoreError::RocksDbOperation {
+            source, ..
+        })
+        | SupervisorError::WalletStoreProbe(RocksDbWalletError::RocksDbOperation {
+            source, ..
+        }) if is_missing_table_file_error(source)
+    ) || matches!(
+        error,
+        SupervisorError::CanonicalStoreProbe(CanonicalStoreError::PathUnavailable {
+            source, ..
+        }) if source.kind() == io::ErrorKind::NotFound
+    )
 }
 
 fn startup_gate_after(role: ServiceRole, plan: &SupervisionPlan) -> StartupGate {
@@ -533,7 +562,38 @@ const fn loopback_connect_addr(addr: SocketAddr) -> SocketAddr {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    };
+
     use super::*;
+
+    #[tokio::test]
+    async fn readers_retry_transient_canonical_probe_errors_within_budget() {
+        for failures in [1, STORE_PROBE_ATTEMPTS] {
+            let attempts = Arc::new(AtomicU8::new(0));
+            let probe_attempts = Arc::clone(&attempts);
+            let outcome = wait_for_store_ready(&CancellationToken::new(), move || {
+                let attempt = probe_attempts.fetch_add(1, Ordering::Relaxed);
+                if attempt < failures {
+                    return Err(CanonicalStoreError::PathUnavailable {
+                        path: PathBuf::from("canonical"),
+                        source: io::Error::from(io::ErrorKind::NotFound),
+                    }
+                    .into());
+                }
+                Ok(true)
+            })
+            .await;
+
+            assert_eq!(outcome.is_ok(), failures < STORE_PROBE_ATTEMPTS);
+            assert_eq!(
+                attempts.load(Ordering::Relaxed),
+                (failures + 1).min(STORE_PROBE_ATTEMPTS)
+            );
+        }
+    }
 
     #[tokio::test]
     async fn wallet_current_does_not_release_readers_before_projector_is_ready()

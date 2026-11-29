@@ -12,7 +12,7 @@ use zinder_core::{
 };
 use zinder_store::{
     RocksDbInstanceMemory, RocksDbIoMode, RocksDbOpenResources, RocksDbOpenRole,
-    RocksDbResourceBudget, is_missing_table_file_error, open_bounded_rocksdb,
+    RocksDbResourceBudget, open_bounded_rocksdb,
 };
 use zinder_wallet_projection::{
     WalletAddressTransaction, WalletAddressTransactionHistoryPage, WalletAddressTransactionKey,
@@ -394,9 +394,8 @@ fn probe_published_primary(path: &Path, network: Network) -> Result<bool, RocksD
     let control = match probe() {
         // Recovery can discard a BUILDING primary between the existence check and the open.
         Err(RocksDbWalletError::RocksDbOperation { ref source, .. })
-            if is_missing_table_file_error(source)
-                || (matches!(source.kind(), ErrorKind::NotFound | ErrorKind::IOError)
-                    && !primary_current_exists(path)?) =>
+            if matches!(source.kind(), ErrorKind::NotFound | ErrorKind::IOError)
+                && !primary_current_exists(path)? =>
         {
             return Ok(false);
         }
