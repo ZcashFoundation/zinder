@@ -61,10 +61,7 @@ under `<store_root>/segments/`:
 for fees wider than the lightwalletd `u32` field. Bit 4 records that at least
 one such fee is present. A shielded read verifies the whole row digest and
 uses these bits to skip parsing the supplement and facts when a supplement is
-present. Readers scan the supplement in older rows with bit 3 clear. New
-releases can open existing Schema v2 stores in place. To roll back to a release
-that predates the flags, restore a backup or snapshot made before the upgrade,
-or rebuild the canonical store and its dependent projections in clean paths.
+present. A row with bit 3 clear gets a full scan of its supplement.
 
 At `READY` publication, fresh construction stages SSTs for the seven bulk
 families (`block_hash_index`, `block_header`, `live_tail_block`,
@@ -90,7 +87,7 @@ RocksDB applies these codecs per data column family:
 | `block_header`, `subtree_root`, `live_tail_block`, `settled_segment_index`, `mempool_event` | LZ4 | LZ4 | None |
 
 A control record binds the store to its network, raw-blob retention
-(`none` or `all`; legacy `transactions` is removed and refused), reorg window,
+(`none` or `all`), reorg window,
 network-upgrade activation schedule, `canonical-construction-manifest.v2.json`
 digest, and current chain event. Admission checks all of them, as described under
 [schema admission](#schema-admission).
@@ -631,7 +628,7 @@ differ from what the process expects:
 - the store identity or layout version (`CANONICAL_STORE_SCHEMA_VERSION = 2`);
 - the network;
 - the required retained data (`CanonicalStoreRequirements`) and its historical floor for a canonical reader;
-- the exact `raw_blob_policy` (`none` or `all`) for a writer or recovery checkpoint (legacy `"transactions"` and Schema v1 stores fail closed);
+- the exact `raw_blob_policy` (`none` or `all`) for a writer or recovery checkpoint (a store with any other policy or schema version fails closed);
 - the network-upgrade activations at or below the visible tip;
 - the reorg window;
 - for the wallet store, the canonical source it was built from.
@@ -648,9 +645,9 @@ inventory, including zero-row checks on post-publication families (`chain_epoch`
 
 The v2 manifest records the construction `tree_state_checkpoint_policy` as
 `cadence-and-tip`, `every-block`, or `commitment-budget` with its resolved
-budget. READY authenticates the original manifest file bytes. Older v2
-manifests without this field open with an unknown policy. Background
-densification can add checkpoint rows without rewriting the manifest.
+budget. READY authenticates the original manifest file bytes. A manifest
+without this field opens with an unknown policy. Background densification can
+add checkpoint rows without rewriting the manifest.
 
 `CanonicalStoredSet` derives retained block data and its history floor from
 the build plan. Readers specify minimum data and a starting height with

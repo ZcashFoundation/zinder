@@ -65,7 +65,7 @@ different sets can share both.
    output, including unspendable scripts. It is admission evidence and is not
    served on the wire.
 
-   Schema v1 uses `LtHash16ChaCha12` as commitment scheme 1. The root is an unkeyed 44-byte BLAKE2b hash of
+   Commitment scheme 1 is `LtHash16ChaCha12`. The root is an unkeyed 44-byte BLAKE2b hash of
    the element with the personalization `ZinderUtxoRoot_1`. Its first 32
    bytes are the key and its last 12 bytes the nonce of ChaCha12 in the
    RFC 8439 state layout. The 32 keystream blocks at counters 0 through 31
