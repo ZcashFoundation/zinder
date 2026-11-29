@@ -635,19 +635,79 @@ impl<NativeIngest>
                 refresh_byte_evidence(cold_transactions, slot)
             }
         };
-        tokio::spawn(async move {
-            let evidence = async {
-                loop {
-                    refresh().await;
-                    tokio::time::sleep(poll_interval).await;
-                }
-            };
-            tokio::select! {
-                () = cancel.cancelled() => {}
-                () = evidence => {}
+        let evidence = async move {
+            loop {
+                refresh().await;
+                tokio::time::sleep(poll_interval).await;
             }
-            let _ = node_probe.await;
-        })
+        };
+        supervise_byte_evidence(node_probe, evidence, cancel)
+    }
+}
+
+/// Runs `evidence` beside `node_probe` until `cancel` fires or the probe
+/// ends.
+///
+/// The returned task ends as soon as the probe does, and resumes its panic,
+/// so runtime supervision sees a probe that stopped early as a failure
+/// instead of a probe that is still running.
+fn supervise_byte_evidence(
+    mut node_probe: tokio::task::JoinHandle<()>,
+    evidence: impl Future<Output = std::convert::Infallible> + Send + 'static,
+    cancel: tokio_util::sync::CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let probe_outcome = tokio::select! {
+            () = cancel.cancelled() => (&mut node_probe).await,
+            probe_outcome = &mut node_probe => probe_outcome,
+            never = evidence => match never {},
+        };
+        if let Err(join_error) = probe_outcome
+            && join_error.is_panic()
+        {
+            std::panic::resume_unwind(join_error.into_panic());
+        }
+    })
+}
+
+#[cfg(test)]
+mod byte_evidence_supervision_tests {
+    use std::{error::Error, future::pending, time::Duration};
+
+    use tokio_util::sync::CancellationToken;
+
+    use super::supervise_byte_evidence;
+
+    const ENDS_WITHIN: Duration = Duration::from_secs(5);
+
+    #[tokio::test]
+    async fn an_aborted_node_probe_ends_the_evidence_task() -> Result<(), Box<dyn Error>> {
+        let node_probe = tokio::spawn(pending::<()>());
+        let abort = node_probe.abort_handle();
+        let cancel = CancellationToken::new();
+        let supervised = supervise_byte_evidence(node_probe, pending(), cancel.clone());
+        tokio::task::yield_now().await;
+        assert!(!supervised.is_finished());
+
+        abort.abort();
+
+        tokio::time::timeout(ENDS_WITHIN, supervised).await??;
+        assert!(!cancel.is_cancelled());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_panicking_node_probe_fails_the_evidence_task() -> Result<(), Box<dyn Error>> {
+        let node_probe = tokio::spawn(async {
+            tokio::task::yield_now().await;
+            std::panic::resume_unwind(Box::new("injected probe panic"));
+        });
+        let supervised = supervise_byte_evidence(node_probe, pending(), CancellationToken::new());
+
+        let outcome = tokio::time::timeout(ENDS_WITHIN, supervised).await?;
+
+        assert!(outcome.is_err_and(|join_error| join_error.is_panic()));
+        Ok(())
     }
 }
 
