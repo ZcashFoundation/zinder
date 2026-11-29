@@ -47,26 +47,27 @@ characters. Each variant also receives a commit tag, `sha-<commit>` or
 To validate unreleased `main` before you prepare a release, publish an edge
 image. This step publishes no release and needs no approval.
 
-1. Fetch `main` and dispatch the workflow from it:
+1. Dispatch the workflow from `main`, noting the time first:
 
    ```bash
-   git fetch origin main
-   commit="$(git rev-parse origin/main)"
+   since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
    gh workflow run edge-images.yml --ref main
    ```
 
-2. Find the run for that commit and wait for it to pass. The run can take a
-   few seconds to appear.
+2. Wait for the dispatched run to appear, then take the commit it builds from
+   the run itself and wait for the run to pass:
 
    ```bash
-   run_id="$(gh run list --workflow edge-images.yml --event workflow_dispatch \
-     --commit "$commit" --limit 1 --json databaseId --jq '.[0].databaseId')"
+   run_id=""
+   until [[ -n "$run_id" ]]; do
+     sleep 5
+     run_id="$(gh run list --workflow edge-images.yml --event workflow_dispatch \
+       --branch main --user "$(gh api user --jq .login)" --created ">=${since}" \
+       --limit 1 --json databaseId --jq '.[0].databaseId // empty')"
+   done
+   commit="$(gh run view "$run_id" --json headSha --jq .headSha)"
    gh run watch "$run_id" --exit-status
    ```
-
-   If `main` moved between the fetch and the dispatch, the run builds the
-   newer commit. Set `commit` to its head instead:
-   `commit="$(gh run view "$run_id" --json headSha --jq .headSha)"`.
 
 3. Resolve the image digest and verify that `edge-images.yml` built it from
    `main`:
@@ -88,9 +89,9 @@ image. This step publishes no release and needs no approval.
 4. Run the validation campaign against that digest, not against `edge`. The
    `edge` tag moves on the next dispatch.
 
-The workflow builds the commit that `main` points to when you dispatch it. It
-publishes amd64 (x86-64-v3) and arm64 images under `edge` and
-`edge-<commit>`. It does not build the portable variant. A failed platform
+The workflow builds the commit that `main` points to when you dispatch it,
+which is the run's head commit. It publishes amd64 (x86-64-v3) and arm64
+images under `edge` and `edge-<commit>`. It does not build the portable variant. A failed platform
 build or smoke test leaves both tags where they were. Edge images are not
 reproduced or signed with Cosign, and they are never promoted to a version
 tag or `latest`, as [ADR-0022](../adrs/0022-release-artifacts.md) decision
