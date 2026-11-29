@@ -2071,6 +2071,19 @@ async fn transaction_history_routes_serve_exact_history_when_coverage_is_complet
     assert_eq!(status, 503, "{beyond_tip}");
     assert_eq!(beyond_tip["code"], json!("candidate_scan_unavailable"));
 
+    // A range that starts at or above the tip's successor has no anchor row
+    // below it, and must still report the coverage gap rather than an upstream
+    // error.
+    for body in [
+        r#"{"startHeight":4,"endHeight":4}"#,
+        r#"{"startHeight":5,"endHeight":5}"#,
+        r#"{"startHeight":50,"endHeight":60}"#,
+    ] {
+        let (status, above_tip) = HistoryRoute::OrchardScan(body).send(&client, &base).await?;
+        assert_eq!(status, 503, "{body}: {above_tip}");
+        assert_eq!(above_tip["code"], json!("candidate_scan_unavailable"));
+    }
+
     shut_down(env).await;
     Ok(())
 }

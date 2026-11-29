@@ -362,12 +362,21 @@ impl OrchardCandidateScanRange {
     }
 }
 
-/// Chooses where a candidate scan opens, so a small range never pages through
-/// unrelated history.
+/// Reports whether the Explorer found no history row at a request's anchor.
+fn is_missing_history_anchor(status: &tonic::Status) -> bool {
+    status.code() == Code::FailedPrecondition
+        && status
+            .message()
+            .contains("transaction-history cursor or anchor is no longer canonical")
+}
+
+/// Chooses where a candidate scan opens.
 ///
 /// A scan that starts above height 1 reads newer pages from the block before
-/// it. The history view has no row at height 0, so a scan that starts at 0 or
-/// 1 reads older pages from the block after its end instead.
+/// it and continues to the tip, so a range far below a tip with many Orchard
+/// transactions can use the whole page budget. The history view has no row at
+/// height 0, so a scan that starts at 0 or 1 reads older pages from the block
+/// after its end instead, which stays within the range and genesis.
 fn orchard_scan_opening(
     range: OrchardCandidateScanRange,
 ) -> (
@@ -1700,32 +1709,40 @@ impl CipherscanRestAdapter {
         };
         let mut scan = OrchardCandidateScan::default();
         let mut cursor = None;
-        let (direction, initial_start) = orchard_scan_opening(range);
-        let mut opened_past_range_end = range.start_height <= 1;
+        let (mut direction, initial_start) = orchard_scan_opening(range);
+        let mut opened_from_anchor = initial_start.is_some();
 
         for _ in 0..MAX_ORCHARD_CANDIDATE_SCAN_PAGES {
             let start = cursor.clone().map_or_else(
                 || initial_start.clone(),
                 |cursor| Some(transaction_history_request::Start::Cursor(cursor)),
             );
-            let request = |start| TransactionHistoryRequest {
-                page_size: TRANSACTION_HISTORY_PAGE_SIZE,
-                start,
-                direction: direction as i32,
-                filter: Some(filter.clone()),
-                include_total_count: false,
-                read_fence: scan.read_fence.clone(),
-            };
-            let response = match self.fetch_transaction_history(request(start)).await {
-                // The view has no row past the range end, so its tip is at or
-                // below the range end and no newer history can crowd the scan.
+            let request =
+                |direction: TransactionHistoryDirection, start| TransactionHistoryRequest {
+                    page_size: TRANSACTION_HISTORY_PAGE_SIZE,
+                    start,
+                    direction: direction as i32,
+                    filter: Some(filter.clone()),
+                    include_total_count: false,
+                    read_fence: scan.read_fence.clone(),
+                };
+            let response = match self
+                .fetch_transaction_history(request(direction, start))
+                .await
+            {
+                // The view has no row at the opening anchor, so its tip is
+                // below the anchor. Read the newest page instead: its coverage
+                // either includes the range, when the range ends at the tip,
+                // or refuses it as lying beyond covered history.
                 Err(CipherscanRestError::Upstream(status))
                     if cursor.is_none()
-                        && opened_past_range_end
-                        && status.code() == Code::FailedPrecondition =>
+                        && opened_from_anchor
+                        && is_missing_history_anchor(&status) =>
                 {
-                    opened_past_range_end = false;
-                    self.fetch_transaction_history(request(None)).await?
+                    opened_from_anchor = false;
+                    direction = TransactionHistoryDirection::Older;
+                    self.fetch_transaction_history(request(direction, None))
+                        .await?
                 }
                 response => response?,
             };
@@ -16905,6 +16922,22 @@ mod tests {
                 end_height: 10,
             })
         );
+    }
+
+    #[test]
+    fn only_a_missing_anchor_row_triggers_the_tip_fallback() {
+        let missing_anchor = tonic::Status::failed_precondition(
+            "transaction-history cursor or anchor is no longer canonical",
+        );
+        assert!(is_missing_history_anchor(&missing_anchor));
+        assert!(!is_missing_history_anchor(
+            &tonic::Status::failed_precondition(
+                "transaction-history cursor was invalidated by a chain change",
+            )
+        ));
+        assert!(!is_missing_history_anchor(&tonic::Status::unavailable(
+            "transaction-history cursor or anchor is no longer canonical",
+        )));
     }
 
     #[test]
