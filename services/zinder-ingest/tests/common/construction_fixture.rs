@@ -419,6 +419,12 @@ impl MultiBlockConstructionSource {
 
 #[async_trait]
 impl NodeSource for MultiBlockConstructionSource {
+    async fn fetch_storage_mode(
+        &self,
+    ) -> Result<zinder_source::NodeStorageMode, zinder_source::SourceError> {
+        Ok(zinder_source::NodeStorageMode::Archive)
+    }
+
     fn capabilities(&self) -> NodeCapabilities {
         NodeCapabilities::default()
     }
@@ -529,6 +535,12 @@ impl GatedConstructionSource {
 
 #[async_trait]
 impl NodeSource for GatedConstructionSource {
+    async fn fetch_storage_mode(
+        &self,
+    ) -> Result<zinder_source::NodeStorageMode, zinder_source::SourceError> {
+        Ok(zinder_source::NodeStorageMode::Archive)
+    }
+
     fn capabilities(&self) -> NodeCapabilities {
         self.inner.capabilities()
     }

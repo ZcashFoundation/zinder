@@ -287,6 +287,12 @@ impl RecordingParseableSource {
 
 #[async_trait]
 impl NodeSource for RecordingParseableSource {
+    async fn fetch_storage_mode(
+        &self,
+    ) -> Result<zinder_source::NodeStorageMode, zinder_source::SourceError> {
+        Ok(zinder_source::NodeStorageMode::Archive)
+    }
+
     fn capabilities(&self) -> NodeCapabilities {
         NodeCapabilities::default()
     }
@@ -424,6 +430,12 @@ struct HashKeyedTreeStateSource(RecordingParseableSource);
 
 #[async_trait]
 impl NodeSource for HashKeyedTreeStateSource {
+    async fn fetch_storage_mode(
+        &self,
+    ) -> Result<zinder_source::NodeStorageMode, zinder_source::SourceError> {
+        Ok(zinder_source::NodeStorageMode::Archive)
+    }
+
     fn capabilities(&self) -> NodeCapabilities {
         self.0.capabilities()
     }

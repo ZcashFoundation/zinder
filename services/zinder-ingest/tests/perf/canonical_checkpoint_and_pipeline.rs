@@ -55,6 +55,12 @@ struct MainnetMixBenchSource {
 
 #[async_trait]
 impl NodeSource for MainnetMixBenchSource {
+    async fn fetch_storage_mode(
+        &self,
+    ) -> Result<zinder_source::NodeStorageMode, zinder_source::SourceError> {
+        Ok(zinder_source::NodeStorageMode::Archive)
+    }
+
     fn capabilities(&self) -> NodeCapabilities {
         NodeCapabilities::default()
     }

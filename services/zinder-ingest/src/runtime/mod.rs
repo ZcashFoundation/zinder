@@ -1587,8 +1587,11 @@ async fn admit_node_endpoints(
     let configured_reorg_policy =
         zinder_store::CanonicalReorgPolicy::new(command_config.runtime_config.reorg_window_blocks)
             .map_err(crate::CanonicalWriterError::from)?;
-    let store = crate::read_ready_store_summary(&command_config.runtime_config.storage_path)?
-        .map(|store| store.opened_with_reorg_policy(configured_reorg_policy));
+    let storage_path = &command_config.runtime_config.storage_path;
+    let store = crate::read_ready_store_summary(storage_path)?
+        .map(|store| store.opened_with_reorg_policy(storage_path, configured_reorg_policy))
+        .transpose()
+        .map_err(crate::CanonicalWriterError::from)?;
     if !nodes.has_fallbacks() {
         ensure_node_capabilities(
             &nodes,

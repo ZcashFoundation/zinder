@@ -79,10 +79,13 @@ pub struct CanonicalFollowConfig {
     pub node_failover: Option<NodeFailover>,
     /// Cadence of the retained-history check of the node the follower reads
     /// from. When present, the follower reads the node's storage mode before
-    /// its first iteration, after every endpoint switch, and then at most
-    /// once per interval, and commits nothing while the node's retained
-    /// block bodies do not reach the store's recovery floor. `None` skips
-    /// the check, for sources that report no storage mode.
+    /// its first iteration, after every endpoint switch and failed source
+    /// read, whenever this interval has passed (a wait at the tip ends for
+    /// it, and work already in flight finishes first), and right before every
+    /// append or replacement commits unless the last passing sample reported
+    /// archive storage. It commits no chain updates while the node's retained
+    /// block bodies do not reach the store's recovery floor. `None` skips the
+    /// check, for sources that report no storage mode.
     pub retained_history_check_interval: Option<Duration>,
 }
 
@@ -215,6 +218,33 @@ where
             );
         }
         tip_confirmation_after_switch(switch)
+    }
+
+    /// Waits `interval` while the node's retained history holds the writer,
+    /// applying control commands, mempool and maintenance writes included, as
+    /// they arrive. Returns `true` on cancellation.
+    async fn wait_while_holding(
+        &self,
+        store: &mut RocksDbCanonicalStore,
+        control: &mut ControlInbox,
+        tip_confirmation: TipConfirmation,
+        interval: Duration,
+    ) -> bool {
+        let recheck = tokio::time::sleep(interval);
+        tokio::pin!(recheck);
+        loop {
+            tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => return true,
+                () = &mut recheck => return false,
+                command = control.next_command() => {
+                    // A yield asks for canonical work, which a hold has none
+                    // of, so the wait continues.
+                    let _scheduling =
+                        apply_following_canonical_control_command(store, command, tip_confirmation);
+                }
+            }
+        }
     }
 
     async fn wait_at_tip(
@@ -687,7 +717,7 @@ where
 
         let retained_history_gate = retained_history
             .as_ref()
-            .map_or(RetainedHistoryGate::Off, RetainedHistoryCheck::gate);
+            .map_or(RetainedHistoryGate::NotDue, RetainedHistoryCheck::gate);
         let Some(prepared) = control
             .serve_reads_until(
                 &store,
@@ -759,22 +789,9 @@ where
             Err(error) => return Err(error),
         };
         source_outage = None;
-        if let Some(check) = retained_history.as_mut() {
-            match &prepared {
-                FollowIteration::RetainedHistoryShortfall(shortfall) => {
-                    check.hold(*shortfall, follower.readiness, &store);
-                }
-                // An append or replacement always carries a check made after
-                // its reads, and an at-tip iteration one when it was due.
-                FollowIteration::Append { .. } | FollowIteration::Replacement { .. } => {
-                    check.passed();
-                }
-                FollowIteration::AtTip { .. } => {
-                    if retained_history_gate == RetainedHistoryGate::Due {
-                        check.passed();
-                    }
-                }
-            }
+        let (prepared, due_sample) = prepared;
+        if let (Some(check), Some(archive)) = (retained_history.as_mut(), due_sample) {
+            check.passed(archive);
         }
 
         // Preparation is read-only. Shutdown at this boundary must preserve
@@ -787,21 +804,58 @@ where
             return Ok(store);
         }
 
-        match prepared {
-            FollowIteration::RetainedHistoryShortfall(_) => {
-                let interval = retained_history
+        // The last check runs after the drain, so no control write, such as
+        // an owner checkpoint, runs between the node's answer and the commit.
+        let prepared = match prepared {
+            iteration @ (FollowIteration::Append { .. } | FollowIteration::Replacement { .. })
+                if retained_history
                     .as_ref()
-                    .map_or(follower.config.poll_interval, |check| check.interval);
-                let cancelled = control
-                    .serve_reads_until(&store, tip_confirmation, async {
-                        tokio::select! {
-                            biased;
-                            () = follower.cancel.cancelled() => true,
-                            () = tokio::time::sleep(interval) => false,
+                    .is_some_and(RetainedHistoryCheck::checks_before_commit) =>
+            {
+                let settled_tip = store.append_anchor()?.settled_tip();
+                match control
+                    .serve_reads_until(
+                        &store,
+                        tip_confirmation,
+                        retained_history_sample(&store, &follower, settled_tip),
+                    )
+                    .await
+                {
+                    Ok(sample) => match sample.shortfall {
+                        Some(shortfall) => FollowIteration::RetainedHistoryShortfall(shortfall),
+                        None => {
+                            if let Some(check) = retained_history.as_mut() {
+                                check.passed(sample.archive);
+                            }
+                            iteration
                         }
-                    })
-                    .await;
-                if cancelled {
+                    },
+                    // The next iteration checks first and recovers from the
+                    // failure as from any source read.
+                    Err(CanonicalFollowError::Source(_)) => {
+                        if let Some(check) = retained_history.as_mut() {
+                            check.require_now();
+                        }
+                        continue;
+                    }
+                    Err(CanonicalFollowError::Cancelled) => return Ok(store),
+                    Err(error) => return Err(error),
+                }
+            }
+            iteration => iteration,
+        };
+
+        match prepared {
+            FollowIteration::RetainedHistoryShortfall(shortfall) => {
+                let Some(check) = retained_history.as_mut() else {
+                    continue;
+                };
+                check.hold(shortfall, follower.readiness, &store);
+                let interval = check.interval;
+                if follower
+                    .wait_while_holding(&mut store, &mut control, tip_confirmation, interval)
+                    .await
+                {
                     return Ok(store);
                 }
             }
@@ -1051,6 +1105,15 @@ struct RetainedHistoryCheck {
     interval: Duration,
     next_check: tokio::time::Instant,
     holding: Option<RetainedHistoryShortfall>,
+    /// Whether the last passing sample reported archive storage.
+    ///
+    /// Commits reuse an archive sample until the next due check instead of
+    /// asking the node before each one. An archive keeps every body, and it
+    /// can only start pruning by restarting in pruned mode, which the next
+    /// due check, at most one interval later, finds. A failed read or a
+    /// switch clears the sample, so a node that went away and came back is
+    /// checked before its next commit.
+    last_sample_archive: bool,
 }
 
 impl RetainedHistoryCheck {
@@ -1059,6 +1122,7 @@ impl RetainedHistoryCheck {
             interval,
             next_check: tokio::time::Instant::now(),
             holding: None,
+            last_sample_archive: false,
         }
     }
 
@@ -1066,15 +1130,23 @@ impl RetainedHistoryCheck {
         if tokio::time::Instant::now() >= self.next_check {
             RetainedHistoryGate::Due
         } else {
-            RetainedHistoryGate::BeforeCommit
+            RetainedHistoryGate::NotDue
         }
     }
 
     fn require_now(&mut self) {
         self.next_check = tokio::time::Instant::now();
+        self.last_sample_archive = false;
     }
 
-    fn passed(&mut self) {
+    /// Whether an append or replacement needs a sample taken right before
+    /// it commits.
+    const fn checks_before_commit(&self) -> bool {
+        !self.last_sample_archive
+    }
+
+    fn passed(&mut self, archive: bool) {
+        self.last_sample_archive = archive;
         if let Some(shortfall) = self.holding.take() {
             tracing::info!(
                 target: "zinder::ingest",
@@ -1122,20 +1194,26 @@ impl RetainedHistoryCheck {
         }
         self.holding = Some(shortfall);
         self.next_check = tokio::time::Instant::now();
+        self.last_sample_archive = false;
     }
 }
 
-/// When an iteration checks its node's retained history.
+/// Whether an iteration checks its node's retained history before it reads
+/// anything else.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RetainedHistoryGate {
-    /// The follower runs no retained-history check.
-    Off,
-    /// The cadence is due: check before reading anything else, and again
-    /// before an append or replacement commits.
+    /// No check is due, or the follower runs none.
+    NotDue,
+    /// The cadence is due.
     Due,
-    /// Check only before an append or replacement commits, so every commit
-    /// rests on evidence read after its blocks were.
-    BeforeCommit,
+}
+
+/// One answer of the node's storage mode against the store's floor.
+struct RetainedHistorySample {
+    /// What keeps the writer from following, when anything does.
+    shortfall: Option<RetainedHistoryShortfall>,
+    /// Whether the node reported archive storage.
+    archive: bool,
 }
 
 /// Reads the node's storage mode and returns the shortfall that keeps the
@@ -1145,11 +1223,11 @@ enum RetainedHistoryGate {
 /// A node that stops reporting its storage mode proves nothing about its
 /// history, so it holds the writer too. A failed read is a source failure
 /// the follower recovers from like any other.
-async fn retained_history_shortfall<Source>(
+async fn retained_history_sample<Source>(
     store: &RocksDbCanonicalStore,
     follower: &CanonicalFollower<'_, Source>,
     settled_tip: BlockId,
-) -> Result<Option<RetainedHistoryShortfall>, CanonicalFollowError>
+) -> Result<RetainedHistorySample, CanonicalFollowError>
 where
     Source: NodeSource,
 {
@@ -1160,59 +1238,54 @@ where
     )
     .await?;
     let required_recovery_floor = store_recovery_floor(store, settled_tip);
-    Ok(
-        match RetainedHistoryRequirement::RecoveryFloor(required_recovery_floor)
-            .verdict(storage_mode)
-        {
-            RetainedHistoryVerdict::Covered => None,
-            RetainedHistoryVerdict::Shortfall(shortfall) => Some(shortfall),
-            RetainedHistoryVerdict::PrunedWithoutStore => {
-                Some(RetainedHistoryShortfall::HorizonUnverifiable {
-                    required_recovery_floor,
-                })
-            }
-            RetainedHistoryVerdict::Unreported => {
-                Some(RetainedHistoryShortfall::StorageModeUnreported {
-                    required_recovery_floor,
-                })
-            }
-        },
-    )
+    let shortfall = match RetainedHistoryRequirement::RecoveryFloor(required_recovery_floor)
+        .verdict(storage_mode)
+    {
+        RetainedHistoryVerdict::Covered => None,
+        RetainedHistoryVerdict::Shortfall(shortfall) => Some(shortfall),
+        RetainedHistoryVerdict::PrunedWithoutStore => {
+            Some(RetainedHistoryShortfall::HorizonUnverifiable {
+                required_recovery_floor,
+            })
+        }
+        RetainedHistoryVerdict::Unreported => {
+            Some(RetainedHistoryShortfall::StorageModeUnreported {
+                required_recovery_floor,
+            })
+        }
+    };
+    Ok(RetainedHistorySample {
+        shortfall,
+        archive: storage_mode == zinder_source::NodeStorageMode::Archive,
+    })
 }
 
 /// Prepares one follow iteration under the retained-history `gate`.
 ///
 /// A due check runs before any other read, so a node short of the floor is
-/// not read from. Every append or replacement is checked again once its
-/// reads are done: the node can prune while blocks are fetched and
-/// prepared, so a commit never rests on evidence older than its blocks. The
-/// floor is the store's current one, which the commit can only raise, so a
-/// passing check also covers the floor after the commit.
+/// not read from, and its archive standing comes back with the iteration.
+/// The check right before an append or replacement commits runs in the
+/// follow loop, after the control drain.
 async fn prepare_follow_iteration<Source>(
     store: &RocksDbCanonicalStore,
     follower: &CanonicalFollower<'_, Source>,
     gate: RetainedHistoryGate,
-) -> Result<FollowIteration, CanonicalFollowError>
+) -> Result<(FollowIteration, Option<bool>), CanonicalFollowError>
 where
     Source: NodeSource,
 {
+    if gate == RetainedHistoryGate::NotDue {
+        return Ok((read_follow_iteration(store, follower).await?, None));
+    }
     let settled_tip = store.append_anchor()?.settled_tip();
-    if gate == RetainedHistoryGate::Due
-        && let Some(shortfall) = retained_history_shortfall(store, follower, settled_tip).await?
-    {
-        return Ok(FollowIteration::RetainedHistoryShortfall(shortfall));
+    let sample = retained_history_sample(store, follower, settled_tip).await?;
+    if let Some(shortfall) = sample.shortfall {
+        return Ok((FollowIteration::RetainedHistoryShortfall(shortfall), None));
     }
-    let iteration = read_follow_iteration(store, follower).await?;
-    if gate != RetainedHistoryGate::Off
-        && matches!(
-            iteration,
-            FollowIteration::Append { .. } | FollowIteration::Replacement { .. }
-        )
-        && let Some(shortfall) = retained_history_shortfall(store, follower, settled_tip).await?
-    {
-        return Ok(FollowIteration::RetainedHistoryShortfall(shortfall));
-    }
-    Ok(iteration)
+    Ok((
+        read_follow_iteration(store, follower).await?,
+        Some(sample.archive),
+    ))
 }
 
 enum FollowIteration {

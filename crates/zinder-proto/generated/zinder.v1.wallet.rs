@@ -609,7 +609,7 @@ pub struct MinedTransaction {
     /// source exists. A located body that node does not return, as a pruned
     /// node answers for a body it dropped, fails the lookup with
     /// `TRANSACTION_BODY_UNAVAILABLE` instead. The
-    /// `wallet.read.transaction_bytes_v1` capability says every body is
+    /// `wallet.read.transaction_bytes_v2` capability says every body is
     /// available: the store retains them, or that node is a verified archive
     /// now. Without it, clients still branch on presence.
     #[prost(bytes = "vec", optional, tag = "3")]

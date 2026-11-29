@@ -43,13 +43,36 @@ impl ColdTransactionSource {
     /// passes verification against the schedule and tip `reader` serves,
     /// then reports archive storage.
     ///
-    /// Anything else, a failed verification and a storage read that fails
-    /// included, clears the flag, so the evidence never outlives the node's
-    /// last answer.
+    /// Every call goes through the node's verification view and never takes
+    /// a forwarded-read slot, so foreground reads that hold every slot cannot
+    /// make a healthy archive look unverified. Any answer short of a verified
+    /// archive, a failed call included, clears the flag, so the evidence
+    /// never outlives the node's last answer.
     pub(crate) async fn refresh_archive_evidence(&self, reader: &dyn CanonicalReader) -> bool {
-        let archive = self.verify_served_tip(reader).await.is_ok()
+        use zinder_source::BroadcastNodeProbe as _;
+
+        let probe = self
+            .node
+            .verification_view()
+            .unwrap_or_else(|| self.node.clone());
+        let verified = match VerificationTarget::from_canonical(reader) {
+            Ok(target) => {
+                self.verification
+                    .verify_schedule_and_capabilities(&self.node, &target)
+                    .await
+                    .is_ok()
+                    && matches!(
+                        self.verification
+                            .holds_block(&probe, target.served_tip())
+                            .await,
+                        Ok(true)
+                    )
+            }
+            Err(_) => false,
+        };
+        let archive = verified
             && matches!(
-                self.storage_mode().await,
+                zinder_source::NodeSource::fetch_storage_mode(&probe).await,
                 Ok(zinder_source::NodeStorageMode::Archive)
             );
         let previous = self.archive_evidence.swap(archive, Ordering::AcqRel);
@@ -58,7 +81,7 @@ impl ColdTransactionSource {
                 target: "zinder::query",
                 event = "forwarded_transaction_bytes_evidence_changed",
                 archive,
-                "the node that supplies omitted transaction bodies changed its archive standing; wallet.read.transaction_bytes_v1 follows it"
+                "the node that supplies omitted transaction bodies changed its archive standing; wallet.read.transaction_bytes_v2 follows it"
             );
         }
         archive
@@ -92,14 +115,6 @@ impl ColdTransactionSource {
                 },
             )
             .await
-    }
-
-    /// Reads the storage mode the node reports.
-    pub(crate) async fn storage_mode(
-        &self,
-    ) -> Result<zinder_source::NodeStorageMode, zinder_source::SourceError> {
-        use zinder_source::NodeSource as _;
-        self.node.fetch_storage_mode().await
     }
 
     /// Returns the cached verified bytes of `mined` without contacting the node.
@@ -612,6 +627,16 @@ mod tests {
         tip: BlockId,
         fetch: JsonRpcStub,
     ) -> Result<JsonRpcTestServer> {
+        cold_fetch_node_reporting(schedule, tip, fetch, json!({}))
+    }
+
+    /// [`cold_fetch_node`] whose `getblockchaininfo` also carries `storage`.
+    fn cold_fetch_node_reporting(
+        schedule: &NetworkUpgradeActivations,
+        tip: BlockId,
+        fetch: JsonRpcStub,
+        storage: serde_json::Value,
+    ) -> Result<JsonRpcTestServer> {
         let upgrades: serde_json::Map<_, _> = schedule
             .activations()
             .iter()
@@ -627,12 +652,85 @@ mod tests {
             method("rpc.discover").reply_with(|_| {
                 RpcReply::result(json!({"methods": [{"name": "sendrawtransaction"}]}))
             }),
-            method("getblockchaininfo")
-                .reply_with(move |_| RpcReply::result(json!({"upgrades": upgrades}))),
+            method("getblockchaininfo").reply_with(move |_| {
+                let mut blockchain_info = json!({"upgrades": upgrades});
+                if let (Some(fields), Some(storage)) =
+                    (blockchain_info.as_object_mut(), storage.as_object())
+                {
+                    fields.extend(storage.clone());
+                }
+                RpcReply::result(blockchain_info)
+            }),
             method("getblockhash")
                 .reply_with(move |_| RpcReply::result(json!(encode_rpc_block_hash_hex(tip.hash)))),
             fetch,
         ])
+    }
+
+    /// Foreground reads that hold every transaction slot do not withdraw
+    /// transaction-byte support from a healthy archive.
+    ///
+    /// The evidence refresh calls the node through its verification view, so
+    /// it never waits on, or is refused by, the forwarded-read budget.
+    #[tokio::test]
+    async fn saturated_transaction_reads_leave_archive_evidence_standing() -> Result<()> {
+        let (_store, reader, schedule) = cold_fetch_fixture()?;
+        let tip = reader.event_fence().visible_tip();
+        let (entered, mut calls) = mpsc::unbounded_channel();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let stub = blocked_transaction_stub(tip, String::new(), entered, Arc::clone(&gate));
+        let node =
+            cold_fetch_node_reporting(&schedule, tip, stub, json!({"blocks": 1, "pruned": false}))?;
+        // Two node-call slots give transaction lookups one slot and, at one
+        // waiter per slot, one waiting place; the wait is 50 ms.
+        let limit = ForwardedReadLimit::new(crate::ForwardedReadConfig::resolve(
+            Some(2),
+            Some(50),
+            Some(1),
+            None,
+        )?);
+        let source = Arc::new(ColdTransactionSource::new(
+            ZebraJsonRpcSource::new(
+                Network::ZcashRegtest,
+                node.url(),
+                NodeAuth::None,
+                Duration::from_secs(20),
+            )?,
+            limit.clone(),
+        ));
+        assert!(source.refresh_archive_evidence(reader.as_ref()).await);
+        let location = TransactionLocation {
+            serialized_bytes_sha256: Some(
+                SerializedBytesDigest::from_serialized_bytes(&[0x55]).as_bytes(),
+            ),
+            ..TransactionLocation::new(
+                TransactionId::from_bytes([0x21; 32]),
+                tip.height,
+                tip.hash,
+                0,
+            )
+        };
+        let stalled = {
+            let (source, reader) = (Arc::clone(&source), Arc::clone(&reader));
+            tokio::spawn(async move { source.fetch(reader.as_ref(), location).await })
+        };
+        timeout(Duration::from_secs(10), calls.recv())
+            .await?
+            .ok_or_else(|| eyre!("node never received the stalled read"))?;
+        assert_eq!(limit.node_call_counts(ForwardedReadKind::Transaction).0, 1);
+
+        let still_archive = source.refresh_archive_evidence(reader.as_ref()).await;
+
+        let (released, ready) = &*gate;
+        *released.lock() = true;
+        ready.notify_all();
+        stalled.await??;
+        assert!(
+            still_archive,
+            "saturated reads withdrew the archive evidence"
+        );
+        assert!(source.archive_evidence().load(Ordering::Acquire));
+        Ok(())
     }
 
     #[tokio::test]

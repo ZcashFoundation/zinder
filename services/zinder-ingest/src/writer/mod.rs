@@ -97,12 +97,12 @@ pub enum CanonicalWriterError {
         /// Earliest height retained by the admitted READY store.
         actual_first_available_height: BlockHeight,
     },
-    /// No READY store exists and the node reports pruned storage, so it
-    /// cannot supply every block construction reads.
+    /// No READY store exists and the node does not report archive storage,
+    /// so nothing shows it can supply every block construction reads.
     #[error(
-        "constructing a canonical store needs an archive node, but the node reports {storage_mode:?}"
+        "constructing a canonical store needs a node that reports archive storage, but the node reports {storage_mode:?}"
     )]
-    PrunedConstructionSource {
+    ConstructionSourceNotArchive {
         /// Storage the node reported.
         storage_mode: zinder_source::NodeStorageMode,
     },
@@ -237,7 +237,7 @@ where
     {
         return Ok(store);
     }
-    refuse_pruned_construction_source(source).await?;
+    require_archive_construction_source(source).await?;
     construct_fresh_store(
         source,
         network_upgrade_activations.as_ref(),
@@ -248,28 +248,25 @@ where
     .await
 }
 
-/// Refuses to construct a store from a node that reports pruned storage.
+/// Refuses to construct a store from a node that does not report archive
+/// storage.
 ///
 /// Construction reads every block from genesis, so only an archive node can
-/// build a store. Runtime admission already refuses a node whose discovery
-/// withholds historical block bodies; this check holds the rule for every
-/// caller that reaches construction. A node that reports no storage mode is
-/// not evidence of pruning and is left to that admission.
-async fn refuse_pruned_construction_source<Source>(
+/// build a store. This check holds the rule for every caller that reaches
+/// construction, runtime admission or not: a pruned node, a contradictory
+/// report, and a node that reports no storage mode are all refused.
+async fn require_archive_construction_source<Source>(
     source: &Source,
 ) -> Result<(), CanonicalWriterError>
 where
     Source: NodeSource,
 {
     let storage_mode = source.fetch_storage_mode().await?;
-    if matches!(
-        storage_mode,
-        zinder_source::NodeStorageMode::Pruned { .. }
-            | zinder_source::NodeStorageMode::PrunedHorizonUnverifiable
-    ) {
-        return Err(CanonicalWriterError::PrunedConstructionSource { storage_mode });
+    if storage_mode == zinder_source::NodeStorageMode::Archive {
+        Ok(())
+    } else {
+        Err(CanonicalWriterError::ConstructionSourceNotArchive { storage_mode })
     }
-    Ok(())
 }
 
 /// Reads the READY store [`admit_canonical_store`] will admit, without
@@ -1470,6 +1467,12 @@ mod tests {
 
     #[async_trait]
     impl NodeSource for GenesisSource {
+        async fn fetch_storage_mode(
+            &self,
+        ) -> Result<zinder_source::NodeStorageMode, zinder_source::SourceError> {
+            Ok(zinder_source::NodeStorageMode::Archive)
+        }
+
         fn capabilities(&self) -> NodeCapabilities {
             NodeCapabilities::new([]).unwrap_or_default()
         }
@@ -1571,10 +1574,11 @@ mod tests {
         }
     }
 
-    /// Every caller that reaches fresh construction refuses a pruned node,
-    /// even one whose horizon is zero, before it creates staging.
+    /// Every caller that reaches fresh construction refuses a node that does
+    /// not report archive storage, a pruned one with horizon zero included,
+    /// before it creates staging.
     #[tokio::test]
-    async fn fresh_construction_refuses_a_node_that_reports_pruned_storage()
+    async fn fresh_construction_refuses_a_node_that_does_not_report_archive_storage()
     -> Result<(), Box<dyn Error>> {
         let activations = Arc::new(sample_regtest_upgrade_activations());
         let directory = tempfile::tempdir()?;
@@ -1584,6 +1588,7 @@ mod tests {
                 earliest_retained_height: BlockHeight::new(0),
             },
             zinder_source::NodeStorageMode::PrunedHorizonUnverifiable,
+            zinder_source::NodeStorageMode::Unreported,
         ] {
             let config = CanonicalWriterConfig {
                 storage_path: storage_path.clone(),
@@ -1624,7 +1629,7 @@ mod tests {
             assert!(
                 matches!(
                     refusal,
-                    Err(CanonicalWriterError::PrunedConstructionSource { storage_mode: reported })
+                    Err(CanonicalWriterError::ConstructionSourceNotArchive { storage_mode: reported })
                         if reported == storage_mode
                 ),
                 "{storage_mode:?}"
@@ -1650,6 +1655,12 @@ mod tests {
 
     #[async_trait]
     impl NodeSource for LinearSource {
+        async fn fetch_storage_mode(
+            &self,
+        ) -> Result<zinder_source::NodeStorageMode, zinder_source::SourceError> {
+            Ok(zinder_source::NodeStorageMode::Archive)
+        }
+
         fn capabilities(&self) -> NodeCapabilities {
             NodeCapabilities::new([]).unwrap_or_default()
         }

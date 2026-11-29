@@ -354,6 +354,10 @@ async fn serve_query(
         reorg_window_blocks: query_config.canonical_reorg_policy.reorg_window_blocks(),
         ..WalletEndpointMetadata::default()
     };
+    // `/healthz` keeps the capabilities it starts with, so a store without
+    // transaction bodies takes its first archive sample of the byte node
+    // before the snapshot. `ServerInfo` follows later samples.
+    query.refresh_transaction_byte_evidence().await;
     let native_endpoint_capabilities = query.native_endpoint_capabilities().clone();
     let advertised_capabilities = native_endpoint_capabilities.shared_identifiers();
     let start_api_phase = StartupPhase::StartApi.start();

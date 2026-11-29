@@ -866,7 +866,7 @@ mod server_info_tests {
         WALLET_READ_COMPACT_BLOCK_RANGE_V2, WALLET_READ_FULL_BLOCK_AT_V1,
         WALLET_READ_FULL_BLOCK_RANGE_V1, WALLET_READ_NETWORK_UPGRADE_ACTIVATIONS_V1,
         WALLET_READ_SERVER_INFO_V2, WALLET_READ_SETTLED_TIP_BLOCK_V1,
-        WALLET_READ_TRANSACTION_BY_ID_V2, WALLET_READ_TRANSACTION_BYTES_V1,
+        WALLET_READ_TRANSACTION_BY_ID_V2, WALLET_READ_TRANSACTION_BYTES_V2,
         WALLET_READ_TREE_STATE_AT_HEIGHT_V2, WALLET_READ_VISIBLE_TIP_BLOCK_V1,
         WALLET_SNAPSHOT_MEMPOOL_V3,
     };
@@ -986,7 +986,7 @@ mod server_info_tests {
             assert!(lean.contains(always_supported));
         }
         for structurally_absent in [
-            WALLET_READ_TRANSACTION_BYTES_V1,
+            WALLET_READ_TRANSACTION_BYTES_V2,
             WALLET_READ_FULL_BLOCK_AT_V1,
             WALLET_READ_FULL_BLOCK_RANGE_V1,
             WALLET_BROADCAST_TRANSACTION_V1,
@@ -996,20 +996,20 @@ mod server_info_tests {
         let archive_evidence = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let with_node_bytes =
             lean.with_forwarded_transaction_bytes(std::sync::Arc::clone(&archive_evidence));
-        assert!(!with_node_bytes.contains(WALLET_READ_TRANSACTION_BYTES_V1));
+        assert!(!with_node_bytes.contains(WALLET_READ_TRANSACTION_BYTES_V2));
         archive_evidence.store(true, std::sync::atomic::Ordering::Release);
-        assert!(with_node_bytes.contains(WALLET_READ_TRANSACTION_BYTES_V1));
+        assert!(with_node_bytes.contains(WALLET_READ_TRANSACTION_BYTES_V2));
         assert!(
             with_node_bytes
                 .iter()
-                .any(|capability| capability == WALLET_READ_TRANSACTION_BYTES_V1)
+                .any(|capability| capability == WALLET_READ_TRANSACTION_BYTES_V2)
         );
         assert!(!with_node_bytes.contains(WALLET_READ_FULL_BLOCK_AT_V1));
         archive_evidence.store(false, std::sync::atomic::Ordering::Release);
         assert!(
             !with_node_bytes
                 .with_node_broadcast()
-                .contains(WALLET_READ_TRANSACTION_BYTES_V1)
+                .contains(WALLET_READ_TRANSACTION_BYTES_V2)
         );
 
         let all = NativeWalletEndpointCapabilities::for_admitted_native_wallet_query(
@@ -1022,7 +1022,7 @@ mod server_info_tests {
             WALLET_READ_FULL_BLOCK_RANGE_V1,
             WALLET_BROADCAST_TRANSACTION_V1,
             WALLET_READ_TRANSACTION_BY_ID_V2,
-            WALLET_READ_TRANSACTION_BYTES_V1,
+            WALLET_READ_TRANSACTION_BYTES_V2,
             WALLET_SNAPSHOT_MEMPOOL_V3,
             WALLET_EVENTS_MEMPOOL_V2,
         ] {

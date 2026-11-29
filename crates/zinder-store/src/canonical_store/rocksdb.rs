@@ -82,18 +82,32 @@ impl CanonicalReadyStoreSummary {
         self.reorg_policy
     }
 
-    /// Returns the summary as a writer that opens the store with `configured`
-    /// sees it.
+    /// Returns the summary as a writer that opens the store at `path` with
+    /// `configured` sees it.
     ///
     /// Opening raises the persisted window to a larger configured one, so
     /// checks made before the open, such as a node's retained history, use
-    /// the larger of the two.
-    #[must_use]
-    pub fn opened_with_reorg_policy(mut self, configured: super::CanonicalReorgPolicy) -> Self {
-        if configured.reorg_window_blocks() > self.reorg_policy.reorg_window_blocks() {
-            self.reorg_policy = configured;
+    /// the raised window.
+    ///
+    /// # Errors
+    ///
+    /// Returns the admission refusal the open itself returns when
+    /// `configured` is below the store's effective window: a window is
+    /// never lowered in place.
+    pub fn opened_with_reorg_policy(
+        mut self,
+        path: impl AsRef<Path>,
+        configured: super::CanonicalReorgPolicy,
+    ) -> Result<Self, CanonicalStoreError> {
+        if configured < self.reorg_policy {
+            return Err(reorg_policy_lowering_refused(
+                path.as_ref(),
+                self.reorg_policy,
+                configured,
+            ));
         }
-        self
+        self.reorg_policy = configured;
+        Ok(self)
     }
 
     /// Returns the visible tip of the store's READY fence.

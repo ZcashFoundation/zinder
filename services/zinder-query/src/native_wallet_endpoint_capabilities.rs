@@ -19,7 +19,7 @@ use crate::AdmittedIngestControl;
 /// admitted storage or upstream evidence.
 ///
 /// Every claim is fixed at composition except
-/// `wallet.read.transaction_bytes_v1` for a store without transaction bodies,
+/// `wallet.read.transaction_bytes_v2` for a store without transaction bodies,
 /// which follows the current evidence that the node supplying those bodies
 /// is a verified archive.
 #[derive(Clone, Debug)]
@@ -29,8 +29,29 @@ pub struct NativeWalletEndpointCapabilities {
 }
 
 impl PartialEq for NativeWalletEndpointCapabilities {
+    /// Two sets are equal when they make the same fixed claims and follow the
+    /// same evidence, or, when their evidence differs, when one snapshot of
+    /// each agrees. A set always equals itself, whatever its evidence does
+    /// between reads.
     fn eq(&self, other: &Self) -> bool {
-        self.current() == other.current()
+        if self.ordered != other.ordered {
+            return false;
+        }
+        match (
+            &self.forwarded_transaction_bytes,
+            &other.forwarded_transaction_bytes,
+        ) {
+            (None, None) => true,
+            (Some(own), Some(theirs)) if Arc::ptr_eq(own, theirs) => true,
+            (own, theirs) => {
+                let snapshot = |evidence: &Option<Arc<AtomicBool>>| {
+                    evidence
+                        .as_ref()
+                        .is_some_and(|evidence| evidence.load(Ordering::Acquire))
+                };
+                snapshot(own) == snapshot(theirs)
+            }
+        }
     }
 }
 
@@ -41,7 +62,7 @@ impl NativeWalletEndpointCapabilities {
     #[must_use]
     pub fn contains(&self, capability: &str) -> bool {
         self.ordered.contains(&capability)
-            || (capability == capabilities::WALLET_READ_TRANSACTION_BYTES_V1
+            || (capability == capabilities::WALLET_READ_TRANSACTION_BYTES_V2
                 && self.forwards_archive_transaction_bytes())
     }
 
@@ -120,7 +141,7 @@ impl NativeWalletEndpointCapabilities {
                 .contains(&capabilities::WALLET_READ_TRANSACTION_BY_ID_V2)
                 && !self
                     .ordered
-                    .contains(&capabilities::WALLET_READ_TRANSACTION_BYTES_V1))
+                    .contains(&capabilities::WALLET_READ_TRANSACTION_BYTES_V2))
             .then_some(archive_evidence),
         }
     }
@@ -139,7 +160,7 @@ impl NativeWalletEndpointCapabilities {
             Self::wallet_serving_pair_supports(capability, raw_blob_retention)
                 || (capability == capabilities::WALLET_READ_TRANSACTION_BY_ID_V2
                     && transaction_lookup_supported)
-                || (capability == capabilities::WALLET_READ_TRANSACTION_BYTES_V1
+                || (capability == capabilities::WALLET_READ_TRANSACTION_BYTES_V2
                     && transaction_lookup_supported
                     && raw_blob_retention.retains_transaction_blobs())
                 || (capability == capabilities::WALLET_SNAPSHOT_MEMPOOL_V3
