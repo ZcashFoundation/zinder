@@ -329,7 +329,7 @@ concurrency="$(jq '.resource_limits.block_prepare_concurrency' \
 [[ "$concurrency" =~ ^[1-9][0-9]*$ ]]
 ```
 
-Then run each PostgreSQL major version in its own project. Odd trials run PostgreSQL 18 first and even trials run 17 first, because the campaign validator requires the first version to alternate. Pass the version's image pin from the env example, build once, and attach every reader configuration to its own copy of the build database. The build ends with `VACUUM (FREEZE)` of its tables, so autovacuum of the template does not run during the attach runs, and each attach run waits until no vacuum runs in the cluster. The `PgBouncer` service forwards any database name and answers its health check from the admin console, so nothing holds a connection to the template:
+Then run each PostgreSQL major version in its own project. Odd trials run PostgreSQL 18 first and even trials run 17 first, because the campaign validator requires the first version to alternate. Pass the version's image pin from the env example, build once, and attach every reader configuration to its own copy of the build database. The build ends with `VACUUM (FREEZE)` of its tables, so autovacuum of the template does not run during the attach runs, and each attach run waits until no vacuum runs in the cluster. The `PgBouncer` service forwards any database name and answers its health check from the admin console, and the database health check probes the `postgres` database, so nothing holds a connection to the template:
 
 ```bash
 run_postgres_version() {
