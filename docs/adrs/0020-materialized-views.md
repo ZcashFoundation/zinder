@@ -123,11 +123,12 @@ this one, or [ADR-0019](0019-explorer-plane.md) for Explorer paging.
    and the event cursor those views advance to. Each batch reads the blocks
    at its heights from canonical storage at the admitted fence and applies
    whole heights in height order; when a height cannot be read, the batch
-   writes nothing and replay retries. When canonical storage has replaced the
-   branch a retained event named, those heights hold the replacing blocks:
-   the batch applies them under the event's target, and the later reorg
-   event reverts and reapplies them (decision 9). Reading each event's own
-   branch is planned in [#812](https://github.com/ZcashFoundation/zinder/issues/812).
+   writes nothing and replay retries. Replay applies a retained event only
+   while its target tip is canonical at the admitted fence, so the heights it
+   reads hold that event's branch. Without a transition record, when the next
+   retained event's target tip is not canonical, replay applies no retained
+   event and recovers from canonical heights (decision 8). A record keeps the
+   rules of decision 7.
    The first batch of a reverting transition removes every reverted row, from
    view-local rows and undo, in the same write that applies the first
    replacement heights. Every batch but the last writes, in the same write as
@@ -188,9 +189,9 @@ this one, or [ADR-0019](0019-explorer-plane.md) for Explorer paging.
    [Explorer runbook](../runbooks/deploying-on-a-vm.md#add-the-explorer)
    describes. A revert that needs a missing undo row also fails without
    writing, so the views keep the state of their last batch. Without a
-   record, when retained events no longer cover the views' cursor or the
-   views have no unanimous cursor, the materializer checks the newest block
-   the views applied: when it is canonical, it applies the canonical heights
+   record, when retained events no longer cover the views' cursor, the views
+   have no unanimous cursor, or the next retained event's target tip is not
+   canonical, the materializer checks the newest block the views applied: when it is canonical, it applies the canonical heights
    above it toward a target at its admitted fence; when it was replaced, it
    reverts the reorg window below it and reapplies from canonical heights.
    That trusts the newest applied block for every row below it.
@@ -343,6 +344,11 @@ observes in this layer.
   restart's next transition is synthetic, starts at 106 without a revert,
   does not match the record, and continues toward 111 with the record's
   dirty height; the result equals a fresh store at 111.
+- **An append on a replaced branch.** The views hold A through 104, a
+  retained append names A105, and a reorg has replaced A104 and A105 before
+  the views apply either. Replay applies neither retained event, recovers
+  from canonical heights, and never writes the replacing branch's rows above
+  A's; the result equals a fresh store on the replacing branch.
 - **A reorg settled while the materializer was paused.** When the
   replacement's blocks are readable at the admitted fence and the displaced
   rows' undo is present, the views revert the displaced rows and equal a
