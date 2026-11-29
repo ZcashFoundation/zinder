@@ -96,7 +96,9 @@ network. The `proto breaking` job runs all three before comparing contracts.
 ### PostgreSQL gate
 
 The URL must name a fresh database, because the test leaves its schema in
-place and then checks that reuse is rejected.
+place and then checks that reuse is rejected. Connect as a superuser: the
+tier creates and drops a temporary role to check that a run refuses a role
+that cannot list `pg_wal` or run `CHECKPOINT`.
 [Storage benchmark environment](../../deploy/storage-benchmark.md#run-the-postgresql-driver-integration-gate)
 shows how to start and remove that database.
 
@@ -104,6 +106,15 @@ shows how to start and remove that database.
 ZINDER_TEST_POSTGRES_DATABASE_URL='postgresql://zinder_bench:zinder_bench_local_only@127.0.0.1:55432/zinder_bench' \
   cargo nextest run -p zinder-bench --profile=ci-postgres --run-ignored=all
 ```
+
+Set `ZINDER_TEST_POSTGRES_READER_DATABASE_URL` to a `PgBouncer` endpoint in
+`pool_mode = transaction` in front of the same database to run the segmented
+readers through the pooler, and set `ZINDER_TEST_POSTGRES_POOLER_ADMIN_DATABASE_URL`
+to that pooler's admin console (database `pgbouncer`, a user in
+`admin_users`). A pooled run needs the admin console to confirm that every
+reader connects through the pooler and to record its settings. CI runs the gate three times: against PostgreSQL
+18 directly, against PostgreSQL 18 through `PgBouncer`, and against
+PostgreSQL 17 directly.
 
 #### Containerized stateless-topology testing ground
 
