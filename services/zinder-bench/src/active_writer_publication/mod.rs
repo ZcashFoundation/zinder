@@ -25,7 +25,9 @@ mod trace;
 
 use std::{num::NonZeroU32, path::PathBuf, time::Duration};
 
-pub use live_tail_reuse::{LiveTailReuseConfig, LiveTailReuseReport, run_live_tail_reuse};
+pub use live_tail_reuse::{
+    LIVE_TAIL_REUSE_FORMAT_VERSION, LiveTailReuseConfig, LiveTailReuseReport, run_live_tail_reuse,
+};
 pub use report::{
     ACTIVE_WRITER_PUBLICATION_CONTRACT, ACTIVE_WRITER_PUBLICATION_FORMAT_VERSION,
     ActiveWriterPublicationReport, ByteParityReport, DifferentialBaselines, IngestStageMetrics,

@@ -104,7 +104,8 @@ impl GeneratedChain {
         Self::build_with_tip_variant(spec, None)
     }
 
-    /// Generates the same prefix with independently seeded tip ciphertexts.
+    /// Generates the same prefix, then changes the first 32 ciphertext bytes
+    /// of each Orchard action at the replacement tip and adds one action.
     pub(super) fn build_with_replacement_tip(spec: ChainSpecConfig) -> Result<Self, BenchError> {
         let actions = spec
             .dense_orchard_actions_per_tx

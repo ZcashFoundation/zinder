@@ -1600,12 +1600,13 @@ raw wire-byte SHA-256 parity validated by
 
 ## Measure shielded live-tail reuse across generations
 
-`zinder-bench live-tail-reuse` measures a single loopback lightwalletd wallet
-listener after three Regtest appends and a same-height tip replacement. It
-builds disposable canonical and wallet stores from a deterministic Orchard
-fixture. The replacement tip uses a separate ciphertext seed. Each
-directional RPC is compared byte-for-byte with the canonical writer's
-shielded frames, including the replacement block.
+`zinder-bench live-tail-reuse` measures sequential requests from one loopback
+lightwalletd client after three Regtest appends and a same-height tip
+replacement. The `TwoGenWalletPairPublisher` benchmark replica publishes the
+canonical and wallet reader pair. The replacement tip changes the first 32
+of the 52 compact ciphertext bytes at existing Orchard action positions and
+adds one action. Each directional RPC is compared byte-for-byte with the
+canonical writer's shielded frames.
 
 ```bash
 zinder-bench live-tail-reuse \
@@ -1623,11 +1624,21 @@ leg, and any subsequent bidirectional repeats. Eight earlier blocks provide a
 disjoint control. `--request-timeout-secs` bounds opening and consuming each
 range RPC, with a default of 30 seconds.
 
-The JSON records the preparation and commit, canonical oracle read, wallet
-projection, and reader publication intervals separately from the RPC. The RPC
-samples include first-frame time, completion time, process CPU time, payload
-bytes, and the delta in canonical RocksDB MultiGet keys, which can include
-speculative keys beyond the current chunk. Single-height probes after the
-measured requests count the frames that required no MultiGet keys. Their
-framed bytes exclude cache bookkeeping. Process CPU includes both the listener
-and its loopback client.
+The JSON includes `report_format_version: 1` and records the preparation and
+commit, canonical oracle read, wallet projection, and reader publication
+intervals separately from the RPC. Per-RPC samples include first-frame time,
+completion time, process CPU time, payload bytes, and canonical RocksDB
+MultiGet key deltas. With one client reading sequentially, the delta shows
+whether a request issued any MultiGet keys. A positive delta cannot distinguish
+a fill from cap fallback and may include speculative keys beyond the current
+chunk. Dedicated
+`LiveTailShieldedCache` counters are a follow-up for #472. Single-height
+cache-witness probes after the measured requests count retained frames by
+zero MultiGet keys. Reported framed bytes exclude cache bookkeeping.
+
+Process CPU includes the listener, client, and background work such as RocksDB
+flushes and compaction. The default probes immediately after publication. Set
+`--post-publication-idle-millis` to record elapsed wall time and process CPU
+with no range RPC before each generation's first request. This sample can
+show background activity during the interval. Measuring break-even requires
+a matched cache-disabled arm.

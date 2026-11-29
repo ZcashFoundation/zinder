@@ -1,6 +1,7 @@
 //! Sequential shielded range probes across published wallet reader generations.
 
 use std::{
+    future::Future,
     num::NonZeroU32,
     path::PathBuf,
     sync::Arc,
@@ -47,6 +48,9 @@ const REORG_WINDOW: u32 = 48;
 const HISTORICAL_START: u32 = 2;
 const HISTORICAL_END: u32 = 9;
 
+/// The first versioned JSON layout for the live-tail reuse report.
+pub const LIVE_TAIL_REUSE_FORMAT_VERSION: u32 = 1;
+
 /// Workload for the shielded live-tail reuse benchmark.
 #[derive(Clone, Debug)]
 pub struct LiveTailReuseConfig {
@@ -60,6 +64,8 @@ pub struct LiveTailReuseConfig {
     pub orchard_actions: NonZeroU32,
     /// Deadline to open a range and read it through EOF.
     pub request_timeout: Duration,
+    /// Idle observation after each publication, or zero to probe immediately.
+    pub post_publication_idle: Duration,
     /// Parent directory for disposable stores.
     pub scratch_dir: Option<PathBuf>,
 }
@@ -67,11 +73,13 @@ pub struct LiveTailReuseConfig {
 /// Observations from three append generations and one same-height tip replacement.
 #[derive(Debug, Serialize)]
 pub struct LiveTailReuseReport {
+    report_format_version: u32,
     window_blocks: u32,
     rounds: NonZeroU32,
     descending_first: bool,
     orchard_actions: NonZeroU32,
     request_timeout_secs: f64,
+    post_publication_idle_ns: u64,
     generations: Vec<Generation>,
 }
 
@@ -85,10 +93,17 @@ struct Generation {
     oracle_ns: u64,
     projector_ns: u64,
     publication_ns: u64,
+    post_publication_idle: Option<IdleSample>,
     requests: Vec<RangeSample>,
     historical: RangeSample,
     cached_framed_bytes: usize,
     cached_frames: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct IdleSample {
+    elapsed_ns: u64,
+    process_cpu_ns: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -161,11 +176,13 @@ pub async fn run_live_tail_reuse(
         }
     };
     Ok(LiveTailReuseReport {
+        report_format_version: LIVE_TAIL_REUSE_FORMAT_VERSION,
         window_blocks: config.window_blocks,
         rounds: config.rounds,
         descending_first: config.descending_first,
         orchard_actions: config.orchard_actions,
         request_timeout_secs: config.request_timeout.as_secs_f64(),
+        post_publication_idle_ns: nanoseconds(config.post_publication_idle),
         generations,
     })
 }
@@ -277,6 +294,7 @@ impl TrialStores {
             let expected = oracle(&writer, floor, top)?;
             let oracle_ns = nanoseconds(clock.elapsed());
             let (projector_ns, publication_ns) = self.publish(reader.publisher, fence).await?;
+            let post_publication_idle = observe_idle(config.post_publication_idle).await;
             let requests = reader.rounds(config, floor, top, &expected).await?;
             let historical = reader
                 .sample(HISTORICAL_END, HISTORICAL_START, &historical)
@@ -292,6 +310,7 @@ impl TrialStores {
                 oracle_ns,
                 projector_ns,
                 publication_ns,
+                post_publication_idle,
                 requests,
                 historical,
                 cached_frames,
@@ -521,7 +540,7 @@ async fn read_frames(
     expected_frames: usize,
     started: Instant,
 ) -> Result<(Vec<Bytes>, u64), BenchError> {
-    tokio::time::timeout(request_timeout, async {
+    range_deadline(request_timeout, (start, end), async {
         let mut frames = Vec::with_capacity(expected_frames);
         let mut stream = open_raw_block_range(grpc, start, end).await?;
         let mut first_frame_ns = None;
@@ -543,11 +562,31 @@ async fn read_frames(
         Ok((frames, first_frame_ns))
     })
     .await
-    .map_err(|_| {
+}
+
+async fn range_deadline<T>(
+    timeout: Duration,
+    (start, end): (u32, u32),
+    request: impl Future<Output = Result<T, BenchError>>,
+) -> Result<T, BenchError> {
+    tokio::time::timeout(timeout, request).await.map_err(|_| {
         BenchError::canonical_read(format!(
-            "GetBlockRange({start}:{end}) exceeded its {request_timeout:?} deadline"
+            "GetBlockRange({start}:{end}) exceeded its {timeout:?} deadline"
         ))
     })?
+}
+
+async fn observe_idle(duration: Duration) -> Option<IdleSample> {
+    if duration.is_zero() {
+        return None;
+    }
+    let cpu_before = process_cpu_ns();
+    let started = Instant::now();
+    tokio::time::sleep(duration).await;
+    Some(IdleSample {
+        elapsed_ns: nanoseconds(started.elapsed()),
+        process_cpu_ns: process_cpu_ns().saturating_sub(cpu_before),
+    })
 }
 
 fn nanoseconds(duration: std::time::Duration) -> u64 {
@@ -572,8 +611,24 @@ mod tests {
             descending_first: true,
             orchard_actions: NonZeroU32::new(2).unwrap_or(NonZeroU32::MIN),
             request_timeout: Duration::from_secs(30),
+            post_publication_idle: Duration::ZERO,
             scratch_dir: None,
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn range_deadline_bounds_a_stalled_request() -> Result<(), BenchError> {
+        let timeout = Duration::from_millis(20);
+        let started = tokio::time::Instant::now();
+        let result = range_deadline(timeout, (1, 2), std::future::pending::<Result<(), _>>()).await;
+        let Err(error) = result else {
+            return Err(BenchError::canonical_read(
+                "expected the stalled request to time out",
+            ));
+        };
+        assert!(error.to_string().contains("exceeded its 20ms deadline"));
+        assert_eq!(started.elapsed(), timeout);
+        Ok(())
     }
 
     #[test]
@@ -607,9 +662,23 @@ mod tests {
     #[tokio::test]
     async fn tip_replays_refill_after_append_and_same_height_replacement() -> Result<(), BenchError>
     {
-        let report = Box::pin(run_live_tail_reuse(&fixture_config())).await?;
+        let config = LiveTailReuseConfig {
+            post_publication_idle: Duration::from_millis(10),
+            ..fixture_config()
+        };
+        let report = Box::pin(run_live_tail_reuse(&config)).await?;
+        let json = serde_json::to_value(&report)?;
+        assert_eq!(
+            json["report_format_version"],
+            LIVE_TAIL_REUSE_FORMAT_VERSION
+        );
+        assert_eq!(json["post_publication_idle_ns"], 10_000_000);
         assert_eq!(report.generations.len(), 4);
         for (index, generation) in report.generations.iter().enumerate() {
+            let idle = generation.post_publication_idle.as_ref().ok_or_else(|| {
+                BenchError::canonical_read("expected a post-publication idle sample")
+            })?;
+            assert!(idle.elapsed_ns >= report.post_publication_idle_ns);
             let [cold, warm] = generation.requests.as_slice() else {
                 return Err(BenchError::canonical_read(
                     "expected one bidirectional round",
@@ -636,7 +705,3 @@ mod tests {
         Ok(())
     }
 }
-
-#[cfg(test)]
-#[path = "tests/live_tail_transport.rs"]
-mod transport_tests;
