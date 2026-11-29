@@ -618,6 +618,10 @@ impl<'build> RankingBuild<'build> {
                 let page = replay_page(next_height(through)?, goal, limits.batch_blocks)?;
                 let blocks = self.read_page(page)?;
                 let _write_guard = materialized_view_write_guard();
+                // Reading the page and waiting for the lock can outlast admission.
+                if pass.yields() {
+                    return Ok(self.paused_at(through));
+                }
                 TransparentAddressRankingConsumer::write_snapshot_tail_blocks(
                     &self.tailer.materialized_view_store,
                     self.generation,

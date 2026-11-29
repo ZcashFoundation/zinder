@@ -1255,13 +1255,18 @@ impl MaterializedViewTailer {
         // metadata-only completion of a transition with no heights left.
         let resume = self.resume_point(canonical, transition)?;
         if committed.start > committed.end {
-            self.dispatch_page(
+            let written = self.dispatch_page(
+                pass,
                 transition,
                 committed,
                 &HashMap::new(),
                 ChainEventWriteProgress::Complete,
             )?;
-            return Ok(TransitionOutcome::Completed);
+            return Ok(if written {
+                TransitionOutcome::Completed
+            } else {
+                TransitionOutcome::Yielded
+            });
         }
         // A revert applies on the first page, so a reverting transition
         // dispatches that page before it may wait.
@@ -1313,7 +1318,12 @@ impl MaterializedViewTailer {
                     })
                 })
                 .transpose()?;
-            self.dispatch_page(
+            // Hydration can take long enough for admission to close.
+            if pass.yields() {
+                return Ok(TransitionOutcome::Yielded);
+            }
+            let written = self.dispatch_page(
+                pass,
                 &transition.for_page(first_page && resume.revert_pending),
                 page,
                 &contexts,
@@ -1322,6 +1332,9 @@ impl MaterializedViewTailer {
                     ChainEventWriteProgress::Partial,
                 ),
             )?;
+            if !written {
+                return Ok(TransitionOutcome::Yielded);
+            }
             self.record_replay_progress(page.end, transition.chain_epoch.visible_tip_height);
             if pass.status_persist_is_due() {
                 self.persist_status(canonical, pass.budget.applied_state);
@@ -1408,13 +1421,16 @@ impl MaterializedViewTailer {
         Err(MaterializerError::TransitionRecordMismatch { next_height })
     }
 
+    /// Writes one page, or nothing when admission closed while the page
+    /// waited for the write lock; returns whether it wrote.
     fn dispatch_page(
         &self,
+        pass: &mut ReplayPass,
         transition: &DispatchedTransition,
         page: BlockHeightRange,
         contexts: &HashMap<BlockHeight, Arc<BlockCommitContext>>,
         progress: ChainEventWriteProgress<'_>,
-    ) -> Result<(), MaterializerError> {
+    ) -> Result<bool, MaterializerError> {
         let event = transition.page_event(page);
         let cursor = transition.cursor.as_bytes();
         let inputs = ChainEventDispatchInputs {
@@ -1425,8 +1441,13 @@ impl MaterializedViewTailer {
             settled_tip_height: transition.chain_epoch.settled_tip_height,
         };
         let dispatch_started_at = Instant::now();
-        let dispatch_outcome =
-            dispatch_chain_event(&self.materialized_view_store, inputs, contexts, progress);
+        let dispatch_outcome = dispatch_chain_event(
+            &self.materialized_view_store,
+            inputs,
+            contexts,
+            progress,
+            &mut || !pass.yields(),
+        );
         record_materialized_view_replay_stage(
             MATERIALIZED_VIEW_REPLAY_STAGE_DISPATCH_EVENT,
             dispatch_started_at,
@@ -1629,14 +1650,21 @@ impl MaterializedViewTailer {
         drop(canonical);
     }
 
+    /// Returns whether block replay covers the visible tip, compared by block
+    /// identity so a same-height reorg keeps historical work closed until
+    /// replay applies it.
     fn replay_caught_up(
         &self,
         canonical: &RocksDbCanonicalSecondary,
     ) -> Result<bool, MaterializerError> {
-        let canonical_tip = canonical.chain_epoch()?.visible_tip_height;
+        let epoch = canonical.chain_epoch()?;
         Ok(self
-            .materialized_height()?
-            .is_some_and(|indexed| indexed >= canonical_tip))
+            .materialized_view_store
+            .consumer_state(TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME)?
+            .is_some_and(|state| {
+                state.tip_height == epoch.visible_tip_height
+                    && state.tip_hash == epoch.visible_tip_hash
+            }))
     }
 }
 
@@ -2333,13 +2361,20 @@ impl ReplayPass {
 
 /// Dispatches block-keyed chain-event consumers against parsed block contexts
 /// and lets `MaterializedViewStore` own the write-batch boundary.
+///
+/// `admitted` runs after the write lock is held, so a write that waited for
+/// the lock still obeys the view-work gates; it returns whether it wrote.
 pub(crate) fn dispatch_chain_event(
     materialized_view_store: &MaterializedViewStore,
     inputs: ChainEventDispatchInputs<'_>,
     blocks: &HashMap<BlockHeight, Arc<BlockCommitContext>>,
     progress: ChainEventWriteProgress<'_>,
-) -> Result<(), MaterializerError> {
+    admitted: &mut dyn FnMut() -> bool,
+) -> Result<bool, MaterializerError> {
     let _write_guard = materialized_view_write_guard();
+    if !admitted() {
+        return Ok(false);
+    }
     let mut constructed = Vec::new();
     for selected in selected_block_consumers(materialized_view_store) {
         if selected.receives_chain_events(materialized_view_store)? {
@@ -2367,7 +2402,7 @@ pub(crate) fn dispatch_chain_event(
         MATERIALIZED_VIEW_WRITE_SOURCE_CHAIN_EVENT,
         blocks.len(),
     );
-    Ok(())
+    Ok(true)
 }
 
 fn dispatch_event_only_chain_event(
@@ -3105,6 +3140,64 @@ mod tests {
             transition.for_page(false).page_event(page),
             ChainEvent::ChainCommitted { .. }
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_write_refused_under_the_write_lock_leaves_the_store_untouched()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let store = MaterializedViewStore::open(
+            directory.path(),
+            MaterializedViewStoreOptions {
+                consumers: MaterializedViewStore::bundled_consumers(),
+                ..MaterializedViewStoreOptions::default()
+            },
+        )?;
+        let chain_epoch = chain_epoch();
+        let event = ChainEvent::ChainCommitted {
+            committed: ChainEpochCommitted {
+                chain_epoch,
+                block_range: BlockHeightRange::inclusive(BlockHeight::new(5), BlockHeight::new(4)),
+            },
+        };
+        let cursor = CanonicalEventCursor::at(9)?.as_bytes();
+        let inputs = ChainEventDispatchInputs {
+            chain_epoch,
+            chain_event: &event,
+            chain_cursor: &cursor,
+            event_sequence: 9,
+            settled_tip_height: chain_epoch.settled_tip_height,
+        };
+
+        let refused = dispatch_chain_event(
+            &store,
+            inputs,
+            &HashMap::new(),
+            ChainEventWriteProgress::Complete,
+            &mut || false,
+        )?;
+        assert!(
+            !refused,
+            "admission closed while the write waited for the lock"
+        );
+        assert_eq!(
+            store.get_chain_event_cursor(TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME)?,
+            None
+        );
+
+        let written = dispatch_chain_event(
+            &store,
+            inputs,
+            &HashMap::new(),
+            ChainEventWriteProgress::Complete,
+            &mut || true,
+        )?;
+        assert!(written);
+        assert_eq!(
+            store.get_chain_event_cursor(TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME)?,
+            Some(cursor.to_vec())
+        );
         Ok(())
     }
 
