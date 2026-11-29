@@ -17,7 +17,8 @@ use zinder_core::{
     BlockHash, BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest,
     CanonicalBlockFactsSequenceDigestVersion, CommitmentTreeAccumulator, CommitmentTreeCheckpoint,
     CommitmentTreeFrontier, Network, NetworkUpgradeActivations,
-    NetworkUpgradeActivationsFingerprintVersion, decode_canonical_block_replay,
+    NetworkUpgradeActivationsFingerprintVersion, ShieldedProtocol, SubtreeRootArtifact,
+    SubtreeRootHash, SubtreeRootIndex, decode_canonical_block_replay,
     wire::{decode_internal_block_hash, encode_internal_block_hash},
 };
 use zinder_ingest::CommitmentTreeSizes;
@@ -119,7 +120,6 @@ impl BuildFixtureIdentity {
 /// Row totals and segment bounds an attached build already holds.
 struct PersistedBuildState {
     totals: PersistedChainTotals,
-    subtree_roots: u64,
     max_segment_bytes: u64,
     tip_previous_hash: BlockHash,
 }
@@ -157,11 +157,16 @@ pub(super) async fn attach_built_schema(
     .await?;
     let wallet_projection =
         ProvisionalWalletProjection::from_persisted(&writer_conn.client, schema).await?;
+    let persisted_subtree_roots = read_persisted_subtree_roots(&writer_conn.client, schema).await?;
+    let new_subtree_roots = subtree_roots_after_build(
+        &persisted_subtree_roots,
+        &prepared.manifest.subtree_root_artifacts()?,
+        build.tip.height,
+    )?;
 
     claim_build(&writer_conn.client, schema, &build).await?;
     let writer_epoch = acquire_next_writer_term(&writer_conn.client, schema).await?;
-    let tip_subtree_roots = prepared.manifest.subtree_root_artifacts()?;
-    insert_subtree_roots(&mut writer_conn.client, schema, &tip_subtree_roots).await?;
+    insert_subtree_roots(&mut writer_conn.client, schema, &new_subtree_roots).await?;
     let prepare_state = attached_prepare_state(config, activations, &build, &predecessor, &state)?;
     let wal_after_attach = measure_wal_lsn(&writer_conn.client).await?;
 
@@ -185,9 +190,10 @@ pub(super) async fn attach_built_schema(
             initial_max_segment_bytes: state.max_segment_bytes,
             writer_epoch,
             prepare_state,
-            subtree_root_count: state
-                .subtree_roots
-                .saturating_add(u64::try_from(tip_subtree_roots.len()).unwrap_or(u64::MAX)),
+            subtree_root_count: u64::try_from(
+                persisted_subtree_roots.len() + new_subtree_roots.len(),
+            )
+            .unwrap_or(u64::MAX),
         },
         wal_after_bulk: wal_after_attach,
         bulk_wal_bytes: 0,
@@ -405,7 +411,6 @@ async fn read_persisted_build_state(
                 "SELECT
                     (SELECT COUNT(*) FROM {schema}.transaction_location),
                     (SELECT COUNT(*) FROM {schema}.tree_state_checkpoint),
-                    (SELECT COUNT(*) FROM {schema}.subtree_root),
                     (SELECT COALESCE(MAX(segment_byte_len), 0) FROM {schema}.canonical_settled_segment),
                     (SELECT previous_hash FROM {schema}.block_header WHERE height = $1 LIMIT 1)"
             ),
@@ -414,7 +419,7 @@ async fn read_persisted_build_state(
         .await
         .map_err(|err| postgres_error("reading attached row totals", &err))?;
     let tip_previous_hash = row
-        .get::<_, Option<&[u8]>>(4)
+        .get::<_, Option<&[u8]>>(3)
         .ok_or_else(|| candidate_error("attached schema has no block header at its tip"))
         .and_then(|bytes| {
             decode_internal_block_hash(bytes)
@@ -425,10 +430,107 @@ async fn read_persisted_build_state(
             transactions: i64_to_u64(row.get(0), "transaction_location count")?,
             tree_state_checkpoints: i64_to_u64(row.get(1), "tree_state_checkpoint count")?,
         },
-        subtree_roots: i64_to_u64(row.get(2), "subtree_root count")?,
-        max_segment_bytes: i64_to_u64(row.get(3), "max segment_byte_len")?,
+        max_segment_bytes: i64_to_u64(row.get(2), "max segment_byte_len")?,
         tip_previous_hash,
     })
+}
+
+/// Reads the subtree roots the build stored, in canonical storage order.
+async fn read_persisted_subtree_roots(
+    client: &Client,
+    schema: &str,
+) -> Result<Vec<SubtreeRootArtifact>, BenchError> {
+    let rows = client
+        .query(
+            &format!(
+                "SELECT pool, subtree_index, root_hash, completing_block_height, completing_block_hash
+                 FROM {schema}.subtree_root ORDER BY pool, subtree_index"
+            ),
+            &[],
+        )
+        .await
+        .map_err(|err| postgres_error("reading attached subtree roots", &err))?;
+    rows.iter()
+        .map(|row| {
+            let protocol = match row.get::<_, i16>(0) {
+                1 => ShieldedProtocol::Sapling,
+                2 => ShieldedProtocol::Orchard,
+                3 => ShieldedProtocol::Ironwood,
+                pool => {
+                    return Err(candidate_error(format!(
+                        "attached subtree_root has unknown pool {pool}"
+                    )));
+                }
+            };
+            let root_hash: [u8; 32] = row
+                .get::<_, &[u8]>(2)
+                .try_into()
+                .map_err(|_| candidate_error("attached subtree_root root_hash is not 32 bytes"))?;
+            let completing_block_hash = decode_internal_block_hash(row.get::<_, &[u8]>(4))
+                .map_err(|err| {
+                    candidate_error(format!("invalid attached subtree_root block hash: {err}"))
+                })?;
+            Ok(SubtreeRootArtifact::new(
+                protocol,
+                SubtreeRootIndex::new(i64_to_u32(row.get(1), "subtree_root.subtree_index")?),
+                SubtreeRootHash::from_bytes(root_hash),
+                BlockHeight::new(i64_to_u32(
+                    row.get(3),
+                    "subtree_root.completing_block_height",
+                )?),
+                completing_block_hash,
+            ))
+        })
+        .collect()
+}
+
+/// Returns the tip fixture's subtree roots that the build does not hold.
+///
+/// A fixture lists every subtree root from index 0, so the tip fixture's
+/// roots for each pool must begin with exactly the roots the build stored.
+/// Every root after that prefix must complete above the build tip.
+fn subtree_roots_after_build(
+    persisted: &[SubtreeRootArtifact],
+    tip_fixture: &[SubtreeRootArtifact],
+    build_tip: BlockHeight,
+) -> Result<Vec<SubtreeRootArtifact>, BenchError> {
+    let mut new_roots = Vec::new();
+    for protocol in [
+        ShieldedProtocol::Sapling,
+        ShieldedProtocol::Orchard,
+        ShieldedProtocol::Ironwood,
+    ] {
+        let stored: Vec<_> = persisted
+            .iter()
+            .filter(|root| root.protocol == protocol)
+            .collect();
+        let listed: Vec<_> = tip_fixture
+            .iter()
+            .filter(|root| root.protocol == protocol)
+            .collect();
+        if listed.len() < stored.len() || listed[..stored.len()] != stored[..] {
+            return Err(candidate_error(format!(
+                "the tip fixture's {protocol:?} subtree roots do not begin with the {} roots the build stored",
+                stored.len()
+            )));
+        }
+        for root in &listed[stored.len()..] {
+            if root.completing_block_height <= build_tip {
+                return Err(candidate_error(format!(
+                    "the tip fixture lists {protocol:?} subtree root {} completed at height {}, within the build, which the build did not store",
+                    root.subtree_index.value(),
+                    root.completing_block_height.value()
+                )));
+            }
+            new_roots.push((*root).clone());
+        }
+    }
+    if new_roots.len() + persisted.len() != tip_fixture.len() {
+        return Err(candidate_error(
+            "the tip fixture lists subtree roots of a pool the segmented schema does not store",
+        ));
+    }
+    Ok(new_roots)
 }
 
 /// Rebuilds the unsealed live-tail blocks from `canonical_live_tail`, so tip
@@ -581,4 +683,57 @@ fn attached_prepare_state(
                 (build.tip.height, build.tip.hash, state.tip_previous_hash),
             ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn root(protocol: ShieldedProtocol, index: u32, height: u32) -> SubtreeRootArtifact {
+        SubtreeRootArtifact::new(
+            protocol,
+            SubtreeRootIndex::new(index),
+            SubtreeRootHash::from_bytes([u8::try_from(index).unwrap_or(u8::MAX); 32]),
+            BlockHeight::new(height),
+            BlockHash::from_bytes([u8::try_from(height % 256).unwrap_or(0); 32]),
+        )
+    }
+
+    #[test]
+    fn attach_inserts_only_the_roots_completed_after_the_build() -> Result<(), BenchError> {
+        let sapling = ShieldedProtocol::Sapling;
+        let orchard = ShieldedProtocol::Orchard;
+        let persisted = [
+            root(sapling, 0, 10),
+            root(sapling, 1, 40),
+            root(orchard, 0, 30),
+        ];
+        let tip = [
+            root(sapling, 0, 10),
+            root(sapling, 1, 40),
+            root(sapling, 2, 60),
+            root(orchard, 0, 30),
+        ];
+        let build_tip = BlockHeight::new(50);
+        assert_eq!(
+            subtree_roots_after_build(&persisted, &tip, build_tip)?,
+            [root(sapling, 2, 60)]
+        );
+        assert!(subtree_roots_after_build(&persisted, &tip[..2], build_tip).is_err());
+        let tip_with_orchard_only = [root(orchard, 0, 30)];
+        assert!(subtree_roots_after_build(&persisted, &tip_with_orchard_only, build_tip).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn attach_refuses_a_tip_fixture_whose_roots_disagree_with_the_build() {
+        let sapling = ShieldedProtocol::Sapling;
+        let persisted = [root(sapling, 0, 10)];
+        let build_tip = BlockHeight::new(50);
+        let mut different = root(sapling, 0, 10);
+        different.root_hash = SubtreeRootHash::from_bytes([9; 32]);
+        assert!(subtree_roots_after_build(&persisted, &[different], build_tip).is_err());
+        let missed_in_build = [root(sapling, 0, 10), root(sapling, 1, 45)];
+        assert!(subtree_roots_after_build(&persisted, &missed_in_build, build_tip).is_err());
+    }
 }

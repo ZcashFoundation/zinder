@@ -8,7 +8,7 @@ use eyre::{Result, eyre};
 use tempfile::{TempDir, tempdir};
 use zinder_bench::{
     canonical_fixture_replay::capture_canonical_fixture_replay_plan,
-    fixture::FixtureManifest,
+    fixture::{CapturedBlockId, CapturedSubtreeRoot, FixtureManifest, SubtreeRootSet},
     postgres_segmented::{
         PostgresSegmentedConfig, PostgresSegmentedRunReport, RangeStreamingConfig,
         attach::AttachConfig,
@@ -22,12 +22,14 @@ use zinder_bench::{
 };
 use zinder_core::{
     BlockHeight, BlockHeightRange, BlockId, CommitmentTreeCheckpoint, CommitmentTreeFrontier,
-    CommitmentTreeFrontiers, NetworkUpgradeActivations, ShieldedProtocol,
+    CommitmentTreeFrontiers, Network, NetworkUpgradeActivations, ShieldedProtocol,
 };
 use zinder_source::{NodeCapabilities, NodeSource, SourceBlock, SourceError};
 use zinder_testkit::sample_regtest_upgrade_activations;
 
-use super::{fixture_compact_block_oracle, regtest_chain_blocks, write_fixture_dir};
+use super::{
+    fixture_compact_block_oracle, regtest_chain_blocks, write_fixture_dir_with_subtree_roots,
+};
 
 const DATABASE_URL_ENV: &str = "ZINDER_TEST_POSTGRES_DATABASE_URL";
 const READER_DATABASE_URL_ENV: &str = "ZINDER_TEST_POSTGRES_READER_DATABASE_URL";
@@ -98,9 +100,18 @@ async fn write_attach_fixtures() -> Result<AttachFixtures> {
         tip: tempdir()?,
         chain: tempdir()?,
     };
-    write_fixture_dir(fixtures.build.path(), build_blocks, &activations)?;
-    write_fixture_dir(fixtures.tip.path(), tip_blocks, &activations)?;
-    write_fixture_dir(fixtures.chain.path(), &blocks, &activations)?;
+    for (directory, fixture_blocks) in [
+        (fixtures.build.path(), build_blocks),
+        (fixtures.tip.path(), tip_blocks),
+        (fixtures.chain.path(), blocks.as_slice()),
+    ] {
+        write_fixture_dir_with_subtree_roots(
+            directory,
+            fixture_blocks,
+            &activations,
+            subtree_roots_before_the_chain(),
+        )?;
+    }
     let source = CheckpointSource {
         checkpoints: [build_blocks.last(), tip_blocks.last()]
             .into_iter()
@@ -110,6 +121,24 @@ async fn write_attach_fixtures() -> Result<AttachFixtures> {
     };
     capture_canonical_fixture_replay_plan(fixtures.tip.path(), &source, &activations).await?;
     Ok(fixtures)
+}
+
+/// Every fixture lists every subtree root from index 0, so the build and tip
+/// fixtures share this one. It completes below the first fixture block, where
+/// the blocks the runs hash derive no roots.
+fn subtree_roots_before_the_chain() -> SubtreeRootSet {
+    SubtreeRootSet {
+        sapling: vec![CapturedSubtreeRoot {
+            protocol: ShieldedProtocol::Sapling.rpc_pool_name().to_owned(),
+            index: 0,
+            root_hash_hex: "5a".repeat(32),
+            completing_block: CapturedBlockId {
+                height: 0,
+                hash_hex: hex::encode(Network::ZcashRegtest.genesis_hash().as_bytes()),
+            },
+        }],
+        ..SubtreeRootSet::default()
+    }
 }
 
 /// The synthetic blocks carry no shielded outputs, so every active pool's
@@ -391,6 +420,41 @@ async fn refuse_attach_to_a_different_build(
             .to_string()
             .contains("was built from fixture manifest"),
         "unexpected error: {other_fixture}"
+    );
+    refuse_attach_to_different_subtree_roots(fixtures, database_url, schema, logs).await
+}
+
+/// Refuses a build whose stored subtree roots are not the prefix the tip
+/// fixture lists, without claiming the build.
+async fn refuse_attach_to_different_subtree_roots(
+    fixtures: &AttachFixtures,
+    database_url: &str,
+    schema: &str,
+    logs: &Path,
+) -> Result<()> {
+    let conn = connect_postgres(database_url, "tampering subtree_root").await?;
+    let set_root = format!("UPDATE {schema}.subtree_root SET root_hash = $1");
+    conn.client
+        .execute(&set_root, &[&[0xa5_u8; 32].as_slice()])
+        .await?;
+    let other_roots = run_postgres_segmented_benchmark(attach_config(
+        fixtures,
+        database_url,
+        schema,
+        &logs.join("other-roots.phases.jsonl"),
+    ))
+    .await
+    .err()
+    .ok_or_else(|| eyre!("an attach run must refuse a build with other subtree roots"))?;
+    conn.client
+        .execute(&set_root, &[&[0x5a_u8; 32].as_slice()])
+        .await?;
+    close_postgres(conn).await?;
+    assert!(
+        other_roots
+            .to_string()
+            .contains("do not begin with the 1 roots the build stored"),
+        "unexpected error: {other_roots}"
     );
     Ok(())
 }
