@@ -360,8 +360,9 @@ pub(crate) struct WalletProjectionLoadConfig<'options> {
     pub(crate) accumulator_hashing_workers: NonZeroU32,
     pub(crate) scan_chunk_blocks: NonZeroU32,
     /// Receives one record per block scanned, per batch of rows written, and
-    /// per batch of records a sort's final flush or merge writes, so the build
-    /// lease can follow this phase's progress.
+    /// per batch of records a sort writes to its runs, whether it spills them
+    /// while records arrive, flushes them at the end, or merges them, so the
+    /// build lease can follow this phase's progress.
     pub(crate) progress: Option<&'options BuildProgress>,
 }
 
@@ -1247,9 +1248,8 @@ struct CanonicalScanOutcome {
 
 fn finish_canonical_scan(
     outcome: CanonicalScanOutcome,
-    outpoint_sorter: ShardedKeyPrefixSorter<OUTPOINT_EVENT_KEY_BYTES>,
+    outpoint_sorter: ShardedKeyPrefixSorter<'_, OUTPOINT_EVENT_KEY_BYTES>,
     block_hash_sink: BlockHashStageSink<'_>,
-    progress: Option<&BuildProgress>,
 ) -> Result<CompletedCanonicalScan, RocksDbWalletError> {
     let block_hash = block_hash_sink.finish()?;
     // Measure canonical_scan after flushing block_hash_by_height SSTs and
@@ -1257,7 +1257,7 @@ fn finish_canonical_scan(
     // untimed gap before outpoint_sort begins.
     let canonical_scan = outcome.scan_started.elapsed();
     let phase_started = Instant::now();
-    let sorted_outpoints = outpoint_sorter.finish_with_progress(bulk_load_progress(progress))?;
+    let sorted_outpoints = outpoint_sorter.finish()?;
     let outpoint_sort_evidence = sorted_outpoints.evidence();
     let outpoint_sort_durations = sorted_outpoints.durations();
     let outpoint_sort = phase_started.elapsed();
@@ -1298,7 +1298,8 @@ fn scan_canonical_replay_serial(
         outpoint_shards,
         config.max_outpoint_sort_memory_bytes,
         config.max_temporary_file_bytes_per_sorter,
-    )?;
+    )?
+    .with_progress(bulk_load_progress(config.progress));
     let mut retained_undo = RetainedUndo::new(
         config.supported_reorg_depth,
         config.settled_tip,
@@ -1341,7 +1342,6 @@ fn scan_canonical_replay_serial(
         },
         outpoint_sorter,
         block_hash_sink,
-        config.progress,
     )
 }
 
@@ -1365,7 +1365,8 @@ fn scan_canonical_replay_parallel(
         outpoint_shards,
         config.max_outpoint_sort_memory_bytes,
         config.max_temporary_file_bytes_per_sorter,
-    )?;
+    )?
+    .with_progress(bulk_load_progress(config.progress));
     let mut retained_undo = RetainedUndo::new(
         config.supported_reorg_depth,
         config.settled_tip,
@@ -1425,14 +1426,13 @@ fn scan_canonical_replay_parallel(
         },
         outpoint_sorter,
         block_hash_sink,
-        config.progress,
     )
 }
 
 fn scan_unsettled_suffix(
     config: WalletProjectionLoadConfig<'_>,
     slice_source: &CanonicalReplaySliceSource<'_>,
-    outpoint_sorter: &ShardedKeyPrefixSorter<OUTPOINT_EVENT_KEY_BYTES>,
+    outpoint_sorter: &ShardedKeyPrefixSorter<'_, OUTPOINT_EVENT_KEY_BYTES>,
     suffix_state: (
         &mut ParallelSettledScan,
         &mut CanonicalBlockFactsSequenceDigestBuilder,
@@ -1480,7 +1480,7 @@ fn scan_unsettled_suffix(
 )]
 fn run_parallel_settled_chunks(
     config: WalletProjectionLoadConfig<'_>,
-    outpoint_sorter: &ShardedKeyPrefixSorter<OUTPOINT_EVENT_KEY_BYTES>,
+    outpoint_sorter: &ShardedKeyPrefixSorter<'_, OUTPOINT_EVENT_KEY_BYTES>,
     slice_source: &CanonicalReplaySliceSource<'_>,
     (chunks, worker_count): (Vec<BlockHeightRange>, NonZeroU32),
     sequence_digest: &mut CanonicalBlockFactsSequenceDigestBuilder,
@@ -2019,7 +2019,8 @@ fn finish_projection_ssts_with_plan(
                 // `sorted_outpoints` closes its open run readers.
                 per_shard_merge_fan_in_cap: None,
             },
-        )?;
+        )?
+        .with_progress(bulk_load_progress(config.progress));
     let address_transaction_sorter =
         ShardedKeyPrefixSorter::<ADDRESS_TRANSACTION_KEY_BYTES>::new_with_budget(
             config.staging_path,
@@ -2030,7 +2031,8 @@ fn finish_projection_ssts_with_plan(
                 max_temporary_file_bytes: config.max_temporary_file_bytes_per_sorter,
                 per_shard_merge_fan_in_cap: None,
             },
-        )?;
+        )?
+        .with_progress(bulk_load_progress(config.progress));
     let mut accumulators =
         ConstructionAccumulators::start(config.network, config.accumulator_hashing_workers)?;
     accumulators.combine_branch(&block_hash_accumulators)?;
@@ -2196,8 +2198,8 @@ fn drain_outpoint_shards(
     config: WalletProjectionLoadConfig<'_>,
     sorted_outpoints: ShardedSortedVariableValues<OUTPOINT_EVENT_KEY_BYTES>,
     secondary_sorters: (
-        &ShardedKeyPrefixSorter<ADDRESS_UNSPENT_KEY_BYTES>,
-        &ShardedKeyPrefixSorter<ADDRESS_TRANSACTION_KEY_BYTES>,
+        &ShardedKeyPrefixSorter<'_, ADDRESS_UNSPENT_KEY_BYTES>,
+        &ShardedKeyPrefixSorter<'_, ADDRESS_TRANSACTION_KEY_BYTES>,
     ),
     branch_pool: Option<&crate::accumulator_hashing::BranchHashingPool>,
     accumulators: &mut ConstructionAccumulators,
@@ -2243,8 +2245,8 @@ fn run_parallel_outpoint_shards(
     config: WalletProjectionLoadConfig<'_>,
     shards: Vec<SortedVariableValues<OUTPOINT_EVENT_KEY_BYTES>>,
     secondary_sorters: (
-        &ShardedKeyPrefixSorter<ADDRESS_UNSPENT_KEY_BYTES>,
-        &ShardedKeyPrefixSorter<ADDRESS_TRANSACTION_KEY_BYTES>,
+        &ShardedKeyPrefixSorter<'_, ADDRESS_UNSPENT_KEY_BYTES>,
+        &ShardedKeyPrefixSorter<'_, ADDRESS_TRANSACTION_KEY_BYTES>,
     ),
     branch_hashing: Vec<Option<crate::accumulator_hashing::BranchHashingConfig>>,
     aborted: &AtomicBool,
@@ -2313,8 +2315,8 @@ fn drain_single_outpoint_shard(
     stream: SortedVariableValues<OUTPOINT_EVENT_KEY_BYTES>,
     shard_spec: OutpointShardSpec,
     secondary_sorters: (
-        &ShardedKeyPrefixSorter<ADDRESS_UNSPENT_KEY_BYTES>,
-        &ShardedKeyPrefixSorter<ADDRESS_TRANSACTION_KEY_BYTES>,
+        &ShardedKeyPrefixSorter<'_, ADDRESS_UNSPENT_KEY_BYTES>,
+        &ShardedKeyPrefixSorter<'_, ADDRESS_TRANSACTION_KEY_BYTES>,
     ),
     aborted: &AtomicBool,
 ) -> OutpointShardOutcome {
@@ -2337,8 +2339,8 @@ fn run_outpoint_shard_pipeline(
     mut stream: SortedVariableValues<OUTPOINT_EVENT_KEY_BYTES>,
     shard_spec: OutpointShardSpec,
     secondary_sorters: (
-        &ShardedKeyPrefixSorter<ADDRESS_UNSPENT_KEY_BYTES>,
-        &ShardedKeyPrefixSorter<ADDRESS_TRANSACTION_KEY_BYTES>,
+        &ShardedKeyPrefixSorter<'_, ADDRESS_UNSPENT_KEY_BYTES>,
+        &ShardedKeyPrefixSorter<'_, ADDRESS_TRANSACTION_KEY_BYTES>,
     ),
     aborted: &AtomicBool,
 ) -> Result<Option<OutpointDrainShardOutput>, RocksDbWalletError> {
@@ -2445,10 +2447,10 @@ fn combine_outpoint_shard_outputs(
     })
 }
 
-struct SecondaryDerivationSorters {
+struct SecondaryDerivationSorters<'progress> {
     shard_plan: BuildShardPlan,
-    address_index: ShardedKeyPrefixSorter<ADDRESS_UNSPENT_KEY_BYTES>,
-    address_transaction: ShardedKeyPrefixSorter<ADDRESS_TRANSACTION_KEY_BYTES>,
+    address_index: ShardedKeyPrefixSorter<'progress, ADDRESS_UNSPENT_KEY_BYTES>,
+    address_transaction: ShardedKeyPrefixSorter<'progress, ADDRESS_TRANSACTION_KEY_BYTES>,
 }
 
 struct AddressIndexBranchOutput {
@@ -2607,7 +2609,7 @@ struct AddressTxShardSpec {
 
 fn derive_secondary_address_artifacts(
     config: WalletProjectionLoadConfig<'_>,
-    sorters: SecondaryDerivationSorters,
+    sorters: SecondaryDerivationSorters<'_>,
     retained_undo: &mut RetainedUndo,
     shared: SecondaryAccumulators<'_>,
 ) -> Result<SecondaryAddressDerivationArtifacts, RocksDbWalletError> {
@@ -2682,7 +2684,7 @@ fn derive_secondary_address_artifacts(
 
 fn run_sequential_secondary_branches(
     config: WalletProjectionLoadConfig<'_>,
-    sorters: SecondaryDerivationSorters,
+    sorters: SecondaryDerivationSorters<'_>,
     undo_collector: &RetainedUndoCollector,
     tx_budget: (usize, SecondaryPhaseFanIn),
     aborted: &AtomicBool,
@@ -2732,7 +2734,7 @@ fn run_sequential_secondary_branches(
 
 fn run_concurrent_secondary_branches(
     config: WalletProjectionLoadConfig<'_>,
-    sorters: SecondaryDerivationSorters,
+    sorters: SecondaryDerivationSorters<'_>,
     undo_collector: &RetainedUndoCollector,
     hashing: ConcurrentSecondaryHashing,
     aborted: &AtomicBool,
@@ -2812,7 +2814,7 @@ fn resolve_secondary_branch_outcomes(
 
 fn run_address_index_branch(
     config: WalletProjectionLoadConfig<'_>,
-    sorter: ShardedKeyPrefixSorter<ADDRESS_UNSPENT_KEY_BYTES>,
+    sorter: ShardedKeyPrefixSorter<'_, ADDRESS_UNSPENT_KEY_BYTES>,
     budget: AddressIndexBranchBudget,
     aborted: &AtomicBool,
 ) -> SecondaryBranchOutcome<AddressIndexBranchOutput> {
@@ -2832,7 +2834,7 @@ fn run_address_index_branch(
 
 fn run_address_index_branch_inner(
     config: WalletProjectionLoadConfig<'_>,
-    sorter: ShardedKeyPrefixSorter<ADDRESS_UNSPENT_KEY_BYTES>,
+    sorter: ShardedKeyPrefixSorter<'_, ADDRESS_UNSPENT_KEY_BYTES>,
     budget: AddressIndexBranchBudget,
     aborted: &AtomicBool,
 ) -> Result<Option<AddressIndexBranchOutput>, RocksDbWalletError> {
@@ -2842,8 +2844,7 @@ fn run_address_index_branch_inner(
         merge_fan_in,
     } = budget;
     let sort_started = Instant::now();
-    let sorted_rows = sorter
-        .finish_with_per_shard_merge_fan_in(merge_fan_in, bulk_load_progress(config.progress))?;
+    let sorted_rows = sorter.finish_with_per_shard_merge_fan_in(merge_fan_in)?;
     let sort_evidence = sorted_rows.evidence();
     let sort_durations = sorted_rows.durations();
     let sort_duration = sort_started.elapsed();
@@ -2909,7 +2910,7 @@ struct AddressTxShardRunMeta {
 
 fn run_address_transaction_branch(
     config: WalletProjectionLoadConfig<'_>,
-    sorter: ShardedKeyPrefixSorter<ADDRESS_TRANSACTION_KEY_BYTES>,
+    sorter: ShardedKeyPrefixSorter<'_, ADDRESS_TRANSACTION_KEY_BYTES>,
     undo_collector: &RetainedUndoCollector,
     hashing_budget: AddressTxHashingBudget,
     aborted: &AtomicBool,
@@ -2924,8 +2925,7 @@ fn run_address_transaction_branch(
         merge_fan_in,
     } = hashing_budget;
     let sort_started = Instant::now();
-    let progress = bulk_load_progress(config.progress);
-    let sorted_rows = match sorter.finish_with_per_shard_merge_fan_in(merge_fan_in, progress) {
+    let sorted_rows = match sorter.finish_with_per_shard_merge_fan_in(merge_fan_in) {
         Ok(finished_rows) => finished_rows,
         Err(error) => {
             aborted.store(true, Ordering::Release);
@@ -5701,7 +5701,6 @@ mod tests {
             },
             sorter,
             sink,
-            None,
         )?;
         assert_ne!(completed.block_hash_files.paths, [] as [PathBuf; 0]);
         assert!(completed.block_hash_finish_duration <= completed.canonical_scan);
@@ -5893,15 +5892,23 @@ mod tests {
         block_count: u32,
         outputs_per_block: u32,
     ) -> Vec<CanonicalBlockFacts> {
+        canonical_blocks_with_outputs((1..=block_count).map(|_| outputs_per_block))
+    }
+
+    /// One block per item, from height 1, whose coinbase creates that many
+    /// outputs.
+    fn canonical_blocks_with_outputs(
+        outputs_per_block: impl IntoIterator<Item = u32>,
+    ) -> Vec<CanonicalBlockFacts> {
         let mut blocks = Vec::new();
         let mut parent_hash = Network::ZcashRegtest.genesis_hash().as_bytes();
-        for height in 1..=block_count {
+        for (height, outputs_in_block) in (1_u32..).zip(outputs_per_block) {
             let mut block_hash = [0_u8; 32];
             block_hash[..4].copy_from_slice(&height.to_be_bytes());
             block_hash[31] = 0xBB;
             let mut tx_id_bytes = [0x30_u8; 32];
             tx_id_bytes[..4].copy_from_slice(&height.to_be_bytes());
-            let outputs = (0..outputs_per_block)
+            let outputs = (0..outputs_in_block)
                 .map(|index| {
                     let mut address_bytes = [0x40_u8; 32];
                     address_bytes[..4].copy_from_slice(&index.to_be_bytes());
@@ -5979,6 +5986,83 @@ mod tests {
         assert!(
             longest_sort_only > BUILD_LEASE,
             "sorting alone ran {longest_sort_only:?} of controlled time"
+        );
+        assert!(heartbeat.renewals_during(WalletBuildLeasePhase::CanonicalReplayInProgress) >= 4);
+        Ok(())
+    }
+
+    #[test]
+    fn an_outpoint_spill_longer_than_the_lease_still_publishes_ready() -> Result<(), Box<dyn Error>>
+    {
+        /// Controlled time the serial scan takes to stage the first block.
+        const FIRST_BLOCK_STAGING: Duration = Duration::from_hours(2);
+
+        let directory = TempDir::new()?;
+        let clock = Arc::new(SteppedClock::starting_at(BUILD_START));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        // Staging the first block takes FIRST_BLOCK_STAGING. Each report from
+        // the outpoint spill it triggers moves the clock a quarter lease, and
+        // the next block's record moves it the rest of the way, so a spill
+        // that reports nothing leaves a stretch of two leases without progress.
+        let progress = {
+            let clock = Arc::clone(&clock);
+            let log = Arc::clone(&log);
+            let staging = Mutex::new((0_u32, Duration::ZERO));
+            BuildProgress::observed_by(move |source| {
+                let mut staging = staging.lock();
+                let (build_records, staged) = &mut *staging;
+                match source {
+                    ProgressSource::Build => {
+                        *build_records += 1;
+                        if *build_records == 2 {
+                            clock.advance(FIRST_BLOCK_STAGING.saturating_sub(*staged));
+                        }
+                    }
+                    ProgressSource::BulkLoad if *build_records == 1 => {
+                        clock.advance(BUILD_LEASE / 4);
+                        *staged += BUILD_LEASE / 4;
+                    }
+                    ProgressSource::BulkLoad => {}
+                }
+                let build_records = *build_records;
+                drop(staging);
+                log.lock().push((source, build_records, clock.now()));
+            })
+        };
+        let mut heartbeat = RecordingHeartbeat::new(&clock);
+        // The sort memory holds several thousand outpoint events, so the first
+        // block's outputs fill it and one spill writes more than four full
+        // progress batches.
+        let options = crate::RocksDbWalletBuildOptions {
+            max_outpoint_sort_memory_bytes: 1024 * 1024,
+            ..controlled_build_options()
+        };
+        let blocks =
+            canonical_blocks_with_outputs(std::iter::once(8_000).chain(std::iter::repeat_n(1, 11)));
+
+        let outcome = build_under_controlled_lease(
+            &directory,
+            (&blocks, 6),
+            options,
+            (&progress, &clock),
+            &mut heartbeat,
+        )?;
+
+        assert!(outcome.report.outpoint_sort.initial_run_count >= 2);
+        // Only the spill reported progress between the first block's record
+        // and its last report, more than one lease of controlled time.
+        let last_spill_report = log
+            .lock()
+            .iter()
+            .rev()
+            .find(|(source, build_records, _)| {
+                *source == ProgressSource::BulkLoad && *build_records == 1
+            })
+            .map(|(_, _, at)| *at)
+            .ok_or("the first block's spill reported nothing")?;
+        assert!(
+            last_spill_report > lease_after(BUILD_START, BUILD_LEASE),
+            "last spill report at {last_spill_report:?}"
         );
         assert!(heartbeat.renewals_during(WalletBuildLeasePhase::CanonicalReplayInProgress) >= 4);
         Ok(())

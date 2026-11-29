@@ -59,7 +59,8 @@ pub(crate) struct BuildProgress {
 pub(crate) enum ProgressSource {
     /// The wallet build recorded a scanned block, written rows, or ingested files.
     Build,
-    /// A sort reported records its final flush or a merge pass wrote.
+    /// A sort reported records it wrote to a run: a spill while records
+    /// arrived, its final flush, or a merge pass.
     BulkLoad,
 }
 

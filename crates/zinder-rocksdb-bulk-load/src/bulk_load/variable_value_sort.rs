@@ -2407,7 +2407,13 @@ pub struct ShardedSortBudget {
 
 /// Concurrent key-prefix partitioned external sorter yielding disjoint ordered
 /// shard streams across `[0, shard_count)`.
-pub struct ShardedKeyPrefixSorter<const KEY_LEN: usize> {
+///
+/// Every record the sorter writes to a temporary file is reported to its
+/// [`BulkLoadProgress`] sink: runs spilled while records arrive, the final
+/// flush, and merge passes. A new sorter ignores the reports until
+/// [`Self::with_progress`] gives it a sink.
+pub struct ShardedKeyPrefixSorter<'progress, const KEY_LEN: usize> {
+    progress: &'progress dyn BulkLoadProgress,
     shard_count: NonZeroU32,
     per_shard_merge_fan_in_cap: Option<usize>,
     max_temporary_file_bytes: u64,
@@ -2417,7 +2423,7 @@ pub struct ShardedKeyPrefixSorter<const KEY_LEN: usize> {
     partitions: Vec<Mutex<PartitionState<KEY_LEN>>>,
 }
 
-impl<const KEY_LEN: usize> ShardedKeyPrefixSorter<KEY_LEN> {
+impl<const KEY_LEN: usize> ShardedKeyPrefixSorter<'static, KEY_LEN> {
     /// Creates a sharded sorter over `shard_count` disjoint key-prefix ranges.
     pub fn new(
         staging_dir: &Path,
@@ -2487,6 +2493,7 @@ impl<const KEY_LEN: usize> ShardedKeyPrefixSorter<KEY_LEN> {
             partitions.push(Mutex::new(PartitionState::default()));
         }
         Ok(Self {
+            progress: &IgnoredProgress,
             shard_count: budget.shard_count,
             per_shard_merge_fan_in_cap: budget.per_shard_merge_fan_in_cap,
             max_temporary_file_bytes: budget.max_temporary_file_bytes,
@@ -2497,6 +2504,35 @@ impl<const KEY_LEN: usize> ShardedKeyPrefixSorter<KEY_LEN> {
         })
     }
 
+    /// Reports each record the sorter writes from now on to `progress`.
+    pub fn with_progress(
+        self,
+        progress: &dyn BulkLoadProgress,
+    ) -> ShardedKeyPrefixSorter<'_, KEY_LEN> {
+        let Self {
+            progress: _,
+            shard_count,
+            per_shard_merge_fan_in_cap,
+            max_temporary_file_bytes,
+            workspaces,
+            memory,
+            temporary_files,
+            partitions,
+        } = self;
+        ShardedKeyPrefixSorter {
+            progress,
+            shard_count,
+            per_shard_merge_fan_in_cap,
+            max_temporary_file_bytes,
+            workspaces,
+            memory,
+            temporary_files,
+            partitions,
+        }
+    }
+}
+
+impl<const KEY_LEN: usize> ShardedKeyPrefixSorter<'_, KEY_LEN> {
     #[cfg(test)]
     fn set_reclaim_race_hook(&mut self, hook: std::sync::Arc<dyn ReclaimRaceHook>) {
         self.memory.hook = Some(hook);
@@ -2555,15 +2591,6 @@ impl<const KEY_LEN: usize> ShardedKeyPrefixSorter<KEY_LEN> {
     /// Flushes remaining staged records in all shards and merges runs down to
     /// each shard's safe concurrent merge fan-in.
     pub fn finish(self) -> Result<ShardedSortedVariableValues<KEY_LEN>, BulkLoadError> {
-        self.finish_with_progress(&IgnoredProgress)
-    }
-
-    /// Runs [`Self::finish`] and reports each record the final flush and the
-    /// merge passes write to `progress`.
-    pub fn finish_with_progress(
-        self,
-        progress: &dyn BulkLoadProgress,
-    ) -> Result<ShardedSortedVariableValues<KEY_LEN>, BulkLoadError> {
         let shards_usize = usize::try_from(self.shard_count.get())
             .map_err(|_| BulkLoadError::invalid("shard count exceeds platform usize::MAX"))?;
         let total_fan_in = effective_merge_fan_in();
@@ -2587,7 +2614,7 @@ impl<const KEY_LEN: usize> ShardedKeyPrefixSorter<KEY_LEN> {
                 "sharded sort exceeds active merge file-descriptor fan-in",
             ));
         }
-        self.finish_with_per_shard_merge_fan_in(per_shard_fan_in, progress)
+        self.finish_with_per_shard_merge_fan_in(per_shard_fan_in)
     }
 
     /// Flushes remaining staged records in all shards and merges runs using an
@@ -2597,12 +2624,9 @@ impl<const KEY_LEN: usize> ShardedKeyPrefixSorter<KEY_LEN> {
     /// from [`active_merge_fan_in`](crate::active_merge_fan_in) once earlier
     /// phase run readers have closed, preserving global descriptor limits across
     /// all shards (`per_shard_fan_in * shard_count <= MAX_MERGE_FAN_IN`).
-    /// Each record the final flush and the merge passes write is reported to
-    /// `progress`.
     pub fn finish_with_per_shard_merge_fan_in(
         self,
         per_shard_fan_in: usize,
-        progress: &dyn BulkLoadProgress,
     ) -> Result<ShardedSortedVariableValues<KEY_LEN>, BulkLoadError> {
         validate_merge_fan_in(per_shard_fan_in)?;
         let shards_usize = usize::try_from(self.shard_count.get())
@@ -2615,6 +2639,7 @@ impl<const KEY_LEN: usize> ShardedKeyPrefixSorter<KEY_LEN> {
                 "sharded sort per-shard fan-in exceeds MAX_MERGE_FAN_IN",
             ));
         }
+        let progress = self.progress;
         let max_accounted = self.memory.max_accounted_bytes;
         let max_temporary = self.max_temporary_file_bytes;
         let temporary_files = &self.temporary_files;
@@ -2728,6 +2753,7 @@ impl<const KEY_LEN: usize> ShardedKeyPrefixSorter<KEY_LEN> {
             &self.temporary_files,
         )
         .map_err(BulkLoadError::temporary_file_limit_before_finish)?;
+        self.progress.records_written(1);
         let elapsed = spill_started.elapsed();
         let mut partition = self.partitions[shard_idx].lock();
         partition.record_count = partition
@@ -2989,7 +3015,7 @@ impl<const KEY_LEN: usize> ShardedKeyPrefixSorter<KEY_LEN> {
             run_index,
             batch,
             &self.temporary_files,
-            &IgnoredProgress,
+            self.progress,
         )
         .map_err(BulkLoadError::temporary_file_limit_before_finish)?;
         let elapsed = spill_started.elapsed();
@@ -3000,7 +3026,7 @@ impl<const KEY_LEN: usize> ShardedKeyPrefixSorter<KEY_LEN> {
 
 /// Thread-local batching writer attached to a [`ShardedKeyPrefixSorter`].
 pub struct ShardedKeyPrefixWriter<'sorter, const KEY_LEN: usize> {
-    sorter: &'sorter ShardedKeyPrefixSorter<KEY_LEN>,
+    sorter: &'sorter ShardedKeyPrefixSorter<'sorter, KEY_LEN>,
     buckets: Vec<PartitionBatch<KEY_LEN>>,
     credit_chunk_bytes: u64,
     unused_credit_bytes: u64,
@@ -4669,19 +4695,21 @@ mod tests {
     fn a_sharded_finish_reports_its_final_flush_in_bounded_batches()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = TempDir::new()?;
+        let progress = RecordedProgress::default();
         let sorter = ShardedKeyPrefixSorter::<4>::new(
             dir.path(),
             "flush-progress",
             NonZeroU32::MIN,
             16 * 1024 * 1024,
             16 * 1024 * 1024,
-        )?;
+        )?
+        .with_progress(&progress);
         for index in 0..(2 * PROGRESS_REPORT_RECORDS + 17) {
             sorter.push(u32::try_from(index)?.to_be_bytes(), &[0x44; 8])?;
         }
-        let progress = RecordedProgress::default();
+        assert_eq!(progress.reports(), [] as [u64; 0]);
 
-        let finished = sorter.finish_with_progress(&progress)?;
+        let finished = sorter.finish()?;
 
         assert_eq!(finished.evidence().initial_run_count, 1);
         assert_eq!(
@@ -4692,31 +4720,74 @@ mod tests {
     }
 
     #[test]
+    fn a_sharded_push_reports_each_run_it_spills_in_bounded_batches()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let progress = RecordedProgress::default();
+        let record_count = 8 * PROGRESS_REPORT_RECORDS;
+        let sorter = ShardedKeyPrefixSorter::<4>::new(
+            dir.path(),
+            "spill-progress",
+            NonZeroU32::MIN,
+            one_record_memory_limit::<4>(8) * (record_count / 3),
+            16 * 1024 * 1024,
+        )?
+        .with_progress(&progress);
+        let mut writer = sorter.writer(NonZeroU32::MIN);
+        for index in 0..record_count {
+            writer.push(u32::try_from(index)?.to_be_bytes(), &[0x44; 8])?;
+        }
+        writer.flush()?;
+
+        // Runs spilled while records arrived report before the sort finishes,
+        // each in batches of at most PROGRESS_REPORT_RECORDS records.
+        let spill_reports = progress.reports();
+        assert!(
+            spill_reports.contains(&PROGRESS_REPORT_RECORDS),
+            "reports: {spill_reports:?}"
+        );
+        assert!(
+            spill_reports
+                .iter()
+                .all(|records| (1..=PROGRESS_REPORT_RECORDS).contains(records))
+        );
+
+        let finished = sorter.finish()?;
+
+        // Without a merge pass, the spills and the final flush write each
+        // record exactly once.
+        assert!(finished.evidence().initial_run_count >= 3);
+        assert_eq!(finished.evidence().merge_pass_count, 0);
+        assert_eq!(progress.reports().iter().sum::<u64>(), record_count);
+        Ok(())
+    }
+
+    #[test]
     fn a_sharded_finish_reports_every_record_its_merge_passes_write()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = TempDir::new()?;
+        let progress = RecordedProgress::default();
         let sorter = ShardedKeyPrefixSorter::<4>::new(
             dir.path(),
             "merge-progress",
             NonZeroU32::MIN,
             one_record_memory_limit::<4>(12) * 2,
             1_024_000,
-        )?;
+        )?
+        .with_progress(&progress);
         let record_count = 40_u32;
         for index in 0..record_count {
             sorter.push(index.to_be_bytes(), &[0x33; 12])?;
         }
-        let progress = RecordedProgress::default();
 
-        let finished = sorter.finish_with_per_shard_merge_fan_in(2, &progress)?;
+        let finished = sorter.finish_with_per_shard_merge_fan_in(2)?;
 
-        // Records spilled while pushing reach a report only through a merge
-        // pass, and the first pass merges every spilled run, so the reports
-        // cover every record at least once.
+        // Spills and the final flush write every record once, and the first
+        // merge pass reads every run, so it writes every record again.
         assert!(finished.evidence().merge_pass_count >= 2);
         let reports = progress.reports();
         assert!(
-            reports.iter().sum::<u64>() >= u64::from(record_count),
+            reports.iter().sum::<u64>() >= 2 * u64::from(record_count),
             "reports: {reports:?}"
         );
         assert!(
@@ -4852,7 +4923,7 @@ mod tests {
     }
 
     fn assert_sorter_capacity_invariants<const KEY_LEN: usize>(
-        sorter: &ShardedKeyPrefixSorter<KEY_LEN>,
+        sorter: &ShardedKeyPrefixSorter<'_, KEY_LEN>,
         global_limit: u64,
     ) -> Result<u64, Box<dyn std::error::Error>> {
         let mut total_capacity_bytes = 0_u64;
@@ -5084,7 +5155,7 @@ mod tests {
     }
 
     fn make_exact_preaccounted_bucket<const KEY_LEN: usize>(
-        sorter: &ShardedKeyPrefixSorter<KEY_LEN>,
+        sorter: &ShardedKeyPrefixSorter<'_, KEY_LEN>,
         key: [u8; KEY_LEN],
         payload: &[u8],
     ) -> Result<PartitionBatch<KEY_LEN>, Box<dyn std::error::Error>> {
