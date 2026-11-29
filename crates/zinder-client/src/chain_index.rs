@@ -1166,9 +1166,11 @@ pub trait ChainIndex: Send + Sync + 'static {
     /// cutoff, so an unpinned call can resume as well;
     /// [`IndexerError::compact_range_settled_tip`] reads it from either
     /// error. Never substitute a newer epoch's settled tip, which can cover
-    /// heights a reorg replaced after the stream sent them. An error without
-    /// a cutoff means the range ended before its header or the server broke
-    /// the stream contract, so discard any blocks it sent.
+    /// heights a reorg replaced after the stream sent them. When that method
+    /// returns `None`, the range ended before its header or the server broke
+    /// the stream contract, so discard any blocks it sent. A contract error
+    /// nested as the `cause` of [`IndexerError::CompactRangeInterrupted`]
+    /// counts the same as a bare [`IndexerError::MalformedResponse`].
     ///
     /// Wallets that combine the blocks with tree states or other reads
     /// should stream through a [`ChainSnapshot`] so every read shares the

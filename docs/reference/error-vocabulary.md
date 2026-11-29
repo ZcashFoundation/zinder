@@ -58,7 +58,7 @@ than the wire disposition:
 | `RetryPolicy` | What to do |
 | --- | --- |
 | `RetryWithBackoff` | Retry with exponential backoff. |
-| `RefreshChainEpoch` | Read the current epoch again and restart the whole epoch-bound operation. Retrying the same pinned request cannot succeed. |
+| `RefreshChainEpoch` | Read the current epoch again and restart the whole epoch-bound operation. Retrying the same pinned request fails again, or, while the server still retains that epoch, can serve a branch a reorg replaced. |
 | `RestartFromEarliestRetained` | Resubscribe to chain events from the earliest retained event and rebuild derived state from there. |
 | `RefreshMempoolSnapshot` | Discard the expired cursor and any partial snapshot. Start a new mempool snapshot and subscribe from its events resume cursor. |
 | `OperatorActionRequired` | Alert an operator. Do not retry until the deployment changes. |
@@ -77,7 +77,8 @@ match error.retry_policy() {
             back_off();
         }
         // A compact range keeps its sent blocks at or below
-        // `error.compact_range_settled_tip()` and reads the rest.
+        // `error.compact_range_settled_tip()` and reads the rest, or
+        // discards them all when it returns `None`.
         restart_at_current_epoch();
     }
     RetryPolicy::RestartFromEarliestRetained => resubscribe_from_earliest(),
@@ -88,7 +89,7 @@ match error.retry_policy() {
 }
 ```
 
-`IndexerError::CompactRangeInterrupted` reports `RefreshChainEpoch` when its cause can be retried, even when the cause alone would report `RetryWithBackoff`: a range that sent blocks above its settled tip cannot safely retry the same pinned request, because that epoch can still serve a branch a reorg replaced while it is retained. Back off first when the cause asks for it. A terminal cause keeps its policy, such as `ClientError` for a broken stream contract. [Resume a range on one branch](../architecture/wallet-data-plane.md#resume-a-range-on-one-branch) gives the resume rule.
+`IndexerError::CompactRangeInterrupted` reports `RefreshChainEpoch` when its cause can be retried, even when the cause alone would report `RetryWithBackoff`: a range that sent blocks above its settled tip cannot safely retry the same pinned request, because that epoch can still serve a branch a reorg replaced while it is retained. Back off first when the cause asks for it. A terminal cause keeps its policy, such as `ClientError` for a broken stream contract; handle that nested contract error exactly as a bare `MalformedResponse` and keep none of the range's blocks, which is why `compact_range_settled_tip()` returns `None` for it. [Resume a range on one branch](../architecture/wallet-data-plane.md#resume-a-range-on-one-branch) gives the resume rule.
 
 The client converts known reason strings to `ErrorReason` variants and keeps
 unknown ones as `ErrorReason::Unknown(String)`. For an unknown reason, it
