@@ -99,6 +99,31 @@ pub trait CanonicalReader: Send + Sync + 'static {
         height: BlockHeight,
     ) -> Result<Option<BlockHeaderArtifact>, StorageReadError>;
 
+    /// Reads the canonical block hash at every height of `range`, in
+    /// ascending height order.
+    ///
+    /// A height without a stored header, including one above the visible
+    /// tip or below retained history, fails with
+    /// [`StorageReadError::ArtifactUnavailable`] for
+    /// [`ArtifactFamily::BlockHeader`] at that height. The default reads one
+    /// header per height.
+    async fn block_hashes_in_range(
+        &self,
+        range: BlockHeightRange,
+    ) -> Result<Vec<BlockHash>, StorageReadError> {
+        let mut hashes = Vec::with_capacity(range.into_iter().len());
+        for height in range {
+            let header = self.block_header_at(height).await?.ok_or(
+                StorageReadError::ArtifactUnavailable {
+                    family: ArtifactFamily::BlockHeader,
+                    key: ArtifactKey::BlockHeight(height),
+                },
+            )?;
+            hashes.push(header.block_hash);
+        }
+        Ok(hashes)
+    }
+
     /// Resolves `block_hash` through the canonical best-chain index.
     async fn block_hash_lookup(
         &self,

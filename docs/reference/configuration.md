@@ -105,7 +105,7 @@ method = "cookie"
 path = "/var/run/auth-fallback/.cookie"
 ```
 
-[Node endpoint failover](../architecture/chain-ingestion.md#node-endpoint-failover) describes how each runtime uses the list.
+For first-sync failover, configure archive standbys that report `pruned: false` and agree with the primary on the network, activation table, and fixed build-tip block. See [Node endpoint failover](../architecture/chain-ingestion.md#node-endpoint-failover) for each runtime’s switch rules.
 
 `max_concurrent_requests` caps the JSON-RPC calls one process has in flight to one node endpoint. It defaults to 64 and accepts 1 to 1024. Zebra accepts 100 JSON-RPC connections by default and refuses more with HTTP 429, which Zinder reports as `NODE_RATE_LIMITED`. A call beyond the cap waits for a free slot for at most its own timeout, then fails with `NODE_UNAVAILABLE` without reaching the node. Readiness probes use a slot of their own, so a busy node does not fail readiness. When ingest and readers share one node, keep the sum of their caps below the node's connection limit:
 
@@ -501,14 +501,14 @@ A field that its handler also caps gets a bound of twice the cap. A request just
 
 | Request | Cap | Refusal |
 | --- | --- | --- |
-| `WalletQuery` compact-block or full-block range | 1,000 blocks | `BLOCK_RANGE_TOO_LARGE` |
+| `WalletQuery.CompactNullifiersInRange` or `FullBlocksInRange` range | 1,000 blocks; `CompactBlocksInRange` has no width cap below the visible tip | `BLOCK_RANGE_TOO_LARGE` |
 | `WalletQuery.SubtreeRoots` `max_entries` | 1,024 | `SUBTREE_ROOT_RANGE_TOO_LARGE` |
 | `WalletQuery.TransparentOutpointSpendStatus` | 1 to 1,024 outpoints | `TRANSPARENT_OUTPOINT_COUNT_OUT_OF_RANGE` |
 | `WalletQuery.ChainEvents` `address_filter` | 256 addresses | `INVALID_ADDRESS` |
 | Transparent balance, lightwalletd only | 256 distinct addresses | `TRANSPARENT_BALANCE_ADDRESS_COUNT_EXCEEDED`; an empty list is a plain `INVALID_ARGUMENT` |
 | Raw transaction for broadcast | 2,000,000 bytes | `BROADCAST_TRANSACTION_TOO_LARGE` |
 | Transaction bytes being broadcast at once, per process | 16 MiB | `BROADCAST_BUDGET_EXHAUSTED` |
-| Open `WalletQuery.CompactBlocksInRange` streams, per process | 100 | `COMPACT_BLOCK_STREAM_LIMIT_REACHED` |
+| Open `WalletQuery.CompactBlocksInRange` and `CompactNullifiersInRange` streams, per process | 100 | `COMPACT_BLOCK_STREAM_LIMIT_REACHED` |
 | Tree states rebuilt at once for heights without a stored checkpoint | One per CPU; a rebuild waits for a slot up to 2 s by default (`query.tree_state_replay_wait_ms` in `zinder-query`, `compat.tree_state_replay_wait_ms` in wallet-serving `zinder-compat-lightwalletd`), with at most 64 waiting per slot by default (`query.tree_state_replay_waiters_per_slot` and `compat.tree_state_replay_waiters_per_slot`, 1 to 256) and any further rebuild refused at once | `TREE_STATE_REPLAY_LIMIT_REACHED` natively; `UNAVAILABLE` with no reason in lightwalletd `GetTreeState` |
 | Node calls that forwarded wallet reads run at once, per process | 32 by default (`query.forwarded_read_max_concurrent`, `compat.forwarded_read_max_concurrent`, 1 to 256), split into a reserved floor and cap per kind; a read waits up to 10 s by default (`forwarded_read_wait_ms`) with 64 waiting per slot of its kind's cap by default (`forwarded_read_waiters_per_slot`, 1 to 256) | `FORWARDED_READ_LIMIT_REACHED` natively; `UNAVAILABLE` with no reason in lightwalletd |
 | Forwarded unspent-output responses and address-history streams open at once, per process | 16 (with 1,024 waiting places) and 32 (with 128 waiting places), with the same wait | `UNAVAILABLE` |

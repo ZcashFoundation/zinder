@@ -51,7 +51,19 @@ Any restart (clean stop or crash/OOM) before publication discards unfinished sta
 | `zinder-projector` is building | Keeps the published canonical store, discards `<wallet>` staging (`wallet_projection_unpublished_build_discarded`), and rebuilds the wallet store |
 | Any runtime after its store is published | Reopens the published store and resumes following |
 
-During construction, `zinder-ingest` stays on its starting node endpoint and does not fail over to `[node_fallbacks.N]`. Do not edit or delete staging directories manually while processes may be running.
+During a running build, `zinder-ingest` can continue on a configured
+`[node_fallbacks.N]` endpoint after retries for transport or node-not-ready
+failures expire. Each standby must be ready, report `pruned: false`, use the same
+network and activation table, and hold the fixed build-tip block. Check
+`active_node.position` in ingest's `/readyz` and look for
+`node_endpoint_switched` in its logs.
+
+If ingest logs `node_endpoint_switch_unavailable` and exits, inspect
+`node_endpoint_excluded` and `node_endpoint_skipped` for refusal reasons such
+as `build_tip_mismatch` or `pruned`. Restore a qualifying node before restarting
+ingest. Leave staging
+directories under the writer's control while processes may be running. See
+[Node endpoint failover](../architecture/chain-ingestion.md#node-endpoint-failover).
 
 ## Problems
 

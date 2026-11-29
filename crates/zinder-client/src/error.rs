@@ -5,9 +5,9 @@ use thiserror::Error;
 use tonic::Code;
 #[cfg(feature = "remote")]
 use tonic_types::StatusExt;
-use zinder_core::{BlockHeight, Network};
+use zinder_core::{BlockHeight, BlockId, Network};
 #[cfg(feature = "remote")]
-use zinder_proto::wire::decode_reorg_window_exceeded_metadata;
+use zinder_proto::wire::{decode_compact_range_settled_tip, decode_reorg_window_exceeded_metadata};
 
 use crate::ErrorReason;
 
@@ -53,7 +53,8 @@ pub(crate) const ZINDER_ERROR_DOMAIN: &str = "zinder.dev";
 #[non_exhaustive]
 pub enum RetryPolicy {
     /// Acquire a fresh chain epoch and restart the whole epoch-bound operation.
-    /// Retrying the same pinned request cannot succeed.
+    /// Retrying the same pinned request fails again, or, while the server
+    /// still retains that epoch, can serve a branch a reorg replaced.
     RefreshChainEpoch,
     /// Restart the chain-event stream from the earliest retained event and
     /// rebuild derived state from that replay boundary.
@@ -92,6 +93,64 @@ pub enum IndexerError {
     /// The server no longer serves the requested chain epoch.
     #[error("requested chain epoch pin is unavailable")]
     ChainEpochPinUnavailable,
+
+    /// A compact-block or nullifier range ended before its last requested
+    /// height because its header epoch can no longer answer it: a block
+    /// above the epoch's settled tip changed, or the epoch left retention.
+    ///
+    /// `settled_tip` is the header epoch's settlement cutoff, not the last
+    /// block the range sent; it can lie above or below every sent block.
+    /// Every later epoch keeps it and every block below it, while a reorg can
+    /// have replaced any sent block above it. To finish the range on one
+    /// branch, keep the sent blocks at or below `settled_tip.height`, discard
+    /// the sent blocks above it and anything derived from them, take a new
+    /// snapshot, and read every requested height you did not keep from it.
+    #[error(
+        "compact range epoch unavailable; keep sent blocks at or below settled height {} and read every other requested height from a new snapshot",
+        settled_tip.height.value()
+    )]
+    CompactRangeEpochUnavailable {
+        /// Settled tip of the range's header epoch.
+        settled_tip: BlockId,
+    },
+
+    /// A compact-block or nullifier range stopped after its header because
+    /// of a server or transport failure, such as a dropped connection.
+    ///
+    /// `settled_tip` is the range's settlement cutoff, as for
+    /// [`Self::CompactRangeEpochUnavailable`]. An unpinned range exposes its
+    /// header epoch only here. When [`Self::compact_range_settled_tip`]
+    /// returns it, keep the sent blocks at or below `settled_tip.height`,
+    /// discard the sent blocks above it, and read every requested height you
+    /// did not keep from a new snapshot. A cutoff from a newer epoch is not a
+    /// substitute: its settled tip can include heights a reorg replaced after
+    /// this range sent them.
+    ///
+    /// When `cause` breaks the stream contract, such as a nested
+    /// [`Self::MalformedResponse`] from a later call of a bounded range, that
+    /// call may already have sent blocks that are wrong even below the
+    /// cutoff, so [`Self::compact_range_settled_tip`] returns `None`. Handle
+    /// a nested contract error exactly as a bare one: discard the partial
+    /// range or verify it independently. `settled_tip` stays for diagnostics.
+    ///
+    /// [`Self::retry_policy`] is [`RetryPolicy::RefreshChainEpoch`] when
+    /// `cause` can be retried, because retrying the same pinned request can
+    /// serve a branch a reorg replaced while that epoch is still retained.
+    /// Back off first when `cause.retry_policy()` is
+    /// [`RetryPolicy::RetryWithBackoff`]. A terminal cause keeps its policy,
+    /// such as [`RetryPolicy::ClientError`] for a broken stream contract.
+    /// [`Self::reason`] follows `cause`.
+    #[error(
+        "compact range interrupted after its header, settled height {}: {cause}",
+        settled_tip.height.value()
+    )]
+    CompactRangeInterrupted {
+        /// Settled tip of the range's header epoch.
+        settled_tip: BlockId,
+        /// The failure that ended the range.
+        #[source]
+        cause: Box<Self>,
+    },
 
     /// A chain-event cursor points before the retained event window.
     #[error("chain event cursor expired; restart from the earliest retained event")]
@@ -299,7 +358,14 @@ impl IndexerError {
         }
 
         if matches!(&zinder_reason, ErrorReason::ChainEpochPinUnavailable) {
-            return Self::ChainEpochPinUnavailable;
+            let settled_tip = details.error_info().map_or(Ok(None), |error_info| {
+                decode_compact_range_settled_tip(&error_info.metadata)
+            });
+            return match settled_tip {
+                Ok(None) => Self::ChainEpochPinUnavailable,
+                Ok(Some(settled_tip)) => Self::CompactRangeEpochUnavailable { settled_tip },
+                Err(error) => Self::malformed("error_info.metadata.settled_tip", error.to_string()),
+            };
         }
 
         if matches!(&zinder_reason, ErrorReason::ReorgWindowExceeded) {
@@ -345,7 +411,10 @@ impl IndexerError {
         // failures retain the exact parsed reason; coarser domain variants do
         // not infer or reconstruct a reason from their local shape.
         match self {
-            Self::ChainEpochPinUnavailable => Some(ErrorReason::ChainEpochPinUnavailable),
+            Self::ChainEpochPinUnavailable | Self::CompactRangeEpochUnavailable { .. } => {
+                Some(ErrorReason::ChainEpochPinUnavailable)
+            }
+            Self::CompactRangeInterrupted { cause, .. } => cause.reason(),
             Self::ChainEventCursorExpired { .. } => Some(ErrorReason::ChainEventCursorExpired),
             Self::ReorgWindowExceeded { .. } => Some(ErrorReason::ReorgWindowExceeded),
             Self::ArtifactUnavailable { .. } => Some(ErrorReason::ArtifactUnavailable),
@@ -375,7 +444,18 @@ impl IndexerError {
     #[must_use]
     pub fn retry_policy(&self) -> RetryPolicy {
         match self {
-            Self::ChainEpochPinUnavailable => RetryPolicy::RefreshChainEpoch,
+            Self::ChainEpochPinUnavailable | Self::CompactRangeEpochUnavailable { .. } => {
+                RetryPolicy::RefreshChainEpoch
+            }
+            Self::CompactRangeInterrupted { cause, .. } => match cause.retry_policy() {
+                RetryPolicy::RetryWithBackoff | RetryPolicy::RefreshChainEpoch => {
+                    RetryPolicy::RefreshChainEpoch
+                }
+                policy @ (RetryPolicy::RestartFromEarliestRetained
+                | RetryPolicy::RefreshMempoolSnapshot
+                | RetryPolicy::OperatorActionRequired
+                | RetryPolicy::ClientError) => policy,
+            },
             Self::ChainEventCursorExpired { .. } => RetryPolicy::RestartFromEarliestRetained,
             Self::NoVisibleChainEpoch
             | Self::NotFound { .. }
@@ -394,6 +474,68 @@ impl IndexerError {
                 RetryPolicy::ClientError
             }
         }
+    }
+
+    /// Returns the settlement cutoff below which the blocks a compact-block
+    /// or nullifier range sent can be kept, when that holds.
+    ///
+    /// Keep the blocks the range sent at or below the returned height and
+    /// read every other requested height from a new snapshot. `None` means
+    /// the range ended before its header, so it sent no blocks, or the
+    /// server broke the stream contract: a bare
+    /// [`Self::MalformedResponse`] or [`Self::NetworkMismatch`], or one
+    /// nested as the `cause` of [`Self::CompactRangeInterrupted`]. The
+    /// cutoff establishes settlement for the range's opening chain; it does
+    /// not vouch for blocks a response that broke the contract sent, even
+    /// below the cutoff. Then discard the partial range or verify it
+    /// independently. The nested variant still carries `settled_tip` for
+    /// diagnostics.
+    #[must_use]
+    pub fn compact_range_settled_tip(&self) -> Option<BlockId> {
+        match self {
+            Self::CompactRangeInterrupted { cause, .. } if cause.breaks_stream_contract() => None,
+            Self::CompactRangeEpochUnavailable { settled_tip }
+            | Self::CompactRangeInterrupted { settled_tip, .. } => Some(*settled_tip),
+            Self::NoVisibleChainEpoch
+            | Self::ChainEpochPinUnavailable
+            | Self::ChainEventCursorExpired { .. }
+            | Self::ReorgWindowExceeded { .. }
+            | Self::CanonicalHistoryUnavailable { .. }
+            | Self::TransactionAbsenceUnverified { .. }
+            | Self::NotFound { .. }
+            | Self::ArtifactUnavailable { .. }
+            | Self::InvalidRequest { .. }
+            | Self::FailedPrecondition { .. }
+            | Self::DataLoss { .. }
+            | Self::StorageUnavailable { .. }
+            | Self::ServiceUnavailable { .. }
+            | Self::BlockingTaskFailed { .. }
+            | Self::MalformedResponse { .. }
+            | Self::NetworkMismatch { .. }
+            | Self::RemoteFailure { .. } => None,
+        }
+    }
+
+    /// Returns the settled tip a compact-range error carries, whatever its
+    /// cause, for the client's own consistency checks.
+    #[cfg(feature = "remote")]
+    pub(crate) const fn reported_compact_range_settled_tip(&self) -> Option<BlockId> {
+        if let Self::CompactRangeEpochUnavailable { settled_tip }
+        | Self::CompactRangeInterrupted { settled_tip, .. } = self
+        {
+            Some(*settled_tip)
+        } else {
+            None
+        }
+    }
+
+    /// Reports whether this error means a server broke a stream's contract,
+    /// so the blocks that stream sent are not trusted.
+    const fn breaks_stream_contract(&self) -> bool {
+        matches!(
+            self,
+            Self::MalformedResponse { .. } | Self::NetworkMismatch { .. }
+        )
     }
 
     #[cfg(feature = "remote")]

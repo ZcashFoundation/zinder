@@ -88,6 +88,61 @@ async fn compact_scans_select_pools_across_settled_and_live_blocks() -> Result<(
     Ok(())
 }
 
+/// A snapshot streams more than the bounded width of blocks in one call
+/// from a server that advertises wide ranges, across its settled tip.
+#[tokio::test]
+async fn a_snapshot_streams_a_wide_range_across_settlement() -> Result<()> {
+    let tip = zinder_proto::BOUNDED_RANGE_MAX_BLOCKS.get() + 5;
+    let chain = ChainFixture::new(NETWORK).extend_blocks(tip);
+    let mut store = zinder_testkit::CanonicalWriterFixture::publish(
+        &zinder_testkit::CanonicalBaseline::new(&chain).with_settled_tip(BlockHeight::new(tip - 3)),
+        &sample_regtest_upgrade_activations(),
+    )?
+    .into_serving_store_fixture()?;
+    let (slot, control, _control_fixture) = serving_fixture(&mut store).await?;
+    let endpoint = spawn_wallet_query(WalletQueryGrpcAdapter::new(
+        WalletServingQuery::from_admitted_native_serving_pair(slot, control),
+        WalletEndpointMetadata::default(),
+    ))
+    .await?;
+    let index = RemoteChainIndex::connect(RemoteOpenOptions {
+        endpoint,
+        network: NETWORK,
+    })?;
+    assert!(
+        index
+            .server_info()
+            .await?
+            .supports(Capability::WideCompactBlockRange)
+    );
+    let snapshot = index.snapshot().await?;
+    assert_eq!(
+        snapshot.chain_epoch().settled_tip_height,
+        BlockHeight::new(tip - 3)
+    );
+
+    let blocks: Vec<_> = snapshot
+        .compact_blocks_in_range(zinder_client::BlockHeightRange::inclusive(
+            BlockHeight::new(1),
+            BlockHeight::new(tip),
+        ))
+        .await?
+        .try_collect()
+        .await?;
+    assert_eq!(
+        blocks
+            .iter()
+            .map(|block| (block.height(), block.block_hash()))
+            .collect::<Vec<_>>(),
+        chain
+            .blocks()
+            .iter()
+            .map(|block| (block.height, block.hash))
+            .collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
 fn assert_orchard_nullifiers(blocks: &[CompactBlockNullifiers], chain: &ChainFixture) {
     assert_eq!(
         blocks

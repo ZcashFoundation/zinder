@@ -923,6 +923,60 @@ async fn address_index_refusal_and_concurrent_commit_have_distinct_statuses() ->
 }
 
 #[tokio::test]
+async fn unreadable_upstream_address_txids_reply_is_unavailable() -> Result<()> {
+    let (fixture, _) = history_fixture([
+        method("getaddresstxids").reply(RpcReply::RawBody("<html>Maintenance</html>".to_owned())),
+        method("getrawtransaction").reply_with(|params| verbose_reply(&params[0], 1)),
+    ])?;
+    let status = fixture
+        .adapter
+        .get_taddress_txids(history_request(1, 1))
+        .await
+        .err()
+        .ok_or_else(|| eyre!("expected a retryable history read failure"))?;
+    assert_eq!(status.code(), Code::Unavailable);
+
+    let mut history = fixture
+        .adapter
+        .get_taddress_txids(history_request(1, 1))
+        .await?
+        .into_inner();
+    assert_eq!(
+        history.next().await.transpose()?.map(|row| row.data),
+        Some(vec![3])
+    );
+    assert_eq!(
+        history.next().await.transpose()?.map(|row| row.data),
+        Some(vec![2])
+    );
+    assert!(history.next().await.is_none());
+    assert_eq!(fixture.node.requests_for("getaddresstxids")?.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn unreadable_upstream_address_balance_reply_is_unavailable() -> Result<()> {
+    let fixture = Fixture::new([
+        method("getaddressutxos").reply(RpcReply::RawBody("<html>Maintenance</html>".to_owned())),
+        method("getaddressutxos").reply(utxos_at(served_tip(1)?, &json!([]))),
+    ])?;
+    let status = fixture
+        .adapter
+        .get_taddress_balance(balance_request())
+        .await
+        .err()
+        .ok_or_else(|| eyre!("expected a retryable forwarded read failure"))?;
+    assert_eq!(status.code(), Code::Unavailable);
+    let balance = fixture
+        .adapter
+        .get_taddress_balance(balance_request())
+        .await?
+        .into_inner();
+    assert_eq!(balance.value_zat, 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn node_outage_keeps_canonical_reads_and_readyz_available() -> Result<()> {
     let script = hex::encode(
         zinder_source::parse_transparent_address(ADDRESS)?

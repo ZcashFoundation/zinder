@@ -8,21 +8,23 @@ use std::{
     time::{Duration, Instant},
 };
 
-use futures_util::{
-    FutureExt,
-    future::BoxFuture,
-    stream::{self, FuturesUnordered, Stream, StreamExt},
-};
+use futures_util::stream::{self, FuturesUnordered, Stream, StreamExt};
 use parking_lot::Mutex;
 use tokio_util::task::AbortOnDropHandle;
 use zinder_core::{BlockHeight, BlockId, ConsensusBranchId, NetworkUpgradeActivations};
 use zinder_source::{
     NodeSource, SourceBlock, SourceChainCursor, SourceChainSegment, SourceChainSegmentLimits,
-    SourceChainSegmentStats, SourceChainUpdate, SourceError, SourceKnownTip,
+    SourceChainSegmentStats, SourceChainUpdate, SourceError, SourceFailureClass, SourceKnownTip,
 };
 
 use super::watermark::{ByteReservation, ByteWatermark, record_queue_depth, record_reorder_buffer};
-use crate::chain_ingest::{IngestError, IngestRetryState, fetch_chain_segment_with_retry};
+use crate::{
+    NodeFailover,
+    chain_ingest::{
+        IngestError, IngestRetryState, SourceRetryFailure, fetch_chain_segment_with_retry,
+    },
+    node_failover::is_transport_failure,
+};
 
 const CANONICAL_STAGE_SOURCE_FETCH: &str = "source_fetch";
 const SOURCE_SEGMENT_DENSITY_SAMPLE_LIMIT: usize = 64;
@@ -31,6 +33,13 @@ const SOURCE_SEGMENT_GROW_NUMERATOR: u32 = 5;
 const SOURCE_SEGMENT_GROW_DENOMINATOR: u32 = 4;
 const SOURCE_RESPONSE_RESERVATION_HEADROOM_NUMERATOR: u64 = 3;
 const SOURCE_RESPONSE_RESERVATION_HEADROOM_DENOMINATOR: u64 = 2;
+
+#[derive(Clone, Copy)]
+pub(super) struct ConstructionFailover<'a> {
+    pub(super) nodes: &'a NodeFailover,
+    pub(super) build_tip: BlockId,
+    pub(super) activations: &'a NetworkUpgradeActivations,
+}
 
 pub(crate) struct CanonicalSourceFetchConfig {
     pub(crate) request_timeout: Duration,
@@ -47,6 +56,8 @@ pub(crate) struct CanonicalSourceFetchConfig {
 
 struct SourceBlockStreamState<'a, Source> {
     source: &'a Source,
+    failover: Option<ConstructionFailover<'a>>,
+    failed_positions: Vec<usize>,
     request_timeout: Duration,
     history_predecessor: Option<BlockId>,
     from_height: BlockHeight,
@@ -62,14 +73,76 @@ struct SourceBlockStreamState<'a, Source> {
     next_fetch_height: Option<BlockHeight>,
     next_emit_height: Option<BlockHeight>,
     in_flight_segments:
-        FuturesUnordered<BoxFuture<'static, Result<PrefetchedSourceSegment, IngestError>>>,
+        FuturesUnordered<AbortOnDropHandle<Result<PrefetchedSourceSegment, SourceRetryFailure>>>,
     completed_segments: BTreeMap<BlockHeight, PrefetchedSourceSegment>,
     last_connected_block_id: Option<BlockId>,
 }
 
-pub(crate) fn build_source_block_stream<'a, Source>(
+impl<Source: Sync> SourceBlockStreamState<'_, Source> {
+    fn validate_completed_segment(
+        &self,
+        prefetched: &PrefetchedSourceSegment,
+    ) -> Result<(), IngestError> {
+        prefetched.reject_reversions()?;
+        // Only the head has a known predecessor in the emitted chain.
+        if Some(prefetched.start_height) == self.next_emit_height
+            && let Some(first_block) =
+                prefetched
+                    .segment
+                    .updates()
+                    .iter()
+                    .find_map(|update| match update {
+                        SourceChainUpdate::ConnectedBlock { block, .. } => Some(block),
+                        SourceChainUpdate::RevertedBlock { .. }
+                        | SourceChainUpdate::SettledTip { .. } => None,
+                    })
+        {
+            validate_prefetched_block_link(self.last_connected_block_id, first_block)?;
+        }
+        Ok(())
+    }
+
+    async fn drain_after_failure(
+        &mut self,
+        failure: SourceRetryFailure,
+    ) -> Result<(IngestError, SourceFailureClass), IngestError> {
+        let Some(class) = failure
+            .exhausted_class
+            .filter(|class| is_transport_failure(*class))
+        else {
+            return Err(failure.error);
+        };
+        // Join aborted prefetches before changing the active NodeSet endpoint,
+        // so even a retry already being polled cannot issue a read on the standby.
+        for task in &self.in_flight_segments {
+            task.abort();
+        }
+        while let Some(completed) = self.in_flight_segments.next().await {
+            match completed {
+                Ok(Err(concurrent_failure))
+                    if !concurrent_failure
+                        .exhausted_class
+                        .is_some_and(is_transport_failure) =>
+                {
+                    return Err(concurrent_failure.error);
+                }
+                Err(join_error) if !join_error.is_cancelled() => {
+                    return Err(IngestError::SourceSegmentFetchTaskStopped {
+                        reason: join_error.to_string(),
+                    });
+                }
+                Ok(Ok(prefetched)) => self.validate_completed_segment(&prefetched)?,
+                Ok(Err(_)) | Err(_) => {}
+            }
+        }
+        Ok((failure.error, class))
+    }
+}
+
+pub(super) fn build_source_block_stream<'a, Source>(
     source: &'a Source,
     config: CanonicalSourceFetchConfig,
+    failover: Option<ConstructionFailover<'a>>,
 ) -> impl Stream<Item = Result<SourceBlockChunk, IngestError>> + Send + 'a
 where
     Source: NodeSource + Clone + 'a,
@@ -77,6 +150,8 @@ where
     config.source_segment_sizer.lock().reset_probe_in_flight();
     let state = SourceBlockStreamState {
         source,
+        failover,
+        failed_positions: Vec::new(),
         request_timeout: config.request_timeout,
         history_predecessor: config.history_predecessor,
         from_height: config.from_height,
@@ -132,16 +207,22 @@ where
             if let Some(action) = feedback_action {
                 apply_source_segment_feedback_action(state, action);
             }
+            state.failed_positions.clear();
             return Some(Ok(source_block_chunk));
         }
         record_source_head_of_line_wait_started(state);
 
-        let mut prefetched_segment = match state.in_flight_segments.next().await {
-            Some(Ok(prefetched_segment)) => prefetched_segment,
-            Some(Err(error)) => {
-                return Some(Err(error));
+        let mut prefetched_segment = match state.in_flight_segments.next().await? {
+            Ok(Ok(prefetched_segment)) => prefetched_segment,
+            Ok(Err(failure)) => match recover_source_fetch(state, failure).await {
+                Ok(()) => continue,
+                Err(error) => return Some(Err(error)),
+            },
+            Err(join_error) => {
+                return Some(Err(IngestError::SourceSegmentFetchTaskStopped {
+                    reason: join_error.to_string(),
+                }));
             }
-            None => return None,
         };
         prefetched_segment.feedback_action = state.source_segment_sizer.lock().record_segment(
             prefetched_segment.start_height,
@@ -152,6 +233,44 @@ where
         }
         record_source_fetch_queue_state(state);
     }
+}
+
+async fn recover_source_fetch<Source: NodeSource>(
+    state: &mut SourceBlockStreamState<'_, Source>,
+    failure: SourceRetryFailure,
+) -> Result<(), IngestError> {
+    let Some(failover) = state.failover else {
+        return Err(failure.error);
+    };
+    let (error, class) = state.drain_after_failure(failure).await?;
+    // The standby re-anchors on the last emitted block's hash and refetches
+    // every later height, so buffered segments never cross the handoff.
+    state.completed_segments.clear();
+    state.completed_segment_bytes = 0;
+    record_source_fetch_queue_state(state);
+
+    let Some(standby_tip_height) = failover
+        .nodes
+        .switch_during_construction(
+            failover.build_tip,
+            failover.activations,
+            class,
+            &mut state.failed_positions,
+        )
+        .await
+    else {
+        return Err(error);
+    };
+    if let Some(next_height) = state.next_emit_height {
+        state.from_height = next_height;
+        state.history_predecessor = state.last_connected_block_id;
+    }
+    state.next_fetch_height = state.next_emit_height;
+    state.known_source_tip = state.known_source_tip.map(|previous_tip| {
+        SourceKnownTip::new(standby_tip_height, previous_tip.reorg_window_blocks)
+    });
+    state.source_segment_sizer.lock().reset_probe_in_flight();
+    Ok(())
 }
 
 fn fill_source_segment_prefetch_queue<'a, Source>(state: &mut SourceBlockStreamState<'a, Source>)
@@ -244,9 +363,20 @@ struct PrefetchedSourceSegment {
     reservation: ByteReservation,
 }
 
+impl PrefetchedSourceSegment {
+    fn reject_reversions(&self) -> Result<(), IngestError> {
+        for update in self.segment.updates() {
+            if let SourceChainUpdate::RevertedBlock { block_id, .. } = update {
+                return Err(reverted_source_block_error(*block_id));
+            }
+        }
+        Ok(())
+    }
+}
+
 fn fetch_prefetched_chain_segment<Source>(
     request: SourceFetchRequest<Source>,
-) -> BoxFuture<'static, Result<PrefetchedSourceSegment, IngestError>>
+) -> AbortOnDropHandle<Result<PrefetchedSourceSegment, SourceRetryFailure>>
 where
     Source: NodeSource + Clone,
 {
@@ -263,7 +393,7 @@ where
 
     // Spawned so segment fetches and block decoding progress on runtime
     // workers instead of only while the segment stream itself is polled.
-    let fetch_task = AbortOnDropHandle::new(tokio::spawn(async move {
+    AbortOnDropHandle::new(tokio::spawn(async move {
         let mut retry_state = IngestRetryState::default();
         let limits = SourceChainSegmentLimits::new(
             cursor,
@@ -290,17 +420,7 @@ where
             feedback_action: None,
             reservation,
         })
-    }));
-
-    async move {
-        match fetch_task.await {
-            Ok(segment_result) => segment_result,
-            Err(join_error) => Err(IngestError::SourceSegmentFetchTaskStopped {
-                reason: join_error.to_string(),
-            }),
-        }
-    }
-    .boxed()
+    }))
 }
 
 fn queued_source_segment_bytes(segment: &SourceChainSegment, reserved_response_bytes: u64) -> u64 {
@@ -328,10 +448,11 @@ fn pop_next_completed_source_segment<Source>(
     Some(prefetched_segment)
 }
 
-fn insert_completed_source_segment<Source>(
+fn insert_completed_source_segment<Source: Sync>(
     state: &mut SourceBlockStreamState<'_, Source>,
     prefetched_segment: PrefetchedSourceSegment,
 ) -> Result<(), IngestError> {
+    state.validate_completed_segment(&prefetched_segment)?;
     if prefetched_segment.start_height < state.from_height
         || prefetched_segment.start_height > state.to_height
     {
@@ -508,10 +629,7 @@ where
                 }
             }
             SourceChainUpdate::RevertedBlock { block_id, .. } => {
-                return Err(IngestError::from(SourceError::BlockReorgDuringFetch {
-                    height: block_id.height,
-                    reason: "source chain segment reverted during canonical construction",
-                }));
+                return Err(reverted_source_block_error(block_id));
             }
             SourceChainUpdate::SettledTip { .. } => {}
         }
@@ -525,6 +643,13 @@ where
     Ok(SourceBlockChunk {
         blocks: connected_blocks,
         _reservation: reservation,
+    })
+}
+
+fn reverted_source_block_error(block_id: BlockId) -> IngestError {
+    IngestError::from(SourceError::BlockReorgDuringFetch {
+        height: block_id.height,
+        reason: "source chain segment reverted during canonical construction",
     })
 }
 
@@ -1007,20 +1132,142 @@ mod tests {
         sync::Arc,
     };
 
-    use futures_util::{FutureExt, future, stream::FuturesUnordered};
+    use futures_util::{future, stream::FuturesUnordered};
     use parking_lot::Mutex;
-    use zinder_core::{BlockHeight, Network, NetworkUpgradeActivations};
-    use zinder_source::{SourceChainSegment, SourceChainSegmentStats};
+    use tokio_util::task::AbortOnDropHandle;
+    use zinder_core::{BlockHash, BlockHeight, BlockId, Network, NetworkUpgradeActivations};
+    use zinder_source::{
+        SourceBlock, SourceChainSegment, SourceChainSegmentStats, SourceChainUpdate, SourceError,
+        SourceFailureClass,
+    };
 
     use super::{
         CANONICAL_STAGE_SOURCE_FETCH, PrefetchedSourceSegment, SourceBlockStreamState,
         SourceSegmentFeedbackAction, SourceSegmentSizer, apply_source_segment_feedback_action,
-        source_prefetch_queue_accounting,
+        insert_completed_source_segment, source_prefetch_queue_accounting,
     };
-    use crate::writer::construction::watermark::ByteWatermark;
+    use crate::{
+        chain_ingest::{IngestError, SourceRetryFailure},
+        writer::construction::watermark::ByteWatermark,
+    };
 
-    #[test]
-    fn response_too_large_feedback_retains_disjoint_future_source_prefetch()
+    #[tokio::test]
+    async fn completed_rate_limit_wins_over_transport_failure_in_either_order()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use SourceFailureClass::{NodeRateLimited, NodeUnreachable};
+
+        for (first, concurrent) in [
+            (NodeUnreachable, NodeRateLimited),
+            (NodeRateLimited, NodeUnreachable),
+        ] {
+            let mut state = test_source_prefetch_state()?;
+            queue_completed_prefetch(&state, Err(exhausted_prefetch(concurrent))).await;
+            assert!(matches!(
+                state.drain_after_failure(exhausted_prefetch(first)).await,
+                Err(IngestError::SourceRetryDeadlineExceeded { reason, .. })
+                    if reason == NodeRateLimited.label()
+            ));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn completed_reversion_wins_over_transport_failure_in_either_order()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let reverted = BlockId::new(BlockHeight::new(4), Network::ZcashRegtest.genesis_hash());
+        assert_chain_mismatch_wins_over_transport(
+            reverted,
+            SourceChainSegment::new([SourceChainUpdate::reverted_block(reverted)]),
+            reverted.height,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn completed_head_with_wrong_parent_wins_over_transport_failure_in_either_order()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let predecessor = BlockId::new(BlockHeight::new(4), Network::ZcashRegtest.genesis_hash());
+        let head = SourceBlock {
+            network: Network::ZcashRegtest,
+            height: BlockHeight::new(5),
+            hash: BlockHash::from_bytes([5; 32]),
+            parent_hash: BlockHash::from_bytes([9; 32]),
+            block_time_seconds: 0,
+            raw_block_bytes: Vec::new(),
+        };
+        let height = head.height;
+        assert_chain_mismatch_wins_over_transport(
+            predecessor,
+            SourceChainSegment::connected_blocks([head]),
+            height,
+        )
+        .await
+    }
+
+    async fn assert_chain_mismatch_wins_over_transport(
+        predecessor: BlockId,
+        segment: SourceChainSegment,
+        mismatch_height: BlockHeight,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for mismatch_first in [true, false] {
+            let mut state = test_source_prefetch_state()?;
+            state.last_connected_block_id = Some(predecessor);
+            state.next_emit_height = predecessor.height.next();
+            let prefetched = PrefetchedSourceSegment {
+                start_height: state
+                    .next_emit_height
+                    .ok_or("test segment must have a height")?,
+                max_connected_blocks: NonZeroU32::MIN,
+                segment: segment.clone(),
+                queued_response_bytes: 1,
+                feedback_action: None,
+                reservation: state
+                    .source_fetch_watermark
+                    .try_reserve(1)
+                    .ok_or("mismatched segment should fit")?,
+            };
+            let transport = exhausted_prefetch(SourceFailureClass::NodeUnreachable);
+            let stopped = if mismatch_first {
+                queue_completed_prefetch(&state, Err(transport)).await;
+                insert_completed_source_segment(&mut state, prefetched)
+            } else {
+                queue_completed_prefetch(&state, Ok(prefetched)).await;
+                state.drain_after_failure(transport).await.map(drop)
+            };
+            assert!(matches!(
+                stopped,
+                Err(IngestError::Source(SourceError::BlockReorgDuringFetch { height, .. }))
+                    if height == mismatch_height
+            ));
+        }
+        Ok(())
+    }
+
+    async fn queue_completed_prefetch(
+        state: &SourceBlockStreamState<'_, ()>,
+        completion: Result<PrefetchedSourceSegment, SourceRetryFailure>,
+    ) {
+        let completed = tokio::spawn(async move { completion });
+        while !completed.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        state
+            .in_flight_segments
+            .push(AbortOnDropHandle::new(completed));
+    }
+
+    fn exhausted_prefetch(class: SourceFailureClass) -> SourceRetryFailure {
+        SourceRetryFailure {
+            error: IngestError::SourceRetryDeadlineExceeded {
+                operation: "getblock".to_owned(),
+                reason: class.label().to_owned(),
+            },
+            exhausted_class: Some(class),
+        }
+    }
+
+    #[tokio::test]
+    async fn response_too_large_feedback_retains_disjoint_future_source_prefetch()
     -> Result<(), Box<dyn std::error::Error>> {
         let state = test_source_prefetch_state()?;
         let accounting = source_prefetch_queue_accounting(&state);
@@ -1046,8 +1293,9 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn density_feedback_retains_future_source_prefetch() -> Result<(), Box<dyn std::error::Error>> {
+    #[tokio::test]
+    async fn density_feedback_retains_future_source_prefetch()
+    -> Result<(), Box<dyn std::error::Error>> {
         let state = test_source_prefetch_state()?;
 
         apply_source_segment_feedback_action(&state, SourceSegmentFeedbackAction::DensityShrink);
@@ -1198,15 +1446,15 @@ mod tests {
             },
         );
         let in_flight_segments = FuturesUnordered::new();
-        in_flight_segments.push(
-            async move {
-                let _reservation = in_flight_reservation;
-                future::pending::<Result<PrefetchedSourceSegment, crate::IngestError>>().await
-            }
-            .boxed(),
-        );
+        // Keep the reservation in the running task for the duration of this test.
+        in_flight_segments.push(AbortOnDropHandle::new(tokio::spawn(async move {
+            let _reservation = in_flight_reservation;
+            future::pending().await
+        })));
         Ok(SourceBlockStreamState {
             source: &SOURCE,
+            failover: None,
+            failed_positions: Vec::new(),
             request_timeout: std::time::Duration::from_secs(1),
             history_predecessor: None,
             from_height: BlockHeight::new(1),

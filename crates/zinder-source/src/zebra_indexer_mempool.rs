@@ -41,9 +41,9 @@ use zinder_proto::external::zebra_indexer_rpc::{
 use crate::{
     ChainTipNotification, MempoolHydrationFailureReason, MempoolSource,
     MempoolSourceAdmissionLimits, MempoolSourceCapabilities, MempoolSourceEntry,
-    MempoolSourceEvent, MempoolSourceEventStream, NodeIndexerTls, NodeSource, NodeTarget,
-    SourceError, UpstreamTransactionLookup, ZebraIndexerChainTipSource,
-    ZebraIndexerChainTipSourceOptions, ZebraJsonRpcSource, mempool_source::MempoolSourceAdmission,
+    MempoolSourceEvent, MempoolSourceEventStream, NodeIndexerTls, NodeTarget, SourceError,
+    UpstreamTransactionLookup, ZebraIndexerChainTipSource, ZebraIndexerChainTipSourceOptions,
+    ZebraJsonRpcSource, mempool_source::MempoolSourceAdmission, node_call_budget::NodeCallLane,
 };
 
 const ZEBRA_INDEXER_STREAMING_BACKEND_LABEL: &str = "zebra_indexer_streaming";
@@ -520,7 +520,9 @@ async fn resnapshot_current_mempool(
     admission_limits: MempoolSourceAdmissionLimits,
     event_sender: &mpsc::Sender<Result<MempoolSourceEvent, SourceError>>,
 ) -> Result<ResnapshotOutcome, SourceError> {
-    let source_tip_before = hydration_json_rpc.tip_id().await?;
+    let source_tip_before = hydration_json_rpc
+        .read_wallet_tip_id(NodeCallLane::Shared)
+        .await?;
     let observed_at = UnixTimestampMillis::now();
     let mut transaction_ids = hydration_json_rpc
         .fetch_raw_mempool_transaction_ids()
@@ -545,7 +547,9 @@ async fn resnapshot_current_mempool(
             Ok(None) => break,
             Err(source_error) => {
                 if matches!(&source_error, SourceError::MempoolHydrationFailed { .. }) {
-                    let observed_source_tip = hydration_json_rpc.tip_id().await?;
+                    let observed_source_tip = hydration_json_rpc
+                        .read_wallet_tip_id(NodeCallLane::Shared)
+                        .await?;
                     if source_tip_before != observed_source_tip {
                         return Ok(ResnapshotOutcome::SourceTipChanged {
                             generation_source_tip: source_tip_before,
@@ -566,7 +570,9 @@ async fn resnapshot_current_mempool(
             });
         }
     }
-    let source_tip_after = hydration_json_rpc.tip_id().await?;
+    let source_tip_after = hydration_json_rpc
+        .read_wallet_tip_id(NodeCallLane::Shared)
+        .await?;
     if source_tip_before != source_tip_after {
         return Ok(ResnapshotOutcome::SourceTipChanged {
             generation_source_tip: source_tip_before,
@@ -1131,6 +1137,53 @@ mod tests {
             event_receiver.recv().await.is_none(),
             "resnapshot must not emit more than one event per mempool entry"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resnapshot_treats_unreadable_tip_fences_as_node_unavailable() -> eyre::Result<()> {
+        use zinder_testkit::{JsonRpcTestServer, RpcReply, method};
+
+        for (start_fence_succeeds, hydration_reply) in [
+            (false, RpcReply::result(serde_json::json!("deadbeef"))),
+            (true, RpcReply::result(serde_json::json!("deadbeef"))),
+            (true, RpcReply::error_with_code(-5, "transaction not found")),
+        ] {
+            let tip_method = method("getbestblockheightandhash");
+            let start_tip = start_fence_succeeds.then(|| {
+                method("getbestblockheightandhash").reply(RpcReply::result(serde_json::json!({
+                    "height": 7,
+                    "hash": vec![0x07; 32],
+                })))
+            });
+            let server = JsonRpcTestServer::start(
+                start_tip.into_iter().chain([
+                    tip_method.reply(RpcReply::RawBody("<html>Maintenance</html>".to_owned())),
+                    method("getrawmempool")
+                        .reply(RpcReply::result(serde_json::json!(["11".repeat(32)]))),
+                    method("getrawtransaction").reply(hydration_reply),
+                ]),
+            )?;
+            let source = ZebraJsonRpcSource::new(
+                zinder_core::Network::ZcashRegtest,
+                server.url(),
+                crate::NodeAuth::None,
+                Duration::from_secs(5),
+            )?;
+            let (event_sender, _event_receiver) = mpsc::channel(4);
+
+            let outcome = resnapshot_current_mempool(
+                source,
+                MempoolSourceAdmissionLimits::default(),
+                &event_sender,
+            )
+            .await;
+            assert!(matches!(outcome, Err(SourceError::NodeUnavailable { .. })));
+            assert_eq!(
+                server.requests_for("getbestblockheightandhash")?.len(),
+                usize::from(start_fence_succeeds) + 1,
+            );
+        }
         Ok(())
     }
 
