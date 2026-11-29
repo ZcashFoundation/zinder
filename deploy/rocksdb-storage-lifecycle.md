@@ -103,10 +103,30 @@ settings in the run record. Select `every-block` and enable background
 densification. Keep each profile's construction checkpoint policy and record
 whether it applies the selection before canonical READY.
 
-Synchronize host clocks before starting. Keep timestamped logs for the node,
-ingest, and projector. Poll the index and serve `/readyz` endpoints and the
-index `/metrics` endpoint from before startup through coverage completion.
-Keep response bodies even when readiness returns 503. Record the poll
+Record the deployment topology and collect readiness from the supervisor
+that owns each role.
+
+- **Single-volume `zinder serve`**. Poll its `/readyz` endpoint (default
+  port 9108) for both the `ingest` and `compat-lightwalletd` roles. Scrape
+  `/metrics` on the same endpoint for ingest metrics.
+- **Split writers and readers**. Poll `zinder index` (default port 9105)
+  for the `ingest` role and scrape its `/metrics`. Poll
+  `zinder serve --readers-only` (default port 9108) for the
+  `compat-lightwalletd` role.
+
+On revisions affected by [#773](https://github.com/ZcashFoundation/zinder/issues/773),
+an empty-volume single-volume startup with the `wallet` or `explorer`
+profile can stop when the reader opens the wallet store during construction.
+Use the split topology and start readers once the index supervisor reports
+ready. For a single-volume run with either profile, choose a revision that
+includes the startup gate fix in [#787](https://github.com/ZcashFoundation/zinder/pull/787).
+Record the reader launch time because its startup contributes to catch-up.
+
+Synchronize host clocks before starting. Collect timestamped logs for the
+node, ingest, and projector. Start polling the applicable ops endpoints
+before launch and continue through coverage completion. Keep `/readyz`
+response bodies even when the supervisor returns 503. Use the per-role
+`cause` fields in the `roles` array to time catch-up. Record the poll
 interval and use it to bound the precision of timestamps derived from polls.
 
 | Clock | Start | End and evidence |
@@ -114,7 +134,7 @@ interval and use it to bound the precision of timestamps derived from polls.
 | Archive-node readiness | Node process start | First poll where the node reports synchronized and its chain includes the recorded construction tip. Retain the node's readiness response and tip height and hash. With a restored fixture, this measures startup and remaining sync from that fixture. |
 | Canonical publication | Ingest `ingest_started` | Ingest `canonical_fresh_construction_ready`, after the store is installed and cold-reopened. Save the fixed tip from `canonical_fresh_construction_started`. Read the phase and stage histogram `_sum` deltas and the per-pool append and checkpoint deltas from the same ingest process. |
 | Projection readiness | `wallet_projector_started` | `wallet_projection_ready_published`. Report the intersection of this interval and canonical publication. The supervisor can wait for canonical admission before starting the projector. For light-wallet, record this clock as not applicable. |
-| Catch-up | `canonical_fresh_construction_ready` | First poll where both the index supervisor's `ingest` role and the serve supervisor's `compat-lightwalletd` role report `cause: "ready"` in their `roles` arrays. Record both heights. |
+| Catch-up | `canonical_fresh_construction_ready` | First poll where `ingest` and `compat-lightwalletd` both report `cause: "ready"` in the role snapshots from the applicable supervisor or supervisors. Record both current heights. |
 | Tree coverage | First `zinder_ingest_historical_work_gate_open = 1` | `zinder_ingest_tree_state_densification_complete = 1`, also timestamped by `tree_state_densification_caught_up`. Record `through_height` and `settled_tip_height`. The pass measures through the last full settled 100-block stride, so an incomplete trailing stride is outside this clock. A dense fresh build still scans to confirm coverage. |
 | First complete wallet request | Start the wallet probe below as soon as catch-up reports ready | The first successful probe completes the block stream, tree-state call, and uncapped subtree-root streams through the public listener. Record the probe timestamps and retain its JSON report. |
 
