@@ -1,6 +1,8 @@
 //! Chain-epoch resolution shared by `ExplorerQuery` handlers that compose
 //! wallet-plane reads.
 
+use std::time::Duration;
+
 use tonic::{Request, Status};
 use zinder_core::wire::decode_rpc_block_hash_hex;
 use zinder_core::{BlockHeight, BlockId};
@@ -24,15 +26,17 @@ pub(crate) async fn resolve_chain_epoch(
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
     at_epoch_id: Option<u64>,
 ) -> Result<wallet::ChainEpoch, Status> {
-    wallet_client
-        .visible_tip_block(Request::new(VisibleTipBlockRequest { at_epoch_id }))
-        .await?
-        .into_inner()
-        .chain_view
-        .and_then(|chain_view| chain_view.chain_epoch)
-        .ok_or_else(|| {
-            ExplorerError::internal("VisibleTipBlockResponse.chain_view.chain_epoch missing").into()
-        })
+    within_wallet_query_deadline(
+        "VisibleTipBlock",
+        wallet_client.visible_tip_block(Request::new(VisibleTipBlockRequest { at_epoch_id })),
+    )
+    .await??
+    .into_inner()
+    .chain_view
+    .and_then(|chain_view| chain_view.chain_epoch)
+    .ok_or_else(|| {
+        ExplorerError::internal("VisibleTipBlockResponse.chain_view.chain_epoch missing").into()
+    })
 }
 
 /// Resolves `selector` to the block that holds it on `chain_epoch`'s chain
@@ -42,19 +46,40 @@ pub(crate) async fn epoch_block(
     chain_epoch: &wallet::ChainEpoch,
     selector: block_selector::Selector,
 ) -> Result<BlockId, Status> {
-    let block_id = wallet_client
-        .block_id_by_selector(Request::new(BlockSelectorRequest {
+    let block_id = within_wallet_query_deadline(
+        "BlockIdBySelector",
+        wallet_client.block_id_by_selector(Request::new(BlockSelectorRequest {
             selector: Some(BlockSelector {
                 selector: Some(selector),
             }),
             at_epoch_id: Some(chain_epoch.chain_epoch_id),
-        }))
-        .await?
-        .into_inner()
-        .block_id
-        .ok_or_else(|| ExplorerError::internal("BlockIdResponse.block_id missing"))?;
+        })),
+    )
+    .await??
+    .into_inner()
+    .block_id
+    .ok_or_else(|| ExplorerError::internal("BlockIdResponse.block_id missing"))?;
     let hash = decode_rpc_block_hash_hex(&block_id.block_hash).map_err(|error| {
         ExplorerError::internal(format!("BlockIdResponse.block_id hash is invalid: {error}"))
     })?;
     Ok(BlockId::new(BlockHeight::new(block_id.height), hash))
+}
+
+/// Longest a `WalletQuery` call that every admitted response depends on may
+/// take before the response is refused as retryably unavailable.
+const WALLET_QUERY_CALL_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn within_wallet_query_deadline<Response>(
+    method: &'static str,
+    call: impl Future<Output = Result<Response, Status>>,
+) -> Result<Result<Response, Status>, Status> {
+    tokio::time::timeout(WALLET_QUERY_CALL_TIMEOUT, call)
+        .await
+        .map_err(|_| {
+            ExplorerError::upstream_unreachable(format!(
+                "WalletQuery.{method} did not answer within {}s; retry",
+                WALLET_QUERY_CALL_TIMEOUT.as_secs()
+            ))
+            .into()
+        })
 }
