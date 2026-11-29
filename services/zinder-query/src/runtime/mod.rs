@@ -16,10 +16,10 @@ use tokio_util::sync::CancellationToken;
 use zinder_core::wire::encode_zinder_native_chain_name;
 use zinder_runtime::{
     OpsHealthcheckArgs, OpsServerError, Readiness, RuntimeService, RuntimeSupervisionError,
-    StartupPhase, SupervisedRuntime, SupervisedTasks, TracingSubscriberError, guard_serving_bind,
-    host_cpu_meets_compiled_baseline, host_cpu_meets_pasta_backend_baseline,
-    install_metrics_recorder_for_service, install_tracing_subscriber,
-    section_defaults::default_ops_listen_addr, spawn_ops_endpoint_for,
+    StartupPhase, SupervisedRuntime, SupervisedTasks, TracingSubscriberError,
+    guard_public_grpc_bind, host_cpu_meets_compiled_baseline,
+    host_cpu_meets_pasta_backend_baseline, install_metrics_recorder_for_service,
+    install_tracing_subscriber, section_defaults::default_ops_listen_addr, spawn_ops_endpoint_for,
 };
 use zinder_source::{DEFAULT_NODE_HEALTH_POLL_INTERVAL_MS, ZebraJsonRpcSource};
 
@@ -165,10 +165,11 @@ pub async fn serve_supervised(
     query_config.listen_addr = listener
         .local_addr()
         .map_err(|source| RuntimeSupervisionError::GrpcServer { source })?;
-    guard_serving_bind(
+    guard_public_grpc_bind(
         "query.listen_addr",
         query_config.listen_addr,
         query_config.allow_public_bind,
+        query_config.tls.as_ref(),
     )?;
     query_config.ops_listen_addr = None;
     let runtime = SupervisedRuntime::new(RuntimeService::Query);
@@ -402,6 +403,7 @@ async fn serve_query(
         &readiness,
         |server| {
             server
+                .with_tls(query_config.tls.clone())
                 .with_proxy_protocol(query_config.proxy_protocol.clone())
                 .with_browser_transport(
                     &query_config.browser_origins,

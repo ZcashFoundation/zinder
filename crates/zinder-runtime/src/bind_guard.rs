@@ -115,7 +115,7 @@ pub fn guard_serving_bind(
             } else {
                 Err(ConfigError::invalid(format!(
                     "{surface} {bind_addr} binds a plaintext serving surface to a public or \
-                     unspecified address; Zinder ships no server TLS (ADR-0011). Front it with a \
+                     unspecified address; Front it with a \
                      reverse proxy and set security.allow_public_bind = true \
                      (ZINDER_SECURITY__ALLOW_PUBLIC_BIND=true) to opt in."
                 )))

@@ -90,6 +90,43 @@ async fn serve_with(
     send_stall_timeout: Duration,
     client_address: ClientAddressSource,
 ) -> Result<TestServer> {
+    serve_with_tls(
+        slots,
+        receive_timeout,
+        send_stall_timeout,
+        client_address,
+        None,
+    )
+    .await
+}
+
+async fn serve_with_tls(
+    slots: usize,
+    receive_timeout: Duration,
+    send_stall_timeout: Duration,
+    client_address: ClientAddressSource,
+    identity: Option<&rcgen::CertifiedKey<rcgen::KeyPair>>,
+) -> Result<TestServer> {
+    let tls = identity
+        .map(|identity| {
+            let section = zinder_runtime::QueryTlsSection {
+                cert_pem: Some(
+                    zinder_runtime::SecretInput::new(identity.cert.pem())
+                        .map_err(|error| eyre!(error))?,
+                ),
+                key_pem: Some(
+                    zinder_runtime::SecretInput::new(identity.signing_key.serialize_pem())
+                        .map_err(|error| eyre!(error))?,
+                ),
+                ..zinder_runtime::QueryTlsSection::default()
+            };
+            Ok::<_, eyre::Report>(zinder_runtime::PublicGrpcTls::resolve(
+                "query",
+                section,
+                client_address,
+            )?)
+        })
+        .transpose()?;
     let slots = NonZeroUsize::new(slots).ok_or_else(|| eyre!("slots must be non-zero"))?;
     let (health, health_server) = tonic_health::server::health_reporter();
     let reflection = public_grpc_reflection(zinder_proto::ZINDER_V1_FILE_DESCRIPTOR_SET)?;
@@ -101,13 +138,19 @@ async fn serve_with(
             send_stall_timeout,
             client_address,
         )
+        .with_tls(tls)
         .add_service(health_server.max_decoding_message_size(MAX_DECODING_MESSAGE_BYTES))
         .add_service(reflection)
         .serve_with_incoming(listener),
     );
-    let channel = Endpoint::new(format!("http://{address}"))?
-        .connect()
-        .await?;
+    let endpoint = if let Some(identity) = identity {
+        let ca = tonic::transport::Certificate::from_pem(identity.cert.pem());
+        Endpoint::new(format!("https://{address}"))?
+            .tls_config(tonic::transport::ClientTlsConfig::new().ca_certificate(ca))?
+    } else {
+        Endpoint::new(format!("http://{address}"))?
+    };
+    let channel = endpoint.connect().await?;
     Ok(TestServer {
         address,
         channel,
@@ -259,6 +302,23 @@ async fn a_request_that_does_not_arrive_in_time_is_cancelled() -> Result<()> {
         Some(Code::DeadlineExceeded)
     );
 
+    check(&server.channel).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn tls_keeps_receive_slots_and_receive_timeout() -> Result<()> {
+    let identity = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()])?;
+    let server = serve_with_tls(
+        1,
+        Duration::from_secs(2),
+        SHORT_SEND_STALL_TIMEOUT,
+        ClientAddressSource::Connection,
+        Some(&identity),
+    )
+    .await?;
+    let stalled = hold_the_request_slot(&server).await?;
+    assert_eq!(outcome(stalled).await?, Some(Code::DeadlineExceeded));
     check(&server.channel).await?;
     Ok(())
 }

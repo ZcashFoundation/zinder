@@ -59,6 +59,7 @@ name = "zinder"
 path = "src/main.rs"
 
 [dev-dependencies]
+rcgen.workspace = true
 tokio-stream.workspace = true
 base64.workspace = true
 eyre.workspace = true

@@ -111,11 +111,15 @@ pub async fn run_supervision(plan: SupervisionPlan) -> Result<(), SupervisorErro
     let ops_handle = bind_t0_ops(plan.ops_listen_addr, shared_ops.clone()).await?;
     let cancel = CancellationToken::new();
     let _signal_guard = cancel_on_terminating_signal(cancel.clone());
+    let reload = tls_reload_signal(&plan);
 
     let mut managed = prepare_managed_children(&plan, runtime_dir.path(), &ops_ports)?;
     let exe_path = std::env::current_exe()?;
     let run_outcome =
-        supervise_lifecycle(&exe_path, &plan, &mut managed, &shared_ops, &cancel).await;
+        match start_children(&exe_path, &plan, &mut managed, &shared_ops, &cancel).await {
+            Ok(()) => monitor_children(&mut managed, &shared_ops, &cancel, reload).await,
+            Err(error) => Err(error),
+        };
 
     shared_ops.set_stage(if run_outcome.is_ok() {
         StartupStage::ShuttingDown
@@ -196,7 +200,7 @@ fn reserve_loopback_ports(count: usize) -> std::io::Result<Vec<u16>> {
     Ok(ports)
 }
 
-async fn supervise_lifecycle(
+async fn start_children(
     exe_path: &Path,
     plan: &SupervisionPlan,
     managed: &mut [ManagedChild],
@@ -220,13 +224,95 @@ async fn supervise_lifecycle(
         wait_for_gate(managed, &gate, shared_ops, cancel).await?;
     }
 
+    Ok(())
+}
+
+async fn monitor_children(
+    managed: &mut [ManagedChild],
+    shared_ops: &SharedOpsState,
+    cancel: &CancellationToken,
+    mut reload: TlsReloadSignal,
+) -> Result<(), SupervisorError> {
     loop {
         poll_children_and_publish(managed, shared_ops).await?;
         tokio::select! {
             () = cancel.cancelled() => return Ok(()),
             () = tokio::time::sleep(STEADY_POLL_INTERVAL) => {}
+            () = wait_for_tls_reload(&mut reload) => signal_tls_roles(managed),
         }
     }
+}
+
+#[cfg(unix)]
+type TlsReloadSignal = Option<tokio::signal::unix::Signal>;
+#[cfg(not(unix))]
+type TlsReloadSignal = ();
+
+#[cfg(unix)]
+fn tls_reload_signal(plan: &SupervisionPlan) -> TlsReloadSignal {
+    use tokio::signal::unix::{SignalKind, signal};
+    if !plan.roles.iter().any(role_has_tls) {
+        return None;
+    }
+    match signal(SignalKind::hangup()) {
+        Ok(signal) => Some(signal),
+        Err(error) => {
+            tracing::warn!(%error, "unable to register SIGHUP for public gRPC TLS reload");
+            None
+        }
+    }
+}
+
+#[cfg(not(unix))]
+const fn tls_reload_signal(_plan: &SupervisionPlan) -> TlsReloadSignal {}
+
+#[cfg(unix)]
+async fn wait_for_tls_reload(reload: &mut TlsReloadSignal) {
+    if let Some(signal) = reload
+        && signal.recv().await.is_some()
+    {
+        return;
+    }
+    std::future::pending::<()>().await;
+}
+
+#[cfg(not(unix))]
+async fn wait_for_tls_reload(_: &mut TlsReloadSignal) {
+    std::future::pending::<()>().await;
+}
+
+#[cfg(unix)]
+fn role_has_tls(spec: &RoleLaunchSpec) -> bool {
+    let cfg = &spec.validation_config;
+    match spec.role {
+        ServiceRole::Query => cfg.query.tls.is_some(),
+        ServiceRole::CompatLightwalletd => cfg.compat.tls.is_some(),
+        ServiceRole::Explorer => cfg.explorer.tls.is_some(),
+        ServiceRole::Ingest | ServiceRole::Projector | ServiceRole::CompatCipherscan => false,
+    }
+}
+
+#[cfg(unix)]
+fn signal_tls_roles(managed: &[ManagedChild]) {
+    for entry in managed.iter().filter(|entry| role_has_tls(&entry.spec)) {
+        if let Some(child) = &entry.process
+            && let Some(pid) = child_pid(child)
+            && let Err(error) = rustix::process::kill_process(pid, rustix::process::Signal::HUP)
+        {
+            tracing::warn!(role = entry.spec.role.label(), %error, "unable to forward SIGHUP");
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn signal_tls_roles(_: &[ManagedChild]) {}
+
+#[cfg(unix)]
+fn child_pid(child: &tokio::process::Child) -> Option<rustix::process::Pid> {
+    child
+        .id()
+        .and_then(|pid| i32::try_from(pid).ok())
+        .and_then(rustix::process::Pid::from_raw)
 }
 
 fn startup_gate_after(role: ServiceRole, plan: &SupervisionPlan) -> StartupGate {
@@ -453,10 +539,7 @@ async fn shutdown_children(managed: &mut [ManagedChild]) {
 
 fn signal_terminate_child(child: &tokio::process::Child) {
     #[cfg(unix)]
-    if let Some(raw_pid) = child.id()
-        && let Ok(raw_i32) = i32::try_from(raw_pid)
-        && let Some(pid) = rustix::process::Pid::from_raw(raw_i32)
-    {
+    if let Some(pid) = child_pid(child) {
         let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
         return;
     }

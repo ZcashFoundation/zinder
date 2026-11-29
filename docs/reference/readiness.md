@@ -164,7 +164,10 @@ Use `zinder-query grpc-healthcheck <ADDR>` to probe any of these plaintext gRPC
 listeners. For example, `zinder-query grpc-healthcheck '[::1]:9067'`
 checks the single-volume lightwalletd listener. The command exits 0 for
 `SERVING`, 3 for a non-serving health response, and 1 if the call fails.
-Connecting and receiving the reply share a three-second deadline.
+Connecting and receiving the reply share a three-second deadline. For a
+[TLS-enabled gRPC listener](configuration.md#public-grpc-tls), use a gRPC
+client configured with the server CA and any required query client certificate.
+`zinder healthcheck` continues to probe the separate operational HTTP endpoint.
 
 The health service and gRPC reflection stay reachable while the runtime
 refuses wallet or Explorer calls with `SERVICE_NOT_READY`. Both accept calls

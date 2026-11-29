@@ -6360,6 +6360,7 @@ dependencies = [
  "metrics",
  "parking_lot 0.13.0",
  "prost",
+ "rcgen",
  "reqwest",
  "rustix",
  "secrecy",
@@ -6537,6 +6538,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "prost",
  "prost-types",
+ "rcgen",
  "reqwest",
  "rust-rocksdb",
  "secrecy",
@@ -6807,6 +6809,7 @@ dependencies = [
 name = "zinder-runtime"
 version = "0.30.0"
 dependencies = [
+ "arc-swap",
  "axum",
  "base64 0.23.1",
  "bytes",

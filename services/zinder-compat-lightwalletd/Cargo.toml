@@ -46,6 +46,7 @@ zinder-store.workspace = true
 zinder-wallet-rocksdb.workspace = true
 
 [dev-dependencies]
+rcgen.workspace = true
 tonic-web.workspace = true
 async-trait.workspace = true
 base64.workspace = true
