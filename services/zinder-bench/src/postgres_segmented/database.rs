@@ -182,15 +182,16 @@ pub async fn run_durable_checkpoint(client: &Client) -> Result<bool, BenchError>
     }
 }
 
-/// Re-enables autovacuum on every table the build wrote and freezes them with
-/// `VACUUM (FREEZE)`, then runs a second `CHECKPOINT` so the vacuum's WAL
+/// Freezes every table the build wrote with `VACUUM (FREEZE)`, re-enables
+/// autovacuum on them, then runs a second `CHECKPOINT` so the vacuum's WAL
 /// leaves crash recovery.
 ///
 /// The build creates its tables with autovacuum off, so insert-triggered
 /// autovacuum stays out of the compared build; this vacuum does that work, so
 /// it does not run later on the same database CPUs that attach runs measure.
-/// A frozen build also gives every database copy all-visible pages, so readers
-/// set no hint bits.
+/// Autovacuum comes back only after the vacuum, so it cannot start on a table
+/// the vacuum has not reached yet. A frozen build also gives every database
+/// copy all-visible pages, so readers set no hint bits.
 pub async fn vacuum_built_schema(client: &Client, schema_name: &str) -> Result<(), BenchError> {
     let schema = super::schema::validate_schema_name(schema_name)?;
     let tables: Vec<String> = client
@@ -224,13 +225,13 @@ pub async fn vacuum_built_schema(client: &Client, schema_name: &str) -> Result<(
         .collect::<Vec<_>>()
         .join("\n");
     client
-        .batch_execute(&reset_autovacuum)
-        .await
-        .map_err(|err| postgres_error("re-enabling autovacuum on built tables", &err))?;
-    client
         .batch_execute(&format!("VACUUM (FREEZE) {}", tables.join(", ")))
         .await
         .map_err(|err| postgres_error("running post-build VACUUM (FREEZE)", &err))?;
+    client
+        .batch_execute(&reset_autovacuum)
+        .await
+        .map_err(|err| postgres_error("re-enabling autovacuum on built tables", &err))?;
     run_durable_checkpoint(client).await.map(|_| ())
 }
 
