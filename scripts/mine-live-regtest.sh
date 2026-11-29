@@ -111,13 +111,16 @@ if [[ "$tip" -lt "$target_tip" ]]; then
     elif ! jq_lf -e '.error.code == -1 and .error.message == "0: mempool is not active: wait for Zakura to sync to the tip"' <<<"$response" >/dev/null 2>&1; then
       echo >&2 "node generate failed: ${response:-no response}"
       exit 1
+    fi
+    # A multi-block generate can commit blocks before returning an error.
+    tip="$(rpc_result getblockcount '[]')"
+    if [[ "$tip" -ge "$target_tip" ]]; then
+      break
     elif [[ "$attempt" -eq 10 ]]; then
       echo >&2 "node generate failed: Zakura mempool still inactive after ${attempt} attempts"
       exit 1
     fi
     sleep 1
-    # A multi-block generate can commit blocks before returning an error.
-    tip="$(rpc_result getblockcount '[]')"
   done
 fi
 echo "regtest tip: $(rpc_result getblockcount '[]')"
