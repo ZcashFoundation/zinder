@@ -224,6 +224,10 @@ async fn drain_concurrent_ranges(
 async fn paused_and_dropped_concurrent_streams_respect_slot_cap_and_release_cleanly() -> Result<()>
 {
     const SLOT_CAP_BLOCKS: u32 = 80;
+    // Each wait only bounds a hang; the assertions are the slot cap and its
+    // release. Hosted runners take up to 10s for the whole test, against about
+    // 1s locally, so a 5s wait left no headroom.
+    const SLOT_RELEASE_DEADLINE: Duration = Duration::from_secs(20);
     let chain = build_chain_with_spends(SLOT_CAP_BLOCKS, slot_cap_spends_for_height)?;
     let writer = CanonicalWriterFixture::publish(
         &CanonicalBaseline::new(&chain).with_settled_tip(BlockHeight::new(SLOT_CAP_BLOCKS)),
@@ -270,7 +274,7 @@ async fn paused_and_dropped_concurrent_streams_respect_slot_cap_and_release_clea
     assert_eq!(overflow, Some(Code::Unavailable));
 
     paused.truncate(50);
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(SLOT_RELEASE_DEADLINE, async {
         loop {
             if probe
                 .get_block_range(block_range_request(1, 5))
@@ -285,7 +289,7 @@ async fn paused_and_dropped_concurrent_streams_respect_slot_cap_and_release_clea
     .await?;
 
     drop(paused);
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(SLOT_RELEASE_DEADLINE, async {
         loop {
             if drain_concurrent_ranges(&clients, 100, end).await.is_ok() {
                 break;

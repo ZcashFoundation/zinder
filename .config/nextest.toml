@@ -46,6 +46,13 @@ test-group = "rocksdb-tip-replay"
 slow-timeout = { period = "30s", terminate-after = 6 }
 
 [[profile.default.overrides]]
+# The slot-cap test holds 100 paused range streams, then drains 100 more. Each
+# release wait allows 20s on loaded hosted runners, so the kill window must
+# exceed the two waits together.
+filter = "package(=zinder-compat-lightwalletd) & test(paused_and_dropped_concurrent_streams_respect_slot_cap_and_release_cleanly)"
+slow-timeout = { period = "20s", terminate-after = 3 }
+
+[[profile.default.overrides]]
 # Process-crash tests spawn child processes that abort at a crash point, then
 # reopen the store. Each abort plus RocksDB reopen costs seconds where the host
 # collects core dumps, which exceeds the 20s default kill window under
