@@ -1,0 +1,7 @@
+kind: fixed
+body: '`ExplorerQuery` methods `BlockDetail`, `BlockSummariesInRange`, and `TransparentAddressDeltas` now honor `at_epoch_id`. They answer at the pinned chain epoch, including confirmations and the freshness epoch, or fail with `FAILED_PRECONDITION` and `CHAIN_EPOCH_PIN_UNAVAILABLE` when the epoch is unknown or no longer retained. Earlier releases accepted the pin on these methods without checking it. `MempoolSummaryRequest` no longer has an `at_epoch_id` field, because a mempool summary always reflects the current mempool. The server ignores the field when an older client still sends it.'
+time: 2026-11-29T08:22:13.361481197Z
+custom:
+    Bump: minor
+    PR: "792"
+    Upgrade: compatible
