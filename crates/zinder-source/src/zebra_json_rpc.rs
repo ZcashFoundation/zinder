@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use jsonrpsee::core::ClientError;
 use jsonrpsee::core::client::ClientT;
+use jsonrpsee::core::http_helpers::HttpError;
 use jsonrpsee::core::params::{ArrayParams, BatchRequestBuilder};
 use jsonrpsee::http_client::{HeaderMap, HeaderValue};
 use jsonrpsee::types::{ErrorObject, ErrorObjectOwned};
@@ -3422,12 +3423,7 @@ fn map_transport_error(
             operation,
             max_response_bytes: max_response_bytes.get(),
         }
-    } else if method.rejects_unusable_replies()
-        && matches!(
-            error,
-            ClientError::ParseError(_) | ClientError::InvalidRequestId(_)
-        )
-    {
+    } else if method.rejects_unusable_replies() && client_error_is_unusable_reply(error) {
         SourceError::SourceProtocolMismatch {
             reason: "invalid JSON-RPC response or request ID",
         }
@@ -3443,6 +3439,20 @@ fn map_transport_error(
         SourceError::NodeUnavailable {
             reason: error.to_string(),
         }
+    }
+}
+
+/// The HTTP reader can reject a non-JSON body before RPC decoding starts.
+fn client_error_is_unusable_reply(error: &ClientError) -> bool {
+    match error {
+        ClientError::ParseError(_) | ClientError::InvalidRequestId(_) => true,
+        ClientError::Transport(source) => matches!(
+            source.downcast_ref::<jsonrpsee::http_client::transport::Error>(),
+            Some(jsonrpsee::http_client::transport::Error::Http(
+                HttpError::Malformed
+            ))
+        ),
+        _ => false,
     }
 }
 
