@@ -121,6 +121,19 @@ pub enum IndexerError {
         rewind_to: Option<BlockId>,
     },
 
+    /// The compact-block sync target is ahead of the refreshed chain.
+    #[error(
+        "compact-block sync target {} is ahead of visible tip {}",
+        target.value(),
+        visible_tip.value()
+    )]
+    CompactBlockSyncTargetNotVisible {
+        /// Last height the wallet asked to sync.
+        target: BlockHeight,
+        /// Highest height currently available. Higher requested heights remain pending.
+        visible_tip: BlockHeight,
+    },
+
     /// A chain-event cursor points before the retained event window.
     #[error("chain event cursor expired; restart from the earliest retained event")]
     ChainEventCursorExpired {
@@ -392,6 +405,7 @@ impl IndexerError {
             Self::RemoteFailure { reason, .. } => Some(reason.clone()),
             Self::NoVisibleChainEpoch
             | Self::CompactBlockSyncRewindRequired { .. }
+            | Self::CompactBlockSyncTargetNotVisible { .. }
             | Self::NotFound { .. }
             | Self::TransactionAbsenceUnverified { .. }
             | Self::InvalidRequest { .. }
@@ -418,6 +432,7 @@ impl IndexerError {
             }
             Self::ChainEventCursorExpired { .. } => RetryPolicy::RestartFromEarliestRetained,
             Self::NoVisibleChainEpoch
+            | Self::CompactBlockSyncTargetNotVisible { .. }
             | Self::NotFound { .. }
             | Self::ArtifactUnavailable { .. }
             | Self::ServiceUnavailable { .. }

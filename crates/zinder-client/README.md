@@ -110,11 +110,18 @@ async fn sync_range<E: From<IndexerError>>(
 ```
 
 If the epoch pin expires, the SDK refreshes it and continues from the next
-unread height when the checkpoint is at or below the final block. Pass your
-saved checkpoint again after other interruptions. A checkpoint above the final
-block requires a rewind, even if its block still exists on the new branch. If the rewind error carries no final block, rebuild from a trusted
-starting point. The stream reads through the target or the visible tip,
-whichever is lower.
+unread height while the checkpoint is at or below the reported settlement
+cutoff. If you applied blocks above a reported cutoff, rewind even when the
+last applied block still exists on the new branch. On reconnect without a
+cutoff report, the SDK verifies the saved block on the refreshed chain before
+continuing. It also checks the saved settlement anchor if settlement moved
+back, and checks any saved anchor it offers as a rewind point. A rewind error
+without a rewind point means you need to rebuild from a trusted starting point.
+
+The SDK verifies the checkpoint on each new sync, including after a completed
+range. If the visible tip is below the requested target,
+`CompactBlockSyncTargetNotVisible` reports the outstanding work and you can
+resume later with your last saved checkpoint.
 
 Use `snapshot.compact_blocks_in_range(range)` when tree states or other reads
 must share exactly one epoch with the blocks. To inspect the endpoint's per-call
