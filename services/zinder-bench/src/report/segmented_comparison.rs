@@ -21,10 +21,17 @@ use crate::preparation_stages::{
 };
 use crate::range_streaming::RANGE_STREAMING_WARM_CACHE_TREATMENT;
 
-/// Statistic the build-time gate compares.
+/// Statistic the build-time gate compares at the ADR-0004 boundary: durable
+/// and published state without a read-back.
 pub const BUILD_GATE_STATISTIC: &str = "combined-canonical-plus-wallet-seconds";
+/// Statistic the build-time gate compares at the #246 boundary, which adds
+/// each engine's own validation of what it built.
+pub const VALIDATED_BUILD_GATE_STATISTIC: &str = "combined-seconds-with-validation";
 /// Statistic the size gate compares.
 pub const SIZE_GATE_STATISTIC: &str = "combined-relations-plus-recovery-wal-bytes";
+/// Size statistic that counts every file in the cluster's `pg_wal`.
+pub const SIZE_WITH_PG_WAL_DIRECTORY_STATISTIC: &str =
+    "combined-relations-plus-pg-wal-directory-bytes";
 /// `RocksDB` canonical publication mode a matched build baseline runs: READY on
 /// the fresh writer's construction evidence, as ingest publishes, with no
 /// re-read of the stored rows.
@@ -120,22 +127,27 @@ pub struct PreparationComparison {
     pub matched: Option<bool>,
 }
 
-/// Canonical, wallet, and combined build times for both arms.
+/// Canonical, wallet, and combined build times for both arms, at the
+/// ADR-0004 boundary and at the #246 boundary that adds validation.
 #[derive(Clone, Debug, Serialize)]
 pub struct PostgresSegmentedBuildComparison {
     /// `PostgreSQL` canonical build seconds through the durable checkpoint.
     pub canonical_seconds: f64,
     /// `PostgreSQL` provisional wallet build seconds.
     pub wallet_seconds: f64,
-    /// `canonical_seconds + wallet_seconds`.
+    /// `PostgreSQL` work after the durable checkpoint until the schema is
+    /// marked complete: `VACUUM (FREEZE)` with its `CHECKPOINT`, subtree-root
+    /// verification, and the completing transaction.
+    pub publication_seconds: f64,
+    /// `canonical_seconds + wallet_seconds + publication_seconds`: the
+    /// ADR-0004 boundary, durable and published without a read-back.
     pub combined_seconds: f64,
-    /// `PostgreSQL` fresh-reader validation seconds, measured but excluded from
-    /// `canonical_seconds` because the matched baseline publishes without a re-read.
+    /// `PostgreSQL` fresh-reader validation seconds, outside the ADR-0004
+    /// boundary because the matched baseline publishes without a re-read.
     pub excluded_postgres_fresh_validation_seconds: f64,
-    /// `PostgreSQL` `VACUUM (FREEZE)` of the built tables, measured but
-    /// excluded: it runs after the compared build so that autovacuum does not
-    /// share the database CPUs with attach runs.
-    pub excluded_postgres_post_build_vacuum_seconds: f64,
+    /// `combined_seconds` plus the fresh-reader validation: the #246
+    /// boundary, which includes validation and publication.
+    pub validated_combined_seconds: f64,
     /// `RocksDB` canonical publication mode of a matched baseline (`trusted-fresh`).
     pub rocksdb_canonical_publication_mode: Option<&'static str>,
     /// `RocksDB` canonical seconds.
@@ -144,6 +156,8 @@ pub struct PostgresSegmentedBuildComparison {
     pub rocksdb_wallet_seconds: Option<f64>,
     /// `RocksDB` complete lifecycle seconds without the wallet cold validation.
     pub rocksdb_combined_seconds: Option<f64>,
+    /// `RocksDB` complete lifecycle seconds with the wallet cold validation.
+    pub rocksdb_validated_combined_seconds: Option<f64>,
     /// `RocksDB` wallet cold validation seconds, a full read-back of every
     /// wallet family, measured but excluded from the `RocksDB` wallet and
     /// combined seconds because the `PostgreSQL` arm reads nothing back in its build.
@@ -154,8 +168,12 @@ pub struct PostgresSegmentedBuildComparison {
     pub wallet_ratio: Option<f64>,
     /// Combined ratio, the ADR-0004 build statistic.
     pub combined_ratio: Option<f64>,
+    /// Ratio of the validated combined seconds, the #246 build statistic.
+    pub validated_combined_ratio: Option<f64>,
     /// Statistic the build gate compares.
     pub gate_statistic: &'static str,
+    /// Statistic the build gate compares at the #246 boundary.
+    pub validated_gate_statistic: &'static str,
     /// Always `true` while the `PostgreSQL` wallet schema is a provisional subset.
     pub wallet_comparison_provisional: bool,
     /// Wallet tables the `PostgreSQL` arm builds.
@@ -179,8 +197,10 @@ pub struct PostgresSegmentedSizeComparison {
     pub recovery_wal_bytes: Option<u64>,
     /// `PostgreSQL` relation bytes plus recovery WAL.
     pub total_bytes_with_recovery_wal: Option<u64>,
-    /// Every file in the cluster's `pg_wal`, including recycled segments; not gated.
+    /// Every file in the cluster's `pg_wal`, including recycled segments.
     pub pg_wal_directory_bytes: Option<u64>,
+    /// `PostgreSQL` relation bytes plus every file in `pg_wal`.
+    pub total_bytes_with_pg_wal_directory: Option<u64>,
     /// `RocksDB` canonical store bytes without WAL files.
     pub rocksdb_canonical_bytes: Option<u64>,
     /// `RocksDB` wallet store bytes without WAL files.
@@ -199,8 +219,13 @@ pub struct PostgresSegmentedSizeComparison {
     pub combined_ratio_without_wal: Option<f64>,
     /// Combined ratio with recovery WAL, the ADR-0004 size statistic.
     pub combined_ratio_with_wal: Option<f64>,
+    /// Combined ratio with every file in `pg_wal` against both `RocksDB`
+    /// stores with their WAL files.
+    pub combined_ratio_with_pg_wal_directory: Option<f64>,
     /// Statistic the size gate compares.
     pub gate_statistic: &'static str,
+    /// Statistic of the size comparison that counts the whole `pg_wal`.
+    pub pg_wal_directory_gate_statistic: &'static str,
     /// Always `true` while the `PostgreSQL` wallet schema is a provisional subset.
     pub wallet_comparison_provisional: bool,
 }
@@ -292,9 +317,11 @@ pub(super) fn cpu_limits_equal(left: f64, right: f64) -> bool {
     (left - right).abs() <= left.abs().max(right.abs()).max(1.0) * 1e-9
 }
 
-/// Seconds of the `PostgreSQL` canonical and wallet build parts. Fresh-reader
-/// validation is excluded: the matched `trusted-fresh` baseline publishes
-/// READY without re-reading its stored rows.
+/// Seconds of the `PostgreSQL` canonical and wallet build parts.
+///
+/// Both run through the durable checkpoint. Fresh-reader validation is
+/// excluded: the matched `trusted-fresh` baseline publishes READY without
+/// re-reading its rows.
 #[must_use]
 pub(super) fn postgres_build_parts(run: &PostgresSegmentedRunReport) -> (f64, f64) {
     let timings = &run.timings;
@@ -308,6 +335,12 @@ pub(super) fn postgres_build_parts(run: &PostgresSegmentedRunReport) -> (f64, f6
         + timings.wallet_copy_seconds
         + timings.wallet_finalize_seconds;
     (canonical, wallet)
+}
+
+/// Seconds after the durable checkpoint until the schema is marked complete.
+#[must_use]
+pub(super) fn postgres_publication_seconds(run: &PostgresSegmentedRunReport) -> f64 {
+    run.timings.post_build_vacuum_seconds + run.timings.completion_seconds
 }
 
 /// Summarizes the preparation the `PostgreSQL` arm ran, merging its own
@@ -390,7 +423,9 @@ pub(super) fn compare_build(
     baseline: Option<&RocksDbBuildBaseline>,
 ) -> PostgresSegmentedBuildComparison {
     let (canonical_seconds, wallet_seconds) = postgres_build_parts(run);
-    let combined_seconds = canonical_seconds + wallet_seconds;
+    let publication_seconds = postgres_publication_seconds(run);
+    let combined_seconds = canonical_seconds + wallet_seconds + publication_seconds;
+    let validated_combined_seconds = combined_seconds + run.timings.fresh_validation_seconds;
     let comparable = baseline.filter(|_| full_fixture_bulk_run(run));
     let ratio = |numerator: f64, denominator: f64| {
         (denominator.is_finite() && denominator > 0.0).then(|| numerator / denominator)
@@ -398,20 +433,30 @@ pub(super) fn compare_build(
     PostgresSegmentedBuildComparison {
         canonical_seconds,
         wallet_seconds,
+        publication_seconds,
         combined_seconds,
         excluded_postgres_fresh_validation_seconds: run.timings.fresh_validation_seconds,
-        excluded_postgres_post_build_vacuum_seconds: run.timings.post_build_vacuum_seconds,
+        validated_combined_seconds,
         rocksdb_canonical_publication_mode: baseline.map(|_| MATCHED_CANONICAL_PUBLICATION_MODE),
         rocksdb_canonical_seconds: comparable.map(|base| base.canonical_seconds),
         rocksdb_wallet_seconds: comparable.map(|base| base.wallet_seconds),
         rocksdb_combined_seconds: comparable.map(|base| base.total_seconds),
+        rocksdb_validated_combined_seconds: comparable
+            .map(|base| base.total_seconds + base.wallet_cold_validation_seconds),
         excluded_rocksdb_wallet_cold_validation_seconds: comparable
             .map(|base| base.wallet_cold_validation_seconds),
         canonical_ratio: comparable
             .and_then(|base| ratio(canonical_seconds, base.canonical_seconds)),
         wallet_ratio: comparable.and_then(|base| ratio(wallet_seconds, base.wallet_seconds)),
         combined_ratio: comparable.and_then(|base| ratio(combined_seconds, base.total_seconds)),
+        validated_combined_ratio: comparable.and_then(|base| {
+            ratio(
+                validated_combined_seconds,
+                base.total_seconds + base.wallet_cold_validation_seconds,
+            )
+        }),
         gate_statistic: BUILD_GATE_STATISTIC,
+        validated_gate_statistic: VALIDATED_BUILD_GATE_STATISTIC,
         wallet_comparison_provisional: true,
         postgres_wallet_tables: POSTGRES_WALLET_TABLES.to_vec(),
         rocksdb_wallet_families_absent_in_postgres: ROCKSDB_WALLET_FAMILIES_ABSENT_IN_POSTGRES
@@ -460,6 +505,9 @@ pub(super) fn compare_size(
         recovery_wal_bytes: footprint.recovery_wal_bytes,
         total_bytes_with_recovery_wal: footprint.total_storage_bytes_with_recovery_wal,
         pg_wal_directory_bytes: footprint.pg_wal_directory_bytes,
+        total_bytes_with_pg_wal_directory: footprint
+            .pg_wal_directory_bytes
+            .and_then(|wal| footprint.total_storage_bytes.checked_add(wal)),
         rocksdb_canonical_bytes: rocksdb_canonical,
         rocksdb_wallet_bytes: rocksdb_wallet,
         rocksdb_wal_bytes: rocksdb_wal,
@@ -471,7 +519,12 @@ pub(super) fn compare_size(
         combined_ratio_with_wal: footprint
             .total_storage_bytes_with_recovery_wal
             .and_then(|total| ratio(total, rocksdb_total_with_wal)),
+        combined_ratio_with_pg_wal_directory: footprint
+            .pg_wal_directory_bytes
+            .and_then(|wal| footprint.total_storage_bytes.checked_add(wal))
+            .and_then(|total| ratio(total, rocksdb_total_with_wal)),
         gate_statistic: SIZE_GATE_STATISTIC,
+        pg_wal_directory_gate_statistic: SIZE_WITH_PG_WAL_DIRECTORY_STATISTIC,
         wallet_comparison_provisional: true,
     }
 }

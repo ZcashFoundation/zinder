@@ -264,33 +264,45 @@ validate_segmented_report() {
             and (.preparation.missing_in_rocksdb | length == 0)
             and arm_matches_rocksdb(.preparation)
           else true end))
+    and (.timings.completion_seconds | type == "number" and . >= 0)
     and close_to(
       .build_comparison.canonical_seconds + .build_comparison.wallet_seconds;
-      .build_comparison.combined_seconds
+      .timings.bulk_build_seconds + .timings.durable_checkpoint_seconds
     )
     and close_to(
-      .build_comparison.combined_seconds;
-      .timings.bulk_build_seconds + .timings.durable_checkpoint_seconds
+      .build_comparison.publication_seconds;
+      .timings.post_build_vacuum_seconds + .timings.completion_seconds
+    )
+    and close_to(
+      .build_comparison.canonical_seconds + .build_comparison.wallet_seconds + .build_comparison.publication_seconds;
+      .build_comparison.combined_seconds
     )
     and close_to(
       .build_comparison.excluded_postgres_fresh_validation_seconds;
       .timings.fresh_validation_seconds
     )
     and close_to(
-      .build_comparison.excluded_postgres_post_build_vacuum_seconds;
-      .timings.post_build_vacuum_seconds
+      .build_comparison.validated_combined_seconds;
+      .build_comparison.combined_seconds + .timings.fresh_validation_seconds
     )
+    and .build_comparison.validated_gate_statistic == "combined-seconds-with-validation"
+    and .adr0004_gate_evaluation.validated_build_gate_statistic == .build_comparison.validated_gate_statistic
     and (.build_comparison
       | if .excluded_rocksdb_wallet_cold_validation_seconds == null then
-          [.rocksdb_canonical_seconds, .rocksdb_wallet_seconds, .rocksdb_combined_seconds] | all(.[]; . == null)
+          [.rocksdb_canonical_seconds, .rocksdb_wallet_seconds, .rocksdb_combined_seconds,
+           .rocksdb_validated_combined_seconds] | all(.[]; . == null)
         else
-          [.excluded_rocksdb_wallet_cold_validation_seconds, .rocksdb_canonical_seconds,
-           .rocksdb_wallet_seconds, .rocksdb_combined_seconds] | all(.[]; type == "number" and . >= 0)
+          ([.excluded_rocksdb_wallet_cold_validation_seconds, .rocksdb_canonical_seconds,
+            .rocksdb_wallet_seconds, .rocksdb_combined_seconds, .rocksdb_validated_combined_seconds]
+            | all(.[]; type == "number" and . >= 0))
+          and close_to(.rocksdb_validated_combined_seconds;
+            .rocksdb_combined_seconds + .excluded_rocksdb_wallet_cold_validation_seconds)
         end)
     and (.build_comparison
       | ratio_of(.canonical_ratio; .canonical_seconds; .rocksdb_canonical_seconds)
       and ratio_of(.wallet_ratio; .wallet_seconds; .rocksdb_wallet_seconds)
-      and ratio_of(.combined_ratio; .combined_seconds; .rocksdb_combined_seconds))
+      and ratio_of(.combined_ratio; .combined_seconds; .rocksdb_combined_seconds)
+      and ratio_of(.validated_combined_ratio; .validated_combined_seconds; .rocksdb_validated_combined_seconds))
     and close_to(
       .build_comparison.wallet_seconds;
       .timings.wallet_projection_seconds + .timings.wallet_copy_seconds + .timings.wallet_finalize_seconds
@@ -302,6 +314,18 @@ validate_segmented_report() {
     and .size_comparison.recovery_wal_bytes == .footprint.recovery_wal_bytes
     and .size_comparison.total_bytes_with_recovery_wal == .footprint.total_storage_bytes_with_recovery_wal
     and .size_comparison.pg_wal_directory_bytes == .footprint.pg_wal_directory_bytes
+    and .size_comparison.total_bytes_with_pg_wal_directory
+      == (if .footprint.pg_wal_directory_bytes == null then null
+          else .footprint.total_storage_bytes + .footprint.pg_wal_directory_bytes end)
+    and .size_comparison.pg_wal_directory_gate_statistic == "combined-relations-plus-pg-wal-directory-bytes"
+    and .adr0004_gate_evaluation.pg_wal_directory_storage_gate_statistic == .size_comparison.pg_wal_directory_gate_statistic
+    and ([[.adr0004_gate_evaluation.build_time_ratio_vs_rocksdb, .adr0004_gate_evaluation.build_time_gate_passed, 4],
+          [.adr0004_gate_evaluation.build_time_with_validation_ratio_vs_rocksdb,
+           .adr0004_gate_evaluation.build_time_with_validation_gate_passed, 4],
+          [.adr0004_gate_evaluation.storage_size_ratio_vs_rocksdb, .adr0004_gate_evaluation.storage_size_gate_passed, 2],
+          [.adr0004_gate_evaluation.storage_size_with_pg_wal_directory_ratio_vs_rocksdb,
+           .adr0004_gate_evaluation.storage_size_with_pg_wal_directory_gate_passed, 2]]
+      | all(.[]; if .[0] == null then .[1] == null else (.[0] | type == "number" and . > 0) and .[1] == (.[0] < .[2]) end))
     and .adr0004_gate_evaluation.build_gate_statistic == .build_comparison.gate_statistic
     and .adr0004_gate_evaluation.storage_gate_statistic == .size_comparison.gate_statistic
     and .adr0004_gate_evaluation.build_time_gate_provisional == .build_comparison.wallet_comparison_provisional
@@ -314,7 +338,11 @@ validate_segmented_report() {
     )
     and (
       if [.adr0004_gate_evaluation.build_time_ratio_vs_rocksdb, .adr0004_gate_evaluation.build_time_gate_passed,
-          .adr0004_gate_evaluation.storage_size_ratio_vs_rocksdb, .adr0004_gate_evaluation.storage_size_gate_passed]
+          .adr0004_gate_evaluation.build_time_with_validation_ratio_vs_rocksdb,
+          .adr0004_gate_evaluation.build_time_with_validation_gate_passed,
+          .adr0004_gate_evaluation.storage_size_ratio_vs_rocksdb, .adr0004_gate_evaluation.storage_size_gate_passed,
+          .adr0004_gate_evaluation.storage_size_with_pg_wal_directory_ratio_vs_rocksdb,
+          .adr0004_gate_evaluation.storage_size_with_pg_wal_directory_gate_passed]
         | any(. != null) then
         .durable_checkpoint_performed == true
         and .attached_build == null
@@ -330,7 +358,10 @@ validate_segmented_report() {
         and (.adr0004_gate_evaluation.build_time_ratio_vs_rocksdb | type == "number" and . > 0)
         and .adr0004_gate_evaluation.build_time_ratio_vs_rocksdb == .build_comparison.combined_ratio
         and .adr0004_gate_evaluation.build_time_gate_passed
-          == (.adr0004_gate_evaluation.build_time_ratio_vs_rocksdb <= 4)
+          == (.adr0004_gate_evaluation.build_time_ratio_vs_rocksdb < 4)
+        and .adr0004_gate_evaluation.build_time_with_validation_ratio_vs_rocksdb
+          == .build_comparison.validated_combined_ratio
+        and (.adr0004_gate_evaluation.build_time_with_validation_ratio_vs_rocksdb | type == "number" and . > 0)
       else true end
     )
     and (
@@ -339,6 +370,8 @@ validate_segmented_report() {
         .footprint.recovery_wal_bytes != null
         and (.adr0004_gate_evaluation.storage_size_ratio_vs_rocksdb | type == "number" and . > 0)
         and .adr0004_gate_evaluation.storage_size_ratio_vs_rocksdb == .size_comparison.combined_ratio_with_wal
+        and .adr0004_gate_evaluation.storage_size_with_pg_wal_directory_ratio_vs_rocksdb
+          == .size_comparison.combined_ratio_with_pg_wal_directory
         and .adr0004_gate_evaluation.storage_size_gate_passed
           == (.adr0004_gate_evaluation.storage_size_ratio_vs_rocksdb < 2)
       else true end
@@ -490,6 +523,7 @@ segmented_campaign_program='
           + $p.canonical_ready_publication_seconds + $p.canonical_cold_reopen_seconds),
         wallet: ($p.wallet_build_seconds - $cold + $p.final_cold_reopen_seconds),
         combined: ($p.total_seconds - $cold),
+        validated: $p.total_seconds,
         cold: $cold,
         canonical_bytes: (.canonical_storage_ready.physical_store_bytes - .canonical_storage_ready.wal_file_bytes),
         wallet_bytes: (.wallet_storage_ready.physical_store_bytes - .wallet_storage_ready.wal_file_bytes),
@@ -507,12 +541,15 @@ segmented_campaign_program='
         check(close_to($build.rocksdb_canonical_seconds; $rocksdb.canonical)
             and close_to($build.rocksdb_wallet_seconds; $rocksdb.wallet)
             and close_to($build.rocksdb_combined_seconds; $rocksdb.combined)
+            and close_to($build.rocksdb_validated_combined_seconds; $rocksdb.validated)
             and close_to($build.excluded_rocksdb_wallet_cold_validation_seconds; $rocksdb.cold);
           "\(.path) records RocksDB canonical, wallet, or combined build seconds other than its trial lifecycle report"),
         check(ratio_matches($build.canonical_ratio; $build.canonical_seconds; $rocksdb.canonical)
             and ratio_matches($build.wallet_ratio; $build.wallet_seconds; $rocksdb.wallet)
             and ratio_matches($build.combined_ratio; $build.combined_seconds; $rocksdb.combined)
-            and $gate.build_time_ratio_vs_rocksdb == $build.combined_ratio;
+            and ratio_matches($build.validated_combined_ratio; $build.validated_combined_seconds; $rocksdb.validated)
+            and $gate.build_time_ratio_vs_rocksdb == $build.combined_ratio
+            and $gate.build_time_with_validation_ratio_vs_rocksdb == $build.validated_combined_ratio;
           "\(.path) claims build ratios that its trial lifecycle report does not give"),
         check($size.rocksdb_canonical_bytes == $rocksdb.canonical_bytes
             and $size.rocksdb_wallet_bytes == $rocksdb.wallet_bytes
@@ -524,7 +561,11 @@ segmented_campaign_program='
             and ratio_matches($size.combined_ratio_without_wal; $size.total_bytes_without_wal;
               $rocksdb.canonical_bytes + $rocksdb.wallet_bytes)
             and ratio_matches($size.combined_ratio_with_wal; $size.total_bytes_with_recovery_wal; $rocksdb.bytes_with_wal)
-            and $gate.storage_size_ratio_vs_rocksdb == $size.combined_ratio_with_wal;
+            and $gate.storage_size_ratio_vs_rocksdb == $size.combined_ratio_with_wal
+            and (if $size.total_bytes_with_pg_wal_directory == null then $size.combined_ratio_with_pg_wal_directory == null
+                 else ratio_matches($size.combined_ratio_with_pg_wal_directory;
+                   $size.total_bytes_with_pg_wal_directory; $rocksdb.bytes_with_wal) end)
+            and $gate.storage_size_with_pg_wal_directory_ratio_vs_rocksdb == $size.combined_ratio_with_pg_wal_directory;
           "\(.path) claims size ratios that its trial lifecycle store bytes do not give")
       ];
   # Recomputes a PostgreSQL stream'"'"'s comparison from the linked RocksDB
@@ -756,9 +797,16 @@ segmented_campaign_program='
         canonical_build_time_ratios: map(.report.build_comparison.canonical_ratio),
         build_time_verdict: (map(.report.adr0004_gate_evaluation)
           | verdict(.build_time_gate_passed; .build_time_gate_provisional)),
+        build_time_with_validation_ratios: map(.report.adr0004_gate_evaluation.build_time_with_validation_ratio_vs_rocksdb),
+        build_time_with_validation_verdict: (map(.report.adr0004_gate_evaluation)
+          | verdict(.build_time_with_validation_gate_passed; .build_time_gate_provisional)),
         storage_size_ratios: map(.report.adr0004_gate_evaluation.storage_size_ratio_vs_rocksdb),
         storage_size_verdict: (map(.report.adr0004_gate_evaluation)
-          | verdict(.storage_size_gate_passed; .storage_size_gate_provisional))
+          | verdict(.storage_size_gate_passed; .storage_size_gate_provisional)),
+        storage_size_with_pg_wal_directory_ratios:
+          map(.report.adr0004_gate_evaluation.storage_size_with_pg_wal_directory_ratio_vs_rocksdb),
+        storage_size_with_pg_wal_directory_verdict: (map(.report.adr0004_gate_evaluation)
+          | verdict(.storage_size_with_pg_wal_directory_gate_passed; .storage_size_gate_provisional))
       }],
       attaches: [$postgres | map(select(.role == "postgres-attach")) | group_by(attach_config)[] | {
         postgres_major: (.[0] | major),

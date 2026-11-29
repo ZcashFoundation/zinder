@@ -1445,6 +1445,7 @@ cat >"$segmented_valid_report" <<'JSON'
     "wallet_finalize_seconds": 0.05,
     "durable_checkpoint_seconds": 0.02,
     "post_build_vacuum_seconds": 0.03,
+    "completion_seconds": 0.01,
     "bulk_build_seconds": 1.1,
     "fresh_validation_seconds": 0.1,
     "range_streaming_seconds": 0.0
@@ -1518,18 +1519,22 @@ cat >"$segmented_valid_report" <<'JSON'
   "build_comparison": {
     "canonical_seconds": 0.92,
     "wallet_seconds": 0.2,
-    "combined_seconds": 1.12,
+    "publication_seconds": 0.04,
+    "combined_seconds": 1.16,
     "excluded_postgres_fresh_validation_seconds": 0.1,
-    "excluded_postgres_post_build_vacuum_seconds": 0.03,
+    "validated_combined_seconds": 1.26,
     "rocksdb_canonical_publication_mode": null,
     "rocksdb_canonical_seconds": null,
     "rocksdb_wallet_seconds": null,
     "rocksdb_combined_seconds": null,
+    "rocksdb_validated_combined_seconds": null,
     "excluded_rocksdb_wallet_cold_validation_seconds": null,
     "canonical_ratio": null,
     "wallet_ratio": null,
     "combined_ratio": null,
+    "validated_combined_ratio": null,
     "gate_statistic": "combined-canonical-plus-wallet-seconds",
+    "validated_gate_statistic": "combined-seconds-with-validation",
     "wallet_comparison_provisional": true,
     "postgres_wallet_tables": ["wallet_utxo", "wallet_address_tx"],
     "rocksdb_wallet_families_absent_in_postgres": ["transparent_address_balance", "reorg_undo"],
@@ -1565,6 +1570,7 @@ cat >"$segmented_valid_report" <<'JSON'
     "recovery_wal_bytes": 4000,
     "total_bytes_with_recovery_wal": 104000,
     "pg_wal_directory_bytes": 64000,
+    "total_bytes_with_pg_wal_directory": 164000,
     "rocksdb_canonical_bytes": null,
     "rocksdb_wallet_bytes": null,
     "rocksdb_wal_bytes": null,
@@ -1574,7 +1580,9 @@ cat >"$segmented_valid_report" <<'JSON'
     "wallet_ratio": null,
     "combined_ratio_without_wal": null,
     "combined_ratio_with_wal": null,
+    "combined_ratio_with_pg_wal_directory": null,
     "gate_statistic": "combined-relations-plus-recovery-wal-bytes",
+    "pg_wal_directory_gate_statistic": "combined-relations-plus-pg-wal-directory-bytes",
     "wallet_comparison_provisional": true
   },
   "streaming_comparison": {
@@ -1592,12 +1600,18 @@ cat >"$segmented_valid_report" <<'JSON'
     "tip_commit_gate_statistic": "max-ms-of-uncontended-and-contended-phases",
     "tip_commit_p99_distinct_from_max": false,
     "build_gate_statistic": "combined-canonical-plus-wallet-seconds",
+    "validated_build_gate_statistic": "combined-seconds-with-validation",
     "storage_gate_statistic": "combined-relations-plus-recovery-wal-bytes",
+    "pg_wal_directory_storage_gate_statistic": "combined-relations-plus-pg-wal-directory-bytes",
     "build_time_ratio_vs_rocksdb": null,
     "build_time_gate_passed": null,
+    "build_time_with_validation_ratio_vs_rocksdb": null,
+    "build_time_with_validation_gate_passed": null,
     "build_time_gate_provisional": true,
     "storage_size_ratio_vs_rocksdb": null,
     "storage_size_gate_passed": null,
+    "storage_size_with_pg_wal_directory_ratio_vs_rocksdb": null,
+    "storage_size_with_pg_wal_directory_gate_passed": null,
     "storage_size_gate_provisional": true,
     "tip_commit_latency_under_2s": true,
     "uncontended_tip_commit_under_2s": true,
@@ -1657,7 +1671,11 @@ expect_segmented_rejected pg-wal-directory-disagrees '.size_comparison.pg_wal_di
 expect_segmented_rejected build-parts-disagree '.build_comparison.canonical_seconds = 2.0'
 expect_segmented_rejected combined-includes-validation '.build_comparison.combined_seconds = 1.22 | .build_comparison.canonical_seconds = 1.02'
 expect_segmented_rejected excluded-validation-disagrees '.build_comparison.excluded_postgres_fresh_validation_seconds = 0'
-expect_segmented_rejected excluded-vacuum-disagrees '.build_comparison.excluded_postgres_post_build_vacuum_seconds = 0'
+expect_segmented_rejected publication-disagrees '.build_comparison.publication_seconds = 0.03'
+expect_segmented_rejected publication-left-out '.build_comparison.publication_seconds = 0 | .build_comparison.combined_seconds = 1.12 | .build_comparison.validated_combined_seconds = 1.22'
+expect_segmented_rejected validated-boundary-without-validation '.build_comparison.validated_combined_seconds = 1.16'
+expect_segmented_rejected missing-completion-timing 'del(.timings.completion_seconds)'
+expect_segmented_rejected pg-wal-directory-total-disagrees '.size_comparison.total_bytes_with_pg_wal_directory = 104000'
 expect_segmented_rejected missing-vacuum-timing 'del(.timings.post_build_vacuum_seconds)'
 expect_segmented_rejected preparation-arm-disagrees '.build_comparison.preparation.postgres_arm_cpu_limit_cores = 7.5'
 expect_segmented_rejected streaming-arm-disagrees '.streaming_comparison.postgres_arm_memory_limit_bytes = 16642998272'
@@ -1731,11 +1749,12 @@ jq "$timed_commits_jq"'
   | .timings |= (.prepare_seconds = 0 | .schema_create_seconds = 0 | .wallet_projection_seconds = 0
       | .seal_seconds = 0 | .bulk_copy_seconds = 0 | .wallet_copy_seconds = 0 | .finalize_seconds = 0
       | .wallet_finalize_seconds = 0 | .durable_checkpoint_seconds = 0 | .post_build_vacuum_seconds = 0
-      | .bulk_build_seconds = 0)
-  | .build_comparison.excluded_postgres_post_build_vacuum_seconds = 0
+      | .completion_seconds = 0 | .bulk_build_seconds = 0)
   | .build_comparison.canonical_seconds = 0
   | .build_comparison.wallet_seconds = 0
+  | .build_comparison.publication_seconds = 0
   | .build_comparison.combined_seconds = 0
+  | .build_comparison.validated_combined_seconds = 0.1
   | .configuration.concurrent_readers = 4
   | .tip_follow.uncontended_commit_latencies_ms.sample_count = 100
   | .tip_follow.contended_commit_latencies_ms.sample_count = 100
@@ -1792,7 +1811,7 @@ expect_attach_rejected validation-from-tip-fixture '.validation.first_height = 1
 expect_attach_rejected attach-with-build-baseline '.baseline_reports.rocksdb_build_report_sha256 = ("a" * 64)'
 expect_attach_rejected missing-attached-build '.attached_build = null'
 expect_attach_rejected tip-digest-differs '.validation.run_sequence_digest_hex = ("9" * 64)'
-expect_attach_rejected attach-that-vacuumed '.timings.post_build_vacuum_seconds = 0.5 | .build_comparison.excluded_postgres_post_build_vacuum_seconds = 0.5'
+expect_attach_rejected attach-that-vacuumed '.timings.post_build_vacuum_seconds = 0.5 | .build_comparison.publication_seconds = 0.5 | .build_comparison.combined_seconds = 0.5 | .build_comparison.validated_combined_seconds = 0.6'
 expect_attach_rejected vacuum-wait-exceeds-attach '.attached_build.vacuum_wait_seconds = 3.0'
 expect_attach_rejected missing-vacuum-wait 'del(.attached_build.vacuum_wait_seconds)'
 expect_attach_rejected attach-with-build-gate '.adr0004_gate_evaluation.storage_size_ratio_vs_rocksdb = 1.2 | .size_comparison.combined_ratio_with_wal = 1.2 | .adr0004_gate_evaluation.storage_size_gate_passed = true'
@@ -1821,10 +1840,12 @@ jq '
   | .build_comparison.rocksdb_canonical_seconds = 0.5
   | .build_comparison.rocksdb_wallet_seconds = 0.3
   | .build_comparison.rocksdb_combined_seconds = 1.0
+  | .build_comparison.rocksdb_validated_combined_seconds = 1.2
   | .build_comparison.excluded_rocksdb_wallet_cold_validation_seconds = 0.2
   | .build_comparison.canonical_ratio = 1.84
   | .build_comparison.wallet_ratio = (0.2 / 0.3)
-  | .build_comparison.combined_ratio = 1.12
+  | .build_comparison.combined_ratio = 1.16
+  | .build_comparison.validated_combined_ratio = (1.26 / 1.2)
   | .build_comparison.rocksdb_canonical_publication_mode = "trusted-fresh"
   | .build_comparison.preparation.rocksdb_block_prepare_concurrency = 4
   | .build_comparison.preparation.rocksdb_tree_hashing_workers = 1
@@ -1840,10 +1861,15 @@ jq '
   | .size_comparison.wallet_ratio = (20000 / 25000)
   | .size_comparison.combined_ratio_without_wal = (100000 / 85000)
   | .size_comparison.combined_ratio_with_wal = (104000 / 90000)
-  | .adr0004_gate_evaluation.build_time_ratio_vs_rocksdb = 1.12
+  | .size_comparison.combined_ratio_with_pg_wal_directory = (164000 / 90000)
+  | .adr0004_gate_evaluation.build_time_ratio_vs_rocksdb = 1.16
   | .adr0004_gate_evaluation.build_time_gate_passed = true
+  | .adr0004_gate_evaluation.build_time_with_validation_ratio_vs_rocksdb = (1.26 / 1.2)
+  | .adr0004_gate_evaluation.build_time_with_validation_gate_passed = true
   | .adr0004_gate_evaluation.storage_size_ratio_vs_rocksdb = (104000 / 90000)
   | .adr0004_gate_evaluation.storage_size_gate_passed = true
+  | .adr0004_gate_evaluation.storage_size_with_pg_wal_directory_ratio_vs_rocksdb = (164000 / 90000)
+  | .adr0004_gate_evaluation.storage_size_with_pg_wal_directory_gate_passed = true
 ' "$segmented_valid_report" >"$segmented_bulk_report"
 "$validator" --segmented-report "$segmented_bulk_report" >/dev/null ||
   fail "valid postgres-segmented-storage bulk report with baseline gates was rejected"
@@ -1862,6 +1888,12 @@ expect_bulk_rejected build-ratio-unmatched-preparation '.build_comparison.prepar
 expect_bulk_rejected build-ratio-with-missing-stage '.build_comparison.preparation.missing_in_postgres = ["tree_hashing_append"]'
 expect_bulk_rejected build-ratio-not-combined '.adr0004_gate_evaluation.build_time_ratio_vs_rocksdb = 1.02'
 expect_bulk_rejected build-gate-inconsistent '.adr0004_gate_evaluation.build_time_gate_passed = false'
+expect_bulk_rejected build-gate-at-threshold '.adr0004_gate_evaluation.build_time_ratio_vs_rocksdb = 4.0 | .build_comparison.combined_ratio = 4.0 | .build_comparison.rocksdb_combined_seconds = 0.29'
+expect_bulk_rejected validated-build-gate-at-threshold '.adr0004_gate_evaluation.build_time_with_validation_ratio_vs_rocksdb = 4.0 | .build_comparison.validated_combined_ratio = 4.0 | .build_comparison.rocksdb_validated_combined_seconds = 0.315'
+expect_bulk_rejected validated-ratio-not-validated-boundary '.adr0004_gate_evaluation.build_time_with_validation_ratio_vs_rocksdb = 1.16'
+expect_bulk_rejected validated-rocksdb-without-cold-validation '.build_comparison.rocksdb_validated_combined_seconds = 1.0 | .build_comparison.validated_combined_ratio = 1.26'
+expect_bulk_rejected pg-wal-directory-gate-inconsistent '.adr0004_gate_evaluation.storage_size_with_pg_wal_directory_gate_passed = false'
+expect_bulk_rejected pg-wal-directory-ratio-not-reported '.adr0004_gate_evaluation.storage_size_with_pg_wal_directory_ratio_vs_rocksdb = (104000 / 90000)'
 expect_bulk_rejected build-gate-over-threshold '.adr0004_gate_evaluation.build_time_ratio_vs_rocksdb = 4.5 | .build_comparison.combined_ratio = 4.5'
 expect_bulk_rejected size-ratio-without-wal '.footprint.recovery_wal_bytes = null | .footprint.total_storage_bytes_with_recovery_wal = null | .size_comparison.recovery_wal_bytes = null | .size_comparison.total_bytes_with_recovery_wal = null'
 expect_bulk_rejected gates-without-durable-checkpoint '.durable_checkpoint_performed = false'
@@ -2113,6 +2145,8 @@ jq -e '
   and ([.builds[].postgres_major] | sort) == [17, 18]
   and all(.builds[]; .build_time_verdict == "provisional-pass" and (.build_time_ratios | length) == 3)
   and all(.builds[]; .storage_size_verdict == "provisional-pass")
+  and all(.builds[]; .build_time_with_validation_verdict == "provisional-pass"
+    and .storage_size_with_pg_wal_directory_verdict == "provisional-pass")
   and (.attaches | length) == 4
   and all(.attaches[]; .tip_commit_verdict == "pass" and (.max_commit_ms | sort) == [13, 14, 15])
   and all(.attaches[]; .uncontended_tip_commit_verdict == "pass" and .contended_tip_commit_verdict == "pass")
@@ -2247,6 +2281,8 @@ expect_campaign_rejected_with rocksdb-mean-disagrees-with-readers trial-02-rocks
 expect_campaign_rejected_with size-bytes-disagree trial-01-rocksdb-build.json '.canonical_storage_ready.physical_store_bytes = 70000' relink "records RocksDB store bytes other than its trial lifecycle report"
 expect_campaign_rejected_with canonical-build-denominator trial-02-rocksdb-build.json '.phase_durations.canonical_source_load_seconds = 0.4 | .phase_durations.wallet_build_seconds = 0.3' relink "records RocksDB canonical, wallet, or combined build seconds"
 expect_campaign_rejected_with wallet-build-denominator trial-03-rocksdb-build.json '.phase_durations.final_cold_reopen_seconds = 0.2 | .phase_durations.total_seconds = 1.3' relink "records RocksDB canonical, wallet, or combined build seconds"
+expect_campaign_rejected_with validated-build-denominator trial-01-rocksdb-build.json '.phase_durations.total_seconds = 1.3 | .wallet_storage_ready.phase_durations.cold_validation_seconds = 0.3 | .phase_durations.wallet_build_seconds = 0.5' relink "records RocksDB canonical, wallet, or combined build seconds"
+expect_campaign_rejected_with claimed-pg-wal-directory-ratio 'trial-02-pg17-build.json' '.size_comparison.combined_ratio_with_pg_wal_directory = 1.5 | .adr0004_gate_evaluation.storage_size_with_pg_wal_directory_ratio_vs_rocksdb = 1.5' "" "claims size ratios that its trial lifecycle store bytes do not give"
 expect_campaign_rejected_with claimed-size-ratio 'trial-01-pg18-build.json' '.size_comparison.canonical_ratio = 1.0' "" "claims size ratios that its trial lifecycle store bytes do not give"
 
 # RocksDB containers sized like the PostgreSQL client alone give PostgreSQL

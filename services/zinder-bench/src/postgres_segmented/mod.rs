@@ -238,6 +238,9 @@ pub struct PostgresSegmentedBuildTimings {
     pub fresh_validation_seconds: f64,
     /// Relation/TOAST/index/WAL footprint query duration.
     pub footprint_measurement_seconds: f64,
+    /// Subtree-root verification and the transaction that marks the schema
+    /// complete, after the tip phases.
+    pub completion_seconds: f64,
     /// Long-range streaming measurement duration, including reader connects.
     pub range_streaming_seconds: f64,
 }
@@ -364,6 +367,7 @@ struct BulkSessionOutcome {
 struct TipAndFootprintOutcome {
     uncontended_duration: Duration,
     contended_duration: Duration,
+    completion_duration: Duration,
     footprint_duration: Duration,
     extra_prepare_duration: Duration,
     tip_follow: TipFollowRunMetrics,
@@ -913,7 +917,7 @@ async fn execute_tip_and_footprint_phase(
         )?;
     }
 
-    complete_persisted_chain(config, prepared, bulk).await?;
+    let completion_duration = timed(complete_persisted_chain(config, prepared, bulk)).await?;
     let mut outcome = measure_final_tip_and_footprint(
         config,
         bulk,
@@ -926,6 +930,7 @@ async fn execute_tip_and_footprint_phase(
     .await?;
     outcome.pooled_contended_clients = contended.pooled_reader_clients;
     outcome.phase_heights = (uncontended_range, contended_range);
+    outcome.completion_duration = completion_duration;
     if let Some(copy) = replay {
         outcome.add_uncontended_copy(&copy);
     }
@@ -944,6 +949,15 @@ impl TipAndFootprintOutcome {
             .max(copy.metrics.max_segment_bytes_observed);
         self.extra_prepare_duration += copy.extra_prepare_duration;
     }
+}
+
+/// Runs `step` and returns how long it took.
+async fn timed(
+    step: impl std::future::Future<Output = Result<(), BenchError>>,
+) -> Result<Duration, BenchError> {
+    let started = Instant::now();
+    step.await?;
+    Ok(started.elapsed())
 }
 
 /// The layout the run follows: replayed when it has an uncontended copy.
@@ -1104,6 +1118,7 @@ async fn measure_final_tip_and_footprint(
     Ok(TipAndFootprintOutcome {
         uncontended_duration: durations.0,
         contended_duration: durations.1,
+        completion_duration: Duration::ZERO,
         footprint_duration,
         extra_prepare_duration,
         tip_follow,
@@ -1382,6 +1397,7 @@ fn assemble_run_report(
         contended_tip_follow_seconds: tip_outcome.contended_duration.as_secs_f64(),
         fresh_validation_seconds: fresh_val_duration.as_secs_f64(),
         footprint_measurement_seconds: tip_outcome.footprint_duration.as_secs_f64(),
+        completion_seconds: tip_outcome.completion_duration.as_secs_f64(),
         range_streaming_seconds: 0.0,
     };
     PostgresSegmentedRunReport {

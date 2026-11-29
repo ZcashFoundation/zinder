@@ -37,7 +37,13 @@ pub use segmented_comparison::{
     PostgresSegmentedBuildComparison, PostgresSegmentedPreparationSummary,
     PostgresSegmentedSizeComparison, PostgresSegmentedStreamingComparison, PreparationComparison,
     ROCKSDB_WALLET_FAMILIES_ABSENT_IN_POSTGRES, RocksDbBuildBaseline, SIZE_GATE_STATISTIC,
+    SIZE_WITH_PG_WAL_DIRECTORY_STATISTIC, VALIDATED_BUILD_GATE_STATISTIC,
 };
+
+/// Build-time ratio a `PostgreSQL` build must stay under (`under 4x`).
+pub const BUILD_TIME_MAX_RATIO: f64 = 4.0;
+/// Size ratio a `PostgreSQL` build must stay under (`under 2x`).
+pub const STORAGE_SIZE_MAX_RATIO: f64 = 2.0;
 
 /// Machine-readable report schema version for `canonical-replay-storage` reports.
 pub const REPORT_FORMAT_VERSION: u32 = 1;
@@ -1725,6 +1731,8 @@ pub struct PostgresSegmentedTimingSummary {
     pub fresh_validation_seconds: f64,
     /// Relation/TOAST/index/WAL footprint query duration.
     pub footprint_measurement_seconds: f64,
+    /// Subtree-root verification and the transaction marking the schema complete.
+    pub completion_seconds: f64,
     /// Long-range streaming measurement duration, including reader connects.
     pub range_streaming_seconds: f64,
     /// Bulk build rate in blocks per second over initial prefix.
@@ -1932,14 +1940,20 @@ pub struct PostgresSegmentedGateEvaluation {
     pub concurrent_readers_zero_errors: bool,
     /// True when `--rocksdb-baseline-report` supplied comparison measurements.
     pub baseline_provided: bool,
-    /// Baseline `RocksDB` build duration in seconds, if supplied.
+    /// Baseline `RocksDB` build duration in seconds at the ADR-0004 boundary, if supplied.
     pub rocksdb_build_seconds: Option<f64>,
+    /// Baseline `RocksDB` build duration with its validation, the #246 boundary.
+    pub rocksdb_validated_build_seconds: Option<f64>,
     /// Baseline `RocksDB` physical store bytes of both stores, WAL files included, if supplied.
     pub rocksdb_storage_bytes: Option<u64>,
     /// Statistic the build gate compares.
     pub build_gate_statistic: &'static str,
+    /// Statistic the build gate compares at the #246 boundary.
+    pub validated_build_gate_statistic: &'static str,
     /// Statistic the size gate compares.
     pub storage_gate_statistic: &'static str,
+    /// Statistic of the size gate that counts the whole `pg_wal`.
+    pub pg_wal_directory_storage_gate_statistic: &'static str,
     /// Baseline `RocksDB` per-reader mean streaming blocks/s over the same range, if supplied.
     pub rocksdb_streaming_blocks_per_second: Option<f64>,
     /// Baseline `RocksDB` per-reader mean streaming output bytes/s, if supplied.
@@ -1950,10 +1964,15 @@ pub struct PostgresSegmentedGateEvaluation {
     pub streaming_output_digest_matches_rocksdb: Option<bool>,
     /// Per-reader output byte-rate ratio (`postgres / rocksdb`), informational.
     pub streaming_bytes_ratio_vs_rocksdb: Option<f64>,
-    /// Build duration ratio (`postgres_build / rocksdb_build`, target `<= 4.0`).
+    /// Build duration ratio at the ADR-0004 boundary (`postgres_build / rocksdb_build`, target `< 4.0`).
     pub build_time_ratio_vs_rocksdb: Option<f64>,
-    /// Whether build-time ratio satisfied `<= 4.0` (`None` when unmeasured).
+    /// Whether the build-time ratio stayed under 4.0 (`None` when unmeasured).
     pub build_time_gate_passed: Option<bool>,
+    /// Build duration ratio at the #246 boundary, which adds each engine's
+    /// validation of its build (target `< 4.0`).
+    pub build_time_with_validation_ratio_vs_rocksdb: Option<f64>,
+    /// Whether the validated build-time ratio stayed under 4.0.
+    pub build_time_with_validation_gate_passed: Option<bool>,
     /// `true` while the compared wallet is a provisional subset: a pass is not
     /// final, while a miss stands, because a complete wallet only adds work.
     pub build_time_gate_provisional: bool,
@@ -1961,6 +1980,10 @@ pub struct PostgresSegmentedGateEvaluation {
     pub storage_size_ratio_vs_rocksdb: Option<f64>,
     /// Whether storage-size ratio satisfied `< 2.0` (`None` when unmeasured).
     pub storage_size_gate_passed: Option<bool>,
+    /// Size ratio counting every file in `pg_wal` instead of recovery WAL (target `< 2.0`).
+    pub storage_size_with_pg_wal_directory_ratio_vs_rocksdb: Option<f64>,
+    /// Whether the `pg_wal`-directory size ratio stayed under 2.0.
+    pub storage_size_with_pg_wal_directory_gate_passed: Option<bool>,
     /// `true` while the compared wallet is a provisional subset, as for the build gate.
     pub storage_size_gate_provisional: bool,
     /// Per-reader streaming throughput ratio (`postgres_rate / rocksdb_rate`, target `>= 0.5`).
@@ -2349,18 +2372,25 @@ impl PostgresSegmentedStorageReport {
             }
             _ => false,
         };
+        let pg_wal_directory_total = self
+            .footprint
+            .pg_wal_directory_bytes
+            .and_then(|wal| self.footprint.total_storage_bytes.checked_add(wal));
         if !close(
-            build.canonical_seconds + build.wallet_seconds,
+            build.canonical_seconds + build.wallet_seconds + build.publication_seconds,
             build.combined_seconds,
         ) || !close(
-            build.combined_seconds,
+            build.canonical_seconds + build.wallet_seconds,
             timings.bulk_build_seconds + timings.durable_checkpoint_seconds,
+        ) || !close(
+            build.publication_seconds,
+            timings.post_build_vacuum_seconds + timings.completion_seconds,
         ) || !close(
             build.excluded_postgres_fresh_validation_seconds,
             timings.fresh_validation_seconds,
         ) || !close(
-            build.excluded_postgres_post_build_vacuum_seconds,
-            timings.post_build_vacuum_seconds,
+            build.validated_combined_seconds,
+            build.combined_seconds + timings.fresh_validation_seconds,
         ) || !close(
             build.wallet_seconds,
             timings.wallet_projection_seconds
@@ -2376,6 +2406,9 @@ impl PostgresSegmentedStorageReport {
             || size.total_bytes_with_recovery_wal
                 != self.footprint.total_storage_bytes_with_recovery_wal
             || size.pg_wal_directory_bytes != self.footprint.pg_wal_directory_bytes
+            || size.total_bytes_with_pg_wal_directory != pg_wal_directory_total
+            || build.validated_gate_statistic != VALIDATED_BUILD_GATE_STATISTIC
+            || size.pg_wal_directory_gate_statistic != SIZE_WITH_PG_WAL_DIRECTORY_STATISTIC
         {
             return Err(BenchError::report_format(
                 "postgres-segmented build or size comparison disagrees with its timings or footprint",
@@ -2388,11 +2421,11 @@ impl PostgresSegmentedStorageReport {
     /// A build or size ratio needs a full-fixture build that ran the durable
     /// checkpoint, matched preparation for the build, and recovery WAL for the
     /// size; a provisional gate can never make every baseline gate pass.
-    fn validate_build_and_size_gates(&self) -> Result<(), BenchError> {
-        let gate = &self.adr0004_gate_evaluation;
-        let build = &self.build_comparison;
-        let size = &self.size_comparison;
-        let preparation = &build.preparation;
+    /// Whether both comparisons record the `PostgreSQL` client and arm
+    /// limits of the runtime evidence, and whether the arm matches the
+    /// `RocksDB` build envelope.
+    fn recorded_envelopes(&self) -> (bool, bool) {
+        let preparation = &self.build_comparison.preparation;
         let envelopes = segmented_comparison::PostgresEnvelopes::of(&self.runtime_evidence);
         let envelopes_equal = envelopes
             .arm
@@ -2424,13 +2457,35 @@ impl PostgresSegmentedStorageReport {
             streaming.postgres_arm_cpu_limit_cores,
             streaming.postgres_arm_memory_limit_bytes,
         );
+        (clients_recorded, envelopes_equal)
+    }
+
+    fn validate_build_and_size_gates(&self) -> Result<(), BenchError> {
+        let gate = &self.adr0004_gate_evaluation;
+        let build = &self.build_comparison;
+        let size = &self.size_comparison;
+        let preparation = &build.preparation;
+        let (clients_recorded, envelopes_equal) = self.recorded_envelopes();
         let full_bulk_build = self.attached_build.is_none()
             && self.configuration.tip_follow_block_count == 0
             && self.configuration.bulk_block_count == self.configuration.total_block_count;
-        let build_gated =
-            gate.build_time_ratio_vs_rocksdb.is_some() || gate.build_time_gate_passed.is_some();
-        let size_gated =
-            gate.storage_size_ratio_vs_rocksdb.is_some() || gate.storage_size_gate_passed.is_some();
+        let build_gated = [
+            gate.build_time_ratio_vs_rocksdb.is_some(),
+            gate.build_time_gate_passed.is_some(),
+            gate.build_time_with_validation_ratio_vs_rocksdb.is_some(),
+            gate.build_time_with_validation_gate_passed.is_some(),
+        ]
+        .contains(&true);
+        let size_gated = [
+            gate.storage_size_ratio_vs_rocksdb.is_some(),
+            gate.storage_size_gate_passed.is_some(),
+            gate.storage_size_with_pg_wal_directory_ratio_vs_rocksdb
+                .is_some(),
+            gate.storage_size_with_pg_wal_directory_gate_passed
+                .is_some(),
+        ]
+        .contains(&true);
+        validate_gate_verdicts(gate)?;
         if !clients_recorded
             || (preparation.matched == Some(true) && !envelopes_equal)
             || ((build_gated || size_gated)
@@ -2444,7 +2499,9 @@ impl PostgresSegmentedStorageReport {
             && (preparation.matched != Some(true)
                 || build.rocksdb_canonical_publication_mode
                     != Some(MATCHED_CANONICAL_PUBLICATION_MODE)
-                || gate.build_time_ratio_vs_rocksdb != build.combined_ratio)
+                || gate.build_time_ratio_vs_rocksdb != build.combined_ratio
+                || gate.build_time_with_validation_ratio_vs_rocksdb
+                    != build.validated_combined_ratio)
         {
             return Err(BenchError::report_format(
                 "postgres-segmented build ratio requires matched preparation, a trusted-fresh baseline, and equals the combined ratio",
@@ -2452,7 +2509,9 @@ impl PostgresSegmentedStorageReport {
         }
         if size_gated
             && (self.footprint.recovery_wal_bytes.is_none()
-                || gate.storage_size_ratio_vs_rocksdb != size.combined_ratio_with_wal)
+                || gate.storage_size_ratio_vs_rocksdb != size.combined_ratio_with_wal
+                || gate.storage_size_with_pg_wal_directory_ratio_vs_rocksdb
+                    != size.combined_ratio_with_pg_wal_directory)
         {
             return Err(BenchError::report_format(
                 "postgres-segmented size ratio requires recovery WAL and equals the combined ratio with WAL",
@@ -2892,6 +2951,7 @@ impl PostgresSegmentedStorageReport {
                 "range_streaming_seconds",
                 self.timings.range_streaming_seconds,
             ),
+            ("completion_seconds", self.timings.completion_seconds),
             ("wallet_copy_seconds", self.timings.wallet_copy_seconds),
             (
                 "wallet_finalize_seconds",
@@ -3082,6 +3142,36 @@ pub fn validate_range_streaming_summary(
     Ok(())
 }
 
+/// Each build and size verdict passes exactly when its ratio stays under
+/// its threshold, and is unset with its ratio.
+fn validate_gate_verdicts(gate: &PostgresSegmentedGateEvaluation) -> Result<(), BenchError> {
+    let verdict_follows = |ratio: Option<f64>, passed: Option<bool>, limit: f64| {
+        passed == ratio.map(|ratio| ratio < limit)
+    };
+    if !verdict_follows(
+        gate.build_time_ratio_vs_rocksdb,
+        gate.build_time_gate_passed,
+        BUILD_TIME_MAX_RATIO,
+    ) || !verdict_follows(
+        gate.build_time_with_validation_ratio_vs_rocksdb,
+        gate.build_time_with_validation_gate_passed,
+        BUILD_TIME_MAX_RATIO,
+    ) || !verdict_follows(
+        gate.storage_size_ratio_vs_rocksdb,
+        gate.storage_size_gate_passed,
+        STORAGE_SIZE_MAX_RATIO,
+    ) || !verdict_follows(
+        gate.storage_size_with_pg_wal_directory_ratio_vs_rocksdb,
+        gate.storage_size_with_pg_wal_directory_gate_passed,
+        STORAGE_SIZE_MAX_RATIO,
+    ) {
+        return Err(BenchError::report_format(
+            "postgres-segmented build and size verdicts must pass exactly when their ratios stay under 4.0 and 2.0",
+        ));
+    }
+    Ok(())
+}
+
 /// Requires each build ratio to divide the `PostgreSQL` seconds by the
 /// `RocksDB` seconds it names, and the `RocksDB` wallet cold validation to be
 /// recorded exactly when `RocksDB` seconds are.
@@ -3101,6 +3191,7 @@ fn validate_build_ratio_arithmetic(
         build.rocksdb_canonical_seconds,
         build.rocksdb_wallet_seconds,
         build.rocksdb_combined_seconds,
+        build.rocksdb_validated_combined_seconds,
     ];
     let non_negative = |seconds: f64| seconds.is_finite() && seconds >= 0.0;
     let exclusion_recorded = build
@@ -3130,9 +3221,22 @@ fn validate_build_ratio_arithmetic(
             build.combined_seconds,
             build.rocksdb_combined_seconds,
         )
+        || !ratio_consistent(
+            build.validated_combined_ratio,
+            build.validated_combined_seconds,
+            build.rocksdb_validated_combined_seconds,
+        )
+        || build
+            .rocksdb_combined_seconds
+            .zip(build.excluded_rocksdb_wallet_cold_validation_seconds)
+            .map(|(combined, cold)| combined + cold)
+            .zip(build.rocksdb_validated_combined_seconds)
+            .is_some_and(|(expected, validated)| {
+                (expected - validated).abs() > expected.abs().max(1.0) * 1e-9
+            })
     {
         return Err(BenchError::report_format(
-            "postgres-segmented build ratios must divide the PostgreSQL seconds by the RocksDB seconds without its wallet cold validation",
+            "postgres-segmented build ratios must divide the PostgreSQL seconds by the RocksDB seconds without its wallet cold validation, and with it at the validated boundary",
         ));
     }
     Ok(())
@@ -3403,6 +3507,7 @@ fn build_segmented_timing_summary(
         contended_tip_follow_seconds: run.timings.contended_tip_follow_seconds,
         fresh_validation_seconds: run.timings.fresh_validation_seconds,
         footprint_measurement_seconds: run.timings.footprint_measurement_seconds,
+        completion_seconds: run.timings.completion_seconds,
         range_streaming_seconds: run.timings.range_streaming_seconds,
         bulk_build_blocks_per_second,
     }
@@ -3486,11 +3591,29 @@ fn build_segmented_footprint_summary(
 
 struct BaselineGateComparison {
     rocksdb_build_seconds: Option<f64>,
+    rocksdb_validated_build_seconds: Option<f64>,
     rocksdb_storage_bytes: Option<u64>,
     build_time_ratio_vs_rocksdb: Option<f64>,
     build_time_gate_passed: Option<bool>,
+    build_time_with_validation_ratio_vs_rocksdb: Option<f64>,
+    build_time_with_validation_gate_passed: Option<bool>,
     storage_size_ratio_vs_rocksdb: Option<f64>,
     storage_size_gate_passed: Option<bool>,
+    storage_size_with_pg_wal_directory_ratio_vs_rocksdb: Option<f64>,
+    storage_size_with_pg_wal_directory_gate_passed: Option<bool>,
+}
+
+impl BaselineGateComparison {
+    /// Whether any measured build or size gate missed.
+    fn any_missed(&self) -> bool {
+        [
+            self.build_time_gate_passed,
+            self.build_time_with_validation_gate_passed,
+            self.storage_size_gate_passed,
+            self.storage_size_with_pg_wal_directory_gate_passed,
+        ]
+        .contains(&Some(false))
+    }
 }
 
 #[derive(Default)]
@@ -3512,17 +3635,30 @@ fn evaluate_baseline_comparison(
     size: &PostgresSegmentedSizeComparison,
 ) -> BaselineGateComparison {
     let durable = run.durable_checkpoint_performed;
-    let build_time_ratio_vs_rocksdb = build
-        .combined_ratio
-        .filter(|_| durable && build.preparation.matched == Some(true));
+    let build_gated = durable && build.preparation.matched == Some(true);
+    let build_time_ratio_vs_rocksdb = build.combined_ratio.filter(|_| build_gated);
+    let build_time_with_validation_ratio_vs_rocksdb =
+        build.validated_combined_ratio.filter(|_| build_gated);
     let storage_size_ratio_vs_rocksdb = size.combined_ratio_with_wal.filter(|_| durable);
+    let storage_size_with_pg_wal_directory_ratio_vs_rocksdb = size
+        .combined_ratio_with_pg_wal_directory
+        .filter(|_| durable);
+    let under = |limit: f64| move |ratio: f64| ratio < limit;
     BaselineGateComparison {
         rocksdb_build_seconds: build_time_ratio_vs_rocksdb.and(build.rocksdb_combined_seconds),
+        rocksdb_validated_build_seconds: build_time_with_validation_ratio_vs_rocksdb
+            .and(build.rocksdb_validated_combined_seconds),
         rocksdb_storage_bytes: size.rocksdb_total_bytes_with_wal,
         build_time_ratio_vs_rocksdb,
-        build_time_gate_passed: build_time_ratio_vs_rocksdb.map(|r| r <= 4.0),
+        build_time_gate_passed: build_time_ratio_vs_rocksdb.map(under(BUILD_TIME_MAX_RATIO)),
+        build_time_with_validation_ratio_vs_rocksdb,
+        build_time_with_validation_gate_passed: build_time_with_validation_ratio_vs_rocksdb
+            .map(under(BUILD_TIME_MAX_RATIO)),
         storage_size_ratio_vs_rocksdb,
-        storage_size_gate_passed: storage_size_ratio_vs_rocksdb.map(|r| r < 2.0),
+        storage_size_gate_passed: storage_size_ratio_vs_rocksdb.map(under(STORAGE_SIZE_MAX_RATIO)),
+        storage_size_with_pg_wal_directory_ratio_vs_rocksdb,
+        storage_size_with_pg_wal_directory_gate_passed:
+            storage_size_with_pg_wal_directory_ratio_vs_rocksdb.map(under(STORAGE_SIZE_MAX_RATIO)),
     }
 }
 
@@ -3634,6 +3770,32 @@ fn evaluate_tip_commit_latency(run: &PostgresSegmentedRunReport) -> TipCommitVer
     ))
 }
 
+/// `Some(false)` when any measured gate missed, `Some(true)` when every gate
+/// was measured and passed with none provisional, and `None` otherwise.
+fn all_baseline_verdict(
+    cmp: &BaselineGateComparison,
+    streaming: &StreamingGateComparison,
+    (standalone_failed, standalone_passed): (bool, bool),
+    provisional: bool,
+) -> Option<bool> {
+    if standalone_failed
+        || cmp.any_missed()
+        || streaming.streaming_throughput_gate_passed == Some(false)
+    {
+        return Some(false);
+    }
+    let every_gate_passed = [
+        cmp.build_time_gate_passed,
+        cmp.build_time_with_validation_gate_passed,
+        cmp.storage_size_gate_passed,
+        cmp.storage_size_with_pg_wal_directory_gate_passed,
+        streaming.streaming_throughput_gate_passed,
+    ]
+    .iter()
+    .all(|passed| *passed == Some(true));
+    (standalone_passed && !provisional && every_gate_passed).then_some(true)
+}
+
 fn evaluate_adr0004_gates(
     fixture: &FixtureSummary,
     run: &PostgresSegmentedRunReport,
@@ -3677,24 +3839,16 @@ fn evaluate_adr0004_gates(
         || !max_segment_bytes_respected
         || !live_tail_bounded
         || !concurrent_readers_zero_errors;
-    let any_baseline_failed = cmp.build_time_gate_passed == Some(false)
-        || cmp.storage_size_gate_passed == Some(false)
-        || streaming.streaming_throughput_gate_passed == Some(false);
-    let all_baseline_gates_passed = if !baseline_provided {
-        None
-    } else if standalone_failed || any_baseline_failed {
-        Some(false)
-    } else if all_standalone_gates_passed
-        && !build_time_gate_provisional
-        && !storage_size_gate_provisional
-        && cmp.build_time_gate_passed == Some(true)
-        && cmp.storage_size_gate_passed == Some(true)
-        && streaming.streaming_throughput_gate_passed == Some(true)
-    {
-        Some(true)
-    } else {
-        None
-    };
+    let all_baseline_gates_passed = baseline_provided
+        .then(|| {
+            all_baseline_verdict(
+                &cmp,
+                &streaming,
+                (standalone_failed, all_standalone_gates_passed),
+                build_time_gate_provisional || storage_size_gate_provisional,
+            )
+        })
+        .flatten();
 
     PostgresSegmentedGateEvaluation {
         tip_commit_latency_under_2s,
@@ -3709,9 +3863,12 @@ fn evaluate_adr0004_gates(
         concurrent_readers_zero_errors,
         baseline_provided,
         rocksdb_build_seconds: cmp.rocksdb_build_seconds,
+        rocksdb_validated_build_seconds: cmp.rocksdb_validated_build_seconds,
         rocksdb_storage_bytes: cmp.rocksdb_storage_bytes,
         build_gate_statistic: BUILD_GATE_STATISTIC,
+        validated_build_gate_statistic: VALIDATED_BUILD_GATE_STATISTIC,
         storage_gate_statistic: SIZE_GATE_STATISTIC,
+        pg_wal_directory_storage_gate_statistic: SIZE_WITH_PG_WAL_DIRECTORY_STATISTIC,
         rocksdb_streaming_blocks_per_second: streaming.rocksdb_streaming_blocks_per_second,
         rocksdb_streaming_bytes_per_second: streaming.rocksdb_streaming_bytes_per_second,
         streaming_gate_statistic: STREAMING_GATE_STATISTIC,
@@ -3719,9 +3876,16 @@ fn evaluate_adr0004_gates(
         streaming_bytes_ratio_vs_rocksdb: streaming.streaming_bytes_ratio_vs_rocksdb,
         build_time_ratio_vs_rocksdb: cmp.build_time_ratio_vs_rocksdb,
         build_time_gate_passed: cmp.build_time_gate_passed,
+        build_time_with_validation_ratio_vs_rocksdb: cmp
+            .build_time_with_validation_ratio_vs_rocksdb,
+        build_time_with_validation_gate_passed: cmp.build_time_with_validation_gate_passed,
         build_time_gate_provisional,
         storage_size_ratio_vs_rocksdb: cmp.storage_size_ratio_vs_rocksdb,
         storage_size_gate_passed: cmp.storage_size_gate_passed,
+        storage_size_with_pg_wal_directory_ratio_vs_rocksdb: cmp
+            .storage_size_with_pg_wal_directory_ratio_vs_rocksdb,
+        storage_size_with_pg_wal_directory_gate_passed: cmp
+            .storage_size_with_pg_wal_directory_gate_passed,
         storage_size_gate_provisional,
         streaming_throughput_ratio_vs_rocksdb: streaming.streaming_throughput_ratio_vs_rocksdb,
         streaming_throughput_gate_passed: streaming.streaming_throughput_gate_passed,
@@ -5946,8 +6110,9 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
         assert!(seg.build_comparison.wallet_comparison_provisional);
         assert_eq!(seg.adr0004_gate_evaluation.all_baseline_gates_passed, None);
 
-        // A full-fixture bulk build compares the build through the durable
-        // checkpoint; its fresh validation is measured but excluded.
+        // A full-fixture bulk build compares the build until the schema is
+        // marked complete; its fresh validation counts only at the
+        // validated boundary.
         let mut full_bulk = inputs;
         full_bulk.run.bulk_block_count = 10;
         full_bulk.run.tip_follow_block_count = 0;
@@ -5964,12 +6129,7 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
         let seg_bulk = full_bulk_report
             .postgres_segmented_storage()
             .ok_or_else(|| crate::BenchError::report_format("expected segmented variant"))?;
-        assert!(
-            seg_bulk
-                .adr0004_gate_evaluation
-                .build_time_ratio_vs_rocksdb
-                .is_some_and(|ratio| (ratio - 3.05).abs() < 1e-9)
-        );
+        assert_bulk_build_boundaries(seg_bulk);
         assert!(
             (seg_bulk
                 .build_comparison
@@ -6585,6 +6745,37 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
         run.tip_follow.mempool_evictions = 0;
     }
 
+    /// The ADR-0004 build ratio covers the build until the schema is marked
+    /// complete, and the validated ratio adds the fresh validation.
+    fn assert_bulk_build_boundaries(seg_bulk: &super::PostgresSegmentedStorageReport) {
+        let build = &seg_bulk.build_comparison;
+        assert!((build.publication_seconds - 0.03).abs() < 1e-9);
+        assert!(
+            seg_bulk
+                .adr0004_gate_evaluation
+                .build_time_ratio_vs_rocksdb
+                .zip(build.rocksdb_combined_seconds)
+                .is_some_and(|(ratio, rocksdb)| {
+                    (ratio - build.combined_seconds / rocksdb).abs() < 1e-9
+                        && (build.combined_seconds
+                            - build.canonical_seconds
+                            - build.wallet_seconds
+                            - 0.03)
+                            .abs()
+                            < 1e-9
+                })
+        );
+        assert!(
+            seg_bulk
+                .adr0004_gate_evaluation
+                .build_time_with_validation_ratio_vs_rocksdb
+                .zip(build.rocksdb_validated_combined_seconds)
+                .is_some_and(|(ratio, rocksdb)| {
+                    (ratio - (build.combined_seconds + 0.5) / rocksdb).abs() < 1e-9
+                })
+        );
+    }
+
     /// `PgBouncer` listing the sample run's two contended-phase readers.
     fn sample_pooled_reader_clients() -> crate::postgres_segmented::pooler::PooledReaderClients {
         crate::postgres_segmented::pooler::PooledReaderClients {
@@ -6668,6 +6859,7 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
                 contended_tip_follow_seconds: 0.4,
                 fresh_validation_seconds: 0.1,
                 footprint_measurement_seconds: 0.1,
+                completion_seconds: 0.01,
                 range_streaming_seconds: 0.0,
             },
             tip_follow: TipFollowRunMetrics {
