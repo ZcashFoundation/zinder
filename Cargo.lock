@@ -6705,6 +6705,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hex",
  "parking_lot 0.13.0",
+ "rayon",
  "rust-rocksdb",
  "rustix",
  "serde",
