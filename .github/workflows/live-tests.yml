@@ -348,7 +348,23 @@ jobs:
           NODE_AUTH_PASSWORD: ${{ secrets.NODE_TESTNET_AUTH_PASSWORD }}
         run: |
           problems=()
-          is_blank() { [[ -z "${1//[[:space:]]/}" ]]; }
+          # Mirrors Rust's str::trim, which the node target uses: ASCII
+          # whitespace plus the Unicode White_Space code points, matched by
+          # their UTF-8 bytes so the result does not depend on the locale.
+          unicode_spaces=(
+            $'\xc2\x85' $'\xc2\xa0' $'\xe1\x9a\x80'
+            $'\xe2\x80\x80' $'\xe2\x80\x81' $'\xe2\x80\x82' $'\xe2\x80\x83'
+            $'\xe2\x80\x84' $'\xe2\x80\x85' $'\xe2\x80\x86' $'\xe2\x80\x87'
+            $'\xe2\x80\x88' $'\xe2\x80\x89' $'\xe2\x80\x8a' $'\xe2\x80\xa8'
+            $'\xe2\x80\xa9' $'\xe2\x80\xaf' $'\xe2\x81\x9f' $'\xe3\x80\x80'
+          )
+          is_blank() {
+            local LC_ALL=C rest="$1" space
+            for space in "${unicode_spaces[@]}"; do
+              rest="${rest//"${space}"/}"
+            done
+            [[ -z "${rest//[[:space:]]/}" ]]
+          }
           if is_blank "${NODE_JSON_RPC_ADDR}"; then
             problems+=("NODE_TESTNET_JSON_RPC_ADDR is empty or blank")
           fi
