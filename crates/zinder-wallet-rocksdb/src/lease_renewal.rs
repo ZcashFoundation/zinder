@@ -157,6 +157,9 @@ pub(crate) fn bulk_load_progress(progress: Option<&BuildProgress>) -> &dyn BulkL
 pub(crate) trait LeaseClock: Sync {
     /// Returns the time the lease is judged against.
     fn now(&self) -> UnixTimestampMillis;
+    /// Returns time since an origin fixed for this clock, from a source that
+    /// never steps backward, to measure how long work took.
+    fn monotonic_reading(&self) -> Duration;
     /// Marks a step as running, before its worker starts.
     fn begin_step(&self);
     /// Marks the running step as ended. The step's worker calls this.
@@ -169,15 +172,29 @@ pub(crate) trait LeaseClock: Sync {
 }
 
 /// Wall clock that checks once per interval and wakes when the step ends.
-#[derive(Default)]
 pub(crate) struct SystemLeaseClock {
+    origin: Instant,
     step_ended: Mutex<bool>,
     ended: Condvar,
+}
+
+impl Default for SystemLeaseClock {
+    fn default() -> Self {
+        Self {
+            origin: Instant::now(),
+            step_ended: Mutex::new(false),
+            ended: Condvar::new(),
+        }
+    }
 }
 
 impl LeaseClock for SystemLeaseClock {
     fn now(&self) -> UnixTimestampMillis {
         UnixTimestampMillis::now()
+    }
+
+    fn monotonic_reading(&self) -> Duration {
+        self.origin.elapsed()
     }
 
     fn begin_step(&self) {
@@ -496,6 +513,10 @@ impl SteppedClock {
 impl LeaseClock for SteppedClock {
     fn now(&self) -> UnixTimestampMillis {
         UnixTimestampMillis::new(self.state.lock().now)
+    }
+
+    fn monotonic_reading(&self) -> Duration {
+        Duration::from_millis(self.state.lock().now)
     }
 
     fn begin_step(&self) {
@@ -1079,6 +1100,10 @@ mod tests {
     impl LeaseClock for ScheduledClock {
         fn now(&self) -> UnixTimestampMillis {
             UnixTimestampMillis::new(self.state.lock().now)
+        }
+
+        fn monotonic_reading(&self) -> Duration {
+            Duration::from_millis(self.state.lock().now)
         }
 
         fn begin_step(&self) {

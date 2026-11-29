@@ -1020,9 +1020,9 @@ fn default_heartbeat_for(
 /// and may extend the lease without reopening the wallet primary while the
 /// build owns it. It always runs on the calling thread. After the
 /// [`WalletBuildLeasePhase::BeforePromotion`] heartbeat and the final fence
-/// check, the build adds the time it measured since that heartbeat to the
-/// heartbeat's clock reading and publishes only if the persisted lease is still
-/// active at that time.
+/// check, the build adds the time it measured since it called that heartbeat
+/// to the heartbeat's clock reading and publishes only if the persisted lease
+/// is still active at that time.
 pub fn build_wallet_from_canonical_with_lease_and_heartbeat<Source, Heartbeat>(
     canonical_store: &Source,
     wallet_path: impl AsRef<Path>,
@@ -1637,11 +1637,11 @@ where
         staging.remove()?;
 
         let phase_started = Instant::now();
+        let promotion = PublicationClock::start(clock);
         let promotion_heartbeat = heartbeat(WalletBuildLeaseHeartbeatRequest::at_boundary(
             WalletBuildLeasePhase::BeforePromotion,
             validated.lease(),
         ))?;
-        let promotion = PublicationClock::start(promotion_heartbeat.now(), clock);
         if let Err(error) = validated.heartbeat(promotion_heartbeat) {
             lease_cleanup.arm(validated.lease(), promotion_heartbeat.now());
             return Err(name_expired_phase(
@@ -1652,7 +1652,7 @@ where
         lease_cleanup.arm(validated.lease(), promotion_heartbeat.now());
         validate_wallet_projection_pre_promotion_fence(canonical_store, validated.lease())?;
         let published = validated
-            .publish_at(promotion.now(clock))
+            .publish_at(promotion.now(promotion_heartbeat.now(), clock))
             .map_err(|error| name_expired_phase(error, WalletBuildLeasePhase::BeforePromotion))?;
         let ready_publication = phase_started.elapsed();
         let total = total_started.elapsed();
@@ -1745,30 +1745,46 @@ where
 /// Caller time at which the build authorizes its publication write.
 ///
 /// The [`WalletBuildLeasePhase::BeforePromotion`] heartbeat supplies the
-/// caller's clock reading. The final fence check runs after it, and for a
-/// settled fence it replays canonical rows, so the build adds the time its own
-/// lease clock measured since that heartbeat. A lease that expired during the
-/// check then refuses the write.
+/// caller's clock reading, but the callback can take that reading and then
+/// stall, and the final fence check after it replays canonical rows for a
+/// settled fence. The build therefore starts measuring before it calls the
+/// heartbeat and adds everything measured since to the heartbeat's reading,
+/// so a lease that expired at any point after that reading refuses the write.
+/// Time the callback spent before its reading is counted too, which only makes
+/// the check stricter.
+///
+/// The elapsed time is the longer of the lease clock's monotonic and wall
+/// measurements. A backward wall-clock step leaves the monotonic measurement
+/// whole, and a host suspend that the monotonic source does not count still
+/// moves the wall clock forward. A wall measurement that went backward counts
+/// as zero, so the authorized time is never earlier than the heartbeat's
+/// reading. Both readings come from the [`LeaseClock`], so the controlled
+/// clocks the tests drive decide the elapsed time.
 struct PublicationClock {
-    caller_now: UnixTimestampMillis,
-    lease_clock_at_heartbeat: UnixTimestampMillis,
+    wall_at_start: UnixTimestampMillis,
+    monotonic_at_start: Duration,
 }
 
 impl PublicationClock {
-    fn start(caller_now: UnixTimestampMillis, clock: &dyn LeaseClock) -> Self {
+    fn start(clock: &dyn LeaseClock) -> Self {
         Self {
-            caller_now,
-            lease_clock_at_heartbeat: clock.now(),
+            wall_at_start: clock.now(),
+            monotonic_at_start: clock.monotonic_reading(),
         }
     }
 
-    /// Reads the lease clock again and returns the caller time it stands for.
-    fn now(&self, clock: &dyn LeaseClock) -> UnixTimestampMillis {
-        let elapsed = clock
+    /// Returns the caller time that `caller_now` stands for now.
+    fn now(&self, caller_now: UnixTimestampMillis, clock: &dyn LeaseClock) -> UnixTimestampMillis {
+        let wall_elapsed = clock
             .now()
             .value()
-            .saturating_sub(self.lease_clock_at_heartbeat.value());
-        UnixTimestampMillis::new(self.caller_now.value().saturating_add(elapsed))
+            .saturating_sub(self.wall_at_start.value());
+        let monotonic_elapsed = clock
+            .monotonic_reading()
+            .saturating_sub(self.monotonic_at_start)
+            .as_millis();
+        let elapsed = wall_elapsed.max(u64::try_from(monotonic_elapsed).unwrap_or(u64::MAX));
+        UnixTimestampMillis::new(caller_now.value().saturating_add(elapsed))
     }
 }
 
@@ -2032,6 +2048,62 @@ mod tests {
         assert_eq!(
             phases.map(WalletBuildLeasePhase::is_in_progress),
             [false, true, false, true, false, true, false, false]
+        );
+    }
+
+    /// Clock whose wall and monotonic readings a test sets apart.
+    struct SplitClock {
+        readings: parking_lot::Mutex<(UnixTimestampMillis, Duration)>,
+    }
+
+    impl SplitClock {
+        fn set(&self, wall: u64, monotonic: Duration) {
+            *self.readings.lock() = (UnixTimestampMillis::new(wall), monotonic);
+        }
+    }
+
+    impl LeaseClock for SplitClock {
+        fn now(&self) -> UnixTimestampMillis {
+            self.readings.lock().0
+        }
+
+        fn monotonic_reading(&self) -> Duration {
+            self.readings.lock().1
+        }
+
+        fn begin_step(&self) {}
+
+        fn end_step(&self) {}
+
+        fn wait_for_check(&self, _interval: Duration) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn publication_time_adds_the_longer_of_the_wall_and_monotonic_elapsed_time() {
+        let caller_now = UnixTimestampMillis::new(50_000);
+        let clock = SplitClock {
+            readings: parking_lot::Mutex::new((
+                UnixTimestampMillis::new(10_000),
+                Duration::from_secs(100),
+            )),
+        };
+        let publication = PublicationClock::start(&clock);
+
+        // The wall clock steps back nine seconds while five pass.
+        clock.set(1_000, Duration::from_secs(105));
+        assert_eq!(
+            publication.now(caller_now, &clock),
+            UnixTimestampMillis::new(55_000)
+        );
+
+        // A host suspend moves the wall clock a minute past the start while
+        // the monotonic source counts only six seconds.
+        clock.set(70_000, Duration::from_secs(106));
+        assert_eq!(
+            publication.now(caller_now, &clock),
+            UnixTimestampMillis::new(110_000)
         );
     }
 

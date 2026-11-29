@@ -6663,6 +6663,75 @@ mod tests {
     }
 
     #[test]
+    fn a_promotion_heartbeat_that_stalls_after_its_reading_refuses_publication_ready()
+    -> Result<(), Box<dyn Error>> {
+        a_promotion_heartbeat_that_stalls_after_its_reading_refuses_publication_for(
+            ControlledTarget::Ready,
+        )
+    }
+
+    #[test]
+    fn a_promotion_heartbeat_that_stalls_after_its_reading_refuses_publication_fenced()
+    -> Result<(), Box<dyn Error>> {
+        a_promotion_heartbeat_that_stalls_after_its_reading_refuses_publication_for(
+            ControlledTarget::SettledFence,
+        )
+    }
+
+    fn a_promotion_heartbeat_that_stalls_after_its_reading_refuses_publication_for(
+        target: ControlledTarget,
+    ) -> Result<(), Box<dyn Error>> {
+        let directory = TempDir::new()?;
+        let canonical = build_ready_test_canonical_store(
+            &directory.path().join("canonical"),
+            &multi_chunk_canonical_blocks(),
+            11,
+            5,
+        )?;
+        let clock = Arc::new(SteppedClock::starting_at(BUILD_START));
+        let progress = BuildProgress::new();
+        let mut promotion_expiry = None;
+        let mut heartbeat = |request: WalletBuildLeaseHeartbeatRequest| {
+            let now = clock.now();
+            let renew_until = lease_after(now, BUILD_LEASE);
+            if request.phase() == WalletBuildLeasePhase::BeforePromotion {
+                // The callback reads its clock, then stalls for two leases,
+                // as a slow writer call or a paused process would, and
+                // returns the reading it took before the stall.
+                promotion_expiry = Some(renew_until);
+                clock.advance(2 * BUILD_LEASE);
+            }
+            Ok(if renew_until > request.lease().expires_at() {
+                WalletBuildLeaseHeartbeat::renew(now, renew_until)
+            } else {
+                WalletBuildLeaseHeartbeat::at(now)
+            })
+        };
+        let wallet_path = directory.path().join("wallet");
+
+        let failure = build_controlled(
+            &canonical,
+            &wallet_path,
+            (target, controlled_build_options()),
+            (&mut heartbeat, &progress, &*clock),
+        );
+
+        let (phase, expires_at) = named_expiry(failure)?;
+        assert_eq!(phase, "publication", "{target:?}");
+        assert_eq!(
+            Some(expires_at),
+            promotion_expiry,
+            "{target:?}: the refusal names the lease the promotion heartbeat renewed"
+        );
+        assert_eq!(
+            crate::RocksDbWalletSecondary::primary_state(&wallet_path, Network::ZcashRegtest)?,
+            crate::WalletPrimaryState::Unpublished,
+            "{target:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_final_fence_check_within_the_lease_publishes_ready() -> Result<(), Box<dyn Error>> {
         a_final_fence_check_within_the_lease_publishes_for(ControlledTarget::Ready)
     }
