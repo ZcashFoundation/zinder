@@ -1,5 +1,7 @@
 //! Resumable ascending compact-block reads for native wallet consumers.
 
+use std::cmp::Ordering;
+
 use futures_util::{StreamExt as _, stream};
 use zinder_core::{BlockHeightRange, BlockId, BlockSelector, ChainEpoch, CompactBlockArtifact};
 
@@ -163,8 +165,8 @@ impl CompactBlockSync {
 
         let epoch = self.index.current_epoch().await?;
         if let Some(checkpoint) = self.checkpoint {
-            let final_is_canonical = checkpoint.settled_tip.height <= epoch.settled_tip_height
-                && Self::is_canonical(&self.index, checkpoint.settled_tip, epoch).await?;
+            let final_is_canonical =
+                Self::is_final(&self.index, checkpoint.settled_tip, epoch).await?;
             if !final_is_canonical || checkpoint.block != checkpoint.settled_tip {
                 return Err(checkpoint
                     .rewind_required(final_is_canonical.then_some(checkpoint.settled_tip)));
@@ -183,18 +185,21 @@ impl CompactBlockSync {
         Ok(())
     }
 
-    async fn is_canonical(
+    async fn is_final(
         index: &RemoteChainIndex,
         block: BlockId,
         epoch: ChainEpoch,
     ) -> Result<bool, IndexerError> {
-        if block.height > epoch.visible_tip_height {
-            return Ok(false);
+        match block.height.cmp(&epoch.settled_tip_height) {
+            Ordering::Greater => Ok(false),
+            Ordering::Equal => Ok(block == settled_tip(epoch)),
+            Ordering::Less => {
+                let canonical = index
+                    .block_id_by_selector(BlockSelector::from_height(block.height), Some(epoch.id))
+                    .await?;
+                Ok(canonical == block)
+            }
         }
-        let canonical = index
-            .block_id_by_selector(BlockSelector::from_height(block.height), Some(epoch.id))
-            .await?;
-        Ok(canonical == block)
     }
 }
 

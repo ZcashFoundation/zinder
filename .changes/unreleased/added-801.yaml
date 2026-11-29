@@ -1,5 +1,5 @@
 kind: added
-body: Wallets can resume native compact-block downloads with `RemoteChainIndex::sync_compact_blocks`. Save each checkpoint with the applied block so the SDK can resume after an interruption, refresh an expired epoch, or return a verified rewind point after a reorg.
+body: Wallets can resume native compact-block downloads with `RemoteChainIndex::sync_compact_blocks`. Save each checkpoint with the applied block. The SDK refreshes expired epochs and asks the wallet to rewind when it has applied blocks above the final block of a range that stopped early.
 time: 2026-11-29T09:02:44.563580149Z
 custom:
     Bump: minor

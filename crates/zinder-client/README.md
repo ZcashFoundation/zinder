@@ -109,10 +109,10 @@ async fn sync_range<E: From<IndexerError>>(
 }
 ```
 
-When an early end leaves your checkpoint at or below the final block, the SDK
-keeps that progress and reads from the next unread height. A checkpoint above
-the final block requires a rewind, even if its block still exists on the new
-branch. If the rewind error carries no final block, rebuild from a trusted
+If the epoch pin expires, the SDK refreshes it and continues from the next
+unread height when the checkpoint is at or below the final block. Pass your
+saved checkpoint again after other interruptions. A checkpoint above the final
+block requires a rewind, even if its block still exists on the new branch. If the rewind error carries no final block, rebuild from a trusted
 starting point. The stream reads through the target or the visible tip,
 whichever is lower.
 
