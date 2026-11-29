@@ -455,7 +455,9 @@ async fn shutdown_mode_runtime(server: SupervisedGrpcServer, serving: &ModeServi
     serving.wait_reclaim_all().await;
 }
 
-async fn connect_channel(addr: std::net::SocketAddr) -> Result<AuthenticatedChannel, BenchError> {
+pub(super) async fn connect_channel(
+    addr: std::net::SocketAddr,
+) -> Result<AuthenticatedChannel, BenchError> {
     let url = format!("http://{addr}");
     connect_zinder_grpc_with_timeout(&url, None, Duration::from_secs(2))
         .await

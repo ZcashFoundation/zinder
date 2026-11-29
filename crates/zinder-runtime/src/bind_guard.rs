@@ -1,16 +1,11 @@
 //! In-process refusal of public binds on Zinder's plaintext serving surfaces.
 //!
-//! Zinder ships no server TLS by design (ADR-0011 assigns encryption and
-//! public exposure to a reverse proxy), so every serving and operational
-//! listener is plaintext. A listener bound to an unspecified
-//! (`0.0.0.0`, `::`) or globally-routable address therefore exposes
-//! unauthenticated chain data directly to the network.
-//!
-//! [`guard_serving_bind`] classifies each resolved listen address at
-//! config-validation time. Loopback and private-range binds are always
-//! allowed; unspecified and public binds are refused unless the operator
-//! opts in through `[security] allow_public_bind`, in which case the bind
-//! proceeds with a `tracing::warn!` naming the surface and address.
+//! [`guard_serving_bind`] classifies each plaintext listen address at
+//! configuration validation time. It allows loopback and private ranges.
+//! Public and unspecified plaintext binds require `security.allow_public_bind`
+//! and log a warning. Query, lightwalletd compatibility, and Explorer can
+//! also bind publicly by enabling `[query.tls]`, `[compat.tls]`, or
+//! `[explorer.tls]` through [`crate::guard_public_grpc_bind`].
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
@@ -113,11 +108,17 @@ pub fn guard_serving_bind(
                 );
                 Ok(())
             } else {
+                let tls_hint = surface
+                    .strip_suffix(".listen_addr")
+                    .filter(|role| matches!(*role, "query" | "compat" | "explorer"))
+                    .map_or_else(String::new, |role| {
+                        format!(" Configure [{role}.tls] to serve TLS on this address.")
+                    });
                 Err(ConfigError::invalid(format!(
                     "{surface} {bind_addr} binds a plaintext serving surface to a public or \
-                     unspecified address; Zinder ships no server TLS (ADR-0011). Front it with a \
-                     reverse proxy and set security.allow_public_bind = true \
-                     (ZINDER_SECURITY__ALLOW_PUBLIC_BIND=true) to opt in."
+                     unspecified address.{tls_hint} To allow a public plaintext bind, put the \
+                     listener behind a reverse proxy and set security.allow_public_bind = true \
+                     (ZINDER_SECURITY__ALLOW_PUBLIC_BIND=true)."
                 )))
             }
         }

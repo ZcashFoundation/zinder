@@ -129,6 +129,7 @@ pub struct SupervisionPlan {
     pub explorer_listen_addr: Option<SocketAddr>,
     /// Ordered per-role prepared configurations matching active startup sequence.
     pub roles: Vec<RoleLaunchSpec>,
+    pub(crate) readers_only: bool,
     pub(crate) redacted_sections: validate::ValidatedRoleRenderings,
 }
 

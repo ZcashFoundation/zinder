@@ -1,7 +1,9 @@
 //! Integration tests for T=0 operational endpoints, `zinder healthcheck`, and process supervision.
 
 use std::{
+    io::Read as _,
     net::{Ipv4Addr, SocketAddr},
+    path::Path,
     process::{Command, Stdio},
     time::Duration,
 };
@@ -11,6 +13,15 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zinder::{
     cli::ServiceRole,
     ops::{RoleOpsSnapshot, SharedOpsState, StartupStage, spawn_supervisor_ops},
+};
+use zinder_core::Network;
+use zinder_store::RocksDbResourceBudget;
+use zinder_testkit::{
+    CanonicalBaseline, CanonicalWriterFixture, ChainFixture, sample_regtest_upgrade_activations,
+};
+use zinder_wallet_projection::WalletCanonicalSourceIdentity;
+use zinder_wallet_rocksdb::{
+    RocksDbWalletBuildOptions, RocksDbWalletBuildStore, build_wallet_from_canonical,
 };
 
 fn allocate_free_port() -> eyre::Result<SocketAddr> {
@@ -99,7 +110,11 @@ async fn t0_ops_and_healthcheck_track_readiness_transitions() -> eyre::Result<()
         })
     );
 
-    let healthz_probe = clean_zinder_command(&["healthcheck", "--addr", &ops_str]).output()?;
+    let healthz_probe = clean_zinder_command(&["healthcheck"])
+        .env("ZINDER_OPS__LISTEN_ADDR", &ops_str)
+        .env("ZINDER_QUERY__TLS__CERT_PATH", "/unused/server.pem")
+        .env("ZINDER_QUERY__TLS__KEY_PATH", "/unused/server.key")
+        .output()?;
     assert!(
         healthz_probe.status.success(),
         "healthcheck failed: {}",
@@ -201,6 +216,10 @@ async fn super_verify_t0_and_sigterm(
         "{metrics_body}"
     );
 
+    stop_supervisor(child).await
+}
+
+async fn stop_supervisor(child: &mut std::process::Child) -> eyre::Result<()> {
     #[cfg(unix)]
     if let Ok(raw_pid) = i32::try_from(child.id())
         && let Some(pid) = rustix::process::Pid::from_raw(raw_pid)
@@ -222,21 +241,172 @@ async fn super_verify_t0_and_sigterm(
 }
 
 #[tokio::test]
-async fn supervised_serve_fails_fast_when_child_role_exits_early() -> eyre::Result<()> {
+async fn readers_only_waits_for_missing_canonical_store() -> eyre::Result<()> {
     let sandbox = TempDir::new()?;
     let ops_addr = allocate_free_port()?;
     let missing_canon = sandbox.path().join("missing-canonical-primary");
-    let sec_root = sandbox.path().join("secondary-root");
+    let mut child = start_readers_only(sandbox.path(), &missing_canon, "light-wallet", ops_addr)?;
+    let outcome = super_verify_t0_and_sigterm(ops_addr, &mut child).await;
+    if outcome.is_err() {
+        let _ = child.kill();
+    }
+    outcome
+}
+
+fn publish_canonical_fixture() -> eyre::Result<CanonicalWriterFixture> {
+    let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(2);
+    CanonicalWriterFixture::publish(
+        &CanonicalBaseline::new(&chain),
+        &sample_regtest_upgrade_activations(),
+    )
+}
+
+#[tokio::test]
+async fn readers_only_waits_for_wallet_publication() -> eyre::Result<()> {
+    let sandbox = TempDir::new()?;
+    let canonical = publish_canonical_fixture()?;
+    let primary = canonical.canonical_primary()?;
+    let reorg_depth = primary.reorg_policy().reorg_window_blocks();
+    let ready_path = sandbox.path().join("ready-wallet");
+    let ready = build_wallet_from_canonical(
+        primary,
+        &ready_path,
+        RocksDbWalletBuildOptions {
+            supported_reorg_depth: reorg_depth,
+            ..RocksDbWalletBuildOptions::for_local_tests()
+        },
+    )?;
+    let identity = WalletCanonicalSourceIdentity::from_ready_evidence(ready.store.ready_evidence());
+    drop(ready);
+
+    let wallet_path = sandbox.path().join("wallet");
+    drop(RocksDbWalletBuildStore::create_fresh(
+        &wallet_path,
+        Network::ZcashRegtest,
+        identity,
+        reorg_depth,
+        RocksDbResourceBudget::for_local_tests(),
+    )?);
+    assert!(wallet_path.join("CURRENT").is_file());
+
+    let ops_addr = allocate_free_port()?;
+    let mut child = start_readers_only(
+        sandbox.path(),
+        canonical.canonical_primary_path(),
+        "wallet",
+        ops_addr,
+    )?;
+    let outcome = async {
+        await_phase(
+            ops_addr,
+            &mut child,
+            StartupStage::CatchingUpWalletProjection,
+        )
+        .await?;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let (status, body) = http_get(ops_addr, "/readyz").await?;
+        eyre::ensure!(
+            status == 503,
+            "unexpected readiness response {status}: {body}"
+        );
+        let readiness: serde_json::Value = serde_json::from_str(&body)?;
+        eyre::ensure!(
+            readiness["phase"] == StartupStage::CatchingUpWalletProjection.as_str(),
+            "readers started before wallet publication: {body}"
+        );
+        std::fs::rename(&wallet_path, sandbox.path().join("building-wallet"))?;
+        std::fs::rename(&ready_path, &wallet_path)?;
+        await_phase(
+            ops_addr,
+            &mut child,
+            StartupStage::WaitingForServingListeners,
+        )
+        .await?;
+        stop_supervisor(&mut child).await
+    }
+    .await;
+    if outcome.is_err() {
+        let _ = child.kill();
+    }
+    outcome
+}
+
+#[tokio::test]
+async fn light_wallet_readers_only_starts_without_a_wallet_store() -> eyre::Result<()> {
+    let sandbox = TempDir::new()?;
+    let canonical = publish_canonical_fixture()?;
+    let ops_addr = allocate_free_port()?;
+    let mut child = start_readers_only(
+        sandbox.path(),
+        canonical.canonical_primary_path(),
+        "light-wallet",
+        ops_addr,
+    )?;
+    let outcome = async {
+        await_phase(
+            ops_addr,
+            &mut child,
+            StartupStage::WaitingForServingListeners,
+        )
+        .await?;
+        stop_supervisor(&mut child).await
+    }
+    .await;
+    if outcome.is_err() {
+        let _ = child.kill();
+    }
+    outcome
+}
+
+async fn await_phase(
+    ops_addr: SocketAddr,
+    child: &mut std::process::Child,
+    phase: StartupStage,
+) -> eyre::Result<()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let mut stderr = String::new();
+            if let Some(mut pipe) = child.stderr.take() {
+                pipe.read_to_string(&mut stderr)?;
+            }
+            eyre::bail!(
+                "supervisor exited while waiting for {} ({status}): {stderr}",
+                phase.as_str()
+            );
+        }
+        if let Ok((_, body)) = http_get(ops_addr, "/readyz").await {
+            let readiness: serde_json::Value = serde_json::from_str(&body)?;
+            if readiness["phase"] == phase.as_str() {
+                return Ok(());
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            eyre::bail!("timed out waiting for supervisor phase {}", phase.as_str());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn start_readers_only(
+    sandbox: &Path,
+    canonical_path: &Path,
+    preset: &str,
+    ops_addr: SocketAddr,
+) -> eyre::Result<std::process::Child> {
+    let sec_root = sandbox.join("secondary-root");
     let unreachable_ctrl = allocate_free_port()?;
+    let unreachable_node = allocate_free_port()?;
     let compat_addr = allocate_free_port()?;
-    let cfg_path = sandbox.path().join("readers-only.toml");
-    let canon_display = missing_canon.display();
+    let cfg_path = sandbox.join("readers-only.toml");
+    let canon_display = canonical_path.display();
     let sec_display = sec_root.display();
     std::fs::write(
         &cfg_path,
         format!(
             "[network]\nname = \"zcash-regtest\"\n\n\
              [ops]\nlisten_addr = \"{ops_addr}\"\n\n\
+             [node]\njson_rpc_addr = \"http://{unreachable_node}\"\n\n\
              [storage]\npath = \"{canon_display}\"\nsecondary_path = \"{sec_display}\"\ninitial_catchup_timeout_ms = 200\n\n\
              [ingest_control]\naddr = \"http://{unreachable_ctrl}\"\n\n\
              [compat]\nlisten_addr = \"{compat_addr}\"\n"
@@ -244,31 +414,24 @@ async fn supervised_serve_fails_fast_when_child_role_exits_early() -> eyre::Resu
     )?;
 
     let cfg_str = cfg_path.to_str().ok_or_else(|| eyre::eyre!("path"))?;
-    let mut child = clean_zinder_command(&[
+    let data_dir = sandbox
+        .to_str()
+        .ok_or_else(|| eyre::eyre!("data dir path"))?;
+    let query_addr = allocate_free_port()?;
+    let child = clean_zinder_command(&[
         "serve",
         "--preset",
-        "light-wallet",
+        preset,
         "--readers-only",
+        "--data-dir",
+        data_dir,
         "--config",
         cfg_str,
     ])
+    .env("ZINDER_QUERY__LISTEN_ADDR", query_addr.to_string())
     .stdout(Stdio::null())
     .stderr(Stdio::piped())
     .spawn()?;
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    loop {
-        if let Some(status) = child.try_wait()? {
-            assert!(
-                !status.success(),
-                "supervisor must fail non-zero when child fails admission"
-            );
-            return Ok(());
-        }
-        if tokio::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            eyre::bail!("supervisor failed to propagate child failure before timeout");
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    Ok(child)
 }

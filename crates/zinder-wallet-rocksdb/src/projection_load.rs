@@ -3174,7 +3174,15 @@ fn merge_address_tx_shard_outputs(
     })
 }
 
-const fn address_transaction_sort_memory_bytes(
+/// Returns the accounted memory ceiling the wallet build applies to the
+/// address-transaction sorter.
+///
+/// The sorter starts after the outpoint sorter has flushed and freed its
+/// buffers, so it may recycle up to half of `max_outpoint_sort_memory_bytes`.
+/// It never receives less than `max_secondary_sort_memory_bytes_per_sorter`.
+/// The build reports this value as the sorter's `max_accounted_memory_bytes`.
+#[must_use]
+pub const fn address_transaction_sort_memory_bytes(
     max_outpoint_sort_memory_bytes: u64,
     max_secondary_sort_memory_bytes_per_sorter: u64,
 ) -> u64 {

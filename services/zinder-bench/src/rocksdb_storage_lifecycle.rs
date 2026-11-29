@@ -44,7 +44,8 @@ use zinder_wallet_projection::{
 };
 use zinder_wallet_rocksdb::{
     RocksDbWalletBuildOptions, RocksDbWalletBuildReport, RocksDbWalletStore,
-    WALLET_ROCKSDB_SCHEMA_VERSION, build_wallet_from_canonical,
+    WALLET_ROCKSDB_SCHEMA_VERSION, address_transaction_sort_memory_bytes,
+    build_wallet_from_canonical,
 };
 
 const DEFAULT_REQUEST_TIMEOUT_SECONDS: u64 = 30;
@@ -459,6 +460,10 @@ pub(crate) async fn run_rocksdb_storage_lifecycle(
             wallet_max_outpoint_sort_memory_bytes: WALLET_OUTPOINT_SORT_MEMORY_BYTES,
             wallet_max_secondary_sort_memory_bytes_per_sorter:
                 WALLET_SECONDARY_SORT_MEMORY_BYTES_PER_SORTER,
+            wallet_max_address_transaction_sort_memory_bytes: address_transaction_sort_memory_bytes(
+                WALLET_OUTPOINT_SORT_MEMORY_BYTES,
+                WALLET_SECONDARY_SORT_MEMORY_BYTES_PER_SORTER,
+            ),
             wallet_max_temporary_file_bytes_per_sorter: WALLET_TEMPORARY_FILE_BYTES_PER_SORTER,
             wallet_sst_target_logical_bytes: WALLET_SST_TARGET_LOGICAL_BYTES,
             wallet_max_accounted_reorg_undo_bytes: WALLET_ACCOUNTED_REORG_UNDO_BYTES,

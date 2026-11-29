@@ -6360,6 +6360,7 @@ dependencies = [
  "metrics",
  "parking_lot 0.13.0",
  "prost",
+ "rcgen",
  "reqwest",
  "rustix",
  "secrecy",
@@ -6392,6 +6393,7 @@ dependencies = [
  "zinder-runtime",
  "zinder-store",
  "zinder-testkit",
+ "zinder-wallet-projection",
  "zinder-wallet-rocksdb",
 ]
 
@@ -6537,6 +6539,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "prost",
  "prost-types",
+ "rcgen",
  "reqwest",
  "rust-rocksdb",
  "secrecy",
@@ -6628,6 +6631,7 @@ dependencies = [
  "zinder-source",
  "zinder-store",
  "zinder-testkit",
+ "zinder-wallet-rocksdb",
 ]
 
 [[package]]
@@ -6703,6 +6707,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hex",
  "parking_lot 0.13.0",
+ "rayon",
  "rust-rocksdb",
  "rustix",
  "serde",
@@ -6807,6 +6812,7 @@ dependencies = [
 name = "zinder-runtime"
 version = "0.30.0"
 dependencies = [
+ "arc-swap",
  "axum",
  "base64 0.23.1",
  "bytes",

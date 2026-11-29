@@ -142,14 +142,22 @@ async fn drain_to_eof(connection: &mut OwnedReadHalf) -> std::io::Result<usize> 
 /// Serves with only the write stall bound in reach, stops the client reading
 /// its socket, or reading more than `trickle` bytes per 50 ms, and checks the
 /// server closes the connection and frees the response.
-async fn check_unread_socket_closes(trickle: usize) -> Result<()> {
+async fn check_unread_socket_closes(
+    trickle: usize,
+    identity: Option<&rcgen::CertifiedKey<rcgen::KeyPair>>,
+) -> Result<()> {
     let mut server = serve(Bounds {
         send_stall: NEVER,
         write_stall: STALL,
+        tls: identity.map(super::tls::inline_tls).transpose()?,
         ..Bounds::default()
     })?;
     let proxy = spawn_proxy(server.address, trickle).await?;
-    let channel = tonic_client(proxy.address, 64 * 1024 * 1024).await?;
+    let channel = if let Some(identity) = identity {
+        super::tls::tls_channel(proxy.address, &identity.cert, 64 * 1024 * 1024).await?
+    } else {
+        tonic_client(proxy.address, 64 * 1024 * 1024).await?
+    };
     let stream = open_stream(&channel).await?;
     let mut script = server.next_script().await?;
     let _ = proxy.stop_reading.send(());
@@ -172,14 +180,14 @@ async fn check_unread_socket_closes(trickle: usize) -> Result<()> {
 
 #[tokio::test]
 async fn a_connection_whose_client_stops_reading_its_socket_closes() -> Result<()> {
-    check_unread_socket_closes(0).await
+    check_unread_socket_closes(0, None).await
 }
 
 #[tokio::test]
 async fn a_connection_whose_client_reads_a_trickle_closes() -> Result<()> {
     // 64 bytes every 50 ms is progress well inside each window, but far
     // less than the 16 KiB a blocked connection must write per window.
-    check_unread_socket_closes(64).await
+    check_unread_socket_closes(64, None).await
 }
 
 #[tokio::test]
@@ -408,4 +416,10 @@ async fn an_expired_deadline_reaches_the_wallet_rpc_metrics() -> Result<()> {
     assert!(rendered.lines().any(|line| line == expired), "{rendered}");
     assert!(!rendered.contains(r#"grpc_code="cancelled""#), "{rendered}");
     Ok(())
+}
+
+#[tokio::test]
+async fn tls_closes_a_connection_whose_client_stops_reading_socket_writes() -> Result<()> {
+    let identity = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()])?;
+    check_unread_socket_closes(0, Some(&identity)).await
 }

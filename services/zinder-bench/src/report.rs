@@ -1200,6 +1200,10 @@ pub struct StorageLifecycleResourceLimits {
     pub wallet_max_outpoint_sort_memory_bytes: u64,
     /// Per-sorter wallet secondary-index sort memory ceiling.
     pub wallet_max_secondary_sort_memory_bytes_per_sorter: u64,
+    /// Wallet address-transaction sort memory ceiling the build applies, derived
+    /// from the outpoint and secondary ceilings by
+    /// [`zinder_wallet_rocksdb::address_transaction_sort_memory_bytes`].
+    pub wallet_max_address_transaction_sort_memory_bytes: u64,
     /// Per-sorter wallet external-sort temporary-file ceiling.
     pub wallet_max_temporary_file_bytes_per_sorter: u64,
     /// Target logical bytes for one wallet SST file.
@@ -3119,6 +3123,19 @@ impl RocksDbStorageLifecycleReport {
                 "wallet storage READY evidence does not match the admitted canonical fence",
             ));
         }
+        if self
+            .resource_limits
+            .wallet_max_address_transaction_sort_memory_bytes
+            != zinder_wallet_rocksdb::address_transaction_sort_memory_bytes(
+                self.resource_limits.wallet_max_outpoint_sort_memory_bytes,
+                self.resource_limits
+                    .wallet_max_secondary_sort_memory_bytes_per_sorter,
+            )
+        {
+            return Err(BenchError::acceptance_completion_mismatch(
+                "wallet address-transaction sort ceiling is not the one the build applies",
+            ));
+        }
         for (role, sort, expected_memory) in [
             (
                 "outpoint build",
@@ -3135,7 +3152,7 @@ impl RocksDbStorageLifecycleReport {
                 "address-transaction build",
                 wallet.construction.address_transaction_sort,
                 self.resource_limits
-                    .wallet_max_secondary_sort_memory_bytes_per_sorter,
+                    .wallet_max_address_transaction_sort_memory_bytes,
             ),
         ] {
             validate_wallet_sort_evidence(
@@ -3984,6 +4001,79 @@ zinder_ingest_source_segment_disjoint_prefetch_discarded_completed_response_byte
     }
 
     #[test]
+    fn lifecycle_accepts_the_address_transaction_ceiling_the_build_applies()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let measurements = rocksdb_storage_lifecycle_measurements(
+            super::TreeStateCheckpointCoverage::EveryBlock,
+            206,
+        );
+        let limits = &measurements.resource_limits;
+        assert!(
+            limits.wallet_max_outpoint_sort_memory_bytes
+                > 2 * limits.wallet_max_secondary_sort_memory_bytes_per_sorter
+        );
+        assert_eq!(
+            limits.wallet_max_address_transaction_sort_memory_bytes,
+            zinder_wallet_rocksdb::address_transaction_sort_memory_bytes(
+                limits.wallet_max_outpoint_sort_memory_bytes,
+                limits.wallet_max_secondary_sort_memory_bytes_per_sorter,
+            )
+        );
+        super::build_rocksdb_storage_lifecycle_report(measurements).validate()?;
+        Ok(())
+    }
+
+    #[test]
+    fn lifecycle_rejects_address_transaction_evidence_outside_the_applied_ceiling() {
+        let valid = rocksdb_storage_lifecycle_measurements(
+            super::TreeStateCheckpointCoverage::EveryBlock,
+            206,
+        );
+        let applied = valid
+            .resource_limits
+            .wallet_max_address_transaction_sort_memory_bytes;
+
+        let mut peak_above_ceiling = valid.clone();
+        peak_above_ceiling
+            .wallet_storage_ready
+            .construction
+            .address_transaction_sort
+            .peak_accounted_sort_memory_bytes = applied + 1;
+        assert!(
+            super::build_rocksdb_storage_lifecycle_report(peak_above_ceiling)
+                .validate()
+                .is_err()
+        );
+
+        let mut evidence_ceiling_lowered = valid.clone();
+        evidence_ceiling_lowered
+            .wallet_storage_ready
+            .construction
+            .address_transaction_sort
+            .max_accounted_sort_memory_bytes = applied - 1;
+        assert!(
+            super::build_rocksdb_storage_lifecycle_report(evidence_ceiling_lowered)
+                .validate()
+                .is_err()
+        );
+
+        let mut misstated_limit = valid;
+        misstated_limit
+            .resource_limits
+            .wallet_max_address_transaction_sort_memory_bytes = applied - 1;
+        misstated_limit
+            .wallet_storage_ready
+            .construction
+            .address_transaction_sort
+            .max_accounted_sort_memory_bytes = applied - 1;
+        assert!(
+            super::build_rocksdb_storage_lifecycle_report(misstated_limit)
+                .validate()
+                .is_err()
+        );
+    }
+
+    #[test]
     fn rocksdb_storage_lifecycle_report_validates_declared_coverage_and_rejects_mismatch()
     -> Result<(), Box<dyn std::error::Error>> {
         let dense =
@@ -4644,8 +4734,9 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
                 canonical_publication_mode: super::CanonicalPublicationMode::ColdCertified,
                 wallet_rocksdb: budget,
                 supported_reorg_depth: 100,
-                wallet_max_outpoint_sort_memory_bytes: 4_096,
+                wallet_max_outpoint_sort_memory_bytes: 8_192,
                 wallet_max_secondary_sort_memory_bytes_per_sorter: 2_048,
+                wallet_max_address_transaction_sort_memory_bytes: 4_096,
                 wallet_max_temporary_file_bytes_per_sorter: 1_024,
                 wallet_sst_target_logical_bytes: 4_096,
                 wallet_max_accounted_reorg_undo_bytes: 4_096,
@@ -4710,9 +4801,9 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
                 scanned_transaction_count: 205,
                 historical_prevout_read_count: 0,
                 construction: super::WalletStorageConstructionEvidence {
-                    outpoint_sort: empty_sort(4_096),
+                    outpoint_sort: empty_sort(8_192),
                     address_index_sort: empty_sort(2_048),
-                    address_transaction_sort: empty_sort(2_048),
+                    address_transaction_sort: empty_sort(4_096),
                     peak_accounted_reorg_undo_bytes: 1_024,
                     max_accounted_reorg_undo_bytes: 4_096,
                     cold_validation_peak_accounted_reorg_undo_bytes: 1_024,
