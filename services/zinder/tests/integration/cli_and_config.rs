@@ -932,7 +932,7 @@ fn cipherscan_credentialed_price_endpoint_print_is_rejected_on_revalidate() -> e
 fn tls_config_command(action: &str, preset: &str) -> Command {
     let mut command = zinder_command(&["config", action, "--preset", preset]);
     command
-        .env("ZINDER_NETWORK", "zcash-regtest")
+        .env("ZINDER_NETWORK__NAME", "zcash-regtest")
         .env("ZINDER_NODE__JSON_RPC_ADDR", "http://127.0.0.1:18232")
         .env("ZINDER_NODE__AUTH__METHOD", "basic")
         .env("ZINDER_NODE__AUTH__USERNAME", "fixture-user")
@@ -1078,6 +1078,7 @@ fn explorer_preset_requires_explicit_upstreams_for_tls_listeners() -> eyre::Resu
     let identity = rcgen::generate_simple_self_signed(vec!["wallet.example".to_owned()])?;
     let mut command = tls_config_command("validate", "explorer");
     command
+        .env("ZINDER_EXPLORER__LISTEN_ADDR", "[::]:9068")
         .env("ZINDER_QUERY__TLS__CERT_PEM", identity.cert.pem())
         .env(
             "ZINDER_QUERY__TLS__KEY_PEM",

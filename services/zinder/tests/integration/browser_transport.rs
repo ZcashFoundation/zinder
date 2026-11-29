@@ -764,6 +764,8 @@ async fn wallet_query_tls_requires_a_client_certificate_from_its_ca() -> Result<
 #[tokio::test]
 async fn explorer_query_serves_server_info_over_tls() -> Result<()> {
     let storage = tempfile::tempdir()?;
+    let secondary_path = storage.path().join("explorer-secondary");
+    std::fs::create_dir(&secondary_path)?;
     let wallet = WalletFixture::new(&build_fixture_chain()?).await?;
     let canonical_path = wallet.writer.canonical_primary_path();
     let (_tail_dir, _views) = prepare_materialized_views(canonical_path)?;
@@ -779,7 +781,7 @@ async fn explorer_query_serves_server_info_over_tls() -> Result<()> {
         ExplorerConfigOverrides {
             network: Some(encode_zinder_native_chain_name(NETWORK).to_owned()),
             storage_path: Some(canonical_path.to_owned()),
-            secondary_path: Some(storage.path().join("explorer-secondary")),
+            secondary_path: Some(secondary_path),
             ..ExplorerConfigOverrides::default()
         },
         listener_identity_env("EXPLORER", &identity),
@@ -832,7 +834,7 @@ async fn supervisor_passes_inline_pem_to_roles_and_forwards_sighup() -> Result<(
         [query_addr, compat_addr],
         &first,
         (&cert_path, &key_path),
-    );
+    )?;
     drop(listeners);
     let child = command.spawn()?;
     let raw_pid = child.id().ok_or_eyre("missing Zinder supervisor PID")?;
@@ -872,9 +874,15 @@ fn tls_supervisor_command(
     [query_addr, compat_addr]: [SocketAddr; 2],
     identity: &rcgen::CertifiedKey<rcgen::KeyPair>,
     (cert_path, key_path): (&Path, &Path),
-) -> tokio::process::Command {
+) -> Result<tokio::process::Command> {
     use std::process::Stdio;
 
+    let reorg_window = fixture
+        .writer
+        .canonical_primary()?
+        .reorg_policy()
+        .reorg_window_blocks()
+        .to_string();
     let mut command = tokio::process::Command::new(zinder_testkit::bin_exe!("zinder"));
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("ZINDER_") {
@@ -890,7 +898,7 @@ fn tls_supervisor_command(
             "--full-blocks",
         ])
         .env("RUST_LOG", "warn")
-        .env("ZINDER_NETWORK", "zcash-regtest")
+        .env("ZINDER_NETWORK__NAME", "zcash-regtest")
         .env("ZINDER_OPS__LISTEN_ADDR", "none")
         .env("ZINDER_STORAGE__DATA_DIR", fixture.storage.path())
         .env(
@@ -902,8 +910,10 @@ fn tls_supervisor_command(
             "ZINDER_INGEST_CONTROL__ADDR",
             format!("http://{}", fixture.control_addr),
         )
+        .env("ZINDER_QUERY__REORG_WINDOW_BLOCKS", &reorg_window)
         .env("ZINDER_QUERY__LISTEN_ADDR", query_addr.to_string())
         .envs(listener_identity_env("QUERY", identity))
+        .env("ZINDER_COMPAT__REORG_WINDOW_BLOCKS", &reorg_window)
         .env("ZINDER_COMPAT__LISTEN_ADDR", compat_addr.to_string())
         .env("ZINDER_COMPAT__STALE_TIP_LIMIT_MS", "0")
         .env("ZINDER_COMPAT__TLS__CERT_PATH", cert_path)
@@ -911,7 +921,7 @@ fn tls_supervisor_command(
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    command
+    Ok(command)
 }
 
 #[cfg(unix)]

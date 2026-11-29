@@ -2222,6 +2222,12 @@ mod tests {
                 "ZINDER_QUERY__RANGE_ADMISSION__CLIENT_KEY",
                 "ZINDER_QUERY__RANGE_ADMISSION__MAX_SCHEDULING_DELAY_MS",
                 "ZINDER_QUERY__TRUST_PROXY_CLIENT_ADDRESS",
+                "ZINDER_QUERY__TLS__CERT_PATH",
+                "ZINDER_QUERY__TLS__CERT_PEM",
+                "ZINDER_QUERY__TLS__KEY_PATH",
+                "ZINDER_QUERY__TLS__KEY_PEM",
+                "ZINDER_QUERY__TLS__CLIENT_CA_PATH",
+                "ZINDER_QUERY__TLS__CLIENT_CA_PEM",
             ]
         );
         let compat_specific = ENVIRONMENT_VARIABLES
@@ -2254,6 +2260,10 @@ mod tests {
                 "ZINDER_COMPAT__RANGE_ADMISSION__CLIENT_KEY",
                 "ZINDER_COMPAT__RANGE_ADMISSION__MAX_SCHEDULING_DELAY_MS",
                 "ZINDER_COMPAT__TRUST_PROXY_CLIENT_ADDRESS",
+                "ZINDER_COMPAT__TLS__CERT_PATH",
+                "ZINDER_COMPAT__TLS__CERT_PEM",
+                "ZINDER_COMPAT__TLS__KEY_PATH",
+                "ZINDER_COMPAT__TLS__KEY_PEM",
             ]
         );
     }
