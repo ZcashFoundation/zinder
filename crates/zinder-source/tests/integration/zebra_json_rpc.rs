@@ -6,6 +6,7 @@
 use std::{collections::HashSet, num::NonZeroU64, time::Duration};
 
 use eyre::eyre;
+use futures_util::StreamExt as _;
 use incrementalmerkletree::{
     Position,
     frontier::{CommitmentTree, Frontier},
@@ -20,9 +21,9 @@ use zinder_core::{
     SubtreeRootIndex, SubtreeRootRange, TransactionBroadcastOutcome, TransactionId,
 };
 use zinder_source::{
-    CookieSource, NodeAuth, NodeCapability, NodeHealthConfig, NodeSource, NodeStorageMode,
-    SourceChainCursor, SourceChainUpdate, SourceError, SourceFailureClass, TransactionBroadcaster,
-    UPSTREAM_HEALTH_REASON_ESTIMATED_GAP_ABOVE_FLOOR,
+    CookieSource, JsonRpcMempoolSource, MempoolSource, NodeAuth, NodeCapability, NodeHealthConfig,
+    NodeSource, NodeStorageMode, SourceChainCursor, SourceChainUpdate, SourceError,
+    SourceFailureClass, TransactionBroadcaster, UPSTREAM_HEALTH_REASON_ESTIMATED_GAP_ABOVE_FLOOR,
     UPSTREAM_HEALTH_REASON_VERIFICATION_PROGRESS_BELOW_FLOOR,
     UPSTREAM_HEALTH_SOURCE_VERIFICATION_PROGRESS_FALLBACK, ZebraJsonRpcSource,
     decode_rpc_block_hash,
@@ -305,29 +306,40 @@ async fn missing_json_rpc_result_maps_to_protocol_mismatch() -> eyre::Result<()>
         Err(error) => error,
     };
 
-    assert!(matches!(error, SourceError::NodeUnavailable { .. }));
+    assert!(matches!(error, SourceError::SourceProtocolMismatch { .. }));
 
     Ok(())
 }
 
 #[tokio::test]
-async fn tip_result_of_another_shape_stays_node_unavailable() -> eyre::Result<()> {
-    // Only the transparent-address lookups report a result of another shape
-    // as a protocol mismatch.
-    let server = JsonRpcTestServer::start([
-        method("getbestblockheightandhash").reply(RpcReply::result(json!({ "height": "ten" })))
-    ])?;
-    let source = regtest_source(&server)?;
+async fn malformed_tip_is_a_protocol_mismatch_for_chain_reads_only() -> eyre::Result<()> {
+    for unreadable_envelope in [false, true] {
+        let server = JsonRpcTestServer::start([method("getbestblockheightandhash").reply_with(
+            move |_| {
+                if unreadable_envelope {
+                    RpcReply::RawBody("<html>Maintenance</html>".to_owned())
+                } else {
+                    RpcReply::result(json!({ "height": "ten" }))
+                }
+            },
+        )])?;
+        let source = regtest_source(&server)?;
+        assert!(matches!(
+            source.tip_id().await,
+            Err(SourceError::SourceProtocolMismatch { .. })
+        ));
+        assert!(matches!(
+            source.probe_tip_id().await,
+            Err(SourceError::NodeUnavailable { .. })
+        ));
 
-    let error = match source.tip_id().await {
-        Ok(tip_id) => return Err(eyre!("expected tip error, got {tip_id:?}")),
-        Err(error) => error,
-    };
-
-    assert!(
-        matches!(error, SourceError::NodeUnavailable { .. }),
-        "unexpected error {error:?}"
-    );
+        let mut events = JsonRpcMempoolSource::new(source).events().await?;
+        let event = tokio::time::timeout(Duration::from_secs(5), events.next()).await?;
+        assert!(matches!(
+            event,
+            Some(Err(SourceError::NodeUnavailable { .. }))
+        ));
+    }
     Ok(())
 }
 
@@ -906,7 +918,7 @@ async fn fetch_subtree_roots_rejects_descending_completion_heights() -> eyre::Re
 }
 
 #[tokio::test]
-async fn json_rpc_warming_up_error_marks_subtree_roots_unavailable_retryable() -> eyre::Result<()> {
+async fn json_rpc_warming_up_error_marks_subtree_source_unreachable() -> eyre::Result<()> {
     let server = JsonRpcTestServer::start([
         method("z_getsubtreesbyindex").reply(RpcReply::error_with_code(-28, "node warming up"))
     ])?;
@@ -926,17 +938,10 @@ async fn json_rpc_warming_up_error_marks_subtree_roots_unavailable_retryable() -
         Err(error) => error,
     };
 
-    assert!(matches!(
-        error,
-        SourceError::SubtreeRootsUnavailable {
-            protocol: ShieldedProtocol::Sapling,
-            start_index,
-            ..
-        } if start_index == SubtreeRootIndex::new(0)
-    ));
+    assert!(matches!(error, SourceError::NodeUnavailable { .. }));
     assert_eq!(
         error.upstream_classification(),
-        zinder_source::SourceFailureClass::UpstreamViewChanged,
+        zinder_source::SourceFailureClass::NodeUnreachable,
     );
 
     Ok(())
@@ -2054,6 +2059,7 @@ async fn fetch_chain_checkpoint_for_block_classifies_refusals_that_are_not_a_cha
         decode_rpc_block_hash(CHECKPOINT_BLOCK_HASH_HEX)?,
     );
     for (code, message, expected_class) in [
+        (-28, "node warming up", SourceFailureClass::NodeUnreachable),
         (
             -8,
             "parse error: could not convert the input string to a hash or height",
