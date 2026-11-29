@@ -224,12 +224,6 @@ pub struct MaterializedViewReplayConfig {
     /// already committed them. Keeping replay memory bounded here prevents a
     /// large retained event from becoming one unbounded in-memory hydration.
     pub replay_batch_blocks: NonZeroU32,
-    /// Replay pressure policy for the async materialized-view tailer.
-    ///
-    /// `CanonicalFirst` keeps canonical ingest ahead of rebuildable
-    /// materialized views under memory pressure. `Continuous` always lets the tailer
-    /// replay retained chain events as soon as it observes them.
-    pub replay_policy: MaterializedViewReplayPolicy,
     /// Optional explicit memory budget for materialized-view replay pressure decisions.
     ///
     /// When unset, the replay budget uses the runtime cgroup `memory.high` or
@@ -251,7 +245,6 @@ impl MaterializedViewReplayConfig {
     /// Replay limits the always-on materialized-view tailer runs with.
     pub const DEFAULT: Self = Self {
         replay_batch_blocks: nonzero_u32(100),
-        replay_policy: MaterializedViewReplayPolicy::DEFAULT,
         memory_budget_bytes: None,
         memory_degrade_ratio: 0.90,
         memory_pause_ratio: 0.99,
@@ -264,30 +257,6 @@ pub(crate) const fn nonzero_u32(candidate: u32) -> NonZeroU32 {
     match NonZeroU32::new(candidate) {
         Some(nonzero) => nonzero,
         None => NonZeroU32::MIN,
-    }
-}
-
-/// Runtime policy for replaying retained chain events into materialized-view consumers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum MaterializedViewReplayPolicy {
-    /// Pause rebuildable materialized-view replay when process or cgroup memory pressure
-    /// would compete with canonical ingest.
-    CanonicalFirst,
-    /// Continuously replay retained chain events regardless of memory pressure.
-    Continuous,
-}
-
-impl MaterializedViewReplayPolicy {
-    /// Default materialized-view replay policy for performance-first indexing.
-    pub const DEFAULT: Self = Self::CanonicalFirst;
-
-    /// Stable TOML/env rendering.
-    #[must_use]
-    pub const fn as_kebab_case(self) -> &'static str {
-        match self {
-            Self::CanonicalFirst => "canonical-first",
-            Self::Continuous => "continuous",
-        }
     }
 }
 

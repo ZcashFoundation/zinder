@@ -1,0 +1,11 @@
+kind: added
+body: >-
+    Expose per-pool canonical tree timings and a settled checkpoint coverage
+    signal. The `zinder_ingest_canonical_tree_append_duration_seconds` histogram
+    now includes single-block decode and append intervals alongside batch samples. Use its sum for comparisons with
+    earlier releases, since counts and quantiles cover a different sample mix.
+time: 2026-11-29T08:09:29.719867116Z
+custom:
+    Bump: minor
+    PR: "788"
+    Upgrade: compatible

@@ -28,11 +28,10 @@ use zinder_proto::v1::explorer::{
     MigrationDenominationsRequest, MigrationDenominationsResponse, MigrationOverviewRequest,
     MigrationOverviewResponse,
 };
-use zinder_proto::v1::wallet::{
-    self, VisibleTipBlockRequest, wallet_query_client::WalletQueryClient,
-};
+use zinder_proto::v1::wallet::wallet_query_client::WalletQueryClient;
 use zinder_runtime::AuthenticatedChannel;
 
+use super::chain_epoch::resolve_chain_epoch;
 use super::error::ExplorerError;
 use super::freshness::{
     UpstreamObservationCache, attach_upstream_observation, build_explorer_freshness,
@@ -78,7 +77,7 @@ pub(crate) async fn query_migration_overview(
         None => (OverviewAggregate::default(), PoolDelta::default()),
     };
 
-    let chain_epoch = fetch_latest_chain_epoch(wallet_client, None).await?;
+    let chain_epoch = resolve_chain_epoch(wallet_client, None).await?;
     let freshness = attach_upstream_observation(
         upstream_observation_cache,
         build_explorer_freshness(
@@ -116,7 +115,7 @@ pub(crate) async fn query_migration_cohorts(
     )?;
     let (cohorts, stats) = group_cohorts(&migrations);
 
-    let chain_epoch = fetch_latest_chain_epoch(wallet_client, inner.at_epoch_id).await?;
+    let chain_epoch = resolve_chain_epoch(wallet_client, inner.at_epoch_id).await?;
     let freshness = attach_upstream_observation(
         upstream_observation_cache,
         build_explorer_freshness(
@@ -153,7 +152,7 @@ pub(crate) async fn query_migration_denominations(
     )?;
     let (bins, total_tx) = bin_denominations(&migrations);
 
-    let chain_epoch = fetch_latest_chain_epoch(wallet_client, inner.at_epoch_id).await?;
+    let chain_epoch = resolve_chain_epoch(wallet_client, inner.at_epoch_id).await?;
     let freshness = attach_upstream_observation(
         upstream_observation_cache,
         build_explorer_freshness(
@@ -379,21 +378,6 @@ fn validate_span(start_height: u32, end_height: u32) -> Result<(), Status> {
         .into());
     }
     Ok(())
-}
-
-async fn fetch_latest_chain_epoch(
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
-    at_epoch_id: Option<u64>,
-) -> Result<wallet::ChainEpoch, Status> {
-    wallet_client
-        .visible_tip_block(Request::new(VisibleTipBlockRequest { at_epoch_id }))
-        .await?
-        .into_inner()
-        .chain_view
-        .and_then(|chain_view| chain_view.chain_epoch)
-        .ok_or_else(|| {
-            ExplorerError::internal("VisibleTipBlockResponse.chain_view.chain_epoch missing").into()
-        })
 }
 
 #[cfg(test)]

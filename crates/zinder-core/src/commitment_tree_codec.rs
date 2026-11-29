@@ -763,29 +763,66 @@ impl CommitmentTreeAccumulator {
         orchard_cmxs: &[[u8; 32]],
         ironwood_cmxs: &[[u8; 32]],
     ) -> Result<(), CommitmentTreeAccumulatorError> {
-        let updates =
-            self.prepare_block_updates(block_height, sapling_cmus, orchard_cmxs, ironwood_cmxs)?;
+        self.append_block(
+            BlockCommitmentBatchInput {
+                block_height,
+                sapling_cmus,
+                orchard_cmxs,
+                ironwood_cmxs,
+            },
+            None,
+        )
+    }
+
+    /// Appends one block with optional parallel hashing, reporting pool-local decode
+    /// and append intervals for pools that receive commitments.
+    ///
+    /// The observer may run concurrently on rayon's current pool when
+    /// `parallel` is true. It can receive more than one interval per pool.
+    #[doc(hidden)]
+    pub fn append_block_commitments_observed(
+        &mut self,
+        block: BlockCommitmentBatchInput<'_>,
+        parallel: bool,
+        observe: impl Fn(ShieldedProtocol, Duration) + Sync,
+    ) -> Result<(), CommitmentTreeAccumulatorError> {
+        if parallel {
+            self.append_block_parallel(block, Some(&observe))
+        } else {
+            self.append_block(block, Some(&observe))
+        }
+    }
+
+    fn append_block(
+        &mut self,
+        block: BlockCommitmentBatchInput<'_>,
+        observe: Option<&PoolObserver<'_>>,
+    ) -> Result<(), CommitmentTreeAccumulatorError> {
+        let updates = self.prepare_block_updates(block, false, observe)?;
         let mut completed_subtree_roots = Vec::new();
         apply_pool_update(
             &mut self.sapling,
             updates.sapling,
             SaplingNode::to_bytes,
             &mut completed_subtree_roots,
+            observe,
         );
         apply_pool_update(
             &mut self.orchard,
             updates.orchard,
             MerkleHashOrchard::to_bytes,
             &mut completed_subtree_roots,
+            observe,
         );
         apply_pool_update(
             &mut self.ironwood,
             updates.ironwood,
             MerkleHashOrchard::to_bytes,
             &mut completed_subtree_roots,
+            observe,
         );
         self.completed_subtree_roots = completed_subtree_roots;
-        self.tip_height = block_height;
+        self.tip_height = block.block_height;
         Ok(())
     }
 
@@ -805,16 +842,24 @@ impl CommitmentTreeAccumulator {
         orchard_cmxs: &[[u8; 32]],
         ironwood_cmxs: &[[u8; 32]],
     ) -> Result<(), CommitmentTreeAccumulatorError> {
-        let updates = self.prepare_block_updates_with(
-            block_height,
-            &BlockCommitmentSlices {
+        self.append_block_parallel(
+            BlockCommitmentBatchInput {
+                block_height,
                 sapling_cmus,
                 orchard_cmxs,
                 ironwood_cmxs,
             },
-            true,
-        )?;
-        let batched = self.batch_block_updates(&updates)?;
+            None,
+        )
+    }
+
+    fn append_block_parallel(
+        &mut self,
+        block: BlockCommitmentBatchInput<'_>,
+        observe: Option<&PoolObserver<'_>>,
+    ) -> Result<(), CommitmentTreeAccumulatorError> {
+        let updates = self.prepare_block_updates(block, true, observe)?;
+        let batched = self.batch_block_updates(&updates, observe)?;
         let mut completed_subtree_roots = Vec::new();
         commit_pool_batch(
             &mut self.sapling,
@@ -838,7 +883,7 @@ impl CommitmentTreeAccumulator {
             &mut completed_subtree_roots,
         );
         self.completed_subtree_roots = completed_subtree_roots;
-        self.tip_height = block_height;
+        self.tip_height = block.block_height;
         Ok(())
     }
 
@@ -882,17 +927,18 @@ impl CommitmentTreeAccumulator {
     fn batch_block_updates(
         &self,
         updates: &PreparedBlockUpdates,
+        observe: Option<&PoolObserver<'_>>,
     ) -> Result<BatchedPoolUpdates, CommitmentTreeAccumulatorError> {
         let join_orchard_ironwood = || {
             if !updates.orchard.commitments.is_empty() && !updates.ironwood.commitments.is_empty() {
                 rayon::join(
-                    || batch_pool_update(self.orchard.as_ref(), &updates.orchard),
-                    || batch_pool_update(self.ironwood.as_ref(), &updates.ironwood),
+                    || batch_pool_update(self.orchard.as_ref(), &updates.orchard, observe),
+                    || batch_pool_update(self.ironwood.as_ref(), &updates.ironwood, observe),
                 )
             } else {
                 (
-                    batch_pool_update(self.orchard.as_ref(), &updates.orchard),
-                    batch_pool_update(self.ironwood.as_ref(), &updates.ironwood),
+                    batch_pool_update(self.orchard.as_ref(), &updates.orchard, observe),
+                    batch_pool_update(self.ironwood.as_ref(), &updates.ironwood, observe),
                 )
             }
         };
@@ -902,12 +948,12 @@ impl CommitmentTreeAccumulator {
                     || !updates.ironwood.commitments.is_empty())
             {
                 rayon::join(
-                    || batch_pool_update(self.sapling.as_ref(), &updates.sapling),
+                    || batch_pool_update(self.sapling.as_ref(), &updates.sapling, observe),
                     join_orchard_ironwood,
                 )
             } else {
                 (
-                    batch_pool_update(self.sapling.as_ref(), &updates.sapling),
+                    batch_pool_update(self.sapling.as_ref(), &updates.sapling, observe),
                     join_orchard_ironwood(),
                 )
             };
@@ -922,28 +968,11 @@ impl CommitmentTreeAccumulator {
     /// block's commitments for each pool, without changing any tree.
     fn prepare_block_updates(
         &self,
-        block_height: BlockHeight,
-        sapling_cmus: &[[u8; 32]],
-        orchard_cmxs: &[[u8; 32]],
-        ironwood_cmxs: &[[u8; 32]],
-    ) -> Result<PreparedBlockUpdates, CommitmentTreeAccumulatorError> {
-        self.prepare_block_updates_with(
-            block_height,
-            &BlockCommitmentSlices {
-                sapling_cmus,
-                orchard_cmxs,
-                ironwood_cmxs,
-            },
-            false,
-        )
-    }
-
-    fn prepare_block_updates_with(
-        &self,
-        block_height: BlockHeight,
-        slices: &BlockCommitmentSlices<'_>,
+        block: BlockCommitmentBatchInput<'_>,
         parallel: bool,
+        observe: Option<&PoolObserver<'_>>,
     ) -> Result<PreparedBlockUpdates, CommitmentTreeAccumulatorError> {
+        let block_height = block.block_height;
         validate_next_block_height(self.tip_height, block_height)?;
         let prepare_sapling = || {
             prepare_pool_update(
@@ -954,8 +983,9 @@ impl CommitmentTreeAccumulator {
                     &self.activations,
                     parallel,
                 ),
-                slices.sapling_cmus,
+                block.sapling_cmus,
                 &decode_sapling_node,
+                observe,
             )
         };
         let prepare_orchard = || {
@@ -967,8 +997,9 @@ impl CommitmentTreeAccumulator {
                     &self.activations,
                     parallel,
                 ),
-                slices.orchard_cmxs,
+                block.orchard_cmxs,
                 &decode_orchard_node,
+                observe,
             )
         };
         let prepare_ironwood = || {
@@ -980,20 +1011,21 @@ impl CommitmentTreeAccumulator {
                     &self.activations,
                     parallel,
                 ),
-                slices.ironwood_cmxs,
+                block.ironwood_cmxs,
                 &decode_orchard_node,
+                observe,
             )
         };
         let join_orchard_ironwood = || {
-            if parallel && !slices.orchard_cmxs.is_empty() && !slices.ironwood_cmxs.is_empty() {
+            if parallel && !block.orchard_cmxs.is_empty() && !block.ironwood_cmxs.is_empty() {
                 rayon::join(prepare_orchard, prepare_ironwood)
             } else {
                 (prepare_orchard(), prepare_ironwood())
             }
         };
         let (sapling, (orchard, ironwood)) = if parallel
-            && !slices.sapling_cmus.is_empty()
-            && (!slices.orchard_cmxs.is_empty() || !slices.ironwood_cmxs.is_empty())
+            && !block.sapling_cmus.is_empty()
+            && (!block.orchard_cmxs.is_empty() || !block.ironwood_cmxs.is_empty())
         {
             rayon::join(prepare_sapling, join_orchard_ironwood)
         } else {
@@ -1115,10 +1147,28 @@ impl CommitmentTreeAccumulator {
     pub fn cross_checked_frontiers(
         &mut self,
     ) -> Result<CommitmentTreeFrontiers, CommitmentTreeAccumulatorError> {
+        self.cross_checked_frontiers_with(None)
+    }
+
+    /// Cross-checks the current frontiers and reports uncached checkpoint
+    /// computation time for each shielded pool.
+    #[doc(hidden)]
+    pub fn cross_checked_frontiers_observed(
+        &mut self,
+        observe: impl Fn(ShieldedProtocol, Duration) + Sync,
+    ) -> Result<CommitmentTreeFrontiers, CommitmentTreeAccumulatorError> {
+        self.cross_checked_frontiers_with(Some(&observe))
+    }
+
+    fn cross_checked_frontiers_with(
+        &self,
+        observe: Option<&PoolObserver<'_>>,
+    ) -> Result<CommitmentTreeFrontiers, CommitmentTreeAccumulatorError> {
         cross_checked_pools(
             self.sapling.as_ref(),
             self.orchard.as_ref(),
             self.ironwood.as_ref(),
+            observe,
         )
     }
 
@@ -1194,6 +1244,7 @@ impl CommitmentTreeSnapshot {
             self.sapling.as_ref(),
             self.orchard.as_ref(),
             self.ironwood.as_ref(),
+            None,
         )
     }
 
@@ -1223,6 +1274,24 @@ impl CommitmentTreeSnapshot {
     pub fn cross_checked_frontiers_batch(
         snapshots: &[&Self],
     ) -> Result<Vec<CommitmentTreeFrontiers>, (usize, CommitmentTreeAccumulatorError)> {
+        Self::cross_checked_frontiers_batch_with(snapshots, None)
+    }
+
+    /// Cross-checks a batch of frontiers and reports each uncached pool
+    /// computation on rayon's current thread pool.
+    #[cfg(feature = "commitment-tree-codec")]
+    #[doc(hidden)]
+    pub fn cross_checked_frontiers_batch_observed(
+        snapshots: &[&Self],
+        observe: impl Fn(ShieldedProtocol, Duration) + Sync,
+    ) -> Result<Vec<CommitmentTreeFrontiers>, (usize, CommitmentTreeAccumulatorError)> {
+        Self::cross_checked_frontiers_batch_with(snapshots, Some(&observe))
+    }
+
+    fn cross_checked_frontiers_batch_with(
+        snapshots: &[&Self],
+        observe: Option<&PoolObserver<'_>>,
+    ) -> Result<Vec<CommitmentTreeFrontiers>, (usize, CommitmentTreeAccumulatorError)> {
         #[cfg(test)]
         if SNAPSHOT_ENCODING_OVERRIDE.with(|cell| {
             let pending = cell.take();
@@ -1240,7 +1309,8 @@ impl CommitmentTreeSnapshot {
                 })
                 .collect();
         }
-        if let Err((failed_idx, warm_error)) = warm_distinct_cross_checked_pools(snapshots) {
+        if let Err((failed_idx, warm_error)) = warm_distinct_cross_checked_pools(snapshots, observe)
+        {
             for (idx, snapshot) in snapshots.iter().enumerate().take(failed_idx + 1) {
                 snapshot
                     .cross_checked_frontiers()
@@ -1316,10 +1386,27 @@ pub struct BatchAppendBlocksOutcome {
     pub pool_durations: BatchPoolAppendDurations,
 }
 
+type PoolObserver<'a> = dyn Fn(ShieldedProtocol, Duration) + Sync + 'a;
+
+fn observe_pool<T>(
+    observe: Option<&PoolObserver<'_>>,
+    protocol: ShieldedProtocol,
+    operation: impl FnOnce() -> T,
+) -> T {
+    let Some(observe) = observe else {
+        return operation();
+    };
+    let started_at = Instant::now();
+    let output = operation();
+    observe(protocol, started_at.elapsed());
+    output
+}
+
 fn cross_checked_pools(
     sapling: Option<&PoolAccumulator<SaplingNode>>,
     orchard: Option<&PoolAccumulator<MerkleHashOrchard>>,
     ironwood: Option<&PoolAccumulator<MerkleHashOrchard>>,
+    observe: Option<&PoolObserver<'_>>,
 ) -> Result<CommitmentTreeFrontiers, CommitmentTreeAccumulatorError> {
     // Each frontier is encoded and checked for the pool it fills.
     Ok(CommitmentTreeFrontiers {
@@ -1329,6 +1416,7 @@ fn cross_checked_pools(
                     ShieldedProtocol::Sapling,
                     pool,
                     sapling_root_bytes_in_rpc_order,
+                    observe,
                 )
             })
             .transpose()?,
@@ -1338,6 +1426,7 @@ fn cross_checked_pools(
                     ShieldedProtocol::Orchard,
                     pool,
                     orchard_root_bytes_in_rpc_order,
+                    observe,
                 )
             })
             .transpose()?,
@@ -1347,6 +1436,7 @@ fn cross_checked_pools(
                     ShieldedProtocol::Ironwood,
                     pool,
                     orchard_root_bytes_in_rpc_order,
+                    observe,
                 )
             })
             .transpose()?,
@@ -1572,6 +1662,7 @@ const PARALLEL_APPEND_MIN_COMMITMENTS: usize = 32;
 fn batch_pool_update<Node>(
     current: Option<&PoolAccumulator<Node>>,
     update: &PreparedPoolUpdate<Node>,
+    observe: Option<&PoolObserver<'_>>,
 ) -> Option<Result<parallel_append::BatchAppend<Node>, CommitmentTreeAccumulatorError>>
 where
     Node: Clone + Hashable + Send + Sync,
@@ -1579,30 +1670,37 @@ where
     if !update.pool_active {
         return None;
     }
-    let empty = Frontier::empty();
-    let frontier = current.map_or(&empty, |pool| &pool.frontier);
-    if update.commitments.len() < PARALLEL_APPEND_MIN_COMMITMENTS {
-        let mut frontier = frontier.clone();
-        let mut completed_subtree_roots = Vec::new();
-        for commitment in &update.commitments {
-            // Capacity was checked for all pools before any hashing.
-            let _appended_within_prevalidated_capacity = frontier.append(commitment.clone());
-            if let Some((subtree_index, root)) = completed_subtree_root(&frontier) {
-                completed_subtree_roots.push((subtree_index.value(), root));
+    observe_pool(
+        observe.filter(|_| !update.commitments.is_empty()),
+        update.protocol,
+        || {
+            let empty = Frontier::empty();
+            let frontier = current.map_or(&empty, |pool| &pool.frontier);
+            if update.commitments.len() < PARALLEL_APPEND_MIN_COMMITMENTS {
+                let mut frontier = frontier.clone();
+                let mut completed_subtree_roots = Vec::new();
+                for commitment in &update.commitments {
+                    // Capacity was checked for all pools before any hashing.
+                    let _appended_within_prevalidated_capacity =
+                        frontier.append(commitment.clone());
+                    if let Some((subtree_index, root)) = completed_subtree_root(&frontier) {
+                        completed_subtree_roots.push((subtree_index.value(), root));
+                    }
+                }
+                return Some(Ok(parallel_append::BatchAppend {
+                    frontier,
+                    completed_subtree_roots,
+                }));
             }
-        }
-        return Some(Ok(parallel_append::BatchAppend {
-            frontier,
-            completed_subtree_roots,
-        }));
-    }
-    Some(
-        parallel_append::append_batch(frontier, &update.commitments).ok_or(
-            CommitmentTreeAccumulatorError::ParallelAppendInvalidFrontier {
-                protocol: update.protocol,
-                block_height: update.block_height,
-            },
-        ),
+            Some(
+                parallel_append::append_batch(frontier, &update.commitments).ok_or(
+                    CommitmentTreeAccumulatorError::ParallelAppendInvalidFrontier {
+                        protocol: update.protocol,
+                        block_height: update.block_height,
+                    },
+                ),
+            )
+        },
     )
 }
 
@@ -2380,12 +2478,6 @@ struct BatchedPoolUpdates {
     ironwood: Option<parallel_append::BatchAppend<MerkleHashOrchard>>,
 }
 
-struct BlockCommitmentSlices<'a> {
-    sapling_cmus: &'a [[u8; 32]],
-    orchard_cmxs: &'a [[u8; 32]],
-    ironwood_cmxs: &'a [[u8; 32]],
-}
-
 #[derive(Clone, Copy)]
 struct PoolUpdateContext {
     protocol: ShieldedProtocol,
@@ -2546,6 +2638,7 @@ fn prepare_pool_update<Node>(
     context: PoolUpdateContext,
     commitment_bytes: &[[u8; 32]],
     decode_commitment: &(impl Fn([u8; 32]) -> Option<Node> + Sync),
+    observe: Option<&PoolObserver<'_>>,
 ) -> Result<PreparedPoolUpdate<Node>, CommitmentTreeAccumulatorError>
 where
     Node: Hashable + Send,
@@ -2561,12 +2654,18 @@ where
             next_tree_size: 0,
         });
     };
-    let commitments =
-        if context.parallel_leaves && commitment_bytes.len() >= PARALLEL_DECODE_MIN_COMMITMENTS {
-            decode_commitments_in_parallel(context, commitment_bytes, decode_commitment)?
-        } else {
-            decode_commitments_sequentially(context, commitment_bytes, decode_commitment)?
-        };
+    let commitments = observe_pool(
+        observe.filter(|_| !commitment_bytes.is_empty()),
+        context.protocol,
+        || {
+            if context.parallel_leaves && commitment_bytes.len() >= PARALLEL_DECODE_MIN_COMMITMENTS
+            {
+                decode_commitments_in_parallel(context, commitment_bytes, decode_commitment)
+            } else {
+                decode_commitments_sequentially(context, commitment_bytes, decode_commitment)
+            }
+        },
+    )?;
     Ok(PreparedPoolUpdate {
         protocol: context.protocol,
         block_height: context.block_height,
@@ -2583,6 +2682,7 @@ fn apply_pool_update<Node>(
     update: PreparedPoolUpdate<Node>,
     subtree_root_bytes: impl Fn(&Node) -> [u8; 32],
     completed_subtree_roots: &mut Vec<CompletedSubtreeRoot>,
+    observe: Option<&PoolObserver<'_>>,
 ) where
     Node: Clone + Hashable,
 {
@@ -2597,19 +2697,21 @@ fn apply_pool_update<Node>(
         cross_checked: Arc::default(),
     });
     let has_commitments = !update.commitments.is_empty();
-    for commitment in update.commitments {
-        // Capacity was checked for all pools before any mutation. A version-1
-        // size is strictly below the official depth-32 frontier's 2^32 limit.
-        let _appended_within_prevalidated_capacity = pool.frontier.append(commitment);
-        if let Some((subtree_index, root)) = completed_subtree_root(&pool.frontier) {
-            completed_subtree_roots.push(CompletedSubtreeRoot {
-                protocol: update.protocol,
-                subtree_index,
-                root_hash: SubtreeRootHash::from_bytes(subtree_root_bytes(&root)),
-                completing_block_height: update.block_height,
-            });
+    observe_pool(observe.filter(|_| has_commitments), update.protocol, || {
+        for commitment in update.commitments {
+            // Capacity was checked for all pools before any mutation. A version-1
+            // size is strictly below the official depth-32 frontier's 2^32 limit.
+            let _appended_within_prevalidated_capacity = pool.frontier.append(commitment);
+            if let Some((subtree_index, root)) = completed_subtree_root(&pool.frontier) {
+                completed_subtree_roots.push(CompletedSubtreeRoot {
+                    protocol: update.protocol,
+                    subtree_index,
+                    root_hash: SubtreeRootHash::from_bytes(subtree_root_bytes(&root)),
+                    completing_block_height: update.block_height,
+                });
+            }
         }
-    }
+    });
     if has_commitments {
         pool.seed_root = None;
         pool.root = Arc::default();
@@ -2770,6 +2872,7 @@ fn cross_checked_pool<Node>(
     protocol: ShieldedProtocol,
     pool: &PoolAccumulator<Node>,
     root_bytes_in_rpc_order: impl Fn(&Node) -> [u8; 32],
+    observe: Option<&PoolObserver<'_>>,
 ) -> Result<CommitmentTreeFrontier, CommitmentTreeAccumulatorError>
 where
     Node: Clone + Hashable + HashSer + PartialEq,
@@ -2787,29 +2890,31 @@ where
     if let Some(cached) = pool.cross_checked.get() {
         return validated_cached_pool_frontier(protocol, pool, cached);
     }
-    let final_state_bytes = encode_pool_raw(protocol, pool)?.into_boxed_slice();
-    let frontier = cross_checked_pool_from_bytes(
-        protocol,
-        pool,
-        final_state_bytes,
-        false,
-        root_bytes_in_rpc_order,
-    )?;
-    let cached = pool.cross_checked.get_or_init(|| CrossCheckedPoolState {
-        final_root: frontier.final_root,
-        final_state_bytes: Arc::from(&*frontier.final_state_bytes),
-    });
-    if cached.final_root != frontier.final_root
-        || *cached.final_state_bytes != *frontier.final_state_bytes
-    {
-        return Err(
-            CommitmentTreeAccumulatorError::FrontierSnapshotValidationFailed {
-                protocol,
-                source: CommitmentTreeFrontierValidationError::RootMismatch,
-            },
-        );
-    }
-    Ok(frontier)
+    observe_pool(observe, protocol, || {
+        let final_state_bytes = encode_pool_raw(protocol, pool)?.into_boxed_slice();
+        let frontier = cross_checked_pool_from_bytes(
+            protocol,
+            pool,
+            final_state_bytes,
+            false,
+            root_bytes_in_rpc_order,
+        )?;
+        let cached = pool.cross_checked.get_or_init(|| CrossCheckedPoolState {
+            final_root: frontier.final_root,
+            final_state_bytes: Arc::from(&*frontier.final_state_bytes),
+        });
+        if cached.final_root != frontier.final_root
+            || *cached.final_state_bytes != *frontier.final_state_bytes
+        {
+            return Err(
+                CommitmentTreeAccumulatorError::FrontierSnapshotValidationFailed {
+                    protocol,
+                    source: CommitmentTreeFrontierValidationError::RootMismatch,
+                },
+            );
+        }
+        Ok(frontier)
+    })
 }
 
 fn cross_checked_pool_from_bytes<Node>(
@@ -2916,24 +3021,30 @@ impl PoolWarmTask<'_> {
         }
     }
 
-    fn warm(&self) -> Result<(), CommitmentTreeAccumulatorError> {
+    fn warm(
+        &self,
+        observe: Option<&PoolObserver<'_>>,
+    ) -> Result<(), CommitmentTreeAccumulatorError> {
         match *self {
             Self::Sapling(_, pool) => cross_checked_pool(
                 ShieldedProtocol::Sapling,
                 pool,
                 sapling_root_bytes_in_rpc_order,
+                observe,
             )
             .map(|_| ()),
             Self::Orchard(_, pool) => cross_checked_pool(
                 ShieldedProtocol::Orchard,
                 pool,
                 orchard_root_bytes_in_rpc_order,
+                observe,
             )
             .map(|_| ()),
             Self::Ironwood(_, pool) => cross_checked_pool(
                 ShieldedProtocol::Ironwood,
                 pool,
                 orchard_root_bytes_in_rpc_order,
+                observe,
             )
             .map(|_| ()),
         }
@@ -2943,6 +3054,7 @@ impl PoolWarmTask<'_> {
 #[cfg(feature = "commitment-tree-codec")]
 fn warm_distinct_cross_checked_pools(
     snapshots: &[&CommitmentTreeSnapshot],
+    observe: Option<&PoolObserver<'_>>,
 ) -> Result<(), (usize, CommitmentTreeAccumulatorError)> {
     let mut tasks = Vec::new();
     let mut prev_sapling: Option<&Arc<OnceLock<CrossCheckedPoolState>>> = None;
@@ -2974,7 +3086,7 @@ fn warm_distinct_cross_checked_pools(
     if tasks.len() <= 1 {
         if let Some(first_task) = tasks.first() {
             first_task
-                .warm()
+                .warm(observe)
                 .map_err(|error| (first_task.order_key().0, error))?;
         }
         return Ok(());
@@ -2983,7 +3095,11 @@ fn warm_distinct_cross_checked_pools(
     let earliest_failure = tasks
         .par_iter()
         .with_max_len(1)
-        .filter_map(|task| task.warm().err().map(|error| (task.order_key(), error)))
+        .filter_map(|task| {
+            task.warm(observe)
+                .err()
+                .map(|error| (task.order_key(), error))
+        })
         .min_by_key(|(key, _)| *key);
     if let Some(((idx, _), error)) = earliest_failure {
         return Err((idx, error));
@@ -4241,6 +4357,80 @@ mod tests {
             assert_eq!(final_roots, serial.final_note_commitment_roots(block_hash));
         }
         Ok(completed)
+    }
+
+    #[test]
+    fn observed_tree_work_preserves_frontiers_and_skips_empty_or_cached_pools() -> TestResult {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let activations = pool_activations(1, 1, 1)?;
+        let input = BlockCommitmentBatchInput {
+            block_height: BlockHeight::new(1),
+            sapling_cmus: &[commitment(1)],
+            orchard_cmxs: &[],
+            ironwood_cmxs: &[commitment(2)],
+        };
+        let mut reference = CommitmentTreeAccumulator::from_validated_frontiers(
+            BlockHeight::new(0),
+            &CommitmentTreeFrontiers::default(),
+            &activations,
+        )?;
+        reference.append_block_commitments(
+            input.block_height,
+            input.sapling_cmus,
+            input.orchard_cmxs,
+            input.ironwood_cmxs,
+        )?;
+        let expected = reference.cross_checked_frontiers()?;
+        let workers = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
+        for parallel in [false, true] {
+            let mut accumulator = CommitmentTreeAccumulator::from_validated_frontiers(
+                BlockHeight::new(0),
+                &CommitmentTreeFrontiers::default(),
+                &activations,
+            )?;
+            let intervals = [
+                AtomicUsize::new(0),
+                AtomicUsize::new(0),
+                AtomicUsize::new(0),
+            ];
+            let observe = |pool: ShieldedProtocol, _| {
+                intervals[usize::from(pool.id()) - 1].fetch_add(1, Ordering::Relaxed);
+            };
+            workers.install(|| {
+                accumulator.append_block_commitments_observed(input, parallel, observe)
+            })?;
+            assert_eq!(
+                intervals
+                    .each_ref()
+                    .map(|count| count.load(Ordering::Relaxed)),
+                [2, 0, 2]
+            );
+
+            if parallel {
+                let snapshot = accumulator.snapshot();
+                let checkpoints = workers
+                    .install(|| {
+                        CommitmentTreeSnapshot::cross_checked_frontiers_batch_observed(
+                            &[&snapshot, &snapshot],
+                            observe,
+                        )
+                    })
+                    .map_err(|(_, error)| error)?;
+                assert_eq!(checkpoints, [expected.clone(), expected.clone()]);
+            } else {
+                assert_eq!(
+                    accumulator.cross_checked_frontiers_observed(observe)?,
+                    expected
+                );
+            }
+            assert_eq!(
+                accumulator.cross_checked_frontiers_observed(observe)?,
+                expected
+            );
+            assert_eq!(intervals.map(AtomicUsize::into_inner), [3, 1, 3]);
+        }
+        Ok(())
     }
 
     #[test]
