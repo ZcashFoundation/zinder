@@ -38,7 +38,7 @@ pub(crate) struct ReadStoreArgs {
     secondary_root: PathBuf,
     /// Exact source revision of the measured binary.
     #[arg(long)]
-    software_revision: String,
+    pub(crate) software_revision: String,
     /// Persisted canonical replacement depth.
     #[arg(long, default_value_t = zinder_store::DEFAULT_REORG_WINDOW_BLOCKS)]
     supported_reorg_depth: u32,
