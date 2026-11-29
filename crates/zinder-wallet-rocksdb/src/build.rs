@@ -145,7 +145,13 @@ pub struct WalletBuildLeaseHeartbeatRequest {
 }
 
 impl WalletBuildLeaseHeartbeatRequest {
-    pub(crate) const fn at_boundary(
+    /// Creates the request a build makes at a phase boundary, with no renewal
+    /// limit.
+    ///
+    /// The build makes its own requests; a caller creates one to exercise its
+    /// heartbeat callback directly, for example in a test.
+    #[must_use]
+    pub const fn at_boundary(
         phase: WalletBuildLeasePhase,
         lease: WalletProjectionBuildLease,
     ) -> Self {
@@ -156,7 +162,13 @@ impl WalletBuildLeaseHeartbeatRequest {
         }
     }
 
-    pub(crate) const fn during_step(
+    /// Creates the request a build makes while a step runs, limited to
+    /// `renewal_limit`.
+    ///
+    /// The build makes its own requests; a caller creates one to exercise its
+    /// heartbeat callback directly, for example in a test.
+    #[must_use]
+    pub const fn during_step(
         phase: WalletBuildLeasePhase,
         lease: WalletProjectionBuildLease,
         renewal_limit: UnixTimestampMillis,
