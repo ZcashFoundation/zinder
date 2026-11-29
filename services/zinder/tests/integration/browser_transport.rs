@@ -1,7 +1,7 @@
 use std::{future::Future, io::Read as _, net::SocketAddr, path::Path, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use eyre::{OptionExt as _, Result, bail, ensure};
+use eyre::{OptionExt as _, Result, WrapErr as _, bail, ensure};
 use prost::Message;
 use reqwest::{Client, Method, Response, StatusCode, header};
 use tokio::{
@@ -10,7 +10,7 @@ use tokio::{
 };
 use tokio_stream::wrappers::TcpListenerStream;
 use tokio_util::sync::CancellationToken;
-use tonic::transport::Server;
+use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity, Server};
 use zinder_core::{Network, wire::encode_zinder_native_chain_name};
 use zinder_explorer::runtime::{ExplorerConfigOverrides, load_explorer_config_with_env};
 use zinder_ingest::{
@@ -448,6 +448,23 @@ impl WalletFixture {
         browser_enabled: bool,
         cancel: &CancellationToken,
     ) -> Result<(NativeListener, JoinHandle<Result<(), QueryConfigError>>)> {
+        self.start_with_env(
+            browser_enabled.then(|| {
+                (
+                    "ZINDER_QUERY__BROWSER_ORIGINS".to_owned(),
+                    ALLOWED_ORIGIN.to_owned(),
+                )
+            }),
+            cancel,
+        )
+        .await
+    }
+
+    async fn start_with_env(
+        &self,
+        env: impl IntoIterator<Item = (String, String)>,
+        cancel: &CancellationToken,
+    ) -> Result<(NativeListener, JoinHandle<Result<(), QueryConfigError>>)> {
         let incoming = TcpListener::bind("127.0.0.1:0").await?;
         let listener = NativeListener {
             addr: incoming.local_addr()?,
@@ -471,12 +488,7 @@ impl WalletFixture {
                 ingest_control_addr: Some(format!("http://{}", self.control_addr)),
                 ..QueryConfigOverrides::default()
             },
-            browser_enabled.then(|| {
-                (
-                    "ZINDER_QUERY__BROWSER_ORIGINS".to_owned(),
-                    ALLOWED_ORIGIN.to_owned(),
-                )
-            }),
+            env,
         )?;
         let readiness = Readiness::default();
         let task = start_native_listener(
@@ -669,4 +681,413 @@ async fn explorer_query_serves_authenticated_browser_calls_when_configured() -> 
     wallet_cancel.cancel();
     tokio::time::timeout(WAIT, wallet_task).await???;
     Ok(())
+}
+
+fn listener_identity_env(
+    role: &str,
+    identity: &rcgen::CertifiedKey<rcgen::KeyPair>,
+) -> [(String, String); 2] {
+    [
+        (format!("ZINDER_{role}__TLS__CERT_PEM"), identity.cert.pem()),
+        (
+            format!("ZINDER_{role}__TLS__KEY_PEM"),
+            identity.signing_key.serialize_pem(),
+        ),
+    ]
+}
+
+fn client_issuer() -> Result<rcgen::CertifiedIssuer<'static, rcgen::KeyPair>> {
+    let mut params = rcgen::CertificateParams::default();
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    Ok(rcgen::CertifiedIssuer::self_signed(
+        params,
+        rcgen::KeyPair::generate()?,
+    )?)
+}
+
+fn client_identity(issuer: &rcgen::CertifiedIssuer<'_, rcgen::KeyPair>) -> Result<Identity> {
+    let mut params = rcgen::CertificateParams::default();
+    params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+    let key = rcgen::KeyPair::generate()?;
+    let cert = params.signed_by(&key, issuer)?;
+    Ok(Identity::from_pem(cert.pem(), key.serialize_pem()))
+}
+
+fn tls_endpoint(addr: SocketAddr, ca: &rcgen::Certificate) -> Result<(Endpoint, ClientTlsConfig)> {
+    let endpoint = Endpoint::new(format!("https://{addr}"))?.connect_timeout(WAIT);
+    Ok((
+        endpoint,
+        ClientTlsConfig::new().ca_certificate(Certificate::from_pem(ca.pem())),
+    ))
+}
+
+#[tokio::test]
+async fn wallet_query_tls_requires_a_client_certificate_from_its_ca() -> Result<()> {
+    let wallet = WalletFixture::new(&ChainFixture::new(NETWORK).extend_blocks(2)).await?;
+    let server = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()])?;
+    let ca = client_issuer()?;
+    let cancel = CancellationToken::new();
+    let _cancel_on_drop = cancel.clone().drop_guard();
+    let (listener, task) = wallet
+        .start_with_env(
+            listener_identity_env("QUERY", &server)
+                .into_iter()
+                .chain([("ZINDER_QUERY__TLS__CLIENT_CA_PEM".to_owned(), ca.pem())]),
+            &cancel,
+        )
+        .await?;
+    let (endpoint, tls) = tls_endpoint(listener.addr, &server.cert)?;
+    for identity in [None, Some(client_identity(&client_issuer()?)?)] {
+        let tls = identity.map_or_else(|| tls.clone(), |identity| tls.clone().identity(identity));
+        let denied = endpoint.clone().tls_config(tls)?.connect().await;
+        if let Ok(channel) = denied {
+            assert!(
+                WalletQueryClient::new(channel)
+                    .server_info(wallet::ServerInfoRequest {})
+                    .await
+                    .is_err()
+            );
+        }
+    }
+    let channel = endpoint
+        .tls_config(tls.identity(client_identity(&ca)?))?
+        .connect()
+        .await?;
+    WalletQueryClient::new(channel)
+        .server_info(wallet::ServerInfoRequest {})
+        .await?;
+    cancel.cancel();
+    tokio::time::timeout(WAIT, task).await???;
+    Ok(())
+}
+
+#[tokio::test]
+async fn explorer_query_serves_server_info_over_tls() -> Result<()> {
+    let storage = tempfile::tempdir()?;
+    let secondary_path = storage.path().join("explorer-secondary");
+    std::fs::create_dir(&secondary_path)?;
+    let wallet = WalletFixture::new(&build_fixture_chain()?).await?;
+    let canonical_path = wallet.writer.canonical_primary_path();
+    let (_tail_dir, _views) = prepare_materialized_views(canonical_path)?;
+    let identity = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()])?;
+    let incoming = TcpListener::bind("127.0.0.1:0").await?;
+    let listener = NativeListener {
+        addr: incoming.local_addr()?,
+        service: explorer_query_server::SERVICE_NAME,
+        bearer_token: None,
+    };
+    let config = load_explorer_config_with_env(
+        None,
+        ExplorerConfigOverrides {
+            network: Some(encode_zinder_native_chain_name(NETWORK).to_owned()),
+            storage_path: Some(canonical_path.to_owned()),
+            secondary_path: Some(secondary_path),
+            ..ExplorerConfigOverrides::default()
+        },
+        listener_identity_env("EXPLORER", &identity),
+    )?;
+    let cancel = CancellationToken::new();
+    let _cancel_on_drop = cancel.clone().drop_guard();
+    let readiness = Readiness::default();
+    let task = start_native_listener(
+        &listener,
+        &readiness,
+        zinder_explorer::runtime::serve_supervised(
+            config,
+            readiness.clone(),
+            cancel.clone(),
+            incoming,
+        ),
+    )
+    .await?;
+    let (endpoint, tls) = tls_endpoint(listener.addr, &identity.cert)?;
+    let channel = endpoint.tls_config(tls)?.connect().await?;
+    ExplorerQueryClient::new(channel)
+        .server_info(explorer::ServerInfoRequest {})
+        .await?;
+    cancel.cancel();
+    tokio::time::timeout(WAIT, task).await???;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tls_supervisor_reloads_files_and_keeps_plaintext_role_running() -> Result<()> {
+    let chain = ChainFixture::new(NETWORK)
+        .extend_blocks(2)
+        .with_raw_blob_retention(zinder_store::RawBlobRetention::All);
+    let fixture = WalletFixture::new(&chain).await?;
+    let listeners = [
+        TcpListener::bind("127.0.0.1:0").await?,
+        TcpListener::bind("127.0.0.1:0").await?,
+    ];
+    let [query_addr, compat_addr] = [listeners[0].local_addr()?, listeners[1].local_addr()?];
+    let first = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()])?;
+    let renewed = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()])?;
+    let cert_path = fixture.storage.path().join("compat.pem");
+    let key_path = fixture.storage.path().join("compat.key");
+    std::fs::write(&cert_path, first.cert.pem())?;
+    std::fs::write(&key_path, first.signing_key.serialize_pem())?;
+
+    let mut command = wallet_supervisor_command(&fixture, [query_addr, compat_addr])?;
+    command
+        .env("ZINDER_COMPAT__TLS__CERT_PATH", &cert_path)
+        .env("ZINDER_COMPAT__TLS__KEY_PATH", &key_path);
+    drop(listeners);
+    let child = command.spawn()?;
+    let raw_pid = child.id().ok_or_eyre("missing Zinder supervisor PID")?;
+    let pid = rustix::process::Pid::from_raw(i32::try_from(raw_pid)?)
+        .ok_or_eyre("invalid Zinder supervisor PID")?;
+
+    let observed = tokio::time::timeout(WAIT, async {
+        let query = Endpoint::from_shared(format!("http://{query_addr}"))?;
+        wallet_server_info(&query).await?;
+        wait_for_tls_channel(compat_addr, &first.cert).await?;
+        std::fs::write(&cert_path, renewed.cert.pem())?;
+        std::fs::write(&key_path, renewed.signing_key.serialize_pem())?;
+        #[cfg(target_os = "linux")]
+        rustix::process::kill_process_group(pid, rustix::process::Signal::HUP)?;
+        #[cfg(not(target_os = "linux"))]
+        rustix::process::kill_process(pid, rustix::process::Signal::HUP)?;
+        wait_for_tls_channel(compat_addr, &renewed.cert).await?;
+        wallet_server_info(&query).await?;
+        Ok::<(), eyre::Report>(())
+    })
+    .await;
+    let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+    let output = tokio::time::timeout(WAIT, child.wait_with_output()).await??;
+    observed
+        .map_err(eyre::Report::from)
+        .and_then(std::convert::identity)
+        .wrap_err_with(|| String::from_utf8_lossy(&output.stderr).into_owned())?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn plaintext_supervisor_and_readers_exit_on_process_group_sighup() -> Result<()> {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    let chain = ChainFixture::new(NETWORK)
+        .extend_blocks(2)
+        .with_raw_blob_retention(zinder_store::RawBlobRetention::All);
+    let fixture = WalletFixture::new(&chain).await?;
+    let listeners = [
+        TcpListener::bind("127.0.0.1:0").await?,
+        TcpListener::bind("127.0.0.1:0").await?,
+    ];
+    let addresses = [listeners[0].local_addr()?, listeners[1].local_addr()?];
+    let mut command = wallet_supervisor_command(&fixture, addresses)?;
+    drop(listeners);
+    let mut child = command.spawn()?;
+    let raw_pid = child.id().ok_or_eyre("missing Zinder supervisor PID")?;
+    let pid = rustix::process::Pid::from_raw(i32::try_from(raw_pid)?)
+        .ok_or_eyre("invalid Zinder supervisor PID")?;
+
+    let started = tokio::time::timeout(WAIT, async {
+        for addr in addresses {
+            while TcpStream::connect(addr).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    })
+    .await;
+    let observed = async {
+        started?;
+        rustix::process::kill_process_group(pid, rustix::process::Signal::HUP)?;
+        let status = tokio::time::timeout(WAIT, child.wait()).await??;
+        ensure!(
+            status.signal() == Some(rustix::process::Signal::HUP.as_raw()),
+            "expected default SIGHUP termination, got {status}"
+        );
+        tokio::time::timeout(WAIT, async {
+            for addr in addresses {
+                while TcpStream::connect(addr).await.is_ok() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        })
+        .await?;
+        Ok::<(), eyre::Report>(())
+    }
+    .await;
+
+    if observed.is_err() {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        let output = child.wait_with_output().await?;
+        return observed.wrap_err_with(|| String::from_utf8_lossy(&output.stderr).into_owned());
+    }
+    observed
+}
+
+#[cfg(unix)]
+fn wallet_supervisor_command(
+    fixture: &WalletFixture,
+    [query_addr, compat_addr]: [SocketAddr; 2],
+) -> Result<tokio::process::Command> {
+    use std::process::Stdio;
+
+    let reorg_window = fixture
+        .writer
+        .canonical_primary()?
+        .reorg_policy()
+        .reorg_window_blocks()
+        .to_string();
+    let mut command = tokio::process::Command::new(zinder_testkit::bin_exe!("zinder"));
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("ZINDER_") {
+            command.env_remove(key);
+        }
+    }
+    command
+        .args([
+            "serve",
+            "--readers-only",
+            "--preset",
+            "wallet",
+            "--full-blocks",
+        ])
+        .env("RUST_LOG", "warn")
+        .env("ZINDER_NETWORK__NAME", "zcash-regtest")
+        .env("ZINDER_OPS__LISTEN_ADDR", "none")
+        .env("ZINDER_STORAGE__DATA_DIR", fixture.storage.path())
+        .env(
+            "ZINDER_STORAGE__PATH",
+            fixture.writer.canonical_primary_path(),
+        )
+        .env("ZINDER_WALLET__PATH", fixture.storage.path().join("wallet"))
+        .env(
+            "ZINDER_INGEST_CONTROL__ADDR",
+            format!("http://{}", fixture.control_addr),
+        )
+        .env("ZINDER_QUERY__REORG_WINDOW_BLOCKS", &reorg_window)
+        .env("ZINDER_QUERY__LISTEN_ADDR", query_addr.to_string())
+        .env("ZINDER_COMPAT__REORG_WINDOW_BLOCKS", &reorg_window)
+        .env("ZINDER_COMPAT__LISTEN_ADDR", compat_addr.to_string())
+        .env("ZINDER_COMPAT__STALE_TIP_LIMIT_MS", "0")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .process_group(0);
+    Ok(command)
+}
+
+#[cfg(unix)]
+async fn wait_for_tls_channel(
+    addr: SocketAddr,
+    ca: &rcgen::Certificate,
+) -> Result<tonic::transport::Channel> {
+    let (endpoint, tls) = tls_endpoint(addr, ca)?;
+    let endpoint = endpoint.tls_config(tls)?;
+    Ok(wait_for_channel(&endpoint).await)
+}
+
+#[cfg(unix)]
+async fn wallet_server_info(endpoint: &Endpoint) -> Result<()> {
+    WalletQueryClient::new(wait_for_channel(endpoint).await)
+        .server_info(wallet::ServerInfoRequest {})
+        .await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn wait_for_channel(endpoint: &Endpoint) -> tonic::transport::Channel {
+    loop {
+        if let Ok(channel) = endpoint.connect().await {
+            return channel;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn tls_supervisor_sigkill_terminates_all_children() -> Result<()> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use rustix::process::{Signal, pidfd_send_signal};
+
+    let chain = ChainFixture::new(NETWORK)
+        .extend_blocks(2)
+        .with_raw_blob_retention(zinder_store::RawBlobRetention::All);
+    let fixture = WalletFixture::new(&chain).await?;
+    let listeners = [
+        TcpListener::bind("127.0.0.1:0").await?,
+        TcpListener::bind("127.0.0.1:0").await?,
+    ];
+    let [query_addr, compat_addr] = [listeners[0].local_addr()?, listeners[1].local_addr()?];
+    let identity = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()])?;
+    let mut command = wallet_supervisor_command(&fixture, [query_addr, compat_addr])?;
+    command.envs(listener_identity_env("QUERY", &identity));
+
+    drop(listeners);
+    let mut supervisor = command.spawn()?;
+    let supervisor_pid = supervisor
+        .id()
+        .ok_or_eyre("missing Zinder supervisor PID")?;
+    let children = tokio::time::timeout(WAIT, wait_for_wallet_child_fds(supervisor_pid)).await??;
+
+    let observed = async {
+        tokio::time::timeout(WAIT, async {
+            wait_for_tls_channel(query_addr, &identity.cert).await?;
+            while TcpStream::connect(compat_addr).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Ok::<(), eyre::Report>(())
+        })
+        .await??;
+        supervisor.kill().await?;
+        tokio::time::timeout(WAIT, async {
+            let mut fds: Vec<_> = children
+                .iter()
+                .map(|child| PollFd::new(child, PollFlags::IN))
+                .collect();
+            while poll(&mut fds, Some(&Timespec::default()))? != children.len() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Ok::<(), rustix::io::Errno>(())
+        })
+        .await
+        .wrap_err("a role stayed alive after SIGKILL of its supervisor")??;
+        Ok::<(), eyre::Report>(())
+    }
+    .await;
+
+    if observed.is_err() {
+        let _ = supervisor.kill().await;
+        for child in &children {
+            let _ = pidfd_send_signal(child, Signal::KILL);
+        }
+    }
+    observed
+}
+
+#[cfg(target_os = "linux")]
+async fn wait_for_wallet_child_fds(supervisor_pid: u32) -> Result<Vec<std::os::fd::OwnedFd>> {
+    use rustix::process::{Pid, PidfdFlags, pidfd_open};
+
+    loop {
+        let mut pids = Vec::new();
+        for thread in std::fs::read_dir(format!("/proc/{supervisor_pid}/task"))? {
+            let children = match std::fs::read_to_string(thread?.path().join("children")) {
+                Ok(children) => children,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            for child in children.split_whitespace() {
+                pids.push(Pid::from_raw(child.parse()?).ok_or_eyre("invalid role PID")?);
+            }
+        }
+        if pids.len() == 2 {
+            return pids
+                .into_iter()
+                .map(|pid| Ok(pidfd_open(pid, PidfdFlags::empty())?))
+                .collect();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }

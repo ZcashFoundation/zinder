@@ -7,7 +7,7 @@ use zinder_core::{
 
 use crate::{
     ChainIndex, CompactBlockSyncCheckpoint, IndexStream, IndexerError, RemoteChainIndex,
-    RetryPolicy, remote::settled_tip_error,
+    RetryPolicy, remote::settled_tip_error, retry::ReadBackoff,
 };
 
 /// Compact block and resume position delivered together by a range sync.
@@ -37,9 +37,10 @@ impl RemoteChainIndex {
     /// refreshed epoch and continues. An interruption the SDK cannot retry
     /// returns [`IndexerError::CompactRangeInterrupted`] with its cutoff and cause.
     ///
-    /// A [`IndexerError::MalformedResponse`] leaves the partial response
-    /// untrusted. Restore the checkpoint from before the sync and discard the
-    /// wallet changes applied by that attempt.
+    /// A [`IndexerError::MalformedResponse`], including as the cause of a
+    /// range interruption, leaves the partial response untrusted. Restore the
+    /// checkpoint from before the sync and discard the wallet changes applied
+    /// by that attempt.
     ///
     /// Apply each block and persist its checkpoint in one wallet transaction.
     /// Reopening from an older checkpoint can redeliver a block. If you apply
@@ -85,11 +86,17 @@ impl RemoteChainIndex {
     ///                     rewind_and_save(saved).await?;
     ///                     continue 'resume;
     ///                 }
-    ///                 Err(error @ IndexerError::MalformedResponse { .. }) => {
-    ///                     rewind_and_save(starting_checkpoint).await?;
+    ///                 Err(error) => {
+    ///                     let cause = if let IndexerError::CompactRangeInterrupted { cause, .. } = &error {
+    ///                         cause.as_ref()
+    ///                     } else {
+    ///                         &error
+    ///                     };
+    ///                     if matches!(cause, IndexerError::MalformedResponse { .. }) {
+    ///                         rewind_and_save(starting_checkpoint).await?;
+    ///                     }
     ///                     return Err(error.into());
     ///                 }
-    ///                 Err(error) => return Err(error.into()),
     ///             }
     ///         }
     ///         return Ok(());
@@ -135,24 +142,36 @@ const MAX_EPOCH_REFRESHES: u8 = 3;
 impl CompactBlockSync {
     async fn next_block(&mut self) -> Result<Option<SyncedCompactBlock>, IndexerError> {
         let mut refreshes = 0;
+        let mut backoff = ReadBackoff::new();
         loop {
             let outcome = self.read_block().await;
             let Err(error) = outcome else {
                 return outcome;
             };
             if let IndexerError::CompactRangeInterrupted { cause, .. } = &error {
+                let policy = cause.retry_policy();
                 if !matches!(
-                    cause.retry_policy(),
+                    policy,
                     RetryPolicy::RetryWithBackoff | RetryPolicy::RefreshChainEpoch
                 ) {
                     return Err(error);
                 }
-                if self.active.as_ref().is_some_and(|range| range.delivered)
+                let rewind = if self.active.as_ref().is_some_and(|range| range.delivered)
                     && let Some(checkpoint) = self.checkpoint
                     && let Some(cutoff) = error.compact_range_settled_tip()
                     && checkpoint.block.height > cutoff.height
                 {
-                    return Err(self.rewind_to_cutoff(checkpoint.block, cutoff));
+                    Some(self.rewind_to_cutoff(checkpoint.block, cutoff))
+                } else {
+                    None
+                };
+                if policy == RetryPolicy::RetryWithBackoff
+                    && (rewind.is_some() || refreshes < MAX_EPOCH_REFRESHES)
+                {
+                    tokio::time::sleep(backoff.next_delay()).await;
+                }
+                if let Some(rewind) = rewind {
+                    return Err(rewind);
                 }
             } else if error.retry_policy() != RetryPolicy::RefreshChainEpoch {
                 return Err(error);

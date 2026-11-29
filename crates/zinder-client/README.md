@@ -76,14 +76,15 @@ saved parent for a shallow rewind and otherwise uses an available saved
 settlement anchor within the range.
 
 For a retryable server or transport interruption after the header, the SDK
-uses `IndexerError::compact_range_settled_tip()` to recover the opening cutoff.
+backs off when the cause calls for it and uses
+`IndexerError::compact_range_settled_tip()` to recover the opening cutoff.
 If that range delivered applied blocks above the cutoff, restore the rewind
 checkpoint before resuming. A newer epoch may settle replacement blocks, so
 its cutoff belongs to the new range. The SDK verifies the checkpoint against
 a fresh pinned view before delivering more blocks. A disconnect before the
-header carries no cutoff and yields no blocks. If a stream fails with
-`MalformedResponse`, discard the changes applied during that attempt and
-restore its starting checkpoint.
+header carries no cutoff and yields no blocks. If the error or interruption
+cause is `MalformedResponse`, discard the changes from that attempt and restore
+its starting checkpoint.
 
 A reader that has yet to reach your saved checkpoint or target returns
 `CompactBlockSyncTargetNotVisible`. Resume later with your saved checkpoint.

@@ -120,12 +120,19 @@ pub enum IndexerError {
     ///
     /// `settled_tip` is the range's settlement cutoff, as for
     /// [`Self::CompactRangeEpochUnavailable`]. An unpinned range exposes its
-    /// header epoch only here. Once `cause` allows another attempt, keep the
-    /// sent blocks at or below `settled_tip.height`, discard the sent blocks
-    /// above it, and read every requested height you did not keep from a
-    /// new snapshot. A cutoff from a newer epoch is not a substitute: its
-    /// settled tip can include heights a reorg replaced after this range sent
-    /// them. [`Self::retry_policy`] and [`Self::reason`] follow `cause`.
+    /// header epoch only here. Keep the sent blocks at or below
+    /// `settled_tip.height`, discard the sent blocks above it, and read every
+    /// requested height you did not keep from a new snapshot. A cutoff from
+    /// a newer epoch is not a substitute: its settled tip can include heights
+    /// a reorg replaced after this range sent them.
+    ///
+    /// [`Self::retry_policy`] is [`RetryPolicy::RefreshChainEpoch`] when
+    /// `cause` can be retried, because retrying the same pinned request can
+    /// serve a branch a reorg replaced while that epoch is still retained.
+    /// Back off first when `cause.retry_policy()` is
+    /// [`RetryPolicy::RetryWithBackoff`]. A terminal cause keeps its policy,
+    /// such as [`RetryPolicy::ClientError`] for a broken stream contract.
+    /// [`Self::reason`] follows `cause`.
     #[error(
         "compact range interrupted after its header; keep sent blocks at or below settled height {}: {cause}",
         settled_tip.height.value()
@@ -469,7 +476,16 @@ impl IndexerError {
             Self::ChainEpochPinUnavailable | Self::CompactRangeEpochUnavailable { .. } => {
                 RetryPolicy::RefreshChainEpoch
             }
-            Self::CompactRangeInterrupted { cause, .. } => cause.retry_policy(),
+            Self::CompactRangeInterrupted { cause, .. } => match cause.retry_policy() {
+                RetryPolicy::RetryWithBackoff | RetryPolicy::RefreshChainEpoch => {
+                    RetryPolicy::RefreshChainEpoch
+                }
+                policy @ (RetryPolicy::RestartFromEarliestRetained
+                | RetryPolicy::RefreshMempoolSnapshot
+                | RetryPolicy::OperatorActionRequired
+                | RetryPolicy::ClientError
+                | RetryPolicy::RewindLocalState) => policy,
+            },
             Self::ChainEventCursorExpired { .. } => RetryPolicy::RestartFromEarliestRetained,
             Self::NoVisibleChainEpoch
             | Self::CompactBlockSyncTargetNotVisible { .. }

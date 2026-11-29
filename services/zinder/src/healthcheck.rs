@@ -12,7 +12,9 @@ use crate::cli::HealthcheckArgs;
 /// Default operational endpoint address used by `zinder serve` and `zinder healthcheck`.
 pub const DEFAULT_SUPERVISOR_OPS_LISTEN_ADDR: &str = "127.0.0.1:9108";
 
-/// Probes `/healthz` (or `/readyz` when `--ready` is passed) and exits `0` only on HTTP 200.
+/// Probes the operational HTTP listener's `/healthz` (or `/readyz` with `--ready`).
+///
+/// Exits `0` only on HTTP 200. Public gRPC TLS settings do not affect this probe.
 pub fn run_healthcheck(args: &HealthcheckArgs) -> ExitCode {
     let target_path =
         args.path

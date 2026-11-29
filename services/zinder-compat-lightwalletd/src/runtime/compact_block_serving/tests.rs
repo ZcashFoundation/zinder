@@ -4658,3 +4658,115 @@ async fn spawn_readyz(
     .await?;
     Ok((ops_address, handle))
 }
+
+#[tokio::test]
+async fn compact_blocks_listener_serves_info_and_block_range_over_tls() -> eyre::Result<()> {
+    use zinder_runtime::{
+        BrowserOrigins, ClientAddressSource, GrpcProxyProtocol, GrpcRangeAdmission, PublicGrpcTls,
+        QueryTlsSection, RuntimeService, SecretInput, SupervisedRuntime,
+    };
+
+    let chain = zinder_testkit::ChainFixture::new(Network::ZcashRegtest).extend_blocks(2);
+    let activations = zinder_testkit::sample_regtest_upgrade_activations();
+    let mut fixture = zinder_testkit::WalletServingStoreFixture::from_chain(&chain, &activations)?;
+    let (canonical, wallet) = fixture.take_readers()?;
+    drop(wallet);
+    let adapter = CompactBlocksGrpcAdapter::new(CanonicalReaderSlot::new(Arc::new(
+        RocksDbCanonicalReader::new(canonical)?,
+    )));
+    let identity = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()])?;
+    let client_address = ClientAddressSource::Connection;
+    let tls = PublicGrpcTls::resolve(
+        "compat",
+        QueryTlsSection {
+            cert_pem: Some(
+                SecretInput::new(identity.cert.pem()).map_err(|error| eyre::eyre!(error))?,
+            ),
+            key_pem: Some(
+                SecretInput::new(identity.signing_key.serialize_pem())
+                    .map_err(|error| eyre::eyre!(error))?,
+            ),
+            ..QueryTlsSection::default()
+        },
+        client_address,
+    )?;
+    let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd);
+    let incoming = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = incoming.local_addr()?;
+    let readiness = Readiness::default();
+    readiness.set(ReadinessState::ready(None));
+    let server = super::super::listener::serve_listener(
+        &runtime,
+        adapter.into_server(),
+        incoming,
+        &super::super::listener::BrowserListener {
+            browser_origins: &BrowserOrigins::default(),
+            client_address,
+            tls: Some(&tls),
+            proxy_protocol: GrpcProxyProtocol::default(),
+            range_admission: GrpcRangeAdmission::default(),
+        },
+        &readiness,
+    )?;
+    let shutdown = runtime.shutdown_request();
+    let server = tokio::spawn(async move {
+        runtime
+            .supervise(server, zinder_runtime::SupervisedTasks::new(), || {})
+            .await
+    });
+    assert_compact_tls_calls(addr, &identity.cert).await?;
+    shutdown.request();
+    tokio::time::timeout(Duration::from_secs(5), server).await???;
+    Ok(())
+}
+
+async fn assert_compact_tls_calls(
+    addr: std::net::SocketAddr,
+    cert: &rcgen::Certificate,
+) -> eyre::Result<()> {
+    use tonic::transport::{Certificate, ClientTlsConfig, Endpoint};
+
+    let tls = ClientTlsConfig::new().ca_certificate(Certificate::from_pem(cert.pem()));
+    let channel = Endpoint::new(format!("https://{addr}"))?
+        .tls_config(tls)?
+        .connect_timeout(Duration::from_secs(5))
+        .connect()
+        .await?;
+    let mut client = CompactTxStreamerClient::new(channel);
+    assert_eq!(
+        client
+            .get_lightd_info(lightwalletd::Empty {})
+            .await?
+            .into_inner()
+            .block_height,
+        2
+    );
+    let mut blocks = client
+        .get_block_range(lightwalletd::BlockRange {
+            start: Some(lightwalletd::BlockId {
+                height: 1,
+                hash: Vec::new(),
+            }),
+            end: Some(lightwalletd::BlockId {
+                height: 2,
+                hash: Vec::new(),
+            }),
+            pool_types: Vec::new(),
+        })
+        .await?
+        .into_inner();
+    assert_eq!(blocks.message().await?.map(|block| block.height), Some(1));
+    assert_eq!(blocks.message().await?.map(|block| block.height), Some(2));
+    assert!(blocks.message().await?.is_none());
+
+    let plaintext = CompactTxStreamerClient::connect(format!("http://{addr}")).await;
+    if let Ok(mut client) = plaintext {
+        assert!(
+            client
+                .get_lightd_info(lightwalletd::Empty {})
+                .await
+                .is_err()
+        );
+    }
+    Ok(())
+}

@@ -49,8 +49,12 @@ impl ReadBackoff {
             return Some(Duration::from_millis(millis));
         }
 
+        Some(self.next_delay())
+    }
+
+    pub(super) fn next_delay(&mut self) -> Duration {
         let delay_ms = fastrand::u64(self.next_delay_ms / 2..=self.next_delay_ms);
         self.next_delay_ms = (self.next_delay_ms * 2).min(MAX_BACKOFF_MS);
-        Some(Duration::from_millis(delay_ms))
+        Duration::from_millis(delay_ms)
     }
 }
