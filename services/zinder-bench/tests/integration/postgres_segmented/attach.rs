@@ -19,6 +19,7 @@ use zinder_bench::{
         run_postgres_segmented_benchmark,
         schema::MAX_SETTLED_SEGMENT_BYTES,
     },
+    report::{FixtureSummary, build_postgres_segmented_storage_report},
 };
 use zinder_core::{
     BlockHeight, BlockHeightRange, BlockId, CommitmentTreeCheckpoint, CommitmentTreeFrontier,
@@ -28,7 +29,8 @@ use zinder_source::{NodeCapabilities, NodeSource, SourceBlock, SourceError};
 use zinder_testkit::sample_regtest_upgrade_activations;
 
 use super::{
-    fixture_compact_block_oracle, regtest_chain_blocks, write_fixture_dir_with_subtree_roots,
+    assert_report_validator_accepts, bare_report_inputs, fixture_compact_block_oracle,
+    regtest_chain_blocks, write_fixture_dir_with_subtree_roots,
 };
 
 const DATABASE_URL_ENV: &str = "ZINDER_TEST_POSTGRES_DATABASE_URL";
@@ -360,7 +362,12 @@ fn assert_attached_run(
             "range_streaming"
         ]
     );
-    Ok(())
+    let attach_report = build_postgres_segmented_storage_report(
+        FixtureSummary::try_from(&tip)?,
+        bare_report_inputs(attached.clone()),
+    );
+    attach_report.validate()?;
+    assert_report_validator_accepts(&attach_report)
 }
 
 /// Refuses a run that stores another module set, and a schema whose recorded

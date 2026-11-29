@@ -43,8 +43,9 @@ use zinder_bench::{
     },
     range_streaming::{RANGE_STREAMING_WARM_CACHE_TREATMENT, RangeStreamingSummary},
     report::{
-        FixtureSummary, PostgresSegmentedReportInputs, PostgresSegmentedRuntimeEvidence,
-        PostgresSegmentedStreamingBaselineInput, build_postgres_segmented_storage_report,
+        BenchmarkReport, FixtureSummary, PostgresSegmentedReportInputs,
+        PostgresSegmentedRuntimeEvidence, PostgresSegmentedStreamingBaselineInput,
+        build_postgres_segmented_storage_report,
     },
     rss::peak_rss,
 };
@@ -349,6 +350,7 @@ async fn verify_compact_report_and_schema_reuse(ctx: CompactVerificationContext<
         },
     );
     report.validate()?;
+    assert_report_validator_accepts(&report)?;
     let seg_report = report
         .postgres_segmented_storage()
         .ok_or_else(|| eyre!("expected segmented report variant"))?;
@@ -535,8 +537,29 @@ async fn fixture_compact_block_oracle(
     Ok(compact_block_range_output(&blocks, range, count)?)
 }
 
+/// Passes a report the Rust code produced through the campaign script's
+/// `--segmented-report` contract, so the Rust and `jq` contracts cannot drift.
+pub(super) fn assert_report_validator_accepts(report: &BenchmarkReport) -> Result<()> {
+    let report_file = tempfile::NamedTempFile::new()?;
+    serde_json::to_writer(report_file.as_file(), report)?;
+    let validator = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/validate-storage-benchmark-campaign.sh");
+    let output = std::process::Command::new("bash")
+        .arg(validator)
+        .arg("--segmented-report")
+        .arg(report_file.path())
+        .output()?;
+    if !output.status.success() {
+        return Err(eyre!(
+            "the segmented report validator rejected a produced report: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(())
+}
+
 /// Report inputs carrying no provenance, resource partition, or baseline.
-fn bare_report_inputs(
+pub(super) fn bare_report_inputs(
     run: zinder_bench::postgres_segmented::PostgresSegmentedRunReport,
 ) -> PostgresSegmentedReportInputs {
     PostgresSegmentedReportInputs {
@@ -655,6 +678,7 @@ async fn postgres_segmented_streams_a_contiguous_range_matching_the_fixture_orac
     ));
     let report = build_postgres_segmented_storage_report(fixture_summary, inputs);
     report.validate()?;
+    assert_report_validator_accepts(&report)?;
     let gate = &report
         .postgres_segmented_storage()
         .ok_or_else(|| eyre!("expected segmented report variant"))?
