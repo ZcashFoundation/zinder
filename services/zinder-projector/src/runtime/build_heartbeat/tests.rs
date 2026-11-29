@@ -5,7 +5,7 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -219,6 +219,41 @@ fn a_renewal_the_writer_never_answers_times_out() -> TestResult {
 }
 
 #[test]
+fn a_release_after_a_timed_out_renewal_waits_no_longer_than_the_writer_wait() -> TestResult {
+    let Some(fixture) = Fixture::start([RenewAnswer::Never])? else {
+        return Ok(());
+    };
+    let writer_wait = WriterWait {
+        floor: Duration::from_millis(10),
+        cap: Duration::from_millis(50),
+    };
+    let mut fixture = fixture.waiting(writer_wait);
+    fixture.writer.hang_releases();
+    assert_eq!(
+        fixture.heartbeat(WalletBuildLeaseHeartbeatRequest::during_step(
+            REPLAY,
+            wallet_lease(LEASES_EXPIRE_AT),
+            STEP_RENEWAL_LIMIT,
+        ))?,
+        WalletBuildLeaseHeartbeat::at(STARTED_AT)
+    );
+
+    // The writer keeps the connection open and answers nothing. The release
+    // the projector attempts after the failed build waits only the floor,
+    // because the lease it names has already expired, and reports the
+    // timeout instead of holding the build's error.
+    let released = fixture.release_within(writer_wait);
+    assert!(
+        matches!(
+            released,
+            Err(CanonicalWriterControlError::TimedOut { waited }) if waited == writer_wait.floor
+        ),
+        "{released:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn the_writer_wait_is_the_time_left_on_the_earlier_lease_within_bounds() {
     let wait = |remaining_millis: u64| {
         WriterWait::DEFAULT.at(
@@ -272,6 +307,77 @@ fn only_transport_and_availability_failures_retry_a_build_renewal() {
     assert!(!is_transient_canonical_control_failure(
         &CanonicalWriterControlError::InvalidResponse("test".to_owned())
     ));
+}
+
+/// An empty HTTP/2 `SETTINGS` frame, the server's half of the connection
+/// preface.
+const EMPTY_SETTINGS_FRAME: [u8; 9] = [0, 0, 0, 0x4, 0, 0, 0, 0, 0];
+const HEADERS_FRAME_TYPE: u8 = 0x1;
+
+#[test]
+fn a_writer_that_goes_away_during_a_call_is_a_transient_failure() -> TestResult {
+    use std::io::{Read, Write};
+
+    let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
+        Ok(listener) => listener,
+        // Some sandboxed host runners deny every socket operation. The
+        // unrestricted Linux CI profile exercises this boundary.
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    // A writer that completes the HTTP/2 handshake, receives the request, and
+    // then exits with the call in flight, as a restarting writer does.
+    let writer = std::thread::spawn(move || -> std::io::Result<()> {
+        let (mut socket, _) = listener.accept()?;
+        socket.write_all(&EMPTY_SETTINGS_FRAME)?;
+        let mut client_preface = [0_u8; 24];
+        socket.read_exact(&mut client_preface)?;
+        loop {
+            let mut header = [0_u8; 9];
+            socket.read_exact(&mut header)?;
+            let length = (usize::from(header[0]) << 16)
+                | (usize::from(header[1]) << 8)
+                | usize::from(header[2]);
+            let mut payload = vec![0_u8; length];
+            socket.read_exact(&mut payload)?;
+            let stream = u32::from_be_bytes([header[5], header[6], header[7], header[8]]);
+            if header[3] == HEADERS_FRAME_TYPE && stream & 0x7fff_ffff != 0 {
+                return Ok(());
+            }
+        }
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let renewal = runtime.block_on(async {
+        let mut control = CanonicalWriterControlClient::connect(&endpoint, None, None).await?;
+        Ok::<_, CanonicalWriterControlError>(
+            control
+                .renew(CanonicalRetentionLease::new(
+                    [0x44; 16],
+                    1,
+                    vec![1],
+                    LEASES_EXPIRE_AT,
+                ))
+                .await,
+        )
+    })?;
+    writer
+        .join()
+        .map_err(|_| "the scripted writer thread panicked")??;
+
+    // tonic reports a connection that closes under an open call as Unknown,
+    // so a writer restart during a renewal is retried.
+    let Err(error) = renewal else {
+        return Err("the writer answered a call it dropped".into());
+    };
+    assert!(
+        matches!(&error, CanonicalWriterControlError::Status(status) if status.code() == Code::Unknown),
+        "{error:?}"
+    );
+    assert!(is_transient_canonical_control_failure(&error));
+    Ok(())
 }
 
 #[test]
@@ -356,7 +462,7 @@ struct Fixture {
     heartbeat: BuildHeartbeat,
     writer: ScriptedWriter,
     _server: DropGuard,
-    _runtime: tokio::runtime::Runtime,
+    runtime: tokio::runtime::Runtime,
 }
 
 impl Fixture {
@@ -372,6 +478,7 @@ impl Fixture {
             clock: Arc::clone(&clock),
             answers: Arc::new(Mutex::new(answers.into_iter().collect())),
             requested_expiries: Arc::new(Mutex::new(Vec::new())),
+            releases_hang: Arc::new(AtomicBool::new(false)),
         };
         let server = CancellationToken::new();
         let Some((control, lease)) =
@@ -397,7 +504,7 @@ impl Fixture {
             },
             writer,
             _server: server.drop_guard(),
-            _runtime: runtime,
+            runtime,
         }))
     }
 
@@ -420,6 +527,17 @@ impl Fixture {
 
     fn finish(self) -> FinishedBuildHeartbeat {
         self.heartbeat.finish()
+    }
+
+    /// Releases the retention lease on the heartbeat's own connection,
+    /// waiting as long as `writer_wait` allows.
+    fn release_within(
+        &mut self,
+        writer_wait: WriterWait,
+    ) -> Result<(), CanonicalWriterControlError> {
+        let BuildHeartbeat { control, lease, .. } = &mut self.heartbeat;
+        self.runtime
+            .block_on(writer_wait.answer(lease.expires_at(), control.release(lease)))
     }
 }
 
@@ -500,11 +618,17 @@ struct ScriptedWriter {
     clock: Arc<AtomicU64>,
     answers: Arc<Mutex<VecDeque<RenewAnswer>>>,
     requested_expiries: Arc<Mutex<Vec<UnixTimestampMillis>>>,
+    releases_hang: Arc<AtomicBool>,
 }
 
 impl ScriptedWriter {
     fn requested_expiries(&self) -> Vec<UnixTimestampMillis> {
         self.requested_expiries.lock().clone()
+    }
+
+    /// Makes every later release wait forever on an open connection.
+    fn hang_releases(&self) {
+        self.releases_hang.store(true, Ordering::SeqCst);
     }
 }
 
@@ -588,6 +712,9 @@ impl CanonicalControl for ScriptedWriter {
         &self,
         _request: Request<ReleaseCanonicalProjectionBuildLeaseRequest>,
     ) -> Result<Response<ReleaseCanonicalProjectionBuildLeaseResponse>, Status> {
+        if self.releases_hang.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         Ok(Response::new(
             ReleaseCanonicalProjectionBuildLeaseResponse::default(),
         ))

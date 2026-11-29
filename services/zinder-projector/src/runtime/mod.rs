@@ -59,7 +59,7 @@ use crate::state_bundle::{
     prepare_state_bundle_capture,
 };
 
-use build_heartbeat::{BuildHeartbeat, BuildLeaseTerms, build_failure};
+use build_heartbeat::{BuildHeartbeat, BuildLeaseTerms, answer_before_expiry, build_failure};
 pub use canonical_writer_control::CanonicalWriterControlError;
 use canonical_writer_control::{CanonicalRetentionLease, CanonicalWriterControlClient};
 use following_readiness::FollowingReadiness;
@@ -528,7 +528,8 @@ async fn project_wallet(
         canonical_cursor.as_bytes().to_vec(),
         initial_expiry,
     );
-    let canonical_lease = canonical_control.acquire(canonical_lease).await?;
+    let canonical_lease =
+        answer_before_expiry(initial_expiry, canonical_control.acquire(canonical_lease)).await?;
     let canonical_lease_for_recovery = canonical_lease.clone();
     let wallet_lease_request = WalletProjectionBuildLeaseRequest::new(
         WalletProjectionBuildOwner::from_bytes(build_owner),
@@ -614,7 +615,7 @@ async fn project_wallet(
     let outcome = match build_result {
         Ok(Some(outcome)) => outcome,
         Ok(None) => {
-            match canonical_control.release(&canonical_lease).await {
+            match release_retention_lease(&mut canonical_control, &canonical_lease).await {
                 Err(CanonicalWriterControlError::Status(status))
                     if status.code() == tonic::Code::Unavailable =>
                 {
@@ -625,12 +626,22 @@ async fn project_wallet(
                         "writer unavailable during shutdown, leaving any remaining retention lease to expire"
                     );
                 }
+                Err(error @ CanonicalWriterControlError::TimedOut { .. }) => {
+                    tracing::warn!(
+                        target: "zinder::projector",
+                        %error,
+                        expires_at_unix_millis = canonical_lease.expires_at().value(),
+                        "writer did not answer the release during shutdown, leaving any remaining retention lease to expire"
+                    );
+                }
                 release => release?,
             }
             return Ok(());
         }
         Err(build_error) => {
-            if let Err(release_error) = canonical_control.release(&canonical_lease).await {
+            if let Err(release_error) =
+                release_retention_lease(&mut canonical_control, &canonical_lease).await
+            {
                 tracing::error!(
                     target: "zinder::projector",
                     %release_error,
@@ -649,7 +660,9 @@ async fn project_wallet(
     ) {
         Ok(wallet) => wallet,
         Err(error) => {
-            if let Err(release_error) = canonical_control.release(&canonical_lease).await {
+            if let Err(release_error) =
+                release_retention_lease(&mut canonical_control, &canonical_lease).await
+            {
                 tracing::error!(
                     target: "zinder::projector",
                     %release_error,
@@ -1856,7 +1869,10 @@ async fn acquire_following_retention_lease(
         position.event_cursor.as_bytes().to_vec(),
         lease_expiry(now, lease_duration),
     );
-    control.acquire(lease).await.map_err(Into::into)
+    let expires_at = lease.expires_at();
+    answer_before_expiry(expires_at, control.acquire(lease))
+        .await
+        .map_err(Into::into)
 }
 
 /// Resume path selected from the current writer retention floor.
@@ -1960,7 +1976,7 @@ async fn advance_retention_lease_anchor(
     lease_duration: Duration,
 ) -> Result<CanonicalRetentionLease, ProjectorError> {
     let successor = acquire_following_retention_lease(control, source, lease_duration).await?;
-    if let Err(error) = control.release(&previous).await {
+    if let Err(error) = release_retention_lease(control, &previous).await {
         tracing::error!(
             target: "zinder::projector",
             %error,
@@ -2066,7 +2082,7 @@ async fn best_effort_release_canonical_lease(
     .await
     {
         Ok(mut control) => {
-            if let Err(error) = control.release(lease).await {
+            if let Err(error) = release_retention_lease(&mut control, lease).await {
                 tracing::error!(
                     target: "zinder::projector",
                     %error,
@@ -2080,6 +2096,18 @@ async fn best_effort_release_canonical_lease(
             "could not reconnect for best-effort canonical retention lease release after projector task failure"
         ),
     }
+}
+
+/// Releases one retention lease, waiting no longer than its time left allows
+/// within the writer-wait bounds.
+///
+/// Every caller treats the release as best effort: a writer that does not
+/// answer leaves the lease to expire, and the caller keeps its own outcome.
+async fn release_retention_lease(
+    control: &mut CanonicalWriterControlClient,
+    lease: &CanonicalRetentionLease,
+) -> Result<(), CanonicalWriterControlError> {
+    answer_before_expiry(lease.expires_at(), control.release(lease)).await
 }
 
 /// Confirms that a promoted wallet still represents its fixed secondary fence.

@@ -52,6 +52,19 @@ impl WriterWait {
             .max(self.floor)
             .min(self.cap)
     }
+
+    /// Waits on the runtime for one canonical-control call about a lease
+    /// expiring at `lease_expires_at`, as long as [`Self::at`] allows now.
+    async fn answer<T>(
+        self,
+        lease_expires_at: UnixTimestampMillis,
+        call: impl Future<Output = Result<T, CanonicalWriterControlError>>,
+    ) -> Result<T, CanonicalWriterControlError> {
+        let wait = self.at(UnixTimestampMillis::now(), lease_expires_at);
+        tokio::time::timeout(wait, call)
+            .await
+            .unwrap_or(Err(CanonicalWriterControlError::TimedOut { waited: wait }))
+    }
 }
 
 /// The lease duration a build renews to, and the canonical source the writer
@@ -247,6 +260,21 @@ impl BuildHeartbeat {
     }
 }
 
+/// Waits for one canonical-control call made on the runtime, for as long as
+/// [`WriterWait::DEFAULT`] allows when the lease it concerns expires at
+/// `lease_expires_at`.
+///
+/// Calls around a build use it, such as the retention lease acquisition
+/// before the build and its best-effort release after a failure, so a writer
+/// that keeps the connection open but stops answering cannot hold the
+/// projector.
+pub(super) async fn answer_before_expiry<T>(
+    lease_expires_at: UnixTimestampMillis,
+    call: impl Future<Output = Result<T, CanonicalWriterControlError>>,
+) -> Result<T, CanonicalWriterControlError> {
+    WriterWait::DEFAULT.answer(lease_expires_at, call).await
+}
+
 /// Waits up to `wait` for one canonical-control call.
 fn answer_within<T>(
     runtime: &tokio::runtime::Handle,
@@ -281,7 +309,10 @@ fn retries_retention_renewal(
 /// Returns whether a canonical-control failure may clear on a later attempt.
 ///
 /// The writer answers an expired or unknown lease and an invalid request with
-/// a precondition or argument status, which retrying never clears.
+/// a precondition or argument status, which retrying never clears. It never
+/// answers `Unknown` itself, but tonic reports a connection that closes while
+/// a call is open as `Unknown` ("transport error"), which is how a writer
+/// restart during a renewal reaches the projector.
 fn is_transient_canonical_control_failure(error: &CanonicalWriterControlError) -> bool {
     match error {
         CanonicalWriterControlError::TimedOut { .. } => true,
