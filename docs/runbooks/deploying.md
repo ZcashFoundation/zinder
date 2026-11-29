@@ -44,7 +44,7 @@ Canonical Schema `v2` removes `storage.raw_blob_policy = "transactions"` and ref
 
 ## Step 3: Size your host
 
-You need an archive Zebra or Zakura node on the same network. Ingest reads every historical block and refuses a pruned node at startup. The certified node versions are **Zebra 7.1.0** and **Zakura 1.8.6**. For a Mainnet first sync, use a Zakura node that was not built with fast sync, because fast sync omits per-height commitment trees below its last checkpoint. Give the node its own disk on top of the Zinder storage below.
+You need an archive Zebra or Zakura node on the same network. Ingest reads every historical block and refuses a pruned node at startup. The certified node versions are **Zebra 7.1.0** and **Zakura 1.9.0**. For a Mainnet first sync, use a Zakura node that was not built with fast sync, because fast sync omits per-height commitment trees below its last checkpoint. Give the node its own disk on top of the Zinder storage below.
 
 ### Private or standard Mainnet VM
 

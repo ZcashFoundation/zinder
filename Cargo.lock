@@ -6456,6 +6456,7 @@ dependencies = [
  "fastrand",
  "futures-core",
  "futures-util",
+ "http-body",
  "hyper-util",
  "rcgen",
  "rustls",

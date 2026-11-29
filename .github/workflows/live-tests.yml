@@ -4,7 +4,7 @@ name: live-tests
 # require_live():
 #   - regtest runs nightly, and on pull requests that touch node-facing code,
 #     once against a Dockerized Zebra 7.1.0 and once against a Dockerized
-#     Zakura 1.8.6 Regtest node. Both activate every upgrade through NU7 on the
+#     Zakura 1.9.0 Regtest node. Both activate every upgrade through NU7 on the
 #     same schedule (deploy/zebra/regtest.toml, deploy/zakura/regtest.toml).
 #     The Zebra leg reads the indexer over plaintext and the Zakura leg over
 #     mutual TLS. Both legs must pass on a release commit.
@@ -213,7 +213,7 @@ jobs:
               -e ZAKURA_RPC__INDEXER_TLS__KEY_FILE=/etc/zakura/indexer-tls/server-key.pem \
               -e ZAKURA_RPC__INDEXER_TLS__CLIENT_CA_FILE=/etc/zakura/indexer-tls/ca.pem \
               "$@" \
-              docker.io/zakuracore/zakura:1.8.6@sha256:e514c89b751b685686690098928507aaa994311e6b90c79373c55b0afaa45d50 \
+              docker.io/zakuracore/zakura:1.9.0@sha256:b866f34987aac997fcce522a91a6ab11cf92c8e5075cf64f222c648344c4d20e \
               --config /etc/zakura/zakurad.toml start
           }
           rpc() {

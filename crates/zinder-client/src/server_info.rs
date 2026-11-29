@@ -1,5 +1,7 @@
 //! Client-owned wallet endpoint metadata.
 
+use std::num::NonZeroU32;
+
 use zinder_core::{ArtifactSchemaVersion, Network};
 
 use crate::{Capability, CapabilityDescriptor};
@@ -59,5 +61,17 @@ impl CapabilityDescriptor for ServerInfo {
         self.capabilities
             .iter()
             .any(|advertised| advertised.as_str() == capability)
+    }
+}
+
+impl ServerInfo {
+    /// Returns the per-call native compact-block range limit.
+    ///
+    /// Wide-range endpoints return `None`. Requests still have to stay within
+    /// retained history and at or below the visible tip.
+    #[must_use]
+    pub fn compact_block_range_limit(&self) -> Option<NonZeroU32> {
+        (!self.supports(Capability::WideCompactBlockRange))
+            .then_some(crate::BOUNDED_RANGE_MAX_BLOCKS)
     }
 }
