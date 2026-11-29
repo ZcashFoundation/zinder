@@ -31,7 +31,7 @@ use zinder_core::wire::decode_rpc_block_hash_hex;
 use zinder_proto::{
     status_with_reason_and_metadata,
     v1::{ops::ErrorReason, wallet},
-    wire::encode_compact_range_final_block,
+    wire::encode_compact_range_settled_tip,
 };
 
 const OPENING_EPOCH: u64 = 7;
@@ -41,7 +41,7 @@ const FORK_HEIGHT: u32 = 12;
 const LAST_SENT: u32 = 14;
 const TIP: u32 = 20;
 
-/// The endpoint, with the final block it names when the opening range
+/// The endpoint, with the settled tip it reports when the opening range
 /// ends: a revision 17 server names one, and a revision 16 server none.
 #[derive(Clone, Copy)]
 struct ReorgedEndpoint(Option<BlockId>);
@@ -127,7 +127,7 @@ impl ReorgedEndpoint {
             tonic_types::ErrorDetails::new(),
             self.0
                 .into_iter()
-                .flat_map(encode_compact_range_final_block),
+                .flat_map(encode_compact_range_settled_tip),
         )
     }
 }
@@ -241,7 +241,7 @@ async fn read_opening_range(index: &RemoteChainIndex) -> Result<(Vec<BlockId>, I
 /// A client that follows the rewind contract ends on the replacement
 /// branch alone, although the range had sent blocks the reorg replaced.
 #[tokio::test]
-async fn rewinding_to_the_final_block_ends_on_one_branch() -> Result<()> {
+async fn rewinding_to_the_settled_tip_ends_on_one_branch() -> Result<()> {
     for named in [Some(block_id(OPENING_EPOCH, SETTLED_TIP)?), None] {
         let index = ReorgedEndpoint::spawn(named).await?;
         let (sent, error) = read_opening_range(&index).await?;
@@ -250,20 +250,21 @@ async fn rewinding_to_the_final_block_ends_on_one_branch() -> Result<()> {
             !sent.contains(&block_id(REORGED_EPOCH, FORK_HEIGHT)?),
             "the reorg replaces blocks the range already sent"
         );
-        let IndexerError::CompactRangeTailChanged { final_block } = error else {
+        let IndexerError::CompactRangeEpochUnavailable { settled_tip } = error else {
             return Err(eyre::eyre!("unexpected range end {error:?}"));
         };
-        assert_eq!(final_block, block_id(OPENING_EPOCH, SETTLED_TIP)?);
+        assert_eq!(settled_tip, block_id(OPENING_EPOCH, SETTLED_TIP)?);
         assert_eq!(error.retry_policy(), RetryPolicy::RefreshChainEpoch);
 
         let mut scanned: Vec<_> = sent
             .into_iter()
-            .filter(|block| block.height <= final_block.height)
+            .filter(|block| block.height <= settled_tip.height)
             .collect();
+        let first_unkept = scanned.last().map_or(1, |kept| kept.height.value() + 1);
         let snapshot = index.snapshot().await?;
         let rest: Vec<_> = snapshot
             .compact_blocks_in_range(BlockHeightRange::inclusive(
-                BlockHeight::new(final_block.height.value() + 1),
+                BlockHeight::new(first_unkept),
                 BlockHeight::new(TIP),
             ))
             .await?
@@ -278,14 +279,14 @@ async fn rewinding_to_the_final_block_ends_on_one_branch() -> Result<()> {
     Ok(())
 }
 
-/// A server that names a final block other than the range's settled tip
-/// breaks the contract.
+/// A server that reports a settled tip other than the header epoch's breaks
+/// the contract.
 #[tokio::test]
-async fn a_final_block_off_the_settled_tip_is_malformed() -> Result<()> {
+async fn a_reported_settled_tip_off_the_header_is_malformed() -> Result<()> {
     let index = ReorgedEndpoint::spawn(Some(block_id(OPENING_EPOCH, LAST_SENT)?)).await?;
     let (_, error) = read_opening_range(&index).await?;
     assert!(
-        matches!(error, IndexerError::MalformedResponse { field, .. } if field == "error_info.metadata.final_block"),
+        matches!(error, IndexerError::MalformedResponse { field, .. } if field == "error_info.metadata.settled_tip"),
         "unexpected range end {error:?}"
     );
     Ok(())

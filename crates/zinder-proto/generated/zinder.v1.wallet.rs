@@ -666,10 +666,12 @@ pub struct TransactionStatusResponse {
 /// change, so the server can read them after that epoch is replaced. Every
 /// block above it matches the block the header epoch served, or the stream
 /// ends with `CHAIN_EPOCH_PIN_UNAVAILABLE` after the blocks already sent. Its
-/// `ErrorInfo` metadata then names the header's settled tip as the final block
-/// (`final_height`, `final_block_hash`). Sent blocks at or below it are final;
-/// a reorg can have replaced sent blocks above it, so a client discards them
-/// and reads those heights again from a newer epoch.
+/// `ErrorInfo` metadata then repeats the header's settled tip
+/// (`settled_tip_height`, `settled_tip_hash`) as a settlement cutoff, not as
+/// the last block sent. Sent blocks at or below the cutoff stay valid; a reorg
+/// can have replaced sent blocks above it. A client keeps the former, discards
+/// the latter, and reads every requested height it did not keep from a newer
+/// epoch.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CompactBlocksInRangeChunk {
@@ -750,7 +752,9 @@ pub struct CompactBlockNullifiers {
 }
 /// One leading chain view followed by one nullifier block per height.
 ///
-/// The blocks bind to the header epoch as `CompactBlocksInRangeChunk` items do.
+/// Every block comes from the header epoch, which answers the whole range
+/// until it leaves retention; then the stream ends with
+/// `CHAIN_EPOCH_PIN_UNAVAILABLE` after the blocks already sent.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CompactNullifiersInRangeChunk {

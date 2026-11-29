@@ -7,7 +7,7 @@ use tonic::Code;
 use tonic_types::StatusExt;
 use zinder_core::{BlockHeight, BlockId, Network};
 #[cfg(feature = "remote")]
-use zinder_proto::wire::{decode_compact_range_final_block, decode_reorg_window_exceeded_metadata};
+use zinder_proto::wire::{decode_compact_range_settled_tip, decode_reorg_window_exceeded_metadata};
 
 use crate::ErrorReason;
 
@@ -93,22 +93,24 @@ pub enum IndexerError {
     #[error("requested chain epoch pin is unavailable")]
     ChainEpochPinUnavailable,
 
-    /// A compact-block or nullifier range stopped because the chain changed
-    /// above its epoch's settled tip, which is `final_block`.
+    /// A compact-block or nullifier range ended before its last requested
+    /// height because its header epoch can no longer answer it: a block
+    /// above the epoch's settled tip changed, or the epoch left retention.
     ///
-    /// Every later epoch keeps `final_block` and the blocks below it, so the
-    /// blocks the range sent at or below `final_block.height` are final. A
-    /// block it sent above that height may belong to a replaced branch. To
-    /// finish the range on one branch, discard every block it sent above
-    /// `final_block.height`, take a new snapshot, and read the range's
-    /// heights above `final_block.height` from it.
+    /// `settled_tip` is the header epoch's settlement cutoff, not the last
+    /// block the range sent; it can lie above or below every sent block.
+    /// Every later epoch keeps it and every block below it, while a reorg can
+    /// have replaced any sent block above it. To finish the range on one
+    /// branch, keep the sent blocks at or below `settled_tip.height`, discard
+    /// the sent blocks above it and anything derived from them, take a new
+    /// snapshot, and read every requested height you did not keep from it.
     #[error(
-        "compact range changed above final block {}; discard sent blocks above it",
-        final_block.height.value()
+        "compact range epoch unavailable; keep sent blocks at or below settled height {} and read every other requested height from a new snapshot",
+        settled_tip.height.value()
     )]
-    CompactRangeTailChanged {
-        /// The range's settled tip: the highest block it sent that stays final.
-        final_block: BlockId,
+    CompactRangeEpochUnavailable {
+        /// Settled tip of the range's header epoch.
+        settled_tip: BlockId,
     },
 
     /// A chain-event cursor points before the retained event window.
@@ -317,13 +319,13 @@ impl IndexerError {
         }
 
         if matches!(&zinder_reason, ErrorReason::ChainEpochPinUnavailable) {
-            let final_block = details.error_info().map_or(Ok(None), |error_info| {
-                decode_compact_range_final_block(&error_info.metadata)
+            let settled_tip = details.error_info().map_or(Ok(None), |error_info| {
+                decode_compact_range_settled_tip(&error_info.metadata)
             });
-            return match final_block {
+            return match settled_tip {
                 Ok(None) => Self::ChainEpochPinUnavailable,
-                Ok(Some(final_block)) => Self::CompactRangeTailChanged { final_block },
-                Err(error) => Self::malformed("error_info.metadata.final_block", error.to_string()),
+                Ok(Some(settled_tip)) => Self::CompactRangeEpochUnavailable { settled_tip },
+                Err(error) => Self::malformed("error_info.metadata.settled_tip", error.to_string()),
             };
         }
 
@@ -370,7 +372,7 @@ impl IndexerError {
         // failures retain the exact parsed reason; coarser domain variants do
         // not infer or reconstruct a reason from their local shape.
         match self {
-            Self::ChainEpochPinUnavailable | Self::CompactRangeTailChanged { .. } => {
+            Self::ChainEpochPinUnavailable | Self::CompactRangeEpochUnavailable { .. } => {
                 Some(ErrorReason::ChainEpochPinUnavailable)
             }
             Self::ChainEventCursorExpired { .. } => Some(ErrorReason::ChainEventCursorExpired),
@@ -402,7 +404,7 @@ impl IndexerError {
     #[must_use]
     pub fn retry_policy(&self) -> RetryPolicy {
         match self {
-            Self::ChainEpochPinUnavailable | Self::CompactRangeTailChanged { .. } => {
+            Self::ChainEpochPinUnavailable | Self::CompactRangeEpochUnavailable { .. } => {
                 RetryPolicy::RefreshChainEpoch
             }
             Self::ChainEventCursorExpired { .. } => RetryPolicy::RestartFromEarliestRetained,

@@ -344,8 +344,10 @@ async fn a_bounded_endpoint_receives_bounded_requests_at_one_epoch() -> Result<(
 /// A bounded request that fails ends the stream once, after the blocks of
 /// the requests before it, and no later request is made.
 ///
-/// A later request refused because the pinned epoch left retention names
-/// that epoch's settled tip as the final block, as a changed tail does.
+/// A later request refused because the pinned epoch left retention reports
+/// that epoch's settled tip. The tip is a settlement cutoff, not the last
+/// block sent: here it lies above every sent block, so a caller keeps all
+/// of them and still reads the requested heights it did not receive.
 #[tokio::test]
 async fn a_failed_bounded_request_ends_the_range_once() -> Result<()> {
     let (index, mut requests) = RangeEndpoint::spawn(false, Some(1_001)).await?;
@@ -368,14 +370,24 @@ async fn a_failed_bounded_request_ends_the_range_once() -> Result<()> {
     };
     assert!(futures_util::StreamExt::next(&mut blocks).await.is_none());
     assert_eq!(delivered, (1..=1_000).collect::<Vec<_>>());
-    let settled_tip = zinder_client::BlockId::new(
+    let expected = zinder_client::BlockId::new(
         BlockHeight::new(VISIBLE_TIP - 10),
         zinder_core::wire::decode_rpc_block_hash_hex(&block_hash(VISIBLE_TIP - 10))?,
     );
-    assert!(
-        matches!(failure, zinder_client::IndexerError::CompactRangeTailChanged { final_block } if final_block == settled_tip),
-        "unexpected failure {failure:?}"
-    );
+    let zinder_client::IndexerError::CompactRangeEpochUnavailable { settled_tip } = failure else {
+        return Err(eyre::eyre!("unexpected failure {failure:?}"));
+    };
+    assert_eq!(settled_tip, expected);
+    let retained: Vec<_> = delivered
+        .iter()
+        .copied()
+        .filter(|height| *height <= settled_tip.height.value())
+        .collect();
+    let unread: Vec<_> = (1..=RANGE_END)
+        .filter(|height| !retained.contains(height))
+        .collect();
+    assert_eq!(retained, delivered);
+    assert_eq!(unread, (1_001..=RANGE_END).collect::<Vec<_>>());
     assert_eq!(
         recorded(&mut requests),
         [(1, 1_000, Some(EPOCH_ID)), (1_001, 2_000, Some(EPOCH_ID))]
