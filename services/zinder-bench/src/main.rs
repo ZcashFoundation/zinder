@@ -382,8 +382,8 @@ async fn run(cli: Cli) -> Result<(), BenchError> {
         }
         Command::RocksDbStorageLifecycle(args) => {
             let output = run_rocksdb_storage_lifecycle(args).await?;
-            emit_report(&output.report, output.report_path.as_deref())?;
-            output.report.validate()
+            output.report.validate()?;
+            emit_report(&output.report, output.report_path.as_deref())
         }
         Command::RocksDbWalletRebuild(args) => {
             let output = run_rocksdb_wallet_rebuild(args).await?;
