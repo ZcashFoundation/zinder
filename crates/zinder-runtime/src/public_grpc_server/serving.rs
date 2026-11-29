@@ -413,17 +413,7 @@ impl Connections {
         } else {
             None
         };
-        let tls = if let Some(tls) = &self.tls {
-            let Ok(slot) = Arc::clone(&tls.handshakes).try_acquire_owned() else {
-                return;
-            };
-            Some(PendingTls {
-                tls: Arc::clone(tls),
-                slot,
-            })
-        } else {
-            None
-        };
+        let tls = self.tls.clone();
         disable_nagle(&stream);
         let connection_drain = drain.clone();
         let builder = self.builder.clone();
@@ -508,24 +498,19 @@ async fn proxied_address(
     }
 }
 
-struct PendingTls {
-    tls: Arc<ListenerTls>,
-    slot: OwnedSemaphorePermit,
-}
-
-impl PendingTls {
+impl ListenerTls {
     async fn accept(
-        self,
+        &self,
         socket: GrpcSocket,
         drain: &CancellationToken,
     ) -> Option<TlsStream<GrpcSocket>> {
-        let acceptor = TlsAcceptor::from(self.tls.config());
+        let _slot = self.handshakes.try_acquire().ok()?;
+        let acceptor = TlsAcceptor::from(self.config());
         let handshake = tokio::select! {
             biased;
             () = drain.cancelled() => return None,
             handshake = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(socket)) => handshake,
         };
-        drop(self.slot);
         match handshake {
             Ok(Ok(stream)) => Some(stream),
             Ok(Err(error)) => {

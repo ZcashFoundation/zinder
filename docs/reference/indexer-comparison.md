@@ -164,7 +164,7 @@ Zakura is the only reviewed validator with a pruned mode (`state.storage_mode = 
 
 | Capability | Zebra | Zakura | ztreamer | Zingod | Go lightwalletd | Zinder |
 | --- | --- | --- | --- | --- | --- | --- |
-| Built-in TLS on the lightwalletd gRPC listener | No[^zebra-tls] | No[^zakura-tls] | Optional[^ztr-tls] | Yes[^zingod-tls] | Yes[^lwd-tls] | No[^zinder-tls] |
+| Built-in TLS on the lightwalletd gRPC listener | No[^zebra-tls] | No[^zakura-tls] | Optional[^ztr-tls] | Yes[^zingod-tls] | Yes[^lwd-tls] | Optional[^zinder-tls] |
 | Client authentication on node JSON-RPC | Yes[^zebra-cookie] | Yes[^zakura-cookie] | n/a | n/a | n/a | n/a |
 | Client authentication on node Indexer gRPC | No[^zebra-grpc-no-auth] | Optional[^zakura-indexer-tls] | n/a | n/a | n/a | n/a |
 | Client authentication on lightwalletd gRPC | No[^zebra-grpc-no-auth] | n/a | No[^ztr-auth] | No | No | No |
@@ -222,7 +222,7 @@ Key takeaways from the Zebra 7.1.0 runs:
 
 - **Rust indexers eliminate the restore bottleneck.** In the 16-wallet TLS restore test (2,000 blocks + 20 tree states), Zinder (`light-wallet` and `wallet`), `ztreamer`, and `Zingod` all cluster near `24.1 wallets/s`, over `13x` faster than Go `lightwalletd` (`1.83 wallets/s`), which blocks on per-request Zebra RPCs.
 - **Zinder's `v0.26.0` builds and spot latencies.** On 8 writer cores, `light-wallet` builds in `60.4 min` (`71.76 GB` disk; `48.6 min` / `70.97 GB` with `commitment-budget = 1024`; `zebra-indexer-grpc` cuts indexer CPU by `5.5%` and Zebra CPU by `9.1%`), and `wallet` builds in `75.8 min` (`122.64 GB` final / `131.80 GB` peak). In `v0.26.0` spot checks, `GetTreeState` `c1` warm p50 measured `98.9–102.6 µs` and `cbb-tree 100` reached `65.7k–70.6k req/s`.
-- **Zinder's operational tradeoffs.** Zinder runs on a single-host `rocksdb` multi-process topology today (`postgres` horizontal serving in [ADR-0004](../adrs/0004-storage-and-deployment-topologies.md) is decided, not implemented). Public high-concurrency endpoints need [memory headroom for settled-segment scans](../runbooks/deploying.md#step-3-size-your-host). Initial construction is non-resumable if stopped before publication, listeners speak plaintext h2c behind your own TLS proxy, and as an alpha project, storage layout bumps require a fresh rebuild or restoring a same-schema snapshot.
+- **Zinder's operational tradeoffs.** Zinder runs on a single-host `rocksdb` multi-process topology today (`postgres` horizontal serving in [ADR-0004](../adrs/0004-storage-and-deployment-topologies.md) is decided, not implemented). Public high-concurrency endpoints need [memory headroom for settled-segment scans](../runbooks/deploying.md#step-3-size-your-host). Initial construction is non-resumable if stopped before publication, public gRPC listeners offer [opt-in PEM TLS](configuration.md#public-grpc-tls), and as an alpha project, storage layout bumps require a fresh rebuild or restoring a same-schema snapshot.
 
 ## Strengths and limits
 
@@ -480,7 +480,7 @@ The tables reflect Zinder `0.26.0` (`f40fa20`, reviewed 2026-11-26) alongside Go
 
 [^lwd-tls]: Required by default; `--no-tls-very-insecure` disables it ([root.go](https://github.com/zcash/lightwalletd/blob/f8fe2cca7ede03b1f06b1d637a2ab467d151b79d/cmd/root.go#L96-L106)).
 
-[^zinder-tls]: Listeners speak plaintext h2c; public binds require `security.allow_public_bind = true` behind a TLS proxy ([bind_guard.rs](../../crates/zinder-runtime/src/bind_guard.rs#L97-L125), [service-operations.md](../architecture/service-operations.md#security-boundary)).
+[^zinder-tls]: Configure [public gRPC TLS](configuration.md#public-grpc-tls) on the query, lightwalletd compatibility, or Explorer listener. Public plaintext binds require `security.allow_public_bind = true` and rely on protection at the edge.
 
 [^zebra-cookie]: Cookie authentication is on by default ([rpc.rs](https://github.com/ZcashFoundation/zebra/blob/86f3ac7e4dcf7644a88222b8678790ed68734e63/zebra-rpc/src/config/rpc.rs#L125-L126), [server.rs](https://github.com/ZcashFoundation/zebra/blob/86f3ac7e4dcf7644a88222b8678790ed68734e63/zebra-rpc/src/server.rs#L133-L139)).
 

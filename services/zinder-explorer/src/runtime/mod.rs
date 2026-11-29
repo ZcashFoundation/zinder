@@ -304,6 +304,9 @@ async fn serve_explorer(
 ) -> Result<(), ExplorerConfigError> {
     let start_api_phase = StartupPhase::StartApi.start();
 
+    if let Some(tls) = &explorer_config.tls {
+        tls.prepare_reload_signal()?;
+    }
     if explorer_config.ops_listen_addr.is_some()
         && let Err(error) = install_metrics_recorder_for_service(
             RuntimeService::Explorer,

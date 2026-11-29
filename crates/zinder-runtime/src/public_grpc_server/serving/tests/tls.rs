@@ -335,3 +335,31 @@ async fn sighup_reloads_identity_before_the_periodic_check() -> Result<()> {
     server.server.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn a_pending_proxy_preface_does_not_take_a_tls_handshake_slot() -> Result<()> {
+    let certified = leaf()?;
+    let server = serve(Bounds {
+        tls: Some(inline_tls(&certified)?),
+        proxy: GrpcProxyProtocol::resolve(Some("127.0.0.1/32"), ClientAddressSource::Connection)?,
+        ..Bounds::default()
+    })?;
+    let mut pending_handshakes = Vec::new();
+    for _ in 1..MAX_PENDING_TLS_HANDSHAKES {
+        let mut socket = TcpStream::connect(server.address).await?;
+        socket.write_all(b"PROXY UNKNOWN\r\n").await?;
+        pending_handshakes.push(socket);
+    }
+    let pending_preface = TcpStream::connect(server.address).await?;
+
+    let mut socket = TcpStream::connect(server.address).await?;
+    socket.write_all(b"PROXY UNKNOWN\r\n").await?;
+    let connection =
+        tls_connect(socket, &certified.cert, &[HTTP2_ALPN], rustls::ALL_VERSIONS).await?;
+    assert_eq!(connection.get_ref().1.alpn_protocol(), Some(HTTP2_ALPN));
+
+    drop(pending_preface);
+    drop(pending_handshakes);
+    server.server.abort();
+    Ok(())
+}

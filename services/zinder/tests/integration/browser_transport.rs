@@ -812,7 +812,7 @@ async fn explorer_query_serves_server_info_over_tls() -> Result<()> {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn supervisor_passes_inline_pem_to_roles_and_forwards_sighup() -> Result<()> {
+async fn tls_supervisor_handles_process_group_sighup_and_reloads_files() -> Result<()> {
     let chain = ChainFixture::new(NETWORK)
         .extend_blocks(2)
         .with_raw_blob_retention(zinder_store::RawBlobRetention::All);
@@ -829,12 +829,11 @@ async fn supervisor_passes_inline_pem_to_roles_and_forwards_sighup() -> Result<(
     std::fs::write(&cert_path, first.cert.pem())?;
     std::fs::write(&key_path, first.signing_key.serialize_pem())?;
 
-    let mut command = tls_supervisor_command(
-        &fixture,
-        [query_addr, compat_addr],
-        &first,
-        (&cert_path, &key_path),
-    )?;
+    let mut command = wallet_supervisor_command(&fixture, [query_addr, compat_addr])?;
+    command
+        .envs(listener_identity_env("QUERY", &first))
+        .env("ZINDER_COMPAT__TLS__CERT_PATH", &cert_path)
+        .env("ZINDER_COMPAT__TLS__KEY_PATH", &key_path);
     drop(listeners);
     let child = command.spawn()?;
     let raw_pid = child.id().ok_or_eyre("missing Zinder supervisor PID")?;
@@ -849,8 +848,12 @@ async fn supervisor_passes_inline_pem_to_roles_and_forwards_sighup() -> Result<(
         wait_for_tls_channel(compat_addr, &first.cert).await?;
         std::fs::write(&cert_path, renewed.cert.pem())?;
         std::fs::write(&key_path, renewed.signing_key.serialize_pem())?;
-        rustix::process::kill_process(pid, rustix::process::Signal::HUP)?;
+        rustix::process::kill_process_group(pid, rustix::process::Signal::HUP)?;
         wait_for_tls_channel(compat_addr, &renewed.cert).await?;
+        let query = wait_for_tls_channel(query_addr, &first.cert).await?;
+        WalletQueryClient::new(query)
+            .server_info(wallet::ServerInfoRequest {})
+            .await?;
         Ok::<(), eyre::Report>(())
     })
     .await;
@@ -869,11 +872,66 @@ async fn supervisor_passes_inline_pem_to_roles_and_forwards_sighup() -> Result<(
 }
 
 #[cfg(unix)]
-fn tls_supervisor_command(
+#[tokio::test]
+async fn plaintext_supervisor_and_readers_exit_on_process_group_sighup() -> Result<()> {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    let chain = ChainFixture::new(NETWORK)
+        .extend_blocks(2)
+        .with_raw_blob_retention(zinder_store::RawBlobRetention::All);
+    let fixture = WalletFixture::new(&chain).await?;
+    let listeners = [
+        TcpListener::bind("127.0.0.1:0").await?,
+        TcpListener::bind("127.0.0.1:0").await?,
+    ];
+    let addresses = [listeners[0].local_addr()?, listeners[1].local_addr()?];
+    let mut command = wallet_supervisor_command(&fixture, addresses)?;
+    drop(listeners);
+    let mut child = command.spawn()?;
+    let raw_pid = child.id().ok_or_eyre("missing Zinder supervisor PID")?;
+    let pid = rustix::process::Pid::from_raw(i32::try_from(raw_pid)?)
+        .ok_or_eyre("invalid Zinder supervisor PID")?;
+
+    let started = tokio::time::timeout(WAIT, async {
+        for addr in addresses {
+            while TcpStream::connect(addr).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    })
+    .await;
+    let observed = async {
+        started?;
+        rustix::process::kill_process_group(pid, rustix::process::Signal::HUP)?;
+        let status = tokio::time::timeout(WAIT, child.wait()).await??;
+        ensure!(
+            status.signal() == Some(rustix::process::Signal::HUP.as_raw()),
+            "expected default SIGHUP termination, got {status}"
+        );
+        tokio::time::timeout(WAIT, async {
+            for addr in addresses {
+                while TcpStream::connect(addr).await.is_ok() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        })
+        .await?;
+        Ok::<(), eyre::Report>(())
+    }
+    .await;
+
+    if observed.is_err() {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        let output = child.wait_with_output().await?;
+        return observed.wrap_err_with(|| String::from_utf8_lossy(&output.stderr).into_owned());
+    }
+    observed
+}
+
+#[cfg(unix)]
+fn wallet_supervisor_command(
     fixture: &WalletFixture,
     [query_addr, compat_addr]: [SocketAddr; 2],
-    identity: &rcgen::CertifiedKey<rcgen::KeyPair>,
-    (cert_path, key_path): (&Path, &Path),
 ) -> Result<tokio::process::Command> {
     use std::process::Stdio;
 
@@ -912,15 +970,13 @@ fn tls_supervisor_command(
         )
         .env("ZINDER_QUERY__REORG_WINDOW_BLOCKS", &reorg_window)
         .env("ZINDER_QUERY__LISTEN_ADDR", query_addr.to_string())
-        .envs(listener_identity_env("QUERY", identity))
         .env("ZINDER_COMPAT__REORG_WINDOW_BLOCKS", &reorg_window)
         .env("ZINDER_COMPAT__LISTEN_ADDR", compat_addr.to_string())
         .env("ZINDER_COMPAT__STALE_TIP_LIMIT_MS", "0")
-        .env("ZINDER_COMPAT__TLS__CERT_PATH", cert_path)
-        .env("ZINDER_COMPAT__TLS__KEY_PATH", key_path)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .kill_on_drop(true)
+        .process_group(0);
     Ok(command)
 }
 

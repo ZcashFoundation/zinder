@@ -48,6 +48,14 @@ pub struct PublicGrpcTlsSection {
     pub key_pem: Option<SecretInput>,
 }
 
+impl PublicGrpcTlsSection {
+    /// Returns whether the listener reads any TLS material from a file.
+    #[must_use]
+    pub const fn has_files(&self) -> bool {
+        self.cert_path.is_some() || self.key_path.is_some()
+    }
+}
+
 /// PEM settings for the native `WalletQuery` gRPC listener.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -70,6 +78,14 @@ pub struct QueryTlsSection {
     /// Inline client CA bundle, mutually exclusive with `client_ca_path`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_ca_pem: Option<SecretInput>,
+}
+
+impl QueryTlsSection {
+    /// Returns whether the listener reads any TLS material from a file.
+    #[must_use]
+    pub const fn has_files(&self) -> bool {
+        self.cert_path.is_some() || self.key_path.is_some() || self.client_ca_path.is_some()
+    }
 }
 
 impl From<PublicGrpcTlsSection> for QueryTlsSection {
@@ -154,10 +170,26 @@ impl PublicGrpcTls {
         }
     }
 
-    fn has_files(&self) -> bool {
-        self.section.cert_path.is_some()
-            || self.section.key_path.is_some()
-            || self.section.client_ca_path.is_some()
+    /// Registers the Unix reload handler for file-backed TLS before the
+    /// role publishes its operational endpoint. The listener subscribes to
+    /// the signal when it starts serving. Call from a Tokio runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operating system rejects signal registration.
+    pub fn prepare_reload_signal(&self) -> Result<(), ConfigError> {
+        #[cfg(unix)]
+        if self.section.has_files() {
+            use tokio::signal::unix::{SignalKind, signal};
+            // Tokio keeps the process handler installed after its receiver is dropped.
+            drop(signal(SignalKind::hangup()).map_err(|error| {
+                ConfigError::invalid(format!(
+                    "{}.tls: unable to register SIGHUP: {error}",
+                    self.role
+                ))
+            })?);
+        }
+        Ok(())
     }
 }
 
@@ -317,7 +349,7 @@ impl ResolvesServerCert for RequireAlpn {
 
 pub(super) struct ListenerTls {
     config: ArcSwap<ServerConfig>,
-    pub(super) handshakes: Arc<Semaphore>,
+    pub(super) handshakes: Semaphore,
 }
 
 impl ListenerTls {
@@ -328,10 +360,10 @@ impl ListenerTls {
     ) -> Arc<Self> {
         let tls = Arc::new(Self {
             config: ArcSwap::from_pointee(with_alpn((*settings.initial).clone(), accept_http1)),
-            handshakes: Arc::new(Semaphore::new(MAX_PENDING_TLS_HANDSHAKES)),
+            handshakes: Semaphore::new(MAX_PENDING_TLS_HANDSHAKES),
         });
-        let signal = reload_signal();
-        if settings.has_files() {
+        if settings.section.has_files() {
+            let signal = reload_signal();
             tokio::spawn(Arc::clone(&tls).reload_loop(settings, accept_http1, drain, signal));
         }
         tls

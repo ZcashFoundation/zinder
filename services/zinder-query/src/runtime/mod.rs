@@ -250,6 +250,9 @@ async fn run_query(cli: Cli) -> Result<(), QueryConfigError> {
         }
     };
 
+    if let Some(tls) = &query_config.tls {
+        tls.prepare_reload_signal()?;
+    }
     if query_config.ops_listen_addr.is_some() {
         install_metrics_recorder_for_service(
             RuntimeService::Query,

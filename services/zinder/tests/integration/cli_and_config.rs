@@ -949,7 +949,9 @@ fn public_bind_requires_tls_or_opt_in_and_ops_stays_plaintext() -> eyre::Result<
         .env("ZINDER_COMPAT__LISTEN_ADDR", "0.0.0.0:9067");
     let refused = command.output()?;
     assert!(!refused.status.success());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("query.listen_addr"));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("query.listen_addr"), "{stderr}");
+    assert!(stderr.contains("[query.tls]"), "{stderr}");
 
     command
         .env("ZINDER_QUERY__TLS__CERT_PEM", identity.cert.pem())
@@ -1136,5 +1138,52 @@ fn explorer_preset_requires_explicit_upstreams_for_tls_listeners() -> eyre::Resu
         "{}",
         String::from_utf8_lossy(&accepted.stderr)
     );
+    Ok(())
+}
+
+#[test]
+fn combined_explorer_preset_rejects_query_mtls_with_explicit_upstreams() -> eyre::Result<()> {
+    let identity = rcgen::generate_simple_self_signed(vec!["wallet.example".to_owned()])?;
+    let directory = TempDir::new()?;
+    let ca_path = directory.path().join("ca.pem");
+    std::fs::write(&ca_path, identity.cert.pem())?;
+    let ca_pem = identity.cert.pem();
+    let cases = [
+        (
+            "ZINDER_QUERY__TLS__CLIENT_CA_PATH",
+            ca_path.to_string_lossy(),
+            "query.tls.client_ca_path",
+        ),
+        (
+            "ZINDER_QUERY__TLS__CLIENT_CA_PEM",
+            std::borrow::Cow::Borrowed(&ca_pem),
+            "query.tls.client_ca_pem",
+        ),
+    ];
+    for (key, value, field) in cases {
+        let output = tls_config_command("validate", "explorer")
+            .env("ZINDER_QUERY__TLS__CERT_PEM", identity.cert.pem())
+            .env(
+                "ZINDER_QUERY__TLS__KEY_PEM",
+                identity.signing_key.serialize_pem(),
+            )
+            .env(
+                "ZINDER_EXPLORER__WALLET_QUERY_ENDPOINT",
+                "https://wallet.example:9102",
+            )
+            .env(
+                "ZINDER_CIPHERSCAN__WALLET_QUERY_ENDPOINT",
+                "https://wallet.example:9102",
+            )
+            .env(key, value.as_ref())
+            .output()?;
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(field), "{stderr}");
+        assert!(
+            stderr.contains("cannot present a TLS client certificate"),
+            "{stderr}"
+        );
+    }
     Ok(())
 }

@@ -84,15 +84,6 @@ async fn run_supervised_scope(scope: &ConfigScope, print_config: bool) -> ExitCo
 }
 
 async fn run_single_role(args: cli::RunArgs) -> ExitCode {
-    #[cfg(unix)]
-    if matches!(
-        args.role,
-        ServiceRole::Query | ServiceRole::CompatLightwalletd | ServiceRole::Explorer
-    ) {
-        // A supervised role can receive SIGHUP during startup, before its listener
-        // subscribes. Tokio keeps handling the signal after this receiver is dropped.
-        let _ = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup());
-    }
     let forwarded: Vec<OsString> = std::iter::once(OsString::from(args.role.binary_name()))
         .chain(args.args)
         .collect();

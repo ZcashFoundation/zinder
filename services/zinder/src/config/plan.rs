@@ -70,6 +70,7 @@ pub(super) fn build_supervision_plan(
         .or(base_config.deployment.profile)
         .unwrap_or(DeploymentProfile::Wallet);
     let active_roles = active_roles_for(scope.mode, profile, scope.readers_only)?;
+    validate_combined_query_tls(&base_config, &active_roles)?;
     let wiring = derive_wiring(
         scope,
         &base_config,
@@ -97,6 +98,26 @@ pub(super) fn build_supervision_plan(
         roles,
         redacted_sections: ValidatedRoleRenderings::default(),
     })
+}
+
+fn validate_combined_query_tls(
+    config: &ZinderConfig,
+    active_roles: &[ServiceRole],
+) -> Result<(), UnifiedConfigError> {
+    if active_roles.contains(&ServiceRole::Query)
+        && active_roles.contains(&ServiceRole::CompatCipherscan)
+        && config
+            .query
+            .tls
+            .as_ref()
+            .is_some_and(|tls| tls.client_ca_path.is_some() || tls.client_ca_pem.is_some())
+    {
+        return Err(UnifiedConfigError::Invalid(
+            "query.tls.client_ca_path and query.tls.client_ca_pem are unsupported in the combined explorer preset.              Explorer and Cipherscan cannot present a TLS client certificate. Run the roles separately              and point their WalletQuery upstreams at a proxy that presents a client certificate."
+                .to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn load_combined_config(

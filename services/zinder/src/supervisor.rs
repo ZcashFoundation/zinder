@@ -73,6 +73,8 @@ struct ManagedChild {
     ops_addr: SocketAddr,
     process: Option<tokio::process::Child>,
     snapshot: RoleOpsSnapshot,
+    #[cfg(unix)]
+    isolated_process_group: bool,
 }
 
 enum StartupGate {
@@ -108,12 +110,17 @@ pub async fn run_supervision(plan: SupervisionPlan) -> Result<(), SupervisorErro
         zinder_core::wire::encode_zinder_native_chain_name(plan.network),
         initial_snaps,
     );
+    let reload = tls_reload_signal(&plan)?;
     let ops_handle = bind_t0_ops(plan.ops_listen_addr, shared_ops.clone()).await?;
     let cancel = CancellationToken::new();
     let _signal_guard = cancel_on_terminating_signal(cancel.clone());
-    let reload = tls_reload_signal(&plan);
 
-    let mut managed = prepare_managed_children(&plan, runtime_dir.path(), &ops_ports)?;
+    let mut managed = prepare_managed_children(
+        &plan,
+        runtime_dir.path(),
+        &ops_ports,
+        isolate_tls_children(&reload),
+    )?;
     let exe_path = std::env::current_exe()?;
     let run_outcome =
         match start_children(&exe_path, &plan, &mut managed, &shared_ops, &cancel).await {
@@ -156,7 +163,10 @@ fn prepare_managed_children(
     plan: &SupervisionPlan,
     dir: &Path,
     ops_ports: &[u16],
+    isolated_process_group: bool,
 ) -> Result<Vec<ManagedChild>, SupervisorError> {
+    #[cfg(not(unix))]
+    let _ = isolated_process_group;
     let mut children = Vec::with_capacity(plan.roles.len());
     for (spec, port) in plan.roles.iter().zip(ops_ports) {
         let config_file = dir.join(format!("{}.toml", spec.role.label()));
@@ -170,6 +180,8 @@ fn prepare_managed_children(
             ops_addr,
             process: None,
             snapshot,
+            #[cfg(unix)]
+            isolated_process_group,
         });
     }
     Ok(children)
@@ -238,7 +250,7 @@ async fn monitor_children(
         tokio::select! {
             () = cancel.cancelled() => return Ok(()),
             () = tokio::time::sleep(STEADY_POLL_INTERVAL) => {}
-            () = wait_for_tls_reload(&mut reload) => signal_tls_roles(managed),
+            () = wait_for_tls_reload(&mut reload) => signal_tls_roles(managed).await,
         }
     }
     Ok(())
@@ -250,22 +262,32 @@ type TlsReloadSignal = Option<tokio::signal::unix::Signal>;
 type TlsReloadSignal = ();
 
 #[cfg(unix)]
-fn tls_reload_signal(plan: &SupervisionPlan) -> TlsReloadSignal {
+fn tls_reload_signal(plan: &SupervisionPlan) -> std::io::Result<TlsReloadSignal> {
     use tokio::signal::unix::{SignalKind, signal};
-    if !plan.roles.iter().any(role_has_tls) {
-        return None;
-    }
-    match signal(SignalKind::hangup()) {
-        Ok(signal) => Some(signal),
-        Err(error) => {
-            tracing::warn!(%error, "unable to register SIGHUP for public gRPC TLS reload");
-            None
-        }
+    if plan.roles.iter().any(|spec| {
+        let config = &spec.validation_config;
+        config.query.tls.is_some() || config.compat.tls.is_some() || config.explorer.tls.is_some()
+    }) {
+        signal(SignalKind::hangup()).map(Some)
+    } else {
+        Ok(None)
     }
 }
 
 #[cfg(not(unix))]
-const fn tls_reload_signal(_plan: &SupervisionPlan) -> TlsReloadSignal {}
+const fn tls_reload_signal(_plan: &SupervisionPlan) -> std::io::Result<TlsReloadSignal> {
+    Ok(())
+}
+
+#[cfg(unix)]
+const fn isolate_tls_children(reload: &TlsReloadSignal) -> bool {
+    reload.is_some()
+}
+
+#[cfg(not(unix))]
+const fn isolate_tls_children(_: &TlsReloadSignal) -> bool {
+    false
+}
 
 #[cfg(unix)]
 async fn wait_for_tls_reload(reload: &mut TlsReloadSignal) {
@@ -283,21 +305,36 @@ async fn wait_for_tls_reload(_: &mut TlsReloadSignal) {
 }
 
 #[cfg(unix)]
-fn role_has_tls(spec: &RoleLaunchSpec) -> bool {
-    let cfg = &spec.validation_config;
-    match spec.role {
-        ServiceRole::Query => cfg.query.tls.is_some(),
-        ServiceRole::CompatLightwalletd => cfg.compat.tls.is_some(),
-        ServiceRole::Explorer => cfg.explorer.tls.is_some(),
-        ServiceRole::Ingest | ServiceRole::Projector | ServiceRole::CompatCipherscan => false,
-    }
+fn role_has_file_tls(spec: &RoleLaunchSpec) -> bool {
+    let config = &spec.validation_config;
+    config
+        .query
+        .tls
+        .as_ref()
+        .is_some_and(zinder_runtime::QueryTlsSection::has_files)
+        || config
+            .compat
+            .tls
+            .as_ref()
+            .is_some_and(zinder_runtime::PublicGrpcTlsSection::has_files)
+        || config
+            .explorer
+            .tls
+            .as_ref()
+            .is_some_and(zinder_runtime::PublicGrpcTlsSection::has_files)
 }
 
 #[cfg(unix)]
-fn signal_tls_roles(managed: &[ManagedChild]) {
-    for entry in managed.iter().filter(|entry| role_has_tls(&entry.spec)) {
-        if let Some(child) = &entry.process
-            && let Some(pid) = child_pid(child)
+async fn signal_tls_roles(managed: &[ManagedChild]) {
+    for entry in managed
+        .iter()
+        .filter(|entry| role_has_file_tls(&entry.spec))
+    {
+        let Some(pid) = entry.process.as_ref().and_then(child_pid) else {
+            continue;
+        };
+        // The role installs its signal handler before its ops endpoint can respond.
+        if fetch_child_readyz(entry.ops_addr).await.is_some()
             && let Err(error) = rustix::process::kill_process(pid, rustix::process::Signal::HUP)
         {
             tracing::warn!(role = entry.spec.role.label(), %error, "unable to forward SIGHUP");
@@ -306,7 +343,9 @@ fn signal_tls_roles(managed: &[ManagedChild]) {
 }
 
 #[cfg(not(unix))]
-fn signal_tls_roles(_: &[ManagedChild]) {}
+const fn signal_tls_roles(_: &[ManagedChild]) -> std::future::Ready<()> {
+    std::future::ready(())
+}
 
 #[cfg(unix)]
 fn child_pid(child: &tokio::process::Child) -> Option<rustix::process::Pid> {
@@ -408,6 +447,12 @@ fn spawn_role_process(
         .stdin(Stdio::null())
         .kill_on_drop(true);
 
+    #[cfg(unix)]
+    if entry.isolated_process_group {
+        // The supervisor receives terminal signals for TLS deployments and
+        // forwards reloads or shutdown only to the children that need them.
+        cmd.process_group(0);
+    }
     cmd.spawn().map_err(|source| SupervisorError::Spawn {
         role: entry.spec.role.label(),
         source,

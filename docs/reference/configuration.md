@@ -393,7 +393,8 @@ Listeners prefer TLS 1.3 and also accept TLS 1.2 with ECDHE and AEAD suites.
 TLS early data is disabled. Clients must offer ALPN `h2`. Listeners with
 [browser origins](#browser-origins) configured also accept `http/1.1` for
 gRPC-Web. Each listener allows up to 128 pending handshakes and gives each
-handshake five seconds to complete. A configured PROXY preface precedes TLS.
+handshake five seconds to complete. A configured PROXY preface has its own
+deadline and must finish before the listener admits the handshake.
 Leave `trust_proxy_client_address` disabled on TLS listeners.
 
 Built-in TLS exempts its listener from `security.allow_public_bind`. The
@@ -406,9 +407,13 @@ When you enable `query.tls`, set `explorer.wallet_query_endpoint` (or
 disable it with `"none"`) and `cipherscan.wallet_query_endpoint`. When you
 enable `explorer.tls`, set `cipherscan.explorer_query_endpoint`. For direct
 connections, use an HTTPS URL whose hostname matches the certificate and
-whose issuing CA the clients trust through the system roots. If query requires
-a client certificate, use callers configured with an identity or route these
-internal clients through a proxy that presents one.
+whose issuing CA the clients trust through the system roots.
+
+The combined explorer preset rejects `query.tls.client_ca_path` and
+`query.tls.client_ca_pem`. Explorer and Cipherscan cannot present a client
+certificate. To require query mTLS, run the roles separately and point their
+`wallet_query_endpoint` settings at a proxy that presents a client certificate
+to WalletQuery.
 
 See [Exposing over TLS](../runbooks/exposing-over-tls.md) for setup and rotation.
 
