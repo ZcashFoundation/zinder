@@ -95,6 +95,10 @@ async fn run_single_role(args: cli::RunArgs) -> ExitCode {
             zinder_projector::runtime::run_process_from_args(args.role.binary_name(), forwarded)
                 .await
         }
+        ServiceRole::Materializer => {
+            zinder_materializer::runtime::run_process_from_args(args.role.binary_name(), forwarded)
+                .await
+        }
         ServiceRole::Query => {
             zinder_query::runtime::run_process_from_args(args.role.binary_name(), forwarded).await
         }

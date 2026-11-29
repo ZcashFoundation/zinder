@@ -46,15 +46,13 @@ use zinder_testkit::frontier_from_note_commitments;
 use crate::common::construction_fixture::{
     GatedConstructionSource, MultiBlockConstructionSource, gated_construction_writer_config,
     held_construction_writer_config, multi_block_writer_config, regtest_activations,
+    shielded_transactions_with_lock_time,
 };
 
-use super::{
-    canonical_block_context::shielded_transactions_with_lock_time,
-    fixture_block::{
-        fixture_ironwood_source_block, fixture_orchard_source_block, fixture_sapling_source_block,
-        fixture_source_block, fixture_zakura_ironwood_source_block,
-        fixture_zakura_orchard_source_block,
-    },
+use super::fixture_block::{
+    fixture_ironwood_source_block, fixture_orchard_source_block, fixture_sapling_source_block,
+    fixture_source_block, fixture_zakura_ironwood_source_block,
+    fixture_zakura_orchard_source_block,
 };
 
 #[derive(Clone)]

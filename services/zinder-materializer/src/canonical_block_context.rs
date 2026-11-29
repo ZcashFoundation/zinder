@@ -35,7 +35,7 @@ use zinder_materialized_views::{
 };
 use zinder_store::{MAX_CANONICAL_INCREMENTAL_REPLAY_BLOCKS, RocksDbCanonicalSecondary};
 
-use crate::{CanonicalBlockConstructionError, IngestError};
+use crate::MaterializerError;
 
 use parallel_reads::{canonical_read_workers, read_in_parallel, read_slices_in_parallel};
 use prevout_cache::BlockPrevoutDelta;
@@ -67,10 +67,10 @@ const GENESIS_COMPLETE_FIRST_HEIGHT: BlockHeight = BlockHeight::new(1);
 /// those views would silently under-report every spend of older coins.
 pub fn require_genesis_complete_history(
     secondary: &RocksDbCanonicalSecondary,
-) -> Result<(), IngestError> {
+) -> Result<(), MaterializerError> {
     let first_available_height = secondary.history_bounds().first_available_height();
     if first_available_height != GENESIS_COMPLETE_FIRST_HEIGHT {
-        return Err(IngestError::MaterializedViewHistoryIncomplete {
+        return Err(MaterializerError::MaterializedViewHistoryIncomplete {
             first_available_height,
         });
     }
@@ -169,7 +169,7 @@ impl<'canonical> CanonicalBlockContextReader<'canonical> {
         &mut self,
         through: BlockHeight,
         next_window: &mut dyn FnMut() -> Option<u32>,
-    ) -> Result<bool, IngestError> {
+    ) -> Result<bool, MaterializerError> {
         let first_height = self.secondary.history_bounds().first_available_height();
         let Some(prevouts) = self.prevouts.as_deref_mut() else {
             return Ok(true);
@@ -216,7 +216,7 @@ impl<'canonical> CanonicalBlockContextReader<'canonical> {
             next = after;
         }
         tracing::info!(
-            target: "zinder::ingest",
+            target: "zinder::materializer",
             event = "materialized_view_prevout_cache_warmed",
             cache = prevouts.metrics_label().unwrap_or("unlabeled"),
             from_height = first_height.value(),
@@ -236,7 +236,7 @@ impl<'canonical> CanonicalBlockContextReader<'canonical> {
     pub fn read_block_commit_contexts(
         &mut self,
         range: BlockHeightRange,
-    ) -> Result<HashMap<BlockHeight, Arc<BlockCommitContext>>, IngestError> {
+    ) -> Result<HashMap<BlockHeight, Arc<BlockCommitContext>>, MaterializerError> {
         Ok(self
             .read_ordered_block_commit_contexts(range)?
             .into_iter()
@@ -248,7 +248,7 @@ impl<'canonical> CanonicalBlockContextReader<'canonical> {
     pub fn read_ordered_block_commit_contexts(
         &mut self,
         range: BlockHeightRange,
-    ) -> Result<Vec<BlockCommitContext>, IngestError> {
+    ) -> Result<Vec<BlockCommitContext>, MaterializerError> {
         let blocks = self.read_block_facts(range)?;
         if blocks.is_empty() {
             return Ok(Vec::new());
@@ -277,13 +277,13 @@ impl<'canonical> CanonicalBlockContextReader<'canonical> {
     fn read_block_facts(
         &self,
         range: BlockHeightRange,
-    ) -> Result<Vec<CanonicalBlockFacts>, IngestError> {
+    ) -> Result<Vec<CanonicalBlockFacts>, MaterializerError> {
         self.secondary
             .scan_canonical_replay_range(range)?
             .map(|replay| {
                 replay
                     .map(ValidatedCanonicalBlockReplay::into_facts)
-                    .map_err(IngestError::from)
+                    .map_err(MaterializerError::from)
             })
             .collect()
     }
@@ -296,7 +296,7 @@ impl<'canonical> CanonicalBlockContextReader<'canonical> {
     fn resolve_transparent_spends(
         &mut self,
         blocks: &[CanonicalBlockFacts],
-    ) -> Result<HashMap<TransparentOutPoint, TransparentSpendFact>, IngestError> {
+    ) -> Result<HashMap<TransparentOutPoint, TransparentSpendFact>, MaterializerError> {
         if let (Some(prevouts), Some(first_block)) = (self.prevouts.as_deref_mut(), blocks.first())
         {
             prevouts.connect(&first_block.block_header);
@@ -311,7 +311,7 @@ impl<'canonical> CanonicalBlockContextReader<'canonical> {
     fn resolve_spend_requests(
         &self,
         blocks: &[CanonicalBlockFacts],
-    ) -> Result<HashMap<TransparentOutPoint, TransparentSpendFact>, IngestError> {
+    ) -> Result<HashMap<TransparentOutPoint, TransparentSpendFact>, MaterializerError> {
         let requests = transparent_spend_requests(blocks)?;
         if requests.is_empty() {
             return Ok(HashMap::new());
@@ -364,7 +364,7 @@ impl<'canonical> CanonicalBlockContextReader<'canonical> {
         &self,
         requested: &HashSet<TransparentOutPoint>,
         produced: &mut HashMap<TransparentOutPoint, ProducedOutput>,
-    ) -> Result<usize, IngestError> {
+    ) -> Result<usize, MaterializerError> {
         let mut missing_by_transaction = BTreeMap::<TransactionId, Vec<TransparentOutPoint>>::new();
         for outpoint in requested
             .iter()
@@ -429,7 +429,7 @@ impl<'canonical> CanonicalBlockContextReader<'canonical> {
                             produced_output(block, *outpoint, *tx_index_in_block)?,
                         ));
                     }
-                    Ok::<_, IngestError>(())
+                    Ok::<_, MaterializerError>(())
                 })?;
             Ok(outputs)
         })?;
@@ -447,7 +447,7 @@ impl<'canonical> CanonicalBlockContextReader<'canonical> {
 fn read_prevout_deltas(
     secondary: &RocksDbCanonicalSecondary,
     range: BlockHeightRange,
-) -> Result<Vec<BlockPrevoutDelta>, IngestError> {
+) -> Result<Vec<BlockPrevoutDelta>, MaterializerError> {
     let block_count = range
         .end
         .value()
@@ -484,7 +484,7 @@ fn read_prevout_deltas(
     if deltas.len() != usize::try_from(block_count).unwrap_or(usize::MAX)
         || deltas.first().map(BlockPrevoutDelta::height) != Some(range.start)
     {
-        return Err(IngestError::MaterializedViewDispatch(format!(
+        return Err(MaterializerError::MaterializedViewDispatch(format!(
             "canonical heights {}..={} returned {} blocks while warming the prevout cache",
             range.start.value(),
             range.end.value(),
@@ -499,7 +499,7 @@ fn read_final_note_commitment_roots(
     activations: &NetworkUpgradeActivations,
     cursor: &mut FinalRootsCursor,
     range: BlockHeightRange,
-) -> Result<HashMap<BlockHeight, BlockFinalNoteCommitmentRoots>, IngestError> {
+) -> Result<HashMap<BlockHeight, BlockFinalNoteCommitmentRoots>, MaterializerError> {
     let stored_roots = secondary.stored_final_note_commitment_roots_in_range(range, activations)?;
     let mut roots = HashMap::with_capacity(stored_roots.len());
     let mut heights = range.into_iter().zip(stored_roots).peekable();
@@ -540,7 +540,7 @@ impl FinalRootsCursor {
         secondary: &RocksDbCanonicalSecondary,
         activations: &NetworkUpgradeActivations,
         start: BlockHeight,
-    ) -> Result<&mut CommitmentTreeAccumulator, IngestError> {
+    ) -> Result<&mut CommitmentTreeAccumulator, MaterializerError> {
         let anchor = BlockHeight::new(start.value().saturating_sub(1));
         let carried = self
             .accumulator
@@ -558,12 +558,12 @@ fn seeded_accumulator(
     secondary: &RocksDbCanonicalSecondary,
     activations: &NetworkUpgradeActivations,
     anchor: BlockHeight,
-) -> Result<CommitmentTreeAccumulator, IngestError> {
+) -> Result<CommitmentTreeAccumulator, MaterializerError> {
     let checkpoint = secondary
         .tree_state_checkpoint_at(anchor, activations)?
-        .ok_or(IngestError::CommitmentTreeCheckpointMissing { height: anchor })?;
+        .ok_or(MaterializerError::CommitmentTreeCheckpointMissing { height: anchor })?;
     CommitmentTreeAccumulator::from_validated_frontiers(anchor, &checkpoint.frontiers, activations)
-        .map_err(|source| IngestError::CommitmentTreeState {
+        .map_err(|source| MaterializerError::CommitmentTreeState {
             height: anchor,
             source,
         })
@@ -572,7 +572,7 @@ fn seeded_accumulator(
 fn append_compact_block(
     accumulator: &mut CommitmentTreeAccumulator,
     compact_block: &CompactBlockArtifact,
-) -> Result<(), IngestError> {
+) -> Result<(), MaterializerError> {
     let height = compact_block.height();
     let commitments = BlockCommitments::from_compact_block(compact_block);
     accumulator
@@ -582,7 +582,7 @@ fn append_compact_block(
             &commitments.orchard,
             &commitments.ironwood,
         )
-        .map_err(|source| IngestError::CommitmentTreeState { height, source })
+        .map_err(|source| MaterializerError::CommitmentTreeState { height, source })
 }
 
 #[derive(Default)]
@@ -664,12 +664,14 @@ struct ProducedOutput {
 
 fn transparent_spend_requests(
     blocks: &[CanonicalBlockFacts],
-) -> Result<Vec<SpendRequest>, IngestError> {
+) -> Result<Vec<SpendRequest>, MaterializerError> {
     let mut requests = Vec::new();
     for block in blocks {
         for (index, transaction) in block.transactions.iter().enumerate() {
-            let tx_index_in_block = u32::try_from(index)
-                .map_err(|_| CanonicalBlockConstructionError::TransactionIndexOverflow)?;
+            let tx_index_in_block =
+                u32::try_from(index).map_err(|_| MaterializerError::TransactionIndexOverflow {
+                    height: block.block_header.height,
+                })?;
             append_spend_requests(
                 &block.block_header,
                 transaction,
@@ -745,7 +747,7 @@ fn produced_output(
     block: &CanonicalBlockFacts,
     outpoint: TransparentOutPoint,
     tx_index_in_block: u32,
-) -> Result<ProducedOutput, IngestError> {
+) -> Result<ProducedOutput, MaterializerError> {
     let index = usize::try_from(tx_index_in_block).unwrap_or(usize::MAX);
     let transaction = block
         .transactions
@@ -771,8 +773,11 @@ fn produced_output(
     Ok(produced)
 }
 
-const fn prevout_unresolved(outpoint: TransparentOutPoint, reason: &'static str) -> IngestError {
-    IngestError::TransparentPrevoutUnresolved {
+const fn prevout_unresolved(
+    outpoint: TransparentOutPoint,
+    reason: &'static str,
+) -> MaterializerError {
+    MaterializerError::TransparentPrevoutUnresolved {
         transaction_id: outpoint.transaction_id,
         output_index: outpoint.output_index,
         reason,
@@ -833,7 +838,7 @@ fn block_commit_context(
     final_note_commitment_roots: Option<BlockFinalNoteCommitmentRoots>,
     transparent_spends: &Arc<HashMap<TransparentOutPoint, TransparentSpendFact>>,
     intrinsic_value_balances: &Arc<HashMap<TransactionId, TransactionIntrinsicValueBalances>>,
-) -> Result<BlockCommitContext, IngestError> {
+) -> Result<BlockCommitContext, MaterializerError> {
     let block_header = block.block_header;
     let transactions = transaction_facts(&block_header, block.transactions)?;
     Ok(BlockCommitContext::new(
@@ -856,13 +861,15 @@ fn block_commit_context(
 fn transaction_facts(
     block_header: &BlockHeaderArtifact,
     transactions: Vec<CanonicalTransactionFacts>,
-) -> Result<Vec<TransactionFactsArtifact>, IngestError> {
+) -> Result<Vec<TransactionFactsArtifact>, MaterializerError> {
     transactions
         .into_iter()
         .enumerate()
         .map(|(index, transaction)| {
-            let tx_index_in_block = u32::try_from(index)
-                .map_err(|_| CanonicalBlockConstructionError::TransactionIndexOverflow)?;
+            let tx_index_in_block =
+                u32::try_from(index).map_err(|_| MaterializerError::TransactionIndexOverflow {
+                    height: block_header.height,
+                })?;
             let location = TransactionLocation::new(
                 transaction.public_facts.transaction_id,
                 block_header.height,

@@ -30,7 +30,7 @@ use rust_rocksdb::{
     checkpoint::Checkpoint,
 };
 use zinder_core::wire::encode_height_key_ascending;
-use zinder_core::{BlockHash, BlockHeight, ChainEpoch, ChainEpochId};
+use zinder_core::{BlockHash, BlockHeight, BlockHeightRange, BlockId, ChainEpoch, ChainEpochId};
 use zinder_store::{
     CanonicalReorgPolicy, ChainEvent, ResourceGaugeThrottle, RocksDbIoMode, RocksDbOpenRole,
     RocksDbResourceBudget, RocksDbResourceGaugeInputs, StoreRole, build_block_based_table_factory,
@@ -91,6 +91,8 @@ const CONSUMER_SCHEMA_KEY_PREFIX: &[u8] = b"\x00\x03consumer_schema:";
 const MATERIALIZED_VIEW_STATE_KEY_PREFIX: &[u8] = b"\x00\x04consumer_state:";
 const MATERIALIZED_VIEW_STATE_VERSION: u8 = 1;
 const MATERIALIZED_VIEW_STATE_LEN: usize = 94;
+const CHAIN_EVENT_TRANSITION_KEY: &[u8] = b"\x00\x05chain_event_transition";
+const CHAIN_EVENT_TRANSITION_VERSION: u8 = 1;
 const MATERIALIZED_VIEW_ROCKSDB_PROPERTIES: [&str; 7] = [
     "rocksdb.estimate-live-data-size",
     "rocksdb.total-sst-files-size",
@@ -452,6 +454,58 @@ pub struct ChainEventDispatchInputs<'event> {
     pub event_sequence: u64,
     /// Settled tip height observed at commit time.
     pub settled_tip_height: BlockHeight,
+}
+
+/// How far a chain-event transition that spans several write batches has been
+/// applied.
+///
+/// A transition wider than one batch writes its rows in several batches, and
+/// only its last batch advances the consumer cursors. Every earlier batch
+/// records this progress in the same write, so a restart that finds
+/// [`Self::target_tip`] and [`Self::last_written`] still canonical resumes the
+/// transition after the last written block and never applies a committed
+/// revert twice.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MaterializedViewTransitionProgress {
+    /// Cursor the transition advances every consumer to when it completes.
+    pub chain_cursor: Vec<u8>,
+    /// First height of the transition's committed range.
+    pub committed_from_height: BlockHeight,
+    /// Range the transition reverted in its first batch, when it reverts.
+    pub reverted: Option<BlockHeightRange>,
+    /// Tip the transition publishes when it completes.
+    pub target_tip: BlockId,
+    /// Last block the transition's committed batches wrote.
+    pub last_written: BlockId,
+}
+
+/// How far one chain-event write takes its transition.
+#[derive(Clone, Copy, Debug)]
+pub enum ChainEventWriteProgress<'progress> {
+    /// The write applies the transition's last page: every consumer cursor
+    /// advances to the event and the transition record is cleared.
+    Complete,
+    /// The write applies an earlier page and records how far the transition
+    /// reached, leaving every cursor where it was.
+    Partial(&'progress MaterializedViewTransitionProgress),
+}
+
+/// Progress one chain-event batch writes: a bare cursor decision for callers
+/// that apply whole events, or a page of a recorded transition.
+#[derive(Clone, Copy)]
+enum ChainEventBatchProgress<'progress> {
+    Cursor { advance_cursor: bool },
+    Page(ChainEventWriteProgress<'progress>),
+}
+
+impl ChainEventBatchProgress<'_> {
+    const fn advances_cursor(self) -> bool {
+        match self {
+            Self::Cursor { advance_cursor } => advance_cursor,
+            Self::Page(ChainEventWriteProgress::Complete) => true,
+            Self::Page(ChainEventWriteProgress::Partial(_)) => false,
+        }
+    }
 }
 
 /// Rows one [`MaterializedViewStore::prune_undo_indexes`] pass removed from a
@@ -1479,6 +1533,50 @@ impl MaterializedViewStore {
     where
         S: BuildHasher,
     {
+        self.write_chain_event_batch(
+            consumers,
+            inputs,
+            blocks,
+            ChainEventBatchProgress::Cursor { advance_cursor },
+        )
+    }
+
+    /// Dispatches one page of a chain-event transition and records its
+    /// progress in the same write batch.
+    ///
+    /// [`ChainEventWriteProgress::Complete`] advances every consumer cursor and
+    /// clears the transition record. [`ChainEventWriteProgress::Partial`]
+    /// leaves the cursors and stores the record, so a crash between pages
+    /// resumes after the last written height.
+    pub fn write_chain_event_page<S>(
+        &self,
+        consumers: ChainEventDispatchConsumers<'_, '_, '_, '_>,
+        inputs: ChainEventDispatchInputs<'_>,
+        blocks: &HashMap<BlockHeight, Arc<BlockCommitContext>, S>,
+        progress: ChainEventWriteProgress<'_>,
+    ) -> Result<Vec<MaterializedViewWriteMeasurement>, MaterializedViewError>
+    where
+        S: BuildHasher,
+    {
+        self.write_chain_event_batch(
+            consumers,
+            inputs,
+            blocks,
+            ChainEventBatchProgress::Page(progress),
+        )
+    }
+
+    fn write_chain_event_batch<S>(
+        &self,
+        consumers: ChainEventDispatchConsumers<'_, '_, '_, '_>,
+        inputs: ChainEventDispatchInputs<'_>,
+        blocks: &HashMap<BlockHeight, Arc<BlockCommitContext>, S>,
+        progress: ChainEventBatchProgress<'_>,
+    ) -> Result<Vec<MaterializedViewWriteMeasurement>, MaterializedViewError>
+    where
+        S: BuildHasher,
+    {
+        let advance_cursor = progress.advances_cursor();
         let ChainEventDispatchConsumers {
             block_consumers,
             event_consumers,
@@ -1554,11 +1652,38 @@ impl MaterializedViewStore {
                 );
             }
         }
+        self.stage_transition_record(&mut batch, progress)?;
         crash_point("materialized_view.chain_event_chunk.before_write");
         self.write_batch(&batch)?;
         crash_point("materialized_view.chain_event_chunk.after_write");
         record_materialized_view_write_measurements(&measurements);
         Ok(measurements)
+    }
+
+    /// Stages the transition record a page write leaves behind: cleared when
+    /// the page completes its transition, stored when it does not.
+    fn stage_transition_record(
+        &self,
+        batch: &mut WriteBatch,
+        progress: ChainEventBatchProgress<'_>,
+    ) -> Result<(), MaterializedViewStoreError> {
+        let ChainEventBatchProgress::Page(progress) = progress else {
+            return Ok(());
+        };
+        let metadata = self.column_family(MaterializedViewStoreTable::ConsumerMetadata)?;
+        match progress {
+            ChainEventWriteProgress::Complete => {
+                batch.delete_cf(&metadata, CHAIN_EVENT_TRANSITION_KEY);
+            }
+            ChainEventWriteProgress::Partial(transition) => {
+                batch.put_cf(
+                    &metadata,
+                    CHAIN_EVENT_TRANSITION_KEY,
+                    encode_transition_progress(transition)?,
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Stages the deletes that keep one consumer's height undo index within
@@ -2056,6 +2181,19 @@ impl MaterializedViewStore {
             MaterializedViewStoreTable::ConsumerMetadata,
             MATERIALIZED_VIEW_STATUS_KEY,
         )
+    }
+
+    /// Reads the progress of the chain-event transition the last write left
+    /// partly applied, or `None` when every written transition completed.
+    pub fn chain_event_transition(
+        &self,
+    ) -> Result<Option<MaterializedViewTransitionProgress>, MaterializedViewStoreError> {
+        self.get(
+            MaterializedViewStoreTable::ConsumerMetadata,
+            CHAIN_EVENT_TRANSITION_KEY,
+        )?
+        .map(|payload| decode_transition_progress(&payload))
+        .transpose()
     }
 
     /// Reads one consumer's atomic state and verified coverage.
@@ -3078,6 +3216,100 @@ fn encode_materialized_view_state(
     payload
 }
 
+fn encode_transition_progress(
+    transition: &MaterializedViewTransitionProgress,
+) -> Result<Vec<u8>, MaterializedViewStoreError> {
+    let cursor_len = u8::try_from(transition.chain_cursor.len())
+        .map_err(|_| transition_progress_decode_error("chain cursor is longer than 255 bytes"))?;
+    let mut bytes = Vec::with_capacity(88_usize.saturating_add(transition.chain_cursor.len()));
+    bytes.push(CHAIN_EVENT_TRANSITION_VERSION);
+    bytes.push(cursor_len);
+    bytes.extend_from_slice(&transition.chain_cursor);
+    bytes.extend_from_slice(&transition.committed_from_height.value().to_be_bytes());
+    for block in [transition.target_tip, transition.last_written] {
+        bytes.extend_from_slice(&block.height.value().to_be_bytes());
+        bytes.extend_from_slice(&block.hash.as_bytes());
+    }
+    match transition.reverted {
+        Some(reverted) => {
+            bytes.push(1);
+            bytes.extend_from_slice(&reverted.start.value().to_be_bytes());
+            bytes.extend_from_slice(&reverted.end.value().to_be_bytes());
+        }
+        None => bytes.push(0),
+    }
+    Ok(bytes)
+}
+
+fn decode_transition_progress(
+    payload: &[u8],
+) -> Result<MaterializedViewTransitionProgress, MaterializedViewStoreError> {
+    let (&version, rest) = payload
+        .split_first()
+        .ok_or_else(|| transition_progress_decode_error("transition record is empty"))?;
+    if version != CHAIN_EVENT_TRANSITION_VERSION {
+        return Err(transition_progress_decode_error(
+            "transition record version is unsupported",
+        ));
+    }
+    let (&cursor_len, rest) = rest
+        .split_first()
+        .ok_or_else(|| transition_progress_decode_error("chain cursor length is missing"))?;
+    let (chain_cursor, rest) = rest
+        .split_at_checked(usize::from(cursor_len))
+        .ok_or_else(|| transition_progress_decode_error("chain cursor is truncated"))?;
+    let (committed_from_height, rest) = take_height(rest)?;
+    let (target_tip, rest) = take_block_id(rest)?;
+    let (last_written, rest) = take_block_id(rest)?;
+    let reverted = match rest {
+        [0] => None,
+        [1, range @ ..] => {
+            let (start, range) = take_height(range)?;
+            let (end, range) = take_height(range)?;
+            if !range.is_empty() {
+                return Err(transition_progress_decode_error(
+                    "transition record has trailing bytes",
+                ));
+            }
+            Some(BlockHeightRange::inclusive(start, end))
+        }
+        _ => {
+            return Err(transition_progress_decode_error(
+                "transition record revert flag is malformed",
+            ));
+        }
+    };
+    Ok(MaterializedViewTransitionProgress {
+        chain_cursor: chain_cursor.to_vec(),
+        committed_from_height,
+        reverted,
+        target_tip,
+        last_written,
+    })
+}
+
+fn take_block_id(bytes: &[u8]) -> Result<(BlockId, &[u8]), MaterializedViewStoreError> {
+    let (height, rest) = take_height(bytes)?;
+    let (hash, rest) = rest
+        .split_first_chunk::<32>()
+        .ok_or_else(|| transition_progress_decode_error("transition record hash is truncated"))?;
+    Ok((BlockId::new(height, BlockHash::from_bytes(*hash)), rest))
+}
+
+fn take_height(bytes: &[u8]) -> Result<(BlockHeight, &[u8]), MaterializedViewStoreError> {
+    let (height, rest) = bytes
+        .split_first_chunk::<4>()
+        .ok_or_else(|| transition_progress_decode_error("transition record height is truncated"))?;
+    Ok((BlockHeight::new(u32::from_be_bytes(*height)), rest))
+}
+
+fn transition_progress_decode_error(reason: &str) -> MaterializedViewStoreError {
+    MaterializedViewStoreError::Decode {
+        column_family: MaterializedViewStoreColumnFamily::ConsumerMetadata,
+        reason: reason.to_owned(),
+    }
+}
+
 fn decode_materialized_view_state(
     consumer: MaterializedViewConsumerName,
     payload: &[u8],
@@ -3265,6 +3497,93 @@ mod tests {
             1,
             &[TEST_CONSUMER_CF],
         );
+
+    fn sample_transition(reverted: Option<BlockHeightRange>) -> MaterializedViewTransitionProgress {
+        MaterializedViewTransitionProgress {
+            chain_cursor: vec![7; 9],
+            committed_from_height: BlockHeight::new(3),
+            reverted,
+            target_tip: BlockId::new(BlockHeight::new(5), BlockHash::from_bytes([5; 32])),
+            last_written: BlockId::new(BlockHeight::new(3), BlockHash::from_bytes([3; 32])),
+        }
+    }
+
+    #[test]
+    fn a_transition_record_round_trips_with_and_without_a_revert() -> Result<()> {
+        for reverted in [
+            None,
+            Some(BlockHeightRange::inclusive(
+                BlockHeight::new(3),
+                BlockHeight::new(4),
+            )),
+        ] {
+            let transition = sample_transition(reverted);
+            let encoded = encode_transition_progress(&transition)?;
+            assert_eq!(decode_transition_progress(&encoded)?, transition);
+            assert!(
+                decode_transition_progress(&encoded[..encoded.len() - 1]).is_err(),
+                "a truncated record must not decode"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_partial_page_records_its_transition_and_the_completing_page_clears_it() -> Result<()> {
+        let directory = tempdir()?;
+        let store =
+            MaterializedViewStore::open(directory.path(), MaterializedViewStoreOptions::default())?;
+        let transition = sample_transition(None);
+        let epoch = ChainEpoch {
+            id: ChainEpochId::new(1),
+            network: zinder_core::Network::ZcashRegtest,
+            visible_tip_height: BlockHeight::new(5),
+            visible_tip_hash: BlockHash::from_bytes([5; 32]),
+            settled_tip_height: BlockHeight::new(1),
+            settled_tip_hash: BlockHash::from_bytes([1; 32]),
+            artifact_schema_version: zinder_core::ArtifactSchemaVersion::new(1),
+            tip_metadata: zinder_core::ChainTipMetadata::empty(),
+            created_at: zinder_core::UnixTimestampMillis::new(1_774_668_200_000),
+        };
+        let event = ChainEvent::ChainCommitted {
+            committed: zinder_store::ChainEpochCommitted {
+                chain_epoch: epoch,
+                block_range: BlockHeightRange::inclusive(BlockHeight::new(3), BlockHeight::new(3)),
+            },
+        };
+        let inputs = ChainEventDispatchInputs {
+            chain_epoch: epoch,
+            chain_event: &event,
+            chain_cursor: &transition.chain_cursor,
+            event_sequence: 1,
+            settled_tip_height: BlockHeight::new(1),
+        };
+        let blocks = HashMap::<BlockHeight, Arc<BlockCommitContext>>::new();
+        let mut no_block_consumers: [&mut dyn BlockKeyedConsumer; 0] = [];
+        let mut no_event_consumers: [&mut dyn MaterializedViewConsumer; 0] = [];
+        store.write_chain_event_page(
+            ChainEventDispatchConsumers {
+                block_consumers: &mut no_block_consumers,
+                event_consumers: &mut no_event_consumers,
+            },
+            inputs,
+            &blocks,
+            ChainEventWriteProgress::Partial(&transition),
+        )?;
+        assert_eq!(store.chain_event_transition()?.as_ref(), Some(&transition));
+
+        store.write_chain_event_page(
+            ChainEventDispatchConsumers {
+                block_consumers: &mut no_block_consumers,
+                event_consumers: &mut no_event_consumers,
+            },
+            inputs,
+            &blocks,
+            ChainEventWriteProgress::Complete,
+        )?;
+        assert_eq!(store.chain_event_transition()?, None);
+        Ok(())
+    }
 
     #[test]
     fn reorg_incidents_cursor_is_event_only() {

@@ -11,8 +11,8 @@ use crate::{
     config::{NetworkSection, RedactedCidrs, RedactedUrl, SecretInput, Toggle},
     sections::{
         CipherscanSection, CompatSection, DeploymentSection, ExplorerSection, IngestControlSection,
-        IngestSection, OpsSection, ProjectorControlSection, ProjectorSection, QuerySection,
-        RetentionSection, SecuritySection, StorageSection, WalletSection,
+        IngestSection, MaterializerSection, OpsSection, ProjectorControlSection, ProjectorSection,
+        QuerySection, RetentionSection, SecuritySection, StorageSection, WalletSection,
     },
 };
 
@@ -76,6 +76,9 @@ pub struct ZinderConfig {
     /// `ExplorerQuery` server settings (`[explorer]`).
     #[serde(default, skip_serializing_if = "ExplorerSection::is_empty")]
     pub explorer: ExplorerSection,
+    /// `[materializer]` materialized-view writer settings.
+    #[serde(default, skip_serializing_if = "MaterializerSection::is_empty")]
+    pub materializer: MaterializerSection,
     /// Cipherscan HTTP REST / WebSocket adapter settings (`[cipherscan]`).
     #[serde(default, skip_serializing_if = "CipherscanSection::is_empty")]
     pub cipherscan: CipherscanSection,

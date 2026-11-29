@@ -1,7 +1,8 @@
 [Unit]
 Description=Zinder ExplorerQuery
 Requires=zinder-native-query.service
-After=zinder-native-query.service
+Wants=zinder-native-materializer.service
+After=zinder-native-query.service zinder-native-materializer.service
 PartOf=zinder-native.target
 
 [Service]

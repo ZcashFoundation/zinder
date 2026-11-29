@@ -67,7 +67,7 @@ Check these core variables in `/etc/zinder/zinder.env` (never put `DEPLOY_*` var
 | `ZINDER_NODE__JSON_RPC_ADDR` | Node's JSON-RPC URL on that network. |
 | `ZINDER_NODE__INDEXER_GRPC_ADDR` | Optional node indexer gRPC URL (omit or set `none` to poll mempool over JSON-RPC; empty `ZINDER_NODE__INDEXER_GRPC_ADDR=` is rejected). |
 
-- **Profiles and raw-blob retention:** `deploy/profiles/*/zinder.env` sets `ZINDER_DEPLOYMENT__PROFILE=wallet` (`raw_blob_policy = "none"`), and `deploy/docker-compose.yml` passes `ZINDER_*` settings via `env_file:`. Set `ZINDER_DEPLOYMENT__PROFILE=light-wallet` for minimal shielded-only serving, `ZINDER_DEPLOYMENT__PROFILE=explorer` to add `ExplorerQuery`, `explorer_views`, and `zinder-compat-cipherscan`, and add `ZINDER_STORAGE__FULL_BLOCKS=true` (`raw_blob_policy = "all"`) to retain full raw block and transaction blobs. Changing persisted retention requires rebuilding on fresh volumes.
+- **Profiles and raw-blob retention:** `deploy/profiles/*/zinder.env` sets `ZINDER_DEPLOYMENT__PROFILE=wallet` (`raw_blob_policy = "none"`), and `deploy/docker-compose.yml` passes `ZINDER_*` settings via `env_file:`. Set `ZINDER_DEPLOYMENT__PROFILE=light-wallet` for minimal shielded-only serving, `ZINDER_DEPLOYMENT__PROFILE=explorer` to add `zinder-materializer`, `ExplorerQuery`, and `zinder-compat-cipherscan`, and add `ZINDER_STORAGE__FULL_BLOCKS=true` (`raw_blob_policy = "all"`) to retain full raw block and transaction blobs. Changing persisted retention requires rebuilding on fresh volumes.
 - **Streaming mempool & binary block fetch:** Set `ZEBRA_RPC__INDEXER_LISTEN_ADDR=0.0.0.0:8155` in Z3's `.env`, restart Z3, set `ZINDER_NODE__INDEXER_GRPC_ADDR=http://zebra:8155` in `/etc/zinder/zinder.env`, and put `ZINDER_INGEST__SOURCE=zebra-indexer-grpc` in writer-only `/etc/zinder/index.env` referenced by `DEPLOY_INDEX_ENV=/etc/zinder/index.env` in `/etc/zinder/deploy.env` (`zinder-serve` rejects writer-only ingest settings; for standalone binaries, export `ZINDER_INGEST__SOURCE=zebra-indexer-grpc` for `zinder index` / `zinder-ingest`).
 - **High-concurrency Mainnet endpoints:** On 64+ GiB hosts, size `zinder-serve`'s memory ceiling above 32 GiB (`DEPLOY_SERVE_MEMORY_LIMIT`). See the [settled-segment sizing guidance](deploying.md#step-3-size-your-host).
 - Leave `DEPLOY_VERSION` unset to build `:local` from the checkout instead of pulling the release image, or pin `ghcr.io/zcashfoundation/zinder@sha256:...` via `DEPLOY_IMAGE`.
@@ -189,12 +189,12 @@ docker compose --env-file /etc/zinder/deploy.env \
   -f deploy/docker-compose.yml up -d --no-build
 ```
 
-`zinder-index` enables `explorer_views = true`, and `zinder-serve` adds `zinder-explorer` (`:9068`) and `zinder-compat-cipherscan` (`:9070`). Views live under `<data_dir>/canonical/materialized-views` and pause automatically on low free space ([Explorer plane](../architecture/explorer-plane.md#what-it-needs)). Canonical-only displaced-block RPCs (`DisplacedBlockHistory`, `DisplacedBlockDetail`) begin serving once `zinder-index` reaches canonical READY (restart `zinder-serve` if `zinder-explorer` started before canonical primary became READY); `BlockDetail`, block production, `BlockTransactions`, `CommitmentRootSearch`, and aggregate/search methods additionally depend on `explorer_views` catch-up/backfill coverage and `WalletQuery` readiness. If an upgrade changes view schemas (`materialized_view_store_open_failed`):
+`zinder-index` adds `zinder-materializer`, which builds the views, and `zinder-serve` adds `zinder-explorer` (`:9068`) and `zinder-compat-cipherscan` (`:9070`). Views live under `<data_dir>/canonical/materialized-views` and pause automatically on low free space ([Explorer plane](../architecture/explorer-plane.md#what-it-needs)). Canonical-only displaced-block RPCs (`DisplacedBlockHistory`, `DisplacedBlockDetail`) begin serving once `zinder-index` reaches canonical READY (restart `zinder-serve` if `zinder-explorer` started before canonical primary became READY); `BlockDetail`, block production, `BlockTransactions`, `CommitmentRootSearch`, and aggregate/search methods additionally depend on the materializer's catch-up/backfill coverage and `WalletQuery` readiness. If an upgrade changes view schemas (`materialized_view_store_open_failed`):
 
 1. Record capabilities from `ExplorerQuery.ServerInfo`.
 2. Stop `zinder-serve` and `zinder-index` (or restart cleanly after moving views).
 3. Move `/var/lib/zinder/canonical/materialized-views` out of the canonical path on the same volume.
-4. Start `zinder-index` and `zinder-serve` (ingest rebuilds views while wallet serving continues).
+4. Start `zinder-index` and `zinder-serve` (the materializer rebuilds the views while wallet serving continues).
 5. Delete the moved directory once `ServerInfo` reports `lag_blocks: 0` and all expected capabilities.
 
 ## Upgrade, restart, and roll back
@@ -445,11 +445,11 @@ Stop `zinder-native.target`, set `ZINDER_DEPLOYMENT__PROFILE=explorer` in
 the target again:
 
 ```bash
-sudo systemctl enable zinder-native-explorer.service zinder-native-compat-cipherscan.service
+sudo systemctl enable zinder-native-materializer.service zinder-native-explorer.service zinder-native-compat-cipherscan.service
 sudo systemctl start --no-block zinder-native.target
 ```
 
-ExplorerQuery listens on `127.0.0.1:9068` and Cipherscan on `127.0.0.1:9070`.
+`zinder-native-materializer.service` builds the views (ops on `127.0.0.1:9111`), ExplorerQuery listens on `127.0.0.1:9068`, and Cipherscan on `127.0.0.1:9070`.
 Check their `/readyz` endpoints on `9069` and `9108`, respectively. Check
 Explorer's `ServerInfo` for available capabilities while views backfill.
 See [Explorer plane](../architecture/explorer-plane.md#what-it-needs) for

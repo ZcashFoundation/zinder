@@ -27,8 +27,10 @@ use zinder_compat_cipherscan::{
 use zinder_compat_lightwalletd::LightwalletdGrpcAdapter;
 use zinder_core::{BlockHeight, Network, TransactionId, wire::encode_zinder_native_chain_name};
 use zinder_explorer::{ExplorerQueryGrpcAdapter, ExplorerServerInfoSettings};
-use zinder_ingest::{MaterializedViewReplayConfig, MaterializedViewTailer, ReplayPrevoutCaches};
 use zinder_materialized_views::{MaterializedViewStore, MaterializedViewStoreOptions};
+use zinder_materializer::{
+    MaterializedViewReplayConfig, MaterializedViewTailer, ReplayPrevoutCaches,
+};
 use zinder_proto::{
     compat::lightwalletd::{self, compact_tx_streamer_client::CompactTxStreamerClient},
     v1::{

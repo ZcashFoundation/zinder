@@ -21,16 +21,17 @@ Views are optional and rebuildable. A view failure never changes canonical or wa
 
 ## Who writes the views and when
 
-Only `zinder-ingest` writes views, and only when [the Explorer is turned on](explorer-plane.md#turn-it-on). Otherwise ingest opens no view store and leaves an existing one untouched.
+`zinder-materializer` (`zinder run materializer`) is the only writer of the views. It runs as its own process, and the `explorer` preset starts it beside `zinder-ingest` and `zinder-projector`. `zinder-ingest` never opens the view store and never waits on it, so view work cannot block a canonical commit, and a materializer crash or out-of-memory kill leaves canonical ingest and wallet serving running.
 
-When enabled, ingest works in this order:
+The materializer works in this order:
 
-1. It waits until its canonical store is published, then opens an in-process canonical secondary and the view store as a primary.
-2. It admits the store only if the recorded consumers match this release's bundled set exactly (see [Schema versions](#schema-versions)).
-3. After canonical sync reaches the tip, it replays committed blocks into every view and then follows new blocks.
-4. Once replay reaches the tip, it runs the historical backfills for the conventional-fee distribution and the transaction-component summary.
+1. It waits until the canonical store is published, then opens its own canonical secondary and the view store as a primary. It refuses a canonical store whose history does not start at height 1.
+2. It admits the view store only if the recorded consumers match this release's bundled set exactly (see [Schema versions](#schema-versions)), and reports ready once the store is admitted.
+3. It asks the canonical writer for its phase through `IngestControl.WriterStatus` every second. View work runs only while the writer reports `FOLLOWING_TIP`, and pauses while the writer constructs, catches up, or cannot be reached.
+4. It replays committed blocks into every view and then follows new blocks.
+5. Once replay reaches the tip, it runs the historical backfills for the conventional-fee distribution and the transaction-component summary.
 
-The view store is a separate RocksDB instance at `<storage.path>/materialized-views`, on the canonical volume. Replay pauses when that volume runs low on space, as [What it needs](explorer-plane.md#what-it-needs) describes, and also slows or pauses under memory pressure.
+The view store is a separate RocksDB instance at `<storage.path>/materialized-views`, on the canonical volume. The materializer pauses while that volume has less free space than `materializer.min_free_bytes`, as [What it needs](explorer-plane.md#what-it-needs) describes, and also slows or pauses under memory pressure.
 
 `zinder-explorer` reads the store as a RocksDB secondary. A secondary validates the store after every catch-up and never writes.
 
@@ -54,7 +55,7 @@ These rules keep every view rebuildable and reorg-safe:
 
 ## Bundled consumers
 
-`bundled_materialized_view_consumer_definitions()` is the closed list of views a release ships. The store's manifest, its cursor lists, and the replay host's dispatch all derive from it, so a registered consumer cannot be left out of replay.
+`bundled_materialized_view_consumer_definitions()` is the closed list of views a release ships. The store's manifest, its cursor lists, and the materializer's dispatch all derive from it, so a registered consumer cannot be left out of replay.
 
 The dispatch column says how a consumer receives data. "Replay" consumers follow the shared replay cursor. "Backfill join" consumers follow the same cursor but track their own historical coverage. "Snapshot" means the consumer joins after its own build publishes a snapshot.
 
@@ -69,8 +70,8 @@ The dispatch column says how a consumer receives data. "Replay" consumers follow
 | `transparent_address_deltas` | Replay | `TransparentAddressDeltas` |
 | `transparent_address_ranking` | Snapshot | `TransparentAddressRanking`, the summary in `TransparentAddressActivity` |
 | `ironwood_migration` | Replay | `MigrationOverview`, `MigrationCohorts`, `MigrationDenominations` |
-| `conventional_fee_distribution` | Backfill join, with an ingest backfill | `ConventionalFeeDistribution` |
-| `transaction_component_summary` | Backfill join, with an ingest backfill | `TransactionComponentSummary` |
+| `conventional_fee_distribution` | Backfill join, with a historical backfill | `ConventionalFeeDistribution` |
+| `transaction_component_summary` | Backfill join, with a historical backfill | `TransactionComponentSummary` |
 | `value_pool_flow_history` | Backfill join | The `ValuePoolFlow*` methods |
 | `block_production_time` | Backfill join | `BlockProductionInTimeRange`, which the Explorer does not advertise |
 | `commitment_root_search` | Backfill join | `CommitmentRootSearch`, which the Explorer does not advertise |
@@ -85,13 +86,15 @@ Two registered views receive no rows in this release. No runtime writes mempool 
 
 ## Replay and coverage
 
-Replay feeds retained chain events in order, hydrates the blocks each event names, and writes them through `MaterializedViewStore::write_chain_event`. Hydration resolves each transparent input's previous output from the blocks in hand, then from an in-memory cache of recent outputs, and last from canonical storage. After a restart partway through history, the host first warms that cache from earlier blocks. The `commitment_root_search` index reads each block’s final note-commitment roots from its stored tree-state checkpoint. For heights without a checkpoint, replay derives the roots from the preceding checkpoint and the intervening blocks’ commitments. Other views do not use roots, so hydration skips this work for the transaction-component and conventional-fee views, in both their historical backfill and their startup tail seed, and for the transparent-address ranking build described below.
+Replay feeds retained chain events in order, hydrates the blocks each event names, and writes them through `MaterializedViewStore::write_chain_event_page`. Hydration resolves each transparent input's previous output from the blocks in hand, then from an in-memory cache of recent outputs, and last from canonical storage. After a restart partway through history, the host first warms that cache from earlier blocks. The `commitment_root_search` index reads each block’s final note-commitment roots from its stored tree-state checkpoint. For heights without a checkpoint, replay derives the roots from the preceding checkpoint and the intervening blocks’ commitments. Other views do not use roots, so hydration skips this work for the transaction-component and conventional-fee views, in both their historical backfill and their startup tail seed, and for the transparent-address ranking build described below.
 
-If replay cannot read canonical history or rebuild commitment state, it requests a verification step while the views are behind. Readers see a damage report only when verification confirms it. A well-formed stored root that disagrees with its frontier can enter the search index before background verification detects the mismatch. If you replace a damaged canonical store, rebuild the views from the replacement on a fresh view-store path. [Tree-state verification](chain-ingestion.md#tree-state-verification) and [the Explorer rebuild procedure](../runbooks/deploying-on-a-vm.md#add-the-explorer) describe detection and recovery.
+If replay cannot read canonical history or rebuild commitment state, it logs the failure and retries on its next pass; ingest's tree-state verification runs on its own schedule and reports damage when it confirms it. A well-formed stored root that disagrees with its frontier can enter the search index before background verification detects the mismatch. If you replace a damaged canonical store, rebuild the views from the replacement on a fresh view-store path. [Tree-state verification](chain-ingestion.md#tree-state-verification) and [the Explorer rebuild procedure](../runbooks/deploying-on-a-vm.md#add-the-explorer) describe detection and recovery.
+
+A transition wider than one replay batch writes its rows in several batches. Every batch but the last records how far the transition reached, with the hash of its last written block and of the tip it publishes, and the first batch commits the revert. Only the last batch advances the consumer cursors and clears that record. After a restart, replay resumes such a transition after its last written height without reverting again, provided the recorded blocks are still canonical; otherwise it stops with `InterruptedTransitionReplaced` rather than reapply a revert whose undo rows are gone.
 
 When the shared cursor has expired, or the consumers disagree about it, retained events cannot show whether a reorg replaced rows the views hold. Replay then rebuilds from canonical heights instead. It first reverts the reorg window below the newest materialized height, unless the last checkpointed block is still canonical.
 
-The transparent-address ranking cannot join partway through history, because its totals are cumulative. On a store with no materialized heights, ingest activates an empty ranking at genesis and it replays with the other views. On a store whose views were built without it, ingest builds the ranking from genesis beside replay and activates it once it reaches the other views' height. Settled heights only enter the build, so a reorg cannot leave the inactive build on a replaced branch.
+The transparent-address ranking cannot join partway through history, because its totals are cumulative. On a store with no materialized heights, the materializer activates an empty ranking at genesis and it replays with the other views. On a store whose views were built without it, the materializer builds the ranking from genesis beside replay and activates it once it reaches the other views' height. Settled heights only enter the build, so a reorg cannot leave the inactive build on a replaced branch.
 
 A cursor position is progress, not proof of completeness. Views that make completeness claims persist a `MaterializedViewState` beside their rows: the canonical epoch, the view tip, a revision, and an optional contiguous `MaterializedViewCoverage`. The Explorer reports that coverage, and advertises some capabilities only once it exists. `MaterializedViewStore::read_snapshot` binds the state and the rows to one store sequence, so a multi-read response cannot mix data from before and after a catch-up.
 

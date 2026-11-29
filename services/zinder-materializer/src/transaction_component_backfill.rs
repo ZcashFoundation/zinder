@@ -14,10 +14,10 @@ use zinder_materialized_views::{
 use zinder_store::RocksDbCanonicalSecondary;
 
 use crate::{
-    CanonicalBlockContextReader, IngestError,
+    CanonicalBlockContextReader, MaterializerError,
     materialized_view_replay::materialized_view_write_guard,
-    runtime_config::{
-        HistoricalWorkGate, nonzero_u32, sleep_or_cancel, wait_until_historical_work_or_cancelled,
+    replay_schedule::{
+        ViewBackfillGate, nonzero_u32, sleep_or_cancel, wait_until_backfill_admitted_or_cancelled,
     },
 };
 
@@ -30,18 +30,18 @@ const BACKFILL_BATCH_BLOCKS: NonZeroU32 = nonzero_u32(256);
 ///
 /// The tail boundary is initialized separately before this call. Batches are
 /// cursor-neutral, resumable after a crash, and remain owned by normal reorg
-/// events once ingest starts.
+/// events once the tailer starts.
 pub(crate) fn seed_transaction_component_visible_tail(
     canonical: &RocksDbCanonicalSecondary,
     activations: &NetworkUpgradeActivations,
     materialized_view_store: &MaterializedViewStore,
     through_height: BlockHeight,
     batch_blocks: NonZeroU32,
-) -> Result<(), IngestError> {
+) -> Result<(), MaterializerError> {
     loop {
         let tail = TransactionComponentSummaryConsumer::tail_coverage(materialized_view_store)?
             .ok_or_else(|| {
-                IngestError::MaterializedViewDispatch(
+                MaterializerError::MaterializedViewDispatch(
                     "transaction-component tail boundary is missing during startup seeding"
                         .to_owned(),
                 )
@@ -50,7 +50,7 @@ pub(crate) fn seed_transaction_component_visible_tail(
             .complete_through_height
             .map_or(Some(tail.boundary_height), BlockHeight::next)
             .ok_or_else(|| {
-                IngestError::MaterializedViewDispatch(
+                MaterializerError::MaterializedViewDispatch(
                     "transaction-component startup tail height overflow".to_owned(),
                 )
             })?;
@@ -71,11 +71,11 @@ pub(crate) fn seed_transaction_component_visible_tail(
         let _write_guard = materialized_view_write_guard();
         TransactionComponentSummaryConsumer::new()
             .write_tail_seed_batch(materialized_view_store, &contexts)
-            .map_err(|error| IngestError::MaterializedViewDispatch(error.to_string()))?;
+            .map_err(|error| MaterializerError::MaterializedViewDispatch(error.to_string()))?;
     }
 }
 
-/// Bounded controls for the ingest-owned transaction-component backfill.
+/// Bounded controls for the materializer's transaction-component backfill.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TransactionComponentBackfillConfig {
     /// Maximum settled canonical blocks processed per durable coverage update.
@@ -83,7 +83,7 @@ pub struct TransactionComponentBackfillConfig {
 }
 
 impl TransactionComponentBackfillConfig {
-    /// Limits the ingest runtime runs the backfill with.
+    /// Limits the materializer runs the backfill with.
     pub const DEFAULT: Self = Self {
         batch_blocks: BACKFILL_BATCH_BLOCKS,
     };
@@ -118,13 +118,13 @@ impl TransactionComponentBackfillContext {
 pub fn spawn_transaction_component_backfill_task(
     config: TransactionComponentBackfillConfig,
     context: TransactionComponentBackfillContext,
-    historical_work_gate: HistoricalWorkGate,
+    backfill_gate: ViewBackfillGate,
     cancel: CancellationToken,
 ) -> JoinHandle<()> {
     tokio::spawn(run_transaction_component_backfill(
         config,
         context,
-        historical_work_gate,
+        backfill_gate,
         cancel,
     ))
 }
@@ -132,25 +132,25 @@ pub fn spawn_transaction_component_backfill_task(
 async fn run_transaction_component_backfill(
     config: TransactionComponentBackfillConfig,
     context: TransactionComponentBackfillContext,
-    historical_work_gate: HistoricalWorkGate,
+    backfill_gate: ViewBackfillGate,
     cancel: CancellationToken,
 ) {
     tracing::info!(
-        target: "zinder::ingest",
+        target: "zinder::materializer",
         event = "transaction_component_backfill_started",
         batch_blocks = config.batch_blocks.get(),
         "transaction-component historical backfill started"
     );
 
     loop {
-        if wait_until_historical_work_or_cancelled(&historical_work_gate, &cancel).await {
+        if wait_until_backfill_admitted_or_cancelled(&backfill_gate, &cancel).await {
             return;
         }
         let backfill = backfill_next_batch(config, context.clone());
         let progress = tokio::select! {
             () = cancel.cancelled() => {
                 tracing::info!(
-                    target: "zinder::ingest",
+                    target: "zinder::materializer",
                     event = "transaction_component_backfill_cancelled",
                     "transaction-component historical backfill cancelled"
                 );
@@ -166,7 +166,7 @@ async fn run_transaction_component_backfill(
                 transaction_count,
             }) => {
                 tracing::info!(
-                    target: "zinder::ingest",
+                    target: "zinder::materializer",
                     event = "transaction_component_backfill_progress",
                     from_height = from_height.value(),
                     through_height = through_height.value(),
@@ -176,7 +176,7 @@ async fn run_transaction_component_backfill(
             }
             Ok(BackfillProgress::CaughtUp { through_height }) => {
                 tracing::info!(
-                    target: "zinder::ingest",
+                    target: "zinder::materializer",
                     event = "transaction_component_backfill_completed",
                     through_height = through_height.map(BlockHeight::value),
                     "transaction-component historical backfill is caught up to the settled tip"
@@ -187,7 +187,7 @@ async fn run_transaction_component_backfill(
             }
             Err(error) => {
                 tracing::warn!(
-                    target: "zinder::ingest",
+                    target: "zinder::materializer",
                     event = "transaction_component_backfill_retry",
                     error = %error,
                     retry_delay_seconds = BACKFILL_RETRY_INTERVAL.as_secs(),
@@ -216,10 +216,10 @@ enum BackfillProgress {
 async fn backfill_next_batch(
     config: TransactionComponentBackfillConfig,
     context: TransactionComponentBackfillContext,
-) -> Result<BackfillProgress, IngestError> {
+) -> Result<BackfillProgress, MaterializerError> {
     tokio::task::spawn_blocking(move || backfill_next_batch_blocking(config, &context))
         .await
-        .map_err(|error| IngestError::BlockingTaskFailed {
+        .map_err(|error| MaterializerError::BlockingTaskFailed {
             reason: error.to_string(),
         })?
 }
@@ -227,7 +227,7 @@ async fn backfill_next_batch(
 fn backfill_next_batch_blocking(
     config: TransactionComponentBackfillConfig,
     context: &TransactionComponentBackfillContext,
-) -> Result<BackfillProgress, IngestError> {
+) -> Result<BackfillProgress, MaterializerError> {
     let coverage =
         TransactionComponentSummaryConsumer::backfill_coverage(&context.materialized_view_store)?;
     let batch = match read_next_backfill_batch(config, context, coverage)? {
@@ -260,7 +260,7 @@ fn backfill_next_batch_blocking(
             &batch.contexts,
             next_coverage,
         )
-        .map_err(|error| IngestError::MaterializedViewDispatch(error.to_string()))?;
+        .map_err(|error| MaterializerError::MaterializedViewDispatch(error.to_string()))?;
 
     Ok(BackfillProgress::Advanced {
         from_height: batch.from_height,
@@ -293,7 +293,7 @@ fn read_next_backfill_batch(
     config: TransactionComponentBackfillConfig,
     context: &TransactionComponentBackfillContext,
     coverage: Option<TransactionComponentBackfillCoverage>,
-) -> Result<BackfillBatch, IngestError> {
+) -> Result<BackfillBatch, MaterializerError> {
     let canonical = context.canonical.read();
     let chain_epoch = canonical.chain_epoch()?;
     let first_available_height = canonical.history_bounds().first_available_height();
@@ -320,7 +320,7 @@ fn read_next_backfill_batch(
     )?;
     drop(canonical);
     let empty_batch = || {
-        IngestError::MaterializedViewDispatch(
+        MaterializerError::MaterializedViewDispatch(
             "transaction-component backfill hydrated an empty batch".to_owned(),
         )
     };
@@ -358,19 +358,19 @@ fn historical_backfill_target(
 fn next_backfill_height(
     coverage: Option<TransactionComponentBackfillCoverage>,
     first_available_height: BlockHeight,
-) -> Result<BlockHeight, IngestError> {
+) -> Result<BlockHeight, MaterializerError> {
     let Some(coverage) = coverage else {
         return Ok(first_available_height);
     };
     if coverage.complete_from_height != first_available_height {
-        return Err(IngestError::MaterializedViewDispatch(format!(
+        return Err(MaterializerError::MaterializedViewDispatch(format!(
             "transaction-component backfill coverage starts at {}, expected {}",
             coverage.complete_from_height.value(),
             first_available_height.value()
         )));
     }
     coverage.complete_through_height.next().ok_or_else(|| {
-        IngestError::MaterializedViewDispatch(
+        MaterializerError::MaterializedViewDispatch(
             "transaction-component backfill height overflow".to_owned(),
         )
     })
@@ -385,12 +385,12 @@ pub(crate) fn read_canonical_context_batch(
     canonical: &RocksDbCanonicalSecondary,
     activations: &NetworkUpgradeActivations,
     range: BlockHeightRange,
-) -> Result<Vec<BlockCommitContext>, IngestError> {
+) -> Result<Vec<BlockCommitContext>, MaterializerError> {
     let contexts = CanonicalBlockContextReader::new(canonical, activations)
         .without_final_roots()
         .read_ordered_block_commit_contexts(range)?;
     if contexts.len() != range.into_iter().len() {
-        return Err(IngestError::MaterializedViewDispatch(format!(
+        return Err(MaterializerError::MaterializedViewDispatch(format!(
             "canonical heights {}..={} hydrated {} blocks",
             range.start.value(),
             range.end.value(),
@@ -405,7 +405,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn backfill_resumes_after_contiguous_coverage() -> Result<(), IngestError> {
+    fn backfill_resumes_after_contiguous_coverage() -> Result<(), MaterializerError> {
         let first_available_height = BlockHeight::new(101);
         assert_eq!(
             next_backfill_height(None, first_available_height)?,
@@ -439,7 +439,7 @@ mod tests {
         );
         assert!(matches!(
             outcome,
-            Err(IngestError::MaterializedViewDispatch(_))
+            Err(MaterializerError::MaterializedViewDispatch(_))
         ));
     }
 

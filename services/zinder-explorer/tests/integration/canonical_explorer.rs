@@ -31,13 +31,15 @@ use zinder_core::{
     TransparentOutputFact, UnixTimestampMillis, encode_canonical_block_replay,
 };
 use zinder_explorer::{ExplorerQueryGrpcAdapter, ExplorerServerInfoSettings};
-use zinder_ingest::{MaterializedViewReplayConfig, MaterializedViewTailer, ReplayPrevoutCaches};
 use zinder_materialized_views::{
     BlockCommitContext, BlockCommitInput, BlockProductionTimeBackfillCoverage,
     BlockProductionTimeConsumer, BlockProductionTimeRow, CommitmentRootBackfillCoverage,
     CommitmentRootSearchConsumer, ConventionalFeeDistributionBackfillCoverage,
     ConventionalFeeDistributionConsumer, MaterializedViewStore, MaterializedViewStoreOptions,
     TransparentSpendFacts,
+};
+use zinder_materializer::{
+    MaterializedViewReplayConfig, MaterializedViewTailer, ReplayPrevoutCaches,
 };
 use zinder_proto::capabilities::{
     EXPLORER_BLOCK_FINAL_NOTE_COMMITMENT_ROOTS_V1, EXPLORER_BLOCK_PRODUCTION_SERIES_V2,

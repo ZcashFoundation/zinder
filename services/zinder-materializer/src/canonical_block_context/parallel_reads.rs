@@ -9,7 +9,7 @@
 
 use std::{num::NonZeroUsize, sync::OnceLock, thread};
 
-use crate::IngestError;
+use crate::MaterializerError;
 
 /// Most threads one hydration step reads canonical storage with.
 const MAX_CANONICAL_READ_WORKERS: usize = 16;
@@ -38,8 +38,8 @@ pub(super) fn canonical_read_workers() -> usize {
 /// completion first.
 pub(super) fn read_in_parallel<T, R>(
     items: &[T],
-    read_chunk: impl Fn(&[T]) -> Result<Vec<R>, IngestError> + Sync,
-) -> Result<Vec<R>, IngestError>
+    read_chunk: impl Fn(&[T]) -> Result<Vec<R>, MaterializerError> + Sync,
+) -> Result<Vec<R>, MaterializerError>
 where
     T: Sync,
     R: Send,
@@ -52,8 +52,8 @@ where
 /// returns the results in slice order.
 pub(super) fn read_slices_in_parallel<T, R>(
     slices: &[T],
-    read_slice: impl Fn(&[T]) -> Result<Vec<R>, IngestError> + Sync,
-) -> Result<Vec<R>, IngestError>
+    read_slice: impl Fn(&[T]) -> Result<Vec<R>, MaterializerError> + Sync,
+) -> Result<Vec<R>, MaterializerError>
 where
     T: Sync,
     R: Send,
@@ -64,8 +64,8 @@ where
 fn read_chunks_in_parallel<T, R>(
     items: &[T],
     min_parallel_items: usize,
-    read_chunk: impl Fn(&[T]) -> Result<Vec<R>, IngestError> + Sync,
-) -> Result<Vec<R>, IngestError>
+    read_chunk: impl Fn(&[T]) -> Result<Vec<R>, MaterializerError> + Sync,
+) -> Result<Vec<R>, MaterializerError>
 where
     T: Sync,
     R: Send,
@@ -90,7 +90,7 @@ where
                     first_error.get_or_insert(error);
                 }
                 Err(_) => {
-                    first_error.get_or_insert_with(|| IngestError::BlockingTaskFailed {
+                    first_error.get_or_insert_with(|| MaterializerError::BlockingTaskFailed {
                         reason: "a canonical read worker panicked".to_owned(),
                     });
                 }
@@ -105,7 +105,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chunk_results_keep_item_order() -> Result<(), IngestError> {
+    fn chunk_results_keep_item_order() -> Result<(), MaterializerError> {
         let items = (0..1_000_u32).collect::<Vec<_>>();
         let doubled = read_in_parallel(&items, |chunk| {
             Ok(chunk.iter().map(|item| item * 2).collect())
@@ -118,7 +118,7 @@ mod tests {
     }
 
     #[test]
-    fn worker_sized_slices_each_get_a_thread() -> Result<(), IngestError> {
+    fn worker_sized_slices_each_get_a_thread() -> Result<(), MaterializerError> {
         let slices = (0..canonical_read_workers()).collect::<Vec<_>>();
         let threads = read_slices_in_parallel(&slices, |chunk| {
             Ok(chunk.iter().map(|_| thread::current().id()).collect())
@@ -135,7 +135,7 @@ mod tests {
         let items = (0..1_000_u32).collect::<Vec<_>>();
         let outcome = read_in_parallel(&items, |chunk| {
             if chunk.contains(&777) {
-                return Err(IngestError::MaterializedViewDispatch(
+                return Err(MaterializerError::MaterializedViewDispatch(
                     "chunk failed".to_owned(),
                 ));
             }
@@ -143,7 +143,7 @@ mod tests {
         });
         assert!(matches!(
             outcome,
-            Err(IngestError::MaterializedViewDispatch(message)) if message == "chunk failed"
+            Err(MaterializerError::MaterializedViewDispatch(message)) if message == "chunk failed"
         ));
     }
 }

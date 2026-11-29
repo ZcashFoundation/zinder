@@ -164,7 +164,7 @@ Besides these series, the projector exports only its
 | `zinder_ingest_source_request_duration_seconds` | histogram | `operation`, `status`, `error_class` | Duration of ingest's node requests. |
 | `zinder_ingest_source_retry_total` | counter | `operation` | Node requests retried within one call. |
 | `zinder_ingest_source_fetch_active` | gauge | `operation` | Node fetches in flight. |
-| `zinder_ingest_historical_work_gate_open` | gauge | | 1 when ingest follows the tip and, if Explorer views are enabled, they have caught up, so backfills, tree-state densification, and tree-state verification may run. |
+| `zinder_ingest_historical_work_gate_open` | gauge | | 1 when ingest follows the tip, so tree-state densification and tree-state verification may run. |
 | `zinder_ingest_tree_state_densification_strides_total` | counter | `outcome` | Settled 100-block strides the densification pass finished: `densified` when the writer committed it, even with no rows left to add, or `integrity_failure` when its stored blocks or checkpoints are damaged or do not replay to each other. Any `integrity_failure` is store damage. The pass skips that stride and holds its recorded progress below it, so it examines the stride again after ingest restarts. |
 | `zinder_ingest_tree_state_densification_remaining_strides` | gauge | | Strides the pass has found in its current scan chunk and not finished yet. |
 | `zinder_ingest_tree_state_densification_watermark_height` | gauge | | Height through which the pass has recorded every settled stride as satisfying the selection. |
@@ -178,7 +178,6 @@ Besides these series, the projector exports only its
 | `zinder_ingest_tree_state_verification_watermark_height` | gauge | | Height the current verification cycle continues from. It returns to 0 when a cycle ends. |
 | `zinder_ingest_tree_state_verification_cycles_total` | counter | | Cycles that checked every settled row. The time between increments is the pass's detection bound. |
 | `zinder_ingest_tree_state_verification_retries_total` | counter | | Steps the verification pass retried after a store error, such as a table file compacted away under its secondary. Rows a failed step checked first are counted in `rows_total` and not checked again. |
-| `zinder_explorer_views_admitted` | gauge | | 1 when ingest admitted its Explorer view store. |
 | `zinder_ingest_raw_blob_disabled_total` | counter | `table` | Rows stored without raw bytes under the raw-blob policy. |
 
 A single-pool batch names its shielded protocol. Batches covering multiple pools use `multiple`.
@@ -269,19 +268,21 @@ These series appear only with `[node_fallbacks.N]` configured. `position` is
 
 ### Explorer view replay
 
-Ingest builds the Explorer views. `consumer` names a view.
+`zinder-materializer` builds the Explorer views and exports these metrics. `consumer` names a view.
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
 | `zinder_materialized_view_replay_height` | gauge | `consumer` or none | Height replayed, per view and overall. |
 | `zinder_materialized_view_replay_tip_height` | gauge | | Canonical tip height replay is moving toward. |
 | `zinder_materialized_view_replay_lag_blocks` | gauge | `consumer` or none | Blocks between the canonical tip and the replayed height. |
+| `zinder_explorer_views_admitted` | gauge | | 1 when the materializer admitted its view store. |
 | `zinder_materialized_view_replay_caught_up` | gauge | | 1 when every view has replayed every canonical block. |
+| `zinder_materialized_view_backfill_gate_open` | gauge | | 1 when the writer follows the tip and replay has caught up, so view backfills may run. |
 | `zinder_materialized_view_replay_paused` | gauge | | 1 while replay is paused for any reason. |
-| `zinder_materialized_view_replay_phase_gate` | gauge | | 1 while replay waits for the first sync to finish. |
+| `zinder_materialized_view_replay_phase_gate` | gauge | | 1 while replay waits because `IngestControl.WriterStatus` does not report `FOLLOWING_TIP` or cannot be reached. |
 | `zinder_materialized_view_replay_volume_space_low` | gauge | | 1 while replay is paused for low disk space. |
 | `zinder_materialized_view_replay_volume_available_bytes` | gauge | | Last sample of free space on the store volume. |
-| `zinder_materialized_view_replay_volume_min_free_bytes` | gauge | | Configured `ingest.explorer_views_min_free_bytes`. |
+| `zinder_materialized_view_replay_volume_min_free_bytes` | gauge | | Configured `materializer.min_free_bytes`. |
 | `zinder_materialized_view_replay_policy` | gauge | `policy` | 1 for the fixed policy `canonical-first`. |
 | `zinder_materialized_view_replay_budget_state` | gauge | `state` | 1 for the current budget state (`normal`, `degraded`, or `paused`). Memory pressure can degrade or pause replay during tip follow. The canonical phase gate and low disk space each pause replay. |
 | `zinder_materialized_view_replay_budget_seconds` | gauge | | Replay poll interval, or 0 while paused. |
@@ -537,8 +538,9 @@ within each process.
 
 | Runtime | Roles |
 | --- | --- |
-| `zinder-ingest` | `canonical_primary` (including wallet-only ingest), `canonical_secondary` (materialized-view replay), `tree_state_verification_secondary`, and `materialized_view_primary` |
+| `zinder-ingest` | `canonical_primary` (including wallet-only ingest) and `tree_state_verification_secondary` |
 | `zinder-projector` | `wallet_primary` |
+| `zinder-materializer` | `canonical_secondary` (materialized-view replay) and `materialized_view_primary` |
 | `zinder-explorer` | `materialized_view_secondary` |
 | `zinder-query`, wallet-mode `zinder-compat-lightwalletd` | `canonical_secondary` and `wallet_secondary` |
 | Compact-blocks-mode `zinder-compat-lightwalletd` | `canonical_secondary` |

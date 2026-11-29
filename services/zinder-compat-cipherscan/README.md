@@ -2,7 +2,7 @@
 
 `zinder-compat-cipherscan` serves Cipherscan's REST and WebSocket API from Zinder's `ExplorerQuery` and `WalletQuery` services, so the Cipherscan frontend can use Zinder without changes. It opens no storage and keeps only bounded in-memory caches.
 
-The adapter is optional, and you build it from the workspace. It needs a running `zinder-explorer` (with `[ingest].explorer_views = true`) and a reachable `zinder-query`. The [coverage matrix](../../docs/architecture/cipherscan-adapter.md#coverage-matrix) lists what each Cipherscan route returns; check it before deploying.
+The adapter is optional, and you build it from the workspace. It needs a running `zinder-explorer` (with `zinder-materializer` building its views) and a reachable `zinder-query`. The [coverage matrix](../../docs/architecture/cipherscan-adapter.md#coverage-matrix) lists what each Cipherscan route returns; check it before deploying.
 
 ## Run it
 

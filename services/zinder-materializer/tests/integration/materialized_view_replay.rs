@@ -3,7 +3,9 @@
     reason = "Integration test names describe the behavior under test."
 )]
 
-use std::{collections::BTreeMap, error::Error, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap, error::Error, num::NonZeroU32, path::Path, sync::Arc, time::Duration,
+};
 
 use async_trait::async_trait;
 use parking_lot::{Mutex, RwLock};
@@ -12,25 +14,31 @@ use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 use zinder_core::wire::decode_height_key_ascending;
 use zinder_core::{
-    BlockHash, BlockHeight, BlockId, CommitmentTreeAccumulator, CommitmentTreeCheckpoint,
-    CommitmentTreeFrontiers, Network, NetworkUpgradeActivations, SubtreeRootRange,
-    UnixTimestampMillis,
+    BlockHash, BlockHeight, BlockHeightRange, BlockId, CommitmentTreeAccumulator,
+    CommitmentTreeCheckpoint, CommitmentTreeFrontiers, Network, NetworkUpgradeActivations,
+    SubtreeRootRange, UnixTimestampMillis,
 };
 use zinder_ingest::{
-    CanonicalConstructionConfig, CanonicalFollowConfig, CanonicalFollower, IngestError,
-    MaterializedViewReplayConfig, MaterializedViewTailer, ReplayPrevoutCaches,
-    TransparentAddressRankingBuildStep, VolumeSpaceGuard, follow_canonical_tip,
-    load_fresh_canonical, spawn_materialized_view_tailer_task,
+    CanonicalConstructionConfig, CanonicalFollowConfig, CanonicalFollower, follow_canonical_tip,
+    load_fresh_canonical,
 };
 use zinder_materialized_views::{
-    BLOCK_SUMMARY_COLUMN_FAMILY, BLOCK_SUMMARY_CONSUMER_NAME, BlockSummaryConsumer,
+    BLOCK_SUMMARY_COLUMN_FAMILY, BLOCK_SUMMARY_CONSUMER_NAME, BlockKeyedConsumer,
+    BlockSummaryConsumer, ChainEventBlockJoin, ChainEventDispatchConsumers,
+    ChainEventDispatchInputs, ChainEventWriteProgress, MaterializedViewConsumer,
     MaterializedViewConsumerName, MaterializedViewDispatch, MaterializedViewStore,
-    MaterializedViewStoreOptions, MaterializedViewStoreTable, RECENT_TRANSACTIONS_CONSUMER_NAME,
-    REORG_INCIDENTS_CONSUMER_NAME, TRANSPARENT_ADDRESS_RANKING_COLUMN_FAMILIES,
-    TRANSPARENT_ADDRESS_RANKING_CONSUMER_NAME, TRANSPARENT_ADDRESS_RANKING_MAX_PAGE_SIZE,
-    TransparentAddressRankingConsumer, TransparentAddressRankingCoverage,
-    TransparentAddressRankingMetadata, TransparentAddressRankingPage,
-    bundled_materialized_view_consumer_definitions, decode_stored_record,
+    MaterializedViewStoreOptions, MaterializedViewStoreTable, MaterializedViewTransitionProgress,
+    RECENT_TRANSACTIONS_CONSUMER_NAME, REORG_INCIDENTS_CONSUMER_NAME,
+    TRANSPARENT_ADDRESS_RANKING_COLUMN_FAMILIES, TRANSPARENT_ADDRESS_RANKING_CONSUMER_NAME,
+    TRANSPARENT_ADDRESS_RANKING_MAX_PAGE_SIZE, TransparentAddressRankingConsumer,
+    TransparentAddressRankingCoverage, TransparentAddressRankingMetadata,
+    TransparentAddressRankingPage, bundled_materialized_view_consumer_definitions,
+    decode_stored_record,
+};
+use zinder_materializer::{
+    CanonicalBlockContextReader, MaterializedViewReplayConfig, MaterializedViewTailer,
+    MaterializerError, ReplayPrevoutCaches, TransparentAddressRankingBuildStep, VolumeSpaceGuard,
+    spawn_materialized_view_tailer_task,
 };
 use zinder_proto::v1::wallet::{MaterializedViewHealth, MaterializedViewStatus};
 use zinder_runtime::{ComposedReadiness, IngestPhase, Readiness};
@@ -39,7 +47,8 @@ use zinder_source::{
     SourceChainSegmentLimits, SourceError, SourceSubtreeRoots,
 };
 use zinder_store::{
-    CanonicalBaselinePublication, CanonicalReorgPolicy, CanonicalStoreBuildPlan,
+    CanonicalBaselinePublication, CanonicalEventHistoryRequest, CanonicalReorgPolicy,
+    CanonicalStoreBuildPlan, ChainEpochCommitted, ChainEvent, ChainRangeReverted,
     RocksDbCanonicalBuilder, RocksDbCanonicalSecondary, RocksDbCanonicalStore,
     RocksDbResourceBudget,
 };
@@ -57,6 +66,7 @@ const REPLACEMENT_TIP_HEIGHT: u32 = 5;
 const REORG_WINDOW_BLOCKS: u32 = 2;
 const UNCURSORED_HEAD_REPLACED_EVENT: &str = "materialized_view_replay_uncursored_head_replaced";
 const CURSOR_EXPIRED_EVENT: &str = "materialized_view_replay_cursor_expired";
+const TRANSITION_RESUMED_EVENT: &str = "materialized_view_transition_resumed";
 const RANKING_ACTIVATED_EVENT: &str = "transparent_address_ranking_activated";
 const RANKING_JOINED_REPLAY_EVENT: &str = "transparent_address_ranking_joined_replay";
 
@@ -119,6 +129,91 @@ async fn a_reorg_transition_reverts_and_reapplies_the_replaced_height() -> Resul
 }
 
 #[tokio::test]
+async fn a_reorg_interrupted_after_its_first_page_resumes_without_reverting_again()
+-> Result<(), Box<dyn Error>> {
+    let mut harness = CanonicalHarness::baseline().await?;
+    harness.follow_to_tip().await?;
+    let (_directory, view) = view_store()?;
+    harness.tailer(&view).catch_up()?;
+    harness.replace_tip().await?;
+
+    let interrupted_at = harness.write_first_page_of_next_transition(&view)?;
+    let recorded = view
+        .chain_event_transition()?
+        .ok_or("an interrupted transition must record its progress")?;
+    assert_eq!(recorded.last_written.height, interrupted_at);
+    assert!(
+        recorded.reverted.is_some(),
+        "the first page commits the revert"
+    );
+    let capture = LogCapture::install_for_target("zinder::materializer");
+    harness.tailer(&view).catch_up()?;
+
+    let (_rebuilt_directory, rebuilt) = view_store()?;
+    harness.tailer(&rebuilt).catch_up()?;
+    assert!(
+        capture.any(|event| event.field("event") == Some(TRANSITION_RESUMED_EVENT)),
+        "the restarted replay must resume the recorded transition"
+    );
+    assert_eq!(view.chain_event_transition()?, None);
+    assert_eq!(
+        block_summary_hashes(&view, REPLACEMENT_TIP_HEIGHT)?,
+        harness.canonical_hashes(REPLACEMENT_TIP_HEIGHT)
+    );
+    assert_eq!(chain_event_cursors(&view)?, chain_event_cursors(&rebuilt)?);
+    for definition in bundled_materialized_view_consumer_definitions() {
+        for &column_family in definition.schema.column_families {
+            assert_eq!(
+                view_rows(&view, column_family)?,
+                view_rows(&rebuilt, column_family)?,
+                "{column_family} must match a view that applied only the winning branch"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reorg_settled_while_replay_was_paused_reverts_the_displaced_rows()
+-> Result<(), Box<dyn Error>> {
+    let mut harness = CanonicalHarness::baseline().await?;
+    harness.follow_to_tip().await?;
+    let (_directory, view) = pruned_view_store()?;
+    harness.tailer(&view).catch_up()?;
+    let displaced = harness.canonical_hashes(CHAIN_TIP_HEIGHT);
+
+    // While replay is paused, the writer replaces heights 3 and 4, settles the
+    // replacement at height 3, and prunes the events the view never applied.
+    harness.replace_tip().await?;
+    harness.prune_events_to_fence()?;
+    harness.canonical.write().try_catch_up()?;
+    let settled_tip = harness.canonical.read().chain_epoch()?.settled_tip_height;
+    assert!(settled_tip >= BlockHeight::new(BASELINE_TIP_HEIGHT + 1));
+    let capture = LogCapture::install_for_target("zinder::materializer");
+    harness.tailer(&view).catch_up()?;
+
+    assert!(
+        capture.any(|event| {
+            event.field("event") == Some(CURSOR_EXPIRED_EVENT)
+                && event.field("newest_block_canonical") == Some("false")
+        }),
+        "the expired view must find its newest block displaced"
+    );
+    assert_ne!(displaced, harness.canonical_hashes(CHAIN_TIP_HEIGHT));
+    assert_eq!(
+        block_summary_hashes(&view, REPLACEMENT_TIP_HEIGHT)?,
+        harness.canonical_hashes(REPLACEMENT_TIP_HEIGHT)
+    );
+    let (_unpruned_directory, unpruned) = view_store()?;
+    harness.tailer(&unpruned).catch_up()?;
+    assert_view_rows_match(
+        &view,
+        &unpruned,
+        REPLACEMENT_TIP_HEIGHT - REORG_WINDOW_BLOCKS,
+    )
+}
+
+#[tokio::test]
 async fn a_view_missing_one_consumer_cursor_reverts_the_rows_a_reorg_replaced()
 -> Result<(), Box<dyn Error>> {
     let mut harness = CanonicalHarness::baseline().await?;
@@ -156,7 +251,7 @@ async fn a_rebuild_resumed_after_a_reorg_reverts_the_rows_it_wrote_from_the_repl
     let view = open_view_store(directory.path())?;
 
     harness.replace_tip().await?;
-    let capture = LogCapture::install_for_target("zinder::ingest");
+    let capture = LogCapture::install_for_target("zinder::materializer");
     harness.tailer(&view).catch_up()?;
 
     let (_rebuilt_directory, rebuilt) = view_store()?;
@@ -189,7 +284,7 @@ async fn a_rebuild_resumed_on_an_unchanged_chain_keeps_the_rows_it_already_wrote
     let view = open_view_store(directory.path())?;
 
     harness.follow_to_tip().await?;
-    let capture = LogCapture::install_for_target("zinder::ingest");
+    let capture = LogCapture::install_for_target("zinder::materializer");
     harness.tailer(&view).catch_up()?;
 
     let (_rebuilt_directory, rebuilt) = view_store()?;
@@ -296,7 +391,7 @@ async fn a_view_store_built_without_the_ranking_builds_and_activates_it_in_place
     let view = open_view_store(directory.path())?;
     assert!(TransparentAddressRankingConsumer::active_metadata(&view)?.is_none());
 
-    let capture = LogCapture::install_for_target("zinder::ingest");
+    let capture = LogCapture::install_for_target("zinder::materializer");
     harness.tailer(&view).catch_up()?;
 
     let (_rebuilt_directory, rebuilt) = view_store()?;
@@ -345,7 +440,7 @@ async fn a_ranking_build_joins_views_that_are_still_rebuilding_below_the_tip()
     harness.canonical.write().try_catch_up()?;
     let tailer = harness.tailer(&view);
 
-    let capture = LogCapture::install_for_target("zinder::ingest");
+    let capture = LogCapture::install_for_target("zinder::materializer");
     let step = tailer.advance_transparent_address_ranking_build()?;
 
     assert_eq!(
@@ -408,7 +503,7 @@ async fn catching_up_joins_a_trailing_ranking_build_before_replay_moves_past_it(
     let view = open_view_store(directory.path())?;
     let tailer = harness.tailer(&view);
 
-    let capture = LogCapture::install_for_target("zinder::ingest");
+    let capture = LogCapture::install_for_target("zinder::materializer");
     tailer.catch_up()?;
 
     let baseline_height = BASELINE_TIP_HEIGHT.to_string();
@@ -460,7 +555,7 @@ async fn the_spawned_tailer_builds_the_ranking_beside_a_rebuilding_replay()
     let view = open_view_store(directory.path())?;
     let readiness = ComposedReadiness::new(Readiness::default(), &[]);
     readiness.update_admission(|admission| admission.phase = Some(IngestPhase::FollowingTip));
-    let gate = zinder_ingest::HistoricalWorkGate::new(readiness);
+    let gate = zinder_materializer::ViewBackfillGate::new(readiness);
     let cancel = CancellationToken::new();
     let handle = spawn_materialized_view_tailer_task(
         harness.tailer(&view),
@@ -529,7 +624,7 @@ async fn an_expired_cursor_recovers_a_pruned_view_store_onto_the_rows_of_an_unpr
 
     harness.follow_to_tip().await?;
     harness.prune_events_to_fence()?;
-    let capture = LogCapture::install_for_target("zinder::ingest");
+    let capture = LogCapture::install_for_target("zinder::materializer");
     for view in [&pruned, &unpruned] {
         harness.tailer(view).catch_up()?;
     }
@@ -584,7 +679,7 @@ async fn an_undecodable_persisted_cursor_names_the_view_store_for_rebuild()
         .err()
         .ok_or("an undecodable cursor must refuse replay")?;
 
-    let IngestError::MaterializedViewCursorUnreadable { path, .. } = error else {
+    let MaterializerError::MaterializedViewCursorUnreadable { path, .. } = error else {
         return Err(format!("expected an undecodable-cursor refusal, got {error:?}").into());
     };
     assert_eq!(path, directory.path());
@@ -599,7 +694,7 @@ async fn the_tailer_publishes_a_live_status_and_opens_the_historical_work_gate()
     let (_directory, view) = view_store()?;
     let readiness = ComposedReadiness::new(Readiness::default(), &[]);
     readiness.update_admission(|admission| admission.phase = Some(IngestPhase::FollowingTip));
-    let gate = zinder_ingest::HistoricalWorkGate::new(readiness);
+    let gate = zinder_materializer::ViewBackfillGate::new(readiness);
     let cancel = CancellationToken::new();
 
     let handle = spawn_materialized_view_tailer_task(
@@ -632,7 +727,7 @@ async fn a_volume_below_the_free_space_floor_pauses_replay_until_space_recovers(
     let (directory, view) = view_store()?;
     let readiness = ComposedReadiness::new(Readiness::default(), &[]);
     readiness.update_admission(|admission| admission.phase = Some(IngestPhase::FollowingTip));
-    let gate = zinder_ingest::HistoricalWorkGate::new(readiness);
+    let gate = zinder_materializer::ViewBackfillGate::new(readiness);
     let cancel = CancellationToken::new();
     let guard = Arc::new(VolumeSpaceGuard::new(directory.path(), 1).ok_or("guard enabled")?);
     let mut tailer = harness.tailer(&view);
@@ -682,6 +777,31 @@ async fn wait_until(condition: impl Fn() -> bool + Sync) -> Result<(), Box<dyn E
     })
     .await
     .map_err(|_| "the tailer did not reach the expected state within 30 seconds".into())
+}
+
+/// Constructs the block consumers replay dispatches chain events to, as the
+/// materializer selects them from the bundled registry.
+fn replaying_block_consumers(
+    view: &MaterializedViewStore,
+) -> Result<Vec<Box<dyn BlockKeyedConsumer>>, Box<dyn Error>> {
+    let mut consumers = Vec::new();
+    for definition in bundled_materialized_view_consumer_definitions() {
+        if !view.has_consumer(definition.schema.name) {
+            continue;
+        }
+        let MaterializedViewDispatch::ChainEventBlocks { join, construct } = definition.dispatch
+        else {
+            continue;
+        };
+        let receives_events = match join {
+            ChainEventBlockJoin::Replay | ChainEventBlockJoin::CanonicalBackfill => true,
+            ChainEventBlockJoin::CanonicalSnapshot { is_active } => is_active(view)?,
+        };
+        if receives_events {
+            consumers.push(construct());
+        }
+    }
+    Ok(consumers)
 }
 
 pub(super) fn view_store() -> Result<(TempDir, MaterializedViewStore), Box<dyn Error>> {
@@ -991,6 +1111,81 @@ impl CanonicalHarness {
         );
         self.store = Some(follow_canonical_tip(store, follower).await?);
         Ok(())
+    }
+
+    /// Writes the first page of the next retained transition exactly as an
+    /// interrupted replay leaves it, and returns the last height it wrote.
+    fn write_first_page_of_next_transition(
+        &self,
+        view: &MaterializedViewStore,
+    ) -> Result<BlockHeight, Box<dyn Error>> {
+        self.canonical.write().try_catch_up()?;
+        let canonical = self.canonical.read();
+        let cursor = view
+            .get_chain_event_cursor(BLOCK_SUMMARY_CONSUMER_NAME)?
+            .ok_or("the view must have applied an earlier transition")?;
+        let retained = *canonical
+            .canonical_event_history(CanonicalEventHistoryRequest::new(
+                Some(&cursor),
+                NonZeroU32::MIN,
+            ))?
+            .first()
+            .ok_or("the replacement must leave a retained transition")?;
+        let reverted = retained
+            .reverted_range()
+            .ok_or("the next transition must be the replacement reorg")?;
+        let resulting_epoch = canonical.chain_epoch_at(retained.resulting_epoch_id())?;
+        let committed = retained.committed_range();
+        let first_page = BlockHeightRange::inclusive(committed.start, committed.start);
+        let contexts = CanonicalBlockContextReader::new(&canonical, &self.activations)
+            .read_block_commit_contexts(first_page)?;
+        drop(canonical);
+        let last_written_hash = contexts
+            .get(&first_page.end)
+            .ok_or("the first page must hydrate its block")?
+            .block_hash;
+        let event = ChainEvent::ChainReorged {
+            reverted: ChainRangeReverted {
+                chain_epoch: resulting_epoch,
+                block_range: reverted,
+            },
+            committed: ChainEpochCommitted {
+                chain_epoch: resulting_epoch,
+                block_range: first_page,
+            },
+        };
+        let chain_cursor = retained.cursor().as_bytes();
+        let mut constructed = replaying_block_consumers(view)?;
+        let mut block_consumers: Vec<&mut dyn BlockKeyedConsumer> = constructed
+            .iter_mut()
+            .map(|consumer| consumer.as_mut() as &mut dyn BlockKeyedConsumer)
+            .collect();
+        let mut event_consumers: [&mut dyn MaterializedViewConsumer; 0] = [];
+        view.write_chain_event_page(
+            ChainEventDispatchConsumers {
+                block_consumers: &mut block_consumers,
+                event_consumers: &mut event_consumers,
+            },
+            ChainEventDispatchInputs {
+                chain_epoch: resulting_epoch,
+                chain_event: &event,
+                chain_cursor: &chain_cursor,
+                event_sequence: retained.cursor().event_sequence(),
+                settled_tip_height: resulting_epoch.settled_tip_height,
+            },
+            &contexts,
+            ChainEventWriteProgress::Partial(&MaterializedViewTransitionProgress {
+                chain_cursor: chain_cursor.to_vec(),
+                committed_from_height: committed.start,
+                reverted: Some(reverted),
+                target_tip: BlockId::new(
+                    resulting_epoch.visible_tip_height,
+                    resulting_epoch.visible_tip_hash,
+                ),
+                last_written: BlockId::new(first_page.end, last_written_hash),
+            }),
+        )?;
+        Ok(first_page.end)
     }
 
     /// Prunes every retained transition below the current fence, expiring any

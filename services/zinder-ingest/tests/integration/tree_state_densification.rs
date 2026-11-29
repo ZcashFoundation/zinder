@@ -938,7 +938,7 @@ async fn the_pass_opens_its_secondary_only_once_historical_work_may_run() -> eyr
             reorg_policy: CanonicalReorgPolicy::new(TEST_REORG_WINDOW)?,
             resource_budget: RocksDbResourceBudget::for_local_tests(),
             writer: UnavailableWriter::default(),
-            gate: HistoricalWorkGate::without_materialized_views(readiness.clone()),
+            gate: HistoricalWorkGate::new(readiness.clone()),
             config: TreeStateDensificationConfig::default(),
         },
         cancel.clone(),
@@ -1524,7 +1524,7 @@ fn recorded_under(watermark: &serde_json::Value, selection: TreeStateCheckpointS
 pub(super) fn following_tip_gate() -> HistoricalWorkGate {
     let readiness = ComposedReadiness::new(Readiness::default(), &[]);
     readiness.update_admission(|admission| admission.phase = Some(IngestPhase::FollowingTip));
-    HistoricalWorkGate::without_materialized_views(readiness)
+    HistoricalWorkGate::new(readiness)
 }
 
 fn next_secondary_path(root: &Path) -> PathBuf {

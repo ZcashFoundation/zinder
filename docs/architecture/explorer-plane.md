@@ -9,26 +9,26 @@ A wallet asks what changed for its keys since a given height. A block explorer a
 The Explorer is optional, and wallet serving never depends on it. `zinder-explorer` serves `ExplorerQuery` by composing three dependencies:
 
 - **Canonical secondary (`RocksDbCanonicalSecondary`).** `zinder-explorer` reads canonical blocks, headers, transaction locations, note-commitment roots, and displaced blocks directly from the canonical store. The canonical-only displaced-block RPCs (`DisplacedBlockHistory`, `DisplacedBlockDetail`) require only an opened `READY` canonical secondary.
-- **Materialized Explorer views (`ingest.explorer_views = true`).** When enabled (automatically under `--preset explorer`), `zinder-ingest` builds a separate RocksDB store of explorer-shaped indexes and aggregates from the canonical chain ([Materialized-view plane](materialized-view-plane.md)). `BlockDetail`, `BlockProductionSeries`, `BlockProductionInTimeRange`, `BlockTransactions`, `CommitmentRootSearch`, history filters, fee distributions, value-pool flows, and transparent rankings require materialized views and report availability qualified by their view catch-up and backfill coverage (canonical `READY` alone does not enable them).
+- **Materialized Explorer views (`zinder-materializer`).** The materializer, which `--preset explorer` starts, builds a separate RocksDB store of explorer-shaped indexes and aggregates from the canonical chain ([Materialized-view plane](materialized-view-plane.md)). `BlockDetail`, `BlockProductionSeries`, `BlockProductionInTimeRange`, `BlockTransactions`, `CommitmentRootSearch`, history filters, fee distributions, value-pool flows, and transparent rankings require materialized views and report availability qualified by their view catch-up and backfill coverage (canonical `READY` alone does not enable them).
 - **`WalletQuery` composition and optional `zinder-compat-cipherscan`.** `zinder-explorer` reads `WalletQuery` (`explorer.wallet_query_endpoint`) for methods that compose wallet state (`BlockDetail`, `BlockSummariesInRange`, `Search`, `TransactionDetail`, `MempoolSummary`/`Snapshot`/`Activity`, `ValuePoolSummary`, `NetworkUpgradeStatus`, transparent address queries, `FeeSummary`, etc.), so their availability also requires a reachable ready `WalletQuery` endpoint. `--preset explorer` runs both `zinder-explorer` and `zinder-compat-cipherscan`.
 
 The Explorer serves public chain facts only. It never receives viewing keys or spending keys, never scans shielded data, and answers a shielded address with a typed refusal.
 
 ## Turn it on
 
-Run with the `explorer` preset (`--preset explorer` or `ZINDER_DEPLOYMENT__PROFILE=explorer`), or enable `[ingest].explorer_views = true` (`ZINDER_INGEST__EXPLORER_VIEWS=true`) and run `zinder-explorer` explicitly. Ingest rejects `explorer_views = true` when `ingest.run_overrides.checkpoint_height` is above 0, because cumulative address views would under-report without the blocks below the checkpoint.
+Run with the `explorer` preset (`--preset explorer` or `ZINDER_DEPLOYMENT__PROFILE=explorer`), or run `zinder run materializer` and `zinder run explorer` yourself beside the wallet roles. The materializer refuses a canonical store whose history does not start at height 1, because cumulative address views would under-report without the blocks below a checkpoint.
 
 | Deployment | What to run |
 | --- | --- |
-| Docker Compose | Set `ZINDER_DEPLOYMENT__PROFILE=explorer` in your runtime `zinder.env` (referenced by `DEPLOY_ZINDER_ENV`) with `deploy/docker-compose.yml`. `zinder-index` enables `explorer_views = true`, and `zinder-serve --readers-only` runs `zinder-explorer` (`:9068`) and `zinder-compat-cipherscan` (`:9070`) alongside wallet readers. |
+| Docker Compose | Set `ZINDER_DEPLOYMENT__PROFILE=explorer` in your runtime `zinder.env` (referenced by `DEPLOY_ZINDER_ENV`) with `deploy/docker-compose.yml`. `zinder-index` runs `zinder-materializer` beside ingest and the projector, and `zinder-serve --readers-only` runs `zinder-explorer` (`:9068`) and `zinder-compat-cipherscan` (`:9070`) alongside wallet readers. |
 | Single-volume container or Kubernetes | Run `ghcr.io/zcashfoundation/zinder` with `ZINDER_DEPLOYMENT__PROFILE=explorer` (for example in the `zinder-config` `ConfigMap` in [Kubernetes StatefulSet](../../deploy/kubernetes/statefulset.yaml), whose `args: ["serve"]` defers to `ZINDER_DEPLOYMENT__PROFILE`; or pass `zinder serve --preset explorer` on standalone CLI runs; see also [Single-volume deployment](../runbooks/deploying-single-volume.md)). |
-| Standalone roles | Run `zinder run explorer` (or `zinder-explorer`) against `storage.path` (or `storage.data_dir`) via `ZINDER_*` environment variables or an optional `--config` TOML file; [Deploying on a VM](../runbooks/deploying-on-a-vm.md) lists what a non-container host needs. |
+| Standalone roles | Run `zinder run materializer` and `zinder run explorer` (or `zinder-materializer` and `zinder-explorer`) against `storage.path` (or `storage.data_dir`) via `ZINDER_*` environment variables or an optional `--config` TOML file; [Deploying on a VM](../runbooks/deploying-on-a-vm.md) lists what a non-container host needs. |
 
 The Explorer reads these settings. [Configuration](../reference/configuration.md) lists them with their environment variables.
 
 | Setting | Meaning |
 | --- | --- |
-| `storage.path` | The canonical store root. Ingest writes the views in its `materialized-views` subdirectory. |
+| `storage.path` | The canonical store root. The materializer writes the views in its `materialized-views` subdirectory. |
 | `storage.secondary_path` | The Explorer's private RocksDB secondary metadata. |
 | `explorer.listen_addr` | The `ExplorerQuery` listener. Default `127.0.0.1:9068`. A public address needs `security.allow_public_bind = true`. |
 | `explorer.wallet_query_endpoint` | The `zinder-query` gRPC endpoint. Without it, every method that composes wallet reads is unadvertised and fails with `DEPENDENCY_NOT_CONFIGURED`. |
@@ -39,9 +39,9 @@ The Explorer reads these settings. [Configuration](../reference/configuration.md
 
 Plan disk, build time, and memory for the Explorer. [Deploying Zinder](../runbooks/deploying.md) sizes the whole host.
 
-- **Disk.** The views live in `<storage.path>/materialized-views`, on the canonical store's volume. Ingest pauses view replay while that volume has less free space than `ingest.explorer_views_min_free_bytes` (10 GiB by default, `0` disables the check), logs `materialized_view_replay_volume_space_low`, and resumes once a tenth more is free. Canonical ingest and wallet serving keep running.
-- **Build time.** Canonical-only displaced-block RPCs (`DisplacedBlockHistory`, `DisplacedBlockDetail`) become available once `zinder-explorer` opens a `READY` canonical primary as a secondary. Methods backed by materialized views (`BlockDetail`, `BlockProductionSeries`, `BlockProductionInTimeRange`, `BlockTransactions`, `CommitmentRootSearch`, fee/flow/ranking aggregates) require `explorer_views = true` and track view catch-up and backfill coverage (`freshness.chain_view.indexed_tip` and method coverage envelopes); `WalletQuery`-composed methods also require `explorer.wallet_query_endpoint` (`zinder-query`) to be configured and ready.
-- **Memory.** Budget extra RAM for `zinder-explorer`'s RocksDB caches alongside wallet serving; see [Deploying Zinder](../runbooks/deploying.md) for host memory sizing.
+- **Disk.** The views live in `<storage.path>/materialized-views`, on the canonical store's volume. The materializer pauses view work while that volume has less free space than `materializer.min_free_bytes` (10 GiB by default, `0` disables the check), logs `materialized_view_replay_volume_space_low`, and resumes once a tenth more is free. Canonical ingest and wallet serving keep running.
+- **Build time.** Canonical-only displaced-block RPCs (`DisplacedBlockHistory`, `DisplacedBlockDetail`) become available once `zinder-explorer` opens a `READY` canonical primary as a secondary. Methods backed by materialized views (`BlockDetail`, `BlockProductionSeries`, `BlockProductionInTimeRange`, `BlockTransactions`, `CommitmentRootSearch`, fee/flow/ranking aggregates) require a running `zinder-materializer` and track view catch-up and backfill coverage (`freshness.chain_view.indexed_tip` and method coverage envelopes); `WalletQuery`-composed methods also require `explorer.wallet_query_endpoint` (`zinder-query`) to be configured and ready.
+- **Memory.** Budget extra RAM for `zinder-materializer`'s spent-output caches (up to about 375 MB each for replay and for a ranking build) and RocksDB caches, and for `zinder-explorer`'s RocksDB caches, alongside wallet serving; see [Deploying Zinder](../runbooks/deploying.md) for host memory sizing.
 
 ## How the Explorer reads data
 
@@ -124,7 +124,7 @@ The answer is pinned to the epoch of `WalletQuery.VisibleTipBlock`. The views us
 
 `TransparentAddressDeltas` returns one row per received output and per resolved spend, oldest first, with a signed `value_zat` and a `RECEIVED` or `SPENT` kind. An address's net activity over a range equals the sum of its deltas. A spend whose previous output did not resolve produces no delta rather than a wrong value.
 
-`TransparentAddressRanking` returns positive-balance standard transparent scripts ordered by balance, as raw `script_pub_key` bytes, in pages of up to 500. It includes totals, top-10 and top-100 sums, P2PKH and P2SH aggregates, and coverage. Ingest builds and activates the ranking without an operator step.
+`TransparentAddressRanking` returns positive-balance standard transparent scripts ordered by balance, as raw `script_pub_key` bytes, in pages of up to 500. It includes totals, top-10 and top-100 sums, P2PKH and P2SH aggregates, and coverage. The materializer builds and activates the ranking without an operator step.
 
 ## Freshness envelope
 
@@ -169,7 +169,7 @@ When a method that also reads views runs without a view store, it fails with the
 
 ## Failure isolation and operations
 
-An Explorer crash stops neither `zinder-ingest` nor `zinder-query` when running as separate processes, and standalone Explorer readiness never feeds wallet readiness. Under `zinder serve --preset explorer`, wallet data reads remain independent of Explorer views, but Explorer and Cipherscan share the supervisor's aggregated `/readyz` gate and fail-fast drain boundary on unexpected exit; for an isolated readiness and process failure boundary over a shared store, keep writers in `zinder index --preset explorer`, run wallet readers in `zinder serve --readers-only --preset wallet` with distinct secondary paths and listener addresses, and run `zinder-explorer` and `zinder-compat-cipherscan` outside the writer supervisor so Explorer exits neither drain writers nor gate wallet readiness. A damaged view store never changes canonical or wallet state; rebuild it on a fresh path.
+An Explorer or materializer crash stops neither `zinder-ingest` nor `zinder-query` when they run as separate processes, as the native systemd units run them, and standalone Explorer readiness never feeds wallet readiness. Under `zinder index --preset explorer`, the materializer shares the writer supervisor's fail-fast boundary, so its unexpected exit drains ingest and the projector as any supervised role's exit does. Under `zinder serve --preset explorer`, wallet data reads remain independent of Explorer views, but Explorer and Cipherscan share the supervisor's aggregated `/readyz` gate and fail-fast drain boundary on unexpected exit; for an isolated readiness and process failure boundary over a shared store, keep writers in `zinder index --preset explorer`, run wallet readers in `zinder serve --readers-only --preset wallet` with distinct secondary paths and listener addresses, and run `zinder-explorer` and `zinder-compat-cipherscan` outside the writer supervisor so Explorer exits neither drain writers nor gate wallet readiness. A damaged view store never changes canonical or wallet state; rebuild it on a fresh path.
 
 The Explorer serves `/healthz`, `/readyz`, and `/metrics` on its ops listener, `127.0.0.1:9069` by default. `/readyz` fails while the latest secondary catch-up (materialized views or canonical secondary) failed, with `schema_mismatch` or `storage_unavailable`, and recovers on the next successful catch-up. [Readiness](../reference/readiness.md) and [Metrics](../reference/metrics.md) describe the endpoints and the `zinder_explorer_*` metrics.
 

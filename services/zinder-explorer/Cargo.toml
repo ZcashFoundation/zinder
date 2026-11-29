@@ -53,5 +53,6 @@ tonic = { workspace = true, features = ["transport"] }
 tonic-health.workspace = true
 tracing.workspace = true
 zinder-ingest.workspace = true
+zinder-materializer.workspace = true
 zinder-query.workspace = true
 zinder-testkit.workspace = true

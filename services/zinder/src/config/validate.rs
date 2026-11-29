@@ -7,6 +7,9 @@ use zinder_compat_lightwalletd::runtime::{
 };
 use zinder_explorer::runtime::{explorer_config_toml, resolve_explorer_config_from_raw};
 use zinder_ingest::runtime::{redacted_ingest_config_toml, resolve_ingest_config_from_raw};
+use zinder_materializer::runtime::{
+    materializer_config_toml, resolve_materializer_config_from_raw,
+};
 use zinder_projector::runtime::{projector_config_toml, resolve_projector_config_from_raw};
 use zinder_query::runtime::{query_config_toml, resolve_query_config_from_raw};
 use zinder_runtime::OpsSection;
@@ -56,6 +59,11 @@ fn validate_single_role(
             let loaded = resolve_projector_config_from_raw(raw)
                 .map_err(|err| role_err(role, &err.to_string()))?;
             projector_config_toml(&loaded).map_err(|err| role_err(role, &err.to_string()))
+        }
+        ServiceRole::Materializer => {
+            let loaded = resolve_materializer_config_from_raw(raw)
+                .map_err(|err| role_err(role, &err.to_string()))?;
+            materializer_config_toml(&loaded).map_err(|err| role_err(role, &err.to_string()))
         }
         ServiceRole::Query => {
             let loaded = resolve_query_config_from_raw(raw)

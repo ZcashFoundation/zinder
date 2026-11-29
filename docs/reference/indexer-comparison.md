@@ -309,7 +309,7 @@ Limits:
 - Alpha stability: APIs, storage layouts, and topology will evolve, and layout bumps require a fresh rebuild or same-schema snapshot restore.
 - Single-host `rocksdb` multi-process topology today (`postgres` horizontal serving is decided in [ADR-0004](../adrs/0004-storage-and-deployment-topologies.md), not implemented); public range endpoints need [memory headroom for settled-segment scans](../runbooks/deploying.md#step-3-size-your-host).
 - Initial builds restart from scratch if interrupted before publication; `zinder-ingest` requires an archive validator and readers stop 5 minutes after ingest stops.
-- No built-in TLS or wallet-listener client auth (front with a reverse proxy); full blocks require `storage.raw_blob_policy = "all"` and Explorer views require `zinder-explorer` and `ingest.explorer_views = true`.
+- No built-in TLS or wallet-listener client auth (front with a reverse proxy); full blocks require `storage.raw_blob_policy = "all"` and Explorer views require `zinder-materializer` and `zinder-explorer`.
 
 ## Source revisions
 
@@ -368,7 +368,7 @@ The tables reflect Zinder `0.26.0` (`f40fa20`, reviewed 2026-11-26) alongside Go
 
 [^zinder-pinned]: A pinned chain view stays readable for one minute after a newer epoch replaces it ([wallet_serving_pair_publisher.rs](../../services/zinder-query/src/wallet_serving_pair_publisher.rs#L92-L100)).
 
-[^zinder-explorer]: Canonical-only displaced-block RPCs (`DisplacedBlockHistory`, `DisplacedBlockDetail`) read `RocksDbCanonicalSecondary` directly once canonical ingest is `READY`; `BlockDetail`, `BlockProductionSeries`, `BlockProductionInTimeRange`, `BlockTransactions`, `CommitmentRootSearch`, fee/flow/ranking analytics, and Cipherscan REST compat additionally require `ingest.explorer_views = true` (qualified by catch-up and backfill coverage) and/or `WalletQuery` under `zinder serve --preset explorer` ([explorer-plane.md](../architecture/explorer-plane.md#turn-it-on)).
+[^zinder-explorer]: Canonical-only displaced-block RPCs (`DisplacedBlockHistory`, `DisplacedBlockDetail`) read `RocksDbCanonicalSecondary` directly once canonical ingest is `READY`; `BlockDetail`, `BlockProductionSeries`, `BlockProductionInTimeRange`, `BlockTransactions`, `CommitmentRootSearch`, fee/flow/ranking analytics, and Cipherscan REST compat additionally require `zinder-materializer` views (qualified by catch-up and backfill coverage) and/or `WalletQuery` under `zinder serve --preset explorer` ([explorer-plane.md](../architecture/explorer-plane.md#turn-it-on)).
 
 [^ztr-replicator]: Replicator gRPC on the lightwalletd gRPC listener plus `export-snapshot` ([launcher.rs](https://github.com/zcashlabs/ztreamer/blob/498258159d868d5592ff44c75e9b311353d51e35/crates/daemon/src/launcher.rs#L183-L192), [replicate.proto](https://github.com/zcashlabs/ztreamer/blob/498258159d868d5592ff44c75e9b311353d51e35/crates/protocol/proto/ztreamer/replicate.proto#L9-L16)).
 

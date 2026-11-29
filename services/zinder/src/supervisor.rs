@@ -95,6 +95,7 @@ enum StartupGate {
         control_addr: SocketAddr,
     },
     ProjectorReady,
+    MaterializerReady,
     TcpEndpoint {
         addr: SocketAddr,
     },
@@ -328,6 +329,7 @@ fn startup_gate_after(role: ServiceRole, plan: &SupervisionPlan) -> StartupGate 
                 }
             }),
         ServiceRole::Projector => StartupGate::ProjectorReady,
+        ServiceRole::Materializer => StartupGate::MaterializerReady,
         ServiceRole::Query => {
             plan.query_listen_addr
                 .map_or(StartupGate::None, |addr| StartupGate::TcpEndpoint {
@@ -379,6 +381,8 @@ async fn gate_satisfied<'a>(
         StartupGate::ProjectorReady => {
             snapshots.any(|snapshot| snapshot.role_kind == ServiceRole::Projector && snapshot.ready)
         }
+        StartupGate::MaterializerReady => snapshots
+            .any(|snapshot| snapshot.role_kind == ServiceRole::Materializer && snapshot.ready),
         StartupGate::TcpEndpoint { addr } => TcpStream::connect(*addr).await.is_ok(),
     }
 }
@@ -503,7 +507,7 @@ fn compute_startup_stage(managed: &[ManagedChild]) -> StartupStage {
     if !role_ready(ServiceRole::Projector) {
         return StartupStage::CatchingUpWalletProjection;
     }
-    if !role_ready(ServiceRole::Explorer) {
+    if !role_ready(ServiceRole::Materializer) || !role_ready(ServiceRole::Explorer) {
         return StartupStage::WaitingForExplorerViews;
     }
     if managed

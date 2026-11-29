@@ -124,7 +124,7 @@ The flags and defaults below apply to `zinder healthcheck`:
 | `--addr` | `ZINDER_OPS__LISTEN_ADDR`, then `[ops] listen_addr` in the `--config` file, then `127.0.0.1:9108`. |
 
 Standalone role binaries have two CLI differences:
-- `zinder-ingest`, `zinder-projector`, `zinder-query`, `zinder-compat-lightwalletd`, and `zinder-explorer` accept `healthcheck --addr <ADDR> --path <PATH> --config <PATH>`, default `--path` to `/readyz` (with no `--ready` flag; pass `--path /healthz` for liveness), and default `--addr` to each role's own ops port.
+- `zinder-ingest`, `zinder-projector`, `zinder-materializer`, `zinder-query`, `zinder-compat-lightwalletd`, and `zinder-explorer` accept `healthcheck --addr <ADDR> --path <PATH> --config <PATH>`, default `--path` to `/readyz` (with no `--ready` flag; pass `--path /healthz` for liveness), and default `--addr` to each role's own ops port.
 - `zinder-compat-cipherscan` has no `healthcheck` subcommand.
 
 - The probe reads only `[ops] listen_addr` from the config file. It skips a
@@ -351,6 +351,21 @@ fall behind and stop serving once their staleness ceiling passes. The
 projector keeps following a writer that reports damage in its store, as it
 follows a parked writer's fence; only the wallet-serving readers refuse
 traffic over it.
+
+### Materializer
+
+`zinder-materializer` is ready once it holds the view store primary and has
+admitted the store's view manifest. View lag is reported in the view status
+record and in metrics, not as a readiness cause.
+
+| Cause | When |
+| --- | --- |
+| `storage_unavailable` | Waiting for the canonical writer to publish a ready store. |
+| `ready` | Also while the views trail the canonical tip, and while view work pauses because the writer is not following the tip, memory is short, or the volume is below `materializer.min_free_bytes`. |
+| `cursor_at_risk` | Ready, with a warning: a view cursor has not advanced for `retention.cursor_at_risk_warning_hours`. |
+
+A materializer that cannot open the view store, or that finds a canonical store
+whose history does not start at height 1, exits with an error.
 
 ### Wallet-serving readers
 

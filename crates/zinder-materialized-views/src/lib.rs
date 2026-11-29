@@ -172,9 +172,10 @@ pub use error::{
     MaterializedViewError, MaterializedViewStoreColumnFamily, MaterializedViewStoreError,
 };
 pub use store::{
-    ChainEventDispatchConsumers, ChainEventDispatchInputs, ConsumerEntry,
+    ChainEventDispatchConsumers, ChainEventDispatchInputs, ChainEventWriteProgress, ConsumerEntry,
     MATERIALIZED_VIEW_STORE_FORMAT_VERSION, MATERIALIZED_VIEW_STORE_SUBDIR,
     MaterializedViewCoverage, MaterializedViewCursorEntry, MaterializedViewState,
     MaterializedViewStore, MaterializedViewStoreOptions, MaterializedViewStoreReadSnapshot,
-    MaterializedViewStoreTable, MaterializedViewWriteMeasurement, UndoIndexPruning,
+    MaterializedViewStoreTable, MaterializedViewTransitionProgress,
+    MaterializedViewWriteMeasurement, UndoIndexPruning,
 };

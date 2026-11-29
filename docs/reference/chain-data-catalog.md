@@ -2,7 +2,7 @@
 
 This table lists the public chain data Zinder stores or derives, which component writes it, and which service methods serve it. Use it to find where a piece of data comes from before you read the method's own reference. Each row is a family of data, not a single method.
 
-The "Stored in" column names where the data lives. `zinder-ingest` writes the canonical store, owns the live mempool, and writes the optional materialized views that `zinder-explorer` reads. `zinder-projector` writes the wallet store from the canonical store. [Overview](../architecture/overview.md) explains the roles, and [Storage backend](../architecture/storage-backend.md) the layout.
+The "Stored in" column names where the data lives. `zinder-ingest` writes the canonical store and owns the live mempool, and `zinder-materializer` writes the optional materialized views that `zinder-explorer` reads. `zinder-projector` writes the wallet store from the canonical store. [Overview](../architecture/overview.md) explains the roles, and [Storage backend](../architecture/storage-backend.md) the layout.
 
 | Data | Stored in | Served through | Notes |
 | --- | --- | --- | --- |

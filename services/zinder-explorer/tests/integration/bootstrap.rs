@@ -553,11 +553,12 @@ fn recorded_chain_reorg_events() -> Result<Vec<RecordedChainEvent>> {
 fn seeded_reorg_history_materialized_view_store(
     canonical_path: &Path,
 ) -> Result<SeededMaterializedViewStore> {
-    let primary_materialized_view_store = zinder_ingest::open_primary_materialized_view_store(
-        canonical_path,
-        zinder_store::RocksDbResourceBudget::for_local_tests(),
-        zinder_store::CanonicalReorgPolicy::new(zinder_store::DEFAULT_REORG_WINDOW_BLOCKS)?,
-    )?;
+    let primary_materialized_view_store =
+        zinder_materializer::open_primary_materialized_view_store(
+            canonical_path,
+            zinder_store::RocksDbResourceBudget::for_local_tests(),
+            zinder_store::CanonicalReorgPolicy::new(zinder_store::DEFAULT_REORG_WINDOW_BLOCKS)?,
+        )?;
     record_reorg_incidents(&primary_materialized_view_store)?;
     let reorg_cursor = primary_materialized_view_store
         .get_chain_event_cursor(REORG_INCIDENTS_CONSUMER_NAME)?

@@ -10,16 +10,13 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
-    time::Duration,
 };
 
 use clap::{Parser, Subcommand};
-use parking_lot::RwLock;
 use tokio::{sync::mpsc, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use zinder_core::wire::encode_zinder_native_chain_name;
 use zinder_core::{BlockHeight, NetworkUpgradeActivations};
-use zinder_materialized_views::MaterializedViewStore;
 use zinder_runtime::{
     ComposedReadiness, ConfigError, OpsEndpointHandle, OpsHealthcheckArgs, OpsServerError,
     Readiness, ReadinessInput, ReadinessState, RuntimeService, StartupPhase,
@@ -34,31 +31,20 @@ use zinder_source::{
     SourceSubtreeRoots, UpstreamHealthSnapshot, ZebraIndexerBlockSource, ZebraIndexerSourceTarget,
     ZebraJsonRpcSource, validate_zebra_indexer_endpoint,
 };
-use zinder_store::{
-    CanonicalReorgPolicy, MempoolEventRetentionConfig, RocksDbCanonicalSecondary,
-    RocksDbResourceBudget,
-};
+use zinder_store::{CanonicalReorgPolicy, MempoolEventRetentionConfig, RocksDbResourceBudget};
 
 use crate::{
     CanonicalCheckpointStagingRoot, CanonicalConstructionConfig, CanonicalControlCommand,
     CanonicalControlGrpcAdapter, CanonicalControlHandle, CanonicalFollowConfig,
     CanonicalIngestControlGrpcAdapter, CanonicalRunOverrides, CanonicalStoreDamageSignal,
-    CanonicalWriterConfig, ConventionalFeeDistributionBackfillConfig,
-    ConventionalFeeDistributionBackfillContext, DEFAULT_MATERIALIZED_VIEW_TAILER_POLL_INTERVAL,
-    DEFAULT_RUNTIME_MEMORY_METRICS_INTERVAL, EndpointAdmission, FailoverReadiness,
-    HistoricalWorkGate, IngestError, LiveMempoolOwner, MaterializedViewReplayConfig,
-    MaterializedViewTailer, MempoolReadySignal, MempoolRetentionSettings, NoNodeEndpointAdmitted,
-    NodeEndpointAdmissions, NodeEndpointMonitor, NodeFailover, NodeFailoverPolicy, NodeSourceKind,
-    ReplayPrevoutCaches, TransactionComponentBackfillConfig, TransactionComponentBackfillContext,
-    TreeStateDensificationContext, TreeStateVerificationContext, VolumeSpaceGuard,
-    admit_canonical_store, canonical_control_channel, check_single_endpoint_genesis,
-    classify_phase, follow_admitted_canonical_store, mempool_ready_channel,
-    missing_required_capability, open_primary_materialized_view_store, run_live_mempool_owner,
-    run_mempool_retention, seed_backfill_owned_consumer_cursors,
-    spawn_conventional_fee_distribution_backfill_task,
-    spawn_materialized_view_replay_budget_metrics_task, spawn_materialized_view_tailer_task,
-    spawn_node_endpoint_monitor, spawn_runtime_memory_metrics_task,
-    spawn_transaction_component_backfill_task, spawn_undo_index_pruning_task,
+    CanonicalWriterConfig, DEFAULT_RUNTIME_MEMORY_METRICS_INTERVAL, EndpointAdmission,
+    FailoverReadiness, HistoricalWorkGate, IngestError, LiveMempoolOwner, MempoolReadySignal,
+    MempoolRetentionSettings, NoNodeEndpointAdmitted, NodeEndpointAdmissions, NodeEndpointMonitor,
+    NodeFailover, NodeFailoverPolicy, NodeSourceKind, TreeStateDensificationContext,
+    TreeStateVerificationContext, admit_canonical_store, canonical_control_channel,
+    check_single_endpoint_genesis, classify_phase, follow_admitted_canonical_store,
+    mempool_ready_channel, missing_required_capability, run_live_mempool_owner,
+    run_mempool_retention, spawn_node_endpoint_monitor, spawn_runtime_memory_metrics_task,
     spawn_upstream_health_probe_task,
 };
 
@@ -67,17 +53,6 @@ pub use config::{
     load_ingest_config, load_ingest_config_with_env, redacted_ingest_config_toml,
     resolve_ingest_config_from_raw,
 };
-
-/// Suffix of the reader-local metadata directory the in-process canonical
-/// secondary owns, as ADR-0003 requires of every reader.
-const MATERIALIZED_VIEW_SECONDARY_PATH_SUFFIX: &str = ".materialized-view-secondary";
-
-/// Delay between attempts to open the canonical secondary while the writer is
-/// still constructing or publishing its primary.
-const CANONICAL_SECONDARY_OPEN_RETRY_INTERVAL: Duration = Duration::from_secs(5);
-
-/// Cadence at which the replay budget sampler refreshes its gauges.
-const MATERIALIZED_VIEW_REPLAY_BUDGET_SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Command-line interface for the `zinder-ingest` runtime.
 #[derive(Parser)]
@@ -404,26 +379,10 @@ async fn execute_ingest(
     // The control listener outlives the worker drain so a parked writer can
     // still report its typed halt to readers until termination.
     let control_server_cancel = termination.child_token();
-    record_explorer_views_admitted(false);
-    let materialized_view_plane =
-        materialized_view_plane_spec(&command_config, Arc::clone(&network_upgrade_activations))?;
-    tracing::info!(
-        target: "zinder::ingest",
-        event = "explorer_views_config_resolved",
-        coverage = command_config.coverage.as_kebab_case(),
-        explorer_views = command_config.explorer_views,
-        explorer_views_min_free_bytes = command_config.explorer_views_min_free_bytes,
-        "resolved Explorer views configuration"
-    );
-    let volume_space_guard = materialized_view_plane.volume_space_guard.clone();
-    let canonical_reorg_policy = materialized_view_plane.reorg_policy;
-    // Without views no replay ever reports catching up, so historical work
-    // waits only for the writer to follow the tip.
-    let historical_work_gate = if command_config.explorer_views {
-        HistoricalWorkGate::new(writer_readiness.clone())
-    } else {
-        HistoricalWorkGate::without_materialized_views(writer_readiness.clone())
-    };
+    let canonical_reorg_policy =
+        CanonicalReorgPolicy::new(command_config.runtime_config.reorg_window_blocks)
+            .map_err(crate::CanonicalWriterError::from)?;
+    let historical_work_gate = HistoricalWorkGate::new(writer_readiness.clone());
     // Created before the control plane answers, so a restart over a store
     // ingest found damaged reports that damage from its first writer status.
     let store_damage =
@@ -440,21 +399,6 @@ async fn execute_ingest(
             DEFAULT_RUNTIME_MEMORY_METRICS_INTERVAL,
             worker_cancel.clone(),
         ),
-        materialized_view_plane: tokio::spawn(run_materialized_view_plane(
-            materialized_view_plane,
-            readiness.clone(),
-            historical_work_gate.clone(),
-            worker_cancel.clone(),
-        )),
-        replay_budget_metrics: command_config.explorer_views.then(|| {
-            spawn_materialized_view_replay_budget_metrics_task(
-                MaterializedViewReplayConfig::DEFAULT,
-                volume_space_guard,
-                MATERIALIZED_VIEW_REPLAY_BUDGET_SAMPLE_INTERVAL,
-                readiness.clone(),
-                worker_cancel.clone(),
-            )
-        }),
         tree_state_densification: None,
         tree_state_verification: crate::spawn_tree_state_verification_task(
             tree_state_verification_context(
@@ -877,8 +821,6 @@ struct IngestWorkerTaskHandles {
     memory_metrics: JoinHandle<()>,
     upstream_health_probe: Option<JoinHandle<()>>,
     node_endpoint_monitor: Option<JoinHandle<()>>,
-    materialized_view_plane: JoinHandle<()>,
-    replay_budget_metrics: Option<JoinHandle<()>>,
     tree_state_densification: Option<JoinHandle<()>>,
     tree_state_verification: JoinHandle<()>,
 }
@@ -901,18 +843,6 @@ async fn shutdown_ingest_worker_tasks(
     }
     if let Some(node_endpoint_monitor) = worker_tasks.node_endpoint_monitor {
         await_worker_task("node_endpoint_monitor", node_endpoint_monitor).await;
-    }
-    await_worker_task(
-        "materialized_view_plane",
-        worker_tasks.materialized_view_plane,
-    )
-    .await;
-    if let Some(replay_budget_metrics) = worker_tasks.replay_budget_metrics {
-        await_worker_task(
-            "materialized_view_replay_budget_metrics",
-            replay_budget_metrics,
-        )
-        .await;
     }
     if let Some(tree_state_densification) = worker_tasks.tree_state_densification {
         await_worker_task("tree_state_densification", tree_state_densification).await;
@@ -1026,301 +956,6 @@ async fn await_canonical_control_server_shutdown(server: Option<CanonicalControl
             error = %join_error,
             "canonical control server did not shut down cleanly"
         );
-    }
-}
-
-/// Everything the in-process materialized-view plane needs to open its own
-/// storage handles once the canonical writer has published a READY primary.
-struct MaterializedViewPlaneSpec {
-    explorer_views: bool,
-    storage_path: PathBuf,
-    secondary_path: PathBuf,
-    canonical_rocksdb_budget: RocksDbResourceBudget,
-    materialized_view_rocksdb_budget: RocksDbResourceBudget,
-    activations: Arc<NetworkUpgradeActivations>,
-    raw_blob_retention: zinder_store::RawBlobRetention,
-    reorg_policy: CanonicalReorgPolicy,
-    chain_event_retention_window: Option<Duration>,
-    cursor_at_risk_warning: Duration,
-    volume_space_guard: Option<Arc<VolumeSpaceGuard>>,
-}
-
-fn materialized_view_plane_spec(
-    command_config: &IngestCommandConfig,
-    activations: Arc<NetworkUpgradeActivations>,
-) -> Result<MaterializedViewPlaneSpec, IngestConfigError> {
-    let runtime_config = &command_config.runtime_config;
-    Ok(MaterializedViewPlaneSpec {
-        explorer_views: command_config.explorer_views,
-        secondary_path: materialized_view_secondary_path(&runtime_config.storage_path),
-        storage_path: runtime_config.storage_path.clone(),
-        canonical_rocksdb_budget: runtime_config.canonical_rocksdb_budget,
-        materialized_view_rocksdb_budget: runtime_config.materialized_view_rocksdb_budget,
-        activations,
-        raw_blob_retention: runtime_config.raw_blob_policy.to_retention(),
-        reorg_policy: CanonicalReorgPolicy::new(runtime_config.reorg_window_blocks)
-            .map_err(crate::CanonicalWriterError::from)?,
-        chain_event_retention_window: command_config.retention.chain_event_window(),
-        cursor_at_risk_warning: command_config.retention.cursor_at_risk_warning(),
-        volume_space_guard: command_config
-            .explorer_views
-            .then(|| {
-                VolumeSpaceGuard::new(
-                    &runtime_config.storage_path,
-                    command_config.explorer_views_min_free_bytes,
-                )
-            })
-            .flatten()
-            .map(Arc::new),
-    })
-}
-
-fn materialized_view_secondary_path(storage_path: &std::path::Path) -> PathBuf {
-    let mut secondary_path = OsString::from(storage_path.as_os_str());
-    secondary_path.push(MATERIALIZED_VIEW_SECONDARY_PATH_SUFFIX);
-    PathBuf::from(secondary_path)
-}
-
-/// Builds and follows the selected materialized views from canonical storage.
-///
-/// The canonical primary may not exist yet: a fresh deployment publishes it
-/// only after the writer finishes construction. The view store nests inside the
-/// canonical directory, so it is opened strictly after a successful secondary
-/// open; creating it earlier would make the canonical path exist and route the
-/// writer's fresh construction into a reopen it cannot satisfy.
-async fn run_materialized_view_plane(
-    spec: MaterializedViewPlaneSpec,
-    readiness: Readiness,
-    historical_work_gate: HistoricalWorkGate,
-    cancel: CancellationToken,
-) {
-    if !spec.explorer_views {
-        tracing::info!(
-            target: "zinder::ingest",
-            event = "explorer_views_disabled",
-            explorer_views = false,
-            "Explorer views are disabled by resolved configuration"
-        );
-        return;
-    }
-    let Some(canonical) = open_canonical_secondary_when_published(&spec, &cancel).await else {
-        return;
-    };
-    let Some(materialized_view_store) = open_and_admit_materialized_view_store(&spec, &readiness)
-    else {
-        return;
-    };
-    record_explorer_views_admitted(true);
-    tracing::info!(
-        target: "zinder::ingest",
-        event = "explorer_views_admitted",
-        explorer_views = true,
-        "Explorer views admitted after store open"
-    );
-    // Pruning frees space, so it starts before the free-space wait below.
-    let undo_index_pruning =
-        spawn_undo_index_pruning_task(materialized_view_store.clone(), cancel.clone());
-    // Cursor seeding writes view rows before the tailer applies the guard.
-    if let Some(guard) = &spec.volume_space_guard
-        && !guard
-            .wait_for_room(DEFAULT_MATERIALIZED_VIEW_TAILER_POLL_INTERVAL, &cancel)
-            .await
-    {
-        await_worker_task(UNDO_INDEX_PRUNING_WORKER, undo_index_pruning).await;
-        return;
-    }
-    if let Err(error) = seed_backfill_owned_consumer_cursors(
-        &canonical,
-        &spec.activations,
-        &materialized_view_store,
-    ) {
-        tracing::warn!(
-            target: "zinder::ingest",
-            event = "materialized_view_backfill_cursor_seed_failed",
-            error = %error,
-            "failed to seed backfill-owned consumer cursors; those consumers replay retained history instead"
-        );
-    }
-    let canonical = Arc::new(RwLock::new(canonical));
-    let tailer = spawn_materialized_view_tailer_task(
-        MaterializedViewTailer {
-            canonical: Arc::clone(&canonical),
-            materialized_view_store: materialized_view_store.clone(),
-            config: MaterializedViewReplayConfig::DEFAULT,
-            activations: Arc::clone(&spec.activations),
-            reorg_window_blocks: spec.reorg_policy.reorg_window_blocks(),
-            chain_event_retention_window: spec.chain_event_retention_window,
-            cursor_at_risk_warning: spec.cursor_at_risk_warning,
-            prevout_caches: ReplayPrevoutCaches::default(),
-            volume_space_guard: spec.volume_space_guard,
-        },
-        DEFAULT_MATERIALIZED_VIEW_TAILER_POLL_INTERVAL,
-        historical_work_gate.clone(),
-        cancel.clone(),
-    );
-    await_materialized_view_workers(
-        MaterializedViewWorkerContext {
-            explorer_views: spec.explorer_views,
-            canonical,
-            activations: spec.activations,
-            materialized_view_store,
-            undo_index_pruning,
-        },
-        tailer,
-        historical_work_gate,
-        cancel,
-    )
-    .await;
-}
-
-fn open_and_admit_materialized_view_store(
-    spec: &MaterializedViewPlaneSpec,
-    readiness: &Readiness,
-) -> Option<MaterializedViewStore> {
-    let materialized_view_store = match open_primary_materialized_view_store(
-        &spec.storage_path,
-        spec.materialized_view_rocksdb_budget,
-        spec.reorg_policy,
-    ) {
-        Ok(materialized_view_store) => materialized_view_store,
-        Err(error) => {
-            tracing::error!(
-                target: "zinder::ingest",
-                event = "materialized_view_store_open_failed",
-                error = %error,
-                explorer_views = spec.explorer_views,
-                "failed to open the materialized-view store; selected views stay unavailable"
-            );
-            return None;
-        }
-    };
-    readiness.set_materialized_view_identities(
-        materialized_view_store
-            .consumer_identities()
-            .map(|identity| identity.as_str().to_owned())
-            .collect(),
-    );
-    Some(materialized_view_store)
-}
-
-struct MaterializedViewWorkerContext {
-    explorer_views: bool,
-    canonical: Arc<RwLock<RocksDbCanonicalSecondary>>,
-    activations: Arc<NetworkUpgradeActivations>,
-    materialized_view_store: MaterializedViewStore,
-    undo_index_pruning: JoinHandle<()>,
-}
-
-const UNDO_INDEX_PRUNING_WORKER: &str = "materialized_view_undo_index_pruning";
-
-async fn await_materialized_view_workers(
-    context: MaterializedViewWorkerContext,
-    tailer: JoinHandle<()>,
-    historical_work_gate: HistoricalWorkGate,
-    cancel: CancellationToken,
-) {
-    let MaterializedViewWorkerContext {
-        explorer_views,
-        canonical,
-        activations,
-        materialized_view_store,
-        undo_index_pruning,
-    } = context;
-    let (conventional_fee_distribution_backfill, transaction_component_backfill) =
-        if explorer_views_start_backfills(explorer_views) {
-            (
-                Some(spawn_conventional_fee_distribution_backfill_task(
-                    ConventionalFeeDistributionBackfillConfig::DEFAULT,
-                    ConventionalFeeDistributionBackfillContext::new(
-                        Arc::clone(&canonical),
-                        Arc::clone(&activations),
-                        materialized_view_store.clone(),
-                    ),
-                    historical_work_gate.clone(),
-                    cancel.clone(),
-                )),
-                Some(spawn_transaction_component_backfill_task(
-                    TransactionComponentBackfillConfig::DEFAULT,
-                    TransactionComponentBackfillContext::new(
-                        canonical,
-                        activations,
-                        materialized_view_store,
-                    ),
-                    historical_work_gate,
-                    cancel,
-                )),
-            )
-        } else {
-            (None, None)
-        };
-    await_worker_task("materialized_view_tailer", tailer).await;
-    await_worker_task(UNDO_INDEX_PRUNING_WORKER, undo_index_pruning).await;
-    if let Some(conventional_fee_distribution_backfill) = conventional_fee_distribution_backfill {
-        await_worker_task(
-            "conventional_fee_distribution_backfill",
-            conventional_fee_distribution_backfill,
-        )
-        .await;
-    }
-    if let Some(transaction_component_backfill) = transaction_component_backfill {
-        await_worker_task(
-            "transaction_component_backfill",
-            transaction_component_backfill,
-        )
-        .await;
-    }
-}
-
-const fn explorer_views_start_backfills(explorer_views: bool) -> bool {
-    explorer_views
-}
-
-fn record_explorer_views_admitted(admitted: bool) {
-    metrics::gauge!("zinder_explorer_views_admitted").set(if admitted { 1.0 } else { 0.0 });
-}
-
-/// Retries the canonical secondary open until the writer publishes a READY
-/// primary or the runtime is cancelled.
-async fn open_canonical_secondary_when_published(
-    spec: &MaterializedViewPlaneSpec,
-    cancel: &CancellationToken,
-) -> Option<RocksDbCanonicalSecondary> {
-    let mut waiting_logged = false;
-    loop {
-        match RocksDbCanonicalSecondary::open_ready(
-            &spec.storage_path,
-            &spec.secondary_path,
-            &spec.activations,
-            zinder_store::CanonicalStoreRequirements::for_blob_retention(spec.raw_blob_retention),
-            spec.reorg_policy,
-            spec.canonical_rocksdb_budget,
-        ) {
-            Ok(canonical) => {
-                tracing::info!(
-                    target: "zinder::ingest",
-                    event = "materialized_view_canonical_secondary_opened",
-                    storage_path = %spec.storage_path.display(),
-                    secondary_path = %spec.secondary_path.display(),
-                    "materialized-view plane opened its canonical secondary"
-                );
-                return Some(canonical);
-            }
-            Err(error) if !waiting_logged => {
-                waiting_logged = true;
-                tracing::info!(
-                    target: "zinder::ingest",
-                    event = "materialized_view_canonical_secondary_unavailable",
-                    error = %error,
-                    retry_interval_seconds = CANONICAL_SECONDARY_OPEN_RETRY_INTERVAL.as_secs(),
-                    "waiting for the canonical writer to publish a ready store before building materialized views"
-                );
-            }
-            Err(_) => {}
-        }
-        tokio::select! {
-            () = cancel.cancelled() => return None,
-            () = tokio::time::sleep(CANONICAL_SECONDARY_OPEN_RETRY_INTERVAL) => {}
-        }
     }
 }
 
@@ -2072,17 +1707,13 @@ mod tests {
     use tokio::task::JoinHandle;
     use tokio_util::sync::CancellationToken;
 
-    use crate::{
-        CanonicalFollowError, CanonicalReorgWindowExceeded, CanonicalWriterError,
-        HistoricalWorkGate,
-    };
+    use crate::{CanonicalFollowError, CanonicalReorgWindowExceeded, CanonicalWriterError};
     use zinder_source::NodeCapability;
 
     use super::{
-        CanonicalControlTasks, MaterializedViewPlaneSpec, NodeCapabilities, ZebraJsonRpcSource,
-        coordinate_canonical_writer_lifecycle, explorer_views_start_backfills,
-        materialized_view_secondary_path, require_ingest_node_capabilities,
-        run_materialized_view_plane, supervise_canonical_writer, writer_readiness_for,
+        CanonicalControlTasks, NodeCapabilities, ZebraJsonRpcSource,
+        coordinate_canonical_writer_lifecycle, require_ingest_node_capabilities,
+        supervise_canonical_writer, writer_readiness_for,
     };
 
     fn writer_readiness() -> (zinder_runtime::Readiness, zinder_runtime::ComposedReadiness) {
@@ -2228,7 +1859,6 @@ source = "zebra-json-rpc"
                 budget(256),
                 budget(256),
             ),
-            ("explorer_views = true", "", None, None),
         ];
         let core_bounded_workers = std::num::NonZeroU32::new(
             std::thread::available_parallelism()
@@ -2392,64 +2022,6 @@ source = "zebra-json-rpc"
                 .contains("source fetch watermark 134217728 is below maximum response 268435456"),
             "{refusal}"
         );
-    }
-
-    #[test]
-    fn explorer_views_task_composition_matches_admission() {
-        assert!(!explorer_views_start_backfills(false));
-        assert!(explorer_views_start_backfills(true));
-    }
-
-    #[tokio::test]
-    async fn disabled_explorer_views_leaves_storage_and_readiness_untouched()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let temporary = tempdir()?;
-        let storage_path = temporary.path().join("canonical");
-        let materialized_view_path =
-            zinder_materialized_views::MaterializedViewStore::path_for_canonical(&storage_path);
-        fs::create_dir_all(&materialized_view_path)?;
-        let sentinel_path = materialized_view_path.join("disabled-sentinel");
-        fs::write(&sentinel_path, b"leave this store untouched")?;
-        let (readiness, composed) = writer_readiness();
-        let spec = MaterializedViewPlaneSpec {
-            explorer_views: false,
-            secondary_path: materialized_view_secondary_path(&storage_path),
-            storage_path,
-            canonical_rocksdb_budget: zinder_store::RocksDbResourceBudget::for_local_tests(),
-            materialized_view_rocksdb_budget: zinder_store::RocksDbResourceBudget::for_local_tests(
-            ),
-            activations: Arc::new(zinder_core::NetworkUpgradeActivations::empty(
-                zinder_core::Network::ZcashRegtest,
-            )),
-            raw_blob_retention: zinder_store::RawBlobRetention::None,
-            reorg_policy: zinder_store::CanonicalReorgPolicy::new(100)?,
-            chain_event_retention_window: None,
-            cursor_at_risk_warning: std::time::Duration::from_mins(1),
-            volume_space_guard: None,
-        };
-
-        run_materialized_view_plane(
-            spec,
-            readiness.clone(),
-            HistoricalWorkGate::new(composed),
-            CancellationToken::new(),
-        )
-        .await;
-
-        let report = readiness.report();
-        assert_eq!(
-            report.materialized_view_identities,
-            [] as [std::string::String; 0]
-        );
-        assert!(materialized_view_path.is_dir());
-        assert_eq!(fs::read(&sentinel_path)?, b"leave this store untouched");
-        assert!(
-            !temporary
-                .path()
-                .join("canonical.materialized-view-secondary")
-                .exists()
-        );
-        Ok(())
     }
 
     fn reorg_window_exceeded_writer_outcome() -> Result<(), CanonicalWriterError> {

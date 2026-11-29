@@ -49,12 +49,6 @@ pub struct IngestSection {
     /// Canonical source-adapter selector (`zebra-json-rpc` or `zebra-indexer-grpc`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
-    /// Whether the bundled Explorer materialized-view workload is requested.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub explorer_views: Option<bool>,
-    /// Available bytes on the store volume below which Explorer view replay pauses. Zero disables.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub explorer_views_min_free_bytes: Option<u64>,
     /// Reorg-window depth below the upstream tip for settlement.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reorg_window_blocks: Option<u32>,
@@ -95,8 +89,6 @@ impl IngestSection {
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.source.is_none()
-            && self.explorer_views.is_none()
-            && self.explorer_views_min_free_bytes.is_none()
             && self.reorg_window_blocks.is_none()
             && self.phase_classification.is_empty()
             && self.construction.is_empty()
@@ -610,6 +602,23 @@ impl ExplorerSection {
             && self.bearer_token.is_none()
             && self.wallet_query_endpoint.is_defaulted()
             && self.trust_proxy_client_address.is_none()
+    }
+}
+
+/// Raw `[materializer]` configuration section.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MaterializerSection {
+    /// Available bytes on the store volume below which view work pauses. Zero disables.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_free_bytes: Option<u64>,
+}
+
+impl MaterializerSection {
+    /// Reports whether every field in `[materializer]` is unset.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.min_free_bytes.is_none()
     }
 }
 

@@ -44,7 +44,6 @@ path = "$canonical"
 raw_blob_policy = "none"
 [ingest]
 source = "zebra-json-rpc"
-explorer_views = false
 reorg_window_blocks = $reorg
 [ingest.run_overrides]
 coverage = "wallet-serving"
