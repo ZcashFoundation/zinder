@@ -3,7 +3,9 @@
     reason = "Integration test names describe the behavior under test."
 )]
 
+mod bounded_ranges;
 mod range_admission;
+mod range_rewind;
 
 use std::{
     convert::Infallible,

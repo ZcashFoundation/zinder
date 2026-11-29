@@ -17,6 +17,7 @@ pub const CHAIN_EVENT_FAMILY_HEADER: &str = "zinder-chain-event-family";
 mod activation_schedule;
 mod canonical_store_damaged;
 mod canonical_writer_fence;
+mod compact_range_settled_tip;
 mod explorer_field_path;
 mod node_retained_history;
 mod privacy_shape;
@@ -31,6 +32,11 @@ pub use activation_schedule::{
 };
 pub use canonical_store_damaged::{canonical_store_damaged_detail, canonical_store_damaged_pool};
 pub use canonical_writer_fence::canonical_writer_fence_message;
+pub use compact_range_settled_tip::{
+    COMPACT_RANGE_SETTLED_TIP_HASH_KEY, COMPACT_RANGE_SETTLED_TIP_HEIGHT_KEY,
+    CompactRangeSettledTipError, decode_compact_range_settled_tip,
+    encode_compact_range_settled_tip,
+};
 pub use explorer_field_path::{
     OVERVIEW_MEMPOOL_EVENTS_FIELD_PATH, OVERVIEW_MEMPOOL_FIELD_PATH,
     OVERVIEW_VALUE_POOLS_FIELD_PATH, TRANSPARENT_OUTPUT_SPENT_BY_FIELD_PATH,

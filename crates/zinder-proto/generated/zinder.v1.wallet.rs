@@ -419,6 +419,10 @@ pub struct CompactTransparentOutput {
     pub script_pub_key: ::prost::alloc::vec::Vec<u8>,
 }
 /// Inclusive compact block range in the direction of the requested endpoints.
+///
+/// A server that advertises `wallet.read.wide_compact_block_range_v1` accepts
+/// any range inside retained history up to the visible tip. Other servers
+/// refuse a range wider than 1,000 blocks with `BLOCK_RANGE_TOO_LARGE`.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CompactBlocksInRangeRequest {
@@ -660,9 +664,18 @@ pub struct TransactionStatusResponse {
 ///
 /// The server sends exactly one `header` message first, then one `item`
 /// message per block in requested height order, from `start_height` through
-/// `end_height`. The header carries the single chain epoch that answers the
-/// whole range; items carry no per-block epoch. A consumer reads the epoch once
-/// and binds every later block to it.
+/// `end_height`. The header carries the chain epoch that opened the range;
+/// items carry no per-block epoch. A consumer reads the epoch once and binds
+/// every later block to it. Blocks at or below the header's settled tip never
+/// change, so the server can read them after that epoch is replaced. Every
+/// block above it matches the block the header epoch served, or the stream
+/// ends with `CHAIN_EPOCH_PIN_UNAVAILABLE` after the blocks already sent. Its
+/// `ErrorInfo` metadata then repeats the header's settled tip
+/// (`settled_tip_height`, `settled_tip_hash`) as a settlement cutoff, not as
+/// the last block sent. Sent blocks at or below the cutoff stay valid; a reorg
+/// can have replaced sent blocks above it. A client keeps the former, discards
+/// the latter, and reads every requested height it did not keep from a newer
+/// epoch.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CompactBlocksInRangeChunk {
@@ -683,7 +696,8 @@ pub mod compact_blocks_in_range_chunk {
         Item(super::CompactBlock),
     }
 }
-/// Inclusive range of shielded nullifier blocks in endpoint order.
+/// Inclusive range of shielded nullifier blocks in endpoint order, at most
+/// 1,000 blocks.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CompactNullifiersInRangeRequest {
@@ -741,6 +755,10 @@ pub struct CompactBlockNullifiers {
     pub transactions: ::prost::alloc::vec::Vec<CompactTransactionNullifiers>,
 }
 /// One leading chain view followed by one nullifier block per height.
+///
+/// Every block comes from the header epoch, which answers the whole range
+/// until it leaves retention; then the stream ends with
+/// `CHAIN_EPOCH_PIN_UNAVAILABLE` after the blocks already sent.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CompactNullifiersInRangeChunk {
@@ -2280,7 +2298,9 @@ pub mod wallet_query_client {
             self.inner.unary(req, path, codec).await
         }
         /// Stream compact blocks for an inclusive height range: one leading
-        /// `ChainView` header, then one compact block per height.
+        /// `ChainView` header, then one compact block per height. With
+        /// `wallet.read.wide_compact_block_range_v1`, one call covers any range of
+        /// retained history up to the visible tip.
         pub async fn compact_blocks_in_range(
             &mut self,
             request: impl tonic::IntoRequest<super::CompactBlocksInRangeRequest>,
@@ -2983,7 +3003,9 @@ pub mod wallet_query_server {
             + std::marker::Send
             + 'static;
         /// Stream compact blocks for an inclusive height range: one leading
-        /// `ChainView` header, then one compact block per height.
+        /// `ChainView` header, then one compact block per height. With
+        /// `wallet.read.wide_compact_block_range_v1`, one call covers any range of
+        /// retained history up to the visible tip.
         async fn compact_blocks_in_range(
             &self,
             request: tonic::Request<super::CompactBlocksInRangeRequest>,

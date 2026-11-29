@@ -58,24 +58,36 @@ than the wire disposition:
 | `RetryPolicy` | What to do |
 | --- | --- |
 | `RetryWithBackoff` | Retry with exponential backoff. |
-| `RefreshChainEpoch` | Read the current epoch again and restart the whole epoch-bound operation. Retrying the same pinned request cannot succeed. |
+| `RefreshChainEpoch` | Read the current epoch again and restart the whole epoch-bound operation. Retrying the same pinned request fails again, or, while the server still retains that epoch, can serve a branch a reorg replaced. |
 | `RestartFromEarliestRetained` | Resubscribe to chain events from the earliest retained event and rebuild derived state from there. |
 | `RefreshMempoolSnapshot` | Discard the expired cursor and any partial snapshot. Start a new mempool snapshot and subscribe from its events resume cursor. |
 | `OperatorActionRequired` | Alert an operator. Do not retry until the deployment changes. |
 | `ClientError` | Fix the request. |
 
 ```rust
-use zinder_client::RetryPolicy;
+use zinder_client::{IndexerError, RetryPolicy};
 
 match error.retry_policy() {
     RetryPolicy::RetryWithBackoff => retry_with_backoff(),
-    RetryPolicy::RefreshChainEpoch => restart_at_current_epoch(),
+    RetryPolicy::RefreshChainEpoch => {
+        if let IndexerError::CompactRangeInterrupted { cause, .. } = &error
+            && cause.retry_policy() == RetryPolicy::RetryWithBackoff
+        {
+            back_off();
+        }
+        // A compact range keeps its sent blocks at or below
+        // `error.compact_range_settled_tip()` and reads the rest, or
+        // discards them all when it returns `None`.
+        restart_at_current_epoch();
+    }
     RetryPolicy::RestartFromEarliestRetained => resubscribe_from_earliest(),
     RetryPolicy::RefreshMempoolSnapshot => restart_mempool_snapshot(),
     RetryPolicy::ClientError => fix_request(),
     _ => alert_operator(),
 }
 ```
+
+`IndexerError::CompactRangeInterrupted` reports `RefreshChainEpoch` when its cause can be retried, even when the cause alone would report `RetryWithBackoff`: a range that sent blocks above its settled tip cannot safely retry the same pinned request, because that epoch can still serve a branch a reorg replaced while it is retained. Back off first when the cause asks for it. A terminal cause keeps its policy, such as `ClientError` for a broken stream contract; handle that nested contract error exactly as a bare `MalformedResponse` and keep none of the range's blocks, which is why `compact_range_settled_tip()` returns `None` for it. [Resume a range on one branch](../architecture/wallet-data-plane.md#resume-a-range-on-one-branch) gives the resume rule.
 
 The client converts known reason strings to `ErrorReason` variants and keeps
 unknown ones as `ErrorReason::Unknown(String)`. For an unknown reason, it
@@ -94,7 +106,7 @@ disposition and the Rust client's policy.
 | Reason | Meaning |
 | --- | --- |
 | `INVALID_BLOCK_RANGE` | `start_height` is above `end_height`. |
-| `BLOCK_RANGE_TOO_LARGE` | A compact-block or full-block range asks for more than 1,000 blocks. |
+| `BLOCK_RANGE_TOO_LARGE` | A `CompactNullifiersInRange` or `FullBlocksInRange` range asks for more than 1,000 blocks, or a `CompactBlocksInRange` range does on a server that does not advertise `wallet.read.wide_compact_block_range_v1`. |
 | `SUBTREE_ROOT_RANGE_TOO_LARGE` | `max_entries` is above 1,024. |
 | `TRANSPARENT_OUTPOINT_COUNT_OUT_OF_RANGE` | A `TransparentOutpointSpendStatus` request has no outpoints or more than 1,024. |
 | `TRANSPARENT_BALANCE_ADDRESS_COUNT_EXCEEDED` | A lightwalletd transparent balance request has no addresses or more than 256. |
@@ -120,7 +132,7 @@ with a `type` and `subject`.
 | `CHAIN_EVENT_CURSOR_EXPIRED` | The cursor is older than retained chain events. Client policy: `RestartFromEarliestRetained`. |
 | `MEMPOOL_EVENT_CURSOR_EXPIRED` | The event cursor is older than retained mempool events. The client reports `RefreshMempoolSnapshot`. |
 | `SNAPSHOT_PAGE_CURSOR_EXPIRED` | The snapshot page cursor is ahead of the writer’s applied events, or its pinned multi-page snapshot is no longer retained after the writer’s applied events moved on. The client reports `RefreshMempoolSnapshot`. |
-| `CHAIN_EPOCH_PIN_UNAVAILABLE` | The pinned epoch is no longer retained. A `TransparentAddressUnspentOutputs` or `FullBlocksInRange` stream can also end with it after sending items, when its serving pair is released or replaced. `ExplorerQuery` methods whose pin the wallet reader resolves return it for the same pins. `BlockTransactions` and the block-production methods return `EXPLORER_PRECONDITION_UNSATISFIED` instead ([Explorer epoch pins](../architecture/explorer-plane.md#epoch-pins)). Discard the partial result and read again at a newer epoch. Client policy: `RefreshChainEpoch`. |
+| `CHAIN_EPOCH_PIN_UNAVAILABLE` | The pinned epoch is no longer retained. `ExplorerQuery` methods whose pin the wallet reader resolves return it for the same pins. `BlockTransactions` and the block-production methods return `EXPLORER_PRECONDITION_UNSATISFIED` instead ([Explorer epoch pins](../architecture/explorer-plane.md#epoch-pins)). A `TransparentAddressUnspentOutputs` or `FullBlocksInRange` stream can also end with it after sending items, when its serving pair is released or replaced; discard the partial result and read again at a newer epoch. A `CompactNullifiersInRange` stream ends with it after sending items when its epoch leaves retention; it sent only blocks of its header epoch, so resume it from the header's settled tip. A `CompactBlocksInRange` stream ends with it after sending items only when blocks above its header's settled tip changed, and its metadata then repeats that settled tip as `settled_tip_height` and `settled_tip_hash`. For either range, the settled tip is a settlement cutoff, not the last block sent: keep the sent blocks at or below it, discard the sent blocks above it, and read every requested height you did not keep at a newer epoch, as [Resume a range on one branch](../architecture/wallet-data-plane.md#resume-a-range-on-one-branch) describes. `zinder-client` reports a range that ends this way as `IndexerError::CompactRangeEpochUnavailable`. Client policy: `RefreshChainEpoch`. |
 | `SCHEMA_MISMATCH` | The store's schema does not match the running binary. |
 | `SCHEMA_TOO_NEW` | A newer Zinder wrote the store. Rolling back is unsafe. |
 | `REORG_WINDOW_EXCEEDED` | A reorg went deeper than the reorg window, and the writer is parked until an operator reconciles it. Native query also sends it as the last item of open `ChainEvents` and `MempoolEvents` streams. Metadata: `readiness_cause`, `replacement_depth_blocks`, `reorg_window_blocks`, `covered_depth_blocks`. |

@@ -36,6 +36,21 @@ pub const WALLET_READ_COMPACT_BLOCK_AT_V2: &str = "wallet.read.compact_block_at_
 pub const WALLET_READ_COMPACT_BLOCK_RANGE_V2: &str = "wallet.read.compact_block_range_v2";
 /// Descending ranges and pool selection on `WalletQuery.CompactBlocksInRange`.
 pub const WALLET_READ_COMPACT_BLOCK_RANGE_V3: &str = "wallet.read.compact_block_range_v3";
+/// Ranges of any width up to the visible tip on
+/// `WalletQuery.CompactBlocksInRange`.
+///
+/// Since contract revision 17, one call streams every requested height of
+/// retained history. Heights at or below the header epoch's settled tip are
+/// immutable and are read from whichever serving view is current; heights
+/// above it must match the block hashes the header epoch served, or the
+/// stream ends with `CHAIN_EPOCH_PIN_UNAVAILABLE` after the blocks it has
+/// already sent, repeating the header's settled tip as a settlement cutoff
+/// through [`crate::wire::COMPACT_RANGE_SETTLED_TIP_HEIGHT_KEY`] and
+/// [`crate::wire::COMPACT_RANGE_SETTLED_TIP_HASH_KEY`]. Sent blocks above the
+/// cutoff can belong to a replaced branch. A server without this
+/// capability refuses a range wider than
+/// [`crate::BOUNDED_RANGE_MAX_BLOCKS`] with `BLOCK_RANGE_TOO_LARGE`.
+pub const WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1: &str = "wallet.read.wide_compact_block_range_v1";
 /// Capability advertised for `WalletQuery.CompactNullifiersInRange`.
 pub const WALLET_READ_COMPACT_NULLIFIER_RANGE_V1: &str = "wallet.read.compact_nullifier_range_v1";
 /// Capability advertised for `WalletQuery.StandardFee`.
@@ -765,6 +780,12 @@ pub const CAPABILITIES: &[CapabilitySpec] = &[
     ),
     CapabilitySpec::new(
         WALLET_READ_COMPACT_BLOCK_RANGE_V3,
+        CapabilitySurface::Wallet,
+        Some("zinder.v1.wallet.WalletQuery.CompactBlocksInRange"),
+        AdvertisePolicy::AlwaysOn,
+    ),
+    CapabilitySpec::new(
+        WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1,
         CapabilitySurface::Wallet,
         Some("zinder.v1.wallet.WalletQuery.CompactBlocksInRange"),
         AdvertisePolicy::AlwaysOn,

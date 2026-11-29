@@ -660,8 +660,14 @@ pub trait WalletQueryApi: Send + Sync + 'static {
     }
 }
 
-/// Default maximum compact-block count returned by one range call.
-pub const DEFAULT_MAX_COMPACT_BLOCK_RANGE: NonZeroU32 = NonZeroU32::MIN.saturating_add(999);
+/// Maximum compact-block count of one bounded range read.
+///
+/// It bounds the in-process [`WalletQueryApi::compact_blocks_in_range`] read,
+/// which holds its whole range in memory, and `CompactNullifiersInRange`.
+/// `CompactBlocksInRange` streams wider ranges on a query that advertises
+/// `wallet.read.wide_compact_block_range_v1`. The value is the protocol's
+/// [`zinder_proto::BOUNDED_RANGE_MAX_BLOCKS`].
+pub const DEFAULT_MAX_COMPACT_BLOCK_RANGE: NonZeroU32 = zinder_proto::BOUNDED_RANGE_MAX_BLOCKS;
 
 /// Stored compact-block bytes one read of a compact-block stream keeps.
 ///
@@ -677,8 +683,9 @@ pub const COMPACT_BLOCK_STREAM_CHANNEL_CAPACITY: usize = 16;
 ///
 /// Sized to one wallet initial-scan batch so a 1000-block window is a single
 /// stream. The range is served demand-driven, so this bounds request width,
-/// not memory.
-pub const DEFAULT_MAX_FULL_BLOCK_RANGE: NonZeroU32 = NonZeroU32::MIN.saturating_add(999);
+/// not memory. The value is the protocol's
+/// [`zinder_proto::BOUNDED_RANGE_MAX_BLOCKS`].
+pub const DEFAULT_MAX_FULL_BLOCK_RANGE: NonZeroU32 = zinder_proto::BOUNDED_RANGE_MAX_BLOCKS;
 
 /// Blocks read per store multi-get while streaming a full-block range.
 ///
@@ -784,6 +791,7 @@ fn query_error_class(error: Option<&QueryError>) -> &'static str {
         }
         Some(QueryError::InvalidAddress { .. }) => "invalid_address",
         Some(QueryError::ChainEpochPinUnavailable { .. }) => "chain_epoch_pin_unavailable",
+        Some(QueryError::CompactRangeEpochUnavailable { .. }) => "compact_range_epoch_unavailable",
         Some(QueryError::CanonicalHistoryUnavailable { .. }) => "canonical_history_unavailable",
         Some(QueryError::UnsupportedChainEvent { .. }) => "unsupported_chain_event",
         Some(QueryError::UnsupportedBlockSelector { .. }) => "unsupported_block_selector",
@@ -1322,6 +1330,25 @@ pub enum QueryError {
         chain_epoch_id: ChainEpochId,
     },
 
+    /// A compact-block range met requested blocks above its header epoch's
+    /// settled tip that the current chain no longer holds.
+    ///
+    /// `settled_tip` is the header epoch's settlement cutoff, not the last
+    /// block the range sent. Every later epoch keeps it and every block below
+    /// it, while blocks the range sent above it may belong to a replaced
+    /// branch. It travels as `CHAIN_EPOCH_PIN_UNAVAILABLE` with the settled
+    /// tip in `ErrorInfo` metadata.
+    #[error(
+        "chain epoch {chain_epoch_id:?} no longer matches the current chain above its settled height {}",
+        settled_tip.height.value()
+    )]
+    CompactRangeEpochUnavailable {
+        /// Header epoch of the range.
+        chain_epoch_id: ChainEpochId,
+        /// Header epoch's settled tip.
+        settled_tip: BlockId,
+    },
+
     /// The store's retained canonical history starts after a checkpoint, so a
     /// transaction or transparent outpoint lookup that missed cannot prove
     /// its subject absent.
@@ -1572,7 +1599,9 @@ impl zinder_proto::BoundaryError for QueryError {
                 ErrorReason::EndpointCapabilityUnavailable
             }
             Self::ChainEventCursorExpired { .. } => ErrorReason::ChainEventCursorExpired,
-            Self::ChainEpochPinUnavailable { .. } => ErrorReason::ChainEpochPinUnavailable,
+            Self::ChainEpochPinUnavailable { .. } | Self::CompactRangeEpochUnavailable { .. } => {
+                ErrorReason::ChainEpochPinUnavailable
+            }
             Self::CanonicalHistoryUnavailable { .. } => ErrorReason::CanonicalHistoryUnavailable,
             Self::ArtifactUnavailable { .. } => ErrorReason::ArtifactUnavailable,
             Self::CompactBlockPayloadMalformed { .. } => ErrorReason::CompactBlockPayloadMalformed,
@@ -1637,7 +1666,7 @@ fn validate_subtree_root_range(subtree_root_range: SubtreeRootRange) -> Result<(
     clippy::cast_possible_truncation,
     reason = "zinder-core rejects targets with pointer widths below 32 bits"
 )]
-const fn u32_to_usize(count: u32) -> usize {
+pub(crate) const fn u32_to_usize(count: u32) -> usize {
     count as usize
 }
 
