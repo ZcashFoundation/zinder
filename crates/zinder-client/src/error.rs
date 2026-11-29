@@ -9,7 +9,7 @@ use zinder_core::{BlockHeight, BlockId, Network};
 #[cfg(feature = "remote")]
 use zinder_proto::wire::{decode_compact_range_final_block, decode_reorg_window_exceeded_metadata};
 
-use crate::ErrorReason;
+use crate::{CompactBlockSyncCheckpoint, ErrorReason};
 
 /// Renders [`IndexerError::ReorgWindowExceeded`] from whichever details the
 /// server reported; servers that predate a field omit it.
@@ -68,9 +68,11 @@ pub enum RetryPolicy {
     /// reorg window exceeded, schema mismatch, broadcast disabled. Clients
     /// must not retry without manual reconfiguration.
     OperatorActionRequired,
-    /// The client must change the request or reconcile local state before
-    /// retrying. Retrying the same input will fail again.
+    /// The request itself is malformed or out of bounds. Clients fix the
+    /// request and re-issue; retrying the same input will fail again.
     ClientError,
+    /// Roll back derived wallet state before resuming compact-block sync.
+    RewindLocalState,
 }
 
 /// Recovery position for an expired chain-event cursor.
@@ -116,9 +118,19 @@ pub enum IndexerError {
     CompactBlockSyncRewindRequired {
         /// Last applied block before the rewind.
         last_applied: BlockId,
-        /// Block to keep after rolling back. The next sync verifies it against
-        /// the refreshed epoch. If absent, rebuild from a trusted starting point.
-        rewind_to: Option<BlockId>,
+        /// Checkpoint to persist with the rolled-back wallet state. Keep its block
+        /// and discard derived changes above it. If absent, restore the trusted
+        /// state preceding the original range and resume it with no checkpoint.
+        rewind_to: Option<Box<CompactBlockSyncCheckpoint>>,
+    },
+
+    /// The refreshed reader cannot honor the wallet's already applied settlement.
+    #[error("compact-block sync serving basis changed from {protected:?} to {observed:?}")]
+    CompactBlockSyncBasisChanged {
+        /// Highest applied block previously reported as settled.
+        protected: BlockId,
+        /// Refreshed reader's settlement cutoff.
+        observed: BlockId,
     },
 
     /// The compact-block sync target is ahead of the refreshed chain.
@@ -128,7 +140,7 @@ pub enum IndexerError {
         visible_tip.value()
     )]
     CompactBlockSyncTargetNotVisible {
-        /// Last height the wallet asked to sync.
+        /// Height the reader must make visible to sync or verify the saved checkpoint.
         target: BlockHeight,
         /// Highest height currently available. Higher requested heights remain pending.
         visible_tip: BlockHeight,
@@ -405,6 +417,7 @@ impl IndexerError {
             Self::RemoteFailure { reason, .. } => Some(reason.clone()),
             Self::NoVisibleChainEpoch
             | Self::CompactBlockSyncRewindRequired { .. }
+            | Self::CompactBlockSyncBasisChanged { .. }
             | Self::CompactBlockSyncTargetNotVisible { .. }
             | Self::NotFound { .. }
             | Self::TransactionAbsenceUnverified { .. }
@@ -440,14 +453,16 @@ impl IndexerError {
             | Self::BlockingTaskFailed { .. } => RetryPolicy::RetryWithBackoff,
             Self::RemoteFailure { retry_policy, .. } => *retry_policy,
             Self::ReorgWindowExceeded { .. }
+            | Self::CompactBlockSyncBasisChanged { .. }
             | Self::CanonicalHistoryUnavailable { .. }
             | Self::TransactionAbsenceUnverified { .. }
             | Self::FailedPrecondition { .. }
             | Self::DataLoss { .. }
             | Self::NetworkMismatch { .. } => RetryPolicy::OperatorActionRequired,
-            Self::InvalidRequest { .. }
-            | Self::MalformedResponse { .. }
-            | Self::CompactBlockSyncRewindRequired { .. } => RetryPolicy::ClientError,
+            Self::CompactBlockSyncRewindRequired { .. } => RetryPolicy::RewindLocalState,
+            Self::InvalidRequest { .. } | Self::MalformedResponse { .. } => {
+                RetryPolicy::ClientError
+            }
         }
     }
 

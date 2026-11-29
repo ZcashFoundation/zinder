@@ -2531,7 +2531,7 @@ where
 /// revision 17 names none, and its pinned range ends only when its epoch
 /// leaves retention, after blocks of that epoch, so the settled tip is final
 /// there too.
-fn final_block_error(error: IndexerError, final_block: BlockId) -> IndexerError {
+pub(super) fn final_block_error(error: IndexerError, final_block: BlockId) -> IndexerError {
     if matches!(error, IndexerError::ChainEpochPinUnavailable) {
         return IndexerError::CompactRangeTailChanged { final_block };
     }

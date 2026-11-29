@@ -92,7 +92,7 @@ To finish a range that stopped early, whatever the cause, such as a changed bloc
 3. Take a new snapshot and read every other requested height from it.
 
 The blocks read in step 3 come from one epoch whose chain contains the final block, so the result never mixes two branches. At most one reorg window of blocks is read again. `zinder-client` reports a changed block as `IndexerError::CompactRangeTailChanged` with the final block, checked against the header. It reports the same error when a revision 16 server ends a pinned range because its epoch left retention, since that range also sent only blocks of its header epoch.
-Use the [SDK's resumable range sync](../reference/integration-surfaces.md#beyond-the-quickstart) to refresh the epoch and continue automatically while your checkpoint is at or below the final block. If you applied blocks above it, the SDK returns a rewind point before yielding any more blocks.
+Use the [SDK's resumable range sync](../reference/integration-surfaces.md#beyond-the-quickstart) to refresh the epoch and check the last applied block by hash. If its hash still matches, the applied prefix remains on the refreshed chain. Otherwise, the SDK verifies a rewind position within the requested range when one is available.
 
 ## Full blocks
 

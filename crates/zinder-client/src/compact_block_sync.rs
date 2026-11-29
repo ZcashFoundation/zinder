@@ -5,17 +5,10 @@ use zinder_core::{
     BlockHeight, BlockHeightRange, BlockId, BlockSelector, ChainEpoch, CompactBlockArtifact,
 };
 
-use crate::{ChainIndex, IndexStream, IndexerError, RemoteChainIndex, RetryPolicy};
-
-/// Durable position of an ascending compact-block sync.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CompactBlockSyncCheckpoint {
-    /// Last compact block applied by the wallet.
-    pub block: BlockId,
-    /// Settlement cutoff of the range epoch. This can be above the last
-    /// applied block when part of the settled range is still unread.
-    pub settled_tip: BlockId,
-}
+use crate::{
+    ChainIndex, CompactBlockSyncCheckpoint, IndexStream, IndexerError, RemoteChainIndex,
+    RetryPolicy, remote::final_block_error,
+};
 
 /// Compact block and resume position delivered together by a range sync.
 #[derive(Debug)]
@@ -24,40 +17,71 @@ pub struct SyncedCompactBlock {
     pub block: CompactBlockArtifact,
     /// Resume position to persist atomically with the applied block.
     pub checkpoint: CompactBlockSyncCheckpoint,
-    /// Canonical epoch from which this block was read.
+    /// Opening epoch that binds the range. A wide stream may serve settled
+    /// blocks from later epochs. Use [`crate::ChainSnapshot`] to pair reads
+    /// that must share one epoch.
     pub chain_epoch: ChainEpoch,
 }
 
 impl RemoteChainIndex {
     /// Streams compact blocks in ascending order, resuming after a saved checkpoint.
     ///
-    /// Pass the original inclusive range and the last checkpoint committed with
-    /// wallet state. The checkpoint may also immediately precede the range.
-    /// The stream begins at the first unread height and reads up to the range
-    /// end or the selected epoch's visible tip, whichever is lower. If the target is
-    /// still ahead, the stream ends with
-    /// [`IndexerError::CompactBlockSyncTargetNotVisible`].
+    /// Pass the original inclusive range and the last checkpoint committed
+    /// with wallet state. It may immediately precede the range. The SDK starts
+    /// at the first unread height and verifies the saved block before keeping
+    /// progress, even after a clean stream end. On pin expiry or a tail change,
+    /// it refreshes the epoch and verifies the checkpoint again.
     ///
-    /// The client selects wide or bounded requests and refreshes expired pins.
-    /// When a range ends with [`IndexerError::CompactRangeTailChanged`], the
-    /// client keeps progress through the reported final block. If the last
-    /// applied block is above that boundary, the stream ends with
-    /// [`IndexerError::CompactBlockSyncRewindRequired`] before yielding more
-    /// blocks. On reconnect, the client verifies the saved block against the
-    /// refreshed epoch. A displaced block also requires a rewind. Discard
-    /// blocks and derived state above the rewind point, then resume from a
-    /// checkpoint at that block. Start the resume range at or before the
-    /// following height.
+    /// Apply each block and persist its checkpoint in one wallet transaction.
+    /// Reopening from an older checkpoint can redeliver a block. If you apply
+    /// outside that transaction, make application idempotent by block identity.
+    /// On [`IndexerError::CompactBlockSyncRewindRequired`], roll back blocks and
+    /// derived state above the returned checkpoint and save it in the same
+    /// transaction. If it is absent, restore trusted state preceding the range
+    /// and resume with no checkpoint. Pass the same range on resume.
     ///
-    /// An inverted range yields an empty stream without an RPC. A checkpoint
-    /// at or beyond the range end is still checked. A clean end confirms the
-    /// range for the epoch that served it. The next sync verifies the saved
-    /// checkpoint again. After an interruption or terminal error, pass the
-    /// last durably applied checkpoint to a new stream. RPCs start when the
-    /// stream is polled.
+    /// [`IndexerError::CompactBlockSyncTargetNotVisible`] leaves saved progress
+    /// pending until a reader reaches the required height. If the reader
+    /// cannot honor already applied settlement, the stream returns
+    /// [`IndexerError::CompactBlockSyncBasisChanged`]. Keep the wallet's saved
+    /// state and reconnect to a reader that honors that settlement.
     ///
-    /// Use [`crate::ChainSnapshot`] when a set of reads must remain on one epoch.
-    /// Sync can advance to a new epoch while preserving the verified prefix.
+    /// An inverted range yields an empty stream. RPCs start when the stream is
+    /// polled. Use [`crate::ChainSnapshot`] for reads that must share one epoch.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use tokio_stream::StreamExt as _;
+    /// use zinder_client::{
+    ///     BlockHeightRange, CompactBlockSyncCheckpoint, IndexerError, RemoteChainIndex,
+    ///     SyncedCompactBlock,
+    /// };
+    ///
+    /// async fn sync_range<E: From<IndexerError>>(
+    ///     index: &RemoteChainIndex,
+    ///     range: BlockHeightRange,
+    ///     mut saved: Option<CompactBlockSyncCheckpoint>,
+    ///     mut apply_and_save: impl AsyncFnMut(SyncedCompactBlock) -> Result<(), E>,
+    ///     mut rewind_and_save: impl AsyncFnMut(Option<CompactBlockSyncCheckpoint>) -> Result<(), E>,
+    /// ) -> Result<(), E> {
+    ///     'resume: loop {
+    ///         let mut blocks = index.sync_compact_blocks(range, saved);
+    ///         while let Some(block) = blocks.next().await {
+    ///             match block {
+    ///                 Ok(block) => apply_and_save(block).await?,
+    ///                 Err(IndexerError::CompactBlockSyncRewindRequired { rewind_to, .. }) => {
+    ///                     saved = rewind_to.map(|checkpoint| *checkpoint);
+    ///                     rewind_and_save(saved).await?;
+    ///                     continue 'resume;
+    ///                 }
+    ///                 Err(error) => return Err(error.into()),
+    ///             }
+    ///         }
+    ///         return Ok(());
+    ///     }
+    /// }
+    /// ```
     pub fn sync_compact_blocks(
         &self,
         range: BlockHeightRange,
@@ -112,7 +136,7 @@ impl CompactBlockSync {
             .next()
             .await
             .transpose()
-            .map_err(|error| range_interrupted(error, self.checkpoint, *epoch))?;
+            .map_err(|error| range_error(error, *epoch))?;
         let Some(block) = next else {
             check_target(self.range.end, epoch.visible_tip_height)?;
             return Ok(None);
@@ -127,10 +151,15 @@ impl CompactBlockSync {
             ));
         }
         let block_id = BlockId::new(block.height(), block.block_hash());
-        let checkpoint = CompactBlockSyncCheckpoint {
-            block: block_id,
-            settled_tip: settled_tip(*epoch),
-        };
+        let checkpoint =
+            CompactBlockSyncCheckpoint {
+                range_start: self.range.start,
+                block: block_id,
+                settled_tip: settled_tip(*epoch),
+                previous_block: block.height().value().checked_sub(1).map(|height| {
+                    BlockId::new(BlockHeight::new(height), block.previous_block_hash())
+                }),
+            };
         self.checkpoint = Some(checkpoint);
         Ok(Some(SyncedCompactBlock {
             block,
@@ -140,6 +169,14 @@ impl CompactBlockSync {
     }
 
     async fn open_range(&mut self) -> Result<(), IndexerError> {
+        if self
+            .checkpoint
+            .is_some_and(|checkpoint| self.range.start < checkpoint.range_start)
+        {
+            return Err(IndexerError::invalid_request(
+                "compact-block sync range begins before the saved start height",
+            ));
+        }
         let start = self
             .checkpoint
             .map_or(Some(self.range.start), |checkpoint| {
@@ -153,7 +190,7 @@ impl CompactBlockSync {
 
         let epoch = self.index.current_epoch().await?;
         if let Some(checkpoint) = self.checkpoint {
-            Self::verify_checkpoint(&self.index, checkpoint, epoch).await?;
+            Self::verify_checkpoint(&self.index, self.range.start, checkpoint, epoch).await?;
         }
 
         let end = self.range.end.min(epoch.visible_tip_height);
@@ -163,7 +200,7 @@ impl CompactBlockSync {
                 .index
                 .compact_blocks_in_range(range, Some(epoch.id))
                 .await
-                .map_err(|error| range_interrupted(error, self.checkpoint, epoch))?;
+                .map_err(|error| range_error(error, epoch))?;
             self.active = Some((epoch, blocks));
         } else {
             check_target(self.range.end, epoch.visible_tip_height)?;
@@ -173,30 +210,57 @@ impl CompactBlockSync {
 
     async fn verify_checkpoint(
         index: &RemoteChainIndex,
+        first: BlockHeight,
         checkpoint: CompactBlockSyncCheckpoint,
         epoch: ChainEpoch,
     ) -> Result<(), IndexerError> {
         let applied = checkpoint.block;
-        let anchor = checkpoint.settled_tip;
+        check_target(applied.height, epoch.visible_tip_height)?;
+
+        let protected = if checkpoint.settled_tip.height <= applied.height {
+            checkpoint.settled_tip
+        } else {
+            applied
+        };
+        let observed = settled_tip(epoch);
+        let basis_changed = || IndexerError::CompactBlockSyncBasisChanged {
+            protected,
+            observed,
+        };
         let applied_is_canonical = Self::is_canonical(index, applied, epoch).await?;
-        let basis_changed =
-            epoch.settled_tip_height <= anchor.height && settled_tip(epoch) != anchor;
-        if applied_is_canonical && !basis_changed {
+        if observed.height < protected.height
+            || (observed.height == protected.height && observed != protected)
+        {
+            return Err(basis_changed());
+        }
+        if applied_is_canonical {
             return Ok(());
+        }
+        if protected == applied || !Self::is_canonical(index, protected, epoch).await? {
+            return Err(basis_changed());
         }
 
-        let has_earlier_anchor = anchor.height < applied.height;
-        let anchor_is_canonical = if anchor == applied {
-            applied_is_canonical
+        let rewind = if let Some(previous) = checkpoint.previous_block
+            && previous.height.next() == Some(applied.height)
+            && previous.height >= first
+            && previous.height >= protected.height
+            && (previous == protected || Self::is_canonical(index, previous, epoch).await?)
+        {
+            Some(previous)
         } else {
-            (basis_changed || has_earlier_anchor)
-                && Self::is_canonical(index, anchor, epoch).await?
+            (protected.height >= first).then_some(protected)
         };
-        if applied_is_canonical && anchor_is_canonical {
-            return Ok(());
-        }
-        Err(checkpoint
-            .rewind_required((has_earlier_anchor && anchor_is_canonical).then_some(anchor)))
+        Err(IndexerError::CompactBlockSyncRewindRequired {
+            last_applied: applied,
+            rewind_to: rewind.map(|block| {
+                Box::new(CompactBlockSyncCheckpoint {
+                    range_start: first,
+                    block,
+                    settled_tip: observed,
+                    previous_block: None,
+                })
+            }),
+        })
     }
 
     async fn is_canonical(
@@ -204,7 +268,7 @@ impl CompactBlockSync {
         block: BlockId,
         epoch: ChainEpoch,
     ) -> Result<bool, IndexerError> {
-        if block.height >= epoch.visible_tip_height {
+        if block.height == epoch.visible_tip_height {
             return Ok(block == BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash));
         }
         if block.height == epoch.settled_tip_height {
@@ -217,39 +281,13 @@ impl CompactBlockSync {
     }
 }
 
-impl CompactBlockSyncCheckpoint {
-    const fn rewind_required(self, rewind_to: Option<BlockId>) -> IndexerError {
-        IndexerError::CompactBlockSyncRewindRequired {
-            last_applied: self.block,
-            rewind_to,
-        }
-    }
-}
-
 const fn settled_tip(epoch: ChainEpoch) -> BlockId {
     BlockId::new(epoch.settled_tip_height, epoch.settled_tip_hash)
 }
 
-fn range_interrupted(
-    error: IndexerError,
-    checkpoint: Option<CompactBlockSyncCheckpoint>,
-    epoch: ChainEpoch,
-) -> IndexerError {
-    let IndexerError::CompactRangeTailChanged { final_block } = error else {
-        return error;
-    };
-    // The selected epoch also binds the rewind point if the error arrives
-    // before a range header.
-    if final_block != settled_tip(epoch) {
-        return IndexerError::malformed(
-            "error_info.metadata.final_block",
-            "final block differs from the selected epoch's settled tip",
-        );
-    }
-    if let Some(checkpoint) = checkpoint
-        && checkpoint.block.height > final_block.height
-    {
-        return checkpoint.rewind_required(Some(final_block));
+fn range_error(error: IndexerError, epoch: ChainEpoch) -> IndexerError {
+    if matches!(error, IndexerError::CompactRangeTailChanged { .. }) {
+        return final_block_error(error, settled_tip(epoch));
     }
     error
 }

@@ -63,6 +63,7 @@ than the wire disposition:
 | `RefreshMempoolSnapshot` | Discard the expired cursor and any partial snapshot. Start a new mempool snapshot and subscribe from its events resume cursor. |
 | `OperatorActionRequired` | Alert an operator. Do not retry until the deployment changes. |
 | `ClientError` | Fix the request. |
+| `RewindLocalState` | Roll back wallet state to the checkpoint in `CompactBlockSyncRewindRequired`. If the error carries no checkpoint, restore trusted state preceding the original range. |
 
 ```rust
 use zinder_client::RetryPolicy;
@@ -73,6 +74,7 @@ match error.retry_policy() {
     RetryPolicy::RestartFromEarliestRetained => resubscribe_from_earliest(),
     RetryPolicy::RefreshMempoolSnapshot => restart_mempool_snapshot(),
     RetryPolicy::ClientError => fix_request(),
+    RetryPolicy::RewindLocalState => rewind_wallet(error),
     _ => alert_operator(),
 }
 ```

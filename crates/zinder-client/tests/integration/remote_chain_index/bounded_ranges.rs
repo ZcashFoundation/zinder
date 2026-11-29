@@ -67,6 +67,8 @@ struct TestChain {
     fork_start: Option<u32>,
     after: TestTips,
     omit_trailers: bool,
+    wrong_cutoff: bool,
+    wrong_parent_at: Option<u32>,
 }
 
 impl TestChain {
@@ -100,15 +102,19 @@ impl TestChain {
     }
 
     fn tail_changed(&self, epoch: u64) -> Status {
-        let final_block = match self.block_id(SETTLED_TIP, epoch) {
-            Ok(final_block) => final_block,
-            Err(error) => return Status::internal(error.to_string()),
+        let hash = if self.wrong_cutoff {
+            "ff".repeat(32)
+        } else {
+            self.hash(SETTLED_TIP, epoch)
         };
         zinder_proto::status_with_reason_and_metadata(
             zinder_proto::v1::ops::ErrorReason::ChainEpochPinUnavailable,
             "the next tail block changed",
             tonic_types::ErrorDetails::new(),
-            zinder_proto::wire::encode_compact_range_final_block(final_block),
+            [
+                ("final_height".to_owned(), SETTLED_TIP.to_string()),
+                ("final_block_hash".to_owned(), hash),
+            ],
         )
     }
 
@@ -231,7 +237,11 @@ fn block_chunk(chain: &TestChain, epoch: u64, height: u32) -> wallet::CompactBlo
             wallet::CompactBlock {
                 height,
                 block_hash: chain.hash(height, epoch),
-                previous_block_hash: chain.hash(height.saturating_sub(1), epoch),
+                previous_block_hash: if chain.wrong_parent_at == Some(height) {
+                    "ff".repeat(32)
+                } else {
+                    chain.hash(height.saturating_sub(1), epoch)
+                },
                 time: height,
                 transactions: Vec::new(),
                 chain_metadata: Some(wallet::CompactChainMetadata::default()),
@@ -647,13 +657,12 @@ fn assert_chain(chain: &TestChain, blocks: &[SyncedCompactBlock], start: u32) ->
 }
 
 #[tokio::test]
-async fn compact_block_sync_rewinds_above_the_reported_final_block() -> Result<()> {
-    assert_final_block_rewind(SETTLED_TIP + 2).await?;
-    // The last applied block can still be canonical while above the final block.
-    assert_final_block_rewind(SETTLED_TIP + 5).await
+async fn compact_block_sync_rewinds_to_the_nearest_verified_saved_block() -> Result<()> {
+    assert_tail_rewind(SETTLED_TIP + 2, SETTLED_TIP).await?;
+    assert_tail_rewind(SETTLED_TIP + 4, SETTLED_TIP + 3).await
 }
 
-async fn assert_final_block_rewind(fork_start: u32) -> Result<()> {
+async fn assert_tail_rewind(fork_start: u32, expected_rewind: u32) -> Result<()> {
     let chain = TestChain {
         fork_start: Some(fork_start),
         retire_after: Some(SETTLED_TIP + 4),
@@ -674,24 +683,31 @@ async fn assert_final_block_rewind(fork_start: u32) -> Result<()> {
             Err(error) => break error,
         }
     };
-    let checkpoint = applied.last().ok_or_eyre("no blocks applied")?.checkpoint;
-    let final_block = chain.block_id(SETTLED_TIP, EPOCH_ID)?;
-    assert_eq!(checkpoint.block.height.value(), SETTLED_TIP + 4);
-    assert!(matches!(
-        rewind,
-        IndexerError::CompactBlockSyncRewindRequired { last_applied, rewind_to: Some(rewind_to) }
-            if last_applied == checkpoint.block && rewind_to == final_block
-    ));
+    assert_eq!(
+        rewind.retry_policy(),
+        zinder_client::RetryPolicy::RewindLocalState
+    );
+    let IndexerError::CompactBlockSyncRewindRequired {
+        last_applied,
+        rewind_to: Some(rewind_checkpoint),
+    } = rewind
+    else {
+        eyre::bail!("expected a checkpoint to rewind to, got {rewind:?}");
+    };
+    assert_eq!(last_applied, chain.block_id(SETTLED_TIP + 4, EPOCH_ID)?);
+    assert_eq!(
+        rewind_checkpoint.block,
+        chain.block_id(expected_rewind, EPOCH_ID + 1)?
+    );
     assert!(sync.next().await.is_none());
     assert_eq!(
         recorded(&mut requests),
         [(first, VISIBLE_TIP, Some(EPOCH_ID))]
     );
 
-    applied.retain(|block| block.block.height() <= final_block.height);
-    let rewind_checkpoint = applied.last().ok_or_eyre("no final checkpoint")?.checkpoint;
+    applied.retain(|block| block.block.height() <= rewind_checkpoint.block.height);
     let replacement: Vec<_> = index
-        .sync_compact_blocks(range, Some(rewind_checkpoint))
+        .sync_compact_blocks(range, Some(*rewind_checkpoint))
         .try_collect()
         .await?;
     applied.extend(replacement);
@@ -699,8 +715,35 @@ async fn assert_final_block_rewind(fork_start: u32) -> Result<()> {
     assert_chain(&chain, &applied, first)?;
     assert_eq!(
         recorded(&mut requests),
-        [(SETTLED_TIP + 1, VISIBLE_TIP, Some(EPOCH_ID + 1))]
+        [(expected_rewind + 1, VISIBLE_TIP, Some(EPOCH_ID + 1))]
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn compact_block_sync_keeps_canonical_tail_progress_after_a_pin_expires() -> Result<()> {
+    for wide in [false, true] {
+        let chain = TestChain {
+            fork_start: wide.then_some(SETTLED_TIP + 5),
+            retire_after: Some(SETTLED_TIP + 4),
+            ..TestChain::default()
+        };
+        let (index, mut requests) =
+            RangeEndpoint::spawn_with_chain(wide, None, chain.clone()).await?;
+        let first = SETTLED_TIP + 1;
+        let range =
+            BlockHeightRange::inclusive(BlockHeight::new(first), BlockHeight::new(VISIBLE_TIP));
+        let blocks: Vec<_> = index.sync_compact_blocks(range, None).try_collect().await?;
+        assert_eq!(blocks.len(), usize::try_from(VISIBLE_TIP - first + 1)?);
+        assert_chain(&chain, &blocks, first)?;
+        assert_eq!(
+            recorded(&mut requests),
+            [
+                (first, VISIBLE_TIP, Some(EPOCH_ID)),
+                (SETTLED_TIP + 5, VISIBLE_TIP, Some(EPOCH_ID + 1)),
+            ]
+        );
+    }
     Ok(())
 }
 
@@ -812,26 +855,25 @@ async fn compact_block_sync_verifies_old_hashes_when_settlement_advances_across_
     assert!(matches!(
         next,
         Some(Err(IndexerError::CompactBlockSyncRewindRequired { last_applied, rewind_to: Some(rewind_to) }))
-            if last_applied == checkpoint.block && rewind_to == old_final
+            if last_applied == checkpoint.block && rewind_to.block == old_final
     ));
     assert_eq!(recorded(&mut requests), Vec::<RecordedRange>::new());
     Ok(())
 }
 
 #[tokio::test]
-async fn compact_block_sync_verifies_the_saved_anchor_when_settlement_moves_back() -> Result<()> {
+async fn compact_block_sync_keeps_applied_progress_when_an_unread_anchor_changes() -> Result<()> {
     let chain = TestChain {
         fork_start: Some(SETTLED_TIP),
         after: TestTips {
-            settled: SETTLED_TIP - 5,
+            settled: SETTLED_TIP - 1,
             ..TestTips::default()
         },
         ..TestChain::default()
     };
     let (index, mut requests) = RangeEndpoint::spawn_with_chain(true, None, chain.clone()).await?;
     let height = BlockHeight::new(SETTLED_TIP - 2);
-    let range = BlockHeightRange::inclusive(height, height);
-    let checkpoint = last_checkpoint(&index, range).await?;
+    let checkpoint = last_checkpoint(&index, BlockHeightRange::inclusive(height, height)).await?;
     chain.publish();
     recorded(&mut requests);
     assert_eq!(
@@ -839,16 +881,16 @@ async fn compact_block_sync_verifies_the_saved_anchor_when_settlement_moves_back
         checkpoint.block
     );
 
-    let next = index
+    let range = BlockHeightRange::inclusive(height, BlockHeight::new(SETTLED_TIP));
+    let blocks: Vec<_> = index
         .sync_compact_blocks(range, Some(checkpoint))
-        .next()
-        .await;
-    assert!(matches!(
-        next,
-        Some(Err(IndexerError::CompactBlockSyncRewindRequired { last_applied, rewind_to: None }))
-            if last_applied == checkpoint.block
-    ));
-    assert_eq!(recorded(&mut requests), Vec::<RecordedRange>::new());
+        .try_collect()
+        .await?;
+    assert_chain(&chain, &blocks, SETTLED_TIP - 1)?;
+    assert_eq!(
+        recorded(&mut requests),
+        [(SETTLED_TIP - 1, SETTLED_TIP, Some(EPOCH_ID + 1))]
+    );
     Ok(())
 }
 
@@ -881,7 +923,7 @@ async fn compact_block_sync_checks_a_completed_checkpoint_on_the_next_sync() -> 
     assert!(matches!(
         next,
         Some(Err(IndexerError::CompactBlockSyncRewindRequired { rewind_to: Some(rewind_to), .. }))
-            if rewind_to == checkpoint.settled_tip
+            if rewind_to.block == chain.block_id(SETTLED_TIP, EPOCH_ID)?
     ));
     assert_eq!(recorded(&mut requests), Vec::<RecordedRange>::new());
     Ok(())
@@ -934,9 +976,14 @@ async fn compact_block_sync_keeps_heights_above_a_shortened_tip_pending() -> Res
 
 #[tokio::test]
 async fn compact_block_sync_reconnects_from_a_verified_checkpoint_without_trailers() -> Result<()> {
+    assert_trailerless_reconnect(SETTLED_TIP + 5).await?;
+    assert_trailerless_reconnect(SETTLED_TIP + 3).await
+}
+
+async fn assert_trailerless_reconnect(fork_start: u32) -> Result<()> {
     let chain = TestChain {
         retire_after: Some(SETTLED_TIP + 4),
-        fork_start: Some(SETTLED_TIP + 5),
+        fork_start: Some(fork_start),
         omit_trailers: true,
         ..TestChain::default()
     };
@@ -955,7 +1002,14 @@ async fn compact_block_sync_reconnects_from_a_verified_checkpoint_without_traile
             Err(error) => break error,
         }
     };
-    assert_eq!(disconnected.reason(), None);
+    assert!(matches!(
+        disconnected,
+        IndexerError::ServiceUnavailable { .. }
+    ));
+    assert_eq!(
+        disconnected.retry_policy(),
+        zinder_client::RetryPolicy::RetryWithBackoff
+    );
     let checkpoint = applied
         .last()
         .ok_or_eyre("no block before disconnect")?
@@ -963,10 +1017,21 @@ async fn compact_block_sync_reconnects_from_a_verified_checkpoint_without_traile
     assert_eq!(checkpoint.block.height.value(), SETTLED_TIP + 4);
     assert_eq!(checkpoint.settled_tip.height.value(), SETTLED_TIP);
 
-    let replacement: Vec<_> = index
-        .sync_compact_blocks(range, Some(checkpoint))
-        .try_collect()
-        .await?;
+    let mut resumed = index.sync_compact_blocks(range, Some(checkpoint));
+    if fork_start <= checkpoint.block.height.value() {
+        let final_block = chain.block_id(SETTLED_TIP, EPOCH_ID)?;
+        assert!(matches!(
+            resumed.next().await,
+            Some(Err(IndexerError::CompactBlockSyncRewindRequired { rewind_to: Some(rewind_to), .. }))
+                if rewind_to.block == final_block
+        ));
+        assert_eq!(
+            recorded(&mut requests),
+            [(first, VISIBLE_TIP, Some(EPOCH_ID))]
+        );
+        return Ok(());
+    }
+    let replacement: Vec<_> = resumed.try_collect().await?;
     applied.extend(replacement);
     assert_eq!(applied.len(), usize::try_from(VISIBLE_TIP - first + 1)?);
     assert_chain(&chain, &applied, first)?;
@@ -981,7 +1046,8 @@ async fn compact_block_sync_reconnects_from_a_verified_checkpoint_without_traile
 }
 
 #[tokio::test]
-async fn compact_block_sync_honors_the_final_block_reported_before_a_header() -> Result<()> {
+async fn compact_block_sync_keeps_canonical_progress_when_a_tail_changes_before_the_header()
+-> Result<()> {
     let first = SETTLED_TIP - 1;
     let last_applied = SETTLED_TIP + 3;
     let chain = TestChain {
@@ -996,19 +1062,292 @@ async fn compact_block_sync_honors_the_final_block_reported_before_a_header() ->
     recorded(&mut requests);
     let range = BlockHeightRange::inclusive(BlockHeight::new(first), BlockHeight::new(VISIBLE_TIP));
 
+    let blocks: Vec<_> = index
+        .sync_compact_blocks(range, Some(checkpoint))
+        .try_collect()
+        .await?;
+    assert!(
+        blocks
+            .iter()
+            .map(|block| block.block.height().value())
+            .eq(last_applied + 1..=VISIBLE_TIP)
+    );
+    assert_eq!(
+        recorded(&mut requests),
+        [
+            (last_applied + 1, VISIBLE_TIP, Some(EPOCH_ID)),
+            (last_applied + 1, VISIBLE_TIP, Some(EPOCH_ID + 1)),
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn compact_block_sync_accepts_a_reader_lagging_by_more_than_the_window() -> Result<()> {
+    let chain = TestChain {
+        after: TestTips {
+            visible: 1_800,
+            settled: 1_790,
+        },
+        ..TestChain::default()
+    };
+    let (index, mut requests) = RangeEndpoint::spawn_with_chain(true, None, chain.clone()).await?;
+    let first = BlockHeight::new(1_700);
+    let checkpoint = last_checkpoint(&index, BlockHeightRange::inclusive(first, first)).await?;
+    chain.publish();
+    recorded(&mut requests);
+
+    let range = BlockHeightRange::inclusive(first, BlockHeight::new(1_702));
+    let blocks: Vec<_> = index
+        .sync_compact_blocks(range, Some(checkpoint))
+        .try_collect()
+        .await?;
+    assert_eq!(blocks.len(), 2);
+    assert_chain(&chain, &blocks, 1_701)?;
+    assert_eq!(
+        recorded(&mut requests),
+        [(1_701, 1_702, Some(EPOCH_ID + 1))]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn compact_block_sync_waits_when_the_saved_block_is_ahead_of_a_reader() -> Result<()> {
+    let chain = TestChain {
+        after: TestTips {
+            visible: 1_800,
+            settled: 1_790,
+        },
+        ..TestChain::default()
+    };
+    let (index, mut requests) = RangeEndpoint::spawn_with_chain(true, None, chain.clone()).await?;
+    let first = BlockHeight::new(1_801);
+    let range = BlockHeightRange::inclusive(first, first);
+    let checkpoint = last_checkpoint(&index, range).await?;
+    chain.publish();
+    recorded(&mut requests);
+
     let next = index
         .sync_compact_blocks(range, Some(checkpoint))
         .next()
         .await;
-
     assert!(matches!(
         next,
-        Some(Err(IndexerError::CompactBlockSyncRewindRequired { rewind_to: Some(rewind_to), .. }))
-            if rewind_to == checkpoint.settled_tip
+        Some(Err(IndexerError::CompactBlockSyncTargetNotVisible { target, visible_tip }))
+            if target == first && visible_tip.value() == 1_800
+    ));
+    assert_eq!(recorded(&mut requests), Vec::<RecordedRange>::new());
+    Ok(())
+}
+
+#[tokio::test]
+async fn compact_block_sync_never_offers_a_rewind_before_the_range() -> Result<()> {
+    let first = SETTLED_TIP + 4;
+    let chain = TestChain {
+        fork_start: Some(first),
+        retire_after: Some(first + 1),
+        ..TestChain::default()
+    };
+    let (index, mut requests) = RangeEndpoint::spawn_with_chain(true, None, chain).await?;
+    let range = BlockHeightRange::inclusive(BlockHeight::new(first), BlockHeight::new(VISIBLE_TIP));
+    let mut sync = index.sync_compact_blocks(range, None);
+    let rewind = loop {
+        match sync
+            .next()
+            .await
+            .ok_or_eyre("range did not request a rewind")?
+        {
+            Ok(_) => {}
+            Err(error) => break error,
+        }
+    };
+    assert!(matches!(
+        rewind,
+        IndexerError::CompactBlockSyncRewindRequired {
+            rewind_to: None,
+            ..
+        }
     ));
     assert_eq!(
         recorded(&mut requests),
-        [(last_applied + 1, VISIBLE_TIP, Some(EPOCH_ID))]
+        [(first, VISIBLE_TIP, Some(EPOCH_ID))]
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn compact_block_sync_refuses_to_lower_applied_settlement() -> Result<()> {
+    let chain = TestChain {
+        after: TestTips {
+            settled: SETTLED_TIP - 5,
+            ..TestTips::default()
+        },
+        ..TestChain::default()
+    };
+    let (index, _) = RangeEndpoint::spawn_with_chain(true, None, chain.clone()).await?;
+    let range = BlockHeightRange::inclusive(
+        BlockHeight::new(SETTLED_TIP),
+        BlockHeight::new(SETTLED_TIP + 2),
+    );
+    let checkpoint = last_checkpoint(&index, range).await?;
+    chain.publish();
+
+    let next = index
+        .sync_compact_blocks(range, Some(checkpoint))
+        .next()
+        .await;
+    assert!(
+        matches!(next, Some(Err(ref error)) if error.retry_policy() == zinder_client::RetryPolicy::OperatorActionRequired)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn compact_block_sync_rejects_a_cutoff_that_differs_from_the_opening_epoch() -> Result<()> {
+    for before_header in [true, false] {
+        let chain = TestChain {
+            tail_error_at_start: before_header.then_some(1),
+            retire_after: (!before_header).then_some(1),
+            wrong_cutoff: true,
+            ..TestChain::default()
+        };
+        let (index, mut requests) = RangeEndpoint::spawn_with_chain(true, None, chain).await?;
+        let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(2));
+        let mut sync = index.sync_compact_blocks(range, None);
+        if !before_header {
+            assert_eq!(
+                sync.try_next()
+                    .await?
+                    .ok_or_eyre("missing first block")?
+                    .block
+                    .height()
+                    .value(),
+                1
+            );
+        }
+        assert!(matches!(
+            sync.next().await,
+            Some(Err(IndexerError::MalformedResponse { .. }))
+        ));
+        assert_eq!(recorded(&mut requests), [(1, 2, Some(EPOCH_ID))]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn compact_block_sync_redelivers_a_block_after_the_last_durable_checkpoint() -> Result<()> {
+    let (index, mut requests) = RangeEndpoint::spawn(true, None).await?;
+    let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(3));
+    let delivered: Vec<_> = index.sync_compact_blocks(range, None).try_collect().await?;
+    let saved = delivered
+        .get(1)
+        .ok_or_eyre("missing durable block")?
+        .checkpoint;
+    let unapplied = delivered.get(2).ok_or_eyre("missing uncommitted block")?;
+    let mut resumed = index.sync_compact_blocks(range, Some(saved));
+    let redelivered = resumed.try_next().await?.ok_or_eyre("missing redelivery")?;
+    assert_eq!(redelivered.block, unapplied.block);
+    assert_eq!(redelivered.checkpoint, unapplied.checkpoint);
+    let mut hash = [0; 32];
+    hash[0] = 3;
+    assert_eq!(
+        redelivered.block.block_hash(),
+        zinder_client::BlockHash::from_bytes(hash)
+    );
+    assert!(resumed.next().await.is_none());
+    assert_eq!(
+        recorded(&mut requests),
+        [(1, 3, Some(EPOCH_ID)), (3, 3, Some(EPOCH_ID))]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn compact_block_sync_rejects_a_resumed_block_with_a_different_parent() -> Result<()> {
+    let chain = TestChain {
+        wrong_parent_at: Some(2),
+        ..TestChain::default()
+    };
+    let (index, _) = RangeEndpoint::spawn_with_chain(true, None, chain).await?;
+    let first = BlockHeight::new(1);
+    let saved = last_checkpoint(&index, BlockHeightRange::inclusive(first, first)).await?;
+    let range = BlockHeightRange::inclusive(first, BlockHeight::new(2));
+    assert!(matches!(
+        index.sync_compact_blocks(range, Some(saved)).next().await,
+        Some(Err(IndexerError::MalformedResponse {
+            field: "compact_block.previous_block_hash",
+            ..
+        }))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn compact_block_sync_resumes_from_delivered_height_below_a_wide_cutoff() -> Result<()> {
+    let chain = TestChain {
+        retire_after: Some(1_337),
+        ..TestChain::default()
+    };
+    let (index, mut requests) = RangeEndpoint::spawn_with_chain(true, None, chain).await?;
+    let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(RANGE_END));
+
+    let blocks: Vec<_> = index.sync_compact_blocks(range, None).try_collect().await?;
+
+    assert!(
+        blocks
+            .iter()
+            .map(|block| block.block.height().value())
+            .eq(1..=RANGE_END)
+    );
+    assert_eq!(
+        recorded(&mut requests),
+        [
+            (1, RANGE_END, Some(EPOCH_ID)),
+            (1_338, RANGE_END, Some(EPOCH_ID + 1))
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn compact_block_sync_checks_the_hash_at_a_shortened_visible_tip() -> Result<()> {
+    let tip = SETTLED_TIP + 4;
+    let chain = TestChain {
+        fork_start: Some(tip),
+        after: TestTips {
+            visible: tip,
+            ..TestTips::default()
+        },
+        ..TestChain::default()
+    };
+    let (index, mut requests) = RangeEndpoint::spawn_with_chain(true, None, chain.clone()).await?;
+    let range = BlockHeightRange::inclusive(BlockHeight::new(SETTLED_TIP), BlockHeight::new(tip));
+    let checkpoint = last_checkpoint(&index, range).await?;
+    chain.publish();
+    recorded(&mut requests);
+
+    let expected = chain.block_id(tip - 1, EPOCH_ID + 1)?;
+    assert!(matches!(
+        index.sync_compact_blocks(range, Some(checkpoint)).next().await,
+        Some(Err(IndexerError::CompactBlockSyncRewindRequired { rewind_to: Some(rewind_to), .. }))
+            if rewind_to.block == expected
+    ));
+    assert_eq!(recorded(&mut requests), Vec::<RecordedRange>::new());
+    Ok(())
+}
+
+#[tokio::test]
+async fn compact_block_sync_rejects_a_resume_before_the_saved_range_start() -> Result<()> {
+    let (index, mut requests) = RangeEndpoint::spawn(true, None).await?;
+    let first = BlockHeight::new(2);
+    let saved = last_checkpoint(&index, BlockHeightRange::inclusive(first, first)).await?;
+    recorded(&mut requests);
+    let widened = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(3));
+
+    assert!(matches!(
+        index.sync_compact_blocks(widened, Some(saved)).next().await,
+        Some(Err(IndexerError::InvalidRequest { .. }))
+    ));
+    assert_eq!(recorded(&mut requests), Vec::<RecordedRange>::new());
     Ok(())
 }

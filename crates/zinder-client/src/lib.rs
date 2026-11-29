@@ -38,14 +38,14 @@ pub use chain_index::{
     MempoolSnapshotCursor, MempoolSnapshotRequest, MempoolSnapshotView,
 };
 pub use chain_index::{
-    ChainIndex, ChainSnapshot, CompactRangeQuery, IndexStream, OwnedChainSnapshot,
-    TransparentAddressTransactionChunk, TransparentAddressTxIdsQuery,
+    ChainIndex, ChainSnapshot, CompactBlockSyncCheckpoint, CompactRangeQuery, IndexStream,
+    OwnedChainSnapshot, TransparentAddressTransactionChunk, TransparentAddressTxIdsQuery,
     TransparentAddressTxIdsStream, TransparentAddressUnspentOutputsQuery,
     TransparentAddressUnspentOutputsStream, TransparentHistoryCursor,
     TransparentOutpointSpendStatuses, TransparentUnspentOutputChunk,
 };
 #[cfg(feature = "remote")]
-pub use compact_block_sync::{CompactBlockSyncCheckpoint, SyncedCompactBlock};
+pub use compact_block_sync::SyncedCompactBlock;
 pub use error::{ChainEventCursorRecovery, IndexerError, RetryPolicy};
 pub use error_reason::ErrorReason;
 #[cfg(feature = "remote")]
