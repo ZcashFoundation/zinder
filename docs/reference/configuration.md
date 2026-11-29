@@ -67,16 +67,6 @@ The loader enforces these rules:
 
 [ADR-0021](../adrs/0021-shared-configuration-sections.md) records why sections such as `[node]`, `[ops]`, and `[security]` are shared by every runtime.
 
-## Private backup copy workers
-
-`zinder backup create` and `zinder backup restore` accept `--copy-workers`.
-The standalone equivalents are `zinder-projector backup` and `zinder-projector restore`.
-The default is the process's available parallelism capped at 8, or 1 if it cannot be detected.
-The accepted range is 1 through 32. Each worker copies and hashes one file at a time with a 64 KiB transfer buffer.
-Set the count to 1 for a serial copy.
-
-See [Backups and Edge Snapshots](../runbooks/private-backups.md#coherent-private-backups-zinder-backup) for the full workflow.
-
 ## Sections by runtime
 
 | Runtime | Sections |

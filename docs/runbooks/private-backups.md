@@ -34,8 +34,6 @@ receipt=$(docker compose --env-file /etc/zinder/env \
 
 Capture waits up to 1 hour by default. To recover the receipt after a timeout, retry with the same `--archive` name. Put checkpoint staging on the same filesystem as the stores so RocksDB can hard-link checkpoint files. Staging on another filesystem can require space for a full copy. The archive filesystem needs room for both stores and the wallet validation scratch.
 
-Creation and restore copy files in parallel. Set [`--copy-workers`](../reference/configuration.md#private-backup-copy-workers) to tune throughput for your disks. The limit applies to file copying. Wallet validation and the inventory readback have separate costs.
-
 ### Publish the private archive off-host
 
 Save the returned manifest digest immediately under independent operator control.
@@ -48,12 +46,13 @@ pin=$(jq -er '.manifest_sha256' <<< "$receipt")
 
 Use your operator-controlled private storage and transfer client. Upload the sealed payload to a new archive prefix, then upload `recovery-archive.json` last. Give the replacement host read-only access to that prefix and deliver the pin through the separate channel where you recorded it. Use an immutable target when required by your retention policy. Download to a private staging path and keep the downloaded files fixed during verification and restore. Verify the off-host copy against the independent pin before retiring its source checkpoint.
 
-### Choose wallet validation limits
+### Choose copy and wallet validation limits
 
-`backup`, `verify`, and `restore` re-derive address-ordered rows with two external sorts (scratch lives under the archive dir for `backup`, `TMPDIR` for `verify`, and the destination working dir for `restore`). Override defaults consistently across all three commands (for example, `--max-accounted-reorg-undo-bytes 1073741824`):
+`backup`, `verify`, and `restore` re-derive address-ordered rows with two external sorts (scratch lives under the archive dir for `backup`, `TMPDIR` for `verify`, and the destination working dir for `restore`). Use the same validation limits across all three commands. The copy worker limit applies to creation and restore. Each worker copies and hashes one file at a time with a 64 KiB buffer.
 
 | Limit | Default | CLI flag |
 | --- | --- | --- |
+| Concurrent file copies (1–32) | Available parallelism capped at 8, or 1 if detection fails | `--copy-workers` |
 | Memory per sorter | 128 MiB | `--max-sort-memory-bytes-per-sorter` |
 | Temporary file space per sorter | 192 GiB | `--max-temporary-file-bytes-per-sorter` |
 | Accounted reorg undo data | 512 MiB | `--max-accounted-reorg-undo-bytes` |
@@ -78,9 +77,9 @@ If transfer stops, resume or repeat it with your transfer client and verify agai
 
 1. After restore publishes the new directory, point `zinder serve --data-dir /srv/zinder/replacement` or the standalone roles at the restored `canonical` and `wallet` directories. Check the resolved configuration for explicit overrides. Give every reader a fresh secondary path and use listener addresses separate from the active lane.
 2. Give the replacement its own node config, control tokens, and fresh `projector.build_owner_hex`. Restore releases the captured retention leases. Ingest hydrates its live mempool from the configured node.
-3. Start ingest, projector, query, and compatibility through their ordinary startup paths outside traffic. Wait for readiness and catch-up. Compare the canonical block hash and wallet digest with the active lane at a common fence, then probe native and compatibility wallet reads.
+3. Start ingest, projector, query, and compatibility through their ordinary startup paths outside traffic. Wait for readiness and catch-up. Use `WalletQuery.SettledTipBlock` on both lanes to choose a short range at or below both settled tips. Compare the replacement’s `WalletQuery.BlockIdBySelector` block hashes with the validator’s `getblockhash` at the same heights, using the same byte order. Compare the replacement’s `CompactTxStreamer.GetBlockRange` response with the active lane’s response to the same request. Save the range request and matching reference response for rollback.
 4. At cutover, drain the old endpoint and stop its writers (`zinder-ingest` and `zinder-projector`) before exposing the replacement as the sole active deployment. Both copies share the same `cursor_auth_key`. If both serve traffic, reconnecting clients can switch between diverging event histories. Clients whose cursor lies beyond the restored history must resume from a retained position or obtain a fresh head.
-5. Keep the old deployment and verified off-host archive through your rollback window. To roll back after cutover, drain the replacement and stop its writers first, start the previous deployment outside traffic, repeat the block-hash and wallet-range checks, and then route clients back. When retention expires, dispose of retired stores, archives, captures, and any abandoned staging as private key material. Confirm that no backup or restore is using a capture or staging path before deleting it.
+5. Keep the old deployment and verified off-host archive through your rollback window. To roll back after cutover, drain the replacement and stop its writers first, and start the previous deployment outside traffic. Wait for readiness and catch-up, then repeat the block-hash and wallet-range checks from step 3 using the validator and the recorded reference before routing clients back. When retention expires, dispose of retired stores, archives, captures, and any abandoned staging as private key material. Confirm that no backup or restore is using a capture or staging path before deleting it.
 
 Verification and restore check canonical and wallet schemas before copying. Rebuild from empty paths on a schema bump ([ADR-0004](../adrs/0004-storage-and-deployment-topologies.md)).
 
