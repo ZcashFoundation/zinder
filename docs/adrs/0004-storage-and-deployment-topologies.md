@@ -41,6 +41,8 @@ The longest outages observed so far came from the Zcash node, not from storage. 
 
    The topology exists for operators who run managed PostgreSQL and stateless container platforms. They scale, replicate, and back up the database with their provider's tools, and replace or autoscale Zinder readers one at a time. It is a different deployment model, not a response to a performance limit of `rocksdb`.
 7. **A benchmark gate precedes PostgreSQL build work.** On Mainnet-shaped data, all four must hold: a block commits in under 2 seconds while pooled readers run; long block-range streaming reaches at least half of RocksDB's rate per reader; a from-scratch Mainnet build of canonical and wallet data finishes within four times the RocksDB build time on the same host and data; and the PostgreSQL canonical and wallet data are less than twice the size of the RocksDB stores built from the same data. Each factor is a chosen tolerance, not a measured limit. A missed threshold sends that part of the design back for rework.
+
+   Both engines run within the same aggregate CPU and memory limits: the PostgreSQL client and database together get the limits of the RocksDB process, and a connection pooler runs outside them. A build ends when its data is durable and published, as ingest publishes it. Neither side's build time includes a full read-back of its stored rows, so the PostgreSQL fresh-reader validation and the RocksDB wallet cold validation are measured and reported but not compared.
 8. **Reads become engine-neutral first, and both engines share one logical canonical model.** Engine-neutral async read interfaces (`CanonicalReader` and `WalletProjectionReader`) with RocksDB behind them and a shared conformance suite ship before any PostgreSQL reader. Both topologies share one block-intrinsic canonical model anchored to the `CanonicalBlockFacts` ordered digest oracle:
    - An immutable settled prefix partitioned into `<= 256 MiB` settled segments (`ZSHRNG02` shielded compact data, `ZSTSUP01` tagged transparent supplements, and optional `ZSBLKB01` single-copy raw block vault; reserving `chunk` strictly for `16`-block Zstd compression units inside `ZSTSUP01`, while `ZSBLKB01` retains independent per-block compression and framing), mapped to local flat files on `rocksdb` and `canonical_settled_segment` (`BYTEA STORAGE EXTERNAL`) rows on `postgres`;
    - A mutable live tail bounded by the store's effective reorg window—default `1,000` blocks, raisable in place per [ADR-0010](0010-reorg-window-and-displaced-blocks.md)—plus its parent boundary anchor (`live_tail_block` + separate `live_tail_raw_block` on `rocksdb`; `canonical_live_tail` with separate nullable `raw_block BYTEA` column on `postgres`);
@@ -94,6 +96,8 @@ The longest outages observed so far came from the Zcash node, not from storage. 
 ## Revision history
 
 - 2026-11-29. Decision 1 names `zinder-materializer` as the only materialized-view writer, in its own process on both topologies, and decision 8 points the PostgreSQL view writer at that boundary.
+- 2026-11-29. Decision 7 states the resource envelope and the build boundary its thresholds compare: equal aggregate limits for both engines, and builds that end at durable publication without a full read-back.
+
 - 2026-11-28. Standardized public reference edge proxy guidance in Decision 6 on NGINX/Envoy (replacing Caddy) and noted opt-in built-in listener PEM TLS in ADR-0007.
 
 - 2026-11-28. Decision 10 binds independent regional RocksDB bootstrap to the shared settled-segment pool.

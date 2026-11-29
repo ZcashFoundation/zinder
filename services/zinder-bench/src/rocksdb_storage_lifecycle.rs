@@ -1,21 +1,33 @@
 //! Complete-history canonical and wallet `RocksDB` lifecycle measurement.
+//!
+//! The lifecycle reads blocks either from a running Zebra or from a captured
+//! fixture whose canonical replay plan carries the node-authenticated genesis
+//! and fixed-tip checkpoints. The fixture source lets the `RocksDB` baseline
+//! and the segmented `PostgreSQL` arm build from the same bytes on one host
+//! without a node.
 
 use std::{
     fs,
     num::{NonZeroU32, NonZeroU64},
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use clap::Args;
+use metrics_exporter_prometheus::PrometheusHandle;
 use zinder_bench::{
     BenchError,
+    canonical_fixture_replay::{CanonicalFixtureNodeSource, CanonicalFixtureReplayPlan},
+    fixture::{FixtureManifest, FixtureNodeSource},
+    preparation_stages::preparation_stages_from_prometheus,
+    recorder::install_recorder,
     report::{
         AcceptanceThresholds, BenchmarkReport, BenchmarkRunProvenance,
         CanonicalBlockFactsSequenceDigestSummary, CanonicalPublicationMode,
-        CanonicalStorageReadySummary, ReportProvenance, RocksDbResourceBudgetSummary,
-        RocksDbStorageLifecycleMeasurements, RunnerProvenance, StorageLifecycleBlockId,
-        StorageLifecycleContractSummary, StorageLifecyclePhaseDurations,
+        CanonicalStorageReadySummary, FixtureCachePolicy, ReportProvenance,
+        RocksDbResourceBudgetSummary, RocksDbStorageLifecycleMeasurements, RunnerProvenance,
+        StorageLifecycleBlockId, StorageLifecycleContractSummary, StorageLifecyclePhaseDurations,
         StorageLifecycleResourceLimits, StorageLifecycleSourceSummary, TreeStateCheckpointCoverage,
         WalletBuildStageSeconds, WalletStorageConstructionEvidence, WalletStoragePhaseDurations,
         WalletStorageReadySummary, WalletStorageRowCounts, WalletStorageUtxoSummary,
@@ -26,7 +38,7 @@ use zinder_bench::{
     rss::peak_rss,
 };
 use zinder_core::{
-    BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest,
+    BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest, NetworkUpgradeActivations,
     NetworkUpgradeActivationsFingerprintVersion, UnixTimestampMillis,
     wire::{decode_zinder_native_chain_name, encode_zinder_native_chain_name},
 };
@@ -51,6 +63,8 @@ use zinder_wallet_rocksdb::{
 const DEFAULT_REQUEST_TIMEOUT_SECONDS: u64 = 30;
 const DEFAULT_MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
 const DEFAULT_SUPPORTED_REORG_DEPTH: u32 = zinder_store::DEFAULT_REORG_WINDOW_BLOCKS;
+const NODE_SOURCE_FAMILY: &str = "zebra-json-rpc";
+const FIXTURE_SOURCE_FAMILY: &str = "canonical-fixture";
 
 // These ceilings intentionally describe the measured production build, not a
 // hidden unbounded allocation. Sorters use their limits independently and the
@@ -86,11 +100,15 @@ pub(crate) struct RocksDbStorageLifecycleArgs {
     #[arg(long)]
     network: String,
     /// Zebra JSON-RPC base URL.
-    #[arg(long = "json-rpc-addr")]
-    json_rpc_addr: String,
+    #[arg(long = "json-rpc-addr", required_unless_present = "fixture")]
+    json_rpc_addr: Option<String>,
     /// Optional node cookie file path.
-    #[arg(long = "node-auth-cookie")]
+    #[arg(long = "node-auth-cookie", conflicts_with = "fixture")]
     node_auth_cookie: Option<PathBuf>,
+    /// Captured fixture starting at height 1, with its canonical replay plan,
+    /// to build from instead of a node; the fixture tip is the build tip.
+    #[arg(long, conflicts_with_all = ["json_rpc_addr", "tip_height"])]
+    fixture: Option<PathBuf>,
     /// Fresh canonical store path.
     #[arg(long = "canonical-store")]
     canonical_store: PathBuf,
@@ -100,6 +118,9 @@ pub(crate) struct RocksDbStorageLifecycleArgs {
     /// Exact source height to freeze; defaults to the first observed node tip.
     #[arg(long = "tip-height")]
     tip_height: Option<u32>,
+    /// Raw consensus-blob retention persisted in the canonical store.
+    #[arg(long, default_value = "none", value_parser = crate::rocksdb_wallet_rebuild::parse_raw_blob_retention)]
+    raw_blob_retention: RawBlobRetention,
     /// Per-request source timeout in seconds.
     #[arg(long = "request-timeout-secs", default_value_t = DEFAULT_REQUEST_TIMEOUT_SECONDS)]
     request_timeout_seconds: u64,
@@ -115,9 +136,17 @@ pub(crate) struct RocksDbStorageLifecycleArgs {
     /// Unique evidence identifier for this invocation.
     #[arg(long = "trial-id")]
     trial_id: Option<String>,
+    /// Controlled cache treatment of the `--fixture` files, recorded so a
+    /// campaign can require every arm of a trial to read the fixture the same
+    /// way; only valid with `--fixture`.
+    #[arg(long, value_enum)]
+    fixture_cache_policy: Option<FixtureCachePolicy>,
     /// Stable operator label for the runner.
     #[arg(long = "runner-id")]
     runner_id: Option<String>,
+    /// Machine running this lifecycle, for campaigns spread over hosts.
+    #[arg(long = "runner-host")]
+    runner_host: Option<String>,
     /// CPU limit applied to the benchmark container, in logical cores.
     #[arg(long = "cpu-limit-cores")]
     cpu_limit_cores: f64,
@@ -166,7 +195,9 @@ struct ValidatedLifecycleArgs {
     network: zinder_core::Network,
     canonical_store: PathBuf,
     wallet_store: PathBuf,
+    fixture: Option<PathBuf>,
     fixed_tip_height: Option<BlockHeight>,
+    raw_blob_retention: RawBlobRetention,
     request_timeout: Duration,
     pipeline_limits: CanonicalPipelineLimits,
     supported_reorg_depth: u32,
@@ -177,24 +208,62 @@ struct ValidatedLifecycleArgs {
     wallet_storage_ready_thresholds: Option<AcceptanceThresholds>,
 }
 
+/// Block source, activation table, and fixed build boundaries discovered
+/// before canonical construction starts.
+struct DiscoveredLifecycleSource<S> {
+    source: S,
+    activations: Arc<NetworkUpgradeActivations>,
+    source_tip_at_freeze: BlockId,
+    fixed_build_tip: BlockId,
+    genesis_block_time_seconds: u32,
+    settled_tip: BlockId,
+    discovery: Duration,
+    family: &'static str,
+    fixture_manifest_sha256: Option<String>,
+}
+
+/// Wall-clock and monotonic start of one lifecycle invocation.
+#[derive(Clone, Copy)]
+struct LifecycleStart {
+    unix_millis: u64,
+    instant: Instant,
+}
+
 /// Executes a complete canonical build and wallet derivation at one immutable fence.
-#[allow(
-    clippy::too_many_lines,
-    reason = "the lifecycle owner keeps all measured phase boundaries and admitted evidence in order"
-)]
 pub(crate) async fn run_rocksdb_storage_lifecycle(
     args: RocksDbStorageLifecycleArgs,
 ) -> Result<RocksDbStorageLifecycleOutput, BenchError> {
     // Capture wall-clock provenance first so its millisecond interval encloses
     // the monotonic duration that the report claims as total runtime.
-    let run_started_at_unix_millis = UnixTimestampMillis::now().value();
-    let total_started = Instant::now();
+    let start = LifecycleStart {
+        unix_millis: UnixTimestampMillis::now().value(),
+        instant: Instant::now(),
+    };
     let validated = args.validate()?;
-    let canonical_resource_budget = lifecycle_canonical_resource_budget();
-    let wallet_build_options = lifecycle_wallet_build_options(validated.supported_reorg_depth);
-    let wallet_resource_budget = wallet_build_options.resource_budget;
+    let metrics = install_recorder()?;
+    if let Some(fixture) = validated.fixture.clone() {
+        let discovered = discover_fixture_source(&fixture, &validated).await?;
+        Box::pin(run_discovered_lifecycle(
+            args, validated, discovered, start, &metrics,
+        ))
+        .await
+    } else {
+        let discovered = discover_node_source(&args, &validated).await?;
+        Box::pin(run_discovered_lifecycle(
+            args, validated, discovered, start, &metrics,
+        ))
+        .await
+    }
+}
 
-    let source_discovery_started = Instant::now();
+async fn discover_node_source(
+    args: &RocksDbStorageLifecycleArgs,
+    validated: &ValidatedLifecycleArgs,
+) -> Result<DiscoveredLifecycleSource<ZebraJsonRpcSource>, BenchError> {
+    let started = Instant::now();
+    let json_rpc_addr = args.json_rpc_addr.clone().ok_or_else(|| {
+        BenchError::invalid_argument("--json-rpc-addr is required without --fixture")
+    })?;
     let node_auth = args
         .node_auth_cookie
         .clone()
@@ -203,7 +272,7 @@ pub(crate) async fn run_rocksdb_storage_lifecycle(
         });
     let source = ZebraJsonRpcSource::with_options(
         validated.network,
-        args.json_rpc_addr.clone(),
+        json_rpc_addr,
         node_auth,
         ZebraJsonRpcSourceOptions {
             request_timeout: validated.request_timeout,
@@ -212,7 +281,7 @@ pub(crate) async fn run_rocksdb_storage_lifecycle(
             ..ZebraJsonRpcSourceOptions::default()
         },
     )?;
-    let network_upgrade_activations =
+    let activations =
         zinder_source::discover_network_upgrade_activations(&source, "zinder-bench").await?;
     let source_tip_at_freeze = source.tip_id().await?;
     let fixed_build_tip = resolve_fixed_build_tip(
@@ -229,6 +298,86 @@ pub(crate) async fn run_rocksdb_storage_lifecycle(
         BlockId::new(BlockHeight::new(0), validated.network.genesis_hash()),
         "genesis",
     )?;
+    let settled_tip = settled_tip_of(&source, validated, fixed_build_tip).await?;
+    Ok(DiscoveredLifecycleSource {
+        source,
+        activations,
+        source_tip_at_freeze,
+        fixed_build_tip,
+        genesis_block_time_seconds: genesis.block_time_seconds,
+        settled_tip,
+        discovery: started.elapsed(),
+        family: NODE_SOURCE_FAMILY,
+        fixture_manifest_sha256: None,
+    })
+}
+
+/// Opens a fixture captured from height 1 and serves its replay plan's
+/// node-authenticated genesis and fixed-tip checkpoints.
+///
+/// Opening verifies every segment digest once, the same pass the segmented
+/// `PostgreSQL` arm makes, so both arms pay the same fixture admission cost.
+async fn discover_fixture_source(
+    fixture_directory: &Path,
+    validated: &ValidatedLifecycleArgs,
+) -> Result<DiscoveredLifecycleSource<CanonicalFixtureNodeSource>, BenchError> {
+    let started = Instant::now();
+    let manifest = FixtureManifest::read(fixture_directory)?;
+    if manifest.network_typed()? != validated.network {
+        return Err(BenchError::invalid_argument(
+            "--network does not match the fixture network",
+        ));
+    }
+    if manifest.from_height != 1 {
+        return Err(BenchError::invalid_argument(format!(
+            "a complete-history lifecycle needs a fixture captured from height 1, not {}",
+            manifest.from_height
+        )));
+    }
+    let activations = Arc::new(manifest.activations_typed()?);
+    let replay_plan =
+        CanonicalFixtureReplayPlan::read_contract(fixture_directory, &manifest, &activations)?;
+    let genesis = replay_plan.history_predecessor_checkpoint()?;
+    let genesis_id = BlockId::new(BlockHeight::new(0), validated.network.genesis_hash());
+    if genesis.block_id != genesis_id {
+        return Err(BenchError::fixture_format(
+            "canonical fixture replay plan predecessor is not the network genesis block".to_owned(),
+        ));
+    }
+    let directory = fixture_directory.to_path_buf();
+    let manifest_for_open = manifest.clone();
+    let fixture_source = tokio::task::spawn_blocking(move || {
+        FixtureNodeSource::open(&directory, &manifest_for_open)
+    })
+    .await
+    .map_err(|error| {
+        BenchError::invalid_argument(format!("fixture open task failed: {error}"))
+    })??;
+    let source = CanonicalFixtureNodeSource::from_fixture_source(
+        fixture_source,
+        &activations,
+        &replay_plan,
+    )?;
+    let fixed_build_tip = manifest.tip_id()?;
+    let settled_tip = settled_tip_of(&source, validated, fixed_build_tip).await?;
+    Ok(DiscoveredLifecycleSource {
+        source,
+        activations,
+        source_tip_at_freeze: fixed_build_tip,
+        fixed_build_tip,
+        genesis_block_time_seconds: genesis.block_time_seconds,
+        settled_tip,
+        discovery: started.elapsed(),
+        family: FIXTURE_SOURCE_FAMILY,
+        fixture_manifest_sha256: Some(manifest.digest_sha256()?),
+    })
+}
+
+async fn settled_tip_of<S: NodeSource>(
+    source: &S,
+    validated: &ValidatedLifecycleArgs,
+    fixed_build_tip: BlockId,
+) -> Result<BlockId, BenchError> {
     let settled_height = BlockHeight::new(
         fixed_build_tip
             .height
@@ -244,13 +393,34 @@ pub(crate) async fn run_rocksdb_storage_lifecycle(
         settled_tip,
         "settled baseline",
     )?;
-    let source_discovery = source_discovery_started.elapsed();
+    Ok(settled_tip)
+}
+
+/// Builds, publishes, and cold-admits canonical and wallet stores from a
+/// discovered source.
+#[allow(
+    clippy::too_many_lines,
+    reason = "the lifecycle owner keeps all measured phase boundaries and admitted evidence in order"
+)]
+async fn run_discovered_lifecycle<S: NodeSource + Clone>(
+    args: RocksDbStorageLifecycleArgs,
+    validated: ValidatedLifecycleArgs,
+    discovered: DiscoveredLifecycleSource<S>,
+    start: LifecycleStart,
+    metrics: &PrometheusHandle,
+) -> Result<RocksDbStorageLifecycleOutput, BenchError> {
+    let canonical_resource_budget = lifecycle_canonical_resource_budget();
+    let wallet_build_options = lifecycle_wallet_build_options(validated.supported_reorg_depth);
+    let wallet_resource_budget = wallet_build_options.resource_budget;
+    let network_upgrade_activations = Arc::clone(&discovered.activations);
+    let source = &discovered.source;
+    let raw_blob_retention = validated.raw_blob_retention;
 
     let build_plan = CanonicalStoreBuildPlan::complete(
         &network_upgrade_activations,
-        genesis.block_time_seconds,
-        fixed_build_tip,
-        RawBlobRetention::None,
+        discovered.genesis_block_time_seconds,
+        discovered.fixed_build_tip,
+        raw_blob_retention,
         CanonicalReorgPolicy::new(validated.supported_reorg_depth)?,
     )?;
     let canonical_store_initialization_started = Instant::now();
@@ -273,7 +443,7 @@ pub(crate) async fn run_rocksdb_storage_lifecycle(
     let canonical_source_load_started = Instant::now();
     let canonical_load = load_fresh_canonical(
         builder,
-        &source,
+        source,
         &CanonicalConstructionConfig {
             request_timeout: validated.request_timeout,
             pipeline_limits: validated.pipeline_limits,
@@ -282,6 +452,7 @@ pub(crate) async fn run_rocksdb_storage_lifecycle(
     )
     .await?;
     let canonical_source_load = canonical_source_load_started.elapsed();
+    let canonical_preparation_stages = preparation_stages_from_prometheus(&metrics.render());
     let source_tip_after_canonical_load = source.tip_id().await?;
     let canonical_block_evidence = canonical_load.block_evidence;
     let canonical_subtree_evidence = canonical_load.subtree_root_evidence;
@@ -313,7 +484,7 @@ pub(crate) async fn run_rocksdb_storage_lifecycle(
             }
         };
     let prepared_publication = validated_canonical.prepare_baseline(
-        CanonicalBaselinePublication::new(settled_tip, UnixTimestampMillis::now()),
+        CanonicalBaselinePublication::new(discovered.settled_tip, UnixTimestampMillis::now()),
     )?;
     let canonical_store = validated_canonical.publish_baseline(prepared_publication)?;
     let published_canonical_ready = canonical_store.ready_evidence();
@@ -324,15 +495,16 @@ pub(crate) async fn run_rocksdb_storage_lifecycle(
     let canonical_store = RocksDbCanonicalStore::open_ready(
         &validated.canonical_store,
         &network_upgrade_activations,
-        RawBlobRetention::None,
+        raw_blob_retention,
         CanonicalReorgPolicy::new(validated.supported_reorg_depth)?,
         canonical_resource_budget,
     )?;
     let canonical_cold_reopen = canonical_cold_reopen_started.elapsed();
     let canonical_cold_reopen_evidence_match =
         canonical_store.ready_evidence() == published_canonical_ready;
-    let canonical_storage_ready_seconds = total_started.elapsed().as_secs_f64();
+    let canonical_storage_ready_seconds = start.instant.elapsed().as_secs_f64();
     let canonical_physical_store_bytes = directory_bytes(&validated.canonical_store)?;
+    let canonical_wal_file_bytes = wal_file_bytes(&validated.canonical_store)?;
 
     let wallet_started = Instant::now();
     let wallet_outcome = build_wallet_from_canonical(
@@ -351,7 +523,7 @@ pub(crate) async fn run_rocksdb_storage_lifecycle(
     let canonical_store = RocksDbCanonicalStore::open_ready(
         &validated.canonical_store,
         &network_upgrade_activations,
-        RawBlobRetention::None,
+        raw_blob_retention,
         CanonicalReorgPolicy::new(validated.supported_reorg_depth)?,
         canonical_resource_budget,
     )?;
@@ -368,10 +540,11 @@ pub(crate) async fn run_rocksdb_storage_lifecycle(
     let wallet_canonical_fence_match =
         wallet_source_matches_canonical(final_wallet_ready, &final_canonical_ready);
     let wallet_storage_ready_seconds = wallet_started.elapsed().as_secs_f64();
-    let total = total_started.elapsed();
+    let total = start.instant.elapsed();
     let wallet_physical_store_bytes = directory_bytes(&validated.wallet_store)?;
+    let wallet_wal_file_bytes = wal_file_bytes(&validated.wallet_store)?;
 
-    let canonical_ready_summary = canonical_ready_summary(
+    let mut canonical_ready_summary = canonical_ready_summary(
         &published_canonical_ready,
         &canonical_block_evidence,
         canonical_subtree_evidence,
@@ -380,12 +553,14 @@ pub(crate) async fn run_rocksdb_storage_lifecycle(
         source_tip_checkpoint_authenticated,
         canonical_cold_reopen_evidence_match,
     );
-    let wallet_ready_summary = wallet_ready_summary(
+    canonical_ready_summary.wal_file_bytes = canonical_wal_file_bytes;
+    let mut wallet_ready_summary = wallet_ready_summary(
         &wallet_build_report,
         wallet_physical_store_bytes,
         wallet_cold_reopen_evidence_match,
         wallet_canonical_fence_match,
     );
+    wallet_ready_summary.wal_file_bytes = wallet_wal_file_bytes;
     let activation_fingerprint =
         network_upgrade_activations.fingerprint(NetworkUpgradeActivationsFingerprintVersion::V1);
     let report = build_rocksdb_storage_lifecycle_report(RocksDbStorageLifecycleMeasurements {
@@ -394,12 +569,13 @@ pub(crate) async fn run_rocksdb_storage_lifecycle(
             software_revision: args.software_revision,
             run: BenchmarkRunProvenance {
                 trial_id: args.trial_id,
-                fixture_cache_policy: None,
-                started_at_unix_millis: run_started_at_unix_millis,
+                fixture_cache_policy: args.fixture_cache_policy,
+                started_at_unix_millis: start.unix_millis,
                 completed_at_unix_millis: UnixTimestampMillis::now().value(),
             },
             runner: RunnerProvenance {
                 id: args.runner_id,
+                host_id: args.runner_host,
                 cpu_limit_cores: Some(args.cpu_limit_cores),
                 memory_limit_bytes: Some(args.memory_limit_bytes),
                 storage_class: args.storage_class,
@@ -409,7 +585,7 @@ pub(crate) async fn run_rocksdb_storage_lifecycle(
             target_arch: std::env::consts::ARCH,
         },
         source: StorageLifecycleSourceSummary {
-            family: "zebra-json-rpc",
+            family: discovered.family,
             network: encode_zinder_native_chain_name(validated.network).to_owned(),
             network_upgrade_activation_count: network_upgrade_activations.activations().len(),
             network_upgrade_activations_fingerprint_version: activation_fingerprint
@@ -418,9 +594,10 @@ pub(crate) async fn run_rocksdb_storage_lifecycle(
             network_upgrade_activations_fingerprint_hex: hex::encode(
                 activation_fingerprint.as_bytes(),
             ),
-            source_tip_at_freeze: block_id_summary(source_tip_at_freeze),
-            fixed_build_tip: block_id_summary(fixed_build_tip),
+            source_tip_at_freeze: block_id_summary(discovered.source_tip_at_freeze),
+            fixed_build_tip: block_id_summary(discovered.fixed_build_tip),
             source_tip_after_canonical_load: block_id_summary(source_tip_after_canonical_load),
+            fixture_manifest_sha256: discovered.fixture_manifest_sha256,
         },
         contracts: StorageLifecycleContractSummary {
             canonical_store_identity: CANONICAL_STORE_IDENTITY,
@@ -451,6 +628,8 @@ pub(crate) async fn run_rocksdb_storage_lifecycle(
                 .pipeline_limits
                 .block_prepare_memory_watermark_bytes
                 .get(),
+            tree_hashing_workers: validated.pipeline_limits.tree_hashing_workers.get(),
+            raw_blob_retention: raw_blob_retention.as_kebab_case(),
             canonical_rocksdb: RocksDbResourceBudgetSummary::from(canonical_resource_budget),
             tree_state_checkpoint_coverage: actual_tree_state_checkpoint_coverage,
             tree_state_commitment_budget,
@@ -475,7 +654,7 @@ pub(crate) async fn run_rocksdb_storage_lifecycle(
             validated.wallet_storage_ready_thresholds,
         ),
         phase_durations: StorageLifecyclePhaseDurations {
-            source_discovery_seconds: source_discovery.as_secs_f64(),
+            source_discovery_seconds: discovered.discovery.as_secs_f64(),
             canonical_store_initialization_seconds: canonical_store_initialization.as_secs_f64(),
             canonical_source_load_seconds: canonical_source_load.as_secs_f64(),
             canonical_cold_validation_seconds: canonical_cold_validation.as_secs_f64(),
@@ -487,6 +666,7 @@ pub(crate) async fn run_rocksdb_storage_lifecycle(
         },
         canonical_storage_ready: canonical_ready_summary,
         wallet_storage_ready: wallet_ready_summary,
+        canonical_preparation_stages,
         benchmark_client_peak_rss: peak_rss(),
     });
     Ok(RocksDbStorageLifecycleOutput {
@@ -515,6 +695,25 @@ impl RocksDbStorageLifecycleArgs {
                 "--canonical-store and --wallet-store must be disjoint paths",
             ));
         }
+        let fixture = self
+            .fixture
+            .as_ref()
+            .map(|path| std::path::absolute(path).map_err(|source| BenchError::io(path, source)))
+            .transpose()?;
+        if fixture.as_ref().is_some_and(|fixture| {
+            [&canonical_store, &wallet_store]
+                .into_iter()
+                .any(|store| store.starts_with(fixture) || fixture.starts_with(store))
+        }) {
+            return Err(BenchError::invalid_argument(
+                "--fixture must be disjoint from --canonical-store and --wallet-store",
+            ));
+        }
+        if fixture.is_none() && self.fixture_cache_policy.is_some() {
+            return Err(BenchError::invalid_argument(
+                "--fixture-cache-policy describes the --fixture files and requires --fixture",
+            ));
+        }
         if self.tip_height == Some(0) {
             return Err(BenchError::invalid_argument(
                 "--tip-height must be greater than zero",
@@ -525,14 +724,15 @@ impl RocksDbStorageLifecycleArgs {
                 "--supported-reorg-depth must be greater than zero",
             ));
         }
-        if self
-            .trial_id
-            .as_deref()
-            .is_some_and(|trial_id| !is_valid_benchmark_trial_id(trial_id))
-        {
-            return Err(BenchError::invalid_argument(
-                "--trial-id must start with an ASCII alphanumeric character and contain only ASCII alphanumeric characters, '.', '_', or '-'",
-            ));
+        for (flag, label) in [
+            ("--trial-id", self.trial_id.as_deref()),
+            ("--runner-host", self.runner_host.as_deref()),
+        ] {
+            if label.is_some_and(|label| !is_valid_benchmark_trial_id(label)) {
+                return Err(BenchError::invalid_argument(format!(
+                    "{flag} must start with an ASCII alphanumeric character and contain only ASCII alphanumeric characters, '.', '_', or '-'"
+                )));
+            }
         }
         validate_positive_f64(Some(self.cpu_limit_cores), "--cpu-limit-cores")?;
         validate_positive_u64(Some(self.memory_limit_bytes), "--memory-limit-bytes")?;
@@ -558,7 +758,9 @@ impl RocksDbStorageLifecycleArgs {
             network,
             canonical_store,
             wallet_store,
+            fixture,
             fixed_tip_height: self.tip_height.map(BlockHeight::new),
+            raw_blob_retention: self.raw_blob_retention,
             request_timeout: Duration::from_secs(
                 require_nonzero_u64(self.request_timeout_seconds, "request-timeout-secs")?.get(),
             ),
@@ -665,6 +867,7 @@ fn canonical_ready_summary(
         sst_file_bytes: block_load.sst_file_bytes,
         sst_file_count: block_load.sst_file_count,
         physical_store_bytes,
+        wal_file_bytes: 0,
         database_io_mode,
         source_tip_checkpoint_authenticated,
         cold_reopen_evidence_match,
@@ -731,6 +934,7 @@ fn wallet_ready_summary(
         phase_durations: wallet_phase_durations(report),
         build_stages: WalletBuildStageSeconds::from_report(report),
         physical_store_bytes,
+        wal_file_bytes: 0,
         cold_reopen_evidence_match,
         canonical_fence_match,
     }
@@ -853,6 +1057,30 @@ fn validate_positive_u64(candidate: Option<u64>, flag: &str) -> Result<(), Bench
     Ok(())
 }
 
+/// Sums the `RocksDB` write-ahead log files (`NNNNNN.log`) directly below a store.
+fn wal_file_bytes(path: &Path) -> Result<u64, BenchError> {
+    let entries = fs::read_dir(path).map_err(|source| BenchError::io(path, source))?;
+    let mut bytes = 0_u64;
+    for entry in entries {
+        let entry = entry.map_err(|source| BenchError::io(path, source))?;
+        let file_name = entry.file_name();
+        let is_wal = file_name.to_str().is_some_and(|name| {
+            name.strip_suffix(".log")
+                .is_some_and(|stem| !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit()))
+        });
+        if !is_wal {
+            continue;
+        }
+        let metadata = entry
+            .metadata()
+            .map_err(|source| BenchError::io(entry.path(), source))?;
+        if metadata.is_file() {
+            bytes = bytes.saturating_add(metadata.len());
+        }
+    }
+    Ok(bytes)
+}
+
 fn directory_bytes(path: &Path) -> Result<u64, BenchError> {
     let entries = fs::read_dir(path).map_err(|source| BenchError::io(path, source))?;
     let mut bytes = 0_u64;
@@ -959,6 +1187,77 @@ mod tests {
             validated.tree_state_checkpoint_coverage,
             super::TreeStateCheckpointCoverage::CadenceAndTip
         );
+        Ok(())
+    }
+
+    #[test]
+    fn fixture_source_replaces_the_node_and_its_tip() -> Result<(), Box<dyn Error>> {
+        let fixture_argv = |extra: &[&'static str]| {
+            let mut argv = vec![
+                "test",
+                "--network",
+                "zcash-regtest",
+                "--fixture",
+                "/fixtures/regtest",
+                "--canonical-store",
+                "canonical",
+                "--wallet-store",
+                "wallet",
+                "--cpu-limit-cores",
+                "8",
+                "--memory-limit-bytes",
+                "10737418240",
+            ];
+            argv.extend_from_slice(extra);
+            argv
+        };
+        let cli = TestCli::try_parse_from(fixture_argv(&["--raw-blob-retention", "all"]))?;
+        let validated = cli.args.validate()?;
+        assert!(validated.fixture.is_some());
+        let cached = TestCli::try_parse_from(fixture_argv(&["--fixture-cache-policy", "warm"]))?;
+        assert_eq!(
+            cached.args.fixture_cache_policy,
+            Some(zinder_bench::report::FixtureCachePolicy::Warm)
+        );
+        let mut node_fed = required_args();
+        node_fed.extend(["--fixture-cache-policy", "warm"]);
+        assert!(
+            TestCli::try_parse_from(node_fed)?.args.validate().is_err(),
+            "--fixture-cache-policy describes the fixture and requires --fixture"
+        );
+        assert_eq!(
+            validated.raw_blob_retention,
+            zinder_store::RawBlobRetention::All
+        );
+        for conflicting in [
+            ["--json-rpc-addr", "http://zebra:18232"],
+            ["--tip-height", "42"],
+            ["--node-auth-cookie", "/cookie"],
+        ] {
+            assert!(TestCli::try_parse_from(fixture_argv(&conflicting)).is_err());
+        }
+        let mut no_source = required_args();
+        no_source.retain(|argument| {
+            !argument.starts_with("--json-rpc") && !argument.starts_with("http")
+        });
+        assert!(TestCli::try_parse_from(no_source).is_err());
+
+        let overlapping = TestCli::try_parse_from(vec![
+            "test",
+            "--network",
+            "zcash-regtest",
+            "--fixture",
+            "/state",
+            "--canonical-store",
+            "/state/canonical",
+            "--wallet-store",
+            "/wallet",
+            "--cpu-limit-cores",
+            "8",
+            "--memory-limit-bytes",
+            "10737418240",
+        ])?;
+        assert!(overlapping.args.validate().is_err());
         Ok(())
     }
 
