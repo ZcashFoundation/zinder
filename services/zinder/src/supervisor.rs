@@ -338,9 +338,6 @@ fn startup_gate_after(role: ServiceRole, plan: &SupervisionPlan) -> StartupGate 
                 }
             }),
         ServiceRole::Projector => StartupGate::ProjectorReady,
-        // Nothing waits for the materializer except the Explorer, whose gate
-        // runs before it spawns.
-        ServiceRole::Materializer => StartupGate::None,
         ServiceRole::Query => {
             plan.query_listen_addr
                 .map_or(StartupGate::None, |addr| StartupGate::TcpEndpoint {
@@ -353,7 +350,11 @@ fn startup_gate_after(role: ServiceRole, plan: &SupervisionPlan) -> StartupGate 
                     addr: loopback_connect_addr(addr),
                 })
         }
-        ServiceRole::CompatLightwalletd | ServiceRole::CompatCipherscan => StartupGate::None,
+        // Nothing waits for the materializer except the Explorer, whose gate
+        // runs before it spawns.
+        ServiceRole::Materializer
+        | ServiceRole::CompatLightwalletd
+        | ServiceRole::CompatCipherscan => StartupGate::None,
     }
 }
 

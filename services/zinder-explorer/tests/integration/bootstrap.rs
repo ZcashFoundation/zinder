@@ -69,7 +69,7 @@ use zinder_testkit::{
 type ServerHandle = tokio::task::JoinHandle<Result<(), tonic::transport::Error>>;
 
 struct SeededMaterializedViewStore {
-    _tempdir: tempfile::TempDir,
+    tempdir: tempfile::TempDir,
     secondary_store: MaterializedViewStore,
 }
 
@@ -293,7 +293,7 @@ async fn a_replay_stop_marker_withdraws_the_block_views() -> Result<()> {
     );
 
     let primary = MaterializedViewStore::open(
-        seeded._tempdir.path().join("materialized-view-primary"),
+        seeded.tempdir.path().join("materialized-view-primary"),
         MaterializedViewStoreOptions {
             sync_writes: false,
             consumers: MaterializedViewStore::bundled_consumers(),
@@ -640,7 +640,7 @@ fn seeded_reorg_history_materialized_view_store(
     )?;
     materialized_view_store.try_catch_up()?;
     Ok(SeededMaterializedViewStore {
-        _tempdir: materialized_view_secondary_tempdir,
+        tempdir: materialized_view_secondary_tempdir,
         secondary_store: materialized_view_store,
     })
 }
@@ -869,7 +869,7 @@ fn seeded_block_summary_materialized_view_store_with_transaction_ids(
     )?;
     secondary_store.try_catch_up()?;
     Ok(SeededMaterializedViewStore {
-        _tempdir: tempdir,
+        tempdir,
         secondary_store,
     })
 }
@@ -1346,7 +1346,7 @@ fn seeded_deltas_materialized_view_store(
     )?;
     secondary_store.try_catch_up()?;
     Ok(SeededMaterializedViewStore {
-        _tempdir: tempdir,
+        tempdir,
         secondary_store,
     })
 }
