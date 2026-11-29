@@ -361,7 +361,9 @@ async fn serve_query(
     // `/healthz` keeps the capabilities it starts with, so a store without
     // transaction bodies takes its first archive sample of the byte node
     // before the snapshot. `ServerInfo` follows later samples.
-    query.refresh_transaction_byte_evidence().await;
+    if !take_first_byte_sample(query.refresh_transaction_byte_evidence(), &startup_cancel).await {
+        return Ok(());
+    }
     let native_endpoint_capabilities = query.native_endpoint_capabilities().clone();
     let advertised_capabilities = native_endpoint_capabilities.shared_identifiers();
     let start_api_phase = StartupPhase::StartApi.start();
@@ -460,6 +462,19 @@ async fn serve_query(
         )
         .await?;
     Ok(())
+}
+
+/// Takes the byte provider's first archive sample, or returns `false` as soon
+/// as startup is cancelled.
+///
+/// The sample's node calls, discovery, the served-tip check, and the storage
+/// read, can each wait for their request timeout on a node that stalls, so
+/// shutdown does not wait for them.
+async fn take_first_byte_sample(
+    sample: impl std::future::Future<Output = bool>,
+    startup_cancel: &CancellationToken,
+) -> bool {
+    startup_cancel.run_until_cancelled(sample).await.is_some()
 }
 
 /// Builds the broadcast endpoints from `[node]` and `[node_fallbacks.N]`
@@ -569,6 +584,68 @@ mod tests {
             Duration::from_secs(5),
             DEFAULT_MAX_JSON_RPC_RESPONSE_BYTES,
         )
+    }
+
+    /// Cancelling startup ends the first byte sample at once, even while the
+    /// node that supplies omitted bodies accepts the connection and never
+    /// answers.
+    #[tokio::test]
+    async fn cancellation_ends_the_first_byte_sample_on_a_stalled_node()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use zinder_store::RawBlobRetention;
+        use zinder_testkit::{ChainFixture, WalletServingStoreFixture};
+
+        let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let stalled_url = format!("http://{}", stalled.local_addr()?);
+        let held = tokio::spawn(async move {
+            while let Ok((connection, _)) = stalled.accept().await {
+                // Holding the connection open without answering stalls every
+                // call on it.
+                tokio::spawn(async move {
+                    let _connection = connection;
+                    std::future::pending::<()>().await;
+                });
+            }
+        });
+        let chain = ChainFixture::new(Network::ZcashRegtest)
+            .with_raw_blob_retention(RawBlobRetention::None)
+            .extend_blocks(1);
+        let mut store = WalletServingStoreFixture::from_chain(
+            &chain,
+            &zinder_testkit::sample_regtest_upgrade_activations(),
+        )?;
+        let (canonical, wallet) = store.take_readers()?;
+        let pair = std::sync::Arc::new(crate::WalletServingReadPair::new(
+            std::sync::Arc::new(crate::RocksDbCanonicalReader::new(canonical)?),
+            std::sync::Arc::new(crate::RocksDbWalletReader::new(wallet)),
+        )?);
+        let source = ZebraJsonRpcSource::new(
+            Network::ZcashRegtest,
+            stalled_url,
+            NodeAuth::None,
+            Duration::from_mins(1),
+        )?;
+        let query =
+            WalletServingQuery::from_serving_pair_slot(crate::WalletServingPairSlot::new(pair))
+                .with_node_broadcast(Some(OrderedBroadcaster::new(source, [])))
+                .with_verified_cold_transactions(ForwardedReadLimit::default());
+        assert!(query.has_verified_cold_tx_source());
+        let startup_cancel = CancellationToken::new();
+        let stop = startup_cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            stop.cancel();
+        });
+
+        let sampled = tokio::time::timeout(
+            Duration::from_secs(5),
+            take_first_byte_sample(query.refresh_transaction_byte_evidence(), &startup_cancel),
+        )
+        .await?;
+
+        held.abort();
+        assert!(!sampled, "a cancelled startup reported a finished sample");
+        Ok(())
     }
 
     /// The node writes its cookie file when it starts, so a query that starts
