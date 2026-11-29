@@ -169,8 +169,10 @@ services:
       POSTGRES_PASSWORD: ${ZINDER_BENCH_POSTGRES_PASSWORD:-zinder_bench_local_only}
       POSTGRES_INITDB_ARGS: --data-checksums --encoding=UTF8 --locale=C --auth-host=scram-sha-256
       PGDATA: /var/lib/postgresql/18/docker
-      ZINDER_BENCH_RESOURCE_EVIDENCE_PATH: /benchmark/results/postgres-canonical-replay-storage-database-${ZINDER_BENCH_SOFTWARE_REVISION}-${ZINDER_BENCH_TRIAL_ID:?set ZINDER_BENCH_TRIAL_ID to the unique campaign trial label}.resources.json
-      ZINDER_BENCH_RESOURCE_COMPONENT_ID: postgres-canonical-replay-storage-database
+      # A segmented campaign names the component per PostgreSQL version, so
+      # each version's database writes its own evidence file in a trial.
+      ZINDER_BENCH_RESOURCE_EVIDENCE_PATH: /benchmark/results/${ZINDER_BENCH_POSTGRES_DATABASE_COMPONENT:-postgres-canonical-replay-storage-database}-${ZINDER_BENCH_SOFTWARE_REVISION}-${ZINDER_BENCH_TRIAL_ID:?set ZINDER_BENCH_TRIAL_ID to the unique campaign trial label}.resources.json
+      ZINDER_BENCH_RESOURCE_COMPONENT_ID: ${ZINDER_BENCH_POSTGRES_DATABASE_COMPONENT:-postgres-canonical-replay-storage-database}
       ZINDER_BENCH_RESOURCE_TRIAL_ID: ${ZINDER_BENCH_TRIAL_ID}
       ZINDER_BENCH_RESOURCE_STORAGE_PATH: /var/lib/postgresql
       ZINDER_BENCH_RESOURCE_SAMPLE_INTERVAL_SECONDS: ${ZINDER_BENCH_RESOURCE_SAMPLE_INTERVAL_SECONDS:-1}
@@ -280,18 +282,20 @@ services:
       retries: 15
 
   # The segmented campaign builds each database once per PostgreSQL version
-  # and trial, then attaches every latency run to an unused copy of it. The
-  # RocksDB baseline services build and stream the same fixture under the
-  # CPU and memory budget of the PostgreSQL build arm (client plus database). services/zinder-bench/README.md describes the
-  # measurement, and deploy/storage-benchmark.md gives the campaign procedure.
+  # and trial, then attaches every latency and streaming run to an unused copy
+  # of it. Each RocksDB container and each PostgreSQL client container gets the
+  # same arm envelope, because both prepare, decode, and digest the blocks; the
+  # database and PgBouncer run in their own fixed envelopes.
+  # services/zinder-bench/README.md describes the measurement, and
+  # deploy/storage-benchmark.md gives the campaign procedure.
   rocksdb-segmented-baseline:
     image: ${ZINDER_BENCH_IMAGE:?set ZINDER_BENCH_IMAGE to an immutable image ID or digest-pinned reference}
     profiles: [postgres-segmented]
     restart: "no"
     init: true
     cgroup: private
-    cpus: ${ZINDER_BENCH_SEGMENTED_DIRECT_TOTAL_CPUS:-7.5}
-    mem_limit: ${ZINDER_BENCH_SEGMENTED_DIRECT_TOTAL_MEMORY_LIMIT_BYTES:-16642998272}
+    cpus: ${ZINDER_BENCH_SEGMENTED_ARM_CPUS:-7.5}
+    mem_limit: ${ZINDER_BENCH_SEGMENTED_ARM_MEMORY_LIMIT_BYTES:-16642998272}
     networks: [storage-benchmark]
     environment: &rocksdb-segmented-resources
       ZINDER_BENCH_RESOURCE_EVIDENCE_PATH: /benchmark/results/rocksdb-segmented-baseline-${ZINDER_BENCH_SEGMENTED_RUN_LABEL:-lifecycle}-${ZINDER_BENCH_SOFTWARE_REVISION}-${ZINDER_BENCH_TRIAL_ID:?set ZINDER_BENCH_TRIAL_ID to the unique campaign trial label}.resources.json
@@ -336,6 +340,10 @@ services:
       - /var/lib/zinder/wallet
       - --raw-blob-retention
       - ${ZINDER_BENCH_SEGMENTED_RAW_BLOB_RETENTION:-none}
+      - --canonical-publication-mode
+      - trusted-fresh
+      - --fixture-cache-policy
+      - ${ZINDER_BENCH_FIXTURE_CACHE_POLICY:?set ZINDER_BENCH_FIXTURE_CACHE_POLICY to warm or cold}
       - --software-revision
       - ${ZINDER_BENCH_SOFTWARE_REVISION:?set ZINDER_BENCH_SOFTWARE_REVISION to the exact tested revision}
       - --trial-id
@@ -343,9 +351,9 @@ services:
       - --runner-id
       - ${ZINDER_BENCH_RUNNER_ID:?set ZINDER_BENCH_RUNNER_ID to the immutable hardware, storage, and resource profile identity}
       - --cpu-limit-cores
-      - ${ZINDER_BENCH_SEGMENTED_DIRECT_TOTAL_CPUS:-7.5}
+      - ${ZINDER_BENCH_SEGMENTED_ARM_CPUS:-7.5}
       - --memory-limit-bytes
-      - ${ZINDER_BENCH_SEGMENTED_DIRECT_TOTAL_MEMORY_LIMIT_BYTES:-16642998272}
+      - ${ZINDER_BENCH_SEGMENTED_ARM_MEMORY_LIMIT_BYTES:-16642998272}
       - --storage-class
       - ${ZINDER_BENCH_STORAGE_CLASS:?set ZINDER_BENCH_STORAGE_CLASS to the measured volume and host storage class}
       - --image-reference
@@ -359,12 +367,12 @@ services:
     restart: "no"
     init: true
     cgroup: private
-    cpus: ${ZINDER_BENCH_SEGMENTED_DIRECT_TOTAL_CPUS:-7.5}
-    mem_limit: ${ZINDER_BENCH_SEGMENTED_DIRECT_TOTAL_MEMORY_LIMIT_BYTES:-16642998272}
+    cpus: ${ZINDER_BENCH_SEGMENTED_ARM_CPUS:-7.5}
+    mem_limit: ${ZINDER_BENCH_SEGMENTED_ARM_MEMORY_LIMIT_BYTES:-16642998272}
     networks: [storage-benchmark]
     environment:
       <<: *rocksdb-segmented-resources
-      ZINDER_BENCH_RESOURCE_EVIDENCE_PATH: /benchmark/results/rocksdb-segmented-streaming-${ZINDER_BENCH_SOFTWARE_REVISION}-${ZINDER_BENCH_TRIAL_ID:?set ZINDER_BENCH_TRIAL_ID to the unique campaign trial label}.resources.json
+      ZINDER_BENCH_RESOURCE_EVIDENCE_PATH: /benchmark/results/rocksdb-segmented-streaming-${ZINDER_BENCH_SEGMENTED_STREAMING_READERS:-16}-${ZINDER_BENCH_SOFTWARE_REVISION}-${ZINDER_BENCH_TRIAL_ID:?set ZINDER_BENCH_TRIAL_ID to the unique campaign trial label}.resources.json
       ZINDER_BENCH_RESOURCE_COMPONENT_ID: rocksdb-segmented-streaming
     ulimits: *rocksdb-segmented-ulimits
     volumes: *rocksdb-segmented-volumes
@@ -375,7 +383,7 @@ services:
       - --canonical-store
       - /var/lib/zinder/canonical
       - --secondary-root
-      - /var/lib/zinder/streaming-secondary
+      - /var/lib/zinder/streaming-secondary-${ZINDER_BENCH_SEGMENTED_STREAMING_READERS:-16}
       - --software-revision
       - ${ZINDER_BENCH_SOFTWARE_REVISION:?set ZINDER_BENCH_SOFTWARE_REVISION to the exact tested revision}
       - --evict-page-cache
@@ -383,8 +391,21 @@ services:
       - ${ZINDER_BENCH_SEGMENTED_STREAMING_START_HEIGHT:-419200}
       - --streaming-readers
       - ${ZINDER_BENCH_SEGMENTED_STREAMING_READERS:-16}
+      - --streaming-warm-up
+      - --trial-id
+      - ${ZINDER_BENCH_TRIAL_ID:?set ZINDER_BENCH_TRIAL_ID to the unique campaign trial label}
+      - --runner-id
+      - ${ZINDER_BENCH_RUNNER_ID:?set ZINDER_BENCH_RUNNER_ID to the immutable hardware, storage, and resource profile identity}
+      - --cpu-limit-cores
+      - ${ZINDER_BENCH_SEGMENTED_ARM_CPUS:-7.5}
+      - --memory-limit-bytes
+      - ${ZINDER_BENCH_SEGMENTED_ARM_MEMORY_LIMIT_BYTES:-16642998272}
+      - --storage-class
+      - ${ZINDER_BENCH_STORAGE_CLASS:?set ZINDER_BENCH_STORAGE_CLASS to the measured volume and host storage class}
+      - --image-reference
+      - ${ZINDER_BENCH_IMAGE}
       - --report
-      - /benchmark/results/rocksdb-compact-block-range-${ZINDER_BENCH_SOFTWARE_REVISION}-${ZINDER_BENCH_TRIAL_ID:?set ZINDER_BENCH_TRIAL_ID to the unique campaign trial label}.json
+      - /benchmark/results/rocksdb-compact-block-range-${ZINDER_BENCH_SEGMENTED_STREAMING_READERS:-16}-${ZINDER_BENCH_SOFTWARE_REVISION}-${ZINDER_BENCH_TRIAL_ID}.json
 
   postgres-segmented-build:
     image: ${ZINDER_BENCH_IMAGE:?set ZINDER_BENCH_IMAGE to an immutable image ID or digest-pinned reference}
@@ -392,8 +413,8 @@ services:
     restart: "no"
     init: true
     cgroup: private
-    cpus: ${ZINDER_BENCH_SEGMENTED_CLIENT_CPUS:-1.5}
-    mem_limit: ${ZINDER_BENCH_SEGMENTED_CLIENT_MEMORY_LIMIT_BYTES:-8053063680}
+    cpus: ${ZINDER_BENCH_SEGMENTED_ARM_CPUS:-7.5}
+    mem_limit: ${ZINDER_BENCH_SEGMENTED_ARM_MEMORY_LIMIT_BYTES:-16642998272}
     networks: [storage-benchmark]
     depends_on:
       postgres-database:
@@ -426,12 +447,6 @@ services:
       - "0"
       - --rocksdb-baseline-report
       - /benchmark/results/rocksdb-storage-lifecycle-${ZINDER_BENCH_SOFTWARE_REVISION}-${ZINDER_BENCH_TRIAL_ID}.json
-      - --streaming-start-height
-      - ${ZINDER_BENCH_SEGMENTED_STREAMING_START_HEIGHT:-419200}
-      - --streaming-readers
-      - ${ZINDER_BENCH_SEGMENTED_STREAMING_READERS:-16}
-      - --rocksdb-streaming-baseline-report
-      - /benchmark/results/rocksdb-compact-block-range-${ZINDER_BENCH_SOFTWARE_REVISION}-${ZINDER_BENCH_TRIAL_ID}.json
       - --fixture-cache-policy
       - ${ZINDER_BENCH_FIXTURE_CACHE_POLICY:?set ZINDER_BENCH_FIXTURE_CACHE_POLICY to warm or cold}
       - --schema
@@ -443,9 +458,9 @@ services:
       - --block-prepare-concurrency
       - ${ZINDER_BENCH_SEGMENTED_BLOCK_PREPARE_CONCURRENCY:-unset-read-the-rocksdb-lifecycle-report}
       - --client-cpu-limit-cores
-      - ${ZINDER_BENCH_SEGMENTED_CLIENT_CPUS:-1.5}
+      - ${ZINDER_BENCH_SEGMENTED_ARM_CPUS:-7.5}
       - --client-memory-limit-bytes
-      - ${ZINDER_BENCH_SEGMENTED_CLIENT_MEMORY_LIMIT_BYTES:-8053063680}
+      - ${ZINDER_BENCH_SEGMENTED_ARM_MEMORY_LIMIT_BYTES:-16642998272}
       - --database-cpu-limit-cores
       - ${ZINDER_BENCH_POSTGRES_DATABASE_CPUS:-6.0}
       - --database-memory-limit-bytes
@@ -459,9 +474,9 @@ services:
       - --runner-id
       - ${ZINDER_BENCH_RUNNER_ID:?set ZINDER_BENCH_RUNNER_ID to the immutable hardware, storage, and resource profile identity}
       - --cpu-limit-cores
-      - ${ZINDER_BENCH_SEGMENTED_DIRECT_TOTAL_CPUS:-7.5}
+      - ${ZINDER_BENCH_SEGMENTED_POSTGRES_DIRECT_TOTAL_CPUS:-13.5}
       - --memory-limit-bytes
-      - ${ZINDER_BENCH_SEGMENTED_DIRECT_TOTAL_MEMORY_LIMIT_BYTES:-16642998272}
+      - ${ZINDER_BENCH_SEGMENTED_POSTGRES_DIRECT_TOTAL_MEMORY_LIMIT_BYTES:-25232932864}
       - --storage-class
       - ${ZINDER_BENCH_STORAGE_CLASS:?set ZINDER_BENCH_STORAGE_CLASS to the measured volume and host storage class}
       - --image-reference
@@ -475,8 +490,8 @@ services:
     restart: "no"
     init: true
     cgroup: private
-    cpus: ${ZINDER_BENCH_SEGMENTED_CLIENT_CPUS:-1.5}
-    mem_limit: ${ZINDER_BENCH_SEGMENTED_CLIENT_MEMORY_LIMIT_BYTES:-8053063680}
+    cpus: ${ZINDER_BENCH_SEGMENTED_ARM_CPUS:-7.5}
+    mem_limit: ${ZINDER_BENCH_SEGMENTED_ARM_MEMORY_LIMIT_BYTES:-16642998272}
     networks: [storage-benchmark]
     depends_on:
       postgres-database:
@@ -515,6 +530,12 @@ services:
       - ${ZINDER_BENCH_SEGMENTED_CONCURRENT_READERS:-4}
       - --mempool-churn-txs-per-block
       - ${ZINDER_BENCH_SEGMENTED_MEMPOOL_CHURN:-8}
+      - --streaming-start-height
+      - ${ZINDER_BENCH_SEGMENTED_STREAMING_START_HEIGHT:-419200}
+      - --streaming-readers
+      - ${ZINDER_BENCH_SEGMENTED_CONCURRENT_READERS:-4}
+      - --rocksdb-streaming-baseline-report
+      - /benchmark/results/rocksdb-compact-block-range-${ZINDER_BENCH_SEGMENTED_CONCURRENT_READERS:-4}-${ZINDER_BENCH_SOFTWARE_REVISION}-${ZINDER_BENCH_TRIAL_ID}.json
       - --fixture-cache-policy
       - ${ZINDER_BENCH_FIXTURE_CACHE_POLICY:?set ZINDER_BENCH_FIXTURE_CACHE_POLICY to warm or cold}
       - --schema
@@ -526,9 +547,9 @@ services:
       - --block-prepare-concurrency
       - ${ZINDER_BENCH_SEGMENTED_BLOCK_PREPARE_CONCURRENCY:-unset-read-the-rocksdb-lifecycle-report}
       - --client-cpu-limit-cores
-      - ${ZINDER_BENCH_SEGMENTED_CLIENT_CPUS:-1.5}
+      - ${ZINDER_BENCH_SEGMENTED_ARM_CPUS:-7.5}
       - --client-memory-limit-bytes
-      - ${ZINDER_BENCH_SEGMENTED_CLIENT_MEMORY_LIMIT_BYTES:-8053063680}
+      - ${ZINDER_BENCH_SEGMENTED_ARM_MEMORY_LIMIT_BYTES:-16642998272}
       - --database-cpu-limit-cores
       - ${ZINDER_BENCH_POSTGRES_DATABASE_CPUS:-6.0}
       - --database-memory-limit-bytes
@@ -542,9 +563,9 @@ services:
       - --runner-id
       - ${ZINDER_BENCH_RUNNER_ID:?set ZINDER_BENCH_RUNNER_ID to the immutable hardware, storage, and resource profile identity}
       - --cpu-limit-cores
-      - ${ZINDER_BENCH_SEGMENTED_DIRECT_TOTAL_CPUS:-7.5}
+      - ${ZINDER_BENCH_SEGMENTED_POSTGRES_DIRECT_TOTAL_CPUS:-13.5}
       - --memory-limit-bytes
-      - ${ZINDER_BENCH_SEGMENTED_DIRECT_TOTAL_MEMORY_LIMIT_BYTES:-16642998272}
+      - ${ZINDER_BENCH_SEGMENTED_POSTGRES_DIRECT_TOTAL_MEMORY_LIMIT_BYTES:-25232932864}
       - --storage-class
       - ${ZINDER_BENCH_STORAGE_CLASS:?set ZINDER_BENCH_STORAGE_CLASS to the measured volume and host storage class}
       - --image-reference
@@ -558,8 +579,8 @@ services:
     restart: "no"
     init: true
     cgroup: private
-    cpus: ${ZINDER_BENCH_SEGMENTED_CLIENT_CPUS:-1.5}
-    mem_limit: ${ZINDER_BENCH_SEGMENTED_CLIENT_MEMORY_LIMIT_BYTES:-8053063680}
+    cpus: ${ZINDER_BENCH_SEGMENTED_ARM_CPUS:-7.5}
+    mem_limit: ${ZINDER_BENCH_SEGMENTED_ARM_MEMORY_LIMIT_BYTES:-16642998272}
     networks: [storage-benchmark]
     depends_on:
       postgres-database:
@@ -589,6 +610,12 @@ services:
       - ${ZINDER_BENCH_SEGMENTED_CONCURRENT_READERS:-4}
       - --mempool-churn-txs-per-block
       - ${ZINDER_BENCH_SEGMENTED_MEMPOOL_CHURN:-8}
+      - --streaming-start-height
+      - ${ZINDER_BENCH_SEGMENTED_STREAMING_START_HEIGHT:-419200}
+      - --streaming-readers
+      - ${ZINDER_BENCH_SEGMENTED_CONCURRENT_READERS:-4}
+      - --rocksdb-streaming-baseline-report
+      - /benchmark/results/rocksdb-compact-block-range-${ZINDER_BENCH_SEGMENTED_CONCURRENT_READERS:-4}-${ZINDER_BENCH_SOFTWARE_REVISION}-${ZINDER_BENCH_TRIAL_ID}.json
       - --pooler-cpu-limit-cores
       - ${ZINDER_BENCH_PGBOUNCER_CPUS:-0.5}
       - --pooler-memory-limit-bytes
@@ -606,9 +633,9 @@ services:
       - --block-prepare-concurrency
       - ${ZINDER_BENCH_SEGMENTED_BLOCK_PREPARE_CONCURRENCY:-unset-read-the-rocksdb-lifecycle-report}
       - --client-cpu-limit-cores
-      - ${ZINDER_BENCH_SEGMENTED_CLIENT_CPUS:-1.5}
+      - ${ZINDER_BENCH_SEGMENTED_ARM_CPUS:-7.5}
       - --client-memory-limit-bytes
-      - ${ZINDER_BENCH_SEGMENTED_CLIENT_MEMORY_LIMIT_BYTES:-8053063680}
+      - ${ZINDER_BENCH_SEGMENTED_ARM_MEMORY_LIMIT_BYTES:-16642998272}
       - --database-cpu-limit-cores
       - ${ZINDER_BENCH_POSTGRES_DATABASE_CPUS:-6.0}
       - --database-memory-limit-bytes
@@ -622,9 +649,9 @@ services:
       - --runner-id
       - ${ZINDER_BENCH_RUNNER_ID:?set ZINDER_BENCH_RUNNER_ID to the immutable hardware, storage, and resource profile identity}
       - --cpu-limit-cores
-      - ${ZINDER_BENCH_POSTGRES_TOTAL_CPUS:-8.0}
+      - ${ZINDER_BENCH_SEGMENTED_POSTGRES_POOLED_TOTAL_CPUS:-14.0}
       - --memory-limit-bytes
-      - ${ZINDER_BENCH_POSTGRES_TOTAL_MEMORY_LIMIT_BYTES:-17179869184}
+      - ${ZINDER_BENCH_SEGMENTED_POSTGRES_POOLED_TOTAL_MEMORY_LIMIT_BYTES:-25769803776}
       - --storage-class
       - ${ZINDER_BENCH_STORAGE_CLASS:?set ZINDER_BENCH_STORAGE_CLASS to the measured volume and host storage class}
       - --image-reference
