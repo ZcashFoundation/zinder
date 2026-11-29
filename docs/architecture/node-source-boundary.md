@@ -227,7 +227,7 @@ another network or chain. See
 
 | Class | Meaning |
 | --- | --- |
-| `node_unreachable` | The endpoint cannot be reached or refused the credentials |
+| `node_unreachable` | The endpoint cannot be reached, refused the credentials, or is warming up |
 | `node_rate_limited` | The node refused the call with HTTP 429 because it holds its connection limit |
 | `upstream_view_changed` | The node's best chain changed during the operation |
 | `stream_disconnected` | An indexer subscription disconnected |
@@ -235,6 +235,19 @@ another network or chain. See
 | `protocol_mismatch` | A response violates the expected wire contract |
 | `malformed` | Node bytes cannot be parsed |
 | `configuration` | The adapter configuration or a request limit refused the operation |
+
+Malformed replies and mismatched response IDs on ingest chain reads report
+`protocol_mismatch`. These reads include `getbestblockheightandhash`, raw
+block reads, hash-keyed `z_gettreestate` checkpoints, and
+`z_getsubtreesbyindex` ranges. A non-JSON HTTP 200 response, such as a
+proxy's HTML maintenance page, stops construction and does not count toward
+a follower switch. Mempool tip fences and readiness probes read the same
+tip method and keep `node_unreachable` for unusable replies. Tip call
+refusals such as Zebra's `No blocks in state` also report
+`node_unreachable`. A batch refusal for response size splits the request. During construction and following, explicit
+startup and initial-download refusals (codes `-28` and `-10`) on block
+batches, hash-keyed tree checkpoints, and subtree root ranges report
+`node_unreachable` and are eligible for bounded retries.
 
 Zebra refuses a connection over its JSON-RPC connection limit with HTTP 429.
 The source reports it as `NodeRateLimited`, classed `node_rate_limited`. The

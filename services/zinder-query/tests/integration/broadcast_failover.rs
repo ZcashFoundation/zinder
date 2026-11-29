@@ -296,7 +296,7 @@ impl EndpointOnlyActivation {
 ///
 /// The bytes are a version 4 (Sapling) transaction with no inputs, outputs,
 /// or shielded data.
-fn decodable_transaction() -> eyre::Result<(RawTransactionBytes, TransactionId)> {
+pub(super) fn decodable_transaction() -> eyre::Result<(RawTransactionBytes, TransactionId)> {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(&0x8000_0004_u32.to_le_bytes());
     bytes.extend_from_slice(&0x892f_2085_u32.to_le_bytes());

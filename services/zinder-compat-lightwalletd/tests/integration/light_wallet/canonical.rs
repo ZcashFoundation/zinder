@@ -382,6 +382,27 @@ async fn canonical_miss_get_transaction_charges_the_forwarding_budget_before_tip
 }
 
 #[tokio::test]
+async fn unreadable_upstream_transaction_reply_is_unavailable() -> Result<()> {
+    let mined = TransactionId::from_bytes([0x55; 32]);
+    let (fixture, _) = mined_without_retention(mined, Duration::from_secs(2), |served| {
+        [
+            method("getrawtransaction")
+                .reply(RpcReply::RawBody("<html>Maintenance</html>".to_owned())),
+            method("getrawtransaction").reply(mined_reply(mined, served, "55")),
+        ]
+    })?;
+    let lookup = || fixture.adapter.get_transaction(transaction(mined));
+    let status = lookup()
+        .await
+        .err()
+        .ok_or_else(|| eyre!("expected a retryable transaction read failure"))?;
+    assert_eq!(status.code(), Code::Unavailable);
+    assert_eq!(lookup().await?.into_inner().data, [0x55]);
+    assert_eq!(fixture.node.requests_for("getrawtransaction")?.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
 async fn coalesced_malformed_hex_get_transaction_preserves_data_loss() -> Result<()> {
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let handle = recorder.handle();

@@ -534,7 +534,7 @@ where
         "started canonical construction"
     );
     warn_if_every_block_construction_lacks_qualified_cpus(config.tree_state_checkpoint_selection);
-    let loaded = load_fresh_canonical_until_cancelled(
+    let loaded = Box::pin(load_fresh_canonical_until_cancelled(
         builder,
         source,
         &config.construction,
@@ -542,8 +542,9 @@ where
             cancel,
             progress: Some(progress),
             known_source_tip_height: Some(source_tip.height),
+            node_failover: config.follow.node_failover.as_ref(),
         },
-    )
+    ))
     .await
     .map_err(|error| {
         if matches!(error, CanonicalConstructionError::Cancelled) {

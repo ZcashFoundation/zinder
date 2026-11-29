@@ -296,7 +296,7 @@ snapshot for up to 30 seconds while it loads the next one.
 | --- | --- |
 | `starting` | Until startup finishes. With `node.health.addr` set, also until the first successful health probe. |
 | `syncing` | During fresh construction, while trailing the node, when the certified mempool snapshot trails the tip for 30 seconds, or when a replacement has waited 30 seconds for certification. |
-| `node_unavailable` | The active node fails. Ingest keeps its state and retries. |
+| `node_unavailable` | The active node fails. During following, ingest keeps its state and retries. During construction, see the failover conditions below. |
 | `upstream_not_ready` | The `[node.health]` probe reports the node not synchronized. |
 | `node_capability_missing` | At startup, the node lacks a required method, or it prunes and no READY store exists to follow. Ingest exits. |
 | `node_retained_history_insufficient` | At startup, the only configured node prunes past the store's recovery floor or reports no verifiable horizon, and ingest exits. While following, the active node's horizon passes the floor, becomes unverifiable, or stops being reported. Ingest checks it once `[node.health].poll_interval` (30 seconds by default) has passed and work in flight finishes, after every endpoint switch and failed read, and right before every commit. During the hold it commits no chain updates, keeps applying control-plane commands, mempool and maintenance writes included, and resumes when a sample finds the floor covered, as [ADR-0007](../adrs/0007-node-failure-recovery-and-transport-policy.md) decision 11 records. Its readers keep serving the frozen view; after a restart they refuse traffic with `canonical_tip_unconfirmed` until the follower confirms the fence on a qualifying node. |
@@ -317,6 +317,10 @@ During fresh construction, `/readyz` stays `not_ready` (`503`) with
   `current_height`, `lag_blocks`, and `zinder_readiness_sync_lag_blocks` at a
   bounded cadence until `current_height` reaches `target_height` and
   `lag_blocks` reaches `0`.
+- If construction switches endpoints, `active_node.position` changes and
+  `target_height` retains the fixed build tip. Check `node_endpoint_skipped`
+  for refusals such as `build_tip_mismatch` and `pruned`. See
+  [Node endpoint failover](../architecture/chain-ingestion.md#node-endpoint-failover).
 - Ingest stays `not_ready` in `bulk_catchup` through subtree verification,
   baseline publication, and store installation, then transitions to
   `following_tip`. See [Fresh construction](metrics.md#fresh-construction) for
@@ -335,7 +339,7 @@ While ingest follows the node, its `/readyz` can include the optional field
 health probe says the node is syncing, even while ingest's own `/readyz`
 shows `syncing`. If a later probe fails to obtain a health response, its
 input becomes `node_unavailable` and writer status clears `upstream_not_ready`.
-Ingest then keeps retrying until the node synchronizes.
+While following, ingest keeps retrying until a node synchronizes.
 With fallback nodes, a switch resets the probe's input to `starting` until
 the first successful observation of the new endpoint. See
 [Chain ingestion](../architecture/chain-ingestion.md#node-endpoint-failover).

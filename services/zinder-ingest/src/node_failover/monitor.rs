@@ -255,38 +255,18 @@ where
         state: NodeEndpointState::Ineligible(reason),
         evaluation: None,
     };
-    let unreachable = Observation::Standby {
-        state: NodeEndpointState::Unreachable,
-        evaluation: None,
-    };
-    // The genesis check covers endpoints that startup deferred or found
-    // unreachable, which were never checked against the configured network.
     // Retained history is checked against the follower's current recovery
     // floor, so a pruned candidate whose horizon passed it stops qualifying.
     let retained_history = fence.map_or(shared.startup_retained_history, |fence| {
         RetainedHistoryRequirement::RecoveryFloor(fence.required_recovery_floor)
     });
-    match EndpointAdmission::check(endpoint, shared.genesis_hash, retained_history).await {
-        EndpointAdmission::Admitted(admitted) => {
-            if admitted.activations != *admitted_activations {
-                return ineligible(IneligibleReason::Refused(
-                    EndpointExclusion::ScheduleConflict,
-                ));
-            }
-            if ValuePoolCapabilities::of(admitted.capabilities) != shared.value_pool_capabilities {
-                return ineligible(IneligibleReason::CapabilityMismatch);
-            }
-        }
-        EndpointAdmission::Excluded(exclusion) => {
-            return ineligible(IneligibleReason::Refused(exclusion));
-        }
-        EndpointAdmission::Ineligible(reason) => return ineligible(reason),
-        EndpointAdmission::Unreachable(_) | EndpointAdmission::Deferred => return unreachable,
-    }
-    match readiness_of(endpoint).await {
-        Ok(true) => {}
-        Ok(false) => return ineligible(IneligibleReason::NotReady),
-        Err(_) => return unreachable,
+    if let Err(state) =
+        check_candidate_admission(shared, endpoint, admitted_activations, retained_history).await
+    {
+        return Observation::Standby {
+            state,
+            evaluation: None,
+        };
     }
     let Some(fence) = fence else {
         return Observation::Standby {
@@ -310,7 +290,47 @@ where
         Err(ChainStandingError::DivergedAtOrBelowSettlement) => {
             ineligible(IneligibleReason::DivergedAtOrBelowSettlement)
         }
-        Err(ChainStandingError::Unreachable(_)) => unreachable,
+        Err(ChainStandingError::Unreachable(error)) => Observation::Standby {
+            state: super::standby_source_error(&error),
+            evaluation: None,
+        },
+    }
+}
+
+pub(super) async fn check_candidate_admission<Endpoint: NodeSource>(
+    shared: &FailoverShared<Endpoint>,
+    endpoint: &Endpoint,
+    admitted_activations: &NetworkUpgradeActivations,
+    retained_history: RetainedHistoryRequirement,
+) -> Result<(), NodeEndpointState> {
+    // The genesis check covers endpoints that startup deferred or found
+    // unreachable, which were never checked against the configured network.
+    match EndpointAdmission::check(endpoint, shared.genesis_hash, retained_history).await {
+        EndpointAdmission::Admitted(admitted) => {
+            if admitted.activations != *admitted_activations {
+                return Err(NodeEndpointState::Ineligible(IneligibleReason::Refused(
+                    EndpointExclusion::ScheduleConflict,
+                )));
+            }
+            if ValuePoolCapabilities::of(admitted.capabilities) != shared.value_pool_capabilities {
+                return Err(NodeEndpointState::Ineligible(
+                    IneligibleReason::CapabilityMismatch,
+                ));
+            }
+        }
+        EndpointAdmission::Excluded(exclusion) => {
+            return Err(NodeEndpointState::Ineligible(IneligibleReason::Refused(
+                exclusion,
+            )));
+        }
+        EndpointAdmission::Ineligible(reason) => return Err(NodeEndpointState::Ineligible(reason)),
+        EndpointAdmission::Unreachable(error) => return Err(super::standby_source_error(&error)),
+        EndpointAdmission::Deferred => return Err(NodeEndpointState::Unreachable),
+    }
+    match readiness_of(endpoint).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(NodeEndpointState::Ineligible(IneligibleReason::NotReady)),
+        Err(error) => Err(super::standby_source_error(&error)),
     }
 }
 
@@ -354,7 +374,7 @@ where
     }
 }
 
-fn log_state_change(position: usize, state: NodeEndpointState) {
+pub(super) fn log_state_change(position: usize, state: NodeEndpointState) {
     match state {
         NodeEndpointState::Ineligible(reason) => tracing::info!(
             target: "zinder::ingest",
