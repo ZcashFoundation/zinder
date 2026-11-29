@@ -266,6 +266,17 @@ fn open_explorer_stores(
     Ok((canonical_secondary, materialized_view_store))
 }
 
+// RocksDB creates only the leaf directory of a secondary, so the shared parent must exist.
+// Callers invoke this only once a primary store is present, so an explorer that serves without
+// stores never touches the path.
+fn ensure_secondary_directory(explorer_config: &ExplorerConfig) -> Result<(), ExplorerConfigError> {
+    let path = &explorer_config.storage.secondary_path;
+    std::fs::create_dir_all(path).map_err(|source| ExplorerConfigError::SecondaryDirectoryCreate {
+        path: path.clone(),
+        source,
+    })
+}
+
 fn build_materialized_view_catchup_task(
     explorer_config: &ExplorerConfig,
     materialized_view_store: Option<MaterializedViewStore>,
@@ -540,6 +551,10 @@ fn open_canonical_secondary(
         }
     };
 
+    if let Err(error) = ensure_secondary_directory(explorer_config) {
+        open_storage_phase.fail(&error);
+        return Err(error);
+    }
     let secondary_path = explorer_config.storage.secondary_path.join("canonical");
     match RocksDbCanonicalSecondary::open_ready_adopting_writer_schedule(
         primary_path,
@@ -628,6 +643,10 @@ fn open_materialized_view_store(
             open_storage_phase.fail(&wrapped);
             return Err(wrapped);
         }
+    }
+    if let Err(error) = ensure_secondary_directory(explorer_config) {
+        open_storage_phase.fail(&error);
+        return Err(error);
     }
     match MaterializedViewStore::open_explorer_views_secondary(
         &materialized_view_path,
@@ -830,7 +849,10 @@ mod tests {
         ComposedReadiness, Readiness, ReadinessCause, ReadinessInput, ReadinessState,
     };
 
-    use super::spawn_materialized_view_catchup_task;
+    use super::{
+        ExplorerConfigOverrides, load_explorer_config, open_explorer_stores,
+        spawn_materialized_view_catchup_task,
+    };
     use crate::MaterializedViewStoreError;
 
     async fn wait_for_cause(readiness: &Readiness, expected: &ReadinessCause) {
@@ -838,6 +860,28 @@ mod tests {
         while readiness.report().cause != *expected && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+    }
+
+    #[test]
+    fn storeless_start_never_touches_an_uncreatable_secondary_path() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let blocked = dir.path().join("secondary");
+        std::fs::write(&blocked, "not a directory")?;
+        let config = load_explorer_config(
+            None,
+            ExplorerConfigOverrides {
+                network: Some("zcash-regtest".to_owned()),
+                storage_path: Some(dir.path().join("store")),
+                secondary_path: Some(blocked),
+                ..ExplorerConfigOverrides::default()
+            },
+        )?;
+
+        let (canonical_secondary, materialized_view_store) = open_explorer_stores(&config)?;
+
+        assert!(canonical_secondary.is_none());
+        assert!(materialized_view_store.is_none());
+        Ok(())
     }
 
     #[tokio::test]
