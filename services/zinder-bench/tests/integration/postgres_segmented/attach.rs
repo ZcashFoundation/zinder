@@ -488,10 +488,28 @@ async fn assert_build_tables_frozen(
         .iter()
         .map(|row| row.get(0))
         .collect();
+    let autovacuum_off: Vec<String> = conn
+        .client
+        .query(
+            "SELECT c.relname FROM pg_class c
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             LEFT JOIN pg_class t ON t.oid = c.reltoastrelid
+             WHERE n.nspname = $1 AND c.relkind = 'r'
+               AND (c.reloptions IS NOT NULL OR t.reloptions IS NOT NULL)",
+            &[&schema],
+        )
+        .await?
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
     close_postgres(conn).await?;
     assert!(
         unvacuumed.is_empty(),
         "tables not vacuumed after the build: {unvacuumed:?}"
+    );
+    assert!(
+        autovacuum_off.is_empty(),
+        "tables that keep the build's autovacuum setting: {autovacuum_off:?}"
     );
     Ok(())
 }
