@@ -44,6 +44,8 @@ pub struct PreparedSegmentedBlock {
     pub raw_block_bytes: Option<Vec<u8>>,
     /// Per-transaction slice bounds within `raw_block_bytes` when `full_blocks = true`.
     pub raw_tx_slices: Vec<RawBlockTransactionSlice>,
+    /// Frontiers persisted with this block's tree-state checkpoint row, when it carries one.
+    pub tree_state_checkpoint: Option<super::preparation::CheckpointFrontierBytes>,
 }
 
 /// Complete sealed artifact trio produced for one contiguous settled span.
@@ -471,6 +473,7 @@ mod tests {
             canonical_facts_bytes: replay.into_bytes(),
             raw_block_bytes: Some(vec![0xaa; 140]),
             raw_tx_slices: Vec::new(),
+            tree_state_checkpoint: None,
         }
     }
 

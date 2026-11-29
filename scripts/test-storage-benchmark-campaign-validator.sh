@@ -25,13 +25,13 @@ producer_canonical_fixture_report_format_version="$(sed -n \
 producer_lifecycle_report_format_version="$(sed -n \
   's/^pub const ROCKSDB_STORAGE_LIFECYCLE_REPORT_FORMAT_VERSION: u32 = \([0-9][0-9]*\);$/\1/p' \
   "$repository_root/services/zinder-bench/src/report.rs")"
-[[ "$producer_lifecycle_report_format_version" == "1" ]] ||
-  fail "rocksdb-storage-lifecycle producer report format version must be v1"
+[[ "$producer_lifecycle_report_format_version" == "2" ]] ||
+  fail "rocksdb-storage-lifecycle producer report format version must be v2"
 producer_segmented_report_format_version="$(sed -n \
   's/^pub const POSTGRES_SEGMENTED_REPORT_FORMAT_VERSION: u32 = \([0-9][0-9]*\);$/\1/p' \
   "$repository_root/services/zinder-bench/src/report.rs")"
-[[ "$producer_segmented_report_format_version" == "2" ]] ||
-  fail "postgres-segmented-storage producer report format version must be v2"
+[[ "$producer_segmented_report_format_version" == "3" ]] ||
+  fail "postgres-segmented-storage producer report format version must be v3"
 grep -Fq ".report_format_version == $producer_segmented_report_format_version" \
   "$validator" ||
   fail "$(basename "$validator") does not require segmented report format $producer_segmented_report_format_version"
@@ -998,7 +998,8 @@ write_lifecycle_evidence() {
         network_upgrade_activations_fingerprint_hex: ("b" * 64),
         source_tip_at_freeze: {height: 205, hash_hex: ("c" * 64)},
         fixed_build_tip: {height: 205, hash_hex: ("c" * 64)},
-        source_tip_after_canonical_load: {height: 205, hash_hex: ("c" * 64)}
+        source_tip_after_canonical_load: {height: 205, hash_hex: ("c" * 64)},
+        fixture_manifest_sha256: null
       },
       contracts: {
         canonical_store_identity: "canonical",
@@ -1018,6 +1019,8 @@ write_lifecycle_evidence() {
           source_fetch_max_in_flight_bytes: 167772160,
           block_prepare_concurrency: 10,
           block_prepare_memory_watermark_bytes: 167772160,
+          tree_hashing_workers: 1,
+          raw_blob_retention: "none",
           canonical_rocksdb: canonical_budget,
           wallet_rocksdb: wallet_budget,
           supported_reorg_depth: 100,
@@ -1054,6 +1057,11 @@ write_lifecycle_evidence() {
         final_cold_reopen_seconds: 0.5,
         total_seconds: 9.5
       },
+      canonical_preparation_stages: [
+        {stage: "block_parse", seconds: 0.2, samples: 205},
+        {stage: "transaction_facts", seconds: 0.1, samples: 205},
+        {stage: "tree_hashing_append", seconds: 0.3, samples: 205}
+      ],
       canonical_storage_ready: (
         {
           scope: "canonical-storage-ready",
@@ -1076,6 +1084,7 @@ write_lifecycle_evidence() {
           sst_file_bytes: 12000,
           sst_file_count: 6,
           physical_store_bytes: 15000,
+          wal_file_bytes: 1024,
           database_io_mode: "buffered",
           source_tip_checkpoint_authenticated: true,
           cold_reopen_evidence_match: true,
@@ -1163,6 +1172,7 @@ write_lifecycle_evidence() {
           {stage: "ready_publication", seconds: 0.1}
         ],
         physical_store_bytes: 4096,
+        wal_file_bytes: 0,
         cold_reopen_evidence_match: true,
         canonical_fence_match: true
       },
@@ -1237,7 +1247,7 @@ validate_lifecycle_case() {
 }
 
 lifecycle_every_block="$scratch_directory/lifecycle-every-block"
-write_lifecycle_evidence "$lifecycle_every_block" 1 "every-block" 206 "trusted-fresh" 0
+write_lifecycle_evidence "$lifecycle_every_block" 2 "every-block" 206 "trusted-fresh" 0
 validate_lifecycle_case "$lifecycle_every_block" >/dev/null \
   || fail "valid v1 every-block trusted-fresh lifecycle report was rejected without explicit args"
 validate_lifecycle_case "$lifecycle_every_block" "every-block" >/dev/null \
@@ -1252,7 +1262,7 @@ if validate_lifecycle_case "$lifecycle_every_block" "every-block" "cold-certifie
 fi
 
 lifecycle_sparse="$scratch_directory/lifecycle-sparse"
-write_lifecycle_evidence "$lifecycle_sparse" 1 "cadence-and-tip" 4 "trusted-fresh" 0
+write_lifecycle_evidence "$lifecycle_sparse" 2 "cadence-and-tip" 4 "trusted-fresh" 0
 validate_lifecycle_case "$lifecycle_sparse" >/dev/null \
   || fail "valid v1 cadence-and-tip trusted-fresh lifecycle report was rejected without explicit args"
 validate_lifecycle_case "$lifecycle_sparse" "cadence-and-tip" >/dev/null \
@@ -1264,7 +1274,7 @@ if validate_lifecycle_case "$lifecycle_sparse" "every-block" >/dev/null 2>&1; th
 fi
 
 lifecycle_cold_certified="$scratch_directory/lifecycle-cold-certified"
-write_lifecycle_evidence "$lifecycle_cold_certified" 1 "every-block" 206 "cold-certified" 1.0
+write_lifecycle_evidence "$lifecycle_cold_certified" 2 "every-block" 206 "cold-certified" 1.0
 validate_lifecycle_case "$lifecycle_cold_certified" >/dev/null \
   || fail "valid v1 cold-certified lifecycle report was rejected without explicit args"
 validate_lifecycle_case "$lifecycle_cold_certified" "every-block" >/dev/null \
@@ -1276,7 +1286,7 @@ if validate_lifecycle_case "$lifecycle_cold_certified" "every-block" "trusted-fr
 fi
 
 lifecycle_trusted_nonzero_cold="$scratch_directory/lifecycle-trusted-nonzero-cold"
-write_lifecycle_evidence "$lifecycle_trusted_nonzero_cold" 1 "every-block" 206 "trusted-fresh" 1.0
+write_lifecycle_evidence "$lifecycle_trusted_nonzero_cold" 2 "every-block" 206 "trusted-fresh" 1.0
 if validate_lifecycle_case "$lifecycle_trusted_nonzero_cold" >/dev/null 2>&1; then
   fail "v1 trusted-fresh lifecycle report with nonzero canonical_cold_validation_seconds was accepted"
 fi
@@ -1285,35 +1295,35 @@ if validate_lifecycle_case "$lifecycle_trusted_nonzero_cold" "every-block" "trus
 fi
 
 lifecycle_invalid_mode="$scratch_directory/lifecycle-invalid-mode"
-write_lifecycle_evidence "$lifecycle_invalid_mode" 1 "every-block" 206 "unknown-mode" 0
+write_lifecycle_evidence "$lifecycle_invalid_mode" 2 "every-block" 206 "unknown-mode" 0
 if validate_lifecycle_case "$lifecycle_invalid_mode" >/dev/null 2>&1; then
-  fail "v1 lifecycle report with invalid canonical_publication_mode was accepted"
+  fail "lifecycle report with invalid canonical_publication_mode was accepted"
 fi
 
 lifecycle_missing_mode="$scratch_directory/lifecycle-missing-mode"
-write_lifecycle_evidence "$lifecycle_missing_mode" 1 "every-block" 206 "trusted-fresh" 0
+write_lifecycle_evidence "$lifecycle_missing_mode" 2 "every-block" 206 "trusted-fresh" 0
 mutate_report "$lifecycle_missing_mode/report.json" 'del(.resource_limits.canonical_publication_mode)'
 if validate_lifecycle_case "$lifecycle_missing_mode" >/dev/null 2>&1; then
-  fail "v1 lifecycle report missing canonical_publication_mode was accepted"
+  fail "lifecycle report missing canonical_publication_mode was accepted"
 fi
 
 lifecycle_mismatched_count="$scratch_directory/lifecycle-mismatched-count"
-write_lifecycle_evidence "$lifecycle_mismatched_count" 1 "every-block" 4 "trusted-fresh" 0
+write_lifecycle_evidence "$lifecycle_mismatched_count" 2 "every-block" 4 "trusted-fresh" 0
 if validate_lifecycle_case "$lifecycle_mismatched_count" "every-block" >/dev/null 2>&1; then
   fail "every-block lifecycle report with sparse checkpoint count was accepted"
 fi
 
 lifecycle_missing_count="$scratch_directory/lifecycle-missing-count"
-write_lifecycle_evidence "$lifecycle_missing_count" 1 "every-block" 206 "trusted-fresh" 0
+write_lifecycle_evidence "$lifecycle_missing_count" 2 "every-block" 206 "trusted-fresh" 0
 mutate_report "$lifecycle_missing_count/report.json" 'del(.canonical_storage_ready.tree_state_checkpoint_count)'
 if validate_lifecycle_case "$lifecycle_missing_count" >/dev/null 2>&1; then
-  fail "v1 lifecycle report omitting tree_state_checkpoint_count was accepted"
+  fail "lifecycle report omitting tree_state_checkpoint_count was accepted"
 fi
 
 expect_lifecycle_rejected() {
   local name="$1" mutation="$2"
   local directory="$scratch_directory/lifecycle-$name"
-  write_lifecycle_evidence "$directory" 1 "every-block" 206 "trusted-fresh" 0
+  write_lifecycle_evidence "$directory" 2 "every-block" 206 "trusted-fresh" 0
   mutate_report "$directory/report.json" "$mutation"
   if validate_lifecycle_case "$directory" >/dev/null 2>&1; then
     fail "lifecycle report $name was accepted"
@@ -1335,7 +1345,17 @@ expect_lifecycle_rejected legacy-wallet-wal-budget '.resource_limits.wallet_rock
 expect_lifecycle_rejected legacy-canonical-cache-budget '.resource_limits.canonical_rocksdb.block_cache_bytes = 67108864'
 expect_lifecycle_rejected legacy-sorter-temp-budget '.resource_limits.wallet_max_temporary_file_bytes_per_sorter = 68719476736 | .wallet_storage_ready.construction.outpoint_sort.max_temporary_file_bytes = 68719476736 | .wallet_storage_ready.construction.address_index_sort.max_temporary_file_bytes = 68719476736 | .wallet_storage_ready.construction.address_transaction_sort.max_temporary_file_bytes = 68719476736'
 expect_lifecycle_rejected secondary-budget-address-transaction-ceiling '.resource_limits.wallet_max_address_transaction_sort_memory_bytes = 1073741824 | .wallet_storage_ready.construction.address_transaction_sort.max_accounted_sort_memory_bytes = 1073741824'
-for obsolete_version in 4 5 6; do
+expect_lifecycle_rejected fixture-source-family '.source.family = "canonical-fixture" | .source.fixture_manifest_sha256 = ("3" * 64)'
+expect_lifecycle_rejected missing-fixture-manifest-field 'del(.source.fixture_manifest_sha256)'
+expect_lifecycle_rejected raw-blob-retention-all '.resource_limits.raw_blob_retention = "all"'
+expect_lifecycle_rejected parallel-tree-hashing '.resource_limits.tree_hashing_workers = 4'
+expect_lifecycle_rejected canonical-wal-exceeds-store '.canonical_storage_ready.wal_file_bytes = 20000'
+expect_lifecycle_rejected missing-wallet-wal 'del(.wallet_storage_ready.wal_file_bytes)'
+expect_lifecycle_rejected address-transaction-at-secondary-ceiling '.wallet_storage_ready.construction.address_transaction_sort.max_accounted_sort_memory_bytes = 1073741824'
+expect_lifecycle_rejected missing-preparation-stages 'del(.canonical_preparation_stages)'
+expect_lifecycle_rejected duplicate-preparation-stage '.canonical_preparation_stages += [.canonical_preparation_stages[0]]'
+expect_lifecycle_rejected negative-preparation-seconds '.canonical_preparation_stages[0].seconds = -1'
+for obsolete_version in 1 4 5 6; do
   expect_lifecycle_rejected "obsolete-version-$obsolete_version" ".report_format_version = $obsolete_version"
 done
 
@@ -1344,7 +1364,7 @@ cat >"$segmented_valid_report" <<'JSON'
 {
   "contract_identity": "benchmark-report",
   "measurement_kind": "postgres-segmented-storage",
-  "report_format_version": 2,
+  "report_format_version": 3,
   "storage_candidate": {
     "id": "postgres-segmented-storage",
     "canonical_engine": "postgres",
@@ -1386,7 +1406,7 @@ cat >"$segmented_valid_report" <<'JSON'
     "pooler_memory_limit_bytes": 536870912
   },
   "configuration": {
-    "schema_version": 2,
+    "schema_version": 3,
     "reader_mode": "pgbouncer-transaction",
     "max_segment_bytes": 268435456,
     "live_tail_max_blocks": 4,
@@ -1411,8 +1431,12 @@ cat >"$segmented_valid_report" <<'JSON'
     "wallet_projection_seconds": 0.1,
     "seal_seconds": 0.2,
     "bulk_copy_seconds": 0.3,
+    "wallet_copy_seconds": 0.05,
     "finalize_seconds": 0.2,
+    "wallet_finalize_seconds": 0.05,
+    "durable_checkpoint_seconds": 0.02,
     "bulk_build_seconds": 1.1,
+    "fresh_validation_seconds": 0.1,
     "range_streaming_seconds": 0.0
   },
   "tip_follow": {
@@ -1430,11 +1454,80 @@ cat >"$segmented_valid_report" <<'JSON'
     "canonical_storage_bytes": 80000,
     "wallet_storage_bytes": 20000,
     "total_storage_bytes": 100000,
+    "retained_wal_bytes": 4000,
+    "total_storage_bytes_with_retained_wal": 104000,
     "max_segment_byte_len": 4096,
     "live_tail_rows": 2
   },
   "range_streaming": null,
+  "durable_checkpoint_performed": true,
+  "preparation": {
+    "block_prepare_concurrency": 4,
+    "tree_hashing_workers": 1,
+    "commitment_tree_hashing": true,
+    "stages": [
+      { "stage": "block_parse", "seconds": 0.05, "samples": 10 },
+      { "stage": "tree_hashing_append", "seconds": 0.02, "samples": 10 }
+    ]
+  },
+  "build_comparison": {
+    "canonical_seconds": 1.02,
+    "wallet_seconds": 0.2,
+    "combined_seconds": 1.22,
+    "rocksdb_canonical_seconds": null,
+    "rocksdb_wallet_seconds": null,
+    "rocksdb_combined_seconds": null,
+    "canonical_ratio": null,
+    "wallet_ratio": null,
+    "combined_ratio": null,
+    "gate_statistic": "combined-canonical-plus-wallet-seconds",
+    "wallet_comparison_provisional": true,
+    "postgres_wallet_tables": ["wallet_utxo", "wallet_address_tx"],
+    "rocksdb_wallet_families_absent_in_postgres": ["transparent_address_balance", "reorg_undo"],
+    "preparation": {
+      "required_stages": [
+        "block_parse",
+        "transaction_facts",
+        "compact_artifacts",
+        "block_replay",
+        "commitment_extract",
+        "position",
+        "tree_hashing_append",
+        "tree_hashing_checkpoint"
+      ],
+      "missing_in_postgres": [],
+      "missing_in_rocksdb": [],
+      "rocksdb_block_prepare_concurrency": null,
+      "rocksdb_tree_hashing_workers": null,
+      "rocksdb_stages": [],
+      "matched": null
+    }
+  },
+  "size_comparison": {
+    "canonical_bytes": 80000,
+    "wallet_bytes": 20000,
+    "total_bytes_without_wal": 100000,
+    "retained_wal_bytes": 4000,
+    "total_bytes_with_retained_wal": 104000,
+    "rocksdb_canonical_bytes": null,
+    "rocksdb_wallet_bytes": null,
+    "rocksdb_wal_bytes": null,
+    "rocksdb_total_bytes_without_wal": null,
+    "rocksdb_total_bytes_with_wal": null,
+    "canonical_ratio": null,
+    "wallet_ratio": null,
+    "combined_ratio_without_wal": null,
+    "combined_ratio_with_wal": null,
+    "gate_statistic": "combined-relations-plus-retained-wal-bytes",
+    "wallet_comparison_provisional": true
+  },
   "adr0004_gate_evaluation": {
+    "build_gate_statistic": "combined-canonical-plus-wallet-seconds",
+    "storage_gate_statistic": "combined-relations-plus-retained-wal-bytes",
+    "build_time_ratio_vs_rocksdb": null,
+    "build_time_gate_passed": null,
+    "storage_size_ratio_vs_rocksdb": null,
+    "storage_size_gate_passed": null,
     "tip_commit_latency_under_2s": true,
     "max_segment_bytes_respected": true,
     "live_tail_bounded": true,
@@ -1483,6 +1576,67 @@ expect_segmented_rejected pooler-memory-budget-mismatch '.runtime_evidence.poole
 expect_segmented_rejected missing-wallet-projection-timing 'del(.timings.wallet_projection_seconds)'
 expect_segmented_rejected streaming-time-without-measurement '.timings.range_streaming_seconds = 1.0'
 expect_segmented_rejected streaming-gate-without-measurement '.adr0004_gate_evaluation.streaming_throughput_ratio_vs_rocksdb = 0.8 | .adr0004_gate_evaluation.streaming_throughput_gate_passed = true'
+expect_segmented_rejected wrong-schema-version '.configuration.schema_version = 2'
+expect_segmented_rejected wallet-copy-exceeds-bulk-copy '.timings.wallet_copy_seconds = 0.4'
+expect_segmented_rejected retained-wal-total-mismatch '.footprint.total_storage_bytes_with_retained_wal = 100000'
+expect_segmented_rejected retained-wal-total-without-wal '.footprint.retained_wal_bytes = null'
+expect_segmented_rejected build-parts-disagree '.build_comparison.canonical_seconds = 2.0'
+expect_segmented_rejected combined-excludes-validation '.build_comparison.combined_seconds = 1.1 | .build_comparison.canonical_seconds = 0.9'
+expect_segmented_rejected wallet-not-provisional '.build_comparison.wallet_comparison_provisional = false'
+expect_segmented_rejected size-without-wal-mismatch '.size_comparison.total_bytes_without_wal = 99000'
+expect_segmented_rejected size-gate-statistic '.size_comparison.gate_statistic = "relations-only"'
+expect_segmented_rejected trimmed-required-stages '.build_comparison.preparation.required_stages |= .[0:4]'
+expect_segmented_rejected missing-build-comparison 'del(.build_comparison)'
+
+segmented_bulk_report="$scratch_directory/segmented-bulk.json"
+jq '
+  .configuration.bulk_block_count = 10
+  | .configuration.tip_follow_block_count = 0
+  | .timings.tip_prepare_seconds = 0
+  | .tip_follow.uncontended_commit_latencies_ms.sample_count = 0
+  | .tip_follow.contended_commit_latencies_ms.sample_count = 0
+  | .adr0004_gate_evaluation.tip_commit_latency_under_2s = null
+  | .build_comparison.rocksdb_canonical_seconds = 0.5
+  | .build_comparison.rocksdb_wallet_seconds = 0.3
+  | .build_comparison.rocksdb_combined_seconds = 1.0
+  | .build_comparison.canonical_ratio = 2.04
+  | .build_comparison.wallet_ratio = (0.2 / 0.3)
+  | .build_comparison.combined_ratio = 1.22
+  | .build_comparison.preparation.rocksdb_block_prepare_concurrency = 4
+  | .build_comparison.preparation.rocksdb_tree_hashing_workers = 1
+  | .build_comparison.preparation.matched = true
+  | .size_comparison.rocksdb_canonical_bytes = 60000
+  | .size_comparison.rocksdb_wallet_bytes = 25000
+  | .size_comparison.rocksdb_wal_bytes = 5000
+  | .size_comparison.rocksdb_total_bytes_without_wal = 85000
+  | .size_comparison.rocksdb_total_bytes_with_wal = 90000
+  | .size_comparison.combined_ratio_with_wal = (104000 / 90000)
+  | .adr0004_gate_evaluation.build_time_ratio_vs_rocksdb = 1.22
+  | .adr0004_gate_evaluation.build_time_gate_passed = true
+  | .adr0004_gate_evaluation.storage_size_ratio_vs_rocksdb = (104000 / 90000)
+  | .adr0004_gate_evaluation.storage_size_gate_passed = true
+' "$segmented_valid_report" >"$segmented_bulk_report"
+"$validator" --segmented-report "$segmented_bulk_report" >/dev/null ||
+  fail "valid postgres-segmented-storage bulk report with baseline gates was rejected"
+
+expect_bulk_rejected() {
+  local name="$1" mutation="$2"
+  local mutated="$scratch_directory/segmented-bulk-$name.json"
+  jq "$mutation" "$segmented_bulk_report" >"$mutated"
+  if "$validator" --segmented-report "$mutated" >/dev/null 2>&1; then
+    fail "segmented bulk report $name was accepted"
+  fi
+}
+
+expect_bulk_rejected build-ratio-unmatched-preparation '.build_comparison.preparation.matched = false'
+expect_bulk_rejected build-ratio-with-missing-stage '.build_comparison.preparation.missing_in_postgres = ["tree_hashing_append"]'
+expect_bulk_rejected build-ratio-not-combined '.adr0004_gate_evaluation.build_time_ratio_vs_rocksdb = 1.02'
+expect_bulk_rejected build-gate-inconsistent '.adr0004_gate_evaluation.build_time_gate_passed = false'
+expect_bulk_rejected build-gate-over-threshold '.adr0004_gate_evaluation.build_time_ratio_vs_rocksdb = 4.5 | .build_comparison.combined_ratio = 4.5'
+expect_bulk_rejected size-ratio-without-wal '.footprint.retained_wal_bytes = null | .footprint.total_storage_bytes_with_retained_wal = null | .size_comparison.retained_wal_bytes = null | .size_comparison.total_bytes_with_retained_wal = null'
+expect_bulk_rejected size-ratio-without-wal-statistic '.adr0004_gate_evaluation.storage_size_ratio_vs_rocksdb = (100000 / 85000)'
+expect_bulk_rejected size-gate-inconsistent '.adr0004_gate_evaluation.storage_size_gate_passed = false'
+expect_bulk_rejected size-gate-at-threshold '.adr0004_gate_evaluation.storage_size_ratio_vs_rocksdb = 2.0 | .size_comparison.combined_ratio_with_wal = 2.0'
 
 segmented_streaming_report="$scratch_directory/segmented-streaming.json"
 jq '

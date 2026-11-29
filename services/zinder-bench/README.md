@@ -181,14 +181,48 @@ independent pipeline tuning flags. Canonical construction defaults to
 `--tree-state-checkpoint-coverage cadence-and-tip` to match fresh ingest with `explicit` coverage.
 Pass `--tree-state-checkpoint-coverage every-block` to measure the cost of
 writing dense checkpoints before READY, as wallet-serving ingest does by default. Report
-format 1 records the constructed coverage in
+format 2 records the constructed coverage in
 `resource_limits.tree_state_checkpoint_coverage`, the canonical publication mode
 in `resource_limits.canonical_publication_mode` (`trusted-fresh` or
-`cold-certified`), and the persisted row count in
-`canonical_storage_ready.tree_state_checkpoint_count`. The validator recomputes
+`cold-certified`), the stored raw-blob set in `resource_limits.raw_blob_retention`,
+the tree-hashing thread count in `resource_limits.tree_hashing_workers`, and the
+persisted row count in `canonical_storage_ready.tree_state_checkpoint_count`.
+Each store section records `wal_file_bytes`, the part of `physical_store_bytes`
+held in write-ahead log files, and `canonical_preparation_stages` lists the
+summed seconds and sample count of every canonical preparation stage the ingest
+writer recorded. The validator recomputes
 the limits and checkpoint counts and requires wallet schema 1 and the
 `lthash16-chacha12` UTXO commitment scheme.
 Diagnostic parameter sweeps belong to `rocksdb-canonical-fixture-replay`.
+
+### Build from a captured fixture
+
+To compare storage engines on identical bytes, build from a captured fixture
+instead of a node. The fixture must start at height 1 and carry the
+`canonical-replay-plan.json` sidecar written by
+`capture-canonical-fixture-checkpoints`. The fixture tip is the build tip, so
+`--tip-height` and the node flags are refused.
+
+```bash
+zinder-bench rocksdb-storage-lifecycle \
+  --network zcash-mainnet \
+  --fixture "$fixture" \
+  --canonical-store "$rocksdb/canonical" \
+  --wallet-store "$rocksdb/wallet" \
+  --cpu-limit-cores 16 \
+  --memory-limit-bytes 68719476736 \
+  --software-revision "$revision" \
+  --trial-id rocksdb-build-01 \
+  --report "$results/rocksdb-lifecycle.json"
+```
+
+The report sets `source.family` to `canonical-fixture` and
+`source.fixture_manifest_sha256` to the fixture manifest digest, and every
+source tip names the fixture tip. Add `--raw-blob-retention all` to also store
+raw blocks, the stored set that `postgres-segmented --full-blocks` builds.
+`scripts/validate-rocksdb-storage-lifecycle-report.sh` covers the Testnet node
+contract only; `postgres-segmented` checks a fixture-fed report when it reads
+it as a baseline.
 
 By default, `--canonical-publication-mode trusted-fresh` uses the same
 prepublication checks as fresh ingest. Use `--canonical-publication-mode
@@ -1427,7 +1461,7 @@ campaign case's `match` list when comparing reports that expose this flag.
 
 ## 8. Compare the segmented PostgreSQL arm with RocksDB
 
-`postgres-segmented` builds the `v2` settled-segment PostgreSQL schema from a
+`postgres-segmented` builds the version 3 settled-segment PostgreSQL schema from a
 captured fixture, follows the tip under mempool churn and concurrent readers,
 and measures the four ADR-0004 Decision 7 thresholds against `RocksDB`
 reports from the same fixture and host.
@@ -1474,13 +1508,80 @@ digests differ. Otherwise `adr0004_gate_evaluation` records
 `streaming_throughput_gate_passed` (`>= 0.5`). `streaming_gate_statistic`
 names the compared statistic.
 
+### Compare build time and size
+
+The build and size thresholds compare a full bulk build
+(`--tip-follow-blocks 0`) with a fixture-fed `rocksdb-storage-lifecycle`
+report over the same fixture, passed as `--rocksdb-baseline-report`:
+
+```bash
+zinder-bench postgres-segmented --fixture "$fixture" ... \
+  --tip-follow-blocks 0 \
+  --block-prepare-concurrency 16 \
+  --rocksdb-baseline-report "$results/rocksdb-lifecycle.json"
+```
+
+The run refuses the baseline before any database work unless it is a format 2
+lifecycle report over the same fixture manifest digest, with the same stored
+module set (`raw_blob_retention` `none` without `--full-blocks`, `all` with
+it), `cadence-and-tip` checkpoints, and the block-preparation concurrency given
+by `--block-prepare-concurrency`. The lifecycle derives its concurrency from
+`--cpu-limit-cores`, capped at 16; read it from
+`resource_limits.block_prepare_concurrency`.
+
+Both arms run the same canonical preparation. The PostgreSQL arm parses blocks
+in parallel through the ingest block-local preparation, which records the
+`zinder_ingest_canonical_block_construction_stage_duration_seconds` stages the
+RocksDB writer records. It then positions note commitments and hashes them
+into the Sapling, Orchard, and Ironwood commitment trees on one thread, as the
+RocksDB loader does with one tree-hashing worker, and stores the frontiers with
+every cadence and tip checkpoint. It also derives every completed subtree root
+and checks it against the fixture. `preparation` lists the stages the run
+timed. `build_comparison.preparation` names any of the 8 required stages that
+either arm did not run, and its `matched` field is `false` when a stage is
+missing or the concurrency differs. An unmatched comparison keeps the per-part
+ratios but leaves `build_time_ratio_vs_rocksdb` unset.
+
+`build_comparison` splits each arm into a canonical and a wallet part:
+
+| Part | PostgreSQL | RocksDB |
+| --- | --- | --- |
+| Canonical | preparation, schema creation, sealing, canonical `COPY` and indexes, the durable `CHECKPOINT`, and fresh-reader validation | source discovery through the canonical cold reopen |
+| Wallet | wallet projection, wallet `COPY`, wallet indexes and `ANALYZE` | wallet build and the final cold reopen |
+
+The build gate compares `combined_seconds` with the lifecycle's
+`total_seconds` (`combined-canonical-plus-wallet-seconds`) and passes at 4
+times or less.
+
+`size_comparison` reports canonical, wallet, and combined bytes with and without
+WAL. PostgreSQL WAL is the size of `pg_wal` after the post-build `CHECKPOINT`,
+read with `pg_ls_waldir()`; RocksDB WAL is the stores' `*.log` files. The size
+gate compares PostgreSQL relations plus retained WAL with both RocksDB stores,
+WAL files included (`combined-relations-plus-retained-wal-bytes`), and passes
+below 2 times. The `CHECKPOINT` needs superuser or `pg_checkpoint`, and
+`pg_ls_waldir()` needs superuser or `pg_monitor`. Without them,
+`durable_checkpoint_performed` is `false` or `retained_wal_bytes` is `null`, and
+the size gate stays unmeasured. `pg_wal` belongs to the whole cluster, and its
+retained size follows `min_wal_size` and `max_wal_size` (both recorded in
+`server_settings`), so run each build on a cluster that holds only the
+benchmark database.
+
+The PostgreSQL wallet schema is a provisional subset with 2 tables,
+`wallet_utxo` and `wallet_address_tx`. Every wallet ratio is therefore marked
+`wallet_comparison_provisional`, and
+`rocksdb_wallet_families_absent_in_postgres` names the RocksDB wallet families
+the PostgreSQL arm does not build. The combined ratios carry the same
+limitation. `client_memory.peak_live_utxo_entries` records the largest live
+unspent output set the benchmark client held while projecting the wallet.
+
 ## Report fields
 
 - `contract_identity`: exact benchmark report contract identity. The current identity is
   `benchmark-report`; missing or earlier identities are rejected.
 - `report_format_version`: machine-readable report contract version.
-  `canonical-replay-storage`, `rocksdb-canonical-fixture-replay`, and
-  `rocksdb-storage-lifecycle` reports all use version 1.
+  `canonical-replay-storage` and `rocksdb-canonical-fixture-replay` reports
+  use version 1, `rocksdb-storage-lifecycle` reports use version 2, and
+  `postgres-segmented-storage` reports use version 3.
 - `measurement_kind`: `rocksdb-canonical-fixture-replay`,
   `canonical-replay-storage`, or `rocksdb-storage-lifecycle`. The tagged shape
   prevents block-local replay evidence from acquiring placeholder lifecycle or

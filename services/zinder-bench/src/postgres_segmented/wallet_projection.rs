@@ -101,6 +101,7 @@ pub struct ProvisionalWalletProjection {
     pending_address_txs: Vec<WalletAddressTxRow>,
     total_utxo_count: u64,
     address_tx_count: u64,
+    peak_live_utxo_count: u64,
 }
 
 struct StageBuffers {
@@ -163,6 +164,12 @@ impl ProvisionalWalletProjection {
     #[must_use]
     pub fn live_utxo_count(&self) -> u64 {
         u64::try_from(self.live_utxos.len()).unwrap_or(0)
+    }
+
+    /// Returns the largest live unspent output set held in memory so far.
+    #[must_use]
+    pub const fn peak_live_utxo_count(&self) -> u64 {
+        self.peak_live_utxo_count
     }
 
     /// Returns the number of spent output rows queued for the next bulk `COPY` flush.
@@ -282,6 +289,7 @@ impl ProvisionalWalletProjection {
                 },
             );
         }
+        self.peak_live_utxo_count = self.peak_live_utxo_count.max(self.live_utxo_count());
     }
 
     fn collect_tx_spends(

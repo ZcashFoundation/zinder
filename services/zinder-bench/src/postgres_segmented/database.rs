@@ -165,6 +165,43 @@ pub fn validate_required_posture(settings: &PostgresServerSettings) -> Result<()
     Ok(())
 }
 
+/// Runs `CHECKPOINT` so loaded pages reach the data files, as a `RocksDB`
+/// build flushes its memtables before READY.
+///
+/// Returns `false` without failing when the role lacks the privilege, so the
+/// report can state that the checkpoint did not run.
+pub async fn run_durable_checkpoint(client: &Client) -> Result<bool, BenchError> {
+    match client.batch_execute("CHECKPOINT").await {
+        Ok(()) => Ok(true),
+        Err(err)
+            if err.code() == Some(&tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE) =>
+        {
+            Ok(false)
+        }
+        Err(err) => Err(postgres_error("running durable CHECKPOINT", &err)),
+    }
+}
+
+/// Sums the WAL segment files retained in `pg_wal`, or returns `None` when the
+/// role may not list the WAL directory.
+pub async fn measure_retained_wal_bytes(client: &Client) -> Result<Option<u64>, BenchError> {
+    match client
+        .query_one(
+            "SELECT COALESCE(SUM(size), 0)::BIGINT FROM pg_ls_waldir()",
+            &[],
+        )
+        .await
+    {
+        Ok(row) => i64_to_u64(row.get(0), "retained_wal_bytes").map(Some),
+        Err(err)
+            if err.code() == Some(&tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE) =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(postgres_error("summing retained WAL segments", &err)),
+    }
+}
+
 /// Captures the current primary WAL insert LSN as text without touching session state.
 pub async fn measure_wal_lsn(client: &Client) -> Result<WalLsn, BenchError> {
     let text: String = client
