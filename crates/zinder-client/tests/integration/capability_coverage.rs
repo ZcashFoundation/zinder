@@ -163,6 +163,7 @@ fn typed_capability_variants_match_table_strings() {
         Capability::Broadcast,
         Capability::StandardFee,
         Capability::CompactBlockScan,
+        Capability::WideCompactBlockRange,
         Capability::CompactNullifierRange,
         Capability::TransparentAddressBalances,
         Capability::TransparentAddressesUnspentOutputs,
@@ -225,6 +226,10 @@ fn typed_chain_index_covers_every_advertised_wallet_capability() {
         ),
         (
             WALLET_READ_COMPACT_BLOCK_RANGE_V3,
+            "ChainIndex::scan_compact_blocks",
+        ),
+        (
+            WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1,
             "ChainIndex::scan_compact_blocks",
         ),
         (

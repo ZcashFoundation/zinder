@@ -160,6 +160,13 @@ impl CanonicalReader for ObservedCanonicalReader {
         self.count().block_header_at(height).await
     }
 
+    async fn block_hashes_in_range(
+        &self,
+        range: BlockHeightRange,
+    ) -> Result<Vec<BlockHash>, StorageReadError> {
+        self.count().block_hashes_in_range(range).await
+    }
+
     async fn block_hash_lookup(
         &self,
         block_hash: BlockHash,

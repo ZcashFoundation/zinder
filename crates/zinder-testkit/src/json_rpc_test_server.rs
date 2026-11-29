@@ -212,6 +212,8 @@ pub enum RpcReply {
     /// The HTTP 429 answer Zebra sends once its JSON-RPC server holds its
     /// connection limit.
     RateLimited,
+    /// HTTP 200 with a body sent as-is, including invalid JSON.
+    RawBody(String),
     /// JSON-RPC response with neither `result` nor `error` set.
     Empty,
     /// Waits for the duration on the connection's OS thread, then answers
@@ -331,6 +333,12 @@ impl RpcReply {
                 reason_phrase: "Too Many Requests",
                 extra_headers: "",
                 body: "Too many connections".to_owned(),
+            }),
+            Self::RawBody(body) => ResolvedReply::Http(HttpResponse {
+                status_code: 200,
+                reason_phrase: "OK",
+                extra_headers: "",
+                body,
             }),
             Self::Empty => ResolvedReply::Body(json!({"jsonrpc": "2.0", "id": request_id})),
             Self::Delay(delay, reply) => {

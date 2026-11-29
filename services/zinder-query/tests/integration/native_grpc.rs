@@ -438,12 +438,24 @@ async fn native_grpc_service_returns_wallet_reads_from_stored_artifacts() -> eyr
     Ok(())
 }
 
+/// A wide compact-block range is bounded only by retained history, while a
+/// nullifier range keeps the bounded width.
 #[tokio::test]
-async fn native_grpc_service_checks_range_limit_before_opening_reader() -> eyre::Result<()> {
+async fn native_grpc_range_width_follows_the_wide_range_capability() -> eyre::Result<()> {
     let (grpc_adapter, _store_fixture, _ingest_control_fixture) = native_adapter().await?;
     let over_limit = DEFAULT_MAX_COMPACT_BLOCK_RANGE.get().saturating_add(1);
+    let capabilities =
+        WalletQueryService::server_info(&grpc_adapter, Request::new(wallet::ServerInfoRequest {}))
+            .await?
+            .into_inner()
+            .info
+            .and_then(|info| info.common)
+            .ok_or_else(|| eyre!("missing server descriptor"))?
+            .capabilities;
+    assert!(capabilities.iter().any(|capability| capability
+        == zinder_proto::capabilities::WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1));
 
-    let status = match WalletQueryService::compact_blocks_in_range(
+    let past_tip = match WalletQueryService::compact_blocks_in_range(
         &grpc_adapter,
         Request::new(wallet::CompactBlocksInRangeRequest {
             start_height: 1,
@@ -454,11 +466,48 @@ async fn native_grpc_service_checks_range_limit_before_opening_reader() -> eyre:
     )
     .await
     {
-        Ok(_response) => return Err(eyre!("expected range error, got success")),
+        Ok(_response) => return Err(eyre!("a range past the visible tip was served")),
         Err(status) => status,
     };
+    assert_eq!(past_tip.code(), Code::NotFound);
+    assert_eq!(
+        past_tip
+            .get_error_details()
+            .error_info()
+            .map(|error| error.reason.clone()),
+        Some(
+            ops::ErrorReason::ArtifactUnavailable
+                .as_str_name()
+                .to_owned()
+        )
+    );
 
-    assert_eq!(status.code(), Code::InvalidArgument);
+    let too_wide = match WalletQueryService::compact_nullifiers_in_range(
+        &grpc_adapter,
+        Request::new(wallet::CompactNullifiersInRangeRequest {
+            start_height: 1,
+            end_height: over_limit,
+            at_epoch_id: None,
+            pool_types: Vec::new(),
+        }),
+    )
+    .await
+    {
+        Ok(_response) => return Err(eyre!("an over-limit nullifier range was served")),
+        Err(status) => status,
+    };
+    assert_eq!(too_wide.code(), Code::InvalidArgument);
+    assert_eq!(
+        too_wide
+            .get_error_details()
+            .error_info()
+            .map(|error| error.reason.clone()),
+        Some(
+            ops::ErrorReason::BlockRangeTooLarge
+                .as_str_name()
+                .to_owned()
+        )
+    );
 
     Ok(())
 }
