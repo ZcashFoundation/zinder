@@ -65,7 +65,7 @@ struct TestChain {
     retire_after: Option<u32>,
     tail_error_at_start: Option<u32>,
     disconnect_at_start: Option<u32>,
-    server_error_at_start: Option<u32>,
+    server_error_at_start: Option<(u32, zinder_proto::v1::ops::ErrorReason)>,
     fork_start: Option<u32>,
     after: TestTips,
     omit_trailers: bool,
@@ -416,11 +416,14 @@ impl ServerStreamingService<wallet::CompactBlocksInRangeRequest> for RangeEndpoi
             self.chain.publish();
             return ready(Ok(Response::new(futures_util::stream::iter(Vec::new()))));
         }
-        if epoch == EPOCH_ID && self.chain.server_error_at_start == Some(start) {
+        if epoch == EPOCH_ID
+            && let Some((failed_start, reason)) = self.chain.server_error_at_start
+            && failed_start == start
+        {
             self.chain.publish();
             return ready(Err(zinder_proto::status_for_reason(
-                zinder_proto::v1::ops::ErrorReason::StorageUnavailable,
-                "storage temporarily unavailable",
+                reason,
+                "bounded request failed",
             )));
         }
         if epoch == EPOCH_ID && self.chain.tail_error_at_start == Some(start) {
@@ -1000,12 +1003,13 @@ async fn compact_block_sync_keeps_heights_above_a_shortened_tip_pending() -> Res
 }
 
 #[tokio::test]
-async fn compact_block_sync_reconnects_from_a_verified_checkpoint_without_trailers() -> Result<()> {
-    assert_trailerless_reconnect(SETTLED_TIP + 5).await?;
-    assert_trailerless_reconnect(SETTLED_TIP + 3).await
+async fn compact_block_sync_rewinds_to_the_opening_cutoff_after_losing_trailers() -> Result<()> {
+    assert_interrupted_tail_rewind(SETTLED_TIP + 3).await?;
+    assert_interrupted_tail_rewind(SETTLED_TIP + 5).await?;
+    assert_interrupted_tail_rewind(SETTLED_TIP).await
 }
 
-async fn assert_trailerless_reconnect(fork_start: u32) -> Result<()> {
+async fn assert_interrupted_tail_rewind(fork_start: u32) -> Result<()> {
     let chain = TestChain {
         retire_after: Some(SETTLED_TIP + 4),
         fork_start: Some(fork_start),
@@ -1021,7 +1025,7 @@ async fn assert_trailerless_reconnect(fork_start: u32) -> Result<()> {
     let range = BlockHeightRange::inclusive(BlockHeight::new(first), BlockHeight::new(VISIBLE_TIP));
     let mut sync = index.sync_compact_blocks(range, None);
     let mut applied = Vec::new();
-    let disconnected = loop {
+    let interrupted = loop {
         match sync
             .next()
             .await
@@ -1032,50 +1036,39 @@ async fn assert_trailerless_reconnect(fork_start: u32) -> Result<()> {
         }
     };
     let opening_cutoff = chain.block_id(SETTLED_TIP, EPOCH_ID)?;
+    let IndexerError::CompactBlockSyncRewindRequired {
+        last_applied,
+        rewind_to: Some(rewind_to),
+    } = interrupted
+    else {
+        eyre::bail!("expected a rewind checkpoint, got {interrupted:?}");
+    };
+    assert_eq!(last_applied, chain.block_id(SETTLED_TIP + 4, EPOCH_ID)?);
+    assert_eq!(rewind_to.block, opening_cutoff);
+    assert_eq!(rewind_to.settled_tip, opening_cutoff);
     assert_eq!(
-        disconnected.compact_range_settled_tip(),
-        Some(opening_cutoff)
+        recorded(&mut requests),
+        [(first, VISIBLE_TIP, Some(EPOCH_ID))]
     );
-    assert!(matches!(
-        &disconnected,
-        IndexerError::CompactRangeInterrupted { cause, .. }
-            if matches!(cause.as_ref(), IndexerError::ServiceUnavailable { .. })
-    ));
-    assert_eq!(
-        disconnected.retry_policy(),
-        zinder_client::RetryPolicy::RetryWithBackoff
-    );
-    let checkpoint = applied
-        .last()
-        .ok_or_eyre("no block before disconnect")?
-        .checkpoint;
-    assert_eq!(checkpoint.block.height.value(), SETTLED_TIP + 4);
-    assert_eq!(checkpoint.settled_tip.height.value(), SETTLED_TIP);
 
-    let mut resumed = index.sync_compact_blocks(range, Some(checkpoint));
-    if fork_start <= checkpoint.block.height.value() {
-        let final_block = chain.block_id(SETTLED_TIP, EPOCH_ID)?;
+    applied.retain(|block| block.block.height() <= opening_cutoff.height);
+    let mut resumed = index.sync_compact_blocks(range, Some(*rewind_to));
+    if fork_start == SETTLED_TIP {
         assert!(matches!(
             resumed.next().await,
-            Some(Err(IndexerError::CompactBlockSyncRewindRequired { rewind_to: Some(rewind_to), .. }))
-                if rewind_to.block == final_block
+            Some(Err(IndexerError::CompactBlockSyncBasisChanged { protected, .. }))
+                if protected == opening_cutoff
         ));
-        assert_eq!(
-            recorded(&mut requests),
-            [(first, VISIBLE_TIP, Some(EPOCH_ID))]
-        );
+        assert_eq!(recorded(&mut requests), Vec::<RecordedRange>::new());
         return Ok(());
     }
-    let replacement: Vec<_> = resumed.try_collect().await?;
-    applied.extend(replacement);
+    let resumed: Vec<_> = resumed.try_collect().await?;
+    applied.extend(resumed);
     assert_eq!(applied.len(), usize::try_from(VISIBLE_TIP - first + 1)?);
     assert_chain(&chain, &applied, first)?;
     assert_eq!(
         recorded(&mut requests),
-        [
-            (first, VISIBLE_TIP, Some(EPOCH_ID)),
-            (SETTLED_TIP + 5, VISIBLE_TIP, Some(EPOCH_ID + 1))
-        ]
+        [(SETTLED_TIP + 1, VISIBLE_TIP, Some(EPOCH_ID + 1))]
     );
     Ok(())
 }
@@ -1419,10 +1412,12 @@ async fn compact_block_sync_can_reopen_after_a_disconnect_before_the_header() ->
 }
 
 #[tokio::test]
-async fn compact_block_sync_keeps_the_opening_cutoff_when_a_later_bounded_call_fails() -> Result<()>
-{
+async fn compact_block_sync_refreshes_after_a_later_bounded_call_fails() -> Result<()> {
     let chain = TestChain {
-        server_error_at_start: Some(1_001),
+        server_error_at_start: Some((
+            1_001,
+            zinder_proto::v1::ops::ErrorReason::StorageUnavailable,
+        )),
         after: TestTips {
             settled: SETTLED_TIP + 6,
             ..TestTips::default()
@@ -1431,47 +1426,16 @@ async fn compact_block_sync_keeps_the_opening_cutoff_when_a_later_bounded_call_f
     };
     let (index, mut requests) = RangeEndpoint::spawn_with_chain(false, None, chain.clone()).await?;
     let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(RANGE_END));
-    let mut first = index.sync_compact_blocks(range, None);
-    let mut applied = Vec::new();
-    let error = loop {
-        match first
-            .next()
-            .await
-            .ok_or_eyre("expected a bounded call to fail")?
-        {
-            Ok(block) => applied.push(block),
-            Err(error) => break error,
-        }
-    };
-    assert!(matches!(
-        &error,
-        IndexerError::CompactRangeInterrupted { .. }
-    ));
-    assert_eq!(
-        error.reason(),
-        Some(zinder_client::ErrorReason::StorageUnavailable)
-    );
-    assert_eq!(
-        error.retry_policy(),
-        zinder_client::RetryPolicy::RetryWithBackoff
-    );
-    assert_eq!(
-        error.compact_range_settled_tip(),
-        Some(chain.block_id(SETTLED_TIP, EPOCH_ID)?)
-    );
-    assert_eq!(applied.len(), 1_000);
-    let saved = applied
-        .last()
-        .ok_or_eyre("missing checkpoint from first bounded call")?
-        .checkpoint;
 
-    let resumed: Vec<_> = index
-        .sync_compact_blocks(range, Some(saved))
-        .try_collect()
-        .await?;
-    applied.extend(resumed);
-    assert_eq!(applied.len(), usize::try_from(RANGE_END)?);
-    assert_chain(&chain, &applied, 1)?;
+    let blocks: Vec<_> = index.sync_compact_blocks(range, None).try_collect().await?;
+
+    let old = blocks
+        .get(999)
+        .ok_or_eyre("missing checkpoint before interruption")?
+        .checkpoint;
+    assert_eq!(old.settled_tip, chain.block_id(SETTLED_TIP, EPOCH_ID)?);
+    assert_eq!(blocks.len(), usize::try_from(RANGE_END)?);
+    assert_chain(&chain, &blocks, 1)?;
     assert_eq!(
         recorded(&mut requests),
         [
@@ -1480,6 +1444,55 @@ async fn compact_block_sync_keeps_the_opening_cutoff_when_a_later_bounded_call_f
             (1_001, 2_000, Some(EPOCH_ID + 1)),
             (2_001, RANGE_END, Some(EPOCH_ID + 1)),
         ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn compact_block_sync_preserves_the_cutoff_on_a_nonretryable_interruption() -> Result<()> {
+    let chain = TestChain {
+        server_error_at_start: Some((
+            1_001,
+            zinder_proto::v1::ops::ErrorReason::BlockRangeTooLarge,
+        )),
+        ..TestChain::default()
+    };
+    let (index, mut requests) = RangeEndpoint::spawn_with_chain(false, None, chain.clone()).await?;
+    let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(RANGE_END));
+    let mut sync = index.sync_compact_blocks(range, None);
+
+    for height in 1..=1_000 {
+        let block = sync
+            .try_next()
+            .await?
+            .ok_or_eyre("first chunk ended early")?;
+        assert_eq!(block.block.height().value(), height);
+    }
+    let error = sync
+        .next()
+        .await
+        .ok_or_eyre("expected a bounded call to fail")?
+        .err()
+        .ok_or_eyre("unexpected block from failed bounded call")?;
+    assert!(matches!(
+        &error,
+        IndexerError::CompactRangeInterrupted { .. }
+    ));
+    assert_eq!(
+        error.reason(),
+        Some(zinder_client::ErrorReason::BlockRangeTooLarge)
+    );
+    assert_eq!(
+        error.retry_policy(),
+        zinder_client::RetryPolicy::ClientError
+    );
+    assert_eq!(
+        error.compact_range_settled_tip(),
+        Some(chain.block_id(SETTLED_TIP, EPOCH_ID)?)
+    );
+    assert_eq!(
+        recorded(&mut requests),
+        [(1, 1_000, Some(EPOCH_ID)), (1_001, 2_000, Some(EPOCH_ID))]
     );
     Ok(())
 }

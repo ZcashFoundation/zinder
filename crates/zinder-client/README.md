@@ -75,14 +75,15 @@ the trusted state preceding your original range. The SDK can verify the
 saved parent for a shallow rewind and otherwise uses an available saved
 settlement anchor within the range.
 
-An interruption after the range header returns `CompactRangeInterrupted`.
-Use `IndexerError::compact_range_settled_tip()` for the opening cutoff. A
-newer epoch may settle replacement blocks, so its cutoff belongs to the new
-range. Once the underlying retry policy allows it, call the sync again with
-your saved checkpoint. The SDK verifies its hash before keeping progress. An
-interruption before the header carries no cutoff and yields no blocks. If a
-stream fails with `MalformedResponse`, discard the changes applied during
-that attempt and restore its starting checkpoint.
+For a retryable server or transport interruption after the header, the SDK
+uses `IndexerError::compact_range_settled_tip()` to recover the opening cutoff.
+If that range delivered applied blocks above the cutoff, restore the rewind
+checkpoint before resuming. A newer epoch may settle replacement blocks, so
+its cutoff belongs to the new range. The SDK verifies the checkpoint against
+a fresh pinned view before delivering more blocks. A disconnect before the
+header carries no cutoff and yields no blocks. If a stream fails with
+`MalformedResponse`, discard the changes applied during that attempt and
+restore its starting checkpoint.
 
 A reader that has yet to reach your saved checkpoint or target returns
 `CompactBlockSyncTargetNotVisible`. Resume later with your saved checkpoint.
