@@ -61,6 +61,9 @@ enum CallFailure {
     OtherEpoch,
     /// Sends a header for the pinned epoch with another settled tip.
     OtherSettledTip,
+    /// Sends a matching header, a block from another fork at the call's
+    /// first height, and then that height again.
+    RepeatsWrongForkBlock,
 }
 
 impl RangeEndpoint {
@@ -142,6 +145,19 @@ fn chain_view_reporting(epoch: u64, settled_tip: u32) -> wallet::ChainView {
 
 fn block_hash(height: u32) -> String {
     format!("{height:064x}")
+}
+
+fn wrong_fork_hash(height: u32) -> String {
+    format!("{:064x}", (1_u64 << 40) + u64::from(height))
+}
+
+/// A block at `height` from a fork other than the endpoint's chain.
+fn wrong_fork_chunk(height: u32) -> wallet::CompactBlocksInRangeChunk {
+    let mut chunk = block_chunk(height);
+    if let Some(wallet::compact_blocks_in_range_chunk::Body::Item(block)) = &mut chunk.body {
+        block.block_hash = wrong_fork_hash(height);
+    }
+    chunk
 }
 
 fn block_chunk(height: u32) -> wallet::CompactBlocksInRangeChunk {
@@ -276,6 +292,20 @@ impl ServerStreamingService<wallet::CompactBlocksInRangeRequest> for RangeEndpoi
             }
             Some(CallFailure::OtherEpoch) => chain_view_reporting(EPOCH_ID + 1, SETTLED_TIP),
             Some(CallFailure::OtherSettledTip) => chain_view_reporting(EPOCH_ID, SETTLED_TIP - 1),
+            Some(CallFailure::RepeatsWrongForkBlock) => {
+                let chunks = [
+                    wallet::CompactBlocksInRangeChunk {
+                        body: Some(wallet::compact_blocks_in_range_chunk::Body::Header(
+                            chain_view(),
+                        )),
+                    },
+                    wrong_fork_chunk(start),
+                    wrong_fork_chunk(start),
+                ]
+                .map(Ok)
+                .to_vec();
+                return ready(Ok(Response::new(futures_util::stream::iter(chunks))));
+            }
             None => chain_view(),
         };
         let heights: Vec<u32> = if start <= end {
@@ -454,6 +484,11 @@ async fn every_later_bounded_call_failure_reports_the_settled_tip() -> Result<()
             return Err(eyre::eyre!("{failure:?} ended with {error:?}"));
         };
         assert_eq!(*settled_tip, expected, "{failure:?}");
+        assert_eq!(
+            error.compact_range_settled_tip(),
+            cause_field.is_none().then_some(expected),
+            "only a cause that kept the stream contract leaves a cutoff to keep by: {failure:?}"
+        );
         match cause_field {
             None => assert!(
                 matches!(
@@ -513,4 +548,56 @@ async fn read_pinned_range(
             }
         }
     }
+}
+
+/// A later bounded call that breaks the stream contract after sending a
+/// block yields no cutoff to keep blocks by.
+///
+/// The second call sends a matching header and a block from another fork at
+/// height 1,001, below the range's settled tip, then repeats that height.
+/// The repeat is a contract error carrying the range's settled tip for
+/// diagnostics, but keeping sent blocks through that tip would keep the
+/// wrong-fork block, so `compact_range_settled_tip` returns `None`.
+#[tokio::test]
+async fn a_contract_error_from_a_later_call_yields_no_cutoff_to_keep_by() -> Result<()> {
+    let (index, _requests) =
+        RangeEndpoint::spawn(false, Some((1_001, CallFailure::RepeatsWrongForkBlock))).await?;
+    let mut blocks = index
+        .compact_blocks_in_range(
+            BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(RANGE_END)),
+            Some(ChainEpochId::new(EPOCH_ID)),
+        )
+        .await?;
+    let mut sent = Vec::new();
+    let error = loop {
+        match futures_util::StreamExt::next(&mut blocks)
+            .await
+            .ok_or_eyre("the range ended without an error")?
+        {
+            Ok(block) => sent.push(block),
+            Err(error) => break error,
+        }
+    };
+    let wrong_fork = zinder_core::wire::decode_rpc_block_hash_hex(&wrong_fork_hash(1_001))?;
+    assert_eq!(sent.len(), 1_001);
+    assert!(
+        sent.iter()
+            .any(|block| block.height().value() == 1_001 && block.block_hash() == wrong_fork),
+        "the offending call sent a wrong-fork block below the settled tip"
+    );
+
+    let zinder_client::IndexerError::CompactRangeInterrupted { settled_tip, cause } = &error else {
+        return Err(eyre::eyre!("unexpected range end {error:?}"));
+    };
+    assert_eq!(settled_tip.height, BlockHeight::new(SETTLED_TIP));
+    assert!(
+        matches!(**cause, zinder_client::IndexerError::MalformedResponse { field, .. } if field == "compact_block.height"),
+        "unexpected cause {cause:?}"
+    );
+    assert_eq!(error.compact_range_settled_tip(), None);
+    assert_eq!(
+        error.retry_policy(),
+        zinder_client::RetryPolicy::ClientError
+    );
+    Ok(())
 }

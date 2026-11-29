@@ -2604,28 +2604,36 @@ fn settled_tip_error(error: IndexerError, settled_tip: BlockId) -> IndexerError 
 
 /// Handles a failure that ends a compact range call before its header.
 ///
-/// A settled tip the server reports there has no header to be checked
-/// against. It is checked against `known`, the cutoff a bounded range read
-/// before its first call, when there is one, and otherwise dropped: such a
-/// call sent no blocks, so it needs no cutoff.
+/// Such a call sent no blocks, so it reports no cutoff of its own, and a
+/// settled tip the server names there is not trusted. It is only checked
+/// against `known`, the cutoff a bounded range read before its first call:
+/// a mismatch is a contract error, and a match ends the call as a plain
+/// unavailable pin. The epoch a status names in its precondition detail is
+/// not read.
 fn pre_header_error(error: IndexerError, known: Option<BlockId>) -> IndexerError {
     if !matches!(error, IndexerError::CompactRangeEpochUnavailable { .. }) {
         return error;
     }
-    known.map_or(IndexerError::ChainEpochPinUnavailable, |settled_tip| {
-        settled_tip_error(error, settled_tip)
-    })
+    if let Some(settled_tip) = known
+        && let malformed @ IndexerError::MalformedResponse { .. } =
+            settled_tip_error(error, settled_tip)
+    {
+        return malformed;
+    }
+    IndexerError::ChainEpochPinUnavailable
 }
 
 /// Reports `settled_tip` on any error from the second or a later call of a
 /// bounded range, whatever stage the call reached.
 ///
 /// Earlier calls already sent blocks of the range's epoch, so the caller
-/// needs the cutoff even when the later call fails before its header or
-/// breaks the stream contract; a contract error then travels as the cause.
+/// needs the cutoff even when the later call fails before its header. A
+/// contract error travels as the cause; the later call's blocks are then
+/// not trusted, which [`IndexerError::compact_range_settled_tip`] reports
+/// by returning `None`.
 fn later_call_error(error: IndexerError, settled_tip: BlockId) -> IndexerError {
     let error = settled_tip_error(error, settled_tip);
-    if error.compact_range_settled_tip() == Some(settled_tip) {
+    if error.reported_compact_range_settled_tip() == Some(settled_tip) {
         return error;
     }
     IndexerError::CompactRangeInterrupted {
@@ -3926,6 +3934,26 @@ mod tests {
                 },
             )),
         }
+    }
+
+    #[test]
+    fn a_settled_tip_reported_before_the_header_is_not_kept() {
+        let known = BlockId::new(BlockHeight::new(30), BlockHash::from_bytes([0x30; 32]));
+        let other = BlockId::new(BlockHeight::new(31), BlockHash::from_bytes([0x31; 32]));
+        let reported = |settled_tip| IndexerError::CompactRangeEpochUnavailable { settled_tip };
+
+        assert!(matches!(
+            pre_header_error(reported(known), Some(known)),
+            IndexerError::ChainEpochPinUnavailable
+        ));
+        assert!(matches!(
+            pre_header_error(reported(known), None),
+            IndexerError::ChainEpochPinUnavailable
+        ));
+        assert!(matches!(
+            pre_header_error(reported(other), Some(known)),
+            IndexerError::MalformedResponse { field, .. } if field == "error_info.metadata.settled_tip"
+        ));
     }
 
     #[test]
