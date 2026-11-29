@@ -1,7 +1,0 @@
-kind: changed
-body: 'In `zinder-client`, a server or transport failure that ends a `compact_blocks_in_range`, `scan_compact_blocks`, or `scan_compact_nullifiers` stream after its header, or any failure of a later call of a bounded range, including one before that call''s header, now arrives as `IndexerError::CompactRangeInterrupted { settled_tip, cause }`, wrapping the original error instead of the bare variant such as `ServiceUnavailable` or `RemoteFailure`, and reports `RetryPolicy::RefreshChainEpoch` when the cause can be retried. Call `IndexerError::compact_range_settled_tip()`: when it returns a block, keep the blocks at or below it and read every other requested height from a new snapshot; when it returns `None`, as for a nested `MalformedResponse`, discard the partial range.'
-time: 2026-11-29T10:26:31.181295757Z
-custom:
-    Bump: minor
-    PR: "794"
-    Upgrade: compatible
