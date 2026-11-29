@@ -1588,6 +1588,9 @@ cat >"$segmented_valid_report" <<'JSON'
   "streaming_comparison": {
     "postgres_cache_treatment": "warm-after-full-read",
     "rocksdb_cache_treatment": null,
+    "postgres_page_cache_eviction": "not-requested",
+    "rocksdb_page_cache_eviction": null,
+    "postgres_writer_state_released": true,
     "postgres_client_cpu_limit_cores": 7.5,
     "postgres_client_memory_limit_bytes": 16642998272,
     "postgres_arm_cpu_limit_cores": 13.5,
@@ -1935,6 +1938,7 @@ jq '
         | {worker_index: $worker, block_count: 9, output_bytes: 900, fetched_bytes: 1200, chunk_count: 3, elapsed_seconds: 0.3, blocks_per_second: 30.0, bytes_per_second: 3000.0}]
     }
   | .streaming_comparison |= (.rocksdb_cache_treatment = "warm-after-full-read"
+      | .rocksdb_page_cache_eviction = "not-requested"
       | .rocksdb_cpu_limit_cores = 13.5 | .rocksdb_memory_limit_bytes = 25232932864 | .matched = true)
   | .adr0004_gate_evaluation.streaming_output_digest_matches_rocksdb = true
   | .adr0004_gate_evaluation.rocksdb_streaming_blocks_per_second = 50.0
@@ -1966,6 +1970,10 @@ expect_streaming_rejected digest-mismatch-claiming-ratio '.adr0004_gate_evaluati
 expect_streaming_rejected gate-inconsistent-with-ratio '.adr0004_gate_evaluation.streaming_throughput_ratio_vs_rocksdb = 0.4'
 expect_streaming_rejected ratio-from-unmatched-comparison '.streaming_comparison.matched = false'
 expect_streaming_rejected matched-with-cold-rocksdb '.streaming_comparison.rocksdb_cache_treatment = "as-opened"'
+expect_streaming_rejected matched-with-evicted-rocksdb '.streaming_comparison.rocksdb_page_cache_eviction = "evicted-before-open"'
+expect_streaming_rejected matched-without-postgres-pre-read '.streaming_comparison.postgres_cache_treatment = "after-fresh-validation"'
+expect_streaming_rejected writer-state-held-while-streaming '.streaming_comparison.postgres_writer_state_released = false'
+expect_streaming_rejected postgres-evicted '.streaming_comparison.postgres_page_cache_eviction = "evicted-before-open"'
 expect_streaming_rejected matched-with-other-rocksdb-envelope '.streaming_comparison.rocksdb_cpu_limit_cores = 4.0'
 expect_streaming_rejected matched-with-client-sized-rocksdb '.streaming_comparison.rocksdb_cpu_limit_cores = 7.5 | .streaming_comparison.rocksdb_memory_limit_bytes = 16642998272'
 
@@ -2108,6 +2116,7 @@ write_segmented_trial() {
       software_revision: \$revision,
       fixture_manifest_digest_sha256: \$digest,
       host_cpu_model: \"Bench CPU @ 3.0GHz\",
+      page_cache_eviction: \"not-requested\",
       ready_fence: {first_retained_height: 1, visible_tip_height: 10},
       provenance: {
         software_revision: \$revision,
@@ -2237,6 +2246,8 @@ expect_campaign_rejected unlimited-rocksdb-streaming trial-01-rocksdb-streaming.
 expect_campaign_rejected rocksdb-without-cache-policy trial-01-rocksdb-build.json '.provenance.run.fixture_cache_policy = null'
 expect_campaign_rejected mixed-cache-policy trial-02-pg18-attach-pooled.json '.provenance.run.fixture_cache_policy = "cold"'
 expect_campaign_rejected cold-rocksdb-streaming trial-02-rocksdb-streaming.json '.range_streaming_cache_treatment = "as-opened"'
+expect_campaign_rejected_with evicted-rocksdb-streaming trial-02-rocksdb-streaming.json '.page_cache_eviction = "evicted-before-open"' relink "is not a rocksdb-streaming report"
+expect_campaign_rejected_with eviction-recorded-wrongly trial-03-pg17-attach-pooled.json '.streaming_comparison.rocksdb_page_cache_eviction = "unsupported" | .streaming_comparison.matched = false | .adr0004_gate_evaluation |= (.streaming_output_digest_matches_rocksdb = null | .rocksdb_streaming_blocks_per_second = null | .rocksdb_streaming_bytes_per_second = null | .streaming_throughput_ratio_vs_rocksdb = null | .streaming_bytes_ratio_vs_rocksdb = null | .streaming_throughput_gate_passed = null)' "" "records another RocksDB cache treatment or envelope"
 expect_campaign_rejected cold-certified-baseline trial-01-rocksdb-build.json '.resource_limits.canonical_publication_mode = "cold-certified"'
 expect_campaign_rejected rocksdb-streaming-of-another-trial trial-03-rocksdb-streaming.json '.provenance.run.trial_id = "trial-01"'
 expect_campaign_rejected_with overlapping-runs-on-one-host trial-02-rocksdb-streaming.json '.provenance.run.started_at_unix_millis = 300500 | .provenance.run.completed_at_unix_millis = 301500' "" "overlaps the run before it on host host-b"

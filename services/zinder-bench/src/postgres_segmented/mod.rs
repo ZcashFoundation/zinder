@@ -155,6 +155,9 @@ pub struct RangeStreamingConfig {
     pub reader_count: NonZeroU32,
     /// Maximum blocks read in one short read-only transaction.
     pub chunk_blocks: NonZeroU32,
+    /// Stream the exact range once with one reader, untimed, right before
+    /// the measured pass.
+    pub pre_read: bool,
 }
 
 impl fmt::Debug for PostgresSegmentedConfig {
@@ -306,6 +309,8 @@ pub struct PostgresSegmentedRunReport {
     pub footprint: StorageFootprintSummary,
     /// Long-range compact-block streaming with no writer active, when configured.
     pub range_streaming: Option<RangeStreamingSummary>,
+    /// Whether the stream followed an untimed pre-read of the exact range.
+    pub range_streaming_pre_read: bool,
     /// Canonical block preparation the build performed.
     pub preparation: PreparationEvidence,
     /// Whether the post-build `CHECKPOINT` ran; it needs superuser or `pg_checkpoint`.
@@ -404,9 +409,14 @@ pub async fn run_postgres_segmented_benchmark(
     let mut phase_log = PhaseLog::create(config.phase_log.as_deref())?;
 
     let prepared = open_streaming_source(&config).await?;
-    let replay = replay_uncontended_on_copy(&config, &prepared, &mut phase_log).await?;
+    let replay = Box::pin(replay_uncontended_on_copy(
+        &config,
+        &prepared,
+        &mut phase_log,
+    ))
+    .await?;
     let (mut bulk, attached_build) =
-        open_writer_session(&config, &prepared, &mut phase_log).await?;
+        Box::pin(open_writer_session(&config, &prepared, &mut phase_log)).await?;
     if replay.as_ref().is_some_and(|copy| {
         copy.build_recorded_at_unix_micros != bulk.build_recorded_at_unix_micros
     }) {
@@ -415,41 +425,24 @@ pub async fn run_postgres_segmented_benchmark(
         ));
     }
     let uncontended_copy_attach_duration = replay.as_ref().map(|copy| copy.attach_duration);
-    let tip_outcome =
-        execute_tip_and_footprint_phase(&config, &prepared, &mut bulk, &mut phase_log, replay)
-            .await?;
+    let tip_outcome = Box::pin(execute_tip_and_footprint_phase(
+        &config,
+        &prepared,
+        &mut bulk,
+        &mut phase_log,
+        replay,
+    ))
+    .await?;
     phase_log.record("footprint", footprint_details(&tip_outcome.footprint))?;
 
     let expectations = build_validation_expectations(&config, &prepared, &tip_outcome);
-    let validation_url = config
-        .reader_database_url
-        .as_deref()
-        .unwrap_or(&config.database_url);
     let (validation, fresh_val_duration) =
-        run_fresh_reader_validation(validation_url, &expectations).await?;
-    phase_log.record(
-        "fresh_validation",
-        json!({
-            "seconds": fresh_val_duration.as_secs_f64(),
-            "persisted_sequence_digest_hex": validation.observed_sequence_digest_hex,
-            "settled_blocks_verified": validation.settled_blocks_verified,
-            "live_tail_blocks_verified": validation.live_tail_blocks_verified,
-        }),
-    )?;
+        validate_on_a_fresh_connection(&config, &expectations, &mut phase_log).await?;
     // An attach run streams its build's range, the range the RocksDB store
     // built from the same build fixture holds.
     let streamed_tip = attached_build
         .as_ref()
         .map_or(tip_outcome.tip_height, |build| build.build_tip_height);
-    let streaming_started = Instant::now();
-    let streamed = run_configured_range_streaming(&config, prepared.network, streamed_tip).await?;
-    let range_streaming_duration = streaming_started.elapsed();
-    let pooled_streaming_clients = streamed.as_ref().and_then(|(_, clients)| *clients);
-    let range_streaming = streamed.map(|(summary, _)| summary);
-    if let Some(streamed) = range_streaming.as_ref() {
-        phase_log.record("range_streaming", serde_json::to_value(streamed)?)?;
-    }
-
     let peak_live_utxo_entries = bulk.wallet_projection.peak_live_utxo_count();
     let run_sequence_digest_hex = hex::encode(
         bulk.bulk_stream
@@ -472,14 +465,66 @@ pub async fn run_postgres_segmented_benchmark(
     report.attached_build = attached_build;
     report.uncontended_copy_attach_duration = uncontended_copy_attach_duration;
     report.run_sequence_digest_hex = run_sequence_digest_hex;
-    if range_streaming.is_some() {
-        report.timings.range_streaming_seconds = range_streaming_duration.as_secs_f64();
-    }
-    report.range_streaming = range_streaming;
-    if let Some(clients) = report.pooled_reader_clients.as_mut() {
-        clients.range_streaming = pooled_streaming_clients;
-    }
+
+    // The RocksDB stream runs in its own process with nothing but its
+    // readers, so the client releases the writer connection, the live
+    // unspent-output map, the commitment trees, and the fixture source first.
+    let network = prepared.network;
+    drop(prepared);
+    close_postgres(bulk.writer_conn).await?;
+    stream_into_report(
+        &config,
+        (network, streamed_tip),
+        &mut report,
+        &mut phase_log,
+    )
+    .await?;
+    report.timings.wall_clock_seconds = run_started.elapsed().as_secs_f64();
     Ok(report)
+}
+
+/// Validates the persisted chain on a fresh reader connection and logs it.
+async fn validate_on_a_fresh_connection(
+    config: &PostgresSegmentedConfig,
+    expectations: &ValidationExpectations,
+    phase_log: &mut PhaseLog,
+) -> Result<(PersistedValidationSummary, Duration), BenchError> {
+    let validation_url = config
+        .reader_database_url
+        .as_deref()
+        .unwrap_or(&config.database_url);
+    let (validation, duration) = run_fresh_reader_validation(validation_url, expectations).await?;
+    phase_log.record(
+        "fresh_validation",
+        json!({
+            "seconds": duration.as_secs_f64(),
+            "persisted_sequence_digest_hex": validation.observed_sequence_digest_hex,
+            "settled_blocks_verified": validation.settled_blocks_verified,
+            "live_tail_blocks_verified": validation.live_tail_blocks_verified,
+        }),
+    )?;
+    Ok((validation, duration))
+}
+
+/// Streams the configured range up to `streamed_tip` and records it in `report`.
+async fn stream_into_report(
+    config: &PostgresSegmentedConfig,
+    (network, streamed_tip): (Network, BlockHeight),
+    report: &mut PostgresSegmentedRunReport,
+    phase_log: &mut PhaseLog,
+) -> Result<(), BenchError> {
+    let streaming_started = Instant::now();
+    let streamed = run_configured_range_streaming(config, network, streamed_tip).await?;
+    let range_streaming_duration = streaming_started.elapsed();
+    if let Some((summary, pooled_streaming_clients)) = streamed {
+        phase_log.record("range_streaming", serde_json::to_value(&summary)?)?;
+        report.timings.range_streaming_seconds = range_streaming_duration.as_secs_f64();
+        report.range_streaming = Some(summary);
+        if let Some(clients) = report.pooled_reader_clients.as_mut() {
+            clients.range_streaming = pooled_streaming_clients;
+        }
+    }
+    Ok(())
 }
 
 /// Builds the schema, or attaches to a completed build, and logs that phase.
@@ -599,7 +644,25 @@ async fn run_configured_range_streaming(
         ),
         None => None,
     };
+    // The untimed pre-read streams the exact range once with one reader, as
+    // `rocksdb-compact-block-range --streaming-warm-up` does.
+    let pre_read = if streaming.pre_read {
+        let one_reader = RangeStreamingPlan {
+            reader_count: NonZeroU32::MIN,
+            ..plan
+        };
+        let reader =
+            PostgresRangeChunkReader::connect(reader_url, &config.schema_name, network).await?;
+        Some(run_range_streaming(one_reader, vec![reader]).await?)
+    } else {
+        None
+    };
     let summary = run_range_streaming(plan, readers).await?;
+    if pre_read.is_some_and(|warm| warm.output != summary.output) {
+        return Err(database::candidate_error(
+            "the pre-read and the measured stream returned different compact blocks",
+        ));
+    }
     Ok(Some((summary, pooled_reader_clients)))
 }
 
@@ -1435,6 +1498,9 @@ fn assemble_run_report(
         reader_latencies_ms: tip_outcome.reader_latencies_ms,
         footprint: tip_outcome.footprint,
         range_streaming: None,
+        range_streaming_pre_read: config
+            .range_streaming
+            .is_some_and(|streaming| streaming.pre_read),
         preparation: PreparationEvidence {
             block_prepare_concurrency: bulk_stream.prepare_state.block_prepare_concurrency(),
             commitment_tree_hashing: bulk_stream.prepare_state.hashes_commitment_trees(),

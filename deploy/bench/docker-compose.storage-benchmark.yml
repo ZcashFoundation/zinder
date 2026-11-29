@@ -394,7 +394,8 @@ services:
       - /var/lib/zinder/streaming-secondary-${ZINDER_BENCH_SEGMENTED_STREAMING_READERS:-16}
       - --software-revision
       - ${ZINDER_BENCH_SOFTWARE_REVISION:?set ZINDER_BENCH_SOFTWARE_REVISION to the exact tested revision}
-      - --evict-page-cache
+      # No page-cache eviction: the PostgreSQL client cannot evict its
+      # server's caches, so both engines pre-read the exact range instead.
       - --streaming-start-height
       - ${ZINDER_BENCH_SEGMENTED_STREAMING_START_HEIGHT:-419200}
       - --streaming-readers
@@ -555,6 +556,7 @@ services:
       - ${ZINDER_BENCH_SEGMENTED_STREAMING_START_HEIGHT:-419200}
       - --streaming-readers
       - ${ZINDER_BENCH_SEGMENTED_CONCURRENT_READERS:-4}
+      - --streaming-warm-up
       - --rocksdb-streaming-baseline-report
       - /benchmark/results/rocksdb-compact-block-range-${ZINDER_BENCH_SEGMENTED_CONCURRENT_READERS:-4}-${ZINDER_BENCH_SOFTWARE_REVISION}-${ZINDER_BENCH_TRIAL_ID}.json
       - --fixture-cache-policy
@@ -646,6 +648,7 @@ services:
       - ${ZINDER_BENCH_SEGMENTED_STREAMING_START_HEIGHT:-419200}
       - --streaming-readers
       - ${ZINDER_BENCH_SEGMENTED_CONCURRENT_READERS:-4}
+      - --streaming-warm-up
       - --rocksdb-streaming-baseline-report
       - /benchmark/results/rocksdb-compact-block-range-${ZINDER_BENCH_SEGMENTED_CONCURRENT_READERS:-4}-${ZINDER_BENCH_SOFTWARE_REVISION}-${ZINDER_BENCH_TRIAL_ID}.json
       - --pooler-cpu-limit-cores

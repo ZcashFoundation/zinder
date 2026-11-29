@@ -25,7 +25,10 @@ use crate::{
         tip_follow::{LatencyPercentilesMillis, SLOWEST_COMMITS_REPORTED, TipCommitTiming},
     },
     preparation_stages::PreparationStageSeconds,
-    range_streaming::RangeStreamingSummary,
+    range_streaming::{
+        RANGE_STREAMING_AFTER_VALIDATION_CACHE_TREATMENT, RANGE_STREAMING_NO_EVICTION,
+        RANGE_STREAMING_WARM_CACHE_TREATMENT, RangeStreamingSummary,
+    },
     rss::PeakRss,
 };
 use zinder_core::wire::encode_zinder_native_chain_name;
@@ -1903,6 +1906,8 @@ pub struct PostgresSegmentedStreamingBaselineInput {
     pub output_digest_sha256: String,
     /// Cache state the `RocksDB` readers started from.
     pub cache_treatment: String,
+    /// Page-cache eviction before the `RocksDB` stream.
+    pub page_cache_eviction: String,
     /// CPU limit of the `RocksDB` streaming container, when recorded.
     pub cpu_limit_cores: Option<f64>,
     /// Memory limit of the `RocksDB` streaming container, when recorded.
@@ -2558,7 +2563,21 @@ impl PostgresSegmentedStorageReport {
         let matched_consistent = comparison.matched != Some(true)
             || (envelopes_equal
                 && comparison.rocksdb_cache_treatment.as_deref()
-                    == Some(comparison.postgres_cache_treatment));
+                    == Some(comparison.postgres_cache_treatment)
+                && comparison.rocksdb_page_cache_eviction.as_deref()
+                    == Some(comparison.postgres_page_cache_eviction));
+        if !comparison.postgres_writer_state_released
+            || comparison.postgres_page_cache_eviction != RANGE_STREAMING_NO_EVICTION
+            || ![
+                RANGE_STREAMING_WARM_CACHE_TREATMENT,
+                RANGE_STREAMING_AFTER_VALIDATION_CACHE_TREATMENT,
+            ]
+            .contains(&comparison.postgres_cache_treatment)
+        {
+            return Err(BenchError::report_format(
+                "postgres-segmented streaming must release the writer state, evict nothing, and name its cache treatment",
+            ));
+        }
         match (
             gate.streaming_throughput_ratio_vs_rocksdb,
             gate.streaming_throughput_gate_passed,
@@ -3263,8 +3282,11 @@ pub fn build_postgres_segmented_storage_report(
     let build_comparison =
         segmented_comparison::compare_build(&run, &preparation, envelopes, matched_baseline);
     let size_comparison = segmented_comparison::compare_size(&run, matched_baseline);
-    let streaming_comparison =
-        segmented_comparison::compare_streaming(envelopes, inputs.streaming_baseline.as_ref());
+    let streaming_comparison = segmented_comparison::compare_streaming(
+        envelopes,
+        run.range_streaming_pre_read,
+        inputs.streaming_baseline.as_ref(),
+    );
     let adr0004_gate_evaluation = evaluate_adr0004_gates(
         &fixture,
         &run,
@@ -6874,6 +6896,7 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
             reader_latencies_ms: LatencyPercentilesMillis::from_samples(&[2.0, 3.0]),
             footprint: sample_postgres_segmented_footprint(),
             range_streaming: None,
+            range_streaming_pre_read: true,
             preparation: crate::postgres_segmented::PreparationEvidence {
                 block_prepare_concurrency: std::num::NonZeroU32::MIN,
                 commitment_tree_hashing: true,
@@ -6985,6 +7008,7 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
             per_reader_blocks_per_second_mean: blocks_per_second,
             per_reader_bytes_per_second_mean: blocks_per_second * 100.0,
             output_block_count: 6,
+            page_cache_eviction: "not-requested".to_owned(),
             output_digest_sha256: digest_sha256.to_owned(),
             cache_treatment: crate::range_streaming::RANGE_STREAMING_WARM_CACHE_TREATMENT
                 .to_owned(),

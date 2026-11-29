@@ -32,6 +32,11 @@ pub const RANGE_STREAMING_WARM_CACHE_TREATMENT: &str = "warm-after-full-read";
 /// Cache treatment of a measurement that starts on freshly opened readers
 /// without a preceding full read.
 pub const RANGE_STREAMING_AS_OPENED_CACHE_TREATMENT: &str = "as-opened";
+/// Cache treatment of a `PostgreSQL` stream that follows the fresh-reader
+/// validation, which read the whole chain and more, with no pre-read of the range.
+pub const RANGE_STREAMING_AFTER_VALIDATION_CACHE_TREATMENT: &str = "after-fresh-validation";
+/// Page-cache eviction label of a stream that evicted nothing before it ran.
+pub const RANGE_STREAMING_NO_EVICTION: &str = "not-requested";
 
 /// Range, reader count, and chunk size for one streaming measurement.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

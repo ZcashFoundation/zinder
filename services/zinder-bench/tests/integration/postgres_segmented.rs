@@ -678,6 +678,7 @@ fn half_rate_streaming_baseline(
         reader_count: streamed.reader_count,
         chunk_blocks: streamed.chunk_blocks,
         per_reader_blocks_per_second_mean: streamed.per_reader_blocks_per_second_mean / 2.0,
+        page_cache_eviction: "not-requested".to_owned(),
         per_reader_bytes_per_second_mean: streamed.per_reader_bytes_per_second_mean / 2.0,
         output_block_count: oracle.block_count,
         output_digest_sha256: oracle.digest_sha256,
@@ -704,6 +705,7 @@ async fn postgres_segmented_streams_a_contiguous_range_matching_the_fixture_orac
         start_height: BlockHeight::new(2),
         reader_count: NonZeroU32::new(3).ok_or_else(|| eyre!("three readers"))?,
         chunk_blocks: NonZeroU32::new(4).ok_or_else(|| eyre!("four-block chunks"))?,
+        pre_read: true,
     };
     let run = run_postgres_segmented_benchmark(PostgresSegmentedConfig {
         fixture_directory: fixture_dir.path().to_path_buf(),

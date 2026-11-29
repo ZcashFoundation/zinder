@@ -24,7 +24,10 @@ use zinder_bench::{
         },
     },
     preparation_stages::{PreparationStageSeconds, preparation_stages_from_prometheus},
-    range_streaming::{DEFAULT_RANGE_STREAMING_CHUNK_BLOCKS, RANGE_STREAMING_WARM_CACHE_TREATMENT},
+    range_streaming::{
+        DEFAULT_RANGE_STREAMING_CHUNK_BLOCKS, RANGE_STREAMING_NO_EVICTION,
+        RANGE_STREAMING_WARM_CACHE_TREATMENT,
+    },
     recorder::install_recorder,
     report::{
         BenchmarkReport, FixtureCachePolicy, FixtureSummary, MATCHED_CANONICAL_PUBLICATION_MODE,
@@ -158,8 +161,13 @@ pub(super) struct PostgresSegmentedArgs {
     /// Maximum blocks per streamed chunk, each read in one short read-only transaction.
     #[arg(long, default_value_t = DEFAULT_RANGE_STREAMING_CHUNK_BLOCKS, requires = "streaming_start_height")]
     streaming_chunk_blocks: u32,
-    /// Optional `rocksdb-compact-block-range` streaming report over the same build fixture, range, reader count, chunk size, and warm cache treatment.
+    /// Stream the exact range once with one reader, untimed, right before
+    /// the measured pass, as `rocksdb-compact-block-range --streaming-warm-up`
+    /// does; the writer connection and its in-memory state are released first.
     #[arg(long, requires = "streaming_start_height")]
+    streaming_warm_up: bool,
+    /// Optional `rocksdb-compact-block-range` streaming report over the same build fixture, range, reader count, chunk size, and warm cache treatment, streamed without page-cache eviction.
+    #[arg(long, requires = "streaming_warm_up")]
     rocksdb_streaming_baseline_report: Option<PathBuf>,
     /// CPU limit applied to the benchmark client container, in logical cores.
     #[arg(long)]
@@ -499,6 +507,7 @@ fn streaming_config(
         start_height: BlockHeight::new(start_height),
         reader_count,
         chunk_blocks,
+        pre_read: args.streaming_warm_up,
     }))
 }
 
@@ -1057,7 +1066,13 @@ fn read_rocksdb_streaming_baseline_report(
     let cache_treatment = json_req_str(&json_doc, "/range_streaming_cache_treatment")?;
     if cache_treatment != RANGE_STREAMING_WARM_CACHE_TREATMENT {
         return Err(BenchError::report_format(format!(
-            "streaming baseline cache treatment `{cache_treatment}` differs from `{RANGE_STREAMING_WARM_CACHE_TREATMENT}`: PostgreSQL streams right after its fresh validation read the chain, so stream RocksDB with --streaming-warm-up"
+            "streaming baseline cache treatment `{cache_treatment}` differs from `{RANGE_STREAMING_WARM_CACHE_TREATMENT}`: both engines pre-read the exact range once, so stream RocksDB with --streaming-warm-up"
+        )));
+    }
+    let page_cache_eviction = json_req_str(&json_doc, "/page_cache_eviction")?;
+    if page_cache_eviction != RANGE_STREAMING_NO_EVICTION {
+        return Err(BenchError::report_format(format!(
+            "streaming baseline page-cache eviction `{page_cache_eviction}` differs from `{RANGE_STREAMING_NO_EVICTION}`: the PostgreSQL client cannot evict its server's caches, so stream RocksDB without --evict-page-cache"
         )));
     }
     Ok(PostgresSegmentedStreamingBaselineInput {
@@ -1083,6 +1098,7 @@ fn read_rocksdb_streaming_baseline_report(
         .map_err(|_| BenchError::report_format("streaming baseline block count exceeds u32"))?,
         output_digest_sha256: output_digest.to_owned(),
         cache_treatment: cache_treatment.to_owned(),
+        page_cache_eviction: page_cache_eviction.to_owned(),
         cpu_limit_cores: json_opt_positive_f64(&json_doc, "/provenance/runner/cpu_limit_cores")?,
         memory_limit_bytes: json_opt_u64(&json_doc, "/provenance/runner/memory_limit_bytes")?,
     })
@@ -1481,6 +1497,7 @@ mod tests {
                 "visible_tip_hash_hex": "11".repeat(32)
             },
             "range_streaming_cache_treatment": "warm-after-full-read",
+            "page_cache_eviction": "not-requested",
             "range_streaming": {
                 "start_height": 4,
                 "end_height": 10,
@@ -1508,6 +1525,7 @@ mod tests {
                 start_height: zinder_core::BlockHeight::new(4),
                 reader_count: nonzero(2)?,
                 chunk_blocks: nonzero(3)?,
+                pre_read: true,
             },
         })
     }

@@ -250,6 +250,7 @@ fn attach_config(
             start_height: ATTACH_STREAMING_START,
             reader_count: NonZeroU32::MIN.saturating_add(1),
             chunk_blocks: NonZeroU32::MIN.saturating_add(1),
+            pre_read: true,
         }),
         attach: Some(AttachConfig {
             build_fixture_directory: fixtures.build.path().to_path_buf(),
@@ -796,6 +797,7 @@ async fn a_run_that_fails_after_the_build_keeps_its_completed_phases() -> Result
         start_height: BlockHeight::new(100),
         reader_count,
         chunk_blocks: reader_count,
+        pre_read: false,
     });
     assert!(run_postgres_segmented_benchmark(config).await.is_err());
     assert_eq!(

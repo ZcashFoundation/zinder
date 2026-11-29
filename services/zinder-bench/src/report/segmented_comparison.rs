@@ -19,7 +19,10 @@ use crate::postgres_segmented::PostgresSegmentedRunReport;
 use crate::preparation_stages::{
     PreparationStageSeconds, REQUIRED_MATCHED_PREPARATION_STAGES, missing_required_stages,
 };
-use crate::range_streaming::RANGE_STREAMING_WARM_CACHE_TREATMENT;
+use crate::range_streaming::{
+    RANGE_STREAMING_AFTER_VALIDATION_CACHE_TREATMENT, RANGE_STREAMING_NO_EVICTION,
+    RANGE_STREAMING_WARM_CACHE_TREATMENT,
+};
 
 /// Statistic the build-time gate compares at the ADR-0004 boundary: durable
 /// and published state without a read-back.
@@ -230,13 +233,23 @@ pub struct PostgresSegmentedSizeComparison {
     pub wallet_comparison_provisional: bool,
 }
 
-/// Cache state and client resources each arm streamed with.
+/// Cache state, preparation, and client resources each arm streamed with.
 #[derive(Clone, Debug, Serialize)]
 pub struct PostgresSegmentedStreamingComparison {
-    /// Cache state the `PostgreSQL` readers started from.
+    /// Cache state the `PostgreSQL` readers started from: `warm-after-full-read`
+    /// after an untimed pre-read of the exact range with one reader, or
+    /// `after-fresh-validation` without it.
     pub postgres_cache_treatment: &'static str,
     /// Cache state the `RocksDB` readers started from, when a baseline was supplied.
     pub rocksdb_cache_treatment: Option<String>,
+    /// Page-cache eviction before the `PostgreSQL` stream; the client cannot
+    /// evict the database server's caches, so it is always `not-requested`.
+    pub postgres_page_cache_eviction: &'static str,
+    /// Page-cache eviction before the `RocksDB` stream, when a baseline was supplied.
+    pub rocksdb_page_cache_eviction: Option<String>,
+    /// Whether the `PostgreSQL` client released the writer connection and the
+    /// writer's in-memory state before streaming.
+    pub postgres_writer_state_released: bool,
     /// CPU limit of the `PostgreSQL` client container, which decodes and digests the range.
     pub postgres_client_cpu_limit_cores: Option<f64>,
     /// Memory limit of the `PostgreSQL` client container.
@@ -249,9 +262,9 @@ pub struct PostgresSegmentedStreamingComparison {
     pub rocksdb_cpu_limit_cores: Option<f64>,
     /// Memory limit of the `RocksDB` streaming container, when a baseline was supplied.
     pub rocksdb_memory_limit_bytes: Option<u64>,
-    /// `true` when both arms started from the same cache treatment and the
-    /// `PostgreSQL` client and database together had the CPU and memory
-    /// limits of the `RocksDB` container.
+    /// `true` when both arms started from the same cache treatment after the
+    /// same page-cache eviction, and the `PostgreSQL` client and database
+    /// together had the CPU and memory limits of the `RocksDB` container.
     pub matched: Option<bool>,
 }
 
@@ -529,22 +542,33 @@ pub(super) fn compare_size(
     }
 }
 
-/// Records the cache state and client resources each arm streamed with.
+/// Records the cache state, preparation, and client resources each arm
+/// streamed with.
 ///
-/// A `PostgreSQL` range stream always follows the fresh-reader validation,
-/// which reads the whole chain, so it starts from caches warmed by a full read.
+/// A `PostgreSQL` stream follows the fresh-reader validation and then, with
+/// a pre-read, streams the exact range once with one reader, as the `RocksDB`
+/// warm-up does. Neither arm evicts pages first.
 #[must_use]
 pub(super) fn compare_streaming(
     envelopes: PostgresEnvelopes,
+    pre_read: bool,
     baseline: Option<&super::PostgresSegmentedStreamingBaselineInput>,
 ) -> PostgresSegmentedStreamingComparison {
+    let postgres_cache_treatment = if pre_read {
+        RANGE_STREAMING_WARM_CACHE_TREATMENT
+    } else {
+        RANGE_STREAMING_AFTER_VALIDATION_CACHE_TREATMENT
+    };
     let rocksdb_envelope = baseline.map(|base| ResourceEnvelope {
         cpu_limit_cores: base.cpu_limit_cores,
         memory_limit_bytes: base.memory_limit_bytes,
     });
     PostgresSegmentedStreamingComparison {
-        postgres_cache_treatment: RANGE_STREAMING_WARM_CACHE_TREATMENT,
+        postgres_cache_treatment,
         rocksdb_cache_treatment: baseline.map(|base| base.cache_treatment.clone()),
+        postgres_page_cache_eviction: RANGE_STREAMING_NO_EVICTION,
+        rocksdb_page_cache_eviction: baseline.map(|base| base.page_cache_eviction.clone()),
+        postgres_writer_state_released: true,
         postgres_client_cpu_limit_cores: envelopes.client.cpu_limit_cores,
         postgres_client_memory_limit_bytes: envelopes.client.memory_limit_bytes,
         postgres_arm_cpu_limit_cores: envelopes.arm.cpu_limit_cores,
@@ -553,7 +577,8 @@ pub(super) fn compare_streaming(
         rocksdb_memory_limit_bytes: rocksdb_envelope
             .and_then(|envelope| envelope.memory_limit_bytes),
         matched: baseline.zip(rocksdb_envelope).map(|(base, envelope)| {
-            base.cache_treatment == RANGE_STREAMING_WARM_CACHE_TREATMENT
+            base.cache_treatment == postgres_cache_treatment
+                && base.page_cache_eviction == RANGE_STREAMING_NO_EVICTION
                 && envelopes.arm.matches(envelope)
         }),
     }

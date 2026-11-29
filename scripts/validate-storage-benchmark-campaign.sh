@@ -196,7 +196,10 @@ validate_segmented_report() {
         | (.range_streaming | range_streaming_consistent($tip))
       else true end
     )
-    and .streaming_comparison.postgres_cache_treatment == "warm-after-full-read"
+    and (.streaming_comparison.postgres_cache_treatment == "warm-after-full-read"
+      or .streaming_comparison.postgres_cache_treatment == "after-fresh-validation")
+    and .streaming_comparison.postgres_page_cache_eviction == "not-requested"
+    and .streaming_comparison.postgres_writer_state_released == true
     and .streaming_comparison.postgres_client_cpu_limit_cores == .runtime_evidence.client_cpu_limit_cores
     and .streaming_comparison.postgres_client_memory_limit_bytes == .runtime_evidence.client_memory_limit_bytes
     and .build_comparison.preparation.postgres_client_cpu_limit_cores == .runtime_evidence.client_cpu_limit_cores
@@ -206,6 +209,7 @@ validate_segmented_report() {
     and (
       if .streaming_comparison.matched == true then
         .streaming_comparison.rocksdb_cache_treatment == .streaming_comparison.postgres_cache_treatment
+        and .streaming_comparison.rocksdb_page_cache_eviction == .streaming_comparison.postgres_page_cache_eviction
         and arm_matches_rocksdb(.streaming_comparison)
       else true end
     )
@@ -595,6 +599,7 @@ segmented_campaign_program='
             and $gate.streaming_throughput_gate_passed == ($gate.streaming_throughput_ratio_vs_rocksdb >= 0.5);
           "\(.path) claims a streaming ratio that its RocksDB stream rates do not give"),
         check(.report.streaming_comparison.rocksdb_cache_treatment == $stream.report.range_streaming_cache_treatment
+            and .report.streaming_comparison.rocksdb_page_cache_eviction == $stream.report.page_cache_eviction
             and .report.streaming_comparison.rocksdb_cpu_limit_cores == $stream.report.provenance.runner.cpu_limit_cores
             and .report.streaming_comparison.rocksdb_memory_limit_bytes == $stream.report.provenance.runner.memory_limit_bytes;
           "\(.path) records another RocksDB cache treatment or envelope than its RocksDB stream")
@@ -612,6 +617,7 @@ segmented_campaign_program='
       and .report.mode == "range-streaming"
       and .report.range_streaming != null
       and .report.range_streaming_cache_treatment == "warm-after-full-read"
+      and .report.page_cache_eviction == "not-requested"
       and .report.software_revision == .report.provenance.software_revision
       and .report.provenance.run.trial_id == .trial_id
     elif .role == "postgres-build" then
