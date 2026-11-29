@@ -138,8 +138,7 @@ fn missing_requirement(
     }
 }
 
-/// Column families of the retired Schema v1 canonical store that Schema v2 no
-/// longer has.
+/// A Schema v1 canonical column family that the v2 set does not contain.
 const RETIRED_V1_COLUMN_FAMILY: &str = "compact_block";
 
 #[test]
