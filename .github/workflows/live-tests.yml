@@ -333,6 +333,35 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
+      # Fails once, before any build, and names each missing repository secret.
+      # Only the node address is always required. The auth method defaults to
+      # none, so the username and password are required only for basic auth.
+      # The step reports secret names, never their values.
+      - name: Check the hosted Testnet node secrets
+        env:
+          NODE_JSON_RPC_ADDR: ${{ secrets.NODE_TESTNET_JSON_RPC_ADDR }}
+          NODE_AUTH_METHOD: ${{ secrets.NODE_TESTNET_AUTH_METHOD }}
+          NODE_AUTH_USERNAME: ${{ secrets.NODE_TESTNET_AUTH_USERNAME }}
+          NODE_AUTH_PASSWORD: ${{ secrets.NODE_TESTNET_AUTH_PASSWORD }}
+        run: |
+          missing=()
+          [[ -n "${NODE_JSON_RPC_ADDR}" ]] || missing+=(NODE_TESTNET_JSON_RPC_ADDR)
+          case "${NODE_AUTH_METHOD:-none}" in
+            none) ;;
+            basic)
+              [[ -n "${NODE_AUTH_USERNAME}" ]] || missing+=(NODE_TESTNET_AUTH_USERNAME)
+              [[ -n "${NODE_AUTH_PASSWORD}" ]] || missing+=(NODE_TESTNET_AUTH_PASSWORD)
+              ;;
+            *)
+              echo "::error::NODE_TESTNET_AUTH_METHOD must be empty, none, or basic"
+              exit 1
+              ;;
+          esac
+          if (( ${#missing[@]} > 0 )); then
+            echo "::error::The live testnet job needs these repository secrets, which are empty or unset: ${missing[*]}. A maintainer sets them under Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
