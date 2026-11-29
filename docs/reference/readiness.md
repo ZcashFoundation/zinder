@@ -102,7 +102,7 @@ only the fields listed above.
 When running under the unified `zinder serve` (default `:9108`) or `zinder index` (default `:9105`) supervisor, the parent process binds its operational HTTP endpoint at **T=0** before child stores finish constructing:
 
 - `/healthz`: returns HTTP 200 immediately with `{"status":"alive","service":"zinder","version":...,"git_commit":...,"network":...}` so container liveness and startup probes succeed while initial sync runs.
-- `/readyz`: aggregates every supervised role into `{"status":"ready"|"not_ready","mode":...,"preset":...,"network":...,"phase":"bootstrapping_canonical"|"catching_up_wallet_projection"|"waiting_for_explorer_views"|"waiting_for_serving_listeners"|"ready"|"shutting_down"|"failed","roles":[...]}` and returns HTTP 200 only once every required role reports ready.
+- `/readyz`: aggregates every supervised role into `{"status":"ready"|"not_ready","mode":...,"preset":...,"network":...,"phase":"bootstrapping_canonical"|"catching_up_wallet_projection"|"waiting_for_serving_listeners"|"ready"|"shutting_down"|"failed","roles":[...]}` and returns HTTP 200 only once every required role reports ready.
 - `/metrics`: exports `zinder_supervisor_ready` and `zinder_supervisor_role_ready` alongside scraped child role metrics.
 
 ## Container healthcheck
@@ -274,7 +274,7 @@ A runtime with more than one readiness input picks one cause in this order:
 3. The runtime's own state (storage, serving pair, or writer) when it refuses
    traffic.
 4. A required input that refuses traffic: node source, then ingest control,
-   then materialized-view catch-up.
+   then canonical catch-up.
 5. Otherwise the runtime's own state, including a warning that admits traffic.
 
 A dependency input never supplies the cause, except for step 2.
@@ -427,6 +427,7 @@ The readiness report lists reader dependency failures under `degraded`.
 | `node_source` | Transaction broadcast, `GetStandardFee` in wallet-mode compatibility, and cold transaction bytes in lean wallet serving | No verified node endpoint answers (`node_unavailable`), the node reports it is not synchronized (`upstream_not_ready`), or it lacks a required method (`node_capability_missing`). Lean wallet readiness checks the primary node because it supplies cold bytes. A healthy broadcast fallback can still accept broadcasts during a primary outage. |
 | `node_source` in light-wallet serving | [Forwarded wallet calls](lightwalletd-compatibility.md#runtime-serving-selection) | The configured node fails the dependency probe. The report carries its cause under `degraded`. |
 | `ingest_control` | Mempool snapshots and events, unmined transaction lookups | Ingest control fails (`ingest_control_unavailable`), the writer's mempool waits on its node (`node_unavailable`), or the writer reports `upstream_not_ready`. |
+| `materialized_view_catchup` | Explorer view-backed methods and capabilities | The latest catch-up of the Explorer's view copy failed: `schema_mismatch` when the store's format or consumer schemas no longer match the binary, otherwise `storage_unavailable`. Listed only once a view store is attached. |
 
 See [Node source boundary](../architecture/node-source-boundary.md#capabilities)
 for endpoint verification.
@@ -459,20 +460,26 @@ readers, wallet projection admission.
 
 ### Explorer
 
-Explorer is ready once its API starts and, with a materialized-view store,
-while the latest catch-up of its read-only view copy succeeded. It catches up
-once per second. A view store the Explorer refuses at startup leaves it ready
-with only its canonical methods.
+Explorer readiness follows only what its canonical methods read. It is ready
+once its API starts and, with a canonical store, while the latest catch-up of
+its canonical copy succeeded. It catches up once per second.
 
 | Cause | When |
 | --- | --- |
-| `starting` | Before the first successful catch-up. |
-| `schema_mismatch` | The view store's format or consumer schemas no longer match the binary. |
-| `storage_unavailable` | Any other catch-up failure. |
+| `starting` | Before the first successful canonical catch-up. |
+| `schema_mismatch` | The canonical store refuses this reader's admission. |
+| `storage_unavailable` | Any other canonical catch-up failure. |
 
-On a catch-up failure, `/readyz` returns 503, gRPC health reports
-`NOT_SERVING`, and new `ExplorerQuery` calls fail with `UNAVAILABLE` and
-the readiness cause. The next successful catch-up reopens the gate.
+On a canonical catch-up failure, `/readyz` returns 503, gRPC health reports
+`NOT_SERVING`, and new `ExplorerQuery` calls fail with `UNAVAILABLE` and the
+readiness cause. The next successful catch-up reopens the gate.
+
+The views never make the Explorer unready. Without an admitted view store it
+serves its canonical methods and tries to attach the store every five seconds,
+so views the materializer builds later attach without a restart. While the
+latest view catch-up failed or block replay is stopped, view-backed methods
+fail with `UNAVAILABLE`, view capabilities are withdrawn, and a failed
+catch-up lists `materialized_view_catchup` under `degraded`.
 `ExplorerFreshness` reports how far the views trail the chain in each response.
 
 ### Cipherscan adapter
@@ -494,7 +501,7 @@ unreachable.
 | `zinder-query`, wallet-mode compatibility | `ready` while writer attestation holds, with configured `node_source` under `degraded` | Stored blocks, retained transactions, transparent address queries, tree states, and subtree roots. Native query also serves chain events and server info. | Broadcasts and wallet-mode `GetStandardFee` fail with `UNAVAILABLE` and `NODE_UNAVAILABLE`. |
 | Light-wallet compatibility | `ready` while writer attestation holds, with `node_source` under `degraded` after the node probe fails | Local block ranges, tree states, subtree roots, retained transaction bodies, and cached verified transaction bodies. | Calls that need the forwarding node fail with `UNAVAILABLE`, including broadcast. A history stream can fail after delivering rows. See the [method contracts](lightwalletd-compatibility.md#method-behavior). |
 | Compact-blocks compatibility | `ready` while writer attestation holds | Canonical block and range reads. | The tip calls follow the stale-tip rule below. |
-| `zinder-explorer` | `ready` | Stored views. | Observing the node's tip for `ExplorerFreshness`. |
+| `zinder-explorer` | `ready` | Canonical methods and stored views. | Observing the node's tip for `ExplorerFreshness`. |
 
 When ingest loses its live mempool because its node is unavailable, wallet
 and light-wallet compatibility refuse new mempool calls through ingest
