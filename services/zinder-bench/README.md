@@ -229,7 +229,8 @@ contract with its expected values and resource evidence. With
 `--fixture-fed REPORT` it checks a fixture-fed report's own fields and
 arithmetic instead, as the segmented campaign validator does for every
 `rocksdb-build` row; `postgres-segmented` also checks a fixture-fed report
-when it reads it as a baseline.
+when it reads it as a baseline. The node contract requires raw-blob
+retention `none`; a fixture-fed report may record `none` or `all`.
 
 By default, `--canonical-publication-mode trusted-fresh` uses the same
 prepublication checks as fresh ingest. Use `--canonical-publication-mode
@@ -1862,7 +1863,10 @@ runs the same steps in Compose with pinned PostgreSQL 17 and 18 images.
    ```
 
 2. Build the RocksDB stores from the build fixture, then stream the range once
-   per reader count:
+   per reader count. These commands measure the stored set without raw
+   blocks. To compare the full-block set, add `--raw-blob-retention all` to
+   the lifecycle build and `--full-blocks` to every `postgres-segmented` run;
+   one campaign must use one stored set:
 
    ```bash
    envelope=(--cpu-limit-cores 13.5 --memory-limit-bytes 25232932864)
@@ -2013,6 +2017,9 @@ runs the same steps in Compose with pinned PostgreSQL 17 and 18 images.
      PostgreSQL report whose client and database limits together, or whose
      runner limits without the pooler, differ from the RocksDB container's, or
      client, database, or pooler limits that are missing or differ;
+   - a stored raw-blob set that the RocksDB build, the RocksDB streams, and
+     the PostgreSQL runs do not share (`raw_blob_retention` `none` without
+     `--full-blocks`, `all` with it);
    - a fixture cache policy that the RocksDB build and the PostgreSQL runs do
      not share, a RocksDB build that is not `trusted-fresh`, or a RocksDB
      stream that did not warm up or evicted pages;
@@ -2034,7 +2041,8 @@ runs the same steps in Compose with pinned PostgreSQL 17 and 18 images.
      build finished, and a first PostgreSQL version that does not alternate
      between consecutive trial IDs.
 
-   The summary echoes the matrix and lists the hosts, then, per PostgreSQL
+   The summary echoes the matrix and the campaign's `raw_blob_retention`,
+   and lists the hosts, then, per PostgreSQL
    version, each trial's build ratios at both boundaries, the canonical build
    ratios, and both size ratios, and per attach configuration the commit
    latencies of each phase and the streaming ratios. Each gate gets a

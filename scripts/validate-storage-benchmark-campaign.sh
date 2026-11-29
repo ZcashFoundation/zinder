@@ -148,6 +148,7 @@ validate_segmented_report() {
     and .server_settings.synchronous_commit == "on"
     and (.server_settings.wal_level == "replica" or .server_settings.wal_level == "logical")
     and .configuration.schema_version == 3
+    and (.configuration.full_blocks | type == "boolean")
     and (.configuration.run_kind == "build" or .configuration.run_kind == "attach")
     and (.configuration.build_recorded_at_unix_micros | type == "number" and . > 0)
     and (.configuration.max_segment_bytes > 0 and .configuration.max_segment_bytes <= 268435456)
@@ -507,6 +508,14 @@ segmented_campaign_program='
     elif .role == "rocksdb-streaming" then .report.fixture_manifest_digest_sha256
     elif .role == "postgres-build" then .report.fixture.digest_sha256
     else .report.attached_build.build_fixture_manifest_sha256 end;
+  # The stored raw-blob set each role records: the RocksDB build and stream
+  # name their retention, and a PostgreSQL run whether it kept full blocks.
+  def raw_blob_retention:
+    if .role == "rocksdb-build" then .report.resource_limits.raw_blob_retention
+    elif .role == "rocksdb-streaming" then .report.raw_blob_retention
+    elif .report.configuration.full_blocks == true then "all"
+    elif .report.configuration.full_blocks == false then "none"
+    else null end;
   def major: .report.server_settings.server_version_number / 10000 | floor;
   def started: .report.provenance.run.started_at_unix_millis;
   def completed: .report.provenance.run.completed_at_unix_millis;
@@ -774,6 +783,9 @@ segmented_campaign_program='
         and (($entries | map(select(.role != "rocksdb-streaming")))[0].report.provenance.run.fixture_cache_policy | . == "warm" or . == "cold");
         "the RocksDB build and every PostgreSQL run must record the same fixture cache policy"),
       check(([$entries[] | build_fixture_digest] | unique | length) == 1; "every build and attach must use the same build fixture"),
+      check(([$entries[] | raw_blob_retention] | unique) as $retentions
+          | $retentions == ["none"] or $retentions == ["all"];
+        "the RocksDB build, every RocksDB stream, and every PostgreSQL run must store the same raw-blob set (raw-blob retention none without --full-blocks, all with it); found \([$entries[] | raw_blob_retention | tostring] | unique | join(", "))"),
       check(([$entries[] | select(.role == "postgres-attach") | .report.fixture.digest_sha256] | unique | length) <= 1; "every attach must replay the same tip fixture"),
       ($postgres | group_by(major)[] | select(([.[] | .report.runtime_evidence.database_image_reference] | unique | length) != 1 or (.[0].report.runtime_evidence.database_image_reference | immutable_image | not))
         | "PostgreSQL \(.[0] | major) reports must share one immutable database image"),
@@ -835,6 +847,7 @@ segmented_campaign_program='
     else {
       trial_count: ($trial_ids | length),
       matrix: $matrix,
+      raw_blob_retention: ($entries[0] | raw_blob_retention),
       hosts: [$hosts[] | {
         host_id: (.[0] | host),
         runner_id: .[0].report.provenance.runner.id,

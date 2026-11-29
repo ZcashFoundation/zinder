@@ -17,7 +17,9 @@ usage() {
 # segmented campaign validator does for its rocksdb-build rows. That
 # validator compares provenance, envelopes, and the corpus across the whole
 # campaign, so this mode checks the report's own contract and arithmetic
-# without expected values or resource evidence.
+# without expected values or resource evidence. A fixture-fed build may also
+# keep raw blocks (raw-blob retention all) to match a full-block PostgreSQL
+# arm; the Testnet node contract keeps none.
 read_fixture_fed_arguments() {
   fixture_fed=true
   report_path="$1"
@@ -493,7 +495,8 @@ jq -e \
             "tree_state_commitment_budget"
           ]
         )
-      and .raw_blob_retention == "none"
+      and (.raw_blob_retention == "none"
+        or ($fixture_fed and .raw_blob_retention == "all"))
       and .tree_state_commitment_budget == null
       and .tree_hashing_workers == 1
       and (

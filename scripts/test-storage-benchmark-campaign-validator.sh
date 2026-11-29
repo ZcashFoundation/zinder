@@ -1387,7 +1387,9 @@ for fixture_fed_mutation in \
   '.provenance.image_reference = "zinder-bench:latest"' \
   '.phase_durations.total_seconds = 1.0' \
   '.canonical_storage_ready.physical_store_bytes = 0' \
-  '.wallet_storage_ready.phase_durations.total_seconds = 1.5'; do
+  '.wallet_storage_ready.phase_durations.total_seconds = 1.5' \
+  '.resource_limits.raw_blob_retention = "transactions"' \
+  '.resource_limits.raw_blob_retention = null'; do
   jq "$fixture_fed_mutation" "$lifecycle_fixture_fed/report.json" \
     >"$scratch_directory/lifecycle-fixture-fed-mutated.json"
   if "$storage_lifecycle_validator" --fixture-fed "$scratch_directory/lifecycle-fixture-fed-mutated.json" \
@@ -1395,6 +1397,13 @@ for fixture_fed_mutation in \
     fail "fixture-fed lifecycle report was accepted after: $fixture_fed_mutation"
   fi
 done
+# A fixture-fed build may keep raw blocks to match a full-block PostgreSQL
+# arm; the Testnet node contract keeps none (raw-blob-retention-all above).
+lifecycle_fixture_fed_full_blocks="$scratch_directory/lifecycle-fixture-fed-full-blocks.json"
+jq '.resource_limits.raw_blob_retention = "all"' "$lifecycle_fixture_fed/report.json" \
+  >"$lifecycle_fixture_fed_full_blocks"
+"$storage_lifecycle_validator" --fixture-fed "$lifecycle_fixture_fed_full_blocks" >/dev/null ||
+  fail "valid full-block fixture-fed lifecycle report was rejected"
 
 segmented_valid_report="$scratch_directory/segmented-valid.json"
 cat >"$segmented_valid_report" <<'JSON'
@@ -1448,6 +1457,7 @@ cat >"$segmented_valid_report" <<'JSON'
   "configuration": {
     "run_kind": "build",
     "schema_version": 3,
+    "full_blocks": false,
     "build_recorded_at_unix_micros": 1700000000000000,
     "reader_mode": "pgbouncer-transaction",
     "max_segment_bytes": 268435456,
@@ -1704,6 +1714,7 @@ expect_segmented_rejected missing-wallet-projection-timing 'del(.timings.wallet_
 expect_segmented_rejected streaming-time-without-measurement '.timings.range_streaming_seconds = 1.0'
 expect_segmented_rejected streaming-gate-without-measurement '.adr0004_gate_evaluation.streaming_throughput_ratio_vs_rocksdb = 0.8 | .adr0004_gate_evaluation.streaming_throughput_gate_passed = true'
 expect_segmented_rejected wrong-schema-version '.configuration.schema_version = 2'
+expect_segmented_rejected missing-full-blocks 'del(.configuration.full_blocks)'
 expect_segmented_rejected wallet-copy-exceeds-bulk-copy '.timings.wallet_copy_seconds = 0.4'
 expect_segmented_rejected recovery-wal-total-mismatch '.footprint.total_storage_bytes_with_recovery_wal = 100000'
 expect_segmented_rejected recovery-wal-total-without-wal '.footprint.recovery_wal_bytes = null'
@@ -2223,6 +2234,7 @@ segmented_campaign_summary="$("$validator" --segmented-campaign "$segmented_camp
   fail "valid segmented campaign ledger was rejected"
 jq -e '
   .trial_count == 3
+  and .raw_blob_retention == "none"
   and ([.hosts[].host_id] | sort) == ["host-a", "host-b", "host-c"]
   and .matrix.tip_phase_layout == "replayed-on-copies"
   and ([.builds[].postgres_major] | sort) == [17, 18]
@@ -2378,6 +2390,34 @@ expect_campaign_rejected_with rocksdb-lifecycle-from-a-node trial-01-rocksdb-bui
 expect_campaign_rejected_with rocksdb-stream-reader-time-disagrees trial-03-rocksdb-streaming.json '.range_streaming.readers[1].elapsed_seconds = 0.2' relink "is not an internally consistent RocksDB stream"
 expect_campaign_rejected_with rocksdb-stream-aggregate-disagrees trial-02-rocksdb-streaming.json '.range_streaming.aggregate_bytes_per_second = 10000.0' relink "is not an internally consistent RocksDB stream"
 expect_campaign_rejected_with rocksdb-stream-past-its-ready-tip trial-01-rocksdb-streaming.json '.ready_fence.visible_tip_height = 11' relink "is not an internally consistent RocksDB stream"
+
+# A full-block campaign keeps raw blocks in every engine: the RocksDB build
+# with --raw-blob-retention all, its streams, and every PostgreSQL run with
+# --full-blocks. One campaign cannot mix stored raw-blob sets.
+full_block_campaign="$scratch_directory/segmented-campaign-full-blocks"
+cp -R "$segmented_campaign" "$full_block_campaign"
+for report in "$full_block_campaign"/trial-*.json; do
+  jq 'if .resource_limits.raw_blob_retention != null then .resource_limits.raw_blob_retention = "all"
+      elif .raw_blob_retention != null then .raw_blob_retention = "all"
+      else .configuration.full_blocks = true end' "$report" >"$report.mutated"
+  mv "$report.mutated" "$report"
+done
+relink_segmented_campaign "$full_block_campaign"
+full_block_summary="$("$validator" --segmented-campaign "$full_block_campaign/ledger.tsv" --matrix "$full_block_campaign/matrix.json")" ||
+  fail "valid full-block segmented campaign was rejected"
+jq -e '.raw_blob_retention == "all" and .trial_count == 3' <<<"$full_block_summary" >/dev/null ||
+  fail "full-block segmented campaign summary does not record raw-blob retention all"
+jq '.configuration.full_blocks = false' "$full_block_campaign/trial-02-pg18-attach-pooled.json" \
+  >"$full_block_campaign/trial-02-pg18-attach-pooled.json.mutated"
+mv "$full_block_campaign/trial-02-pg18-attach-pooled.json.mutated" "$full_block_campaign/trial-02-pg18-attach-pooled.json"
+if full_block_errors="$("$validator" --segmented-campaign "$full_block_campaign/ledger.tsv" --matrix "$full_block_campaign/matrix.json" 2>&1 >/dev/null)"; then
+  fail "full-block segmented campaign with one PostgreSQL run without full blocks was accepted"
+fi
+grep -Fq "must store the same raw-blob set" <<<"$full_block_errors" ||
+  fail "full-block segmented campaign with one PostgreSQL run without full blocks was rejected for another reason"$'\n'"$full_block_errors"
+expect_campaign_rejected_with mixed-retention-rocksdb-build trial-02-rocksdb-build.json '.resource_limits.raw_blob_retention = "all"' relink "must store the same raw-blob set"
+expect_campaign_rejected_with mixed-retention-rocksdb-stream trial-01-rocksdb-streaming.json '.raw_blob_retention = "all"' relink "must store the same raw-blob set"
+expect_campaign_rejected_with mixed-retention-postgres trial-03-pg17-build.json '.configuration.full_blocks = true' "" "must store the same raw-blob set"
 
 # Both size figures must be measured: a role without pg_monitor leaves the
 # pg_wal directory unmeasured, and the campaign refuses such a run.
