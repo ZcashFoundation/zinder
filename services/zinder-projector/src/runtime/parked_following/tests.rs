@@ -48,7 +48,7 @@ use zinder_store::{
 };
 use zinder_wallet_projection::{WalletCanonicalSourceIdentity, WalletProjectionBuildOwner};
 use zinder_wallet_rocksdb::{
-    RocksDbWalletBuildOptions, RocksDbWalletBuildStore, RocksDbWalletError, RocksDbWalletStore,
+    RocksDbWalletBuildOptions, RocksDbWalletBuildStore, RocksDbWalletStore,
     build_wallet_from_canonical,
 };
 
@@ -634,7 +634,10 @@ fn assert_build_shutdown(
         if refuse_renewal {
             assert!(matches!(
                 error,
-                ProjectorError::WalletStore(RocksDbWalletError::ProjectionBuildCancelled)
+                ProjectorError::CanonicalRetentionLeaseRenewal {
+                    source: CanonicalWriterControlError::Status(ref status),
+                    ..
+                } if status.code() == Code::FailedPrecondition
             ));
         } else {
             assert!(

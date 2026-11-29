@@ -553,6 +553,7 @@ async fn project_wallet(
         let mut canonical_control = canonical_control;
         let mut canonical_lease = canonical_lease;
         let mut shutdown_at_heartbeat = false;
+        let mut canonical_renewal_failure = None;
         let mut heartbeat =
             |request: WalletBuildLeaseHeartbeatRequest| {
                 let phase = request.phase();
@@ -583,17 +584,44 @@ async fn project_wallet(
                     } else {
                         canonical_lease.clone()
                     };
-                    canonical_lease = runtime
-                        .block_on(canonical_control.renew(candidate))
-                        .map_err(|error| {
+                    match runtime.block_on(canonical_control.renew(candidate)) {
+                        Ok(renewed) => canonical_lease = renewed,
+                        // Mid-step, the current leases still hold, so a
+                        // transient failure only declines this renewal. The
+                        // build asks again at its next check, and an expired
+                        // lease fails that attempt.
+                        Err(error)
+                            if phase.is_in_progress()
+                                && is_transient_canonical_control_failure(&error) =>
+                        {
+                            tracing::warn!(
+                                target: "zinder::projector",
+                                ?phase,
+                                %error,
+                                expires_at_unix_millis = canonical_lease.expires_at().value(),
+                                "canonical retention lease renewal failed during a build step; retrying at the next check"
+                            );
+                            return Ok(WalletBuildLeaseHeartbeat::at(now));
+                        }
+                        Err(error) => {
                             tracing::error!(
                                 target: "zinder::projector",
                                 ?phase,
                                 %error,
+                                expires_at_unix_millis = canonical_lease.expires_at().value(),
                                 "canonical retention lease renewal failed"
                             );
-                            zinder_wallet_rocksdb::RocksDbWalletError::ProjectionBuildCancelled
-                        })?;
+                            canonical_renewal_failure =
+                                Some(ProjectorError::CanonicalRetentionLeaseRenewal {
+                                    phase: phase.running_phase(),
+                                    expires_at: canonical_lease.expires_at(),
+                                    source: error,
+                                });
+                            return Err(
+                                zinder_wallet_rocksdb::RocksDbWalletError::ProjectionBuildCancelled,
+                            );
+                        }
+                    }
                 }
                 if phase == WalletBuildLeasePhase::BeforePromotion {
                     let writer_status = runtime
@@ -637,11 +665,23 @@ async fn project_wallet(
                 if shutdown_at_heartbeat => Ok(None),
             outcome => outcome.map(Some),
         };
-        (build_outcome, canonical, canonical_control, canonical_lease)
+        (
+            build_outcome,
+            canonical_renewal_failure,
+            canonical,
+            canonical_control,
+            canonical_lease,
+        )
     })
     .await;
 
-    let (build_result, canonical, mut canonical_control, canonical_lease) = match joined_build {
+    let (
+        build_result,
+        canonical_renewal_failure,
+        canonical,
+        mut canonical_control,
+        canonical_lease,
+    ) = match joined_build {
         Ok(build_completion) => build_completion,
         Err(error) => {
             best_effort_release_canonical_lease(config, &canonical_lease_for_recovery).await;
@@ -675,7 +715,7 @@ async fn project_wallet(
                     "best-effort canonical retention lease release failed after wallet construction failed"
                 );
             }
-            return Err(build_error.into());
+            return Err(build_failure(build_error, canonical_renewal_failure));
         }
     };
     let report = outcome.report;
@@ -2905,6 +2945,38 @@ fn is_strict_lease_extension(candidate: UnixTimestampMillis, current: UnixTimest
     candidate > current
 }
 
+/// Returns whether a canonical-control failure may clear on a later attempt.
+///
+/// The writer answers an expired or unknown lease and an invalid request with
+/// a precondition or argument status, which retrying never clears.
+fn is_transient_canonical_control_failure(error: &CanonicalWriterControlError) -> bool {
+    let CanonicalWriterControlError::Status(status) = error else {
+        return false;
+    };
+    matches!(
+        status.code(),
+        tonic::Code::Unavailable
+            | tonic::Code::DeadlineExceeded
+            | tonic::Code::ResourceExhausted
+            | tonic::Code::Aborted
+            | tonic::Code::Unknown
+    )
+}
+
+/// Reports why a wallet build failed, keeping the phase and expiry of a
+/// canonical retention lease renewal that stopped it.
+fn build_failure(
+    build_error: RocksDbWalletError,
+    canonical_renewal_failure: Option<ProjectorError>,
+) -> ProjectorError {
+    match canonical_renewal_failure {
+        Some(failure) if matches!(build_error, RocksDbWalletError::ProjectionBuildCancelled) => {
+            failure
+        }
+        Some(_) | None => build_error.into(),
+    }
+}
+
 fn display_digest(bytes: &[u8; 32]) -> String {
     use std::fmt::Write as _;
     let mut encoded = String::with_capacity(64);
@@ -3001,14 +3073,15 @@ mod tests {
         CanonicalRetentionLease, FollowingConvergence, FollowingFenceProbe, FollowingReadiness,
         NextWalletTransition, ProjectorControlTasks, ProjectorError, ResumedFollowingRetentionPlan,
         RetainedEventPageValidation, WalletCanonicalSourceIdentity, WalletProjectionSourcePosition,
-        classify_resumed_following_retention, converge_without_deadline_exit,
+        build_failure, classify_resumed_following_retention, converge_without_deadline_exit,
         encode_zinder_native_chain_name, expected_writer_fence,
         following_retention_lease_renewal_expiry, following_retention_lease_transition_expiry,
-        lease_expiry, plan_next_wallet_transition, reconciliation_ranges, report_writer_fence_lag,
-        require_bounded_reconciliation_replay, require_built_wallet_source,
-        require_pre_promotion_follower_admission, require_retention_lease_anchor,
-        secondary_holds_unapplied_events, settled_tip_for_transition,
-        validate_one_retained_event_page, wallet_source_identity_from_fence,
+        is_transient_canonical_control_failure, lease_expiry, plan_next_wallet_transition,
+        reconciliation_ranges, report_writer_fence_lag, require_bounded_reconciliation_replay,
+        require_built_wallet_source, require_pre_promotion_follower_admission,
+        require_retention_lease_anchor, secondary_holds_unapplied_events,
+        settled_tip_for_transition, validate_one_retained_event_page,
+        wallet_source_identity_from_fence,
     };
     use zinder_proto::v1::ingest::{
         CanonicalEventBlockRange, CanonicalEventPageResponse, CanonicalRetainedEventKind,
@@ -3021,6 +3094,79 @@ mod tests {
         CanonicalRetainedEvent, CanonicalStoreBuildPlan, RawBlobRetention, RocksDbCanonicalBuilder,
         RocksDbCanonicalSecondary, RocksDbCanonicalStore, RocksDbResourceBudget,
     };
+
+    #[test]
+    fn only_transport_and_availability_failures_retry_a_build_renewal() {
+        use super::CanonicalWriterControlError;
+
+        let status = |code| CanonicalWriterControlError::Status(tonic::Status::new(code, "test"));
+        for code in [
+            tonic::Code::Unavailable,
+            tonic::Code::DeadlineExceeded,
+            tonic::Code::ResourceExhausted,
+            tonic::Code::Aborted,
+            tonic::Code::Unknown,
+        ] {
+            assert!(
+                is_transient_canonical_control_failure(&status(code)),
+                "{code:?}"
+            );
+        }
+        for code in [
+            tonic::Code::FailedPrecondition,
+            tonic::Code::InvalidArgument,
+            tonic::Code::PermissionDenied,
+            tonic::Code::Unauthenticated,
+            tonic::Code::Internal,
+        ] {
+            assert!(
+                !is_transient_canonical_control_failure(&status(code)),
+                "{code:?}"
+            );
+        }
+        assert!(!is_transient_canonical_control_failure(
+            &CanonicalWriterControlError::InvalidResponse("test".to_owned())
+        ));
+    }
+
+    #[test]
+    fn a_refused_retention_renewal_reports_its_phase_and_expiry() {
+        use super::CanonicalWriterControlError;
+        use zinder_wallet_rocksdb::RocksDbWalletError;
+
+        let refusal = || ProjectorError::CanonicalRetentionLeaseRenewal {
+            phase: "canonical replay and projection staging",
+            expires_at: UnixTimestampMillis::new(7_200_000),
+            source: CanonicalWriterControlError::Status(tonic::Status::failed_precondition(
+                "projection build lease has expired",
+            )),
+        };
+
+        let reported = build_failure(
+            RocksDbWalletError::ProjectionBuildCancelled,
+            Some(refusal()),
+        );
+        let message = reported.to_string();
+        assert!(matches!(
+            reported,
+            ProjectorError::CanonicalRetentionLeaseRenewal {
+                phase: "canonical replay and projection staging",
+                ..
+            }
+        ));
+        assert!(message.contains("during canonical replay and projection staging"));
+        assert!(message.contains("7200000"));
+        assert!(message.contains("projection build lease has expired"));
+
+        assert!(matches!(
+            build_failure(RocksDbWalletError::EmptyCanonicalHistory, Some(refusal())),
+            ProjectorError::WalletStore(RocksDbWalletError::EmptyCanonicalHistory)
+        ));
+        assert!(matches!(
+            build_failure(RocksDbWalletError::ProjectionBuildCancelled, None),
+            ProjectorError::WalletStore(RocksDbWalletError::ProjectionBuildCancelled)
+        ));
+    }
 
     #[test]
     #[expect(
