@@ -333,13 +333,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      # Fails once, before any build, and names every secret that is missing or
-      # blank. The node address is always required. The auth method defaults to
-      # none when no credential is set, so the username and password are
-      # required only for basic auth, and an explicit method is required when
-      # either is set. Blank means empty or whitespace only, as in the node
-      # target resolver, which rejects a blank password whatever the method, so
-      # the step does too. The step reports setting names, never values.
+      # Fails once, before any build, and names every setting that is missing or
+      # that the node target would reject. The step mirrors the resolver in
+      # crates/zinder-source/src/node_target.rs, so the build never starts for a
+      # configuration that cannot resolve:
+      #   - The node address must not be blank or contain `[REDACTED]`.
+      #   - The auth method defaults to none when no credential is set, so an
+      #     explicit method is required when a username or password is set.
+      #   - With `basic`, the username must not be blank or contain
+      #     `[REDACTED]`, and the password must be set.
+      #   - A password that is set must not be blank or equal `[REDACTED]`,
+      #     whatever the method. An empty password is not exported.
+      # Blank means empty after trimming, with the same whitespace set as Rust's
+      # str::trim. The step reports setting names, never values.
       - name: Check the hosted Testnet node secrets
         env:
           NODE_JSON_RPC_ADDR: ${{ secrets.NODE_TESTNET_JSON_RPC_ADDR }}
@@ -347,10 +353,9 @@ jobs:
           NODE_AUTH_USERNAME: ${{ secrets.NODE_TESTNET_AUTH_USERNAME }}
           NODE_AUTH_PASSWORD: ${{ secrets.NODE_TESTNET_AUTH_PASSWORD }}
         run: |
-          problems=()
-          # Mirrors Rust's str::trim, which the node target uses: ASCII
-          # whitespace plus the Unicode White_Space code points, matched by
-          # their UTF-8 bytes so the result does not depend on the locale.
+          placeholder='[REDACTED]'
+          # The Unicode White_Space code points beyond ASCII, matched by their
+          # UTF-8 bytes so the result does not depend on the locale.
           unicode_spaces=(
             $'\xc2\x85' $'\xc2\xa0' $'\xe1\x9a\x80'
             $'\xe2\x80\x80' $'\xe2\x80\x81' $'\xe2\x80\x82' $'\xe2\x80\x83'
@@ -358,18 +363,37 @@ jobs:
             $'\xe2\x80\x88' $'\xe2\x80\x89' $'\xe2\x80\x8a' $'\xe2\x80\xa8'
             $'\xe2\x80\xa9' $'\xe2\x80\xaf' $'\xe2\x81\x9f' $'\xe3\x80\x80'
           )
-          is_blank() {
-            local LC_ALL=C rest="$1" space
-            for space in "${unicode_spaces[@]}"; do
-              rest="${rest//"${space}"/}"
+          # Sets `trimmed` to the value without leading and trailing whitespace.
+          trim_value() {
+            local LC_ALL=C value="$1" previous space
+            while :; do
+              previous="${value}"
+              value="${value#"${value%%[![:space:]]*}"}"
+              value="${value%"${value##*[![:space:]]}"}"
+              for space in "${unicode_spaces[@]}"; do
+                value="${value#"${space}"}"
+                value="${value%"${space}"}"
+              done
+              [[ "${value}" == "${previous}" ]] && break
             done
-            [[ -z "${rest//[[:space:]]/}" ]]
+            trimmed="${value}"
           }
+          is_blank() { trim_value "$1"; [[ -z "${trimmed}" ]]; }
+          has_placeholder() { [[ "$1" == *"${placeholder}"* ]]; }
+          is_placeholder() { trim_value "$1"; [[ "${trimmed}" == "${placeholder}" ]]; }
+
+          problems=()
           if is_blank "${NODE_JSON_RPC_ADDR}"; then
             problems+=("NODE_TESTNET_JSON_RPC_ADDR is empty or blank")
+          elif has_placeholder "${NODE_JSON_RPC_ADDR}"; then
+            problems+=("NODE_TESTNET_JSON_RPC_ADDR contains the ${placeholder} placeholder")
           fi
-          if [[ -n "${NODE_AUTH_PASSWORD}" ]] && is_blank "${NODE_AUTH_PASSWORD}"; then
-            problems+=("NODE_TESTNET_AUTH_PASSWORD is blank, which the node target rejects whatever the auth method is")
+          if [[ -n "${NODE_AUTH_PASSWORD}" ]]; then
+            if is_blank "${NODE_AUTH_PASSWORD}"; then
+              problems+=("NODE_TESTNET_AUTH_PASSWORD is blank, which the node target rejects whatever the auth method is")
+            elif is_placeholder "${NODE_AUTH_PASSWORD}"; then
+              problems+=("NODE_TESTNET_AUTH_PASSWORD is the ${placeholder} placeholder, which the node target rejects whatever the auth method is")
+            fi
           fi
           case "${NODE_AUTH_METHOD:-none}" in
             none)
@@ -380,6 +404,8 @@ jobs:
             basic)
               if is_blank "${NODE_AUTH_USERNAME}"; then
                 problems+=("NODE_TESTNET_AUTH_USERNAME is empty or blank")
+              elif has_placeholder "${NODE_AUTH_USERNAME}"; then
+                problems+=("NODE_TESTNET_AUTH_USERNAME contains the ${placeholder} placeholder")
               fi
               if [[ -z "${NODE_AUTH_PASSWORD}" ]]; then
                 problems+=("NODE_TESTNET_AUTH_PASSWORD is empty")
