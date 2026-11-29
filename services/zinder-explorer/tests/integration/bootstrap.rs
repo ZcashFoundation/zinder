@@ -280,15 +280,7 @@ async fn a_replay_stop_marker_withdraws_the_block_views() -> Result<()> {
     let secondary = seeded.secondary_store.clone();
     let (mut client, explorer_handle) =
         spawn_explorer_query_server(seeded.secondary_store.clone(), wallet_addr).await?;
-    let primary = MaterializedViewStore::open(
-        seeded.tempdir.path().join("materialized-view-primary"),
-        MaterializedViewStoreOptions {
-            sync_writes: false,
-            consumers: MaterializedViewStore::bundled_consumers(),
-            rocksdb_resource_budget: zinder_store::RocksDbResourceBudget::for_local_tests(),
-            reorg_policy: None,
-        },
-    )?;
+    let primary = reopen_seeded_primary(&seeded)?;
     // The materializer last reported the views live, just now.
     primary.put_materialized_view_status(&live_status_now()?.encode_to_vec())?;
     secondary.try_catch_up()?;
@@ -977,6 +969,18 @@ fn seed_block_summary(
     Ok(())
 }
 
+fn reopen_seeded_primary(seeded: &SeededMaterializedViewStore) -> Result<MaterializedViewStore> {
+    Ok(MaterializedViewStore::open(
+        seeded.tempdir.path().join("materialized-view-primary"),
+        MaterializedViewStoreOptions {
+            sync_writes: false,
+            consumers: MaterializedViewStore::bundled_consumers(),
+            rocksdb_resource_budget: zinder_store::RocksDbResourceBudget::for_local_tests(),
+            reorg_policy: None,
+        },
+    )?)
+}
+
 fn live_status_now() -> Result<MaterializedViewStatus> {
     let observed_at_millis = u64::try_from(
         std::time::SystemTime::now()
@@ -997,7 +1001,7 @@ async fn server_info_health(client: &mut ExplorerQueryClient<Channel>) -> Result
         .await?
         .into_inner()
         .info
-        .and_then(|info| info.materialized_view_status)
+        .and_then(|server_info| server_info.materialized_view_status)
         .map(|status| status.health))
 }
 

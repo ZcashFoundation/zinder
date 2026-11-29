@@ -548,6 +548,23 @@ async fn assert_explorer_metrics_session(
         probe.channel(),
         BearerTokenClientInterceptor::new(Some(&token))?,
     );
+    // The Explorer serves before it attaches its views.
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let attached = explorer
+                .server_info(ServerInfoRequest {})
+                .await?
+                .into_inner()
+                .info
+                .is_some_and(|server_info| !server_info.materialized_view_identities.is_empty());
+            if attached {
+                return Ok::<_, eyre::Report>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .map_err(|_| eyre::eyre!("the Explorer never attached its views"))??;
     for _ in 0..2 {
         let response = explorer
             .block_transactions(BlockDetailRequest {

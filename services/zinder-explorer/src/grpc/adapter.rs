@@ -354,7 +354,7 @@ impl ExplorerQueryGrpcAdapter {
     ) -> ExplorerReadiness {
         let wallet_query_online = self.wallet_query_endpoint.is_some();
         let transaction_history_readiness = views
-            .and(self.materialized_views.get())
+            .and_then(|_| self.materialized_views.get())
             .and_then(|attached| attached.transaction_history.readiness().ok());
         let transaction_history_complete = transaction_history_readiness.is_some_and(|state| {
             transaction_history_matches_canonical_tip(state, self.canonical_store.as_ref())
@@ -459,10 +459,11 @@ const EVENT_DERIVED_VIEW_CAPABILITIES: &[&str] = &[EXPLORER_CHAIN_REORG_HISTORY_
 /// for its health. The materializer refreshes it every second.
 const MATERIALIZED_VIEW_STATUS_STALE_AFTER: Duration = Duration::from_secs(30);
 
-/// The view status `ServerInfo` reports: the persisted one, except that it is
-/// never `LIVE` for views the Explorer cannot vouch for. Withdrawn views and a
-/// status the materializer stopped refreshing report an unspecified health;
-/// current views off the reported chain report that they are catching up.
+/// The view status `ServerInfo` reports, never `LIVE` for unvouched views.
+///
+/// Withdrawn views and a status the materializer stopped refreshing report an
+/// unspecified health; current views off the reported chain report that they
+/// are catching up. Otherwise the persisted status is reported unchanged.
 fn reported_view_status(
     mut status: MaterializedViewStatus,
     current: bool,
@@ -1707,7 +1708,7 @@ impl ExplorerQueryGrpcAdapter {
     }
 
     /// Returns the views `ServerInfo` may vouch for: current, and on the chain
-    /// WalletQuery reports. Without a WalletQuery endpoint no chain is
+    /// `WalletQuery` reports. Without a `WalletQuery` endpoint no chain is
     /// reported to admit them against.
     async fn server_info_views(&self) -> Option<&MaterializedViewStore> {
         let store = self.views()?;

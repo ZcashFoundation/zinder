@@ -1890,52 +1890,7 @@ async fn views_behind_a_longer_replacing_branch_serve_no_recent_transactions() -
     let (absent_server, mut absent_client) = spawn_explorer_server(absent).await?;
 
     for client in [&mut lagging_client, &mut absent_client] {
-        let recent = client
-            .recent_transactions(RecentTransactionsRequest {
-                max_entries: 10,
-                from_cursor: Vec::new(),
-            })
-            .await;
-        assert_eq!(
-            recent.err().map(|status| status.code()),
-            Some(tonic::Code::Unavailable),
-            "block 2 of the replaced branch is not on the reported chain ending at block 3"
-        );
-        let overview = client
-            .overview_snapshot(OverviewSnapshotRequest::default())
-            .await;
-        assert_eq!(
-            overview.err().map(|status| status.code()),
-            Some(tonic::Code::Unavailable)
-        );
-        // No replay-stop marker is needed: with the marker's write lost,
-        // every view read refuses the displaced branch on its own.
-        let fees = client
-            .fee_summary(FeeSummaryRequest {
-                start_height: 1,
-                end_height: 2,
-            })
-            .await;
-        assert_eq!(
-            fees.err().map(|status| status.code()),
-            Some(tonic::Code::Unavailable)
-        );
-        let deltas = client
-            .transparent_address_deltas(TransparentAddressDeltasRequest {
-                address: Some(AddressLookup {
-                    selector: Some(address_lookup::Selector::ScriptHash(script_hash.to_vec())),
-                }),
-                start_height: 0,
-                end_height: 3,
-                max_entries: 0,
-                from_cursor: Vec::new(),
-                at_epoch_id: None,
-            })
-            .await;
-        assert_eq!(
-            deltas.err().map(|status| status.code()),
-            Some(tonic::Code::Unavailable)
-        );
+        assert_view_reads_refuse_the_displaced_branch(client, script_hash).await?;
     }
 
     // Current views would advertise their capabilities; off the reported
@@ -1946,7 +1901,7 @@ async fn views_behind_a_longer_replacing_branch_serve_no_recent_transactions() -
         .await?
         .into_inner()
         .info
-        .and_then(|info| info.common)
+        .and_then(|server_info| server_info.common)
         .map(|common| common.capabilities)
         .ok_or_else(|| eyre!("server info missing common"))?;
     assert!(
@@ -1959,6 +1914,61 @@ async fn views_behind_a_longer_replacing_branch_serve_no_recent_transactions() -
     absent_server.shutdown().await?;
     lagging_server.shutdown().await?;
     wallet_server.shutdown().await?;
+    Ok(())
+}
+
+/// Asserts that each method serving view rows as current-chain data refuses
+/// views that are not on the reported chain.
+async fn assert_view_reads_refuse_the_displaced_branch(
+    client: &mut ExplorerQueryClient<AuthenticatedChannel>,
+    script_hash: [u8; 32],
+) -> Result<()> {
+    let recent = client
+        .recent_transactions(RecentTransactionsRequest {
+            max_entries: 10,
+            from_cursor: Vec::new(),
+        })
+        .await;
+    assert_eq!(
+        recent.err().map(|status| status.code()),
+        Some(tonic::Code::Unavailable),
+        "block 2 of the replaced branch is not on the reported chain ending at block 3"
+    );
+    let overview = client
+        .overview_snapshot(OverviewSnapshotRequest::default())
+        .await;
+    assert_eq!(
+        overview.err().map(|status| status.code()),
+        Some(tonic::Code::Unavailable)
+    );
+    // No replay-stop marker is needed: with the marker's write lost,
+    // every view read refuses the displaced branch on its own.
+    let fees = client
+        .fee_summary(FeeSummaryRequest {
+            start_height: 1,
+            end_height: 2,
+        })
+        .await;
+    assert_eq!(
+        fees.err().map(|status| status.code()),
+        Some(tonic::Code::Unavailable)
+    );
+    let deltas = client
+        .transparent_address_deltas(TransparentAddressDeltasRequest {
+            address: Some(AddressLookup {
+                selector: Some(address_lookup::Selector::ScriptHash(script_hash.to_vec())),
+            }),
+            start_height: 0,
+            end_height: 3,
+            max_entries: 0,
+            from_cursor: Vec::new(),
+            at_epoch_id: None,
+        })
+        .await;
+    assert_eq!(
+        deltas.err().map(|status| status.code()),
+        Some(tonic::Code::Unavailable)
+    );
     Ok(())
 }
 
