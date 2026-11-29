@@ -97,8 +97,11 @@ winning branch.
    window allows does not fit one batch, the revert itself is paged under the
    same record.
 7. **Readers see only published state.** A request reads the published state
-   and the rows from one snapshot, and paging cursors bind to the published
-   revision and fail closed when it changes. While a transition record exists,
+   and the rows from one snapshot. Paging cursors follow
+   [ADR-0019](0019-explorer-plane.md) decision 6: a cursor binds the request
+   bounds, the epoch, and the view's frozen tip, paging continues while the
+   chain grows, and a reorg at or below the frozen tip invalidates the cursor.
+   While a transition record exists,
    a request that touches a height at or above the record's lowest affected
    height, claims completeness, or selects a wallet epoch through view state
    fails as retryably unavailable. Requests over other heights are served at
@@ -128,9 +131,10 @@ winning branch.
     height above the settled tip of the last event it applied. A revert never
     reaches below the higher of that settled tip plus one and the start of the
     covered interval that holds the heights; historical and settled rows are
-    immutable. When the common ancestor lies below that bound, or a needed
-    hash or undo row is missing, the materializer fails closed: the view stops,
-    reports damage, and must be rebuilt on a fresh path.
+    immutable. A common ancestor at the bound minus one is therefore valid.
+    When the first height a revert would need lies below that bound, or a
+    needed hash or undo row is missing, the materializer fails closed: the
+    view stops, reports damage, and must be rebuilt on a fresh path.
 11. **An expired cursor recovers from verified intervals.** When retained
     events no longer cover a block-derived view's cursor, the materializer
     checks each covered interval's recorded last block against canonical
@@ -138,15 +142,17 @@ winning branch.
     block links to the interval's previous last hash, so a match proves that
     interval's rows and nothing else. A matching interval continues from
     canonical heights. A replaced one rewinds within decision 10's bound to a
-    verified ancestor, and fails closed when no ancestor lies within it.
+    verified ancestor, and fails closed when the first height it must revert
+    lies below that bound.
 12. **Each event stream has its own cursor and coverage.** The chain-event
     stream and the mempool-event stream each have their own cursor, retention
     floor, and coverage record. An event-derived view applies only genuine
     retained events, never the synthetic transitions block recovery
     dispatches. When its cursor expires, it keeps its committed rows and, in
-    the batch that moves its cursor from the last applied sequence `n` to the
-    oldest retained `m`, records the inclusive gap `[n+1, m-1]`, so a counter
-    is never applied twice. The mempool-event stream comes from the canonical
+    one batch, records the inclusive gap `[n+1, m-1]` between the last applied
+    sequence `n` and the oldest retained `m`, applies event `m`, and advances
+    its cursor to `m`, so no retained event is skipped and no counter is
+    applied twice. The mempool-event stream comes from the canonical
     store's retained mempool events through the same secondary; until the
     materializer reads it, the mempool view holds no rows and stays
     unadvertised. A rebuild on a fresh path loses event history unless the
@@ -254,9 +260,9 @@ observes.
   materializer finds B's target replaced, reverts the partial generation and
   the published rows above the common ancestor from view-local undo, and
   applies C. Readers see the affected range unavailable until C is
-  published, then rows equal to a fresh store on C. When the ancestor lies
-  below decision 10's bound, the view reports damage and serves nothing new
-  until it is rebuilt.
+  published, then rows equal to a fresh store on C. When the first height to
+  revert lies below decision 10's bound, the view reports damage and serves
+  nothing new until it is rebuilt.
 - **A reorg at the boundary with history in flight.** The tail lane reverts
   only heights above the settled tip of its last applied event; the
   historical lane's rows below `B` are untouched, and the join still checks
