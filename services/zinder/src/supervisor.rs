@@ -233,7 +233,7 @@ async fn monitor_children(
     cancel: &CancellationToken,
     mut reload: TlsReloadSignal,
 ) -> Result<(), SupervisorError> {
-    loop {
+    while !cancel.is_cancelled() {
         poll_children_and_publish(managed, shared_ops).await?;
         tokio::select! {
             () = cancel.cancelled() => return Ok(()),
@@ -241,6 +241,7 @@ async fn monitor_children(
             () = wait_for_tls_reload(&mut reload) => signal_tls_roles(managed),
         }
     }
+    Ok(())
 }
 
 #[cfg(unix)]

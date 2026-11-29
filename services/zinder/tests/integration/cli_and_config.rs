@@ -1065,6 +1065,14 @@ fn tls_startup_errors_name_the_offending_field() -> eyre::Result<()> {
         assert!(stderr.contains(expected), "{stderr}");
         assert!(!stderr.contains("BEGIN PRIVATE KEY"), "{stderr}");
     }
+    Ok(())
+}
+
+#[test]
+fn tls_rejects_forwarded_addresses_and_reserves_client_cas_for_query() -> eyre::Result<()> {
+    let identity = rcgen::generate_simple_self_signed(vec!["wallet.example".to_owned()])?;
+    let cert = identity.cert.pem();
+    let key = identity.signing_key.serialize_pem();
     let refused = tls_config_command("validate", "wallet")
         .env("ZINDER_QUERY__TLS__CERT_PEM", &cert)
         .env("ZINDER_QUERY__TLS__KEY_PEM", &key)
