@@ -1500,7 +1500,7 @@ mod tests {
     };
 
     use super::super::super::{
-        CANONICAL_STORE_SCHEMA_VERSION, CanonicalStoreReadyEvidence,
+        CANONICAL_STORE_SCHEMA_VERSION, CanonicalSequenceCheckpoint, CanonicalStoreReadyEvidence,
         block_load::encode_block_header,
         block_replay::{
             CanonicalReplayRangeScan, CanonicalReplayScan, validate_persisted_block_replays,
@@ -1810,6 +1810,138 @@ mod tests {
             CanonicalReplayRangeScan::new(ctx, &ready, range)?.collect::<Result<Vec<_>, _>>(),
             Err(CanonicalStoreError::BlockReplaySequenceInvalid { .. })
         ));
+        Ok(())
+    }
+
+    fn ready_at_settled_checkpoint(
+        first: BlockId,
+        checkpoint: CanonicalSequenceCheckpoint,
+    ) -> CanonicalStoreReadyEvidence {
+        CanonicalStoreReadyEvidence {
+            schema_version: crate::CANONICAL_STORE_SCHEMA_VERSION,
+            first_retained_block: first,
+            visible_tip: checkpoint.through(),
+            visible_epoch: ChainEpochId::new(1),
+            visible_event_sequence: 1,
+            visible_block_count: checkpoint.retained_block_count(),
+            block_digest_version: CanonicalBlockFactsDigestVersion::CURRENT,
+            replay_format_version: CanonicalBlockReplayFormatVersion::CURRENT,
+            sequence_digest_version: checkpoint.sequence_digest().version(),
+            visible_sequence_digest: checkpoint.sequence_digest().as_bytes(),
+            visible_logical_replay_bytes: checkpoint.logical_replay_bytes(),
+            sequence_checkpoint: checkpoint,
+            construction_manifest_version: crate::CANONICAL_CONSTRUCTION_MANIFEST_FORMAT_VERSION,
+            construction_manifest_sha256: [0; 32],
+        }
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one sealed fixture covers every height, every segment end, and a forged checkpoint"
+    )]
+    fn settled_prefix_checkpoints_are_bracketed_by_persisted_segment_checkpoints() -> TestResult {
+        let dir = TempDir::new()?;
+        let db = open_bridge_test_db(dir.path())?;
+        let expected = seed_settled_replay(&db, 4, 3)?;
+        let entries = read_all_settled_segment_entries(&db)?;
+        assert_eq!(entries.len(), 3);
+        let cache = SettledSegmentReaderCache::new(dir.path(), 4, false)?;
+        let ctx = SegmentStoreContext {
+            db: &db,
+            segment_cache: Some(&cache),
+            sealed_segments: Some(&entries),
+        };
+        let first_header = &expected[0].facts().block_header;
+        let first = BlockId::new(first_header.height, first_header.block_hash);
+        let settled = entries[2].end_sequence_checkpoint;
+        let ready = ready_at_settled_checkpoint(first, settled);
+
+        let mut digest = zinder_core::CanonicalBlockFactsSequenceDigestBuilder::new(
+            zinder_core::CanonicalBlockFactsSequenceDigestVersion::V1,
+        );
+        for (index, replay) in expected.iter().enumerate() {
+            digest.try_append(replay.reference_digest())?;
+            let header = &replay.facts().block_header;
+            let checkpoint = super::super::super::settled_prefix::settled_prefix_checkpoint(
+                ctx,
+                &entries,
+                &ready,
+                header.height,
+            )?;
+            assert_eq!(
+                checkpoint.through(),
+                BlockId::new(header.height, header.block_hash)
+            );
+            assert_eq!(checkpoint.retained_block_count(), u64::try_from(index)? + 1);
+            assert_eq!(checkpoint.sequence_digest(), digest.clone().finish());
+        }
+        for entry in &entries {
+            assert_eq!(
+                super::super::super::settled_prefix::settled_prefix_checkpoint(
+                    ctx,
+                    &entries,
+                    &ready,
+                    entry.end_block.height,
+                )?,
+                entry.end_sequence_checkpoint
+            );
+        }
+        for unavailable in [BlockHeight::new(0), BlockHeight::new(13)] {
+            assert!(matches!(
+                super::super::super::settled_prefix::settled_prefix_checkpoint(
+                    ctx,
+                    &entries,
+                    &ready,
+                    unavailable,
+                ),
+                Err(CanonicalStoreError::SettledPrefixUnavailable { .. })
+            ));
+        }
+
+        // A segment checkpoint that disagrees with its rows is refused at its
+        // own end height and at every height its replay brackets, including
+        // the next segment, which replays from it. Heights the forged
+        // checkpoint does not bracket, and the settled tip, still resolve.
+        let mut forged = entries.clone();
+        let original = forged[1].end_sequence_checkpoint;
+        assert_eq!(original.through().height, BlockHeight::new(8));
+        forged[1].end_sequence_checkpoint = CanonicalSequenceCheckpoint::from_admitted_parts(
+            original.through(),
+            original.retained_block_count(),
+            zinder_core::CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
+                original.sequence_digest().version(),
+                original.sequence_digest().block_count(),
+                [0xee; 32],
+            ),
+            original.logical_replay_bytes(),
+        );
+        for height in 5..=11 {
+            assert!(
+                matches!(
+                    super::super::super::settled_prefix::settled_prefix_checkpoint(
+                        ctx,
+                        &forged,
+                        &ready,
+                        BlockHeight::new(height),
+                    ),
+                    Err(CanonicalStoreError::BlockReplaySequenceInvalid { .. })
+                ),
+                "forged segment checkpoint was accepted at height {height}"
+            );
+        }
+        for height in [1, 4, 12] {
+            assert!(
+                super::super::super::settled_prefix::settled_prefix_checkpoint(
+                    ctx,
+                    &forged,
+                    &ready,
+                    BlockHeight::new(height),
+                )
+                .is_ok(),
+                "height {height} lies outside the forged bracket"
+            );
+        }
         Ok(())
     }
 

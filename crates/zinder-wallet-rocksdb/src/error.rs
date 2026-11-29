@@ -133,6 +133,38 @@ pub enum RocksDbWalletError {
         /// Rejected store path.
         path: PathBuf,
     },
+    /// A READY, following, query, or recovery open encountered a store that
+    /// covers only a settled prefix and records no canonical epoch or event.
+    #[error(
+        "wallet RocksDB store {path} is FENCED at settled height {fence_height}: it records no canonical epoch or chain event, so it cannot be served, followed, or backed up; build a READY wallet in a fresh path"
+    )]
+    StoreFenced {
+        /// Rejected store path.
+        path: PathBuf,
+        /// Last canonical height the store projects.
+        fence_height: u32,
+    },
+    /// The canonical view has not settled through a wallet's recorded fence yet.
+    ///
+    /// The wallet is unchanged. A lagging canonical secondary can catch up and
+    /// pass; a canonical store that was rebuilt to a shorter history cannot.
+    #[error(
+        "canonical store has settled only through height {canonical_settled_height}, below the wallet's settled fence at height {fence_height}; wait for the canonical store to settle through the fence"
+    )]
+    SettledFenceNotYetSettled {
+        /// Height of the wallet's recorded fence.
+        fence_height: u32,
+        /// Settled tip height of the canonical view that was checked.
+        canonical_settled_height: u32,
+    },
+    /// The canonical store does not attest a wallet's recorded settled fence.
+    #[error(
+        "the canonical store does not attest the wallet's settled fence at height {fence_height}: its settled prefix through that height differs from the one the wallet recorded; use the canonical store the wallet was built from, or build a new wallet in a fresh path"
+    )]
+    SettledFenceMismatch {
+        /// Height of the wallet's recorded fence.
+        fence_height: u32,
+    },
     /// The admitted store belongs to a different network.
     #[error("wallet RocksDB network mismatch; expected {expected:?}, observed {observed:?}")]
     NetworkMismatch {

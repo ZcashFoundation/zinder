@@ -36,17 +36,19 @@ use zinder_wallet_projection::{
     WALLET_PROJECTION_STORE_IDENTITY, WALLET_STORE_CONTROL_KEY, WalletAddressBalance,
     WalletAddressTransaction, WalletAddressTransactionHistoryPage, WalletAddressTransactionKey,
     WalletAddressUnspentOutputKey, WalletAddressUnspentOutputsPage, WalletBlockHash,
-    WalletCanonicalSourceIdentity, WalletOutpointKey, WalletProjectionBuildLease,
-    WalletProjectionBuildLeaseRequest, WalletProjectionBuildOwner, WalletProjectionBuildPlan,
-    WalletProjectionBuildState, WalletProjectionDigestBuilder, WalletProjectionReadyEvidence,
+    WalletCanonicalSourceIdentity, WalletOutpointKey, WalletProjectionAccumulator,
+    WalletProjectionBuildAnchor, WalletProjectionBuildLease, WalletProjectionBuildLeaseRequest,
+    WalletProjectionBuildOwner, WalletProjectionBuildPlan, WalletProjectionBuildState,
+    WalletProjectionBuildTarget, WalletProjectionDigest, WalletProjectionDigestBuilder,
+    WalletProjectionFamilyRowCounts, WalletProjectionFencedEvidence, WalletProjectionReadyEvidence,
     WalletProjectionRowFamily, WalletReorgUndo, WalletSpentOutput, WalletStoreControlRecord,
     WalletStoredTransactionPosition, WalletUnspentOutput, WalletUtxoSetSummary,
 };
 
 use crate::{
-    RocksDbWalletError, WalletBuildLeaseHeartbeat, WalletColdReopenPhaseDurations,
-    WalletColdValidationPhaseDurations, WalletTransitionFootprint, build_lock::WalletBuildLock,
-    projection_load::PreparedWalletProjectionLoad,
+    RocksDbWalletError, RocksDbWalletFencedStore, WalletBuildLeaseHeartbeat,
+    WalletColdReopenPhaseDurations, WalletColdValidationPhaseDurations, WalletTransitionFootprint,
+    build_lock::WalletBuildLock, projection_load::PreparedWalletProjectionLoad,
 };
 
 #[cfg(test)]
@@ -183,6 +185,7 @@ pub(crate) struct RocksDbWalletBuilder {
 /// A cold-reopened BUILDING store whose rows have not yet been validated.
 pub(crate) struct ColdRocksDbWalletBuild {
     bounded_open: BoundedRocksDbOpen,
+    store_path: std::path::PathBuf,
     control: WalletStoreControlRecord,
     lease: WalletProjectionBuildLease,
 }
@@ -190,10 +193,117 @@ pub(crate) struct ColdRocksDbWalletBuild {
 /// A cold-validated BUILDING store carrying the evidence it may publish.
 pub(crate) struct ValidatedRocksDbWalletBuild {
     bounded_open: BoundedRocksDbOpen,
+    store_path: std::path::PathBuf,
     control: WalletStoreControlRecord,
     lease: WalletProjectionBuildLease,
-    ready_evidence: WalletProjectionReadyEvidence,
+    publication: WalletBuildPublication,
     validation_evidence: WalletColdValidationEvidence,
+}
+
+/// Evidence one cold-validated fresh build publishes.
+#[derive(Clone, Debug)]
+pub(crate) enum WalletBuildPublication {
+    /// Rows through the canonical READY fence, published as READY.
+    Ready(WalletProjectionReadyEvidence),
+    /// Rows through one settled prefix, published as FENCED.
+    Fenced(WalletProjectionFencedEvidence),
+}
+
+impl WalletBuildPublication {
+    fn target(&self) -> WalletProjectionBuildTarget {
+        match self {
+            Self::Ready(evidence) => {
+                WalletProjectionBuildTarget::CanonicalSource(evidence.source_position)
+            }
+            Self::Fenced(evidence) => WalletProjectionBuildTarget::SettledFence(evidence.fence),
+        }
+    }
+}
+
+impl From<WalletProjectionReadyEvidence> for WalletBuildPublication {
+    fn from(evidence: WalletProjectionReadyEvidence) -> Self {
+        Self::Ready(evidence)
+    }
+}
+
+/// Store one fresh build published.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the published store is moved once into the build outcome"
+)]
+pub(crate) enum PublishedWalletBuild {
+    Ready(RocksDbWalletStore),
+    Fenced(RocksDbWalletFencedStore),
+}
+
+/// Row evidence that cold validation compares with the durable rows.
+///
+/// READY evidence projects through its source tip with undo rows above its
+/// settled tip. FENCED evidence projects through its settled fence, which is
+/// also its settled tip, so it holds no undo rows.
+pub(crate) trait ProjectedRowsEvidence {
+    /// Last canonical block the rows project.
+    fn projected_tip(&self) -> BlockId;
+    /// Settled boundary above which undo rows exist.
+    fn projected_settled_tip(&self) -> BlockId;
+    /// Ordered canonical-facts digest through the projected tip.
+    fn projected_sequence_digest(&self) -> CanonicalBlockFactsSequenceDigest;
+    /// Exact logical row counts by family.
+    fn projected_row_counts(&self) -> WalletProjectionFamilyRowCounts;
+    /// Display digest of the row accumulator.
+    fn projected_digest(&self) -> WalletProjectionDigest;
+    /// Full row accumulator.
+    fn projected_accumulator(&self) -> &WalletProjectionAccumulator;
+    /// Complete UTXO aggregate.
+    fn projected_utxo_summary(&self) -> &WalletUtxoSetSummary;
+}
+
+impl ProjectedRowsEvidence for WalletProjectionReadyEvidence {
+    fn projected_tip(&self) -> BlockId {
+        self.source_position.tip
+    }
+    fn projected_settled_tip(&self) -> BlockId {
+        self.settled_tip
+    }
+    fn projected_sequence_digest(&self) -> CanonicalBlockFactsSequenceDigest {
+        self.source_sequence_digest
+    }
+    fn projected_row_counts(&self) -> WalletProjectionFamilyRowCounts {
+        self.row_counts
+    }
+    fn projected_digest(&self) -> WalletProjectionDigest {
+        self.projection_digest
+    }
+    fn projected_accumulator(&self) -> &WalletProjectionAccumulator {
+        &self.projection_accumulator
+    }
+    fn projected_utxo_summary(&self) -> &WalletUtxoSetSummary {
+        &self.utxo_summary
+    }
+}
+
+impl ProjectedRowsEvidence for WalletProjectionFencedEvidence {
+    fn projected_tip(&self) -> BlockId {
+        self.fence.through()
+    }
+    fn projected_settled_tip(&self) -> BlockId {
+        self.fence.through()
+    }
+    fn projected_sequence_digest(&self) -> CanonicalBlockFactsSequenceDigest {
+        self.fence.sequence_digest()
+    }
+    fn projected_row_counts(&self) -> WalletProjectionFamilyRowCounts {
+        self.row_counts
+    }
+    fn projected_digest(&self) -> WalletProjectionDigest {
+        self.projection_digest
+    }
+    fn projected_accumulator(&self) -> &WalletProjectionAccumulator {
+        &self.projection_accumulator
+    }
+    fn projected_utxo_summary(&self) -> &WalletUtxoSetSummary {
+        &self.utxo_summary
+    }
 }
 
 /// Explicit bounded resources for one cold digest and row-count readback.
@@ -396,8 +506,23 @@ impl RocksDbWalletBuildStore {
         supported_reorg_depth: u32,
         resource_budget: RocksDbResourceBudget,
     ) -> Result<Self, RocksDbWalletError> {
+        Self::create_fresh_with_plan(
+            path.as_ref(),
+            network,
+            WalletProjectionBuildPlan::complete_history(target_source.source_position()),
+            supported_reorg_depth,
+            resource_budget,
+        )
+    }
+
+    pub(crate) fn create_fresh_with_plan(
+        path: &Path,
+        network: Network,
+        plan: WalletProjectionBuildPlan,
+        supported_reorg_depth: u32,
+        resource_budget: RocksDbResourceBudget,
+    ) -> Result<Self, RocksDbWalletError> {
         validate_resource_budget(resource_budget)?;
-        let path = path.as_ref();
         if path.symlink_metadata().is_ok() {
             return Err(RocksDbWalletError::PathNotFresh {
                 path: path.to_path_buf(),
@@ -419,9 +544,7 @@ impl RocksDbWalletBuildStore {
             supported_reorg_depth,
             writer_generation: 0,
             build_lease: None,
-            build_state: WalletProjectionBuildState::Building(
-                WalletProjectionBuildPlan::complete_history(target_source.source_position()),
-            ),
+            build_state: WalletProjectionBuildState::Building(plan),
         };
         write_control_sync(&bounded_open, &control)?;
         drop(bounded_open);
@@ -707,7 +830,7 @@ impl RocksDbWalletBuilder {
         };
         if prepared.network != self.control.network
             || prepared.supported_reorg_depth != self.control.supported_reorg_depth
-            || prepared.tip != plan.target_source_position.tip
+            || prepared.tip != plan.target.tip()
         {
             return Err(RocksDbWalletError::AdmissionChanged {
                 reason: "prepared projection differs from the BUILDING plan",
@@ -776,6 +899,7 @@ impl RocksDbWalletBuilder {
         Ok((
             ColdRocksDbWalletBuild {
                 bounded_open,
+                store_path,
                 control: reopened_control,
                 lease,
             },
@@ -798,30 +922,40 @@ impl ColdRocksDbWalletBuild {
     /// second time.
     pub(crate) fn validate_rows(
         self,
-        ready_evidence: WalletProjectionReadyEvidence,
+        publication: impl Into<WalletBuildPublication>,
         config: WalletColdValidationConfig,
     ) -> Result<ValidatedRocksDbWalletBuild, RocksDbWalletError> {
+        let publication = publication.into();
         let WalletProjectionBuildState::Building(plan) = &self.control.build_state else {
             return Err(RocksDbWalletError::AdmissionChanged {
                 reason: "cold validation requires a BUILDING control record",
             });
         };
-        if ready_evidence.source_position != plan.target_source_position {
+        if publication.target() != plan.target {
             return Err(RocksDbWalletError::AdmissionChanged {
-                reason: "READY source position differs from the BUILDING target",
+                reason: "published evidence differs from the BUILDING target",
             });
         }
-        let validation_evidence = validate_ready_rows_by_readback(
-            &self.bounded_open,
-            self.control.network,
-            &ready_evidence,
-            config,
-        )?;
+        let validation_evidence = match &publication {
+            WalletBuildPublication::Ready(evidence) => validate_ready_rows_by_readback(
+                &self.bounded_open,
+                self.control.network,
+                evidence,
+                config,
+            )?,
+            WalletBuildPublication::Fenced(evidence) => validate_ready_rows_by_readback(
+                &self.bounded_open,
+                self.control.network,
+                evidence,
+                config,
+            )?,
+        };
         Ok(ValidatedRocksDbWalletBuild {
             bounded_open: self.bounded_open,
+            store_path: self.store_path,
             control: self.control,
             lease: self.lease,
-            ready_evidence,
+            publication,
             validation_evidence,
         })
     }
@@ -849,23 +983,93 @@ impl ValidatedRocksDbWalletBuild {
         )
     }
 
+    /// Atomically replaces a lease-authorized BUILDING control with the
+    /// cold-validated READY or FENCED evidence it was built for.
+    pub(crate) fn publish_at(
+        self,
+        now: UnixTimestampMillis,
+    ) -> Result<PublishedWalletBuild, RocksDbWalletError> {
+        match self.publication {
+            WalletBuildPublication::Ready(_) => {
+                self.publish_ready_at(now).map(PublishedWalletBuild::Ready)
+            }
+            WalletBuildPublication::Fenced(_) => self
+                .publish_fenced_at(now)
+                .map(PublishedWalletBuild::Fenced),
+        }
+    }
+
+    /// Atomically replaces a lease-authorized BUILDING control with cold-validated FENCED evidence.
+    pub(crate) fn publish_fenced_at(
+        self,
+        now: UnixTimestampMillis,
+    ) -> Result<RocksDbWalletFencedStore, RocksDbWalletError> {
+        let WalletBuildPublication::Fenced(fenced_evidence) = self.publication else {
+            return Err(RocksDbWalletError::AdmissionChanged {
+                reason: "FENCED publication requires settled-prefix evidence",
+            });
+        };
+        let persisted_control = decode_only_control(&self.bounded_open)?;
+        let persisted_lease = authorize_active_lease(&persisted_control, self.lease, now)?;
+        if persisted_lease.pinned_anchor()
+            != WalletProjectionBuildAnchor::SettledFence(fenced_evidence.fence)
+        {
+            return Err(
+                RocksDbWalletError::WalletProjectionBuildLeaseCanonicalAnchorMismatch {
+                    reason: "FENCED evidence differs from the pinned settled fence",
+                },
+            );
+        }
+        let fenced_control = WalletStoreControlRecord {
+            network: self.control.network,
+            supported_reorg_depth: self.control.supported_reorg_depth,
+            writer_generation: self.control.writer_generation,
+            build_lease: None,
+            build_state: WalletProjectionBuildState::Fenced(fenced_evidence.clone()),
+        };
+        write_control_sync(&self.bounded_open, &fenced_control)?;
+        let persisted_control = decode_only_control(&self.bounded_open)?;
+        if persisted_control != fenced_control {
+            return Err(RocksDbWalletError::AdmissionChanged {
+                reason: "FENCED control differs after its synchronous publication",
+            });
+        }
+        Ok(RocksDbWalletFencedStore::from_published(
+            self.bounded_open,
+            self.store_path,
+            fenced_control,
+            fenced_evidence,
+        ))
+    }
+
     /// Atomically replaces a lease-authorized BUILDING control with cold-validated READY evidence.
     pub(crate) fn publish_ready_at(
         self,
         now: UnixTimestampMillis,
     ) -> Result<RocksDbWalletStore, RocksDbWalletError> {
+        let WalletBuildPublication::Ready(ready_evidence) = self.publication else {
+            return Err(RocksDbWalletError::AdmissionChanged {
+                reason: "READY publication requires canonical-source evidence",
+            });
+        };
         let persisted_control = decode_only_control(&self.bounded_open)?;
         let persisted_lease = authorize_active_lease(&persisted_control, self.lease, now)?;
-        if persisted_lease.pinned_canonical_anchor()
-            != WalletCanonicalSourceIdentity::from_ready_evidence(&self.ready_evidence)
-        {
+        let WalletProjectionBuildAnchor::CanonicalSource { source, .. } =
+            persisted_lease.pinned_anchor()
+        else {
+            return Err(
+                RocksDbWalletError::WalletProjectionBuildLeaseCanonicalAnchorMismatch {
+                    reason: "READY publication requires a lease pinned to a canonical source",
+                },
+            );
+        };
+        if source != WalletCanonicalSourceIdentity::from_ready_evidence(&ready_evidence) {
             return Err(
                 RocksDbWalletError::WalletProjectionBuildLeaseCanonicalAnchorMismatch {
                     reason: "READY evidence differs from the pinned canonical anchor",
                 },
             );
         }
-        let ready_evidence = self.ready_evidence;
         let ready_control = WalletStoreControlRecord {
             network: self.control.network,
             supported_reorg_depth: self.control.supported_reorg_depth,
@@ -944,6 +1148,12 @@ impl RocksDbWalletStore {
             return Err(RocksDbWalletError::NetworkMismatch {
                 expected: expected_network,
                 observed: control.network,
+            });
+        }
+        if let WalletProjectionBuildState::Fenced(fenced) = &control.build_state {
+            return Err(RocksDbWalletError::StoreFenced {
+                path: store_path,
+                fence_height: fenced.fence.through().height.value(),
             });
         }
         let WalletProjectionBuildState::Ready(ready_evidence) = &control.build_state else {
@@ -1545,6 +1755,12 @@ impl RocksDbWalletFollowingStore {
                 observed: expected_control.network,
             });
         }
+        if let WalletProjectionBuildState::Fenced(fenced) = &expected_control.build_state {
+            return Err(RocksDbWalletError::StoreFenced {
+                path: target.to_path_buf(),
+                fence_height: fenced.fence.through().height.value(),
+            });
+        }
         let WalletProjectionBuildState::Ready(ready_evidence) = &expected_control.build_state
         else {
             return Err(RocksDbWalletError::StoreNotReady {
@@ -2131,7 +2347,7 @@ pub(crate) fn required_column_family_names() -> Vec<String> {
         .collect()
 }
 
-fn require_exact_column_families(path: &Path) -> Result<(), RocksDbWalletError> {
+pub(crate) fn require_exact_column_families(path: &Path) -> Result<(), RocksDbWalletError> {
     let mut expected = required_column_family_names();
     let mut observed = rust_rocksdb::DB::list_cf(&Options::default(), path)
         .map_err(|source| RocksDbWalletError::rocksdb("column-family admission", source))?;
@@ -2192,18 +2408,20 @@ fn validate_lease_request(
             reason: "projection build lease requires a BUILDING control record",
         });
     };
-    let canonical_anchor = request.pinned_canonical_anchor();
-    if canonical_anchor.source_position() != plan.target_source_position {
+    let anchor = request.pinned_anchor();
+    if anchor.target() != plan.target {
         return Err(
             RocksDbWalletError::WalletProjectionBuildLeaseCanonicalAnchorMismatch {
-                reason: "requested source position differs from the BUILDING target",
+                reason: "requested canonical anchor differs from the BUILDING target",
             },
         );
     }
-    if request
-        .retained_event_anchor()
-        .earliest_retained_event_sequence()
-        > canonical_anchor.source_position().event_sequence
+    if let WalletProjectionBuildAnchor::CanonicalSource {
+        source,
+        retained_event_anchor,
+    } = anchor
+        && retained_event_anchor.earliest_retained_event_sequence()
+            > source.source_position().event_sequence
     {
         return Err(
             RocksDbWalletError::WalletProjectionBuildLeaseCanonicalAnchorMismatch {
@@ -2238,8 +2456,7 @@ fn authorize_active_lease(
             },
         );
     }
-    if persisted.pinned_canonical_anchor() != lease.pinned_canonical_anchor()
-        || persisted.retained_event_anchor() != lease.retained_event_anchor()
+    if persisted.pinned_anchor() != lease.pinned_anchor()
         || persisted.expires_at() != lease.expires_at()
         || persisted.network() != lease.network()
         || persisted.projection_schema_version() != lease.projection_schema_version()
@@ -2628,18 +2845,21 @@ fn require_address_index_covers_unspent_outputs(
     Ok(())
 }
 
-fn require_ready_evidence_matches_rows(
+fn require_ready_evidence_matches_rows<Evidence>(
     digest: WalletProjectionDigestBuilder,
-    evidence: &WalletProjectionReadyEvidence,
+    evidence: &Evidence,
     utxo_summary: &WalletUtxoSetSummary,
-) -> Result<(), RocksDbWalletError> {
+) -> Result<(), RocksDbWalletError>
+where
+    Evidence: ProjectedRowsEvidence + ?Sized,
+{
     let observed_row_counts = digest.row_counts();
     let observed_accumulator = digest.accumulator().clone();
     let observed_digest = digest.finish();
-    if observed_row_counts != evidence.row_counts
-        || observed_digest != evidence.projection_digest
-        || observed_accumulator != evidence.projection_accumulator
-        || *utxo_summary != evidence.utxo_summary
+    if observed_row_counts != evidence.projected_row_counts()
+        || observed_digest != evidence.projected_digest()
+        || observed_accumulator != *evidence.projected_accumulator()
+        || utxo_summary != evidence.projected_utxo_summary()
     {
         return Err(RocksDbWalletError::AdmissionChanged {
             reason: "READY evidence differs from cold wallet rows",
@@ -2669,10 +2889,16 @@ struct ValidatedBlockHashTable {
     unsettled_hashes: BTreeMap<BlockHeight, BlockHash>,
 }
 
-fn validate_block_hash_rows(
+fn validate_block_hash_rows<Evidence>(
     bounded_open: &BoundedRocksDbOpen,
-    evidence: &WalletProjectionReadyEvidence,
-) -> Result<ValidatedBlockHashTable, RocksDbWalletError> {
+    evidence: &Evidence,
+) -> Result<ValidatedBlockHashTable, RocksDbWalletError>
+where
+    Evidence: ProjectedRowsEvidence + ?Sized,
+{
+    let settled_tip = evidence.projected_settled_tip();
+    let row_counts = evidence.projected_row_counts();
+    let projected_tip = evidence.projected_tip();
     let family = column_family(bounded_open, BLOCK_HASH_BY_HEIGHT_COLUMN_FAMILY)?;
     let mut digest = WalletProjectionDigestBuilder::new();
     let mut count = 0_u64;
@@ -2698,16 +2924,16 @@ fn validate_block_hash_rows(
         first_height.get_or_insert(height);
         previous_height = Some(height);
         last_block = Some(decoded.block);
-        if height == evidence.settled_tip.height {
-            if decoded.block.hash != evidence.settled_tip.hash {
+        if height == settled_tip.height {
+            if decoded.block.hash != settled_tip.hash {
                 return Err(RocksDbWalletError::AdmissionChanged {
                     reason: "settled block hash disagrees with READY settled tip",
                 });
             }
             settled_hash = Some(decoded.block.hash);
-        } else if height > evidence.settled_tip.height {
+        } else if height > settled_tip.height {
             let current = u64::try_from(unsettled_hashes.len()).unwrap_or(u64::MAX);
-            if current >= evidence.row_counts.reorg_undo_count {
+            if current >= row_counts.reorg_undo_count {
                 return Err(RocksDbWalletError::AdmissionChanged {
                     reason: "block hash unsettled suffix does not match READY reorg-undo count",
                 });
@@ -2726,40 +2952,41 @@ fn validate_block_hash_rows(
             reason: "block hash row count differs from READY evidence",
         });
     };
-    if count != evidence.row_counts.block_hash_by_height_count
-        || last_block != Some(evidence.source_position.tip)
-    {
+    if count != row_counts.block_hash_by_height_count || last_block != Some(projected_tip) {
         return Err(RocksDbWalletError::AdmissionChanged {
             reason: "block hash row count or tip differs from READY evidence",
         });
     }
-    if evidence.settled_tip.height >= first_h && settled_hash != Some(evidence.settled_tip.hash) {
+    if settled_tip.height >= first_h && settled_hash != Some(settled_tip.hash) {
         return Err(RocksDbWalletError::AdmissionChanged {
             reason: "settled block hash disagrees with READY settled tip",
         });
     }
-    if u64::try_from(unsettled_hashes.len()).ok() != Some(evidence.row_counts.reorg_undo_count) {
+    if u64::try_from(unsettled_hashes.len()).ok() != Some(row_counts.reorg_undo_count) {
         return Err(RocksDbWalletError::AdmissionChanged {
             reason: "block hash unsettled suffix does not match READY reorg-undo count",
         });
     }
     Ok(ValidatedBlockHashTable {
         digest,
-        retained_heights: BlockHeightRange::inclusive(first_h, evidence.source_position.tip.height),
+        retained_heights: BlockHeightRange::inclusive(first_h, projected_tip.height),
         unsettled_hashes,
     })
 }
 
-fn validate_ready_rows_by_readback(
+fn validate_ready_rows_by_readback<Evidence>(
     bounded_open: &BoundedRocksDbOpen,
     network: Network,
-    evidence: &WalletProjectionReadyEvidence,
+    evidence: &Evidence,
     config: WalletColdValidationConfig,
-) -> Result<WalletColdValidationEvidence, RocksDbWalletError> {
-    let counts = evidence.row_counts;
+) -> Result<WalletColdValidationEvidence, RocksDbWalletError>
+where
+    Evidence: ProjectedRowsEvidence + ?Sized,
+{
+    let counts = evidence.projected_row_counts();
     require_address_index_covers_unspent_outputs(&counts)?;
     let expected_undo = SharedExpectedReorgUndoSuffix::new(ExpectedReorgUndoSuffix::new(
-        evidence.settled_tip,
+        evidence.projected_settled_tip(),
         counts.reorg_undo_count,
         config.max_accounted_reorg_undo_bytes,
     )?);
@@ -2796,9 +3023,9 @@ fn validate_ready_rows_by_readback(
         bounded_open,
         &mut digest,
         counts.reorg_undo_count,
-        evidence.source_position.tip,
-        evidence.settled_tip,
-        evidence.source_sequence_digest,
+        evidence.projected_tip(),
+        evidence.projected_settled_tip(),
+        evidence.projected_sequence_digest(),
         &expected_undo.undo_by_height,
     )?;
     let reorg_undo_readback = phase_started.elapsed();
@@ -6687,7 +6914,7 @@ mod tests {
     #[test]
     fn ready_entry_points_refuse_unsupported_schema_versions()
     -> Result<(), Box<dyn std::error::Error>> {
-        for unsupported_version in [1_u16, 3_u16] {
+        for unsupported_version in [2_u16, 4_u16] {
             let temporary = TempDir::new()?;
             let wallet_path = temporary
                 .path()
