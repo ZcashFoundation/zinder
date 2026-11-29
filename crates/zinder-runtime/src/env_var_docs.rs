@@ -1450,8 +1450,9 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
                       validation record progress, the projector renews both leases, so those steps \
                       can run longer than the duration. A build that stops making progress loses \
                       both leases no later than one duration after it last recorded progress or \
-                      finished a phase. The flush and cold reopen before validation record no \
-                      progress and must finish within about three quarters of a duration.",
+                      finished a phase. The flush and cold reopen before validation and the \
+                      final fence check before publication record no progress, and each must \
+                      finish within about three quarters of a duration.",
     },
     EnvVarDoc {
         name: "ZINDER_PROJECTOR__FENCE_CONVERGENCE_TIMEOUT_SECONDS",
