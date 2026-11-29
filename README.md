@@ -10,7 +10,7 @@ Zinder is a self-hosted Zcash indexer. It reads an archive [Zebra](https://githu
 - **One index, multiple protocols.** Serve [lightwalletd](https://github.com/zcash/lightwalletd) `CompactTxStreamer` (with native gRPC-Web for browsers), native `WalletQuery` / `zinder-client`, and optional `ExplorerQuery` + Cipherscan REST compatibility from one store.
 - **One binary, zero required config files.** Run `zinder serve --preset <light-wallet|wallet|explorer>` (or Compose `zinder-index` + `zinder-serve`) configured strictly via `ZINDER_*` environment variables, with optional TOML when needed.
 - **Reorg-safe snapshots and resumable events.** Pin multiple native calls to one chain epoch so syncs never mix competing tips, and follow blocks and reorgs through durable `ChainEvents` cursors.
-- **Serving through node outages.** Keep answering stored block, tree-state, and transparent queries while the node is down, with ingest and broadcast failover across certified Zebra 7.1.0 and Zakura 1.8.6 nodes.
+- **Serving through node outages.** Keep answering stored block, tree-state, and transparent queries while the node is down, with ingest and broadcast failover across certified Zebra 7.1.0 and Zakura 1.9.0 nodes.
 - **Verified data path.** Serve SHA-256 and optional `fs-verity`-verified canonical `ZSHRNG02` settled segments, SHA-256 verified transaction bodies, and verified edge-snapshot bootstraps.
 
 See [Features and roadmap](docs/features.md) for the full breakdown and [Indexer comparison](docs/reference/indexer-comparison.md) for a side-by-side matrix against Zebra, Zakura, ztreamer, Zingod, and Go lightwalletd.
@@ -19,7 +19,7 @@ See [Features and roadmap](docs/features.md) for the full breakdown and [Indexer
 
 ```mermaid
 flowchart LR
-    Node["Zebra 7.1.0 or Zakura 1.8.6"] --> Ingest["zinder index / ingest role"]
+    Node["Zebra 7.1.0 or Zakura 1.9.0"] --> Ingest["zinder index / ingest role"]
     Ingest --> Canonical[("Canonical RocksDB")]
     Canonical --> Readers["zinder serve --readers-only"]
     Readers --> PresetLW["Preset: light-wallet (Compat :9067)"]

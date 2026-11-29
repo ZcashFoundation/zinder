@@ -459,8 +459,8 @@ impl NodeSource for FailoverEndpoint {
         }
         self.block_reads.lock().push(height);
         self.block_read_since_storage.store(true, Ordering::SeqCst);
-        // A pruned Zakura node keeps genesis and fails `getblock` below its
-        // horizon.
+        // A pruned Zakura 1.8.6 node keeps genesis and fails `getblock`
+        // below its horizon.
         if let Ok(NodeStorageMode::Pruned {
             earliest_retained_height,
         }) = *self.storage_mode.lock()
@@ -2673,7 +2673,7 @@ fn pruned_from(height: u32) -> NodeStorageMode {
 }
 
 /// An endpoint over `blocks` that prunes bodies below `horizon`, as a
-/// pruned Zakura node reports it.
+/// pruned Zakura 1.8.6 node reports it.
 fn pruned_endpoint(
     blocks: &BTreeMap<BlockHeight, SourceBlock>,
     horizon: NodeStorageMode,
@@ -2682,7 +2682,7 @@ fn pruned_endpoint(
 }
 
 /// [`pruned_endpoint`] with its tip at `tip_height`. Reads below the
-/// horizon fail as a pruned Zakura node fails them.
+/// horizon fail as a pruned Zakura 1.8.6 node fails them.
 fn pruned_endpoint_to(
     blocks: &BTreeMap<BlockHeight, SourceBlock>,
     tip_height: u32,

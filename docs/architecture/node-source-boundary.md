@@ -94,7 +94,7 @@ calculates confirmed balances from the verified outputs.
 Every method takes a `TransparentAddressLookup`: 1 to 10,000 distinct
 addresses of the source's network. TEX addresses are refused, because the
 index holds the P2PKH address a TEX address encodes; Zebra refuses one and
-Zakura matches nothing for it. Zebra 7.1.0 and Zakura 1.8.6 answer
+Zakura matches nothing for it. Zebra 7.1.0 and Zakura 1.9.0 answer
 differently, and the source gives both the same result:
 
 - **Row limit.** One answer holds at most 100,000 rows. Zebra refuses a
@@ -189,15 +189,16 @@ reports `pruned: true` in its pruned mode.
 
 `NodeSource::fetch_storage_mode` reports the storage itself. A pruned node's
 `pruneheight` becomes its earliest retained height: the inclusive start of
-the contiguous block bodies it keeps through its tip, `0` right after an
-archive enables pruning. The horizon is unverifiable when `pruneheight` is
-missing, null, not an unsigned 32-bit integer, or above the `blocks` tip of
-the same response. An archive report carries no horizon, so `pruned: false`
-beside a non-null `pruneheight` contradicts itself and is classified as an
-unverifiable horizon, not as archive storage. Below the horizon a pruned Zakura node fails `getblock` at
-every verbosity but still answers `getblockheader` and `z_gettreestate`, and
-`getrawtransaction` returns the same `-5` error as for an unknown
-transaction.
+the contiguous block bodies it keeps through its tip. The horizon is
+unverifiable when `pruneheight` is missing, null, not an unsigned 32-bit
+integer, or above the `blocks` tip of the same response. An archive report
+carries no horizon, so `pruned: false` beside a non-null `pruneheight`
+contradicts itself and is classified as an unverifiable horizon, not as
+archive storage. On a pruned Zakura 1.8.6 Regtest node, `pruneheight` was `0`
+right after an archive enabled pruning. Below the horizon that node failed
+`getblock` at every verbosity but still answered `getblockheader` and
+`z_gettreestate`, and `getrawtransaction` returned the same `-5` error as for
+an unknown transaction.
 
 Ingest requires `json_rpc`, `best_chain_blocks`, `tip_id`, `tree_state`,
 `subtree_roots`, and `historical_block_bodies`. Without one, ingest does not

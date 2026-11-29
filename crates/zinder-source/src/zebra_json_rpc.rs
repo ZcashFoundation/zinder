@@ -1638,7 +1638,7 @@ impl NodeSource for ZebraJsonRpcSource {
     /// Reads the `pruned` and `pruneheight` fields of `getblockchaininfo`.
     ///
     /// A response without `pruned` reports [`NodeStorageMode::Unreported`];
-    /// Zebra and Zakura always serialize it. A pruned node's `pruneheight` is
+    /// Zebra 7.1.0 and Zakura 1.8.6 always serialize it. A pruned node's `pruneheight` is
     /// the start of its retained bodies. A `pruneheight` that is missing,
     /// null, not an unsigned 32-bit height, or above the `blocks` tip of the
     /// same response reports [`NodeStorageMode::PrunedHorizonUnverifiable`].

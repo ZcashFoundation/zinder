@@ -6,7 +6,7 @@ On an empty store, `zinder-ingest` builds the canonical store from genesis (or a
 
 ## Before you start
 
-- Your node is an archive Zebra 7.1.0 or non-fast-sync Zakura 1.8.6 on the target network and is fully synced.
+- Your node is an archive Zebra 7.1.0 or non-fast-sync Zakura 1.9.0 on the target network and is fully synced.
 - `storage.path` and `wallet.path` (or `--data-dir` / `storage.data_dir`) are empty or absent.
 - `ZINDER_PROJECTOR__BUILD_OWNER_HEX` (`projector.build_owner_hex`) is fixed across restarts (under `zinder serve` / unified `zinder`, omitting it auto-generates and persists `<wallet_path>.build-owner` automatically).
 - Your `--preset` (`deployment.profile`) and `--full-blocks` (`storage.full_blocks` / `storage.raw_blob_policy`) match your intended configuration before starting (see [Step 1: Choose a preset](deploying.md#choose-a-profile)).

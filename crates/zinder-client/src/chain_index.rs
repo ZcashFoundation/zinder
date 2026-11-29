@@ -35,6 +35,26 @@ pub enum ChainEventStreamFamily {
 /// Typed stream returned by chain-index methods.
 pub type IndexStream<T> = Pin<Box<dyn Stream<Item = Result<T, IndexerError>> + Send + 'static>>;
 
+/// Durable position of an ascending compact-block sync.
+///
+/// Persist all fields verbatim in the transaction that applies a block or
+/// rolls the wallet back to this checkpoint.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CompactBlockSyncCheckpoint {
+    /// First requested height. Pass this same start height on every resume.
+    pub range_start: BlockHeight,
+    /// Last compact block applied by the wallet.
+    pub block: BlockId,
+    /// Settlement cutoff of the opening epoch. It can include unread heights.
+    pub settled_tip: BlockId,
+    /// Identity of the applied block's parent, when known. The SDK can verify
+    /// it as a nearby rewind point.
+    pub previous_block: Option<BlockId>,
+    /// Identity of the block immediately before the range, when known.
+    /// The SDK can verify it when a reorg replaces the entire range.
+    pub range_parent: Option<BlockId>,
+}
+
 /// Chain-event stream returned by [`EndpointBackedIndex::chain_events`].
 #[cfg(feature = "remote")]
 pub type ChainEventStream = IndexStream<ChainEventEnvelope>;
@@ -398,8 +418,9 @@ pub struct TransparentOutpointSpendStatuses {
 
 /// Borrowed chain view pinned to one [`ChainEpoch`].
 ///
-/// Capture resolves [`ChainIndex::current_epoch`] exactly once. Canonical
-/// requests forward that epoch id; address-history streams validate their
+/// Capture resolves [`ChainIndex::current_epoch`] exactly once. On the remote
+/// client this sends a `VisibleTipBlock` RPC. Canonical requests forward
+/// that epoch id, and address-history streams validate their
 /// mandatory response header against it. A multi-call operation either
 /// remains on one chain view or receives
 /// [`IndexerError::ChainEpochPinUnavailable`] after the serving implementation
@@ -490,8 +511,8 @@ impl<'a, I: ChainIndex + ?Sized> ChainSnapshot<'a, I> {
 
     /// Streams compact blocks from the captured canonical epoch.
     ///
-    /// This is the wallet range-sync call: the blocks share the snapshot's
-    /// epoch with every other read on it. On an endpoint that serves wide
+    /// The blocks share the snapshot's epoch with every other read on it.
+    /// On an endpoint that serves wide
     /// ranges, one call covers a whole first sync and keeps reading after
     /// the snapshot's epoch leaves retention. The snapshot's
     /// [`ChainEpoch::settled_tip_height`] is the range's settlement cutoff
@@ -1006,6 +1027,9 @@ pub trait ChainIndex: Send + Sync + 'static {
 
     /// Captures a borrowed canonical-chain view pinned to the current epoch.
     ///
+    /// The remote client sends a `VisibleTipBlock` RPC through
+    /// [`Self::current_epoch`] to capture the epoch.
+    ///
     /// # Examples
     ///
     /// ```no_run
@@ -1081,6 +1105,8 @@ pub trait ChainIndex: Send + Sync + 'static {
     ///
     /// The Zinder header shape is independent of the lightwalletd compact
     /// header and the upstream node's JSON-RPC `getblockheader` shape.
+    /// `zinder-query` serves it as `BlockHeaderBySelector` and advertises
+    /// `wallet.read.block_header_by_selector_v1`.
     ///
     /// # Examples
     ///

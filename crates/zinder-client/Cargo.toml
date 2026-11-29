@@ -60,6 +60,7 @@ zinder-proto = { workspace = true, optional = true }
 
 [dev-dependencies]
 eyre.workspace = true
+http-body.workspace = true
 rcgen.workspace = true
 secrecy.workspace = true
 sha2.workspace = true
