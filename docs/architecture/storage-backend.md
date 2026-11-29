@@ -248,10 +248,13 @@ or differs in height, block hash, index, or digest.
 
 The wallet store holds transparent address data. Shielded data, such as
 compact blocks and tree states, stays in the canonical store. The wallet store
-is versioned by `WALLET_ROCKSDB_SCHEMA_VERSION` (`WALLET_PROJECTION_SCHEMA_VERSION = 2`) for its layout and
+is versioned by `WALLET_ROCKSDB_SCHEMA_VERSION` (`WALLET_PROJECTION_SCHEMA_VERSION = 3`) for its layout and
 `WALLET_PROJECTION_VALUE_ENCODING_VERSION` (`2`) for its row values; older schemas fail closed on open and require a fresh wallet rebuild. Its control
-record binds it to one canonical source identity and records the chain event it
-has reached and a digest of its rows.
+record holds one of three states. BUILDING names the canonical target of an
+unpublished build. READY binds the store to one canonical source identity and
+records the chain event it has reached and a digest of its rows. FENCED records
+a digest of rows that cover only an authenticated settled canonical prefix, as
+settled-prefix construction below describes.
 
 | Column family | Key | Block size | Upper levels / bottommost & bulk SSTs | Filter |
 | --- | --- | --- | --- | --- |
@@ -279,6 +282,52 @@ from a pinned canonical event. Before it publishes the store, it reopens it
 cold and reads every row back. The row digest and per-family row counts must
 match what construction produced, and the balances must sum to the unspent
 total. Otherwise the build is refused.
+
+**Settled-prefix construction.** A build can instead pin a settled fence: one
+height at or below the canonical settled tip, with the block at that height and
+the ordered sequence digest of every retained block through it. The canonical store attests a fence from its
+persisted sequence checkpoints, which sit at the end of each sealed settled
+segment and at the settled tip. For a height between two of them, it replays
+the rows from the checkpoint below and accepts the result only when the same
+replay reaches the checkpoint above unchanged, reading at most 8,192 rows. The
+build replays the blocks through the fence, holds no undo rows, and publishes
+the store as FENCED, with the fence in its control record.
+
+Settlement is monotonic, so a fence never moves after it is attested. A
+canonical tip that advances while the build runs leaves the fence unchanged,
+and the check before publication passes. A canonical store whose prefix at the
+fence differs, such as a rebuilt one, fails that check with
+`SettledFenceMismatch`, and the build publishes nothing. A canonical view that
+has not settled through the fence yet fails with `SettledFenceNotYetSettled`
+instead, because it may still catch up. The build checks the canonical view
+the caller passes, so a caller that builds from a pinned secondary checks the
+current writer itself. Every later open of a FENCED store repeats the check
+against the canonical store it is given.
+
+A FENCED store records no canonical epoch or chain event, so no reader can pair
+it with a canonical view. It stays FENCED even when its fence equals the
+canonical visible tip, as it can right after canonical publication, when the
+settled and visible tips are the same block. READY, following, query, and
+recovery opens refuse it with `StoreFenced`, and the readiness probe reports it
+as fenced rather than ready.
+
+**Advancing a FENCED store.** A FENCED store advances in atomic steps of at
+most 4,096 blocks, or fewer when the caller sets a lower limit. Each step checks
+that the canonical store still attests the current fence, replays the next
+settled blocks, and writes their rows with the new fence in one synchronous
+batch, so a crash leaves the store FENCED at the last completed step. A target
+above the canonical settled tip is refused before any step. A step that would
+exceed its logical-byte limit is retried with half as many blocks.
+
+To become READY, the store first advances to the canonical settled tip. One
+more transition then applies the unsettled blocks through the visible tip with
+their undo rows and records the canonical epoch, tip, and chain event, after
+which the store follows canonical events like a freshly built READY store. The
+caller's block and logical-byte limits bind that transition too, including when
+it writes only the control record. An unsettled suffix longer than the block
+limit, or deeper than the store's undo depth, is refused before any step. A
+FENCED store holds no undo rows, so it can raise its undo depth to a deeper
+canonical reorg window first.
 
 **Row digest.** The row accumulator is a 2,048-byte `LtHash16` accumulator
 over every row of the seven families (`WalletProjectionRowFamily` tags `1..=7`,

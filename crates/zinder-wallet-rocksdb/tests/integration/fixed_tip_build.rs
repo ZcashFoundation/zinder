@@ -1000,6 +1000,14 @@ impl WalletProjectionReplaySource for SchemaVersionMismatchReplaySource<'_> {
         self.scan_invocations.fetch_add(1, Ordering::Relaxed);
         Err(CanonicalStoreError::ReplayCancelled)
     }
+
+    fn wallet_projection_settled_prefix(
+        &self,
+        _height: BlockHeight,
+    ) -> Result<zinder_store::CanonicalSequenceCheckpoint, CanonicalStoreError> {
+        self.scan_invocations.fetch_add(1, Ordering::Relaxed);
+        Err(CanonicalStoreError::ReplayCancelled)
+    }
 }
 
 fn schema_version_mismatch_source<'a>(
@@ -2194,7 +2202,7 @@ fn wallet_baseline_fixture() -> WalletBaselineFixture {
     }
 }
 
-fn inactive_upgrade_activations()
+pub(super) fn inactive_upgrade_activations()
 -> Result<NetworkUpgradeActivations, zinder_core::NetworkUpgradeActivationsError> {
     let activations = [
         "Overwinter",
@@ -2287,7 +2295,10 @@ fn canonical_build_block_inner(
     }
 }
 
-fn canonical_build_block(facts: CanonicalBlockFacts, is_tip: bool) -> CanonicalBuildBlock {
+pub(super) fn canonical_build_block(
+    facts: CanonicalBlockFacts,
+    is_tip: bool,
+) -> CanonicalBuildBlock {
     canonical_build_block_inner(facts, is_tip, true)
 }
 
@@ -2298,11 +2309,11 @@ fn canonical_build_block_without_blobs(
     canonical_build_block_inner(facts, is_tip, false)
 }
 
-fn block_id(facts: &CanonicalBlockFacts) -> BlockId {
+pub(super) fn block_id(facts: &CanonicalBlockFacts) -> BlockId {
     BlockId::new(facts.block_header.height, facts.block_header.block_hash)
 }
 
-fn block_facts(
+pub(super) fn block_facts(
     height: u32,
     parent_hash: [u8; 32],
     block_hash: [u8; 32],
@@ -2330,7 +2341,7 @@ fn block_facts(
     }
 }
 
-fn transaction_facts(
+pub(super) fn transaction_facts(
     transaction_id: TransactionId,
     is_coinbase: bool,
     transparent_inputs: Vec<TransparentInputFact>,

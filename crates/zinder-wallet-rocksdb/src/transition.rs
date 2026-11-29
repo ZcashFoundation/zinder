@@ -26,14 +26,15 @@ use zinder_store::{
 use zinder_wallet_projection::{
     StoredWalletSpentOutput, StoredWalletUnspentOutput, WalletAddressBalance,
     WalletAddressTransaction, WalletAddressTransactionKey, WalletAddressUnspentOutputKey,
-    WalletBlockHash, WalletCanonicalSourceIdentity, WalletOutpointKey, WalletProjectionBuildState,
-    WalletProjectionDigestBuilder, WalletProjectionEventCursor, WalletProjectionReadyEvidence,
+    WalletBlockHash, WalletCanonicalSourceIdentity, WalletOutpointKey, WalletProjectionAccumulator,
+    WalletProjectionBuildState, WalletProjectionDigest, WalletProjectionDigestBuilder,
+    WalletProjectionEventCursor, WalletProjectionFamilyRowCounts, WalletProjectionReadyEvidence,
     WalletProjectionRowFamily, WalletProjectionSourcePosition, WalletReorgUndo,
     WalletStoreControlRecord, WalletStoredTransactionPosition, WalletUtxoSetSummary,
 };
 
 use crate::store::{
-    BLOCK_HASH_BY_HEIGHT_COLUMN_FAMILY, REORG_UNDO_COLUMN_FAMILY,
+    BLOCK_HASH_BY_HEIGHT_COLUMN_FAMILY, ProjectedRowsEvidence, REORG_UNDO_COLUMN_FAMILY,
     TRANSPARENT_ADDRESS_BALANCE_COLUMN_FAMILY, TRANSPARENT_ADDRESS_TRANSACTION_COLUMN_FAMILY,
     TRANSPARENT_SPENT_OUTPUT_COLUMN_FAMILY, TRANSPARENT_UNSPENT_OUTPUT_BY_ADDRESS_COLUMN_FAMILY,
     TRANSPARENT_UNSPENT_OUTPUT_COLUMN_FAMILY, column_family, decode_only_control,
@@ -534,6 +535,152 @@ impl RocksDbWalletStore {
         }
         Ok(())
     }
+}
+
+/// Rows and evidence one replay advance plans from a base projection state.
+pub(crate) struct PlannedProjectionAdvance {
+    rows: PlannedRows,
+    logical_bytes: TransitionLogicalByteAccounting,
+    /// Last block the planned rows project.
+    pub(crate) tip: BlockId,
+    /// Settled boundary above which the planned undo rows remain.
+    pub(crate) settled_tip: BlockId,
+    /// Ordered canonical-facts digest through `tip`.
+    pub(crate) source_sequence_digest: CanonicalBlockFactsSequenceDigest,
+    /// Display digest of the planned row accumulator.
+    pub(crate) projection_digest: WalletProjectionDigest,
+    /// Planned row accumulator.
+    pub(crate) projection_accumulator: WalletProjectionAccumulator,
+    /// Planned row counts by family.
+    pub(crate) row_counts: WalletProjectionFamilyRowCounts,
+    /// Planned UTXO aggregate.
+    pub(crate) utxo_summary: WalletUtxoSetSummary,
+}
+
+/// Plans one bounded canonical replay on top of `base` without writing.
+///
+/// The replay must start immediately above the base tip. Undo rows at or
+/// below `resulting_settled_tip` are pruned in the same plan, and the undo
+/// rows that remain must cover exactly the blocks above it.
+pub(crate) fn plan_projection_advance<Base, I>(
+    (bounded_open, control): (&BoundedRocksDbOpen, &WalletStoreControlRecord),
+    base: &Base,
+    max_logical_bytes: NonZeroU64,
+    (replay_range, replay_rows): (BlockHeightRange, I),
+    resulting_settled_tip: BlockId,
+) -> Result<PlannedProjectionAdvance, RocksDbWalletError>
+where
+    Base: ProjectedRowsEvidence + ?Sized,
+    I: IntoIterator<Item = Result<ValidatedCanonicalBlockReplay, CanonicalStoreError>>,
+{
+    let max_logical_bytes = validate_transition_logical_byte_limit(max_logical_bytes)?;
+    let mut planner =
+        WalletTransitionPlanner::from_base(bounded_open, control, base, max_logical_bytes);
+    planner.apply_replay_range(replay_range, replay_rows)?;
+    planner.advance_settled_tip(resulting_settled_tip)?;
+    planner.require_publishable_undo_suffix(UndoSuffixCheck::Full)?;
+    let (projection_accumulator, projection_digest) = planner.accumulator.finish_with_accumulator();
+    Ok(PlannedProjectionAdvance {
+        rows: planner.overlay,
+        logical_bytes: planner.logical_bytes,
+        tip: planner.current_tip,
+        settled_tip: planner.settled_tip,
+        source_sequence_digest: planner.source_sequence_digest,
+        projection_digest,
+        projection_accumulator,
+        row_counts: planner.accumulator_row_counts,
+        utxo_summary: planner.utxo_summary,
+    })
+}
+
+/// Publishes a planned advance and `next_control` in one synchronous write batch.
+///
+/// The persisted control must still equal `expected_control` immediately
+/// before the write, so a handle that did not observe a newer publication
+/// cannot overwrite it.
+pub(crate) fn publish_projection_advance(
+    bounded_open: &BoundedRocksDbOpen,
+    expected_control: &WalletStoreControlRecord,
+    planned: PlannedProjectionAdvance,
+    next_control: &WalletStoreControlRecord,
+) -> Result<(), RocksDbWalletError> {
+    let PlannedProjectionAdvance {
+        rows,
+        mut logical_bytes,
+        ..
+    } = planned;
+    let encoded_control = next_control.encode()?;
+    logical_bytes.reserve_control(
+        zinder_wallet_projection::WALLET_STORE_CONTROL_KEY,
+        &encoded_control,
+    )?;
+    let batch = coalesced_write_batch(
+        bounded_open,
+        rows,
+        zinder_wallet_projection::WALLET_STORE_CONTROL_KEY,
+        &encoded_control,
+    )?;
+    if decode_only_control(bounded_open)? != *expected_control {
+        return Err(RocksDbWalletError::AdmissionChanged {
+            reason: "wallet control changed before the fenced advance",
+        });
+    }
+    let mut write_options = WriteOptions::default();
+    write_options.set_sync(true);
+    crash_point("wallet_projection.fenced_advance.before_atomic_write");
+    bounded_open
+        .db
+        .write_opt(&batch, &write_options)
+        .map_err(|source| RocksDbWalletError::rocksdb("atomic wallet fenced advance", source))?;
+    crash_point("wallet_projection.fenced_advance.after_atomic_write");
+    if decode_only_control(bounded_open)? != *next_control {
+        return Err(RocksDbWalletError::AdmissionChanged {
+            reason: "wallet control differs after the atomic fenced advance",
+        });
+    }
+    Ok(())
+}
+
+/// Replaces the control record alone, for an advance that writes no rows.
+///
+/// The control record is held to `max_logical_bytes` like any transition.
+pub(crate) fn publish_control_only(
+    bounded_open: &BoundedRocksDbOpen,
+    expected_control: &WalletStoreControlRecord,
+    next_control: &WalletStoreControlRecord,
+    max_logical_bytes: NonZeroU64,
+) -> Result<(), RocksDbWalletError> {
+    let mut logical_bytes = TransitionLogicalByteAccounting::new(
+        validate_transition_logical_byte_limit(max_logical_bytes)?,
+    );
+    let encoded_control = next_control.encode()?;
+    logical_bytes.reserve_control(
+        zinder_wallet_projection::WALLET_STORE_CONTROL_KEY,
+        &encoded_control,
+    )?;
+    if decode_only_control(bounded_open)? != *expected_control {
+        return Err(RocksDbWalletError::AdmissionChanged {
+            reason: "wallet control changed before the fenced advance",
+        });
+    }
+    let mut write_options = WriteOptions::default();
+    write_options.set_sync(true);
+    bounded_open
+        .db
+        .put_opt(
+            zinder_wallet_projection::WALLET_STORE_CONTROL_KEY,
+            &encoded_control,
+            &write_options,
+        )
+        .map_err(|source| {
+            RocksDbWalletError::rocksdb("wallet fenced control publication", source)
+        })?;
+    if decode_only_control(bounded_open)? != *next_control {
+        return Err(RocksDbWalletError::AdmissionChanged {
+            reason: "wallet control differs after the fenced control publication",
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1167,7 +1314,7 @@ impl DurableReadMemo {
 }
 
 struct WalletTransitionPlanner<'store> {
-    store: &'store RocksDbWalletStore,
+    bounded_open: &'store BoundedRocksDbOpen,
     overlay: PlannedRows,
     durable_reads: DurableReadMemo,
     durable_point_reads: u64,
@@ -1184,23 +1331,40 @@ struct WalletTransitionPlanner<'store> {
 
 impl<'store> WalletTransitionPlanner<'store> {
     fn new(store: &'store RocksDbWalletStore, max_logical_bytes: u64) -> Self {
+        Self::from_base(
+            &store.bounded_open,
+            &store.control,
+            &store.ready_evidence,
+            max_logical_bytes,
+        )
+    }
+
+    fn from_base<Base>(
+        bounded_open: &'store BoundedRocksDbOpen,
+        control: &WalletStoreControlRecord,
+        base: &Base,
+        max_logical_bytes: u64,
+    ) -> Self
+    where
+        Base: ProjectedRowsEvidence + ?Sized,
+    {
         Self {
-            store,
+            bounded_open,
             overlay: BTreeMap::new(),
             durable_reads: DurableReadMemo::default(),
             durable_point_reads: 0,
             logical_bytes: TransitionLogicalByteAccounting::new(max_logical_bytes),
             accumulator: WalletProjectionDigestBuilder::from_parts(
-                store.ready_evidence.projection_accumulator.clone(),
-                store.ready_evidence.row_counts,
+                base.projected_accumulator().clone(),
+                base.projected_row_counts(),
             ),
-            accumulator_row_counts: store.ready_evidence.row_counts,
-            utxo_summary: store.ready_evidence.utxo_summary.clone(),
-            current_tip: store.ready_evidence.source_position.tip,
-            settled_tip: store.ready_evidence.settled_tip,
-            source_sequence_digest: store.ready_evidence.source_sequence_digest,
-            supported_reorg_depth: store.control.supported_reorg_depth,
-            network: store.control.network,
+            accumulator_row_counts: base.projected_row_counts(),
+            utxo_summary: base.projected_utxo_summary().clone(),
+            current_tip: base.projected_tip(),
+            settled_tip: base.projected_settled_tip(),
+            source_sequence_digest: base.projected_sequence_digest(),
+            supported_reorg_depth: control.supported_reorg_depth,
+            network: control.network,
         }
     }
 
@@ -1928,11 +2092,10 @@ impl<'store> WalletTransitionPlanner<'store> {
                 .map(|encoded| decode_undo(&key, encoded))
                 .transpose();
         }
-        let column_family = column_family(&self.store.bounded_open, REORG_UNDO_COLUMN_FAMILY)?;
+        let column_family = column_family(self.bounded_open, REORG_UNDO_COLUMN_FAMILY)?;
         count_undo_row_work(REORG_UNDO_COLUMN_FAMILY, UndoRowWork::DurableRead);
         self.durable_point_reads = self.durable_point_reads.saturating_add(1);
-        self.store
-            .bounded_open
+        self.bounded_open
             .db
             .get_pinned_cf(&column_family, key)
             .map_err(|source| RocksDbWalletError::rocksdb("wallet transition point read", source))?
@@ -2161,11 +2324,10 @@ impl<'store> WalletTransitionPlanner<'store> {
         } else if let Some(observed) = self.durable_reads.get(&overlay_key) {
             observed.clone()
         } else {
-            let column_family = column_family(&self.store.bounded_open, column_family_name)?;
+            let column_family = column_family(self.bounded_open, column_family_name)?;
             count_undo_row_work(column_family_name, UndoRowWork::DurableRead);
             self.durable_point_reads = self.durable_point_reads.saturating_add(1);
             let encoded = self
-                .store
                 .bounded_open
                 .db
                 .get_cf(&column_family, key)

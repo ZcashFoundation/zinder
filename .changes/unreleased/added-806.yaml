@@ -1,0 +1,7 @@
+kind: added
+body: "Upgrade action required: this release moves the wallet control record to wallet schema version 3, so it refuses every existing `wallet` projection store and its schema-2 backups. Before upgrading, plan to rebuild the wallet projection from an empty `wallet.path`; to roll back, rebuild it with the previous release from an empty path. A wallet build can also target a settled canonical fence, a height at or below the canonical settled tip that the canonical store authenticates from its persisted settled checkpoints. Such a build publishes a FENCED wallet store, which records no canonical epoch or chain event, so no reader serves it and every later open checks its fence against the canonical store again."
+time: 2026-11-29T12:00:00.000000000Z
+custom:
+    Bump: minor
+    PR: "806"
+    Upgrade: projection-layout
