@@ -442,6 +442,37 @@ async fn a_reorg_settled_while_replay_was_paused_reverts_the_displaced_rows()
 }
 
 #[tokio::test]
+async fn a_reorg_whose_undo_entry_is_missing_fails_without_changing_rows_state_or_cursors()
+-> Result<(), Box<dyn Error>> {
+    let mut harness = CanonicalHarness::baseline().await?;
+    harness.follow_to_tip().await?;
+    let (directory, view) = view_store()?;
+    harness.tailer(&view).catch_up()?;
+    drop(view);
+    delete_consumer_row(
+        directory.path(),
+        zinder_materialized_views::TRANSPARENT_OUTPOINT_SPEND_INDEX_COLUMN_FAMILY,
+        &zinder_core::wire::encode_height_key_ascending(BlockHeight::new(CHAIN_TIP_HEIGHT)),
+    )?;
+    let view = open_view_store(directory.path())?;
+    let rows_before = all_view_rows(&view)?;
+    let states_before = consumer_states(&view)?;
+    let cursors_before = chain_event_cursors(&view)?;
+    harness.replace_tip().await?;
+
+    let outcome = harness.tailer(&view).catch_up();
+
+    assert!(
+        outcome.is_err(),
+        "a revert without its undo entry must fail the whole write"
+    );
+    assert_eq!(all_view_rows(&view)?, rows_before);
+    assert_eq!(consumer_states(&view)?, states_before);
+    assert_eq!(chain_event_cursors(&view)?, cursors_before);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_view_missing_one_consumer_cursor_reverts_the_rows_a_reorg_replaced()
 -> Result<(), Box<dyn Error>> {
     let mut harness = CanonicalHarness::baseline().await?;
@@ -1109,6 +1140,52 @@ pub(super) fn view_rows(
         Ok(())
     })?;
     Ok(rows)
+}
+
+/// Deletes one row from a closed view store, as damage or a lost write leaves it.
+fn delete_consumer_row(
+    path: &Path,
+    column_family: &'static str,
+    key: &[u8],
+) -> Result<(), Box<dyn Error>> {
+    let options = rust_rocksdb::Options::default();
+    let column_families = rust_rocksdb::DB::list_cf(&options, path)?;
+    let db = rust_rocksdb::DB::open_cf(&options, path, &column_families)?;
+    let handle = db
+        .cf_handle(column_family)
+        .ok_or("a view store must own the column family")?;
+    if db.get_cf(&handle, key)?.is_none() {
+        return Err("the row to delete must exist".into());
+    }
+    db.delete_cf(&handle, key)?;
+    Ok(())
+}
+
+/// Every row of every block-derived view: the reorg-incident log follows its
+/// own event cursor and records the reorg whatever block replay does.
+fn all_view_rows(
+    view: &MaterializedViewStore,
+) -> Result<BTreeMap<&'static str, BTreeMap<Vec<u8>, Vec<u8>>>, Box<dyn Error>> {
+    let mut rows = BTreeMap::new();
+    for definition in bundled_materialized_view_consumer_definitions() {
+        if definition.schema.name == REORG_INCIDENTS_CONSUMER_NAME {
+            continue;
+        }
+        for &column_family in definition.schema.column_families {
+            rows.insert(column_family, view_rows(view, column_family)?);
+        }
+    }
+    Ok(rows)
+}
+
+/// The atomic state every bundled view records.
+fn consumer_states(
+    view: &MaterializedViewStore,
+) -> Result<Vec<Option<zinder_materialized_views::MaterializedViewState>>, Box<dyn Error>> {
+    bundled_materialized_view_consumer_definitions()
+        .iter()
+        .map(|definition| Ok(view.consumer_state(definition.schema.name)?))
+        .collect()
 }
 
 /// Removes chain-event cursors from a closed view store, leaving the rows they

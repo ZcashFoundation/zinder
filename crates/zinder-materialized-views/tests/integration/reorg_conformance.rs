@@ -203,7 +203,7 @@ fn an_expired_cursor_recovery_on_a_pruned_store_leaves_the_rows_of_an_unpruned_s
 }
 
 #[test]
-fn a_store_pruned_under_a_smaller_window_recovers_under_a_raised_one() -> TestResult {
+fn a_revert_below_the_undo_a_smaller_window_kept_fails_closed_without_writing() -> TestResult {
     const CONSTRUCTION_WINDOW: u32 = 2;
     const RAISED_WINDOW: u32 = 5;
     let prefix = Chain::build(10, PREFIX_BRANCH, &Chain::default());
@@ -216,16 +216,23 @@ fn a_store_pruned_under_a_smaller_window_recovers_under_a_raised_one() -> TestRe
     }
     assert_no_divergence(&pruned, &unpruned, 12 - CONSTRUCTION_WINDOW)?;
 
-    // The raised recovery also reverts heights the smaller window already
-    // pruned. They lie at or below the held settled tip, so the replacement
-    // shares them and re-applying them writes the rows an unpruned revert
-    // removed.
+    // A raised window reaches heights whose undo the smaller window pruned.
+    // The store holds no undo for them, so the revert fails as one write
+    // and every row stays as it was (ADR-0020 decision 9).
     let pruned = pruned.reopen(RAISED_WINDOW, UndoRows::Pruned)?;
+    let before =
+        pruned.rows(zinder_materialized_views::TRANSPARENT_OUTPOINT_SPEND_INDEX_COLUMN_FAMILY)?;
+    assert!(
+        pruned.recover_expired_cursor(&stale, &canonical).is_err(),
+        "a revert below the kept undo must fail closed"
+    );
+    assert_eq!(
+        pruned.rows(zinder_materialized_views::TRANSPARENT_OUTPOINT_SPEND_INDEX_COLUMN_FAMILY)?,
+        before
+    );
     let unpruned = unpruned.reopen(RAISED_WINDOW, UndoRows::Kept)?;
-    for store in [&pruned, &unpruned] {
-        store.recover_expired_cursor(&stale, &canonical)?;
-    }
-    assert_no_divergence(&pruned, &unpruned, 14 - RAISED_WINDOW)
+    unpruned.recover_expired_cursor(&stale, &canonical)?;
+    Ok(())
 }
 
 #[test]

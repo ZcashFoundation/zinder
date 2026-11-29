@@ -209,7 +209,13 @@ impl BlockKeyedConsumer for TransparentOutpointSpendConsumer {
             .store
             .get_consumer(TRANSPARENT_OUTPOINT_SPEND_INDEX_COLUMN_FAMILY, &index_key)?
         else {
-            return Ok(());
+            // Every applied height writes an undo entry, even an empty one,
+            // so a missing entry means the view cannot revert this height.
+            return Err(Box::new(
+                TransparentOutpointSpendConsumerError::UndoMissing {
+                    height: height.value(),
+                },
+            ));
         };
         if index_payload.len() % OUTPOINT_KEY_LEN != 0 {
             return Err(Box::new(
@@ -1024,6 +1030,15 @@ mod tests {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum TransparentOutpointSpendConsumerError {
+    /// The per-height undo entry a revert needs is missing, so the view
+    /// cannot revert that height and must be rebuilt.
+    #[error(
+        "transparent-outpoint-spend undo entry is missing at height {height}; the view must be rebuilt"
+    )]
+    UndoMissing {
+        /// Height whose undo entry is missing.
+        height: u32,
+    },
     /// Per-height delete index payload had a malformed byte length.
     #[error(
         "transparent_outpoint_spend_index entry for height {height} has {bytes} bytes, not a multiple of {OUTPOINT_KEY_LEN}"
