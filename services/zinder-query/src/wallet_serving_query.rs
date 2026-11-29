@@ -552,10 +552,11 @@ impl<NativeIngest>
     /// does not return fails with [`QueryError::TransactionBodyUnavailable`],
     /// never with an absence.
     ///
-    /// This does not advertise `wallet.read.transaction_bytes_v1`: a pruned
-    /// node can drop historical bodies, so the capability needs
-    /// [`Self::with_archive_node_transaction_bytes`] to verify that the node
-    /// keeps every body.
+    /// `wallet.read.transaction_bytes_v1` is advertised only while the node
+    /// passes verification against the served chain and reports archive
+    /// storage: a pruned node can drop historical bodies. The task
+    /// [`Self::spawn_node_readiness_probe`] starts re-evaluates it once per
+    /// poll interval, so it starts withheld and follows the node.
     #[must_use]
     pub fn with_verified_cold_transactions(mut self, reads: crate::ForwardedReadLimit) -> Self {
         if !self
@@ -566,48 +567,33 @@ impl<NativeIngest>
                 .as_ref()
                 .and_then(OrderedBroadcaster::primary_source)
         {
-            self.cold_transactions = Some(Arc::new(
-                crate::cold_transaction::ColdTransactionSource::new(source.clone(), reads),
+            let cold_transactions = Arc::new(crate::cold_transaction::ColdTransactionSource::new(
+                source.clone(),
+                reads,
             ));
+            self.native_endpoint_capabilities = self
+                .native_endpoint_capabilities
+                .with_forwarded_transaction_bytes(cold_transactions.archive_evidence());
+            self.cold_transactions = Some(cold_transactions);
         }
         self
     }
 
-    /// Advertises `wallet.read.transaction_bytes_v1` for the bodies the
-    /// store omits once the node that supplies them reports archive storage.
+    /// Re-evaluates whether the node that supplies omitted transaction
+    /// bodies is a verified archive, which gates
+    /// `wallet.read.transaction_bytes_v1`, and returns the outcome.
     ///
-    /// The capability is fixed for the life of the process, so it is granted
-    /// only on positive evidence: a node that reports pruned storage, reports
-    /// no storage mode, or does not answer leaves it withheld until restart.
-    /// Bodies are still read from the node, and a pruned body fails with
-    /// [`QueryError::TransactionBodyUnavailable`]. A store that retains its
-    /// transaction bodies advertises the capability without a node.
-    #[must_use]
-    pub async fn with_archive_node_transaction_bytes(mut self) -> Self {
-        let Some(cold_transactions) = self.cold_transactions.as_ref() else {
-            return self;
-        };
-        match cold_transactions.storage_mode().await {
-            Ok(zinder_source::NodeStorageMode::Archive) => {
-                self.native_endpoint_capabilities = self
-                    .native_endpoint_capabilities
-                    .with_cold_transaction_bytes();
-            }
-            Ok(storage_mode) => tracing::warn!(
-                target: "zinder::query",
-                event = "transaction_bytes_capability_withheld",
-                storage_mode = ?storage_mode,
-                "the node that supplies omitted transaction bodies is not an archive, so wallet.read.transaction_bytes_v1 is not advertised; historical bodies it pruned are unavailable"
-            ),
-            Err(error) => tracing::warn!(
-                target: "zinder::query",
-                event = "transaction_bytes_capability_withheld",
-                %error,
-                "the node that supplies omitted transaction bodies did not report its storage mode, so wallet.read.transaction_bytes_v1 is not advertised until restart"
-            ),
-        }
-        self
+    /// The readiness probe calls this once per poll interval; a query
+    /// without a node byte source returns `false`.
+    pub fn refresh_transaction_byte_evidence(
+        &self,
+    ) -> impl std::future::Future<Output = bool> + Send + 'static {
+        refresh_byte_evidence(
+            self.cold_transactions.clone(),
+            self.serving_pair_slot.clone(),
+        )
     }
+
     /// Monitors the query's broadcast nodes and, when configured, the primary
     /// node that supplies cold transaction bytes. Node outages degrade readiness
     /// while local reads remain available.
@@ -628,8 +614,48 @@ impl<NativeIngest>
                 self.has_verified_cold_tx_source(),
             )
         });
-        spawn_wallet_node_probe(probe, readiness, cancel)
+        let node_probe = spawn_wallet_node_probe(probe, readiness, cancel.clone());
+        if self.cold_transactions.is_none() {
+            return node_probe;
+        }
+        let refresh = {
+            let cold_transactions = self.cold_transactions.clone();
+            let slot = self.serving_pair_slot.clone();
+            move || {
+                let cold_transactions = cold_transactions.clone();
+                let slot = slot.clone();
+                refresh_byte_evidence(cold_transactions, slot)
+            }
+        };
+        tokio::spawn(async move {
+            let evidence = async {
+                loop {
+                    refresh().await;
+                    tokio::time::sleep(poll_interval).await;
+                }
+            };
+            tokio::select! {
+                () = cancel.cancelled() => {}
+                () = evidence => {}
+            }
+            let _ = node_probe.await;
+        })
     }
+}
+
+/// Re-evaluates the archive evidence of `cold_transactions` against the pair
+/// `slot` serves now, or returns `false` when there is no node byte source.
+async fn refresh_byte_evidence(
+    cold_transactions: Option<Arc<crate::cold_transaction::ColdTransactionSource>>,
+    slot: WalletServingPairSlot,
+) -> bool {
+    let Some(cold_transactions) = cold_transactions else {
+        return false;
+    };
+    let pair = slot.capture_ephemeral();
+    cold_transactions
+        .refresh_archive_evidence(pair.canonical())
+        .await
 }
 
 impl<Broadcaster, NativeIngest> WalletServingQuery<Broadcaster, NativeIngest> {

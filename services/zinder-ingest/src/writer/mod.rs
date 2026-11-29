@@ -97,6 +97,15 @@ pub enum CanonicalWriterError {
         /// Earliest height retained by the admitted READY store.
         actual_first_available_height: BlockHeight,
     },
+    /// No READY store exists and the node reports pruned storage, so it
+    /// cannot supply every block construction reads.
+    #[error(
+        "constructing a canonical store needs an archive node, but the node reports {storage_mode:?}"
+    )]
+    PrunedConstructionSource {
+        /// Storage the node reported.
+        storage_mode: zinder_source::NodeStorageMode,
+    },
     /// Continuous following failed after READY admission.
     #[error(transparent)]
     Follow(#[from] CanonicalFollowError),
@@ -228,6 +237,7 @@ where
     {
         return Ok(store);
     }
+    refuse_pruned_construction_source(source).await?;
     construct_fresh_store(
         source,
         network_upgrade_activations.as_ref(),
@@ -236,6 +246,30 @@ where
         cancel,
     )
     .await
+}
+
+/// Refuses to construct a store from a node that reports pruned storage.
+///
+/// Construction reads every block from genesis, so only an archive node can
+/// build a store. Runtime admission already refuses a node whose discovery
+/// withholds historical block bodies; this check holds the rule for every
+/// caller that reaches construction. A node that reports no storage mode is
+/// not evidence of pruning and is left to that admission.
+async fn refuse_pruned_construction_source<Source>(
+    source: &Source,
+) -> Result<(), CanonicalWriterError>
+where
+    Source: NodeSource,
+{
+    let storage_mode = source.fetch_storage_mode().await?;
+    if matches!(
+        storage_mode,
+        zinder_source::NodeStorageMode::Pruned { .. }
+            | zinder_source::NodeStorageMode::PrunedHorizonUnverifiable
+    ) {
+        return Err(CanonicalWriterError::PrunedConstructionSource { storage_mode });
+    }
+    Ok(())
 }
 
 /// Reads the READY store [`admit_canonical_store`] will admit, without
@@ -1511,6 +1545,93 @@ mod tests {
             plan.history_predecessor().block_id.height,
             BlockHeight::new(0)
         );
+        Ok(())
+    }
+
+    /// A node that reports pruned storage, horizon zero included.
+    #[derive(Clone, Copy)]
+    struct PrunedSource(zinder_source::NodeStorageMode);
+
+    #[async_trait]
+    impl NodeSource for PrunedSource {
+        fn capabilities(&self) -> NodeCapabilities {
+            NodeCapabilities::new([]).unwrap_or_default()
+        }
+
+        async fn fetch_storage_mode(&self) -> Result<zinder_source::NodeStorageMode, SourceError> {
+            Ok(self.0)
+        }
+
+        async fn fetch_block_at(&self, height: BlockHeight) -> Result<SourceBlock, SourceError> {
+            GenesisSource.fetch_block_at(height).await
+        }
+
+        async fn tip_id(&self) -> Result<BlockId, SourceError> {
+            GenesisSource.tip_id().await
+        }
+    }
+
+    /// Every caller that reaches fresh construction refuses a pruned node,
+    /// even one whose horizon is zero, before it creates staging.
+    #[tokio::test]
+    async fn fresh_construction_refuses_a_node_that_reports_pruned_storage()
+    -> Result<(), Box<dyn Error>> {
+        let activations = Arc::new(sample_regtest_upgrade_activations());
+        let directory = tempfile::tempdir()?;
+        let storage_path = directory.path().join("canonical");
+        for storage_mode in [
+            zinder_source::NodeStorageMode::Pruned {
+                earliest_retained_height: BlockHeight::new(0),
+            },
+            zinder_source::NodeStorageMode::PrunedHorizonUnverifiable,
+        ] {
+            let config = CanonicalWriterConfig {
+                storage_path: storage_path.clone(),
+                resource_budget: zinder_store::RocksDbResourceBudget::for_local_tests(),
+                construction: CanonicalConstructionConfig::for_local_tests(
+                    Duration::from_secs(1),
+                    Arc::clone(&activations),
+                ),
+                checkpoint_height: None,
+                raw_blob_retention: zinder_store::RawBlobRetention::None,
+                reorg_window_blocks: 100,
+                tree_state_checkpoint_selection: None,
+                follow: CanonicalFollowConfig {
+                    request_timeout: Duration::from_secs(1),
+                    poll_interval: Duration::from_millis(1),
+                    lag_threshold_blocks: 0,
+                    target_height: None,
+                    event_retention_window: None,
+                    event_retention_check_interval: Duration::from_secs(1),
+                    mempool_ready_gate: None,
+                    max_replacement_bytes: crate::DEFAULT_MAX_REPLACEMENT_BYTES,
+                    node_failover: None,
+                    retained_history_check_interval: None,
+                },
+            };
+            let readiness =
+                zinder_runtime::ComposedReadiness::new(zinder_runtime::Readiness::default(), &[]);
+
+            let refusal = super::admit_canonical_store(
+                &PrunedSource(storage_mode),
+                Arc::clone(&activations),
+                &config,
+                &readiness,
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await;
+
+            assert!(
+                matches!(
+                    refusal,
+                    Err(CanonicalWriterError::PrunedConstructionSource { storage_mode: reported })
+                        if reported == storage_mode
+                ),
+                "{storage_mode:?}"
+            );
+            assert!(!storage_path.exists());
+            assert!(!super::construction_staging_path(&storage_path).exists());
+        }
         Ok(())
     }
 

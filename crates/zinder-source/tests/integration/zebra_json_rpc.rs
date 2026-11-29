@@ -1528,8 +1528,22 @@ async fn pruned_storage_mode_verifies_its_horizon_against_the_reported_tip() -> 
         ),
         (json!({"pruned": true, "pruneheight": 50}), unverifiable),
         (
-            json!({"blocks": 2_050, "pruned": false, "pruneheight": "ignored"}),
+            json!({"blocks": 2_050, "pruned": false}),
             Some(NodeStorageMode::Archive),
+        ),
+        (
+            json!({"blocks": 2_050, "pruned": false, "pruneheight": null}),
+            Some(NodeStorageMode::Archive),
+        ),
+        // An archive report carries no horizon, so one beside `pruned: false`
+        // contradicts it, well-formed or not.
+        (
+            json!({"blocks": 2_050, "pruned": false, "pruneheight": 850}),
+            unverifiable,
+        ),
+        (
+            json!({"blocks": 2_050, "pruned": false, "pruneheight": "850"}),
+            unverifiable,
         ),
     ] {
         let server = JsonRpcTestServer::start([

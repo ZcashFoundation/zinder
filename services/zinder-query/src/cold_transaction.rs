@@ -1,5 +1,10 @@
 //! Bounded reads of mined transaction bytes from the verified primary node.
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
 use zinder_core::TransactionLocation;
 use zinder_source::ZebraJsonRpcSource;
 
@@ -14,6 +19,9 @@ pub(crate) struct ColdTransactionSource {
     node: ZebraJsonRpcSource,
     verification: LightWalletNodeVerification,
     reads: ForwardedReadLimit,
+    /// Whether the node last passed verification against the served chain
+    /// and reported archive storage, so it can supply every historical body.
+    archive_evidence: Arc<AtomicBool>,
 }
 
 impl ColdTransactionSource {
@@ -22,7 +30,38 @@ impl ColdTransactionSource {
             node,
             verification: LightWalletNodeVerification::default(),
             reads,
+            archive_evidence: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Shares the flag [`Self::refresh_archive_evidence`] keeps current.
+    pub(crate) fn archive_evidence(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.archive_evidence)
+    }
+
+    /// Records whether the node can supply every historical body now: it
+    /// passes verification against the schedule and tip `reader` serves,
+    /// then reports archive storage.
+    ///
+    /// Anything else, a failed verification and a storage read that fails
+    /// included, clears the flag, so the evidence never outlives the node's
+    /// last answer.
+    pub(crate) async fn refresh_archive_evidence(&self, reader: &dyn CanonicalReader) -> bool {
+        let archive = self.verify_served_tip(reader).await.is_ok()
+            && matches!(
+                self.storage_mode().await,
+                Ok(zinder_source::NodeStorageMode::Archive)
+            );
+        let previous = self.archive_evidence.swap(archive, Ordering::AcqRel);
+        if previous != archive {
+            tracing::info!(
+                target: "zinder::query",
+                event = "forwarded_transaction_bytes_evidence_changed",
+                archive,
+                "the node that supplies omitted transaction bodies changed its archive standing; wallet.read.transaction_bytes_v1 follows it"
+            );
+        }
+        archive
     }
 
     /// Verifies the node against the served schedule and tip of `reader`, so

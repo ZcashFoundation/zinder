@@ -2155,6 +2155,8 @@ mod indexer_parity {
         let mut stubs = vec![
             method("getbestblockheightandhash")
                 .reply_with(move |_| RpcReply::result(tip_json.clone())),
+            // Construction refuses a node that reports pruned storage.
+            method("getblockchaininfo").reply(RpcReply::result(json!({"pruned": false}))),
             method("z_gettreestate").reply_with(move |params| {
                 let key = params.get(0).and_then(Value::as_str).unwrap_or_default();
                 checkpoints.get(key).map_or_else(

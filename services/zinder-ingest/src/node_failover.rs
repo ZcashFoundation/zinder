@@ -30,7 +30,7 @@ use zinder_core::{BlockHash, BlockHeight, BlockId};
 use zinder_runtime::{ActiveNodeEndpoint, ComposedReadiness, ReadinessCause, ReadinessInput};
 use zinder_source::{NodeSet, NodeSetSwitch, NodeSource, SourceFailureClass};
 
-use crate::RetainedHistoryRequirement;
+use crate::{RetainedHistoryRequirement, RetainedHistoryVerdict};
 
 pub use admission::{
     AdmittedEndpoint, EndpointAdmission, EndpointExclusion, NoNodeEndpointAdmitted,
@@ -538,9 +538,13 @@ where
     }
 
     /// Rechecks a candidate within one bounded wait: it must still report
-    /// ready, its tip must still reach the visible tip, and the block it
-    /// holds at the visible tip, or at the settled tip for a diverged
-    /// candidate, must still match.
+    /// ready, its tip must still reach the visible tip, the block it holds at
+    /// the visible tip, or at the settled tip for a diverged candidate, must
+    /// still match, and its retained history must still reach the
+    /// follower's recovery floor.
+    ///
+    /// A candidate can prune past the floor after its last standby
+    /// evaluation, so a switch never activates it on that evaluation alone.
     async fn confirm_candidate(&self, position: usize, evaluation: CandidateEvaluation) -> bool {
         let Some(endpoint) = self.nodes.endpoint(position) else {
             return false;
@@ -562,8 +566,19 @@ where
                 fence.local_tip
             };
             let held = endpoint.fetch_block_at(expected.height).await?;
+            if held.hash != expected.hash {
+                return Ok(Some("chain_changed_since_evaluation"));
+            }
+            let storage_mode = endpoint.fetch_storage_mode().await?;
             Ok::<_, zinder_source::SourceError>(
-                (held.hash != expected.hash).then_some("chain_changed_since_evaluation"),
+                match RetainedHistoryRequirement::RecoveryFloor(fence.required_recovery_floor)
+                    .verdict(storage_mode)
+                {
+                    RetainedHistoryVerdict::Covered => None,
+                    RetainedHistoryVerdict::Shortfall(shortfall) => Some(shortfall.label()),
+                    RetainedHistoryVerdict::PrunedWithoutStore
+                    | RetainedHistoryVerdict::Unreported => Some("storage_mode_unreported"),
+                },
             )
         };
         match tokio::time::timeout(self.policy.switch_check_timeout, check).await {
@@ -803,6 +818,11 @@ mod tests {
         ) -> Result<zinder_core::NetworkUpgradeActivations, SourceError> {
             self.answer().await;
             Ok(zinder_testkit::sample_regtest_upgrade_activations())
+        }
+
+        async fn fetch_storage_mode(&self) -> Result<zinder_source::NodeStorageMode, SourceError> {
+            self.answer().await;
+            Ok(zinder_source::NodeStorageMode::Archive)
         }
 
         async fn fetch_block_at(&self, height: BlockHeight) -> Result<SourceBlock, SourceError> {

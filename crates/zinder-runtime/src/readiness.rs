@@ -1470,10 +1470,10 @@ impl From<&ReadinessCause> for Option<ops_proto::ReadinessCauseDetail> {
                 earliest_retained_height,
                 required_recovery_floor,
             } => ops_proto::readiness_cause_detail::Payload::NodeRetainedHistoryInsufficient(
-                ops_proto::NodeRetainedHistoryInsufficientDetail {
-                    earliest_retained_height: *earliest_retained_height,
-                    required_recovery_floor: *required_recovery_floor,
-                },
+                zinder_proto::wire::node_retained_history_insufficient_detail(
+                    earliest_retained_height.map(BlockHeight::new),
+                    BlockHeight::new(*required_recovery_floor),
+                ),
             ),
             ReadinessCause::Starting
             | ReadinessCause::Ready

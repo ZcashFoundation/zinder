@@ -30,8 +30,10 @@ pub enum NodeStorageMode {
         earliest_retained_height: BlockHeight,
     },
     /// The node reports pruned storage but no usable horizon: the horizon is
-    /// missing, malformed, out of range, or above the node's tip. Nothing
-    /// proves which heights the node can still serve.
+    /// missing, malformed, out of range, or above the node's tip. A node that
+    /// reports `pruned: false` beside a horizon contradicts itself and is
+    /// classified here too. Nothing proves which heights the node can still
+    /// serve.
     PrunedHorizonUnverifiable,
     /// The node answered without reporting its storage mode.
     Unreported,

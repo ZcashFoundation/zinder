@@ -1584,7 +1584,11 @@ async fn admit_node_endpoints(
     readiness: &ComposedReadiness,
 ) -> Result<(Arc<NetworkUpgradeActivations>, AdmittedNodeFailover), IngestConfigError> {
     let node = &command_config.runtime_config.node;
-    let store = crate::read_ready_store_summary(&command_config.runtime_config.storage_path)?;
+    let configured_reorg_policy =
+        zinder_store::CanonicalReorgPolicy::new(command_config.runtime_config.reorg_window_blocks)
+            .map_err(crate::CanonicalWriterError::from)?;
+    let store = crate::read_ready_store_summary(&command_config.runtime_config.storage_path)?
+        .map(|store| store.opened_with_reorg_policy(configured_reorg_policy));
     if !nodes.has_fallbacks() {
         ensure_node_capabilities(
             &nodes,

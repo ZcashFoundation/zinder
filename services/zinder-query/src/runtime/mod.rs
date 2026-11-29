@@ -343,8 +343,6 @@ async fn serve_query(
         WalletServingQuery::from_admitted_native_serving_pair(pair_slot, ingest_control.clone())
             .with_node_broadcast(node_broadcast)
             .with_verified_cold_transactions(ForwardedReadLimit::new(query_config.forwarded_reads))
-            .with_archive_node_transaction_bytes()
-            .await
             .with_tree_state_replay_wait(query_config.tree_state_replay_wait)
             .with_tree_state_replay_waiters_per_slot(
                 query_config.tree_state_replay_waiters_per_slot,

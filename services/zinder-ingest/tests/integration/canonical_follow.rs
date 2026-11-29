@@ -3707,10 +3707,18 @@ async fn publish_parseable_store_at_time(
 
 pub(super) fn parseable_multi_block_chain()
 -> Result<BTreeMap<BlockHeight, SourceBlock>, Box<dyn std::error::Error>> {
+    parseable_chain(4)
+}
+
+/// A parseable chain from height 1 through `tip_height`, at most 16, the
+/// largest height one coinbase opcode encodes.
+pub(super) fn parseable_chain(
+    tip_height: u32,
+) -> Result<BTreeMap<BlockHeight, SourceBlock>, Box<dyn std::error::Error>> {
     let fixture = fixture_source_block()?;
     let mut parent_hash = Network::ZcashRegtest.genesis_hash();
     let mut blocks = BTreeMap::new();
-    for height in 1..=4 {
+    for height in 1..=tip_height {
         let height = BlockHeight::new(height);
         let mut raw_block_bytes = fixture.raw_block_bytes.clone();
         raw_block_bytes[SERIALIZED_HEADER_PARENT_OFFSET..SERIALIZED_HEADER_PARENT_END]

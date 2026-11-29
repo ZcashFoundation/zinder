@@ -959,10 +959,19 @@ where
     ) -> Result<Response<wallet::ServerInfoResponse>, Status> {
         let mut server_info = self.server_info.clone();
         // The node endpoint is verified after startup, so its capabilities
-        // are read per request.
+        // are read per request, and so is transaction-byte support that
+        // follows the node's archive standing.
         server_info.node = Some(build_node_capabilities_descriptor(
             self.query_api.upstream_node_capabilities().as_ref(),
         ));
+        if let Some(common) = server_info.common.as_mut() {
+            common.capabilities = self
+                .query_api
+                .native_endpoint_capabilities()
+                .iter()
+                .map(str::to_owned)
+                .collect();
+        }
         Ok(Response::new(wallet::ServerInfoResponse {
             info: Some(server_info),
         }))

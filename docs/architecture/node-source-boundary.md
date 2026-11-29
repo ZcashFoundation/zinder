@@ -192,7 +192,9 @@ reports `pruned: true` in its pruned mode.
 the contiguous block bodies it keeps through its tip, `0` right after an
 archive enables pruning. The horizon is unverifiable when `pruneheight` is
 missing, null, not an unsigned 32-bit integer, or above the `blocks` tip of
-the same response. Below the horizon a pruned Zakura node fails `getblock` at
+the same response. An archive report carries no horizon, so `pruned: false`
+beside a non-null `pruneheight` contradicts itself and is classified as an
+unverifiable horizon, not as archive storage. Below the horizon a pruned Zakura node fails `getblock` at
 every verbosity but still answers `getblockheader` and `z_gettreestate`, and
 `getrawtransaction` returns the same `-5` error as for an unknown
 transaction.

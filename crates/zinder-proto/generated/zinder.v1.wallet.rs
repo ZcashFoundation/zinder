@@ -603,11 +603,15 @@ pub struct MinedTransaction {
     /// Serialized consensus transaction bytes. Carries the same value the
     /// mempool entry exposes as `raw_transaction_bytes`, so a verbose
     /// mined-transaction read (serialized bytes plus mined location plus
-    /// confirmations) is answered by this one response. Absent when the
-    /// deployment does not retain raw transaction blobs (ingest `raw_blob_policy`
-    /// is `none`); present when the policy is `transactions` or `all`. Gated by
-    /// the `wallet.read.transaction_bytes_v1` capability; clients branch on
-    /// presence.
+    /// confirmations) is answered by this one response. Present when the store
+    /// retains transaction bodies (ingest `raw_blob_policy` is `all`) or the
+    /// node that supplies omitted bodies returns this one; absent when neither
+    /// source exists. A located body that node does not return, as a pruned
+    /// node answers for a body it dropped, fails the lookup with
+    /// `TRANSACTION_BODY_UNAVAILABLE` instead. The
+    /// `wallet.read.transaction_bytes_v1` capability says every body is
+    /// available: the store retains them, or that node is a verified archive
+    /// now. Without it, clients still branch on presence.
     #[prost(bytes = "vec", optional, tag = "3")]
     pub raw_transaction_bytes: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
 }

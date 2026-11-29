@@ -503,10 +503,13 @@ Before it opens storage, ingest checks each endpoint it will read:
   horizon is missing, malformed, or above its tip, is refused with readiness
   cause `node_retained_history_insufficient`. A node that does not report its
   storage mode cannot become active; with fallbacks, ingest checks it again
-  later. While following, ingest checks the active node's horizon again
-  once per `[node.health]` poll interval and after every switch, and parks
-  without committing while the horizon is short, as
-  [Readiness](../reference/readiness.md#ingest) describes.
+  later. The floor at startup uses the reorg window the writer opens the
+  store with. While following, ingest checks the active node's horizon
+  again at least once per `[node.health]` poll interval, after every switch
+  and failed read, and after the reads of every append or replacement before
+  it commits, and parks without committing while the horizon is short, as
+  [Readiness](../reference/readiness.md#ingest) describes. A switch checks
+  the candidate's horizon before it becomes active.
 - **Capabilities.** The node must provide the JSON-RPC methods ingest needs;
   see [Node source boundary](node-source-boundary.md).
 - **Network identity.** Block 0 must have the configured network's genesis

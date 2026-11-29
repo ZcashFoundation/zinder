@@ -34,7 +34,7 @@ A lightwalletd `GetBlockRange` stream has no width limit, and the client sets it
 
     The ratified `zinder-client` `sync_compact_blocks` stream owns request chunking, retries, and `RefreshChainEpoch` recovery across settled prefixes. It uses the wide capability when available and falls back to requests of at most 1,000 blocks. The wallet caller persists durable scan progress, such as the last scanned height or its own cursor. On an unsettled suffix reorg or hash fence mismatch, the stream returns control to the wallet. The wallet keeps its settled progress and reconciles the affected suffix against a fresh view before resuming. The SDK resumes from caller-supplied progress with no durable SDK state or server-side resume session. Document that remote `snapshot()` uses `VisibleTipBlock` to establish its epoch. Keep `ChainIndex::block_header_by_selector`, whose capability is already `AlwaysOn` ([#668](https://github.com/ZcashFoundation/zinder/pull/668)). [#636](https://github.com/ZcashFoundation/zinder/issues/636) and [#571](https://github.com/ZcashFoundation/zinder/issues/571) track implementation.
 
-15. **Pruned following keeps transaction-byte discovery honest.** `wallet.read.transaction_bytes_v1` is advertised only when the admitted store records `raw_blob_policy = "all"` (`--full-blocks`) or the validator that supplies omitted bodies, the reader's `[node]`, reports archive storage when the reader starts. A reader whose validator reports pruned storage, reports no storage mode, or does not answer at startup withholds the capability until it restarts, and still forwards body reads to that validator. Historical body failures follow [ADR-0018](0018-transaction-facts-status-and-broadcast.md) decision 9.
+15. **Pruned following keeps transaction-byte discovery honest.** `wallet.read.transaction_bytes_v1` is advertised only when the admitted store records `raw_blob_policy = "all"` (`--full-blocks`) or the validator that supplies omitted bodies, the reader's `[node]`, currently passes verification against the served chain and reports archive storage. The reader re-evaluates that evidence once per `[node.health].poll_interval`, so the capability appears once the validator qualifies and goes away when it prunes, contradicts itself, fails verification, or stops answering. The reader keeps forwarding body reads to that validator either way. Historical body failures follow [ADR-0018](0018-transaction-facts-status-and-broadcast.md) decision 9.
 
 [Wallet data plane](../architecture/wallet-data-plane.md) describes pinning and pair publication. [Lightwalletd compatibility](../reference/lightwalletd-compatibility.md) lists the block-range outcomes.
 
@@ -46,7 +46,7 @@ A lightwalletd `GetBlockRange` stream has no width limit, and the client sets it
 - Decision 13, the HTTP/2 window sizes: judgment. A wire-level unit test asserts the client's opening `SETTINGS` frame advertises `SETTINGS_INITIAL_WINDOW_SIZE` of 4 MiB and `SETTINGS_MAX_FRAME_SIZE` of 64 KiB, and that its connection `WINDOW_UPDATE` raises the connection window to 16 MiB. Post-change WAN throughput has not yet been re-measured.
 - Decision 14, revision and capability: External constraint. Revision 16 already assigns `wallet.read.compact_block_range_v3` to range direction and pool selection. [ADR-0013](0013-chain-event-streams.md) decision 6 requires a revision bump for changed semantics.
 - Decision 14, shared constants and SDK resumption: Judgment. One revision-bound cap lets the SDK select a request path from advertised support. The SDK can retry immutable settled blocks across epochs. The wallet alone knows which suffix changes it durably applied. Reopen if independent deployment limits become necessary or a settled retry cannot resume from caller-owned progress without gaps.
-- Decision 15: Judgment. An archive source or local full retention is evidence of historical coverage, while a pruned source can drop bodies after the reader starts. The capability set is fixed for the process, so only positive evidence at startup grants it. Reopen if a source can prove equivalent full byte coverage without either condition.
+- Decision 15: Judgment. An archive source or local full retention is evidence of historical coverage, while a pruned source can drop bodies at any time, so the capability follows the validator's current verified standing rather than one answer. Reopen if a source can prove equivalent full byte coverage without either condition.
 
 ## Consequences
 
@@ -81,7 +81,7 @@ A lightwalletd `GetBlockRange` stream has no width limit, and the client sets it
 
 ## Revision history
 
-- 2026-11-29. Decision 15 names the reader's `[node]` as the byte source whose archive storage, read at startup, grants transaction-byte discovery.
+- 2026-11-29. Decision 15 names the reader's `[node]` as the byte source whose verified archive standing, re-evaluated each poll interval, grants transaction-byte discovery.
 
 - 2026-11-28. Decisions 14 and 15 specify wide-range discovery, SDK recovery, and wallet-owned progress, and gate historical transaction-byte discovery on coverage.
 - 2026-11-27. Decisions 11 and 12 retire `history-publisher` and the external signed `ZSHRNG01` catalog; `zinder-compat-lightwalletd` streams directly from canonical `ZSHRNG02` settled segments and `live_tail_block`.

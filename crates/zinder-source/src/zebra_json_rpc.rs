@@ -3581,10 +3581,15 @@ impl ZebraGetBlockchainInfoStorage {
     /// height and is at or below the `blocks` tip of the same response. Zero
     /// is a valid horizon: an archive that just enabled pruning reports it.
     /// Any other value, including a missing or null one, leaves the horizon
-    /// unverifiable.
+    /// unverifiable. An archive report carries no horizon, so `pruned: false`
+    /// beside any non-null `pruneheight` contradicts itself and proves
+    /// neither archive storage nor a horizon.
     fn storage_mode(&self) -> NodeStorageMode {
         match self.pruned {
-            Some(false) => NodeStorageMode::Archive,
+            Some(false) if self.prune_height.as_ref().is_none_or(Value::is_null) => {
+                NodeStorageMode::Archive
+            }
+            Some(false) => NodeStorageMode::PrunedHorizonUnverifiable,
             Some(true) => {
                 let height = |field: Option<&Value>| {
                     field

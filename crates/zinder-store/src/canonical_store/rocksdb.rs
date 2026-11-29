@@ -82,6 +82,20 @@ impl CanonicalReadyStoreSummary {
         self.reorg_policy
     }
 
+    /// Returns the summary as a writer that opens the store with `configured`
+    /// sees it.
+    ///
+    /// Opening raises the persisted window to a larger configured one, so
+    /// checks made before the open, such as a node's retained history, use
+    /// the larger of the two.
+    #[must_use]
+    pub fn opened_with_reorg_policy(mut self, configured: super::CanonicalReorgPolicy) -> Self {
+        if configured.reorg_window_blocks() > self.reorg_policy.reorg_window_blocks() {
+            self.reorg_policy = configured;
+        }
+        self
+    }
+
     /// Returns the visible tip of the store's READY fence.
     #[must_use]
     pub const fn visible_tip(&self) -> BlockId {
