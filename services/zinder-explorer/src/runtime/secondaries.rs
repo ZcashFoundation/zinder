@@ -180,12 +180,16 @@ impl ViewAttachment {
     }
 }
 
-/// Refreshes the canonical secondary and the views every `interval`.
+/// Refreshes the canonical secondary and the views every `interval`, in
+/// separate loops.
 ///
 /// `canonical` catches up the canonical secondary, whose outcome decides
-/// readiness. `views` catches up the attached view store, or returns `None`
-/// while none is attached; its outcome only reports the views as a degraded
-/// dependency, and the store itself withdraws them while it fails.
+/// readiness. `views` attaches or catches up the view store, or returns
+/// `None` while none is attached; its outcome only reports the views as a
+/// degraded dependency, and the store itself withdraws them while it fails.
+/// A slow or stalled view open or catch-up therefore delays neither the
+/// canonical refresh nor shutdown. The returned task ends once both loops
+/// stop.
 pub(super) fn spawn_secondary_catchup_task<Canonical, Views>(
     canonical: Option<Canonical>,
     views: Views,
@@ -197,34 +201,60 @@ where
     Canonical: Fn() -> Result<(), MaterializedViewStoreError> + Send + Sync + 'static,
     Views: Fn() -> Option<Result<(), MaterializedViewStoreError>> + Send + Sync + 'static,
 {
-    let canonical = canonical.map(Arc::new);
-    let views = Arc::new(views);
+    let canonical_loop = canonical.map(|catch_up| {
+        let readiness = readiness.clone();
+        spawn_catch_up_loop(catch_up, interval, cancel.clone(), move |outcome| {
+            readiness.publish_input(
+                ReadinessInput::CanonicalCatchup,
+                catch_up_cause(outcome, "canonical_secondary_catchup_failed"),
+            );
+        })
+    });
+    let views_loop = spawn_catch_up_loop(views, interval, cancel, move |outcome| {
+        let outcome = match outcome {
+            Ok(None) => return,
+            Ok(Some(outcome)) => Ok(outcome),
+            Err(join_error) => Err(join_error),
+        };
+        readiness.publish_input(
+            ReadinessInput::MaterializedViewCatchup,
+            catch_up_cause(outcome, "materialized_view_secondary_catchup_failed"),
+        );
+    });
+    tokio::spawn(async move {
+        if let Some(canonical_loop) = canonical_loop {
+            drop(canonical_loop.await);
+        }
+        drop(views_loop.await);
+    })
+}
+
+/// Runs `catch_up` on a blocking thread every `interval` and passes each
+/// outcome to `publish`. Cancellation ends the loop even while a call is in
+/// flight; the call finishes on its own thread.
+fn spawn_catch_up_loop<CatchUp, Outcome, Publish>(
+    catch_up: CatchUp,
+    interval: Duration,
+    cancel: CancellationToken,
+    mut publish: Publish,
+) -> JoinHandle<()>
+where
+    CatchUp: Fn() -> Outcome + Send + Sync + 'static,
+    Outcome: Send + 'static,
+    Publish: FnMut(Result<Outcome, JoinError>) + Send + 'static,
+{
+    let catch_up = Arc::new(catch_up);
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(interval);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
-                _ = interval.tick() => {
-                    if let Some(canonical) = &canonical {
-                        let catch_up = Arc::clone(canonical);
-                        let outcome = tokio::task::spawn_blocking(move || catch_up()).await;
-                        readiness.publish_input(
-                            ReadinessInput::CanonicalCatchup,
-                            catch_up_cause(outcome, "canonical_secondary_catchup_failed"),
-                        );
-                    }
-                    let catch_up = Arc::clone(&views);
-                    let outcome = match tokio::task::spawn_blocking(move || catch_up()).await {
-                        Ok(None) => None,
-                        Ok(Some(outcome)) => Some(Ok(outcome)),
-                        Err(join_error) => Some(Err(join_error)),
-                    };
-                    if let Some(outcome) = outcome {
-                        readiness.publish_input(
-                            ReadinessInput::MaterializedViewCatchup,
-                            catch_up_cause(outcome, "materialized_view_secondary_catchup_failed"),
-                        );
-                    }
-                }
+                _ = interval.tick() => {}
+                () = cancel.cancelled() => break,
+            }
+            let catch_up = Arc::clone(&catch_up);
+            tokio::select! {
+                outcome = tokio::task::spawn_blocking(move || catch_up()) => publish(outcome),
                 () = cancel.cancelled() => break,
             }
         }

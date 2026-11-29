@@ -347,14 +347,13 @@ async fn serve_explorer(
     );
 
     let grpc_adapter = build_grpc_adapter(&explorer_config, canonical_secondary.clone());
-    // Attach a store that is already admissible before the capabilities are
-    // snapshotted; later attempts run beside the catch-ups.
+    // The first attempt to attach the views runs in the refresh task, after
+    // the listeners serve, so a slow view store never delays startup.
     let view_attachment = ViewAttachment::new(
         explorer_config.clone(),
         grpc_adapter.clone(),
         readiness.clone(),
     );
-    let attached_at_startup = view_attachment.store().is_some();
     let advertised_capabilities = grpc_adapter.advertised_capabilities();
     let router = runtime.public_grpc_router_with_transport(
         (
@@ -400,7 +399,6 @@ async fn serve_explorer(
         network = encode_zinder_native_chain_name(explorer_config.network),
         listen_addr = %explorer_config.listen_addr,
         storage_path = %explorer_config.storage.path.display(),
-        materialized_views_attached = attached_at_startup,
         "explorer query gRPC server started"
     );
 
@@ -920,6 +918,52 @@ mod tests {
         assert_eq!(
             canonical_secondary.read().chain_epoch()?.visible_tip_height,
             BlockHeight::new(2)
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stalled_view_open_holds_back_neither_canonical_catch_up_nor_shutdown()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (readiness, composed) = explorer_readiness();
+        let canonical_catch_ups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let release = Arc::new(AtomicBool::new(false));
+        let cancel = CancellationToken::new();
+        let handle = spawn_secondary_catchup_task(
+            Some({
+                let canonical_catch_ups = Arc::clone(&canonical_catch_ups);
+                move || {
+                    canonical_catch_ups.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            }),
+            {
+                let release = Arc::clone(&release);
+                // A view open that does not return until the test ends.
+                move || {
+                    while !release.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    None
+                }
+            },
+            composed,
+            Duration::from_millis(1),
+            cancel.clone(),
+        );
+
+        wait_for(&readiness, |_| {
+            canonical_catch_ups.load(Ordering::SeqCst) >= 5
+        })
+        .await;
+        assert!(canonical_catch_ups.load(Ordering::SeqCst) >= 5);
+        assert!(readiness.report().is_ready);
+        cancel.cancel();
+        let stopped = tokio::time::timeout(Duration::from_secs(2), handle).await;
+        release.store(true, Ordering::SeqCst);
+        assert!(
+            matches!(stopped, Ok(Ok(()))),
+            "shutdown must not wait for the stalled view open"
         );
         Ok(())
     }
