@@ -6,6 +6,7 @@
 use std::{collections::HashSet, num::NonZeroU64, time::Duration};
 
 use eyre::eyre;
+use futures_util::StreamExt as _;
 use incrementalmerkletree::{
     Position,
     frontier::{CommitmentTree, Frontier},
@@ -20,9 +21,9 @@ use zinder_core::{
     SubtreeRootIndex, SubtreeRootRange, TransactionBroadcastOutcome, TransactionId,
 };
 use zinder_source::{
-    CookieSource, NodeAuth, NodeCapability, NodeHealthConfig, NodeSource, NodeStorageMode,
-    SourceChainCursor, SourceChainUpdate, SourceError, SourceFailureClass, TransactionBroadcaster,
-    UPSTREAM_HEALTH_REASON_ESTIMATED_GAP_ABOVE_FLOOR,
+    CookieSource, JsonRpcMempoolSource, MempoolSource, NodeAuth, NodeCapability, NodeHealthConfig,
+    NodeSource, NodeStorageMode, SourceChainCursor, SourceChainUpdate, SourceError,
+    SourceFailureClass, TransactionBroadcaster, UPSTREAM_HEALTH_REASON_ESTIMATED_GAP_ABOVE_FLOOR,
     UPSTREAM_HEALTH_REASON_VERIFICATION_PROGRESS_BELOW_FLOOR,
     UPSTREAM_HEALTH_SOURCE_VERIFICATION_PROGRESS_FALLBACK, ZebraJsonRpcSource,
     decode_rpc_block_hash,
@@ -312,23 +313,33 @@ async fn missing_json_rpc_result_maps_to_protocol_mismatch() -> eyre::Result<()>
 
 #[tokio::test]
 async fn malformed_tip_is_a_protocol_mismatch_for_chain_reads_only() -> eyre::Result<()> {
-    let server = JsonRpcTestServer::start([method("getbestblockheightandhash")
-        .reply_with(|_| RpcReply::result(json!({ "height": "ten" })))])?;
-    let source = regtest_source(&server)?;
+    for unreadable_envelope in [false, true] {
+        let server = JsonRpcTestServer::start([method("getbestblockheightandhash").reply_with(
+            move |_| {
+                if unreadable_envelope {
+                    RpcReply::RawBody("<html>Maintenance</html>".to_owned())
+                } else {
+                    RpcReply::result(json!({ "height": "ten" }))
+                }
+            },
+        )])?;
+        let source = regtest_source(&server)?;
+        assert!(matches!(
+            source.tip_id().await,
+            Err(SourceError::SourceProtocolMismatch { .. })
+        ));
+        assert!(matches!(
+            source.probe_tip_id().await,
+            Err(SourceError::NodeUnavailable { .. })
+        ));
 
-    let error = match source.tip_id().await {
-        Ok(tip_id) => return Err(eyre!("expected tip error, got {tip_id:?}")),
-        Err(error) => error,
-    };
-
-    assert!(
-        matches!(error, SourceError::SourceProtocolMismatch { .. }),
-        "unexpected error {error:?}"
-    );
-    assert!(matches!(
-        source.probe_tip_id().await,
-        Err(SourceError::NodeUnavailable { .. })
-    ));
+        let mut events = JsonRpcMempoolSource::new(source).events().await?;
+        let event = tokio::time::timeout(Duration::from_secs(5), events.next()).await?;
+        assert!(matches!(
+            event,
+            Some(Err(SourceError::NodeUnavailable { .. }))
+        ));
+    }
     Ok(())
 }
 

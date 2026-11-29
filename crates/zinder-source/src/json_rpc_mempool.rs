@@ -27,8 +27,8 @@ use zinder_core::{MempoolEvictionReason, TransactionId, UnixTimestampMillis};
 use crate::{
     MempoolHydrationFailureReason, MempoolSource, MempoolSourceAdmissionLimits,
     MempoolSourceCapabilities, MempoolSourceEntry, MempoolSourceEvent, MempoolSourceEventStream,
-    NodeSource, SourceError, UpstreamTransactionLookup, ZebraJsonRpcSource,
-    mempool_source::MempoolSourceAdmission,
+    SourceError, UpstreamTransactionLookup, ZebraJsonRpcSource,
+    mempool_source::MempoolSourceAdmission, node_call_budget::NodeCallLane,
 };
 
 const JSON_RPC_POLLING_BACKEND_LABEL: &str = "json_rpc_polling";
@@ -219,7 +219,10 @@ async fn poll_once(
     event_sender: &mpsc::Sender<Result<MempoolSourceEvent, SourceError>>,
     certified_source_tip: Option<zinder_core::BlockId>,
 ) -> Result<PollCompletion, PollFailure> {
-    let source_tip_before = json_rpc.tip_id().await.map_err(PollFailure::Source)?;
+    let source_tip_before = json_rpc
+        .read_wallet_tip_id(NodeCallLane::Shared)
+        .await
+        .map_err(PollFailure::Source)?;
     if let Some(certified_source_tip) = certified_source_tip
         && certified_source_tip != source_tip_before
     {
@@ -302,7 +305,10 @@ async fn certify_poll_completion(
     } else {
         None
     };
-    let source_tip_after = json_rpc.tip_id().await.map_err(PollFailure::Source)?;
+    let source_tip_after = json_rpc
+        .read_wallet_tip_id(NodeCallLane::Shared)
+        .await
+        .map_err(PollFailure::Source)?;
     if source_tip_before != source_tip_after {
         return Ok(source_tip_change_outcome(
             certified_source_tip,
@@ -381,7 +387,10 @@ async fn poll_transition_batch(
         .buffer_unordered(MEMPOOL_POLL_HYDRATION_CONCURRENCY)
         .collect::<Vec<_>>()
         .await;
-    let observed_source_tip = json_rpc.tip_id().await.map_err(PollFailure::Source)?;
+    let observed_source_tip = json_rpc
+        .read_wallet_tip_id(NodeCallLane::Shared)
+        .await
+        .map_err(PollFailure::Source)?;
     if observed_source_tip != expected_source_tip {
         return Ok(PollBatchCompletion::SourceTipChanged {
             observed_source_tip,

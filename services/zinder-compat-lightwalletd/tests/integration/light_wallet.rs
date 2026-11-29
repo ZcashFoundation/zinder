@@ -923,6 +923,38 @@ async fn address_index_refusal_and_concurrent_commit_have_distinct_statuses() ->
 }
 
 #[tokio::test]
+async fn unreadable_upstream_address_txids_reply_is_unavailable() -> Result<()> {
+    let (fixture, _) = history_fixture([
+        method("getaddresstxids").reply(RpcReply::RawBody("<html>Maintenance</html>".to_owned())),
+        method("getrawtransaction").reply_with(|params| verbose_reply(&params[0], 1)),
+    ])?;
+    let status = fixture
+        .adapter
+        .get_taddress_txids(history_request(1, 1))
+        .await
+        .err()
+        .ok_or_else(|| eyre!("expected a retryable history read failure"))?;
+    assert_eq!(status.code(), Code::Unavailable);
+
+    let mut history = fixture
+        .adapter
+        .get_taddress_txids(history_request(1, 1))
+        .await?
+        .into_inner();
+    assert_eq!(
+        history.next().await.transpose()?.map(|row| row.data),
+        Some(vec![3])
+    );
+    assert_eq!(
+        history.next().await.transpose()?.map(|row| row.data),
+        Some(vec![2])
+    );
+    assert!(history.next().await.is_none());
+    assert_eq!(fixture.node.requests_for("getaddresstxids")?.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
 async fn unreadable_upstream_address_balance_reply_is_unavailable() -> Result<()> {
     let fixture = Fixture::new([
         method("getaddressutxos").reply(RpcReply::RawBody("<html>Maintenance</html>".to_owned())),

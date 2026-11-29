@@ -1876,8 +1876,11 @@ impl NodeSource for ZebraJsonRpcSource {
 }
 
 impl ZebraJsonRpcSource {
-    /// Observes the tip with the retryable wire errors used by wallet reads.
-    async fn read_wallet_tip_id(&self, lane: NodeCallLane) -> Result<BlockId, SourceError> {
+    /// Observes the tip with retryable wire errors for wallet reads and mempool fences.
+    pub(crate) async fn read_wallet_tip_id(
+        &self,
+        lane: NodeCallLane,
+    ) -> Result<BlockId, SourceError> {
         let method = JsonRpcMethod::GetWalletTip;
         let _slot = self.admit(lane, method.as_str()).await?;
         self.call_decoding_admitted::<ZebraBestBlockHeightAndHash, _>(

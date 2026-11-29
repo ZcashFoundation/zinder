@@ -41,9 +41,9 @@ use zinder_proto::external::zebra_indexer_rpc::{
 use crate::{
     ChainTipNotification, MempoolHydrationFailureReason, MempoolSource,
     MempoolSourceAdmissionLimits, MempoolSourceCapabilities, MempoolSourceEntry,
-    MempoolSourceEvent, MempoolSourceEventStream, NodeIndexerTls, NodeSource, NodeTarget,
-    SourceError, UpstreamTransactionLookup, ZebraIndexerChainTipSource,
-    ZebraIndexerChainTipSourceOptions, ZebraJsonRpcSource, mempool_source::MempoolSourceAdmission,
+    MempoolSourceEvent, MempoolSourceEventStream, NodeIndexerTls, NodeTarget, SourceError,
+    UpstreamTransactionLookup, ZebraIndexerChainTipSource, ZebraIndexerChainTipSourceOptions,
+    ZebraJsonRpcSource, mempool_source::MempoolSourceAdmission, node_call_budget::NodeCallLane,
 };
 
 const ZEBRA_INDEXER_STREAMING_BACKEND_LABEL: &str = "zebra_indexer_streaming";
@@ -520,7 +520,9 @@ async fn resnapshot_current_mempool(
     admission_limits: MempoolSourceAdmissionLimits,
     event_sender: &mpsc::Sender<Result<MempoolSourceEvent, SourceError>>,
 ) -> Result<ResnapshotOutcome, SourceError> {
-    let source_tip_before = hydration_json_rpc.tip_id().await?;
+    let source_tip_before = hydration_json_rpc
+        .read_wallet_tip_id(NodeCallLane::Shared)
+        .await?;
     let observed_at = UnixTimestampMillis::now();
     let mut transaction_ids = hydration_json_rpc
         .fetch_raw_mempool_transaction_ids()
@@ -545,7 +547,9 @@ async fn resnapshot_current_mempool(
             Ok(None) => break,
             Err(source_error) => {
                 if matches!(&source_error, SourceError::MempoolHydrationFailed { .. }) {
-                    let observed_source_tip = hydration_json_rpc.tip_id().await?;
+                    let observed_source_tip = hydration_json_rpc
+                        .read_wallet_tip_id(NodeCallLane::Shared)
+                        .await?;
                     if source_tip_before != observed_source_tip {
                         return Ok(ResnapshotOutcome::SourceTipChanged {
                             generation_source_tip: source_tip_before,
@@ -566,7 +570,9 @@ async fn resnapshot_current_mempool(
             });
         }
     }
-    let source_tip_after = hydration_json_rpc.tip_id().await?;
+    let source_tip_after = hydration_json_rpc
+        .read_wallet_tip_id(NodeCallLane::Shared)
+        .await?;
     if source_tip_before != source_tip_after {
         return Ok(ResnapshotOutcome::SourceTipChanged {
             generation_source_tip: source_tip_before,
