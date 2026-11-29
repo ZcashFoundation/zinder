@@ -68,25 +68,29 @@ Mainnet canary projected at several days.
    from canonical history that is complete from height 1. A view may add a
    payload field without a version change only when the current reader still
    decodes every older row.
-9. **Coverage is explicit and has at most two intervals.** Each registry
-   entry declares whether a view is height-local or cumulative. A
-   height-local view derives the rows for a height from that height's
-   canonical facts and the transparent outputs its inputs spend, so it can
-   build any range in any order. A cumulative view, such as the
-   transparent-address ranking, depends on every earlier height and builds
-   only upward from height 1. A view's coverage is a
+9. **Coverage is explicit, and a view's source sets its shape.** Each
+   registry entry declares one of three history dependencies. A height-local
+   view derives the rows for a height from that height's canonical facts and
+   the transparent outputs its inputs spend, so it can build any range in any
+   order. A cumulative view, such as the transparent-address ranking, depends
+   on every earlier height and builds only upward from height 1. An
+   event-derived view, such as the reorg-incident log or the mempool event
+   counts, consumes chain or mempool events rather than block contexts, so
+   canonical heights cannot rebuild it. A block-derived view's coverage is a
    `MaterializedViewCoverageIntervals` record: a tail interval that starts at
    a fixed boundary and follows the live chain, and a historical interval that
    grows upward from height 1. Each interval records its epoch, last height,
-   hash, and revision. The intervals join into one contiguous range once the
-   historical interval reaches the tail boundary. A request reads the record
-   and the rows from one snapshot, and paging cursors fail closed when that
-   fence goes stale. A response that claims completeness requires the joined
-   range through the fenced tip with a matching hash.
+   hash, and revision, and the two join into one contiguous range once the
+   historical interval reaches the tail boundary. An event-derived view's
+   coverage is the event range it applied: the first event it holds and every
+   gap it could not apply. A request reads the coverage record and the rows
+   from one snapshot, and paging cursors fail closed when that fence goes
+   stale. A response that claims completeness requires the joined range
+   through the fenced tip with a matching hash.
 10. **History builds tip-first in the background.** When a height-local view
     has no coverage, the materializer fixes its tail boundary at the canonical
     settled tip plus one and builds the tail first, so recent blocks are
-    served within minutes of the first start. It then builds the historical
+    served before any history is built. It then builds the historical
     interval upward from height 1 as bounded background work that reads
     canonical storage only and resumes after a restart. The historical build
     writes only settled heights, which never change, and the tail boundary is
@@ -98,10 +102,13 @@ Mainnet canary projected at several days.
     writer's newest published fence, reads only at that admitted fence, and
     stamps every batch with that fence's event cursor. Retained chain events
     apply in order, and a reorg reverts the replaced heights before the
-    replacement applies. The materializer holds no canonical retention lease:
-    when its cursor falls out of retention, it reverts the reorg window below
-    its newest height and rebuilds from canonical heights, which complete
-    history from height 1 permits. It schedules from the writer's reported
+    replacement applies. The materializer holds no canonical retention lease.
+    When a block-derived view's cursor falls out of retention, the
+    materializer reverts the reorg window below its newest height and
+    rebuilds from canonical heights, which complete history from height 1
+    permits. An event-derived view's expired cursor restarts it at the oldest
+    retained event, and the skipped events stay a recorded gap that no later
+    replay fills. The materializer schedules from the writer's reported
     phase: view work runs only while `IngestControl.WriterStatus` reports
     `FOLLOWING_TIP`, and pauses while the writer constructs, catches up, or
     cannot be reached.
@@ -111,9 +118,14 @@ Mainnet canary projected at several days.
     construction phase to protect: every batch publishes rows and progress
     together, so a restarted materializer resumes at its persisted cursors and
     coverage at once.
-13. **Partial history is served as partial.** A method bounded to a height or
-    time range is served when that range lies inside one covered interval,
-    and otherwise reports incomplete coverage, never zeros. A capability whose
+13. **Partial history is served as partial.** A height-bounded method is
+    complete when its range lies inside one covered interval. A time-bounded
+    method is complete only over the joined range, because block timestamps
+    are not monotonic in height: a block outside the covered intervals can
+    carry a timestamp inside the requested window. Before the intervals join,
+    a time-bounded response returns the rows it holds and reports incomplete
+    coverage. An event-derived method reports the gaps its range crosses. No
+    method reports missing coverage as zeros. A capability whose
     responses claim completeness, such as `explorer.transaction.history_v2`
     or the address ranking, is advertised only while the view's joined range
     reaches the fenced tip. `ServerInfo` reports each view's intervals.
@@ -209,12 +221,17 @@ The mechanism, the bundled views, and the rebuild procedure are in
   upward walk keeps warm.
 - **Schedule from canonical storage alone.** Persisted evidence shows the
   writer's fence, not whether it is catching up.
+- **Treat time coverage as height coverage.** Block timestamps are not
+  monotonic in height, so a time window whose endpoints fall in the tail can
+  still match an uncovered historical block.
 
 ## Revision history
 
 - 2026-11-29. Decisions 1, 11, and 12 move the writer into the
   `zinder-materializer` process with its own canonical secondary, phase-based
   scheduling, and store ownership. Decisions 9 and 10 replace single-range
-  coverage with tip-first tail and historical intervals, and decisions 13 and
-  14 define partial-history advertisement and canonical fee facts.
+  coverage with tip-first tail and historical intervals for block-derived
+  views and event ranges with gaps for event-derived views, and decisions 13
+  and 14 define partial-history advertisement, time-bounded completeness, and
+  canonical fee facts.
 - 2026-11-24. Decision 7 specifies the format 1 container and binary transparent transaction IDs.
