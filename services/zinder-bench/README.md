@@ -1619,10 +1619,12 @@ compares `combined_seconds` with the lifecycle's `total_seconds` less its
 wallet cold validation (`combined-canonical-plus-wallet-seconds`) and passes
 at 4 times or less.
 
-After the durable `CHECKPOINT`, the build runs `VACUUM (FREEZE)` on its tables
-and a second `CHECKPOINT`, outside the compared build. The build loads the
-chain in one transaction, so insert-triggered autovacuum would otherwise
-vacuum its large tables later, on the database CPUs that attach runs measure.
+The build creates its tables with autovacuum off. Its `COPY` commits before
+the indexes are built, so insert-triggered autovacuum would otherwise scan the
+loaded tables during the compared index build. After the durable
+`CHECKPOINT`, the build turns autovacuum back on, runs `VACUUM (FREEZE)` on
+its tables, and runs a second `CHECKPOINT`, outside the compared build, so
+that vacuum does not run later on the database CPUs that attach runs measure.
 Every database copy then starts with frozen, all-visible pages.
 `timings.post_build_vacuum_seconds` and
 `build_comparison.excluded_postgres_post_build_vacuum_seconds` record its

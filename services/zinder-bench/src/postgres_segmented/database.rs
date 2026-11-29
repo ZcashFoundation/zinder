@@ -182,13 +182,15 @@ pub async fn run_durable_checkpoint(client: &Client) -> Result<bool, BenchError>
     }
 }
 
-/// Freezes every table the build wrote with `VACUUM (FREEZE)`, then runs a
-/// second `CHECKPOINT` so the vacuum's WAL leaves crash recovery.
+/// Re-enables autovacuum on every table the build wrote and freezes them with
+/// `VACUUM (FREEZE)`, then runs a second `CHECKPOINT` so the vacuum's WAL
+/// leaves crash recovery.
 ///
-/// The build loads the chain in one transaction, so insert-triggered
-/// autovacuum would otherwise vacuum its large tables later, on the same
-/// database CPUs that attach runs measure. A frozen build also gives every
-/// database copy all-visible pages, so readers set no hint bits.
+/// The build creates its tables with autovacuum off, so insert-triggered
+/// autovacuum stays out of the compared build; this vacuum does that work, so
+/// it does not run later on the same database CPUs that attach runs measure.
+/// A frozen build also gives every database copy all-visible pages, so readers
+/// set no hint bits.
 pub async fn vacuum_built_schema(client: &Client, schema_name: &str) -> Result<(), BenchError> {
     let schema = super::schema::validate_schema_name(schema_name)?;
     let tables: Vec<String> = client
@@ -214,6 +216,17 @@ pub async fn vacuum_built_schema(client: &Client, schema_name: &str) -> Result<(
         .batch_execute("SELECT pg_stat_force_next_flush()")
         .await
         .map_err(|err| postgres_error("flushing build statistics before VACUUM", &err))?;
+    let reset_autovacuum = tables
+        .iter()
+        .map(|table| {
+            format!("ALTER TABLE {table} RESET (autovacuum_enabled, toast.autovacuum_enabled);")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    client
+        .batch_execute(&reset_autovacuum)
+        .await
+        .map_err(|err| postgres_error("re-enabling autovacuum on built tables", &err))?;
     client
         .batch_execute(&format!("VACUUM (FREEZE) {}", tables.join(", ")))
         .await

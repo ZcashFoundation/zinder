@@ -69,6 +69,11 @@ pub fn validate_schema_name(schema_name: &str) -> Result<&str, BenchError> {
 
 /// Builds DDL statements that create an isolated schema and unindexed bulk-load
 /// tables with `BYTEA STORAGE EXTERNAL` enabled on settled segments and live tail blobs.
+///
+/// Autovacuum stays off for every table until the post-build `VACUUM (FREEZE)`
+/// resets it. The bulk `COPY` commits before the indexes are built, so
+/// otherwise insert-triggered autovacuum scans the loaded tables during the
+/// compared index build until each index build cancels it.
 pub fn build_create_schema_sql(schema_name: &str) -> Result<String, BenchError> {
     let schema = validate_schema_name(schema_name)?;
     Ok([
@@ -76,8 +81,28 @@ pub fn build_create_schema_sql(schema_name: &str) -> Result<String, BenchError> 
         create_settled_segment_table_sql(schema),
         create_canonical_tail_and_index_tables_sql(schema),
         create_mempool_and_wallet_tables_sql(schema),
+        disable_build_autovacuum_sql(schema),
     ]
     .join("\n"))
+}
+
+fn disable_build_autovacuum_sql(schema: &str) -> String {
+    format!(
+        r"
+DO $$
+DECLARE
+    built_table TEXT;
+BEGIN
+    FOR built_table IN
+        SELECT format('%I.%I', schemaname, tablename) FROM pg_tables WHERE schemaname = '{schema}'
+    LOOP
+        EXECUTE 'ALTER TABLE ' || built_table
+            || ' SET (autovacuum_enabled = false, toast.autovacuum_enabled = false)';
+    END LOOP;
+END
+$$;
+"
+    )
 }
 
 fn create_core_control_tables_sql(schema: &str) -> String {
@@ -412,6 +437,24 @@ mod tests {
         assert!(finalize_sql.contains("transaction_location_height_idx"));
         assert!(finalize_sql.contains("wallet_utxo_script_unspent_idx"));
         assert!(analyze_sql.contains("ANALYZE zinder_bench_segmented.wallet_address_tx"));
+        Ok(())
+    }
+
+    #[test]
+    fn generated_ddl_disables_autovacuum_on_every_built_table_after_creating_it()
+    -> Result<(), BenchError> {
+        let create_sql = build_create_schema_sql(DEFAULT_POSTGRES_SEGMENTED_SCHEMA)?;
+        let disable = create_sql
+            .find("autovacuum_enabled = false, toast.autovacuum_enabled = false")
+            .ok_or_else(|| BenchError::invalid_argument("create SQL keeps autovacuum enabled"))?;
+        let last_table = create_sql
+            .rfind("CREATE TABLE")
+            .ok_or_else(|| BenchError::invalid_argument("create SQL creates no table"))?;
+        assert!(
+            last_table < disable,
+            "autovacuum is disabled before every table exists"
+        );
+        assert!(create_sql.contains("WHERE schemaname = 'zinder_bench_segmented'"));
         Ok(())
     }
 }
