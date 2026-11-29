@@ -225,77 +225,158 @@ fn explorer_freshness(
     }
 }
 
+/// Whether, and how far, the views are on the chain a response reports.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ViewAdmission {
+    /// The views end on the reported chain, at or below its tip.
+    OnReportedChain,
+    /// The views extend past the reported tip and hold that tip at its
+    /// height, so only their rows at or below it are on the reported chain.
+    AheadOfReportedTip,
+    /// Membership could not be established.
+    NotEstablished,
+}
+
 /// Builds the freshness of a response that serves view rows as data of the
-/// chain `chain_epoch` reports, and admits the views only while they are on
+/// chain `chain_epoch` reports, admitting the views only while they end on
 /// that chain.
 ///
-/// This is the view admission every handler that serves view rows as
-/// current-chain data shares. The adapter's view watch, taken before the
-/// handler's first view read and confirmed after its last, refuses a response
-/// whose reads spanned a replay write; this function refuses one whose views
-/// are not on the reported chain. Neither depends on the materializer having
-/// written, or the Explorer having observed, a replay-stop marker.
+/// This is the view admission every such handler shares. The adapter's view
+/// watch, taken before the handler's first view read and confirmed after its
+/// last, refuses a response whose reads spanned a view write; this function
+/// refuses one whose views are not on the reported chain, including views
+/// ahead of its tip, whose higher rows the reported chain cannot vouch for.
+/// Neither depends on the materializer having written, or the Explorer having
+/// observed, a replay-stop marker.
 pub(crate) async fn admitted_view_freshness(
     materialized_view_store: &MaterializedViewStore,
     capability_version: &'static str,
     chain_epoch: wallet::ChainEpoch,
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
 ) -> Result<ExplorerFreshness, Status> {
-    let freshness = build_explorer_freshness(
-        Some(materialized_view_store),
-        capability_version,
-        Some(chain_epoch.clone()),
-        0,
-    )?;
-    if views_on_reported_chain(materialized_view_store, &chain_epoch, wallet_client).await? {
-        return Ok(freshness);
+    match view_admission(materialized_view_store, &chain_epoch, wallet_client).await? {
+        ViewAdmission::OnReportedChain => build_explorer_freshness(
+            Some(materialized_view_store),
+            capability_version,
+            Some(chain_epoch),
+            0,
+        ),
+        admission @ (ViewAdmission::AheadOfReportedTip | ViewAdmission::NotEstablished) => {
+            Err(view_admission_refused(capability_version, admission))
+        }
     }
-    Err(ExplorerError::upstream_unreachable(format!(
-        "{capability_version} is unavailable because the materialized views are not on the \
-         chain the response reports; retry once they catch up"
-    ))
-    .into())
 }
 
-/// Returns whether the views' newest block is on the chain `chain_epoch`
+/// Like [`admitted_view_freshness`], for a handler that reads only rows at or
+/// below the reported tip's height: views ahead of that tip are admitted too,
+/// and the freshness reports the reported tip as the views' indexed tip,
+/// because that is the state the response's rows describe.
+pub(crate) async fn fenced_view_freshness(
+    materialized_view_store: &MaterializedViewStore,
+    capability_version: &'static str,
+    chain_epoch: wallet::ChainEpoch,
+    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+) -> Result<ExplorerFreshness, Status> {
+    let admission = view_admission(materialized_view_store, &chain_epoch, wallet_client).await?;
+    if admission == ViewAdmission::NotEstablished {
+        return Err(view_admission_refused(capability_version, admission));
+    }
+    let fence_height = chain_epoch.visible_tip.as_ref().map(|tip| tip.height);
+    let mut freshness = build_explorer_freshness(
+        Some(materialized_view_store),
+        capability_version,
+        Some(chain_epoch),
+        0,
+    )?;
+    if admission == ViewAdmission::AheadOfReportedTip
+        && let (Some(chain_view), Some(fence_height)) =
+            (freshness.chain_view.as_mut(), fence_height)
+    {
+        chain_view.indexed_tip = read_indexed_tip_at(materialized_view_store, fence_height)?;
+    }
+    Ok(freshness)
+}
+
+fn view_admission_refused(capability_version: &'static str, admission: ViewAdmission) -> Status {
+    let reason = if admission == ViewAdmission::AheadOfReportedTip {
+        "the materialized views are ahead of the chain the response reports"
+    } else {
+        "the materialized views are not on the chain the response reports"
+    };
+    ExplorerError::upstream_unreachable(format!(
+        "{capability_version} is unavailable because {reason}; retry once they agree"
+    ))
+    .into()
+}
+
+/// Returns whether, and how far, the views are on the chain `chain_epoch`
 /// reports.
 ///
 /// Heights alone cannot tell a lagging view from a displaced one, so the
-/// block is checked by hash: directly at the reported tip's height, through
-/// `WalletQuery.BlockIdBySelector` pinned to that epoch below it, and, for
-/// views ahead of the reported tip, by requiring the views' own block at the
-/// reported tip's height to be that tip, so every row the views hold extends
-/// the reported chain. Views with no block yet hold no rows to refuse. A
-/// membership the epoch cannot answer counts as not established.
+/// views' newest block is checked by hash: directly at the reported tip's
+/// height, through `WalletQuery.BlockIdBySelector` pinned to that epoch below
+/// it, and, for views ahead of the reported tip, through the views' own block
+/// at the tip's height, which only vouches for rows at or below it. Views with
+/// no block yet hold no rows to refuse.
+pub(crate) async fn view_admission(
+    materialized_view_store: &MaterializedViewStore,
+    chain_epoch: &wallet::ChainEpoch,
+    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+) -> Result<ViewAdmission, Status> {
+    let Some(indexed) = read_indexed_tip(materialized_view_store)?.and_then(|tip| tip.tip) else {
+        return Ok(ViewAdmission::OnReportedChain);
+    };
+    let established = |on_chain: bool| {
+        if on_chain {
+            ViewAdmission::OnReportedChain
+        } else {
+            ViewAdmission::NotEstablished
+        }
+    };
+    Ok(match chain_epoch.visible_tip.as_ref() {
+        None => ViewAdmission::NotEstablished,
+        Some(visible) if indexed.height == visible.height => {
+            established(indexed.hash == visible.hash)
+        }
+        Some(visible) if indexed.height > visible.height => {
+            let holds_tip = read_indexed_tip_at(materialized_view_store, visible.height)?
+                .and_then(|tip| tip.tip)
+                .is_some_and(|tip| tip.hash == visible.hash);
+            if holds_tip {
+                ViewAdmission::AheadOfReportedTip
+            } else {
+                ViewAdmission::NotEstablished
+            }
+        }
+        Some(_) => established(
+            epoch_block(
+                wallet_client,
+                chain_epoch,
+                block_selector::Selector::Height(indexed.height),
+            )
+            .await
+            .is_ok_and(|block| encode_rpc_block_hash_hex(block.hash) == indexed.hash),
+        ),
+    })
+}
+
+/// Returns whether the views end on the chain `chain_epoch` reports, at or
+/// below its tip.
 pub(crate) async fn views_on_reported_chain(
     materialized_view_store: &MaterializedViewStore,
     chain_epoch: &wallet::ChainEpoch,
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
 ) -> Result<bool, Status> {
-    let Some(indexed) = read_indexed_tip(materialized_view_store)?.and_then(|tip| tip.tip) else {
-        return Ok(true);
-    };
-    Ok(match chain_epoch.visible_tip.as_ref() {
-        None => false,
-        Some(visible) if indexed.height == visible.height => indexed.hash == visible.hash,
-        Some(visible) if indexed.height > visible.height => {
-            read_block_summary_hash(materialized_view_store, visible.height)?.as_deref()
-                == Some(visible.hash.as_str())
-        }
-        Some(_) => epoch_block(
-            wallet_client,
-            chain_epoch,
-            block_selector::Selector::Height(indexed.height),
-        )
-        .await
-        .is_ok_and(|block| encode_rpc_block_hash_hex(block.hash) == indexed.hash),
-    })
+    Ok(
+        view_admission(materialized_view_store, chain_epoch, wallet_client).await?
+            == ViewAdmission::OnReportedChain,
+    )
 }
 
-fn read_block_summary_hash(
+fn read_indexed_tip_at(
     materialized_view_store: &MaterializedViewStore,
     height: u32,
-) -> Result<Option<String>, Status> {
+) -> Result<Option<IndexedTip>, Status> {
     let Some(payload) = materialized_view_store
         .get_consumer(
             BLOCK_SUMMARY_COLUMN_FAMILY,
@@ -305,7 +386,7 @@ fn read_block_summary_hash(
     else {
         return Ok(None);
     };
-    Ok(decode_indexed_tip(&payload)?.tip.map(|tip| tip.hash))
+    decode_indexed_tip(&payload).map(Some)
 }
 
 /// Returns true when the materialized-view indexed tip is the visible tip of the

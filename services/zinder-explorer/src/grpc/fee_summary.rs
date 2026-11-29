@@ -26,7 +26,7 @@ use zinder_runtime::AuthenticatedChannel;
 use super::chain_epoch::resolve_chain_epoch;
 use super::error::ExplorerError;
 use super::freshness::{
-    UpstreamObservationCache, admitted_view_freshness, attach_upstream_observation,
+    UpstreamObservationCache, attach_upstream_observation, fenced_view_freshness,
 };
 
 /// Hard cap on the blocks one `FeeSummary` request aggregates.
@@ -44,13 +44,15 @@ pub(crate) async fn query_fee_summary(
 ) -> Result<Response<FeeSummaryResponse>, Status> {
     let inner = request.into_inner();
     validate_range(inner.start_height, inner.end_height)?;
-    let aggregate = aggregate_block_summaries(
-        materialized_view_store,
-        inner.start_height,
-        inner.end_height,
-    )?;
     let chain_epoch = resolve_chain_epoch(wallet_client, None).await?;
-    let freshness = admitted_view_freshness(
+    // Only blocks at or below the reported tip are on the reported chain.
+    let end_height = chain_epoch
+        .visible_tip
+        .as_ref()
+        .map_or(inner.end_height, |tip| inner.end_height.min(tip.height));
+    let aggregate =
+        aggregate_block_summaries(materialized_view_store, inner.start_height, end_height)?;
+    let freshness = fenced_view_freshness(
         materialized_view_store,
         EXPLORER_FEE_SUMMARY_V1,
         chain_epoch,

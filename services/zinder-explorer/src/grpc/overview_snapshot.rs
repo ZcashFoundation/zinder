@@ -48,7 +48,7 @@ use zinder_runtime::AuthenticatedChannel;
 
 use super::error::ExplorerError;
 use super::freshness::{
-    UpstreamObservationCache, admitted_view_freshness, attach_upstream_observation,
+    UpstreamObservationCache, attach_upstream_observation, fenced_view_freshness,
 };
 use super::mempool::{MAX_MEMPOOL_SNAPSHOT_ENTRIES_PER_REQUEST, drain_wallet_mempool_snapshot};
 use super::mempool_event_counts::{clamp_window, read_mempool_event_counts};
@@ -92,13 +92,16 @@ pub(crate) async fn query_overview_snapshot(
     let tip_block_time_unix_seconds = recent_blocks
         .first()
         .map_or(0, |summary| summary.block_time_unix_seconds);
-    let recent_transactions =
-        read_recent_transactions(materialized_view_store, limits.recent_transactions)?;
+    let recent_transactions = read_recent_transactions(
+        materialized_view_store,
+        anchor.tip_height,
+        limits.recent_transactions,
+    )?;
     let mempool_events =
         read_mempool_event_counts(materialized_view_store, limits.mempool_window_seconds)?;
     let mempool = aggregate_mempool_summary(wallet_client).await?;
     let available_value_pools = read_value_pools(wallet_client).await?;
-    let mut freshness = admitted_view_freshness(
+    let mut freshness = fenced_view_freshness(
         materialized_view_store,
         EXPLORER_OVERVIEW_SNAPSHOT_V1,
         anchor.chain_epoch,
@@ -292,11 +295,17 @@ fn aggregate_fee_summary(records: &[BlockSummaryRecord], limit: u32) -> Overview
     }
 }
 
+/// Reads the newest transactions at or below `through_height`, the reported
+/// tip, which bounds the rows the reported chain vouches for.
 fn read_recent_transactions(
     materialized_view_store: &MaterializedViewStore,
+    through_height: u32,
     limit: u32,
 ) -> Result<Vec<TransactionHistoryEntry>, Status> {
-    let start_key = [0u8; zinder_materialized_views::TRANSACTION_HISTORY_KEY_LEN];
+    let start_key = zinder_materialized_views::TransactionHistoryConsumer::key_for_row(
+        BlockHeight::new(through_height),
+        0,
+    );
     let end_key = [0xFFu8; zinder_materialized_views::TRANSACTION_HISTORY_KEY_LEN];
     let cap = usize::try_from(limit).unwrap_or(MAX_RECENT_TRANSACTIONS_LIMIT as usize);
     let rows = materialized_view_store

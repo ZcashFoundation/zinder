@@ -36,7 +36,7 @@ use super::clamp_max_entries;
 use super::error::ExplorerError;
 use super::freshness::{
     UpstreamObservationCache, admitted_view_freshness, attach_upstream_observation,
-    build_explorer_freshness, indexed_tip_matches_chain_epoch,
+    indexed_tip_matches_chain_epoch,
 };
 
 const DEFAULT_HISTORY_PAGE_SIZE: u32 = 64;
@@ -169,14 +169,17 @@ pub(crate) async fn query_value_pool_flow_events_in_range(
         if observed_chain_epoch != chain_epoch {
             continue;
         }
+        // The method promises canonical events; the completeness flag below
+        // describes coverage only, so displaced views are refused outright.
         let freshness = attach_upstream_observation(
             upstream_observation_cache,
-            build_explorer_freshness(
-                Some(materialized_view_store),
+            admitted_view_freshness(
+                materialized_view_store,
                 EXPLORER_VALUE_POOL_FLOW_EVENTS_IN_RANGE_V1,
-                Some(chain_epoch.clone()),
-                0,
-            )?,
+                chain_epoch.clone(),
+                wallet_client,
+            )
+            .await?,
         )
         .await;
         let requested_range_complete =
