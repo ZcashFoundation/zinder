@@ -96,6 +96,7 @@ CREATE TABLE {schema}.schema_meta (
     settled_segment_blocks BIGINT NOT NULL CHECK (settled_segment_blocks > 0),
     live_tail_max_blocks BIGINT NOT NULL CHECK (live_tail_max_blocks > 0),
     completed BOOLEAN NOT NULL DEFAULT FALSE,
+    build_report_validated BOOLEAN NOT NULL DEFAULT FALSE,
     first_height BIGINT NOT NULL,
     settled_tip_height BIGINT,
     canonical_tip_height BIGINT NOT NULL,

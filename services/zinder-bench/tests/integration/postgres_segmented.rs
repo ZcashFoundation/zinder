@@ -41,6 +41,7 @@ use zinder_bench::{
         tip_follow::{TipAdvanceTarget, TipFollowParameters, TipFollowState},
         wallet_projection::ProvisionalWalletProjection,
     },
+    range_streaming::{RANGE_STREAMING_WARM_CACHE_TREATMENT, RangeStreamingSummary},
     report::{
         FixtureSummary, PostgresSegmentedReportInputs, PostgresSegmentedRuntimeEvidence,
         PostgresSegmentedStreamingBaselineInput, build_postgres_segmented_storage_report,
@@ -63,6 +64,8 @@ use crate::common::regtest_activation_records;
 mod attach;
 
 const DATABASE_URL_ENV: &str = "ZINDER_TEST_POSTGRES_DATABASE_URL";
+/// Default PostgreSQL WAL segment size, which the CI servers keep.
+const WAL_SEGMENT_BYTES: u64 = 16 * 1024 * 1024;
 const READER_DATABASE_URL_ENV: &str = "ZINDER_TEST_POSTGRES_READER_DATABASE_URL";
 
 const REGTEST_BLOCK_1: &str =
@@ -285,11 +288,18 @@ fn assert_compact_segmented_run(
     assert!(seg_run.preparation.commitment_tree_hashing);
     assert_eq!(seg_run.preparation.timers.blocks, 12);
     assert_eq!(
-        seg_run.footprint.total_storage_bytes_with_retained_wal,
+        seg_run.footprint.total_storage_bytes_with_recovery_wal,
         seg_run
             .footprint
-            .retained_wal_bytes
+            .recovery_wal_bytes
             .map(|wal| seg_run.footprint.total_storage_bytes + wal)
+    );
+    // Recovery WAL counts whole segments, never the recycled ones `pg_wal` keeps.
+    assert!(
+        seg_run
+            .footprint
+            .recovery_wal_bytes
+            .is_some_and(|wal| wal > 0 && wal % WAL_SEGMENT_BYTES == 0)
     );
     assert!(seg_run.timings.wallet_copy_seconds <= seg_run.timings.bulk_copy_seconds);
     assert!(seg_run.timings.wallet_finalize_seconds <= seg_run.timings.finalize_seconds);
@@ -550,6 +560,30 @@ fn bare_report_inputs(
     }
 }
 
+/// A warm `RocksDB` baseline over the same range that streamed half as fast.
+fn half_rate_streaming_baseline(
+    fixture_summary: &FixtureSummary,
+    streamed: &RangeStreamingSummary,
+    oracle: CompactBlockRangeOutputEvidence,
+) -> PostgresSegmentedStreamingBaselineInput {
+    PostgresSegmentedStreamingBaselineInput {
+        fixture_manifest_sha256: fixture_summary.digest_sha256.clone(),
+        full_blocks: false,
+        start_height: streamed.start_height,
+        end_height: streamed.end_height,
+        reader_count: streamed.reader_count,
+        chunk_blocks: streamed.chunk_blocks,
+        per_reader_blocks_per_second_mean: streamed.per_reader_blocks_per_second_mean / 2.0,
+        per_reader_bytes_per_second_mean: streamed.per_reader_bytes_per_second_mean / 2.0,
+        output_block_count: oracle.block_count,
+        output_digest_sha256: oracle.digest_sha256,
+        cache_treatment: RANGE_STREAMING_WARM_CACHE_TREATMENT.to_owned(),
+        cpu_limit_cores: None,
+        memory_limit_bytes: None,
+        report_sha256: "66".repeat(32),
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires a fresh disposable PostgreSQL database"]
 async fn postgres_segmented_streams_a_contiguous_range_matching_the_fixture_oracle() -> Result<()> {
@@ -604,21 +638,12 @@ async fn postgres_segmented_streams_a_contiguous_range_matching_the_fixture_orac
 
     let manifest = FixtureManifest::read(fixture_dir.path())?;
     let fixture_summary = FixtureSummary::try_from(&manifest)?;
-    let streaming_baseline = PostgresSegmentedStreamingBaselineInput {
-        fixture_manifest_sha256: fixture_summary.digest_sha256.clone(),
-        full_blocks: false,
-        start_height: 2,
-        end_height: 12,
-        reader_count: 3,
-        chunk_blocks: 4,
-        per_reader_blocks_per_second_mean: streamed.per_reader_blocks_per_second_mean / 2.0,
-        per_reader_bytes_per_second_mean: streamed.per_reader_bytes_per_second_mean / 2.0,
-        output_block_count: oracle.block_count,
-        output_digest_sha256: oracle.digest_sha256,
-        report_sha256: "66".repeat(32),
-    };
     let mut inputs = bare_report_inputs(run);
-    inputs.streaming_baseline = Some(streaming_baseline);
+    inputs.streaming_baseline = Some(half_rate_streaming_baseline(
+        &fixture_summary,
+        &streamed,
+        oracle,
+    ));
     let report = build_postgres_segmented_storage_report(fixture_summary, inputs);
     report.validate()?;
     let gate = &report

@@ -26,6 +26,13 @@ use crate::latency::LatencyPercentilesMillis;
 /// range `zinder-query` serves in one request.
 pub const DEFAULT_RANGE_STREAMING_CHUNK_BLOCKS: u32 = 1_000;
 
+/// Cache treatment of a measurement that starts right after one complete read
+/// of the range, which leaves each engine's caches as warm as they can hold.
+pub const RANGE_STREAMING_WARM_CACHE_TREATMENT: &str = "warm-after-full-read";
+/// Cache treatment of a measurement that starts on freshly opened readers
+/// without a preceding full read.
+pub const RANGE_STREAMING_AS_OPENED_CACHE_TREATMENT: &str = "as-opened";
+
 /// Range, reader count, and chunk size for one streaming measurement.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RangeStreamingPlan {

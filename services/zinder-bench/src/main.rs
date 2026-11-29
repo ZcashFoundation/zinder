@@ -888,6 +888,30 @@ mod tests {
             Cli::try_parse_from(base.into_iter().chain(["--streaming-readers", "4"])).is_err(),
             "--streaming-readers requires --streaming-start-height"
         );
+        assert!(
+            Cli::try_parse_from(base.into_iter().chain([
+                "--streaming-start-height",
+                "419200",
+                "--streaming-warm-up",
+                "--trial-id",
+                "trial-01",
+                "--runner-id",
+                "runner-01",
+                "--cpu-limit-cores",
+                "7.5",
+                "--memory-limit-bytes",
+                "16642998272",
+                "--storage-class",
+                "local-nvme",
+                "--image-reference",
+                "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            ]))
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(base.into_iter().chain(["--streaming-warm-up"])).is_err(),
+            "--streaming-warm-up requires --streaming-start-height"
+        );
         Ok(())
     }
 

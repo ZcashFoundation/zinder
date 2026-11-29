@@ -38,7 +38,7 @@ pub(crate) struct ReadStoreArgs {
     secondary_root: PathBuf,
     /// Exact source revision of the measured binary.
     #[arg(long)]
-    software_revision: String,
+    pub(crate) software_revision: String,
     /// Persisted canonical replacement depth.
     #[arg(long, default_value_t = zinder_store::DEFAULT_REORG_WINDOW_BLOCKS)]
     supported_reorg_depth: u32,
@@ -161,24 +161,6 @@ impl ReadStoreArgs {
         fs::create_dir(&store.secondary_root)
             .map_err(|source| BenchError::io(&store.secondary_root, source))?;
         Ok((store, environment))
-    }
-}
-
-#[cfg(test)]
-impl ReadEnvironment {
-    /// Builds an environment for a test store without a fixture manifest.
-    pub(crate) fn for_tests(store: &ReadStore) -> Self {
-        Self {
-            software_revision: "test".to_owned(),
-            fixture_manifest_digest_sha256: "00".repeat(32),
-            canonical_store: store.primary.clone(),
-            build: BuildProvenance::of_this_binary(),
-            host_cpu_model: None,
-            statistics_level: store.budget.statistics_level.as_str(),
-            preferred_io_mode: store.budget.preferred_io_mode.as_str(),
-            page_cache_eviction: page_cache_eviction_label(store.evict_page_cache),
-            block_cache_bytes: store.budget.block_cache_bytes,
-        }
     }
 }
 

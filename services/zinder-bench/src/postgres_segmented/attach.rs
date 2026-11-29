@@ -2,7 +2,7 @@
 //!
 //! A build run with `--tip-follow-blocks 0` leaves a completed schema whose
 //! `schema_meta` names the build fixture manifest digest, tip, and sequence
-//! digest. An attach run replays a separate tip fixture that starts at the
+//! digest, and marks it `build_report_validated` once its report validates. An attach run replays a separate tip fixture that starts at the
 //! next height. It refuses any schema that is not that exact, unused build,
 //! reloads the writer state from the database (live-tail blocks, unspent
 //! wallet outputs, row totals, and the writer fence), and seeds the commitment
@@ -29,7 +29,8 @@ use crate::fixture::FixtureManifest;
 
 use super::database::{
     candidate_error, connect_postgres, i64_to_u32, i64_to_u64, measure_wal_lsn, postgres_error,
-    read_server_settings, u32_to_i64, validate_required_posture,
+    read_build_recorded_at_unix_micros, read_server_settings, u32_to_i64,
+    validate_required_posture,
 };
 use super::loader::{
     BulkLoadTimings, BulkStreamOutcome, acquire_post_finalize_writer_term, insert_subtree_roots,
@@ -142,6 +143,8 @@ pub(super) async fn attach_built_schema(
     validate_required_posture(&server_settings)?;
     let schema = config.schema_name.as_str();
     require_completed_build(&writer_conn.client, config, &build).await?;
+    let build_recorded_at_unix_micros =
+        read_build_recorded_at_unix_micros(&writer_conn.client, schema).await?;
     require_tip_checkpoint(&writer_conn.client, schema, &build, &predecessor).await?;
     let state = read_persisted_build_state(&writer_conn.client, schema, &build).await?;
     let initial_tail = load_live_tail(
@@ -175,6 +178,7 @@ pub(super) async fn attach_built_schema(
     let session = BulkSessionOutcome {
         writer_conn,
         server_settings,
+        build_recorded_at_unix_micros,
         bulk_stream: BulkStreamOutcome {
             timings: BulkLoadTimings::default(),
             initial_tail,
@@ -263,7 +267,8 @@ async fn require_completed_build(
         .query_one(
             &format!(
                 "SELECT contract_identity, schema_version, full_blocks, max_segment_bytes,
-                        settled_segment_blocks, live_tail_max_blocks, completed, first_height,
+                        settled_segment_blocks, live_tail_max_blocks,
+                        completed AND build_report_validated, first_height,
                         canonical_tip_height, canonical_tip_hash, expected_sequence_digest,
                         fixture_manifest_sha256
                  FROM {schema}.schema_meta WHERE singleton"
@@ -341,7 +346,7 @@ fn require_matching_build(
     }
     if !meta.get::<_, bool>(6) {
         return Err(candidate_error(
-            "attached schema is not a completed build: its build did not finish, or an attach run already used it",
+            "attached schema is not a completed build: its build did not finish or its report did not validate, or an attach run already used it",
         ));
     }
     Ok(())
@@ -513,9 +518,9 @@ async fn claim_build(
     let claimed = client
         .execute(
             &format!(
-                "UPDATE {schema}.schema_meta SET completed = FALSE
-                 WHERE singleton AND completed AND canonical_tip_height = $1
-                   AND fixture_manifest_sha256 = $2"
+                "UPDATE {schema}.schema_meta SET completed = FALSE, build_report_validated = FALSE
+                 WHERE singleton AND completed AND build_report_validated
+                   AND canonical_tip_height = $1 AND fixture_manifest_sha256 = $2"
             ),
             &[
                 &u32_to_i64(build.tip.height.value()),

@@ -34,12 +34,12 @@ use phase_log::PhaseLog;
 
 use database::{
     PostgresConnection, WalLsn, close_postgres, connect_postgres, measure_wal_lsn,
-    read_server_settings, reject_existing_schema, run_durable_checkpoint,
-    validate_required_posture, wal_bytes_delta,
+    read_build_recorded_at_unix_micros, read_server_settings, reject_existing_schema,
+    run_durable_checkpoint, validate_required_posture, wal_bytes_delta,
 };
 use loader::{
     BulkStreamConfig, BulkStreamOutcome, WriterFenceHandle, execute_streaming_bulk_load,
-    mark_schema_completed,
+    mark_schema_build_report_validated, mark_schema_completed,
 };
 use preparation::{
     CheckpointPolicy, PreparationTimers, StreamingPrepareState, seed_commitment_trees,
@@ -249,6 +249,9 @@ pub struct PostgresSegmentedRunReport {
     /// Sequence digest over only the blocks this run prepared: the whole
     /// chain for a build run, the tip fixture for an attach run.
     pub run_sequence_digest_hex: String,
+    /// `schema_meta.recorded_at` of the build, in Unix microseconds: this
+    /// run's own for a build run, the continued build's for an attach run.
+    pub build_recorded_at_unix_micros: i64,
 }
 
 /// Block preparation settings and stage timings recorded for a run.
@@ -278,6 +281,7 @@ struct PreparedSourceInputs {
 struct BulkSessionOutcome {
     writer_conn: PostgresConnection,
     server_settings: PostgresServerSettings,
+    build_recorded_at_unix_micros: i64,
     bulk_stream: BulkStreamOutcome,
     wal_after_bulk: WalLsn,
     bulk_wal_bytes: u64,
@@ -344,9 +348,14 @@ pub async fn run_postgres_segmented_benchmark(
             "live_tail_blocks_verified": validation.live_tail_blocks_verified,
         }),
     )?;
+    // An attach run streams its build's range, the range the RocksDB store
+    // built from the same build fixture holds.
+    let streamed_tip = attached_build
+        .as_ref()
+        .map_or(tip_outcome.tip_height, |build| build.build_tip_height);
     let streaming_started = Instant::now();
     let range_streaming =
-        run_configured_range_streaming(&config, prepared.network, tip_outcome.tip_height).await?;
+        run_configured_range_streaming(&config, prepared.network, streamed_tip).await?;
     let range_streaming_duration = streaming_started.elapsed();
     if let Some(streamed) = range_streaming.as_ref() {
         phase_log.record("range_streaming", serde_json::to_value(streamed)?)?;
@@ -428,7 +437,8 @@ fn footprint_details(footprint: &StorageFootprintSummary) -> serde_json::Value {
         "canonical_storage_bytes": footprint.canonical_storage_bytes,
         "wallet_storage_bytes": footprint.wallet_storage_bytes,
         "total_storage_bytes": footprint.total_storage_bytes,
-        "retained_wal_bytes": footprint.retained_wal_bytes,
+        "recovery_wal_bytes": footprint.recovery_wal_bytes,
+        "pg_wal_directory_bytes": footprint.pg_wal_directory_bytes,
         "bulk_wal_bytes": footprint.bulk_wal_bytes,
         "tip_follow_wal_bytes": footprint.tip_follow_wal_bytes,
         "live_tail_rows": footprint.live_tail_rows,
@@ -523,7 +533,7 @@ async fn open_streaming_source(
             "--concurrent-readers must be 0 when fewer than 2 tip-follow blocks are configured (no contended tip-follow phase)",
         ));
     }
-    if tip_count > 0 && config.range_streaming.is_some() {
+    if build_manifest.is_none() && tip_count > 0 && config.range_streaming.is_some() {
         return Err(BenchError::invalid_argument(
             "range streaming in a build run requires --tip-follow-blocks 0 so the streamed tip is the fixture tip",
         ));
@@ -593,10 +603,13 @@ async fn execute_writer_bulk_phase(
     let durable_checkpoint = (checkpoint_started.elapsed(), checkpoint_performed);
     let wal_after_bulk = measure_wal_lsn(&writer_conn.client).await?;
     let bulk_wal_bytes = wal_bytes_delta(&writer_conn.client, &wal_start, &wal_after_bulk).await?;
+    let build_recorded_at_unix_micros =
+        read_build_recorded_at_unix_micros(&writer_conn.client, &config.schema_name).await?;
 
     Ok(BulkSessionOutcome {
         writer_conn,
         server_settings,
+        build_recorded_at_unix_micros,
         bulk_stream,
         wal_after_bulk,
         bulk_wal_bytes,
@@ -740,7 +753,8 @@ fn tip_follow_parameters(
 }
 
 /// Checks the subtree roots the run derived against the fixture and records
-/// the whole persisted chain's digest as the completed schema's oracle.
+/// the whole persisted chain's digest as the completed schema's oracle, which
+/// the fresh-reader validation then checks.
 async fn complete_persisted_chain(
     config: &PostgresSegmentedConfig,
     prepared: &PreparedSourceInputs,
@@ -763,6 +777,23 @@ async fn complete_persisted_chain(
         &chain_digest_hex,
     )
     .await
+}
+
+/// Records that a build run's report validated, which lets attach runs
+/// continue its schema.
+///
+/// Call it only once the report validates: a build whose report failed keeps
+/// a completed schema that attach runs still refuse.
+pub async fn mark_build_report_validated(
+    database_url: &str,
+    schema_name: &str,
+) -> Result<(), BenchError> {
+    validate_schema_name(schema_name)?;
+    let conn = connect_postgres(database_url, "connecting to mark the build validated").await?;
+    let marked = mark_schema_build_report_validated(&conn.client, schema_name).await;
+    let closed = close_postgres(conn).await;
+    marked?;
+    closed
 }
 
 type TipPhaseHeightRanges = (Option<(u32, u32)>, Option<(u32, u32)>);
@@ -1082,5 +1113,6 @@ fn assemble_run_report(
         peak_live_utxo_entries: 0,
         attached_build: None,
         run_sequence_digest_hex: String::new(),
+        build_recorded_at_unix_micros: bulk.build_recorded_at_unix_micros,
     }
 }
