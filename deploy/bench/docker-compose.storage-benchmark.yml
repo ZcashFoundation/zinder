@@ -342,8 +342,10 @@ services:
       - /var/lib/zinder/canonical
       - --wallet-store
       - /var/lib/zinder/wallet
+      # The PostgreSQL arms build without --full-blocks, so this harness
+      # measures only the stored set without raw blocks.
       - --raw-blob-retention
-      - ${ZINDER_BENCH_SEGMENTED_RAW_BLOB_RETENTION:-none}
+      - none
       - --canonical-publication-mode
       - trusted-fresh
       - --fixture-cache-policy
