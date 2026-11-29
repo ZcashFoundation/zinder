@@ -101,6 +101,10 @@ winning branch.
    [ADR-0019](0019-explorer-plane.md) decision 6: a cursor binds the request
    bounds, the epoch, and the view's frozen tip, paging continues while the
    chain grows, and a reorg at or below the frozen tip invalidates the cursor.
+   A cursor also binds the covered intervals of its first page, and later
+   pages return only rows inside them, so rows the historical lane adds during
+   the scan never land behind the continuation position; the response
+   reports the heights outside those intervals as not covered.
    While a transition record exists,
    a request that touches a height at or above the record's lowest affected
    height, claims completeness, or selects a wallet epoch through view state
