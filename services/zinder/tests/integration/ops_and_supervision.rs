@@ -222,7 +222,7 @@ async fn super_verify_t0_and_sigterm(
 }
 
 #[tokio::test]
-async fn supervised_serve_fails_fast_when_child_role_exits_early() -> eyre::Result<()> {
+async fn readers_only_waits_for_missing_canonical_store() -> eyre::Result<()> {
     let sandbox = TempDir::new()?;
     let ops_addr = allocate_free_port()?;
     let missing_canon = sandbox.path().join("missing-canonical-primary");
@@ -256,19 +256,9 @@ async fn supervised_serve_fails_fast_when_child_role_exits_early() -> eyre::Resu
     .stderr(Stdio::piped())
     .spawn()?;
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    loop {
-        if let Some(status) = child.try_wait()? {
-            assert!(
-                !status.success(),
-                "supervisor must fail non-zero when child fails admission"
-            );
-            return Ok(());
-        }
-        if tokio::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            eyre::bail!("supervisor failed to propagate child failure before timeout");
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    let outcome = super_verify_t0_and_sigterm(ops_addr, &mut child).await;
+    if outcome.is_err() {
+        let _ = child.kill();
     }
+    outcome
 }

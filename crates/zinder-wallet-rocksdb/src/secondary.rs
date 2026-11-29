@@ -12,7 +12,7 @@ use zinder_core::{
 };
 use zinder_store::{
     RocksDbInstanceMemory, RocksDbIoMode, RocksDbOpenResources, RocksDbOpenRole,
-    open_bounded_rocksdb,
+    RocksDbResourceBudget, open_bounded_rocksdb,
 };
 use zinder_wallet_projection::{
     WalletAddressTransaction, WalletAddressTransactionHistoryPage, WalletAddressTransactionKey,
@@ -70,6 +70,39 @@ pub struct RocksDbWalletSecondary {
 }
 
 impl RocksDbWalletSecondary {
+    /// Checks whether the primary has published a READY control record for
+    /// the expected network, without opening a secondary or taking a writer lock.
+    ///
+    /// Returns `false` while the store is absent or still building. Full reader
+    /// admission still requires [`Self::open_ready`].
+    pub fn primary_is_ready(
+        primary_path: impl AsRef<Path>,
+        expected_network: Network,
+    ) -> Result<bool, RocksDbWalletError> {
+        let path = primary_path.as_ref();
+        if !path.join("CURRENT").try_exists().map_err(|source| {
+            RocksDbWalletError::PathUnavailable {
+                path: path.to_path_buf(),
+                source,
+            }
+        })? {
+            return Ok(false);
+        }
+        require_exact_primary_column_family_metadata(path)?;
+        let opened = open_bounded_rocksdb(
+            RocksDbOpenRole::ReadOnlyProbe { path },
+            RocksDbResourceBudget::read_only_probe_defaults(),
+            wallet_column_family_descriptors,
+        )
+        .map_err(|source| RocksDbWalletError::rocksdb("wallet readiness probe", source))?;
+        let control = decode_only_control(&opened)?;
+        match ready_evidence_from_control(&control, path, expected_network) {
+            Ok(_) => Ok(true),
+            Err(RocksDbWalletError::StoreNotReady { .. }) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Opens one READY wallet secondary and catches it up to the primary's
     /// current publication without opening the primary for reads or writes.
     ///
