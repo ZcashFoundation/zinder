@@ -50,10 +50,12 @@ cannot prove that every block in a wall-clock interval was included.
    one row per canonical block under that key, so equal and out-of-order
    timestamps are handled without special cases. Completeness is proved by
    coverage over heights, not by assuming timestamps increase. A continuation
-   cursor binds the request bounds, the epoch, and the view's frozen tip. Paging
-   continues while the chain grows, and a reorg at or below the frozen tip
-   invalidates the cursor. Paging across reorgs that cannot change a page's
-   results is planned in [#817](https://github.com/ZcashFoundation/zinder/issues/817).
+   cursor binds the request bounds, the admitted epoch, and the view's
+   revision and tip height and hash. A later page fails with
+   `FAILED_PRECONDITION` when any of them changed, an ordinary append
+   included, and the client restarts the scan from a first page. Keeping
+   cursors valid across changes that cannot alter a page's results is
+   planned in [#817](https://github.com/ZcashFoundation/zinder/issues/817).
 7. **Product labels stay in adapters.** Zinder exposes canonical payout
    facts and exact fees. A product adapter maps them to labels such as mining
    pool names.
@@ -71,8 +73,9 @@ Methods, capabilities, and response fields are described in
 - Clients can tell privacy refusals, incomplete source facts, unsupported
   parsing, and lag apart without reading message text.
 - Search needs no view store and no search index.
-- Long time-range scans have stable membership while the chain grows, and
-  fail closed across a reorg that touches them.
+- A time-range scan never mixes view states: any view change between pages,
+  an append included, fails the next page closed, so a long scan over a
+  moving tip restarts until #817 lands.
 
 ## Alternatives rejected
 
@@ -93,4 +96,4 @@ Methods, capabilities, and response fields are described in
 
 ## Revision history
 
-- 2026-11-29. Decision 2 names `zinder-materializer` as the view writer and links its enablement to ADR-0023. Decision 6 links the planned paging contract. The consequences scope rebuildability to block-derived views.
+- 2026-11-29. Decision 2 names `zinder-materializer` as the view writer and links its enablement to ADR-0023. Decision 6 states the continuation rule the Explorer implements and links the planned paging contract. The consequences scope rebuildability to block-derived views.

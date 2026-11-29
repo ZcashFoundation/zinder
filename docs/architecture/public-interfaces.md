@@ -278,6 +278,12 @@ crates never expose generated types in their public APIs.
   is a breaking change.
 - Vendored wallet, Darkside, and Zebra schemas change only with an explicit
   update to their pinned source and provenance record.
+- An intentional break to a native schema merges from a pull request a
+  maintainer labels `allow-proto-breaking`. The label accepts every break that
+  pull request contains. A change to the breaking rules in
+  `crates/zinder-proto/buf.release.yaml` needs the same label.
+  [Protobuf breaking changes](../runbooks/testing.md#protobuf-breaking-changes)
+  describes how CI treats the break until a release contains it.
 
 ## Wire conventions
 
