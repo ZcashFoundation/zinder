@@ -54,9 +54,13 @@ this one, or [ADR-0019](0019-explorer-plane.md) for Explorer paging.
    The projector and the wallet readers never wait for the materializer, and
    an Explorer that cannot admit the view store serves only its canonical
    methods. Isolation beyond that depends on the deployment layout. As a
-   separate service with its own memory limit, such as a native systemd unit
-   or its own container, the materializer's crash, out-of-memory kill, and
-   restart are its own, and a canonical writer restart does not restart it.
+   separate service, such as a native systemd unit or its own container, the
+   materializer's crash and restart are its own, and a canonical writer
+   restart does not restart it. Its out-of-memory kill is its own only when
+   the operator gives that service a memory limit; the shipped native units
+   set none, and a separate service alone gives a separate cgroup, not a
+   limit. Every layout starts the Explorer without waiting on the
+   materializer's readiness and bounds its wait for the view store.
    Under a unified supervisor (`zinder index` or `zinder serve`) the roles
    share one process group and one container memory limit: the supervisor
    starts the Explorer once the view store exists, the materializer has
@@ -386,10 +390,11 @@ observes in this layer.
 - Replay cost per height stays one fact load per batch, however many views
   it dispatches.
 - An Explorer deployment runs one more process. A materializer crash stops
-  neither canonical ingest nor wallet serving in any layout. Out-of-memory
-  containment and independent restarts hold only where the materializer runs
-  as its own service with its own limit; under a unified supervisor, an
-  ingest exit restarts the whole group, views included.
+  neither canonical ingest nor wallet serving in any layout. Independent
+  restarts hold where the materializer runs as its own service, and
+  out-of-memory containment only where that service also has a memory limit
+  the operator sets; under a unified supervisor, an ingest exit restarts the
+  whole group, views included.
 - The materializer needs the writer's control endpoint for scheduling. When
   that endpoint is down the views pause, and the Explorer keeps serving what
   they hold.
@@ -435,6 +440,7 @@ observes in this layer.
 
 ## Revision history
 
+- 2026-11-29. Decision 1 states that a separate service gives the materializer its own cgroup but not a memory limit, which the operator sets, and that every layout bounds the Explorer's wait for the view store.
 - 2026-11-29. Decision 1 moves the writer into the `zinder-materializer`
   process, scopes its RocksDB secondary and lock to that topology, and keeps
   wallet serving independent of it, with isolation stated per deployment

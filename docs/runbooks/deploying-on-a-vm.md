@@ -464,6 +464,27 @@ sudo systemctl start --no-block zinder-native.target
 ```
 
 `zinder-native-materializer.service` builds the views (ops on `127.0.0.1:9111`), ExplorerQuery listens on `127.0.0.1:9068`, and Cipherscan on `127.0.0.1:9070`.
+The Explorer unit never waits on the materializer's readiness: it waits at most
+two minutes for the view store to exist, then serves its canonical methods
+without it until you restart it over built views.
+
+The materializer runs in its own cgroup, but the shipped unit sets no memory
+limit, so an out-of-memory condition on the host can still reach the other
+services. To contain it, add a drop-in with `sudo systemctl edit
+zinder-native-materializer.service`:
+
+```ini
+[Service]
+MemoryHigh=3G
+MemoryMax=4G
+```
+
+The materializer's memory governor takes `MemoryHigh` as its budget and pauses
+replay before the limit. Size both from what the host can spare: the spend
+caches use up to about 375 MB each for replay and for a ranking build, and the
+view store's RocksDB caches come on top; Mainnet materializer memory is not
+yet measured, so watch `zinder_materialized_view_replay_memory_budget_bytes`
+and the unit's memory use after the first build and adjust.
 Check their `/readyz` endpoints on `9069` and `9108`, respectively. Check
 Explorer's `ServerInfo` for available capabilities while views backfill.
 See [Explorer plane](../architecture/explorer-plane.md#what-it-needs) for

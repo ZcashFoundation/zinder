@@ -74,8 +74,10 @@ the supervisor then drops it and the other roles keep running. Raising the
 score needs no privilege. Where the host forbids the write, such as a
 read-only `/proc`, the materializer logs `materializer_oom_score_unchanged`
 and keeps the kernel's default choice. The score does not cap the
-materializer's memory; run it as its own service with its own limit, as the
-native systemd units do, to contain it.
+materializer's memory. To contain it, run it as its own service and give that
+service a memory limit; the shipped native units set none, as
+[Add Explorer and Cipherscan](deploying-on-a-vm.md#add-explorer-and-cipherscan)
+describes.
 
 ### Testnet and Regtest baselines
 
