@@ -293,7 +293,7 @@ docker compose \
 
 ## Run a segmented PostgreSQL campaign
 
-The [segmented arm](../services/zinder-bench/README.md#8-compare-the-segmented-postgresql-arm-with-rocksdb) describes the measurement and the campaign rules; these steps run it in Compose. Compose measures only the stored set without raw blocks: RocksDB keeps `--raw-blob-retention none` and PostgreSQL builds without `--full-blocks`. Compare the full-block set with the CLI commands that section gives. Both engines get the same aggregate envelope of 13.5 CPUs and 23.5 GiB. Each RocksDB container gets all of it, and the PostgreSQL client and database split it, so their limits must sum to the RocksDB limits. `PgBouncer` runs beside them for pooled runs, so the host needs at least 14 CPUs and 24 GiB of memory. On a smaller host, scale `ZINDER_BENCH_SEGMENTED_ARM_*`, `ZINDER_BENCH_SEGMENTED_POSTGRES_CLIENT_*`, `ZINDER_BENCH_POSTGRES_DATABASE_*`, and `ZINDER_BENCH_SEGMENTED_POSTGRES_POOLED_TOTAL_*` together so the client and database still sum to the arm and the pooled total is the arm plus `PgBouncer`, size the database settings to its memory limit, and record a new `ZINDER_BENCH_RUNNER_ID`. The PostgreSQL data volume needs room for the build database plus one `FILE_COPY` copy of it, about twice the build's `footprint.total_storage_bytes` plus `max_wal_size`. Docker keeps every named volume under its data root (`docker info --format '{{.DockerRootDir}}'`), so that root must sit on the storage class recorded in `ZINDER_BENCH_STORAGE_CLASS` and have that room; a boot disk usually has neither. Capture the build fixture and the tip fixture with their replay plans as that section's campaign steps show, then add their paths to the env file and keep everything else fixed for the whole campaign:
+The [segmented arm](../services/zinder-bench/README.md#8-compare-the-segmented-postgresql-arm-with-rocksdb) describes the measurement and the campaign rules; these steps run it in Compose. Compose measures only the stored set without raw blocks: RocksDB keeps `--raw-blob-retention none` and PostgreSQL builds without `--full-blocks`. Compare the full-block set with the CLI commands that section gives. Both engines get the same aggregate envelope of 13.5 CPUs and 23.5 GiB. Each RocksDB container gets all of it, and the PostgreSQL client and database split it, so their limits must sum to the RocksDB limits. `PgBouncer` runs beside them for pooled runs, so the host needs at least 14 CPUs and 24 GiB of memory. On a smaller host, scale `ZINDER_BENCH_SEGMENTED_ARM_*`, `ZINDER_BENCH_SEGMENTED_POSTGRES_CLIENT_*`, `ZINDER_BENCH_POSTGRES_DATABASE_*`, and `ZINDER_BENCH_SEGMENTED_POSTGRES_POOLED_TOTAL_*` together so the client and database still sum to the arm and the pooled total is the arm plus `PgBouncer`, size the database settings to its memory limit, and record a new `ZINDER_BENCH_RUNNER_ID`. The PostgreSQL data volume needs room for the build database plus the copies one attach run uses, each about the build's `footprint.total_storage_bytes`, plus `max_wal_size`. The env example's `ZINDER_BENCH_SEGMENTED_TIP_PHASE_LAYOUT=replayed-on-copies` uses two copies, so the volume needs about three times the build; `split` uses one copy. Docker keeps every named volume under its data root (`docker info --format '{{.DockerRootDir}}'`), so that root must sit on the storage class recorded in `ZINDER_BENCH_STORAGE_CLASS` and have that room; a boot disk usually has neither. Capture the build fixture and the tip fixture with their replay plans as that section's campaign steps show, then add their paths to the env file and keep everything else fixed for the whole campaign:
 
 ```bash
 printf 'ZINDER_BENCH_FIXTURE_PATH=%s\n' "$PWD/fixtures/mainnet-build" \
@@ -301,6 +301,8 @@ printf 'ZINDER_BENCH_FIXTURE_PATH=%s\n' "$PWD/fixtures/mainnet-build" \
 printf 'ZINDER_BENCH_TIP_FIXTURE_PATH=%s\n' "$PWD/fixtures/mainnet-tip" \
   >> /tmp/zinder-storage-benchmark.env
 ```
+
+A campaign runs its trials one after another on one host, or one trial per host on identical hosts at the same time. Every host uses the same `ZINDER_BENCH_RUNNER_ID`, storage class, image, fixtures, and env file, and sets its own `ZINDER_BENCH_RUNNER_HOST`, which every report records as `provenance.runner.host_id`. The campaign validator checks overlap on each host's own timeline, so parallel hosts validate, and it requires each trial to stay on one host.
 
 Each trial uses three Compose projects, one at a time: one for the RocksDB runs and one per PostgreSQL major version. Only one database runs at once, so each version gets the host port and a clean data volume, and its database writes its own resource evidence file:
 
@@ -312,9 +314,10 @@ compose() {
     --profile postgres-segmented "$@"
 }
 readers_list=(4 16 32)
+layout="$(sed -n 's/^ZINDER_BENCH_SEGMENTED_TIP_PHASE_LAYOUT=//p' /tmp/zinder-storage-benchmark.env | tail -n 1)"
 ```
 
-For each trial, export a new `ZINDER_BENCH_TRIAL_ID` that ends in the trial number, such as `trial-01`, then run the RocksDB build and one RocksDB stream per reader count from an empty volume. The PostgreSQL build reuses the block-preparation concurrency of the RocksDB build:
+For each trial, export a new `ZINDER_BENCH_TRIAL_ID` that ends in a zero-padded trial number, such as `trial-01`, then run the RocksDB build and one RocksDB stream per reader count from an empty volume. The streams do not evict pages; like the PostgreSQL attach runs, they read the exact range once with one reader before the timed pass. The PostgreSQL build reuses the block-preparation concurrency of the RocksDB build:
 
 ```bash
 export ZINDER_BENCH_PROJECT_NAME=zinder-segmented-rocksdb
@@ -334,7 +337,7 @@ concurrency="$(jq '.resource_limits.block_prepare_concurrency' \
 [[ "$concurrency" =~ ^[1-9][0-9]*$ ]]
 ```
 
-Then run each PostgreSQL major version in its own project. Odd trials run PostgreSQL 18 first and even trials run 17 first, because the campaign validator requires the first version to alternate. Pass the version's image pin from the env example, build once, and attach every reader configuration to its own copy of the build database. The build ends with `VACUUM (FREEZE)` of its tables, so autovacuum of the template does not run during the attach runs, and each attach run waits until no vacuum runs in the cluster. The `PgBouncer` service forwards any database name and answers its health check from the admin console, and the database health check probes the `postgres` database, so nothing holds a connection to the template:
+Then run each PostgreSQL major version in its own project. Odd trials run PostgreSQL 18 first and even trials run 17 first, because the campaign validator requires the first version to alternate between consecutive trial IDs. Pass the version's image pin from the env example, build once, and attach every reader configuration to its own copies of the build database: with `replayed-on-copies`, the uncontended phase follows every tip block on the second copy and the contended phase replays the same blocks on the first. The build ends with `VACUUM (FREEZE)` of its tables, so autovacuum of the template does not run during the attach runs, and each attach run waits until no vacuum runs in the cluster. The `PgBouncer` service forwards any database name and answers its health check from the admin console, and the database health check probes the `postgres` database, so nothing holds a connection to the template:
 
 ```bash
 run_postgres_version() {
@@ -349,17 +352,27 @@ run_postgres_version() {
     compose run --rm --no-deps postgres-segmented-build
   for mode in direct pooled; do
     for readers in "${readers_list[@]}"; do
-      local copy="zinder_attach_${mode}_${readers}"
-      compose exec -T postgres-database psql --username zinder_bench --dbname postgres \
-        --set ON_ERROR_STOP=1 \
-        --command "CREATE DATABASE ${copy} TEMPLATE zinder_bench STRATEGY FILE_COPY"
+      local copy="zinder_attach_${mode}_${readers}" uncontended=""
+      local copies=("$copy")
+      if [[ "$layout" == replayed-on-copies ]]; then
+        uncontended="${copy}_uncontended"
+        copies+=("$uncontended")
+      fi
+      for database in "${copies[@]}"; do
+        compose exec -T postgres-database psql --username zinder_bench --dbname postgres \
+          --set ON_ERROR_STOP=1 \
+          --command "CREATE DATABASE ${database} TEMPLATE zinder_bench STRATEGY FILE_COPY"
+      done
       ZINDER_BENCH_SEGMENTED_BLOCK_PREPARE_CONCURRENCY="$concurrency" \
       ZINDER_BENCH_SEGMENTED_RUN_LABEL="pg${major}-attach-${mode}-${readers}" \
       ZINDER_BENCH_SEGMENTED_CONCURRENT_READERS="$readers" \
       ZINDER_BENCH_SEGMENTED_ATTACH_DATABASE="$copy" \
+      ZINDER_BENCH_SEGMENTED_UNCONTENDED_ATTACH_DATABASE="$uncontended" \
         compose run --rm --no-deps "postgres-segmented-attach-${mode}"
-      compose exec -T postgres-database psql --username zinder_bench --dbname postgres \
-        --set ON_ERROR_STOP=1 --command "DROP DATABASE ${copy} WITH (FORCE)"
+      for database in "${copies[@]}"; do
+        compose exec -T postgres-database psql --username zinder_bench --dbname postgres \
+          --set ON_ERROR_STOP=1 --command "DROP DATABASE ${database} WITH (FORCE)"
+      done
     done
   done
   compose down --volumes --remove-orphans
@@ -376,7 +389,25 @@ else
 fi
 ```
 
-Each attach run streams the build's range at its reader count against the trial's RocksDB stream at the same count. Each run writes its report and `<report>.phases.jsonl` to `benchmark-results/`. List every report in the ledger and validate the campaign:
+Each attach run streams the build's range at its reader count against the trial's RocksDB stream at the same count. Each run writes its report and `<report>.phases.jsonl` to `benchmark-results/`. The phase log lists every tip commit with its height and operation times, and the report lists each phase's five slowest commits.
+
+When the trials ran on several hosts, copy every host's `benchmark-results/` into one directory. Declare the matrix the campaign ran in `segmented-matrix.json`, with the values of the env file and the fixtures; [Run a campaign](../services/zinder-bench/README.md#run-a-campaign) describes every key:
+
+```json
+{
+  "postgres_majors": [17, 18],
+  "reader_counts": [4, 16, 32],
+  "build_first_height": 1,
+  "build_tip_height": 3592947,
+  "streaming_start_height": 419200,
+  "commit_samples_per_phase": 200,
+  "mempool_churn_txs_per_block": 8,
+  "tip_phase_layout": "replayed-on-copies",
+  "minimum_trials": 3
+}
+```
+
+List every report in one ledger and validate the campaign against the matrix. The validator recomputes every ratio from the linked RocksDB reports and rejects a ledger that misses any cell of the matrix:
 
 <!-- markdownlint-disable MD010 -->
 
@@ -393,8 +424,11 @@ trial-01	postgres-attach	postgres-segmented-pg18-attach-pooled-16-REV-trial-01.j
 ```bash
 scripts/validate-storage-benchmark-campaign.sh \
   --segmented-campaign benchmark-results/segmented-ledger.tsv \
+  --matrix benchmark-results/segmented-matrix.json \
   > benchmark-results/segmented-campaign-summary.json
 ```
+
+The campaign keeps known limits that its results must state: the PostgreSQL wallet is a provisional subset, so build and size passes are provisional; the PostgreSQL client gets only its share of the envelope for client-only work; and every trial runs RocksDB first. [Known limits](../services/zinder-bench/README.md#known-limits) gives each.
 
 ## Clean up
 
