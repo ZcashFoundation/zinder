@@ -427,7 +427,7 @@ The readiness report lists reader dependency failures under `degraded`.
 | `node_source` | Transaction broadcast, `GetStandardFee` in wallet-mode compatibility, and cold transaction bytes in lean wallet serving | No verified node endpoint answers (`node_unavailable`), the node reports it is not synchronized (`upstream_not_ready`), or it lacks a required method (`node_capability_missing`). Lean wallet readiness checks the primary node because it supplies cold bytes. A healthy broadcast fallback can still accept broadcasts during a primary outage. |
 | `node_source` in light-wallet serving | [Forwarded wallet calls](lightwalletd-compatibility.md#runtime-serving-selection) | The configured node fails the dependency probe. The report carries its cause under `degraded`. |
 | `ingest_control` | Mempool snapshots and events, unmined transaction lookups | Ingest control fails (`ingest_control_unavailable`), the writer's mempool waits on its node (`node_unavailable`), or the writer reports `upstream_not_ready`. |
-| `materialized_view_catchup` | Explorer view-backed methods and capabilities | The latest catch-up of the Explorer's view copy failed: `schema_mismatch` when the store's format or consumer schemas no longer match the binary, otherwise `storage_unavailable`. Listed only once a view store is attached. |
+| `materialized_view_catchup` | Explorer view-backed methods and capabilities | The latest catch-up of the Explorer's view copy failed, or has run for more than 100 milliseconds: `schema_mismatch` when the store's format or consumer schemas no longer match the binary, otherwise `storage_unavailable`. Listed only once a view store is attached, and cleared when a catch-up succeeds. |
 
 See [Node source boundary](../architecture/node-source-boundary.md#capabilities)
 for endpoint verification.
@@ -481,7 +481,9 @@ without a restart. View catch-ups run on their own worker thread, apart from
 canonical ones, so a slow view store never delays the canonical catch-up that
 decides readiness, and a catch-up that stalls neither blocks a request nor
 keeps the Explorer from exiting on `SIGTERM`: after 100 milliseconds the views
-are withdrawn until it returns. While the
+are withdrawn and listed under `degraded` until it returns, and shutdown waits
+at most one second for it. A canonical catch-up has no such bound; while one
+runs, canonical reads wait for it. While the
 latest view catch-up failed or block replay is stopped, view-backed methods
 fail with `UNAVAILABLE`, view capabilities are withdrawn, and a failed
 catch-up lists `materialized_view_catchup` under `degraded`.
