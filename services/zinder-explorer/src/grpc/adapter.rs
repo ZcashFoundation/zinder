@@ -96,6 +96,7 @@ use super::fee_summary::query_fee_summary;
 use super::freshness::{
     UpstreamObservationCache, attach_upstream_observation, build_explorer_freshness,
     read_materialized_view_status, spawn_upstream_observation_probe_task, views_on_reported_chain,
+    vouched_view_status,
 };
 use super::mempool::{query_mempool_activity, query_mempool_snapshot, query_mempool_summary};
 use super::mempool_event_counts::query_mempool_event_counts;
@@ -128,7 +129,6 @@ use super::value_pool_flow::{
 use super::value_pool_summary::query_value_pool_summary;
 use super::wallet_capabilities::WalletCapabilityDiscovery;
 use zinder_materialized_views::{MaterializedViewReplayStopWatch, MaterializedViewStore};
-use zinder_proto::v1::wallet::{MaterializedViewHealth, MaterializedViewStatus};
 use zinder_store::RocksDbCanonicalSecondary;
 
 /// Settings the binary populates before constructing the adapter.
@@ -455,40 +455,6 @@ impl ExplorerQueryGrpcAdapter {
 /// make no claim about the current chain.
 const EVENT_DERIVED_VIEW_CAPABILITIES: &[&str] = &[EXPLORER_CHAIN_REORG_HISTORY_V1];
 
-/// How old a persisted view status may be before `ServerInfo` stops vouching
-/// for its health. The materializer refreshes it every second.
-const MATERIALIZED_VIEW_STATUS_STALE_AFTER: Duration = Duration::from_secs(30);
-
-/// The view status `ServerInfo` reports, never `LIVE` for unvouched views.
-///
-/// Withdrawn views and a status the materializer stopped refreshing report an
-/// unspecified health; current views off the reported chain report that they
-/// are catching up. Otherwise the persisted status is reported unchanged.
-fn reported_view_status(
-    mut status: MaterializedViewStatus,
-    current: bool,
-    admitted: bool,
-    now_millis: u64,
-) -> MaterializedViewStatus {
-    let stale_after =
-        u64::try_from(MATERIALIZED_VIEW_STATUS_STALE_AFTER.as_millis()).unwrap_or(u64::MAX);
-    let stale = now_millis.saturating_sub(status.observed_at_millis) > stale_after;
-    if !current || stale {
-        status.health = MaterializedViewHealth::Unspecified as i32;
-    } else if !admitted && status.health == MaterializedViewHealth::Live as i32 {
-        status.health = MaterializedViewHealth::CatchingUp as i32;
-    }
-    status
-}
-
-fn unix_millis_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
-        })
-}
-
 fn transaction_history_matches_canonical_tip(
     readiness_state: TransactionHistoryMaterializedViewReadiness,
     canonical_store: Option<&SharedCanonicalSecondary>,
@@ -586,13 +552,15 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
         let admitted = self.server_info_views().await;
         let materialized_view_status =
             read_materialized_view_status(self.attached_store())?.map(|status| {
-                reported_view_status(
-                    status,
-                    self.views().is_some(),
-                    admitted.is_some(),
-                    unix_millis_now(),
-                )
+                vouched_view_status(status, self.views().is_some(), Some(admitted.is_some()))
             });
+        // One vouched status for every field that reports view health.
+        let mut freshness = freshness;
+        if let Some(chain_view) = freshness.chain_view.as_mut() {
+            chain_view
+                .materialized_views
+                .clone_from(&materialized_view_status);
+        }
         let wallet = if self.wallet_channel.is_some() {
             self.wallet_capabilities
                 .current(async {
@@ -2590,41 +2558,6 @@ mod tests {
             .ok_or("withdrawn views must refuse the history")?;
         assert_eq!(refused.code(), tonic::Code::Unavailable);
         Ok(())
-    }
-
-    #[test]
-    fn server_info_reports_live_only_for_current_admitted_and_fresh_views() {
-        let now = 1_000_000;
-        let status = |health: MaterializedViewHealth, observed_at_millis| MaterializedViewStatus {
-            health: health as i32,
-            indexed_height: 7,
-            lag_blocks: 0,
-            observed_at_millis,
-        };
-        let reported = |health, observed_at, current, admitted| {
-            reported_view_status(status(health, observed_at), current, admitted, now).health
-        };
-        let live = MaterializedViewHealth::Live;
-        assert_eq!(reported(live, now, true, true), live as i32);
-        assert_eq!(
-            reported(live, now, false, true),
-            MaterializedViewHealth::Unspecified as i32,
-            "withdrawn views"
-        );
-        assert_eq!(
-            reported(live, now - 31_000, true, true),
-            MaterializedViewHealth::Unspecified as i32,
-            "a status the materializer stopped refreshing"
-        );
-        assert_eq!(
-            reported(live, now, true, false),
-            MaterializedViewHealth::CatchingUp as i32,
-            "views off the reported chain"
-        );
-        assert_eq!(
-            reported(MaterializedViewHealth::Paused, now, true, false),
-            MaterializedViewHealth::Paused as i32
-        );
     }
 
     #[test]

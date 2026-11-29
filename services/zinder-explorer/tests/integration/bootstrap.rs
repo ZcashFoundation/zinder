@@ -995,14 +995,25 @@ fn live_status_now() -> Result<MaterializedViewStatus> {
     })
 }
 
+/// Returns the view health `ServerInfo` reports, after checking that its
+/// freshness envelope reports the same.
 async fn server_info_health(client: &mut ExplorerQueryClient<Channel>) -> Result<Option<i32>> {
-    Ok(client
-        .server_info(ServerInfoRequest {})
-        .await?
-        .into_inner()
+    let response = client.server_info(ServerInfoRequest {}).await?.into_inner();
+    let reported = response
         .info
         .and_then(|server_info| server_info.materialized_view_status)
-        .map(|status| status.health))
+        .map(|status| status.health);
+    let envelope = response
+        .freshness
+        .and_then(|freshness| freshness.chain_view)
+        .and_then(|chain_view| chain_view.materialized_views)
+        .map(|status| status.health);
+    if envelope != reported {
+        return Err(eyre!(
+            "the freshness envelope reports {envelope:?} beside {reported:?}"
+        ));
+    }
+    Ok(reported)
 }
 
 async fn spawn_explorer_query_server(

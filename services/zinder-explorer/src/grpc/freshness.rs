@@ -11,7 +11,7 @@
 //! absence as "unknown", not zero.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use prost::Message as _;
 use tokio::sync::RwLock;
@@ -29,8 +29,8 @@ use zinder_core::BlockHeight;
 use zinder_core::wire::encode_rpc_block_hash_hex;
 use zinder_proto::v1::explorer::{BlockSummaryRecord, ExplorerFreshness};
 use zinder_proto::v1::wallet::{
-    self, ChainView, IndexedTip, MaterializedViewStatus, UpstreamTip, block_selector,
-    wallet_query_client::WalletQueryClient,
+    self, ChainView, IndexedTip, MaterializedViewHealth, MaterializedViewStatus, UpstreamTip,
+    block_selector, wallet_query_client::WalletQueryClient,
 };
 use zinder_runtime::AuthenticatedChannel;
 use zinder_source::{NodeSource, UpstreamHealthSnapshot};
@@ -175,10 +175,19 @@ pub(crate) fn build_explorer_freshness(
     snapshot_age_millis: u64,
 ) -> Result<ExplorerFreshness, Status> {
     let (indexed_tip, materialized_views) = match materialized_view_store {
-        Some(store) => (
-            read_indexed_tip(store)?,
-            read_materialized_view_status(Some(store))?,
-        ),
+        Some(store) => {
+            let indexed_tip = read_indexed_tip(store)?;
+            let on_reported_tip = chain_epoch.as_ref().map(|epoch| {
+                indexed_tip
+                    .as_ref()
+                    .and_then(|indexed| indexed.tip.as_ref())
+                    == epoch.visible_tip.as_ref()
+            });
+            let current = !store.replay_stop_watch().stopped();
+            let status = read_materialized_view_status(Some(store))?
+                .map(|status| vouched_view_status(status, current, on_reported_tip));
+            (indexed_tip, status)
+        }
         None => (None, None),
     };
     Ok(explorer_freshness(
@@ -314,6 +323,52 @@ pub(crate) fn indexed_tip_matches_chain_epoch(
         .is_some_and(|(indexed_tip, visible_tip)| indexed_tip == visible_tip)
 }
 
+/// How old a persisted view status may be before a response stops vouching
+/// for its health. The materializer refreshes it every second, so an older one
+/// means the writer stopped observing, not that the views stopped changing.
+const MATERIALIZED_VIEW_STATUS_STALE_AFTER: Duration = Duration::from_secs(30);
+
+/// Returns the view status a response reports, never `LIVE` for unvouched
+/// views.
+///
+/// Withdrawn views and a status the materializer stopped refreshing report an
+/// unspecified health. `on_reported_chain` is whether the views are on the
+/// chain the response reports, or `None` when it reports no chain: views off
+/// it report that they are catching up, and without a chain the Explorer
+/// cannot vouch for them at all.
+pub(crate) fn vouched_view_status(
+    mut status: MaterializedViewStatus,
+    current: bool,
+    on_reported_chain: Option<bool>,
+) -> MaterializedViewStatus {
+    let now_millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        });
+    vouched_view_status_at(status.clone(), current, on_reported_chain, now_millis)
+        .clone_into(&mut status);
+    status
+}
+
+fn vouched_view_status_at(
+    mut status: MaterializedViewStatus,
+    current: bool,
+    on_reported_chain: Option<bool>,
+    now_millis: u64,
+) -> MaterializedViewStatus {
+    let stale_after =
+        u64::try_from(MATERIALIZED_VIEW_STATUS_STALE_AFTER.as_millis()).unwrap_or(u64::MAX);
+    let stale = now_millis.saturating_sub(status.observed_at_millis) > stale_after;
+    let live = status.health == MaterializedViewHealth::Live as i32;
+    if !current || stale || (live && on_reported_chain.is_none()) {
+        status.health = MaterializedViewHealth::Unspecified as i32;
+    } else if live && on_reported_chain == Some(false) {
+        status.health = MaterializedViewHealth::CatchingUp as i32;
+    }
+    status
+}
+
 /// Reads the persisted materialized-view status.
 ///
 /// Decodes the record into the wire [`MaterializedViewStatus`]. Returns `None`
@@ -399,6 +454,53 @@ mod tests {
     )]
 
     use super::*;
+
+    #[test]
+    fn a_response_reports_live_only_for_current_vouched_and_fresh_views() {
+        let now = 1_000_000;
+        let reported = |health: MaterializedViewHealth, observed_at_millis, current, on_chain| {
+            vouched_view_status_at(
+                MaterializedViewStatus {
+                    health: health as i32,
+                    indexed_height: 7,
+                    lag_blocks: 0,
+                    observed_at_millis,
+                },
+                current,
+                on_chain,
+                now,
+            )
+            .health
+        };
+        let live = MaterializedViewHealth::Live;
+        let unspecified = MaterializedViewHealth::Unspecified as i32;
+        assert_eq!(reported(live, now, true, Some(true)), live as i32);
+        assert_eq!(
+            reported(live, now, false, Some(true)),
+            unspecified,
+            "withdrawn views"
+        );
+        assert_eq!(
+            reported(live, now - 31_000, true, Some(true)),
+            unspecified,
+            "a stale status"
+        );
+        assert_eq!(
+            reported(live, now, true, None),
+            unspecified,
+            "no reported chain"
+        );
+        assert_eq!(
+            reported(live, now, true, Some(false)),
+            MaterializedViewHealth::CatchingUp as i32,
+            "views off the reported chain"
+        );
+        assert_eq!(
+            reported(MaterializedViewHealth::Paused, now, true, Some(false)),
+            MaterializedViewHealth::Paused as i32
+        );
+    }
+
     use zinder_source::UPSTREAM_HEALTH_SOURCE_ZEBRA_READY_ENDPOINT;
 
     fn synthetic_freshness(chain_view: Option<ChainView>) -> ExplorerFreshness {
