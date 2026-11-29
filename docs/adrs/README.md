@@ -70,7 +70,7 @@ stop the debate from being repeated.
 | [0017](0017-transparent-wallet-queries.md) | Transparent wallet queries | Only consumer-owned transparent methods are served, and wallet spend status comes from the wallet projection. |
 | [0018](0018-transaction-facts-status-and-broadcast.md) | Transaction facts, status, and broadcast | Transactions are parsed once, "not found" is a typed proof, and broadcast outcomes are typed. |
 | [0019](0019-explorer-plane.md) | Explorer plane | The Explorer is an optional runtime over canonical data with explicit freshness and typed privacy refusals. |
-| [0020](0020-materialized-views.md) | Materialized views | Explorer views are rebuildable projections written by the isolated `zinder-materializer`, with exact per-view schema admission and tip-first, two-interval coverage. |
+| [0020](0020-materialized-views.md) | Materialized views | Explorer views are rebuildable projections written by the isolated `zinder-materializer`, with exact schema admission, published fences separate from work in progress, recovery by source, and tip-first coverage. |
 | [0021](0021-shared-configuration-sections.md) | Shared configuration sections | Shared configuration sections live in `zinder-runtime` with zero-TOML `ZINDER_*` env-first loading, `storage.data_dir` derivation, sibling-section tolerance, and inline secret injection. |
 | [0022](0022-release-artifacts.md) | Release artifacts | Reproducible native archives and one OCI image ship with provenance. SDK distribution follows the versioned wire contract. |
 | [0023](0023-deployment-profiles.md) | Deployment profiles | Presets (`light-wallet`, `wallet`, `explorer`) plus orthogonal `--full-blocks` coordinate what Zinder's writers store and what its readers serve. |
