@@ -18,13 +18,14 @@ use zinder_runtime::{
     BearerToken, BearerTokenError, BrowserOrigins, ClientAddressSource, CompatSection, ConfigError,
     ConfigLoader, DEFAULT_ALLOW_PUBLIC_BIND, DeploymentProfile, DeploymentSection,
     GrpcProxyProtocol, GrpcRangeAdmission, IngestControlSection, NetworkSection, OpsSection,
-    RedactedCidrs, ResolvedCanonicalSecondaryStorage, ResolvedIngestControlReader, RuntimeService,
-    SecuritySection, StorageSection, WalletSection, ZinderConfig, derive_canonical_path,
-    derive_canonical_secondary_path, derive_wallet_path, derive_wallet_secondary_path,
-    guard_optional_serving_bind, guard_serving_bind, parse_socket_addr, require_field,
-    resolve_allow_public_bind, resolve_canonical_secondary_storage, resolve_ingest_control_reader,
-    resolve_ops_listen_addr, resolve_wallet_projection_reader_rocksdb_budget,
-    section_defaults::DEFAULT_DATA_DIR, validate_optional_data_dir, validate_optional_path,
+    PublicGrpcTls, RedactedCidrs, ResolvedCanonicalSecondaryStorage, ResolvedIngestControlReader,
+    RuntimeService, SecuritySection, StorageSection, WalletSection, ZinderConfig,
+    derive_canonical_path, derive_canonical_secondary_path, derive_wallet_path,
+    derive_wallet_secondary_path, guard_optional_serving_bind, guard_public_grpc_bind,
+    parse_socket_addr, require_field, resolve_allow_public_bind,
+    resolve_canonical_secondary_storage, resolve_ingest_control_reader, resolve_ops_listen_addr,
+    resolve_wallet_projection_reader_rocksdb_budget, section_defaults::DEFAULT_DATA_DIR,
+    validate_optional_data_dir, validate_optional_path,
 };
 use zinder_source::{NodeFallbackSections, NodeSection, NodeTarget};
 use zinder_store::{
@@ -62,6 +63,8 @@ pub struct LightwalletdConfig {
     pub ingest_control_bearer_token: Option<BearerToken>,
     /// Public lightwalletd `gRPC` / gRPC-Web listen address.
     pub listen_addr: SocketAddr,
+    /// Validated TLS identity for the public gRPC listener.
+    pub tls: Option<PublicGrpcTls>,
     /// Allowed browser CORS origins for gRPC-Web, or empty to disable HTTP/1.1 browser transport.
     pub browser_origins: BrowserOrigins,
     /// Operational HTTP endpoint address, or `None` when disabled.
@@ -344,6 +347,7 @@ pub fn lightwalletd_config_toml(
 fn build_compat_section(config: &LightwalletdConfig) -> CompatSection {
     CompatSection {
         listen_addr: Some(config.listen_addr.to_string()),
+        tls: config.tls.as_ref().map(PublicGrpcTls::identity_section),
         browser_origins: config.browser_origins.clone(),
         reorg_window_blocks: Some(config.canonical_reorg_policy.reorg_window_blocks()),
         pair_convergence_attempts: Some(config.pair_convergence_attempts.get()),
@@ -486,7 +490,6 @@ pub fn resolve_lightwalletd_config_from_raw(
         config.compat.max_concurrent_block_range_streams,
     )?;
     let stale_tip_limit = resolve_stale_tip_limit(config.compat.stale_tip_limit_ms)?;
-    guard_serving_bind("compat.listen_addr", listen_addr, allow_public_bind)?;
     guard_optional_serving_bind("ops.listen_addr", ops_listen_addr, allow_public_bind)?;
     let node = (!config.node.is_empty()).then_some(config.node);
     let (broadcaster, node_fallbacks) =
@@ -511,6 +514,17 @@ pub fn resolve_lightwalletd_config_from_raw(
     let client_address_source = ClientAddressSource::from_trust_proxy_client_address(
         config.compat.trust_proxy_client_address.unwrap_or(false),
     );
+    let tls = config
+        .compat
+        .tls
+        .map(|section| PublicGrpcTls::resolve("compat", section.into(), client_address_source))
+        .transpose()?;
+    guard_public_grpc_bind(
+        "compat.listen_addr",
+        listen_addr,
+        allow_public_bind,
+        tls.as_ref(),
+    )?;
     let proxy_protocol = GrpcProxyProtocol::resolve(
         config.compat.proxy_protocol_trusted_cidrs.as_deref(),
         client_address_source,
@@ -528,6 +542,7 @@ pub fn resolve_lightwalletd_config_from_raw(
         ingest_control_bearer_token_path,
         ingest_control_bearer_token,
         listen_addr,
+        tls,
         browser_origins,
         ops_listen_addr,
         observability: config.observability,

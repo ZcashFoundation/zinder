@@ -61,6 +61,7 @@ async fn a_wallet_over_its_range_quota_does_not_interrupt_independent_wallets() 
     let config = BrowserListener {
         browser_origins: &BrowserOrigins::default(),
         client_address: ClientAddressSource::Connection,
+        tls: None,
         proxy_protocol: GrpcProxyProtocol::default(),
         range_admission: GrpcRangeAdmission {
             max_streams_per_client: NonZeroU32::MIN,
