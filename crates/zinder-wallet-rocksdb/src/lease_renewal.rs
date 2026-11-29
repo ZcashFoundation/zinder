@@ -14,6 +14,11 @@
 //! duration after the later of its last record and that boundary's renewal,
 //! when the boundary renews one lease duration past its clock reading, the
 //! same bound a crashed owner has.
+//!
+//! A heartbeat may decline a renewal it owes, for example while the canonical
+//! writer is unavailable. The supervisor then asks again at the next check,
+//! or earlier when that check would leave less than the declined call's
+//! duration, and at least a quarter check interval, before the expiry.
 
 use std::{
     sync::atomic::{AtomicU64, Ordering},
@@ -247,10 +252,11 @@ impl<'renewal> LeaseRenewal<'renewal> {
     ///
     /// `apply` persists one heartbeat. It runs on the calling thread, never
     /// concurrently with itself. A heartbeat that declines a renewal leaves it
-    /// owed, and the next check asks again; once the lease has expired, that
-    /// attempt fails. A failed renewal stops further renewals, and its error is
-    /// returned once `work` has finished, because a step cannot be
-    /// interrupted. A failure of `work` takes precedence.
+    /// owed, and the next check asks again, earlier than usual when the
+    /// regular check would come too close to the expiry; once the lease has
+    /// expired, that attempt fails. A failed renewal stops further renewals,
+    /// and its error is returned once `work` has finished, because a step
+    /// cannot be interrupted. A failure of `work` takes precedence.
     pub(crate) fn supervise<Output: Send>(
         self,
         lease: WalletProjectionBuildLease,
@@ -292,7 +298,8 @@ impl<'renewal> LeaseRenewal<'renewal> {
                     });
                 }
             };
-            while clock.wait_for_check(check_interval) {
+            let mut wait = check_interval;
+            while clock.wait_for_check(wait) {
                 let now = clock.now();
                 renewal.observe(
                     now,
@@ -307,6 +314,7 @@ impl<'renewal> LeaseRenewal<'renewal> {
                     });
                 }
                 clock.checked(now);
+                wait = renewal.next_check_in(now, clock.now(), check_interval);
             }
             let output = worker
                 .join()
@@ -353,6 +361,38 @@ impl RenewalState {
         }
         self.renewable_until
             .filter(|renewable_until| *renewable_until > self.lease.expires_at())
+    }
+
+    /// Returns how long to wait after a check that started at `checked_at`
+    /// and finished at `finished_at`.
+    ///
+    /// A check whose renewal was declined still owes it. Its next attempt is
+    /// due at the regular interval, or earlier when that would land too close
+    /// to the expiry: by the expiry less the longer of the declined attempt and
+    /// a quarter interval, so a caller that recovers before then renews in
+    /// time. The retry stays limited by the progress this check saw.
+    fn next_check_in(
+        &self,
+        checked_at: UnixTimestampMillis,
+        finished_at: UnixTimestampMillis,
+        check_interval: Duration,
+    ) -> Duration {
+        if self.owed_renewal().is_none() {
+            return check_interval;
+        }
+        let attempt = Duration::from_millis(finished_at.value().saturating_sub(checked_at.value()));
+        let allowance = attempt.max(check_interval / 4);
+        let retry_by = self
+            .lease
+            .expires_at()
+            .value()
+            .saturating_sub(u64::try_from(allowance.as_millis()).unwrap_or(u64::MAX));
+        match retry_by.checked_sub(finished_at.value()) {
+            Some(until_retry) if until_retry > 0 => {
+                check_interval.min(Duration::from_millis(until_retry))
+            }
+            _ => check_interval,
+        }
     }
 
     fn renew(
@@ -524,6 +564,11 @@ mod tests {
     impl HeldLease {
         /// Acquires a one-hour lease at [`START`] on a controlled clock.
         fn acquire() -> Result<Self, Box<dyn Error>> {
+            Self::acquire_until(at(LEASE_DURATION))
+        }
+
+        /// Acquires a lease at [`START`] that expires at `expires_at`.
+        fn acquire_until(expires_at: UnixTimestampMillis) -> Result<Self, Box<dyn Error>> {
             let directory = TempDir::new()?;
             let path = directory.path().join("wallet");
             let tip = BlockId::new(BlockHeight::new(1), BlockHash::from_bytes([0x11; 32]));
@@ -547,7 +592,7 @@ mod tests {
                 WalletProjectionBuildOwner::from_bytes([0x55; 16]),
                 identity,
                 WalletProjectionRetainedEventAnchor::new(1),
-                at(LEASE_DURATION),
+                expires_at,
             );
             let builder = RocksDbWalletBuilder::create_fresh(build_store, request, START)?;
             let cleanup = cleanup_for(&path);
@@ -957,6 +1002,189 @@ mod tests {
             outcome,
             Err(RocksDbWalletError::EmptyCanonicalHistory)
         ));
+        Ok(())
+    }
+
+    /// Controlled clock whose checks run when the supervisor schedules them.
+    ///
+    /// Unlike [`SteppedClock`], which checks after every advance, this clock
+    /// honors the wait the supervisor asks for, so a test can assert when each
+    /// check runs. [`Self::advance`] stops at every check scheduled on its way
+    /// and lets it run; [`Self::elapse`] moves time while a check runs, as a
+    /// slow heartbeat call does.
+    struct ScheduledClock {
+        state: Mutex<ScheduledClockState>,
+        changed: Condvar,
+    }
+
+    struct ScheduledClockState {
+        now: u64,
+        due: Option<u64>,
+        step_running: bool,
+        step_ended: bool,
+        checks: Vec<UnixTimestampMillis>,
+    }
+
+    impl ScheduledClock {
+        const fn starting_at(now: UnixTimestampMillis) -> Self {
+            Self {
+                state: Mutex::new(ScheduledClockState {
+                    now: now.value(),
+                    due: None,
+                    step_running: false,
+                    step_ended: false,
+                    checks: Vec::new(),
+                }),
+                changed: Condvar::new(),
+            }
+        }
+
+        fn advance(&self, by: Duration) {
+            let mut state = self.state.lock();
+            let target = lease_expiry_after(UnixTimestampMillis::new(state.now), by).value();
+            loop {
+                while state.step_running && state.due.is_none() {
+                    self.changed.wait(&mut state);
+                }
+                match state.due {
+                    Some(due) if state.step_running && due <= target => {
+                        state.now = state.now.max(due);
+                        state.due = None;
+                        self.changed.notify_all();
+                    }
+                    _ => {
+                        // A check that ran on the way may have moved time
+                        // past the target.
+                        state.now = state.now.max(target);
+                        self.changed.notify_all();
+                        return;
+                    }
+                }
+            }
+        }
+
+        fn elapse(&self, by: Duration) {
+            let mut state = self.state.lock();
+            state.now = lease_expiry_after(UnixTimestampMillis::new(state.now), by).value();
+        }
+
+        fn checks(&self) -> Vec<UnixTimestampMillis> {
+            self.state.lock().checks.clone()
+        }
+    }
+
+    impl LeaseClock for ScheduledClock {
+        fn now(&self) -> UnixTimestampMillis {
+            UnixTimestampMillis::new(self.state.lock().now)
+        }
+
+        fn begin_step(&self) {
+            let mut state = self.state.lock();
+            state.step_running = true;
+            state.step_ended = false;
+            state.due = None;
+        }
+
+        fn end_step(&self) {
+            let mut state = self.state.lock();
+            state.step_running = false;
+            state.step_ended = true;
+            drop(state);
+            self.changed.notify_all();
+        }
+
+        fn wait_for_check(&self, interval: Duration) -> bool {
+            let mut state = self.state.lock();
+            let due = lease_expiry_after(UnixTimestampMillis::new(state.now), interval).value();
+            state.due = Some(due);
+            self.changed.notify_all();
+            while !state.step_ended && state.now < due {
+                self.changed.wait(&mut state);
+            }
+            state.due = None;
+            let check_due = !state.step_ended;
+            if check_due {
+                let now = UnixTimestampMillis::new(state.now);
+                state.checks.push(now);
+            }
+            drop(state);
+            check_due
+        }
+    }
+
+    #[test]
+    fn a_renewal_declined_late_in_the_lease_is_retried_before_it_expires()
+    -> Result<(), Box<dyn Error>> {
+        const FOUR_HOURS: Duration = Duration::from_hours(4);
+        let minute = |minutes: u64| at(Duration::from_mins(minutes));
+        // The writer stops answering at minute 100 and recovers at minute 183.
+        let writer_answers = |now: UnixTimestampMillis| now < minute(100) || now >= minute(183);
+        let mut held = HeldLease::acquire_until(minute(200))?;
+        let clock = ScheduledClock::starting_at(START);
+        let mut attempts = Vec::new();
+        let mut heartbeat = |request: WalletBuildLeaseHeartbeatRequest| {
+            let asked_at = clock.now();
+            if !writer_answers(asked_at) {
+                // Refused at once at minute 120; at minute 180 the call waits
+                // out its two-minute cap.
+                if asked_at == minute(180) {
+                    clock.elapse(Duration::from_mins(2));
+                }
+                attempts.push((asked_at, None));
+                return Ok(WalletBuildLeaseHeartbeat::at(clock.now()));
+            }
+            attempts.push((asked_at, request.renewal_limit()));
+            Ok(WalletBuildLeaseHeartbeat::renew(
+                asked_at,
+                lease_expiry_after(asked_at, FOUR_HOURS),
+            ))
+        };
+        let supervision = BuildSupervision {
+            progress: &held.progress,
+            clock: &clock,
+            lease_duration: FOUR_HOURS,
+        };
+
+        LeaseRenewal::new(
+            supervision,
+            WalletBuildLeasePhase::CanonicalReplayInProgress,
+            &mut heartbeat,
+            &mut held.cleanup,
+        )
+        .supervise(
+            held.builder.lease(),
+            || {
+                for elapsed in 1..=250 {
+                    clock.advance(Duration::from_mins(1));
+                    if elapsed % 30 == 0 {
+                        held.progress.record();
+                    }
+                }
+                Ok(())
+            },
+            |requested| apply_to(&mut held.builder, requested),
+        )?;
+
+        // The minute-60 renewal reached minute 240. A full interval after the
+        // capped minute-180 call would be minute 242, after that expiry, so
+        // the retry ran at minute 225, a quarter interval before it, and
+        // renewed to one duration past the minute-180 check.
+        assert_eq!(
+            clock.checks(),
+            [minute(60), minute(120), minute(180), minute(225)]
+        );
+        assert_eq!(
+            attempts,
+            [
+                (minute(60), Some(minute(240))),
+                (minute(120), None),
+                (minute(180), None),
+                (minute(225), Some(minute(420))),
+            ]
+        );
+        assert_eq!(held.builder.lease().expires_at(), minute(420));
+        held.builder
+            .heartbeat(WalletBuildLeaseHeartbeat::at(minute(250)))?;
         Ok(())
     }
 

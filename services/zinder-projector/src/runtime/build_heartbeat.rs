@@ -261,9 +261,12 @@ fn answer_within<T>(
 /// Returns whether a failed retention renewal only declines this heartbeat.
 ///
 /// Mid-step, the build asks again at its next check, so a transient failure
-/// waits for that check while both leases are still live. Once either lease
-/// has expired, or at a phase boundary, the failure stops the build and keeps
-/// its cause.
+/// waits for that check while both leases are still live. The build brings
+/// that check forward when it would come too close to the build lease expiry,
+/// which is also the earlier of the two: each heartbeat renews the retention
+/// lease first, to the same expiry, and declines the build renewal when the
+/// retention renewal fails. Once either lease has expired, or at a phase
+/// boundary, the failure stops the build and keeps its cause.
 fn retries_retention_renewal(
     phase: WalletBuildLeasePhase,
     error: &CanonicalWriterControlError,
