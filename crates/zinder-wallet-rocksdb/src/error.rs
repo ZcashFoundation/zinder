@@ -136,7 +136,7 @@ pub enum RocksDbWalletError {
     /// A READY, following, query, or recovery open encountered a store that
     /// covers only a settled prefix and records no canonical epoch or event.
     #[error(
-        "wallet RocksDB store {path} is FENCED at settled height {fence_height}: it records no canonical epoch or chain event, so it cannot be served, followed, or backed up; build a READY wallet in a fresh path"
+        "wallet RocksDB store {path} is FENCED at settled height {fence_height}: it records no canonical epoch or chain event, so it cannot be served, followed, or backed up; advance it to READY with RocksDbWalletFencedStore::advance_to_ready, or build a READY wallet in a fresh path"
     )]
     StoreFenced {
         /// Rejected store path.
@@ -156,6 +156,36 @@ pub enum RocksDbWalletError {
         fence_height: u32,
         /// Settled tip height of the canonical view that was checked.
         canonical_settled_height: u32,
+    },
+    /// A fenced advance named a target above the canonical settled tip.
+    #[error(
+        "fenced wallet advance target height {target_height} lies above the canonical settled tip at height {canonical_settled_height}; no step was written"
+    )]
+    AdvanceTargetNotSettled {
+        /// Requested settled fence height.
+        target_height: u32,
+        /// Settled tip height of the canonical view that was checked.
+        canonical_settled_height: u32,
+    },
+    /// The canonical unsettled suffix exceeds the caller's per-transition block limit.
+    #[error(
+        "the READY handoff must apply {unsettled_blocks} unsettled blocks in one transition, more than max_transition_blocks ({max_transition_blocks}); raise the limit, and the wallet stays FENCED meanwhile"
+    )]
+    ReadyHandoffExceedsTransitionBlocks {
+        /// Blocks between the canonical settled and visible tips.
+        unsettled_blocks: u32,
+        /// The caller's per-transition block limit.
+        max_transition_blocks: u32,
+    },
+    /// The canonical unsettled suffix exceeds the fenced wallet's undo depth.
+    #[error(
+        "the READY handoff needs undo rows for {unsettled_blocks} unsettled blocks, more than the wallet's supported reorg depth ({supported_reorg_depth}); raise it with RocksDbWalletFencedStore::raise_supported_reorg_depth, and the wallet stays FENCED meanwhile"
+    )]
+    ReadyHandoffExceedsUndoDepth {
+        /// Blocks between the canonical settled and visible tips.
+        unsettled_blocks: u32,
+        /// The wallet's recorded undo depth.
+        supported_reorg_depth: u32,
     },
     /// The canonical store does not attest a wallet's recorded settled fence.
     #[error(

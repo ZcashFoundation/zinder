@@ -31,7 +31,7 @@ pub use build::{
     validate_wallet_projection_pre_promotion_fence, validate_wallet_settled_fence,
 };
 pub use error::RocksDbWalletError;
-pub use fenced::RocksDbWalletFencedStore;
+pub use fenced::{RocksDbWalletFencedStore, WalletFenceAdvanceOptions};
 pub use projection_load::address_transaction_sort_memory_bytes;
 pub use secondary::{RocksDbWalletSecondary, WalletPrimaryState, WalletSecondaryCatchupOutcome};
 pub use store::{
