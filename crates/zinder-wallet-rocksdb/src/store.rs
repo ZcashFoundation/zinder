@@ -1150,17 +1150,14 @@ impl RocksDbWalletStore {
                 observed: control.network,
             });
         }
-        let ready_evidence = match &control.build_state {
-            WalletProjectionBuildState::Ready(ready_evidence) => ready_evidence,
-            WalletProjectionBuildState::Fenced(fenced) => {
-                return Err(RocksDbWalletError::StoreFenced {
-                    path: store_path,
-                    fence_height: fenced.fence.through().height.value(),
-                });
-            }
-            WalletProjectionBuildState::Building(_) | _ => {
-                return Err(RocksDbWalletError::StoreNotReady { path: store_path });
-            }
+        if let WalletProjectionBuildState::Fenced(fenced) = &control.build_state {
+            return Err(RocksDbWalletError::StoreFenced {
+                path: store_path,
+                fence_height: fenced.fence.through().height.value(),
+            });
+        }
+        let WalletProjectionBuildState::Ready(ready_evidence) = &control.build_state else {
+            return Err(RocksDbWalletError::StoreNotReady { path: store_path });
         };
         let block_hash_cache = BlockHashChunkCache::for_bounded_open(&bounded_open);
         Ok(RocksDbWalletFollowingStore {
@@ -1756,6 +1753,12 @@ impl RocksDbWalletFollowingStore {
             return Err(RocksDbWalletError::NetworkMismatch {
                 expected: expected_network,
                 observed: expected_control.network,
+            });
+        }
+        if let WalletProjectionBuildState::Fenced(fenced) = &expected_control.build_state {
+            return Err(RocksDbWalletError::StoreFenced {
+                path: target.to_path_buf(),
+                fence_height: fenced.fence.through().height.value(),
             });
         }
         let WalletProjectionBuildState::Ready(ready_evidence) = &expected_control.build_state

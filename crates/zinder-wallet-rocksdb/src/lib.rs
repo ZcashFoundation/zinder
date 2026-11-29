@@ -33,7 +33,7 @@ pub use build::{
 pub use error::RocksDbWalletError;
 pub use fenced::RocksDbWalletFencedStore;
 pub use projection_load::address_transaction_sort_memory_bytes;
-pub use secondary::{RocksDbWalletSecondary, WalletSecondaryCatchupOutcome};
+pub use secondary::{RocksDbWalletSecondary, WalletPrimaryState, WalletSecondaryCatchupOutcome};
 pub use store::{
     RocksDbWalletBuildStore, RocksDbWalletFollowingStore, RocksDbWalletStore,
     WALLET_ROCKSDB_SCHEMA_VERSION, WalletOwnerCheckpointAdmission, WalletOwnerCheckpointEvidence,

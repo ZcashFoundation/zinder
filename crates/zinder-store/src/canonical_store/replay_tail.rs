@@ -20,7 +20,8 @@ use std::collections::VecDeque;
 use zinder_core::{BlockHeight, BlockId, CanonicalBlockFactsSequenceDigestBuilder};
 
 use super::{
-    CanonicalSequenceCheckpoint, CanonicalStoreError, block_replay::read_persisted_replay,
+    CanonicalSequenceCheckpoint, CanonicalStoreError,
+    block_replay::{PersistedReplayStep, read_persisted_replay},
     settled_segments::store_access::SegmentStoreContext,
 };
 
@@ -168,7 +169,16 @@ pub(super) fn authenticate_next_replay(
     previous: CanonicalSequenceCheckpoint,
     height: BlockHeight,
 ) -> Result<CanonicalSequenceCheckpoint, CanonicalStoreError> {
-    let persisted = read_persisted_replay(ctx, height)?;
+    extend_checkpoint(previous, height, &read_persisted_replay(ctx, height)?)
+}
+
+/// Extends `previous` by the persisted replay step read for `height`, which
+/// must link to it by parent hash.
+pub(super) fn extend_checkpoint(
+    previous: CanonicalSequenceCheckpoint,
+    height: BlockHeight,
+    persisted: &PersistedReplayStep,
+) -> Result<CanonicalSequenceCheckpoint, CanonicalStoreError> {
     let facts = persisted.replay.facts();
     if facts.block_header.parent_hash != previous.through().hash {
         return Err(CanonicalStoreError::block_replay_sequence(format!(

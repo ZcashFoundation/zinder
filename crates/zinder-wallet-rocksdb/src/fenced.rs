@@ -95,17 +95,15 @@ impl RocksDbWalletFencedStore {
                 observed: control.network,
             });
         }
-        let evidence = match &control.build_state {
-            WalletProjectionBuildState::Fenced(evidence) => evidence.clone(),
-            WalletProjectionBuildState::Ready(_) => {
-                return Err(RocksDbWalletError::AdmissionChanged {
-                    reason: "wallet store is READY, not FENCED; open it for following",
-                });
-            }
-            WalletProjectionBuildState::Building(_) | _ => {
-                return Err(RocksDbWalletError::StoreNotReady { path: store_path });
-            }
+        if matches!(control.build_state, WalletProjectionBuildState::Ready(_)) {
+            return Err(RocksDbWalletError::AdmissionChanged {
+                reason: "wallet store is READY, not FENCED; open it for following",
+            });
+        }
+        let WalletProjectionBuildState::Fenced(evidence) = &control.build_state else {
+            return Err(RocksDbWalletError::StoreNotReady { path: store_path });
         };
+        let evidence = evidence.clone();
         validate_wallet_settled_fence(canonical_store, control.network, evidence.fence)?;
         Ok(Self {
             bounded_open,

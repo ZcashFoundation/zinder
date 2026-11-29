@@ -1899,10 +1899,13 @@ mod tests {
             ));
         }
 
-        // A segment checkpoint that the replay cannot reach refuses every
-        // unpersisted height it brackets and leaves the other segments usable.
+        // A segment checkpoint that disagrees with its rows is refused at its
+        // own end height and at every height its replay brackets, including
+        // the next segment, which replays from it. Heights the forged
+        // checkpoint does not bracket, and the settled tip, still resolve.
         let mut forged = entries.clone();
         let original = forged[1].end_sequence_checkpoint;
+        assert_eq!(original.through().height, BlockHeight::new(8));
         forged[1].end_sequence_checkpoint = CanonicalSequenceCheckpoint::from_admitted_parts(
             original.through(),
             original.retained_block_count(),
@@ -1913,26 +1916,32 @@ mod tests {
             ),
             original.logical_replay_bytes(),
         );
-        for height in [5, 6, 7] {
-            assert!(matches!(
+        for height in 5..=11 {
+            assert!(
+                matches!(
+                    super::super::super::settled_prefix::settled_prefix_checkpoint(
+                        ctx,
+                        &forged,
+                        &ready,
+                        BlockHeight::new(height),
+                    ),
+                    Err(CanonicalStoreError::BlockReplaySequenceInvalid { .. })
+                ),
+                "forged segment checkpoint was accepted at height {height}"
+            );
+        }
+        for height in [1, 4, 12] {
+            assert!(
                 super::super::super::settled_prefix::settled_prefix_checkpoint(
                     ctx,
                     &forged,
                     &ready,
                     BlockHeight::new(height),
-                ),
-                Err(CanonicalStoreError::BlockReplaySequenceInvalid { .. })
-            ));
+                )
+                .is_ok(),
+                "height {height} lies outside the forged bracket"
+            );
         }
-        assert!(
-            super::super::super::settled_prefix::settled_prefix_checkpoint(
-                ctx,
-                &forged,
-                &ready,
-                BlockHeight::new(3),
-            )
-            .is_ok()
-        );
         Ok(())
     }
 
