@@ -306,17 +306,22 @@ async fn readers_only_waits_for_wallet_publication() -> eyre::Result<()> {
             StartupStage::CatchingUpWalletProjection,
         )
         .await?;
-        tokio::time::sleep(Duration::from_millis(1100)).await;
-        let (status, body) = http_get(ops_addr, "/readyz").await?;
-        eyre::ensure!(
-            status == 503,
-            "unexpected readiness response {status}: {body}"
-        );
-        let readiness: serde_json::Value = serde_json::from_str(&body)?;
-        eyre::ensure!(
-            readiness["phase"] == StartupStage::CatchingUpWalletProjection.as_str(),
-            "readers started before wallet publication: {body}"
-        );
+        // The supervisor probes the wallet store once a second; across two
+        // probes the readers must stay held back.
+        let held_until = tokio::time::Instant::now() + Duration::from_millis(2_100);
+        while tokio::time::Instant::now() < held_until {
+            let (status, body) = http_get(ops_addr, "/readyz").await?;
+            eyre::ensure!(
+                status == 503,
+                "unexpected readiness response {status}: {body}"
+            );
+            let readiness: serde_json::Value = serde_json::from_str(&body)?;
+            eyre::ensure!(
+                readiness["phase"] == StartupStage::CatchingUpWalletProjection.as_str(),
+                "readers started before wallet publication: {body}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         std::fs::rename(&wallet_path, sandbox.path().join("building-wallet"))?;
         std::fs::rename(&ready_path, &wallet_path)?;
         await_phase(
@@ -412,6 +417,17 @@ async fn the_explorer_serves_its_canonical_methods_with_a_view_store_it_refuses(
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        // A canonical method keeps serving without the refused views.
+        let mut explorer =
+            zinder_proto::v1::explorer::explorer_query_client::ExplorerQueryClient::connect(
+                format!("http://{explorer_addr}"),
+            )
+            .await?;
+        explorer
+            .displaced_block_history(
+                zinder_proto::v1::explorer::DisplacedBlockHistoryRequest::default(),
+            )
+            .await?;
         stop_supervisor(&mut child).await
     }
     .await;

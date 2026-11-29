@@ -1162,6 +1162,28 @@ impl MaterializedViewStore {
         Self::open_primary(path.as_ref(), options, ManifestAdmission::ExactBundled)
     }
 
+    /// Returns whether `path` holds a view store whose writer has recorded
+    /// its manifest, so a reader that opens it now sees its final admission.
+    ///
+    /// A store this release would refuse, such as an older format, counts as
+    /// recorded, because waiting cannot change the reader's answer; a store
+    /// that cannot be read yet does not.
+    #[must_use]
+    pub fn manifest_recorded_at_path(path: impl AsRef<Path>) -> bool {
+        match Self::probe_existing_store_at_path(
+            path.as_ref(),
+            RocksDbResourceBudget::read_only_probe_defaults(),
+        ) {
+            Ok(Some(probed)) => !probed.recorded_consumers.is_empty(),
+            Ok(None)
+            | Err(
+                MaterializedViewStoreError::Open { .. }
+                | MaterializedViewStoreError::Operation { .. },
+            ) => false,
+            Err(_) => true,
+        }
+    }
+
     /// Reports whether `path` holds an initialized materialized-view store,
     /// without opening it for writes.
     ///

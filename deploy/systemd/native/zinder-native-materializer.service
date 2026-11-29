@@ -1,6 +1,6 @@
 [Unit]
 Description=Zinder materialized-view writer
-Requires=zinder-native-index.service
+Wants=zinder-native-index.service
 After=zinder-native-index.service
 PartOf=zinder-native.target
 

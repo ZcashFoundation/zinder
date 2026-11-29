@@ -523,6 +523,20 @@ fn startup_gate_before(role: ServiceRole, canonical_path: &Path) -> StartupGate 
     }
 }
 
+/// Returns whether the view store at `path` exists with its manifest
+/// recorded, so the Explorer opening it sees the materializer's admission.
+async fn view_store_manifest_recorded(path: &Path) -> bool {
+    if !path.join("CURRENT").exists() {
+        return false;
+    }
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        zinder_materialized_views::MaterializedViewStore::manifest_recorded_at_path(path)
+    })
+    .await
+    .unwrap_or(false)
+}
+
 /// Roles whose unexpected exit the supervisor drops instead of draining the
 /// group, because no other role depends on them.
 const fn role_is_optional(role: ServiceRole) -> bool {
@@ -568,7 +582,7 @@ async fn gate_satisfied<'a>(
             view_store_path,
             wait_until,
         } => {
-            view_store_path.join("CURRENT").exists()
+            view_store_manifest_recorded(view_store_path).await
                 || tokio::time::Instant::now() >= *wait_until
                 || snapshots.any(|snapshot| {
                     snapshot.role_kind == ServiceRole::Materializer && snapshot.state == "exited"
@@ -944,6 +958,18 @@ mod tests {
         let starting = RoleOpsSnapshot::starting(ServiceRole::Materializer, false, None);
         std::fs::create_dir(&view_store_path)?;
         std::fs::write(view_store_path.join("CURRENT"), "MANIFEST-000001\n")?;
+        assert!(
+            !gate_satisfied(&gate, [&starting].into_iter()).await,
+            "a CURRENT file without a recorded manifest is not a settled store"
+        );
+        std::fs::remove_file(view_store_path.join("CURRENT"))?;
+        drop(
+            zinder_materialized_views::MaterializedViewStore::open_explorer_views(
+                &view_store_path,
+                zinder_materialized_views::MaterializedViewStoreOptions::default(),
+            )
+            .map_err(std::io::Error::other)?,
+        );
         assert!(gate_satisfied(&gate, [&starting].into_iter()).await);
         Ok(())
     }

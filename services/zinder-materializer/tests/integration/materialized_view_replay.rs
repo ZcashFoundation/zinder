@@ -396,7 +396,12 @@ async fn the_spawned_tailer_writes_no_view_rows_until_the_writer_follows_the_tip
         cancel.clone(),
     );
 
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // A pass that evaluated the gate persists a paused status record.
+    wait_until(|| {
+        materialized_view_status(&view)
+            .is_ok_and(|status| status.health == MaterializedViewHealth::Paused as i32)
+    })
+    .await?;
     let rows_during_catch_up = block_summary_hashes(&view, CHAIN_TIP_HEIGHT)?;
     let cursors_during_catch_up = chain_event_cursors(&view)?;
     readiness.update_admission(|admission| admission.phase = Some(IngestPhase::FollowingTip));
