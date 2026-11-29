@@ -605,13 +605,11 @@ pub struct MaterializedViewStore {
     io_mode: RocksDbIoMode,
     resource_gauge_throttle: Arc<ResourceGaugeThrottle>,
     logical_write_bytes: Arc<AtomicU64>,
-    /// Counts the secondary catch-ups that observed a change in whether the
-    /// replay-stop marker is present, so a reader can tell whether its view
-    /// reads spanned one.
-    replay_stop_generation: Arc<AtomicU64>,
-    /// Counts completed secondary catch-ups, so a reader can tell whether its
-    /// direct reads all came from one secondary state.
-    catch_up_generation: Arc<AtomicU64>,
+    /// Counts the secondary catch-ups that observed the views change: block
+    /// replay wrote, the replay-stop marker appeared or cleared, or a catch-up
+    /// failed or recovered. A reader whose reads spanned a change refuses its
+    /// response.
+    view_state_generation: Arc<AtomicU64>,
     /// Whether the latest secondary catch-up failed, so readers serve no view
     /// from a state the secondary could not refresh or validate.
     catch_up_failed: Arc<AtomicBool>,
@@ -1281,8 +1279,7 @@ impl MaterializedViewStore {
             io_mode: bounded_open.io_mode,
             resource_gauge_throttle: Arc::new(ResourceGaugeThrottle::default()),
             logical_write_bytes: Arc::new(AtomicU64::new(0)),
-            replay_stop_generation: Arc::new(AtomicU64::new(0)),
-            catch_up_generation: Arc::new(AtomicU64::new(0)),
+            view_state_generation: Arc::new(AtomicU64::new(0)),
             catch_up_failed: Arc::new(AtomicBool::new(false)),
         };
         store.admit_locked_primary(is_fresh_store, manifest_admission)?;
@@ -1387,8 +1384,7 @@ impl MaterializedViewStore {
             io_mode: bounded_open.io_mode,
             resource_gauge_throttle: Arc::new(ResourceGaugeThrottle::default()),
             logical_write_bytes: Arc::new(AtomicU64::new(0)),
-            replay_stop_generation: Arc::new(AtomicU64::new(0)),
-            catch_up_generation: Arc::new(AtomicU64::new(0)),
+            view_state_generation: Arc::new(AtomicU64::new(0)),
             catch_up_failed: Arc::new(AtomicBool::new(false)),
         };
         store.admit_open_secondary_store(manifest_admission)?;
@@ -1445,7 +1441,7 @@ impl MaterializedViewStore {
             .swap(outcome.is_err(), Ordering::AcqRel)
             != outcome.is_err()
         {
-            self.replay_stop_generation.fetch_add(1, Ordering::AcqRel);
+            self.view_state_generation.fetch_add(1, Ordering::AcqRel);
         }
         outcome
     }
@@ -1475,7 +1471,7 @@ impl MaterializedViewStore {
     }
 
     fn catch_up_secondary(&self) -> Result<(), MaterializedViewStoreError> {
-        let stopped_before = !matches!(self.replay_stop(), Ok(None));
+        let before = self.replay_state();
         let caught_up = self.db.try_catch_up_with_primary().map_err(|source| {
             MaterializedViewStoreError::Operation {
                 operation: "try_catch_up_with_primary",
@@ -1483,25 +1479,34 @@ impl MaterializedViewStore {
                 source,
             }
         });
-        // A catch-up that observes the marker change, either way, moves the
+        // A catch-up that brings in a replay write or a stop moves the
         // generation, so a reader whose reads spanned it refuses its response.
-        if stopped_before != !matches!(self.replay_stop(), Ok(None)) {
-            self.replay_stop_generation.fetch_add(1, Ordering::AcqRel);
+        // The status record, which the writer rewrites every second, is not
+        // part of the replay state and moves nothing.
+        if self.replay_state() != before {
+            self.view_state_generation.fetch_add(1, Ordering::AcqRel);
         }
-        self.catch_up_generation.fetch_add(1, Ordering::AcqRel);
         caught_up
     }
 
-    /// Returns the number of secondary catch-ups completed so far, after
-    /// waiting for one in progress.
-    ///
-    /// A reader that reads views without one snapshot compares the value
-    /// before and after its reads: equal values mean every read saw one
-    /// secondary state. A primary never catches up and always reports zero.
-    #[must_use]
-    pub fn read_generation(&self) -> u64 {
-        let _settled = self.is_secondary.then(|| self.catch_up_barrier.read());
-        self.catch_up_generation.load(Ordering::Acquire)
+    /// What every block-replay write changes: a chain-event cursor or the
+    /// transition record. Whether replay is stopped is part of it too.
+    fn replay_state(&self) -> (bool, Vec<Option<Vec<u8>>>) {
+        let stopped = !matches!(self.replay_stop(), Ok(None));
+        let mut written: Vec<Option<Vec<u8>>> = self
+            .chain_event_consumer_names()
+            .chain(self.event_only_chain_event_consumer_names())
+            .map(|consumer| self.get_chain_event_cursor(consumer).ok().flatten())
+            .collect();
+        written.push(
+            self.get(
+                MaterializedViewStoreTable::ConsumerMetadata,
+                CHAIN_EVENT_TRANSITION_KEY,
+            )
+            .ok()
+            .flatten(),
+        );
+        (stopped, written)
     }
 
     /// Admits the views for one response: records whether the replay-stop
@@ -1515,7 +1520,7 @@ impl MaterializedViewStore {
     pub fn replay_stop_watch(&self) -> MaterializedViewReplayStopWatch {
         let _settled = self.is_secondary.then(|| self.catch_up_barrier.read());
         MaterializedViewReplayStopWatch {
-            generation: self.replay_stop_generation.load(Ordering::Acquire),
+            generation: self.view_state_generation.load(Ordering::Acquire),
             stopped: self.catch_up_failed.load(Ordering::Acquire)
                 || !matches!(self.replay_stop(), Ok(None)),
         }
@@ -3980,32 +3985,35 @@ mod tests {
     }
 
     #[test]
-    fn the_read_generation_moves_with_every_secondary_catch_up() -> Result<()> {
+    fn the_view_state_generation_moves_only_when_replay_writes() -> Result<()> {
         let directory = tempdir()?;
         let primary_path = directory.path().join("primary");
-        let primary = MaterializedViewStore::open(
-            &primary_path,
-            MaterializedViewStoreOptions {
-                consumers: &[TEST_CONSUMER_SCHEMA],
-                ..MaterializedViewStoreOptions::default()
-            },
-        )?;
+        let options = || MaterializedViewStoreOptions {
+            consumers: MaterializedViewStore::bundled_consumers(),
+            ..MaterializedViewStoreOptions::default()
+        };
+        let primary = MaterializedViewStore::open(&primary_path, options())?;
         let secondary = MaterializedViewStore::open_secondary(
             &primary_path,
             directory.path().join("secondary"),
-            MaterializedViewStoreOptions {
-                consumers: &[TEST_CONSUMER_SCHEMA],
-                ..MaterializedViewStoreOptions::default()
-            },
+            options(),
         )?;
-        let before = secondary.read_generation();
-        assert_eq!(secondary.read_generation(), before, "reads alone keep it");
-        primary.put_consumer(TEST_CONSUMER_CF, b"row", b"value")?;
+        let admitted = secondary.replay_stop_watch();
+
+        primary.put_materialized_view_status(b"status")?;
+        secondary.try_catch_up()?;
+        assert_eq!(
+            secondary.replay_stop_watch(),
+            admitted,
+            "a status refresh is not a replay write"
+        );
+
+        primary.put_chain_event_cursor(crate::BLOCK_SUMMARY_CONSUMER_NAME, &[1])?;
         secondary.try_catch_up()?;
         assert_ne!(
-            secondary.read_generation(),
-            before,
-            "reads spanning a catch-up must see the generation move"
+            secondary.replay_stop_watch(),
+            admitted,
+            "reads spanning a replay write must see the generation move"
         );
         Ok(())
     }

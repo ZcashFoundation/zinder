@@ -1435,6 +1435,10 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
         let started = Instant::now();
         let views_watch = self.views_watch();
         let outcome = async {
+            // Withdrawn views refuse here as retryably unavailable before the
+            // reader's own catch-up can turn a lasting store fault into an
+            // internal error.
+            self.views_for(OP.method)?;
             let materialized_view_reader =
                 self.require_transaction_history_materialized_view_reader()?;
             materialized_view_reader
@@ -1477,7 +1481,6 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             let mut client = self.wallet_client(OP.method).await?;
             query_recent_transactions(
                 materialized_view_store,
-                self.canonical_store.as_ref(),
                 &mut client,
                 &self.upstream_observation_cache,
                 request,
@@ -1505,7 +1508,6 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             let mut client = self.wallet_client(OP.method).await?;
             query_overview_snapshot(
                 materialized_view_store,
-                self.canonical_store.as_ref(),
                 &mut client,
                 &self.upstream_observation_cache,
                 request,
@@ -2465,6 +2467,38 @@ mod tests {
             .await?
             .err()
             .ok_or("a ServerInfo response that spanned the stop must be refused")?;
+        assert_eq!(refused.code(), tonic::Code::Unavailable);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn transaction_history_over_views_whose_catch_up_failed_is_retryably_unavailable()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempdir()?;
+        let primary_path = directory.path().join("primary");
+        let options = || MaterializedViewStoreOptions {
+            consumers: MaterializedViewStore::bundled_consumers(),
+            ..MaterializedViewStoreOptions::default()
+        };
+        let primary = MaterializedViewStore::open(&primary_path, options())?;
+        let secondary = MaterializedViewStore::open_secondary(
+            &primary_path,
+            directory.path().join("secondary"),
+            options(),
+        )?;
+        let adapter = ExplorerQueryGrpcAdapter::new(ExplorerServerInfoSettings {
+            network: zinder_core::Network::ZcashRegtest,
+        })
+        .with_materialized_view_store(secondary.clone());
+        drop(primary);
+        std::fs::remove_dir_all(&primary_path)?;
+        assert!(secondary.try_catch_up().is_err(), "the store is gone");
+
+        let refused = adapter
+            .transaction_history(Request::new(TransactionHistoryRequest::default()))
+            .await
+            .err()
+            .ok_or("withdrawn views must refuse the history")?;
         assert_eq!(refused.code(), tonic::Code::Unavailable);
         Ok(())
     }

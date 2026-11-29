@@ -22,7 +22,7 @@ use zinder_runtime::AuthenticatedChannel;
 use super::clamp_max_entries;
 use super::error::ExplorerError;
 use super::freshness::{
-    UpstreamObservationCache, attach_upstream_observation, build_explorer_freshness,
+    UpstreamObservationCache, admitted_view_freshness, attach_upstream_observation,
 };
 
 const DEFAULT_RANKING_LIMIT: u32 = 100;
@@ -59,12 +59,13 @@ pub(crate) async fn query_transparent_address_ranking(
         })?;
     let freshness = attach_upstream_observation(
         upstream_observation_cache,
-        build_explorer_freshness(
-            Some(materialized_view_store),
+        admitted_view_freshness(
+            materialized_view_store,
             EXPLORER_TRANSPARENT_ADDRESS_RANKING_V1,
-            Some(chain_epoch),
-            0,
-        )?,
+            chain_epoch,
+            wallet_client,
+        )
+        .await?,
     )
     .await;
 

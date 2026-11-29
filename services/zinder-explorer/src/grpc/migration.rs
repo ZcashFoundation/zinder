@@ -34,7 +34,7 @@ use zinder_runtime::AuthenticatedChannel;
 use super::chain_epoch::resolve_chain_epoch;
 use super::error::ExplorerError;
 use super::freshness::{
-    UpstreamObservationCache, attach_upstream_observation, build_explorer_freshness,
+    UpstreamObservationCache, admitted_view_freshness, attach_upstream_observation,
 };
 
 /// Hard cap on the block span one cohort or denomination request may cover.
@@ -80,12 +80,13 @@ pub(crate) async fn query_migration_overview(
     let chain_epoch = resolve_chain_epoch(wallet_client, None).await?;
     let freshness = attach_upstream_observation(
         upstream_observation_cache,
-        build_explorer_freshness(
-            Some(materialized_view_store),
+        admitted_view_freshness(
+            materialized_view_store,
             EXPLORER_MIGRATION_OVERVIEW_V1,
-            Some(chain_epoch),
-            0,
-        )?,
+            chain_epoch,
+            wallet_client,
+        )
+        .await?,
     )
     .await;
     Ok(Response::new(MigrationOverviewResponse {
@@ -118,12 +119,13 @@ pub(crate) async fn query_migration_cohorts(
     let chain_epoch = resolve_chain_epoch(wallet_client, inner.at_epoch_id).await?;
     let freshness = attach_upstream_observation(
         upstream_observation_cache,
-        build_explorer_freshness(
-            Some(materialized_view_store),
+        admitted_view_freshness(
+            materialized_view_store,
             EXPLORER_MIGRATION_COHORTS_V1,
-            Some(chain_epoch),
-            0,
-        )?,
+            chain_epoch,
+            wallet_client,
+        )
+        .await?,
     )
     .await;
     Ok(Response::new(MigrationCohortsResponse {
@@ -155,12 +157,13 @@ pub(crate) async fn query_migration_denominations(
     let chain_epoch = resolve_chain_epoch(wallet_client, inner.at_epoch_id).await?;
     let freshness = attach_upstream_observation(
         upstream_observation_cache,
-        build_explorer_freshness(
-            Some(materialized_view_store),
+        admitted_view_freshness(
+            materialized_view_store,
             EXPLORER_MIGRATION_DENOMINATIONS_V1,
-            Some(chain_epoch),
-            0,
-        )?,
+            chain_epoch,
+            wallet_client,
+        )
+        .await?,
     )
     .await;
     Ok(Response::new(MigrationDenominationsResponse {

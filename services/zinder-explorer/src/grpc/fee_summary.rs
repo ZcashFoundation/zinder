@@ -17,14 +17,16 @@ use zinder_core::BlockHeight;
 use zinder_core::wire::encode_height_key_ascending;
 use zinder_materialized_views::{BLOCK_SUMMARY_COLUMN_FAMILY, MaterializedViewStore};
 use zinder_proto::capabilities::EXPLORER_FEE_SUMMARY_V1;
-use zinder_proto::v1::explorer::{BlockSummaryRecord, FeeSummaryRequest, FeeSummaryResponse};
-use zinder_proto::v1::wallet::{self, wallet_query_client::WalletQueryClient};
+use zinder_proto::v1::explorer::{
+    BlockSummaryRecord, ExplorerFreshness, FeeSummaryRequest, FeeSummaryResponse,
+};
+use zinder_proto::v1::wallet::wallet_query_client::WalletQueryClient;
 use zinder_runtime::AuthenticatedChannel;
 
 use super::chain_epoch::resolve_chain_epoch;
 use super::error::ExplorerError;
 use super::freshness::{
-    UpstreamObservationCache, attach_upstream_observation, build_explorer_freshness,
+    UpstreamObservationCache, admitted_view_freshness, attach_upstream_observation,
 };
 
 /// Hard cap on the blocks one `FeeSummary` request aggregates.
@@ -48,7 +50,14 @@ pub(crate) async fn query_fee_summary(
         inner.end_height,
     )?;
     let chain_epoch = resolve_chain_epoch(wallet_client, None).await?;
-    let mut response = build_response(materialized_view_store, aggregate, chain_epoch)?;
+    let freshness = admitted_view_freshness(
+        materialized_view_store,
+        EXPLORER_FEE_SUMMARY_V1,
+        chain_epoch,
+        wallet_client,
+    )
+    .await?;
+    let mut response = build_response(aggregate, freshness);
     if let Some(freshness) = response.freshness.take() {
         response.freshness =
             Some(attach_upstream_observation(upstream_observation_cache, freshness).await);
@@ -131,23 +140,13 @@ fn aggregate_block_summaries(
     Ok(aggregate)
 }
 
-fn build_response(
-    materialized_view_store: &MaterializedViewStore,
-    aggregate: FeeAggregate,
-    chain_epoch: wallet::ChainEpoch,
-) -> Result<FeeSummaryResponse, Status> {
-    let freshness = build_explorer_freshness(
-        Some(materialized_view_store),
-        EXPLORER_FEE_SUMMARY_V1,
-        Some(chain_epoch),
-        0,
-    )?;
-    Ok(FeeSummaryResponse {
+fn build_response(aggregate: FeeAggregate, freshness: ExplorerFreshness) -> FeeSummaryResponse {
+    FeeSummaryResponse {
         freshness: Some(freshness),
         block_count: aggregate.block_count,
         transaction_count: aggregate.transaction_count,
         total_zip317_conventional_fee_zat: aggregate.total_fee_zat,
         min_zip317_conventional_fee_zat: aggregate.min_fee_zat.unwrap_or(0),
         max_zip317_conventional_fee_zat: aggregate.max_fee_zat.unwrap_or(0),
-    })
+    }
 }

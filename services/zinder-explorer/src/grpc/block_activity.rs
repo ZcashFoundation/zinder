@@ -22,7 +22,7 @@ use zinder_runtime::AuthenticatedChannel;
 
 use super::error::ExplorerError;
 use super::freshness::{
-    UpstreamObservationCache, attach_upstream_observation, build_explorer_freshness,
+    UpstreamObservationCache, admitted_view_freshness, attach_upstream_observation,
 };
 
 /// Server-side ceiling for one request-time activity aggregate.
@@ -69,12 +69,13 @@ pub(crate) async fn query_block_activity_distribution(
     let aggregate = aggregate_block_activity(&summaries)?;
     let freshness = attach_upstream_observation(
         upstream_observation_cache,
-        build_explorer_freshness(
-            Some(materialized_view_store),
+        admitted_view_freshness(
+            materialized_view_store,
             EXPLORER_BLOCK_ACTIVITY_DISTRIBUTION_V1,
-            Some(chain_epoch),
-            0,
-        )?,
+            chain_epoch,
+            wallet_client,
+        )
+        .await?,
     )
     .await;
 

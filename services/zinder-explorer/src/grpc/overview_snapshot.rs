@@ -46,11 +46,9 @@ use zinder_proto::wire::{
 };
 use zinder_runtime::AuthenticatedChannel;
 
-use super::canonical_read::SharedCanonicalSecondary;
 use super::error::ExplorerError;
 use super::freshness::{
-    UpstreamObservationCache, attach_upstream_observation, build_explorer_freshness,
-    require_indexed_tip_canonical,
+    UpstreamObservationCache, admitted_view_freshness, attach_upstream_observation,
 };
 use super::mempool::{MAX_MEMPOOL_SNAPSHOT_ENTRIES_PER_REQUEST, drain_wallet_mempool_snapshot};
 use super::mempool_event_counts::{clamp_window, read_mempool_event_counts};
@@ -80,7 +78,6 @@ const DEFAULT_FEE_SUMMARY_BLOCK_COUNT: u32 = 50;
 /// Executes one `ExplorerQuery.OverviewSnapshot` request.
 pub(crate) async fn query_overview_snapshot(
     materialized_view_store: &MaterializedViewStore,
-    canonical_store: Option<&SharedCanonicalSecondary>,
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
     upstream_observation_cache: &UpstreamObservationCache,
     request: Request<OverviewSnapshotRequest>,
@@ -101,18 +98,13 @@ pub(crate) async fn query_overview_snapshot(
         read_mempool_event_counts(materialized_view_store, limits.mempool_window_seconds)?;
     let mempool = aggregate_mempool_summary(wallet_client).await?;
     let available_value_pools = read_value_pools(wallet_client).await?;
-    let mut freshness = build_explorer_freshness(
-        Some(materialized_view_store),
+    let mut freshness = admitted_view_freshness(
+        materialized_view_store,
         EXPLORER_OVERVIEW_SNAPSHOT_V1,
-        Some(anchor.chain_epoch.clone()),
-        0,
-    )?;
-    require_indexed_tip_canonical(
-        &freshness,
-        &anchor.chain_epoch,
-        canonical_store,
-        "OverviewSnapshot",
-    )?;
+        anchor.chain_epoch,
+        wallet_client,
+    )
+    .await?;
     if mempool.is_none() {
         freshness
             .unavailable

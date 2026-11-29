@@ -53,7 +53,7 @@ use zinder_proto::capabilities::{
 use zinder_proto::v1::explorer::{
     BlockDetailRequest, BlockProductionInTimeRangeRequest, BlockProductionSeriesRequest,
     BlockSummariesInRangeRequest, CommitmentRootSearchRequest, DisplacedBlockDetailRequest,
-    DisplacedBlockHistoryRequest, ExplorerFreshness, OverviewSnapshotRequest,
+    DisplacedBlockHistoryRequest, ExplorerFreshness, FeeSummaryRequest, OverviewSnapshotRequest,
     PaidFeeDistributionRequest, RecentTransactionsRequest, ServerInfoRequest,
     TransactionDetailRequest, TransactionHistoryRequest, TransparentAddressDeltasRequest,
     block_detail_request, explorer_query_client::ExplorerQueryClient,
@@ -1839,6 +1839,105 @@ async fn views_that_end_on_a_replaced_block_serve_no_recent_transactions() -> Re
 
     views_only_server.shutdown().await?;
     explorer_server.shutdown().await?;
+    wallet_server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn views_behind_a_longer_replacing_branch_serve_no_recent_transactions() -> Result<()> {
+    let activations = sample_regtest_upgrade_activations();
+    let canonical_dir = TempDir::new()?;
+    let canonical_path = canonical_dir.path().join("canonical");
+    let secondary_dir = TempDir::new()?;
+
+    let (canonical_primary, mut baseline) =
+        publish_baseline_store(&canonical_path, secondary_dir.path(), &activations)?;
+    // This secondary never catches up, so it still resolves the replaced
+    // block 2 the views end on.
+    let (lagging_canonical, mv_secondary) =
+        open_explorer_secondaries(&canonical_path, secondary_dir.path())?;
+    let script_hash: [u8; 32] = Sha256::digest(&baseline.tx_b1_script).into();
+    let (canonical_primary, _, _, tx_b2_spend_id) =
+        commit_reorg_block2(&mut baseline, &activations, canonical_primary)?;
+    let (canonical_primary, _) = commit_append_block3(
+        &mut baseline.base_acc,
+        &activations,
+        canonical_primary,
+        tx_b2_spend_id,
+    )?;
+    let wallet_dir = TempDir::new()?;
+    let wallet_fixture = WalletServingStoreFixture::from_published_canonical(
+        wallet_dir,
+        &canonical_path,
+        canonical_primary,
+        &activations,
+    )?;
+    let (wallet_server, _wallet_fixtures) = spawn_wallet_server(wallet_fixture).await?;
+    let lagging = ExplorerQueryGrpcAdapter::new(ExplorerServerInfoSettings {
+        network: Network::ZcashRegtest,
+    })
+    .with_canonical_store(Arc::new(RwLock::new(lagging_canonical)))
+    .with_materialized_view_store(mv_secondary.clone())
+    .with_wallet_query_endpoint(format!("http://{}", wallet_server.addr));
+    let absent = ExplorerQueryGrpcAdapter::new(ExplorerServerInfoSettings {
+        network: Network::ZcashRegtest,
+    })
+    .with_materialized_view_store(mv_secondary)
+    .with_wallet_query_endpoint(format!("http://{}", wallet_server.addr));
+    let (lagging_server, mut lagging_client) = spawn_explorer_server(lagging).await?;
+    let (absent_server, mut absent_client) = spawn_explorer_server(absent).await?;
+
+    for client in [&mut lagging_client, &mut absent_client] {
+        let recent = client
+            .recent_transactions(RecentTransactionsRequest {
+                max_entries: 10,
+                from_cursor: Vec::new(),
+            })
+            .await;
+        assert_eq!(
+            recent.err().map(|status| status.code()),
+            Some(tonic::Code::Unavailable),
+            "block 2 of the replaced branch is not on the reported chain ending at block 3"
+        );
+        let overview = client
+            .overview_snapshot(OverviewSnapshotRequest::default())
+            .await;
+        assert_eq!(
+            overview.err().map(|status| status.code()),
+            Some(tonic::Code::Unavailable)
+        );
+        // No replay-stop marker is needed: with the marker's write lost,
+        // every view read refuses the displaced branch on its own.
+        let fees = client
+            .fee_summary(FeeSummaryRequest {
+                start_height: 1,
+                end_height: 2,
+            })
+            .await;
+        assert_eq!(
+            fees.err().map(|status| status.code()),
+            Some(tonic::Code::Unavailable)
+        );
+        let deltas = client
+            .transparent_address_deltas(TransparentAddressDeltasRequest {
+                address: Some(AddressLookup {
+                    selector: Some(address_lookup::Selector::ScriptHash(script_hash.to_vec())),
+                }),
+                start_height: 0,
+                end_height: 3,
+                max_entries: 0,
+                from_cursor: Vec::new(),
+                at_epoch_id: None,
+            })
+            .await;
+        assert_eq!(
+            deltas.err().map(|status| status.code()),
+            Some(tonic::Code::Unavailable)
+        );
+    }
+
+    absent_server.shutdown().await?;
+    lagging_server.shutdown().await?;
     wallet_server.shutdown().await?;
     Ok(())
 }

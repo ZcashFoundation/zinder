@@ -36,10 +36,12 @@ use super::canonical_read::{
     CanonicalReplayVisitError, SharedCanonicalSecondary, encode_intrinsic_value_balances,
     internal_canonical_error,
 };
+use super::chain_epoch::resolve_chain_epoch;
 use super::clamp_max_entries;
 use super::error::ExplorerError;
 use super::freshness::{
     UpstreamObservationCache, attach_upstream_observation, build_explorer_freshness,
+    views_on_reported_chain,
 };
 use zinder_materialized_views::{
     MaterializedViewState, MaterializedViewStore, MaterializedViewStoreError,
@@ -264,6 +266,19 @@ pub(crate) async fn transaction_history(
             &mut page.entries,
         )
         .await?;
+    }
+    // The page holds the canonical transactions the method promises only
+    // while the views are on the current chain, not just on the epoch their
+    // state records.
+    if let Some(store) = context.materialized_view_store {
+        let current = resolve_chain_epoch(wallet_client, None).await?;
+        if !views_on_reported_chain(store, &current, wallet_client).await? {
+            return Err(ExplorerError::upstream_unreachable(
+                "TransactionHistory is unavailable because the materialized views are not on \
+                 the current chain; retry once they catch up",
+            )
+            .into());
+        }
     }
     let freshness = attach_upstream_observation(
         context.upstream_observation_cache,

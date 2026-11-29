@@ -35,8 +35,8 @@ use zinder_runtime::AuthenticatedChannel;
 use super::clamp_max_entries;
 use super::error::ExplorerError;
 use super::freshness::{
-    UpstreamObservationCache, attach_upstream_observation, build_explorer_freshness,
-    indexed_tip_matches_chain_epoch,
+    UpstreamObservationCache, admitted_view_freshness, attach_upstream_observation,
+    build_explorer_freshness, indexed_tip_matches_chain_epoch,
 };
 
 const DEFAULT_HISTORY_PAGE_SIZE: u32 = 64;
@@ -92,12 +92,13 @@ pub(crate) async fn query_value_pool_flow_history(
         history_total_count(materialized_view_store, filter, count_domain_complete).await?;
     let freshness = attach_upstream_observation(
         upstream_observation_cache,
-        build_explorer_freshness(
-            Some(materialized_view_store),
+        admitted_view_freshness(
+            materialized_view_store,
             EXPLORER_VALUE_POOL_FLOW_HISTORY_V1,
-            Some(chain_epoch),
-            0,
-        )?,
+            chain_epoch,
+            wallet_client,
+        )
+        .await?,
     )
     .await;
 
@@ -241,12 +242,13 @@ pub(crate) async fn query_value_pool_flow_summary(
     .await?;
     let freshness = attach_upstream_observation(
         upstream_observation_cache,
-        build_explorer_freshness(
-            Some(materialized_view_store),
+        admitted_view_freshness(
+            materialized_view_store,
             EXPLORER_VALUE_POOL_FLOW_SUMMARY_V1,
-            Some(chain_epoch),
-            0,
-        )?,
+            chain_epoch,
+            wallet_client,
+        )
+        .await?,
     )
     .await;
     Ok(Response::new(ValuePoolFlowSummaryResponse {
@@ -295,12 +297,13 @@ pub(crate) async fn query_value_pool_flow_amount_threshold_summary(
     .await?;
     let freshness = attach_upstream_observation(
         upstream_observation_cache,
-        build_explorer_freshness(
-            Some(materialized_view_store),
+        admitted_view_freshness(
+            materialized_view_store,
             EXPLORER_VALUE_POOL_FLOW_AMOUNT_THRESHOLD_SUMMARY_V1,
-            Some(chain_epoch),
-            0,
-        )?,
+            chain_epoch,
+            wallet_client,
+        )
+        .await?,
     )
     .await;
 
@@ -353,12 +356,13 @@ pub(crate) async fn query_value_pool_flow_rounded_amount_summary(
     .await?;
     let freshness = attach_upstream_observation(
         upstream_observation_cache,
-        build_explorer_freshness(
-            Some(materialized_view_store),
+        admitted_view_freshness(
+            materialized_view_store,
             EXPLORER_VALUE_POOL_FLOW_ROUNDED_AMOUNT_SUMMARY_V1,
-            Some(chain_epoch),
-            0,
-        )?,
+            chain_epoch,
+            wallet_client,
+        )
+        .await?,
     )
     .await;
 

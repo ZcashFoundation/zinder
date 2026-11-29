@@ -19,16 +19,21 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tonic::Status;
 use zinder_materialized_views::{
-    BLOCK_SUMMARY_COLUMN_FAMILY, BLOCK_SUMMARY_CONSUMER_NAME, MaterializedViewStore,
+    BLOCK_SUMMARY_COLUMN_FAMILY, BLOCK_SUMMARY_CONSUMER_NAME, BlockSummaryConsumer,
+    MaterializedViewStore,
 };
 
-use super::canonical_read::SharedCanonicalSecondary;
+use super::chain_epoch::epoch_block;
 use super::error::ExplorerError;
-use zinder_core::wire::decode_rpc_block_hash_hex;
+use zinder_core::BlockHeight;
+use zinder_core::wire::encode_rpc_block_hash_hex;
 use zinder_proto::v1::explorer::{BlockSummaryRecord, ExplorerFreshness};
-use zinder_proto::v1::wallet::{self, ChainView, IndexedTip, MaterializedViewStatus, UpstreamTip};
+use zinder_proto::v1::wallet::{
+    self, ChainView, IndexedTip, MaterializedViewStatus, UpstreamTip, block_selector,
+    wallet_query_client::WalletQueryClient,
+};
+use zinder_runtime::AuthenticatedChannel;
 use zinder_source::{NodeSource, UpstreamHealthSnapshot};
-use zinder_store::BlockHashLookup;
 
 /// Shared, lock-protected handle to the most recent
 /// [`UpstreamHealthSnapshot`] the adapter has observed.
@@ -211,56 +216,87 @@ fn explorer_freshness(
     }
 }
 
-/// Refuses a response whose view rows end on a block the canonical chain
-/// replaced.
+/// Builds the freshness of a response that serves view rows as data of the
+/// chain `chain_epoch` reports, and admits the views only while they are on
+/// that chain.
 ///
-/// Heights alone cannot tell a lagging view from a displaced one, so the
-/// views' newest block is compared by hash: with the tip `chain_epoch` reports
-/// when both sit at one height, and with the visible best chain of the
-/// Explorer's canonical secondary when it has one. A secondary that has not
-/// yet indexed the views' newest block cannot refuse it.
-pub(crate) fn require_indexed_tip_canonical(
-    freshness: &ExplorerFreshness,
-    chain_epoch: &wallet::ChainEpoch,
-    canonical_store: Option<&SharedCanonicalSecondary>,
-    method: &'static str,
-) -> Result<(), Status> {
-    let Some(indexed) = freshness
-        .chain_view
-        .as_ref()
-        .and_then(|chain_view| chain_view.indexed_tip.as_ref())
-        .and_then(|indexed_tip| indexed_tip.tip.as_ref())
-    else {
-        return Ok(());
-    };
-    let displaced_from_reported_tip = chain_epoch
-        .visible_tip
-        .as_ref()
-        .is_some_and(|visible| visible.height == indexed.height && visible.hash != indexed.hash);
-    if displaced_from_reported_tip
-        || canonical_store.is_some_and(|store| indexed_tip_displaced(store, indexed))
-    {
-        return Err(ExplorerError::upstream_unreachable(format!(
-            "{method} is unavailable because the materialized views end on a block the \
-             canonical chain replaced; retry once they catch up"
-        ))
-        .into());
+/// This is the view admission every handler that serves view rows as
+/// current-chain data shares. The adapter's view watch, taken before the
+/// handler's first view read and confirmed after its last, refuses a response
+/// whose reads spanned a replay write; this function refuses one whose views
+/// are not on the reported chain. Neither depends on the materializer having
+/// written, or the Explorer having observed, a replay-stop marker.
+pub(crate) async fn admitted_view_freshness(
+    materialized_view_store: &MaterializedViewStore,
+    capability_version: &'static str,
+    chain_epoch: wallet::ChainEpoch,
+    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+) -> Result<ExplorerFreshness, Status> {
+    let freshness = build_explorer_freshness(
+        Some(materialized_view_store),
+        capability_version,
+        Some(chain_epoch.clone()),
+        0,
+    )?;
+    if views_on_reported_chain(materialized_view_store, &chain_epoch, wallet_client).await? {
+        return Ok(freshness);
     }
-    Ok(())
+    Err(ExplorerError::upstream_unreachable(format!(
+        "{capability_version} is unavailable because the materialized views are not on the \
+         chain the response reports; retry once they catch up"
+    ))
+    .into())
 }
 
-fn indexed_tip_displaced(store: &SharedCanonicalSecondary, indexed: &wallet::BlockTip) -> bool {
-    let Ok(hash) = decode_rpc_block_hash_hex(&indexed.hash) else {
-        return true;
+/// Returns whether the views' newest block is on the chain `chain_epoch`
+/// reports.
+///
+/// Heights alone cannot tell a lagging view from a displaced one, so the
+/// block is checked by hash: directly at the reported tip's height, through
+/// `WalletQuery.BlockIdBySelector` pinned to that epoch below it, and, for
+/// views ahead of the reported tip, by requiring the views' own block at the
+/// reported tip's height to be that tip, so every row the views hold extends
+/// the reported chain. Views with no block yet hold no rows to refuse. A
+/// membership the epoch cannot answer counts as not established.
+pub(crate) async fn views_on_reported_chain(
+    materialized_view_store: &MaterializedViewStore,
+    chain_epoch: &wallet::ChainEpoch,
+    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+) -> Result<bool, Status> {
+    let Some(indexed) = read_indexed_tip(materialized_view_store)?.and_then(|tip| tip.tip) else {
+        return Ok(true);
     };
-    let canonical = store.read();
-    match canonical.block_hash_lookup(hash) {
-        Ok(BlockHashLookup::Resolved(block)) => block.height.value() != indexed.height,
-        Ok(BlockHashLookup::NotInBestChain) | Err(_) => true,
-        Ok(BlockHashLookup::NotIndexed) => canonical
-            .chain_epoch()
-            .is_ok_and(|epoch| epoch.visible_tip_height.value() >= indexed.height),
-    }
+    Ok(match chain_epoch.visible_tip.as_ref() {
+        None => false,
+        Some(visible) if indexed.height == visible.height => indexed.hash == visible.hash,
+        Some(visible) if indexed.height > visible.height => {
+            read_block_summary_hash(materialized_view_store, visible.height)?.as_deref()
+                == Some(visible.hash.as_str())
+        }
+        Some(_) => epoch_block(
+            wallet_client,
+            chain_epoch,
+            block_selector::Selector::Height(indexed.height),
+        )
+        .await
+        .is_ok_and(|block| encode_rpc_block_hash_hex(block.hash) == indexed.hash),
+    })
+}
+
+fn read_block_summary_hash(
+    materialized_view_store: &MaterializedViewStore,
+    height: u32,
+) -> Result<Option<String>, Status> {
+    let Some(payload) = materialized_view_store
+        .get_consumer(
+            BLOCK_SUMMARY_COLUMN_FAMILY,
+            &BlockSummaryConsumer::key_for_height(BlockHeight::new(height)),
+        )
+        .map_err(|error| ExplorerError::internal(error.to_string()))?
+    else {
+        return Ok(None);
+    };
+    Ok(decode_indexed_tip(&payload)?.tip.map(|tip| tip.hash))
 }
 
 /// Returns true when the materialized-view indexed tip is the visible tip of the

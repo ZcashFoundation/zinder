@@ -24,7 +24,7 @@ use zinder_runtime::AuthenticatedChannel;
 
 use super::error::ExplorerError;
 use super::freshness::{
-    UpstreamObservationCache, attach_upstream_observation, build_explorer_freshness,
+    UpstreamObservationCache, admitted_view_freshness, attach_upstream_observation,
 };
 
 /// Executes one `ExplorerQuery.ConventionalFeeDistribution` request.
@@ -56,12 +56,13 @@ pub(crate) async fn query_conventional_fee_distribution(
     let (chain_epoch, visible_tip_height) = fetch_current_chain_epoch(wallet_client).await?;
     let freshness = attach_upstream_observation(
         upstream_observation_cache,
-        build_explorer_freshness(
-            Some(materialized_view_store),
+        admitted_view_freshness(
+            materialized_view_store,
             EXPLORER_CONVENTIONAL_FEE_DISTRIBUTION_V1,
-            Some(chain_epoch),
-            0,
-        )?,
+            chain_epoch,
+            wallet_client,
+        )
+        .await?,
     )
     .await;
 

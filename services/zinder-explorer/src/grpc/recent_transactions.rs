@@ -21,12 +21,10 @@ use zinder_proto::v1::wallet::{VisibleTipBlockRequest, wallet_query_client::Wall
 use zinder_proto::wire::decode_privacy_shape;
 use zinder_runtime::AuthenticatedChannel;
 
-use super::canonical_read::SharedCanonicalSecondary;
 use super::clamp_max_entries;
 use super::error::ExplorerError;
 use super::freshness::{
-    UpstreamObservationCache, attach_upstream_observation, build_explorer_freshness,
-    require_indexed_tip_canonical,
+    UpstreamObservationCache, admitted_view_freshness, attach_upstream_observation,
 };
 use zinder_materialized_views::{
     MaterializedViewStore, RECENT_TRANSACTIONS_COLUMN_FAMILY, TransactionFeesConsumer,
@@ -52,7 +50,6 @@ pub(crate) type RecentTransactionsStream =
 )]
 pub(crate) async fn query_recent_transactions(
     materialized_view_store: &MaterializedViewStore,
-    canonical_store: Option<&SharedCanonicalSecondary>,
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
     upstream_observation_cache: &UpstreamObservationCache,
     request: Request<RecentTransactionsRequest>,
@@ -89,7 +86,6 @@ pub(crate) async fn query_recent_transactions(
         .ok_or_else(|| {
             ExplorerError::internal("VisibleTipBlockResponse.chain_view.chain_epoch missing")
         })?;
-    let read_generation = materialized_view_store.read_generation();
     let rows = materialized_view_store
         .range_iterate_consumer(
             RECENT_TRANSACTIONS_COLUMN_FAMILY,
@@ -120,26 +116,13 @@ pub(crate) async fn query_recent_transactions(
 
     join_paid_fees(materialized_view_store, &mut entries)?;
     let cursor = last_key.map_or_else(Vec::new, |key| key.to_vec());
-    let freshness = build_explorer_freshness(
-        Some(materialized_view_store),
+    let freshness = admitted_view_freshness(
+        materialized_view_store,
         EXPLORER_TRANSACTION_RECENT_V1,
-        Some(chain_epoch.clone()),
-        0,
-    )?;
-    // Rows, fees, and the indexed tip must describe one view state.
-    if materialized_view_store.read_generation() != read_generation {
-        return Err(ExplorerError::upstream_unreachable(
-            "RecentTransactions read views across a secondary catch-up; retry",
-        )
-        .into());
-    }
-    // That state must also end on the canonical chain the response reports.
-    require_indexed_tip_canonical(
-        &freshness,
-        &chain_epoch,
-        canonical_store,
-        "RecentTransactions",
-    )?;
+        chain_epoch,
+        wallet_client,
+    )
+    .await?;
     let freshness = attach_upstream_observation(upstream_observation_cache, freshness).await;
     let chunk = RecentTransactionsChunk {
         freshness: Some(freshness),
