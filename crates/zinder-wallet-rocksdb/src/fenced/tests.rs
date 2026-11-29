@@ -213,9 +213,22 @@ fn an_unconfirmed_settled_step_stales_the_handle_while_disk_holds_the_new_fence(
         fenced.advance_settled_step(&canonical, BlockHeight::new(9), advance_options()?),
         Err(RocksDbWalletError::PublicationUnconfirmed { .. })
     ));
-    // The handle no longer trusts its in-memory fence.
+    // The handle no longer trusts its in-memory fence, including for a
+    // target its stale fence already reaches and a depth it already has.
     assert!(matches!(
         fenced.advance_settled_step(&canonical, BlockHeight::new(9), advance_options()?),
+        Err(RocksDbWalletError::FencedHandleStale)
+    ));
+    assert!(matches!(
+        fenced.advance_to_settled_fence(&canonical, BlockHeight::new(3), advance_options()?),
+        Err(RocksDbWalletError::FencedHandleStale)
+    ));
+    assert!(matches!(
+        fenced.advance_settled_step(&canonical, BlockHeight::new(3), advance_options()?),
+        Err(RocksDbWalletError::FencedHandleStale)
+    ));
+    assert!(matches!(
+        fenced.raise_supported_reorg_depth(REORG_WINDOW_BLOCKS),
         Err(RocksDbWalletError::FencedHandleStale)
     ));
     assert_eq!(fenced.fence().through().height.value(), 3);

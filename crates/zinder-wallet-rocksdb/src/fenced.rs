@@ -212,6 +212,7 @@ impl RocksDbWalletFencedStore {
     where
         Source: WalletProjectionReplaySource + ?Sized,
     {
+        self.require_current()?;
         while self.fence().through().height < target_height {
             self.advance_settled_step(canonical_store, target_height, options)?;
         }

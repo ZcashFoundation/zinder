@@ -327,8 +327,10 @@ fits the undo rows, and the writer retains the view's chain event. The store
 then advances to the view's settled tip, renewing that retention after each
 step. One more transition applies the unsettled blocks through the view's
 visible tip with their undo rows and records the view's epoch, tip, and chain
-event. Immediately before that write, the writer must still retain the event
-and record the same tip for its epoch, so following can resume from it. After
+event. Immediately before that write, the writer must still retain the event,
+record the same visible and settled tips for its epoch, and report the reorg
+window the store adopted, so following can resume from it with the undo rows
+the store holds. After
 the write, the retention is renewed once more; an expired or reclaimed lease
 cannot be renewed, so success proves the writer kept the event across the
 write, and a failure is reported as `ReadyHandoffRetentionLapsed` on a store

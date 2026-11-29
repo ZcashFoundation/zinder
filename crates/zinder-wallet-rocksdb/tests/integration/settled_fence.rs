@@ -1604,6 +1604,41 @@ impl WalletReadyHandoffAuthority for LapsingAfterAdmission<'_> {
     }
 }
 
+#[test]
+fn a_handoff_against_a_writer_that_settles_elsewhere_is_refused() -> TestResult {
+    let temporary = TempDir::new()?;
+    // Both stores follow the same blocks and record the same epochs, events,
+    // and visible tip, but the writer's three-block window settles through
+    // block 8 while the view's two-block window settles through block 9.
+    let view = followed_canonical(&temporary, "canonical", 0, u32::MAX)?;
+    let writer = followed_canonical_with_window(&temporary, "canonical-three-block-window", 3)?;
+    assert_eq!(
+        view.ready_evidence().visible_tip,
+        writer.ready_evidence().visible_tip
+    );
+    assert_eq!(
+        view.ready_evidence().visible_event_sequence,
+        writer.ready_evidence().visible_event_sequence
+    );
+    assert_ne!(view.sequence_checkpoint(), writer.sequence_checkpoint());
+    let wallet_path = temporary.path().join("wallet");
+    let fenced =
+        build_wallet_at_settled_fence(&view, &wallet_path, options(), BlockHeight::new(3))?.store;
+    assert!(matches!(
+        fenced.advance_to_ready(&view, advance_options(2)?, &mut writer_authority(&writer)),
+        Err(RocksDbWalletError::ReadyHandoffNotAdmitted { .. })
+    ));
+    assert_eq!(
+        open_fenced(&wallet_path, &view)?
+            .fence()
+            .through()
+            .height
+            .value(),
+        3
+    );
+    Ok(())
+}
+
 /// Reports a writer window other than the store's own, delegating the rest.
 struct ShallowWindow<'writer>(RocksDbCanonicalHandoffAuthority<'writer>, u32);
 

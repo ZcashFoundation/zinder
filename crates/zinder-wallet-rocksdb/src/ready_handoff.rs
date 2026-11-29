@@ -52,7 +52,8 @@ pub trait WalletReadyHandoffAuthority {
     /// Proves that the current writer still admits `source`'s event.
     ///
     /// The writer must be on `network`, still retain the event, and record
-    /// the same epoch tip for it, so following can resume from that event.
+    /// the same visible and settled tips for its epoch, so following can
+    /// resume from that event with the undo rows the wallet holds.
     fn admit_ready(
         &mut self,
         network: Network,
@@ -69,6 +70,7 @@ pub struct RocksDbCanonicalHandoffAuthority<'writer> {
     lease_id: ProjectionBuildLeaseId,
     lease_duration: Duration,
     retained: Option<(WalletCanonicalSourceIdentity, ProjectionBuildLease)>,
+    reported_window: Option<u32>,
 }
 
 impl<'writer> RocksDbCanonicalHandoffAuthority<'writer> {
@@ -85,6 +87,7 @@ impl<'writer> RocksDbCanonicalHandoffAuthority<'writer> {
             lease_id,
             lease_duration,
             retained: None,
+            reported_window: None,
         }
     }
 
@@ -111,7 +114,12 @@ impl<'writer> RocksDbCanonicalHandoffAuthority<'writer> {
         Ok(())
     }
 
-    /// Requires the writer's record of `source`'s epoch to name the same tip.
+    /// Requires the writer's record of `source`'s epoch to name the same
+    /// visible and settled tips.
+    ///
+    /// The settled tip decides which blocks the wallet keeps undo for, so a
+    /// writer that settles the epoch elsewhere, for example under a different
+    /// reorg window, could later replace a block the wallet holds no undo for.
     fn require_epoch(
         &self,
         source: WalletCanonicalSourceIdentity,
@@ -128,6 +136,12 @@ impl<'writer> RocksDbCanonicalHandoffAuthority<'writer> {
                 reason: "the current writer records a different tip for the handoff's epoch",
             });
         }
+        let settled = source.settled_tip();
+        if epoch.settled_tip_height != settled.height || epoch.settled_tip_hash != settled.hash {
+            return Err(RocksDbWalletError::ReadyHandoffNotAdmitted {
+                reason: "the current writer settles the handoff's epoch at a different block",
+            });
+        }
         if self.writer.ready_evidence().visible_event_sequence < position.event_sequence {
             return Err(RocksDbWalletError::ReadyHandoffNotAdmitted {
                 reason: "the current writer has not reached the handoff's event",
@@ -139,7 +153,9 @@ impl<'writer> RocksDbCanonicalHandoffAuthority<'writer> {
 
 impl WalletReadyHandoffAuthority for RocksDbCanonicalHandoffAuthority<'_> {
     fn reorg_window_blocks(&mut self) -> Result<u32, RocksDbWalletError> {
-        Ok(self.writer.reorg_policy().reorg_window_blocks())
+        let window = self.writer.reorg_policy().reorg_window_blocks();
+        self.reported_window = Some(window);
+        Ok(window)
     }
 
     fn retain_event(
@@ -201,6 +217,15 @@ impl WalletReadyHandoffAuthority for RocksDbCanonicalHandoffAuthority<'_> {
         if self.retained.map(|(retained, _)| retained) != Some(source) {
             return Err(RocksDbWalletError::ReadyHandoffNotAdmitted {
                 reason: "the handoff's event differs from the event the writer retains",
+            });
+        }
+        // The wallet adopted the reported window as its undo depth.
+        if self
+            .reported_window
+            .is_some_and(|window| window != self.writer.reorg_policy().reorg_window_blocks())
+        {
+            return Err(RocksDbWalletError::ReadyHandoffNotAdmitted {
+                reason: "the current writer's reorg window changed during the handoff",
             });
         }
         // Renewal re-validates on the live writer that the anchored event is
