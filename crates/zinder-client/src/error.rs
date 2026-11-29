@@ -116,8 +116,8 @@ pub enum IndexerError {
     CompactBlockSyncRewindRequired {
         /// Last applied block before the rewind.
         last_applied: BlockId,
-        /// Final block to keep. If absent, rebuild saved state from a trusted
-        /// starting point.
+        /// Block to keep after rolling back. The next sync verifies it against
+        /// the refreshed epoch. If absent, rebuild from a trusted starting point.
         rewind_to: Option<BlockId>,
     },
 

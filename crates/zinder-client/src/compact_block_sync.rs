@@ -108,23 +108,12 @@ impl CompactBlockSync {
         let Some((epoch, blocks)) = &mut self.active else {
             return Ok(None);
         };
-        let next = blocks.next().await;
-        if let Some(Err(IndexerError::CompactRangeTailChanged { final_block })) = &next {
-            // An error can arrive before a range header. The selected epoch
-            // also binds the rewind point in that case.
-            if *final_block != settled_tip(*epoch) {
-                return Err(IndexerError::malformed(
-                    "error_info.metadata.final_block",
-                    "final block differs from the selected epoch's settled tip",
-                ));
-            }
-            if let Some(checkpoint) = self.checkpoint
-                && checkpoint.block.height > final_block.height
-            {
-                return Err(checkpoint.rewind_required(Some(*final_block)));
-            }
-        }
-        let Some(block) = next.transpose()? else {
+        let next = blocks
+            .next()
+            .await
+            .transpose()
+            .map_err(|error| range_interrupted(error, self.checkpoint, *epoch))?;
+        let Some(block) = next else {
             check_target(self.range.end, epoch.visible_tip_height)?;
             return Ok(None);
         };
@@ -173,7 +162,8 @@ impl CompactBlockSync {
             let blocks = self
                 .index
                 .compact_blocks_in_range(range, Some(epoch.id))
-                .await?;
+                .await
+                .map_err(|error| range_interrupted(error, self.checkpoint, epoch))?;
             self.active = Some((epoch, blocks));
         } else {
             check_target(self.range.end, epoch.visible_tip_height)?;
@@ -238,6 +228,30 @@ impl CompactBlockSyncCheckpoint {
 
 const fn settled_tip(epoch: ChainEpoch) -> BlockId {
     BlockId::new(epoch.settled_tip_height, epoch.settled_tip_hash)
+}
+
+fn range_interrupted(
+    error: IndexerError,
+    checkpoint: Option<CompactBlockSyncCheckpoint>,
+    epoch: ChainEpoch,
+) -> IndexerError {
+    let IndexerError::CompactRangeTailChanged { final_block } = error else {
+        return error;
+    };
+    // The selected epoch also binds the rewind point if the error arrives
+    // before a range header.
+    if final_block != settled_tip(epoch) {
+        return IndexerError::malformed(
+            "error_info.metadata.final_block",
+            "final block differs from the selected epoch's settled tip",
+        );
+    }
+    if let Some(checkpoint) = checkpoint
+        && checkpoint.block.height > final_block.height
+    {
+        return checkpoint.rewind_required(Some(final_block));
+    }
+    error
 }
 
 fn check_target(target: BlockHeight, visible_tip: BlockHeight) -> Result<(), IndexerError> {

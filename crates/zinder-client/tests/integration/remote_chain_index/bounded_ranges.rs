@@ -63,6 +63,7 @@ impl Default for TestTips {
 struct TestChain {
     publications: Arc<AtomicU64>,
     retire_after: Option<u32>,
+    tail_error_at_start: Option<u32>,
     fork_start: Option<u32>,
     after: TestTips,
     omit_trailers: bool,
@@ -96,6 +97,19 @@ impl TestChain {
             BlockHeight::new(height),
             zinder_core::wire::decode_rpc_block_hash_hex(&self.hash(height, epoch))?,
         ))
+    }
+
+    fn tail_changed(&self, epoch: u64) -> Status {
+        let final_block = match self.block_id(SETTLED_TIP, epoch) {
+            Ok(final_block) => final_block,
+            Err(error) => return Status::internal(error.to_string()),
+        };
+        zinder_proto::status_with_reason_and_metadata(
+            zinder_proto::v1::ops::ErrorReason::ChainEpochPinUnavailable,
+            "the next tail block changed",
+            tonic_types::ErrorDetails::new(),
+            zinder_proto::wire::encode_compact_range_final_block(final_block),
+        )
     }
 
     fn check_pin(&self, pin: Option<u64>) -> std::result::Result<u64, Status> {
@@ -293,7 +307,7 @@ impl http_body::Body for WithoutTrailers {
     ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
         match Pin::new(&mut self.0).poll_frame(context) {
             Poll::Ready(Some(Ok(frame))) if frame.is_trailers() => Poll::Ready(None),
-            other => other,
+            other @ (Poll::Ready(_) | Poll::Pending) => other,
         }
     }
 }
@@ -386,6 +400,10 @@ impl ServerStreamingService<wallet::CompactBlocksInRangeRequest> for RangeEndpoi
             Ok(epoch) => epoch,
             Err(status) => return ready(Err(status)),
         };
+        if epoch == EPOCH_ID && self.chain.tail_error_at_start == Some(start) {
+            self.chain.publish();
+            return ready(Err(self.chain.tail_changed(epoch)));
+        }
         if self.failing_start == Some(start) {
             return ready(Err(zinder_proto::status_for_reason(
                 zinder_proto::v1::ops::ErrorReason::ChainEpochPinUnavailable,
@@ -419,16 +437,7 @@ impl ServerStreamingService<wallet::CompactBlocksInRangeRequest> for RangeEndpoi
         }
         if retirement.is_some_and(|height| height < end) {
             let error = if self.wide {
-                let final_block = match self.chain.block_id(SETTLED_TIP, epoch) {
-                    Ok(final_block) => final_block,
-                    Err(error) => return ready(Err(Status::internal(error.to_string()))),
-                };
-                zinder_proto::status_with_reason_and_metadata(
-                    zinder_proto::v1::ops::ErrorReason::ChainEpochPinUnavailable,
-                    "the next tail block changed",
-                    tonic_types::ErrorDetails::new(),
-                    zinder_proto::wire::encode_compact_range_final_block(final_block),
-                )
+                self.chain.tail_changed(epoch)
             } else {
                 expired_pin()
             };
@@ -967,6 +976,39 @@ async fn compact_block_sync_reconnects_from_a_verified_checkpoint_without_traile
             (first, VISIBLE_TIP, Some(EPOCH_ID)),
             (SETTLED_TIP + 5, VISIBLE_TIP, Some(EPOCH_ID + 1))
         ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn compact_block_sync_honors_the_final_block_reported_before_a_header() -> Result<()> {
+    let first = SETTLED_TIP - 1;
+    let last_applied = SETTLED_TIP + 3;
+    let chain = TestChain {
+        tail_error_at_start: Some(last_applied + 1),
+        fork_start: Some(last_applied + 1),
+        ..TestChain::default()
+    };
+    let (index, mut requests) = RangeEndpoint::spawn_with_chain(true, None, chain).await?;
+    let initial =
+        BlockHeightRange::inclusive(BlockHeight::new(first), BlockHeight::new(last_applied));
+    let checkpoint = last_checkpoint(&index, initial).await?;
+    recorded(&mut requests);
+    let range = BlockHeightRange::inclusive(BlockHeight::new(first), BlockHeight::new(VISIBLE_TIP));
+
+    let next = index
+        .sync_compact_blocks(range, Some(checkpoint))
+        .next()
+        .await;
+
+    assert!(matches!(
+        next,
+        Some(Err(IndexerError::CompactBlockSyncRewindRequired { rewind_to: Some(rewind_to), .. }))
+            if rewind_to == checkpoint.settled_tip
+    ));
+    assert_eq!(
+        recorded(&mut requests),
+        [(last_applied + 1, VISIBLE_TIP, Some(EPOCH_ID))]
     );
     Ok(())
 }
