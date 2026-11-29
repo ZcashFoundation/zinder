@@ -290,8 +290,14 @@ async fn read_shielded_payloads(
         false,
     )
     .map_err(|err| candidate_error(format!("streamed shielded index: {err}")))?;
+    // Reconstruction takes each fee from the supplement, so a fee wider than
+    // the lightwalletd `u32` field is readable here, as it is for RocksDB.
     let plan = index
-        .plan_block_range(section, ShieldedProjectionSelection::DEFAULT_SHIELDED)
+        .plan_block_range_with_wire_fee_check(
+            section,
+            ShieldedProjectionSelection::DEFAULT_SHIELDED,
+            false,
+        )
         .map_err(|err| candidate_error(format!("streamed shielded plan: {err}")))?;
     let verified_index_bytes = match plan.needed_index_byte_range() {
         Some(range) => Some((

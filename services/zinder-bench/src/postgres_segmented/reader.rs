@@ -1549,10 +1549,13 @@ async fn decode_shielded_segment_via_substring(
     )
     .map_err(|err| candidate_error(format!("shielded index validation: {err}")))?;
 
+    // Validation reconstructs canonical blocks with fees from the supplement,
+    // so it admits fees wider than the lightwalletd `u32` field.
     let plan = index
-        .plan_block_range(
+        .plan_block_range_with_wire_fee_check(
             BlockHeightRange::inclusive(desc.start_height, desc.end_height),
             ShieldedProjectionSelection::DEFAULT_SHIELDED,
+            false,
         )
         .map_err(|err| candidate_error(format!("shielded full plan: {err}")))?;
     decode_shielded_plan_steps_client(client, schema, desc, &index, &plan).await
