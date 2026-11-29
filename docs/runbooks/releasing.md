@@ -42,6 +42,61 @@ characters. Each variant also receives a commit tag, `sha-<commit>` or
 - Every change for the release has merged with its `.changes/unreleased/`
   fragment, as [`.changes/README.md`](../../.changes/README.md) describes.
 
+## Validate main with an edge image
+
+To validate unreleased `main` before you prepare a release, publish an edge
+image. This step publishes no release and needs no approval.
+
+1. Dispatch the workflow from `main`, noting the time first:
+
+   ```bash
+   since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+   gh workflow run edge-images.yml --ref main
+   ```
+
+2. Wait for the dispatched run to appear, then take the commit it builds from
+   the run itself and wait for the run to pass:
+
+   ```bash
+   run_id=""
+   until [[ -n "$run_id" ]]; do
+     sleep 5
+     run_id="$(gh run list --workflow edge-images.yml --event workflow_dispatch \
+       --branch main --user "$(gh api user --jq .login)" --created ">=${since}" \
+       --limit 1 --json databaseId --jq '.[0].databaseId // empty')"
+   done
+   commit="$(gh run view "$run_id" --json headSha --jq .headSha)"
+   gh run watch "$run_id" --exit-status
+   ```
+
+3. Resolve the image digest and verify that `edge-images.yml` built it from
+   `main`:
+
+   ```bash
+   image=ghcr.io/zcashfoundation/zinder
+   digest="$(docker buildx imagetools inspect "${image}:edge-${commit}" --format '{{json .Manifest}}' | jq -er '.digest')"
+   gh attestation verify "oci://${image}@${digest}" \
+     --repo ZcashFoundation/zinder \
+     --signer-workflow ZcashFoundation/zinder/.github/workflows/edge-images.yml \
+     --source-ref refs/heads/main \
+     --source-digest "$commit" \
+     --deny-self-hosted-runners
+   printf '%s@%s\n' "$image" "$digest"
+   ```
+
+   The run summary also prints this pinned reference.
+
+4. Run the validation campaign against that digest, not against `edge`. The
+   `edge` tag moves on the next dispatch.
+
+The workflow builds the commit that `main` points to when you dispatch it,
+which is the run's head commit. It publishes amd64 (x86-64-v3) and arm64
+images under `edge` and `edge-<commit>`. It does not build the portable variant. A failed platform
+build or smoke test leaves both tags where they were. Edge images are not
+reproduced or signed with Cosign, and they are never promoted to a version
+tag or `latest`, as [ADR-0022](../adrs/0022-release-artifacts.md) decision
+12 records.
+
 ## Prepare the release
 
 1. Ask Changie for the version that the pending fragments imply:
