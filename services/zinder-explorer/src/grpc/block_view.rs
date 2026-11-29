@@ -239,7 +239,7 @@ async fn read_block_detail_by_hash(
     }
     annotate_epoch_fields(
         &mut materialized.summary,
-        epoch_tip_height(&chain_epoch)?,
+        epoch_tip_block(&chain_epoch)?.height.value(),
         true,
     );
     Ok((chain_epoch, materialized))
@@ -277,14 +277,14 @@ async fn annotate_summaries_at_epoch(
     chain_epoch: &wallet::ChainEpoch,
     summaries: &mut [BlockSummary],
 ) -> Result<(), Status> {
-    let epoch_tip = epoch_tip_height(chain_epoch)?;
+    let epoch_tip = epoch_tip_block(chain_epoch)?;
     let mut epoch_blocks = WalletEpochBlocks {
         wallet_client,
         chain_epoch,
     };
     let on_epoch = rows_on_epoch(summaries, epoch_tip, &mut epoch_blocks).await?;
     for (summary, on_epoch) in summaries.iter_mut().zip(on_epoch) {
-        annotate_epoch_fields(summary, epoch_tip, on_epoch);
+        annotate_epoch_fields(summary, epoch_tip.height.value(), on_epoch);
     }
     Ok(())
 }
@@ -325,18 +325,18 @@ struct RowBlock {
 /// below form a linked run. A block hash commits to its parent, so when one
 /// row of a run is on the epoch's chain, every row below it in the run is
 /// too: each run is on the chain up to a fork point and off it above. A run
-/// costs one lookup for its top row, or none when the run above vouches for
-/// that row, plus a binary search for the fork point when the top row is off
-/// the chain. Rows above `epoch_tip` cost nothing.
+/// costs one lookup for its top row, or none when the row is the epoch's tip
+/// or the run above vouches for it, plus a search for the fork point when the
+/// top row is off the chain. Rows above `epoch_tip` cost nothing.
 async fn rows_on_epoch(
     summaries: &[BlockSummary],
-    epoch_tip: u32,
+    epoch_tip: BlockId,
     epoch_blocks: &mut impl EpochBlocks,
 ) -> Result<Vec<bool>, Status> {
     let mut on_epoch = vec![false; summaries.len()];
     let rows = summaries
         .iter()
-        .take_while(|summary| summary.block_height <= epoch_tip)
+        .take_while(|summary| summary.block_height <= epoch_tip.height.value())
         .map(|summary| {
             Ok(RowBlock {
                 block: summary_block_id(summary)?,
@@ -344,7 +344,7 @@ async fn rows_on_epoch(
             })
         })
         .collect::<Result<Vec<_>, Status>>()?;
-    let mut vouched_parent: Option<BlockId> = None;
+    let mut vouched_parent = Some(epoch_tip);
     let mut run_end = rows.len();
     while let Some(top_index) = run_end.checked_sub(1) {
         let mut run_start = top_index;
@@ -366,8 +366,19 @@ async fn rows_on_epoch(
     Ok(on_epoch)
 }
 
+/// Rows below an off-chain top row that the fork-point search checks one by
+/// one, the common reorg depths, before it widens its steps.
+const SHALLOW_REORG_DEPTH: usize = 3;
+
 /// Returns how many rows of the linked `run`, counted from its lowest, are on
 /// the epoch's chain.
+///
+/// When the top row is off the chain, the search probes the
+/// [`SHALLOW_REORG_DEPTH`] rows below it one at a time, then rows at offsets
+/// that double, until it finds a row on the chain. It then bisects only the
+/// rows between that row and the lowest row found off the chain. A reorg of
+/// depth `d` up to [`SHALLOW_REORG_DEPTH`] costs at most `d + 1` lookups, and
+/// a deeper one about two per doubling of its depth.
 async fn run_on_epoch_len(
     run: &[RowBlock],
     vouched_parent: Option<BlockId>,
@@ -378,22 +389,40 @@ async fn run_on_epoch_len(
     };
     let top_on_epoch = match vouched_parent {
         Some(parent) if parent.height == top.block.height => parent == top.block,
-        _ => epoch_blocks.at_height(top.block.height.value()).await? == top.block,
+        _ => row_on_epoch(top, epoch_blocks).await?,
     };
     if top_on_epoch {
         return Ok(run.len());
     }
-    let (mut low, mut high) = (0, below_top.len());
-    while low < high {
-        let mid = low + (high - low) / 2;
-        let row = &below_top[mid];
-        if epoch_blocks.at_height(row.block.height.value()).await? == row.block {
-            low = mid + 1;
-        } else {
-            high = mid;
+    let top_index = below_top.len();
+    let mut lowest_off = top_index;
+    let mut offset = 1_usize;
+    while lowest_off > 0 {
+        let probe = top_index.saturating_sub(offset);
+        if row_on_epoch(&run[probe], epoch_blocks).await? {
+            let (mut low, mut high) = (probe + 1, lowest_off);
+            while low < high {
+                let mid = low + (high - low) / 2;
+                if row_on_epoch(&run[mid], epoch_blocks).await? {
+                    low = mid + 1;
+                } else {
+                    high = mid;
+                }
+            }
+            return Ok(low);
         }
+        lowest_off = probe;
+        offset = if offset < SHALLOW_REORG_DEPTH {
+            offset + 1
+        } else {
+            offset.saturating_mul(2).saturating_add(1)
+        };
     }
-    Ok(low)
+    Ok(0)
+}
+
+async fn row_on_epoch(row: &RowBlock, epoch_blocks: &mut impl EpochBlocks) -> Result<bool, Status> {
+    Ok(epoch_blocks.at_height(row.block.height.value()).await? == row.block)
 }
 
 fn annotate_epoch_fields(summary: &mut BlockSummary, epoch_tip: u32, on_epoch: bool) {
@@ -426,15 +455,16 @@ fn summary_parent_block_id(summary: &BlockSummary) -> Result<Option<BlockId>, St
     Ok(Some(BlockId::new(BlockHeight::new(parent_height), hash)))
 }
 
-fn epoch_tip_height(chain_epoch: &wallet::ChainEpoch) -> Result<u32, Status> {
-    chain_epoch
-        .visible_tip
-        .as_ref()
-        .map(|visible_tip| visible_tip.height)
-        .ok_or_else(|| {
-            ExplorerError::internal("VisibleTipBlockResponse chain epoch visible_tip missing")
-                .into()
-        })
+fn epoch_tip_block(chain_epoch: &wallet::ChainEpoch) -> Result<BlockId, Status> {
+    let visible_tip = chain_epoch.visible_tip.as_ref().ok_or_else(|| {
+        ExplorerError::internal("VisibleTipBlockResponse chain epoch visible_tip missing")
+    })?;
+    let hash = decode_rpc_block_hash_hex(&visible_tip.hash).map_err(|error| {
+        ExplorerError::internal(format!(
+            "VisibleTipBlockResponse chain epoch visible_tip hash is invalid: {error}"
+        ))
+    })?;
+    Ok(BlockId::new(BlockHeight::new(visible_tip.height), hash))
 }
 
 #[cfg(test)]
@@ -515,7 +545,8 @@ mod tests {
                 tree: self,
                 lookups: 0,
             };
-            let on_epoch = rows_on_epoch(summaries, self.epoch_tip, &mut epoch_blocks).await?;
+            let on_epoch =
+                rows_on_epoch(summaries, Self::block(self.epoch_tip, 0), &mut epoch_blocks).await?;
             Ok((on_epoch, epoch_blocks.lookups))
         }
     }
@@ -542,21 +573,63 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn full_range_across_a_deep_reorg_makes_logarithmic_lookups() -> Result<(), Status> {
+    /// A full range whose top `depth` rows a reorg replaced, read while the
+    /// epoch's tip is one block above the view, so the top row costs a lookup.
+    async fn full_range_lookups_at_reorg_depth(depth: u32) -> Result<usize, Status> {
         let start = 1_000;
         let end = start + MAX_BLOCK_SUMMARIES_PER_REQUEST - 1;
-        let tree = block_tree(end, &[(1, start)]);
+        let fork_height = end - depth;
+        let tree = block_tree(end + 1, &[(1, fork_height)]);
         let summaries: Vec<_> = (start..=end)
-            .map(|height| tree.summary(height, u8::from(height > start)))
+            .map(|height| tree.summary(height, u8::from(height > fork_height)))
+            .collect();
+        let (on_epoch, lookups) = tree.annotate(&summaries).await?;
+        assert_eq!(on_epoch, tree.reference(&summaries)?, "depth {depth}");
+        Ok(lookups)
+    }
+
+    #[tokio::test]
+    async fn shallow_reorg_lookups_grow_with_depth() -> Result<(), Status> {
+        for depth in 1..=SHALLOW_REORG_DEPTH {
+            let lookups = full_range_lookups_at_reorg_depth(
+                u32::try_from(depth).map_err(|_| Status::internal("depth exceeds u32"))?,
+            )
+            .await?;
+            assert!(lookups <= depth + 1, "depth {depth}: {lookups} lookups");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deep_reorg_lookups_stay_logarithmic() -> Result<(), Status> {
+        let bound = 1 + 2 * MAX_BLOCK_SUMMARIES_PER_REQUEST.ilog2() as usize;
+        for depth in (4..=17).chain([31, 32, 33, 100, 511, 512, 513, 1_000, 1_022, 1_023]) {
+            let lookups = full_range_lookups_at_reorg_depth(depth).await?;
+            assert!(
+                lookups <= bound,
+                "depth {depth}: {lookups} lookups exceed {bound}"
+            );
+        }
+        Ok(())
+    }
+
+    /// An unpinned read resolves the current epoch, so once the view reaches
+    /// its tip and no reorg is pending, `VisibleTipBlock` is the read's only
+    /// wallet call.
+    #[tokio::test]
+    async fn range_reaching_the_epoch_tip_without_a_reorg_makes_no_lookups() -> Result<(), Status> {
+        let start = 1_000;
+        let end = start + MAX_BLOCK_SUMMARIES_PER_REQUEST - 1;
+        let tree = block_tree(end, &[]);
+        let summaries: Vec<_> = (start..=end)
+            .map(|height| tree.summary(height, 0))
             .collect();
 
         let (on_epoch, lookups) = tree.annotate(&summaries).await?;
 
         assert_eq!(on_epoch, tree.reference(&summaries)?);
-        assert_eq!(on_epoch.iter().filter(|on_epoch| **on_epoch).count(), 1);
-        let bound = 1 + MAX_BLOCK_SUMMARIES_PER_REQUEST.ilog2() as usize;
-        assert!(lookups <= bound, "{lookups} lookups exceed {bound}");
+        assert!(on_epoch.iter().all(|on_epoch| *on_epoch));
+        assert_eq!(lookups, 0);
         Ok(())
     }
 
@@ -567,7 +640,7 @@ mod tests {
                 "no reorg",
                 block_tree(20, &[]),
                 (10..=20).map(|height| (height, 0)).collect(),
-                1,
+                0,
             ),
             Case(
                 "replaced suffix",
@@ -575,7 +648,7 @@ mod tests {
                 (10..=20)
                     .map(|height| (height, u8::from(height > 15)))
                     .collect(),
-                5,
+                6,
             ),
             Case(
                 "replaced middle run with a gap",
@@ -584,7 +657,7 @@ mod tests {
                     .filter(|height| *height != 18)
                     .map(|height| (height, u8::from((14..=17).contains(&height))))
                     .collect(),
-                5,
+                7,
             ),
             Case(
                 "replaced middle run without a gap",
@@ -592,13 +665,13 @@ mod tests {
                 (10..=30)
                     .map(|height| (height, u8::from((14..=17).contains(&height))))
                     .collect(),
-                4,
+                6,
             ),
             Case(
                 "rows above the tip",
                 block_tree(15, &[]),
                 (10..=20).map(|height| (height, 0)).collect(),
-                1,
+                0,
             ),
             Case(
                 "single row on the epoch",
