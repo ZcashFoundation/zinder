@@ -92,6 +92,10 @@ type PermitRelease = (FinalCall, Arc<tokio::sync::Semaphore>);
 /// The block read that waits, and the permits it waits for.
 type BlockReadGate = (BlockHeight, Arc<tokio::sync::Semaphore>);
 
+/// The storage-mode read, by count, that waits, and the permits it waits
+/// for.
+type StorageReadGate = (usize, Arc<tokio::sync::Semaphore>);
+
 #[derive(Clone, Copy, Debug)]
 enum ConstructionFault {
     WarmingUp,
@@ -233,6 +237,9 @@ struct FailoverEndpoint {
     /// Cancels the token as the storage-mode read with this count answers,
     /// a passing answer included.
     cancel_on_storage_read: Arc<Mutex<Option<(usize, CancellationToken)>>>,
+    /// The storage-mode read with this count waits for a permit before it
+    /// reads the reported storage.
+    storage_read_gate: Arc<Mutex<Option<StorageReadGate>>>,
     ready: Arc<AtomicBool>,
     construction_segment_fault: Option<ConstructionFault>,
     construction_checkpoint_fault: Option<ConstructionFault>,
@@ -288,6 +295,7 @@ impl FailoverEndpoint {
             releases_after: Arc::new(Mutex::new(None)),
             block_read_gate: Arc::new(Mutex::new(None)),
             cancel_on_storage_read: Arc::new(Mutex::new(None)),
+            storage_read_gate: Arc::new(Mutex::new(None)),
             ready: Arc::new(AtomicBool::new(true)),
             construction_segment_fault: None,
             construction_checkpoint_fault: None,
@@ -392,6 +400,17 @@ impl NodeSource for FailoverEndpoint {
         // A real read waits on the network, so other tasks run first.
         tokio::task::yield_now().await;
         let read = self.storage_reads.fetch_add(1, Ordering::SeqCst) + 1;
+        let gate = self.storage_read_gate.lock().clone();
+        if let Some((at, permits)) = gate
+            && at == read
+        {
+            let _opened = permits
+                .acquire()
+                .await
+                .map_err(|_| SourceError::NodeUnavailable {
+                    reason: "storage gate closed".to_owned(),
+                })?;
+        }
         let cancel_on = self.cancel_on_storage_read.lock().clone();
         if let Some((at, cancel)) = cancel_on
             && at == read
@@ -3244,10 +3263,10 @@ async fn a_replacement_rechecks_a_horizon_that_advanced_while_its_blocks_were_re
 /// The last sample before a commit runs after the control drain.
 ///
 /// A control write queued while block 9 is prepared runs in the drain, and
-/// the node prunes past the floor as that write completes. A sample taken
-/// before the drain would let block 9 commit; the sample after it holds the
-/// writer at 8. The runtime is single-threaded and the node's storage read
-/// yields, so the test applies the prune before the sample reads it.
+/// the node prunes past the floor once that write is answered. The sample
+/// before block 9 commits reads the node only after the prune, so a sample
+/// taken before the drain waits for a reply only the drain sends and the
+/// test fails; the sample after it holds the writer at 8.
 #[tokio::test]
 async fn the_last_sample_follows_the_control_drain() -> TestResult {
     let PublishedStore {
@@ -3268,6 +3287,10 @@ async fn the_last_sample_follows_the_control_drain() -> TestResult {
         BlockHeight::new(LONG_STORE_TIP + 1),
         Arc::clone(&write_queued),
     ));
+    // Read 1 is the first due check; read 2, the sample before block 9
+    // commits, answers only once the prune is in place.
+    let pruned = Arc::new(tokio::sync::Semaphore::new(0));
+    *node.storage_read_gate.lock() = Some((2, Arc::clone(&pruned)));
     let readiness = Readiness::default();
     let composed = ComposedReadiness::new(readiness.clone(), &[]);
     let cancel = CancellationToken::new();
@@ -3292,6 +3315,7 @@ async fn the_last_sample_follows_the_control_drain() -> TestResult {
         write_queued.add_permits(1);
         let _reply = write.await;
         *node.storage_mode.lock() = Ok(pruned_from(LONG_STORE_RECOVERY_FLOOR + 1));
+        pruned.add_permits(1);
         let held = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let report = readiness.report();
@@ -3319,6 +3343,13 @@ async fn the_last_sample_follows_the_control_drain() -> TestResult {
     let store = follow_outcome??;
     let held = held?;
     assert!(queued, "the write was answered before the drain");
+    // The hold comes from the sample before block 9 commits, read 2, not
+    // from a later due check after that sample failed or timed out.
+    assert_eq!(
+        node.storage_reads.load(Ordering::SeqCst),
+        2,
+        "the writer held on a later sample than the one before the commit"
+    );
 
     assert_eq!(held.current_height, Some(LONG_STORE_TIP));
     assert_eq!(
