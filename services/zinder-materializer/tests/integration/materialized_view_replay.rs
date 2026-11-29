@@ -626,6 +626,46 @@ async fn a_reorg_whose_undo_entry_is_missing_fails_without_changing_rows_state_o
 }
 
 #[tokio::test]
+async fn views_on_another_block_at_the_canonical_tip_height_never_report_live()
+-> Result<(), Box<dyn Error>> {
+    let mut harness = CanonicalHarness::baseline().await?;
+    harness.follow_to_tip().await?;
+    let (_directory, view) = view_store()?;
+    harness.tailer(&view).catch_up()?;
+    // The views hold rows through the canonical tip's height, but their tip
+    // names another block there, as a same-height replacement leaves them.
+    let mut state = view
+        .consumer_state(zinder_materialized_views::TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME)?
+        .ok_or("the spend view must record its state")?;
+    state.tip_hash = BlockHash::from_bytes([0x5a; 32]);
+    view.put_consumer_state(
+        zinder_materialized_views::TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME,
+        state,
+    )?;
+    let readiness = ComposedReadiness::new(Readiness::default(), &[]);
+    readiness.update_admission(|admission| admission.phase = Some(IngestPhase::FollowingTip));
+    let gate = zinder_materializer::ViewBackfillGate::new(readiness);
+    let cancel = CancellationToken::new();
+
+    let handle = spawn_materialized_view_tailer_task(
+        harness.tailer(&view),
+        Duration::from_millis(10),
+        gate.clone(),
+        cancel.clone(),
+    );
+    let reported = wait_until(|| materialized_view_status(&view).is_ok()).await;
+    cancel.cancel();
+    handle.await?;
+    reported?;
+
+    let status = materialized_view_status(&view)?;
+    assert_eq!(status.indexed_height, CHAIN_TIP_HEIGHT);
+    assert_eq!(status.lag_blocks, 0, "the heights alone look caught up");
+    assert_eq!(status.health, MaterializedViewHealth::CatchingUp as i32);
+    Ok(())
+}
+
+#[tokio::test]
 async fn views_stopped_on_a_displaced_branch_never_report_live() -> Result<(), Box<dyn Error>> {
     let mut harness = CanonicalHarness::baseline().await?;
     harness.follow_to_tip().await?;
