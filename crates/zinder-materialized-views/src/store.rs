@@ -1270,16 +1270,13 @@ impl MaterializedViewStore {
         .map_err(open_error)?;
         let db = bounded_open.db;
         if is_fresh_store {
-            for name in fresh_column_family_names(options.consumers) {
-                db.create_cf(
-                    &name,
-                    &column_family_options(
-                        &bounded_open.block_cache,
-                        options.rocksdb_resource_budget,
-                    ),
-                )
-                .map_err(open_error)?;
-            }
+            // One call creates every family and persists the options once,
+            // instead of once per family.
+            db.create_cfs(
+                fresh_column_family_names(options.consumers),
+                &column_family_options(&bounded_open.block_cache, options.rocksdb_resource_budget),
+            )
+            .map_err(open_error)?;
         }
         let store = Self {
             db: Arc::new(db),
