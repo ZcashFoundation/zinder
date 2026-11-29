@@ -327,11 +327,12 @@ fn one_upgrade_per_height() -> eyre::Result<NetworkUpgradeActivations> {
 }
 
 /// Starts a node double that passes first-contact verification once for a
-/// pair serving `schedule` with `tip_hash` at its tip, then accepts one
-/// broadcast.
+/// pair serving `schedule` with `tip_hash` at its tip, then answers one
+/// broadcast with `broadcast_reply`.
 fn verifiable_node(
     schedule: &NetworkUpgradeActivations,
     tip_hash: BlockHash,
+    broadcast_reply: RpcReply,
 ) -> eyre::Result<JsonRpcTestServer> {
     let upgrades: serde_json::Map<String, serde_json::Value> = schedule
         .activations()
@@ -354,10 +355,52 @@ fn verifiable_node(
         }))),
         method("getblockchaininfo").reply(RpcReply::result(json!({ "upgrades": upgrades }))),
         method("getblockhash").reply(RpcReply::result(json!(encode_rpc_block_hash_hex(tip_hash)))),
-        method("sendrawtransaction").reply(RpcReply::result(json!(
-            "1111111111111111111111111111111111111111111111111111111111111111"
-        ))),
+        method("sendrawtransaction").reply(broadcast_reply),
     ])
+}
+
+#[tokio::test]
+async fn duplicate_after_an_unreadable_broadcast_reply_is_reported_accepted() -> eyre::Result<()> {
+    let schedule = one_upgrade_per_height()?;
+    let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(1);
+    let tip_hash = chain
+        .block_at(BlockHeight::new(1))
+        .ok_or_else(|| eyre!("fixture must contain height 1"))?
+        .hash;
+    let mut store = WalletServingStoreFixture::from_chain(&chain, &schedule)?;
+    let slot = serving_pair_slot(&mut store)?;
+    let primary = verifiable_node(
+        &schedule,
+        tip_hash,
+        RpcReply::RawBody("<html>Maintenance</html>".to_owned()),
+    )?;
+    let fallback = verifiable_node(
+        &schedule,
+        tip_hash,
+        RpcReply::error_with_code(-27, "transaction already exists in mempool"),
+    )?;
+    let target = |server: &JsonRpcTestServer| {
+        NodeTarget::new(
+            Network::ZcashRegtest,
+            server.url(),
+            NodeAuth::None,
+            Duration::from_secs(5),
+            DEFAULT_MAX_JSON_RPC_RESPONSE_BYTES,
+        )
+    };
+    let nodes = OrderedBroadcaster::connect(&target(&primary), &[target(&fallback)])?;
+    nodes.verify(&slot).await?;
+    let query = WalletServingQuery::from_serving_pair_slot(slot).with_node_broadcast(Some(nodes));
+    let (transaction, transaction_id) = super::broadcast_failover::decodable_transaction()?;
+
+    assert_eq!(
+        query.broadcast_transaction(transaction).await?,
+        TransactionBroadcastOutcome::Accepted(BroadcastAccepted { transaction_id })
+    );
+    for endpoint in [&primary, &fallback] {
+        assert_eq!(endpoint.requests_for("sendrawtransaction")?.len(), 1);
+    }
+    Ok(())
 }
 
 /// A reader with cookie authentication can start before its node writes the
@@ -377,7 +420,11 @@ async fn node_cookie_written_after_startup_is_verified_once_it_appears() -> eyre
         .hash;
     let mut store_fixture = WalletServingStoreFixture::from_chain(&chain, &schedule)?;
     let slot = serving_pair_slot(&mut store_fixture)?;
-    let server = verifiable_node(&schedule, tip_hash)?;
+    let server = verifiable_node(
+        &schedule,
+        tip_hash,
+        RpcReply::result(json!("11".repeat(32))),
+    )?;
     let cookie_dir = tempfile::tempdir()?;
     let cookie_path = cookie_dir.path().join(".cookie");
     let node = OrderedBroadcaster::new(
@@ -451,8 +498,16 @@ async fn fallback_cookie_written_after_startup_is_verified_once_it_appears() -> 
         .hash;
     let mut store_fixture = WalletServingStoreFixture::from_chain(&chain, &schedule)?;
     let slot = serving_pair_slot(&mut store_fixture)?;
-    let primary_server = verifiable_node(&schedule, tip_hash)?;
-    let fallback_server = verifiable_node(&schedule, tip_hash)?;
+    let primary_server = verifiable_node(
+        &schedule,
+        tip_hash,
+        RpcReply::result(json!("11".repeat(32))),
+    )?;
+    let fallback_server = verifiable_node(
+        &schedule,
+        tip_hash,
+        RpcReply::result(json!("11".repeat(32))),
+    )?;
     let cookie_dir = tempfile::tempdir()?;
     let cookie_path = cookie_dir.path().join(".cookie");
     let target = |server: &JsonRpcTestServer, node_auth| {

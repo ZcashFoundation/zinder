@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use jsonrpsee::core::ClientError;
 use jsonrpsee::core::client::ClientT;
+use jsonrpsee::core::http_helpers::HttpError;
 use jsonrpsee::core::params::{ArrayParams, BatchRequestBuilder};
 use jsonrpsee::http_client::{HeaderMap, HeaderValue};
 use jsonrpsee::types::{ErrorObject, ErrorObjectOwned};
@@ -134,6 +135,9 @@ const JSON_RPC_DUPLICATE_TRANSACTION_CODE: i32 = -27;
 const JSON_RPC_INVALID_ADDRESS_OR_KEY_CODE: i32 = -5;
 /// JSON-RPC 2.0 code for a method the server does not implement.
 const JSON_RPC_METHOD_NOT_FOUND_CODE: i64 = -32_601;
+/// Explicit server refusals during startup or initial block download.
+const JSON_RPC_IN_WARMUP_CODE: i64 = -28;
+const JSON_RPC_CLIENT_IN_INITIAL_DOWNLOAD_CODE: i64 = -10;
 /// JSON-RPC code Zebra's and Zakura's servers answer instead of a response
 /// larger than their `rpc.max_response_body_size`.
 const JSON_RPC_OVERSIZED_RESPONSE_CODE: i64 = -32_008;
@@ -167,7 +171,9 @@ enum JsonRpcMethod {
     GetAddressTxids,
     GetAddressUtxos,
     GetBestBlockHeightAndHash,
+    GetWalletTip,
     GetBlock,
+    GetBlockValuePools,
     GetBlockchainInfo,
     GetBlockHash,
     GetRawMempool,
@@ -177,6 +183,7 @@ enum JsonRpcMethod {
     SendRawTransaction,
     ZGetSubtreesByIndex,
     ZGetTreestate,
+    ZGetTreestateAtBlock,
 }
 
 impl JsonRpcMethod {
@@ -205,8 +212,8 @@ impl JsonRpcMethod {
             Self::GetAddressBalance => "getaddressbalance",
             Self::GetAddressTxids => "getaddresstxids",
             Self::GetAddressUtxos => "getaddressutxos",
-            Self::GetBestBlockHeightAndHash => "getbestblockheightandhash",
-            Self::GetBlock => "getblock",
+            Self::GetBestBlockHeightAndHash | Self::GetWalletTip => "getbestblockheightandhash",
+            Self::GetBlock | Self::GetBlockValuePools => "getblock",
             Self::GetBlockchainInfo => "getblockchaininfo",
             Self::GetBlockHash => "getblockhash",
             Self::GetRawMempool => "getrawmempool",
@@ -215,8 +222,21 @@ impl JsonRpcMethod {
             Self::RpcDiscover => "rpc.discover",
             Self::SendRawTransaction => "sendrawtransaction",
             Self::ZGetSubtreesByIndex => "z_getsubtreesbyindex",
-            Self::ZGetTreestate => "z_gettreestate",
+            Self::ZGetTreestate | Self::ZGetTreestateAtBlock => "z_gettreestate",
         }
+    }
+
+    /// Chain reads must distinguish an unusable reply from a lost connection.
+    /// Forwarded wallet reads and broadcasts retain their retryable wire errors.
+    const fn rejects_unusable_replies(self) -> bool {
+        matches!(
+            self,
+            Self::BatchGetblock
+                | Self::GetBestBlockHeightAndHash
+                | Self::GetBlock
+                | Self::ZGetSubtreesByIndex
+                | Self::ZGetTreestateAtBlock
+        )
     }
 }
 
@@ -474,9 +494,14 @@ impl ZebraJsonRpcSource {
         }
         let request_key =
             block_hash.map_or_else(|| height.value().to_string(), encode_rpc_block_hash);
+        let method = if block_hash.is_some() {
+            JsonRpcMethod::ZGetTreestateAtBlock
+        } else {
+            JsonRpcMethod::ZGetTreestate
+        };
         let tree_state: ZebraGetTreestate = self
-            .call_typed(
-                JsonRpcMethod::ZGetTreestate,
+            .call_with_result_shape(
+                method,
                 positional_params([Value::from(request_key)])?,
                 |error| match block_hash {
                     Some(block_hash) => {
@@ -484,6 +509,7 @@ impl ZebraJsonRpcSource {
                     }
                     None => tree_state_call_error(height, error),
                 },
+                "z_gettreestate returned an invalid checkpoint object",
             )
             .await?;
         if tree_state.height != height.value() {
@@ -755,8 +781,6 @@ impl ZebraJsonRpcSource {
     /// [`SourceError::SourceProtocolMismatch`] with `shape_mismatch_reason`.
     /// It does not count toward the client rebuild, because the node
     /// answered and a fresh connection gets the same answer.
-    /// [`Self::call_typed`] reports such a result as
-    /// [`SourceError::NodeUnavailable`] instead.
     async fn call_with_result_shape<Response>(
         &self,
         method: JsonRpcMethod,
@@ -771,13 +795,7 @@ impl ZebraJsonRpcSource {
             method,
             params,
             map_call_error,
-            |raw_result: Box<RawValue>| {
-                serde_json::from_str(raw_result.get()).map_err(|_| {
-                    SourceError::SourceProtocolMismatch {
-                        reason: shape_mismatch_reason,
-                    }
-                })
-            },
+            |raw_result: Box<RawValue>| decode_result_shape(&raw_result, shape_mismatch_reason),
         )
         .await
     }
@@ -816,17 +834,13 @@ impl ZebraJsonRpcSource {
             .await;
         self.client.record_outcome(&jsonrpsee_transport_signal(
             &client_result,
-            method_name,
+            method,
             self.max_response_bytes,
         ));
         let rpc_outcome = match client_result {
             Ok(response) => decode(response),
             Err(ClientError::Call(error)) => Err(map_call_error(JsonRpcCallError::from(error))),
-            Err(error) => Err(map_transport_error(
-                &error,
-                method_name,
-                self.max_response_bytes,
-            )),
+            Err(error) => Err(map_transport_error(&error, method, self.max_response_bytes)),
         };
         record_json_rpc_source_outcome(method, started_at, &rpc_outcome);
 
@@ -931,8 +945,10 @@ impl ZebraJsonRpcSource {
                 .map_err(|source| SourceError::SourcePayloadEncodingFailed { source })?;
         }
 
-        let batch_method = JsonRpcMethod::BatchGetblock.as_str();
-        let slot = self.admit(NodeCallLane::Shared, batch_method).await?;
+        let batch_method = JsonRpcMethod::BatchGetblock;
+        let slot = self
+            .admit(NodeCallLane::Shared, batch_method.as_str())
+            .await?;
         let batch_result = self
             .request_client()?
             .batch_request::<BatchGetblockEntry>(batch)
@@ -1081,7 +1097,7 @@ impl ZebraJsonRpcSource {
         record_json_rpc_client_result(method, started_at, &response);
         self.client.record_outcome(&jsonrpsee_transport_signal(
             &response,
-            method_name,
+            method,
             self.max_response_bytes,
         ));
 
@@ -1097,11 +1113,7 @@ impl ZebraJsonRpcSource {
                     })
                 }
             }
-            Err(error) => Err(map_transport_error(
-                &error,
-                method_name,
-                self.max_response_bytes,
-            )),
+            Err(error) => Err(map_transport_error(&error, method, self.max_response_bytes)),
         }
     }
 
@@ -1134,7 +1146,7 @@ impl ZebraJsonRpcSource {
         record_json_rpc_client_result(method, started_at, &response);
         self.client.record_outcome(&jsonrpsee_transport_signal(
             &response,
-            method_name,
+            method,
             self.max_response_bytes,
         ));
 
@@ -1155,11 +1167,7 @@ impl ZebraJsonRpcSource {
                     })
                 }
             }
-            Err(error) => Err(map_transport_error(
-                &error,
-                method_name,
-                self.max_response_bytes,
-            )),
+            Err(error) => Err(map_transport_error(&error, method, self.max_response_bytes)),
         }
     }
 
@@ -1240,7 +1248,7 @@ impl ZebraJsonRpcSource {
             return Ok(Vec::new());
         }
         let operation = JsonRpcMethod::GetAddressTxids.as_str();
-        let mut tip = self.tip_id().await?;
+        let mut tip = self.read_wallet_tip_id(NodeCallLane::Shared).await?;
         for _ in 0..TRANSPARENT_ADDRESS_TIP_ATTEMPTS {
             // A tip below `chain_block` may be a rollback the node recovers
             // from before the next read, so it proves no range empty.
@@ -1264,7 +1272,7 @@ impl ZebraJsonRpcSource {
                 Err(error) => return Err(error),
             };
             self.require_chain_block(chain_block, operation).await?;
-            let tip_after_request = self.tip_id().await?;
+            let tip_after_request = self.read_wallet_tip_id(NodeCallLane::Shared).await?;
             if tip_after_request == tip {
                 return txid_hex_list?
                     .iter()
@@ -1461,7 +1469,7 @@ impl ZebraJsonRpcSource {
         max_entries: NonZeroU32,
     ) -> Result<SourceSubtreeRoots, SourceError> {
         let subtree_response: ZebraSubtreeRootsByIndex = self
-            .call_typed(
+            .call_with_result_shape(
                 JsonRpcMethod::ZGetSubtreesByIndex,
                 positional_params([
                     Value::from(protocol.rpc_pool_name()),
@@ -1469,6 +1477,7 @@ impl ZebraJsonRpcSource {
                     Value::from(max_entries.get()),
                 ])?,
                 |error| subtree_roots_call_error(protocol, start_index, error),
+                "z_getsubtreesbyindex returned an invalid subtree-root object",
             )
             .await?;
 
@@ -1691,11 +1700,18 @@ impl NodeSource for ZebraJsonRpcSource {
     }
 
     async fn tip_id(&self) -> Result<BlockId, SourceError> {
-        self.read_tip_id(NodeCallLane::Shared).await
+        self.call_with_result_shape::<ZebraBestBlockHeightAndHash>(
+            JsonRpcMethod::GetBestBlockHeightAndHash,
+            ArrayParams::new(),
+            map_node_unavailable,
+            "getbestblockheightandhash returned an invalid tip object",
+        )
+        .await
+        .map(BlockId::from)
     }
 
     async fn probe_tip_id(&self) -> Result<BlockId, SourceError> {
-        self.read_tip_id(NodeCallLane::Health).await
+        self.read_wallet_tip_id(NodeCallLane::Health).await
     }
 
     async fn fetch_subtree_roots(
@@ -1769,7 +1785,7 @@ impl NodeSource for ZebraJsonRpcSource {
     ) -> Result<BlockValuePoolBalances, SourceError> {
         let block_response: ZebraGetBlockValuePools = self
             .call_typed(
-                JsonRpcMethod::GetBlock,
+                JsonRpcMethod::GetBlockValuePools,
                 positional_params([
                     Value::from(encode_rpc_block_hash(block_id.hash)),
                     Value::from(1),
@@ -1861,16 +1877,21 @@ impl NodeSource for ZebraJsonRpcSource {
 }
 
 impl ZebraJsonRpcSource {
-    async fn read_tip_id(&self, lane: NodeCallLane) -> Result<BlockId, SourceError> {
-        let method = JsonRpcMethod::GetBestBlockHeightAndHash;
+    /// Observes the tip with retryable wire errors for wallet reads and mempool fences.
+    pub(crate) async fn read_wallet_tip_id(
+        &self,
+        lane: NodeCallLane,
+    ) -> Result<BlockId, SourceError> {
+        let method = JsonRpcMethod::GetWalletTip;
         let _slot = self.admit(lane, method.as_str()).await?;
-        let observed_tip: ZebraBestBlockHeightAndHash = self
-            .call_decoding_admitted(method, ArrayParams::new(), map_node_unavailable, Ok)
-            .await?;
-        Ok(BlockId::new(
-            BlockHeight::new(observed_tip.height),
-            BlockHash::from_bytes(observed_tip.hash),
-        ))
+        self.call_decoding_admitted::<ZebraBestBlockHeightAndHash, _>(
+            method,
+            ArrayParams::new(),
+            map_node_unavailable,
+            Ok,
+        )
+        .await
+        .map(BlockId::from)
     }
 
     /// Returns whether the node reports `pruned: false`.
@@ -2058,7 +2079,7 @@ impl TransactionBroadcaster for ZebraJsonRpcSource {
         record_json_rpc_client_result(method, started_at, &response);
         self.client.record_outcome(&jsonrpsee_transport_signal(
             &response,
-            method_name,
+            method,
             self.max_response_bytes,
         ));
 
@@ -2071,11 +2092,7 @@ impl TransactionBroadcaster for ZebraJsonRpcSource {
             Err(ClientError::Call(error)) => {
                 Ok(classify_broadcast_error(JsonRpcCallError::from(error)))
             }
-            Err(error) => Err(map_transport_error(
-                &error,
-                method_name,
-                self.max_response_bytes,
-            )),
+            Err(error) => Err(map_transport_error(&error, method, self.max_response_bytes)),
         }
     }
 
@@ -2102,6 +2119,14 @@ impl TransactionBroadcaster for ZebraJsonRpcSource {
             },
         )
     }
+}
+
+fn decode_result_shape<Response: for<'de> Deserialize<'de>>(
+    raw_result: &RawValue,
+    reason: &'static str,
+) -> Result<Response, SourceError> {
+    serde_json::from_str(raw_result.get())
+        .map_err(|_| SourceError::SourceProtocolMismatch { reason })
 }
 
 fn map_node_unavailable(error: JsonRpcCallError) -> SourceError {
@@ -2170,11 +2195,14 @@ fn tree_state_call_error(height: BlockHeight, error: JsonRpcCallError) -> Source
 /// Maps a call error from a `z_gettreestate` read keyed by the hash of a block
 /// the node served.
 ///
-/// Only a block that left the best chain, a fast-synced node's permanent
-/// refusal, or a refusal to reassemble the stored block is an expected
-/// answer. Any other refusal of that hash breaks the node contract, so it is
-/// not reported as a changed view.
+/// Node warmup is a temporary node outage. A block that left the best
+/// chain, a fast-synced node's permanent refusal, and a refusal to
+/// reassemble the stored block also have typed reasons. Any other refusal
+/// of that hash breaks the node contract.
 fn block_tree_state_call_error(block_id: BlockId, error: JsonRpcCallError) -> SourceError {
+    if error.code.is_some_and(node_not_ready_code) {
+        return map_node_unavailable(error);
+    }
     if error.message.contains(BLOCK_OUTSIDE_BEST_CHAIN_REFUSAL)
         || error.message.contains(FAST_SYNCED_TREE_STATE_REFUSAL)
         || is_unreadable_stored_block_refusal(&error.message)
@@ -2200,7 +2228,9 @@ fn subtree_roots_call_error(
     start_index: SubtreeRootIndex,
     error: JsonRpcCallError,
 ) -> SourceError {
-    if error.message.contains(FAST_SYNCED_SUBTREE_REFUSAL) {
+    if error.code.is_some_and(node_not_ready_code) {
+        map_node_unavailable(error)
+    } else if error.message.contains(FAST_SYNCED_SUBTREE_REFUSAL) {
         SourceError::HistoricalSubtreeRootsUnavailable {
             protocol,
             start_index,
@@ -2407,8 +2437,17 @@ fn decode_batch_block_entries(
 ) -> Result<BatchedSourceBlocks, SourceError> {
     let mut blocks = Vec::with_capacity(heights.len());
     let mut response_payload_bytes = 0_u64;
+    let mut warmup = None;
     for (height, response) in heights.into_iter().zip(batch_response) {
-        let entry = response.map_err(|error| batch_block_error(height, &error))?;
+        let entry = match response {
+            Ok(entry) => entry,
+            Err(error) if node_not_ready_code(i64::from(error.code())) => {
+                // Finish checking successful members before retrying a warmup refusal.
+                warmup.get_or_insert_with(|| batch_block_error(height, &error));
+                continue;
+            }
+            Err(error) => return Err(batch_block_error(height, &error)),
+        };
         let BatchGetblockEntry::Hex(raw_block_hex) = entry else {
             return Err(SourceError::SourceProtocolMismatch {
                 reason: "batched getblock response is not a hex string",
@@ -2423,6 +2462,14 @@ fn decode_batch_block_entries(
         let source_block = SourceBlock::from_raw_block_bytes(network, height, raw_block_bytes)?;
         record_block_decode_stage("block_header", header_started_at);
         blocks.push(source_block);
+    }
+    if let Some(error) = warmup {
+        for consecutive in
+            blocks.chunk_by(|previous, current| previous.height.next() == Some(current.height))
+        {
+            validate_source_block_links(consecutive)?;
+        }
+        return Err(error);
     }
     Ok(BatchedSourceBlocks {
         blocks,
@@ -2489,13 +2536,14 @@ async fn fetch_settled_chain_segment_without_tip_poll(
         (range.expected_parent_id, batched_blocks.blocks.first())
         && first_block.parent_hash != expected_parent_id.hash
     {
-        let _observed_tip_id = source.tip_id().await?;
+        // Refresh the tip for observation without replacing the reversion.
+        let _observed_tip = source.tip_id().await;
         return Ok(SourceChainSegment::new([
             SourceChainUpdate::reverted_block(expected_parent_id),
         ]));
     }
     if let Err(error) = validate_source_block_links(&batched_blocks.blocks) {
-        let _observed_tip_id = source.tip_id().await?;
+        let _observed_tip = source.tip_id().await;
         return Err(error);
     }
     Ok(SourceChainSegment::connected_blocks_with_stats(
@@ -2656,7 +2704,20 @@ fn offending_range_split_retry_accounting(
 }
 
 fn batch_block_error(height: BlockHeight, error: &ErrorObject<'_>) -> SourceError {
-    block_read_error(height, format!("getblock: {}", error.message()))
+    if node_not_ready_code(i64::from(error.code())) {
+        SourceError::NodeUnavailable {
+            reason: error.message().to_owned(),
+        }
+    } else {
+        block_read_error(height, format!("getblock: {}", error.message()))
+    }
+}
+
+const fn node_not_ready_code(code: i64) -> bool {
+    matches!(
+        code,
+        JSON_RPC_IN_WARMUP_CODE | JSON_RPC_CLIENT_IN_INITIAL_DOWNLOAD_CODE
+    )
 }
 
 pub(crate) fn validate_source_block_links(blocks: &[SourceBlock]) -> Result<(), SourceError> {
@@ -3354,9 +3415,10 @@ impl From<ErrorObjectOwned> for JsonRpcCallError {
 
 fn map_transport_error(
     error: &ClientError,
-    operation: &'static str,
+    method: JsonRpcMethod,
     max_response_bytes: NonZeroU64,
 ) -> SourceError {
+    let operation = method.as_str();
     if let ClientError::Transport(source) = error
         && let Some(SourceError::SourceProtocolMismatch { reason }) = source.downcast_ref()
     {
@@ -3366,6 +3428,10 @@ fn map_transport_error(
         SourceError::SourceResponseTooLarge {
             operation,
             max_response_bytes: max_response_bytes.get(),
+        }
+    } else if method.rejects_unusable_replies() && client_error_is_unusable_reply(error) {
+        SourceError::SourceProtocolMismatch {
+            reason: "invalid JSON-RPC response or request ID",
         }
     } else if client_error_is_unauthorized(error) {
         SourceError::NodeUnavailable {
@@ -3380,6 +3446,22 @@ fn map_transport_error(
             reason: error.to_string(),
         }
     }
+}
+
+/// The HTTP reader can reject a non-JSON body before RPC decoding starts.
+fn client_error_is_unusable_reply(error: &ClientError) -> bool {
+    if let ClientError::Transport(source) = error {
+        return matches!(
+            source.downcast_ref::<jsonrpsee::http_client::transport::Error>(),
+            Some(jsonrpsee::http_client::transport::Error::Http(
+                HttpError::Malformed
+            ))
+        );
+    }
+    matches!(
+        error,
+        ClientError::ParseError(_) | ClientError::InvalidRequestId(_)
+    )
 }
 
 /// Returns whether the node refused the request credentials.
@@ -3439,13 +3521,13 @@ fn source_response_too_large_for_operation(error: &ClientError, operation: &'sta
 /// the batch fails the response size or ID checks.
 fn jsonrpsee_transport_signal<Response>(
     outcome: &Result<Response, ClientError>,
-    operation: &'static str,
+    method: JsonRpcMethod,
     max_response_bytes: NonZeroU64,
 ) -> Result<(), SourceError> {
     match outcome {
         Ok(_) | Err(ClientError::Call(_)) => Ok(()),
         Err(error) => {
-            let source_error = map_transport_error(error, operation, max_response_bytes);
+            let source_error = map_transport_error(error, method, max_response_bytes);
             if crate::is_transport_failure(&source_error) {
                 Err(source_error)
             } else {
@@ -3459,6 +3541,15 @@ fn jsonrpsee_transport_signal<Response>(
 struct ZebraBestBlockHeightAndHash {
     height: u32,
     hash: [u8; 32],
+}
+
+impl From<ZebraBestBlockHeightAndHash> for BlockId {
+    fn from(reply: ZebraBestBlockHeightAndHash) -> Self {
+        Self::new(
+            BlockHeight::new(reply.height),
+            BlockHash::from_bytes(reply.hash),
+        )
+    }
 }
 
 #[derive(Deserialize)]
@@ -3626,6 +3717,49 @@ mod tests {
     }
 
     #[test]
+    fn batch_getblock_distinguishes_node_startup_from_a_changed_chain_view() {
+        let height = BlockHeight::new(7);
+        for code in [-28, -10] {
+            let error = ErrorObjectOwned::owned(code, "node not ready", None::<()>);
+            assert!(matches!(
+                batch_block_error(height, &error),
+                SourceError::NodeUnavailable { .. }
+            ));
+        }
+        let missing = ErrorObjectOwned::owned(-8, "not in the main chain", None::<()>);
+        assert!(matches!(
+            batch_block_error(height, &missing),
+            SourceError::BlockUnavailable { .. }
+        ));
+    }
+
+    #[test]
+    fn malformed_batch_members_take_precedence_over_warmup() {
+        let heights = vec![BlockHeight::new(1), BlockHeight::new(2)];
+        let warmup = ErrorObjectOwned::owned(-28, "node warming up", None::<()>);
+        for batch in [
+            vec![Err(warmup.clone()), Ok(BatchGetblockEntry::NonString)],
+            vec![Ok(BatchGetblockEntry::NonString), Err(warmup.clone())],
+        ] {
+            assert!(matches!(
+                decode_batch_block_entries(Network::ZcashRegtest, heights.clone(), batch),
+                Err(SourceError::SourceProtocolMismatch { .. })
+            ));
+        }
+        assert!(matches!(
+            decode_batch_block_entries(
+                Network::ZcashRegtest,
+                heights,
+                vec![
+                    Err(warmup),
+                    Ok(BatchGetblockEntry::Hex("not-hex".to_owned()))
+                ],
+            ),
+            Err(SourceError::InvalidRawBlockHex { .. })
+        ));
+    }
+
+    #[test]
     fn batch_response_error_object_is_treated_as_splittable_response_size() {
         let Err(parse_error) = serde_json::from_str::<Vec<Value>>("{}") else {
             return;
@@ -3634,7 +3768,7 @@ mod tests {
 
         let source_error = map_transport_error(
             &error,
-            JsonRpcMethod::BatchGetblock.as_str(),
+            JsonRpcMethod::BatchGetblock,
             DEFAULT_MAX_JSON_RPC_RESPONSE_BYTES,
         );
 
