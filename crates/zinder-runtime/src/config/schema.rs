@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use zinder_source::{DISABLED_SENTINEL, NodeFallbackSections, NodeSection, SecretNodeInput};
 
 use crate::{
-    ConfigError, ObservabilityConfig,
+    ConfigError, ObservabilityConfig, PublicGrpcTlsSection,
     config::{NetworkSection, RedactedCidrs, RedactedUrl, SecretInput, Toggle},
     sections::{
         CipherscanSection, CompatSection, DeploymentSection, ExplorerSection, IngestControlSection,
@@ -150,6 +150,7 @@ impl ZinderConfig {
         }
         extract_control_secrets(&mut non_secret, &mut secret_env);
         extract_role_secrets(&mut non_secret, &mut secret_env);
+        extract_listener_tls_secrets(&mut non_secret, &mut secret_env);
         (non_secret, secret_env)
     }
 }
@@ -276,6 +277,33 @@ fn extract_control_secrets(
         "ZINDER_PROJECTOR_CONTROL__BEARER_TOKEN",
         secret_env,
     );
+}
+
+fn extract_listener_tls_secrets(
+    config: &mut ZinderConfig,
+    secret_env: &mut BTreeMap<String, SecretString>,
+) {
+    if let Some(tls) = &mut config.query.tls {
+        extract_secret_input(&mut tls.cert_pem, "ZINDER_QUERY__TLS__CERT_PEM", secret_env);
+        extract_secret_input(&mut tls.key_pem, "ZINDER_QUERY__TLS__KEY_PEM", secret_env);
+        extract_secret_input(
+            &mut tls.client_ca_pem,
+            "ZINDER_QUERY__TLS__CLIENT_CA_PEM",
+            secret_env,
+        );
+    }
+    for (tls, prefix) in [
+        (&mut config.compat.tls, "ZINDER_COMPAT__TLS__"),
+        (&mut config.explorer.tls, "ZINDER_EXPLORER__TLS__"),
+    ] {
+        if let Some(PublicGrpcTlsSection {
+            cert_pem, key_pem, ..
+        }) = tls
+        {
+            extract_secret_input(cert_pem, &format!("{prefix}CERT_PEM"), secret_env);
+            extract_secret_input(key_pem, &format!("{prefix}KEY_PEM"), secret_env);
+        }
+    }
 }
 
 fn extract_role_secrets(

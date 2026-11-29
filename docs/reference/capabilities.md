@@ -81,6 +81,7 @@ wallet.read.block_header_by_selector_v1
 wallet.read.compact_block_at_v2
 wallet.read.compact_block_range_v2
 wallet.read.compact_block_range_v3
+wallet.read.wide_compact_block_range_v1
 wallet.read.compact_nullifier_range_v1
 wallet.read.standard_fee_v1
 wallet.address.transparent_balances_v1
@@ -170,6 +171,7 @@ persisted retention.
 | `wallet.read.compact_block_at_v2` | `CompactBlock` | Always |
 | `wallet.read.compact_block_range_v2` | `CompactBlocksInRange` | Always |
 | `wallet.read.compact_block_range_v3` | `CompactBlocksInRange` | With canonical range projection |
+| `wallet.read.wide_compact_block_range_v1` | Ranges wider than 1,000 blocks on `CompactBlocksInRange` | Always |
 | `wallet.read.compact_nullifier_range_v1` | `CompactNullifiersInRange` | With canonical nullifier projection |
 | `wallet.read.standard_fee_v1` | `StandardFee` | With a configured upstream node; reads require verification |
 | `wallet.address.transparent_balances_v1` | `TransparentAddressBalances` | With the wallet projection |

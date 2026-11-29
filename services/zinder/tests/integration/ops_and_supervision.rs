@@ -113,7 +113,11 @@ async fn t0_ops_and_healthcheck_track_readiness_transitions() -> eyre::Result<()
         })
     );
 
-    let healthz_probe = clean_zinder_command(&["healthcheck", "--addr", &ops_str]).output()?;
+    let healthz_probe = clean_zinder_command(&["healthcheck"])
+        .env("ZINDER_OPS__LISTEN_ADDR", &ops_str)
+        .env("ZINDER_QUERY__TLS__CERT_PATH", "/unused/server.pem")
+        .env("ZINDER_QUERY__TLS__KEY_PATH", "/unused/server.key")
+        .output()?;
     assert!(
         healthz_probe.status.success(),
         "healthcheck failed: {}",

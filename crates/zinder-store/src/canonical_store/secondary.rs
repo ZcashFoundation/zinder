@@ -934,6 +934,26 @@ impl RocksDbCanonicalSecondary {
         self.ready_evidence.sequence_checkpoint
     }
 
+    /// Returns the authenticated sequence checkpoint through one settled height.
+    ///
+    /// The store persists a checkpoint at the end of every sealed settled
+    /// segment and at its settled tip. For any other height, the checkpoint is
+    /// derived from the persisted checkpoint below it and accepted only after
+    /// the same replay reaches the next persisted checkpoint unchanged. A
+    /// height above the settled tip or below the first retained block fails
+    /// with [`CanonicalStoreError::SettledPrefixUnavailable`].
+    pub fn settled_prefix_checkpoint(
+        &self,
+        height: BlockHeight,
+    ) -> Result<CanonicalSequenceCheckpoint, CanonicalStoreError> {
+        super::settled_prefix::settled_prefix_checkpoint(
+            self.segment_context(),
+            &self.sealed_segments,
+            &self.ready_evidence,
+            height,
+        )
+    }
+
     /// Returns the exact authenticated source fence visible to this secondary.
     #[must_use]
     pub fn event_fence(&self) -> CanonicalEventFence {

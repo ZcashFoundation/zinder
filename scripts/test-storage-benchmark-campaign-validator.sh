@@ -1004,8 +1004,8 @@ write_lifecycle_evidence() {
         canonical_store_identity: "canonical",
         canonical_store_schema_version: 2,
         wallet_store_identity: "wallet",
-        wallet_store_schema_version: 2,
-        wallet_projection_schema_version: 2,
+        wallet_store_schema_version: 3,
+        wallet_projection_schema_version: 3,
         wallet_value_encoding_version: 2
       },
       resource_limits: (
@@ -1320,9 +1320,9 @@ expect_lifecycle_rejected() {
   fi
 }
 expect_lifecycle_rejected wrong-canonical-store-schema '.contracts.canonical_store_schema_version = 1'
-expect_lifecycle_rejected wrong-store-schema '.contracts.wallet_store_schema_version = 1'
+expect_lifecycle_rejected wrong-store-schema '.contracts.wallet_store_schema_version = 2'
 expect_lifecycle_rejected wrong-commitment-scheme '.wallet_storage_ready.utxo_summary.commitment_scheme = "lthash16"'
-expect_lifecycle_rejected wrong-projection-schema '.contracts.wallet_projection_schema_version = 1'
+expect_lifecycle_rejected wrong-projection-schema '.contracts.wallet_projection_schema_version = 2'
 expect_lifecycle_rejected wrong-value-encoding '.contracts.wallet_value_encoding_version = 1'
 expect_lifecycle_rejected missing-block-hash-row-count 'del(.wallet_storage_ready.row_counts.block_hash_by_height_count)'
 expect_lifecycle_rejected wrong-block-hash-row-count '.wallet_storage_ready.row_counts.block_hash_by_height_count = 204'

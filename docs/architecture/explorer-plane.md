@@ -100,9 +100,9 @@ In the table, "canonical" means the canonical secondary store, "views" means the
 
 Block listing and block detail share one view: a `BlockSummaryRecord` per canonical block, keyed by big-endian height. Each record holds a `BlockSummary` and the block's transaction ids in block order, coinbase first.
 
-`BlockSummary` carries the height, block hash and previous hash (in RPC byte order), header time, transaction count, size, fee totals, transparent coinbase reward, and shielded output and action counts. `confirmations` and `is_canonical` are computed per request from the wallet's visible tip.
+`BlockSummary` carries the height, block hash and previous hash (in RPC byte order), header time, transaction count, size, fee totals, transparent coinbase reward, and shielded output and action counts. `confirmations` and `is_canonical` are computed per request against the epoch the read resolved ([Epoch pins](#epoch-pins)).
 
-`BlockSummariesInRange` returns summaries in ascending height without transaction ids, so long ranges stay cheap. `BlockDetail` resolves a height, or a hash through `WalletQuery.BlockIdBySelector`, and adds the transaction ids. A reorg deletes replaced records in the same write that adds their replacements, so the view never serves a summary for a height that left the canonical chain.
+`BlockSummariesInRange` returns summaries in ascending height without transaction ids, so long ranges stay cheap. `BlockDetail` resolves a height, or a hash through `WalletQuery.BlockIdBySelector` at the resolved epoch, and adds the transaction ids. A reorg deletes replaced records in the same write that adds their replacements, so the view never serves a summary for a height that left the canonical chain.
 
 ## Search and privacy refusals
 
@@ -141,6 +141,23 @@ Every `ExplorerQuery` response carries `ExplorerFreshness` at field tag 1:
 | `unavailable` | Field paths deliberately left absent, each with a structured `reason` and a `human_reason` sentence a UI can show as is. |
 
 View lag is the visible tip height minus the indexed tip height. Lag is reported per response. It is not a readiness cause.
+
+## Epoch pins
+
+A request that declares `at_epoch_id` is answered at that chain epoch or rejected. A pinned read never falls back to an unpinned one. Methods differ in the store that resolves the pin, and so in the reason a rejected pin carries:
+
+| Methods | Pin resolved by | Rejected pin |
+| --- | --- | --- |
+| `BlockDetail`, `BlockSummariesInRange`, `TransactionDetail`, `TransparentAddressActivity`, `TransparentAddressDeltas`, `MigrationCohorts`, `MigrationDenominations` | The wallet reader, through `WalletQuery` | `FAILED_PRECONDITION` and `CHAIN_EPOCH_PIN_UNAVAILABLE` |
+| `BlockTransactions`, `BlockProductionSeries`, `BlockProductionInTimeRange` | The Explorer's canonical secondary | `FAILED_PRECONDITION` and `EXPLORER_PRECONDITION_UNSATISFIED` |
+
+For the wallet-resolved methods, a pin succeeds for the current epoch or an earlier epoch the wallet reader still retains ([Wallet data plane](wallet-data-plane.md#how-reads-stay-consistent)). The Explorer resolves the epoch through `WalletQuery.VisibleTipBlock` and uses it for every wallet-derived part of the response, including `freshness.chain_view.chain_epoch`. Without `at_epoch_id`, the read uses the wallet reader's current epoch. `CHAIN_EPOCH_PIN_UNAVAILABLE` means this reader does not know the epoch or no longer retains it. Do not retry the same pin: read the current epoch again and restart the operation at it.
+
+For the canonical-secondary methods, a pin succeeds for the secondary's current epoch, or for an earlier epoch it still retains whose tip no reorg has replaced. `EXPLORER_PRECONDITION_UNSATISFIED` covers a pin the secondary has not caught up to, a pin it no longer retains, and a pin a reorg superseded. A short retry can succeed only in the first case. Otherwise read again without a pin or at a newer epoch.
+
+The view store keeps one row per height, not per epoch, so the view rows a pinned read returns are the current ones. `BlockDetail` and `BlockSummariesInRange` count a row as part of the epoch only when its block is the epoch's block at that height. Such a row has `is_canonical` set and confirmations counted from the epoch's tip. Any other row, including one above the epoch's tip, has `is_canonical` unset and zero confirmations. `BlockDetail` by hash fails with `EXPLORER_PRECONDITION_UNSATISFIED` when the view holds another block at the height the epoch gives that hash, as when the views have not yet replayed the epoch's branch or a later reorg replaced the block; read again at the current epoch. [`TransparentAddressActivity`](#transparent-addresses) rewinds its rows to the epoch. Other methods return the view's current rows for the requested range.
+
+The mempool methods (`MempoolSummary`, `MempoolSnapshot`, and `MempoolActivity`) take no pin. They always read the current mempool observation, and their freshness names the epoch that observation was taken at.
 
 ## Coverage and absence
 

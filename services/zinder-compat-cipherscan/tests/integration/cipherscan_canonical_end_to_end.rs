@@ -44,16 +44,18 @@ use zinder_materialized_views::{
     BlockCommitContext, BlockCommitInput, BlockProductionTimeBackfillCoverage,
     BlockProductionTimeConsumer, BlockProductionTimeRow, CommitmentRootBackfillCoverage,
     CommitmentRootSearchConsumer, ConventionalFeeDistributionBackfillCoverage,
-    ConventionalFeeDistributionConsumer, MaterializedViewStore, MaterializedViewStoreOptions,
+    ConventionalFeeDistributionConsumer, MaterializedViewCoverage, MaterializedViewState,
+    MaterializedViewStore, MaterializedViewStoreOptions, TRANSACTION_HISTORY_CONSUMER_NAME,
     TransparentSpendFacts,
 };
 use zinder_materializer::{
     MaterializedViewReplayConfig, MaterializedViewTailer, ReplayPrevoutCaches,
 };
 use zinder_proto::capabilities::{
-    WALLET_EVENTS_CHAIN_V1, WALLET_EVENTS_MEMPOOL_V2, WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1,
-    WALLET_SNAPSHOT_MEMPOOL_V3,
+    EXPLORER_TRANSACTION_HISTORY_V2, WALLET_EVENTS_CHAIN_V1, WALLET_EVENTS_MEMPOOL_V2,
+    WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1, WALLET_SNAPSHOT_MEMPOOL_V3,
 };
+use zinder_proto::v1::explorer::{ServerInfoRequest, explorer_query_client::ExplorerQueryClient};
 use zinder_proto::v1::wallet::{
     self, wallet_query_server::WalletQuery, wallet_query_server::WalletQueryServer,
 };
@@ -567,6 +569,43 @@ fn make_spend_spec(
     Ok(BuiltTxSpec { raw_bytes, facts })
 }
 
+/// Builds a shielded-only transaction whose facts carry Orchard actions.
+///
+/// The canonical store records the facts and retains the bytes as given; the
+/// history routes read the facts and only require the retained bytes to be
+/// non-empty, so the bytes are an opaque marker rather than a valid v5
+/// transaction.
+fn make_orchard_spec(orchard_action_count: u32) -> Result<BuiltTxSpec> {
+    let raw_bytes = vec![0x5A; 96];
+    let facts = CanonicalTransactionFacts {
+        public_facts: TransactionPublicFacts {
+            transaction_id: TransactionId::from_bytes([0x5A; 32]),
+            auth_digest: None,
+            wtxid: None,
+            version: TransactionVersion::V5,
+            consensus_branch_id: None,
+            lock_time: LockTime::Height(BlockHeight::new(0)),
+            expiry_height: None,
+            size_bytes: u32::try_from(raw_bytes.len())?,
+            counts: TransactionComponentCounts {
+                orchard_action_count,
+                ..TransactionComponentCounts::EMPTY
+            },
+            orchard_value_balance_zat: Some(0),
+            orchard_anchor: None,
+            ironwood_value_balance_zat: None,
+            privacy_shape: PrivacyShape::ShieldedOnly,
+            is_coinbase: false,
+            unsupported_sections: Vec::new(),
+        },
+        serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(&raw_bytes),
+        intrinsic_value_balances: TransactionIntrinsicValueBalances::default(),
+        transparent_inputs: Vec::new(),
+        transparent_outputs: Vec::new(),
+    };
+    Ok(BuiltTxSpec { raw_bytes, facts })
+}
+
 const fn derived_commitment(pool_tag: u8, block_hash: [u8; 32]) -> [u8; 32] {
     let mut commitment = [0_u8; 32];
     commitment[0] = block_hash[0];
@@ -1042,6 +1081,7 @@ fn publish_baseline(
 
 struct BuiltStoreState {
     canonical_primary: RocksDbCanonicalStore,
+    mv_primary: MaterializedViewStore,
     b2_old_roots: BlockFinalNoteCommitmentRoots,
     b2_new_roots: BlockFinalNoteCommitmentRoots,
 }
@@ -1089,7 +1129,7 @@ fn apply_reorg_and_append(
             parent_hash: [0x22; 32],
             block_time: base_time + 40,
             raw_block_bytes: vec![0x33; 128],
-            txs: vec![b3_cb, b3_spend],
+            txs: vec![b3_cb, b3_spend, make_orchard_spec(2)?],
         },
         activations,
         &mut base.acc,
@@ -1115,6 +1155,7 @@ fn apply_reorg_and_append(
     .catch_up()?;
     Ok(BuiltStoreState {
         canonical_primary: final_primary,
+        mv_primary: base.mv_primary,
         b2_old_roots: base.b2_old_roots,
         b2_new_roots,
     })
@@ -1272,7 +1313,67 @@ fn open_e2e_secondaries(
     Ok((explorer_canonical, mv_secondary, tip_epoch))
 }
 
+/// Transaction-history coverage the materialized view reports to the Explorer.
+#[derive(Clone, Copy, Debug)]
+enum TransactionHistoryCoverage {
+    /// The tailer's own state, which carries no verified coverage.
+    Unverified,
+    /// Verified coverage from height 1 that stops one block below the tip.
+    LaggingTip,
+    /// Verified coverage from height 2, so history below it is missing.
+    StartsAboveGenesis,
+    /// Verified coverage from height 1 through the canonical tip.
+    Complete,
+}
+
+/// Stores the coverage the Explorer's readiness check compares with the
+/// canonical tip, leaving the rows the tailer wrote untouched.
+fn seed_transaction_history_coverage(
+    mv_primary: &MaterializedViewStore,
+    coverage: TransactionHistoryCoverage,
+) -> Result<()> {
+    let state = mv_primary
+        .consumer_state(TRANSACTION_HISTORY_CONSUMER_NAME)?
+        .ok_or_else(|| eyre!("the tailer wrote no transaction-history state"))?;
+    let tip_hash = state.tip_hash;
+    let through_one_below_tip = BlockHeight::new(state.tip_height.value().saturating_sub(1));
+    let coverage = match coverage {
+        TransactionHistoryCoverage::Unverified => None,
+        TransactionHistoryCoverage::LaggingTip => Some(MaterializedViewCoverage {
+            complete_from_height: BlockHeight::new(1),
+            complete_through_height: through_one_below_tip,
+            complete_through_hash: BlockHash::from_bytes([0x22; 32]),
+        }),
+        TransactionHistoryCoverage::StartsAboveGenesis => Some(MaterializedViewCoverage {
+            complete_from_height: BlockHeight::new(2),
+            complete_through_height: state.tip_height,
+            complete_through_hash: tip_hash,
+        }),
+        TransactionHistoryCoverage::Complete => Some(MaterializedViewCoverage {
+            complete_from_height: BlockHeight::new(1),
+            complete_through_height: state.tip_height,
+            complete_through_hash: tip_hash,
+        }),
+    };
+    mv_primary.put_consumer_state(
+        TRANSACTION_HISTORY_CONSUMER_NAME,
+        MaterializedViewState {
+            revision: state.revision.saturating_add(1),
+            coverage,
+            ..state
+        },
+    )?;
+    Ok(())
+}
+
 async fn setup_cipherscan_e2e_env() -> Result<E2eEnv> {
+    Box::pin(setup_cipherscan_e2e_env_with(
+        TransactionHistoryCoverage::Unverified,
+    ))
+    .await
+}
+
+async fn setup_cipherscan_e2e_env_with(history: TransactionHistoryCoverage) -> Result<E2eEnv> {
     let now_secs = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
     let base_time = now_secs - 600;
     let activations = sample_regtest_upgrade_activations();
@@ -1287,6 +1388,7 @@ async fn setup_cipherscan_e2e_env() -> Result<E2eEnv> {
         base_time,
     )?;
     let built = apply_reorg_and_append(base, &activations, base_time)?;
+    seed_transaction_history_coverage(&built.mv_primary, history)?;
 
     let wallet_fixture = WalletServingStoreFixture::from_published_canonical(
         TempDir::new()?,
@@ -1830,6 +1932,206 @@ async fn pool_distribution_succeeds_across_more_than_256_distinct_parent_blocks(
     cancel.cancel();
     for task in [wallet_task, explorer_task, http_task] {
         let _ = task.await;
+    }
+    Ok(())
+}
+
+const ORCHARD_TRANSACTION_ID: &str =
+    "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
+
+enum HistoryRoute {
+    TransactionsList,
+    ShieldedTransactions(&'static str),
+    OrchardScan(&'static str),
+}
+
+impl HistoryRoute {
+    async fn send(&self, client: &reqwest::Client, base: &str) -> Result<(u16, Value)> {
+        let response = match self {
+            Self::TransactionsList => client.get(format!("{base}/api/transactions/list")),
+            Self::ShieldedTransactions(query) => {
+                client.get(format!("{base}/api/tx/shielded?{query}"))
+            }
+            Self::OrchardScan(body) => client
+                .post(format!("{base}/api/scan/orchard"))
+                .header("content-type", "application/json")
+                .body(*body),
+        }
+        .send()
+        .await?;
+        let status = response.status().as_u16();
+        let body_text = response.text().await?;
+        let body = serde_json::from_str(&body_text)
+            .map_err(|error| eyre!("route returned a non-JSON body ({error}): {body_text}"))?;
+        Ok((status, body))
+    }
+}
+
+async fn explorer_capabilities(env: &E2eEnv) -> Result<Vec<String>> {
+    let channel =
+        connect_zinder_grpc(&format!("http://{}", env.explorer_server_addr), None).await?;
+    let server_info = ExplorerQueryClient::new(channel)
+        .server_info(ServerInfoRequest {})
+        .await?
+        .into_inner();
+    Ok(server_info
+        .info
+        .and_then(|descriptor| descriptor.common)
+        .map_or_else(Vec::new, |common| common.capabilities))
+}
+
+async fn shut_down(env: E2eEnv) {
+    env.cancel.cancel();
+    for task in env.tasks {
+        let _ = task.await;
+    }
+}
+
+#[tokio::test]
+async fn transaction_history_routes_serve_exact_history_when_coverage_is_complete() -> Result<()> {
+    let env = Box::pin(setup_cipherscan_e2e_env_with(
+        TransactionHistoryCoverage::Complete,
+    ))
+    .await?;
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", env.http_addr);
+
+    let capabilities = explorer_capabilities(&env).await?;
+    assert!(
+        capabilities
+            .iter()
+            .any(|capability| capability == EXPLORER_TRANSACTION_HISTORY_V2),
+        "the Explorer must advertise {EXPLORER_TRANSACTION_HISTORY_V2}: {capabilities:?}"
+    );
+
+    let (status, list) = HistoryRoute::TransactionsList.send(&client, &base).await?;
+    assert_eq!(status, 200, "{list}");
+    assert_eq!(list["success"], json!(true));
+    // Block 1 holds a coinbase, the replacement block 2 holds a coinbase and a
+    // spend, and block 3 holds a coinbase, a spend, and the Orchard transaction.
+    assert_eq!(list["pagination"]["total"], json!(6));
+    assert_eq!(list["pagination"]["totalPages"], json!(1));
+    assert_eq!(list["pagination"]["hasNext"], json!(false));
+    let rows = list["transactions"]
+        .as_array()
+        .ok_or_else(|| eyre!("transactions is not an array: {list}"))?;
+    assert_eq!(rows.len(), 6);
+    assert_eq!(rows[0]["txid"], json!(ORCHARD_TRANSACTION_ID));
+    assert_eq!(rows[0]["block_height"], json!(3));
+    assert_eq!(rows[0]["has_orchard"], json!(true));
+    assert_eq!(rows[5]["block_height"], json!(1));
+    assert_eq!(rows[5]["is_coinbase"], json!(true));
+
+    let (status, shielded) = HistoryRoute::ShieldedTransactions("limit=20")
+        .send(&client, &base)
+        .await?;
+    assert_eq!(status, 200, "{shielded}");
+    assert_eq!(shielded["pagination"]["total"], json!(1));
+    assert_eq!(shielded["pagination"]["hasMore"], json!(false));
+    let shielded_rows = shielded["transactions"]
+        .as_array()
+        .ok_or_else(|| eyre!("transactions is not an array: {shielded}"))?;
+    assert_eq!(shielded_rows.len(), 1);
+    assert_eq!(shielded_rows[0]["txid"], json!(ORCHARD_TRANSACTION_ID));
+    assert_eq!(shielded_rows[0]["blockHeight"], json!(3));
+    assert_eq!(shielded_rows[0]["orchardActions"], json!(2));
+    assert_eq!(shielded_rows[0]["type"], json!("fully-shielded"));
+
+    let (status, sapling_only) = HistoryRoute::ShieldedTransactions("limit=20&pool=sapling")
+        .send(&client, &base)
+        .await?;
+    assert_eq!(status, 200, "{sapling_only}");
+    assert_eq!(sapling_only["pagination"]["total"], json!(0));
+    assert_eq!(sapling_only["transactions"], json!([]));
+
+    // The range ends at the tip, so no row exists past its end to open from
+    // and the scan falls back to reading from the tip.
+    let (status, scan) = HistoryRoute::OrchardScan(r#"{"startHeight":1,"endHeight":3}"#)
+        .send(&client, &base)
+        .await?;
+    assert_eq!(status, 200, "{scan}");
+    assert_eq!(scan["orchardTransactions"], json!(1));
+    assert_eq!(
+        scan["transactions"][0]["txid"],
+        json!(ORCHARD_TRANSACTION_ID)
+    );
+    assert_eq!(scan["transactions"][0]["block_height"], json!("3"));
+
+    // This range ends below the tip, so the scan opens from the block after it.
+    let (status, below_orchard_block) =
+        HistoryRoute::OrchardScan(r#"{"startHeight":1,"endHeight":2}"#)
+            .send(&client, &base)
+            .await?;
+    assert_eq!(status, 200, "{below_orchard_block}");
+    assert_eq!(below_orchard_block["orchardTransactions"], json!(0));
+
+    // History does not cover heights above the tip, so the route refuses the
+    // range instead of reporting an empty result for it.
+    let (status, beyond_tip) = HistoryRoute::OrchardScan(r#"{"startHeight":1,"endHeight":1000}"#)
+        .send(&client, &base)
+        .await?;
+    assert_eq!(status, 503, "{beyond_tip}");
+    assert_eq!(beyond_tip["code"], json!("candidate_scan_unavailable"));
+
+    // A range that starts at or above the tip's successor has no anchor row
+    // below it, and must still report the coverage gap rather than an upstream
+    // error.
+    for body in [
+        r#"{"startHeight":4,"endHeight":4}"#,
+        r#"{"startHeight":5,"endHeight":5}"#,
+        r#"{"startHeight":50,"endHeight":60}"#,
+    ] {
+        let (status, above_tip) = HistoryRoute::OrchardScan(body).send(&client, &base).await?;
+        assert_eq!(status, 503, "{body}: {above_tip}");
+        assert_eq!(above_tip["code"], json!("candidate_scan_unavailable"));
+    }
+
+    shut_down(env).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn transaction_history_routes_report_unavailable_while_coverage_is_incomplete() -> Result<()>
+{
+    for coverage in [
+        TransactionHistoryCoverage::Unverified,
+        TransactionHistoryCoverage::LaggingTip,
+        TransactionHistoryCoverage::StartsAboveGenesis,
+    ] {
+        let env = Box::pin(setup_cipherscan_e2e_env_with(coverage)).await?;
+        let client = reqwest::Client::new();
+        let base = format!("http://{}", env.http_addr);
+
+        let capabilities = explorer_capabilities(&env).await?;
+        assert!(
+            !capabilities
+                .iter()
+                .any(|capability| capability == EXPLORER_TRANSACTION_HISTORY_V2),
+            "{coverage:?}: the Explorer must withhold {EXPLORER_TRANSACTION_HISTORY_V2}"
+        );
+
+        for route in [
+            HistoryRoute::TransactionsList,
+            HistoryRoute::ShieldedTransactions("limit=20"),
+            HistoryRoute::OrchardScan(r#"{"startHeight":1,"endHeight":3}"#),
+        ] {
+            let (status, body) = route.send(&client, &base).await?;
+            assert_eq!(status, 503, "{coverage:?}: {body}");
+            assert_eq!(body["code"], json!("upstream_field_unavailable"));
+            assert_eq!(body["success"], json!(false));
+            assert!(
+                body["error"]
+                    .as_str()
+                    .is_some_and(|error| error.contains(EXPLORER_TRANSACTION_HISTORY_V2)),
+                "{coverage:?}: the error must name the missing capability: {body}"
+            );
+        }
+
+        // Incomplete history disables only the history routes.
+        let blocks = get_json(&client, &format!("{base}/api/blocks")).await?;
+        assert!(blocks.is_object() || blocks.is_array(), "{coverage:?}");
+
+        shut_down(env).await;
     }
     Ok(())
 }

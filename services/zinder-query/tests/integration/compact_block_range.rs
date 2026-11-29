@@ -1115,6 +1115,71 @@ async fn assert_nullifier_range_compression(
 /// The refusal is `RESOURCE_EXHAUSTED` with the typed
 /// `COMPACT_BLOCK_STREAM_LIMIT_REACHED` reason until an open stream ends, and
 /// a finished stream sends its header and every block.
+/// One native call streams more heights than the bounded width, from
+/// settled history into the tail above the settled tip, under the single
+/// header epoch it opened on.
+#[tokio::test]
+async fn native_compact_range_streams_past_the_bounded_width_in_one_call() -> eyre::Result<()> {
+    use tokio_stream::StreamExt as _;
+    use zinder_proto::v1::wallet::wallet_query_server::WalletQuery as WalletQueryService;
+
+    let tip = DEFAULT_MAX_COMPACT_BLOCK_RANGE.get() + 5;
+    let settled_tip = BlockHeight::new(tip - 3);
+    let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(tip);
+    let store_fixture = CanonicalWriterFixture::publish(
+        &CanonicalBaseline::new(&chain).with_settled_tip(settled_tip),
+        &sample_regtest_upgrade_activations(),
+    )?
+    .into_serving_store_fixture()?;
+    let (query, _store_fixture, _ingest_control_fixture) =
+        crate::common::native_serving_query_from(store_fixture).await?;
+    let adapter = zinder_query::WalletQueryGrpcAdapter::new(
+        query,
+        zinder_query::WalletEndpointMetadata::default(),
+    );
+
+    let mut chunks = WalletQueryService::compact_blocks_in_range(
+        &adapter,
+        tonic::Request::new(wallet::CompactBlocksInRangeRequest {
+            start_height: 1,
+            end_height: tip,
+            at_epoch_id: None,
+            pool_types: Vec::new(),
+        }),
+    )
+    .await?
+    .into_inner();
+    let Some(wallet::compact_blocks_in_range_chunk::Body::Header(header)) = chunks
+        .next()
+        .await
+        .ok_or_else(|| eyre!("missing chain-view header"))??
+        .body
+    else {
+        return Err(eyre!("the first chunk is not the chain-view header"));
+    };
+    let header_epoch = header
+        .chain_epoch
+        .ok_or_else(|| eyre!("missing header chain epoch"))?;
+    assert_eq!(
+        header_epoch.settled_tip.map(|settled| settled.height),
+        Some(settled_tip.value())
+    );
+    let mut delivered = Vec::new();
+    while let Some(chunk) = chunks.next().await {
+        let Some(wallet::compact_blocks_in_range_chunk::Body::Item(block)) = chunk?.body else {
+            return Err(eyre!("a chunk after the header is not a compact block"));
+        };
+        delivered.push((BlockHeight::new(block.height), block.block_hash));
+    }
+    let expected: Vec<_> = fixture_block_identities(&chain)
+        .into_iter()
+        .map(|(height, hash)| (height, encode_rpc_block_hash_hex(hash)))
+        .collect();
+    assert_eq!(delivered.len(), usize::try_from(tip)?);
+    assert_eq!(delivered, expected);
+    Ok(())
+}
+
 #[tokio::test]
 async fn native_compact_block_streams_are_refused_past_the_stream_limit() -> eyre::Result<()> {
     use tokio_stream::StreamExt as _;

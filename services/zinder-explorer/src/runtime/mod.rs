@@ -20,10 +20,10 @@ use zinder_proto::v1::explorer::explorer_query_server::SERVICE_NAME;
 use zinder_runtime::{
     ComposedReadiness, OpsEndpointHandle, OpsHealthcheckArgs, OpsServerError, Readiness,
     ReadinessCause, ReadinessInput, ReadinessState, RuntimeService, RuntimeSupervisionError,
-    StartupPhase, SupervisedRuntime, SupervisedTasks, TracingSubscriberError, guard_serving_bind,
-    host_cpu_meets_compiled_baseline, host_cpu_meets_pasta_backend_baseline,
-    install_metrics_recorder_for_service, install_tracing_subscriber,
-    section_defaults::default_ops_listen_addr, spawn_ops_endpoint_for,
+    StartupPhase, SupervisedRuntime, SupervisedTasks, TracingSubscriberError,
+    guard_public_grpc_bind, host_cpu_meets_compiled_baseline,
+    host_cpu_meets_pasta_backend_baseline, install_metrics_recorder_for_service,
+    install_tracing_subscriber, section_defaults::default_ops_listen_addr, spawn_ops_endpoint_for,
 };
 use zinder_source::{NodeTarget, ZebraJsonRpcSource, ZebraJsonRpcSourceOptions};
 use zinder_store::{
@@ -157,10 +157,11 @@ pub async fn serve_supervised(
     explorer_config.listen_addr = listener
         .local_addr()
         .map_err(|source| RuntimeSupervisionError::GrpcServer { source })?;
-    guard_serving_bind(
+    guard_public_grpc_bind(
         "explorer.listen_addr",
         explorer_config.listen_addr,
         explorer_config.allow_public_bind,
+        explorer_config.tls.as_ref(),
     )?;
     explorer_config.ops_listen_addr = None;
     let runtime = SupervisedRuntime::new(RuntimeService::Explorer);
@@ -314,6 +315,9 @@ async fn serve_explorer(
 ) -> Result<(), ExplorerConfigError> {
     let start_api_phase = StartupPhase::StartApi.start();
 
+    if let Some(tls) = &explorer_config.tls {
+        tls.prepare_reload_signal()?;
+    }
     if explorer_config.ops_listen_addr.is_some()
         && let Err(error) = install_metrics_recorder_for_service(
             RuntimeService::Explorer,
@@ -357,7 +361,11 @@ async fn serve_explorer(
         ),
         explorer_config.client_address_source,
         &readiness,
-        |server| server.with_browser_transport(&explorer_config.browser_origins, SERVICE_NAME),
+        |server| {
+            server
+                .with_tls(explorer_config.tls.clone())
+                .with_browser_transport(&explorer_config.browser_origins, SERVICE_NAME)
+        },
     )?;
     let ops_handle = spawn_ops_endpoint_for(
         RuntimeService::Explorer,

@@ -96,6 +96,7 @@ fn message_frame(payload: usize, seed: u8) -> Vec<u8> {
 struct Script {
     frames: mpsc::Sender<Result<Frame<Bytes>, Status>>,
     sent: Vec<u8>,
+    tls_peer: Option<SocketAddr>,
     produced: Arc<AtomicUsize>,
     freed: Arc<AtomicUsize>,
 }
@@ -148,13 +149,20 @@ impl Service<http::Request<Body>> for Scripted {
         Poll::Ready(Ok(()))
     }
 
-    fn call(&mut self, _request: http::Request<Body>) -> Self::Future {
+    fn call(&mut self, request: http::Request<Body>) -> Self::Future {
         // Room for every frame a test sends, so its sends never wait on the
         // transport it is testing.
         let (frames, receiver) = mpsc::channel(8);
         let _ = self.scripts.send(Script {
             frames,
             sent: Vec::new(),
+            tls_peer:
+                request
+                    .extensions()
+                    .get::<tonic::transport::server::TlsConnectInfo<
+                        tonic::transport::server::TcpConnectInfo,
+                    >>()
+                    .and_then(|tls| tls.get_ref().remote_addr()),
             produced: Arc::clone(&self.produced),
             freed: Arc::clone(&self.freed),
         });
@@ -247,6 +255,8 @@ struct Bounds {
     /// writes after a few KiB.
     send_buffer: Option<u32>,
     shutdown: Option<(Arc<OpenGrpcCalls>, CancellationToken)>,
+    tls: Option<super::PublicGrpcTls>,
+    proxy: crate::GrpcProxyProtocol,
 }
 
 impl Default for Bounds {
@@ -258,6 +268,8 @@ impl Default for Bounds {
             admission: None,
             send_buffer: None,
             shutdown: None,
+            tls: None,
+            proxy: crate::GrpcProxyProtocol::default(),
         }
     }
 }
@@ -283,6 +295,8 @@ fn serve(bounds: Bounds) -> Result<TestServer> {
     let server = PublicGrpcServer::new(bounds.send_stall)
         .with_write_stall_timeout(bounds.write_stall)
         .with_gate_observer(gate_observer)
+        .with_tls(bounds.tls)
+        .with_proxy_protocol(bounds.proxy)
         .accept_http1(bounds.accept_http1);
     let server = match (bounds.admission, bounds.shutdown) {
         (Some(admission), None) => tokio::spawn(
@@ -399,5 +413,6 @@ async fn raw_body(body: hyper::body::Incoming) -> Result<(Vec<u8>, Option<http::
 
 mod framing;
 mod gate;
+mod tls;
 mod transport;
 mod window;

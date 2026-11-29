@@ -7,6 +7,7 @@ mod block_production;
 mod block_transactions;
 mod block_view;
 mod canonical_read;
+mod chain_epoch;
 mod chain_reorg_history;
 mod commitment_root_search;
 mod conventional_fee_distribution;

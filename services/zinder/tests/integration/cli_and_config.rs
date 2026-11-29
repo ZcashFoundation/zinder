@@ -931,3 +931,262 @@ fn cipherscan_credentialed_price_endpoint_print_is_rejected_on_revalidate() -> e
     assert!(stderr.contains("[REDACTED]"), "{stderr}");
     Ok(())
 }
+
+fn tls_config_command(action: &str, preset: &str) -> Command {
+    let mut command = zinder_command(&["config", action, "--preset", preset]);
+    command
+        .env("ZINDER_NETWORK__NAME", "zcash-regtest")
+        .env("ZINDER_NODE__JSON_RPC_ADDR", "http://127.0.0.1:18232")
+        .env("ZINDER_NODE__AUTH__METHOD", "basic")
+        .env("ZINDER_NODE__AUTH__USERNAME", "fixture-user")
+        .env("ZINDER_NODE__AUTH__PASSWORD", "fixture-password");
+    command
+}
+
+#[test]
+fn public_bind_requires_tls_or_opt_in_and_ops_stays_plaintext() -> eyre::Result<()> {
+    let identity = rcgen::generate_simple_self_signed(vec!["wallet.example".to_owned()])?;
+    let mut command = tls_config_command("print", "wallet");
+    command
+        .env("ZINDER_QUERY__LISTEN_ADDR", "[::]:9102")
+        .env("ZINDER_COMPAT__LISTEN_ADDR", "0.0.0.0:9067");
+    let refused = command.output()?;
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("query.listen_addr"), "{stderr}");
+    assert!(stderr.contains("[query.tls]"), "{stderr}");
+
+    command
+        .env("ZINDER_QUERY__TLS__CERT_PEM", identity.cert.pem())
+        .env(
+            "ZINDER_QUERY__TLS__KEY_PEM",
+            identity.signing_key.serialize_pem(),
+        )
+        .env("ZINDER_COMPAT__TLS__CERT_PEM", identity.cert.pem())
+        .env(
+            "ZINDER_COMPAT__TLS__KEY_PEM",
+            identity.signing_key.serialize_pem(),
+        );
+    let enabled = command.output()?;
+    assert!(
+        enabled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&enabled.stderr)
+    );
+    let printed = String::from_utf8(enabled.stdout)?;
+    assert!(!printed.contains("BEGIN CERTIFICATE"));
+    assert!(!printed.contains("BEGIN PRIVATE KEY"));
+    let config: toml::Table = toml::from_str(&printed)?;
+    for section in ["query", "compat"] {
+        assert_eq!(
+            config[section]["tls"]["cert_pem"].as_str(),
+            Some("[REDACTED]")
+        );
+        assert_eq!(
+            config[section]["tls"]["key_pem"].as_str(),
+            Some("[REDACTED]")
+        );
+    }
+    assert_eq!(
+        config["security"]["allow_public_bind"].as_bool(),
+        Some(false)
+    );
+    let ops = command
+        .env("ZINDER_OPS__LISTEN_ADDR", "0.0.0.0:9108")
+        .output()?;
+    assert!(!ops.status.success());
+    assert!(String::from_utf8_lossy(&ops.stderr).contains("ops.listen_addr"));
+    Ok(())
+}
+
+#[test]
+fn tls_startup_errors_name_the_offending_field() -> eyre::Result<()> {
+    let directory = TempDir::new()?;
+    let missing = directory.path().join("missing.pem");
+    let not_pem = directory.path().join("not-pem");
+    std::fs::write(&not_pem, "fixture material that is not PEM")?;
+    let identity = rcgen::generate_simple_self_signed(vec!["wallet.example".to_owned()])?;
+    let mismatched = rcgen::KeyPair::generate()?;
+    let cert = identity.cert.pem();
+    let key = identity.signing_key.serialize_pem();
+    let missing = missing.to_string_lossy();
+    let not_pem = not_pem.to_string_lossy();
+    let mismatched = mismatched.serialize_pem();
+    let cases: &[(&[(&str, &str)], &str)] = &[
+        (
+            &[("CERT_PATH", &missing), ("KEY_PEM", &key)],
+            "query.tls.cert_path",
+        ),
+        (
+            &[("CERT_PATH", &not_pem), ("KEY_PEM", &key)],
+            "query.tls.cert_path",
+        ),
+        (
+            &[("CERT_PEM", &cert), ("KEY_PATH", &not_pem)],
+            "query.tls.key_path",
+        ),
+        (
+            &[("CERT_PEM", &cert), ("KEY_PATH", &missing)],
+            "query.tls.key_path",
+        ),
+        (&[("CERT_PEM", &cert)], "query.tls.key_path"),
+        (&[("KEY_PEM", &key)], "query.tls.cert_path"),
+        (
+            &[
+                ("CERT_PEM", &cert),
+                ("CERT_PATH", &missing),
+                ("KEY_PEM", &key),
+            ],
+            "query.tls.cert_pem",
+        ),
+        (
+            &[
+                ("CERT_PEM", &cert),
+                ("KEY_PEM", "-----BEGIN malformed-secret-line"),
+            ],
+            "query.tls.key_pem: malformed PEM",
+        ),
+        (
+            &[("CERT_PEM", &cert), ("KEY_PEM", &mismatched)],
+            "query.tls.key_pem",
+        ),
+        (
+            &[
+                ("CERT_PEM", &cert),
+                ("KEY_PEM", &key),
+                ("CLIENT_CA_PATH", &not_pem),
+            ],
+            "query.tls.client_ca_path",
+        ),
+    ];
+    for (fields, expected) in cases {
+        let mut command = tls_config_command("validate", "wallet");
+        for (name, value) in *fields {
+            command.env(format!("ZINDER_QUERY__TLS__{name}"), value);
+        }
+        let output = command.output()?;
+        assert!(!output.status.success(), "accepted invalid {expected}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{stderr}");
+        assert!(!stderr.contains("BEGIN PRIVATE KEY"), "{stderr}");
+    }
+    Ok(())
+}
+
+#[test]
+fn tls_rejects_forwarded_addresses_and_reserves_client_cas_for_query() -> eyre::Result<()> {
+    let identity = rcgen::generate_simple_self_signed(vec!["wallet.example".to_owned()])?;
+    let cert = identity.cert.pem();
+    let key = identity.signing_key.serialize_pem();
+    let refused = tls_config_command("validate", "wallet")
+        .env("ZINDER_QUERY__TLS__CERT_PEM", &cert)
+        .env("ZINDER_QUERY__TLS__KEY_PEM", &key)
+        .env("ZINDER_QUERY__TRUST_PROXY_CLIENT_ADDRESS", "true")
+        .output()?;
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("query.trust_proxy_client_address"));
+    let refused = tls_config_command("validate", "wallet")
+        .env("ZINDER_COMPAT__TLS__CLIENT_CA_PEM", cert)
+        .output()?;
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("ZINDER_COMPAT__TLS__CLIENT_CA_PEM"));
+    Ok(())
+}
+
+#[test]
+fn explorer_preset_requires_explicit_upstreams_for_tls_listeners() -> eyre::Result<()> {
+    let identity = rcgen::generate_simple_self_signed(vec!["wallet.example".to_owned()])?;
+    let mut command = tls_config_command("validate", "explorer");
+    command
+        .env("ZINDER_EXPLORER__LISTEN_ADDR", "[::]:9068")
+        .env("ZINDER_QUERY__TLS__CERT_PEM", identity.cert.pem())
+        .env(
+            "ZINDER_QUERY__TLS__KEY_PEM",
+            identity.signing_key.serialize_pem(),
+        )
+        .env("ZINDER_EXPLORER__TLS__CERT_PEM", identity.cert.pem())
+        .env(
+            "ZINDER_EXPLORER__TLS__KEY_PEM",
+            identity.signing_key.serialize_pem(),
+        );
+    for (setting, endpoint, expected) in [
+        (
+            "ZINDER_EXPLORER__WALLET_QUERY_ENDPOINT",
+            "https://wallet.example:9102",
+            "explorer.wallet_query_endpoint",
+        ),
+        (
+            "ZINDER_CIPHERSCAN__EXPLORER_QUERY_ENDPOINT",
+            "https://wallet.example:9068",
+            "cipherscan.explorer_query_endpoint",
+        ),
+        (
+            "ZINDER_CIPHERSCAN__WALLET_QUERY_ENDPOINT",
+            "https://wallet.example:9102",
+            "cipherscan.wallet_query_endpoint",
+        ),
+    ] {
+        let refused = command.output()?;
+        assert!(!refused.status.success());
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains(expected),
+            "{:?}",
+            String::from_utf8_lossy(&refused.stderr)
+        );
+        command.env(setting, endpoint);
+    }
+    let accepted = command.output()?;
+    assert!(
+        accepted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&accepted.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+fn combined_explorer_preset_rejects_query_mtls_with_explicit_upstreams() -> eyre::Result<()> {
+    let identity = rcgen::generate_simple_self_signed(vec!["wallet.example".to_owned()])?;
+    let directory = TempDir::new()?;
+    let ca_path = directory.path().join("ca.pem");
+    std::fs::write(&ca_path, identity.cert.pem())?;
+    let ca_pem = identity.cert.pem();
+    let cases = [
+        (
+            "ZINDER_QUERY__TLS__CLIENT_CA_PATH",
+            ca_path.to_string_lossy(),
+            "query.tls.client_ca_path",
+        ),
+        (
+            "ZINDER_QUERY__TLS__CLIENT_CA_PEM",
+            std::borrow::Cow::Borrowed(&ca_pem),
+            "query.tls.client_ca_pem",
+        ),
+    ];
+    for (key, value, field) in cases {
+        let output = tls_config_command("validate", "explorer")
+            .env("ZINDER_QUERY__TLS__CERT_PEM", identity.cert.pem())
+            .env(
+                "ZINDER_QUERY__TLS__KEY_PEM",
+                identity.signing_key.serialize_pem(),
+            )
+            .env(
+                "ZINDER_EXPLORER__WALLET_QUERY_ENDPOINT",
+                "https://wallet.example:9102",
+            )
+            .env(
+                "ZINDER_CIPHERSCAN__WALLET_QUERY_ENDPOINT",
+                "https://wallet.example:9102",
+            )
+            .env(key, value.as_ref())
+            .output()?;
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(field), "{stderr}");
+        assert!(
+            stderr.contains("cannot present a TLS client certificate"),
+            "{stderr}"
+        );
+    }
+    Ok(())
+}

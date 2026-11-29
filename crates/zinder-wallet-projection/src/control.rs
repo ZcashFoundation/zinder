@@ -182,6 +182,101 @@ impl WalletCanonicalSourceIdentity {
     }
 }
 
+/// Authenticated settled canonical prefix that a FENCED wallet projection covers.
+///
+/// Every block through [`Self::through`] is at or below a canonical settled
+/// tip, so no reorg can replace it. The sequence digest commits to every block
+/// from the canonical store's first retained block through `through`, and the
+/// canonical store attests it from persisted settled checkpoints.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WalletSettledFence {
+    through: BlockId,
+    sequence_digest: CanonicalBlockFactsSequenceDigest,
+}
+
+impl WalletSettledFence {
+    /// Creates a fence from a canonical settled-prefix checkpoint.
+    #[must_use]
+    pub const fn new(through: BlockId, sequence_digest: CanonicalBlockFactsSequenceDigest) -> Self {
+        Self {
+            through,
+            sequence_digest,
+        }
+    }
+
+    /// Returns the last block covered by the fence.
+    #[must_use]
+    pub const fn through(self) -> BlockId {
+        self.through
+    }
+
+    /// Returns the ordered canonical-facts digest through [`Self::through`].
+    #[must_use]
+    pub const fn sequence_digest(self) -> CanonicalBlockFactsSequenceDigest {
+        self.sequence_digest
+    }
+
+    fn validate(self) -> Result<(), WalletProjectionContractError> {
+        if self.sequence_digest.version().value() != REQUIRED_CANONICAL_SEQUENCE_DIGEST_VERSION {
+            return Err(WalletProjectionContractError::ReadySourceSequenceVersionMismatch);
+        }
+        if self.sequence_digest.block_count() == 0 {
+            return Err(WalletProjectionContractError::ReadySourceSequenceLengthMismatch);
+        }
+        Ok(())
+    }
+}
+
+/// Canonical state that one projection build must reproduce before it publishes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum WalletProjectionBuildAnchor {
+    /// The exact canonical READY fence. Publication makes the store READY.
+    CanonicalSource {
+        /// Source identity the published READY evidence must equal.
+        source: WalletCanonicalSourceIdentity,
+        /// Retained chain-event position from which following resumes.
+        retained_event_anchor: WalletProjectionRetainedEventAnchor,
+    },
+    /// An authenticated settled prefix. Publication makes the store FENCED,
+    /// which no reader serves until it advances to a canonical READY fence.
+    SettledFence(WalletSettledFence),
+}
+
+/// Canonical position recorded by a BUILDING plan.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum WalletProjectionBuildTarget {
+    /// The canonical source position READY publication must reach.
+    CanonicalSource(WalletProjectionSourcePosition),
+    /// The settled prefix FENCED publication must reach.
+    SettledFence(WalletSettledFence),
+}
+
+impl WalletProjectionBuildAnchor {
+    /// Returns the BUILDING target this anchor pins.
+    #[must_use]
+    pub const fn target(self) -> WalletProjectionBuildTarget {
+        match self {
+            Self::CanonicalSource { source, .. } => {
+                WalletProjectionBuildTarget::CanonicalSource(source.source_position())
+            }
+            Self::SettledFence(fence) => WalletProjectionBuildTarget::SettledFence(fence),
+        }
+    }
+}
+
+impl WalletProjectionBuildTarget {
+    /// Returns the last canonical block the build must project.
+    #[must_use]
+    pub const fn tip(self) -> BlockId {
+        match self {
+            Self::CanonicalSource(position) => position.tip,
+            Self::SettledFence(fence) => fence.through,
+        }
+    }
+}
+
 /// Opaque, durable identity of one projection-build owner.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct WalletProjectionBuildOwner([u8; 16]);
@@ -237,8 +332,7 @@ impl WalletProjectionRetainedEventAnchor {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WalletProjectionBuildLeaseRequest {
     owner: WalletProjectionBuildOwner,
-    pinned_canonical_anchor: WalletCanonicalSourceIdentity,
-    retained_event_anchor: WalletProjectionRetainedEventAnchor,
+    pinned_anchor: WalletProjectionBuildAnchor,
     expires_at: UnixTimestampMillis,
 }
 
@@ -253,8 +347,24 @@ impl WalletProjectionBuildLeaseRequest {
     ) -> Self {
         Self {
             owner,
-            pinned_canonical_anchor,
-            retained_event_anchor,
+            pinned_anchor: WalletProjectionBuildAnchor::CanonicalSource {
+                source: pinned_canonical_anchor,
+                retained_event_anchor,
+            },
+            expires_at,
+        }
+    }
+
+    /// Creates a request to own one settled-prefix projection build until `expires_at`.
+    #[must_use]
+    pub const fn for_settled_fence(
+        owner: WalletProjectionBuildOwner,
+        fence: WalletSettledFence,
+        expires_at: UnixTimestampMillis,
+    ) -> Self {
+        Self {
+            owner,
+            pinned_anchor: WalletProjectionBuildAnchor::SettledFence(fence),
             expires_at,
         }
     }
@@ -265,16 +375,10 @@ impl WalletProjectionBuildLeaseRequest {
         self.owner
     }
 
-    /// Returns the exact canonical source the builder must reproduce before promotion.
+    /// Returns the canonical state the builder must reproduce before publication.
     #[must_use]
-    pub const fn pinned_canonical_anchor(self) -> WalletCanonicalSourceIdentity {
-        self.pinned_canonical_anchor
-    }
-
-    /// Returns the retained event-history anchor observed before the build started.
-    #[must_use]
-    pub const fn retained_event_anchor(self) -> WalletProjectionRetainedEventAnchor {
-        self.retained_event_anchor
+    pub const fn pinned_anchor(self) -> WalletProjectionBuildAnchor {
+        self.pinned_anchor
     }
 
     /// Returns the requested lease expiry.
@@ -292,8 +396,7 @@ pub struct WalletProjectionBuildLease {
     generation: u64,
     network: Network,
     projection_schema_version: u16,
-    pinned_canonical_anchor: WalletCanonicalSourceIdentity,
-    retained_event_anchor: WalletProjectionRetainedEventAnchor,
+    pinned_anchor: WalletProjectionBuildAnchor,
     expires_at: UnixTimestampMillis,
 }
 
@@ -311,8 +414,7 @@ impl WalletProjectionBuildLease {
             generation,
             network,
             projection_schema_version: WALLET_PROJECTION_SCHEMA_VERSION,
-            pinned_canonical_anchor: request.pinned_canonical_anchor,
-            retained_event_anchor: request.retained_event_anchor,
+            pinned_anchor: request.pinned_anchor,
             expires_at: request.expires_at,
         }
     }
@@ -347,16 +449,10 @@ impl WalletProjectionBuildLease {
         self.projection_schema_version
     }
 
-    /// Returns the exact canonical source that must be reproduced before promotion.
+    /// Returns the canonical state that must be reproduced before publication.
     #[must_use]
-    pub const fn pinned_canonical_anchor(self) -> WalletCanonicalSourceIdentity {
-        self.pinned_canonical_anchor
-    }
-
-    /// Returns the retained event-history anchor observed by the owner.
-    #[must_use]
-    pub const fn retained_event_anchor(self) -> WalletProjectionRetainedEventAnchor {
-        self.retained_event_anchor
+    pub const fn pinned_anchor(self) -> WalletProjectionBuildAnchor {
+        self.pinned_anchor
     }
 
     /// Returns the exclusive ownership expiry.
@@ -378,16 +474,24 @@ impl WalletProjectionBuildLease {
 /// Immutable plan recorded before a wallet projection build starts.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WalletProjectionBuildPlan {
-    /// Canonical source position the build must reach before readiness publication.
-    pub target_source_position: WalletProjectionSourcePosition,
+    /// Canonical position the build must reach before it publishes.
+    pub target: WalletProjectionBuildTarget,
 }
 
 impl WalletProjectionBuildPlan {
-    /// Creates a complete-history build plan.
+    /// Creates a complete-history build plan that publishes READY.
     #[must_use]
-    pub fn complete_history(target_source_position: WalletProjectionSourcePosition) -> Self {
+    pub const fn complete_history(target_source_position: WalletProjectionSourcePosition) -> Self {
         Self {
-            target_source_position,
+            target: WalletProjectionBuildTarget::CanonicalSource(target_source_position),
+        }
+    }
+
+    /// Creates a settled-prefix build plan that publishes FENCED.
+    #[must_use]
+    pub const fn settled_prefix(fence: WalletSettledFence) -> Self {
+        Self {
+            target: WalletProjectionBuildTarget::SettledFence(fence),
         }
     }
 }
@@ -459,6 +563,24 @@ pub struct WalletProjectionReadyEvidence {
     pub utxo_summary: WalletUtxoSetSummary,
 }
 
+/// Evidence that wallet rows exactly project one authenticated settled prefix.
+///
+/// A FENCED store is complete through its fence but does not cover the
+/// canonical tip, so no reader serves it. It only advances to a later fence.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WalletProjectionFencedEvidence {
+    /// Settled canonical prefix the rows project.
+    pub fence: WalletSettledFence,
+    /// Digest of every logical projection row.
+    pub projection_digest: WalletProjectionDigest,
+    /// Full order-independent accumulator from which `projection_digest` is derived.
+    pub projection_accumulator: WalletProjectionAccumulator,
+    /// Exact logical row counts by family. The undo family is always empty.
+    pub row_counts: WalletProjectionFamilyRowCounts,
+    /// Complete current UTXO aggregate.
+    pub utxo_summary: WalletUtxoSetSummary,
+}
+
 /// Durable wallet store lifecycle state.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
@@ -471,6 +593,9 @@ pub enum WalletProjectionBuildState {
     Building(WalletProjectionBuildPlan),
     /// Evidence is complete and query admission may validate the source fence.
     Ready(WalletProjectionReadyEvidence),
+    /// Rows are complete through a settled prefix that is below the canonical
+    /// tip, so query admission must refuse the store.
+    Fenced(WalletProjectionFencedEvidence),
 }
 
 /// Singleton durable control record for one wallet projection store.
@@ -492,7 +617,7 @@ impl WalletStoreControlRecord {
     /// Encodes the exact, single-version wallet control record.
     pub fn encode(&self) -> Result<Vec<u8>, WalletProjectionContractError> {
         if let WalletProjectionBuildState::Building(plan) = &self.build_state {
-            plan.target_source_position.validate_event_cursor()?;
+            plan.target.validate()?;
         }
         validate_build_lease(self)?;
         let mut bytes = Vec::new();
@@ -521,6 +646,10 @@ impl WalletStoreControlRecord {
             WalletProjectionBuildState::Ready(evidence) => {
                 bytes.push(2);
                 encode_ready_evidence(evidence, self.supported_reorg_depth, &mut bytes)?;
+            }
+            WalletProjectionBuildState::Fenced(evidence) => {
+                bytes.push(3);
+                encode_fenced_evidence(evidence, &mut bytes)?;
             }
         }
         Ok(bytes)
@@ -576,12 +705,13 @@ impl WalletStoreControlRecord {
             }
         };
         let build_state = match decoder.read_u8()? {
-            1 => WalletProjectionBuildState::Building(WalletProjectionBuildPlan::complete_history(
-                decoder.read_source_position()?,
-            )),
+            1 => WalletProjectionBuildState::Building(WalletProjectionBuildPlan {
+                target: decoder.read_build_target()?,
+            }),
             2 => WalletProjectionBuildState::Ready(
                 decoder.read_ready_evidence(supported_reorg_depth)?,
             ),
+            3 => WalletProjectionBuildState::Fenced(decoder.read_fenced_evidence()?),
             encoded_state => {
                 return Err(WalletProjectionContractError::UnsupportedEncodedValue {
                     field: "wallet projection build state",
@@ -638,12 +768,23 @@ impl<'a> WalletControlDecoder<'a> {
             }
         })?;
         let projection_schema_version = self.read_u16()?;
-        let pinned_canonical_anchor = WalletCanonicalSourceIdentity::new(
-            self.read_source_position()?,
-            self.read_source_sequence_digest()?,
-            self.read_block_id()?,
-        );
-        let retained_event_anchor = WalletProjectionRetainedEventAnchor::new(self.read_u64()?);
+        let pinned_anchor = match self.read_u8()? {
+            1 => WalletProjectionBuildAnchor::CanonicalSource {
+                source: WalletCanonicalSourceIdentity::new(
+                    self.read_source_position()?,
+                    self.read_source_sequence_digest()?,
+                    self.read_block_id()?,
+                ),
+                retained_event_anchor: WalletProjectionRetainedEventAnchor::new(self.read_u64()?),
+            },
+            2 => WalletProjectionBuildAnchor::SettledFence(self.read_settled_fence()?),
+            encoded_kind => {
+                return Err(WalletProjectionContractError::UnsupportedEncodedValue {
+                    field: "wallet projection build lease anchor kind",
+                    encoded: u64::from(encoded_kind),
+                });
+            }
+        };
         let expires_at = UnixTimestampMillis::new(self.read_u64()?);
         Ok(WalletProjectionBuildLease {
             version,
@@ -651,10 +792,49 @@ impl<'a> WalletControlDecoder<'a> {
             generation,
             network,
             projection_schema_version,
-            pinned_canonical_anchor,
-            retained_event_anchor,
+            pinned_anchor,
             expires_at,
         })
+    }
+
+    fn read_build_target(
+        &mut self,
+    ) -> Result<WalletProjectionBuildTarget, WalletProjectionContractError> {
+        match self.read_u8()? {
+            1 => Ok(WalletProjectionBuildTarget::CanonicalSource(
+                self.read_source_position()?,
+            )),
+            2 => Ok(WalletProjectionBuildTarget::SettledFence(
+                self.read_settled_fence()?,
+            )),
+            encoded_kind => Err(WalletProjectionContractError::UnsupportedEncodedValue {
+                field: "wallet projection build target kind",
+                encoded: u64::from(encoded_kind),
+            }),
+        }
+    }
+
+    fn read_settled_fence(&mut self) -> Result<WalletSettledFence, WalletProjectionContractError> {
+        let through = self.read_block_id()?;
+        let fence = WalletSettledFence::new(through, self.read_source_sequence_digest()?);
+        fence.validate()?;
+        Ok(fence)
+    }
+
+    fn read_fenced_evidence(
+        &mut self,
+    ) -> Result<WalletProjectionFencedEvidence, WalletProjectionContractError> {
+        let fence = self.read_settled_fence()?;
+        let (projection_accumulator, row_counts, utxo_summary) = self.read_row_evidence()?;
+        let evidence = WalletProjectionFencedEvidence {
+            fence,
+            projection_digest: projection_accumulator.display_digest(),
+            projection_accumulator,
+            row_counts,
+            utxo_summary,
+        };
+        validate_fenced_evidence(&evidence)?;
+        Ok(evidence)
     }
 
     fn read_ready_evidence(
@@ -664,6 +844,30 @@ impl<'a> WalletControlDecoder<'a> {
         let source_position = self.read_source_position()?;
         let source_sequence_digest = self.read_source_sequence_digest()?;
         let settled_tip = self.read_block_id()?;
+        let (projection_accumulator, row_counts, utxo_summary) = self.read_row_evidence()?;
+        let evidence = WalletProjectionReadyEvidence {
+            source_position,
+            source_sequence_digest,
+            settled_tip,
+            projection_digest: projection_accumulator.display_digest(),
+            projection_accumulator,
+            row_counts,
+            utxo_summary,
+        };
+        validate_ready_evidence(&evidence, supported_reorg_depth)?;
+        Ok(evidence)
+    }
+
+    fn read_row_evidence(
+        &mut self,
+    ) -> Result<
+        (
+            WalletProjectionAccumulator,
+            WalletProjectionFamilyRowCounts,
+            WalletUtxoSetSummary,
+        ),
+        WalletProjectionContractError,
+    > {
         let accumulator_version = self.read_u16()?;
         if accumulator_version != WALLET_PROJECTION_ACCUMULATOR_VERSION {
             return Err(
@@ -675,7 +879,6 @@ impl<'a> WalletControlDecoder<'a> {
         let projection_accumulator = WalletProjectionAccumulator::from_bytes(
             self.read_bytes(WALLET_PROJECTION_ACCUMULATOR_LEN)?,
         )?;
-        let projection_digest = projection_accumulator.display_digest();
         let row_counts = WalletProjectionFamilyRowCounts {
             transparent_unspent_output_count: self.read_u64()?,
             transparent_unspent_output_by_address_count: self.read_u64()?,
@@ -703,21 +906,15 @@ impl<'a> WalletControlDecoder<'a> {
                     actual: commitment_bytes.len(),
                 },
             )?;
-        let evidence = WalletProjectionReadyEvidence {
-            source_position,
-            source_sequence_digest,
-            settled_tip,
-            projection_digest,
+        Ok((
             projection_accumulator,
             row_counts,
-            utxo_summary: WalletUtxoSetSummary {
+            WalletUtxoSetSummary {
                 utxo_count,
                 total_value_zat,
                 commitment,
             },
-        };
-        validate_ready_evidence(&evidence, supported_reorg_depth)?;
-        Ok(evidence)
+        ))
     }
 
     fn read_source_position(
@@ -858,7 +1055,30 @@ impl<'a> WalletControlDecoder<'a> {
 }
 
 fn encode_build_plan(plan: &WalletProjectionBuildPlan, bytes: &mut Vec<u8>) {
-    encode_source_position(&plan.target_source_position, bytes);
+    match plan.target {
+        WalletProjectionBuildTarget::CanonicalSource(position) => {
+            bytes.push(1);
+            encode_source_position(&position, bytes);
+        }
+        WalletProjectionBuildTarget::SettledFence(fence) => {
+            bytes.push(2);
+            encode_settled_fence(fence, bytes);
+        }
+    }
+}
+
+fn encode_settled_fence(fence: WalletSettledFence, bytes: &mut Vec<u8>) {
+    encode_block_id(fence.through, bytes);
+    encode_source_sequence_digest(fence.sequence_digest, bytes);
+}
+
+impl WalletProjectionBuildTarget {
+    fn validate(self) -> Result<(), WalletProjectionContractError> {
+        match self {
+            Self::CanonicalSource(position) => position.validate_event_cursor(),
+            Self::SettledFence(fence) => fence.validate(),
+        }
+    }
 }
 
 fn encode_build_lease(lease: WalletProjectionBuildLease, bytes: &mut Vec<u8>) {
@@ -867,18 +1087,26 @@ fn encode_build_lease(lease: WalletProjectionBuildLease, bytes: &mut Vec<u8>) {
     bytes.extend_from_slice(&lease.generation.to_be_bytes());
     bytes.extend_from_slice(&lease.network.id().to_be_bytes());
     bytes.extend_from_slice(&lease.projection_schema_version.to_be_bytes());
-    encode_source_position(&lease.pinned_canonical_anchor.source_position(), bytes);
-    encode_source_sequence_digest(
-        lease.pinned_canonical_anchor.source_sequence_digest(),
-        bytes,
-    );
-    encode_block_id(lease.pinned_canonical_anchor.settled_tip(), bytes);
-    bytes.extend_from_slice(
-        &lease
-            .retained_event_anchor
-            .earliest_retained_event_sequence()
-            .to_be_bytes(),
-    );
+    match lease.pinned_anchor {
+        WalletProjectionBuildAnchor::CanonicalSource {
+            source,
+            retained_event_anchor,
+        } => {
+            bytes.push(1);
+            encode_source_position(&source.source_position(), bytes);
+            encode_source_sequence_digest(source.source_sequence_digest(), bytes);
+            encode_block_id(source.settled_tip(), bytes);
+            bytes.extend_from_slice(
+                &retained_event_anchor
+                    .earliest_retained_event_sequence()
+                    .to_be_bytes(),
+            );
+        }
+        WalletProjectionBuildAnchor::SettledFence(fence) => {
+            bytes.push(2);
+            encode_settled_fence(fence, bytes);
+        }
+    }
     bytes.extend_from_slice(&lease.expires_at.value().to_be_bytes());
 }
 
@@ -905,9 +1133,6 @@ fn validate_build_lease(
     control: &WalletStoreControlRecord,
 ) -> Result<(), WalletProjectionContractError> {
     let Some(lease) = control.build_lease else {
-        if matches!(control.build_state, WalletProjectionBuildState::Ready(_)) {
-            return Ok(());
-        }
         return Ok(());
     };
     if lease.version != WALLET_PROJECTION_BUILD_LEASE_VERSION {
@@ -929,18 +1154,17 @@ fn validate_build_lease(
     let WalletProjectionBuildState::Building(plan) = &control.build_state else {
         return Err(WalletProjectionContractError::ReadyControlRetainsBuildLease);
     };
-    if lease.pinned_canonical_anchor.source_position() != plan.target_source_position {
+    if lease.pinned_anchor.target() != plan.target {
         return Err(
             WalletProjectionContractError::WalletProjectionBuildLeaseCanonicalAnchorMismatch,
         );
     }
-    if lease
-        .retained_event_anchor
-        .earliest_retained_event_sequence()
-        > lease
-            .pinned_canonical_anchor
-            .source_position()
-            .event_sequence
+    if let WalletProjectionBuildAnchor::CanonicalSource {
+        source,
+        retained_event_anchor,
+    } = lease.pinned_anchor
+        && retained_event_anchor.earliest_retained_event_sequence()
+            > source.source_position().event_sequence
     {
         return Err(
             WalletProjectionContractError::WalletProjectionBuildLeaseRetainedEventAnchorMismatch,
@@ -958,9 +1182,38 @@ fn encode_ready_evidence(
     encode_source_position(&evidence.source_position, bytes);
     encode_source_sequence_digest(evidence.source_sequence_digest, bytes);
     encode_block_id(evidence.settled_tip, bytes);
+    encode_row_evidence(
+        &evidence.projection_accumulator,
+        evidence.row_counts,
+        &evidence.utxo_summary,
+        bytes,
+    );
+    Ok(())
+}
+
+fn encode_fenced_evidence(
+    evidence: &WalletProjectionFencedEvidence,
+    bytes: &mut Vec<u8>,
+) -> Result<(), WalletProjectionContractError> {
+    validate_fenced_evidence(evidence)?;
+    encode_settled_fence(evidence.fence, bytes);
+    encode_row_evidence(
+        &evidence.projection_accumulator,
+        evidence.row_counts,
+        &evidence.utxo_summary,
+        bytes,
+    );
+    Ok(())
+}
+
+fn encode_row_evidence(
+    projection_accumulator: &WalletProjectionAccumulator,
+    counts: WalletProjectionFamilyRowCounts,
+    utxo_summary: &WalletUtxoSetSummary,
+    bytes: &mut Vec<u8>,
+) {
     bytes.extend_from_slice(&WALLET_PROJECTION_ACCUMULATOR_VERSION.to_be_bytes());
-    bytes.extend_from_slice(evidence.projection_accumulator.as_bytes());
-    let counts = evidence.row_counts;
+    bytes.extend_from_slice(projection_accumulator.as_bytes());
     bytes.extend_from_slice(&counts.transparent_unspent_output_count.to_be_bytes());
     bytes.extend_from_slice(
         &counts
@@ -972,11 +1225,10 @@ fn encode_ready_evidence(
     bytes.extend_from_slice(&counts.transparent_address_balance_count.to_be_bytes());
     bytes.extend_from_slice(&counts.reorg_undo_count.to_be_bytes());
     bytes.extend_from_slice(&counts.block_hash_by_height_count.to_be_bytes());
-    bytes.extend_from_slice(&evidence.utxo_summary.utxo_count.to_be_bytes());
-    bytes.extend_from_slice(&evidence.utxo_summary.total_value_zat.to_be_bytes());
-    bytes.extend_from_slice(&evidence.utxo_summary.commitment.scheme().id().to_be_bytes());
-    bytes.extend_from_slice(evidence.utxo_summary.commitment.accumulator());
-    Ok(())
+    bytes.extend_from_slice(&utxo_summary.utxo_count.to_be_bytes());
+    bytes.extend_from_slice(&utxo_summary.total_value_zat.to_be_bytes());
+    bytes.extend_from_slice(&utxo_summary.commitment.scheme().id().to_be_bytes());
+    bytes.extend_from_slice(utxo_summary.commitment.accumulator());
 }
 
 fn validate_ready_evidence(
@@ -984,19 +1236,12 @@ fn validate_ready_evidence(
     supported_reorg_depth: u32,
 ) -> Result<(), WalletProjectionContractError> {
     evidence.source_position.validate_event_cursor()?;
-    if evidence.projection_digest != evidence.projection_accumulator.display_digest() {
-        return Err(WalletProjectionContractError::ProjectionAccumulatorDigestMismatch);
-    }
-    if evidence.row_counts.transparent_unspent_output_count
-        != evidence
-            .row_counts
-            .transparent_unspent_output_by_address_count
-    {
-        return Err(WalletProjectionContractError::ReadyUnspentOutputIndexCountMismatch);
-    }
-    if evidence.row_counts.transparent_unspent_output_count != evidence.utxo_summary.utxo_count {
-        return Err(WalletProjectionContractError::ReadyUtxoCountMismatch);
-    }
+    validate_row_evidence(
+        evidence.projection_digest,
+        &evidence.projection_accumulator,
+        evidence.row_counts,
+        &evidence.utxo_summary,
+    )?;
     if evidence.source_sequence_digest.version().value()
         != REQUIRED_CANONICAL_SEQUENCE_DIGEST_VERSION
     {
@@ -1028,7 +1273,48 @@ fn validate_ready_evidence(
     {
         return Err(WalletProjectionContractError::ReadyBlockHashCountMismatch);
     }
-    if evidence.utxo_summary.commitment.scheme() != UtxoSetCommitmentScheme::LtHash16ChaCha12 {
+    Ok(())
+}
+
+fn validate_fenced_evidence(
+    evidence: &WalletProjectionFencedEvidence,
+) -> Result<(), WalletProjectionContractError> {
+    evidence.fence.validate()?;
+    validate_row_evidence(
+        evidence.projection_digest,
+        &evidence.projection_accumulator,
+        evidence.row_counts,
+        &evidence.utxo_summary,
+    )?;
+    if evidence.row_counts.reorg_undo_count != 0 {
+        return Err(WalletProjectionContractError::FencedReorgUndoPresent);
+    }
+    if evidence.row_counts.block_hash_by_height_count
+        != evidence.fence.sequence_digest.block_count()
+    {
+        return Err(WalletProjectionContractError::ReadyBlockHashCountMismatch);
+    }
+    Ok(())
+}
+
+fn validate_row_evidence(
+    projection_digest: WalletProjectionDigest,
+    projection_accumulator: &WalletProjectionAccumulator,
+    row_counts: WalletProjectionFamilyRowCounts,
+    utxo_summary: &WalletUtxoSetSummary,
+) -> Result<(), WalletProjectionContractError> {
+    if projection_digest != projection_accumulator.display_digest() {
+        return Err(WalletProjectionContractError::ProjectionAccumulatorDigestMismatch);
+    }
+    if row_counts.transparent_unspent_output_count
+        != row_counts.transparent_unspent_output_by_address_count
+    {
+        return Err(WalletProjectionContractError::ReadyUnspentOutputIndexCountMismatch);
+    }
+    if row_counts.transparent_unspent_output_count != utxo_summary.utxo_count {
+        return Err(WalletProjectionContractError::ReadyUtxoCountMismatch);
+    }
+    if utxo_summary.commitment.scheme() != UtxoSetCommitmentScheme::LtHash16ChaCha12 {
         return Err(WalletProjectionContractError::ReadyUtxoCommitmentSchemeMismatch);
     }
     Ok(())
@@ -1123,7 +1409,7 @@ mod tests {
     }
 
     #[test]
-    fn building_control_has_exact_version_two_bytes() {
+    fn building_control_has_exact_version_three_bytes() {
         let control = sample_control(WalletProjectionBuildState::Building(
             WalletProjectionBuildPlan::complete_history(sample_source_position(0x0a0b_0c0d)),
         ));
@@ -1134,7 +1420,7 @@ mod tests {
             hex::encode(&encoded),
             concat!(
                 "77616c6c6574",
-                "0002",
+                "0003",
                 "0002",
                 "00000003",
                 "0002",
@@ -1144,6 +1430,7 @@ mod tests {
                 "00000064",
                 "0102030405060708",
                 "00",
+                "01",
                 "01",
                 "1112131415161718",
                 "0a0b0c0d",
@@ -1202,7 +1489,7 @@ mod tests {
     }
 
     #[test]
-    fn ready_control_has_exact_version_two_bytes() {
+    fn ready_control_has_exact_version_three_bytes() {
         let evidence = ready_evidence();
         let control = sample_control(WalletProjectionBuildState::Ready(evidence.clone()));
         let mut expected = Vec::new();
@@ -1300,7 +1587,13 @@ mod tests {
             lease.projection_schema_version(),
             WALLET_PROJECTION_SCHEMA_VERSION
         );
-        assert_eq!(lease.pinned_canonical_anchor(), source_identity);
+        assert_eq!(
+            lease.pinned_anchor(),
+            WalletProjectionBuildAnchor::CanonicalSource {
+                source: source_identity,
+                retained_event_anchor: WalletProjectionRetainedEventAnchor::new(1),
+            }
+        );
     }
 
     #[test]
@@ -1313,7 +1606,7 @@ mod tests {
             .unwrap_or_else(|error| unreachable!("valid building control: {error}"));
 
         let schema_offset = WALLET_PROJECTION_STORE_IDENTITY.len();
-        for unsupported_schema in [1_u16, 3_u16] {
+        for unsupported_schema in [2_u16, 4_u16] {
             let mut wrong_schema = encoded.clone();
             wrong_schema[schema_offset..schema_offset + 2]
                 .copy_from_slice(&unsupported_schema.to_be_bytes());
@@ -1403,7 +1696,7 @@ mod tests {
             + 16
             + 8
             + 4;
-        for bad_lease_schema in [1_u16, 3_u16] {
+        for bad_lease_schema in [2_u16, 4_u16] {
             encoded[lease_schema_offset..lease_schema_offset + 2]
                 .copy_from_slice(&bad_lease_schema.to_be_bytes());
             assert_eq!(
@@ -1499,5 +1792,142 @@ mod tests {
         };
 
         assert!(control.encode().is_ok());
+    }
+
+    fn settled_fence(block_count: u32) -> WalletSettledFence {
+        WalletSettledFence::new(
+            BlockId::new(
+                BlockHeight::new(block_count),
+                BlockHash::from_bytes([0x44; 32]),
+            ),
+            sequence_digest(block_count),
+        )
+    }
+
+    fn fenced_evidence() -> WalletProjectionFencedEvidence {
+        let ready = ready_evidence();
+        WalletProjectionFencedEvidence {
+            fence: settled_fence(1),
+            projection_digest: ready.projection_digest,
+            projection_accumulator: ready.projection_accumulator,
+            row_counts: WalletProjectionFamilyRowCounts {
+                reorg_undo_count: 0,
+                ..ready.row_counts
+            },
+            utxo_summary: ready.utxo_summary,
+        }
+    }
+
+    #[test]
+    fn fenced_control_round_trips_and_differs_from_ready_by_its_state_tag() {
+        let control = sample_control(WalletProjectionBuildState::Fenced(fenced_evidence()));
+        let encoded = control
+            .encode()
+            .unwrap_or_else(|error| unreachable!("valid fenced control: {error}"));
+        let state_offset =
+            WALLET_PROJECTION_STORE_IDENTITY.len() + 2 + 2 + 4 + 2 + 4 + 2 + 2 + 4 + 8 + 1;
+        assert_eq!(encoded[state_offset], 3);
+        assert_eq!(WalletStoreControlRecord::decode(&encoded), Ok(control));
+    }
+
+    #[test]
+    fn fenced_control_refuses_undo_rows_a_mismatched_block_count_and_a_lease() {
+        let mut with_undo = fenced_evidence();
+        with_undo.row_counts.reorg_undo_count = 1;
+        assert_eq!(
+            sample_control(WalletProjectionBuildState::Fenced(with_undo)).encode(),
+            Err(WalletProjectionContractError::FencedReorgUndoPresent)
+        );
+
+        let mut short_hashes = fenced_evidence();
+        short_hashes.fence = settled_fence(2);
+        assert_eq!(
+            sample_control(WalletProjectionBuildState::Fenced(short_hashes)).encode(),
+            Err(WalletProjectionContractError::ReadyBlockHashCountMismatch)
+        );
+
+        let fence = settled_fence(1);
+        let lease = WalletProjectionBuildLease::from_request(
+            WalletProjectionBuildLeaseRequest::for_settled_fence(
+                WalletProjectionBuildOwner::from_bytes([0x55; 16]),
+                fence,
+                UnixTimestampMillis::new(900),
+            ),
+            0x0102_0304_0506_0708,
+            Network::ZcashRegtest,
+        );
+        let mut leased = sample_control(WalletProjectionBuildState::Fenced(fenced_evidence()));
+        leased.build_lease = Some(lease);
+        assert_eq!(
+            leased.encode(),
+            Err(WalletProjectionContractError::ReadyControlRetainsBuildLease)
+        );
+    }
+
+    #[test]
+    fn settled_prefix_plan_round_trips_its_settled_fence_lease() {
+        let fence = settled_fence(4);
+        let lease = WalletProjectionBuildLease::from_request(
+            WalletProjectionBuildLeaseRequest::for_settled_fence(
+                WalletProjectionBuildOwner::from_bytes([0x55; 16]),
+                fence,
+                UnixTimestampMillis::new(900),
+            ),
+            7,
+            Network::ZcashRegtest,
+        );
+        let control = WalletStoreControlRecord {
+            network: Network::ZcashRegtest,
+            supported_reorg_depth: 0,
+            writer_generation: 7,
+            build_lease: Some(lease),
+            build_state: WalletProjectionBuildState::Building(
+                WalletProjectionBuildPlan::settled_prefix(fence),
+            ),
+        };
+        let encoded = control
+            .encode()
+            .unwrap_or_else(|error| unreachable!("valid settled-prefix control: {error}"));
+        assert_eq!(
+            WalletStoreControlRecord::decode(&encoded),
+            Ok(control.clone())
+        );
+        assert_eq!(
+            lease.pinned_anchor(),
+            WalletProjectionBuildAnchor::SettledFence(fence)
+        );
+
+        // A lease pinned to another fence, or to a canonical source, cannot own
+        // a settled-prefix plan.
+        for other_anchor in [
+            WalletProjectionBuildLeaseRequest::for_settled_fence(
+                WalletProjectionBuildOwner::from_bytes([0x55; 16]),
+                settled_fence(3),
+                UnixTimestampMillis::new(900),
+            ),
+            WalletProjectionBuildLeaseRequest::new(
+                WalletProjectionBuildOwner::from_bytes([0x55; 16]),
+                WalletCanonicalSourceIdentity::new(
+                    sample_source_position(4),
+                    sequence_digest(4),
+                    fence.through(),
+                ),
+                WalletProjectionRetainedEventAnchor::new(1),
+                UnixTimestampMillis::new(900),
+            ),
+        ] {
+            let mismatched = WalletStoreControlRecord {
+                build_lease: Some(WalletProjectionBuildLease::from_request(
+                    other_anchor,
+                    7,
+                    Network::ZcashRegtest,
+                )),
+                ..control.clone()
+            };
+            assert_eq!(
+                mismatched.encode(),
+                Err(WalletProjectionContractError::WalletProjectionBuildLeaseCanonicalAnchorMismatch)
+            );
+        }
     }
 }

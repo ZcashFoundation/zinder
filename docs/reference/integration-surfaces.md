@@ -125,7 +125,15 @@ On the Foundation's Mainnet endpoints, wallets behind one public IPv4 address sh
 
 ## What every client must handle
 
-**Transport.** Native gRPC uses plaintext HTTP/2 (h2c) behind the operator's proxy. TLS termination and client authentication belong in the operator's proxy, which the [security boundary](../architecture/service-operations.md#security-boundary) requires and [Exposing over TLS](../runbooks/exposing-over-tls.md) sets up. Connect to the proxy's `https://` address. `zinder-explorer` can also require a shared bearer token (`explorer.bearer_token_path`), which clients send as `authorization: Bearer <token>`; the other listeners rely on the proxy for authentication.
+**Transport.** WalletQuery, lightwalletd compatibility, and ExplorerQuery use
+plaintext HTTP/2 (h2c) by default. Operators can enable built-in PEM TLS per
+listener or terminate TLS at a proxy with private backends. Connect to the
+public `https://` address. WalletQuery can require a trusted TLS client
+certificate. ExplorerQuery can require a shared bearer token, which clients
+send as `authorization: Bearer <token>`. Use an edge proxy for lightwalletd
+client authentication, Explorer client certificates, managed certificate
+issuance, HTTP/3, and per-client limits.
+[Public gRPC TLS](configuration.md#public-grpc-tls), [Exposing over TLS](../runbooks/exposing-over-tls.md).
 
 **Readiness.** A runtime that is not ready rejects new requests with `UNAVAILABLE` and `SERVICE_NOT_READY`. Retry with backoff. A request that fails with `REORG_WINDOW_EXCEEDED` cannot succeed until an operator repairs the indexer; stop creating spends against it. [Readiness](readiness.md) lists the causes.
 
@@ -347,7 +355,7 @@ builds for `wasm32-unknown-unknown` and leaves transport to the caller.
 ### Beyond the quickstart
 
 - `ChainIndex` holds stored reads. `snapshot()` issues a `VisibleTipBlock` RPC to capture one chain epoch and pins every later read through the snapshot to it (`OwnedChainSnapshot` wraps an `Arc` for a cloneable, `'static` view).
-- `CompactBlocksInRange` caps each stream at 1,000 blocks on v0.26.0 (`BLOCK_RANGE_TOO_LARGE` when wider). Pinned epochs stay readable for about 60 seconds after replacement, so long range walks must split into bounded chunks and refresh the snapshot from the start when `ChainEpochPinUnavailable` / `RetryPolicy::RefreshChainEpoch` occurs.
+- `compact_blocks_in_range` accepts any range inside retained history. A server that advertises `wallet.read.wide_compact_block_range_v1` streams it in one call and reads settled blocks from later epochs, so a long first sync outlives the roughly 60 seconds a pinned epoch stays readable. Only such a server removes the retention limit. Against an older server, the client sends consecutive calls of at most 1,000 blocks pinned to one epoch, and a sync that runs longer than retention fails when that epoch expires, so a long sync there still needs a snapshot refresh and the resume below. On either server, a range that stops after some blocks because its epoch changed or expired ends with `IndexerError::CompactRangeEpochUnavailable` (`RetryPolicy::RefreshChainEpoch`), which reports the snapshot's settled tip as a settlement cutoff, not as the last block received. A dropped connection ends it with `IndexerError::CompactRangeInterrupted`, which carries the same cutoff; `IndexerError::compact_range_settled_tip` returns it from either error. Keep the received blocks at or below it, discard the ones above it, and read every requested height you did not keep from a new snapshot, as [Resume a range on one branch](../architecture/wallet-data-plane.md#resume-a-range-on-one-branch) describes.
 - `EndpointBackedIndex` holds calls that need a live endpoint: `server_info`, broadcast, chain events, and mempool reads. Bound a generic handle as `T: ChainIndex + EndpointBackedIndex` when you need both.
 - Every `IndexerError` has a `retry_policy()`: `RefreshChainEpoch`, `RestartFromEarliestRetained`, `RefreshMempoolSnapshot`, `RetryWithBackoff`, `OperatorActionRequired`, or `ClientError`. Act on the policy rather than on the error text.
 - The client checks the server's streams. A stream that breaks its contract, such as a repeated event cursor or a missing range header, fails with `IndexerError::MalformedResponse`. Reconnect from the last accepted cursor.

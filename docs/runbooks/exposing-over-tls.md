@@ -1,10 +1,73 @@
 # Exposing over TLS
 
-Use this runbook to expose Zinder's lightwalletd-compatible, native `WalletQuery`, or `ExplorerQuery` gRPC listeners behind Caddy on port `443`. Caddy terminates TLS, gates every new call on `/readyz`, forwards HTTP/2 (`h2c`) traffic to Zinder on host loopback, and replaces `X-Zinder-Client-Address` so Zinder's per-connection limits isolate individual wallets.
+Zinder can terminate TLS on its lightwalletd-compatible, `WalletQuery`,
+and `ExplorerQuery` gRPC listeners. Use an edge proxy for managed certificate
+issuance, HTTP/3, and per-client limits. Keep ops, control, and observability
+ports private. [Security boundary](../architecture/service-operations.md#security-boundary).
 
-Zinder serves plaintext gRPC only; keep all gRPC, ops, control, and observability ports private as listed in the [security boundary](../architecture/service-operations.md#security-boundary).
+## Serve TLS directly
+
+Obtain a PEM certificate chain for the DNS name clients use and a matching PEM
+private key. Give the Zinder service account read access to both files and
+restrict access to the key. Set the listener address and identity in the
+runtime environment. For the lightwalletd listener:
+
+```bash
+export ZINDER_COMPAT__LISTEN_ADDR=0.0.0.0:9067
+export ZINDER_COMPAT__TLS__CERT_PATH=/run/secrets/lightwalletd-chain.pem
+export ZINDER_COMPAT__TLS__KEY_PATH=/run/secrets/lightwalletd-key.pem
+zinder config validate
+```
+
+Use the corresponding `ZINDER_QUERY__TLS__*` or `ZINDER_EXPLORER__TLS__*`
+variables for the other listeners. The query listener can require a client
+certificate through `ZINDER_QUERY__TLS__CLIENT_CA_PATH`. Review the
+[public gRPC TLS settings](../reference/configuration.md#public-grpc-tls)
+if the combined explorer preset uses either listener as an upstream.
+
+Start Zinder and verify the gRPC listener from a client that trusts the
+certificate and uses its hostname. For a private CA, pass the CA bundle
+with `grpcurl -cacert`.
+
+```bash
+grpcurl lightwalletd.example.org:9067 \
+  cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo
+```
+
+Continue using `zinder healthcheck` for the operational HTTP endpoint. The
+gRPC probe above checks certificate trust and the serving route separately.
+
+To rotate the certificate, replace the PEM files. After the TLS listener
+starts serving, send `SIGHUP` to the `zinder serve` supervisor PID on Unix.
+The supervisor forwards the signal to serving roles with file-backed TLS.
+For a standalone role, send it to that role's PID. With TLS enabled, the
+supervisor treats a terminal hangup as a reload. Stop it with `SIGTERM` or
+`SIGINT`.
+
+On Linux, a TLS-enabled `zinder serve` starts each child in a separate process
+group and arms `SIGTERM` for supervisor death. When the supervisor is PID 1
+in its PID namespace, as in the default distroless image setup, teardown kills
+the remaining processes with `SIGKILL`.
+
+Other Unix platforms and plaintext-only Linux deployments keep a shared
+process group. When a hard kill targets only the supervisor and leaves roles
+running, stop the remaining roles with `SIGTERM` or stop the entire service
+unit before restarting. On other Unix platforms, a group-wide `SIGHUP` can
+stop roles. Send reload signals to the supervisor PID.
+
+Zinder also checks the files every 60 seconds. Verify the new certificate from
+a fresh connection. If a reload fails, check for `grpc_tls_reload_failed`,
+correct the named field, and repeat the reload. Zinder keeps serving with the
+previous valid material while you correct the files.
 
 ## Production proxy setup
+
+This Caddy example terminates TLS on port `443`, checks `/readyz` for each new
+call, and forwards h2c to a plaintext Zinder listener on host loopback. It
+replaces `X-Zinder-Client-Address` so Zinder can apply its receive limits per
+client connection. Keep built-in TLS disabled for the backends in this example.
+For the hosted NGINX edge design, see
+[#245](https://github.com/ZcashFoundation/zinder/issues/245).
 
 ### Prerequisites
 
