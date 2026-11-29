@@ -279,8 +279,8 @@ this one, or [ADR-0019](0019-explorer-plane.md) for Explorer paging.
     capabilities are withheld. The view store never refuses a canonical
     method: a method whose required payload is canonical and whose view
     contribution is optional, such as freshness or enrichment, reads its
-    canonical payload once and drops that contribution when the views change
-    state during the request, and `ServerInfo` then withholds view
+    canonical payload once and drops that contribution when a view read fails
+    or the views change state during the request, and `ServerInfo` then withholds view
     capabilities and status instead of failing. The reader guarantee does not depend on the marker: every
     response that serves view rows as data of the chain it reports passes one
     admission. Its watch compares a view-data revision that every commit but

@@ -123,7 +123,7 @@ struct AccumulatedCommitments {
 }
 
 struct ChainFixtureBundle {
-    _canonical_dir: TempDir,
+    canonical_dir: TempDir,
     _secondary_dir: TempDir,
     wallet_fixture: Option<WalletServingStoreFixture>,
     canonical_secondary: Option<RocksDbCanonicalSecondary>,
@@ -1018,7 +1018,7 @@ fn setup_canonical_chain_fixture() -> Result<ChainFixtureBundle> {
         open_explorer_secondaries(&canonical_path, secondary_dir.path())?;
 
     Ok(ChainFixtureBundle {
-        _canonical_dir: canonical_dir,
+        canonical_dir,
         _secondary_dir: secondary_dir,
         wallet_fixture: Some(wallet_fixture),
         canonical_secondary: Some(canonical_secondary),
@@ -1491,6 +1491,70 @@ async fn explorer_canonical_rpcs_and_paid_fee_unserved_end_to_end() -> Result<()
     assert_intrinsic_value_balances_rpcs(&mut client, &fixture).await?;
 
     explorer_server.shutdown().await?;
+    wallet_server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn transaction_detail_without_views_reports_spends_unknown() -> Result<()> {
+    let mut fixture = setup_canonical_chain_fixture()?;
+    let wallet_fixture = fixture
+        .wallet_fixture
+        .take()
+        .ok_or_else(|| eyre!("missing wallet fixture"))?;
+    let (wallet_server, _wallet_fixtures) = spawn_wallet_server(wallet_fixture).await?;
+    // Before attachment the Explorer has no view store at all.
+    let unattached = ExplorerQueryGrpcAdapter::new(ExplorerServerInfoSettings {
+        network: Network::ZcashRegtest,
+    })
+    .with_wallet_query_endpoint(format!("http://{}", wallet_server.addr));
+    // After withdrawal its views are attached but stopped.
+    let primary = open_test_materialized_view_store_for_canonical(
+        &fixture.canonical_dir.path().join("canonical"),
+    )?;
+    primary.record_replay_stop(
+        zinder_materialized_views::MaterializedViewReplayStop::TransitionReplaced,
+    )?;
+    drop(primary);
+    fixture.mv_secondary.try_catch_up()?;
+    let withdrawn = ExplorerQueryGrpcAdapter::new(ExplorerServerInfoSettings {
+        network: Network::ZcashRegtest,
+    })
+    .with_materialized_view_store(fixture.mv_secondary.clone())
+    .with_wallet_query_endpoint(format!("http://{}", wallet_server.addr));
+
+    for adapter in [unattached, withdrawn] {
+        let (explorer_server, mut client) = spawn_explorer_server(adapter).await?;
+        let detail = client
+            .transaction_detail(TransactionDetailRequest {
+                transaction_id: encode_rpc_transaction_id_hex(fixture.tx_b2_spend_id),
+                at_epoch_id: None,
+            })
+            .await;
+        explorer_server.shutdown().await?;
+        let detail = detail
+            .map_err(|status| eyre!("TransactionDetail refused without views: {status:?}"))?
+            .into_inner();
+        assert!(
+            !detail.transparent_outputs.is_empty(),
+            "the spend pays a transparent output"
+        );
+        assert!(
+            detail
+                .transparent_outputs
+                .iter()
+                .all(|output| output.spent_by.is_none())
+        );
+        let unavailable = detail
+            .freshness
+            .map_or_else(Vec::new, |freshness| freshness.unavailable);
+        assert!(
+            unavailable.iter().any(|field| {
+                field.field_path == zinder_proto::wire::TRANSPARENT_OUTPUT_SPENT_BY_FIELD_PATH
+            }),
+            "the unknown spends are named: {unavailable:?}"
+        );
+    }
     wallet_server.shutdown().await?;
     Ok(())
 }

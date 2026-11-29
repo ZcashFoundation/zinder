@@ -25,13 +25,15 @@ use zinder_core::{
     BlockHeight, Network, NetworkUpgradeActivations, wire::encode_zinder_native_chain_name,
 };
 use zinder_proto::capabilities::{
-    CapabilitySurface, EXPLORER_BLOCK_ACTIVITY_DISTRIBUTION_V1,
-    EXPLORER_BLOCK_PRODUCTION_TIME_RANGE_V1, EXPLORER_CHAIN_REORG_HISTORY_V1,
-    EXPLORER_CONVENTIONAL_FEE_DISTRIBUTION_V1, EXPLORER_FEE_SUMMARY_V1,
-    EXPLORER_MIGRATION_COHORTS_V1, EXPLORER_MIGRATION_DENOMINATIONS_V1,
-    EXPLORER_OVERVIEW_SNAPSHOT_V1, EXPLORER_SERVER_INFO_V1, EXPLORER_TRANSACTION_RECENT_V1,
-    EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V2, EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V1,
-    EXPLORER_TRANSPARENT_ADDRESS_RANKING_V1, ExplorerReadiness, capabilities_for_surface,
+    CapabilitySurface, EXPLORER_BLOCK_PRODUCTION_TIME_RANGE_V1, EXPLORER_CHAIN_REORG_HISTORY_V1,
+    EXPLORER_CONVENTIONAL_FEE_DISTRIBUTION_V1, EXPLORER_MIGRATION_OVERVIEW_V1,
+    EXPLORER_SERVER_INFO_V1, EXPLORER_TRANSACTION_COMPONENT_SUMMARY_V2,
+    EXPLORER_TRANSACTION_HISTORY_V1, EXPLORER_TRANSACTION_HISTORY_V2,
+    EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V2, EXPLORER_TRANSPARENT_ADDRESS_RANKING_V1,
+    EXPLORER_VALUE_POOL_BALANCE_HISTORY_V1, EXPLORER_VALUE_POOL_FLOW_AMOUNT_THRESHOLD_SUMMARY_V1,
+    EXPLORER_VALUE_POOL_FLOW_EVENTS_IN_RANGE_V1, EXPLORER_VALUE_POOL_FLOW_HISTORY_V1,
+    EXPLORER_VALUE_POOL_FLOW_ROUNDED_AMOUNT_SUMMARY_V1, EXPLORER_VALUE_POOL_FLOW_SUMMARY_V1,
+    ExplorerReadiness, capabilities_for_surface,
 };
 use zinder_proto::v1::{
     explorer::{
@@ -98,8 +100,9 @@ use super::error::ExplorerError;
 use super::fee_summary::query_fee_summary;
 use super::freshness::{
     UpstreamObservationCache, ViewAdmission, attach_upstream_observation, build_explorer_freshness,
-    read_indexed_tip, read_materialized_view_status, spawn_upstream_observation_probe_task,
-    view_admission, vouched_view_status, withhold_view_freshness,
+    read_indexed_tip, read_materialized_view_status, set_view_status,
+    spawn_upstream_observation_probe_task, view_admission, vouched_view_status,
+    withhold_view_freshness,
 };
 use super::mempool::{query_mempool_activity, query_mempool_snapshot, query_mempool_summary};
 use super::mempool_event_counts::query_mempool_event_counts;
@@ -419,7 +422,7 @@ impl ExplorerQueryGrpcAdapter {
                     || match admission.views {
                         ViewAdmission::OnReportedChain => true,
                         ViewAdmission::AheadOfFence => {
-                            FENCED_VIEW_CAPABILITIES.contains(capability)
+                            !UNFENCED_VIEW_CAPABILITIES.contains(capability)
                         }
                         ViewAdmission::NotEstablished => false,
                     }
@@ -500,10 +503,12 @@ impl ServerInfoAdmission {
 
 /// The view-derived parts of a `ServerInfo` response.
 struct ServerInfoViews<'store> {
+    /// Whether the parts were read from the views.
+    read: bool,
     /// The current views the parts describe, if any.
     store: Option<&'store MaterializedViewStore>,
+    /// The freshness envelope, before the view status is set.
     freshness: zinder_proto::v1::explorer::ExplorerFreshness,
-    status: Option<zinder_proto::v1::wallet::MaterializedViewStatus>,
     admission: ServerInfoAdmission,
 }
 
@@ -511,16 +516,24 @@ struct ServerInfoViews<'store> {
 /// make no claim about the current chain.
 const EVENT_DERIVED_VIEW_CAPABILITIES: &[&str] = &[EXPLORER_CHAIN_REORG_HISTORY_V1];
 
-/// Capabilities whose handlers read only rows at or below the reported tip,
-/// so they serve views that are ahead of it.
-const FENCED_VIEW_CAPABILITIES: &[&str] = &[
-    EXPLORER_TRANSACTION_RECENT_V1,
-    EXPLORER_OVERVIEW_SNAPSHOT_V1,
-    EXPLORER_FEE_SUMMARY_V1,
-    EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V1,
-    EXPLORER_BLOCK_ACTIVITY_DISTRIBUTION_V1,
-    EXPLORER_MIGRATION_COHORTS_V1,
-    EXPLORER_MIGRATION_DENOMINATIONS_V1,
+/// Capabilities whose handlers refuse views ahead of the reported tip.
+///
+/// They read aggregates they cannot fence at a height. Every other view
+/// handler fences its reads, joins on canonical identity, or reads the views
+/// only optionally, and serves such views.
+const UNFENCED_VIEW_CAPABILITIES: &[&str] = &[
+    EXPLORER_CONVENTIONAL_FEE_DISTRIBUTION_V1,
+    EXPLORER_MIGRATION_OVERVIEW_V1,
+    EXPLORER_TRANSACTION_COMPONENT_SUMMARY_V2,
+    EXPLORER_TRANSACTION_HISTORY_V1,
+    EXPLORER_TRANSACTION_HISTORY_V2,
+    EXPLORER_TRANSPARENT_ADDRESS_RANKING_V1,
+    EXPLORER_VALUE_POOL_BALANCE_HISTORY_V1,
+    EXPLORER_VALUE_POOL_FLOW_AMOUNT_THRESHOLD_SUMMARY_V1,
+    EXPLORER_VALUE_POOL_FLOW_EVENTS_IN_RANGE_V1,
+    EXPLORER_VALUE_POOL_FLOW_HISTORY_V1,
+    EXPLORER_VALUE_POOL_FLOW_ROUNDED_AMOUNT_SUMMARY_V1,
+    EXPLORER_VALUE_POOL_FLOW_SUMMARY_V1,
 ];
 
 fn transaction_history_matches_canonical_tip(
@@ -683,22 +696,38 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
         } else {
             None
         };
+        // Nothing below awaits: the status is read and vouched for as of the
+        // return, and the view claims stand only for a view state that held
+        // through the whole response. A view read that fails withholds them
+        // as a view change does.
         let mut freshness = views.freshness;
-        let mut materialized_view_status = views.status;
         let mut capabilities =
             self.server_info_capabilities(wallet.as_deref(), views.store, &views.admission);
-        // The view claims stand only for a view state that held through the
-        // whole response, so this check is the last view access before the
-        // return, with no await between them.
-        if !self.views_unchanged_since(watch) {
-            capabilities = self.server_info_capabilities(
-                wallet.as_deref(),
-                None,
-                &ServerInfoAdmission::withheld(),
-            );
-            materialized_view_status = None;
-            withhold_view_freshness(&mut freshness);
-        }
+        let status = if views.read {
+            self.readable_store()
+                .map_or(Ok(None), |store| read_materialized_view_status(Some(store)))
+        } else {
+            Ok(None)
+        };
+        let materialized_view_status = match status {
+            Ok(status) if self.views_unchanged_since(watch) => status.map(|status| {
+                vouched_view_status(
+                    status,
+                    views.store.is_some(),
+                    Some(views.admission.at_reported_tip),
+                )
+            }),
+            Ok(_) | Err(_) => {
+                capabilities = self.server_info_capabilities(
+                    wallet.as_deref(),
+                    None,
+                    &ServerInfoAdmission::withheld(),
+                );
+                withhold_view_freshness(&mut freshness);
+                None
+            }
+        };
+        set_view_status(&mut freshness, materialized_view_status);
         Ok(Response::new(ServerInfoResponse {
             freshness: Some(freshness),
             info: Some(ExplorerServerInfo {
@@ -1787,7 +1816,7 @@ impl ExplorerQueryGrpcAdapter {
         // ADR-0019 so consumers can read `chain_view.upstream_tip` from the
         // bootstrap call, before any view-backed capability is up. It makes
         // no snapshot-consistency claim, so `chain_epoch` stays unset.
-        let mut freshness = attach_upstream_observation(
+        let freshness = attach_upstream_observation(
             &self.upstream_observation_cache,
             build_explorer_freshness(readable, EXPLORER_SERVER_INFO_V1, None, 0)?,
         )
@@ -1802,17 +1831,10 @@ impl ExplorerQueryGrpcAdapter {
             }
             None => ServerInfoAdmission::withheld(),
         };
-        // One vouched status for every field that reports view health.
-        let status = read_materialized_view_status(readable)?.map(|status| {
-            vouched_view_status(status, current.is_some(), Some(admission.at_reported_tip))
-        });
-        if let Some(chain_view) = freshness.chain_view.as_mut() {
-            chain_view.materialized_views.clone_from(&status);
-        }
         Ok(ServerInfoViews {
+            read: read_views,
             store: current,
             freshness,
-            status,
             admission,
         })
     }

@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use eyre::Result;
+use eyre::{Result, eyre};
 use parking_lot::RwLock;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -18,20 +18,26 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tonic::Code;
 use tonic::transport::Server;
 use zinder_core::BlockHeight;
+use zinder_core::wire::encode_rpc_block_hash_hex;
 use zinder_explorer::{ExplorerQueryGrpcAdapter, ExplorerServerInfoSettings};
+use zinder_proto::capabilities::{
+    EXPLORER_BLOCK_TRANSACTIONS_V2, EXPLORER_MIGRATION_OVERVIEW_V1,
+    EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V2,
+};
 use zinder_proto::v1::explorer::{
-    BlockActivityDistributionRequest, ExplorerFreshness, FeeSummaryRequest,
-    MigrationOverviewRequest, TransparentAddressDeltasRequest,
+    BlockActivityDistributionRequest, BlockDetailRequest, ExplorerFreshness, FeeSummaryRequest,
+    MigrationOverviewRequest, ServerInfoRequest, TransparentAddressActivityRequest,
+    TransparentAddressDeltasRequest, block_detail_request,
 };
 use zinder_proto::v1::wallet::{
-    AddressLookup, address_lookup, wallet_query_server::WalletQueryServer,
+    AddressLookup, BlockTip, address_lookup, wallet_query_server::WalletQueryServer,
 };
 use zinder_testkit::sample_regtest_upgrade_activations;
 
 use super::super::mempool_pagination::ScriptedWalletQuery;
 use super::{
     ServerHandle, apply_live_reorg_and_append, open_explorer_secondaries, publish_baseline_store,
-    spawn_explorer_server,
+    setup_canonical_chain_fixture, spawn_explorer_server,
 };
 
 #[tokio::test(flavor = "multi_thread")]
@@ -130,6 +136,86 @@ fn deltas_through_block_three(script_hash: [u8; 32]) -> TransparentAddressDeltas
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn methods_with_their_own_fence_are_advertised_and_serve_ahead_views() -> Result<()> {
+    let mut fixture = setup_canonical_chain_fixture()?;
+    let canonical_secondary = fixture
+        .canonical_secondary
+        .take()
+        .ok_or_else(|| eyre!("missing canonical secondary"))?;
+    let script_hash: [u8; 32] = Sha256::digest(&fixture.tx_b1_script).into();
+    // The views and the canonical secondary reach block 3; WalletQuery still
+    // reports block 2 of the same branch.
+    let wallet = spawn_scripted_wallet(
+        ScriptedWalletQuery::three_page_snapshot(Vec::new(), Vec::new(), Vec::new()).reporting_tip(
+            BlockTip {
+                height: 2,
+                hash: encode_rpc_block_hash_hex(fixture.b2_new_hash),
+            },
+        ),
+    )
+    .await?;
+    let adapter = ExplorerQueryGrpcAdapter::new(ExplorerServerInfoSettings {
+        network: zinder_core::Network::ZcashRegtest,
+    })
+    .with_canonical_store(Arc::new(RwLock::new(canonical_secondary)))
+    .with_materialized_view_store(fixture.mv_secondary.clone())
+    .with_wallet_query_endpoint(format!("http://{}", wallet.addr));
+    let (explorer, mut client) = spawn_explorer_server(adapter).await?;
+
+    let capabilities = client
+        .server_info(ServerInfoRequest {})
+        .await?
+        .into_inner()
+        .info
+        .and_then(|info| info.common)
+        .map_or_else(Vec::new, |common| common.capabilities);
+    let activity = client
+        .transparent_address_activity(TransparentAddressActivityRequest {
+            address: Some(AddressLookup {
+                selector: Some(address_lookup::Selector::ScriptHash(script_hash.to_vec())),
+            }),
+            ..TransparentAddressActivityRequest::default()
+        })
+        .await;
+    let transactions = client
+        .block_transactions(BlockDetailRequest {
+            selector: Some(block_detail_request::Selector::BlockHeight(2)),
+            at_epoch_id: None,
+        })
+        .await;
+
+    explorer.shutdown().await?;
+    wallet.shutdown().await?;
+
+    for capability in [
+        EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V2,
+        EXPLORER_BLOCK_TRANSACTIONS_V2,
+    ] {
+        assert!(
+            capabilities
+                .iter()
+                .any(|advertised| advertised == capability),
+            "{capability} serves ahead views: {capabilities:?}"
+        );
+    }
+    assert!(
+        !capabilities
+            .iter()
+            .any(|advertised| advertised == EXPLORER_MIGRATION_OVERVIEW_V1),
+        "an aggregate that cannot fence is withheld: {capabilities:?}"
+    );
+    activity.map_err(|status| eyre!("TransparentAddressActivity refused: {status:?}"))?;
+    let transactions = transactions
+        .map_err(|status| eyre!("BlockTransactions refused: {status:?}"))?
+        .into_inner();
+    assert!(
+        !transactions.transactions.is_empty(),
+        "block 2 has transactions"
+    );
+    Ok(())
+}
+
 /// The reported epoch's id and visible tip height.
 fn reported_epoch(freshness: Option<&ExplorerFreshness>) -> Option<(u64, u32)> {
     let chain_epoch = freshness?.chain_view.as_ref()?.chain_epoch.as_ref()?;
@@ -142,11 +228,19 @@ fn reported_epoch(freshness: Option<&ExplorerFreshness>) -> Option<(u64, u32)> {
 /// Serves a `WalletQuery` whose current epoch, 1, ends at block 1, whose hash
 /// `[0x11; 32]` is the fixture's block 1.
 async fn spawn_trailing_wallet() -> Result<ServerHandle> {
+    spawn_scripted_wallet(ScriptedWalletQuery::three_page_snapshot(
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    ))
+    .await
+}
+
+async fn spawn_scripted_wallet(wallet: ScriptedWalletQuery) -> Result<ServerHandle> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let cancel = tokio_util::sync::CancellationToken::new();
     let shutdown = cancel.clone();
-    let wallet = ScriptedWalletQuery::three_page_snapshot(Vec::new(), Vec::new(), Vec::new());
     let task = tokio::spawn(async move {
         Server::builder()
             .add_service(WalletQueryServer::new(wallet))

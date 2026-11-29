@@ -18,7 +18,7 @@ use zinder_runtime::AuthenticatedChannel;
 use super::chain_epoch::within_wallet_query_deadline;
 use super::error::ExplorerError;
 use super::freshness::{
-    UpstreamObservationCache, attach_upstream_observation, build_explorer_freshness,
+    UpstreamObservationCache, attach_upstream_observation, optional_view_freshness,
 };
 
 /// Executes one `ExplorerQuery.NetworkUpgradeStatus` request.
@@ -76,12 +76,12 @@ pub(crate) async fn query_network_upgrade_status(
 
     let freshness = attach_upstream_observation(
         upstream_observation_cache,
-        build_explorer_freshness(
+        optional_view_freshness(
             materialized_view_store,
             EXPLORER_NETWORK_UPGRADE_STATUS_V1,
             Some(chain_epoch),
             0,
-        )?,
+        ),
     )
     .await;
     Ok(Response::new(NetworkUpgradeStatusResponse {

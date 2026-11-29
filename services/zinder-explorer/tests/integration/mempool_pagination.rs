@@ -1086,6 +1086,198 @@ async fn a_view_write_during_a_mempool_snapshot_serves_the_canonical_page() -> R
     Ok(())
 }
 
+/// A view catch-up held past the settle bound, which the test releases.
+struct StalledCatchUp {
+    current: std::path::PathBuf,
+    contents: Arc<std::sync::OnceLock<Vec<u8>>>,
+    worker: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
+}
+
+impl StalledCatchUp {
+    /// Restores the store's `CURRENT`, feeds the blocked catch-up, and waits
+    /// for it to return.
+    async fn release(self) -> Result<()> {
+        let contents = self
+            .contents
+            .get()
+            .cloned()
+            .ok_or_else(|| eyre!("the catch-up never stalled"))?;
+        let fifo = self.current.with_file_name("CURRENT.stalled");
+        std::fs::hard_link(&self.current, &fifo)?;
+        let restored = self.current.with_file_name("CURRENT.restored");
+        std::fs::write(&restored, &contents)?;
+        std::fs::rename(&restored, &self.current)?;
+        let fed = tokio::task::spawn_blocking(move || {
+            let fed = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&fifo)
+                .and_then(|mut writer| std::io::Write::write_all(&mut writer, &contents));
+            drop(std::fs::remove_file(&fifo));
+            fed
+        });
+        fed.await??;
+        let worker = self.worker.lock().await.take();
+        if let Some(worker) = worker {
+            tokio::task::spawn_blocking(move || worker.join())
+                .await?
+                .map_err(|_| eyre!("the stalled catch-up panicked"))?;
+        }
+        Ok(())
+    }
+}
+
+/// Starts, once, a view catch-up that blocks reading the primary's `CURRENT`
+/// and holds the catch-up barrier past the settle bound, then lets the
+/// wallet call answer.
+fn stalled_catch_up_hook(
+    primary_path: &std::path::Path,
+    secondary: MaterializedViewStore,
+) -> (WalletCallHook, StalledCatchUp) {
+    let stall = StalledCatchUp {
+        current: primary_path.join("CURRENT"),
+        contents: Arc::new(std::sync::OnceLock::new()),
+        worker: Arc::new(Mutex::new(None)),
+    };
+    let current = stall.current.clone();
+    let contents = Arc::clone(&stall.contents);
+    let worker = Arc::clone(&stall.worker);
+    let hook: WalletCallHook = Arc::new(move || {
+        if contents.get().is_some() {
+            return Ok(());
+        }
+        let saved = std::fs::read(&current).map_err(|error| error.to_string())?;
+        let _saved = contents.set(saved);
+        std::fs::remove_file(&current).map_err(|error| error.to_string())?;
+        let made = std::process::Command::new("mkfifo")
+            .arg(&current)
+            .status()
+            .map_err(|error| error.to_string())?;
+        if !made.success() {
+            return Err("mkfifo failed".to_owned());
+        }
+        let secondary = secondary.clone();
+        let catch_up = std::thread::spawn(move || drop(secondary.try_catch_up()));
+        let mut slot = worker
+            .try_lock()
+            .map_err(|_| "the stall slot is busy".to_owned())?;
+        *slot = Some(catch_up);
+        drop(slot);
+        std::thread::sleep(
+            zinder_materialized_views::MATERIALIZED_VIEW_CATCH_UP_SETTLE_WAIT
+                + Duration::from_millis(100),
+        );
+        Ok(())
+    });
+    (hook, stall)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stalled_view_read_after_the_mempool_walk_serves_the_wallet_page() -> Result<()> {
+    let chain_fixture = ChainFixture::new(Network::ZcashRegtest).extend_blocks(1);
+    let (tempdir, secondary) = open_seeded_materialized_view_store(&chain_fixture)?;
+    let (hook, stall) =
+        stalled_catch_up_hook(&tempdir.path().join("mv-primary"), secondary.clone());
+    let activations = NetworkUpgradeActivations::empty(Network::ZcashRegtest);
+    let wallet = ScriptedWalletQuery::three_page_snapshot(
+        build_wallet_entries(0, 1, 1_750_000_000_000, &activations)?,
+        build_wallet_entries(1, 1, 1_750_000_100_000, &activations)?,
+        build_wallet_entries(2, 1, 1_750_000_200_000, &activations)?,
+    )
+    .during("MempoolSnapshot", hook);
+    let wallet_calls = wallet.recorded_max_entries.clone();
+    let (mut client, guard) = spawn_explorer_over_views(wallet, tempdir, secondary).await?;
+
+    // The walk completes while a catch-up holds the barrier past the bound,
+    // so the snapshot's view read cannot settle.
+    let snapshot = mempool_snapshot_page(&mut client).await;
+    stall.release().await?;
+    guard.shutdown().await;
+
+    let snapshot = snapshot.map_err(|status| eyre!("the snapshot was refused: {status:?}"))?;
+    assert_eq!(snapshot.entries.len(), 3, "{snapshot:?}");
+    assert_eq!(wallet_calls.lock().await.len(), 3, "one wallet walk");
+    let chain_view = snapshot
+        .freshness
+        .and_then(|freshness| freshness.chain_view)
+        .ok_or_else(|| eyre!("the snapshot reports its chain"))?;
+    assert!(chain_view.chain_epoch.is_some());
+    assert_eq!(
+        (chain_view.indexed_tip, chain_view.materialized_views),
+        (None, None),
+        "the views' parts are withheld"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stalled_view_read_during_search_serves_the_candidates() -> Result<()> {
+    let chain_fixture = ChainFixture::new(Network::ZcashRegtest).extend_blocks(1);
+    let (tempdir, secondary) = open_seeded_materialized_view_store(&chain_fixture)?;
+    let (hook, stall) =
+        stalled_catch_up_hook(&tempdir.path().join("mv-primary"), secondary.clone());
+    let wallet = ScriptedWalletQuery::three_page_snapshot(Vec::new(), Vec::new(), Vec::new())
+        .during("VisibleTipBlock", hook);
+    let (mut client, guard) = spawn_explorer_over_views(wallet, tempdir, secondary).await?;
+
+    let search = client
+        .search(zinder_proto::v1::explorer::SearchRequest {
+            query: "1".to_owned(),
+        })
+        .await;
+    stall.release().await?;
+    guard.shutdown().await;
+
+    let search = search
+        .map_err(|status| eyre!("the search was refused: {status:?}"))?
+        .into_inner();
+    assert!(!search.candidates.is_empty(), "{search:?}");
+    let indexed_tip = search
+        .freshness
+        .and_then(|freshness| freshness.chain_view)
+        .and_then(|chain_view| chain_view.indexed_tip);
+    assert_eq!(indexed_tip, None, "the views' parts are withheld");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_status_that_ages_out_during_capability_discovery_is_not_reported_live() -> Result<()> {
+    // The status is 29.9 seconds old when ServerInfo admits the views, and
+    // past the 30-second cutoff once WalletQuery's capabilities answer.
+    let mut status = live_status_now()?;
+    status.observed_at_millis = status.observed_at_millis.saturating_sub(29_900);
+    let (tempdir, secondary) = views_with_history_at_epoch(1, Some(&status))?;
+    let slow_probe: WalletCallHook = Arc::new(|| {
+        std::thread::sleep(Duration::from_millis(500));
+        Ok(())
+    });
+    let wallet = ScriptedWalletQuery::three_page_snapshot(Vec::new(), Vec::new(), Vec::new())
+        .during("ServerInfo", slow_probe);
+    let (mut client, guard) = spawn_explorer_over_views(wallet, tempdir, secondary).await?;
+
+    let info = client
+        .server_info(zinder_proto::v1::explorer::ServerInfoRequest {})
+        .await?
+        .into_inner();
+    guard.shutdown().await;
+
+    let health = info
+        .info
+        .and_then(|server_info| server_info.materialized_view_status)
+        .map(|status| status.health);
+    let envelope_health = info
+        .freshness
+        .and_then(|freshness| freshness.chain_view)
+        .and_then(|chain_view| chain_view.materialized_views)
+        .map(|status| status.health);
+    assert_eq!(
+        health,
+        Some(wallet::MaterializedViewHealth::Unspecified as i32),
+        "a status older than 30 seconds at the return is not live"
+    );
+    assert_eq!(envelope_health, health);
+    Ok(())
+}
+
 /// Records a replay stop once, as a materializer that stops would.
 fn replay_stop_hook(
     primary_path: std::path::PathBuf,

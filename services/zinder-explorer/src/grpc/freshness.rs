@@ -199,6 +199,32 @@ pub(crate) fn build_explorer_freshness(
     ))
 }
 
+/// Like [`build_explorer_freshness`], for a response whose payload is
+/// canonical: a view read that fails leaves out the views' parts instead of
+/// failing the response.
+pub(crate) fn optional_view_freshness(
+    materialized_view_store: Option<&MaterializedViewStore>,
+    capability_version: &str,
+    chain_epoch: Option<wallet::ChainEpoch>,
+    snapshot_age_millis: u64,
+) -> ExplorerFreshness {
+    build_explorer_freshness(
+        materialized_view_store,
+        capability_version,
+        chain_epoch.clone(),
+        snapshot_age_millis,
+    )
+    .unwrap_or_else(|_| {
+        explorer_freshness(
+            None,
+            None,
+            capability_version,
+            chain_epoch,
+            snapshot_age_millis,
+        )
+    })
+}
+
 fn explorer_freshness(
     indexed_tip: Option<IndexedTip>,
     materialized_views: Option<MaterializedViewStatus>,
@@ -432,6 +458,25 @@ pub(crate) fn withhold_view_freshness(freshness: &mut ExplorerFreshness) {
         chain_view.indexed_tip = None;
         chain_view.materialized_views = None;
         if chain_view.chain_epoch.is_none() && chain_view.upstream_tip.is_none() {
+            freshness.chain_view = None;
+        }
+    }
+}
+
+/// Sets the view status a freshness envelope reports, so every field that
+/// reports view health carries the same one.
+pub(crate) fn set_view_status(
+    freshness: &mut ExplorerFreshness,
+    status: Option<MaterializedViewStatus>,
+) {
+    if status.is_some() {
+        freshness
+            .chain_view
+            .get_or_insert_with(ChainView::default)
+            .materialized_views = status;
+    } else if let Some(chain_view) = freshness.chain_view.as_mut() {
+        chain_view.materialized_views = None;
+        if chain_view == &ChainView::default() {
             freshness.chain_view = None;
         }
     }

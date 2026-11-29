@@ -98,13 +98,28 @@ pub(crate) async fn query_transaction_detail(
             ExplorerError::internal("WalletQuery.Transaction response missing location")
         })?;
 
+    // A view read that fails leaves out the views' parts; only the
+    // canonical facts can fail the response.
     let mut response = transaction_detail_response(
         materialized_view_store,
         network_upgrade_activations,
         transaction_id,
-        chain_epoch,
-        location,
-    )?;
+        chain_epoch.clone(),
+        location.clone(),
+    )
+    .or_else(|error| {
+        if materialized_view_store.is_some() {
+            transaction_detail_response(
+                None,
+                network_upgrade_activations,
+                transaction_id,
+                chain_epoch,
+                location,
+            )
+        } else {
+            Err(error)
+        }
+    })?;
     if !include_intrinsic_value_balances {
         response.intrinsic_value_balances = None;
     }
@@ -368,11 +383,10 @@ fn resolve_transparent_output_spends(
         .into());
     }
 
-    let materialized_view_store = materialized_view_store.ok_or_else(|| {
-        ExplorerError::dependency_not_configured(
-            "TransactionDetail requires the explorer materialized-view store",
-        )
-    })?;
+    // Without the views the spends are unknown, which the response names.
+    let Some(materialized_view_store) = materialized_view_store else {
+        return Ok(None);
+    };
     resolve_materialized_transparent_output_spends(
         materialized_view_store,
         chain_epoch,

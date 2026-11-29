@@ -30,7 +30,7 @@ use super::canonical_read::{
 use super::clamp_max_entries;
 use super::error::ExplorerError;
 use super::freshness::{
-    UpstreamObservationCache, attach_upstream_observation, build_explorer_freshness,
+    UpstreamObservationCache, attach_upstream_observation, optional_view_freshness,
 };
 
 const DEFAULT_DISPLACED_BLOCK_HISTORY_PAGE_SIZE: u32 = 64;
@@ -72,12 +72,12 @@ pub(crate) async fn query_displaced_block_history(
 
     let freshness = attach_upstream_observation(
         context.upstream_observation_cache,
-        build_explorer_freshness(
+        optional_view_freshness(
             context.materialized_view_store,
             EXPLORER_CHAIN_DISPLACED_BLOCK_HISTORY_V1,
             Some(chain_epoch_message(epoch)),
             0,
-        )?,
+        ),
     )
     .await;
 
@@ -112,12 +112,12 @@ pub(crate) async fn query_displaced_block_detail(
 
     let freshness = attach_upstream_observation(
         context.upstream_observation_cache,
-        build_explorer_freshness(
+        optional_view_freshness(
             context.materialized_view_store,
             EXPLORER_CHAIN_DISPLACED_BLOCK_DETAIL_V1,
             Some(chain_epoch_message(epoch)),
             0,
-        )?,
+        ),
     )
     .await;
 
