@@ -359,8 +359,9 @@ pub(crate) struct WalletProjectionLoadConfig<'options> {
     pub(crate) max_accounted_reorg_undo_bytes: u64,
     pub(crate) accumulator_hashing_workers: NonZeroU32,
     pub(crate) scan_chunk_blocks: NonZeroU32,
-    /// Receives one record per block scanned and per batch of rows written, so
-    /// the build lease can follow this phase's progress.
+    /// Receives one record per block scanned, per batch of rows written, and
+    /// per batch of records a sort's final flush or merge writes, so the build
+    /// lease can follow this phase's progress.
     pub(crate) progress: Option<&'options BuildProgress>,
 }
 
