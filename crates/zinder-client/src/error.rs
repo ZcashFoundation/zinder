@@ -5,9 +5,9 @@ use thiserror::Error;
 use tonic::Code;
 #[cfg(feature = "remote")]
 use tonic_types::StatusExt;
-use zinder_core::{BlockHeight, Network};
+use zinder_core::{BlockHeight, BlockId, Network};
 #[cfg(feature = "remote")]
-use zinder_proto::wire::decode_reorg_window_exceeded_metadata;
+use zinder_proto::wire::{decode_compact_range_final_block, decode_reorg_window_exceeded_metadata};
 
 use crate::ErrorReason;
 
@@ -92,6 +92,24 @@ pub enum IndexerError {
     /// The server no longer serves the requested chain epoch.
     #[error("requested chain epoch pin is unavailable")]
     ChainEpochPinUnavailable,
+
+    /// A compact-block or nullifier range stopped because the chain changed
+    /// above its epoch's settled tip, which is `final_block`.
+    ///
+    /// Every later epoch keeps `final_block` and the blocks below it, so the
+    /// blocks the range sent at or below `final_block.height` are final. A
+    /// block it sent above that height may belong to a replaced branch. To
+    /// finish the range on one branch, discard every block it sent above
+    /// `final_block.height`, take a new snapshot, and read the range's
+    /// heights above `final_block.height` from it.
+    #[error(
+        "compact range changed above final block {}; discard sent blocks above it",
+        final_block.height.value()
+    )]
+    CompactRangeTailChanged {
+        /// The range's settled tip: the highest block it sent that stays final.
+        final_block: BlockId,
+    },
 
     /// A chain-event cursor points before the retained event window.
     #[error("chain event cursor expired; restart from the earliest retained event")]
@@ -299,7 +317,14 @@ impl IndexerError {
         }
 
         if matches!(&zinder_reason, ErrorReason::ChainEpochPinUnavailable) {
-            return Self::ChainEpochPinUnavailable;
+            let final_block = details.error_info().map_or(Ok(None), |error_info| {
+                decode_compact_range_final_block(&error_info.metadata)
+            });
+            return match final_block {
+                Ok(None) => Self::ChainEpochPinUnavailable,
+                Ok(Some(final_block)) => Self::CompactRangeTailChanged { final_block },
+                Err(error) => Self::malformed("error_info.metadata.final_block", error.to_string()),
+            };
         }
 
         if matches!(&zinder_reason, ErrorReason::ReorgWindowExceeded) {
@@ -345,7 +370,9 @@ impl IndexerError {
         // failures retain the exact parsed reason; coarser domain variants do
         // not infer or reconstruct a reason from their local shape.
         match self {
-            Self::ChainEpochPinUnavailable => Some(ErrorReason::ChainEpochPinUnavailable),
+            Self::ChainEpochPinUnavailable | Self::CompactRangeTailChanged { .. } => {
+                Some(ErrorReason::ChainEpochPinUnavailable)
+            }
             Self::ChainEventCursorExpired { .. } => Some(ErrorReason::ChainEventCursorExpired),
             Self::ReorgWindowExceeded { .. } => Some(ErrorReason::ReorgWindowExceeded),
             Self::ArtifactUnavailable { .. } => Some(ErrorReason::ArtifactUnavailable),
@@ -375,7 +402,9 @@ impl IndexerError {
     #[must_use]
     pub fn retry_policy(&self) -> RetryPolicy {
         match self {
-            Self::ChainEpochPinUnavailable => RetryPolicy::RefreshChainEpoch,
+            Self::ChainEpochPinUnavailable | Self::CompactRangeTailChanged { .. } => {
+                RetryPolicy::RefreshChainEpoch
+            }
             Self::ChainEventCursorExpired { .. } => RetryPolicy::RestartFromEarliestRetained,
             Self::NoVisibleChainEpoch
             | Self::NotFound { .. }

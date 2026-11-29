@@ -3699,20 +3699,100 @@ mod compact_block_stream_tests {
                     None,
                 )
                 .await?;
-            let header = stream.chain_epoch.id;
+            let header = stream.chain_epoch;
             wait_for_full_channel(&stream).await?;
             slot.publish_for_test(replacement);
 
             let (delivered, failure) = drain_stream(&mut stream).await;
             assert_eq!(delivered, chain_identities(&chain, 1..=last_delivered));
-            assert!(
-                matches!(
-                    failure,
-                    Some(QueryError::ChainEpochPinUnavailable { chain_epoch_id }) if chain_epoch_id == header
-                ),
-                "unexpected end {failure:?}"
-            );
+            assert_tail_changed(failure, header)?;
         }
+        Ok(())
+    }
+
+    /// Asserts that a range ended with its header epoch's settled tip named
+    /// as the final block.
+    fn assert_tail_changed(
+        failure: Option<QueryError>,
+        header: zinder_core::ChainEpoch,
+    ) -> Result<(), Box<dyn Error>> {
+        match failure {
+            Some(QueryError::CompactRangeTailChanged {
+                chain_epoch_id,
+                final_block,
+            }) if chain_epoch_id == header.id
+                && final_block
+                    == zinder_core::BlockId::new(
+                        header.settled_tip_height,
+                        header.settled_tip_hash,
+                    ) =>
+            {
+                Ok(())
+            }
+            other => Err(format!("unexpected end {other:?}").into()),
+        }
+    }
+
+    /// A reorg that replaces tail blocks a range already sent ends the range
+    /// at the next changed block, naming the header's settled tip as final.
+    ///
+    /// Keeping the sent blocks at or below that height and reading the rest
+    /// from the current epoch yields the replacement branch alone, although
+    /// the range had sent blocks of the replaced one.
+    #[tokio::test]
+    async fn rewinding_to_the_final_block_discards_replaced_blocks_already_sent()
+    -> Result<(), Box<dyn Error>> {
+        let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(40);
+        let forked = chain.fork_at(BlockHeight::new(14))?.extend_blocks(27);
+        let (_opening_store, opening) = settled_pair(&chain, 40, 10)?;
+        let (_replacement_store, replacement) = settled_pair(&forked, 40, 10)?;
+        let slot = WalletServingPairSlot::new(opening);
+        let query = WalletServingQuery::from_serving_pair_slot(slot.clone())
+            .with_compact_block_stream_sub_read_bytes(1);
+        let mut stream = query
+            .ordered_compact_block_stream(
+                BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(40)),
+                zinder_store::HeightOrder::Ascending,
+                None,
+            )
+            .await?;
+        let header = stream.chain_epoch;
+        wait_for_full_channel(&stream).await?;
+        slot.publish_for_test(replacement);
+
+        let (delivered, failure) = drain_stream(&mut stream).await;
+        let last_sent = u32::try_from(delivered.len())?;
+        assert!(
+            last_sent >= 16,
+            "the reorg must replace blocks the range already sent"
+        );
+        assert_eq!(delivered, chain_identities(&chain, 1..=last_sent));
+        assert_ne!(
+            chain_identities(&chain, 14..=16),
+            chain_identities(&forked, 14..=16),
+            "the fork replaces heights the range already sent"
+        );
+        assert_tail_changed(failure, header)?;
+
+        let final_height = header.settled_tip_height.value();
+        let mut rewound: Vec<_> = delivered
+            .into_iter()
+            .filter(|block| block.height.value() <= final_height)
+            .collect();
+        let mut rest = query
+            .ordered_compact_block_stream(
+                BlockHeightRange::inclusive(
+                    BlockHeight::new(final_height + 1),
+                    BlockHeight::new(40),
+                ),
+                zinder_store::HeightOrder::Ascending,
+                None,
+            )
+            .await?;
+        let (read_again, failure) = drain_stream(&mut rest).await;
+        assert!(failure.is_none(), "unexpected end {failure:?}");
+        rewound.extend(read_again);
+        assert_eq!(rewound, chain_identities(&forked, 1..=40));
         Ok(())
     }
 

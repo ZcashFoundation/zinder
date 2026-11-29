@@ -189,9 +189,15 @@ impl OpeningView {
         self.chain_epoch.settled_tip_height
     }
 
-    const fn pin_unavailable(&self) -> QueryError {
-        QueryError::ChainEpochPinUnavailable {
+    /// The error that ends a range this view can no longer answer, naming
+    /// the settled tip as the final block.
+    const fn tail_changed(&self) -> QueryError {
+        QueryError::CompactRangeTailChanged {
             chain_epoch_id: self.chain_epoch.id,
+            final_block: BlockId::new(
+                self.chain_epoch.settled_tip_height,
+                self.chain_epoch.settled_tip_hash,
+            ),
         }
     }
 
@@ -216,7 +222,7 @@ impl OpeningView {
         if answers {
             Ok(())
         } else {
-            Err(self.pin_unavailable())
+            Err(self.tail_changed())
         }
     }
 
@@ -234,7 +240,7 @@ impl OpeningView {
         {
             Ok(())
         } else {
-            Err(self.pin_unavailable())
+            Err(self.tail_changed())
         }
     }
 }

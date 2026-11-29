@@ -63,7 +63,7 @@ The service advertises a method's capability string only when this deployment ca
 
 `CompactBlock(height, at_epoch_id)` returns one stored compact block. `CompactBlocksInRange(start_height, end_height, at_epoch_id)` streams every block from the first endpoint through the last: first one header message (`body.header`) with the `ChainView` that answers the whole range, then one `CompactBlock` per height (`body.item`). A server that advertises `wallet.read.wide_compact_block_range_v1` accepts any range inside retained history up to the visible tip, so one call can cover a whole first sync. The server reads about 2 MiB of stored blocks at a time and queues at most 16 blocks beyond that read, so a slow client does not make it hold the whole range. A range outside retained history or an unavailable epoch pin fails before the header. One process serves at most 100 of these streams at once and refuses more with `RESOURCE_EXHAUSTED` and `COMPACT_BLOCK_STREAM_LIMIT_REACHED`; retry after a short delay. A wide stream keeps its place for as long as its client reads. A stream the client cancels or drops keeps its place until the read it has already started ends.
 
-The header epoch fixes the chain the stream sends, without the stream holding that epoch while it waits for its client. At or below the header's settled tip, ingest never replaces a block, so the server reads those heights from whichever epoch is current. When the stream opens, the server records the hash the header epoch holds at each requested height above the settled tip, at most one per block of the reorg window. A block above the settled tip is sent only when it matches that hash. If a reorg has replaced it, or the current chain no longer reaches it, the stream ends with `FAILED_PRECONDITION` and `CHAIN_EPOCH_PIN_UNAVAILABLE` after the blocks already sent. Those blocks belong to the header epoch and remain valid for it. Keep the settled progress, and read the rest of the range from a new snapshot after reconciling any blocks above the settled tip. [ADR-0003](../adrs/0003-epoch-bound-reads-and-storage-roles.md) decision 8 records this contract.
+The header epoch fixes the chain the stream sends, without the stream holding that epoch while it waits for its client. At or below the header's settled tip, ingest never replaces a block, so the server reads those heights from whichever epoch is current. When the stream opens, the server records the hash the header epoch holds at each requested height above the settled tip, at most one per block of the reorg window. A block above the settled tip is sent only when it matches that hash. If a reorg has replaced it, or the current chain no longer reaches it, the stream ends with `FAILED_PRECONDITION` and `CHAIN_EPOCH_PIN_UNAVAILABLE` after the blocks already sent. [ADR-0003](../adrs/0003-epoch-bound-reads-and-storage-roles.md) decision 8 records this contract.
 
 Set `start_height` above `end_height` to scan from newest to oldest. With `pool_types`, each block carries only the selected Sapling, Orchard, Ironwood, or transparent scan fields and transactions that contribute those fields. The chain metadata still gives the full block's commitment-tree sizes. An empty selection includes every pool. Check the [range capability](../reference/capabilities.md) before sending descending endpoints or a pool selection.
 
@@ -75,11 +75,23 @@ Use `CompactNullifiersInRange` for spend detection without downloading note comm
 | More than four pool entries, an unknown pool, or transparent selected for a nullifier scan | `INVALID_ARGUMENT` |
 | Height above the visible tip or below the retained history | `NOT_FOUND`, `ARTIFACT_UNAVAILABLE` naming the first missing height |
 | Block missing inside retained history | `UNAVAILABLE`, `STORAGE_UNAVAILABLE` (store damage) |
-| During the stream, a block above the header's settled tip replaced or no longer visible | `FAILED_PRECONDITION`, `CHAIN_EPOCH_PIN_UNAVAILABLE`, after the blocks already sent |
+| During the stream, a block above the header's settled tip replaced or no longer visible | `FAILED_PRECONDITION`, `CHAIN_EPOCH_PIN_UNAVAILABLE` with `final_height` and `final_block_hash`, after the blocks already sent; [resume on one branch](#resume-a-range-on-one-branch) |
 
 Canonical history never contains height 0. A complete store retains blocks from height 1.
 
 `zinder-client` validates the range stream. It fails with `IndexerError::MalformedResponse` when the server sends a block before the header, a second header, no header, a header for another network or another pinned epoch, a skipped, repeated, or extra height, a short stream, or a block above the header's visible tip. The client requires contract revision 8 or later. For a compact-block range wider than 1,000 blocks, it reads `ServerInfo` first. It sends the range as one call when the endpoint advertises `wallet.read.wide_compact_block_range_v1`, and otherwise as consecutive calls of at most 1,000 blocks pinned to one epoch. Use `ChainSnapshot::scan_compact_blocks` to select pools or scan descending, and `ChainSnapshot::scan_compact_nullifiers` for spends. The remote SDK checks the endpoint's exact capability before it requests either extension.
+
+### Resume a range on one branch
+
+The header's settled tip is the range's final block. Every later epoch keeps it and every block below it, so the blocks a stream sent at or below it are final. A block it sent above it matched the header epoch when it was sent, but a later reorg can replace it, including blocks sent before the stream ended. A stream that ends because of a changed block names the final block in its `ErrorInfo` metadata, as `final_height` and `final_block_hash` (RPC byte order).
+
+To finish a range that stopped early, whatever the cause, such as a changed block or a dropped connection:
+
+1. Keep the blocks the stream sent at or below the final block's height.
+2. Discard every block it sent above that height, and any state derived from them.
+3. Take a new snapshot and read every other requested height from it.
+
+The blocks read in step 3 come from one epoch whose chain contains the final block, so the result never mixes two branches. At most one reorg window of blocks is read again. `zinder-client` reports a changed block as `IndexerError::CompactRangeTailChanged` with the final block, checked against the header. It reports the same error when a revision 16 server ends a pinned range because its epoch left retention, since that range also sent only blocks of its header epoch.
 
 ## Full blocks
 

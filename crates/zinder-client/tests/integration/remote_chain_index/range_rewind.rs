@@ -1,0 +1,292 @@
+//! Rewinding a compact-block range whose already-sent blocks a reorg
+//! replaced.
+//!
+//! The endpoint serves branch A at epoch 7 and branch B at epoch 8, which
+//! forks from A at height 12 above their shared settled tip at height 10.
+//! A range read at epoch 7 sends A's blocks through height 14 and then ends,
+//! as a server does when the next block no longer matches its epoch.
+
+use std::{
+    convert::Infallible,
+    future::{Ready, ready},
+    task::{Context, Poll},
+};
+
+use eyre::{OptionExt as _, Result};
+use futures_util::TryStreamExt as _;
+use tokio::net::TcpListener;
+use tokio_stream::wrappers::TcpListenerStream;
+use tonic::{
+    Request, Response, Status,
+    body::Body,
+    codegen::{BoxFuture, Service, http},
+    server::{NamedService, ServerStreamingService, UnaryService},
+    transport::Server,
+};
+use zinder_client::{
+    BlockHeight, BlockHeightRange, BlockId, ChainEpochId, ChainIndex, IndexerError, Network,
+    RemoteChainIndex, RemoteOpenOptions, RetryPolicy,
+};
+use zinder_core::wire::decode_rpc_block_hash_hex;
+use zinder_proto::{
+    status_with_reason_and_metadata,
+    v1::{ops::ErrorReason, wallet},
+    wire::encode_compact_range_final_block,
+};
+
+const OPENING_EPOCH: u64 = 7;
+const REORGED_EPOCH: u64 = 8;
+const SETTLED_TIP: u32 = 10;
+const FORK_HEIGHT: u32 = 12;
+const LAST_SENT: u32 = 14;
+const TIP: u32 = 20;
+
+/// The endpoint, with the final block it names when the opening range
+/// ends: a revision 17 server names one, and a revision 16 server none.
+#[derive(Clone, Copy)]
+struct ReorgedEndpoint(Option<BlockId>);
+
+fn hash_hex(epoch: u64, height: u32) -> String {
+    let branch = if epoch == REORGED_EPOCH && height >= FORK_HEIGHT {
+        1_u64 << 40
+    } else {
+        0
+    };
+    format!("{:064x}", branch + u64::from(height))
+}
+
+fn block_id(epoch: u64, height: u32) -> Result<BlockId> {
+    Ok(BlockId::new(
+        BlockHeight::new(height),
+        decode_rpc_block_hash_hex(&hash_hex(epoch, height))?,
+    ))
+}
+
+fn branch(epoch: u64, heights: std::ops::RangeInclusive<u32>) -> Result<Vec<BlockId>> {
+    heights.map(|height| block_id(epoch, height)).collect()
+}
+
+fn chain_view(epoch: u64) -> wallet::ChainView {
+    let tip = |height| wallet::BlockTip {
+        height,
+        hash: hash_hex(epoch, height),
+    };
+    wallet::ChainView {
+        chain_epoch: Some(wallet::ChainEpoch {
+            chain_epoch_id: epoch,
+            network_name: zinder_core::wire::encode_zinder_native_chain_name(Network::ZcashRegtest)
+                .to_owned(),
+            artifact_schema_version: 1,
+            created_at_millis: 1_774_670_400_000,
+            visible_tip: Some(tip(TIP)),
+            settled_tip: Some(tip(SETTLED_TIP)),
+            sapling_commitment_tree_size: 0,
+            orchard_commitment_tree_size: 0,
+            ironwood_commitment_tree_size: 0,
+        }),
+        indexed_tip: None,
+        upstream_tip: None,
+        materialized_views: None,
+    }
+}
+
+fn block_chunk(epoch: u64, height: u32) -> wallet::CompactBlocksInRangeChunk {
+    wallet::CompactBlocksInRangeChunk {
+        body: Some(wallet::compact_blocks_in_range_chunk::Body::Item(
+            wallet::CompactBlock {
+                height,
+                block_hash: hash_hex(epoch, height),
+                previous_block_hash: hash_hex(epoch, height.saturating_sub(1)),
+                time: height,
+                transactions: Vec::new(),
+                chain_metadata: Some(wallet::CompactChainMetadata::default()),
+            },
+        )),
+    }
+}
+
+impl ReorgedEndpoint {
+    async fn spawn(named: Option<BlockId>) -> Result<RemoteChainIndex> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        tokio::spawn(
+            Server::builder()
+                .add_service(Self(named))
+                .serve_with_incoming(TcpListenerStream::new(listener)),
+        );
+        Ok(RemoteChainIndex::connect(RemoteOpenOptions {
+            endpoint,
+            network: Network::ZcashRegtest,
+        })?)
+    }
+
+    fn opening_end(self) -> Status {
+        status_with_reason_and_metadata(
+            ErrorReason::ChainEpochPinUnavailable,
+            "the chain changed above the settled tip",
+            tonic_types::ErrorDetails::new(),
+            self.0
+                .into_iter()
+                .flat_map(encode_compact_range_final_block),
+        )
+    }
+}
+
+impl NamedService for ReorgedEndpoint {
+    const NAME: &'static str = wallet::wallet_query_server::SERVICE_NAME;
+}
+
+impl Service<http::Request<Body>> for ReorgedEndpoint {
+    type Response = http::Response<Body>;
+    type Error = Infallible;
+    type Future = BoxFuture<Self::Response, Self::Error>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: http::Request<Body>) -> Self::Future {
+        let endpoint = *self;
+        Box::pin(async move {
+            let path = request.uri().path().to_owned();
+            Ok(match path.as_str() {
+                "/zinder.v1.wallet.WalletQuery/VisibleTipBlock" => {
+                    tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
+                        .unary(ReorgedTip, request)
+                        .await
+                }
+                _ => {
+                    tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
+                        .server_streaming(endpoint, request)
+                        .await
+                }
+            })
+        })
+    }
+}
+
+/// The visible tip after the reorg, which a new snapshot captures.
+#[derive(Clone, Copy)]
+struct ReorgedTip;
+
+impl UnaryService<wallet::VisibleTipBlockRequest> for ReorgedTip {
+    type Response = wallet::VisibleTipBlockResponse;
+    type Future = Ready<std::result::Result<Response<Self::Response>, Status>>;
+
+    fn call(&mut self, _: Request<wallet::VisibleTipBlockRequest>) -> Self::Future {
+        ready(Ok(Response::new(wallet::VisibleTipBlockResponse {
+            chain_view: Some(chain_view(REORGED_EPOCH)),
+            visible_tip_block: Some(wallet::BlockId {
+                height: TIP,
+                block_hash: hash_hex(REORGED_EPOCH, TIP),
+            }),
+        })))
+    }
+}
+
+type RangeChunks = futures_util::stream::Iter<
+    std::vec::IntoIter<std::result::Result<wallet::CompactBlocksInRangeChunk, Status>>,
+>;
+
+impl ServerStreamingService<wallet::CompactBlocksInRangeRequest> for ReorgedEndpoint {
+    type Response = wallet::CompactBlocksInRangeChunk;
+    type ResponseStream = RangeChunks;
+    type Future = Ready<std::result::Result<Response<Self::ResponseStream>, Status>>;
+
+    fn call(&mut self, request: Request<wallet::CompactBlocksInRangeRequest>) -> Self::Future {
+        let request = request.into_inner();
+        let epoch = request.at_epoch_id.unwrap_or(REORGED_EPOCH);
+        let last = if epoch == OPENING_EPOCH {
+            request.end_height.min(LAST_SENT)
+        } else {
+            request.end_height
+        };
+        let header = wallet::CompactBlocksInRangeChunk {
+            body: Some(wallet::compact_blocks_in_range_chunk::Body::Header(
+                chain_view(epoch),
+            )),
+        };
+        let mut chunks: Vec<_> = std::iter::once(header)
+            .chain((request.start_height..=last).map(|height| block_chunk(epoch, height)))
+            .map(Ok)
+            .collect();
+        if last < request.end_height {
+            chunks.push(Err(self.opening_end()));
+        }
+        ready(Ok(Response::new(futures_util::stream::iter(chunks))))
+    }
+}
+
+/// Reads a range at the opening epoch until it ends, returning the blocks it
+/// sent and its error.
+async fn read_opening_range(index: &RemoteChainIndex) -> Result<(Vec<BlockId>, IndexerError)> {
+    let mut blocks = index
+        .compact_blocks_in_range(
+            BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(TIP)),
+            Some(ChainEpochId::new(OPENING_EPOCH)),
+        )
+        .await?;
+    let mut sent = Vec::new();
+    loop {
+        match futures_util::StreamExt::next(&mut blocks)
+            .await
+            .ok_or_eyre("the range ended without its error")?
+        {
+            Ok(block) => sent.push(BlockId::new(block.height(), block.block_hash())),
+            Err(error) => return Ok((sent, error)),
+        }
+    }
+}
+
+/// A client that follows the rewind contract ends on the replacement
+/// branch alone, although the range had sent blocks the reorg replaced.
+#[tokio::test]
+async fn rewinding_to_the_final_block_ends_on_one_branch() -> Result<()> {
+    for named in [Some(block_id(OPENING_EPOCH, SETTLED_TIP)?), None] {
+        let index = ReorgedEndpoint::spawn(named).await?;
+        let (sent, error) = read_opening_range(&index).await?;
+        assert_eq!(sent, branch(OPENING_EPOCH, 1..=LAST_SENT)?);
+        assert!(
+            !sent.contains(&block_id(REORGED_EPOCH, FORK_HEIGHT)?),
+            "the reorg replaces blocks the range already sent"
+        );
+        let IndexerError::CompactRangeTailChanged { final_block } = error else {
+            return Err(eyre::eyre!("unexpected range end {error:?}"));
+        };
+        assert_eq!(final_block, block_id(OPENING_EPOCH, SETTLED_TIP)?);
+        assert_eq!(error.retry_policy(), RetryPolicy::RefreshChainEpoch);
+
+        let mut scanned: Vec<_> = sent
+            .into_iter()
+            .filter(|block| block.height <= final_block.height)
+            .collect();
+        let snapshot = index.snapshot().await?;
+        let rest: Vec<_> = snapshot
+            .compact_blocks_in_range(BlockHeightRange::inclusive(
+                BlockHeight::new(final_block.height.value() + 1),
+                BlockHeight::new(TIP),
+            ))
+            .await?
+            .try_collect()
+            .await?;
+        scanned.extend(
+            rest.iter()
+                .map(|block| BlockId::new(block.height(), block.block_hash())),
+        );
+        assert_eq!(scanned, branch(REORGED_EPOCH, 1..=TIP)?);
+    }
+    Ok(())
+}
+
+/// A server that names a final block other than the range's settled tip
+/// breaks the contract.
+#[tokio::test]
+async fn a_final_block_off_the_settled_tip_is_malformed() -> Result<()> {
+    let index = ReorgedEndpoint::spawn(Some(block_id(OPENING_EPOCH, LAST_SENT)?)).await?;
+    let (_, error) = read_opening_range(&index).await?;
+    assert!(
+        matches!(error, IndexerError::MalformedResponse { field, .. } if field == "error_info.metadata.final_block"),
+        "unexpected range end {error:?}"
+    );
+    Ok(())
+}

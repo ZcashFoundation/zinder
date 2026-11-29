@@ -5,6 +5,7 @@
 
 mod bounded_ranges;
 mod range_admission;
+mod range_rewind;
 
 use std::{
     convert::Infallible,

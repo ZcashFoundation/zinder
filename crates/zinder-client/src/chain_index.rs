@@ -1132,10 +1132,13 @@ pub trait ChainIndex: Send + Sync + 'static {
     /// A wide stream reads blocks at or below its epoch's settled tip from
     /// later epochs, because they never change, and checks every block above
     /// it against its epoch. It ends with
-    /// [`IndexerError::ChainEpochPinUnavailable`] when a reorg has replaced
-    /// a block above the settled tip that it has not sent yet. The blocks it
-    /// already sent belong to its epoch, so a wallet can keep its settled
-    /// progress and read the rest from a new snapshot.
+    /// [`IndexerError::CompactRangeTailChanged`] when a block above the
+    /// settled tip changed. That error names the settled tip as the final
+    /// block. A reorg can also have replaced blocks the stream already sent
+    /// above it, so keep only the sent blocks at or below the final block,
+    /// discard the rest, and read every other requested height from a new
+    /// snapshot. Resume the same way after any other early end, using the
+    /// snapshot's settled tip.
     ///
     /// Wallets that combine the blocks with tree states or other reads
     /// should stream through a [`ChainSnapshot`] so every read shares the

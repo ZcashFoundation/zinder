@@ -791,6 +791,7 @@ fn query_error_class(error: Option<&QueryError>) -> &'static str {
         }
         Some(QueryError::InvalidAddress { .. }) => "invalid_address",
         Some(QueryError::ChainEpochPinUnavailable { .. }) => "chain_epoch_pin_unavailable",
+        Some(QueryError::CompactRangeTailChanged { .. }) => "compact_range_tail_changed",
         Some(QueryError::CanonicalHistoryUnavailable { .. }) => "canonical_history_unavailable",
         Some(QueryError::UnsupportedChainEvent { .. }) => "unsupported_chain_event",
         Some(QueryError::UnsupportedBlockSelector { .. }) => "unsupported_block_selector",
@@ -1328,6 +1329,25 @@ pub enum QueryError {
         chain_epoch_id: ChainEpochId,
     },
 
+    /// A compact range met a requested block above its header epoch's
+    /// settled tip that the current chain no longer holds.
+    ///
+    /// `final_block` is that settled tip. Every later epoch keeps it and the
+    /// blocks below it, so blocks the range sent at or below it are final,
+    /// and blocks it sent above it may belong to a replaced branch. It
+    /// travels as `CHAIN_EPOCH_PIN_UNAVAILABLE` with the final block in
+    /// `ErrorInfo` metadata.
+    #[error(
+        "chain epoch {chain_epoch_id:?} no longer matches the current chain above final height {}",
+        final_block.height.value()
+    )]
+    CompactRangeTailChanged {
+        /// Header epoch of the range.
+        chain_epoch_id: ChainEpochId,
+        /// Header epoch's settled tip.
+        final_block: BlockId,
+    },
+
     /// The store's retained canonical history starts after a checkpoint, so a
     /// transaction or transparent outpoint lookup that missed cannot prove
     /// its subject absent.
@@ -1563,7 +1583,9 @@ impl zinder_proto::BoundaryError for QueryError {
                 ErrorReason::EndpointCapabilityUnavailable
             }
             Self::ChainEventCursorExpired { .. } => ErrorReason::ChainEventCursorExpired,
-            Self::ChainEpochPinUnavailable { .. } => ErrorReason::ChainEpochPinUnavailable,
+            Self::ChainEpochPinUnavailable { .. } | Self::CompactRangeTailChanged { .. } => {
+                ErrorReason::ChainEpochPinUnavailable
+            }
             Self::CanonicalHistoryUnavailable { .. } => ErrorReason::CanonicalHistoryUnavailable,
             Self::ArtifactUnavailable { .. } => ErrorReason::ArtifactUnavailable,
             Self::CompactBlockPayloadMalformed { .. } => ErrorReason::CompactBlockPayloadMalformed,

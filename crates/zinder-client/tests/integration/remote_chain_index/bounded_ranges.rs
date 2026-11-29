@@ -169,6 +169,11 @@ impl Service<http::Request<Body>> for RangeEndpoint {
                         .unary(VisibleTip, request)
                         .await
                 }
+                "/zinder.v1.wallet.WalletQuery/SettledTipBlock" => {
+                    tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
+                        .unary(SettledTip, request)
+                        .await
+                }
                 _ => {
                     tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
                         .server_streaming(endpoint, request)
@@ -197,6 +202,27 @@ impl UnaryService<wallet::VisibleTipBlockRequest> for VisibleTip {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SettledTip;
+
+impl UnaryService<wallet::SettledTipBlockRequest> for SettledTip {
+    type Response = wallet::SettledTipBlockResponse;
+    type Future = Ready<std::result::Result<Response<Self::Response>, Status>>;
+
+    fn call(&mut self, request: Request<wallet::SettledTipBlockRequest>) -> Self::Future {
+        if request.into_inner().at_epoch_id != Some(EPOCH_ID) {
+            return ready(Err(Status::failed_precondition("epoch not served")));
+        }
+        ready(Ok(Response::new(wallet::SettledTipBlockResponse {
+            chain_view: Some(chain_view()),
+            settled_tip_block: Some(wallet::BlockId {
+                height: VISIBLE_TIP - 10,
+                block_hash: block_hash(VISIBLE_TIP - 10),
+            }),
+        })))
+    }
+}
+
 type RangeChunks = futures_util::stream::Iter<
     std::vec::IntoIter<std::result::Result<wallet::CompactBlocksInRangeChunk, Status>>,
 >;
@@ -217,7 +243,10 @@ impl ServerStreamingService<wallet::CompactBlocksInRangeRequest> for RangeEndpoi
             return ready(Err(Status::failed_precondition("epoch not served")));
         }
         if self.failing_start == Some(start) {
-            return ready(Err(Status::failed_precondition("range refused")));
+            return ready(Err(zinder_proto::status_for_reason(
+                zinder_proto::v1::ops::ErrorReason::ChainEpochPinUnavailable,
+                "the pinned epoch is no longer retained",
+            )));
         }
         let heights: Vec<u32> = if start <= end {
             (start..=end).collect()
@@ -314,6 +343,9 @@ async fn a_bounded_endpoint_receives_bounded_requests_at_one_epoch() -> Result<(
 
 /// A bounded request that fails ends the stream once, after the blocks of
 /// the requests before it, and no later request is made.
+///
+/// A later request refused because the pinned epoch left retention names
+/// that epoch's settled tip as the final block, as a changed tail does.
 #[tokio::test]
 async fn a_failed_bounded_request_ends_the_range_once() -> Result<()> {
     let (index, mut requests) = RangeEndpoint::spawn(false, Some(1_001)).await?;
@@ -336,8 +368,12 @@ async fn a_failed_bounded_request_ends_the_range_once() -> Result<()> {
     };
     assert!(futures_util::StreamExt::next(&mut blocks).await.is_none());
     assert_eq!(delivered, (1..=1_000).collect::<Vec<_>>());
+    let settled_tip = zinder_client::BlockId::new(
+        BlockHeight::new(VISIBLE_TIP - 10),
+        zinder_core::wire::decode_rpc_block_hash_hex(&block_hash(VISIBLE_TIP - 10))?,
+    );
     assert!(
-        failure.to_string().contains("range refused"),
+        matches!(failure, zinder_client::IndexerError::CompactRangeTailChanged { final_block } if final_block == settled_tip),
         "unexpected failure {failure:?}"
     );
     assert_eq!(

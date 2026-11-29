@@ -372,9 +372,17 @@ impl RemoteChainIndex {
         &self,
         query: CompactRangeQuery,
     ) -> Result<IndexStream<CompactBlockArtifact>, IndexerError> {
-        let at_epoch_id = match query.at_epoch_id {
-            Some(at_epoch_id) => at_epoch_id,
-            None => self.current_epoch().await?.id,
+        let (at_epoch_id, final_block) = if let Some(at_epoch_id) = query.at_epoch_id {
+            (
+                at_epoch_id,
+                self.settled_tip_block(Some(at_epoch_id)).await?,
+            )
+        } else {
+            let chain_epoch = self.current_epoch().await?;
+            (
+                chain_epoch.id,
+                BlockId::new(chain_epoch.settled_tip_height, chain_epoch.settled_tip_hash),
+            )
         };
         let request = move |(start_height, end_height)| CompactRangeQuery {
             start_height,
@@ -389,10 +397,17 @@ impl RemoteChainIndex {
             .ok_or_else(|| IndexerError::invalid_request("compact block range is empty"))?;
         let first = self.compact_block_range_request(first).await?;
         let index = self.clone();
+        // A later request refused at its open ends the range after blocks of
+        // the pinned epoch, so it names the same final block.
         let rest = futures_util::StreamExt::then(futures_util::stream::iter(bounds), move |next| {
             let index = index.clone();
             let next = request(next);
-            async move { index.compact_block_range_request(next).await }
+            async move {
+                index
+                    .compact_block_range_request(next)
+                    .await
+                    .map_err(|error| final_block_error(error, final_block))
+            }
         });
         let blocks: IndexStream<CompactBlockArtifact> = Box::pin(futures_util::StreamExt::chain(
             first,
@@ -2432,6 +2447,18 @@ impl CompactBlockRangeStreamState {
         Ok(())
     }
 
+    /// Returns `error` with the header epoch's settled tip named as the
+    /// final block, when the stream ended after its header.
+    fn interrupted(&self, error: IndexerError) -> IndexerError {
+        match self.chain_epoch {
+            Some(chain_epoch) => final_block_error(
+                error,
+                BlockId::new(chain_epoch.settled_tip_height, chain_epoch.settled_tip_hash),
+            ),
+            None => error,
+        }
+    }
+
     /// Returns the error a cleanly ended stream deserves, if any.
     fn end_of_stream_error(&self) -> Option<IndexerError> {
         if self.chain_epoch.is_none() {
@@ -2482,7 +2509,11 @@ where
                 else {
                     return state.end_of_stream_error().map(|error| (Err(error), None));
                 };
-                match chunk_result.and_then(|chunk| accept(&mut state, chunk)) {
+                let chunk = match chunk_result {
+                    Ok(chunk) => chunk,
+                    Err(error) => return Some((Err(state.interrupted(error)), None)),
+                };
+                match accept(&mut state, chunk) {
                     Ok(None) => {}
                     Ok(Some(artifact)) => return Some((Ok(artifact), Some((wire_stream, state)))),
                     Err(error) => return Some((Err(error), None)),
@@ -2490,6 +2521,33 @@ where
             }
         },
     ))
+}
+
+/// Names `final_block` on an epoch failure that ends a compact range after
+/// its header, and checks the final block a server reports.
+///
+/// The header epoch's settled tip is the range's only final block: a server
+/// that names another one breaks the contract. A server older than contract
+/// revision 17 names none, and its pinned range ends only when its epoch
+/// leaves retention, after blocks of that epoch, so the settled tip is final
+/// there too.
+fn final_block_error(error: IndexerError, final_block: BlockId) -> IndexerError {
+    if matches!(error, IndexerError::ChainEpochPinUnavailable) {
+        return IndexerError::CompactRangeTailChanged { final_block };
+    }
+    if let IndexerError::CompactRangeTailChanged { final_block: named } = &error
+        && *named != final_block
+    {
+        return IndexerError::malformed(
+            "error_info.metadata.final_block",
+            format!(
+                "the final block at height {} is not the range's settled tip at height {}",
+                named.height.value(),
+                final_block.height.value()
+            ),
+        );
+    }
+    error
 }
 
 /// Records the pinned chain epoch from a stream's leading header.

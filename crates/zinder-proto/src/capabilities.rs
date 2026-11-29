@@ -44,7 +44,11 @@ pub const WALLET_READ_COMPACT_BLOCK_RANGE_V3: &str = "wallet.read.compact_block_
 /// immutable and are read from whichever serving view is current; heights
 /// above it must match the block hashes the header epoch served, or the
 /// stream ends with `CHAIN_EPOCH_PIN_UNAVAILABLE` after the blocks it has
-/// already sent. A server without this capability refuses a range wider than
+/// already sent, naming the header's settled tip as the final block through
+/// [`crate::wire::COMPACT_RANGE_FINAL_HEIGHT_KEY`] and
+/// [`crate::wire::COMPACT_RANGE_FINAL_BLOCK_HASH_KEY`]. Sent blocks above the
+/// final block can belong to a replaced branch. A server without this
+/// capability refuses a range wider than
 /// [`crate::BOUNDED_RANGE_MAX_BLOCKS`] with `BLOCK_RANGE_TOO_LARGE`.
 pub const WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1: &str = "wallet.read.wide_compact_block_range_v1";
 /// Capability advertised for `WalletQuery.CompactNullifiersInRange`.

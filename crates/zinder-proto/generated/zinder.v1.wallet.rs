@@ -665,8 +665,11 @@ pub struct TransactionStatusResponse {
 /// every later block to it. Blocks at or below the header's settled tip never
 /// change, so the server can read them after that epoch is replaced. Every
 /// block above it matches the block the header epoch served, or the stream
-/// ends with `CHAIN_EPOCH_PIN_UNAVAILABLE` after the blocks already sent,
-/// which stay valid for the header epoch.
+/// ends with `CHAIN_EPOCH_PIN_UNAVAILABLE` after the blocks already sent. Its
+/// `ErrorInfo` metadata then names the header's settled tip as the final block
+/// (`final_height`, `final_block_hash`). Sent blocks at or below it are final;
+/// a reorg can have replaced sent blocks above it, so a client discards them
+/// and reads those heights again from a newer epoch.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CompactBlocksInRangeChunk {
