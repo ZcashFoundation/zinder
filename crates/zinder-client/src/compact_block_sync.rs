@@ -8,7 +8,10 @@ use zinder_core::{
 use crate::{
     ChainIndex, CompactBlockSyncCheckpoint, CompactRangeQuery, IndexStream, IndexerError,
     RemoteChainIndex, RetryPolicy,
-    remote::{BoundedRangeRequests, compact_range_needs_wide, later_call_error, settled_tip_error},
+    remote::{
+        BoundedRangeRequests, CompactRangeFailure, CompactRangeStream, compact_range_needs_wide,
+        later_call_error, settled_tip_error,
+    },
     retry::ReadBackoff,
 };
 
@@ -148,7 +151,7 @@ struct PinnedCompactRange {
 
 struct ActiveCompactCall {
     opened_from: Option<CompactBlockSyncCheckpoint>,
-    blocks: IndexStream<CompactBlockArtifact>,
+    blocks: CompactRangeStream<CompactBlockArtifact>,
 }
 
 /// Additional refreshes permitted without delivering another block.
@@ -160,9 +163,11 @@ impl CompactBlockSync {
         let mut refreshes = 0;
         loop {
             let outcome = self.read_block().await;
-            let Err(error) = outcome else {
-                return outcome;
+            let failure = match outcome {
+                Ok(block) => return Ok(block),
+                Err(failure) => failure,
             };
+            let CompactRangeFailure { error, retry } = failure;
             let backoff_required =
                 if let IndexerError::CompactRangeInterrupted { cause, .. } = &error {
                     let policy = cause.retry_policy();
@@ -184,8 +189,11 @@ impl CompactBlockSync {
             if refreshes == MAX_EPOCH_REFRESHES {
                 return Err(error);
             }
-            if backoff_required {
-                tokio::time::sleep(backoff.next_delay()).await;
+            let Some(delay) = backoff.delay(retry, backoff_required) else {
+                return Err(error);
+            };
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
             }
             refreshes += 1;
             self.active = None;
@@ -193,7 +201,7 @@ impl CompactBlockSync {
         }
     }
 
-    async fn read_block(&mut self) -> Result<Option<SyncedCompactBlock>, IndexerError> {
+    async fn read_block(&mut self) -> Result<Option<SyncedCompactBlock>, CompactRangeFailure> {
         loop {
             let pin = match &mut self.pin {
                 Some(pin) => pin,
@@ -219,11 +227,14 @@ impl CompactBlockSync {
                     return Err(IndexerError::malformed(
                         "compact_block.previous_block_hash",
                         "block does not extend the verified compact-block sync position",
-                    ));
+                    )
+                    .into());
                 }
                 Ok(block)
             });
-            let Some(block) = next.map_err(|error| call_error(error, pin, active.opened_from))?
+            let Some(block) = next.map_err(|failure| {
+                failure.map_error(|error| call_error(error, pin, active.opened_from))
+            })?
             else {
                 self.active = None;
                 pin.completed_call = true;
@@ -303,7 +314,7 @@ impl CompactBlockSync {
         range: BlockHeightRange,
         checkpoint: Option<CompactBlockSyncCheckpoint>,
         pin: &PinnedCompactRange,
-    ) -> Result<Option<ActiveCompactCall>, IndexerError> {
+    ) -> Result<Option<ActiveCompactCall>, CompactRangeFailure> {
         let end = range.end.min(pin.epoch.visible_tip_height);
         let Some(start) = next_height(range.start, checkpoint).filter(|start| *start <= end) else {
             return Ok(None);
@@ -316,7 +327,7 @@ impl CompactBlockSync {
             end
         };
         let blocks = index
-            .compact_block_range_call(
+            .compact_block_range_call_with_retry_hint(
                 CompactRangeQuery {
                     at_epoch_id: Some(pin.epoch.id),
                     ..CompactRangeQuery::new(start, end)
@@ -325,7 +336,7 @@ impl CompactBlockSync {
                 pin.bounded,
             )
             .await
-            .map_err(|error| call_error(error, pin, checkpoint))?;
+            .map_err(|failure| failure.map_error(|error| call_error(error, pin, checkpoint)))?;
         Ok(Some(ActiveCompactCall {
             opened_from: checkpoint,
             blocks,

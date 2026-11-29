@@ -155,6 +155,8 @@ struct RangeEndpoint {
 enum CallFailure {
     /// Refuses the call because the pinned epoch left retention.
     RefusesOpen,
+    /// Refuses the first opening at the selected height with a raw status.
+    RejectsOpen(tonic::Code, Option<&'static str>),
     /// Opens the call, then drops it before its header.
     DropsBeforeHeader,
     /// Drops the call after its header, before the first block.
@@ -473,6 +475,10 @@ impl ServerStreamingService<wallet::CompactBlocksInRangeRequest> for RangeEndpoi
             .and_then(|(height, failure)| (height == start).then_some(failure));
         let header_view = match failure {
             Some(CallFailure::RefusesOpen) => return ready(Err(expired_pin())),
+            Some(CallFailure::RejectsOpen(code, pushback)) if epoch == EPOCH_ID => {
+                self.chain.publish();
+                return ready(Err(opening_status(code, pushback)));
+            }
             Some(CallFailure::DropsBeforeHeader) => {
                 let dropped = vec![Err(Status::unavailable("connection reset by peer"))];
                 return ready(Ok(Response::new(futures_util::stream::iter(dropped))));
@@ -498,7 +504,7 @@ impl ServerStreamingService<wallet::CompactBlocksInRangeRequest> for RangeEndpoi
                     [Err(Status::unavailable("connection reset after header"))],
                 ))));
             }
-            None => chain_view(&self.chain, epoch),
+            None | Some(CallFailure::RejectsOpen(..)) => chain_view(&self.chain, epoch),
         };
         ready(Ok(Response::new(self.chunks(
             (start, end),
@@ -506,6 +512,19 @@ impl ServerStreamingService<wallet::CompactBlocksInRangeRequest> for RangeEndpoi
             header_view,
         ))))
     }
+}
+
+fn opening_status(code: tonic::Code, pushback: Option<&str>) -> Status {
+    let mut status = Status::new(code, "bounded request refused");
+    if let Some(pushback) = pushback {
+        let Ok(header) = pushback.parse() else {
+            return Status::internal("invalid fixture pushback");
+        };
+        status
+            .metadata_mut()
+            .insert("grpc-retry-pushback-ms", header);
+    }
+    status
 }
 
 impl RangeEndpoint {
@@ -1771,6 +1790,83 @@ async fn compact_block_sync_refreshes_after_a_later_bounded_call_fails() -> Resu
             (1_001, 2_000, Some(EPOCH_ID)),
             (1_001, 2_000, Some(EPOCH_ID + 1)),
             (2_001, RANGE_END, Some(EPOCH_ID + 1)),
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn compact_block_sync_obeys_retry_refusal_after_a_completed_call() -> Result<()> {
+    assert_compact_block_sync_does_not_reopen(tonic::Code::Unavailable, Some("-1")).await
+}
+
+#[tokio::test]
+async fn compact_block_sync_does_not_retry_untyped_cancellation() -> Result<()> {
+    assert_compact_block_sync_does_not_reopen(tonic::Code::Cancelled, None).await
+}
+
+async fn assert_compact_block_sync_does_not_reopen(
+    code: tonic::Code,
+    pushback: Option<&'static str>,
+) -> Result<()> {
+    let (index, mut requests) = RangeEndpoint::spawn(
+        false,
+        Some((1_001, CallFailure::RejectsOpen(code, pushback))),
+    )
+    .await?;
+    let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(RANGE_END));
+    let mut sync = index.sync_compact_blocks(range, None);
+    for height in 1..=1_000 {
+        let block = sync
+            .try_next()
+            .await?
+            .ok_or_eyre("first call ended early")?;
+        assert_eq!(block.block.height().value(), height);
+    }
+    assert!(
+        matches!(
+            sync.next().await,
+            Some(Err(IndexerError::CompactRangeInterrupted { cause, .. }))
+                if matches!(cause.as_ref(), IndexerError::ServiceUnavailable { reason }
+                if reason == "missing zinder.dev ErrorInfo: bounded request refused")
+        ),
+        "{code:?} should stop the sync"
+    );
+    assert!(sync.next().await.is_none());
+    assert_eq!(
+        recorded(&mut requests),
+        [(1, 1_000, Some(EPOCH_ID)), (1_001, 2_000, Some(EPOCH_ID))]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn compact_block_sync_honors_positive_pushback_before_reopening() -> Result<()> {
+    let (index, mut requests) = RangeEndpoint::spawn(
+        false,
+        Some((
+            1_001,
+            CallFailure::RejectsOpen(tonic::Code::Unavailable, Some("350")),
+        )),
+    )
+    .await?;
+    let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(RANGE_END));
+    let mut sync = index.sync_compact_blocks(range, None);
+    for _ in 1..=1_000 {
+        sync.try_next()
+            .await?
+            .ok_or_eyre("first call ended early")?;
+    }
+    let received_before_pushback = tokio::time::Instant::now();
+    let block = sync.try_next().await?.ok_or_eyre("sync did not reopen")?;
+    assert_eq!(block.block.height().value(), 1_001);
+    assert!(received_before_pushback.elapsed() >= std::time::Duration::from_millis(350));
+    assert_eq!(
+        recorded(&mut requests),
+        [
+            (1, 1_000, Some(EPOCH_ID)),
+            (1_001, 2_000, Some(EPOCH_ID)),
+            (1_001, 2_000, Some(EPOCH_ID + 1))
         ]
     );
     Ok(())
