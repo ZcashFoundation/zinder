@@ -1504,6 +1504,7 @@ where
         lease_cleanup.arm(builder.lease(), initialized_heartbeat.now());
 
         let column_family_options = builder.column_family_options();
+        let replay_fence = target.replay_fence();
         let mut prepared = LeaseRenewal::new(
             supervision,
             WalletBuildLeasePhase::CanonicalReplayInProgress,
@@ -1531,7 +1532,7 @@ where
                         accumulator_hashing_workers: options.accumulator_hashing_workers,
                         scan_chunk_blocks: DEFAULT_CANONICAL_SCAN_CHUNK_BLOCKS,
                         progress: Some(progress),
-                        replay_fence: target.replay_fence(),
+                        replay_fence: &replay_fence,
                     },
                     canonical_store,
                 )

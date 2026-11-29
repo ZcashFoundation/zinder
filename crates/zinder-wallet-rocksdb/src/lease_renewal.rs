@@ -1056,6 +1056,7 @@ mod tests {
                         // A check that ran on the way may have moved time
                         // past the target.
                         state.now = state.now.max(target);
+                        drop(state);
                         self.changed.notify_all();
                         return;
                     }

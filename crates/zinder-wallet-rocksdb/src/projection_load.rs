@@ -365,7 +365,9 @@ pub(crate) struct WalletProjectionLoadConfig<'options> {
     /// while records arrive, flushes them at the end, or merges them, so the
     /// build lease can follow this phase's progress.
     pub(crate) progress: Option<&'options BuildProgress>,
-    pub(crate) replay_fence: ReplayFence,
+    /// Held by reference so the configuration, copied into every scan and
+    /// sort step, stays small.
+    pub(crate) replay_fence: &'options ReplayFence,
 }
 
 /// Canonical fence one projection load replays through and authenticates.
@@ -1244,7 +1246,7 @@ where
     Source: WalletProjectionReplaySource + ?Sized,
 {
     let shard_plan = resolve_build_shard_plan(config);
-    if let ReplayFence::SettledPrefix(checkpoint) = config.replay_fence {
+    if let ReplayFence::SettledPrefix(checkpoint) = *config.replay_fence {
         let slice_source = canonical_store.wallet_projection_slice_source().ok_or(
             RocksDbWalletError::CanonicalSourceFenceMismatch {
                 reason: "settled-prefix builds require a sliceable canonical replay source",
@@ -4446,7 +4448,7 @@ mod tests {
             accumulator_hashing_workers: NonZeroU32::new(2).unwrap_or(NonZeroU32::MIN),
             scan_chunk_blocks: DEFAULT_CANONICAL_SCAN_CHUNK_BLOCKS,
             progress: None,
-            replay_fence: ReplayFence::CanonicalReady,
+            replay_fence: &ReplayFence::CanonicalReady,
         }
     }
 
@@ -4898,7 +4900,8 @@ mod tests {
             );
             serial_config.supported_reorg_depth = 5;
             serial_config.accumulator_hashing_workers = NonZeroU32::MIN;
-            serial_config.replay_fence = ReplayFence::SettledPrefix(checkpoint);
+            let settled_prefix = ReplayFence::SettledPrefix(checkpoint);
+            serial_config.replay_fence = &settled_prefix;
             let serial = write_projection_ssts_from_source(serial_config, &canonical)?;
             assert_eq!(serial.tip, checkpoint.through());
             assert_eq!(serial.source_sequence_digest, checkpoint.sequence_digest());
@@ -4928,13 +4931,14 @@ mod tests {
             let forged = other.settled_prefix_checkpoint(BlockHeight::new(fence_height))?;
             assert_eq!(forged.through(), checkpoint.through());
             assert_ne!(forged.sequence_digest(), checkpoint.sequence_digest());
+            let forged_prefix = ReplayFence::SettledPrefix(forged);
             for workers in [1_u32, 4] {
                 let staging = TempDir::new()?;
                 let mut config = serial_config;
                 config.staging_path = staging.path();
                 config.accumulator_hashing_workers = NonZeroU32::new(workers).ok_or("zero")?;
                 config.scan_chunk_blocks = NonZeroU32::new(2).ok_or("zero")?;
-                config.replay_fence = ReplayFence::SettledPrefix(forged);
+                config.replay_fence = &forged_prefix;
                 assert!(matches!(
                     write_projection_ssts_from_source(config, &canonical),
                     Err(RocksDbWalletError::CanonicalSourceFenceMismatch { .. })
