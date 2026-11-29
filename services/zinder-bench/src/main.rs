@@ -447,23 +447,25 @@ async fn run(cli: Cli) -> Result<(), BenchError> {
         Command::ActiveWriterPublication(args) => {
             Box::pin(run_active_writer_publication_command(args)).await
         }
-        Command::LiveTailReuse(args) => {
-            let config = LiveTailReuseConfig {
-                window_blocks: args.window_blocks,
-                rounds: args.rounds,
-                descending_first: args.descending_first,
-                orchard_actions: args.orchard_actions,
-                scratch_dir: args.scratch_dir,
-            };
-            let report = Box::pin(run_live_tail_reuse(&config)).await?;
-            emit_report(&report, args.report.as_deref())
-        }
+        Command::LiveTailReuse(args) => run_live_tail_reuse_command(args).await,
         Command::PostgresSegmented(args) => {
             let output =
                 Box::pin(postgres_segmented_command::run_postgres_segmented_cli(args)).await?;
             emit_report(&output.report, output.report_path.as_deref())
         }
     }
+}
+
+async fn run_live_tail_reuse_command(args: LiveTailReuseArgs) -> Result<(), BenchError> {
+    let config = LiveTailReuseConfig {
+        window_blocks: args.window_blocks,
+        rounds: args.rounds,
+        descending_first: args.descending_first,
+        orchard_actions: args.orchard_actions,
+        scratch_dir: args.scratch_dir,
+    };
+    let report = Box::pin(run_live_tail_reuse(&config)).await?;
+    emit_report(&report, args.report.as_deref())
 }
 
 async fn run_serve_canonical_fixture_transports_command(
