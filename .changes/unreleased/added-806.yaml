@@ -1,0 +1,7 @@
+kind: added
+body: A wallet build can target a settled canonical fence, a height at or below the canonical settled tip that the canonical store authenticates from its persisted settled checkpoints. Such a build publishes a FENCED wallet store that no reader serves and that every later open checks against the canonical store again. The wallet control record now uses wallet schema version 3, so this release refuses existing `wallet` projection stores; rebuild the wallet projection from an empty `wallet.path`, and to roll back, rebuild it with the previous release from an empty path.
+time: 2026-11-29T12:00:00.000000000Z
+custom:
+    Bump: minor
+    PR: "806"
+    Upgrade: projection-layout
