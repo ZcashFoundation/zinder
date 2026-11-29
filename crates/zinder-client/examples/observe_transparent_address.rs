@@ -99,6 +99,7 @@ async fn run(endpoint: String, network: Network, address: String) -> Result<(), 
                 RetryPolicy::RefreshChainEpoch | RetryPolicy::RestartFromEarliestRetained => {}
                 RetryPolicy::OperatorActionRequired
                 | RetryPolicy::ClientError
+                | RetryPolicy::RewindLocalState
                 | RetryPolicy::RefreshMempoolSnapshot => {
                     return Err(error);
                 }

@@ -31,6 +31,9 @@ async fn read_visible_tip(endpoint: String) -> Result<(), IndexerError> {
 }
 ```
 
+`snapshot()` calls `current_epoch()`, which sends a `VisibleTipBlock` RPC.
+The example then reads the tip in the captured epoch.
+
 For a server behind a private CA and a SOCKS5 proxy, supply the connection
 settings when opening the client:
 
@@ -59,28 +62,39 @@ async fn read_private_tip(ca_pem: Vec<u8>, spki_sha256: [u8; 32]) -> Result<(), 
 See the [remote client settings](https://github.com/ZcashFoundation/zinder/blob/main/docs/reference/integration-surfaces.md#remote-client-settings)
 for trust, proxy, retry, and WebAssembly behavior.
 
-A wallet syncs a range of compact blocks through the same snapshot, so the
-blocks share an epoch with the tree states and other reads it pairs them with:
+Use [`RemoteChainIndex::sync_compact_blocks`](https://docs.rs/zinder-client/latest/zinder_client/struct.RemoteChainIndex.html#method.sync_compact_blocks)
+to download a wallet's compact-block range. Keep the original start height
+and pass the checkpoint saved with the last applied block. Commit all checkpoint
+fields and their wallet changes in one transaction. If applying changes and saving
+the checkpoint happen separately, restore the durable checkpoint's wallet state
+before resuming. A reorg can give a redelivered height a different hash.
 
-```no_run
-use tokio_stream::StreamExt as _;
-use zinder_client::{BlockHeight, BlockHeightRange, ChainIndex, IndexerError};
+The SDK refreshes expired pins and retryable interruptions. It verifies the last
+applied hash against the new epoch before continuing. If the block was displaced,
+roll back to the checkpoint in `CompactBlockSyncRewindRequired`. The SDK can
+verify a saved parent, an applied settlement anchor, or the block immediately
+before the range. If the error carries no checkpoint, establish a trusted
+starting state before opening another range. The method's example rolls back
+and retries a verified rewind once before surfacing a repeated error.
 
-async fn scan_range<T: ChainIndex>(index: &T) -> Result<(), IndexerError> {
-    let snapshot = index.snapshot().await?;
-    let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(100));
-    let mut blocks = snapshot.compact_blocks_in_range(range).await?;
-    while let Some(block) = blocks.next().await {
-        let block = block?;
-        let _ = block;
-    }
-    Ok(())
-}
-```
+On `CompactBlockSyncRangeInvalid`, discard the offending call's changes and
+restore the returned checkpoint. This applies even below settlement if the
+call broke the stream contract. If there is no checkpoint, restore the state
+from before the range. Surface the underlying cause and keep earlier completed
+calls. When retryable interruptions exhaust the SDK's attempts, follow the error's
+retry policy and resume from the saved checkpoint.
 
-The stream yields every requested height in ascending order or ends with an
-error. A server response that breaks the stream contract surfaces as
-`IndexerError::MalformedResponse`.
+A reader can be behind the checkpoint, the target height, or the wallet's
+recorded settlement. `CompactBlockSyncTargetNotVisible` and
+`CompactBlockSyncSettlementPending` leave saved progress pending. Retry with
+backoff. `CompactBlockSyncBasisChanged` means the applied settlement block
+is missing from the reader's chain. Keep saved wallet state and surface the
+error to the operator.
+
+Use `snapshot.compact_blocks_in_range(range)` when tree states or other reads
+must share exactly one epoch with the blocks. To inspect the endpoint's per-call
+limit, use `ServerInfo::compact_block_range_limit()`. The SDK also exports
+`BOUNDED_RANGE_MAX_BLOCKS` for endpoints without wide compact-block ranges.
 
 Methods on `ChainIndex` are canonical or wallet-projection reads. Methods on
 `EndpointBackedIndex`, including broadcast, chain events, live mempool reads,
