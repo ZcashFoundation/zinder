@@ -1626,14 +1626,12 @@ impl ExplorerQueryGrpcAdapter {
         method: &'static str,
         outcome: Result<T, Status>,
     ) -> Result<T, Status> {
-        if outcome.is_err() {
-            return outcome;
-        }
+        let response = outcome?;
         let (Some(watch), Some(store)) = (watch, self.materialized_view_store.as_ref()) else {
-            return outcome;
+            return Ok(response);
         };
         if watch.stopped() || store.replay_stop_unchanged_since(watch) {
-            return outcome;
+            return Ok(response);
         }
         Err(ExplorerError::upstream_unreachable(format!(
             "{method} is unavailable because materialized-view replay stopped while the \

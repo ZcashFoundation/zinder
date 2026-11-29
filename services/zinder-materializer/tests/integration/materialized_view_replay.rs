@@ -69,6 +69,7 @@ const UNCURSORED_HEAD_REPLACED_EVENT: &str = "materialized_view_replay_uncursore
 const CURSOR_EXPIRED_EVENT: &str = "materialized_view_replay_cursor_expired";
 const TRANSITION_RESUMED_EVENT: &str = "materialized_view_transition_resumed";
 const TRANSITION_CONTINUED_EVENT: &str = "materialized_view_transition_continued";
+const EVENT_BRANCH_REPLACED_EVENT: &str = "materialized_view_replay_event_branch_replaced";
 const RANKING_ACTIVATED_EVENT: &str = "transparent_address_ranking_activated";
 const RANKING_JOINED_REPLAY_EVENT: &str = "transparent_address_ranking_joined_replay";
 
@@ -285,6 +286,40 @@ async fn an_expired_cursor_rebuild_interrupted_partway_continues_toward_a_newer_
                 view_rows(&view, column_family)?,
                 view_rows(&rebuilt, column_family)?,
                 "{column_family} must match a fresh store at the newer fence"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_retained_append_on_a_replaced_branch_is_never_applied_over_the_old_rows()
+-> Result<(), Box<dyn Error>> {
+    let mut harness = CanonicalHarness::baseline().await?;
+    harness.follow_to_tip().await?;
+    let (_directory, view) = view_store()?;
+    harness.tailer(&view).catch_up()?;
+    // An append names A5, then a reorg replaces A4 and A5 before the views
+    // apply either event.
+    harness.reorg_to(5, CHAIN_TIP_HEIGHT, 0).await?;
+    harness.reorg_to(6, 3, 1).await?;
+
+    let capture = LogCapture::install_for_target("zinder::materializer");
+    harness.tailer(&view).catch_up()?;
+
+    assert!(
+        capture.any(|event| event.field("event") == Some(EVENT_BRANCH_REPLACED_EVENT)),
+        "replay must refuse the append whose branch canonical storage replaced"
+    );
+    assert_eq!(block_summary_hashes(&view, 6)?, harness.canonical_hashes(6));
+    let (_rebuilt_directory, rebuilt) = view_store()?;
+    harness.tailer(&rebuilt).catch_up()?;
+    for definition in bundled_materialized_view_consumer_definitions() {
+        for &column_family in definition.schema.column_families {
+            assert_eq!(
+                view_rows(&view, column_family)?,
+                view_rows(&rebuilt, column_family)?,
+                "{column_family} must match a fresh store on the replacing branch"
             );
         }
     }

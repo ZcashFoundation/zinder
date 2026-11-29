@@ -1022,10 +1022,10 @@ impl MaterializedViewTailer {
                         oldest_retained_sequence,
                     },
                 )) => {
-                    return self.recover_expired_cursor(
+                    return self.recover_from_canonical_heights(
                         canonical,
                         pass,
-                        ExpiredCursor {
+                        CanonicalRecoveryCause::ExpiredCursor {
                             event_sequence,
                             oldest_retained_sequence,
                         },
@@ -1040,6 +1040,15 @@ impl MaterializedViewTailer {
                 if pass.yields() {
                     return Ok(TransitionOutcome::Yielded);
                 }
+                if self.retained_branch_replaced(canonical, retained)? {
+                    return self.recover_from_canonical_heights(
+                        canonical,
+                        pass,
+                        CanonicalRecoveryCause::ReplacedBranch {
+                            event_sequence: retained.cursor().event_sequence(),
+                        },
+                    );
+                }
                 if self.replay_retained_event(canonical, pass, retained)?
                     == TransitionOutcome::Yielded
                 {
@@ -1048,6 +1057,31 @@ impl MaterializedViewTailer {
                 cursor = retained.cursor();
             }
         }
+    }
+
+    /// Returns whether canonical storage replaced the branch `retained`
+    /// names, so the heights it covers no longer hold its blocks.
+    ///
+    /// Replay never applies such an event: reading its heights would write
+    /// the replacing branch's rows above the replaced branch's. A transition
+    /// record keeps the rules [`Self::resume_point`] applies.
+    fn retained_branch_replaced(
+        &self,
+        canonical: &RocksDbCanonicalSecondary,
+        retained: CanonicalRetainedEvent,
+    ) -> Result<bool, MaterializerError> {
+        if self
+            .materialized_view_store
+            .chain_event_transition()?
+            .is_some()
+        {
+            return Ok(false);
+        }
+        let target = canonical.chain_epoch_at(retained.resulting_epoch_id())?;
+        Ok(!block_is_canonical(
+            canonical,
+            BlockId::new(target.visible_tip_height, target.visible_tip_hash),
+        )?)
     }
 
     fn replay_retained_event(
@@ -1110,46 +1144,32 @@ impl MaterializedViewTailer {
         )
     }
 
-    /// Recovers a consumer cursor that names history the canonical store pruned.
+    /// Recovers block replay from canonical heights when retained events can
+    /// no longer drive it: the cursor names pruned history, or the next
+    /// retained event names a branch canonical storage replaced.
     ///
-    /// Retained events can no longer show whether a reorg replaced rows the
-    /// view holds, so the newest checkpointed block decides: when it is still
+    /// Retained events then cannot show whether a reorg replaced rows the
+    /// views hold, so the newest checkpointed block decides: when it is still
     /// canonical every row at or below it is too, and replay continues from
     /// canonical heights; otherwise the reorg window below the view's newest
-    /// height is reverted first.
-    fn recover_expired_cursor(
+    /// height is reverted first. Either way the cursors move to the admitted
+    /// fence.
+    fn recover_from_canonical_heights(
         &self,
         canonical: &RocksDbCanonicalSecondary,
         pass: &mut ReplayPass,
-        expired: ExpiredCursor,
+        cause: CanonicalRecoveryCause,
     ) -> Result<TransitionOutcome, MaterializerError> {
         require_genesis_complete_history(canonical)?;
         let Some(durable_height) = self.materialized_height()? else {
             return Ok(TransitionOutcome::Completed);
         };
         if self.materialized_tip_is_canonical(canonical, durable_height)? {
-            tracing::warn!(
-                target: "zinder::materializer",
-                event = "materialized_view_replay_cursor_expired",
-                persisted_event_sequence = expired.event_sequence,
-                oldest_retained_event_sequence = expired.oldest_retained_sequence,
-                durable_height = durable_height.value(),
-                newest_block_canonical = true,
-                "materialized-view consumer cursor is older than retained canonical events; its newest block is still canonical, so replay continues from canonical heights"
-            );
+            cause.log(durable_height, None);
             return self.rebuild_unmaterialized_heights(canonical, pass);
         }
         let reverted = self.reorg_window_below(canonical, durable_height);
-        tracing::warn!(
-            target: "zinder::materializer",
-            event = "materialized_view_replay_cursor_expired",
-            persisted_event_sequence = expired.event_sequence,
-            oldest_retained_event_sequence = expired.oldest_retained_sequence,
-            durable_height = durable_height.value(),
-            newest_block_canonical = false,
-            revert_from_height = reverted.start.value(),
-            "materialized-view consumer cursor is older than retained canonical events and its newest block was replaced; reverting the reorg window and rebuilding from canonical heights"
-        );
+        cause.log(durable_height, Some(reverted.start));
         self.rebuild_over_reorg_window(canonical, pass, reverted)
     }
 
@@ -1609,11 +1629,46 @@ impl MaterializedViewTailer {
     }
 }
 
-/// Persisted cursor position that retained canonical history no longer covers.
+/// Why block replay recovers from canonical heights instead of retained events.
 #[derive(Clone, Copy, Debug)]
-struct ExpiredCursor {
-    event_sequence: u64,
-    oldest_retained_sequence: u64,
+enum CanonicalRecoveryCause {
+    /// The persisted cursor names history the canonical store pruned.
+    ExpiredCursor {
+        event_sequence: u64,
+        oldest_retained_sequence: u64,
+    },
+    /// The next retained event names a branch canonical storage replaced.
+    ReplacedBranch { event_sequence: u64 },
+}
+
+impl CanonicalRecoveryCause {
+    fn log(self, durable_height: BlockHeight, revert_from: Option<BlockHeight>) {
+        let revert_from_height = revert_from.map(BlockHeight::value);
+        match self {
+            Self::ExpiredCursor {
+                event_sequence,
+                oldest_retained_sequence,
+            } => tracing::warn!(
+                target: "zinder::materializer",
+                event = "materialized_view_replay_cursor_expired",
+                persisted_event_sequence = event_sequence,
+                oldest_retained_event_sequence = oldest_retained_sequence,
+                durable_height = durable_height.value(),
+                newest_block_canonical = revert_from.is_none(),
+                revert_from_height,
+                "materialized-view consumer cursor is older than retained canonical events; replay continues from canonical heights"
+            ),
+            Self::ReplacedBranch { event_sequence } => tracing::warn!(
+                target: "zinder::materializer",
+                event = "materialized_view_replay_event_branch_replaced",
+                event_sequence,
+                durable_height = durable_height.value(),
+                newest_block_canonical = revert_from.is_none(),
+                revert_from_height,
+                "the next retained event names a branch canonical storage replaced; replay continues from canonical heights instead of applying it"
+            ),
+        }
+    }
 }
 
 /// One canonical transition being dispatched into the block-keyed consumers.
