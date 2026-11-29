@@ -21,7 +21,7 @@ Views are optional and rebuildable. A view failure never changes canonical or wa
 
 ## Who writes the views and when
 
-`zinder-materializer` (`zinder run materializer`) is the only writer of the views. It runs as its own process, and the `explorer` preset starts it beside `zinder-ingest` and `zinder-projector`. `zinder-ingest` never opens the view store and never waits on it, so view work cannot block a canonical commit, and a materializer crash or out-of-memory kill leaves canonical ingest and wallet serving running.
+`zinder-materializer` (`zinder run materializer`) is the only writer of the views. It runs as its own process, and the `explorer` preset starts it beside `zinder-ingest` and `zinder-projector`. `zinder-ingest` never opens the view store and never waits on it, so view work cannot block a canonical commit. When the materializer runs as its own service, as the native systemd units run it, a materializer crash or out-of-memory kill leaves canonical ingest and wallet serving running. Under a preset supervisor (`zinder index` or `zinder serve`), its unexpected exit drains the supervised group, as any role's does.
 
 The materializer works in this order:
 

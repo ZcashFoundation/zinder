@@ -113,6 +113,12 @@ impl IngestControlFixture {
         self.service.set_upstream_not_ready(upstream_not_ready);
     }
 
+    /// Sets the phase `WriterStatus` reports. The fixture starts in
+    /// [`WriterPhase::FollowingTip`].
+    pub fn set_writer_phase(&self, phase: WriterPhase) {
+        self.service.set_writer_phase(phase);
+    }
+
     /// Stops the fixture and waits for its server task.
     pub async fn shutdown(mut self) -> eyre::Result<()> {
         self.cancel.cancel();
@@ -138,6 +144,7 @@ pub struct IngestControlFixtureService {
     mempool_transaction_error: Arc<Mutex<Option<Status>>>,
     reorg_window_exceeded: Arc<Mutex<Option<ops::ReorgWindowExceededDetail>>>,
     upstream_not_ready: Arc<Mutex<Option<ops::UpstreamNotReadyDetail>>>,
+    writer_phase: Arc<Mutex<WriterPhase>>,
 }
 
 impl IngestControlFixtureService {
@@ -153,7 +160,13 @@ impl IngestControlFixtureService {
             mempool_transaction_error: Arc::new(Mutex::new(None)),
             reorg_window_exceeded: Arc::new(Mutex::new(None)),
             upstream_not_ready: Arc::new(Mutex::new(None)),
+            writer_phase: Arc::new(Mutex::new(WriterPhase::FollowingTip)),
         }
+    }
+
+    /// Sets the phase `WriterStatus` reports.
+    pub fn set_writer_phase(&self, phase: WriterPhase) {
+        *self.writer_phase.lock() = phase;
     }
 
     /// Controls whether both health RPCs succeed with coherent evidence.
@@ -246,7 +259,7 @@ impl IngestControl for IngestControlFixtureService {
                 .is_none()
                 .then(|| fixture_chain_view(self.network)),
             network_name: encode_zinder_native_chain_name(self.network).to_owned(),
-            phase: WriterPhase::FollowingTip.into(),
+            phase: (*self.writer_phase.lock()).into(),
             gap_blocks: reorg_window_exceeded.is_none().then_some(0),
             upstream_not_ready: self.upstream_not_ready.lock().clone(),
             reorg_window_exceeded,
