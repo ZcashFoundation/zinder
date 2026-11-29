@@ -1,26 +1,30 @@
-//! Progress-gated renewal of the wallet build lease while one phase runs.
+//! Progress-gated renewal of the wallet build lease while one build step runs.
 //!
 //! The durable lease proves that the owner is alive and making progress. A
-//! phase can run far longer than any practical lease, so the build runs the
-//! phase on a scoped worker thread and keeps the calling thread free to renew.
-//! The phase reports progress through a [`BuildProgress`] counter, and a renewal
-//! happens only when the counter moved since the previous check. A hung phase
-//! stops moving the counter, stops being renewed, and loses its lease within one
-//! lease duration, which is the same bound a crashed owner has.
+//! step can run far longer than any practical lease, so the build runs it on a
+//! scoped worker thread and keeps the calling thread free to renew. The step
+//! records progress in a [`BuildProgress`] counter, and the supervisor reads
+//! the counter four times per lease duration.
+//!
+//! A check learns only that progress happened since the previous check, so it
+//! renews the lease to one lease duration past the previous check's clock
+//! reading, which precedes that progress. A step that stops recording
+//! progress therefore loses its lease no later than one lease duration after
+//! its last record, the same bound a crashed owner has.
 
 use std::{
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        mpsc::{self, RecvTimeoutError},
-    },
-    time::Duration,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
 };
 
+use parking_lot::{Condvar, Mutex};
+use zinder_core::UnixTimestampMillis;
+use zinder_rocksdb_bulk_load::BulkLoadProgress;
 use zinder_wallet_projection::WalletProjectionBuildLease;
 
 use crate::{
-    RocksDbWalletError, WalletBuildLeaseHeartbeat, WalletBuildLeasePhase,
-    build::FailedWalletBuildLeaseCleanup,
+    RocksDbWalletError, WalletBuildLeaseHeartbeat, WalletBuildLeaseHeartbeatRequest,
+    WalletBuildLeasePhase, build::FailedWalletBuildLeaseCleanup,
 };
 
 /// Rows a hot loop processes between two progress records.
@@ -28,28 +32,32 @@ pub(crate) const PROGRESS_RECORD_INTERVAL: u64 = 1_024;
 
 /// Renewal checks per lease duration.
 ///
-/// A phase that makes progress at least once per check interval is renewed
-/// every interval, so the lease never falls below three quarters of its
-/// duration while the phase is healthy.
+/// A step that records progress at least once per check interval is renewed
+/// at every check, to one lease duration past the previous check, so its lease
+/// keeps about three quarters of a duration ahead of the clock.
 const CHECKS_PER_LEASE: u32 = 4;
 
 /// Caller heartbeat invoked from the build thread for every renewal.
-pub(crate) type HeartbeatCallback<'callback> = dyn FnMut(
-        WalletBuildLeasePhase,
-        WalletProjectionBuildLease,
-    ) -> Result<WalletBuildLeaseHeartbeat, RocksDbWalletError>
+pub(crate) type HeartbeatCallback<'callback> = dyn FnMut(WalletBuildLeaseHeartbeatRequest) -> Result<WalletBuildLeaseHeartbeat, RocksDbWalletError>
     + 'callback;
 
-/// Monotonic count of work units one build phase has finished.
+/// Monotonic count of work units the running build step has finished.
 ///
 /// Only a change in the count matters; its value has no meaning.
-#[derive(Debug, Default)]
 pub(crate) struct BuildProgress {
     observed: AtomicU64,
     #[cfg(test)]
-    record_delay: Duration,
-    #[cfg(test)]
-    delayed_records: AtomicU64,
+    on_record: Option<Box<dyn Fn(ProgressSource) + Sync>>,
+}
+
+/// Which code recorded a unit of progress, for tests that pace a build.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ProgressSource {
+    /// The wallet build recorded a scanned block, written rows, or ingested files.
+    Build,
+    /// A sort reported records its final flush or a merge pass wrote.
+    BulkLoad,
 }
 
 impl BuildProgress {
@@ -57,43 +65,54 @@ impl BuildProgress {
         Self {
             observed: AtomicU64::new(0),
             #[cfg(test)]
-            record_delay: Duration::ZERO,
-            #[cfg(test)]
-            delayed_records: AtomicU64::new(0),
+            on_record: None,
         }
     }
 
-    /// Makes the next `records` records each take `delay` before they count, so
-    /// a test phase runs as long as it needs, or stalls once for a long time.
+    /// Calls `on_record` after each record, so a test can move a controlled
+    /// clock in step with the work the build finishes.
     #[cfg(test)]
-    pub(crate) const fn with_record_delay(delay: Duration, records: u64) -> Self {
+    pub(crate) fn observed_by(on_record: impl Fn(ProgressSource) + Sync + 'static) -> Self {
         Self {
             observed: AtomicU64::new(0),
-            record_delay: delay,
-            delayed_records: AtomicU64::new(records),
+            on_record: Some(Box::new(on_record)),
         }
     }
 
     pub(crate) fn record(&self) {
-        #[cfg(test)]
-        if self
-            .delayed_records
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-                left.checked_sub(1)
-            })
-            .is_ok()
-        {
-            std::thread::sleep(self.record_delay);
-        }
         self.observed.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        self.notify(ProgressSource::Build);
     }
 
     fn observed(&self) -> u64 {
         self.observed.load(Ordering::Relaxed)
     }
+
+    #[cfg(test)]
+    fn notify(&self, source: ProgressSource) {
+        if let Some(on_record) = &self.on_record {
+            on_record(source);
+        }
+    }
 }
 
-/// Records one finished work unit when a build observes this phase.
+impl BulkLoadProgress for BuildProgress {
+    fn records_written(&self, _records: u64) {
+        self.observed.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        self.notify(ProgressSource::BulkLoad);
+    }
+}
+
+/// Progress sink for a sort or SST step that no lease supervises.
+struct Unsupervised;
+
+impl BulkLoadProgress for Unsupervised {
+    fn records_written(&self, _records: u64) {}
+}
+
+/// Records one finished work unit when a build observes this step.
 pub(crate) fn record_progress(progress: Option<&BuildProgress>) {
     if let Some(progress) = progress {
         progress.record();
@@ -107,6 +126,77 @@ pub(crate) fn record_progress_every_interval(progress: Option<&BuildProgress>, r
     }
 }
 
+/// Returns where a sort reports the records it writes.
+pub(crate) fn bulk_load_progress(progress: Option<&BuildProgress>) -> &dyn BulkLoadProgress {
+    match progress {
+        Some(progress) => progress,
+        None => &Unsupervised,
+    }
+}
+
+/// Time source and check cadence of a supervised build step.
+pub(crate) trait LeaseClock: Sync {
+    /// Returns the time the lease is judged against.
+    fn now(&self) -> UnixTimestampMillis;
+    /// Marks a step as running, before its worker starts.
+    fn begin_step(&self);
+    /// Marks the running step as ended. The step's worker calls this.
+    fn end_step(&self);
+    /// Waits for the next check, at most `interval`. Returns `false` once the
+    /// step has ended.
+    fn wait_for_check(&self, interval: Duration) -> bool;
+    /// Reports a finished check whose clock reading was `at`.
+    fn checked(&self, _at: UnixTimestampMillis) {}
+}
+
+/// Wall clock that checks once per interval and wakes when the step ends.
+#[derive(Default)]
+pub(crate) struct SystemLeaseClock {
+    step_ended: Mutex<bool>,
+    ended: Condvar,
+}
+
+impl LeaseClock for SystemLeaseClock {
+    fn now(&self) -> UnixTimestampMillis {
+        UnixTimestampMillis::now()
+    }
+
+    fn begin_step(&self) {
+        *self.step_ended.lock() = false;
+    }
+
+    fn end_step(&self) {
+        *self.step_ended.lock() = true;
+        self.ended.notify_all();
+    }
+
+    fn wait_for_check(&self, interval: Duration) -> bool {
+        let deadline = Instant::now().checked_add(interval);
+        let mut step_ended = self.step_ended.lock();
+        while !*step_ended {
+            match deadline {
+                Some(deadline) => {
+                    if self.ended.wait_until(&mut step_ended, deadline).timed_out() {
+                        break;
+                    }
+                }
+                None => self.ended.wait(&mut step_ended),
+            }
+        }
+        let check_due = !*step_ended;
+        drop(step_ended);
+        check_due
+    }
+}
+
+/// Everything a build shares with each step it supervises.
+#[derive(Clone, Copy)]
+pub(crate) struct BuildSupervision<'build> {
+    pub(crate) progress: &'build BuildProgress,
+    pub(crate) clock: &'build dyn LeaseClock,
+    pub(crate) lease_duration: Duration,
+}
+
 /// Lease capability held after one heartbeat attempt, and whether it applied.
 ///
 /// A heartbeat that fails after its durable write still advanced the lease, so
@@ -116,39 +206,47 @@ pub(crate) struct AppliedHeartbeat {
     pub(crate) outcome: Result<(), RocksDbWalletError>,
 }
 
-/// Renews one build lease for as long as the supervised phase keeps progressing.
+/// Renews one build lease for as long as the supervised step keeps progressing.
 pub(crate) struct LeaseRenewal<'renewal> {
-    progress: &'renewal BuildProgress,
-    check_interval: Duration,
+    supervision: BuildSupervision<'renewal>,
     phase: WalletBuildLeasePhase,
     heartbeat: &'renewal mut HeartbeatCallback<'renewal>,
     cleanup: &'renewal mut FailedWalletBuildLeaseCleanup,
+    baseline_time: UnixTimestampMillis,
+    baseline_count: u64,
 }
 
 impl<'renewal> LeaseRenewal<'renewal> {
-    /// Derives the check interval from the lease duration the build requested.
+    /// Reads the clock, then the progress count, as the baseline of the step.
+    ///
+    /// Taking the baseline before the worker exists makes every unit the
+    /// worker records count, however soon after starting it records it.
     pub(crate) fn new(
-        progress: &'renewal BuildProgress,
-        lease_duration: Duration,
+        supervision: BuildSupervision<'renewal>,
         phase: WalletBuildLeasePhase,
         heartbeat: &'renewal mut HeartbeatCallback<'renewal>,
         cleanup: &'renewal mut FailedWalletBuildLeaseCleanup,
     ) -> Self {
+        let baseline_time = supervision.clock.now();
+        let baseline_count = supervision.progress.observed();
         Self {
-            progress,
-            check_interval: (lease_duration / CHECKS_PER_LEASE).max(Duration::from_millis(1)),
+            supervision,
             phase,
             heartbeat,
             cleanup,
+            baseline_time,
+            baseline_count,
         }
     }
 
     /// Runs `work` on a scoped thread and renews the lease while it progresses.
     ///
     /// `apply` persists one heartbeat. It runs on the calling thread, never
-    /// concurrently with itself. A renewal that fails stops further renewals,
-    /// and its error is returned once `work` has finished, because a phase
-    /// cannot be interrupted. A failure of `work` takes precedence.
+    /// concurrently with itself. A heartbeat that declines a renewal leaves it
+    /// owed, and the next check asks again; once the lease has expired, that
+    /// attempt fails. A failed renewal stops further renewals, and its error is
+    /// returned once `work` has finished, because a step cannot be
+    /// interrupted. A failure of `work` takes precedence.
     pub(crate) fn supervise<Output: Send>(
         self,
         lease: WalletProjectionBuildLease,
@@ -156,55 +254,129 @@ impl<'renewal> LeaseRenewal<'renewal> {
         mut apply: impl FnMut(WalletBuildLeaseHeartbeat) -> AppliedHeartbeat,
     ) -> Result<Output, RocksDbWalletError> {
         let Self {
-            progress,
-            check_interval,
+            supervision,
             phase,
             heartbeat,
             cleanup,
+            baseline_time,
+            baseline_count,
         } = self;
-        // Read before the worker starts, so a unit it finishes before this
-        // thread first runs still counts as progress.
-        let mut last_observed = progress.observed();
+        let clock = supervision.clock;
+        let check_interval =
+            (supervision.lease_duration / CHECKS_PER_LEASE).max(Duration::from_millis(1));
+        let mut renewal = RenewalState {
+            lease,
+            previous_check: baseline_time,
+            last_count: baseline_count,
+            renewable_until: None,
+            failure: None,
+        };
+        clock.begin_step();
         std::thread::scope(|scope| {
-            let (finished_tx, finished_rx) = mpsc::channel::<()>();
             let worker = std::thread::Builder::new()
                 .name("zinder-wallet-build-phase".to_owned())
                 .spawn_scoped(scope, move || {
-                    let _finished = finished_tx;
+                    let _ended = EndStepOnDrop(clock);
                     work()
-                })
-                .map_err(|source| RocksDbWalletError::BuildPhaseThreadUnavailable {
-                    reason: source.to_string(),
-                })?;
-
-            let mut lease = lease;
-            let mut renewal_failure = None;
-            // The worker never sends; its closure drops the sender when the
-            // phase ends, which disconnects the channel and ends this loop.
-            while finished_rx.recv_timeout(check_interval) == Err(RecvTimeoutError::Timeout) {
-                let observed = progress.observed();
-                if observed == last_observed || renewal_failure.is_some() {
-                    continue;
-                }
-                last_observed = observed;
-                let renewed = (*heartbeat)(phase, lease).and_then(|requested| {
-                    let applied = apply(requested);
-                    cleanup.arm(applied.lease, requested.now());
-                    lease = applied.lease;
-                    applied
-                        .outcome
-                        .map_err(|error| name_expired_phase(error, phase))
                 });
-                if let Err(error) = renewed {
-                    renewal_failure = Some(error);
+            let worker = match worker {
+                Ok(worker) => worker,
+                Err(source) => {
+                    clock.end_step();
+                    return Err(RocksDbWalletError::BuildPhaseThreadUnavailable {
+                        reason: source.to_string(),
+                    });
                 }
+            };
+            while clock.wait_for_check(check_interval) {
+                let now = clock.now();
+                renewal.observe(
+                    now,
+                    supervision.progress.observed(),
+                    supervision.lease_duration,
+                );
+                if let Some(limit) = renewal.owed_renewal() {
+                    renewal.renew(phase, limit, &mut *heartbeat, |requested| {
+                        let applied = apply(requested);
+                        cleanup.arm(applied.lease, requested.now());
+                        applied
+                    });
+                }
+                clock.checked(now);
             }
             let output = worker
                 .join()
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
-            renewal_failure.map_or(Ok(output), Err)
+            renewal.failure.map_or(Ok(output), Err)
         })
     }
+}
+
+/// Ends the supervised step when its worker returns or unwinds.
+struct EndStepOnDrop<'clock>(&'clock dyn LeaseClock);
+
+impl Drop for EndStepOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.end_step();
+    }
+}
+
+/// Renewal bookkeeping of one supervised step.
+struct RenewalState {
+    lease: WalletProjectionBuildLease,
+    previous_check: UnixTimestampMillis,
+    last_count: u64,
+    /// One lease duration past the clock reading that precedes the latest
+    /// observed progress; no renewal reaches past it.
+    renewable_until: Option<UnixTimestampMillis>,
+    failure: Option<RocksDbWalletError>,
+}
+
+impl RenewalState {
+    /// Takes in one check's clock and progress readings, in that order.
+    fn observe(&mut self, now: UnixTimestampMillis, count: u64, lease_duration: Duration) {
+        if count != self.last_count {
+            self.last_count = count;
+            self.renewable_until = Some(lease_expiry_after(self.previous_check, lease_duration));
+        }
+        self.previous_check = now;
+    }
+
+    /// Returns the expiry a renewal is owed up to, if one is owed.
+    fn owed_renewal(&self) -> Option<UnixTimestampMillis> {
+        if self.failure.is_some() {
+            return None;
+        }
+        self.renewable_until
+            .filter(|renewable_until| *renewable_until > self.lease.expires_at())
+    }
+
+    fn renew(
+        &mut self,
+        phase: WalletBuildLeasePhase,
+        limit: UnixTimestampMillis,
+        heartbeat: &mut HeartbeatCallback<'_>,
+        mut apply: impl FnMut(WalletBuildLeaseHeartbeat) -> AppliedHeartbeat,
+    ) {
+        let request = WalletBuildLeaseHeartbeatRequest::during_step(phase, self.lease, limit);
+        let renewed = heartbeat(request).and_then(|requested| {
+            let applied = apply(requested.bounded_to(limit));
+            self.lease = applied.lease;
+            applied
+                .outcome
+                .map_err(|error| name_expired_phase(error, phase))
+        });
+        if let Err(error) = renewed {
+            self.failure = Some(error);
+        }
+    }
+}
+
+fn lease_expiry_after(time: UnixTimestampMillis, duration: Duration) -> UnixTimestampMillis {
+    UnixTimestampMillis::new(
+        time.value()
+            .saturating_add(u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)),
+    )
 }
 
 /// Attaches the running phase to a lease expiry reported by the wallet store.
@@ -221,14 +393,107 @@ pub(crate) fn name_expired_phase(
     error
 }
 
+/// Controlled clock for deterministic lease tests.
+///
+/// Time moves only through [`SteppedClock::advance`]. While a step is
+/// supervised, each advance waits until the supervisor has checked at or after
+/// the new time, so every stretch of controlled time is observed by a check
+/// before the step continues, whatever the load on the machine.
+#[cfg(test)]
+pub(crate) struct SteppedClock {
+    state: Mutex<SteppedClockState>,
+    changed: Condvar,
+}
+
+#[cfg(test)]
+struct SteppedClockState {
+    now: u64,
+    checked_through: u64,
+    step_running: bool,
+    step_ended: bool,
+    checks: u64,
+}
+
+#[cfg(test)]
+impl SteppedClock {
+    pub(crate) const fn starting_at(now: UnixTimestampMillis) -> Self {
+        Self {
+            state: Mutex::new(SteppedClockState {
+                now: now.value(),
+                checked_through: now.value(),
+                step_running: false,
+                step_ended: false,
+                checks: 0,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    /// Moves time forward and, while a step runs, waits for a check to see it.
+    pub(crate) fn advance(&self, by: Duration) {
+        let mut state = self.state.lock();
+        state.now = lease_expiry_after(UnixTimestampMillis::new(state.now), by).value();
+        let target = state.now;
+        self.changed.notify_all();
+        while state.step_running && state.checked_through < target {
+            self.changed.wait(&mut state);
+        }
+    }
+
+    /// Returns how many checks the supervisor has finished.
+    pub(crate) fn checks(&self) -> u64 {
+        self.state.lock().checks
+    }
+}
+
+#[cfg(test)]
+impl LeaseClock for SteppedClock {
+    fn now(&self) -> UnixTimestampMillis {
+        UnixTimestampMillis::new(self.state.lock().now)
+    }
+
+    fn begin_step(&self) {
+        let mut state = self.state.lock();
+        state.step_running = true;
+        state.step_ended = false;
+        state.checked_through = state.now;
+    }
+
+    fn end_step(&self) {
+        let mut state = self.state.lock();
+        state.step_running = false;
+        state.step_ended = true;
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    fn wait_for_check(&self, _interval: Duration) -> bool {
+        let mut state = self.state.lock();
+        while !state.step_ended && state.now <= state.checked_through {
+            self.changed.wait(&mut state);
+        }
+        let check_due = !state.step_ended;
+        drop(state);
+        check_due
+    }
+
+    fn checked(&self, at: UnixTimestampMillis) {
+        let mut state = self.state.lock();
+        state.checked_through = state.checked_through.max(at.value());
+        state.checks += 1;
+        drop(state);
+        self.changed.notify_all();
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::{error::Error, path::Path, time::Instant};
+    use std::{error::Error, path::Path, sync::Arc};
 
     use tempfile::TempDir;
     use zinder_core::{
         BlockHash, BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest,
-        CanonicalBlockFactsSequenceDigestVersion, ChainEpochId, Network, UnixTimestampMillis,
+        CanonicalBlockFactsSequenceDigestVersion, ChainEpochId, Network,
     };
     use zinder_store::RocksDbResourceBudget;
     use zinder_wallet_projection::{
@@ -240,16 +505,20 @@ mod tests {
     use super::*;
     use crate::{RocksDbWalletBuildStore, store::RocksDbWalletBuilder};
 
-    const LEASE_DURATION: Duration = Duration::from_millis(400);
+    const LEASE_DURATION: Duration = Duration::from_hours(1);
+    const CHECK_INTERVAL: Duration = Duration::from_mins(15);
+    const START: UnixTimestampMillis = UnixTimestampMillis::new(1_000_000);
 
     struct HeldLease {
         _directory: TempDir,
         builder: RocksDbWalletBuilder,
         cleanup: FailedWalletBuildLeaseCleanup,
-        initial_expiry: UnixTimestampMillis,
+        clock: Arc<SteppedClock>,
+        progress: BuildProgress,
     }
 
     impl HeldLease {
+        /// Acquires a one-hour lease at [`START`] on a controlled clock.
         fn acquire() -> Result<Self, Box<dyn Error>> {
             let directory = TempDir::new()?;
             let path = directory.path().join("wallet");
@@ -263,8 +532,6 @@ mod tests {
                 ),
                 tip,
             );
-            let now = UnixTimestampMillis::now();
-            let initial_expiry = after(now, LEASE_DURATION);
             let build_store = RocksDbWalletBuildStore::create_fresh(
                 &path,
                 Network::ZcashRegtest,
@@ -276,40 +543,53 @@ mod tests {
                 WalletProjectionBuildOwner::from_bytes([0x55; 16]),
                 identity,
                 WalletProjectionRetainedEventAnchor::new(1),
-                initial_expiry,
+                at(LEASE_DURATION),
             );
-            let builder = RocksDbWalletBuilder::create_fresh(build_store, request, now)?;
-            let cleanup = cleanup_for(&path, now);
+            let builder = RocksDbWalletBuilder::create_fresh(build_store, request, START)?;
+            let cleanup = cleanup_for(&path);
             Ok(Self {
                 _directory: directory,
                 builder,
                 cleanup,
-                initial_expiry,
+                clock: Arc::new(SteppedClock::starting_at(START)),
+                progress: BuildProgress::new(),
             })
         }
     }
 
-    fn cleanup_for(path: &Path, now: UnixTimestampMillis) -> FailedWalletBuildLeaseCleanup {
+    fn stepped_supervision<'held>(
+        progress: &'held BuildProgress,
+        clock: &'held SteppedClock,
+    ) -> BuildSupervision<'held> {
+        BuildSupervision {
+            progress,
+            clock,
+            lease_duration: LEASE_DURATION,
+        }
+    }
+
+    fn cleanup_for(path: &Path) -> FailedWalletBuildLeaseCleanup {
         FailedWalletBuildLeaseCleanup::new(
             path,
             Network::ZcashRegtest,
             RocksDbResourceBudget::for_local_tests(),
-            now,
+            START,
         )
     }
 
-    fn after(now: UnixTimestampMillis, duration: Duration) -> UnixTimestampMillis {
-        UnixTimestampMillis::new(
-            now.value()
-                .saturating_add(u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)),
-        )
+    /// Returns the controlled time `elapsed` after [`START`].
+    fn at(elapsed: Duration) -> UnixTimestampMillis {
+        lease_expiry_after(START, elapsed)
     }
 
-    /// Renews to a full lease duration past the current clock, as the default does.
-    fn renewing_heartbeat(lease: WalletProjectionBuildLease) -> WalletBuildLeaseHeartbeat {
-        let now = UnixTimestampMillis::now();
-        let renew_until = after(now, LEASE_DURATION);
-        if renew_until > lease.expires_at() {
+    /// Renews to a full lease duration past the clock, as the default heartbeat does.
+    fn renewing_heartbeat(
+        clock: &SteppedClock,
+        request: WalletBuildLeaseHeartbeatRequest,
+    ) -> WalletBuildLeaseHeartbeat {
+        let now = clock.now();
+        let renew_until = lease_expiry_after(now, LEASE_DURATION);
+        if renew_until > request.lease().expires_at() {
             WalletBuildLeaseHeartbeat::renew(now, renew_until)
         } else {
             WalletBuildLeaseHeartbeat::at(now)
@@ -328,19 +608,18 @@ mod tests {
     }
 
     #[test]
-    fn a_phase_that_keeps_progressing_outlives_its_lease() -> Result<(), Box<dyn Error>> {
+    fn a_step_that_keeps_progressing_outlives_its_lease() -> Result<(), Box<dyn Error>> {
         let mut held = HeldLease::acquire()?;
-        let progress = BuildProgress::new();
-        let mut renewed_phases = Vec::new();
-        let mut heartbeat = |phase, lease| {
-            renewed_phases.push(phase);
-            Ok(renewing_heartbeat(lease))
+        let clock = Arc::clone(&held.clock);
+        let mut renewals = Vec::new();
+        let mut heartbeat = |request: WalletBuildLeaseHeartbeatRequest| {
+            renewals.push((request.phase(), request.renewal_limit()));
+            Ok(renewing_heartbeat(&clock, request))
         };
-        let phase_started = Instant::now();
+        let supervision = stepped_supervision(&held.progress, &held.clock);
 
         LeaseRenewal::new(
-            &progress,
-            LEASE_DURATION,
+            supervision,
             WalletBuildLeasePhase::CanonicalReplayInProgress,
             &mut heartbeat,
             &mut held.cleanup,
@@ -348,49 +627,52 @@ mod tests {
         .supervise(
             held.builder.lease(),
             || {
-                for _ in 0..60 {
-                    std::thread::sleep(Duration::from_millis(20));
-                    progress.record();
+                for _ in 0..12 {
+                    held.clock.advance(CHECK_INTERVAL);
+                    held.progress.record();
                 }
                 Ok(())
             },
             |requested| apply_to(&mut held.builder, requested),
         )?;
 
-        assert!(
-            phase_started.elapsed() > 2 * LEASE_DURATION,
-            "the phase must outlast the lease more than once"
+        // The step ran three lease durations. Each check after the first saw
+        // the unit finished in the previous interval and renewed to one
+        // duration past the previous check.
+        assert_eq!(held.clock.now(), at(3 * LEASE_DURATION));
+        let expected = (1..=11_u32)
+            .map(|check| {
+                (
+                    WalletBuildLeasePhase::CanonicalReplayInProgress,
+                    Some(at(check * CHECK_INTERVAL + LEASE_DURATION)),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(renewals, expected);
+        assert_eq!(
+            held.builder.lease().expires_at(),
+            at(11 * CHECK_INTERVAL + LEASE_DURATION)
         );
-        assert!(
-            renewed_phases.len() >= 3,
-            "renewed {} times",
-            renewed_phases.len()
-        );
-        assert!(
-            renewed_phases
-                .iter()
-                .all(|phase| *phase == WalletBuildLeasePhase::CanonicalReplayInProgress)
-        );
-        assert!(held.builder.lease().expires_at() > held.initial_expiry);
         held.builder
-            .heartbeat(WalletBuildLeaseHeartbeat::at(UnixTimestampMillis::now()))?;
+            .heartbeat(WalletBuildLeaseHeartbeat::at(held.clock.now()))?;
         Ok(())
     }
 
     #[test]
-    fn a_phase_that_stops_progressing_loses_its_lease_and_the_error_names_it()
+    fn a_stalled_step_loses_its_lease_one_duration_after_its_last_progress()
     -> Result<(), Box<dyn Error>> {
         let mut held = HeldLease::acquire()?;
-        let progress = BuildProgress::new();
+        let clock = Arc::clone(&held.clock);
         let mut renewals = 0_u32;
-        let mut heartbeat = |_, lease| {
+        let mut heartbeat = |request| {
             renewals += 1;
-            Ok(renewing_heartbeat(lease))
+            Ok(renewing_heartbeat(&clock, request))
         };
+        let last_progress = at(CHECK_INTERVAL);
+        let supervision = stepped_supervision(&held.progress, &held.clock);
 
         LeaseRenewal::new(
-            &progress,
-            LEASE_DURATION,
+            supervision,
             WalletBuildLeasePhase::CanonicalReplayInProgress,
             &mut heartbeat,
             &mut held.cleanup,
@@ -398,34 +680,41 @@ mod tests {
         .supervise(
             held.builder.lease(),
             || {
-                progress.record();
-                std::thread::sleep(3 * LEASE_DURATION);
+                held.clock.advance(CHECK_INTERVAL);
+                held.progress.record();
+                for _ in 0..8 {
+                    held.clock.advance(CHECK_INTERVAL);
+                }
                 Ok(())
             },
             |requested| apply_to(&mut held.builder, requested),
         )?;
 
-        assert!(
-            renewals <= 1,
-            "a hung phase was renewed {renewals} times; only its one finished unit may count"
+        // The unit finished just after the first check. The second check saw
+        // it and renewed to one duration past the first check, not past
+        // itself, so the stalled step's lease ends exactly one duration after
+        // its last progress instead of a quarter duration later.
+        assert_eq!(renewals, 1);
+        let expires_at = held.builder.lease().expires_at();
+        assert_eq!(
+            expires_at,
+            lease_expiry_after(last_progress, LEASE_DURATION)
         );
-        let lease_expiry = held.builder.lease().expires_at();
-        assert!(lease_expiry < UnixTimestampMillis::now());
         let expired = held
             .builder
-            .heartbeat(WalletBuildLeaseHeartbeat::at(UnixTimestampMillis::now()))
+            .heartbeat(WalletBuildLeaseHeartbeat::at(expires_at))
             .map_err(|error| {
                 name_expired_phase(error, WalletBuildLeasePhase::CanonicalReplayComplete)
             });
         let Err(RocksDbWalletError::WalletProjectionBuildLeaseExpiredDuringPhase {
             phase,
-            expires_at,
+            expires_at: reported_expiry,
         }) = expired
         else {
             return Err(format!("expected a named expiry, got {expired:?}").into());
         };
         assert_eq!(phase, "canonical replay and projection staging");
-        assert_eq!(expires_at, lease_expiry);
+        assert_eq!(reported_expiry, expires_at);
         assert!(
             RocksDbWalletError::WalletProjectionBuildLeaseExpiredDuringPhase { phase, expires_at }
                 .to_string()
@@ -437,16 +726,15 @@ mod tests {
     #[test]
     fn a_stuck_first_unit_is_not_renewed_before_any_progress() -> Result<(), Box<dyn Error>> {
         let mut held = HeldLease::acquire()?;
-        let progress = BuildProgress::new();
         let mut renewals = 0_u32;
-        let mut heartbeat = |_, lease| {
+        let mut heartbeat = |_| {
             renewals += 1;
-            Ok(renewing_heartbeat(lease))
+            Err(RocksDbWalletError::ProjectionBuildCancelled)
         };
+        let supervision = stepped_supervision(&held.progress, &held.clock);
 
         LeaseRenewal::new(
-            &progress,
-            LEASE_DURATION,
+            supervision,
             WalletBuildLeasePhase::ColdValidationInProgress,
             &mut heartbeat,
             &mut held.cleanup,
@@ -454,94 +742,79 @@ mod tests {
         .supervise(
             held.builder.lease(),
             || {
-                std::thread::sleep(2 * LEASE_DURATION);
+                for _ in 0..8 {
+                    held.clock.advance(CHECK_INTERVAL);
+                }
                 Ok(())
             },
             |requested| apply_to(&mut held.builder, requested),
         )?;
 
+        assert_eq!(held.clock.checks(), 8);
         assert_eq!(renewals, 0);
-        assert_eq!(held.builder.lease().expires_at(), held.initial_expiry);
+        assert_eq!(held.builder.lease().expires_at(), at(LEASE_DURATION));
         Ok(())
     }
 
     #[test]
-    fn a_unit_finished_as_the_phase_starts_renews_the_lease() -> Result<(), Box<dyn Error>> {
+    fn a_unit_recorded_before_the_worker_first_runs_renews_the_lease() -> Result<(), Box<dyn Error>>
+    {
         let mut held = HeldLease::acquire()?;
-        let progress = BuildProgress::new();
+        let clock = Arc::clone(&held.clock);
         let mut renewals = 0_u32;
-        let mut heartbeat = |_, lease| {
+        let mut heartbeat = |request| {
             renewals += 1;
-            Ok(renewing_heartbeat(lease))
+            Ok(renewing_heartbeat(&clock, request))
         };
-
-        LeaseRenewal::new(
-            &progress,
-            LEASE_DURATION,
+        // Start the step a check after the lease, so a renewal from the
+        // baseline extends it.
+        held.clock.advance(CHECK_INTERVAL);
+        let supervision = stepped_supervision(&held.progress, &held.clock);
+        let renewal = LeaseRenewal::new(
+            supervision,
             WalletBuildLeasePhase::CanonicalReplayInProgress,
             &mut heartbeat,
             &mut held.cleanup,
-        )
-        .supervise(
+        );
+        // Stands in for a worker that finishes a unit before the supervisor
+        // first runs. The baseline was read when the renewal was created, so
+        // a supervisor that read it only after starting the worker would miss
+        // this unit every time.
+        held.progress.record();
+
+        renewal.supervise(
             held.builder.lease(),
             || {
-                progress.record();
-                std::thread::sleep(LEASE_DURATION / 2);
+                held.clock.advance(CHECK_INTERVAL);
                 Ok(())
             },
             |requested| apply_to(&mut held.builder, requested),
         )?;
 
         assert_eq!(renewals, 1);
-        assert!(held.builder.lease().expires_at() > held.initial_expiry);
-        Ok(())
-    }
-
-    #[test]
-    fn a_finished_phase_returns_without_waiting_for_the_next_check() -> Result<(), Box<dyn Error>> {
-        let mut held = HeldLease::acquire()?;
-        let progress = BuildProgress::new();
-        let mut heartbeat = |_, lease| Ok(renewing_heartbeat(lease));
-        let started = Instant::now();
-
-        LeaseRenewal::new(
-            &progress,
-            Duration::from_hours(1),
-            WalletBuildLeasePhase::ColdValidationInProgress,
-            &mut heartbeat,
-            &mut held.cleanup,
-        )
-        .supervise(
-            held.builder.lease(),
-            || {
-                progress.record();
-                Ok(())
-            },
-            |requested| apply_to(&mut held.builder, requested),
-        )?;
-
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "a 15-minute check interval delayed a finished phase by {:?}",
-            started.elapsed()
+        assert_eq!(
+            held.builder.lease().expires_at(),
+            at(CHECK_INTERVAL + LEASE_DURATION)
         );
         Ok(())
     }
 
     #[test]
-    fn a_failed_renewal_stops_renewing_and_fails_the_phase_once_it_finishes()
-    -> Result<(), Box<dyn Error>> {
+    fn a_declined_renewal_is_asked_for_again_at_the_next_check() -> Result<(), Box<dyn Error>> {
         let mut held = HeldLease::acquire()?;
-        let progress = BuildProgress::new();
-        let mut renewals = 0_u32;
-        let mut heartbeat = |_, _| {
-            renewals += 1;
-            Err(RocksDbWalletError::ProjectionBuildCancelled)
+        let clock = Arc::clone(&held.clock);
+        let mut requests = Vec::new();
+        let mut heartbeat = |request: WalletBuildLeaseHeartbeatRequest| {
+            requests.push(request.renewal_limit());
+            if requests.len() == 1 {
+                return Ok(WalletBuildLeaseHeartbeat::at(clock.now()));
+            }
+            Ok(renewing_heartbeat(&clock, request))
         };
+        let supervision = stepped_supervision(&held.progress, &held.clock);
 
-        let outcome = LeaseRenewal::new(
-            &progress,
-            LEASE_DURATION,
+        LeaseRenewal::new(
+            supervision,
             WalletBuildLeasePhase::CanonicalReplayInProgress,
             &mut heartbeat,
             &mut held.cleanup,
@@ -549,9 +822,94 @@ mod tests {
         .supervise(
             held.builder.lease(),
             || {
-                for _ in 0..30 {
-                    std::thread::sleep(Duration::from_millis(20));
-                    progress.record();
+                held.clock.advance(CHECK_INTERVAL);
+                held.progress.record();
+                held.clock.advance(CHECK_INTERVAL);
+                held.clock.advance(CHECK_INTERVAL);
+                held.clock.advance(CHECK_INTERVAL);
+                Ok(())
+            },
+            |requested| apply_to(&mut held.builder, requested),
+        )?;
+
+        // The second check saw the unit and the heartbeat declined. The third
+        // check saw no new unit but still owed the renewal, asked again with
+        // the same limit, and renewed; the fourth owed nothing.
+        let limit = Some(lease_expiry_after(at(CHECK_INTERVAL), LEASE_DURATION));
+        assert_eq!(requests, vec![limit, limit]);
+        assert_eq!(held.builder.lease().expires_at(), limit.ok_or("no limit")?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_renewal_declined_until_the_lease_expires_fails_the_step_naming_it()
+    -> Result<(), Box<dyn Error>> {
+        let mut held = HeldLease::acquire()?;
+        let clock = Arc::clone(&held.clock);
+        let mut requests = 0_u32;
+        let mut heartbeat = |_| {
+            requests += 1;
+            Ok(WalletBuildLeaseHeartbeat::at(clock.now()))
+        };
+        let supervision = stepped_supervision(&held.progress, &held.clock);
+
+        let outcome = LeaseRenewal::new(
+            supervision,
+            WalletBuildLeasePhase::ColdValidationInProgress,
+            &mut heartbeat,
+            &mut held.cleanup,
+        )
+        .supervise(
+            held.builder.lease(),
+            || {
+                for _ in 0..8 {
+                    held.clock.advance(CHECK_INTERVAL);
+                    held.progress.record();
+                }
+                Ok(())
+            },
+            |requested| apply_to(&mut held.builder, requested),
+        );
+
+        // Checks two and three were declined while the lease lasted. The
+        // fourth ran at the expiry, where the lease no longer admits a
+        // heartbeat, and no renewal was asked for after it.
+        assert_eq!(requests, 3);
+        let Err(RocksDbWalletError::WalletProjectionBuildLeaseExpiredDuringPhase {
+            phase,
+            expires_at,
+        }) = outcome
+        else {
+            return Err(format!("expected a named expiry, got {outcome:?}").into());
+        };
+        assert_eq!(phase, "flush, cold reopen, and row validation");
+        assert_eq!(expires_at, at(LEASE_DURATION));
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_renewal_stops_renewing_and_fails_the_step_once_it_finishes()
+    -> Result<(), Box<dyn Error>> {
+        let mut held = HeldLease::acquire()?;
+        let mut renewals = 0_u32;
+        let mut heartbeat = |_| {
+            renewals += 1;
+            Err(RocksDbWalletError::ProjectionBuildCancelled)
+        };
+        let supervision = stepped_supervision(&held.progress, &held.clock);
+
+        let outcome = LeaseRenewal::new(
+            supervision,
+            WalletBuildLeasePhase::CanonicalReplayInProgress,
+            &mut heartbeat,
+            &mut held.cleanup,
+        )
+        .supervise(
+            held.builder.lease(),
+            || {
+                for _ in 0..3 {
+                    held.clock.advance(CHECK_INTERVAL);
+                    held.progress.record();
                 }
                 Ok(())
             },
@@ -567,15 +925,14 @@ mod tests {
     }
 
     #[test]
-    fn a_failing_phase_reports_its_own_error_before_a_renewal_failure() -> Result<(), Box<dyn Error>>
+    fn a_failing_step_reports_its_own_error_before_a_renewal_failure() -> Result<(), Box<dyn Error>>
     {
         let mut held = HeldLease::acquire()?;
-        let progress = BuildProgress::new();
-        let mut heartbeat = |_, _| Err(RocksDbWalletError::ProjectionBuildCancelled);
+        let mut heartbeat = |_| Err(RocksDbWalletError::ProjectionBuildCancelled);
+        let supervision = stepped_supervision(&held.progress, &held.clock);
 
         let outcome: Result<(), _> = LeaseRenewal::new(
-            &progress,
-            LEASE_DURATION,
+            supervision,
             WalletBuildLeasePhase::CanonicalReplayInProgress,
             &mut heartbeat,
             &mut held.cleanup,
@@ -583,9 +940,9 @@ mod tests {
         .supervise(
             held.builder.lease(),
             || {
-                for _ in 0..10 {
-                    std::thread::sleep(Duration::from_millis(20));
-                    progress.record();
+                for _ in 0..3 {
+                    held.clock.advance(CHECK_INTERVAL);
+                    held.progress.record();
                 }
                 Err(RocksDbWalletError::EmptyCanonicalHistory)
             },
@@ -597,5 +954,30 @@ mod tests {
             Err(RocksDbWalletError::EmptyCanonicalHistory)
         ));
         Ok(())
+    }
+
+    #[test]
+    fn the_wall_clock_wakes_its_supervisor_when_the_step_ends() {
+        let clock = SystemLeaseClock::default();
+        clock.begin_step();
+        let check_due = std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| clock.wait_for_check(LEASE_DURATION));
+            clock.end_step();
+            waiter.join()
+        });
+
+        // A supervisor that missed the end would sleep for the whole hour, and
+        // the test runner would stop the test.
+        assert!(matches!(check_due, Ok(false)));
+    }
+
+    #[test]
+    fn the_wall_clock_checks_again_once_its_interval_passes() {
+        let clock = SystemLeaseClock::default();
+        clock.begin_step();
+
+        assert!(clock.wait_for_check(Duration::from_millis(1)));
+        clock.end_step();
+        assert!(!clock.wait_for_check(LEASE_DURATION));
     }
 }

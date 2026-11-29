@@ -48,7 +48,8 @@ use crate::{
     WalletColdValidationPhaseDurations, WalletTransitionFootprint,
     build_lock::WalletBuildLock,
     lease_renewal::{
-        AppliedHeartbeat, BuildProgress, LeaseRenewal, record_progress_every_interval,
+        AppliedHeartbeat, BuildProgress, LeaseRenewal, record_progress,
+        record_progress_every_interval,
     },
     projection_load::PreparedWalletProjectionLoad,
 };
@@ -702,10 +703,42 @@ impl RocksDbWalletBuilder {
         )
     }
 
-    /// Ingests seven externally prepared SST families while the store is BUILDING.
-    pub(crate) fn ingest_projection_ssts(
-        &self,
+    /// Ingests seven externally prepared SST families while `renewal` keeps
+    /// the build lease alive.
+    ///
+    /// Each family is ingested a few files per call, and every call records
+    /// progress, so a long ingestion renews the lease while it moves files.
+    /// Each renewal applies to this store's own control record.
+    pub(crate) fn ingest_projection_ssts_renewing_lease(
+        &mut self,
         prepared: &mut PreparedWalletProjectionLoad,
+        progress: Option<&BuildProgress>,
+        renewal: LeaseRenewal<'_>,
+    ) -> Result<(), RocksDbWalletError> {
+        self.require_ingestion_plan(prepared)?;
+        let families = std::mem::take(&mut prepared.families);
+        let Self {
+            bounded_open,
+            control,
+            lease,
+            ..
+        } = self;
+        renewal.supervise(
+            *lease,
+            || ingest_projection_families(bounded_open, families, progress),
+            |requested| {
+                let outcome = apply_build_lease_heartbeat(bounded_open, control, lease, requested);
+                AppliedHeartbeat {
+                    lease: *lease,
+                    outcome,
+                }
+            },
+        )
+    }
+
+    fn require_ingestion_plan(
+        &self,
+        prepared: &PreparedWalletProjectionLoad,
     ) -> Result<(), RocksDbWalletError> {
         let WalletProjectionBuildState::Building(plan) = &self.control.build_state else {
             return Err(RocksDbWalletError::AdmissionChanged {
@@ -719,23 +752,6 @@ impl RocksDbWalletBuilder {
             return Err(RocksDbWalletError::AdmissionChanged {
                 reason: "prepared projection differs from the BUILDING plan",
             });
-        }
-        for family in std::mem::take(&mut prepared.families) {
-            if family.paths.is_empty() {
-                continue;
-            }
-            let column_family = column_family(&self.bounded_open, family.name)?;
-            let mut options = IngestExternalFileOptions::default();
-            options.set_move_files(true);
-            options.set_snapshot_consistency(true);
-            options.set_allow_global_seqno(false);
-            options.set_allow_blocking_flush(false);
-            self.bounded_open
-                .db
-                .ingest_external_file_cf_opts(&column_family, &options, family.paths)
-                .map_err(|source| {
-                    RocksDbWalletError::rocksdb("wallet projection external SST ingestion", source)
-                })?;
         }
         Ok(())
     }
@@ -2313,6 +2329,41 @@ fn authorize_active_lease(
     Ok(persisted)
 }
 
+/// SST files one ingestion call moves into a family.
+///
+/// A family's files hold disjoint, ascending key ranges, so ingesting them a
+/// few at a time places every file exactly as one call would, and a build can
+/// record progress between calls.
+const SST_FILES_PER_INGESTION: usize = 16;
+
+fn ingest_projection_families(
+    bounded_open: &BoundedRocksDbOpen,
+    families: Vec<crate::projection_load::PreparedWalletColumnFamily>,
+    progress: Option<&BuildProgress>,
+) -> Result<(), RocksDbWalletError> {
+    let mut options = IngestExternalFileOptions::default();
+    options.set_move_files(true);
+    options.set_snapshot_consistency(true);
+    options.set_allow_global_seqno(false);
+    options.set_allow_blocking_flush(false);
+    for family in families {
+        if family.paths.is_empty() {
+            continue;
+        }
+        let column_family = column_family(bounded_open, family.name)?;
+        for files in family.paths.chunks(SST_FILES_PER_INGESTION) {
+            bounded_open
+                .db
+                .ingest_external_file_cf_opts(&column_family, &options, files.to_vec())
+                .map_err(|source| {
+                    RocksDbWalletError::rocksdb("wallet projection external SST ingestion", source)
+                })?;
+            record_progress(progress);
+        }
+    }
+    Ok(())
+}
+
 fn apply_build_lease_heartbeat(
     bounded_open: &BoundedRocksDbOpen,
     control: &mut WalletStoreControlRecord,
@@ -2726,6 +2777,7 @@ struct ValidatedBlockHashTable {
 fn validate_block_hash_rows(
     bounded_open: &BoundedRocksDbOpen,
     evidence: &WalletProjectionReadyEvidence,
+    progress: Option<&BuildProgress>,
 ) -> Result<ValidatedBlockHashTable, RocksDbWalletError> {
     let family = column_family(bounded_open, BLOCK_HASH_BY_HEIGHT_COLUMN_FAMILY)?;
     let mut digest = WalletProjectionDigestBuilder::new();
@@ -2774,6 +2826,7 @@ fn validate_block_hash_rows(
             &value_bytes,
         )?;
         count = increment_validation_count(count, "block hash row count overflow")?;
+        record_progress_every_interval(progress, count);
     }
     let Some(first_h) = first_height else {
         return Err(RocksDbWalletError::AdmissionChanged {
@@ -2818,7 +2871,7 @@ fn validate_ready_rows_by_readback(
         config.max_accounted_reorg_undo_bytes,
     )?);
     let readback_started = Instant::now();
-    let block_hash_table = validate_block_hash_rows(bounded_open, evidence)?;
+    let block_hash_table = validate_block_hash_rows(bounded_open, evidence, config.progress)?;
     let ConcurrentFamilyReadback {
         mut digest,
         utxo_summary,
@@ -2855,6 +2908,7 @@ fn validate_ready_rows_by_readback(
         evidence.settled_tip,
         evidence.source_sequence_digest,
         &expected_undo.undo_by_height,
+        config.progress,
     )?;
     let reorg_undo_readback = phase_started.elapsed();
 
@@ -3033,7 +3087,7 @@ fn validate_ready_rows_by_semantic_rederivation(
 ) -> Result<(), RocksDbWalletError> {
     let counts = evidence.row_counts;
     require_address_index_covers_unspent_outputs(&counts)?;
-    let block_hash_table = validate_block_hash_rows(bounded_open, evidence)?;
+    let block_hash_table = validate_block_hash_rows(bounded_open, evidence, None)?;
     let mut sorters = AddressDerivationSorters {
         index: VariableValueSorter::<ADDRESS_UNSPENT_KEY_BYTES>::new(
             config.staging_path,
@@ -3096,6 +3150,7 @@ fn validate_ready_rows_by_semantic_rederivation(
         evidence.settled_tip,
         evidence.source_sequence_digest,
         &expected_undo.undo_by_height,
+        None,
     )?;
     require_ready_evidence_matches_rows(digest, evidence, &utxo_summary)
 }
@@ -4077,6 +4132,7 @@ fn validate_reorg_undo_rows(
     settled_tip: zinder_core::BlockId,
     ready_source_sequence_digest: CanonicalBlockFactsSequenceDigest,
     expected_by_height: &BTreeMap<u32, ExpectedReorgUndoEffects>,
+    progress: Option<&BuildProgress>,
 ) -> Result<(), RocksDbWalletError> {
     let family = column_family(bounded_open, REORG_UNDO_COLUMN_FAMILY)?;
     let first_height = u64::from(settled_tip.height.value()).checked_add(1).ok_or(
@@ -4151,6 +4207,7 @@ fn validate_reorg_undo_rows(
             .ok_or(RocksDbWalletError::AdmissionChanged {
                 reason: "reorg undo row count overflow",
             })?;
+        record_progress_every_interval(progress, count);
         previous_block = undo.block;
         previous_source_sequence_digest = Some(undo.source_sequence_digest_after);
         last_undo = Some(undo);
@@ -4197,7 +4254,10 @@ fn validation_read_options() -> ReadOptions {
 
 #[cfg(test)]
 mod tests {
-    use std::error::Error;
+    use std::{
+        error::Error,
+        sync::{Arc, atomic::AtomicU64},
+    };
 
     use rust_rocksdb::statistics::Ticker;
     use tempfile::TempDir;
@@ -4214,7 +4274,11 @@ mod tests {
     };
 
     use super::*;
-    use crate::{WalletBuildLeasePhase, build::FailedWalletBuildLeaseCleanup};
+    use crate::{
+        WalletBuildLeaseHeartbeatRequest, WalletBuildLeasePhase,
+        build::FailedWalletBuildLeaseCleanup,
+        lease_renewal::{BuildSupervision, LeaseClock, SteppedClock},
+    };
 
     const TEST_VALIDATION_SORT_MEMORY_BYTES: u64 = 16 * 1024 * 1024;
     const TEST_VALIDATION_TEMPORARY_FILE_BYTES: u64 = 256 * 1024 * 1024;
@@ -4291,6 +4355,74 @@ mod tests {
                 assert!(sst.file_bytes < 512 * 72 / 2, "{name}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn ingestion_moves_a_familys_files_a_batch_at_a_time_and_records_each_batch()
+    -> Result<(), Box<dyn Error>> {
+        let temporary = TempDir::new()?;
+        let builder = fresh_builder(
+            temporary.path().join("wallet"),
+            Network::ZcashRegtest,
+            source_position(),
+            1,
+            RocksDbResourceBudget::for_local_tests(),
+        )?;
+        let staging = temporary.path().join("staging");
+        fs::create_dir(&staging)?;
+        let options = builder.column_family_options();
+        let mut writer = zinder_rocksdb_bulk_load::OrderedSstWriter::new(
+            &staging,
+            "block-hash",
+            options.for_bulk_sst(WalletProjectionRowFamily::BlockHashByHeight),
+            64,
+        )?;
+        let row_count = 40_u32;
+        for height in 0..row_count {
+            writer.put(&height.to_be_bytes(), &[0x5a; 64])?;
+        }
+        let files = writer.finish()?;
+        let file_count = files.paths.len();
+        assert!(
+            file_count > 2 * SST_FILES_PER_INGESTION,
+            "{file_count} files"
+        );
+        let records = Arc::new(AtomicU64::new(0));
+        let progress = {
+            let records = Arc::clone(&records);
+            BuildProgress::observed_by(move |_| {
+                records.fetch_add(1, Ordering::Relaxed);
+            })
+        };
+
+        ingest_projection_families(
+            builder.test_bounded_open(),
+            vec![crate::projection_load::PreparedWalletColumnFamily {
+                name: BLOCK_HASH_BY_HEIGHT_COLUMN_FAMILY,
+                paths: files.paths,
+            }],
+            Some(&progress),
+        )?;
+
+        assert_eq!(
+            records.load(Ordering::Relaxed),
+            u64::try_from(file_count.div_ceil(SST_FILES_PER_INGESTION))?
+        );
+        let family = column_family(
+            builder.test_bounded_open(),
+            BLOCK_HASH_BY_HEIGHT_COLUMN_FAMILY,
+        )?;
+        let ingested = builder
+            .test_bounded_open()
+            .db
+            .iterator_cf(&family, IteratorMode::Start)
+            .map(|row| row.map(|(key, _)| key))
+            .collect::<Result<Vec<_>, _>>()?;
+        let expected = (0..row_count)
+            .map(|height| height.to_be_bytes().to_vec().into_boxed_slice())
+            .collect::<Vec<_>>();
+        assert_eq!(ingested, expected);
         Ok(())
     }
 
@@ -5388,7 +5520,8 @@ mod tests {
         let builder = cold_store_for(&wallet_path, &fixture)?;
         let (cold, _) = builder.reopen_for_validation()?;
         let progress = BuildProgress::new();
-        let mut heartbeat = |_, _| Err(RocksDbWalletError::ProjectionBuildCancelled);
+        let clock = SteppedClock::starting_at(UnixTimestampMillis::new(0));
+        let mut heartbeat = |_| Err(RocksDbWalletError::ProjectionBuildCancelled);
         let mut cleanup = FailedWalletBuildLeaseCleanup::new(
             &wallet_path,
             network,
@@ -5403,29 +5536,35 @@ mod tests {
                 ..validation_config()
             },
             LeaseRenewal::new(
-                &progress,
-                Duration::from_secs(60),
+                BuildSupervision {
+                    progress: &progress,
+                    clock: &clock,
+                    lease_duration: COLD_VALIDATION_LEASE,
+                },
                 WalletBuildLeasePhase::ColdValidationInProgress,
                 &mut heartbeat,
                 &mut cleanup,
             ),
         )?;
 
+        assert_eq!(clock.checks(), 0);
         let published = validated.publish_ready_at(UnixTimestampMillis::new(1))?;
         assert_eq!(published.ready_evidence(), &evidence);
         Ok(())
     }
 
-    const COLD_VALIDATION_LEASE: Duration = Duration::from_millis(600);
+    const COLD_VALIDATION_LEASE: Duration = Duration::from_hours(1);
+    const COLD_VALIDATION_START: UnixTimestampMillis = UnixTimestampMillis::new(1_000_000);
 
     /// A valid cold store with enough rows for its readback to record progress
-    /// several times, held under a [`COLD_VALIDATION_LEASE`] from the current clock.
+    /// several times, held under a [`COLD_VALIDATION_LEASE`] from
+    /// [`COLD_VALIDATION_START`] on a controlled clock.
     struct LeasedColdStore {
         _directory: TempDir,
         cold: ColdRocksDbWalletBuild,
         evidence: WalletProjectionReadyEvidence,
         cleanup: FailedWalletBuildLeaseCleanup,
-        initial_expiry: UnixTimestampMillis,
+        clock: Arc<SteppedClock>,
     }
 
     impl LeasedColdStore {
@@ -5440,8 +5579,6 @@ mod tests {
             let (fixture, evidence) = fixture_for_transactions(false, &transaction_ids)?;
             let directory = TempDir::new()?;
             let wallet_path = directory.path().join("wallet");
-            let now = UnixTimestampMillis::now();
-            let initial_expiry = lease_until(now, COLD_VALIDATION_LEASE);
             let build_store = RocksDbWalletBuildStore::create_fresh(
                 &wallet_path,
                 Network::ZcashRegtest,
@@ -5451,8 +5588,8 @@ mod tests {
             )?;
             let builder = RocksDbWalletBuilder::create_fresh(
                 build_store,
-                test_lease_request_until(initial_expiry),
-                now,
+                test_lease_request_until(lease_until(COLD_VALIDATION_START, COLD_VALIDATION_LEASE)),
+                COLD_VALIDATION_START,
             )?;
             load_semantic_validation_fixture(&builder, &fixture)?;
             let (cold, _) = builder.reopen_for_validation()?;
@@ -5460,14 +5597,25 @@ mod tests {
                 &wallet_path,
                 Network::ZcashRegtest,
                 RocksDbResourceBudget::for_local_tests(),
-                now,
+                COLD_VALIDATION_START,
             );
             Ok(Self {
                 _directory: directory,
                 cold,
                 evidence,
                 cleanup,
-                initial_expiry,
+                clock: Arc::new(SteppedClock::starting_at(COLD_VALIDATION_START)),
+            })
+        }
+
+        /// Progress whose every record takes an eighth of the lease, one
+        /// record at a time.
+        fn paced_progress(&self) -> BuildProgress {
+            let clock = Arc::clone(&self.clock);
+            let one_at_a_time = parking_lot::Mutex::new(());
+            BuildProgress::observed_by(move |_| {
+                let _turn = one_at_a_time.lock();
+                clock.advance(COLD_VALIDATION_LEASE / 8);
             })
         }
     }
@@ -5482,20 +5630,21 @@ mod tests {
     #[test]
     fn cold_validation_longer_than_the_lease_renews_it_and_publishes_ready()
     -> Result<(), Box<dyn Error>> {
+        let leased = LeasedColdStore::create()?;
+        let progress = leased.paced_progress();
         let LeasedColdStore {
             _directory,
             cold,
             evidence,
             mut cleanup,
-            initial_expiry,
-        } = LeasedColdStore::create()?;
-        let progress = BuildProgress::with_record_delay(Duration::from_millis(200), u64::MAX);
+            clock,
+        } = leased;
         let mut renewed_phases = Vec::new();
-        let mut heartbeat = |phase, lease: WalletProjectionBuildLease| {
-            renewed_phases.push(phase);
-            let now = UnixTimestampMillis::now();
+        let mut heartbeat = |request: WalletBuildLeaseHeartbeatRequest| {
+            renewed_phases.push(request.phase());
+            let now = clock.now();
             let renew_until = lease_until(now, COLD_VALIDATION_LEASE);
-            Ok(if renew_until > lease.expires_at() {
+            Ok(if renew_until > request.lease().expires_at() {
                 WalletBuildLeaseHeartbeat::renew(now, renew_until)
             } else {
                 WalletBuildLeaseHeartbeat::at(now)
@@ -5510,17 +5659,20 @@ mod tests {
                 ..validation_config()
             },
             LeaseRenewal::new(
-                &progress,
-                COLD_VALIDATION_LEASE,
+                BuildSupervision {
+                    progress: &progress,
+                    clock: &*clock,
+                    lease_duration: COLD_VALIDATION_LEASE,
+                },
                 WalletBuildLeasePhase::ColdValidationInProgress,
                 &mut heartbeat,
                 &mut cleanup,
             ),
         )?;
 
-        let promotion_now = UnixTimestampMillis::now();
+        let promotion_now = clock.now();
         assert!(
-            promotion_now > initial_expiry,
+            promotion_now > lease_until(COLD_VALIDATION_START, COLD_VALIDATION_LEASE),
             "cold validation must outlast the lease it started with"
         );
         assert!(
@@ -5540,16 +5692,17 @@ mod tests {
 
     #[test]
     fn a_failed_cold_validation_renewal_leaves_nothing_to_publish() -> Result<(), Box<dyn Error>> {
+        let leased = LeasedColdStore::create()?;
+        let progress = leased.paced_progress();
         let LeasedColdStore {
             _directory,
             cold,
             evidence,
             mut cleanup,
-            ..
-        } = LeasedColdStore::create()?;
-        let progress = BuildProgress::with_record_delay(Duration::from_millis(200), u64::MAX);
+            clock,
+        } = leased;
         let mut renewals = 0_u32;
-        let mut heartbeat = |_, _| {
+        let mut heartbeat = |_| {
             renewals += 1;
             Err(RocksDbWalletError::ProjectionBuildCancelled)
         };
@@ -5562,8 +5715,11 @@ mod tests {
                 ..validation_config()
             },
             LeaseRenewal::new(
-                &progress,
-                COLD_VALIDATION_LEASE,
+                BuildSupervision {
+                    progress: &progress,
+                    clock: &*clock,
+                    lease_duration: COLD_VALIDATION_LEASE,
+                },
                 WalletBuildLeasePhase::ColdValidationInProgress,
                 &mut heartbeat,
                 &mut cleanup,

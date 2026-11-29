@@ -49,7 +49,7 @@ use zinder_wallet_projection::{
 use zinder_wallet_rocksdb::{
     RocksDbWalletBuildOptions, RocksDbWalletBuildStore, RocksDbWalletError,
     RocksDbWalletFollowingStore, RocksDbWalletStore, WalletBuildLeaseHeartbeat,
-    WalletBuildLeasePhase, WalletProjectionBuildLeaseExecution,
+    WalletBuildLeaseHeartbeatRequest, WalletBuildLeasePhase, WalletProjectionBuildLeaseExecution,
     build_wallet_from_canonical_with_lease_and_heartbeat,
 };
 
@@ -554,7 +554,8 @@ async fn project_wallet(
         let mut canonical_lease = canonical_lease;
         let mut shutdown_at_heartbeat = false;
         let mut heartbeat =
-            |phase, wallet_lease: zinder_wallet_projection::WalletProjectionBuildLease| {
+            |request: WalletBuildLeaseHeartbeatRequest| {
+                let phase = request.phase();
                 if build_cancel.is_cancelled() {
                     shutdown_at_heartbeat = true;
                     return Err(
@@ -562,7 +563,10 @@ async fn project_wallet(
                     );
                 }
                 let now = UnixTimestampMillis::now();
-                let renew_until = lease_expiry(now, lease_duration);
+                // While a step runs, the build bounds its renewal by the
+                // step's last progress; the retention lease follows the same
+                // bound so it lapses with the build lease.
+                let renew_until = request.bounded_expiry(lease_expiry(now, lease_duration));
                 // Before READY promotion, renew even when the freshly computed
                 // expiry happens to equal the current one. The writer uses this
                 // RPC to prove that the exact retained build anchor is still
@@ -615,7 +619,7 @@ async fn project_wallet(
                         );
                     })?;
                 }
-                if is_strict_lease_extension(renew_until, wallet_lease.expires_at()) {
+                if is_strict_lease_extension(renew_until, request.lease().expires_at()) {
                     Ok(WalletBuildLeaseHeartbeat::renew(now, renew_until))
                 } else {
                     Ok(WalletBuildLeaseHeartbeat::at(now))

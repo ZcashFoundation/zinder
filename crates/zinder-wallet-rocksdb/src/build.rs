@@ -28,7 +28,10 @@ use zinder_wallet_projection::{
 use crate::{
     RocksDbWalletBuildStore, RocksDbWalletError, RocksDbWalletStore,
     build_lock::WalletBuildLock,
-    lease_renewal::{AppliedHeartbeat, BuildProgress, LeaseRenewal, name_expired_phase},
+    lease_renewal::{
+        AppliedHeartbeat, BuildProgress, BuildSupervision, LeaseClock, LeaseRenewal,
+        SystemLeaseClock, name_expired_phase,
+    },
     projection_load::{
         DEFAULT_CANONICAL_SCAN_CHUNK_BLOCKS, PreparedWalletProjectionLoad,
         WalletProjectionLoadConfig, write_projection_ssts_from_source,
@@ -72,17 +75,20 @@ pub trait WalletProjectionReplaySource: Sync {
 
 /// Observable point at which a long-running fixed-tip build may renew its lease.
 ///
-/// Most points are phase boundaries. The two `InProgress` points repeat while a
-/// long phase runs, and only while that phase reports progress, so a healthy
-/// phase never outlasts its lease and a stalled one still does.
+/// Most points are phase boundaries. The `InProgress` points repeat while a
+/// long step runs, and only while that step records progress, so a healthy
+/// step never outlasts its lease and a stalled one still does.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WalletBuildLeasePhase {
     /// The empty BUILDING store and initial lease are durable.
     Initialized,
-    /// Canonical replay and projection staging are running and making progress.
+    /// Canonical replay, sorting, and projection staging are running and
+    /// making progress.
     CanonicalReplayInProgress,
     /// The authenticated canonical replay scan and staged rows are complete.
     CanonicalReplayComplete,
+    /// Staged SST files are being ingested into the BUILDING store.
+    ProjectionRowIngestionInProgress,
     /// Generated projection SSTs are durably ingested into the BUILDING store.
     ProjectionRowsLoaded,
     /// Cold row validation is running and making progress.
@@ -100,18 +106,98 @@ pub enum WalletBuildLeasePhase {
 
 impl WalletBuildLeasePhase {
     /// Names the build work that runs up to this point, for operator-facing errors.
-    pub(crate) const fn running_phase(self) -> &'static str {
+    #[must_use]
+    pub const fn running_phase(self) -> &'static str {
         match self {
             Self::Initialized => "store initialization",
             Self::CanonicalReplayInProgress | Self::CanonicalReplayComplete => {
                 "canonical replay and projection staging"
             }
-            Self::ProjectionRowsLoaded => "projection row ingestion",
+            Self::ProjectionRowIngestionInProgress | Self::ProjectionRowsLoaded => {
+                "projection row ingestion"
+            }
             Self::ColdValidationInProgress | Self::ColdValidationComplete => {
                 "flush, cold reopen, and row validation"
             }
             Self::BeforePromotion => "READY promotion",
         }
+    }
+
+    /// Returns whether this point repeats while a step runs, rather than
+    /// marking the end of a phase.
+    #[must_use]
+    pub const fn is_in_progress(self) -> bool {
+        matches!(
+            self,
+            Self::CanonicalReplayInProgress
+                | Self::ProjectionRowIngestionInProgress
+                | Self::ColdValidationInProgress
+        )
+    }
+}
+
+/// What a build asks its caller's heartbeat for at one lease point.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WalletBuildLeaseHeartbeatRequest {
+    phase: WalletBuildLeasePhase,
+    lease: WalletProjectionBuildLease,
+    renewal_limit: Option<UnixTimestampMillis>,
+}
+
+impl WalletBuildLeaseHeartbeatRequest {
+    pub(crate) const fn at_boundary(
+        phase: WalletBuildLeasePhase,
+        lease: WalletProjectionBuildLease,
+    ) -> Self {
+        Self {
+            phase,
+            lease,
+            renewal_limit: None,
+        }
+    }
+
+    pub(crate) const fn during_step(
+        phase: WalletBuildLeasePhase,
+        lease: WalletProjectionBuildLease,
+        renewal_limit: UnixTimestampMillis,
+    ) -> Self {
+        Self {
+            phase,
+            lease,
+            renewal_limit: Some(renewal_limit),
+        }
+    }
+
+    /// Returns the build point that asks.
+    #[must_use]
+    pub const fn phase(self) -> WalletBuildLeasePhase {
+        self.phase
+    }
+
+    /// Returns the build lease as the build holds it now.
+    #[must_use]
+    pub const fn lease(self) -> WalletProjectionBuildLease {
+        self.lease
+    }
+
+    /// Returns the latest expiry the build accepts from this heartbeat.
+    ///
+    /// While a step runs, the build asks only when it owes a renewal, and the
+    /// limit is one lease duration past a clock reading taken before the
+    /// step's latest recorded progress. The build cuts a longer renewal back to
+    /// the limit; a caller that renews leases of its own beside the build
+    /// lease cuts them back the same way, with [`Self::bounded_expiry`]. A
+    /// phase boundary has no limit.
+    #[must_use]
+    pub const fn renewal_limit(self) -> Option<UnixTimestampMillis> {
+        self.renewal_limit
+    }
+
+    /// Returns `desired`, cut back to [`Self::renewal_limit`] when there is one.
+    #[must_use]
+    pub fn bounded_expiry(self, desired: UnixTimestampMillis) -> UnixTimestampMillis {
+        self.renewal_limit
+            .map_or(desired, |limit| desired.min(limit))
     }
 }
 
@@ -156,8 +242,9 @@ impl WalletProjectionBuildLeaseExecution {
 
     /// Returns how long the build asked its lease to last from the initial clock.
     ///
-    /// The build renews the lease to this duration past each heartbeat clock
-    /// reading, and checks for progress four times per duration.
+    /// While a step runs, the build checks for progress four times per
+    /// duration and renews the lease to at most this duration past its last
+    /// check before the progress it saw.
     pub(crate) const fn requested_lease_duration(self) -> Duration {
         Duration::from_millis(
             self.lease_request
@@ -197,6 +284,14 @@ impl WalletBuildLeaseHeartbeat {
     #[must_use]
     pub const fn renew_until(self) -> Option<UnixTimestampMillis> {
         self.renew_until
+    }
+
+    /// Cuts the requested extension back to `limit`.
+    pub(crate) fn bounded_to(self, limit: UnixTimestampMillis) -> Self {
+        Self {
+            now: self.now,
+            renew_until: self.renew_until.map(|renew_until| renew_until.min(limit)),
+        }
     }
 }
 
@@ -767,11 +862,11 @@ where
 {
     let execution = WalletProjectionBuildLeaseExecution::new(lease_request, now);
     let lease_duration = execution.requested_lease_duration();
-    let mut default_heartbeat = |_: WalletBuildLeasePhase, lease: WalletProjectionBuildLease| {
+    let mut default_heartbeat = |request: WalletBuildLeaseHeartbeatRequest| {
         let now = UnixTimestampMillis::now();
         Ok(default_build_lease_heartbeat(
             now,
-            lease.expires_at(),
+            request.lease().expires_at(),
             lease_duration,
         ))
     };
@@ -786,12 +881,21 @@ where
 
 /// Builds and publishes a fresh wallet store with caller-controlled lease heartbeats.
 ///
-/// The callback runs at every [`WalletBuildLeasePhase`] boundary. While canonical
-/// replay or cold validation runs, it also runs about four times per requested
-/// lease duration, but only when the phase finished work since the previous
-/// call. A phase that stops making progress is not renewed, so it loses its
-/// lease within one lease duration. Each step that reports no progress, such as
-/// ingesting the staged SST files, must finish within the lease duration.
+/// The callback runs at every [`WalletBuildLeasePhase`] boundary. While
+/// canonical replay, SST ingestion, or cold validation runs, the build checks
+/// for recorded progress four times per requested lease duration. A check that
+/// owes a renewal calls the callback, and the build renews to at most one lease
+/// duration past its previous check, a time before the progress it saw. A build
+/// that stops recording progress therefore loses its lease no later than one
+/// lease duration after its last record. A step that records nothing, such as
+/// the flush and cold reopen before validation, must finish within about three
+/// quarters of a duration.
+///
+/// While a step runs, a callback that returns [`WalletBuildLeaseHeartbeat::at`]
+/// declines the renewal for now, and the build asks again at its next check
+/// for as long as the current lease lasts. A callback error stops renewals and
+/// fails the build once the running step finishes. At a phase boundary, any
+/// callback error fails the build at once.
 ///
 /// The callback supplies the time used for lease admission and READY promotion,
 /// and may extend the lease without reopening the wallet primary while the
@@ -806,8 +910,7 @@ pub fn build_wallet_from_canonical_with_lease_and_heartbeat<Source, Heartbeat>(
 where
     Source: WalletProjectionReplaySource + ?Sized,
     Heartbeat: FnMut(
-        WalletBuildLeasePhase,
-        zinder_wallet_projection::WalletProjectionBuildLease,
+        WalletBuildLeaseHeartbeatRequest,
     ) -> Result<WalletBuildLeaseHeartbeat, RocksDbWalletError>,
 {
     build_wallet_observing_progress(
@@ -815,7 +918,11 @@ where
         wallet_path,
         options,
         execution,
-        (heartbeat, &BuildProgress::new()),
+        (
+            heartbeat,
+            &BuildProgress::new(),
+            &SystemLeaseClock::default(),
+        ),
     )
 }
 
@@ -828,17 +935,20 @@ pub(crate) fn build_wallet_observing_progress<Source, Heartbeat>(
     wallet_path: impl AsRef<Path>,
     options: RocksDbWalletBuildOptions,
     execution: WalletProjectionBuildLeaseExecution,
-    (heartbeat, progress): (&mut Heartbeat, &BuildProgress),
+    (heartbeat, progress, clock): (&mut Heartbeat, &BuildProgress, &dyn LeaseClock),
 ) -> Result<RocksDbWalletBuildOutcome, RocksDbWalletError>
 where
     Source: WalletProjectionReplaySource + ?Sized,
     Heartbeat: FnMut(
-        WalletBuildLeasePhase,
-        zinder_wallet_projection::WalletProjectionBuildLease,
+        WalletBuildLeaseHeartbeatRequest,
     ) -> Result<WalletBuildLeaseHeartbeat, RocksDbWalletError>,
 {
     let lease_request = execution.lease_request();
-    let lease_duration = execution.requested_lease_duration();
+    let supervision = BuildSupervision {
+        progress,
+        clock,
+        lease_duration: execution.requested_lease_duration(),
+    };
     let now = execution.initial_now();
     let total_started = Instant::now();
     if options.accumulator_hashing_workers.get() > MAX_ACCUMULATOR_HASHING_WORKERS {
@@ -883,7 +993,10 @@ where
     lease_cleanup.arm(builder.lease(), now);
 
     let build_result = (|| -> Result<RocksDbWalletBuildOutcome, RocksDbWalletError> {
-        let initialized_heartbeat = heartbeat(WalletBuildLeasePhase::Initialized, builder.lease())?;
+        let initialized_heartbeat = heartbeat(WalletBuildLeaseHeartbeatRequest::at_boundary(
+            WalletBuildLeasePhase::Initialized,
+            builder.lease(),
+        ))?;
         if let Err(error) = builder.heartbeat(initialized_heartbeat) {
             lease_cleanup.arm(builder.lease(), initialized_heartbeat.now());
             return Err(name_expired_phase(
@@ -895,8 +1008,7 @@ where
 
         let column_family_options = builder.column_family_options();
         let mut prepared = LeaseRenewal::new(
-            progress,
-            lease_duration,
+            supervision,
             WalletBuildLeasePhase::CanonicalReplayInProgress,
             &mut *heartbeat,
             &mut lease_cleanup,
@@ -934,10 +1046,10 @@ where
                 }
             },
         )?;
-        let replay_heartbeat = heartbeat(
+        let replay_heartbeat = heartbeat(WalletBuildLeaseHeartbeatRequest::at_boundary(
             WalletBuildLeasePhase::CanonicalReplayComplete,
             builder.lease(),
-        )?;
+        ))?;
         if let Err(error) = builder.heartbeat(replay_heartbeat) {
             lease_cleanup.arm(builder.lease(), replay_heartbeat.now());
             return Err(name_expired_phase(
@@ -970,10 +1082,21 @@ where
         let sst_file_count = prepared.sst_file_count;
 
         let phase_started = Instant::now();
-        builder.ingest_projection_ssts(&mut prepared)?;
+        builder.ingest_projection_ssts_renewing_lease(
+            &mut prepared,
+            Some(progress),
+            LeaseRenewal::new(
+                supervision,
+                WalletBuildLeasePhase::ProjectionRowIngestionInProgress,
+                &mut *heartbeat,
+                &mut lease_cleanup,
+            ),
+        )?;
         let row_load = phase_started.elapsed();
-        let loaded_heartbeat =
-            heartbeat(WalletBuildLeasePhase::ProjectionRowsLoaded, builder.lease())?;
+        let loaded_heartbeat = heartbeat(WalletBuildLeaseHeartbeatRequest::at_boundary(
+            WalletBuildLeasePhase::ProjectionRowsLoaded,
+            builder.lease(),
+        ))?;
         if let Err(error) = builder.heartbeat(loaded_heartbeat) {
             lease_cleanup.arm(builder.lease(), loaded_heartbeat.now());
             return Err(name_expired_phase(
@@ -997,8 +1120,7 @@ where
                 progress: Some(progress),
             },
             LeaseRenewal::new(
-                progress,
-                lease_duration,
+                supervision,
                 WalletBuildLeasePhase::ColdValidationInProgress,
                 &mut *heartbeat,
                 &mut lease_cleanup,
@@ -1006,10 +1128,10 @@ where
         )?;
         let cold_validation = phase_started.elapsed();
         let validation_evidence = validated.validation_evidence();
-        let validated_heartbeat = heartbeat(
+        let validated_heartbeat = heartbeat(WalletBuildLeaseHeartbeatRequest::at_boundary(
             WalletBuildLeasePhase::ColdValidationComplete,
             validated.lease(),
-        )?;
+        ))?;
         if let Err(error) = validated.heartbeat(validated_heartbeat) {
             lease_cleanup.arm(validated.lease(), validated_heartbeat.now());
             return Err(name_expired_phase(
@@ -1021,8 +1143,10 @@ where
         staging.remove()?;
 
         let phase_started = Instant::now();
-        let promotion_heartbeat =
-            heartbeat(WalletBuildLeasePhase::BeforePromotion, validated.lease())?;
+        let promotion_heartbeat = heartbeat(WalletBuildLeaseHeartbeatRequest::at_boundary(
+            WalletBuildLeasePhase::BeforePromotion,
+            validated.lease(),
+        ))?;
         let promotion_now = promotion_heartbeat.now();
         if let Err(error) = validated.heartbeat(promotion_heartbeat) {
             lease_cleanup.arm(validated.lease(), promotion_now);
@@ -1331,28 +1455,33 @@ mod tests {
 
     #[test]
     fn expiry_error_names_the_work_that_runs_up_to_each_lease_point() {
-        let names = [
+        let phases = [
             WalletBuildLeasePhase::Initialized,
             WalletBuildLeasePhase::CanonicalReplayInProgress,
             WalletBuildLeasePhase::CanonicalReplayComplete,
+            WalletBuildLeasePhase::ProjectionRowIngestionInProgress,
             WalletBuildLeasePhase::ProjectionRowsLoaded,
             WalletBuildLeasePhase::ColdValidationInProgress,
             WalletBuildLeasePhase::ColdValidationComplete,
             WalletBuildLeasePhase::BeforePromotion,
-        ]
-        .map(WalletBuildLeasePhase::running_phase);
+        ];
 
         assert_eq!(
-            names,
+            phases.map(WalletBuildLeasePhase::running_phase),
             [
                 "store initialization",
                 "canonical replay and projection staging",
                 "canonical replay and projection staging",
                 "projection row ingestion",
+                "projection row ingestion",
                 "flush, cold reopen, and row validation",
                 "flush, cold reopen, and row validation",
                 "READY promotion",
             ]
+        );
+        assert_eq!(
+            phases.map(WalletBuildLeasePhase::is_in_progress),
+            [false, true, false, true, false, true, false, false]
         );
     }
 

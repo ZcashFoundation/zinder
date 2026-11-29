@@ -18,8 +18,8 @@ use tempfile::{Builder as TemporaryDirectoryBuilder, TempDir};
 #[cfg(test)]
 use super::MAX_MERGE_FAN_IN;
 use super::{
-    BulkLoadError, MIN_MERGE_FAN_IN, effective_merge_fan_in, path_unavailable,
-    validate_merge_fan_in,
+    BulkLoadError, BulkLoadProgress, IgnoredProgress, MIN_MERGE_FAN_IN, ProgressTally,
+    effective_merge_fan_in, path_unavailable, validate_merge_fan_in,
 };
 
 const VALUE_LENGTH_BYTES: u64 = 8;
@@ -1131,7 +1131,8 @@ fn merge_group_with_budget<const KEY_LEN: usize>(
     })?;
     let output_file_bytes = input_file_bytes;
     temporary_files.reserve(output_file_bytes)?;
-    let merge_outcome = merge_run_group::<KEY_LEN>(&input_runs, &output_path, merge_fan_in);
+    let merge_outcome =
+        merge_run_group::<KEY_LEN>(&input_runs, &output_path, merge_fan_in, &IgnoredProgress);
     if let Err(source) = merge_outcome {
         discard_reserved_file(&output_path, temporary_files, output_file_bytes)?;
         return Err(source);
@@ -1450,6 +1451,7 @@ fn merge_run_group<const KEY_LEN: usize>(
     input_runs: &[RunFile],
     output_path: &Path,
     merge_fan_in: usize,
+    progress: &dyn BulkLoadProgress,
 ) -> Result<(), BulkLoadError> {
     validate_merge_fan_in(merge_fan_in)?;
     if input_runs.len() > merge_fan_in {
@@ -1470,6 +1472,7 @@ fn merge_run_group<const KEY_LEN: usize>(
     let output =
         File::create(output_path).map_err(|source| path_unavailable(output_path, source))?;
     let mut writer = BufWriter::new(output);
+    let mut tally = ProgressTally::new(progress);
     while let Some(Reverse((key, reader_index, value_len))) = heads.pop() {
         writer
             .write_all(&key)
@@ -1486,10 +1489,13 @@ fn merge_run_group<const KEY_LEN: usize>(
         {
             heads.push(Reverse((next.key, reader_index, next.value_len)));
         }
+        tally.record_written();
     }
     writer
         .flush()
-        .map_err(|source| path_unavailable(output_path, source))
+        .map_err(|source| path_unavailable(output_path, source))?;
+    tally.report();
+    Ok(())
 }
 
 fn read_run_head<const KEY_LEN: usize>(
@@ -2549,6 +2555,15 @@ impl<const KEY_LEN: usize> ShardedKeyPrefixSorter<KEY_LEN> {
     /// Flushes remaining staged records in all shards and merges runs down to
     /// each shard's safe concurrent merge fan-in.
     pub fn finish(self) -> Result<ShardedSortedVariableValues<KEY_LEN>, BulkLoadError> {
+        self.finish_with_progress(&IgnoredProgress)
+    }
+
+    /// Runs [`Self::finish`] and reports each record the final flush and the
+    /// merge passes write to `progress`.
+    pub fn finish_with_progress(
+        self,
+        progress: &dyn BulkLoadProgress,
+    ) -> Result<ShardedSortedVariableValues<KEY_LEN>, BulkLoadError> {
         let shards_usize = usize::try_from(self.shard_count.get())
             .map_err(|_| BulkLoadError::invalid("shard count exceeds platform usize::MAX"))?;
         let total_fan_in = effective_merge_fan_in();
@@ -2572,7 +2587,7 @@ impl<const KEY_LEN: usize> ShardedKeyPrefixSorter<KEY_LEN> {
                 "sharded sort exceeds active merge file-descriptor fan-in",
             ));
         }
-        self.finish_with_per_shard_merge_fan_in(per_shard_fan_in)
+        self.finish_with_per_shard_merge_fan_in(per_shard_fan_in, progress)
     }
 
     /// Flushes remaining staged records in all shards and merges runs using an
@@ -2582,9 +2597,12 @@ impl<const KEY_LEN: usize> ShardedKeyPrefixSorter<KEY_LEN> {
     /// from [`active_merge_fan_in`](crate::active_merge_fan_in) once earlier
     /// phase run readers have closed, preserving global descriptor limits across
     /// all shards (`per_shard_fan_in * shard_count <= MAX_MERGE_FAN_IN`).
+    /// Each record the final flush and the merge passes write is reported to
+    /// `progress`.
     pub fn finish_with_per_shard_merge_fan_in(
         self,
         per_shard_fan_in: usize,
+        progress: &dyn BulkLoadProgress,
     ) -> Result<ShardedSortedVariableValues<KEY_LEN>, BulkLoadError> {
         validate_merge_fan_in(per_shard_fan_in)?;
         let shards_usize = usize::try_from(self.shard_count.get())
@@ -2610,6 +2628,7 @@ impl<const KEY_LEN: usize> ShardedKeyPrefixSorter<KEY_LEN> {
             per_shard_fan_in,
             max_accounted,
             temporary_files,
+            progress,
         )?;
         let peak_accounted_memory_bytes = self.memory.peak_bytes();
         let peak_temporary_file_bytes = self.temporary_files.peak_bytes();
@@ -2965,8 +2984,14 @@ impl<const KEY_LEN: usize> ShardedKeyPrefixSorter<KEY_LEN> {
     ) -> Result<(), BulkLoadError> {
         let spill_started = Instant::now();
         let workspace_path = self.workspaces[shard_idx].path();
-        let run = write_batch_to_run(workspace_path, run_index, batch, &self.temporary_files)
-            .map_err(BulkLoadError::temporary_file_limit_before_finish)?;
+        let run = write_batch_to_run(
+            workspace_path,
+            run_index,
+            batch,
+            &self.temporary_files,
+            &IgnoredProgress,
+        )
+        .map_err(BulkLoadError::temporary_file_limit_before_finish)?;
         let elapsed = spill_started.elapsed();
         let mut partition = self.partitions[shard_idx].lock();
         partition.record_flushed_run(run, elapsed)
@@ -3082,6 +3107,7 @@ fn write_batch_to_run<const KEY_LEN: usize>(
     run_index: u64,
     mut batch: PartitionBatch<KEY_LEN>,
     temporary_files: &SharedTempFileBudget,
+    progress: &dyn BulkLoadProgress,
 ) -> Result<RunFile, BulkLoadError> {
     batch.staged_records.sort_unstable_by_key(|left| left.key);
     let mut run_file_bytes = 0_u64;
@@ -3093,7 +3119,7 @@ fn write_batch_to_run<const KEY_LEN: usize>(
     }
     temporary_files.reserve_initial_run(run_file_bytes)?;
     let path = workspace_path.join(format!("run-{run_index:08}.bin"));
-    if let Err(source) = write_sorted_records_file(&path, &batch) {
+    if let Err(source) = write_sorted_records_file(&path, &batch, progress) {
         let _ignored = remove_temporary_file(&path);
         let _ignored_release = temporary_files.release_initial_run(run_file_bytes);
         return Err(source);
@@ -3108,9 +3134,11 @@ fn write_batch_to_run<const KEY_LEN: usize>(
 fn write_sorted_records_file<const KEY_LEN: usize>(
     path: &Path,
     batch: &PartitionBatch<KEY_LEN>,
+    progress: &dyn BulkLoadProgress,
 ) -> Result<(), BulkLoadError> {
     let file = File::create(path).map_err(|source| path_unavailable(path, source))?;
     let mut writer = BufWriter::new(file);
+    let mut tally = ProgressTally::new(progress);
     for record in &batch.staged_records {
         let encoded_value = batch
             .encoded_values
@@ -3123,10 +3151,13 @@ fn write_sorted_records_file<const KEY_LEN: usize>(
             .and_then(|()| writer.write_all(&value_len.to_be_bytes()))
             .and_then(|()| writer.write_all(encoded_value))
             .map_err(|source| path_unavailable(path, source))?;
+        tally.record_written();
     }
     writer
         .flush()
-        .map_err(|source| path_unavailable(path, source))
+        .map_err(|source| path_unavailable(path, source))?;
+    tally.report();
+    Ok(())
 }
 
 fn write_single_record_run<const KEY_LEN: usize>(
@@ -3299,23 +3330,26 @@ fn finish_partition_phases<const KEY_LEN: usize>(
     per_shard_fan_in: usize,
     max_accounted: u64,
     temporary_files: &SharedTempFileBudget,
+    progress: &dyn BulkLoadProgress,
 ) -> Result<Vec<FlushedPartitionOutput<KEY_LEN>>, BulkLoadError> {
     if shards_input.len() == 1 {
         return shards_input
             .into_iter()
             .map(|(workspace, mut partition)| {
-                let tail_flush = flush_tail_batch(&workspace, &mut partition, temporary_files)?;
+                let tail_flush =
+                    flush_tail_batch(&workspace, &mut partition, temporary_files, progress)?;
                 merge_and_open_partition(
                     workspace,
                     partition,
                     tail_flush,
                     (per_shard_fan_in, max_accounted, temporary_files),
+                    progress,
                 )
             })
             .collect();
     }
     let flushed_shards = run_scoped_partition_phase(shards_input, |(workspace, mut partition)| {
-        let tail_flush = flush_tail_batch(&workspace, &mut partition, temporary_files)?;
+        let tail_flush = flush_tail_batch(&workspace, &mut partition, temporary_files, progress)?;
         Ok((workspace, partition, tail_flush))
     })?;
     run_scoped_partition_phase(flushed_shards, |(workspace, partition, tail_flush)| {
@@ -3324,6 +3358,7 @@ fn finish_partition_phases<const KEY_LEN: usize>(
             partition,
             tail_flush,
             (per_shard_fan_in, max_accounted, temporary_files),
+            progress,
         )
     })
 }
@@ -3333,6 +3368,7 @@ fn merge_and_open_partition<const KEY_LEN: usize>(
     partition: PartitionState<KEY_LEN>,
     final_run_flush_duration: Duration,
     budget: (usize, u64, &SharedTempFileBudget),
+    progress: &dyn BulkLoadProgress,
 ) -> Result<FlushedPartitionOutput<KEY_LEN>, BulkLoadError> {
     let (per_shard_fan_in, max_accounted, temporary_files) = budget;
     let (runs, merge_pass_count, merge_duration) = merge_partition_runs::<KEY_LEN>(
@@ -3340,6 +3376,7 @@ fn merge_and_open_partition<const KEY_LEN: usize>(
         temporary_files,
         partition.runs,
         per_shard_fan_in,
+        progress,
     )?;
     let final_run_file_bytes = runs.iter().try_fold(0_u64, |sum, run| {
         sum.checked_add(run.file_bytes)
@@ -3388,6 +3425,7 @@ fn flush_tail_batch<const KEY_LEN: usize>(
     workspace: &TempDir,
     partition: &mut PartitionState<KEY_LEN>,
     temporary_files: &SharedTempFileBudget,
+    progress: &dyn BulkLoadProgress,
 ) -> Result<Duration, BulkLoadError> {
     let flush_started = Instant::now();
     if partition.staging.is_empty() {
@@ -3395,7 +3433,13 @@ fn flush_tail_batch<const KEY_LEN: usize>(
     }
     let run_index = partition.allocate_run_index()?;
     let batch = std::mem::take(&mut partition.staging);
-    let run = write_batch_to_run(workspace.path(), run_index, batch, temporary_files)?;
+    let run = write_batch_to_run(
+        workspace.path(),
+        run_index,
+        batch,
+        temporary_files,
+        progress,
+    )?;
     partition.runs.push(run);
     partition.initial_run_count = partition
         .initial_run_count
@@ -3409,6 +3453,7 @@ fn merge_partition_runs<const KEY_LEN: usize>(
     temporary_files: &SharedTempFileBudget,
     mut runs: Vec<RunFile>,
     per_shard_fan_in: usize,
+    progress: &dyn BulkLoadProgress,
 ) -> Result<(Vec<RunFile>, u64, Duration), BulkLoadError> {
     let mut merge_pass_count = 0_u64;
     let merge_started = Instant::now();
@@ -3417,8 +3462,11 @@ fn merge_partition_runs<const KEY_LEN: usize>(
             workspace_path,
             temporary_files,
             runs,
-            merge_pass_count,
-            per_shard_fan_in,
+            MergePassBudget {
+                pass_count: merge_pass_count,
+                fan_in: per_shard_fan_in,
+            },
+            progress,
         )?;
         merge_pass_count = merge_pass_count
             .checked_add(1)
@@ -3436,9 +3484,10 @@ fn sharded_merge_pass<const KEY_LEN: usize>(
     workspace_path: &Path,
     temporary_files: &SharedTempFileBudget,
     runs: Vec<RunFile>,
-    pass_count: u64,
-    fan_in: usize,
+    pass: MergePassBudget,
+    progress: &dyn BulkLoadProgress,
 ) -> Result<Vec<RunFile>, BulkLoadError> {
+    let MergePassBudget { pass_count, fan_in } = pass;
     validate_merge_fan_in(fan_in)?;
     let mut pending = runs.into_iter();
     let mut merged = Vec::new();
@@ -3458,6 +3507,7 @@ fn sharded_merge_pass<const KEY_LEN: usize>(
                 group,
                 output_path,
                 fan_in,
+                progress,
             )?);
         }
         group_index = group_index
@@ -3472,13 +3522,16 @@ fn sharded_merge_group<const KEY_LEN: usize>(
     input_runs: Vec<RunFile>,
     output_path: PathBuf,
     merge_fan_in: usize,
+    progress: &dyn BulkLoadProgress,
 ) -> Result<RunFile, BulkLoadError> {
     let input_file_bytes = input_runs.iter().try_fold(0_u64, |sum, run| {
         sum.checked_add(run.file_bytes)
             .ok_or_else(|| BulkLoadError::invalid("merged sharded run bytes exceed u64::MAX"))
     })?;
     temporary_files.reserve(input_file_bytes)?;
-    if let Err(source) = merge_run_group::<KEY_LEN>(&input_runs, &output_path, merge_fan_in) {
+    if let Err(source) =
+        merge_run_group::<KEY_LEN>(&input_runs, &output_path, merge_fan_in, progress)
+    {
         let _ignored = remove_temporary_file(&output_path);
         let _ignored_release = temporary_files.release(input_file_bytes);
         return Err(source);
@@ -3565,6 +3618,7 @@ pub(super) fn one_record_memory_limit_bytes<const KEY_LEN: usize>(value_len: usi
 mod tests {
     use std::io::{Seek, SeekFrom};
 
+    use super::super::{PROGRESS_REPORT_RECORDS, RecordedProgress};
     use super::*;
     use tempfile::TempDir;
 
@@ -4578,6 +4632,98 @@ mod tests {
             }
         }
         assert_eq!(drained, entry_count);
+        Ok(())
+    }
+
+    #[test]
+    fn a_merge_reports_the_records_it_writes_in_bounded_batches()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let mut runs = Vec::new();
+        for (run_index, record_count) in [1_000_u16, 1_000, 500].into_iter().enumerate() {
+            let path = dir.path().join(format!("run-{run_index}.bin"));
+            let mut bytes = Vec::new();
+            for index in 0..record_count {
+                bytes.extend_from_slice(&index.to_be_bytes());
+                bytes.extend_from_slice(&1_u64.to_be_bytes());
+                bytes.push(u8::try_from(run_index)?);
+            }
+            fs::write(&path, &bytes)?;
+            runs.push(RunFile {
+                path,
+                file_bytes: u64::try_from(bytes.len())?,
+            });
+        }
+        let progress = RecordedProgress::default();
+
+        merge_run_group::<2>(&runs, &dir.path().join("merged.bin"), 3, &progress)?;
+
+        assert_eq!(
+            progress.reports(),
+            [PROGRESS_REPORT_RECORDS, PROGRESS_REPORT_RECORDS, 452]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_sharded_finish_reports_its_final_flush_in_bounded_batches()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let sorter = ShardedKeyPrefixSorter::<4>::new(
+            dir.path(),
+            "flush-progress",
+            NonZeroU32::MIN,
+            16 * 1024 * 1024,
+            16 * 1024 * 1024,
+        )?;
+        for index in 0..(2 * PROGRESS_REPORT_RECORDS + 17) {
+            sorter.push(u32::try_from(index)?.to_be_bytes(), &[0x44; 8])?;
+        }
+        let progress = RecordedProgress::default();
+
+        let finished = sorter.finish_with_progress(&progress)?;
+
+        assert_eq!(finished.evidence().initial_run_count, 1);
+        assert_eq!(
+            progress.reports(),
+            [PROGRESS_REPORT_RECORDS, PROGRESS_REPORT_RECORDS, 17]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_sharded_finish_reports_every_record_its_merge_passes_write()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let sorter = ShardedKeyPrefixSorter::<4>::new(
+            dir.path(),
+            "merge-progress",
+            NonZeroU32::MIN,
+            one_record_memory_limit::<4>(12) * 2,
+            1_024_000,
+        )?;
+        let record_count = 40_u32;
+        for index in 0..record_count {
+            sorter.push(index.to_be_bytes(), &[0x33; 12])?;
+        }
+        let progress = RecordedProgress::default();
+
+        let finished = sorter.finish_with_per_shard_merge_fan_in(2, &progress)?;
+
+        // Records spilled while pushing reach a report only through a merge
+        // pass, and the first pass merges every spilled run, so the reports
+        // cover every record at least once.
+        assert!(finished.evidence().merge_pass_count >= 2);
+        let reports = progress.reports();
+        assert!(
+            reports.iter().sum::<u64>() >= u64::from(record_count),
+            "reports: {reports:?}"
+        );
+        assert!(
+            reports
+                .iter()
+                .all(|records| (1..=PROGRESS_REPORT_RECORDS).contains(records))
+        );
         Ok(())
     }
 

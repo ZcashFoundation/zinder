@@ -41,7 +41,7 @@ use crate::{
     RocksDbWalletError, WalletProjectionReplaySource, WalletSecondaryRowDerivationPhaseDurations,
     WalletSstWriteDurations,
     accumulator_hashing::ConstructionAccumulators,
-    lease_renewal::{BuildProgress, PROGRESS_RECORD_INTERVAL, record_progress},
+    lease_renewal::{BuildProgress, PROGRESS_RECORD_INTERVAL, bulk_load_progress, record_progress},
     store::{
         BLOCK_HASH_BY_HEIGHT_COLUMN_FAMILY, REORG_UNDO_COLUMN_FAMILY,
         TRANSPARENT_ADDRESS_BALANCE_COLUMN_FAMILY, TRANSPARENT_ADDRESS_TRANSACTION_COLUMN_FAMILY,
@@ -1248,6 +1248,7 @@ fn finish_canonical_scan(
     outcome: CanonicalScanOutcome,
     outpoint_sorter: ShardedKeyPrefixSorter<OUTPOINT_EVENT_KEY_BYTES>,
     block_hash_sink: BlockHashStageSink<'_>,
+    progress: Option<&BuildProgress>,
 ) -> Result<CompletedCanonicalScan, RocksDbWalletError> {
     let block_hash = block_hash_sink.finish()?;
     // Measure canonical_scan after flushing block_hash_by_height SSTs and
@@ -1255,7 +1256,7 @@ fn finish_canonical_scan(
     // untimed gap before outpoint_sort begins.
     let canonical_scan = outcome.scan_started.elapsed();
     let phase_started = Instant::now();
-    let sorted_outpoints = outpoint_sorter.finish()?;
+    let sorted_outpoints = outpoint_sorter.finish_with_progress(bulk_load_progress(progress))?;
     let outpoint_sort_evidence = sorted_outpoints.evidence();
     let outpoint_sort_durations = sorted_outpoints.durations();
     let outpoint_sort = phase_started.elapsed();
@@ -1339,6 +1340,7 @@ fn scan_canonical_replay_serial(
         },
         outpoint_sorter,
         block_hash_sink,
+        config.progress,
     )
 }
 
@@ -1422,6 +1424,7 @@ fn scan_canonical_replay_parallel(
         },
         outpoint_sorter,
         block_hash_sink,
+        config.progress,
     )
 }
 
@@ -2838,7 +2841,8 @@ fn run_address_index_branch_inner(
         merge_fan_in,
     } = budget;
     let sort_started = Instant::now();
-    let sorted_rows = sorter.finish_with_per_shard_merge_fan_in(merge_fan_in)?;
+    let sorted_rows = sorter
+        .finish_with_per_shard_merge_fan_in(merge_fan_in, bulk_load_progress(config.progress))?;
     let sort_evidence = sorted_rows.evidence();
     let sort_durations = sorted_rows.durations();
     let sort_duration = sort_started.elapsed();
@@ -2919,7 +2923,8 @@ fn run_address_transaction_branch(
         merge_fan_in,
     } = hashing_budget;
     let sort_started = Instant::now();
-    let sorted_rows = match sorter.finish_with_per_shard_merge_fan_in(merge_fan_in) {
+    let progress = bulk_load_progress(config.progress);
+    let sorted_rows = match sorter.finish_with_per_shard_merge_fan_in(merge_fan_in, progress) {
         Ok(finished_rows) => finished_rows,
         Err(error) => {
             aborted.store(true, Ordering::Release);
@@ -3534,12 +3539,13 @@ fn ordered_writer<'options>(
 /// The time covers each row's encoding, file rotation, and the final file
 /// close, so the build can separate SST writing from the drain that feeds it.
 /// Every row of the derivation phase passes through here, so it also reports
-/// that phase's progress.
+/// that phase's progress, counting rows the SST file writer has taken rather
+/// than rows a pipelined writer still holds in its queue.
 struct TimedSstWriter<'options> {
     writer: OrderedSstWriter<'options>,
     write_duration: Duration,
     progress: Option<&'options BuildProgress>,
-    rows_since_progress_record: u64,
+    written_rows_at_last_record: u64,
 }
 
 impl<'options> TimedSstWriter<'options> {
@@ -3551,7 +3557,7 @@ impl<'options> TimedSstWriter<'options> {
             writer,
             write_duration: Duration::ZERO,
             progress,
-            rows_since_progress_record: 0,
+            written_rows_at_last_record: 0,
         }
     }
 
@@ -3559,9 +3565,10 @@ impl<'options> TimedSstWriter<'options> {
         let started = Instant::now();
         let outcome = self.writer.put(key, encoded_value);
         self.write_duration = self.write_duration.saturating_add(started.elapsed());
-        self.rows_since_progress_record += 1;
-        if self.rows_since_progress_record >= PROGRESS_RECORD_INTERVAL {
-            self.rows_since_progress_record = 0;
+        let written_rows = self.writer.written_row_count();
+        if written_rows.saturating_sub(self.written_rows_at_last_record) >= PROGRESS_RECORD_INTERVAL
+        {
+            self.written_rows_at_last_record = written_rows;
             record_progress(self.progress);
         }
         outcome
@@ -3679,7 +3686,7 @@ fn add_counter(counter: u64, delta: u64) -> Result<u64, RocksDbWalletError> {
 
 #[cfg(test)]
 mod tests {
-    use std::{error::Error, path::Path};
+    use std::{error::Error, path::Path, sync::Arc};
 
     use rust_rocksdb::Cache;
     use tempfile::TempDir;
@@ -3695,14 +3702,20 @@ mod tests {
     use zinder_rocksdb_bulk_load::BulkLoadError;
     use zinder_store::RocksDbResourceBudget;
     use zinder_wallet_projection::{
-        WalletProjectionBuildLease, WalletProjectionBuildLeaseRequest, WalletProjectionBuildOwner,
+        WalletProjectionBuildLeaseRequest, WalletProjectionBuildOwner,
         WalletProjectionRetainedEventAnchor, WalletProjectionSerialOracle,
     };
 
     use super::*;
     use crate::{
-        WalletBuildLeaseHeartbeat, WalletBuildLeasePhase, WalletProjectionBuildLeaseExecution,
+        WalletBuildLeaseHeartbeat, WalletBuildLeaseHeartbeatRequest, WalletBuildLeasePhase,
+        WalletProjectionBuildLeaseExecution,
+        lease_renewal::{LeaseClock, ProgressSource, SteppedClock},
     };
+
+    /// Outpoint sort memory that holds one outpoint event, so every event
+    /// spills to a run of its own.
+    const OUTPOINT_SORT_MEMORY_FOR_ONE_EVENT: u64 = 400;
 
     const TEST_SORT_MEMORY_BYTES: u64 = 1024 * 1024;
     const TEST_TEMPORARY_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -5679,118 +5692,142 @@ mod tests {
             },
             sorter,
             sink,
+            None,
         )?;
         assert_ne!(completed.block_hash_files.paths, [] as [PathBuf; 0]);
         assert!(completed.block_hash_finish_duration <= completed.canonical_scan);
         Ok(())
     }
 
-    const BUILD_LEASE: Duration = Duration::from_secs(1);
+    const BUILD_LEASE: Duration = Duration::from_hours(1);
+    const BUILD_START: UnixTimestampMillis = UnixTimestampMillis::new(1_000_000);
 
-    /// Heartbeat that renews to a full lease past the clock, and records each call.
+    fn lease_after(time: UnixTimestampMillis, duration: Duration) -> UnixTimestampMillis {
+        UnixTimestampMillis::new(
+            time.value()
+                .saturating_add(u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)),
+        )
+    }
+
+    /// Heartbeat that renews to a full lease past the controlled clock, and
+    /// records each request.
     struct RecordingHeartbeat {
+        clock: Arc<SteppedClock>,
         phases: Vec<WalletBuildLeasePhase>,
     }
 
     impl RecordingHeartbeat {
-        fn beat(
-            &mut self,
-            phase: WalletBuildLeasePhase,
-            lease: WalletProjectionBuildLease,
-        ) -> WalletBuildLeaseHeartbeat {
-            self.phases.push(phase);
-            let now = UnixTimestampMillis::now();
-            let renew_until = UnixTimestampMillis::new(
-                now.value()
-                    .saturating_add(u64::try_from(BUILD_LEASE.as_millis()).unwrap_or(u64::MAX)),
-            );
-            if renew_until > lease.expires_at() {
+        fn new(clock: &Arc<SteppedClock>) -> Self {
+            Self {
+                clock: Arc::clone(clock),
+                phases: Vec::new(),
+            }
+        }
+
+        fn beat(&mut self, request: WalletBuildLeaseHeartbeatRequest) -> WalletBuildLeaseHeartbeat {
+            self.phases.push(request.phase());
+            let now = self.clock.now();
+            let renew_until = lease_after(now, BUILD_LEASE);
+            if renew_until > request.lease().expires_at() {
                 WalletBuildLeaseHeartbeat::renew(now, renew_until)
             } else {
                 WalletBuildLeaseHeartbeat::at(now)
             }
         }
 
-        fn in_progress_count(&self) -> usize {
+        fn renewals_during(&self, phase: WalletBuildLeasePhase) -> usize {
             self.phases
                 .iter()
-                .filter(|phase| {
-                    matches!(
-                        phase,
-                        WalletBuildLeasePhase::CanonicalReplayInProgress
-                            | WalletBuildLeasePhase::ColdValidationInProgress
-                    )
-                })
+                .filter(|requested| **requested == phase)
                 .count()
         }
     }
 
-    /// Builds a wallet from the multi-chunk fixture under a one-second lease with
-    /// `progress`, which controls how long the replay phase runs.
-    fn build_under_short_lease(
+    /// Progress whose records from `source` each move `clock` forward by
+    /// `step`, one record at a time, so the build's controlled duration
+    /// follows the work it finishes.
+    fn paced_progress(
+        clock: &Arc<SteppedClock>,
+        source: ProgressSource,
+        step: Duration,
+    ) -> BuildProgress {
+        let clock = Arc::clone(clock);
+        let one_at_a_time = Mutex::new(());
+        BuildProgress::observed_by(move |recorded| {
+            if recorded == source {
+                let _turn = one_at_a_time.lock();
+                clock.advance(step);
+            }
+        })
+    }
+
+    fn controlled_build_options() -> crate::RocksDbWalletBuildOptions {
+        crate::RocksDbWalletBuildOptions {
+            supported_reorg_depth: 5,
+            accumulator_hashing_workers: NonZeroU32::MIN,
+            ..crate::RocksDbWalletBuildOptions::for_local_tests()
+        }
+    }
+
+    /// Builds a wallet from `blocks` under a one-hour lease on `clock`.
+    fn build_under_controlled_lease(
         directory: &TempDir,
-        progress: &BuildProgress,
+        (blocks, settled_index): (&[CanonicalBlockFacts], usize),
+        options: crate::RocksDbWalletBuildOptions,
+        (progress, clock): (&BuildProgress, &Arc<SteppedClock>),
         heartbeat: &mut RecordingHeartbeat,
-    ) -> Result<crate::RocksDbWalletBuildOutcome, RocksDbWalletError> {
-        let blocks = multi_chunk_canonical_blocks();
-        let canonical =
-            build_ready_test_canonical_store(&directory.path().join("canonical"), &blocks, 11, 5)
-                .map_err(|error| RocksDbWalletError::BuildLeaseCleanup {
-                build_error: Box::new(RocksDbWalletError::AdmissionChanged {
-                    reason: "test canonical fixture",
-                }),
-                cleanup_error: Box::new(RocksDbWalletError::PathUnavailable {
-                    path: directory.path().to_path_buf(),
-                    source: std::io::Error::other(error.to_string()),
-                }),
-            })?;
-        let now = UnixTimestampMillis::now();
+    ) -> Result<crate::RocksDbWalletBuildOutcome, Box<dyn Error>> {
+        let canonical = build_ready_test_canonical_store(
+            &directory.path().join("canonical"),
+            blocks,
+            settled_index,
+            5,
+        )?;
         let request = WalletProjectionBuildLeaseRequest::new(
             WalletProjectionBuildOwner::from_bytes([0x42; 16]),
             crate::build::canonical_source_identity(&canonical.ready_evidence()),
             WalletProjectionRetainedEventAnchor::new(
                 canonical.ready_evidence().visible_event_sequence,
             ),
-            UnixTimestampMillis::new(
-                now.value()
-                    .saturating_add(u64::try_from(BUILD_LEASE.as_millis()).unwrap_or(u64::MAX)),
-            ),
+            lease_after(BUILD_START, BUILD_LEASE),
         );
-        let options = crate::RocksDbWalletBuildOptions {
-            supported_reorg_depth: 5,
-            accumulator_hashing_workers: NonZeroU32::MIN,
-            ..crate::RocksDbWalletBuildOptions::for_local_tests()
-        };
-        let mut beat = |phase, lease: WalletProjectionBuildLease| Ok(heartbeat.beat(phase, lease));
-        crate::build::build_wallet_observing_progress(
+        let mut beat = |request| Ok(heartbeat.beat(request));
+        Ok(crate::build::build_wallet_observing_progress(
             &canonical,
             directory.path().join("wallet"),
             options,
-            WalletProjectionBuildLeaseExecution::new(request, now),
-            (&mut beat, progress),
-        )
+            WalletProjectionBuildLeaseExecution::new(request, BUILD_START),
+            (&mut beat, progress, &**clock),
+        )?)
     }
 
     #[test]
     fn a_replay_phase_longer_than_the_lease_still_publishes_ready() -> Result<(), Box<dyn Error>> {
         let directory = TempDir::new()?;
-        let progress = BuildProgress::with_record_delay(Duration::from_millis(100), u64::MAX);
-        let mut heartbeat = RecordingHeartbeat { phases: Vec::new() };
-        let started = Instant::now();
+        let clock = Arc::new(SteppedClock::starting_at(BUILD_START));
+        let progress = paced_progress(&clock, ProgressSource::Build, BUILD_LEASE / 8);
+        let mut heartbeat = RecordingHeartbeat::new(&clock);
 
-        let outcome = build_under_short_lease(&directory, &progress, &mut heartbeat)?;
+        build_under_controlled_lease(
+            &directory,
+            (&multi_chunk_canonical_blocks(), 11),
+            controlled_build_options(),
+            (&progress, &clock),
+            &mut heartbeat,
+        )?;
 
+        // Each of the 15 scanned blocks took an eighth of a lease, so replay
+        // alone ran almost two lease durations and renewed at every block
+        // after the first. Each ingestion call took another eighth.
+        let replay_renewals =
+            heartbeat.renewals_during(WalletBuildLeasePhase::CanonicalReplayInProgress);
+        assert!(replay_renewals >= 14, "renewals: {:?}", heartbeat.phases);
         assert!(
-            outcome.report.phase_durations.canonical_scan > BUILD_LEASE,
-            "the replay phase must outlast the lease, ran {:?}",
-            outcome.report.phase_durations.canonical_scan
-        );
-        assert!(started.elapsed() > BUILD_LEASE);
-        assert!(
-            heartbeat.in_progress_count() >= 2,
-            "renewals during the phase: {:?}",
+            heartbeat.renewals_during(WalletBuildLeasePhase::ProjectionRowIngestionInProgress) >= 1,
+            "renewals: {:?}",
             heartbeat.phases
         );
+        assert!(clock.now() > lease_after(BUILD_START, 2 * BUILD_LEASE));
         Ok(())
     }
 
@@ -5798,26 +5835,143 @@ mod tests {
     fn a_replay_phase_that_stalls_past_the_lease_fails_naming_the_phase()
     -> Result<(), Box<dyn Error>> {
         let directory = TempDir::new()?;
-        let progress = BuildProgress::with_record_delay(3 * BUILD_LEASE, 1);
-        let mut heartbeat = RecordingHeartbeat { phases: Vec::new() };
+        let clock = Arc::new(SteppedClock::starting_at(BUILD_START));
+        let progress = {
+            let clock = Arc::clone(&clock);
+            let stalled = AtomicBool::new(false);
+            BuildProgress::observed_by(move |_| {
+                if !stalled.swap(true, Ordering::Relaxed) {
+                    clock.advance(2 * BUILD_LEASE);
+                }
+            })
+        };
+        let mut heartbeat = RecordingHeartbeat::new(&clock);
 
-        let failure = build_under_short_lease(&directory, &progress, &mut heartbeat);
+        let failure = build_under_controlled_lease(
+            &directory,
+            (&multi_chunk_canonical_blocks(), 11),
+            controlled_build_options(),
+            (&progress, &clock),
+            &mut heartbeat,
+        );
 
-        let Err(RocksDbWalletError::WalletProjectionBuildLeaseExpiredDuringPhase {
+        let Some(RocksDbWalletError::WalletProjectionBuildLeaseExpiredDuringPhase {
             phase,
             expires_at,
         }) = failure
+            .as_ref()
+            .err()
+            .and_then(|error| error.downcast_ref::<RocksDbWalletError>())
         else {
             return Err(format!("expected a named lease expiry, got {:?}", failure.err()).into());
         };
-        assert_eq!(phase, "canonical replay and projection staging");
-        assert!(expires_at < UnixTimestampMillis::now());
-        assert!(
-            heartbeat.in_progress_count() <= 1,
-            "a stalled phase is asked to renew only after its first unit finishes, and the \
-             expired lease refuses it: {:?}",
-            heartbeat.phases
+        assert_eq!(*phase, "canonical replay and projection staging");
+        assert_eq!(*expires_at, lease_after(BUILD_START, BUILD_LEASE));
+        // The only unit finished before the stall. One lease past the check
+        // before it is the lease the step started with, so no renewal was owed.
+        assert_eq!(
+            heartbeat.phases,
+            [
+                WalletBuildLeasePhase::Initialized,
+                WalletBuildLeasePhase::CanonicalReplayComplete
+            ]
         );
+        Ok(())
+    }
+
+    /// Blocks whose coinbases create `outputs_per_block` outputs each.
+    fn many_output_canonical_blocks(
+        block_count: u32,
+        outputs_per_block: u32,
+    ) -> Vec<CanonicalBlockFacts> {
+        let mut blocks = Vec::new();
+        let mut parent_hash = Network::ZcashRegtest.genesis_hash().as_bytes();
+        for height in 1..=block_count {
+            let mut block_hash = [0_u8; 32];
+            block_hash[..4].copy_from_slice(&height.to_be_bytes());
+            block_hash[31] = 0xBB;
+            let mut tx_id_bytes = [0x30_u8; 32];
+            tx_id_bytes[..4].copy_from_slice(&height.to_be_bytes());
+            let outputs = (0..outputs_per_block)
+                .map(|index| {
+                    let mut address_bytes = [0x40_u8; 32];
+                    address_bytes[..4].copy_from_slice(&index.to_be_bytes());
+                    TransparentOutputFact::new(
+                        index,
+                        1_000 + u64::from(index),
+                        vec![0x76, 0xa9],
+                        TransparentAddressScriptHash::from_bytes(address_bytes),
+                    )
+                })
+                .collect();
+            let mut coinbase = transaction_facts(
+                TransactionId::from_bytes(tx_id_bytes),
+                vec![TransparentInputFact::new(
+                    0,
+                    TransparentOutPoint::COINBASE_SENTINEL,
+                )],
+                outputs,
+            );
+            coinbase.public_facts.is_coinbase = true;
+            blocks.push(block_facts(height, parent_hash, block_hash, vec![coinbase]));
+            parent_hash = block_hash;
+        }
+        blocks
+    }
+
+    #[test]
+    fn an_outpoint_merge_longer_than_the_lease_still_publishes_ready() -> Result<(), Box<dyn Error>>
+    {
+        let directory = TempDir::new()?;
+        let clock = Arc::new(SteppedClock::starting_at(BUILD_START));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let progress = {
+            let clock = Arc::clone(&clock);
+            let log = Arc::clone(&log);
+            let one_at_a_time = Mutex::new(());
+            BuildProgress::observed_by(move |source| {
+                let _turn = one_at_a_time.lock();
+                if source == ProgressSource::BulkLoad {
+                    clock.advance(BUILD_LEASE / 4);
+                }
+                log.lock().push((source, clock.now()));
+            })
+        };
+        let mut heartbeat = RecordingHeartbeat::new(&clock);
+        // One outpoint event per run, so the outpoint sort writes more runs
+        // than one merge reads and needs merge passes over several groups.
+        let options = crate::RocksDbWalletBuildOptions {
+            max_outpoint_sort_memory_bytes: OUTPOINT_SORT_MEMORY_FOR_ONE_EVENT,
+            ..controlled_build_options()
+        };
+
+        let outcome = build_under_controlled_lease(
+            &directory,
+            (&many_output_canonical_blocks(24, 50), 20),
+            options,
+            (&progress, &clock),
+            &mut heartbeat,
+        )?;
+
+        assert!(outcome.report.outpoint_sort.merge_pass_count >= 1);
+        // Find the longest stretch in which only sorts reported progress.
+        let mut since_build = BUILD_START;
+        let mut longest_sort_only = Duration::ZERO;
+        for (source, at) in log.lock().iter().copied() {
+            match source {
+                ProgressSource::Build => since_build = at,
+                ProgressSource::BulkLoad => {
+                    longest_sort_only = longest_sort_only.max(Duration::from_millis(
+                        at.value().saturating_sub(since_build.value()),
+                    ));
+                }
+            }
+        }
+        assert!(
+            longest_sort_only > BUILD_LEASE,
+            "sorting alone ran {longest_sort_only:?} of controlled time"
+        );
+        assert!(heartbeat.renewals_during(WalletBuildLeasePhase::CanonicalReplayInProgress) >= 4);
         Ok(())
     }
 }

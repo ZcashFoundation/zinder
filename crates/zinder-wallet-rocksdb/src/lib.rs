@@ -20,11 +20,12 @@ mod transition;
 
 pub use build::{
     MAX_ACCUMULATOR_HASHING_WORKERS, RocksDbWalletBuildOptions, RocksDbWalletBuildOutcome,
-    RocksDbWalletBuildReport, WalletBuildLeaseHeartbeat, WalletBuildLeasePhase,
-    WalletBuildPhaseDurations, WalletBuildStageDuration, WalletColdReopenPhaseDurations,
-    WalletColdValidationPhaseDurations, WalletProjectionBuildLeaseExecution,
-    WalletProjectionReplaySource, WalletSecondaryRowDerivationPhaseDurations,
-    WalletSstWriteDurations, build_wallet_from_canonical, build_wallet_from_canonical_with_lease,
+    RocksDbWalletBuildReport, WalletBuildLeaseHeartbeat, WalletBuildLeaseHeartbeatRequest,
+    WalletBuildLeasePhase, WalletBuildPhaseDurations, WalletBuildStageDuration,
+    WalletColdReopenPhaseDurations, WalletColdValidationPhaseDurations,
+    WalletProjectionBuildLeaseExecution, WalletProjectionReplaySource,
+    WalletSecondaryRowDerivationPhaseDurations, WalletSstWriteDurations,
+    build_wallet_from_canonical, build_wallet_from_canonical_with_lease,
     build_wallet_from_canonical_with_lease_and_heartbeat,
     validate_wallet_projection_pre_promotion_fence,
 };

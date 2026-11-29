@@ -39,8 +39,8 @@ use zinder_wallet_projection::{
 use zinder_wallet_rocksdb::{
     RocksDbWalletBuildOptions, RocksDbWalletBuildOutcome, RocksDbWalletBuildReport,
     RocksDbWalletBuildStore, RocksDbWalletError, RocksDbWalletFollowingStore, RocksDbWalletStore,
-    WALLET_ROCKSDB_SCHEMA_VERSION, WalletBuildLeaseHeartbeat, WalletBuildLeasePhase,
-    WalletProjectionBuildLeaseExecution, WalletProjectionReplaySource,
+    WALLET_ROCKSDB_SCHEMA_VERSION, WalletBuildLeaseHeartbeat, WalletBuildLeaseHeartbeatRequest,
+    WalletBuildLeasePhase, WalletProjectionBuildLeaseExecution, WalletProjectionReplaySource,
     WalletRecoveryAdmissionConfig, build_wallet_from_canonical,
     build_wallet_from_canonical_with_lease_and_heartbeat,
     validate_wallet_projection_pre_promotion_fence,
@@ -727,7 +727,7 @@ fn closed_canonical_primary_secondary_build_matches_primary_oracle()
         WalletProjectionRetainedEventAnchor::new(1),
         UnixTimestampMillis::new(u64::MAX),
     );
-    let mut heartbeat = |_, _| Ok(WalletBuildLeaseHeartbeat::at(UnixTimestampMillis::new(1)));
+    let mut heartbeat = |_| Ok(WalletBuildLeaseHeartbeat::at(UnixTimestampMillis::new(1)));
     let secondary_outcome = build_wallet_from_canonical_with_lease_and_heartbeat(
         &secondary,
         temporary.path().join("wallet-secondary"),
@@ -768,8 +768,8 @@ fn cancelled_build_releases_its_exact_lease_for_immediate_discard_and_retry()
     let canonical_store = build_ready_canonical_store(&temporary, &fixture)?;
     let wallet_path = temporary.path().join("wallet-cancelled");
     let options = RocksDbWalletBuildOptions::for_local_tests();
-    let mut heartbeat = |phase, _| {
-        if phase == WalletBuildLeasePhase::Initialized {
+    let mut heartbeat = |request: WalletBuildLeaseHeartbeatRequest| {
+        if request.phase() == WalletBuildLeasePhase::Initialized {
             return Err(RocksDbWalletError::ProjectionBuildCancelled);
         }
         Ok(WalletBuildLeaseHeartbeat::at(UnixTimestampMillis::new(1)))
@@ -819,8 +819,8 @@ fn killed_wallet_build_child() -> Result<(), Box<dyn std::error::Error>> {
     let now = UnixTimestampMillis::now();
     let _canonical_lease =
         acquire_owner_canonical_lease(&canonical_store, killed_build_lease_expiry(now), now)?;
-    let mut heartbeat = |phase: WalletBuildLeasePhase, _| {
-        process_crash::crash_point(&killed_build_crash_point(phase));
+    let mut heartbeat = |request: WalletBuildLeaseHeartbeatRequest| {
+        process_crash::crash_point(&killed_build_crash_point(request.phase()));
         Ok(WalletBuildLeaseHeartbeat::at(UnixTimestampMillis::now()))
     };
     build_wallet_from_canonical_with_lease_and_heartbeat(
@@ -890,7 +890,7 @@ fn killed_wallet_build_restarts_under_the_same_owner_without_waiting_for_lease_e
                 .join("wallet.projection-load-staging")
                 .exists()
         );
-        let mut heartbeat = |_, _| Ok(WalletBuildLeaseHeartbeat::at(UnixTimestampMillis::now()));
+        let mut heartbeat = |_| Ok(WalletBuildLeaseHeartbeat::at(UnixTimestampMillis::now()));
         let rebuilt = build_wallet_from_canonical_with_lease_and_heartbeat(
             &canonical_store,
             &wallet_path,
@@ -1093,9 +1093,9 @@ fn pre_promotion_error_releases_its_exact_lease_for_immediate_discard_and_retry(
     let canonical_store = build_ready_canonical_store(&temporary, &fixture)?;
     let wallet_path = temporary.path().join("wallet-pre-promotion-error");
     let options = RocksDbWalletBuildOptions::for_local_tests();
-    let mut heartbeat = |phase, lease| {
-        if phase == WalletBuildLeasePhase::BeforePromotion {
-            validate_wallet_projection_pre_promotion_fence(&canonical_store, lease)?;
+    let mut heartbeat = |request: WalletBuildLeaseHeartbeatRequest| {
+        if request.phase() == WalletBuildLeasePhase::BeforePromotion {
+            validate_wallet_projection_pre_promotion_fence(&canonical_store, request.lease())?;
             return Err(RocksDbWalletError::CanonicalSourceFenceMismatch {
                 reason: "test pre-promotion rejection",
             });
