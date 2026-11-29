@@ -472,7 +472,9 @@ async fn fetch_chain_segment_rejects_batch_responses_with_unknown_ids() -> eyre:
     assert!(
         matches!(
             &outcome,
-            Err(SourceError::NodeUnavailable { reason }) if reason.contains("is not a pending call")
+            Err(SourceError::SourceProtocolMismatch {
+                reason: "invalid JSON-RPC response or request ID",
+            })
         ),
         "unexpected outcome: {outcome:?}"
     );
