@@ -307,9 +307,11 @@ observes.
 - A new view implements apply and revert for one block, declares its schema,
   source, and history dependency, and adds one registry entry.
 - Replay cost per height stays one fact load, however many views exist.
-- An Explorer deployment runs one more process. A materializer crash or
-  out-of-memory kill stops neither canonical ingest nor wallet serving, and a
-  canonical writer restart does not restart the views.
+- An Explorer deployment runs one more process. Run as its own service, a
+  materializer crash or out-of-memory kill stops neither canonical ingest nor
+  wallet serving, and a canonical writer restart does not restart the views.
+  Under a preset supervisor, its unexpected exit drains the supervised group,
+  as any role's does.
 - The materializer needs the writer's control endpoint for scheduling. When
   that endpoint is down the views pause, and the Explorer keeps serving what
   they publish.
