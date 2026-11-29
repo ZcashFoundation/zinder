@@ -1031,6 +1031,7 @@ write_lifecycle_evidence() {
           wallet_sst_target_logical_bytes: 134217728,
           wallet_max_accounted_reorg_undo_bytes: 536870912,
           tree_state_checkpoint_coverage: $coverage,
+          tree_state_commitment_budget: null,
           canonical_publication_mode: $publication_mode
         }
       ),
@@ -1357,6 +1358,42 @@ expect_lifecycle_rejected duplicate-preparation-stage '.canonical_preparation_st
 expect_lifecycle_rejected negative-preparation-seconds '.canonical_preparation_stages[0].seconds = -1'
 for obsolete_version in 1 4 5 6; do
   expect_lifecycle_rejected "obsolete-version-$obsolete_version" ".report_format_version = $obsolete_version"
+done
+expect_lifecycle_rejected budget-without-budget-coverage '.resource_limits.tree_state_commitment_budget = 1000'
+expect_lifecycle_rejected missing-commitment-budget 'del(.resource_limits.tree_state_commitment_budget)'
+
+# A lifecycle built from a captured fixture names the fixture and its cache
+# policy instead of a node, and --fixture-fed checks it without expected
+# values or resource evidence.
+fixture_fed_lifecycle_jq='
+  .source |= (.family = "canonical-fixture" | .fixture_manifest_sha256 = ("3" * 64) | .network = "zcash-mainnet")
+  | .provenance.run.fixture_cache_policy = "warm"
+  | .provenance.runner.host_id = "host-a"'
+lifecycle_fixture_fed="$scratch_directory/lifecycle-fixture-fed"
+write_lifecycle_evidence "$lifecycle_fixture_fed" 2 "cadence-and-tip" 4 "trusted-fresh" 0
+mutate_report "$lifecycle_fixture_fed/report.json" "$fixture_fed_lifecycle_jq"
+"$storage_lifecycle_validator" --fixture-fed "$lifecycle_fixture_fed/report.json" >/dev/null ||
+  fail "valid fixture-fed lifecycle report was rejected"
+if validate_lifecycle_case "$lifecycle_fixture_fed" >/dev/null 2>&1; then
+  fail "fixture-fed lifecycle report was accepted as the Testnet node contract"
+fi
+for fixture_fed_mutation in \
+  '.source.family = "zebra-json-rpc"' \
+  '.source.fixture_manifest_sha256 = null' \
+  '.source.network = "zcash-other"' \
+  '.source.source_tip_at_freeze.height = 206' \
+  '.provenance.run.fixture_cache_policy = null' \
+  '.provenance.software_revision = "abc"' \
+  '.provenance.image_reference = "zinder-bench:latest"' \
+  '.phase_durations.total_seconds = 1.0' \
+  '.canonical_storage_ready.physical_store_bytes = 0' \
+  '.wallet_storage_ready.phase_durations.total_seconds = 1.5'; do
+  jq "$fixture_fed_mutation" "$lifecycle_fixture_fed/report.json" \
+    >"$scratch_directory/lifecycle-fixture-fed-mutated.json"
+  if "$storage_lifecycle_validator" --fixture-fed "$scratch_directory/lifecycle-fixture-fed-mutated.json" \
+    >/dev/null 2>&1; then
+    fail "fixture-fed lifecycle report was accepted after: $fixture_fed_mutation"
+  fi
 done
 
 segmented_valid_report="$scratch_directory/segmented-valid.json"
@@ -2086,45 +2123,65 @@ write_postgres_version() {
   printf '%s\t%s\t%s\n' "$trial_id" postgres-build "$trial_id-pg$major-build.json" \
     >>"$segmented_campaign/ledger.tsv"
 }
+# Every trial's RocksDB build is a complete fixture-fed lifecycle report of
+# the 10-block corpus in the 13.5-CPU, 23.5 GiB envelope, which the campaign
+# validator checks with the lifecycle validator before using its seconds and
+# bytes as denominators.
+segmented_lifecycle_template="$scratch_directory/segmented-lifecycle-template"
+write_lifecycle_evidence "$segmented_lifecycle_template" 2 "cadence-and-tip" 2 "trusted-fresh" 0
+mutate_report "$segmented_lifecycle_template/report.json" "$fixture_fed_lifecycle_jq"'
+  | ({height: 10, hash_hex: ("c" * 64)}) as $tip
+  | .source |= (.fixture_manifest_sha256 = ("3" * 64) | .source_tip_at_freeze = $tip | .fixed_build_tip = $tip
+      | .source_tip_after_canonical_load = $tip)
+  | .provenance.runner = {id: "bench-host", host_id: "host-a", storage_class: "local-nvme",
+      cpu_limit_cores: 13.5, memory_limit_bytes: 25232932864}
+  | .resource_limits |= (.block_prepare_concurrency = 14 | .block_prepare_memory_watermark_bytes = 394264576
+      | .source_fetch_max_in_flight_bytes = 394264576)
+  | .acceptance.canonical_storage_ready.wall_clock_seconds = 0.55
+  | .acceptance.wallet_storage_ready.wall_clock_seconds = 0.62
+  | .phase_durations = {
+      source_discovery_seconds: 0.05, canonical_store_initialization_seconds: 0.05,
+      canonical_source_load_seconds: 0.3, canonical_cold_validation_seconds: 0.0,
+      canonical_ready_publication_seconds: 0.05, canonical_cold_reopen_seconds: 0.05,
+      wallet_build_seconds: 0.4, final_cold_reopen_seconds: 0.1, total_seconds: 1.2
+    }
+  | .canonical_storage_ready |= (.visible_tip = $tip | .block_count = 10 | .transaction_count = 10
+      | .sequence_digest.block_count = 10 | .tree_state_checkpoint_count = 2
+      | .physical_store_bytes = 63000 | .wal_file_bytes = 3000)
+  | .canonical_storage_ready.sequence_digest as $digest
+  | .wallet_storage_ready |= (.source_tip = $tip | .source_sequence_digest = $digest
+      | .row_counts.reorg_undo_count = 10 | .row_counts.block_hash_by_height_count = 10
+      | .scanned_block_count = 10 | .scanned_transaction_count = 10
+      | .physical_store_bytes = 27000 | .wal_file_bytes = 2000
+      | .phase_durations |= (with_entries(.value = 0.01)
+          | .cold_validation_seconds = 0.2
+          | .cold_validation_primary_output_scan_seconds = 0.05
+          | .cold_validation_address_index_and_balance_readback_seconds = 0.05
+          | .cold_validation_address_transaction_readback_seconds = 0.05
+          | .cold_validation_reorg_undo_readback_seconds = 0.05
+          | .total_seconds = 0.4)
+      | .build_stages |= map(.seconds = 0.01))'
+"$storage_lifecycle_validator" --fixture-fed "$segmented_lifecycle_template/report.json" >/dev/null ||
+  fail "the segmented campaign lifecycle template is not a valid fixture-fed lifecycle report"
 write_segmented_trial() {
   local trial="$1" host="$2" start="$3" first_major="$4" second_major="$5"
   local trial_id="trial-0$trial"
   local rocksdb_runner="{id: \"bench-host\", host_id: \$host, storage_class: \"local-nvme\", cpu_limit_cores: 13.5, memory_limit_bytes: 25232932864}"
-  jq -n \
+  jq \
     --arg trial_id "$trial_id" --arg host "$host" --arg revision "$segmented_revision" --arg image "$segmented_image" \
-    --arg digest "$build_fixture_digest" --argjson started "$start" "{
-      contract_identity: \"benchmark-report\",
-      measurement_kind: \"rocksdb-storage-lifecycle\",
-      report_format_version: 2,
-      source: {family: \"canonical-fixture\", fixture_manifest_sha256: \$digest},
-      resource_limits: {canonical_publication_mode: \"trusted-fresh\"},
-      phase_durations: {
-        source_discovery_seconds: 0.05, canonical_store_initialization_seconds: 0.05,
-        canonical_source_load_seconds: 0.3, canonical_cold_validation_seconds: 0.0,
-        canonical_ready_publication_seconds: 0.05, canonical_cold_reopen_seconds: 0.05,
-        wallet_build_seconds: 0.4, final_cold_reopen_seconds: 0.1, total_seconds: 1.2
-      },
-      canonical_storage_ready: {
-        first_retained_block: {height: 1}, visible_tip: {height: 10},
-        physical_store_bytes: 63000, wal_file_bytes: 3000
-      },
-      wallet_storage_ready: {
-        phase_durations: {cold_validation_seconds: 0.2},
-        physical_store_bytes: 27000, wal_file_bytes: 2000
-      },
-      provenance: {
-        software_revision: \$revision,
-        image_reference: \$image,
-        run: {trial_id: \$trial_id, fixture_cache_policy: \"warm\", started_at_unix_millis: \$started, completed_at_unix_millis: (\$started + 1000)},
-        runner: $rocksdb_runner
-      }
-    }" >"$segmented_campaign/$trial_id-rocksdb-build.json"
+    --argjson started "$start" '
+      .provenance |= (.software_revision = $revision | .image_reference = $image
+        | .run = {trial_id: $trial_id, fixture_cache_policy: "warm", started_at_unix_millis: $started,
+            completed_at_unix_millis: ($started + 1000)}
+        | .runner.host_id = $host)
+    ' "$segmented_lifecycle_template/report.json" >"$segmented_campaign/$trial_id-rocksdb-build.json"
   jq -n \
     --arg trial_id "$trial_id" --arg host "$host" --arg revision "$segmented_revision" --arg image "$segmented_image" \
     --arg digest "$build_fixture_digest" --argjson started "$((start + 1500))" "{
       contract_identity: \"rocksdb-compact-block-range\",
       report_format_version: 5,
       mode: \"range-streaming\",
+      raw_blob_retention: \"none\",
       software_revision: \$revision,
       fixture_manifest_digest_sha256: \$digest,
       host_cpu_model: \"Bench CPU @ 3.0GHz\",
@@ -2139,9 +2196,14 @@ write_segmented_trial() {
       range_streaming_cache_treatment: \"warm-after-full-read\",
       range_streaming: {
         start_height: 2, end_height: 10, block_count: 9, reader_count: 4, chunk_blocks: 4,
-        per_reader_blocks_per_second_mean: 50.0, per_reader_bytes_per_second_mean: 5000.0,
-        output: {block_count: 9, first_height: 2, last_height: 10, digest_sha256: (\"ab\" * 32)},
-        readers: [range(4) | {blocks_per_second: 50.0, bytes_per_second: 5000.0}]
+        wall_clock_seconds: 0.18,
+        per_reader_blocks_per_second_mean: 50.0, per_reader_blocks_per_second_min: 50.0,
+        per_reader_bytes_per_second_mean: 5000.0,
+        aggregate_blocks_per_second: 200.0, aggregate_bytes_per_second: 20000.0,
+        output: {block_count: 9, first_height: 2, last_height: 10, stored_bytes: 900,
+          structured_artifact_bytes: 800, digest_sha256: (\"ab\" * 32)},
+        readers: [range(4) as \$worker | {worker_index: \$worker, block_count: 9, output_bytes: 900,
+          fetched_bytes: 0, chunk_count: 3, elapsed_seconds: 0.18, blocks_per_second: 50.0, bytes_per_second: 5000.0}]
       }
     }" >"$segmented_campaign/$trial_id-rocksdb-streaming.json"
   local rocksdb_build_sha rocksdb_streaming_sha
@@ -2269,7 +2331,7 @@ expect_campaign_rejected_with repeated-version-order trial-02-pg18-build.json '.
 expect_campaign_rejected missing-version-in-trial "" '/trial-03\tpostgres-[a-z]*\ttrial-03-pg17/d'
 expect_campaign_rejected wrong-trial-id trial-03-pg18-build.json '.provenance.run.trial_id = "trial-01"'
 expect_campaign_rejected duplicate-row "" '$p'
-expect_campaign_rejected rocksdb-time-with-wallet-read-back trial-02-rocksdb-build.json '.wallet_storage_ready.phase_durations.cold_validation_seconds = 0.4'
+expect_campaign_rejected_with rocksdb-time-with-wallet-read-back trial-02-rocksdb-build.json '.wallet_storage_ready.phase_durations.cold_validation_seconds = 0.3' relink "does not divide by its trial RocksDB lifecycle time without the wallet cold validation"
 
 # Parallel trials need their own hosts; every report names its host, a trial
 # stays on one host, each host keeps one runner identity and storage class,
@@ -2302,18 +2364,43 @@ expect_campaign_rejected_with streaming-digest-disagrees trial-03-rocksdb-stream
 expect_campaign_rejected_with streaming-range-disagrees trial-01-rocksdb-streaming.json '.range_streaming.chunk_blocks = 8' relink "streamed another range, reader count, or chunk size"
 expect_campaign_rejected_with rocksdb-mean-disagrees-with-readers trial-02-rocksdb-streaming.json '.range_streaming.readers[0].blocks_per_second = 10.0' relink "reports a per-reader mean that its readers do not give"
 expect_campaign_rejected_with size-bytes-disagree trial-01-rocksdb-build.json '.canonical_storage_ready.physical_store_bytes = 70000' relink "records RocksDB store bytes other than its trial lifecycle report"
-expect_campaign_rejected_with canonical-build-denominator trial-02-rocksdb-build.json '.phase_durations.canonical_source_load_seconds = 0.4 | .phase_durations.wallet_build_seconds = 0.3' relink "records RocksDB canonical, wallet, or combined build seconds"
-expect_campaign_rejected_with wallet-build-denominator trial-03-rocksdb-build.json '.phase_durations.final_cold_reopen_seconds = 0.2 | .phase_durations.total_seconds = 1.3' relink "records RocksDB canonical, wallet, or combined build seconds"
-expect_campaign_rejected_with validated-build-denominator trial-01-rocksdb-build.json '.phase_durations.total_seconds = 1.3 | .wallet_storage_ready.phase_durations.cold_validation_seconds = 0.3 | .phase_durations.wallet_build_seconds = 0.5' relink "records RocksDB canonical, wallet, or combined build seconds"
+expect_campaign_rejected_with canonical-build-denominator trial-02-rocksdb-build.json '.phase_durations.canonical_source_load_seconds = 0.25 | .phase_durations.wallet_build_seconds = 0.45 | .wallet_storage_ready.phase_durations.total_seconds = 0.45' relink "records RocksDB canonical, wallet, or combined build seconds"
+expect_campaign_rejected_with wallet-build-denominator trial-03-rocksdb-build.json '.phase_durations.final_cold_reopen_seconds = 0.15 | .phase_durations.total_seconds = 1.3' relink "records RocksDB canonical, wallet, or combined build seconds"
+expect_campaign_rejected_with validated-build-denominator trial-01-rocksdb-build.json '.phase_durations.total_seconds = 1.3 | .wallet_storage_ready.phase_durations.cold_validation_seconds = 0.3 | .phase_durations.wallet_build_seconds = 0.5 | .wallet_storage_ready.phase_durations.total_seconds = 0.5' relink "records RocksDB canonical, wallet, or combined build seconds"
 expect_campaign_rejected_with claimed-pg-wal-directory-ratio 'trial-02-pg17-build.json' '.size_comparison.combined_ratio_with_pg_wal_directory = 1.5 | .adr0004_gate_evaluation.storage_size_with_pg_wal_directory_ratio_vs_rocksdb = 1.5' "" "claims size ratios that its trial lifecycle store bytes do not give"
 expect_campaign_rejected_with claimed-size-ratio 'trial-01-pg18-build.json' '.size_comparison.canonical_ratio = 1.0' "" "claims size ratios that its trial lifecycle store bytes do not give"
+
+# Each RocksDB report must hold on its own before its seconds, bytes, and
+# rates become denominators.
+expect_campaign_rejected_with rocksdb-lifecycle-phases-exceed-total trial-02-rocksdb-build.json '.phase_durations.total_seconds = 0.9' relink "rocksdb-build report does not satisfy the fixture-fed lifecycle contract"
+expect_campaign_rejected_with rocksdb-lifecycle-without-store-bytes trial-03-rocksdb-build.json '.wallet_storage_ready.physical_store_bytes = 0 | .wallet_storage_ready.wal_file_bytes = 0' relink "rocksdb-build report does not satisfy the fixture-fed lifecycle contract"
+expect_campaign_rejected_with rocksdb-lifecycle-from-a-node trial-01-rocksdb-build.json '.source.family = "zebra-json-rpc" | .source.fixture_manifest_sha256 = null' relink "rocksdb-build report does not satisfy the fixture-fed lifecycle contract"
+expect_campaign_rejected_with rocksdb-stream-reader-time-disagrees trial-03-rocksdb-streaming.json '.range_streaming.readers[1].elapsed_seconds = 0.2' relink "is not an internally consistent RocksDB stream"
+expect_campaign_rejected_with rocksdb-stream-aggregate-disagrees trial-02-rocksdb-streaming.json '.range_streaming.aggregate_bytes_per_second = 10000.0' relink "is not an internally consistent RocksDB stream"
+expect_campaign_rejected_with rocksdb-stream-past-its-ready-tip trial-01-rocksdb-streaming.json '.ready_fence.visible_tip_height = 11' relink "is not an internally consistent RocksDB stream"
+
+# Both size figures must be measured: a role without pg_monitor leaves the
+# pg_wal directory unmeasured, and the campaign refuses such a run.
+pg_wal_directory_unmeasured='.footprint.pg_wal_directory_bytes = null
+  | .size_comparison |= (.pg_wal_directory_bytes = null | .total_bytes_with_pg_wal_directory = null
+      | .combined_ratio_with_pg_wal_directory = null)
+  | .adr0004_gate_evaluation |= (.storage_size_with_pg_wal_directory_ratio_vs_rocksdb = null
+      | .storage_size_with_pg_wal_directory_gate_passed = null)'
+expect_campaign_rejected_with unmeasured-pg-wal-directory-build trial-01-pg17-build.json "$pg_wal_directory_unmeasured" "" "does not measure the pg_wal directory, which needs superuser or pg_monitor"
+expect_campaign_rejected_with unmeasured-pg-wal-directory-ratio trial-02-pg18-build.json '.size_comparison.combined_ratio_with_pg_wal_directory = null | .adr0004_gate_evaluation |= (.storage_size_with_pg_wal_directory_ratio_vs_rocksdb = null | .storage_size_with_pg_wal_directory_gate_passed = null)' "" "leaves the build or size gate unmeasured"
+expect_campaign_rejected_with unmeasured-pg-wal-directory-attach trial-03-pg18-attach-pooled.json "$pg_wal_directory_unmeasured" "" "does not measure the pg_wal directory, which needs superuser or pg_monitor"
+expect_campaign_rejected_with replayed-without-copies-checkpoint trial-02-pg17-attach-direct.json '.attached_build.checkpoint_between_copies_seconds = null' "" "postgres-segmented-storage report contract validation failed"
 
 # RocksDB containers sized like the PostgreSQL client alone give PostgreSQL
 # the database CPUs and memory on top of the RocksDB envelope.
 client_sized_rocksdb="$scratch_directory/segmented-campaign-client-sized-rocksdb"
 cp -R "$segmented_campaign" "$client_sized_rocksdb"
 for rocksdb_report in "$client_sized_rocksdb"/*-rocksdb-*.json; do
-  jq '.provenance.runner |= (.cpu_limit_cores = 7.5 | .memory_limit_bytes = 16642998272)' \
+  jq '.provenance.runner |= (.cpu_limit_cores = 7.5 | .memory_limit_bytes = 16642998272)
+    | if .resource_limits == null then . else
+        .resource_limits |= (.block_prepare_concurrency = 8 | .block_prepare_memory_watermark_bytes = 260046848
+          | .source_fetch_max_in_flight_bytes = 260046848)
+      end' \
     "$rocksdb_report" >"$rocksdb_report.mutated"
   mv "$rocksdb_report.mutated" "$rocksdb_report"
 done

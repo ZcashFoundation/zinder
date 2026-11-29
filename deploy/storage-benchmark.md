@@ -407,7 +407,7 @@ When the trials ran on several hosts, copy every host's `benchmark-results/` int
 }
 ```
 
-List every report in one ledger and validate the campaign against the matrix. The validator recomputes every ratio from the linked RocksDB reports and rejects a ledger that misses any cell of the matrix:
+List every report in one ledger and validate the campaign against the matrix. The validator checks every report alone, the RocksDB build with the lifecycle validator's `--fixture-fed` mode and each RocksDB stream for rates that its readers give, then recomputes every ratio from the linked RocksDB reports. It rejects a ledger that misses any cell of the matrix or any PostgreSQL report that lacks the `pg_wal` directory size:
 
 <!-- markdownlint-disable MD010 -->
 

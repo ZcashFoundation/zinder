@@ -8,61 +8,97 @@ fail() {
 
 usage() {
   echo >&2 \
-    "usage: $0 REPORT RESOURCE_EVIDENCE EXPECTED_TIP EXPECTED_IMAGE EXPECTED_REVISION EXPECTED_TRIAL EXPECTED_NETWORK EXPECTED_CPU_LIMIT_CORES EXPECTED_MEMORY_LIMIT_BYTES EXPECTED_RUNNER_ID EXPECTED_STORAGE_CLASS [EXPECTED_TREE_STATE_CHECKPOINT_COVERAGE] [EXPECTED_CANONICAL_PUBLICATION_MODE]"
+    "usage: $0 REPORT RESOURCE_EVIDENCE EXPECTED_TIP EXPECTED_IMAGE EXPECTED_REVISION EXPECTED_TRIAL EXPECTED_NETWORK EXPECTED_CPU_LIMIT_CORES EXPECTED_MEMORY_LIMIT_BYTES EXPECTED_RUNNER_ID EXPECTED_STORAGE_CLASS [EXPECTED_TREE_STATE_CHECKPOINT_COVERAGE] [EXPECTED_CANONICAL_PUBLICATION_MODE]
+       $0 --fixture-fed REPORT"
   exit 2
 }
 
-[[ "$#" -eq 11 || "$#" -eq 12 || "$#" -eq 13 ]] || usage
+# --fixture-fed checks a lifecycle built from a captured fixture, as the
+# segmented campaign validator does for its rocksdb-build rows. That
+# validator compares provenance, envelopes, and the corpus across the whole
+# campaign, so this mode checks the report's own contract and arithmetic
+# without expected values or resource evidence.
+read_fixture_fed_arguments() {
+  fixture_fed=true
+  report_path="$1"
+  [[ -f "$report_path" && ! -L "$report_path" && -s "$report_path" ]] || fail \
+    "evidence must be a non-empty regular file, not a symlink: $report_path"
+  resource_evidence_path=/dev/null
+  contract_description="the fixture-fed report's fields and arithmetic"
+  expected_tip_height=null
+  expected_image_reference=""
+  expected_software_revision=""
+  expected_trial_id=""
+  expected_network=""
+  expected_cpu_limit_cores=null
+  expected_memory_limit_bytes=null
+  expected_runner_id=""
+  expected_storage_class=""
+  expected_tree_state_checkpoint_coverage=""
+  expected_canonical_publication_mode=""
+}
 
-report_path="$1"
-resource_evidence_path="$2"
-expected_tip_height="$3"
-expected_image_reference="$4"
-expected_software_revision="$5"
-expected_trial_id="$6"
-expected_network="$7"
-expected_cpu_limit_cores="$8"
-expected_memory_limit_bytes="$9"
-expected_runner_id="${10}"
-expected_storage_class="${11}"
-expected_tree_state_checkpoint_coverage="${12:-}"
-expected_canonical_publication_mode="${13:-}"
+read_node_arguments() {
+  [[ "$#" -eq 11 || "$#" -eq 12 || "$#" -eq 13 ]] || usage
+  fixture_fed=false
+  contract_description="report and container-resource evidence"
+  report_path="$1"
+  resource_evidence_path="$2"
+  expected_tip_height="$3"
+  expected_image_reference="$4"
+  expected_software_revision="$5"
+  expected_trial_id="$6"
+  expected_network="$7"
+  expected_cpu_limit_cores="$8"
+  expected_memory_limit_bytes="$9"
+  expected_runner_id="${10}"
+  expected_storage_class="${11}"
+  expected_tree_state_checkpoint_coverage="${12:-}"
+  expected_canonical_publication_mode="${13:-}"
+
+  for evidence_file in "$report_path" "$resource_evidence_path"; do
+    [[ -f "$evidence_file" && ! -L "$evidence_file" && -s "$evidence_file" ]] || fail \
+      "evidence must be a non-empty regular file, not a symlink: $evidence_file"
+  done
+  [[ "$expected_tip_height" =~ ^[1-9][0-9]*$ && "$expected_tip_height" -le 4294967295 ]] || fail \
+    "expected tip must be a nonzero u32"
+  [[ "$expected_image_reference" =~ ^sha256:[0-9a-f]{64}$ ]] || fail \
+    "expected image must be an immutable Docker image ID"
+  [[ "$expected_software_revision" =~ ^[0-9a-f]{40}$|^[0-9a-f]{64}$ ]] || fail \
+    "expected software revision must be a full hexadecimal object ID"
+  [[ "$expected_trial_id" =~ ^[[:alnum:]][[:alnum:]._-]*$ ]] || fail \
+    "expected trial ID is not a valid evidence identifier"
+  [[ "$expected_network" == "zcash-testnet" ]] || fail \
+    "this validator accepts only the testnet lifecycle contract"
+  [[ "$expected_cpu_limit_cores" =~ ^[0-9]+([.][0-9]+)?$ ]] || fail \
+    "expected CPU limit must be a positive number"
+  [[ "$expected_memory_limit_bytes" =~ ^[1-9][0-9]*$ ]] || fail \
+    "expected memory limit must be a positive integer"
+  [[ "$expected_runner_id" =~ ^[[:alnum:]][[:alnum:]._-]*$ ]] || fail \
+    "expected runner ID is not a valid evidence identifier"
+  [[ "$expected_storage_class" =~ ^[[:alnum:]][[:alnum:]._-]*$ ]] || fail \
+    "expected storage class is not a valid evidence identifier"
+  if [[ -n "$expected_tree_state_checkpoint_coverage" ]]; then
+    [[ "$expected_tree_state_checkpoint_coverage" == "every-block" \
+      || "$expected_tree_state_checkpoint_coverage" == "cadence-and-tip" ]] || fail \
+      "expected tree-state checkpoint coverage must be every-block or cadence-and-tip"
+  fi
+  if [[ -n "$expected_canonical_publication_mode" ]]; then
+    [[ "$expected_canonical_publication_mode" == "trusted-fresh" \
+      || "$expected_canonical_publication_mode" == "cold-certified" ]] || fail \
+      "expected canonical publication mode must be trusted-fresh or cold-certified"
+  fi
+}
 
 command -v jq >/dev/null 2>&1 || fail "jq is required"
-for evidence_file in "$report_path" "$resource_evidence_path"; do
-  [[ -f "$evidence_file" && ! -L "$evidence_file" && -s "$evidence_file" ]] || fail \
-    "evidence must be a non-empty regular file, not a symlink: $evidence_file"
-done
-[[ "$expected_tip_height" =~ ^[1-9][0-9]*$ && "$expected_tip_height" -le 4294967295 ]] || fail \
-  "expected tip must be a nonzero u32"
-[[ "$expected_image_reference" =~ ^sha256:[0-9a-f]{64}$ ]] || fail \
-  "expected image must be an immutable Docker image ID"
-[[ "$expected_software_revision" =~ ^[0-9a-f]{40}$|^[0-9a-f]{64}$ ]] || fail \
-  "expected software revision must be a full hexadecimal object ID"
-[[ "$expected_trial_id" =~ ^[[:alnum:]][[:alnum:]._-]*$ ]] || fail \
-  "expected trial ID is not a valid evidence identifier"
-[[ "$expected_network" == "zcash-testnet" ]] || fail \
-  "this validator accepts only the testnet lifecycle contract"
-[[ "$expected_cpu_limit_cores" =~ ^[0-9]+([.][0-9]+)?$ ]] || fail \
-  "expected CPU limit must be a positive number"
-[[ "$expected_memory_limit_bytes" =~ ^[1-9][0-9]*$ ]] || fail \
-  "expected memory limit must be a positive integer"
-[[ "$expected_runner_id" =~ ^[[:alnum:]][[:alnum:]._-]*$ ]] || fail \
-  "expected runner ID is not a valid evidence identifier"
-[[ "$expected_storage_class" =~ ^[[:alnum:]][[:alnum:]._-]*$ ]] || fail \
-  "expected storage class is not a valid evidence identifier"
-if [[ -n "$expected_tree_state_checkpoint_coverage" ]]; then
-  [[ "$expected_tree_state_checkpoint_coverage" == "every-block" \
-    || "$expected_tree_state_checkpoint_coverage" == "cadence-and-tip" ]] || fail \
-    "expected tree-state checkpoint coverage must be every-block or cadence-and-tip"
-fi
-if [[ -n "$expected_canonical_publication_mode" ]]; then
-  [[ "$expected_canonical_publication_mode" == "trusted-fresh" \
-    || "$expected_canonical_publication_mode" == "cold-certified" ]] || fail \
-    "expected canonical publication mode must be trusted-fresh or cold-certified"
+if [[ "$#" -eq 2 && "$1" == "--fixture-fed" ]]; then
+  read_fixture_fed_arguments "$2"
+else
+  read_node_arguments "$@"
 fi
 
 jq -e \
+  --argjson fixture_fed "$fixture_fed" \
   --slurpfile resources "$resource_evidence_path" \
   --argjson expected_tip_height "$expected_tip_height" \
   --arg expected_image_reference "$expected_image_reference" \
@@ -292,6 +328,8 @@ jq -e \
       + .wallet_build_seconds
       + .final_cold_reopen_seconds
     );
+  def identifier:
+    type == "string" and test("^[[:alnum:]][[:alnum:]._-]*$");
   def sample:
     exact_keys(["memory_current_bytes", "observed_at_unix_millis", "storage_bytes"])
     and (.observed_at_unix_millis | positive_integer)
@@ -299,7 +337,7 @@ jq -e \
     and (.storage_bytes | nonnegative_integer);
 
   . as $report
-  | ($resources | length) == 1
+  | ($fixture_fed or ($resources | length) == 1)
   and ($resources[0] as $resource
     | $report
     | exact_keys([
@@ -343,8 +381,13 @@ jq -e \
           "target_os"
         ])
       and (.benchmark_version | type == "string" and length > 0)
-      and .software_revision == $expected_software_revision
-      and .image_reference == $expected_image_reference
+      and (if $fixture_fed then
+          (.software_revision | type == "string" and test("^([0-9a-f]{40}|[0-9a-f]{64})$"))
+          and (.image_reference | type == "string" and test("(^sha256:|@sha256:)[0-9a-f]{64}$"))
+        else
+          .software_revision == $expected_software_revision
+          and .image_reference == $expected_image_reference
+        end)
       and .target_os == "linux"
       and (.target_arch | type == "string" and length > 0)
       and (.run
@@ -354,20 +397,29 @@ jq -e \
             "started_at_unix_millis",
             "trial_id"
           ])
-        and .trial_id == $expected_trial_id
-        and .fixture_cache_policy == null
+        and (if $fixture_fed then
+            (.trial_id | identifier)
+            and (.fixture_cache_policy == "warm" or .fixture_cache_policy == "cold")
+          else
+            .trial_id == $expected_trial_id
+            and .fixture_cache_policy == null
+          end)
         and (.started_at_unix_millis | positive_integer)
         and (.completed_at_unix_millis | positive_integer)
         and .completed_at_unix_millis >= .started_at_unix_millis)
       and (.runner
         | (del(.host_id) | exact_keys(["cpu_limit_cores", "id", "memory_limit_bytes", "storage_class"]))
-        and ((has("host_id") | not) or (.host_id | type == "string" and test("^[[:alnum:]][[:alnum:]._-]*$")))
-        and .id == $expected_runner_id
+        and ((has("host_id") | not) or (.host_id | identifier))
         and (.cpu_limit_cores | positive_number)
-        and .cpu_limit_cores == $expected_cpu_limit_cores
         and (.memory_limit_bytes | positive_integer)
-        and .memory_limit_bytes == $expected_memory_limit_bytes
-        and .storage_class == $expected_storage_class))
+        and (if $fixture_fed then
+            (.id | identifier) and (.storage_class | identifier)
+          else
+            .id == $expected_runner_id
+            and .cpu_limit_cores == $expected_cpu_limit_cores
+            and .memory_limit_bytes == $expected_memory_limit_bytes
+            and .storage_class == $expected_storage_class
+          end)))
     and (.source
       | exact_keys([
           "family",
@@ -380,16 +432,23 @@ jq -e \
           "source_tip_after_canonical_load",
           "source_tip_at_freeze"
         ])
-      and .family == "zebra-json-rpc"
-      and .fixture_manifest_sha256 == null
-      and .network == $expected_network
+      and (if $fixture_fed then
+          .family == "canonical-fixture"
+          and (.fixture_manifest_sha256 | hex_bytes(32))
+          and (.network == "zcash-mainnet" or .network == "zcash-testnet" or .network == "zcash-regtest")
+          and .source_tip_at_freeze == .fixed_build_tip
+        else
+          .family == "zebra-json-rpc"
+          and .fixture_manifest_sha256 == null
+          and .network == $expected_network
+          and .fixed_build_tip.height == $expected_tip_height
+        end)
       and (.network_upgrade_activation_count | positive_integer)
       and .network_upgrade_activations_fingerprint_version == 1
       and (.network_upgrade_activations_fingerprint_hex | hex_bytes(32))
       and (.source_tip_at_freeze | block_id)
       and (.fixed_build_tip | block_id)
       and (.source_tip_after_canonical_load | block_id)
-      and .fixed_build_tip.height == $expected_tip_height
       and .source_tip_at_freeze.height >= .fixed_build_tip.height
       and .source_tip_after_canonical_load.height >= .fixed_build_tip.height)
     and (.contracts
@@ -430,10 +489,12 @@ jq -e \
             "canonical_publication_mode",
             "raw_blob_retention",
             "tree_hashing_workers",
-            "tree_state_checkpoint_coverage"
+            "tree_state_checkpoint_coverage",
+            "tree_state_commitment_budget"
           ]
         )
       and .raw_blob_retention == "none"
+      and .tree_state_commitment_budget == null
       and .tree_hashing_workers == 1
       and (
           (.tree_state_checkpoint_coverage == "every-block"
@@ -713,7 +774,7 @@ jq -e \
     # Phase durations come from a monotonic clock. Unix timestamps are
     # provenance and resource-correlation boundaries; wall-clock adjustments
     # make arithmetic comparisons between those two clock domains invalid.
-    and ($resource
+    and ($fixture_fed or ($resource
       | exact_keys([
           "child_exit_status",
           "completed_at",
@@ -781,9 +842,9 @@ jq -e \
       and .samples[0].observed_at_unix_millis <= $report.provenance.run.started_at_unix_millis
       and .samples[-1].observed_at_unix_millis >= $report.provenance.run.completed_at_unix_millis
       and ([.samples[].memory_current_bytes] | max) == .sampled_memory_current_peak_bytes
-      and ([.samples[].storage_bytes] | max) == .sampled_storage_peak_bytes))
+      and ([.samples[].storage_bytes] | max) == .sampled_storage_peak_bytes)))
   ' \
   "$report_path" >/dev/null || fail \
-  "report and container-resource evidence do not satisfy the closed storage contract"
+  "$contract_description do not satisfy the closed storage contract"
 
 echo "RocksDB storage lifecycle evidence passed"

@@ -6,6 +6,9 @@ fail() {
   exit 1
 }
 
+script_directory="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+lifecycle_validator="$script_directory/validate-rocksdb-storage-lifecycle-report.sh"
+
 # Checks a range-streaming summary, which both engines report, against the
 # tip it must end at: the range, every reader, and the rates that each
 # reader's blocks, bytes, and elapsed seconds give.
@@ -520,9 +523,6 @@ segmented_campaign_program='
     [.report.runtime_evidence.client_cpu_limit_cores + .report.runtime_evidence.database_cpu_limit_cores,
      .report.runtime_evidence.client_memory_limit_bytes + .report.runtime_evidence.database_memory_limit_bytes];
   def same_envelope($other): ((.[0] - $other[0]) | fabs) <= 0.000001 and .[1] == $other[1];
-  def close_to($actual; $expected):
-    (($actual - $expected) | fabs)
-    <= ([($actual | fabs), ($expected | fabs), 1] | max) * 0.000000001;
   def limited: all(.[]; type == "number" and . > 0);
   def verdict(passed; provisional):
     if any(.[]; passed == false) then "miss"
@@ -632,6 +632,18 @@ segmented_campaign_program='
             and .report.streaming_comparison.rocksdb_memory_limit_bytes == $stream.report.provenance.runner.memory_limit_bytes;
           "\(.path) records another RocksDB cache treatment or envelope than its RocksDB stream")
       ];
+  # Checks a RocksDB stream on its own before its rates become denominators:
+  # the stored set and fixture it names, a range that ends at its READY tip,
+  # and readers whose blocks, bytes, and elapsed seconds give its rates.
+  def rocksdb_stream_errors:
+    .report as $stream
+    | [
+        check(($stream.fixture_manifest_digest_sha256 | lowercase_sha256)
+            and ($stream.raw_blob_retention == "none" or $stream.raw_blob_retention == "all")
+            and ($stream.ready_fence.visible_tip_height | type == "number")
+            and ($stream.range_streaming | range_streaming_consistent($stream.ready_fence.visible_tip_height));
+          "\(.path) is not an internally consistent RocksDB stream: its range must end at its READY tip, and its readers and rates must agree with their blocks, bytes, and elapsed seconds")
+      ];
   def role_matches:
     if .role == "rocksdb-build" then
       .report.measurement_kind == "rocksdb-storage-lifecycle"
@@ -713,6 +725,7 @@ segmented_campaign_program='
         "every RocksDB stream must observe the same host CPU model"),
       ($trials[] | (.rocksdb_builds[0] // null) as $lifecycle | .builds[]
         | select($lifecycle != null) | build_ratio_errors($lifecycle.report)[]),
+      ($entries[] | select(.role == "rocksdb-streaming") | rocksdb_stream_errors[]),
       ($trials[] | . as $trial | ((.builds + .attaches)[] | select(.report.range_streaming != null))
         | stream_readers as $readers
         | (first($trial.rocksdb_streams[] | select(stream_readers == $readers)) // null) as $stream
@@ -791,8 +804,11 @@ segmented_campaign_program='
         | "\(.path) did not compare its streaming against its trial RocksDB streaming report at the same reader count"),
       ($entries[] | select(.role == "postgres-build"
           and (.report.adr0004_gate_evaluation.build_time_ratio_vs_rocksdb == null
-            or .report.adr0004_gate_evaluation.storage_size_ratio_vs_rocksdb == null))
+            or .report.adr0004_gate_evaluation.storage_size_ratio_vs_rocksdb == null
+            or .report.adr0004_gate_evaluation.storage_size_with_pg_wal_directory_ratio_vs_rocksdb == null))
         | "\(.path) leaves the build or size gate unmeasured"),
+      ($postgres[] | select(.report.footprint.pg_wal_directory_bytes | type != "number")
+        | "\(.path) does not measure the pg_wal directory, which needs superuser or pg_monitor"),
       ($entries[] | select(.role == "postgres-attach"
           and (.report.adr0004_gate_evaluation.tip_commit_latency_under_2s == null
             or .report.adr0004_gate_evaluation.tip_commit_p99_distinct_from_max != true
@@ -917,9 +933,14 @@ validate_segmented_campaign() {
     esac
     [[ -f "$report_path" ]] || fail "report does not exist: $report_path"
     report_path="$(realpath "$report_path")"
-    if [[ "$role" == postgres-* ]]; then
-      validate_segmented_report "$report_path" >/dev/null
-    fi
+    case "$role" in
+      postgres-*) validate_segmented_report "$report_path" >/dev/null ;;
+      rocksdb-build)
+        "$lifecycle_validator" --fixture-fed "$report_path" >/dev/null \
+          || fail "rocksdb-build report does not satisfy the fixture-fed lifecycle contract: $report_path"
+        ;;
+      *) ;;
+    esac
     jq -c \
       --arg trial_id "$trial_id" \
       --arg role "$role" \
@@ -931,7 +952,7 @@ validate_segmented_campaign() {
   [[ -s "$entries" ]] || fail "segmented ledger has no reports"
   local outcome
   outcome="$(jq -s --slurpfile matrix_file "$matrix_input" \
-    "\$matrix_file[0] as \$matrix | $segmented_campaign_program" "$entries")" \
+    "$range_streaming_definitions \$matrix_file[0] as \$matrix | $segmented_campaign_program" "$entries")" \
     || fail "could not evaluate the segmented ledger"
   rm -f "$entries"
   if jq -e 'has("errors")' <<<"$outcome" >/dev/null; then

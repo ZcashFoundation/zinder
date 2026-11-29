@@ -224,9 +224,12 @@ only with `--fixture`) records how the operator treated the fixture files'
 page cache in `provenance.run.fixture_cache_policy`. Add
 `--raw-blob-retention all` to also store raw blocks, the stored set that
 `postgres-segmented --full-blocks` builds.
-`scripts/validate-rocksdb-storage-lifecycle-report.sh` covers the Testnet node
-contract only; `postgres-segmented` checks a fixture-fed report when it reads
-it as a baseline.
+`scripts/validate-rocksdb-storage-lifecycle-report.sh` checks the Testnet node
+contract with its expected values and resource evidence. With
+`--fixture-fed REPORT` it checks a fixture-fed report's own fields and
+arithmetic instead, as the segmented campaign validator does for every
+`rocksdb-build` row; `postgres-segmented` also checks a fixture-fed report
+when it reads it as a baseline.
 
 By default, `--canonical-publication-mode trusted-fresh` uses the same
 prepublication checks as fresh ingest. Use `--canonical-publication-mode
@@ -1688,7 +1691,8 @@ ratio against both RocksDB stores, WAL files included, and its verdict:
   `storage_size_with_pg_wal_directory_ratio_vs_rocksdb`
   (`combined-relations-plus-pg-wal-directory-bytes`) compares relations plus
   that directory. Reading it needs superuser or `pg_monitor`, so a run whose
-  role has neither fails before it starts.
+  role has neither fails before it starts, and the campaign validator refuses
+  a report without it.
 
 Each size verdict passes only below 2 times.
 
@@ -1978,8 +1982,12 @@ runs the same steps in Compose with pinned PostgreSQL 17 and 18 images.
      > "$results/segmented-campaign-summary.json"
    ```
 
-   The validator first checks each PostgreSQL report alone, then rejects a
-   campaign with:
+   The validator first checks each report alone: each PostgreSQL report
+   against its own contract, each `rocksdb-build` report with
+   `scripts/validate-rocksdb-storage-lifecycle-report.sh --fixture-fed`, and
+   each RocksDB stream for a range that ends at its READY tip and readers
+   whose blocks, bytes, and elapsed seconds give every reported rate. It then
+   rejects a campaign with:
 
    - fewer trials than the matrix allows, or a trial that does not hold
      exactly the matrix: every declared PostgreSQL version built once, every
@@ -2015,7 +2023,9 @@ runs the same steps in Compose with pinned PostgreSQL 17 and 18 images.
    - a build that did not compare against its trial's RocksDB build report, or
      a run whose stream did not compare against its trial's RocksDB stream at
      the same reader count (both by SHA-256);
-   - a build with an unmeasured build or size gate, or an attach run without
+   - a build with an unmeasured build or size gate, including the size ratio
+     with the `pg_wal` directory, a PostgreSQL report without the `pg_wal`
+     directory bytes, or an attach run without
      readers, with fewer than 100 samples per phase, without a matched stream
      at its reader count, or whose `build_recorded_at_unix_micros` is not its
      trial's build of that version;
