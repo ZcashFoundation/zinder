@@ -1489,7 +1489,9 @@ async fn spawn_deltas_explorer(
     ServerHandle,
     tempfile::TempDir,
 )> {
-    let chain_fixture = ChainFixture::new(Network::ZcashRegtest).extend_blocks(1);
+    // The reported chain reaches the seeded deltas, which the method reads
+    // only through the reported tip.
+    let chain_fixture = ChainFixture::new(Network::ZcashRegtest).extend_blocks(12);
     let (_store_fixture, wallet_addr, wallet_handle) =
         spawn_wallet_query_server(&chain_fixture).await?;
     let SeededMaterializedViewStore {

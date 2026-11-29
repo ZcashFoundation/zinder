@@ -79,6 +79,7 @@ use zinder_testkit::{
     open_test_materialized_view_store_for_canonical, sample_regtest_upgrade_activations,
 };
 
+mod ahead_views;
 mod retained_epoch;
 
 const TEST_REORG_WINDOW: u32 = 4;

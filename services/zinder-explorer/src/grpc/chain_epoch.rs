@@ -65,11 +65,12 @@ pub(crate) async fn epoch_block(
     Ok(BlockId::new(BlockHeight::new(block_id.height), hash))
 }
 
-/// Longest a `WalletQuery` call that every admitted response depends on may
-/// take before the response is refused as retryably unavailable.
+/// Longest a `WalletQuery` call that an admitted response or `ServerInfo`
+/// depends on may take before the response is refused as retryably
+/// unavailable.
 const WALLET_QUERY_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
-async fn within_wallet_query_deadline<Response>(
+pub(crate) async fn within_wallet_query_deadline<Response>(
     method: &'static str,
     call: impl Future<Output = Result<Response, Status>>,
 ) -> Result<Result<Response, Status>, Status> {

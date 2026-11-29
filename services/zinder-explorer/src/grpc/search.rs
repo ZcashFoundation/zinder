@@ -35,12 +35,12 @@ use zinder_proto::v1::explorer::{
     unified_address_receiver,
 };
 use zinder_proto::v1::wallet::{
-    self, BlockSelector, VisibleTipBlockRequest, block_selector, transaction_location,
+    self, BlockSelector, block_selector, transaction_location,
     wallet_query_client::WalletQueryClient,
 };
 use zinder_runtime::AuthenticatedChannel;
 
-use super::error::ExplorerError;
+use super::chain_epoch::resolve_chain_epoch;
 use super::freshness::{
     UpstreamObservationCache, attach_upstream_observation, build_explorer_freshness,
 };
@@ -390,15 +390,7 @@ async fn build_freshness(
     materialized_view_store: Option<&MaterializedViewStore>,
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
 ) -> Result<ExplorerFreshness, Status> {
-    let chain_epoch = wallet_client
-        .visible_tip_block(Request::new(VisibleTipBlockRequest { at_epoch_id: None }))
-        .await?
-        .into_inner()
-        .chain_view
-        .and_then(|chain_view| chain_view.chain_epoch)
-        .ok_or_else(|| {
-            ExplorerError::internal("VisibleTipBlockResponse.chain_view.chain_epoch missing")
-        })?;
+    let chain_epoch = resolve_chain_epoch(wallet_client, None).await?;
     build_explorer_freshness(
         materialized_view_store,
         EXPLORER_SEARCH_V1,

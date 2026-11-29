@@ -27,7 +27,7 @@ use zinder_proto::v1::explorer::{
     TransactionHistoryResponse, TransactionIntrinsicValueBalances as WireIntrinsicValueBalances,
     transaction_history_request,
 };
-use zinder_proto::v1::wallet::{VisibleTipBlockRequest, wallet_query_client::WalletQueryClient};
+use zinder_proto::v1::wallet::wallet_query_client::WalletQueryClient;
 use zinder_proto::wire::decode_privacy_shape;
 use zinder_runtime::AuthenticatedChannel;
 use zinder_store::{CanonicalStoreError, chain_epoch_from_message};
@@ -40,8 +40,8 @@ use super::chain_epoch::resolve_chain_epoch;
 use super::clamp_max_entries;
 use super::error::ExplorerError;
 use super::freshness::{
-    UpstreamObservationCache, attach_upstream_observation, build_explorer_freshness,
-    views_on_reported_chain,
+    UnfencedViewAdmission, UpstreamObservationCache, attach_upstream_observation,
+    build_explorer_freshness, unfenced_view_admission,
 };
 use zinder_materialized_views::{
     MaterializedViewState, MaterializedViewStore, MaterializedViewStoreError,
@@ -269,7 +269,9 @@ pub(crate) async fn transaction_history(
     // state records.
     if let Some(store) = context.materialized_view_store {
         let current = resolve_chain_epoch(wallet_client, None).await?;
-        if !views_on_reported_chain(store, &current, wallet_client).await? {
+        if let UnfencedViewAdmission::Refused(_) =
+            unfenced_view_admission(store, current, wallet_client, context.canonical_store).await?
+        {
             return Err(ExplorerError::upstream_unreachable(
                 "TransactionHistory is unavailable because the materialized views are not on \
                  the current chain; retry once they catch up",
@@ -342,18 +344,11 @@ async fn resolve_transaction_history_chain_epoch(
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
     materialized_view_state: MaterializedViewState,
 ) -> Result<zinder_proto::v1::wallet::ChainEpoch, Status> {
-    let latest = wallet_client
-        .visible_tip_block(Request::new(VisibleTipBlockRequest {
-            at_epoch_id: Some(materialized_view_state.chain_epoch_id.value()),
-        }))
-        .await?
-        .into_inner();
-    let chain_epoch = latest
-        .chain_view
-        .and_then(|chain_view| chain_view.chain_epoch)
-        .ok_or_else(|| {
-            ExplorerError::internal("VisibleTipBlockResponse.chain_view.chain_epoch missing")
-        })?;
+    let chain_epoch = resolve_chain_epoch(
+        wallet_client,
+        Some(materialized_view_state.chain_epoch_id.value()),
+    )
+    .await?;
     let wallet_epoch = chain_epoch_from_message(chain_epoch.clone())
         .map_err(|error| ExplorerError::internal(error.to_string()))?;
     if wallet_epoch.id != materialized_view_state.chain_epoch_id {

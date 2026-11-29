@@ -15,6 +15,7 @@ use zinder_proto::v1::explorer::{
 use zinder_proto::v1::wallet::{VisibleTipBlockRequest, wallet_query_client::WalletQueryClient};
 use zinder_runtime::AuthenticatedChannel;
 
+use super::chain_epoch::within_wallet_query_deadline;
 use super::error::ExplorerError;
 use super::freshness::{
     UpstreamObservationCache, attach_upstream_observation, build_explorer_freshness,
@@ -28,10 +29,12 @@ pub(crate) async fn query_network_upgrade_status(
     upstream_observation_cache: &UpstreamObservationCache,
     _request: Request<NetworkUpgradeStatusRequest>,
 ) -> Result<Response<NetworkUpgradeStatusResponse>, Status> {
-    let response = wallet_client
-        .visible_tip_block(Request::new(VisibleTipBlockRequest { at_epoch_id: None }))
-        .await?
-        .into_inner();
+    let response = within_wallet_query_deadline(
+        "VisibleTipBlock",
+        wallet_client.visible_tip_block(Request::new(VisibleTipBlockRequest { at_epoch_id: None })),
+    )
+    .await??
+    .into_inner();
     let chain_epoch = response
         .chain_view
         .and_then(|chain_view| chain_view.chain_epoch)

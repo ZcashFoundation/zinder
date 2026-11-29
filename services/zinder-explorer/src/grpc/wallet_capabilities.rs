@@ -6,7 +6,9 @@ use tokio::{sync::Mutex, time::Instant};
 use tonic::Status;
 use zinder_proto::v1::wallet::WalletServerInfo;
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// The longest a `ServerInfo` waits for the wallet capability probe, and for
+/// its view admission.
+pub(super) const WALLET_CAPABILITY_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -46,7 +48,7 @@ impl WalletCapabilityDiscovery {
             descriptor: None,
             refresh_at: Instant::now() + RETRY_INTERVAL,
         });
-        let descriptor = tokio::time::timeout(PROBE_TIMEOUT, probe)
+        let descriptor = tokio::time::timeout(WALLET_CAPABILITY_PROBE_TIMEOUT, probe)
             .await
             .ok()
             .and_then(Result::ok)

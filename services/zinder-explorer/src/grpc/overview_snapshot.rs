@@ -46,6 +46,7 @@ use zinder_proto::wire::{
 };
 use zinder_runtime::AuthenticatedChannel;
 
+use super::chain_epoch::within_wallet_query_deadline;
 use super::error::ExplorerError;
 use super::freshness::{
     UpstreamObservationCache, attach_upstream_observation, fenced_view_freshness,
@@ -193,10 +194,12 @@ struct WalletAnchor {
 async fn anchor_to_wallet_tip(
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
 ) -> Result<WalletAnchor, Status> {
-    let response = wallet_client
-        .visible_tip_block(Request::new(VisibleTipBlockRequest { at_epoch_id: None }))
-        .await?
-        .into_inner();
+    let response = within_wallet_query_deadline(
+        "VisibleTipBlock",
+        wallet_client.visible_tip_block(Request::new(VisibleTipBlockRequest { at_epoch_id: None })),
+    )
+    .await??
+    .into_inner();
     let chain_epoch = response
         .chain_view
         .clone()
@@ -385,9 +388,11 @@ async fn read_value_pools(
     // Value pools are optional in the Overview bundle. An absent capability
     // is distinguished from an observed empty pool list by
     // `ExplorerFreshness.unavailable`.
-    match wallet_client
-        .chain_value_pools_at_tip(Request::new(ChainValuePoolsAtTipRequest {}))
-        .await
+    match within_wallet_query_deadline(
+        "ChainValuePoolsAtTip",
+        wallet_client.chain_value_pools_at_tip(Request::new(ChainValuePoolsAtTipRequest {})),
+    )
+    .await?
     {
         Ok(response) => Ok(Some(response.into_inner().pools)),
         Err(status)

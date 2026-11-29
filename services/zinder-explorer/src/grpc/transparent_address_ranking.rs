@@ -19,6 +19,8 @@ use zinder_proto::v1::explorer::{
 use zinder_proto::v1::wallet::{VisibleTipBlockRequest, wallet_query_client::WalletQueryClient};
 use zinder_runtime::AuthenticatedChannel;
 
+use super::canonical_read::SharedCanonicalSecondary;
+use super::chain_epoch::within_wallet_query_deadline;
 use super::clamp_max_entries;
 use super::error::ExplorerError;
 use super::freshness::{
@@ -32,6 +34,7 @@ const MAX_RANKING_LIMIT: u32 = 500;
 pub(crate) async fn query_transparent_address_ranking(
     materialized_view_store: &MaterializedViewStore,
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    canonical_store: Option<&SharedCanonicalSecondary>,
     upstream_observation_cache: &UpstreamObservationCache,
     request: Request<TransparentAddressRankingRequest>,
 ) -> Result<Response<TransparentAddressRankingResponse>, Status> {
@@ -48,15 +51,17 @@ pub(crate) async fn query_transparent_address_ranking(
             "transparent-address ranking has no active materialized generation",
         )
     })?;
-    let chain_epoch = wallet_client
-        .visible_tip_block(Request::new(VisibleTipBlockRequest { at_epoch_id: None }))
-        .await?
-        .into_inner()
-        .chain_view
-        .and_then(|chain_view| chain_view.chain_epoch)
-        .ok_or_else(|| {
-            ExplorerError::internal("VisibleTipBlockResponse.chain_view.chain_epoch missing")
-        })?;
+    let chain_epoch = within_wallet_query_deadline(
+        "VisibleTipBlock",
+        wallet_client.visible_tip_block(Request::new(VisibleTipBlockRequest { at_epoch_id: None })),
+    )
+    .await??
+    .into_inner()
+    .chain_view
+    .and_then(|chain_view| chain_view.chain_epoch)
+    .ok_or_else(|| {
+        ExplorerError::internal("VisibleTipBlockResponse.chain_view.chain_epoch missing")
+    })?;
     let freshness = attach_upstream_observation(
         upstream_observation_cache,
         admitted_view_freshness(
@@ -64,6 +69,7 @@ pub(crate) async fn query_transparent_address_ranking(
             EXPLORER_TRANSPARENT_ADDRESS_RANKING_V1,
             chain_epoch,
             wallet_client,
+            canonical_store,
         )
         .await?,
     )

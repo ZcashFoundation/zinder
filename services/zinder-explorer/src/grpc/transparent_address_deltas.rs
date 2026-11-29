@@ -27,7 +27,7 @@ use super::chain_epoch::resolve_chain_epoch;
 use super::clamp_max_entries;
 use super::error::ExplorerError;
 use super::freshness::{
-    UpstreamObservationCache, admitted_view_freshness, attach_upstream_observation,
+    UpstreamObservationCache, attach_upstream_observation, view_freshness_through,
 };
 use super::transparent_address_activity::address_lookup_to_script_hash;
 use zinder_materialized_views::{
@@ -69,27 +69,25 @@ pub(crate) async fn query_transparent_address_deltas(
         MAX_TRANSPARENT_ADDRESS_DELTAS_ENTRIES_PER_REQUEST,
     );
     let chain_epoch = resolve_chain_epoch(wallet_client, inner.at_epoch_id).await?;
+    let fenced = view_freshness_through(
+        materialized_view_store,
+        EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V1,
+        chain_epoch,
+        wallet_client,
+        inner.end_height,
+    )
+    .await?;
     let (entries, next_cursor) = scan_address_deltas(
         materialized_view_store,
         &DeltaScanParameters {
             script_hash,
             start_height: inner.start_height,
-            end_height: inner.end_height,
+            end_height: fenced.read_through,
             max_entries,
             from_cursor: inner.from_cursor.as_slice(),
         },
     )?;
-    let freshness = attach_upstream_observation(
-        upstream_observation_cache,
-        admitted_view_freshness(
-            materialized_view_store,
-            EXPLORER_TRANSPARENT_ADDRESS_DELTAS_V1,
-            chain_epoch,
-            wallet_client,
-        )
-        .await?,
-    )
-    .await;
+    let freshness = attach_upstream_observation(upstream_observation_cache, fenced.freshness).await;
     Ok(Response::new(TransparentAddressDeltasResponse {
         freshness: Some(freshness),
         entries,
