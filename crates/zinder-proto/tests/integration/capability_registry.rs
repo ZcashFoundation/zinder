@@ -10,7 +10,7 @@ use zinder_proto::capabilities::{
     EXPLORER_PAID_FEE_DISTRIBUTION_V1, EXPLORER_VALUE_POOL_BALANCE_HISTORY_V1,
     EXPLORER_VALUE_POOL_SUMMARY_V1, ExplorerReadiness, WALLET_READ_FULL_BLOCK_AT_V1,
     WALLET_READ_FULL_BLOCK_RANGE_V1, WALLET_READ_TRANSACTION_BY_ID_V2,
-    WALLET_READ_TRANSACTION_BYTES_V2, capabilities_for_surface,
+    WALLET_READ_TRANSACTION_BYTES_V1, WALLET_READ_TRANSACTION_BYTES_V2, capabilities_for_surface,
 };
 
 use zinder_proto::v1::wallet::WalletServerInfo;
@@ -59,6 +59,10 @@ fn wallet_registry_records_requirements_without_resolving_runtime_support() {
         Some(AdvertisePolicy::RequiresBlockBlobs)
     );
     assert_eq!(
+        wallet_policy(WALLET_READ_TRANSACTION_BYTES_V1),
+        Some(AdvertisePolicy::RequiresTransactionBlobs)
+    );
+    assert_eq!(
         wallet_policy(WALLET_READ_TRANSACTION_BYTES_V2),
         Some(AdvertisePolicy::RequiresTransactionBodies)
     );
@@ -78,8 +82,10 @@ fn wallet_only_policies_do_not_satisfy_other_surfaces() {
         ..ExplorerReadiness::default()
     };
     assert!(!AdvertisePolicy::RequiresBlockBlobs.explorer_satisfied(readiness));
+    assert!(!AdvertisePolicy::RequiresTransactionBlobs.explorer_satisfied(readiness));
     assert!(!AdvertisePolicy::RequiresTransactionBodies.explorer_satisfied(readiness));
     assert!(!AdvertisePolicy::RequiresBlockBlobs.ingest_satisfied(true));
+    assert!(!AdvertisePolicy::RequiresTransactionBlobs.ingest_satisfied(true));
     assert!(!AdvertisePolicy::RequiresTransactionBodies.ingest_satisfied(true));
 }
 
@@ -147,11 +153,8 @@ fn explorer_value_pool_and_mempool_count_policies_require_runtime_support() {
 ///
 /// The strings stay out of the registry so no runtime can advertise them again
 /// by accident. ADR-0017 records the transparent ones, retired because no
-/// packaged consumer owned them, with the old-to-new mapping. ADR-0015
-/// decision 15 records `wallet.read.transaction_bytes_v1`, replaced by a
-/// version a node-backed endpoint can withdraw.
+/// packaged consumer owned them, with the old-to-new mapping.
 const RETIRED_CAPABILITIES: &[&str] = &[
-    "wallet.read.transaction_bytes_v1",
     "wallet.read.transparent_outputs_by_outpoint_v1",
     "wallet.read.transparent_spends_by_outpoint_v1",
     "wallet.read.transparent_unspent_outputs_by_outpoint_v1",

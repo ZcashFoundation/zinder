@@ -38,8 +38,9 @@ For example, `wallet.read.compact_block_range_v2` gates
   `TRANSACTION_BODY_UNAVAILABLE` for one it does not. That capability is
   also the only one that can change while `zinder-query` runs, so read it
   from `ServerInfo`, which reports it per request, rather than caching it.
-  It replaces `wallet.read.transaction_bytes_v1`, which is retired and never
-  advertised.
+  `wallet.read.transaction_bytes_v1` keeps its original promise and is
+  advertised only by a store that retains every body, together with `_v2`.
+  A client that needs bytes requires `_v2`, or either version.
 - Capability names describe meaning, not implementation. They never name a
   storage engine, a transport, or a consumer product.
 
@@ -101,6 +102,7 @@ wallet.read.latest_tree_state_checkpoint_v2
 wallet.read.subtree_roots_in_range_v1
 wallet.read.subtree_roots_ironwood_v1
 wallet.read.transaction_by_id_v2
+wallet.read.transaction_bytes_v1
 wallet.read.transaction_bytes_v2
 wallet.read.server_info_v2
 wallet.read.network_upgrade_activations_v1
@@ -193,6 +195,7 @@ persisted retention.
 | `wallet.read.subtree_roots_in_range_v1` | `SubtreeRoots` | Always |
 | `wallet.read.subtree_roots_ironwood_v1` | Ironwood protocol on `SubtreeRoots` | Always |
 | `wallet.read.transaction_by_id_v2` | `Transaction` | Ingest control serves mempool transaction lookups |
+| `wallet.read.transaction_bytes_v1` | `raw_transaction_bytes` on `Transaction`, for the life of the process | As above, and the admitted query retains every transaction body itself |
 | `wallet.read.transaction_bytes_v2` | `raw_transaction_bytes` on `Transaction` | As above, and the admitted query retains transaction bodies, or its `[node]` currently passes verification against the served chain and reports archive storage, re-evaluated once per `[node.health].poll_interval` |
 | `wallet.read.server_info_v2` | `ServerInfo` | Always |
 | `wallet.read.network_upgrade_activations_v1` | `NetworkUpgradeActivations` | Always |

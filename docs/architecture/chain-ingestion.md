@@ -508,7 +508,8 @@ Before it opens storage, ingest checks each endpoint it will read:
   startup. While following, ingest checks the active node's horizon again
   once per `[node.health]` poll interval as work in flight allows, after
   every switch and failed read, and right before every append or replacement
-  commits unless its last passing sample reported archive storage, and parks
+  commits unless it is an append within one poll interval of a passing
+  archive sample, and parks
   without committing chain updates while the horizon is short, as
   [Readiness](../reference/readiness.md#ingest) describes. A switch checks
   the candidate's horizon before it becomes active.

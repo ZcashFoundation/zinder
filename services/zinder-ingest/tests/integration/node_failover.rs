@@ -103,6 +103,12 @@ struct FailoverEndpoint {
     block_reads: Arc<Mutex<Vec<BlockHeight>>>,
     /// Storage-mode reads answered so far.
     storage_reads: Arc<std::sync::atomic::AtomicUsize>,
+    /// Fails a storage-mode read that follows a block read, as a node that
+    /// drops its connection once ingest has read a block but before it
+    /// commits.
+    fail_storage_after_block_read: Arc<AtomicBool>,
+    /// Whether a block was read since the last storage-mode read.
+    block_read_since_storage: Arc<AtomicBool>,
     /// Capability discovery first takes this many permits, so the endpoint
     /// answers only after the endpoints that hand them out.
     probe_waits_for: Arc<Mutex<Option<ProbeGate>>>,
@@ -138,6 +144,8 @@ impl FailoverEndpoint {
             prune_on_block_read: Arc::new(Mutex::new(None)),
             block_reads: Arc::new(Mutex::new(Vec::new())),
             storage_reads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            fail_storage_after_block_read: Arc::new(AtomicBool::new(false)),
+            block_read_since_storage: Arc::new(AtomicBool::new(false)),
             probe_waits_for: Arc::new(Mutex::new(None)),
             releases_after: Arc::new(Mutex::new(None)),
             ready: Arc::new(AtomicBool::new(true)),
@@ -220,7 +228,16 @@ impl NodeSource for FailoverEndpoint {
 
     async fn fetch_storage_mode(&self) -> Result<NodeStorageMode, SourceError> {
         self.answer().await?;
+        // A real read waits on the network, so other tasks run first.
+        tokio::task::yield_now().await;
         self.storage_reads.fetch_add(1, Ordering::SeqCst);
+        if self.block_read_since_storage.swap(false, Ordering::SeqCst)
+            && self.fail_storage_after_block_read.load(Ordering::SeqCst)
+        {
+            return Err(SourceError::NodeUnavailable {
+                reason: "connection refused".to_owned(),
+            });
+        }
         let storage_mode = *self.storage_mode.lock();
         self.release_after(FinalCall::StorageMode);
         storage_mode.map_err(|reason| SourceError::NodeUnavailable {
@@ -249,6 +266,7 @@ impl NodeSource for FailoverEndpoint {
             });
         }
         self.block_reads.lock().push(height);
+        self.block_read_since_storage.store(true, Ordering::SeqCst);
         // A pruned Zakura node keeps genesis and fails `getblock` below its
         // horizon.
         if let Ok(NodeStorageMode::Pruned {
@@ -2371,6 +2389,123 @@ async fn a_replacement_rechecks_a_horizon_that_advanced_while_its_blocks_were_re
     assert_eq!(held.current_height, Some(LONG_STORE_TIP));
     assert_eq!(store.event_fence().visible_tip(), block_id(&forked, 10)?);
     assert_eq!(store.displaced_block_count()?, 2);
+    Ok(())
+}
+
+/// The last sample before a commit runs after the control drain.
+///
+/// A control write queued while block 9 is prepared runs in the drain, and
+/// the node prunes past the floor as that write completes. A sample taken
+/// before the drain would let block 9 commit; the sample after it holds the
+/// writer at 8. The runtime is single-threaded and the node's storage read
+/// yields, so the test applies the prune before the sample reads it.
+#[tokio::test]
+async fn the_last_sample_follows_the_control_drain() -> TestResult {
+    let PublishedStore {
+        blocks,
+        store,
+        _directory,
+    } = published_long_store().await?;
+    let node = pruned_endpoint_to(&blocks, 10, pruned_from(LONG_STORE_RECOVERY_FLOOR))?;
+    let block_nine_read = Arc::new(tokio::sync::Semaphore::new(0));
+    *node.releases_after.lock() = Some((
+        FinalCall::Block(BlockHeight::new(LONG_STORE_TIP + 1)),
+        Arc::clone(&block_nine_read),
+    ));
+    let readiness = Readiness::default();
+    let composed = ComposedReadiness::new(readiness.clone(), &[]);
+    let cancel = CancellationToken::new();
+    let follower = CanonicalFollower::new(
+        &node,
+        Arc::new(sample_regtest_upgrade_activations()),
+        checking_follow_config(10, Duration::from_hours(1)),
+        &composed,
+        &cancel,
+    );
+    let (canonical, commands) = zinder_ingest::canonical_control_channel();
+    let prune_during_the_drain = async {
+        let _read = block_nine_read.acquire().await;
+        // Queued while block 9 is prepared, so the drain applies it.
+        let _reply = canonical
+            .release_projection_build_lease(
+                zinder_proto::v1::ingest::CanonicalProjectionBuildLease::default(),
+            )
+            .await;
+        *node.storage_mode.lock() = Ok(pruned_from(LONG_STORE_RECOVERY_FLOOR + 1));
+        let held = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let report = readiness.report();
+                if matches!(
+                    report.cause,
+                    ReadinessCause::NodeRetainedHistoryInsufficient { .. }
+                ) {
+                    return report;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        cancel.cancel();
+        held
+    };
+
+    let (follow_outcome, held) = tokio::join!(
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            follow_canonical_tip_with_control(store, follower, commands),
+        ),
+        prune_during_the_drain
+    );
+    let store = follow_outcome??;
+    let held = held?;
+
+    assert_eq!(held.current_height, Some(LONG_STORE_TIP));
+    assert_eq!(
+        store.event_fence().visible_tip(),
+        block_id(&blocks, LONG_STORE_TIP)?
+    );
+    Ok(())
+}
+
+/// A failed last sample is a source failure like any other read.
+///
+/// The active node drops its connection on every storage read that follows
+/// a block read, so only the sample before each commit fails. Those
+/// failures count toward failover, and ingest switches to the standby.
+#[tokio::test]
+async fn repeated_failures_of_the_last_sample_reach_failover() -> TestResult {
+    let PublishedStore {
+        blocks,
+        store,
+        _directory: directory,
+    } = published_long_store().await?;
+    let store_summary = read_ready_store_summary(&directory.path().join("canonical"))?
+        .ok_or("the store is READY")?;
+    let primary = pruned_endpoint_to(&blocks, 10, pruned_from(LONG_STORE_RECOVERY_FLOOR))?;
+    primary
+        .fail_storage_after_block_read
+        .store(true, Ordering::SeqCst);
+    let standby = FailoverEndpoint::serving(&blocks, 10)?;
+    let started = StartedFailover::start_for_store(
+        vec![primary, standby],
+        FailoverRun::to_height(10),
+        Some(&store_summary),
+    )
+    .await?;
+
+    let store = tokio::time::timeout(
+        Duration::from_secs(60),
+        follow_canonical_tip(
+            store,
+            started.follower_checking_retained_history(10, Duration::from_millis(50)),
+        ),
+    )
+    .await??;
+    let failover = started.failover.clone();
+    started.stop().await?;
+
+    assert_eq!(failover.active_position(), 1);
+    assert_eq!(store.event_fence().visible_tip(), block_id(&blocks, 10)?);
     Ok(())
 }
 

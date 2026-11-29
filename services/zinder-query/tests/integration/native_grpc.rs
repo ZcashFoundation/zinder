@@ -24,7 +24,7 @@ use zinder_proto::capabilities::{
     INGEST_CONTROL_MEMPOOL_TRANSACTION_V2, INGEST_CONTROL_SERVER_INFO_V1,
     INGEST_CONTROL_WRITER_STATUS_V1, WALLET_BROADCAST_TRANSACTION_V1, WALLET_EVENTS_CHAIN_V1,
     WALLET_EVENTS_MEMPOOL_V2, WALLET_READ_FULL_BLOCK_AT_V1, WALLET_READ_TRANSACTION_BY_ID_V2,
-    WALLET_READ_TRANSACTION_BYTES_V2, WALLET_SNAPSHOT_MEMPOOL_V3,
+    WALLET_READ_TRANSACTION_BYTES_V1, WALLET_READ_TRANSACTION_BYTES_V2, WALLET_SNAPSHOT_MEMPOOL_V3,
 };
 use zinder_proto::v1::{
     ingest::{
@@ -842,6 +842,12 @@ async fn lean_wallet_advertises_transaction_bytes_only_while_its_node_is_a_verif
     assert!(query.refresh_transaction_byte_evidence().await);
     assert!(advertised(&query));
     assert!(served().await?, "ServerInfo kept its startup capabilities");
+    assert!(
+        !query
+            .native_endpoint_capabilities()
+            .contains(WALLET_READ_TRANSACTION_BYTES_V1),
+        "a node-backed store advertised the lifetime promise"
+    );
     for (pruned_storage, reason) in [
         (
             serde_json::json!({"blocks": 1, "pruned": true, "pruneheight": 0}),
@@ -1395,6 +1401,11 @@ async fn assert_native_retention_case(
         has_capability(&server_info, WALLET_READ_TRANSACTION_BYTES_V2),
         expect_transaction_bytes,
         "{raw_blob_retention} retention advertised incorrect mined transaction-byte support"
+    );
+    assert_eq!(
+        has_capability(&server_info, WALLET_READ_TRANSACTION_BYTES_V1),
+        expect_transaction_bytes,
+        "{raw_blob_retention} retention advertised incorrect lifetime transaction-byte support"
     );
     assert_eq!(
         has_capability(&server_info, WALLET_READ_FULL_BLOCK_AT_V1),
