@@ -586,13 +586,15 @@ async fn project_wallet(
                     };
                     match runtime.block_on(canonical_control.renew(candidate)) {
                         Ok(renewed) => canonical_lease = renewed,
-                        // Mid-step, the current leases still hold, so a
-                        // transient failure only declines this renewal. The
-                        // build asks again at its next check, and an expired
-                        // lease fails that attempt.
                         Err(error)
-                            if phase.is_in_progress()
-                                && is_transient_canonical_control_failure(&error) =>
+                            if retries_retention_renewal(
+                                phase,
+                                &error,
+                                now,
+                                canonical_lease
+                                    .expires_at()
+                                    .min(request.lease().expires_at()),
+                            ) =>
                         {
                             tracing::warn!(
                                 target: "zinder::projector",
@@ -2945,6 +2947,23 @@ fn is_strict_lease_extension(candidate: UnixTimestampMillis, current: UnixTimest
     candidate > current
 }
 
+/// Returns whether a failed retention renewal only declines this heartbeat.
+///
+/// Mid-step, the build asks again at its next check, so a transient failure
+/// waits for that check while both leases are still live. Once either lease
+/// has expired, or at a phase boundary, the failure stops the build and keeps
+/// its cause.
+fn retries_retention_renewal(
+    phase: WalletBuildLeasePhase,
+    error: &CanonicalWriterControlError,
+    now: UnixTimestampMillis,
+    leases_expire_at: UnixTimestampMillis,
+) -> bool {
+    phase.is_in_progress()
+        && now < leases_expire_at
+        && is_transient_canonical_control_failure(error)
+}
+
 /// Returns whether a canonical-control failure may clear on a later attempt.
 ///
 /// The writer answers an expired or unknown lease and an invalid request with
@@ -3079,9 +3098,9 @@ mod tests {
         is_transient_canonical_control_failure, lease_expiry, plan_next_wallet_transition,
         reconciliation_ranges, report_writer_fence_lag, require_bounded_reconciliation_replay,
         require_built_wallet_source, require_pre_promotion_follower_admission,
-        require_retention_lease_anchor, secondary_holds_unapplied_events,
-        settled_tip_for_transition, validate_one_retained_event_page,
-        wallet_source_identity_from_fence,
+        require_retention_lease_anchor, retries_retention_renewal,
+        secondary_holds_unapplied_events, settled_tip_for_transition,
+        validate_one_retained_event_page, wallet_source_identity_from_fence,
     };
     use zinder_proto::v1::ingest::{
         CanonicalEventBlockRange, CanonicalEventPageResponse, CanonicalRetainedEventKind,
@@ -3126,6 +3145,50 @@ mod tests {
         }
         assert!(!is_transient_canonical_control_failure(
             &CanonicalWriterControlError::InvalidResponse("test".to_owned())
+        ));
+    }
+
+    #[test]
+    fn a_transient_retention_failure_retries_mid_step_only_while_both_leases_live() {
+        use super::CanonicalWriterControlError;
+        use zinder_wallet_rocksdb::WalletBuildLeasePhase;
+
+        let unavailable =
+            CanonicalWriterControlError::Status(tonic::Status::unavailable("writer restarting"));
+        let expires_at = UnixTimestampMillis::new(10_000);
+        let replay = WalletBuildLeasePhase::CanonicalReplayInProgress;
+
+        // Repeated unanswered renewals are retried up to the expiry, and the
+        // first attempt at or after it fails the build with its cause.
+        for now in [1_000, 5_000, 9_999] {
+            assert!(retries_retention_renewal(
+                replay,
+                &unavailable,
+                UnixTimestampMillis::new(now),
+                expires_at
+            ));
+        }
+        for now in [10_000, 10_001] {
+            assert!(!retries_retention_renewal(
+                replay,
+                &unavailable,
+                UnixTimestampMillis::new(now),
+                expires_at
+            ));
+        }
+        assert!(!retries_retention_renewal(
+            WalletBuildLeasePhase::CanonicalReplayComplete,
+            &unavailable,
+            UnixTimestampMillis::new(1_000),
+            expires_at
+        ));
+        assert!(!retries_retention_renewal(
+            replay,
+            &CanonicalWriterControlError::Status(tonic::Status::failed_precondition(
+                "projection build lease has expired"
+            )),
+            UnixTimestampMillis::new(1_000),
+            expires_at
         ));
     }
 
