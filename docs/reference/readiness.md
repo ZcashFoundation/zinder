@@ -137,7 +137,18 @@ Standalone role binaries have two CLI differences:
 - The whole probe takes at most 3 seconds, below the 5-second timeout of the
   image and Compose healthchecks.
 
-In `deploy/docker-compose.yml`, `zinder-index` (`:9105`) and `zinder-serve` (`:9108`) both run `zinder healthcheck` without `--ready`, probing `/healthz` liveness so Docker can keep containers marked healthy while initial construction and catch-up run. Always check readiness separately via `/readyz` (`http://127.0.0.1:9108/readyz`, `zinder healthcheck --ready --addr 127.0.0.1:9108`, or `grpc.health.v1.Health`) before routing client traffic. The single OCI image sets `HEALTHCHECK ... CMD ["/usr/local/bin/zinder", "healthcheck"]` for `/healthz`, while Kubernetes readiness probes query `/readyz` on `:9108` (see [Deploying the single-volume container](../runbooks/deploying-single-volume.md)).
+In `deploy/docker-compose.yml`, `zinder-index` probes `/readyz` on port
+`9105`. `docker compose up -d` waits for the index to report ready before
+starting `zinder-serve`. `DEPLOY_INDEX_HEALTH_START_PERIOD` sets how long
+Docker ignores failed probes during first startup. It defaults to 24 hours
+to allow for store construction. See [Deploying Zinder](../runbooks/deploying.md#quickstart-with-docker-compose).
+
+`zinder-serve` probes `/healthz` on port `9108`. Before routing client
+traffic, check the reader's `/readyz` with
+`zinder healthcheck --ready --addr 127.0.0.1:9108` or use
+`grpc.health.v1.Health`. The OCI image's default health check probes
+`/healthz`. Kubernetes readiness probes query `/readyz` on port `9108`.
+See [Deploying the single-volume container](../runbooks/deploying-single-volume.md).
 
 ## gRPC health
 
@@ -164,7 +175,10 @@ Use `zinder-query grpc-healthcheck <ADDR>` to probe any of these plaintext gRPC
 listeners. For example, `zinder-query grpc-healthcheck '[::1]:9067'`
 checks the single-volume lightwalletd listener. The command exits 0 for
 `SERVING`, 3 for a non-serving health response, and 1 if the call fails.
-Connecting and receiving the reply share a three-second deadline.
+Connecting and receiving the reply share a three-second deadline. For a
+[TLS-enabled gRPC listener](configuration.md#public-grpc-tls), use a gRPC
+client configured with the server CA and any required query client certificate.
+`zinder healthcheck` continues to probe the separate operational HTTP endpoint.
 
 The health service and gRPC reflection stay reachable while the runtime
 refuses wallet or Explorer calls with `SERVICE_NOT_READY`. Both accept calls
@@ -352,6 +366,11 @@ published pair of read-only store copies: one canonical and one wallet.
 Before publishing a pair, the reader checks it against the writer's private
 status RPC. The pair alone decides readiness. The reasons are recorded in
 [ADR-0016](../adrs/0016-wallet-serving-readiness.md).
+
+Checkpoint coverage is independent of READY and is reported by
+`zinder_ingest_tree_state_densification_complete` on the `/metrics` endpoint
+of `zinder serve` in single-volume deployments or `zinder index` in split
+deployments. [Ingest metrics](metrics.md#following-the-chain)
 
 | Cause | When |
 | --- | --- |

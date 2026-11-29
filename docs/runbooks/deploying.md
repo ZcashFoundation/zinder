@@ -57,7 +57,7 @@ You need an archive Zebra or Zakura node on the same network. Ingest reads every
 - **CPU:** 8–16+ vCPUs on an x86-64 host that meets the optimized build requirements above, or AArch64. The optimized builds enable `pasta_curves/asm`, saving ~6.7–8.2% on Orchard Merkle hashing and canonical construction benchmarks. To enable it when compiling directly with Cargo, pass `--features pasta_curves/asm`.
 - **RAM:** **64+ GiB RAM** and size `zinder-serve`'s cgroup memory limit above **32 GiB** (`DEPLOY_SERVE_MEMORY_LIMIT`). Allow room for the active settled-segment working set and the rest of the process. If range-stream `wait_timeout` refusals rise alongside disk read saturation, check the [settled-segment memory gauges](../reference/metrics.md#storage) and raise the limit to accommodate the serving workload.
 - **Node feed:** Set `ZINDER_NODE__INDEXER_GRPC_ADDR` in `zinder.env` (and `ZINDER_INGEST__SOURCE=zebra-indexer-grpc`, plus any `ZINDER_NODE__INDEXER_TLS__*` PEMs, in writer-only `index.env` pointed to by `DEPLOY_INDEX_ENV`) to stream mempool events and fetch blocks as binary protobufs instead of polling the full mempool over JSON-RPC on every block.
-- **Edge proxy:** Put a TLS proxy with per-client connection, request, and stream limits in front of the listeners ([Exposing over TLS](exposing-over-tls.md)).
+- **Edge proxy:** Apply per-client connection, request, and stream limits at the edge. You can terminate TLS there or enable [built-in PEM TLS](../reference/configuration.md#public-grpc-tls) on each public gRPC listener. [Exposing over TLS](exposing-over-tls.md).
 
 The two-container Compose manifest defaults `DEPLOY_SERVE_MEMORY_LIMIT` to
 `8g`. For a native systemd deployment, set the equivalent ceiling with
@@ -123,7 +123,7 @@ headroom and [Zebra's separate disk budget](https://zebra.zfnd.org/user/requirem
 
    When readiness returns HTTP 200, point a local lightwalletd-compatible
    client at `127.0.0.1:9067`. For another device, follow
-   [Exposing over TLS](exposing-over-tls.md) and proxy only the wallet port.
+   [Exposing over TLS](exposing-over-tls.md) before publishing the wallet port.
 
 4. Stop the bundle and keep its state. The Zinder store and Zebra chain state
    live in separate named volumes.
@@ -199,7 +199,9 @@ This quickstart runs Zinder on Testnet beside a Zebra node from the [Z3 stack](h
      -f deploy/docker-compose.yml up -d --no-build
    ```
 
-   Compose runs `state-init` (setting `/var/lib/zinder` ownership to `10001:10001` while keeping `/var/lib/zinder/canonical` and `/var/lib/zinder/wallet` absent until writers publish them), starts `zinder-index`, and starts `zinder-serve --readers-only` sharing its volume and network namespace.
+   Compose runs `state-init` to set `/var/lib/zinder` ownership to `10001:10001`, then starts `zinder-index`. The index health check probes `/readyz`. Once the writers report ready, Compose starts `zinder-serve --readers-only` in the shared volume and network namespace. See [Initial sync](initial-sync.md#start-and-watch-the-sync) for the order in which the supervisor starts individual roles.
+
+   The index health check allows 24 hours for first startup by default. Set `DEPLOY_INDEX_HEALTH_START_PERIOD` in the Compose env file if your build needs more time. If Compose exits because the index is still syncing, leave `zinder-index` running, wait for its `/readyz` to return HTTP 200, then rerun the same `up` command to start the readers.
 
 5. Check `/healthz` and `/readyz` on `zinder-index` and `zinder-serve` (`{"status":"ready",...}` once serving, or HTTP 503 while syncing):
 
@@ -234,7 +236,11 @@ docker compose --env-file deploy/profiles/testnet/deploy.env \
 
 ## Before you expose it
 
-Zinder listeners serve plaintext gRPC and REST. Put TLS termination, authentication, and per-client rate/connection limits in front of them using [Exposing over TLS](exposing-over-tls.md). Keep operational, control, and observability ports private as listed in the [security boundary](../architecture/service-operations.md#security-boundary).
+Configure [built-in PEM TLS](../reference/configuration.md#public-grpc-tls)
+or terminate TLS at your proxy before exposing a public gRPC listener. Use an
+edge proxy for Cipherscan REST and per-client authentication, rate limits, and
+connection limits. Keep operational, control, and observability ports private.
+[Exposing over TLS](exposing-over-tls.md) and [Security boundary](../architecture/service-operations.md#security-boundary).
 
 ## What happens next
 

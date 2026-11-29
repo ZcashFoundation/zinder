@@ -12,6 +12,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+arc-swap.workspace = true
 axum.workspace = true
 bytes.workspace = true
 clap = { workspace = true, features = ["derive"] }

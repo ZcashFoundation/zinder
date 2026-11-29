@@ -3,7 +3,7 @@
 use std::{
     collections::HashSet,
     fs::OpenOptions,
-    io::Write,
+    io::{self, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
@@ -15,6 +15,8 @@ use thiserror::Error;
 use tokio::{net::TcpStream, process::Command};
 use tokio_util::sync::CancellationToken;
 use zinder_runtime::cancel_on_terminating_signal;
+use zinder_store::{CanonicalStoreError, RocksDbCanonicalStore, is_missing_table_file_error};
+use zinder_wallet_rocksdb::{RocksDbWalletError, RocksDbWalletSecondary};
 
 use crate::{
     cli::ServiceRole,
@@ -27,8 +29,12 @@ use crate::{
 };
 
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const STORE_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const STORE_PROBE_ATTEMPTS: u8 = 3;
 const STEADY_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(20);
+#[cfg(target_os = "linux")]
+const SUPERVISOR_PID_ENV: &str = "_ZINDER_SUPERVISOR_PID";
 
 /// Error returned when supervising preset roles fails.
 #[derive(Debug, Error)]
@@ -39,6 +45,15 @@ pub enum SupervisorError {
     /// Failed to prepare private temporary runtime config files or reserve sockets.
     #[error("supervisor setup failed: {0}")]
     Setup(#[from] std::io::Error),
+    /// The blocking task for a readers-only startup probe failed.
+    #[error("startup store probe task failed: {0}")]
+    StoreProbeTask(#[from] tokio::task::JoinError),
+    /// Failed to read canonical store readiness before launching readers.
+    #[error("canonical startup readiness probe failed: {0}")]
+    CanonicalStoreProbe(#[from] CanonicalStoreError),
+    /// Failed to read wallet store readiness before launching readers.
+    #[error("wallet startup readiness probe failed: {0}")]
+    WalletStoreProbe(#[from] RocksDbWalletError),
     /// Failed to resolve or spawn the `zinder` binary for a child role.
     #[error("failed to launch child role `{role}`: {source}")]
     Spawn {
@@ -73,6 +88,8 @@ struct ManagedChild {
     ops_addr: SocketAddr,
     process: Option<tokio::process::Child>,
     snapshot: RoleOpsSnapshot,
+    #[cfg(target_os = "linux")]
+    isolated_process_group: bool,
 }
 
 enum StartupGate {
@@ -81,9 +98,7 @@ enum StartupGate {
         canonical_path: PathBuf,
         control_addr: SocketAddr,
     },
-    WalletPrimary {
-        wallet_path: PathBuf,
-    },
+    ProjectorReady,
     TcpEndpoint {
         addr: SocketAddr,
     },
@@ -108,14 +123,23 @@ pub async fn run_supervision(plan: SupervisionPlan) -> Result<(), SupervisorErro
         zinder_core::wire::encode_zinder_native_chain_name(plan.network),
         initial_snaps,
     );
+    let reload = tls_reload_signal(&plan)?;
     let ops_handle = bind_t0_ops(plan.ops_listen_addr, shared_ops.clone()).await?;
     let cancel = CancellationToken::new();
     let _signal_guard = cancel_on_terminating_signal(cancel.clone());
 
-    let mut managed = prepare_managed_children(&plan, runtime_dir.path(), &ops_ports)?;
+    let mut managed = prepare_managed_children(
+        &plan,
+        runtime_dir.path(),
+        &ops_ports,
+        isolate_tls_children(&reload),
+    )?;
     let exe_path = std::env::current_exe()?;
     let run_outcome =
-        supervise_lifecycle(&exe_path, &plan, &mut managed, &shared_ops, &cancel).await;
+        match start_children(&exe_path, &plan, &mut managed, &shared_ops, &cancel).await {
+            Ok(()) => monitor_children(&mut managed, &shared_ops, &cancel, reload).await,
+            Err(error) => Err(error),
+        };
 
     shared_ops.set_stage(if run_outcome.is_ok() {
         StartupStage::ShuttingDown
@@ -152,7 +176,10 @@ fn prepare_managed_children(
     plan: &SupervisionPlan,
     dir: &Path,
     ops_ports: &[u16],
+    isolated_process_group: bool,
 ) -> Result<Vec<ManagedChild>, SupervisorError> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = isolated_process_group;
     let mut children = Vec::with_capacity(plan.roles.len());
     for (spec, port) in plan.roles.iter().zip(ops_ports) {
         let config_file = dir.join(format!("{}.toml", spec.role.label()));
@@ -166,6 +193,8 @@ fn prepare_managed_children(
             ops_addr,
             process: None,
             snapshot,
+            #[cfg(target_os = "linux")]
+            isolated_process_group,
         });
     }
     Ok(children)
@@ -196,18 +225,23 @@ fn reserve_loopback_ports(count: usize) -> std::io::Result<Vec<u16>> {
     Ok(ports)
 }
 
-async fn supervise_lifecycle(
+async fn start_children(
     exe_path: &Path,
     plan: &SupervisionPlan,
     managed: &mut [ManagedChild],
     shared_ops: &SharedOpsState,
     cancel: &CancellationToken,
 ) -> Result<(), SupervisorError> {
+    if plan.readers_only {
+        wait_for_reader_stores(plan, shared_ops, cancel).await?;
+    }
+
     for idx in 0..managed.len() {
         if cancel.is_cancelled() {
             return Ok(());
         }
         let role = managed[idx].spec.role;
+        // Linux ties parent-death signals to the spawning thread. Spawn on the main thread.
         let child = spawn_role_process(exe_path, &managed[idx])?;
         managed[idx].process = Some(child);
         tracing::info!(
@@ -220,13 +254,196 @@ async fn supervise_lifecycle(
         wait_for_gate(managed, &gate, shared_ops, cancel).await?;
     }
 
-    loop {
+    Ok(())
+}
+
+async fn monitor_children(
+    managed: &mut [ManagedChild],
+    shared_ops: &SharedOpsState,
+    cancel: &CancellationToken,
+    mut reload: TlsReloadSignal,
+) -> Result<(), SupervisorError> {
+    while !cancel.is_cancelled() {
         poll_children_and_publish(managed, shared_ops).await?;
         tokio::select! {
             () = cancel.cancelled() => return Ok(()),
             () = tokio::time::sleep(STEADY_POLL_INTERVAL) => {}
+            () = wait_for_tls_reload(&mut reload) => signal_tls_roles(managed).await,
         }
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+type TlsReloadSignal = Option<tokio::signal::unix::Signal>;
+#[cfg(not(unix))]
+type TlsReloadSignal = ();
+
+#[cfg(unix)]
+fn tls_reload_signal(plan: &SupervisionPlan) -> std::io::Result<TlsReloadSignal> {
+    use tokio::signal::unix::{SignalKind, signal};
+    if plan.roles.iter().any(|spec| {
+        let config = &spec.validation_config;
+        config.query.tls.is_some() || config.compat.tls.is_some() || config.explorer.tls.is_some()
+    }) {
+        signal(SignalKind::hangup()).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(not(unix))]
+const fn tls_reload_signal(_plan: &SupervisionPlan) -> std::io::Result<TlsReloadSignal> {
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+const fn isolate_tls_children(reload: &TlsReloadSignal) -> bool {
+    reload.is_some()
+}
+
+#[cfg(not(target_os = "linux"))]
+const fn isolate_tls_children(_: &TlsReloadSignal) -> bool {
+    false
+}
+
+#[cfg(unix)]
+async fn wait_for_tls_reload(reload: &mut TlsReloadSignal) {
+    if let Some(signal) = reload
+        && signal.recv().await.is_some()
+    {
+        return;
+    }
+    std::future::pending::<()>().await;
+}
+
+#[cfg(not(unix))]
+async fn wait_for_tls_reload(_: &mut TlsReloadSignal) {
+    std::future::pending::<()>().await;
+}
+
+#[cfg(unix)]
+fn role_has_file_tls(spec: &RoleLaunchSpec) -> bool {
+    let config = &spec.validation_config;
+    config
+        .query
+        .tls
+        .as_ref()
+        .is_some_and(zinder_runtime::QueryTlsSection::has_files)
+        || config
+            .compat
+            .tls
+            .as_ref()
+            .is_some_and(zinder_runtime::PublicGrpcTlsSection::has_files)
+        || config
+            .explorer
+            .tls
+            .as_ref()
+            .is_some_and(zinder_runtime::PublicGrpcTlsSection::has_files)
+}
+
+#[cfg(unix)]
+async fn signal_tls_roles(managed: &[ManagedChild]) {
+    for entry in managed
+        .iter()
+        .filter(|entry| role_has_file_tls(&entry.spec))
+    {
+        let Some(pid) = entry.process.as_ref().and_then(child_pid) else {
+            continue;
+        };
+        // The role installs its signal handler before its ops endpoint can respond.
+        if fetch_child_readyz(entry.ops_addr).await.is_some()
+            && let Err(error) = rustix::process::kill_process(pid, rustix::process::Signal::HUP)
+        {
+            tracing::warn!(role = entry.spec.role.label(), %error, "unable to forward SIGHUP");
+        }
+    }
+}
+
+#[cfg(not(unix))]
+const fn signal_tls_roles(_: &[ManagedChild]) -> std::future::Ready<()> {
+    std::future::ready(())
+}
+
+#[cfg(unix)]
+fn child_pid(child: &tokio::process::Child) -> Option<rustix::process::Pid> {
+    child
+        .id()
+        .and_then(|pid| i32::try_from(pid).ok())
+        .and_then(rustix::process::Pid::from_raw)
+}
+
+async fn wait_for_reader_stores(
+    plan: &SupervisionPlan,
+    shared_ops: &SharedOpsState,
+    cancel: &CancellationToken,
+) -> Result<(), SupervisorError> {
+    let canonical_path = plan.canonical_path.clone();
+    wait_for_store_ready(cancel, move || {
+        Ok(RocksDbCanonicalStore::read_ready_summary(&canonical_path)?.is_some())
+    })
+    .await?;
+
+    if let Some(wallet_path) = &plan.wallet_path
+        && !cancel.is_cancelled()
+    {
+        shared_ops.set_stage(StartupStage::CatchingUpWalletProjection);
+        let wallet_path = wallet_path.clone();
+        let network = plan.network;
+        wait_for_store_ready(cancel, move || {
+            Ok(RocksDbWalletSecondary::primary_is_ready(
+                &wallet_path,
+                network,
+            )?)
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+async fn wait_for_store_ready(
+    cancel: &CancellationToken,
+    probe: impl Fn() -> Result<bool, SupervisorError> + Clone + Send + 'static,
+) -> Result<(), SupervisorError> {
+    let wait = async move {
+        let mut consecutive_errors = 0;
+        loop {
+            match tokio::task::spawn_blocking(probe.clone()).await? {
+                Ok(true) => return Ok(()),
+                Ok(false) => consecutive_errors = 0,
+                Err(error)
+                    if consecutive_errors + 1 < STORE_PROBE_ATTEMPTS
+                        && can_retry_store_probe(&error) =>
+                {
+                    consecutive_errors += 1;
+                }
+                Err(error) => return Err(error),
+            }
+            tokio::time::sleep(STORE_POLL_INTERVAL).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Ok(()),
+        outcome = wait => outcome,
+    }
+}
+
+fn can_retry_store_probe(error: &SupervisorError) -> bool {
+    matches!(
+        error,
+        SupervisorError::CanonicalStoreProbe(CanonicalStoreError::RocksDbOperation {
+            source, ..
+        })
+        | SupervisorError::WalletStoreProbe(RocksDbWalletError::RocksDbOperation {
+            source, ..
+        }) if is_missing_table_file_error(source)
+    ) || matches!(
+        error,
+        SupervisorError::CanonicalStoreProbe(CanonicalStoreError::PathUnavailable {
+            source, ..
+        }) if source.kind() == io::ErrorKind::NotFound
+    )
 }
 
 fn startup_gate_after(role: ServiceRole, plan: &SupervisionPlan) -> StartupGate {
@@ -239,15 +456,7 @@ fn startup_gate_after(role: ServiceRole, plan: &SupervisionPlan) -> StartupGate 
                     control_addr: loopback_connect_addr(control_addr),
                 }
             }),
-        ServiceRole::Projector => {
-            plan.wallet_path
-                .as_ref()
-                .map_or(StartupGate::None, |wallet_path| {
-                    StartupGate::WalletPrimary {
-                        wallet_path: wallet_path.clone(),
-                    }
-                })
-        }
+        ServiceRole::Projector => StartupGate::ProjectorReady,
         ServiceRole::Query => {
             plan.query_listen_addr
                 .map_or(StartupGate::None, |addr| StartupGate::TcpEndpoint {
@@ -272,7 +481,7 @@ async fn wait_for_gate(
 ) -> Result<(), SupervisorError> {
     while !cancel.is_cancelled() {
         poll_children_and_publish(managed, shared_ops).await?;
-        if gate_satisfied(gate).await {
+        if gate_satisfied(gate, managed.iter().map(|entry| &entry.snapshot)).await {
             return Ok(());
         }
         tokio::select! {
@@ -283,7 +492,10 @@ async fn wait_for_gate(
     Ok(())
 }
 
-async fn gate_satisfied(gate: &StartupGate) -> bool {
+async fn gate_satisfied<'a>(
+    gate: &StartupGate,
+    mut snapshots: impl Iterator<Item = &'a RoleOpsSnapshot>,
+) -> bool {
     match gate {
         StartupGate::None => true,
         StartupGate::CanonicalPrimaryAndControl {
@@ -293,7 +505,9 @@ async fn gate_satisfied(gate: &StartupGate) -> bool {
             canonical_path.join("CURRENT").exists()
                 && TcpStream::connect(*control_addr).await.is_ok()
         }
-        StartupGate::WalletPrimary { wallet_path } => wallet_path.join("CURRENT").exists(),
+        StartupGate::ProjectorReady => {
+            snapshots.any(|snapshot| snapshot.role_kind == ServiceRole::Projector && snapshot.ready)
+        }
         StartupGate::TcpEndpoint { addr } => TcpStream::connect(*addr).await.is_ok(),
     }
 }
@@ -321,10 +535,46 @@ fn spawn_role_process(
         .stdin(Stdio::null())
         .kill_on_drop(true);
 
+    #[cfg(target_os = "linux")]
+    {
+        cmd.env_remove(SUPERVISOR_PID_ENV);
+        if entry.isolated_process_group {
+            cmd.process_group(0).env(
+                SUPERVISOR_PID_ENV,
+                rustix::process::getpid().as_raw_pid().to_string(),
+            );
+        }
+    }
     cmd.spawn().map_err(|source| SupervisorError::Spawn {
         role: entry.spec.role.label(),
         source,
     })
+}
+
+/// Requests shutdown on supervisor death for an isolated role before role startup.
+#[cfg(target_os = "linux")]
+pub(crate) fn bind_to_supervisor() -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+
+    use rustix::process::{Pid, Signal, getppid, set_parent_process_death_signal};
+
+    let Some(pid) = std::env::var_os(SUPERVISOR_PID_ENV) else {
+        return Ok(());
+    };
+    let supervisor = pid
+        .to_str()
+        .and_then(|pid| pid.parse().ok())
+        .and_then(Pid::from_raw)
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "invalid supervisor PID"))?;
+    set_parent_process_death_signal(Some(Signal::TERM))?;
+    // The kernel cannot signal us if the supervisor died before registration.
+    if getppid() != Some(supervisor) {
+        return Err(Error::new(
+            ErrorKind::NotConnected,
+            "supervisor exited before role startup",
+        ));
+    }
+    Ok(())
 }
 
 async fn poll_children_and_publish(
@@ -453,10 +703,7 @@ async fn shutdown_children(managed: &mut [ManagedChild]) {
 
 fn signal_terminate_child(child: &tokio::process::Child) {
     #[cfg(unix)]
-    if let Some(raw_pid) = child.id()
-        && let Ok(raw_i32) = i32::try_from(raw_pid)
-        && let Some(pid) = rustix::process::Pid::from_raw(raw_i32)
-    {
+    if let Some(pid) = child_pid(child) {
         let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
         return;
     }
@@ -472,5 +719,59 @@ const fn loopback_connect_addr(addr: SocketAddr) -> SocketAddr {
             SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), addr.port())
         }
         IpAddr::V4(_) | IpAddr::V6(_) => addr,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    };
+
+    use super::*;
+
+    #[tokio::test]
+    async fn readers_retry_transient_canonical_probe_errors_within_budget() {
+        for failures in [1, STORE_PROBE_ATTEMPTS] {
+            let attempts = Arc::new(AtomicU8::new(0));
+            let probe_attempts = Arc::clone(&attempts);
+            let outcome = wait_for_store_ready(&CancellationToken::new(), move || {
+                let attempt = probe_attempts.fetch_add(1, Ordering::Relaxed);
+                if attempt < failures {
+                    return Err(CanonicalStoreError::PathUnavailable {
+                        path: PathBuf::from("canonical"),
+                        source: io::Error::from(io::ErrorKind::NotFound),
+                    }
+                    .into());
+                }
+                Ok(true)
+            })
+            .await;
+
+            assert_eq!(outcome.is_ok(), failures < STORE_PROBE_ATTEMPTS);
+            assert_eq!(
+                attempts.load(Ordering::Relaxed),
+                (failures + 1).min(STORE_PROBE_ATTEMPTS)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn wallet_current_does_not_release_readers_before_projector_is_ready()
+    -> std::io::Result<()> {
+        let directory = TempDir::new()?;
+        let wallet_path = directory.path().join("wallet");
+        std::fs::create_dir(&wallet_path)?;
+        std::fs::write(wallet_path.join("CURRENT"), "MANIFEST-000001\n")?;
+        let gate = StartupGate::ProjectorReady;
+        let mut projector = RoleOpsSnapshot::starting(ServiceRole::Projector, true, None);
+        let mut ingest = RoleOpsSnapshot::starting(ServiceRole::Ingest, true, None);
+        ingest.ready = true;
+
+        assert!(!gate_satisfied(&gate, [&ingest, &projector].into_iter()).await);
+        projector.ready = true;
+        assert!(gate_satisfied(&gate, [&ingest, &projector].into_iter()).await);
+        Ok(())
     }
 }

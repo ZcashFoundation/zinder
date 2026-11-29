@@ -55,3 +55,4 @@ tracing.workspace = true
 zinder-ingest.workspace = true
 zinder-query.workspace = true
 zinder-testkit.workspace = true
+zinder-wallet-rocksdb.workspace = true

@@ -19,10 +19,11 @@ use zinder_proto::v1::explorer::{
     TransparentAddressDeltasEntry, TransparentAddressDeltasRecord, TransparentAddressDeltasRequest,
     TransparentAddressDeltasResponse,
 };
-use zinder_proto::v1::wallet::{VisibleTipBlockRequest, wallet_query_client::WalletQueryClient};
+use zinder_proto::v1::wallet::wallet_query_client::WalletQueryClient;
 use zinder_proto::wire::decode_transparent_delta_kind;
 use zinder_runtime::AuthenticatedChannel;
 
+use super::chain_epoch::resolve_chain_epoch;
 use super::clamp_max_entries;
 use super::error::ExplorerError;
 use super::freshness::{
@@ -67,6 +68,7 @@ pub(crate) async fn query_transparent_address_deltas(
         DEFAULT_TRANSPARENT_ADDRESS_DELTAS_ENTRIES,
         MAX_TRANSPARENT_ADDRESS_DELTAS_ENTRIES_PER_REQUEST,
     );
+    let chain_epoch = resolve_chain_epoch(wallet_client, inner.at_epoch_id).await?;
     let (entries, next_cursor) = scan_address_deltas(
         materialized_view_store,
         &DeltaScanParameters {
@@ -77,16 +79,6 @@ pub(crate) async fn query_transparent_address_deltas(
             from_cursor: inner.from_cursor.as_slice(),
         },
     )?;
-    let latest = wallet_client
-        .visible_tip_block(Request::new(VisibleTipBlockRequest { at_epoch_id: None }))
-        .await?
-        .into_inner();
-    let chain_epoch = latest
-        .chain_view
-        .and_then(|chain_view| chain_view.chain_epoch)
-        .ok_or_else(|| {
-            ExplorerError::internal("VisibleTipBlockResponse.chain_view.chain_epoch missing")
-        })?;
     let freshness = attach_upstream_observation(
         upstream_observation_cache,
         build_explorer_freshness(

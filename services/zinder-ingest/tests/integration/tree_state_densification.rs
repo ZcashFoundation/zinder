@@ -18,6 +18,7 @@ use std::{
 };
 
 use parking_lot::Mutex;
+use tokio::{sync::mpsc, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use zinder_core::{BlockHeight, CommitmentTreeCheckpoint, Network, NetworkUpgradeActivations};
 use zinder_ingest::{
@@ -36,7 +37,7 @@ use zinder_store::{
 };
 use zinder_testkit::{
     CanonicalBaseline, CanonicalWriterFixture, ChainFixture, commitment_tree_checkpoints,
-    sample_regtest_upgrade_activations, with_note_commitments,
+    log_capture::LogCapture, sample_regtest_upgrade_activations, with_note_commitments,
 };
 
 const BASELINE_TIP: u32 = 360;
@@ -362,6 +363,175 @@ async fn a_completed_pass_records_its_progress_and_a_restart_commits_nothing() -
         .await?;
     eyre::ensure!(resumed.is_empty(), "a resumed pass committed {resumed:?}");
     Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn coverage_reports_completion_resume_and_newly_settled_work() -> eyre::Result<()> {
+    let harness =
+        Harness::with_chain(&ChainFixture::new(Network::ZcashRegtest).extend_blocks(400))?;
+    let (updates, mut observed) = mpsc::unbounded_channel();
+    let recorder = CoverageRecorder(Arc::new(CoverageGauge(updates)));
+    let _metrics = metrics::set_default_local_recorder(&recorder);
+    let logs = LogCapture::install_for_target("zinder::ingest");
+
+    let initial_cancel = CancellationToken::new();
+    let (initial, _) = harness.start_pass(EVERY_BLOCK, &Hooks::default(), &initial_cancel)?;
+    expect_coverage(&mut observed, 0.0).await?;
+    expect_coverage(&mut observed, 1.0).await?;
+    tokio::time::advance(Duration::from_mins(5)).await;
+    expect_coverage(&mut observed, 1.0).await?;
+    initial_cancel.cancel();
+    initial.await?;
+    assert_completion_events(&logs, &[("300", "360")])?;
+    eyre::ensure!(harness.watermark()?["through_height"] == 300);
+
+    let cancel = CancellationToken::new();
+    let (resumed, commits) = harness.start_pass(EVERY_BLOCK, &Hooks::default(), &cancel)?;
+    expect_coverage(&mut observed, 0.0).await?;
+    expect_coverage(&mut observed, 1.0).await?;
+    eyre::ensure!(commits.lock().is_empty());
+    assert_completion_events(&logs, &[("300", "360")])?;
+
+    harness.append_settled_fixture_blocks()?;
+    tokio::time::advance(Duration::from_mins(5)).await;
+    expect_coverage(&mut observed, 0.0).await?;
+    expect_coverage(&mut observed, 1.0).await?;
+    cancel.cancel();
+    resumed.await?;
+    eyre::ensure!(commits.lock().len() == 1);
+    eyre::ensure!(harness.watermark()?["through_height"] == 400);
+    assert_completion_events(&logs, &[("300", "360"), ("400", "400")])?;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_extends_confirmed_coverage_without_a_new_event() -> eyre::Result<()> {
+    let harness = Harness::publish_with_coverage(
+        &ChainFixture::new(Network::ZcashRegtest).extend_blocks(400),
+        None,
+        Some(EVERY_BLOCK),
+    )?;
+    let (updates, mut observed) = mpsc::unbounded_channel();
+    let recorder = CoverageRecorder(Arc::new(CoverageGauge(updates)));
+    let _metrics = metrics::set_default_local_recorder(&recorder);
+    let logs = LogCapture::install_for_target("zinder::ingest");
+
+    let cancel = CancellationToken::new();
+    let (initial, commits) = harness.start_pass(EVERY_BLOCK, &Hooks::default(), &cancel)?;
+    expect_coverage(&mut observed, 0.0).await?;
+    expect_coverage(&mut observed, 1.0).await?;
+    cancel.cancel();
+    initial.await?;
+    eyre::ensure!(commits.lock().is_empty());
+    let watermark = harness.watermark()?;
+    eyre::ensure!(watermark["through_height"] == 300 && watermark["complete"] == true);
+    assert_completion_events(&logs, &[("300", "360")])?;
+    harness.append_settled_fixture_blocks()?;
+
+    let cancel = CancellationToken::new();
+    let (resumed, commits) = harness.start_pass(EVERY_BLOCK, &Hooks::default(), &cancel)?;
+    expect_coverage(&mut observed, 0.0).await?;
+    expect_coverage(&mut observed, 1.0).await?;
+    cancel.cancel();
+    resumed.await?;
+    eyre::ensure!(commits.lock().is_empty());
+    let watermark = harness.watermark()?;
+    eyre::ensure!(watermark["through_height"] == 400 && watermark["complete"] == true);
+    assert_completion_events(&logs, &[("300", "360")])?;
+    Ok(())
+}
+
+async fn expect_coverage(
+    observed: &mut mpsc::UnboundedReceiver<f64>,
+    expected: f64,
+) -> eyre::Result<()> {
+    tokio::time::timeout(PASS_DEADLINE, async {
+        while let Some(amount) = observed.recv().await {
+            if amount.to_bits() == expected.to_bits() {
+                return Ok(());
+            }
+        }
+        Err(eyre::eyre!("the coverage gauge stopped reporting"))
+    })
+    .await
+    .map_err(|_| eyre::eyre!("the coverage gauge did not report {expected}"))?
+}
+
+fn assert_completion_events(logs: &LogCapture, expected: &[(&str, &str)]) -> eyre::Result<()> {
+    let events = logs.events();
+    let heights = events
+        .iter()
+        .filter(|event| event.field("event") == Some("tree_state_densification_caught_up"))
+        .map(|event| {
+            (
+                event.field("through_height"),
+                event.field("settled_tip_height"),
+            )
+        });
+    eyre::ensure!(
+        heights.eq(expected
+            .iter()
+            .map(|&(through, tip)| (Some(through), Some(tip)))),
+        "unexpected coverage completion events: {events:?}"
+    );
+    Ok(())
+}
+
+struct CoverageGauge(mpsc::UnboundedSender<f64>);
+
+impl metrics::GaugeFn for CoverageGauge {
+    fn increment(&self, _: f64) {}
+    fn decrement(&self, _: f64) {}
+
+    fn set(&self, amount: f64) {
+        let _ = self.0.send(amount);
+    }
+}
+
+struct CoverageRecorder(Arc<CoverageGauge>);
+
+impl metrics::Recorder for CoverageRecorder {
+    fn describe_counter(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+    fn describe_gauge(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+    fn describe_histogram(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+
+    fn register_counter(&self, _: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Counter {
+        metrics::Counter::noop()
+    }
+
+    fn register_gauge(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+        if key.name() == "zinder_ingest_tree_state_densification_complete" {
+            metrics::Gauge::from_arc(Arc::clone(&self.0))
+        } else {
+            metrics::Gauge::noop()
+        }
+    }
+
+    fn register_histogram(
+        &self,
+        _: &metrics::Key,
+        _: &metrics::Metadata<'_>,
+    ) -> metrics::Histogram {
+        metrics::Histogram::noop()
+    }
 }
 
 /// A scan stops after the stride that brings its reads to the budget, so a
@@ -1067,6 +1237,14 @@ impl Harness {
         })
     }
 
+    fn append_settled_fixture_blocks(&self) -> eyre::Result<()> {
+        self.fixture
+            .lock()
+            .as_mut()
+            .ok_or_else(|| eyre::eyre!("the canonical fixture was closed"))?
+            .append_settled_blocks(&self.chain)
+    }
+
     fn with_primary<T>(
         &self,
         read: impl FnOnce(&RocksDbCanonicalStore) -> eyre::Result<T>,
@@ -1162,33 +1340,7 @@ impl Harness {
         cancel: CancellationToken,
         from: BlockHeight,
     ) -> eyre::Result<Vec<TreeStateStrideCommit>> {
-        let writer = FixtureWriter {
-            fixture: Arc::clone(&self.fixture),
-            chain: self.chain.clone(),
-            hooks: hooks.clone(),
-            commits: Arc::new(Mutex::new(Vec::new())),
-        };
-        let commits = Arc::clone(&writer.commits);
-        let task = spawn_tree_state_densification_task(
-            TreeStateDensificationContext {
-                canonical_primary_path: self.primary_path()?,
-                secondary_path: next_secondary_path(self.secondary_root.path()),
-                network_upgrade_activations: Arc::new(self.activations.clone()),
-                raw_blob_retention: RawBlobRetention::None,
-                reorg_policy: CanonicalReorgPolicy::new(TEST_REORG_WINDOW)?,
-                resource_budget: RocksDbResourceBudget::for_local_tests(),
-                writer,
-                gate: following_tip_gate(),
-                config: TreeStateDensificationConfig {
-                    enabled: true,
-                    during_construction: false,
-                    selection,
-                    workers: NonZeroU32::new(2).ok_or_else(|| eyre::eyre!("zero workers"))?,
-                    max_blocks_per_second: NonZeroU32::MAX,
-                },
-            },
-            cancel.clone(),
-        );
+        let (task, commits) = self.start_pass(selection, hooks, &cancel)?;
         let refused = hooks.refuse_seed_height.map(BlockHeight::new);
         let finished = tokio::time::timeout(PASS_DEADLINE, async {
             loop {
@@ -1227,6 +1379,42 @@ impl Harness {
         Ok(commits)
     }
 
+    fn start_pass(
+        &self,
+        selection: TreeStateCheckpointSelection,
+        hooks: &Hooks,
+        cancel: &CancellationToken,
+    ) -> eyre::Result<(JoinHandle<()>, PassCommits)> {
+        let writer = FixtureWriter {
+            fixture: Arc::clone(&self.fixture),
+            chain: self.chain.clone(),
+            hooks: hooks.clone(),
+            commits: Arc::new(Mutex::new(Vec::new())),
+        };
+        let commits = Arc::clone(&writer.commits);
+        let task = spawn_tree_state_densification_task(
+            TreeStateDensificationContext {
+                canonical_primary_path: self.primary_path()?,
+                secondary_path: next_secondary_path(self.secondary_root.path()),
+                network_upgrade_activations: Arc::new(self.activations.clone()),
+                raw_blob_retention: RawBlobRetention::None,
+                reorg_policy: CanonicalReorgPolicy::new(TEST_REORG_WINDOW)?,
+                resource_budget: RocksDbResourceBudget::for_local_tests(),
+                writer,
+                gate: following_tip_gate(),
+                config: TreeStateDensificationConfig {
+                    enabled: true,
+                    during_construction: false,
+                    selection,
+                    workers: NonZeroU32::new(2).ok_or_else(|| eyre::eyre!("zero workers"))?,
+                    max_blocks_per_second: NonZeroU32::MAX,
+                },
+            },
+            cancel.clone(),
+        );
+        Ok((task, commits))
+    }
+
     fn assert_reads_match_the_chain(
         &self,
         heights: std::ops::RangeInclusive<u32>,
@@ -1256,13 +1444,15 @@ struct Hooks {
     append_live_blocks_before_commit: bool,
 }
 
+type PassCommits = Arc<Mutex<Vec<TreeStateStrideCommit>>>;
+
 /// The writer the pass reaches, committing straight to the fixture primary.
 #[derive(Clone)]
 struct FixtureWriter {
     fixture: Arc<Mutex<Option<CanonicalWriterFixture>>>,
     chain: ChainFixture,
     hooks: Hooks,
-    commits: Arc<Mutex<Vec<TreeStateStrideCommit>>>,
+    commits: PassCommits,
 }
 
 impl TreeStateStrideWriter for FixtureWriter {

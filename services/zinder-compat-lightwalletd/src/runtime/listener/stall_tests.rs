@@ -200,6 +200,7 @@ async fn serve_with_response_delay(response_delay: Duration) -> Result<TestServe
     let listener = BrowserListener {
         browser_origins: &origins,
         client_address: ClientAddressSource::Connection,
+        tls: None,
         proxy_protocol: zinder_runtime::GrpcProxyProtocol::default(),
         range_admission: zinder_runtime::GrpcRangeAdmission::default(),
     };

@@ -47,8 +47,7 @@ use zinder_store::{
 };
 
 use crate::{
-    CanonicalBlockContextReader, IngestError, MaterializedViewReplayConfig,
-    MaterializedViewReplayPolicy, PrevoutCache,
+    CanonicalBlockContextReader, IngestError, MaterializedViewReplayConfig, PrevoutCache,
     canonical_block_context::{
         DEFAULT_PREVOUT_CACHE_MAX_OUTPUTS, PREVOUT_CACHE_WARMUP_MIN_REMAINING_BLOCKS,
     },
@@ -71,6 +70,7 @@ const MATERIALIZED_VIEW_REPLAY_STAGE_READ_EVENTS: &str = "read_events";
 const MATERIALIZED_VIEW_REPLAY_STAGE_HYDRATE_BLOCKS: &str = "hydrate_blocks";
 const MATERIALIZED_VIEW_REPLAY_STAGE_DISPATCH_EVENT: &str = "dispatch_event";
 const MATERIALIZED_VIEW_WRITE_SOURCE_CHAIN_EVENT: &str = "chain_event";
+const MATERIALIZED_VIEW_REPLAY_POLICY_LABEL: &str = "canonical-first";
 static MATERIALIZED_VIEW_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 pub(crate) fn materialized_view_write_guard() -> MutexGuard<'static, ()> {
@@ -91,8 +91,7 @@ const MATERIALIZED_VIEW_STATUS_PERSIST_INTERVAL: Duration = Duration::from_secs(
 /// Canonical blocks one backfill tail-seed batch hydrates.
 const BACKFILL_TAIL_SEED_BATCH_BLOCKS: NonZeroU32 = nonzero_u32(256);
 
-// Variant order is throttle severity; `Ord` picks the stricter state.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum MaterializedViewReplayBudgetState {
     Normal,
     Degraded,
@@ -230,22 +229,15 @@ impl MaterializedViewReplayBudget {
             .volume_space
             .as_deref()
             .is_some_and(VolumeSpaceGuard::is_low);
-        let state = compose_replay_state(self.config, self.memory_state, phase_gate_engaged).max(
-            if volume_space_low {
-                MaterializedViewReplayBudgetState::Paused
-            } else {
-                MaterializedViewReplayBudgetState::Normal
-            },
-        );
+        let state = if phase_gate_engaged || volume_space_low {
+            MaterializedViewReplayBudgetState::Paused
+        } else {
+            self.memory_state
+        };
         self.applied_state = state;
         EffectiveMaterializedViewReplayLimits {
             state,
-            batch_blocks: effective_replay_batch_blocks(
-                self.config,
-                state,
-                memory_pressure_ratio,
-                phase_gate_engaged,
-            ),
+            batch_blocks: effective_replay_batch_blocks(self.config, state, memory_pressure_ratio),
             memory_budget_bytes,
             memory_pressure_ratio,
             phase_gate_engaged,
@@ -254,9 +246,7 @@ impl MaterializedViewReplayBudget {
     }
 }
 
-/// Advances the memory-pressure hysteresis machine independent of policy and
-/// phase, so a later gate engagement inherits a warm state instead of a cold
-/// `Normal`.
+/// Tracks memory pressure even while another gate pauses replay.
 fn next_memory_budget_state(
     config: MaterializedViewReplayConfig,
     current_state: MaterializedViewReplayBudgetState,
@@ -296,37 +286,10 @@ fn next_memory_budget_state(
     }
 }
 
-/// Composes the applied replay state from the memory hysteresis machine and the
-/// canonical-phase gate, letting the stricter of the two win.
-///
-/// The gate pauses materialized-view replay during canonical bulk catch-up for every
-/// policy, so `continuous` keeps its meaning only as an at-tip override.
-/// Rebuildable materialized views resume once canonical ingest enters tip follow.
-fn compose_replay_state(
-    config: MaterializedViewReplayConfig,
-    memory_state: MaterializedViewReplayBudgetState,
-    phase_gate_engaged: bool,
-) -> MaterializedViewReplayBudgetState {
-    let memory_applies =
-        config.replay_policy == MaterializedViewReplayPolicy::CanonicalFirst || phase_gate_engaged;
-    let applied_memory_state = if memory_applies {
-        memory_state
-    } else {
-        MaterializedViewReplayBudgetState::Normal
-    };
-    let gate_floor = if phase_gate_engaged {
-        MaterializedViewReplayBudgetState::Paused
-    } else {
-        MaterializedViewReplayBudgetState::Normal
-    };
-    applied_memory_state.max(gate_floor)
-}
-
 fn effective_replay_batch_blocks(
     config: MaterializedViewReplayConfig,
     state: MaterializedViewReplayBudgetState,
     memory_pressure_ratio: Option<f64>,
-    phase_gate_engaged: bool,
 ) -> u32 {
     let configured_blocks = config.replay_batch_blocks.get();
     let min_blocks = config.min_replay_batch_blocks.get();
@@ -335,9 +298,6 @@ fn effective_replay_batch_blocks(
     }
     if state == MaterializedViewReplayBudgetState::Paused {
         return 0;
-    }
-    if phase_gate_engaged {
-        return min_blocks;
     }
     let midpoint = config.memory_degrade_ratio
         + ((config.memory_pause_ratio - config.memory_degrade_ratio) / 2.0);
@@ -1432,7 +1392,7 @@ impl MaterializedViewTailer {
         if limits.state.is_paused() {
             historical_work_gate.set_replay_verification_pending(false);
         }
-        record_materialized_view_replay_budget(self.config.replay_policy, limits, poll_interval);
+        record_materialized_view_replay_budget(limits, poll_interval);
         let canonical = self.canonical.read();
         let caught_up = self.replay_caught_up(&canonical).unwrap_or_else(|error| {
             tracing::warn!(
@@ -1615,7 +1575,7 @@ async fn run_materialized_view_tailer(
         poll_interval_ms = u64::try_from(poll_interval.as_millis()).unwrap_or(u64::MAX),
         replay_batch_blocks = tailer.config.replay_batch_blocks.get(),
         min_replay_batch_blocks = tailer.config.min_replay_batch_blocks.get(),
-        replay_policy = tailer.config.replay_policy.as_kebab_case(),
+        replay_policy = MATERIALIZED_VIEW_REPLAY_POLICY_LABEL,
         "materialized-view canonical tailer started"
     );
 
@@ -1809,41 +1769,24 @@ const fn whole_hours(duration: Duration) -> u64 {
 }
 
 /// Logs the canonical-phase gate engage/disengage transition once per flip.
-///
-/// A `continuous` policy is configured never to throttle, so its engagement is
-/// a `WARN` that the configured behavior is overridden while canonical bulk
-/// catch-up owns the storage budget; every other transition is an `INFO`.
-fn log_phase_gate_transition(
-    replay_policy: MaterializedViewReplayPolicy,
-    last_engaged: &mut Option<bool>,
-    engaged: bool,
-) {
+fn log_phase_gate_transition(last_engaged: &mut Option<bool>, engaged: bool) {
     if *last_engaged == Some(engaged) {
         return;
     }
     let had_prior_state = last_engaged.is_some();
     *last_engaged = Some(engaged);
     if engaged {
-        if replay_policy == MaterializedViewReplayPolicy::Continuous {
-            tracing::warn!(
-                target: "zinder::ingest",
-                event = "materialized_view_replay_phase_gate_engaged",
-                replay_policy = replay_policy.as_kebab_case(),
-                "continuous materialized-view replay paused while canonical bulk catch-up owns the storage budget"
-            );
-        } else {
-            tracing::info!(
-                target: "zinder::ingest",
-                event = "materialized_view_replay_phase_gate_engaged",
-                replay_policy = replay_policy.as_kebab_case(),
-                "materialized-view replay paused while canonical bulk catch-up owns the storage budget"
-            );
-        }
+        tracing::info!(
+            target: "zinder::ingest",
+            event = "materialized_view_replay_phase_gate_engaged",
+            replay_policy = MATERIALIZED_VIEW_REPLAY_POLICY_LABEL,
+            "materialized-view replay paused while canonical bulk catch-up owns the storage budget"
+        );
     } else if had_prior_state {
         tracing::info!(
             target: "zinder::ingest",
             event = "materialized_view_replay_phase_gate_disengaged",
-            replay_policy = replay_policy.as_kebab_case(),
+            replay_policy = MATERIALIZED_VIEW_REPLAY_POLICY_LABEL,
             "materialized-view replay resumed full scheduling after canonical bulk catch-up completed"
         );
     }
@@ -1874,12 +1817,10 @@ pub fn spawn_materialized_view_replay_budget_metrics_task(
         loop {
             let effective_limits = replay_budget.evaluate_current();
             record_materialized_view_replay_budget(
-                materialized_view_config.replay_policy,
                 effective_limits,
                 DEFAULT_MATERIALIZED_VIEW_TAILER_POLL_INTERVAL,
             );
             log_phase_gate_transition(
-                materialized_view_config.replay_policy,
                 &mut last_phase_gate_engaged,
                 effective_limits.phase_gate_engaged,
             );
@@ -1959,7 +1900,6 @@ impl ReplayPass {
     fn evaluate(&mut self) -> EffectiveMaterializedViewReplayLimits {
         let effective_limits = self.budget.evaluate_current();
         record_materialized_view_replay_budget(
-            self.budget.config.replay_policy,
             effective_limits,
             DEFAULT_MATERIALIZED_VIEW_TAILER_POLL_INTERVAL,
         );
@@ -2255,13 +2195,12 @@ fn now_unix_millis() -> u64 {
 }
 
 fn record_materialized_view_replay_budget(
-    replay_policy: MaterializedViewReplayPolicy,
     effective_limits: EffectiveMaterializedViewReplayLimits,
     poll_interval: Duration,
 ) {
     metrics::gauge!(
         "zinder_materialized_view_replay_policy",
-        "policy" => replay_policy.as_kebab_case()
+        "policy" => MATERIALIZED_VIEW_REPLAY_POLICY_LABEL
     )
     .set(1.0);
     for state in [
@@ -2353,7 +2292,6 @@ mod tests {
     fn replay_config() -> MaterializedViewReplayConfig {
         MaterializedViewReplayConfig {
             replay_batch_blocks: nonzero_u32(100),
-            replay_policy: MaterializedViewReplayPolicy::CanonicalFirst,
             memory_budget_bytes: NonZeroU64::new(1_000),
             memory_degrade_ratio: 0.85,
             memory_pause_ratio: 0.95,
@@ -2545,16 +2483,9 @@ mod tests {
         assert_eq!(limits.batch_blocks, 50);
     }
 
-    fn continuous_config() -> MaterializedViewReplayConfig {
-        MaterializedViewReplayConfig {
-            replay_policy: MaterializedViewReplayPolicy::Continuous,
-            ..replay_config()
-        }
-    }
-
     #[test]
-    fn continuous_bulk_catchup_pauses_replay() {
-        let mut budget = MaterializedViewReplayBudget::new(continuous_config());
+    fn bulk_catchup_pauses_replay() {
+        let mut budget = MaterializedViewReplayBudget::new(replay_config());
 
         let limits = budget.evaluate(memory_snapshot(800), Some(IngestPhase::BulkCatchup));
 
@@ -2565,7 +2496,7 @@ mod tests {
 
     #[test]
     fn unclassified_startup_phase_pauses_replay() {
-        let mut budget = MaterializedViewReplayBudget::new(continuous_config());
+        let mut budget = MaterializedViewReplayBudget::new(replay_config());
 
         let limits = budget.evaluate(memory_snapshot(800), None);
 
@@ -2575,8 +2506,11 @@ mod tests {
     }
 
     #[test]
-    fn replay_without_a_phase_gate_is_allowed() {
-        let mut budget = MaterializedViewReplayBudget::new(continuous_config());
+    fn absent_phase_gate_does_not_pause_replay() {
+        let mut budget = MaterializedViewReplayBudget::new(MaterializedViewReplayConfig {
+            memory_budget_bytes: NonZeroU64::new(u64::MAX),
+            ..replay_config()
+        });
 
         let limits = budget.evaluate_current();
 
@@ -2588,8 +2522,7 @@ mod tests {
     #[test]
     fn installed_but_unclassified_phase_gate_pauses_replay() {
         let readiness = Readiness::default();
-        let mut budget =
-            MaterializedViewReplayBudget::with_phase_gate(continuous_config(), readiness);
+        let mut budget = MaterializedViewReplayBudget::with_phase_gate(replay_config(), readiness);
 
         let limits = budget.evaluate_current();
 
@@ -2600,7 +2533,7 @@ mod tests {
 
     #[test]
     fn awaiting_upstream_phase_pauses_replay() {
-        let mut budget = MaterializedViewReplayBudget::new(continuous_config());
+        let mut budget = MaterializedViewReplayBudget::new(replay_config());
 
         let limits = budget.evaluate(memory_snapshot(800), Some(IngestPhase::AwaitingUpstream));
 
@@ -2610,37 +2543,29 @@ mod tests {
     }
 
     #[test]
-    fn continuous_following_tip_stays_unthrottled_under_memory_pressure() {
-        let mut budget = MaterializedViewReplayBudget::new(continuous_config());
-
-        let limits = budget.evaluate(memory_snapshot(950), Some(IngestPhase::FollowingTip));
-
-        assert!(!limits.phase_gate_engaged);
-        assert_eq!(limits.state, MaterializedViewReplayBudgetState::Normal);
-        assert_eq!(limits.batch_blocks, 100);
-    }
-
-    #[test]
-    fn canonical_first_composes_memory_pause_with_bulk_catchup_gate() {
+    fn memory_pause_persists_when_bulk_catchup_ends() {
         let mut budget = MaterializedViewReplayBudget::new(replay_config());
 
-        let phase_paused = budget.evaluate(memory_snapshot(800), Some(IngestPhase::BulkCatchup));
-        assert!(phase_paused.phase_gate_engaged);
-        assert_eq!(
-            phase_paused.state,
-            MaterializedViewReplayBudgetState::Paused
-        );
-        assert_eq!(phase_paused.batch_blocks, 0);
+        let engaged = budget.evaluate(memory_snapshot(950), Some(IngestPhase::BulkCatchup));
+        assert!(engaged.phase_gate_engaged);
+        assert_eq!(engaged.state, MaterializedViewReplayBudgetState::Paused);
 
-        let paused = budget.evaluate(memory_snapshot(950), Some(IngestPhase::BulkCatchup));
-        assert!(paused.phase_gate_engaged);
+        let paused = budget.evaluate(memory_snapshot(950), Some(IngestPhase::FollowingTip));
+        assert!(!paused.phase_gate_engaged);
         assert_eq!(paused.state, MaterializedViewReplayBudgetState::Paused);
         assert_eq!(paused.batch_blocks, 0);
+
+        let recovering = budget.evaluate(memory_snapshot(800), Some(IngestPhase::FollowingTip));
+        assert_eq!(
+            recovering.state,
+            MaterializedViewReplayBudgetState::Degraded
+        );
+        assert_eq!(recovering.batch_blocks, 50);
     }
 
     #[test]
     fn phase_gate_disengages_when_phase_leaves_bulk_catchup() {
-        let mut budget = MaterializedViewReplayBudget::new(continuous_config());
+        let mut budget = MaterializedViewReplayBudget::new(replay_config());
 
         let engaged = budget.evaluate(memory_snapshot(800), Some(IngestPhase::BulkCatchup));
         assert!(engaged.phase_gate_engaged);
@@ -2658,7 +2583,7 @@ mod tests {
         let readiness = Readiness::default();
         readiness.set_phase(IngestPhase::BulkCatchup);
         let mut budget =
-            MaterializedViewReplayBudget::with_phase_gate(continuous_config(), readiness.clone());
+            MaterializedViewReplayBudget::with_phase_gate(replay_config(), readiness.clone());
 
         // Bulk catch-up replaces the readiness cause on every committed batch
         // and every upstream-outage backoff; the gate must keep reading
@@ -2692,32 +2617,16 @@ mod tests {
     fn phase_gate_transition_logs_once_per_flip() {
         let mut last_engaged = None;
 
-        log_phase_gate_transition(
-            MaterializedViewReplayPolicy::Continuous,
-            &mut last_engaged,
-            false,
-        );
+        log_phase_gate_transition(&mut last_engaged, false);
         assert_eq!(last_engaged, Some(false));
 
-        log_phase_gate_transition(
-            MaterializedViewReplayPolicy::Continuous,
-            &mut last_engaged,
-            true,
-        );
+        log_phase_gate_transition(&mut last_engaged, true);
         assert_eq!(last_engaged, Some(true));
 
-        log_phase_gate_transition(
-            MaterializedViewReplayPolicy::Continuous,
-            &mut last_engaged,
-            true,
-        );
+        log_phase_gate_transition(&mut last_engaged, true);
         assert_eq!(last_engaged, Some(true));
 
-        log_phase_gate_transition(
-            MaterializedViewReplayPolicy::Continuous,
-            &mut last_engaged,
-            false,
-        );
+        log_phase_gate_transition(&mut last_engaged, false);
         assert_eq!(last_engaged, Some(false));
     }
 

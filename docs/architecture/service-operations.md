@@ -86,13 +86,16 @@ It flushes the bounded export queue after supervised serving tasks drain.
 
 ## Security boundary
 
-Zinder protects the integrity of the chain data it stores and serves. Transport security belongs to the proxy in front of it. Every Zinder listener serves plaintext, and your proxy terminates TLS and enforces authentication, rate limits, and quotas. Certificate provisioning, rotation, and client policy therefore stay in your proxy, as [ADR-0011](../adrs/0011-ingest-control-transport-security.md) records. Before you expose a deployment, do three things:
+Zinder protects the integrity of the chain data it stores and serves. Public gRPC
+listeners can use [built-in PEM TLS](../reference/configuration.md#public-grpc-tls).
+Use your edge proxy for automatic certificate provisioning, rate limits, quotas,
+and any additional authentication.
 
-1. **Put the wallet listeners behind your proxy.** The native wallet gRPC listener (`zinder-query`), the lightwalletd listener (`zinder-compat-lightwalletd`), and the Cipherscan REST adapter serve plaintext without client authentication. The Explorer listener serves plaintext and can require one shared bearer token for `ExplorerQuery` (`explorer.bearer_token_path`). Health and reflection accept calls without a token. [Exposing over TLS](../runbooks/exposing-over-tls.md) shows one setup.
+1. **Encrypt public gRPC traffic.** Set up TLS on `WalletQuery`, `CompactTxStreamer`, and `ExplorerQuery`, or terminate it at your proxy with private backends. Query can require a TLS client certificate. Explorer can require a shared bearer token for application RPCs. Keep the Cipherscan REST adapter behind your proxy. [Exposing over TLS](../runbooks/exposing-over-tls.md).
 2. **Keep the operational endpoint private.** `/healthz`, `/readyz`, and `/metrics` serve without authentication. The endpoint accepts at most 64 connections, so any client that reaches it can make your health probes and metric scrapes fail. Bind `ops.listen_addr` to loopback or to a private network that your orchestrator and metrics scraper alone reach. For a public dashboard, expose the [status route](../reference/readiness.md#public-status) through your proxy.
 3. **Keep the control endpoints private.** The ingest control endpoint serves writer status, chain events, and the mempool to readers. Ingest refuses a non-loopback `ingest_control.listen_addr` without `ingest_control.bearer_token_path`. The token travels in plaintext, so keep the endpoint on loopback, as the reference topology does. The projector control endpoint binds to loopback and always requires a bearer token.
 
-Zinder refuses to bind any listener to `0.0.0.0`, `::`, or a public address unless you set `security.allow_public_bind = true`. Loopback and private ranges are always allowed. Setting the flag logs a warning. The flag permits the bind, and the protection comes from your proxy and network.
+Zinder refuses plaintext binds to `0.0.0.0`, `::`, or a public address unless you set `security.allow_public_bind = true`. Loopback, private addresses, and public gRPC listeners configured with built-in TLS are exempt. A public plaintext bind logs a warning and relies on protection from your proxy and network.
 
 Zinder's own listener bounds, listed in [Configuration](../reference/configuration.md#listener-and-request-limits), count all clients together, so enforce per-client limits in your proxy.
 
