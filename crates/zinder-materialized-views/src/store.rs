@@ -214,49 +214,22 @@ fn column_family_options(cache: &Cache, rocksdb_resource_budget: RocksDbResource
     options
 }
 
-/// Builds the open-time column-family descriptors.
-///
-/// Every store family and every declared consumer family is opened. On an
-/// existing store, the supplied on-disk names were already checked against
-/// that exact identity before this function runs; retaining them here lets
-/// `RocksDB` verify the checked set at open time.
-fn column_family_descriptors(
-    cache: &Cache,
-    rocksdb_resource_budget: RocksDbResourceBudget,
-    consumers: &[MaterializedViewConsumerSchema],
-    existing_column_families: &[String],
-) -> Vec<ColumnFamilyDescriptor> {
-    let store_families = MaterializedViewStoreTable::all().into_iter().map(|table| {
-        ColumnFamilyDescriptor::new(
-            table.column_family_name(),
-            column_family_options(cache, rocksdb_resource_budget),
-        )
-    });
-    let mut consumer_names = BTreeSet::<String>::new();
+/// Names the column families a fresh store creates: every store family and
+/// every declared consumer family.
+fn fresh_column_family_names(consumers: &[MaterializedViewConsumerSchema]) -> Vec<String> {
+    let mut names = BTreeSet::<String>::new();
+    for table in MaterializedViewStoreTable::all() {
+        names.insert(table.column_family_name().to_owned());
+    }
     for consumer in consumers {
         for &name in consumer.column_families {
-            consumer_names.insert(name.to_owned());
+            names.insert(name.to_owned());
         }
     }
-    for name in existing_column_families {
-        consumer_names.insert(name.clone());
-    }
-    consumer_names.remove(ROCKSDB_DEFAULT_COLUMN_FAMILY);
-    for table in MaterializedViewStoreTable::all() {
-        consumer_names.remove(table.column_family_name());
-    }
-    let consumer_families = consumer_names.into_iter().map(|name| {
-        ColumnFamilyDescriptor::new(name, column_family_options(cache, rocksdb_resource_budget))
-    });
-    store_families.chain(consumer_families).collect()
+    names.remove(ROCKSDB_DEFAULT_COLUMN_FAMILY);
+    names.into_iter().collect()
 }
 
-/// Builds secondary open-time descriptors for the column families already
-/// recorded in the primary's MANIFEST.
-///
-/// Opening only the persisted families lets the secondary handle validate the
-/// store format version, consumer manifest, and exact column-family identity
-/// without a separate read-only probe against a live compacting primary.
 fn existing_column_family_descriptors(
     cache: &Cache,
     rocksdb_resource_budget: RocksDbResourceBudget,
@@ -1214,44 +1187,77 @@ impl MaterializedViewStore {
             .validate()
             .map_err(|reason| MaterializedViewStoreError::InvalidOptions { reason })?;
         validate_consumer_declarations(options.consumers)?;
-        let (is_fresh_store, existing_column_families) =
-            match Self::probe_existing_store_at_path(path, options.rocksdb_resource_budget)? {
-                None => (true, Vec::new()),
-                Some(probed) => {
-                    if manifest_admission == ManifestAdmission::ExactBundled {
-                        Self::validate_exact_bundled_consumer_identities(
-                            &probed.recorded_consumers,
-                        )?;
-                    }
-                    Self::validate_declared_consumer_schemas(
-                        options.consumers,
-                        &probed.recorded_consumers,
-                    )?;
-                    validate_column_family_identity(
-                        &probed.existing_column_families,
-                        options.consumers,
-                    )?;
-                    (false, probed.existing_column_families)
+        let probed = Self::probe_existing_store_at_path(path, options.rocksdb_resource_budget)?;
+        Self::open_primary_after_probe(path, options, manifest_admission, probed)
+    }
+
+    /// Opens a primary given an unlocked probe of `path`.
+    ///
+    /// The probe can be stale by the time the open takes the lock. The open
+    /// therefore creates nothing: an existing store opens with exactly the
+    /// column families the probe listed, and a fresh path opens with only
+    /// the default family, so either open fails if another writer created
+    /// or changed the store meanwhile. The view's families are created only
+    /// after this writer holds the lock on a path with no other family.
+    fn open_primary_after_probe(
+        path: &Path,
+        options: MaterializedViewStoreOptions,
+        manifest_admission: ManifestAdmission,
+        probed: Option<ProbedStoreMetadata>,
+    ) -> Result<Self, MaterializedViewStoreError> {
+        let (is_fresh_store, existing_column_families) = match probed {
+            None => (true, Vec::new()),
+            Some(probed) => {
+                if manifest_admission == ManifestAdmission::ExactBundled {
+                    Self::validate_exact_bundled_consumer_identities(&probed.recorded_consumers)?;
                 }
-            };
+                Self::validate_declared_consumer_schemas(
+                    options.consumers,
+                    &probed.recorded_consumers,
+                )?;
+                validate_column_family_identity(
+                    &probed.existing_column_families,
+                    options.consumers,
+                )?;
+                (false, probed.existing_column_families)
+            }
+        };
+        let open_error = |source| MaterializedViewStoreError::Open {
+            path: path.to_path_buf(),
+            source,
+        };
+        let role = if is_fresh_store {
+            RocksDbOpenRole::Primary { path }
+        } else {
+            RocksDbOpenRole::ExistingPrimary { path }
+        };
         let bounded_open = open_bounded_rocksdb(
-            RocksDbOpenRole::Primary { path },
+            role,
             options.rocksdb_resource_budget,
             |cache, rocksdb_resource_budget| {
-                column_family_descriptors(
+                existing_column_family_descriptors(
                     cache,
                     rocksdb_resource_budget,
-                    options.consumers,
                     &existing_column_families,
                 )
             },
         )
-        .map_err(|source| MaterializedViewStoreError::Open {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        .map_err(open_error)?;
+        let db = bounded_open.db;
+        if is_fresh_store {
+            for name in fresh_column_family_names(options.consumers) {
+                db.create_cf(
+                    &name,
+                    &column_family_options(
+                        &bounded_open.block_cache,
+                        options.rocksdb_resource_budget,
+                    ),
+                )
+                .map_err(open_error)?;
+            }
+        }
         let store = Self {
-            db: Arc::new(bounded_open.db),
+            db: Arc::new(db),
             sync_writes: options.sync_writes,
             storage_path: path.to_path_buf(),
             consumers: options.consumers,
@@ -3799,6 +3805,57 @@ mod tests {
         assert_eq!(
             store.get_consumer(TEST_CONSUMER_CF, b"row")?,
             Some(b"value".to_vec())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_stale_fresh_probe_neither_adds_families_to_nor_relabels_a_store_created_meanwhile()
+    -> Result<()> {
+        let tempdir = tempdir()?;
+        {
+            let other_writer = MaterializedViewStore::open(
+                tempdir.path(),
+                MaterializedViewStoreOptions {
+                    consumers: &[TEST_CONSUMER_SCHEMA],
+                    ..MaterializedViewStoreOptions::default()
+                },
+            )?;
+            other_writer.put_consumer(TEST_CONSUMER_CF, b"row", b"value")?;
+        }
+        let families_before = existing_column_family_names(tempdir.path())?;
+
+        // This writer probed the path while it was empty, then the other
+        // writer created its store and released the lock.
+        let outcome = MaterializedViewStore::open_primary_after_probe(
+            tempdir.path(),
+            MaterializedViewStoreOptions {
+                consumers: MaterializedViewStore::bundled_consumers(),
+                ..MaterializedViewStoreOptions::default()
+            },
+            ManifestAdmission::ExactBundled,
+            None,
+        );
+
+        assert!(
+            outcome.is_err(),
+            "a stale fresh probe must not admit the store"
+        );
+        assert_eq!(
+            existing_column_family_names(tempdir.path())?,
+            families_before
+        );
+        let reopened = MaterializedViewStore::open(
+            tempdir.path(),
+            MaterializedViewStoreOptions {
+                consumers: &[TEST_CONSUMER_SCHEMA],
+                ..MaterializedViewStoreOptions::default()
+            },
+        )?;
+        assert_eq!(
+            reopened.get_consumer(TEST_CONSUMER_CF, b"row")?,
+            Some(b"value".to_vec()),
+            "the other writer's store keeps its admission"
         );
         Ok(())
     }
