@@ -37,10 +37,11 @@ impl RemoteChainIndex {
     /// refreshed epoch and continues. An interruption the SDK cannot retry
     /// returns [`IndexerError::CompactRangeInterrupted`] with its cutoff and cause.
     ///
-    /// A [`IndexerError::MalformedResponse`], including as the cause of a
-    /// range interruption, leaves the partial response untrusted. Restore the
-    /// checkpoint from before the sync and discard the wallet changes applied
-    /// by that attempt.
+    /// A [`IndexerError::MalformedResponse`], [`IndexerError::NetworkMismatch`],
+    /// or range interruption without a trusted cutoff leaves the partial
+    /// response untrusted. Restore the checkpoint from before the sync and
+    /// discard the wallet changes applied by that attempt, even below the
+    /// opening epoch's settled tip.
     ///
     /// Apply each block and persist its checkpoint in one wallet transaction.
     /// Reopening from an older checkpoint can redeliver a block. If you apply
@@ -87,12 +88,15 @@ impl RemoteChainIndex {
     ///                     continue 'resume;
     ///                 }
     ///                 Err(error) => {
-    ///                     let cause = if let IndexerError::CompactRangeInterrupted { cause, .. } = &error {
-    ///                         cause.as_ref()
-    ///                     } else {
-    ///                         &error
+    ///                     let untrusted = match &error {
+    ///                         IndexerError::MalformedResponse { .. }
+    ///                         | IndexerError::NetworkMismatch { .. } => true,
+    ///                         IndexerError::CompactRangeInterrupted { .. } => {
+    ///                             error.compact_range_settled_tip().is_none()
+    ///                         }
+    ///                         _ => false,
     ///                     };
-    ///                     if matches!(cause, IndexerError::MalformedResponse { .. }) {
+    ///                     if untrusted {
     ///                         rewind_and_save(starting_checkpoint).await?;
     ///                     }
     ///                     return Err(error.into());
@@ -149,6 +153,9 @@ impl CompactBlockSync {
                 return outcome;
             };
             if let IndexerError::CompactRangeInterrupted { cause, .. } = &error {
+                let Some(cutoff) = error.compact_range_settled_tip() else {
+                    return Err(error);
+                };
                 let policy = cause.retry_policy();
                 if !matches!(
                     policy,
@@ -158,7 +165,6 @@ impl CompactBlockSync {
                 }
                 let rewind = if self.active.as_ref().is_some_and(|range| range.delivered)
                     && let Some(checkpoint) = self.checkpoint
-                    && let Some(cutoff) = error.compact_range_settled_tip()
                     && checkpoint.block.height > cutoff.height
                 {
                     Some(self.rewind_to_cutoff(checkpoint.block, cutoff))

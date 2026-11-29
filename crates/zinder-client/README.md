@@ -82,9 +82,11 @@ If that range delivered applied blocks above the cutoff, restore the rewind
 checkpoint before resuming. A newer epoch may settle replacement blocks, so
 its cutoff belongs to the new range. The SDK verifies the checkpoint against
 a fresh pinned view before delivering more blocks. A disconnect before the
-header carries no cutoff and yields no blocks. If the error or interruption
-cause is `MalformedResponse`, discard the changes from that attempt and restore
-its starting checkpoint.
+header carries no cutoff and yields no blocks. On a bare `MalformedResponse`
+or `NetworkMismatch`, or on `CompactRangeInterrupted` with no cutoff from
+`compact_range_settled_tip()`, discard the changes from that attempt and restore
+its starting checkpoint. This applies even to blocks below the opening epoch's
+settled tip.
 
 A reader that has yet to reach your saved checkpoint or target returns
 `CompactBlockSyncTargetNotVisible`. Resume later with your saved checkpoint.

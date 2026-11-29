@@ -485,7 +485,9 @@ impl ServerStreamingService<wallet::CompactBlocksInRangeRequest> for RangeEndpoi
                 },
             ),
             Some(CallFailure::RepeatsWrongForkBlock) => {
-                return ready(Ok(Response::new(self.repeats_wrong_fork_block(start, epoch))));
+                return ready(Ok(Response::new(
+                    self.repeats_wrong_fork_block(start, epoch),
+                )));
             }
             None => chain_view(&self.chain, epoch),
         };
@@ -1727,5 +1729,79 @@ async fn a_contract_error_from_a_later_call_yields_no_cutoff_to_keep_by() -> Res
         error.retry_policy(),
         zinder_client::RetryPolicy::ClientError
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn compact_block_sync_discards_a_wrong_fork_block_below_settlement() -> Result<()> {
+    let wrong_height = 1_002;
+    let (index, mut requests) = RangeEndpoint::spawn(
+        false,
+        Some((wrong_height, CallFailure::RepeatsWrongForkBlock)),
+    )
+    .await?;
+    let first = BlockHeight::new(1);
+    let range = BlockHeightRange::inclusive(first, BlockHeight::new(RANGE_END));
+    let initial_range = BlockHeightRange::inclusive(first, first);
+    let initial = index
+        .sync_compact_blocks(initial_range, None)
+        .try_next()
+        .await?
+        .ok_or_eyre("missing initial block")?;
+    let saved = initial.checkpoint;
+    let mut applied = vec![initial.block];
+    let starting_len = applied.len();
+    let mut sync = index.sync_compact_blocks(range, Some(saved));
+    let error = loop {
+        match sync.next().await.ok_or_eyre("missing contract error")? {
+            Ok(synced) => applied.push(synced.block),
+            Err(error) => break error,
+        }
+    };
+    assert_eq!(heights(&applied), (1..=wrong_height).collect::<Vec<_>>());
+    let wrong_hash = zinder_core::wire::decode_rpc_block_hash_hex(&wrong_fork_hash(wrong_height))?;
+    let wrong = applied.last().ok_or_eyre("missing wrong-fork block")?;
+    assert_eq!(wrong.block_hash(), wrong_hash);
+    let IndexerError::CompactRangeInterrupted { settled_tip, cause } = &error else {
+        return Err(eyre::eyre!("unexpected sync error {error:?}"));
+    };
+    assert_eq!(settled_tip.height, BlockHeight::new(SETTLED_TIP));
+    assert!(wrong.height() < settled_tip.height);
+    assert!(matches!(
+        **cause,
+        IndexerError::MalformedResponse {
+            field: "compact_block.height",
+            ..
+        }
+    ));
+    if error.compact_range_settled_tip().is_none() {
+        applied.truncate(starting_len);
+    }
+    assert_eq!(heights(&applied), [1]);
+    assert!(sync.next().await.is_none());
+    assert_eq!(
+        recorded(&mut requests),
+        [
+            (1, 1, Some(EPOCH_ID)),
+            (2, 1_001, Some(EPOCH_ID)),
+            (wrong_height, 2_001, Some(EPOCH_ID))
+        ]
+    );
+
+    let (healthy, _) = RangeEndpoint::spawn(false, None).await?;
+    let resumed: Vec<_> = healthy
+        .sync_compact_blocks(range, Some(saved))
+        .try_collect()
+        .await?;
+    applied.extend(resumed.into_iter().map(|synced| synced.block));
+    assert_eq!(heights(&applied), (1..=RANGE_END).collect::<Vec<_>>());
+    let replaced = applied
+        .get(usize::try_from(wrong_height - 1)?)
+        .ok_or_eyre("missing canonical replacement")?;
+    assert_eq!(
+        replaced.block_hash(),
+        TestChain::default().block_id(wrong_height, EPOCH_ID)?.hash
+    );
+    assert_ne!(replaced.block_hash(), wrong_hash);
     Ok(())
 }
