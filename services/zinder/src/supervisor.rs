@@ -102,8 +102,8 @@ enum StartupGate {
         control_addr: SocketAddr,
     },
     ProjectorReady,
-    /// The view store exists, the supervised materializer exited and was
-    /// dropped, or the wait reached its bound.
+    /// The view store has its manifest recorded, the supervised materializer
+    /// exited and was dropped, or the wait reached its bound.
     ViewStoreSettled {
         view_store_path: PathBuf,
         wait_until: tokio::time::Instant,
@@ -506,9 +506,10 @@ fn startup_gate_after(role: ServiceRole, plan: &SupervisionPlan) -> StartupGate 
 /// Returns what must hold before `role` spawns.
 ///
 /// Only the Explorer waits on view work: it opens the view store once, at
-/// startup, so it waits until the store exists, a supervised materializer has
-/// exited, or [`VIEW_STORE_SETTLE_TIMEOUT`] passes, and then serves its
-/// canonical methods if the store is absent or refused. The bound matters
+/// startup, so it waits until the materializer has recorded the store's
+/// manifest, a supervised materializer has exited, or
+/// [`VIEW_STORE_SETTLE_TIMEOUT`] passes, and then serves its canonical methods
+/// if the store is absent or refused. The bound matters
 /// under `--readers-only`, where no supervised materializer can exit. Wallet
 /// roles never wait on view work.
 fn startup_gate_before(role: ServiceRole, canonical_path: &Path) -> StartupGate {
