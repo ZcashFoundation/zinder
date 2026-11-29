@@ -55,6 +55,7 @@ use zinder_wallet_rocksdb::{RocksDbWalletError, RocksDbWalletSecondary};
 
 use super::report::{StoreTickerDelta, TickerCounterSnapshot};
 use crate::BenchError;
+use rust_rocksdb::statistics::Ticker;
 
 const TWO_GENERATION_SLOTS: usize = 2;
 const WALLET_GENERATION_SLOTS: usize = 4;
@@ -912,6 +913,18 @@ impl TwoGenWalletPairPublisher {
         self.query.clone()
     }
 
+    pub(super) fn canonical_multiget_keys(&self) -> Result<u64, BenchError> {
+        let guard = self.state.lock();
+        let active = guard.active.as_ref().ok_or_else(|| {
+            BenchError::canonical_read("wallet pair has no active canonical reader")
+        })?;
+        let keys = active
+            .canonical
+            .rocksdb_ticker_count(Ticker::NumberMultigetKeysRead);
+        drop(guard);
+        Ok(keys)
+    }
+
     pub(crate) fn request_rotation(&self) {
         self.invalidation_requested.store(true, Ordering::Release);
     }
@@ -1385,6 +1398,12 @@ impl SupervisedGrpcServer {
         self.handle
             .await
             .map_err(|err| BenchError::canonical_read(err.to_string()))?
+    }
+
+    /// Stops the listener and waits for its task after a probe fails.
+    pub(super) async fn abort(self) {
+        self.handle.abort();
+        let _ = self.handle.await;
     }
 }
 

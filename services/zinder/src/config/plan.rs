@@ -45,6 +45,8 @@ struct DerivedWiring {
     ingest_control_addr: Option<SocketAddr>,
     ingest_control_url: Option<String>,
     query_listen_addr: Option<SocketAddr>,
+    query_tls: bool,
+    explorer_tls: bool,
     explorer_listen_addr: Option<SocketAddr>,
     generated_read_token: Option<String>,
     generated_checkpoint_token: Option<String>,
@@ -68,6 +70,7 @@ pub(super) fn build_supervision_plan(
         .or(base_config.deployment.profile)
         .unwrap_or(DeploymentProfile::Wallet);
     let active_roles = active_roles_for(scope.mode, profile, scope.readers_only)?;
+    validate_combined_query_tls(&base_config, &active_roles)?;
     let wiring = derive_wiring(
         scope,
         &base_config,
@@ -96,6 +99,26 @@ pub(super) fn build_supervision_plan(
         readers_only: scope.readers_only,
         redacted_sections: ValidatedRoleRenderings::default(),
     })
+}
+
+fn validate_combined_query_tls(
+    config: &ZinderConfig,
+    active_roles: &[ServiceRole],
+) -> Result<(), UnifiedConfigError> {
+    if active_roles.contains(&ServiceRole::Query)
+        && active_roles.contains(&ServiceRole::CompatCipherscan)
+        && config
+            .query
+            .tls
+            .as_ref()
+            .is_some_and(|tls| tls.client_ca_path.is_some() || tls.client_ca_pem.is_some())
+    {
+        return Err(UnifiedConfigError::Invalid(
+            "query.tls.client_ca_path and query.tls.client_ca_pem are unsupported in the combined explorer preset.              Explorer and Cipherscan cannot present a TLS client certificate. Run the roles separately              and point their WalletQuery upstreams at a proxy that presents a client certificate."
+                .to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn load_combined_config(
@@ -219,6 +242,8 @@ fn derive_wiring(
         ingest_control_addr,
         ingest_control_url,
         query_listen_addr,
+        query_tls: base.query.tls.is_some(),
+        explorer_tls: base.explorer.tls.is_some(),
         explorer_listen_addr,
         generated_read_token,
         generated_checkpoint_token,
@@ -651,10 +676,23 @@ fn apply_control_and_endpoint_overrides(
     {
         role_cfg.ingest_control.addr = Some(wrap_url(url.clone())?);
     }
+    wire_explorer_preset_upstreams(role, role_cfg, wiring)
+}
+
+fn wire_explorer_preset_upstreams(
+    role: ServiceRole,
+    role_cfg: &mut ZinderConfig,
+    wiring: &DerivedWiring,
+) -> Result<(), UnifiedConfigError> {
     if role == ServiceRole::Explorer
         && let Some(query_addr) = wiring.query_listen_addr
         && matches!(role_cfg.explorer.wallet_query_endpoint, Toggle::Defaulted)
     {
+        require_explicit_tls_upstream(
+            wiring.query_tls,
+            "query.tls",
+            "explorer.wallet_query_endpoint",
+        )?;
         let url = format!("http://{}", loopback_target(query_addr));
         role_cfg.explorer.wallet_query_endpoint = Toggle::Enabled(wrap_url(url)?);
     }
@@ -662,15 +700,38 @@ fn apply_control_and_endpoint_overrides(
         if let Some(exp_addr) = wiring.explorer_listen_addr
             && role_cfg.cipherscan.explorer_query_endpoint.is_none()
         {
+            require_explicit_tls_upstream(
+                wiring.explorer_tls,
+                "explorer.tls",
+                "cipherscan.explorer_query_endpoint",
+            )?;
             role_cfg.cipherscan.explorer_query_endpoint =
                 Some(wrap_url(format!("http://{}", loopback_target(exp_addr)))?);
         }
         if let Some(query_addr) = wiring.query_listen_addr
             && role_cfg.cipherscan.wallet_query_endpoint.is_none()
         {
+            require_explicit_tls_upstream(
+                wiring.query_tls,
+                "query.tls",
+                "cipherscan.wallet_query_endpoint",
+            )?;
             role_cfg.cipherscan.wallet_query_endpoint =
                 Some(wrap_url(format!("http://{}", loopback_target(query_addr)))?);
         }
+    }
+    Ok(())
+}
+
+fn require_explicit_tls_upstream(
+    tls_enabled: bool,
+    listener: &str,
+    upstream: &str,
+) -> Result<(), UnifiedConfigError> {
+    if tls_enabled {
+        return Err(UnifiedConfigError::Invalid(format!(
+            "{upstream} must be explicit when {listener} is configured; use an HTTPS endpoint with a trusted certificate"
+        )));
     }
     Ok(())
 }

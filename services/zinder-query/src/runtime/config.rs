@@ -13,10 +13,10 @@ use zinder_runtime::{
     BearerToken, BearerTokenError, BrowserOrigins, ClientAddressSource, ConfigError, ConfigLoader,
     DEFAULT_ALLOW_PUBLIC_BIND, DeploymentProfile, DeploymentSection, GrpcProxyProtocol,
     GrpcRangeAdmission, IngestControlSection, NetworkSection, OpsSection, OpsServerError,
-    QuerySection, RedactedCidrs, ResolvedCanonicalSecondaryStorage, ResolvedIngestControlReader,
-    RuntimeService, SecuritySection, StorageSection, WalletSection, ZinderConfig,
-    derive_canonical_path, derive_canonical_secondary_path, derive_wallet_path,
-    derive_wallet_secondary_path, guard_optional_serving_bind, guard_serving_bind,
+    PublicGrpcTls, QuerySection, RedactedCidrs, ResolvedCanonicalSecondaryStorage,
+    ResolvedIngestControlReader, RuntimeService, SecuritySection, StorageSection, WalletSection,
+    ZinderConfig, derive_canonical_path, derive_canonical_secondary_path, derive_wallet_path,
+    derive_wallet_secondary_path, guard_optional_serving_bind, guard_public_grpc_bind,
     parse_socket_addr, require_field, resolve_allow_public_bind,
     resolve_canonical_secondary_storage, resolve_ingest_control_reader, resolve_ops_listen_addr,
     resolve_wallet_projection_reader_rocksdb_budget, section_defaults::DEFAULT_DATA_DIR,
@@ -56,6 +56,8 @@ pub struct QueryConfig {
     pub ingest_control_bearer_token: Option<BearerToken>,
     /// Native `WalletQuery` gRPC listen address.
     pub listen_addr: SocketAddr,
+    /// Validated TLS identity for the public gRPC listener.
+    pub tls: Option<PublicGrpcTls>,
     /// Browser origins permitted to use gRPC-Web. An empty list disables it.
     pub browser_origins: BrowserOrigins,
     /// Operational HTTP endpoint listen address, or `None` when disabled.
@@ -242,6 +244,7 @@ pub fn query_config_toml(config: &QueryConfig) -> Result<String, QueryConfigErro
         }),
         query: QuerySection {
             listen_addr: Some(config.listen_addr.to_string()),
+            tls: config.tls.as_ref().map(PublicGrpcTls::query_section),
             browser_origins: config.browser_origins.clone(),
             reorg_window_blocks: Some(config.canonical_reorg_policy.reorg_window_blocks()),
             pair_convergence_attempts: Some(config.pair_convergence_attempts.get()),
@@ -343,6 +346,7 @@ fn derive_query_storage_paths(config: &mut ZinderConfig) -> Result<(), ConfigErr
 
 struct QueryListenersAndProxy {
     listen_addr: SocketAddr,
+    tls: Option<PublicGrpcTls>,
     ops_listen_addr: Option<SocketAddr>,
     allow_public_bind: bool,
     client_address_source: ClientAddressSource,
@@ -367,17 +371,28 @@ fn resolve_query_listeners(
                 .unwrap_or(DEFAULT_ALLOW_PUBLIC_BIND),
         ),
     })?;
-    guard_serving_bind("query.listen_addr", listen_addr, allow_public_bind)?;
     guard_optional_serving_bind("ops.listen_addr", ops_listen_addr, allow_public_bind)?;
     let client_address_source = ClientAddressSource::from_trust_proxy_client_address(
         query.trust_proxy_client_address.unwrap_or(false),
     );
+    let tls = query
+        .tls
+        .clone()
+        .map(|section| PublicGrpcTls::resolve("query", section, client_address_source))
+        .transpose()?;
+    guard_public_grpc_bind(
+        "query.listen_addr",
+        listen_addr,
+        allow_public_bind,
+        tls.as_ref(),
+    )?;
     let proxy_protocol = GrpcProxyProtocol::resolve(
         query.proxy_protocol_trusted_cidrs.as_deref(),
         client_address_source,
     )?;
     Ok(QueryListenersAndProxy {
         listen_addr,
+        tls,
         ops_listen_addr,
         allow_public_bind,
         client_address_source,
@@ -432,6 +447,7 @@ pub fn resolve_query_config_from_raw(
         ingest_control_bearer_token_path: ingest_control.bearer_token_path,
         ingest_control_bearer_token: ingest_control.bearer_token,
         listen_addr: listeners.listen_addr,
+        tls: listeners.tls,
         browser_origins: config.query.browser_origins,
         ops_listen_addr: listeners.ops_listen_addr,
         observability: config.observability,

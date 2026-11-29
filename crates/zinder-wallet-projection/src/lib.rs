@@ -15,11 +15,13 @@ mod serial_oracle;
 
 pub use contract_error::WalletProjectionContractError;
 pub use control::{
-    WalletCanonicalSourceIdentity, WalletProjectionBuildLease, WalletProjectionBuildLeaseRequest,
-    WalletProjectionBuildOwner, WalletProjectionBuildPlan, WalletProjectionBuildState,
-    WalletProjectionDigest, WalletProjectionEventCursor, WalletProjectionFamilyRowCounts,
+    WalletCanonicalSourceIdentity, WalletProjectionBuildAnchor, WalletProjectionBuildLease,
+    WalletProjectionBuildLeaseRequest, WalletProjectionBuildOwner, WalletProjectionBuildPlan,
+    WalletProjectionBuildState, WalletProjectionBuildTarget, WalletProjectionDigest,
+    WalletProjectionEventCursor, WalletProjectionFamilyRowCounts, WalletProjectionFencedEvidence,
     WalletProjectionReadyEvidence, WalletProjectionRetainedEventAnchor,
-    WalletProjectionSourcePosition, WalletStoreControlRecord, WalletUtxoSetSummary,
+    WalletProjectionSourcePosition, WalletSettledFence, WalletStoreControlRecord,
+    WalletUtxoSetSummary,
 };
 pub use digest::{
     WALLET_PROJECTION_ACCUMULATOR_LEN, WALLET_PROJECTION_ACCUMULATOR_VERSION,
@@ -35,14 +37,18 @@ pub use rows::{
 pub use serial_oracle::WalletProjectionSerialOracle;
 
 /// Physical wallet schema version under the clean `wallet` identity.
-pub const WALLET_PROJECTION_SCHEMA_VERSION: u16 = 2;
+///
+/// Version 3 adds the FENCED control state and settled-prefix build targets.
+pub const WALLET_PROJECTION_SCHEMA_VERSION: u16 = 3;
 
 /// Wallet projection row-value encoding version with source-bound reorg undo and
 /// compact height-deduplicated rows.
 pub const WALLET_PROJECTION_VALUE_ENCODING_VERSION: u16 = 2;
 
 /// Version of the durable projection-build lease embedded in store control.
-pub const WALLET_PROJECTION_BUILD_LEASE_VERSION: u16 = 1;
+///
+/// Version 2 tags the pinned anchor as a canonical source or a settled fence.
+pub const WALLET_PROJECTION_BUILD_LEASE_VERSION: u16 = 2;
 
 /// Canonical store schema admitted by this projection schema.
 pub const REQUIRED_CANONICAL_STORE_SCHEMA_VERSION: u16 = 2;

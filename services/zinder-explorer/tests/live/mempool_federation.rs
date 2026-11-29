@@ -115,7 +115,7 @@ impl MempoolFixture {
     async fn summary(&self) -> Result<MempoolSummaryResponse> {
         let response = ExplorerQueryService::mempool_summary(
             &self.explorer_adapter,
-            Request::new(MempoolSummaryRequest { at_epoch_id: None }),
+            Request::new(MempoolSummaryRequest {}),
         )
         .await?
         .into_inner();

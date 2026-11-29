@@ -17,6 +17,7 @@ mod source_error;
 mod source_subtree_root;
 mod source_transaction;
 mod source_transparent_address;
+pub mod tls_pem;
 mod transparent_address;
 mod transport;
 mod upstream_health;

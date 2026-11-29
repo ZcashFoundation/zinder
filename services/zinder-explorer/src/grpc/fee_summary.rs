@@ -18,11 +18,10 @@ use zinder_core::wire::encode_height_key_ascending;
 use zinder_materialized_views::{BLOCK_SUMMARY_COLUMN_FAMILY, MaterializedViewStore};
 use zinder_proto::capabilities::EXPLORER_FEE_SUMMARY_V1;
 use zinder_proto::v1::explorer::{BlockSummaryRecord, FeeSummaryRequest, FeeSummaryResponse};
-use zinder_proto::v1::wallet::{
-    self, VisibleTipBlockRequest, wallet_query_client::WalletQueryClient,
-};
+use zinder_proto::v1::wallet::{self, wallet_query_client::WalletQueryClient};
 use zinder_runtime::AuthenticatedChannel;
 
+use super::chain_epoch::resolve_chain_epoch;
 use super::error::ExplorerError;
 use super::freshness::{
     UpstreamObservationCache, attach_upstream_observation, build_explorer_freshness,
@@ -48,7 +47,7 @@ pub(crate) async fn query_fee_summary(
         inner.start_height,
         inner.end_height,
     )?;
-    let chain_epoch = fetch_latest_chain_epoch(wallet_client).await?;
+    let chain_epoch = resolve_chain_epoch(wallet_client, None).await?;
     let mut response = build_response(materialized_view_store, aggregate, chain_epoch)?;
     if let Some(freshness) = response.freshness.take() {
         response.freshness =
@@ -151,18 +150,4 @@ fn build_response(
         min_zip317_conventional_fee_zat: aggregate.min_fee_zat.unwrap_or(0),
         max_zip317_conventional_fee_zat: aggregate.max_fee_zat.unwrap_or(0),
     })
-}
-
-async fn fetch_latest_chain_epoch(
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
-) -> Result<wallet::ChainEpoch, Status> {
-    wallet_client
-        .visible_tip_block(Request::new(VisibleTipBlockRequest { at_epoch_id: None }))
-        .await?
-        .into_inner()
-        .chain_view
-        .and_then(|chain_view| chain_view.chain_epoch)
-        .ok_or_else(|| {
-            ExplorerError::internal("VisibleTipBlockResponse.chain_view.chain_epoch missing").into()
-        })
 }

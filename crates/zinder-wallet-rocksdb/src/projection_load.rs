@@ -27,7 +27,8 @@ use zinder_rocksdb_bulk_load::{
     VariableValueSortDurations, VariableValueSortEvidence, active_merge_fan_in,
 };
 use zinder_store::{
-    CanonicalReplaySliceSource, CanonicalStoreError, ObservedCanonicalReplaySequence,
+    CanonicalReplaySliceSource, CanonicalSequenceCheckpoint, CanonicalStoreError,
+    ObservedCanonicalReplaySequence,
 };
 use zinder_wallet_projection::{
     StoredWalletSpentOutput, StoredWalletUnspentOutput, WalletAddressBalance,
@@ -358,6 +359,59 @@ pub(crate) struct WalletProjectionLoadConfig<'options> {
     pub(crate) max_accounted_reorg_undo_bytes: u64,
     pub(crate) accumulator_hashing_workers: NonZeroU32,
     pub(crate) scan_chunk_blocks: NonZeroU32,
+    pub(crate) replay_fence: ReplayFence,
+}
+
+/// Canonical fence one projection load replays through and authenticates.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReplayFence {
+    /// The source's READY visible tip, verified as the complete visible sequence.
+    CanonicalReady,
+    /// One authenticated settled checkpoint, verified as an exact prefix.
+    SettledPrefix(CanonicalSequenceCheckpoint),
+}
+
+impl ReplayFence {
+    fn replay_tip(self, slice_source: &CanonicalReplaySliceSource<'_>) -> BlockId {
+        match self {
+            Self::CanonicalReady => slice_source.ready_evidence().visible_tip,
+            Self::SettledPrefix(checkpoint) => checkpoint.through(),
+        }
+    }
+
+    fn verify(
+        self,
+        slice_source: &CanonicalReplaySliceSource<'_>,
+        first_retained_block: BlockId,
+        observed: ObservedCanonicalReplaySequence,
+    ) -> Result<(), RocksDbWalletError> {
+        match self {
+            Self::CanonicalReady => slice_source
+                .verify_complete_sequence(observed)
+                .map_err(|source| RocksDbWalletError::CanonicalReplay { source }),
+            Self::SettledPrefix(checkpoint) => {
+                verify_settled_prefix_replay(checkpoint, first_retained_block, observed)
+            }
+        }
+    }
+}
+
+/// Requires a replay to be exactly the settled prefix `checkpoint` names.
+pub(crate) fn verify_settled_prefix_replay(
+    checkpoint: CanonicalSequenceCheckpoint,
+    first_retained_block: BlockId,
+    observed: ObservedCanonicalReplaySequence,
+) -> Result<(), RocksDbWalletError> {
+    if observed.first_block != first_retained_block
+        || observed.tip != checkpoint.through()
+        || observed.block_count != checkpoint.retained_block_count()
+        || observed.sequence_digest != checkpoint.sequence_digest()
+    {
+        return Err(RocksDbWalletError::CanonicalSourceFenceMismatch {
+            reason: "replayed canonical prefix differs from the authenticated settled fence",
+        });
+    }
+    Ok(())
 }
 
 /// Counts proving the build used one authenticated scan and no prevout reads.
@@ -1178,6 +1232,51 @@ where
     Source: WalletProjectionReplaySource + ?Sized,
 {
     let shard_plan = resolve_build_shard_plan(config);
+    if let ReplayFence::SettledPrefix(checkpoint) = config.replay_fence {
+        let slice_source = canonical_store.wallet_projection_slice_source().ok_or(
+            RocksDbWalletError::CanonicalSourceFenceMismatch {
+                reason: "settled-prefix builds require a sliceable canonical replay source",
+            },
+        )?;
+        let chunks = partition_settled_height_chunks(
+            config.first_retained_block.height,
+            config.settled_tip.height,
+            config.scan_chunk_blocks,
+        );
+        let workers = parallel_scan_worker_count(
+            config.accumulator_hashing_workers,
+            chunks.len(),
+            config.max_outpoint_sort_memory_bytes,
+        );
+        if workers.get() > 1 {
+            let scanned = scan_canonical_replay_parallel(
+                config,
+                &slice_source,
+                chunks,
+                workers,
+                shard_plan.outpoint_shards,
+            )?;
+            return finish_projection_ssts_with_plan(config, scanned, shard_plan);
+        }
+        let blocks = slice_source
+            .scan_slice(BlockHeightRange::inclusive(
+                config.first_retained_block.height,
+                checkpoint.through().height,
+            ))
+            .map_err(|source| RocksDbWalletError::CanonicalReplay { source })?;
+        let scanned = scan_canonical_replay_serial(config, blocks, shard_plan.outpoint_shards)?;
+        verify_settled_prefix_replay(
+            checkpoint,
+            config.first_retained_block,
+            ObservedCanonicalReplaySequence {
+                first_block: scanned.first_block,
+                tip: scanned.tip,
+                block_count: scanned.scanned_block_count,
+                sequence_digest: scanned.source_sequence_digest,
+            },
+        )?;
+        return finish_projection_ssts_with_plan(config, scanned, shard_plan);
+    }
     if let Some(slice_source) = canonical_store.wallet_projection_slice_source() {
         let chunks = partition_settled_height_chunks(
             config.first_retained_block.height,
@@ -1395,14 +1494,16 @@ fn scan_canonical_replay_parallel(
     let first_block = first_block.ok_or(RocksDbWalletError::EmptyCanonicalHistory)?;
     let tip = previous_block.ok_or(RocksDbWalletError::EmptyCanonicalHistory)?;
     let final_sequence_digest = sequence_digest.finish();
-    slice_source
-        .verify_complete_sequence(ObservedCanonicalReplaySequence {
+    config.replay_fence.verify(
+        slice_source,
+        config.first_retained_block,
+        ObservedCanonicalReplaySequence {
             first_block,
             tip,
             block_count: counters.blocks,
             sequence_digest: final_sequence_digest,
-        })
-        .map_err(|source| RocksDbWalletError::CanonicalReplay { source })?;
+        },
+    )?;
     finish_canonical_scan(
         CanonicalScanOutcome {
             first_block,
@@ -1429,7 +1530,7 @@ fn scan_unsettled_suffix(
     ),
 ) -> Result<(), RocksDbWalletError> {
     let (settled, sequence_digest, retained_undo, block_hash_sink) = suffix_state;
-    let visible_tip = slice_source.ready_evidence().visible_tip;
+    let visible_tip = config.replay_fence.replay_tip(slice_source);
     let Some(suffix_start) = config.settled_tip.height.next() else {
         return Ok(());
     };
@@ -4295,6 +4396,7 @@ mod tests {
             max_accounted_reorg_undo_bytes: TEST_REORG_UNDO_BYTES,
             accumulator_hashing_workers: NonZeroU32::new(2).unwrap_or(NonZeroU32::MIN),
             scan_chunk_blocks: DEFAULT_CANONICAL_SCAN_CHUNK_BLOCKS,
+            replay_fence: ReplayFence::CanonicalReady,
         }
     }
 
@@ -4710,6 +4812,83 @@ mod tests {
                     parallel.row_counts.reorg_undo_count, 3,
                     "workers={workers} chunk={chunk_blocks}"
                 );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn settled_prefix_scan_matches_serial_in_parallel_and_refuses_an_unattested_checkpoint()
+    -> Result<(), Box<dyn Error>> {
+        let temporary = TempDir::new()?;
+        let blocks = multi_chunk_canonical_blocks();
+        let canonical =
+            build_ready_test_canonical_store(&temporary.path().join("canonical"), &blocks, 11, 5)?;
+        let mut other_blocks = blocks;
+        other_blocks[1].serialized_bytes_digest =
+            zinder_core::SerializedBytesDigest::from_serialized_bytes(b"other facts");
+        let other = build_ready_test_canonical_store(
+            &temporary.path().join("canonical-other"),
+            &other_blocks,
+            11,
+            5,
+        )?;
+        let ready = canonical.ready_evidence();
+        let options = test_column_family_options();
+        let settled_height = ready.sequence_checkpoint.through().height.value();
+        for fence_height in [settled_height - 5, settled_height - 1, settled_height] {
+            let checkpoint = canonical.settled_prefix_checkpoint(BlockHeight::new(fence_height))?;
+            let serial_staging = TempDir::new()?;
+            let mut serial_config = test_config_with_bounds(
+                serial_staging.path(),
+                &options,
+                TestByteLimits::default(),
+                ready.first_retained_block,
+                checkpoint.through(),
+            );
+            serial_config.supported_reorg_depth = 5;
+            serial_config.accumulator_hashing_workers = NonZeroU32::MIN;
+            serial_config.replay_fence = ReplayFence::SettledPrefix(checkpoint);
+            let serial = write_projection_ssts_from_source(serial_config, &canonical)?;
+            assert_eq!(serial.tip, checkpoint.through());
+            assert_eq!(serial.source_sequence_digest, checkpoint.sequence_digest());
+            assert_eq!(serial.row_counts.reorg_undo_count, 0);
+            for workers in [2_u32, 4] {
+                for chunk_blocks in [2_u32, 3] {
+                    let staging = TempDir::new()?;
+                    let mut config = serial_config;
+                    config.staging_path = staging.path();
+                    config.accumulator_hashing_workers = NonZeroU32::new(workers).ok_or("zero")?;
+                    config.scan_chunk_blocks = NonZeroU32::new(chunk_blocks).ok_or("zero")?;
+                    let parallel = write_projection_ssts_from_source(config, &canonical)?;
+                    assert_eq!(parallel.tip, serial.tip);
+                    assert_eq!(
+                        parallel.source_sequence_digest,
+                        serial.source_sequence_digest
+                    );
+                    assert_eq!(parallel.projection_digest, serial.projection_digest);
+                    assert_eq!(parallel.row_counts, serial.row_counts);
+                    assert_eq!(parallel.utxo_summary, serial.utxo_summary);
+                    assert_eq!(parallel.counters, serial.counters);
+                }
+            }
+
+            // Another store with identical block hashes but different facts
+            // attests a different digest through the same block.
+            let forged = other.settled_prefix_checkpoint(BlockHeight::new(fence_height))?;
+            assert_eq!(forged.through(), checkpoint.through());
+            assert_ne!(forged.sequence_digest(), checkpoint.sequence_digest());
+            for workers in [1_u32, 4] {
+                let staging = TempDir::new()?;
+                let mut config = serial_config;
+                config.staging_path = staging.path();
+                config.accumulator_hashing_workers = NonZeroU32::new(workers).ok_or("zero")?;
+                config.scan_chunk_blocks = NonZeroU32::new(2).ok_or("zero")?;
+                config.replay_fence = ReplayFence::SettledPrefix(forged);
+                assert!(matches!(
+                    write_projection_ssts_from_source(config, &canonical),
+                    Err(RocksDbWalletError::CanonicalSourceFenceMismatch { .. })
+                ));
             }
         }
         Ok(())

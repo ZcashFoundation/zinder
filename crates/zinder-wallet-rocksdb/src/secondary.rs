@@ -17,8 +17,8 @@ use zinder_store::{
 use zinder_wallet_projection::{
     WalletAddressTransaction, WalletAddressTransactionHistoryPage, WalletAddressTransactionKey,
     WalletAddressUnspentOutputKey, WalletAddressUnspentOutputsPage, WalletCanonicalSourceIdentity,
-    WalletProjectionBuildState, WalletProjectionReadyEvidence, WalletReorgUndo, WalletSpentOutput,
-    WalletUnspentOutput, WalletUtxoSetSummary,
+    WalletProjectionBuildState, WalletProjectionReadyEvidence, WalletReorgUndo, WalletSettledFence,
+    WalletSpentOutput, WalletUnspentOutput, WalletUtxoSetSummary,
 };
 
 use crate::{
@@ -69,19 +69,43 @@ pub struct RocksDbWalletSecondary {
     expected_network: Network,
 }
 
+/// Publication state of a wallet primary as a reader observes it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum WalletPrimaryState {
+    /// Nothing published yet: the store is absent, initializing, or BUILDING.
+    Unpublished,
+    /// Complete through a settled fence but without canonical epoch or event
+    /// evidence. Readers report it and never serve from it; the wallet writer
+    /// advances it to READY.
+    Fenced(WalletSettledFence),
+    /// READY evidence that [`RocksDbWalletSecondary::open_ready`] may admit.
+    Ready,
+}
+
 impl RocksDbWalletSecondary {
     /// Checks whether the primary has published a READY control record for
     /// the expected network, without opening a secondary or taking a writer lock.
     ///
-    /// Returns `false` while the store is absent or still building. Full reader
-    /// admission still requires [`Self::open_ready`].
+    /// Returns `false` while the store is absent, still building, or FENCED.
+    /// [`Self::primary_state`] tells those apart. Full reader admission still
+    /// requires [`Self::open_ready`].
     pub fn primary_is_ready(
         primary_path: impl AsRef<Path>,
         expected_network: Network,
     ) -> Result<bool, RocksDbWalletError> {
+        Ok(Self::primary_state(primary_path, expected_network)? == WalletPrimaryState::Ready)
+    }
+
+    /// Reports the primary's publication state for the expected network,
+    /// without opening a secondary or taking a writer lock.
+    pub fn primary_state(
+        primary_path: impl AsRef<Path>,
+        expected_network: Network,
+    ) -> Result<WalletPrimaryState, RocksDbWalletError> {
         let path = primary_path.as_ref();
         if !primary_current_exists(path)? {
-            return Ok(false);
+            return Ok(WalletPrimaryState::Unpublished);
         }
         probe_published_primary(path, expected_network)
     }
@@ -380,7 +404,10 @@ fn primary_current_exists(path: &Path) -> Result<bool, RocksDbWalletError> {
         })
 }
 
-fn probe_published_primary(path: &Path, network: Network) -> Result<bool, RocksDbWalletError> {
+fn probe_published_primary(
+    path: &Path,
+    network: Network,
+) -> Result<WalletPrimaryState, RocksDbWalletError> {
     let probe = || {
         require_exact_primary_column_family_metadata(path)?;
         let opened = open_bounded_rocksdb(
@@ -397,13 +424,21 @@ fn probe_published_primary(path: &Path, network: Network) -> Result<bool, RocksD
             if matches!(source.kind(), ErrorKind::NotFound | ErrorKind::IOError)
                 && !primary_current_exists(path)? =>
         {
-            return Ok(false);
+            return Ok(WalletPrimaryState::Unpublished);
         }
         outcome => outcome?,
     };
     match ready_evidence_from_control(&control, path, network) {
-        Ok(_) => Ok(true),
-        Err(RocksDbWalletError::StoreNotReady { .. }) => Ok(false),
+        Ok(_) => Ok(WalletPrimaryState::Ready),
+        Err(RocksDbWalletError::StoreNotReady { .. }) => Ok(WalletPrimaryState::Unpublished),
+        Err(RocksDbWalletError::StoreFenced { .. }) => {
+            let WalletProjectionBuildState::Fenced(fenced) = &control.build_state else {
+                return Err(RocksDbWalletError::AdmissionChanged {
+                    reason: "wallet control changed while its readiness was probed",
+                });
+            };
+            Ok(WalletPrimaryState::Fenced(fenced.fence))
+        }
         Err(error) => Err(error),
     }
 }
@@ -417,6 +452,12 @@ fn ready_evidence_from_control(
         return Err(RocksDbWalletError::NetworkMismatch {
             expected: expected_network,
             observed: control.network,
+        });
+    }
+    if let WalletProjectionBuildState::Fenced(fenced) = &control.build_state {
+        return Err(RocksDbWalletError::StoreFenced {
+            path: primary_path.to_path_buf(),
+            fence_height: fenced.fence.through().height.value(),
         });
     }
     let WalletProjectionBuildState::Ready(ready_evidence) = &control.build_state else {
@@ -462,7 +503,10 @@ mod tests {
         assert!(primary_current_exists(&path)?);
         assert!(probe_published_primary(&path, Network::ZcashRegtest).is_err());
         directory.close()?;
-        assert!(!probe_published_primary(&path, Network::ZcashRegtest)?);
+        assert_eq!(
+            probe_published_primary(&path, Network::ZcashRegtest)?,
+            super::WalletPrimaryState::Unpublished
+        );
         Ok(())
     }
 }
