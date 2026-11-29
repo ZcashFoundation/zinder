@@ -30,14 +30,15 @@ pub use variable_value_sort::{
 };
 
 /// Most records a sort writes between two [`BulkLoadProgress`] reports.
-pub const PROGRESS_REPORT_RECORDS: u64 = 1_024;
+pub(crate) const PROGRESS_REPORT_RECORDS: u64 = 1_024;
 
 /// Receives counts of records a long bulk-load step has written.
 ///
 /// A caller that supervises the step treats each report as evidence that the
-/// step is still making progress. Reports come from the thread that wrote the
-/// records, at least once every [`PROGRESS_REPORT_RECORDS`] records and once
-/// more when the step finishes writing one file.
+/// step is still making progress. Each report comes from the thread that wrote
+/// the records, at least once every 1,024 records and once more when the step
+/// finishes writing one file. A sharded sort writes its shards on several
+/// threads, so reports from different shards may arrive concurrently.
 pub trait BulkLoadProgress: Sync {
     /// Reports `records` more records written since the previous report.
     fn records_written(&self, records: u64);
