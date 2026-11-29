@@ -48,11 +48,21 @@ by editing this ADR in place, in the pull request that implements it.
    [ADR-0004](0004-storage-and-deployment-topologies.md)
    ([#777](https://github.com/ZcashFoundation/zinder/issues/777)). The
    materializer holds no construction lease and no canonical retention lease.
-   The projector and the wallet readers never wait for the materializer. A
-   unified supervisor (`zinder index` or `zinder serve`) starts the Explorer
-   after the materializer is ready or has exited, and drops an exited
-   materializer without stopping the other roles. An Explorer that cannot
-   admit the view store serves only its canonical methods.
+   The projector and the wallet readers never wait for the materializer, and
+   an Explorer that cannot admit the view store serves only its canonical
+   methods. Isolation beyond that depends on the deployment layout. As a
+   separate service with its own memory limit, such as a native systemd unit
+   or its own container, the materializer's crash, out-of-memory kill, and
+   restart are its own, and a canonical writer restart does not restart it.
+   Under a unified supervisor (`zinder index` or `zinder serve`) the roles
+   share one process group and one container memory limit: the supervisor
+   starts the Explorer once the view store exists or the materializer has
+   exited, drops an exited materializer without stopping the other roles,
+   and never requires it for readiness. The materializer there makes itself
+   the kernel's first out-of-memory victim and pauses replay as the
+   container nears its limit, which does not cap its memory. Any other
+   role's exit, ingest's included, still drains the whole group; that shared
+   exit boundary is a limit of the single-process-group presets.
 2. **One block context per height for every view a batch dispatches.** The
    materializer loads each block's facts once per batch from the canonical read
    interfaces at its admitted fence and passes them to every block-derived
@@ -125,32 +135,34 @@ by editing this ADR in place, in the pull request that implements it.
    recorded state has one meaning:
    - No record: each view's cursor and state describe its last completed
      transition.
-   - An `apply` record whose target tip and surviving tip are both canonical
-     at the admitted fence: replay continues at the next height without
-     reverting again. It continues toward the recorded target when the next
-     retained event is the recorded transition. When that event is no longer
-     retained, or the views have no unanimous cursor, a synthetic transition
-     starting exactly at the next height, without a revert, continues toward a
-     new target at the admitted fence and keeps the record's dirty height and
-     revert indicator. Any other mismatch between the record and the next
-     transition stops replay.
-   - Any other record stops replay (decision 8).
+   - An `apply` record whose surviving tip is canonical at the admitted
+     fence: replay continues at the next height without reverting again. When
+     the next retained event is the recorded transition, it continues toward
+     the recorded target, provided that target tip is still canonical. When
+     that event is no longer retained, or the views have no unanimous cursor,
+     a synthetic transition starting exactly at the next height, without a
+     revert, continues toward a new target at the admitted fence and keeps
+     the record's dirty height and revert indicator.
+   - Any other record, or any other pairing of a record with the next
+     transition, stops replay (decision 8).
 
    Replay stops at the first transition it cannot finish in a pass, and starts
    no later transition until that one completes.
 8. **A recorded state this release cannot continue stops replay instead of
-   reconciling.** A record whose target tip or surviving tip canonical
-   storage no longer holds stops block replay with
-   `InterruptedTransitionReplaced`. A record in the `rollback` phase stops it
-   with `InterruptedRollbackUnsupported`, and a record this release cannot
-   decode, such as a later record version, stops it with a decode error.
-   While stopped, the materializer writes no
+   reconciling.** A record whose surviving tip, or whose target tip when its
+   transition is next, canonical storage no longer holds stops block replay
+   with `InterruptedTransitionReplaced`. A record in the `rollback` phase
+   stops it with `InterruptedRollbackUnsupported`, a record this release
+   cannot decode, such as a later record version, stops it with a decode
+   error, and a record that names a different transition than the next one
+   stops it with `TransitionRecordMismatch`. While stopped, the materializer
+   writes no
    block-derived rows, keeps retrying each pass, writes a replay-stop marker
    with the reason into the view store, and reports it in
    `zinder_materialized_view_replay_stopped`. The operator rebuilds the views
    on a fresh path, as the
    [Explorer runbook](../runbooks/deploying-on-a-vm.md#add-the-explorer)
-   describes. Event-derived views keep following their own cursor. A revert
+   describes. A revert
    that needs a missing undo row also fails without writing, so the views keep
    the state of their last batch. Without a record, when retained events no
    longer cover the views' cursor or the views have no unanimous cursor, the
@@ -196,10 +208,9 @@ by editing this ADR in place, in the pull request that implements it.
     epoch. A view therefore trails the canonical tip during a multi-batch
     transition, but never holds rows of both branches above their common
     ancestor; this is the visibility the views had when ingest wrote them.
-    While a replay-stop marker is present, the Explorer serves no
-    block-derived view as current: methods that need one fail as retryably
-    unavailable, and their capabilities are unadvertised. Event-derived views
-    and canonical methods keep serving.
+    While a replay-stop marker is present, the Explorer serves no view as
+    current: view-backed methods fail as retryably unavailable, and their
+    capabilities are unadvertised. Canonical methods keep serving.
 
 ### Inputs later layers use
 
@@ -291,10 +302,11 @@ observes in this layer.
 
 ## Evidence
 
-- Decision 1: judgment. A separate process gives view work its own memory
-  bound, crash, restart, and readiness, at the cost of one more process per
-  Explorer deployment. Running two writers, or a canonical commit or wallet
-  role that waits on view state, reopens it.
+- Decision 1: judgment. A separate process gives view work its own crash and
+  readiness, at the cost of one more process per Explorer deployment; its own
+  memory limit and restart come only from a layout that gives it its own
+  service. Running two writers, or a canonical commit or wallet role that
+  waits on view state, reopens it.
 - Decision 2: judgment, not measured. The spent-output fallback's random-read
   cost on Mainnet is measured by #559's performance gate; a failing gate
   reopens it.
@@ -315,10 +327,11 @@ observes in this layer.
   and adds one registry entry.
 - Replay cost per height stays one fact load per batch, however many views
   it dispatches.
-- An Explorer deployment runs one more process. A materializer crash or
-  out-of-memory kill stops neither canonical ingest nor wallet serving, under
-  a unified supervisor or as its own service, and a canonical writer restart
-  does not restart the views.
+- An Explorer deployment runs one more process. A materializer crash stops
+  neither canonical ingest nor wallet serving in any layout. Out-of-memory
+  containment and independent restarts hold only where the materializer runs
+  as its own service with its own limit; under a unified supervisor, an
+  ingest exit restarts the whole group, views included.
 - The materializer needs the writer's control endpoint for scheduling. When
   that endpoint is down the views pause, and the Explorer keeps serving what
   they hold.
@@ -366,7 +379,8 @@ observes in this layer.
 
 - 2026-11-29. Decision 1 moves the writer into the `zinder-materializer`
   process, scopes its RocksDB secondary and lock to that topology, and keeps
-  wallet serving independent of it. Decision 5 adds container format 2, the
+  wallet serving independent of it, with isolation stated per deployment
+  layout. Decision 5 adds container format 2, the
   locked fresh-store decision, and record versions. Decisions 6 to 9 define
   the first layer's transition record, restart rule, stop conditions, and
   undo retention. Decision 10 gates all view work on the writer's phase, and
