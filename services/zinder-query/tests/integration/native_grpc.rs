@@ -24,7 +24,7 @@ use zinder_proto::capabilities::{
     INGEST_CONTROL_MEMPOOL_TRANSACTION_V2, INGEST_CONTROL_SERVER_INFO_V1,
     INGEST_CONTROL_WRITER_STATUS_V1, WALLET_BROADCAST_TRANSACTION_V1, WALLET_EVENTS_CHAIN_V1,
     WALLET_EVENTS_MEMPOOL_V2, WALLET_READ_FULL_BLOCK_AT_V1, WALLET_READ_TRANSACTION_BY_ID_V2,
-    WALLET_READ_TRANSACTION_BYTES_V1, WALLET_SNAPSHOT_MEMPOOL_V3,
+    WALLET_READ_TRANSACTION_BYTES_V1, WALLET_READ_TRANSACTION_BYTES_V2, WALLET_SNAPSHOT_MEMPOOL_V3,
 };
 use zinder_proto::v1::{
     ingest::{
@@ -817,6 +817,163 @@ async fn lean_wallet_transaction_miss_verifies_the_forwarding_node_before_the_me
     Ok(())
 }
 
+/// A lean store advertises transaction bytes only while its node is a
+/// verified archive.
+///
+/// The capability follows each re-evaluation: it appears once the node
+/// verifies against the served chain and reports archive storage, and goes
+/// away when the node starts pruning, contradicts itself, or stops
+/// answering. The store keeps forwarding body reads throughout.
+#[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one scenario walks the node through archive, pruned, contradictory, unreported, and stopped states in order"
+)]
+async fn lean_wallet_advertises_transaction_bytes_only_while_its_node_is_a_verified_archive()
+-> eyre::Result<()> {
+    let chain = ChainFixture::new(Network::ZcashRegtest)
+        .with_raw_blob_retention(RawBlobRetention::None)
+        .extend_blocks(1);
+    let tip = chain
+        .blocks()
+        .last()
+        .ok_or_else(|| eyre!("missing fixture tip"))?;
+    let schedule = one_upgrade_per_height()?;
+    let mut store_fixture = WalletServingStoreFixture::from_chain(&chain, &schedule)?;
+    let storage = Arc::new(parking_lot::Mutex::new(
+        serde_json::json!({"blocks": 1, "pruned": false}),
+    ));
+    let node = verifiable_node_with_storage(&schedule, tip.hash, Arc::clone(&storage))?;
+    let (canonical, wallet) = store_fixture.take_readers()?;
+    let pair = Arc::new(WalletServingReadPair::new(
+        Arc::new(RocksDbCanonicalReader::new(canonical)?),
+        Arc::new(RocksDbWalletReader::new(wallet)),
+    )?);
+    let (ingest_control_addr, cancel, server_task) =
+        spawn_ingest_control_server(StaticIngestControl::new()).await?;
+    let admitted = AdmittedIngestControl::connect(
+        &format!("http://{ingest_control_addr}"),
+        None,
+        Network::ZcashRegtest,
+    )
+    .await?;
+    let source = zinder_source::ZebraJsonRpcSource::new(
+        Network::ZcashRegtest,
+        node.url(),
+        zinder_source::NodeAuth::None,
+        Duration::from_secs(2),
+    )?;
+    let query = WalletServingQuery::from_admitted_native_serving_pair(
+        WalletServingPairSlot::new(pair),
+        admitted,
+    )
+    .with_node_broadcast(Some(OrderedBroadcaster::new(source, [])))
+    .with_verified_cold_transactions(zinder_query::ForwardedReadLimit::default());
+    let advertised = |query: &WalletServingQuery<_, _>| {
+        query
+            .native_endpoint_capabilities()
+            .contains(WALLET_READ_TRANSACTION_BYTES_V2)
+    };
+    let adapter = WalletQueryGrpcAdapter::new(query.clone(), WalletEndpointMetadata::default());
+    let served = || async {
+        let info =
+            WalletQueryService::server_info(&adapter, Request::new(wallet::ServerInfoRequest {}))
+                .await?
+                .into_inner()
+                .info
+                .ok_or_else(|| eyre!("ServerInfo omitted its descriptor"))?;
+        Ok::<_, eyre::Report>(has_capability(&info, WALLET_READ_TRANSACTION_BYTES_V2))
+    };
+
+    assert!(query.has_verified_cold_tx_source());
+    assert!(!advertised(&query), "advertised before any evidence");
+    assert!(!served().await?);
+    assert!(query.refresh_transaction_byte_evidence().await);
+    assert!(advertised(&query));
+    assert!(served().await?, "ServerInfo kept its startup capabilities");
+    assert!(
+        !query
+            .native_endpoint_capabilities()
+            .contains(WALLET_READ_TRANSACTION_BYTES_V1),
+        "a node-backed store advertised the lifetime promise"
+    );
+    for (pruned_storage, reason) in [
+        (
+            serde_json::json!({"blocks": 1, "pruned": true, "pruneheight": 0}),
+            "pruned",
+        ),
+        (
+            serde_json::json!({"blocks": 1, "pruned": false, "pruneheight": 0}),
+            "contradictory",
+        ),
+        (serde_json::json!({"blocks": 1}), "unreported"),
+    ] {
+        *storage.lock() = pruned_storage;
+        assert!(!query.refresh_transaction_byte_evidence().await, "{reason}");
+        assert!(!advertised(&query), "{reason}");
+        *storage.lock() = serde_json::json!({"blocks": 1, "pruned": false});
+        assert!(query.refresh_transaction_byte_evidence().await, "{reason}");
+        assert!(advertised(&query), "{reason}");
+    }
+    drop(node);
+    assert!(!query.refresh_transaction_byte_evidence().await);
+    assert!(
+        !advertised(&query),
+        "advertised after the node stopped answering"
+    );
+    assert!(!served().await?);
+
+    cancel.cancel();
+    server_task.await??;
+    Ok(())
+}
+
+/// [`verifiable_node`] whose `getblockchaininfo` also carries the storage
+/// fields `storage` holds when it answers.
+fn verifiable_node_with_storage(
+    schedule: &zinder_core::NetworkUpgradeActivations,
+    tip_hash: zinder_core::BlockHash,
+    storage: Arc<parking_lot::Mutex<serde_json::Value>>,
+) -> eyre::Result<zinder_testkit::JsonRpcTestServer> {
+    use zinder_core::wire::encode_branch_id_hex;
+    use zinder_testkit::{JsonRpcTestServer, RpcReply, method};
+
+    let upgrades: serde_json::Map<String, serde_json::Value> = schedule
+        .activations()
+        .iter()
+        .map(|activation| {
+            (
+                encode_branch_id_hex(activation.branch_id),
+                serde_json::json!({
+                    "name": activation.name,
+                    "activationheight": activation.activation_height.value(),
+                    "status": "active",
+                }),
+            )
+        })
+        .collect();
+    JsonRpcTestServer::start([
+        method("rpc.discover").reply_with(|_| {
+            RpcReply::result(serde_json::json!({
+                "openrpc": "1.3.2",
+                "methods": [{"name": "rpc.discover"}, {"name": "sendrawtransaction"}],
+            }))
+        }),
+        method("getblockchaininfo").reply_with(move |_| {
+            let mut blockchain_info = serde_json::json!({ "upgrades": upgrades });
+            if let (Some(fields), Some(storage)) =
+                (blockchain_info.as_object_mut(), storage.lock().as_object())
+            {
+                fields.extend(storage.clone());
+            }
+            RpcReply::result(blockchain_info)
+        }),
+        method("getblockhash").reply_with(move |_| {
+            RpcReply::result(serde_json::json!(encode_rpc_block_hash_hex(tip_hash)))
+        }),
+    ])
+}
+
 /// An unpinned lookup below the history floor of a lean store verifies the
 /// forwarding node first, so a stopped node is `UNAVAILABLE` and the mempool
 /// is never consulted.
@@ -1290,9 +1447,14 @@ async fn assert_native_retention_case(
         );
     }
     assert_eq!(
-        has_capability(&server_info, WALLET_READ_TRANSACTION_BYTES_V1),
+        has_capability(&server_info, WALLET_READ_TRANSACTION_BYTES_V2),
         expect_transaction_bytes,
         "{raw_blob_retention} retention advertised incorrect mined transaction-byte support"
+    );
+    assert_eq!(
+        has_capability(&server_info, WALLET_READ_TRANSACTION_BYTES_V1),
+        expect_transaction_bytes,
+        "{raw_blob_retention} retention advertised incorrect lifetime transaction-byte support"
     );
     assert_eq!(
         has_capability(&server_info, WALLET_READ_FULL_BLOCK_AT_V1),

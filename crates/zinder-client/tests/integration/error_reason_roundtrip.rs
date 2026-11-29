@@ -185,6 +185,7 @@ fn every_error_reason_round_trips_through_proto_str_name() {
         WireErrorReason::NodeRateLimited,
         WireErrorReason::ForwardedReadLimitReached,
         WireErrorReason::ServedTipMismatch,
+        WireErrorReason::TransactionBodyUnavailable,
     ];
 
     for reason in reasons {

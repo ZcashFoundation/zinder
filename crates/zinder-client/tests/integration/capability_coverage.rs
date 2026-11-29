@@ -302,6 +302,10 @@ fn typed_chain_index_covers_every_advertised_wallet_capability() {
             "ChainIndex::transaction_by_id",
         ),
         (
+            WALLET_READ_TRANSACTION_BYTES_V2,
+            "ChainIndex::transaction_by_id",
+        ),
+        (
             WALLET_READ_SERVER_INFO_V2,
             "EndpointBackedIndex::server_info",
         ),

@@ -556,7 +556,15 @@ impl<NativeIngest>
     /// when the admitted canonical store has no transaction blobs.
     ///
     /// The reads wait for node-call slots of `reads` and share its verified
-    /// byte cache with every other user of the same limit.
+    /// byte cache with every other user of the same limit. A body the node
+    /// does not return fails with [`QueryError::TransactionBodyUnavailable`],
+    /// never with an absence.
+    ///
+    /// `wallet.read.transaction_bytes_v2` is advertised only while the node
+    /// passes verification against the served chain and reports archive
+    /// storage: a pruned node can drop historical bodies. The task
+    /// [`Self::spawn_node_readiness_probe`] starts re-evaluates it once per
+    /// poll interval, so it starts withheld and follows the node.
     #[must_use]
     pub fn with_verified_cold_transactions(mut self, reads: crate::ForwardedReadLimit) -> Self {
         if !self
@@ -567,15 +575,33 @@ impl<NativeIngest>
                 .as_ref()
                 .and_then(OrderedBroadcaster::primary_source)
         {
-            self.cold_transactions = Some(Arc::new(
-                crate::cold_transaction::ColdTransactionSource::new(source.clone(), reads),
+            let cold_transactions = Arc::new(crate::cold_transaction::ColdTransactionSource::new(
+                source.clone(),
+                reads,
             ));
             self.native_endpoint_capabilities = self
                 .native_endpoint_capabilities
-                .with_cold_transaction_bytes();
+                .with_forwarded_transaction_bytes(cold_transactions.archive_evidence());
+            self.cold_transactions = Some(cold_transactions);
         }
         self
     }
+
+    /// Re-evaluates whether the node that supplies omitted transaction
+    /// bodies is a verified archive, which gates
+    /// `wallet.read.transaction_bytes_v2`, and returns the outcome.
+    ///
+    /// The readiness probe calls this once per poll interval; a query
+    /// without a node byte source returns `false`.
+    pub fn refresh_transaction_byte_evidence(
+        &self,
+    ) -> impl std::future::Future<Output = bool> + Send + 'static {
+        refresh_byte_evidence(
+            self.cold_transactions.clone(),
+            self.serving_pair_slot.clone(),
+        )
+    }
+
     /// Monitors the query's broadcast nodes and, when configured, the primary
     /// node that supplies cold transaction bytes. Node outages degrade readiness
     /// while local reads remain available.
@@ -596,8 +622,108 @@ impl<NativeIngest>
                 self.has_verified_cold_tx_source(),
             )
         });
-        spawn_wallet_node_probe(probe, readiness, cancel)
+        let node_probe = spawn_wallet_node_probe(probe, readiness, cancel.clone());
+        if self.cold_transactions.is_none() {
+            return node_probe;
+        }
+        let refresh = {
+            let cold_transactions = self.cold_transactions.clone();
+            let slot = self.serving_pair_slot.clone();
+            move || {
+                let cold_transactions = cold_transactions.clone();
+                let slot = slot.clone();
+                refresh_byte_evidence(cold_transactions, slot)
+            }
+        };
+        let evidence = async move {
+            loop {
+                refresh().await;
+                tokio::time::sleep(poll_interval).await;
+            }
+        };
+        supervise_byte_evidence(node_probe, evidence, cancel)
     }
+}
+
+/// Runs `evidence` beside `node_probe` until `cancel` fires or the probe
+/// ends.
+///
+/// The returned task ends as soon as the probe does, and resumes its panic,
+/// so runtime supervision sees a probe that stopped early as a failure
+/// instead of a probe that is still running.
+fn supervise_byte_evidence(
+    mut node_probe: tokio::task::JoinHandle<()>,
+    evidence: impl Future<Output = std::convert::Infallible> + Send + 'static,
+    cancel: tokio_util::sync::CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let probe_outcome = tokio::select! {
+            () = cancel.cancelled() => (&mut node_probe).await,
+            probe_outcome = &mut node_probe => probe_outcome,
+            never = evidence => match never {},
+        };
+        if let Err(join_error) = probe_outcome
+            && join_error.is_panic()
+        {
+            std::panic::resume_unwind(join_error.into_panic());
+        }
+    })
+}
+
+#[cfg(test)]
+mod byte_evidence_supervision_tests {
+    use std::{error::Error, future::pending, time::Duration};
+
+    use tokio_util::sync::CancellationToken;
+
+    use super::supervise_byte_evidence;
+
+    const ENDS_WITHIN: Duration = Duration::from_secs(5);
+
+    #[tokio::test]
+    async fn an_aborted_node_probe_ends_the_evidence_task() -> Result<(), Box<dyn Error>> {
+        let node_probe = tokio::spawn(pending::<()>());
+        let abort = node_probe.abort_handle();
+        let cancel = CancellationToken::new();
+        let supervised = supervise_byte_evidence(node_probe, pending(), cancel.clone());
+        tokio::task::yield_now().await;
+        assert!(!supervised.is_finished());
+
+        abort.abort();
+
+        tokio::time::timeout(ENDS_WITHIN, supervised).await??;
+        assert!(!cancel.is_cancelled());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_panicking_node_probe_fails_the_evidence_task() -> Result<(), Box<dyn Error>> {
+        let node_probe = tokio::spawn(async {
+            tokio::task::yield_now().await;
+            std::panic::resume_unwind(Box::new("injected probe panic"));
+        });
+        let supervised = supervise_byte_evidence(node_probe, pending(), CancellationToken::new());
+
+        let outcome = tokio::time::timeout(ENDS_WITHIN, supervised).await?;
+
+        assert!(outcome.is_err_and(|join_error| join_error.is_panic()));
+        Ok(())
+    }
+}
+
+/// Re-evaluates the archive evidence of `cold_transactions` against the pair
+/// `slot` serves now, or returns `false` when there is no node byte source.
+async fn refresh_byte_evidence(
+    cold_transactions: Option<Arc<crate::cold_transaction::ColdTransactionSource>>,
+    slot: WalletServingPairSlot,
+) -> bool {
+    let Some(cold_transactions) = cold_transactions else {
+        return false;
+    };
+    let pair = slot.capture_ephemeral();
+    cold_transactions
+        .refresh_archive_evidence(pair.canonical())
+        .await
 }
 
 impl<Broadcaster, NativeIngest> WalletServingQuery<Broadcaster, NativeIngest> {

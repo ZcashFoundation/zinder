@@ -73,6 +73,13 @@ enum ReadinessCause {
   // control plane up, and wallet-serving readers refuse traffic, until an
   // operator rebuilds the store.
   READINESS_CAUSE_CANONICAL_STORE_DAMAGED = 21;
+  // The canonical writer follows an existing store from a pruned validator
+  // whose retained block bodies no longer reach the store's required
+  // recovery floor, or whose prune horizon cannot be verified. The writer
+  // commits nothing from that validator and re-checks it until the horizon
+  // is covered again or an operator points ingest at a validator that covers
+  // it.
+  READINESS_CAUSE_NODE_RETAINED_HISTORY_INSUFFICIENT = 22;
 }
 
 // Snapshot of the current readiness state surfaced to operators and orchestrators.
@@ -142,6 +149,7 @@ message ReadinessCauseDetail {
     ServingPairStaleDetail serving_pair_stale = 10;
     WalletTransitionLimitExceededDetail wallet_transition_limit_exceeded = 11;
     CanonicalStoreDamagedDetail canonical_store_damaged = 12;
+    NodeRetainedHistoryInsufficientDetail node_retained_history_insufficient = 13;
   }
 }
 
@@ -236,6 +244,20 @@ message CanonicalStoreDamagedDetail {
   // `ironwood`. Absent when the row failed outside any one pool, such as a
   // key that is not a height or a block that fails its checksum.
   optional string pool = 2;
+}
+
+// Detail for READINESS_CAUSE_NODE_RETAINED_HISTORY_INSUFFICIENT.
+//
+// Compares where the validator's retained block bodies start with the lowest
+// height the store needs it to serve.
+message NodeRetainedHistoryInsufficientDetail {
+  // Inclusive start of the validator's contiguous retained block bodies, its
+  // `getblockchaininfo.pruneheight`. Absent when the validator reports pruned
+  // storage without a usable horizon or stops reporting its storage mode.
+  optional uint32 earliest_retained_height = 1;
+  // Lowest height the validator must retain: the store's settled tip minus
+  // its reorg window, and never below the store's first retained height.
+  uint32 required_recovery_floor = 2;
 }
 
 // Detail for READINESS_CAUSE_NODE_UNAVAILABLE.

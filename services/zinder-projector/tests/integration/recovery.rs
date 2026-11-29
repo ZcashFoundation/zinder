@@ -85,6 +85,7 @@ async fn backup_receipt_verifies_and_restores_the_owner_checkpoint_offline() -> 
             max_replacement_bytes: DEFAULT_MAX_REPLACEMENT_BYTES,
             mempool_ready_gate: None,
             node_failover: None,
+            retained_history_check_interval: None,
         },
         &readiness,
         &cancel,

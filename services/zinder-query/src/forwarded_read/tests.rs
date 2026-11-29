@@ -5,6 +5,7 @@ use metrics_exporter_prometheus::PrometheusBuilder;
 use parking_lot::{Condvar, Mutex};
 use serde_json::json;
 use tokio::{sync::mpsc, task::JoinSet, time::Instant};
+use tonic_types::StatusExt as _;
 use zinder_core::{
     BlockHash, BlockHeight, SerializedBytesDigest, TransactionId, TransactionLocation,
     wire::encode_rpc_block_hash_hex,
@@ -668,6 +669,47 @@ async fn another_block_is_outside_the_served_view() -> Result<()> {
         outcome,
         Err(ForwardedTransactionError::OutsideServedView)
     ));
+    Ok(())
+}
+
+/// A body the node does not return is unavailable, never absent.
+///
+/// A pruned node answers this way below its horizon.
+#[tokio::test]
+async fn a_body_the_node_does_not_return_is_unavailable_not_absent() -> Result<()> {
+    let node = TransactionNode::start(true, |_| {
+        RpcReply::error_with_code(-5, "Transaction not found in mempool or best chain")
+    })?;
+    let limit = ForwardedReadLimit::default();
+    let transaction = mined(4, &[0x55]);
+    let outcome = limit
+        .mined_transaction_bytes(
+            &node.source()?,
+            transaction,
+            ForwardedReadKind::Transaction,
+            limit.deadline(),
+        )
+        .await;
+    let Err(error @ ForwardedTransactionError::BodyNotReturned { location }) = outcome else {
+        return Err(eyre!("a missing body must be unavailable, got {outcome:?}"));
+    };
+    assert_eq!(location, transaction.location);
+    let query_error = QueryError::from(error);
+    assert!(matches!(
+        query_error,
+        QueryError::TransactionBodyUnavailable { transaction_id, block_height }
+            if transaction_id == transaction.location.transaction_id
+                && block_height == BlockHeight::new(TIP_HEIGHT)
+    ));
+    let status = crate::status_from_query_error(&query_error);
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+    assert_eq!(
+        status
+            .get_error_details()
+            .error_info()
+            .map(|info| info.reason.as_str()),
+        Some("TRANSACTION_BODY_UNAVAILABLE")
+    );
     Ok(())
 }
 

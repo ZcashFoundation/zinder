@@ -1635,23 +1635,22 @@ impl NodeSource for ZebraJsonRpcSource {
         })
     }
 
-    /// Reads the `pruned` field of `getblockchaininfo`.
+    /// Reads the `pruned` and `pruneheight` fields of `getblockchaininfo`.
     ///
-    /// A response without the field reports [`NodeStorageMode::Unreported`];
-    /// Zebra and Zakura always serialize it.
+    /// A response without `pruned` reports [`NodeStorageMode::Unreported`];
+    /// Zebra 7.1.0 and Zakura 1.8.6 always serialize it. A pruned node's `pruneheight` is
+    /// the start of its retained bodies. A `pruneheight` that is missing,
+    /// null, not an unsigned 32-bit height, or above the `blocks` tip of the
+    /// same response reports [`NodeStorageMode::PrunedHorizonUnverifiable`].
     async fn fetch_storage_mode(&self) -> Result<NodeStorageMode, SourceError> {
-        let storage_mode: ZebraGetBlockchainInfoStorage = self
+        let storage: ZebraGetBlockchainInfoStorage = self
             .call_typed(
                 JsonRpcMethod::GetBlockchainInfo,
                 ArrayParams::new(),
                 map_node_unavailable,
             )
             .await?;
-        Ok(match storage_mode.pruned {
-            Some(false) => NodeStorageMode::Archive,
-            Some(true) => NodeStorageMode::Pruned,
-            None => NodeStorageMode::Unreported,
-        })
+        Ok(storage.storage_mode())
     }
 
     async fn fetch_chain_segment(
@@ -1902,7 +1901,9 @@ impl ZebraJsonRpcSource {
     async fn reports_archive_block_storage(&self) -> bool {
         match self.fetch_storage_mode().await {
             Ok(NodeStorageMode::Archive) => true,
-            Ok(NodeStorageMode::Pruned) => false,
+            Ok(NodeStorageMode::Pruned { .. } | NodeStorageMode::PrunedHorizonUnverifiable) => {
+                false
+            }
             Ok(NodeStorageMode::Unreported) => {
                 tracing::debug!(
                     target: "zinder::source",
@@ -3651,10 +3652,54 @@ struct ZebraGetBlockchainInfoValuePools {
 /// Storage mode reported by `getblockchaininfo`. Both Zebra and Zakura always
 /// serialize `pruned`; a response without it reports an unreported storage
 /// mode.
+///
+/// `pruneheight` and `blocks` are kept as raw JSON so a malformed horizon
+/// leaves the horizon unverifiable instead of failing the whole read.
 #[derive(Deserialize)]
 struct ZebraGetBlockchainInfoStorage {
     #[serde(default)]
     pruned: Option<bool>,
+    #[serde(rename = "pruneheight", default)]
+    prune_height: Option<Value>,
+    #[serde(default)]
+    blocks: Option<Value>,
+}
+
+impl ZebraGetBlockchainInfoStorage {
+    /// Classifies the reported storage.
+    ///
+    /// A pruned node's horizon must be an unsigned integer that fits a block
+    /// height and is at or below the `blocks` tip of the same response. Zero
+    /// is a valid horizon: an archive that just enabled pruning reports it.
+    /// Any other value, including a missing or null one, leaves the horizon
+    /// unverifiable. An archive report carries no horizon, so `pruned: false`
+    /// beside any non-null `pruneheight` contradicts itself and proves
+    /// neither archive storage nor a horizon.
+    fn storage_mode(&self) -> NodeStorageMode {
+        match self.pruned {
+            Some(false) if self.prune_height.as_ref().is_none_or(Value::is_null) => {
+                NodeStorageMode::Archive
+            }
+            Some(false) => NodeStorageMode::PrunedHorizonUnverifiable,
+            Some(true) => {
+                let height = |field: Option<&Value>| {
+                    field
+                        .and_then(Value::as_u64)
+                        .and_then(|height| u32::try_from(height).ok())
+                };
+                match (
+                    height(self.prune_height.as_ref()),
+                    height(self.blocks.as_ref()),
+                ) {
+                    (Some(earliest), Some(tip)) if earliest <= tip => NodeStorageMode::Pruned {
+                        earliest_retained_height: BlockHeight::new(earliest),
+                    },
+                    _ => NodeStorageMode::PrunedHorizonUnverifiable,
+                }
+            }
+            None => NodeStorageMode::Unreported,
+        }
+    }
 }
 
 #[derive(Deserialize)]

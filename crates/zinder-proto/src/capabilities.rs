@@ -104,18 +104,35 @@ pub const WALLET_READ_SUBTREE_ROOTS_IRONWOOD_V1: &str = "wallet.read.subtree_roo
 /// Covers the complete typed transaction-status response. A composition
 /// advertises it only when its admitted canonical and live providers can
 /// distinguish every supported status. The optional `raw_transaction_bytes`
-/// field on the mined arm is gated separately by
-/// [`WALLET_READ_TRANSACTION_BYTES_V1`].
+/// field on the mined arm is described separately by
+/// [`WALLET_READ_TRANSACTION_BYTES_V1`] and
+/// [`WALLET_READ_TRANSACTION_BYTES_V2`].
 pub const WALLET_READ_TRANSACTION_BY_ID_V2: &str = "wallet.read.transaction_by_id_v2";
-/// Field capability gating `raw_transaction_bytes` on the mined arm of
-/// `WalletQuery.Transaction`.
+/// Field capability promising `raw_transaction_bytes` for every mined
+/// transaction on the mined arm of `WalletQuery.Transaction`, for the life of
+/// the process.
 ///
-/// A composition may advertise this only together with
-/// [`WALLET_READ_TRANSACTION_BY_ID_V2`] and when its admitted store retains
-/// transaction blobs or the query has a verified node byte source.
-/// When absent the field is `None`; clients branch on presence rather than
-/// empty-vs-populated bytes.
+/// A composition advertises this only together with
+/// [`WALLET_READ_TRANSACTION_BY_ID_V2`] and only when its admitted store
+/// retains every transaction body itself, so the promise never depends on a
+/// node and never goes away while the process runs. A store that reads
+/// omitted bodies from a node advertises [`WALLET_READ_TRANSACTION_BYTES_V2`]
+/// instead. Clients that need bytes should require `_v2`, or either version,
+/// and read it from `ServerInfo` rather than cache it.
 pub const WALLET_READ_TRANSACTION_BYTES_V1: &str = "wallet.read.transaction_bytes_v1";
+/// Field capability saying every mined transaction's `raw_transaction_bytes`
+/// is available now on the mined arm of `WalletQuery.Transaction`.
+///
+/// A composition advertises this only together with
+/// [`WALLET_READ_TRANSACTION_BY_ID_V2`], while its admitted store retains
+/// transaction bodies or the node that supplies omitted bodies passes
+/// verification against the served chain and reports archive storage. A
+/// node-backed endpoint can gain or lose it while it runs, so read it from
+/// `ServerInfo` rather than caching it. Without it the field can still be
+/// present for a body the node returns, and a located body the node does
+/// not return fails with `TRANSACTION_BODY_UNAVAILABLE`. A store that retains
+/// every body advertises it together with [`WALLET_READ_TRANSACTION_BYTES_V1`].
+pub const WALLET_READ_TRANSACTION_BYTES_V2: &str = "wallet.read.transaction_bytes_v2";
 /// Capability advertised for `WalletQuery.ServerInfo`.
 pub const WALLET_READ_SERVER_INFO_V2: &str = "wallet.read.server_info_v2";
 /// Capability advertised for `WalletQuery.NetworkUpgradeActivations`.
@@ -157,7 +174,7 @@ pub const EXPLORER_SERVER_INFO_V1: &str = "explorer.server_info_v1";
 /// input values, paid fees, and epoch-covered canonical output-spend state.
 /// The wallet capability for typed transaction lookup remains
 /// [`WALLET_READ_TRANSACTION_BY_ID_V2`], while mined bytes require
-/// [`WALLET_READ_TRANSACTION_BYTES_V1`].
+/// [`WALLET_READ_TRANSACTION_BYTES_V2`].
 pub const EXPLORER_TRANSACTION_DETAIL_V4: &str = "explorer.transaction.detail_v4";
 /// Capability advertised for `ExplorerQuery.BlockSummariesInRange`.
 ///
@@ -550,9 +567,14 @@ pub enum AdvertisePolicy {
     /// Wallet: requires a store that retains full block blobs (ingest
     /// `raw_blob_policy = all`).
     RequiresBlockBlobs,
-    /// Wallet: requires a store that retains transaction and block blobs
+    /// Wallet: requires a store that retains transaction bodies itself
     /// (ingest `raw_blob_policy = all`).
     RequiresTransactionBlobs,
+    /// Wallet: requires a store that retains transaction bodies (ingest
+    /// `raw_blob_policy = all`) or a verified archive node that supplies the
+    /// bodies the store omits. The second case can change while the query
+    /// runs.
+    RequiresTransactionBodies,
     /// Wallet: requires an available transparent-address history projection.
     RequiresTransparentAddressHistory,
 }
@@ -611,6 +633,7 @@ impl AdvertisePolicy {
             | Self::Unserved
             | Self::RequiresBlockBlobs
             | Self::RequiresTransactionBlobs
+            | Self::RequiresTransactionBodies
             | Self::RequiresTransparentAddressHistory => false,
         }
     }
@@ -637,6 +660,7 @@ impl AdvertisePolicy {
             | Self::RequiresPrevoutResolution
             | Self::RequiresBlockBlobs
             | Self::RequiresTransactionBlobs
+            | Self::RequiresTransactionBodies
             | Self::RequiresTransparentAddressHistory
             | Self::RequiresTransactionHistory
             | Self::RequiresCompleteTransactionHistory => false,
@@ -843,6 +867,12 @@ pub const CAPABILITIES: &[CapabilitySpec] = &[
         CapabilitySurface::Wallet,
         None,
         AdvertisePolicy::RequiresTransactionBlobs,
+    ),
+    CapabilitySpec::new(
+        WALLET_READ_TRANSACTION_BYTES_V2,
+        CapabilitySurface::Wallet,
+        None,
+        AdvertisePolicy::RequiresTransactionBodies,
     ),
     CapabilitySpec::new(
         WALLET_READ_SERVER_INFO_V2,

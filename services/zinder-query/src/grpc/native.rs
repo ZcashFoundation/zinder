@@ -867,8 +867,8 @@ mod server_info_tests {
         WALLET_READ_FULL_BLOCK_RANGE_V1, WALLET_READ_NETWORK_UPGRADE_ACTIVATIONS_V1,
         WALLET_READ_SERVER_INFO_V2, WALLET_READ_SETTLED_TIP_BLOCK_V1,
         WALLET_READ_TRANSACTION_BY_ID_V2, WALLET_READ_TRANSACTION_BYTES_V1,
-        WALLET_READ_TREE_STATE_AT_HEIGHT_V2, WALLET_READ_VISIBLE_TIP_BLOCK_V1,
-        WALLET_SNAPSHOT_MEMPOOL_V3,
+        WALLET_READ_TRANSACTION_BYTES_V2, WALLET_READ_TREE_STATE_AT_HEIGHT_V2,
+        WALLET_READ_VISIBLE_TIP_BLOCK_V1, WALLET_SNAPSHOT_MEMPOOL_V3,
     };
     use zinder_source::{NodeCapabilities, NodeCapability};
     use zinder_store::RawBlobRetention;
@@ -987,15 +987,33 @@ mod server_info_tests {
         }
         for structurally_absent in [
             WALLET_READ_TRANSACTION_BYTES_V1,
+            WALLET_READ_TRANSACTION_BYTES_V2,
             WALLET_READ_FULL_BLOCK_AT_V1,
             WALLET_READ_FULL_BLOCK_RANGE_V1,
             WALLET_BROADCAST_TRANSACTION_V1,
         ] {
             assert!(!lean.contains(structurally_absent));
         }
-        let with_verified_node = lean.with_cold_transaction_bytes();
-        assert!(with_verified_node.contains(WALLET_READ_TRANSACTION_BYTES_V1));
-        assert!(!with_verified_node.contains(WALLET_READ_FULL_BLOCK_AT_V1));
+        let archive_evidence = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let with_node_bytes =
+            lean.with_forwarded_transaction_bytes(std::sync::Arc::clone(&archive_evidence));
+        assert!(!with_node_bytes.contains(WALLET_READ_TRANSACTION_BYTES_V2));
+        archive_evidence.store(true, std::sync::atomic::Ordering::Release);
+        assert!(with_node_bytes.contains(WALLET_READ_TRANSACTION_BYTES_V2));
+        // A node-backed promise can be withdrawn, so it is never `_v1`.
+        assert!(!with_node_bytes.contains(WALLET_READ_TRANSACTION_BYTES_V1));
+        assert!(
+            with_node_bytes
+                .iter()
+                .any(|capability| capability == WALLET_READ_TRANSACTION_BYTES_V2)
+        );
+        assert!(!with_node_bytes.contains(WALLET_READ_FULL_BLOCK_AT_V1));
+        archive_evidence.store(false, std::sync::atomic::Ordering::Release);
+        assert!(
+            !with_node_bytes
+                .with_node_broadcast()
+                .contains(WALLET_READ_TRANSACTION_BYTES_V2)
+        );
 
         let all = NativeWalletEndpointCapabilities::for_admitted_native_wallet_query(
             RawBlobRetention::All,
@@ -1008,6 +1026,7 @@ mod server_info_tests {
             WALLET_BROADCAST_TRANSACTION_V1,
             WALLET_READ_TRANSACTION_BY_ID_V2,
             WALLET_READ_TRANSACTION_BYTES_V1,
+            WALLET_READ_TRANSACTION_BYTES_V2,
             WALLET_SNAPSHOT_MEMPOOL_V3,
             WALLET_EVENTS_MEMPOOL_V2,
         ] {

@@ -30,10 +30,11 @@ use zinder_ingest::{
     CanonicalConstructionError, CanonicalFollowConfig, CanonicalFollower, CanonicalWriterConfig,
     CanonicalWriterError, EndpointAdmission, EndpointExclusion, FailoverReadiness,
     IneligibleReason, IngestError, MempoolReadyGate, NodeEndpointAdmissions, NodeEndpointState,
-    NodeFailover, NodeFailoverPolicy, REQUIRED_INGEST_NODE_CAPABILITIES, admit_canonical_store,
-    check_single_endpoint_genesis, follow_canonical_tip, follow_canonical_tip_with_control,
-    mempool_ready_channel, read_ready_store_summary, spawn_node_endpoint_monitor,
-    spawn_upstream_health_probe_task,
+    NodeFailover, NodeFailoverPolicy, REQUIRED_INGEST_NODE_CAPABILITIES,
+    RetainedHistoryRequirement, RetainedHistoryShortfall, admit_canonical_store,
+    check_single_endpoint_genesis, check_single_endpoint_retained_history, follow_canonical_tip,
+    follow_canonical_tip_with_control, mempool_ready_channel, read_ready_store_summary,
+    spawn_node_endpoint_monitor, spawn_upstream_health_probe_task,
 };
 use zinder_proto::v1::ingest::CanonicalWriterStatusResponse;
 use zinder_runtime::{
@@ -45,7 +46,7 @@ use zinder_source::{
     SourceSubtreeRoots, UPSTREAM_HEALTH_SOURCE_VERIFICATION_PROGRESS_FALLBACK,
     UpstreamHealthSnapshot, ZebraJsonRpcSource,
 };
-use zinder_store::RocksDbCanonicalStore;
+use zinder_store::{CanonicalReadyStoreSummary, RocksDbCanonicalStore};
 use zinder_testkit::{
     JsonRpcTestServer, LogCapture, RpcReply, method, sample_regtest_upgrade_activations,
 };
@@ -54,7 +55,7 @@ use crate::common::construction_fixture::multi_block_writer_config;
 
 use super::canonical_follow::{
     RecordingParseableSource, block_id, checkpoints_for_parseable_chain,
-    construction_source_with_completed_subtrees, forked_parseable_chain,
+    construction_source_with_completed_subtrees, forked_parseable_chain, parseable_chain,
     parseable_multi_block_chain, publish_parseable_store,
 };
 
@@ -71,6 +72,29 @@ enum Fault {
     /// Every call waits forever, as a black-holed host does.
     Hangs,
 }
+
+/// The call that ends an endpoint's startup check, which hands a permit to
+/// the endpoint that must answer after it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FinalCall {
+    Probe,
+    StorageMode,
+    /// The block read at this height.
+    Block(BlockHeight),
+}
+
+/// Permits capability discovery takes first, and how many.
+type ProbeGate = (Arc<tokio::sync::Semaphore>, u32);
+
+/// The call that hands a permit out, and where.
+type PermitRelease = (FinalCall, Arc<tokio::sync::Semaphore>);
+
+/// The block read that waits, and the permits it waits for.
+type BlockReadGate = (BlockHeight, Arc<tokio::sync::Semaphore>);
+
+/// The storage-mode read, by count, that waits, and the permits it waits
+/// for.
+type StorageReadGate = (usize, Arc<tokio::sync::Semaphore>);
 
 #[derive(Clone, Copy, Debug)]
 enum ConstructionFault {
@@ -180,8 +204,6 @@ struct FailoverEndpoint {
     genesis_hash: BlockHash,
     storage_mode: Arc<Mutex<Result<NodeStorageMode, &'static str>>>,
     fault: Arc<Mutex<Fault>>,
-    /// Delay before capability discovery answers.
-    probe_delay: Arc<Mutex<Duration>>,
     /// Holds discovery until the other endpoint finishes its admission reads.
     probe_gate: Option<Arc<Notify>>,
     /// Opens the other endpoint's probe gate after the last admission read.
@@ -192,6 +214,32 @@ struct FailoverEndpoint {
     health_delay: Arc<Mutex<Duration>>,
     /// Blocks above this height are unavailable.
     blocks_unavailable_above: Arc<Mutex<Option<BlockHeight>>>,
+    /// Replaces `storage_mode` once a block at this height is read, as a
+    /// node that prunes while ingest prepares that block.
+    prune_on_block_read: Arc<Mutex<Option<(BlockHeight, NodeStorageMode)>>>,
+    /// Every height whose block was read, in order.
+    block_reads: Arc<Mutex<Vec<BlockHeight>>>,
+    /// Storage-mode reads answered so far.
+    storage_reads: Arc<std::sync::atomic::AtomicUsize>,
+    /// Fails a storage-mode read that follows a block read, as a node that
+    /// drops its connection once ingest has read a block but before it
+    /// commits.
+    fail_storage_after_block_read: Arc<AtomicBool>,
+    /// Whether a block was read since the last storage-mode read.
+    block_read_since_storage: Arc<AtomicBool>,
+    /// Capability discovery first takes this many permits, so the endpoint
+    /// answers only after the endpoints that hand them out.
+    probe_waits_for: Arc<Mutex<Option<ProbeGate>>>,
+    /// Hands one permit out as the named call returns.
+    releases_after: Arc<Mutex<Option<PermitRelease>>>,
+    /// The block read at this height waits for a permit before it answers.
+    block_read_gate: Arc<Mutex<Option<BlockReadGate>>>,
+    /// Cancels the token as the storage-mode read with this count answers,
+    /// a passing answer included.
+    cancel_on_storage_read: Arc<Mutex<Option<(usize, CancellationToken)>>>,
+    /// The storage-mode read with this count waits for a permit before it
+    /// reads the reported storage.
+    storage_read_gate: Arc<Mutex<Option<StorageReadGate>>>,
     ready: Arc<AtomicBool>,
     construction_segment_fault: Option<ConstructionFault>,
     construction_checkpoint_fault: Option<ConstructionFault>,
@@ -233,12 +281,21 @@ impl FailoverEndpoint {
             genesis_hash: Network::ZcashRegtest.genesis_hash(),
             storage_mode: Arc::new(Mutex::new(Ok(NodeStorageMode::Archive))),
             fault: Arc::new(Mutex::new(Fault::None)),
-            probe_delay: Arc::new(Mutex::new(Duration::ZERO)),
             probe_gate: None,
             admission_read_done: None,
             health_hangs: Arc::new(AtomicBool::new(false)),
             health_delay: Arc::new(Mutex::new(Duration::ZERO)),
             blocks_unavailable_above: Arc::new(Mutex::new(None)),
+            prune_on_block_read: Arc::new(Mutex::new(None)),
+            block_reads: Arc::new(Mutex::new(Vec::new())),
+            storage_reads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            fail_storage_after_block_read: Arc::new(AtomicBool::new(false)),
+            block_read_since_storage: Arc::new(AtomicBool::new(false)),
+            probe_waits_for: Arc::new(Mutex::new(None)),
+            releases_after: Arc::new(Mutex::new(None)),
+            block_read_gate: Arc::new(Mutex::new(None)),
+            cancel_on_storage_read: Arc::new(Mutex::new(None)),
+            storage_read_gate: Arc::new(Mutex::new(None)),
             ready: Arc::new(AtomicBool::new(true)),
             construction_segment_fault: None,
             construction_checkpoint_fault: None,
@@ -267,6 +324,16 @@ impl FailoverEndpoint {
 
     fn set_ready(&self, ready: bool) {
         self.ready.store(ready, Ordering::SeqCst);
+    }
+
+    /// Hands its permit out when `call` returns, if it is the final call.
+    fn release_after(&self, call: FinalCall) {
+        let release = self.releases_after.lock().clone();
+        if let Some((final_call, permits)) = release
+            && final_call == call
+        {
+            permits.add_permits(1);
+        }
     }
 
     async fn answer(&self) -> Result<(), SourceError> {
@@ -299,12 +366,21 @@ impl NodeSource for FailoverEndpoint {
                 reason: "standby admission began before the stalled primary fetch finished",
             });
         }
-        let probe_delay = *self.probe_delay.lock();
-        tokio::time::sleep(probe_delay).await;
         if let Some(gate) = &self.probe_gate {
             gate.notified().await;
         }
+        let waits_for = self.probe_waits_for.lock().clone();
+        if let Some((permits, count)) = waits_for {
+            let _released =
+                permits
+                    .acquire_many(count)
+                    .await
+                    .map_err(|_| SourceError::NodeUnavailable {
+                        reason: "probe gate closed".to_owned(),
+                    })?;
+        }
         self.answer().await?;
+        self.release_after(FinalCall::Probe);
         Ok(self.capabilities)
     }
 
@@ -321,10 +397,39 @@ impl NodeSource for FailoverEndpoint {
 
     async fn fetch_storage_mode(&self) -> Result<NodeStorageMode, SourceError> {
         self.answer().await?;
+        // A real read waits on the network, so other tasks run first.
+        tokio::task::yield_now().await;
+        let read = self.storage_reads.fetch_add(1, Ordering::SeqCst) + 1;
+        let gate = self.storage_read_gate.lock().clone();
+        if let Some((at, permits)) = gate
+            && at == read
+        {
+            let _opened = permits
+                .acquire()
+                .await
+                .map_err(|_| SourceError::NodeUnavailable {
+                    reason: "storage gate closed".to_owned(),
+                })?;
+        }
+        let cancel_on = self.cancel_on_storage_read.lock().clone();
+        if let Some((at, cancel)) = cancel_on
+            && at == read
+        {
+            cancel.cancel();
+        }
+        if self.block_read_since_storage.swap(false, Ordering::SeqCst)
+            && self.fail_storage_after_block_read.load(Ordering::SeqCst)
+        {
+            return Err(SourceError::NodeUnavailable {
+                reason: "connection refused".to_owned(),
+            });
+        }
         if let Some(done) = &self.admission_read_done {
             done.notify_one();
         }
-        (*self.storage_mode.lock()).map_err(|reason| SourceError::NodeUnavailable {
+        let storage_mode = *self.storage_mode.lock();
+        self.release_after(FinalCall::StorageMode);
+        storage_mode.map_err(|reason| SourceError::NodeUnavailable {
             reason: reason.to_owned(),
         })
     }
@@ -332,6 +437,7 @@ impl NodeSource for FailoverEndpoint {
     async fn fetch_block_at(&self, height: BlockHeight) -> Result<SourceBlock, SourceError> {
         self.answer().await?;
         if height == BlockHeight::new(0) {
+            self.release_after(FinalCall::Block(height));
             if let Some(done) = &self.admission_read_done {
                 done.notify_one();
             }
@@ -351,7 +457,41 @@ impl NodeSource for FailoverEndpoint {
                 reason: "block not yet available".to_owned(),
             });
         }
-        self.chain.fetch_block_at(height).await
+        self.block_reads.lock().push(height);
+        self.block_read_since_storage.store(true, Ordering::SeqCst);
+        // A pruned Zakura 1.8.6 node keeps genesis and fails `getblock`
+        // below its horizon.
+        if let Ok(NodeStorageMode::Pruned {
+            earliest_retained_height,
+        }) = *self.storage_mode.lock()
+            && height < earliest_retained_height
+        {
+            return Err(SourceError::BlockUnavailable {
+                height,
+                reason: "Block not found".to_owned(),
+            });
+        }
+        let block = self.chain.fetch_block_at(height).await;
+        self.release_after(FinalCall::Block(height));
+        let gate = self.block_read_gate.lock().clone();
+        if let Some((at, permits)) = gate
+            && at == height
+        {
+            let _opened = permits
+                .acquire()
+                .await
+                .map_err(|_| SourceError::NodeUnavailable {
+                    reason: "block gate closed".to_owned(),
+                })?;
+        }
+        let mut prune_on_read = self.prune_on_block_read.lock();
+        if let Some((at, pruned)) = *prune_on_read
+            && at == height
+        {
+            *self.storage_mode.lock() = Ok(pruned);
+            *prune_on_read = None;
+        }
+        block
     }
 
     async fn fetch_chain_segment(
@@ -472,6 +612,45 @@ async fn published_store() -> TestResult<PublishedStore> {
     })
 }
 
+/// Height the long fixture store is published to.
+const LONG_STORE_TIP: u32 = 8;
+
+/// The long fixture store's recovery floor: its settled tip, height 6, minus
+/// its two-block window.
+const LONG_STORE_RECOVERY_FLOOR: u32 = 4;
+
+/// A canonical store published to height 8, settled at height 6 with a
+/// two-block window, over a 12-block chain, so its recovery floor, height
+/// 4, sits above its first retained height.
+async fn published_long_store() -> TestResult<PublishedStore> {
+    let directory = tempdir()?;
+    let blocks = parseable_chain(12)?;
+    let activations = Arc::new(sample_regtest_upgrade_activations());
+    let builder_source = RecordingParseableSource::new(
+        blocks.clone(),
+        checkpoints_for_parseable_chain(&blocks, &activations)?,
+        BlockHeight::new(12),
+    );
+    let published: BTreeMap<_, _> = blocks
+        .range(..=BlockHeight::new(LONG_STORE_TIP))
+        .map(|(height, block)| (*height, block.clone()))
+        .collect();
+    let store = publish_parseable_store(
+        &builder_source,
+        &published,
+        activations,
+        &directory.path().join("canonical"),
+        2,
+        BlockHeight::new(LONG_STORE_TIP - 2),
+    )
+    .await?;
+    Ok(PublishedStore {
+        blocks,
+        store,
+        _directory: directory,
+    })
+}
+
 /// Publishes the [`PublishedStore`] fixture at `store_path`, without a
 /// writer-admitted schedule revision.
 async fn publish_fixture_store(
@@ -532,10 +711,21 @@ struct StartedFailover {
 
 impl StartedFailover {
     async fn start(endpoints: Vec<FailoverEndpoint>, run: FailoverRun) -> TestResult<Self> {
+        Self::start_for_store(endpoints, run, None).await
+    }
+
+    /// Admits `endpoints` against the READY `store`, as ingest does before
+    /// following it.
+    async fn start_for_store(
+        endpoints: Vec<FailoverEndpoint>,
+        run: FailoverRun,
+        store: Option<&CanonicalReadyStoreSummary>,
+    ) -> TestResult<Self> {
         let mut endpoints = endpoints.into_iter();
         let primary = endpoints.next().ok_or("the node list needs [node]")?;
         let (nodes, switch) = NodeSet::new(primary, endpoints);
-        let admissions = NodeEndpointAdmissions::admit(&nodes, Network::ZcashRegtest, None).await?;
+        let admissions =
+            NodeEndpointAdmissions::admit(&nodes, Network::ZcashRegtest, store).await?;
         let readiness = Readiness::default();
         let required_inputs: &[ReadinessInput] = if run.gates_node_source_input {
             &[ReadinessInput::NodeSource]
@@ -590,6 +780,34 @@ impl StartedFailover {
                 mempool_ready_gate,
                 max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
                 node_failover: Some(self.failover.clone()),
+                retained_history_check_interval: None,
+            },
+            &self.composed,
+            &self.cancel,
+        )
+    }
+
+    /// A follower that also checks its node's retained history every
+    /// `interval`, as the ingest runtime configures it.
+    fn follower_checking_retained_history(
+        &self,
+        target_height: u32,
+        interval: Duration,
+    ) -> CanonicalFollower<'_, NodeSet<FailoverEndpoint>> {
+        CanonicalFollower::new(
+            &self.nodes,
+            Arc::clone(&self.activations),
+            CanonicalFollowConfig {
+                request_timeout: Duration::from_secs(5),
+                poll_interval: Duration::ZERO,
+                lag_threshold_blocks: 0,
+                target_height: Some(BlockHeight::new(target_height)),
+                event_retention_window: None,
+                event_retention_check_interval: Duration::from_secs(1),
+                mempool_ready_gate: None,
+                max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
+                node_failover: Some(self.failover.clone()),
+                retained_history_check_interval: Some(interval),
             },
             &self.composed,
             &self.cancel,
@@ -1093,7 +1311,7 @@ async fn construction_refuses_a_divergent_build_tip_or_a_pruned_standby() -> Tes
     let fork = forked_parseable_chain(&blocks, 1, 4, 37)?;
     let wrong_tip = FailoverEndpoint::serving(&fork, 4)?;
     let pruned = FailoverEndpoint::serving(&blocks, 4)?;
-    *pruned.storage_mode.lock() = Ok(NodeStorageMode::Pruned);
+    *pruned.storage_mode.lock() = Ok(pruned_from(0));
     let missing_tip = FailoverEndpoint::serving(&blocks, 4)?;
     *missing_tip.blocks_unavailable_above.lock() = Some(BlockHeight::new(1));
     for (name, standby, reason) in [
@@ -1160,7 +1378,7 @@ async fn construction_respects_startup_exclusions_for_standbys() -> TestResult {
         Some(with_future_upgrade(&other_schedule.activations)?);
     let mut pruned = FailoverEndpoint::serving(&blocks, 4)?;
     pruned.capabilities = archive_capabilities_withheld(pruned.capabilities)?;
-    *pruned.storage_mode.lock() = Ok(NodeStorageMode::Pruned);
+    *pruned.storage_mode.lock() = Ok(pruned_from(0));
     for (name, standby, exclusion) in [
         (
             "wrong-network",
@@ -1508,12 +1726,15 @@ async fn startup_reads_from_the_first_admitted_endpoint() -> TestResult {
 async fn startup_excludes_endpoints_only_on_positive_evidence() -> TestResult {
     let blocks = parseable_multi_block_chain()?;
     let primary = FailoverEndpoint::serving(&blocks, 4)?;
-    // Admission returns once `[node]` is admitted, so `[node]` answers last
-    // to let every fallback's verdict land first.
-    *primary.probe_delay.lock() = Duration::from_millis(200);
+    // Admission returns once `[node]` is admitted, so `[node]` waits for a
+    // permit from each fallback's final call. A fallback hands its permit
+    // out in the poll that also decides its verdict, so every verdict lands
+    // before `[node]` answers.
+    let permits = Arc::new(tokio::sync::Semaphore::new(0));
+    *primary.probe_waits_for.lock() = Some((Arc::clone(&permits), 5));
     let mut pruned = FailoverEndpoint::serving(&blocks, 4)?;
     pruned.capabilities = archive_capabilities_withheld(pruned.capabilities)?;
-    *pruned.storage_mode.lock() = Ok(NodeStorageMode::Pruned);
+    *pruned.storage_mode.lock() = Ok(pruned_from(0));
     let mut unreported = FailoverEndpoint::serving(&blocks, 4)?;
     unreported.capabilities = archive_capabilities_withheld(unreported.capabilities)?;
     *unreported.storage_mode.lock() = Err("getblockchaininfo timed out");
@@ -1528,6 +1749,15 @@ async fn startup_excludes_endpoints_only_on_positive_evidence() -> TestResult {
             .iter()
             .filter(|capability| *capability != NodeCapability::TreeState),
     )?;
+    for (endpoint, final_call) in [
+        (&pruned, FinalCall::StorageMode),
+        (&unreported, FinalCall::StorageMode),
+        (&wrong_network, FinalCall::Block(BlockHeight::new(0))),
+        (&other_schedule, FinalCall::Block(BlockHeight::new(0))),
+        (&without_tree_state, FinalCall::Probe),
+    ] {
+        *endpoint.releases_after.lock() = Some((final_call, Arc::clone(&permits)));
+    }
     let (nodes, _switch) = NodeSet::new(
         primary,
         [
@@ -1651,9 +1881,14 @@ async fn startup_keeps_a_fallback_that_advertises_the_new_table_node_brings() ->
     let upgraded_table = with_future_upgrade(&store_activations)?;
     let mut upgraded_primary = FailoverEndpoint::serving(&blocks, 4)?;
     upgraded_primary.activations = upgraded_table.clone();
-    *upgraded_primary.probe_delay.lock() = Duration::from_millis(200);
+    // `[node]` answers only after the fallback's final call decided it: the
+    // takeover check's read of the store's visible tip, height 2.
+    let permits = Arc::new(tokio::sync::Semaphore::new(0));
+    *upgraded_primary.probe_waits_for.lock() = Some((Arc::clone(&permits), 1));
     let mut upgraded_fallback = FailoverEndpoint::serving(&blocks, 4)?;
     upgraded_fallback.activations = upgraded_table;
+    *upgraded_fallback.releases_after.lock() =
+        Some((FinalCall::Block(BlockHeight::new(2)), permits));
     let (nodes, _switch) = NodeSet::new(upgraded_primary, [upgraded_fallback]);
 
     let admissions =
@@ -1929,10 +2164,14 @@ async fn the_monitor_checks_the_genesis_block_of_a_deferred_endpoint() -> TestRe
     let primary = FailoverEndpoint::serving(&blocks, 4)?;
     let mut other_network = FailoverEndpoint::serving(&blocks, 4)?;
     other_network.genesis_hash = Network::ZcashTestnet.genesis_hash();
-    *other_network.probe_delay.lock() = Duration::from_millis(200);
+    // The endpoint answers only once admission has returned, so startup
+    // defers it.
+    let permits = Arc::new(tokio::sync::Semaphore::new(0));
+    *other_network.probe_waits_for.lock() = Some((Arc::clone(&permits), 1));
 
     let started =
         StartedFailover::start(vec![primary, other_network], FailoverRun::to_height(4)).await?;
+    permits.add_permits(1);
     let expected = NodeEndpointState::Ineligible(IneligibleReason::Refused(
         EndpointExclusion::GenesisMismatch,
     ));
@@ -2424,6 +2663,1063 @@ async fn a_switch_abandons_a_probe_of_the_previous_endpoint() -> TestResult {
         "the probe of the previous endpoint held back the new endpoint's"
     );
     Ok(())
+}
+
+/// Storage of a pruned node whose retained bodies start at `height`.
+fn pruned_from(height: u32) -> NodeStorageMode {
+    NodeStorageMode::Pruned {
+        earliest_retained_height: BlockHeight::new(height),
+    }
+}
+
+/// An endpoint over `blocks` that prunes bodies below `horizon`, as a
+/// pruned Zakura 1.8.6 node reports it.
+fn pruned_endpoint(
+    blocks: &BTreeMap<BlockHeight, SourceBlock>,
+    horizon: NodeStorageMode,
+) -> TestResult<FailoverEndpoint> {
+    pruned_endpoint_to(blocks, 4, horizon)
+}
+
+/// [`pruned_endpoint`] with its tip at `tip_height`. Reads below the
+/// horizon fail as a pruned Zakura 1.8.6 node fails them.
+fn pruned_endpoint_to(
+    blocks: &BTreeMap<BlockHeight, SourceBlock>,
+    tip_height: u32,
+    horizon: NodeStorageMode,
+) -> TestResult<FailoverEndpoint> {
+    let mut endpoint = FailoverEndpoint::serving(blocks, tip_height)?;
+    endpoint.capabilities = archive_capabilities_withheld(endpoint.capabilities)?;
+    *endpoint.storage_mode.lock() = Ok(horizon);
+    Ok(endpoint)
+}
+
+/// The fixture store's recovery floor: its settled tip, height 1, minus its
+/// two-block window, clamped to its first retained height, 1.
+const FIXTURE_RECOVERY_FLOOR: u32 = 1;
+
+/// A READY store admits pruned endpoints that reach its recovery floor.
+///
+/// They are admitted beside archive endpoints, and a pruned endpoint one
+/// block short of the floor or without a verifiable horizon is excluded.
+#[tokio::test]
+async fn a_ready_store_admits_pruned_endpoints_whose_horizon_reaches_its_recovery_floor()
+-> TestResult {
+    let PublishedStore {
+        blocks,
+        store: _store,
+        _directory: directory,
+    } = published_store().await?;
+    let store_summary = read_ready_store_summary(&directory.path().join("canonical"))?
+        .ok_or("the store is READY")?;
+    let floor = BlockHeight::new(FIXTURE_RECOVERY_FLOOR);
+    // Admission waits for every position below the first admitted one, so
+    // the refused endpoints come first and every verdict is final.
+    let admitted_labels = |admissions: &NodeEndpointAdmissions| {
+        admissions
+            .verdicts()
+            .map(|(_, verdict)| verdict.label())
+            .collect::<Vec<_>>()
+    };
+    let (pruned_at_floor, _switch) = NodeSet::new(
+        pruned_endpoint(&blocks, pruned_from(FIXTURE_RECOVERY_FLOOR + 1))?,
+        [
+            pruned_endpoint(&blocks, NodeStorageMode::PrunedHorizonUnverifiable)?,
+            pruned_endpoint(&blocks, pruned_from(FIXTURE_RECOVERY_FLOOR))?,
+        ],
+    );
+    let admissions = NodeEndpointAdmissions::admit(
+        &pruned_at_floor,
+        Network::ZcashRegtest,
+        Some(&store_summary),
+    )
+    .await?;
+    assert_eq!(admissions.active_position(), 2);
+    assert_eq!(
+        admitted_labels(&admissions),
+        [
+            "prune_horizon_above_recovery_floor",
+            "prune_horizon_unverifiable",
+            "admitted",
+        ]
+    );
+    let (mixed, _switch) = NodeSet::new(
+        pruned_endpoint(&blocks, pruned_from(FIXTURE_RECOVERY_FLOOR + 1))?,
+        [FailoverEndpoint::serving(&blocks, 4)?],
+    );
+    let mixed_admissions =
+        NodeEndpointAdmissions::admit(&mixed, Network::ZcashRegtest, Some(&store_summary)).await?;
+    assert_eq!(mixed_admissions.active_position(), 1);
+    assert_eq!(
+        admitted_labels(&mixed_admissions),
+        ["prune_horizon_above_recovery_floor", "admitted"]
+    );
+    let (from_zero, _switch) = NodeSet::new(pruned_endpoint(&blocks, pruned_from(0))?, []);
+    let from_zero_admissions =
+        NodeEndpointAdmissions::admit(&from_zero, Network::ZcashRegtest, Some(&store_summary))
+            .await?;
+    assert_eq!(admitted_labels(&from_zero_admissions), ["admitted"]);
+    assert!(matches!(
+        admissions.verdicts().next(),
+        Some((
+            0,
+            EndpointAdmission::Excluded(EndpointExclusion::RetainedHistory(
+                RetainedHistoryShortfall::HorizonAboveRecoveryFloor {
+                    earliest_retained_height,
+                    required_recovery_floor,
+                }
+            ))
+        )) if *earliest_retained_height == BlockHeight::new(FIXTURE_RECOVERY_FLOOR + 1)
+            && *required_recovery_floor == floor
+    ));
+    Ok(())
+}
+
+/// A deployment with only `[node]` applies the same retained-history rule.
+#[tokio::test]
+async fn a_lone_node_follows_under_the_same_retained_history_rule() -> TestResult {
+    let PublishedStore {
+        blocks,
+        store: _store,
+        _directory: directory,
+    } = published_store().await?;
+    let store_summary = read_ready_store_summary(&directory.path().join("canonical"))?
+        .ok_or("the store is READY")?;
+    let floor = BlockHeight::new(FIXTURE_RECOVERY_FLOOR);
+    let requirement = RetainedHistoryRequirement::for_store(Some(&store_summary));
+    assert_eq!(
+        requirement,
+        RetainedHistoryRequirement::RecoveryFloor(floor)
+    );
+    check_single_endpoint_retained_history(
+        &pruned_endpoint(&blocks, pruned_from(FIXTURE_RECOVERY_FLOOR))?,
+        requirement,
+    )
+    .await?;
+    let refusal = check_single_endpoint_retained_history(
+        &pruned_endpoint(&blocks, pruned_from(FIXTURE_RECOVERY_FLOOR + 1))?,
+        requirement,
+    )
+    .await
+    .err()
+    .ok_or("a pruned node short of the floor must not follow the store")?;
+    assert_eq!(
+        refusal.primary().map(EndpointAdmission::label),
+        Some("prune_horizon_above_recovery_floor")
+    );
+    Ok(())
+}
+
+/// Construction refuses every pruned endpoint.
+///
+/// Without a READY store ingest builds one from genesis, so even a pruned
+/// endpoint that still retains genesis is refused.
+#[tokio::test]
+async fn construction_refuses_every_pruned_endpoint() -> TestResult {
+    let blocks = parseable_multi_block_chain()?;
+    let (nodes, _switch) = NodeSet::new(
+        pruned_endpoint(&blocks, pruned_from(0))?,
+        [FailoverEndpoint::serving(&blocks, 4)?],
+    );
+
+    let admissions = NodeEndpointAdmissions::admit(&nodes, Network::ZcashRegtest, None).await?;
+
+    assert_eq!(admissions.active_position(), 1);
+    assert!(matches!(
+        admissions.verdicts().next(),
+        Some((0, EndpointAdmission::Excluded(EndpointExclusion::Pruned)))
+    ));
+    let single = pruned_endpoint(&blocks, pruned_from(0))?;
+    let refusal = check_single_endpoint_retained_history(
+        &single,
+        RetainedHistoryRequirement::for_store(None),
+    )
+    .await
+    .err()
+    .ok_or("a pruned node must not construct a store")?;
+    assert!(matches!(
+        refusal.primary(),
+        Some(EndpointAdmission::Excluded(EndpointExclusion::Pruned))
+    ));
+    Ok(())
+}
+
+/// The follower holds while its node's horizon is above the floor.
+///
+/// It commits nothing and reports the typed readiness cause, and it resumes
+/// when a later check finds the floor covered again.
+#[tokio::test]
+async fn follower_holds_while_the_pruned_horizon_is_above_the_recovery_floor() -> TestResult {
+    let PublishedStore {
+        blocks,
+        store,
+        _directory,
+    } = published_store().await?;
+    let node = pruned_endpoint(&blocks, pruned_from(FIXTURE_RECOVERY_FLOOR + 1))?;
+    let readiness = Readiness::default();
+    let composed = ComposedReadiness::new(readiness.clone(), &[]);
+    let cancel = CancellationToken::new();
+    let follower = CanonicalFollower::new(
+        &node,
+        Arc::new(sample_regtest_upgrade_activations()),
+        CanonicalFollowConfig {
+            request_timeout: Duration::from_secs(5),
+            poll_interval: Duration::ZERO,
+            lag_threshold_blocks: 0,
+            target_height: Some(BlockHeight::new(4)),
+            event_retention_window: None,
+            event_retention_check_interval: Duration::from_secs(1),
+            mempool_ready_gate: None,
+            max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
+            node_failover: None,
+            retained_history_check_interval: Some(Duration::from_millis(20)),
+        },
+        &composed,
+        &cancel,
+    );
+    let held_report = async {
+        loop {
+            let report = readiness.report();
+            if matches!(
+                report.cause,
+                ReadinessCause::NodeRetainedHistoryInsufficient { .. }
+            ) {
+                return report;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let observe = async {
+        let held = tokio::time::timeout(Duration::from_secs(10), held_report).await?;
+        // Three more checks later the writer still holds at its admitted tip.
+        let checked = node.storage_reads.load(Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while node.storage_reads.load(Ordering::SeqCst) < checked + 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        let still_held = readiness.report();
+        *node.storage_mode.lock() = Ok(pruned_from(FIXTURE_RECOVERY_FLOOR));
+        Ok::<_, tokio::time::error::Elapsed>((held, still_held))
+    };
+
+    let (follow_outcome, observed) = tokio::join!(
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            follow_canonical_tip(store, follower)
+        ),
+        observe
+    );
+    let store = follow_outcome??;
+    let (held, still_held) = observed?;
+
+    assert_eq!(
+        held.cause,
+        ReadinessCause::NodeRetainedHistoryInsufficient {
+            earliest_retained_height: Some(FIXTURE_RECOVERY_FLOOR + 1),
+            required_recovery_floor: FIXTURE_RECOVERY_FLOOR,
+        }
+    );
+    assert!(!held.is_ready);
+    assert_eq!(held.current_height, Some(2));
+    assert_eq!(still_held.cause, held.cause);
+    assert_eq!(still_held.current_height, Some(2));
+    assert_eq!(store.event_fence().visible_tip(), block_id(&blocks, 4)?);
+    Ok(())
+}
+
+/// A node without a verifiable horizon holds the follower.
+///
+/// No evidence covers the recovery interval.
+#[tokio::test]
+async fn follower_holds_when_the_node_reports_no_verifiable_horizon() -> TestResult {
+    for storage_mode in [
+        NodeStorageMode::PrunedHorizonUnverifiable,
+        NodeStorageMode::Unreported,
+    ] {
+        let PublishedStore {
+            blocks,
+            store,
+            _directory,
+        } = published_store().await?;
+        let node = pruned_endpoint(&blocks, storage_mode)?;
+        let readiness = Readiness::default();
+        let composed = ComposedReadiness::new(readiness.clone(), &[]);
+        let cancel = CancellationToken::new();
+        let follower = CanonicalFollower::new(
+            &node,
+            Arc::new(sample_regtest_upgrade_activations()),
+            CanonicalFollowConfig {
+                request_timeout: Duration::from_secs(5),
+                poll_interval: Duration::ZERO,
+                lag_threshold_blocks: 0,
+                target_height: Some(BlockHeight::new(4)),
+                event_retention_window: None,
+                event_retention_check_interval: Duration::from_secs(1),
+                mempool_ready_gate: None,
+                max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
+                node_failover: None,
+                retained_history_check_interval: Some(Duration::from_millis(20)),
+            },
+            &composed,
+            &cancel,
+        );
+        let stop_when_held = async {
+            while !matches!(
+                readiness.report().cause,
+                ReadinessCause::NodeRetainedHistoryInsufficient { .. }
+            ) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let report = readiness.report();
+            cancel.cancel();
+            report
+        };
+
+        let (follow_outcome, held) = tokio::join!(
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                follow_canonical_tip(store, follower)
+            ),
+            stop_when_held
+        );
+        let store = follow_outcome??;
+
+        assert_eq!(
+            held.cause,
+            ReadinessCause::NodeRetainedHistoryInsufficient {
+                earliest_retained_height: None,
+                required_recovery_floor: FIXTURE_RECOVERY_FLOOR,
+            },
+            "{storage_mode:?}"
+        );
+        assert_eq!(store.event_fence().visible_tip(), block_id(&blocks, 2)?);
+    }
+    Ok(())
+}
+
+/// A pruned standby stops qualifying once its horizon passes the floor.
+///
+/// It qualifies while its horizon reaches the follower's recovery floor.
+#[tokio::test]
+async fn standby_stops_qualifying_once_its_pruned_horizon_passes_the_recovery_floor() -> TestResult
+{
+    let PublishedStore {
+        blocks,
+        store,
+        _directory: directory,
+    } = published_store().await?;
+    let store_summary = read_ready_store_summary(&directory.path().join("canonical"))?
+        .ok_or("the store is READY")?;
+    let primary = FailoverEndpoint::serving(&blocks, 4)?;
+    let standby = pruned_endpoint(&blocks, pruned_from(FIXTURE_RECOVERY_FLOOR))?;
+    let pruning_standby = standby.clone();
+    let started = StartedFailover::start_for_store(
+        vec![primary, standby],
+        FailoverRun::to_height(4),
+        Some(&store_summary),
+    )
+    .await?;
+
+    let store = tokio::time::timeout(
+        Duration::from_secs(30),
+        follow_canonical_tip(store, started.follower(4)),
+    )
+    .await??;
+    let qualified = wait_for_endpoint_state(&started.failover, 1, NodeEndpointState::Standby).await;
+    *pruning_standby.storage_mode.lock() = Ok(pruned_from(FIXTURE_RECOVERY_FLOOR + 1));
+    let expected = NodeEndpointState::Ineligible(IneligibleReason::Refused(
+        EndpointExclusion::RetainedHistory(RetainedHistoryShortfall::HorizonAboveRecoveryFloor {
+            earliest_retained_height: BlockHeight::new(FIXTURE_RECOVERY_FLOOR + 1),
+            required_recovery_floor: BlockHeight::new(FIXTURE_RECOVERY_FLOOR),
+        }),
+    ));
+    let refused = wait_for_endpoint_state(&started.failover, 1, expected).await;
+    started.stop().await?;
+
+    assert_eq!(store.event_fence().visible_tip(), block_id(&blocks, 4)?);
+    assert!(qualified, "the pruned standby never qualified");
+    assert!(refused, "the pruned standby kept qualifying past the floor");
+    Ok(())
+}
+
+/// A follow config that checks retained history every `interval`, for a
+/// follower without failover.
+fn checking_follow_config(target_height: u32, interval: Duration) -> CanonicalFollowConfig {
+    CanonicalFollowConfig {
+        request_timeout: Duration::from_secs(5),
+        poll_interval: Duration::ZERO,
+        lag_threshold_blocks: 0,
+        target_height: Some(BlockHeight::new(target_height)),
+        event_retention_window: None,
+        event_retention_check_interval: Duration::from_secs(1),
+        mempool_ready_gate: None,
+        max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
+        node_failover: None,
+        retained_history_check_interval: Some(interval),
+    }
+}
+
+/// A commit rests on evidence read after its blocks.
+///
+/// The node passes the check before the follower reads block 9 and prunes
+/// past the floor while it is read, so the append must not commit.
+#[tokio::test]
+async fn a_commit_rechecks_a_horizon_that_advanced_while_its_blocks_were_read() -> TestResult {
+    let PublishedStore {
+        blocks,
+        store,
+        _directory,
+    } = published_long_store().await?;
+    let node = pruned_endpoint_to(&blocks, 10, pruned_from(LONG_STORE_RECOVERY_FLOOR))?;
+    *node.prune_on_block_read.lock() = Some((
+        BlockHeight::new(LONG_STORE_TIP + 1),
+        pruned_from(LONG_STORE_RECOVERY_FLOOR + 1),
+    ));
+    let readiness = Readiness::default();
+    let composed = ComposedReadiness::new(readiness.clone(), &[]);
+    let cancel = CancellationToken::new();
+    let follower = CanonicalFollower::new(
+        &node,
+        Arc::new(sample_regtest_upgrade_activations()),
+        checking_follow_config(10, Duration::from_millis(50)),
+        &composed,
+        &cancel,
+    );
+    let observe = async {
+        let held = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let report = readiness.report();
+                if matches!(
+                    report.cause,
+                    ReadinessCause::NodeRetainedHistoryInsufficient { .. }
+                ) {
+                    return report;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        *node.storage_mode.lock() = Ok(pruned_from(LONG_STORE_RECOVERY_FLOOR));
+        Ok::<_, tokio::time::error::Elapsed>(held)
+    };
+
+    let (follow_outcome, held) = tokio::join!(
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            follow_canonical_tip(store, follower)
+        ),
+        observe
+    );
+    let store = follow_outcome??;
+    let held = held?;
+
+    assert_eq!(
+        held.cause,
+        ReadinessCause::NodeRetainedHistoryInsufficient {
+            earliest_retained_height: Some(LONG_STORE_RECOVERY_FLOOR + 1),
+            required_recovery_floor: LONG_STORE_RECOVERY_FLOOR,
+        }
+    );
+    assert_eq!(held.current_height, Some(LONG_STORE_TIP));
+    assert_eq!(store.event_fence().visible_tip(), block_id(&blocks, 10)?);
+    Ok(())
+}
+
+/// The at-tip wait ends for a due retention check.
+///
+/// The tip poll is an hour, far longer than the retention interval, so a
+/// node that prunes past the floor while ingest waits at its tip is still
+/// found within the retention interval.
+#[tokio::test]
+async fn a_long_tip_poll_still_checks_retained_history_on_its_interval() -> TestResult {
+    let PublishedStore {
+        blocks,
+        store,
+        _directory,
+    } = published_store().await?;
+    let node = pruned_endpoint_to(&blocks, 2, pruned_from(FIXTURE_RECOVERY_FLOOR))?;
+    let readiness = Readiness::default();
+    let composed = ComposedReadiness::new(readiness.clone(), &[]);
+    let cancel = CancellationToken::new();
+    let follower = CanonicalFollower::new(
+        &node,
+        Arc::new(sample_regtest_upgrade_activations()),
+        CanonicalFollowConfig {
+            poll_interval: Duration::from_hours(1),
+            ..checking_follow_config(4, Duration::from_millis(50))
+        },
+        &composed,
+        &cancel,
+    );
+    let observe = async {
+        let at_tip = tokio::time::timeout(Duration::from_secs(10), async {
+            while readiness.report().cause != ReadinessCause::Ready {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        *node.storage_mode.lock() = Ok(pruned_from(FIXTURE_RECOVERY_FLOOR + 1));
+        let held = tokio::time::timeout(Duration::from_secs(5), async {
+            while !matches!(
+                readiness.report().cause,
+                ReadinessCause::NodeRetainedHistoryInsufficient { .. }
+            ) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        cancel.cancel();
+        (at_tip.is_ok(), held.is_ok())
+    };
+
+    let (follow_outcome, (at_tip, held)) = tokio::join!(
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            follow_canonical_tip(store, follower)
+        ),
+        observe
+    );
+    follow_outcome??;
+
+    assert!(at_tip, "the follower never reported ready at its tip");
+    assert!(
+        held,
+        "the pruned horizon was not checked during the tip poll"
+    );
+    Ok(())
+}
+
+/// A replacement rests on evidence read after its blocks.
+///
+/// The node serves a fork from height 7 and prunes past the floor while
+/// ingest reads the fork's blocks, so the replacement must not commit until
+/// the floor is covered again.
+#[tokio::test]
+async fn a_replacement_rechecks_a_horizon_that_advanced_while_its_blocks_were_read() -> TestResult {
+    let PublishedStore {
+        blocks,
+        store,
+        _directory,
+    } = published_long_store().await?;
+    let forked = forked_parseable_chain(&blocks, LONG_STORE_TIP - 1, 10, 53)?;
+    let node = pruned_endpoint_to(&forked, 10, pruned_from(LONG_STORE_RECOVERY_FLOOR))?;
+    *node.prune_on_block_read.lock() = Some((
+        BlockHeight::new(LONG_STORE_TIP - 1),
+        pruned_from(LONG_STORE_RECOVERY_FLOOR + 1),
+    ));
+    let readiness = Readiness::default();
+    let composed = ComposedReadiness::new(readiness.clone(), &[]);
+    let cancel = CancellationToken::new();
+    let follower = CanonicalFollower::new(
+        &node,
+        Arc::new(sample_regtest_upgrade_activations()),
+        checking_follow_config(10, Duration::from_millis(50)),
+        &composed,
+        &cancel,
+    );
+    let observe = async {
+        let held = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let report = readiness.report();
+                if matches!(
+                    report.cause,
+                    ReadinessCause::NodeRetainedHistoryInsufficient { .. }
+                ) {
+                    return report;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await?;
+        *node.storage_mode.lock() = Ok(pruned_from(LONG_STORE_RECOVERY_FLOOR));
+        Ok::<_, tokio::time::error::Elapsed>(held)
+    };
+
+    let (follow_outcome, held) = tokio::join!(
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            follow_canonical_tip(store, follower)
+        ),
+        observe
+    );
+    let store = follow_outcome??;
+    let held = held?;
+
+    assert_eq!(
+        held.cause,
+        ReadinessCause::NodeRetainedHistoryInsufficient {
+            earliest_retained_height: Some(LONG_STORE_RECOVERY_FLOOR + 1),
+            required_recovery_floor: LONG_STORE_RECOVERY_FLOOR,
+        }
+    );
+    assert_eq!(held.current_height, Some(LONG_STORE_TIP));
+    assert_eq!(store.event_fence().visible_tip(), block_id(&forked, 10)?);
+    assert_eq!(store.displaced_block_count()?, 2);
+    Ok(())
+}
+
+/// The last sample before a commit runs after the control drain.
+///
+/// A control write queued while block 9 is prepared runs in the drain, and
+/// the node prunes past the floor once that write is answered. The sample
+/// before block 9 commits reads the node only after the prune, so a sample
+/// taken before the drain waits for a reply only the drain sends and the
+/// test fails; the sample after it holds the writer at 8.
+#[tokio::test]
+async fn the_last_sample_follows_the_control_drain() -> TestResult {
+    let PublishedStore {
+        blocks,
+        store,
+        _directory,
+    } = published_long_store().await?;
+    let node = pruned_endpoint_to(&blocks, 10, pruned_from(LONG_STORE_RECOVERY_FLOOR))?;
+    let block_nine_read = Arc::new(tokio::sync::Semaphore::new(0));
+    *node.releases_after.lock() = Some((
+        FinalCall::Block(BlockHeight::new(LONG_STORE_TIP + 1)),
+        Arc::clone(&block_nine_read),
+    ));
+    // Block 9's read, and so its preparation, finishes only once the write
+    // is queued, so the drain after preparation always applies it.
+    let write_queued = Arc::new(tokio::sync::Semaphore::new(0));
+    *node.block_read_gate.lock() = Some((
+        BlockHeight::new(LONG_STORE_TIP + 1),
+        Arc::clone(&write_queued),
+    ));
+    // Read 1 is the first due check; read 2, the sample before block 9
+    // commits, answers only once the prune is in place.
+    let pruned = Arc::new(tokio::sync::Semaphore::new(0));
+    *node.storage_read_gate.lock() = Some((2, Arc::clone(&pruned)));
+    let readiness = Readiness::default();
+    let composed = ComposedReadiness::new(readiness.clone(), &[]);
+    let cancel = CancellationToken::new();
+    let follower = CanonicalFollower::new(
+        &node,
+        Arc::new(sample_regtest_upgrade_activations()),
+        checking_follow_config(10, Duration::from_hours(1)),
+        &composed,
+        &cancel,
+    );
+    let (canonical, commands) = zinder_ingest::canonical_control_channel();
+    let prune_during_the_drain = async {
+        let _read = block_nine_read.acquire().await;
+        let mut write = Box::pin(canonical.release_projection_build_lease(
+            zinder_proto::v1::ingest::CanonicalProjectionBuildLease::default(),
+        ));
+        // The first poll queues the write; the request then waits for its
+        // reply, which only the drain sends.
+        let queued = tokio::time::timeout(Duration::ZERO, &mut write)
+            .await
+            .is_err();
+        write_queued.add_permits(1);
+        let _reply = write.await;
+        *node.storage_mode.lock() = Ok(pruned_from(LONG_STORE_RECOVERY_FLOOR + 1));
+        pruned.add_permits(1);
+        let held = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let report = readiness.report();
+                if matches!(
+                    report.cause,
+                    ReadinessCause::NodeRetainedHistoryInsufficient { .. }
+                ) {
+                    return report;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        cancel.cancel();
+        (queued, held)
+    };
+
+    let (follow_outcome, (queued, held)) = tokio::join!(
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            follow_canonical_tip_with_control(store, follower, commands),
+        ),
+        prune_during_the_drain
+    );
+    let store = follow_outcome??;
+    let held = held?;
+    assert!(queued, "the write was answered before the drain");
+    // The hold comes from the sample before block 9 commits, read 2, not
+    // from a later due check after that sample failed or timed out.
+    assert_eq!(
+        node.storage_reads.load(Ordering::SeqCst),
+        2,
+        "the writer held on a later sample than the one before the commit"
+    );
+
+    assert_eq!(held.current_height, Some(LONG_STORE_TIP));
+    assert_eq!(
+        store.event_fence().visible_tip(),
+        block_id(&blocks, LONG_STORE_TIP)?
+    );
+    Ok(())
+}
+
+/// Shutdown during a passing last sample commits nothing.
+///
+/// The node cancels the writer while it answers the sample before block 9
+/// commits, with a horizon that covers the floor, so only the cancellation
+/// check between the sample and the commit keeps the fence at 8.
+#[tokio::test]
+async fn cancellation_during_a_passing_last_sample_keeps_the_fence() -> TestResult {
+    let PublishedStore {
+        blocks,
+        store,
+        _directory,
+    } = published_long_store().await?;
+    let node = pruned_endpoint_to(&blocks, 10, pruned_from(LONG_STORE_RECOVERY_FLOOR))?;
+    let readiness = ComposedReadiness::new(Readiness::default(), &[]);
+    let cancel = CancellationToken::new();
+    // Read 1 is the first due check; read 2 is the sample before block 9
+    // commits.
+    *node.cancel_on_storage_read.lock() = Some((2, cancel.clone()));
+    let follower = CanonicalFollower::new(
+        &node,
+        Arc::new(sample_regtest_upgrade_activations()),
+        checking_follow_config(10, Duration::from_hours(1)),
+        &readiness,
+        &cancel,
+    );
+
+    let store = tokio::time::timeout(
+        Duration::from_secs(30),
+        follow_canonical_tip(store, follower),
+    )
+    .await??;
+
+    assert_eq!(node.storage_reads.load(Ordering::SeqCst), 2);
+    assert!(
+        node.block_reads
+            .lock()
+            .contains(&BlockHeight::new(LONG_STORE_TIP + 1)),
+        "block 9 was never prepared"
+    );
+    assert_eq!(
+        store.event_fence().visible_tip(),
+        block_id(&blocks, LONG_STORE_TIP)?
+    );
+    Ok(())
+}
+
+/// A failed last sample is a source failure like any other read.
+///
+/// The active node drops its connection on every storage read that follows
+/// a block read, so only the sample before each commit fails. Those
+/// failures count toward failover, and ingest switches to the standby.
+#[tokio::test]
+async fn repeated_failures_of_the_last_sample_reach_failover() -> TestResult {
+    let PublishedStore {
+        blocks,
+        store,
+        _directory: directory,
+    } = published_long_store().await?;
+    let store_summary = read_ready_store_summary(&directory.path().join("canonical"))?
+        .ok_or("the store is READY")?;
+    let primary = pruned_endpoint_to(&blocks, 10, pruned_from(LONG_STORE_RECOVERY_FLOOR))?;
+    primary
+        .fail_storage_after_block_read
+        .store(true, Ordering::SeqCst);
+    let standby = FailoverEndpoint::serving(&blocks, 10)?;
+    let started = StartedFailover::start_for_store(
+        vec![primary, standby],
+        FailoverRun::to_height(10),
+        Some(&store_summary),
+    )
+    .await?;
+
+    let store = tokio::time::timeout(
+        Duration::from_secs(60),
+        follow_canonical_tip(
+            store,
+            started.follower_checking_retained_history(10, Duration::from_millis(50)),
+        ),
+    )
+    .await??;
+    let failover = started.failover.clone();
+    started.stop().await?;
+
+    assert_eq!(failover.active_position(), 1);
+    assert_eq!(store.event_fence().visible_tip(), block_id(&blocks, 10)?);
+    Ok(())
+}
+
+/// A hold keeps applying control writes as they arrive.
+///
+/// The recheck interval is an hour, so a write answered within seconds was
+/// applied during the hold, not after it.
+#[tokio::test]
+async fn a_hold_applies_control_writes_while_it_waits() -> TestResult {
+    let PublishedStore {
+        blocks,
+        store,
+        _directory,
+    } = published_store().await?;
+    let node = pruned_endpoint(&blocks, pruned_from(FIXTURE_RECOVERY_FLOOR + 1))?;
+    let readiness = Readiness::default();
+    let composed = ComposedReadiness::new(readiness.clone(), &[]);
+    let cancel = CancellationToken::new();
+    let follower = CanonicalFollower::new(
+        &node,
+        Arc::new(sample_regtest_upgrade_activations()),
+        checking_follow_config(4, Duration::from_hours(1)),
+        &composed,
+        &cancel,
+    );
+    let (canonical, commands) = zinder_ingest::canonical_control_channel();
+    let write_during_hold = async {
+        let held = tokio::time::timeout(Duration::from_secs(10), async {
+            while !matches!(
+                readiness.report().cause,
+                ReadinessCause::NodeRetainedHistoryInsufficient { .. }
+            ) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .is_ok();
+        let answered = tokio::time::timeout(
+            Duration::from_secs(5),
+            canonical.release_projection_build_lease(
+                zinder_proto::v1::ingest::CanonicalProjectionBuildLease::default(),
+            ),
+        )
+        .await;
+        cancel.cancel();
+        (held, answered)
+    };
+
+    let (follow_outcome, (held, answered)) = tokio::join!(
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            follow_canonical_tip_with_control(store, follower, commands),
+        ),
+        write_during_hold
+    );
+    let store = follow_outcome??;
+
+    assert!(held, "the follower never held");
+    let reply = answered.map_err(|_| "the held writer never applied the write")?;
+    if let Err(status) = reply {
+        assert!(
+            !status.message().contains("did not service"),
+            "the held writer did not service the write: {status:?}"
+        );
+    }
+    assert_eq!(store.event_fence().visible_tip(), block_id(&blocks, 2)?);
+    Ok(())
+}
+
+/// A switch skips a standby that pruned past the floor after its last
+/// evaluation and takes the next qualifying one.
+///
+/// The standby monitor evaluates only once, so the switch alone must catch
+/// the change.
+#[tokio::test]
+async fn a_switch_skips_a_standby_that_pruned_past_the_floor_since_its_evaluation() -> TestResult {
+    let PublishedStore {
+        blocks,
+        store,
+        _directory: directory,
+    } = published_long_store().await?;
+    let store_summary = read_ready_store_summary(&directory.path().join("canonical"))?
+        .ok_or("the store is READY")?;
+    let primary = FailoverEndpoint::serving(&blocks, LONG_STORE_TIP)?;
+    let pruned = pruned_endpoint_to(&blocks, 10, pruned_from(LONG_STORE_RECOVERY_FLOOR))?;
+    let archive = FailoverEndpoint::serving(&blocks, 10)?;
+    let failing_primary = primary.clone();
+    let pruning_standby = pruned.clone();
+    let started = StartedFailover::start_for_store(
+        vec![primary, pruned, archive],
+        FailoverRun {
+            policy: NodeFailoverPolicy {
+                standby_evaluation_interval: Duration::from_hours(1),
+                switch_check_timeout: Duration::from_secs(1),
+                ..NodeFailoverPolicy::default()
+            },
+            ..FailoverRun::to_height(10)
+        },
+        Some(&store_summary),
+    )
+    .await?;
+    let failover = started.failover.clone();
+    let stage_the_switch = async {
+        let both_standby = wait_for_endpoint_state(&failover, 1, NodeEndpointState::Standby).await
+            && wait_for_endpoint_state(&failover, 2, NodeEndpointState::Standby).await;
+        *pruning_standby.storage_mode.lock() = Ok(pruned_from(LONG_STORE_RECOVERY_FLOOR + 1));
+        failing_primary.set_unreachable(true);
+        both_standby
+    };
+
+    let (follow_outcome, both_standby) = tokio::join!(
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            follow_canonical_tip(
+                store,
+                started.follower_checking_retained_history(10, Duration::from_millis(50)),
+            ),
+        ),
+        stage_the_switch
+    );
+    let store = follow_outcome??;
+    started.stop().await?;
+
+    assert!(both_standby, "the standbys never qualified");
+    assert_eq!(failover.active_position(), 2);
+    assert_eq!(store.event_fence().visible_tip(), block_id(&blocks, 10)?);
+    Ok(())
+}
+
+/// A pruned node whose reads below its horizon fail serves following across
+/// a writer restart and a replacement of the whole reorg window.
+#[tokio::test]
+async fn a_pruned_node_serves_following_across_a_restart_and_a_full_window_replacement()
+-> TestResult {
+    let PublishedStore {
+        blocks,
+        store,
+        _directory: directory,
+    } = published_long_store().await?;
+    let activations = Arc::new(sample_regtest_upgrade_activations());
+    let readiness = ComposedReadiness::new(Readiness::default(), &[]);
+    let cancel = CancellationToken::new();
+    let node = pruned_endpoint_to(&blocks, 10, pruned_from(LONG_STORE_RECOVERY_FLOOR))?;
+    let store = follow_canonical_tip(
+        store,
+        CanonicalFollower::new(
+            &node,
+            Arc::clone(&activations),
+            checking_follow_config(10, Duration::from_millis(50)),
+            &readiness,
+            &cancel,
+        ),
+    )
+    .await?;
+    assert_eq!(store.event_fence().visible_tip(), block_id(&blocks, 10)?);
+    drop(store);
+
+    // After the restart the store is settled at 8, so its floor is 6, and a
+    // fork from height 9 replaces both blocks of the window.
+    let reopened = RocksDbCanonicalStore::open_ready_with_network_upgrade_schedule(
+        directory.path().join("canonical"),
+        &activations,
+        zinder_store::RawBlobRetention::None,
+        zinder_store::CanonicalReorgPolicy::new(2)?,
+        zinder_store::RocksDbResourceBudget::for_local_tests(),
+    )?;
+    let new_floor = LONG_STORE_RECOVERY_FLOOR + 2;
+    let forked = forked_parseable_chain(&blocks, 9, 12, 47)?;
+    let forked_node = pruned_endpoint_to(&forked, 12, pruned_from(new_floor))?;
+    let store = follow_canonical_tip(
+        reopened,
+        CanonicalFollower::new(
+            &forked_node,
+            Arc::clone(&activations),
+            checking_follow_config(12, Duration::from_millis(50)),
+            &readiness,
+            &cancel,
+        ),
+    )
+    .await?;
+
+    assert_eq!(store.event_fence().visible_tip(), block_id(&forked, 12)?);
+    assert_eq!(store.displaced_block_count()?, 2);
+    for (node, horizon) in [
+        (&node, LONG_STORE_RECOVERY_FLOOR),
+        (&forked_node, new_floor),
+    ] {
+        let reads = node.block_reads.lock().clone();
+        assert!(
+            reads
+                .iter()
+                .all(|height| *height == BlockHeight::new(0) || height.value() >= horizon),
+            "a read went below the horizon {horizon}: {reads:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Startup checks retained history against the window the writer opens
+/// with.
+///
+/// A configured window larger than the persisted one lowers the floor
+/// before any block is read. A smaller one is refused at startup, as the
+/// writer's own open refuses it, so no node is admitted against a window
+/// the writer would not open with.
+#[tokio::test]
+async fn startup_checks_retained_history_against_the_window_the_writer_opens_with() -> TestResult {
+    let PublishedStore {
+        blocks,
+        store,
+        _directory: directory,
+    } = published_long_store().await?;
+    drop(store);
+    let store_path = directory.path().join("canonical");
+    let persisted = read_ready_store_summary(&store_path)?.ok_or("the store is READY")?;
+    let node = pruned_endpoint_to(&blocks, 10, pruned_from(LONG_STORE_RECOVERY_FLOOR - 1))?;
+    let opened_with = |window| -> TestResult<_> {
+        Ok(persisted.clone().opened_with_reorg_policy(
+            &store_path,
+            zinder_store::CanonicalReorgPolicy::new(window)?,
+        ))
+    };
+
+    let persisted_floor = RetainedHistoryRequirement::for_store(Some(
+        &opened_with(2)?.map_err(|error| format!("the persisted window must open: {error}"))?,
+    ));
+    assert_eq!(
+        persisted_floor,
+        RetainedHistoryRequirement::RecoveryFloor(BlockHeight::new(LONG_STORE_RECOVERY_FLOOR))
+    );
+    check_single_endpoint_retained_history(&node, persisted_floor).await?;
+    let raised_floor = RetainedHistoryRequirement::for_store(Some(
+        &opened_with(4)?.map_err(|error| format!("a raised window must open: {error}"))?,
+    ));
+    assert_eq!(
+        raised_floor,
+        RetainedHistoryRequirement::RecoveryFloor(BlockHeight::new(LONG_STORE_RECOVERY_FLOOR - 2))
+    );
+    let refusal = check_single_endpoint_retained_history(&node, raised_floor)
+        .await
+        .err()
+        .ok_or("a horizon above the raised window's floor must be refused")?;
+    assert_eq!(
+        refusal.primary().map(EndpointAdmission::label),
+        Some("prune_horizon_above_recovery_floor")
+    );
+
+    let lowered = opened_with(1)?
+        .err()
+        .ok_or("startup must refuse a window below the persisted one")?;
+    let writer_open = RocksDbCanonicalStore::open_ready_with_network_upgrade_schedule(
+        &store_path,
+        &sample_regtest_upgrade_activations(),
+        zinder_store::RawBlobRetention::None,
+        zinder_store::CanonicalReorgPolicy::new(1)?,
+        zinder_store::RocksDbResourceBudget::for_local_tests(),
+    )
+    .err()
+    .ok_or("the writer must refuse a window below the persisted one")?;
+    assert_eq!(lowered.to_string(), writer_open.to_string());
+    Ok(())
+}
+
+/// Waits up to ten seconds for the endpoint at `position` to reach `state`.
+async fn wait_for_endpoint_state(
+    failover: &NodeFailover,
+    position: usize,
+    state: NodeEndpointState,
+) -> bool {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while failover.endpoint_states().get(position) != Some(&state) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok()
 }
 
 fn archive_capabilities_withheld(capabilities: NodeCapabilities) -> TestResult<NodeCapabilities> {
