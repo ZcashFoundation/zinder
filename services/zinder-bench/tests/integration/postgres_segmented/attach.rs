@@ -1,0 +1,558 @@
+//! Attach runs that continue a completed segmented `PostgreSQL` build, and the
+//! phase log a run keeps when it fails after the build.
+
+use std::{num::NonZeroU32, path::Path};
+
+use async_trait::async_trait;
+use eyre::{Result, eyre};
+use tempfile::{TempDir, tempdir};
+use zinder_bench::{
+    canonical_fixture_replay::capture_canonical_fixture_replay_plan,
+    fixture::{CapturedBlockId, CapturedSubtreeRoot, FixtureManifest, SubtreeRootSet},
+    postgres_segmented::{
+        PostgresSegmentedConfig, PostgresSegmentedRunReport, RangeStreamingConfig,
+        attach::AttachConfig,
+        database::{close_postgres, connect_postgres},
+        mark_build_report_validated,
+        pooler::read_pgbouncer_settings,
+        reader::ReaderConnectionMode,
+        run_postgres_segmented_benchmark,
+        schema::MAX_SETTLED_SEGMENT_BYTES,
+    },
+    report::{FixtureSummary, build_postgres_segmented_storage_report},
+};
+use zinder_core::{
+    BlockHeight, BlockHeightRange, BlockId, CommitmentTreeCheckpoint, CommitmentTreeFrontier,
+    CommitmentTreeFrontiers, Network, NetworkUpgradeActivations, ShieldedProtocol,
+};
+use zinder_source::{NodeCapabilities, NodeSource, SourceBlock, SourceError};
+use zinder_testkit::sample_regtest_upgrade_activations;
+
+use super::{
+    assert_report_validator_accepts, bare_report_inputs, fixture_compact_block_oracle,
+    regtest_chain_blocks, write_fixture_dir_with_subtree_roots,
+};
+
+const DATABASE_URL_ENV: &str = "ZINDER_TEST_POSTGRES_DATABASE_URL";
+const READER_DATABASE_URL_ENV: &str = "ZINDER_TEST_POSTGRES_READER_DATABASE_URL";
+const POOLER_ADMIN_DATABASE_URL_ENV: &str = "ZINDER_TEST_POSTGRES_POOLER_ADMIN_DATABASE_URL";
+const BUILD_BLOCKS: usize = 6;
+/// First height an attach run streams; its range ends at the build tip.
+const ATTACH_STREAMING_START: BlockHeight = BlockHeight::new(2);
+
+/// Serves the tree-state checkpoints a replay plan captures.
+struct CheckpointSource {
+    checkpoints: Vec<CommitmentTreeCheckpoint>,
+}
+
+#[async_trait]
+impl NodeSource for CheckpointSource {
+    fn capabilities(&self) -> NodeCapabilities {
+        NodeCapabilities::default()
+    }
+
+    async fn fetch_block_at(&self, height: BlockHeight) -> Result<SourceBlock, SourceError> {
+        Err(SourceError::BlockUnavailable {
+            height,
+            reason: "checkpoint source serves only tree state".to_owned(),
+        })
+    }
+
+    async fn fetch_chain_checkpoint(
+        &self,
+        height: BlockHeight,
+        _network_upgrade_activations: &NetworkUpgradeActivations,
+    ) -> Result<CommitmentTreeCheckpoint, SourceError> {
+        self.checkpoints
+            .iter()
+            .find(|checkpoint| checkpoint.block_id.height == height)
+            .cloned()
+            .ok_or_else(|| SourceError::BlockUnavailable {
+                height,
+                reason: "checkpoint source has no tree state at this height".to_owned(),
+            })
+    }
+
+    async fn tip_id(&self) -> Result<BlockId, SourceError> {
+        self.checkpoints
+            .last()
+            .map(|checkpoint| checkpoint.block_id)
+            .ok_or_else(|| SourceError::NodeUnavailable {
+                reason: "checkpoint source is empty".to_owned(),
+            })
+    }
+}
+
+/// A build fixture (heights 1 to 6), a tip fixture (7 to 12) with its replay
+/// plan, and the whole chain as one fixture for its sequence digest.
+struct AttachFixtures {
+    build: TempDir,
+    tip: TempDir,
+    chain: TempDir,
+}
+
+async fn write_attach_fixtures() -> Result<AttachFixtures> {
+    // Height 7 spends the coinbase created at height 6, so the attach run
+    // must find that output in the wallet state it reloaded.
+    let blocks = regtest_chain_blocks(12, &[4, 7])?;
+    let activations = sample_regtest_upgrade_activations();
+    let (build_blocks, tip_blocks) = blocks.split_at(BUILD_BLOCKS);
+    let fixtures = AttachFixtures {
+        build: tempdir()?,
+        tip: tempdir()?,
+        chain: tempdir()?,
+    };
+    for (directory, fixture_blocks) in [
+        (fixtures.build.path(), build_blocks),
+        (fixtures.tip.path(), tip_blocks),
+        (fixtures.chain.path(), blocks.as_slice()),
+    ] {
+        write_fixture_dir_with_subtree_roots(
+            directory,
+            fixture_blocks,
+            &activations,
+            subtree_roots_before_the_chain(),
+        )?;
+    }
+    let source = CheckpointSource {
+        checkpoints: [build_blocks.last(), tip_blocks.last()]
+            .into_iter()
+            .flatten()
+            .map(empty_tree_checkpoint)
+            .collect::<Result<_>>()?,
+    };
+    capture_canonical_fixture_replay_plan(fixtures.tip.path(), &source, &activations).await?;
+    Ok(fixtures)
+}
+
+/// Every fixture lists every subtree root from index 0, so the build and tip
+/// fixtures share this one. It completes below the first fixture block, where
+/// the blocks the runs hash derive no roots.
+fn subtree_roots_before_the_chain() -> SubtreeRootSet {
+    SubtreeRootSet {
+        sapling: vec![CapturedSubtreeRoot {
+            protocol: ShieldedProtocol::Sapling.rpc_pool_name().to_owned(),
+            index: 0,
+            root_hash_hex: "5a".repeat(32),
+            completing_block: CapturedBlockId {
+                height: 0,
+                hash_hex: hex::encode(Network::ZcashRegtest.genesis_hash().as_bytes()),
+            },
+        }],
+        ..SubtreeRootSet::default()
+    }
+}
+
+/// The synthetic blocks carry no shielded outputs, so every active pool's
+/// tree is empty at every height.
+fn empty_tree_checkpoint(block: &SourceBlock) -> Result<CommitmentTreeCheckpoint> {
+    let frontiers = CommitmentTreeFrontiers::from_validated_parts(
+        Some(CommitmentTreeFrontier::empty(ShieldedProtocol::Sapling)),
+        Some(CommitmentTreeFrontier::empty(ShieldedProtocol::Orchard)),
+        None,
+    )?;
+    Ok(CommitmentTreeCheckpoint::new(
+        BlockId::new(block.height, block.hash),
+        block.block_time_seconds,
+        frontiers,
+    ))
+}
+
+fn segmented_config(
+    fixture: &Path,
+    database_url: &str,
+    schema_name: &str,
+    phase_log: &Path,
+) -> PostgresSegmentedConfig {
+    PostgresSegmentedConfig {
+        fixture_directory: fixture.to_path_buf(),
+        database_url: database_url.to_owned(),
+        reader_database_url: None,
+        schema_name: schema_name.to_owned(),
+        reader_mode: ReaderConnectionMode::Direct,
+        full_blocks: false,
+        max_segment_bytes: MAX_SETTLED_SEGMENT_BYTES,
+        settled_segment_blocks: 2,
+        live_tail_max_blocks: 3,
+        tip_follow_blocks: Some(0),
+        concurrent_readers: 0,
+        mempool_churn_txs_per_block: 0,
+        range_streaming: None,
+        block_prepare_concurrency: NonZeroU32::MIN,
+        attach: None,
+        phase_log: Some(phase_log.to_path_buf()),
+    }
+}
+
+fn attach_config(
+    fixtures: &AttachFixtures,
+    database_url: &str,
+    schema_name: &str,
+    phase_log: &Path,
+) -> PostgresSegmentedConfig {
+    let reader_url = std::env::var(READER_DATABASE_URL_ENV).ok();
+    PostgresSegmentedConfig {
+        reader_mode: if reader_url.is_some() {
+            ReaderConnectionMode::PgbouncerTransaction
+        } else {
+            ReaderConnectionMode::Direct
+        },
+        reader_database_url: reader_url,
+        tip_follow_blocks: None,
+        concurrent_readers: 4,
+        mempool_churn_txs_per_block: 4,
+        range_streaming: Some(RangeStreamingConfig {
+            start_height: ATTACH_STREAMING_START,
+            reader_count: NonZeroU32::MIN.saturating_add(1),
+            chunk_blocks: NonZeroU32::MIN.saturating_add(1),
+        }),
+        attach: Some(AttachConfig {
+            build_fixture_directory: fixtures.build.path().to_path_buf(),
+        }),
+        ..segmented_config(fixtures.tip.path(), database_url, schema_name, phase_log)
+    }
+}
+
+fn logged_phases(path: &Path) -> Result<Vec<String>> {
+    std::fs::read_to_string(path)?
+        .lines()
+        .map(|line| {
+            let entry: serde_json::Value = serde_json::from_str(line)?;
+            entry
+                .get("phase")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| eyre!("phase log line lacks a phase"))
+        })
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh disposable PostgreSQL database"]
+async fn attach_continues_a_completed_build_without_rebuilding() -> Result<()> {
+    let database_url = std::env::var(DATABASE_URL_ENV)
+        .map_err(|_| eyre!("set {DATABASE_URL_ENV} to a fresh disposable database"))?;
+    let fixtures = write_attach_fixtures().await?;
+    let logs = tempdir()?;
+    let schema = "zinder_bench_seg_attach";
+
+    let build_log = logs.path().join("build.phases.jsonl");
+    let build = run_postgres_segmented_benchmark(segmented_config(
+        fixtures.build.path(),
+        &database_url,
+        schema,
+        &build_log,
+    ))
+    .await?;
+    assert_eq!(
+        logged_phases(&build_log)?,
+        ["build", "footprint", "fresh_validation"]
+    );
+    assert_build_tables_frozen(&build, &database_url, schema).await?;
+
+    // The CLI marks a build validated only once its report validates; until
+    // then no attach run may continue it.
+    let unfinished = run_postgres_segmented_benchmark(attach_config(
+        &fixtures,
+        &database_url,
+        schema,
+        &logs.path().join("unfinished.phases.jsonl"),
+    ))
+    .await
+    .err()
+    .ok_or_else(|| eyre!("an attach run must refuse a build that was not marked completed"))?;
+    assert!(
+        unfinished.to_string().contains("not a completed build"),
+        "unexpected error: {unfinished}"
+    );
+    mark_build_report_validated(&database_url, schema).await?;
+
+    refuse_attach_to_a_different_build(&fixtures, &database_url, schema, logs.path()).await?;
+
+    let attach_log = logs.path().join("attach.phases.jsonl");
+    let attached = run_postgres_segmented_benchmark(attach_config(
+        &fixtures,
+        &database_url,
+        schema,
+        &attach_log,
+    ))
+    .await?;
+    assert_attached_run(&attached, &fixtures, &attach_log)?;
+    assert!(build.build_recorded_at_unix_micros > 0);
+    assert_eq!(
+        attached.build_recorded_at_unix_micros,
+        build.build_recorded_at_unix_micros
+    );
+    let streamed = attached
+        .range_streaming
+        .as_ref()
+        .ok_or_else(|| eyre!("an attach run with a streaming start height must stream"))?;
+    let build_range = BlockHeightRange::inclusive(
+        ATTACH_STREAMING_START,
+        BlockHeight::new(u32::try_from(BUILD_BLOCKS)?),
+    );
+    assert_eq!(
+        streamed.output,
+        fixture_compact_block_oracle(fixtures.chain.path(), build_range).await?
+    );
+    assert_reloaded_output_was_spent(&database_url, schema).await?;
+
+    let reused = run_postgres_segmented_benchmark(attach_config(
+        &fixtures,
+        &database_url,
+        schema,
+        &logs.path().join("reused.phases.jsonl"),
+    ))
+    .await
+    .err()
+    .ok_or_else(|| eyre!("an attach run must refuse a build another attach run continued"))?;
+    assert!(
+        reused
+            .to_string()
+            .contains("differs from the build fixture tip"),
+        "unexpected error: {reused}"
+    );
+    assert_pooler_settings_read().await
+}
+
+/// The attach run continued the 6-block build with the 6 tip blocks and
+/// persisted exactly the chain a single 12-block fixture describes.
+fn assert_attached_run(
+    attached: &PostgresSegmentedRunReport,
+    fixtures: &AttachFixtures,
+    attach_log: &Path,
+) -> Result<()> {
+    let chain = FixtureManifest::read(fixtures.chain.path())?;
+    let tip = FixtureManifest::read(fixtures.tip.path())?;
+    assert_eq!(
+        attached.persisted_sequence_digest_hex,
+        chain
+            .canonical_block_facts_digest_evidence
+            .sequence_digest_sha256
+    );
+    assert_eq!(
+        attached.run_sequence_digest_hex,
+        tip.canonical_block_facts_digest_evidence
+            .sequence_digest_sha256
+    );
+    assert_eq!(
+        (attached.bulk_block_count, attached.tip_follow_block_count),
+        (0, 6)
+    );
+    assert_eq!(attached.first_height, BlockHeight::new(1));
+    assert_eq!(attached.tip_height, BlockHeight::new(12));
+    assert_eq!(attached.timings.schema_create_seconds, 0.0);
+    assert_eq!(attached.timings.bulk_copy_seconds, 0.0);
+    assert!(attached.preparation.commitment_tree_hashing);
+    assert_eq!(
+        attached
+            .attached_build
+            .as_ref()
+            .map(|evidence| evidence.build_tip_height),
+        Some(BlockHeight::new(6))
+    );
+    assert_eq!(
+        logged_phases(attach_log)?,
+        [
+            "attach",
+            "uncontended_tip_follow",
+            "contended_tip_follow",
+            "footprint",
+            "fresh_validation",
+            "range_streaming"
+        ]
+    );
+    let attach_report = build_postgres_segmented_storage_report(
+        FixtureSummary::try_from(&tip)?,
+        bare_report_inputs(attached.clone()),
+    );
+    attach_report.validate()?;
+    assert_report_validator_accepts(&attach_report)
+}
+
+/// Refuses a run that stores another module set, and a schema whose recorded
+/// build fixture differs, without claiming the build.
+async fn refuse_attach_to_a_different_build(
+    fixtures: &AttachFixtures,
+    database_url: &str,
+    schema: &str,
+    logs: &Path,
+) -> Result<()> {
+    let mut full_blocks = attach_config(
+        fixtures,
+        database_url,
+        schema,
+        &logs.join("full-blocks.phases.jsonl"),
+    );
+    full_blocks.full_blocks = true;
+    let module_set = run_postgres_segmented_benchmark(full_blocks)
+        .await
+        .err()
+        .ok_or_else(|| eyre!("an attach run must refuse another stored module set"))?;
+    assert!(
+        module_set.to_string().contains("different module set"),
+        "unexpected error: {module_set}"
+    );
+
+    let conn = connect_postgres(database_url, "tampering schema_meta").await?;
+    let recorded: String = conn
+        .client
+        .query_one(
+            &format!("SELECT fixture_manifest_sha256 FROM {schema}.schema_meta"),
+            &[],
+        )
+        .await?
+        .get(0);
+    let set_digest = format!("UPDATE {schema}.schema_meta SET fixture_manifest_sha256 = $1");
+    conn.client
+        .execute(&set_digest, &[&"ab".repeat(32)])
+        .await?;
+    let other_fixture = run_postgres_segmented_benchmark(attach_config(
+        fixtures,
+        database_url,
+        schema,
+        &logs.join("other-fixture.phases.jsonl"),
+    ))
+    .await
+    .err()
+    .ok_or_else(|| eyre!("an attach run must refuse a build of another fixture"))?;
+    conn.client.execute(&set_digest, &[&recorded]).await?;
+    close_postgres(conn).await?;
+    assert!(
+        other_fixture
+            .to_string()
+            .contains("was built from fixture manifest"),
+        "unexpected error: {other_fixture}"
+    );
+    refuse_attach_to_different_subtree_roots(fixtures, database_url, schema, logs).await
+}
+
+/// Refuses a build whose stored subtree roots are not the prefix the tip
+/// fixture lists, without claiming the build.
+async fn refuse_attach_to_different_subtree_roots(
+    fixtures: &AttachFixtures,
+    database_url: &str,
+    schema: &str,
+    logs: &Path,
+) -> Result<()> {
+    let conn = connect_postgres(database_url, "tampering subtree_root").await?;
+    let set_root = format!("UPDATE {schema}.subtree_root SET root_hash = $1");
+    conn.client
+        .execute(&set_root, &[&[0xa5_u8; 32].as_slice()])
+        .await?;
+    let other_roots = run_postgres_segmented_benchmark(attach_config(
+        fixtures,
+        database_url,
+        schema,
+        &logs.join("other-roots.phases.jsonl"),
+    ))
+    .await
+    .err()
+    .ok_or_else(|| eyre!("an attach run must refuse a build with other subtree roots"))?;
+    conn.client
+        .execute(&set_root, &[&[0x5a_u8; 32].as_slice()])
+        .await?;
+    close_postgres(conn).await?;
+    assert!(
+        other_roots
+            .to_string()
+            .contains("do not begin with the 1 roots the build stored"),
+        "unexpected error: {other_roots}"
+    );
+    Ok(())
+}
+
+/// The build persisted only its own chain and vacuumed every table it wrote,
+/// so insert-triggered autovacuum has nothing left to do while attach runs
+/// measure.
+async fn assert_build_tables_frozen(
+    build: &PostgresSegmentedRunReport,
+    database_url: &str,
+    schema: &str,
+) -> Result<()> {
+    assert_eq!(build.tip_follow_block_count, 0);
+    assert_eq!(
+        build.run_sequence_digest_hex,
+        build.persisted_sequence_digest_hex
+    );
+    assert!(build.timings.post_build_vacuum_seconds > 0.0);
+    let conn = connect_postgres(database_url, "reading built table vacuum state").await?;
+    let unvacuumed: Vec<String> = conn
+        .client
+        .query(
+            "SELECT relname FROM pg_stat_user_tables
+             WHERE schemaname = $1 AND (last_vacuum IS NULL OR n_ins_since_vacuum > 0)",
+            &[&schema],
+        )
+        .await?
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    close_postgres(conn).await?;
+    assert!(
+        unvacuumed.is_empty(),
+        "tables not vacuumed after the build: {unvacuumed:?}"
+    );
+    Ok(())
+}
+
+async fn assert_reloaded_output_was_spent(database_url: &str, schema: &str) -> Result<()> {
+    let conn = connect_postgres(database_url, "reading attached wallet rows").await?;
+    let spent_from_build: i64 = conn
+        .client
+        .query_one(
+            &format!(
+                "SELECT COUNT(*) FROM {schema}.wallet_utxo
+                 WHERE spent_at_height = 7 AND block_height <= {BUILD_BLOCKS}"
+            ),
+            &[],
+        )
+        .await?
+        .get(0);
+    close_postgres(conn).await?;
+    assert!(
+        spent_from_build >= 1,
+        "a tip block must spend an output the build created"
+    );
+    Ok(())
+}
+
+async fn assert_pooler_settings_read() -> Result<()> {
+    let Ok(admin_url) = std::env::var(POOLER_ADMIN_DATABASE_URL_ENV) else {
+        return Ok(());
+    };
+    let settings = read_pgbouncer_settings(&admin_url).await?;
+    assert_eq!(settings.pool_mode, "transaction");
+    assert!(settings.max_prepared_statements > 0);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh disposable PostgreSQL database"]
+async fn a_run_that_fails_after_the_build_keeps_its_completed_phases() -> Result<()> {
+    let database_url = std::env::var(DATABASE_URL_ENV)
+        .map_err(|_| eyre!("set {DATABASE_URL_ENV} to a fresh disposable database"))?;
+    let fixtures = write_attach_fixtures().await?;
+    let logs = tempdir()?;
+    let phase_log = logs.path().join("failed.phases.jsonl");
+    let reader_count = NonZeroU32::new(2).ok_or_else(|| eyre!("2 must be non-zero"))?;
+    let mut config = segmented_config(
+        fixtures.build.path(),
+        &database_url,
+        "zinder_bench_seg_interrupted",
+        &phase_log,
+    );
+    // A start height above the build tip fails only once streaming begins,
+    // after the build and its validation have finished.
+    config.range_streaming = Some(RangeStreamingConfig {
+        start_height: BlockHeight::new(100),
+        reader_count,
+        chunk_blocks: reader_count,
+    });
+    assert!(run_postgres_segmented_benchmark(config).await.is_err());
+    assert_eq!(
+        logged_phases(&phase_log)?,
+        ["build", "footprint", "fresh_validation"]
+    );
+    Ok(())
+}

@@ -165,6 +165,184 @@ pub fn validate_required_posture(settings: &PostgresServerSettings) -> Result<()
     Ok(())
 }
 
+/// Runs `CHECKPOINT` so loaded pages reach the data files, as a `RocksDB`
+/// build flushes its memtables before READY.
+///
+/// Returns `false` without failing when the role lacks the privilege, so the
+/// report can state that the checkpoint did not run.
+pub async fn run_durable_checkpoint(client: &Client) -> Result<bool, BenchError> {
+    match client.batch_execute("CHECKPOINT").await {
+        Ok(()) => Ok(true),
+        Err(err)
+            if err.code() == Some(&tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE) =>
+        {
+            Ok(false)
+        }
+        Err(err) => Err(postgres_error("running durable CHECKPOINT", &err)),
+    }
+}
+
+/// Freezes every table the build wrote with `VACUUM (FREEZE)`, then runs a
+/// second `CHECKPOINT` so the vacuum's WAL leaves crash recovery.
+///
+/// The build loads the chain in one transaction, so insert-triggered
+/// autovacuum would otherwise vacuum its large tables later, on the same
+/// database CPUs that attach runs measure. A frozen build also gives every
+/// database copy all-visible pages, so readers set no hint bits.
+pub async fn vacuum_built_schema(client: &Client, schema_name: &str) -> Result<(), BenchError> {
+    let schema = super::schema::validate_schema_name(schema_name)?;
+    let tables: Vec<String> = client
+        .query(
+            "SELECT format('%I.%I', schemaname, tablename) FROM pg_tables
+             WHERE schemaname = $1 ORDER BY tablename",
+            &[&schema],
+        )
+        .await
+        .map_err(|err| postgres_error("listing built tables to vacuum", &err))?
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    if tables.is_empty() {
+        return Err(candidate_error(format!(
+            "schema `{schema}` has no tables to vacuum"
+        )));
+    }
+    // Insert counts reach the shared statistics only when this backend next
+    // flushes them. Flushing them before the VACUUM keeps them from arriving
+    // after it and triggering autovacuum again.
+    client
+        .batch_execute("SELECT pg_stat_force_next_flush()")
+        .await
+        .map_err(|err| postgres_error("flushing build statistics before VACUUM", &err))?;
+    client
+        .batch_execute(&format!("VACUUM (FREEZE) {}", tables.join(", ")))
+        .await
+        .map_err(|err| postgres_error("running post-build VACUUM (FREEZE)", &err))?;
+    run_durable_checkpoint(client).await.map(|_| ())
+}
+
+/// Waits until no `VACUUM` runs in any database of the cluster, so a
+/// background vacuum of the build database does not share the measured
+/// attach run's database CPUs. Returns how long it waited.
+pub async fn wait_for_cluster_vacuums(
+    client: &Client,
+    timeout: std::time::Duration,
+) -> Result<std::time::Duration, BenchError> {
+    let started = std::time::Instant::now();
+    loop {
+        let running: Vec<String> = client
+            .query(
+                "SELECT COALESCE(datname, datid::TEXT) FROM pg_stat_progress_vacuum ORDER BY 1",
+                &[],
+            )
+            .await
+            .map_err(|err| postgres_error("reading pg_stat_progress_vacuum", &err))?
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        if running.is_empty() {
+            return Ok(started.elapsed());
+        }
+        if started.elapsed() >= timeout {
+            return Err(candidate_error(format!(
+                "a VACUUM is still running in database {} after {} s; an attach run waits for the cluster to be idle",
+                running.join(", "),
+                timeout.as_secs()
+            )));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
+/// Reads `schema_meta.recorded_at`, set once when the build created the
+/// schema, in Unix microseconds. A database copy keeps it, so it links an
+/// attach run to the build it continued.
+pub async fn read_build_recorded_at_unix_micros(
+    client: &Client,
+    schema_name: &str,
+) -> Result<i64, BenchError> {
+    let schema = super::schema::validate_schema_name(schema_name)?;
+    client
+        .query_one(
+            &format!(
+                "SELECT (EXTRACT(EPOCH FROM recorded_at) * 1000000)::BIGINT
+                 FROM {schema}.schema_meta WHERE singleton"
+            ),
+            &[],
+        )
+        .await
+        .map(|row| row.get(0))
+        .map_err(|err| postgres_error("reading schema_meta.recorded_at", &err))
+}
+
+/// Sums every file in the cluster's `pg_wal`, recycled and preallocated
+/// segments included, or returns `None` when the role may not list it.
+pub async fn measure_pg_wal_directory_bytes(client: &Client) -> Result<Option<u64>, BenchError> {
+    match client
+        .query_one(
+            "SELECT COALESCE(SUM(size), 0)::BIGINT FROM pg_ls_waldir()",
+            &[],
+        )
+        .await
+    {
+        Ok(row) => i64_to_u64(row.get(0), "pg_wal_directory_bytes").map(Some),
+        Err(err)
+            if err.code() == Some(&tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE) =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(postgres_error("summing pg_wal files", &err)),
+    }
+}
+
+/// Measures the WAL crash recovery needs, or `None` when the role may not read
+/// the control file.
+///
+/// It counts the whole segments from the one holding the last checkpoint's
+/// redo point through the one holding the current insert position. Unlike the
+/// `pg_wal` directory size, it does not count the recycled segments
+/// `min_wal_size` and `max_wal_size` keep.
+pub async fn measure_recovery_wal_bytes(client: &Client) -> Result<Option<u64>, BenchError> {
+    let row = match client
+        .query_one(
+            "SELECT pg_wal_lsn_diff(redo_lsn, '0/0')::BIGINT,
+                    pg_wal_lsn_diff(pg_current_wal_insert_lsn(), '0/0')::BIGINT,
+                    (SELECT setting::BIGINT FROM pg_settings WHERE name = 'wal_segment_size')
+             FROM pg_control_checkpoint()",
+            &[],
+        )
+        .await
+    {
+        Ok(row) => row,
+        Err(err)
+            if err.code() == Some(&tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE) =>
+        {
+            return Ok(None);
+        }
+        Err(err) => return Err(postgres_error("reading the checkpoint redo point", &err)),
+    };
+    let redo = i64_to_u64(row.get(0), "redo_lsn")?;
+    let insert = i64_to_u64(row.get(1), "wal_insert_lsn")?;
+    let segment_bytes = i64_to_u64(row.get(2), "wal_segment_size")?;
+    recovery_wal_segment_bytes(redo, insert, segment_bytes).map(Some)
+}
+
+fn recovery_wal_segment_bytes(
+    redo_lsn: u64,
+    insert_lsn: u64,
+    segment_bytes: u64,
+) -> Result<u64, BenchError> {
+    if segment_bytes == 0 || insert_lsn < redo_lsn {
+        return Err(candidate_error(format!(
+            "invalid WAL positions: redo {redo_lsn}, insert {insert_lsn}, segment size {segment_bytes}"
+        )));
+    }
+    let segments = insert_lsn / segment_bytes - redo_lsn / segment_bytes + 1;
+    segments
+        .checked_mul(segment_bytes)
+        .ok_or_else(|| candidate_error("recovery WAL bytes overflow u64"))
+}
+
 /// Captures the current primary WAL insert LSN as text without touching session state.
 pub async fn measure_wal_lsn(client: &Client) -> Result<WalLsn, BenchError> {
     let text: String = client
@@ -302,6 +480,23 @@ mod tests {
         assert_eq!(substring_bounds(4096, 64)?, (4097, 64));
         assert!(substring_bounds(0, 0).is_err());
         assert!(substring_bounds(u64::try_from(i32::MAX).unwrap_or(u64::MAX), 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_wal_counts_whole_segments_from_redo_through_insert() -> Result<(), BenchError> {
+        let segment = 16 * 1024 * 1024;
+        assert_eq!(recovery_wal_segment_bytes(100, 200, segment)?, segment);
+        assert_eq!(
+            recovery_wal_segment_bytes(segment - 1, segment + 1, segment)?,
+            2 * segment
+        );
+        assert_eq!(
+            recovery_wal_segment_bytes(3 * segment, 5 * segment + 7, segment)?,
+            3 * segment
+        );
+        assert!(recovery_wal_segment_bytes(200, 100, segment).is_err());
+        assert!(recovery_wal_segment_bytes(0, 1, 0).is_err());
         Ok(())
     }
 

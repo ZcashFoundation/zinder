@@ -5,7 +5,9 @@ use tokio_postgres::Client;
 
 use crate::error::BenchError;
 
-use super::database::{i64_to_u64, postgres_error};
+use super::database::{
+    i64_to_u64, measure_pg_wal_directory_bytes, measure_recovery_wal_bytes, postgres_error,
+};
 use super::schema::validate_schema_name;
 
 /// Per-table PostgreSQL relation footprint broken down without TOAST double-counting.
@@ -36,6 +38,14 @@ pub struct StorageFootprintSummary {
     pub wallet_storage_bytes: u64,
     /// Sum of `canonical_storage_bytes + wallet_storage_bytes`.
     pub total_storage_bytes: u64,
+    /// Whole WAL segments from the last checkpoint's redo point to the insert
+    /// position, the WAL crash recovery needs, when readable.
+    pub recovery_wal_bytes: Option<u64>,
+    /// `total_storage_bytes + recovery_wal_bytes`, the size the ADR-0004 gate compares.
+    pub total_storage_bytes_with_recovery_wal: Option<u64>,
+    /// Every file in the cluster's `pg_wal`, recycled and preallocated segments
+    /// included, when the role may list them; reported, not gated.
+    pub pg_wal_directory_bytes: Option<u64>,
     /// Main heap fork bytes across all tables in the schema.
     pub total_heap_bytes: u64,
     /// TOAST relation bytes across all tables in the schema.
@@ -96,6 +106,8 @@ pub async fn measure_storage_footprint(
     let schema = validate_schema_name(schema_name)?;
     let relations = measure_relation_footprints(client, schema).await?;
     let counts = measure_segment_counts(client, schema).await?;
+    let recovery_wal_bytes = measure_recovery_wal_bytes(client).await?;
+    let pg_wal_directory_bytes = measure_pg_wal_directory_bytes(client).await?;
 
     let mut canonical_storage_bytes = 0_u64;
     let mut wallet_storage_bytes = 0_u64;
@@ -115,10 +127,15 @@ pub async fn measure_storage_footprint(
         total_index_bytes = total_index_bytes.saturating_add(rel.index_bytes);
     }
 
+    let total_storage_bytes = canonical_storage_bytes.saturating_add(wallet_storage_bytes);
     Ok(StorageFootprintSummary {
         canonical_storage_bytes,
         wallet_storage_bytes,
-        total_storage_bytes: canonical_storage_bytes.saturating_add(wallet_storage_bytes),
+        total_storage_bytes,
+        recovery_wal_bytes,
+        total_storage_bytes_with_recovery_wal: recovery_wal_bytes
+            .map(|wal| total_storage_bytes.saturating_add(wal)),
+        pg_wal_directory_bytes,
         total_heap_bytes,
         total_toast_bytes,
         total_index_bytes,

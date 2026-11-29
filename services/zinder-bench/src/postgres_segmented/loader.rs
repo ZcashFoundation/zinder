@@ -1,7 +1,6 @@
-//! Streaming bulk fixture preparation, binary `COPY` ingestion, finalized index
-//! creation, fenced lease management, and atomic incremental tip+settlement commits.
+//! Streaming bulk fixture ingestion, binary `COPY`, finalized index creation,
+//! fenced lease management, and atomic incremental tip+settlement commits.
 
-use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
 use tokio_postgres::binary_copy::BinaryCopyInWriter;
@@ -11,19 +10,7 @@ use zinder_core::wire::{
     encode_address_script_hash, encode_internal_block_hash, encode_internal_transaction_id,
     encode_zinder_native_chain_name,
 };
-use zinder_core::{
-    BlockHash, BlockHeight, CanonicalBlockFactsDigest, CanonicalBlockFactsDigestVersion,
-    CanonicalBlockFactsSequenceDigestBuilder, CanonicalBlockFactsSequenceDigestVersion, Network,
-    NetworkUpgradeActivations, ShieldedProtocol, SubtreeRootArtifact,
-    encode_canonical_block_replay,
-};
-use zinder_ingest::{
-    CommitmentTreeSizes, RawBlobPolicy, position_canonical_block, prepare_canonical_block,
-};
-use zinder_source::{
-    NodeSource, SourceBlock, SourceChainCursor, SourceChainSegmentLimits, SourceChainUpdate,
-};
-use zinder_store::TREE_STATE_CHECKPOINT_STRIDE;
+use zinder_core::{BlockHash, BlockHeight, Network, ShieldedProtocol, SubtreeRootArtifact};
 
 use crate::error::BenchError;
 use crate::fixture::{FixtureManifest, FixtureNodeSource};
@@ -32,19 +19,20 @@ use super::database::{candidate_error, postgres_error, u32_to_i64, u64_to_i64, u
 use super::schema::{
     BENCHMARK_WRITER_ID, POSTGRES_SEGMENTED_CONTRACT_IDENTITY, POSTGRES_SEGMENTED_SCHEMA_VERSION,
     build_analyze_sql, build_create_schema_sql, build_finalize_schema_sql,
+    build_wallet_analyze_sql, build_wallet_finalize_schema_sql,
 };
 use super::segment_builder::{
-    PreparedSegmentedBlock, SealedSegmentBundle, SealedSegmentBytes, encode_compact_block_for_tail,
-    extract_consensus_tx_slices, seal_settled_segments,
+    PreparedSegmentedBlock, SealedSegmentBundle, SealedSegmentBytes, seal_settled_segments,
 };
 use super::wallet_projection::{
     LiveUtxoEntry, ProvisionalWalletProjection, WalletAddressTxRow, WalletBlockDelta, WalletUtxoRow,
 };
 
+pub use super::preparation::{StreamingPrepareState, prepare_block_range_from_source};
+
 const STREAM_FETCH_WINDOW_BLOCKS: u32 = 64;
 const STREAM_MAX_BATCH_BLOCKS: usize = 2_048;
 const MAX_PENDING_WALLET_BATCH_ROWS: u64 = 65_536;
-const STREAM_SOURCE_RESPONSE_CAP_BYTES: u64 = 256 * 1024 * 1024;
 const TRANSACTION_LOCATION_KIND_LIVE: i16 = 0;
 const TRANSACTION_LOCATION_KIND_SETTLED: i16 = 1;
 
@@ -77,7 +65,7 @@ pub struct PendingSealTransition {
 /// Breakdown of bulk-load build durations before steady-state tip-following.
 #[derive(Clone, Debug, Default)]
 pub struct BulkLoadTimings {
-    /// Source-open, fixture block decode, canonical construction, and replay encoding.
+    /// Fixture block read, canonical preparation, tree hashing, and encoding.
     pub prepare_duration: Duration,
     /// DDL schema and table creation time (`CREATE SCHEMA`, `CREATE TABLE`, `STORAGE EXTERNAL`).
     pub schema_create_duration: Duration,
@@ -85,13 +73,20 @@ pub struct BulkLoadTimings {
     pub wallet_projection_duration: Duration,
     /// Blocking `ZSHRNG02`, `ZSTSUP01`, and optional `ZSBLKB01` segment sealing duration.
     pub seal_duration: Duration,
-    /// Binary `COPY` stream time into unindexed bulk tables.
+    /// Binary `COPY` stream time into unindexed bulk tables, canonical and wallet.
     pub copy_duration: Duration,
+    /// Part of `copy_duration` spent copying wallet tables.
+    pub wallet_copy_duration: Duration,
     /// Primary key/index creation, `ANALYZE`, and post-finalize writer term acquisition.
     pub finalize_duration: Duration,
+    /// Part of `finalize_duration` spent indexing and analyzing wallet tables.
+    pub wallet_finalize_duration: Duration,
 }
 
 /// Configuration driving streaming bulk ingest without retaining all fixture blocks in RAM.
+///
+/// The caller supplies the seeded [`StreamingPrepareState`] that fixes tree
+/// hashing, preparation concurrency, and checkpoint heights.
 pub struct BulkStreamConfig<'a> {
     /// Parsed fixture manifest.
     pub manifest: &'a FixtureManifest,
@@ -113,134 +108,6 @@ pub struct BulkStreamConfig<'a> {
     pub seed_lease_duration_ms: i64,
     /// Fresh lease duration granted when acquiring the post-finalize writer term.
     pub post_finalize_lease_duration_ms: i64,
-}
-
-/// Incremental block-preparation accumulator shared across bulk streaming and tip-follow.
-pub struct StreamingPrepareState {
-    /// Network consensus upgrade schedule.
-    pub activations: NetworkUpgradeActivations,
-    /// Cumulative commitment tree sizes tracked sequentially across blocks.
-    pub tree_sizes: CommitmentTreeSizes,
-    /// Whether `ZSBLKB01` raw block slicing is enabled.
-    pub full_blocks: bool,
-    /// First chain height (governs checkpoint cadence).
-    pub first_height: BlockHeight,
-    /// Streaming sequence digest builder updated per connected block.
-    pub sequence_builder: CanonicalBlockFactsSequenceDigestBuilder,
-    /// Total canonical transactions processed so far.
-    pub total_tx_count: u64,
-    /// Total strided tree-state checkpoints created so far.
-    pub total_checkpoint_count: u64,
-    /// First block identity (`height`, `hash`, `previous_hash`).
-    pub first_block_meta: Option<(BlockHeight, BlockHash, BlockHash)>,
-    /// Most recent block identity (`height`, `hash`, `previous_hash`).
-    pub last_block_meta: Option<(BlockHeight, BlockHash, BlockHash)>,
-}
-
-struct BlockingPreparedBlock {
-    prepared: PreparedSegmentedBlock,
-    next_tree_sizes: CommitmentTreeSizes,
-    facts_digest: CanonicalBlockFactsDigest,
-}
-
-fn prepare_block_for_state(
-    source_block: &SourceBlock,
-    activations: &NetworkUpgradeActivations,
-    mut tree_sizes: CommitmentTreeSizes,
-    full_blocks: bool,
-) -> Result<BlockingPreparedBlock, BenchError> {
-    let prepared = prepare_single_block(source_block, activations, &mut tree_sizes, full_blocks)?;
-    let facts_digest = prepared.facts.digest(CanonicalBlockFactsDigestVersion::V1);
-    Ok(BlockingPreparedBlock {
-        prepared,
-        next_tree_sizes: tree_sizes,
-        facts_digest,
-    })
-}
-
-impl StreamingPrepareState {
-    /// Initializes an empty accumulator rooted at `first_height`.
-    #[must_use]
-    pub fn new(
-        activations: NetworkUpgradeActivations,
-        full_blocks: bool,
-        first_height: BlockHeight,
-    ) -> Self {
-        Self {
-            activations,
-            tree_sizes: CommitmentTreeSizes {
-                sapling: 0,
-                orchard: 0,
-                ironwood: 0,
-            },
-            full_blocks,
-            first_height,
-            sequence_builder: CanonicalBlockFactsSequenceDigestBuilder::new(
-                CanonicalBlockFactsSequenceDigestVersion::CURRENT,
-            ),
-            total_tx_count: 0,
-            total_checkpoint_count: 0,
-            first_block_meta: None,
-            last_block_meta: None,
-        }
-    }
-
-    /// Prepares one [`SourceBlock`] into [`PreparedSegmentedBlock`] and advances digest/counts.
-    pub fn prepare_source_block(
-        &mut self,
-        source_block: &SourceBlock,
-    ) -> Result<PreparedSegmentedBlock, BenchError> {
-        let outcome = prepare_block_for_state(
-            source_block,
-            &self.activations,
-            self.tree_sizes,
-            self.full_blocks,
-        )?;
-        self.apply_prepared_block(outcome)
-    }
-
-    /// Prepares one [`SourceBlock`] on a dedicated blocking worker thread and applies sequential
-    /// state updates back onto `self`, keeping Tokio async workers responsive for reader tasks.
-    pub async fn prepare_source_block_blocking(
-        &mut self,
-        source_block: SourceBlock,
-    ) -> Result<PreparedSegmentedBlock, BenchError> {
-        let activations = self.activations.clone();
-        let tree_sizes = self.tree_sizes;
-        let full_blocks = self.full_blocks;
-        let outcome = tokio::task::spawn_blocking(move || {
-            prepare_block_for_state(&source_block, &activations, tree_sizes, full_blocks)
-        })
-        .await
-        .map_err(|err| candidate_error(format!("tip block preparation worker failed: {err}")))??;
-        self.apply_prepared_block(outcome)
-    }
-
-    fn apply_prepared_block(
-        &mut self,
-        outcome: BlockingPreparedBlock,
-    ) -> Result<PreparedSegmentedBlock, BenchError> {
-        self.sequence_builder
-            .try_append(outcome.facts_digest)
-            .map_err(|err| candidate_error(format!("sequence builder append: {err}")))?;
-        self.tree_sizes = outcome.next_tree_sizes;
-        self.total_tx_count = self
-            .total_tx_count
-            .saturating_add(u64::try_from(outcome.prepared.facts.transactions.len()).unwrap_or(0));
-        if should_checkpoint_height(self.first_height, outcome.prepared.height) {
-            self.total_checkpoint_count = self.total_checkpoint_count.saturating_add(1);
-        }
-        let meta = (
-            outcome.prepared.height,
-            outcome.prepared.block_hash,
-            outcome.prepared.previous_block_hash,
-        );
-        if self.first_block_meta.is_none() {
-            self.first_block_meta = Some(meta);
-        }
-        self.last_block_meta = Some(meta);
-        Ok(outcome.prepared)
-    }
 }
 
 /// Outputs produced by [`execute_streaming_bulk_load`] to initialize tip-following.
@@ -287,8 +154,6 @@ pub struct TipCommitPayload<'a> {
     pub fence: WriterFenceHandle,
     /// Whether raw block retention is active.
     pub full_blocks: bool,
-    /// First chain height (governs checkpoint cadence).
-    pub first_height: BlockHeight,
     /// Prepared block being appended to the tip.
     pub block: &'a PreparedSegmentedBlock,
     /// Pre-validated wallet UTXO/address changes.
@@ -297,123 +162,6 @@ pub struct TipCommitPayload<'a> {
     pub evicted_mempool_txids: &'a [[u8; 32]],
     /// Optional pre-sealed settled transition committed atomically with the tip append.
     pub pending_seal: Option<&'a PendingSealTransition>,
-}
-
-/// Deterministic checkpoint predicate: persists at `first_height` and every
-/// `TREE_STATE_CHECKPOINT_STRIDE` multiple.
-#[must_use]
-pub const fn should_checkpoint_height(first_height: BlockHeight, height: BlockHeight) -> bool {
-    height.value() == first_height.value()
-        || height.value().is_multiple_of(TREE_STATE_CHECKPOINT_STRIDE)
-}
-
-/// Fetches and prepares contiguous fixture blocks `[start_height..=end_height]`
-/// from `source` using bounded worker calls.
-pub async fn prepare_block_range_from_source(
-    source: &FixtureNodeSource,
-    prepare_state: &mut StreamingPrepareState,
-    start_height: u32,
-    end_height: u32,
-) -> Result<Vec<PreparedSegmentedBlock>, BenchError> {
-    let mut prepared_blocks = Vec::new();
-    if start_height > end_height {
-        return Ok(prepared_blocks);
-    }
-    let mut cursor_height = start_height;
-    while cursor_height <= end_height {
-        let remaining = end_height - cursor_height + 1;
-        let max_connected = remaining.min(STREAM_FETCH_WINDOW_BLOCKS);
-        let limit_count =
-            NonZeroU32::new(max_connected).unwrap_or(const { NonZeroU32::new(1).unwrap() });
-        let limits = SourceChainSegmentLimits::new(
-            SourceChainCursor::before_height(BlockHeight::new(cursor_height)),
-            limit_count,
-            STREAM_SOURCE_RESPONSE_CAP_BYTES,
-            STREAM_SOURCE_RESPONSE_CAP_BYTES,
-        );
-        let seg = source
-            .fetch_chain_segment(limits)
-            .await
-            .map_err(|err| candidate_error(format!("fixture segment fetch: {err}")))?;
-        let mut received = 0_u32;
-        for update in seg.updates() {
-            if let SourceChainUpdate::ConnectedBlock { block, .. } = update {
-                let prepared = prepare_state.prepare_source_block(block)?;
-                prepared_blocks.push(prepared);
-                received = received.saturating_add(1);
-            }
-        }
-        if received == 0 {
-            return Err(candidate_error(format!(
-                "fixture source returned zero connected blocks at height {cursor_height}"
-            )));
-        }
-        cursor_height = cursor_height.saturating_add(received);
-    }
-    Ok(prepared_blocks)
-}
-
-fn prepare_single_block(
-    source_block: &SourceBlock,
-    activations: &NetworkUpgradeActivations,
-    tree_sizes: &mut CommitmentTreeSizes,
-    full_blocks: bool,
-) -> Result<PreparedSegmentedBlock, BenchError> {
-    let raw_policy = if full_blocks {
-        RawBlobPolicy::All
-    } else {
-        RawBlobPolicy::None
-    };
-    let prepared = prepare_canonical_block(source_block, activations, raw_policy)
-        .map_err(|err| candidate_error(format!("prepare canonical block: {err}")))?;
-    let positioned = position_canonical_block(prepared, tree_sizes)
-        .map_err(|err| candidate_error(format!("position canonical block: {err}")))?;
-
-    let raw_tx_slices = if full_blocks {
-        let block_blob = positioned
-            .retained_raw_blobs
-            .block_blob
-            .as_ref()
-            .ok_or_else(|| {
-                candidate_error("expected retained block_blob when RawBlobPolicy::All")
-            })?;
-        extract_consensus_tx_slices(
-            &block_blob.raw_block_bytes,
-            &positioned.retained_raw_blobs.transaction_blobs,
-        )?
-    } else {
-        Vec::new()
-    };
-    let raw_block_bytes = if full_blocks {
-        positioned
-            .retained_raw_blobs
-            .block_blob
-            .map(|blob| blob.raw_block_bytes)
-    } else {
-        None
-    };
-
-    let compact_block_bytes = encode_compact_block_for_tail(&positioned.compact_block);
-    let compact_block_proto_len = compact_block_bytes.len();
-    let canonical_facts_bytes = encode_canonical_block_replay(
-        &positioned.facts,
-        positioned.replay_envelope.format_version(),
-        CanonicalBlockFactsDigestVersion::V1,
-    )
-    .into_bytes();
-
-    Ok(PreparedSegmentedBlock {
-        height: positioned.facts.block_header.height,
-        block_hash: positioned.facts.block_header.block_hash,
-        previous_block_hash: positioned.facts.block_header.parent_hash,
-        compact_block: positioned.compact_block,
-        compact_block_proto_len,
-        compact_block_bytes,
-        facts: positioned.facts,
-        canonical_facts_bytes,
-        raw_block_bytes,
-        raw_tx_slices,
-    })
 }
 
 fn estimated_prepared_block_bytes(block: &PreparedSegmentedBlock) -> u64 {
@@ -433,6 +181,7 @@ pub async fn execute_streaming_bulk_load(
     client: &mut Client,
     source: &FixtureNodeSource,
     cfg: &BulkStreamConfig<'_>,
+    mut prepare_state: StreamingPrepareState,
     wallet_projection: &mut ProvisionalWalletProjection,
 ) -> Result<BulkStreamOutcome, BenchError> {
     if cfg.bulk_block_count == 0 {
@@ -441,10 +190,7 @@ pub async fn execute_streaming_bulk_load(
         ));
     }
     let network = cfg.manifest.network_typed()?;
-    let activations = cfg.manifest.activations_typed()?;
     let subtree_roots = cfg.manifest.subtree_root_artifacts()?;
-    let first_height = BlockHeight::new(cfg.manifest.from_height);
-    let mut prepare_state = StreamingPrepareState::new(activations, cfg.full_blocks, first_height);
     let mut timings = BulkLoadTimings::default();
 
     let schema_started = Instant::now();
@@ -642,7 +388,9 @@ async fn flush_pending_wallet_batches(
     let schema = ctx.cfg.schema_name;
     copy_wallet_utxos(ctx.txn, schema, &spent_utxos).await?;
     copy_wallet_address_txs(ctx.txn, schema, &addr_rows).await?;
-    ctx.timings.copy_duration += copy_started.elapsed();
+    let copy_elapsed = copy_started.elapsed();
+    ctx.timings.copy_duration += copy_elapsed;
+    ctx.timings.wallet_copy_duration += copy_elapsed;
     Ok(())
 }
 
@@ -658,16 +406,8 @@ async fn flush_settled_batch(
     }
 
     let schema = ctx.cfg.schema_name;
-    let first_height = ctx.prepare_state.first_height;
     let copy_idx_started = Instant::now();
-    copy_canonical_indexes(
-        ctx.txn,
-        schema,
-        first_height,
-        &batch,
-        TRANSACTION_LOCATION_KIND_SETTLED,
-    )
-    .await?;
+    copy_canonical_indexes(ctx.txn, schema, &batch, TRANSACTION_LOCATION_KIND_SETTLED).await?;
     ctx.timings.copy_duration += copy_idx_started.elapsed();
 
     flush_pending_wallet_batches(ctx).await?;
@@ -725,19 +465,19 @@ async fn stream_and_copy_tail_and_finalize_bulk(
     ctx.timings.wallet_projection_duration += wallet_sort_started.elapsed();
 
     let schema = ctx.cfg.schema_name;
-    let first_height = ctx.prepare_state.first_height;
     let copy_started = Instant::now();
     copy_canonical_live_tail(ctx.txn, schema, ctx.cfg.full_blocks, &initial_tail).await?;
     copy_canonical_indexes(
         ctx.txn,
         schema,
-        first_height,
         &initial_tail,
         TRANSACTION_LOCATION_KIND_LIVE,
     )
     .await?;
     copy_subtree_roots(ctx.txn, schema, subtree_roots).await?;
+    let wallet_copy_started = Instant::now();
     copy_live_wallet_utxos(ctx.txn, schema, &live_utxos).await?;
+    ctx.timings.wallet_copy_duration += wallet_copy_started.elapsed();
     ctx.timings.copy_duration += copy_started.elapsed();
 
     let (first_h, first_hash, first_prev) = ctx
@@ -769,6 +509,16 @@ async fn finalize_schema_and_acquire_term(
         .batch_execute(&build_analyze_sql(cfg.schema_name)?)
         .await
         .map_err(|err| postgres_error("analyzing segmented schema tables", &err))?;
+    let wallet_finalize_started = Instant::now();
+    client
+        .batch_execute(&build_wallet_finalize_schema_sql(cfg.schema_name)?)
+        .await
+        .map_err(|err| postgres_error("finalizing segmented wallet indexes", &err))?;
+    client
+        .batch_execute(&build_wallet_analyze_sql(cfg.schema_name)?)
+        .await
+        .map_err(|err| postgres_error("analyzing segmented wallet tables", &err))?;
+    timings.wallet_finalize_duration = wallet_finalize_started.elapsed();
     let writer_epoch = acquire_post_finalize_writer_term(
         client,
         cfg.schema_name,
@@ -1127,7 +877,6 @@ async fn copy_canonical_live_tail(
 async fn copy_canonical_indexes(
     txn: &Transaction<'_>,
     schema: &str,
-    first_height: BlockHeight,
     blocks: &[PreparedSegmentedBlock],
     tx_segment_kind: i16,
 ) -> Result<(), BenchError> {
@@ -1136,7 +885,7 @@ async fn copy_canonical_indexes(
     }
     copy_block_headers(txn, schema, blocks).await?;
     copy_block_hash_index(txn, schema, blocks).await?;
-    copy_tree_state_checkpoints(txn, schema, first_height, blocks).await?;
+    copy_tree_state_checkpoints(txn, schema, blocks).await?;
     copy_transaction_locations(txn, schema, blocks, tx_segment_kind).await
 }
 
@@ -1238,12 +987,11 @@ async fn copy_block_hash_index(
 async fn copy_tree_state_checkpoints(
     txn: &Transaction<'_>,
     schema: &str,
-    first_height: BlockHeight,
     blocks: &[PreparedSegmentedBlock],
 ) -> Result<(), BenchError> {
     let sink = txn
         .copy_in(&format!(
-            "COPY {schema}.tree_state_checkpoint (height, block_hash, sapling_tree_size, orchard_tree_size, ironwood_tree_size, commitment_bytes) FROM STDIN BINARY"
+            "COPY {schema}.tree_state_checkpoint (height, block_hash, sapling_tree_size, orchard_tree_size, ironwood_tree_size, commitment_bytes, sapling_frontier, orchard_frontier, ironwood_frontier) FROM STDIN BINARY"
         ))
         .await
         .map_err(|err| postgres_error("starting tree_state_checkpoint COPY", &err))?;
@@ -1256,13 +1004,16 @@ async fn copy_tree_state_checkpoints(
             Type::INT8,
             Type::INT8,
             Type::BYTEA,
+            Type::BYTEA,
+            Type::BYTEA,
+            Type::BYTEA,
         ],
     );
     futures_util::pin_mut!(writer);
     for block in blocks {
-        if !should_checkpoint_height(first_height, block.height) {
+        let Some(frontiers) = block.tree_state_checkpoint.as_ref() else {
             continue;
-        }
+        };
         let meta = block.compact_block.chain_metadata();
         let commitment = block.facts.block_header.commitment_bytes;
         writer
@@ -1274,6 +1025,9 @@ async fn copy_tree_state_checkpoints(
                 &u32_to_i64(meta.orchard_commitment_tree_size),
                 &u32_to_i64(meta.ironwood_commitment_tree_size),
                 &commitment.as_slice(),
+                &frontiers.sapling.as_deref(),
+                &frontiers.orchard.as_deref(),
+                &frontiers.ironwood.as_deref(),
             ])
             .await
             .map_err(|err| postgres_error("writing tree_state_checkpoint COPY row", &err))?;
@@ -1326,6 +1080,22 @@ async fn copy_transaction_locations(
         .await
         .map_err(|err| postgres_error("finishing transaction_location COPY", &err))?;
     Ok(())
+}
+
+/// Inserts the subtree roots a fixture recorded, in one transaction.
+pub async fn insert_subtree_roots(
+    client: &mut Client,
+    schema: &str,
+    subtree_roots: &[SubtreeRootArtifact],
+) -> Result<(), BenchError> {
+    let txn = client
+        .transaction()
+        .await
+        .map_err(|err| postgres_error("starting subtree_root insert", &err))?;
+    copy_subtree_roots(&txn, schema, subtree_roots).await?;
+    txn.commit()
+        .await
+        .map_err(|err| postgres_error("committing subtree_root insert", &err))
 }
 
 async fn copy_subtree_roots(
@@ -1542,7 +1312,7 @@ pub async fn persist_tip_block_in_txn(
 ) -> Result<(), BenchError> {
     renew_writer_fence(txn, schema, payload.fence).await?;
     let block = payload.block;
-    insert_single_header_and_indexes(txn, schema, payload.first_height, block).await?;
+    insert_single_header_and_indexes(txn, schema, block).await?;
     insert_single_wallet_delta(txn, schema, payload.wallet_delta).await?;
     evict_mined_mempool_in_txn(txn, schema, block.height, payload.evicted_mempool_txids).await?;
     insert_live_tail_and_advance_tip(txn, schema, payload.full_blocks, block).await?;
@@ -1591,7 +1361,6 @@ RETURNING writer_epoch
 async fn insert_single_header_and_indexes(
     txn: &Transaction<'_>,
     schema: &str,
-    first_height: BlockHeight,
     block: &PreparedSegmentedBlock,
 ) -> Result<(), BenchError> {
     let hdr = &block.facts.block_header;
@@ -1638,10 +1407,10 @@ INSERT INTO {schema}.block_header (
     .await
     .map_err(|err| postgres_error("inserting tip block_hash_index", &err))?;
 
-    if should_checkpoint_height(first_height, block.height) {
+    if let Some(frontiers) = block.tree_state_checkpoint.as_ref() {
         txn.execute(
             &format!(
-                "INSERT INTO {schema}.tree_state_checkpoint (height, block_hash, sapling_tree_size, orchard_tree_size, ironwood_tree_size, commitment_bytes) VALUES ($1, $2, $3, $4, $5, $6)"
+                "INSERT INTO {schema}.tree_state_checkpoint (height, block_hash, sapling_tree_size, orchard_tree_size, ironwood_tree_size, commitment_bytes, sapling_frontier, orchard_frontier, ironwood_frontier) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)"
             ),
             &[
                 &height_pg,
@@ -1650,6 +1419,9 @@ INSERT INTO {schema}.block_header (
                 &u32_to_i64(meta.orchard_commitment_tree_size),
                 &u32_to_i64(meta.ironwood_commitment_tree_size),
                 &hdr.commitment_bytes.as_slice(),
+                &frontiers.sapling.as_deref(),
+                &frontiers.orchard.as_deref(),
+                &frontiers.ironwood.as_deref(),
             ],
         )
         .await
@@ -1814,18 +1586,49 @@ async fn insert_single_wallet_delta(
     Ok(())
 }
 
-/// Marks `schema_meta.completed = TRUE` once all bulk, tip-follow, and sealing phases finish.
-pub async fn mark_schema_completed(client: &Client, schema_name: &str) -> Result<(), BenchError> {
+/// Marks `schema_meta.completed = TRUE` once all bulk, tip-follow, and sealing
+/// phases finish, recording `expected_sequence_digest_hex` as the digest of
+/// the whole persisted chain.
+pub async fn mark_schema_completed(
+    client: &Client,
+    schema_name: &str,
+    expected_sequence_digest_hex: &str,
+) -> Result<(), BenchError> {
     let rows = client
         .execute(
-            &format!("UPDATE {schema_name}.schema_meta SET completed = TRUE WHERE singleton"),
-            &[],
+            &format!(
+                "UPDATE {schema_name}.schema_meta SET completed = TRUE, expected_sequence_digest = $1 WHERE singleton"
+            ),
+            &[&expected_sequence_digest_hex],
         )
         .await
         .map_err(|err| postgres_error("marking schema_meta.completed", &err))?;
     if rows != 1 {
         return Err(candidate_error(
             "schema_meta singleton missing during completion",
+        ));
+    }
+    Ok(())
+}
+
+/// Sets `schema_meta.build_report_validated` on a completed build schema.
+pub async fn mark_schema_build_report_validated(
+    client: &Client,
+    schema_name: &str,
+) -> Result<(), BenchError> {
+    let rows = client
+        .execute(
+            &format!(
+                "UPDATE {schema_name}.schema_meta SET build_report_validated = TRUE
+                 WHERE singleton AND completed"
+            ),
+            &[],
+        )
+        .await
+        .map_err(|err| postgres_error("marking schema_meta.build_report_validated", &err))?;
+    if rows != 1 {
+        return Err(candidate_error(
+            "only a completed build schema can be marked validated",
         ));
     }
     Ok(())
@@ -1897,115 +1700,4 @@ async fn apply_sealed_tail_transition_in_txn(
     .await
     .map_err(|err| postgres_error("updating settled_tip_height", &err))?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use zinder_core::{CanonicalBlockFactsDigestVersion, Network};
-    use zinder_testkit::sample_regtest_upgrade_activations;
-
-    const REGTEST_BLOCK_1: &str =
-        include_str!("../../../zinder-ingest/tests/fixtures/z3-regtest-block-1.json");
-    const SERIALIZED_HEADER_PARENT_OFFSET: usize = 4;
-    const SERIALIZED_HEADER_PARENT_END: usize = SERIALIZED_HEADER_PARENT_OFFSET + 32;
-    const COINBASE_HEIGHT_OPCODE_OFFSET: usize = 1_534;
-
-    fn build_two_regtest_blocks() -> Result<Vec<SourceBlock>, BenchError> {
-        let fixture: serde_json::Value = serde_json::from_str(REGTEST_BLOCK_1)
-            .map_err(|err| candidate_error(format!("parse fixture json: {err}")))?;
-        let raw_hex = fixture
-            .get("raw_block_hex")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| candidate_error("missing raw_block_hex"))?;
-        let base_bytes = hex::decode(raw_hex)
-            .map_err(|err| candidate_error(format!("decode raw_block_hex: {err}")))?;
-
-        let mut parent_hash = Network::ZcashRegtest.genesis_hash();
-        let mut blocks = Vec::with_capacity(2);
-        for height_num in 1_u32..=2 {
-            let mut block_bytes = base_bytes.clone();
-            let header_slice = block_bytes
-                .get_mut(SERIALIZED_HEADER_PARENT_OFFSET..SERIALIZED_HEADER_PARENT_END)
-                .ok_or_else(|| candidate_error("fixture block header shorter than expected"))?;
-            header_slice.copy_from_slice(&parent_hash.as_bytes());
-            let opcode_slot = block_bytes
-                .get_mut(COINBASE_HEIGHT_OPCODE_OFFSET)
-                .ok_or_else(|| candidate_error("fixture coinbase height opcode out of bounds"))?;
-            *opcode_slot = 0x50_u8.saturating_add(u8::try_from(height_num).unwrap_or(0));
-            let source_block = SourceBlock::from_raw_block_bytes(
-                Network::ZcashRegtest,
-                BlockHeight::new(height_num),
-                block_bytes,
-            )
-            .map_err(|err| candidate_error(format!("from_raw_block_bytes: {err}")))?;
-            parent_hash = source_block.hash;
-            blocks.push(source_block);
-        }
-        Ok(blocks)
-    }
-
-    #[tokio::test]
-    async fn prepare_source_block_blocking_matches_sync_state_and_output() -> Result<(), BenchError>
-    {
-        let activations = sample_regtest_upgrade_activations();
-        let blocks = build_two_regtest_blocks()?;
-        let first_height = BlockHeight::new(1);
-
-        let mut sync_state = StreamingPrepareState::new(activations.clone(), true, first_height);
-        let mut blocking_state = StreamingPrepareState::new(activations, true, first_height);
-
-        for source_block in blocks {
-            let sync_prepared = sync_state.prepare_source_block(&source_block)?;
-            let blocking_prepared = blocking_state
-                .prepare_source_block_blocking(source_block)
-                .await?;
-
-            assert_eq!(sync_prepared.height, blocking_prepared.height);
-            assert_eq!(sync_prepared.block_hash, blocking_prepared.block_hash);
-            assert_eq!(
-                sync_prepared.previous_block_hash,
-                blocking_prepared.previous_block_hash
-            );
-            assert_eq!(
-                sync_prepared.compact_block_proto_len,
-                blocking_prepared.compact_block_proto_len
-            );
-            assert_eq!(
-                sync_prepared.compact_block_bytes,
-                blocking_prepared.compact_block_bytes
-            );
-            assert_eq!(
-                sync_prepared
-                    .facts
-                    .digest(CanonicalBlockFactsDigestVersion::V1),
-                blocking_prepared
-                    .facts
-                    .digest(CanonicalBlockFactsDigestVersion::V1)
-            );
-            assert_eq!(
-                sync_prepared.canonical_facts_bytes,
-                blocking_prepared.canonical_facts_bytes
-            );
-            assert_eq!(
-                sync_prepared.raw_block_bytes,
-                blocking_prepared.raw_block_bytes
-            );
-            assert_eq!(sync_prepared.raw_tx_slices, blocking_prepared.raw_tx_slices);
-        }
-
-        assert_eq!(sync_state.tree_sizes, blocking_state.tree_sizes);
-        assert_eq!(sync_state.total_tx_count, blocking_state.total_tx_count);
-        assert_eq!(
-            sync_state.total_checkpoint_count,
-            blocking_state.total_checkpoint_count
-        );
-        assert_eq!(sync_state.first_block_meta, blocking_state.first_block_meta);
-        assert_eq!(sync_state.last_block_meta, blocking_state.last_block_meta);
-        assert_eq!(
-            sync_state.sequence_builder.finish(),
-            blocking_state.sequence_builder.finish()
-        );
-        Ok(())
-    }
 }

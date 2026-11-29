@@ -181,14 +181,52 @@ independent pipeline tuning flags. Canonical construction defaults to
 `--tree-state-checkpoint-coverage cadence-and-tip` to match fresh ingest with `explicit` coverage.
 Pass `--tree-state-checkpoint-coverage every-block` to measure the cost of
 writing dense checkpoints before READY, as wallet-serving ingest does by default. Report
-format 1 records the constructed coverage in
+format 2 records the constructed coverage in
 `resource_limits.tree_state_checkpoint_coverage`, the canonical publication mode
 in `resource_limits.canonical_publication_mode` (`trusted-fresh` or
-`cold-certified`), and the persisted row count in
-`canonical_storage_ready.tree_state_checkpoint_count`. The validator recomputes
+`cold-certified`), the stored raw-blob set in `resource_limits.raw_blob_retention`,
+the tree-hashing thread count in `resource_limits.tree_hashing_workers`, and the
+persisted row count in `canonical_storage_ready.tree_state_checkpoint_count`.
+Each store section records `wal_file_bytes`, the part of `physical_store_bytes`
+held in write-ahead log files, and `canonical_preparation_stages` lists the
+summed seconds and sample count of every canonical preparation stage the ingest
+writer recorded. The validator recomputes
 the limits and checkpoint counts and requires wallet schema 1 and the
 `lthash16-chacha12` UTXO commitment scheme.
 Diagnostic parameter sweeps belong to `rocksdb-canonical-fixture-replay`.
+
+### Build from a captured fixture
+
+To compare storage engines on identical bytes, build from a captured fixture
+instead of a node. The fixture must start at height 1 and carry the
+`canonical-replay-plan.json` sidecar written by
+`capture-canonical-fixture-checkpoints`. The fixture tip is the build tip, so
+`--tip-height` and the node flags are refused.
+
+```bash
+zinder-bench rocksdb-storage-lifecycle \
+  --network zcash-mainnet \
+  --fixture "$fixture" \
+  --canonical-store "$rocksdb/canonical" \
+  --wallet-store "$rocksdb/wallet" \
+  --cpu-limit-cores 16 \
+  --memory-limit-bytes 68719476736 \
+  --software-revision "$revision" \
+  --trial-id rocksdb-build-01 \
+  --fixture-cache-policy warm \
+  --report "$results/rocksdb-lifecycle.json"
+```
+
+The report sets `source.family` to `canonical-fixture` and
+`source.fixture_manifest_sha256` to the fixture manifest digest, and every
+source tip names the fixture tip. `--fixture-cache-policy` (`warm` or `cold`,
+only with `--fixture`) records how the operator treated the fixture files'
+page cache in `provenance.run.fixture_cache_policy`. Add
+`--raw-blob-retention all` to also store raw blocks, the stored set that
+`postgres-segmented --full-blocks` builds.
+`scripts/validate-rocksdb-storage-lifecycle-report.sh` covers the Testnet node
+contract only; `postgres-segmented` checks a fixture-fed report when it reads
+it as a baseline.
 
 By default, `--canonical-publication-mode trusted-fresh` uses the same
 prepublication checks as fresh ingest. Use `--canonical-publication-mode
@@ -851,8 +889,9 @@ file in `--canonical-store` and drop its cached pages with
 Reproducible cold measurements require a quiescent store because concurrent
 reads or writes can repopulate the OS page cache.
 
-The compact-block report (version 4) retains the 128-, 512-, and 1,024-block
-unbounded calls in `cases`. Each entry in `bounded_cases` measures one
+The compact-block report (version 5) states its `mode`, the store's
+`raw_blob_retention`, and the READY fence. In the default `fixed-cases` mode it
+retains the 128-, 512-, and 1,024-block unbounded calls in `cases`. Each entry in `bounded_cases` measures one
 `compact_blocks_in_range_up_to` call over the same final 1,000 heights. The
 256 KiB opening budget and the 2 MiB steady budget each run independently in
 both directions. Descending reads select the high end of the range and return
@@ -860,6 +899,17 @@ their rows in height order. A single oversized block occupies a whole chunk.
 Use `output.block_count`, `first_height`, `last_height`, and `stored_bytes` to
 see what fit. Throughput uses the returned block count. The structured digest
 checks that all four reads of a case agree.
+
+Pass `--streaming-start-height H` to stream one contiguous ascending range from
+`H` to the READY tip instead (`mode: "range-streaming"`, empty `cases`). Every
+one of `--streaming-readers` (default 1) concurrent readers streams the whole
+range through one shared `RocksDbCanonicalReader`, as concurrent `zinder-query`
+requests do, in `--streaming-chunk-blocks` chunks (default 1,000, the largest
+range `zinder-query` serves). `range_streaming` reports per-reader and
+aggregate blocks/s and output bytes/s, per-chunk latency, and the output
+evidence every reader returned identically. This is the `RocksDB` streaming
+baseline that [section 8](#8-compare-the-segmented-postgresql-arm-with-rocksdb)
+consumes.
 
 The subtree command measures one page in `--protocol` (`sapling` by default,
 `orchard`, or `ironwood`). Its default start is the first root completed in
@@ -1413,13 +1463,425 @@ requests. For the first oracle job, the pointer is
 `/by_job/0/max_frame_gap_ms/p95`. Add `/config/record_frame_arrivals` to the
 campaign case's `match` list when comparing reports that expose this flag.
 
+## 8. Compare the segmented PostgreSQL arm with RocksDB
+
+`postgres-segmented` builds the version 3 settled-segment PostgreSQL schema from a
+captured fixture, follows the tip under mempool churn and concurrent readers,
+and measures the four ADR-0004 Decision 7 thresholds against `RocksDB`
+reports from the same fixture and host. A campaign builds each database once
+and attaches every tip-following run to a copy of it; the last subsection gives
+the whole procedure. The report is format 4.
+
+### Stream a long range
+
+The streaming threshold compares the per-reader rate of one contiguous
+ascending compact-block range, from a start height (Sapling activation,
+419,200 on Mainnet) to the store tip, with no writer running. Both engines
+stream the same range with the same reader count and chunk size, and fold
+every returned block into the same output digest, so the ratio compares
+identical work.
+
+```bash
+zinder-bench rocksdb-compact-block-range \
+  --fixture "$fixture" --canonical-store "$rocksdb/canonical" \
+  --secondary-root "$results/rocksdb-streaming-16" \
+  --software-revision "$revision" --evict-page-cache \
+  --streaming-start-height 419200 --streaming-readers 16 --streaming-warm-up \
+  --cpu-limit-cores 7.5 --memory-limit-bytes 16642998272 \
+  --report "$results/rocksdb-streaming-16.json"
+
+zinder-bench postgres-segmented --fixture "$fixture" ... \
+  --client-cpu-limit-cores 7.5 --client-memory-limit-bytes 16642998272 \
+  --database-cpu-limit-cores 6 --database-memory-limit-bytes 8589934592 \
+  --cpu-limit-cores 13.5 --memory-limit-bytes 25232932864 \
+  --streaming-start-height 419200 --streaming-readers 16 \
+  --rocksdb-streaming-baseline-report "$results/rocksdb-streaming-16.json"
+```
+
+Both engines start from caches warmed by one complete read. A PostgreSQL run
+streams right after its fresh-reader validation has read the whole chain, and
+`--streaming-warm-up` makes the RocksDB command stream the range once with one
+reader before the measured pass. Each engine keeps its own cache
+configuration: the RocksDB block cache with direct reads, and PostgreSQL
+`shared_buffers` with the database container's page cache. The RocksDB report
+records `range_streaming_cache_treatment` (`warm-after-full-read`, or
+`as-opened` without the warm-up). It also records `provenance` (trial, run
+interval, runner, image, and the `--cpu-limit-cores` and
+`--memory-limit-bytes` of its container), which the campaign validator uses
+to check the resource envelope and order.
+
+Both engines stream within the same aggregate CPU and memory limits. The
+RocksDB container holds the store, its cache, and the readers. In the
+PostgreSQL topology a separate database server serves the readers, so the
+client container, which decodes, verifies, and digests every streamed block,
+and the database container split that envelope, and their limits must sum to
+the RocksDB container's. `PgBouncer` runs beside them in its own small
+envelope. The database's page cache is limited to its own share.
+`streaming_comparison` records each arm's cache treatment, the PostgreSQL
+client limits, the client and database limits together
+(`postgres_arm_cpu_limit_cores` and `postgres_arm_memory_limit_bytes`), and the
+RocksDB limits. `matched` is `true` only when the cache treatments agree and
+the PostgreSQL client and database together have the RocksDB limits.
+
+Each PostgreSQL reader opens its own connection, to `--reader-database-url-env`
+when set (the `PgBouncer` endpoint) and otherwise to the writer URL, and reads
+each chunk in one short `REPEATABLE READ READ ONLY` transaction. Settled
+heights are rebuilt from the `ZSHRNG02` and `ZSTSUP01` segments with
+positioned `substring()` reads, one per segment section; heights above the
+settled tip come from `canonical_live_tail`. Both engines return structured
+compact blocks, not the wire-splice fast path.
+
+The run rejects a streaming baseline before any database work unless it is a
+version 5 `range-streaming` report over the same build fixture manifest
+digest, stored module set (`raw_blob_retention` `none` without
+`--full-blocks`, `all` with it), READY range and tip, start height, reader
+count, and chunk size, streamed `warm-after-full-read`. A build run streams
+only with `--tip-follow-blocks 0`, so the streamed tip is the fixture tip. An
+attach run streams the build's range, from the start height to the build tip,
+after its own fresh validation, through its reader URL: directly, or through
+`PgBouncer` with `--reader-mode pgbouncer-transaction`. When both engines
+stream, the run fails if their output digests differ. Otherwise
+`adr0004_gate_evaluation` records `streaming_output_digest_matches_rocksdb`,
+the per-reader mean ratio `streaming_throughput_ratio_vs_rocksdb`, the output
+byte-rate ratio, and `streaming_throughput_gate_passed` (`>= 0.5`), all unset
+when `streaming_comparison.matched` is not `true`.
+`streaming_gate_statistic` names the compared statistic.
+
+### Compare build time and size
+
+The build and size thresholds compare a full bulk build
+(`--tip-follow-blocks 0`) with a fixture-fed `rocksdb-storage-lifecycle`
+report over the same fixture, passed as `--rocksdb-baseline-report`:
+
+```bash
+zinder-bench postgres-segmented --fixture "$fixture" ... \
+  --tip-follow-blocks 0 \
+  --block-prepare-concurrency 16 \
+  --client-cpu-limit-cores 16 --client-memory-limit-bytes 68719476736 \
+  --database-cpu-limit-cores 6 --database-memory-limit-bytes 8589934592 \
+  --cpu-limit-cores 22 --memory-limit-bytes 77309411328 \
+  --rocksdb-baseline-report "$results/rocksdb-lifecycle.json"
+```
+
+The run refuses the baseline before any database work unless it is a format 2
+lifecycle report over the same fixture manifest digest, with the same stored
+module set (`raw_blob_retention` `none` without `--full-blocks`, `all` with
+it), `cadence-and-tip` checkpoints, `trusted-fresh` canonical publication, and
+the block-preparation concurrency given by `--block-prepare-concurrency`. The
+lifecycle derives its concurrency from `--cpu-limit-cores`, capped at 16; read
+it from `resource_limits.block_prepare_concurrency`.
+
+Both arms run the same canonical preparation. The PostgreSQL arm parses blocks
+in parallel through the ingest block-local preparation, which records the
+`zinder_ingest_canonical_block_construction_stage_duration_seconds` stages the
+RocksDB writer records. It then positions note commitments and hashes them
+into the Sapling, Orchard, and Ironwood commitment trees on one thread, as the
+RocksDB loader does with one tree-hashing worker, and stores the frontiers with
+every cadence and tip checkpoint. It also derives every completed subtree root
+and checks it against the fixture. `preparation` lists the stages the run
+timed.
+
+Both arms build within the same aggregate CPU and memory limits. The RocksDB
+lifecycle container prepares blocks and writes, compacts, and reads its
+stores on the same cores. The PostgreSQL client container runs the
+preparation, and the database container loads, indexes, and checkpoints, so
+their limits must sum to the lifecycle container's. The build phases run one
+after another: the client prepares a batch while the database waits, then the
+database loads and indexes it. `build_comparison.preparation` names any of the
+8 required stages that either arm did not run and records the PostgreSQL
+client limits, the client and database limits together, and the RocksDB
+limits. Its `matched` field is `false` when a stage is missing, the
+concurrency differs, or the PostgreSQL `--client-*-limit-*` and
+`--database-*-limit-*` flags do not sum to the lifecycle's `--cpu-limit-cores`
+and `--memory-limit-bytes`. An unmatched comparison keeps the per-part ratios
+but leaves `build_time_ratio_vs_rocksdb` unset.
+
+`build_comparison` splits each arm into a canonical and a wallet part:
+
+| Part | PostgreSQL | RocksDB |
+| --- | --- | --- |
+| Canonical | preparation, schema creation, sealing, canonical `COPY` and indexes, and the durable `CHECKPOINT` | source discovery through the canonical cold reopen |
+| Wallet | wallet projection, wallet `COPY`, wallet indexes and `ANALYZE` | wallet build without its cold validation, and the final cold reopen |
+
+Neither compared build reads its stored rows back. A `trusted-fresh`
+lifecycle publishes canonical READY on its writer's construction evidence
+without re-reading its rows, as ingest does, so the PostgreSQL build stops at
+the durable `CHECKPOINT` and its fresh-reader validation, which reads and
+digests the whole persisted chain, is not part of the compared build. The
+RocksDB wallet build reads every wallet family back before READY, which the
+PostgreSQL wallet build does not, so that cold validation is left out of the
+RocksDB wallet and combined seconds. The wallet flush and the cold reopens
+stay, since the PostgreSQL `CHECKPOINT` does the matching durability work.
+`build_comparison.excluded_postgres_fresh_validation_seconds` and
+`excluded_rocksdb_wallet_cold_validation_seconds` record the left-out times,
+and `rocksdb_canonical_publication_mode` the baseline's mode. The build gate
+compares `combined_seconds` with the lifecycle's `total_seconds` less its
+wallet cold validation (`combined-canonical-plus-wallet-seconds`) and passes
+at 4 times or less.
+
+After the durable `CHECKPOINT`, the build runs `VACUUM (FREEZE)` on its tables
+and a second `CHECKPOINT`, outside the compared build. The build loads the
+chain in one transaction, so insert-triggered autovacuum would otherwise
+vacuum its large tables later, on the database CPUs that attach runs measure.
+Every database copy then starts with frozen, all-visible pages.
+`timings.post_build_vacuum_seconds` and
+`build_comparison.excluded_postgres_post_build_vacuum_seconds` record its
+time.
+
+`size_comparison` reports canonical, wallet, and combined bytes with and
+without WAL, for a full-fixture bulk build only. PostgreSQL WAL is the WAL
+crash recovery needs after the post-build `CHECKPOINT`: the whole segments
+from the one holding the checkpoint's redo point
+(`pg_control_checkpoint()`) through the one holding the current insert
+position. RocksDB WAL is the stores' `*.log` files. The size gate compares
+PostgreSQL relations plus recovery WAL with both RocksDB stores, WAL files
+included (`combined-relations-plus-recovery-wal-bytes`), and passes below 2
+times. `pg_wal_directory_bytes` reports every file in `pg_wal`, including the
+recycled segments that `min_wal_size` and `max_wal_size` keep, and is not
+gated; reading it needs superuser or `pg_monitor`.
+
+Both gates need the durable `CHECKPOINT`, which needs superuser or
+`pg_checkpoint`. Without it the build has not written its pages, and
+`durable_checkpoint_performed` is `false`; the run then leaves
+`build_time_ratio_vs_rocksdb` and `storage_size_ratio_vs_rocksdb` unset. The
+recovery WAL belongs to the whole cluster, so keep the cluster idle apart from
+the benchmark while it measures.
+
+The PostgreSQL wallet schema is a provisional subset with 2 tables,
+`wallet_utxo` and `wallet_address_tx`. Every wallet ratio is therefore marked
+`wallet_comparison_provisional`, and
+`rocksdb_wallet_families_absent_in_postgres` names the RocksDB wallet families
+the PostgreSQL arm does not build. The combined ratios carry the same
+limitation, so `adr0004_gate_evaluation` marks `build_time_gate_provisional`
+and `storage_size_gate_provisional`. A provisional pass is not a verdict,
+because the PostgreSQL wallet does less work and stores less than RocksDB's. A
+miss stands, because a complete wallet only adds time and bytes.
+`all_baseline_gates_passed` is never `true` while a gate is provisional, and
+the canonical ratios (`build_comparison.canonical_ratio`,
+`size_comparison.canonical_ratio`) compare matched work.
+`client_memory.peak_live_utxo_entries` records the largest live unspent
+output set the benchmark client held while projecting the wallet.
+
+### Follow the tip on a built database
+
+A build run (`--tip-follow-blocks 0`) records the build, size, and streaming
+measurements and leaves a completed schema. Once its report validates, the
+command sets `schema_meta.build_report_validated`; a build whose report fails
+keeps a schema that attach runs refuse. An attach run continues that schema
+instead of building one: `--attach-build-fixture` names the fixture the build
+loaded, and `--fixture` names a tip fixture that starts at the next height and
+carries its own `canonical-replay-plan.json`. The attach run follows every
+tip-fixture block, half without readers and half with `--concurrent-readers`
+readers, under the same mempool churn as a single run. With
+`--streaming-start-height`, it then streams the build's range as
+[Stream a long range](#stream-a-long-range) describes.
+
+Before it writes anything, the attach run refuses a schema whose recorded
+build fixture manifest digest, first height, tip, sequence digest, schema
+version, stored module set (`--full-blocks`), or segment layout differs from
+the build fixture and flags. It also refuses a schema that is not completed
+and validated, which includes a copy another attach run already used. It seeds the
+commitment trees from the tip fixture's authenticated predecessor checkpoint
+and requires the build's tip checkpoint to hold the same tree sizes and
+frontiers. It requires the build's stored subtree roots to be the first roots
+the tip fixture lists for each pool, and stores only the roots that complete
+after the build tip. It reloads the live-tail blocks, the unspent wallet
+outputs, and the row totals. It waits until no `VACUUM` runs anywhere in the
+cluster, recording the wait in `attached_build.vacuum_wait_seconds`, and then
+takes the next writer term. The final validation reads
+the whole chain on a fresh connection and requires its digest to equal the
+build fixture digest extended by the tip blocks. `configuration.run_kind` is
+`attach`, `attached_build` names the build, and
+`validation.run_sequence_digest_hex` is the tip fixture's digest. Both run
+kinds record the build's `schema_meta.recorded_at` as
+`configuration.build_recorded_at_unix_micros`; a database copy keeps it, so it
+ties an attach run to the build it continued.
+
+Tip following defaults to 200 blocks, 100 per phase: from 100 samples the
+nearest-rank `p99` is a different sample than `max`. The commit gate compares
+the larger of the two phases' `max` with 2,000 ms
+(`tip_commit_gate_statistic`), and `tip_commit_p99_distinct_from_max` records
+whether both phases reached 100 samples. A pooled run that sets
+`--pooler-admin-database-url-env` records `SHOW CONFIG` and `SHOW VERSION`
+from the `PgBouncer` admin console in `pooler_settings`, and refuses a pooler
+not in `pool_mode = transaction`.
+
+### Keep finished phases
+
+Each run appends one JSON line per finished phase to `--phase-log`, which
+defaults to `<report>.phases.jsonl` beside `--report`, and syncs it before
+the next phase starts. A build run logs `build`, `footprint`,
+`fresh_validation`, and `range_streaming`; an attach run logs `attach`,
+`uncontended_tip_follow`, `contended_tip_follow`, `footprint`,
+`fresh_validation`, and `range_streaming`. `range_streaming` appears only when
+the run streams. A run that fails late keeps the lines of the phases it
+finished. The run refuses an existing phase log.
+
+### Run a campaign
+
+A campaign repeats one trial at least 3 times on one idle host, from one
+revision and image, with fixed resource limits. Every RocksDB container gets
+the same CPU and memory limits, the PostgreSQL client and database containers
+split those limits between them, and `PgBouncer` keeps its own fixed limits. Each trial
+runs the RocksDB build and one RocksDB stream per reader count, then, for
+every PostgreSQL major version, one build and, at each reader count, one
+direct and one pooled attach run that each stream at that reader count. The
+PostgreSQL runs compare against their trial's RocksDB reports, so the RocksDB
+runs come first; consecutive trials alternate which PostgreSQL version they
+build first.
+[Storage benchmark environment](../../deploy/storage-benchmark.md#run-a-segmented-postgresql-campaign)
+runs the same steps in Compose with pinned PostgreSQL 17 and 18 images.
+
+1. Capture the build fixture from height 1 and a tip fixture of at least 200
+   blocks that starts right after it, each with its replay plan:
+
+   ```bash
+   zinder-bench capture --network zcash-mainnet --json-rpc-addr "$node" \
+     --from-height 1 --to-height "$build_tip" --out "$fixture"
+   zinder-bench capture --network zcash-mainnet --json-rpc-addr "$node" \
+     --from-height "$((build_tip + 1))" --to-height "$tip" --out "$tip_fixture"
+   for dir in "$fixture" "$tip_fixture"; do
+     zinder-bench capture-canonical-fixture-checkpoints \
+       --fixture "$dir" --network zcash-mainnet --json-rpc-addr "$node"
+   done
+   ```
+
+2. Build the RocksDB stores from the build fixture, then stream the range once
+   per reader count:
+
+   ```bash
+   envelope=(--cpu-limit-cores 13.5 --memory-limit-bytes 25232932864)
+   provenance=(--software-revision "$revision" --trial-id "$trial"
+     --runner-id "$runner" --storage-class "$storage_class" --image-reference "$image")
+   zinder-bench rocksdb-storage-lifecycle --network zcash-mainnet \
+     --fixture "$fixture" --fixture-cache-policy warm \
+     --canonical-store "$rocksdb/canonical" --wallet-store "$rocksdb/wallet" \
+     "${envelope[@]}" "${provenance[@]}" \
+     --report "$results/$trial-rocksdb-build.json"
+
+   for readers in 4 16 32; do
+     zinder-bench rocksdb-compact-block-range \
+       --fixture "$fixture" --canonical-store "$rocksdb/canonical" \
+       --secondary-root "$rocksdb/streaming-$readers" --evict-page-cache \
+       --streaming-start-height 419200 --streaming-readers "$readers" --streaming-warm-up \
+       "${envelope[@]}" "${provenance[@]}" \
+       --report "$results/$trial-rocksdb-streaming-$readers.json"
+   done
+   ```
+
+3. Build each PostgreSQL major version once, on a cluster that serves only the
+   benchmark, with the RocksDB concurrency and client and database limits that
+   sum to the RocksDB container's:
+
+   ```bash
+   concurrency="$(jq '.resource_limits.block_prepare_concurrency' \
+     "$results/$trial-rocksdb-build.json")"
+   postgres_envelope=(--client-cpu-limit-cores 7.5 --client-memory-limit-bytes 16642998272
+     --database-cpu-limit-cores 6 --database-memory-limit-bytes 8589934592
+     --cpu-limit-cores 13.5 --memory-limit-bytes 25232932864)
+   zinder-bench postgres-segmented --fixture "$fixture" \
+     --database-url-env BUILD_DATABASE_URL --schema zinder_bench_segmented \
+     --tip-follow-blocks 0 --concurrent-readers 0 \
+     --block-prepare-concurrency "$concurrency" \
+     --rocksdb-baseline-report "$results/$trial-rocksdb-build.json" \
+     "${postgres_envelope[@]}" --database-image-reference "$postgres_image" \
+     --software-revision "$revision" --image-reference "$image" \
+     --trial-id "$trial" --fixture-cache-policy warm \
+     --runner-id "$runner" --storage-class "$storage_class" \
+     --report "$results/$trial-pg18-build.json"
+   ```
+
+4. For each reader count and mode, copy the build database while nothing is
+   connected to it, then attach to the copy and stream the build's range:
+
+   ```bash
+   psql "$admin_url" --command \
+     "CREATE DATABASE zinder_attach_pooled_16 TEMPLATE zinder_bench STRATEGY FILE_COPY"
+   zinder-bench postgres-segmented --fixture "$tip_fixture" \
+     --attach-build-fixture "$fixture" \
+     --database-url-env ATTACH_DATABASE_URL \
+     --reader-database-url-env ATTACH_POOLED_READER_URL \
+     --reader-mode pgbouncer-transaction \
+     --pooler-admin-database-url-env PGBOUNCER_ADMIN_URL \
+     --schema zinder_bench_segmented --concurrent-readers 16 \
+     --streaming-start-height 419200 --streaming-readers 16 \
+     --rocksdb-streaming-baseline-report "$results/$trial-rocksdb-streaming-16.json" \
+     --block-prepare-concurrency "$concurrency" \
+     --client-cpu-limit-cores 7.5 --client-memory-limit-bytes 16642998272 \
+     --database-cpu-limit-cores 6 --database-memory-limit-bytes 8589934592 \
+     --pooler-cpu-limit-cores 0.5 --pooler-memory-limit-bytes 536870912 \
+     --cpu-limit-cores 14 --memory-limit-bytes 25769803776 \
+     --database-image-reference "$postgres_image" \
+     --pooler-image-reference "$pgbouncer_image" \
+     --software-revision "$revision" --image-reference "$image" \
+     --trial-id "$trial" --fixture-cache-policy warm \
+     --runner-id "$runner" --storage-class "$storage_class" \
+     --report "$results/$trial-pg18-attach-pooled-16.json"
+   psql "$admin_url" --command "DROP DATABASE zinder_attach_pooled_16 WITH (FORCE)"
+   ```
+
+   A direct-reader run omits the reader URL, the pooler flags, and
+   `--pooler-image-reference`, uses `--reader-mode direct`, and has the
+   13.5-CPU total of the build. `PgBouncer` must forward the copy's database
+   name, for example with a wildcard database entry.
+
+5. List every report in a tab-separated ledger with the columns `trial_id`,
+   `role` (`rocksdb-build`, `rocksdb-streaming`, `postgres-build`, or
+   `postgres-attach`), and `report`, then validate it:
+
+   ```bash
+   scripts/validate-storage-benchmark-campaign.sh \
+     --segmented-campaign "$results/segmented-ledger.tsv" \
+     > "$results/segmented-campaign-summary.json"
+   ```
+
+   The validator first checks each PostgreSQL report alone, then rejects a
+   campaign with:
+
+   - fewer than 3 trials, a trial missing a role or repeating a
+     configuration, or trials that differ in PostgreSQL versions, attach
+     configurations, or RocksDB streaming reader counts;
+   - a reader count that a PostgreSQL version does not run both directly and
+     through `pgbouncer-transaction`;
+   - more than one revision, benchmark image, runner, build fixture, or tip
+     fixture;
+   - RocksDB reports without CPU and memory limits or with different limits, a
+     PostgreSQL report whose client and database limits together, or whose
+     runner limits without the pooler, differ from the RocksDB container's, or
+     client, database, or pooler limits that are missing or differ;
+   - a fixture cache policy that the RocksDB build and the PostgreSQL runs do
+     not share, a RocksDB build that is not `trusted-fresh`, or a RocksDB
+     stream that did not warm up;
+   - a database image that is not digest-pinned or differs within a version,
+     server settings that differ within a version, a pooled run without
+     recorded pooler settings and a digest-pinned pooler image, a direct run
+     that records a pooler, or pooler settings that differ;
+   - a build that did not compare against its trial's RocksDB build report or
+     whose RocksDB seconds are not that report's `total_seconds` less its
+     wallet cold validation, or a run whose stream did not compare against its trial's RocksDB stream
+     at the same reader count (both by SHA-256);
+   - a build with an unmeasured build or size gate, or an attach run without
+     readers, with fewer than 100 samples per phase, without a matched stream
+     at its reader count, or whose `build_recorded_at_unix_micros` is not its
+     trial's build of that version;
+   - overlapping runs, a PostgreSQL run that started before its trial's
+     RocksDB runs finished, an attach run that started before its build
+     finished, and a first PostgreSQL version that does not alternate.
+
+   The summary lists, per PostgreSQL version, each trial's build and size
+   ratios with the canonical build ratios, and per attach configuration the
+   commit latencies and streaming ratios. Each gate gets a verdict: `pass`,
+   `miss` when any trial missed, or `provisional-pass` for the build and size
+   gates while the wallet comparison is provisional.
+
 ## Report fields
 
 - `contract_identity`: exact benchmark report contract identity. The current identity is
   `benchmark-report`; missing or earlier identities are rejected.
 - `report_format_version`: machine-readable report contract version.
-  `canonical-replay-storage`, `rocksdb-canonical-fixture-replay`, and
-  `rocksdb-storage-lifecycle` reports all use version 1.
+  `canonical-replay-storage` and `rocksdb-canonical-fixture-replay` reports
+  use version 1, `rocksdb-storage-lifecycle` reports use version 2, and
+  `postgres-segmented-storage` reports use version 4.
 - `measurement_kind`: `rocksdb-canonical-fixture-replay`,
   `canonical-replay-storage`, or `rocksdb-storage-lifecycle`. The tagged shape
   prevents block-local replay evidence from acquiring placeholder lifecycle or

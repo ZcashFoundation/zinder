@@ -62,7 +62,7 @@ The default envelope is 10 CPU cores and 10 GiB of memory. Override together:
 
 The runner rejects limits above Docker's advertised capacity and derives source and preparation concurrency from the envelope and `ZINDER_NODE_MAX_RESPONSE_BYTES`. The CPU limit is a quota, not a reservation (Zebra shares the Docker engine and is not measured).
 
-Canonical construction uses `cadence-and-tip` tree-state checkpoint coverage by default, matching fresh ingest with `explicit` coverage; set `ZINDER_STORAGE_LIFECYCLE_TREE_STATE_CHECKPOINT_COVERAGE=every-block` to measure dense construction before `READY`. Publication uses the fresh writer's authenticated evidence by default (`trusted-fresh`, where `canonical_cold_validation_seconds` is zero); set `ZINDER_STORAGE_LIFECYCLE_CANONICAL_PUBLICATION_MODE=cold-certified` to measure a full prepublication scan. Both modes reopen the published store before stopping the timer, and report format version 5 records both choices in `resource_limits`.
+Canonical construction uses `cadence-and-tip` tree-state checkpoint coverage by default, matching fresh ingest with `explicit` coverage; set `ZINDER_STORAGE_LIFECYCLE_TREE_STATE_CHECKPOINT_COVERAGE=every-block` to measure dense construction before `READY`. Publication uses the fresh writer's authenticated evidence by default (`trusted-fresh`, where `canonical_cold_validation_seconds` is zero); set `ZINDER_STORAGE_LIFECYCLE_CANONICAL_PUBLICATION_MODE=cold-certified` to measure a full prepublication scan. Both modes reopen the published store before stopping the timer, and report format version 2 records both choices in `resource_limits`.
 
 ## State and cleanup
 
@@ -78,10 +78,10 @@ docker volume rm \
 
 The runner validates the report with `scripts/validate-rocksdb-storage-lifecycle-report.sh`, rejecting evidence unless:
 
-- schema, replay, digest, and report versions match (format v5 for current runs, with a v4 branch for archived reports);
+- schema, replay, digest, and report versions match (report format 2, from a Zebra node source, with no stored raw blobs and one tree-hashing worker);
 - canonical `READY` covers heights `1..=tip`, matches the required tree-state checkpoint count (with zero `canonical_cold_validation_seconds` under `trusted-fresh`), and survives a cold reopen;
 - wallet `READY` matches the canonical epoch, event, tip, sequence digest, block count, and transaction count, and both pass final cold admission;
 - wallet row counts, projection digest, UTXO commitment, and undo depth agree;
 - build sorters and reorg suffixes stay within memory/temp-file ceilings with zero historical prevout or cold-validation random reads;
-- phase durations are non-negative and ordered, and provenance fields are set;
+- phase durations and canonical preparation stages are non-negative, phases are ordered, each store's WAL file bytes fit inside its physical bytes, and provenance fields are set;
 - the cgroup v2 resource observer covers the full window with child exit `0` and memory peaks within limit.
