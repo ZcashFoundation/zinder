@@ -1479,7 +1479,9 @@ ascending compact-block range, from a start height (Sapling activation,
 419,200 on Mainnet) to the store tip, with no writer running. Both engines
 stream the same range with the same reader count and chunk size, and fold
 every returned block into the same output digest, so the ratio compares
-identical work.
+identical work. Every reader's time runs from one start shared by all
+readers, taken when they are released together, so a reader that waits for
+a worker thread counts that wait against its rate.
 
 ```bash
 zinder-bench rocksdb-compact-block-range \

@@ -9,7 +9,7 @@
 
 use std::future::Future;
 use std::num::NonZeroU32;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use serde::Serialize;
@@ -174,16 +174,17 @@ pub async fn run_range_streaming<R: RangeChunkReader>(
             readers.len()
         )));
     }
-    let barrier = Arc::new(Barrier::new(readers.len()));
-    let started = Instant::now();
+    let start_gate = StartGate {
+        barrier: Arc::new(Barrier::new(readers.len())),
+        started: Arc::new(OnceLock::new()),
+    };
     let mut handles = Vec::with_capacity(readers.len());
     for (worker_index, reader) in (0_u32..).zip(readers) {
-        let start_gate = Arc::clone(&barrier);
         handles.push(tokio::spawn(stream_one_reader(
             plan,
             worker_index,
             reader,
-            start_gate,
+            start_gate.clone(),
         )));
     }
     let mut outcomes = Vec::with_capacity(handles.len());
@@ -206,17 +207,38 @@ pub async fn run_range_streaming<R: RangeChunkReader>(
     if let Some(error) = first_error {
         return Err(error);
     }
-    summarize(plan, started.elapsed().as_secs_f64(), &outcomes)
+    let wall_clock_seconds = outcomes
+        .iter()
+        .map(|outcome| outcome.result.elapsed_seconds)
+        .fold(0.0, f64::max);
+    summarize(plan, wall_clock_seconds, &outcomes)
+}
+
+/// Releases every reader together and records the one instant all of their
+/// timers start from.
+#[derive(Clone)]
+struct StartGate {
+    barrier: Arc<Barrier>,
+    started: Arc<OnceLock<Instant>>,
+}
+
+impl StartGate {
+    /// Waits for every reader, then returns the instant the first released
+    /// reader observed. A reader the scheduler polls later still times from
+    /// that instant, so its wait for a worker counts against its throughput.
+    async fn open(&self) -> Instant {
+        self.barrier.wait().await;
+        *self.started.get_or_init(Instant::now)
+    }
 }
 
 async fn stream_one_reader<R: RangeChunkReader>(
     plan: RangeStreamingPlan,
     worker_index: u32,
     mut reader: R,
-    start_gate: Arc<Barrier>,
+    start_gate: StartGate,
 ) -> Result<ReaderOutcome, BenchError> {
-    start_gate.wait().await;
-    let started = Instant::now();
+    let started = start_gate.open().await;
     let mut digest = CompactBlockRangeOutputDigest::starting_at(plan.start_height);
     let mut fetched_bytes = 0_u64;
     let mut chunk_latencies_ms = Vec::new();
@@ -411,6 +433,57 @@ mod tests {
         assert!(summary.readers.iter().all(|reader| reader.chunk_count == 3));
         assert_eq!(summary.chunk_latencies_ms.sample_count, 9);
         assert!(summary.per_reader_blocks_per_second_mean > 0.0);
+        Ok(())
+    }
+
+    /// Returns every chunk immediately after blocking its thread, so on a
+    /// current-thread runtime one reader finishes before the next is polled.
+    struct BlockingReader;
+
+    const BLOCKING_CHUNK: std::time::Duration = std::time::Duration::from_millis(15);
+
+    impl RangeChunkReader for BlockingReader {
+        fn read_chunk(
+            &mut self,
+            range: BlockHeightRange,
+        ) -> impl Future<Output = Result<RangeChunk, BenchError>> + Send {
+            std::thread::sleep(BLOCKING_CHUNK);
+            let blocks = (range.start.value()..=range.end.value())
+                .map(|height| block(height, 0))
+                .collect();
+            std::future::ready(Ok(RangeChunk {
+                blocks,
+                fetched_bytes: 0,
+            }))
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_reader_polled_late_times_from_the_common_start() -> Result<(), BenchError> {
+        let summary = run_range_streaming(plan(2)?, vec![BlockingReader, BlockingReader]).await?;
+        let one_reader_work = BLOCKING_CHUNK.as_secs_f64() * 3.0;
+        let mut elapsed: Vec<f64> = summary
+            .readers
+            .iter()
+            .map(|reader| reader.elapsed_seconds)
+            .collect();
+        elapsed.sort_by(f64::total_cmp);
+        assert!(
+            elapsed
+                .first()
+                .is_some_and(|first| *first >= one_reader_work)
+        );
+        assert!(
+            elapsed
+                .last()
+                .is_some_and(|last| *last >= 2.0 * one_reader_work),
+            "the reader that waited for the first must count that wait: {elapsed:?}"
+        );
+        assert!(
+            elapsed
+                .last()
+                .is_some_and(|last| (last - summary.wall_clock_seconds).abs() < 1e-12)
+        );
         Ok(())
     }
 
