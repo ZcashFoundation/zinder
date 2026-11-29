@@ -27,7 +27,10 @@ use crate::{
         BlockHashChunkCache, decode_only_control, require_exact_column_families,
         validate_resource_budget, wallet_column_family_descriptors,
     },
-    transition::{plan_projection_advance, publish_control_only, publish_projection_advance},
+    transition::{
+        plan_projection_advance, publish_control_only, publish_projection_advance,
+        validate_transition_logical_byte_limit,
+    },
 };
 
 /// One wallet primary whose rows project a settled canonical prefix.
@@ -338,12 +341,18 @@ impl RocksDbWalletFencedStore {
     ///    the view's visible tip with their undo rows. Immediately before its
     ///    write, the writer must still admit the view's event.
     ///
+    /// After the READY write the retention is renewed once more, which proves
+    /// the writer kept the event across the write. If that renewal fails, the
+    /// store is already READY and the call fails with
+    /// [`RocksDbWalletError::ReadyHandoffRetentionLapsed`].
+    ///
     /// The returned store is READY and follows canonical events from that
-    /// event, whose retention `authority` still holds. A refusal leaves the
-    /// store FENCED at the last completed step.
+    /// event, whose retention `authority` still holds. Any other refusal
+    /// leaves the store FENCED at the last completed step.
     ///
     /// Both limits in `options` bind every transition, including the final
-    /// one and a READY publication that writes only the control record. A
+    /// one, the undo-depth change, and a READY publication that writes only
+    /// the control record; an invalid limit is refused before any write. A
     /// canonical unsettled suffix longer than
     /// [`WalletFenceAdvanceOptions::max_transition_blocks`] fails with
     /// [`RocksDbWalletError::ReadyHandoffExceedsTransitionBlocks`] before any
@@ -361,6 +370,7 @@ impl RocksDbWalletFencedStore {
         Authority: WalletReadyHandoffAuthority + ?Sized,
     {
         self.require_current()?;
+        validate_transition_logical_byte_limit(options.max_transition_logical_bytes)?;
         let canonical_ready = canonical_store.wallet_projection_ready_evidence();
         let source = canonical_source_identity(&canonical_ready);
         let settled_tip = source.settled_tip();
@@ -378,7 +388,7 @@ impl RocksDbWalletFencedStore {
         }
         let writer_window = authority.reorg_window_blocks()?;
         if writer_window > self.control.supported_reorg_depth {
-            self.raise_supported_reorg_depth(writer_window)?;
+            self.raise_depth_within(writer_window, options.max_transition_logical_bytes)?;
         }
         if unsettled_blocks > self.control.supported_reorg_depth {
             return Err(RocksDbWalletError::ReadyHandoffExceedsUndoDepth {
@@ -399,6 +409,14 @@ impl RocksDbWalletFencedStore {
             });
         }
         let ready_evidence = self.publish_ready(canonical_store, source, options, authority)?;
+        // A renewal of the same lease generation fails once the lease has
+        // expired or been reclaimed, so success proves the writer retained
+        // the event across the READY write.
+        authority.renew_retention().map_err(|source| {
+            RocksDbWalletError::ReadyHandoffRetentionLapsed {
+                source: Box::new(source),
+            }
+        })?;
         let block_hash_cache = BlockHashChunkCache::for_bounded_open(&self.bounded_open);
         Ok(RocksDbWalletStore {
             bounded_open: self.bounded_open,
@@ -506,6 +524,18 @@ impl RocksDbWalletFencedStore {
         &mut self,
         supported_reorg_depth: u32,
     ) -> Result<(), RocksDbWalletError> {
+        self.raise_depth_within(
+            supported_reorg_depth,
+            WalletFenceAdvanceOptions::DEFAULT_TRANSITION_LOGICAL_BYTES,
+        )
+    }
+
+    /// Raises the undo depth with its control publication held to `max_logical_bytes`.
+    fn raise_depth_within(
+        &mut self,
+        supported_reorg_depth: u32,
+        max_logical_bytes: NonZeroU64,
+    ) -> Result<(), RocksDbWalletError> {
         self.require_current()?;
         if supported_reorg_depth == self.control.supported_reorg_depth {
             return Ok(());
@@ -523,7 +553,7 @@ impl RocksDbWalletFencedStore {
             &self.bounded_open,
             &self.control,
             &next_control,
-            WalletFenceAdvanceOptions::DEFAULT_TRANSITION_LOGICAL_BYTES,
+            max_logical_bytes,
         );
         self.mark_stale_on_unconfirmed(published)?;
         self.control = next_control;

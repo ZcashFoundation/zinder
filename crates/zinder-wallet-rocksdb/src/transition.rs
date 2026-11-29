@@ -1081,7 +1081,7 @@ fn validate_reorg_event_shape(
     Ok(())
 }
 
-fn validate_transition_logical_byte_limit(
+pub(crate) fn validate_transition_logical_byte_limit(
     max_logical_bytes: NonZeroU64,
 ) -> Result<u64, RocksDbWalletError> {
     let requested_bytes = max_logical_bytes.get();

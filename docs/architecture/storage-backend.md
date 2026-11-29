@@ -328,14 +328,18 @@ then advances to the view's settled tip, renewing that retention after each
 step. One more transition applies the unsettled blocks through the view's
 visible tip with their undo rows and records the view's epoch, tip, and chain
 event. Immediately before that write, the writer must still retain the event
-and record the same tip for its epoch, so following can resume from it. The
-READY store then follows canonical events, and its evidence (projection
+and record the same tip for its epoch, so following can resume from it. After
+the write, the retention is renewed once more; an expired or reclaimed lease
+cannot be renewed, so success proves the writer kept the event across the
+write, and a failure is reported as `ReadyHandoffRetentionLapsed` on a store
+that is already READY. The READY store then follows canonical events, and its evidence (projection
 digest and accumulator, row counts, UTXO summary, undo rows, and source
 position) equals a READY build at the same canonical fence. The RocksDB files
 themselves can differ.
 
-The caller's block and logical-byte limits bind that last transition too,
-including when it writes only the control record. An unsettled suffix longer
+The caller's block and logical-byte limits bind that last transition and the
+undo-depth change too, including when either writes only the control record,
+and an invalid limit is refused before any write. An unsettled suffix longer
 than the block limit, or deeper than the undo depth the store can adopt, is
 refused before any step. A write whose readback does not confirm it fails with
 `PublicationUnconfirmed`: the store may already hold the new state, so the

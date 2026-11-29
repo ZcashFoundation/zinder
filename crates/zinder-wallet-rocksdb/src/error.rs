@@ -177,6 +177,15 @@ pub enum RocksDbWalletError {
         "this FENCED wallet handle saw an unconfirmed publication and may lag the durable store; drop it and reopen the wallet store"
     )]
     FencedHandleStale,
+    /// The READY write landed, but the writer's retention of its event lapsed.
+    #[error(
+        "the wallet store is now READY, but the canonical writer's retention of its event could not be renewed after the READY write, so the writer may have pruned history the wallet follows from; reopen the store for following, and rebuild it if following reports an expired event cursor"
+    )]
+    ReadyHandoffRetentionLapsed {
+        /// Renewal failure observed after the READY write.
+        #[source]
+        source: Box<Self>,
+    },
     /// The current canonical writer did not admit a READY handoff.
     #[error(
         "the current canonical writer does not admit the READY handoff: {reason}; the wallet stays FENCED"

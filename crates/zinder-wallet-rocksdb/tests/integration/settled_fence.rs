@@ -1460,6 +1460,150 @@ fn a_handoff_against_a_superseded_writer_is_refused_before_any_step() -> TestRes
     Ok(())
 }
 
+#[test]
+fn a_retention_lost_across_the_ready_write_is_reported_on_the_ready_store() -> TestResult {
+    for reclaim in [false, true] {
+        let temporary = TempDir::new()?;
+        let canonical = followed_canonical(&temporary, "canonical", 0, u32::MAX)?;
+        let wallet_path = temporary.path().join("wallet");
+        let fenced = build_wallet_at_settled_fence(
+            &canonical,
+            &wallet_path,
+            options(),
+            BlockHeight::new(9),
+        )?
+        .store;
+        // The retention expires or is reclaimed after admission, before the
+        // READY write.
+        let mut authority = LapsingAfterAdmission {
+            inner: writer_authority(&canonical),
+            writer: &canonical,
+            reclaim,
+        };
+        assert!(
+            matches!(
+                fenced.advance_to_ready(&canonical, advance_options(2)?, &mut authority),
+                Err(RocksDbWalletError::ReadyHandoffRetentionLapsed { .. })
+            ),
+            "reclaim={reclaim}"
+        );
+        // The READY write landed; the error says so instead of hiding it.
+        assert_eq!(
+            open_following(&wallet_path)?
+                .ready_evidence()
+                .source_position
+                .tip,
+            canonical.ready_evidence().visible_tip
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn the_undo_depth_binding_holds_to_the_logical_byte_limit() -> TestResult {
+    let temporary = TempDir::new()?;
+    let canonical = followed_canonical_with_window(&temporary, "canonical", 3)?;
+    let wallet_path = temporary.path().join("wallet");
+    drop(build_wallet_at_settled_fence(
+        &canonical,
+        &wallet_path,
+        options_with_depth(1),
+        BlockHeight::new(4),
+    )?);
+    for (limit, refused_as_invalid) in [
+        (NonZeroU64::MIN, false),
+        (
+            NonZeroU64::new(
+                zinder_wallet_rocksdb::MAX_WALLET_PROJECTION_TRANSITION_LOGICAL_BYTES + 1,
+            )
+            .ok_or("zero bytes")?,
+            true,
+        ),
+    ] {
+        let limited = WalletFenceAdvanceOptions {
+            max_transition_logical_bytes: limit,
+            ..advance_options(4)?
+        };
+        let refusal = open_fenced(&wallet_path, &canonical)?.advance_to_ready(
+            &canonical,
+            limited,
+            &mut writer_authority(&canonical),
+        );
+        if refused_as_invalid {
+            assert!(matches!(
+                refusal,
+                Err(RocksDbWalletError::InvalidTransitionLogicalByteLimit { .. })
+            ));
+        } else {
+            assert!(matches!(
+                refusal,
+                Err(RocksDbWalletError::TransitionLogicalByteLimit { .. })
+            ));
+        }
+        assert_eq!(
+            open_fenced(&wallet_path, &canonical)?.supported_reorg_depth(),
+            1
+        );
+    }
+    Ok(())
+}
+
+/// Loses the retention right after admission: by expiry and pruning, or by
+/// another acquisition that reclaims the lease identity.
+struct LapsingAfterAdmission<'writer> {
+    inner: RocksDbCanonicalHandoffAuthority<'writer>,
+    writer: &'writer RocksDbCanonicalStore,
+    reclaim: bool,
+}
+
+impl WalletReadyHandoffAuthority for LapsingAfterAdmission<'_> {
+    fn reorg_window_blocks(&mut self) -> Result<u32, RocksDbWalletError> {
+        self.inner.reorg_window_blocks()
+    }
+    fn retain_event(
+        &mut self,
+        network: Network,
+        source: WalletCanonicalSourceIdentity,
+    ) -> Result<(), RocksDbWalletError> {
+        self.inner.retain_event(network, source)
+    }
+    fn renew_retention(&mut self) -> Result<(), RocksDbWalletError> {
+        self.inner.renew_retention()
+    }
+    fn admit_ready(
+        &mut self,
+        network: Network,
+        source: WalletCanonicalSourceIdentity,
+    ) -> Result<(), RocksDbWalletError> {
+        self.inner.admit_ready(network, source)?;
+        let store_error = |source| RocksDbWalletError::ReadyHandoffRetention { source };
+        let lease =
+            self.inner
+                .retention_lease()
+                .ok_or(RocksDbWalletError::ReadyHandoffNotAdmitted {
+                    reason: "admission left no retention lease",
+                })?;
+        let now = UnixTimestampMillis::now();
+        if self.reclaim {
+            self.writer
+                .acquire_projection_build_lease(
+                    zinder_store::ProjectionBuildLease::new(
+                        lease.id(),
+                        lease.anchor(),
+                        lease.expires_at(),
+                    ),
+                    now,
+                )
+                .map_err(store_error)?;
+        } else {
+            self.writer
+                .release_projection_build_lease(lease)
+                .map_err(store_error)?;
+        }
+        Ok(())
+    }
+}
+
 /// Reports a writer window other than the store's own, delegating the rest.
 struct ShallowWindow<'writer>(RocksDbCanonicalHandoffAuthority<'writer>, u32);
 

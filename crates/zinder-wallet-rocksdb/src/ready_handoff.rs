@@ -26,6 +26,9 @@ use crate::RocksDbWalletError;
 /// 3. [`Self::renew_retention`] runs after every settled step.
 /// 4. [`Self::admit_ready`] runs immediately before the READY write and must
 ///    prove that the writer still admits that event.
+/// 5. [`Self::renew_retention`] runs once more after the READY write. It must
+///    fail when the retention lapsed or was replaced since the last renewal,
+///    so its success proves the writer kept the event across the write.
 ///
 /// Any refusal leaves the wallet FENCED. The retention stays held after the
 /// handoff; the caller releases it or keeps it as following's retention.
@@ -41,6 +44,9 @@ pub trait WalletReadyHandoffAuthority {
     ) -> Result<(), RocksDbWalletError>;
 
     /// Renews the retention that [`Self::retain_event`] acquired.
+    ///
+    /// Renewal fails when that retention expired or was replaced since it was
+    /// last acquired or renewed.
     fn renew_retention(&mut self) -> Result<(), RocksDbWalletError>;
 
     /// Proves that the current writer still admits `source`'s event.
