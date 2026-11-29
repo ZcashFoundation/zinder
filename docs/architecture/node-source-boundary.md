@@ -205,10 +205,6 @@ start, and readiness reports `node_capability_missing`. A node without
 `historical_block_bodies` can still follow an existing READY store when its
 earliest retained height reaches the store's recovery floor; see
 [Chain ingestion](chain-ingestion.md#what-ingest-checks-before-it-writes).
-Ingest keeps that evidence per configured endpoint, so one endpoint address
-must reach one node backend. A proxy that spreads one address over an archive
-and a pruned backend is unsupported; behind one, a shortfall is found at the
-next due sample rather than before the commit it would have refused.
 
 A reader that broadcasts verifies each node on first contact instead:
 

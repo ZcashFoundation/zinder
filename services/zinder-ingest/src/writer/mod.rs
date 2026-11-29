@@ -5,7 +5,7 @@ pub(crate) mod control;
 pub(crate) mod follow;
 pub(crate) mod ingest_control;
 
-use std::{ffi::OsString, path::PathBuf, sync::Arc};
+use std::{ffi::OsString, path::PathBuf, sync::Arc, time::Duration};
 
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -238,7 +238,10 @@ where
         return Ok(store);
     }
     cancel
-        .run_until_cancelled(require_archive_construction_source(source))
+        .run_until_cancelled(require_archive_construction_source(
+            source,
+            config.construction.request_timeout,
+        ))
         .await
         .ok_or(CanonicalWriterError::Cancelled)??;
     construct_fresh_store(
@@ -258,13 +261,21 @@ where
 /// build a store. This check holds the rule for every caller that reaches
 /// construction, runtime admission or not: a pruned node, a contradictory
 /// report, and a node that reports no storage mode are all refused.
+///
+/// The read is bounded by `request_timeout`, and a read that times out fails
+/// like an unavailable node.
 async fn require_archive_construction_source<Source>(
     source: &Source,
+    request_timeout: Duration,
 ) -> Result<(), CanonicalWriterError>
 where
     Source: NodeSource,
 {
-    let storage_mode = source.fetch_storage_mode().await?;
+    let storage_mode = tokio::time::timeout(request_timeout, source.fetch_storage_mode())
+        .await
+        .map_err(|_| SourceError::NodeUnavailable {
+            reason: format!("node storage-mode read exceeded {request_timeout:?}"),
+        })??;
     if storage_mode == zinder_source::NodeStorageMode::Archive {
         Ok(())
     } else {
@@ -1664,6 +1675,65 @@ mod tests {
         async fn tip_id(&self) -> Result<BlockId, SourceError> {
             GenesisSource.tip_id().await
         }
+    }
+
+    /// A storage-mode read that never answers fails admission at the
+    /// configured request timeout, as an unavailable node.
+    #[tokio::test]
+    async fn an_unanswered_archive_check_times_out_as_an_unavailable_node()
+    -> Result<(), Box<dyn Error>> {
+        let activations = Arc::new(sample_regtest_upgrade_activations());
+        let directory = tempfile::tempdir()?;
+        let config = CanonicalWriterConfig {
+            storage_path: directory.path().join("canonical"),
+            resource_budget: zinder_store::RocksDbResourceBudget::for_local_tests(),
+            construction: CanonicalConstructionConfig::for_local_tests(
+                Duration::from_millis(50),
+                Arc::clone(&activations),
+            ),
+            checkpoint_height: None,
+            raw_blob_retention: zinder_store::RawBlobRetention::None,
+            reorg_window_blocks: 100,
+            tree_state_checkpoint_selection: None,
+            follow: CanonicalFollowConfig {
+                request_timeout: Duration::from_secs(1),
+                poll_interval: Duration::from_millis(1),
+                lag_threshold_blocks: 0,
+                target_height: None,
+                event_retention_window: None,
+                event_retention_check_interval: Duration::from_secs(1),
+                mempool_ready_gate: None,
+                max_replacement_bytes: crate::DEFAULT_MAX_REPLACEMENT_BYTES,
+                node_failover: None,
+                retained_history_check_interval: None,
+            },
+        };
+        let readiness =
+            zinder_runtime::ComposedReadiness::new(zinder_runtime::Readiness::default(), &[]);
+
+        let admission = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::admit_canonical_store(
+                &SilentStorageSource,
+                Arc::clone(&activations),
+                &config,
+                &readiness,
+                &tokio_util::sync::CancellationToken::new(),
+            ),
+        )
+        .await?;
+
+        assert!(
+            matches!(
+                admission,
+                Err(CanonicalWriterError::Source(
+                    SourceError::NodeUnavailable { .. }
+                ))
+            ),
+            "{:?}",
+            admission.err()
+        );
+        Ok(())
     }
 
     /// Shutdown ends admission while the archive check waits on a node that

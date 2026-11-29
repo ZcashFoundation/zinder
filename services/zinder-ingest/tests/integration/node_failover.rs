@@ -79,6 +79,9 @@ type ProbeGate = (Arc<tokio::sync::Semaphore>, u32);
 /// The call that hands a permit out, and where.
 type PermitRelease = (FinalCall, Arc<tokio::sync::Semaphore>);
 
+/// The block read that waits, and the permits it waits for.
+type BlockReadGate = (BlockHeight, Arc<tokio::sync::Semaphore>);
+
 /// A node endpoint with switchable faults over a parseable fixture chain.
 #[derive(Clone)]
 struct FailoverEndpoint {
@@ -114,6 +117,11 @@ struct FailoverEndpoint {
     probe_waits_for: Arc<Mutex<Option<ProbeGate>>>,
     /// Hands one permit out as the named call returns.
     releases_after: Arc<Mutex<Option<PermitRelease>>>,
+    /// The block read at this height waits for a permit before it answers.
+    block_read_gate: Arc<Mutex<Option<BlockReadGate>>>,
+    /// Cancels the token as the storage-mode read with this count answers,
+    /// a passing answer included.
+    cancel_on_storage_read: Arc<Mutex<Option<(usize, CancellationToken)>>>,
     ready: Arc<AtomicBool>,
 }
 
@@ -148,6 +156,8 @@ impl FailoverEndpoint {
             block_read_since_storage: Arc::new(AtomicBool::new(false)),
             probe_waits_for: Arc::new(Mutex::new(None)),
             releases_after: Arc::new(Mutex::new(None)),
+            block_read_gate: Arc::new(Mutex::new(None)),
+            cancel_on_storage_read: Arc::new(Mutex::new(None)),
             ready: Arc::new(AtomicBool::new(true)),
         })
     }
@@ -230,7 +240,13 @@ impl NodeSource for FailoverEndpoint {
         self.answer().await?;
         // A real read waits on the network, so other tasks run first.
         tokio::task::yield_now().await;
-        self.storage_reads.fetch_add(1, Ordering::SeqCst);
+        let read = self.storage_reads.fetch_add(1, Ordering::SeqCst) + 1;
+        let cancel_on = self.cancel_on_storage_read.lock().clone();
+        if let Some((at, cancel)) = cancel_on
+            && at == read
+        {
+            cancel.cancel();
+        }
         if self.block_read_since_storage.swap(false, Ordering::SeqCst)
             && self.fail_storage_after_block_read.load(Ordering::SeqCst)
         {
@@ -281,6 +297,17 @@ impl NodeSource for FailoverEndpoint {
         }
         let block = self.chain.fetch_block_at(height).await;
         self.release_after(FinalCall::Block(height));
+        let gate = self.block_read_gate.lock().clone();
+        if let Some((at, permits)) = gate
+            && at == height
+        {
+            let _opened = permits
+                .acquire()
+                .await
+                .map_err(|_| SourceError::NodeUnavailable {
+                    reason: "block gate closed".to_owned(),
+                })?;
+        }
         let mut prune_on_read = self.prune_on_block_read.lock();
         if let Some((at, pruned)) = *prune_on_read
             && at == height
@@ -2412,6 +2439,13 @@ async fn the_last_sample_follows_the_control_drain() -> TestResult {
         FinalCall::Block(BlockHeight::new(LONG_STORE_TIP + 1)),
         Arc::clone(&block_nine_read),
     ));
+    // Block 9's read, and so its preparation, finishes only once the write
+    // is queued, so the drain after preparation always applies it.
+    let write_queued = Arc::new(tokio::sync::Semaphore::new(0));
+    *node.block_read_gate.lock() = Some((
+        BlockHeight::new(LONG_STORE_TIP + 1),
+        Arc::clone(&write_queued),
+    ));
     let readiness = Readiness::default();
     let composed = ComposedReadiness::new(readiness.clone(), &[]);
     let cancel = CancellationToken::new();
@@ -2425,12 +2459,16 @@ async fn the_last_sample_follows_the_control_drain() -> TestResult {
     let (canonical, commands) = zinder_ingest::canonical_control_channel();
     let prune_during_the_drain = async {
         let _read = block_nine_read.acquire().await;
-        // Queued while block 9 is prepared, so the drain applies it.
-        let _reply = canonical
-            .release_projection_build_lease(
-                zinder_proto::v1::ingest::CanonicalProjectionBuildLease::default(),
-            )
-            .await;
+        let mut write = Box::pin(canonical.release_projection_build_lease(
+            zinder_proto::v1::ingest::CanonicalProjectionBuildLease::default(),
+        ));
+        // The first poll queues the write; the request then waits for its
+        // reply, which only the drain sends.
+        let queued = tokio::time::timeout(Duration::ZERO, &mut write)
+            .await
+            .is_err();
+        write_queued.add_permits(1);
+        let _reply = write.await;
         *node.storage_mode.lock() = Ok(pruned_from(LONG_STORE_RECOVERY_FLOOR + 1));
         let held = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -2446,10 +2484,10 @@ async fn the_last_sample_follows_the_control_drain() -> TestResult {
         })
         .await;
         cancel.cancel();
-        held
+        (queued, held)
     };
 
-    let (follow_outcome, held) = tokio::join!(
+    let (follow_outcome, (queued, held)) = tokio::join!(
         tokio::time::timeout(
             Duration::from_secs(30),
             follow_canonical_tip_with_control(store, follower, commands),
@@ -2458,8 +2496,55 @@ async fn the_last_sample_follows_the_control_drain() -> TestResult {
     );
     let store = follow_outcome??;
     let held = held?;
+    assert!(queued, "the write was answered before the drain");
 
     assert_eq!(held.current_height, Some(LONG_STORE_TIP));
+    assert_eq!(
+        store.event_fence().visible_tip(),
+        block_id(&blocks, LONG_STORE_TIP)?
+    );
+    Ok(())
+}
+
+/// Shutdown during a passing last sample commits nothing.
+///
+/// The node cancels the writer while it answers the sample before block 9
+/// commits, with a horizon that covers the floor, so only the cancellation
+/// check between the sample and the commit keeps the fence at 8.
+#[tokio::test]
+async fn cancellation_during_a_passing_last_sample_keeps_the_fence() -> TestResult {
+    let PublishedStore {
+        blocks,
+        store,
+        _directory,
+    } = published_long_store().await?;
+    let node = pruned_endpoint_to(&blocks, 10, pruned_from(LONG_STORE_RECOVERY_FLOOR))?;
+    let readiness = ComposedReadiness::new(Readiness::default(), &[]);
+    let cancel = CancellationToken::new();
+    // Read 1 is the first due check; read 2 is the sample before block 9
+    // commits.
+    *node.cancel_on_storage_read.lock() = Some((2, cancel.clone()));
+    let follower = CanonicalFollower::new(
+        &node,
+        Arc::new(sample_regtest_upgrade_activations()),
+        checking_follow_config(10, Duration::from_hours(1)),
+        &readiness,
+        &cancel,
+    );
+
+    let store = tokio::time::timeout(
+        Duration::from_secs(30),
+        follow_canonical_tip(store, follower),
+    )
+    .await??;
+
+    assert_eq!(node.storage_reads.load(Ordering::SeqCst), 2);
+    assert!(
+        node.block_reads
+            .lock()
+            .contains(&BlockHeight::new(LONG_STORE_TIP + 1)),
+        "block 9 was never prepared"
+    );
     assert_eq!(
         store.event_fence().visible_tip(),
         block_id(&blocks, LONG_STORE_TIP)?

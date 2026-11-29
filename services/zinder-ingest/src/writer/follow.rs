@@ -80,11 +80,12 @@ pub struct CanonicalFollowConfig {
     /// Cadence of the retained-history check of the node the follower reads
     /// from. When present, the follower reads the node's storage mode before
     /// its first iteration, after every endpoint switch and failed source
-    /// read, whenever this interval has passed (a wait at the tip ends for
-    /// it, and work already in flight finishes first), and right before every
-    /// append or replacement commits unless the last passing sample reported
-    /// archive storage. It commits no chain updates while the node's retained
-    /// block bodies do not reach the store's recovery floor. `None` skips the
+    /// read, whenever this interval has passed since the last sample (a wait
+    /// at the tip ends for it, and work already in flight finishes first),
+    /// and right before every append or replacement commits, after the
+    /// queued control writes run, so every commit costs one storage-mode
+    /// read. It commits no chain updates while the node's retained block
+    /// bodies do not reach the store's recovery floor. `None` skips the
     /// check, for sources that report no storage mode.
     pub retained_history_check_interval: Option<Duration>,
 }
@@ -798,16 +799,8 @@ where
             Err(error) => return Err(error),
         };
         let (prepared, due_sample) = prepared;
-        if let Some(check) = retained_history.as_mut() {
-            if let Some(sample) = due_sample {
-                check.passed(sample);
-            }
-            if let FollowIteration::AtTip { observed_tip }
-            | FollowIteration::Append { observed_tip, .. }
-            | FollowIteration::Replacement { observed_tip, .. } = &prepared
-            {
-                check.observe_tip(observed_tip.height);
-            }
+        if let (Some(check), Some(sampled_at)) = (retained_history.as_mut(), due_sample) {
+            check.passed(sampled_at);
         }
 
         // Preparation is read-only. Shutdown at this boundary must preserve
@@ -824,12 +817,7 @@ where
         // an owner checkpoint, runs between the node's answer and the commit.
         let prepared = match prepared {
             iteration @ (FollowIteration::Append { .. } | FollowIteration::Replacement { .. })
-                if retained_history.as_ref().is_some_and(|check| {
-                    check.checks_before_commit(matches!(
-                        iteration,
-                        FollowIteration::Replacement { .. }
-                    ))
-                }) =>
+                if retained_history.is_some() =>
             {
                 let settled_tip = store.append_anchor()?.settled_tip();
                 match control
@@ -846,10 +834,10 @@ where
                     }) => FollowIteration::RetainedHistoryShortfall(shortfall),
                     Ok(RetainedHistorySample {
                         shortfall: None,
-                        passed,
+                        sampled_at,
                     }) => {
                         if let Some(check) = retained_history.as_mut() {
-                            check.passed(passed);
+                            check.passed(sampled_at);
                         }
                         iteration
                     }
@@ -1127,35 +1115,15 @@ fn store_recovery_floor(store: &RocksDbCanonicalStore, settled_tip: BlockId) -> 
 /// from.
 ///
 /// A node can prune past the store's recovery floor after it was admitted,
-/// so the follower checks it again on a cadence and after every switch, and
-/// commits nothing while a shortfall holds. The hold is not terminal: a
+/// so the follower checks it again on a cadence, after every switch, and
+/// before every commit, and commits no chain updates while a shortfall
+/// holds. The hold is not terminal: a
 /// later check that finds the floor covered, for example after the operator
 /// replaces the node, resumes following.
 struct RetainedHistoryCheck {
     interval: Duration,
     next_check: tokio::time::Instant,
     holding: Option<RetainedHistoryShortfall>,
-    /// Until when appends may reuse the last passing sample, which reported
-    /// archive storage: one interval after the sample was taken, never later.
-    ///
-    /// An archive keeps every body and starts pruning only by restarting in
-    /// pruned mode, which the next due check finds. A failed read, a switch,
-    /// a hold, and a tip below the last one observed clear the reuse, so a
-    /// node that went away and came back, or a different backend, is sampled
-    /// before its next commit. A replacement never reuses it. One configured
-    /// endpoint address is taken as one node backend; ADR-0006 decision 9
-    /// records that assumption.
-    archive_until: Option<tokio::time::Instant>,
-    /// Highest tip the node reported since the reuse last started.
-    last_observed_tip: Option<BlockHeight>,
-}
-
-/// A sample that found the floor covered.
-#[derive(Clone, Copy, Debug)]
-struct PassedSample {
-    archive: bool,
-    /// When the storage-mode read was sent.
-    sampled_at: tokio::time::Instant,
 }
 
 impl RetainedHistoryCheck {
@@ -1164,8 +1132,6 @@ impl RetainedHistoryCheck {
             interval,
             next_check: tokio::time::Instant::now(),
             holding: None,
-            archive_until: None,
-            last_observed_tip: None,
         }
     }
 
@@ -1179,37 +1145,11 @@ impl RetainedHistoryCheck {
 
     fn require_now(&mut self) {
         self.next_check = tokio::time::Instant::now();
-        self.clear_archive_reuse();
     }
 
-    fn clear_archive_reuse(&mut self) {
-        self.archive_until = None;
-        self.last_observed_tip = None;
-    }
-
-    /// Records the tip an iteration observed. A tip below an earlier one is
-    /// a change in what the node reports about itself, so it clears the
-    /// archive reuse.
-    fn observe_tip(&mut self, tip: BlockHeight) {
-        if self.last_observed_tip.is_some_and(|last| tip < last) {
-            self.clear_archive_reuse();
-            return;
-        }
-        self.last_observed_tip = Some(self.last_observed_tip.map_or(tip, |last| last.max(tip)));
-    }
-
-    /// Whether an append or replacement needs a sample taken right before
-    /// it commits. Only an append within the archive reuse window skips it.
-    fn checks_before_commit(&self, replacement: bool) -> bool {
-        replacement
-            || self
-                .archive_until
-                .is_none_or(|until| tokio::time::Instant::now() >= until)
-    }
-
-    fn passed(&mut self, sample: PassedSample) {
-        let valid_until = sample.sampled_at + self.interval;
-        self.archive_until = sample.archive.then_some(valid_until);
+    /// Records a sample that found the floor covered; the next due check
+    /// comes one interval after the sample was sent.
+    fn passed(&mut self, sampled_at: tokio::time::Instant) {
         if let Some(shortfall) = self.holding.take() {
             tracing::info!(
                 target: "zinder::ingest",
@@ -1218,7 +1158,7 @@ impl RetainedHistoryCheck {
                 "the node's retained block bodies reach the store's recovery floor again; following resumes"
             );
         }
-        self.next_check = valid_until;
+        self.next_check = sampled_at + self.interval;
     }
 
     /// Holds the writer on `shortfall` and publishes it as the writer's
@@ -1257,7 +1197,6 @@ impl RetainedHistoryCheck {
         }
         self.holding = Some(shortfall);
         self.next_check = tokio::time::Instant::now();
-        self.clear_archive_reuse();
     }
 }
 
@@ -1275,8 +1214,8 @@ enum RetainedHistoryGate {
 struct RetainedHistorySample {
     /// What keeps the writer from following, when anything does.
     shortfall: Option<RetainedHistoryShortfall>,
-    /// Whether the node reported archive storage, and when it was asked.
-    passed: PassedSample,
+    /// When the storage-mode read was sent.
+    sampled_at: tokio::time::Instant,
 }
 
 /// Reads the node's storage mode and returns the shortfall that keeps the
@@ -1320,24 +1259,22 @@ where
     };
     Ok(RetainedHistorySample {
         shortfall,
-        passed: PassedSample {
-            archive: storage_mode == zinder_source::NodeStorageMode::Archive,
-            sampled_at,
-        },
+        sampled_at,
     })
 }
 
 /// Prepares one follow iteration under the retained-history `gate`.
 ///
 /// A due check runs before any other read, so a node short of the floor is
-/// not read from, and its archive standing comes back with the iteration.
+/// not read from, and when it passes, the time it was sent comes back with
+/// the iteration.
 /// The check right before an append or replacement commits runs in the
 /// follow loop, after the control drain.
 async fn prepare_follow_iteration<Source>(
     store: &RocksDbCanonicalStore,
     follower: &CanonicalFollower<'_, Source>,
     gate: RetainedHistoryGate,
-) -> Result<(FollowIteration, Option<PassedSample>), CanonicalFollowError>
+) -> Result<(FollowIteration, Option<tokio::time::Instant>), CanonicalFollowError>
 where
     Source: NodeSource,
 {
@@ -1351,7 +1288,7 @@ where
     }
     Ok((
         read_follow_iteration(store, follower).await?,
-        Some(sample.passed),
+        Some(sample.sampled_at),
     ))
 }
 
@@ -2353,71 +2290,6 @@ fn record_fence_metrics(store: &RocksDbCanonicalStore, observed_tip: BlockId) {
             .value()
             .saturating_sub(fence.visible_tip().height.value()),
     ));
-}
-
-#[cfg(test)]
-mod retained_history_check_tests {
-    use super::*;
-
-    const INTERVAL: Duration = Duration::from_millis(50);
-
-    /// The archive reuse lasts one interval from the sample, however long
-    /// preparation took before the sample passed.
-    #[tokio::test(start_paused = true)]
-    async fn the_archive_reuse_window_is_measured_from_the_sample() {
-        let mut check = RetainedHistoryCheck::due_now(INTERVAL);
-        let sampled_at = tokio::time::Instant::now();
-        // Preparation takes most of the interval after the sample was sent.
-        tokio::time::advance(Duration::from_millis(40)).await;
-        check.passed(PassedSample {
-            archive: true,
-            sampled_at,
-        });
-        assert!(!check.checks_before_commit(false));
-        assert_eq!(check.gate(), RetainedHistoryGate::NotDue);
-
-        tokio::time::advance(Duration::from_millis(11)).await;
-        assert!(
-            check.checks_before_commit(false),
-            "the reuse outlived one interval from its sample"
-        );
-        assert_eq!(check.gate(), RetainedHistoryGate::Due);
-    }
-
-    /// A replacement, a tip below an earlier one, a failed read, and a
-    /// pruned sample each end the reuse.
-    #[tokio::test(start_paused = true)]
-    async fn the_archive_reuse_ends_on_any_change_the_follower_observes() {
-        let archive_now = || PassedSample {
-            archive: true,
-            sampled_at: tokio::time::Instant::now(),
-        };
-        let mut check = RetainedHistoryCheck::due_now(INTERVAL);
-        check.passed(archive_now());
-        assert!(check.checks_before_commit(true), "a replacement reused it");
-
-        check.observe_tip(BlockHeight::new(10));
-        check.observe_tip(BlockHeight::new(11));
-        assert!(!check.checks_before_commit(false));
-        check.observe_tip(BlockHeight::new(9));
-        assert!(
-            check.checks_before_commit(false),
-            "a tip regression kept it"
-        );
-
-        check.passed(archive_now());
-        check.require_now();
-        assert!(check.checks_before_commit(false), "a failed read kept it");
-
-        check.passed(PassedSample {
-            archive: false,
-            sampled_at: tokio::time::Instant::now(),
-        });
-        assert!(
-            check.checks_before_commit(false),
-            "a pruned sample started it"
-        );
-    }
 }
 
 #[cfg(test)]
