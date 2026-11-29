@@ -16,10 +16,11 @@ ConfigurationDirectoryMode=0750
 Environment=ZINDER_OPS__LISTEN_ADDR=127.0.0.1:9069
 EnvironmentFile=/etc/zinder/native/zinder.env
 # The materializer reports ready once it has recorded the view store's
-# manifest. The Explorer waits at most two minutes for that, then starts either
-# way and serves only its canonical methods without an admitted view store, as
-# the supervised presets do.
-ExecStartPre=/bin/sh -c 'waited=0; until /usr/local/bin/zinder healthcheck --ready --addr 127.0.0.1:9111 2>/dev/null || [ "$$waited" -ge 120 ]; do sleep 2; waited=$$((waited + 2)); done; exit 0'
+# manifest. The Explorer waits for that until a deadline 120 seconds out, then
+# starts either way and serves only its canonical methods without an admitted
+# view store, as the supervised presets do. No sleep crosses the deadline, so
+# the last probe overruns it by at most the probe's own 3-second timeout.
+ExecStartPre=/bin/sh -c 'deadline=$$(($$(date +%%s) + 120)); while ! /usr/local/bin/zinder healthcheck --ready --addr 127.0.0.1:9111 2>/dev/null; do remaining=$$((deadline - $$(date +%%s))); [ "$$remaining" -gt 0 ] || exit 0; [ "$$remaining" -lt 2 ] || remaining=2; sleep "$$remaining"; done'
 ExecStart=/usr/local/bin/zinder run explorer
 ExecStartPost=/bin/sh -c 'while kill -0 "$$MAINPID" 2>/dev/null; do /usr/local/bin/zinder healthcheck --ready 2>/dev/null && exit 0; sleep 2; done; exit 1'
 TimeoutStartSec=infinity

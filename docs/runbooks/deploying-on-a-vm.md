@@ -471,8 +471,9 @@ See [Explorer plane](../architecture/explorer-plane.md#what-it-needs) for
 storage and coverage requirements.
 
 The wallet services never wait for the materializer. Only the Explorer unit
-does: it waits at most two minutes for the materializer to report ready, which
-it does once it has recorded the view store's manifest, then starts either way.
+does: it waits for the materializer to report ready, which it does once it has
+recorded the view store's manifest, for two minutes of elapsed time plus at most
+one three-second readiness probe, then starts either way.
 Without an admitted view store it serves only its canonical methods until you
 restart it over built views.
 
