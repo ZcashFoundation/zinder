@@ -95,7 +95,7 @@ Use the deployed runtimes for this measurement. The Testnet lifecycle harness
 above measures store builds in sequence. Start from empty Zinder volumes for
 each arm, and follow the [Mainnet fixture runbook](../docs/runbooks/mainnet-benchmark-fixture.md)
 to provision an archive node. Use one pinned node runtime per run (Zebra 7.1.0
-or Zakura 1.8.6). Record the fixture or node state at startup, including whether
+or Zakura 1.9.0). Record the fixture or node state at startup, including whether
 the node resumed a restored database.
 
 Run each shipped deployment profile at least twice using the

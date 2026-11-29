@@ -1,14 +1,16 @@
 # Upgrading the node
 
-Use this runbook to upgrade Zebra or Zakura under a running Zinder deployment, including node releases that add a network upgrade. Both stores stay intact with no rebuild.
+Use this runbook to upgrade Zebra or Zakura under a running Zinder deployment, including node releases that add a network upgrade. The Zinder stores stay intact with no rebuild.
 
 Ingest admits network-upgrade table changes strictly above the store's tip (assigning a new revision number) and refuses changes at or below it ([ADR-0008](../adrs/0008-consensus-parameters-from-the-node.md)).
 
 ## Before you start
 
 - Run the same Zinder release across ingest, projector, query, compat, and Explorer.
-- Confirm in the release notes that your Zinder release decodes blocks for every upgrade the new node activates (certified runtimes: **Zebra 7.1.0**, **Zakura 1.8.6**).
+- Confirm in the release notes that your Zinder release decodes blocks for every upgrade the new node activates (certified runtimes: **Zebra 7.1.0**, **Zakura 1.9.0**).
 - Confirm the store's tip (`current_height` on ingest `/readyz`) is below any newly activated upgrade's activation height.
+- Upgrade Zakura before Mainnet passes the release's end-of-support height. Zakura halts once the chain tip passes that height.
+- If the Zakura upgrade changes the state format, back up the node's full state directory before upgrading. Include `static_files` if present. Older Zakura releases cannot open the upgraded state. To roll back, restore the backup taken before the upgrade or resync.
 - If you may roll Zinder back to an older release later, plan a separate store for rollback: an older release can refuse a store whose schedule revision was raised (`unexpected default-column-family key`).
 
 ## Upgrade the node
