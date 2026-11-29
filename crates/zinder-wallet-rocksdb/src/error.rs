@@ -233,6 +233,17 @@ pub enum RocksDbWalletError {
         /// Durable expiry bound that was reached.
         expires_at: UnixTimestampMillis,
     },
+    /// The build's own lease expired while a build phase was running.
+    ///
+    /// The phase made no progress for a full lease duration, or a single step
+    /// that reports no progress outlasted the lease.
+    #[error("wallet projection build lease expired at {expires_at:?} during {phase}")]
+    WalletProjectionBuildLeaseExpiredDuringPhase {
+        /// Build phase that was running when the lease expired.
+        phase: &'static str,
+        /// Durable expiry bound that was reached.
+        expires_at: UnixTimestampMillis,
+    },
     /// The caller supplied a non-future expiry for an acquire or renewal.
     #[error("wallet projection build lease expiry must be after the supplied clock")]
     WalletProjectionBuildLeaseExpiryNotFuture,
@@ -289,6 +300,12 @@ pub enum RocksDbWalletError {
     /// Partial UTXO set commitments of different schemes could not be combined.
     #[error(transparent)]
     UtxoSetCommitmentScheme(#[from] UtxoSetCommitmentSchemeMismatch),
+    /// A supervised build phase could not start its worker thread.
+    #[error("could not start a wallet build phase thread: {reason}")]
+    BuildPhaseThreadUnavailable {
+        /// Thread-start failure reported by the operating system.
+        reason: String,
+    },
     /// Cold validation could not start one of its scan threads.
     #[error("could not start a wallet cold-validation thread: {reason}")]
     ColdValidationThreadUnavailable {

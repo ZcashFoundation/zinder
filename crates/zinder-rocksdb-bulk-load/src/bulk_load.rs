@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender},
     },
     thread::{self, JoinHandle},
@@ -28,6 +28,59 @@ pub use variable_value_sort::{
     StagedParallelVariableRuns, VariableValueRecord, VariableValueSortDurations,
     VariableValueSortEvidence, VariableValueSortShard, VariableValueSorter, key_prefix_shard_index,
 };
+
+/// Most records a sort writes between two [`BulkLoadProgress`] reports.
+pub(crate) const PROGRESS_REPORT_RECORDS: u64 = 1_024;
+
+/// Receives counts of records a long bulk-load step has written.
+///
+/// A caller that supervises the step treats each report as evidence that the
+/// step is still making progress. Each report comes from the thread that wrote
+/// the records, at least once every 1,024 records and once more when the step
+/// finishes writing one file. A sharded sort writes its shards on several
+/// threads, so reports from different shards may arrive concurrently.
+pub trait BulkLoadProgress: Sync {
+    /// Reports `records` more records written since the previous report.
+    fn records_written(&self, records: u64);
+}
+
+/// Progress sink for steps nobody supervises.
+pub(super) struct IgnoredProgress;
+
+impl BulkLoadProgress for IgnoredProgress {
+    fn records_written(&self, _records: u64) {}
+}
+
+/// Counts records written into one file and reports them in bounded batches.
+pub(super) struct ProgressTally<'progress> {
+    progress: &'progress dyn BulkLoadProgress,
+    unreported: u64,
+}
+
+impl<'progress> ProgressTally<'progress> {
+    pub(super) const fn new(progress: &'progress dyn BulkLoadProgress) -> Self {
+        Self {
+            progress,
+            unreported: 0,
+        }
+    }
+
+    /// Counts one written record, reporting once a full batch has built up.
+    pub(super) fn record_written(&mut self) {
+        self.unreported += 1;
+        if self.unreported == PROGRESS_REPORT_RECORDS {
+            self.report();
+        }
+    }
+
+    /// Reports the records counted since the previous report, if any.
+    pub(super) fn report(&mut self) {
+        if self.unreported > 0 {
+            self.progress.records_written(self.unreported);
+            self.unreported = 0;
+        }
+    }
+}
 
 pub(super) const MIN_MERGE_FAN_IN: usize = 2;
 #[cfg(not(unix))]
@@ -439,6 +492,7 @@ enum OrderedSstSink<'options> {
 struct SyncOrderedSstState<'options> {
     physical: SstPhysicalWriter<'options>,
     digest: SstDigestAccumulator,
+    written_rows: u64,
 }
 
 impl<'options> OrderedSstWriter<'options> {
@@ -463,6 +517,7 @@ impl<'options> OrderedSstWriter<'options> {
                     target_logical_bytes,
                 ),
                 digest: SstDigestAccumulator::new(target_logical_bytes),
+                written_rows: 0,
             })),
         })
     }
@@ -510,6 +565,21 @@ impl<'options> OrderedSstWriter<'options> {
         }
     }
 
+    /// Returns how many rows the SST file writer has taken so far.
+    ///
+    /// A pipelined writer counts a row once its write worker has passed it to
+    /// the file writer, not when [`Self::put`] queued it, so the count shows
+    /// rows written rather than rows buffered.
+    #[must_use]
+    pub fn written_row_count(&self) -> u64 {
+        match &self.sink {
+            OrderedSstSink::Sync(sync) => sync.written_rows,
+            OrderedSstSink::Pipelined(pipelined) => {
+                pipelined.control.written_rows.load(Ordering::Relaxed)
+            }
+        }
+    }
+
     /// Finishes the last file and returns every produced SST path.
     pub fn finish(self) -> Result<SstFileSet, BulkLoadError> {
         match self.sink {
@@ -532,6 +602,7 @@ impl SyncOrderedSstState<'_> {
         let evidence_update = self.digest.prepare_put(key, encoded_value)?;
         self.physical
             .put(key, encoded_value, evidence_update.row_logical_bytes)?;
+        self.written_rows += 1;
         self.digest.apply_put(evidence_update, key, encoded_value)?;
         Ok(())
     }
@@ -884,6 +955,8 @@ struct PipelineControlState {
 struct PipelineControl {
     max_queued_bytes: usize,
     aborted_flag: AtomicBool,
+    /// Rows the write worker has passed to the SST file writer.
+    written_rows: AtomicU64,
     state: Mutex<PipelineControlState>,
     released: Condvar,
 }
@@ -893,6 +966,7 @@ impl PipelineControl {
         Self {
             max_queued_bytes,
             aborted_flag: AtomicBool::new(false),
+            written_rows: AtomicU64::new(0),
             state: Mutex::new(PipelineControlState {
                 in_flight_bytes: 0,
                 peak_accounted_bytes: 0,
@@ -1367,6 +1441,10 @@ fn run_write_worker(
             for_each_batch_entry(&batch, |key, encoded_value, row_logical_bytes| {
                 physical.put(key, encoded_value, row_logical_bytes)
             })?;
+            control.written_rows.fetch_add(
+                u64::try_from(batch.entries.len()).unwrap_or(u64::MAX),
+                Ordering::Relaxed,
+            );
         }
         if control.is_aborted() {
             return Ok(None);
@@ -1687,6 +1765,27 @@ fn path_unavailable(path: &Path, source: std::io::Error) -> BulkLoadError {
     BulkLoadError::PathUnavailable {
         path: path.to_path_buf(),
         source,
+    }
+}
+
+/// Progress sink that keeps every report, for tests.
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct RecordedProgress {
+    reports: Mutex<Vec<u64>>,
+}
+
+#[cfg(test)]
+impl RecordedProgress {
+    pub(super) fn reports(&self) -> Vec<u64> {
+        self.reports.lock().clone()
+    }
+}
+
+#[cfg(test)]
+impl BulkLoadProgress for RecordedProgress {
+    fn records_written(&self, records: u64) {
+        self.reports.lock().push(records);
     }
 }
 
@@ -2127,6 +2226,79 @@ mod tests {
             read_sst_entries(&pipe_set.paths)?,
             read_sst_entries(&sync_set.paths)?
         );
+        Ok(())
+    }
+
+    #[test]
+    fn progress_tally_reports_full_batches_then_the_remainder() {
+        let progress = RecordedProgress::default();
+        let mut tally = ProgressTally::new(&progress);
+        tally.report();
+        for _ in 0..(2 * PROGRESS_REPORT_RECORDS + 3) {
+            tally.record_written();
+        }
+        assert_eq!(progress.reports(), [PROGRESS_REPORT_RECORDS; 2]);
+
+        tally.report();
+        tally.report();
+        assert_eq!(
+            progress.reports(),
+            [PROGRESS_REPORT_RECORDS, PROGRESS_REPORT_RECORDS, 3]
+        );
+    }
+
+    #[test]
+    fn a_sync_sst_writer_counts_each_row_it_writes() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TempDir::new()?;
+        let options = Options::default();
+        let mut writer = OrderedSstWriter::new(directory.path(), "counted", &options, 180)?;
+        assert_eq!(writer.written_row_count(), 0);
+        for index in 0_u16..40 {
+            writer.put(&index.to_be_bytes(), &[0x2a; 32])?;
+            assert_eq!(writer.written_row_count(), u64::from(index) + 1);
+        }
+        writer.finish()?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_pipelined_sst_writer_counts_rows_its_worker_wrote_not_rows_it_queued()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TempDir::new()?;
+        let options = Options::default();
+        let queue_budget_bytes = 4_096_u64;
+        let mut writer = OrderedSstWriter::new_pipelined(
+            directory.path(),
+            "counted",
+            &options,
+            1 << 20,
+            queue_budget_bytes,
+        )?;
+        let OrderedSstSink::Pipelined(pipelined) = &writer.sink else {
+            return Err("expected a pipelined writer".into());
+        };
+        // Every batch that still holds queue budget, the one being filled
+        // included, is a batch whose rows may not be written yet.
+        let batch_bytes =
+            pipelined.batch_payload_cap + pipelined.batch_entries_cap * size_of::<SstBatchEntry>();
+        let rows_holding_budget = u64::try_from(
+            (usize::try_from(queue_budget_bytes)? / batch_bytes) * pipelined.batch_entries_cap,
+        )?;
+
+        let mut rows_put = 0_u64;
+        for index in 0_u16..2_000 {
+            writer.put(&index.to_be_bytes(), &[0x2a; 22])?;
+            rows_put += 1;
+            assert!(writer.written_row_count() <= rows_put);
+        }
+
+        assert!(
+            writer.written_row_count() >= rows_put - rows_holding_budget,
+            "{} of {rows_put} rows written with {rows_holding_budget} holding queue budget",
+            writer.written_row_count()
+        );
+        let files = writer.finish()?;
+        assert_eq!(files.logical_family_evidence.row_count, rows_put);
         Ok(())
     }
 

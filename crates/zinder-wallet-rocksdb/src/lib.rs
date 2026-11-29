@@ -13,6 +13,7 @@ mod build;
 mod build_lock;
 mod error;
 mod fenced;
+mod lease_renewal;
 mod projection_load;
 mod secondary;
 mod store;
@@ -21,9 +22,9 @@ mod transition;
 pub use build::{
     MAX_ACCUMULATOR_HASHING_WORKERS, RocksDbWalletBuildOptions, RocksDbWalletBuildOutcome,
     RocksDbWalletBuildReport, RocksDbWalletFencedBuildOutcome, RocksDbWalletFencedBuildReport,
-    WalletBuildLeaseHeartbeat, WalletBuildLeasePhase, WalletBuildPhaseDurations,
-    WalletBuildStageDuration, WalletColdReopenPhaseDurations, WalletColdValidationPhaseDurations,
-    WalletProjectionBuildLeaseExecution, WalletProjectionReplaySource,
+    WalletBuildLeaseHeartbeat, WalletBuildLeaseHeartbeatRequest, WalletBuildLeasePhase,
+    WalletBuildPhaseDurations, WalletBuildStageDuration, WalletColdReopenPhaseDurations,
+    WalletColdValidationPhaseDurations, WalletProjectionReplaySource,
     WalletSecondaryRowDerivationPhaseDurations, WalletSstWriteDurations,
     authenticate_settled_fence, build_wallet_at_settled_fence,
     build_wallet_at_settled_fence_with_lease_and_heartbeat, build_wallet_from_canonical,

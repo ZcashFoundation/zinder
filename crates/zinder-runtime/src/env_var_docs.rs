@@ -1446,7 +1446,14 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
         requirement: Requirement::Required,
         sensitive: false,
         description: "Wallet-build and canonical-retention lease duration in seconds. Must be at \
-                      least 14400 so a durable construction phase cannot outlive its lease.",
+                      least 14400. While canonical replay, sorting, SST ingestion, and cold row \
+                      validation record progress, the projector renews both leases, so those steps \
+                      can run longer than the duration. A build that stops making progress loses \
+                      both leases no later than one duration after it last recorded progress or \
+                      finished a phase. The flush and cold reopen before validation, the last \
+                      drain of each SST writer, and the final fence check before publication \
+                      record no progress, and each must finish within about three quarters of a \
+                      duration.",
     },
     EnvVarDoc {
         name: "ZINDER_PROJECTOR__FENCE_CONVERGENCE_TIMEOUT_SECONDS",
