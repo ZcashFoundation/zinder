@@ -13,7 +13,7 @@ Measure throughput with one isolated profile at a time (`comparison` runs all th
 | `rocksdb` | `rocksdb-canonical-replay-storage` | 8 CPUs, 16 GiB |
 | `postgres` | `postgres-canonical-replay-storage`, `postgres-database` | 8 CPUs, 16 GiB total (client 2 CPUs / 8 GiB; database 6 CPUs / 8 GiB) |
 | `comparison` | All 3 canonical-replay services | Shared host resources |
-| `postgres-segmented` | `rocksdb-segmented-baseline`, `rocksdb-segmented-streaming`, `postgres-segmented-build`, `postgres-segmented-attach-direct`, `postgres-segmented-attach-pooled`, `postgres-database`, `postgres-pgbouncer` | Each RocksDB container and each PostgreSQL client 7.5 CPUs / 15.5 GiB; database 6 CPUs / 8 GiB; `PgBouncer` 0.5 CPUs / 512 MiB. PostgreSQL arm totals: 13.5 CPUs / 23.5 GiB direct, 14 CPUs / 24 GiB pooled |
+| `postgres-segmented` | `rocksdb-segmented-baseline`, `rocksdb-segmented-streaming`, `postgres-segmented-build`, `postgres-segmented-attach-direct`, `postgres-segmented-attach-pooled`, `postgres-database`, `postgres-pgbouncer` | 13.5 CPUs / 23.5 GiB per engine: each RocksDB container gets all of it, and the PostgreSQL client (7.5 CPUs / 15.5 GiB) and database (6 CPUs / 8 GiB) split it. `PgBouncer` adds 0.5 CPUs / 512 MiB for pooled runs |
 
 Component limits in PostgreSQL reports must sum to the reported arm total. The fixture (read-only) and reports are host bind mounts; each store uses its own named volume. PostgreSQL keeps logged tables, `fsync`, full-page writes, and synchronous commit enabled (OS temporary files only on `tmpfs`). If you change the database memory limit, update its settings and keep the rendered Compose model with the evidence.
 
@@ -35,6 +35,7 @@ test -z "$(git status --porcelain)"
 : "${ZINDER_BENCH_TRIAL_ID:?export a unique trial label such as trial-01}"
 : "${ZINDER_BENCH_FIXTURE_CACHE_POLICY:?export warm or cold after applying the runbook policy}"
 software_revision="$(git rev-parse HEAD)"
+export ZINDER_BENCH_SOFTWARE_REVISION="$software_revision"
 image_tag="zinder-bench:${software_revision}"
 image_id_file="/tmp/zinder-bench-${software_revision}.iid"
 
@@ -287,7 +288,7 @@ docker compose \
 
 ## Run a segmented PostgreSQL campaign
 
-The [segmented arm](../services/zinder-bench/README.md#8-compare-the-segmented-postgresql-arm-with-rocksdb) describes the measurement and the campaign rules; these steps run it in Compose. The host needs at least 14 CPUs and 24 GiB of memory for the PostgreSQL arm, because each PostgreSQL client gets the CPU and memory of the RocksDB container and the database and `PgBouncer` run beside it. Capture the build fixture and the tip fixture with their replay plans as that section's campaign steps show, then add their paths to the env file and keep everything else fixed for the whole campaign:
+The [segmented arm](../services/zinder-bench/README.md#8-compare-the-segmented-postgresql-arm-with-rocksdb) describes the measurement and the campaign rules; these steps run it in Compose. Both engines get the same aggregate envelope of 13.5 CPUs and 23.5 GiB. Each RocksDB container gets all of it, and the PostgreSQL client and database split it, so their limits must sum to the RocksDB limits. `PgBouncer` runs beside them for pooled runs, so the host needs at least 14 CPUs and 24 GiB of memory. The PostgreSQL data volume needs room for the build database plus one `FILE_COPY` copy of it, about twice the build's `footprint.total_storage_bytes` plus `max_wal_size`. Capture the build fixture and the tip fixture with their replay plans as that section's campaign steps show, then add their paths to the env file and keep everything else fixed for the whole campaign:
 
 ```bash
 printf 'ZINDER_BENCH_FIXTURE_PATH=%s\n' "$PWD/fixtures/mainnet-build" \
@@ -308,7 +309,7 @@ compose() {
 readers_list=(4 16 32)
 ```
 
-For each trial, export a new `ZINDER_BENCH_TRIAL_ID`, then run the RocksDB build and one RocksDB stream per reader count from an empty volume:
+For each trial, export a new `ZINDER_BENCH_TRIAL_ID` that ends in the trial number, such as `trial-01`, then run the RocksDB build and one RocksDB stream per reader count from an empty volume. The PostgreSQL build reuses the block-preparation concurrency of the RocksDB build:
 
 ```bash
 export ZINDER_BENCH_PROJECT_NAME=zinder-segmented-rocksdb
@@ -325,9 +326,10 @@ done
 compose down --volumes --remove-orphans
 concurrency="$(jq '.resource_limits.block_prepare_concurrency' \
   "benchmark-results/rocksdb-storage-lifecycle-${ZINDER_BENCH_SOFTWARE_REVISION}-${ZINDER_BENCH_TRIAL_ID}.json")"
+[[ "$concurrency" =~ ^[1-9][0-9]*$ ]]
 ```
 
-Then run each PostgreSQL major version in its own project, alternating which version a trial runs first. Pass the version's image pin from the env example, build once, and attach every reader configuration to its own copy of the build database. The `PgBouncer` service forwards any database name and answers its health check from the admin console, so nothing holds a connection to the template:
+Then run each PostgreSQL major version in its own project. Odd trials run PostgreSQL 18 first and even trials run 17 first, because the campaign validator requires the first version to alternate. Pass the version's image pin from the env example, build once, and attach every reader configuration to its own copy of the build database. The build ends with `VACUUM (FREEZE)` of its tables, so autovacuum of the template does not run during the attach runs, and each attach run waits until no vacuum runs in the cluster. The `PgBouncer` service forwards any database name and answers its health check from the admin console, so nothing holds a connection to the template:
 
 ```bash
 run_postgres_version() {
@@ -357,13 +359,19 @@ run_postgres_version() {
   done
   compose down --volumes --remove-orphans
 }
-run_postgres_version 18 \
-  postgres:18.7-bookworm@sha256:e742a2668255221388004f3a42b6150a2103f5054ab3a4a93ae9e4f01e551c35
-run_postgres_version 17 \
-  postgres:17.10-bookworm@sha256:9b18b78397054fce88a9552e9d5a3ad5bb7fd258c5b3cc1c5028e46373d6ea8f
+postgres18=postgres:18.7-bookworm@sha256:e742a2668255221388004f3a42b6150a2103f5054ab3a4a93ae9e4f01e551c35
+postgres17=postgres:17.10-bookworm@sha256:9b18b78397054fce88a9552e9d5a3ad5bb7fd258c5b3cc1c5028e46373d6ea8f
+trial_number="${ZINDER_BENCH_TRIAL_ID##*-}"
+if (( 10#$trial_number % 2 == 1 )); then
+  run_postgres_version 18 "$postgres18"
+  run_postgres_version 17 "$postgres17"
+else
+  run_postgres_version 17 "$postgres17"
+  run_postgres_version 18 "$postgres18"
+fi
 ```
 
-Each attach run streams the build's range at its reader count against the trial's RocksDB stream at the same count. Each run writes its report and `<report>.phases.jsonl` to `benchmark-results/`. The next trial reverses the version order. List every report in the ledger and validate the campaign:
+Each attach run streams the build's range at its reader count against the trial's RocksDB stream at the same count. Each run writes its report and `<report>.phases.jsonl` to `benchmark-results/`. List every report in the ledger and validate the campaign:
 
 <!-- markdownlint-disable MD010 -->
 

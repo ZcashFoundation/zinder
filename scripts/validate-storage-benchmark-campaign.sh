@@ -14,6 +14,21 @@ validate_segmented_report() {
     def close_to($actual; $expected):
       (($actual - $expected) | fabs)
       <= ([($actual | fabs), ($expected | fabs), 1] | max) * 0.000000001;
+    def sum_or_null($left; $right):
+      if $left == null or $right == null then null else $left + $right end;
+    def limits_match($left; $right):
+      if $left == null or $right == null then $left == $right else close_to($left; $right) end;
+    def arm_recorded($comparison):
+      limits_match($comparison.postgres_arm_cpu_limit_cores;
+        sum_or_null(.runtime_evidence.client_cpu_limit_cores; .runtime_evidence.database_cpu_limit_cores))
+      and $comparison.postgres_arm_memory_limit_bytes
+        == sum_or_null(.runtime_evidence.client_memory_limit_bytes; .runtime_evidence.database_memory_limit_bytes);
+    def arm_matches_rocksdb($comparison):
+      limits_match($comparison.postgres_arm_cpu_limit_cores; $comparison.rocksdb_cpu_limit_cores)
+      and $comparison.postgres_arm_memory_limit_bytes == $comparison.rocksdb_memory_limit_bytes;
+    def ratio_of($ratio; $numerator; $denominator):
+      $ratio == null
+      or ($denominator != null and $denominator > 0 and close_to($ratio; $numerator / $denominator));
     def range_streaming_consistent($tip_height):
       . as $streamed
       | ($streamed.output) as $output
@@ -72,6 +87,9 @@ validate_segmented_report() {
         and .configuration.bulk_block_count == 0
         and .baseline_reports.rocksdb_build_report_sha256 == null
         and (.attached_build.attach_seconds | type == "number" and . >= 0)
+        and (.attached_build.vacuum_wait_seconds | type == "number" and . >= 0)
+        and .attached_build.vacuum_wait_seconds <= .attached_build.attach_seconds
+        and .timings.post_build_vacuum_seconds == 0
       else false end
     )
     and ([.baseline_reports.rocksdb_build_report_sha256, .baseline_reports.rocksdb_streaming_report_sha256]
@@ -131,11 +149,12 @@ validate_segmented_report() {
     and .streaming_comparison.postgres_client_memory_limit_bytes == .runtime_evidence.client_memory_limit_bytes
     and .build_comparison.preparation.postgres_client_cpu_limit_cores == .runtime_evidence.client_cpu_limit_cores
     and .build_comparison.preparation.postgres_client_memory_limit_bytes == .runtime_evidence.client_memory_limit_bytes
+    and arm_recorded(.streaming_comparison)
+    and arm_recorded(.build_comparison.preparation)
     and (
       if .streaming_comparison.matched == true then
         .streaming_comparison.rocksdb_cache_treatment == .streaming_comparison.postgres_cache_treatment
-        and .streaming_comparison.postgres_client_cpu_limit_cores == .streaming_comparison.rocksdb_cpu_limit_cores
-        and .streaming_comparison.postgres_client_memory_limit_bytes == .streaming_comparison.rocksdb_memory_limit_bytes
+        and arm_matches_rocksdb(.streaming_comparison)
       else true end
     )
     and (
@@ -153,6 +172,7 @@ validate_segmented_report() {
       .timings.wallet_copy_seconds,
       .timings.wallet_finalize_seconds,
       .timings.durable_checkpoint_seconds,
+      .timings.post_build_vacuum_seconds,
       .timings.fresh_validation_seconds
     ] | all(.[]; type == "number" and . >= 0))
     and .timings.wallet_copy_seconds <= .timings.bulk_copy_seconds
@@ -190,8 +210,7 @@ validate_segmented_report() {
       and (if .preparation.matched == true then
             (.preparation.missing_in_postgres | length == 0)
             and (.preparation.missing_in_rocksdb | length == 0)
-            and .preparation.postgres_client_cpu_limit_cores == .preparation.rocksdb_cpu_limit_cores
-            and .preparation.postgres_client_memory_limit_bytes == .preparation.rocksdb_memory_limit_bytes
+            and arm_matches_rocksdb(.preparation)
           else true end))
     and close_to(
       .build_comparison.canonical_seconds + .build_comparison.wallet_seconds;
@@ -205,6 +224,21 @@ validate_segmented_report() {
       .build_comparison.excluded_postgres_fresh_validation_seconds;
       .timings.fresh_validation_seconds
     )
+    and close_to(
+      .build_comparison.excluded_postgres_post_build_vacuum_seconds;
+      .timings.post_build_vacuum_seconds
+    )
+    and (.build_comparison
+      | if .excluded_rocksdb_wallet_cold_validation_seconds == null then
+          [.rocksdb_canonical_seconds, .rocksdb_wallet_seconds, .rocksdb_combined_seconds] | all(.[]; . == null)
+        else
+          [.excluded_rocksdb_wallet_cold_validation_seconds, .rocksdb_canonical_seconds,
+           .rocksdb_wallet_seconds, .rocksdb_combined_seconds] | all(.[]; type == "number" and . >= 0)
+        end)
+    and (.build_comparison
+      | ratio_of(.canonical_ratio; .canonical_seconds; .rocksdb_canonical_seconds)
+      and ratio_of(.wallet_ratio; .wallet_seconds; .rocksdb_wallet_seconds)
+      and ratio_of(.combined_ratio; .combined_seconds; .rocksdb_combined_seconds))
     and close_to(
       .build_comparison.wallet_seconds;
       .timings.wallet_projection_seconds + .timings.wallet_copy_seconds + .timings.wallet_finalize_seconds
@@ -308,9 +342,10 @@ validate_segmented_report() {
 # Checks one segmented campaign as a whole: every trial ran the same RocksDB
 # baselines, PostgreSQL builds, and attach configurations from the same
 # fixtures, binary, images, settings, and resource envelopes, without
-# overlapping runs. Each PostgreSQL client gets the CPU and memory limits of
-# the RocksDB container, and the database and pooler run in their own fixed
-# envelopes. A PostgreSQL run reads its trial's RocksDB reports, so the
+# overlapping runs. The PostgreSQL client and database containers together
+# get the CPU and memory limits of the RocksDB container, and the pooler runs
+# beside them in its own fixed envelope. A PostgreSQL run reads its trial's
+# RocksDB reports, so the
 # RocksDB baselines run first; the first PostgreSQL version built alternates
 # between trials. Every attach run streams its build's range at its reader
 # count, and every reader count runs both directly and through the pooler.
@@ -335,6 +370,16 @@ segmented_campaign_program='
   def client_envelope: [.report.runtime_evidence.client_cpu_limit_cores, .report.runtime_evidence.client_memory_limit_bytes];
   def database_envelope: [.report.runtime_evidence.database_cpu_limit_cores, .report.runtime_evidence.database_memory_limit_bytes];
   def pooler_envelope: [.report.runtime_evidence.pooler_cpu_limit_cores, .report.runtime_evidence.pooler_memory_limit_bytes];
+  def runner_net_of_pooler:
+    [.report.provenance.runner.cpu_limit_cores - (.report.runtime_evidence.pooler_cpu_limit_cores // 0),
+     .report.provenance.runner.memory_limit_bytes - (.report.runtime_evidence.pooler_memory_limit_bytes // 0)];
+  def arm_envelope:
+    [.report.runtime_evidence.client_cpu_limit_cores + .report.runtime_evidence.database_cpu_limit_cores,
+     .report.runtime_evidence.client_memory_limit_bytes + .report.runtime_evidence.database_memory_limit_bytes];
+  def same_envelope($other): ((.[0] - $other[0]) | fabs) <= 0.000001 and .[1] == $other[1];
+  def close_to($actual; $expected):
+    (($actual - $expected) | fabs)
+    <= ([($actual | fabs), ($expected | fabs), 1] | max) * 0.000000001;
   def limited: all(.[]; type == "number" and . > 0);
   def verdict(passed; provisional):
     if any(.[]; passed == false) then "miss"
@@ -407,8 +452,11 @@ segmented_campaign_program='
       check(([$entries[] | .report.provenance.image_reference] | unique | length) == 1 and ($entries[0].report.provenance.image_reference | immutable_image); "every report must share one immutable benchmark image"),
       check(([$entries[] | [.report.provenance.runner.id, .report.provenance.runner.storage_class]] | unique | length) == 1 and ($entries[0].report.provenance.runner.id | type == "string"); "every report must share one runner and storage class"),
       check(([$rocksdb[] | rocksdb_envelope] | unique | length) == 1 and ($rocksdb[0] | rocksdb_envelope | limited); "every RocksDB report must record the same CPU and memory limits"),
-      ($postgres[] | select((client_envelope) != ($rocksdb[0] | rocksdb_envelope))
-        | "\(.path) gives the PostgreSQL client other CPU or memory limits than the RocksDB container"),
+      ($postgres[] | select((client_envelope | limited | not)
+          or (arm_envelope | same_envelope($rocksdb[0] | rocksdb_envelope) | not)
+          or (runner_net_of_pooler | same_envelope($rocksdb[0] | rocksdb_envelope) | not))
+        | "\(.path) gives the PostgreSQL client and database together other CPU or memory limits than the RocksDB container"),
+      check(([$postgres[] | client_envelope] | unique | length) == 1; "every PostgreSQL report must record the same client CPU and memory limits"),
       check(([$postgres[] | database_envelope] | unique | length) == 1 and ($postgres[0] | database_envelope | limited); "every PostgreSQL report must record the same database CPU and memory limits"),
       check(([$postgres[] | select(.report.configuration.reader_mode == "pgbouncer-transaction") | pooler_envelope] | unique | length) <= 1
         and all($postgres[] | select(.report.configuration.reader_mode == "pgbouncer-transaction"); pooler_envelope | limited);
@@ -432,6 +480,14 @@ segmented_campaign_program='
       ($trials[] | . as $trial | .builds[]
         | select(.report.baseline_reports.rocksdb_build_report_sha256 != ($trial.rocksdb_builds[0].sha256 // null))
         | "\(.path) did not compare against its trial RocksDB build report"),
+      ($trials[] | (.rocksdb_builds[0].report // null) as $lifecycle | .builds[]
+        | select($lifecycle != null)
+        | ($lifecycle.wallet_storage_ready.phase_durations.cold_validation_seconds) as $read_back
+        | select(($read_back | type) != "number"
+          or (.report.build_comparison.excluded_rocksdb_wallet_cold_validation_seconds | type) != "number"
+          or (close_to(.report.build_comparison.excluded_rocksdb_wallet_cold_validation_seconds; $read_back) | not)
+          or (close_to(.report.build_comparison.rocksdb_combined_seconds; $lifecycle.phase_durations.total_seconds - $read_back) | not))
+        | "\(.path) does not divide by its trial RocksDB lifecycle time without the wallet cold validation"),
       ($trials[] | . as $trial | ((.builds + .attaches)[] | select(.report.range_streaming != null))
         | stream_readers as $readers
         | select(.report.baseline_reports.rocksdb_streaming_report_sha256
