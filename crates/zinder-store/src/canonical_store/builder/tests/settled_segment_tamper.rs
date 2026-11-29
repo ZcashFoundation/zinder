@@ -42,12 +42,29 @@ const FLIPPED_BYTES: [FlippedByte; 3] =
     [FlippedByte::First, FlippedByte::Middle, FlippedByte::Last];
 
 impl FlippedByte {
-    const fn index(self, length: usize) -> usize {
-        match self {
-            Self::First => 0,
-            Self::Middle => length / 2,
-            Self::Last => length.saturating_sub(1),
-        }
+    /// The middle position lands in block payload bytes. A `ZSBLKB01` file
+    /// spends most of its length on the row index, so its middle position is
+    /// the last byte of `Slab 0`, which belongs to the final block's payload
+    /// rather than to a frame length prefix. The header's `slab_offset` and
+    /// `tx_table_offset` fields bound the slab.
+    fn index(
+        self,
+        kind: SettledSegmentKind,
+        bytes: &[u8],
+    ) -> Result<usize, Box<dyn std::error::Error>> {
+        Ok(match (self, kind) {
+            (Self::First, _) => 0,
+            (Self::Middle, SettledSegmentKind::RawBlock) => {
+                let slab_offset = header_offset(bytes, 88)?;
+                let tx_table_offset = header_offset(bytes, 96)?;
+                if tx_table_offset <= slab_offset {
+                    return Err("raw block segment has an empty slab".into());
+                }
+                tx_table_offset - 1
+            }
+            (Self::Middle, _) => bytes.len() / 2,
+            (Self::Last, _) => bytes.len().saturating_sub(1),
+        })
     }
 
     /// The first byte is the format magic; every later byte is covered by the
@@ -58,6 +75,14 @@ impl FlippedByte {
             Self::Middle | Self::Last => "payload integrity error",
         }
     }
+}
+
+/// Reads a big-endian `u64` offset from a `ZSBLKB01` header field.
+fn header_offset(bytes: &[u8], start: usize) -> Result<usize, Box<dyn std::error::Error>> {
+    let field = bytes
+        .get(start..start + 8)
+        .ok_or("raw block segment header is truncated")?;
+    Ok(usize::try_from(u64::from_be_bytes(field.try_into()?))?)
 }
 
 fn sealed_hash(height: u32) -> [u8; 32] {
@@ -166,10 +191,14 @@ fn sealed_segment_file(
 
 /// Replaces `path` with a copy whose byte at `position` is inverted, so a
 /// hard-linked twin of the file keeps its original bytes.
-fn flip_byte(path: &Path, position: FlippedByte) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+fn flip_byte(
+    path: &Path,
+    kind: SettledSegmentKind,
+    position: FlippedByte,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let original = fs::read(path)?;
     let mut tampered = original.clone();
-    let index = position.index(tampered.len());
+    let index = position.index(kind, &original)?;
     let byte = tampered.get_mut(index).ok_or("segment file is empty")?;
     *byte ^= 0xff;
     replace_file(path, &tampered)?;
@@ -206,7 +235,7 @@ fn cold_certification_refuses_a_tampered_segment_of_every_format() -> TestResult
         let store_path = temporary.path().join("canonical");
         let builder = loaded_sealed_builder(&store_path)?;
         let segment = sealed_segment_file(&store_path, kind)?;
-        flip_byte(&segment, FlippedByte::Middle)?;
+        flip_byte(&segment, kind, FlippedByte::Middle)?;
         assert_segment_refusal(
             builder.prepare_cold_certified_publication(),
             &format!("cold certification of a tampered {kind:?} segment"),
@@ -231,7 +260,7 @@ fn ready_and_checkpoint_admission_refuse_a_tampered_segment_of_every_format() ->
             let expected = (format_prefix, position.refusal_fragment());
 
             let checkpoint_segment = sealed_segment_file(&checkpoint_path, kind)?;
-            let original = flip_byte(&checkpoint_segment, position)?;
+            let original = flip_byte(&checkpoint_segment, kind, position)?;
             assert_segment_refusal(
                 RocksDbCanonicalStore::cold_admit_owner_checkpoint(
                     &checkpoint_path,
@@ -244,7 +273,7 @@ fn ready_and_checkpoint_admission_refuse_a_tampered_segment_of_every_format() ->
             replace_file(&checkpoint_segment, &original)?;
 
             let primary_segment = sealed_segment_file(&store_path, kind)?;
-            let original = flip_byte(&primary_segment, position)?;
+            let original = flip_byte(&primary_segment, kind, position)?;
             assert_segment_refusal(
                 open_ready_sealed_store(&store_path)?,
                 &format!("READY admission of a {label}"),

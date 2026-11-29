@@ -2801,6 +2801,70 @@ mod tests {
         Ok(())
     }
 
+    /// Segments are bounded by the settled tip, not by `visible_tip`.
+    ///
+    /// The settled checkpoint stays at height 20 while the visible tip moves
+    /// to 22, so comparing with `visible_tip` would admit a segment sealed
+    /// inside the replaceable tail.
+    #[test]
+    fn settled_tip_bounds_segments_when_the_visible_tip_is_ahead() -> TestResult {
+        const CASES: [(&str, SealedSpan, &[u32], Expected); 3] = [
+            (
+                "segment sealed past the settled tip but below visible_tip",
+                SealedSpan {
+                    end: 21,
+                    ..FIRST_SEGMENT
+                },
+                &[],
+                Expected::Refused("settled_segment_index extends past READY settled_tip"),
+            ),
+            (
+                "segment ending at the settled tip with live rows up to visible_tip",
+                SealedSpan {
+                    end: 20,
+                    terminal_matches_ready: true,
+                    ..FIRST_SEGMENT
+                },
+                &[21, 22],
+                Expected::Accepted,
+            ),
+            (
+                "live row past the advanced visible_tip",
+                SealedSpan {
+                    end: 20,
+                    terminal_matches_ready: true,
+                    ..FIRST_SEGMENT
+                },
+                &[23],
+                Expected::Refused("live_tail_block contains rows beyond visible_tip"),
+            ),
+        ];
+        let ready = ready_evidence_with_visible_tip(22);
+        for (name, span, live_heights, expected) in CASES {
+            let fixture = TailFixture::open(RawBlobRetention::None)?;
+            for height in live_heights {
+                fixture.put_tail_row(LIVE_TAIL_BLOCK_COLUMN_FAMILY, *height, false)?;
+            }
+            let sealed = [sealed_entry(span, &ready)];
+            let observed = validate_settled_live_tail_boundaries(
+                fixture.context(&sealed),
+                &fixture.builder.build_plan,
+                &ready,
+            );
+            match (expected, observed) {
+                (Expected::Accepted, Ok(())) => {}
+                (
+                    Expected::Refused(reason),
+                    Err(CanonicalStoreError::PublicationRefused { reason: observed }),
+                ) if observed == reason => {}
+                (_, observed) => {
+                    return Err(format!("{name} was not handled as expected: {observed:?}").into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn tail_family_bounds_refuse_every_row_when_the_family_may_not_have_rows() -> TestResult {
         for family_name in [
@@ -2898,7 +2962,7 @@ mod tests {
         ready: &CanonicalStoreReadyEvidence,
     ) -> SettledSegmentIndexEntry {
         let end_hash = if span.terminal_matches_ready {
-            ready.visible_tip.hash
+            ready.sequence_checkpoint.through().hash
         } else {
             BlockHash::from_bytes([9; 32])
         };
@@ -2940,16 +3004,25 @@ mod tests {
     }
 
     fn ready_evidence() -> CanonicalStoreReadyEvidence {
+        ready_evidence_with_visible_tip(20)
+    }
+
+    /// READY evidence settled through height 20 whose visible tip is
+    /// `visible_height`, which must be at least 20.
+    fn ready_evidence_with_visible_tip(visible_height: u32) -> CanonicalStoreReadyEvidence {
         CanonicalStoreReadyEvidence {
             schema_version: crate::CANONICAL_STORE_SCHEMA_VERSION,
             first_retained_block: BlockId::new(
                 BlockHeight::new(10),
                 BlockHash::from_bytes([1; 32]),
             ),
-            visible_tip: BlockId::new(BlockHeight::new(20), BlockHash::from_bytes([2; 32])),
+            visible_tip: BlockId::new(
+                BlockHeight::new(visible_height),
+                BlockHash::from_bytes([2; 32]),
+            ),
             visible_epoch: ChainEpochId::new(1),
             visible_event_sequence: 1,
-            visible_block_count: 11,
+            visible_block_count: u64::from(visible_height - 9),
             block_digest_version: CanonicalBlockFactsDigestVersion::V1,
             replay_format_version: CanonicalBlockReplayFormatVersion::V1,
             sequence_digest_version: CanonicalBlockFactsSequenceDigestVersion::V1,
