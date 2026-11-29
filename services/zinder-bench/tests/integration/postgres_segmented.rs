@@ -209,6 +209,7 @@ async fn postgres_segmented_matches_rocksdb_digest_and_rejects_schema_reuse() ->
         concurrent_readers: 4,
         mempool_churn_txs_per_block: 4,
         range_streaming: None,
+        block_prepare_concurrency: NonZeroU32::MIN,
     };
 
     let run_started = UnixTimestampMillis::now().value();
@@ -268,6 +269,17 @@ fn assert_compact_segmented_run(
         seg_run.footprint.total_storage_bytes,
         seg_run.footprint.canonical_storage_bytes + seg_run.footprint.wallet_storage_bytes
     );
+    assert!(seg_run.preparation.commitment_tree_hashing);
+    assert_eq!(seg_run.preparation.timers.blocks, 12);
+    assert_eq!(
+        seg_run.footprint.total_storage_bytes_with_retained_wal,
+        seg_run
+            .footprint
+            .retained_wal_bytes
+            .map(|wal| seg_run.footprint.total_storage_bytes + wal)
+    );
+    assert!(seg_run.timings.wallet_copy_seconds <= seg_run.timings.bulk_copy_seconds);
+    assert!(seg_run.timings.wallet_finalize_seconds <= seg_run.timings.finalize_seconds);
 }
 
 async fn verify_compact_report_and_schema_reuse(ctx: CompactVerificationContext<'_>) -> Result<()> {
@@ -279,6 +291,7 @@ async fn verify_compact_report_and_schema_reuse(ctx: CompactVerificationContext<
             run: ctx.seg_run,
             baseline: None,
             streaming_baseline: None,
+            construction_stage_metrics: Vec::new(),
             runtime_evidence: PostgresSegmentedRuntimeEvidence {
                 database_image_reference: None,
                 pooler_image_reference: None,
@@ -366,6 +379,7 @@ async fn verify_tampered_live_segment_kind_rejected(
         .await?;
     assert!(updated > 0, "expected live tail transaction_location rows");
     assert_wallet_utxo_spent_and_live_counts(&conn.client, schema_name).await?;
+    assert_checkpoints_carry_frontiers(&conn.client, schema_name).await?;
     let tip_hash = zinder_core::wire::decode_internal_block_hash(
         hex::decode(&seg_report.validation.tip_hash_hex)?.as_slice(),
     )?;
@@ -395,6 +409,35 @@ async fn verify_tampered_live_segment_kind_rejected(
         err.to_string()
             .contains("transaction_location segment_kind mismatch"),
         "unexpected error: {err}"
+    );
+    Ok(())
+}
+
+/// Every tree-state checkpoint stores the Sapling frontier, and every
+/// tip-followed block carries a checkpoint, as the `RocksDB` tip path does.
+async fn assert_checkpoints_carry_frontiers(
+    client: &tokio_postgres::Client,
+    schema_name: &str,
+) -> Result<()> {
+    let row = client
+        .query_one(
+            &format!(
+                "SELECT
+                    COUNT(*)::BIGINT,
+                    COUNT(*) FILTER (WHERE sapling_frontier IS NOT NULL)::BIGINT,
+                    COUNT(*) FILTER (WHERE height > 6)::BIGINT
+                 FROM {schema_name}.tree_state_checkpoint"
+            ),
+            &[],
+        )
+        .await?;
+    let checkpoints = row.get::<_, i64>(0);
+    assert!(checkpoints > 0, "expected tree-state checkpoints");
+    assert_eq!(row.get::<_, i64>(1), checkpoints);
+    assert_eq!(
+        row.get::<_, i64>(2),
+        6,
+        "every tip-followed block checkpoints"
     );
     Ok(())
 }
@@ -467,6 +510,7 @@ fn bare_report_inputs(
         run,
         baseline: None,
         streaming_baseline: None,
+        construction_stage_metrics: Vec::new(),
         runtime_evidence: PostgresSegmentedRuntimeEvidence {
             database_image_reference: None,
             pooler_image_reference: None,
@@ -522,6 +566,7 @@ async fn postgres_segmented_streams_a_contiguous_range_matching_the_fixture_orac
         concurrent_readers: 0,
         mempool_churn_txs_per_block: 0,
         range_streaming: Some(streaming),
+        block_prepare_concurrency: NonZeroU32::MIN,
     })
     .await?;
     let streamed = run
@@ -592,6 +637,7 @@ async fn postgres_segmented_full_blocks_verifies_raw_block_segments() -> Result<
         concurrent_readers: 2,
         mempool_churn_txs_per_block: 2,
         range_streaming: None,
+        block_prepare_concurrency: NonZeroU32::MIN,
     })
     .await?;
 
@@ -607,6 +653,7 @@ async fn postgres_segmented_full_blocks_verifies_raw_block_segments() -> Result<
             run: run_report,
             baseline: None,
             streaming_baseline: None,
+            construction_stage_metrics: Vec::new(),
             runtime_evidence: PostgresSegmentedRuntimeEvidence {
                 database_image_reference: None,
                 pooler_image_reference: None,
@@ -662,6 +709,11 @@ async fn postgres_segmented_renews_lease_after_long_build_and_fences_settlement(
             seed_lease_duration_ms: 1,
             post_finalize_lease_duration_ms: BENCHMARK_LEASE_DURATION_MS,
         },
+        StreamingPrepareState::new(
+            manifest.activations_typed()?,
+            false,
+            BlockHeight::new(manifest.from_height),
+        ),
         &mut wallet_projection,
     )
     .await?;
@@ -685,7 +737,6 @@ async fn postgres_segmented_renews_lease_after_long_build_and_fences_settlement(
             network: Network::ZcashRegtest,
             schema_name: schema.to_owned(),
             fence,
-            first_height: BlockHeight::new(1),
             full_blocks: false,
             max_segment_bytes: MAX_SETTLED_SEGMENT_BYTES,
             settled_segment_blocks: 3,
@@ -775,7 +826,6 @@ async fn verify_expired_tip_rejection(
         &TipCommitPayload {
             fence,
             full_blocks: false,
-            first_height: BlockHeight::new(1),
             block: block_9,
             wallet_delta: &staged_wallet.delta,
             evicted_mempool_txids: &[],

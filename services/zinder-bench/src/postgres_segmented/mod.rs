@@ -3,6 +3,7 @@
 
 pub mod database;
 pub mod loader;
+pub mod preparation;
 pub mod range_reader;
 pub mod reader;
 pub mod schema;
@@ -25,11 +26,16 @@ use crate::range_streaming::{RangeStreamingPlan, RangeStreamingSummary, run_rang
 
 use database::{
     PostgresConnection, WalLsn, close_postgres, connect_postgres, measure_wal_lsn,
-    read_server_settings, reject_existing_schema, validate_required_posture, wal_bytes_delta,
+    read_server_settings, reject_existing_schema, run_durable_checkpoint,
+    validate_required_posture, wal_bytes_delta,
 };
 use loader::{
     BulkStreamConfig, BulkStreamOutcome, WriterFenceHandle, execute_streaming_bulk_load,
     mark_schema_completed,
+};
+use preparation::{
+    CheckpointPolicy, PreparationTimers, StreamingPrepareState, seed_commitment_trees,
+    verify_derived_subtree_roots,
 };
 use range_reader::PostgresRangeChunkReader;
 use reader::{
@@ -76,6 +82,8 @@ pub struct PostgresSegmentedConfig {
     pub mempool_churn_txs_per_block: u32,
     /// Optional long-range streaming measurement run with no writer active.
     pub range_streaming: Option<RangeStreamingConfig>,
+    /// Blocks parsed concurrently, matched to the `RocksDB` writer's setting.
+    pub block_prepare_concurrency: NonZeroU32,
 }
 
 /// Long-range compact-block streaming measured after the build completes.
@@ -112,6 +120,7 @@ impl fmt::Debug for PostgresSegmentedConfig {
                 &self.mempool_churn_txs_per_block,
             )
             .field("range_streaming", &self.range_streaming)
+            .field("block_prepare_concurrency", &self.block_prepare_concurrency)
             .finish()
     }
 }
@@ -133,8 +142,14 @@ pub struct PostgresSegmentedBuildTimings {
     pub seal_seconds: f64,
     /// Binary `COPY` persistence duration for bulk tables.
     pub bulk_copy_seconds: f64,
+    /// Part of `bulk_copy_seconds` spent copying wallet tables.
+    pub wallet_copy_seconds: f64,
     /// PK/index construction, `ANALYZE`, and post-finalize writer-term acquisition duration.
     pub finalize_seconds: f64,
+    /// Part of `finalize_seconds` spent indexing and analyzing wallet tables.
+    pub wallet_finalize_seconds: f64,
+    /// `CHECKPOINT` after the build, which writes the loaded pages to the data files.
+    pub durable_checkpoint_seconds: f64,
     /// Uncontended tip-follow phase duration (`0` concurrent readers).
     pub uncontended_tip_follow_seconds: f64,
     /// Contended tip-follow phase duration (`N` concurrent readers active).
@@ -204,6 +219,23 @@ pub struct PostgresSegmentedRunReport {
     pub footprint: StorageFootprintSummary,
     /// Long-range compact-block streaming with no writer active, when configured.
     pub range_streaming: Option<RangeStreamingSummary>,
+    /// Canonical block preparation the build performed.
+    pub preparation: PreparationEvidence,
+    /// Whether the post-build `CHECKPOINT` ran; it needs superuser or `pg_checkpoint`.
+    pub durable_checkpoint_performed: bool,
+    /// Largest live unspent transparent output set the client held in memory.
+    pub peak_live_utxo_entries: u64,
+}
+
+/// Block preparation settings and stage timings recorded for a run.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PreparationEvidence {
+    /// Blocks parsed concurrently.
+    pub block_prepare_concurrency: NonZeroU32,
+    /// Whether note commitments were hashed into commitment trees.
+    pub commitment_tree_hashing: bool,
+    /// Summed stage timings.
+    pub timers: PreparationTimers,
 }
 
 struct PreparedSourceInputs {
@@ -223,6 +255,7 @@ struct BulkSessionOutcome {
     wal_after_bulk: WalLsn,
     bulk_wal_bytes: u64,
     wallet_projection: ProvisionalWalletProjection,
+    durable_checkpoint: (Duration, bool),
 }
 
 struct TipAndFootprintOutcome {
@@ -276,16 +309,17 @@ pub async fn run_postgres_segmented_benchmark(
         run_configured_range_streaming(&config, prepared.network, tip_outcome.tip_height).await?;
     let range_streaming_duration = streaming_started.elapsed();
 
+    let peak_live_utxo_entries = bulk.wallet_projection.peak_live_utxo_count();
     let mut report = assemble_run_report(
         &config,
         &prepared,
-        bulk.server_settings,
-        &bulk.bulk_stream,
+        &bulk,
         run_started.elapsed(),
         fresh_val_duration,
         tip_outcome,
         validation,
     );
+    report.peak_live_utxo_entries = peak_live_utxo_entries;
     if range_streaming.is_some() {
         report.timings.range_streaming_seconds = range_streaming_duration.as_secs_f64();
     }
@@ -377,6 +411,7 @@ async fn execute_writer_bulk_phase(
 
     let wal_start = measure_wal_lsn(&writer_conn.client).await?;
     let mut wallet_projection = ProvisionalWalletProjection::new();
+    let prepare_state = build_prepare_state(config, prepared)?;
     let stream_cfg = BulkStreamConfig {
         manifest: &prepared.manifest,
         manifest_sha256: &prepared.manifest_sha256,
@@ -393,9 +428,13 @@ async fn execute_writer_bulk_phase(
         &mut writer_conn.client,
         &prepared.source,
         &stream_cfg,
+        prepare_state,
         &mut wallet_projection,
     )
     .await?;
+    let checkpoint_started = Instant::now();
+    let checkpoint_performed = run_durable_checkpoint(&writer_conn.client).await?;
+    let durable_checkpoint = (checkpoint_started.elapsed(), checkpoint_performed);
     let wal_after_bulk = measure_wal_lsn(&writer_conn.client).await?;
     let bulk_wal_bytes = wal_bytes_delta(&writer_conn.client, &wal_start, &wal_after_bulk).await?;
 
@@ -406,7 +445,45 @@ async fn execute_writer_bulk_phase(
         wal_after_bulk,
         bulk_wal_bytes,
         wallet_projection,
+        durable_checkpoint,
     })
+}
+
+/// Seeds preparation for the fixture: commitment trees when they can be
+/// seeded, the configured concurrency, and checkpoints at the cadence, the
+/// bulk tip, and every tip-followed block.
+fn build_prepare_state(
+    config: &PostgresSegmentedConfig,
+    prepared: &PreparedSourceInputs,
+) -> Result<StreamingPrepareState, BenchError> {
+    let first_height = BlockHeight::new(prepared.manifest.from_height);
+    let bulk_tip = u32::try_from(prepared.bulk_count)
+        .ok()
+        .and_then(|count| {
+            prepared
+                .manifest
+                .from_height
+                .checked_add(count.checked_sub(1)?)
+        })
+        .map(BlockHeight::new)
+        .ok_or_else(|| BenchError::invalid_argument("bulk prefix height overflows u32"))?;
+    let policy = CheckpointPolicy {
+        build_tip: Some(bulk_tip),
+        every_block_from: (prepared.tip_count > 0).then(|| bulk_tip.next()).flatten(),
+    };
+    let state = StreamingPrepareState::new(
+        prepared.manifest.activations_typed()?,
+        config.full_blocks,
+        first_height,
+    )
+    .with_block_prepare_concurrency(config.block_prepare_concurrency)
+    .with_checkpoint_policy(policy);
+    Ok(
+        match seed_commitment_trees(&prepared.manifest, &config.fixture_directory)? {
+            Some((trees, tree_sizes)) => state.with_commitment_trees(trees, tree_sizes),
+            None => state,
+        },
+    )
 }
 
 async fn execute_tip_and_footprint_phase(
@@ -424,7 +501,6 @@ async fn execute_tip_and_footprint_phase(
                 writer_epoch: bulk.bulk_stream.writer_epoch,
                 lease_duration_ms: BENCHMARK_LEASE_DURATION_MS,
             },
-            first_height,
             full_blocks: config.full_blocks,
             max_segment_bytes: config.max_segment_bytes,
             settled_segment_blocks: config.settled_segment_blocks,
@@ -466,6 +542,16 @@ async fn execute_tip_and_footprint_phase(
     )
     .await?;
 
+    let prepare_state = &bulk.bulk_stream.prepare_state;
+    if prepare_state.hashes_commitment_trees()
+        && let Some((tip_height, _, _)) = prepare_state.last_block_meta
+    {
+        verify_derived_subtree_roots(
+            &prepare_state.derived_subtree_roots,
+            &prepared.manifest.subtree_root_artifacts()?,
+            (first_height, tip_height),
+        )?;
+    }
     mark_schema_completed(&bulk.writer_conn.client, &config.schema_name).await?;
     measure_final_tip_and_footprint(
         config,
@@ -729,13 +815,13 @@ async fn run_fresh_reader_validation(
 fn assemble_run_report(
     config: &PostgresSegmentedConfig,
     prepared: &PreparedSourceInputs,
-    server_settings: PostgresServerSettings,
-    bulk_stream: &BulkStreamOutcome,
+    bulk: &BulkSessionOutcome,
     wall_clock_duration: Duration,
     fresh_val_duration: Duration,
     tip_outcome: TipAndFootprintOutcome,
     validation: PersistedValidationSummary,
 ) -> PostgresSegmentedRunReport {
+    let bulk_stream = &bulk.bulk_stream;
     let bulk_prepare =
         (prepared.source_open_duration + bulk_stream.timings.prepare_duration).as_secs_f64();
     let tip_prepare = tip_outcome.extra_prepare_duration.as_secs_f64();
@@ -747,7 +833,10 @@ fn assemble_run_report(
         wallet_projection_seconds: bulk_stream.timings.wallet_projection_duration.as_secs_f64(),
         seal_seconds: bulk_stream.timings.seal_duration.as_secs_f64(),
         bulk_copy_seconds: bulk_stream.timings.copy_duration.as_secs_f64(),
+        wallet_copy_seconds: bulk_stream.timings.wallet_copy_duration.as_secs_f64(),
         finalize_seconds: bulk_stream.timings.finalize_duration.as_secs_f64(),
+        wallet_finalize_seconds: bulk_stream.timings.wallet_finalize_duration.as_secs_f64(),
+        durable_checkpoint_seconds: bulk.durable_checkpoint.0.as_secs_f64(),
         uncontended_tip_follow_seconds: tip_outcome.uncontended_duration.as_secs_f64(),
         contended_tip_follow_seconds: tip_outcome.contended_duration.as_secs_f64(),
         fresh_validation_seconds: fresh_val_duration.as_secs_f64(),
@@ -775,12 +864,19 @@ fn assemble_run_report(
         settled_blocks_verified: validation.settled_blocks_verified,
         live_tail_blocks_verified: validation.live_tail_blocks_verified,
         raw_blocks_verified: validation.raw_blocks_verified,
-        server_settings,
+        server_settings: bulk.server_settings.clone(),
         timings,
         tip_follow: tip_outcome.tip_follow,
         reader_workload: tip_outcome.reader_workload,
         reader_latencies_ms: tip_outcome.reader_latencies_ms,
         footprint: tip_outcome.footprint,
         range_streaming: None,
+        preparation: PreparationEvidence {
+            block_prepare_concurrency: bulk_stream.prepare_state.block_prepare_concurrency(),
+            commitment_tree_hashing: bulk_stream.prepare_state.hashes_commitment_trees(),
+            timers: bulk_stream.prepare_state.timers,
+        },
+        durable_checkpoint_performed: bulk.durable_checkpoint.1,
+        peak_live_utxo_entries: 0,
     }
 }

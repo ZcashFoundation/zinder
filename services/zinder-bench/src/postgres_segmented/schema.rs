@@ -4,7 +4,9 @@
 use crate::error::BenchError;
 
 /// Persisted schema contract revision for `postgres-segmented-storage`.
-pub const POSTGRES_SEGMENTED_SCHEMA_VERSION: u16 = 2;
+///
+/// Version 3 stores commitment-tree frontiers with every tree-state checkpoint.
+pub const POSTGRES_SEGMENTED_SCHEMA_VERSION: u16 = 3;
 
 /// Default schema name isolated from application and `v1` diagnostic tables.
 pub const DEFAULT_POSTGRES_SEGMENTED_SCHEMA: &str = "zinder_bench_segmented";
@@ -205,7 +207,10 @@ CREATE TABLE {schema}.tree_state_checkpoint (
     sapling_tree_size BIGINT NOT NULL,
     orchard_tree_size BIGINT NOT NULL,
     ironwood_tree_size BIGINT NOT NULL,
-    commitment_bytes BYTEA NOT NULL
+    commitment_bytes BYTEA NOT NULL,
+    sapling_frontier BYTEA,
+    orchard_frontier BYTEA,
+    ironwood_frontier BYTEA
 );
 
 CREATE TABLE {schema}.transaction_location (
@@ -267,8 +272,8 @@ CREATE TABLE {schema}.wallet_address_tx (
     )
 }
 
-/// Builds finalization DDL that adds primary keys and secondary lookup indexes
-/// after bulk `COPY` ingest completes.
+/// Builds finalization DDL that adds canonical primary keys and secondary
+/// lookup indexes after bulk `COPY` ingest completes.
 pub fn build_finalize_schema_sql(schema_name: &str) -> Result<String, BenchError> {
     let schema = validate_schema_name(schema_name)?;
     Ok(format!(
@@ -289,7 +294,16 @@ ALTER TABLE {schema}.transaction_location
 
 CREATE INDEX transaction_location_height_idx
     ON {schema}.transaction_location (block_height, tx_index);
+"
+    ))
+}
 
+/// Builds finalization DDL for the provisional wallet tables, timed apart
+/// from the canonical tables so wallet and canonical build costs separate.
+pub fn build_wallet_finalize_schema_sql(schema_name: &str) -> Result<String, BenchError> {
+    let schema = validate_schema_name(schema_name)?;
+    Ok(format!(
+        r"
 ALTER TABLE {schema}.wallet_utxo
     ADD CONSTRAINT wallet_utxo_pkey PRIMARY KEY (txid, output_index);
 
@@ -303,8 +317,8 @@ ALTER TABLE {schema}.wallet_address_tx
     ))
 }
 
-/// Builds `ANALYZE` statements covering every schema table before steady-state
-/// reads and tip-following begin.
+/// Builds `ANALYZE` statements covering every canonical and operational table
+/// before steady-state reads and tip-following begin.
 pub fn build_analyze_sql(schema_name: &str) -> Result<String, BenchError> {
     let schema = validate_schema_name(schema_name)?;
     Ok(format!(
@@ -322,6 +336,15 @@ ANALYZE {schema}.transaction_location;
 ANALYZE {schema}.subtree_root;
 ANALYZE {schema}.mempool_active_entry;
 ANALYZE {schema}.mempool_event;
+"
+    ))
+}
+
+/// Builds `ANALYZE` statements for the provisional wallet tables.
+pub fn build_wallet_analyze_sql(schema_name: &str) -> Result<String, BenchError> {
+    let schema = validate_schema_name(schema_name)?;
+    Ok(format!(
+        r"
 ANALYZE {schema}.wallet_utxo;
 ANALYZE {schema}.wallet_address_tx;
 "
@@ -354,8 +377,10 @@ mod tests {
     fn generated_ddl_enforces_external_toast_constraints_and_pooler_safety()
     -> Result<(), BenchError> {
         let create_sql = build_create_schema_sql(DEFAULT_POSTGRES_SEGMENTED_SCHEMA)?;
-        let finalize_sql = build_finalize_schema_sql(DEFAULT_POSTGRES_SEGMENTED_SCHEMA)?;
-        let analyze_sql = build_analyze_sql(DEFAULT_POSTGRES_SEGMENTED_SCHEMA)?;
+        let finalize_sql = build_finalize_schema_sql(DEFAULT_POSTGRES_SEGMENTED_SCHEMA)?
+            + &build_wallet_finalize_schema_sql(DEFAULT_POSTGRES_SEGMENTED_SCHEMA)?;
+        let analyze_sql = build_analyze_sql(DEFAULT_POSTGRES_SEGMENTED_SCHEMA)?
+            + &build_wallet_analyze_sql(DEFAULT_POSTGRES_SEGMENTED_SCHEMA)?;
 
         for expected_fragment in [
             "SET STORAGE EXTERNAL",

@@ -96,6 +96,14 @@ jq -e \
     [$maximum, ([$minimum, $value] | max)] | min;
   def duration:
     type == "number" and . >= 0;
+  def preparation_stages:
+    type == "array"
+    and all(.[];
+      exact_keys(["samples", "seconds", "stage"])
+      and (.stage | type == "string" and length > 0)
+      and (.seconds | duration)
+      and (.samples | nonnegative_integer))
+    and ([.[].stage] | length == (unique | length));
   def hex_bytes($bytes):
     type == "string" and length == ($bytes * 2) and test("^[0-9a-f]+$");
   def utc_timestamp:
@@ -297,6 +305,7 @@ jq -e \
     | exact_keys([
       "acceptance",
       "benchmark_client_peak_rss",
+      "canonical_preparation_stages",
       "canonical_storage_ready",
       "contract_identity",
       "contracts",
@@ -310,7 +319,7 @@ jq -e \
       "wallet_storage_ready"
     ])
     and .contract_identity == "benchmark-report"
-    and .report_format_version == 1
+    and .report_format_version == 2
     and .measurement_kind == "rocksdb-storage-lifecycle"
     and (.storage_candidate
       | exact_keys([
@@ -362,6 +371,7 @@ jq -e \
       | exact_keys([
           "family",
           "fixed_build_tip",
+          "fixture_manifest_sha256",
           "network",
           "network_upgrade_activation_count",
           "network_upgrade_activations_fingerprint_hex",
@@ -370,6 +380,7 @@ jq -e \
           "source_tip_at_freeze"
         ])
       and .family == "zebra-json-rpc"
+      and .fixture_manifest_sha256 == null
       and .network == $expected_network
       and (.network_upgrade_activation_count | positive_integer)
       and .network_upgrade_activations_fingerprint_version == 1
@@ -416,9 +427,13 @@ jq -e \
             "wallet_rocksdb",
             "wallet_sst_target_logical_bytes",
             "canonical_publication_mode",
+            "raw_blob_retention",
+            "tree_hashing_workers",
             "tree_state_checkpoint_coverage"
           ]
         )
+      and .raw_blob_retention == "none"
+      and .tree_hashing_workers == 1
       and (
           (.tree_state_checkpoint_coverage == "every-block"
             or .tree_state_checkpoint_coverage == "cadence-and-tip")
@@ -490,6 +505,7 @@ jq -e \
       and .wallet_max_temporary_file_bytes_per_sorter == 206158430208
       and .wallet_sst_target_logical_bytes == 134217728
       and .wallet_max_accounted_reorg_undo_bytes == 536870912)
+    and (.canonical_preparation_stages | preparation_stages)
     and (.acceptance
       | exact_keys(["canonical_storage_ready", "wallet_storage_ready"])
       and (.canonical_storage_ready | acceptance("canonical-storage-ready"))
@@ -524,7 +540,8 @@ jq -e \
             "visible_epoch_id",
             "visible_event_sequence",
             "visible_tip",
-            "tree_state_checkpoint_count"
+            "tree_state_checkpoint_count",
+            "wal_file_bytes"
           ]
         )
       and .scope == "canonical-storage-ready"
@@ -554,6 +571,8 @@ jq -e \
       and (.sst_file_bytes | positive_integer)
       and (.sst_file_count | positive_integer)
       and (.physical_store_bytes | positive_integer)
+      and (.wal_file_bytes | nonnegative_integer)
+      and .wal_file_bytes <= .physical_store_bytes
       and (.database_io_mode | type == "string" and length > 0)
       and .source_tip_checkpoint_authenticated == true
       and .cold_reopen_evidence_match == true))
@@ -575,7 +594,8 @@ jq -e \
           "source_event_sequence",
           "source_sequence_digest",
           "source_tip",
-          "utxo_summary"
+          "utxo_summary",
+          "wal_file_bytes"
         ])
       and .scope == "wallet-storage-ready"
       and .source_epoch_id == $report.canonical_storage_ready.visible_epoch_id
@@ -664,6 +684,8 @@ jq -e \
       and .phase_durations.total_seconds == $report.phase_durations.wallet_build_seconds
       and (.build_stages | wallet_build_stages($report.wallet_storage_ready.phase_durations.total_seconds))
       and (.physical_store_bytes | positive_integer)
+      and (.wal_file_bytes | nonnegative_integer)
+      and .wal_file_bytes <= .physical_store_bytes
       and .cold_reopen_evidence_match == true
       and .canonical_fence_match == true)
     and (.benchmark_client_peak_rss

@@ -19,12 +19,15 @@ use zinder_bench::{
             DEFAULT_SETTLED_SEGMENT_BLOCKS, MAX_SETTLED_SEGMENT_BYTES,
         },
     },
+    preparation_stages::{PreparationStageSeconds, preparation_stages_from_prometheus},
     range_streaming::DEFAULT_RANGE_STREAMING_CHUNK_BLOCKS,
+    recorder::install_recorder,
     report::{
         BenchmarkReport, FixtureCachePolicy, FixtureSummary, PostgresSegmentedBaselineInput,
         PostgresSegmentedReportInputs, PostgresSegmentedRuntimeEvidence,
-        PostgresSegmentedStreamingBaselineInput, build_postgres_segmented_storage_report,
-        is_immutable_image_reference, is_valid_benchmark_trial_id,
+        PostgresSegmentedStreamingBaselineInput, RocksDbBuildBaseline,
+        build_postgres_segmented_storage_report, is_immutable_image_reference,
+        is_valid_benchmark_trial_id,
     },
     rss::peak_rss,
 };
@@ -33,6 +36,8 @@ use zinder_core::{BlockHeight, UnixTimestampMillis};
 /// Report contract and format the streaming baseline parser accepts.
 const ROCKSDB_COMPACT_BLOCK_RANGE_CONTRACT: &str = "rocksdb-compact-block-range";
 const ROCKSDB_COMPACT_BLOCK_RANGE_STREAMING_FORMAT_VERSION: u64 = 5;
+/// Lifecycle report format that carries fixture provenance, WAL bytes, and preparation stages.
+const ROCKSDB_STORAGE_LIFECYCLE_BASELINE_FORMAT_VERSION: u64 = 2;
 
 const DEFAULT_POSTGRES_DATABASE_URL_ENV: &str = "ZINDER_BENCH_POSTGRES_DATABASE_URL";
 
@@ -95,6 +100,9 @@ pub(super) struct PostgresSegmentedArgs {
     /// Synthetic mempool transactions admitted and evicted per tip block.
     #[arg(long, default_value_t = 8)]
     mempool_churn_txs_per_block: u32,
+    /// Blocks parsed concurrently; a build baseline must report the same value.
+    #[arg(long, default_value_t = NonZeroU32::MIN)]
+    block_prepare_concurrency: NonZeroU32,
     /// Optional `RocksDB` lifecycle baseline report JSON (`rocksdb-storage-lifecycle`) matching the fixture network, range, retention, and canonical-plus-wallet scope for ADR-0004 Decision 7 build/storage comparison.
     #[arg(long)]
     rocksdb_baseline_report: Option<PathBuf>,
@@ -182,6 +190,7 @@ pub(super) async fn run_postgres_segmented_cli(
     }
 
     validate_cli_provenance_and_partitions(&args, run_started_at_unix_millis)?;
+    let metrics = install_recorder()?;
     let manifest = FixtureManifest::read(&args.fixture)?;
     let fixture_summary = FixtureSummary::try_from(&manifest)?;
     let baselines = read_baselines(&args, &fixture_summary)?;
@@ -207,12 +216,15 @@ pub(super) async fn run_postgres_segmented_cli(
         concurrent_readers: args.concurrent_readers,
         mempool_churn_txs_per_block: args.mempool_churn_txs_per_block,
         range_streaming: baselines.range_streaming,
+        block_prepare_concurrency: args.block_prepare_concurrency,
     })
     .await?;
     require_streaming_digest_parity(&run_report, baselines.streaming_baseline.as_ref())?;
 
     let report_path = args.report.clone();
-    let inputs = report_inputs(args, run_report, baselines, run_started_at_unix_millis);
+    let construction_stage_metrics = preparation_stages_from_prometheus(&metrics.render());
+    let mut inputs = report_inputs(args, run_report, baselines, run_started_at_unix_millis);
+    inputs.construction_stage_metrics = construction_stage_metrics;
     let report = build_postgres_segmented_storage_report(fixture_summary, inputs);
     report.validate()?;
     Ok(PostgresSegmentedCommandOutput {
@@ -241,6 +253,7 @@ fn read_baselines(
                 &BaselineExpectation {
                     fixture: fixture_summary,
                     full_blocks: args.full_blocks,
+                    block_prepare_concurrency: args.block_prepare_concurrency.get(),
                 },
             )
         })
@@ -278,6 +291,7 @@ fn report_inputs(
         run,
         baseline: baselines.baseline,
         streaming_baseline: baselines.streaming_baseline,
+        construction_stage_metrics: Vec::new(),
         runtime_evidence: PostgresSegmentedRuntimeEvidence {
             database_image_reference: args.database_image_reference,
             pooler_image_reference: args.pooler_image_reference,
@@ -547,6 +561,7 @@ fn read_env_url(env_var: &str, flag: &str) -> Result<String, BenchError> {
 struct BaselineExpectation<'a> {
     fixture: &'a FixtureSummary,
     full_blocks: bool,
+    block_prepare_concurrency: u32,
 }
 
 struct StreamingBaselineExpectation<'a> {
@@ -600,11 +615,9 @@ fn read_rocksdb_baseline_report(
     let raw = fs::read(path).map_err(|err| BenchError::io(path, err))?;
     let json_doc: serde_json::Value = serde_json::from_slice(&raw)
         .map_err(|err| BenchError::report_format(format!("invalid baseline report JSON: {err}")))?;
-    if json_req_str(&json_doc, "/contract_identity")? != "benchmark-report"
-        || json_req_u64(&json_doc, "/report_format_version")? != 1
-    {
+    if json_req_str(&json_doc, "/contract_identity")? != "benchmark-report" {
         return Err(BenchError::report_format(
-            "baseline report contract_identity or report_format_version is unsupported",
+            "baseline report contract_identity is unsupported",
         ));
     }
     match json_req_str(&json_doc, "/measurement_kind")? {
@@ -641,32 +654,21 @@ fn parse_rocksdb_lifecycle_baseline(
     json_doc: &serde_json::Value,
     expected: &BaselineExpectation<'_>,
 ) -> Result<PostgresSegmentedBaselineInput, BenchError> {
-    if json_req_str(json_doc, "/storage_candidate/id")? != "rocksdb-storage-lifecycle"
+    if json_req_u64(json_doc, "/report_format_version")?
+        != ROCKSDB_STORAGE_LIFECYCLE_BASELINE_FORMAT_VERSION
+        || json_req_str(json_doc, "/storage_candidate/id")? != "rocksdb-storage-lifecycle"
         || json_req_str(json_doc, "/storage_candidate/canonical_engine")? != "rocksdb"
         || json_req_str(json_doc, "/storage_candidate/topology")? != "rocksdb"
     {
         return Err(BenchError::report_format(
-            "baseline storage_candidate is not rocksdb-storage-lifecycle",
+            "baseline must be a rocksdb-storage-lifecycle report in format 2",
         ));
     }
-    if expected.full_blocks {
-        return Err(BenchError::report_format(
-            "rocksdb-storage-lifecycle baseline retains RawBlobRetention::None and is incompatible with --full-blocks",
-        ));
-    }
+    validate_lifecycle_baseline_work(json_doc, expected)?;
     validate_lifecycle_baseline_dataset(json_doc, expected.fixture)?;
-
-    let total_secs = json_req_f64(json_doc, "/phase_durations/total_seconds")?;
-    let can_bytes = json_req_u64(json_doc, "/canonical_storage_ready/physical_store_bytes")?;
-    let wal_bytes = json_req_u64(json_doc, "/wallet_storage_ready/physical_store_bytes")?;
-    let total_bytes = can_bytes
-        .checked_add(wal_bytes)
-        .filter(|&sum| sum > 0)
-        .ok_or_else(|| BenchError::report_format("baseline storage bytes must be positive"))?;
-
     Ok(PostgresSegmentedBaselineInput {
-        build_seconds: Some(total_secs),
-        storage_bytes: Some(total_bytes),
+        build: parse_lifecycle_build_baseline(json_doc)?,
+        fixture_manifest_sha256: expected.fixture.digest_sha256.clone(),
         network: expected.fixture.network.clone(),
         first_height: expected.fixture.from_height,
         tip_height: expected.fixture.to_height,
@@ -676,9 +678,117 @@ fn parse_rocksdb_lifecycle_baseline(
             .canonical_block_facts_digest_evidence
             .sequence_digest_sha256
             .clone(),
-        full_blocks: false,
+        full_blocks: expected.full_blocks,
         includes_wallet_projection: true,
     })
+}
+
+/// Rejects a lifecycle baseline that did different work: built from a node or
+/// another fixture, with another stored module set, checkpoint coverage, or
+/// block-preparation concurrency.
+fn validate_lifecycle_baseline_work(
+    json_doc: &serde_json::Value,
+    expected: &BaselineExpectation<'_>,
+) -> Result<(), BenchError> {
+    if json_req_str(json_doc, "/source/family")? != "canonical-fixture"
+        || json_doc
+            .pointer("/source/fixture_manifest_sha256")
+            .and_then(serde_json::Value::as_str)
+            != Some(expected.fixture.digest_sha256.as_str())
+    {
+        return Err(BenchError::report_format(
+            "build baseline must be a fixture-fed lifecycle over the same fixture manifest digest",
+        ));
+    }
+    let expected_retention = if expected.full_blocks { "all" } else { "none" };
+    if json_req_str(json_doc, "/resource_limits/raw_blob_retention")? != expected_retention {
+        return Err(BenchError::report_format(format!(
+            "build baseline stored module set differs: PostgreSQL full_blocks={} needs RocksDB raw_blob_retention {expected_retention}",
+            expected.full_blocks
+        )));
+    }
+    if json_req_str(json_doc, "/resource_limits/tree_state_checkpoint_coverage")?
+        != "cadence-and-tip"
+    {
+        return Err(BenchError::report_format(
+            "build baseline must persist cadence-and-tip tree-state checkpoints, as the PostgreSQL arm does",
+        ));
+    }
+    let rocksdb_concurrency = json_req_u64(json_doc, "/resource_limits/block_prepare_concurrency")?;
+    if rocksdb_concurrency != u64::from(expected.block_prepare_concurrency) {
+        return Err(BenchError::report_format(format!(
+            "--block-prepare-concurrency ({}) differs from the RocksDB baseline ({rocksdb_concurrency})",
+            expected.block_prepare_concurrency
+        )));
+    }
+    Ok(())
+}
+
+fn parse_lifecycle_build_baseline(
+    json_doc: &serde_json::Value,
+) -> Result<RocksDbBuildBaseline, BenchError> {
+    let phase =
+        |name: &str| json_req_non_negative_f64(json_doc, &format!("/phase_durations/{name}"));
+    let canonical_seconds = phase("source_discovery_seconds")?
+        + phase("canonical_store_initialization_seconds")?
+        + phase("canonical_source_load_seconds")?
+        + phase("canonical_cold_validation_seconds")?
+        + phase("canonical_ready_publication_seconds")?
+        + phase("canonical_cold_reopen_seconds")?;
+    let wallet_seconds = phase("wallet_build_seconds")? + phase("final_cold_reopen_seconds")?;
+    let canonical_physical_bytes =
+        json_req_u64(json_doc, "/canonical_storage_ready/physical_store_bytes")?;
+    let wallet_physical_bytes =
+        json_req_u64(json_doc, "/wallet_storage_ready/physical_store_bytes")?;
+    if canonical_physical_bytes.saturating_add(wallet_physical_bytes) == 0 {
+        return Err(BenchError::report_format(
+            "baseline storage bytes must be positive",
+        ));
+    }
+    let preparation_stages: Vec<PreparationStageSeconds> = serde_json::from_value(
+        json_doc
+            .pointer("/canonical_preparation_stages")
+            .cloned()
+            .ok_or_else(|| {
+                BenchError::report_format("baseline missing /canonical_preparation_stages")
+            })?,
+    )
+    .map_err(|err| {
+        BenchError::report_format(format!("invalid baseline preparation stages: {err}"))
+    })?;
+    Ok(RocksDbBuildBaseline {
+        canonical_seconds,
+        wallet_seconds,
+        total_seconds: json_req_f64(json_doc, "/phase_durations/total_seconds")?,
+        canonical_physical_bytes,
+        wallet_physical_bytes,
+        canonical_wal_bytes: json_req_u64(json_doc, "/canonical_storage_ready/wal_file_bytes")?,
+        wallet_wal_bytes: json_req_u64(json_doc, "/wallet_storage_ready/wal_file_bytes")?,
+        block_prepare_concurrency: u32::try_from(json_req_u64(
+            json_doc,
+            "/resource_limits/block_prepare_concurrency",
+        )?)
+        .map_err(|_| BenchError::report_format("baseline block_prepare_concurrency exceeds u32"))?,
+        tree_hashing_workers: u32::try_from(json_req_u64(
+            json_doc,
+            "/resource_limits/tree_hashing_workers",
+        )?)
+        .map_err(|_| BenchError::report_format("baseline tree_hashing_workers exceeds u32"))?,
+        preparation_stages,
+    })
+}
+
+fn json_req_non_negative_f64(doc: &serde_json::Value, ptr: &str) -> Result<f64, BenchError> {
+    let number = doc
+        .pointer(ptr)
+        .and_then(serde_json::Value::as_f64)
+        .ok_or_else(|| BenchError::report_format(format!("baseline missing {ptr}")))?;
+    if !number.is_finite() || number < 0.0 {
+        return Err(BenchError::report_format(format!(
+            "baseline {ptr} must be finite and non-negative"
+        )));
+    }
+    Ok(number)
 }
 
 fn read_rocksdb_streaming_baseline_report(
@@ -884,17 +994,43 @@ mod tests {
     }
 
     fn valid_lifecycle_baseline_json() -> serde_json::Value {
+        let stages: Vec<serde_json::Value> =
+            zinder_bench::preparation_stages::REQUIRED_MATCHED_PREPARATION_STAGES
+                .iter()
+                .map(|stage| serde_json::json!({ "stage": stage, "seconds": 0.5, "samples": 10 }))
+                .collect();
         serde_json::json!({
             "contract_identity": "benchmark-report",
-            "report_format_version": 1,
+            "report_format_version": 2,
             "measurement_kind": "rocksdb-storage-lifecycle",
             "storage_candidate": {
                 "id": "rocksdb-storage-lifecycle",
                 "canonical_engine": "rocksdb",
                 "topology": "rocksdb"
             },
-            "source": { "network": "zcash-regtest" },
-            "phase_durations": { "total_seconds": 12.5 },
+            "source": {
+                "family": "canonical-fixture",
+                "network": "zcash-regtest",
+                "fixture_manifest_sha256": "33".repeat(32)
+            },
+            "resource_limits": {
+                "raw_blob_retention": "none",
+                "tree_state_checkpoint_coverage": "cadence-and-tip",
+                "block_prepare_concurrency": 4,
+                "tree_hashing_workers": 1
+            },
+            "phase_durations": {
+                "source_discovery_seconds": 0.5,
+                "canonical_store_initialization_seconds": 0.5,
+                "canonical_source_load_seconds": 5.0,
+                "canonical_cold_validation_seconds": 0.0,
+                "canonical_ready_publication_seconds": 0.5,
+                "canonical_cold_reopen_seconds": 0.5,
+                "wallet_build_seconds": 4.5,
+                "final_cold_reopen_seconds": 0.5,
+                "total_seconds": 12.5
+            },
+            "canonical_preparation_stages": stages,
             "canonical_storage_ready": {
                 "scope": "canonical-storage-ready",
                 "first_retained_block": { "height": 1, "hash_hex": "aa".repeat(32) },
@@ -902,6 +1038,7 @@ mod tests {
                 "block_count": 10,
                 "sequence_digest": { "sha256": "22".repeat(32) },
                 "physical_store_bytes": 800_000_u64,
+                "wal_file_bytes": 4_096_u64,
                 "cold_reopen_evidence_match": true
             },
             "wallet_storage_ready": {
@@ -909,10 +1046,22 @@ mod tests {
                 "scanned_block_count": 10,
                 "source_sequence_digest": { "sha256": "22".repeat(32) },
                 "physical_store_bytes": 187_654_u64,
+                "wal_file_bytes": 0_u64,
                 "cold_reopen_evidence_match": true,
                 "canonical_fence_match": true
             }
         })
+    }
+
+    fn lifecycle_expectation(
+        fixture: &zinder_bench::report::FixtureSummary,
+        full_blocks: bool,
+    ) -> BaselineExpectation<'_> {
+        BaselineExpectation {
+            fixture,
+            full_blocks,
+            block_prepare_concurrency: 4,
+        }
     }
 
     fn write_json_temp(doc: &serde_json::Value) -> Result<NamedTempFile, crate::BenchError> {
@@ -928,17 +1077,25 @@ mod tests {
     -> Result<(), crate::BenchError> {
         let fixture = test_fixture_summary();
         let file = write_json_temp(&valid_lifecycle_baseline_json())?;
-        let parsed = read_rocksdb_baseline_report(
-            file.path(),
-            &BaselineExpectation {
-                fixture: &fixture,
-                full_blocks: false,
-            },
-        )?;
-        assert_eq!(parsed.build_seconds, Some(12.5));
-        assert_eq!(parsed.storage_bytes, Some(987_654));
+        let parsed =
+            read_rocksdb_baseline_report(file.path(), &lifecycle_expectation(&fixture, false))?;
+        assert_eq!(parsed.build.total_seconds, 12.5);
+        assert_eq!(parsed.build.canonical_seconds, 7.0);
+        assert_eq!(parsed.build.wallet_seconds, 5.0);
+        assert_eq!(parsed.build.canonical_physical_bytes, 800_000);
+        assert_eq!(parsed.build.canonical_wal_bytes, 4_096);
+        assert_eq!(parsed.build.block_prepare_concurrency, 4);
+        assert_eq!(parsed.build.preparation_stages.len(), 8);
         assert!(parsed.includes_wallet_projection);
         assert!(!parsed.full_blocks);
+
+        let mut full = valid_lifecycle_baseline_json();
+        full["resource_limits"]["raw_blob_retention"] = serde_json::json!("all");
+        let full_parsed = read_rocksdb_baseline_report(
+            write_json_temp(&full)?.path(),
+            &lifecycle_expectation(&fixture, true),
+        )?;
+        assert!(full_parsed.full_blocks);
         Ok(())
     }
 
@@ -946,10 +1103,7 @@ mod tests {
     fn baseline_rejects_postgres_diagnostic_and_canonical_only_reports()
     -> Result<(), crate::BenchError> {
         let fixture = test_fixture_summary();
-        let expected = BaselineExpectation {
-            fixture: &fixture,
-            full_blocks: false,
-        };
+        let expected = lifecycle_expectation(&fixture, false);
 
         let pg_diag = write_json_temp(&serde_json::json!({
             "contract_identity": "benchmark-report",
@@ -994,10 +1148,34 @@ mod tests {
     fn lifecycle_baseline_rejects_mismatched_network_range_and_retention()
     -> Result<(), crate::BenchError> {
         let fixture = test_fixture_summary();
-        let expected = BaselineExpectation {
-            fixture: &fixture,
-            full_blocks: false,
-        };
+        let expected = lifecycle_expectation(&fixture, false);
+
+        for (pointer, replacement) in [
+            ("/report_format_version", serde_json::json!(1)),
+            ("/source/family", serde_json::json!("zebra-json-rpc")),
+            (
+                "/source/fixture_manifest_sha256",
+                serde_json::json!("44".repeat(32)),
+            ),
+            (
+                "/resource_limits/tree_state_checkpoint_coverage",
+                serde_json::json!("every-block"),
+            ),
+            (
+                "/resource_limits/block_prepare_concurrency",
+                serde_json::json!(8),
+            ),
+        ] {
+            let mut tampered = valid_lifecycle_baseline_json();
+            if let Some(slot) = tampered.pointer_mut(pointer) {
+                *slot = replacement;
+            }
+            assert!(
+                read_rocksdb_baseline_report(write_json_temp(&tampered)?.path(), &expected)
+                    .is_err(),
+                "baseline with tampered {pointer} must be rejected"
+            );
+        }
 
         let mut wrong_net = valid_lifecycle_baseline_json();
         wrong_net["source"]["network"] = serde_json::json!("zcash-testnet");
@@ -1019,10 +1197,7 @@ mod tests {
                 .is_err()
         );
 
-        let full_blocks_expected = BaselineExpectation {
-            fixture: &fixture,
-            full_blocks: true,
-        };
+        let full_blocks_expected = lifecycle_expectation(&fixture, true);
         assert!(
             read_rocksdb_baseline_report(
                 write_json_temp(&valid_lifecycle_baseline_json())?.path(),

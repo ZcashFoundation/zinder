@@ -38,7 +38,7 @@ validate_segmented_report() {
       );
     .contract_identity == "benchmark-report"
     and .measurement_kind == "postgres-segmented-storage"
-    and .report_format_version == 2
+    and .report_format_version == 3
     and .storage_candidate.id == "postgres-segmented-storage"
     and .storage_candidate.canonical_engine == "postgres"
     and .storage_candidate.topology == "postgres-segmented"
@@ -49,7 +49,7 @@ validate_segmented_report() {
     and .server_settings.full_page_writes == true
     and .server_settings.synchronous_commit == "on"
     and (.server_settings.wal_level == "replica" or .server_settings.wal_level == "logical")
-    and .configuration.schema_version == 2
+    and .configuration.schema_version == 3
     and (.configuration.max_segment_bytes > 0 and .configuration.max_segment_bytes <= 268435456)
     and .configuration.total_block_count == .fixture.block_count
     and (.configuration.bulk_block_count + .configuration.tip_follow_block_count) == .configuration.total_block_count
@@ -106,6 +106,87 @@ validate_segmented_report() {
         and (.adr0004_gate_evaluation.streaming_throughput_ratio_vs_rocksdb | type == "number" and . > 0)
         and .adr0004_gate_evaluation.streaming_throughput_gate_passed
           == (.adr0004_gate_evaluation.streaming_throughput_ratio_vs_rocksdb >= 0.5)
+      else true end
+    )
+    and ([
+      .timings.wallet_copy_seconds,
+      .timings.wallet_finalize_seconds,
+      .timings.durable_checkpoint_seconds,
+      .timings.fresh_validation_seconds
+    ] | all(.[]; type == "number" and . >= 0))
+    and .timings.wallet_copy_seconds <= .timings.bulk_copy_seconds
+    and .timings.wallet_finalize_seconds <= .timings.finalize_seconds
+    and (.durable_checkpoint_performed | type == "boolean")
+    and (
+      if .footprint.retained_wal_bytes == null then
+        .footprint.total_storage_bytes_with_retained_wal == null
+      else
+        (.footprint.retained_wal_bytes | type == "number" and . >= 0)
+        and .footprint.total_storage_bytes_with_retained_wal
+          == (.footprint.total_storage_bytes + .footprint.retained_wal_bytes)
+      end
+    )
+    and (.preparation.block_prepare_concurrency | type == "number" and . >= 1)
+    and .preparation.tree_hashing_workers == 1
+    and (.preparation.commitment_tree_hashing | type == "boolean")
+    and (.preparation.stages | type == "array")
+    and (.build_comparison
+      | .gate_statistic == "combined-canonical-plus-wallet-seconds"
+      and .wallet_comparison_provisional == true
+      and (.postgres_wallet_tables | type == "array" and length > 0)
+      and (.rocksdb_wallet_families_absent_in_postgres | type == "array" and length > 0)
+      and .preparation.required_stages == [
+        "block_parse",
+        "transaction_facts",
+        "compact_artifacts",
+        "block_replay",
+        "commitment_extract",
+        "position",
+        "tree_hashing_append",
+        "tree_hashing_checkpoint"
+      ]
+      and (if .preparation.matched == true then
+            (.preparation.missing_in_postgres | length == 0)
+            and (.preparation.missing_in_rocksdb | length == 0)
+          else true end))
+    and close_to(
+      .build_comparison.canonical_seconds + .build_comparison.wallet_seconds;
+      .build_comparison.combined_seconds
+    )
+    and close_to(
+      .build_comparison.combined_seconds;
+      .timings.bulk_build_seconds + .timings.fresh_validation_seconds + .timings.durable_checkpoint_seconds
+    )
+    and close_to(
+      .build_comparison.wallet_seconds;
+      .timings.wallet_projection_seconds + .timings.wallet_copy_seconds + .timings.wallet_finalize_seconds
+    )
+    and (.size_comparison
+      | .gate_statistic == "combined-relations-plus-retained-wal-bytes"
+      and .wallet_comparison_provisional == true)
+    and .size_comparison.total_bytes_without_wal == .footprint.total_storage_bytes
+    and .size_comparison.retained_wal_bytes == .footprint.retained_wal_bytes
+    and .size_comparison.total_bytes_with_retained_wal == .footprint.total_storage_bytes_with_retained_wal
+    and .adr0004_gate_evaluation.build_gate_statistic == .build_comparison.gate_statistic
+    and .adr0004_gate_evaluation.storage_gate_statistic == .size_comparison.gate_statistic
+    and (
+      if .adr0004_gate_evaluation.build_time_ratio_vs_rocksdb != null
+        or .adr0004_gate_evaluation.build_time_gate_passed != null then
+        .build_comparison.preparation.matched == true
+        and (.adr0004_gate_evaluation.build_time_ratio_vs_rocksdb | type == "number" and . > 0)
+        and .adr0004_gate_evaluation.build_time_ratio_vs_rocksdb == .build_comparison.combined_ratio
+        and .adr0004_gate_evaluation.build_time_gate_passed
+          == (.adr0004_gate_evaluation.build_time_ratio_vs_rocksdb <= 4)
+      else true end
+    )
+    and (
+      if .adr0004_gate_evaluation.storage_size_ratio_vs_rocksdb != null
+        or .adr0004_gate_evaluation.storage_size_gate_passed != null then
+        .footprint.retained_wal_bytes != null
+        and (.adr0004_gate_evaluation.storage_size_ratio_vs_rocksdb | type == "number" and . > 0)
+        and .adr0004_gate_evaluation.storage_size_ratio_vs_rocksdb == .size_comparison.combined_ratio_with_wal
+        and .adr0004_gate_evaluation.storage_size_gate_passed
+          == (.adr0004_gate_evaluation.storage_size_ratio_vs_rocksdb < 2)
       else true end
     )
     and (.reader_workload.ready_workers | type == "number" and . >= 0)

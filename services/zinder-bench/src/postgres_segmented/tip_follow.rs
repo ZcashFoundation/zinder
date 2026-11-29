@@ -30,8 +30,6 @@ pub struct TipFollowParameters {
     pub schema_name: String,
     /// Active fenced writer term verified on every tip commit.
     pub fence: WriterFenceHandle,
-    /// First block height of the benchmark chain.
-    pub first_height: BlockHeight,
     /// Whether `ZSBLKB01` / `raw_block_bytes` retention is enabled.
     pub full_blocks: bool,
     /// Settled segment byte upper bound.
@@ -76,7 +74,6 @@ pub struct TipFollowState {
     network: Network,
     schema_name: String,
     fence: WriterFenceHandle,
-    first_height: BlockHeight,
     full_blocks: bool,
     max_segment_bytes: u64,
     settled_segment_blocks: u32,
@@ -104,7 +101,6 @@ impl TipFollowState {
             network: params.network,
             schema_name: params.schema_name,
             fence: params.fence,
-            first_height: params.first_height,
             full_blocks: params.full_blocks,
             max_segment_bytes: params.max_segment_bytes,
             settled_segment_blocks: params.settled_segment_blocks,
@@ -187,7 +183,6 @@ impl TipFollowState {
         let payload = TipCommitPayload {
             fence: self.fence,
             full_blocks: self.full_blocks,
-            first_height: self.first_height,
             block,
             wallet_delta: &staged_wallet.delta,
             evicted_mempool_txids: &evicted_txids,
