@@ -31,7 +31,6 @@ use zinder_proto::v1::explorer::{
 use zinder_proto::v1::wallet::wallet_query_client::WalletQueryClient;
 use zinder_runtime::AuthenticatedChannel;
 
-use super::canonical_read::SharedCanonicalSecondary;
 use super::chain_epoch::resolve_chain_epoch;
 use super::error::ExplorerError;
 use super::freshness::{
@@ -56,7 +55,6 @@ const MAX_MIGRATION_ROWS_PER_REQUEST: usize = 65_536;
 pub(crate) async fn query_migration_overview(
     materialized_view_store: &MaterializedViewStore,
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
-    canonical_store: Option<&SharedCanonicalSecondary>,
     upstream_observation_cache: &UpstreamObservationCache,
     request: Request<MigrationOverviewRequest>,
 ) -> Result<Response<MigrationOverviewResponse>, Status> {
@@ -87,7 +85,6 @@ pub(crate) async fn query_migration_overview(
                 EXPLORER_MIGRATION_OVERVIEW_V1,
                 chain_epoch,
                 wallet_client,
-                canonical_store,
             )
             .await?,
             read_latest_pool_totals(materialized_view_store)?.map(|totals| totals.block_height),

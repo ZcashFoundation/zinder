@@ -97,9 +97,9 @@ use super::displaced_blocks::{
 use super::error::ExplorerError;
 use super::fee_summary::query_fee_summary;
 use super::freshness::{
-    UnfencedViewAdmission, UpstreamObservationCache, ViewAdmission, attach_upstream_observation,
-    build_explorer_freshness, read_indexed_tip, read_materialized_view_status,
-    spawn_upstream_observation_probe_task, unfenced_view_admission, vouched_view_status,
+    UpstreamObservationCache, ViewAdmission, attach_upstream_observation, build_explorer_freshness,
+    read_indexed_tip, read_materialized_view_status, spawn_upstream_observation_probe_task,
+    view_admission, vouched_view_status, withhold_view_freshness,
 };
 use super::mempool::{query_mempool_activity, query_mempool_snapshot, query_mempool_summary};
 use super::mempool_event_counts::query_mempool_event_counts;
@@ -112,7 +112,9 @@ use super::overview_snapshot::query_overview_snapshot;
 use super::recent_transactions::{RecentTransactionsStream, query_recent_transactions};
 use super::search::query_search;
 use super::transaction_component_summary::query_transaction_component_summary;
-use super::transaction_detail::{TransactionDetailContext, query_transaction_detail};
+use super::transaction_detail::{
+    TransactionDetailContext, query_transaction_detail, withhold_transaction_detail_view_parts,
+};
 use super::transaction_history::{
     TransactionHistoryContext, TransactionHistoryMaterializedViewReadApi,
     TransactionHistoryMaterializedViewReadError, TransactionHistoryMaterializedViewReader,
@@ -414,10 +416,12 @@ impl ExplorerQueryGrpcAdapter {
             .filter(|capability| {
                 without_views.contains(capability)
                     || EVENT_DERIVED_VIEW_CAPABILITIES.contains(capability)
-                    || match admission.serving {
-                        ViewServing::All => true,
-                        ViewServing::Fenced => FENCED_VIEW_CAPABILITIES.contains(capability),
-                        ViewServing::Withheld => false,
+                    || match admission.views {
+                        ViewAdmission::OnReportedChain => true,
+                        ViewAdmission::AheadOfFence => {
+                            FENCED_VIEW_CAPABILITIES.contains(capability)
+                        }
+                        ViewAdmission::NotEstablished => false,
                     }
             })
             .collect()
@@ -472,28 +476,26 @@ impl ExplorerQueryGrpcAdapter {
 }
 
 /// What `ServerInfo` may vouch for, from the admissions the handlers run.
-#[derive(Default)]
 struct ServerInfoAdmission {
-    /// Which view handlers serve the views.
-    serving: ViewServing,
+    /// How far the current views are on the chain `WalletQuery` reports.
+    views: ViewAdmission,
     /// Whether the transaction history serves, which also needs its recorded
     /// epoch to resolve.
     history: bool,
-    /// Whether the views' newest block is the tip of the chain the admission
-    /// reports, by height and hash, which live health requires.
+    /// Whether the views' newest block is the reported tip, by height and
+    /// hash, which live health requires.
     at_reported_tip: bool,
 }
 
-/// Which view handlers serve the current views.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-enum ViewServing {
-    /// None: the views are not established on the reported chain.
-    #[default]
-    Withheld,
-    /// Only handlers that read at or below a fence they admit.
-    Fenced,
-    /// Every view handler, including those that cannot fence their reads.
-    All,
+impl ServerInfoAdmission {
+    /// The admission of views that could not be established.
+    const fn withheld() -> Self {
+        Self {
+            views: ViewAdmission::NotEstablished,
+            history: false,
+            at_reported_tip: false,
+        }
+    }
 }
 
 /// The view-derived parts of a `ServerInfo` response.
@@ -595,28 +597,64 @@ struct OperationNames {
 /// Runs a handler body whose required payload is canonical and whose view
 /// contribution is optional, such as freshness or enrichment.
 ///
-/// The body runs with the current views, as `$views`, or without them while
-/// they are withdrawn or a catch-up is stalled. When it read views and the
-/// views changed state while it ran (a view write, a stop, or a catch-up
-/// that stalled meanwhile), it runs again with `$views` absent. The response
-/// therefore keeps its canonical payload and drops the view-derived parts
-/// instead of failing because of the view store. A store attached during a
-/// body that read no views changes nothing it served.
+/// The body runs once, with the current views as `$views`, or without them
+/// while they are withdrawn or a catch-up is stalled. When it read views and
+/// they changed state while it ran (a view write, a stop, or a catch-up that
+/// stalled meanwhile), the response keeps its canonical payload and drops the
+/// parts it read from the views. A store attached during a body that read no
+/// views changes nothing it served.
 macro_rules! with_optional_views {
     ($adapter:expr, $views:ident => $body:expr) => {{
         let watch = $adapter.views_watch();
-        let (outcome, read_views) = {
-            let $views = $adapter.views();
-            let read_views = $views.is_some();
-            ($body, read_views)
-        };
-        if !read_views || $adapter.views_unchanged_since(watch) {
-            outcome
-        } else {
-            let $views: Option<&MaterializedViewStore> = None;
-            $body
+        let $views = $adapter.views();
+        let read_views = $views.is_some();
+        let mut outcome = $body;
+        if read_views
+            && !$adapter.views_unchanged_since(watch)
+            && let Ok(response) = outcome.as_mut()
+        {
+            ViewDecorated::withhold_view_parts(response.get_mut());
         }
+        outcome
     }};
+}
+
+/// A response whose canonical payload stands without the parts it read from
+/// the views.
+trait ViewDecorated {
+    /// Removes the parts this response read from the views.
+    fn withhold_view_parts(&mut self);
+}
+
+/// Implements [`ViewDecorated`] for responses whose only view-derived part is
+/// their freshness envelope.
+macro_rules! view_decorated_by_freshness {
+    ($($response:ty),+ $(,)?) => {$(
+        impl ViewDecorated for $response {
+            fn withhold_view_parts(&mut self) {
+                if let Some(freshness) = self.freshness.as_mut() {
+                    withhold_view_freshness(freshness);
+                }
+            }
+        }
+    )+};
+}
+
+view_decorated_by_freshness!(
+    SearchResponse,
+    MempoolSummaryResponse,
+    MempoolSnapshotResponse,
+    MempoolActivityResponse,
+    ValuePoolSummaryResponse,
+    NetworkUpgradeStatusResponse,
+    DisplacedBlockHistoryResponse,
+    DisplacedBlockDetailResponse,
+);
+
+impl ViewDecorated for TransactionDetailResponse {
+    fn withhold_view_parts(&mut self) {
+        withhold_transaction_detail_view_parts(self);
+    }
 }
 
 #[tonic::async_trait]
@@ -625,12 +663,12 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
         &self,
         _request: Request<ServerInfoRequest>,
     ) -> Result<Response<ServerInfoResponse>, Status> {
-        // View reads that failed or spanned a view change withhold the view
-        // parts: ServerInfo itself answers whatever state the views are in.
+        // ServerInfo answers whatever state the views are in: view reads that
+        // fail leave out the view parts.
         let watch = self.views_watch();
         let views = match self.server_info_views(true).await {
-            Ok(views) if self.views_unchanged_since(watch) => views,
-            Ok(_) | Err(_) => self.server_info_views(false).await?,
+            Ok(views) => views,
+            Err(_) => self.server_info_views(false).await?,
         };
         let wallet = if self.wallet_channel.is_some() {
             self.wallet_capabilities
@@ -645,23 +683,35 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
         } else {
             None
         };
+        let mut freshness = views.freshness;
+        let mut materialized_view_status = views.status;
+        let mut capabilities =
+            self.server_info_capabilities(wallet.as_deref(), views.store, &views.admission);
+        // The view claims stand only for a view state that held through the
+        // whole response, so this check is the last view access before the
+        // return, with no await between them.
+        if !self.views_unchanged_since(watch) {
+            capabilities = self.server_info_capabilities(
+                wallet.as_deref(),
+                None,
+                &ServerInfoAdmission::withheld(),
+            );
+            materialized_view_status = None;
+            withhold_view_freshness(&mut freshness);
+        }
         Ok(Response::new(ServerInfoResponse {
-            freshness: Some(views.freshness),
+            freshness: Some(freshness),
             info: Some(ExplorerServerInfo {
                 common: Some(ops::ServerInfo {
                     network: encode_zinder_native_chain_name(self.settings.network).to_owned(),
                     service_name: env!("CARGO_PKG_NAME").to_owned(),
                     service_version: env!("CARGO_PKG_VERSION").to_owned(),
                     build_git_commit: zinder_runtime::BUILD_GIT_COMMIT.to_owned(),
-                    capabilities: self
-                        .server_info_capabilities(wallet.as_deref(), views.store, &views.admission)
-                        .into_iter()
-                        .map(str::to_owned)
-                        .collect(),
+                    capabilities: capabilities.into_iter().map(str::to_owned).collect(),
                     contract_revision: zinder_proto::CONTRACT_REVISION,
                 }),
                 vendor: "Zinder".to_owned(),
-                materialized_view_status: views.status,
+                materialized_view_status,
                 materialized_view_identities: self.materialized_view_identities(),
             }),
         }))
@@ -676,7 +726,6 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             metric: "transaction_detail",
         };
         let started = Instant::now();
-        let request = request.into_inner();
         let outcome = with_optional_views!(self, views => async {
             let mut client = self.wallet_client(OP.method).await?;
             let network_upgrade_activations = self
@@ -691,7 +740,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
                     network_upgrade_activations: &network_upgrade_activations,
                     upstream_observation_cache: &self.upstream_observation_cache,
                 },
-                Request::new(request.clone()),
+                request,
             )
             .await
         }
@@ -828,7 +877,6 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             query_transaction_component_summary(
                 materialized_view_store,
                 &mut client,
-                self.canonical_store.as_ref(),
                 &self.upstream_observation_cache,
                 request,
             )
@@ -856,7 +904,6 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             query_transparent_address_ranking(
                 materialized_view_store,
                 &mut client,
-                self.canonical_store.as_ref(),
                 &self.upstream_observation_cache,
                 request,
             )
@@ -937,7 +984,6 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             metric: "search",
         };
         let started = Instant::now();
-        let request = request.into_inner();
         let outcome = with_optional_views!(self, views => async {
             let mut client = self.wallet_client(OP.method).await?;
             query_search(
@@ -945,7 +991,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
                 &mut client,
                 self.settings.network,
                 &self.upstream_observation_cache,
-                Request::new(request.clone()),
+                request,
             )
             .await
         }
@@ -992,7 +1038,6 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             metric: "mempool_summary",
         };
         let started = Instant::now();
-        let request = request.into_inner();
         let outcome = with_optional_views!(self, views => async {
             let mut client = self.wallet_client(OP.method).await?;
             query_mempool_summary(
@@ -1000,7 +1045,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
                 &mut client,
                 self.settings.network,
                 &self.upstream_observation_cache,
-                Request::new(request),
+                request,
             )
             .await
         }
@@ -1018,7 +1063,6 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             metric: "mempool_snapshot",
         };
         let started = Instant::now();
-        let request = request.into_inner();
         let outcome = with_optional_views!(self, views => async {
             let mut client = self.wallet_client(OP.method).await?;
             query_mempool_snapshot(
@@ -1026,7 +1070,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
                 &mut client,
                 self.settings.network,
                 &self.upstream_observation_cache,
-                Request::new(request.clone()),
+                request,
             )
             .await
         }
@@ -1044,7 +1088,6 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             metric: "mempool_activity",
         };
         let started = Instant::now();
-        let request = request.into_inner();
         let outcome = with_optional_views!(self, views => async {
             let mut client = self.wallet_client(OP.method).await?;
             query_mempool_activity(
@@ -1052,7 +1095,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
                 &mut client,
                 self.settings.network,
                 &self.upstream_observation_cache,
-                Request::new(request.clone()),
+                request,
             )
             .await
         }
@@ -1170,7 +1213,6 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             query_conventional_fee_distribution(
                 materialized_view_store,
                 &mut client,
-                self.canonical_store.as_ref(),
                 &self.upstream_observation_cache,
                 request,
             )
@@ -1208,14 +1250,13 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             metric: "value_pool_summary",
         };
         let started = Instant::now();
-        let request = request.into_inner();
         let outcome = with_optional_views!(self, views => async {
             let mut client = self.wallet_client(OP.method).await?;
             query_value_pool_summary(
                 views,
                 &mut client,
                 &self.upstream_observation_cache,
-                Request::new(request),
+                request,
             )
             .await
         }
@@ -1233,7 +1274,6 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             metric: "network_upgrade_status",
         };
         let started = Instant::now();
-        let request = request.into_inner();
         let outcome = with_optional_views!(self, views => async {
             let mut client = self.wallet_client(OP.method).await?;
             let network_upgrade_activations = self
@@ -1245,7 +1285,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
                 &network_upgrade_activations,
                 &mut client,
                 &self.upstream_observation_cache,
-                Request::new(request),
+                request,
             )
             .await
         }
@@ -1270,7 +1310,6 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             query_value_pool_flow_history(
                 materialized_view_store,
                 &mut client,
-                self.canonical_store.as_ref(),
                 &self.upstream_observation_cache,
                 request,
             )
@@ -1298,7 +1337,6 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             query_value_pool_flow_events_in_range(
                 materialized_view_store,
                 &mut client,
-                self.canonical_store.as_ref(),
                 &self.upstream_observation_cache,
                 request,
             )
@@ -1326,7 +1364,6 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             query_value_pool_flow_summary(
                 materialized_view_store,
                 &mut client,
-                self.canonical_store.as_ref(),
                 &self.upstream_observation_cache,
                 request,
             )
@@ -1354,7 +1391,6 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             query_value_pool_flow_amount_threshold_summary(
                 materialized_view_store,
                 &mut client,
-                self.canonical_store.as_ref(),
                 &self.upstream_observation_cache,
                 request,
             )
@@ -1382,7 +1418,6 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             query_value_pool_flow_rounded_amount_summary(
                 materialized_view_store,
                 &mut client,
-                self.canonical_store.as_ref(),
                 &self.upstream_observation_cache,
                 request,
             )
@@ -1410,7 +1445,6 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             query_value_pool_balance_history(
                 materialized_view_store,
                 &mut client,
-                self.canonical_store.as_ref(),
                 &self.upstream_observation_cache,
                 request,
             )
@@ -1460,7 +1494,6 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             metric: "displaced_block_history",
         };
         let started = Instant::now();
-        let request = request.into_inner();
         let outcome = with_optional_views!(self, views => async {
             let canonical_store = self.require_canonical_store(OP.method)?;
             query_displaced_block_history(
@@ -1469,7 +1502,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
                     materialized_view_store: views,
                     upstream_observation_cache: &self.upstream_observation_cache,
                 },
-                Request::new(request.clone()),
+                request,
             )
             .await
         }
@@ -1487,7 +1520,6 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             metric: "displaced_block_detail",
         };
         let started = Instant::now();
-        let request = request.into_inner();
         let outcome = with_optional_views!(self, views => async {
             let canonical_store = self.require_canonical_store(OP.method)?;
             query_displaced_block_detail(
@@ -1496,7 +1528,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
                     materialized_view_store: views,
                     upstream_observation_cache: &self.upstream_observation_cache,
                 },
-                Request::new(request.clone()),
+                request,
             )
             .await
         }
@@ -1648,7 +1680,6 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             query_migration_overview(
                 materialized_view_store,
                 &mut client,
-                self.canonical_store.as_ref(),
                 &self.upstream_observation_cache,
                 request,
             )
@@ -1769,7 +1800,7 @@ impl ExplorerQueryGrpcAdapter {
                 )
                 .await
             }
-            None => ServerInfoAdmission::default(),
+            None => ServerInfoAdmission::withheld(),
         };
         // One vouched status for every field that reports view health.
         let status = read_materialized_view_status(readable)?.map(|status| {
@@ -1786,49 +1817,35 @@ impl ExplorerQueryGrpcAdapter {
         })
     }
 
-    /// Runs, for `ServerInfo`, the admissions the view handlers run: whether
-    /// the views serve without a fence and at or below one against the chain
-    /// `WalletQuery` reports, and whether the transaction history's recorded
-    /// epoch resolves. Without a `WalletQuery` endpoint no chain is reported
-    /// to admit them against. Whatever is not established by `deadline` is
-    /// withheld, so a stalled history pin withholds only the history.
+    /// Runs, for `ServerInfo`, the admissions the view handlers run: how far
+    /// the current views are on the chain `WalletQuery` reports, and whether
+    /// the transaction history's recorded epoch resolves. Without a
+    /// `WalletQuery` endpoint no chain is reported to admit them against.
+    /// Whatever is not established by `deadline` is withheld, so a stalled
+    /// history pin withholds only the history.
     async fn server_info_admission(
         &self,
         store: &MaterializedViewStore,
         deadline: tokio::time::Instant,
     ) -> ServerInfoAdmission {
         let Ok(mut client) = self.wallet_client("ServerInfo").await else {
-            return ServerInfoAdmission::default();
+            return ServerInfoAdmission::withheld();
         };
-        let admission = tokio::time::timeout_at(deadline, async {
+        let Ok(Ok((chain_epoch, admission))) = tokio::time::timeout_at(deadline, async {
             let chain_epoch = resolve_chain_epoch(&mut client, None).await?;
-            unfenced_view_admission(
-                store,
-                chain_epoch,
-                &mut client,
-                self.canonical_store.as_ref(),
-            )
-            .await
+            let admission = view_admission(store, &chain_epoch, &mut client).await?;
+            Ok::<_, Status>((chain_epoch, admission))
         })
         .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or(UnfencedViewAdmission::Refused(
-            ViewAdmission::NotEstablished,
-        ));
-        let reported_epoch = match admission {
-            UnfencedViewAdmission::Admitted(reported_epoch) => reported_epoch,
-            UnfencedViewAdmission::Refused(refused) => {
-                return ServerInfoAdmission {
-                    serving: if refused == ViewAdmission::AheadOfFence {
-                        ViewServing::Fenced
-                    } else {
-                        ViewServing::Withheld
-                    },
-                    ..ServerInfoAdmission::default()
-                };
-            }
+        else {
+            return ServerInfoAdmission::withheld();
         };
+        if admission != ViewAdmission::OnReportedChain {
+            return ServerInfoAdmission {
+                views: admission,
+                ..ServerInfoAdmission::withheld()
+            };
+        }
         let history = match self.materialized_views.get() {
             Some(attached) => tokio::time::timeout_at(
                 deadline,
@@ -1846,9 +1863,9 @@ impl ExplorerQueryGrpcAdapter {
             .flatten()
             .and_then(|indexed| indexed.tip)
             .as_ref()
-            == reported_epoch.visible_tip.as_ref();
+            == chain_epoch.visible_tip.as_ref();
         ServerInfoAdmission {
-            serving: ViewServing::All,
+            views: admission,
             history,
             at_reported_tip,
         }

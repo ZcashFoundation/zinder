@@ -14,7 +14,6 @@ use zinder_proto::v1::explorer::{
 use zinder_proto::v1::wallet::{VisibleTipBlockRequest, wallet_query_client::WalletQueryClient};
 use zinder_runtime::AuthenticatedChannel;
 
-use super::canonical_read::SharedCanonicalSecondary;
 use super::chain_epoch::within_wallet_query_deadline;
 use super::clamp_max_entries;
 use super::error::ExplorerError;
@@ -31,7 +30,6 @@ const CURSOR_LEN: usize = CURSOR_PREFIX.len() + size_of::<i64>();
 pub(crate) async fn query_value_pool_balance_history(
     materialized_view_store: &MaterializedViewStore,
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
-    canonical_store: Option<&SharedCanonicalSecondary>,
     upstream_observation_cache: &UpstreamObservationCache,
     request: Request<ValuePoolBalanceHistoryRequest>,
 ) -> Result<Response<ValuePoolBalanceHistoryResponse>, Status> {
@@ -89,7 +87,6 @@ pub(crate) async fn query_value_pool_balance_history(
             EXPLORER_VALUE_POOL_BALANCE_HISTORY_V1,
             chain_epoch,
             wallet_client,
-            canonical_store,
         )
         .await?,
     )

@@ -32,7 +32,6 @@ use zinder_proto::v1::explorer::{
 use zinder_proto::v1::wallet::{VisibleTipBlockRequest, wallet_query_client::WalletQueryClient};
 use zinder_runtime::AuthenticatedChannel;
 
-use super::canonical_read::SharedCanonicalSecondary;
 use super::chain_epoch::within_wallet_query_deadline;
 use super::clamp_max_entries;
 use super::error::ExplorerError;
@@ -60,7 +59,6 @@ const CURSOR_LEN: usize = CURSOR_PREFIX.len()
 pub(crate) async fn query_value_pool_flow_history(
     materialized_view_store: &MaterializedViewStore,
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
-    canonical_store: Option<&SharedCanonicalSecondary>,
     upstream_observation_cache: &UpstreamObservationCache,
     request: Request<ValuePoolFlowHistoryRequest>,
 ) -> Result<Response<ValuePoolFlowHistoryResponse>, Status> {
@@ -100,7 +98,6 @@ pub(crate) async fn query_value_pool_flow_history(
             EXPLORER_VALUE_POOL_FLOW_HISTORY_V1,
             chain_epoch,
             wallet_client,
-            canonical_store,
         )
         .await?,
     )
@@ -133,7 +130,6 @@ pub(crate) async fn query_value_pool_flow_history(
 pub(crate) async fn query_value_pool_flow_events_in_range(
     materialized_view_store: &MaterializedViewStore,
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
-    canonical_store: Option<&SharedCanonicalSecondary>,
     upstream_observation_cache: &UpstreamObservationCache,
     request: Request<ValuePoolFlowEventsInRangeRequest>,
 ) -> Result<Response<ValuePoolFlowEventsInRangeResponse>, Status> {
@@ -183,7 +179,6 @@ pub(crate) async fn query_value_pool_flow_events_in_range(
                 EXPLORER_VALUE_POOL_FLOW_EVENTS_IN_RANGE_V1,
                 chain_epoch.clone(),
                 wallet_client,
-                canonical_store,
             )
             .await?,
         )
@@ -220,7 +215,6 @@ pub(crate) async fn query_value_pool_flow_events_in_range(
 pub(crate) async fn query_value_pool_flow_summary(
     materialized_view_store: &MaterializedViewStore,
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
-    canonical_store: Option<&SharedCanonicalSecondary>,
     upstream_observation_cache: &UpstreamObservationCache,
     request: Request<ValuePoolFlowSummaryRequest>,
 ) -> Result<Response<ValuePoolFlowSummaryResponse>, Status> {
@@ -257,7 +251,6 @@ pub(crate) async fn query_value_pool_flow_summary(
             EXPLORER_VALUE_POOL_FLOW_SUMMARY_V1,
             chain_epoch,
             wallet_client,
-            canonical_store,
         )
         .await?,
     )
@@ -277,7 +270,6 @@ pub(crate) async fn query_value_pool_flow_summary(
 pub(crate) async fn query_value_pool_flow_amount_threshold_summary(
     materialized_view_store: &MaterializedViewStore,
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
-    canonical_store: Option<&SharedCanonicalSecondary>,
     upstream_observation_cache: &UpstreamObservationCache,
     request: Request<ValuePoolFlowAmountThresholdSummaryRequest>,
 ) -> Result<Response<ValuePoolFlowAmountThresholdSummaryResponse>, Status> {
@@ -314,7 +306,6 @@ pub(crate) async fn query_value_pool_flow_amount_threshold_summary(
             EXPLORER_VALUE_POOL_FLOW_AMOUNT_THRESHOLD_SUMMARY_V1,
             chain_epoch,
             wallet_client,
-            canonical_store,
         )
         .await?,
     )
@@ -335,7 +326,6 @@ pub(crate) async fn query_value_pool_flow_amount_threshold_summary(
 pub(crate) async fn query_value_pool_flow_rounded_amount_summary(
     materialized_view_store: &MaterializedViewStore,
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
-    canonical_store: Option<&SharedCanonicalSecondary>,
     upstream_observation_cache: &UpstreamObservationCache,
     request: Request<ValuePoolFlowRoundedAmountSummaryRequest>,
 ) -> Result<Response<ValuePoolFlowRoundedAmountSummaryResponse>, Status> {
@@ -375,7 +365,6 @@ pub(crate) async fn query_value_pool_flow_rounded_amount_summary(
             EXPLORER_VALUE_POOL_FLOW_ROUNDED_AMOUNT_SUMMARY_V1,
             chain_epoch,
             wallet_client,
-            canonical_store,
         )
         .await?,
     )

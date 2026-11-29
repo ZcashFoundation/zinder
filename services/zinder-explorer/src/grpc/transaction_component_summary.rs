@@ -23,7 +23,6 @@ use zinder_proto::v1::wallet::{
 };
 use zinder_runtime::AuthenticatedChannel;
 
-use super::canonical_read::SharedCanonicalSecondary;
 use super::chain_epoch::within_wallet_query_deadline;
 use super::error::ExplorerError;
 use super::freshness::{
@@ -34,7 +33,6 @@ use super::freshness::{
 pub(crate) async fn query_transaction_component_summary(
     materialized_view_store: &MaterializedViewStore,
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
-    canonical_store: Option<&SharedCanonicalSecondary>,
     upstream_observation_cache: &UpstreamObservationCache,
     request: Request<TransactionComponentSummaryRequest>,
 ) -> Result<Response<TransactionComponentSummaryResponse>, Status> {
@@ -60,7 +58,6 @@ pub(crate) async fn query_transaction_component_summary(
             EXPLORER_TRANSACTION_COMPONENT_SUMMARY_V2,
             chain_epoch,
             wallet_client,
-            canonical_store,
         )
         .await?,
     )

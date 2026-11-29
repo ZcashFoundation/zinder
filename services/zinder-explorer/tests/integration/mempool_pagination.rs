@@ -765,6 +765,7 @@ impl WalletQuery for ScriptedWalletQuery {
         &self,
         _request: Request<wallet::ServerInfoRequest>,
     ) -> Result<Response<wallet::ServerInfoResponse>, Status> {
+        self.run_hook("ServerInfo")?;
         unused_wallet_method()
     }
 
@@ -1053,6 +1054,7 @@ async fn a_view_write_during_a_mempool_snapshot_serves_the_canonical_page() -> R
         build_wallet_entries(2, 1, 1_750_000_200_000, &activations)?,
     )
     .during("MempoolSnapshot", hook);
+    let wallet_calls = wallet.recorded_max_entries.clone();
     let (mut client, guard) = spawn_explorer_over_views(wallet, tempdir, secondary).await?;
 
     // The snapshot's payload is WalletQuery's; a view write during it drops
@@ -1061,7 +1063,94 @@ async fn a_view_write_during_a_mempool_snapshot_serves_the_canonical_page() -> R
     guard.shutdown().await;
 
     let snapshot = snapshot.map_err(|status| eyre!("the snapshot was refused: {status:?}"))?;
-    assert!(!snapshot.entries.is_empty(), "{snapshot:?}");
+    assert_eq!(
+        snapshot.entries.len(),
+        3,
+        "the first walk's payload: {snapshot:?}"
+    );
+    assert_eq!(
+        wallet_calls.lock().await.len(),
+        3,
+        "one wallet walk over three pages, never repeated"
+    );
+    let chain_view = snapshot
+        .freshness
+        .and_then(|freshness| freshness.chain_view)
+        .ok_or_else(|| eyre!("the snapshot reports its chain"))?;
+    assert!(chain_view.chain_epoch.is_some());
+    assert_eq!(
+        (chain_view.indexed_tip, chain_view.materialized_views),
+        (None, None),
+        "the views' parts are withheld"
+    );
+    Ok(())
+}
+
+/// Records a replay stop once, as a materializer that stops would.
+fn replay_stop_hook(
+    primary_path: std::path::PathBuf,
+    secondary: MaterializedViewStore,
+) -> WalletCallHook {
+    let fired = Arc::new(AtomicBool::new(false));
+    Arc::new(move || {
+        if fired.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        let primary = MaterializedViewStore::open(
+            &primary_path,
+            MaterializedViewStoreOptions {
+                sync_writes: false,
+                consumers: MaterializedViewStore::bundled_consumers(),
+                rocksdb_resource_budget: zinder_store::RocksDbResourceBudget::for_local_tests(),
+                reorg_policy: None,
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        primary
+            .record_replay_stop(
+                zinder_materialized_views::MaterializedViewReplayStop::TransitionReplaced,
+            )
+            .map_err(|error| error.to_string())?;
+        drop(primary);
+        secondary.try_catch_up().map_err(|error| error.to_string())
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_stop_during_wallet_capability_discovery_withholds_the_views() -> Result<()> {
+    let (tempdir, secondary) = views_with_history_at_epoch(1, Some(&live_status_now()?))?;
+    let hook = replay_stop_hook(tempdir.path().join("mv-primary"), secondary.clone());
+    let wallet = ScriptedWalletQuery::three_page_snapshot(Vec::new(), Vec::new(), Vec::new())
+        .during("ServerInfo", hook);
+    let (mut client, guard) = spawn_explorer_over_views(wallet, tempdir, secondary).await?;
+
+    // ServerInfo admits the live views, then the views stop while it awaits
+    // WalletQuery's capabilities.
+    let info = client
+        .server_info(zinder_proto::v1::explorer::ServerInfoRequest {})
+        .await?
+        .into_inner();
+    guard.shutdown().await;
+
+    let server_info = info
+        .info
+        .ok_or_else(|| eyre!("ServerInfo carries its info"))?;
+    assert_eq!(server_info.materialized_view_status, None);
+    let capabilities = server_info
+        .common
+        .map_or_else(Vec::new, |common| common.capabilities);
+    assert!(
+        !capabilities
+            .iter()
+            .any(|capability| capability == zinder_proto::capabilities::EXPLORER_BLOCK_SUMMARY_V1),
+        "{capabilities:?}"
+    );
+    assert!(!advertises_history(&capabilities), "{capabilities:?}");
+    let envelope_status = info
+        .freshness
+        .and_then(|freshness| freshness.chain_view)
+        .and_then(|chain_view| chain_view.materialized_views);
+    assert_eq!(envelope_status, None);
     Ok(())
 }
 

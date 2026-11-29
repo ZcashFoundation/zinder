@@ -19,7 +19,6 @@ use zinder_proto::v1::explorer::{
 use zinder_proto::v1::wallet::{VisibleTipBlockRequest, wallet_query_client::WalletQueryClient};
 use zinder_runtime::AuthenticatedChannel;
 
-use super::canonical_read::SharedCanonicalSecondary;
 use super::chain_epoch::within_wallet_query_deadline;
 use super::clamp_max_entries;
 use super::error::ExplorerError;
@@ -34,7 +33,6 @@ const MAX_RANKING_LIMIT: u32 = 500;
 pub(crate) async fn query_transparent_address_ranking(
     materialized_view_store: &MaterializedViewStore,
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
-    canonical_store: Option<&SharedCanonicalSecondary>,
     upstream_observation_cache: &UpstreamObservationCache,
     request: Request<TransparentAddressRankingRequest>,
 ) -> Result<Response<TransparentAddressRankingResponse>, Status> {
@@ -69,7 +67,6 @@ pub(crate) async fn query_transparent_address_ranking(
             EXPLORER_TRANSPARENT_ADDRESS_RANKING_V1,
             chain_epoch,
             wallet_client,
-            canonical_store,
         )
         .await?,
     )

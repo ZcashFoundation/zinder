@@ -22,7 +22,6 @@ use zinder_proto::v1::wallet::{
 };
 use zinder_runtime::AuthenticatedChannel;
 
-use super::canonical_read::SharedCanonicalSecondary;
 use super::chain_epoch::within_wallet_query_deadline;
 use super::error::ExplorerError;
 use super::freshness::{
@@ -33,7 +32,6 @@ use super::freshness::{
 pub(crate) async fn query_conventional_fee_distribution(
     materialized_view_store: &MaterializedViewStore,
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
-    canonical_store: Option<&SharedCanonicalSecondary>,
     upstream_observation_cache: &UpstreamObservationCache,
     request: Request<ConventionalFeeDistributionRequest>,
 ) -> Result<Response<ConventionalFeeDistributionResponse>, Status> {
@@ -64,7 +62,6 @@ pub(crate) async fn query_conventional_fee_distribution(
             EXPLORER_CONVENTIONAL_FEE_DISTRIBUTION_V1,
             chain_epoch,
             wallet_client,
-            canonical_store,
         )
         .await?,
     )

@@ -40,8 +40,8 @@ use super::chain_epoch::resolve_chain_epoch;
 use super::clamp_max_entries;
 use super::error::ExplorerError;
 use super::freshness::{
-    UnfencedViewAdmission, UpstreamObservationCache, attach_upstream_observation,
-    build_explorer_freshness, unfenced_view_admission,
+    UpstreamObservationCache, attach_upstream_observation, build_explorer_freshness,
+    views_on_reported_chain,
 };
 use zinder_materialized_views::{
     MaterializedViewState, MaterializedViewStore, MaterializedViewStoreError,
@@ -269,9 +269,7 @@ pub(crate) async fn transaction_history(
     // state records.
     if let Some(store) = context.materialized_view_store {
         let current = resolve_chain_epoch(wallet_client, None).await?;
-        if let UnfencedViewAdmission::Refused(_) =
-            unfenced_view_admission(store, current, wallet_client, context.canonical_store).await?
-        {
+        if !views_on_reported_chain(store, &current, wallet_client).await? {
             return Err(ExplorerError::upstream_unreachable(
                 "TransactionHistory is unavailable because the materialized views are not on \
                  the current chain; retry once they catch up",
