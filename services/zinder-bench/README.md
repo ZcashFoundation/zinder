@@ -1492,6 +1492,8 @@ zinder-bench rocksdb-compact-block-range \
 
 zinder-bench postgres-segmented --fixture "$fixture" ... \
   --client-cpu-limit-cores 7.5 --client-memory-limit-bytes 16642998272 \
+  --database-cpu-limit-cores 6 --database-memory-limit-bytes 8589934592 \
+  --cpu-limit-cores 13.5 --memory-limit-bytes 25232932864 \
   --streaming-start-height 419200 --streaming-readers 16 \
   --rocksdb-streaming-baseline-report "$results/rocksdb-streaming-16.json"
 ```
@@ -1551,6 +1553,8 @@ zinder-bench postgres-segmented --fixture "$fixture" ... \
   --tip-follow-blocks 0 \
   --block-prepare-concurrency 16 \
   --client-cpu-limit-cores 16 --client-memory-limit-bytes 68719476736 \
+  --database-cpu-limit-cores 6 --database-memory-limit-bytes 8589934592 \
+  --cpu-limit-cores 22 --memory-limit-bytes 77309411328 \
   --rocksdb-baseline-report "$results/rocksdb-lifecycle.json"
 ```
 
