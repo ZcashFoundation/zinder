@@ -52,7 +52,7 @@ The three stores hold different things:
 
 ```mermaid
 flowchart LR
-    Node["Zebra 7.1.0 or Zakura 1.8.6 node"] --> Ingest["zinder index / ingest role"]
+    Node["Zebra 7.1.0 or Zakura 1.9.0 node"] --> Ingest["zinder index / ingest role"]
     Ingest --> Canonical[("Canonical RocksDB")]
     Ingest -. explorer preset .-> Views[("Materialized Views RocksDB")]
     Canonical --> Projector["zinder-projector"]
