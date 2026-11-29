@@ -1402,12 +1402,17 @@ impl BlockLoaderStageTimers {
             receive_wait: stage("receive_wait"),
             commitment_extract: stage("commitment_extract"),
             tree_hashing_append: stage("tree_hashing_append"),
-            pool_append: PoolStageTimers::register(TREE_APPEND_POOL_DURATION_METRIC),
+            pool_append: PoolStageTimers::register(
+                |pool| metrics::histogram!(TREE_APPEND_POOL_DURATION_METRIC, "pool" => pool),
+            ),
             position: stage("position"),
             tree_hashing_checkpoint: stage("tree_hashing_checkpoint"),
-            pool_checkpoint: PoolStageTimers::register(
-                "zinder_ingest_canonical_tree_checkpoint_duration_seconds",
-            ),
+            pool_checkpoint: PoolStageTimers::register(|pool| {
+                metrics::histogram!(
+                    "zinder_ingest_canonical_tree_checkpoint_duration_seconds",
+                    "pool" => pool
+                )
+            }),
         }
     }
 
@@ -1431,8 +1436,7 @@ struct PoolStageTimers {
 }
 
 impl PoolStageTimers {
-    fn register(metric: &'static str) -> Self {
-        let pool = |pool| metrics::histogram!(metric, "pool" => pool);
+    fn register(pool: impl Fn(&'static str) -> Histogram) -> Self {
         Self {
             sapling: pool("sapling"),
             orchard: pool("orchard"),
