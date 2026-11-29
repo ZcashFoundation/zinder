@@ -1,0 +1,7 @@
+kind: added
+body: A FENCED wallet store advances to a later settled canonical fence, one atomic step of at most 4,096 blocks at a time, and then to READY at the canonical store's current fence, after which it follows canonical events like a freshly built wallet. Each step checks the canonical settled prefix again before it writes, so a crash leaves the store at the last completed fence and a rebuilt canonical history stops the advance without changing the wallet.
+time: 2026-11-29T13:00:00.000000000Z
+custom:
+    Bump: minor
+    PR: "807"
+    Upgrade: compatible
