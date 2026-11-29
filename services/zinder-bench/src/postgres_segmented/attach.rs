@@ -31,7 +31,7 @@ use crate::fixture::FixtureManifest;
 use super::database::{
     candidate_error, connect_postgres, i64_to_u32, i64_to_u64, measure_wal_lsn, postgres_error,
     read_build_recorded_at_unix_micros, read_server_settings, u32_to_i64,
-    validate_required_posture,
+    validate_required_posture, wait_for_cluster_vacuums,
 };
 use super::loader::{
     BulkLoadTimings, BulkStreamOutcome, acquire_post_finalize_writer_term, insert_subtree_roots,
@@ -73,7 +73,12 @@ pub struct AttachedBuildEvidence {
     pub writer_epoch: i64,
     /// Time spent verifying the schema and reloading writer state.
     pub attach_duration: Duration,
+    /// Part of `attach_duration` spent waiting for running vacuums to finish.
+    pub vacuum_wait_duration: Duration,
 }
+
+/// Longest an attach run waits for a running `VACUUM` before refusing to start.
+const VACUUM_WAIT_LIMIT: Duration = Duration::from_secs(600);
 
 /// Build fixture facts an attached schema must match.
 pub(super) struct BuildFixtureIdentity {
@@ -164,6 +169,8 @@ pub(super) async fn attach_built_schema(
         build.tip.height,
     )?;
 
+    let vacuum_wait_duration =
+        wait_for_cluster_vacuums(&writer_conn.client, VACUUM_WAIT_LIMIT).await?;
     claim_build(&writer_conn.client, schema, &build).await?;
     let writer_epoch = acquire_next_writer_term(&writer_conn.client, schema).await?;
     insert_subtree_roots(&mut writer_conn.client, schema, &new_subtree_roots).await?;
@@ -179,6 +186,7 @@ pub(super) async fn attach_built_schema(
         build_block_count: build.block_count,
         writer_epoch,
         attach_duration: started.elapsed(),
+        vacuum_wait_duration,
     };
     let session = BulkSessionOutcome {
         writer_conn,
@@ -199,6 +207,7 @@ pub(super) async fn attach_built_schema(
         bulk_wal_bytes: 0,
         wallet_projection,
         durable_checkpoint: (Duration::ZERO, false),
+        post_build_vacuum: Duration::ZERO,
     };
     Ok((session, evidence))
 }

@@ -283,9 +283,9 @@ services:
 
   # The segmented campaign builds each database once per PostgreSQL version
   # and trial, then attaches every latency and streaming run to an unused copy
-  # of it. Each RocksDB container and each PostgreSQL client container gets the
-  # same arm envelope, because both prepare, decode, and digest the blocks; the
-  # database and PgBouncer run in their own fixed envelopes.
+  # of it. Both engines get the same aggregate arm envelope. Each RocksDB
+  # container gets all of it. The PostgreSQL client and database containers
+  # split it, and PgBouncer runs beside them in its own small envelope.
   # services/zinder-bench/README.md describes the measurement, and
   # deploy/storage-benchmark.md gives the campaign procedure.
   rocksdb-segmented-baseline:
@@ -294,8 +294,8 @@ services:
     restart: "no"
     init: true
     cgroup: private
-    cpus: ${ZINDER_BENCH_SEGMENTED_ARM_CPUS:-7.5}
-    mem_limit: ${ZINDER_BENCH_SEGMENTED_ARM_MEMORY_LIMIT_BYTES:-16642998272}
+    cpus: ${ZINDER_BENCH_SEGMENTED_ARM_CPUS:-13.5}
+    mem_limit: ${ZINDER_BENCH_SEGMENTED_ARM_MEMORY_LIMIT_BYTES:-25232932864}
     networks: [storage-benchmark]
     environment: &rocksdb-segmented-resources
       ZINDER_BENCH_RESOURCE_EVIDENCE_PATH: /benchmark/results/rocksdb-segmented-baseline-${ZINDER_BENCH_SEGMENTED_RUN_LABEL:-lifecycle}-${ZINDER_BENCH_SOFTWARE_REVISION}-${ZINDER_BENCH_TRIAL_ID:?set ZINDER_BENCH_TRIAL_ID to the unique campaign trial label}.resources.json
@@ -351,9 +351,9 @@ services:
       - --runner-id
       - ${ZINDER_BENCH_RUNNER_ID:?set ZINDER_BENCH_RUNNER_ID to the immutable hardware, storage, and resource profile identity}
       - --cpu-limit-cores
-      - ${ZINDER_BENCH_SEGMENTED_ARM_CPUS:-7.5}
+      - ${ZINDER_BENCH_SEGMENTED_ARM_CPUS:-13.5}
       - --memory-limit-bytes
-      - ${ZINDER_BENCH_SEGMENTED_ARM_MEMORY_LIMIT_BYTES:-16642998272}
+      - ${ZINDER_BENCH_SEGMENTED_ARM_MEMORY_LIMIT_BYTES:-25232932864}
       - --storage-class
       - ${ZINDER_BENCH_STORAGE_CLASS:?set ZINDER_BENCH_STORAGE_CLASS to the measured volume and host storage class}
       - --image-reference
@@ -367,8 +367,8 @@ services:
     restart: "no"
     init: true
     cgroup: private
-    cpus: ${ZINDER_BENCH_SEGMENTED_ARM_CPUS:-7.5}
-    mem_limit: ${ZINDER_BENCH_SEGMENTED_ARM_MEMORY_LIMIT_BYTES:-16642998272}
+    cpus: ${ZINDER_BENCH_SEGMENTED_ARM_CPUS:-13.5}
+    mem_limit: ${ZINDER_BENCH_SEGMENTED_ARM_MEMORY_LIMIT_BYTES:-25232932864}
     networks: [storage-benchmark]
     environment:
       <<: *rocksdb-segmented-resources
@@ -397,9 +397,9 @@ services:
       - --runner-id
       - ${ZINDER_BENCH_RUNNER_ID:?set ZINDER_BENCH_RUNNER_ID to the immutable hardware, storage, and resource profile identity}
       - --cpu-limit-cores
-      - ${ZINDER_BENCH_SEGMENTED_ARM_CPUS:-7.5}
+      - ${ZINDER_BENCH_SEGMENTED_ARM_CPUS:-13.5}
       - --memory-limit-bytes
-      - ${ZINDER_BENCH_SEGMENTED_ARM_MEMORY_LIMIT_BYTES:-16642998272}
+      - ${ZINDER_BENCH_SEGMENTED_ARM_MEMORY_LIMIT_BYTES:-25232932864}
       - --storage-class
       - ${ZINDER_BENCH_STORAGE_CLASS:?set ZINDER_BENCH_STORAGE_CLASS to the measured volume and host storage class}
       - --image-reference
@@ -413,8 +413,8 @@ services:
     restart: "no"
     init: true
     cgroup: private
-    cpus: ${ZINDER_BENCH_SEGMENTED_ARM_CPUS:-7.5}
-    mem_limit: ${ZINDER_BENCH_SEGMENTED_ARM_MEMORY_LIMIT_BYTES:-16642998272}
+    cpus: ${ZINDER_BENCH_SEGMENTED_POSTGRES_CLIENT_CPUS:-7.5}
+    mem_limit: ${ZINDER_BENCH_SEGMENTED_POSTGRES_CLIENT_MEMORY_LIMIT_BYTES:-16642998272}
     networks: [storage-benchmark]
     depends_on:
       postgres-database:
@@ -458,9 +458,9 @@ services:
       - --block-prepare-concurrency
       - ${ZINDER_BENCH_SEGMENTED_BLOCK_PREPARE_CONCURRENCY:-unset-read-the-rocksdb-lifecycle-report}
       - --client-cpu-limit-cores
-      - ${ZINDER_BENCH_SEGMENTED_ARM_CPUS:-7.5}
+      - ${ZINDER_BENCH_SEGMENTED_POSTGRES_CLIENT_CPUS:-7.5}
       - --client-memory-limit-bytes
-      - ${ZINDER_BENCH_SEGMENTED_ARM_MEMORY_LIMIT_BYTES:-16642998272}
+      - ${ZINDER_BENCH_SEGMENTED_POSTGRES_CLIENT_MEMORY_LIMIT_BYTES:-16642998272}
       - --database-cpu-limit-cores
       - ${ZINDER_BENCH_POSTGRES_DATABASE_CPUS:-6.0}
       - --database-memory-limit-bytes
@@ -474,9 +474,9 @@ services:
       - --runner-id
       - ${ZINDER_BENCH_RUNNER_ID:?set ZINDER_BENCH_RUNNER_ID to the immutable hardware, storage, and resource profile identity}
       - --cpu-limit-cores
-      - ${ZINDER_BENCH_SEGMENTED_POSTGRES_DIRECT_TOTAL_CPUS:-13.5}
+      - ${ZINDER_BENCH_SEGMENTED_ARM_CPUS:-13.5}
       - --memory-limit-bytes
-      - ${ZINDER_BENCH_SEGMENTED_POSTGRES_DIRECT_TOTAL_MEMORY_LIMIT_BYTES:-25232932864}
+      - ${ZINDER_BENCH_SEGMENTED_ARM_MEMORY_LIMIT_BYTES:-25232932864}
       - --storage-class
       - ${ZINDER_BENCH_STORAGE_CLASS:?set ZINDER_BENCH_STORAGE_CLASS to the measured volume and host storage class}
       - --image-reference
@@ -490,8 +490,8 @@ services:
     restart: "no"
     init: true
     cgroup: private
-    cpus: ${ZINDER_BENCH_SEGMENTED_ARM_CPUS:-7.5}
-    mem_limit: ${ZINDER_BENCH_SEGMENTED_ARM_MEMORY_LIMIT_BYTES:-16642998272}
+    cpus: ${ZINDER_BENCH_SEGMENTED_POSTGRES_CLIENT_CPUS:-7.5}
+    mem_limit: ${ZINDER_BENCH_SEGMENTED_POSTGRES_CLIENT_MEMORY_LIMIT_BYTES:-16642998272}
     networks: [storage-benchmark]
     depends_on:
       postgres-database:
@@ -547,9 +547,9 @@ services:
       - --block-prepare-concurrency
       - ${ZINDER_BENCH_SEGMENTED_BLOCK_PREPARE_CONCURRENCY:-unset-read-the-rocksdb-lifecycle-report}
       - --client-cpu-limit-cores
-      - ${ZINDER_BENCH_SEGMENTED_ARM_CPUS:-7.5}
+      - ${ZINDER_BENCH_SEGMENTED_POSTGRES_CLIENT_CPUS:-7.5}
       - --client-memory-limit-bytes
-      - ${ZINDER_BENCH_SEGMENTED_ARM_MEMORY_LIMIT_BYTES:-16642998272}
+      - ${ZINDER_BENCH_SEGMENTED_POSTGRES_CLIENT_MEMORY_LIMIT_BYTES:-16642998272}
       - --database-cpu-limit-cores
       - ${ZINDER_BENCH_POSTGRES_DATABASE_CPUS:-6.0}
       - --database-memory-limit-bytes
@@ -563,9 +563,9 @@ services:
       - --runner-id
       - ${ZINDER_BENCH_RUNNER_ID:?set ZINDER_BENCH_RUNNER_ID to the immutable hardware, storage, and resource profile identity}
       - --cpu-limit-cores
-      - ${ZINDER_BENCH_SEGMENTED_POSTGRES_DIRECT_TOTAL_CPUS:-13.5}
+      - ${ZINDER_BENCH_SEGMENTED_ARM_CPUS:-13.5}
       - --memory-limit-bytes
-      - ${ZINDER_BENCH_SEGMENTED_POSTGRES_DIRECT_TOTAL_MEMORY_LIMIT_BYTES:-25232932864}
+      - ${ZINDER_BENCH_SEGMENTED_ARM_MEMORY_LIMIT_BYTES:-25232932864}
       - --storage-class
       - ${ZINDER_BENCH_STORAGE_CLASS:?set ZINDER_BENCH_STORAGE_CLASS to the measured volume and host storage class}
       - --image-reference
@@ -579,8 +579,8 @@ services:
     restart: "no"
     init: true
     cgroup: private
-    cpus: ${ZINDER_BENCH_SEGMENTED_ARM_CPUS:-7.5}
-    mem_limit: ${ZINDER_BENCH_SEGMENTED_ARM_MEMORY_LIMIT_BYTES:-16642998272}
+    cpus: ${ZINDER_BENCH_SEGMENTED_POSTGRES_CLIENT_CPUS:-7.5}
+    mem_limit: ${ZINDER_BENCH_SEGMENTED_POSTGRES_CLIENT_MEMORY_LIMIT_BYTES:-16642998272}
     networks: [storage-benchmark]
     depends_on:
       postgres-database:
@@ -633,9 +633,9 @@ services:
       - --block-prepare-concurrency
       - ${ZINDER_BENCH_SEGMENTED_BLOCK_PREPARE_CONCURRENCY:-unset-read-the-rocksdb-lifecycle-report}
       - --client-cpu-limit-cores
-      - ${ZINDER_BENCH_SEGMENTED_ARM_CPUS:-7.5}
+      - ${ZINDER_BENCH_SEGMENTED_POSTGRES_CLIENT_CPUS:-7.5}
       - --client-memory-limit-bytes
-      - ${ZINDER_BENCH_SEGMENTED_ARM_MEMORY_LIMIT_BYTES:-16642998272}
+      - ${ZINDER_BENCH_SEGMENTED_POSTGRES_CLIENT_MEMORY_LIMIT_BYTES:-16642998272}
       - --database-cpu-limit-cores
       - ${ZINDER_BENCH_POSTGRES_DATABASE_CPUS:-6.0}
       - --database-memory-limit-bytes

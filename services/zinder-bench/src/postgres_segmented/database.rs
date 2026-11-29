@@ -182,6 +182,78 @@ pub async fn run_durable_checkpoint(client: &Client) -> Result<bool, BenchError>
     }
 }
 
+/// Freezes every table the build wrote with `VACUUM (FREEZE)`, then runs a
+/// second `CHECKPOINT` so the vacuum's WAL leaves crash recovery.
+///
+/// The build loads the chain in one transaction, so insert-triggered
+/// autovacuum would otherwise vacuum its large tables later, on the same
+/// database CPUs that attach runs measure. A frozen build also gives every
+/// database copy all-visible pages, so readers set no hint bits.
+pub async fn vacuum_built_schema(client: &Client, schema_name: &str) -> Result<(), BenchError> {
+    let schema = super::schema::validate_schema_name(schema_name)?;
+    let tables: Vec<String> = client
+        .query(
+            "SELECT format('%I.%I', schemaname, tablename) FROM pg_tables
+             WHERE schemaname = $1 ORDER BY tablename",
+            &[&schema],
+        )
+        .await
+        .map_err(|err| postgres_error("listing built tables to vacuum", &err))?
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    if tables.is_empty() {
+        return Err(candidate_error(format!(
+            "schema `{schema}` has no tables to vacuum"
+        )));
+    }
+    // Insert counts reach the shared statistics only when this backend next
+    // flushes them. Flushing them before the VACUUM keeps them from arriving
+    // after it and triggering autovacuum again.
+    client
+        .batch_execute("SELECT pg_stat_force_next_flush()")
+        .await
+        .map_err(|err| postgres_error("flushing build statistics before VACUUM", &err))?;
+    client
+        .batch_execute(&format!("VACUUM (FREEZE) {}", tables.join(", ")))
+        .await
+        .map_err(|err| postgres_error("running post-build VACUUM (FREEZE)", &err))?;
+    run_durable_checkpoint(client).await.map(|_| ())
+}
+
+/// Waits until no `VACUUM` runs in any database of the cluster, so a
+/// background vacuum of the build database does not share the measured
+/// attach run's database CPUs. Returns how long it waited.
+pub async fn wait_for_cluster_vacuums(
+    client: &Client,
+    timeout: std::time::Duration,
+) -> Result<std::time::Duration, BenchError> {
+    let started = std::time::Instant::now();
+    loop {
+        let running: Vec<String> = client
+            .query(
+                "SELECT COALESCE(datname, datid::TEXT) FROM pg_stat_progress_vacuum ORDER BY 1",
+                &[],
+            )
+            .await
+            .map_err(|err| postgres_error("reading pg_stat_progress_vacuum", &err))?
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        if running.is_empty() {
+            return Ok(started.elapsed());
+        }
+        if started.elapsed() >= timeout {
+            return Err(candidate_error(format!(
+                "a VACUUM is still running in database {} after {} s; an attach run waits for the cluster to be idle",
+                running.join(", "),
+                timeout.as_secs()
+            )));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
 /// Reads `schema_meta.recorded_at`, set once when the build created the
 /// schema, in Unix microseconds. A database copy keeps it, so it links an
 /// attach run to the build it continued.

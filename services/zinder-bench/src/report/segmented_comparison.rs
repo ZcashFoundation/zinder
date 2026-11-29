@@ -2,11 +2,15 @@
 //! `PostgreSQL` arm and fixture-fed `RocksDB` baselines.
 //!
 //! Both build arms split into a canonical and a wallet part. The canonical
-//! parts do the same preparation work with the same client resources; the
-//! comparison names any required stage either arm did not run, or a resource
-//! envelope that differs, and then withholds the combined build ratio. The
-//! wallet parts do not hold the same families, so the wallet ratios are always
-//! marked provisional and the combined ratios carry that limitation explicitly.
+//! parts do the same preparation work within the same aggregate resources:
+//! the `PostgreSQL` client and database containers together have the CPU and
+//! memory limits of the `RocksDB` container, and the pooler runs outside that
+//! envelope. The comparison names any required stage either arm did not run,
+//! or an aggregate envelope that differs, and then withholds the combined
+//! build ratio. Neither arm's build time includes a full read-back of its
+//! stored rows. The wallet parts do not hold the same families, so the wallet
+//! ratios are always marked provisional and the combined ratios carry that
+//! limitation explicitly.
 
 use serde::Serialize;
 
@@ -41,10 +45,14 @@ pub const ROCKSDB_WALLET_FAMILIES_ABSENT_IN_POSTGRES: [&str; 5] = [
 pub struct RocksDbBuildBaseline {
     /// Canonical construction through canonical cold reopen, in seconds.
     pub canonical_seconds: f64,
-    /// Wallet build and final cold reopen, in seconds.
+    /// Wallet build and final cold reopen, without the wallet cold validation, in seconds.
     pub wallet_seconds: f64,
-    /// Complete lifecycle wall time, the build gate denominator.
+    /// Complete lifecycle wall time without the wallet cold validation, the
+    /// build gate denominator.
     pub total_seconds: f64,
+    /// Wallet cold validation the lifecycle ran, a full read-back of every
+    /// wallet family, excluded from `wallet_seconds` and `total_seconds`.
+    pub wallet_cold_validation_seconds: f64,
     /// Canonical store bytes, including its WAL files.
     pub canonical_physical_bytes: u64,
     /// Wallet store bytes, including its WAL files.
@@ -98,13 +106,17 @@ pub struct PreparationComparison {
     pub postgres_client_cpu_limit_cores: Option<f64>,
     /// Memory limit of the `PostgreSQL` client container.
     pub postgres_client_memory_limit_bytes: Option<u64>,
+    /// CPU limits of the `PostgreSQL` client and database containers together.
+    pub postgres_arm_cpu_limit_cores: Option<f64>,
+    /// Memory limits of the `PostgreSQL` client and database containers together.
+    pub postgres_arm_memory_limit_bytes: Option<u64>,
     /// CPU limit of the `RocksDB` lifecycle container, when a baseline was supplied.
     pub rocksdb_cpu_limit_cores: Option<f64>,
     /// Memory limit of the `RocksDB` lifecycle container, when a baseline was supplied.
     pub rocksdb_memory_limit_bytes: Option<u64>,
     /// `true` when both arms ran every required stage with the same
-    /// concurrency, and the `PostgreSQL` client had the CPU and memory limits
-    /// of the `RocksDB` container.
+    /// concurrency, and the `PostgreSQL` client and database together had the
+    /// CPU and memory limits of the `RocksDB` container.
     pub matched: Option<bool>,
 }
 
@@ -120,14 +132,22 @@ pub struct PostgresSegmentedBuildComparison {
     /// `PostgreSQL` fresh-reader validation seconds, measured but excluded from
     /// `canonical_seconds` because the matched baseline publishes without a re-read.
     pub excluded_postgres_fresh_validation_seconds: f64,
+    /// `PostgreSQL` `VACUUM (FREEZE)` of the built tables, measured but
+    /// excluded: it runs after the compared build so that autovacuum does not
+    /// share the database CPUs with attach runs.
+    pub excluded_postgres_post_build_vacuum_seconds: f64,
     /// `RocksDB` canonical publication mode of a matched baseline (`trusted-fresh`).
     pub rocksdb_canonical_publication_mode: Option<&'static str>,
     /// `RocksDB` canonical seconds.
     pub rocksdb_canonical_seconds: Option<f64>,
     /// `RocksDB` wallet seconds.
     pub rocksdb_wallet_seconds: Option<f64>,
-    /// `RocksDB` complete lifecycle seconds.
+    /// `RocksDB` complete lifecycle seconds without the wallet cold validation.
     pub rocksdb_combined_seconds: Option<f64>,
+    /// `RocksDB` wallet cold validation seconds, a full read-back of every
+    /// wallet family, measured but excluded from the `RocksDB` wallet and
+    /// combined seconds because the `PostgreSQL` arm reads nothing back in its build.
+    pub excluded_rocksdb_wallet_cold_validation_seconds: Option<f64>,
     /// Canonical ratio (`postgres / rocksdb`).
     pub canonical_ratio: Option<f64>,
     /// Wallet ratio, provisional because the wallet families differ.
@@ -196,40 +216,80 @@ pub struct PostgresSegmentedStreamingComparison {
     pub postgres_client_cpu_limit_cores: Option<f64>,
     /// Memory limit of the `PostgreSQL` client container.
     pub postgres_client_memory_limit_bytes: Option<u64>,
+    /// CPU limits of the `PostgreSQL` client and database containers together.
+    pub postgres_arm_cpu_limit_cores: Option<f64>,
+    /// Memory limits of the `PostgreSQL` client and database containers together.
+    pub postgres_arm_memory_limit_bytes: Option<u64>,
     /// CPU limit of the `RocksDB` streaming container, when a baseline was supplied.
     pub rocksdb_cpu_limit_cores: Option<f64>,
     /// Memory limit of the `RocksDB` streaming container, when a baseline was supplied.
     pub rocksdb_memory_limit_bytes: Option<u64>,
     /// `true` when both arms started from the same cache treatment and the
-    /// `PostgreSQL` client had the CPU and memory limits of the `RocksDB` container.
+    /// `PostgreSQL` client and database together had the CPU and memory
+    /// limits of the `RocksDB` container.
     pub matched: Option<bool>,
 }
 
-/// CPU and memory limits of the container that prepares, decodes, and digests blocks.
+/// CPU and memory limits of one container or of several together.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(super) struct ClientEnvelope {
+pub(super) struct ResourceEnvelope {
     /// CPU limit in logical cores, `None` when unlimited.
     pub(super) cpu_limit_cores: Option<f64>,
     /// Memory limit in bytes, `None` when unlimited.
     pub(super) memory_limit_bytes: Option<u64>,
 }
 
-impl ClientEnvelope {
-    /// The `PostgreSQL` client container's limits.
+/// The `PostgreSQL` client container's limits, and the aggregate limits of
+/// the client and database containers, which the `RocksDB` container matches.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct PostgresEnvelopes {
+    /// The client container, which prepares, decodes, and digests blocks.
+    pub(super) client: ResourceEnvelope,
+    /// The client and database containers together; the pooler is outside it.
+    pub(super) arm: ResourceEnvelope,
+}
+
+impl PostgresEnvelopes {
+    /// Reads the client and aggregate limits from the runtime evidence. The
+    /// aggregate is unlimited when either container is.
     #[must_use]
-    pub(super) const fn of_postgres_client(evidence: &PostgresSegmentedRuntimeEvidence) -> Self {
+    pub(super) fn of(evidence: &PostgresSegmentedRuntimeEvidence) -> Self {
         Self {
-            cpu_limit_cores: evidence.client_cpu_limit_cores,
-            memory_limit_bytes: evidence.client_memory_limit_bytes,
+            client: ResourceEnvelope {
+                cpu_limit_cores: evidence.client_cpu_limit_cores,
+                memory_limit_bytes: evidence.client_memory_limit_bytes,
+            },
+            arm: ResourceEnvelope {
+                cpu_limit_cores: evidence
+                    .client_cpu_limit_cores
+                    .zip(evidence.database_cpu_limit_cores)
+                    .map(|(client, database)| client + database),
+                memory_limit_bytes: evidence
+                    .client_memory_limit_bytes
+                    .zip(evidence.database_memory_limit_bytes)
+                    .and_then(|(client, database)| client.checked_add(database)),
+            },
         }
     }
+}
 
-    /// Whether both containers had the same limits; two unlimited containers on
-    /// one host match. Limits come from the same decimal flags, so they
-    /// compare exactly.
-    fn matches(self, other: Self) -> bool {
-        self == other
+impl ResourceEnvelope {
+    /// Whether both envelopes have the same limits; two unlimited envelopes on
+    /// one host match. CPU limits are decimal flags whose sums may round, so
+    /// they compare within a relative `1e-9`.
+    pub(super) fn matches(self, other: Self) -> bool {
+        let cpus_match = match (self.cpu_limit_cores, other.cpu_limit_cores) {
+            (None, None) => true,
+            (Some(left), Some(right)) => cpu_limits_equal(left, right),
+            _ => false,
+        };
+        cpus_match && self.memory_limit_bytes == other.memory_limit_bytes
     }
+}
+
+/// Whether two CPU limits agree within the rounding of summed decimal flags.
+pub(super) fn cpu_limits_equal(left: f64, right: f64) -> bool {
+    (left - right).abs() <= left.abs().max(right.abs()).max(1.0) * 1e-9
 }
 
 /// Seconds of the `PostgreSQL` canonical and wallet build parts. Fresh-reader
@@ -277,14 +337,14 @@ pub(super) fn postgres_preparation_summary(
 
 fn compare_preparation(
     postgres: &PostgresSegmentedPreparationSummary,
-    client: ClientEnvelope,
+    envelopes: PostgresEnvelopes,
     baseline: Option<&RocksDbBuildBaseline>,
 ) -> PreparationComparison {
     let missing_in_postgres = missing_required_stages(&postgres.stages);
     let missing_in_rocksdb = baseline.map_or_else(Vec::new, |base| {
         missing_required_stages(&base.preparation_stages)
     });
-    let rocksdb_envelope = baseline.map(|base| ClientEnvelope {
+    let rocksdb_envelope = baseline.map(|base| ResourceEnvelope {
         cpu_limit_cores: base.cpu_limit_cores,
         memory_limit_bytes: base.memory_limit_bytes,
     });
@@ -295,15 +355,17 @@ fn compare_preparation(
                 && missing_in_rocksdb.is_empty()
                 && base.block_prepare_concurrency == postgres.block_prepare_concurrency
                 && base.tree_hashing_workers == postgres.tree_hashing_workers
-                && client.matches(envelope)
+                && envelopes.arm.matches(envelope)
         }),
         missing_in_postgres,
         missing_in_rocksdb,
         rocksdb_block_prepare_concurrency: baseline.map(|base| base.block_prepare_concurrency),
         rocksdb_tree_hashing_workers: baseline.map(|base| base.tree_hashing_workers),
         rocksdb_stages: baseline.map_or_else(Vec::new, |base| base.preparation_stages.clone()),
-        postgres_client_cpu_limit_cores: client.cpu_limit_cores,
-        postgres_client_memory_limit_bytes: client.memory_limit_bytes,
+        postgres_client_cpu_limit_cores: envelopes.client.cpu_limit_cores,
+        postgres_client_memory_limit_bytes: envelopes.client.memory_limit_bytes,
+        postgres_arm_cpu_limit_cores: envelopes.arm.cpu_limit_cores,
+        postgres_arm_memory_limit_bytes: envelopes.arm.memory_limit_bytes,
         rocksdb_cpu_limit_cores: rocksdb_envelope.and_then(|envelope| envelope.cpu_limit_cores),
         rocksdb_memory_limit_bytes: rocksdb_envelope
             .and_then(|envelope| envelope.memory_limit_bytes),
@@ -324,7 +386,7 @@ fn full_fixture_bulk_run(run: &PostgresSegmentedRunReport) -> bool {
 pub(super) fn compare_build(
     run: &PostgresSegmentedRunReport,
     postgres_preparation: &PostgresSegmentedPreparationSummary,
-    client: ClientEnvelope,
+    envelopes: PostgresEnvelopes,
     baseline: Option<&RocksDbBuildBaseline>,
 ) -> PostgresSegmentedBuildComparison {
     let (canonical_seconds, wallet_seconds) = postgres_build_parts(run);
@@ -338,10 +400,13 @@ pub(super) fn compare_build(
         wallet_seconds,
         combined_seconds,
         excluded_postgres_fresh_validation_seconds: run.timings.fresh_validation_seconds,
+        excluded_postgres_post_build_vacuum_seconds: run.timings.post_build_vacuum_seconds,
         rocksdb_canonical_publication_mode: baseline.map(|_| MATCHED_CANONICAL_PUBLICATION_MODE),
         rocksdb_canonical_seconds: comparable.map(|base| base.canonical_seconds),
         rocksdb_wallet_seconds: comparable.map(|base| base.wallet_seconds),
         rocksdb_combined_seconds: comparable.map(|base| base.total_seconds),
+        excluded_rocksdb_wallet_cold_validation_seconds: comparable
+            .map(|base| base.wallet_cold_validation_seconds),
         canonical_ratio: comparable
             .and_then(|base| ratio(canonical_seconds, base.canonical_seconds)),
         wallet_ratio: comparable.and_then(|base| ratio(wallet_seconds, base.wallet_seconds)),
@@ -351,7 +416,7 @@ pub(super) fn compare_build(
         postgres_wallet_tables: POSTGRES_WALLET_TABLES.to_vec(),
         rocksdb_wallet_families_absent_in_postgres: ROCKSDB_WALLET_FAMILIES_ABSENT_IN_POSTGRES
             .to_vec(),
-        preparation: compare_preparation(postgres_preparation, client, baseline),
+        preparation: compare_preparation(postgres_preparation, envelopes, baseline),
     }
 }
 
@@ -417,23 +482,26 @@ pub(super) fn compare_size(
 /// which reads the whole chain, so it starts from caches warmed by a full read.
 #[must_use]
 pub(super) fn compare_streaming(
-    client: ClientEnvelope,
+    envelopes: PostgresEnvelopes,
     baseline: Option<&super::PostgresSegmentedStreamingBaselineInput>,
 ) -> PostgresSegmentedStreamingComparison {
-    let rocksdb_envelope = baseline.map(|base| ClientEnvelope {
+    let rocksdb_envelope = baseline.map(|base| ResourceEnvelope {
         cpu_limit_cores: base.cpu_limit_cores,
         memory_limit_bytes: base.memory_limit_bytes,
     });
     PostgresSegmentedStreamingComparison {
         postgres_cache_treatment: RANGE_STREAMING_WARM_CACHE_TREATMENT,
         rocksdb_cache_treatment: baseline.map(|base| base.cache_treatment.clone()),
-        postgres_client_cpu_limit_cores: client.cpu_limit_cores,
-        postgres_client_memory_limit_bytes: client.memory_limit_bytes,
+        postgres_client_cpu_limit_cores: envelopes.client.cpu_limit_cores,
+        postgres_client_memory_limit_bytes: envelopes.client.memory_limit_bytes,
+        postgres_arm_cpu_limit_cores: envelopes.arm.cpu_limit_cores,
+        postgres_arm_memory_limit_bytes: envelopes.arm.memory_limit_bytes,
         rocksdb_cpu_limit_cores: rocksdb_envelope.and_then(|envelope| envelope.cpu_limit_cores),
         rocksdb_memory_limit_bytes: rocksdb_envelope
             .and_then(|envelope| envelope.memory_limit_bytes),
         matched: baseline.zip(rocksdb_envelope).map(|(base, envelope)| {
-            base.cache_treatment == RANGE_STREAMING_WARM_CACHE_TREATMENT && client.matches(envelope)
+            base.cache_treatment == RANGE_STREAMING_WARM_CACHE_TREATMENT
+                && envelopes.arm.matches(envelope)
         }),
     }
 }

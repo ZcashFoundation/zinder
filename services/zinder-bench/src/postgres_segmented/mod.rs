@@ -35,7 +35,7 @@ use phase_log::PhaseLog;
 use database::{
     PostgresConnection, WalLsn, close_postgres, connect_postgres, measure_wal_lsn,
     read_build_recorded_at_unix_micros, read_server_settings, reject_existing_schema,
-    run_durable_checkpoint, validate_required_posture, wal_bytes_delta,
+    run_durable_checkpoint, vacuum_built_schema, validate_required_posture, wal_bytes_delta,
 };
 use loader::{
     BulkStreamConfig, BulkStreamOutcome, WriterFenceHandle, execute_streaming_bulk_load,
@@ -169,6 +169,9 @@ pub struct PostgresSegmentedBuildTimings {
     pub wallet_finalize_seconds: f64,
     /// `CHECKPOINT` after the build, which writes the loaded pages to the data files.
     pub durable_checkpoint_seconds: f64,
+    /// `VACUUM (FREEZE)` of the built tables and its `CHECKPOINT`, after the
+    /// compared build; zero for an attach run.
+    pub post_build_vacuum_seconds: f64,
     /// Uncontended tip-follow phase duration (`0` concurrent readers).
     pub uncontended_tip_follow_seconds: f64,
     /// Contended tip-follow phase duration (`N` concurrent readers active).
@@ -287,6 +290,7 @@ struct BulkSessionOutcome {
     bulk_wal_bytes: u64,
     wallet_projection: ProvisionalWalletProjection,
     durable_checkpoint: (Duration, bool),
+    post_build_vacuum: Duration,
 }
 
 struct TipAndFootprintOutcome {
@@ -401,6 +405,7 @@ async fn open_writer_session(
             "attach",
             json!({
                 "attach_seconds": evidence.attach_duration.as_secs_f64(),
+                "vacuum_wait_seconds": evidence.vacuum_wait_duration.as_secs_f64(),
                 "build_fixture_manifest_sha256": evidence.build_fixture_manifest_sha256,
                 "build_tip_height": evidence.build_tip_height.value(),
                 "writer_epoch": evidence.writer_epoch,
@@ -427,6 +432,7 @@ async fn open_writer_session(
             "durable_checkpoint_seconds": session.durable_checkpoint.0.as_secs_f64(),
             "durable_checkpoint_performed": session.durable_checkpoint.1,
             "bulk_wal_bytes": session.bulk_wal_bytes,
+            "post_build_vacuum_seconds": session.post_build_vacuum.as_secs_f64(),
         }),
     )?;
     Ok((session, None))
@@ -601,8 +607,12 @@ async fn execute_writer_bulk_phase(
     let checkpoint_started = Instant::now();
     let checkpoint_performed = run_durable_checkpoint(&writer_conn.client).await?;
     let durable_checkpoint = (checkpoint_started.elapsed(), checkpoint_performed);
+    let wal_after_build = measure_wal_lsn(&writer_conn.client).await?;
+    let bulk_wal_bytes = wal_bytes_delta(&writer_conn.client, &wal_start, &wal_after_build).await?;
+    let vacuum_started = Instant::now();
+    vacuum_built_schema(&writer_conn.client, &config.schema_name).await?;
+    let post_build_vacuum = vacuum_started.elapsed();
     let wal_after_bulk = measure_wal_lsn(&writer_conn.client).await?;
-    let bulk_wal_bytes = wal_bytes_delta(&writer_conn.client, &wal_start, &wal_after_bulk).await?;
     let build_recorded_at_unix_micros =
         read_build_recorded_at_unix_micros(&writer_conn.client, &config.schema_name).await?;
 
@@ -615,6 +625,7 @@ async fn execute_writer_bulk_phase(
         bulk_wal_bytes,
         wallet_projection,
         durable_checkpoint,
+        post_build_vacuum,
     })
 }
 
@@ -1070,6 +1081,7 @@ fn assemble_run_report(
         finalize_seconds: bulk_stream.timings.finalize_duration.as_secs_f64(),
         wallet_finalize_seconds: bulk_stream.timings.wallet_finalize_duration.as_secs_f64(),
         durable_checkpoint_seconds: bulk.durable_checkpoint.0.as_secs_f64(),
+        post_build_vacuum_seconds: bulk.post_build_vacuum.as_secs_f64(),
         uncontended_tip_follow_seconds: tip_outcome.uncontended_duration.as_secs_f64(),
         contended_tip_follow_seconds: tip_outcome.contended_duration.as_secs_f64(),
         fresh_validation_seconds: fresh_val_duration.as_secs_f64(),

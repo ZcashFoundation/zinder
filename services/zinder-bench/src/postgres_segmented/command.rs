@@ -835,7 +835,21 @@ fn parse_lifecycle_build_baseline(
         + phase("canonical_cold_validation_seconds")?
         + phase("canonical_ready_publication_seconds")?
         + phase("canonical_cold_reopen_seconds")?;
-    let wallet_seconds = phase("wallet_build_seconds")? + phase("final_cold_reopen_seconds")?;
+    let wallet_build_seconds = phase("wallet_build_seconds")?;
+    let wallet_cold_validation_seconds = json_req_non_negative_f64(
+        json_doc,
+        "/wallet_storage_ready/phase_durations/cold_validation_seconds",
+    )?;
+    let total_seconds = json_req_non_negative_f64(json_doc, "/phase_durations/total_seconds")?;
+    if wallet_cold_validation_seconds > wallet_build_seconds {
+        return Err(BenchError::report_format(
+            "baseline wallet cold validation exceeds the wallet build it is part of",
+        ));
+    }
+    // The wallet build re-reads every wallet family before READY; the
+    // PostgreSQL build reads nothing back, so both arms drop the read-back.
+    let wallet_seconds =
+        wallet_build_seconds - wallet_cold_validation_seconds + phase("final_cold_reopen_seconds")?;
     let canonical_physical_bytes =
         json_req_u64(json_doc, "/canonical_storage_ready/physical_store_bytes")?;
     let wallet_physical_bytes =
@@ -859,7 +873,8 @@ fn parse_lifecycle_build_baseline(
     Ok(RocksDbBuildBaseline {
         canonical_seconds,
         wallet_seconds,
-        total_seconds: json_req_f64(json_doc, "/phase_durations/total_seconds")?,
+        total_seconds: total_seconds - wallet_cold_validation_seconds,
+        wallet_cold_validation_seconds,
         canonical_physical_bytes,
         wallet_physical_bytes,
         canonical_wal_bytes: json_req_u64(json_doc, "/canonical_storage_ready/wal_file_bytes")?,
@@ -1175,6 +1190,7 @@ mod tests {
             },
             "wallet_storage_ready": {
                 "scope": "wallet-storage-ready",
+                "phase_durations": { "cold_validation_seconds": 1.5 },
                 "scanned_block_count": 10,
                 "source_sequence_digest": { "sha256": "22".repeat(32) },
                 "physical_store_bytes": 187_654_u64,
@@ -1211,9 +1227,10 @@ mod tests {
         let file = write_json_temp(&valid_lifecycle_baseline_json())?;
         let parsed =
             read_rocksdb_baseline_report(file.path(), &lifecycle_expectation(&fixture, false))?;
-        assert_eq!(parsed.build.total_seconds, 12.5);
+        assert_eq!(parsed.build.total_seconds, 11.0);
         assert_eq!(parsed.build.canonical_seconds, 7.0);
-        assert_eq!(parsed.build.wallet_seconds, 5.0);
+        assert_eq!(parsed.build.wallet_seconds, 3.5);
+        assert_eq!(parsed.build.wallet_cold_validation_seconds, 1.5);
         assert_eq!(parsed.build.canonical_physical_bytes, 800_000);
         assert_eq!(parsed.build.canonical_wal_bytes, 4_096);
         assert_eq!(parsed.build.block_prepare_concurrency, 4);
@@ -1230,6 +1247,17 @@ mod tests {
             &lifecycle_expectation(&fixture, true),
         )?;
         assert!(full_parsed.full_blocks);
+
+        let mut longer_read_back = valid_lifecycle_baseline_json();
+        longer_read_back["wallet_storage_ready"]["phase_durations"]["cold_validation_seconds"] =
+            serde_json::json!(5.0);
+        assert!(
+            read_rocksdb_baseline_report(
+                write_json_temp(&longer_read_back)?.path(),
+                &lifecycle_expectation(&fixture, false),
+            )
+            .is_err()
+        );
         Ok(())
     }
 

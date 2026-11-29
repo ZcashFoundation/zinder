@@ -242,15 +242,11 @@ async fn attach_continues_a_completed_build_without_rebuilding() -> Result<()> {
         &build_log,
     ))
     .await?;
-    assert_eq!(build.tip_follow_block_count, 0);
-    assert_eq!(
-        build.run_sequence_digest_hex,
-        build.persisted_sequence_digest_hex
-    );
     assert_eq!(
         logged_phases(&build_log)?,
         ["build", "footprint", "fresh_validation"]
     );
+    assert_build_tables_frozen(&build, &database_url, schema).await?;
 
     // The CLI marks a build validated only once its report validates; until
     // then no attach run may continue it.
@@ -455,6 +451,40 @@ async fn refuse_attach_to_different_subtree_roots(
             .to_string()
             .contains("do not begin with the 1 roots the build stored"),
         "unexpected error: {other_roots}"
+    );
+    Ok(())
+}
+
+/// The build persisted only its own chain and vacuumed every table it wrote,
+/// so insert-triggered autovacuum has nothing left to do while attach runs
+/// measure.
+async fn assert_build_tables_frozen(
+    build: &PostgresSegmentedRunReport,
+    database_url: &str,
+    schema: &str,
+) -> Result<()> {
+    assert_eq!(build.tip_follow_block_count, 0);
+    assert_eq!(
+        build.run_sequence_digest_hex,
+        build.persisted_sequence_digest_hex
+    );
+    assert!(build.timings.post_build_vacuum_seconds > 0.0);
+    let conn = connect_postgres(database_url, "reading built table vacuum state").await?;
+    let unvacuumed: Vec<String> = conn
+        .client
+        .query(
+            "SELECT relname FROM pg_stat_user_tables
+             WHERE schemaname = $1 AND (last_vacuum IS NULL OR n_ins_since_vacuum > 0)",
+            &[&schema],
+        )
+        .await?
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    close_postgres(conn).await?;
+    assert!(
+        unvacuumed.is_empty(),
+        "tables not vacuumed after the build: {unvacuumed:?}"
     );
     Ok(())
 }

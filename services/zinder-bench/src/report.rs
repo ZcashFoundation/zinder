@@ -1659,6 +1659,8 @@ pub struct PostgresSegmentedAttachedBuildSummary {
     pub writer_epoch: i64,
     /// Seconds spent verifying the schema and reloading the writer state.
     pub attach_seconds: f64,
+    /// Part of `attach_seconds` spent waiting for running vacuums to finish.
+    pub vacuum_wait_seconds: f64,
 }
 
 /// SHA-256 of each baseline report file the run compared against.
@@ -1695,6 +1697,9 @@ pub struct PostgresSegmentedTimingSummary {
     pub wallet_finalize_seconds: f64,
     /// Post-build `CHECKPOINT` duration, part of the compared build time.
     pub durable_checkpoint_seconds: f64,
+    /// `VACUUM (FREEZE)` of the built tables and its `CHECKPOINT`, run after
+    /// the compared build so autovacuum does not run during attach runs.
+    pub post_build_vacuum_seconds: f64,
     /// Complete bulk-prefix build duration (`prepare + schema_create + wallet_projection + seal + bulk_copy + finalize`).
     pub bulk_build_seconds: f64,
     /// Uncontended tip-follow phase duration (`0` concurrent readers).
@@ -2313,6 +2318,9 @@ impl PostgresSegmentedStorageReport {
             build.excluded_postgres_fresh_validation_seconds,
             timings.fresh_validation_seconds,
         ) || !close(
+            build.excluded_postgres_post_build_vacuum_seconds,
+            timings.post_build_vacuum_seconds,
+        ) || !close(
             build.wallet_seconds,
             timings.wallet_projection_seconds
                 + timings.wallet_copy_seconds
@@ -2332,6 +2340,7 @@ impl PostgresSegmentedStorageReport {
                 "postgres-segmented build or size comparison disagrees with its timings or footprint",
             ));
         }
+        validate_build_ratio_arithmetic(build)?;
         self.validate_build_and_size_gates()
     }
 
@@ -2343,22 +2352,37 @@ impl PostgresSegmentedStorageReport {
         let build = &self.build_comparison;
         let size = &self.size_comparison;
         let preparation = &build.preparation;
-        let envelopes_equal = preparation.postgres_client_cpu_limit_cores
-            == preparation.rocksdb_cpu_limit_cores
-            && preparation.postgres_client_memory_limit_bytes
-                == preparation.rocksdb_memory_limit_bytes;
-        let client = (
-            self.runtime_evidence.client_cpu_limit_cores,
-            self.runtime_evidence.client_memory_limit_bytes,
-        );
-        let clients_recorded = (
+        let envelopes = segmented_comparison::PostgresEnvelopes::of(&self.runtime_evidence);
+        let envelopes_equal = envelopes
+            .arm
+            .matches(segmented_comparison::ResourceEnvelope {
+                cpu_limit_cores: preparation.rocksdb_cpu_limit_cores,
+                memory_limit_bytes: preparation.rocksdb_memory_limit_bytes,
+            });
+        let recorded = |client_cpu, client_memory, arm_cpu, arm_memory| {
+            segmented_comparison::PostgresEnvelopes {
+                client: segmented_comparison::ResourceEnvelope {
+                    cpu_limit_cores: client_cpu,
+                    memory_limit_bytes: client_memory,
+                },
+                arm: segmented_comparison::ResourceEnvelope {
+                    cpu_limit_cores: arm_cpu,
+                    memory_limit_bytes: arm_memory,
+                },
+            } == envelopes
+        };
+        let streaming = &self.streaming_comparison;
+        let clients_recorded = recorded(
             preparation.postgres_client_cpu_limit_cores,
             preparation.postgres_client_memory_limit_bytes,
-        ) == client
-            && (
-                self.streaming_comparison.postgres_client_cpu_limit_cores,
-                self.streaming_comparison.postgres_client_memory_limit_bytes,
-            ) == client;
+            preparation.postgres_arm_cpu_limit_cores,
+            preparation.postgres_arm_memory_limit_bytes,
+        ) && recorded(
+            streaming.postgres_client_cpu_limit_cores,
+            streaming.postgres_client_memory_limit_bytes,
+            streaming.postgres_arm_cpu_limit_cores,
+            streaming.postgres_arm_memory_limit_bytes,
+        );
         let full_bulk_build = self.attached_build.is_none()
             && self.configuration.tip_follow_block_count == 0
             && self.configuration.bulk_block_count == self.configuration.total_block_count;
@@ -2372,7 +2396,7 @@ impl PostgresSegmentedStorageReport {
                 && (!full_bulk_build || !self.durable_checkpoint_performed))
         {
             return Err(BenchError::report_format(
-                "postgres-segmented build and size ratios need a full-fixture bulk build with a durable checkpoint, and matched preparation needs the RocksDB client envelope",
+                "postgres-segmented build and size ratios need a full-fixture bulk build with a durable checkpoint, and matched preparation needs the RocksDB envelope for the PostgreSQL client and database together",
             ));
         }
         if build_gated
@@ -2425,10 +2449,12 @@ impl PostgresSegmentedStorageReport {
             .map_or(self.validation.tip_height, |build| build.build_tip_height);
         validate_range_streaming_summary(streamed, streamed_tip)?;
         let comparison = &self.streaming_comparison;
-        let envelopes_equal = comparison.postgres_client_cpu_limit_cores
-            == comparison.rocksdb_cpu_limit_cores
-            && comparison.postgres_client_memory_limit_bytes
-                == comparison.rocksdb_memory_limit_bytes;
+        let envelopes_equal = segmented_comparison::PostgresEnvelopes::of(&self.runtime_evidence)
+            .arm
+            .matches(segmented_comparison::ResourceEnvelope {
+                cpu_limit_cores: comparison.rocksdb_cpu_limit_cores,
+                memory_limit_bytes: comparison.rocksdb_memory_limit_bytes,
+            });
         let matched_consistent = comparison.matched != Some(true)
             || (envelopes_equal
                 && comparison.rocksdb_cache_treatment.as_deref()
@@ -2449,7 +2475,7 @@ impl PostgresSegmentedStorageReport {
                 Ok(())
             }
             _ => Err(BenchError::report_format(
-                "postgres-segmented streaming gate requires matched cache treatment and client resources, a matching RocksDB digest, and a ratio consistent with the 0.5 threshold",
+                "postgres-segmented streaming gate requires matched cache treatment and aggregate resources, a matching RocksDB digest, and a ratio consistent with the 0.5 threshold",
             )),
         }
     }
@@ -2720,6 +2746,10 @@ impl PostgresSegmentedStorageReport {
                 self.timings.durable_checkpoint_seconds,
             ),
             (
+                "post_build_vacuum_seconds",
+                self.timings.post_build_vacuum_seconds,
+            ),
+            (
                 "bulk_build_blocks_per_second",
                 self.timings.bulk_build_blocks_per_second,
             ),
@@ -2843,6 +2873,62 @@ pub fn validate_range_streaming_summary(
     Ok(())
 }
 
+/// Requires each build ratio to divide the `PostgreSQL` seconds by the
+/// `RocksDB` seconds it names, and the `RocksDB` wallet cold validation to be
+/// recorded exactly when `RocksDB` seconds are.
+fn validate_build_ratio_arithmetic(
+    build: &segmented_comparison::PostgresSegmentedBuildComparison,
+) -> Result<(), BenchError> {
+    let ratio_consistent =
+        |ratio: Option<f64>, numerator: f64, denominator: Option<f64>| match (ratio, denominator) {
+            (None, _) => true,
+            (Some(ratio), Some(denominator)) if denominator > 0.0 => {
+                let expected = numerator / denominator;
+                (ratio - expected).abs() <= expected.abs().max(1.0) * 1e-9
+            }
+            (Some(_), _) => false,
+        };
+    let rocksdb_seconds = [
+        build.rocksdb_canonical_seconds,
+        build.rocksdb_wallet_seconds,
+        build.rocksdb_combined_seconds,
+    ];
+    let non_negative = |seconds: f64| seconds.is_finite() && seconds >= 0.0;
+    let exclusion_recorded = build
+        .excluded_rocksdb_wallet_cold_validation_seconds
+        .map_or_else(
+            || rocksdb_seconds.iter().all(Option::is_none),
+            |excluded| {
+                non_negative(excluded)
+                    && rocksdb_seconds
+                        .iter()
+                        .all(|seconds| seconds.is_some_and(non_negative))
+            },
+        );
+    if !exclusion_recorded
+        || !ratio_consistent(
+            build.canonical_ratio,
+            build.canonical_seconds,
+            build.rocksdb_canonical_seconds,
+        )
+        || !ratio_consistent(
+            build.wallet_ratio,
+            build.wallet_seconds,
+            build.rocksdb_wallet_seconds,
+        )
+        || !ratio_consistent(
+            build.combined_ratio,
+            build.combined_seconds,
+            build.rocksdb_combined_seconds,
+        )
+    {
+        return Err(BenchError::report_format(
+            "postgres-segmented build ratios must divide the PostgreSQL seconds by the RocksDB seconds without its wallet cold validation",
+        ));
+    }
+    Ok(())
+}
+
 /// Builds a closed [`BenchmarkReport::PostgresSegmentedStorage`] report from a
 /// completed segmented benchmark run and optional `RocksDB` comparison baseline.
 #[must_use]
@@ -2870,12 +2956,12 @@ pub fn build_postgres_segmented_storage_report(
         &run,
         &inputs.construction_stage_metrics,
     );
-    let client = segmented_comparison::ClientEnvelope::of_postgres_client(&inputs.runtime_evidence);
+    let envelopes = segmented_comparison::PostgresEnvelopes::of(&inputs.runtime_evidence);
     let build_comparison =
-        segmented_comparison::compare_build(&run, &preparation, client, matched_baseline);
+        segmented_comparison::compare_build(&run, &preparation, envelopes, matched_baseline);
     let size_comparison = segmented_comparison::compare_size(&run, matched_baseline);
     let streaming_comparison =
-        segmented_comparison::compare_streaming(client, inputs.streaming_baseline.as_ref());
+        segmented_comparison::compare_streaming(envelopes, inputs.streaming_baseline.as_ref());
     let adr0004_gate_evaluation = evaluate_adr0004_gates(
         &fixture,
         &run,
@@ -2958,6 +3044,7 @@ fn attached_build_summary(
         build_block_count: evidence.build_block_count,
         writer_epoch: evidence.writer_epoch,
         attach_seconds: evidence.attach_duration.as_secs_f64(),
+        vacuum_wait_seconds: evidence.vacuum_wait_duration.as_secs_f64(),
     }
 }
 
@@ -3084,6 +3171,7 @@ fn build_segmented_timing_summary(
         finalize_seconds: run.timings.finalize_seconds,
         wallet_finalize_seconds: run.timings.wallet_finalize_seconds,
         durable_checkpoint_seconds: run.timings.durable_checkpoint_seconds,
+        post_build_vacuum_seconds: run.timings.post_build_vacuum_seconds,
         bulk_build_seconds,
         uncontended_tip_follow_seconds: run.timings.uncontended_tip_follow_seconds,
         contended_tip_follow_seconds: run.timings.contended_tip_follow_seconds,
@@ -5681,44 +5769,56 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
     }
 
     #[test]
-    fn postgres_segmented_build_gate_needs_the_rocksdb_client_envelope()
+    fn postgres_segmented_build_gate_needs_the_rocksdb_envelope_for_client_and_database()
     -> Result<(), crate::BenchError> {
+        const CLIENT_MEMORY: u64 = 16_642_998_272;
+        const DATABASE_MEMORY: u64 = 8_589_934_592;
         let mut inputs = full_bulk_inputs();
+        // The client alone has the RocksDB envelope, so the arm has 6 more
+        // CPUs and 8 GiB more memory than RocksDB.
         if let Some(ref mut base) = inputs.baseline {
             base.build.cpu_limit_cores = Some(7.5);
-            base.build.memory_limit_bytes = Some(16_642_998_272);
+            base.build.memory_limit_bytes = Some(CLIENT_MEMORY);
         }
-        inputs.cpu_limit_cores = Some(9.0);
-        inputs.memory_limit_bytes = Some(16_642_998_272 + 8_589_934_592);
-        inputs.runtime_evidence.client_cpu_limit_cores = Some(1.5);
-        inputs.runtime_evidence.client_memory_limit_bytes = Some(16_642_998_272);
-        inputs.runtime_evidence.database_cpu_limit_cores = Some(7.5);
-        inputs.runtime_evidence.database_memory_limit_bytes = Some(8_589_934_592);
-        let starved = super::build_postgres_segmented_storage_report(
+        inputs.cpu_limit_cores = Some(13.5);
+        inputs.memory_limit_bytes = Some(CLIENT_MEMORY + DATABASE_MEMORY);
+        inputs.runtime_evidence.client_cpu_limit_cores = Some(7.5);
+        inputs.runtime_evidence.client_memory_limit_bytes = Some(CLIENT_MEMORY);
+        inputs.runtime_evidence.database_cpu_limit_cores = Some(6.0);
+        inputs.runtime_evidence.database_memory_limit_bytes = Some(DATABASE_MEMORY);
+        let larger = super::build_postgres_segmented_storage_report(
             sample_fixture_summary(),
             inputs.clone(),
         );
-        starved.validate()?;
-        let seg = segmented(&starved)?;
-        assert_eq!(seg.build_comparison.preparation.matched, Some(false));
+        larger.validate()?;
+        let seg = segmented(&larger)?;
+        let preparation = &seg.build_comparison.preparation;
+        assert_eq!(preparation.matched, Some(false));
+        assert_eq!(preparation.postgres_client_cpu_limit_cores, Some(7.5));
+        assert_eq!(preparation.postgres_arm_cpu_limit_cores, Some(13.5));
         assert_eq!(
-            seg.build_comparison
-                .preparation
-                .postgres_client_cpu_limit_cores,
-            Some(1.5)
+            preparation.postgres_arm_memory_limit_bytes,
+            Some(CLIENT_MEMORY + DATABASE_MEMORY)
         );
-        assert_eq!(
-            seg.build_comparison.preparation.rocksdb_cpu_limit_cores,
-            Some(7.5)
-        );
+        assert_eq!(preparation.rocksdb_cpu_limit_cores, Some(7.5));
         assert_eq!(
             seg.adr0004_gate_evaluation.build_time_ratio_vs_rocksdb,
             None
         );
+        let mut forged = seg.clone();
+        forged.build_comparison.preparation.matched = Some(true);
+        assert!(forged.validate_segmented().is_err());
+        let mut misrecorded = seg.clone();
+        misrecorded
+            .build_comparison
+            .preparation
+            .postgres_arm_cpu_limit_cores = Some(7.5);
+        assert!(misrecorded.validate_segmented().is_err());
 
-        inputs.cpu_limit_cores = Some(13.5);
-        inputs.runtime_evidence.client_cpu_limit_cores = Some(7.5);
-        inputs.runtime_evidence.database_cpu_limit_cores = Some(6.0);
+        if let Some(ref mut base) = inputs.baseline {
+            base.build.cpu_limit_cores = Some(13.5);
+            base.build.memory_limit_bytes = Some(CLIENT_MEMORY + DATABASE_MEMORY);
+        }
         let matched =
             super::build_postgres_segmented_storage_report(sample_fixture_summary(), inputs);
         matched.validate()?;
@@ -5730,10 +5830,40 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
                 .build_time_ratio_vs_rocksdb
                 .is_some()
         );
+        Ok(())
+    }
 
-        let mut forged = seg.clone();
-        forged.build_comparison.preparation.matched = Some(true);
-        assert!(forged.validate_segmented().is_err());
+    #[test]
+    fn postgres_segmented_build_ratio_excludes_the_rocksdb_wallet_read_back()
+    -> Result<(), crate::BenchError> {
+        let report = super::build_postgres_segmented_storage_report(
+            sample_fixture_summary(),
+            full_bulk_inputs(),
+        );
+        report.validate()?;
+        let seg = segmented(&report)?;
+        let build = &seg.build_comparison;
+        assert_eq!(
+            build.excluded_rocksdb_wallet_cold_validation_seconds,
+            Some(0.1)
+        );
+        assert_eq!(build.rocksdb_combined_seconds, Some(1.0));
+        let combined_ratio = build
+            .combined_ratio
+            .ok_or_else(|| crate::BenchError::report_format("matched build needs a ratio"))?;
+        assert!((combined_ratio - build.combined_seconds).abs() < 1e-12);
+
+        let mut wrong_ratio = seg.clone();
+        wrong_ratio.build_comparison.combined_ratio = Some(combined_ratio * 2.0);
+        wrong_ratio
+            .adr0004_gate_evaluation
+            .build_time_ratio_vs_rocksdb = wrong_ratio.build_comparison.combined_ratio;
+        assert!(wrong_ratio.validate_segmented().is_err());
+        let mut unrecorded = seg.clone();
+        unrecorded
+            .build_comparison
+            .excluded_rocksdb_wallet_cold_validation_seconds = None;
+        assert!(unrecorded.validate_segmented().is_err());
         Ok(())
     }
 
@@ -5883,6 +6013,7 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
                 build_block_count: 6,
                 writer_epoch: 3,
                 attach_duration: std::time::Duration::from_secs(1),
+                vacuum_wait_duration: std::time::Duration::ZERO,
             });
         (fixture, inputs)
     }
@@ -6166,6 +6297,7 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
                 finalize_seconds: 0.3,
                 wallet_finalize_seconds: 0.1,
                 durable_checkpoint_seconds: 0.05,
+                post_build_vacuum_seconds: 0.02,
                 uncontended_tip_follow_seconds: 0.4,
                 contended_tip_follow_seconds: 0.4,
                 fresh_validation_seconds: 0.1,
@@ -6220,6 +6352,7 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
             canonical_seconds: 0.6,
             wallet_seconds: 0.3,
             total_seconds: 1.0,
+            wallet_cold_validation_seconds: 0.1,
             canonical_physical_bytes: 80_000,
             wallet_physical_bytes: 20_000,
             canonical_wal_bytes: 1_000,

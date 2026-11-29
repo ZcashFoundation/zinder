@@ -1510,13 +1510,18 @@ interval, runner, image, and the `--cpu-limit-cores` and
 `--memory-limit-bytes` of its container), which the campaign validator uses
 to check the resource envelope and order.
 
-The PostgreSQL client decodes, verifies, and digests every streamed block, the
-work the RocksDB process does for its readers, so it gets the same CPU and
-memory limits as the RocksDB container. The database runs in its own
-container with its own limits, as a separate database server does in the
-PostgreSQL topology. `streaming_comparison` records each arm's cache treatment
-and the client limits of both arms, and `matched` is `true` only when they
-agree.
+Both engines stream within the same aggregate CPU and memory limits. The
+RocksDB container holds the store, its cache, and the readers. In the
+PostgreSQL topology a separate database server serves the readers, so the
+client container, which decodes, verifies, and digests every streamed block,
+and the database container split that envelope, and their limits must sum to
+the RocksDB container's. `PgBouncer` runs beside them in its own small
+envelope. The database's page cache is limited to its own share.
+`streaming_comparison` records each arm's cache treatment, the PostgreSQL
+client limits, the client and database limits together
+(`postgres_arm_cpu_limit_cores` and `postgres_arm_memory_limit_bytes`), and the
+RocksDB limits. `matched` is `true` only when the cache treatments agree and
+the PostgreSQL client and database together have the RocksDB limits.
 
 Each PostgreSQL reader opens its own connection, to `--reader-database-url-env`
 when set (the `PgBouncer` endpoint) and otherwise to the writer URL, and reads
@@ -1576,15 +1581,18 @@ every cadence and tip checkpoint. It also derives every completed subtree root
 and checks it against the fixture. `preparation` lists the stages the run
 timed.
 
-The PostgreSQL client container runs that preparation, so it gets the CPU and
-memory limits of the RocksDB lifecycle container, and the database runs in
-its own container with its own limits. The build phases run one after another:
-the client prepares a batch while the database waits, then the database loads
-and indexes it. `build_comparison.preparation` names any of the 8 required
-stages that either arm did not run and records the client limits of both arms.
-Its `matched` field is `false` when a stage is missing, the concurrency
-differs, or the PostgreSQL `--client-cpu-limit-cores` and
-`--client-memory-limit-bytes` differ from the lifecycle's `--cpu-limit-cores`
+Both arms build within the same aggregate CPU and memory limits. The RocksDB
+lifecycle container prepares blocks and writes, compacts, and reads its
+stores on the same cores. The PostgreSQL client container runs the
+preparation, and the database container loads, indexes, and checkpoints, so
+their limits must sum to the lifecycle container's. The build phases run one
+after another: the client prepares a batch while the database waits, then the
+database loads and indexes it. `build_comparison.preparation` names any of the
+8 required stages that either arm did not run and records the PostgreSQL
+client limits, the client and database limits together, and the RocksDB
+limits. Its `matched` field is `false` when a stage is missing, the
+concurrency differs, or the PostgreSQL `--client-*-limit-*` and
+`--database-*-limit-*` flags do not sum to the lifecycle's `--cpu-limit-cores`
 and `--memory-limit-bytes`. An unmatched comparison keeps the per-part ratios
 but leaves `build_time_ratio_vs_rocksdb` unset.
 
@@ -1593,17 +1601,32 @@ but leaves `build_time_ratio_vs_rocksdb` unset.
 | Part | PostgreSQL | RocksDB |
 | --- | --- | --- |
 | Canonical | preparation, schema creation, sealing, canonical `COPY` and indexes, and the durable `CHECKPOINT` | source discovery through the canonical cold reopen |
-| Wallet | wallet projection, wallet `COPY`, wallet indexes and `ANALYZE` | wallet build and the final cold reopen |
+| Wallet | wallet projection, wallet `COPY`, wallet indexes and `ANALYZE` | wallet build without its cold validation, and the final cold reopen |
 
-The fresh-reader validation, which reads and digests the whole persisted
-chain, is not part of the compared build. A `trusted-fresh` lifecycle
-publishes READY on its writer's construction evidence without re-reading its
-rows, as ingest does, so the PostgreSQL build stops at the durable
-`CHECKPOINT` too. `build_comparison.excluded_postgres_fresh_validation_seconds`
-records the validation time, and `rocksdb_canonical_publication_mode` the
-baseline's mode. The build gate compares `combined_seconds` with the
-lifecycle's `total_seconds` (`combined-canonical-plus-wallet-seconds`) and
-passes at 4 times or less.
+Neither compared build reads its stored rows back. A `trusted-fresh`
+lifecycle publishes canonical READY on its writer's construction evidence
+without re-reading its rows, as ingest does, so the PostgreSQL build stops at
+the durable `CHECKPOINT` and its fresh-reader validation, which reads and
+digests the whole persisted chain, is not part of the compared build. The
+RocksDB wallet build reads every wallet family back before READY, which the
+PostgreSQL wallet build does not, so that cold validation is left out of the
+RocksDB wallet and combined seconds. The wallet flush and the cold reopens
+stay, since the PostgreSQL `CHECKPOINT` does the matching durability work.
+`build_comparison.excluded_postgres_fresh_validation_seconds` and
+`excluded_rocksdb_wallet_cold_validation_seconds` record the left-out times,
+and `rocksdb_canonical_publication_mode` the baseline's mode. The build gate
+compares `combined_seconds` with the lifecycle's `total_seconds` less its
+wallet cold validation (`combined-canonical-plus-wallet-seconds`) and passes
+at 4 times or less.
+
+After the durable `CHECKPOINT`, the build runs `VACUUM (FREEZE)` on its tables
+and a second `CHECKPOINT`, outside the compared build. The build loads the
+chain in one transaction, so insert-triggered autovacuum would otherwise
+vacuum its large tables later, on the database CPUs that attach runs measure.
+Every database copy then starts with frozen, all-visible pages.
+`timings.post_build_vacuum_seconds` and
+`build_comparison.excluded_postgres_post_build_vacuum_seconds` record its
+time.
 
 `size_comparison` reports canonical, wallet, and combined bytes with and
 without WAL, for a full-fixture bulk build only. PostgreSQL WAL is the WAL
@@ -1663,7 +1686,9 @@ and requires the build's tip checkpoint to hold the same tree sizes and
 frontiers. It requires the build's stored subtree roots to be the first roots
 the tip fixture lists for each pool, and stores only the roots that complete
 after the build tip. It reloads the live-tail blocks, the unspent wallet
-outputs, and the row totals, and takes the next writer term. The final validation reads
+outputs, and the row totals. It waits until no `VACUUM` runs anywhere in the
+cluster, recording the wait in `attached_build.vacuum_wait_seconds`, and then
+takes the next writer term. The final validation reads
 the whole chain on a fresh connection and requires its digest to equal the
 build fixture digest extended by the tip blocks. `configuration.run_kind` is
 `attach`, `attached_build` names the build, and
@@ -1695,9 +1720,9 @@ finished. The run refuses an existing phase log.
 ### Run a campaign
 
 A campaign repeats one trial at least 3 times on one idle host, from one
-revision and image, with fixed resource limits. Every RocksDB container and
-every PostgreSQL client container gets the same CPU and memory limits, and the
-database and `PgBouncer` containers keep their own fixed limits. Each trial
+revision and image, with fixed resource limits. Every RocksDB container gets
+the same CPU and memory limits, the PostgreSQL client and database containers
+split those limits between them, and `PgBouncer` keeps its own fixed limits. Each trial
 runs the RocksDB build and one RocksDB stream per reader count, then, for
 every PostgreSQL major version, one build and, at each reader count, one
 direct and one pooled attach run that each stream at that reader count. The
@@ -1725,7 +1750,7 @@ runs the same steps in Compose with pinned PostgreSQL 17 and 18 images.
    per reader count:
 
    ```bash
-   envelope=(--cpu-limit-cores 7.5 --memory-limit-bytes 16642998272)
+   envelope=(--cpu-limit-cores 13.5 --memory-limit-bytes 25232932864)
    provenance=(--software-revision "$revision" --trial-id "$trial"
      --runner-id "$runner" --storage-class "$storage_class" --image-reference "$image")
    zinder-bench rocksdb-storage-lifecycle --network zcash-mainnet \
@@ -1745,8 +1770,8 @@ runs the same steps in Compose with pinned PostgreSQL 17 and 18 images.
    ```
 
 3. Build each PostgreSQL major version once, on a cluster that serves only the
-   benchmark, with the RocksDB concurrency and a client that has the RocksDB
-   container's limits:
+   benchmark, with the RocksDB concurrency and client and database limits that
+   sum to the RocksDB container's:
 
    ```bash
    concurrency="$(jq '.resource_limits.block_prepare_concurrency' \
@@ -1821,8 +1846,9 @@ runs the same steps in Compose with pinned PostgreSQL 17 and 18 images.
    - more than one revision, benchmark image, runner, build fixture, or tip
      fixture;
    - RocksDB reports without CPU and memory limits or with different limits, a
-     PostgreSQL client whose limits differ from the RocksDB container's, or
-     database or pooler limits that are missing or differ;
+     PostgreSQL report whose client and database limits together, or whose
+     runner limits without the pooler, differ from the RocksDB container's, or
+     client, database, or pooler limits that are missing or differ;
    - a fixture cache policy that the RocksDB build and the PostgreSQL runs do
      not share, a RocksDB build that is not `trusted-fresh`, or a RocksDB
      stream that did not warm up;
@@ -1830,8 +1856,9 @@ runs the same steps in Compose with pinned PostgreSQL 17 and 18 images.
      server settings that differ within a version, a pooled run without
      recorded pooler settings and a digest-pinned pooler image, a direct run
      that records a pooler, or pooler settings that differ;
-   - a build that did not compare against its trial's RocksDB build report,
-     or a run whose stream did not compare against its trial's RocksDB stream
+   - a build that did not compare against its trial's RocksDB build report or
+     whose RocksDB seconds are not that report's `total_seconds` less its
+     wallet cold validation, or a run whose stream did not compare against its trial's RocksDB stream
      at the same reader count (both by SHA-256);
    - a build with an unmeasured build or size gate, or an attach run without
      readers, with fewer than 100 samples per phase, without a matched stream
