@@ -1,0 +1,7 @@
+kind: added
+body: Expose per-pool canonical tree timings and a settled checkpoint coverage signal for operators measuring Mainnet time to serving.
+time: 2026-11-29T08:09:29.719867116Z
+custom:
+    Bump: minor
+    PR: "788"
+    Upgrade: compatible
