@@ -13,7 +13,7 @@ use zinder_proto::capabilities::{
     WALLET_READ_SUBTREE_ROOTS_IN_RANGE_V1, WALLET_READ_SUBTREE_ROOTS_IRONWOOD_V1,
     WALLET_READ_TRANSACTION_BY_ID_V2, WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V1,
     WALLET_READ_TREE_STATE_AT_HEIGHT_V2, WALLET_READ_VISIBLE_TIP_BLOCK_V1,
-    WALLET_SNAPSHOT_MEMPOOL_V3,
+    WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1, WALLET_SNAPSHOT_MEMPOOL_V3,
 };
 
 /// A wallet-plane capability advertised by a Zinder endpoint.
@@ -68,6 +68,8 @@ pub enum Capability {
     NetworkUpgradeActivations,
     /// Descending or pool-filtered compact block ranges.
     CompactBlockScan,
+    /// Compact block ranges of any width up to the visible tip in one call.
+    WideCompactBlockRange,
     /// Shielded nullifiers over a bounded block range.
     CompactNullifierRange,
     /// Recommended marginal fee from a verified upstream node.
@@ -109,6 +111,7 @@ impl Capability {
             Self::FullBlockRange => WALLET_READ_FULL_BLOCK_RANGE_V1,
             Self::NetworkUpgradeActivations => WALLET_READ_NETWORK_UPGRADE_ACTIVATIONS_V1,
             Self::CompactBlockScan => WALLET_READ_COMPACT_BLOCK_RANGE_V3,
+            Self::WideCompactBlockRange => WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1,
             Self::CompactNullifierRange => WALLET_READ_COMPACT_NULLIFIER_RANGE_V1,
             Self::StandardFee => WALLET_READ_STANDARD_FEE_V1,
             Self::TransparentAddressBalances => WALLET_ADDRESS_TRANSPARENT_BALANCES_V1,
@@ -145,6 +148,7 @@ impl Capability {
             WALLET_READ_FULL_BLOCK_RANGE_V1 => Self::FullBlockRange,
             WALLET_READ_NETWORK_UPGRADE_ACTIVATIONS_V1 => Self::NetworkUpgradeActivations,
             WALLET_READ_COMPACT_BLOCK_RANGE_V3 => Self::CompactBlockScan,
+            WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1 => Self::WideCompactBlockRange,
             WALLET_READ_COMPACT_NULLIFIER_RANGE_V1 => Self::CompactNullifierRange,
             WALLET_READ_STANDARD_FEE_V1 => Self::StandardFee,
             WALLET_ADDRESS_TRANSPARENT_BALANCES_V1 => Self::TransparentAddressBalances,

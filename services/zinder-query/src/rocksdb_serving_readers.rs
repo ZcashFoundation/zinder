@@ -234,6 +234,29 @@ impl CanonicalReader for RocksDbCanonicalReader {
             .await
     }
 
+    async fn block_hashes_in_range(
+        &self,
+        range: BlockHeightRange,
+    ) -> Result<Vec<BlockHash>, StorageReadError> {
+        self.read(move |secondary| {
+            let heights = range.into_iter().collect::<Vec<_>>();
+            secondary
+                .block_headers_at(&heights)?
+                .into_iter()
+                .zip(heights)
+                .map(|(header, height)| {
+                    header.map(|header| header.block_hash).ok_or(
+                        CanonicalStoreError::ArtifactUnavailable {
+                            family: ArtifactFamily::BlockHeader,
+                            height,
+                        },
+                    )
+                })
+                .collect()
+        })
+        .await
+    }
+
     async fn block_hash_lookup(
         &self,
         block_hash: BlockHash,
