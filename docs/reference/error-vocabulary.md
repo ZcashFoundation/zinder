@@ -154,7 +154,9 @@ nothing about whether the transaction exists.
 ### `DATA_LOSS`
 
 `NonRetryable`. Client policy: `OperatorActionRequired`. Page on-call: stored
-data may be corrupt.
+data may be corrupt. A lightwalletd forwarded read can also return
+`DATA_LOSS` without a structured reason when it receives a malformed
+JSON-RPC reply or a response with an invalid request ID from its node.
 
 | Reason | Meaning |
 | --- | --- |

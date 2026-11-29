@@ -224,7 +224,9 @@ another network or chain. See
 A malformed tip reply from `getbestblockheightandhash` is a
 `protocol_mismatch` during construction and following. Invalid JSON-RPC
 result shapes and mismatched response IDs also report `protocol_mismatch`.
-A batch refusal for response size still splits the request. Explicit startup
+Tip call refusals such as Zebra's `No blocks in state` report
+`node_unreachable`. A batch refusal for response size still splits the
+request. Explicit startup
 and initial-download refusals of a construction batch or final verification
 read report `node_unreachable` and are eligible for bounded retries.
 

@@ -1866,7 +1866,7 @@ impl ZebraJsonRpcSource {
             .call_decoding_admitted(
                 method,
                 ArrayParams::new(),
-                tip_call_error,
+                map_node_unavailable,
                 |raw_result: Box<RawValue>| {
                     decode_result_shape(
                         &raw_result,
@@ -2118,16 +2118,6 @@ fn decode_result_shape<Response: for<'de> Deserialize<'de>>(
 ) -> Result<Response, SourceError> {
     serde_json::from_str(raw_result.get())
         .map_err(|_| SourceError::SourceProtocolMismatch { reason })
-}
-
-fn tip_call_error(error: JsonRpcCallError) -> SourceError {
-    if error.code.is_some_and(node_not_ready_code) {
-        map_node_unavailable(error)
-    } else {
-        SourceError::SourceProtocolMismatch {
-            reason: "getbestblockheightandhash refused a valid tip request",
-        }
-    }
 }
 
 fn map_node_unavailable(error: JsonRpcCallError) -> SourceError {
@@ -2438,8 +2428,17 @@ fn decode_batch_block_entries(
 ) -> Result<BatchedSourceBlocks, SourceError> {
     let mut blocks = Vec::with_capacity(heights.len());
     let mut response_payload_bytes = 0_u64;
+    let mut warmup = None;
     for (height, response) in heights.into_iter().zip(batch_response) {
-        let entry = response.map_err(|error| batch_block_error(height, &error))?;
+        let entry = match response {
+            Ok(entry) => entry,
+            Err(error) if node_not_ready_code(i64::from(error.code())) => {
+                // Finish checking successful members before retrying a warmup refusal.
+                warmup.get_or_insert_with(|| batch_block_error(height, &error));
+                continue;
+            }
+            Err(error) => return Err(batch_block_error(height, &error)),
+        };
         let BatchGetblockEntry::Hex(raw_block_hex) = entry else {
             return Err(SourceError::SourceProtocolMismatch {
                 reason: "batched getblock response is not a hex string",
@@ -2454,6 +2453,9 @@ fn decode_batch_block_entries(
         let source_block = SourceBlock::from_raw_block_bytes(network, height, raw_block_bytes)?;
         record_block_decode_stage("block_header", header_started_at);
         blocks.push(source_block);
+    }
+    if let Some(error) = warmup {
+        return Err(error);
     }
     Ok(BatchedSourceBlocks {
         blocks,
@@ -3690,6 +3692,32 @@ mod tests {
         assert!(matches!(
             batch_block_error(height, &missing),
             SourceError::BlockUnavailable { .. }
+        ));
+    }
+
+    #[test]
+    fn malformed_batch_members_take_precedence_over_warmup() {
+        let heights = vec![BlockHeight::new(1), BlockHeight::new(2)];
+        let warmup = ErrorObjectOwned::owned(-28, "node warming up", None::<()>);
+        for batch in [
+            vec![Err(warmup.clone()), Ok(BatchGetblockEntry::NonString)],
+            vec![Ok(BatchGetblockEntry::NonString), Err(warmup.clone())],
+        ] {
+            assert!(matches!(
+                decode_batch_block_entries(Network::ZcashRegtest, heights.clone(), batch),
+                Err(SourceError::SourceProtocolMismatch { .. })
+            ));
+        }
+        assert!(matches!(
+            decode_batch_block_entries(
+                Network::ZcashRegtest,
+                heights,
+                vec![
+                    Err(warmup),
+                    Ok(BatchGetblockEntry::Hex("not-hex".to_owned()))
+                ],
+            ),
+            Err(SourceError::InvalidRawBlockHex { .. })
         ));
     }
 
