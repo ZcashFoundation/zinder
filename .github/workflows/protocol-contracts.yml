@@ -11,7 +11,11 @@ on:
       - "scripts/generate-api-artifacts.sh"
       - "scripts/check-api-artifact.sh"
       - "scripts/check-native-proto-closure.sh"
+      - "scripts/build-proto-contract.sh"
+      - "scripts/check-proto-break-approvals.sh"
+      - "scripts/check-proto-breaking.sh"
       - "scripts/check-published-proto-compatibility.sh"
+      - "scripts/test-proto-break-approvals.sh"
       - "scripts/test-published-proto-compatibility.sh"
       - "scripts/regenerate-zinder-proto.sh"
       - "crates/zinder-client/src/**"
@@ -36,7 +40,11 @@ on:
       - "scripts/generate-api-artifacts.sh"
       - "scripts/check-api-artifact.sh"
       - "scripts/check-native-proto-closure.sh"
+      - "scripts/build-proto-contract.sh"
+      - "scripts/check-proto-break-approvals.sh"
+      - "scripts/check-proto-breaking.sh"
       - "scripts/check-published-proto-compatibility.sh"
+      - "scripts/test-proto-break-approvals.sh"
       - "scripts/test-published-proto-compatibility.sh"
       - "scripts/regenerate-zinder-proto.sh"
       - "crates/zinder-client/src/**"
@@ -130,6 +138,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: scripts/test-published-proto-compatibility.sh
 
+      - name: Test the protobuf break audit
+        if: ${{ !cancelled() }}
+        run: scripts/test-proto-break-approvals.sh
+
       - name: Generate and verify the API release archive
         id: archive
         run: |
@@ -137,95 +149,52 @@ jobs:
           scripts/generate-api-artifacts.sh v0.0.0-ci
           scripts/check-api-artifact.sh dist/zinder-api-docs-v0.0.0-ci.tar.gz
 
-      # A pull request compares against the commit its merge commit was built
-      # on, and a push to main against the previous main commit.
-      - name: Build the previous contract
+      # The base is the commit the pull request's merge commit was built on.
+      - name: Build the pull request base contract
         id: base
-        if: >-
-          ${{
-          !cancelled() && steps.archive.outcome == 'success' &&
-          ((github.event_name == 'pull_request' &&
-          !contains(github.event.pull_request.labels.*.name, 'allow-proto-breaking')) ||
-          github.event_name == 'push')
-          }}
-        env:
-          BEFORE_SHA: ${{ github.event.before }}
+        if: ${{ !cancelled() && steps.archive.outcome == 'success' && github.event_name == 'pull_request' }}
         run: |
           set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            git rev-parse --verify --quiet 'HEAD^2' >/dev/null || {
-              echo "::error::Expected the pull request merge commit; cannot find the base it was built on"
-              exit 1
-            }
-            base_sha="$(git rev-parse 'HEAD^1')"
-          else
-            git cat-file -e "$BEFORE_SHA^{commit}" || {
-              echo "::error::Cannot resolve the previous main commit $BEFORE_SHA"
-              exit 1
-            }
-            base_sha="$BEFORE_SHA"
-          fi
-          scratch="$(mktemp -d)"
-          trap 'rm -rf "$scratch"' EXIT
-          mkdir -p "$scratch/base"
-          git archive "$base_sha" -- crates/zinder-proto/proto \
-            | tar -xf - --strip-components=2 -C "$scratch/base"
-          cp crates/zinder-proto/buf.release.yaml "$scratch/base/buf.yaml"
-          buf build "$scratch/base" --as-file-descriptor-set \
-            --output "$RUNNER_TEMP/base.contract.descriptor.bin"
-          echo "Built the previous contract from $base_sha"
+          git rev-parse --verify --quiet 'HEAD^2' >/dev/null || {
+            echo "::error::Expected the pull request merge commit; cannot find the base it was built on"
+            exit 1
+          }
+          scripts/build-proto-contract.sh 'HEAD^1' "$RUNNER_TEMP/base"
 
+      # With allow-proto-breaking the breaks are still listed, because the
+      # label accepts every break the pull request contains.
       - name: Check protobuf compatibility against the pull request base
-        if: ${{ !cancelled() && steps.base.outcome == 'success' && github.event_name == 'pull_request' }}
+        if: ${{ !cancelled() && steps.base.outcome == 'success' }}
+        env:
+          APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'allow-proto-breaking') }}
         run: |
-          buf breaking dist/zinder.contract.descriptor.bin \
-            --against "$RUNNER_TEMP/base.contract.descriptor.bin" \
-            --config crates/zinder-proto/buf.release.yaml
+          status=0
+          scripts/check-proto-breaking.sh dist "$RUNNER_TEMP/base" || status=$?
+          if [[ "$status" -eq 100 && "$APPROVED" == true ]]; then
+            echo "::warning::allow-proto-breaking accepts every breaking change listed above."
+            exit 0
+          fi
+          exit "$status"
 
       - name: Check protobuf compatibility against the published release
-        if: ${{ !cancelled() && steps.base.outcome == 'success' && github.event_name == 'pull_request' }}
+        if: >-
+          ${{
+          !cancelled() && steps.base.outcome == 'success' &&
+          !contains(github.event.pull_request.labels.*.name, 'allow-proto-breaking')
+          }}
         env:
           GH_TOKEN: ${{ github.token }}
-        run: scripts/check-published-proto-compatibility.sh "$GITHUB_REPOSITORY" dist/zinder.contract.descriptor.bin "$RUNNER_TEMP/base.contract.descriptor.bin"
+        run: scripts/check-published-proto-compatibility.sh "$GITHUB_REPOSITORY" dist "$RUNNER_TEMP/base"
 
-      # Later pull requests treat a break on main as accepted, so a break that
-      # reached main without the label is reported here.
-      - name: Check that a protobuf break merged to main was approved
-        if: ${{ !cancelled() && steps.base.outcome == 'success' && github.event_name == 'push' }}
+      # Later pull requests treat a break on main as accepted, so each pushed
+      # commit that breaks its parent's contract must come from a pull request
+      # carrying the label.
+      - name: Check that protobuf breaks merged to main were approved
+        if: ${{ !cancelled() && github.event_name == 'push' }}
         env:
+          BEFORE_SHA: ${{ github.event.before }}
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          findings="$RUNNER_TEMP/push-breaking.txt"
-          status=0
-          buf breaking dist/zinder.contract.descriptor.bin \
-            --against "$RUNNER_TEMP/base.contract.descriptor.bin" \
-            --config crates/zinder-proto/buf.release.yaml > "$findings" || status=$?
-          cat "$findings"
-          if [[ "$status" -eq 0 ]]; then
-            exit 0
-          fi
-          if [[ "$status" -ne 100 || ! -s "$findings" ]]; then
-            echo "::error::buf breaking failed with exit status $status"
-            exit 1
-          fi
-          pulls="$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" --jq '[.[] | select(.merged_at != null)]')"
-          count="$(jq 'length' <<< "$pulls")"
-          if [[ "$count" -eq 0 ]]; then
-            echo "::error::Commit $GITHUB_SHA breaks the protobuf contract and was not merged through a pull request."
-            exit 1
-          fi
-          if [[ "$count" -ne 1 ]]; then
-            echo "::error::Commit $GITHUB_SHA breaks the protobuf contract and belongs to $count merged pull requests, so the approving one cannot be identified."
-            exit 1
-          fi
-          number="$(jq -r '.[0].number' <<< "$pulls")"
-          if jq -e '.[0].labels | any(.name == "allow-proto-breaking")' <<< "$pulls" >/dev/null; then
-            echo "::notice::Protobuf break approved in pull request #$number with allow-proto-breaking"
-            exit 0
-          fi
-          echo "::error::Commit $GITHUB_SHA breaks the protobuf contract of the previous main commit, and pull request #$number does not carry allow-proto-breaking. Later pull requests now treat this break as accepted. Revert the commit, or, if a maintainer approves the break, label #$number allow-proto-breaking and re-run this job."
-          exit 1
+        run: scripts/check-proto-break-approvals.sh "$GITHUB_REPOSITORY" "$BEFORE_SHA" "$GITHUB_SHA"
 
   capability-coverage:
     name: capability coverage

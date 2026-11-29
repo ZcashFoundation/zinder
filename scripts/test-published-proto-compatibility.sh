@@ -4,6 +4,7 @@ set -euo pipefail
 repository_root="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 check="$repository_root/scripts/check-published-proto-compatibility.sh"
 workflow="$repository_root/.github/workflows/protocol-contracts.yml"
+release_rules="$repository_root/crates/zinder-proto/buf.release.yaml"
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/zinder-published-proto.XXXXXX")"
 trap 'rm -rf -- "$scratch"' EXIT
 
@@ -46,14 +47,37 @@ esac
 EOF
 chmod +x "$scratch/bin/gh"
 
-# Builds descriptor $scratch/NAME.bin from one fixture schema read on stdin.
+# The release rules with the fixture file ignored.
+relaxed_rules="$scratch/relaxed.buf.yaml"
+cat > "$relaxed_rules" <<'EOF'
+version: v2
+breaking:
+  use:
+    - PACKAGE
+  ignore:
+    - zinder/v1/fixture/fixture.proto
+EOF
+
+# Builds contract directory $scratch/NAME, laid out like the published archive
+# with the release rules, from the fixture.proto read on stdin and any other
+# files already in $scratch/modules/NAME.
 build_variant() {
   local name="$1"
   local module="$scratch/modules/$name"
-  mkdir -p "$module/zinder/v1/fixture"
+  mkdir -p "$module/zinder/v1/fixture" "$scratch/$name"
   printf 'version: v2\n' > "$module/buf.yaml"
   cat > "$module/zinder/v1/fixture/fixture.proto"
-  buf build "$module" --as-file-descriptor-set --output "$scratch/$name.bin"
+  buf build "$module" --as-file-descriptor-set \
+    --output "$scratch/$name/zinder.contract.descriptor.bin"
+  cp "$release_rules" "$scratch/$name/buf.yaml"
+}
+
+# Copies contract directory FROM to NAME with the breaking rules in RULES.
+with_rules() {
+  local from="$1" name="$2" rules="$3"
+  mkdir -p "$scratch/$name"
+  cp "$scratch/$from/zinder.contract.descriptor.bin" "$scratch/$name/"
+  cp "$rules" "$scratch/$name/buf.yaml"
 }
 
 nested_messages='
@@ -108,6 +132,25 @@ message Request {
   string cursor = 2;
   int32 limit = 3;
 }
+$nested_messages
+EOF
+
+# A with Request moved to another file of the same package.
+mkdir -p "$scratch/modules/A_other_file/zinder/v1/fixture"
+cat > "$scratch/modules/A_other_file/zinder/v1/fixture/request.proto" <<'EOF'
+syntax = "proto3";
+package zinder.v1.fixture;
+
+message Request {
+  reserved 1;
+  reserved "at_epoch_id";
+  string cursor = 2;
+  int32 limit = 3;
+}
+EOF
+build_variant A_other_file <<EOF
+syntax = "proto3";
+package zinder.v1.fixture;
 $nested_messages
 EOF
 
@@ -186,25 +229,30 @@ message Outer2 {
 }
 EOF
 
-printf 'not a descriptor' > "$scratch/corrupt.bin"
+with_rules A A_relaxed "$relaxed_rules"
+with_rules release release_relaxed "$relaxed_rules"
+
+mkdir -p "$scratch/corrupt"
+printf 'not a descriptor' > "$scratch/corrupt/zinder.contract.descriptor.bin"
+cp "$release_rules" "$scratch/corrupt/buf.yaml"
 
 # Packs a published contract archive for TAG into directory DIR. KIND is
-# "contract" (buf.yaml and the contract descriptor from DESCRIPTOR) or
-# "legacy" (only the native descriptor, as archives before buf.yaml shipped).
+# "contract" (buf.yaml and the contract descriptor from contract directory
+# CONTRACT) or "legacy" (only the native descriptor, as archives before
+# buf.yaml shipped).
 pack_archive() {
-  local directory="$1" tag="$2" kind="$3" descriptor="$4"
+  local directory="$1" tag="$2" kind="$3" contract="$4"
   local contents="$scratch/archive-contents"
   local members=()
   rm -rf "$contents"
   mkdir -p "$directory" "$contents"
   case "$kind" in
     contract)
-      cp "$repository_root/crates/zinder-proto/buf.release.yaml" "$contents/buf.yaml"
-      cp "$descriptor" "$contents/zinder.contract.descriptor.bin"
+      cp "$contract/buf.yaml" "$contract/zinder.contract.descriptor.bin" "$contents/"
       members=(buf.yaml zinder.contract.descriptor.bin)
       ;;
     legacy)
-      cp "$descriptor" "$contents/zinder.v1.descriptor.bin"
+      cp "$contract/zinder.contract.descriptor.bin" "$contents/zinder.v1.descriptor.bin"
       members=(zinder.v1.descriptor.bin)
       ;;
     *)
@@ -222,14 +270,20 @@ release_json() {
 
 single_release="[[$(release_json v1.0.0 false 2026-01-01T00:00:00Z)]]"
 
-# Runs the check with RELEASES and ARCHIVES, recording its exit status and
-# output in $status, $scratch/stdout, and $scratch/stderr.
+# Runs the check with RELEASES and ARCHIVES on the CANDIDATE and BASE contract
+# directories under $scratch, recording its exit status and output in $status,
+# $scratch/stdout, and $scratch/stderr.
 run_check() {
   local releases="$1" archives="$2"
   shift 2
+  local contracts=()
+  local name
+  for name in "$@"; do
+    contracts+=("$scratch/$name")
+  done
   status=0
   PATH="$scratch/bin:$PATH" FAKE_RELEASES="$releases" FAKE_ARCHIVES="$archives" \
-    "$check" example/zinder "$@" > "$scratch/stdout" 2> "$scratch/stderr" || status=$?
+    "$check" example/zinder "${contracts[@]}" > "$scratch/stdout" 2> "$scratch/stderr" || status=$?
 }
 
 expect_status() {
@@ -265,69 +319,92 @@ expect_no_output() {
 }
 
 published_release="$scratch/archives/release"
-pack_archive "$published_release" v1.0.0 contract "$scratch/release.bin"
+pack_archive "$published_release" v1.0.0 contract "$scratch/release"
 
-run_check '[[]]' "$scratch/archives/none" "$scratch/A.bin" "$scratch/A.bin"
+run_check '[[]]' "$scratch/archives/none" A A
 expect_status 0 "no published release"
 expect_output stdout "No published release with contract archive to compare" "no published release"
 
-run_check "$single_release" "$published_release" "$scratch/release.bin" "$scratch/release.bin"
+run_check "$single_release" "$published_release" release release
 expect_status 0 "unchanged contract"
 
-run_check "$single_release" "$published_release" "$scratch/A_moved.bin" "$scratch/A.bin"
+run_check "$single_release" "$published_release" A_moved A
 expect_status 0 "break already on the base, at other lines"
 expect_output stdout "already has" "break already on the base, at other lines"
 expect_output stdout "at_epoch_id" "break already on the base, at other lines"
 
-run_check "$single_release" "$published_release" "$scratch/AB.bin" "$scratch/A.bin"
+run_check "$single_release" "$published_release" A_other_file A
+expect_status 0 "break already on the base, in another file of the package"
+expect_output stdout "zinder/v1/fixture/request.proto" \
+  "break already on the base, in another file of the package"
+expect_output stdout "at_epoch_id" "break already on the base, in another file of the package"
+
+run_check "$single_release" "$published_release" AB A
 expect_status 1 "new break beside one already on the base"
 expect_output stderr 'with name "cursor"' "new break beside one already on the base"
 expect_no_output stderr "at_epoch_id" "new break beside one already on the base"
 expect_output stdout "at_epoch_id" "new break beside one already on the base"
 
-run_check "$single_release" "$published_release" "$scratch/A.bin" "$scratch/release.bin"
+run_check "$single_release" "$published_release" A release
 expect_status 1 "break the base does not have"
 expect_output stderr 'with name "at_epoch_id"' "break the base does not have"
 
-run_check "$single_release" "$published_release" "$scratch/limit_retyped.bin" "$scratch/limit_deleted.bin"
+run_check "$single_release" "$published_release" limit_retyped limit_deleted
 expect_status 1 "different break of a field the base also breaks"
 expect_output stderr 'changed type from "int32" to "string"' \
   "different break of a field the base also breaks"
 
-run_check "$single_release" "$published_release" "$scratch/inner_both.bin" "$scratch/inner_one.bin"
+run_check "$single_release" "$published_release" inner_both inner_one
 expect_status 1 "repeated finding"
 new_inner_count="$(grep -Fc 'on message "Inner" was deleted' "$scratch/stderr" || true)"
 [[ "$new_inner_count" -eq 1 ]] \
   || fail "repeated finding: expected one new Inner finding, got $new_inner_count"
 
+run_check "$single_release" "$published_release" A_relaxed release
+expect_status 1 "break hidden by the pull request's relaxed rules"
+expect_output stderr 'with name "at_epoch_id"' "break hidden by the pull request's relaxed rules"
+expect_output stderr "under the breaking rules of the pull request base and published v1.0.0" \
+  "break hidden by the pull request's relaxed rules"
+
+run_check "$single_release" "$published_release" A_relaxed release_relaxed
+expect_status 1 "break hidden by relaxed rules on the base"
+expect_output stderr 'with name "at_epoch_id"' "break hidden by relaxed rules on the base"
+expect_output stderr "under the breaking rules of published v1.0.0" \
+  "break hidden by relaxed rules on the base"
+
+relaxed_release="$scratch/archives/relaxed"
+pack_archive "$relaxed_release" v1.0.0 contract "$scratch/release_relaxed"
+run_check "$single_release" "$relaxed_release" A_relaxed release_relaxed
+expect_status 0 "relaxed rules a published release carries"
+
 prerelease_archives="$scratch/archives/prerelease"
-pack_archive "$prerelease_archives" v1.0.0 contract "$scratch/release.bin"
-pack_archive "$prerelease_archives" v1.1.0-rc.1 contract "$scratch/A.bin"
+pack_archive "$prerelease_archives" v1.0.0 contract "$scratch/release"
+pack_archive "$prerelease_archives" v1.1.0-rc.1 contract "$scratch/A"
 two_releases="[[$(release_json v1.1.0-rc.1 true 2026-02-01T00:00:00Z),$(release_json v1.0.0 false 2026-01-01T00:00:00Z)]]"
 
-run_check "$two_releases" "$prerelease_archives" "$scratch/A.bin" "$scratch/A.bin"
+run_check "$two_releases" "$prerelease_archives" A A
 expect_status 0 "prerelease and stable release"
 expect_output stdout "against published v1.1.0-rc.1" "prerelease and stable release"
 expect_output stdout "against published v1.0.0" "prerelease and stable release"
 
-run_check "$two_releases" "$prerelease_archives" "$scratch/A.bin" "$scratch/release.bin"
+run_check "$two_releases" "$prerelease_archives" A release
 expect_status 1 "break only against the stable release"
 expect_output stderr "published v1.0.0" "break only against the stable release"
 expect_no_output stderr "published v1.1.0-rc.1" "break only against the stable release"
 
 corrupt_release="$scratch/archives/corrupt"
-pack_archive "$corrupt_release" v1.0.0 contract "$scratch/corrupt.bin"
-run_check "$single_release" "$corrupt_release" "$scratch/A.bin" "$scratch/A.bin"
+pack_archive "$corrupt_release" v1.0.0 contract "$scratch/corrupt"
+run_check "$single_release" "$corrupt_release" A A
 expect_failure "corrupt published descriptor"
 expect_output stderr "buf breaking failed with exit status" "corrupt published descriptor"
 
-run_check "$single_release" "$published_release" "$scratch/A.bin" "$scratch/corrupt.bin"
+run_check "$single_release" "$published_release" A corrupt
 expect_failure "corrupt base descriptor"
 expect_output stderr "buf breaking failed with exit status" "corrupt base descriptor"
 
 legacy_release="$scratch/archives/legacy"
-pack_archive "$legacy_release" v1.0.0 legacy "$scratch/release.bin"
-run_check "$single_release" "$legacy_release" "$scratch/A.bin" "$scratch/A.bin"
+pack_archive "$legacy_release" v1.0.0 legacy "$scratch/release"
+run_check "$single_release" "$legacy_release" A A
 expect_failure "archive without buf.yaml"
 expect_output stderr "has no buf.yaml" "archive without buf.yaml"
 
@@ -342,14 +419,20 @@ chmod +x "$scratch/silent-buf/buf"
 status=0
 PATH="$scratch/silent-buf:$scratch/bin:$PATH" FAKE_RELEASES="$single_release" \
   FAKE_ARCHIVES="$published_release" \
-  "$check" example/zinder "$scratch/A.bin" "$scratch/A.bin" \
+  "$check" example/zinder "$scratch/A" "$scratch/A" \
   > "$scratch/stdout" 2> "$scratch/stderr" || status=$?
 expect_failure "findings status without findings"
 expect_output stderr "buf breaking failed with exit status 100" "findings status without findings"
 
-run_check "$single_release" "$published_release" "$scratch/A.bin"
-expect_status 2 "missing base descriptor argument"
+run_check "$single_release" "$published_release" A
+expect_status 2 "missing base contract argument"
+
+mkdir -p "$scratch/no_rules"
+cp "$scratch/A/zinder.contract.descriptor.bin" "$scratch/no_rules/"
+run_check "$single_release" "$published_release" no_rules A
+expect_failure "contract directory without buf.yaml"
+expect_output stderr "no_rules/buf.yaml is missing or empty" "contract directory without buf.yaml"
 
 # shellcheck disable=SC2016
-grep -Fq 'scripts/check-published-proto-compatibility.sh "$GITHUB_REPOSITORY" dist/zinder.contract.descriptor.bin "$RUNNER_TEMP/base.contract.descriptor.bin"' \
-  "$workflow" || fail "protocol-contracts does not pass the pull request base contract to the check"
+grep -Fq 'scripts/check-published-proto-compatibility.sh "$GITHUB_REPOSITORY" dist "$RUNNER_TEMP/base"' \
+  "$workflow" || fail "protocol-contracts does not pass the candidate and base contracts to the check"

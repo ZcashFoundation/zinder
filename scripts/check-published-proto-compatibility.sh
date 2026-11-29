@@ -1,18 +1,26 @@
 #!/usr/bin/env bash
+# Checks the candidate protobuf contract against the most recently published
+# release and the latest stable release that carry the contract archive, and
+# fails only on breaking changes the pull request base does not already have.
+# CANDIDATE_DIR and BASE_DIR have the archive's layout:
+# zinder.contract.descriptor.bin and the buf.yaml holding its breaking rules.
 set -euo pipefail
 
 if [[ $# -ne 3 ]]; then
-  echo >&2 "usage: check-published-proto-compatibility.sh OWNER/REPO CANDIDATE_DESCRIPTOR BASE_DESCRIPTOR"
+  echo >&2 "usage: check-published-proto-compatibility.sh OWNER/REPO CANDIDATE_DIR BASE_DIR"
   exit 2
 fi
 
-repository_root="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
-config="$repository_root/crates/zinder-proto/buf.release.yaml"
 repo="$1"
 candidate="$2"
 base="$3"
-test -s "$candidate"
-test -s "$base"
+for file in "$candidate"/zinder.contract.descriptor.bin "$candidate"/buf.yaml \
+  "$base"/zinder.contract.descriptor.bin "$base"/buf.yaml; do
+  test -s "$file" || {
+    echo >&2 "error: $file is missing or empty"
+    exit 1
+  }
+done
 scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
 
@@ -36,11 +44,14 @@ if [[ ${#tags[@]} -eq 0 ]]; then
 fi
 
 # Splits the candidate's findings into those the base also has and those it
-# does not. Line numbers are not part of the key, so moved code still matches,
-# and equal keys are counted, so one base finding hides one candidate finding.
+# does not. The key is Buf's rule and finding text, which names the field and
+# the protobuf message holding it. It leaves out the file and line, so a
+# finding still matches after its protobuf message moves within its file or to
+# another file of the package. Equal keys are counted, so one base finding
+# hides one candidate finding.
 # shellcheck disable=SC2016
 comparison='
-def key: [.path, .type, .message] | tojson;
+def key: [.type, .message] | tojson;
 ($base | map(key) | group_by(.) | map({key: .[0], value: length}) | from_entries) as $known
 | reduce $cand[] as $finding ({seen: {}, new: [], shared: []};
     ($finding | key) as $k
@@ -51,11 +62,11 @@ def key: [.path, .type, .message] | tojson;
 # Buf's own text format for one finding.
 finding_line='"  \(.path // "<input>"):\(.start_line // 1):\(.start_column // 1):\(.message)"'
 
-# Writes the findings of INPUT against AGAINST to OUT as JSON lines. Buf exits
-# 100 for findings; any other failure stops the check instead of reading as
-# "no findings".
+# Writes the findings of INPUT against AGAINST under CONFIG to OUT as JSON
+# lines. Buf exits 100 for findings; any other failure stops the check instead
+# of reading as "no findings".
 run_breaking() {
-  local input="$1" against="$2" out="$3" status=0
+  local input="$1" against="$2" config="$3" out="$4" status=0
   buf breaking "$input" --against "$against" --config "$config" --error-format=json \
     > "$out" 2> "$out.stderr" || status=$?
   if [[ "$status" -eq 0 ]] || [[ "$status" -eq 100 && -s "$out" ]]; then
@@ -82,29 +93,69 @@ check_release_tag() {
   tar -tzf "$tag_dir/$archive" > "$tag_dir/members"
 
   echo "Checking protobuf compatibility against published $tag"
-  if ! grep -Fxq buf.yaml "$tag_dir/members"; then
-    echo >&2 "error: published $tag has no buf.yaml in its contract archive, so it cannot be compared"
-    exit 1
-  fi
+  local member
+  for member in buf.yaml zinder.contract.descriptor.bin; do
+    if ! grep -Fxq "$member" "$tag_dir/members"; then
+      echo >&2 "error: published $tag has no $member in its contract archive, so it cannot be compared"
+      exit 1
+    fi
+  done
   tar -xOzf "$tag_dir/$archive" zinder.contract.descriptor.bin > "$tag_dir/previous.bin"
+  tar -xOzf "$tag_dir/$archive" buf.yaml > "$tag_dir/buf.yaml"
 
-  run_breaking "$candidate" "$tag_dir/previous.bin" "$tag_dir/candidate.jsonl"
-  run_breaking "$base" "$tag_dir/previous.bin" "$tag_dir/base.jsonl"
-  jq -n --slurpfile cand "$tag_dir/candidate.jsonl" --slurpfile base "$tag_dir/base.jsonl" \
-    "$comparison" > "$tag_dir/comparison.json"
-  jq -r ".shared[] | $finding_line" "$tag_dir/comparison.json" > "$tag_dir/shared.txt"
-  jq -r ".new[] | $finding_line" "$tag_dir/comparison.json" > "$tag_dir/new.txt"
+  # Every distinct set of breaking rules applies. Relaxing the rules in a pull
+  # request cannot hide a break, and relaxed rules on the base take effect
+  # here only once a published release carries them.
+  local sources=("$base/buf.yaml" "$candidate/buf.yaml" "$tag_dir/buf.yaml")
+  local names=("the pull request base" "this pull request" "published $tag")
+  local rule_files=() rule_names=() i j matched
+  for i in "${!sources[@]}"; do
+    matched=""
+    for j in "${!rule_files[@]}"; do
+      if cmp -s "${sources[i]}" "${rule_files[j]}"; then
+        rule_names[j]+=" and ${names[i]}"
+        matched=1
+        break
+      fi
+    done
+    if [[ -z "$matched" ]]; then
+      rule_files+=("${sources[i]}")
+      rule_names+=("${names[i]}")
+    fi
+  done
 
-  if [[ -s "$tag_dir/shared.txt" ]]; then
-    echo "Breaking changes against published $tag that the pull request base already has; they stop being reported once a published release contains them:"
-    cat "$tag_dir/shared.txt"
-  fi
-  if [[ -s "$tag_dir/new.txt" ]]; then
-    {
-      echo "error: breaking changes against published $tag that the pull request base does not have:"
-      cat "$tag_dir/new.txt"
-      echo "Fix them, or, if a maintainer approves the break, label this pull request allow-proto-breaking."
-    } >&2
+  local work context failed=""
+  for j in "${!rule_files[@]}"; do
+    work="$tag_dir/rules-$j"
+    context=""
+    if [[ ${#rule_files[@]} -gt 1 ]]; then
+      context=", under the breaking rules of ${rule_names[j]}"
+    fi
+    mkdir -p "$work"
+    run_breaking "$candidate/zinder.contract.descriptor.bin" "$tag_dir/previous.bin" \
+      "${rule_files[j]}" "$work/candidate.jsonl"
+    run_breaking "$base/zinder.contract.descriptor.bin" "$tag_dir/previous.bin" \
+      "${rule_files[j]}" "$work/base.jsonl"
+    jq -n --slurpfile cand "$work/candidate.jsonl" --slurpfile base "$work/base.jsonl" \
+      "$comparison" > "$work/comparison.json"
+    jq -r ".shared[] | $finding_line" "$work/comparison.json" > "$work/shared.txt"
+    jq -r ".new[] | $finding_line" "$work/comparison.json" > "$work/new.txt"
+
+    if [[ -s "$work/shared.txt" ]]; then
+      echo "Breaking changes against published $tag that the pull request base already has$context; they stop being reported once a published release contains them:"
+      cat "$work/shared.txt"
+    fi
+    if [[ -s "$work/new.txt" ]]; then
+      {
+        echo "error: breaking changes against published $tag that the pull request base does not have$context:"
+        cat "$work/new.txt"
+      } >&2
+      failed=1
+    fi
+  done
+
+  if [[ -n "$failed" ]]; then
+    echo >&2 "Fix them, or, if a maintainer approves the break, label this pull request allow-proto-breaking."
     failed_tags+=("$tag")
   fi
 }

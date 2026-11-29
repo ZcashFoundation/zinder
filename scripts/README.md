@@ -12,6 +12,9 @@ Every tracked script, harness, fixture helper, and policy asset under `scripts/`
 | [check-zcash-upstream-alignment.sh](check-zcash-upstream-alignment.sh) | Checks pinned `zebra-chain`, `librustzcash` crate cohort, and Zebra/Zakura digests |
 | [generate-api-artifacts.sh](generate-api-artifacts.sh) | Builds API artifacts and packages the versioned archive when given a release tag |
 | [check-api-artifact.sh](check-api-artifact.sh) | Compares an API archive with its source and runs Buf and protoc from a standalone extraction |
+| [build-proto-contract.sh](build-proto-contract.sh) | Builds a commit's protobuf contract descriptor and breaking rules in the published contract archive's layout |
+| [check-proto-breaking.sh](check-proto-breaking.sh) | Reports protobuf breaking changes between two contracts under the breaking rules of both |
+| [check-proto-break-approvals.sh](check-proto-break-approvals.sh) | Checks that each first-parent commit of a `main` push that breaks the protobuf contract came from a pull request labeled `allow-proto-breaking` |
 | [check-published-proto-compatibility.sh](check-published-proto-compatibility.sh) | Checks protobuf compatibility against the most recently published release and latest stable release carrying the contract archive, reporting only breaks the pull request base does not already have |
 | [install-ci-tool.sh](install-ci-tool.sh) | Installs SHA-256 verified prebuilt CI tools pinned in `.github/ci-tools.lock` |
 | [regenerate-zinder-proto.sh](regenerate-zinder-proto.sh) | Regenerates (`--write`) or drift-checks (`--check`) `crates/zinder-proto/generated/` |
@@ -26,6 +29,7 @@ Every tracked script, harness, fixture helper, and policy asset under `scripts/`
 | [test-lthash16-backends.sh](test-lthash16-backends.sh) | Verifies `lthash16` backend equivalence across feature flags |
 | [test-personal-compose.sh](test-personal-compose.sh) | Starts the personal-node Compose bundle on a disposable Regtest chain and checks readiness |
 | [test-nextest-selectors.sh](test-nextest-selectors.sh) | Verifies `.config/nextest.toml` profile selectors and test tier filters |
+| [test-proto-break-approvals.sh](test-proto-break-approvals.sh) | Tests `check-proto-break-approvals.sh` on a fixture Git history with Buf and a fake `gh` |
 | [test-published-proto-compatibility.sh](test-published-proto-compatibility.sh) | Tests `check-published-proto-compatibility.sh` with Buf and a fake `gh` |
 | [test-runbook-lint.sh](test-runbook-lint.sh) | Tests Bash syntax checks for top-level fences and fences inside numbered steps |
 | [test-workflow-action-pins.sh](test-workflow-action-pins.sh) | Verifies every external GitHub Action under `.github/` is pinned to a full commit SHA |
