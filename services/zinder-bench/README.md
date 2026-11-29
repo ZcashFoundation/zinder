@@ -1622,9 +1622,10 @@ at 4 times or less.
 The build creates its tables with autovacuum off. Its `COPY` commits before
 the indexes are built, so insert-triggered autovacuum would otherwise scan the
 loaded tables during the compared index build. After the durable
-`CHECKPOINT`, the build turns autovacuum back on, runs `VACUUM (FREEZE)` on
-its tables, and runs a second `CHECKPOINT`, outside the compared build, so
-that vacuum does not run later on the database CPUs that attach runs measure.
+`CHECKPOINT`, the build runs `VACUUM (FREEZE)` on its tables, turns
+autovacuum back on, and runs a second `CHECKPOINT`, outside the compared
+build, so autovacuum has nothing left to do on the database CPUs that attach
+runs measure.
 Every database copy then starts with frozen, all-visible pages.
 `timings.post_build_vacuum_seconds` and
 `build_comparison.excluded_postgres_post_build_vacuum_seconds` record its
