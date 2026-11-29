@@ -1667,7 +1667,9 @@ impl CipherscanRestAdapter {
         };
         let mut scan = OrchardCandidateScan::default();
         let mut cursor = None;
-        let (direction, initial_start) = if range.start_height == 0 {
+        // A newer page needs an anchor row, and the view has none at height 0
+        // (genesis), so scans that begin at height 0 or 1 read from the tip.
+        let (direction, initial_start) = if range.start_height <= 1 {
             (TransactionHistoryDirection::Older, None)
         } else {
             (
