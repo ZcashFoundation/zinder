@@ -94,6 +94,16 @@ pub enum MaterializerError {
         next_height: BlockHeight,
     },
 
+    /// Block replay stopped earlier on a transition it could not continue,
+    /// and stays stopped until the views are rebuilt on a fresh path.
+    #[error(
+        "materialized-view block replay is stopped ({reason}); rebuild the views on a fresh path"
+    )]
+    ReplayStopped {
+        /// Why replay stopped, as `zinder_materialized_view_replay_stopped` labels it.
+        reason: &'static str,
+    },
+
     /// A transition interrupted in its rollback phase, which this release
     /// cannot resume because it commits every revert in one batch.
     #[error(
@@ -135,6 +145,7 @@ impl MaterializerError {
             Self::InterruptedTransitionReplaced { .. } => "interrupted_transition_replaced",
             Self::InterruptedRollbackUnsupported { .. } => "interrupted_rollback_unsupported",
             Self::TransitionRecordMismatch { .. } => "transition_record_mismatch",
+            Self::ReplayStopped { .. } => "replay_stopped",
             Self::CanonicalStore(_) => "canonical_store",
             Self::BlockingTaskFailed { .. } => "blocking_task_failed",
         }

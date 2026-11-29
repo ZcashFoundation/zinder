@@ -217,16 +217,16 @@ async fn an_interrupted_transition_whose_surviving_tip_was_replaced_stops_withou
 #[tokio::test]
 async fn a_second_reorg_over_an_interrupted_transition_stops_replay_before_expired_cursor_recovery()
 -> Result<(), Box<dyn Error>> {
-    let mut harness = CanonicalHarness::baseline().await?;
+    let mut harness = CanonicalHarness::with_reorg_window(4).await?;
     harness.follow_to_tip().await?;
     let (_directory, view) = view_store()?;
     harness.tailer(&view).catch_up()?;
-    harness.reorg_to(5, 3, 1).await?;
+    harness.reorg_to(6, 2, 1).await?;
     let interrupted_at = harness.write_first_page_of_next_transition(&view, |_| {})?;
     let recorded = view.chain_event_transition()?;
     let cursors = chain_event_cursors(&view)?;
-    let rows = block_summary_hashes(&view, 5)?;
-    harness.reorg_to(6, 3, 2).await?;
+    let rows = block_summary_hashes(&view, 7)?;
+    harness.reorg_to(7, 2, 2).await?;
     harness.prune_events_to_fence()?;
 
     let outcome = harness.tailer(&view).catch_up();
@@ -246,7 +246,7 @@ async fn a_second_reorg_over_an_interrupted_transition_stops_replay_before_expir
     assert_eq!(view.chain_event_transition()?, recorded);
     assert_eq!(chain_event_cursors(&view)?, cursors);
     assert_eq!(
-        block_summary_hashes(&view, 6)?,
+        block_summary_hashes(&view, 7)?,
         rows,
         "a stopped transition writes no block-derived rows"
     );
@@ -365,6 +365,90 @@ async fn the_spawned_tailer_writes_no_view_rows_until_the_writer_follows_the_tip
         block_summary_hashes(&view, CHAIN_TIP_HEIGHT)?,
         harness.canonical_hashes(CHAIN_TIP_HEIGHT)
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_record_whose_next_height_skips_its_successor_stops_replay_without_writing()
+-> Result<(), Box<dyn Error>> {
+    let mut harness = CanonicalHarness::with_reorg_window(4).await?;
+    harness.follow_to_tip().await?;
+    let (_directory, view) = view_store()?;
+    harness.tailer(&view).catch_up()?;
+    // B replaces 3 and 4 and reaches 6, so the skipped height lies inside
+    // the transition and only the record's own invariant can refuse it.
+    harness.reorg_to(6, 2, 1).await?;
+    harness.write_first_page_of_next_transition(&view, |recorded| {
+        recorded.next_height = recorded
+            .surviving_tip
+            .height
+            .next()
+            .and_then(BlockHeight::next)
+            .unwrap_or(recorded.next_height);
+    })?;
+    let rows = all_view_rows(&view)?;
+    let cursors = chain_event_cursors(&view)?;
+
+    assert!(
+        view.chain_event_transition().is_err(),
+        "a record that skips a height must not decode"
+    );
+    let outcome = harness.tailer(&view).catch_up();
+
+    assert!(
+        matches!(outcome, Err(MaterializerError::MaterializedViewStore(_))),
+        "a record that skips a height must never resume, got {outcome:?}"
+    );
+    assert_eq!(
+        view.replay_stop()?,
+        Some(MaterializedViewReplayStop::TransitionUnsupported)
+    );
+    assert_eq!(all_view_rows(&view)?, rows);
+    assert_eq!(chain_event_cursors(&view)?, cursors);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stop_stays_when_the_stopped_branch_wins_again() -> Result<(), Box<dyn Error>> {
+    let mut harness = CanonicalHarness::with_reorg_window(5).await?;
+    harness.follow_to_tip().await?;
+    let (_directory, view) = view_store()?;
+    harness.tailer(&view).catch_up()?;
+    harness.reorg_to(6, 2, 1).await?;
+    harness.write_first_page_of_next_transition(&view, |_| {})?;
+    let recorded = view.chain_event_transition()?;
+    harness.reorg_to(7, 2, 2).await?;
+    assert!(matches!(
+        harness.tailer(&view).catch_up(),
+        Err(MaterializerError::InterruptedTransitionReplaced { .. })
+    ));
+    let rows = all_view_rows(&view)?;
+
+    harness.reorg_to(8, 2, 1).await?;
+    let survivor = recorded
+        .as_ref()
+        .ok_or("the interrupted transition must record its progress")?
+        .surviving_tip;
+    harness.canonical.write().try_catch_up()?;
+    assert!(
+        matches!(
+            harness.canonical.read().block_hash_lookup(survivor.hash)?,
+            zinder_store::BlockHashLookup::Resolved(block) if block.height == survivor.height
+        ),
+        "the stopped branch must be canonical again"
+    );
+    let outcome = harness.tailer(&view).catch_up();
+
+    assert!(
+        matches!(outcome, Err(MaterializerError::ReplayStopped { .. })),
+        "only an operator rebuild clears a stop, got {outcome:?}"
+    );
+    assert_eq!(
+        view.replay_stop()?,
+        Some(MaterializedViewReplayStop::TransitionReplaced)
+    );
+    assert_eq!(view.chain_event_transition()?, recorded);
+    assert_eq!(all_view_rows(&view)?, rows);
     Ok(())
 }
 
@@ -1316,11 +1400,18 @@ struct CanonicalHarness {
     store: Option<RocksDbCanonicalStore>,
     canonical: Arc<RwLock<RocksDbCanonicalSecondary>>,
     activations: Arc<NetworkUpgradeActivations>,
+    reorg_window: u32,
     _temporary: TempDir,
 }
 
 impl CanonicalHarness {
     async fn baseline() -> Result<Self, Box<dyn Error>> {
+        Self::with_reorg_window(REORG_WINDOW_BLOCKS).await
+    }
+
+    /// Builds the baseline under a wider reorg window, so a test can replace
+    /// a multi-height transition twice.
+    async fn with_reorg_window(reorg_window: u32) -> Result<Self, Box<dyn Error>> {
         let activations = Arc::new(sample_regtest_upgrade_activations());
         let blocks = chained_blocks(CHAIN_TIP_HEIGHT, 0)?;
         let source = StaticChainSource::new(blocks.clone(), &activations)?;
@@ -1332,7 +1423,7 @@ impl CanonicalHarness {
             block_at(&blocks, 1)?.block_time_seconds.saturating_sub(1),
             block_id(&blocks, BASELINE_TIP_HEIGHT)?,
             zinder_store::RawBlobRetention::None,
-            CanonicalReorgPolicy::new(REORG_WINDOW_BLOCKS)?,
+            CanonicalReorgPolicy::new(reorg_window)?,
         )?;
         let builder = RocksDbCanonicalBuilder::create_fresh(
             &store_path,
@@ -1350,13 +1441,14 @@ impl CanonicalHarness {
             UnixTimestampMillis::new(1_783_933_200_000),
         ))?;
         let store = validated.publish_baseline(publication)?;
-        let canonical = open_secondary(&store_path, temporary.path(), &activations)?;
+        let canonical = open_secondary(&store_path, temporary.path(), &activations, reorg_window)?;
         Ok(Self {
             blocks,
             source,
             store: Some(store),
             canonical: Arc::new(RwLock::new(canonical)),
             activations,
+            reorg_window,
             _temporary: temporary,
         })
     }
@@ -1367,7 +1459,7 @@ impl CanonicalHarness {
             materialized_view_store: view.clone(),
             config: MaterializedViewReplayConfig::DEFAULT,
             activations: Arc::clone(&self.activations),
-            reorg_window_blocks: REORG_WINDOW_BLOCKS,
+            reorg_window_blocks: self.reorg_window,
             chain_event_retention_window: Some(Duration::from_hours(168)),
             cursor_at_risk_warning: Duration::from_hours(24),
             prevout_caches: ReplayPrevoutCaches::default(),
@@ -1457,6 +1549,9 @@ impl CanonicalHarness {
             .ok_or("the next transition must be the replacement reorg")?;
         let resulting_epoch = canonical.chain_epoch_at(retained.resulting_epoch_id())?;
         let committed = retained.committed_range();
+        if committed.start >= committed.end {
+            return Err("an interrupted transition must span more than one height".into());
+        }
         let first_page = BlockHeightRange::inclusive(committed.start, committed.start);
         let contexts = CanonicalBlockContextReader::new(&canonical, &self.activations)
             .read_block_commit_contexts(first_page)?;
@@ -1620,6 +1715,7 @@ fn open_secondary(
     store_path: &Path,
     temporary_path: &Path,
     activations: &NetworkUpgradeActivations,
+    reorg_window: u32,
 ) -> Result<RocksDbCanonicalSecondary, Box<dyn Error>> {
     Ok(RocksDbCanonicalSecondary::open_ready(
         store_path,
@@ -1628,7 +1724,7 @@ fn open_secondary(
         zinder_store::CanonicalStoreRequirements::for_blob_retention(
             zinder_store::RawBlobRetention::None,
         ),
-        CanonicalReorgPolicy::new(REORG_WINDOW_BLOCKS)?,
+        CanonicalReorgPolicy::new(reorg_window)?,
         RocksDbResourceBudget::for_local_tests(),
     )?)
 }

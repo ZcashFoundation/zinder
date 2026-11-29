@@ -1791,8 +1791,8 @@ impl MaterializedViewStore {
     /// Stages the transition record a page write leaves behind: cleared when
     /// the page completes its transition, stored when it does not.
     ///
-    /// Every page write also clears the replay-stop marker, because writing a
-    /// page means replay resumed.
+    /// No page write touches the replay-stop marker: a stop is terminal until
+    /// the views are rebuilt on a fresh path.
     fn stage_transition_record(
         &self,
         batch: &mut WriteBatch,
@@ -1802,7 +1802,6 @@ impl MaterializedViewStore {
             return Ok(());
         };
         let metadata = self.column_family(MaterializedViewStoreTable::ConsumerMetadata)?;
-        batch.delete_cf(&metadata, REPLAY_STOP_KEY);
         match progress {
             ChainEventWriteProgress::Complete => {
                 batch.delete_cf(&metadata, CHAIN_EVENT_TRANSITION_KEY);
@@ -2330,8 +2329,9 @@ impl MaterializedViewStore {
 
     /// Records that block replay stopped on the current transition record.
     ///
-    /// Readers withdraw block-derived views while the marker is present. The
-    /// next page write clears it.
+    /// Readers withdraw the views while the marker is present. The marker is
+    /// terminal: no write clears it, and only a rebuild on a fresh path
+    /// removes it.
     pub fn record_replay_stop(
         &self,
         stop: MaterializedViewReplayStop,
@@ -3497,7 +3497,7 @@ fn decode_transition_progress(
             ));
         }
     };
-    Ok(MaterializedViewTransitionProgress {
+    let progress = MaterializedViewTransitionProgress {
         target: MaterializedViewTransitionTarget {
             tip,
             settled_tip,
@@ -3508,7 +3508,44 @@ fn decode_transition_progress(
         next_height,
         dirty_from_height,
         reverted,
-    })
+    };
+    validate_transition_progress(&progress)?;
+    Ok(progress)
+}
+
+/// Checks the invariants every version 1 record holds as post-batch state.
+///
+/// The next height directly follows the surviving tip, the dirty watermark
+/// lies at or below it, the surviving tip lies below the target tip, and the
+/// target's settled tip lies at or below its tip. A record that breaks one
+/// would let replay skip or repeat a height, so it never resumes.
+fn validate_transition_progress(
+    progress: &MaterializedViewTransitionProgress,
+) -> Result<(), MaterializedViewStoreError> {
+    let surviving = progress.surviving_tip.height;
+    if progress.next_height.value() != surviving.value().saturating_add(1)
+        || surviving.value() == u32::MAX
+    {
+        return Err(transition_progress_decode_error(
+            "transition record next height does not follow its surviving tip",
+        ));
+    }
+    if progress.dirty_from_height > surviving {
+        return Err(transition_progress_decode_error(
+            "transition record dirty height lies above its surviving tip",
+        ));
+    }
+    if surviving >= progress.target.tip.height {
+        return Err(transition_progress_decode_error(
+            "transition record surviving tip does not lie below its target tip",
+        ));
+    }
+    if progress.target.settled_tip.height > progress.target.tip.height {
+        return Err(transition_progress_decode_error(
+            "transition record settled tip lies above its target tip",
+        ));
+    }
+    Ok(())
 }
 
 const fn encode_replay_stop(stop: MaterializedViewReplayStop) -> u8 {
@@ -3753,6 +3790,31 @@ mod tests {
     }
 
     #[test]
+    fn a_transition_record_that_breaks_an_invariant_does_not_decode() -> Result<()> {
+        let skipped_successor = MaterializedViewTransitionProgress {
+            next_height: BlockHeight::new(5),
+            ..sample_transition(MaterializedViewTransitionPhase::Apply)
+        };
+        let dirty_above_survivor = MaterializedViewTransitionProgress {
+            dirty_from_height: BlockHeight::new(4),
+            ..sample_transition(MaterializedViewTransitionPhase::Apply)
+        };
+        let survivor_at_target = MaterializedViewTransitionProgress {
+            surviving_tip: BlockId::new(BlockHeight::new(5), BlockHash::from_bytes([5; 32])),
+            next_height: BlockHeight::new(6),
+            ..sample_transition(MaterializedViewTransitionPhase::Apply)
+        };
+        for broken in [skipped_successor, dirty_above_survivor, survivor_at_target] {
+            let encoded = encode_transition_progress(&broken)?;
+            assert!(
+                decode_transition_progress(&encoded).is_err(),
+                "{broken:?} must not decode"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_transition_record_round_trips_in_each_phase() -> Result<()> {
         for phase in [
             MaterializedViewTransitionPhase::Rollback,
@@ -3910,7 +3972,7 @@ mod tests {
     }
 
     #[test]
-    fn a_replay_stop_marker_reads_back_and_the_next_page_clears_it() -> Result<()> {
+    fn a_replay_stop_marker_reads_back_and_no_page_write_clears_it() -> Result<()> {
         let directory = tempdir()?;
         let store =
             MaterializedViewStore::open(directory.path(), MaterializedViewStoreOptions::default())?;
@@ -3939,7 +4001,11 @@ mod tests {
             ChainEventBatchProgress::Page(ChainEventWriteProgress::Complete),
         )?;
         store.write_batch(&batch)?;
-        assert_eq!(store.replay_stop()?, None);
+        assert_eq!(
+            store.replay_stop()?,
+            Some(MaterializedViewReplayStop::TransitionUnsupported),
+            "a stop stays until the views are rebuilt"
+        );
         Ok(())
     }
 

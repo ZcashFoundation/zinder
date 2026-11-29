@@ -924,6 +924,14 @@ impl MaterializedViewTailer {
         &self,
         canonical: &RocksDbCanonicalSecondary,
     ) -> Result<(), MaterializerError> {
+        // A stop is terminal: only a rebuild on a fresh path clears it, even
+        // when the stopped transition's branch wins again.
+        if let Some(stop) = self.materialized_view_store.replay_stop()? {
+            record_materialized_view_replay_stop(Some(stop));
+            return Err(MaterializerError::ReplayStopped {
+                reason: replay_stop_label(stop),
+            });
+        }
         let recorded = match self.materialized_view_store.chain_event_transition() {
             Ok(Some(recorded)) => recorded,
             Ok(None) => {
@@ -1242,6 +1250,9 @@ impl MaterializedViewTailer {
         transition: &DispatchedTransition,
     ) -> Result<TransitionOutcome, MaterializerError> {
         let committed = transition.committed_range;
+        // The record is matched before any write, including the
+        // metadata-only completion of a transition with no heights left.
+        let resume = self.resume_point(canonical, transition)?;
         if committed.start > committed.end {
             self.dispatch_page(
                 transition,
@@ -1251,7 +1262,6 @@ impl MaterializedViewTailer {
             )?;
             return Ok(TransitionOutcome::Completed);
         }
-        let resume = self.resume_point(canonical, transition)?;
         // A revert applies on the first page, so a reverting transition
         // dispatches that page before it may wait.
         if !resume.revert_pending && pass.waits_for_ranking_build(self, canonical) {
