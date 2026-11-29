@@ -267,10 +267,12 @@ pub(crate) async fn admitted_view_freshness(
     }
 }
 
-/// Like [`admitted_view_freshness`], for a handler that reads only rows at or
-/// below the reported tip's height: views ahead of that tip are admitted too,
-/// and the freshness reports the reported tip as the views' indexed tip,
-/// because that is the state the response's rows describe.
+/// Like [`admitted_view_freshness`], for a handler fenced at the reported tip.
+///
+/// The handler reads only rows at or below the reported tip's height, so
+/// views ahead of that tip are admitted too, and the freshness reports the
+/// reported tip as the views' indexed tip, because that is the state the
+/// response's rows describe.
 pub(crate) async fn fenced_view_freshness(
     materialized_view_store: &MaterializedViewStore,
     capability_version: &'static str,
@@ -404,9 +406,10 @@ pub(crate) fn indexed_tip_matches_chain_epoch(
         .is_some_and(|(indexed_tip, visible_tip)| indexed_tip == visible_tip)
 }
 
-/// How old a persisted view status may be before a response stops vouching
-/// for its health. The materializer refreshes it every second, so an older one
-/// means the writer stopped observing, not that the views stopped changing.
+/// How old a persisted view status may be before a response stops vouching.
+///
+/// The materializer refreshes it every second, so an older one means the
+/// writer stopped observing, not that the views stopped changing.
 const MATERIALIZED_VIEW_STATUS_STALE_AFTER: Duration = Duration::from_secs(30);
 
 /// Returns the view status a response reports, never `LIVE` for unvouched
@@ -418,7 +421,7 @@ const MATERIALIZED_VIEW_STATUS_STALE_AFTER: Duration = Duration::from_secs(30);
 /// it report that they are catching up, and without a chain the Explorer
 /// cannot vouch for them at all.
 pub(crate) fn vouched_view_status(
-    mut status: MaterializedViewStatus,
+    status: MaterializedViewStatus,
     current: bool,
     on_reported_chain: Option<bool>,
 ) -> MaterializedViewStatus {
@@ -427,9 +430,7 @@ pub(crate) fn vouched_view_status(
         .map_or(0, |elapsed| {
             u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
         });
-    vouched_view_status_at(status.clone(), current, on_reported_chain, now_millis)
-        .clone_into(&mut status);
-    status
+    vouched_view_status_at(status, current, on_reported_chain, now_millis)
 }
 
 fn vouched_view_status_at(

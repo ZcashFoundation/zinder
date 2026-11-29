@@ -321,9 +321,10 @@ pub(crate) async fn transaction_history(
     Ok(Response::new(response))
 }
 
-/// Returns whether the transaction history's recorded epoch resolves through
-/// `WalletQuery`, as the method's first wallet call requires, so `ServerInfo`
-/// advertises the history only while the method can answer.
+/// Returns whether the transaction history's recorded epoch resolves.
+///
+/// The method's first wallet call resolves it through `WalletQuery`, so
+/// `ServerInfo` advertises the history only while the method can answer.
 pub(crate) async fn transaction_history_epoch_resolves(
     reader: &dyn TransactionHistoryMaterializedViewReadApi,
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,

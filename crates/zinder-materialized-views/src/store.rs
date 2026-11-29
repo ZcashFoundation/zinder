@@ -1560,6 +1560,10 @@ impl MaterializedViewStore {
     /// it to [`Self::replay_stop_unchanged_since`] after the response's view
     /// reads.
     #[must_use]
+    #[allow(
+        clippy::significant_drop_tightening,
+        reason = "the read guard keeps a catch-up from landing between the watch's reads"
+    )]
     pub fn replay_stop_watch(&self) -> MaterializedViewReplayStopWatch {
         let settled = self.is_secondary.then(|| self.settled_read());
         // A catch-up that holds the barrier past the bound leaves the views

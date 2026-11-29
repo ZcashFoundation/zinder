@@ -266,15 +266,14 @@ where
                 _ = interval.tick() => {}
                 () = cancel.cancelled() => break,
             }
-            let reply = match worker.take() {
-                Some(running) => Ok(running),
-                None => CatchUpWorker::spawn(Arc::clone(&catch_up), name),
-            }
-            .and_then(|running| {
-                let reply = running.request()?;
-                worker = Some(running);
-                Ok(reply)
-            });
+            let reply = worker
+                .take()
+                .map_or_else(|| CatchUpWorker::spawn(Arc::clone(&catch_up), name), Ok)
+                .and_then(|running| {
+                    let reply = running.request()?;
+                    worker = Some(running);
+                    Ok(reply)
+                });
             let Ok(reply) = reply else {
                 publish(Err(CatchUpWorkerStopped));
                 continue;

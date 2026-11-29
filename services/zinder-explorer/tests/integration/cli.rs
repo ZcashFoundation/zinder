@@ -690,6 +690,80 @@ async fn readyz_status(ops_addr: SocketAddr) -> eyre::Result<String> {
     Ok(text.lines().next().unwrap_or_default().to_owned())
 }
 
+type AuthenticatedExplorerClient = ExplorerQueryClient<
+    tonic::service::interceptor::InterceptedService<Channel, BearerTokenClientInterceptor>,
+>;
+
+fn block_one() -> BlockDetailRequest {
+    BlockDetailRequest {
+        selector: Some(block_detail_request::Selector::BlockHeight(1)),
+        at_epoch_id: None,
+    }
+}
+
+/// Waits until a view RPC answers as `serves` expects.
+async fn await_view_rpc(explorer: &AuthenticatedExplorerClient, serves: bool) -> eyre::Result<()> {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let outcome = explorer.clone().block_transactions(block_one()).await;
+            let matches = if serves {
+                outcome.is_ok()
+            } else {
+                outcome
+                    .err()
+                    .is_some_and(|status| status.code() == tonic::Code::Unavailable)
+            };
+            if matches {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .map_err(|_| eyre::eyre!("the view RPC never answered with serves={serves}"))
+}
+
+async fn assert_concurrent_view_rpcs_refused_promptly(
+    explorer: &AuthenticatedExplorerClient,
+) -> eyre::Result<()> {
+    let started = tokio::time::Instant::now();
+    let mut calls = tokio::task::JoinSet::new();
+    for _ in 0..32 {
+        let mut client = explorer.clone();
+        calls.spawn(async move { client.block_transactions(block_one()).await });
+    }
+    while let Some(call) = calls.join_next().await {
+        let code = call?.err().map(|status| status.code());
+        eyre::ensure!(
+            code == Some(tonic::Code::Unavailable),
+            "a view RPC during the stall returned {code:?}"
+        );
+    }
+    eyre::ensure!(
+        started.elapsed() < Duration::from_secs(5),
+        "view RPCs waited on the stalled catch-up"
+    );
+    Ok(())
+}
+
+async fn terminate_within(child: &mut ExplorerChildGuard, bound: Duration) -> eyre::Result<()> {
+    let pid = child
+        .0
+        .id()
+        .ok_or_else(|| eyre::eyre!("the Explorer has no pid"))?;
+    eyre::ensure!(
+        Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()?
+            .success()
+    );
+    let exited = timeout(bound, child.0.wait())
+        .await
+        .map_err(|_| eyre::eyre!("the Explorer outlived SIGTERM behind the stalled catch-up"))??;
+    eyre::ensure!(exited.success(), "{exited}");
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stalled_view_catch_up_blocks_neither_rpcs_nor_shutdown() -> eyre::Result<()> {
     let seeded = seed_settled_explorer_fixture()?;
@@ -728,85 +802,21 @@ async fn a_stalled_view_catch_up_blocks_neither_rpcs_nor_shutdown() -> eyre::Res
             probe.channel(),
             BearerTokenClientInterceptor::new(Some(&token))?,
         );
-        let block_one = || BlockDetailRequest {
-            selector: Some(block_detail_request::Selector::BlockHeight(1)),
-            at_epoch_id: None,
-        };
-        timeout(Duration::from_secs(10), async {
-            while explorer
-                .clone()
-                .block_transactions(block_one())
-                .await
-                .is_err()
-            {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .map_err(|_| eyre::eyre!("the Explorer never served its views"))?;
-
+        await_view_rpc(&explorer, true).await?;
         // From here, reading the view store's CURRENT file blocks, so the
         // Explorer's next view catch-up stalls holding its catch-up barrier.
         fs::remove_file(&current)?;
         eyre::ensure!(Command::new("mkfifo").arg(&current).status()?.success());
-        timeout(Duration::from_secs(10), async {
-            loop {
-                let refused = explorer
-                    .clone()
-                    .block_transactions(block_one())
-                    .await
-                    .err()
-                    .is_some_and(|status| status.code() == tonic::Code::Unavailable);
-                if refused {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .map_err(|_| eyre::eyre!("view RPCs kept serving through the stalled catch-up"))?;
+        await_view_rpc(&explorer, false).await?;
 
-        let started = tokio::time::Instant::now();
-        let mut calls = tokio::task::JoinSet::new();
-        for _ in 0..32 {
-            let mut client = explorer.clone();
-            calls.spawn(async move { client.block_transactions(block_one()).await });
-        }
-        while let Some(call) = calls.join_next().await {
-            let code = call?.err().map(|status| status.code());
-            eyre::ensure!(
-                code == Some(tonic::Code::Unavailable),
-                "a view RPC during the stall returned {code:?}"
-            );
-        }
-        eyre::ensure!(
-            started.elapsed() < Duration::from_secs(5),
-            "view RPCs waited on the stalled catch-up"
-        );
+        assert_concurrent_view_rpcs_refused_promptly(&explorer).await?;
         explorer
             .clone()
             .displaced_block_history(DisplacedBlockHistoryRequest::default())
             .await?;
         let readyz = readyz_status(ops).await?;
         eyre::ensure!(readyz.contains("200"), "{readyz}");
-
-        let pid = child
-            .0
-            .id()
-            .ok_or_else(|| eyre::eyre!("the Explorer has no pid"))?;
-        eyre::ensure!(
-            Command::new("kill")
-                .args(["-TERM", &pid.to_string()])
-                .status()?
-                .success()
-        );
-        let exited = timeout(Duration::from_secs(10), child.0.wait())
-            .await
-            .map_err(|_| {
-                eyre::eyre!("the Explorer outlived SIGTERM behind the stalled catch-up")
-            })??;
-        eyre::ensure!(exited.success(), "{exited}");
-        Ok(())
+        terminate_within(&mut child, Duration::from_secs(10)).await
     }
     .await;
 
