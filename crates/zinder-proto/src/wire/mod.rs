@@ -19,6 +19,7 @@ mod canonical_store_damaged;
 mod canonical_writer_fence;
 mod compact_range_settled_tip;
 mod explorer_field_path;
+mod node_retained_history;
 mod privacy_shape;
 mod reorg_window_exceeded;
 mod transaction_lookup;
@@ -40,6 +41,7 @@ pub use explorer_field_path::{
     OVERVIEW_MEMPOOL_EVENTS_FIELD_PATH, OVERVIEW_MEMPOOL_FIELD_PATH,
     OVERVIEW_VALUE_POOLS_FIELD_PATH, TRANSPARENT_OUTPUT_SPENT_BY_FIELD_PATH,
 };
+pub use node_retained_history::node_retained_history_insufficient_detail;
 pub use privacy_shape::{decode_privacy_shape, encode_privacy_shape};
 pub use reorg_window_exceeded::{
     ReorgWindowExceededMetadata, decode_reorg_window_exceeded_metadata,

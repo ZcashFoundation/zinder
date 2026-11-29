@@ -29,9 +29,18 @@ For example, `wallet.read.compact_block_range_v2` gates
 - A method can exist in the protobuf schema without its capability being
   advertised. On `WalletQuery`, calling such a method fails with
   `ENDPOINT_CAPABILITY_UNAVAILABLE`.
-- Field capabilities, such as `wallet.read.transaction_bytes_v1`, gate an
+- Field capabilities, such as `wallet.read.transaction_bytes_v2`, gate an
   optional field on another method. Without the capability, the field is
-  absent, and absence says nothing about the chain.
+  absent, and absence says nothing about the chain. One case differs: a
+  store without transaction bodies whose `[node]` is not a verified archive
+  withholds `wallet.read.transaction_bytes_v2`, yet `Transaction` still
+  carries the bodies that node returns and fails with
+  `TRANSACTION_BODY_UNAVAILABLE` for one it does not. That capability is
+  also the only one that can change while `zinder-query` runs, so read it
+  from `ServerInfo`, which reports it per request, rather than caching it.
+  `wallet.read.transaction_bytes_v1` keeps its original promise and is
+  advertised only by a store that retains every body, together with `_v2`.
+  A client that needs bytes requires `_v2`, or either version.
 - Capability names describe meaning, not implementation. They never name a
   storage engine, a transport, or a consumer product.
 
@@ -42,7 +51,7 @@ For example, `wallet.read.compact_block_range_v2` gates
 | Native wallet client | `WalletQuery.ServerInfo`, in `info.common.capabilities` |
 | Rust SDK (`zinder-client`) | `EndpointBackedIndex::server_info()`, in `ServerInfo.capabilities` |
 | Explorer client | `ExplorerQuery.ServerInfo`, in `info.common.capabilities` |
-| Operator or dashboard | The `capabilities` field of `/healthz` on the operational endpoint. The Explorer reports its startup snapshot here; use `ExplorerQuery.ServerInfo` for current capabilities |
+| Operator or dashboard | The `capabilities` field of `/healthz` on the operational endpoint. The Explorer and `zinder-query` report their startup snapshot here; use `ServerInfo` for current capabilities |
 | Lightwalletd client | None. `CompactTxStreamer` has no capability strings; see [Lightwalletd compatibility](lightwalletd-compatibility.md). |
 
 The same `ServerInfo` also carries `contract_revision`, which increases when
@@ -95,6 +104,7 @@ wallet.read.subtree_roots_in_range_v1
 wallet.read.subtree_roots_ironwood_v1
 wallet.read.transaction_by_id_v2
 wallet.read.transaction_bytes_v1
+wallet.read.transaction_bytes_v2
 wallet.read.server_info_v2
 wallet.read.network_upgrade_activations_v1
 wallet.broadcast.transaction_v1
@@ -155,7 +165,10 @@ explorer.migration.denominations_v1
 
 `zinder-query` derives its wallet capability set once, after it admits its
 storage and its ingest control connection, and keeps it for the life of the
-process. The admitted storage and dependencies determine the set.
+process, with one exception: on a store without transaction bodies,
+`wallet.read.transaction_bytes_v2` follows its node's current standing and
+can appear or go away while the query runs. The admitted storage and
+dependencies determine the set.
 `storage.raw_blob_policy` on the reader sets minimum retention. An admitted
 primary may retain additional blobs, and capabilities reflect the primary's
 persisted retention.
@@ -184,7 +197,8 @@ persisted retention.
 | `wallet.read.subtree_roots_in_range_v1` | `SubtreeRoots` | Always |
 | `wallet.read.subtree_roots_ironwood_v1` | Ironwood protocol on `SubtreeRoots` | Always |
 | `wallet.read.transaction_by_id_v2` | `Transaction` | Ingest control serves mempool transaction lookups |
-| `wallet.read.transaction_bytes_v1` | `raw_transaction_bytes` on `Transaction` | As above, and the admitted query retains transaction bodies or has a verified node byte source |
+| `wallet.read.transaction_bytes_v1` | `raw_transaction_bytes` on `Transaction`, for the life of the process | As above, and the admitted query retains every transaction body itself |
+| `wallet.read.transaction_bytes_v2` | `raw_transaction_bytes` on `Transaction` | As above, and the admitted query retains transaction bodies, or its `[node]` currently passes verification against the served chain and reports archive storage, re-evaluated once per `[node.health].poll_interval` |
 | `wallet.read.server_info_v2` | `ServerInfo` | Always |
 | `wallet.read.network_upgrade_activations_v1` | `NetworkUpgradeActivations` | Always |
 | `wallet.broadcast.transaction_v1` | `BroadcastTransaction` | A `[node]` endpoint is configured |

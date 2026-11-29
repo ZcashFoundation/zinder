@@ -1082,6 +1082,11 @@ pub(crate) struct VerificationTarget {
 }
 
 impl VerificationTarget {
+    /// Returns the visible tip of the captured fence.
+    pub(crate) const fn served_tip(&self) -> zinder_core::BlockId {
+        self.fence.visible_tip()
+    }
+
     pub(crate) fn from_canonical(reader: &dyn crate::CanonicalReader) -> Result<Self, SourceError> {
         let schedule =
             reader

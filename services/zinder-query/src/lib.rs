@@ -806,6 +806,7 @@ fn query_error_class(error: Option<&QueryError>) -> &'static str {
             "compact_block_stream_limit_reached"
         }
         Some(QueryError::ForwardedReadLimitReached { .. }) => "forwarded_read_limit_reached",
+        Some(QueryError::TransactionBodyUnavailable { .. }) => "transaction_body_unavailable",
         Some(QueryError::BlockingTaskFailed { .. }) => "blocking_task_failed",
         Some(QueryError::ArtifactCorrupt { .. }) => "artifact_corrupt",
         Some(QueryError::BlockNotInBestChain) => "block_not_in_best_chain",
@@ -1453,6 +1454,21 @@ pub enum QueryError {
         max_concurrent: u32,
     },
 
+    /// The store locates a mined transaction it keeps no body for, and the
+    /// validator that supplies omitted bodies did not return it: a pruned
+    /// validator no longer stores it, or the validator has not reached or no
+    /// longer holds the block. It never reports an absence.
+    #[error(
+        "the validator did not return the body of a transaction mined at height {}; a pruned validator may no longer store it",
+        .block_height.value()
+    )]
+    TransactionBodyUnavailable {
+        /// Transaction the store locates.
+        transaction_id: TransactionId,
+        /// Height of the block that mines it.
+        block_height: BlockHeight,
+    },
+
     /// A blocking read task failed unexpectedly (panic or runtime shutdown).
     #[error("query read task failed: {reason}")]
     BlockingTaskFailed {
@@ -1600,6 +1616,7 @@ impl zinder_proto::BoundaryError for QueryError {
                 ErrorReason::CompactBlockStreamLimitReached
             }
             Self::ForwardedReadLimitReached { .. } => ErrorReason::ForwardedReadLimitReached,
+            Self::TransactionBodyUnavailable { .. } => ErrorReason::TransactionBodyUnavailable,
             Self::BlockingTaskFailed { .. } => ErrorReason::BlockingTaskFailed,
             Self::Node(source_error) if source_error.is_node_capability_missing() => {
                 ErrorReason::NodeCapabilityMissing
@@ -1748,6 +1765,10 @@ mod error_reason_tests {
             QueryError::ForwardedReadLimitReached {
                 kind: "transaction",
                 max_concurrent: 24,
+            },
+            QueryError::TransactionBodyUnavailable {
+                transaction_id: TransactionId::from_bytes([7; 32]),
+                block_height: BlockHeight::new(50),
             },
             QueryError::BlockingTaskFailed {
                 reason: "probe".to_owned(),

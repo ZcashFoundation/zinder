@@ -1139,6 +1139,12 @@ fn split_fixture_height_range(
 
 #[async_trait]
 impl NodeSource for FixtureNodeSource {
+    async fn fetch_storage_mode(
+        &self,
+    ) -> Result<zinder_source::NodeStorageMode, zinder_source::SourceError> {
+        Ok(zinder_source::NodeStorageMode::Archive)
+    }
+
     fn capabilities(&self) -> NodeCapabilities {
         self.capabilities
     }

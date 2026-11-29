@@ -14,6 +14,8 @@ use tokio_util::sync::CancellationToken;
 use zinder_core::NetworkUpgradeActivations;
 use zinder_source::{NodeSource, SourceError, SourceFailureClass};
 
+use crate::RetainedHistoryRequirement;
+
 use super::{
     CandidateEvaluation, EndpointAdmission, EndpointExclusion, FailoverShared, FenceTips,
     IneligibleReason, NodeEndpointState, ValuePoolCapabilities, record_state_metrics,
@@ -253,7 +255,14 @@ where
         state: NodeEndpointState::Ineligible(reason),
         evaluation: None,
     };
-    if let Err(state) = check_candidate_admission(shared, endpoint, admitted_activations).await {
+    // Retained history is checked against the follower's current recovery
+    // floor, so a pruned candidate whose horizon passed it stops qualifying.
+    let retained_history = fence.map_or(shared.startup_retained_history, |fence| {
+        RetainedHistoryRequirement::RecoveryFloor(fence.required_recovery_floor)
+    });
+    if let Err(state) =
+        check_candidate_admission(shared, endpoint, admitted_activations, retained_history).await
+    {
         return Observation::Standby {
             state,
             evaluation: None,
@@ -292,10 +301,11 @@ pub(super) async fn check_candidate_admission<Endpoint: NodeSource>(
     shared: &FailoverShared<Endpoint>,
     endpoint: &Endpoint,
     admitted_activations: &NetworkUpgradeActivations,
+    retained_history: RetainedHistoryRequirement,
 ) -> Result<(), NodeEndpointState> {
     // The genesis check covers endpoints that startup deferred or found
     // unreachable, which were never checked against the configured network.
-    match EndpointAdmission::check(endpoint, shared.genesis_hash).await {
+    match EndpointAdmission::check(endpoint, shared.genesis_hash, retained_history).await {
         EndpointAdmission::Admitted(admitted) => {
             if admitted.activations != *admitted_activations {
                 return Err(NodeEndpointState::Ineligible(IneligibleReason::Refused(

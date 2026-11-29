@@ -5,7 +5,7 @@ pub(crate) mod control;
 pub(crate) mod follow;
 pub(crate) mod ingest_control;
 
-use std::{ffi::OsString, path::PathBuf, sync::Arc};
+use std::{ffi::OsString, path::PathBuf, sync::Arc, time::Duration};
 
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -96,6 +96,15 @@ pub enum CanonicalWriterError {
         required_first_available_height: BlockHeight,
         /// Earliest height retained by the admitted READY store.
         actual_first_available_height: BlockHeight,
+    },
+    /// No READY store exists and the node does not report archive storage,
+    /// so nothing shows it can supply every block construction reads.
+    #[error(
+        "constructing a canonical store needs a node that reports archive storage, but the node reports {storage_mode:?}"
+    )]
+    ConstructionSourceNotArchive {
+        /// Storage the node reported.
+        storage_mode: zinder_source::NodeStorageMode,
     },
     /// Continuous following failed after READY admission.
     #[error(transparent)]
@@ -228,6 +237,13 @@ where
     {
         return Ok(store);
     }
+    cancel
+        .run_until_cancelled(require_archive_construction_source(
+            source,
+            config.construction.request_timeout,
+        ))
+        .await
+        .ok_or(CanonicalWriterError::Cancelled)??;
     construct_fresh_store(
         source,
         network_upgrade_activations.as_ref(),
@@ -236,6 +252,35 @@ where
         cancel,
     )
     .await
+}
+
+/// Refuses to construct a store from a node that does not report archive
+/// storage.
+///
+/// Construction reads every block from genesis, so only an archive node can
+/// build a store. This check holds the rule for every caller that reaches
+/// construction, runtime admission or not: a pruned node, a contradictory
+/// report, and a node that reports no storage mode are all refused.
+///
+/// The read is bounded by `request_timeout`, and a read that times out fails
+/// like an unavailable node.
+async fn require_archive_construction_source<Source>(
+    source: &Source,
+    request_timeout: Duration,
+) -> Result<(), CanonicalWriterError>
+where
+    Source: NodeSource,
+{
+    let storage_mode = tokio::time::timeout(request_timeout, source.fetch_storage_mode())
+        .await
+        .map_err(|_| SourceError::NodeUnavailable {
+            reason: format!("node storage-mode read exceeded {request_timeout:?}"),
+        })??;
+    if storage_mode == zinder_source::NodeStorageMode::Archive {
+        Ok(())
+    } else {
+        Err(CanonicalWriterError::ConstructionSourceNotArchive { storage_mode })
+    }
 }
 
 /// Reads the READY store [`admit_canonical_store`] will admit, without
@@ -1314,6 +1359,7 @@ mod tests {
                 mempool_ready_gate: None,
                 max_replacement_bytes: crate::DEFAULT_MAX_REPLACEMENT_BYTES,
                 node_failover: None,
+                retained_history_check_interval: None,
             },
         }
     }
@@ -1436,6 +1482,12 @@ mod tests {
 
     #[async_trait]
     impl NodeSource for GenesisSource {
+        async fn fetch_storage_mode(
+            &self,
+        ) -> Result<zinder_source::NodeStorageMode, zinder_source::SourceError> {
+            Ok(zinder_source::NodeStorageMode::Archive)
+        }
+
         fn capabilities(&self) -> NodeCapabilities {
             NodeCapabilities::new([]).unwrap_or_default()
         }
@@ -1492,6 +1544,7 @@ mod tests {
                 mempool_ready_gate: None,
                 max_replacement_bytes: crate::DEFAULT_MAX_REPLACEMENT_BYTES,
                 node_failover: None,
+                retained_history_check_interval: None,
             },
         };
         let plan = resolve_build_plan(
@@ -1513,6 +1566,232 @@ mod tests {
         Ok(())
     }
 
+    /// A node that reports pruned storage, horizon zero included.
+    #[derive(Clone, Copy)]
+    struct PrunedSource(zinder_source::NodeStorageMode);
+
+    #[async_trait]
+    impl NodeSource for PrunedSource {
+        fn capabilities(&self) -> NodeCapabilities {
+            NodeCapabilities::new([]).unwrap_or_default()
+        }
+
+        async fn fetch_storage_mode(&self) -> Result<zinder_source::NodeStorageMode, SourceError> {
+            Ok(self.0)
+        }
+
+        async fn fetch_block_at(&self, height: BlockHeight) -> Result<SourceBlock, SourceError> {
+            GenesisSource.fetch_block_at(height).await
+        }
+
+        async fn tip_id(&self) -> Result<BlockId, SourceError> {
+            GenesisSource.tip_id().await
+        }
+    }
+
+    /// Every caller that reaches fresh construction refuses a node that does
+    /// not report archive storage, a pruned one with horizon zero included,
+    /// before it creates staging.
+    #[tokio::test]
+    async fn fresh_construction_refuses_a_node_that_does_not_report_archive_storage()
+    -> Result<(), Box<dyn Error>> {
+        let activations = Arc::new(sample_regtest_upgrade_activations());
+        let directory = tempfile::tempdir()?;
+        let storage_path = directory.path().join("canonical");
+        for storage_mode in [
+            zinder_source::NodeStorageMode::Pruned {
+                earliest_retained_height: BlockHeight::new(0),
+            },
+            zinder_source::NodeStorageMode::PrunedHorizonUnverifiable,
+            zinder_source::NodeStorageMode::Unreported,
+        ] {
+            let config = CanonicalWriterConfig {
+                storage_path: storage_path.clone(),
+                resource_budget: zinder_store::RocksDbResourceBudget::for_local_tests(),
+                construction: CanonicalConstructionConfig::for_local_tests(
+                    Duration::from_secs(1),
+                    Arc::clone(&activations),
+                ),
+                checkpoint_height: None,
+                raw_blob_retention: zinder_store::RawBlobRetention::None,
+                reorg_window_blocks: 100,
+                tree_state_checkpoint_selection: None,
+                follow: CanonicalFollowConfig {
+                    request_timeout: Duration::from_secs(1),
+                    poll_interval: Duration::from_millis(1),
+                    lag_threshold_blocks: 0,
+                    target_height: None,
+                    event_retention_window: None,
+                    event_retention_check_interval: Duration::from_secs(1),
+                    mempool_ready_gate: None,
+                    max_replacement_bytes: crate::DEFAULT_MAX_REPLACEMENT_BYTES,
+                    node_failover: None,
+                    retained_history_check_interval: None,
+                },
+            };
+            let readiness =
+                zinder_runtime::ComposedReadiness::new(zinder_runtime::Readiness::default(), &[]);
+
+            let refusal = super::admit_canonical_store(
+                &PrunedSource(storage_mode),
+                Arc::clone(&activations),
+                &config,
+                &readiness,
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await;
+
+            assert!(
+                matches!(
+                    refusal,
+                    Err(CanonicalWriterError::ConstructionSourceNotArchive { storage_mode: reported })
+                        if reported == storage_mode
+                ),
+                "{storage_mode:?}"
+            );
+            assert!(!storage_path.exists());
+            assert!(!super::construction_staging_path(&storage_path).exists());
+        }
+        Ok(())
+    }
+
+    /// A node whose storage-mode read never answers.
+    #[derive(Clone, Copy)]
+    struct SilentStorageSource;
+
+    #[async_trait]
+    impl NodeSource for SilentStorageSource {
+        fn capabilities(&self) -> NodeCapabilities {
+            NodeCapabilities::new([]).unwrap_or_default()
+        }
+
+        async fn fetch_storage_mode(&self) -> Result<zinder_source::NodeStorageMode, SourceError> {
+            std::future::pending().await
+        }
+
+        async fn fetch_block_at(&self, height: BlockHeight) -> Result<SourceBlock, SourceError> {
+            GenesisSource.fetch_block_at(height).await
+        }
+
+        async fn tip_id(&self) -> Result<BlockId, SourceError> {
+            GenesisSource.tip_id().await
+        }
+    }
+
+    /// A storage-mode read that never answers fails admission at the
+    /// configured request timeout, as an unavailable node.
+    #[tokio::test]
+    async fn an_unanswered_archive_check_times_out_as_an_unavailable_node()
+    -> Result<(), Box<dyn Error>> {
+        let activations = Arc::new(sample_regtest_upgrade_activations());
+        let directory = tempfile::tempdir()?;
+        let config = CanonicalWriterConfig {
+            storage_path: directory.path().join("canonical"),
+            resource_budget: zinder_store::RocksDbResourceBudget::for_local_tests(),
+            construction: CanonicalConstructionConfig::for_local_tests(
+                Duration::from_millis(50),
+                Arc::clone(&activations),
+            ),
+            checkpoint_height: None,
+            raw_blob_retention: zinder_store::RawBlobRetention::None,
+            reorg_window_blocks: 100,
+            tree_state_checkpoint_selection: None,
+            follow: CanonicalFollowConfig {
+                request_timeout: Duration::from_secs(1),
+                poll_interval: Duration::from_millis(1),
+                lag_threshold_blocks: 0,
+                target_height: None,
+                event_retention_window: None,
+                event_retention_check_interval: Duration::from_secs(1),
+                mempool_ready_gate: None,
+                max_replacement_bytes: crate::DEFAULT_MAX_REPLACEMENT_BYTES,
+                node_failover: None,
+                retained_history_check_interval: None,
+            },
+        };
+        let readiness =
+            zinder_runtime::ComposedReadiness::new(zinder_runtime::Readiness::default(), &[]);
+
+        let admission = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::admit_canonical_store(
+                &SilentStorageSource,
+                Arc::clone(&activations),
+                &config,
+                &readiness,
+                &tokio_util::sync::CancellationToken::new(),
+            ),
+        )
+        .await?;
+
+        assert!(
+            matches!(
+                admission,
+                Err(CanonicalWriterError::Source(
+                    SourceError::NodeUnavailable { .. }
+                ))
+            ),
+            "{:?}",
+            admission.err()
+        );
+        Ok(())
+    }
+
+    /// Shutdown ends admission while the archive check waits on a node that
+    /// does not answer.
+    #[tokio::test]
+    async fn cancellation_ends_admission_during_the_archive_check() -> Result<(), Box<dyn Error>> {
+        let activations = Arc::new(sample_regtest_upgrade_activations());
+        let directory = tempfile::tempdir()?;
+        let config = CanonicalWriterConfig {
+            storage_path: directory.path().join("canonical"),
+            resource_budget: zinder_store::RocksDbResourceBudget::for_local_tests(),
+            construction: CanonicalConstructionConfig::for_local_tests(
+                Duration::from_secs(1),
+                Arc::clone(&activations),
+            ),
+            checkpoint_height: None,
+            raw_blob_retention: zinder_store::RawBlobRetention::None,
+            reorg_window_blocks: 100,
+            tree_state_checkpoint_selection: None,
+            follow: CanonicalFollowConfig {
+                request_timeout: Duration::from_secs(1),
+                poll_interval: Duration::from_millis(1),
+                lag_threshold_blocks: 0,
+                target_height: None,
+                event_retention_window: None,
+                event_retention_check_interval: Duration::from_secs(1),
+                mempool_ready_gate: None,
+                max_replacement_bytes: crate::DEFAULT_MAX_REPLACEMENT_BYTES,
+                node_failover: None,
+                retained_history_check_interval: None,
+            },
+        };
+        let readiness =
+            zinder_runtime::ComposedReadiness::new(zinder_runtime::Readiness::default(), &[]);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let stop = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            stop.cancel();
+        });
+
+        let admission = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::admit_canonical_store(
+                &SilentStorageSource,
+                Arc::clone(&activations),
+                &config,
+                &readiness,
+                &cancel,
+            ),
+        )
+        .await?;
+
+        assert!(matches!(admission, Err(CanonicalWriterError::Cancelled)));
+        Ok(())
+    }
+
     /// A chain whose block at height `h` has hash bytes `h` (little-endian)
     /// followed by zeros, up to a fixed tip.
     #[derive(Clone)]
@@ -1528,6 +1807,12 @@ mod tests {
 
     #[async_trait]
     impl NodeSource for LinearSource {
+        async fn fetch_storage_mode(
+            &self,
+        ) -> Result<zinder_source::NodeStorageMode, zinder_source::SourceError> {
+            Ok(zinder_source::NodeStorageMode::Archive)
+        }
+
         fn capabilities(&self) -> NodeCapabilities {
             NodeCapabilities::new([]).unwrap_or_default()
         }

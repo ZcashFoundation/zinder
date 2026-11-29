@@ -1,6 +1,9 @@
 //! Immutable native capability evidence owned by an admitted wallet query.
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use zinder_proto::capabilities::{self, CapabilitySurface, capabilities_for_surface};
 use zinder_source::{NodeCapabilities, NodeCapability};
@@ -8,34 +11,91 @@ use zinder_store::RawBlobRetention;
 
 use crate::AdmittedIngestControl;
 
-/// Immutable native capability set for one admitted wallet endpoint.
+/// Native capability set for one admitted wallet endpoint.
 ///
 /// Callers can inspect this value, but cannot construct it from arbitrary
 /// strings or mutate it after query composition. The private constructors
 /// below bind every claim to the concrete query implementation and its
 /// admitted storage or upstream evidence.
-#[derive(Clone, Debug, Eq, PartialEq)]
+///
+/// Every claim is fixed at composition except
+/// `wallet.read.transaction_bytes_v2` for a store without transaction bodies,
+/// which follows the current evidence that the node supplying those bodies
+/// is a verified archive.
+#[derive(Clone, Debug)]
 pub struct NativeWalletEndpointCapabilities {
     ordered: Arc<[&'static str]>,
+    forwarded_transaction_bytes: Option<Arc<AtomicBool>>,
 }
 
+impl PartialEq for NativeWalletEndpointCapabilities {
+    /// Two sets are equal when they make the same fixed claims and follow the
+    /// same evidence, or, when their evidence differs, when one snapshot of
+    /// each agrees. A set always equals itself, whatever its evidence does
+    /// between reads.
+    fn eq(&self, other: &Self) -> bool {
+        if self.ordered != other.ordered {
+            return false;
+        }
+        match (
+            &self.forwarded_transaction_bytes,
+            &other.forwarded_transaction_bytes,
+        ) {
+            (None, None) => true,
+            (Some(own), Some(theirs)) if Arc::ptr_eq(own, theirs) => true,
+            (own, theirs) => {
+                let snapshot = |evidence: &Option<Arc<AtomicBool>>| {
+                    evidence
+                        .as_ref()
+                        .is_some_and(|evidence| evidence.load(Ordering::Acquire))
+                };
+                snapshot(own) == snapshot(theirs)
+            }
+        }
+    }
+}
+
+impl Eq for NativeWalletEndpointCapabilities {}
+
 impl NativeWalletEndpointCapabilities {
-    /// Returns whether this endpoint structurally supports `capability`.
+    /// Returns whether this endpoint supports `capability` now.
     #[must_use]
     pub fn contains(&self, capability: &str) -> bool {
         self.ordered.contains(&capability)
+            || (capability == capabilities::WALLET_READ_TRANSACTION_BYTES_V2
+                && self.forwards_archive_transaction_bytes())
     }
 
-    /// Iterates capability identifiers in stable registry order.
+    /// Iterates the capability identifiers supported now, in stable registry
+    /// order.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = &'static str> + '_ {
-        self.ordered.iter().copied()
+        self.current().into_iter()
     }
 
-    /// Shares the exact immutable identifier slice owned by this admitted
-    /// query with an operational discovery surface.
+    /// Returns the identifiers supported now, for an operational discovery
+    /// surface that reports a snapshot.
     #[must_use]
     pub fn shared_identifiers(&self) -> Arc<[&'static str]> {
-        Arc::clone(&self.ordered)
+        if self.forwarded_transaction_bytes.is_none() {
+            return Arc::clone(&self.ordered);
+        }
+        self.current().into()
+    }
+
+    fn forwards_archive_transaction_bytes(&self) -> bool {
+        self.forwarded_transaction_bytes
+            .as_ref()
+            .is_some_and(|evidence| evidence.load(Ordering::Acquire))
+    }
+
+    fn current(&self) -> Vec<&'static str> {
+        if !self.forwards_archive_transaction_bytes() {
+            return self.ordered.to_vec();
+        }
+        capabilities_for_surface(CapabilitySurface::Wallet)
+            .map(|spec| spec.string)
+            .filter(|capability| self.contains(capability))
+            .collect()
     }
 
     /// Derives the storage capabilities implemented by the shared exact-pair
@@ -52,21 +112,38 @@ impl NativeWalletEndpointCapabilities {
     /// the life of the process even though the endpoint is verified only on
     /// first contact; until then each broadcast fails on its own.
     pub(crate) fn with_node_broadcast(&self) -> Self {
-        Self::from_predicate(|capability| {
-            matches!(
-                capability,
-                capabilities::WALLET_BROADCAST_TRANSACTION_V1
-                    | capabilities::WALLET_READ_STANDARD_FEE_V1
-            ) || self.contains(capability)
-        })
+        Self {
+            forwarded_transaction_bytes: self.forwarded_transaction_bytes.clone(),
+            ..Self::from_predicate(|capability| {
+                matches!(
+                    capability,
+                    capabilities::WALLET_BROADCAST_TRANSACTION_V1
+                        | capabilities::WALLET_READ_STANDARD_FEE_V1
+                ) || self.ordered.contains(&capability)
+            })
+        }
     }
 
-    pub(crate) fn with_cold_transaction_bytes(&self) -> Self {
-        Self::from_predicate(|capability| {
-            self.contains(capability)
-                || (capability == capabilities::WALLET_READ_TRANSACTION_BYTES_V1
-                    && self.contains(capabilities::WALLET_READ_TRANSACTION_BY_ID_V2))
-        })
+    /// Advertises transaction bytes the store omits while `archive_evidence`
+    /// holds, for an endpoint that serves transaction lookup.
+    ///
+    /// The flag belongs to the byte provider, which sets it only while its
+    /// node passes verification against the served chain and reports archive
+    /// storage.
+    pub(crate) fn with_forwarded_transaction_bytes(
+        &self,
+        archive_evidence: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            ordered: Arc::clone(&self.ordered),
+            forwarded_transaction_bytes: (self
+                .ordered
+                .contains(&capabilities::WALLET_READ_TRANSACTION_BY_ID_V2)
+                && !self
+                    .ordered
+                    .contains(&capabilities::WALLET_READ_TRANSACTION_BYTES_V2))
+            .then_some(archive_evidence),
+        }
     }
 
     /// Derives the native endpoint contract after its ingest control is admitted.
@@ -83,8 +160,11 @@ impl NativeWalletEndpointCapabilities {
             Self::wallet_serving_pair_supports(capability, raw_blob_retention)
                 || (capability == capabilities::WALLET_READ_TRANSACTION_BY_ID_V2
                     && transaction_lookup_supported)
-                || (capability == capabilities::WALLET_READ_TRANSACTION_BYTES_V1
-                    && transaction_lookup_supported
+                || (matches!(
+                    capability,
+                    capabilities::WALLET_READ_TRANSACTION_BYTES_V1
+                        | capabilities::WALLET_READ_TRANSACTION_BYTES_V2
+                ) && transaction_lookup_supported
                     && raw_blob_retention.retains_transaction_blobs())
                 || (capability == capabilities::WALLET_SNAPSHOT_MEMPOOL_V3
                     && ingest_control.supports(capabilities::INGEST_CONTROL_MEMPOOL_SNAPSHOT_V3))
@@ -136,7 +216,10 @@ impl NativeWalletEndpointCapabilities {
             .filter(|capability| is_supported(capability))
             .collect::<Vec<_>>()
             .into();
-        Self { ordered }
+        Self {
+            ordered,
+            forwarded_transaction_bytes: None,
+        }
     }
 }
 

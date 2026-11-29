@@ -5,15 +5,14 @@ use std::{fmt, sync::Arc};
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use thiserror::Error;
 use zinder_core::{BlockHash, BlockHeight, Network, NetworkUpgradeActivations};
-use zinder_source::{
-    NodeCapabilities, NodeCapability, NodeSet, NodeSource, NodeStorageMode, SourceError,
-};
+use zinder_source::{NodeCapabilities, NodeCapability, NodeSet, NodeSource, SourceError};
 use zinder_store::CanonicalReadyStoreSummary;
 
 use super::{
     FenceTips, IneligibleReason,
     monitor::{ChainStandingError, chain_standing, readiness_of},
 };
+use crate::{RetainedHistoryRequirement, RetainedHistoryShortfall, RetainedHistoryVerdict};
 
 /// Capabilities every node endpoint ingest reads from must advertise.
 pub const REQUIRED_INGEST_NODE_CAPABILITIES: &[NodeCapability] = &[
@@ -29,8 +28,12 @@ pub const REQUIRED_INGEST_NODE_CAPABILITIES: &[NodeCapability] = &[
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum EndpointExclusion {
-    /// The node reports pruned block storage.
+    /// The node reports pruned block storage and no READY store exists, so
+    /// ingest would construct one from genesis.
     Pruned,
+    /// The node prunes and its retained block bodies do not reach the READY
+    /// store's recovery floor, or its prune horizon cannot be verified.
+    RetainedHistory(RetainedHistoryShortfall),
     /// The node answered capability discovery without a capability ingestion
     /// requires.
     CapabilityMissing(NodeCapability),
@@ -48,6 +51,7 @@ impl EndpointExclusion {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Pruned => "pruned",
+            Self::RetainedHistory(shortfall) => shortfall.label(),
             Self::CapabilityMissing(_) => "capability_missing",
             Self::GenesisMismatch => "genesis_mismatch",
             Self::ScheduleConflict => "schedule_conflict",
@@ -58,7 +62,10 @@ impl EndpointExclusion {
 impl fmt::Display for EndpointExclusion {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Pruned => formatter.write_str("the node reports pruned block storage"),
+            Self::Pruned => formatter.write_str(
+                "the node reports pruned block storage, and constructing a store needs every block from genesis",
+            ),
+            Self::RetainedHistory(shortfall) => shortfall.fmt(formatter),
             Self::CapabilityMissing(capability) => {
                 write!(formatter, "the node does not advertise {capability}")
             }
@@ -105,7 +112,16 @@ pub enum EndpointAdmission {
 impl EndpointAdmission {
     /// Checks one endpoint the way ingest checks it before reading from it,
     /// its block 0 against `genesis_hash` included.
-    pub async fn check<Source>(endpoint: &Source, genesis_hash: BlockHash) -> Self
+    ///
+    /// A node whose discovery withholds historical block bodies passes only
+    /// when its reported storage meets `retained_history`: a pruned node can
+    /// follow a READY store whose recovery floor its retained bodies reach,
+    /// and never construct one.
+    pub async fn check<Source>(
+        endpoint: &Source,
+        genesis_hash: BlockHash,
+        retained_history: RetainedHistoryRequirement,
+    ) -> Self
     where
         Source: NodeSource + ?Sized,
     {
@@ -114,7 +130,12 @@ impl EndpointAdmission {
             Err(error) => return Self::Unreachable(error),
         };
         if let Some(missing) = missing_required_capability(capabilities) {
-            return Self::missing_capability(endpoint, missing).await;
+            if missing != NodeCapability::HistoricalBlockBodies {
+                return Self::Excluded(EndpointExclusion::CapabilityMissing(missing));
+            }
+            if let Err(refusal) = check_retained_history(endpoint, retained_history).await {
+                return refusal;
+            }
         }
         let activations = match endpoint.fetch_network_upgrade_activations().await {
             Ok(activations) => activations,
@@ -142,25 +163,6 @@ impl EndpointAdmission {
             Ok(genesis) if genesis.hash == genesis_hash => None,
             Ok(_) => Some(Self::Excluded(EndpointExclusion::GenesisMismatch)),
             Err(error) => Some(Self::Unreachable(error)),
-        }
-    }
-
-    async fn missing_capability<Source>(endpoint: &Source, missing: NodeCapability) -> Self
-    where
-        Source: NodeSource + ?Sized,
-    {
-        if missing != NodeCapability::HistoricalBlockBodies {
-            return Self::Excluded(EndpointExclusion::CapabilityMissing(missing));
-        }
-        // Capability discovery withholds archive storage whenever the
-        // storage read fails, so only a node that reports `pruned: true` is
-        // evidence against the endpoint.
-        match endpoint.fetch_storage_mode().await {
-            Ok(NodeStorageMode::Pruned) => Self::Excluded(EndpointExclusion::Pruned),
-            Ok(_) => Self::Unreachable(SourceError::NodeCapabilityMissing {
-                capability: NodeCapability::HistoricalBlockBodies,
-            }),
-            Err(error) => Self::Unreachable(error),
         }
     }
 
@@ -210,6 +212,44 @@ impl EndpointAdmission {
     }
 }
 
+/// Checks that `endpoint`, whose capability discovery withheld historical
+/// block bodies, retains the bodies `requirement` needs.
+///
+/// Discovery withholds archive storage whenever its storage read fails, so
+/// only a node that reports pruned storage is evidence against the
+/// endpoint; a failed read or an unreported mode leaves it
+/// [`EndpointAdmission::Unreachable`].
+///
+/// # Errors
+///
+/// Returns the verdict that refuses the endpoint.
+async fn check_retained_history<Source>(
+    endpoint: &Source,
+    requirement: RetainedHistoryRequirement,
+) -> Result<(), EndpointAdmission>
+where
+    Source: NodeSource + ?Sized,
+{
+    let storage_mode = endpoint
+        .fetch_storage_mode()
+        .await
+        .map_err(EndpointAdmission::Unreachable)?;
+    match requirement.verdict(storage_mode) {
+        RetainedHistoryVerdict::Covered => Ok(()),
+        RetainedHistoryVerdict::PrunedWithoutStore => {
+            Err(EndpointAdmission::Excluded(EndpointExclusion::Pruned))
+        }
+        RetainedHistoryVerdict::Shortfall(shortfall) => Err(EndpointAdmission::Excluded(
+            EndpointExclusion::RetainedHistory(shortfall),
+        )),
+        RetainedHistoryVerdict::Unreported => Err(EndpointAdmission::Unreachable(
+            SourceError::NodeCapabilityMissing {
+                capability: NodeCapability::HistoricalBlockBodies,
+            },
+        )),
+    }
+}
+
 /// Returns the first required ingest capability `capabilities` lacks.
 #[must_use]
 pub fn missing_required_capability(capabilities: NodeCapabilities) -> Option<NodeCapability> {
@@ -225,6 +265,7 @@ pub struct NodeEndpointAdmissions {
     active_position: usize,
     active_activations: Arc<NetworkUpgradeActivations>,
     genesis_hash: BlockHash,
+    retained_history: RetainedHistoryRequirement,
     verdicts: Vec<EndpointAdmission>,
 }
 
@@ -257,10 +298,12 @@ impl NodeEndpointAdmissions {
         Endpoint: NodeSource,
     {
         let genesis_hash = network.genesis_hash();
+        let retained_history = RetainedHistoryRequirement::for_store(store);
         let mut checks = nodes
             .endpoints()
             .map(|(position, endpoint)| async move {
-                let verdict = EndpointAdmission::check(endpoint, genesis_hash).await;
+                let verdict =
+                    EndpointAdmission::check(endpoint, genesis_hash, retained_history).await;
                 let verdict = match store {
                     Some(store) if position > 0 => verdict.check_takeover(endpoint, store).await,
                     Some(_) | None => verdict,
@@ -314,6 +357,7 @@ impl NodeEndpointAdmissions {
             active_position,
             active_activations,
             genesis_hash,
+            retained_history,
             verdicts,
         })
     }
@@ -351,6 +395,12 @@ impl NodeEndpointAdmissions {
     /// Genesis hash of the configured network.
     pub(super) const fn genesis_hash(&self) -> BlockHash {
         self.genesis_hash
+    }
+
+    /// Retained history every endpoint was checked against.
+    #[must_use]
+    pub const fn retained_history(&self) -> RetainedHistoryRequirement {
+        self.retained_history
     }
 }
 
@@ -417,6 +467,35 @@ where
             Err(NoNodeEndpointAdmitted {
                 verdicts: vec![refusal],
             })
+        })
+}
+
+/// Refuses `[node]`, the only configured endpoint, when its capability
+/// discovery withheld historical block bodies and its reported storage does
+/// not meet `requirement`.
+///
+/// This is the retained-history check [`NodeEndpointAdmissions::admit`] runs
+/// on every endpoint, for a deployment without `[node_fallbacks.N]`.
+///
+/// # Errors
+///
+/// Returns [`NoNodeEndpointAdmitted`] whose primary verdict refuses the node:
+/// [`EndpointExclusion::Pruned`] when no READY store exists,
+/// [`EndpointExclusion::RetainedHistory`] when the node prunes past the
+/// store's recovery floor or reports no verifiable horizon, and
+/// [`EndpointAdmission::Unreachable`] when the storage read fails or reports
+/// no mode.
+pub async fn check_single_endpoint_retained_history<Source>(
+    endpoint: &Source,
+    requirement: RetainedHistoryRequirement,
+) -> Result<(), NoNodeEndpointAdmitted>
+where
+    Source: NodeSource + ?Sized,
+{
+    check_retained_history(endpoint, requirement)
+        .await
+        .map_err(|refusal| NoNodeEndpointAdmitted {
+            verdicts: vec![refusal],
         })
 }
 
