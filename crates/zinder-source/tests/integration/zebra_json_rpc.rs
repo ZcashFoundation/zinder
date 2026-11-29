@@ -311,10 +311,9 @@ async fn missing_json_rpc_result_maps_to_protocol_mismatch() -> eyre::Result<()>
 }
 
 #[tokio::test]
-async fn tip_result_of_another_shape_is_a_protocol_mismatch() -> eyre::Result<()> {
-    let server = JsonRpcTestServer::start([
-        method("getbestblockheightandhash").reply(RpcReply::result(json!({ "height": "ten" })))
-    ])?;
+async fn malformed_tip_is_a_protocol_mismatch_for_chain_reads_only() -> eyre::Result<()> {
+    let server = JsonRpcTestServer::start([method("getbestblockheightandhash")
+        .reply_with(|_| RpcReply::result(json!({ "height": "ten" })))])?;
     let source = regtest_source(&server)?;
 
     let error = match source.tip_id().await {
@@ -326,6 +325,10 @@ async fn tip_result_of_another_shape_is_a_protocol_mismatch() -> eyre::Result<()
         matches!(error, SourceError::SourceProtocolMismatch { .. }),
         "unexpected error {error:?}"
     );
+    assert!(matches!(
+        source.probe_tip_id().await,
+        Err(SourceError::NodeUnavailable { .. })
+    ));
     Ok(())
 }
 

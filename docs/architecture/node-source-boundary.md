@@ -221,14 +221,15 @@ another network or chain. See
 | `malformed` | Node bytes cannot be parsed |
 | `configuration` | The adapter configuration or a request limit refused the operation |
 
-A malformed tip reply from `getbestblockheightandhash` is a
-`protocol_mismatch` during construction and following. Invalid JSON-RPC
-result shapes and mismatched response IDs also report `protocol_mismatch`.
-Tip call refusals such as Zebra's `No blocks in state` report
-`node_unreachable`. A batch refusal for response size still splits the
-request. Explicit startup
-and initial-download refusals of a construction batch or final verification
-read report `node_unreachable` and are eligible for bounded retries.
+Malformed replies and mismatched response IDs on ingest chain reads report
+`protocol_mismatch`. These reads include `getbestblockheightandhash`, raw
+block reads, hash-keyed `z_gettreestate` checkpoints, and
+`z_getsubtreesbyindex` ranges. Tip call refusals such as Zebra's
+`No blocks in state` report `node_unreachable`. A batch refusal for response
+size splits the request. During construction and following, explicit
+startup and initial-download refusals (codes `-28` and `-10`) on block
+batches, hash-keyed tree checkpoints, and subtree root ranges report
+`node_unreachable` and are eligible for bounded retries.
 
 Zebra refuses a connection over its JSON-RPC connection limit with HTTP 429.
 The source reports it as `NodeRateLimited`, classed `node_rate_limited`. The

@@ -923,6 +923,28 @@ async fn address_index_refusal_and_concurrent_commit_have_distinct_statuses() ->
 }
 
 #[tokio::test]
+async fn unreadable_upstream_address_balance_reply_is_unavailable() -> Result<()> {
+    let fixture = Fixture::new([
+        method("getaddressutxos").reply(RpcReply::RawBody("<html>Maintenance</html>".to_owned())),
+        method("getaddressutxos").reply(utxos_at(served_tip(1)?, &json!([]))),
+    ])?;
+    let status = fixture
+        .adapter
+        .get_taddress_balance(balance_request())
+        .await
+        .err()
+        .ok_or_else(|| eyre!("expected a retryable forwarded read failure"))?;
+    assert_eq!(status.code(), Code::Unavailable);
+    let balance = fixture
+        .adapter
+        .get_taddress_balance(balance_request())
+        .await?
+        .into_inner();
+    assert_eq!(balance.value_zat, 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn node_outage_keeps_canonical_reads_and_readyz_available() -> Result<()> {
     let script = hex::encode(
         zinder_source::parse_transparent_address(ADDRESS)?

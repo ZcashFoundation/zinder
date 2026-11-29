@@ -170,7 +170,9 @@ enum JsonRpcMethod {
     GetAddressTxids,
     GetAddressUtxos,
     GetBestBlockHeightAndHash,
+    GetWalletTip,
     GetBlock,
+    GetBlockValuePools,
     GetBlockchainInfo,
     GetBlockHash,
     GetRawMempool,
@@ -180,6 +182,7 @@ enum JsonRpcMethod {
     SendRawTransaction,
     ZGetSubtreesByIndex,
     ZGetTreestate,
+    ZGetTreestateAtBlock,
 }
 
 impl JsonRpcMethod {
@@ -208,8 +211,8 @@ impl JsonRpcMethod {
             Self::GetAddressBalance => "getaddressbalance",
             Self::GetAddressTxids => "getaddresstxids",
             Self::GetAddressUtxos => "getaddressutxos",
-            Self::GetBestBlockHeightAndHash => "getbestblockheightandhash",
-            Self::GetBlock => "getblock",
+            Self::GetBestBlockHeightAndHash | Self::GetWalletTip => "getbestblockheightandhash",
+            Self::GetBlock | Self::GetBlockValuePools => "getblock",
             Self::GetBlockchainInfo => "getblockchaininfo",
             Self::GetBlockHash => "getblockhash",
             Self::GetRawMempool => "getrawmempool",
@@ -218,8 +221,21 @@ impl JsonRpcMethod {
             Self::RpcDiscover => "rpc.discover",
             Self::SendRawTransaction => "sendrawtransaction",
             Self::ZGetSubtreesByIndex => "z_getsubtreesbyindex",
-            Self::ZGetTreestate => "z_gettreestate",
+            Self::ZGetTreestate | Self::ZGetTreestateAtBlock => "z_gettreestate",
         }
+    }
+
+    /// Chain reads must distinguish an unusable reply from a lost connection.
+    /// Forwarded wallet reads and broadcasts retain their retryable wire errors.
+    const fn rejects_unusable_replies(self) -> bool {
+        matches!(
+            self,
+            Self::BatchGetblock
+                | Self::GetBestBlockHeightAndHash
+                | Self::GetBlock
+                | Self::ZGetSubtreesByIndex
+                | Self::ZGetTreestateAtBlock
+        )
     }
 }
 
@@ -477,9 +493,14 @@ impl ZebraJsonRpcSource {
         }
         let request_key =
             block_hash.map_or_else(|| height.value().to_string(), encode_rpc_block_hash);
+        let method = if block_hash.is_some() {
+            JsonRpcMethod::ZGetTreestateAtBlock
+        } else {
+            JsonRpcMethod::ZGetTreestate
+        };
         let tree_state: ZebraGetTreestate = self
             .call_with_result_shape(
-                JsonRpcMethod::ZGetTreestate,
+                method,
                 positional_params([Value::from(request_key)])?,
                 |error| match block_hash {
                     Some(block_hash) => {
@@ -759,7 +780,6 @@ impl ZebraJsonRpcSource {
     /// [`SourceError::SourceProtocolMismatch`] with `shape_mismatch_reason`.
     /// It does not count toward the client rebuild, because the node
     /// answered and a fresh connection gets the same answer.
-    /// [`Self::call_typed`] uses the generic response or ID mismatch reason.
     async fn call_with_result_shape<Response>(
         &self,
         method: JsonRpcMethod,
@@ -813,17 +833,13 @@ impl ZebraJsonRpcSource {
             .await;
         self.client.record_outcome(&jsonrpsee_transport_signal(
             &client_result,
-            method_name,
+            method,
             self.max_response_bytes,
         ));
         let rpc_outcome = match client_result {
             Ok(response) => decode(response),
             Err(ClientError::Call(error)) => Err(map_call_error(JsonRpcCallError::from(error))),
-            Err(error) => Err(map_transport_error(
-                &error,
-                method_name,
-                self.max_response_bytes,
-            )),
+            Err(error) => Err(map_transport_error(&error, method, self.max_response_bytes)),
         };
         record_json_rpc_source_outcome(method, started_at, &rpc_outcome);
 
@@ -928,8 +944,10 @@ impl ZebraJsonRpcSource {
                 .map_err(|source| SourceError::SourcePayloadEncodingFailed { source })?;
         }
 
-        let batch_method = JsonRpcMethod::BatchGetblock.as_str();
-        let slot = self.admit(NodeCallLane::Shared, batch_method).await?;
+        let batch_method = JsonRpcMethod::BatchGetblock;
+        let slot = self
+            .admit(NodeCallLane::Shared, batch_method.as_str())
+            .await?;
         let batch_result = self
             .request_client()?
             .batch_request::<BatchGetblockEntry>(batch)
@@ -1078,7 +1096,7 @@ impl ZebraJsonRpcSource {
         record_json_rpc_client_result(method, started_at, &response);
         self.client.record_outcome(&jsonrpsee_transport_signal(
             &response,
-            method_name,
+            method,
             self.max_response_bytes,
         ));
 
@@ -1094,11 +1112,7 @@ impl ZebraJsonRpcSource {
                     })
                 }
             }
-            Err(error) => Err(map_transport_error(
-                &error,
-                method_name,
-                self.max_response_bytes,
-            )),
+            Err(error) => Err(map_transport_error(&error, method, self.max_response_bytes)),
         }
     }
 
@@ -1131,7 +1145,7 @@ impl ZebraJsonRpcSource {
         record_json_rpc_client_result(method, started_at, &response);
         self.client.record_outcome(&jsonrpsee_transport_signal(
             &response,
-            method_name,
+            method,
             self.max_response_bytes,
         ));
 
@@ -1152,11 +1166,7 @@ impl ZebraJsonRpcSource {
                     })
                 }
             }
-            Err(error) => Err(map_transport_error(
-                &error,
-                method_name,
-                self.max_response_bytes,
-            )),
+            Err(error) => Err(map_transport_error(&error, method, self.max_response_bytes)),
         }
     }
 
@@ -1237,7 +1247,7 @@ impl ZebraJsonRpcSource {
             return Ok(Vec::new());
         }
         let operation = JsonRpcMethod::GetAddressTxids.as_str();
-        let mut tip = self.tip_id().await?;
+        let mut tip = self.read_wallet_tip_id(NodeCallLane::Shared).await?;
         for _ in 0..TRANSPARENT_ADDRESS_TIP_ATTEMPTS {
             // A tip below `chain_block` may be a rollback the node recovers
             // from before the next read, so it proves no range empty.
@@ -1261,7 +1271,7 @@ impl ZebraJsonRpcSource {
                 Err(error) => return Err(error),
             };
             self.require_chain_block(chain_block, operation).await?;
-            let tip_after_request = self.tip_id().await?;
+            let tip_after_request = self.read_wallet_tip_id(NodeCallLane::Shared).await?;
             if tip_after_request == tip {
                 return txid_hex_list?
                     .iter()
@@ -1689,11 +1699,18 @@ impl NodeSource for ZebraJsonRpcSource {
     }
 
     async fn tip_id(&self) -> Result<BlockId, SourceError> {
-        self.read_tip_id(NodeCallLane::Shared).await
+        self.call_with_result_shape::<ZebraBestBlockHeightAndHash>(
+            JsonRpcMethod::GetBestBlockHeightAndHash,
+            ArrayParams::new(),
+            map_node_unavailable,
+            "getbestblockheightandhash returned an invalid tip object",
+        )
+        .await
+        .map(BlockId::from)
     }
 
     async fn probe_tip_id(&self) -> Result<BlockId, SourceError> {
-        self.read_tip_id(NodeCallLane::Health).await
+        self.read_wallet_tip_id(NodeCallLane::Health).await
     }
 
     async fn fetch_subtree_roots(
@@ -1767,7 +1784,7 @@ impl NodeSource for ZebraJsonRpcSource {
     ) -> Result<BlockValuePoolBalances, SourceError> {
         let block_response: ZebraGetBlockValuePools = self
             .call_typed(
-                JsonRpcMethod::GetBlock,
+                JsonRpcMethod::GetBlockValuePools,
                 positional_params([
                     Value::from(encode_rpc_block_hash(block_id.hash)),
                     Value::from(1),
@@ -1859,26 +1876,18 @@ impl NodeSource for ZebraJsonRpcSource {
 }
 
 impl ZebraJsonRpcSource {
-    async fn read_tip_id(&self, lane: NodeCallLane) -> Result<BlockId, SourceError> {
-        let method = JsonRpcMethod::GetBestBlockHeightAndHash;
+    /// Observes the tip with the retryable wire errors used by wallet reads.
+    async fn read_wallet_tip_id(&self, lane: NodeCallLane) -> Result<BlockId, SourceError> {
+        let method = JsonRpcMethod::GetWalletTip;
         let _slot = self.admit(lane, method.as_str()).await?;
-        let observed_tip: ZebraBestBlockHeightAndHash = self
-            .call_decoding_admitted(
-                method,
-                ArrayParams::new(),
-                map_node_unavailable,
-                |raw_result: Box<RawValue>| {
-                    decode_result_shape(
-                        &raw_result,
-                        "getbestblockheightandhash returned an invalid tip object",
-                    )
-                },
-            )
-            .await?;
-        Ok(BlockId::new(
-            BlockHeight::new(observed_tip.height),
-            BlockHash::from_bytes(observed_tip.hash),
-        ))
+        self.call_decoding_admitted::<ZebraBestBlockHeightAndHash, _>(
+            method,
+            ArrayParams::new(),
+            map_node_unavailable,
+            Ok,
+        )
+        .await
+        .map(BlockId::from)
     }
 
     /// Returns whether the node reports `pruned: false`.
@@ -2066,7 +2075,7 @@ impl TransactionBroadcaster for ZebraJsonRpcSource {
         record_json_rpc_client_result(method, started_at, &response);
         self.client.record_outcome(&jsonrpsee_transport_signal(
             &response,
-            method_name,
+            method,
             self.max_response_bytes,
         ));
 
@@ -2079,11 +2088,7 @@ impl TransactionBroadcaster for ZebraJsonRpcSource {
             Err(ClientError::Call(error)) => {
                 Ok(classify_broadcast_error(JsonRpcCallError::from(error)))
             }
-            Err(error) => Err(map_transport_error(
-                &error,
-                method_name,
-                self.max_response_bytes,
-            )),
+            Err(error) => Err(map_transport_error(&error, method, self.max_response_bytes)),
         }
     }
 
@@ -3400,9 +3405,10 @@ impl From<ErrorObjectOwned> for JsonRpcCallError {
 
 fn map_transport_error(
     error: &ClientError,
-    operation: &'static str,
+    method: JsonRpcMethod,
     max_response_bytes: NonZeroU64,
 ) -> SourceError {
+    let operation = method.as_str();
     if let ClientError::Transport(source) = error
         && let Some(SourceError::SourceProtocolMismatch { reason }) = source.downcast_ref()
     {
@@ -3413,10 +3419,12 @@ fn map_transport_error(
             operation,
             max_response_bytes: max_response_bytes.get(),
         }
-    } else if matches!(
-        error,
-        ClientError::ParseError(_) | ClientError::InvalidRequestId(_)
-    ) {
+    } else if method.rejects_unusable_replies()
+        && matches!(
+            error,
+            ClientError::ParseError(_) | ClientError::InvalidRequestId(_)
+        )
+    {
         SourceError::SourceProtocolMismatch {
             reason: "invalid JSON-RPC response or request ID",
         }
@@ -3492,13 +3500,13 @@ fn source_response_too_large_for_operation(error: &ClientError, operation: &'sta
 /// the batch fails the response size or ID checks.
 fn jsonrpsee_transport_signal<Response>(
     outcome: &Result<Response, ClientError>,
-    operation: &'static str,
+    method: JsonRpcMethod,
     max_response_bytes: NonZeroU64,
 ) -> Result<(), SourceError> {
     match outcome {
         Ok(_) | Err(ClientError::Call(_)) => Ok(()),
         Err(error) => {
-            let source_error = map_transport_error(error, operation, max_response_bytes);
+            let source_error = map_transport_error(error, method, max_response_bytes);
             if crate::is_transport_failure(&source_error) {
                 Err(source_error)
             } else {
@@ -3512,6 +3520,15 @@ fn jsonrpsee_transport_signal<Response>(
 struct ZebraBestBlockHeightAndHash {
     height: u32,
     hash: [u8; 32],
+}
+
+impl From<ZebraBestBlockHeightAndHash> for BlockId {
+    fn from(reply: ZebraBestBlockHeightAndHash) -> Self {
+        Self::new(
+            BlockHeight::new(reply.height),
+            BlockHash::from_bytes(reply.hash),
+        )
+    }
 }
 
 #[derive(Deserialize)]
@@ -3730,7 +3747,7 @@ mod tests {
 
         let source_error = map_transport_error(
             &error,
-            JsonRpcMethod::BatchGetblock.as_str(),
+            JsonRpcMethod::BatchGetblock,
             DEFAULT_MAX_JSON_RPC_RESPONSE_BYTES,
         );
 
