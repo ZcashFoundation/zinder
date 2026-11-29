@@ -310,12 +310,11 @@ struct DensificationPass {
     /// Lowest seed of a stride skipped as an integrity failure in this run.
     damaged_floor: Option<BlockHeight>,
     /// Height the watermark file records for this run's selection.
-    watermark: Option<BlockHeight>,
+    watermark: Option<DensificationWatermark>,
     last_watermark_write: Instant,
-    /// Verified progress a restart can restore without logging completion again.
-    resumed_watermark: Option<BlockHeight>,
     coverage_complete: metrics::Gauge,
-    caught_up_logged: bool,
+    /// Whether completion was confirmed since the last discovery of incomplete coverage.
+    coverage_confirmed: bool,
 }
 
 impl DensificationPass {
@@ -359,7 +358,7 @@ impl DensificationPass {
         };
         if let Some(watermark) = watermark {
             metrics::gauge!("zinder_ingest_tree_state_densification_watermark_height")
-                .set(f64::from(watermark.value()));
+                .set(f64::from(watermark.through.value()));
         }
         Self {
             secondary,
@@ -367,15 +366,14 @@ impl DensificationPass {
             config: context.config,
             watermark_file,
             queue: VecDeque::new(),
-            scan_from: watermark.unwrap_or(BlockHeight::new(0)),
+            scan_from: watermark.map_or(BlockHeight::new(0), |watermark| watermark.through),
             scanned_settled_tip: None,
             predecessor_height,
             damaged_floor: None,
             watermark,
             last_watermark_write: Instant::now(),
-            resumed_watermark: watermark,
             coverage_complete,
-            caught_up_logged: false,
+            coverage_confirmed: watermark.is_some_and(|watermark| watermark.complete),
         }
     }
 
@@ -479,9 +477,8 @@ impl DensificationPass {
         .map_err(|error| error.to_string())?
         .map_err(|error| error.to_string())?;
         if !scan.incomplete.is_empty() || !scan.damaged.is_empty() {
-            self.resumed_watermark = None;
             self.coverage_complete.set(0.0);
-            self.caught_up_logged = false;
+            self.coverage_confirmed = false;
         }
         for (stride, reason) in &scan.damaged {
             self.record_damaged(*stride, reason);
@@ -621,21 +618,25 @@ impl DensificationPass {
         let Some(candidate) = candidate else {
             return;
         };
+        let next = DensificationWatermark {
+            through: candidate,
+            complete: self.coverage_confirmed || (now && self.damaged_floor.is_none()),
+        };
         if self
             .watermark
-            .is_some_and(|watermark| watermark >= candidate)
+            .is_some_and(|watermark| watermark.through > candidate || watermark == next)
             || (!now && self.last_watermark_write.elapsed() < WATERMARK_WRITE_INTERVAL)
         {
             return;
         }
         let watermark_file = self.watermark_file.clone();
-        let written = tokio::task::spawn_blocking(move || watermark_file.write(candidate))
+        let written = tokio::task::spawn_blocking(move || watermark_file.write(next))
             .await
             .map_err(|error| error.to_string())
             .and_then(|written| written.map_err(|error| error.to_string()));
         match written {
             Ok(()) => {
-                self.watermark = Some(candidate);
+                self.watermark = Some(next);
                 self.last_watermark_write = Instant::now();
                 metrics::gauge!("zinder_ingest_tree_state_densification_watermark_height")
                     .set(f64::from(candidate.value()));
@@ -654,12 +655,12 @@ impl DensificationPass {
             self.predecessor_height,
             self.scan_from,
             self.damaged_floor,
-            self.watermark,
+            self.watermark
+                .filter(|watermark| watermark.complete)
+                .map(|watermark| watermark.through),
         );
         self.coverage_complete.set(f64::from(u8::from(covered)));
-        let already_logged = std::mem::replace(&mut self.caught_up_logged, covered);
-        let resumed_coverage = self.resumed_watermark.take() == Some(self.scan_from);
-        if !covered || already_logged || resumed_coverage {
+        if !covered || std::mem::replace(&mut self.coverage_confirmed, true) {
             return;
         }
         tracing::info!(
@@ -696,6 +697,12 @@ struct WatermarkFile {
     selection: TreeStateCheckpointSelection,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct DensificationWatermark {
+    through: BlockHeight,
+    complete: bool,
+}
+
 #[derive(serde::Deserialize, serde::Serialize)]
 struct WatermarkRecord {
     version: u32,
@@ -704,6 +711,8 @@ struct WatermarkRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     commitment_budget: Option<u32>,
     through_height: u32,
+    #[serde(default)]
+    complete: bool,
 }
 
 impl WatermarkFile {
@@ -732,20 +741,20 @@ impl WatermarkFile {
         }
     }
 
-    /// Returns the recorded height when it was made for this store and
+    /// Returns the recorded progress when it was made for this store and
     /// selection and the stride that ends at it still satisfies the
     /// selection in the stored rows.
     fn verified(
         &self,
         secondary: &RocksDbCanonicalSecondary,
-    ) -> Result<Option<BlockHeight>, CanonicalStoreError> {
+    ) -> Result<Option<DensificationWatermark>, CanonicalStoreError> {
         let Ok(encoded) = std::fs::read(&self.path) else {
             return Ok(None);
         };
         let Some((selection, commitment_budget)) = self.selection_fields() else {
             return Ok(None);
         };
-        let Some(height) = serde_json::from_slice::<WatermarkRecord>(&encoded)
+        let Some(record) = serde_json::from_slice::<WatermarkRecord>(&encoded)
             .ok()
             .filter(|record| {
                 record.version == WATERMARK_VERSION
@@ -753,11 +762,11 @@ impl WatermarkFile {
                     && record.selection == selection
                     && record.commitment_budget == commitment_budget
             })
-            .map(|record| BlockHeight::new(record.through_height))
         else {
             self.log_discarded("it was recorded for another store or selection");
             return Ok(None);
         };
+        let height = BlockHeight::new(record.through_height);
         let satisfied = height.value().is_multiple_of(TREE_STATE_CHECKPOINT_STRIDE)
             && height.value() > 0
             && match secondary.tree_state_stride_satisfied(height, self.selection) {
@@ -775,7 +784,10 @@ impl WatermarkFile {
             through_height = height.value(),
             "tree-state densification resumes from its recorded progress"
         );
-        Ok(Some(height))
+        Ok(Some(DensificationWatermark {
+            through: height,
+            complete: record.complete,
+        }))
     }
 
     fn log_discarded(&self, reason: &'static str) {
@@ -788,8 +800,8 @@ impl WatermarkFile {
         );
     }
 
-    /// Replaces the file atomically with `height`.
-    fn write(&self, height: BlockHeight) -> std::io::Result<()> {
+    /// Replaces the file atomically with the latest progress and completion flag.
+    fn write(&self, watermark: DensificationWatermark) -> std::io::Result<()> {
         let Some((selection, commitment_budget)) = self.selection_fields() else {
             return Ok(());
         };
@@ -800,7 +812,8 @@ impl WatermarkFile {
                 construction_manifest_sha256: self.construction_manifest_sha256.clone(),
                 selection,
                 commitment_budget,
-                through_height: height.value(),
+                through_height: watermark.through.value(),
+                complete: watermark.complete,
             },
         )
     }

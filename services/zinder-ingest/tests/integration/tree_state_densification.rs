@@ -392,12 +392,7 @@ async fn coverage_reports_completion_resume_and_newly_settled_work() -> eyre::Re
     eyre::ensure!(commits.lock().is_empty());
     assert_completion_events(&logs, &[("300", "360")])?;
 
-    harness
-        .fixture
-        .lock()
-        .as_mut()
-        .ok_or_else(|| eyre::eyre!("the canonical fixture was closed"))?
-        .append_settled_blocks(&harness.chain)?;
+    harness.append_settled_fixture_blocks()?;
     tokio::time::advance(Duration::from_mins(5)).await;
     expect_coverage(&mut observed, 0.0).await?;
     expect_coverage(&mut observed, 1.0).await?;
@@ -406,6 +401,43 @@ async fn coverage_reports_completion_resume_and_newly_settled_work() -> eyre::Re
     eyre::ensure!(commits.lock().len() == 1);
     eyre::ensure!(harness.watermark()?["through_height"] == 400);
     assert_completion_events(&logs, &[("300", "360"), ("400", "400")])?;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_extends_confirmed_coverage_without_a_new_event() -> eyre::Result<()> {
+    let harness = Harness::publish_with_coverage(
+        &ChainFixture::new(Network::ZcashRegtest).extend_blocks(400),
+        None,
+        Some(EVERY_BLOCK),
+    )?;
+    let (updates, mut observed) = mpsc::unbounded_channel();
+    let recorder = CoverageRecorder(Arc::new(CoverageGauge(updates)));
+    let _metrics = metrics::set_default_local_recorder(&recorder);
+    let logs = LogCapture::install_for_target("zinder::ingest");
+
+    let cancel = CancellationToken::new();
+    let (initial, commits) = harness.start_pass(EVERY_BLOCK, &Hooks::default(), &cancel)?;
+    expect_coverage(&mut observed, 0.0).await?;
+    expect_coverage(&mut observed, 1.0).await?;
+    cancel.cancel();
+    initial.await?;
+    eyre::ensure!(commits.lock().is_empty());
+    let watermark = harness.watermark()?;
+    eyre::ensure!(watermark["through_height"] == 300 && watermark["complete"] == true);
+    assert_completion_events(&logs, &[("300", "360")])?;
+    harness.append_settled_fixture_blocks()?;
+
+    let cancel = CancellationToken::new();
+    let (resumed, commits) = harness.start_pass(EVERY_BLOCK, &Hooks::default(), &cancel)?;
+    expect_coverage(&mut observed, 0.0).await?;
+    expect_coverage(&mut observed, 1.0).await?;
+    cancel.cancel();
+    resumed.await?;
+    eyre::ensure!(commits.lock().is_empty());
+    let watermark = harness.watermark()?;
+    eyre::ensure!(watermark["through_height"] == 400 && watermark["complete"] == true);
+    assert_completion_events(&logs, &[("300", "360")])?;
     Ok(())
 }
 
@@ -1203,6 +1235,14 @@ impl Harness {
             expected,
             secondary_root: tempfile::tempdir()?,
         })
+    }
+
+    fn append_settled_fixture_blocks(&self) -> eyre::Result<()> {
+        self.fixture
+            .lock()
+            .as_mut()
+            .ok_or_else(|| eyre::eyre!("the canonical fixture was closed"))?
+            .append_settled_blocks(&self.chain)
     }
 
     fn with_primary<T>(
