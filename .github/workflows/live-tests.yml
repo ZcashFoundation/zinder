@@ -333,10 +333,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      # Fails once, before any build, and names each missing repository secret.
-      # Only the node address is always required. The auth method defaults to
-      # none, so the username and password are required only for basic auth.
-      # The step reports secret names, never their values.
+      # Fails once, before any build, and names every secret that is missing or
+      # blank. The node address is always required. The auth method defaults to
+      # none when no credential is set, so the username and password are
+      # required only for basic auth, and an explicit method is required when
+      # either is set. Blank means empty or whitespace only, as in the node
+      # target resolver. The step reports setting names, never values.
       - name: Check the hosted Testnet node secrets
         env:
           NODE_JSON_RPC_ADDR: ${{ secrets.NODE_TESTNET_JSON_RPC_ADDR }}
@@ -344,21 +346,34 @@ jobs:
           NODE_AUTH_USERNAME: ${{ secrets.NODE_TESTNET_AUTH_USERNAME }}
           NODE_AUTH_PASSWORD: ${{ secrets.NODE_TESTNET_AUTH_PASSWORD }}
         run: |
-          missing=()
-          [[ -n "${NODE_JSON_RPC_ADDR}" ]] || missing+=(NODE_TESTNET_JSON_RPC_ADDR)
+          problems=()
+          is_blank() { [[ -z "${1//[[:space:]]/}" ]]; }
+          if is_blank "${NODE_JSON_RPC_ADDR}"; then
+            problems+=("NODE_TESTNET_JSON_RPC_ADDR is empty or blank")
+          fi
           case "${NODE_AUTH_METHOD:-none}" in
-            none) ;;
+            none)
+              if [[ -z "${NODE_AUTH_METHOD}" && ( -n "${NODE_AUTH_USERNAME}" || -n "${NODE_AUTH_PASSWORD}" ) ]]; then
+                problems+=("NODE_TESTNET_AUTH_METHOD is empty but credentials are set; set it to basic, or to none to ignore them")
+              fi
+              ;;
             basic)
-              [[ -n "${NODE_AUTH_USERNAME}" ]] || missing+=(NODE_TESTNET_AUTH_USERNAME)
-              [[ -n "${NODE_AUTH_PASSWORD}" ]] || missing+=(NODE_TESTNET_AUTH_PASSWORD)
+              if is_blank "${NODE_AUTH_USERNAME}"; then
+                problems+=("NODE_TESTNET_AUTH_USERNAME is empty or blank")
+              fi
+              if is_blank "${NODE_AUTH_PASSWORD}"; then
+                problems+=("NODE_TESTNET_AUTH_PASSWORD is empty or blank")
+              fi
               ;;
             *)
-              echo "::error::NODE_TESTNET_AUTH_METHOD must be empty, none, or basic"
-              exit 1
+              problems+=("NODE_TESTNET_AUTH_METHOD must be empty, none, or basic")
               ;;
           esac
-          if (( ${#missing[@]} > 0 )); then
-            echo "::error::The live testnet job needs these repository secrets, which are empty or unset: ${missing[*]}. A maintainer sets them under Settings > Secrets and variables > Actions."
+          for problem in "${problems[@]}"; do
+            echo "::error::${problem}"
+          done
+          if (( ${#problems[@]} > 0 )); then
+            echo "::error::A maintainer sets the NODE_TESTNET_* repository secrets under Settings > Secrets and variables > Actions."
             exit 1
           fi
 
