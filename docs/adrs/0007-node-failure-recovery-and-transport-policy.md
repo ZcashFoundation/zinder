@@ -75,7 +75,6 @@ Public listeners accept clients Zinder does not control. Slow or oversized reque
 ## Revision history
 
 - 2026-11-29. Decision 11 replaces the park until restart with a hold that resumes only on current passing evidence, and bounds the archive-sample reuse to one interval from the sample.
-
 - 2026-11-29. Decision 11 describes the implemented continuous admission: checks at startup against the window the writer opens with, at every switch, after every failed read, once per health poll interval, and before every commit; and a park on a shortfall while readers keep serving. Decision 5 admits pruned live-follow candidates that pass it.
 - 2026-11-29. Decisions 9 and 10 describe the implemented public listener TLS policy.
 - 2026-11-28. Ratified construction failover to `[node_fallbacks.N]` archive (`pruned: false`) standbys holding `build_tip` in Decision 5 while aligning Decision 1 and retaining Decision 11's recovery-interval rules for live-follow candidates (pending [#302](https://github.com/ZcashFoundation/zinder/issues/302)); updated Decision 9 for `*_path`/`*_pem` TLS config and recorded the ratified public-listener PEM TLS + `allow_public_bind` contract in Decisions 9 and 10 (pending [#300](https://github.com/ZcashFoundation/zinder/issues/300)).

@@ -1202,9 +1202,9 @@ impl RetainedHistoryCheck {
     /// it commits. Only an append within the archive reuse window skips it.
     fn checks_before_commit(&self, replacement: bool) -> bool {
         replacement
-            || !self
+            || self
                 .archive_until
-                .is_some_and(|until| tokio::time::Instant::now() < until)
+                .is_none_or(|until| tokio::time::Instant::now() >= until)
     }
 
     fn passed(&mut self, sample: PassedSample) {
