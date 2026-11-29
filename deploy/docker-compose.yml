@@ -107,10 +107,10 @@ services:
       - "127.0.0.1:${DEPLOY_CIPHERSCAN_HOST_PORT:-9070}:9070"
       - "127.0.0.1:${DEPLOY_SERVE_OPS_HOST_PORT:-9108}:9108"
     healthcheck:
-      test: ["CMD", "/usr/local/bin/zinder", "healthcheck", "--addr", "127.0.0.1:9105"]
+      test: ["CMD", "/usr/local/bin/zinder", "healthcheck", "--ready", "--addr", "127.0.0.1:9105"]
       interval: 30s
       timeout: 5s
-      start_period: 10s
+      start_period: ${DEPLOY_INDEX_HEALTH_START_PERIOD:-24h}
       retries: 3
 
   zinder-serve:

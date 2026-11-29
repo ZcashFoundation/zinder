@@ -199,7 +199,9 @@ This quickstart runs Zinder on Testnet beside a Zebra node from the [Z3 stack](h
      -f deploy/docker-compose.yml up -d --no-build
    ```
 
-   Compose runs `state-init` (setting `/var/lib/zinder` ownership to `10001:10001` while keeping `/var/lib/zinder/canonical` and `/var/lib/zinder/wallet` absent until writers publish them), starts `zinder-index`, and starts `zinder-serve --readers-only` sharing its volume and network namespace.
+   Compose runs `state-init` to set `/var/lib/zinder` ownership to `10001:10001`, then starts `zinder-index`. The index health check probes `/readyz`. Once the writers report ready, Compose starts `zinder-serve --readers-only` in the shared volume and network namespace. See [Initial sync](initial-sync.md#start-and-watch-the-sync) for the order in which the supervisor starts individual roles.
+
+   The index health check allows 24 hours for first startup by default. Set `DEPLOY_INDEX_HEALTH_START_PERIOD` in the Compose env file if your build needs more time. If Compose exits because the index is still syncing, leave `zinder-index` running, wait for its `/readyz` to return HTTP 200, then rerun the same `up` command to start the readers.
 
 5. Check `/healthz` and `/readyz` on `zinder-index` and `zinder-serve` (`{"status":"ready",...}` once serving, or HTTP 503 while syncing):
 

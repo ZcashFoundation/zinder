@@ -1,9 +1,9 @@
-use std::{fs, path::Path, sync::Arc};
+use std::{fs, io, path::Path, sync::Arc};
 
 use parking_lot::Mutex;
 use rust_rocksdb::{
-    Cache, ColumnFamilyDescriptor, DB, DBCompressionType, IteratorMode, Options, WriteBatch,
-    WriteOptions, checkpoint::Checkpoint,
+    Cache, ColumnFamilyDescriptor, DB, DBCompressionType, ErrorKind, IteratorMode, Options,
+    WriteBatch, WriteOptions, checkpoint::Checkpoint,
 };
 use zinder_core::{
     BlockHeight, BlockId, CanonicalHistoryBounds, Network, NetworkUpgradeActivations,
@@ -960,21 +960,15 @@ impl RocksDbCanonicalStore {
         if !exists {
             return Ok(None);
         }
-        let mut column_families = DB::list_cf(&Options::default(), path).map_err(|source| {
-            CanonicalStoreError::admission(
-                path,
-                format!("column-family discovery failed: {source}"),
-            )
-        })?;
+        let mut column_families = DB::list_cf(&Options::default(), path)
+            .map_err(|source| ready_summary_open_error(path, "column-family discovery", source))?;
         validate_exact_column_families(path, &mut column_families)?;
         let bounded_open = open_bounded_rocksdb_read_only_probe(
             path,
             &column_families,
             RocksDbResourceBudget::read_only_probe_defaults(),
         )
-        .map_err(|source| {
-            CanonicalStoreError::admission(path, format!("read-only open failed: {source}"))
-        })?;
+        .map_err(|source| ready_summary_open_error(path, "read-only open", source))?;
         let db = &bounded_open.db;
         let encoded_control = db
             .get(STORE_CONTROL_KEY)
@@ -1573,6 +1567,25 @@ fn store_control_iteration_error(path: &Path, source: rust_rocksdb::Error) -> Ca
     CanonicalStoreError::admission(path, format!("store-control iteration failed: {source}"))
 }
 
+fn ready_summary_open_error(
+    path: &Path,
+    operation: &'static str,
+    source: rust_rocksdb::Error,
+) -> CanonicalStoreError {
+    if crate::is_missing_table_file_error(&source) {
+        return CanonicalStoreError::RocksDbOperation { operation, source };
+    }
+    if matches!(source.kind(), ErrorKind::NotFound | ErrorKind::IOError)
+        && path.try_exists().is_ok_and(|exists| !exists)
+    {
+        return CanonicalStoreError::PathUnavailable {
+            path: path.to_path_buf(),
+            source: io::Error::new(io::ErrorKind::NotFound, source),
+        };
+    }
+    CanonicalStoreError::admission(path, format!("{operation} failed: {source}"))
+}
+
 pub(super) fn read_admitted_schedule(
     db: &DB,
     path: &Path,
@@ -2045,6 +2058,24 @@ mod tests {
         assert!(matches!(
             error,
             CanonicalStoreError::AdmissionRefused { .. }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn ready_summary_open_error_preserves_concurrent_path_disappearance()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = TempDir::new()?;
+        let path = directory.path().to_path_buf();
+        directory.close()?;
+        let source = DB::list_cf(&Options::default(), &path)
+            .err()
+            .ok_or("column-family discovery must fail after the path disappears")?;
+        let error = ready_summary_open_error(&path, "column-family discovery", source);
+        assert!(matches!(
+            error,
+            CanonicalStoreError::PathUnavailable { source, .. }
+                if source.kind() == io::ErrorKind::NotFound
         ));
         Ok(())
     }

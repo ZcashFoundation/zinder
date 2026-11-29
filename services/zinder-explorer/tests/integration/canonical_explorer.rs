@@ -13,7 +13,8 @@ use tempfile::TempDir;
 use tokio::{net::TcpListener, task::JoinHandle};
 use tokio_stream::wrappers::TcpListenerStream;
 use tokio_util::sync::CancellationToken;
-use tonic::{Code, transport::Server};
+use tonic::{Code, Status, transport::Server};
+use tonic_types::StatusExt as _;
 use zebra_chain::serialization::{ZcashDeserialize as _, ZcashSerialize as _};
 use zebra_chain::transaction::Transaction as ZebraTransaction;
 use zinder_core::wire::{encode_rpc_block_hash_hex, encode_rpc_transaction_id_hex};
@@ -39,6 +40,7 @@ use zinder_materialized_views::{
     ConventionalFeeDistributionConsumer, MaterializedViewStore, MaterializedViewStoreOptions,
     TransparentSpendFacts,
 };
+use zinder_proto::ZINDER_ERROR_DOMAIN;
 use zinder_proto::capabilities::{
     EXPLORER_BLOCK_FINAL_NOTE_COMMITMENT_ROOTS_V1, EXPLORER_BLOCK_PRODUCTION_SERIES_V2,
     EXPLORER_BLOCK_PRODUCTION_TIME_RANGE_V1, EXPLORER_BLOCK_TRANSACTIONS_V2,
@@ -48,11 +50,15 @@ use zinder_proto::capabilities::{
 };
 use zinder_proto::v1::explorer::{
     BlockDetailRequest, BlockProductionInTimeRangeRequest, BlockProductionSeriesRequest,
-    CommitmentRootSearchRequest, DisplacedBlockDetailRequest, DisplacedBlockHistoryRequest,
-    PaidFeeDistributionRequest, ServerInfoRequest, TransactionDetailRequest,
-    TransactionHistoryRequest, block_detail_request, explorer_query_client::ExplorerQueryClient,
+    BlockSummariesInRangeRequest, CommitmentRootSearchRequest, DisplacedBlockDetailRequest,
+    DisplacedBlockHistoryRequest, ExplorerFreshness, PaidFeeDistributionRequest, ServerInfoRequest,
+    TransactionDetailRequest, TransactionHistoryRequest, TransparentAddressDeltasRequest,
+    block_detail_request, explorer_query_client::ExplorerQueryClient,
 };
-use zinder_proto::v1::wallet::wallet_query_server::WalletQueryServer;
+use zinder_proto::v1::ops::ErrorReason;
+use zinder_proto::v1::wallet::{
+    AddressLookup, address_lookup, wallet_query_server::WalletQueryServer,
+};
 use zinder_query::{
     AdmittedIngestControl, RocksDbCanonicalReader, RocksDbWalletReader, WalletEndpointMetadata,
     WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
@@ -68,6 +74,8 @@ use zinder_testkit::{
     IngestControlFixture, WalletServingStoreFixture,
     open_test_materialized_view_store_for_canonical, sample_regtest_upgrade_activations,
 };
+
+mod retained_epoch;
 
 const TEST_REORG_WINDOW: u32 = 4;
 const TEST_BITS: u32 = 0x200f_0f0f;
@@ -1031,6 +1039,25 @@ async fn spawn_wallet_server(
     mut wallet_fixture: WalletServingStoreFixture,
 ) -> Result<(ServerHandle, WalletServerFixtures)> {
     let (canonical, wallet) = wallet_fixture.take_readers()?;
+    let serving_pair = Arc::new(WalletServingReadPair::new(
+        Arc::new(RocksDbCanonicalReader::new(canonical)?),
+        Arc::new(RocksDbWalletReader::new(wallet)),
+    )?);
+    let (server, ingest_control) =
+        serve_wallet_slot(WalletServingPairSlot::new(serving_pair)).await?;
+    Ok((
+        server,
+        WalletServerFixtures {
+            _wallet_fixture: wallet_fixture,
+            _ingest_control: ingest_control,
+        },
+    ))
+}
+
+/// Serves `WalletQuery` over `slot` beside an admitted ingest-control fixture.
+async fn serve_wallet_slot(
+    slot: WalletServingPairSlot,
+) -> Result<(ServerHandle, IngestControlFixture)> {
     let ingest_control_fixture = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
     let ingest_control = AdmittedIngestControl::connect(
         ingest_control_fixture.endpoint(),
@@ -1038,14 +1065,7 @@ async fn spawn_wallet_server(
         Network::ZcashRegtest,
     )
     .await?;
-    let serving_pair = Arc::new(WalletServingReadPair::new(
-        Arc::new(RocksDbCanonicalReader::new(canonical)?),
-        Arc::new(RocksDbWalletReader::new(wallet)),
-    )?);
-    let query = WalletServingQuery::from_admitted_native_serving_pair(
-        WalletServingPairSlot::new(serving_pair),
-        ingest_control,
-    );
+    let query = WalletServingQuery::from_admitted_native_serving_pair(slot, ingest_control);
     let adapter = WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default());
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -1060,13 +1080,7 @@ async fn spawn_wallet_server(
             )
             .await
     });
-    Ok((
-        ServerHandle { addr, cancel, task },
-        WalletServerFixtures {
-            _wallet_fixture: wallet_fixture,
-            _ingest_control: ingest_control_fixture,
-        },
-    ))
+    Ok((ServerHandle { addr, cancel, task }, ingest_control_fixture))
 }
 
 async fn spawn_explorer_server(
@@ -1470,6 +1484,142 @@ async fn explorer_canonical_rpcs_and_paid_fee_unserved_end_to_end() -> Result<()
     assert_commitment_root_search_rpc(&mut client, &fixture).await?;
     assert_displaced_block_rpcs(&mut client, &fixture).await?;
     assert_intrinsic_value_balances_rpcs(&mut client, &fixture).await?;
+
+    explorer_server.shutdown().await?;
+    wallet_server.shutdown().await?;
+    Ok(())
+}
+
+/// Freshness epochs of every wallet-composed block and delta read at one pin.
+async fn epoch_pinned_read_epochs(
+    client: &mut ExplorerQueryClient<AuthenticatedChannel>,
+    fixture: &ChainFixtureBundle,
+    at_epoch_id: Option<u64>,
+) -> Vec<(&'static str, std::result::Result<Option<u64>, Status>)> {
+    let script_hash: [u8; 32] = Sha256::digest(&fixture.tx_b1_script).into();
+    vec![
+        (
+            "BlockDetail by height",
+            client
+                .block_detail(BlockDetailRequest {
+                    selector: Some(block_detail_request::Selector::BlockHeight(2)),
+                    at_epoch_id,
+                })
+                .await
+                .map(|response| freshness_epoch_id(response.into_inner().freshness.as_ref())),
+        ),
+        (
+            "BlockDetail by hash",
+            client
+                .block_detail(BlockDetailRequest {
+                    selector: Some(block_detail_request::Selector::BlockHash(
+                        encode_rpc_block_hash_hex(fixture.b2_new_hash),
+                    )),
+                    at_epoch_id,
+                })
+                .await
+                .map(|response| freshness_epoch_id(response.into_inner().freshness.as_ref())),
+        ),
+        (
+            "BlockSummariesInRange",
+            client
+                .block_summaries_in_range(BlockSummariesInRangeRequest {
+                    start_height: 1,
+                    end_height: 3,
+                    at_epoch_id,
+                })
+                .await
+                .map(|response| freshness_epoch_id(response.into_inner().freshness.as_ref())),
+        ),
+        (
+            "TransparentAddressDeltas",
+            client
+                .transparent_address_deltas(TransparentAddressDeltasRequest {
+                    address: Some(AddressLookup {
+                        selector: Some(address_lookup::Selector::ScriptHash(script_hash.to_vec())),
+                    }),
+                    start_height: 0,
+                    end_height: 3,
+                    max_entries: 0,
+                    from_cursor: Vec::new(),
+                    at_epoch_id,
+                })
+                .await
+                .map(|response| freshness_epoch_id(response.into_inner().freshness.as_ref())),
+        ),
+    ]
+}
+
+fn freshness_epoch_id(freshness: Option<&ExplorerFreshness>) -> Option<u64> {
+    freshness
+        .and_then(|freshness| freshness.chain_view.as_ref())
+        .and_then(|chain_view| chain_view.chain_epoch.as_ref())
+        .map(|chain_epoch| chain_epoch.chain_epoch_id)
+}
+
+fn error_reason(status: &Status) -> Option<(String, String)> {
+    status
+        .get_error_details()
+        .error_info()
+        .map(|detail| (detail.domain.clone(), detail.reason.clone()))
+}
+
+#[tokio::test]
+async fn block_and_delta_reads_answer_at_the_pinned_epoch_or_reject_the_pin() -> Result<()> {
+    let mut fixture = setup_canonical_chain_fixture()?;
+    let wallet_fixture = fixture
+        .wallet_fixture
+        .take()
+        .ok_or_else(|| eyre!("missing wallet fixture"))?;
+    let (wallet_server, _wallet_fixtures) = spawn_wallet_server(wallet_fixture).await?;
+    let explorer_adapter = ExplorerQueryGrpcAdapter::new(ExplorerServerInfoSettings {
+        network: Network::ZcashRegtest,
+    })
+    .with_materialized_view_store(fixture.mv_secondary.clone())
+    .with_wallet_query_endpoint(format!("http://{}", wallet_server.addr));
+    let (explorer_server, mut client) = spawn_explorer_server(explorer_adapter).await?;
+
+    let unpinned = epoch_pinned_read_epochs(&mut client, &fixture, None).await;
+    let current_epoch_id = match unpinned.first() {
+        Some((_, Ok(Some(epoch_id)))) => *epoch_id,
+        other => return Err(eyre!("unpinned BlockDetail carried no epoch: {other:?}")),
+    };
+    for pin in [None, Some(current_epoch_id)] {
+        for (method, read) in epoch_pinned_read_epochs(&mut client, &fixture, pin).await {
+            let epoch_id = read.map_err(|status| eyre!("{method} at pin {pin:?}: {status}"))?;
+            assert_eq!(
+                epoch_id,
+                Some(current_epoch_id),
+                "{method} at pin {pin:?} must report the epoch that served it"
+            );
+        }
+    }
+
+    let unknown_epoch_id = current_epoch_id
+        .checked_add(1)
+        .ok_or_else(|| eyre!("epoch id overflow"))?;
+    for (method, read) in
+        epoch_pinned_read_epochs(&mut client, &fixture, Some(unknown_epoch_id)).await
+    {
+        let status = read
+            .err()
+            .ok_or_else(|| eyre!("{method} must reject the unknown epoch {unknown_epoch_id}"))?;
+        assert_eq!(
+            status.code(),
+            Code::FailedPrecondition,
+            "{method}: {status}"
+        );
+        assert_eq!(
+            error_reason(&status),
+            Some((
+                ZINDER_ERROR_DOMAIN.to_owned(),
+                ErrorReason::ChainEpochPinUnavailable
+                    .as_str_name()
+                    .to_owned(),
+            )),
+            "{method}: {status}"
+        );
+    }
 
     explorer_server.shutdown().await?;
     wallet_server.shutdown().await?;

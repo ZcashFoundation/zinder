@@ -1,0 +1,7 @@
+kind: fixed
+body: Zinder waits for wallet projection readiness before starting wallet readers. In Compose, the reader container starts after the index supervisor reports ready, avoiding reader restarts during initial construction.
+time: 2026-11-29T07:58:03.2490437Z
+custom:
+    Bump: patch
+    PR: "787"
+    Upgrade: compatible

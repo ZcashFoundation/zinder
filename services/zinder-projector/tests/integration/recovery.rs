@@ -174,7 +174,14 @@ async fn capture_with_owner(
         command
             .env("ZINDER_NODE__JSON_RPC_ADDR", "http://127.0.0.1:18232")
             .env("ZINDER_WALLET_SERVING__LIGHTWALLETD", "true")
-            .args(["--config", "projector.toml", "backup", "--archive"])
+            .args([
+                "--config",
+                "projector.toml",
+                "backup",
+                "--copy-workers",
+                "3",
+                "--archive",
+            ])
             .arg(archive);
         command
     };
@@ -207,7 +214,7 @@ async fn verify_and_restore_offline(root: &Path, archive: &Path, pin: &str) -> R
                 ])
                 .arg(archive);
             if let Some(path) = into {
-                command.arg("--into").arg(path);
+                command.args(["--copy-workers", "3", "--into"]).arg(path);
             }
             command
         };
@@ -217,10 +224,62 @@ async fn verify_and_restore_offline(root: &Path, archive: &Path, pin: &str) -> R
         assert!(String::from_utf8(bad.stderr)?.contains("trusted digest"));
         assert_insufficient_sort_memory(command(pin)).await?;
         assert!(!destination.exists());
+        #[cfg(target_os = "linux")]
+        if into.is_some() {
+            assert_interrupted_copy_is_unpublished(root, &destination, &command(pin)).await?;
+        }
         assert_eq!(receipt(&mut command(pin)).await?, pin);
     }
     assert!(destination.join("canonical/CURRENT").is_file());
     assert!(destination.join("wallet/CURRENT").is_file());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn assert_interrupted_copy_is_unpublished(
+    root: &Path,
+    destination: &Path,
+    restore: &Command,
+) -> Result<()> {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    let restore = restore.as_std();
+    let output = timeout(
+        WAIT,
+        Command::new("/bin/sh")
+            .args([
+                "-c",
+                "ulimit -c 0 && ulimit -f 1 && exec \"$@\"",
+                "interrupted-restore",
+            ])
+            .arg(restore.get_program())
+            .args(restore.get_args())
+            .current_dir(root)
+            .env_clear()
+            .env("TOKIO_WORKER_THREADS", "2")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await??;
+    assert_eq!(
+        output.status.signal(),
+        Some(rustix::process::Signal::XFSZ.as_raw()),
+        "{output:?}"
+    );
+    assert_eq!(output.stdout, b"");
+    assert!(!destination.exists());
+
+    let stage = fs::read_dir(root)?
+        .filter_map(std::result::Result::ok)
+        .find(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with(".zinder-restore-") && name.ends_with(".incomplete")
+        })
+        .ok_or_else(|| eyre::eyre!("interrupted restore did not leave a staging directory"))?;
+    let pair = stage.path().join("pair");
+    assert!(pair.join("canonical.rocksdb").is_dir());
+    assert!(!pair.join(RECOVERY_ARCHIVE_MANIFEST_FILE_NAME).exists());
     Ok(())
 }
 

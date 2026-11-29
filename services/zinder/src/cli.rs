@@ -7,9 +7,12 @@ use zinder_ingest::runtime::{
     IngestConfigOverrides,
     edge_snapshot::{BootstrapArgs, ExportArgs, SnapshotCommand},
 };
-use zinder_projector::runtime::{
-    config::ProjectorConfigOverrides,
-    recovery::{ArchiveArgs, RecoveryCommand, ValidationArgs},
+use zinder_projector::{
+    recovery_archive::RecoveryCopyWorkers,
+    runtime::{
+        config::ProjectorConfigOverrides,
+        recovery::{ArchiveArgs, RecoveryCommand, ValidationArgs},
+    },
 };
 use zinder_runtime::DeploymentProfile;
 
@@ -323,14 +326,24 @@ impl BackupArgs {
             BackupAction::Backup {
                 archive,
                 capture_timeout_seconds,
+                copy_workers,
                 validation,
             } => RecoveryCommand::Backup {
                 archive,
                 capture_timeout_seconds,
+                copy_workers,
                 validation,
             },
             BackupAction::Verify(args) => RecoveryCommand::Verify(args),
-            BackupAction::Restore { backup, into } => RecoveryCommand::Restore { backup, into },
+            BackupAction::Restore {
+                backup,
+                into,
+                copy_workers,
+            } => RecoveryCommand::Restore {
+                backup,
+                into,
+                copy_workers,
+            },
         };
         let overrides = ProjectorConfigOverrides {
             network: self.network,
@@ -356,6 +369,9 @@ pub enum BackupAction {
         /// Maximum seconds to wait for the capture receipt from projector owner control.
         #[arg(long, default_value = "3600", value_name = "SECONDS")]
         capture_timeout_seconds: NonZeroU32,
+        /// Number of files to copy at once (1-32). Defaults to available CPUs, capped at 8.
+        #[arg(long, default_value_t)]
+        copy_workers: RecoveryCopyWorkers,
         /// Bounded verification memory settings.
         #[command(flatten)]
         validation: ValidationArgs,
@@ -370,6 +386,9 @@ pub enum BackupAction {
         /// Fresh destination directory for restored canonical and wallet stores.
         #[arg(long)]
         into: PathBuf,
+        /// Number of files to copy at once (1-32). Defaults to available CPUs, capped at 8.
+        #[arg(long, default_value_t)]
+        copy_workers: RecoveryCopyWorkers,
     },
 }
 
