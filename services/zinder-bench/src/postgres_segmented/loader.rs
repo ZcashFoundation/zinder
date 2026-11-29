@@ -1082,6 +1082,22 @@ async fn copy_transaction_locations(
     Ok(())
 }
 
+/// Inserts the subtree roots a fixture recorded, in one transaction.
+pub async fn insert_subtree_roots(
+    client: &mut Client,
+    schema: &str,
+    subtree_roots: &[SubtreeRootArtifact],
+) -> Result<(), BenchError> {
+    let txn = client
+        .transaction()
+        .await
+        .map_err(|err| postgres_error("starting subtree_root insert", &err))?;
+    copy_subtree_roots(&txn, schema, subtree_roots).await?;
+    txn.commit()
+        .await
+        .map_err(|err| postgres_error("committing subtree_root insert", &err))
+}
+
 async fn copy_subtree_roots(
     txn: &Transaction<'_>,
     schema: &str,
@@ -1570,12 +1586,20 @@ async fn insert_single_wallet_delta(
     Ok(())
 }
 
-/// Marks `schema_meta.completed = TRUE` once all bulk, tip-follow, and sealing phases finish.
-pub async fn mark_schema_completed(client: &Client, schema_name: &str) -> Result<(), BenchError> {
+/// Marks `schema_meta.completed = TRUE` once all bulk, tip-follow, and sealing
+/// phases finish, recording `expected_sequence_digest_hex` as the digest of
+/// the whole persisted chain.
+pub async fn mark_schema_completed(
+    client: &Client,
+    schema_name: &str,
+    expected_sequence_digest_hex: &str,
+) -> Result<(), BenchError> {
     let rows = client
         .execute(
-            &format!("UPDATE {schema_name}.schema_meta SET completed = TRUE WHERE singleton"),
-            &[],
+            &format!(
+                "UPDATE {schema_name}.schema_meta SET completed = TRUE, expected_sequence_digest = $1 WHERE singleton"
+            ),
+            &[&expected_sequence_digest_hex],
         )
         .await
         .map_err(|err| postgres_error("marking schema_meta.completed", &err))?;

@@ -1,0 +1,579 @@
+//! Attaches a tip-follow run to a schema that an earlier build run completed.
+//!
+//! A build run with `--tip-follow-blocks 0` leaves a completed schema whose
+//! `schema_meta` names the build fixture manifest digest, tip, and sequence
+//! digest. An attach run replays a separate tip fixture that starts at the
+//! next height. It refuses any schema that is not that exact, unused build,
+//! reloads the writer state from the database (live-tail blocks, unspent
+//! wallet outputs, row totals, and the writer fence), and seeds the commitment
+//! trees from the tip fixture's authenticated predecessor checkpoint, which
+//! must equal the frontiers the build stored at its tip.
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use tokio_postgres::Client;
+use zinder_core::{
+    BlockHash, BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest,
+    CanonicalBlockFactsSequenceDigestVersion, CommitmentTreeAccumulator, CommitmentTreeCheckpoint,
+    CommitmentTreeFrontier, Network, NetworkUpgradeActivations,
+    NetworkUpgradeActivationsFingerprintVersion, decode_canonical_block_replay,
+    wire::{decode_internal_block_hash, encode_internal_block_hash},
+};
+use zinder_ingest::CommitmentTreeSizes;
+use zinder_store::decode_compact_block_artifact;
+
+use crate::canonical_fixture_replay::CanonicalFixtureReplayPlan;
+use crate::error::BenchError;
+use crate::fixture::FixtureManifest;
+
+use super::database::{
+    candidate_error, connect_postgres, i64_to_u32, i64_to_u64, measure_wal_lsn, postgres_error,
+    read_server_settings, u32_to_i64, validate_required_posture,
+};
+use super::loader::{
+    BulkLoadTimings, BulkStreamOutcome, acquire_post_finalize_writer_term, insert_subtree_roots,
+};
+use super::preparation::{
+    CheckpointPolicy, PersistedChainTotals, StreamingPrepareState, raw_block_transaction_slices,
+};
+use super::schema::{
+    BENCHMARK_LEASE_DURATION_MS, POSTGRES_SEGMENTED_CONTRACT_IDENTITY,
+    POSTGRES_SEGMENTED_SCHEMA_VERSION,
+};
+use super::segment_builder::PreparedSegmentedBlock;
+use super::wallet_projection::ProvisionalWalletProjection;
+use super::{BulkSessionOutcome, PostgresSegmentedConfig, PreparedSourceInputs};
+
+/// The completed build an attach run continues.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AttachConfig {
+    /// Fixture directory the build run loaded.
+    pub build_fixture_directory: PathBuf,
+}
+
+/// Identity of the completed build an attach run continued.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AttachedBuildEvidence {
+    /// Build fixture manifest digest recorded in `schema_meta`.
+    pub build_fixture_manifest_sha256: String,
+    /// First height of the build.
+    pub build_first_height: BlockHeight,
+    /// Build tip height.
+    pub build_tip_height: BlockHeight,
+    /// Build tip hash.
+    pub build_tip_hash: BlockHash,
+    /// Build fixture sequence digest the attached chain resumed from.
+    pub build_sequence_digest_hex: String,
+    /// Blocks the build persisted.
+    pub build_block_count: u64,
+    /// Writer epoch the attach run acquired.
+    pub writer_epoch: i64,
+    /// Time spent verifying the schema and reloading writer state.
+    pub attach_duration: Duration,
+}
+
+/// Build fixture facts an attached schema must match.
+pub(super) struct BuildFixtureIdentity {
+    manifest_sha256: String,
+    first_height: BlockHeight,
+    tip: BlockId,
+    block_count: u64,
+    sequence_digest_hex: String,
+    sequence_prefix: CanonicalBlockFactsSequenceDigest,
+}
+
+impl BuildFixtureIdentity {
+    /// Reads the identity of the build fixture's manifest.
+    pub(super) fn read(manifest: &FixtureManifest) -> Result<Self, BenchError> {
+        let evidence = &manifest.canonical_block_facts_digest_evidence;
+        if evidence.sequence_digest_version
+            != CanonicalBlockFactsSequenceDigestVersion::CURRENT.value()
+        {
+            return Err(BenchError::fixture_format(
+                "build fixture sequence digest version differs from the current version",
+            ));
+        }
+        let digest_bytes: [u8; 32] = hex::decode(&evidence.sequence_digest_sha256)
+            .ok()
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or_else(|| {
+                BenchError::fixture_format("build fixture sequence digest is not 32-byte hex")
+            })?;
+        Ok(Self {
+            manifest_sha256: manifest.digest_sha256()?,
+            first_height: BlockHeight::new(manifest.from_height),
+            tip: manifest.tip_id()?,
+            block_count: u64::from(manifest.block_count),
+            sequence_digest_hex: evidence.sequence_digest_sha256.clone(),
+            sequence_prefix: CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
+                CanonicalBlockFactsSequenceDigestVersion::CURRENT,
+                evidence.block_count,
+                digest_bytes,
+            ),
+        })
+    }
+}
+
+/// Row totals and segment bounds an attached build already holds.
+struct PersistedBuildState {
+    totals: PersistedChainTotals,
+    subtree_roots: u64,
+    max_segment_bytes: u64,
+    tip_previous_hash: BlockHash,
+}
+
+/// Verifies that the configured schema is the completed build of
+/// `build_manifest`, reloads its writer state, and claims it for this run.
+pub(super) async fn attach_built_schema(
+    config: &PostgresSegmentedConfig,
+    prepared: &PreparedSourceInputs,
+    build_manifest: &FixtureManifest,
+) -> Result<(BulkSessionOutcome, AttachedBuildEvidence), BenchError> {
+    let started = Instant::now();
+    let build = BuildFixtureIdentity::read(build_manifest)?;
+    require_tip_fixture_continues_build(&prepared.manifest, build_manifest)?;
+    let activations = prepared.manifest.activations_typed()?;
+    let predecessor = read_tip_predecessor(config, prepared, &activations, &build)?;
+
+    let mut writer_conn =
+        connect_postgres(&config.database_url, "connecting postgres attach writer").await?;
+    let server_settings = read_server_settings(&writer_conn.client).await?;
+    validate_required_posture(&server_settings)?;
+    let schema = config.schema_name.as_str();
+    require_completed_build(&writer_conn.client, config, &build).await?;
+    require_tip_checkpoint(&writer_conn.client, schema, &build, &predecessor).await?;
+    let state = read_persisted_build_state(&writer_conn.client, schema, &build).await?;
+    let initial_tail = load_live_tail(
+        &writer_conn.client,
+        config,
+        prepared.network,
+        &activations,
+        &build,
+    )
+    .await?;
+    let wallet_projection =
+        ProvisionalWalletProjection::from_persisted(&writer_conn.client, schema).await?;
+
+    claim_build(&writer_conn.client, schema, &build).await?;
+    let writer_epoch = acquire_next_writer_term(&writer_conn.client, schema).await?;
+    let tip_subtree_roots = prepared.manifest.subtree_root_artifacts()?;
+    insert_subtree_roots(&mut writer_conn.client, schema, &tip_subtree_roots).await?;
+    let prepare_state = attached_prepare_state(config, activations, &build, &predecessor, &state)?;
+    let wal_after_attach = measure_wal_lsn(&writer_conn.client).await?;
+
+    let evidence = AttachedBuildEvidence {
+        build_fixture_manifest_sha256: build.manifest_sha256.clone(),
+        build_first_height: build.first_height,
+        build_tip_height: build.tip.height,
+        build_tip_hash: build.tip.hash,
+        build_sequence_digest_hex: build.sequence_digest_hex.clone(),
+        build_block_count: build.block_count,
+        writer_epoch,
+        attach_duration: started.elapsed(),
+    };
+    let session = BulkSessionOutcome {
+        writer_conn,
+        server_settings,
+        bulk_stream: BulkStreamOutcome {
+            timings: BulkLoadTimings::default(),
+            initial_tail,
+            initial_max_segment_bytes: state.max_segment_bytes,
+            writer_epoch,
+            prepare_state,
+            subtree_root_count: state
+                .subtree_roots
+                .saturating_add(u64::try_from(tip_subtree_roots.len()).unwrap_or(u64::MAX)),
+        },
+        wal_after_bulk: wal_after_attach,
+        bulk_wal_bytes: 0,
+        wallet_projection,
+        durable_checkpoint: (Duration::ZERO, false),
+    };
+    Ok((session, evidence))
+}
+
+fn require_tip_fixture_continues_build(
+    tip: &FixtureManifest,
+    build: &FixtureManifest,
+) -> Result<(), BenchError> {
+    let fingerprint_version = NetworkUpgradeActivationsFingerprintVersion::V1;
+    if tip.network_typed()? != build.network_typed()?
+        || tip.activations_typed()?.fingerprint(fingerprint_version)
+            != build.activations_typed()?.fingerprint(fingerprint_version)
+    {
+        return Err(BenchError::invalid_argument(
+            "the tip fixture and the build fixture differ in network or network upgrade activations",
+        ));
+    }
+    if build.to_height.checked_add(1) != Some(tip.from_height) {
+        return Err(BenchError::invalid_argument(format!(
+            "the tip fixture starts at height {}, not at {} after the build fixture tip",
+            tip.from_height,
+            u64::from(build.to_height) + 1
+        )));
+    }
+    Ok(())
+}
+
+/// Reads the tip fixture's authenticated predecessor checkpoint, which must
+/// name the build tip.
+fn read_tip_predecessor(
+    config: &PostgresSegmentedConfig,
+    prepared: &PreparedSourceInputs,
+    activations: &NetworkUpgradeActivations,
+    build: &BuildFixtureIdentity,
+) -> Result<CommitmentTreeCheckpoint, BenchError> {
+    let plan =
+        CanonicalFixtureReplayPlan::read(&config.fixture_directory, &prepared.manifest, activations)
+            .map_err(|err| {
+                BenchError::invalid_argument(format!(
+                    "an attach run seeds commitment trees from the tip fixture's canonical-replay-plan.json, written by capture-canonical-fixture-checkpoints: {err}"
+                ))
+            })?;
+    let predecessor = plan.history_predecessor_checkpoint()?;
+    if predecessor.block_id != build.tip {
+        return Err(BenchError::invalid_argument(
+            "the tip fixture's predecessor checkpoint is not the build fixture tip",
+        ));
+    }
+    Ok(predecessor)
+}
+
+async fn require_completed_build(
+    client: &Client,
+    config: &PostgresSegmentedConfig,
+    build: &BuildFixtureIdentity,
+) -> Result<(), BenchError> {
+    let schema = config.schema_name.as_str();
+    let exists: bool = client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1)",
+            &[&schema],
+        )
+        .await
+        .map_err(|err| postgres_error("checking attached schema", &err))?
+        .get(0);
+    if !exists {
+        return Err(candidate_error(format!(
+            "schema `{schema}` does not exist; run the build first"
+        )));
+    }
+    let meta = client
+        .query_one(
+            &format!(
+                "SELECT contract_identity, schema_version, full_blocks, max_segment_bytes,
+                        settled_segment_blocks, live_tail_max_blocks, completed, first_height,
+                        canonical_tip_height, canonical_tip_hash, expected_sequence_digest,
+                        fixture_manifest_sha256
+                 FROM {schema}.schema_meta WHERE singleton"
+            ),
+            &[],
+        )
+        .await
+        .map_err(|err| postgres_error("reading attached schema_meta", &err))?;
+    require_matching_layout(&meta, config)?;
+    require_matching_build(&meta, build)
+}
+
+fn require_matching_layout(
+    meta: &tokio_postgres::Row,
+    config: &PostgresSegmentedConfig,
+) -> Result<(), BenchError> {
+    let identity: String = meta.get(0);
+    let schema_version: i32 = meta.get(1);
+    if identity != POSTGRES_SEGMENTED_CONTRACT_IDENTITY
+        || schema_version != i32::from(POSTGRES_SEGMENTED_SCHEMA_VERSION)
+    {
+        return Err(candidate_error(format!(
+            "attached schema has contract `{identity}` version {schema_version}; this run writes version {POSTGRES_SEGMENTED_SCHEMA_VERSION}"
+        )));
+    }
+    let full_blocks: bool = meta.get(2);
+    if full_blocks != config.full_blocks {
+        return Err(candidate_error(format!(
+            "attached schema stores a different module set: full_blocks={full_blocks}, but this run has full_blocks={}",
+            config.full_blocks
+        )));
+    }
+    if i64_to_u64(meta.get(3), "max_segment_bytes")? != config.max_segment_bytes
+        || i64_to_u32(meta.get(4), "settled_segment_blocks")? != config.settled_segment_blocks
+        || i64_to_u32(meta.get(5), "live_tail_max_blocks")? != config.live_tail_max_blocks
+    {
+        return Err(candidate_error(
+            "attached schema segment layout differs from --max-segment-bytes, --settled-segment-blocks, or --live-tail-max-blocks",
+        ));
+    }
+    Ok(())
+}
+
+fn require_matching_build(
+    meta: &tokio_postgres::Row,
+    build: &BuildFixtureIdentity,
+) -> Result<(), BenchError> {
+    let manifest_sha256: String = meta.get(11);
+    if manifest_sha256 != build.manifest_sha256 {
+        return Err(candidate_error(format!(
+            "attached schema was built from fixture manifest {manifest_sha256}, not {}",
+            build.manifest_sha256
+        )));
+    }
+    let tip_hash = decode_internal_block_hash(meta.get::<_, &[u8]>(9))
+        .map_err(|err| candidate_error(format!("invalid attached canonical_tip_hash: {err}")))?;
+    let tip = BlockId::new(
+        BlockHeight::new(i64_to_u32(meta.get(8), "canonical_tip_height")?),
+        tip_hash,
+    );
+    if tip != build.tip
+        || BlockHeight::new(i64_to_u32(meta.get(7), "first_height")?) != build.first_height
+    {
+        return Err(candidate_error(format!(
+            "attached schema tip {} differs from the build fixture tip {}; attach to an unused copy of the build",
+            tip.height.value(),
+            build.tip.height.value()
+        )));
+    }
+    let sequence_digest: String = meta.get(10);
+    if sequence_digest != build.sequence_digest_hex {
+        return Err(candidate_error(
+            "attached schema sequence digest differs from the build fixture",
+        ));
+    }
+    if !meta.get::<_, bool>(6) {
+        return Err(candidate_error(
+            "attached schema is not a completed build: its build did not finish, or an attach run already used it",
+        ));
+    }
+    Ok(())
+}
+
+/// Requires the build's tip checkpoint to store exactly the tree sizes and
+/// frontiers of the authenticated predecessor checkpoint.
+async fn require_tip_checkpoint(
+    client: &Client,
+    schema: &str,
+    build: &BuildFixtureIdentity,
+    predecessor: &CommitmentTreeCheckpoint,
+) -> Result<(), BenchError> {
+    let row = client
+        .query_opt(
+            &format!(
+                "SELECT block_hash, sapling_tree_size, orchard_tree_size, ironwood_tree_size,
+                        sapling_frontier, orchard_frontier, ironwood_frontier
+                 FROM {schema}.tree_state_checkpoint WHERE height = $1"
+            ),
+            &[&u32_to_i64(build.tip.height.value())],
+        )
+        .await
+        .map_err(|err| postgres_error("reading attached tip checkpoint", &err))?
+        .ok_or_else(|| {
+            candidate_error("attached schema has no tree-state checkpoint at its tip")
+        })?;
+    let sizes = predecessor.tip_metadata();
+    let frontier_bytes = |frontier: Option<&CommitmentTreeFrontier>| {
+        frontier.map(|stored| stored.final_state_bytes().to_vec())
+    };
+    let frontiers = &predecessor.frontiers;
+    let matches = row.get::<_, &[u8]>(0) == encode_internal_block_hash(build.tip.hash).as_slice()
+        && i64_to_u32(row.get(1), "sapling_tree_size")? == sizes.sapling_commitment_tree_size
+        && i64_to_u32(row.get(2), "orchard_tree_size")? == sizes.orchard_commitment_tree_size
+        && i64_to_u32(row.get(3), "ironwood_tree_size")? == sizes.ironwood_commitment_tree_size
+        && row.get::<_, Option<Vec<u8>>>(4) == frontier_bytes(frontiers.sapling())
+        && row.get::<_, Option<Vec<u8>>>(5) == frontier_bytes(frontiers.orchard())
+        && row.get::<_, Option<Vec<u8>>>(6) == frontier_bytes(frontiers.ironwood());
+    if !matches {
+        return Err(candidate_error(
+            "attached tip checkpoint differs from the tip fixture's authenticated predecessor frontiers",
+        ));
+    }
+    Ok(())
+}
+
+async fn read_persisted_build_state(
+    client: &Client,
+    schema: &str,
+    build: &BuildFixtureIdentity,
+) -> Result<PersistedBuildState, BenchError> {
+    let row = client
+        .query_one(
+            &format!(
+                "SELECT
+                    (SELECT COUNT(*) FROM {schema}.transaction_location),
+                    (SELECT COUNT(*) FROM {schema}.tree_state_checkpoint),
+                    (SELECT COUNT(*) FROM {schema}.subtree_root),
+                    (SELECT COALESCE(MAX(segment_byte_len), 0) FROM {schema}.canonical_settled_segment),
+                    (SELECT previous_hash FROM {schema}.block_header WHERE height = $1 LIMIT 1)"
+            ),
+            &[&u32_to_i64(build.tip.height.value())],
+        )
+        .await
+        .map_err(|err| postgres_error("reading attached row totals", &err))?;
+    let tip_previous_hash = row
+        .get::<_, Option<&[u8]>>(4)
+        .ok_or_else(|| candidate_error("attached schema has no block header at its tip"))
+        .and_then(|bytes| {
+            decode_internal_block_hash(bytes)
+                .map_err(|err| candidate_error(format!("invalid tip previous_hash: {err}")))
+        })?;
+    Ok(PersistedBuildState {
+        totals: PersistedChainTotals {
+            transactions: i64_to_u64(row.get(0), "transaction_location count")?,
+            tree_state_checkpoints: i64_to_u64(row.get(1), "tree_state_checkpoint count")?,
+        },
+        subtree_roots: i64_to_u64(row.get(2), "subtree_root count")?,
+        max_segment_bytes: i64_to_u64(row.get(3), "max segment_byte_len")?,
+        tip_previous_hash,
+    })
+}
+
+/// Rebuilds the unsealed live-tail blocks from `canonical_live_tail`, so tip
+/// following seals them as the original writer would have.
+async fn load_live_tail(
+    client: &Client,
+    config: &PostgresSegmentedConfig,
+    network: Network,
+    activations: &NetworkUpgradeActivations,
+    build: &BuildFixtureIdentity,
+) -> Result<Vec<PreparedSegmentedBlock>, BenchError> {
+    let schema = config.schema_name.as_str();
+    let rows = client
+        .query(
+            &format!(
+                "SELECT height, block_hash, previous_hash, compact_block_bytes,
+                        canonical_facts_bytes, raw_block_bytes
+                 FROM {schema}.canonical_live_tail ORDER BY height ASC"
+            ),
+            &[],
+        )
+        .await
+        .map_err(|err| postgres_error("loading attached canonical_live_tail", &err))?;
+    let mut tail = Vec::with_capacity(rows.len());
+    for row in rows {
+        let height = BlockHeight::new(i64_to_u32(row.get(0), "canonical_live_tail.height")?);
+        if let Some(previous) = tail
+            .last()
+            .map(|block: &PreparedSegmentedBlock| block.height)
+            && previous.next() != Some(height)
+        {
+            return Err(candidate_error(
+                "attached canonical_live_tail is not contiguous",
+            ));
+        }
+        let raw_block_bytes: Option<Vec<u8>> = row.get(5);
+        let raw_tx_slices = match (config.full_blocks, raw_block_bytes.as_deref()) {
+            (true, Some(raw)) => raw_block_transaction_slices(network, activations, height, raw)?,
+            (true, None) => {
+                return Err(candidate_error(
+                    "attached full-block live tail row is missing raw_block_bytes",
+                ));
+            }
+            (false, _) => Vec::new(),
+        };
+        let compact_block_bytes: Vec<u8> = row.get(3);
+        let compact_block = decode_compact_block_artifact(&compact_block_bytes)
+            .map_err(|err| candidate_error(format!("invalid live-tail compact block: {err}")))?;
+        let canonical_facts_bytes: Vec<u8> = row.get(4);
+        let facts = decode_canonical_block_replay(&canonical_facts_bytes)
+            .map_err(|err| candidate_error(format!("invalid live-tail replay envelope: {err}")))?
+            .into_facts();
+        tail.push(PreparedSegmentedBlock {
+            height,
+            block_hash: decode_internal_block_hash(row.get(1))
+                .map_err(|err| candidate_error(format!("invalid live-tail block_hash: {err}")))?,
+            previous_block_hash: decode_internal_block_hash(row.get(2)).map_err(|err| {
+                candidate_error(format!("invalid live-tail previous_hash: {err}"))
+            })?,
+            compact_block_proto_len: compact_block_bytes.len(),
+            compact_block,
+            compact_block_bytes,
+            facts,
+            canonical_facts_bytes,
+            raw_block_bytes,
+            raw_tx_slices,
+            tree_state_checkpoint: None,
+        });
+    }
+    if tail
+        .last()
+        .is_some_and(|block| block.height != build.tip.height)
+    {
+        return Err(candidate_error(
+            "attached canonical_live_tail does not end at the build tip",
+        ));
+    }
+    Ok(tail)
+}
+
+/// Marks the build as in use, so no other attach run continues it.
+async fn claim_build(
+    client: &Client,
+    schema: &str,
+    build: &BuildFixtureIdentity,
+) -> Result<(), BenchError> {
+    let claimed = client
+        .execute(
+            &format!(
+                "UPDATE {schema}.schema_meta SET completed = FALSE
+                 WHERE singleton AND completed AND canonical_tip_height = $1
+                   AND fixture_manifest_sha256 = $2"
+            ),
+            &[
+                &u32_to_i64(build.tip.height.value()),
+                &build.manifest_sha256,
+            ],
+        )
+        .await
+        .map_err(|err| postgres_error("claiming attached build", &err))?;
+    if claimed != 1 {
+        return Err(candidate_error(
+            "another attach run claimed this build first",
+        ));
+    }
+    Ok(())
+}
+
+async fn acquire_next_writer_term(client: &Client, schema: &str) -> Result<i64, BenchError> {
+    let current_epoch: i64 = client
+        .query_one(
+            &format!("SELECT writer_epoch FROM {schema}.canonical_writer_fence WHERE singleton"),
+            &[],
+        )
+        .await
+        .map_err(|err| postgres_error("reading attached writer fence", &err))?
+        .get(0);
+    acquire_post_finalize_writer_term(client, schema, current_epoch, BENCHMARK_LEASE_DURATION_MS)
+        .await
+}
+
+fn attached_prepare_state(
+    config: &PostgresSegmentedConfig,
+    activations: NetworkUpgradeActivations,
+    build: &BuildFixtureIdentity,
+    predecessor: &CommitmentTreeCheckpoint,
+    state: &PersistedBuildState,
+) -> Result<StreamingPrepareState, BenchError> {
+    let trees = CommitmentTreeAccumulator::from_validated_frontiers(
+        predecessor.block_id.height,
+        &predecessor.frontiers,
+        &activations,
+    )
+    .map_err(|err| candidate_error(format!("seed attached commitment trees: {err}")))?;
+    let policy = CheckpointPolicy {
+        build_tip: None,
+        every_block_from: build.tip.height.next(),
+    };
+    Ok(
+        StreamingPrepareState::new(activations, config.full_blocks, build.first_height)
+            .with_block_prepare_concurrency(config.block_prepare_concurrency)
+            .with_checkpoint_policy(policy)
+            .with_commitment_trees(
+                trees,
+                CommitmentTreeSizes::from_tip_metadata(predecessor.tip_metadata()),
+            )
+            .resuming_after(
+                build.sequence_prefix,
+                state.totals,
+                (build.tip.height, build.tip.hash, state.tip_previous_hash),
+            ),
+    )
+}

@@ -16,9 +16,10 @@ use std::time::{Duration, Instant};
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use zinder_core::{
     BlockHash, BlockHeight, CanonicalBlockFactsDigest, CanonicalBlockFactsDigestVersion,
-    CanonicalBlockFactsSequenceDigestBuilder, CanonicalBlockFactsSequenceDigestVersion,
-    CommitmentTreeAccumulator, CommitmentTreeFrontiers, CompactBlockArtifact, CompletedSubtreeRoot,
-    NetworkUpgradeActivations, ShieldedProtocol, SubtreeRootArtifact,
+    CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestBuilder,
+    CanonicalBlockFactsSequenceDigestVersion, CommitmentTreeAccumulator, CommitmentTreeFrontiers,
+    CompactBlockArtifact, CompletedSubtreeRoot, Network, NetworkUpgradeActivations,
+    ShieldedProtocol, SubtreeRootArtifact,
 };
 use zinder_ingest::{
     CommitmentTreeSizes, PositionedCanonicalBlock, PreparedCanonicalBlock, RawBlobPolicy,
@@ -27,7 +28,7 @@ use zinder_ingest::{
 use zinder_source::{
     NodeSource, SourceBlock, SourceChainCursor, SourceChainSegmentLimits, SourceChainUpdate,
 };
-use zinder_store::TREE_STATE_CHECKPOINT_STRIDE;
+use zinder_store::{RawBlockTransactionSlice, TREE_STATE_CHECKPOINT_STRIDE};
 
 use crate::canonical_fixture_replay::{
     CANONICAL_FIXTURE_REPLAY_PLAN_FILE_NAME, CanonicalFixtureReplayPlan,
@@ -66,6 +67,15 @@ impl From<&CommitmentTreeFrontiers> for CheckpointFrontierBytes {
             ironwood: frontiers.ironwood().map(|f| f.final_state_bytes().to_vec()),
         }
     }
+}
+
+/// Transaction and tree-state checkpoint rows a persisted chain already holds.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PersistedChainTotals {
+    /// `transaction_location` rows.
+    pub transactions: u64,
+    /// `tree_state_checkpoint` rows.
+    pub tree_state_checkpoints: u64,
 }
 
 /// Heights at which a tree-state checkpoint row is written.
@@ -185,6 +195,9 @@ pub struct StreamingPrepareState {
     pub first_height: BlockHeight,
     /// Streaming sequence digest builder updated per connected block.
     pub sequence_builder: CanonicalBlockFactsSequenceDigestBuilder,
+    /// Sequence digest over only the blocks this state prepared; it differs
+    /// from `sequence_builder` when that one resumed from a persisted prefix.
+    pub run_sequence_builder: CanonicalBlockFactsSequenceDigestBuilder,
     /// Total canonical transactions processed so far.
     pub total_tx_count: u64,
     /// Total tree-state checkpoint rows produced so far.
@@ -218,6 +231,9 @@ impl StreamingPrepareState {
             sequence_builder: CanonicalBlockFactsSequenceDigestBuilder::new(
                 CanonicalBlockFactsSequenceDigestVersion::CURRENT,
             ),
+            run_sequence_builder: CanonicalBlockFactsSequenceDigestBuilder::new(
+                CanonicalBlockFactsSequenceDigestVersion::CURRENT,
+            ),
             total_tx_count: 0,
             total_checkpoint_count: 0,
             first_block_meta: None,
@@ -244,6 +260,24 @@ impl StreamingPrepareState {
             tree_sizes,
             commitment_trees: Some(trees),
         };
+        self
+    }
+
+    /// Continues a persisted chain whose blocks this state did not prepare:
+    /// the chain digest resumes from `prefix`, the transaction and checkpoint
+    /// totals start from the persisted counts, and `last_block` is its tip.
+    #[must_use]
+    pub const fn resuming_after(
+        mut self,
+        prefix: CanonicalBlockFactsSequenceDigest,
+        persisted: PersistedChainTotals,
+        last_block: (BlockHeight, BlockHash, BlockHash),
+    ) -> Self {
+        self.sequence_builder =
+            CanonicalBlockFactsSequenceDigestBuilder::resume_from_prefix(prefix);
+        self.total_tx_count = persisted.transactions;
+        self.total_checkpoint_count = persisted.tree_state_checkpoints;
+        self.last_block_meta = Some(last_block);
         self
     }
 
@@ -355,6 +389,9 @@ impl StreamingPrepareState {
         self.sequence_builder
             .try_append(outcome.facts_digest)
             .map_err(|err| candidate_error(format!("sequence builder append: {err}")))?;
+        self.run_sequence_builder
+            .try_append(outcome.facts_digest)
+            .map_err(|err| candidate_error(format!("run sequence builder append: {err}")))?;
         self.total_tx_count = self
             .total_tx_count
             .saturating_add(u64::try_from(outcome.prepared.facts.transactions.len()).unwrap_or(0));
@@ -381,6 +418,25 @@ fn raw_blob_policy(full_blocks: bool) -> RawBlobPolicy {
     } else {
         RawBlobPolicy::None
     }
+}
+
+/// Recovers the per-transaction byte ranges of one stored raw block by
+/// parsing it again, for a live-tail block an earlier run prepared.
+pub(super) fn raw_block_transaction_slices(
+    network: Network,
+    activations: &NetworkUpgradeActivations,
+    height: BlockHeight,
+    raw_block_bytes: &[u8],
+) -> Result<Vec<RawBlockTransactionSlice>, BenchError> {
+    let source_block = SourceBlock::from_raw_block_bytes(network, height, raw_block_bytes)
+        .map_err(|err| {
+            candidate_error(format!("parse stored raw block {}: {err}", height.value()))
+        })?;
+    let parsed = parse_one(&source_block, activations, true)?;
+    extract_consensus_tx_slices(
+        raw_block_bytes,
+        &parsed.retained_raw_blobs.transaction_blobs,
+    )
 }
 
 fn parse_one(
