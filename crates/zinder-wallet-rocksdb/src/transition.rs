@@ -593,17 +593,53 @@ where
     })
 }
 
-/// Publishes a planned advance and `next_control` in one synchronous write batch.
+/// One fenced publication, assembled and checked against the persisted
+/// control record, that waits only for its synchronous write.
 ///
-/// The persisted control must still equal `expected_control` immediately
-/// before the write, so a handle that did not observe a newer publication
-/// cannot overwrite it.
-pub(crate) fn publish_projection_advance(
-    bounded_open: &BoundedRocksDbOpen,
+/// Preparation does every fallible or slow step before the write: encoding,
+/// logical-byte accounting, batch assembly, and the control read. A caller
+/// that must authorize the write, such as a READY handoff, does so between
+/// preparation and [`Self::write`].
+pub(crate) struct PreparedFencedPublication<'publication> {
+    bounded_open: &'publication BoundedRocksDbOpen,
+    next_control: &'publication WalletStoreControlRecord,
+    batch: WriteBatch,
+    operation: &'static str,
+}
+
+impl PreparedFencedPublication<'_> {
+    /// Writes the batch synchronously and confirms it by reading the control
+    /// record back.
+    pub(crate) fn write(self) -> Result<(), RocksDbWalletError> {
+        let mut write_options = WriteOptions::default();
+        write_options.set_sync(true);
+        crash_point("wallet_projection.fenced_advance.before_atomic_write");
+        let written = self
+            .bounded_open
+            .db
+            .write_opt(&self.batch, &write_options)
+            .map_err(|source| RocksDbWalletError::rocksdb(self.operation, source));
+        crash_point("wallet_projection.fenced_advance.after_atomic_write");
+        confirm_publication(
+            self.bounded_open,
+            self.next_control,
+            self.operation,
+            written,
+        )
+    }
+}
+
+/// Prepares a planned advance and `next_control` as one synchronous write batch.
+///
+/// The persisted control must equal `expected_control` when the batch is
+/// prepared, so a handle that did not observe a newer publication cannot
+/// overwrite it.
+pub(crate) fn prepare_projection_advance<'publication>(
+    bounded_open: &'publication BoundedRocksDbOpen,
     expected_control: &WalletStoreControlRecord,
     planned: PlannedProjectionAdvance,
-    next_control: &WalletStoreControlRecord,
-) -> Result<(), RocksDbWalletError> {
+    next_control: &'publication WalletStoreControlRecord,
+) -> Result<PreparedFencedPublication<'publication>, RocksDbWalletError> {
     let PlannedProjectionAdvance {
         rows,
         mut logical_bytes,
@@ -620,36 +656,25 @@ pub(crate) fn publish_projection_advance(
         zinder_wallet_projection::WALLET_STORE_CONTROL_KEY,
         &encoded_control,
     )?;
-    if decode_only_control(bounded_open)? != *expected_control {
-        return Err(RocksDbWalletError::AdmissionChanged {
-            reason: "wallet control changed before the fenced advance",
-        });
-    }
-    let mut write_options = WriteOptions::default();
-    write_options.set_sync(true);
-    crash_point("wallet_projection.fenced_advance.before_atomic_write");
-    bounded_open
-        .db
-        .write_opt(&batch, &write_options)
-        .map_err(|source| RocksDbWalletError::rocksdb("atomic wallet fenced advance", source))?;
-    crash_point("wallet_projection.fenced_advance.after_atomic_write");
-    if decode_only_control(bounded_open)? != *next_control {
-        return Err(RocksDbWalletError::AdmissionChanged {
-            reason: "wallet control differs after the atomic fenced advance",
-        });
-    }
-    Ok(())
+    require_unchanged_control(bounded_open, expected_control)?;
+    Ok(PreparedFencedPublication {
+        bounded_open,
+        next_control,
+        batch,
+        operation: "fenced advance",
+    })
 }
 
-/// Replaces the control record alone, for an advance that writes no rows.
+/// Prepares a replacement of the control record alone, for an advance that
+/// writes no rows.
 ///
 /// The control record is held to `max_logical_bytes` like any transition.
-pub(crate) fn publish_control_only(
-    bounded_open: &BoundedRocksDbOpen,
+pub(crate) fn prepare_control_only<'publication>(
+    bounded_open: &'publication BoundedRocksDbOpen,
     expected_control: &WalletStoreControlRecord,
-    next_control: &WalletStoreControlRecord,
+    next_control: &'publication WalletStoreControlRecord,
     max_logical_bytes: NonZeroU64,
-) -> Result<(), RocksDbWalletError> {
+) -> Result<PreparedFencedPublication<'publication>, RocksDbWalletError> {
     let mut logical_bytes = TransitionLogicalByteAccounting::new(
         validate_transition_logical_byte_limit(max_logical_bytes)?,
     );
@@ -658,29 +683,75 @@ pub(crate) fn publish_control_only(
         zinder_wallet_projection::WALLET_STORE_CONTROL_KEY,
         &encoded_control,
     )?;
+    let mut batch = WriteBatch::default();
+    batch.put(
+        zinder_wallet_projection::WALLET_STORE_CONTROL_KEY,
+        &encoded_control,
+    );
+    require_unchanged_control(bounded_open, expected_control)?;
+    Ok(PreparedFencedPublication {
+        bounded_open,
+        next_control,
+        batch,
+        operation: "fenced control publication",
+    })
+}
+
+fn require_unchanged_control(
+    bounded_open: &BoundedRocksDbOpen,
+    expected_control: &WalletStoreControlRecord,
+) -> Result<(), RocksDbWalletError> {
     if decode_only_control(bounded_open)? != *expected_control {
         return Err(RocksDbWalletError::AdmissionChanged {
             reason: "wallet control changed before the fenced advance",
         });
     }
-    let mut write_options = WriteOptions::default();
-    write_options.set_sync(true);
-    bounded_open
-        .db
-        .put_opt(
-            zinder_wallet_projection::WALLET_STORE_CONTROL_KEY,
-            &encoded_control,
-            &write_options,
-        )
-        .map_err(|source| {
-            RocksDbWalletError::rocksdb("wallet fenced control publication", source)
-        })?;
-    if decode_only_control(bounded_open)? != *next_control {
-        return Err(RocksDbWalletError::AdmissionChanged {
-            reason: "wallet control differs after the fenced control publication",
-        });
+    Ok(())
+}
+
+/// Confirms a synchronous publication by reading its control record back.
+///
+/// Everything before the write is a refusal that changed nothing. From the
+/// write on, a failure leaves the durable state unknown, so it is reported
+/// as [`RocksDbWalletError::PublicationUnconfirmed`] and the caller must
+/// reopen the store before it retries.
+fn confirm_publication(
+    bounded_open: &BoundedRocksDbOpen,
+    next_control: &WalletStoreControlRecord,
+    operation: &'static str,
+    written: Result<(), RocksDbWalletError>,
+) -> Result<(), RocksDbWalletError> {
+    let unconfirmed = |source: RocksDbWalletError| RocksDbWalletError::PublicationUnconfirmed {
+        operation,
+        source: Box::new(source),
+    };
+    written.map_err(unconfirmed)?;
+    #[cfg(test)]
+    if FAIL_NEXT_PUBLICATION_CONFIRMATION.replace(false) {
+        return Err(unconfirmed(RocksDbWalletError::AdmissionChanged {
+            reason: "injected control readback failure after the publication write",
+        }));
+    }
+    if decode_only_control(bounded_open).map_err(unconfirmed)? != *next_control {
+        return Err(unconfirmed(RocksDbWalletError::AdmissionChanged {
+            reason: "wallet control differs after the publication write",
+        }));
     }
     Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes the next publication on this thread fail after its write.
+    static FAIL_NEXT_PUBLICATION_CONFIRMATION: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Makes the next fenced publication on this thread report an unconfirmed
+/// write after its synchronous write succeeds.
+#[cfg(test)]
+pub(crate) fn fail_next_publication_confirmation() {
+    FAIL_NEXT_PUBLICATION_CONFIRMATION.set(true);
 }
 
 #[cfg(test)]
@@ -1042,7 +1113,7 @@ fn validate_reorg_event_shape(
     Ok(())
 }
 
-fn validate_transition_logical_byte_limit(
+pub(crate) fn validate_transition_logical_byte_limit(
     max_logical_bytes: NonZeroU64,
 ) -> Result<u64, RocksDbWalletError> {
     let requested_bytes = max_logical_bytes.get();

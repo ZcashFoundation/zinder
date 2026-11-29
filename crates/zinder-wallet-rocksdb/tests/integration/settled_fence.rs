@@ -1,8 +1,15 @@
 //! Wallet builds pinned to an authenticated settled canonical prefix.
+//!
+//! A wallet that matches a direct or cold build here has equal logical
+//! evidence: projection digest and accumulator, row counts, UTXO summary,
+//! undo rows, and source position. The `RocksDB` files are not compared.
 
 use std::{
+    cell::Cell,
     num::{NonZeroU32, NonZeroU64},
     path::Path,
+    rc::Rc,
+    time::Duration,
 };
 
 use tempfile::TempDir;
@@ -14,9 +21,9 @@ use zinder_core::{
 use zinder_store::{
     CanonicalBaselinePublication, CanonicalEventHistoryRequest, CanonicalLiveAppend,
     CanonicalLiveReplacement, CanonicalReorgPolicy, CanonicalReplacementBlock,
-    CanonicalStoreBuildPlan, CanonicalStoreError, CanonicalStoreRequirements, RawBlobRetention,
-    RocksDbCanonicalBuilder, RocksDbCanonicalSecondary, RocksDbCanonicalStore,
-    RocksDbResourceBudget,
+    CanonicalStoreBuildPlan, CanonicalStoreError, CanonicalStoreRequirements,
+    ProjectionBuildLeaseId, RawBlobRetention, RocksDbCanonicalBuilder, RocksDbCanonicalSecondary,
+    RocksDbCanonicalStore, RocksDbResourceBudget,
 };
 use zinder_testkit::process_crash;
 use zinder_wallet_projection::{
@@ -24,13 +31,15 @@ use zinder_wallet_projection::{
     WalletSettledFence,
 };
 use zinder_wallet_rocksdb::{
-    RocksDbWalletBuildOptions, RocksDbWalletBuildStore, RocksDbWalletError,
-    RocksDbWalletFencedStore, RocksDbWalletFollowingStore, RocksDbWalletSecondary,
-    RocksDbWalletStore, WalletBuildLeaseHeartbeat, WalletBuildLeaseHeartbeatRequest,
-    WalletBuildLeasePhase, WalletFenceAdvanceOptions, WalletPrimaryState,
-    WalletProjectionReplaySource, WalletRecoveryAdmissionConfig, authenticate_settled_fence,
-    build_wallet_at_settled_fence, build_wallet_at_settled_fence_with_lease_and_heartbeat,
-    build_wallet_from_canonical, build_wallet_from_canonical_with_lease_and_heartbeat,
+    READY_HANDOFF_RETENTION_MARGIN, RocksDbCanonicalHandoffAuthority, RocksDbWalletBuildOptions,
+    RocksDbWalletBuildStore, RocksDbWalletError, RocksDbWalletFencedStore,
+    RocksDbWalletFollowingStore, RocksDbWalletSecondary, RocksDbWalletStore,
+    WalletBuildLeaseHeartbeat, WalletBuildLeaseHeartbeatRequest, WalletBuildLeasePhase,
+    WalletFenceAdvanceOptions, WalletPrimaryState, WalletProjectionReplaySource,
+    WalletReadyHandoffAuthority, WalletRecoveryAdmissionConfig, WalletRetentionRenewal,
+    authenticate_settled_fence, build_wallet_at_settled_fence,
+    build_wallet_at_settled_fence_with_lease_and_heartbeat, build_wallet_from_canonical,
+    build_wallet_from_canonical_with_lease_and_heartbeat,
     validate_wallet_projection_pre_promotion_fence,
 };
 
@@ -247,7 +256,8 @@ fn serial_options() -> RocksDbWalletBuildOptions {
 }
 
 #[test]
-fn a_settled_prefix_build_equals_a_complete_build_of_the_truncated_chain() -> TestResult {
+fn a_settled_prefix_build_matches_the_evidence_of_a_complete_build_of_the_truncated_chain()
+-> TestResult {
     let temporary = TempDir::new()?;
     let canonical = followed_canonical(&temporary, "canonical", 0, u32::MAX)?;
     let blocks = chain(10, 0, u32::MAX);
@@ -787,7 +797,8 @@ fn open_fenced(
 }
 
 #[test]
-fn advancing_between_settled_fences_equals_a_direct_build_at_each_fence() -> TestResult {
+fn advancing_between_settled_fences_matches_the_evidence_of_a_direct_build_at_each_fence()
+-> TestResult {
     let temporary = TempDir::new()?;
     let canonical = followed_canonical(&temporary, "canonical", 0, u32::MAX)?;
     let mut advanced = build_wallet_at_settled_fence(
@@ -833,15 +844,18 @@ fn advancing_between_settled_fences_equals_a_direct_build_at_each_fence() -> Tes
 }
 
 #[test]
-fn advancing_to_ready_equals_a_direct_build_and_hands_off_to_event_following() -> TestResult {
+fn advancing_to_ready_matches_the_evidence_of_a_direct_build_and_hands_off_to_following()
+-> TestResult {
     let temporary = TempDir::new()?;
     let canonical = followed_canonical(&temporary, "canonical", 0, u32::MAX)?;
     let wallet_path = temporary.path().join("wallet");
     let fenced =
         build_wallet_at_settled_fence(&canonical, &wallet_path, options(), BlockHeight::new(4))?;
-    let ready = fenced
-        .store
-        .advance_to_ready(&canonical, advance_options(2)?)?;
+    let ready = fenced.store.advance_to_ready(
+        &canonical,
+        advance_options(2)?,
+        &mut writer_authority(&canonical),
+    )?;
     let direct = build_wallet_from_canonical(
         &canonical,
         temporary.path().join("wallet-direct"),
@@ -903,7 +917,11 @@ fn advancing_refuses_a_canonical_store_that_no_longer_attests_the_recorded_fence
     ));
     assert_eq!(fenced.fenced_evidence(), &before);
     assert!(matches!(
-        fenced.advance_to_ready(&rebuilt, advance_options(2)?),
+        fenced.advance_to_ready(
+            &rebuilt,
+            advance_options(2)?,
+            &mut writer_authority(&rebuilt)
+        ),
         Err(RocksDbWalletError::SettledFenceMismatch { fence_height: 5 })
     ));
 
@@ -934,7 +952,11 @@ fn advancing_refuses_a_canonical_store_that_no_longer_attests_the_recorded_fence
     ));
     let fenced = open_fenced(&wallet_path, &canonical)?;
     assert_eq!(fenced.fenced_evidence(), &before);
-    drop(fenced.advance_to_ready(&canonical, advance_options(2)?)?);
+    drop(fenced.advance_to_ready(
+        &canonical,
+        advance_options(2)?,
+        &mut writer_authority(&canonical),
+    )?);
     Ok(())
 }
 
@@ -991,8 +1013,11 @@ fn a_reorg_above_the_fence_is_replayed_by_the_ready_handoff() -> TestResult {
     )?;
     assert_eq!(reorg_fence.visible_tip(), block_id(&replacement));
 
-    let ready =
-        open_fenced(&wallet_path, &canonical)?.advance_to_ready(&canonical, advance_options(4)?)?;
+    let ready = open_fenced(&wallet_path, &canonical)?.advance_to_ready(
+        &canonical,
+        advance_options(4)?,
+        &mut writer_authority(&canonical),
+    )?;
     let direct = build_wallet_from_canonical(
         &canonical,
         temporary.path().join("wallet-direct"),
@@ -1040,6 +1065,7 @@ fn a_crash_between_advance_steps_resumes_from_the_last_written_fence() -> TestRe
     )?;
 
     let canonical = open_secondary_at(temporary.path(), "canonical-secondary-parent")?;
+    let writer = open_primary_at(temporary.path())?;
     let fenced = open_fenced(&temporary.path().join("wallet"), &canonical)?;
     assert_eq!(fenced.fence().through().height.value(), 5);
     let direct_at_five = build_wallet_at_settled_fence(
@@ -1052,7 +1078,11 @@ fn a_crash_between_advance_steps_resumes_from_the_last_written_fence() -> TestRe
         fenced.fenced_evidence(),
         direct_at_five.store.fenced_evidence()
     );
-    let ready = fenced.advance_to_ready(&canonical, advance_options(2)?)?;
+    let ready = fenced.advance_to_ready(
+        &canonical,
+        advance_options(2)?,
+        &mut writer_authority(&writer),
+    )?;
     let direct = build_wallet_from_canonical(
         &canonical,
         temporary.path().join("wallet-direct"),
@@ -1070,15 +1100,24 @@ fn followed_canonical_with_window(
     reorg_window_blocks: u32,
 ) -> Result<RocksDbCanonicalStore, Box<dyn std::error::Error>> {
     let blocks = chain(10, 0, u32::MAX);
-    let mut canonical = construct_canonical_with_window(
+    let canonical = construct_canonical_with_window(
         &temporary.path().join(name),
         &blocks[..6],
         reorg_window_blocks,
     )?;
-    // Each append settles the block a full window below the new tip.
+    append_settling_a_window_behind(canonical, &blocks, 6, reorg_window_blocks)
+}
+
+/// Appends `blocks[first..]`, settling each append a full window below its tip.
+fn append_settling_a_window_behind(
+    mut canonical: RocksDbCanonicalStore,
+    blocks: &[CanonicalBlockFacts],
+    first: usize,
+    reorg_window_blocks: u32,
+) -> Result<RocksDbCanonicalStore, Box<dyn std::error::Error>> {
     let settled_lag = usize::try_from(reorg_window_blocks - 1)?;
     let activations = inactive_upgrade_activations()?;
-    for index in 6..blocks.len() {
+    for index in first..blocks.len() {
         let fence = canonical.event_fence();
         let previous_settled = canonical.sequence_checkpoint().through();
         let settled = index
@@ -1165,7 +1204,11 @@ fn a_ready_publication_without_rows_holds_to_the_logical_byte_limit() -> TestRes
         ..advance_options(4)?
     };
     assert!(matches!(
-        open_fenced(&wallet_path, &canonical)?.advance_to_ready(&canonical, tiny),
+        open_fenced(&wallet_path, &canonical)?.advance_to_ready(
+            &canonical,
+            tiny,
+            &mut writer_authority(&canonical)
+        ),
         Err(RocksDbWalletError::TransitionLogicalByteLimit { .. })
     ));
     let oversized = WalletFenceAdvanceOptions {
@@ -1176,12 +1219,19 @@ fn a_ready_publication_without_rows_holds_to_the_logical_byte_limit() -> TestRes
         ..advance_options(4)?
     };
     assert!(matches!(
-        open_fenced(&wallet_path, &canonical)?.advance_to_ready(&canonical, oversized),
+        open_fenced(&wallet_path, &canonical)?.advance_to_ready(
+            &canonical,
+            oversized,
+            &mut writer_authority(&canonical)
+        ),
         Err(RocksDbWalletError::InvalidTransitionLogicalByteLimit { .. })
     ));
     // Both refusals left the store FENCED at the canonical tip.
-    let ready =
-        open_fenced(&wallet_path, &canonical)?.advance_to_ready(&canonical, advance_options(4)?)?;
+    let ready = open_fenced(&wallet_path, &canonical)?.advance_to_ready(
+        &canonical,
+        advance_options(4)?,
+        &mut writer_authority(&canonical),
+    )?;
     let direct = build_wallet_from_canonical(
         &canonical,
         temporary.path().join("wallet-direct"),
@@ -1205,7 +1255,11 @@ fn a_ready_handoff_longer_than_the_transition_block_limit_is_refused_while_fence
         BlockHeight::new(4),
     )?);
     assert!(matches!(
-        open_fenced(&wallet_path, &canonical)?.advance_to_ready(&canonical, advance_options(1)?),
+        open_fenced(&wallet_path, &canonical)?.advance_to_ready(
+            &canonical,
+            advance_options(1)?,
+            &mut writer_authority(&canonical)
+        ),
         Err(RocksDbWalletError::ReadyHandoffExceedsTransitionBlocks {
             unsettled_blocks: 2,
             max_transition_blocks: 1
@@ -1213,7 +1267,11 @@ fn a_ready_handoff_longer_than_the_transition_block_limit_is_refused_while_fence
     ));
     let fenced = open_fenced(&wallet_path, &canonical)?;
     assert_eq!(fenced.fence().through().height.value(), 4);
-    let ready = fenced.advance_to_ready(&canonical, advance_options(2)?)?;
+    let ready = fenced.advance_to_ready(
+        &canonical,
+        advance_options(2)?,
+        &mut writer_authority(&canonical),
+    )?;
     let direct = build_wallet_from_canonical(
         &canonical,
         temporary.path().join("wallet-direct"),
@@ -1225,7 +1283,8 @@ fn a_ready_handoff_longer_than_the_transition_block_limit_is_refused_while_fence
 }
 
 #[test]
-fn a_raised_reorg_window_is_adopted_by_raising_the_fenced_undo_depth() -> TestResult {
+fn a_handoff_adopts_the_writer_window_and_refuses_a_tail_deeper_than_a_shallower_one() -> TestResult
+{
     let temporary = TempDir::new()?;
     let canonical = followed_canonical_with_window(&temporary, "canonical", 3)?;
     let wallet_path = temporary.path().join("wallet");
@@ -1237,8 +1296,17 @@ fn a_raised_reorg_window_is_adopted_by_raising_the_fenced_undo_depth() -> TestRe
     )?
     .store;
     assert!(matches!(
-        open_fenced_after(fenced, &wallet_path, &canonical)?
-            .advance_to_ready(&canonical, advance_options(4)?),
+        fenced.raise_supported_reorg_depth(0),
+        Err(RocksDbWalletError::ProjectionTransitionRejected { .. })
+    ));
+    // A writer that reports a window shallower than the view's unsettled
+    // suffix cannot bind the wallet deep enough, so the handoff is refused.
+    assert!(matches!(
+        open_fenced_after(fenced, &wallet_path, &canonical)?.advance_to_ready(
+            &canonical,
+            advance_options(4)?,
+            &mut ShallowWindow(writer_authority(&canonical), 1)
+        ),
         Err(RocksDbWalletError::ReadyHandoffExceedsUndoDepth {
             unsettled_blocks: 2,
             supported_reorg_depth: 1
@@ -1246,21 +1314,793 @@ fn a_raised_reorg_window_is_adopted_by_raising_the_fenced_undo_depth() -> TestRe
     ));
     fenced = open_fenced(&wallet_path, &canonical)?;
     assert_eq!(fenced.fence().through().height.value(), 4);
-    assert!(matches!(
-        fenced.raise_supported_reorg_depth(0),
-        Err(RocksDbWalletError::ProjectionTransitionRejected { .. })
-    ));
-    fenced.raise_supported_reorg_depth(3)?;
-    drop(fenced);
-    let fenced = open_fenced(&wallet_path, &canonical)?;
-    assert_eq!(fenced.supported_reorg_depth(), 3);
-    let ready = fenced.advance_to_ready(&canonical, advance_options(4)?)?;
+    assert_eq!(fenced.supported_reorg_depth(), 1);
+    // The writer's own three-block window is adopted before READY.
+    let ready = fenced.advance_to_ready(
+        &canonical,
+        advance_options(4)?,
+        &mut writer_authority(&canonical),
+    )?;
     let direct = build_wallet_from_canonical(
         &canonical,
         temporary.path().join("wallet-direct"),
         options_with_depth(3),
     )?;
     assert_eq!(ready.ready_evidence(), direct.store.ready_evidence());
+    drop(ready);
+    assert_eq!(open_following(&wallet_path)?.supported_reorg_depth(), 3);
+    Ok(())
+}
+
+#[test]
+fn a_short_tail_that_grows_after_the_handoff_fits_the_adopted_undo_depth() -> TestResult {
+    let temporary = TempDir::new()?;
+    let blocks = chain(8, 0, u32::MAX);
+    // A fresh three-block-window store settles through its tip, so the
+    // handoff sees no unsettled blocks.
+    let canonical =
+        construct_canonical_with_window(&temporary.path().join("canonical"), &blocks[..6], 3)?;
+    let wallet_path = temporary.path().join("wallet");
+    let fenced = build_wallet_at_settled_fence(
+        &canonical,
+        &wallet_path,
+        options_with_depth(1),
+        BlockHeight::new(6),
+    )?
+    .store;
+    drop(fenced.advance_to_ready(
+        &canonical,
+        advance_options(4)?,
+        &mut writer_authority(&canonical),
+    )?);
+    // Two appends leave two unsettled blocks, more than the depth the wallet
+    // was built with; following them needs the adopted depth.
+    drop(append_settling_a_window_behind(canonical, &blocks, 6, 3)?);
+    follow_to_current_writer(&temporary, &wallet_path, "canonical-secondary-grown", 3)
+}
+
+#[test]
+fn a_handoff_retains_its_event_while_the_writer_advances_and_prunes() -> TestResult {
+    let temporary = TempDir::new()?;
+    let canonical = followed_canonical(&temporary, "canonical", 0, u32::MAX)?;
+    // The handoff replays from a view pinned before the writer moves on.
+    let pinned = open_secondary(&temporary, "canonical", "canonical-secondary-pinned")?;
+    let pinned_event = pinned.ready_evidence().visible_event_sequence;
+    let wallet_path = temporary.path().join("wallet");
+    let fenced =
+        build_wallet_at_settled_fence(&pinned, &wallet_path, options(), BlockHeight::new(3))?.store;
+    let writer = append_blocks(canonical, &chain(12, 0, u32::MAX)[10..])?;
+    assert!(writer.ready_evidence().visible_event_sequence > pinned_event);
+
+    let mut authority = PruningWriter {
+        inner: writer_authority(&writer),
+        writer: &writer,
+        release_retention_first: false,
+    };
+    let ready = fenced.advance_to_ready(&pinned, advance_options(2)?, &mut authority)?;
+    assert_eq!(
+        ready.ready_evidence().source_position.event_sequence,
+        pinned_event
+    );
+    // Pruning after every step kept the published event retained.
+    assert!(writer.canonical_event_retention_floor()? <= pinned_event);
+    drop(ready);
+    if let Some(lease) = authority.inner.retention_lease() {
+        writer.release_projection_build_lease(lease)?;
+    }
+    drop(authority);
+    drop(writer);
+    follow_to_current_writer(&temporary, &wallet_path, "canonical-secondary-follow", 2)
+}
+
+#[test]
+fn a_handoff_whose_retained_event_is_lost_stays_fenced() -> TestResult {
+    let temporary = TempDir::new()?;
+    let canonical = followed_canonical(&temporary, "canonical", 0, u32::MAX)?;
+    let pinned = open_secondary(&temporary, "canonical", "canonical-secondary-pinned")?;
+    let wallet_path = temporary.path().join("wallet");
+    let fenced =
+        build_wallet_at_settled_fence(&pinned, &wallet_path, options(), BlockHeight::new(3))?.store;
+    let writer = append_blocks(canonical, &chain(12, 0, u32::MAX)[10..])?;
+
+    // The retention lease disappears and the writer prunes past the event.
+    let mut authority = PruningWriter {
+        inner: writer_authority(&writer),
+        writer: &writer,
+        release_retention_first: true,
+    };
+    assert!(matches!(
+        fenced.advance_to_ready(&pinned, advance_options(2)?, &mut authority),
+        Err(RocksDbWalletError::ReadyHandoffRetention { .. })
+    ));
+    assert!(
+        writer.canonical_event_retention_floor()? > pinned.ready_evidence().visible_event_sequence
+    );
+    assert!(matches!(
+        open_following(&wallet_path),
+        Err(RocksDbWalletError::StoreFenced { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_handoff_against_a_superseded_writer_is_refused_before_any_step() -> TestResult {
+    let temporary = TempDir::new()?;
+    let canonical = followed_canonical(&temporary, "canonical", 0, u32::MAX)?;
+    // The replacement writer agrees through the settled tip and records a
+    // different visible tip for the same epoch.
+    let replacement = followed_canonical(&temporary, "canonical-replacement", 0x7e, 10)?;
+    let wallet_path = temporary.path().join("wallet");
+    let fenced =
+        build_wallet_at_settled_fence(&canonical, &wallet_path, options(), BlockHeight::new(3))?
+            .store;
+    assert!(matches!(
+        fenced.advance_to_ready(
+            &canonical,
+            advance_options(2)?,
+            &mut writer_authority(&replacement)
+        ),
+        Err(RocksDbWalletError::ReadyHandoffNotAdmitted { .. })
+    ));
+    assert_eq!(
+        open_fenced(&wallet_path, &canonical)?
+            .fence()
+            .through()
+            .height
+            .value(),
+        3
+    );
+    assert_eq!(
+        replacement.active_projection_build_lease(
+            ProjectionBuildLeaseId::from_bytes([0x48; 16]),
+            UnixTimestampMillis::now()
+        )?,
+        None
+    );
+    Ok(())
+}
+
+#[test]
+fn a_retention_released_or_reclaimed_after_admission_leaves_a_durable_ready_store() -> TestResult {
+    for reclaim in [false, true] {
+        let temporary = TempDir::new()?;
+        let canonical = followed_canonical(&temporary, "canonical", 0, u32::MAX)?;
+        let wallet_path = temporary.path().join("wallet");
+        let fenced = build_wallet_at_settled_fence(
+            &canonical,
+            &wallet_path,
+            options(),
+            BlockHeight::new(9),
+        )?
+        .store;
+        // The retention is released or reclaimed after admission, before the
+        // READY write, as a process pause past the margin would allow.
+        let mut authority = LapsingAfterAdmission {
+            inner: writer_authority(&canonical),
+            writer: &canonical,
+            reclaim,
+        };
+        assert!(
+            matches!(
+                fenced.advance_to_ready(&canonical, advance_options(2)?, &mut authority),
+                Err(RocksDbWalletError::ReadyHandoffRetentionLapsed { .. })
+            ),
+            "reclaim={reclaim}"
+        );
+        // Durable READY is the documented outcome, and the error says so.
+        assert_eq!(
+            open_following(&wallet_path)?
+                .ready_evidence()
+                .source_position
+                .tip,
+            canonical.ready_evidence().visible_tip
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_handoff_whose_admitted_retention_is_shorter_than_the_margin_is_refused_while_fenced()
+-> TestResult {
+    let temporary = TempDir::new()?;
+    let canonical = followed_canonical(&temporary, "canonical", 0, u32::MAX)?;
+    let wallet_path = temporary.path().join("wallet");
+    drop(build_wallet_at_settled_fence(
+        &canonical,
+        &wallet_path,
+        options(),
+        BlockHeight::new(3),
+    )?);
+    let clock = UnixTimestampMillis::now();
+    let mut authority = RocksDbCanonicalHandoffAuthority::new(
+        &canonical,
+        ProjectionBuildLeaseId::from_bytes([0x48; 16]),
+        READY_HANDOFF_RETENTION_MARGIN.saturating_sub(Duration::from_secs(1)),
+    )
+    .with_lease_clock(move || clock);
+    assert!(matches!(
+        open_fenced(&wallet_path, &canonical)?.advance_to_ready(
+            &canonical,
+            advance_options(2)?,
+            &mut authority
+        ),
+        Err(RocksDbWalletError::ReadyHandoffNotAdmitted { .. })
+    ));
+    // The settled steps landed, and the READY write did not.
+    let fenced = open_fenced(&wallet_path, &canonical)?;
+    assert_eq!(
+        fenced.fence().through(),
+        canonical.sequence_checkpoint().through()
+    );
+    assert_eq!(fenced.supported_reorg_depth(), REORG_WINDOW_BLOCKS);
+    // A retention that covers the margin admits the same handoff.
+    let ready = fenced.advance_to_ready(
+        &canonical,
+        advance_options(2)?,
+        &mut RocksDbCanonicalHandoffAuthority::new(
+            &canonical,
+            ProjectionBuildLeaseId::from_bytes([0x49; 16]),
+            READY_HANDOFF_RETENTION_MARGIN,
+        )
+        .with_lease_clock(move || clock),
+    )?;
+    assert_eq!(
+        ready.ready_evidence().source_position.tip,
+        canonical.ready_evidence().visible_tip
+    );
+    Ok(())
+}
+
+#[test]
+fn a_retention_that_lapses_across_the_ready_write_leaves_a_durable_ready_store() -> TestResult {
+    for kept_alive_elsewhere in [false, true] {
+        let temporary = TempDir::new()?;
+        let canonical = followed_canonical(&temporary, "canonical", 0, u32::MAX)?;
+        let wallet_path = temporary.path().join("wallet");
+        drop(build_wallet_at_settled_fence(
+            &canonical,
+            &wallet_path,
+            options(),
+            BlockHeight::new(9),
+        )?);
+        let clock = Rc::new(Cell::new(UnixTimestampMillis::now()));
+        let lease_clock = Rc::clone(&clock);
+        let mut authority = ClockPassesAdmission {
+            inner: writer_authority(&canonical).with_lease_clock(move || lease_clock.get()),
+            clock: Rc::clone(&clock),
+            kept_alive_elsewhere,
+        };
+        assert!(
+            matches!(
+                open_fenced(&wallet_path, &canonical)?.advance_to_ready(
+                    &canonical,
+                    advance_options(2)?,
+                    &mut authority
+                ),
+                Err(RocksDbWalletError::ReadyHandoffRetentionLapsed { .. })
+            ),
+            "kept_alive_elsewhere={kept_alive_elsewhere}"
+        );
+        // Durable READY is the documented outcome, and the error says so.
+        assert_eq!(
+            open_following(&wallet_path)?
+                .ready_evidence()
+                .source_position
+                .tip,
+            canonical.ready_evidence().visible_tip
+        );
+    }
+    Ok(())
+}
+
+/// Moves the lease clock to the admitted expiry right after admission, as if
+/// the READY write outlasted the retention.
+///
+/// With `kept_alive_elsewhere`, a renewal the handoff did not make keeps the
+/// lease live past that expiry, so only the lease-clock comparison shows that
+/// the handoff's own admitted retention ended before it confirmed the write.
+struct ClockPassesAdmission<'writer> {
+    inner: RocksDbCanonicalHandoffAuthority<'writer>,
+    clock: Rc<Cell<UnixTimestampMillis>>,
+    kept_alive_elsewhere: bool,
+}
+
+impl WalletReadyHandoffAuthority for ClockPassesAdmission<'_> {
+    fn reorg_window_blocks(&mut self) -> Result<u32, RocksDbWalletError> {
+        self.inner.reorg_window_blocks()
+    }
+    fn retain_event(
+        &mut self,
+        network: Network,
+        source: WalletCanonicalSourceIdentity,
+    ) -> Result<(), RocksDbWalletError> {
+        self.inner.retain_event(network, source)
+    }
+    fn renew_retention(&mut self) -> Result<WalletRetentionRenewal, RocksDbWalletError> {
+        self.inner.renew_retention()
+    }
+    fn admit_ready(
+        &mut self,
+        network: Network,
+        source: WalletCanonicalSourceIdentity,
+    ) -> Result<WalletRetentionRenewal, RocksDbWalletError> {
+        let admitted = self.inner.admit_ready(network, source)?;
+        let expiry = admitted.retained_until.value();
+        if self.kept_alive_elsewhere {
+            self.clock
+                .set(UnixTimestampMillis::new(expiry.saturating_sub(1)));
+            self.inner.renew_retention()?;
+        }
+        self.clock.set(UnixTimestampMillis::new(expiry));
+        Ok(admitted)
+    }
+}
+
+#[test]
+fn a_final_admission_whose_renewal_returns_after_expiry_is_refused_while_fenced() -> TestResult {
+    let temporary = TempDir::new()?;
+    let canonical = followed_canonical(&temporary, "canonical", 0, u32::MAX)?;
+    let wallet_path = temporary.path().join("wallet");
+    drop(build_wallet_at_settled_fence(
+        &canonical,
+        &wallet_path,
+        options(),
+        BlockHeight::new(9),
+    )?);
+    let mut authority = StallsRenewal::new(&canonical, StalledRenewal::FinalAdmission);
+    assert!(matches!(
+        open_fenced(&wallet_path, &canonical)?.advance_to_ready(
+            &canonical,
+            advance_options(2)?,
+            &mut authority
+        ),
+        Err(RocksDbWalletError::ReadyHandoffNotAdmitted { .. })
+    ));
+    assert!(matches!(
+        open_following(&wallet_path),
+        Err(RocksDbWalletError::StoreFenced { .. })
+    ));
+    assert_eq!(
+        open_fenced(&wallet_path, &canonical)?.fence().through(),
+        canonical.sequence_checkpoint().through()
+    );
+    Ok(())
+}
+
+#[test]
+fn a_post_write_renewal_that_returns_after_expiry_is_reported_on_a_durable_ready_store()
+-> TestResult {
+    let temporary = TempDir::new()?;
+    let canonical = followed_canonical(&temporary, "canonical", 0, u32::MAX)?;
+    let wallet_path = temporary.path().join("wallet");
+    drop(build_wallet_at_settled_fence(
+        &canonical,
+        &wallet_path,
+        options(),
+        BlockHeight::new(9),
+    )?);
+    let mut authority = StallsRenewal::new(&canonical, StalledRenewal::AfterReadyWrite);
+    assert!(matches!(
+        open_fenced(&wallet_path, &canonical)?.advance_to_ready(
+            &canonical,
+            advance_options(2)?,
+            &mut authority
+        ),
+        Err(RocksDbWalletError::ReadyHandoffRetentionLapsed { .. })
+    ));
+    // Durable READY is the documented outcome, and the error says so.
+    assert_eq!(
+        open_following(&wallet_path)?
+            .ready_evidence()
+            .source_position
+            .tip,
+        canonical.ready_evidence().visible_tip
+    );
+    Ok(())
+}
+
+/// Which retention renewal [`StallsRenewal`] stalls.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StalledRenewal {
+    FinalAdmission,
+    AfterReadyWrite,
+}
+
+/// Stalls one retention renewal until the lease it renews has expired.
+///
+/// The lease clock holds still until a stall is armed. Its next reading, the
+/// one a renewal takes before the writer renews, returns the current time and
+/// moves the clock to the lease's expiry, so the writer accepts the renewal
+/// and the renewal returns at that expiry.
+struct StallsRenewal<'writer> {
+    inner: RocksDbCanonicalHandoffAuthority<'writer>,
+    stall: Rc<Cell<Option<UnixTimestampMillis>>>,
+    stalled: StalledRenewal,
+    admitted: bool,
+}
+
+impl<'writer> StallsRenewal<'writer> {
+    fn new(writer: &'writer RocksDbCanonicalStore, stalled: StalledRenewal) -> Self {
+        let clock = Rc::new(Cell::new(UnixTimestampMillis::now()));
+        let stall = Rc::new(Cell::new(None));
+        let lease_stall = Rc::clone(&stall);
+        Self {
+            inner: writer_authority(writer).with_lease_clock(move || {
+                let now = clock.get();
+                if let Some(stalled_until) = lease_stall.take() {
+                    clock.set(stalled_until);
+                }
+                now
+            }),
+            stall,
+            stalled,
+            admitted: false,
+        }
+    }
+
+    fn arm(&self) -> Result<(), RocksDbWalletError> {
+        let lease =
+            self.inner
+                .retention_lease()
+                .ok_or(RocksDbWalletError::ReadyHandoffNotAdmitted {
+                    reason: "no retention to stall",
+                })?;
+        self.stall.set(Some(lease.expires_at()));
+        Ok(())
+    }
+}
+
+impl WalletReadyHandoffAuthority for StallsRenewal<'_> {
+    fn reorg_window_blocks(&mut self) -> Result<u32, RocksDbWalletError> {
+        self.inner.reorg_window_blocks()
+    }
+    fn retain_event(
+        &mut self,
+        network: Network,
+        source: WalletCanonicalSourceIdentity,
+    ) -> Result<(), RocksDbWalletError> {
+        self.inner.retain_event(network, source)
+    }
+    fn renew_retention(&mut self) -> Result<WalletRetentionRenewal, RocksDbWalletError> {
+        if self.admitted && self.stalled == StalledRenewal::AfterReadyWrite {
+            self.arm()?;
+        }
+        self.inner.renew_retention()
+    }
+    fn admit_ready(
+        &mut self,
+        network: Network,
+        source: WalletCanonicalSourceIdentity,
+    ) -> Result<WalletRetentionRenewal, RocksDbWalletError> {
+        if self.stalled == StalledRenewal::FinalAdmission {
+            self.arm()?;
+        }
+        let admitted = self.inner.admit_ready(network, source)?;
+        self.admitted = true;
+        Ok(admitted)
+    }
+}
+
+#[test]
+fn the_undo_depth_binding_holds_to_the_logical_byte_limit() -> TestResult {
+    let temporary = TempDir::new()?;
+    let canonical = followed_canonical_with_window(&temporary, "canonical", 3)?;
+    let wallet_path = temporary.path().join("wallet");
+    // Fenced at the settled tip, so the READY write that records the deeper
+    // depth is the only transition.
+    drop(build_wallet_at_settled_fence(
+        &canonical,
+        &wallet_path,
+        options_with_depth(1),
+        canonical.sequence_checkpoint().through().height,
+    )?);
+    for (limit, refused_as_invalid) in [
+        (NonZeroU64::MIN, false),
+        (
+            NonZeroU64::new(
+                zinder_wallet_rocksdb::MAX_WALLET_PROJECTION_TRANSITION_LOGICAL_BYTES + 1,
+            )
+            .ok_or("zero bytes")?,
+            true,
+        ),
+    ] {
+        let limited = WalletFenceAdvanceOptions {
+            max_transition_logical_bytes: limit,
+            ..advance_options(4)?
+        };
+        let refusal = open_fenced(&wallet_path, &canonical)?.advance_to_ready(
+            &canonical,
+            limited,
+            &mut writer_authority(&canonical),
+        );
+        if refused_as_invalid {
+            assert!(matches!(
+                refusal,
+                Err(RocksDbWalletError::InvalidTransitionLogicalByteLimit { .. })
+            ));
+        } else {
+            assert!(matches!(
+                refusal,
+                Err(RocksDbWalletError::TransitionLogicalByteLimit { .. })
+            ));
+        }
+        assert_eq!(
+            open_fenced(&wallet_path, &canonical)?.supported_reorg_depth(),
+            1
+        );
+    }
+    Ok(())
+}
+
+/// Loses the retention right after admission: by expiry and pruning, or by
+/// another acquisition that reclaims the lease identity.
+struct LapsingAfterAdmission<'writer> {
+    inner: RocksDbCanonicalHandoffAuthority<'writer>,
+    writer: &'writer RocksDbCanonicalStore,
+    reclaim: bool,
+}
+
+impl WalletReadyHandoffAuthority for LapsingAfterAdmission<'_> {
+    fn reorg_window_blocks(&mut self) -> Result<u32, RocksDbWalletError> {
+        self.inner.reorg_window_blocks()
+    }
+    fn retain_event(
+        &mut self,
+        network: Network,
+        source: WalletCanonicalSourceIdentity,
+    ) -> Result<(), RocksDbWalletError> {
+        self.inner.retain_event(network, source)
+    }
+    fn renew_retention(&mut self) -> Result<WalletRetentionRenewal, RocksDbWalletError> {
+        self.inner.renew_retention()
+    }
+    fn admit_ready(
+        &mut self,
+        network: Network,
+        source: WalletCanonicalSourceIdentity,
+    ) -> Result<WalletRetentionRenewal, RocksDbWalletError> {
+        let admitted = self.inner.admit_ready(network, source)?;
+        let store_error = |source| RocksDbWalletError::ReadyHandoffRetention { source };
+        let lease =
+            self.inner
+                .retention_lease()
+                .ok_or(RocksDbWalletError::ReadyHandoffNotAdmitted {
+                    reason: "admission left no retention lease",
+                })?;
+        let now = UnixTimestampMillis::now();
+        if self.reclaim {
+            self.writer
+                .acquire_projection_build_lease(
+                    zinder_store::ProjectionBuildLease::new(
+                        lease.id(),
+                        lease.anchor(),
+                        lease.expires_at(),
+                    ),
+                    now,
+                )
+                .map_err(store_error)?;
+        } else {
+            self.writer
+                .release_projection_build_lease(lease)
+                .map_err(store_error)?;
+        }
+        Ok(admitted)
+    }
+}
+
+#[test]
+fn a_handoff_against_a_writer_that_settles_elsewhere_is_refused() -> TestResult {
+    let temporary = TempDir::new()?;
+    // Both stores follow the same blocks and record the same epochs, events,
+    // and visible tip, but the writer's three-block window settles through
+    // block 8 while the view's two-block window settles through block 9.
+    let view = followed_canonical(&temporary, "canonical", 0, u32::MAX)?;
+    let writer = followed_canonical_with_window(&temporary, "canonical-three-block-window", 3)?;
+    assert_eq!(
+        view.ready_evidence().visible_tip,
+        writer.ready_evidence().visible_tip
+    );
+    assert_eq!(
+        view.ready_evidence().visible_event_sequence,
+        writer.ready_evidence().visible_event_sequence
+    );
+    assert_ne!(view.sequence_checkpoint(), writer.sequence_checkpoint());
+    let wallet_path = temporary.path().join("wallet");
+    let fenced =
+        build_wallet_at_settled_fence(&view, &wallet_path, options(), BlockHeight::new(3))?.store;
+    assert!(matches!(
+        fenced.advance_to_ready(&view, advance_options(2)?, &mut writer_authority(&writer)),
+        Err(RocksDbWalletError::ReadyHandoffNotAdmitted { .. })
+    ));
+    // The refusal records neither the writer's deeper window nor a step.
+    let fenced = open_fenced(&wallet_path, &view)?;
+    assert_eq!(fenced.fence().through().height.value(), 3);
+    assert_eq!(fenced.supported_reorg_depth(), REORG_WINDOW_BLOCKS);
+    // A retry against the view's own writer becomes READY at its window,
+    // which the projector's depth check accepts.
+    drop(fenced.advance_to_ready(&view, advance_options(2)?, &mut writer_authority(&view))?);
+    let mut following = open_following(&wallet_path)?;
+    following.raise_supported_reorg_depth(view.reorg_policy().reorg_window_blocks())?;
+    assert_eq!(following.supported_reorg_depth(), REORG_WINDOW_BLOCKS);
+    Ok(())
+}
+
+#[test]
+fn a_handoff_against_a_writer_with_other_facts_at_the_same_position_is_refused() -> TestResult {
+    let temporary = TempDir::new()?;
+    // Both stores record the same epochs, events, and visible and settled
+    // tips, but block 8 pays a different value on the writer, so the two
+    // histories differ only in their sequence digest.
+    let view = followed_canonical(&temporary, "canonical", 0, u32::MAX)?;
+    let mut blocks = chain(10, 0, u32::MAX);
+    blocks[7].transactions[0]
+        .transparent_outputs
+        .get_mut(1)
+        .ok_or("block 8 pays two outputs")?
+        .value_zat += 1_000;
+    let writer = construct_canonical(
+        &temporary.path().join("canonical-other-facts"),
+        &blocks[..6],
+    )?;
+    let writer = append_blocks(writer, &blocks[6..])?;
+    let (view_fence, writer_fence) = (view.event_fence(), writer.event_fence());
+    assert_eq!(view_fence.chain_epoch_id(), writer_fence.chain_epoch_id());
+    assert_eq!(
+        view_fence.chain_event_sequence(),
+        writer_fence.chain_event_sequence()
+    );
+    assert_eq!(view_fence.visible_tip(), writer_fence.visible_tip());
+    assert_eq!(
+        view.sequence_checkpoint().through(),
+        writer.sequence_checkpoint().through()
+    );
+    assert_ne!(view_fence.sequence_digest(), writer_fence.sequence_digest());
+    let wallet_path = temporary.path().join("wallet");
+    let fenced =
+        build_wallet_at_settled_fence(&view, &wallet_path, options(), BlockHeight::new(3))?.store;
+    assert!(matches!(
+        fenced.advance_to_ready(&view, advance_options(2)?, &mut writer_authority(&writer)),
+        Err(RocksDbWalletError::ReadyHandoffNotAdmitted { .. })
+    ));
+    assert_eq!(
+        open_fenced(&wallet_path, &view)?
+            .fence()
+            .through()
+            .height
+            .value(),
+        3
+    );
+    Ok(())
+}
+
+/// Reports a writer window other than the store's own, delegating the rest.
+struct ShallowWindow<'writer>(RocksDbCanonicalHandoffAuthority<'writer>, u32);
+
+impl WalletReadyHandoffAuthority for ShallowWindow<'_> {
+    fn reorg_window_blocks(&mut self) -> Result<u32, RocksDbWalletError> {
+        Ok(self.1)
+    }
+    fn retain_event(
+        &mut self,
+        network: Network,
+        source: WalletCanonicalSourceIdentity,
+    ) -> Result<(), RocksDbWalletError> {
+        self.0.retain_event(network, source)
+    }
+    fn renew_retention(&mut self) -> Result<WalletRetentionRenewal, RocksDbWalletError> {
+        self.0.renew_retention()
+    }
+    fn admit_ready(
+        &mut self,
+        network: Network,
+        source: WalletCanonicalSourceIdentity,
+    ) -> Result<WalletRetentionRenewal, RocksDbWalletError> {
+        self.0.admit_ready(network, source)
+    }
+}
+
+/// Prunes the writer's event history to its newest event before every renewal.
+struct PruningWriter<'writer> {
+    inner: RocksDbCanonicalHandoffAuthority<'writer>,
+    writer: &'writer RocksDbCanonicalStore,
+    release_retention_first: bool,
+}
+
+impl WalletReadyHandoffAuthority for PruningWriter<'_> {
+    fn reorg_window_blocks(&mut self) -> Result<u32, RocksDbWalletError> {
+        self.inner.reorg_window_blocks()
+    }
+    fn retain_event(
+        &mut self,
+        network: Network,
+        source: WalletCanonicalSourceIdentity,
+    ) -> Result<(), RocksDbWalletError> {
+        self.inner.retain_event(network, source)
+    }
+    fn renew_retention(&mut self) -> Result<WalletRetentionRenewal, RocksDbWalletError> {
+        let store_error = |source| RocksDbWalletError::ReadyHandoffRetention { source };
+        if self.release_retention_first
+            && let Some(lease) = self.inner.retention_lease()
+        {
+            self.writer
+                .release_projection_build_lease(lease)
+                .map_err(store_error)?;
+        }
+        self.writer
+            .prune_canonical_events_before(
+                self.writer.ready_evidence().visible_event_sequence,
+                UnixTimestampMillis::now(),
+            )
+            .map_err(store_error)?;
+        self.inner.renew_retention()
+    }
+    fn admit_ready(
+        &mut self,
+        network: Network,
+        source: WalletCanonicalSourceIdentity,
+    ) -> Result<WalletRetentionRenewal, RocksDbWalletError> {
+        self.inner.admit_ready(network, source)
+    }
+}
+
+fn open_following(wallet_path: &Path) -> Result<RocksDbWalletFollowingStore, RocksDbWalletError> {
+    RocksDbWalletStore::open_ready_for_following(
+        wallet_path,
+        Network::ZcashRegtest,
+        RocksDbResourceBudget::for_local_tests(),
+    )
+}
+
+/// Follows the wallet to the current canonical writer and requires the same
+/// logical evidence as a cold READY build there.
+fn follow_to_current_writer(
+    temporary: &TempDir,
+    wallet_path: &Path,
+    secondary_name: &str,
+    reorg_window_blocks: u32,
+) -> TestResult {
+    let secondary = RocksDbCanonicalSecondary::open_ready(
+        temporary.path().join("canonical"),
+        temporary.path().join(secondary_name),
+        &inactive_upgrade_activations()?,
+        CanonicalStoreRequirements::for_blob_retention(RawBlobRetention::All),
+        CanonicalReorgPolicy::new(reorg_window_blocks)?,
+        RocksDbResourceBudget::for_local_tests(),
+    )?;
+    let mut following = open_following(wallet_path)?;
+    let source = WalletCanonicalSourceIdentity::from_ready_evidence(following.ready_evidence());
+    let cursor = source.source_position().event_cursor.as_bytes();
+    let events = secondary.canonical_event_history(CanonicalEventHistoryRequest::new(
+        Some(&cursor),
+        NonZeroU32::new(64).ok_or("zero page")?,
+    ))?;
+    let target = secondary.event_fence();
+    let replay = zinder_core::BlockHeightRange::inclusive(
+        source
+            .source_position()
+            .tip
+            .height
+            .next()
+            .ok_or("tip has no successor")?,
+        target.visible_tip().height,
+    );
+    following.reconcile_canonical_event_sequence(
+        source,
+        &events,
+        target,
+        secondary.ready_evidence().sequence_checkpoint.through(),
+        None,
+        replay,
+        transition_bytes()?,
+        secondary.scan_canonical_replay_range(replay)?,
+    )?;
+    let cold = build_wallet_from_canonical(
+        &secondary,
+        temporary.path().join(format!("{secondary_name}-cold")),
+        options_with_depth(reorg_window_blocks),
+    )?;
+    let followed = following.into_ready_store(cold.report.canonical_source_identity())?;
+    assert_eq!(followed.ready_evidence(), cold.store.ready_evidence());
     Ok(())
 }
 
@@ -1271,4 +2111,22 @@ fn open_fenced_after(
 ) -> Result<RocksDbWalletFencedStore, RocksDbWalletError> {
     drop(previous);
     open_fenced(wallet_path, canonical)
+}
+
+fn writer_authority(writer: &RocksDbCanonicalStore) -> RocksDbCanonicalHandoffAuthority<'_> {
+    RocksDbCanonicalHandoffAuthority::new(
+        writer,
+        ProjectionBuildLeaseId::from_bytes([0x48; 16]),
+        Duration::from_secs(3_600),
+    )
+}
+
+fn open_primary_at(root: &Path) -> Result<RocksDbCanonicalStore, Box<dyn std::error::Error>> {
+    Ok(RocksDbCanonicalStore::open_ready(
+        root.join("canonical"),
+        &inactive_upgrade_activations()?,
+        RawBlobRetention::All,
+        CanonicalReorgPolicy::new(REORG_WINDOW_BLOCKS)?,
+        RocksDbResourceBudget::for_local_tests(),
+    )?)
 }
