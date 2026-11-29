@@ -1,0 +1,7 @@
+kind: fixed
+body: '`zinder backup verify` and `zinder backup restore` no longer panic with "Mismatch between definition and access of `network`", so backups can be verified and restored through the unified binary again. `zinder backup` now rejects an unknown `--network` name before it runs any action.'
+time: 2026-11-29T18:00:00.000000000Z
+custom:
+    Bump: patch
+    PR: "829"
+    Upgrade: compatible
