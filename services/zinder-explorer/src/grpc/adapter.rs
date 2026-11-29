@@ -330,7 +330,11 @@ impl ExplorerQueryGrpcAdapter {
             materialized_view_store_online: self
                 .views()
                 .is_some_and(MaterializedViewStore::has_explorer_view_manifest),
-            prevout_resolution_online: self.prevout_resolution_online && wallet_query_online,
+            // Prevout resolution reads the spend view, so a stopped view
+            // withholds the fee capability too.
+            prevout_resolution_online: self.prevout_resolution_online
+                && wallet_query_online
+                && self.views().is_some(),
             transaction_history_available: transaction_history_readiness
                 .is_some_and(TransactionHistoryMaterializedViewReadiness::is_available),
             transaction_history_complete,
@@ -465,6 +469,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
         &self,
         _request: Request<ServerInfoRequest>,
     ) -> Result<Response<ServerInfoResponse>, Status> {
+        let views_watch = self.views_watch();
         // ServerInfo carries the standard ExplorerFreshness envelope per
         // ADR-0019 so consumers can read `chain_view.upstream_tip` from the
         // bootstrap call, before any materialized-view-backed capability is up.
@@ -499,7 +504,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
         } else {
             None
         };
-        Ok(Response::new(ServerInfoResponse {
+        let response = Response::new(ServerInfoResponse {
             freshness: Some(freshness),
             info: Some(ExplorerServerInfo {
                 common: Some(ops::ServerInfo {
@@ -518,7 +523,10 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
                 materialized_view_status,
                 materialized_view_identities: self.materialized_view_identities(),
             }),
-        }))
+        });
+        // Capability and coverage claims must come from states in which
+        // replay was not stopped.
+        self.confirm_views(views_watch, "ServerInfo", Ok(response))
     }
 
     async fn transaction_detail(
@@ -1630,7 +1638,10 @@ impl ExplorerQueryGrpcAdapter {
         let (Some(watch), Some(store)) = (watch, self.materialized_view_store.as_ref()) else {
             return Ok(response);
         };
-        if watch.stopped() || store.replay_stop_unchanged_since(watch) {
+        // The watch must be unchanged whether the request began with the
+        // views current or stopped: a stop or a catch-up that observed one
+        // during the request means its reads may span both states.
+        if store.replay_stop_watch() == watch {
             return Ok(response);
         }
         Err(ExplorerError::upstream_unreachable(format!(

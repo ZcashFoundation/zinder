@@ -277,6 +277,15 @@ async fn a_replay_stop_marker_withdraws_the_block_views() -> Result<()> {
     let secondary = seeded.secondary_store.clone();
     let (mut client, explorer_handle) =
         spawn_explorer_query_server(seeded.secondary_store.clone(), wallet_addr).await?;
+    let advertised = client
+        .server_info(ServerInfoRequest {})
+        .await?
+        .into_inner()
+        .info
+        .and_then(|info| info.common)
+        .map(|common| common.capabilities)
+        .ok_or_else(|| eyre!("server info missing common ops.ServerInfo"))?;
+    assert_advertises_capability(&advertised, EXPLORER_TRANSACTION_FEES_V1);
     let summaries = || BlockSummariesInRangeRequest {
         start_height: 1,
         end_height: 1,
@@ -326,12 +335,12 @@ async fn a_replay_stop_marker_withdraws_the_block_views() -> Result<()> {
         .and_then(|info| info.common)
         .map(|common| common.capabilities)
         .ok_or_else(|| eyre!("server info missing common ops.ServerInfo"))?;
-    assert!(
-        !capabilities
-            .iter()
-            .any(|capability| capability == EXPLORER_BLOCK_SUMMARY_V1),
-        "a stopped view must not be advertised: {capabilities:?}"
-    );
+    for withheld in [EXPLORER_BLOCK_SUMMARY_V1, EXPLORER_TRANSACTION_FEES_V1] {
+        assert!(
+            !capabilities.iter().any(|capability| capability == withheld),
+            "{withheld} must not be advertised over a stopped view: {capabilities:?}"
+        );
+    }
 
     explorer_handle.abort();
     let _ = explorer_handle.await;
