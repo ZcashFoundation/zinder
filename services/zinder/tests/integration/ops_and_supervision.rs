@@ -15,6 +15,9 @@ use zinder::{
     ops::{RoleOpsSnapshot, SharedOpsState, StartupStage, spawn_supervisor_ops},
 };
 use zinder_core::Network;
+use zinder_materialized_views::{
+    BLOCK_SUMMARY_SCHEMA, MaterializedViewStore, MaterializedViewStoreOptions,
+};
 use zinder_store::RocksDbResourceBudget;
 use zinder_testkit::{
     CanonicalBaseline, CanonicalWriterFixture, ChainFixture, sample_regtest_upgrade_activations,
@@ -345,6 +348,66 @@ async fn light_wallet_readers_only_starts_without_a_wallet_store() -> eyre::Resu
             StartupStage::WaitingForServingListeners,
         )
         .await?;
+        stop_supervisor(&mut child).await
+    }
+    .await;
+    if outcome.is_err() {
+        let _ = child.kill();
+    }
+    outcome
+}
+
+#[tokio::test]
+async fn the_explorer_serves_its_canonical_methods_with_a_view_store_it_refuses() -> eyre::Result<()>
+{
+    let sandbox = TempDir::new()?;
+    let canonical = publish_canonical_fixture()?;
+    // A view store that records only one bundled view, which the Explorer
+    // refuses to admit, as after an upgrade that changed the view set.
+    drop(MaterializedViewStore::open(
+        MaterializedViewStore::path_for_canonical(canonical.canonical_primary_path()),
+        MaterializedViewStoreOptions {
+            consumers: &[BLOCK_SUMMARY_SCHEMA],
+            ..MaterializedViewStoreOptions::default()
+        },
+    )?);
+    let ops_addr = allocate_free_port()?;
+    let explorer_addr = allocate_free_port()?;
+    let cfg_path = sandbox.path().join("explorer.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "[network]\nname = \"zcash-regtest\"\n\n\
+             [ops]\nlisten_addr = \"{ops_addr}\"\n\n\
+             [storage]\npath = \"{}\"\nsecondary_path = \"{}\"\n\n\
+             [explorer]\nlisten_addr = \"{explorer_addr}\"\n",
+            canonical.canonical_primary_path().display(),
+            sandbox.path().join("explorer-secondary").display(),
+        ),
+    )?;
+    let cfg_str = cfg_path.to_str().ok_or_else(|| eyre::eyre!("path"))?;
+    let mut child = clean_zinder_command(&["run", "explorer", "--config", cfg_str])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let outcome = async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(status) = child.try_wait()? {
+                let mut stderr = String::new();
+                if let Some(mut pipe) = child.stderr.take() {
+                    pipe.read_to_string(&mut stderr)?;
+                }
+                eyre::bail!("the Explorer exited over a refused view store ({status}): {stderr}");
+            }
+            if let Ok((200, _)) = http_get(ops_addr, "/readyz").await {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                eyre::bail!("timed out waiting for the Explorer to become ready");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         stop_supervisor(&mut child).await
     }
     .await;

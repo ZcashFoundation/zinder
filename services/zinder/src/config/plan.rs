@@ -412,7 +412,9 @@ fn build_role_spec(
         role,
         non_secret_toml,
         secret_env,
-        required_for_readyz: true,
+        // The views are optional: the materializer's readiness never holds
+        // the supervisor's, so wallet roles serve without it.
+        required_for_readyz: role != ServiceRole::Materializer,
         validation_config,
     })
 }

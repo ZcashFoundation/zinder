@@ -189,13 +189,27 @@ docker compose --env-file /etc/zinder/deploy.env \
   -f deploy/docker-compose.yml up -d --no-build
 ```
 
-`zinder-index` adds `zinder-materializer`, which builds the views, and `zinder-serve` adds `zinder-explorer` (`:9068`) and `zinder-compat-cipherscan` (`:9070`). Views live under `<data_dir>/canonical/materialized-views` and pause automatically on low free space ([Explorer plane](../architecture/explorer-plane.md#what-it-needs)). Canonical-only displaced-block RPCs (`DisplacedBlockHistory`, `DisplacedBlockDetail`) begin serving once `zinder-index` reaches canonical READY (restart `zinder-serve` if `zinder-explorer` started before canonical primary became READY); `BlockDetail`, block production, `BlockTransactions`, `CommitmentRootSearch`, and aggregate/search methods additionally depend on the materializer's catch-up/backfill coverage and `WalletQuery` readiness. If an upgrade changes view schemas (`materialized_view_store_open_failed`):
+`zinder-index` adds `zinder-materializer`, which builds the views, and `zinder-serve` adds `zinder-explorer` (`:9068`) and `zinder-compat-cipherscan` (`:9070`). Views live under `<data_dir>/canonical/materialized-views` and pause automatically on low free space ([Explorer plane](../architecture/explorer-plane.md#what-it-needs)). Canonical-only displaced-block RPCs (`DisplacedBlockHistory`, `DisplacedBlockDetail`) begin serving once `zinder-index` reaches canonical READY (restart `zinder-serve` if `zinder-explorer` started before canonical primary became READY); `BlockDetail`, block production, `BlockTransactions`, `CommitmentRootSearch`, and aggregate/search methods additionally depend on the materializer's catch-up/backfill coverage and `WalletQuery` readiness. If an upgrade changes the view store format or view schemas, the materializer exits with `materializer_run_failed` and a schema mismatch, the supervisor drops it, and the Explorer logs `materialized_view_store_refused` and serves only its canonical methods. Rebuild the views on a fresh path:
 
 1. Record capabilities from `ExplorerQuery.ServerInfo`.
 2. Stop `zinder-serve` and `zinder-index` (or restart cleanly after moving views).
 3. Move `/var/lib/zinder/canonical/materialized-views` out of the canonical path on the same volume.
 4. Start `zinder-index` and `zinder-serve` (the materializer rebuilds the views while wallet serving continues).
 5. Delete the moved directory once `ServerInfo` reports `lag_blocks: 0` and all expected capabilities.
+
+To roll back before step 5, stop both services, restore the moved directory, restore the previous release's configuration, and redeploy that release.
+
+### Recover views stopped on a transition
+
+The materializer stops block replay, instead of guessing, when an interrupted multi-batch transition cannot continue:
+
+| Error | Cause |
+| --- | --- |
+| `InterruptedTransitionReplaced` | A reorg replaced the block the interrupted transition last applied, or its target. |
+| `InterruptedRollbackUnsupported` | The record is in a phase, or a record version, this release cannot continue, as after rolling back from a later release. |
+| `TransitionRecordMismatch` | The record names a different transition than the one replay reaches next. |
+
+You see `zinder_materialized_view_replay_stopped{reason}` at 1 on the materializer's `/metrics` (`transition_replaced` or `transition_unsupported`), one `materialized_view_replay_stopped` error log, and a `materialized_view_tailer_replay_failed` warning on every retry. The materializer stays ready and retries each pass; Explorer view-backed methods fail with `UNAVAILABLE`, their capabilities are unadvertised, and canonical and wallet serving keep running. Replay never clears this state by itself. Rebuild the views with steps 1 to 5 above. The rebuild keeps no reorg incidents older than canonical event retention (`retention.chain_event_retention_hours`).
 
 ## Upgrade, restart, and roll back
 

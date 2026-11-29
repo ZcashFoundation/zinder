@@ -28,9 +28,9 @@ use zinder_core::{
 use zinder_explorer::{ExplorerQueryGrpcAdapter, ExplorerServerInfoSettings};
 use zinder_materialized_views::{
     BLOCK_SUMMARY_COLUMN_FAMILY, BLOCK_SUMMARY_CONSUMER_NAME, BlockSummaryConsumer,
-    MaterializedViewStore, MaterializedViewStoreOptions, REORG_INCIDENTS_CONSUMER_NAME,
-    TRANSPARENT_ADDRESS_DELTAS_COLUMN_FAMILY, TRANSPARENT_ADDRESS_DELTAS_CONSUMER_NAME,
-    TransparentAddressDeltasConsumer,
+    MaterializedViewReplayStop, MaterializedViewStore, MaterializedViewStoreOptions,
+    REORG_INCIDENTS_CONSUMER_NAME, TRANSPARENT_ADDRESS_DELTAS_COLUMN_FAMILY,
+    TRANSPARENT_ADDRESS_DELTAS_CONSUMER_NAME, TransparentAddressDeltasConsumer,
 };
 use zinder_proto::capabilities::{
     EXPLORER_BLOCK_ACTIVITY_DISTRIBUTION_V1, EXPLORER_BLOCK_SUMMARY_V1,
@@ -260,6 +260,68 @@ async fn explorer_query_serves_block_summary_from_secondary_materialized_view_st
     assert_eq!(response.summaries.len(), 1);
     assert_eq!(response.summaries[0].block_height, 1);
     assert_eq!(response.summaries[0].confirmations, 1);
+
+    explorer_handle.abort();
+    let _ = explorer_handle.await;
+    wallet_handle.abort();
+    let _ = wallet_handle.await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_replay_stop_marker_withdraws_the_block_views() -> Result<()> {
+    let chain_fixture = ChainFixture::new(Network::ZcashRegtest).extend_blocks(1);
+    let (_store_fixture, wallet_addr, wallet_handle) =
+        spawn_wallet_query_server(&chain_fixture).await?;
+    let seeded = seeded_block_summary_materialized_view_store(&chain_fixture)?;
+    let secondary = seeded.secondary_store.clone();
+    let (mut client, explorer_handle) =
+        spawn_explorer_query_server(seeded.secondary_store.clone(), wallet_addr).await?;
+    let summaries = || BlockSummariesInRangeRequest {
+        start_height: 1,
+        end_height: 1,
+        at_epoch_id: None,
+    };
+    assert_eq!(
+        client
+            .block_summaries_in_range(summaries())
+            .await?
+            .into_inner()
+            .summaries
+            .len(),
+        1
+    );
+
+    let primary = MaterializedViewStore::open(
+        seeded._tempdir.path().join("materialized-view-primary"),
+        MaterializedViewStoreOptions {
+            sync_writes: false,
+            consumers: MaterializedViewStore::bundled_consumers(),
+            rocksdb_resource_budget: zinder_store::RocksDbResourceBudget::for_local_tests(),
+            reorg_policy: None,
+        },
+    )?;
+    primary.record_replay_stop(MaterializedViewReplayStop::TransitionReplaced)?;
+    secondary.try_catch_up()?;
+
+    let withdrawn = client
+        .block_summaries_in_range(summaries())
+        .await
+        .err()
+        .ok_or_else(|| eyre!("a stopped view must not be served as current"))?;
+    assert_eq!(withdrawn.code(), tonic::Code::Unavailable);
+    let server_info = client.server_info(ServerInfoRequest {}).await?.into_inner();
+    let capabilities = server_info
+        .info
+        .and_then(|info| info.common)
+        .map(|common| common.capabilities)
+        .ok_or_else(|| eyre!("server info missing common ops.ServerInfo"))?;
+    assert!(
+        !capabilities
+            .iter()
+            .any(|capability| capability == EXPLORER_BLOCK_SUMMARY_V1),
+        "a stopped view must not be advertised: {capabilities:?}"
+    );
 
     explorer_handle.abort();
     let _ = explorer_handle.await;

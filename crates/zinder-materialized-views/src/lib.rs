@@ -174,9 +174,9 @@ pub use error::{
 pub use store::{
     ChainEventDispatchConsumers, ChainEventDispatchInputs, ChainEventWriteProgress, ConsumerEntry,
     MATERIALIZED_VIEW_STORE_FORMAT_VERSION, MATERIALIZED_VIEW_STORE_SUBDIR,
-    MaterializedViewCoverage, MaterializedViewCursorEntry, MaterializedViewState,
-    MaterializedViewStore, MaterializedViewStoreOptions, MaterializedViewStoreReadSnapshot,
-    MaterializedViewStoreTable, MaterializedViewTransitionPhase,
+    MaterializedViewCoverage, MaterializedViewCursorEntry, MaterializedViewReplayStop,
+    MaterializedViewState, MaterializedViewStore, MaterializedViewStoreOptions,
+    MaterializedViewStoreReadSnapshot, MaterializedViewStoreTable, MaterializedViewTransitionPhase,
     MaterializedViewTransitionProgress, MaterializedViewTransitionTarget,
     MaterializedViewWriteMeasurement, UndoIndexPruning,
 };

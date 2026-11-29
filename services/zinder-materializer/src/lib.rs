@@ -33,7 +33,7 @@ pub use materialized_view_replay::{
     MaterializedViewTailer, ReplayPrevoutCaches, TransparentAddressRankingBuildStep,
     VolumeSpaceGuard, open_primary_materialized_view_store, seed_backfill_owned_consumer_cursors,
     spawn_materialized_view_replay_budget_metrics_task, spawn_materialized_view_tailer_task,
-    spawn_undo_index_pruning_task,
+    spawn_undo_index_pruning_task, wait_for_view_work_admission,
 };
 pub use replay_schedule::{MaterializedViewReplayConfig, ViewBackfillGate};
 pub use transaction_component_backfill::{

@@ -21,13 +21,16 @@ Views are optional and rebuildable. A view failure never changes canonical or wa
 
 ## Who writes the views and when
 
-`zinder-materializer` (`zinder run materializer`) is the only writer of the views. It runs as its own process, and the `explorer` preset starts it beside `zinder-ingest` and `zinder-projector`. `zinder-ingest` never opens the view store and never waits on it, so view work cannot block a canonical commit. When the materializer runs as its own service, as the native systemd units run it, a materializer crash or out-of-memory kill leaves canonical ingest and wallet serving running. Under a preset supervisor (`zinder index` or `zinder serve`), its unexpected exit drains the supervised group, as any role's does.
+`zinder-materializer` (`zinder run materializer`) is the only writer of the views. It runs as its own process, and the `explorer` preset starts it beside `zinder-ingest` and `zinder-projector`. `zinder-ingest` never opens the view store and never waits on it, so view work cannot block a canonical commit, and the projector and wallet readers never wait for the materializer. How far a materializer fault reaches depends on the deployment layout:
+
+- **Separate services**, such as the native systemd units or one container per role: the materializer has its own memory limit, crash, and restart. Its crash or out-of-memory kill leaves canonical ingest and wallet serving running, and a canonical writer restart does not restart it; view work pauses until `IngestControl.WriterStatus` answers again.
+- **A unified supervisor** (`zinder index` or `zinder serve`, as the Compose and single-volume presets run them): the roles share one process group and one container memory limit. The supervisor drops an exited materializer without stopping the other roles and does not restart it, and its `/readyz` never requires the materializer. The materializer raises its own `oom_score_adj` to 1000, so the kernel's out-of-memory killer picks it before any other role in the container, and its memory governor pauses replay and releases its spend caches as the container's non-reclaimable memory approaches the limit. Neither caps the materializer's memory. Any other role's exit, ingest's included, still drains the whole group with the materializer: the shared exit boundary is a limit of the single-process-group presets.
 
 The materializer works in this order:
 
 1. It waits until the canonical store is published, then opens its own canonical secondary and the view store as a primary. It refuses a canonical store whose history does not start at height 1.
 2. It admits the view store only if the recorded consumers match this release's bundled set exactly (see [Schema versions](#schema-versions)), and reports ready once the store is admitted.
-3. It asks the canonical writer for its phase through `IngestControl.WriterStatus` every second. View work runs only while the writer reports `FOLLOWING_TIP`, and pauses while the writer constructs, catches up, or cannot be reached.
+3. It asks the canonical writer for its phase through `IngestControl.WriterStatus` every second. View work runs only while the writer reports `FOLLOWING_TIP`, memory permits, and the volume holds `materializer.min_free_bytes`, and pauses while the writer constructs, catches up, or cannot be reached. Cursor seeding, block replay, the reorg-incident replay, the backfills, and the ranking build all obey this gate, and replay checks it between event pages and before every write. Undo-index pruning is exempt, because it only deletes undo below the reorg window.
 4. It replays committed blocks into every view and then follows new blocks.
 5. Once replay reaches the tip, it runs the historical backfills for the conventional-fee distribution and the transaction-component summary.
 
@@ -48,7 +51,7 @@ Each consumer declares a `MaterializedViewConsumerSchema`:
 
 These rules keep every view rebuildable and reorg-safe:
 
-- One write batch holds a consumer's rows, its view state, and its cursor advance. A crash cannot publish a cursor past the rows it describes.
+- One write batch holds a consumer's rows, its view state, and its cursor advance or transition record. A crash cannot publish a cursor past the rows it describes; process-abort tests reopen a store at every batch boundary. The store does not sync each batch to disk, so a host power loss can lose the newest batches; replay derives them again from their recorded progress, but power-loss durability is not tested.
 - Persisted keys use codecs from `zinder-core::wire` for heights, positions, timestamps, script hashes, and outpoints.
 - Reverting a block deletes exactly the rows it wrote. Height-prefixed layouts use range deletes. Other layouts keep a per-height undo index, retained for one reorg window.
 - A reorg leaves the same bytes as a fresh apply of the replacement chain, however blocks were batched. A conformance test checks this for every registered chain-event consumer except the reorg-incident log, which records the reorg itself.
@@ -90,7 +93,17 @@ Replay feeds retained chain events in order, hydrates the blocks each event name
 
 If replay cannot read canonical history or rebuild commitment state, it logs the failure and retries on its next pass; ingest's tree-state verification runs on its own schedule and reports damage when it confirms it. A well-formed stored root that disagrees with its frontier can enter the search index before background verification detects the mismatch. If you replace a damaged canonical store, rebuild the views from the replacement on a fresh view-store path. [Tree-state verification](chain-ingestion.md#tree-state-verification) and [the Explorer rebuild procedure](../runbooks/deploying-on-a-vm.md#add-the-explorer) describe detection and recovery.
 
-A transition wider than one replay batch writes its rows in several batches. The first batch commits the whole revert together with the first rows it applies. Every batch but the last also writes a transition record: the fence the transition publishes (its tip, settled tip, and event cursor), its phase, the highest block whose rows remain, the next height to apply, and the lowest height whose rows differ from the last completed transition. Only the last batch advances the consumer cursors and clears that record. After a restart, replay resumes such a transition at its recorded next height without reverting again, provided its target tip and surviving block are still canonical. Otherwise it stops with `InterruptedTransitionReplaced` rather than reapply a revert whose undo rows are gone, and the views must be rebuilt on a fresh path. This release never pages a rollback, so a record in the rollback phase stops replay with `InterruptedRollbackUnsupported`. Each view's `MaterializedViewState` advances with every batch, so Explorer reads can return rows of a transition still in progress.
+A transition wider than one replay batch writes whole heights in several batches. The first batch commits the whole revert together with the first rows it applies. Every batch but the last also writes a transition record of the state after that batch: the fence the transition publishes (its tip, settled tip, and event cursor), its phase, the last block applied, the next height, the lowest height whose rows differ from the last completed transition, and whether any batch removed rows. Only the last batch advances the consumer cursors and clears the record.
+
+Each pass resolves the record before it chooses any block work. Replay continues at the recorded next height without reverting again: toward the recorded target when that transition is next, or toward a new target at its admitted fence when the transition's event has expired. Replay stops, and writes nothing more, when:
+
+- the surviving block, or the recorded target when that transition is next, is no longer canonical (`InterruptedTransitionReplaced`);
+- the record is in the rollback phase, which this release never writes (`InterruptedRollbackUnsupported`), or cannot be decoded; or
+- the record does not match the transition replay reaches next (`TransitionRecordMismatch`).
+
+A stopped replay writes a replay-stop marker into the view store, sets `zinder_materialized_view_replay_stopped`, and retries each pass until an operator rebuilds the views ([Recover views stopped on a transition](../runbooks/deploying-on-a-vm.md#recover-views-stopped-on-a-transition)). Replay also stops at the first transition it cannot finish in a pass and starts no later one until that one completes.
+
+Readers see each view as its last batch left it, as they did when ingest wrote the views. During a multi-batch transition a view trails the canonical tip on the target branch, and it never holds rows of both branches above their common ancestor. While the replay-stop marker is present, the Explorer serves no view as current: view-backed methods fail with `UNAVAILABLE`, and their capabilities are unadvertised.
 
 When the shared cursor has expired, or the consumers disagree about it, retained events cannot show whether a reorg replaced rows the views hold. Replay then rebuilds from canonical heights instead. It first reverts the reorg window below the newest materialized height, unless the last checkpointed block is still canonical.
 
@@ -100,7 +113,9 @@ A cursor position is progress, not proof of completeness. Views that make comple
 
 ## Schema versions
 
-`MATERIALIZED_VIEW_STORE_FORMAT_VERSION` versions the shared container: manifest layout, cursor encoding, the transition record, and metadata families. Each consumer versions its own rows. Format 2 adds the transition record, so a format 1 store fails admission and must be rebuilt on a fresh path.
+`MATERIALIZED_VIEW_STORE_FORMAT_VERSION` versions the shared container: manifest layout, cursor encoding, the transition record, the replay-stop marker, and metadata families. Each consumer versions its own rows. Format 2 adds the transition record and the replay-stop marker, so a format 1 store fails admission and must be rebuilt on a fresh path. The transition record also carries its own version, and a release stops replay on a record version it does not implement.
+
+A primary decides that a path is fresh only while it holds the RocksDB lock, so a store another writer created after an unlocked probe is validated, never relabelled. A path whose column families cannot be listed fails to open; it is never treated as fresh.
 
 A fresh store records its complete manifest at creation. Every later open, primary or secondary, requires the exact consumer names, versions, column families, and physical column-family set. Any difference fails without changing the store:
 

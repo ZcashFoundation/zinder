@@ -33,7 +33,7 @@ use crate::{
     seed_backfill_owned_consumer_cursors, spawn_conventional_fee_distribution_backfill_task,
     spawn_materialized_view_replay_budget_metrics_task, spawn_materialized_view_tailer_task,
     spawn_transaction_component_backfill_task, spawn_undo_index_pruning_task,
-    spawn_writer_phase_observer,
+    spawn_writer_phase_observer, wait_for_view_work_admission,
 };
 
 pub use config::{
@@ -185,6 +185,7 @@ fn run_print_config(cli: Cli) -> ExitCode {
 /// and ready once it holds the view store primary. View lag is reported in the
 /// view status record and metrics, not as a readiness cause.
 pub async fn run_materializer(config: MaterializerConfig) -> Result<(), MaterializerRunError> {
+    prefer_materializer_as_oom_victim();
     let network_name = encode_zinder_native_chain_name(config.network);
     if config.ops_listen_addr.is_some() {
         install_metrics_recorder_for_service(
@@ -302,14 +303,19 @@ async fn materialize(
     publish_admitted(readiness, composed, &materialized_view_store);
     let volume_space_guard =
         VolumeSpaceGuard::new(&config.storage_path, config.min_free_bytes).map(Arc::new);
-    // Pruning frees space, so it starts before the free-space wait below.
+    // Pruning only deletes undo below the reorg window and frees space, so it
+    // is exempt from the view-work gates and starts before the wait below.
     let undo_index_pruning =
         spawn_undo_index_pruning_task(materialized_view_store.clone(), cancel.clone());
-    // Cursor seeding writes view rows before the tailer applies the guard.
-    if let Some(guard) = &volume_space_guard
-        && !guard
-            .wait_for_room(DEFAULT_MATERIALIZED_VIEW_TAILER_POLL_INTERVAL, cancel)
-            .await
+    // Cursor seeding writes view rows, so it waits for the same writer-phase,
+    // memory, and free-space gates as replay.
+    if !wait_for_view_work_admission(
+        composed.runtime_readiness(),
+        volume_space_guard.clone(),
+        DEFAULT_MATERIALIZED_VIEW_TAILER_POLL_INTERVAL,
+        cancel,
+    )
+    .await
     {
         await_worker_task(UNDO_INDEX_PRUNING_WORKER, undo_index_pruning).await;
         return Ok(());
@@ -416,6 +422,28 @@ async fn await_view_workers(
         transaction_component_backfill,
     )
     .await;
+}
+
+/// Highest Linux `oom_score_adj`: the kernel's out-of-memory killer picks this
+/// process before any other in the same memory cgroup.
+#[cfg(target_os = "linux")]
+const MATERIALIZER_OOM_SCORE_ADJ: &str = "1000";
+
+/// Makes the materializer the first process the out-of-memory killer picks.
+///
+/// Under a unified supervisor the roles share one container memory limit.
+/// Raising the score never needs privileges, and it keeps an out-of-memory
+/// kill on the optional view writer instead of ingest or wallet serving.
+fn prefer_materializer_as_oom_victim() {
+    #[cfg(target_os = "linux")]
+    if let Err(error) = std::fs::write("/proc/self/oom_score_adj", MATERIALIZER_OOM_SCORE_ADJ) {
+        tracing::warn!(
+            target: "zinder::materializer",
+            event = "materializer_oom_score_unchanged",
+            error = %error,
+            "could not raise the materializer's out-of-memory score; it shares the kernel's default victim choice"
+        );
+    }
 }
 
 /// Retries the canonical secondary open until the writer publishes a READY

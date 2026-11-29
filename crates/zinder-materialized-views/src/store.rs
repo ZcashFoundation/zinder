@@ -93,6 +93,8 @@ const MATERIALIZED_VIEW_STATE_KEY_PREFIX: &[u8] = b"\x00\x04consumer_state:";
 const MATERIALIZED_VIEW_STATE_VERSION: u8 = 1;
 const MATERIALIZED_VIEW_STATE_LEN: usize = 94;
 const CHAIN_EVENT_TRANSITION_KEY: &[u8] = b"\x00\x05chain_event_transition";
+const REPLAY_STOP_KEY: &[u8] = b"\x00\x06materialized_view_replay_stop";
+const REPLAY_STOP_VERSION: u8 = 1;
 const CHAIN_EVENT_TRANSITION_VERSION: u8 = 1;
 const MATERIALIZED_VIEW_ROCKSDB_PROPERTIES: [&str; 7] = [
     "rocksdb.estimate-live-data-size",
@@ -273,9 +275,18 @@ fn existing_column_family_descriptors(
 }
 
 /// Lists the column families already present at `path`, or an empty list when
-/// the path is not yet a `RocksDB` store.
-fn existing_column_family_names(path: &Path) -> Vec<String> {
-    DB::list_cf(&Options::default(), path).unwrap_or_default()
+/// the path holds no `RocksDB` store yet.
+///
+/// A path with a `CURRENT` file whose column families cannot be listed is an
+/// error, never a fresh store, so an unreadable store is not reinitialized.
+fn existing_column_family_names(path: &Path) -> Result<Vec<String>, MaterializedViewStoreError> {
+    if !path.join("CURRENT").is_file() {
+        return Ok(Vec::new());
+    }
+    DB::list_cf(&Options::default(), path).map_err(|source| MaterializedViewStoreError::Open {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 fn validate_column_family_identity(
@@ -496,8 +507,21 @@ pub struct MaterializedViewTransitionProgress {
     pub surviving_tip: BlockId,
     /// Height the next batch rolls back or applies.
     pub next_height: BlockHeight,
-    /// Lowest height whose rows differ from the published state.
+    /// Lowest height whose rows differ from the last completed transition.
     pub dirty_from_height: BlockHeight,
+    /// Whether any batch since the last completed transition removed rows.
+    pub reverted: bool,
+}
+
+/// Why block replay stopped on a recorded transition instead of continuing it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum MaterializedViewReplayStop {
+    /// The record's target tip or surviving tip is no longer canonical.
+    TransitionReplaced,
+    /// The record is in a phase, version, or pairing this release cannot
+    /// continue.
+    TransitionUnsupported,
 }
 
 /// How far one chain-event write takes its transition.
@@ -1196,12 +1220,7 @@ impl MaterializedViewStore {
             resource_gauge_throttle: Arc::new(ResourceGaugeThrottle::default()),
             logical_write_bytes: Arc::new(AtomicU64::new(0)),
         };
-        if is_fresh_store {
-            store.initialize_schema_manifest()?;
-        } else {
-            store.require_matching_store_format_version()?;
-            store.validate_consumer_schemas()?;
-        }
+        store.admit_locked_primary(is_fresh_store, manifest_admission)?;
         store.record_rocksdb_properties();
         Ok(store)
     }
@@ -1269,7 +1288,7 @@ impl MaterializedViewStore {
             .validate()
             .map_err(|reason| MaterializedViewStoreError::InvalidOptions { reason })?;
         validate_consumer_declarations(options.consumers)?;
-        let existing_column_families = existing_column_family_names(primary_path);
+        let existing_column_families = existing_column_family_names(primary_path)?;
         let bounded_open = open_bounded_rocksdb(
             RocksDbOpenRole::Secondary {
                 primary_path,
@@ -1683,6 +1702,9 @@ impl MaterializedViewStore {
 
     /// Stages the transition record a page write leaves behind: cleared when
     /// the page completes its transition, stored when it does not.
+    ///
+    /// Every page write also clears the replay-stop marker, because writing a
+    /// page means replay resumed.
     fn stage_transition_record(
         &self,
         batch: &mut WriteBatch,
@@ -1692,6 +1714,7 @@ impl MaterializedViewStore {
             return Ok(());
         };
         let metadata = self.column_family(MaterializedViewStoreTable::ConsumerMetadata)?;
+        batch.delete_cf(&metadata, REPLAY_STOP_KEY);
         match progress {
             ChainEventWriteProgress::Complete => {
                 batch.delete_cf(&metadata, CHAIN_EVENT_TRANSITION_KEY);
@@ -2217,6 +2240,38 @@ impl MaterializedViewStore {
         .transpose()
     }
 
+    /// Records that block replay stopped on the current transition record.
+    ///
+    /// Readers withdraw block-derived views while the marker is present. The
+    /// next page write clears it.
+    pub fn record_replay_stop(
+        &self,
+        stop: MaterializedViewReplayStop,
+    ) -> Result<(), MaterializedViewStoreError> {
+        self.put(
+            MaterializedViewStoreTable::ConsumerMetadata,
+            REPLAY_STOP_KEY,
+            &[REPLAY_STOP_VERSION, encode_replay_stop(stop)],
+        )
+    }
+
+    /// Reads why block replay stopped on a recorded transition, or `None`
+    /// while replay can continue.
+    ///
+    /// A marker this release cannot decode reads as
+    /// [`MaterializedViewReplayStop::TransitionUnsupported`], so a reader never
+    /// serves views a later release stopped on.
+    pub fn replay_stop(
+        &self,
+    ) -> Result<Option<MaterializedViewReplayStop>, MaterializedViewStoreError> {
+        Ok(self
+            .get(
+                MaterializedViewStoreTable::ConsumerMetadata,
+                REPLAY_STOP_KEY,
+            )?
+            .map(|payload| decode_replay_stop(&payload)))
+    }
+
     /// Reads one consumer's atomic state and verified coverage.
     pub fn consumer_state(
         &self,
@@ -2659,7 +2714,7 @@ impl MaterializedViewStore {
         path: &Path,
         resource_budget: RocksDbResourceBudget,
     ) -> Result<Option<ProbedStoreMetadata>, MaterializedViewStoreError> {
-        let existing_column_families = existing_column_family_names(path);
+        let existing_column_families = existing_column_family_names(path)?;
         if existing_column_families.is_empty() {
             return Ok(None);
         }
@@ -2711,6 +2766,39 @@ impl MaterializedViewStore {
     /// Writes the current container version and the full consumer manifest to
     /// a fresh store. A crash before this batch commits leaves no initialized
     /// schema to reopen; a crash after it commits leaves a complete identity.
+    /// Settles store admission while this process holds the `RocksDB` lock.
+    ///
+    /// The probe before the open ran unlocked, so another writer may have
+    /// created and filled the store since. A store that records a format
+    /// version is validated, never relabelled; only a store with no recorded
+    /// version is initialized.
+    fn admit_locked_primary(
+        &self,
+        probed_fresh: bool,
+        manifest_admission: ManifestAdmission,
+    ) -> Result<(), MaterializedViewStoreError> {
+        let recorded_version = self.get(
+            MaterializedViewStoreTable::ConsumerMetadata,
+            STORE_FORMAT_VERSION_KEY,
+        )?;
+        if probed_fresh && recorded_version.is_none() {
+            return self.initialize_schema_manifest();
+        }
+        self.require_matching_store_format_version()?;
+        if !probed_fresh {
+            return self.validate_consumer_schemas();
+        }
+        let recorded = self.read_consumer_manifest()?;
+        if manifest_admission == ManifestAdmission::ExactBundled {
+            Self::validate_exact_bundled_consumer_identities(&recorded)?;
+        }
+        Self::validate_declared_consumer_schemas(self.consumers, &recorded)?;
+        validate_column_family_identity(
+            &existing_column_family_names(&self.storage_path)?,
+            self.consumers,
+        )
+    }
+
     fn initialize_schema_manifest(&self) -> Result<(), MaterializedViewStoreError> {
         let metadata = self.column_family(MaterializedViewStoreTable::ConsumerMetadata)?;
         let mut batch = WriteBatch::default();
@@ -3246,7 +3334,7 @@ fn encode_transition_progress(
     let target = &transition.target;
     let cursor_len = u8::try_from(target.chain_cursor.len())
         .map_err(|_| transition_progress_decode_error("chain cursor is longer than 255 bytes"))?;
-    let mut bytes = Vec::with_capacity(118_usize.saturating_add(target.chain_cursor.len()));
+    let mut bytes = Vec::with_capacity(119_usize.saturating_add(target.chain_cursor.len()));
     bytes.push(CHAIN_EVENT_TRANSITION_VERSION);
     bytes.push(cursor_len);
     bytes.extend_from_slice(&target.chain_cursor);
@@ -3260,6 +3348,7 @@ fn encode_transition_progress(
     });
     bytes.extend_from_slice(&transition.next_height.value().to_be_bytes());
     bytes.extend_from_slice(&transition.dirty_from_height.value().to_be_bytes());
+    bytes.push(u8::from(transition.reverted));
     Ok(bytes)
 }
 
@@ -3301,11 +3390,25 @@ fn decode_transition_progress(
     };
     let (next_height, rest) = take_height(rest)?;
     let (dirty_from_height, rest) = take_height(rest)?;
-    if !rest.is_empty() {
-        return Err(transition_progress_decode_error(
-            "transition record has trailing bytes",
-        ));
-    }
+    let reverted = match rest {
+        [0] => false,
+        [1] => true,
+        [] => {
+            return Err(transition_progress_decode_error(
+                "transition record revert indicator is missing",
+            ));
+        }
+        [_] => {
+            return Err(transition_progress_decode_error(
+                "transition record revert indicator is malformed",
+            ));
+        }
+        [_, ..] => {
+            return Err(transition_progress_decode_error(
+                "transition record has trailing bytes",
+            ));
+        }
+    };
     Ok(MaterializedViewTransitionProgress {
         target: MaterializedViewTransitionTarget {
             tip,
@@ -3316,7 +3419,22 @@ fn decode_transition_progress(
         surviving_tip,
         next_height,
         dirty_from_height,
+        reverted,
     })
+}
+
+const fn encode_replay_stop(stop: MaterializedViewReplayStop) -> u8 {
+    match stop {
+        MaterializedViewReplayStop::TransitionReplaced => 1,
+        MaterializedViewReplayStop::TransitionUnsupported => 2,
+    }
+}
+
+const fn decode_replay_stop(payload: &[u8]) -> MaterializedViewReplayStop {
+    match payload {
+        [REPLAY_STOP_VERSION, 1] => MaterializedViewReplayStop::TransitionReplaced,
+        _ => MaterializedViewReplayStop::TransitionUnsupported,
+    }
 }
 
 fn take_block_id(bytes: &[u8]) -> Result<(BlockId, &[u8]), MaterializedViewStoreError> {
@@ -3542,6 +3660,7 @@ mod tests {
             surviving_tip: BlockId::new(BlockHeight::new(3), BlockHash::from_bytes([3; 32])),
             next_height: BlockHeight::new(4),
             dirty_from_height: BlockHeight::new(2),
+            reverted: true,
         }
     }
 
@@ -3565,6 +3684,91 @@ mod tests {
                 "a record with trailing bytes must not decode"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_primary_that_probed_an_empty_path_validates_a_store_created_before_it_took_the_lock()
+    -> Result<()> {
+        let tempdir = tempdir()?;
+        let store = MaterializedViewStore::open(
+            tempdir.path(),
+            MaterializedViewStoreOptions {
+                consumers: &[TEST_CONSUMER_SCHEMA],
+                ..MaterializedViewStoreOptions::default()
+            },
+        )?;
+        store.put_consumer(TEST_CONSUMER_CF, b"row", b"value")?;
+        let other_writer_version = MATERIALIZED_VIEW_STORE_FORMAT_VERSION - 1;
+        store.put(
+            MaterializedViewStoreTable::ConsumerMetadata,
+            STORE_FORMAT_VERSION_KEY,
+            &other_writer_version.to_be_bytes(),
+        )?;
+
+        let outcome = store.admit_locked_primary(true, ManifestAdmission::DeclaredConsumers);
+
+        assert!(matches!(
+            outcome,
+            Err(MaterializedViewStoreError::SchemaMismatch { persisted, .. })
+                if persisted == other_writer_version
+        ));
+        assert_eq!(store.store_format_version()?, other_writer_version);
+        assert_eq!(
+            store.get_consumer(TEST_CONSUMER_CF, b"row")?,
+            Some(b"value".to_vec())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_store_whose_column_families_cannot_be_listed_is_not_opened_as_fresh() -> Result<()> {
+        let tempdir = tempdir()?;
+        std::fs::write(tempdir.path().join("CURRENT"), b"MANIFEST-missing\n")?;
+
+        assert!(matches!(
+            existing_column_family_names(tempdir.path()),
+            Err(MaterializedViewStoreError::Open { .. })
+        ));
+        assert!(matches!(
+            MaterializedViewStore::open(tempdir.path(), MaterializedViewStoreOptions::default()),
+            Err(MaterializedViewStoreError::Open { .. })
+        ));
+        assert_eq!(std::fs::read_dir(tempdir.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_replay_stop_marker_reads_back_and_the_next_page_clears_it() -> Result<()> {
+        let directory = tempdir()?;
+        let store =
+            MaterializedViewStore::open(directory.path(), MaterializedViewStoreOptions::default())?;
+        assert_eq!(store.replay_stop()?, None);
+        for stop in [
+            MaterializedViewReplayStop::TransitionReplaced,
+            MaterializedViewReplayStop::TransitionUnsupported,
+        ] {
+            store.record_replay_stop(stop)?;
+            assert_eq!(store.replay_stop()?, Some(stop));
+        }
+        store.put(
+            MaterializedViewStoreTable::ConsumerMetadata,
+            REPLAY_STOP_KEY,
+            &[REPLAY_STOP_VERSION + 1, 1],
+        )?;
+        assert_eq!(
+            store.replay_stop()?,
+            Some(MaterializedViewReplayStop::TransitionUnsupported),
+            "a marker from a later release must still withdraw the views"
+        );
+
+        let mut batch = WriteBatch::default();
+        store.stage_transition_record(
+            &mut batch,
+            ChainEventBatchProgress::Page(ChainEventWriteProgress::Complete),
+        )?;
+        store.write_batch(&batch)?;
+        assert_eq!(store.replay_stop()?, None);
         Ok(())
     }
 
@@ -4074,7 +4278,7 @@ mod tests {
                 &persisted_version.to_be_bytes(),
             )?;
         }
-        let column_families_before = existing_column_family_names(tempdir.path());
+        let column_families_before = existing_column_family_names(tempdir.path())?;
         let outcome = MaterializedViewStore::open(
             tempdir.path(),
             MaterializedViewStoreOptions {
@@ -4090,14 +4294,14 @@ mod tests {
             }) if persisted == persisted_version && running == MATERIALIZED_VIEW_STORE_FORMAT_VERSION
         ));
         assert_eq!(
-            existing_column_family_names(tempdir.path()),
+            existing_column_family_names(tempdir.path())?,
             column_families_before
         );
 
         let db = DB::open_cf_for_read_only(
             &Options::default(),
             tempdir.path(),
-            existing_column_family_names(tempdir.path()),
+            existing_column_family_names(tempdir.path())?,
             false,
         )?;
         let consumer = db

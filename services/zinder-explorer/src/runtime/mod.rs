@@ -639,9 +639,9 @@ fn open_materialized_view_store(
             return Ok(None);
         }
         Err(error) => {
-            let wrapped = ExplorerConfigError::Store(error);
-            open_storage_phase.fail(&wrapped);
-            return Err(wrapped);
+            log_refused_materialized_view_store(&error);
+            open_storage_phase.complete();
+            return Ok(None);
         }
     }
     if let Err(error) = ensure_secondary_directory(explorer_config) {
@@ -672,11 +672,25 @@ fn open_materialized_view_store(
             Ok(None)
         }
         Err(error) => {
-            let wrapped = ExplorerConfigError::Store(error);
-            open_storage_phase.fail(&wrapped);
-            Err(wrapped)
+            log_refused_materialized_view_store(&error);
+            open_storage_phase.complete();
+            Ok(None)
         }
     }
+}
+
+/// Logs a view store the Explorer refused to admit.
+///
+/// A refused view store disables only the view-backed methods: the Explorer
+/// keeps serving its canonical methods, and wallet serving never depends on
+/// it.
+fn log_refused_materialized_view_store(error: &MaterializedViewStoreError) {
+    tracing::warn!(
+        target: "zinder::explorer",
+        event = "materialized_view_store_refused",
+        error = %error,
+        "materialized-view store refused; materialized-view-backed explorer capabilities disabled until the views are rebuilt"
+    );
 }
 
 fn spawn_materialized_view_catchup_task<CatchUp>(

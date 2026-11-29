@@ -26,15 +26,15 @@ use zinder_materialized_views::{
     BLOCK_SUMMARY_COLUMN_FAMILY, BLOCK_SUMMARY_CONSUMER_NAME, BlockKeyedConsumer,
     BlockSummaryConsumer, ChainEventBlockJoin, ChainEventDispatchConsumers,
     ChainEventDispatchInputs, ChainEventWriteProgress, MaterializedViewConsumer,
-    MaterializedViewConsumerName, MaterializedViewDispatch, MaterializedViewStore,
-    MaterializedViewStoreOptions, MaterializedViewStoreTable, MaterializedViewTransitionPhase,
-    MaterializedViewTransitionProgress, MaterializedViewTransitionTarget,
-    RECENT_TRANSACTIONS_CONSUMER_NAME, REORG_INCIDENTS_CONSUMER_NAME,
-    TRANSPARENT_ADDRESS_RANKING_COLUMN_FAMILIES, TRANSPARENT_ADDRESS_RANKING_CONSUMER_NAME,
-    TRANSPARENT_ADDRESS_RANKING_MAX_PAGE_SIZE, TransparentAddressRankingConsumer,
-    TransparentAddressRankingCoverage, TransparentAddressRankingMetadata,
-    TransparentAddressRankingPage, bundled_materialized_view_consumer_definitions,
-    decode_stored_record,
+    MaterializedViewConsumerName, MaterializedViewDispatch, MaterializedViewReplayStop,
+    MaterializedViewStore, MaterializedViewStoreOptions, MaterializedViewStoreTable,
+    MaterializedViewTransitionPhase, MaterializedViewTransitionProgress,
+    MaterializedViewTransitionTarget, RECENT_TRANSACTIONS_CONSUMER_NAME,
+    REORG_INCIDENTS_CONSUMER_NAME, TRANSPARENT_ADDRESS_RANKING_COLUMN_FAMILIES,
+    TRANSPARENT_ADDRESS_RANKING_CONSUMER_NAME, TRANSPARENT_ADDRESS_RANKING_MAX_PAGE_SIZE,
+    TransparentAddressRankingConsumer, TransparentAddressRankingCoverage,
+    TransparentAddressRankingMetadata, TransparentAddressRankingPage,
+    bundled_materialized_view_consumer_definitions, decode_stored_record,
 };
 use zinder_materializer::{
     CanonicalBlockContextReader, MaterializedViewReplayConfig, MaterializedViewTailer,
@@ -203,8 +203,93 @@ async fn an_interrupted_transition_whose_surviving_tip_was_replaced_stops_withou
         ),
         "a surviving tip canonical storage no longer holds must stop replay, got {outcome:?}"
     );
+    assert_eq!(
+        view.replay_stop()?,
+        Some(MaterializedViewReplayStop::TransitionReplaced)
+    );
     assert_eq!(view.chain_event_transition()?, recorded);
     assert_eq!(chain_event_cursors(&view)?, cursors);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_second_reorg_over_an_interrupted_transition_stops_replay_before_expired_cursor_recovery()
+-> Result<(), Box<dyn Error>> {
+    let mut harness = CanonicalHarness::baseline().await?;
+    harness.follow_to_tip().await?;
+    let (_directory, view) = view_store()?;
+    harness.tailer(&view).catch_up()?;
+    harness.reorg_to(5, 3, 1).await?;
+    let interrupted_at = harness.write_first_page_of_next_transition(&view, |_| {})?;
+    let recorded = view.chain_event_transition()?;
+    let cursors = chain_event_cursors(&view)?;
+    let rows = block_summary_hashes(&view, 5)?;
+    harness.reorg_to(6, 3, 2).await?;
+    harness.prune_events_to_fence()?;
+
+    let outcome = harness.tailer(&view).catch_up();
+
+    assert!(
+        matches!(
+            outcome,
+            Err(MaterializerError::InterruptedTransitionReplaced { surviving_tip_height })
+                if surviving_tip_height == interrupted_at
+        ),
+        "a replaced surviving tip must stop replay before expired-cursor recovery, got {outcome:?}"
+    );
+    assert_eq!(
+        view.replay_stop()?,
+        Some(MaterializedViewReplayStop::TransitionReplaced)
+    );
+    assert_eq!(view.chain_event_transition()?, recorded);
+    assert_eq!(chain_event_cursors(&view)?, cursors);
+    assert_eq!(
+        block_summary_hashes(&view, 6)?,
+        rows,
+        "a stopped transition writes no block-derived rows"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_spawned_tailer_writes_no_view_rows_until_the_writer_follows_the_tip()
+-> Result<(), Box<dyn Error>> {
+    let mut harness = CanonicalHarness::baseline().await?;
+    harness.follow_to_tip().await?;
+    let (_directory, view) = view_store()?;
+    let readiness = ComposedReadiness::new(Readiness::default(), &[]);
+    readiness.update_admission(|admission| admission.phase = Some(IngestPhase::BulkCatchup));
+    let gate = zinder_materializer::ViewBackfillGate::new(readiness.clone());
+    let cancel = CancellationToken::new();
+    let handle = spawn_materialized_view_tailer_task(
+        harness.tailer(&view),
+        Duration::from_millis(10),
+        gate.clone(),
+        cancel.clone(),
+    );
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let rows_during_catch_up = block_summary_hashes(&view, CHAIN_TIP_HEIGHT)?;
+    let cursors_during_catch_up = chain_event_cursors(&view)?;
+    readiness.update_admission(|admission| admission.phase = Some(IngestPhase::FollowingTip));
+    let followed = wait_until(|| gate.is_open()).await;
+    cancel.cancel();
+    handle.await?;
+
+    assert!(
+        rows_during_catch_up.is_empty(),
+        "view rows were written while the writer was catching up"
+    );
+    assert!(
+        cursors_during_catch_up
+            .iter()
+            .all(|(_, cursor)| cursor.is_none())
+    );
+    followed?;
+    assert_eq!(
+        block_summary_hashes(&view, CHAIN_TIP_HEIGHT)?,
+        harness.canonical_hashes(CHAIN_TIP_HEIGHT)
+    );
     Ok(())
 }
 
@@ -231,6 +316,10 @@ async fn an_interrupted_rollback_stops_replay_because_this_release_cannot_resume
                 if Some(next_height) == recorded.as_ref().map(|r| r.next_height)
         ),
         "a recorded rollback phase must stop replay, got {outcome:?}"
+    );
+    assert_eq!(
+        view.replay_stop()?,
+        Some(MaterializedViewReplayStop::TransitionUnsupported)
     );
     assert_eq!(view.chain_event_transition()?, recorded);
     assert_eq!(chain_event_cursors(&view)?, cursors);
@@ -1149,6 +1238,20 @@ impl CanonicalHarness {
         self.follow(BlockHeight::new(REPLACEMENT_TIP_HEIGHT)).await
     }
 
+    /// Replaces the chain above `fork_after` with a branch ending at `tip`.
+    async fn reorg_to(
+        &mut self,
+        tip: u32,
+        fork_after: u32,
+        nonce: u8,
+    ) -> Result<(), Box<dyn Error>> {
+        self.blocks = forked_blocks(tip, fork_after, nonce)?;
+        self.source
+            .replace_chain(self.blocks.clone(), &self.activations)?;
+        self.source.set_tip_height(BlockHeight::new(tip));
+        self.follow(BlockHeight::new(tip)).await
+    }
+
     async fn follow(&mut self, target_height: BlockHeight) -> Result<(), Box<dyn Error>> {
         let store = self
             .store
@@ -1237,6 +1340,7 @@ impl CanonicalHarness {
             surviving_tip: BlockId::new(first_page.end, last_written_hash),
             next_height: first_page.end.next().ok_or("height overflow")?,
             dirty_from_height: reverted.start.min(committed.start),
+            reverted: true,
         };
         adjust(&mut progress);
         let mut constructed = replaying_block_consumers(view)?;
@@ -1454,6 +1558,29 @@ fn chained_blocks(
             } else {
                 0
             },
+        )?;
+        parent_hash = block.hash;
+        blocks.insert(block.height, block);
+    }
+    Ok(blocks)
+}
+
+/// Returns a chain whose heights above `fork_after` carry `nonce`, so it shares
+/// every block through `fork_after` with the baseline chain.
+fn forked_blocks(
+    tip_height: u32,
+    fork_after: u32,
+    nonce: u8,
+) -> Result<BTreeMap<BlockHeight, SourceBlock>, Box<dyn Error>> {
+    let fixture = fixture_source_block()?;
+    let mut parent_hash = Network::ZcashRegtest.genesis_hash();
+    let mut blocks = BTreeMap::new();
+    for height in 1..=tip_height {
+        let block = chained_block(
+            &fixture,
+            BlockHeight::new(height),
+            parent_hash,
+            if height > fork_after { nonce } else { 0 },
         )?;
         parent_hash = block.hash;
         blocks.insert(block.height, block);

@@ -365,7 +365,12 @@ record and in metrics, not as a readiness cause.
 | `cursor_at_risk` | Ready, with a warning: a view cursor has not advanced for `retention.cursor_at_risk_warning_hours`. |
 
 A materializer that cannot open the view store, or that finds a canonical store
-whose history does not start at height 1, exits with an error.
+whose history does not start at height 1, exits with an error. A unified
+supervisor (`zinder index` or `zinder serve`) drops the exited materializer
+without stopping the other roles, and its `/readyz` never requires the
+materializer. A materializer whose block replay stopped on an interrupted
+transition stays `ready` and reports the stop in
+`zinder_materialized_view_replay_stopped`.
 
 ### Wallet-serving readers
 
@@ -444,7 +449,8 @@ readers, wallet projection admission.
 
 Explorer is ready once its API starts and, with a materialized-view store,
 while the latest catch-up of its read-only view copy succeeded. It catches up
-once per second.
+once per second. A view store the Explorer refuses at startup leaves it ready
+with only its canonical methods.
 
 | Cause | When |
 | --- | --- |

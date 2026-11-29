@@ -277,8 +277,9 @@ These series appear only with `[node_fallbacks.N]` configured. `position` is
 | `zinder_materialized_view_replay_lag_blocks` | gauge | `consumer` or none | Blocks between the canonical tip and the replayed height. |
 | `zinder_explorer_views_admitted` | gauge | | 1 when the materializer admitted its view store. |
 | `zinder_materialized_view_replay_caught_up` | gauge | | 1 when every view has replayed every canonical block. |
-| `zinder_materialized_view_backfill_gate_open` | gauge | | 1 when the writer follows the tip and replay has caught up, so view backfills may run. |
+| `zinder_materialized_view_backfill_gate_open` | gauge | | 1 when the writer follows the tip, replay has caught up, and no memory or free-space pause holds, so view backfills may run. |
 | `zinder_materialized_view_replay_paused` | gauge | | 1 while replay is paused for any reason. |
+| `zinder_materialized_view_replay_stopped` | gauge | `reason` | 1 while block replay is stopped on an interrupted transition it cannot continue (`transition_replaced` or `transition_unsupported`); the views must be rebuilt. |
 | `zinder_materialized_view_replay_phase_gate` | gauge | | 1 while replay waits because `IngestControl.WriterStatus` does not report `FOLLOWING_TIP` or cannot be reached. |
 | `zinder_materialized_view_replay_volume_space_low` | gauge | | 1 while replay is paused for low disk space. |
 | `zinder_materialized_view_replay_volume_available_bytes` | gauge | | Last sample of free space on the store volume. |

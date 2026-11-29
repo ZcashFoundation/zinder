@@ -84,6 +84,16 @@ pub enum MaterializerError {
         surviving_tip_height: BlockHeight,
     },
 
+    /// The transition record names a different transition than the one
+    /// replay reaches next, so continuing either could skip or repeat work.
+    #[error(
+        "the materialized-view transition record resumes at height {next_height:?}, which the next transition does not continue; the views must be rebuilt"
+    )]
+    TransitionRecordMismatch {
+        /// Height the record names as the next one to apply.
+        next_height: BlockHeight,
+    },
+
     /// A transition interrupted in its rollback phase, which this release
     /// cannot resume because it commits every revert in one batch.
     #[error(
@@ -124,6 +134,7 @@ impl MaterializerError {
             Self::TransactionIndexOverflow { .. } => "transaction_index_overflow",
             Self::InterruptedTransitionReplaced { .. } => "interrupted_transition_replaced",
             Self::InterruptedRollbackUnsupported { .. } => "interrupted_rollback_unsupported",
+            Self::TransitionRecordMismatch { .. } => "transition_record_mismatch",
             Self::CanonicalStore(_) => "canonical_store",
             Self::BlockingTaskFailed { .. } => "blocking_task_failed",
         }

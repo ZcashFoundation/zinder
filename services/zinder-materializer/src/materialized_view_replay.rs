@@ -30,8 +30,9 @@ use zinder_materialized_views::{
     BlockKeyedConsumer, BlockProductionTimeConsumer, CONVENTIONAL_FEE_DISTRIBUTION_CONSUMER_NAME,
     ChainEventBlockJoin, ChainEventDispatchConsumers, ChainEventDispatchInputs,
     ChainEventWriteProgress, ConventionalFeeDistributionConsumer, MaterializedViewConsumer,
-    MaterializedViewConsumerName, MaterializedViewDispatch, MaterializedViewState,
-    MaterializedViewStore, MaterializedViewStoreOptions, MaterializedViewTransitionPhase,
+    MaterializedViewConsumerName, MaterializedViewDispatch, MaterializedViewReplayStop,
+    MaterializedViewState, MaterializedViewStore, MaterializedViewStoreError,
+    MaterializedViewStoreOptions, MaterializedViewTransitionPhase,
     MaterializedViewTransitionProgress, MaterializedViewTransitionTarget,
     MaterializedViewWriteMeasurement, PAID_FEE_DISTRIBUTION_CONSUMER_NAME,
     TRANSACTION_COMPONENT_SUMMARY_CONSUMER_NAME, TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME,
@@ -854,7 +855,7 @@ impl MaterializedViewTailer {
         }
         self.canonical.write().try_catch_up()?;
         let canonical = self.canonical.read();
-        self.replay_event_only_consumers(&canonical)?;
+        self.replay_event_only_consumers(&canonical, pass)?;
         self.join_transparent_address_ranking_at_genesis(&canonical)?;
         self.replay_block_consumers(&canonical, pass)?;
         if pass.budget.applied_state.is_paused() {
@@ -872,14 +873,22 @@ impl MaterializedViewTailer {
     /// event log is time-pruned, so a store with no consumer cursor cannot be
     /// built from events alone. It also resumes an interrupted build, because a
     /// partial build leaves the consumer head below the fence's visible tip.
+    ///
+    /// A transition record left by an interrupted pass is resolved first, so
+    /// no recovery path chooses block work the record does not allow.
     fn replay_block_consumers(
         &self,
         canonical: &RocksDbCanonicalSecondary,
         pass: &mut ReplayPass,
     ) -> Result<(), MaterializerError> {
+        self.resolve_transition_record(canonical)?;
         if let Some(cursor) = persisted_chain_event_cursor(&self.materialized_view_store)? {
-            self.replay_retained_events(canonical, pass, cursor)?;
-            return self.rebuild_unmaterialized_heights(canonical, pass);
+            if self.replay_retained_events(canonical, pass, cursor)? == TransitionOutcome::Yielded {
+                return Ok(());
+            }
+            return self
+                .rebuild_unmaterialized_heights(canonical, pass)
+                .map(drop);
         }
         require_genesis_complete_history(canonical)?;
         match self.materialized_height()? {
@@ -895,9 +904,66 @@ impl MaterializedViewTailer {
                     "materialized-view rows have no unanimous consumer cursor and their newest block is no longer canonical; reverting the reorg window and rebuilding from canonical heights"
                 );
                 self.rebuild_over_reorg_window(canonical, pass, reverted)
+                    .map(drop)
             }
-            Some(_) | None => self.rebuild_unmaterialized_heights(canonical, pass),
+            Some(_) | None => self
+                .rebuild_unmaterialized_heights(canonical, pass)
+                .map(drop),
         }
+    }
+
+    /// Validates the transition record an interrupted pass left, before any
+    /// block work is chosen.
+    ///
+    /// An unreadable record, a record in a phase this release cannot
+    /// continue, or a record whose surviving tip canonical storage replaced
+    /// stops replay and records why, so readers withdraw the views. A record
+    /// whose surviving tip is canonical is left for [`Self::resume_point`] to
+    /// match against the next transition.
+    fn resolve_transition_record(
+        &self,
+        canonical: &RocksDbCanonicalSecondary,
+    ) -> Result<(), MaterializerError> {
+        let recorded = match self.materialized_view_store.chain_event_transition() {
+            Ok(Some(recorded)) => recorded,
+            Ok(None) => {
+                record_materialized_view_replay_stop(None);
+                return Ok(());
+            }
+            Err(error @ MaterializedViewStoreError::Decode { .. }) => {
+                self.stop_replay(MaterializedViewReplayStop::TransitionUnsupported)?;
+                return Err(error.into());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if recorded.phase != MaterializedViewTransitionPhase::Apply {
+            self.stop_replay(MaterializedViewReplayStop::TransitionUnsupported)?;
+            return Err(MaterializerError::InterruptedRollbackUnsupported {
+                next_height: recorded.next_height,
+            });
+        }
+        if !block_is_canonical(canonical, recorded.surviving_tip)? {
+            self.stop_replay(MaterializedViewReplayStop::TransitionReplaced)?;
+            return Err(MaterializerError::InterruptedTransitionReplaced {
+                surviving_tip_height: recorded.surviving_tip.height,
+            });
+        }
+        Ok(())
+    }
+
+    /// Persists why replay stopped, once, and reports it in metrics.
+    fn stop_replay(&self, stop: MaterializedViewReplayStop) -> Result<(), MaterializerError> {
+        if self.materialized_view_store.replay_stop()? != Some(stop) {
+            self.materialized_view_store.record_replay_stop(stop)?;
+            tracing::error!(
+                target: "zinder::materializer",
+                event = "materialized_view_replay_stopped",
+                reason = replay_stop_label(stop),
+                "materialized-view block replay stopped on an interrupted transition it cannot continue; rebuild the views on a fresh path"
+            );
+        }
+        record_materialized_view_replay_stop(Some(stop));
+        Ok(())
     }
 
     /// Returns whether the newest block the view checkpointed is still canonical.
@@ -927,16 +993,19 @@ impl MaterializedViewTailer {
         ))
     }
 
+    /// Replays retained transitions in order and stops at the first one that
+    /// does not complete in this pass, so no later transition starts while an
+    /// earlier one is partial.
     fn replay_retained_events(
         &self,
         canonical: &RocksDbCanonicalSecondary,
         pass: &mut ReplayPass,
         from_cursor: CanonicalEventCursor,
-    ) -> Result<(), MaterializerError> {
+    ) -> Result<TransitionOutcome, MaterializerError> {
         let mut cursor = from_cursor;
         loop {
             if pass.yields() {
-                return Ok(());
+                return Ok(TransitionOutcome::Yielded);
             }
             let read_started_at = Instant::now();
             let page_outcome = read_canonical_event_page(canonical, Some(cursor));
@@ -965,13 +1034,17 @@ impl MaterializedViewTailer {
                 Err(error) => return Err(error),
             };
             if page.is_empty() {
-                return Ok(());
+                return Ok(TransitionOutcome::Completed);
             }
             for retained in page {
                 if pass.yields() {
-                    return Ok(());
+                    return Ok(TransitionOutcome::Yielded);
                 }
-                self.replay_retained_event(canonical, pass, retained)?;
+                if self.replay_retained_event(canonical, pass, retained)?
+                    == TransitionOutcome::Yielded
+                {
+                    return Ok(TransitionOutcome::Yielded);
+                }
                 cursor = retained.cursor();
             }
         }
@@ -982,7 +1055,7 @@ impl MaterializedViewTailer {
         canonical: &RocksDbCanonicalSecondary,
         pass: &mut ReplayPass,
         retained: CanonicalRetainedEvent,
-    ) -> Result<(), MaterializerError> {
+    ) -> Result<TransitionOutcome, MaterializerError> {
         let resulting_epoch = canonical.chain_epoch_at(retained.resulting_epoch_id())?;
         let event = ChainEvent::from_canonical_retained(
             retained,
@@ -997,6 +1070,7 @@ impl MaterializedViewTailer {
                 cursor: retained.cursor(),
                 committed_range: retained.committed_range(),
                 reverted: reverted_range_of(&event),
+                origin: TransitionOrigin::Retained,
             },
         )
     }
@@ -1012,7 +1086,7 @@ impl MaterializedViewTailer {
         &self,
         canonical: &RocksDbCanonicalSecondary,
         pass: &mut ReplayPass,
-    ) -> Result<(), MaterializerError> {
+    ) -> Result<TransitionOutcome, MaterializerError> {
         let chain_epoch = canonical.chain_epoch()?;
         let first_available_height = canonical.history_bounds().first_available_height();
         let start = self
@@ -1021,7 +1095,7 @@ impl MaterializedViewTailer {
                 head.next().unwrap_or(head).max(first_available_height)
             });
         if start > chain_epoch.visible_tip_height {
-            return Ok(());
+            return Ok(TransitionOutcome::Completed);
         }
         self.dispatch_committed_range(
             canonical,
@@ -1031,6 +1105,7 @@ impl MaterializedViewTailer {
                 cursor: fence_cursor(canonical)?,
                 committed_range: BlockHeightRange::inclusive(start, chain_epoch.visible_tip_height),
                 reverted: None,
+                origin: TransitionOrigin::Synthetic,
             },
         )
     }
@@ -1047,10 +1122,10 @@ impl MaterializedViewTailer {
         canonical: &RocksDbCanonicalSecondary,
         pass: &mut ReplayPass,
         expired: ExpiredCursor,
-    ) -> Result<(), MaterializerError> {
+    ) -> Result<TransitionOutcome, MaterializerError> {
         require_genesis_complete_history(canonical)?;
         let Some(durable_height) = self.materialized_height()? else {
-            return Ok(());
+            return Ok(TransitionOutcome::Completed);
         };
         if self.materialized_tip_is_canonical(canonical, durable_height)? {
             tracing::warn!(
@@ -1108,7 +1183,7 @@ impl MaterializedViewTailer {
         canonical: &RocksDbCanonicalSecondary,
         pass: &mut ReplayPass,
         reverted: BlockHeightRange,
-    ) -> Result<(), MaterializerError> {
+    ) -> Result<TransitionOutcome, MaterializerError> {
         let chain_epoch = canonical.chain_epoch()?;
         self.dispatch_committed_range(
             canonical,
@@ -1124,6 +1199,7 @@ impl MaterializedViewTailer {
                     chain_epoch,
                     block_range: reverted,
                 }),
+                origin: TransitionOrigin::Synthetic,
             },
         )
     }
@@ -1131,9 +1207,10 @@ impl MaterializedViewTailer {
     /// Hydrates and dispatches one transition's committed range in bounded pages.
     ///
     /// Only the last page advances the consumer cursors. Every earlier page
-    /// records how far the transition reached, and its first page commits the
-    /// revert, so an interrupted transition resumes after its last written
-    /// height and never reverts twice.
+    /// records the post-batch state, and its first page commits the revert,
+    /// so an interrupted transition resumes at its recorded next height and
+    /// never reverts twice. Returns [`TransitionOutcome::Yielded`] when the
+    /// pass stops before the last page.
     #[allow(
         clippy::significant_drop_tightening,
         reason = "the hydrator borrows the locked replay cache for every page of the range"
@@ -1143,23 +1220,22 @@ impl MaterializedViewTailer {
         canonical: &RocksDbCanonicalSecondary,
         pass: &mut ReplayPass,
         transition: &DispatchedTransition,
-    ) -> Result<(), MaterializerError> {
+    ) -> Result<TransitionOutcome, MaterializerError> {
         let committed = transition.committed_range;
         if committed.start > committed.end {
-            return self.dispatch_page(
+            self.dispatch_page(
                 transition,
                 committed,
                 &HashMap::new(),
                 ChainEventWriteProgress::Complete,
-            );
+            )?;
+            return Ok(TransitionOutcome::Completed);
         }
-        let resume_from = self.resumed_transition_start(canonical, transition)?;
-        let revert_pending = transition.reverted.is_some() && resume_from.is_none();
-        let start = resume_from.unwrap_or(committed.start);
+        let resume = self.resume_point(canonical, transition)?;
         // A revert applies on the first page, so a reverting transition
         // dispatches that page before it may wait.
-        if !revert_pending && pass.waits_for_ranking_build(self, canonical) {
-            return Ok(());
+        if !resume.revert_pending && pass.waits_for_ranking_build(self, canonical) {
+            return Ok(TransitionOutcome::Yielded);
         }
         let mut prevouts = self.prevout_caches.replay.lock();
         let mut hydrator = CanonicalBlockContextReader::with_prevout_cache(
@@ -1167,10 +1243,10 @@ impl MaterializedViewTailer {
             &self.activations,
             &mut prevouts,
         );
-        if !revert_pending
-            && block_count(BlockHeightRange::inclusive(start, committed.end))
+        if !resume.revert_pending
+            && block_count(BlockHeightRange::inclusive(resume.start, committed.end))
                 >= PREVOUT_CACHE_WARMUP_MIN_REMAINING_BLOCKS
-            && let Some(below) = start.value().checked_sub(1)
+            && let Some(below) = resume.start.value().checked_sub(1)
             && !hydrator.warm_prevout_cache(BlockHeight::new(below), &mut || {
                 if pass.status_persist_is_due() {
                     self.persist_status(canonical, pass.budget.applied_state);
@@ -1178,9 +1254,9 @@ impl MaterializedViewTailer {
                 pass.warm_up_window()
             })?
         {
-            return Ok(());
+            return Ok(TransitionOutcome::Yielded);
         }
-        let mut next_height = start;
+        let mut next_height = resume.start;
         let mut first_page = true;
         while next_height <= committed.end {
             let effective_limits = pass.evaluate();
@@ -1188,7 +1264,7 @@ impl MaterializedViewTailer {
                 || pass.budget.is_cancelled()
                 || (!first_page && pass.waits_for_ranking_build(self, canonical))
             {
-                return Ok(());
+                return Ok(TransitionOutcome::Yielded);
             }
             let page = replay_page(next_height, committed.end, effective_limits.batch_blocks)?;
             let hydrate_started_at = Instant::now();
@@ -1201,12 +1277,13 @@ impl MaterializedViewTailer {
             let contexts = contexts_outcome?;
             let partial = (page.end < committed.end)
                 .then(|| {
-                    last_block_of_page(&contexts, page)
-                        .and_then(|last_written| transition.progress_through(last_written))
+                    last_block_of_page(&contexts, page).and_then(|last_written| {
+                        transition.progress_through(last_written, resume.carried)
+                    })
                 })
                 .transpose()?;
             self.dispatch_page(
-                &transition.for_page(first_page && revert_pending),
+                &transition.for_page(first_page && resume.revert_pending),
                 page,
                 &contexts,
                 partial.as_ref().map_or(
@@ -1225,54 +1302,79 @@ impl MaterializedViewTailer {
             })?;
             first_page = false;
         }
-        Ok(())
+        Ok(TransitionOutcome::Completed)
     }
 
-    /// Returns the height an interrupted run of `transition` resumes at, or
-    /// `None` when the store records no partial run of this transition.
+    /// Returns where `transition` starts given the transition record.
     ///
-    /// A record matches only the same target fence with its next height inside
-    /// the committed range, so a record left by any other transition is ignored
-    /// and then replaced by this transition's first page. A matching record
-    /// resumes only in its apply phase and only while its target tip and its
-    /// surviving tip are still canonical; otherwise its partial generation must
-    /// be reconciled to the current chain, and replay refuses to continue on it.
-    fn resumed_transition_start(
+    /// Without a record the transition starts at its committed start. A
+    /// record of the same target resumes at its next height without reverting
+    /// again, provided the target tip is still canonical. A synthetic
+    /// transition that starts exactly at a superseded record's next height,
+    /// without a revert, continues it and keeps the record's dirty height and
+    /// revert indicator. Any other pairing stops replay.
+    fn resume_point(
         &self,
         canonical: &RocksDbCanonicalSecondary,
         transition: &DispatchedTransition,
-    ) -> Result<Option<BlockHeight>, MaterializerError> {
-        let Some(recorded) = self.materialized_view_store.chain_event_transition()? else {
-            return Ok(None);
-        };
-        if recorded.target != transition.target() {
-            return Ok(None);
-        }
-        if recorded.phase != MaterializedViewTransitionPhase::Apply {
-            return Err(MaterializerError::InterruptedRollbackUnsupported {
-                next_height: recorded.next_height,
-            });
-        }
+    ) -> Result<ResumePoint, MaterializerError> {
         let committed = transition.committed_range;
-        if recorded.next_height <= committed.start || recorded.next_height > committed.end {
-            return Ok(None);
-        }
-        if !block_is_canonical(canonical, recorded.target.tip)?
-            || !block_is_canonical(canonical, recorded.surviving_tip)?
-        {
-            return Err(MaterializerError::InterruptedTransitionReplaced {
-                surviving_tip_height: recorded.surviving_tip.height,
+        let Some(recorded) = self.materialized_view_store.chain_event_transition()? else {
+            return Ok(ResumePoint {
+                start: committed.start,
+                revert_pending: transition.reverted.is_some(),
+                carried: None,
+            });
+        };
+        let carried = Some(CarriedProgress {
+            dirty_from_height: recorded.dirty_from_height,
+            reverted: recorded.reverted,
+        });
+        let next_height = recorded.next_height;
+        if recorded.target == transition.target() {
+            if !block_is_canonical(canonical, recorded.target.tip)? {
+                self.stop_replay(MaterializedViewReplayStop::TransitionReplaced)?;
+                return Err(MaterializerError::InterruptedTransitionReplaced {
+                    surviving_tip_height: recorded.surviving_tip.height,
+                });
+            }
+            if next_height < committed.start || next_height > committed.end {
+                self.stop_replay(MaterializedViewReplayStop::TransitionUnsupported)?;
+                return Err(MaterializerError::TransitionRecordMismatch { next_height });
+            }
+            tracing::info!(
+                target: "zinder::materializer",
+                event = "materialized_view_transition_resumed",
+                event_sequence = transition.cursor.event_sequence(),
+                resume_height = next_height.value(),
+                dirty_from_height = recorded.dirty_from_height.value(),
+                "materialized-view replay resumed an interrupted transition at its recorded next height"
+            );
+            return Ok(ResumePoint {
+                start: next_height,
+                revert_pending: false,
+                carried,
             });
         }
-        tracing::info!(
-            target: "zinder::materializer",
-            event = "materialized_view_transition_resumed",
-            event_sequence = transition.cursor.event_sequence(),
-            resume_height = recorded.next_height.value(),
-            dirty_from_height = recorded.dirty_from_height.value(),
-            "materialized-view replay resumed an interrupted transition at its recorded next height"
-        );
-        Ok(Some(recorded.next_height))
+        if transition.origin == TransitionOrigin::Synthetic
+            && transition.reverted.is_none()
+            && committed.start == next_height
+        {
+            tracing::info!(
+                target: "zinder::materializer",
+                event = "materialized_view_transition_continued",
+                resume_height = next_height.value(),
+                dirty_from_height = recorded.dirty_from_height.value(),
+                "materialized-view replay continued an interrupted transition toward a new target at its admitted fence"
+            );
+            return Ok(ResumePoint {
+                start: next_height,
+                revert_pending: false,
+                carried,
+            });
+        }
+        self.stop_replay(MaterializedViewReplayStop::TransitionUnsupported)?;
+        Err(MaterializerError::TransitionRecordMismatch { next_height })
     }
 
     fn dispatch_page(
@@ -1311,6 +1413,7 @@ impl MaterializedViewTailer {
     fn replay_event_only_consumers(
         &self,
         canonical: &RocksDbCanonicalSecondary,
+        pass: &mut ReplayPass,
     ) -> Result<(), MaterializerError> {
         if self
             .materialized_view_store
@@ -1324,6 +1427,9 @@ impl MaterializedViewTailer {
         let mut cursor = persisted_event_only_chain_event_cursor(&self.materialized_view_store)?
             .filter(|cursor| cursor.event_sequence().saturating_add(1) >= retention_floor);
         loop {
+            if pass.yields() {
+                return Ok(());
+            }
             let read_started_at = Instant::now();
             let page_outcome = read_canonical_event_page(canonical, cursor);
             record_materialized_view_replay_stage(
@@ -1336,6 +1442,9 @@ impl MaterializedViewTailer {
                 return Ok(());
             }
             for retained in page {
+                if pass.yields() {
+                    return Ok(());
+                }
                 self.dispatch_event_only_transition(canonical, retained)?;
                 cursor = Some(retained.cursor());
             }
@@ -1482,7 +1591,9 @@ impl MaterializedViewTailer {
             );
             false
         });
-        backfill_gate.set_materialized_views_caught_up(caught_up && !limits.volume_space_low);
+        // Historical work obeys every replay gate: the writer's phase, memory,
+        // and free space.
+        backfill_gate.set_materialized_views_caught_up(caught_up && !limits.state.is_paused());
         self.persist_status(&canonical, limits.state);
         drop(canonical);
     }
@@ -1511,6 +1622,39 @@ struct DispatchedTransition {
     cursor: CanonicalEventCursor,
     committed_range: BlockHeightRange,
     reverted: Option<ChainRangeReverted>,
+    origin: TransitionOrigin,
+}
+
+/// Whether a transition replays a retained event or was derived at the
+/// admitted fence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TransitionOrigin {
+    Retained,
+    Synthetic,
+}
+
+/// Whether a transition finished in this pass or yielded before its last page.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use]
+enum TransitionOutcome {
+    Completed,
+    Yielded,
+}
+
+/// Where a transition starts, and the record state it continues.
+#[derive(Clone, Copy, Debug)]
+struct ResumePoint {
+    start: BlockHeight,
+    revert_pending: bool,
+    carried: Option<CarriedProgress>,
+}
+
+/// Record fields that persist from an interrupted transition until one
+/// completes.
+#[derive(Clone, Copy, Debug)]
+struct CarriedProgress {
+    dirty_from_height: BlockHeight,
+    reverted: bool,
 }
 
 impl DispatchedTransition {
@@ -1523,6 +1667,7 @@ impl DispatchedTransition {
             cursor: self.cursor,
             committed_range: self.committed_range,
             reverted: self.reverted.filter(|_| first_page),
+            origin: self.origin,
         }
     }
 
@@ -1545,28 +1690,34 @@ impl DispatchedTransition {
     /// `last_written` leaves.
     ///
     /// The revert commits with the first page, so every recorded page is in
-    /// the apply phase, and the dirty range starts at the lower of the
-    /// reverted and committed starts.
+    /// the apply phase. The dirty height and the revert indicator also keep
+    /// what `carried` brings forward from an interrupted transition, until a
+    /// transition completes.
     fn progress_through(
         &self,
         last_written: BlockId,
+        carried: Option<CarriedProgress>,
     ) -> Result<MaterializedViewTransitionProgress, MaterializerError> {
         let next_height = last_written.height.next().ok_or_else(|| {
             MaterializerError::MaterializedViewDispatch(
                 "materialized-view transition resume height overflow".to_owned(),
             )
         })?;
-        let dirty_from_height = self
+        let own_dirty_height = self
             .reverted
             .map_or(self.committed_range.start, |reverted| {
                 reverted.block_range.start.min(self.committed_range.start)
             });
+        let dirty_from_height = carried.map_or(own_dirty_height, |carried| {
+            carried.dirty_from_height.min(own_dirty_height)
+        });
         Ok(MaterializedViewTransitionProgress {
             target: self.target(),
             phase: MaterializedViewTransitionPhase::Apply,
             surviving_tip: last_written,
             next_height,
             dirty_from_height,
+            reverted: self.reverted.is_some() || carried.is_some_and(|carried| carried.reverted),
         })
     }
 
@@ -1683,6 +1834,34 @@ fn read_canonical_event_page(
     )
 }
 
+/// Waits until view work is admitted: the canonical writer follows the tip,
+/// memory permits, and the volume holds the configured free space.
+///
+/// Returns `false` once the runtime is cancelled. Startup work that writes
+/// view rows, such as cursor seeding, waits here so it obeys the same gates as
+/// replay.
+pub async fn wait_for_view_work_admission(
+    readiness: Readiness,
+    volume_space: Option<Arc<VolumeSpaceGuard>>,
+    poll_interval: Duration,
+    cancel: &CancellationToken,
+) -> bool {
+    let mut budget = MaterializedViewReplayBudget::with_phase_gate_and_cancel(
+        MaterializedViewReplayConfig::DEFAULT,
+        readiness,
+        cancel.clone(),
+    )
+    .with_volume_space_guard(volume_space);
+    loop {
+        if !budget.evaluate_current().state.is_paused() {
+            return true;
+        }
+        if sleep_or_cancel(poll_interval, cancel).await {
+            return false;
+        }
+    }
+}
+
 /// Spawns the materializer's canonical tailer for materialized-view consumers.
 ///
 /// Canonical commits have already succeeded before the tailer sees a
@@ -1783,6 +1962,9 @@ async fn run_materialized_view_tailer_pass(
     let started_at = Instant::now();
     let pass_tailer = Arc::clone(tailer);
     let ranking_build = Arc::clone(ranking_build);
+    // A panicked pass loses its budget; the copy keeps the phase gate,
+    // cancellation, and free-space guard for the next pass.
+    let fallback_budget = budget.clone();
     let joined = tokio::task::spawn_blocking(move || {
         let mut pass = ReplayPass::new(budget).with_ranking_build(ranking_build);
         let outcome = pass_tailer.catch_up_with_pass(&mut pass);
@@ -1807,10 +1989,7 @@ async fn run_materialized_view_tailer_pass(
             "materialized-view tailer failed to replay canonical transitions; retrying"
         );
     }
-    budget.unwrap_or_else(|| {
-        MaterializedViewReplayBudget::new(tailer.config)
-            .with_volume_space_guard(tailer.volume_space_guard.clone())
-    })
+    budget.unwrap_or(fallback_budget)
 }
 
 const SECONDS_PER_HOUR: u64 = 3_600;
@@ -2402,6 +2581,29 @@ fn record_materialized_view_replay_budget(
     );
 }
 
+const fn replay_stop_label(stop: MaterializedViewReplayStop) -> &'static str {
+    match stop {
+        MaterializedViewReplayStop::TransitionReplaced => "transition_replaced",
+        MaterializedViewReplayStop::TransitionUnsupported => "transition_unsupported",
+        _ => "unknown",
+    }
+}
+
+/// Sets `zinder_materialized_view_replay_stopped` to 1 for the reason block
+/// replay stopped on, and 0 for every other reason.
+fn record_materialized_view_replay_stop(stop: Option<MaterializedViewReplayStop>) {
+    for reason in [
+        MaterializedViewReplayStop::TransitionReplaced,
+        MaterializedViewReplayStop::TransitionUnsupported,
+    ] {
+        metrics::gauge!(
+            "zinder_materialized_view_replay_stopped",
+            "reason" => replay_stop_label(reason)
+        )
+        .set(if stop == Some(reason) { 1.0 } else { 0.0 });
+    }
+}
+
 fn record_materialized_view_tailer_tick(
     started_at: Instant,
     outcome: &Result<(), MaterializerError>,
@@ -2813,6 +3015,7 @@ mod tests {
                 chain_epoch,
                 block_range: BlockHeightRange::inclusive(BlockHeight::new(2), BlockHeight::new(3)),
             }),
+            origin: TransitionOrigin::Retained,
         };
         let page = BlockHeightRange::inclusive(BlockHeight::new(2), BlockHeight::new(2));
 
@@ -2824,6 +3027,37 @@ mod tests {
             transition.for_page(false).page_event(page),
             ChainEvent::ChainCommitted { .. }
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_continued_transition_keeps_the_lower_dirty_height_and_the_revert_indicator()
+    -> Result<(), MaterializerError> {
+        let chain_epoch = chain_epoch();
+        let append = DispatchedTransition {
+            chain_epoch,
+            cursor: CanonicalEventCursor::at(9)?,
+            committed_range: BlockHeightRange::inclusive(BlockHeight::new(6), BlockHeight::new(9)),
+            reverted: None,
+            origin: TransitionOrigin::Synthetic,
+        };
+        let last_written = BlockId::new(BlockHeight::new(7), chain_epoch.visible_tip_hash);
+
+        let fresh = append.progress_through(last_written, None)?;
+        assert_eq!(fresh.dirty_from_height, BlockHeight::new(6));
+        assert!(!fresh.reverted);
+        assert_eq!(fresh.next_height, BlockHeight::new(8));
+
+        let continued = append.progress_through(
+            last_written,
+            Some(CarriedProgress {
+                dirty_from_height: BlockHeight::new(3),
+                reverted: true,
+            }),
+        )?;
+        assert_eq!(continued.dirty_from_height, BlockHeight::new(3));
+        assert!(continued.reverted);
+        assert_eq!(continued.surviving_tip, last_written);
         Ok(())
     }
 }

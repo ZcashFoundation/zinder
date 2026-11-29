@@ -328,8 +328,7 @@ impl ExplorerQueryGrpcAdapter {
             wallet_query_online,
             canonical_store_online: self.canonical_store.is_some(),
             materialized_view_store_online: self
-                .materialized_view_store
-                .as_ref()
+                .views()
                 .is_some_and(MaterializedViewStore::has_explorer_view_manifest),
             prevout_resolution_online: self.prevout_resolution_online && wallet_query_online,
             transaction_history_available: transaction_history_readiness
@@ -350,22 +349,20 @@ impl ExplorerQueryGrpcAdapter {
         wallet: Option<&zinder_proto::v1::wallet::WalletServerInfo>,
     ) -> Vec<&'static str> {
         let readiness = self.advertised_capability_readiness();
-        let ranking_active = self.materialized_view_store.as_ref().is_some_and(|store| {
+        let ranking_active = self.views().is_some_and(|store| {
             zinder_materialized_views::TransparentAddressRankingConsumer::active_metadata(store)
                 .ok()
                 .flatten()
                 .is_some()
         });
-        let conventional_fee_distribution_covered =
-            self.materialized_view_store.as_ref().is_some_and(|store| {
-                zinder_materialized_views::ConventionalFeeDistributionConsumer::coverage(store)
-                    .ok()
-                    .flatten()
-                    .is_some()
-            });
-        let block_production_time_covered = block_production_time_materialized_view_available(
-            self.materialized_view_store.as_ref(),
-        );
+        let conventional_fee_distribution_covered = self.views().is_some_and(|store| {
+            zinder_materialized_views::ConventionalFeeDistributionConsumer::coverage(store)
+                .ok()
+                .flatten()
+                .is_some()
+        });
+        let block_production_time_covered =
+            block_production_time_materialized_view_available(self.views());
         capabilities_for_surface(CapabilitySurface::Explorer)
             .filter(|spec| {
                 spec.policy
@@ -540,7 +537,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
                 &mut client,
                 TransactionDetailContext {
                     include_intrinsic_value_balances: self.canonical_store.is_some(),
-                    materialized_view_store: self.materialized_view_store.as_ref(),
+                    materialized_view_store: self.views(),
                     network_upgrade_activations: &network_upgrade_activations,
                     upstream_observation_cache: &self.upstream_observation_cache,
                 },
@@ -775,7 +772,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
         let outcome = async {
             let mut client = self.wallet_client(OP.method).await?;
             query_search(
-                self.materialized_view_store.as_ref(),
+                self.views(),
                 &mut client,
                 self.settings.network,
                 &self.upstream_observation_cache,
@@ -827,7 +824,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
         let outcome = async {
             let mut client = self.wallet_client(OP.method).await?;
             query_mempool_summary(
-                self.materialized_view_store.as_ref(),
+                self.views(),
                 &mut client,
                 self.settings.network,
                 &self.upstream_observation_cache,
@@ -852,7 +849,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
         let outcome = async {
             let mut client = self.wallet_client(OP.method).await?;
             query_mempool_snapshot(
-                self.materialized_view_store.as_ref(),
+                self.views(),
                 &mut client,
                 self.settings.network,
                 &self.upstream_observation_cache,
@@ -877,7 +874,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
         let outcome = async {
             let mut client = self.wallet_client(OP.method).await?;
             query_mempool_activity(
-                self.materialized_view_store.as_ref(),
+                self.views(),
                 &mut client,
                 self.settings.network,
                 &self.upstream_observation_cache,
@@ -900,12 +897,11 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
         };
         let started = Instant::now();
         let outcome = async {
-            let materialized_view_store =
-                self.materialized_view_store.as_ref().ok_or_else(|| {
-                    ExplorerError::dependency_not_configured(
-                        "TransparentAddressActivity requires a materialized-view store",
-                    )
-                })?;
+            let materialized_view_store = self.views_for(OP.method)?.ok_or_else(|| {
+                ExplorerError::dependency_not_configured(
+                    "TransparentAddressActivity requires a materialized-view store",
+                )
+            })?;
             let mut client = self.wallet_client(OP.method).await?;
             query_transparent_address_activity(
                 TransparentAddressActivityContext {
@@ -933,12 +929,11 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
         };
         let started = Instant::now();
         let outcome = async {
-            let materialized_view_store =
-                self.materialized_view_store.as_ref().ok_or_else(|| {
-                    ExplorerError::dependency_not_configured(
-                        "TransparentAddressDeltas requires a materialized-view store",
-                    )
-                })?;
+            let materialized_view_store = self.views_for(OP.method)?.ok_or_else(|| {
+                ExplorerError::dependency_not_configured(
+                    "TransparentAddressDeltas requires a materialized-view store",
+                )
+            })?;
             let mut client = self.wallet_client(OP.method).await?;
             query_transparent_address_deltas(
                 materialized_view_store,
@@ -1033,7 +1028,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
         let outcome = async {
             let mut client = self.wallet_client(OP.method).await?;
             query_value_pool_summary(
-                self.materialized_view_store.as_ref(),
+                self.views(),
                 &mut client,
                 &self.upstream_observation_cache,
                 request,
@@ -1061,7 +1056,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
                 .current(&mut client)
                 .await?;
             query_network_upgrade_status(
-                self.materialized_view_store.as_ref(),
+                self.views(),
                 &network_upgrade_activations,
                 &mut client,
                 &self.upstream_observation_cache,
@@ -1234,12 +1229,11 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
         };
         let started = Instant::now();
         let outcome = async {
-            let materialized_view_store =
-                self.materialized_view_store.as_ref().ok_or_else(|| {
-                    ExplorerError::dependency_not_configured(
-                        "ChainReorgHistory requires a materialized-view store",
-                    )
-                })?;
+            let materialized_view_store = self.views_for(OP.method)?.ok_or_else(|| {
+                ExplorerError::dependency_not_configured(
+                    "ChainReorgHistory requires a materialized-view store",
+                )
+            })?;
             query_chain_reorg_history(
                 materialized_view_store,
                 &self.upstream_observation_cache,
@@ -1266,7 +1260,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             query_displaced_block_history(
                 DisplacedBlocksContext {
                     canonical_store,
-                    materialized_view_store: self.materialized_view_store.as_ref(),
+                    materialized_view_store: self.views(),
                     upstream_observation_cache: &self.upstream_observation_cache,
                 },
                 request,
@@ -1292,7 +1286,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             query_displaced_block_detail(
                 DisplacedBlocksContext {
                     canonical_store,
-                    materialized_view_store: self.materialized_view_store.as_ref(),
+                    materialized_view_store: self.views(),
                     upstream_observation_cache: &self.upstream_observation_cache,
                 },
                 request,
@@ -1314,12 +1308,11 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
         };
         let started = Instant::now();
         let outcome = async {
-            let materialized_view_store =
-                self.materialized_view_store.as_ref().ok_or_else(|| {
-                    ExplorerError::dependency_not_configured(
-                        "MempoolEventCounts requires a materialized-view store",
-                    )
-                })?;
+            let materialized_view_store = self.views_for(OP.method)?.ok_or_else(|| {
+                ExplorerError::dependency_not_configured(
+                    "MempoolEventCounts requires a materialized-view store",
+                )
+            })?;
             let wallet_channel = self.require_wallet_channel(OP.method)?;
             query_mempool_event_counts(
                 materialized_view_store,
@@ -1355,7 +1348,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
                 TransactionHistoryContext {
                     canonical_store: self.canonical_store.as_ref(),
                     materialized_view_reader: Arc::clone(materialized_view_reader),
-                    materialized_view_store: self.materialized_view_store.as_ref(),
+                    materialized_view_store: self.views(),
                     upstream_observation_cache: &self.upstream_observation_cache,
                 },
                 &mut client,
@@ -1525,11 +1518,39 @@ impl ExplorerQueryGrpcAdapter {
             })
     }
 
+    /// Returns the view store unless block replay stopped on an interrupted
+    /// transition, in which case no view is served as current.
+    fn views(&self) -> Option<&MaterializedViewStore> {
+        self.materialized_view_store
+            .as_ref()
+            .filter(|store| !matches!(store.replay_stop(), Ok(Some(_))))
+    }
+
+    /// Returns the view store for `method`, failing as retryably unavailable
+    /// while block replay is stopped on an interrupted transition.
+    fn views_for(&self, method: &'static str) -> Result<Option<&MaterializedViewStore>, Status> {
+        let Some(store) = self.materialized_view_store.as_ref() else {
+            return Ok(None);
+        };
+        match store.replay_stop() {
+            Ok(None) => Ok(Some(store)),
+            Ok(Some(_)) => Err(ExplorerError::upstream_unreachable(format!(
+                "{method} is unavailable because materialized-view replay stopped on an \
+                 interrupted transition; the operator must rebuild the views"
+            ))
+            .into()),
+            Err(error) => Err(ExplorerError::internal(format!(
+                "{method} could not read the materialized-view replay state: {error}"
+            ))
+            .into()),
+        }
+    }
+
     fn require_materialized_view_store(
         &self,
         method: &'static str,
     ) -> Result<&MaterializedViewStore, Status> {
-        let materialized_view_store = self.materialized_view_store.as_ref().ok_or_else(|| {
+        let materialized_view_store = self.views_for(method)?.ok_or_else(|| {
             Status::from(ExplorerError::dependency_not_configured(format!(
                 "{method} requires the BlockSummary materialized view; configure \
                  --storage-path and start the explorer with the consumer wired"
