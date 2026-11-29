@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Audits a push to main in the repository in the current directory. Each
 # first-parent commit from BEFORE_SHA to AFTER_SHA that breaks its parent's
-# protobuf contract must come from a merged pull request labeled
-# allow-proto-breaking. Pull requests treat a break already on main as
+# protobuf contract, or changes the breaking rules in
+# crates/zinder-proto/buf.release.yaml, must come from a merged pull request
+# labeled allow-proto-breaking. Pull requests treat a break already on main as
 # accepted, so this audit is where a break merged without the label shows up.
 set -euo pipefail
 
@@ -66,34 +67,42 @@ for commit in "${commits[@]}"; do
   status=0
   "$scripts/check-proto-breaking.sh" "$scratch/$commit" "$scratch/$parent" || status=$?
   case "$status" in
-    0) continue ;;
-    100) ;;
+    0) change="" ;;
+    100) change="breaks the protobuf contract of its parent" ;;
     *)
       echo "::error::Cannot compare the protobuf contract of $commit with its parent."
       exit 1
       ;;
   esac
+  # Relaxed rules approve every later break they stop reporting, so any change
+  # to them needs the label.
+  if ! cmp -s "$scratch/$parent/buf.yaml" "$scratch/$commit/buf.yaml"; then
+    change="${change:+$change and }changes the breaking rules in crates/zinder-proto/buf.release.yaml"
+  fi
+  if [[ -z "$change" ]]; then
+    continue
+  fi
 
   pulls="$(gh api "repos/$repo/commits/$commit/pulls" \
     | jq -c --arg label "$label" \
       '[.[] | select(.merged_at != null) | {number, approved: any(.labels[]?; .name == $label)}]')"
   count="$(jq 'length' <<< "$pulls")"
   if [[ "$count" -eq 0 ]]; then
-    echo "::error::Commit $commit breaks the protobuf contract of its parent and was not merged through a pull request."
+    echo "::error::Commit $commit $change, and it was not merged through a pull request."
     unapproved=1
     continue
   fi
   if [[ "$count" -ne 1 ]]; then
-    echo "::error::Commit $commit breaks the protobuf contract of its parent and belongs to $count merged pull requests, so the approving one cannot be identified."
+    echo "::error::Commit $commit $change, and it belongs to $count merged pull requests, so the approving one cannot be identified."
     unapproved=1
     continue
   fi
   number="$(jq -r '.[0].number' <<< "$pulls")"
   if [[ "$(jq -r '.[0].approved' <<< "$pulls")" == true ]]; then
-    echo "::notice::Commit $commit breaks the protobuf contract of its parent, approved in pull request #$number with $label."
+    echo "::notice::Commit $commit $change, approved in pull request #$number with $label."
     continue
   fi
-  echo "::error::Commit $commit breaks the protobuf contract of its parent, and pull request #$number does not carry $label. Later pull requests already treat this break as accepted. Revert the commit, or, if a maintainer approves the break, label #$number $label and re-run this job."
+  echo "::error::Commit $commit $change, and pull request #$number does not carry $label. Later pull requests already treat the change as accepted. Revert the commit, or, if a maintainer approves the change, label #$number $label and re-run this job."
   unapproved=1
 done
 

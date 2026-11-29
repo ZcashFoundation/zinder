@@ -20,8 +20,20 @@ scratch="$(mktemp -d)"
 trap 'rm -rf -- "$scratch"' EXIT
 
 git show "$commit:crates/zinder-proto/buf.release.yaml" > "$scratch/buf.yaml"
-git archive "$commit" -- crates/zinder-proto/proto \
-  | tar -xf - --strip-components=2 -C "$scratch"
+# Each file is read from the commit's tree rather than through git archive, so
+# .gitattributes, such as export-ignore, cannot drop a file from the contract.
+git ls-tree -r -z "$commit" -- crates/zinder-proto/proto > "$scratch/entries"
+test -s "$scratch/entries" || {
+  echo >&2 "error: commit $commit has no crates/zinder-proto/proto"
+  exit 1
+}
+while IFS= read -r -d '' entry; do
+  read -r _ type object <<< "${entry%%$'\t'*}"
+  [[ "$type" == blob ]] || continue
+  file="$scratch/${entry#*$'\t'crates/zinder-proto/}"
+  mkdir -p "$(dirname -- "$file")"
+  git cat-file blob "$object" > "$file"
+done < "$scratch/entries"
 mkdir -p "$output"
 buf build "$scratch" --as-file-descriptor-set \
   --output "$output/zinder.contract.descriptor.bin"

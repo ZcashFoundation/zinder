@@ -3,6 +3,7 @@ set -euo pipefail
 
 repository_root="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 check="$repository_root/scripts/check-published-proto-compatibility.sh"
+base_check="$repository_root/scripts/check-base-proto-compatibility.sh"
 workflow="$repository_root/.github/workflows/protocol-contracts.yml"
 release_rules="$repository_root/crates/zinder-proto/buf.release.yaml"
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/zinder-published-proto.XXXXXX")"
@@ -229,6 +230,54 @@ message Outer2 {
 }
 EOF
 
+build_variant inner_two <<'EOF'
+syntax = "proto3";
+package zinder.v1.fixture;
+
+message Request {
+  string at_epoch_id = 1;
+  string cursor = 2;
+  int32 limit = 3;
+}
+
+message Outer1 {
+  message Inner {
+    string x = 1;
+  }
+}
+
+message Outer2 {
+  message Inner {}
+}
+EOF
+
+# Writes a Request message with BODY into package zinder.v1.PACKAGE of NAME's
+# module, beside the fixture.proto that build_variant writes.
+write_request() {
+  local name="$1" package="$2" body="$3"
+  local directory="$scratch/modules/$name/zinder/v1/$package"
+  mkdir -p "$directory"
+  printf 'syntax = "proto3";\npackage zinder.v1.%s;\n\nmessage Request {\n%s}\n' \
+    "$package" "$body" > "$directory/request.proto"
+}
+
+# Two packages with one Request message each. The base deletes a.Request.x, and
+# the candidate restores it but deletes b.Request.x.
+field_x='  string x = 1;
+'
+write_request packages_release a "$field_x"
+write_request packages_release b "$field_x"
+write_request packages_base a ""
+write_request packages_base b "$field_x"
+write_request packages_candidate a "$field_x"
+write_request packages_candidate b ""
+for name in packages_release packages_base packages_candidate; do
+  build_variant "$name" <<'EOF'
+syntax = "proto3";
+package zinder.v1.fixture;
+EOF
+done
+
 with_rules A A_relaxed "$relaxed_rules"
 with_rules release release_relaxed "$relaxed_rules"
 
@@ -284,6 +333,15 @@ run_check() {
   status=0
   PATH="$scratch/bin:$PATH" FAKE_RELEASES="$releases" FAKE_ARCHIVES="$archives" \
     "$check" example/zinder "${contracts[@]}" > "$scratch/stdout" 2> "$scratch/stderr" || status=$?
+}
+
+# Runs the pull request base comparison on contract directories CANDIDATE and
+# BASE under $scratch with LABELED, recording its result as run_check does.
+run_base_check() {
+  local candidate="$1" base="$2" labeled="$3"
+  status=0
+  "$base_check" "$scratch/$candidate" "$scratch/$base" "$labeled" \
+    > "$scratch/stdout" 2> "$scratch/stderr" || status=$?
 }
 
 expect_status() {
@@ -359,6 +417,30 @@ expect_status 1 "repeated finding"
 new_inner_count="$(grep -Fc 'on message "Inner" was deleted' "$scratch/stderr" || true)"
 [[ "$new_inner_count" -eq 1 ]] \
   || fail "repeated finding: expected one new Inner finding, got $new_inner_count"
+
+packages_release="$scratch/archives/packages"
+pack_archive "$packages_release" v1.0.0 contract "$scratch/packages_release"
+run_check "$single_release" "$packages_release" packages_candidate packages_base
+expect_status 1 "same break in another package"
+expect_output stderr "zinder/v1/b/request.proto" "same break in another package"
+expect_no_output stdout "already has" "same break in another package"
+
+# Buf names a nested message by its short name only, so within one package
+# directory the published comparison matches the candidate's deletion of
+# Outer2.Inner.x with the base's deletion of Outer1.Inner.x. The comparison with
+# the pull request base reports it, with or without the label.
+run_check "$single_release" "$published_release" inner_two inner_one
+expect_status 0 "same-named nested messages in one package directory"
+expect_output stdout "already has" "same-named nested messages in one package directory"
+expect_output stdout 'on message "Inner" was deleted' \
+  "same-named nested messages in one package directory"
+run_base_check inner_two inner_one false
+expect_status 1 "base comparison of same-named nested messages"
+expect_output stdout 'on message "Inner" was deleted' "base comparison of same-named nested messages"
+run_base_check inner_two inner_one true
+expect_status 0 "labeled base comparison of same-named nested messages"
+expect_output stdout 'on message "Inner" was deleted' \
+  "labeled base comparison of same-named nested messages"
 
 run_check "$single_release" "$published_release" A_relaxed release
 expect_status 1 "break hidden by the pull request's relaxed rules"

@@ -78,18 +78,20 @@ Run these in addition to the default gate when your change touches the area.
 | The PostgreSQL canonical-replay path or its driver dependencies | The [PostgreSQL gate](#postgresql-gate) |
 | Storage commit paths, parsers, or the canonical live commit, replacement, or event lifecycle | The [heavy probes](#heavy-probes) |
 | Node-facing code | The [live tests](#live-tests) on Regtest |
-| The `proto breaking` job or the scripts it runs | `scripts/test-published-proto-compatibility.sh` and `scripts/test-proto-break-approvals.sh`, with the Buf version that `BUF_VERSION` in `protocol-contracts.yml` pins on `PATH` |
+| The `proto breaking` job or the scripts it runs | `scripts/test-base-proto-compatibility.sh`, `scripts/test-published-proto-compatibility.sh`, and `scripts/test-proto-break-approvals.sh`, with the Buf version that `BUF_VERSION` in `protocol-contracts.yml` pins on `PATH` |
 
 `scripts/verify-sdk-packages.sh` packages the three public crates, builds them
 with `PROTOC` unavailable, and compiles a standalone consumer against the
 extracted packages. It catches path leakage and missing package files that a
 workspace build hides.
 
+`scripts/test-base-proto-compatibility.sh` builds fixture contracts with Buf
+and checks them as a pull request and its base, with and without the label.
 `scripts/test-published-proto-compatibility.sh` builds fixture contracts with
 Buf and serves them as published releases through a fake `gh`.
 `scripts/test-proto-break-approvals.sh` builds a fixture Git history and
-answers pull request lookups through a fake `gh`. Neither needs the network.
-The `proto breaking` job runs both before comparing contracts.
+answers pull request lookups through a fake `gh`. None of them needs the
+network. The `proto breaking` job runs all three before comparing contracts.
 
 ### PostgreSQL gate
 
@@ -331,25 +333,62 @@ contains, not one finding. With the label, the base comparison still lists the
 breaks but does not fail, and the published comparison does not run. Before
 you approve, read that list and confirm that every entry is intended.
 
-The published comparison matches findings on Buf's rule and finding text, not
-on the file or line. The text names the field and the protobuf message that
-holds it, so a protobuf message that moves to another file of its package
-still matches. Identical findings are counted, so a second copy of a break the
-base already has is still reported.
+The published comparison matches a finding on three parts: Buf's rule, the
+directory of the finding's file, and Buf's finding text. It ignores the file
+name and line, so a protobuf message that moves to another file of its package
+still matches. The directory keeps the same finding in two packages apart.
+Identical findings are counted, so a second copy of a break the base already
+has is still reported.
 
 Each comparison applies the breaking rules in
 `crates/zinder-proto/buf.release.yaml` from both the pull request and its
-base. Relaxing those rules in a pull request therefore cannot hide a break.
-The published comparison also applies the rules in the release archive, so
-rules relaxed on `main` take effect there only after a release ships them.
+base. Relaxing those rules in a pull request therefore cannot hide that pull
+request's breaks. The published comparison also applies the rules in the
+release archive, so rules relaxed on `main` take effect there only after a
+release ships them.
+
+Rules relaxed on `main` stop reporting the breaks they allow in every later
+pull request. A change to `buf.release.yaml` therefore needs the
+`allow-proto-breaking` label, even when it breaks nothing. The base comparison
+fails a pull request that changes the file without the label.
+
+Buf's finding text names a protobuf message by its short name only, without
+its package or enclosing message. Two nested messages with the same short name
+in one package directory can therefore collide in the published comparison. A
+new break in one of them can match a break of the other that the base already
+has, and the published comparison then lists the new break as already present.
+The base comparison still reports that break, because it compares the two
+contracts directly:
+
+- Without the label, the base comparison fails.
+- With the label, the base comparison lists the break among those the label
+  accepts.
+
+The base comparison misses the break only when the rules of both the base and
+the pull request allow it. Relaxing the rules takes a labeled change to
+`buf.release.yaml`, and that label accepts the breaks the relaxed rules allow.
 
 On a push to `main`, `scripts/check-proto-break-approvals.sh` checks each
-first-parent commit of the push. A commit that breaks its parent's contract
-must come from a merged pull request labeled `allow-proto-breaking`. The check
-also fails when it cannot attribute the pushed commits:
+first-parent commit of the push. A commit that breaks its parent's contract, or
+changes `buf.release.yaml`, must come from a merged pull request labeled
+`allow-proto-breaking`. The check also fails in these cases:
 
 - It cannot resolve the previous `main` commit.
 - `main` was force-pushed.
+- The previous `main` commit is not on the first-parent history of the pushed
+  commit.
+- A commit that needs the label belongs to no merged pull request, or to more
+  than one.
+- A commit's contract does not build, or Buf cannot compare it with its
+  parent's.
+
+The check has these limits:
+
+- Each push checks only its own commits. A later push does not report an
+  earlier failure again.
+- GitHub runs no workflow for a push whose head commit message contains
+  `[skip ci]`. A squash merge whose title contains it therefore skips the
+  check entirely.
 
 If a break reaches `main` without the label:
 

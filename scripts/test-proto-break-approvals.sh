@@ -39,8 +39,9 @@ chmod +x "$scratch/bin/gh"
 
 repo="$scratch/repo"
 schema="$repo/crates/zinder-proto/proto/zinder/v1/fixture/fixture.proto"
+other="$repo/crates/zinder-proto/proto/zinder/v1/other/other.proto"
 rules="$repo/crates/zinder-proto/buf.release.yaml"
-mkdir -p "$(dirname "$schema")"
+mkdir -p "$(dirname "$schema")" "$(dirname "$other")"
 git init -q -b main "$repo"
 
 strict_rules='version: v2
@@ -49,6 +50,25 @@ modules:
 breaking:
   use:
     - PACKAGE'
+relaxed_rules="$strict_rules
+  ignore:
+    - zinder/v1/fixture/fixture.proto"
+
+# Writes other.proto, a second package, with the Other fields read on stdin.
+write_other() {
+  {
+    printf 'syntax = "proto3";\npackage zinder.v1.other;\n\nmessage Other {\n'
+    cat
+    printf '}\n'
+  } > "$other"
+}
+
+# Commits every change in the fixture repository and prints the new commit.
+commit_all() {
+  git -C "$repo" add -A
+  git -C "$repo" commit -q -m "$1"
+  git -C "$repo" rev-parse HEAD
+}
 
 # Writes fixture.proto with the Request fields read on stdin, commits it with
 # any other staged change, and prints the new commit.
@@ -65,6 +85,10 @@ commit_schema() {
 }
 
 printf '%s\n' "$strict_rules" > "$rules"
+write_other <<'EOF'
+  string kept = 1;
+  string dropped = 2;
+EOF
 c0="$(commit_schema initial <<'EOF'
   string at_epoch_id = 1;
   string cursor = 2;
@@ -100,7 +124,7 @@ c4="$(commit_schema "delete cursor" <<'EOF'
   string note = 4;
 EOF
 )"
-printf '%s\n  ignore:\n    - zinder/v1/fixture/fixture.proto\n' "$strict_rules" > "$rules"
+printf '%s\n' "$relaxed_rules" > "$rules"
 c5="$(commit_schema "relax the rules and delete limit" <<'EOF'
   reserved 1, 2;
   reserved "at_epoch_id", "cursor";
@@ -115,6 +139,47 @@ EOF
 # is that commit.
 side="$(git -C "$repo" commit-tree -p "$c3" -m side "$c4^{tree}")"
 merge="$(git -C "$repo" commit-tree -p "$c5" -p "$side" -m merge "$c5^{tree}")"
+
+# Commits on branches off c3, whose rules are the strict ones, and off c5,
+# whose rules ignore fixture.proto.
+git -C "$repo" checkout -q --detach "$c3"
+printf '%s\n' "$relaxed_rules" > "$rules"
+relax_only="$(commit_all "relax the rules without a break")"
+
+git -C "$repo" checkout -q --detach "$c3"
+printf '%s\n    - NOT_A_RULE\n' "$strict_rules" > "$rules"
+unknown_rule="$(commit_all "name an unknown breaking rule")"
+
+git -C "$repo" checkout -q --detach "$c3"
+cat > "$rules" <<'EOF'
+version: v2
+modules:
+  - path: proto
+    excludes:
+      - proto/zinder/v1/other
+breaking:
+  use:
+    - PACKAGE
+EOF
+exclude_package="$(commit_all "drop package other through the rules alone")"
+
+git -C "$repo" checkout -q --detach "$c3"
+printf 'crates/zinder-proto/proto/zinder/v1/other/** export-ignore\n' > "$repo/.gitattributes"
+commit_all "export-ignore package other" > /dev/null
+write_other <<'EOF'
+  reserved 2;
+  reserved "dropped";
+  string kept = 1;
+EOF
+export_ignored_break="$(commit_all "delete Other.dropped")"
+
+git -C "$repo" checkout -q --detach "$c5"
+printf '%s\n' "$strict_rules" > "$rules"
+stricter="$(commit_schema "restore the strict rules and delete note" <<'EOF'
+  reserved 1, 2, 4;
+  reserved "at_epoch_id", "cursor", "note";
+EOF
+)"
 
 # Starts a fresh set of pull request associations for the next audit.
 reset_pulls() {
@@ -177,6 +242,14 @@ expect_output() {
   grep -Fq -- "$text" "$scratch/stdout" || {
     cat >&2 "$scratch/stdout" "$scratch/stderr"
     fail "$case_name: stdout does not contain: $text"
+  }
+}
+
+expect_error() {
+  local text="$1" case_name="$2"
+  grep -Fq -- "$text" "$scratch/stderr" || {
+    cat >&2 "$scratch/stdout" "$scratch/stderr"
+    fail "$case_name: stderr does not contain: $text"
   }
 }
 
@@ -252,6 +325,53 @@ expect_output "both apply" "break hidden by relaxed rules"
 expect_output "Breaking changes under the previous contract's rules:" "break hidden by relaxed rules"
 expect_output 'with name "limit"' "break hidden by relaxed rules"
 expect_output "pull request #4 does not carry allow-proto-breaking" "break hidden by relaxed rules"
+
+reset_pulls stricter
+pull "$stricter" 7 labeled
+run_audit "$c5" "$stricter"
+expect_status 0 "break found only under the commit's stricter rules"
+expect_output "Breaking changes under the candidate contract's rules:" \
+  "break found only under the commit's stricter rules"
+expect_output 'with name "note"' "break found only under the commit's stricter rules"
+expect_output "Commit $stricter breaks the protobuf contract of its parent and changes the breaking rules in crates/zinder-proto/buf.release.yaml, approved in pull request #7" \
+  "break found only under the commit's stricter rules"
+
+reset_pulls relax-only
+pull "$relax_only" 8 unlabeled
+run_audit "$c3" "$relax_only"
+expect_status 1 "unlabeled change to the breaking rules"
+expect_output "No breaking changes" "unlabeled change to the breaking rules"
+expect_output "Commit $relax_only changes the breaking rules in crates/zinder-proto/buf.release.yaml, and pull request #8 does not carry allow-proto-breaking" \
+  "unlabeled change to the breaking rules"
+
+reset_pulls exclude-package
+pull "$exclude_package" 10 unlabeled
+run_audit "$c3" "$exclude_package"
+expect_status 1 "rules-only commit that drops a package"
+expect_output "Commits that change the protobuf contract: 1." "rules-only commit that drops a package"
+expect_output '"zinder.v1.other" was deleted' "rules-only commit that drops a package"
+expect_output "Commit $exclude_package breaks the protobuf contract of its parent and changes the breaking rules" \
+  "rules-only commit that drops a package"
+
+# A comparison that cannot run stops the audit, even for a labeled commit.
+reset_pulls unknown-rule
+pull "$unknown_rule" 11 labeled
+run_audit "$c3" "$unknown_rule"
+expect_status 1 "unknown breaking rule"
+expect_output "Cannot compare the protobuf contract of $unknown_rule with its parent." \
+  "unknown breaking rule"
+expect_error "buf breaking failed with exit status 1 under the candidate contract's rules" \
+  "unknown breaking rule"
+expect_no_lookup "unknown breaking rule"
+
+reset_pulls export-ignore
+run_audit "$c3" "$export_ignored_break"
+expect_status 1 "break in a package that .gitattributes export-ignores"
+expect_output "Commits that change the protobuf contract: 1." \
+  "break in a package that .gitattributes export-ignores"
+expect_output 'with name "dropped"' "break in a package that .gitattributes export-ignores"
+expect_output "Commit $export_ignored_break breaks the protobuf contract of its parent, and it was not merged through a pull request." \
+  "break in a package that .gitattributes export-ignores"
 
 reset_pulls direct-push
 run_audit "$c3" "$c4"

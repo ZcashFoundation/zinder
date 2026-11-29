@@ -12,9 +12,11 @@ on:
       - "scripts/check-api-artifact.sh"
       - "scripts/check-native-proto-closure.sh"
       - "scripts/build-proto-contract.sh"
+      - "scripts/check-base-proto-compatibility.sh"
       - "scripts/check-proto-break-approvals.sh"
       - "scripts/check-proto-breaking.sh"
       - "scripts/check-published-proto-compatibility.sh"
+      - "scripts/test-base-proto-compatibility.sh"
       - "scripts/test-proto-break-approvals.sh"
       - "scripts/test-published-proto-compatibility.sh"
       - "scripts/regenerate-zinder-proto.sh"
@@ -41,9 +43,11 @@ on:
       - "scripts/check-api-artifact.sh"
       - "scripts/check-native-proto-closure.sh"
       - "scripts/build-proto-contract.sh"
+      - "scripts/check-base-proto-compatibility.sh"
       - "scripts/check-proto-break-approvals.sh"
       - "scripts/check-proto-breaking.sh"
       - "scripts/check-published-proto-compatibility.sh"
+      - "scripts/test-base-proto-compatibility.sh"
       - "scripts/test-proto-break-approvals.sh"
       - "scripts/test-published-proto-compatibility.sh"
       - "scripts/regenerate-zinder-proto.sh"
@@ -138,6 +142,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: scripts/test-published-proto-compatibility.sh
 
+      - name: Test the pull request base compatibility check
+        if: ${{ !cancelled() }}
+        run: scripts/test-base-proto-compatibility.sh
+
       - name: Test the protobuf break audit
         if: ${{ !cancelled() }}
         run: scripts/test-proto-break-approvals.sh
@@ -161,20 +169,11 @@ jobs:
           }
           scripts/build-proto-contract.sh 'HEAD^1' "$RUNNER_TEMP/base"
 
-      # With allow-proto-breaking the breaks are still listed, because the
-      # label accepts every break the pull request contains.
       - name: Check protobuf compatibility against the pull request base
         if: ${{ !cancelled() && steps.base.outcome == 'success' }}
         env:
-          APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'allow-proto-breaking') }}
-        run: |
-          status=0
-          scripts/check-proto-breaking.sh dist "$RUNNER_TEMP/base" || status=$?
-          if [[ "$status" -eq 100 && "$APPROVED" == true ]]; then
-            echo "::warning::allow-proto-breaking accepts every breaking change listed above."
-            exit 0
-          fi
-          exit "$status"
+          LABELED: ${{ contains(github.event.pull_request.labels.*.name, 'allow-proto-breaking') }}
+        run: scripts/check-base-proto-compatibility.sh dist "$RUNNER_TEMP/base" "$LABELED"
 
       - name: Check protobuf compatibility against the published release
         if: >-

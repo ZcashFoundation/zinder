@@ -44,14 +44,21 @@ if [[ ${#tags[@]} -eq 0 ]]; then
 fi
 
 # Splits the candidate's findings into those the base also has and those it
-# does not. The key is Buf's rule and finding text, which names the field and
-# the protobuf message holding it. It leaves out the file and line, so a
-# finding still matches after its protobuf message moves within its file or to
-# another file of the package. Equal keys are counted, so one base finding
-# hides one candidate finding.
+# does not. The key is Buf's rule, the directory of the finding's file (its
+# package directory), and Buf's finding text. Leaving out the file name and
+# line keeps a finding matched after its protobuf message moves within its file
+# or to another file of the package. Equal keys are counted, so one base
+# finding hides one candidate finding.
+#
+# Buf's text names a protobuf message by its short name, without the package
+# or an enclosing message. Two nested messages with one short name in one
+# package directory therefore share a key, and a new break in one can match a
+# break of the other that the base already has. The comparison with the pull
+# request base still reports that break, because it compares the two contracts
+# directly.
 # shellcheck disable=SC2016
 comparison='
-def key: [.type, .message] | tojson;
+def key: [.type, ((.path // "") | split("/") | .[:-1] | join("/")), .message] | tojson;
 ($base | map(key) | group_by(.) | map({key: .[0], value: length}) | from_entries) as $known
 | reduce $cand[] as $finding ({seen: {}, new: [], shared: []};
     ($finding | key) as $k
