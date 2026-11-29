@@ -275,7 +275,7 @@ async fn wait_for_store_ready(
     cancel: &CancellationToken,
     probe: impl Fn() -> Result<bool, SupervisorError> + Clone + Send + 'static,
 ) -> Result<(), SupervisorError> {
-    let wait = async {
+    let wait = async move {
         while !tokio::task::spawn_blocking(probe.clone()).await?? {
             tokio::time::sleep(STORE_POLL_INTERVAL).await;
         }
