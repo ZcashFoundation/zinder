@@ -3,5 +3,5 @@ body: A wallet build whose canonical replay or row validation runs longer than i
 time: 2026-11-28T20:00:00.000000000Z
 custom:
     Bump: patch
-    PR: "PRNUMBER"
+    PR: "783"
     Upgrade: compatible
