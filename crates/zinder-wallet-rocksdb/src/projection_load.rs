@@ -3821,7 +3821,6 @@ mod tests {
     use super::*;
     use crate::{
         WalletBuildLeaseHeartbeat, WalletBuildLeaseHeartbeatRequest, WalletBuildLeasePhase,
-        WalletProjectionBuildLeaseExecution,
         lease_renewal::{LeaseClock, ProgressSource, SteppedClock},
     };
 
@@ -5920,9 +5919,9 @@ mod tests {
             let now = self.clock.now();
             let renew_until = lease_after(now, BUILD_LEASE);
             if renew_until > request.lease().expires_at() {
-                WalletBuildLeaseHeartbeat::renew(now, renew_until)
+                WalletBuildLeaseHeartbeat::renew(renew_until)
             } else {
-                WalletBuildLeaseHeartbeat::at(now)
+                WalletBuildLeaseHeartbeat::without_renewal()
             }
         }
 
@@ -6029,7 +6028,7 @@ mod tests {
                     canonical,
                     wallet_path,
                     options,
-                    WalletProjectionBuildLeaseExecution::new(request, BUILD_START),
+                    request,
                     observers,
                 )?;
                 ControlledBuild {
@@ -6048,7 +6047,7 @@ mod tests {
                     canonical,
                     wallet_path,
                     options,
-                    WalletProjectionBuildLeaseExecution::new(request, BUILD_START),
+                    request,
                     observers,
                 )?;
                 ControlledBuild {
@@ -6447,9 +6446,9 @@ mod tests {
             let now = clock.now();
             let renew_until = lease_after(now, BUILD_LEASE);
             Ok(if renew_until > request.lease().expires_at() {
-                WalletBuildLeaseHeartbeat::renew(now, renew_until)
+                WalletBuildLeaseHeartbeat::renew(renew_until)
             } else {
-                WalletBuildLeaseHeartbeat::at(now)
+                WalletBuildLeaseHeartbeat::without_renewal()
             })
         };
         let wallet_path = directory.path().join("wallet");
@@ -6620,9 +6619,9 @@ mod tests {
                 source.arm(read, 2 * BUILD_LEASE);
             }
             Ok(if renew_until > request.lease().expires_at() {
-                WalletBuildLeaseHeartbeat::renew(now, renew_until)
+                WalletBuildLeaseHeartbeat::renew(renew_until)
             } else {
-                WalletBuildLeaseHeartbeat::at(now)
+                WalletBuildLeaseHeartbeat::without_renewal()
             })
         };
         let wallet_path = directory.path().join("wallet");
@@ -6697,14 +6696,16 @@ mod tests {
             if request.phase() == WalletBuildLeasePhase::BeforePromotion {
                 // The callback reads its clock, then stalls for two leases,
                 // as a slow writer call or a paused process would, and
-                // returns the reading it took before the stall.
-                promotion_expiry = Some(renew_until);
+                // returns a renewal computed from the reading it took before
+                // the stall. The lease in force then is the one the refusal
+                // names.
+                promotion_expiry = Some(request.lease().expires_at());
                 clock.advance(2 * BUILD_LEASE);
             }
             Ok(if renew_until > request.lease().expires_at() {
-                WalletBuildLeaseHeartbeat::renew(now, renew_until)
+                WalletBuildLeaseHeartbeat::renew(renew_until)
             } else {
-                WalletBuildLeaseHeartbeat::at(now)
+                WalletBuildLeaseHeartbeat::without_renewal()
             })
         };
         let wallet_path = directory.path().join("wallet");
@@ -6721,7 +6722,82 @@ mod tests {
         assert_eq!(
             Some(expires_at),
             promotion_expiry,
-            "{target:?}: the refusal names the lease the promotion heartbeat renewed"
+            "{target:?}: the refusal names the lease the promotion heartbeat was asked for"
+        );
+        assert_eq!(
+            crate::RocksDbWalletSecondary::primary_state(&wallet_path, Network::ZcashRegtest)?,
+            crate::WalletPrimaryState::Unpublished,
+            "{target:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_pause_before_the_publication_control_read_refuses_publication_ready()
+    -> Result<(), Box<dyn Error>> {
+        a_pause_before_the_publication_control_read_refuses_publication_for(ControlledTarget::Ready)
+    }
+
+    #[test]
+    fn a_pause_before_the_publication_control_read_refuses_publication_fenced()
+    -> Result<(), Box<dyn Error>> {
+        a_pause_before_the_publication_control_read_refuses_publication_for(
+            ControlledTarget::SettledFence,
+        )
+    }
+
+    fn a_pause_before_the_publication_control_read_refuses_publication_for(
+        target: ControlledTarget,
+    ) -> Result<(), Box<dyn Error>> {
+        let directory = TempDir::new()?;
+        let canonical = build_ready_test_canonical_store(
+            &directory.path().join("canonical"),
+            &multi_chunk_canonical_blocks(),
+            11,
+            5,
+        )?;
+        let clock = Arc::new(SteppedClock::starting_at(BUILD_START));
+        let progress = BuildProgress::new();
+        let mut promotion_expiry = None;
+        let mut heartbeat = |request: WalletBuildLeaseHeartbeatRequest| {
+            let current_expiry = request.lease().expires_at();
+            let renew_until = lease_after(clock.now(), BUILD_LEASE).max(current_expiry);
+            if request.phase() == WalletBuildLeasePhase::BeforePromotion {
+                promotion_expiry = Some(renew_until);
+            }
+            Ok(if renew_until > current_expiry {
+                WalletBuildLeaseHeartbeat::renew(renew_until)
+            } else {
+                WalletBuildLeaseHeartbeat::without_renewal()
+            })
+        };
+        // The promotion heartbeat and the final fence check finish within the
+        // lease. The process then pauses for two leases after the last clock
+        // reading a publisher could carry from the fence check, and before
+        // the publication reads the persisted control record.
+        let paused = Arc::new(AtomicBool::new(false));
+        let pause_clock = Arc::clone(&clock);
+        let pause_ran = Arc::clone(&paused);
+        crate::store::pause_before_next_publication_control_read(move || {
+            pause_clock.advance(2 * BUILD_LEASE);
+            pause_ran.store(true, Ordering::Relaxed);
+        });
+        let wallet_path = directory.path().join("wallet");
+
+        let failure = build_controlled(
+            &canonical,
+            &wallet_path,
+            (target, controlled_build_options()),
+            (&mut heartbeat, &progress, &*clock),
+        );
+
+        assert!(paused.load(Ordering::Relaxed), "{target:?}: the pause ran");
+        let (phase, expires_at) = named_expiry(failure)?;
+        assert_eq!(phase, "publication", "{target:?}");
+        assert_eq!(
+            Some(expires_at),
+            promotion_expiry,
+            "{target:?}: the refusal names the lease the promotion heartbeat left"
         );
         assert_eq!(
             crate::RocksDbWalletSecondary::primary_state(&wallet_path, Network::ZcashRegtest)?,
@@ -6767,9 +6843,9 @@ mod tests {
             }
             let renew_until = lease_after(now, BUILD_LEASE);
             Ok(if renew_until > request.lease().expires_at() {
-                WalletBuildLeaseHeartbeat::renew(now, renew_until)
+                WalletBuildLeaseHeartbeat::renew(renew_until)
             } else {
-                WalletBuildLeaseHeartbeat::at(now)
+                WalletBuildLeaseHeartbeat::without_renewal()
             })
         };
         let wallet_path = directory.path().join("wallet");

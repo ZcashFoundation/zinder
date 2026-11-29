@@ -217,7 +217,7 @@ impl WalletBuildLeaseHeartbeatRequest {
     /// Returns the latest expiry the build accepts from this heartbeat.
     ///
     /// While a step runs, the build asks only when it owes a renewal, and the
-    /// limit is one lease duration past a clock reading taken before the
+    /// limit is one lease duration past a build clock reading taken before the
     /// step's latest recorded progress. The build cuts a longer renewal back to
     /// the limit; a caller that renews leases of its own beside the build
     /// lease cuts them back the same way, with [`Self::bounded_expiry`]. A
@@ -235,86 +235,39 @@ impl WalletBuildLeaseHeartbeatRequest {
     }
 }
 
-/// Caller-observed clock and optional extension for a build-lease heartbeat.
+/// A heartbeat's answer: keep the durable expiry, or extend it.
+///
+/// Lease expiries are wall-clock Unix times. The build judges each one against
+/// its own reading of the wall clock, taken when it applies the answer, the
+/// same clock that schedules its progress checks and renewal retries.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WalletBuildLeaseHeartbeat {
-    now: UnixTimestampMillis,
     renew_until: Option<UnixTimestampMillis>,
 }
 
-/// Explicit lease input for one fixed-tip build invocation.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct WalletProjectionBuildLeaseExecution {
-    lease_request: WalletProjectionBuildLeaseRequest,
-    initial_now: UnixTimestampMillis,
-}
-
-impl WalletProjectionBuildLeaseExecution {
-    /// Binds the lease request and caller-observed initial clock to one build.
-    #[must_use]
-    pub const fn new(
-        lease_request: WalletProjectionBuildLeaseRequest,
-        initial_now: UnixTimestampMillis,
-    ) -> Self {
-        Self {
-            lease_request,
-            initial_now,
-        }
-    }
-
-    /// Returns the initial durable ownership request.
-    #[must_use]
-    pub const fn lease_request(self) -> WalletProjectionBuildLeaseRequest {
-        self.lease_request
-    }
-
-    /// Returns the caller-observed time used for initial acquisition.
-    #[must_use]
-    pub const fn initial_now(self) -> UnixTimestampMillis {
-        self.initial_now
-    }
-
-    /// Returns how long the build asked its lease to last from the initial clock.
-    ///
-    /// While a step runs, the build checks for progress four times per
-    /// duration and renews the lease to at most this duration past its last
-    /// check before the progress it saw.
-    pub(crate) const fn requested_lease_duration(self) -> Duration {
-        Duration::from_millis(
-            self.lease_request
-                .expires_at()
-                .value()
-                .saturating_sub(self.initial_now.value()),
-        )
-    }
-}
-
 impl WalletBuildLeaseHeartbeat {
-    /// Records the caller's current time without changing the durable expiry.
+    /// Keeps the durable expiry.
+    ///
+    /// The build still refuses a lease that has expired. While a step runs,
+    /// this answer declines the renewal the build asked for, and the build
+    /// asks again.
     #[must_use]
-    pub const fn at(now: UnixTimestampMillis) -> Self {
-        Self {
-            now,
-            renew_until: None,
-        }
+    pub const fn without_renewal() -> Self {
+        Self { renew_until: None }
     }
 
-    /// Records the caller's time and an explicit new expiry to persist atomically.
+    /// Extends the durable expiry to `renew_until`, persisted atomically.
+    ///
+    /// `renew_until` must be later than both the build's clock reading and
+    /// the current expiry.
     #[must_use]
-    pub const fn renew(now: UnixTimestampMillis, renew_until: UnixTimestampMillis) -> Self {
+    pub const fn renew(renew_until: UnixTimestampMillis) -> Self {
         Self {
-            now,
             renew_until: Some(renew_until),
         }
     }
 
-    /// Returns the caller-observed current time.
-    #[must_use]
-    pub const fn now(self) -> UnixTimestampMillis {
-        self.now
-    }
-
-    /// Returns the optional requested durable expiry extension.
+    /// Returns the requested durable expiry, if this heartbeat extends it.
     #[must_use]
     pub const fn renew_until(self) -> Option<UnixTimestampMillis> {
         self.renew_until
@@ -323,10 +276,21 @@ impl WalletBuildLeaseHeartbeat {
     /// Cuts the requested extension back to `limit`.
     pub(crate) fn bounded_to(self, limit: UnixTimestampMillis) -> Self {
         Self {
-            now: self.now,
             renew_until: self.renew_until.map(|renew_until| renew_until.min(limit)),
         }
     }
+}
+
+/// Returns how long a lease that expires at `expires_at` lasts from `now`.
+///
+/// A build takes this as its lease duration when it starts. While a step runs,
+/// it checks for progress four times per duration and renews the lease to at
+/// most one duration past its last check before the progress it saw.
+const fn lease_duration_from(
+    now: UnixTimestampMillis,
+    expires_at: UnixTimestampMillis,
+) -> Duration {
+    Duration::from_millis(expires_at.value().saturating_sub(now.value()))
 }
 
 /// Renews a lease to `lease_duration` past `now`, the duration it was acquired for.
@@ -342,9 +306,9 @@ fn default_build_lease_heartbeat(
         desired_expires_at.max(current_expires_at.value().saturating_add(1)),
     );
     if renew_until <= current_expires_at {
-        WalletBuildLeaseHeartbeat::at(now)
+        WalletBuildLeaseHeartbeat::without_renewal()
     } else {
-        WalletBuildLeaseHeartbeat::renew(now, renew_until)
+        WalletBuildLeaseHeartbeat::renew(renew_until)
     }
 }
 
@@ -940,13 +904,7 @@ where
                 .saturating_add(DEFAULT_BUILD_LEASE_DURATION_MILLIS),
         ),
     );
-    build_wallet_from_canonical_with_lease(
-        canonical_store,
-        wallet_path,
-        options,
-        lease_request,
-        now,
-    )
+    build_wallet_from_canonical_with_lease(canonical_store, wallet_path, options, lease_request)
 }
 
 /// Builds and publishes a fresh wallet store under an explicit durable lease.
@@ -954,34 +912,35 @@ where
 /// The request pins the exact canonical fence the finished projection must
 /// reproduce. The build refuses a stale request before any projection rows are
 /// admitted, and READY publication consumes the same active lease atomically.
+/// At every lease point the build renews the lease to the duration it had when
+/// the build started, past the wall clock.
 pub fn build_wallet_from_canonical_with_lease<Source>(
     canonical_store: &Source,
     wallet_path: impl AsRef<Path>,
     options: RocksDbWalletBuildOptions,
     lease_request: WalletProjectionBuildLeaseRequest,
-    now: UnixTimestampMillis,
 ) -> Result<RocksDbWalletBuildOutcome, RocksDbWalletError>
 where
     Source: WalletProjectionReplaySource + ?Sized,
 {
-    let execution = WalletProjectionBuildLeaseExecution::new(lease_request, now);
-    let mut default_heartbeat = default_heartbeat_for(execution);
+    let mut default_heartbeat = default_heartbeat_for(lease_request);
     build_wallet_from_canonical_with_lease_and_heartbeat(
         canonical_store,
         wallet_path,
         options,
-        execution,
+        lease_request,
         &mut default_heartbeat,
     )
 }
 
 /// Returns the heartbeat the convenience builds use: at every lease point it
-/// renews to the lease duration the build requested, past the wall clock.
+/// renews to the duration `lease_request` has left now, past the wall clock.
 fn default_heartbeat_for(
-    execution: WalletProjectionBuildLeaseExecution,
+    lease_request: WalletProjectionBuildLeaseRequest,
 ) -> impl FnMut(WalletBuildLeaseHeartbeatRequest) -> Result<WalletBuildLeaseHeartbeat, RocksDbWalletError>
 {
-    let lease_duration = execution.requested_lease_duration();
+    let lease_duration =
+        lease_duration_from(UnixTimestampMillis::now(), lease_request.expires_at());
     move |request: WalletBuildLeaseHeartbeatRequest| {
         Ok(default_build_lease_heartbeat(
             UnixTimestampMillis::now(),
@@ -993,41 +952,55 @@ fn default_heartbeat_for(
 
 /// Builds and publishes a fresh wallet store with caller-controlled lease heartbeats.
 ///
+/// The build reads the wall clock for every lease decision: it acquires the
+/// lease, applies each heartbeat, schedules its progress checks and renewal
+/// retries, and authorizes publication against that one clock. Its lease
+/// duration is the time the requested expiry is ahead of the clock when the
+/// build starts.
+///
 /// The callback runs at every [`WalletBuildLeasePhase`] boundary, and the build
 /// applies the renewal it returns there without a limit. While canonical
 /// replay, SST ingestion, or cold validation runs, the build checks for
-/// recorded progress four times per requested lease duration. A check that
-/// owes a renewal calls the callback, and the build renews to at most one lease
+/// recorded progress four times per lease duration. A check that owes a
+/// renewal calls the callback, and the build renews to at most one lease
 /// duration past its previous check, a time before the progress it saw. When
-/// the callback renews each boundary to one lease duration past its clock
-/// reading, as [`build_wallet_from_canonical_with_lease`] does, a build that
-/// stops making progress loses its lease no later than one lease duration
-/// after the later of its last recorded progress and its last phase boundary.
-/// A step that records nothing, such as the flush and cold reopen before
-/// validation or the final canonical fence check, must finish within about
-/// three quarters of a duration.
+/// the callback renews each boundary to one lease duration past the wall clock,
+/// as [`build_wallet_from_canonical_with_lease`] does, a build that stops
+/// making progress loses its lease no later than one lease duration after the
+/// later of its last recorded progress and its last phase boundary. A step
+/// that records nothing, such as the flush and cold reopen before validation,
+/// the last drain of each SST writer, or the final canonical fence check, must
+/// finish within about three quarters of a duration.
 ///
-/// While a step runs, a callback that returns [`WalletBuildLeaseHeartbeat::at`]
-/// declines the renewal for now, and the build asks again for as long as the
-/// current lease lasts. Each next attempt waits half the time left on the
-/// lease after the previous one ends, at least five seconds and at most a
-/// quarter of the requested duration, so a callback that can renew again
-/// before the expiry keeps the build alive. A callback error stops renewals and
-/// fails the build once the running step finishes. At a phase boundary, any
-/// callback error fails the build at once.
+/// While a step runs, a callback that returns
+/// [`WalletBuildLeaseHeartbeat::without_renewal`] declines the renewal for
+/// now, and the build asks again for as long as the current lease lasts. Each
+/// next attempt waits half the time left on the lease after the previous one
+/// ends, at least five seconds and at most a quarter of the lease duration, so
+/// attempts continue until the expiry. Recovery just before the expiry is not
+/// guaranteed: the attempts stay at least five seconds apart, so a callback
+/// that becomes able to renew within five seconds of the expiry, or while a
+/// slow attempt is still running, may not be asked again before it. A callback
+/// error stops renewals and fails the build once the running step finishes its
+/// current work, because a step cannot be interrupted. At a phase boundary,
+/// any callback error fails the build at once.
 ///
-/// The callback supplies the time used for lease admission and publication,
-/// and may extend the lease without reopening the wallet primary while the
-/// build owns it. It always runs on the calling thread. After the
-/// [`WalletBuildLeasePhase::BeforePromotion`] heartbeat and the final fence
-/// check, the build adds the time it measured since it called that heartbeat
-/// to the heartbeat's clock reading and publishes only if the persisted lease
-/// is still active at that time.
+/// The callback may extend the lease without reopening the wallet primary
+/// while the build owns it. It always runs on the calling thread.
+///
+/// Publication reads the clock after the [`WalletBuildLeasePhase::BeforePromotion`]
+/// heartbeat and the final fence check, once it has read the persisted control
+/// record, immediately before it authorizes the write, and publishes only if
+/// the persisted lease is still active then. That reading is never earlier
+/// than the one taken before the promotion heartbeat plus the time the build
+/// measured since. A pause between that reading and the write itself cannot be
+/// detected by a clock check, so the write can land after the expiry by the
+/// length of such a pause.
 pub fn build_wallet_from_canonical_with_lease_and_heartbeat<Source, Heartbeat>(
     canonical_store: &Source,
     wallet_path: impl AsRef<Path>,
     options: RocksDbWalletBuildOptions,
-    execution: WalletProjectionBuildLeaseExecution,
+    lease_request: WalletProjectionBuildLeaseRequest,
     heartbeat: &mut Heartbeat,
 ) -> Result<RocksDbWalletBuildOutcome, RocksDbWalletError>
 where
@@ -1040,7 +1013,7 @@ where
         canonical_store,
         wallet_path,
         options,
-        execution,
+        lease_request,
         (
             heartbeat,
             &BuildProgress::new(),
@@ -1055,7 +1028,7 @@ pub(crate) fn build_wallet_observing_progress<Source, Heartbeat>(
     canonical_store: &Source,
     wallet_path: impl AsRef<Path>,
     options: RocksDbWalletBuildOptions,
-    execution: WalletProjectionBuildLeaseExecution,
+    lease_request: WalletProjectionBuildLeaseRequest,
     observers: (&mut Heartbeat, &BuildProgress, &dyn LeaseClock),
 ) -> Result<RocksDbWalletBuildOutcome, RocksDbWalletError>
 where
@@ -1065,7 +1038,7 @@ where
     ) -> Result<WalletBuildLeaseHeartbeat, RocksDbWalletError>,
 {
     if !matches!(
-        execution.lease_request().pinned_anchor(),
+        lease_request.pinned_anchor(),
         WalletProjectionBuildAnchor::CanonicalSource { .. }
     ) {
         return Err(
@@ -1078,7 +1051,7 @@ where
         canonical_store,
         wallet_path.as_ref(),
         options,
-        execution,
+        lease_request,
         observers,
     )? {
         FreshBuildOutcome::Ready(outcome) => Ok(outcome),
@@ -1127,13 +1100,12 @@ where
                 .saturating_add(DEFAULT_BUILD_LEASE_DURATION_MILLIS),
         ),
     );
-    let execution = WalletProjectionBuildLeaseExecution::new(lease_request, now);
-    let mut default_heartbeat = default_heartbeat_for(execution);
+    let mut default_heartbeat = default_heartbeat_for(lease_request);
     build_wallet_at_settled_fence_with_lease_and_heartbeat(
         canonical_store,
         wallet_path,
         options,
-        execution,
+        lease_request,
         &mut default_heartbeat,
     )
 }
@@ -1143,19 +1115,20 @@ where
 /// The lease request must come from
 /// [`WalletProjectionBuildLeaseRequest::for_settled_fence`] with a fence that
 /// [`authenticate_settled_fence`] returned for this canonical store. The
-/// heartbeat runs at the same lease points, renews under the same progress
-/// limits, and fails the build the same way as for
-/// [`build_wallet_from_canonical_with_lease_and_heartbeat`]. Before
+/// build reads the same clock, the heartbeat runs at the same lease points,
+/// renews under the same progress limits, and fails the build the same way as
+/// for [`build_wallet_from_canonical_with_lease_and_heartbeat`]. Before
 /// publication the build checks that the canonical store still attests the
 /// fence, so a canonical tip that advances while the build runs does not stop
 /// it, and a changed settled prefix does. That attestation replays at most two
-/// 4,096-block strides of canonical rows and records no progress, and the
-/// build publishes only if the persisted lease is still active once it ends.
+/// 4,096-block strides of canonical rows. It records no progress, so no
+/// renewal runs during it, and the publication expiry check is what refuses a
+/// write once the lease has expired during it.
 pub fn build_wallet_at_settled_fence_with_lease_and_heartbeat<Source, Heartbeat>(
     canonical_store: &Source,
     wallet_path: impl AsRef<Path>,
     options: RocksDbWalletBuildOptions,
-    execution: WalletProjectionBuildLeaseExecution,
+    lease_request: WalletProjectionBuildLeaseRequest,
     heartbeat: &mut Heartbeat,
 ) -> Result<RocksDbWalletFencedBuildOutcome, RocksDbWalletError>
 where
@@ -1168,7 +1141,7 @@ where
         canonical_store,
         wallet_path,
         options,
-        execution,
+        lease_request,
         (
             heartbeat,
             &BuildProgress::new(),
@@ -1183,7 +1156,7 @@ pub(crate) fn build_wallet_at_settled_fence_observing_progress<Source, Heartbeat
     canonical_store: &Source,
     wallet_path: impl AsRef<Path>,
     options: RocksDbWalletBuildOptions,
-    execution: WalletProjectionBuildLeaseExecution,
+    lease_request: WalletProjectionBuildLeaseRequest,
     observers: (&mut Heartbeat, &BuildProgress, &dyn LeaseClock),
 ) -> Result<RocksDbWalletFencedBuildOutcome, RocksDbWalletError>
 where
@@ -1193,7 +1166,7 @@ where
     ) -> Result<WalletBuildLeaseHeartbeat, RocksDbWalletError>,
 {
     if !matches!(
-        execution.lease_request().pinned_anchor(),
+        lease_request.pinned_anchor(),
         WalletProjectionBuildAnchor::SettledFence(_)
     ) {
         return Err(
@@ -1206,7 +1179,7 @@ where
         canonical_store,
         wallet_path.as_ref(),
         options,
-        execution,
+        lease_request,
         observers,
     )? {
         FreshBuildOutcome::Fenced(outcome) => Ok(outcome),
@@ -1443,7 +1416,7 @@ fn build_fresh_wallet<Source, Heartbeat>(
     canonical_store: &Source,
     wallet_path: &Path,
     options: RocksDbWalletBuildOptions,
-    execution: WalletProjectionBuildLeaseExecution,
+    lease_request: WalletProjectionBuildLeaseRequest,
     (heartbeat, progress, clock): (&mut Heartbeat, &BuildProgress, &dyn LeaseClock),
 ) -> Result<FreshBuildOutcome, RocksDbWalletError>
 where
@@ -1452,13 +1425,12 @@ where
         WalletBuildLeaseHeartbeatRequest,
     ) -> Result<WalletBuildLeaseHeartbeat, RocksDbWalletError>,
 {
-    let lease_request = execution.lease_request();
+    let now = clock.now();
     let supervision = BuildSupervision {
         progress,
         clock,
-        lease_duration: execution.requested_lease_duration(),
+        lease_duration: lease_duration_from(now, lease_request.expires_at()),
     };
-    let now = execution.initial_now();
     let total_started = Instant::now();
     if options.accumulator_hashing_workers.get() > MAX_ACCUMULATOR_HASHING_WORKERS {
         return Err(RocksDbWalletError::AccumulatorHashingWorkersOutOfRange {
@@ -1497,14 +1469,10 @@ where
             WalletBuildLeasePhase::Initialized,
             builder.lease(),
         ))?;
-        if let Err(error) = builder.heartbeat(initialized_heartbeat) {
-            lease_cleanup.arm(builder.lease(), initialized_heartbeat.now());
-            return Err(name_expired_phase(
-                error,
-                WalletBuildLeasePhase::Initialized,
-            ));
-        }
-        lease_cleanup.arm(builder.lease(), initialized_heartbeat.now());
+        let applied_at = clock.now();
+        let applied = builder.heartbeat(initialized_heartbeat, applied_at);
+        lease_cleanup.arm(builder.lease(), applied_at);
+        applied.map_err(|error| name_expired_phase(error, WalletBuildLeasePhase::Initialized))?;
 
         let column_family_options = builder.column_family_options();
         let replay_fence = target.replay_fence();
@@ -1540,8 +1508,8 @@ where
                     canonical_store,
                 )
             },
-            |requested| {
-                let outcome = builder.heartbeat(requested);
+            |requested, applied_at| {
+                let outcome = builder.heartbeat(requested, applied_at);
                 AppliedHeartbeat {
                     lease: builder.lease(),
                     outcome,
@@ -1552,14 +1520,12 @@ where
             WalletBuildLeasePhase::CanonicalReplayComplete,
             builder.lease(),
         ))?;
-        if let Err(error) = builder.heartbeat(replay_heartbeat) {
-            lease_cleanup.arm(builder.lease(), replay_heartbeat.now());
-            return Err(name_expired_phase(
-                error,
-                WalletBuildLeasePhase::CanonicalReplayComplete,
-            ));
-        }
-        lease_cleanup.arm(builder.lease(), replay_heartbeat.now());
+        let applied_at = clock.now();
+        let applied = builder.heartbeat(replay_heartbeat, applied_at);
+        lease_cleanup.arm(builder.lease(), applied_at);
+        applied.map_err(|error| {
+            name_expired_phase(error, WalletBuildLeasePhase::CanonicalReplayComplete)
+        })?;
         target.validate_replay(&prepared, &canonical_ready)?;
 
         let publication = target.publication(&prepared);
@@ -1591,14 +1557,12 @@ where
             WalletBuildLeasePhase::ProjectionRowsLoaded,
             builder.lease(),
         ))?;
-        if let Err(error) = builder.heartbeat(loaded_heartbeat) {
-            lease_cleanup.arm(builder.lease(), loaded_heartbeat.now());
-            return Err(name_expired_phase(
-                error,
-                WalletBuildLeasePhase::ProjectionRowsLoaded,
-            ));
-        }
-        lease_cleanup.arm(builder.lease(), loaded_heartbeat.now());
+        let applied_at = clock.now();
+        let applied = builder.heartbeat(loaded_heartbeat, applied_at);
+        lease_cleanup.arm(builder.lease(), applied_at);
+        applied.map_err(|error| {
+            name_expired_phase(error, WalletBuildLeasePhase::ProjectionRowsLoaded)
+        })?;
 
         let phase_started = Instant::now();
         let (cold_build, flush_and_cold_reopen_phases) = builder.reopen_for_validation()?;
@@ -1626,14 +1590,12 @@ where
             WalletBuildLeasePhase::ColdValidationComplete,
             validated.lease(),
         ))?;
-        if let Err(error) = validated.heartbeat(validated_heartbeat) {
-            lease_cleanup.arm(validated.lease(), validated_heartbeat.now());
-            return Err(name_expired_phase(
-                error,
-                WalletBuildLeasePhase::ColdValidationComplete,
-            ));
-        }
-        lease_cleanup.arm(validated.lease(), validated_heartbeat.now());
+        let applied_at = clock.now();
+        let applied = validated.heartbeat(validated_heartbeat, applied_at);
+        lease_cleanup.arm(validated.lease(), applied_at);
+        applied.map_err(|error| {
+            name_expired_phase(error, WalletBuildLeasePhase::ColdValidationComplete)
+        })?;
         staging.remove()?;
 
         let phase_started = Instant::now();
@@ -1642,17 +1604,14 @@ where
             WalletBuildLeasePhase::BeforePromotion,
             validated.lease(),
         ))?;
-        if let Err(error) = validated.heartbeat(promotion_heartbeat) {
-            lease_cleanup.arm(validated.lease(), promotion_heartbeat.now());
-            return Err(name_expired_phase(
-                error,
-                WalletBuildLeasePhase::BeforePromotion,
-            ));
-        }
-        lease_cleanup.arm(validated.lease(), promotion_heartbeat.now());
+        let applied_at = clock.now();
+        let applied = validated.heartbeat(promotion_heartbeat, applied_at);
+        lease_cleanup.arm(validated.lease(), applied_at);
+        applied
+            .map_err(|error| name_expired_phase(error, WalletBuildLeasePhase::BeforePromotion))?;
         validate_wallet_projection_pre_promotion_fence(canonical_store, validated.lease())?;
         let published = validated
-            .publish_at(promotion.now(promotion_heartbeat.now(), clock))
+            .publish(|| promotion.now(clock))
             .map_err(|error| name_expired_phase(error, WalletBuildLeasePhase::BeforePromotion))?;
         let ready_publication = phase_started.elapsed();
         let total = total_started.elapsed();
@@ -1742,24 +1701,22 @@ where
     }
 }
 
-/// Caller time at which the build authorizes its publication write.
+/// Time at which the build authorizes its publication write.
 ///
-/// The [`WalletBuildLeasePhase::BeforePromotion`] heartbeat supplies the
-/// caller's clock reading, but the callback can take that reading and then
+/// The build takes a reading just before it calls the
+/// [`WalletBuildLeasePhase::BeforePromotion`] heartbeat. The callback can
 /// stall, and the final fence check after it replays canonical rows for a
-/// settled fence. The build therefore starts measuring before it calls the
-/// heartbeat and adds everything measured since to the heartbeat's reading,
-/// so a lease that expired at any point after that reading refuses the write.
-/// Time the callback spent before its reading is counted too, which only makes
-/// the check stricter.
+/// settled fence, so the publication time is that reading plus everything the
+/// build measured since. The store takes it only after it has read the
+/// persisted control record, so a pause before that read is counted as well.
 ///
 /// The elapsed time is the longer of the lease clock's monotonic and wall
 /// measurements. A backward wall-clock step leaves the monotonic measurement
 /// whole, and a host suspend that the monotonic source does not count still
 /// moves the wall clock forward. A wall measurement that went backward counts
-/// as zero, so the authorized time is never earlier than the heartbeat's
-/// reading. Both readings come from the [`LeaseClock`], so the controlled
-/// clocks the tests drive decide the elapsed time.
+/// as zero, so the publication time is never earlier than the reading before
+/// the promotion heartbeat. Both readings come from the [`LeaseClock`], so the
+/// controlled clocks the tests drive decide the elapsed time.
 struct PublicationClock {
     wall_at_start: UnixTimestampMillis,
     monotonic_at_start: Duration,
@@ -1773,8 +1730,8 @@ impl PublicationClock {
         }
     }
 
-    /// Returns the caller time that `caller_now` stands for now.
-    fn now(&self, caller_now: UnixTimestampMillis, clock: &dyn LeaseClock) -> UnixTimestampMillis {
+    /// Reads `clock` again and returns the publication time it stands for.
+    fn now(&self, clock: &dyn LeaseClock) -> UnixTimestampMillis {
         let wall_elapsed = clock
             .now()
             .value()
@@ -1784,7 +1741,7 @@ impl PublicationClock {
             .saturating_sub(self.monotonic_at_start)
             .as_millis();
         let elapsed = wall_elapsed.max(u64::try_from(monotonic_elapsed).unwrap_or(u64::MAX));
-        UnixTimestampMillis::new(caller_now.value().saturating_add(elapsed))
+        UnixTimestampMillis::new(self.wall_at_start.value().saturating_add(elapsed))
     }
 }
 
@@ -1964,7 +1921,7 @@ mod tests {
                 current_expires_at,
                 Duration::from_millis(DEFAULT_BUILD_LEASE_DURATION_MILLIS)
             ),
-            WalletBuildLeaseHeartbeat::renew(now, expected_expires_at)
+            WalletBuildLeaseHeartbeat::renew(expected_expires_at)
         );
     }
 
@@ -1975,46 +1932,20 @@ mod tests {
 
         assert_eq!(
             default_build_lease_heartbeat(now, current_expires_at, Duration::from_millis(500)),
-            WalletBuildLeaseHeartbeat::renew(now, UnixTimestampMillis::new(1_500))
+            WalletBuildLeaseHeartbeat::renew(UnixTimestampMillis::new(1_500))
         );
     }
 
     #[test]
-    fn requested_lease_duration_is_the_gap_between_the_initial_clock_and_the_expiry() {
-        let identity = WalletCanonicalSourceIdentity::new(
-            WalletProjectionSourcePosition::new(
-                zinder_core::ChainEpochId::new(1),
-                BlockId::new(
-                    zinder_core::BlockHeight::new(1),
-                    zinder_core::BlockHash::from_bytes([1; 32]),
-                ),
-                1,
-            ),
-            CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
-                CanonicalBlockFactsSequenceDigestVersion::V1,
-                1,
-                [2; 32],
-            ),
-            BlockId::new(
-                zinder_core::BlockHeight::new(1),
-                zinder_core::BlockHash::from_bytes([1; 32]),
-            ),
-        );
-        let request = WalletProjectionBuildLeaseRequest::new(
-            WalletProjectionBuildOwner::from_bytes([3; 16]),
-            identity,
-            WalletProjectionRetainedEventAnchor::new(1),
-            UnixTimestampMillis::new(4_000),
-        );
+    fn the_lease_duration_is_the_time_the_expiry_is_ahead_of_the_build_clock() {
+        let expires_at = UnixTimestampMillis::new(4_000);
 
         assert_eq!(
-            WalletProjectionBuildLeaseExecution::new(request, UnixTimestampMillis::new(1_000))
-                .requested_lease_duration(),
+            lease_duration_from(UnixTimestampMillis::new(1_000), expires_at),
             Duration::from_secs(3)
         );
         assert_eq!(
-            WalletProjectionBuildLeaseExecution::new(request, UnixTimestampMillis::new(9_000))
-                .requested_lease_duration(),
+            lease_duration_from(UnixTimestampMillis::new(9_000), expires_at),
             Duration::ZERO
         );
     }
@@ -2082,7 +2013,6 @@ mod tests {
 
     #[test]
     fn publication_time_adds_the_longer_of_the_wall_and_monotonic_elapsed_time() {
-        let caller_now = UnixTimestampMillis::new(50_000);
         let clock = SplitClock {
             readings: parking_lot::Mutex::new((
                 UnixTimestampMillis::new(10_000),
@@ -2093,18 +2023,12 @@ mod tests {
 
         // The wall clock steps back nine seconds while five pass.
         clock.set(1_000, Duration::from_secs(105));
-        assert_eq!(
-            publication.now(caller_now, &clock),
-            UnixTimestampMillis::new(55_000)
-        );
+        assert_eq!(publication.now(&clock), UnixTimestampMillis::new(15_000));
 
         // A host suspend moves the wall clock a minute past the start while
         // the monotonic source counts only six seconds.
         clock.set(70_000, Duration::from_secs(106));
-        assert_eq!(
-            publication.now(caller_now, &clock),
-            UnixTimestampMillis::new(110_000)
-        );
+        assert_eq!(publication.now(&clock), UnixTimestampMillis::new(70_000));
     }
 
     #[test]

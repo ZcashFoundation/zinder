@@ -74,7 +74,7 @@ fn the_retention_renewal_stops_at_the_build_renewal_limit() -> TestResult {
     ))?;
     assert_eq!(
         during_step,
-        WalletBuildLeaseHeartbeat::renew(STARTED_AT, STEP_RENEWAL_LIMIT)
+        WalletBuildLeaseHeartbeat::renew(STEP_RENEWAL_LIMIT)
     );
     // A phase boundary has no limit and renews a whole lease duration.
     let full_duration = super::lease_expiry(STARTED_AT, LEASE_DURATION);
@@ -82,10 +82,7 @@ fn the_retention_renewal_stops_at_the_build_renewal_limit() -> TestResult {
         WalletBuildLeasePhase::CanonicalReplayComplete,
         wallet_lease(STEP_RENEWAL_LIMIT),
     ))?;
-    assert_eq!(
-        at_boundary,
-        WalletBuildLeaseHeartbeat::renew(STARTED_AT, full_duration)
-    );
+    assert_eq!(at_boundary, WalletBuildLeaseHeartbeat::renew(full_duration));
 
     assert_eq!(
         fixture.writer.requested_expiries(),
@@ -113,15 +110,15 @@ fn a_transient_renewal_failure_mid_step_is_retried_at_the_next_check() -> TestRe
         STEP_RENEWAL_LIMIT,
     );
 
-    // The declined heartbeat carries the time the writer answered, and neither
-    // lease moves.
+    // The writer answered while both leases were live, so the heartbeat only
+    // declines the renewal, and neither lease moves.
     assert_eq!(
         fixture.heartbeat(request)?,
-        WalletBuildLeaseHeartbeat::at(answered_at)
+        WalletBuildLeaseHeartbeat::without_renewal()
     );
     assert_eq!(
         fixture.heartbeat(request)?,
-        WalletBuildLeaseHeartbeat::renew(answered_at, STEP_RENEWAL_LIMIT)
+        WalletBuildLeaseHeartbeat::renew(STEP_RENEWAL_LIMIT)
     );
 
     assert_eq!(
@@ -191,7 +188,7 @@ fn a_renewal_the_writer_never_answers_times_out() -> TestResult {
             wallet_lease(LEASES_EXPIRE_AT),
             STEP_RENEWAL_LIMIT,
         ))?,
-        WalletBuildLeaseHeartbeat::at(STARTED_AT)
+        WalletBuildLeaseHeartbeat::without_renewal()
     );
     // At a phase boundary, it fails the build with its cause.
     assert!(matches!(
@@ -235,7 +232,7 @@ fn a_release_after_a_timed_out_renewal_waits_no_longer_than_the_writer_wait() ->
             wallet_lease(LEASES_EXPIRE_AT),
             STEP_RENEWAL_LIMIT,
         ))?,
-        WalletBuildLeaseHeartbeat::at(STARTED_AT)
+        WalletBuildLeaseHeartbeat::without_renewal()
     );
 
     // The writer keeps the connection open and answers nothing. The release

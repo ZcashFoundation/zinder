@@ -814,15 +814,18 @@ impl RocksDbWalletBuilder {
         self.lease
     }
 
+    /// Applies one heartbeat, admitting the lease at `now`.
     pub(crate) fn heartbeat(
         &mut self,
         heartbeat: WalletBuildLeaseHeartbeat,
+        now: UnixTimestampMillis,
     ) -> Result<(), RocksDbWalletError> {
         apply_build_lease_heartbeat(
             &self.bounded_open,
             &mut self.control,
             &mut self.lease,
             heartbeat,
+            now,
         )
     }
 
@@ -849,8 +852,9 @@ impl RocksDbWalletBuilder {
         renewal.supervise(
             *lease,
             || ingest_projection_families(bounded_open, families, progress),
-            |requested| {
-                let outcome = apply_build_lease_heartbeat(bounded_open, control, lease, requested);
+            |requested, now| {
+                let outcome =
+                    apply_build_lease_heartbeat(bounded_open, control, lease, requested, now);
                 AppliedHeartbeat {
                     lease: *lease,
                     outcome,
@@ -969,7 +973,8 @@ impl ColdRocksDbWalletBuild {
         })
     }
 
-    /// Runs [`Self::validate_rows`] while `renewal` keeps the build lease alive.
+    /// Runs [`validate_publication_rows_by_readback`] while `renewal` keeps the
+    /// build lease alive.
     ///
     /// The readback runs on a worker thread. Each renewal applies to this
     /// store's own control record, so the lease the validated build carries is
@@ -992,9 +997,14 @@ impl ColdRocksDbWalletBuild {
         let validation_evidence = renewal.supervise(
             lease,
             || validate_publication_rows_by_readback(&bounded_open, network, &publication, config),
-            |requested| {
-                let outcome =
-                    apply_build_lease_heartbeat(&bounded_open, &mut control, &mut lease, requested);
+            |requested, now| {
+                let outcome = apply_build_lease_heartbeat(
+                    &bounded_open,
+                    &mut control,
+                    &mut lease,
+                    requested,
+                    now,
+                );
                 AppliedHeartbeat { lease, outcome }
             },
         )?;
@@ -1036,46 +1046,65 @@ impl ValidatedRocksDbWalletBuild {
         self.lease
     }
 
+    /// Applies one heartbeat, admitting the lease at `now`.
     pub(crate) fn heartbeat(
         &mut self,
         heartbeat: WalletBuildLeaseHeartbeat,
+        now: UnixTimestampMillis,
     ) -> Result<(), RocksDbWalletError> {
         apply_build_lease_heartbeat(
             &self.bounded_open,
             &mut self.control,
             &mut self.lease,
             heartbeat,
+            now,
         )
     }
 
     /// Atomically replaces a lease-authorized BUILDING control with the
     /// cold-validated READY or FENCED evidence it was built for.
-    pub(crate) fn publish_at(
+    ///
+    /// The write proceeds only while the persisted lease is active at the time
+    /// `now` returns. Publication calls `now` after it has read the persisted
+    /// control record, immediately before it authorizes the synchronous
+    /// write, so a pause before that read cannot carry an earlier time into
+    /// the check. A pause between that reading and the write itself cannot be
+    /// detected by a clock check, so the write can land after the expiry by
+    /// the length of such a pause.
+    pub(crate) fn publish(
         self,
-        now: UnixTimestampMillis,
+        now: impl FnOnce() -> UnixTimestampMillis,
     ) -> Result<PublishedWalletBuild, RocksDbWalletError> {
         match self.publication {
             WalletBuildPublication::Ready(_) => {
-                self.publish_ready_at(now).map(PublishedWalletBuild::Ready)
+                self.publish_ready(now).map(PublishedWalletBuild::Ready)
             }
-            WalletBuildPublication::Fenced(_) => self
-                .publish_fenced_at(now)
-                .map(PublishedWalletBuild::Fenced),
+            WalletBuildPublication::Fenced(_) => {
+                self.publish_fenced(now).map(PublishedWalletBuild::Fenced)
+            }
         }
     }
 
-    /// Atomically replaces a lease-authorized BUILDING control with cold-validated FENCED evidence.
-    pub(crate) fn publish_fenced_at(
+    /// Atomically replaces a lease-authorized BUILDING control with
+    /// cold-validated FENCED evidence, under the lease check of
+    /// [`Self::publish`].
+    pub(crate) fn publish_fenced(
         self,
-        now: UnixTimestampMillis,
+        now: impl FnOnce() -> UnixTimestampMillis,
     ) -> Result<RocksDbWalletFencedStore, RocksDbWalletError> {
         let WalletBuildPublication::Fenced(fenced_evidence) = self.publication else {
             return Err(RocksDbWalletError::AdmissionChanged {
                 reason: "FENCED publication requires settled-prefix evidence",
             });
         };
-        let persisted_control = decode_only_control(&self.bounded_open)?;
-        let persisted_lease = authorize_active_lease(&persisted_control, self.lease, now)?;
+        let fenced_control = WalletStoreControlRecord {
+            network: self.control.network,
+            supported_reorg_depth: self.control.supported_reorg_depth,
+            writer_generation: self.control.writer_generation,
+            build_lease: None,
+            build_state: WalletProjectionBuildState::Fenced(fenced_evidence.clone()),
+        };
+        let persisted_lease = authorize_publication(&self.bounded_open, self.lease, now)?;
         if persisted_lease.pinned_anchor()
             != WalletProjectionBuildAnchor::SettledFence(fenced_evidence.fence)
         {
@@ -1085,13 +1114,6 @@ impl ValidatedRocksDbWalletBuild {
                 },
             );
         }
-        let fenced_control = WalletStoreControlRecord {
-            network: self.control.network,
-            supported_reorg_depth: self.control.supported_reorg_depth,
-            writer_generation: self.control.writer_generation,
-            build_lease: None,
-            build_state: WalletProjectionBuildState::Fenced(fenced_evidence.clone()),
-        };
         write_control_sync(&self.bounded_open, &fenced_control)?;
         let persisted_control = decode_only_control(&self.bounded_open)?;
         if persisted_control != fenced_control {
@@ -1107,18 +1129,26 @@ impl ValidatedRocksDbWalletBuild {
         ))
     }
 
-    /// Atomically replaces a lease-authorized BUILDING control with cold-validated READY evidence.
-    pub(crate) fn publish_ready_at(
+    /// Atomically replaces a lease-authorized BUILDING control with
+    /// cold-validated READY evidence, under the lease check of
+    /// [`Self::publish`].
+    pub(crate) fn publish_ready(
         self,
-        now: UnixTimestampMillis,
+        now: impl FnOnce() -> UnixTimestampMillis,
     ) -> Result<RocksDbWalletStore, RocksDbWalletError> {
         let WalletBuildPublication::Ready(ready_evidence) = self.publication else {
             return Err(RocksDbWalletError::AdmissionChanged {
                 reason: "READY publication requires canonical-source evidence",
             });
         };
-        let persisted_control = decode_only_control(&self.bounded_open)?;
-        let persisted_lease = authorize_active_lease(&persisted_control, self.lease, now)?;
+        let ready_control = WalletStoreControlRecord {
+            network: self.control.network,
+            supported_reorg_depth: self.control.supported_reorg_depth,
+            writer_generation: self.control.writer_generation,
+            build_lease: None,
+            build_state: WalletProjectionBuildState::Ready(ready_evidence.clone()),
+        };
+        let persisted_lease = authorize_publication(&self.bounded_open, self.lease, now)?;
         let WalletProjectionBuildAnchor::CanonicalSource { source, .. } =
             persisted_lease.pinned_anchor()
         else {
@@ -1135,13 +1165,6 @@ impl ValidatedRocksDbWalletBuild {
                 },
             );
         }
-        let ready_control = WalletStoreControlRecord {
-            network: self.control.network,
-            supported_reorg_depth: self.control.supported_reorg_depth,
-            writer_generation: self.control.writer_generation,
-            build_lease: None,
-            build_state: WalletProjectionBuildState::Ready(ready_evidence.clone()),
-        };
         write_control_sync(&self.bounded_open, &ready_control)?;
         let persisted_control = decode_only_control(&self.bounded_open)?;
         if persisted_control != ready_control {
@@ -2497,6 +2520,43 @@ fn validate_lease_request(
     Ok(())
 }
 
+/// Reads the persisted control record, then authorizes `lease` at the time
+/// `now` returns, so the expiry check uses a reading taken after that read.
+fn authorize_publication(
+    bounded_open: &BoundedRocksDbOpen,
+    lease: WalletProjectionBuildLease,
+    now: impl FnOnce() -> UnixTimestampMillis,
+) -> Result<WalletProjectionBuildLease, RocksDbWalletError> {
+    pause_before_publication_control_read();
+    let persisted_control = decode_only_control(bounded_open)?;
+    authorize_active_lease(&persisted_control, lease, now())
+}
+
+#[cfg(not(test))]
+const fn pause_before_publication_control_read() {}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests set this to run once on this thread just before a publication
+    /// reads the persisted control record, as a process paused there would.
+    static PUBLICATION_CONTROL_READ_PAUSE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn pause_before_publication_control_read() {
+    if let Some(pause) = PUBLICATION_CONTROL_READ_PAUSE.take() {
+        pause();
+    }
+}
+
+/// Runs `pause` once on this thread just before the next publication reads
+/// the persisted control record.
+#[cfg(test)]
+pub(crate) fn pause_before_next_publication_control_read(pause: impl FnOnce() + 'static) {
+    PUBLICATION_CONTROL_READ_PAUSE.set(Some(Box::new(pause)));
+}
+
 fn authorize_active_lease(
     control: &WalletStoreControlRecord,
     lease: WalletProjectionBuildLease,
@@ -2581,15 +2641,16 @@ fn apply_build_lease_heartbeat(
     control: &mut WalletStoreControlRecord,
     lease: &mut WalletProjectionBuildLease,
     heartbeat: WalletBuildLeaseHeartbeat,
+    now: UnixTimestampMillis,
 ) -> Result<(), RocksDbWalletError> {
     let persisted_control = decode_only_control(bounded_open)?;
-    let persisted_lease = authorize_active_lease(&persisted_control, *lease, heartbeat.now())?;
+    let persisted_lease = authorize_active_lease(&persisted_control, *lease, now)?;
     let Some(renew_until) = heartbeat.renew_until() else {
         *control = persisted_control;
         *lease = persisted_lease;
         return Ok(());
     };
-    if renew_until <= heartbeat.now() {
+    if renew_until <= now {
         return Err(RocksDbWalletError::WalletProjectionBuildLeaseExpiryNotFuture);
     }
     if renew_until <= persisted_lease.expires_at() {
@@ -5737,7 +5798,7 @@ mod tests {
             );
             let validated = cold.validate_rows(evidence.clone(), validation_config())?;
             if fixture.reorg_undo.is_empty() {
-                let published = validated.publish_ready_at(UnixTimestampMillis::new(1))?;
+                let published = validated.publish_ready(|| UnixTimestampMillis::new(1))?;
                 assert_eq!(published.ready_evidence(), &evidence);
             }
         }
@@ -5796,7 +5857,7 @@ mod tests {
         )?;
 
         assert_eq!(clock.checks(), 0);
-        let published = validated.publish_ready_at(UnixTimestampMillis::new(1))?;
+        let published = validated.publish_ready(|| UnixTimestampMillis::new(1))?;
         assert_eq!(published.ready_evidence(), &evidence);
         Ok(())
     }
@@ -5941,9 +6002,9 @@ mod tests {
             let now = clock.now();
             let renew_until = lease_until(now, COLD_VALIDATION_LEASE);
             Ok(if renew_until > request.lease().expires_at() {
-                WalletBuildLeaseHeartbeat::renew(now, renew_until)
+                WalletBuildLeaseHeartbeat::renew(renew_until)
             } else {
-                WalletBuildLeaseHeartbeat::at(now)
+                WalletBuildLeaseHeartbeat::without_renewal()
             })
         };
 
@@ -5981,7 +6042,7 @@ mod tests {
                 .all(|phase| *phase == WalletBuildLeasePhase::ColdValidationInProgress)
         );
         assert!(validated.lease().expires_at() > promotion_now);
-        match (validated.publish_at(promotion_now)?, publication) {
+        match (validated.publish(|| promotion_now)?, publication) {
             (PublishedWalletBuild::Ready(store), WalletBuildPublication::Ready(evidence)) => {
                 assert_eq!(store.ready_evidence(), &evidence);
             }
@@ -6945,7 +7006,7 @@ mod tests {
             .reopen_for_validation()?
             .0
             .validate_rows(evidence.clone(), validation_config())?
-            .publish_ready_at(UnixTimestampMillis::new(1))?;
+            .publish_ready(|| UnixTimestampMillis::new(1))?;
 
         assert!(crate::RocksDbWalletSecondary::primary_is_ready(
             &path, network,
@@ -7014,7 +7075,7 @@ mod tests {
                 .reopen_for_validation()?
                 .0
                 .validate_rows(ready, validation_config())?
-                .publish_ready_at(UnixTimestampMillis::new(1))?,
+                .publish_ready(|| UnixTimestampMillis::new(1))?,
         );
         let mut owner = RocksDbWalletStore::open_ready_for_following(
             &source_path,
@@ -7115,7 +7176,7 @@ mod tests {
                 .reopen_for_validation()?
                 .0
                 .validate_rows(evidence.clone(), validation_config())?
-                .publish_ready_at(UnixTimestampMillis::new(1))?,
+                .publish_ready(|| UnixTimestampMillis::new(1))?,
         );
         let stale_position = WalletCanonicalSourceIdentity::new(
             WalletProjectionSourcePosition::new(
@@ -7176,7 +7237,7 @@ mod tests {
             .reopen_for_validation()?
             .0
             .validate_rows(evidence.clone(), validation_config())?
-            .publish_ready_at(UnixTimestampMillis::new(1))?;
+            .publish_ready(|| UnixTimestampMillis::new(1))?;
 
         assert_eq!(store.find_unspent_output(unspent.outpoint)?, Some(unspent));
         assert_eq!(
@@ -7331,7 +7392,7 @@ mod tests {
             .reopen_for_validation()?
             .0
             .validate_rows(evidence, validation_config())?
-            .publish_ready_at(UnixTimestampMillis::new(1))?;
+            .publish_ready(|| UnixTimestampMillis::new(1))?;
         drop(ready_store);
         Ok(())
     }

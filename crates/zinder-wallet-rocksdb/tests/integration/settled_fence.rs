@@ -28,10 +28,9 @@ use zinder_wallet_rocksdb::{
     RocksDbWalletFencedStore, RocksDbWalletFollowingStore, RocksDbWalletSecondary,
     RocksDbWalletStore, WalletBuildLeaseHeartbeat, WalletBuildLeaseHeartbeatRequest,
     WalletBuildLeasePhase, WalletFenceAdvanceOptions, WalletPrimaryState,
-    WalletProjectionBuildLeaseExecution, WalletProjectionReplaySource,
-    WalletRecoveryAdmissionConfig, authenticate_settled_fence, build_wallet_at_settled_fence,
-    build_wallet_at_settled_fence_with_lease_and_heartbeat, build_wallet_from_canonical,
-    build_wallet_from_canonical_with_lease_and_heartbeat,
+    WalletProjectionReplaySource, WalletRecoveryAdmissionConfig, authenticate_settled_fence,
+    build_wallet_at_settled_fence, build_wallet_at_settled_fence_with_lease_and_heartbeat,
+    build_wallet_from_canonical, build_wallet_from_canonical_with_lease_and_heartbeat,
     validate_wallet_projection_pre_promotion_fence,
 };
 
@@ -547,13 +546,13 @@ fn crashed_fenced_build_child() -> TestResult {
         &canonical,
         child.store_path().join("wallet"),
         options(),
-        owned_settled_fence_execution(fence, FENCED_BUILD_OWNER),
+        owned_settled_fence_lease_request(fence, FENCED_BUILD_OWNER),
         &mut |request: WalletBuildLeaseHeartbeatRequest| {
             process_crash::crash_point(&format!(
                 "{FENCED_BUILD_CRASH_PREFIX}.{:?}",
                 request.phase()
             ));
-            Ok(WalletBuildLeaseHeartbeat::at(UnixTimestampMillis::now()))
+            Ok(WalletBuildLeaseHeartbeat::without_renewal())
         },
     )?;
     Err("fenced build child returned without reaching its crash point".into())
@@ -601,18 +600,15 @@ fn a_crash_before_fenced_publication_leaves_a_build_its_owner_discards_and_rebui
     Ok(())
 }
 
-fn owned_settled_fence_execution(
+fn owned_settled_fence_lease_request(
     fence: WalletSettledFence,
     owner: [u8; 16],
-) -> WalletProjectionBuildLeaseExecution {
+) -> WalletProjectionBuildLeaseRequest {
     let now = UnixTimestampMillis::now();
-    WalletProjectionBuildLeaseExecution::new(
-        WalletProjectionBuildLeaseRequest::for_settled_fence(
-            WalletProjectionBuildOwner::from_bytes(owner),
-            fence,
-            UnixTimestampMillis::new(now.value().saturating_add(4 * 60 * 60 * 1_000)),
-        ),
-        now,
+    WalletProjectionBuildLeaseRequest::for_settled_fence(
+        WalletProjectionBuildOwner::from_bytes(owner),
+        fence,
+        UnixTimestampMillis::new(now.value().saturating_add(4 * 60 * 60 * 1_000)),
     )
 }
 
@@ -630,14 +626,11 @@ fn open_secondary_at(
     )?)
 }
 
-fn settled_fence_execution(fence: WalletSettledFence) -> WalletProjectionBuildLeaseExecution {
-    WalletProjectionBuildLeaseExecution::new(
-        WalletProjectionBuildLeaseRequest::for_settled_fence(
-            WalletProjectionBuildOwner::from_bytes([0x91; 16]),
-            fence,
-            UnixTimestampMillis::new(u64::MAX),
-        ),
-        UnixTimestampMillis::new(0),
+fn settled_fence_lease_request(fence: WalletSettledFence) -> WalletProjectionBuildLeaseRequest {
+    WalletProjectionBuildLeaseRequest::for_settled_fence(
+        WalletProjectionBuildOwner::from_bytes([0x91; 16]),
+        fence,
+        UnixTimestampMillis::new(u64::MAX),
     )
 }
 
@@ -658,7 +651,7 @@ fn promotion_passes_a_canonical_tip_that_advanced_and_refuses_a_changed_settled_
         &pinned,
         temporary.path().join("wallet-advanced"),
         options(),
-        settled_fence_execution(fence),
+        settled_fence_lease_request(fence),
         &mut |request: WalletBuildLeaseHeartbeatRequest| {
             if request.phase() == WalletBuildLeasePhase::BeforePromotion {
                 let canonical = writer
@@ -674,7 +667,7 @@ fn promotion_passes_a_canonical_tip_that_advanced_and_refuses_a_changed_settled_
                 validate_wallet_projection_pre_promotion_fence(&view, request.lease())?;
                 advanced_view = Some(view);
             }
-            Ok(WalletBuildLeaseHeartbeat::at(UnixTimestampMillis::new(1)))
+            Ok(WalletBuildLeaseHeartbeat::without_renewal())
         },
     )?;
     assert_eq!(fenced.store.fence(), fence);
@@ -692,12 +685,12 @@ fn promotion_passes_a_canonical_tip_that_advanced_and_refuses_a_changed_settled_
         &pinned,
         &refused_path,
         options(),
-        settled_fence_execution(fence),
+        settled_fence_lease_request(fence),
         &mut |request: WalletBuildLeaseHeartbeatRequest| {
             if request.phase() == WalletBuildLeasePhase::BeforePromotion {
                 validate_wallet_projection_pre_promotion_fence(&rebuilt, request.lease())?;
             }
-            Ok(WalletBuildLeaseHeartbeat::at(UnixTimestampMillis::new(1)))
+            Ok(WalletBuildLeaseHeartbeat::without_renewal())
         },
     );
     assert!(matches!(
@@ -724,9 +717,8 @@ fn a_lease_whose_anchor_differs_from_the_build_kind_or_the_canonical_prefix_is_r
     let temporary = TempDir::new()?;
     let canonical = followed_canonical(&temporary, "canonical", 0, u32::MAX)?;
     let fence = authenticate_settled_fence(&canonical, BlockHeight::new(6))?;
-    let accept = &mut |_: WalletBuildLeaseHeartbeatRequest| {
-        Ok(WalletBuildLeaseHeartbeat::at(UnixTimestampMillis::new(1)))
-    };
+    let accept =
+        &mut |_: WalletBuildLeaseHeartbeatRequest| Ok(WalletBuildLeaseHeartbeat::without_renewal());
 
     // A settled-fence lease cannot drive a READY build.
     let ready_path = temporary.path().join("wallet-ready");
@@ -735,7 +727,7 @@ fn a_lease_whose_anchor_differs_from_the_build_kind_or_the_canonical_prefix_is_r
             &canonical,
             &ready_path,
             options(),
-            settled_fence_execution(fence),
+            settled_fence_lease_request(fence),
             accept,
         ),
         Err(RocksDbWalletError::WalletProjectionBuildLeaseCanonicalAnchorMismatch { .. })
@@ -759,7 +751,7 @@ fn a_lease_whose_anchor_differs_from_the_build_kind_or_the_canonical_prefix_is_r
                 &canonical,
                 &fenced_path,
                 options(),
-                settled_fence_execution(unattested),
+                settled_fence_lease_request(unattested),
                 accept,
             ),
             Err(RocksDbWalletError::SettledFenceMismatch { fence_height: 6 })

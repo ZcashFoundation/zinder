@@ -19,9 +19,16 @@
 //! writer is unavailable. While the renewal stays owed, each next attempt
 //! waits half the time left on the lease after the previous attempt ends, at
 //! least five seconds and at most a check interval. Another attempt therefore
-//! starts before the expiry whenever more than five seconds remain, so a writer
-//! that recovers in time keeps the build alive. The first attempt at or after
-//! the expiry fails, and no renewal is asked for after it.
+//! starts before the expiry whenever more than five seconds remain after the
+//! previous one ends. Recovery in the last seconds is not guaranteed: the last
+//! attempt can start with less than five seconds left, so a writer that
+//! recovers after it, or while a slow attempt waits for its answer, is not
+//! asked again before the expiry. The first attempt at or after the expiry
+//! fails, and no renewal is asked for after it.
+//!
+//! The lease clock is the only time source: the check schedule, the renewal
+//! limits, the retry waits, and the time each heartbeat is admitted at all
+//! come from it, so they cannot disagree about when the lease expires.
 
 use std::{
     sync::atomic::{AtomicU64, Ordering},
@@ -277,18 +284,20 @@ impl<'renewal> LeaseRenewal<'renewal> {
 
     /// Runs `work` on a scoped thread and renews the lease while it progresses.
     ///
-    /// `apply` persists one heartbeat. It runs on the calling thread, never
+    /// `apply` persists one heartbeat, admitted at the lease clock's reading
+    /// after the callback returned. It runs on the calling thread, never
     /// concurrently with itself. A heartbeat that declines a renewal leaves it
     /// owed, and the supervisor keeps asking within the time left on the
     /// lease, as [`RenewalState::next_check_in`] schedules; once the lease has
     /// expired, the next attempt fails. A failed renewal stops further renewals,
-    /// and its error is returned once `work` has finished, because a step
-    /// cannot be interrupted. A failure of `work` takes precedence.
+    /// and its error is returned once `work` has finished its current work,
+    /// because a step cannot be interrupted. A failure of `work` takes
+    /// precedence.
     pub(crate) fn supervise<Output: Send>(
         self,
         lease: WalletProjectionBuildLease,
         work: impl FnOnce() -> Result<Output, RocksDbWalletError> + Send,
-        mut apply: impl FnMut(WalletBuildLeaseHeartbeat) -> AppliedHeartbeat,
+        mut apply: impl FnMut(WalletBuildLeaseHeartbeat, UnixTimestampMillis) -> AppliedHeartbeat,
     ) -> Result<Output, RocksDbWalletError> {
         let Self {
             supervision,
@@ -335,8 +344,9 @@ impl<'renewal> LeaseRenewal<'renewal> {
                 );
                 if let Some(limit) = renewal.owed_renewal() {
                     renewal.renew(phase, limit, &mut *heartbeat, |requested| {
-                        let applied = apply(requested);
-                        cleanup.arm(applied.lease, requested.now());
+                        let applied_at = clock.now();
+                        let applied = apply(requested, applied_at);
+                        cleanup.arm(applied.lease, applied_at);
                         applied
                     });
                 }
@@ -662,17 +672,18 @@ mod tests {
         let now = clock.now();
         let renew_until = lease_expiry_after(now, LEASE_DURATION);
         if renew_until > request.lease().expires_at() {
-            WalletBuildLeaseHeartbeat::renew(now, renew_until)
+            WalletBuildLeaseHeartbeat::renew(renew_until)
         } else {
-            WalletBuildLeaseHeartbeat::at(now)
+            WalletBuildLeaseHeartbeat::without_renewal()
         }
     }
 
     fn apply_to(
         builder: &mut RocksDbWalletBuilder,
         requested: WalletBuildLeaseHeartbeat,
+        now: UnixTimestampMillis,
     ) -> AppliedHeartbeat {
-        let outcome = builder.heartbeat(requested);
+        let outcome = builder.heartbeat(requested, now);
         AppliedHeartbeat {
             lease: builder.lease(),
             outcome,
@@ -705,7 +716,7 @@ mod tests {
                 }
                 Ok(())
             },
-            |requested| apply_to(&mut held.builder, requested),
+            |requested, now| apply_to(&mut held.builder, requested, now),
         )?;
 
         // The step ran three lease durations. Each check after the first saw
@@ -725,8 +736,77 @@ mod tests {
             held.builder.lease().expires_at(),
             at(11 * CHECK_INTERVAL + LEASE_DURATION)
         );
-        held.builder
-            .heartbeat(WalletBuildLeaseHeartbeat::at(held.clock.now()))?;
+        held.builder.heartbeat(
+            WalletBuildLeaseHeartbeat::without_renewal(),
+            held.clock.now(),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_heartbeat_whose_clock_runs_ahead_still_renews_before_the_lease_expires()
+    -> Result<(), Box<dyn Error>> {
+        // The caller's clock runs one hour ahead of the build clock, so the
+        // previous phase boundary renewed the lease to one lease duration past
+        // the caller's reading, two hours past the build clock.
+        let mut held = HeldLease::acquire_until(at(2 * LEASE_DURATION))?;
+        let clock = Arc::clone(&held.clock);
+        let mut asked = Vec::new();
+        let mut heartbeat = |request: WalletBuildLeaseHeartbeatRequest| {
+            asked.push((clock.now(), request.lease().expires_at()));
+            let caller_now = lease_expiry_after(clock.now(), Duration::from_hours(1));
+            Ok(WalletBuildLeaseHeartbeat::renew(lease_expiry_after(
+                caller_now,
+                LEASE_DURATION,
+            )))
+        };
+        let supervision = stepped_supervision(&held.progress, &held.clock);
+
+        LeaseRenewal::new(
+            supervision,
+            WalletBuildLeasePhase::CanonicalReplayInProgress,
+            &mut heartbeat,
+            &mut held.cleanup,
+        )
+        .supervise(
+            held.builder.lease(),
+            || {
+                for _ in 0..12 {
+                    held.clock.advance(CHECK_INTERVAL);
+                    held.progress.record();
+                }
+                Ok(())
+            },
+            |requested, now| apply_to(&mut held.builder, requested, now),
+        )?;
+
+        // The expiry, the progress limits, and the time each heartbeat is
+        // admitted at all come from the build clock. The first check whose
+        // limit passes the two-hour expiry, at minute 90, renews while the
+        // lease is still live, and every later check renews to one duration
+        // past the check before it, so the lease never lapses.
+        let expected = (6..=12_u32)
+            .map(|check| {
+                (
+                    at(check * CHECK_INTERVAL),
+                    at((check - 2) * CHECK_INTERVAL + LEASE_DURATION),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(asked, expected);
+        assert!(
+            asked
+                .iter()
+                .all(|(asked_at, expires_at)| asked_at < expires_at)
+        );
+        assert_eq!(
+            held.builder.lease().expires_at(),
+            at(11 * CHECK_INTERVAL + LEASE_DURATION)
+        );
+        held.builder.heartbeat(
+            WalletBuildLeaseHeartbeat::without_renewal(),
+            held.clock.now(),
+        )?;
         Ok(())
     }
 
@@ -759,7 +839,7 @@ mod tests {
                 }
                 Ok(())
             },
-            |requested| apply_to(&mut held.builder, requested),
+            |requested, now| apply_to(&mut held.builder, requested, now),
         )?;
 
         // The unit finished just after the first check. The second check saw
@@ -774,7 +854,7 @@ mod tests {
         );
         let expired = held
             .builder
-            .heartbeat(WalletBuildLeaseHeartbeat::at(expires_at))
+            .heartbeat(WalletBuildLeaseHeartbeat::without_renewal(), expires_at)
             .map_err(|error| {
                 name_expired_phase(error, WalletBuildLeasePhase::CanonicalReplayComplete)
             });
@@ -819,7 +899,7 @@ mod tests {
                 }
                 Ok(())
             },
-            |requested| apply_to(&mut held.builder, requested),
+            |requested, now| apply_to(&mut held.builder, requested, now),
         )?;
 
         assert_eq!(held.clock.checks(), 8);
@@ -860,7 +940,7 @@ mod tests {
                 held.clock.advance(CHECK_INTERVAL);
                 Ok(())
             },
-            |requested| apply_to(&mut held.builder, requested),
+            |requested, now| apply_to(&mut held.builder, requested, now),
         )?;
 
         assert_eq!(renewals, 1);
@@ -879,7 +959,7 @@ mod tests {
         let mut heartbeat = |request: WalletBuildLeaseHeartbeatRequest| {
             requests.push(request.renewal_limit());
             if requests.len() == 1 {
-                return Ok(WalletBuildLeaseHeartbeat::at(clock.now()));
+                return Ok(WalletBuildLeaseHeartbeat::without_renewal());
             }
             Ok(renewing_heartbeat(&clock, request))
         };
@@ -901,7 +981,7 @@ mod tests {
                 held.clock.advance(CHECK_INTERVAL);
                 Ok(())
             },
-            |requested| apply_to(&mut held.builder, requested),
+            |requested, now| apply_to(&mut held.builder, requested, now),
         )?;
 
         // The second check saw the unit and the heartbeat declined. The third
@@ -917,11 +997,10 @@ mod tests {
     fn a_renewal_declined_until_the_lease_expires_fails_the_step_naming_it()
     -> Result<(), Box<dyn Error>> {
         let mut held = HeldLease::acquire()?;
-        let clock = Arc::clone(&held.clock);
         let mut requests = 0_u32;
         let mut heartbeat = |_| {
             requests += 1;
-            Ok(WalletBuildLeaseHeartbeat::at(clock.now()))
+            Ok(WalletBuildLeaseHeartbeat::without_renewal())
         };
         let supervision = stepped_supervision(&held.progress, &held.clock);
 
@@ -940,7 +1019,7 @@ mod tests {
                 }
                 Ok(())
             },
-            |requested| apply_to(&mut held.builder, requested),
+            |requested, now| apply_to(&mut held.builder, requested, now),
         );
 
         // Checks two and three were declined while the lease lasted. The
@@ -985,7 +1064,7 @@ mod tests {
                 }
                 Ok(())
             },
-            |requested| apply_to(&mut held.builder, requested),
+            |requested, now| apply_to(&mut held.builder, requested, now),
         );
 
         assert!(matches!(
@@ -1018,7 +1097,7 @@ mod tests {
                 }
                 Err(RocksDbWalletError::EmptyCanonicalHistory)
             },
-            |requested| apply_to(&mut held.builder, requested),
+            |requested, now| apply_to(&mut held.builder, requested, now),
         );
 
         assert!(matches!(
@@ -1184,10 +1263,9 @@ mod tests {
             match writer(asked_at) {
                 WriterAnswer::Renews => {
                     attempts.push((asked_at, request.renewal_limit()));
-                    return Ok(WalletBuildLeaseHeartbeat::renew(
-                        asked_at,
-                        lease_expiry_after(asked_at, FOUR_HOURS),
-                    ));
+                    return Ok(WalletBuildLeaseHeartbeat::renew(lease_expiry_after(
+                        asked_at, FOUR_HOURS,
+                    )));
                 }
                 WriterAnswer::RefusesAtOnce => {}
                 WriterAnswer::Hangs => {
@@ -1204,7 +1282,7 @@ mod tests {
                 }
             }
             attempts.push((asked_at, None));
-            Ok(WalletBuildLeaseHeartbeat::at(clock.now()))
+            Ok(WalletBuildLeaseHeartbeat::without_renewal())
         };
         let supervision = BuildSupervision {
             progress: &held.progress,
@@ -1229,7 +1307,7 @@ mod tests {
                 }
                 Ok(())
             },
-            |requested| apply_to(&mut held.builder, requested),
+            |requested, now| apply_to(&mut held.builder, requested, now),
         );
         Ok(LateLeaseStep {
             checks: clock.checks(),
@@ -1290,7 +1368,7 @@ mod tests {
         assert_eq!(step.held.builder.lease().expires_at(), minute(451));
         step.held
             .builder
-            .heartbeat(WalletBuildLeaseHeartbeat::at(minute(250)))?;
+            .heartbeat(WalletBuildLeaseHeartbeat::without_renewal(), minute(250))?;
         Ok(())
     }
 

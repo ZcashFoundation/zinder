@@ -3074,7 +3074,7 @@ mod tests {
                     progress: None,
                 },
             )?
-            .publish_ready_at(UnixTimestampMillis::new(0))?;
+            .publish_ready(|| UnixTimestampMillis::new(0))?;
         Ok(())
     }
 

@@ -49,7 +49,7 @@ use zinder_wallet_projection::{
 };
 use zinder_wallet_rocksdb::{
     RocksDbWalletBuildOptions, RocksDbWalletBuildStore, RocksDbWalletError,
-    RocksDbWalletFollowingStore, RocksDbWalletStore, WalletProjectionBuildLeaseExecution,
+    RocksDbWalletFollowingStore, RocksDbWalletStore,
     build_wallet_from_canonical_with_lease_and_heartbeat,
 };
 
@@ -537,8 +537,6 @@ async fn project_wallet(
         WalletProjectionRetainedEventAnchor::new(canonical_ready.visible_event_sequence),
         initial_expiry,
     );
-    let wallet_lease_execution =
-        WalletProjectionBuildLeaseExecution::new(wallet_lease_request, initial_now);
     let build_options = RocksDbWalletBuildOptions {
         resource_budget: config.wallet_rocksdb_budget,
         max_outpoint_sort_memory_bytes: config.build.max_outpoint_sort_memory_bytes,
@@ -568,7 +566,7 @@ async fn project_wallet(
             &canonical,
             wallet_path,
             build_options,
-            wallet_lease_execution,
+            wallet_lease_request,
             &mut |request| heartbeat.heartbeat(request),
         )
         .inspect(|outcome| {

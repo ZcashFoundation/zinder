@@ -153,18 +153,17 @@ impl BuildHeartbeat {
             } else {
                 self.lease.clone()
             };
-            if let Some(declined_at) = self.renew_retention(request, asked_at, candidate)? {
-                return Ok(WalletBuildLeaseHeartbeat::at(declined_at));
+            if !self.renew_retention(request, asked_at, candidate)? {
+                return Ok(WalletBuildLeaseHeartbeat::without_renewal());
             }
         }
         if phase == WalletBuildLeasePhase::BeforePromotion {
             self.require_promotion_fence(request)?;
         }
-        let now = (self.clock)();
         if is_strict_lease_extension(renew_until, request.lease().expires_at()) {
-            Ok(WalletBuildLeaseHeartbeat::renew(now, renew_until))
+            Ok(WalletBuildLeaseHeartbeat::renew(renew_until))
         } else {
-            Ok(WalletBuildLeaseHeartbeat::at(now))
+            Ok(WalletBuildLeaseHeartbeat::without_renewal())
         }
     }
 
@@ -179,18 +178,18 @@ impl BuildHeartbeat {
         }
     }
 
-    /// Renews the retention lease to `candidate`.
+    /// Renews the retention lease to `candidate`, and returns whether it did.
     ///
-    /// Returns the clock reading taken when the writer answered if the failure
-    /// only declines this heartbeat; the build then asks again at its next
-    /// check. The writer can answer long after `asked_at`, so that later
-    /// reading decides whether the leases are still live.
+    /// Returns `false` when the failure only declines this heartbeat; the
+    /// build then asks again at its next check. The writer can answer long
+    /// after `asked_at`, so the reading taken when it answered decides whether
+    /// the leases are still live.
     fn renew_retention(
         &mut self,
         request: WalletBuildLeaseHeartbeatRequest,
         asked_at: UnixTimestampMillis,
         candidate: CanonicalRetentionLease,
-    ) -> Result<Option<UnixTimestampMillis>, RocksDbWalletError> {
+    ) -> Result<bool, RocksDbWalletError> {
         let phase = request.phase();
         let leases_expire_at = self.lease.expires_at().min(request.lease().expires_at());
         let wait = self.writer_wait.at(asked_at, leases_expire_at);
@@ -199,7 +198,7 @@ impl BuildHeartbeat {
         let error = match renewal {
             Ok(renewed) => {
                 self.lease = renewed;
-                return Ok(None);
+                return Ok(true);
             }
             Err(error) => error,
         };
@@ -211,7 +210,7 @@ impl BuildHeartbeat {
                 expires_at_unix_millis = self.lease.expires_at().value(),
                 "canonical retention lease renewal failed during a build step; retrying at the next check"
             );
-            return Ok(Some(answered_at));
+            return Ok(false);
         }
         tracing::error!(
             target: "zinder::projector",
@@ -293,7 +292,10 @@ fn answer_within<T>(
 /// each such check after half the time left on the build lease, at least five
 /// seconds later, and that lease is also the earlier of the two: each
 /// heartbeat renews the retention lease first, to the same expiry, and
-/// declines the build renewal when the retention renewal fails. Once either
+/// declines the build renewal when the retention renewal fails. A renewal
+/// whose answer is lost, for example one that timed out after the writer
+/// applied it, leaves the retention lease later than the build lease, which
+/// keeps the anchor at least as long as the build may publish. Once either
 /// lease has expired, or at a phase boundary, the failure stops the build and
 /// keeps its cause.
 fn retries_retention_renewal(
