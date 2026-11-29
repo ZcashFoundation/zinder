@@ -59,6 +59,7 @@ mod env_var_docs;
 mod http_listener;
 mod logging;
 mod memory_budget;
+mod memory_pressure;
 mod metrics;
 mod ops_endpoint;
 mod ops_healthcheck;
@@ -118,6 +119,7 @@ pub use memory_budget::{
     wallet_build_secondary_sort_memory_bytes_per_sorter,
     wallet_build_secondary_sort_memory_bytes_per_sorter_for,
 };
+pub use memory_pressure::RuntimeMemorySnapshot;
 pub use metrics::{
     MetricsHandle, MetricsInstallError, install_metrics_recorder,
     install_metrics_recorder_for_service,
@@ -161,19 +163,19 @@ pub use sections::{
     DeploymentSection, ExplorerSection, IngestConstructionSection, IngestControlSection,
     IngestCoverage, IngestFollowSection, IngestMempoolSection, IngestPhaseClassificationSection,
     IngestRunOverridesSection, IngestSection, IngestTreeStateDensificationSection,
-    IngestTreeStateVerificationSection, ObservabilityConfig, OpsSection, ProjectorBuildSection,
-    ProjectorControlSection, ProjectorFollowSection, ProjectorSection, QuerySection,
-    ResolvedCanonicalSecondaryStorage, ResolvedIngestControlReader, ResolvedIngestControlWriter,
-    ResolvedProjectorControl, ResolvedRetention, ResolvedSecondaryStorage, RetentionSection,
-    RocksDbResourceBudgetSection, RuntimeService, SecuritySection, StorageRoleSection,
-    StorageSection, TreeStateSelectionName, WalletSection, defaults as section_defaults,
-    derive_canonical_path, derive_canonical_secondary_path, derive_checkpoints_path,
-    derive_explorer_secondary_path, derive_wallet_path, derive_wallet_secondary_path,
-    resolve_allow_public_bind, resolve_canonical_reader_rocksdb_budget,
-    resolve_canonical_secondary_storage, resolve_canonical_writer_rocksdb_budget,
-    resolve_ingest_control_reader, resolve_ingest_control_writer,
-    resolve_ingest_control_writer_with_data_dir, resolve_manual_raw_blob_retention,
-    resolve_materialized_view_reader_rocksdb_budget,
+    IngestTreeStateVerificationSection, MaterializerSection, ObservabilityConfig, OpsSection,
+    ProjectorBuildSection, ProjectorControlSection, ProjectorFollowSection, ProjectorSection,
+    QuerySection, ResolvedCanonicalSecondaryStorage, ResolvedIngestControlReader,
+    ResolvedIngestControlWriter, ResolvedProjectorControl, ResolvedRetention,
+    ResolvedSecondaryStorage, RetentionSection, RocksDbResourceBudgetSection, RuntimeService,
+    SecuritySection, StorageRoleSection, StorageSection, TreeStateSelectionName, WalletSection,
+    defaults as section_defaults, derive_canonical_path, derive_canonical_secondary_path,
+    derive_checkpoints_path, derive_explorer_secondary_path, derive_wallet_path,
+    derive_wallet_secondary_path, resolve_allow_public_bind,
+    resolve_canonical_reader_rocksdb_budget, resolve_canonical_secondary_storage,
+    resolve_canonical_writer_rocksdb_budget, resolve_ingest_control_reader,
+    resolve_ingest_control_writer, resolve_ingest_control_writer_with_data_dir,
+    resolve_manual_raw_blob_retention, resolve_materialized_view_reader_rocksdb_budget,
     resolve_materialized_view_writer_rocksdb_budget, resolve_ops_listen_addr,
     resolve_projector_control, resolve_projector_control_with_data_dir, resolve_retention,
     resolve_secondary_storage, resolve_wallet_projection_reader_rocksdb_budget,

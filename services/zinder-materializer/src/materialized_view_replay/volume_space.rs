@@ -17,7 +17,7 @@ use std::{
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
-/// Default `ingest.explorer_views_min_free_bytes`: 10 GiB.
+/// Default `materializer.min_free_bytes`: 10 GiB.
 pub const DEFAULT_EXPLORER_VIEWS_MIN_FREE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 
 /// Watches available space on the volume holding the canonical and Explorer
@@ -91,7 +91,7 @@ impl VolumeSpaceGuard {
                 if !state.sample_failed {
                     state.sample_failed = true;
                     tracing::warn!(
-                        target: "zinder::ingest",
+                        target: "zinder::materializer",
                         event = "materialized_view_replay_volume_space_unavailable",
                         path = %self.storage_path.display(),
                         error = %error,
@@ -117,17 +117,17 @@ impl VolumeSpaceGuard {
         state.low = low;
         if low {
             tracing::warn!(
-                target: "zinder::ingest",
+                target: "zinder::materializer",
                 event = "materialized_view_replay_volume_space_low",
                 path = %self.storage_path.display(),
                 available_bytes,
                 min_free_bytes,
                 resume_free_bytes = resume_free_bytes(min_free_bytes),
-                "Explorer view replay paused because the storage volume has less available space than ingest.explorer_views_min_free_bytes; canonical ingest and wallet serving continue"
+                "Explorer view replay paused because the storage volume has less available space than materializer.min_free_bytes; canonical ingest and wallet serving continue"
             );
         } else {
             tracing::info!(
-                target: "zinder::ingest",
+                target: "zinder::materializer",
                 event = "materialized_view_replay_volume_space_recovered",
                 path = %self.storage_path.display(),
                 available_bytes,

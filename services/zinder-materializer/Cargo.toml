@@ -1,0 +1,55 @@
+[package]
+name = "zinder-materializer"
+version.workspace = true
+description = "Zinder materialized-view writer that builds Explorer views from canonical storage"
+edition.workspace = true
+readme = "../../README.md"
+keywords = ["zcash", "indexer", "explorer"]
+categories = ["database"]
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap = { workspace = true, features = ["derive"] }
+metrics.workspace = true
+parking_lot.workspace = true
+prost.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
+tokio-util.workspace = true
+toml.workspace = true
+tonic = { workspace = true, features = ["transport"] }
+tracing.workspace = true
+zinder-core.workspace = true
+zinder-materialized-views.workspace = true
+zinder-proto.workspace = true
+zinder-runtime.workspace = true
+zinder-store.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+eyre.workspace = true
+hex.workspace = true
+metrics-exporter-prometheus.workspace = true
+rust-rocksdb.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "process", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
+zcash_primitives.workspace = true
+zebra-chain.workspace = true
+zinder-ingest.workspace = true
+zinder-source.workspace = true
+zinder-testkit.workspace = true
+
+[[bin]]
+name = "zinder-materializer"
+path = "src/bin/zinder-materializer/main.rs"
+
+[lints]
+workspace = true

@@ -67,7 +67,7 @@ Check these core variables in `/etc/zinder/zinder.env` (never put `DEPLOY_*` var
 | `ZINDER_NODE__JSON_RPC_ADDR` | Node's JSON-RPC URL on that network. |
 | `ZINDER_NODE__INDEXER_GRPC_ADDR` | Optional node indexer gRPC URL (omit or set `none` to poll mempool over JSON-RPC; empty `ZINDER_NODE__INDEXER_GRPC_ADDR=` is rejected). |
 
-- **Profiles and raw-blob retention:** `deploy/profiles/*/zinder.env` sets `ZINDER_DEPLOYMENT__PROFILE=wallet` (`raw_blob_policy = "none"`), and `deploy/docker-compose.yml` passes `ZINDER_*` settings via `env_file:`. Set `ZINDER_DEPLOYMENT__PROFILE=light-wallet` for minimal shielded-only serving, `ZINDER_DEPLOYMENT__PROFILE=explorer` to add `ExplorerQuery`, `explorer_views`, and `zinder-compat-cipherscan`, and add `ZINDER_STORAGE__FULL_BLOCKS=true` (`raw_blob_policy = "all"`) to retain full raw block and transaction blobs. Changing persisted retention requires rebuilding on fresh volumes.
+- **Profiles and raw-blob retention:** `deploy/profiles/*/zinder.env` sets `ZINDER_DEPLOYMENT__PROFILE=wallet` (`raw_blob_policy = "none"`), and `deploy/docker-compose.yml` passes `ZINDER_*` settings via `env_file:`. Set `ZINDER_DEPLOYMENT__PROFILE=light-wallet` for minimal shielded-only serving, `ZINDER_DEPLOYMENT__PROFILE=explorer` to add `zinder-materializer`, `ExplorerQuery`, and `zinder-compat-cipherscan`, and add `ZINDER_STORAGE__FULL_BLOCKS=true` (`raw_blob_policy = "all"`) to retain full raw block and transaction blobs. Changing persisted retention requires rebuilding on fresh volumes.
 - **Streaming mempool & binary block fetch:** Set `ZEBRA_RPC__INDEXER_LISTEN_ADDR=0.0.0.0:8155` in Z3's `.env`, restart Z3, set `ZINDER_NODE__INDEXER_GRPC_ADDR=http://zebra:8155` in `/etc/zinder/zinder.env`, and put `ZINDER_INGEST__SOURCE=zebra-indexer-grpc` in writer-only `/etc/zinder/index.env` referenced by `DEPLOY_INDEX_ENV=/etc/zinder/index.env` in `/etc/zinder/deploy.env` (`zinder-serve` rejects writer-only ingest settings; for standalone binaries, export `ZINDER_INGEST__SOURCE=zebra-indexer-grpc` for `zinder index` / `zinder-ingest`).
 - **High-concurrency Mainnet endpoints:** On 64+ GiB hosts, size `zinder-serve`'s memory ceiling above 32 GiB (`DEPLOY_SERVE_MEMORY_LIMIT`). See the [settled-segment sizing guidance](deploying.md#step-3-size-your-host).
 - Leave `DEPLOY_VERSION` unset to build `:local` from the checkout instead of pulling the release image, or pin `ghcr.io/zcashfoundation/zinder@sha256:...` via `DEPLOY_IMAGE`.
@@ -189,13 +189,27 @@ docker compose --env-file /etc/zinder/deploy.env \
   -f deploy/docker-compose.yml up -d --no-build
 ```
 
-`zinder-index` enables `explorer_views = true`, and `zinder-serve` adds `zinder-explorer` (`:9068`) and `zinder-compat-cipherscan` (`:9070`). Views live under `<data_dir>/canonical/materialized-views` and pause automatically on low free space ([Explorer plane](../architecture/explorer-plane.md#what-it-needs)). Canonical-only displaced-block RPCs (`DisplacedBlockHistory`, `DisplacedBlockDetail`) begin serving once `zinder-index` reaches canonical READY (restart `zinder-serve` if `zinder-explorer` started before canonical primary became READY); `BlockDetail`, block production, `BlockTransactions`, `CommitmentRootSearch`, and aggregate/search methods additionally depend on `explorer_views` catch-up/backfill coverage and `WalletQuery` readiness. If an upgrade changes view schemas (`materialized_view_store_open_failed`):
+`zinder-index` adds `zinder-materializer`, which builds the views, and `zinder-serve` adds `zinder-explorer` (`:9068`) and `zinder-compat-cipherscan` (`:9070`). Wallet roles never wait for the materializer, and `zinder-index` reports ready without it. The Explorer waits at most two minutes for the materializer to record the view store's manifest, then serves only its canonical methods until you restart `zinder-serve` over built views. Views live under `<data_dir>/canonical/materialized-views` and pause automatically on low free space ([Explorer plane](../architecture/explorer-plane.md#what-it-needs)). Canonical-only displaced-block RPCs (`DisplacedBlockHistory`, `DisplacedBlockDetail`) begin serving once `zinder-index` reaches canonical READY (restart `zinder-serve` if `zinder-explorer` started before canonical primary became READY); `BlockDetail`, block production, `BlockTransactions`, `CommitmentRootSearch`, and aggregate/search methods additionally depend on the materializer's catch-up/backfill coverage and `WalletQuery` readiness. If an upgrade changes the view store format or view schemas, the materializer exits with `materializer_run_failed` and a schema mismatch, the supervisor drops it, and the Explorer logs `materialized_view_store_refused` and serves only its canonical methods. Rebuild the views on a fresh path:
 
 1. Record capabilities from `ExplorerQuery.ServerInfo`.
 2. Stop `zinder-serve` and `zinder-index` (or restart cleanly after moving views).
 3. Move `/var/lib/zinder/canonical/materialized-views` out of the canonical path on the same volume.
-4. Start `zinder-index` and `zinder-serve` (ingest rebuilds views while wallet serving continues).
+4. Start `zinder-index` and `zinder-serve` (the materializer rebuilds the views while wallet serving continues).
 5. Delete the moved directory once `ServerInfo` reports `lag_blocks: 0` and all expected capabilities.
+
+To roll back before step 5, stop both services, restore the moved directory, restore the previous release's configuration, and redeploy that release.
+
+### Recover views stopped on a transition
+
+The materializer stops block replay, instead of guessing, when an interrupted multi-batch transition cannot continue:
+
+| Error | Cause |
+| --- | --- |
+| `InterruptedTransitionReplaced` | A reorg replaced the block the interrupted transition last applied, or its target. |
+| `InterruptedRollbackUnsupported` | The record is in a phase, or a record version, this release cannot continue, as after rolling back from a later release. |
+| `TransitionRecordMismatch` | The record names a different transition than the one replay reaches next. |
+
+You see `zinder_materialized_view_replay_stopped{reason}` at 1 on the materializer's `/metrics` (`transition_replaced` or `transition_unsupported`), one `materialized_view_replay_stopped` error log, and a `materialized_view_tailer_replay_failed` warning naming the stop reason on every later pass. The materializer stays ready; Explorer view-backed methods fail with `UNAVAILABLE`, their capabilities are unadvertised, and canonical and wallet serving keep running. The stop is terminal: replay never clears it, even when a later reorg restores the stopped branch. Rebuild the views with steps 1 to 5 above. The rebuild keeps no reorg incidents older than canonical event retention (`retention.chain_event_retention_hours`).
 
 ## Upgrade, restart, and roll back
 
@@ -446,15 +460,40 @@ Stop `zinder-native.target`, set `ZINDER_DEPLOYMENT__PROFILE=explorer` in
 the target again:
 
 ```bash
-sudo systemctl enable zinder-native-explorer.service zinder-native-compat-cipherscan.service
+sudo systemctl enable zinder-native-materializer.service zinder-native-explorer.service zinder-native-compat-cipherscan.service
 sudo systemctl start --no-block zinder-native.target
 ```
 
-ExplorerQuery listens on `127.0.0.1:9068` and Cipherscan on `127.0.0.1:9070`.
+`zinder-native-materializer.service` builds the views (ops on `127.0.0.1:9111`), ExplorerQuery listens on `127.0.0.1:9068`, and Cipherscan on `127.0.0.1:9070`.
 Check their `/readyz` endpoints on `9069` and `9108`, respectively. Check
 Explorer's `ServerInfo` for available capabilities while views backfill.
 See [Explorer plane](../architecture/explorer-plane.md#what-it-needs) for
 storage and coverage requirements.
+
+The wallet services never wait for the materializer. Only the Explorer unit
+does: it waits for the materializer to report ready, which it does once it has
+recorded the view store's manifest, for two minutes of elapsed time plus at most
+one three-second readiness probe, then starts either way.
+Without an admitted view store it serves only its canonical methods until you
+restart it over built views.
+
+The materializer runs in its own cgroup, but the shipped unit sets no memory
+limit, so an out-of-memory condition on the host can still reach the other
+services. To contain it, add a drop-in with `sudo systemctl edit
+zinder-native-materializer.service`:
+
+```ini
+[Service]
+MemoryHigh=3G
+MemoryMax=4G
+```
+
+The materializer's memory governor takes `MemoryHigh` as its budget and pauses
+replay before the limit. Size both from what the host can spare: the spend
+caches use up to about 375 MB each for replay and for a ranking build, and the
+view store's RocksDB caches come on top; Mainnet materializer memory is not
+yet measured, so watch `zinder_materialized_view_replay_memory_budget_bytes`
+and the unit's memory use after the first build and adjust.
 
 ### Restart, stop, and upgrade the native services
 

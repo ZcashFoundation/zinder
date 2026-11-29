@@ -7,10 +7,7 @@
 
 mod artifact_builder;
 mod background_pass;
-mod canonical_block_context;
 mod chain_ingest;
-mod conventional_fee_distribution_backfill;
-mod materialized_view_replay;
 mod memory_pressure;
 mod mempool;
 mod node_failover;
@@ -20,7 +17,6 @@ pub mod runtime;
 mod runtime_config;
 mod source_recovery;
 mod subtree_verification;
-mod transaction_component_backfill;
 mod tree_state_densification;
 mod tree_state_verification;
 mod upstream_health_probe;
@@ -31,21 +27,7 @@ pub use artifact_builder::{
     PositionedCanonicalBlock, PreparedCanonicalBlock, RawBlobPolicy, RetainedRawBlobs,
     compact_transaction_data, position_canonical_block, prepare_canonical_block,
 };
-pub use canonical_block_context::{
-    CanonicalBlockContextReader, PrevoutCache, require_genesis_complete_history,
-};
 pub use chain_ingest::{IngestError, NodeSourceKind};
-pub use conventional_fee_distribution_backfill::{
-    ConventionalFeeDistributionBackfillConfig, ConventionalFeeDistributionBackfillContext,
-    spawn_conventional_fee_distribution_backfill_task,
-};
-pub use materialized_view_replay::{
-    DEFAULT_EXPLORER_VIEWS_MIN_FREE_BYTES, DEFAULT_MATERIALIZED_VIEW_TAILER_POLL_INTERVAL,
-    MaterializedViewTailer, ReplayPrevoutCaches, TransparentAddressRankingBuildStep,
-    VolumeSpaceGuard, open_primary_materialized_view_store, seed_backfill_owned_consumer_cursors,
-    spawn_materialized_view_replay_budget_metrics_task, spawn_materialized_view_tailer_task,
-    spawn_undo_index_pruning_task,
-};
 pub use memory_pressure::{
     DEFAULT_RUNTIME_MEMORY_METRICS_INTERVAL, spawn_runtime_memory_metrics_task,
 };
@@ -70,11 +52,7 @@ pub use retained_history::{
 pub use runtime_config::{
     CanonicalConstructionSettings, CanonicalFollowSettings, CanonicalRunOverrides,
     DEFAULT_TIP_FOLLOW_LAG_THRESHOLD_BLOCKS, HistoricalWorkGate, IngestRuntimeConfig,
-    MaterializedViewReplayConfig, MempoolIngestSettings, PhaseClassificationConfig,
-};
-pub use transaction_component_backfill::{
-    TransactionComponentBackfillConfig, TransactionComponentBackfillContext,
-    spawn_transaction_component_backfill_task,
+    MempoolIngestSettings, PhaseClassificationConfig,
 };
 pub use tree_state_densification::{
     DEFAULT_TREE_STATE_COMMITMENT_BUDGET, DEFAULT_TREE_STATE_DENSIFICATION_MAX_BLOCKS_PER_SECOND,

@@ -22,15 +22,16 @@ lightwalletd, and other indexers, see the
 Operators run the unified `zinder` binary (`services/zinder`):
 
 - `zinder serve [--preset <light-wallet|wallet|explorer>]`: supervises the selected role processes in one container or host process, exposing T=0 `/healthz`, `/readyz`, and aggregated `/metrics` on `:9108`. Adding `--readers-only` runs only serving readers against an existing writer.
-- `zinder index [--preset <light-wallet|wallet|explorer>]`: runs the canonical writer (and projector for `wallet` and `explorer`) cleanly separated from reader processes, as in the two-container [Docker Compose deployment](../../deploy/docker-compose.yml).
-- `zinder run <role>`: invokes an individual role process directly (`ingest`, `projector`, `query`, `compat-lightwalletd`, `explorer`, or `compat-cipherscan`). Thin per-crate binaries also remain in the workspace.
+- `zinder index [--preset <light-wallet|wallet|explorer>]`: runs the canonical writer (and the projector for `wallet` and `explorer`, plus the materializer for `explorer`) cleanly separated from reader processes, as in the two-container [Docker Compose deployment](../../deploy/docker-compose.yml).
+- `zinder run <role>`: invokes an individual role process directly (`ingest`, `projector`, `materializer`, `query`, `compat-lightwalletd`, `explorer`, or `compat-cipherscan`). Thin per-crate binaries also remain in the workspace.
 
 Inside those presets, Zinder separates storage writes from reads cleanly. A deployment keeps the RocksDB stores its runtimes need on one host filesystem. Each store has exactly one writer, and every other runtime opens it read-only as a RocksDB secondary.
 
 | Role | What it does | Writes | Reads | Presets |
 | --- | --- | --- | --- | --- |
-| `zinder-ingest` | Follows the node, builds the canonical index, handles reorgs, tracks the mempool, and serves a private control API | Canonical store; materialized-view store when `ingest.explorer_views = true` | Node JSON-RPC and indexer gRPC (for mempool when configured) | All |
+| `zinder-ingest` | Follows the node, builds the canonical index, handles reorgs, tracks the mempool, and serves a private control API | Canonical store | Node JSON-RPC and indexer gRPC (for mempool when configured) | All |
 | `zinder-projector` | Builds and follows the wallet store from canonical chain events | Wallet store | Canonical store, ingest control | `wallet`, `explorer` |
+| `zinder-materializer` | Builds and follows the Explorer views from canonical blocks and chain events | Materialized-view store | Canonical store, ingest control for the writer's phase | `explorer` |
 | `zinder-query` | Serves the native `WalletQuery` gRPC protocol and broadcasts transactions | Nothing | Canonical and wallet stores, ingest control, node for broadcast | `wallet`, `explorer` |
 | `zinder-compat-lightwalletd` | Serves the lightwalletd `CompactTxStreamer` protocol (plus gRPC-Web) | Nothing | Canonical store and ingest control (plus wallet store and optional node in `wallet`/`explorer`; node forwarding in `light-wallet`) | All |
 | `zinder-explorer` | Serves `ExplorerQuery` for block explorers | Nothing | Canonical secondary store, optional materialized-view store, optional `WalletQuery`, optional `[node]` for tip observation | `explorer` (or standalone) |
@@ -54,15 +55,16 @@ The three stores hold different things:
 flowchart LR
     Node["Zebra 7.1.0 or Zakura 1.9.0 node"] --> Ingest["zinder index / ingest role"]
     Ingest --> Canonical[("Canonical RocksDB")]
-    Ingest -. explorer preset .-> Views[("Materialized Views RocksDB")]
     Canonical --> Projector["zinder-projector"]
+    Canonical -. explorer preset .-> Materializer["zinder-materializer"]
+    Materializer --> Views[("Materialized Views RocksDB")]
     Projector --> Wallet[("Wallet RocksDB")]
     Canonical --> Query["WalletQuery (:9102)"]
     Wallet --> Query
     Canonical --> Compat["CompactTxStreamer (:9067)"]
     Wallet -. wallet or explorer preset .-> Compat
     Canonical --> Explorer["ExplorerQuery (:9068)"]
-    Views -. explorer_views .-> Explorer
+    Views -.-> Explorer
     Query -.-> Explorer
     Explorer --> Cipherscan["Cipherscan REST (:9070)"]
     Query --> Cipherscan
@@ -178,9 +180,10 @@ Answer these questions in order. The first "yes" decides.
 
 ## Rules reviewers enforce
 
-- **One writer per store.** Ingest is the only canonical writer, and the
-  projector is the only wallet writer. Readers open secondaries and never
-  write, repair, or upgrade a store.
+- **One writer per store.** Ingest is the only canonical writer, the
+  projector is the only wallet writer, and the materializer is the only
+  materialized-view writer. Readers open secondaries and never write, repair,
+  or upgrade a store.
 - **Node data enters only through `zinder-source`.** A test fails if node
   transport is built outside `zinder-source` or `zinder-runtime`. A query
   handler never fetches missing indexed history from the node.

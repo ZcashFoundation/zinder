@@ -22,7 +22,7 @@ binary=/usr/local/bin/zinder
 unit_dir=/run/systemd/system
 target=zinder-native.target
 retry_units=(zinder-native-{index,projector}.service)
-optional_units=(zinder-native-{explorer,compat-cipherscan}.service)
+optional_units=(zinder-native-{materializer,explorer,compat-cipherscan}.service)
 units=("${retry_units[@]}" zinder-native-{query,compat-lightwalletd}.service "${optional_units[@]}" "$target")
 retry_dropins=("${retry_units[@]/#/$unit_dir/}")
 retry_dropins=("${retry_dropins[@]/%/.d}")
@@ -116,7 +116,7 @@ for unit in "${optional_units[@]}"; do
   [[ "$(systemctl show -p ActiveState --value "$unit")" == inactive ]] \
     || { echo >&2 "Expected $unit to be inactive with the wallet profile"; exit 1; }
 done
-echo "All four wallet roles returned HTTP 200 on /readyz after both writer retries, with Explorer and Cipherscan inactive"
+echo "All four wallet roles returned HTTP 200 on /readyz after both writer retries, with the materializer, Explorer, and Cipherscan inactive"
 
 proto="$repo_root/crates/zinder-proto/proto"
 grpcurl -plaintext -max-time 10 -import-path "$proto" -proto zinder/v1/wallet/wallet.proto \
@@ -131,14 +131,14 @@ sudo systemctl stop "$target"
 sudo rm -rf -- "${retry_dropins[@]}"
 sed 's/^ZINDER_DEPLOYMENT__PROFILE=wallet$/ZINDER_DEPLOYMENT__PROFILE=explorer/' \
   "$scratch/regtest.env" > "$scratch/explorer.env"
-echo 'ZINDER_INGEST__EXPLORER_VIEWS_MIN_FREE_BYTES=1073741824' >> "$scratch/explorer.env"
+echo 'ZINDER_MATERIALIZER__MIN_FREE_BYTES=1073741824' >> "$scratch/explorer.env"
 sudo install -m 0600 "$scratch/explorer.env" "$config/zinder.env"
 sudo systemctl enable --runtime "${optional_units[@]}"
 timeout 180 sudo systemctl start "$target"
-for port in 9069 9108; do
+for port in 9111 9069 9108; do
   "$binary" healthcheck --ready --addr "127.0.0.1:$port"
 done
 grpcurl -plaintext -max-time 10 -import-path "$proto" -proto zinder/v1/explorer/explorer.proto \
   -d '{}' 127.0.0.1:9068 zinder.v1.explorer.ExplorerQuery/ServerInfo \
   | jq -e '.info.common.network == "zcash-regtest" and .info.common.serviceName == "zinder-explorer"' >/dev/null
-echo "Explorer and Cipherscan are ready and ExplorerQuery ServerInfo returned Regtest data"
+echo "The materializer, Explorer, and Cipherscan are ready and ExplorerQuery ServerInfo returned Regtest data"

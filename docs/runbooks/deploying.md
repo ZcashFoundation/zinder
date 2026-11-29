@@ -14,7 +14,7 @@ Select the deployment profile (`ZINDER_DEPLOYMENT__PROFILE=light-wallet|wallet|e
 | --- | --- | --- | --- | --- |
 | **`wallet`** *(recommended production default)* | `zinder-ingest`, `zinder-projector`, `zinder-query`, `zinder-compat-lightwalletd` | ~102 GB | ~76 min | Local transparent index (`wallet` store); verified mined transaction bodies forwarded from your primary `[node]` and cached. |
 | **`light-wallet`** (`lightwalletd`) | `zinder-ingest`, `zinder-compat-lightwalletd` | ~51 GB | ~49–60 min | No projector or `zinder-query`. Forwards transparent address reads and omitted transaction bodies to one archive node with transparent address indexes. |
-| **`explorer`** | Everything in `wallet`, plus `ingest.explorer_views = true`, `zinder-explorer`, and `zinder-compat-cipherscan` | Additional view disk & build time | ~76+ min + view backfill | Canonical-only displaced-block RPCs (`DisplacedBlockHistory`, `DisplacedBlockDetail`) read `RocksDbCanonicalSecondary` once canonical ingest is READY; `BlockDetail`, block-production, `BlockTransactions`, `CommitmentRootSearch`, fee/flow/ranking analytics, and Cipherscan routes additionally require `explorer_views` catch-up/backfill coverage and/or `WalletQuery`. |
+| **`explorer`** | Everything in `wallet`, plus `zinder-materializer` (Explorer views), `zinder-explorer`, and `zinder-compat-cipherscan` | Additional view disk & build time | ~76+ min + view backfill | Canonical-only displaced-block RPCs (`DisplacedBlockHistory`, `DisplacedBlockDetail`) read `RocksDbCanonicalSecondary` once canonical ingest is READY; `BlockDetail`, block-production, `BlockTransactions`, `CommitmentRootSearch`, fee/flow/ranking analytics, and Cipherscan routes additionally require materializer catch-up/backfill coverage and/or `WalletQuery`. |
 | **Add `--full-blocks`** (`storage.full_blocks = true`) | Combinable with any preset above | Adds single-copy full consensus block storage (`ZSBLKB01` + `live_tail_raw_block`) | Same + raw block I/O | Sets `raw_blob_policy = "all"` to retain full serialized blocks and indexed transaction slices locally (`FullBlocksInRange` + local tx bodies). |
 
 Canonical Schema `v2` removes `storage.raw_blob_policy = "transactions"` and refuses Schema `v1` stores. To retain local raw transaction and block bytes, enable `--full-blocks` (`storage.full_blocks = true` / `raw_blob_policy = "all"`) and build on fresh storage. See [Deployment profiles](../reference/configuration.md#deployment-profiles) for setting conflicts and [ADR-0023](../adrs/0023-deployment-profiles.md) for the design contract.
@@ -65,6 +65,19 @@ The two-container Compose manifest defaults `DEPLOY_SERVE_MEMORY_LIMIT` to
 cache to that limit even when RocksDB uses direct I/O. If the admitted corpus
 exceeds the budget sampled at open, Zinder logs a warning and requests
 disabled speculative readahead and drop-behind of consumed payload pages.
+
+Under the `explorer` preset, `zinder index` runs `zinder-materializer` in the
+same container and memory limit as ingest and the projector. At startup the
+materializer sets its own Linux `oom_score_adj` to 1000, so the kernel's
+out-of-memory killer picks it before any other process in that container;
+the supervisor then drops it and the other roles keep running. Raising the
+score needs no privilege. Where the host forbids the write, such as a
+read-only `/proc`, the materializer logs `materializer_oom_score_unchanged`
+and keeps the kernel's default choice. The score does not cap the
+materializer's memory. To contain it, run it as its own service and give that
+service a memory limit; the shipped native units set none, as
+[Add Explorer and Cipherscan](deploying-on-a-vm.md#add-explorer-and-cipherscan)
+describes.
 
 ### Testnet and Regtest baselines
 

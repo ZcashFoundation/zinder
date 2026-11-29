@@ -422,6 +422,7 @@ fn read_time_range_snapshot_and_candidates(
     let first_retained = guard.history_bounds().first_available_height();
 
     let snapshot = params.mv_store.read_snapshot();
+    super::error::require_current_views(&snapshot, "BlockProductionInTimeRange")?;
     let mv_state = snapshot
         .consumer_state(BLOCK_PRODUCTION_TIME_CONSUMER_NAME)
         .map_err(|error| ExplorerError::internal(error.to_string()))?

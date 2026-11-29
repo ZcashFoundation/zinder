@@ -118,6 +118,8 @@ pub enum ServiceRole {
     /// Wallet projection writer (`zinder-projector`).
     #[value(alias = "wallet-index")]
     Projector,
+    /// Materialized-view writer for the Explorer (`zinder-materializer`).
+    Materializer,
     /// Native `WalletQuery` `gRPC` reader (`zinder-query`).
     #[value(alias = "wallet-grpc")]
     Query,
@@ -138,6 +140,7 @@ impl ServiceRole {
         match self {
             Self::Ingest => "zinder-ingest",
             Self::Projector => "zinder-projector",
+            Self::Materializer => "zinder-materializer",
             Self::Query => "zinder-query",
             Self::CompatLightwalletd => "zinder-compat-lightwalletd",
             Self::Explorer => "zinder-explorer",
@@ -151,6 +154,7 @@ impl ServiceRole {
         match self {
             Self::Ingest => "ingest",
             Self::Projector => "projector",
+            Self::Materializer => "materializer",
             Self::Query => "query",
             Self::CompatLightwalletd => "compat-lightwalletd",
             Self::Explorer => "explorer",

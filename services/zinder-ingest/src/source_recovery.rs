@@ -179,17 +179,10 @@ pub(crate) fn decide_recovery(
         }
         IngestError::Store(_)
         | IngestError::CanonicalStore(_)
-        | IngestError::MaterializedViewHistoryIncomplete { .. }
-        | IngestError::TransparentPrevoutUnresolved { .. }
-        | IngestError::CommitmentTreeCheckpointMissing { .. }
-        | IngestError::CommitmentTreeState { .. }
         | IngestError::UnknownNodeSource { .. }
         | IngestError::CanonicalBlockConstruction(_)
         | IngestError::BlockingTaskFailed { .. }
-        | IngestError::SourceSegmentFetchTaskStopped { .. }
-        | IngestError::MaterializedViewDispatch(_)
-        | IngestError::MaterializedViewCursorUnreadable { .. }
-        | IngestError::MaterializedViewStore(_) => SourceRecoveryDecision::Exit,
+        | IngestError::SourceSegmentFetchTaskStopped { .. } => SourceRecoveryDecision::Exit,
     }
 }
 
@@ -316,12 +309,10 @@ mod tests {
 
     #[test]
     fn store_failures_exit_the_loop() {
-        // We cannot easily construct a real StoreError without a live
-        // store, so we exercise a missing commitment-tree checkpoint (a
-        // storage-integrity exit path) instead. Storage failures take the
-        // same branch by structural exhaustion.
-        let error = IngestError::CommitmentTreeCheckpointMissing {
-            height: BlockHeight::new(100),
+        // A real StoreError needs a live store, so this exercises a failed
+        // blocking storage task, which takes the same exit branch.
+        let error = IngestError::BlockingTaskFailed {
+            reason: "storage task panicked".to_owned(),
         };
         assert_eq!(
             decide_recovery(&error, SourceRecoveryBackoff::FAST_FOR_TESTS),

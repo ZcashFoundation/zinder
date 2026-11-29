@@ -69,7 +69,7 @@ Block templates and mined-block submission stay on the node; miners and mining f
 
 ## Block explorers
 
-Run with `--preset explorer` (or set `deployment.profile = "explorer"`) to start `zinder-explorer` and `zinder-compat-cipherscan` alongside the wallet plane. Canonical-only displaced-block RPCs (`DisplacedBlockHistory`, `DisplacedBlockDetail`) read `RocksDbCanonicalSecondary` directly once canonical ingest is `READY`, while `BlockDetail`, block-production queries, `BlockTransactions`, `CommitmentRootSearch`, fee/flow/ranking analytics, and mempool/search endpoints require `explorer_views` (enabled automatically by `--preset explorer`) qualified by catch-up/backfill coverage and/or `WalletQuery`:
+Run with `--preset explorer` (or set `deployment.profile = "explorer"`) to start `zinder-materializer`, `zinder-explorer`, and `zinder-compat-cipherscan` alongside the wallet plane. Canonical-only displaced-block RPCs (`DisplacedBlockHistory`, `DisplacedBlockDetail`) read `RocksDbCanonicalSecondary` directly once canonical ingest is `READY`, while `BlockDetail`, block-production queries, `BlockTransactions`, `CommitmentRootSearch`, fee/flow/ranking analytics, and mempool/search endpoints require the materializer's views (started automatically by `--preset explorer`) qualified by catch-up/backfill coverage and/or `WalletQuery`:
 
 - Explorer views live in a separate, rebuildable store and never block wallet serving.
 - Shielded addresses return a typed privacy refusal; the Explorer never scans shielded data.

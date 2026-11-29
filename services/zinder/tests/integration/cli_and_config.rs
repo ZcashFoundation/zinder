@@ -57,6 +57,7 @@ fn run_subcommand_accepts_every_role_and_alias() -> eyre::Result<()> {
         "ingest",
         "projector",
         "wallet-index",
+        "materializer",
         "query",
         "wallet-grpc",
         "compat-lightwalletd",
@@ -85,6 +86,7 @@ fn role_startup_distinguishes_config_sources_from_observability_settings() -> ey
     for role in [
         "ingest",
         "projector",
+        "materializer",
         "query",
         "compat-lightwalletd",
         "explorer",
@@ -265,6 +267,7 @@ fn serve_and_index_print_config_follow_preset_precedence() -> eyre::Result<()> {
         "{index_toml}"
     );
     assert!(index_toml.contains("[projector]"), "{index_toml}");
+    assert!(index_toml.contains("[materializer]"), "{index_toml}");
     assert!(index_toml.contains("127.0.0.1:9105"), "{index_toml}");
 
     let index_lw_out = zinder_command(&[
@@ -285,7 +288,7 @@ fn serve_and_index_print_config_follow_preset_precedence() -> eyre::Result<()> {
 }
 
 #[test]
-fn invalid_sections_and_conflicting_explorer_views_are_rejected() -> eyre::Result<()> {
+fn invalid_sections_and_the_removed_explorer_views_setting_are_rejected() -> eyre::Result<()> {
     let sandbox = TempDir::new()?;
     let bad_section = write_test_config(
         sandbox.path(),

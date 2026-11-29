@@ -471,6 +471,7 @@ const CORE_HEAD_DOCS: &[EnvVarDoc] = &[
         used_by: &[
             "zinder-ingest",
             "zinder-projector",
+            "zinder-materializer",
             "zinder-query",
             "zinder-compat-lightwalletd",
             "zinder-explorer",
@@ -486,6 +487,7 @@ const CORE_HEAD_DOCS: &[EnvVarDoc] = &[
         used_by: &[
             "zinder-ingest",
             "zinder-projector",
+            "zinder-materializer",
             "zinder-query",
             "zinder-compat-lightwalletd",
             "zinder-explorer",
@@ -501,6 +503,7 @@ const CORE_HEAD_DOCS: &[EnvVarDoc] = &[
         used_by: &[
             "zinder-ingest",
             "zinder-projector",
+            "zinder-materializer",
             "zinder-query",
             "zinder-compat-lightwalletd",
             "zinder-explorer",
@@ -596,6 +599,7 @@ const OPS_CONTROL_STORAGE_DOCS: &[EnvVarDoc] = &[
         used_by: &[
             "zinder-ingest",
             "zinder-projector",
+            "zinder-materializer",
             "zinder-query",
             "zinder-compat-lightwalletd",
             "zinder-explorer",
@@ -605,7 +609,7 @@ const OPS_CONTROL_STORAGE_DOCS: &[EnvVarDoc] = &[
         sensitive: false,
         description: "Listen address for the operational HTTP endpoint \
                       (`/healthz`, `/readyz`, `/metrics`). Defaults to a per-service \
-                      loopback address (`127.0.0.1:9105` ingest, `9110` projector, `9106` query, \
+                      loopback address (`127.0.0.1:9105` ingest, `9110` projector, `9111` materializer, `9106` query, \
                       `9107` compat, `9069` explorer, `9108` cipherscan). Set to `\"none\"` to \
                       disable the endpoint entirely; empty values are rejected.",
     },
@@ -615,6 +619,7 @@ const OPS_CONTROL_STORAGE_DOCS: &[EnvVarDoc] = &[
         used_by: &[
             "zinder-ingest",
             "zinder-projector",
+            "zinder-materializer",
             "zinder-query",
             "zinder-compat-lightwalletd",
             "zinder-explorer",
@@ -643,6 +648,7 @@ const OPS_CONTROL_STORAGE_DOCS: &[EnvVarDoc] = &[
         toml_path: "ingest_control.addr",
         used_by: &[
             "zinder-projector",
+            "zinder-materializer",
             "zinder-query",
             "zinder-compat-lightwalletd",
         ],
@@ -658,6 +664,7 @@ const OPS_CONTROL_STORAGE_DOCS: &[EnvVarDoc] = &[
         used_by: &[
             "zinder-ingest",
             "zinder-projector",
+            "zinder-materializer",
             "zinder-query",
             "zinder-compat-lightwalletd",
         ],
@@ -671,6 +678,7 @@ const OPS_CONTROL_STORAGE_DOCS: &[EnvVarDoc] = &[
         used_by: &[
             "zinder-ingest",
             "zinder-projector",
+            "zinder-materializer",
             "zinder-query",
             "zinder-compat-lightwalletd",
         ],
@@ -752,19 +760,21 @@ const OPS_CONTROL_STORAGE_DOCS: &[EnvVarDoc] = &[
         used_by: &[
             "zinder-ingest",
             "zinder-projector",
+            "zinder-materializer",
             "zinder-query",
             "zinder-compat-lightwalletd",
             "zinder-explorer",
         ],
         requirement: Requirement::Optional,
         sensitive: false,
-        description: "Canonical RocksDB store directory. Defaults to `<storage.data_dir>/canonical` or `/var/lib/zinder/canonical` unless explicit secondary paths omit it. Ingest writes the primary store here; Explorer locates its materialized-view store beneath this directory; projector, query, and lightwalletd open the canonical store as a secondary.",
+        description: "Canonical RocksDB store directory. Defaults to `<storage.data_dir>/canonical` or `/var/lib/zinder/canonical` unless explicit secondary paths omit it. Ingest writes the primary store here; the materializer writes and Explorer reads the materialized-view store beneath this directory; projector, query, and lightwalletd open the canonical store as a secondary.",
     },
     EnvVarDoc {
         name: "ZINDER_STORAGE__SECONDARY_PATH",
         toml_path: "storage.secondary_path",
         used_by: &[
             "zinder-projector",
+            "zinder-materializer",
             "zinder-query",
             "zinder-compat-lightwalletd",
             "zinder-explorer",
@@ -872,6 +882,7 @@ const CANONICAL_ROCKSDB_DOCS: [EnvVarDoc; 8] = rocksdb_env_var_docs!(
     used_by: &[
         "zinder-ingest",
         "zinder-projector",
+        "zinder-materializer",
         "zinder-query",
         "zinder-compat-lightwalletd",
         "zinder-explorer",
@@ -1284,7 +1295,7 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
 const MATERIALIZED_VIEWS_ROCKSDB_DOCS: [EnvVarDoc; 8] = rocksdb_env_var_docs!(
     env_prefix: "ZINDER_STORAGE__MATERIALIZED_VIEWS__ROCKSDB__",
     toml_prefix: "storage.materialized_views.rocksdb.",
-    used_by: &["zinder-ingest", "zinder-explorer"],
+    used_by: &["zinder-materializer", "zinder-explorer"],
     block_cache: "Materialized-view store RocksDB block cache budget in bytes. Defaults to \
                   268435456 for writers and 67108864 for readers.",
     max_wal: "Materialized-view store RocksDB live WAL ceiling in bytes. Defaults to \
@@ -1320,31 +1331,12 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
                       [ADR-0006](../adrs/0006-node-source-boundary.md).",
     },
     EnvVarDoc {
-        name: "ZINDER_INGEST__EXPLORER_VIEWS",
-        toml_path: "ingest.explorer_views",
-        used_by: &["zinder-ingest"],
-        requirement: Requirement::Optional,
-        sensitive: false,
-        description: "Requests the bundled Explorer materialized views. Defaults to `false`, or `true` under `deployment.profile = \"explorer\"`. `true` requires genesis-complete canonical history or the authenticated `checkpoint_height = 0`, and may be combined with `wallet` or `light-wallet`. `--print-config` shows the setting unless implied by `deployment.profile`. Admission evidence appears after the Explorer store opens successfully.",
-    },
-    EnvVarDoc {
-        name: "ZINDER_INGEST__EXPLORER_VIEWS_MIN_FREE_BYTES",
-        toml_path: "ingest.explorer_views_min_free_bytes",
-        used_by: &["zinder-ingest"],
-        requirement: Requirement::Optional,
-        sensitive: false,
-        description: "Available bytes on the volume holding `storage.path` below which Explorer \
-                      view replay, the transparent-address ranking build, and historical view \
-                      backfills pause, so the views cannot fill the volume canonical ingest and \
-                      wallet serving need. Replay resumes once at least a tenth more than this \
-                      is available. Defaults to 10737418240 (10 GiB); `0` disables the guard.",
-    },
-    EnvVarDoc {
         name: "ZINDER_STORAGE__DATA_DIR",
         toml_path: "storage.data_dir",
         used_by: &[
             "zinder-ingest",
             "zinder-projector",
+            "zinder-materializer",
             "zinder-query",
             "zinder-compat-lightwalletd",
             "zinder-explorer",
@@ -1814,7 +1806,7 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_RETENTION__CHAIN_EVENT_RETENTION_HOURS",
         toml_path: "retention.chain_event_retention_hours",
-        used_by: &["zinder-ingest"],
+        used_by: &["zinder-ingest", "zinder-materializer"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Chain-event retention window in hours, enforced by `zinder-ingest`. \
@@ -1832,7 +1824,7 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_RETENTION__CURSOR_AT_RISK_WARNING_HOURS",
         toml_path: "retention.cursor_at_risk_warning_hours",
-        used_by: &["zinder-ingest"],
+        used_by: &["zinder-ingest", "zinder-materializer"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Cursor-at-risk warning lead time in hours. Must be \u{2264} \
@@ -1899,6 +1891,18 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
         requirement: Requirement::Optional,
         sensitive: true,
         description: "Inline shared-secret bearer token the ExplorerQuery endpoint enforces on cross-service explorer-plane reads (ADR-0011). Mutually exclusive with `ZINDER_EXPLORER__BEARER_TOKEN_PATH`. Redacted in `--print-config` and structured logs.",
+    },
+    EnvVarDoc {
+        name: "ZINDER_MATERIALIZER__MIN_FREE_BYTES",
+        toml_path: "materializer.min_free_bytes",
+        used_by: &["zinder-materializer"],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "Available bytes on the volume holding `storage.path` below which materialized-view \
+                      replay, the transparent-address ranking build, and historical view backfills \
+                      pause, so the views cannot fill the volume canonical ingest and wallet serving \
+                      need. Work resumes once at least a tenth more than this is free. Defaults to \
+                      10 GiB; `0` disables the check.",
     },
     EnvVarDoc {
         name: "ZINDER_EXPLORER__LISTEN_ADDR",

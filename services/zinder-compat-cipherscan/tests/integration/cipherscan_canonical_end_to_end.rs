@@ -40,7 +40,6 @@ use zinder_core::{
     TransparentOutputFact, UnixTimestampMillis, encode_canonical_block_replay,
 };
 use zinder_explorer::{ExplorerQueryGrpcAdapter, ExplorerServerInfoSettings};
-use zinder_ingest::{MaterializedViewReplayConfig, MaterializedViewTailer, ReplayPrevoutCaches};
 use zinder_materialized_views::{
     BlockCommitContext, BlockCommitInput, BlockProductionTimeBackfillCoverage,
     BlockProductionTimeConsumer, BlockProductionTimeRow, CommitmentRootBackfillCoverage,
@@ -48,6 +47,9 @@ use zinder_materialized_views::{
     ConventionalFeeDistributionConsumer, MaterializedViewCoverage, MaterializedViewState,
     MaterializedViewStore, MaterializedViewStoreOptions, TRANSACTION_HISTORY_CONSUMER_NAME,
     TransparentSpendFacts,
+};
+use zinder_materializer::{
+    MaterializedViewReplayConfig, MaterializedViewTailer, ReplayPrevoutCaches,
 };
 use zinder_proto::capabilities::{
     EXPLORER_TRANSACTION_HISTORY_V2, WALLET_EVENTS_CHAIN_V1, WALLET_EVENTS_MEMPOOL_V2,

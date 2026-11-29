@@ -49,12 +49,13 @@ use zinder_store::{
 };
 use zinder_testkit::{frontier_of_size, sample_regtest_upgrade_activations};
 
-use super::{
-    canonical_block_context::{chained_source_block, pool_commitments, shielded_transactions},
-    fixture_block::{
-        fixture_orchard_source_block, fixture_sapling_source_block, fixture_source_block,
-        fixture_zakura_orchard_source_block,
-    },
+use crate::common::construction_fixture::{
+    chained_source_block, pool_commitments, shielded_transactions,
+};
+
+use super::fixture_block::{
+    fixture_orchard_source_block, fixture_sapling_source_block, fixture_source_block,
+    fixture_zakura_orchard_source_block,
 };
 
 const SERIALIZED_HEADER_PARENT_OFFSET: usize = 4;

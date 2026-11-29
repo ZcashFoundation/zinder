@@ -26,7 +26,7 @@ use zinder_core::{
     TransparentAddressScriptHash, TransparentInputFact, TransparentOutPoint, TransparentOutputFact,
     TransparentSpendFact,
 };
-use zinder_ingest::{CanonicalBlockContextReader, IngestError, PrevoutCache};
+use zinder_materializer::{CanonicalBlockContextReader, MaterializerError, PrevoutCache};
 use zinder_store::{
     CanonicalReorgPolicy, RawBlobRetention, RocksDbCanonicalSecondary, RocksDbResourceBudget,
 };
@@ -235,14 +235,14 @@ type BlockSpends = BTreeMap<BlockHeight, Vec<TransparentSpendFact>>;
 
 fn hydrate_in_pages(
     reader: &mut CanonicalBlockContextReader<'_>,
-) -> Result<BlockSpends, IngestError> {
+) -> Result<BlockSpends, MaterializerError> {
     hydrate_pages_from(reader, BlockHeight::new(1))
 }
 
 fn hydrate_pages_from(
     reader: &mut CanonicalBlockContextReader<'_>,
     first_height: BlockHeight,
-) -> Result<BlockSpends, IngestError> {
+) -> Result<BlockSpends, MaterializerError> {
     let mut spends = BlockSpends::new();
     let mut start = first_height.value();
     while start <= BLOCK_COUNT {
@@ -273,7 +273,7 @@ struct PrevoutReads {
 }
 
 fn with_prevout_metrics<T>(
-    hydrate: impl FnOnce() -> Result<T, IngestError>,
+    hydrate: impl FnOnce() -> Result<T, MaterializerError>,
 ) -> eyre::Result<(T, PrevoutReads)> {
     let recorder = PrometheusBuilder::new().build_recorder();
     let handle = recorder.handle();

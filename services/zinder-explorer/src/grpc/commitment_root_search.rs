@@ -104,6 +104,7 @@ fn read_commitment_root_search_sync(
     }
     let limit = max_matches as usize;
     let snapshot = mv_store.read_snapshot();
+    super::error::require_current_views(&snapshot, "CommitmentRootSearch")?;
     let backfill = CommitmentRootSearchConsumer::backfill_coverage_snapshot(&snapshot)
         .map_err(|error| ExplorerError::internal(error.to_string()))?;
     let consumer_state = snapshot

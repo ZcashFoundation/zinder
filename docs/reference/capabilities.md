@@ -233,8 +233,8 @@ endpoint's advertised capabilities. It caches a successful probe for 60
 seconds. A probe has two seconds to connect and read the descriptor. When a
 probe fails, the Explorer omits the capability and can retry after five seconds. In the table, "wallet query" means
 `explorer.wallet_query_endpoint` is set, "views" means the Explorer
-materialized-view store is open (which requires `ingest.explorer_views = true`
-on the writer), and "canonical store" means the read-only canonical secondary
+materialized-view store is open (which requires a running
+`zinder-materializer`), and "canonical store" means the read-only canonical secondary
 for `storage.path` is open.
 
 | Capability | Gates | Advertised when |

@@ -28,9 +28,9 @@ use zinder_core::{
 use zinder_explorer::{ExplorerQueryGrpcAdapter, ExplorerServerInfoSettings};
 use zinder_materialized_views::{
     BLOCK_SUMMARY_COLUMN_FAMILY, BLOCK_SUMMARY_CONSUMER_NAME, BlockSummaryConsumer,
-    MaterializedViewStore, MaterializedViewStoreOptions, REORG_INCIDENTS_CONSUMER_NAME,
-    TRANSPARENT_ADDRESS_DELTAS_COLUMN_FAMILY, TRANSPARENT_ADDRESS_DELTAS_CONSUMER_NAME,
-    TransparentAddressDeltasConsumer,
+    MaterializedViewReplayStop, MaterializedViewStore, MaterializedViewStoreOptions,
+    REORG_INCIDENTS_CONSUMER_NAME, TRANSPARENT_ADDRESS_DELTAS_COLUMN_FAMILY,
+    TRANSPARENT_ADDRESS_DELTAS_CONSUMER_NAME, TransparentAddressDeltasConsumer,
 };
 use zinder_proto::capabilities::{
     EXPLORER_BLOCK_ACTIVITY_DISTRIBUTION_V1, EXPLORER_BLOCK_SUMMARY_V1,
@@ -69,7 +69,7 @@ use zinder_testkit::{
 type ServerHandle = tokio::task::JoinHandle<Result<(), tonic::transport::Error>>;
 
 struct SeededMaterializedViewStore {
-    _tempdir: tempfile::TempDir,
+    tempdir: tempfile::TempDir,
     secondary_store: MaterializedViewStore,
 }
 
@@ -260,6 +260,87 @@ async fn explorer_query_serves_block_summary_from_secondary_materialized_view_st
     assert_eq!(response.summaries.len(), 1);
     assert_eq!(response.summaries[0].block_height, 1);
     assert_eq!(response.summaries[0].confirmations, 1);
+
+    explorer_handle.abort();
+    let _ = explorer_handle.await;
+    wallet_handle.abort();
+    let _ = wallet_handle.await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_replay_stop_marker_withdraws_the_block_views() -> Result<()> {
+    let chain_fixture = ChainFixture::new(Network::ZcashRegtest).extend_blocks(1);
+    let (_store_fixture, wallet_addr, wallet_handle) =
+        spawn_wallet_query_server(&chain_fixture).await?;
+    let seeded = seeded_block_summary_materialized_view_store(&chain_fixture)?;
+    let secondary = seeded.secondary_store.clone();
+    let (mut client, explorer_handle) =
+        spawn_explorer_query_server(seeded.secondary_store.clone(), wallet_addr).await?;
+    let advertised = client
+        .server_info(ServerInfoRequest {})
+        .await?
+        .into_inner()
+        .info
+        .and_then(|info| info.common)
+        .map(|common| common.capabilities)
+        .ok_or_else(|| eyre!("server info missing common ops.ServerInfo"))?;
+    assert_advertises_capability(&advertised, EXPLORER_TRANSACTION_FEES_V1);
+    let summaries = || BlockSummariesInRangeRequest {
+        start_height: 1,
+        end_height: 1,
+        at_epoch_id: None,
+    };
+    assert_eq!(
+        client
+            .block_summaries_in_range(summaries())
+            .await?
+            .into_inner()
+            .summaries
+            .len(),
+        1
+    );
+
+    let primary = MaterializedViewStore::open(
+        seeded.tempdir.path().join("materialized-view-primary"),
+        MaterializedViewStoreOptions {
+            sync_writes: false,
+            consumers: MaterializedViewStore::bundled_consumers(),
+            rocksdb_resource_budget: zinder_store::RocksDbResourceBudget::for_local_tests(),
+            reorg_policy: None,
+        },
+    )?;
+    primary.record_replay_stop(MaterializedViewReplayStop::TransitionReplaced)?;
+    secondary.try_catch_up()?;
+
+    let withdrawn = client
+        .block_summaries_in_range(summaries())
+        .await
+        .err()
+        .ok_or_else(|| eyre!("a stopped view must not be served as current"))?;
+    assert_eq!(withdrawn.code(), tonic::Code::Unavailable);
+    let history = client
+        .transaction_history(zinder_proto::v1::explorer::TransactionHistoryRequest::default())
+        .await
+        .err()
+        .ok_or_else(|| eyre!("a stopped transaction history must not be served"))?;
+    assert_eq!(
+        history.code(),
+        tonic::Code::Unavailable,
+        "the transaction-history reader must honor the replay-stop marker: {history:?}"
+    );
+    let server_info = client.server_info(ServerInfoRequest {}).await?.into_inner();
+    let capabilities = server_info
+        .info
+        .and_then(|info| info.common)
+        .map(|common| common.capabilities)
+        .ok_or_else(|| eyre!("server info missing common ops.ServerInfo"))?;
+    for withheld in [EXPLORER_BLOCK_SUMMARY_V1, EXPLORER_TRANSACTION_FEES_V1] {
+        assert!(
+            !capabilities.iter().any(|capability| capability == withheld),
+            "{withheld} must not be advertised over a stopped view: {capabilities:?}"
+        );
+    }
 
     explorer_handle.abort();
     let _ = explorer_handle.await;
@@ -553,11 +634,12 @@ fn recorded_chain_reorg_events() -> Result<Vec<RecordedChainEvent>> {
 fn seeded_reorg_history_materialized_view_store(
     canonical_path: &Path,
 ) -> Result<SeededMaterializedViewStore> {
-    let primary_materialized_view_store = zinder_ingest::open_primary_materialized_view_store(
-        canonical_path,
-        zinder_store::RocksDbResourceBudget::for_local_tests(),
-        zinder_store::CanonicalReorgPolicy::new(zinder_store::DEFAULT_REORG_WINDOW_BLOCKS)?,
-    )?;
+    let primary_materialized_view_store =
+        zinder_materializer::open_primary_materialized_view_store(
+            canonical_path,
+            zinder_store::RocksDbResourceBudget::for_local_tests(),
+            zinder_store::CanonicalReorgPolicy::new(zinder_store::DEFAULT_REORG_WINDOW_BLOCKS)?,
+        )?;
     record_reorg_incidents(&primary_materialized_view_store)?;
     let reorg_cursor = primary_materialized_view_store
         .get_chain_event_cursor(REORG_INCIDENTS_CONSUMER_NAME)?
@@ -577,7 +659,7 @@ fn seeded_reorg_history_materialized_view_store(
     )?;
     materialized_view_store.try_catch_up()?;
     Ok(SeededMaterializedViewStore {
-        _tempdir: materialized_view_secondary_tempdir,
+        tempdir: materialized_view_secondary_tempdir,
         secondary_store: materialized_view_store,
     })
 }
@@ -806,7 +888,7 @@ fn seeded_block_summary_materialized_view_store_with_transaction_ids(
     )?;
     secondary_store.try_catch_up()?;
     Ok(SeededMaterializedViewStore {
-        _tempdir: tempdir,
+        tempdir,
         secondary_store,
     })
 }
@@ -1283,7 +1365,7 @@ fn seeded_deltas_materialized_view_store(
     )?;
     secondary_store.try_catch_up()?;
     Ok(SeededMaterializedViewStore {
-        _tempdir: tempdir,
+        tempdir,
         secondary_store,
     })
 }
