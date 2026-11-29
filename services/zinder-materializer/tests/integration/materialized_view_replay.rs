@@ -327,6 +327,59 @@ async fn a_retained_append_on_a_replaced_branch_is_never_applied_over_the_old_ro
 }
 
 #[tokio::test]
+async fn a_yielded_recovery_over_a_displaced_retained_event_continues_on_the_next_pass()
+-> Result<(), Box<dyn Error>> {
+    let mut harness = CanonicalHarness::with_reorg_window(4).await?;
+    harness.follow_to_tip().await?;
+    let (_directory, view) = view_store()?;
+    harness.tailer(&view).catch_up()?;
+    // B's retained event stays first after the views' cursor while C
+    // displaced it; a recovery toward C wrote its first page and yielded.
+    harness.reorg_to(6, 2, 1).await?;
+    harness.reorg_to(7, 2, 2).await?;
+    harness.write_first_page_of_window_recovery(&view, BlockHeight::new(2))?;
+
+    harness.tailer(&view).catch_up()?;
+
+    assert_eq!(view.replay_stop()?, None);
+    assert_eq!(view.chain_event_transition()?, None);
+    let (_rebuilt_directory, rebuilt) = view_store()?;
+    harness.tailer(&rebuilt).catch_up()?;
+    assert_eq!(all_view_rows(&view)?, all_view_rows(&rebuilt)?);
+    assert_eq!(chain_event_cursors(&view)?, chain_event_cursors(&rebuilt)?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn views_without_cursors_whose_rows_reach_the_tip_complete_at_the_fence()
+-> Result<(), Box<dyn Error>> {
+    let mut harness = CanonicalHarness::baseline().await?;
+    harness.follow_to_tip().await?;
+    let (directory, view) = view_store()?;
+    harness.tailer(&view).catch_up()?;
+    let fenced = chain_event_cursors(&view)?;
+    drop(view);
+    delete_chain_event_cursors(
+        directory.path(),
+        MaterializedViewStore::bundled_chain_event_consumer_names()
+            .iter()
+            .copied(),
+    )?;
+    let view = open_view_store(directory.path())?;
+    let rows = all_view_rows(&view)?;
+
+    harness.tailer(&view).catch_up()?;
+
+    assert_eq!(
+        chain_event_cursors(&view)?,
+        fenced,
+        "a recovery with no heights left still moves the cursors to the fence"
+    );
+    assert_eq!(all_view_rows(&view)?, rows);
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_spawned_tailer_writes_no_view_rows_until_the_writer_follows_the_tip()
 -> Result<(), Box<dyn Error>> {
     let mut harness = CanonicalHarness::baseline().await?;
@@ -1658,6 +1711,85 @@ impl CanonicalHarness {
             next_height: page_end.next().ok_or("height overflow")?,
             dirty_from_height: first,
             reverted: false,
+        };
+        let mut constructed = replaying_block_consumers(view)?;
+        let mut block_consumers: Vec<&mut dyn BlockKeyedConsumer> = constructed
+            .iter_mut()
+            .map(|consumer| consumer.as_mut() as &mut dyn BlockKeyedConsumer)
+            .collect();
+        let mut event_consumers: [&mut dyn MaterializedViewConsumer; 0] = [];
+        view.write_chain_event_page(
+            ChainEventDispatchConsumers {
+                block_consumers: &mut block_consumers,
+                event_consumers: &mut event_consumers,
+            },
+            ChainEventDispatchInputs {
+                chain_epoch: epoch,
+                chain_event: &event,
+                chain_cursor: &chain_cursor,
+                event_sequence: fence_sequence,
+                settled_tip_height: epoch.settled_tip_height,
+            },
+            &contexts,
+            ChainEventWriteProgress::Partial(&progress),
+        )?;
+        Ok(())
+    }
+
+    /// Writes the first page of a reorg-window recovery toward the current
+    /// fence, through `page_end`, as a recovery that yielded after one page
+    /// leaves it.
+    fn write_first_page_of_window_recovery(
+        &self,
+        view: &MaterializedViewStore,
+        page_end: BlockHeight,
+    ) -> Result<(), Box<dyn Error>> {
+        self.canonical.write().try_catch_up()?;
+        let canonical = self.canonical.read();
+        let epoch = canonical.chain_epoch()?;
+        let fence_sequence = canonical.event_fence().chain_event_sequence();
+        let durable = view
+            .last_materialized_height_ascending(
+                zinder_materialized_views::TRANSPARENT_OUTPOINT_SPEND_INDEX_COLUMN_FAMILY,
+            )?
+            .ok_or("the view must hold rows")?;
+        let revert_from = BlockHeight::new(
+            durable
+                .value()
+                .saturating_sub(self.reorg_window)
+                .saturating_add(1)
+                .max(1),
+        );
+        let page = BlockHeightRange::inclusive(revert_from, page_end);
+        let contexts = CanonicalBlockContextReader::new(&canonical, &self.activations)
+            .read_block_commit_contexts(page)?;
+        drop(canonical);
+        let survivor_hash = contexts
+            .get(&page_end)
+            .ok_or("the page must hydrate its last block")?
+            .block_hash;
+        let chain_cursor = zinder_store::CanonicalEventCursor::at(fence_sequence)?.as_bytes();
+        let event = ChainEvent::ChainReorged {
+            reverted: ChainRangeReverted {
+                chain_epoch: epoch,
+                block_range: BlockHeightRange::inclusive(revert_from, durable),
+            },
+            committed: ChainEpochCommitted {
+                chain_epoch: epoch,
+                block_range: page,
+            },
+        };
+        let progress = MaterializedViewTransitionProgress {
+            target: MaterializedViewTransitionTarget {
+                tip: BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash),
+                settled_tip: BlockId::new(epoch.settled_tip_height, epoch.settled_tip_hash),
+                chain_cursor: chain_cursor.to_vec(),
+            },
+            phase: MaterializedViewTransitionPhase::Apply,
+            surviving_tip: BlockId::new(page_end, survivor_hash),
+            next_height: page_end.next().ok_or("height overflow")?,
+            dirty_from_height: revert_from,
+            reverted: true,
         };
         let mut constructed = replaying_block_consumers(view)?;
         let mut block_consumers: Vec<&mut dyn BlockKeyedConsumer> = constructed

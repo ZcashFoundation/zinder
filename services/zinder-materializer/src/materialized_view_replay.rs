@@ -887,7 +887,7 @@ impl MaterializedViewTailer {
                 return Ok(());
             }
             return self
-                .rebuild_unmaterialized_heights(canonical, pass)
+                .rebuild_unmaterialized_heights(canonical, pass, FenceCompletion::WhenHeightsRemain)
                 .map(drop);
         }
         require_genesis_complete_history(canonical)?;
@@ -907,7 +907,7 @@ impl MaterializedViewTailer {
                     .map(drop)
             }
             Some(_) | None => self
-                .rebuild_unmaterialized_heights(canonical, pass)
+                .rebuild_unmaterialized_heights(canonical, pass, FenceCompletion::Always)
                 .map(drop),
         }
     }
@@ -1071,20 +1071,15 @@ impl MaterializedViewTailer {
     /// names, so the heights it covers no longer hold its blocks.
     ///
     /// Replay never applies such an event: reading its heights would write
-    /// the replacing branch's rows above the replaced branch's. A transition
-    /// record keeps the rules [`Self::resume_point`] applies.
+    /// the replacing branch's rows above the replaced branch's. With a
+    /// transition record, the recovery's synthetic transition continues it
+    /// under [`Self::resume_point`], so a recovery that yielded is never
+    /// replaced by the displaced event on the next pass.
     fn retained_branch_replaced(
         &self,
         canonical: &RocksDbCanonicalSecondary,
         retained: CanonicalRetainedEvent,
     ) -> Result<bool, MaterializerError> {
-        if self
-            .materialized_view_store
-            .chain_event_transition()?
-            .is_some()
-        {
-            return Ok(false);
-        }
         let target = canonical.chain_epoch_at(retained.resulting_epoch_id())?;
         Ok(!block_is_canonical(
             canonical,
@@ -1128,6 +1123,7 @@ impl MaterializedViewTailer {
         &self,
         canonical: &RocksDbCanonicalSecondary,
         pass: &mut ReplayPass,
+        completion: FenceCompletion,
     ) -> Result<TransitionOutcome, MaterializerError> {
         let chain_epoch = canonical.chain_epoch()?;
         let first_available_height = canonical.history_bounds().first_available_height();
@@ -1136,7 +1132,12 @@ impl MaterializedViewTailer {
             .map_or(first_available_height, |head| {
                 head.next().unwrap_or(head).max(first_available_height)
             });
-        if start > chain_epoch.visible_tip_height {
+        // With no heights left, a recovery still completes at the fence in
+        // one metadata-only write, so the cursors leave the retained event
+        // or expired position that sent replay here.
+        if start > chain_epoch.visible_tip_height
+            && completion == FenceCompletion::WhenHeightsRemain
+        {
             return Ok(TransitionOutcome::Completed);
         }
         self.dispatch_committed_range(
@@ -1174,7 +1175,7 @@ impl MaterializedViewTailer {
         };
         if self.materialized_tip_is_canonical(canonical, durable_height)? {
             cause.log(durable_height, None);
-            return self.rebuild_unmaterialized_heights(canonical, pass);
+            return self.rebuild_unmaterialized_heights(canonical, pass, FenceCompletion::Always);
         }
         let reverted = self.reorg_window_below(canonical, durable_height);
         cause.log(durable_height, Some(reverted.start));
@@ -1637,6 +1638,18 @@ impl MaterializedViewTailer {
             .materialized_height()?
             .is_some_and(|indexed| indexed >= canonical_tip))
     }
+}
+
+/// Whether a rebuild of unmaterialized heights writes a metadata-only
+/// completion at the fence when no heights remain.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FenceCompletion {
+    /// Only after retained events drained, when the cursors already name the
+    /// fence.
+    WhenHeightsRemain,
+    /// On recovery and on views without a unanimous cursor, whose cursors
+    /// must move to the fence even when every height is applied.
+    Always,
 }
 
 /// Why block replay recovers from canonical heights instead of retained events.
