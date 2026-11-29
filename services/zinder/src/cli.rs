@@ -435,7 +435,7 @@ pub struct HealthcheckArgs {
     /// Probe `/readyz` instead of `/healthz` unless `--path` overrides it.
     #[arg(long)]
     pub ready: bool,
-    /// Explicit operational HTTP endpoint socket address.
+    /// Explicit operational HTTP (`[ops]`) socket address.
     #[arg(long = "addr")]
     pub addr: Option<SocketAddr>,
     /// Explicit HTTP path to request instead of `/healthz` or `/readyz`.

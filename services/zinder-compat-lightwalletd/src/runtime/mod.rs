@@ -257,6 +257,9 @@ async fn run_lightwalletd(cli: Cli) -> Result<(), LightwalletdConfigError> {
     let config_path = cli.config_path.clone();
     let lightwalletd_config =
         load_runtime_config(|| load_lightwalletd_config(config_path, cli.into()))?;
+    if let Some(tls) = &lightwalletd_config.tls {
+        tls.prepare_reload_signal()?;
+    }
     if lightwalletd_config.ops_listen_addr.is_some() {
         install_metrics_recorder_for_service(
             RuntimeService::CompatLightwalletd,

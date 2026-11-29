@@ -13,7 +13,16 @@
 //! no progress for the listener's write stall timeout closes, because its
 //! client has stopped reading every stream on it.
 
-use std::{convert::Infallible, future::Future, io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    convert::Infallible,
+    future::Future,
+    io,
+    net::SocketAddr,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use bytes::Bytes;
 use hyper::body::Incoming;
@@ -22,15 +31,17 @@ use hyper_util::{
     server::conn::auto,
 };
 use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream},
-    sync::Semaphore,
+    sync::{OwnedSemaphorePermit, Semaphore},
 };
+use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tonic::{
     body::Body,
     server::NamedService,
     service::{Routes, RoutesBuilder},
-    transport::server::TcpConnectInfo,
+    transport::server::{Connected, TcpConnectInfo},
 };
 use tower::{
     Layer, Service, ServiceBuilder, ServiceExt as _,
@@ -43,6 +54,7 @@ use super::{
     grpc_timeout, proxy_protocol,
     release_gate::{GateObserver, ReleaseGate},
     stream_reset::{ResettableStreams, resettable},
+    tls::{HTTP1_ALPN, HTTP2_ALPN, ListenerTls, PublicGrpcTls, TLS_HANDSHAKE_TIMEOUT},
 };
 use crate::http_listener::{accept_failure_needs_backoff, connection_io::ConnectionIo};
 
@@ -64,6 +76,7 @@ pub struct PublicGrpcServer<L = Identity, T = Identity> {
     send_stall_timeout: Duration,
     write_stall_timeout: Duration,
     proxy_protocol: GrpcProxyProtocol,
+    tls: Option<PublicGrpcTls>,
     gate_observer: GateObserver,
 }
 
@@ -79,6 +92,7 @@ impl PublicGrpcServer {
             send_stall_timeout,
             write_stall_timeout: send_stall_timeout,
             proxy_protocol: GrpcProxyProtocol::default(),
+            tls: None,
             gate_observer: GateObserver::default(),
         }
     }
@@ -119,6 +133,13 @@ impl<L, T> PublicGrpcServer<L, T> {
         self
     }
 
+    /// Enables TLS using the identity validated for this listener.
+    #[must_use]
+    pub fn with_tls(mut self, tls: Option<PublicGrpcTls>) -> Self {
+        self.tls = tls;
+        self
+    }
+
     /// Wraps every service in `layer`, inside the deadline and the layers added before it.
     #[must_use]
     pub fn layer<NewLayer>(self, layer: NewLayer) -> PublicGrpcServer<Stack<NewLayer, L>, T> {
@@ -129,6 +150,7 @@ impl<L, T> PublicGrpcServer<L, T> {
             send_stall_timeout: self.send_stall_timeout,
             write_stall_timeout: self.write_stall_timeout,
             proxy_protocol: self.proxy_protocol,
+            tls: self.tls,
             gate_observer: self.gate_observer,
         }
     }
@@ -148,6 +170,7 @@ impl<L, T> PublicGrpcServer<L, T> {
             send_stall_timeout: self.send_stall_timeout,
             write_stall_timeout: self.write_stall_timeout,
             proxy_protocol: self.proxy_protocol,
+            tls: self.tls,
             gate_observer: self.gate_observer,
         }
     }
@@ -260,8 +283,7 @@ where
     ///
     /// # Errors
     ///
-    /// Never returns an error; the result matches
-    /// [`Self::serve_with_shutdown`].
+    /// Never returns an error; the result matches the other serve methods.
     pub async fn serve_with_incoming_shutdown<ResponseBody>(
         self,
         listener: TcpListener,
@@ -283,15 +305,24 @@ where
             .server
             .transport_layers
             .service(GrpcDeadline::new(middleware));
+        let drain = CancellationToken::new();
+        let tls = self
+            .server
+            .tls
+            .map(|settings| ListenerTls::start(settings, self.server.accept_http1, drain.clone()));
         let connections = Connections {
-            builder: connection_builder(self.server.accept_http1, self.server.send_stall_timeout),
+            builder: connection_builder(
+                self.server.accept_http1 || tls.is_some(),
+                self.server.send_stall_timeout,
+            ),
             send_stall_timeout: self.server.send_stall_timeout,
             write_stall_timeout: self.server.write_stall_timeout,
             pending_proxy_headers: Arc::new(Semaphore::new(MAX_PENDING_PROXY_HEADERS)),
             proxy_protocol: self.server.proxy_protocol,
+            tls,
             gate_observer: self.server.gate_observer,
         };
-        connections.serve(listener, service, signal).await;
+        connections.serve(listener, service, signal, drain).await;
         Ok(())
     }
 }
@@ -302,6 +333,7 @@ struct Connections {
     send_stall_timeout: Duration,
     write_stall_timeout: Duration,
     pending_proxy_headers: Arc<Semaphore>,
+    tls: Option<Arc<ListenerTls>>,
     proxy_protocol: GrpcProxyProtocol,
     gate_observer: GateObserver,
 }
@@ -312,6 +344,7 @@ impl Connections {
         listener: TcpListener,
         service: S,
         shutdown: impl Future<Output = ()>,
+        drain: CancellationToken,
     ) where
         S: Service<http::Request<Body>, Response = http::Response<ResponseBody>>
             + Clone
@@ -323,7 +356,6 @@ impl Connections {
         ResponseBody::Error: Into<axum::BoxError>,
     {
         let connections = TaskTracker::new();
-        let drain = CancellationToken::new();
         // A caller that drops this future before `shutdown` completes still
         // drains the connections it accepted, as tonic's server does.
         let _drain_on_drop = drain.clone().drop_guard();
@@ -381,47 +413,187 @@ impl Connections {
         } else {
             None
         };
-        if let Err(error) = stream.set_nodelay(true) {
-            tracing::debug!(
-                target: "zinder::runtime",
-                event = "grpc_nodelay_failed",
-                error = %error,
-                "failed to disable Nagle's algorithm on a gRPC connection"
-            );
-        }
+        let tls = self.tls.clone();
+        disable_nagle(&stream);
         let connection_drain = drain.clone();
         let builder = self.builder.clone();
         let gate_observer = self.gate_observer.clone();
         let write_stall_timeout = self.write_stall_timeout;
         tracker.spawn(resettable(
             async move {
-                let remote_addr = if let Some(permit) = proxy_header {
-                    let client = tokio::select! {
-                        client = Box::pin(proxy_protocol::read_client(&mut stream, peer)) => client,
-                        () = connection_drain.cancelled() => return,
-                    };
-                    drop(permit);
-                    let Ok(client) = client else {
-                        return;
-                    };
-                    client
-                } else {
-                    peer
+                let Some(remote_addr) =
+                    proxied_address(&mut stream, peer, proxy_header, &connection_drain).await
+                else {
+                    return;
                 };
                 let connect_info = TcpConnectInfo {
                     local_addr: stream.local_addr().ok(),
                     remote_addr: Some(remote_addr),
                 };
-                serve_connection(
-                    builder,
-                    ConnectionIo::new(TokioIo::new(stream), write_stall_timeout, None),
-                    connection_service(service, connect_info, gate_observer),
-                    connection_drain,
-                )
-                .await;
+                match tls {
+                    Some(tls) => {
+                        let stream = tls
+                            .accept(
+                                GrpcSocket {
+                                    io: TokioIo::new(ConnectionIo::new(
+                                        TokioIo::new(stream),
+                                        write_stall_timeout,
+                                        None,
+                                    )),
+                                    connect_info,
+                                },
+                                &connection_drain,
+                            )
+                            .await;
+                        if let Some(stream) = stream {
+                            serve_tls_connection(
+                                builder,
+                                stream,
+                                service,
+                                gate_observer,
+                                connection_drain,
+                            )
+                            .await;
+                        }
+                    }
+                    None => {
+                        serve_connection(
+                            builder,
+                            ConnectionIo::new(TokioIo::new(stream), write_stall_timeout, None),
+                            connection_service(service, connect_info, gate_observer),
+                            connection_drain,
+                        )
+                        .await;
+                    }
+                }
             },
             self.send_stall_timeout,
         ));
+    }
+}
+
+fn disable_nagle(stream: &TcpStream) {
+    if let Err(error) = stream.set_nodelay(true) {
+        tracing::debug!(
+            target: "zinder::runtime",
+            event = "grpc_nodelay_failed",
+            error = %error,
+            "failed to disable Nagle's algorithm on a gRPC connection"
+        );
+    }
+}
+
+async fn proxied_address(
+    stream: &mut TcpStream,
+    peer: SocketAddr,
+    proxy_header: Option<OwnedSemaphorePermit>,
+    drain: &CancellationToken,
+) -> Option<SocketAddr> {
+    let Some(_permit) = proxy_header else {
+        return Some(peer);
+    };
+    tokio::select! {
+        client = Box::pin(proxy_protocol::read_client(stream, peer)) => client.ok(),
+        () = drain.cancelled() => None,
+    }
+}
+
+impl ListenerTls {
+    async fn accept(
+        &self,
+        socket: GrpcSocket,
+        drain: &CancellationToken,
+    ) -> Option<TlsStream<GrpcSocket>> {
+        let _slot = self.handshakes.try_acquire().ok()?;
+        let acceptor = TlsAcceptor::from(self.config());
+        let handshake = tokio::select! {
+            biased;
+            () = drain.cancelled() => return None,
+            handshake = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(socket)) => handshake,
+        };
+        match handshake {
+            Ok(Ok(stream)) => Some(stream),
+            Ok(Err(error)) => {
+                tracing::debug!(target: "zinder::runtime", event = "grpc_tls_handshake_failed", %error);
+                None
+            }
+            Err(_) => {
+                tracing::debug!(target: "zinder::runtime", event = "grpc_tls_handshake_timed_out");
+                None
+            }
+        }
+    }
+}
+
+async fn serve_tls_connection<S, ResponseBody>(
+    builder: auto::Builder<ResettableStreams>,
+    stream: TlsStream<GrpcSocket>,
+    service: S,
+    gate_observer: GateObserver,
+    drain: CancellationToken,
+) where
+    S: Service<http::Request<Body>, Response = http::Response<ResponseBody>>
+        + Clone
+        + Send
+        + 'static,
+    S::Future: Send + 'static,
+    S::Error: Into<axum::BoxError>,
+    ResponseBody: http_body::Body<Data = Bytes> + Send + 'static,
+    ResponseBody::Error: Into<axum::BoxError>,
+{
+    let builder = match stream.get_ref().1.alpn_protocol() {
+        Some(HTTP2_ALPN) => builder.http2_only(),
+        Some(HTTP1_ALPN) => builder.http1_only(),
+        _ => return,
+    };
+    let connect_info = stream.connect_info();
+    serve_connection(
+        builder,
+        TokioIo::new(stream),
+        connection_service(service, connect_info, gate_observer),
+        drain,
+    )
+    .await;
+}
+
+struct GrpcSocket {
+    io: TokioIo<ConnectionIo<TokioIo<TcpStream>>>,
+    connect_info: TcpConnectInfo,
+}
+
+impl Connected for GrpcSocket {
+    type ConnectInfo = TcpConnectInfo;
+
+    fn connect_info(&self) -> Self::ConnectInfo {
+        self.connect_info.clone()
+    }
+}
+
+impl AsyncRead for GrpcSocket {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for GrpcSocket {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
     }
 }
 
@@ -494,9 +666,9 @@ fn connection_builder(
 ///
 /// Each request carries the connection's `connect_info`. Each response is
 /// sent through a [`ReleaseGate`].
-fn connection_service<S, ResponseBody>(
+fn connection_service<S, ResponseBody, C>(
     service: S,
-    connect_info: TcpConnectInfo,
+    connect_info: C,
     gate_observer: GateObserver,
 ) -> impl hyper::service::Service<
     http::Request<Incoming>,
@@ -505,6 +677,7 @@ fn connection_service<S, ResponseBody>(
     Future: Send + 'static,
 >
 where
+    C: Clone + Send + Sync + 'static,
     S: Service<http::Request<Body>, Response = http::Response<ResponseBody>>
         + Clone
         + Send

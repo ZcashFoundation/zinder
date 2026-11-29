@@ -6,7 +6,7 @@ use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    BrowserOrigins, GrpcRangeAdmission,
+    BrowserOrigins, GrpcRangeAdmission, PublicGrpcTlsSection, QueryTlsSection,
     config::{RedactedCidrs, RedactedUrl, SecretInput, Toggle},
 };
 
@@ -396,6 +396,9 @@ pub struct QuerySection {
     /// Socket address on which `WalletQuery` serves gRPC.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub listen_addr: Option<String>,
+    /// Opt-in PEM TLS for the public gRPC listener.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls: Option<QueryTlsSection>,
     /// CORS origin allowlist for browser gRPC-Web clients (`"none"` or `[]` disables).
     #[serde(default)]
     pub browser_origins: BrowserOrigins,
@@ -442,6 +445,7 @@ impl QuerySection {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.listen_addr.is_none()
+            && self.tls.is_none()
             && self.browser_origins.is_empty()
             && self.reorg_window_blocks.is_none()
             && self.pair_convergence_attempts.is_none()
@@ -490,6 +494,9 @@ pub struct CompatSection {
     /// Socket address on which `CompactTxStreamer` serves gRPC / gRPC-Web.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub listen_addr: Option<String>,
+    /// Opt-in PEM TLS for the public gRPC listener.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls: Option<PublicGrpcTlsSection>,
     /// CORS origin allowlist for browser gRPC-Web clients (`"none"` or `[]` disables).
     #[serde(default)]
     pub browser_origins: BrowserOrigins,
@@ -554,6 +561,7 @@ impl CompatSection {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.listen_addr.is_none()
+            && self.tls.is_none()
             && self.browser_origins.is_empty()
             && self.reorg_window_blocks.is_none()
             && self.pair_convergence_attempts.is_none()
@@ -583,6 +591,9 @@ pub struct ExplorerSection {
     /// Socket address on which `ExplorerQuery` serves gRPC.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub listen_addr: Option<String>,
+    /// Opt-in PEM TLS for the public gRPC listener.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls: Option<PublicGrpcTlsSection>,
     /// CORS origin allowlist for browser gRPC-Web clients (`"none"` or `[]` disables).
     #[serde(default)]
     pub browser_origins: BrowserOrigins,
@@ -605,6 +616,7 @@ impl ExplorerSection {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.listen_addr.is_none()
+            && self.tls.is_none()
             && self.browser_origins.is_empty()
             && self.bearer_token_path.is_none()
             && self.bearer_token.is_none()
