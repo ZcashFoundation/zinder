@@ -297,6 +297,12 @@ pub enum MaterializedViewStoreError {
         #[source]
         source: rust_rocksdb::Error,
     },
+    /// A secondary catch-up has held the store past the settle bound, so the
+    /// read was refused instead of waiting behind it.
+    #[error(
+        "a materialized-view secondary catch-up is stalled; the views are withdrawn until it returns"
+    )]
+    CatchUpStalled,
     /// Canonical secondary storage operation failed.
     #[error("canonical secondary store failed during {operation}: {source}")]
     CanonicalSecondary {
@@ -318,7 +324,8 @@ impl MaterializedViewStoreError {
             | Self::Operation { .. }
             | Self::ConsumerOperation { .. }
             | Self::Checkpoint { .. }
-            | Self::CanonicalSecondary { .. } => true,
+            | Self::CanonicalSecondary { .. }
+            | Self::CatchUpStalled => true,
             Self::InvalidOptions { .. }
             | Self::ConsumerColumnFamilyConflict { .. }
             | Self::UndeclaredHeightUndoIndex { .. }

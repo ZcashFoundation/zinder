@@ -674,6 +674,19 @@ enum MaterializedViewReadConsistency<'store> {
 }
 
 impl MaterializedViewStoreReadSnapshot<'_> {
+    /// Refuses a read from a snapshot taken while a catch-up was stalled.
+    fn require_settled(&self) -> Result<(), MaterializedViewStoreError> {
+        if matches!(
+            self.consistency,
+            MaterializedViewReadConsistency::Secondary {
+                _catch_up_guard: None
+            }
+        ) {
+            return Err(MaterializedViewStoreError::CatchUpStalled);
+        }
+        Ok(())
+    }
+
     fn read_options(&self) -> ReadOptions {
         let mut options = ReadOptions::default();
         if let MaterializedViewReadConsistency::Primary(snapshot) = &self.consistency {
@@ -687,6 +700,7 @@ impl MaterializedViewStoreReadSnapshot<'_> {
         &self,
         consumer: MaterializedViewConsumerName,
     ) -> Result<Option<MaterializedViewState>, MaterializedViewStoreError> {
+        self.require_settled()?;
         let column_family = self
             .store
             .column_family(MaterializedViewStoreTable::ConsumerMetadata)?;
@@ -711,6 +725,7 @@ impl MaterializedViewStoreReadSnapshot<'_> {
     pub fn replay_stop(
         &self,
     ) -> Result<Option<MaterializedViewReplayStop>, MaterializedViewStoreError> {
+        self.require_settled()?;
         let column_family = self
             .store
             .column_family(MaterializedViewStoreTable::ConsumerMetadata)?;
@@ -731,6 +746,7 @@ impl MaterializedViewStoreReadSnapshot<'_> {
         &self,
         consumer: MaterializedViewConsumerName,
     ) -> Result<Option<Vec<u8>>, MaterializedViewStoreError> {
+        self.require_settled()?;
         let column_family = self
             .store
             .column_family(MaterializedViewStoreTable::ChainEventCursor)?;
@@ -754,6 +770,7 @@ impl MaterializedViewStoreReadSnapshot<'_> {
         column_family: &'static str,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, MaterializedViewStoreError> {
+        self.require_settled()?;
         let handle = self.store.consumer_column_family(column_family)?;
         self.store
             .db
@@ -769,6 +786,7 @@ impl MaterializedViewStoreReadSnapshot<'_> {
     pub fn get_materialized_view_status(
         &self,
     ) -> Result<Option<Vec<u8>>, MaterializedViewStoreError> {
+        self.require_settled()?;
         let column_family = self
             .store
             .column_family(MaterializedViewStoreTable::ConsumerMetadata)?;
@@ -795,6 +813,7 @@ impl MaterializedViewStoreReadSnapshot<'_> {
     where
         K: AsRef<[u8]>,
     {
+        self.require_settled()?;
         if keys.is_empty() {
             return Ok(Vec::new());
         }
@@ -825,6 +844,7 @@ impl MaterializedViewStoreReadSnapshot<'_> {
         end_key_inclusive: &[u8],
         entries_cap: usize,
     ) -> Result<Vec<ConsumerEntry>, MaterializedViewStoreError> {
+        self.require_settled()?;
         if entries_cap == 0 {
             return Ok(Vec::new());
         }
@@ -858,6 +878,7 @@ impl MaterializedViewStoreReadSnapshot<'_> {
         &self,
         column_family: &'static str,
     ) -> Result<Option<Vec<u8>>, MaterializedViewStoreError> {
+        self.require_settled()?;
         self.consumer_edge_key(column_family, IteratorMode::Start, "first_key")
     }
 
@@ -866,6 +887,7 @@ impl MaterializedViewStoreReadSnapshot<'_> {
         &self,
         column_family: &'static str,
     ) -> Result<Option<Vec<u8>>, MaterializedViewStoreError> {
+        self.require_settled()?;
         self.consumer_edge_key(column_family, IteratorMode::End, "last_key")
     }
 
@@ -874,6 +896,7 @@ impl MaterializedViewStoreReadSnapshot<'_> {
         &self,
         column_family: &'static str,
     ) -> Result<Option<ConsumerEntry>, MaterializedViewStoreError> {
+        self.require_settled()?;
         let handle = self.store.consumer_column_family(column_family)?;
         let mut iterator =
             self.store
@@ -897,6 +920,7 @@ impl MaterializedViewStoreReadSnapshot<'_> {
         &self,
         column_family: &'static str,
     ) -> Result<Option<BlockHeight>, MaterializedViewStoreError> {
+        self.require_settled()?;
         let Some(key) = self.last_consumer_key(column_family)? else {
             return Ok(None);
         };
@@ -915,6 +939,7 @@ impl MaterializedViewStoreReadSnapshot<'_> {
         &self,
         column_family: &'static str,
     ) -> Result<Option<BlockHeight>, MaterializedViewStoreError> {
+        self.require_settled()?;
         let key = self.last_consumer_key(column_family)?;
         decode_descending_height_prefix(key.as_deref(), column_family, "last")
     }
@@ -924,6 +949,7 @@ impl MaterializedViewStoreReadSnapshot<'_> {
         &self,
         column_family: &'static str,
     ) -> Result<Option<BlockHeight>, MaterializedViewStoreError> {
+        self.require_settled()?;
         let key = self.first_consumer_key(column_family)?;
         decode_descending_height_prefix(key.as_deref(), column_family, "first")
     }
@@ -933,6 +959,7 @@ impl MaterializedViewStoreReadSnapshot<'_> {
         &self,
         column_family: &'static str,
     ) -> Result<u64, MaterializedViewStoreError> {
+        self.require_settled()?;
         let handle = self.store.consumer_column_family(column_family)?;
         let mut row_count = 0_u64;
         for entry in
@@ -956,6 +983,7 @@ impl MaterializedViewStoreReadSnapshot<'_> {
         column_family: &'static str,
         mut predicate: impl FnMut(&[u8], &[u8]) -> Result<bool, String>,
     ) -> Result<u64, MaterializedViewStoreError> {
+        self.require_settled()?;
         let handle = self.store.consumer_column_family(column_family)?;
         let mut matching_count = 0_u64;
         for entry in
@@ -1485,6 +1513,20 @@ impl MaterializedViewStore {
         self.catch_up_barrier.try_read_for(CATCH_UP_SETTLE_WAIT)
     }
 
+    /// Holds the catch-up barrier for one secondary read, or refuses the read
+    /// while a catch-up is stalled, because a stalled catch-up can hold
+    /// `RocksDB`'s database lock that the read would wait on.
+    fn settled_for_read(
+        &self,
+    ) -> Result<Option<RwLockReadGuard<'_, ()>>, MaterializedViewStoreError> {
+        if !self.is_secondary {
+            return Ok(None);
+        }
+        self.settled_read()
+            .map(Some)
+            .ok_or(MaterializedViewStoreError::CatchUpStalled)
+    }
+
     /// Returns whether a secondary catch-up has held the barrier past the
     /// settle bound.
     ///
@@ -1586,7 +1628,7 @@ impl MaterializedViewStore {
             stopped: unsettled
                 || self.catch_up_failed.load(Ordering::Acquire)
                 || revision.is_err()
-                || !matches!(self.replay_stop(), Ok(None)),
+                || !matches!(self.replay_stop_under_guard(), Ok(None)),
         }
     }
 
@@ -2169,6 +2211,7 @@ impl MaterializedViewStore {
         &self,
         consumer: MaterializedViewConsumerName,
     ) -> Result<Option<Vec<u8>>, MaterializedViewStoreError> {
+        let _settled = self.settled_for_read()?;
         self.get(
             MaterializedViewStoreTable::ChainEventCursor,
             consumer.as_str().as_bytes(),
@@ -2358,6 +2401,7 @@ impl MaterializedViewStore {
         column_family: &'static str,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, MaterializedViewStoreError> {
+        let _settled = self.settled_for_read()?;
         let handle = self.consumer_column_family(column_family)?;
         self.db.get_cf(&handle, key).map_err(|source| {
             MaterializedViewStoreError::ConsumerOperation {
@@ -2421,6 +2465,7 @@ impl MaterializedViewStore {
     pub fn get_materialized_view_status(
         &self,
     ) -> Result<Option<Vec<u8>>, MaterializedViewStoreError> {
+        let _settled = self.settled_for_read()?;
         self.get(
             MaterializedViewStoreTable::ConsumerMetadata,
             MATERIALIZED_VIEW_STATUS_KEY,
@@ -2432,6 +2477,7 @@ impl MaterializedViewStore {
     pub fn chain_event_transition(
         &self,
     ) -> Result<Option<MaterializedViewTransitionProgress>, MaterializedViewStoreError> {
+        let _settled = self.settled_for_read()?;
         self.get(
             MaterializedViewStoreTable::ConsumerMetadata,
             CHAIN_EVENT_TRANSITION_KEY,
@@ -2465,6 +2511,15 @@ impl MaterializedViewStore {
     pub fn replay_stop(
         &self,
     ) -> Result<Option<MaterializedViewReplayStop>, MaterializedViewStoreError> {
+        let _settled = self.settled_for_read()?;
+        self.replay_stop_under_guard()
+    }
+
+    /// Reads the replay-stop marker for a caller that already holds the
+    /// catch-up barrier.
+    fn replay_stop_under_guard(
+        &self,
+    ) -> Result<Option<MaterializedViewReplayStop>, MaterializedViewStoreError> {
         Ok(self
             .get(
                 MaterializedViewStoreTable::ConsumerMetadata,
@@ -2478,6 +2533,7 @@ impl MaterializedViewStore {
         &self,
         consumer: MaterializedViewConsumerName,
     ) -> Result<Option<MaterializedViewState>, MaterializedViewStoreError> {
+        let _settled = self.settled_for_read()?;
         let key = consumer_state_key(consumer.as_str());
         self.get(MaterializedViewStoreTable::ConsumerMetadata, &key)?
             .map(|payload| decode_materialized_view_state(consumer, &payload))
@@ -2527,6 +2583,7 @@ impl MaterializedViewStore {
     where
         K: AsRef<[u8]>,
     {
+        let _settled = self.settled_for_read()?;
         if keys.is_empty() {
             return Ok(Vec::new());
         }
@@ -2560,6 +2617,7 @@ impl MaterializedViewStore {
         end_key_inclusive: &[u8],
         entries_cap: usize,
     ) -> Result<Vec<ConsumerEntry>, MaterializedViewStoreError> {
+        let _settled = self.settled_for_read()?;
         if entries_cap == 0 {
             return Ok(Vec::new());
         }
@@ -2598,6 +2656,7 @@ impl MaterializedViewStore {
         offset: u64,
         limit: usize,
     ) -> Result<Vec<ConsumerEntry>, MaterializedViewStoreError> {
+        let _settled = self.settled_for_read()?;
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -2637,6 +2696,7 @@ impl MaterializedViewStore {
         &self,
         column_family: &'static str,
     ) -> Result<u64, MaterializedViewStoreError> {
+        let _settled = self.settled_for_read()?;
         let handle = self.consumer_column_family(column_family)?;
         let mut row_count = 0_u64;
         for entry in self.db.iterator_cf(&handle, IteratorMode::Start) {
@@ -2661,6 +2721,7 @@ impl MaterializedViewStore {
         column_family: &'static str,
         mut visitor: impl FnMut(&[u8], &[u8]) -> Result<(), String>,
     ) -> Result<(), MaterializedViewStoreError> {
+        let _settled = self.settled_for_read()?;
         let handle = self.consumer_column_family(column_family)?;
         for entry in self.db.iterator_cf(&handle, IteratorMode::Start) {
             let (key, payload) =
@@ -2691,6 +2752,7 @@ impl MaterializedViewStore {
         key_range: std::ops::RangeInclusive<&[u8]>,
         mut visitor: impl FnMut(&[u8], &[u8]) -> Result<(), String>,
     ) -> Result<(), MaterializedViewStoreError> {
+        let _settled = self.settled_for_read()?;
         let handle = self.consumer_column_family(column_family)?;
         let (start_key, end_key_inclusive) = key_range.into_inner();
         let iterator = self.db.iterator_cf(
@@ -2727,6 +2789,7 @@ impl MaterializedViewStore {
         column_family: &'static str,
         mut predicate: impl FnMut(&[u8], &[u8]) -> Result<bool, String>,
     ) -> Result<u64, MaterializedViewStoreError> {
+        let _settled = self.settled_for_read()?;
         let handle = self.consumer_column_family(column_family)?;
         let mut matching_count = 0_u64;
         for entry in self.db.iterator_cf(&handle, IteratorMode::Start) {
@@ -2760,6 +2823,7 @@ impl MaterializedViewStore {
         &self,
         column_family: &'static str,
     ) -> Result<Option<Vec<u8>>, MaterializedViewStoreError> {
+        let _settled = self.settled_for_read()?;
         let handle = self.consumer_column_family(column_family)?;
         let mut iterator = self.db.iterator_cf(&handle, IteratorMode::End);
         let Some(entry) = iterator.next() else {
@@ -2785,6 +2849,7 @@ impl MaterializedViewStore {
         &self,
         column_family: &'static str,
     ) -> Result<Option<ConsumerEntry>, MaterializedViewStoreError> {
+        let _settled = self.settled_for_read()?;
         let handle = self.consumer_column_family(column_family)?;
         let mut iterator = self.db.iterator_cf(&handle, IteratorMode::End);
         let Some(entry) = iterator.next() else {
@@ -2840,6 +2905,7 @@ impl MaterializedViewStore {
         &self,
         column_family: &'static str,
     ) -> Result<Option<BlockHeight>, MaterializedViewStoreError> {
+        let _settled = self.settled_for_read()?;
         let handle = self.consumer_column_family(column_family)?;
         let mut iterator = self.db.iterator_cf(&handle, IteratorMode::Start);
         let Some(entry) = iterator.next() else {

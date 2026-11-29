@@ -1781,18 +1781,18 @@ impl ExplorerQueryGrpcAdapter {
         method: &'static str,
         outcome: Result<T, Status>,
     ) -> Result<T, Status> {
-        let response = outcome?;
         // The watch must be unchanged whether the request began with the
         // views current or not: a change during the request means its reads
-        // may span both states. A store attached during the request means its
-        // reads may span its absence and its presence.
+        // may span both states, and a read refused by a stalled catch-up
+        // surfaces as this retryable refusal. A store attached during the
+        // request means its reads may span its absence and its presence.
         let unchanged = match (watch, self.attached_store()) {
             (None, None) => true,
             (Some(watch), Some(store)) => store.replay_stop_watch() == watch,
             (None, Some(_)) | (Some(_), None) => false,
         };
         if unchanged {
-            return Ok(response);
+            return outcome;
         }
         Err(ExplorerError::upstream_unreachable(format!(
             "{method} is unavailable because the materialized views changed state while the \
