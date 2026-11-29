@@ -292,9 +292,13 @@ observes in this layer.
   surviving tip and retention expires the old cursor. Replay stops with
   `InterruptedTransitionReplaced` before any expired-cursor recovery, leaves
   the record and cursors unchanged, and writes the replay-stop marker; the
-  Explorer reports block-derived methods as retryably unavailable.
+  Explorer reports view-backed methods as retryably unavailable and
+  unadvertises their capabilities.
 - **A rollback-phase record.** Replay stops with
-  `InterruptedRollbackUnsupported` and writes nothing else.
+  `InterruptedRollbackUnsupported`, writes the replay-stop marker and no view
+  rows, and leaves the record and cursors unchanged; the Explorer reports
+  view-backed methods as retryably unavailable and unadvertises their
+  capabilities.
 - **A reorg settled while the materializer was paused.** The views revert the
   displaced rows and equal a fresh store on the winning branch.
 - **A writer that is not following the tip.** No view rows are written until
