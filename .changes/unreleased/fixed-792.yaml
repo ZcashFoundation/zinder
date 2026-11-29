@@ -1,0 +1,7 @@
+kind: fixed
+body: '`ExplorerQuery` methods `BlockDetail`, `BlockSummariesInRange`, and `TransparentAddressDeltas` now honor `at_epoch_id`. They answer at the pinned chain epoch, including confirmations and the freshness epoch, or fail with `FAILED_PRECONDITION` and `CHAIN_EPOCH_PIN_UNAVAILABLE` when the epoch is unknown or no longer retained. `BlockDetail` and `BlockSummariesInRange` report a block as canonical, with confirmations, only when it is the epoch''s block at its height, so a block above the epoch''s tip or on another branch reports zero confirmations. `BlockDetail` by hash fails with `FAILED_PRECONDITION` and `EXPLORER_PRECONDITION_UNSATISFIED` when the Explorer views hold a different block at that height. Earlier releases accepted the pin on these methods without checking it. `MempoolSummaryRequest` no longer has an `at_epoch_id` field, because a mempool summary always reflects the current mempool. The server ignores the field when an older client still sends it. The native contract revision is now 17, because `confirmations`, `is_canonical`, and `at_epoch_id` change meaning in place, so upgrade zinder-ingest together with zinder-query and wallet-mode zinder-compat-lightwalletd.'
+time: 2026-11-29T08:22:13.361481197Z
+custom:
+    Bump: minor
+    PR: "792"
+    Upgrade: compatible
