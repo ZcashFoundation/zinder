@@ -5979,8 +5979,7 @@ mod tests {
 
     /// Builds a wallet from `blocks` under a one-hour lease on `clock`.
     fn build_under_controlled_lease(
-        directory: &TempDir,
-        target: ControlledTarget,
+        (directory, target): (&TempDir, ControlledTarget),
         (blocks, settled_index): (&[CanonicalBlockFacts], usize),
         options: crate::RocksDbWalletBuildOptions,
         (progress, clock): (&BuildProgress, &Arc<SteppedClock>),
@@ -6064,9 +6063,8 @@ mod tests {
     fn named_expiry(
         failure: Result<ControlledBuild, Box<dyn Error>>,
     ) -> Result<(&'static str, UnixTimestampMillis), Box<dyn Error>> {
-        let error = match failure {
-            Ok(_) => return Err("expected a named lease expiry, got a published store".into()),
-            Err(error) => error,
+        let Err(error) = failure else {
+            return Err("expected a named lease expiry, got a published store".into());
         };
         match error.downcast_ref::<RocksDbWalletError>() {
             Some(RocksDbWalletError::WalletProjectionBuildLeaseExpiredDuringPhase {
@@ -6096,8 +6094,7 @@ mod tests {
         let mut heartbeat = RecordingHeartbeat::new(&clock);
 
         let built = build_under_controlled_lease(
-            &directory,
-            target,
+            (&directory, target),
             (&multi_chunk_canonical_blocks(), 11),
             controlled_build_options(),
             (&progress, &clock),
@@ -6160,8 +6157,7 @@ mod tests {
         let mut heartbeat = RecordingHeartbeat::new(&clock);
 
         let failure = build_under_controlled_lease(
-            &directory,
-            target,
+            (&directory, target),
             (&multi_chunk_canonical_blocks(), 11),
             controlled_build_options(),
             (&progress, &clock),
@@ -6288,8 +6284,7 @@ mod tests {
         };
 
         let built = build_under_controlled_lease(
-            &directory,
-            target,
+            (&directory, target),
             (&many_output_canonical_blocks(24, 50), 20),
             options,
             (&progress, &clock),
@@ -6386,8 +6381,7 @@ mod tests {
             canonical_blocks_with_outputs(std::iter::once(8_000).chain(std::iter::repeat_n(1, 11)));
 
         let built = build_under_controlled_lease(
-            &directory,
-            target,
+            (&directory, target),
             (&blocks, 6),
             options,
             (&progress, &clock),
@@ -6485,8 +6479,9 @@ mod tests {
             ],
             "{target:?}"
         );
-        // The replay ran to its end before the build failed, and the failed
-        // build released exactly its own lease while it was still live.
+        // The replay ran to its end before the build failed. The failed build
+        // released its lease, so another owner may discard the store at a
+        // time the lease would still have been live.
         assert!(
             clock.now() > lease_after(BUILD_START, BUILD_LEASE),
             "{target:?}"
@@ -6699,7 +6694,7 @@ mod tests {
             let now = clock.now();
             if request.phase() == WalletBuildLeasePhase::BeforePromotion {
                 // Most of the renewed lease passes during the check.
-                source.arm(read, BUILD_LEASE - Duration::from_secs(1));
+                source.arm(read, BUILD_LEASE.saturating_sub(Duration::from_secs(1)));
             }
             let renew_until = lease_after(now, BUILD_LEASE);
             Ok(if renew_until > request.lease().expires_at() {
