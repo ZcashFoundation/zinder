@@ -51,6 +51,7 @@ validate_segmented_report() {
     and (.server_settings.wal_level == "replica" or .server_settings.wal_level == "logical")
     and .configuration.schema_version == 3
     and (.configuration.run_kind == "build" or .configuration.run_kind == "attach")
+    and (.configuration.build_recorded_at_unix_micros | type == "number" and . > 0)
     and (.configuration.max_segment_bytes > 0 and .configuration.max_segment_bytes <= 268435456)
     and .configuration.total_block_count == .fixture.block_count
     and (.configuration.bulk_block_count + .configuration.tip_follow_block_count) == .configuration.total_block_count
@@ -70,7 +71,6 @@ validate_segmented_report() {
         and .validation.first_height == .attached_build.build_first_height
         and .configuration.bulk_block_count == 0
         and .baseline_reports.rocksdb_build_report_sha256 == null
-        and .range_streaming == null
         and (.attached_build.attach_seconds | type == "number" and . >= 0)
       else false end
     )
@@ -121,14 +121,28 @@ validate_segmented_report() {
     )
     and (
       if .range_streaming != null then
-        (.validation.tip_height) as $tip
+        (if .attached_build != null then .attached_build.build_tip_height
+         else .validation.tip_height end) as $tip
         | (.range_streaming | range_streaming_consistent($tip))
+      else true end
+    )
+    and .streaming_comparison.postgres_cache_treatment == "warm-after-full-read"
+    and .streaming_comparison.postgres_client_cpu_limit_cores == .runtime_evidence.client_cpu_limit_cores
+    and .streaming_comparison.postgres_client_memory_limit_bytes == .runtime_evidence.client_memory_limit_bytes
+    and .build_comparison.preparation.postgres_client_cpu_limit_cores == .runtime_evidence.client_cpu_limit_cores
+    and .build_comparison.preparation.postgres_client_memory_limit_bytes == .runtime_evidence.client_memory_limit_bytes
+    and (
+      if .streaming_comparison.matched == true then
+        .streaming_comparison.rocksdb_cache_treatment == .streaming_comparison.postgres_cache_treatment
+        and .streaming_comparison.postgres_client_cpu_limit_cores == .streaming_comparison.rocksdb_cpu_limit_cores
+        and .streaming_comparison.postgres_client_memory_limit_bytes == .streaming_comparison.rocksdb_memory_limit_bytes
       else true end
     )
     and (
       if .adr0004_gate_evaluation.streaming_throughput_ratio_vs_rocksdb != null
         or .adr0004_gate_evaluation.streaming_throughput_gate_passed != null then
         .range_streaming != null
+        and .streaming_comparison.matched == true
         and .adr0004_gate_evaluation.streaming_output_digest_matches_rocksdb == true
         and (.adr0004_gate_evaluation.streaming_throughput_ratio_vs_rocksdb | type == "number" and . > 0)
         and .adr0004_gate_evaluation.streaming_throughput_gate_passed
@@ -145,14 +159,15 @@ validate_segmented_report() {
     and .timings.wallet_finalize_seconds <= .timings.finalize_seconds
     and (.durable_checkpoint_performed | type == "boolean")
     and (
-      if .footprint.retained_wal_bytes == null then
-        .footprint.total_storage_bytes_with_retained_wal == null
+      if .footprint.recovery_wal_bytes == null then
+        .footprint.total_storage_bytes_with_recovery_wal == null
       else
-        (.footprint.retained_wal_bytes | type == "number" and . >= 0)
-        and .footprint.total_storage_bytes_with_retained_wal
-          == (.footprint.total_storage_bytes + .footprint.retained_wal_bytes)
+        (.footprint.recovery_wal_bytes | type == "number" and . >= 0)
+        and .footprint.total_storage_bytes_with_recovery_wal
+          == (.footprint.total_storage_bytes + .footprint.recovery_wal_bytes)
       end
     )
+    and (.footprint.pg_wal_directory_bytes == null or (.footprint.pg_wal_directory_bytes | type == "number" and . >= 0))
     and (.preparation.block_prepare_concurrency | type == "number" and . >= 1)
     and .preparation.tree_hashing_workers == 1
     and (.preparation.commitment_tree_hashing | type == "boolean")
@@ -175,6 +190,8 @@ validate_segmented_report() {
       and (if .preparation.matched == true then
             (.preparation.missing_in_postgres | length == 0)
             and (.preparation.missing_in_rocksdb | length == 0)
+            and .preparation.postgres_client_cpu_limit_cores == .preparation.rocksdb_cpu_limit_cores
+            and .preparation.postgres_client_memory_limit_bytes == .preparation.rocksdb_memory_limit_bytes
           else true end))
     and close_to(
       .build_comparison.canonical_seconds + .build_comparison.wallet_seconds;
@@ -182,24 +199,48 @@ validate_segmented_report() {
     )
     and close_to(
       .build_comparison.combined_seconds;
-      .timings.bulk_build_seconds + .timings.fresh_validation_seconds + .timings.durable_checkpoint_seconds
+      .timings.bulk_build_seconds + .timings.durable_checkpoint_seconds
+    )
+    and close_to(
+      .build_comparison.excluded_postgres_fresh_validation_seconds;
+      .timings.fresh_validation_seconds
     )
     and close_to(
       .build_comparison.wallet_seconds;
       .timings.wallet_projection_seconds + .timings.wallet_copy_seconds + .timings.wallet_finalize_seconds
     )
     and (.size_comparison
-      | .gate_statistic == "combined-relations-plus-retained-wal-bytes"
+      | .gate_statistic == "combined-relations-plus-recovery-wal-bytes"
       and .wallet_comparison_provisional == true)
     and .size_comparison.total_bytes_without_wal == .footprint.total_storage_bytes
-    and .size_comparison.retained_wal_bytes == .footprint.retained_wal_bytes
-    and .size_comparison.total_bytes_with_retained_wal == .footprint.total_storage_bytes_with_retained_wal
+    and .size_comparison.recovery_wal_bytes == .footprint.recovery_wal_bytes
+    and .size_comparison.total_bytes_with_recovery_wal == .footprint.total_storage_bytes_with_recovery_wal
+    and .size_comparison.pg_wal_directory_bytes == .footprint.pg_wal_directory_bytes
     and .adr0004_gate_evaluation.build_gate_statistic == .build_comparison.gate_statistic
     and .adr0004_gate_evaluation.storage_gate_statistic == .size_comparison.gate_statistic
+    and .adr0004_gate_evaluation.build_time_gate_provisional == .build_comparison.wallet_comparison_provisional
+    and .adr0004_gate_evaluation.storage_size_gate_provisional == .size_comparison.wallet_comparison_provisional
+    and (
+      if .adr0004_gate_evaluation.all_baseline_gates_passed == true then
+        .adr0004_gate_evaluation.build_time_gate_provisional == false
+        and .adr0004_gate_evaluation.storage_size_gate_provisional == false
+      else true end
+    )
+    and (
+      if [.adr0004_gate_evaluation.build_time_ratio_vs_rocksdb, .adr0004_gate_evaluation.build_time_gate_passed,
+          .adr0004_gate_evaluation.storage_size_ratio_vs_rocksdb, .adr0004_gate_evaluation.storage_size_gate_passed]
+        | any(. != null) then
+        .durable_checkpoint_performed == true
+        and .attached_build == null
+        and .configuration.tip_follow_block_count == 0
+        and .configuration.bulk_block_count == .configuration.total_block_count
+      else true end
+    )
     and (
       if .adr0004_gate_evaluation.build_time_ratio_vs_rocksdb != null
         or .adr0004_gate_evaluation.build_time_gate_passed != null then
         .build_comparison.preparation.matched == true
+        and .build_comparison.rocksdb_canonical_publication_mode == "trusted-fresh"
         and (.adr0004_gate_evaluation.build_time_ratio_vs_rocksdb | type == "number" and . > 0)
         and .adr0004_gate_evaluation.build_time_ratio_vs_rocksdb == .build_comparison.combined_ratio
         and .adr0004_gate_evaluation.build_time_gate_passed
@@ -209,7 +250,7 @@ validate_segmented_report() {
     and (
       if .adr0004_gate_evaluation.storage_size_ratio_vs_rocksdb != null
         or .adr0004_gate_evaluation.storage_size_gate_passed != null then
-        .footprint.retained_wal_bytes != null
+        .footprint.recovery_wal_bytes != null
         and (.adr0004_gate_evaluation.storage_size_ratio_vs_rocksdb | type == "number" and . > 0)
         and .adr0004_gate_evaluation.storage_size_ratio_vs_rocksdb == .size_comparison.combined_ratio_with_wal
         and .adr0004_gate_evaluation.storage_size_gate_passed
@@ -265,19 +306,21 @@ validate_segmented_report() {
 }
 
 # Checks one segmented campaign as a whole: every trial ran the same RocksDB
-# baseline, PostgreSQL builds, and attach configurations from the same
-# fixtures, binary, images, and settings, without overlapping runs. A
-# PostgreSQL build reads its trial's RocksDB report, so the RocksDB baseline
-# runs first; the first PostgreSQL version built alternates between trials.
-# Prints the ADR-0004 Decision 7 gate values per trial.
+# baselines, PostgreSQL builds, and attach configurations from the same
+# fixtures, binary, images, settings, and resource envelopes, without
+# overlapping runs. Each PostgreSQL client gets the CPU and memory limits of
+# the RocksDB container, and the database and pooler run in their own fixed
+# envelopes. A PostgreSQL run reads its trial's RocksDB reports, so the
+# RocksDB baselines run first; the first PostgreSQL version built alternates
+# between trials. Every attach run streams its build's range at its reader
+# count, and every reader count runs both directly and through the pooler.
+# Prints each ADR-0004 Decision 7 gate's values and verdict.
 segmented_campaign_program='
   def immutable_image:
     type == "string"
     and test("(^sha256:|@sha256:)[0-9A-Fa-f]{64}$")
     and ((capture("sha256:(?<digest>[0-9A-Fa-f]{64})$").digest | test("^0+$")) | not);
-  def revision:
-    if .role == "rocksdb-streaming" then .report.software_revision
-    else .report.provenance.software_revision end;
+  def revision: .report.provenance.software_revision;
   def build_fixture_digest:
     if .role == "rocksdb-build" then .report.source.fixture_manifest_sha256
     elif .role == "rocksdb-streaming" then .report.fixture_manifest_digest_sha256
@@ -286,19 +329,34 @@ segmented_campaign_program='
   def major: .report.server_settings.server_version_number / 10000 | floor;
   def started: .report.provenance.run.started_at_unix_millis;
   def completed: .report.provenance.run.completed_at_unix_millis;
+  def stream_readers: .report.range_streaming.reader_count;
   def attach_config: [major, .report.configuration.reader_mode, .report.configuration.concurrent_readers];
+  def rocksdb_envelope: [.report.provenance.runner.cpu_limit_cores, .report.provenance.runner.memory_limit_bytes];
+  def client_envelope: [.report.runtime_evidence.client_cpu_limit_cores, .report.runtime_evidence.client_memory_limit_bytes];
+  def database_envelope: [.report.runtime_evidence.database_cpu_limit_cores, .report.runtime_evidence.database_memory_limit_bytes];
+  def pooler_envelope: [.report.runtime_evidence.pooler_cpu_limit_cores, .report.runtime_evidence.pooler_memory_limit_bytes];
+  def limited: all(.[]; type == "number" and . > 0);
+  def verdict(passed; provisional):
+    if any(.[]; passed == false) then "miss"
+    elif all(.[]; passed == true) | not then "unmeasured"
+    elif any(.[]; provisional) then "provisional-pass"
+    else "pass" end;
   def check(condition; message): if condition then empty else message end;
   def role_matches:
     if .role == "rocksdb-build" then
       .report.measurement_kind == "rocksdb-storage-lifecycle"
       and .report.report_format_version == 2
       and .report.source.family == "canonical-fixture"
+      and .report.resource_limits.canonical_publication_mode == "trusted-fresh"
       and .report.provenance.run.trial_id == .trial_id
     elif .role == "rocksdb-streaming" then
       .report.contract_identity == "rocksdb-compact-block-range"
       and .report.report_format_version == 5
       and .report.mode == "range-streaming"
       and .report.range_streaming != null
+      and .report.range_streaming_cache_treatment == "warm-after-full-read"
+      and .report.software_revision == .report.provenance.software_revision
+      and .report.provenance.run.trial_id == .trial_id
     elif .role == "postgres-build" then
       .report.configuration.run_kind == "build"
       and .report.configuration.tip_follow_block_count == 0
@@ -309,7 +367,7 @@ segmented_campaign_program='
     end;
   . as $entries
   | ($entries | map(select(.role | startswith("postgres")))) as $postgres
-  | ($entries | map(select(.role != "rocksdb-streaming"))) as $timed
+  | ($entries | map(select(.role | startswith("rocksdb")))) as $rocksdb
   | ($entries | map(.trial_id) | unique) as $trial_ids
   | [$trial_ids[] as $trial | {
       trial_id: $trial,
@@ -323,20 +381,41 @@ segmented_campaign_program='
       check(($entries | map(.sha256) | unique | length) == ($entries | length); "copied or byte-identical reports cannot be distinct evidence"),
       ($entries[] | select(role_matches | not) | "\(.path) is not a \(.role) report of trial \(.trial_id)"),
       check(($trial_ids | length) >= 3; "at least three trials are required; found \($trial_ids | length)"),
-      ($trials[] | select((.rocksdb_builds | length) != 1 or (.rocksdb_streams | length) != 1)
-        | "trial \(.trial_id) needs exactly one rocksdb-build and one rocksdb-streaming report"),
+      ($trials[] | select((.rocksdb_builds | length) != 1 or (.rocksdb_streams | length) == 0)
+        | "trial \(.trial_id) needs exactly one rocksdb-build and at least one rocksdb-streaming report"),
+      ($trials[] | select((.rocksdb_streams | map(stream_readers) | unique | length) != (.rocksdb_streams | length))
+        | "trial \(.trial_id) repeats a rocksdb-streaming reader count"),
       ($trials[] | select((.builds | map(major) | unique | length) != (.builds | length))
         | "trial \(.trial_id) has more than one postgres-build per PostgreSQL major version"),
       ($trials[] | select((.attaches | map(attach_config) | unique | length) != (.attaches | length))
         | "trial \(.trial_id) repeats an attach configuration"),
       check(($trials | map(.builds | map(major) | sort) | unique | length) == 1; "every trial must build the same PostgreSQL major versions"),
       check(($trials | map(.attaches | map(attach_config) | sort) | unique | length) == 1; "every trial must run the same attach configurations"),
+      check(($trials | map(.rocksdb_streams | map(stream_readers) | sort) | unique | length) == 1; "every trial must stream RocksDB at the same reader counts"),
+      check(($trials[0].attaches | length) > 0; "a campaign needs attach runs"),
+      ($trials[0].attaches | map(attach_config) | group_by([.[0], .[2]])[]
+        | select((map(.[1]) | sort) != ["direct", "pgbouncer-transaction"])
+        | "PostgreSQL \(.[0][0]) with \(.[0][2]) readers must run once directly and once through pgbouncer-transaction"),
       ($trials[] | . as $trial | .attaches[]
         | select((major) as $m | ($trial.builds | map(major) | index($m)) == null)
         | "\(.path) attaches to a PostgreSQL major version its trial did not build"),
+      ($trials[] | . as $trial | .attaches[] | (major) as $m
+        | select(.report.configuration.build_recorded_at_unix_micros
+          != ([$trial.builds[] | select(major == $m) | .report.configuration.build_recorded_at_unix_micros] | first))
+        | "\(.path) did not continue its trial PostgreSQL \($m) build"),
       check(([$entries[] | revision] | unique | length) == 1 and ($entries[0] | revision | type == "string" and test("^([0-9a-f]{40}|[0-9a-f]{64})$")); "every report must share one full software revision"),
-      check(([$timed[] | .report.provenance.image_reference] | unique | length) == 1 and ($timed[0].report.provenance.image_reference | immutable_image); "every report must share one immutable benchmark image"),
-      check(([$timed[] | [.report.provenance.runner.id, .report.provenance.runner.storage_class]] | unique | length) == 1 and ($timed[0].report.provenance.runner.id | type == "string"); "every report must share one runner and storage class"),
+      check(([$entries[] | .report.provenance.image_reference] | unique | length) == 1 and ($entries[0].report.provenance.image_reference | immutable_image); "every report must share one immutable benchmark image"),
+      check(([$entries[] | [.report.provenance.runner.id, .report.provenance.runner.storage_class]] | unique | length) == 1 and ($entries[0].report.provenance.runner.id | type == "string"); "every report must share one runner and storage class"),
+      check(([$rocksdb[] | rocksdb_envelope] | unique | length) == 1 and ($rocksdb[0] | rocksdb_envelope | limited); "every RocksDB report must record the same CPU and memory limits"),
+      ($postgres[] | select((client_envelope) != ($rocksdb[0] | rocksdb_envelope))
+        | "\(.path) gives the PostgreSQL client other CPU or memory limits than the RocksDB container"),
+      check(([$postgres[] | database_envelope] | unique | length) == 1 and ($postgres[0] | database_envelope | limited); "every PostgreSQL report must record the same database CPU and memory limits"),
+      check(([$postgres[] | select(.report.configuration.reader_mode == "pgbouncer-transaction") | pooler_envelope] | unique | length) <= 1
+        and all($postgres[] | select(.report.configuration.reader_mode == "pgbouncer-transaction"); pooler_envelope | limited);
+        "every pooled run must record the same pooler CPU and memory limits"),
+      check(([$entries[] | select(.role != "rocksdb-streaming") | .report.provenance.run.fixture_cache_policy] | unique | length) == 1
+        and (($entries | map(select(.role != "rocksdb-streaming")))[0].report.provenance.run.fixture_cache_policy | . == "warm" or . == "cold");
+        "the RocksDB build and every PostgreSQL run must record the same fixture cache policy"),
       check(([$entries[] | build_fixture_digest] | unique | length) == 1; "every build and attach must use the same build fixture"),
       check(([$entries[] | select(.role == "postgres-attach") | .report.fixture.digest_sha256] | unique | length) <= 1; "every attach must replay the same tip fixture"),
       ($postgres | group_by(major)[] | select(([.[] | .report.runtime_evidence.database_image_reference] | unique | length) != 1 or (.[0].report.runtime_evidence.database_image_reference | immutable_image | not))
@@ -351,28 +430,35 @@ segmented_campaign_program='
         | "\(.path) uses direct readers but records a pooler"),
       check(([$postgres[] | select(.report.configuration.reader_mode == "pgbouncer-transaction") | [.report.pooler_settings, .report.runtime_evidence.pooler_image_reference]] | unique | length) <= 1; "every pooled run must use the same pooler image and settings"),
       ($trials[] | . as $trial | .builds[]
-        | select(.report.baseline_reports.rocksdb_build_report_sha256 != ($trial.rocksdb_builds[0].sha256 // null)
-          or .report.baseline_reports.rocksdb_streaming_report_sha256 != ($trial.rocksdb_streams[0].sha256 // null))
-        | "\(.path) did not compare against its trial RocksDB baseline reports"),
+        | select(.report.baseline_reports.rocksdb_build_report_sha256 != ($trial.rocksdb_builds[0].sha256 // null))
+        | "\(.path) did not compare against its trial RocksDB build report"),
+      ($trials[] | . as $trial | ((.builds + .attaches)[] | select(.report.range_streaming != null))
+        | stream_readers as $readers
+        | select(.report.baseline_reports.rocksdb_streaming_report_sha256
+          != ([$trial.rocksdb_streams[] | select(stream_readers == $readers) | .sha256] | first))
+        | "\(.path) did not compare its streaming against its trial RocksDB streaming report at the same reader count"),
       ($entries[] | select(.role == "postgres-build"
           and (.report.adr0004_gate_evaluation.build_time_ratio_vs_rocksdb == null
-            or .report.adr0004_gate_evaluation.storage_size_ratio_vs_rocksdb == null
-            or .report.adr0004_gate_evaluation.streaming_throughput_ratio_vs_rocksdb == null))
-        | "\(.path) leaves a build, size, or streaming gate unmeasured"),
+            or .report.adr0004_gate_evaluation.storage_size_ratio_vs_rocksdb == null))
+        | "\(.path) leaves the build or size gate unmeasured"),
       ($entries[] | select(.role == "postgres-attach"
           and (.report.adr0004_gate_evaluation.tip_commit_latency_under_2s == null
             or .report.adr0004_gate_evaluation.tip_commit_p99_distinct_from_max != true
             or .report.configuration.concurrent_readers == 0))
         | "\(.path) needs readers, a measured commit gate, and at least 100 samples per tip phase"),
-      ($timed | sort_by(started) | . as $ordered | range(1; length) as $i
+      ($entries[] | select(.role == "postgres-attach"
+          and (.report.range_streaming.reader_count != .report.configuration.concurrent_readers
+            or .report.adr0004_gate_evaluation.streaming_throughput_ratio_vs_rocksdb == null))
+        | "\(.path) must stream its build range at its reader count against a matched RocksDB baseline"),
+      ($entries | sort_by(started) | . as $ordered | range(1; length) as $i
         | select(($ordered[$i] | started) < ($ordered[$i - 1] | completed))
         | "\($ordered[$i].path) overlaps the run before it"),
       ($trials[] | . as $trial | .attaches[] | (major) as $m
         | select(started < ([$trial.builds[] | select(major == $m) | completed] | max // 0))
         | "\(.path) started before its trial built PostgreSQL \($m)"),
-      ($trials[] | select((.rocksdb_builds | length) == 1) | . as $trial | .builds[]
-        | select(started < ($trial.rocksdb_builds[0] | completed))
-        | "\(.path) started before the RocksDB baseline of its trial finished"),
+      ($trials[] | . as $trial | (.builds + .attaches)[]
+        | select(started < ([$trial.rocksdb_builds[], $trial.rocksdb_streams[] | completed] | max // 0))
+        | "\(.path) started before the RocksDB baselines of its trial finished"),
       ([$trials[] | select((.builds | length) > 1) | {
           first_start: (.builds | map(started) | min),
           first_major: (.builds | min_by(started) | major)
@@ -386,19 +472,24 @@ segmented_campaign_program='
       builds: [$postgres | map(select(.role == "postgres-build")) | group_by(major)[] | {
         postgres_major: (.[0] | major),
         build_time_ratios: map(.report.adr0004_gate_evaluation.build_time_ratio_vs_rocksdb),
-        build_time_gate_passed: all(.[]; .report.adr0004_gate_evaluation.build_time_gate_passed == true),
+        canonical_build_time_ratios: map(.report.build_comparison.canonical_ratio),
+        build_time_verdict: (map(.report.adr0004_gate_evaluation)
+          | verdict(.build_time_gate_passed; .build_time_gate_provisional)),
         storage_size_ratios: map(.report.adr0004_gate_evaluation.storage_size_ratio_vs_rocksdb),
-        storage_size_gate_passed: all(.[]; .report.adr0004_gate_evaluation.storage_size_gate_passed == true),
-        streaming_throughput_ratios: map(.report.adr0004_gate_evaluation.streaming_throughput_ratio_vs_rocksdb),
-        streaming_throughput_gate_passed: all(.[]; .report.adr0004_gate_evaluation.streaming_throughput_gate_passed == true)
+        storage_size_verdict: (map(.report.adr0004_gate_evaluation)
+          | verdict(.storage_size_gate_passed; .storage_size_gate_provisional))
       }],
-      tip_commits: [$postgres | map(select(.role == "postgres-attach")) | group_by(attach_config)[] | {
+      attaches: [$postgres | map(select(.role == "postgres-attach")) | group_by(attach_config)[] | {
         postgres_major: (.[0] | major),
         reader_mode: .[0].report.configuration.reader_mode,
         concurrent_readers: .[0].report.configuration.concurrent_readers,
         max_commit_ms: map([.report.tip_follow.uncontended_commit_latencies_ms.max_ms, .report.tip_follow.contended_commit_latencies_ms.max_ms] | max),
         p99_commit_ms: map([.report.tip_follow.uncontended_commit_latencies_ms.p99_ms, .report.tip_follow.contended_commit_latencies_ms.p99_ms] | max),
-        tip_commit_gate_passed: all(.[]; .report.adr0004_gate_evaluation.tip_commit_latency_under_2s == true)
+        tip_commit_verdict: (map(.report.adr0004_gate_evaluation)
+          | verdict(.tip_commit_latency_under_2s; false)),
+        streaming_throughput_ratios: map(.report.adr0004_gate_evaluation.streaming_throughput_ratio_vs_rocksdb),
+        streaming_throughput_verdict: (map(.report.adr0004_gate_evaluation)
+          | verdict(.streaming_throughput_gate_passed; false))
       }]
     } end
 '
