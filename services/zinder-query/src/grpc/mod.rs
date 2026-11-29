@@ -49,7 +49,7 @@ pub fn status_from_query_error(error: &QueryError) -> Status {
     if let QueryError::Store(store_error) = error {
         return status_from_store_error(store_error);
     }
-    if let QueryError::CompactRangeTailChanged { settled_tip, .. } = error {
+    if let QueryError::CompactRangeEpochUnavailable { settled_tip, .. } = error {
         return status_with_reason_and_metadata(
             error.error_reason(),
             error.to_string(),
@@ -218,7 +218,7 @@ fn precondition_failure_details(error: &QueryError) -> ErrorDetails {
                 "requested chain epoch is not retained",
             )
         }
-        QueryError::CompactRangeTailChanged { chain_epoch_id, .. } => {
+        QueryError::CompactRangeEpochUnavailable { chain_epoch_id, .. } => {
             ErrorDetails::with_precondition_failure_violation(
                 "CHAIN_EPOCH_PIN_UNAVAILABLE",
                 format!("chain_epoch:{}", chain_epoch_id.value()),
@@ -253,7 +253,7 @@ mod tests {
             BlockHeight::new(30),
             zinder_core::BlockHash::from_bytes([0x5a; 32]),
         );
-        let status = status_from_query_error(&QueryError::CompactRangeTailChanged {
+        let status = status_from_query_error(&QueryError::CompactRangeEpochUnavailable {
             chain_epoch_id: zinder_core::ChainEpochId::new(7),
             settled_tip,
         });

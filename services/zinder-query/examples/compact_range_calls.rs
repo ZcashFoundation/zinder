@@ -22,6 +22,7 @@
 )]
 
 use std::{
+    hash::{DefaultHasher, Hasher as _},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -51,54 +52,31 @@ async fn main() -> eyre::Result<()> {
     let rounds: usize = args.next().map_or(Ok(5), |arg| arg.parse())?;
 
     let build_started = Instant::now();
-    let activations = sample_regtest_upgrade_activations();
-    let chain = with_note_commitments(
-        &ChainFixture::new(Network::ZcashRegtest).extend_blocks(block_count),
-        &activations,
-    )?;
-    let mut store = WalletServingStoreFixture::from_chain(&chain, &activations)?;
+    let served = ServedFixture::start(block_count).await?;
     let build_seconds = build_started.elapsed().as_secs_f64();
-    let (canonical, wallet) = store.take_readers()?;
-    let pair = Arc::new(WalletServingReadPair::new(
-        Arc::new(RocksDbCanonicalReader::new(canonical)?),
-        Arc::new(RocksDbWalletReader::new(wallet)),
-    )?);
-    let settled_tip = pair.chain_epoch().settled_tip_height.value();
-    let ingest = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
-    let ingest_control =
-        AdmittedIngestControl::connect(ingest.endpoint(), None, Network::ZcashRegtest).await?;
-    let adapter = WalletQueryGrpcAdapter::new(
-        WalletServingQuery::from_admitted_native_serving_pair(
-            WalletServingPairSlot::new(pair),
-            ingest_control,
-        ),
-        WalletEndpointMetadata::default(),
-    );
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let endpoint = format!("http://{}", listener.local_addr()?);
-    tokio::spawn(
-        Server::builder()
-            .add_service(adapter.into_server())
-            .serve_with_incoming(TcpListenerStream::new(listener)),
-    );
-    let mut client = WalletQueryClient::connect(endpoint).await?;
+    let settled_tip = served.settled_tip;
+    let mut client = WalletQueryClient::connect(served.endpoint.clone()).await?;
 
     // One unrecorded wide read warms the block cache for both shapes.
-    let (epoch, _, _) = read_range(&mut client, 1, block_count, None).await?;
+    let epoch = read_range(&mut client, 1, block_count, None, &mut Received::default()).await?;
     let mut wide = Vec::with_capacity(rounds);
     let mut bounded = Vec::with_capacity(rounds);
     let mut bounded_calls = 0_u32;
+    let mut received_bytes = 0;
     for _ in 0..rounds {
         let started = Instant::now();
-        let (_, blocks, _) = read_range(&mut client, 1, block_count, Some(epoch)).await?;
+        let mut wide_received = Received::default();
+        read_range(&mut client, 1, block_count, Some(epoch), &mut wide_received).await?;
         wide.push(started.elapsed());
-        expect_blocks(blocks, block_count)?;
 
         let started = Instant::now();
-        let (calls, blocks) = read_bounded(&mut client, block_count, epoch).await?;
-        bounded_calls = calls;
+        let mut bounded_received = Received::default();
+        bounded_calls =
+            read_bounded(&mut client, block_count, epoch, &mut bounded_received).await?;
         bounded.push(started.elapsed());
-        expect_blocks(blocks, block_count)?;
+
+        wide_received.expect_same(&bounded_received, block_count)?;
+        received_bytes = wide_received.bytes;
     }
 
     let wide_seconds = median_seconds(&mut wide);
@@ -113,6 +91,8 @@ async fn main() -> eyre::Result<()> {
         },
         "transport": "loopback gRPC, one client connection",
         "rounds": rounds,
+        "encoded_block_bytes_per_shape": received_bytes,
+        "same_blocks_and_bytes_in_both_shapes": true,
         "wide": {
             "calls": 1,
             "median_seconds": wide_seconds,
@@ -130,14 +110,101 @@ async fn main() -> eyre::Result<()> {
     Ok(())
 }
 
-/// Streams heights `start` through `end` in one call and returns the header
-/// epoch, the blocks received, and the encoded bytes of those blocks.
+/// A settled fixture served over loopback gRPC.
+struct ServedFixture {
+    endpoint: String,
+    settled_tip: u32,
+    _store: WalletServingStoreFixture,
+    _ingest: IngestControlFixture,
+}
+
+impl ServedFixture {
+    /// Builds `block_count` Regtest blocks with note commitments, settles
+    /// them, and serves them through the native gRPC adapter.
+    async fn start(block_count: u32) -> eyre::Result<Self> {
+        let activations = sample_regtest_upgrade_activations();
+        let chain = with_note_commitments(
+            &ChainFixture::new(Network::ZcashRegtest).extend_blocks(block_count),
+            &activations,
+        )?;
+        let mut store = WalletServingStoreFixture::from_chain(&chain, &activations)?;
+        let (canonical, wallet) = store.take_readers()?;
+        let pair = Arc::new(WalletServingReadPair::new(
+            Arc::new(RocksDbCanonicalReader::new(canonical)?),
+            Arc::new(RocksDbWalletReader::new(wallet)),
+        )?);
+        let settled_tip = pair.chain_epoch().settled_tip_height.value();
+        let ingest = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
+        let ingest_control =
+            AdmittedIngestControl::connect(ingest.endpoint(), None, Network::ZcashRegtest).await?;
+        let adapter = WalletQueryGrpcAdapter::new(
+            WalletServingQuery::from_admitted_native_serving_pair(
+                WalletServingPairSlot::new(pair),
+                ingest_control,
+            ),
+            WalletEndpointMetadata::default(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        tokio::spawn(
+            Server::builder()
+                .add_service(adapter.into_server())
+                .serve_with_incoming(TcpListenerStream::new(listener)),
+        );
+        Ok(Self {
+            endpoint,
+            settled_tip,
+            _store: store,
+            _ingest: ingest,
+        })
+    }
+}
+
+/// The blocks one request shape received: their count, encoded bytes, and
+/// an order-sensitive digest of those bytes.
+#[derive(Default)]
+struct Received {
+    blocks: u32,
+    bytes: usize,
+    digest: DefaultHasher,
+}
+
+impl Received {
+    fn record(&mut self, block: &wallet::CompactBlock) {
+        let encoded = prost::Message::encode_to_vec(block);
+        self.blocks += 1;
+        self.bytes += encoded.len();
+        self.digest.write(&encoded);
+    }
+
+    /// Fails unless both shapes received every requested block with the
+    /// same encoded bytes in the same order.
+    fn expect_same(&self, other: &Self, requested: u32) -> eyre::Result<()> {
+        if self.blocks != requested || other.blocks != requested {
+            return Err(eyre!(
+                "received {} and {} of {requested} blocks",
+                self.blocks,
+                other.blocks
+            ));
+        }
+        if self.bytes != other.bytes || self.digest.finish() != other.digest.finish() {
+            return Err(eyre!(
+                "the wide and bounded shapes returned different bytes"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Streams heights `start` through `end` in one call into `received` and
+/// returns the header epoch.
 async fn read_range(
     client: &mut Client,
     start: u32,
     end: u32,
     at_epoch_id: Option<u64>,
-) -> eyre::Result<(u64, u32, usize)> {
+    received: &mut Received,
+) -> eyre::Result<u64> {
     let mut chunks = client
         .compact_blocks_in_range(wallet::CompactBlocksInRangeRequest {
             start_height: start,
@@ -148,51 +215,39 @@ async fn read_range(
         .await?
         .into_inner();
     let mut epoch = None;
-    let mut blocks = 0;
-    let mut bytes = 0;
     while let Some(chunk) = chunks.next().await {
         match chunk?.body {
             Some(wallet::compact_blocks_in_range_chunk::Body::Header(view)) => {
                 epoch = view.chain_epoch.map(|epoch| epoch.chain_epoch_id);
             }
             Some(wallet::compact_blocks_in_range_chunk::Body::Item(block)) => {
-                blocks += 1;
-                bytes += prost::Message::encoded_len(&block);
+                received.record(&block);
             }
             None => return Err(eyre!("a chunk carried no body")),
         }
     }
-    let epoch = epoch.ok_or_else(|| eyre!("the range carried no header epoch"))?;
-    Ok((epoch, blocks, bytes))
+    epoch.ok_or_else(|| eyre!("the range carried no header epoch"))
 }
 
 /// Reads heights 1 through `block_count` in calls of at most the bounded
-/// width, pinned to `epoch`, and returns the calls made and blocks received.
+/// width, pinned to `epoch`, into `received`, and returns the calls made.
 async fn read_bounded(
     client: &mut Client,
     block_count: u32,
     epoch: u64,
-) -> eyre::Result<(u32, u32)> {
+    received: &mut Received,
+) -> eyre::Result<u32> {
     let mut calls = 0;
-    let mut blocks = 0;
     let mut start = 1;
     while start <= block_count {
         let end = start
             .saturating_add(DEFAULT_MAX_COMPACT_BLOCK_RANGE.get() - 1)
             .min(block_count);
-        blocks += read_range(client, start, end, Some(epoch)).await?.1;
+        read_range(client, start, end, Some(epoch), received).await?;
         calls += 1;
         start = end + 1;
     }
-    Ok((calls, blocks))
-}
-
-fn expect_blocks(received: u32, requested: u32) -> eyre::Result<()> {
-    if received == requested {
-        Ok(())
-    } else {
-        Err(eyre!("received {received} of {requested} blocks"))
-    }
+    Ok(calls)
 }
 
 fn median_seconds(samples: &mut [Duration]) -> f64 {

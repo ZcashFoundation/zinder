@@ -2523,14 +2523,17 @@ where
     ))
 }
 
-/// Reports `settled_tip` on an epoch failure that ends a compact range
-/// after its header, and checks the settled tip a server reports.
+/// Attaches `settled_tip` to a server or transport failure that ends a
+/// compact range after its header, and checks the settled tip a server
+/// reports.
 ///
 /// The header epoch's settled tip is the range's settlement cutoff: a server
 /// that reports another block breaks the contract. A server older than
 /// contract revision 17 reports none, and its pinned range ends only when
 /// its epoch leaves retention, after blocks of that epoch, so the same
-/// cutoff applies.
+/// cutoff applies. Any other failure, such as a dropped connection, keeps
+/// its cause inside [`IndexerError::CompactRangeInterrupted`]. A contract
+/// violation is left as it is, because the stream it ended is not trusted.
 fn settled_tip_error(error: IndexerError, settled_tip: BlockId) -> IndexerError {
     if matches!(error, IndexerError::ChainEpochPinUnavailable) {
         return IndexerError::CompactRangeEpochUnavailable { settled_tip };
@@ -2547,7 +2550,18 @@ fn settled_tip_error(error: IndexerError, settled_tip: BlockId) -> IndexerError 
             ),
         );
     }
-    error
+    if matches!(
+        error,
+        IndexerError::CompactRangeEpochUnavailable { .. }
+            | IndexerError::CompactRangeInterrupted { .. }
+            | IndexerError::MalformedResponse { .. }
+    ) {
+        return error;
+    }
+    IndexerError::CompactRangeInterrupted {
+        settled_tip,
+        cause: Box::new(error),
+    }
 }
 
 /// Records the pinned chain epoch from a stream's leading header.
@@ -4891,10 +4905,18 @@ mod tests {
             1,
             "a transport error is not followed by a completeness error"
         );
-        assert!(matches!(
-            decoded[0],
-            Err(IndexerError::ServiceUnavailable { .. })
-        ));
+        assert!(
+            matches!(
+                decoded.first(),
+                Some(Err(IndexerError::CompactRangeInterrupted { cause, .. }))
+                    if matches!(**cause, IndexerError::ServiceUnavailable { .. })
+            ),
+            "a transport error after the header carries the range's cutoff: {decoded:?}"
+        );
+        if let Some(Err(error)) = decoded.first() {
+            assert_eq!(error.retry_policy(), RetryPolicy::RetryWithBackoff);
+            assert!(error.compact_range_settled_tip().is_some());
+        }
     }
 
     #[test]

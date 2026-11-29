@@ -1140,9 +1140,15 @@ pub trait ChainIndex: Send + Sync + 'static {
     /// stream sent. A reorg can have replaced sent blocks above it, so keep
     /// only the sent blocks at or below the cutoff, discard the rest, and
     /// read every requested height you did not keep from a new snapshot.
-    /// After an early end that carries no cutoff, such as a dropped
-    /// connection, use the settled tip of the epoch the range was pinned to,
-    /// [`ChainEpoch::settled_tip_height`] of the snapshot that issued it.
+    /// Any other server or transport failure after the header, such as a
+    /// dropped connection, ends the stream with
+    /// [`IndexerError::CompactRangeInterrupted`], which carries the same
+    /// cutoff, so an unpinned call can resume as well;
+    /// [`IndexerError::compact_range_settled_tip`] reads it from either
+    /// error. Never substitute a newer epoch's settled tip, which can cover
+    /// heights a reorg replaced after the stream sent them. An error without
+    /// a cutoff means the range ended before its header or the server broke
+    /// the stream contract, so discard any blocks it sent.
     ///
     /// Wallets that combine the blocks with tree states or other reads
     /// should stream through a [`ChainSnapshot`] so every read shares the
