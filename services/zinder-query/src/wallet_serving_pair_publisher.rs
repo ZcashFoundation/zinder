@@ -4969,6 +4969,95 @@ mod tests {
         Ok(())
     }
 
+    /// A wide compact range whose client stops reading holds no serving pair.
+    ///
+    /// Epochs keep publishing while the range waits, its header epoch leaves
+    /// retention without staying pinned as a retired pair, and the range then
+    /// completes from later epochs: settled heights as stored, and the tail
+    /// above the header's settled tip checked against the header epoch.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stalled_wide_compact_range_holds_no_retired_pair()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const SETTLED_TIP: u32 = 40;
+        const RANGE_END: u32 = 44;
+
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let rendered_metrics = recorder.handle();
+        let _recorder_guard = metrics::set_default_local_recorder(&recorder);
+        let mut primaries =
+            AdvancingPrimaries::start_through(BlockHeight::new(SETTLED_TIP)).await?;
+        for _ in SETTLED_TIP..RANGE_END {
+            primaries.append_block()?;
+        }
+        let (mut publisher, slot) = primaries
+            .bootstrap_publisher(zinder_runtime::Readiness::default())
+            .await?;
+        let query = WalletServingQuery::from_serving_pair_slot(slot.clone())
+            .with_compact_block_stream_sub_read_bytes(1);
+        let opening_pair = Arc::downgrade(&slot.capture_ephemeral());
+
+        let mut stream = query
+            .ordered_compact_block_stream(
+                BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(RANGE_END)),
+                zinder_store::HeightOrder::Ascending,
+                None,
+            )
+            .await?;
+        let header = stream.chain_epoch;
+        assert_eq!(header.settled_tip_height, BlockHeight::new(SETTLED_TIP));
+        assert_eq!(header.visible_tip_height, BlockHeight::new(RANGE_END));
+        wait_until(|| stream.blocks.len() == crate::COMPACT_BLOCK_STREAM_CHANNEL_CAPACITY).await?;
+
+        for _ in 0..SECONDARY_GENERATION_COUNT {
+            let fence = primaries.append_block()?;
+            publisher.refresh_once().await?;
+            assert_eq!(
+                slot.capture_ephemeral().canonical_fence(),
+                fence,
+                "a stalled wide range must not delay publication"
+            );
+        }
+        age_out_retained_pairs(&mut publisher, 0);
+        publisher
+            .reap_retired_pairs(tokio::time::Instant::now())
+            .await;
+        assert_eq!(
+            gauge_sample(
+                &rendered_metrics.render(),
+                "zinder_wallet_serving_pair_publisher_pinned_retired_pairs"
+            ),
+            Some(0.0)
+        );
+        assert_eq!(
+            opening_pair.strong_count(),
+            0,
+            "the stalled range kept the pair it opened on"
+        );
+
+        let mut delivered = Vec::new();
+        while let Some(block) = stream.blocks.recv().await {
+            let block = block?;
+            delivered.push((block.height().value(), block.block_hash()));
+        }
+        let expected = (1..=RANGE_END)
+            .map(|height| {
+                let hash_byte = if height == 1 {
+                    0x11
+                } else {
+                    u8::try_from(height)?.wrapping_add(0x40)
+                };
+                Ok((height, BlockHash::from_bytes([hash_byte; 32])))
+            })
+            .collect::<Result<Vec<_>, std::num::TryFromIntError>>()?;
+        assert_eq!(delivered, expected);
+        assert_eq!(stream.chain_epoch, header);
+
+        drop(stream);
+        drop(publisher);
+        drop(slot);
+        primaries.shutdown().await
+    }
+
     /// Unspent-output reads that clients abandon or stop consuming never stop
     /// publication.
     ///
