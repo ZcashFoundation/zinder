@@ -1035,6 +1035,13 @@ fn tls_startup_errors_name_the_offending_field() -> eyre::Result<()> {
             "query.tls.cert_pem",
         ),
         (
+            &[
+                ("CERT_PEM", &cert),
+                ("KEY_PEM", "-----BEGIN malformed-secret-line"),
+            ],
+            "query.tls.key_pem: malformed PEM",
+        ),
+        (
             &[("CERT_PEM", &cert), ("KEY_PEM", &mismatched)],
             "query.tls.key_pem",
         ),

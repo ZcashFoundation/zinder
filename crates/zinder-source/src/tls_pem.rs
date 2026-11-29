@@ -4,6 +4,7 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
 
 /// PEM input that cannot supply the requested TLS material.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum PemError {
     /// The input contains no PEM certificate.
     #[error("contains no PEM certificate")]
@@ -12,13 +13,15 @@ pub enum PemError {
     #[error("contains no PEM private key")]
     NoPrivateKey,
     /// The PEM decoder rejected an entry.
-    #[error(transparent)]
-    Malformed(#[from] rustls_pki_types::pem::Error),
+    #[error("malformed PEM")]
+    Malformed,
 }
 
 /// Parses all certificates in PEM order and rejects an empty chain.
 pub fn parse_certificates(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, PemError> {
-    let certificates = CertificateDer::pem_slice_iter(pem).collect::<Result<Vec<_>, _>>()?;
+    let certificates = CertificateDer::pem_slice_iter(pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| PemError::Malformed)?;
     if certificates.is_empty() {
         return Err(PemError::NoCertificates);
     }
@@ -31,7 +34,8 @@ pub fn parse_private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>, PemError>
         if matches!(error, rustls_pki_types::pem::Error::NoItemsFound) {
             PemError::NoPrivateKey
         } else {
-            PemError::Malformed(error)
+            // The decoder can include input bytes in its diagnostic.
+            PemError::Malformed
         }
     })
 }
