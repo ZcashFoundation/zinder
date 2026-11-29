@@ -7,7 +7,7 @@ use zinder_core::{
 
 use crate::{
     ChainIndex, CompactBlockSyncCheckpoint, IndexStream, IndexerError, RemoteChainIndex,
-    RetryPolicy, remote::final_block_error,
+    RetryPolicy, remote::settled_tip_error,
 };
 
 /// Compact block and resume position delivered together by a range sync.
@@ -286,8 +286,8 @@ const fn settled_tip(epoch: ChainEpoch) -> BlockId {
 }
 
 fn range_error(error: IndexerError, epoch: ChainEpoch) -> IndexerError {
-    if matches!(error, IndexerError::CompactRangeTailChanged { .. }) {
-        return final_block_error(error, settled_tip(epoch));
+    if matches!(error, IndexerError::CompactRangeEpochUnavailable { .. }) {
+        return settled_tip_error(error, settled_tip(epoch));
     }
     error
 }

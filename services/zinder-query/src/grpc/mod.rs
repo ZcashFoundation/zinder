@@ -9,7 +9,7 @@ mod shutdown_stream;
 
 use tonic::Status;
 use tonic_types::{ErrorDetails, FieldViolation, PreconditionViolation};
-use zinder_proto::wire::{canonical_history_unavailable_status, encode_compact_range_final_block};
+use zinder_proto::wire::{canonical_history_unavailable_status, encode_compact_range_settled_tip};
 use zinder_proto::{BoundaryError, status_with_reason, status_with_reason_and_metadata};
 use zinder_runtime::RetryPushback;
 use zinder_source::SourceError;
@@ -49,12 +49,12 @@ pub fn status_from_query_error(error: &QueryError) -> Status {
     if let QueryError::Store(store_error) = error {
         return status_from_store_error(store_error);
     }
-    if let QueryError::CompactRangeTailChanged { final_block, .. } = error {
+    if let QueryError::CompactRangeTailChanged { settled_tip, .. } = error {
         return status_with_reason_and_metadata(
             error.error_reason(),
             error.to_string(),
             precondition_failure_details(error),
-            encode_compact_range_final_block(*final_block),
+            encode_compact_range_settled_tip(*settled_tip),
         );
     }
     if let QueryError::CanonicalHistoryUnavailable {
@@ -222,7 +222,7 @@ fn precondition_failure_details(error: &QueryError) -> ErrorDetails {
             ErrorDetails::with_precondition_failure_violation(
                 "CHAIN_EPOCH_PIN_UNAVAILABLE",
                 format!("chain_epoch:{}", chain_epoch_id.value()),
-                "a block above the epoch's settled tip changed; discard sent blocks above the final block",
+                "a block above the epoch's settled tip changed; keep sent blocks at or below the settled tip and read every other requested height again",
             )
         }
         QueryError::CanonicalHistoryUnavailable {
@@ -245,17 +245,17 @@ mod tests {
     use super::*;
 
     /// A changed compact-range tail travels as `CHAIN_EPOCH_PIN_UNAVAILABLE`
-    /// whose metadata names the final block.
+    /// whose metadata reports the header epoch's settled tip.
     #[test]
-    fn a_changed_compact_range_tail_names_its_final_block() -> Result<(), Box<dyn std::error::Error>>
+    fn a_changed_compact_range_tail_names_its_settled_tip() -> Result<(), Box<dyn std::error::Error>>
     {
-        let final_block = zinder_core::BlockId::new(
+        let settled_tip = zinder_core::BlockId::new(
             BlockHeight::new(30),
             zinder_core::BlockHash::from_bytes([0x5a; 32]),
         );
         let status = status_from_query_error(&QueryError::CompactRangeTailChanged {
             chain_epoch_id: zinder_core::ChainEpochId::new(7),
-            final_block,
+            settled_tip,
         });
 
         assert_eq!(status.code(), Code::FailedPrecondition);
@@ -264,8 +264,8 @@ mod tests {
             .ok_or("the status carries no ErrorInfo")?;
         assert_eq!(error_info.reason, "CHAIN_EPOCH_PIN_UNAVAILABLE");
         assert_eq!(
-            zinder_proto::wire::decode_compact_range_final_block(&error_info.metadata)?,
-            Some(final_block)
+            zinder_proto::wire::decode_compact_range_settled_tip(&error_info.metadata)?,
+            Some(settled_tip)
         );
         Ok(())
     }

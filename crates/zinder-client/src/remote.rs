@@ -372,7 +372,7 @@ impl RemoteChainIndex {
         &self,
         query: CompactRangeQuery,
     ) -> Result<IndexStream<CompactBlockArtifact>, IndexerError> {
-        let (at_epoch_id, final_block) = if let Some(at_epoch_id) = query.at_epoch_id {
+        let (at_epoch_id, settled_tip) = if let Some(at_epoch_id) = query.at_epoch_id {
             (
                 at_epoch_id,
                 self.settled_tip_block(Some(at_epoch_id)).await?,
@@ -398,7 +398,7 @@ impl RemoteChainIndex {
         let first = self.compact_block_range_request(first).await?;
         let index = self.clone();
         // A later request refused at its open ends the range after blocks of
-        // the pinned epoch, so it names the same final block.
+        // the pinned epoch, so it reports the same settled tip.
         let rest = futures_util::StreamExt::then(futures_util::stream::iter(bounds), move |next| {
             let index = index.clone();
             let next = request(next);
@@ -406,7 +406,7 @@ impl RemoteChainIndex {
                 index
                     .compact_block_range_request(next)
                     .await
-                    .map_err(|error| final_block_error(error, final_block))
+                    .map_err(|error| settled_tip_error(error, settled_tip))
             }
         });
         let blocks: IndexStream<CompactBlockArtifact> = Box::pin(futures_util::StreamExt::chain(
@@ -2448,10 +2448,10 @@ impl CompactBlockRangeStreamState {
     }
 
     /// Returns `error` with the header epoch's settled tip named as the
-    /// final block, when the stream ended after its header.
+    /// settlement cutoff, when the stream ended after its header.
     fn interrupted(&self, error: IndexerError) -> IndexerError {
         match self.chain_epoch {
-            Some(chain_epoch) => final_block_error(
+            Some(chain_epoch) => settled_tip_error(
                 error,
                 BlockId::new(chain_epoch.settled_tip_height, chain_epoch.settled_tip_hash),
             ),
@@ -2523,27 +2523,27 @@ where
     ))
 }
 
-/// Names `final_block` on an epoch failure that ends a compact range after
-/// its header, and checks the final block a server reports.
+/// Reports `settled_tip` on an epoch failure that ends a compact range
+/// after its header, and checks the settled tip a server reports.
 ///
-/// The header epoch's settled tip is the range's only final block: a server
-/// that names another one breaks the contract. A server older than contract
-/// revision 17 names none, and its pinned range ends only when its epoch
-/// leaves retention, after blocks of that epoch, so the settled tip is final
-/// there too.
-pub(super) fn final_block_error(error: IndexerError, final_block: BlockId) -> IndexerError {
+/// The header epoch's settled tip is the range's settlement cutoff: a server
+/// that reports another block breaks the contract. A server older than
+/// contract revision 17 reports none, and its pinned range ends only when
+/// its epoch leaves retention, after blocks of that epoch, so the same
+/// cutoff applies.
+pub(super) fn settled_tip_error(error: IndexerError, settled_tip: BlockId) -> IndexerError {
     if matches!(error, IndexerError::ChainEpochPinUnavailable) {
-        return IndexerError::CompactRangeTailChanged { final_block };
+        return IndexerError::CompactRangeEpochUnavailable { settled_tip };
     }
-    if let IndexerError::CompactRangeTailChanged { final_block: named } = &error
-        && *named != final_block
+    if let IndexerError::CompactRangeEpochUnavailable { settled_tip: named } = &error
+        && *named != settled_tip
     {
         return IndexerError::malformed(
-            "error_info.metadata.final_block",
+            "error_info.metadata.settled_tip",
             format!(
-                "the final block at height {} is not the range's settled tip at height {}",
+                "the reported settled tip at height {} is not the range's settled tip at height {}",
                 named.height.value(),
-                final_block.height.value()
+                settled_tip.height.value()
             ),
         );
     }

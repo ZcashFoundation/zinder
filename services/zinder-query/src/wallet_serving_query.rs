@@ -48,7 +48,7 @@ use crate::{
     TreeStateFrontiers, UpstreamNodeCapabilities, VisibleTipBlock, WalletQueryApi,
     WalletServingPairSlot, WalletServingReadPair,
     broadcast_byte_budget::BroadcastByteBudget,
-    compact_range_stream::{self, CompactRangeRead, CompactRangeRequest, RangeWidth},
+    compact_range_stream::{self, CompactRangeRead, CompactRangeRequest, RangeBinding},
     node_broadcast::EndpointVerifications,
     serving_read,
     tree_state_replay_limit::{
@@ -1264,7 +1264,7 @@ where
                     order,
                     self.compact_block_stream_sub_read_bytes,
                 ),
-                width: RangeWidth::Unbounded,
+                binding: RangeBinding::OpeningView,
                 at_epoch_id,
             },
             compact_range_stream::read_blocks,
@@ -1289,7 +1289,7 @@ where
                     order,
                     self.compact_block_stream_sub_read_bytes,
                 ),
-                width: RangeWidth::Bounded(DEFAULT_MAX_COMPACT_BLOCK_RANGE),
+                binding: RangeBinding::PinnedPair(DEFAULT_MAX_COMPACT_BLOCK_RANGE),
                 at_epoch_id,
             },
             move |pair, read| compact_range_stream::read_nullifiers(pair, read, selection),
@@ -3170,22 +3170,26 @@ mod compact_block_stream_tests {
 
     /// A native adapter over three blocks that serves one stream at once,
     /// whose stream reads keep at most `sub_read_bytes` each.
-    async fn one_stream_adapter(
-        sub_read_bytes: usize,
-    ) -> Result<
-        (
-            WalletQueryGrpcAdapter<NativeQuery>,
-            WalletServingStoreFixture,
-            IngestControlFixture,
-        ),
-        Box<dyn Error>,
-    > {
+    struct OneStreamAdapter {
+        adapter: WalletQueryGrpcAdapter<NativeQuery>,
+        /// Counts the canonical reads the adapter's streams issue.
+        reader: Arc<crate::observed_canonical_reader::ObservedCanonicalReader>,
+        _store: WalletServingStoreFixture,
+        _ingest: IngestControlFixture,
+    }
+
+    async fn one_stream_adapter(sub_read_bytes: usize) -> Result<OneStreamAdapter, Box<dyn Error>> {
         let activations = sample_regtest_upgrade_activations();
         let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(3);
         let mut store = WalletServingStoreFixture::from_chain(&chain, &activations)?;
         let (canonical, wallet) = store.take_readers()?;
+        let reader = Arc::new(
+            crate::observed_canonical_reader::ObservedCanonicalReader::new(
+                RocksDbCanonicalReader::new(canonical)?,
+            ),
+        );
         let slot = WalletServingPairSlot::new(Arc::new(WalletServingReadPair::new(
-            Arc::new(RocksDbCanonicalReader::new(canonical)?),
+            Arc::<crate::observed_canonical_reader::ObservedCanonicalReader>::clone(&reader),
             Arc::new(RocksDbWalletReader::new(wallet)),
         )?));
         let ingest_fixture = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
@@ -3196,7 +3200,12 @@ mod compact_block_stream_tests {
         query.compact_block_stream_sub_read_bytes = sub_read_bytes;
         let adapter = WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default())
             .with_max_concurrent_compact_block_streams(NonZeroU32::MIN);
-        Ok((adapter, store, ingest_fixture))
+        Ok(OneStreamAdapter {
+            adapter,
+            reader,
+            _store: store,
+            _ingest: ingest_fixture,
+        })
     }
 
     fn range_request(end_height: u32) -> Request<wallet::CompactBlocksInRangeRequest> {
@@ -3260,23 +3269,22 @@ mod compact_block_stream_tests {
     }
 
     async fn cancel_a_stream_while_its_first_read_waits() -> Result<(), Box<dyn Error>> {
-        let (adapter, _store, _ingest) =
-            one_stream_adapter(crate::COMPACT_BLOCK_STREAM_SUB_READ_BYTES).await?;
+        let fixture = one_stream_adapter(crate::COMPACT_BLOCK_STREAM_SUB_READ_BYTES).await?;
+        let adapter = &fixture.adapter;
         let held_pool = HeldBlockingPool::hold().await?;
 
         let cancelled = tokio::time::timeout(
             Duration::from_millis(100),
-            WalletQueryService::compact_blocks_in_range(&adapter, range_request(3)),
+            WalletQueryService::compact_blocks_in_range(adapter, range_request(3)),
         )
         .await;
         assert!(cancelled.is_err(), "the stream opened without reading");
         let competing =
-            WalletQueryService::compact_nullifiers_in_range(&adapter, nullifier_request(1, 3))
-                .await;
+            WalletQueryService::compact_nullifiers_in_range(adapter, nullifier_request(1, 3)).await;
         assert!(matches!(competing, Err(status) if status.code() == Code::ResourceExhausted));
 
         held_pool.release().await?;
-        wait_for_free_slot(&adapter).await
+        wait_for_free_slot(adapter).await
     }
 
     /// A stream the client drops while its next read waits on the blocking
@@ -3288,22 +3296,32 @@ mod compact_block_stream_tests {
     }
 
     async fn drop_a_stream_while_its_next_read_waits() -> Result<(), Box<dyn Error>> {
-        let (adapter, _store, _ingest) = one_stream_adapter(1).await?;
-        let mut stream = WalletQueryService::compact_blocks_in_range(&adapter, range_request(3))
+        let fixture = one_stream_adapter(1).await?;
+        let adapter = &fixture.adapter;
+        let mut stream = WalletQueryService::compact_blocks_in_range(adapter, range_request(3))
             .await?
             .into_inner();
+        assert_eq!(fixture.reader.reads(), 1, "only the first page was read");
         // Held before the stream's task runs, so its second read queues.
         let held_pool = HeldBlockingPool::hold().await?;
         for _ in 0..2 {
             stream.next().await.ok_or("the stream ended early")??;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // The second read is issued once the counter moves; the held blocking
+        // thread keeps it from running.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while fixture.reader.reads() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .map_err(|_| "the stream never issued its second read")?;
 
         drop(stream);
-        assert_slot_taken(&adapter).await?;
+        assert_slot_taken(adapter).await?;
 
         held_pool.release().await?;
-        wait_for_free_slot(&adapter).await
+        wait_for_free_slot(adapter).await
     }
 
     fn query_over(
@@ -3527,7 +3545,11 @@ mod compact_block_stream_tests {
                 assert_orchard_projection(block, expected)?;
             }
             assert!(stream.next().await.is_none());
-            assert_eq!(self.reader.reads() - reads, self.expected_reads(start, end));
+            assert_eq!(
+                self.reader.reads() - reads,
+                start.abs_diff(end) as usize + 1,
+                "a pinned nullifier scan reads one page per block and no tail hashes"
+            );
             Ok(())
         }
     }
@@ -3608,6 +3630,47 @@ mod compact_block_stream_tests {
         );
         scan.assert_nullifier_range(1, 4).await?;
         scan.assert_nullifier_range(4, 1).await
+    }
+
+    #[test]
+    fn revoked_native_nullifier_stream_ends_after_partial_delivery() -> Result<(), Box<dyn Error>> {
+        use tonic_types::StatusExt as _;
+        one_blocking_thread_runtime()?.block_on(async {
+            let scan = NativeCompactScan::new(true).await?;
+            let mut stream = WalletQueryService::compact_nullifiers_in_range(
+                &scan.adapter,
+                nullifier_request(4, 1),
+            )
+            .await?
+            .into_inner();
+            let held_pool = HeldBlockingPool::hold().await?;
+            assert!(matches!(
+                stream.next().await.ok_or("missing chain view")??.body,
+                Some(wallet::compact_nullifiers_in_range_chunk::Body::Header(_))
+            ));
+            let Some(wallet::compact_nullifiers_in_range_chunk::Body::Block(first)) =
+                stream.next().await.ok_or("missing first block")??.body
+            else {
+                return Err("expected first nullifier block".into());
+            };
+            assert_eq!(first.height, 4);
+            assert_slot_taken(&scan.adapter).await?;
+            assert!(scan.pair.revoke_reads());
+            held_pool.release().await?;
+            let error = stream
+                .next()
+                .await
+                .ok_or("missing terminal status")?
+                .err()
+                .ok_or("revoked stream continued")?;
+            let details = error.get_error_details();
+            assert_eq!(
+                details.error_info().map(|error| error.reason.as_str()),
+                Some(zinder_proto::v1::ops::ErrorReason::ChainEpochPinUnavailable.as_str_name())
+            );
+            assert!(stream.next().await.is_none());
+            Ok(())
+        })
     }
 
     /// A serving pair over `chain` through `through`, settled at `settled`.
@@ -3705,23 +3768,23 @@ mod compact_block_stream_tests {
 
             let (delivered, failure) = drain_stream(&mut stream).await;
             assert_eq!(delivered, chain_identities(&chain, 1..=last_delivered));
-            assert_tail_changed(failure, header)?;
+            assert_tail_changed(failure.as_ref(), header)?;
         }
         Ok(())
     }
 
-    /// Asserts that a range ended with its header epoch's settled tip named
-    /// as the final block.
+    /// Asserts that a range ended with its header epoch's settled tip
+    /// reported as the cutoff.
     fn assert_tail_changed(
-        failure: Option<QueryError>,
+        failure: Option<&QueryError>,
         header: zinder_core::ChainEpoch,
     ) -> Result<(), Box<dyn Error>> {
         match failure {
             Some(QueryError::CompactRangeTailChanged {
                 chain_epoch_id,
-                final_block,
-            }) if chain_epoch_id == header.id
-                && final_block
+                settled_tip,
+            }) if *chain_epoch_id == header.id
+                && *settled_tip
                     == zinder_core::BlockId::new(
                         header.settled_tip_height,
                         header.settled_tip_hash,
@@ -3733,22 +3796,26 @@ mod compact_block_stream_tests {
         }
     }
 
-    /// A reorg that replaces tail blocks a range already sent ends the range
-    /// at the next changed block, naming the header's settled tip as final.
-    ///
-    /// Keeping the sent blocks at or below that height and reading the rest
-    /// from the current epoch yields the replacement branch alone, although
-    /// the range had sent blocks of the replaced one.
-    #[tokio::test]
-    async fn rewinding_to_the_final_block_discards_replaced_blocks_already_sent()
-    -> Result<(), Box<dyn Error>> {
-        let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(40);
-        let forked = chain.fork_at(BlockHeight::new(14))?.extend_blocks(27);
-        let (_opening_store, opening) = settled_pair(&chain, 40, 10)?;
-        let (_replacement_store, replacement) = settled_pair(&forked, 40, 10)?;
+    /// A range of heights 1 through 40 read across one publication, and what
+    /// it sent before it ended.
+    struct RangeAcrossPublication {
+        query: WalletServingQuery<()>,
+        header: zinder_core::ChainEpoch,
+        sent: Vec<zinder_core::BlockId>,
+        failure: Option<QueryError>,
+    }
+
+    /// Streams heights 1 through 40 from `opening` in pages of at most
+    /// `page_bytes`, publishes `replacement` once the stream has read as far
+    /// ahead as its channel allows, and drains the stream.
+    async fn stream_across_publication(
+        opening: Arc<WalletServingReadPair>,
+        replacement: Arc<WalletServingReadPair>,
+        page_bytes: usize,
+    ) -> Result<RangeAcrossPublication, Box<dyn Error>> {
         let slot = WalletServingPairSlot::new(opening);
         let query = WalletServingQuery::from_serving_pair_slot(slot.clone())
-            .with_compact_block_stream_sub_read_bytes(1);
+            .with_compact_block_stream_sub_read_bytes(page_bytes);
         let mut stream = query
             .ordered_compact_block_stream(
                 BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(40)),
@@ -3759,46 +3826,164 @@ mod compact_block_stream_tests {
         let header = stream.chain_epoch;
         wait_for_full_channel(&stream).await?;
         slot.publish_for_test(replacement);
+        let (sent, failure) = drain_stream(&mut stream).await;
+        Ok(RangeAcrossPublication {
+            query,
+            header,
+            sent,
+            failure,
+        })
+    }
 
-        let (delivered, failure) = drain_stream(&mut stream).await;
-        let last_sent = u32::try_from(delivered.len())?;
+    impl RangeAcrossPublication {
+        /// Resumes as the range contract says: keeps the sent blocks at or
+        /// below the header's settled tip and reads every other requested
+        /// height from the current epoch.
+        async fn resume(self) -> Result<Vec<zinder_core::BlockId>, Box<dyn Error>> {
+            let cutoff = self.header.settled_tip_height;
+            let mut kept: Vec<_> = self
+                .sent
+                .into_iter()
+                .filter(|block| block.height <= cutoff)
+                .collect();
+            let first_unkept = kept.last().map_or(1, |block| block.height.value() + 1);
+            let mut rest = self
+                .query
+                .ordered_compact_block_stream(
+                    BlockHeightRange::inclusive(
+                        BlockHeight::new(first_unkept),
+                        BlockHeight::new(40),
+                    ),
+                    zinder_store::HeightOrder::Ascending,
+                    None,
+                )
+                .await?;
+            let (read_again, failure) = drain_stream(&mut rest).await;
+            if let Some(failure) = failure {
+                return Err(format!("the resumed range ended with {failure:?}").into());
+            }
+            kept.extend(read_again);
+            Ok(kept)
+        }
+    }
+
+    /// A reorg that replaces tail blocks a range already sent ends the range
+    /// at the next changed block, reporting the header's settled tip.
+    ///
+    /// Keeping the sent blocks at or below that height and reading the rest
+    /// from the current epoch yields the replacement branch alone, although
+    /// the range had sent blocks of the replaced one.
+    #[tokio::test]
+    async fn rewinding_to_the_settled_tip_discards_replaced_blocks_already_sent()
+    -> Result<(), Box<dyn Error>> {
+        let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(40);
+        let forked = chain.fork_at(BlockHeight::new(14))?.extend_blocks(27);
+        let (_opening_store, opening) = settled_pair(&chain, 40, 10)?;
+        let (_replacement_store, replacement) = settled_pair(&forked, 40, 10)?;
+
+        let range = stream_across_publication(opening, replacement, 1).await?;
+        let last_sent = u32::try_from(range.sent.len())?;
         assert!(
             last_sent >= 16,
             "the reorg must replace blocks the range already sent"
         );
-        assert_eq!(delivered, chain_identities(&chain, 1..=last_sent));
+        assert_eq!(range.sent, chain_identities(&chain, 1..=last_sent));
         assert_ne!(
             chain_identities(&chain, 14..=16),
             chain_identities(&forked, 14..=16),
             "the fork replaces heights the range already sent"
         );
-        assert_tail_changed(failure, header)?;
-
-        let final_height = header.settled_tip_height.value();
-        let mut rewound: Vec<_> = delivered
-            .into_iter()
-            .filter(|block| block.height.value() <= final_height)
-            .collect();
-        let mut rest = query
-            .ordered_compact_block_stream(
-                BlockHeightRange::inclusive(
-                    BlockHeight::new(final_height + 1),
-                    BlockHeight::new(40),
-                ),
-                zinder_store::HeightOrder::Ascending,
-                None,
-            )
-            .await?;
-        let (read_again, failure) = drain_stream(&mut rest).await;
-        assert!(failure.is_none(), "unexpected end {failure:?}");
-        rewound.extend(read_again);
-        assert_eq!(rewound, chain_identities(&forked, 1..=40));
+        assert_tail_changed(range.failure.as_ref(), range.header)?;
+        assert_eq!(range.resume().await?, chain_identities(&forked, 1..=40));
         Ok(())
     }
 
-    /// A range reads past the revocation of the pair it opened on, because
-    /// it holds no pair between reads, and the blocks it reads from the
-    /// newer pair still match its header epoch.
+    /// Returns a page budget whose first page of `heights` holds between 4
+    /// and 14 blocks on `pair`.
+    async fn multi_block_page_bytes(
+        pair: &WalletServingReadPair,
+        heights: BlockHeightRange,
+    ) -> Result<usize, Box<dyn Error>> {
+        for page_bytes in [128, 256, 512, 1_024, 2_048, 4_096, 8_192, 16_384] {
+            let page = pair
+                .canonical()
+                .compact_blocks_in_range_up_to(
+                    heights,
+                    zinder_store::HeightOrder::Ascending,
+                    page_bytes,
+                )
+                .await?;
+            if (4..=14).contains(&page.len()) {
+                return Ok(page_bytes);
+            }
+        }
+        Err("no page budget holds between 4 and 14 fixture blocks".into())
+    }
+
+    /// A page with a changed block anywhere in it is refused whole.
+    ///
+    /// The pages hold several blocks, the first tail page starts at height
+    /// 31, and the replacement forks at height 33, so heights 31 and 32
+    /// still match but are not sent: the range ends after the settled
+    /// prefix it read from the newer epoch.
+    #[tokio::test]
+    async fn a_changed_block_inside_a_multi_block_page_refuses_the_page()
+    -> Result<(), Box<dyn Error>> {
+        let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(40);
+        let forked = chain.fork_at(BlockHeight::new(33))?.extend_blocks(8);
+        let (_opening_store, opening) = settled_pair(&chain, 40, 30)?;
+        let (_replacement_store, replacement) = settled_pair(&forked, 40, 30)?;
+        let page_bytes = multi_block_page_bytes(
+            &opening,
+            BlockHeightRange::inclusive(BlockHeight::new(31), BlockHeight::new(40)),
+        )
+        .await?;
+
+        let range = stream_across_publication(opening, replacement, page_bytes).await?;
+        assert_eq!(range.sent, chain_identities(&chain, 1..=30));
+        assert_eq!(
+            chain_identities(&chain, 31..=32),
+            chain_identities(&forked, 31..=32),
+            "the refused page starts with blocks that still match"
+        );
+        assert_tail_changed(range.failure.as_ref(), range.header)?;
+        assert_eq!(range.resume().await?, chain_identities(&forked, 1..=40));
+        Ok(())
+    }
+
+    /// Settlement that advances during a range does not move its cutoff.
+    ///
+    /// Heights above the header's settled tip are still checked against the
+    /// header epoch, so a reorg the newer epoch already settled ends the
+    /// range at the header's settled tip.
+    #[tokio::test]
+    async fn settlement_advancing_mid_stream_keeps_the_header_cutoff() -> Result<(), Box<dyn Error>>
+    {
+        let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(40);
+        let (_opening_store, opening) = settled_pair(&chain, 40, 10)?;
+        let (_settled_store, settled) = settled_pair(&chain, 40, 30)?;
+        let range = stream_across_publication(opening, settled, 1).await?;
+        assert!(
+            range.failure.is_none(),
+            "unexpected end {:?}",
+            range.failure
+        );
+        assert_eq!(range.sent, chain_identities(&chain, 1..=40));
+
+        let forked = chain.fork_at(BlockHeight::new(25))?.extend_blocks(16);
+        let (_opening_store, opening) = settled_pair(&chain, 40, 10)?;
+        let (_reorged_store, reorged) = settled_pair(&forked, 40, 30)?;
+        let range = stream_across_publication(opening, reorged, 1).await?;
+        assert_eq!(range.header.settled_tip_height, BlockHeight::new(10));
+        assert_tail_changed(range.failure.as_ref(), range.header)?;
+        assert!(range.sent.len() < 25);
+        assert_eq!(range.resume().await?, chain_identities(&forked, 1..=40));
+        Ok(())
+    }
+
+    /// A compact-block range reads past the revocation of the pair it opened
+    /// on, because it holds no pair between reads, and the blocks it reads
+    /// from the newer pair still match its header epoch.
     #[tokio::test]
     async fn a_range_outlives_the_revocation_of_its_opening_pair() -> Result<(), Box<dyn Error>> {
         let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(41);
@@ -3811,16 +3996,7 @@ mod compact_block_stream_tests {
         let mut blocks = query
             .ordered_compact_block_stream(range, zinder_store::HeightOrder::Ascending, None)
             .await?;
-        let mut nullifiers = query
-            .compact_nullifier_stream(
-                range,
-                zinder_store::HeightOrder::Descending,
-                Vec::new(),
-                None,
-            )
-            .await?;
         wait_for_full_channel(&blocks).await?;
-        wait_for_full_channel(&nullifiers).await?;
         slot.publish_for_test(extended);
         assert!(opening.revoke_reads());
         assert_eq!(
@@ -3829,13 +4005,45 @@ mod compact_block_stream_tests {
             "a waiting range held the pair it opened on"
         );
 
-        let expected = chain_identities(&chain, 1..=40);
         let (ascending, failure) = drain_stream(&mut blocks).await;
         assert!(failure.is_none(), "unexpected end {failure:?}");
-        assert_eq!(ascending, expected);
-        let (descending, failure) = drain_stream(&mut nullifiers).await;
+        assert_eq!(ascending, chain_identities(&chain, 1..=40));
+        Ok(())
+    }
+
+    /// A nullifier scan pinned to an epoch reads every page from that
+    /// epoch's pair, so it finishes on the epoch's branch after a reorg
+    /// replaces blocks above the settled tip.
+    #[tokio::test]
+    async fn a_pinned_nullifier_scan_finishes_at_its_epoch_after_a_reorg()
+    -> Result<(), Box<dyn Error>> {
+        let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(40);
+        let forked = chain.fork_at(BlockHeight::new(14))?.extend_blocks(27);
+        let (_opening_store, opening) = settled_pair(&chain, 40, 10)?;
+        let (_replacement_store, replacement) = settled_pair(&forked, 40, 10)?;
+        let pinned = opening.chain_epoch();
+        let slot = WalletServingPairSlot::new(opening);
+        let query = WalletServingQuery::from_serving_pair_slot(slot.clone())
+            .with_compact_block_stream_sub_read_bytes(1);
+        let mut nullifiers = query
+            .compact_nullifier_stream(
+                BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(40)),
+                zinder_store::HeightOrder::Ascending,
+                Vec::new(),
+                Some(pinned.id),
+            )
+            .await?;
+        wait_for_full_channel(&nullifiers).await?;
+        slot.publish_for_test(replacement);
+
+        let (scanned, failure) = drain_stream(&mut nullifiers).await;
         assert!(failure.is_none(), "unexpected end {failure:?}");
-        assert_eq!(descending.into_iter().rev().collect::<Vec<_>>(), expected);
+        assert_eq!(nullifiers.chain_epoch, pinned);
+        assert_eq!(scanned, chain_identities(&chain, 1..=40));
+        assert_ne!(
+            chain_identities(&chain, 14..=40),
+            chain_identities(&forked, 14..=40)
+        );
         Ok(())
     }
 

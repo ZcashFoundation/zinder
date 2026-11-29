@@ -1329,23 +1329,23 @@ pub enum QueryError {
         chain_epoch_id: ChainEpochId,
     },
 
-    /// A compact range met a requested block above its header epoch's
+    /// A compact-block range met requested blocks above its header epoch's
     /// settled tip that the current chain no longer holds.
     ///
-    /// `final_block` is that settled tip. Every later epoch keeps it and the
-    /// blocks below it, so blocks the range sent at or below it are final,
-    /// and blocks it sent above it may belong to a replaced branch. It
-    /// travels as `CHAIN_EPOCH_PIN_UNAVAILABLE` with the final block in
-    /// `ErrorInfo` metadata.
+    /// `settled_tip` is the header epoch's settlement cutoff, not the last
+    /// block the range sent. Every later epoch keeps it and every block below
+    /// it, while blocks the range sent above it may belong to a replaced
+    /// branch. It travels as `CHAIN_EPOCH_PIN_UNAVAILABLE` with the settled
+    /// tip in `ErrorInfo` metadata.
     #[error(
-        "chain epoch {chain_epoch_id:?} no longer matches the current chain above final height {}",
-        final_block.height.value()
+        "chain epoch {chain_epoch_id:?} no longer matches the current chain above its settled height {}",
+        settled_tip.height.value()
     )]
     CompactRangeTailChanged {
         /// Header epoch of the range.
         chain_epoch_id: ChainEpochId,
         /// Header epoch's settled tip.
-        final_block: BlockId,
+        settled_tip: BlockId,
     },
 
     /// The store's retained canonical history starts after a checkpoint, so a

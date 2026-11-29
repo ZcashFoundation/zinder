@@ -506,10 +506,12 @@ impl<'a, I: ChainIndex + ?Sized> ChainSnapshot<'a, I> {
     /// Streams compact blocks from the captured canonical epoch.
     ///
     /// The blocks share the snapshot's epoch with every other read on it.
-    /// On an endpoint that serves wide ranges, one call covers a whole
-    /// first sync and keeps reading after
-    /// the snapshot's epoch leaves retention. Stream errors follow
-    /// [`ChainIndex::compact_blocks_in_range`].
+    /// On an endpoint that serves wide
+    /// ranges, one call covers a whole first sync and keeps reading after
+    /// the snapshot's epoch leaves retention. The snapshot's
+    /// [`ChainEpoch::settled_tip_height`] is the range's settlement cutoff
+    /// when the stream ends early, including on a dropped connection. Stream
+    /// errors follow [`ChainIndex::compact_blocks_in_range`].
     ///
     /// # Examples
     ///
@@ -1152,13 +1154,15 @@ pub trait ChainIndex: Send + Sync + 'static {
     /// A wide stream reads blocks at or below its epoch's settled tip from
     /// later epochs, because they never change, and checks every block above
     /// it against its epoch. It ends with
-    /// [`IndexerError::CompactRangeTailChanged`] when a block above the
-    /// settled tip changed. That error names the settled tip as the final
-    /// block. A reorg can also have replaced blocks the stream already sent
-    /// above it, so keep only the sent blocks at or below the final block,
-    /// discard the rest, and read every other requested height from a new
-    /// snapshot. Resume the same way after any other early end, using the
-    /// snapshot's settled tip.
+    /// [`IndexerError::CompactRangeEpochUnavailable`] when a block above the
+    /// settled tip changed. That error reports the epoch's settled tip as a
+    /// settlement cutoff, which can lie above or below every block the
+    /// stream sent. A reorg can have replaced sent blocks above it, so keep
+    /// only the sent blocks at or below the cutoff, discard the rest, and
+    /// read every requested height you did not keep from a new snapshot.
+    /// After an early end that carries no cutoff, such as a dropped
+    /// connection, use the settled tip of the epoch the range was pinned to,
+    /// [`ChainEpoch::settled_tip_height`] of the snapshot that issued it.
     ///
     /// Wallets that combine the blocks with tree states or other reads
     /// should stream through a [`ChainSnapshot`] so every read shares the

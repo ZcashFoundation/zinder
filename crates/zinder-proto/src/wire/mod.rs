@@ -17,7 +17,7 @@ pub const CHAIN_EVENT_FAMILY_HEADER: &str = "zinder-chain-event-family";
 mod activation_schedule;
 mod canonical_store_damaged;
 mod canonical_writer_fence;
-mod compact_range_final_block;
+mod compact_range_settled_tip;
 mod explorer_field_path;
 mod privacy_shape;
 mod reorg_window_exceeded;
@@ -31,10 +31,10 @@ pub use activation_schedule::{
 };
 pub use canonical_store_damaged::{canonical_store_damaged_detail, canonical_store_damaged_pool};
 pub use canonical_writer_fence::canonical_writer_fence_message;
-pub use compact_range_final_block::{
-    COMPACT_RANGE_FINAL_BLOCK_HASH_KEY, COMPACT_RANGE_FINAL_HEIGHT_KEY,
-    CompactRangeFinalBlockError, decode_compact_range_final_block,
-    encode_compact_range_final_block,
+pub use compact_range_settled_tip::{
+    COMPACT_RANGE_SETTLED_TIP_HASH_KEY, COMPACT_RANGE_SETTLED_TIP_HEIGHT_KEY,
+    CompactRangeSettledTipError, decode_compact_range_settled_tip,
+    encode_compact_range_settled_tip,
 };
 pub use explorer_field_path::{
     OVERVIEW_MEMPOOL_EVENTS_FIELD_PATH, OVERVIEW_MEMPOOL_FIELD_PATH,

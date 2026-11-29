@@ -1,13 +1,18 @@
 //! Native compact ranges bound to the chain view they open on.
 //!
-//! A range opens on one admitted serving pair. That pair fixes the header
-//! epoch, whose settled tip splits the range into settled heights, which
-//! ingest never replaces, and a tail above them. Before the opening pair is
+//! A range opens on one admitted serving pair, which fixes the header epoch.
+//! A [`RangeBinding::OpeningView`] range, as `CompactBlocksInRange` streams,
+//! then splits at that epoch's settled tip into settled heights, which ingest
+//! never replaces, and a tail above them. Before the opening pair is
 //! released, the stream records the hash it served at every requested tail
 //! height. Each later read captures the current pair without retaining it:
 //! settled blocks are the same in every later epoch, and a tail block is sent
-//! only when it matches its recorded hash. A stream therefore never holds a
+//! only when it matches its recorded hash. Such a stream never holds a
 //! serving pair while it waits for its client ([ADR-0003] decision 8).
+//!
+//! A [`RangeBinding::PinnedPair`] range, as `CompactNullifiersInRange`
+//! streams, reads every page from the pair it opened on, so it answers its
+//! epoch exactly until the publisher revokes reads on that pair.
 //!
 //! [ADR-0003]: https://github.com/ZcashFoundation/zinder/blob/main/docs/adrs/0003-epoch-bound-reads-and-storage-roles.md
 
@@ -37,33 +42,46 @@ pub(crate) struct CompactRangeRequest {
     pub(crate) operation: &'static str,
     /// Heights, order, and per-read byte budget.
     pub(crate) read: CompactRangeRead,
-    /// How many heights the request may name.
-    pub(crate) width: RangeWidth,
+    /// How many heights the request may name and which pair answers each
+    /// later page.
+    pub(crate) binding: RangeBinding,
     /// Epoch the range must open on, or `None` for the current one.
     pub(crate) at_epoch_id: Option<ChainEpochId>,
 }
 
-/// How many heights one compact range may name.
+/// How a compact range reads the pages after its first one, and how many
+/// heights it may name.
 #[derive(Clone, Copy)]
-pub(crate) enum RangeWidth {
+pub(crate) enum RangeBinding {
     /// At most this many heights, refused with
-    /// [`QueryError::BlockRangeTooLarge`] beyond it.
-    Bounded(NonZeroU32),
-    /// Any width; retained history and the visible tip bound the range.
-    Unbounded,
+    /// [`QueryError::BlockRangeTooLarge`] beyond it, every page read from
+    /// the pair the range opened on.
+    PinnedPair(NonZeroU32),
+    /// Any width that retained history and the visible tip allow, later
+    /// pages read from the current pair and checked against the opening
+    /// view.
+    OpeningView,
 }
 
-impl RangeWidth {
+impl RangeBinding {
     fn validate(self, range: BlockHeightRange) -> Result<(), QueryError> {
         match self {
-            Self::Bounded(max_blocks) => validate_block_range(range, max_blocks),
-            Self::Unbounded if range.start > range.end => Err(QueryError::InvalidBlockRange {
+            Self::PinnedPair(max_blocks) => validate_block_range(range, max_blocks),
+            Self::OpeningView if range.start > range.end => Err(QueryError::InvalidBlockRange {
                 start_height: range.start,
                 end_height: range.end,
             }),
-            Self::Unbounded => Ok(()),
+            Self::OpeningView => Ok(()),
         }
     }
+}
+
+/// What a range keeps after its first page to read the rest.
+enum Opened {
+    /// The pair the range opened on, which answers every later page.
+    Pair(Arc<WalletServingReadPair>),
+    /// The opening view the current pair must match.
+    View(OpeningView),
 }
 
 #[derive(Clone, Copy)]
@@ -189,12 +207,12 @@ impl OpeningView {
         self.chain_epoch.settled_tip_height
     }
 
-    /// The error that ends a range this view can no longer answer, naming
-    /// the settled tip as the final block.
+    /// The error that ends a range this view can no longer answer,
+    /// reporting the view's settled tip as the cutoff.
     const fn tail_changed(&self) -> QueryError {
         QueryError::CompactRangeTailChanged {
             chain_epoch_id: self.chain_epoch.id,
-            final_block: BlockId::new(
+            settled_tip: BlockId::new(
                 self.chain_epoch.settled_tip_height,
                 self.chain_epoch.settled_tip_hash,
             ),
@@ -262,13 +280,13 @@ where
     let CompactRangeRequest {
         operation,
         read: first,
-        width,
+        binding,
         at_epoch_id,
     } = request;
     let requested_blocks = Some(first.range.into_iter().len());
     let stream_slot = CompactBlockStreamSlot::current();
     serving_read::record(operation, requested_blocks, async {
-        width.validate(first.range)?;
+        binding.validate(first.range)?;
         let first_read_slot = stream_slot.clone();
         let first_pair_slot = slot.clone();
         // Keep admission until the first storage read ends even if the RPC
@@ -280,30 +298,48 @@ where
                 serving_read::read_at(pin, move |pair| async move {
                     let chain_epoch = WalletServingQuery::<()>::chain_epoch(&pair, at_epoch_id)?;
                     let page = read_page(Arc::clone(&pair), first).await?;
-                    let opening = OpeningView::capture(&pair, chain_epoch, first.range).await?;
-                    Ok((opening, page))
+                    let opened = match binding {
+                        RangeBinding::PinnedPair(_) => Opened::Pair(pair),
+                        RangeBinding::OpeningView => Opened::View(
+                            OpeningView::capture(&pair, chain_epoch, first.range).await?,
+                        ),
+                    };
+                    Ok((chain_epoch, page, opened))
                 })
                 .await
             }
             .in_current_span(),
         );
-        let (opening, page) =
+        let (chain_epoch, page, opened) =
             first_read
                 .await
                 .map_err(|error| QueryError::BlockingTaskFailed {
                     reason: error.to_string(),
                 })??;
-        let chain_epoch = opening.chain_epoch;
         let (blocks, receiver) = mpsc::channel(COMPACT_BLOCK_STREAM_CHANNEL_CAPACITY);
-        let continuation = Continuation {
-            slot,
-            opening,
-            read_page,
-        };
         tokio::spawn(
             async move {
                 let _stream_slot = stream_slot;
-                continuation.drive(first, page, blocks).await;
+                match opened {
+                    Opened::Pair(pair) => {
+                        PinnedContinuation {
+                            slot,
+                            pair,
+                            read_page,
+                        }
+                        .drive(first, page, blocks)
+                        .await;
+                    }
+                    Opened::View(opening) => {
+                        Continuation {
+                            slot,
+                            opening,
+                            read_page,
+                        }
+                        .drive(first, page, blocks)
+                        .await;
+                    }
+                }
             }
             .in_current_span(),
         );
@@ -315,7 +351,78 @@ where
     .await
 }
 
-/// Reads the rest of a range after its first page.
+/// Reads the rest of a pinned range from the pair it opened on.
+struct PinnedContinuation<Read> {
+    slot: WalletServingPairSlot,
+    pair: Arc<WalletServingReadPair>,
+    read_page: Read,
+}
+
+impl<Read> PinnedContinuation<Read> {
+    async fn drive<Block, PageFuture>(
+        self,
+        mut read: CompactRangeRead,
+        mut page: CompactRangePage<Block>,
+        blocks: mpsc::Sender<Result<Block, QueryError>>,
+    ) where
+        Block: Send + 'static,
+        Read: Fn(Arc<WalletServingReadPair>, CompactRangeRead) -> PageFuture + Copy + Send + Sync,
+        PageFuture: Future<Output = Result<CompactRangePage<Block>, QueryError>> + Send,
+    {
+        let Self {
+            slot,
+            mut pair,
+            read_page,
+        } = self;
+        let chain_epoch_id = pair.canonical_fence().chain_epoch_id();
+        loop {
+            let next = page.last_height.and_then(|last| read.after(last));
+            let sent = tokio::select! {
+                biased;
+                () = pair.reads_revoked() => return fail_revoked_pair(pair, &blocks).await,
+                sent = send_page(&blocks, page.blocks) => sent,
+            };
+            let Some(next) = next.filter(|_| sent) else {
+                return;
+            };
+            if pair.are_reads_revoked() {
+                return fail_revoked_pair(pair, &blocks).await;
+            }
+            read = next;
+            let next_page = serving_read::read_pair(
+                &slot,
+                pair,
+                Some(chain_epoch_id),
+                move |pair| async move {
+                    let page = read_page(Arc::clone(&pair), read).await?;
+                    Ok((pair, page))
+                },
+            )
+            .await;
+            match next_page {
+                Ok((read_pair, read_page)) => {
+                    pair = read_pair;
+                    page = read_page;
+                }
+                Err(error) => {
+                    let _ = blocks.send(Err(error)).await;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+async fn fail_revoked_pair<Block>(
+    pair: Arc<WalletServingReadPair>,
+    blocks: &mpsc::Sender<Result<Block, QueryError>>,
+) {
+    let error = pair.revoked_read_error();
+    drop(pair);
+    let _ = blocks.send(Err(error)).await;
+}
+
+/// Reads the rest of an opening-view range from the current pair.
 struct Continuation<Read> {
     slot: WalletServingPairSlot,
     opening: OpeningView,
