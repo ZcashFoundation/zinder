@@ -71,6 +71,18 @@ const READER_DATABASE_URL_ENV: &str = "ZINDER_TEST_POSTGRES_READER_DATABASE_URL"
 
 const REGTEST_BLOCK_1: &str =
     include_str!("../../../zinder-ingest/tests/fixtures/z3-regtest-block-1.json");
+/// Mainnet block whose transaction at index 3 is a fully shielded Sapling
+/// transfer: one spend, two outputs, and no transparent inputs.
+const SAPLING_TRANSFER_BLOCK: &str = include_str!(
+    "../../../zinder-ingest/tests/fixtures/zcash-mainnet-sapling-spend-block-419202.json"
+);
+const SAPLING_TRANSFER_INDEX: usize = 3;
+/// Offset of the first spend's nullifier in that version 4 transaction.
+///
+/// The header, version group, empty transparent counts, lock time, expiry,
+/// value balance, spend count, and the spend's value commitment and anchor
+/// come before it.
+const SAPLING_TRANSFER_NULLIFIER_OFFSET: usize = 4 + 4 + 1 + 1 + 4 + 4 + 8 + 1 + 32 + 32;
 const SERIALIZED_HEADER_PARENT_OFFSET: usize = 4;
 const SERIALIZED_HEADER_PARENT_END: usize = SERIALIZED_HEADER_PARENT_OFFSET + 32;
 const COINBASE_HEIGHT_OPCODE_OFFSET: usize = 1_534;
@@ -90,6 +102,17 @@ fn write_segmented_regtest_fixture(block_count: u32) -> Result<TempDir> {
 pub(super) fn regtest_chain_blocks(
     block_count: u32,
     spend_heights: &[u32],
+) -> Result<Vec<SourceBlock>> {
+    regtest_chain_blocks_with_sapling_transfers(block_count, spend_heights, &[])
+}
+
+/// Builds the chain [`regtest_chain_blocks`] builds; each block in
+/// `sapling_heights` also carries its own copy of the Mainnet Sapling
+/// transfer, adding two Sapling note commitments.
+pub(super) fn regtest_chain_blocks_with_sapling_transfers(
+    block_count: u32,
+    spend_heights: &[u32],
+    sapling_heights: &[u32],
 ) -> Result<Vec<SourceBlock>> {
     let fixture: Value = serde_json::from_str(REGTEST_BLOCK_1)?;
     let raw_block_bytes = hex::decode(
@@ -113,6 +136,9 @@ pub(super) fn regtest_chain_blocks(
                 .get(&BlockHeight::new(height_num - 1))
                 .ok_or_else(|| eyre!("missing prior block for coinbase spend"))?;
             block_bytes = with_coinbase_spends(&block_bytes, below)?;
+        }
+        if sapling_heights.contains(&height_num) {
+            block_bytes = with_sapling_transfer(&block_bytes, height_num)?;
         }
         let height = BlockHeight::new(height_num);
         let block = SourceBlock::from_raw_block_bytes(Network::ZcashRegtest, height, block_bytes)?;
@@ -138,6 +164,34 @@ fn with_coinbase_spends(block_bytes: &[u8], below: &SourceBlock) -> Result<Vec<u
     block
         .transactions
         .extend([Arc::new(spend), Arc::new(descendant)]);
+    Ok(block.zcash_serialize_to_vec()?)
+}
+
+/// Appends a copy of the Mainnet Sapling transfer whose nullifier is tagged
+/// with `height`, so every copy has its own transaction ID and nullifier.
+fn with_sapling_transfer(block_bytes: &[u8], height: u32) -> Result<Vec<u8>> {
+    let fixture: Value = serde_json::from_str(SAPLING_TRANSFER_BLOCK)?;
+    let source_block = Block::zcash_deserialize(
+        hex::decode(
+            fixture
+                .get("raw_block_hex")
+                .and_then(Value::as_str)
+                .ok_or_else(|| eyre!("Sapling fixture raw_block_hex must be a string"))?,
+        )?
+        .as_slice(),
+    )?;
+    let transfer = source_block
+        .transactions
+        .get(SAPLING_TRANSFER_INDEX)
+        .ok_or_else(|| eyre!("Sapling fixture lacks its shielded transfer"))?;
+    let mut transfer_bytes = transfer.zcash_serialize_to_vec()?;
+    let tag = transfer_bytes
+        .get_mut(SAPLING_TRANSFER_NULLIFIER_OFFSET..SAPLING_TRANSFER_NULLIFIER_OFFSET + 4)
+        .ok_or_else(|| eyre!("Sapling transfer is shorter than its first nullifier"))?;
+    tag.copy_from_slice(&height.to_le_bytes());
+    let tagged = Transaction::zcash_deserialize(transfer_bytes.as_slice())?;
+    let mut block = Block::zcash_deserialize(block_bytes)?;
+    block.transactions.push(Arc::new(tagged));
     Ok(block.zcash_serialize_to_vec()?)
 }
 

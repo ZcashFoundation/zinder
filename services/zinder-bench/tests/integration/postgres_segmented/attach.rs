@@ -6,6 +6,7 @@ use std::{num::NonZeroU32, path::Path};
 use async_trait::async_trait;
 use eyre::{Result, eyre};
 use tempfile::{TempDir, tempdir};
+use zebra_chain::{block::Block, serialization::ZcashDeserializeInto};
 use zinder_bench::{
     canonical_fixture_replay::capture_canonical_fixture_replay_plan,
     fixture::{CapturedBlockId, CapturedSubtreeRoot, FixtureManifest, SubtreeRootSet},
@@ -26,17 +27,20 @@ use zinder_core::{
     CommitmentTreeFrontiers, Network, NetworkUpgradeActivations, ShieldedProtocol,
 };
 use zinder_source::{NodeCapabilities, NodeSource, SourceBlock, SourceError};
-use zinder_testkit::sample_regtest_upgrade_activations;
+use zinder_testkit::{frontier_from_note_commitments, sample_regtest_upgrade_activations};
 
 use super::{
     assert_report_validator_accepts, bare_report_inputs, fixture_compact_block_oracle,
-    regtest_chain_blocks, write_fixture_dir_with_subtree_roots,
+    regtest_chain_blocks_with_sapling_transfers, write_fixture_dir_with_subtree_roots,
 };
 
 const DATABASE_URL_ENV: &str = "ZINDER_TEST_POSTGRES_DATABASE_URL";
 const READER_DATABASE_URL_ENV: &str = "ZINDER_TEST_POSTGRES_READER_DATABASE_URL";
 const POOLER_ADMIN_DATABASE_URL_ENV: &str = "ZINDER_TEST_POSTGRES_POOLER_ADMIN_DATABASE_URL";
 const BUILD_BLOCKS: usize = 6;
+/// Heights that carry a Sapling transfer: one inside the build, so the build
+/// stores a nonempty frontier at its tip, and one the attach run appends.
+const SAPLING_TRANSFER_HEIGHTS: [u32; 2] = [5, 8];
 /// First height an attach run streams; its range ends at the build tip.
 const ATTACH_STREAMING_START: BlockHeight = BlockHeight::new(2);
 
@@ -83,24 +87,30 @@ impl NodeSource for CheckpointSource {
     }
 }
 
+/// The fixtures and expected trees one attach test runs against.
+///
 /// A build fixture (heights 1 to 6), a tip fixture (7 to 12) with its replay
-/// plan, and the whole chain as one fixture for its sequence digest.
+/// plan, the whole chain as one fixture for its sequence digest, and the
+/// commitment-tree checkpoint after every block from the build tip.
 struct AttachFixtures {
     build: TempDir,
     tip: TempDir,
     chain: TempDir,
+    checkpoints: Vec<CommitmentTreeCheckpoint>,
 }
 
 async fn write_attach_fixtures() -> Result<AttachFixtures> {
     // Height 7 spends the coinbase created at height 6, so the attach run
     // must find that output in the wallet state it reloaded.
-    let blocks = regtest_chain_blocks(12, &[4, 7])?;
+    let blocks =
+        regtest_chain_blocks_with_sapling_transfers(12, &[4, 7], &SAPLING_TRANSFER_HEIGHTS)?;
     let activations = sample_regtest_upgrade_activations();
     let (build_blocks, tip_blocks) = blocks.split_at(BUILD_BLOCKS);
     let fixtures = AttachFixtures {
         build: tempdir()?,
         tip: tempdir()?,
         chain: tempdir()?,
+        checkpoints: checkpoints_from_build_tip(&blocks)?,
     };
     for (directory, fixture_blocks) in [
         (fixtures.build.path(), build_blocks),
@@ -118,8 +128,9 @@ async fn write_attach_fixtures() -> Result<AttachFixtures> {
         checkpoints: [build_blocks.last(), tip_blocks.last()]
             .into_iter()
             .flatten()
-            .map(empty_tree_checkpoint)
-            .collect::<Result<_>>()?,
+            .filter_map(|block| fixtures.checkpoint_at(block.height))
+            .cloned()
+            .collect(),
     };
     capture_canonical_fixture_replay_plan(fixtures.tip.path(), &source, &activations).await?;
     Ok(fixtures)
@@ -143,19 +154,47 @@ fn subtree_roots_before_the_chain() -> SubtreeRootSet {
     }
 }
 
-/// The synthetic blocks carry no shielded outputs, so every active pool's
-/// tree is empty at every height.
-fn empty_tree_checkpoint(block: &SourceBlock) -> Result<CommitmentTreeCheckpoint> {
-    let frontiers = CommitmentTreeFrontiers::from_validated_parts(
-        Some(CommitmentTreeFrontier::empty(ShieldedProtocol::Sapling)),
-        Some(CommitmentTreeFrontier::empty(ShieldedProtocol::Orchard)),
-        None,
-    )?;
-    Ok(CommitmentTreeCheckpoint::new(
-        BlockId::new(block.height, block.hash),
-        block.block_time_seconds,
-        frontiers,
-    ))
+/// Derives the checkpoint after every block from the build tip.
+///
+/// Each block's Sapling note commitments, decoded from its raw bytes, append
+/// to an empty tree. Only the Sapling transfers add commitments, and the
+/// Orchard tree stays empty.
+fn checkpoints_from_build_tip(blocks: &[SourceBlock]) -> Result<Vec<CommitmentTreeCheckpoint>> {
+    let mut sapling_commitments = Vec::new();
+    let mut checkpoints = Vec::new();
+    for block in blocks {
+        let parsed: Block = block.raw_block_bytes.as_slice().zcash_deserialize_into()?;
+        for transaction in &parsed.transactions {
+            for commitment in transaction.sapling_note_commitments() {
+                sapling_commitments.push(commitment.to_bytes());
+            }
+        }
+        if block.height < BlockHeight::new(u32::try_from(BUILD_BLOCKS)?) {
+            continue;
+        }
+        let frontiers = CommitmentTreeFrontiers::from_validated_parts(
+            Some(frontier_from_note_commitments(
+                ShieldedProtocol::Sapling,
+                &sapling_commitments,
+            )?),
+            Some(CommitmentTreeFrontier::empty(ShieldedProtocol::Orchard)),
+            None,
+        )?;
+        checkpoints.push(CommitmentTreeCheckpoint::new(
+            BlockId::new(block.height, block.hash),
+            block.block_time_seconds,
+            frontiers,
+        ));
+    }
+    Ok(checkpoints)
+}
+
+impl AttachFixtures {
+    fn checkpoint_at(&self, height: BlockHeight) -> Option<&CommitmentTreeCheckpoint> {
+        self.checkpoints
+            .iter()
+            .find(|checkpoint| checkpoint.block_id.height == height)
+    }
 }
 
 fn segmented_config(
@@ -296,6 +335,7 @@ async fn attach_continues_a_completed_build_without_rebuilding() -> Result<()> {
         fixture_compact_block_oracle(fixtures.chain.path(), build_range).await?
     );
     assert_reloaded_output_was_spent(&database_url, schema).await?;
+    assert_persisted_frontiers_match(&fixtures, &database_url, schema).await?;
 
     let reused = run_postgres_segmented_benchmark(attach_config(
         &fixtures,
@@ -511,6 +551,67 @@ async fn assert_build_tables_frozen(
         autovacuum_off.is_empty(),
         "tables that keep the build's autovacuum setting: {autovacuum_off:?}"
     );
+    Ok(())
+}
+
+/// The build stored a nonempty Sapling frontier at its tip, and the attach
+/// run, seeded from it, persisted at every tip block the tree sizes and
+/// frontiers derived independently from the raw blocks.
+async fn assert_persisted_frontiers_match(
+    fixtures: &AttachFixtures,
+    database_url: &str,
+    schema: &str,
+) -> Result<()> {
+    let conn = connect_postgres(database_url, "reading attached tree-state checkpoints").await?;
+    let rows = conn
+        .client
+        .query(
+            &format!(
+                "SELECT height, sapling_tree_size, orchard_tree_size,
+                        sapling_frontier, orchard_frontier
+                 FROM {schema}.tree_state_checkpoint
+                 WHERE height >= {BUILD_BLOCKS} ORDER BY height"
+            ),
+            &[],
+        )
+        .await?;
+    close_postgres(conn).await?;
+    assert_eq!(rows.len(), fixtures.checkpoints.len());
+    for (row, expected) in rows.iter().zip(&fixtures.checkpoints) {
+        let sizes = expected.tip_metadata();
+        let frontier_bytes = |frontier: Option<&CommitmentTreeFrontier>| {
+            frontier.map(|stored| stored.final_state_bytes().to_vec())
+        };
+        assert_eq!(
+            row.get::<_, i64>(0),
+            i64::from(expected.block_id.height.value())
+        );
+        assert_eq!(
+            (row.get::<_, i64>(1), row.get::<_, i64>(2)),
+            (
+                i64::from(sizes.sapling_commitment_tree_size),
+                i64::from(sizes.orchard_commitment_tree_size)
+            ),
+            "tree sizes at height {}",
+            expected.block_id.height.value()
+        );
+        assert_eq!(
+            row.get::<_, Option<Vec<u8>>>(3),
+            frontier_bytes(expected.frontiers.sapling()),
+            "Sapling frontier at height {}",
+            expected.block_id.height.value()
+        );
+        assert_eq!(
+            row.get::<_, Option<Vec<u8>>>(4),
+            frontier_bytes(expected.frontiers.orchard())
+        );
+    }
+    let sapling_sizes: Vec<u32> = fixtures
+        .checkpoints
+        .iter()
+        .map(|checkpoint| checkpoint.tip_metadata().sapling_commitment_tree_size)
+        .collect();
+    assert_eq!(sapling_sizes, [2, 2, 4, 4, 4, 4, 4]);
     Ok(())
 }
 
