@@ -5804,19 +5804,29 @@ mod tests {
     const COLD_VALIDATION_LEASE: Duration = Duration::from_hours(1);
     const COLD_VALIDATION_START: UnixTimestampMillis = UnixTimestampMillis::new(1_000_000);
 
+    /// Publication a leased cold store validates for.
+    #[derive(Clone, Copy, Debug)]
+    enum ColdTarget {
+        Ready,
+        Fenced,
+    }
+
     /// A valid cold store with enough rows for its readback to record progress
     /// several times, held under a [`COLD_VALIDATION_LEASE`] from
     /// [`COLD_VALIDATION_START`] on a controlled clock.
     struct LeasedColdStore {
         _directory: TempDir,
         cold: ColdRocksDbWalletBuild,
-        evidence: WalletProjectionReadyEvidence,
+        publication: WalletBuildPublication,
         cleanup: FailedWalletBuildLeaseCleanup,
         clock: Arc<SteppedClock>,
     }
 
     impl LeasedColdStore {
-        fn create() -> Result<Self, Box<dyn Error>> {
+        /// Builds the store for `target`. Its rows end at a tip that is also
+        /// its settled tip, so the same rows are valid READY evidence and,
+        /// with the tip as the fence, valid FENCED evidence.
+        fn create(target: ColdTarget) -> Result<Self, Box<dyn Error>> {
             let transaction_ids = (0_u32..4_096)
                 .map(|index| {
                     let mut bytes = [0x0c; 32];
@@ -5827,18 +5837,44 @@ mod tests {
             let (fixture, evidence) = fixture_for_transactions(false, &transaction_ids)?;
             let directory = TempDir::new()?;
             let wallet_path = directory.path().join("wallet");
-            let build_store = RocksDbWalletBuildStore::create_fresh(
+            let expires_at = lease_until(COLD_VALIDATION_START, COLD_VALIDATION_LEASE);
+            let (plan, request, publication) = match target {
+                ColdTarget::Ready => (
+                    WalletProjectionBuildPlan::complete_history(source_position()),
+                    test_lease_request_until(expires_at),
+                    WalletBuildPublication::Ready(evidence),
+                ),
+                ColdTarget::Fenced => {
+                    let fence = zinder_wallet_projection::WalletSettledFence::new(
+                        evidence.source_position.tip,
+                        evidence.source_sequence_digest,
+                    );
+                    (
+                        WalletProjectionBuildPlan::settled_prefix(fence),
+                        WalletProjectionBuildLeaseRequest::for_settled_fence(
+                            WalletProjectionBuildOwner::from_bytes([0x55; 16]),
+                            fence,
+                            expires_at,
+                        ),
+                        WalletBuildPublication::Fenced(WalletProjectionFencedEvidence {
+                            fence,
+                            projection_digest: evidence.projection_digest,
+                            projection_accumulator: evidence.projection_accumulator,
+                            row_counts: evidence.row_counts,
+                            utxo_summary: evidence.utxo_summary,
+                        }),
+                    )
+                }
+            };
+            let build_store = RocksDbWalletBuildStore::create_fresh_with_plan(
                 &wallet_path,
                 Network::ZcashRegtest,
-                source_identity(),
+                plan,
                 fixture.supported_reorg_depth,
                 RocksDbResourceBudget::for_local_tests(),
             )?;
-            let builder = RocksDbWalletBuilder::create_fresh(
-                build_store,
-                test_lease_request_until(lease_until(COLD_VALIDATION_START, COLD_VALIDATION_LEASE)),
-                COLD_VALIDATION_START,
-            )?;
+            let builder =
+                RocksDbWalletBuilder::create_fresh(build_store, request, COLD_VALIDATION_START)?;
             load_semantic_validation_fixture(&builder, &fixture)?;
             let (cold, _) = builder.reopen_for_validation()?;
             let cleanup = FailedWalletBuildLeaseCleanup::new(
@@ -5850,7 +5886,7 @@ mod tests {
             Ok(Self {
                 _directory: directory,
                 cold,
-                evidence,
+                publication,
                 cleanup,
                 clock: Arc::new(SteppedClock::starting_at(COLD_VALIDATION_START)),
             })
@@ -5878,12 +5914,24 @@ mod tests {
     #[test]
     fn cold_validation_longer_than_the_lease_renews_it_and_publishes_ready()
     -> Result<(), Box<dyn Error>> {
-        let leased = LeasedColdStore::create()?;
+        cold_validation_longer_than_the_lease_renews_it_and_publishes(ColdTarget::Ready)
+    }
+
+    #[test]
+    fn cold_validation_longer_than_the_lease_renews_it_and_publishes_fenced()
+    -> Result<(), Box<dyn Error>> {
+        cold_validation_longer_than_the_lease_renews_it_and_publishes(ColdTarget::Fenced)
+    }
+
+    fn cold_validation_longer_than_the_lease_renews_it_and_publishes(
+        target: ColdTarget,
+    ) -> Result<(), Box<dyn Error>> {
+        let leased = LeasedColdStore::create(target)?;
         let progress = leased.paced_progress();
         let LeasedColdStore {
             _directory,
             cold,
-            evidence,
+            publication,
             mut cleanup,
             clock,
         } = leased;
@@ -5900,7 +5948,7 @@ mod tests {
         };
 
         let validated = cold.validate_rows_renewing_lease(
-            evidence.clone(),
+            publication.clone(),
             WalletColdValidationConfig {
                 progress: Some(&progress),
                 family_scan_ranges: NonZeroU32::MIN,
@@ -5921,11 +5969,11 @@ mod tests {
         let promotion_now = clock.now();
         assert!(
             promotion_now > lease_until(COLD_VALIDATION_START, COLD_VALIDATION_LEASE),
-            "cold validation must outlast the lease it started with"
+            "{target:?}: cold validation must outlast the lease it started with"
         );
         assert!(
             renewed_phases.len() >= 2,
-            "renewals during cold validation: {renewed_phases:?}"
+            "{target:?}: renewals during cold validation: {renewed_phases:?}"
         );
         assert!(
             renewed_phases
@@ -5933,19 +5981,39 @@ mod tests {
                 .all(|phase| *phase == WalletBuildLeasePhase::ColdValidationInProgress)
         );
         assert!(validated.lease().expires_at() > promotion_now);
-        let published = validated.publish_ready_at(promotion_now)?;
-        assert_eq!(published.ready_evidence(), &evidence);
+        match (validated.publish_at(promotion_now)?, publication) {
+            (PublishedWalletBuild::Ready(store), WalletBuildPublication::Ready(evidence)) => {
+                assert_eq!(store.ready_evidence(), &evidence);
+            }
+            (PublishedWalletBuild::Fenced(store), WalletBuildPublication::Fenced(evidence)) => {
+                assert_eq!(store.fenced_evidence(), &evidence);
+            }
+            _ => return Err(format!("{target:?}: published the other state").into()),
+        }
         Ok(())
     }
 
     #[test]
-    fn a_failed_cold_validation_renewal_leaves_nothing_to_publish() -> Result<(), Box<dyn Error>> {
-        let leased = LeasedColdStore::create()?;
+    fn a_failed_cold_validation_renewal_leaves_nothing_to_publish_ready()
+    -> Result<(), Box<dyn Error>> {
+        a_failed_cold_validation_renewal_leaves_nothing_to_publish(ColdTarget::Ready)
+    }
+
+    #[test]
+    fn a_failed_cold_validation_renewal_leaves_nothing_to_publish_fenced()
+    -> Result<(), Box<dyn Error>> {
+        a_failed_cold_validation_renewal_leaves_nothing_to_publish(ColdTarget::Fenced)
+    }
+
+    fn a_failed_cold_validation_renewal_leaves_nothing_to_publish(
+        target: ColdTarget,
+    ) -> Result<(), Box<dyn Error>> {
+        let leased = LeasedColdStore::create(target)?;
         let progress = leased.paced_progress();
         let LeasedColdStore {
             _directory,
             cold,
-            evidence,
+            publication,
             mut cleanup,
             clock,
         } = leased;
@@ -5956,7 +6024,7 @@ mod tests {
         };
 
         let validated = cold.validate_rows_renewing_lease(
-            evidence,
+            publication,
             WalletColdValidationConfig {
                 progress: Some(&progress),
                 family_scan_ranges: NonZeroU32::MIN,
@@ -5974,11 +6042,11 @@ mod tests {
             ),
         );
 
-        assert!(matches!(
-            validated,
-            Err(RocksDbWalletError::ProjectionBuildCancelled)
-        ));
-        assert_eq!(renewals, 1);
+        assert!(
+            matches!(validated, Err(RocksDbWalletError::ProjectionBuildCancelled)),
+            "{target:?}"
+        );
+        assert_eq!(renewals, 1, "{target:?}");
         Ok(())
     }
 
