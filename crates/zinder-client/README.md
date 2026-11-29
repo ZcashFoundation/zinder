@@ -63,36 +63,33 @@ See the [remote client settings](https://github.com/ZcashFoundation/zinder/blob/
 for trust, proxy, retry, and WebAssembly behavior.
 
 Use [`RemoteChainIndex::sync_compact_blocks`](https://docs.rs/zinder-client/latest/zinder_client/struct.RemoteChainIndex.html#method.sync_compact_blocks)
-to download a wallet's compact-block range. Pass your original range and the
-checkpoint saved with the last applied block. Commit each new checkpoint and
-its wallet changes in the same transaction. The method's example shows how to
-apply a block, persist a rewind checkpoint, and resume with the same range.
+to download a wallet's compact-block range. Keep the original start height
+and pass the checkpoint saved with the last applied block. Commit all checkpoint
+fields and their wallet changes in one transaction. If applying changes and saving
+the checkpoint happen separately, restore the durable checkpoint's wallet state
+before resuming. A reorg can give a redelivered height a different hash.
 
-The SDK refreshes expired pins and verifies the last applied block on the new
-epoch. If the block was displaced, roll back to the checkpoint in
-`CompactBlockSyncRewindRequired`. If the error carries no checkpoint, restore
-the trusted state preceding your original range. The SDK can verify the
-saved parent for a shallow rewind and otherwise uses an available saved
-settlement anchor within the range.
+The SDK refreshes expired pins and retryable interruptions. It verifies the last
+applied hash against the new epoch before continuing. If the block was displaced,
+roll back to the checkpoint in `CompactBlockSyncRewindRequired`. The SDK can
+verify a saved parent, an applied settlement anchor, or the block immediately
+before the range. If the error carries no checkpoint, establish a trusted
+starting state before opening another range. The method's example rolls back
+and retries a verified rewind once before surfacing a repeated error.
 
-For a retryable server or transport interruption after the header, the SDK
-backs off when the cause calls for it and uses
-`IndexerError::compact_range_settled_tip()` to recover the opening cutoff.
-If that range delivered applied blocks above the cutoff, restore the rewind
-checkpoint before resuming. A newer epoch may settle replacement blocks, so
-its cutoff belongs to the new range. The SDK verifies the checkpoint against
-a fresh pinned view before delivering more blocks. A disconnect before the
-header carries no cutoff and yields no blocks. On a bare `MalformedResponse`
-or `NetworkMismatch`, or on `CompactRangeInterrupted` with no cutoff from
-`compact_range_settled_tip()`, discard the changes from that attempt and restore
-its starting checkpoint. This applies even to blocks below the opening epoch's
-settled tip.
+On `CompactBlockSyncRangeInvalid`, discard the offending call's changes and
+restore the returned checkpoint. This applies even below settlement if the
+call broke the stream contract. If there is no checkpoint, restore the state
+from before the range. Surface the underlying cause and keep earlier completed
+calls. When retryable interruptions exhaust the SDK's attempts, follow the error's
+retry policy and resume from the saved checkpoint.
 
-A reader that has yet to reach your saved checkpoint or target returns
-`CompactBlockSyncTargetNotVisible`. Resume later with your saved checkpoint.
-If it cannot honor already applied settlement, it returns
-`CompactBlockSyncBasisChanged`. Preserve your saved wallet state and use
-a reader that honors that settlement.
+A reader can be behind the checkpoint, the target height, or the wallet's
+recorded settlement. `CompactBlockSyncTargetNotVisible` and
+`CompactBlockSyncSettlementPending` leave saved progress pending. Retry with
+backoff. `CompactBlockSyncBasisChanged` means the applied settlement block
+is missing from the reader's chain. Keep saved wallet state and surface the
+error to the operator.
 
 Use `snapshot.compact_blocks_in_range(range)` when tree states or other reads
 must share exactly one epoch with the blocks. To inspect the endpoint's per-call

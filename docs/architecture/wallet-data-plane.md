@@ -96,7 +96,7 @@ Step 3 reads from one epoch whose chain contains the cutoff block, so the result
 
 The client learns an unpinned range's cutoff only when the range ends. To save progress durably while a range runs, pin it to a snapshot, whose settled tip is known before the first block, and verify the saved block against the chain before keeping state built on it after a restart.
 
-Use the [SDK's resumable range sync](../reference/integration-surfaces.md#beyond-the-quickstart) to refresh the epoch and check the last applied block by hash. If its hash still matches, the applied prefix remains on the refreshed chain. Otherwise, the SDK verifies a rewind position within the requested range when one is available.
+Use the [SDK's resumable range sync](../reference/integration-surfaces.md#beyond-the-quickstart) to refresh the epoch and check the last applied block by hash. If its hash still matches, the applied prefix remains on the refreshed chain. Otherwise, the SDK verifies a rewind position within or immediately before the requested range when one is available. The SDK reports the checkpoint from the start of a call that breaks the stream contract so the wallet can discard that call’s effects.
 
 ## Full blocks
 

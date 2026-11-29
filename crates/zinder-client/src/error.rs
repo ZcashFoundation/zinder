@@ -161,13 +161,35 @@ pub enum IndexerError {
         last_applied: BlockId,
         /// Checkpoint to persist with the rolled-back wallet state. Keep its block
         /// and discard derived changes above it. If absent, restore the trusted
-        /// state preceding the original range and resume it with no checkpoint.
+        /// state preceding the original range before starting another sync.
         rewind_to: Option<Box<CompactBlockSyncCheckpoint>>,
     },
 
-    /// The refreshed reader cannot honor the wallet's already applied settlement.
+    /// A compact-block call broke the stream contract. Restore the checkpoint
+    /// at the start of that call and surface the cause.
+    #[error("compact-block sync call broke its contract: {cause}")]
+    CompactBlockSyncRangeInvalid {
+        /// Checkpoint to restore. If absent, restore the trusted state
+        /// preceding the original range.
+        rewind_to: Option<Box<CompactBlockSyncCheckpoint>>,
+        /// Contract error, which can carry range interruption diagnostics.
+        #[source]
+        cause: Box<Self>,
+    },
+
+    /// The applied settlement block is absent from the refreshed chain.
     #[error("compact-block sync serving basis changed from {protected:?} to {observed:?}")]
     CompactBlockSyncBasisChanged {
+        /// Highest applied block previously reported as settled.
+        protected: BlockId,
+        /// Refreshed reader's settlement cutoff.
+        observed: BlockId,
+    },
+
+    /// The refreshed reader still has the applied settlement block on its
+    /// chain and has yet to settle it.
+    #[error("compact-block sync is waiting for settlement of {protected:?}; observed {observed:?}")]
+    CompactBlockSyncSettlementPending {
         /// Highest applied block previously reported as settled.
         protected: BlockId,
         /// Refreshed reader's settlement cutoff.
@@ -449,7 +471,8 @@ impl IndexerError {
             Self::ChainEpochPinUnavailable | Self::CompactRangeEpochUnavailable { .. } => {
                 Some(ErrorReason::ChainEpochPinUnavailable)
             }
-            Self::CompactRangeInterrupted { cause, .. } => cause.reason(),
+            Self::CompactRangeInterrupted { cause, .. }
+            | Self::CompactBlockSyncRangeInvalid { cause, .. } => cause.reason(),
             Self::ChainEventCursorExpired { .. } => Some(ErrorReason::ChainEventCursorExpired),
             Self::ReorgWindowExceeded { .. } => Some(ErrorReason::ReorgWindowExceeded),
             Self::ArtifactUnavailable { .. } => Some(ErrorReason::ArtifactUnavailable),
@@ -460,6 +483,7 @@ impl IndexerError {
             Self::NoVisibleChainEpoch
             | Self::CompactBlockSyncRewindRequired { .. }
             | Self::CompactBlockSyncBasisChanged { .. }
+            | Self::CompactBlockSyncSettlementPending { .. }
             | Self::CompactBlockSyncTargetNotVisible { .. }
             | Self::NotFound { .. }
             | Self::TransactionAbsenceUnverified { .. }
@@ -497,6 +521,7 @@ impl IndexerError {
             },
             Self::ChainEventCursorExpired { .. } => RetryPolicy::RestartFromEarliestRetained,
             Self::NoVisibleChainEpoch
+            | Self::CompactBlockSyncSettlementPending { .. }
             | Self::CompactBlockSyncTargetNotVisible { .. }
             | Self::NotFound { .. }
             | Self::ArtifactUnavailable { .. }
@@ -511,7 +536,8 @@ impl IndexerError {
             | Self::FailedPrecondition { .. }
             | Self::DataLoss { .. }
             | Self::NetworkMismatch { .. } => RetryPolicy::OperatorActionRequired,
-            Self::CompactBlockSyncRewindRequired { .. } => RetryPolicy::RewindLocalState,
+            Self::CompactBlockSyncRewindRequired { .. }
+            | Self::CompactBlockSyncRangeInvalid { .. } => RetryPolicy::RewindLocalState,
             Self::InvalidRequest { .. } | Self::MalformedResponse { .. } => {
                 RetryPolicy::ClientError
             }
@@ -541,7 +567,9 @@ impl IndexerError {
             Self::NoVisibleChainEpoch
             | Self::ChainEpochPinUnavailable
             | Self::CompactBlockSyncRewindRequired { .. }
+            | Self::CompactBlockSyncRangeInvalid { .. }
             | Self::CompactBlockSyncBasisChanged { .. }
+            | Self::CompactBlockSyncSettlementPending { .. }
             | Self::CompactBlockSyncTargetNotVisible { .. }
             | Self::ChainEventCursorExpired { .. }
             | Self::ReorgWindowExceeded { .. }
@@ -576,7 +604,7 @@ impl IndexerError {
 
     /// Reports whether this error means a server broke a stream's contract,
     /// so the blocks that stream sent are not trusted.
-    const fn breaks_stream_contract(&self) -> bool {
+    pub(crate) const fn breaks_stream_contract(&self) -> bool {
         matches!(
             self,
             Self::MalformedResponse { .. } | Self::NetworkMismatch { .. }

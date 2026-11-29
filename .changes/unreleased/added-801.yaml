@@ -1,5 +1,5 @@
 kind: added
-body: Wallets can resume native compact-block downloads with `RemoteChainIndex::sync_compact_blocks`. Save each checkpoint with the applied block. The SDK verifies the checkpoint on reconnect and reports when wallet state needs a rewind, the reader cannot honor wallet settlement, or a height remains pending. Use `ServerInfo::compact_block_range_limit()` to discover the endpoint limit and `BOUNDED_RANGE_MAX_BLOCKS` for the bounded protocol limit.
+body: Wallets can resume native compact-block downloads with `RemoteChainIndex::sync_compact_blocks`. Persist the `CompactBlockSyncCheckpoint` returned with each `SyncedCompactBlock`. Handle `RetryPolicy::RewindLocalState` for `CompactBlockSyncRewindRequired` and `CompactBlockSyncRangeInvalid`. Visibility or settlement lag returns `CompactBlockSyncTargetNotVisible` or `CompactBlockSyncSettlementPending`, while a displaced settled block returns `CompactBlockSyncBasisChanged`. Use `ServerInfo::compact_block_range_limit()` to discover the endpoint limit and `BOUNDED_RANGE_MAX_BLOCKS` for the bounded protocol limit.
 time: 2026-11-29T09:02:44.563580149Z
 custom:
     Bump: minor
