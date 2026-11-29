@@ -16,7 +16,7 @@ use tokio::{net::TcpStream, process::Command};
 use tokio_util::sync::CancellationToken;
 use zinder_runtime::cancel_on_terminating_signal;
 use zinder_store::{CanonicalStoreError, RocksDbCanonicalStore, is_missing_table_file_error};
-use zinder_wallet_rocksdb::{RocksDbWalletError, RocksDbWalletSecondary};
+use zinder_wallet_rocksdb::{RocksDbWalletError, RocksDbWalletSecondary, WalletPrimaryState};
 
 use crate::{
     cli::ServiceRole,
@@ -54,6 +54,17 @@ pub enum SupervisorError {
     /// Failed to read wallet store readiness before launching readers.
     #[error("wallet startup readiness probe failed: {0}")]
     WalletStoreProbe(#[from] RocksDbWalletError),
+    /// The wallet store is FENCED, so no reader can serve it.
+    #[error(
+        "the wallet store at {} is FENCED at settled height {fence_height}: it covers a settled canonical prefix with no canonical epoch or chain event, and no Zinder runtime advances a FENCED store to READY; stop Zinder, move the wallet.path directory aside or remove it, and restart the projector to rebuild a READY wallet",
+        .path.display()
+    )]
+    WalletStoreFenced {
+        /// Wallet primary path the readers were configured with.
+        path: PathBuf,
+        /// Last canonical height the FENCED store projects.
+        fence_height: u32,
+    },
     /// Failed to resolve or spawn the `zinder` binary for a child role.
     #[error("failed to launch child role `{role}`: {source}")]
     Spawn {
@@ -391,14 +402,32 @@ async fn wait_for_reader_stores(
         let wallet_path = wallet_path.clone();
         let network = plan.network;
         wait_for_store_ready(cancel, move || {
-            Ok(RocksDbWalletSecondary::primary_is_ready(
+            reader_wallet_admissible(
                 &wallet_path,
-                network,
-            )?)
+                RocksDbWalletSecondary::primary_state(&wallet_path, network)?,
+            )
         })
         .await?;
     }
     Ok(())
+}
+
+/// Decides whether readers can start against the wallet primary.
+///
+/// An unpublished store is waited for. A FENCED store is refused, because
+/// readers never serve it and nothing in a readers-only deployment advances it.
+fn reader_wallet_admissible(
+    wallet_path: &Path,
+    state: WalletPrimaryState,
+) -> Result<bool, SupervisorError> {
+    match state {
+        WalletPrimaryState::Ready => Ok(true),
+        WalletPrimaryState::Fenced(fence) => Err(SupervisorError::WalletStoreFenced {
+            path: wallet_path.to_path_buf(),
+            fence_height: fence.through().height.value(),
+        }),
+        WalletPrimaryState::Unpublished | _ => Ok(false),
+    }
 }
 
 async fn wait_for_store_ready(

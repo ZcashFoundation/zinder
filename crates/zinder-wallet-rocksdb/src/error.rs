@@ -157,6 +157,55 @@ pub enum RocksDbWalletError {
         /// Settled tip height of the canonical view that was checked.
         canonical_settled_height: u32,
     },
+    /// A synchronous wallet publication may have reached disk without confirmation.
+    ///
+    /// The write itself failed or its control readback did not confirm it, so
+    /// the durable state may already be the new one. Reopen the store and
+    /// inspect its control record before retrying.
+    #[error(
+        "wallet {operation} may have been written but was not confirmed; reopen the wallet store and inspect its control record before retrying"
+    )]
+    PublicationUnconfirmed {
+        /// Publication whose outcome is unknown.
+        operation: &'static str,
+        /// Write or readback failure that left the outcome unknown.
+        #[source]
+        source: Box<Self>,
+    },
+    /// A FENCED handle saw an unconfirmed publication and no longer matches disk.
+    #[error(
+        "this FENCED wallet handle saw an unconfirmed publication and may lag the durable store; drop it and reopen the wallet store"
+    )]
+    FencedHandleStale,
+    /// The READY write landed, but the writer's retention of its event may
+    /// have lapsed across the write.
+    ///
+    /// The store is READY on disk. Following resumes from its event when the
+    /// writer still retains it; otherwise the projector stops with
+    /// `WalletRebuildRequired`, and the operator rebuilds the wallet.
+    #[error(
+        "the wallet store is now READY, but the canonical writer's retention of its event is not proven across the READY write: {reason}; the writer may have pruned history the wallet follows from, so reopen the store for following, and rebuild it if following reports an expired event cursor"
+    )]
+    ReadyHandoffRetentionLapsed {
+        /// Why continuity across the write is not proven.
+        reason: &'static str,
+        /// Renewal failure observed after the READY write, if one occurred.
+        #[source]
+        source: Option<Box<Self>>,
+    },
+    /// The current canonical writer did not admit a READY handoff.
+    #[error("the current canonical writer does not admit the READY handoff: {reason}")]
+    ReadyHandoffNotAdmitted {
+        /// Exact admission failure.
+        reason: &'static str,
+    },
+    /// The current canonical writer refused to retain or renew the handoff's event.
+    #[error("the current canonical writer refused to retain or renew the READY handoff's event")]
+    ReadyHandoffRetention {
+        /// Canonical retention failure.
+        #[source]
+        source: CanonicalStoreError,
+    },
     /// A fenced advance named a target above the canonical settled tip.
     #[error(
         "fenced wallet advance target height {target_height} lies above the canonical settled tip at height {canonical_settled_height}; no step was written"
@@ -177,14 +226,16 @@ pub enum RocksDbWalletError {
         /// The caller's per-transition block limit.
         max_transition_blocks: u32,
     },
-    /// The canonical unsettled suffix exceeds the fenced wallet's undo depth.
+    /// The canonical unsettled suffix exceeds the undo depth a READY handoff
+    /// would record.
     #[error(
-        "the READY handoff needs undo rows for {unsettled_blocks} unsettled blocks, more than the wallet's supported reorg depth ({supported_reorg_depth}); raise it with RocksDbWalletFencedStore::raise_supported_reorg_depth, and the wallet stays FENCED meanwhile"
+        "the READY handoff needs undo rows for {unsettled_blocks} unsettled blocks, more than the undo depth it would record ({supported_reorg_depth}), the deeper of the writer's reorg window and the wallet's depth; raise the wallet's depth with RocksDbWalletFencedStore::raise_supported_reorg_depth, and the wallet stays FENCED meanwhile"
     )]
     ReadyHandoffExceedsUndoDepth {
         /// Blocks between the canonical settled and visible tips.
         unsettled_blocks: u32,
-        /// The wallet's recorded undo depth.
+        /// The deeper of the writer's reorg window and the wallet's recorded
+        /// undo depth.
         supported_reorg_depth: u32,
     },
     /// The canonical store does not attest a wallet's recorded settled fence.
