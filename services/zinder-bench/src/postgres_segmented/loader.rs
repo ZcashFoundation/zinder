@@ -50,6 +50,8 @@ pub struct WriterFenceHandle {
 pub struct PendingSealTransition {
     /// Sealed `ZSHRNG02`, `ZSTSUP01`, and optional `ZSBLKB01` segments.
     pub bundles: Vec<SealedSegmentBundle>,
+    /// Lowest block height covered by `bundles`, the oldest live-tail block.
+    pub first_sealed_height: BlockHeight,
     /// Inclusive highest block height covered by `bundles`.
     pub settled_height: BlockHeight,
     /// Block hash at `settled_height` recorded in `chain_event`.
@@ -1427,24 +1429,47 @@ INSERT INTO {schema}.block_header (
         .await
         .map_err(|err| postgres_error("inserting tip tree_state_checkpoint", &err))?;
     }
+    insert_tip_transaction_locations(txn, schema, block, height_pg, &block_hash_wire).await
+}
 
-    for (tx_pos, tx) in block.facts.transactions.iter().enumerate() {
-        let txid_wire = encode_internal_transaction_id(tx.public_facts.transaction_id);
+async fn insert_tip_transaction_locations(
+    txn: &Transaction<'_>,
+    schema: &str,
+    block: &PreparedSegmentedBlock,
+    height_pg: i64,
+    block_hash_wire: &[u8; 32],
+) -> Result<(), BenchError> {
+    let txids: Vec<[u8; 32]> = block
+        .facts
+        .transactions
+        .iter()
+        .map(|tx| encode_internal_transaction_id(tx.public_facts.transaction_id))
+        .collect();
+    let tx_indexes = (0..txids.len())
+        .map(|tx_pos| usize_to_i64(tx_pos, "tx_index"))
+        .collect::<Result<Vec<_>, _>>()?;
+    if !txids.is_empty() {
         txn.execute(
             &format!(
-                "INSERT INTO {schema}.transaction_location (txid, block_height, block_hash, tx_index, segment_kind) VALUES ($1, $2, $3, $4, 0)"
+                "INSERT INTO {schema}.transaction_location (txid, block_height, block_hash, tx_index, segment_kind)
+                 SELECT txid, $2, $3, tx_index, 0 FROM UNNEST($1::BYTEA[], $4::BIGINT[]) AS t(txid, tx_index)"
             ),
             &[
-                &txid_wire.as_slice(),
+                &byte_slices(&txids),
                 &height_pg,
                 &block_hash_wire.as_slice(),
-                &usize_to_i64(tx_pos, "tx_index")?,
+                &tx_indexes,
             ],
         )
         .await
         .map_err(|err| postgres_error("inserting tip transaction_location", &err))?;
     }
     Ok(())
+}
+
+/// Borrows fixed-width identifiers as the `BYTEA[]` elements of one batched statement.
+pub(super) fn byte_slices(identifiers: &[[u8; 32]]) -> Vec<&[u8]> {
+    identifiers.iter().map(<[u8; 32]>::as_slice).collect()
 }
 
 async fn evict_mined_mempool_in_txn(
@@ -1457,22 +1482,23 @@ async fn evict_mined_mempool_in_txn(
         return Ok(());
     }
     let height_pg = u32_to_i64(height.value());
-    for txid in txids {
-        txn.execute(
-            &format!("DELETE FROM {schema}.mempool_active_entry WHERE txid = $1"),
-            &[&txid.as_slice()],
-        )
-        .await
-        .map_err(|err| postgres_error("evicting mined mempool_active_entry", &err))?;
-        txn.execute(
-            &format!(
-                "INSERT INTO {schema}.mempool_event (event_kind, txid, block_height) VALUES ('evict_mined', $1, $2)"
-            ),
-            &[&txid.as_slice(), &height_pg],
-        )
-        .await
-        .map_err(|err| postgres_error("inserting evict_mined mempool_event", &err))?;
-    }
+    let txid_array = byte_slices(txids);
+    txn.execute(
+        &format!("DELETE FROM {schema}.mempool_active_entry WHERE txid = ANY($1::BYTEA[])"),
+        &[&txid_array],
+    )
+    .await
+    .map_err(|err| postgres_error("evicting mined mempool_active_entry", &err))?;
+    txn.execute(
+        &format!(
+            "INSERT INTO {schema}.mempool_event (event_kind, txid, block_height)
+             SELECT 'evict_mined', txid, $2 FROM UNNEST($1::BYTEA[]) WITH ORDINALITY AS e(txid, position)
+             ORDER BY position"
+        ),
+        &[&txid_array, &height_pg],
+    )
+    .await
+    .map_err(|err| postgres_error("inserting evict_mined mempool_event", &err))?;
     Ok(())
 }
 
@@ -1536,53 +1562,121 @@ async fn insert_single_wallet_delta(
     schema: &str,
     delta: &WalletBlockDelta,
 ) -> Result<(), BenchError> {
-    for utxo in &delta.created_utxos {
+    // Outputs are inserted before spends are marked, so an output created and
+    // spent in the same block is updated by the second statement.
+    let created = &delta.created_utxos;
+    if !created.is_empty() {
+        let script_hashes: Vec<[u8; 32]> = created
+            .iter()
+            .map(|utxo| encode_address_script_hash(utxo.script_hash))
+            .collect();
+        let txids: Vec<[u8; 32]> = created
+            .iter()
+            .map(|utxo| encode_internal_transaction_id(utxo.txid))
+            .collect();
+        let output_indexes: Vec<i64> = created
+            .iter()
+            .map(|utxo| u32_to_i64(utxo.output_index))
+            .collect();
+        let heights: Vec<i64> = created
+            .iter()
+            .map(|utxo| u32_to_i64(utxo.block_height.value()))
+            .collect();
+        let values: Vec<i64> = created.iter().map(|utxo| utxo.zatoshis).collect();
         txn.execute(
             &format!(
-                "INSERT INTO {schema}.wallet_utxo (script_hash, txid, output_index, block_height, value_zatoshis, spent_by_txid, spent_at_height) VALUES ($1, $2, $3, $4, $5, NULL, NULL)"
+                "INSERT INTO {schema}.wallet_utxo (script_hash, txid, output_index, block_height, value_zatoshis, spent_by_txid, spent_at_height)
+                 SELECT script_hash, txid, output_index, block_height, value_zatoshis, NULL, NULL
+                 FROM UNNEST($1::BYTEA[], $2::BYTEA[], $3::BIGINT[], $4::BIGINT[], $5::BIGINT[])
+                     AS u(script_hash, txid, output_index, block_height, value_zatoshis)"
             ),
             &[
-                &encode_address_script_hash(utxo.script_hash).as_slice(),
-                &encode_internal_transaction_id(utxo.txid).as_slice(),
-                &u32_to_i64(utxo.output_index),
-                &u32_to_i64(utxo.block_height.value()),
-                &utxo.zatoshis,
+                &byte_slices(&script_hashes),
+                &byte_slices(&txids),
+                &output_indexes,
+                &heights,
+                &values,
             ],
         )
         .await
         .map_err(|err| postgres_error("inserting tip wallet_utxo", &err))?;
     }
-    for spend in &delta.spent_utxos {
+    let spent = &delta.spent_utxos;
+    if !spent.is_empty() {
+        let spent_by: Vec<[u8; 32]> = spent
+            .iter()
+            .map(|spend| encode_internal_transaction_id(spend.spent_by_txid))
+            .collect();
+        let spent_at: Vec<i64> = spent
+            .iter()
+            .map(|spend| u32_to_i64(spend.spent_at_height.value()))
+            .collect();
+        let txids: Vec<[u8; 32]> = spent
+            .iter()
+            .map(|spend| encode_internal_transaction_id(spend.outpoint.transaction_id))
+            .collect();
+        let output_indexes: Vec<i64> = spent
+            .iter()
+            .map(|spend| u32_to_i64(spend.outpoint.output_index))
+            .collect();
         txn.execute(
             &format!(
-                "UPDATE {schema}.wallet_utxo SET spent_by_txid = $1, spent_at_height = $2 WHERE txid = $3 AND output_index = $4 AND spent_at_height IS NULL"
+                "UPDATE {schema}.wallet_utxo AS u
+                 SET spent_by_txid = s.spent_by_txid, spent_at_height = s.spent_at_height
+                 FROM UNNEST($1::BYTEA[], $2::BIGINT[], $3::BYTEA[], $4::BIGINT[])
+                     AS s(spent_by_txid, spent_at_height, txid, output_index)
+                 WHERE u.txid = s.txid AND u.output_index = s.output_index AND u.spent_at_height IS NULL"
             ),
             &[
-                &encode_internal_transaction_id(spend.spent_by_txid).as_slice(),
-                &u32_to_i64(spend.spent_at_height.value()),
-                &encode_internal_transaction_id(spend.outpoint.transaction_id).as_slice(),
-                &u32_to_i64(spend.outpoint.output_index),
+                &byte_slices(&spent_by),
+                &spent_at,
+                &byte_slices(&txids),
+                &output_indexes,
             ],
         )
         .await
         .map_err(|err| postgres_error("marking spent wallet_utxo", &err))?;
     }
-    for addr_row in &delta.address_tx_rows {
-        txn.execute(
-            &format!(
-                "INSERT INTO {schema}.wallet_address_tx (script_hash, block_height, tx_index, txid, net_delta_zatoshis) VALUES ($1, $2, $3, $4, $5)"
-            ),
-            &[
-                &encode_address_script_hash(addr_row.script_hash).as_slice(),
-                &u32_to_i64(addr_row.block_height.value()),
-                &u32_to_i64(addr_row.tx_index),
-                &encode_internal_transaction_id(addr_row.txid).as_slice(),
-                &addr_row.net_delta_zatoshis,
-            ],
-        )
-        .await
-        .map_err(|err| postgres_error("inserting tip wallet_address_tx", &err))?;
+    insert_tip_address_tx_rows(txn, schema, &delta.address_tx_rows).await
+}
+
+async fn insert_tip_address_tx_rows(
+    txn: &Transaction<'_>,
+    schema: &str,
+    rows: &[WalletAddressTxRow],
+) -> Result<(), BenchError> {
+    if rows.is_empty() {
+        return Ok(());
     }
+    let script_hashes: Vec<[u8; 32]> = rows
+        .iter()
+        .map(|row| encode_address_script_hash(row.script_hash))
+        .collect();
+    let heights: Vec<i64> = rows
+        .iter()
+        .map(|row| u32_to_i64(row.block_height.value()))
+        .collect();
+    let tx_indexes: Vec<i64> = rows.iter().map(|row| u32_to_i64(row.tx_index)).collect();
+    let txids: Vec<[u8; 32]> = rows
+        .iter()
+        .map(|row| encode_internal_transaction_id(row.txid))
+        .collect();
+    let deltas: Vec<i64> = rows.iter().map(|row| row.net_delta_zatoshis).collect();
+    txn.execute(
+        &format!(
+            "INSERT INTO {schema}.wallet_address_tx (script_hash, block_height, tx_index, txid, net_delta_zatoshis)
+             SELECT * FROM UNNEST($1::BYTEA[], $2::BIGINT[], $3::BIGINT[], $4::BYTEA[], $5::BIGINT[])"
+        ),
+        &[
+            &byte_slices(&script_hashes),
+            &heights,
+            &tx_indexes,
+            &byte_slices(&txids),
+            &deltas,
+        ],
+    )
+    .await
+    .map_err(|err| postgres_error("inserting tip wallet_address_tx", &err))?;
     Ok(())
 }
 
@@ -1663,19 +1757,32 @@ async fn apply_sealed_tail_transition_in_txn(
 ) -> Result<(), BenchError> {
     copy_settled_bundles(txn, schema, full_blocks, &seal.bundles).await?;
 
+    // Both statements touch only the sealed blocks. Every row below them was
+    // promoted by an earlier seal, so an open lower bound would scan the whole
+    // settled history for the few rows that change.
+    let first_h_pg = u32_to_i64(seal.first_sealed_height.value());
     let settled_h_pg = u32_to_i64(seal.settled_height.value());
-    txn.execute(
-        &format!("DELETE FROM {schema}.canonical_live_tail WHERE height <= $1"),
-        &[&settled_h_pg],
-    )
-    .await
-    .map_err(|err| postgres_error("evicting sealed canonical_live_tail rows", &err))?;
+    let evicted = txn
+        .execute(
+            &format!("DELETE FROM {schema}.canonical_live_tail WHERE height BETWEEN $1 AND $2"),
+            &[&first_h_pg, &settled_h_pg],
+        )
+        .await
+        .map_err(|err| postgres_error("evicting sealed canonical_live_tail rows", &err))?;
+    if usize::try_from(evicted).ok() != Some(seal.seal_count) {
+        return Err(candidate_error(format!(
+            "sealing heights {}..={} evicted {evicted} canonical_live_tail rows, not {}",
+            seal.first_sealed_height.value(),
+            seal.settled_height.value(),
+            seal.seal_count
+        )));
+    }
 
     txn.execute(
         &format!(
-            "UPDATE {schema}.transaction_location SET segment_kind = 1 WHERE block_height <= $1 AND segment_kind = 0"
+            "UPDATE {schema}.transaction_location SET segment_kind = 1 WHERE block_height BETWEEN $1 AND $2 AND segment_kind = 0"
         ),
-        &[&settled_h_pg],
+        &[&first_h_pg, &settled_h_pg],
     )
     .await
     .map_err(|err| postgres_error("promoting transaction_location segment_kind", &err))?;

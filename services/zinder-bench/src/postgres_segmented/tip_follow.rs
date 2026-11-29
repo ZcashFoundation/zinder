@@ -14,7 +14,7 @@ use crate::fixture::FixtureNodeSource;
 
 use super::database::{candidate_error, postgres_error, u32_to_i64, usize_to_i64};
 use super::loader::{
-    PendingSealTransition, StreamingPrepareState, TipCommitPayload, WriterFenceHandle,
+    PendingSealTransition, StreamingPrepareState, TipCommitPayload, WriterFenceHandle, byte_slices,
     persist_tip_block_in_txn,
 };
 use super::segment_builder::{PreparedSegmentedBlock, seal_settled_segments};
@@ -230,6 +230,10 @@ impl TipFollowState {
         );
         let seal_count = preferred_batch.min(self.tail_buffer.len());
         let candidate_slice = self.tail_buffer[..seal_count].to_vec();
+        let first_sealed_height = candidate_slice
+            .first()
+            .map(|block| block.height)
+            .ok_or_else(|| candidate_error("empty tail seal slice"))?;
         let last = candidate_slice
             .last()
             .ok_or_else(|| candidate_error("empty tail seal slice"))?;
@@ -248,6 +252,7 @@ impl TipFollowState {
 
         Ok(Some(PendingSealTransition {
             bundles: sealed.bundles,
+            first_sealed_height,
             settled_height,
             settled_hash,
             settled_prev,
@@ -301,37 +306,39 @@ impl TipFollowState {
         }
         let schema = &self.schema_name;
         let height_pg = u32_to_i64(block_height.value());
-        let mut staged_txids =
-            Vec::with_capacity(usize::try_from(self.mempool_churn_txs_per_block).unwrap_or(0));
+        let mut bumped_seq = self.mempool_seq_counter;
+        let staged_txids: Vec<[u8; 32]> = (0..self.mempool_churn_txs_per_block)
+            .map(|_| {
+                bumped_seq = bumped_seq.saturating_add(1);
+                synthetic_mempool_txid(block_height, bumped_seq)
+            })
+            .collect();
+        let txid_array = byte_slices(&staged_txids);
+        let payload = vec![0x05_u8; 256];
+        let payload_len = usize_to_i64(payload.len(), "mempool tx len")?;
         let txn = client
             .transaction()
             .await
             .map_err(|err| postgres_error("starting mempool admit txn", &err))?;
-
-        let mut bumped_seq = self.mempool_seq_counter;
-        for _ in 0..self.mempool_churn_txs_per_block {
-            bumped_seq = bumped_seq.saturating_add(1);
-            let txid = synthetic_mempool_txid(block_height, bumped_seq);
-            let payload = vec![0x05_u8; 256];
-            let payload_len = usize_to_i64(payload.len(), "mempool tx len")?;
-            txn.execute(
-                &format!(
-                    "INSERT INTO {schema}.mempool_active_entry (txid, raw_tx_bytes, tx_byte_len) VALUES ($1, $2, $3)"
-                ),
-                &[&txid.as_slice(), &payload.as_slice(), &payload_len],
-            )
-            .await
-            .map_err(|err| postgres_error("inserting mempool_active_entry", &err))?;
-            txn.execute(
-                &format!(
-                    "INSERT INTO {schema}.mempool_event (event_kind, txid, block_height) VALUES ('admit', $1, $2)"
-                ),
-                &[&txid.as_slice(), &height_pg],
-            )
-            .await
-            .map_err(|err| postgres_error("inserting admit mempool_event", &err))?;
-            staged_txids.push(txid);
-        }
+        txn.execute(
+            &format!(
+                "INSERT INTO {schema}.mempool_active_entry (txid, raw_tx_bytes, tx_byte_len)
+                 SELECT txid, $2, $3 FROM UNNEST($1::BYTEA[]) AS a(txid)"
+            ),
+            &[&txid_array, &payload.as_slice(), &payload_len],
+        )
+        .await
+        .map_err(|err| postgres_error("inserting mempool_active_entry", &err))?;
+        txn.execute(
+            &format!(
+                "INSERT INTO {schema}.mempool_event (event_kind, txid, block_height)
+                 SELECT 'admit', txid, $2 FROM UNNEST($1::BYTEA[]) WITH ORDINALITY AS a(txid, position)
+                 ORDER BY position"
+            ),
+            &[&txid_array, &height_pg],
+        )
+        .await
+        .map_err(|err| postgres_error("inserting admit mempool_event", &err))?;
         txn.commit()
             .await
             .map_err(|err| postgres_error("committing mempool admit txn", &err))?;

@@ -990,8 +990,12 @@ async fn verify_settlement_fence_rejections(
     let last_sealed = tail_slice
         .last()
         .ok_or_else(|| eyre!("missing tail slice"))?;
+    let first_sealed = tail_slice
+        .first()
+        .ok_or_else(|| eyre!("missing tail slice"))?;
     let pending_seal = PendingSealTransition {
         bundles: sealed_out.bundles,
+        first_sealed_height: first_sealed.height,
         settled_height: last_sealed.height,
         settled_hash: last_sealed.block_hash,
         settled_prev: last_sealed.previous_block_hash,
