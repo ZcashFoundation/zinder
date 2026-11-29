@@ -8,9 +8,12 @@
 //!
 //! A check learns only that progress happened since the previous check, so it
 //! renews the lease to one lease duration past the previous check's clock
-//! reading, which precedes that progress. A step that stops recording
-//! progress therefore loses its lease no later than one lease duration after
-//! its last record, the same bound a crashed owner has.
+//! reading, which precedes that progress. The phase boundary before the step
+//! renews without that limit, to whatever its heartbeat returns. A step that
+//! stops recording progress therefore loses its lease no later than one lease
+//! duration after the later of its last record and that boundary's renewal,
+//! when the boundary renews one lease duration past its clock reading, the
+//! same bound a crashed owner has.
 
 use std::{
     sync::atomic::{AtomicU64, Ordering},

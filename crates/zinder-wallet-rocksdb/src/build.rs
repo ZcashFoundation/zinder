@@ -893,15 +893,18 @@ where
 
 /// Builds and publishes a fresh wallet store with caller-controlled lease heartbeats.
 ///
-/// The callback runs at every [`WalletBuildLeasePhase`] boundary. While
-/// canonical replay, SST ingestion, or cold validation runs, the build checks
-/// for recorded progress four times per requested lease duration. A check that
+/// The callback runs at every [`WalletBuildLeasePhase`] boundary, and the build
+/// applies the renewal it returns there without a limit. While canonical
+/// replay, SST ingestion, or cold validation runs, the build checks for
+/// recorded progress four times per requested lease duration. A check that
 /// owes a renewal calls the callback, and the build renews to at most one lease
-/// duration past its previous check, a time before the progress it saw. A build
-/// that stops recording progress therefore loses its lease no later than one
-/// lease duration after its last record. A step that records nothing, such as
-/// the flush and cold reopen before validation, must finish within about three
-/// quarters of a duration.
+/// duration past its previous check, a time before the progress it saw. When
+/// the callback renews each boundary to one lease duration past its clock
+/// reading, as [`build_wallet_from_canonical_with_lease`] does, a build that
+/// stops making progress loses its lease no later than one lease duration
+/// after the later of its last recorded progress and its last phase boundary.
+/// A step that records nothing, such as the flush and cold reopen before
+/// validation, must finish within about three quarters of a duration.
 ///
 /// While a step runs, a callback that returns [`WalletBuildLeaseHeartbeat::at`]
 /// declines the renewal for now, and the build asks again at its next check
