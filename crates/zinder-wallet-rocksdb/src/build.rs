@@ -1008,8 +1008,11 @@ fn default_heartbeat_for(
 /// three quarters of a duration.
 ///
 /// While a step runs, a callback that returns [`WalletBuildLeaseHeartbeat::at`]
-/// declines the renewal for now, and the build asks again at its next check
-/// for as long as the current lease lasts. A callback error stops renewals and
+/// declines the renewal for now, and the build asks again for as long as the
+/// current lease lasts. Each next attempt waits half the time left on the
+/// lease after the previous one ends, at least five seconds and at most a
+/// quarter of the requested duration, so a callback that can renew again
+/// before the expiry keeps the build alive. A callback error stops renewals and
 /// fails the build once the running step finishes. At a phase boundary, any
 /// callback error fails the build at once.
 ///

@@ -16,9 +16,12 @@
 //! same bound a crashed owner has.
 //!
 //! A heartbeat may decline a renewal it owes, for example while the canonical
-//! writer is unavailable. The supervisor then asks again at the next check,
-//! or earlier when that check would leave less than the declined call's
-//! duration, and at least a quarter check interval, before the expiry.
+//! writer is unavailable. While the renewal stays owed, each next attempt
+//! waits half the time left on the lease after the previous attempt ends, at
+//! least five seconds and at most a check interval. Another attempt therefore
+//! starts before the expiry whenever more than five seconds remain, so a writer
+//! that recovers in time keeps the build alive. The first attempt at or after
+//! the expiry fails, and no renewal is asked for after it.
 
 use std::{
     sync::atomic::{AtomicU64, Ordering},
@@ -44,6 +47,13 @@ pub(crate) const PROGRESS_RECORD_INTERVAL: u64 = 1_024;
 /// at every check, to one lease duration past the previous check, so its lease
 /// keeps about three quarters of a duration ahead of the clock.
 const CHECKS_PER_LEASE: u32 = 4;
+
+/// Shortest wait between two attempts at a declined renewal.
+///
+/// Halving the time left would otherwise schedule attempts ever closer
+/// together near the expiry. Five seconds is also the shortest wait the
+/// projector allows a writer call.
+const MIN_RETRY_SPACING: Duration = Duration::from_secs(5);
 
 /// Caller heartbeat invoked from the build thread for every renewal.
 pub(crate) type HeartbeatCallback<'callback> = dyn FnMut(WalletBuildLeaseHeartbeatRequest) -> Result<WalletBuildLeaseHeartbeat, RocksDbWalletError>
@@ -252,9 +262,9 @@ impl<'renewal> LeaseRenewal<'renewal> {
     ///
     /// `apply` persists one heartbeat. It runs on the calling thread, never
     /// concurrently with itself. A heartbeat that declines a renewal leaves it
-    /// owed, and the next check asks again, earlier than usual when the
-    /// regular check would come too close to the expiry; once the lease has
-    /// expired, that attempt fails. A failed renewal stops further renewals,
+    /// owed, and the supervisor keeps asking within the time left on the
+    /// lease, as [`RenewalState::next_check_in`] schedules; once the lease has
+    /// expired, the next attempt fails. A failed renewal stops further renewals,
     /// and its error is returned once `work` has finished, because a step
     /// cannot be interrupted. A failure of `work` takes precedence.
     pub(crate) fn supervise<Output: Send>(
@@ -314,7 +324,7 @@ impl<'renewal> LeaseRenewal<'renewal> {
                     });
                 }
                 clock.checked(now);
-                wait = renewal.next_check_in(now, clock.now(), check_interval);
+                wait = renewal.next_check_in(clock.now(), check_interval);
             }
             let output = worker
                 .join()
@@ -363,36 +373,28 @@ impl RenewalState {
             .filter(|renewable_until| *renewable_until > self.lease.expires_at())
     }
 
-    /// Returns how long to wait after a check that started at `checked_at`
-    /// and finished at `finished_at`.
+    /// Returns how long to wait after a check that finished at `finished_at`.
     ///
-    /// A check whose renewal was declined still owes it. Its next attempt is
-    /// due at the regular interval, or earlier when that would land too close
-    /// to the expiry: by the expiry less the longer of the declined attempt and
-    /// a quarter interval, so a caller that recovers before then renews in
-    /// time. The retry stays limited by the progress this check saw.
+    /// A check whose renewal was declined still owes it. The next attempt
+    /// waits half the time left on the lease, at least [`MIN_RETRY_SPACING`]
+    /// and at most `check_interval`, so attempts continue until the expiry,
+    /// and the first one at or after it fails. Every retry stays limited by
+    /// the progress the checks saw.
     fn next_check_in(
         &self,
-        checked_at: UnixTimestampMillis,
         finished_at: UnixTimestampMillis,
         check_interval: Duration,
     ) -> Duration {
         if self.owed_renewal().is_none() {
             return check_interval;
         }
-        let attempt = Duration::from_millis(finished_at.value().saturating_sub(checked_at.value()));
-        let allowance = attempt.max(check_interval / 4);
-        let retry_by = self
-            .lease
-            .expires_at()
-            .value()
-            .saturating_sub(u64::try_from(allowance.as_millis()).unwrap_or(u64::MAX));
-        match retry_by.checked_sub(finished_at.value()) {
-            Some(until_retry) if until_retry > 0 => {
-                check_interval.min(Duration::from_millis(until_retry))
-            }
-            _ => check_interval,
-        }
+        let time_left = Duration::from_millis(
+            self.lease
+                .expires_at()
+                .value()
+                .saturating_sub(finished_at.value()),
+        );
+        (time_left / 2).max(MIN_RETRY_SPACING).min(check_interval)
     }
 
     fn renew(
@@ -1113,32 +1115,71 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_renewal_declined_late_in_the_lease_is_retried_before_it_expires()
-    -> Result<(), Box<dyn Error>> {
-        const FOUR_HOURS: Duration = Duration::from_hours(4);
-        let minute = |minutes: u64| at(Duration::from_mins(minutes));
-        // The writer stops answering at minute 100 and recovers at minute 183.
-        let writer_answers = |now: UnixTimestampMillis| now < minute(100) || now >= minute(183);
+    const FOUR_HOURS: Duration = Duration::from_hours(4);
+
+    /// Returns the controlled time `minutes` after [`START`].
+    fn minute(minutes: u64) -> UnixTimestampMillis {
+        at(Duration::from_mins(minutes))
+    }
+
+    /// How the canonical writer treats one renewal the projector asks for.
+    #[derive(Clone, Copy)]
+    enum WriterAnswer {
+        Renews,
+        /// Refuses the connection at once, as a stopped writer does.
+        RefusesAtOnce,
+        /// Accepts the call and never answers, so the projector waits out the
+        /// time left on the lease, held between five seconds and two minutes.
+        Hangs,
+    }
+
+    /// One heartbeat a step asked for: when, and the limit it renewed to, or
+    /// `None` when the writer did not renew.
+    type Attempt = (UnixTimestampMillis, Option<UnixTimestampMillis>);
+
+    /// What a step supervised by [`run_late_lease_step`] left behind.
+    struct LateLeaseStep {
+        held: HeldLease,
+        outcome: Result<(), RocksDbWalletError>,
+        checks: Vec<UnixTimestampMillis>,
+        attempts: Vec<Attempt>,
+    }
+
+    /// Supervises a 250-minute step that records progress every 30 minutes,
+    /// under a four-hour lease that first expires at minute 200, while
+    /// `writer` decides how each renewal is answered.
+    fn run_late_lease_step(
+        writer: impl Fn(UnixTimestampMillis) -> WriterAnswer,
+    ) -> Result<LateLeaseStep, Box<dyn Error>> {
         let mut held = HeldLease::acquire_until(minute(200))?;
         let clock = ScheduledClock::starting_at(START);
         let mut attempts = Vec::new();
         let mut heartbeat = |request: WalletBuildLeaseHeartbeatRequest| {
             let asked_at = clock.now();
-            if !writer_answers(asked_at) {
-                // Refused at once at minute 120; at minute 180 the call waits
-                // out its two-minute cap.
-                if asked_at == minute(180) {
-                    clock.elapse(Duration::from_mins(2));
+            match writer(asked_at) {
+                WriterAnswer::Renews => {
+                    attempts.push((asked_at, request.renewal_limit()));
+                    return Ok(WalletBuildLeaseHeartbeat::renew(
+                        asked_at,
+                        lease_expiry_after(asked_at, FOUR_HOURS),
+                    ));
                 }
-                attempts.push((asked_at, None));
-                return Ok(WalletBuildLeaseHeartbeat::at(clock.now()));
+                WriterAnswer::RefusesAtOnce => {}
+                WriterAnswer::Hangs => {
+                    let time_left = request
+                        .lease()
+                        .expires_at()
+                        .value()
+                        .saturating_sub(asked_at.value());
+                    clock.elapse(
+                        Duration::from_millis(time_left)
+                            .max(Duration::from_secs(5))
+                            .min(Duration::from_mins(2)),
+                    );
+                }
             }
-            attempts.push((asked_at, request.renewal_limit()));
-            Ok(WalletBuildLeaseHeartbeat::renew(
-                asked_at,
-                lease_expiry_after(asked_at, FOUR_HOURS),
-            ))
+            attempts.push((asked_at, None));
+            Ok(WalletBuildLeaseHeartbeat::at(clock.now()))
         };
         let supervision = BuildSupervision {
             progress: &held.progress,
@@ -1146,7 +1187,7 @@ mod tests {
             lease_duration: FOUR_HOURS,
         };
 
-        LeaseRenewal::new(
+        let outcome = LeaseRenewal::new(
             supervision,
             WalletBuildLeasePhase::CanonicalReplayInProgress,
             &mut heartbeat,
@@ -1164,28 +1205,128 @@ mod tests {
                 Ok(())
             },
             |requested| apply_to(&mut held.builder, requested),
-        )?;
+        );
+        Ok(LateLeaseStep {
+            checks: clock.checks(),
+            held,
+            outcome,
+            attempts,
+        })
+    }
 
-        // The minute-60 renewal reached minute 240. A full interval after the
-        // capped minute-180 call would be minute 242, after that expiry, so
-        // the retry ran at minute 225, a quarter interval before it, and
-        // renewed to one duration past the minute-180 check.
+    #[test]
+    fn a_renewal_declined_late_in_the_lease_is_retried_before_it_expires()
+    -> Result<(), Box<dyn Error>> {
+        let at_second = |seconds: u64| at(Duration::from_secs(seconds));
+        // The writer stops at minute 100, accepts calls without answering from
+        // minute 180, and answers again from minute 228.
+        let mut step = run_late_lease_step(|now| {
+            if now < minute(100) || now >= minute(228) {
+                WriterAnswer::Renews
+            } else if now < minute(180) {
+                WriterAnswer::RefusesAtOnce
+            } else {
+                WriterAnswer::Hangs
+            }
+        })?;
+        step.outcome?;
+
+        // The minute-60 renewal reached minute 240. From minute 180, each
+        // declined attempt ended two minutes after it started, and the next
+        // waited half the time then left: 29 minutes, 13.5, and 5.75. The
+        // early retry at minute 211 failed, and the attempt at 234:15 reached
+        // the recovered writer. The hung calls had delayed the step, so its
+        // latest progress came at minute 214, and the renewal reached one
+        // duration past the minute-211 check before it.
+        let retried = [minute(211), at_second(226 * 60 + 30)];
+        let renewed = at_second(234 * 60 + 15);
         assert_eq!(
-            clock.checks(),
-            [minute(60), minute(120), minute(180), minute(225)]
+            step.checks,
+            [
+                minute(60),
+                minute(120),
+                minute(180),
+                retried[0],
+                retried[1],
+                renewed
+            ]
         );
         assert_eq!(
-            attempts,
+            step.attempts,
             [
                 (minute(60), Some(minute(240))),
                 (minute(120), None),
                 (minute(180), None),
-                (minute(225), Some(minute(420))),
+                (retried[0], None),
+                (retried[1], None),
+                (renewed, Some(minute(451))),
             ]
         );
-        assert_eq!(held.builder.lease().expires_at(), minute(420));
-        held.builder
+        assert_eq!(step.held.builder.lease().expires_at(), minute(451));
+        step.held
+            .builder
             .heartbeat(WalletBuildLeaseHeartbeat::at(minute(250)))?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_renewal_declined_until_the_lease_expires_is_retried_a_bounded_number_of_times()
+    -> Result<(), Box<dyn Error>> {
+        // The writer stops at minute 100 and refuses every later call at once.
+        let step = run_late_lease_step(|now| {
+            if now < minute(100) {
+                WriterAnswer::Renews
+            } else {
+                WriterAnswer::RefusesAtOnce
+            }
+        })?;
+
+        // After the regular minute-120 and minute-180 checks, each attempt
+        // waited half the time left on the minute-240 lease, and five seconds
+        // once that half was shorter, so twelve declined attempts ran before
+        // the expiry. The thirteenth came within five seconds after it and
+        // failed, and the step asked for no renewal after that.
+        let asked_at = step
+            .attempts
+            .iter()
+            .map(|(asked_at, _)| *asked_at)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            asked_at.get(..5),
+            Some(
+                &[
+                    minute(60),
+                    minute(120),
+                    minute(180),
+                    minute(210),
+                    minute(225)
+                ][..]
+            )
+        );
+        assert_eq!(asked_at.len(), 14);
+        assert!(
+            asked_at
+                .iter()
+                .zip(asked_at.iter().skip(1))
+                .all(|(earlier, later)| lease_expiry_after(*earlier, MIN_RETRY_SPACING) <= *later)
+        );
+        let expiry = minute(240);
+        let after_expiry = asked_at
+            .iter()
+            .filter(|asked_at| **asked_at >= expiry)
+            .collect::<Vec<_>>();
+        assert_eq!(after_expiry.len(), 1);
+        assert_eq!(after_expiry.first(), asked_at.last().as_ref());
+        assert!(asked_at.last() < Some(&lease_expiry_after(expiry, MIN_RETRY_SPACING)));
+        let Err(RocksDbWalletError::WalletProjectionBuildLeaseExpiredDuringPhase {
+            phase,
+            expires_at,
+        }) = step.outcome
+        else {
+            return Err(format!("expected a named expiry, got {:?}", step.outcome).into());
+        };
+        assert_eq!(phase, "canonical replay and projection staging");
+        assert_eq!(expires_at, expiry);
         Ok(())
     }
 
