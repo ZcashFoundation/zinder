@@ -20,9 +20,9 @@ use async_trait::async_trait;
 use serde_json::Value as JsonValue;
 use sha2::{Digest as _, Sha256};
 use zebra_chain::{
-    block::{Block, merkle::Root as MerkleRoot},
+    block::{Block, MAX_BLOCK_BYTES, merkle::Root as MerkleRoot},
     parameters::NetworkKind,
-    serialization::{ZcashDeserialize, ZcashSerialize},
+    serialization::{CompactSize64, ZcashDeserialize, ZcashSerialize},
     transaction::Transaction,
     transparent::Address as ZebraTransparentAddress,
 };
@@ -59,6 +59,8 @@ const ORCHARD_ACTION_BYTES: usize = 820;
 const ORCHARD_ENC_CIPHERTEXT_OFFSET: usize = 5 * 32;
 const REPLACEMENT_CIPHERTEXT_SEED: u64 = 472;
 const ORCHARD_SPEND_AUTH_SIG_BYTES: usize = 64;
+// Leave room in the block for the fixture proof, header, and transparent data.
+const MAX_DENSE_ORCHARD_ACTIONS_PER_TX: u32 = 2_250;
 const ORCHARD_FIXED_MID_BYTES: usize = 1 + 8 + 32;
 const V5_COMMON_HEADER_BYTES: usize = 20;
 const COINBASE_SPEND_VALUE_A_ZATS: u64 = 300_000_000;
@@ -104,22 +106,36 @@ impl GeneratedChain {
         Self::build_with_tip_variant(spec, None)
     }
 
-    /// Generates the same prefix, then changes the first 32 ciphertext bytes
-    /// of each Orchard action at the replacement tip and adds one action.
-    pub(super) fn build_with_replacement_tip(spec: ChainSpecConfig) -> Result<Self, BenchError> {
+    /// Builds both chains, changing the first 32 ciphertext bytes of each
+    /// Orchard action at the replacement tip and adding one action.
+    pub(super) fn build_pair_with_replacement_tip(
+        spec: ChainSpecConfig,
+    ) -> Result<(Self, Self), BenchError> {
         let actions = spec
             .dense_orchard_actions_per_tx
             .checked_add(1)
+            .filter(|&actions| actions <= MAX_DENSE_ORCHARD_ACTIONS_PER_TX)
             .ok_or_else(|| {
-                BenchError::invalid_argument("replacement Orchard action count overflows")
+                BenchError::invalid_argument(format!(
+                    "--orchard-actions must be at most {} to allow an extra action at the replacement tip",
+                    MAX_DENSE_ORCHARD_ACTIONS_PER_TX - 1
+                ))
             })?;
-        Self::build_with_tip_variant(spec, Some(actions))
+        Ok((
+            Self::build(spec)?,
+            Self::build_with_tip_variant(spec, Some(actions))?,
+        ))
     }
 
     fn build_with_tip_variant(
         spec: ChainSpecConfig,
         replacement_tip_actions: Option<u32>,
     ) -> Result<Self, BenchError> {
+        if !(1..=MAX_DENSE_ORCHARD_ACTIONS_PER_TX).contains(&spec.dense_orchard_actions_per_tx) {
+            return Err(BenchError::invalid_argument(format!(
+                "dense Orchard actions per transaction must be between 1 and {MAX_DENSE_ORCHARD_ACTIONS_PER_TX}"
+            )));
+        }
         let base_raw = decode_fixture_block_bytes(REGTEST_BLOCK_1_JSON)?;
         let sample_v5_tx = extract_v5_shielded_tx_bytes(ORCHARD_TX_BLOCK_JSON)?;
         let dense_v5_tx =
@@ -899,14 +915,19 @@ fn scale_v5_orchard_actions(
     if target == tpl.actions.len() && ciphertext_seed.is_none() {
         return Ok(stripped_v5_tx.to_vec());
     }
-    let mut out = Vec::with_capacity(
-        tpl.prefix_through_sapling.len()
-            + 9
-            + target * (ORCHARD_ACTION_BYTES + ORCHARD_SPEND_AUTH_SIG_BYTES)
-            + tpl.mid_header.len()
-            + tpl.proof.len()
-            + 72,
-    );
+    let action_bytes = target
+        .checked_mul(ORCHARD_ACTION_BYTES + ORCHARD_SPEND_AUTH_SIG_BYTES)
+        .ok_or_else(fixture_size_error)?;
+    let capacity = checked_fixture_size(&[
+        tpl.prefix_through_sapling.len(),
+        CompactSize64::from(u64::from(target_actions)).zcash_serialized_size(),
+        action_bytes,
+        tpl.mid_header.len(),
+        CompactSize64::from(tpl.proof_len).zcash_serialized_size(),
+        tpl.proof.len(),
+        tpl.binding_sig.len(),
+    ])?;
+    let mut out = Vec::with_capacity(capacity);
     out.extend_from_slice(tpl.prefix_through_sapling);
     write_compact_size(&mut out, u64::from(target_actions));
     for idx in 0..target {
@@ -1067,7 +1088,39 @@ struct AssembledBlock {
     shielded_txids: Vec<[u8; 32]>,
 }
 
+fn fixture_size_error() -> BenchError {
+    BenchError::invalid_argument(format!(
+        "generated fixture exceeds the {MAX_BLOCK_BYTES}-byte block limit"
+    ))
+}
+
+fn checked_fixture_size(parts: &[usize]) -> Result<usize, BenchError> {
+    parts
+        .iter()
+        .copied()
+        .try_fold(0_usize, usize::checked_add)
+        .filter(|&bytes| u64::try_from(bytes).is_ok_and(|bytes| bytes <= MAX_BLOCK_BYTES))
+        .ok_or_else(fixture_size_error)
+}
+
 fn assemble_block_bytes(spec: &BlockAssemblySpec<'_>) -> Result<AssembledBlock, BenchError> {
+    let coinbase_bytes = rewrite_coinbase_with_height(spec.template_coinbase, spec.raw_height)?;
+    let v5_tx_copies = usize::try_from(spec.v5_tx_copies).map_err(|_| fixture_size_error())?;
+    let dense_bytes = spec
+        .dense_v5_tx
+        .len()
+        .checked_mul(v5_tx_copies)
+        .ok_or_else(fixture_size_error)?;
+    let total_txs =
+        1_u64 + u64::from(spec.transparent_spend_tx.is_some()) + u64::from(spec.v5_tx_copies);
+    let tx_count = usize::try_from(total_txs).map_err(|_| fixture_size_error())?;
+    let block_size = checked_fixture_size(&[
+        spec.template_header_and_sol.len(),
+        CompactSize64::from(total_txs).zcash_serialized_size(),
+        coinbase_bytes.len(),
+        spec.transparent_spend_tx.map_or(0, <[u8]>::len),
+        dense_bytes,
+    ])?;
     let mut header_and_sol = spec.template_header_and_sol.to_vec();
     header_and_sol[4..36].copy_from_slice(&spec.parent_hash.as_bytes());
     let timestamp = u32::try_from(BASE_UNIX_TIMESTAMP_MILLIS / 1_000)
@@ -1075,12 +1128,11 @@ fn assemble_block_bytes(spec: &BlockAssemblySpec<'_>) -> Result<AssembledBlock, 
         .saturating_add(spec.raw_height);
     header_and_sol[100..104].copy_from_slice(&timestamp.to_le_bytes());
 
-    let coinbase_bytes = rewrite_coinbase_with_height(spec.template_coinbase, spec.raw_height)?;
     let coinbase = Transaction::zcash_deserialize(coinbase_bytes.as_slice())
         .map_err(|source| BenchError::tip_replay(source.to_string()))?;
     let coinbase_txid = coinbase.hash().0;
 
-    let mut tx_hashes = Vec::with_capacity(usize::try_from(spec.v5_tx_copies).unwrap_or(0) + 2);
+    let mut tx_hashes = Vec::with_capacity(tx_count);
     tx_hashes.push(coinbase.hash());
     let mut extra_tx_bytes = Vec::new();
     let mut transparent_spend_txid = None;
@@ -1092,7 +1144,7 @@ fn assemble_block_bytes(spec: &BlockAssemblySpec<'_>) -> Result<AssembledBlock, 
         extra_tx_bytes.extend_from_slice(spend_raw);
     }
 
-    let mut shielded_txids = Vec::with_capacity(usize::try_from(spec.v5_tx_copies).unwrap_or(0));
+    let mut shielded_txids = Vec::with_capacity(v5_tx_copies);
     for copy_idx in 0..spec.v5_tx_copies {
         let mut tweaked = spec.dense_v5_tx.to_vec();
         if tweaked.len() >= 16 {
@@ -1112,10 +1164,7 @@ fn assemble_block_bytes(spec: &BlockAssemblySpec<'_>) -> Result<AssembledBlock, 
     let merkle_root: MerkleRoot = tx_hashes.into_iter().collect();
     header_and_sol[36..68].copy_from_slice(&merkle_root.0);
 
-    let total_txs =
-        1_u64 + u64::from(spec.transparent_spend_tx.is_some()) + u64::from(spec.v5_tx_copies);
-    let mut out =
-        Vec::with_capacity(header_and_sol.len() + 9 + coinbase_bytes.len() + extra_tx_bytes.len());
+    let mut out = Vec::with_capacity(block_size);
     out.extend_from_slice(&header_and_sol);
     write_compact_size(&mut out, total_txs);
     out.extend_from_slice(&coinbase_bytes);
@@ -1326,7 +1375,66 @@ mod tests {
     use zinder_ingest::{RawBlobPolicy, prepare_canonical_block};
     use zinder_source::{NodeSource as _, SourceChainCursor, SourceChainSegmentLimits};
 
-    use super::{AdvancingChainSource, ChainSpecConfig, GeneratedChain, bip34_height_push};
+    use super::{
+        AdvancingChainSource, ChainSpecConfig, GeneratedChain, MAX_DENSE_ORCHARD_ACTIONS_PER_TX,
+        bip34_height_push,
+    };
+    use crate::BenchError;
+
+    fn dense_fixture(actions: u32) -> ChainSpecConfig {
+        ChainSpecConfig {
+            base_blocks: 2,
+            live_blocks: 1,
+            reorg_window_blocks: 1,
+            dense_block_cadence: 1,
+            dense_txs_per_block: 1,
+            dense_orchard_actions_per_tx: actions,
+        }
+    }
+
+    #[test]
+    fn shared_fixture_rejects_oversized_action_counts_and_blocks() {
+        for actions in [MAX_DENSE_ORCHARD_ACTIONS_PER_TX + 1, u32::MAX] {
+            assert!(matches!(
+                GeneratedChain::build(dense_fixture(actions)),
+                Err(BenchError::InvalidArgument { reason }) if reason.contains("2250")
+            ));
+        }
+        let oversized_block = ChainSpecConfig {
+            dense_txs_per_block: 2,
+            ..dense_fixture(MAX_DENSE_ORCHARD_ACTIONS_PER_TX)
+        };
+        assert!(matches!(
+            GeneratedChain::build(oversized_block),
+            Err(BenchError::InvalidArgument { reason }) if reason.contains("2000000-byte block limit")
+        ));
+    }
+
+    #[test]
+    fn replacement_fixture_reserves_one_action_at_the_bound() -> Result<(), BenchError> {
+        for actions in [MAX_DENSE_ORCHARD_ACTIONS_PER_TX, u32::MAX] {
+            assert!(matches!(
+                GeneratedChain::build_pair_with_replacement_tip(dense_fixture(actions)),
+                Err(BenchError::InvalidArgument { reason }) if reason.contains("--orchard-actions must be at most 2249")
+            ));
+        }
+
+        let (base, replacement) = GeneratedChain::build_pair_with_replacement_tip(dense_fixture(
+            MAX_DENSE_ORCHARD_ACTIONS_PER_TX - 1,
+        ))?;
+        for (chain, actions) in [
+            (&base, MAX_DENSE_ORCHARD_ACTIONS_PER_TX - 1),
+            (&replacement, MAX_DENSE_ORCHARD_ACTIONS_PER_TX),
+        ] {
+            let tip = chain
+                .blocks
+                .get(&chain.final_tip_height)
+                .ok_or_else(|| BenchError::fixture_format("missing fixture tip"))?;
+            let prepared = prepare_canonical_block(tip, &chain.activations, RawBlobPolicy::All)?;
+            assert_eq!(prepared.tree_size_additions.orchard, actions);
+        }
+        Ok(())
+    }
 
     #[test]
     fn bip34_height_push_handles_heights_past_sixteen_and_boundaries() {

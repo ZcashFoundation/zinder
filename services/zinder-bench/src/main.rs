@@ -171,7 +171,7 @@ struct LiveTailReuseArgs {
     /// Start each round with a descending range.
     #[arg(long)]
     descending_first: bool,
-    /// Orchard actions per dense fixture block.
+    /// Orchard actions per dense fixture block (1 through 2,249).
     #[arg(long, default_value = "900")]
     orchard_actions: NonZeroU32,
     /// Deadline in seconds for opening and consuming a range RPC.

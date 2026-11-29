@@ -1576,7 +1576,7 @@ Key command flags:
 - `--scratch-dir <PATH>`: optional parent directory for per-arm RocksDB stores (defaults to the system temporary directory).
 - `--io-mode <direct|buffered>`: requests `RocksDbIoMode::Direct` (with buffered fallback if the filesystem rejects direct I/O) or forces `Buffered` (default `direct`).
 - `--tail-probe-blocks <N>`: width in blocks (`>= 2`) of descending live-tail `GetBlockRange(tip, floor)` probes (default `24`).
-- `--dense-orchard-actions-per-tx <N>`: Orchard actions synthesized per dense shielded transaction (default `2`).
+- `--dense-orchard-actions-per-tx <N>`: Orchard actions synthesized per dense shielded transaction (1 through 2,250, default `2`). All transactions in a generated block must fit within the 2,000,000-byte block limit.
 - `--segment-blocks <N>`, `--publish-workers <N>`, `--require-tail-eviction`: retained CLI compatibility flags after retiring `history-publisher` and `EncodedTail`; `--segment-blocks` no longer configures canonical sealing (always 4,096 blocks) or qualification boundary claims, and `--require-tail-eviction` fails validation because `EncodedTail` is retired.
 
 The three matched modes are `quiescent_control`, `ingest_active`, and
@@ -1623,6 +1623,10 @@ runs the first directional request on the newly published reader, the reverse
 leg, and any subsequent bidirectional repeats. Eight earlier blocks provide a
 disjoint control. `--request-timeout-secs` bounds opening and consuming each
 range RPC, with a default of 30 seconds.
+
+`--orchard-actions` accepts 1 through 2,249 actions in each dense fixture
+block. The replacement tip adds one action within the shared fixture limit
+of 2,250 actions per transaction.
 
 The JSON includes `report_format_version: 1` and records the preparation and
 commit, canonical oracle read, wallet projection, and reader publication

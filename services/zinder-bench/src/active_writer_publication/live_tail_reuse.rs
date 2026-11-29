@@ -60,7 +60,7 @@ pub struct LiveTailReuseConfig {
     pub rounds: NonZeroU32,
     /// Start each round with a descending request.
     pub descending_first: bool,
-    /// Number of Orchard actions in each dense block.
+    /// Orchard actions per dense block, up to 2,249 before the replacement's extra action.
     pub orchard_actions: NonZeroU32,
     /// Deadline to open a range and read it through EOF.
     pub request_timeout: Duration,
@@ -209,10 +209,7 @@ fn build_fixture(
         dense_txs_per_block: 1,
         dense_orchard_actions_per_tx: actions,
     };
-    Ok((
-        GeneratedChain::build(spec)?,
-        GeneratedChain::build_with_replacement_tip(spec)?,
-    ))
+    GeneratedChain::build_pair_with_replacement_tip(spec)
 }
 
 struct TrialStores {
