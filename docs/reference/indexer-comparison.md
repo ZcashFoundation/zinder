@@ -314,7 +314,7 @@ Limits:
 
 ## Source revisions
 
-The tables reflect Zinder `0.26.0` (`f40fa20`, reviewed 2026-11-26) alongside Go lightwalletd (reviewed 2026-11-20) and the other four projects (reviewed 2026-11-17). Zinder's public gRPC TLS entries describe the current source. Published builds and enabled features can differ. Exercise your client's sync, restore, and send flows before relying on a compatibility claim. [Zinder compatibility evidence](lightwalletd-compatibility.md#claim-boundary).
+The tables reflect Zinder `0.26.0` (`f40fa20`, reviewed 2026-11-26) alongside Go lightwalletd (reviewed 2026-11-20) and the other four projects (reviewed 2026-11-17). Zinder's public gRPC TLS entries and its Mainnet disk and first-sync rows describe the current source, which uses Canonical Schema v2 (Zinder `0.28.0` and later); `0.26.0` used Schema v1, so those rows do not size a `0.26.0` deployment. Published builds and enabled features can differ. Exercise your client's sync, restore, and send flows before relying on a compatibility claim. [Zinder compatibility evidence](lightwalletd-compatibility.md#claim-boundary).
 
 - [Zinder 0.26.0 at `f40fa20`](https://github.com/ZcashFoundation/zinder/commit/f40fa20)
 - [Zebra `main` at `86f3ac7`](https://github.com/ZcashFoundation/zebra/commit/86f3ac7e4dcf7644a88222b8678790ed68734e63)
@@ -533,7 +533,7 @@ The tables reflect Zinder `0.26.0` (`f40fa20`, reviewed 2026-11-26) alongside Go
 
 [^zingod-disk]: Live sync test provisions 160 GiB and marks it UNMEASURED ([zingod_index_construction.rs](https://github.com/zingolabs/zingod/blob/3664ce0bbea3f1945c84c8730359795b84959ed2/live-tests/sync/tests/zingod_index_construction.rs#L36-L37)).
 
-[^zinder-disk]: Approximate sizes at Mainnet height ~3.59M for a cold-certified canonical store with every-block tree-state checkpoints: ~31 GB canonical for `light-wallet`, ~31 GB canonical plus ~48 GB wallet store for `wallet`, and ~306 GB canonical plus ~48 GB wallet for `explorer` with `--full-blocks` (`storage.raw_blob_policy = "all"`). Initial wallet construction needs up to ~130 GB of temporary sort spill ([ADR-0004](../adrs/0004-storage-and-deployment-topologies.md), [ADR-0023](../adrs/0023-deployment-profiles.md), [deploying.md](../runbooks/deploying.md#what-you-need), [initial-sync.md](../runbooks/initial-sync.md)).
+[^zinder-disk]: Canonical Schema v2 (Zinder `0.28.0` and later), not the reviewed `0.26.0`. Approximate sizes at Mainnet height ~3.59M for a cold-certified canonical store with every-block tree-state checkpoints: ~31 GB canonical for `light-wallet`, ~31 GB canonical plus ~48 GB wallet store for `wallet`, and ~306 GB canonical plus ~48 GB wallet for `explorer` with `--full-blocks` (`storage.raw_blob_policy = "all"`). Initial wallet construction needs up to ~130 GB of temporary sort spill ([ADR-0004](../adrs/0004-storage-and-deployment-topologies.md), [ADR-0023](../adrs/0023-deployment-profiles.md), [deploying.md](../runbooks/deploying.md#what-you-need), [initial-sync.md](../runbooks/initial-sync.md)).
 
 [^zebra-sync]: A Zcash Foundation snapshot starts the node near the tip ([snapshots.md](https://github.com/ZcashFoundation/zebra/blob/86f3ac7e4dcf7644a88222b8678790ed68734e63/book/src/user/snapshots.md#L3-L5)).
 
