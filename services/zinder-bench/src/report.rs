@@ -32,8 +32,9 @@ use zinder_core::wire::encode_zinder_native_chain_name;
 mod segmented_comparison;
 
 pub use segmented_comparison::{
-    BUILD_GATE_STATISTIC, POSTGRES_WALLET_TABLES, PostgresSegmentedBuildComparison,
-    PostgresSegmentedPreparationSummary, PostgresSegmentedSizeComparison, PreparationComparison,
+    BUILD_GATE_STATISTIC, MATCHED_CANONICAL_PUBLICATION_MODE, POSTGRES_WALLET_TABLES,
+    PostgresSegmentedBuildComparison, PostgresSegmentedPreparationSummary,
+    PostgresSegmentedSizeComparison, PostgresSegmentedStreamingComparison, PreparationComparison,
     ROCKSDB_WALLET_FAMILIES_ABSENT_IN_POSTGRES, RocksDbBuildBaseline, SIZE_GATE_STATISTIC,
 };
 
@@ -1603,6 +1604,9 @@ pub struct PostgresSegmentedConfigSummary {
     pub concurrent_readers: u32,
     /// Mempool churn entries admitted and evicted per tip block.
     pub mempool_churn_txs_per_block: u32,
+    /// `schema_meta.recorded_at` of the build, in Unix microseconds; an attach
+    /// run reports the value of the build it continued, which links the two.
+    pub build_recorded_at_unix_micros: i64,
     /// Count of blocks loaded via bulk `COPY`.
     pub bulk_block_count: u64,
     /// Count of blocks appended incrementally during tip-following phases.
@@ -1777,10 +1781,13 @@ pub struct PostgresSegmentedFootprintSummary {
     pub wallet_storage_bytes: u64,
     /// Total PostgreSQL storage bytes (`canonical_storage_bytes + wallet_storage_bytes`).
     pub total_storage_bytes: u64,
-    /// WAL segment bytes retained in `pg_wal` at measurement, when the role may list them.
-    pub retained_wal_bytes: Option<u64>,
-    /// `total_storage_bytes + retained_wal_bytes`.
-    pub total_storage_bytes_with_retained_wal: Option<u64>,
+    /// Whole WAL segments from the last checkpoint's redo point to the insert
+    /// position: the WAL crash recovery needs, when readable.
+    pub recovery_wal_bytes: Option<u64>,
+    /// `total_storage_bytes + recovery_wal_bytes`.
+    pub total_storage_bytes_with_recovery_wal: Option<u64>,
+    /// Every file in the cluster's `pg_wal`, recycled segments included, when the role may list them.
+    pub pg_wal_directory_bytes: Option<u64>,
     /// Main heap fork bytes across all relations.
     pub total_heap_bytes: u64,
     /// Dedicated TOAST bytes across all relations.
@@ -1853,6 +1860,12 @@ pub struct PostgresSegmentedStreamingBaselineInput {
     pub output_block_count: u32,
     /// Output digest the `RocksDB` readers returned.
     pub output_digest_sha256: String,
+    /// Cache state the `RocksDB` readers started from.
+    pub cache_treatment: String,
+    /// CPU limit of the `RocksDB` streaming container, when recorded.
+    pub cpu_limit_cores: Option<f64>,
+    /// Memory limit of the `RocksDB` streaming container, when recorded.
+    pub memory_limit_bytes: Option<u64>,
     /// SHA-256 of the baseline report file.
     pub report_sha256: String,
 }
@@ -1900,17 +1913,22 @@ pub struct PostgresSegmentedGateEvaluation {
     pub build_time_ratio_vs_rocksdb: Option<f64>,
     /// Whether build-time ratio satisfied `<= 4.0` (`None` when unmeasured).
     pub build_time_gate_passed: Option<bool>,
+    /// `true` while the compared wallet is a provisional subset: a pass is not
+    /// final, while a miss stands, because a complete wallet only adds work.
+    pub build_time_gate_provisional: bool,
     /// Storage footprint ratio (`postgres_bytes / rocksdb_bytes`, target `< 2.0`).
     pub storage_size_ratio_vs_rocksdb: Option<f64>,
     /// Whether storage-size ratio satisfied `< 2.0` (`None` when unmeasured).
     pub storage_size_gate_passed: Option<bool>,
+    /// `true` while the compared wallet is a provisional subset, as for the build gate.
+    pub storage_size_gate_provisional: bool,
     /// Per-reader streaming throughput ratio (`postgres_rate / rocksdb_rate`, target `>= 0.5`).
     pub streaming_throughput_ratio_vs_rocksdb: Option<f64>,
     /// Whether streaming throughput ratio satisfied `>= 0.5` (`None` when unmeasured).
     pub streaming_throughput_gate_passed: Option<bool>,
     /// True when every standalone segmented invariant/gate was measured and passed.
     pub all_standalone_gates_passed: bool,
-    /// `Some(true)` when standalone and all three baseline comparisons are measured and pass; `Some(false)` when any measured gate fails; `None` when any gate comparison is unmeasured.
+    /// `Some(true)` when standalone and all three baseline comparisons are measured and pass with no provisional gate; `Some(false)` when any measured gate fails; `None` otherwise.
     pub all_baseline_gates_passed: Option<bool>,
 }
 
@@ -1951,6 +1969,8 @@ pub struct PostgresSegmentedStorageReport {
     pub build_comparison: PostgresSegmentedBuildComparison,
     /// Canonical, wallet, and combined sizes against the baseline, with and without WAL.
     pub size_comparison: PostgresSegmentedSizeComparison,
+    /// Cache state and client resources of the streaming measurement against the baseline.
+    pub streaming_comparison: PostgresSegmentedStreamingComparison,
     /// Completed build this run continued, for an attach run.
     pub attached_build: Option<PostgresSegmentedAttachedBuildSummary>,
     /// `PgBouncer` settings the pooled readers went through, when read.
@@ -2223,7 +2243,6 @@ impl PostgresSegmentedStorageReport {
                     && build.attach_seconds.is_finite()
                     && build.attach_seconds >= 0.0
                     && self.baseline_reports.rocksdb_build_report_sha256.is_none()
-                    && self.range_streaming.is_none()
             }
             _ => false,
         };
@@ -2274,12 +2293,9 @@ impl PostgresSegmentedStorageReport {
         let size = &self.size_comparison;
         let timings = &self.timings;
         let close = |left: f64, right: f64| (left - right).abs() <= left.abs().max(1.0) * 1e-9;
-        let expected_combined = timings.bulk_build_seconds
-            + timings.fresh_validation_seconds
-            + timings.durable_checkpoint_seconds;
         let wal_consistent = match (
-            self.footprint.retained_wal_bytes,
-            self.footprint.total_storage_bytes_with_retained_wal,
+            self.footprint.recovery_wal_bytes,
+            self.footprint.total_storage_bytes_with_recovery_wal,
         ) {
             (None, None) => true,
             (Some(wal), Some(total)) => {
@@ -2290,42 +2306,100 @@ impl PostgresSegmentedStorageReport {
         if !close(
             build.canonical_seconds + build.wallet_seconds,
             build.combined_seconds,
-        ) || !close(build.combined_seconds, expected_combined)
-            || !close(
-                build.wallet_seconds,
-                timings.wallet_projection_seconds
-                    + timings.wallet_copy_seconds
-                    + timings.wallet_finalize_seconds,
-            )
-            || timings.wallet_copy_seconds > timings.bulk_copy_seconds
+        ) || !close(
+            build.combined_seconds,
+            timings.bulk_build_seconds + timings.durable_checkpoint_seconds,
+        ) || !close(
+            build.excluded_postgres_fresh_validation_seconds,
+            timings.fresh_validation_seconds,
+        ) || !close(
+            build.wallet_seconds,
+            timings.wallet_projection_seconds
+                + timings.wallet_copy_seconds
+                + timings.wallet_finalize_seconds,
+        ) || timings.wallet_copy_seconds > timings.bulk_copy_seconds
             || timings.wallet_finalize_seconds > timings.finalize_seconds
             || !build.wallet_comparison_provisional
             || !size.wallet_comparison_provisional
             || !wal_consistent
             || size.total_bytes_without_wal != self.footprint.total_storage_bytes
-            || size.retained_wal_bytes != self.footprint.retained_wal_bytes
-            || size.total_bytes_with_retained_wal
-                != self.footprint.total_storage_bytes_with_retained_wal
+            || size.recovery_wal_bytes != self.footprint.recovery_wal_bytes
+            || size.total_bytes_with_recovery_wal
+                != self.footprint.total_storage_bytes_with_recovery_wal
+            || size.pg_wal_directory_bytes != self.footprint.pg_wal_directory_bytes
         {
             return Err(BenchError::report_format(
                 "postgres-segmented build or size comparison disagrees with its timings or footprint",
             ));
         }
+        self.validate_build_and_size_gates()
+    }
+
+    /// A build or size ratio needs a full-fixture build that ran the durable
+    /// checkpoint, matched preparation for the build, and recovery WAL for the
+    /// size; a provisional gate can never make every baseline gate pass.
+    fn validate_build_and_size_gates(&self) -> Result<(), BenchError> {
         let gate = &self.adr0004_gate_evaluation;
-        if gate.build_time_ratio_vs_rocksdb.is_some()
-            && (build.preparation.matched != Some(true)
+        let build = &self.build_comparison;
+        let size = &self.size_comparison;
+        let preparation = &build.preparation;
+        let envelopes_equal = preparation.postgres_client_cpu_limit_cores
+            == preparation.rocksdb_cpu_limit_cores
+            && preparation.postgres_client_memory_limit_bytes
+                == preparation.rocksdb_memory_limit_bytes;
+        let client = (
+            self.runtime_evidence.client_cpu_limit_cores,
+            self.runtime_evidence.client_memory_limit_bytes,
+        );
+        let clients_recorded = (
+            preparation.postgres_client_cpu_limit_cores,
+            preparation.postgres_client_memory_limit_bytes,
+        ) == client
+            && (
+                self.streaming_comparison.postgres_client_cpu_limit_cores,
+                self.streaming_comparison.postgres_client_memory_limit_bytes,
+            ) == client;
+        let full_bulk_build = self.attached_build.is_none()
+            && self.configuration.tip_follow_block_count == 0
+            && self.configuration.bulk_block_count == self.configuration.total_block_count;
+        let build_gated =
+            gate.build_time_ratio_vs_rocksdb.is_some() || gate.build_time_gate_passed.is_some();
+        let size_gated =
+            gate.storage_size_ratio_vs_rocksdb.is_some() || gate.storage_size_gate_passed.is_some();
+        if !clients_recorded
+            || (preparation.matched == Some(true) && !envelopes_equal)
+            || ((build_gated || size_gated)
+                && (!full_bulk_build || !self.durable_checkpoint_performed))
+        {
+            return Err(BenchError::report_format(
+                "postgres-segmented build and size ratios need a full-fixture bulk build with a durable checkpoint, and matched preparation needs the RocksDB client envelope",
+            ));
+        }
+        if build_gated
+            && (preparation.matched != Some(true)
+                || build.rocksdb_canonical_publication_mode
+                    != Some(MATCHED_CANONICAL_PUBLICATION_MODE)
                 || gate.build_time_ratio_vs_rocksdb != build.combined_ratio)
         {
             return Err(BenchError::report_format(
-                "postgres-segmented build ratio requires matched preparation and equals the combined ratio",
+                "postgres-segmented build ratio requires matched preparation, a trusted-fresh baseline, and equals the combined ratio",
             ));
         }
-        if gate.storage_size_ratio_vs_rocksdb.is_some()
-            && (self.footprint.retained_wal_bytes.is_none()
+        if size_gated
+            && (self.footprint.recovery_wal_bytes.is_none()
                 || gate.storage_size_ratio_vs_rocksdb != size.combined_ratio_with_wal)
         {
             return Err(BenchError::report_format(
-                "postgres-segmented size ratio requires retained WAL and equals the combined ratio with WAL",
+                "postgres-segmented size ratio requires recovery WAL and equals the combined ratio with WAL",
+            ));
+        }
+        if gate.build_time_gate_provisional != build.wallet_comparison_provisional
+            || gate.storage_size_gate_provisional != size.wallet_comparison_provisional
+            || (gate.all_baseline_gates_passed == Some(true)
+                && (gate.build_time_gate_provisional || gate.storage_size_gate_provisional))
+        {
+            return Err(BenchError::report_format(
+                "postgres-segmented provisional gates must follow the wallet comparison and cannot make every baseline gate pass",
             ));
         }
         Ok(())
@@ -2345,22 +2419,37 @@ impl PostgresSegmentedStorageReport {
             }
             return Ok(());
         };
-        validate_range_streaming_summary(streamed, self.validation.tip_height)?;
+        let streamed_tip = self
+            .attached_build
+            .as_ref()
+            .map_or(self.validation.tip_height, |build| build.build_tip_height);
+        validate_range_streaming_summary(streamed, streamed_tip)?;
+        let comparison = &self.streaming_comparison;
+        let envelopes_equal = comparison.postgres_client_cpu_limit_cores
+            == comparison.rocksdb_cpu_limit_cores
+            && comparison.postgres_client_memory_limit_bytes
+                == comparison.rocksdb_memory_limit_bytes;
+        let matched_consistent = comparison.matched != Some(true)
+            || (envelopes_equal
+                && comparison.rocksdb_cache_treatment.as_deref()
+                    == Some(comparison.postgres_cache_treatment));
         match (
             gate.streaming_throughput_ratio_vs_rocksdb,
             gate.streaming_throughput_gate_passed,
         ) {
-            (None, None) => Ok(()),
+            (None, None) if matched_consistent => Ok(()),
             (Some(ratio), Some(passed))
-                if ratio.is_finite()
+                if matched_consistent
+                    && ratio.is_finite()
                     && ratio > 0.0
+                    && comparison.matched == Some(true)
                     && gate.streaming_output_digest_matches_rocksdb == Some(true)
                     && passed == (ratio >= STREAMING_THROUGHPUT_MIN_RATIO) =>
             {
                 Ok(())
             }
             _ => Err(BenchError::report_format(
-                "postgres-segmented streaming gate requires a matching RocksDB digest and a ratio consistent with the 0.5 threshold",
+                "postgres-segmented streaming gate requires matched cache treatment and client resources, a matching RocksDB digest, and a ratio consistent with the 0.5 threshold",
             )),
         }
     }
@@ -2393,21 +2482,6 @@ impl PostgresSegmentedStorageReport {
         {
             return Err(BenchError::report_format(
                 "postgres-segmented concurrent_readers_zero_errors requires all N readers ready, overlapping, and executing transactions",
-            ));
-        }
-        if (self
-            .adr0004_gate_evaluation
-            .build_time_ratio_vs_rocksdb
-            .is_some()
-            || self
-                .adr0004_gate_evaluation
-                .build_time_gate_passed
-                .is_some())
-            && (self.configuration.tip_follow_block_count != 0
-                || self.configuration.bulk_block_count != self.configuration.total_block_count)
-        {
-            return Err(BenchError::report_format(
-                "postgres-segmented build_time_ratio_vs_rocksdb is only valid when the full fixture is built in the bulk phase (tip_follow_block_count == 0)",
             ));
         }
         self.validate_runtime_resources()
@@ -2796,13 +2870,16 @@ pub fn build_postgres_segmented_storage_report(
         &run,
         &inputs.construction_stage_metrics,
     );
+    let client = segmented_comparison::ClientEnvelope::of_postgres_client(&inputs.runtime_evidence);
     let build_comparison =
-        segmented_comparison::compare_build(&run, &preparation, matched_baseline);
+        segmented_comparison::compare_build(&run, &preparation, client, matched_baseline);
     let size_comparison = segmented_comparison::compare_size(&run, matched_baseline);
+    let streaming_comparison =
+        segmented_comparison::compare_streaming(client, inputs.streaming_baseline.as_ref());
     let adr0004_gate_evaluation = evaluate_adr0004_gates(
         &fixture,
         &run,
-        (&build_comparison, &size_comparison),
+        (&build_comparison, &size_comparison, &streaming_comparison),
         (inputs.baseline.as_ref(), inputs.streaming_baseline.as_ref()),
     );
 
@@ -2843,6 +2920,7 @@ pub fn build_postgres_segmented_storage_report(
         preparation,
         build_comparison,
         size_comparison,
+        streaming_comparison,
         attached_build,
         pooler_settings: inputs.pooler_settings,
         baseline_reports,
@@ -2963,6 +3041,7 @@ fn build_segmented_config_summary(
         reader_mode: run.reader_mode.as_str().to_owned(),
         concurrent_readers: run.concurrent_readers,
         mempool_churn_txs_per_block: run.mempool_churn_txs_per_block,
+        build_recorded_at_unix_micros: run.build_recorded_at_unix_micros,
         bulk_block_count: run.bulk_block_count,
         tip_follow_block_count: run.tip_follow_block_count,
         total_block_count: run.total_block_count,
@@ -3056,8 +3135,9 @@ fn build_segmented_footprint_summary(
         canonical_storage_bytes: footprint.canonical_storage_bytes,
         wallet_storage_bytes: footprint.wallet_storage_bytes,
         total_storage_bytes: footprint.total_storage_bytes,
-        retained_wal_bytes: footprint.retained_wal_bytes,
-        total_storage_bytes_with_retained_wal: footprint.total_storage_bytes_with_retained_wal,
+        recovery_wal_bytes: footprint.recovery_wal_bytes,
+        total_storage_bytes_with_recovery_wal: footprint.total_storage_bytes_with_recovery_wal,
+        pg_wal_directory_bytes: footprint.pg_wal_directory_bytes,
         total_heap_bytes: footprint.total_heap_bytes,
         total_toast_bytes: footprint.total_toast_bytes,
         total_index_bytes: footprint.total_index_bytes,
@@ -3103,14 +3183,19 @@ struct StreamingGateComparison {
     streaming_throughput_gate_passed: Option<bool>,
 }
 
+/// Gates the build and size ratios. Both need the durable checkpoint, without
+/// which the build skipped writing its pages and `pg_wal` still holds them;
+/// the build ratio also needs matched preparation.
 fn evaluate_baseline_comparison(
+    run: &PostgresSegmentedRunReport,
     build: &PostgresSegmentedBuildComparison,
     size: &PostgresSegmentedSizeComparison,
 ) -> BaselineGateComparison {
+    let durable = run.durable_checkpoint_performed;
     let build_time_ratio_vs_rocksdb = build
         .combined_ratio
-        .filter(|_| build.preparation.matched == Some(true));
-    let storage_size_ratio_vs_rocksdb = size.combined_ratio_with_wal;
+        .filter(|_| durable && build.preparation.matched == Some(true));
+    let storage_size_ratio_vs_rocksdb = size.combined_ratio_with_wal.filter(|_| durable);
     BaselineGateComparison {
         rocksdb_build_seconds: build_time_ratio_vs_rocksdb.and(build.rocksdb_combined_seconds),
         rocksdb_storage_bytes: size.rocksdb_total_bytes_with_wal,
@@ -3121,18 +3206,28 @@ fn evaluate_baseline_comparison(
     }
 }
 
-/// Compares the `PostgreSQL` streaming measurement with a `RocksDB` baseline
-/// over the same fixture, stored set, range, reader count, and chunk size.
+/// Compares the `PostgreSQL` streaming measurement with a matched `RocksDB` baseline.
+///
+/// The baseline must cover the same fixture, stored set, range, reader count,
+/// chunk size, cache treatment, and client resources. An attach run streams
+/// its build's range, so the baseline must come from the build fixture.
 fn evaluate_streaming_comparison(
     fixture: &FixtureSummary,
     run: &PostgresSegmentedRunReport,
+    comparison: &PostgresSegmentedStreamingComparison,
     baseline: Option<&PostgresSegmentedStreamingBaselineInput>,
 ) -> StreamingGateComparison {
     let (Some(streamed), Some(base)) = (run.range_streaming.as_ref(), baseline) else {
         return StreamingGateComparison::default();
     };
-    let fixture_manifest_sha256 = &fixture.digest_sha256;
-    let matched = base.fixture_manifest_sha256 == *fixture_manifest_sha256
+    let fixture_manifest_sha256 = run
+        .attached_build
+        .as_ref()
+        .map_or(&fixture.digest_sha256, |build| {
+            &build.build_fixture_manifest_sha256
+        });
+    let matched = comparison.matched == Some(true)
+        && base.fixture_manifest_sha256 == *fixture_manifest_sha256
         && base.full_blocks == run.full_blocks
         && (
             base.start_height,
@@ -3185,9 +3280,10 @@ fn evaluate_tip_commit_latency(run: &PostgresSegmentedRunReport) -> Option<bool>
 fn evaluate_adr0004_gates(
     fixture: &FixtureSummary,
     run: &PostgresSegmentedRunReport,
-    (build, size): (
+    (build, size, streaming_comparison): (
         &PostgresSegmentedBuildComparison,
         &PostgresSegmentedSizeComparison,
+        &PostgresSegmentedStreamingComparison,
     ),
     (baseline, streaming_baseline): (
         Option<&PostgresSegmentedBaselineInput>,
@@ -3210,8 +3306,11 @@ fn evaluate_adr0004_gates(
         && live_tail_bounded
         && concurrent_readers_zero_errors;
 
-    let cmp = evaluate_baseline_comparison(build, size);
-    let streaming = evaluate_streaming_comparison(fixture, run, streaming_baseline);
+    let cmp = evaluate_baseline_comparison(run, build, size);
+    let streaming =
+        evaluate_streaming_comparison(fixture, run, streaming_comparison, streaming_baseline);
+    let build_time_gate_provisional = build.wallet_comparison_provisional;
+    let storage_size_gate_provisional = size.wallet_comparison_provisional;
     let baseline_provided = baseline.is_some() || streaming_baseline.is_some();
     let standalone_failed = tip_commit_latency_under_2s == Some(false)
         || !max_segment_bytes_respected
@@ -3225,6 +3324,8 @@ fn evaluate_adr0004_gates(
     } else if standalone_failed || any_baseline_failed {
         Some(false)
     } else if all_standalone_gates_passed
+        && !build_time_gate_provisional
+        && !storage_size_gate_provisional
         && cmp.build_time_gate_passed == Some(true)
         && cmp.storage_size_gate_passed == Some(true)
         && streaming.streaming_throughput_gate_passed == Some(true)
@@ -3258,8 +3359,10 @@ fn evaluate_adr0004_gates(
         streaming_bytes_ratio_vs_rocksdb: streaming.streaming_bytes_ratio_vs_rocksdb,
         build_time_ratio_vs_rocksdb: cmp.build_time_ratio_vs_rocksdb,
         build_time_gate_passed: cmp.build_time_gate_passed,
+        build_time_gate_provisional,
         storage_size_ratio_vs_rocksdb: cmp.storage_size_ratio_vs_rocksdb,
         storage_size_gate_passed: cmp.storage_size_gate_passed,
+        storage_size_gate_provisional,
         streaming_throughput_ratio_vs_rocksdb: streaming.streaming_throughput_ratio_vs_rocksdb,
         streaming_throughput_gate_passed: streaming.streaming_throughput_gate_passed,
         all_standalone_gates_passed,
@@ -5474,16 +5577,14 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
         assert_eq!(seg.adr0004_gate_evaluation.build_time_gate_passed, None);
         assert_eq!(
             seg.adr0004_gate_evaluation.storage_size_ratio_vs_rocksdb,
-            Some(1.0)
+            None
         );
-        assert_eq!(
-            seg.size_comparison.combined_ratio_without_wal,
-            Some(96_000.0 / 99_000.0)
-        );
+        assert_eq!(seg.size_comparison.combined_ratio_without_wal, None);
         assert!(seg.build_comparison.wallet_comparison_provisional);
         assert_eq!(seg.adr0004_gate_evaluation.all_baseline_gates_passed, None);
 
-        // Full-fixture bulk build (tip_follow_block_count == 0) compares build + fresh validation.
+        // A full-fixture bulk build compares the build through the durable
+        // checkpoint; its fresh validation is measured but excluded.
         let mut full_bulk = inputs;
         full_bulk.run.bulk_block_count = 10;
         full_bulk.run.tip_follow_block_count = 0;
@@ -5503,13 +5604,172 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
             seg_bulk
                 .adr0004_gate_evaluation
                 .build_time_ratio_vs_rocksdb
-                .is_some_and(|ratio| (ratio - 3.55).abs() < 1e-9)
+                .is_some_and(|ratio| (ratio - 3.05).abs() < 1e-9)
+        );
+        assert!(
+            (seg_bulk
+                .build_comparison
+                .excluded_postgres_fresh_validation_seconds
+                - 0.5)
+                .abs()
+                < 1e-9
         );
         assert_eq!(seg_bulk.build_comparison.preparation.matched, Some(true));
         assert_eq!(
             seg_bulk.adr0004_gate_evaluation.build_time_gate_passed,
             Some(true)
         );
+        assert_eq!(
+            seg_bulk
+                .adr0004_gate_evaluation
+                .storage_size_ratio_vs_rocksdb,
+            Some(1.0)
+        );
+        assert_eq!(
+            seg_bulk.size_comparison.combined_ratio_without_wal,
+            Some(96_000.0 / 99_000.0)
+        );
+        Ok(())
+    }
+
+    fn full_bulk_inputs() -> super::PostgresSegmentedReportInputs {
+        let mut inputs = sample_postgres_segmented_inputs();
+        inputs.run.bulk_block_count = 10;
+        inputs.run.tip_follow_block_count = 0;
+        inputs.run.concurrent_readers = 0;
+        inputs.run.reader_workload.ready_workers = 0;
+        inputs.run.reader_workload.overlapping_workers = 0;
+        inputs.run.reader_workload.completed_transactions = 0;
+        inputs.run.timings.tip_prepare_seconds = 0.0;
+        inputs
+    }
+
+    fn segmented(
+        report: &super::BenchmarkReport,
+    ) -> Result<&super::PostgresSegmentedStorageReport, crate::BenchError> {
+        report
+            .postgres_segmented_storage()
+            .ok_or_else(|| crate::BenchError::report_format("expected segmented variant"))
+    }
+
+    #[test]
+    fn postgres_segmented_withholds_build_and_size_gates_without_a_durable_checkpoint()
+    -> Result<(), crate::BenchError> {
+        let mut inputs = full_bulk_inputs();
+        inputs.run.durable_checkpoint_performed = false;
+        let report =
+            super::build_postgres_segmented_storage_report(sample_fixture_summary(), inputs);
+        report.validate()?;
+        let seg = segmented(&report)?;
+        assert!(seg.build_comparison.combined_ratio.is_some());
+        assert_eq!(
+            seg.adr0004_gate_evaluation.build_time_ratio_vs_rocksdb,
+            None
+        );
+        assert_eq!(
+            seg.adr0004_gate_evaluation.storage_size_ratio_vs_rocksdb,
+            None
+        );
+
+        let mut claimed = seg.clone();
+        claimed
+            .adr0004_gate_evaluation
+            .storage_size_ratio_vs_rocksdb = claimed.size_comparison.combined_ratio_with_wal;
+        claimed.adr0004_gate_evaluation.storage_size_gate_passed = Some(true);
+        assert!(claimed.validate_segmented().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn postgres_segmented_build_gate_needs_the_rocksdb_client_envelope()
+    -> Result<(), crate::BenchError> {
+        let mut inputs = full_bulk_inputs();
+        if let Some(ref mut base) = inputs.baseline {
+            base.build.cpu_limit_cores = Some(7.5);
+            base.build.memory_limit_bytes = Some(16_642_998_272);
+        }
+        inputs.cpu_limit_cores = Some(9.0);
+        inputs.memory_limit_bytes = Some(16_642_998_272 + 8_589_934_592);
+        inputs.runtime_evidence.client_cpu_limit_cores = Some(1.5);
+        inputs.runtime_evidence.client_memory_limit_bytes = Some(16_642_998_272);
+        inputs.runtime_evidence.database_cpu_limit_cores = Some(7.5);
+        inputs.runtime_evidence.database_memory_limit_bytes = Some(8_589_934_592);
+        let starved = super::build_postgres_segmented_storage_report(
+            sample_fixture_summary(),
+            inputs.clone(),
+        );
+        starved.validate()?;
+        let seg = segmented(&starved)?;
+        assert_eq!(seg.build_comparison.preparation.matched, Some(false));
+        assert_eq!(
+            seg.build_comparison
+                .preparation
+                .postgres_client_cpu_limit_cores,
+            Some(1.5)
+        );
+        assert_eq!(
+            seg.build_comparison.preparation.rocksdb_cpu_limit_cores,
+            Some(7.5)
+        );
+        assert_eq!(
+            seg.adr0004_gate_evaluation.build_time_ratio_vs_rocksdb,
+            None
+        );
+
+        inputs.cpu_limit_cores = Some(13.5);
+        inputs.runtime_evidence.client_cpu_limit_cores = Some(7.5);
+        inputs.runtime_evidence.database_cpu_limit_cores = Some(6.0);
+        let matched =
+            super::build_postgres_segmented_storage_report(sample_fixture_summary(), inputs);
+        matched.validate()?;
+        let seg_matched = segmented(&matched)?;
+        assert_eq!(seg_matched.build_comparison.preparation.matched, Some(true));
+        assert!(
+            seg_matched
+                .adr0004_gate_evaluation
+                .build_time_ratio_vs_rocksdb
+                .is_some()
+        );
+
+        let mut forged = seg.clone();
+        forged.build_comparison.preparation.matched = Some(true);
+        assert!(forged.validate_segmented().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn postgres_segmented_provisional_wallet_keeps_every_baseline_gate_from_passing()
+    -> Result<(), crate::BenchError> {
+        let digest = "ab".repeat(32);
+        let mut inputs = full_bulk_inputs();
+        inputs.run.range_streaming = Some(sample_range_streaming(&digest, 60.0));
+        inputs.run.timings.range_streaming_seconds = 0.2;
+        inputs.streaming_baseline = Some(sample_streaming_baseline(&digest, 100.0));
+        let mut fast = sample_rocksdb_build_baseline();
+        fast.total_seconds = 3.0;
+        if let Some(ref mut base) = inputs.baseline {
+            base.build = fast;
+        }
+        let report =
+            super::build_postgres_segmented_storage_report(sample_fixture_summary(), inputs);
+        report.validate()?;
+        let seg = segmented(&report)?;
+        let gate = &seg.adr0004_gate_evaluation;
+        assert_eq!(gate.build_time_gate_passed, Some(true));
+        assert_eq!(gate.storage_size_gate_passed, Some(true));
+        assert_eq!(gate.streaming_throughput_gate_passed, Some(true));
+        assert!(gate.build_time_gate_provisional);
+        assert!(gate.storage_size_gate_provisional);
+        assert_ne!(gate.all_baseline_gates_passed, Some(true));
+
+        let mut forged = seg.clone();
+        forged.adr0004_gate_evaluation.all_baseline_gates_passed = Some(true);
+        assert!(forged.validate_segmented().is_err());
+        let mut unflagged = seg.clone();
+        unflagged
+            .adr0004_gate_evaluation
+            .build_time_gate_provisional = false;
+        assert!(unflagged.validate_segmented().is_err());
         Ok(())
     }
 
@@ -5938,6 +6198,7 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
             peak_live_utxo_entries: 7,
             attached_build: None,
             run_sequence_digest_hex: "22".repeat(32),
+            build_recorded_at_unix_micros: 1_700_000_000_000_000,
         }
     }
 
@@ -5965,6 +6226,8 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
             wallet_wal_bytes: 0,
             block_prepare_concurrency: 1,
             tree_hashing_workers: 1,
+            cpu_limit_cores: None,
+            memory_limit_bytes: None,
             preparation_stages: crate::preparation_stages::REQUIRED_MATCHED_PREPARATION_STAGES
                 .into_iter()
                 .map(|stage| {
@@ -6034,6 +6297,10 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
             per_reader_bytes_per_second_mean: blocks_per_second * 100.0,
             output_block_count: 6,
             output_digest_sha256: digest_sha256.to_owned(),
+            cache_treatment: crate::range_streaming::RANGE_STREAMING_WARM_CACHE_TREATMENT
+                .to_owned(),
+            cpu_limit_cores: None,
+            memory_limit_bytes: None,
             report_sha256: "44".repeat(32),
         }
     }
@@ -6086,7 +6353,7 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
         );
         assert_eq!(differing_gate.streaming_throughput_ratio_vs_rocksdb, None);
 
-        let mut other_readers = inputs;
+        let mut other_readers = inputs.clone();
         if let Some(ref mut base) = other_readers.streaming_baseline {
             base.reader_count = 4;
         }
@@ -6096,6 +6363,95 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
             unmatched.postgres_segmented_storage().and_then(|seg| seg
                 .adr0004_gate_evaluation
                 .streaming_throughput_ratio_vs_rocksdb),
+            None
+        );
+
+        assert_streaming_gate_needs_matched_cache_and_resources(inputs)
+    }
+
+    fn assert_streaming_gate_needs_matched_cache_and_resources(
+        inputs: super::PostgresSegmentedReportInputs,
+    ) -> Result<(), crate::BenchError> {
+        let mut cold_rocksdb = inputs.clone();
+        if let Some(ref mut base) = cold_rocksdb.streaming_baseline {
+            base.cache_treatment =
+                crate::range_streaming::RANGE_STREAMING_AS_OPENED_CACHE_TREATMENT.to_owned();
+        }
+        let cold =
+            super::build_postgres_segmented_storage_report(sample_fixture_summary(), cold_rocksdb);
+        cold.validate()?;
+        let cold_seg = segmented(&cold)?;
+        assert_eq!(cold_seg.streaming_comparison.matched, Some(false));
+        assert_eq!(
+            cold_seg
+                .adr0004_gate_evaluation
+                .streaming_throughput_ratio_vs_rocksdb,
+            None
+        );
+
+        let mut bigger_rocksdb = inputs;
+        if let Some(ref mut base) = bigger_rocksdb.streaming_baseline {
+            base.cpu_limit_cores = Some(7.5);
+        }
+        let starved = super::build_postgres_segmented_storage_report(
+            sample_fixture_summary(),
+            bigger_rocksdb,
+        );
+        starved.validate()?;
+        let starved_seg = segmented(&starved)?;
+        assert_eq!(starved_seg.streaming_comparison.matched, Some(false));
+        assert_eq!(
+            starved_seg.streaming_comparison.rocksdb_cpu_limit_cores,
+            Some(7.5)
+        );
+        assert_eq!(
+            starved_seg
+                .adr0004_gate_evaluation
+                .streaming_throughput_gate_passed,
+            None
+        );
+        let mut forged = starved_seg.clone();
+        forged.streaming_comparison.matched = Some(true);
+        assert!(forged.validate_segmented().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn postgres_segmented_attach_streams_its_build_range_against_the_build_baseline()
+    -> Result<(), crate::BenchError> {
+        let digest = "ab".repeat(32);
+        let (fixture, mut inputs) = sample_attach_inputs();
+        let mut streamed = sample_range_streaming(&digest, 60.0);
+        streamed.end_height = 6;
+        streamed.block_count = 2;
+        streamed.output.block_count = 2;
+        streamed.output.last_height = 6;
+        for reader in &mut streamed.readers {
+            reader.block_count = 2;
+        }
+        inputs.run.range_streaming = Some(streamed);
+        inputs.run.timings.range_streaming_seconds = 0.2;
+        let mut baseline = sample_streaming_baseline(&digest, 100.0);
+        baseline.fixture_manifest_sha256 = "88".repeat(32);
+        baseline.end_height = 6;
+        baseline.output_block_count = 2;
+        inputs.streaming_baseline = Some(baseline.clone());
+        let report =
+            super::build_postgres_segmented_storage_report(fixture.clone(), inputs.clone());
+        report.validate()?;
+        let gate = &segmented(&report)?.adr0004_gate_evaluation;
+        assert_eq!(gate.streaming_throughput_ratio_vs_rocksdb, Some(0.6));
+
+        let mut tip_baseline = inputs;
+        tip_baseline.streaming_baseline = Some(super::PostgresSegmentedStreamingBaselineInput {
+            fixture_manifest_sha256: fixture.digest_sha256.clone(),
+            ..baseline
+        });
+        let other = super::build_postgres_segmented_storage_report(fixture, tip_baseline);
+        assert_eq!(
+            segmented(&other)?
+                .adr0004_gate_evaluation
+                .streaming_throughput_ratio_vs_rocksdb,
             None
         );
         Ok(())
@@ -6161,8 +6517,9 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
             canonical_storage_bytes: 80_000,
             wallet_storage_bytes: 16_000,
             total_storage_bytes: 96_000,
-            retained_wal_bytes: Some(4_000),
-            total_storage_bytes_with_retained_wal: Some(100_000),
+            recovery_wal_bytes: Some(4_000),
+            total_storage_bytes_with_recovery_wal: Some(100_000),
+            pg_wal_directory_bytes: Some(64_000),
             total_heap_bytes: 40_000,
             total_toast_bytes: 24_000,
             total_index_bytes: 32_000,

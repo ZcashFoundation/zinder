@@ -14,12 +14,17 @@ use zinder_bench::{
     BenchError,
     compact_block_range_output::{CompactBlockRangeOutputEvidence, compact_block_range_output},
     range_streaming::{
-        DEFAULT_RANGE_STREAMING_CHUNK_BLOCKS, RangeChunk, RangeChunkReader, RangeStreamingPlan,
+        DEFAULT_RANGE_STREAMING_CHUNK_BLOCKS, RANGE_STREAMING_AS_OPENED_CACHE_TREATMENT,
+        RANGE_STREAMING_WARM_CACHE_TREATMENT, RangeChunk, RangeChunkReader, RangeStreamingPlan,
         RangeStreamingSummary, run_range_streaming,
+    },
+    report::{
+        BenchmarkRunProvenance, ReportProvenance, RunnerProvenance, is_immutable_image_reference,
+        is_valid_benchmark_trial_id,
     },
 };
 use zinder_compat_lightwalletd::{BLOCK_RANGE_CHUNK_MAX_BYTES, BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES};
-use zinder_core::{BlockHeight, BlockHeightRange, CompactBlockArtifact};
+use zinder_core::{BlockHeight, BlockHeightRange, CompactBlockArtifact, UnixTimestampMillis};
 use zinder_query::{
     CanonicalReader, DEFAULT_MAX_COMPACT_BLOCK_RANGE, RocksDbCanonicalReader,
     read_on_blocking_thread,
@@ -39,6 +44,8 @@ const REPORT_FORMAT_VERSION: u16 = 5;
 pub(crate) struct CompactBlockRangeArgs {
     #[command(flatten)]
     pub(crate) store: ReadStoreArgs,
+    #[command(flatten)]
+    provenance: CampaignProvenanceArgs,
     /// Stream one contiguous ascending range from this height to the READY
     /// tip instead of timing the fixed ranges.
     #[arg(long)]
@@ -49,6 +56,93 @@ pub(crate) struct CompactBlockRangeArgs {
     /// Maximum blocks per streamed chunk.
     #[arg(long, default_value_t = DEFAULT_RANGE_STREAMING_CHUNK_BLOCKS, requires = "streaming_start_height")]
     streaming_chunk_blocks: u32,
+    /// Stream the range once with one reader before the measured pass, so the
+    /// readers start from caches warmed by a full read, as the segmented
+    /// `PostgreSQL` arm's readers do after its fresh validation.
+    #[arg(long, requires = "streaming_start_height")]
+    streaming_warm_up: bool,
+}
+
+/// Campaign identity and the resource envelope of the measuring container.
+#[derive(Args)]
+struct CampaignProvenanceArgs {
+    /// Campaign trial identity shared by the arms of one trial.
+    #[arg(long)]
+    trial_id: Option<String>,
+    /// Stable operator label for the runner.
+    #[arg(long)]
+    runner_id: Option<String>,
+    /// CPU limit applied to the benchmark container, in logical cores.
+    #[arg(long)]
+    cpu_limit_cores: Option<f64>,
+    /// Memory limit applied to the benchmark container, in bytes.
+    #[arg(long)]
+    memory_limit_bytes: Option<u64>,
+    /// Stable operator-defined storage performance class.
+    #[arg(long)]
+    storage_class: Option<String>,
+    /// Immutable container image reference for the measured binary.
+    #[arg(long)]
+    image_reference: Option<String>,
+}
+
+impl CampaignProvenanceArgs {
+    fn validate(&self) -> Result<(), BenchError> {
+        if self
+            .trial_id
+            .as_deref()
+            .is_some_and(|trial_id| !is_valid_benchmark_trial_id(trial_id))
+        {
+            return Err(BenchError::invalid_argument(
+                "--trial-id must be nonblank ASCII without control chars or path separators",
+            ));
+        }
+        if self
+            .cpu_limit_cores
+            .is_some_and(|cores| !cores.is_finite() || cores <= 0.0)
+            || self.memory_limit_bytes == Some(0)
+        {
+            return Err(BenchError::invalid_argument(
+                "--cpu-limit-cores and --memory-limit-bytes must be greater than zero",
+            ));
+        }
+        if self
+            .image_reference
+            .as_deref()
+            .is_some_and(|reference| !is_immutable_image_reference(reference))
+        {
+            return Err(BenchError::invalid_argument(
+                "--image-reference must be a sha256 image ID or digest-pinned reference",
+            ));
+        }
+        Ok(())
+    }
+
+    fn provenance(
+        &self,
+        software_revision: &str,
+        (started_at_unix_millis, completed_at_unix_millis): (u64, u64),
+    ) -> ReportProvenance {
+        ReportProvenance {
+            benchmark_version: env!("CARGO_PKG_VERSION"),
+            software_revision: Some(software_revision.to_owned()),
+            run: BenchmarkRunProvenance {
+                trial_id: self.trial_id.clone(),
+                fixture_cache_policy: None,
+                started_at_unix_millis,
+                completed_at_unix_millis,
+            },
+            runner: RunnerProvenance {
+                id: self.runner_id.clone(),
+                cpu_limit_cores: self.cpu_limit_cores,
+                memory_limit_bytes: self.memory_limit_bytes,
+                storage_class: self.storage_class.clone(),
+            },
+            image_reference: self.image_reference.clone(),
+            target_os: std::env::consts::OS,
+            target_arch: std::env::consts::ARCH,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -59,11 +153,15 @@ pub(crate) struct RocksDbCompactBlockRangeReport {
     mode: &'static str,
     /// Raw-blob retention persisted in the measured store, which fixes its stored module set.
     raw_blob_retention: &'static str,
+    /// Trial, run interval, runner, and container resource limits.
+    provenance: ReportProvenance,
     #[serde(flatten)]
     environment: ReadEnvironment,
     ready_fence: ReadyFenceSummary,
     cases: Vec<CompactBlockRangeCase>,
     bounded_cases: Vec<CompactBlockRangeCase>,
+    /// Cache state the streaming readers started from, in range-streaming mode.
+    range_streaming_cache_treatment: Option<&'static str>,
     range_streaming: Option<RangeStreamingSummary>,
 }
 
@@ -108,28 +206,66 @@ struct RangeRead {
     max_bytes: Option<usize>,
 }
 
+/// One range-streaming measurement request.
+#[derive(Clone, Copy)]
+struct StreamingRequest {
+    start_height: BlockHeight,
+    reader_count: NonZeroU32,
+    chunk_blocks: NonZeroU32,
+    warm_up: bool,
+}
+
+/// What one mode measured, before the report adds provenance.
+struct ModeMeasurement {
+    mode: &'static str,
+    ready: CanonicalStoreReadyEvidence,
+    cases: Vec<CompactBlockRangeCase>,
+    bounded_cases: Vec<CompactBlockRangeCase>,
+    range_streaming_cache_treatment: Option<&'static str>,
+    range_streaming: Option<RangeStreamingSummary>,
+}
+
 pub(crate) async fn run_rocksdb_compact_block_range(
     args: &CompactBlockRangeArgs,
 ) -> Result<RocksDbCompactBlockRangeReport, BenchError> {
+    let started_at_unix_millis = UnixTimestampMillis::now().value();
+    args.provenance.validate()?;
     let streaming = args
         .streaming_start_height
         .map(|start_height| {
-            Ok::<_, BenchError>((
-                BlockHeight::new(start_height),
-                nonzero(args.streaming_readers, "--streaming-readers")?,
-                nonzero(args.streaming_chunk_blocks, "--streaming-chunk-blocks")?,
-            ))
+            Ok::<_, BenchError>(StreamingRequest {
+                start_height: BlockHeight::new(start_height),
+                reader_count: nonzero(args.streaming_readers, "--streaming-readers")?,
+                chunk_blocks: nonzero(args.streaming_chunk_blocks, "--streaming-chunk-blocks")?,
+                warm_up: args.streaming_warm_up,
+            })
         })
         .transpose()?;
     let (store, environment) = args.store.prepare()?;
-    if let Some((start_height, readers, chunk_blocks)) = streaming {
-        return run_range_streaming_mode(
-            &store,
-            environment,
-            (start_height, readers, chunk_blocks),
-        )
-        .await;
-    }
+    let measured = match streaming {
+        Some(request) => run_range_streaming_mode(&store, request).await?,
+        None => run_fixed_cases_mode(&store).await?,
+    };
+    let provenance = args.provenance.provenance(
+        &args.store.software_revision,
+        (started_at_unix_millis, UnixTimestampMillis::now().value()),
+    );
+    Ok(RocksDbCompactBlockRangeReport {
+        contract_identity: "rocksdb-compact-block-range",
+        report_format_version: REPORT_FORMAT_VERSION,
+        mode: measured.mode,
+        raw_blob_retention: store.raw_blob_retention.as_kebab_case(),
+        provenance,
+        environment,
+        ready_fence: measured.ready.into(),
+        cases: measured.cases,
+        bounded_cases: measured.bounded_cases,
+        range_streaming_cache_treatment: measured.range_streaming_cache_treatment,
+        range_streaming: measured.range_streaming,
+    })
+}
+
+async fn run_fixed_cases_mode(store: &ReadStore) -> Result<ModeMeasurement, BenchError> {
     let mut ready = None;
     let mut cases = Vec::new();
     for block_count in RANGE_BLOCK_COUNTS {
@@ -138,7 +274,7 @@ pub(crate) async fn run_rocksdb_compact_block_range(
             order: HeightOrder::Ascending,
             max_bytes: None,
         };
-        cases.push(measure_case(&store, &mut ready, request).await?);
+        cases.push(measure_case(store, &mut ready, request).await?);
     }
     let mut bounded_cases = Vec::new();
     for order in [HeightOrder::Ascending, HeightOrder::Descending] {
@@ -151,19 +287,16 @@ pub(crate) async fn run_rocksdb_compact_block_range(
                 order,
                 max_bytes: Some(max_bytes),
             };
-            bounded_cases.push(measure_case(&store, &mut ready, request).await?);
+            bounded_cases.push(measure_case(store, &mut ready, request).await?);
         }
     }
     let ready = ready.ok_or_else(|| BenchError::report_format("no compact-block cases"))?;
-    Ok(RocksDbCompactBlockRangeReport {
-        contract_identity: "rocksdb-compact-block-range",
-        report_format_version: REPORT_FORMAT_VERSION,
+    Ok(ModeMeasurement {
         mode: "fixed-cases",
-        raw_blob_retention: store.raw_blob_retention.as_kebab_case(),
-        environment,
-        ready_fence: ready.into(),
+        ready,
         cases,
         bounded_cases,
+        range_streaming_cache_treatment: None,
         range_streaming: None,
     })
 }
@@ -197,41 +330,57 @@ impl RangeChunkReader for RocksDbRangeChunkReader {
 
 async fn run_range_streaming_mode(
     store: &ReadStore,
-    environment: ReadEnvironment,
-    (start_height, reader_count, chunk_blocks): (BlockHeight, NonZeroU32, NonZeroU32),
-) -> Result<RocksDbCompactBlockRangeReport, BenchError> {
+    request: StreamingRequest,
+) -> Result<ModeMeasurement, BenchError> {
     let (secondary, _open_seconds) = store.open("range-streaming", None)?;
     let ready = secondary.ready_evidence();
-    if start_height < ready.first_retained_block.height {
+    if request.start_height < ready.first_retained_block.height {
         return Err(BenchError::invalid_argument(
             "--streaming-start-height precedes the retained canonical history",
         ));
     }
     let plan = RangeStreamingPlan::new(
-        start_height,
+        request.start_height,
         ready.visible_tip.height,
-        reader_count,
-        chunk_blocks,
+        request.reader_count,
+        request.chunk_blocks,
     )?;
     let reader = Arc::new(
         RocksDbCanonicalReader::new(secondary)
             .map_err(|error| BenchError::canonical_read(error.to_string()))?,
     );
-    let readers = (0..reader_count.get())
-        .map(|_| RocksDbRangeChunkReader {
-            reader: Arc::clone(&reader),
-        })
-        .collect();
-    let summary = run_range_streaming(plan, readers).await?;
-    Ok(RocksDbCompactBlockRangeReport {
-        contract_identity: "rocksdb-compact-block-range",
-        report_format_version: REPORT_FORMAT_VERSION,
+    let chunk_readers = |count: u32| {
+        (0..count)
+            .map(|_| RocksDbRangeChunkReader {
+                reader: Arc::clone(&reader),
+            })
+            .collect::<Vec<_>>()
+    };
+    let warm_up = if request.warm_up {
+        let one_reader = RangeStreamingPlan {
+            reader_count: NonZeroU32::MIN,
+            ..plan
+        };
+        Some(run_range_streaming(one_reader, chunk_readers(1)).await?)
+    } else {
+        None
+    };
+    let summary = run_range_streaming(plan, chunk_readers(plan.reader_count.get())).await?;
+    if warm_up.is_some_and(|warm| warm.output != summary.output) {
+        return Err(BenchError::report_format(
+            "the warm-up pass and the measured pass returned different compact blocks",
+        ));
+    }
+    Ok(ModeMeasurement {
         mode: "range-streaming",
-        raw_blob_retention: store.raw_blob_retention.as_kebab_case(),
-        environment,
-        ready_fence: ready.into(),
+        ready,
         cases: Vec::new(),
         bounded_cases: Vec::new(),
+        range_streaming_cache_treatment: Some(if request.warm_up {
+            RANGE_STREAMING_WARM_CACHE_TREATMENT
+        } else {
+            RANGE_STREAMING_AS_OPENED_CACHE_TREATMENT
+        }),
         range_streaming: Some(summary),
     })
 }
@@ -608,10 +757,18 @@ mod tests {
         let chunk = NonZeroU32::new(2).ok_or("two-block chunks")?;
         let report = run_range_streaming_mode(
             &store,
-            sample_environment(&store),
-            (BlockHeight::new(2), readers, chunk),
+            super::StreamingRequest {
+                start_height: BlockHeight::new(2),
+                reader_count: readers,
+                chunk_blocks: chunk,
+                warm_up: true,
+            },
         )
         .await?;
+        assert_eq!(
+            report.range_streaming_cache_treatment,
+            Some("warm-after-full-read")
+        );
         let streamed = report.range_streaming.ok_or("streaming summary present")?;
         let tip = BlockHeight::new(streamed.end_height);
         let expected_blocks: Vec<_> = chain
@@ -633,8 +790,12 @@ mod tests {
 
         let before_history = run_range_streaming_mode(
             &store,
-            sample_environment(&store),
-            (BlockHeight::new(0), readers, chunk),
+            super::StreamingRequest {
+                start_height: BlockHeight::new(0),
+                reader_count: readers,
+                chunk_blocks: chunk,
+                warm_up: false,
+            },
         )
         .await;
         assert!(matches!(
@@ -642,9 +803,5 @@ mod tests {
             Err(BenchError::InvalidArgument { .. })
         ));
         Ok(())
-    }
-
-    fn sample_environment(store: &ReadStore) -> crate::rocksdb_read_bench::ReadEnvironment {
-        crate::rocksdb_read_bench::ReadEnvironment::for_tests(store)
     }
 }

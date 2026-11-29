@@ -13,6 +13,7 @@ use zinder_bench::{
         PostgresSegmentedConfig, PostgresSegmentedRunReport, RangeStreamingConfig,
         attach::AttachConfig,
         database::{close_postgres, connect_postgres},
+        mark_build_report_validated,
         pooler::read_pgbouncer_settings,
         reader::ReaderConnectionMode,
         run_postgres_segmented_benchmark,
@@ -20,18 +21,20 @@ use zinder_bench::{
     },
 };
 use zinder_core::{
-    BlockHeight, BlockId, CommitmentTreeCheckpoint, CommitmentTreeFrontier,
+    BlockHeight, BlockHeightRange, BlockId, CommitmentTreeCheckpoint, CommitmentTreeFrontier,
     CommitmentTreeFrontiers, NetworkUpgradeActivations, ShieldedProtocol,
 };
 use zinder_source::{NodeCapabilities, NodeSource, SourceBlock, SourceError};
 use zinder_testkit::sample_regtest_upgrade_activations;
 
-use super::{regtest_chain_blocks, write_fixture_dir};
+use super::{fixture_compact_block_oracle, regtest_chain_blocks, write_fixture_dir};
 
 const DATABASE_URL_ENV: &str = "ZINDER_TEST_POSTGRES_DATABASE_URL";
 const READER_DATABASE_URL_ENV: &str = "ZINDER_TEST_POSTGRES_READER_DATABASE_URL";
 const POOLER_ADMIN_DATABASE_URL_ENV: &str = "ZINDER_TEST_POSTGRES_POOLER_ADMIN_DATABASE_URL";
 const BUILD_BLOCKS: usize = 6;
+/// First height an attach run streams; its range ends at the build tip.
+const ATTACH_STREAMING_START: BlockHeight = BlockHeight::new(2);
 
 /// Serves the tree-state checkpoints a replay plan captures.
 struct CheckpointSource {
@@ -167,6 +170,11 @@ fn attach_config(
         tip_follow_blocks: None,
         concurrent_readers: 4,
         mempool_churn_txs_per_block: 4,
+        range_streaming: Some(RangeStreamingConfig {
+            start_height: ATTACH_STREAMING_START,
+            reader_count: NonZeroU32::MIN.saturating_add(1),
+            chunk_blocks: NonZeroU32::MIN.saturating_add(1),
+        }),
         attach: Some(AttachConfig {
             build_fixture_directory: fixtures.build.path().to_path_buf(),
         }),
@@ -215,6 +223,23 @@ async fn attach_continues_a_completed_build_without_rebuilding() -> Result<()> {
         ["build", "footprint", "fresh_validation"]
     );
 
+    // The CLI marks a build validated only once its report validates; until
+    // then no attach run may continue it.
+    let unfinished = run_postgres_segmented_benchmark(attach_config(
+        &fixtures,
+        &database_url,
+        schema,
+        &logs.path().join("unfinished.phases.jsonl"),
+    ))
+    .await
+    .err()
+    .ok_or_else(|| eyre!("an attach run must refuse a build that was not marked completed"))?;
+    assert!(
+        unfinished.to_string().contains("not a completed build"),
+        "unexpected error: {unfinished}"
+    );
+    mark_build_report_validated(&database_url, schema).await?;
+
     refuse_attach_to_a_different_build(&fixtures, &database_url, schema, logs.path()).await?;
 
     let attach_log = logs.path().join("attach.phases.jsonl");
@@ -226,6 +251,23 @@ async fn attach_continues_a_completed_build_without_rebuilding() -> Result<()> {
     ))
     .await?;
     assert_attached_run(&attached, &fixtures, &attach_log)?;
+    assert!(build.build_recorded_at_unix_micros > 0);
+    assert_eq!(
+        attached.build_recorded_at_unix_micros,
+        build.build_recorded_at_unix_micros
+    );
+    let streamed = attached
+        .range_streaming
+        .as_ref()
+        .ok_or_else(|| eyre!("an attach run with a streaming start height must stream"))?;
+    let build_range = BlockHeightRange::inclusive(
+        ATTACH_STREAMING_START,
+        BlockHeight::new(u32::try_from(BUILD_BLOCKS)?),
+    );
+    assert_eq!(
+        streamed.output,
+        fixture_compact_block_oracle(fixtures.chain.path(), build_range).await?
+    );
     assert_reloaded_output_was_spent(&database_url, schema).await?;
 
     let reused = run_postgres_segmented_benchmark(attach_config(
@@ -289,7 +331,8 @@ fn assert_attached_run(
             "uncontended_tip_follow",
             "contended_tip_follow",
             "footprint",
-            "fresh_validation"
+            "fresh_validation",
+            "range_streaming"
         ]
     );
     Ok(())

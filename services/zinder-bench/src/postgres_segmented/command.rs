@@ -14,6 +14,7 @@ use zinder_bench::{
     postgres_segmented::{
         PostgresSegmentedConfig, RangeStreamingConfig,
         attach::AttachConfig,
+        mark_build_report_validated,
         pooler::{PgBouncerSettings, read_pgbouncer_settings},
         reader::ReaderConnectionMode,
         run_postgres_segmented_benchmark,
@@ -23,14 +24,14 @@ use zinder_bench::{
         },
     },
     preparation_stages::{PreparationStageSeconds, preparation_stages_from_prometheus},
-    range_streaming::DEFAULT_RANGE_STREAMING_CHUNK_BLOCKS,
+    range_streaming::{DEFAULT_RANGE_STREAMING_CHUNK_BLOCKS, RANGE_STREAMING_WARM_CACHE_TREATMENT},
     recorder::install_recorder,
     report::{
-        BenchmarkReport, FixtureCachePolicy, FixtureSummary, PostgresSegmentedBaselineInput,
-        PostgresSegmentedReportInputs, PostgresSegmentedRuntimeEvidence,
-        PostgresSegmentedStreamingBaselineInput, RocksDbBuildBaseline,
-        build_postgres_segmented_storage_report, is_immutable_image_reference,
-        is_valid_benchmark_trial_id,
+        BenchmarkReport, FixtureCachePolicy, FixtureSummary, MATCHED_CANONICAL_PUBLICATION_MODE,
+        PostgresSegmentedBaselineInput, PostgresSegmentedReportInputs,
+        PostgresSegmentedRuntimeEvidence, PostgresSegmentedStreamingBaselineInput,
+        RocksDbBuildBaseline, build_postgres_segmented_storage_report,
+        is_immutable_image_reference, is_valid_benchmark_trial_id,
     },
     rss::peak_rss,
 };
@@ -72,8 +73,9 @@ pub(super) struct PostgresSegmentedArgs {
     #[arg(long)]
     fixture: PathBuf,
     /// Continue the completed build of this fixture in `--schema` instead of
-    /// building: follow every `--fixture` block as the tip under readers.
-    #[arg(long, conflicts_with_all = ["rocksdb_baseline_report", "streaming_start_height", "tip_follow_blocks"])]
+    /// building: follow every `--fixture` block as the tip under readers, then
+    /// stream the build's range when `--streaming-start-height` is set.
+    #[arg(long, conflicts_with_all = ["rocksdb_baseline_report", "tip_follow_blocks"])]
     attach_build_fixture: Option<PathBuf>,
     /// Environment variable carrying a `PgBouncer` admin console URL (database
     /// `pgbouncer`), read to record the pooler settings of a pooled run.
@@ -122,7 +124,8 @@ pub(super) struct PostgresSegmentedArgs {
     /// Optional `RocksDB` lifecycle baseline report JSON (`rocksdb-storage-lifecycle`) matching the fixture network, range, retention, and canonical-plus-wallet scope for ADR-0004 Decision 7 build/storage comparison.
     #[arg(long)]
     rocksdb_baseline_report: Option<PathBuf>,
-    /// First height of the long-range streaming measurement; the range ends at the persisted tip.
+    /// First height of the long-range streaming measurement; the range ends at
+    /// the build tip, which is the persisted tip of a build run.
     #[arg(long)]
     streaming_start_height: Option<u32>,
     /// Concurrent readers that each stream the complete range.
@@ -131,7 +134,7 @@ pub(super) struct PostgresSegmentedArgs {
     /// Maximum blocks per streamed chunk, each read in one short read-only transaction.
     #[arg(long, default_value_t = DEFAULT_RANGE_STREAMING_CHUNK_BLOCKS, requires = "streaming_start_height")]
     streaming_chunk_blocks: u32,
-    /// Optional `rocksdb-compact-block-range` streaming report over the same fixture, range, reader count, and chunk size.
+    /// Optional `rocksdb-compact-block-range` streaming report over the same build fixture, range, reader count, chunk size, and warm cache treatment.
     #[arg(long, requires = "streaming_start_height")]
     rocksdb_streaming_baseline_report: Option<PathBuf>,
     /// CPU limit applied to the benchmark client container, in logical cores.
@@ -209,7 +212,16 @@ pub(super) async fn run_postgres_segmented_cli(
     let metrics = install_recorder()?;
     let manifest = FixtureManifest::read(&args.fixture)?;
     let fixture_summary = FixtureSummary::try_from(&manifest)?;
-    let baselines = read_baselines(&args, &fixture_summary)?;
+    let build_fixture_summary = args
+        .attach_build_fixture
+        .as_deref()
+        .map(|path| FixtureManifest::read(path).and_then(|build| FixtureSummary::try_from(&build)))
+        .transpose()?;
+    let baselines = read_baselines(
+        &args,
+        &fixture_summary,
+        build_fixture_summary.as_ref().unwrap_or(&fixture_summary),
+    )?;
 
     let writer_url = read_env_url(&args.database_url_env, "--database-url-env")?;
     let reader_url = args
@@ -221,7 +233,7 @@ pub(super) async fn run_postgres_segmented_cli(
 
     let run_report = run_postgres_segmented_benchmark(PostgresSegmentedConfig {
         fixture_directory: args.fixture.clone(),
-        database_url: writer_url,
+        database_url: writer_url.clone(),
         reader_database_url: reader_url,
         schema_name: args.schema.clone(),
         reader_mode: args.reader_mode.into(),
@@ -246,12 +258,19 @@ pub(super) async fn run_postgres_segmented_cli(
     require_streaming_digest_parity(&run_report, baselines.streaming_baseline.as_ref())?;
 
     let report_path = args.report.clone();
+    let validated_build_schema = run_report
+        .attached_build
+        .is_none()
+        .then(|| run_report.schema_name.clone());
     let construction_stage_metrics = preparation_stages_from_prometheus(&metrics.render());
     let mut inputs = report_inputs(args, run_report, baselines, run_started_at_unix_millis);
     inputs.construction_stage_metrics = construction_stage_metrics;
     inputs.pooler_settings = pooler_settings;
     let report = build_postgres_segmented_storage_report(fixture_summary, inputs);
     report.validate()?;
+    if let Some(schema_name) = validated_build_schema {
+        mark_build_report_validated(&writer_url, &schema_name).await?;
+    }
     Ok(PostgresSegmentedCommandOutput {
         report,
         report_path,
@@ -303,9 +322,12 @@ struct ValidatedBaselines {
     range_streaming: Option<RangeStreamingConfig>,
 }
 
+/// Reads the baselines before any database work. A streaming baseline covers
+/// the build fixture, which is `--attach-build-fixture` for an attach run.
 fn read_baselines(
     args: &PostgresSegmentedArgs,
     fixture_summary: &FixtureSummary,
+    build_fixture_summary: &FixtureSummary,
 ) -> Result<ValidatedBaselines, BenchError> {
     let baseline = args
         .rocksdb_baseline_report
@@ -330,7 +352,7 @@ fn read_baselines(
             read_rocksdb_streaming_baseline_report(
                 path,
                 &StreamingBaselineExpectation {
-                    fixture: fixture_summary,
+                    fixture: build_fixture_summary,
                     full_blocks: args.full_blocks,
                     streaming,
                 },
@@ -786,6 +808,12 @@ fn validate_lifecycle_baseline_work(
             "build baseline must persist cadence-and-tip tree-state checkpoints, as the PostgreSQL arm does",
         ));
     }
+    let publication_mode = json_req_str(json_doc, "/resource_limits/canonical_publication_mode")?;
+    if publication_mode != MATCHED_CANONICAL_PUBLICATION_MODE {
+        return Err(BenchError::report_format(format!(
+            "build baseline publishes with `{publication_mode}`; a matched baseline publishes `{MATCHED_CANONICAL_PUBLICATION_MODE}` without re-reading its rows, which is why the PostgreSQL build time excludes fresh validation"
+        )));
+    }
     let rocksdb_concurrency = json_req_u64(json_doc, "/resource_limits/block_prepare_concurrency")?;
     if rocksdb_concurrency != u64::from(expected.block_prepare_concurrency) {
         return Err(BenchError::report_format(format!(
@@ -846,8 +874,26 @@ fn parse_lifecycle_build_baseline(
             "/resource_limits/tree_hashing_workers",
         )?)
         .map_err(|_| BenchError::report_format("baseline tree_hashing_workers exceeds u32"))?,
+        cpu_limit_cores: json_opt_positive_f64(json_doc, "/provenance/runner/cpu_limit_cores")?,
+        memory_limit_bytes: json_opt_u64(json_doc, "/provenance/runner/memory_limit_bytes")?,
         preparation_stages,
     })
+}
+
+/// Reads an optional finite positive number; `null` or absent reads as `None`.
+fn json_opt_positive_f64(doc: &serde_json::Value, ptr: &str) -> Result<Option<f64>, BenchError> {
+    match doc.pointer(ptr) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(_) => json_req_f64(doc, ptr).map(Some),
+    }
+}
+
+/// Reads an optional unsigned integer; `null` or absent reads as `None`.
+fn json_opt_u64(doc: &serde_json::Value, ptr: &str) -> Result<Option<u64>, BenchError> {
+    match doc.pointer(ptr) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(_) => json_req_u64(doc, ptr).map(Some),
+    }
 }
 
 fn json_req_non_negative_f64(doc: &serde_json::Value, ptr: &str) -> Result<f64, BenchError> {
@@ -903,6 +949,12 @@ fn read_rocksdb_streaming_baseline_report(
             "streaming baseline output digest is not lowercase SHA-256 hex",
         ));
     }
+    let cache_treatment = json_req_str(&json_doc, "/range_streaming_cache_treatment")?;
+    if cache_treatment != RANGE_STREAMING_WARM_CACHE_TREATMENT {
+        return Err(BenchError::report_format(format!(
+            "streaming baseline cache treatment `{cache_treatment}` differs from `{RANGE_STREAMING_WARM_CACHE_TREATMENT}`: PostgreSQL streams right after its fresh validation read the chain, so stream RocksDB with --streaming-warm-up"
+        )));
+    }
     Ok(PostgresSegmentedStreamingBaselineInput {
         report_sha256: file_sha256(&raw),
         fixture_manifest_sha256: expected.fixture.digest_sha256.clone(),
@@ -925,6 +977,9 @@ fn read_rocksdb_streaming_baseline_report(
         )?)
         .map_err(|_| BenchError::report_format("streaming baseline block count exceeds u32"))?,
         output_digest_sha256: output_digest.to_owned(),
+        cache_treatment: cache_treatment.to_owned(),
+        cpu_limit_cores: json_opt_positive_f64(&json_doc, "/provenance/runner/cpu_limit_cores")?,
+        memory_limit_bytes: json_opt_u64(&json_doc, "/provenance/runner/memory_limit_bytes")?,
     })
 }
 
@@ -1086,9 +1141,13 @@ mod tests {
                 "network": "zcash-regtest",
                 "fixture_manifest_sha256": "33".repeat(32)
             },
+            "provenance": {
+                "runner": { "cpu_limit_cores": 7.5, "memory_limit_bytes": 16_642_998_272_u64 }
+            },
             "resource_limits": {
                 "raw_blob_retention": "none",
                 "tree_state_checkpoint_coverage": "cadence-and-tip",
+                "canonical_publication_mode": "trusted-fresh",
                 "block_prepare_concurrency": 4,
                 "tree_hashing_workers": 1
             },
@@ -1158,6 +1217,8 @@ mod tests {
         assert_eq!(parsed.build.canonical_physical_bytes, 800_000);
         assert_eq!(parsed.build.canonical_wal_bytes, 4_096);
         assert_eq!(parsed.build.block_prepare_concurrency, 4);
+        assert_eq!(parsed.build.cpu_limit_cores, Some(7.5));
+        assert_eq!(parsed.build.memory_limit_bytes, Some(16_642_998_272));
         assert_eq!(parsed.build.preparation_stages.len(), 8);
         assert!(parsed.includes_wallet_projection);
         assert!(!parsed.full_blocks);
@@ -1238,6 +1299,11 @@ mod tests {
                 "/resource_limits/block_prepare_concurrency",
                 serde_json::json!(8),
             ),
+            (
+                "/resource_limits/canonical_publication_mode",
+                serde_json::json!("cold-certified"),
+            ),
+            ("/provenance/runner/cpu_limit_cores", serde_json::json!(0.0)),
         ] {
             let mut tampered = valid_lifecycle_baseline_json();
             if let Some(slot) = tampered.pointer_mut(pointer) {
@@ -1288,11 +1354,15 @@ mod tests {
             "mode": "range-streaming",
             "fixture_manifest_digest_sha256": "33".repeat(32),
             "raw_blob_retention": "none",
+            "provenance": {
+                "runner": { "cpu_limit_cores": 7.5, "memory_limit_bytes": null }
+            },
             "ready_fence": {
                 "first_retained_height": 1,
                 "visible_tip_height": 10,
                 "visible_tip_hash_hex": "11".repeat(32)
             },
+            "range_streaming_cache_treatment": "warm-after-full-read",
             "range_streaming": {
                 "start_height": 4,
                 "end_height": 10,
@@ -1336,6 +1406,9 @@ mod tests {
         assert_eq!(parsed.output_block_count, 7);
         assert_eq!(parsed.per_reader_blocks_per_second_mean, 900.0);
         assert_eq!(parsed.output_digest_sha256, "ab".repeat(32));
+        assert_eq!(parsed.cache_treatment, "warm-after-full-read");
+        assert_eq!(parsed.cpu_limit_cores, Some(7.5));
+        assert_eq!(parsed.memory_limit_bytes, None);
 
         for (pointer, replacement) in [
             ("/range_streaming/reader_count", serde_json::json!(4)),
@@ -1349,6 +1422,10 @@ mod tests {
             ("/ready_fence/visible_tip_height", serde_json::json!(9)),
             ("/report_format_version", serde_json::json!(4)),
             ("/mode", serde_json::json!("fixed-cases")),
+            (
+                "/range_streaming_cache_treatment",
+                serde_json::json!("as-opened"),
+            ),
         ] {
             let mut tampered = valid_streaming_baseline_json();
             if let Some(slot) = tampered.pointer_mut(pointer) {

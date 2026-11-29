@@ -25,9 +25,9 @@ use zinder_bench::{
     report::{
         AcceptanceThresholds, BenchmarkReport, BenchmarkRunProvenance,
         CanonicalBlockFactsSequenceDigestSummary, CanonicalPublicationMode,
-        CanonicalStorageReadySummary, ReportProvenance, RocksDbResourceBudgetSummary,
-        RocksDbStorageLifecycleMeasurements, RunnerProvenance, StorageLifecycleBlockId,
-        StorageLifecycleContractSummary, StorageLifecyclePhaseDurations,
+        CanonicalStorageReadySummary, FixtureCachePolicy, ReportProvenance,
+        RocksDbResourceBudgetSummary, RocksDbStorageLifecycleMeasurements, RunnerProvenance,
+        StorageLifecycleBlockId, StorageLifecycleContractSummary, StorageLifecyclePhaseDurations,
         StorageLifecycleResourceLimits, StorageLifecycleSourceSummary, TreeStateCheckpointCoverage,
         WalletBuildStageSeconds, WalletStorageConstructionEvidence, WalletStoragePhaseDurations,
         WalletStorageReadySummary, WalletStorageRowCounts, WalletStorageUtxoSummary,
@@ -136,6 +136,11 @@ pub(crate) struct RocksDbStorageLifecycleArgs {
     /// Unique evidence identifier for this invocation.
     #[arg(long = "trial-id")]
     trial_id: Option<String>,
+    /// Controlled cache treatment of the `--fixture` files, recorded so a
+    /// campaign can require every arm of a trial to read the fixture the same
+    /// way; only valid with `--fixture`.
+    #[arg(long, value_enum)]
+    fixture_cache_policy: Option<FixtureCachePolicy>,
     /// Stable operator label for the runner.
     #[arg(long = "runner-id")]
     runner_id: Option<String>,
@@ -561,7 +566,7 @@ async fn run_discovered_lifecycle<S: NodeSource + Clone>(
             software_revision: args.software_revision,
             run: BenchmarkRunProvenance {
                 trial_id: args.trial_id,
-                fixture_cache_policy: None,
+                fixture_cache_policy: args.fixture_cache_policy,
                 started_at_unix_millis: start.unix_millis,
                 completed_at_unix_millis: UnixTimestampMillis::now().value(),
             },
@@ -698,6 +703,11 @@ impl RocksDbStorageLifecycleArgs {
         }) {
             return Err(BenchError::invalid_argument(
                 "--fixture must be disjoint from --canonical-store and --wallet-store",
+            ));
+        }
+        if fixture.is_none() && self.fixture_cache_policy.is_some() {
+            return Err(BenchError::invalid_argument(
+                "--fixture-cache-policy describes the --fixture files and requires --fixture",
             ));
         }
         if self.tip_height == Some(0) {
@@ -1199,6 +1209,17 @@ mod tests {
         let cli = TestCli::try_parse_from(fixture_argv(&["--raw-blob-retention", "all"]))?;
         let validated = cli.args.validate()?;
         assert!(validated.fixture.is_some());
+        let cached = TestCli::try_parse_from(fixture_argv(&["--fixture-cache-policy", "warm"]))?;
+        assert_eq!(
+            cached.args.fixture_cache_policy,
+            Some(zinder_bench::report::FixtureCachePolicy::Warm)
+        );
+        let mut node_fed = required_args();
+        node_fed.extend(["--fixture-cache-policy", "warm"]);
+        assert!(
+            TestCli::try_parse_from(node_fed)?.args.validate().is_err(),
+            "--fixture-cache-policy describes the fixture and requires --fixture"
+        );
         assert_eq!(
             validated.raw_blob_retention,
             zinder_store::RawBlobRetention::All

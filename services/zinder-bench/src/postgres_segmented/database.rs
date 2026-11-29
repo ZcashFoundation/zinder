@@ -182,9 +182,30 @@ pub async fn run_durable_checkpoint(client: &Client) -> Result<bool, BenchError>
     }
 }
 
-/// Sums the WAL segment files retained in `pg_wal`, or returns `None` when the
-/// role may not list the WAL directory.
-pub async fn measure_retained_wal_bytes(client: &Client) -> Result<Option<u64>, BenchError> {
+/// Reads `schema_meta.recorded_at`, set once when the build created the
+/// schema, in Unix microseconds. A database copy keeps it, so it links an
+/// attach run to the build it continued.
+pub async fn read_build_recorded_at_unix_micros(
+    client: &Client,
+    schema_name: &str,
+) -> Result<i64, BenchError> {
+    let schema = super::schema::validate_schema_name(schema_name)?;
+    client
+        .query_one(
+            &format!(
+                "SELECT (EXTRACT(EPOCH FROM recorded_at) * 1000000)::BIGINT
+                 FROM {schema}.schema_meta WHERE singleton"
+            ),
+            &[],
+        )
+        .await
+        .map(|row| row.get(0))
+        .map_err(|err| postgres_error("reading schema_meta.recorded_at", &err))
+}
+
+/// Sums every file in the cluster's `pg_wal`, recycled and preallocated
+/// segments included, or returns `None` when the role may not list it.
+pub async fn measure_pg_wal_directory_bytes(client: &Client) -> Result<Option<u64>, BenchError> {
     match client
         .query_one(
             "SELECT COALESCE(SUM(size), 0)::BIGINT FROM pg_ls_waldir()",
@@ -192,14 +213,62 @@ pub async fn measure_retained_wal_bytes(client: &Client) -> Result<Option<u64>, 
         )
         .await
     {
-        Ok(row) => i64_to_u64(row.get(0), "retained_wal_bytes").map(Some),
+        Ok(row) => i64_to_u64(row.get(0), "pg_wal_directory_bytes").map(Some),
         Err(err)
             if err.code() == Some(&tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE) =>
         {
             Ok(None)
         }
-        Err(err) => Err(postgres_error("summing retained WAL segments", &err)),
+        Err(err) => Err(postgres_error("summing pg_wal files", &err)),
     }
+}
+
+/// Measures the WAL crash recovery needs, or `None` when the role may not read
+/// the control file.
+///
+/// It counts the whole segments from the one holding the last checkpoint's
+/// redo point through the one holding the current insert position. Unlike the
+/// `pg_wal` directory size, it does not count the recycled segments
+/// `min_wal_size` and `max_wal_size` keep.
+pub async fn measure_recovery_wal_bytes(client: &Client) -> Result<Option<u64>, BenchError> {
+    let row = match client
+        .query_one(
+            "SELECT pg_wal_lsn_diff(redo_lsn, '0/0')::BIGINT,
+                    pg_wal_lsn_diff(pg_current_wal_insert_lsn(), '0/0')::BIGINT,
+                    (SELECT setting::BIGINT FROM pg_settings WHERE name = 'wal_segment_size')
+             FROM pg_control_checkpoint()",
+            &[],
+        )
+        .await
+    {
+        Ok(row) => row,
+        Err(err)
+            if err.code() == Some(&tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE) =>
+        {
+            return Ok(None);
+        }
+        Err(err) => return Err(postgres_error("reading the checkpoint redo point", &err)),
+    };
+    let redo = i64_to_u64(row.get(0), "redo_lsn")?;
+    let insert = i64_to_u64(row.get(1), "wal_insert_lsn")?;
+    let segment_bytes = i64_to_u64(row.get(2), "wal_segment_size")?;
+    recovery_wal_segment_bytes(redo, insert, segment_bytes).map(Some)
+}
+
+fn recovery_wal_segment_bytes(
+    redo_lsn: u64,
+    insert_lsn: u64,
+    segment_bytes: u64,
+) -> Result<u64, BenchError> {
+    if segment_bytes == 0 || insert_lsn < redo_lsn {
+        return Err(candidate_error(format!(
+            "invalid WAL positions: redo {redo_lsn}, insert {insert_lsn}, segment size {segment_bytes}"
+        )));
+    }
+    let segments = insert_lsn / segment_bytes - redo_lsn / segment_bytes + 1;
+    segments
+        .checked_mul(segment_bytes)
+        .ok_or_else(|| candidate_error("recovery WAL bytes overflow u64"))
 }
 
 /// Captures the current primary WAL insert LSN as text without touching session state.
@@ -339,6 +408,23 @@ mod tests {
         assert_eq!(substring_bounds(4096, 64)?, (4097, 64));
         assert!(substring_bounds(0, 0).is_err());
         assert!(substring_bounds(u64::try_from(i32::MAX).unwrap_or(u64::MAX), 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_wal_counts_whole_segments_from_redo_through_insert() -> Result<(), BenchError> {
+        let segment = 16 * 1024 * 1024;
+        assert_eq!(recovery_wal_segment_bytes(100, 200, segment)?, segment);
+        assert_eq!(
+            recovery_wal_segment_bytes(segment - 1, segment + 1, segment)?,
+            2 * segment
+        );
+        assert_eq!(
+            recovery_wal_segment_bytes(3 * segment, 5 * segment + 7, segment)?,
+            3 * segment
+        );
+        assert!(recovery_wal_segment_bytes(200, 100, segment).is_err());
+        assert!(recovery_wal_segment_bytes(0, 1, 0).is_err());
         Ok(())
     }
 

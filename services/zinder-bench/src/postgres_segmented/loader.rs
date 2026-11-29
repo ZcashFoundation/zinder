@@ -1611,6 +1611,29 @@ pub async fn mark_schema_completed(
     Ok(())
 }
 
+/// Sets `schema_meta.build_report_validated` on a completed build schema.
+pub async fn mark_schema_build_report_validated(
+    client: &Client,
+    schema_name: &str,
+) -> Result<(), BenchError> {
+    let rows = client
+        .execute(
+            &format!(
+                "UPDATE {schema_name}.schema_meta SET build_report_validated = TRUE
+                 WHERE singleton AND completed"
+            ),
+            &[],
+        )
+        .await
+        .map_err(|err| postgres_error("marking schema_meta.build_report_validated", &err))?;
+    if rows != 1 {
+        return Err(candidate_error(
+            "only a completed build schema can be marked validated",
+        ));
+    }
+    Ok(())
+}
+
 /// Fences, seals, and atomically commits `seal` inside its own transaction when
 /// invoked standalone (also called in-transaction from `persist_tip_block_in_txn`).
 pub async fn persist_sealed_tail_transition(
