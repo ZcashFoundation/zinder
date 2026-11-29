@@ -13,6 +13,16 @@ ignore = [
     # entry when a Zebra crate cohort advance drops the crate from Cargo.lock.
     { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained (no known vulnerability); reached only through zebra-chain 16.0.0" },
     { id = "RUSTSEC-2026-0542", reason = "humantime is unmaintained (no known vulnerability); reached only through zebra-chain 16.0.0" },
+    # curve25519-dalek 5.0.0's AVX-512 backend miscomputes scalar
+    # multiplication. That backend compiles only with
+    # `--cfg curve25519_dalek_backend="avx512"` or with the `avx512ifma` and
+    # `avx512vl` target features. Zinder builds for `x86-64` and `x86-64-v3`,
+    # which enable neither, so the affected code is not in any binary. The fix
+    # is 5.1.0, which ed25519-zebra 5.0.0 (`>=5.0, <5.1`, from zebra-chain
+    # 16.0.0) excludes. Remove this entry when the Zebra crate cohort admits
+    # 5.1, and do not add those target features or `-C target-cpu=native` to a
+    # release build while it stands.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend bug; no Zinder build enables avx512ifma/avx512vl; fixed 5.1.0 is excluded by ed25519-zebra 5.0.0 from zebra-chain 16.0.0" },
 ]
 
 [licenses]
