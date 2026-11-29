@@ -584,8 +584,7 @@ async fn explorer_startup_exports_settled_segment_metrics_from_opened_readers() 
     let grpc = unused_loopback_addr()?;
     let ops = unused_loopback_addr()?;
     let dir = tempdir()?;
-    let secondary_root = dir.path().join("secondary");
-    fs::create_dir_all(&secondary_root)?;
+    let secondary_root = dir.path().join("missing-parent").join("secondary");
     let token_path = dir.path().join("explorer.token");
     fs::write(&token_path, "test-token")?;
 

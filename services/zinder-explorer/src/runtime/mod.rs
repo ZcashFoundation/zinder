@@ -261,6 +261,13 @@ fn open_explorer_stores(
     ),
     ExplorerConfigError,
 > {
+    // RocksDB creates only the leaf directory of each secondary, so the shared parent must exist.
+    std::fs::create_dir_all(&explorer_config.storage.secondary_path).map_err(|source| {
+        ExplorerConfigError::SecondaryDirectoryCreate {
+            path: explorer_config.storage.secondary_path.clone(),
+            source,
+        }
+    })?;
     let canonical_secondary = open_canonical_secondary(explorer_config)?;
     let materialized_view_store = open_materialized_view_store(explorer_config)?;
     Ok((canonical_secondary, materialized_view_store))
@@ -830,7 +837,10 @@ mod tests {
         ComposedReadiness, Readiness, ReadinessCause, ReadinessInput, ReadinessState,
     };
 
-    use super::spawn_materialized_view_catchup_task;
+    use super::{
+        ExplorerConfigError, ExplorerConfigOverrides, load_explorer_config, open_explorer_stores,
+        spawn_materialized_view_catchup_task,
+    };
     use crate::MaterializedViewStoreError;
 
     async fn wait_for_cause(readiness: &Readiness, expected: &ReadinessCause) {
@@ -838,6 +848,39 @@ mod tests {
         while readiness.report().cause != *expected && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+    }
+
+    #[test]
+    fn secondary_directory_creation_failure_names_the_path() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let blocked = dir.path().join("secondary");
+        std::fs::write(&blocked, "not a directory")?;
+        let config = load_explorer_config(
+            None,
+            ExplorerConfigOverrides {
+                network: Some("zcash-regtest".to_owned()),
+                storage_path: Some(dir.path().join("store")),
+                secondary_path: Some(blocked.clone()),
+                ..ExplorerConfigOverrides::default()
+            },
+        )?;
+
+        let error = open_explorer_stores(&config)
+            .err()
+            .ok_or_else(|| eyre::eyre!("a regular file at the secondary path must fail"))?;
+
+        assert!(
+            matches!(
+                &error,
+                ExplorerConfigError::SecondaryDirectoryCreate { path, .. } if *path == blocked
+            ),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains(&blocked.display().to_string()),
+            "{error}"
+        );
+        Ok(())
     }
 
     #[tokio::test]
