@@ -39,10 +39,9 @@ use zinder_wallet_projection::{
 use zinder_wallet_rocksdb::{
     RocksDbWalletBuildOptions, RocksDbWalletBuildOutcome, RocksDbWalletBuildReport,
     RocksDbWalletBuildStore, RocksDbWalletError, RocksDbWalletFollowingStore, RocksDbWalletStore,
-    WALLET_ROCKSDB_SCHEMA_VERSION, WalletBuildLeaseHeartbeat, WalletBuildLeasePhase,
-    WalletProjectionBuildLeaseExecution, WalletProjectionReplaySource,
-    WalletRecoveryAdmissionConfig, build_wallet_from_canonical,
-    build_wallet_from_canonical_with_lease_and_heartbeat,
+    WALLET_ROCKSDB_SCHEMA_VERSION, WalletBuildLeaseHeartbeat, WalletBuildLeaseHeartbeatRequest,
+    WalletBuildLeasePhase, WalletProjectionReplaySource, WalletRecoveryAdmissionConfig,
+    build_wallet_from_canonical, build_wallet_from_canonical_with_lease_and_heartbeat,
     validate_wallet_projection_pre_promotion_fence,
 };
 
@@ -727,12 +726,12 @@ fn closed_canonical_primary_secondary_build_matches_primary_oracle()
         WalletProjectionRetainedEventAnchor::new(1),
         UnixTimestampMillis::new(u64::MAX),
     );
-    let mut heartbeat = |_, _| Ok(WalletBuildLeaseHeartbeat::at(UnixTimestampMillis::new(1)));
+    let mut heartbeat = |_| Ok(WalletBuildLeaseHeartbeat::without_renewal());
     let secondary_outcome = build_wallet_from_canonical_with_lease_and_heartbeat(
         &secondary,
         temporary.path().join("wallet-secondary"),
         options,
-        WalletProjectionBuildLeaseExecution::new(lease_request, UnixTimestampMillis::new(0)),
+        lease_request,
         &mut heartbeat,
     )?;
 
@@ -768,11 +767,11 @@ fn cancelled_build_releases_its_exact_lease_for_immediate_discard_and_retry()
     let canonical_store = build_ready_canonical_store(&temporary, &fixture)?;
     let wallet_path = temporary.path().join("wallet-cancelled");
     let options = RocksDbWalletBuildOptions::for_local_tests();
-    let mut heartbeat = |phase, _| {
-        if phase == WalletBuildLeasePhase::Initialized {
+    let mut heartbeat = |request: WalletBuildLeaseHeartbeatRequest| {
+        if request.phase() == WalletBuildLeasePhase::Initialized {
             return Err(RocksDbWalletError::ProjectionBuildCancelled);
         }
-        Ok(WalletBuildLeaseHeartbeat::at(UnixTimestampMillis::new(1)))
+        Ok(WalletBuildLeaseHeartbeat::without_renewal())
     };
 
     assert!(matches!(
@@ -780,7 +779,7 @@ fn cancelled_build_releases_its_exact_lease_for_immediate_discard_and_retry()
             &canonical_store,
             &wallet_path,
             options,
-            build_lease_execution(&canonical_store),
+            build_lease_request(&canonical_store),
             &mut heartbeat,
         ),
         Err(RocksDbWalletError::ProjectionBuildCancelled)
@@ -819,19 +818,18 @@ fn killed_wallet_build_child() -> Result<(), Box<dyn std::error::Error>> {
     let now = UnixTimestampMillis::now();
     let _canonical_lease =
         acquire_owner_canonical_lease(&canonical_store, killed_build_lease_expiry(now), now)?;
-    let mut heartbeat = |phase: WalletBuildLeasePhase, _| {
-        process_crash::crash_point(&killed_build_crash_point(phase));
-        Ok(WalletBuildLeaseHeartbeat::at(UnixTimestampMillis::now()))
+    let mut heartbeat = |request: WalletBuildLeaseHeartbeatRequest| {
+        process_crash::crash_point(&killed_build_crash_point(request.phase()));
+        Ok(WalletBuildLeaseHeartbeat::without_renewal())
     };
     build_wallet_from_canonical_with_lease_and_heartbeat(
         &canonical_store,
         child.store_path().join("wallet"),
         RocksDbWalletBuildOptions::for_local_tests(),
-        owned_build_lease_execution(
+        owned_build_lease_request(
             &canonical_store,
             WalletProjectionBuildOwner::from_bytes(KILLED_BUILD_OWNER),
             killed_build_lease_expiry(now),
-            now,
         ),
         &mut heartbeat,
     )?;
@@ -890,17 +888,12 @@ fn killed_wallet_build_restarts_under_the_same_owner_without_waiting_for_lease_e
                 .join("wallet.projection-load-staging")
                 .exists()
         );
-        let mut heartbeat = |_, _| Ok(WalletBuildLeaseHeartbeat::at(UnixTimestampMillis::now()));
+        let mut heartbeat = |_| Ok(WalletBuildLeaseHeartbeat::without_renewal());
         let rebuilt = build_wallet_from_canonical_with_lease_and_heartbeat(
             &canonical_store,
             &wallet_path,
             RocksDbWalletBuildOptions::for_local_tests(),
-            owned_build_lease_execution(
-                &canonical_store,
-                owner,
-                killed_build_lease_expiry(now),
-                now,
-            ),
+            owned_build_lease_request(&canonical_store, owner, killed_build_lease_expiry(now)),
             &mut heartbeat,
         )?;
         assert_store(&rebuilt, &fixture)?;
@@ -1101,14 +1094,14 @@ fn pre_promotion_error_releases_its_exact_lease_for_immediate_discard_and_retry(
     let canonical_store = build_ready_canonical_store(&temporary, &fixture)?;
     let wallet_path = temporary.path().join("wallet-pre-promotion-error");
     let options = RocksDbWalletBuildOptions::for_local_tests();
-    let mut heartbeat = |phase, lease| {
-        if phase == WalletBuildLeasePhase::BeforePromotion {
-            validate_wallet_projection_pre_promotion_fence(&canonical_store, lease)?;
+    let mut heartbeat = |request: WalletBuildLeaseHeartbeatRequest| {
+        if request.phase() == WalletBuildLeasePhase::BeforePromotion {
+            validate_wallet_projection_pre_promotion_fence(&canonical_store, request.lease())?;
             return Err(RocksDbWalletError::CanonicalSourceFenceMismatch {
                 reason: "test pre-promotion rejection",
             });
         }
-        Ok(WalletBuildLeaseHeartbeat::at(UnixTimestampMillis::new(1)))
+        Ok(WalletBuildLeaseHeartbeat::without_renewal())
     };
 
     assert!(matches!(
@@ -1116,7 +1109,7 @@ fn pre_promotion_error_releases_its_exact_lease_for_immediate_discard_and_retry(
             &canonical_store,
             &wallet_path,
             options,
-            build_lease_execution(&canonical_store),
+            build_lease_request(&canonical_store),
             &mut heartbeat,
         ),
         Err(RocksDbWalletError::CanonicalSourceFenceMismatch { .. })
@@ -1790,23 +1783,21 @@ fn transition_logical_byte_limit() -> NonZeroU64 {
     NonZeroU64::new(512 * 1024 * 1024).unwrap_or(NonZeroU64::MIN)
 }
 
-fn build_lease_execution(
+fn build_lease_request(
     canonical_store: &RocksDbCanonicalStore,
-) -> WalletProjectionBuildLeaseExecution {
-    owned_build_lease_execution(
+) -> WalletProjectionBuildLeaseRequest {
+    owned_build_lease_request(
         canonical_store,
         WalletProjectionBuildOwner::from_bytes([0x91; 16]),
         UnixTimestampMillis::new(u64::MAX),
-        UnixTimestampMillis::new(0),
     )
 }
 
-fn owned_build_lease_execution(
+fn owned_build_lease_request(
     canonical_store: &RocksDbCanonicalStore,
     owner: WalletProjectionBuildOwner,
     expires_at: UnixTimestampMillis,
-    now: UnixTimestampMillis,
-) -> WalletProjectionBuildLeaseExecution {
+) -> WalletProjectionBuildLeaseRequest {
     let ready = canonical_store.ready_evidence();
     let source = WalletCanonicalSourceIdentity::new(
         WalletProjectionSourcePosition::new(
@@ -1821,13 +1812,12 @@ fn owned_build_lease_execution(
         ),
         ready.sequence_checkpoint.through(),
     );
-    let lease_request = WalletProjectionBuildLeaseRequest::new(
+    WalletProjectionBuildLeaseRequest::new(
         owner,
         source,
         WalletProjectionRetainedEventAnchor::new(ready.visible_event_sequence),
         expires_at,
-    );
-    WalletProjectionBuildLeaseExecution::new(lease_request, now)
+    )
 }
 
 fn assert_report(outcome: &RocksDbWalletBuildOutcome) {

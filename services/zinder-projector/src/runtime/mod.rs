@@ -1,5 +1,6 @@
 //! Reusable runtime entrypoints and CLI parsing for `zinder-projector`.
 
+mod build_heartbeat;
 mod canonical_writer_control;
 pub mod config;
 mod following_readiness;
@@ -48,8 +49,7 @@ use zinder_wallet_projection::{
 };
 use zinder_wallet_rocksdb::{
     RocksDbWalletBuildOptions, RocksDbWalletBuildStore, RocksDbWalletError,
-    RocksDbWalletFollowingStore, RocksDbWalletStore, WalletBuildLeaseHeartbeat,
-    WalletBuildLeasePhase, WalletProjectionBuildLeaseExecution,
+    RocksDbWalletFollowingStore, RocksDbWalletStore,
     build_wallet_from_canonical_with_lease_and_heartbeat,
 };
 
@@ -59,6 +59,7 @@ use crate::state_bundle::{
     prepare_state_bundle_capture,
 };
 
+use build_heartbeat::{BuildHeartbeat, BuildLeaseTerms, answer_before_expiry, build_failure};
 pub use canonical_writer_control::CanonicalWriterControlError;
 use canonical_writer_control::{CanonicalRetentionLease, CanonicalWriterControlClient};
 use following_readiness::FollowingReadiness;
@@ -527,7 +528,8 @@ async fn project_wallet(
         canonical_cursor.as_bytes().to_vec(),
         initial_expiry,
     );
-    let canonical_lease = canonical_control.acquire(canonical_lease).await?;
+    let canonical_lease =
+        answer_before_expiry(initial_expiry, canonical_control.acquire(canonical_lease)).await?;
     let canonical_lease_for_recovery = canonical_lease.clone();
     let wallet_lease_request = WalletProjectionBuildLeaseRequest::new(
         WalletProjectionBuildOwner::from_bytes(build_owner),
@@ -535,8 +537,6 @@ async fn project_wallet(
         WalletProjectionRetainedEventAnchor::new(canonical_ready.visible_event_sequence),
         initial_expiry,
     );
-    let wallet_lease_execution =
-        WalletProjectionBuildLeaseExecution::new(wallet_lease_request, initial_now);
     let build_options = RocksDbWalletBuildOptions {
         resource_budget: config.wallet_rocksdb_budget,
         max_outpoint_sort_memory_bytes: config.build.max_outpoint_sort_memory_bytes,
@@ -549,89 +549,25 @@ async fn project_wallet(
         supported_reorg_depth: config.reorg_window_blocks,
         accumulator_hashing_workers: config.build.accumulator_hashing_workers,
     };
-    let lease_duration = config.lease_duration;
-    let build_cancel = cancel.clone();
-    let runtime = tokio::runtime::Handle::current();
+    let mut heartbeat = BuildHeartbeat::new(
+        tokio::runtime::Handle::current(),
+        canonical_control,
+        canonical_lease,
+        BuildLeaseTerms {
+            lease_duration: config.lease_duration,
+            expected_wallet_source,
+            network: config.network,
+        },
+        cancel.clone(),
+    );
     let wallet_path = config.wallet_path.clone();
-    let network = config.network;
     let joined_build = tokio::task::spawn_blocking(move || {
-        let mut canonical_control = canonical_control;
-        let mut canonical_lease = canonical_lease;
-        let mut shutdown_at_heartbeat = false;
-        let mut heartbeat =
-            |phase, wallet_lease: zinder_wallet_projection::WalletProjectionBuildLease| {
-                if build_cancel.is_cancelled() {
-                    shutdown_at_heartbeat = true;
-                    return Err(
-                        zinder_wallet_rocksdb::RocksDbWalletError::ProjectionBuildCancelled,
-                    );
-                }
-                let now = UnixTimestampMillis::now();
-                let renew_until = lease_expiry(now, lease_duration);
-                // Before READY promotion, renew even when the freshly computed
-                // expiry happens to equal the current one. The writer uses this
-                // RPC to prove that the exact retained build anchor is still
-                // live; later following can safely reconcile from that anchor
-                // even when the writer advanced during the long build.
-                if is_strict_lease_extension(renew_until, canonical_lease.expires_at())
-                    || phase == WalletBuildLeasePhase::BeforePromotion
-                {
-                    let candidate = if is_strict_lease_extension(
-                        renew_until,
-                        canonical_lease.expires_at(),
-                    ) {
-                        canonical_lease.renewed(renew_until)
-                    } else {
-                        canonical_lease.clone()
-                    };
-                    canonical_lease = runtime
-                        .block_on(canonical_control.renew(candidate))
-                        .map_err(|error| {
-                            tracing::error!(
-                                target: "zinder::projector",
-                                ?phase,
-                                %error,
-                                "canonical retention lease renewal failed"
-                            );
-                            zinder_wallet_rocksdb::RocksDbWalletError::ProjectionBuildCancelled
-                        })?;
-                }
-                if phase == WalletBuildLeasePhase::BeforePromotion {
-                    let writer_status = runtime
-                        .block_on(canonical_control.writer_status())
-                        .map_err(|error| {
-                            tracing::error!(
-                                target: "zinder::projector",
-                                %error,
-                                "canonical writer fence query failed before wallet promotion"
-                            );
-                            zinder_wallet_rocksdb::RocksDbWalletError::ProjectionBuildCancelled
-                        })?;
-                    require_pre_promotion_follower_admission(
-                        writer_status,
-                        &canonical_lease,
-                        expected_wallet_source,
-                        network,
-                    )
-                    .inspect_err(|_| {
-                        tracing::error!(
-                            target: "zinder::projector",
-                            "canonical retention anchor was not live or writer did not remain at-or-after the pinned construction event before wallet promotion"
-                        );
-                    })?;
-                }
-                if is_strict_lease_extension(renew_until, wallet_lease.expires_at()) {
-                    Ok(WalletBuildLeaseHeartbeat::renew(now, renew_until))
-                } else {
-                    Ok(WalletBuildLeaseHeartbeat::at(now))
-                }
-            };
         let build_outcome = build_wallet_from_canonical_with_lease_and_heartbeat(
             &canonical,
             wallet_path,
             build_options,
-            wallet_lease_execution,
-            &mut heartbeat,
+            wallet_lease_request,
+            &mut |request| heartbeat.heartbeat(request),
         )
         .inspect(|outcome| {
             let position = outcome.report.source_position;
@@ -643,16 +579,30 @@ async fn project_wallet(
                 "published the wallet projection as READY"
             );
         });
+        let heartbeat = heartbeat.finish();
         let build_outcome = match build_outcome {
-            Err(zinder_wallet_rocksdb::RocksDbWalletError::ProjectionBuildCancelled)
-                if shutdown_at_heartbeat => Ok(None),
+            Err(RocksDbWalletError::ProjectionBuildCancelled) if heartbeat.shutdown_requested => {
+                Ok(None)
+            }
             outcome => outcome.map(Some),
         };
-        (build_outcome, canonical, canonical_control, canonical_lease)
+        (
+            build_outcome,
+            heartbeat.renewal_failure,
+            canonical,
+            heartbeat.control,
+            heartbeat.lease,
+        )
     })
     .await;
 
-    let (build_result, canonical, mut canonical_control, canonical_lease) = match joined_build {
+    let (
+        build_result,
+        canonical_renewal_failure,
+        canonical,
+        mut canonical_control,
+        canonical_lease,
+    ) = match joined_build {
         Ok(build_completion) => build_completion,
         Err(error) => {
             best_effort_release_canonical_lease(config, &canonical_lease_for_recovery).await;
@@ -663,7 +613,7 @@ async fn project_wallet(
     let outcome = match build_result {
         Ok(Some(outcome)) => outcome,
         Ok(None) => {
-            match canonical_control.release(&canonical_lease).await {
+            match release_retention_lease(&mut canonical_control, &canonical_lease).await {
                 Err(CanonicalWriterControlError::Status(status))
                     if status.code() == tonic::Code::Unavailable =>
                 {
@@ -674,19 +624,29 @@ async fn project_wallet(
                         "writer unavailable during shutdown, leaving any remaining retention lease to expire"
                     );
                 }
+                Err(error @ CanonicalWriterControlError::TimedOut { .. }) => {
+                    tracing::warn!(
+                        target: "zinder::projector",
+                        %error,
+                        expires_at_unix_millis = canonical_lease.expires_at().value(),
+                        "writer did not answer the release during shutdown, leaving any remaining retention lease to expire"
+                    );
+                }
                 release => release?,
             }
             return Ok(());
         }
         Err(build_error) => {
-            if let Err(release_error) = canonical_control.release(&canonical_lease).await {
+            if let Err(release_error) =
+                release_retention_lease(&mut canonical_control, &canonical_lease).await
+            {
                 tracing::error!(
                     target: "zinder::projector",
                     %release_error,
                     "best-effort canonical retention lease release failed after wallet construction failed"
                 );
             }
-            return Err(build_error.into());
+            return Err(build_failure(build_error, canonical_renewal_failure));
         }
     };
     let report = outcome.report;
@@ -698,7 +658,9 @@ async fn project_wallet(
     ) {
         Ok(wallet) => wallet,
         Err(error) => {
-            if let Err(release_error) = canonical_control.release(&canonical_lease).await {
+            if let Err(release_error) =
+                release_retention_lease(&mut canonical_control, &canonical_lease).await
+            {
                 tracing::error!(
                     target: "zinder::projector",
                     %release_error,
@@ -1905,7 +1867,10 @@ async fn acquire_following_retention_lease(
         position.event_cursor.as_bytes().to_vec(),
         lease_expiry(now, lease_duration),
     );
-    control.acquire(lease).await.map_err(Into::into)
+    let expires_at = lease.expires_at();
+    answer_before_expiry(expires_at, control.acquire(lease))
+        .await
+        .map_err(Into::into)
 }
 
 /// Resume path selected from the current writer retention floor.
@@ -2009,7 +1974,7 @@ async fn advance_retention_lease_anchor(
     lease_duration: Duration,
 ) -> Result<CanonicalRetentionLease, ProjectorError> {
     let successor = acquire_following_retention_lease(control, source, lease_duration).await?;
-    if let Err(error) = control.release(&previous).await {
+    if let Err(error) = release_retention_lease(control, &previous).await {
         tracing::error!(
             target: "zinder::projector",
             %error,
@@ -2115,7 +2080,7 @@ async fn best_effort_release_canonical_lease(
     .await
     {
         Ok(mut control) => {
-            if let Err(error) = control.release(lease).await {
+            if let Err(error) = release_retention_lease(&mut control, lease).await {
                 tracing::error!(
                     target: "zinder::projector",
                     %error,
@@ -2129,6 +2094,18 @@ async fn best_effort_release_canonical_lease(
             "could not reconnect for best-effort canonical retention lease release after projector task failure"
         ),
     }
+}
+
+/// Releases one retention lease, waiting no longer than its time left allows
+/// within the writer-wait bounds.
+///
+/// Every caller treats the release as best effort: a writer that does not
+/// answer leaves the lease to expire, and the caller keeps its own outcome.
+async fn release_retention_lease(
+    control: &mut CanonicalWriterControlClient,
+    lease: &CanonicalRetentionLease,
+) -> Result<(), CanonicalWriterControlError> {
+    answer_before_expiry(lease.expires_at(), control.release(lease)).await
 }
 
 /// Confirms that a promoted wallet still represents its fixed secondary fence.

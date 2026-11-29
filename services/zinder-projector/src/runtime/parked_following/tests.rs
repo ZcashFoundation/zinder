@@ -48,7 +48,7 @@ use zinder_store::{
 };
 use zinder_wallet_projection::{WalletCanonicalSourceIdentity, WalletProjectionBuildOwner};
 use zinder_wallet_rocksdb::{
-    RocksDbWalletBuildOptions, RocksDbWalletBuildStore, RocksDbWalletError, RocksDbWalletStore,
+    RocksDbWalletBuildOptions, RocksDbWalletBuildStore, RocksDbWalletStore,
     build_wallet_from_canonical,
 };
 
@@ -610,6 +610,91 @@ async fn wallet_build_shutdown_distinguishes_cancellation_from_a_refused_renewal
     Ok(())
 }
 
+#[tokio::test]
+async fn a_stopped_wallet_build_does_not_wait_for_an_unanswered_release() -> TestResult {
+    wallet_build_without_an_answered_release(false).await
+}
+
+#[tokio::test]
+async fn a_failed_wallet_build_does_not_wait_for_an_unanswered_release() -> TestResult {
+    wallet_build_without_an_answered_release(true).await
+}
+
+/// Runs a build that stops for shutdown, or fails on a refused renewal, while
+/// the writer leaves its release unanswered.
+async fn wallet_build_without_an_answered_release(refuse_renewal: bool) -> TestResult {
+    /// Short enough that the release waits only seconds for a writer that
+    /// does not answer, as it waits the time left on the retention lease.
+    const SHORT_LEASE: Duration = Duration::from_secs(6);
+
+    let Some(listener) = bind_loopback().await? else {
+        return Ok(());
+    };
+    let root = TempDir::new()?;
+    let policy = CanonicalReorgPolicy::new(REORG_WINDOW_BLOCKS)?;
+    let (mut writer, _) = baseline_writer(&root.path().join("canonical"), policy)?;
+    writer.admit_network_upgrade_schedule(&zinder_testkit::sample_regtest_upgrade_activations())?;
+    let cancel = CancellationToken::new();
+    let mut control = RecordingCanonicalControl::new(writer);
+    control.hang_releases = true;
+    if refuse_renewal {
+        control.refuse_renewal_during_shutdown = Some(cancel.clone());
+    } else {
+        control.shutdown_on_acquire = Some(cancel.clone());
+    }
+    let calls = control.calls.clone();
+    let server_cancel = CancellationToken::new();
+    let endpoint = spawn_canonical_control(listener, control, server_cancel.clone())?;
+    let mut config = park_config(root.path(), &endpoint, "127.0.0.1:0".parse()?)?;
+    config.lease_duration = SHORT_LEASE;
+    let capture = zinder_testkit::LogCapture::install();
+    let readiness = Readiness::default();
+
+    // The writer keeps the connection open and never answers the release.
+    // The projector still finishes within the lease's time left.
+    let outcome = tokio::time::timeout(
+        WAIT_TIMEOUT,
+        Box::pin(super::super::run_owned_projector(
+            &config, &readiness, cancel,
+        )),
+    )
+    .await?;
+    server_cancel.cancel();
+
+    assert_eq!(calls.snapshot().releases, 1);
+    if refuse_renewal {
+        // The refused renewal is the error the operator sees.
+        let error = outcome
+            .err()
+            .ok_or("a refused renewal must fail the build")?;
+        assert!(
+            matches!(
+                &error,
+                ProjectorError::CanonicalRetentionLeaseRenewal {
+                    source: CanonicalWriterControlError::Status(status),
+                    ..
+                } if status.code() == Code::FailedPrecondition
+            ),
+            "{error:?}"
+        );
+        assert!(capture.any(|event| {
+            event.level == tracing::Level::ERROR
+                && event
+                    .field("release_error")
+                    .is_some_and(|release_error| release_error.contains("did not answer"))
+        }));
+    } else {
+        outcome?;
+        assert!(capture.any(|event| {
+            event.level == tracing::Level::WARN
+                && event
+                    .field("error")
+                    .is_some_and(|error| error.contains("did not answer"))
+        }));
+    }
+    Ok(())
+}
+
 fn assert_build_shutdown(
     capture: &zinder_testkit::LogCapture,
     outcome: Result<(), ProjectorError>,
@@ -634,7 +719,10 @@ fn assert_build_shutdown(
         if refuse_renewal {
             assert!(matches!(
                 error,
-                ProjectorError::WalletStore(RocksDbWalletError::ProjectionBuildCancelled)
+                ProjectorError::CanonicalRetentionLeaseRenewal {
+                    source: CanonicalWriterControlError::Status(ref status),
+                    ..
+                } if status.code() == Code::FailedPrecondition
             ));
         } else {
             assert!(
@@ -1202,6 +1290,8 @@ struct RecordingCanonicalControl {
     shutdown_on_acquire: Option<CancellationToken>,
     refuse_renewal_during_shutdown: Option<CancellationToken>,
     release_error: Option<Code>,
+    /// Leaves every release unanswered on an open connection.
+    hang_releases: bool,
     stalled_recovery_rpc: Option<(StalledRecoveryRpc, Arc<Notify>)>,
 }
 
@@ -1219,6 +1309,7 @@ impl RecordingCanonicalControl {
             shutdown_on_acquire: None,
             refuse_renewal_during_shutdown: None,
             release_error: None,
+            hang_releases: false,
             stalled_recovery_rpc: None,
         }
     }
@@ -1409,6 +1500,9 @@ impl CanonicalControl for RecordingCanonicalControl {
         _request: Request<ReleaseCanonicalProjectionBuildLeaseRequest>,
     ) -> Result<Response<ReleaseCanonicalProjectionBuildLeaseResponse>, Status> {
         self.calls.releases.fetch_add(1, Ordering::SeqCst);
+        if self.hang_releases {
+            std::future::pending::<()>().await;
+        }
         if let Some(code) = self.release_error {
             return Err(Status::new(code, "canonical lease release failed"));
         }

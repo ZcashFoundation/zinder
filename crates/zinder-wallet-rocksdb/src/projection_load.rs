@@ -42,6 +42,7 @@ use crate::{
     RocksDbWalletError, WalletProjectionReplaySource, WalletSecondaryRowDerivationPhaseDurations,
     WalletSstWriteDurations,
     accumulator_hashing::ConstructionAccumulators,
+    lease_renewal::{BuildProgress, PROGRESS_RECORD_INTERVAL, bulk_load_progress, record_progress},
     store::{
         BLOCK_HASH_BY_HEIGHT_COLUMN_FAMILY, REORG_UNDO_COLUMN_FAMILY,
         TRANSPARENT_ADDRESS_BALANCE_COLUMN_FAMILY, TRANSPARENT_ADDRESS_TRANSACTION_COLUMN_FAMILY,
@@ -359,7 +360,14 @@ pub(crate) struct WalletProjectionLoadConfig<'options> {
     pub(crate) max_accounted_reorg_undo_bytes: u64,
     pub(crate) accumulator_hashing_workers: NonZeroU32,
     pub(crate) scan_chunk_blocks: NonZeroU32,
-    pub(crate) replay_fence: ReplayFence,
+    /// Receives one record per block scanned, per batch of rows written, and
+    /// per batch of records a sort writes to its runs, whether it spills them
+    /// while records arrive, flushes them at the end, or merges them, so the
+    /// build lease can follow this phase's progress.
+    pub(crate) progress: Option<&'options BuildProgress>,
+    /// Held by reference so the configuration, copied into every scan and
+    /// sort step, stays small.
+    pub(crate) replay_fence: &'options ReplayFence,
 }
 
 /// Canonical fence one projection load replays through and authenticates.
@@ -1024,22 +1032,28 @@ struct ChunkWindowState {
     stopped: bool,
 }
 
-struct ChunkWindow {
+struct ChunkWindow<'progress> {
     chunks: Vec<BlockHeightRange>,
     max_in_flight: usize,
     stop_flag: AtomicBool,
+    progress: Option<&'progress BuildProgress>,
     #[cfg(test)]
     panic_on_chunk: std::sync::atomic::AtomicUsize,
     state: Mutex<ChunkWindowState>,
     available: Condvar,
 }
 
-impl ChunkWindow {
-    fn new(chunks: Vec<BlockHeightRange>, max_in_flight: usize) -> Self {
+impl<'progress> ChunkWindow<'progress> {
+    fn new(
+        chunks: Vec<BlockHeightRange>,
+        max_in_flight: usize,
+        progress: Option<&'progress BuildProgress>,
+    ) -> Self {
         Self {
             chunks,
             max_in_flight: max_in_flight.max(1),
             stop_flag: AtomicBool::new(false),
+            progress,
             #[cfg(test)]
             panic_on_chunk: std::sync::atomic::AtomicUsize::new(
                 NEXT_WINDOW_PANIC_CHUNK.take().unwrap_or(usize::MAX),
@@ -1115,7 +1129,7 @@ fn arm_next_window_panic_chunk(chunk_index: usize) -> PanicChunkArmGuard {
 }
 
 #[cfg(test)]
-impl ChunkWindow {
+impl ChunkWindow<'_> {
     #[expect(
         clippy::panic,
         reason = "intentional unwind injection for testing worker-panic recovery"
@@ -1133,7 +1147,7 @@ impl ChunkWindow {
 
 /// Stops and wakes the shared [`ChunkWindow`] if a scan worker unwinds so
 /// sibling workers exit instead of filling the claim window and deadlocking.
-struct StopWindowOnUnwind<'a>(&'a ChunkWindow);
+struct StopWindowOnUnwind<'a>(&'a ChunkWindow<'a>);
 
 impl Drop for StopWindowOnUnwind<'_> {
     fn drop(&mut self) {
@@ -1232,7 +1246,7 @@ where
     Source: WalletProjectionReplaySource + ?Sized,
 {
     let shard_plan = resolve_build_shard_plan(config);
-    if let ReplayFence::SettledPrefix(checkpoint) = config.replay_fence {
+    if let ReplayFence::SettledPrefix(checkpoint) = *config.replay_fence {
         let slice_source = canonical_store.wallet_projection_slice_source().ok_or(
             RocksDbWalletError::CanonicalSourceFenceMismatch {
                 reason: "settled-prefix builds require a sliceable canonical replay source",
@@ -1335,7 +1349,7 @@ struct CanonicalScanOutcome {
 
 fn finish_canonical_scan(
     outcome: CanonicalScanOutcome,
-    outpoint_sorter: ShardedKeyPrefixSorter<OUTPOINT_EVENT_KEY_BYTES>,
+    outpoint_sorter: ShardedKeyPrefixSorter<'_, OUTPOINT_EVENT_KEY_BYTES>,
     block_hash_sink: BlockHashStageSink<'_>,
 ) -> Result<CompletedCanonicalScan, RocksDbWalletError> {
     let block_hash = block_hash_sink.finish()?;
@@ -1385,7 +1399,8 @@ fn scan_canonical_replay_serial(
         outpoint_shards,
         config.max_outpoint_sort_memory_bytes,
         config.max_temporary_file_bytes_per_sorter,
-    )?;
+    )?
+    .with_progress(bulk_load_progress(config.progress));
     let mut retained_undo = RetainedUndo::new(
         config.supported_reorg_depth,
         config.settled_tip,
@@ -1451,7 +1466,8 @@ fn scan_canonical_replay_parallel(
         outpoint_shards,
         config.max_outpoint_sort_memory_bytes,
         config.max_temporary_file_bytes_per_sorter,
-    )?;
+    )?
+    .with_progress(bulk_load_progress(config.progress));
     let mut retained_undo = RetainedUndo::new(
         config.supported_reorg_depth,
         config.settled_tip,
@@ -1461,12 +1477,10 @@ fn scan_canonical_replay_parallel(
         CanonicalBlockFactsSequenceDigestBuilder::new(CanonicalBlockFactsSequenceDigestVersion::V1);
     let mut block_hash_sink = BlockHashStageSink::new(config)?;
     let mut settled = run_parallel_settled_chunks(
+        config,
         &outpoint_sorter,
-        config.staging_path,
         slice_source,
-        chunks,
-        worker_count,
-        config.first_retained_block,
+        (chunks, worker_count),
         &mut sequence_digest,
         &mut block_hash_sink,
     )?;
@@ -1521,7 +1535,7 @@ fn scan_canonical_replay_parallel(
 fn scan_unsettled_suffix(
     config: WalletProjectionLoadConfig<'_>,
     slice_source: &CanonicalReplaySliceSource<'_>,
-    outpoint_sorter: &ShardedKeyPrefixSorter<OUTPOINT_EVENT_KEY_BYTES>,
+    outpoint_sorter: &ShardedKeyPrefixSorter<'_, OUTPOINT_EVENT_KEY_BYTES>,
     suffix_state: (
         &mut ParallelSettledScan,
         &mut CanonicalBlockFactsSequenceDigestBuilder,
@@ -1568,21 +1582,21 @@ fn scan_unsettled_suffix(
     reason = "coordinates scoped parallel scan workers and ordered sequence verification"
 )]
 fn run_parallel_settled_chunks(
-    outpoint_sorter: &ShardedKeyPrefixSorter<OUTPOINT_EVENT_KEY_BYTES>,
-    staging_path: &Path,
+    config: WalletProjectionLoadConfig<'_>,
+    outpoint_sorter: &ShardedKeyPrefixSorter<'_, OUTPOINT_EVENT_KEY_BYTES>,
     slice_source: &CanonicalReplaySliceSource<'_>,
-    chunks: Vec<BlockHeightRange>,
-    worker_count: NonZeroU32,
-    first_retained_block: BlockId,
+    (chunks, worker_count): (Vec<BlockHeightRange>, NonZeroU32),
     sequence_digest: &mut CanonicalBlockFactsSequenceDigestBuilder,
     block_hash_sink: &mut BlockHashStageSink<'_>,
 ) -> Result<ParallelSettledScan, RocksDbWalletError> {
+    let staging_path = config.staging_path;
+    let first_retained_block = config.first_retained_block;
     let total_chunks = chunks.len();
     let worker_threads = usize::try_from(worker_count.get()).unwrap_or(1);
     let max_in_flight = worker_threads
         .saturating_mul(4)
         .clamp(worker_threads, MAX_IN_FLIGHT_SCAN_CHUNKS);
-    let window = ChunkWindow::new(chunks, max_in_flight);
+    let window = ChunkWindow::new(chunks, max_in_flight, config.progress);
     let window_ref = &window;
     let (completed_tx, completed_rx) = mpsc::sync_channel::<
         Result<CompletedReplayChunk, RocksDbWalletError>,
@@ -1654,7 +1668,7 @@ fn run_parallel_settled_chunks(
 
 fn scan_worker_chunks(
     slice_source: &CanonicalReplaySliceSource<'_>,
-    window: &ChunkWindow,
+    window: &ChunkWindow<'_>,
     staging_path: &Path,
     mut writer: ShardedKeyPrefixWriter<'_, OUTPOINT_EVENT_KEY_BYTES>,
     completed_tx: &SyncSender<Result<CompletedReplayChunk, RocksDbWalletError>>,
@@ -1683,7 +1697,7 @@ fn scan_worker_chunks(
 
 fn scan_one_settled_chunk(
     slice_source: &CanonicalReplaySliceSource<'_>,
-    window: &ChunkWindow,
+    window: &ChunkWindow<'_>,
     staging_path: &Path,
     chunk: (usize, BlockHeightRange),
     sink: &mut impl OutpointEventSink,
@@ -1734,6 +1748,7 @@ fn scan_one_settled_chunk(
         digests.push(reference_digest);
         counters.blocks = increment(counters.blocks)?;
         stage_settled_block_transactions(&facts, block, sink, &mut counters)?;
+        record_progress(window.progress);
     }
     hashes_writer
         .flush()
@@ -1757,7 +1772,7 @@ fn scan_one_settled_chunk(
 }
 
 fn verify_completed_chunks(
-    window: &ChunkWindow,
+    window: &ChunkWindow<'_>,
     completed_rx: &Receiver<Result<CompletedReplayChunk, RocksDbWalletError>>,
     bounds: (BlockId, usize),
     sequence_digest: &mut CanonicalBlockFactsSequenceDigestBuilder,
@@ -1893,6 +1908,7 @@ fn stage_serial_block(
     )?;
     first_block.get_or_insert(block);
     block_hash_sink.append_block(block)?;
+    record_progress(config.progress);
     let source_sequence_digest_before = sequence_digest.clone().finish();
     sequence_digest.try_append(reference_digest)?;
     let source_sequence_digest_after = sequence_digest.clone().finish();
@@ -2106,7 +2122,8 @@ fn finish_projection_ssts_with_plan(
                 // `sorted_outpoints` closes its open run readers.
                 per_shard_merge_fan_in_cap: None,
             },
-        )?;
+        )?
+        .with_progress(bulk_load_progress(config.progress));
     let address_transaction_sorter =
         ShardedKeyPrefixSorter::<ADDRESS_TRANSACTION_KEY_BYTES>::new_with_budget(
             config.staging_path,
@@ -2117,7 +2134,8 @@ fn finish_projection_ssts_with_plan(
                 max_temporary_file_bytes: config.max_temporary_file_bytes_per_sorter,
                 per_shard_merge_fan_in_cap: None,
             },
-        )?;
+        )?
+        .with_progress(bulk_load_progress(config.progress));
     let mut accumulators =
         ConstructionAccumulators::start(config.network, config.accumulator_hashing_workers)?;
     accumulators.combine_branch(&block_hash_accumulators)?;
@@ -2283,8 +2301,8 @@ fn drain_outpoint_shards(
     config: WalletProjectionLoadConfig<'_>,
     sorted_outpoints: ShardedSortedVariableValues<OUTPOINT_EVENT_KEY_BYTES>,
     secondary_sorters: (
-        &ShardedKeyPrefixSorter<ADDRESS_UNSPENT_KEY_BYTES>,
-        &ShardedKeyPrefixSorter<ADDRESS_TRANSACTION_KEY_BYTES>,
+        &ShardedKeyPrefixSorter<'_, ADDRESS_UNSPENT_KEY_BYTES>,
+        &ShardedKeyPrefixSorter<'_, ADDRESS_TRANSACTION_KEY_BYTES>,
     ),
     branch_pool: Option<&crate::accumulator_hashing::BranchHashingPool>,
     accumulators: &mut ConstructionAccumulators,
@@ -2330,8 +2348,8 @@ fn run_parallel_outpoint_shards(
     config: WalletProjectionLoadConfig<'_>,
     shards: Vec<SortedVariableValues<OUTPOINT_EVENT_KEY_BYTES>>,
     secondary_sorters: (
-        &ShardedKeyPrefixSorter<ADDRESS_UNSPENT_KEY_BYTES>,
-        &ShardedKeyPrefixSorter<ADDRESS_TRANSACTION_KEY_BYTES>,
+        &ShardedKeyPrefixSorter<'_, ADDRESS_UNSPENT_KEY_BYTES>,
+        &ShardedKeyPrefixSorter<'_, ADDRESS_TRANSACTION_KEY_BYTES>,
     ),
     branch_hashing: Vec<Option<crate::accumulator_hashing::BranchHashingConfig>>,
     aborted: &AtomicBool,
@@ -2400,8 +2418,8 @@ fn drain_single_outpoint_shard(
     stream: SortedVariableValues<OUTPOINT_EVENT_KEY_BYTES>,
     shard_spec: OutpointShardSpec,
     secondary_sorters: (
-        &ShardedKeyPrefixSorter<ADDRESS_UNSPENT_KEY_BYTES>,
-        &ShardedKeyPrefixSorter<ADDRESS_TRANSACTION_KEY_BYTES>,
+        &ShardedKeyPrefixSorter<'_, ADDRESS_UNSPENT_KEY_BYTES>,
+        &ShardedKeyPrefixSorter<'_, ADDRESS_TRANSACTION_KEY_BYTES>,
     ),
     aborted: &AtomicBool,
 ) -> OutpointShardOutcome {
@@ -2424,8 +2442,8 @@ fn run_outpoint_shard_pipeline(
     mut stream: SortedVariableValues<OUTPOINT_EVENT_KEY_BYTES>,
     shard_spec: OutpointShardSpec,
     secondary_sorters: (
-        &ShardedKeyPrefixSorter<ADDRESS_UNSPENT_KEY_BYTES>,
-        &ShardedKeyPrefixSorter<ADDRESS_TRANSACTION_KEY_BYTES>,
+        &ShardedKeyPrefixSorter<'_, ADDRESS_UNSPENT_KEY_BYTES>,
+        &ShardedKeyPrefixSorter<'_, ADDRESS_TRANSACTION_KEY_BYTES>,
     ),
     aborted: &AtomicBool,
 ) -> Result<Option<OutpointDrainShardOutput>, RocksDbWalletError> {
@@ -2532,10 +2550,10 @@ fn combine_outpoint_shard_outputs(
     })
 }
 
-struct SecondaryDerivationSorters {
+struct SecondaryDerivationSorters<'progress> {
     shard_plan: BuildShardPlan,
-    address_index: ShardedKeyPrefixSorter<ADDRESS_UNSPENT_KEY_BYTES>,
-    address_transaction: ShardedKeyPrefixSorter<ADDRESS_TRANSACTION_KEY_BYTES>,
+    address_index: ShardedKeyPrefixSorter<'progress, ADDRESS_UNSPENT_KEY_BYTES>,
+    address_transaction: ShardedKeyPrefixSorter<'progress, ADDRESS_TRANSACTION_KEY_BYTES>,
 }
 
 struct AddressIndexBranchOutput {
@@ -2694,7 +2712,7 @@ struct AddressTxShardSpec {
 
 fn derive_secondary_address_artifacts(
     config: WalletProjectionLoadConfig<'_>,
-    sorters: SecondaryDerivationSorters,
+    sorters: SecondaryDerivationSorters<'_>,
     retained_undo: &mut RetainedUndo,
     shared: SecondaryAccumulators<'_>,
 ) -> Result<SecondaryAddressDerivationArtifacts, RocksDbWalletError> {
@@ -2769,7 +2787,7 @@ fn derive_secondary_address_artifacts(
 
 fn run_sequential_secondary_branches(
     config: WalletProjectionLoadConfig<'_>,
-    sorters: SecondaryDerivationSorters,
+    sorters: SecondaryDerivationSorters<'_>,
     undo_collector: &RetainedUndoCollector,
     tx_budget: (usize, SecondaryPhaseFanIn),
     aborted: &AtomicBool,
@@ -2819,7 +2837,7 @@ fn run_sequential_secondary_branches(
 
 fn run_concurrent_secondary_branches(
     config: WalletProjectionLoadConfig<'_>,
-    sorters: SecondaryDerivationSorters,
+    sorters: SecondaryDerivationSorters<'_>,
     undo_collector: &RetainedUndoCollector,
     hashing: ConcurrentSecondaryHashing,
     aborted: &AtomicBool,
@@ -2899,7 +2917,7 @@ fn resolve_secondary_branch_outcomes(
 
 fn run_address_index_branch(
     config: WalletProjectionLoadConfig<'_>,
-    sorter: ShardedKeyPrefixSorter<ADDRESS_UNSPENT_KEY_BYTES>,
+    sorter: ShardedKeyPrefixSorter<'_, ADDRESS_UNSPENT_KEY_BYTES>,
     budget: AddressIndexBranchBudget,
     aborted: &AtomicBool,
 ) -> SecondaryBranchOutcome<AddressIndexBranchOutput> {
@@ -2919,7 +2937,7 @@ fn run_address_index_branch(
 
 fn run_address_index_branch_inner(
     config: WalletProjectionLoadConfig<'_>,
-    sorter: ShardedKeyPrefixSorter<ADDRESS_UNSPENT_KEY_BYTES>,
+    sorter: ShardedKeyPrefixSorter<'_, ADDRESS_UNSPENT_KEY_BYTES>,
     budget: AddressIndexBranchBudget,
     aborted: &AtomicBool,
 ) -> Result<Option<AddressIndexBranchOutput>, RocksDbWalletError> {
@@ -2995,7 +3013,7 @@ struct AddressTxShardRunMeta {
 
 fn run_address_transaction_branch(
     config: WalletProjectionLoadConfig<'_>,
-    sorter: ShardedKeyPrefixSorter<ADDRESS_TRANSACTION_KEY_BYTES>,
+    sorter: ShardedKeyPrefixSorter<'_, ADDRESS_TRANSACTION_KEY_BYTES>,
     undo_collector: &RetainedUndoCollector,
     hashing_budget: AddressTxHashingBudget,
     aborted: &AtomicBool,
@@ -3609,10 +3627,7 @@ fn shard_projection_writer<'options>(
             config.sst_target_logical_bytes,
         )?
     };
-    Ok(TimedSstWriter {
-        writer,
-        write_duration: Duration::ZERO,
-    })
+    Ok(TimedSstWriter::new(writer, config.progress))
 }
 
 fn ordered_writer<'options>(
@@ -3620,31 +3635,54 @@ fn ordered_writer<'options>(
     family: WalletProjectionRowFamily,
     artifact_label: &'static str,
 ) -> Result<TimedSstWriter<'options>, RocksDbWalletError> {
-    Ok(TimedSstWriter {
-        writer: OrderedSstWriter::new(
+    Ok(TimedSstWriter::new(
+        OrderedSstWriter::new(
             config.staging_path,
             artifact_label,
             config.options.for_bulk_sst(family),
             config.sst_target_logical_bytes,
         )?,
-        write_duration: Duration::ZERO,
-    })
+        config.progress,
+    ))
 }
 
 /// Ordered SST writer that keeps the wall time spent inside it.
 ///
 /// The time covers each row's encoding, file rotation, and the final file
 /// close, so the build can separate SST writing from the drain that feeds it.
+/// Every row of the derivation phase passes through here, so it also reports
+/// that phase's progress, counting rows the SST file writer has taken rather
+/// than rows a pipelined writer still holds in its queue.
 struct TimedSstWriter<'options> {
     writer: OrderedSstWriter<'options>,
     write_duration: Duration,
+    progress: Option<&'options BuildProgress>,
+    written_rows_at_last_record: u64,
 }
 
-impl TimedSstWriter<'_> {
+impl<'options> TimedSstWriter<'options> {
+    const fn new(
+        writer: OrderedSstWriter<'options>,
+        progress: Option<&'options BuildProgress>,
+    ) -> Self {
+        Self {
+            writer,
+            write_duration: Duration::ZERO,
+            progress,
+            written_rows_at_last_record: 0,
+        }
+    }
+
     fn put(&mut self, key: &[u8], encoded_value: &[u8]) -> Result<(), BulkLoadError> {
         let started = Instant::now();
         let outcome = self.writer.put(key, encoded_value);
         self.write_duration = self.write_duration.saturating_add(started.elapsed());
+        let written_rows = self.writer.written_row_count();
+        if written_rows.saturating_sub(self.written_rows_at_last_record) >= PROGRESS_RECORD_INTERVAL
+        {
+            self.written_rows_at_last_record = written_rows;
+            record_progress(self.progress);
+        }
         outcome
     }
 
@@ -3760,10 +3798,11 @@ fn add_counter(counter: u64, delta: u64) -> Result<u64, RocksDbWalletError> {
 
 #[cfg(test)]
 mod tests {
-    use std::{error::Error, path::Path};
+    use std::{error::Error, path::Path, sync::Arc};
 
     use rust_rocksdb::Cache;
     use tempfile::TempDir;
+    use zinder_core::UnixTimestampMillis;
     use zinder_core::{
         BlockHeaderArtifact, CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
         CanonicalBlockReplayFormatVersion, CanonicalTransactionFacts, LockTime, PrivacyShape,
@@ -3774,9 +3813,20 @@ mod tests {
     };
     use zinder_rocksdb_bulk_load::BulkLoadError;
     use zinder_store::RocksDbResourceBudget;
-    use zinder_wallet_projection::WalletProjectionSerialOracle;
+    use zinder_wallet_projection::{
+        WalletProjectionBuildLeaseRequest, WalletProjectionBuildOwner,
+        WalletProjectionRetainedEventAnchor, WalletProjectionSerialOracle,
+    };
 
     use super::*;
+    use crate::{
+        WalletBuildLeaseHeartbeat, WalletBuildLeaseHeartbeatRequest, WalletBuildLeasePhase,
+        lease_renewal::{LeaseClock, ProgressSource, SteppedClock},
+    };
+
+    /// Outpoint sort memory that holds one outpoint event, so every event
+    /// spills to a run of its own.
+    const OUTPOINT_SORT_MEMORY_FOR_ONE_EVENT: u64 = 400;
 
     const TEST_SORT_MEMORY_BYTES: u64 = 1024 * 1024;
     const TEST_TEMPORARY_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -4396,7 +4446,8 @@ mod tests {
             max_accounted_reorg_undo_bytes: TEST_REORG_UNDO_BYTES,
             accumulator_hashing_workers: NonZeroU32::new(2).unwrap_or(NonZeroU32::MIN),
             scan_chunk_blocks: DEFAULT_CANONICAL_SCAN_CHUNK_BLOCKS,
-            replay_fence: ReplayFence::CanonicalReady,
+            progress: None,
+            replay_fence: &ReplayFence::CanonicalReady,
         }
     }
 
@@ -4848,7 +4899,8 @@ mod tests {
             );
             serial_config.supported_reorg_depth = 5;
             serial_config.accumulator_hashing_workers = NonZeroU32::MIN;
-            serial_config.replay_fence = ReplayFence::SettledPrefix(checkpoint);
+            let settled_prefix = ReplayFence::SettledPrefix(checkpoint);
+            serial_config.replay_fence = &settled_prefix;
             let serial = write_projection_ssts_from_source(serial_config, &canonical)?;
             assert_eq!(serial.tip, checkpoint.through());
             assert_eq!(serial.source_sequence_digest, checkpoint.sequence_digest());
@@ -4878,13 +4930,14 @@ mod tests {
             let forged = other.settled_prefix_checkpoint(BlockHeight::new(fence_height))?;
             assert_eq!(forged.through(), checkpoint.through());
             assert_ne!(forged.sequence_digest(), checkpoint.sequence_digest());
+            let forged_prefix = ReplayFence::SettledPrefix(forged);
             for workers in [1_u32, 4] {
                 let staging = TempDir::new()?;
                 let mut config = serial_config;
                 config.staging_path = staging.path();
                 config.accumulator_hashing_workers = NonZeroU32::new(workers).ok_or("zero")?;
                 config.scan_chunk_blocks = NonZeroU32::new(2).ok_or("zero")?;
-                config.replay_fence = ReplayFence::SettledPrefix(forged);
+                config.replay_fence = &forged_prefix;
                 assert!(matches!(
                     write_projection_ssts_from_source(config, &canonical),
                     Err(RocksDbWalletError::CanonicalSourceFenceMismatch { .. })
@@ -5833,6 +5886,985 @@ mod tests {
         )?;
         assert_ne!(completed.block_hash_files.paths, [] as [PathBuf; 0]);
         assert!(completed.block_hash_finish_duration <= completed.canonical_scan);
+        Ok(())
+    }
+
+    const BUILD_LEASE: Duration = Duration::from_hours(1);
+    const BUILD_START: UnixTimestampMillis = UnixTimestampMillis::new(1_000_000);
+
+    fn lease_after(time: UnixTimestampMillis, duration: Duration) -> UnixTimestampMillis {
+        UnixTimestampMillis::new(
+            time.value()
+                .saturating_add(u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)),
+        )
+    }
+
+    /// Heartbeat that renews to a full lease past the controlled clock, and
+    /// records each request.
+    struct RecordingHeartbeat {
+        clock: Arc<SteppedClock>,
+        phases: Vec<WalletBuildLeasePhase>,
+    }
+
+    impl RecordingHeartbeat {
+        fn new(clock: &Arc<SteppedClock>) -> Self {
+            Self {
+                clock: Arc::clone(clock),
+                phases: Vec::new(),
+            }
+        }
+
+        fn beat(&mut self, request: WalletBuildLeaseHeartbeatRequest) -> WalletBuildLeaseHeartbeat {
+            self.phases.push(request.phase());
+            let now = self.clock.now();
+            let renew_until = lease_after(now, BUILD_LEASE);
+            if renew_until > request.lease().expires_at() {
+                WalletBuildLeaseHeartbeat::renew(renew_until)
+            } else {
+                WalletBuildLeaseHeartbeat::without_renewal()
+            }
+        }
+
+        fn renewals_during(&self, phase: WalletBuildLeasePhase) -> usize {
+            self.phases
+                .iter()
+                .filter(|requested| **requested == phase)
+                .count()
+        }
+    }
+
+    /// Progress whose records from `source` each move `clock` forward by
+    /// `step`, one record at a time, so the build's controlled duration
+    /// follows the work it finishes.
+    fn paced_progress(
+        clock: &Arc<SteppedClock>,
+        source: ProgressSource,
+        step: Duration,
+    ) -> BuildProgress {
+        let clock = Arc::clone(clock);
+        let one_at_a_time = Mutex::new(());
+        BuildProgress::observed_by(move |recorded| {
+            if recorded == source {
+                let _turn = one_at_a_time.lock();
+                clock.advance(step);
+            }
+        })
+    }
+
+    fn controlled_build_options() -> crate::RocksDbWalletBuildOptions {
+        crate::RocksDbWalletBuildOptions {
+            supported_reorg_depth: 5,
+            accumulator_hashing_workers: NonZeroU32::MIN,
+            ..crate::RocksDbWalletBuildOptions::for_local_tests()
+        }
+    }
+
+    /// Store a controlled build publishes.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum ControlledTarget {
+        /// READY through the canonical visible tip.
+        Ready,
+        /// FENCED through the canonical settled tip.
+        SettledFence,
+    }
+
+    /// Evidence a controlled build reports for either target.
+    struct ControlledBuild {
+        scanned_block_count: u64,
+        /// Reported by READY builds only; the FENCED report omits sorter
+        /// evidence.
+        outpoint_sort: Option<VariableValueSortEvidence>,
+    }
+
+    /// Builds a wallet from `blocks` under a one-hour lease on `clock`.
+    fn build_under_controlled_lease(
+        (directory, target): (&TempDir, ControlledTarget),
+        (blocks, settled_index): (&[CanonicalBlockFacts], usize),
+        options: crate::RocksDbWalletBuildOptions,
+        (progress, clock): (&BuildProgress, &Arc<SteppedClock>),
+        heartbeat: &mut RecordingHeartbeat,
+    ) -> Result<ControlledBuild, Box<dyn Error>> {
+        let canonical = build_ready_test_canonical_store(
+            &directory.path().join("canonical"),
+            blocks,
+            settled_index,
+            5,
+        )?;
+        let mut beat = |request| Ok(heartbeat.beat(request));
+        build_controlled(
+            &canonical,
+            &directory.path().join("wallet"),
+            (target, options),
+            (&mut beat, progress, &**clock),
+        )
+    }
+
+    /// Builds `target` from `canonical` under a one-hour lease from
+    /// [`BUILD_START`], observed by `progress` on `clock`.
+    fn build_controlled<Source, Heartbeat>(
+        canonical: &Source,
+        wallet_path: &Path,
+        (target, options): (ControlledTarget, crate::RocksDbWalletBuildOptions),
+        observers: (&mut Heartbeat, &BuildProgress, &dyn LeaseClock),
+    ) -> Result<ControlledBuild, Box<dyn Error>>
+    where
+        Source: WalletProjectionReplaySource,
+        Heartbeat: FnMut(
+            WalletBuildLeaseHeartbeatRequest,
+        ) -> Result<WalletBuildLeaseHeartbeat, RocksDbWalletError>,
+    {
+        let owner = WalletProjectionBuildOwner::from_bytes([0x42; 16]);
+        let expires_at = lease_after(BUILD_START, BUILD_LEASE);
+        let ready = canonical.wallet_projection_ready_evidence();
+        Ok(match target {
+            ControlledTarget::Ready => {
+                let request = WalletProjectionBuildLeaseRequest::new(
+                    owner,
+                    crate::build::canonical_source_identity(&ready),
+                    WalletProjectionRetainedEventAnchor::new(ready.visible_event_sequence),
+                    expires_at,
+                );
+                let outcome = crate::build::build_wallet_observing_progress(
+                    canonical,
+                    wallet_path,
+                    options,
+                    request,
+                    observers,
+                )?;
+                ControlledBuild {
+                    scanned_block_count: outcome.report.scanned_block_count,
+                    outpoint_sort: Some(outcome.report.outpoint_sort),
+                }
+            }
+            ControlledTarget::SettledFence => {
+                let fence = crate::build::authenticate_settled_fence(
+                    canonical,
+                    ready.sequence_checkpoint.through().height,
+                )?;
+                let request =
+                    WalletProjectionBuildLeaseRequest::for_settled_fence(owner, fence, expires_at);
+                let outcome = crate::build::build_wallet_at_settled_fence_observing_progress(
+                    canonical,
+                    wallet_path,
+                    options,
+                    request,
+                    observers,
+                )?;
+                ControlledBuild {
+                    scanned_block_count: outcome.report.scanned_block_count,
+                    outpoint_sort: None,
+                }
+            }
+        })
+    }
+
+    /// Returns the named lease expiry `failure` carries.
+    fn named_expiry(
+        failure: Result<ControlledBuild, Box<dyn Error>>,
+    ) -> Result<(&'static str, UnixTimestampMillis), Box<dyn Error>> {
+        let Err(error) = failure else {
+            return Err("expected a named lease expiry, got a published store".into());
+        };
+        match error.downcast_ref::<RocksDbWalletError>() {
+            Some(RocksDbWalletError::WalletProjectionBuildLeaseExpiredDuringPhase {
+                phase,
+                expires_at,
+            }) => Ok((phase, *expires_at)),
+            _ => Err(format!("expected a named lease expiry, got {error:?}").into()),
+        }
+    }
+
+    #[test]
+    fn a_replay_phase_longer_than_the_lease_still_publishes_ready() -> Result<(), Box<dyn Error>> {
+        a_replay_phase_longer_than_the_lease_still_publishes_for(ControlledTarget::Ready)
+    }
+
+    #[test]
+    fn a_replay_phase_longer_than_the_lease_still_publishes_fenced() -> Result<(), Box<dyn Error>> {
+        a_replay_phase_longer_than_the_lease_still_publishes_for(ControlledTarget::SettledFence)
+    }
+
+    fn a_replay_phase_longer_than_the_lease_still_publishes_for(
+        target: ControlledTarget,
+    ) -> Result<(), Box<dyn Error>> {
+        let directory = TempDir::new()?;
+        let clock = Arc::new(SteppedClock::starting_at(BUILD_START));
+        let progress = paced_progress(&clock, ProgressSource::Build, BUILD_LEASE / 8);
+        let mut heartbeat = RecordingHeartbeat::new(&clock);
+
+        let built = build_under_controlled_lease(
+            (&directory, target),
+            (&multi_chunk_canonical_blocks(), 11),
+            controlled_build_options(),
+            (&progress, &clock),
+            &mut heartbeat,
+        )?;
+
+        // Each scanned block took an eighth of a lease, so replay ran past
+        // the lease it started with and renewed at every block after the
+        // first. Each ingestion call took another eighth.
+        let replay_renewals =
+            heartbeat.renewals_during(WalletBuildLeasePhase::CanonicalReplayInProgress);
+        assert!(built.scanned_block_count >= 12, "{target:?}");
+        assert!(
+            u64::try_from(replay_renewals)? + 1 >= built.scanned_block_count,
+            "{target:?} renewals: {:?}",
+            heartbeat.phases
+        );
+        assert!(
+            heartbeat.renewals_during(WalletBuildLeasePhase::ProjectionRowIngestionInProgress) >= 1,
+            "{target:?} renewals: {:?}",
+            heartbeat.phases
+        );
+        assert!(
+            clock.now() > lease_after(BUILD_START, BUILD_LEASE + BUILD_LEASE / 2),
+            "{target:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_replay_phase_that_stalls_past_the_lease_fails_naming_the_phase_ready()
+    -> Result<(), Box<dyn Error>> {
+        a_replay_phase_that_stalls_past_the_lease_fails_naming_the_phase_for(
+            ControlledTarget::Ready,
+        )
+    }
+
+    #[test]
+    fn a_replay_phase_that_stalls_past_the_lease_fails_naming_the_phase_fenced()
+    -> Result<(), Box<dyn Error>> {
+        a_replay_phase_that_stalls_past_the_lease_fails_naming_the_phase_for(
+            ControlledTarget::SettledFence,
+        )
+    }
+
+    fn a_replay_phase_that_stalls_past_the_lease_fails_naming_the_phase_for(
+        target: ControlledTarget,
+    ) -> Result<(), Box<dyn Error>> {
+        let directory = TempDir::new()?;
+        let clock = Arc::new(SteppedClock::starting_at(BUILD_START));
+        let progress = {
+            let clock = Arc::clone(&clock);
+            let stalled = AtomicBool::new(false);
+            BuildProgress::observed_by(move |_| {
+                if !stalled.swap(true, Ordering::Relaxed) {
+                    clock.advance(2 * BUILD_LEASE);
+                }
+            })
+        };
+        let mut heartbeat = RecordingHeartbeat::new(&clock);
+
+        let failure = build_under_controlled_lease(
+            (&directory, target),
+            (&multi_chunk_canonical_blocks(), 11),
+            controlled_build_options(),
+            (&progress, &clock),
+            &mut heartbeat,
+        );
+
+        let (phase, expires_at) = named_expiry(failure)?;
+        assert_eq!(
+            phase, "canonical replay and projection staging",
+            "{target:?}"
+        );
+        assert_eq!(
+            expires_at,
+            lease_after(BUILD_START, BUILD_LEASE),
+            "{target:?}"
+        );
+        // The only unit finished before the stall. One lease past the
+        // check before it is the lease the step started with, so no
+        // renewal was owed.
+        assert_eq!(
+            heartbeat.phases,
+            [
+                WalletBuildLeasePhase::Initialized,
+                WalletBuildLeasePhase::CanonicalReplayComplete
+            ],
+            "{target:?}"
+        );
+        assert_eq!(
+            crate::RocksDbWalletSecondary::primary_state(
+                directory.path().join("wallet"),
+                Network::ZcashRegtest
+            )?,
+            crate::WalletPrimaryState::Unpublished,
+            "{target:?}"
+        );
+        Ok(())
+    }
+
+    /// Blocks whose coinbases create `outputs_per_block` outputs each.
+    fn many_output_canonical_blocks(
+        block_count: u32,
+        outputs_per_block: u32,
+    ) -> Vec<CanonicalBlockFacts> {
+        canonical_blocks_with_outputs((1..=block_count).map(|_| outputs_per_block))
+    }
+
+    /// One block per item, from height 1, whose coinbase creates that many
+    /// outputs.
+    fn canonical_blocks_with_outputs(
+        outputs_per_block: impl IntoIterator<Item = u32>,
+    ) -> Vec<CanonicalBlockFacts> {
+        let mut blocks = Vec::new();
+        let mut parent_hash = Network::ZcashRegtest.genesis_hash().as_bytes();
+        for (height, outputs_in_block) in (1_u32..).zip(outputs_per_block) {
+            let mut block_hash = [0_u8; 32];
+            block_hash[..4].copy_from_slice(&height.to_be_bytes());
+            block_hash[31] = 0xBB;
+            let mut tx_id_bytes = [0x30_u8; 32];
+            tx_id_bytes[..4].copy_from_slice(&height.to_be_bytes());
+            let outputs = (0..outputs_in_block)
+                .map(|index| {
+                    let mut address_bytes = [0x40_u8; 32];
+                    address_bytes[..4].copy_from_slice(&index.to_be_bytes());
+                    TransparentOutputFact::new(
+                        index,
+                        1_000 + u64::from(index),
+                        vec![0x76, 0xa9],
+                        TransparentAddressScriptHash::from_bytes(address_bytes),
+                    )
+                })
+                .collect();
+            let mut coinbase = transaction_facts(
+                TransactionId::from_bytes(tx_id_bytes),
+                vec![TransparentInputFact::new(
+                    0,
+                    TransparentOutPoint::COINBASE_SENTINEL,
+                )],
+                outputs,
+            );
+            coinbase.public_facts.is_coinbase = true;
+            blocks.push(block_facts(height, parent_hash, block_hash, vec![coinbase]));
+            parent_hash = block_hash;
+        }
+        blocks
+    }
+
+    #[test]
+    fn an_outpoint_merge_longer_than_the_lease_still_publishes_ready() -> Result<(), Box<dyn Error>>
+    {
+        an_outpoint_merge_longer_than_the_lease_still_publishes_for(ControlledTarget::Ready)
+    }
+
+    #[test]
+    fn an_outpoint_merge_longer_than_the_lease_still_publishes_fenced() -> Result<(), Box<dyn Error>>
+    {
+        an_outpoint_merge_longer_than_the_lease_still_publishes_for(ControlledTarget::SettledFence)
+    }
+
+    fn an_outpoint_merge_longer_than_the_lease_still_publishes_for(
+        target: ControlledTarget,
+    ) -> Result<(), Box<dyn Error>> {
+        let directory = TempDir::new()?;
+        let clock = Arc::new(SteppedClock::starting_at(BUILD_START));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let progress = {
+            let clock = Arc::clone(&clock);
+            let log = Arc::clone(&log);
+            let one_at_a_time = Mutex::new(());
+            BuildProgress::observed_by(move |source| {
+                let _turn = one_at_a_time.lock();
+                if source == ProgressSource::BulkLoad {
+                    clock.advance(BUILD_LEASE / 4);
+                }
+                log.lock().push((source, clock.now()));
+            })
+        };
+        let mut heartbeat = RecordingHeartbeat::new(&clock);
+        // One outpoint event per run, so the outpoint sort writes more
+        // runs than one merge reads and needs merge passes over several
+        // groups.
+        let options = crate::RocksDbWalletBuildOptions {
+            max_outpoint_sort_memory_bytes: OUTPOINT_SORT_MEMORY_FOR_ONE_EVENT,
+            ..controlled_build_options()
+        };
+
+        let built = build_under_controlled_lease(
+            (&directory, target),
+            (&many_output_canonical_blocks(24, 50), 20),
+            options,
+            (&progress, &clock),
+            &mut heartbeat,
+        )?;
+
+        if let Some(outpoint_sort) = built.outpoint_sort {
+            assert!(outpoint_sort.merge_pass_count >= 1);
+        }
+        // Find the longest stretch in which only sorts reported progress.
+        let mut since_build = BUILD_START;
+        let mut longest_sort_only = Duration::ZERO;
+        for (source, at) in log.lock().iter().copied() {
+            match source {
+                ProgressSource::Build => since_build = at,
+                ProgressSource::BulkLoad => {
+                    longest_sort_only = longest_sort_only.max(Duration::from_millis(
+                        at.value().saturating_sub(since_build.value()),
+                    ));
+                }
+            }
+        }
+        assert!(
+            longest_sort_only > BUILD_LEASE,
+            "{target:?}: sorting alone ran {longest_sort_only:?} of controlled time"
+        );
+        assert!(
+            heartbeat.renewals_during(WalletBuildLeasePhase::CanonicalReplayInProgress) >= 4,
+            "{target:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_outpoint_spill_longer_than_the_lease_still_publishes_ready() -> Result<(), Box<dyn Error>>
+    {
+        an_outpoint_spill_longer_than_the_lease_still_publishes_for(ControlledTarget::Ready)
+    }
+
+    #[test]
+    fn an_outpoint_spill_longer_than_the_lease_still_publishes_fenced() -> Result<(), Box<dyn Error>>
+    {
+        an_outpoint_spill_longer_than_the_lease_still_publishes_for(ControlledTarget::SettledFence)
+    }
+
+    fn an_outpoint_spill_longer_than_the_lease_still_publishes_for(
+        target: ControlledTarget,
+    ) -> Result<(), Box<dyn Error>> {
+        /// Controlled time the serial scan takes to stage the first block.
+        const FIRST_BLOCK_STAGING: Duration = Duration::from_hours(2);
+
+        let directory = TempDir::new()?;
+        let clock = Arc::new(SteppedClock::starting_at(BUILD_START));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        // Staging the first block takes FIRST_BLOCK_STAGING. Each report
+        // from the outpoint spill it triggers moves the clock a quarter
+        // lease, and the next block's record moves it the rest of the way,
+        // so a spill that reports nothing leaves a stretch of two leases
+        // without progress.
+        let progress = {
+            let clock = Arc::clone(&clock);
+            let log = Arc::clone(&log);
+            let staging = Mutex::new((0_u32, Duration::ZERO));
+            BuildProgress::observed_by(move |source| {
+                let mut staging = staging.lock();
+                let (build_records, staged) = &mut *staging;
+                match source {
+                    ProgressSource::Build => {
+                        *build_records += 1;
+                        if *build_records == 2 {
+                            clock.advance(FIRST_BLOCK_STAGING.saturating_sub(*staged));
+                        }
+                    }
+                    ProgressSource::BulkLoad if *build_records == 1 => {
+                        clock.advance(BUILD_LEASE / 4);
+                        *staged += BUILD_LEASE / 4;
+                    }
+                    ProgressSource::BulkLoad => {}
+                }
+                let build_records = *build_records;
+                drop(staging);
+                log.lock().push((source, build_records, clock.now()));
+            })
+        };
+        let mut heartbeat = RecordingHeartbeat::new(&clock);
+        // The sort memory holds several thousand outpoint events, so the
+        // first block's outputs fill it and one spill writes more than
+        // four full progress batches.
+        let options = crate::RocksDbWalletBuildOptions {
+            max_outpoint_sort_memory_bytes: 1024 * 1024,
+            ..controlled_build_options()
+        };
+        let blocks =
+            canonical_blocks_with_outputs(std::iter::once(8_000).chain(std::iter::repeat_n(1, 11)));
+
+        let built = build_under_controlled_lease(
+            (&directory, target),
+            (&blocks, 6),
+            options,
+            (&progress, &clock),
+            &mut heartbeat,
+        )?;
+
+        if let Some(outpoint_sort) = built.outpoint_sort {
+            assert!(outpoint_sort.initial_run_count >= 2);
+        }
+        // Only the spill reported progress between the first block's
+        // record and its last report, more than one lease of controlled
+        // time.
+        let last_spill_report = log
+            .lock()
+            .iter()
+            .rev()
+            .find(|(source, build_records, _)| {
+                *source == ProgressSource::BulkLoad && *build_records == 1
+            })
+            .map(|(_, _, at)| *at)
+            .ok_or("the first block's spill reported nothing")?;
+        assert!(
+            last_spill_report > lease_after(BUILD_START, BUILD_LEASE),
+            "{target:?}: last spill report at {last_spill_report:?}"
+        );
+        assert!(
+            heartbeat.renewals_during(WalletBuildLeasePhase::CanonicalReplayInProgress) >= 4,
+            "{target:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_build_cancelled_mid_step_releases_its_lease_ready() -> Result<(), Box<dyn Error>> {
+        a_build_cancelled_mid_step_releases_its_lease(ControlledTarget::Ready)
+    }
+
+    #[test]
+    fn a_build_cancelled_mid_step_releases_its_lease_fenced() -> Result<(), Box<dyn Error>> {
+        a_build_cancelled_mid_step_releases_its_lease(ControlledTarget::SettledFence)
+    }
+
+    fn a_build_cancelled_mid_step_releases_its_lease(
+        target: ControlledTarget,
+    ) -> Result<(), Box<dyn Error>> {
+        let directory = TempDir::new()?;
+        let canonical = build_ready_test_canonical_store(
+            &directory.path().join("canonical"),
+            &multi_chunk_canonical_blocks(),
+            11,
+            5,
+        )?;
+        let clock = Arc::new(SteppedClock::starting_at(BUILD_START));
+        let progress = paced_progress(&clock, ProgressSource::Build, BUILD_LEASE / 8);
+        let mut phases = Vec::new();
+        // The caller is shutting down: the first renewal a running step asks
+        // for is refused, as the projector refuses it once cancelled.
+        let mut heartbeat = |request: WalletBuildLeaseHeartbeatRequest| {
+            phases.push(request.phase());
+            if request.phase().is_in_progress() {
+                return Err(RocksDbWalletError::ProjectionBuildCancelled);
+            }
+            let now = clock.now();
+            let renew_until = lease_after(now, BUILD_LEASE);
+            Ok(if renew_until > request.lease().expires_at() {
+                WalletBuildLeaseHeartbeat::renew(renew_until)
+            } else {
+                WalletBuildLeaseHeartbeat::without_renewal()
+            })
+        };
+        let wallet_path = directory.path().join("wallet");
+
+        let cancelled = build_controlled(
+            &canonical,
+            &wallet_path,
+            (target, controlled_build_options()),
+            (&mut heartbeat, &progress, &*clock),
+        );
+
+        let error = cancelled
+            .err()
+            .ok_or_else(|| format!("{target:?}: a cancelled build published"))?;
+        assert!(
+            matches!(
+                error.downcast_ref::<RocksDbWalletError>(),
+                Some(RocksDbWalletError::ProjectionBuildCancelled)
+            ),
+            "{target:?}: {error:?}"
+        );
+        assert_eq!(
+            phases,
+            [
+                WalletBuildLeasePhase::Initialized,
+                WalletBuildLeasePhase::CanonicalReplayInProgress
+            ],
+            "{target:?}"
+        );
+        // The replay ran to its end before the build failed. The failed build
+        // released its lease, so another owner may discard the store at a
+        // time the lease would still have been live.
+        assert!(
+            clock.now() > lease_after(BUILD_START, BUILD_LEASE),
+            "{target:?}"
+        );
+        crate::RocksDbWalletBuildStore::open(
+            &wallet_path,
+            Network::ZcashRegtest,
+            RocksDbResourceBudget::for_local_tests(),
+        )?
+        .discard_unpublished(
+            WalletProjectionBuildOwner::from_bytes([0x24; 16]),
+            BUILD_START,
+        )?;
+        assert!(!wallet_path.exists(), "{target:?}");
+        Ok(())
+    }
+
+    /// Canonical read the final fence check makes before publication.
+    #[derive(Clone, Copy, Debug)]
+    enum FenceRead {
+        /// The READY fence check reads the source's READY evidence.
+        ReadyEvidence,
+        /// The FENCED attestation reads the settled prefix checkpoint.
+        SettledPrefix,
+    }
+
+    /// Canonical source whose next armed fence read takes `pause` of
+    /// controlled time, as a process paused during the final fence check or a
+    /// slow attestation replay would.
+    struct PausingSource<'canonical> {
+        canonical: &'canonical zinder_store::RocksDbCanonicalStore,
+        clock: Arc<SteppedClock>,
+        armed: Mutex<Option<(FenceRead, Duration)>>,
+    }
+
+    impl FenceRead {
+        const fn checked_by(target: ControlledTarget) -> Self {
+            match target {
+                ControlledTarget::Ready => Self::ReadyEvidence,
+                ControlledTarget::SettledFence => Self::SettledPrefix,
+            }
+        }
+    }
+
+    impl PausingSource<'_> {
+        fn arm(&self, read: FenceRead, pause: Duration) {
+            *self.armed.lock() = Some((read, pause));
+        }
+
+        fn pause_on(&self, read: FenceRead) {
+            let mut armed = self.armed.lock();
+            if let Some((armed_read, pause)) = *armed
+                && std::mem::discriminant(&armed_read) == std::mem::discriminant(&read)
+            {
+                *armed = None;
+                drop(armed);
+                self.clock.advance(pause);
+            }
+        }
+    }
+
+    impl WalletProjectionReplaySource for PausingSource<'_> {
+        fn wallet_projection_network(&self) -> Network {
+            self.canonical.wallet_projection_network()
+        }
+
+        fn wallet_projection_ready_evidence(&self) -> zinder_store::CanonicalStoreReadyEvidence {
+            let ready = self.canonical.wallet_projection_ready_evidence();
+            self.pause_on(FenceRead::ReadyEvidence);
+            ready
+        }
+
+        fn wallet_projection_scan(
+            &self,
+        ) -> Result<zinder_store::CanonicalReplayScan<'_>, CanonicalStoreError> {
+            self.canonical.wallet_projection_scan()
+        }
+
+        fn wallet_projection_slice_source(&self) -> Option<CanonicalReplaySliceSource<'_>> {
+            self.canonical.wallet_projection_slice_source()
+        }
+
+        fn wallet_projection_settled_prefix(
+            &self,
+            height: BlockHeight,
+        ) -> Result<CanonicalSequenceCheckpoint, CanonicalStoreError> {
+            let checkpoint = self.canonical.wallet_projection_settled_prefix(height);
+            self.pause_on(FenceRead::SettledPrefix);
+            checkpoint
+        }
+    }
+
+    #[test]
+    fn a_lease_that_expires_during_the_final_fence_check_refuses_publication_ready()
+    -> Result<(), Box<dyn Error>> {
+        a_lease_that_expires_during_the_final_fence_check_refuses_publication_for(
+            ControlledTarget::Ready,
+        )
+    }
+
+    #[test]
+    fn a_lease_that_expires_during_the_final_fence_check_refuses_publication_fenced()
+    -> Result<(), Box<dyn Error>> {
+        a_lease_that_expires_during_the_final_fence_check_refuses_publication_for(
+            ControlledTarget::SettledFence,
+        )
+    }
+
+    fn a_lease_that_expires_during_the_final_fence_check_refuses_publication_for(
+        target: ControlledTarget,
+    ) -> Result<(), Box<dyn Error>> {
+        let read = FenceRead::checked_by(target);
+        let directory = TempDir::new()?;
+        let canonical = build_ready_test_canonical_store(
+            &directory.path().join("canonical"),
+            &multi_chunk_canonical_blocks(),
+            11,
+            5,
+        )?;
+        let clock = Arc::new(SteppedClock::starting_at(BUILD_START));
+        let source = PausingSource {
+            canonical: &canonical,
+            clock: Arc::clone(&clock),
+            armed: Mutex::new(None),
+        };
+        let progress = BuildProgress::new();
+        let mut promotion_expiry = None;
+        let mut heartbeat = |request: WalletBuildLeaseHeartbeatRequest| {
+            let now = clock.now();
+            let renew_until = lease_after(now, BUILD_LEASE);
+            if request.phase() == WalletBuildLeasePhase::BeforePromotion {
+                // The heartbeat and its durable renewal succeed; the
+                // process then stalls for two leases inside the final
+                // fence check, after every caller hook has run.
+                promotion_expiry = Some(renew_until);
+                source.arm(read, 2 * BUILD_LEASE);
+            }
+            Ok(if renew_until > request.lease().expires_at() {
+                WalletBuildLeaseHeartbeat::renew(renew_until)
+            } else {
+                WalletBuildLeaseHeartbeat::without_renewal()
+            })
+        };
+        let wallet_path = directory.path().join("wallet");
+
+        let failure = build_controlled(
+            &source,
+            &wallet_path,
+            (target, controlled_build_options()),
+            (&mut heartbeat, &progress, &*clock),
+        );
+
+        let (phase, expires_at) = named_expiry(failure)?;
+        assert_eq!(phase, "publication", "{target:?}");
+        assert_eq!(
+            Some(expires_at),
+            promotion_expiry,
+            "{target:?}: the refusal names the lease the promotion heartbeat renewed"
+        );
+        assert!(source.armed.lock().is_none(), "{target:?}: the pause ran");
+        assert_eq!(
+            crate::RocksDbWalletSecondary::primary_state(&wallet_path, Network::ZcashRegtest)?,
+            crate::WalletPrimaryState::Unpublished,
+            "{target:?}"
+        );
+        // The failed build released its own lease, so its owner can
+        // discard the unpublished store at once.
+        crate::RocksDbWalletBuildStore::open(
+            &wallet_path,
+            Network::ZcashRegtest,
+            RocksDbResourceBudget::for_local_tests(),
+        )?
+        .discard_unpublished(
+            WalletProjectionBuildOwner::from_bytes([0x42; 16]),
+            clock.now(),
+        )?;
+        assert!(!wallet_path.exists(), "{target:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_promotion_heartbeat_that_stalls_after_its_reading_refuses_publication_ready()
+    -> Result<(), Box<dyn Error>> {
+        a_promotion_heartbeat_that_stalls_after_its_reading_refuses_publication_for(
+            ControlledTarget::Ready,
+        )
+    }
+
+    #[test]
+    fn a_promotion_heartbeat_that_stalls_after_its_reading_refuses_publication_fenced()
+    -> Result<(), Box<dyn Error>> {
+        a_promotion_heartbeat_that_stalls_after_its_reading_refuses_publication_for(
+            ControlledTarget::SettledFence,
+        )
+    }
+
+    fn a_promotion_heartbeat_that_stalls_after_its_reading_refuses_publication_for(
+        target: ControlledTarget,
+    ) -> Result<(), Box<dyn Error>> {
+        let directory = TempDir::new()?;
+        let canonical = build_ready_test_canonical_store(
+            &directory.path().join("canonical"),
+            &multi_chunk_canonical_blocks(),
+            11,
+            5,
+        )?;
+        let clock = Arc::new(SteppedClock::starting_at(BUILD_START));
+        let progress = BuildProgress::new();
+        let mut promotion_expiry = None;
+        let mut heartbeat = |request: WalletBuildLeaseHeartbeatRequest| {
+            let now = clock.now();
+            let renew_until = lease_after(now, BUILD_LEASE);
+            if request.phase() == WalletBuildLeasePhase::BeforePromotion {
+                // The callback reads its clock, then stalls for two leases,
+                // as a slow writer call or a paused process would, and
+                // returns a renewal computed from the reading it took before
+                // the stall. The lease in force then is the one the refusal
+                // names.
+                promotion_expiry = Some(request.lease().expires_at());
+                clock.advance(2 * BUILD_LEASE);
+            }
+            Ok(if renew_until > request.lease().expires_at() {
+                WalletBuildLeaseHeartbeat::renew(renew_until)
+            } else {
+                WalletBuildLeaseHeartbeat::without_renewal()
+            })
+        };
+        let wallet_path = directory.path().join("wallet");
+
+        let failure = build_controlled(
+            &canonical,
+            &wallet_path,
+            (target, controlled_build_options()),
+            (&mut heartbeat, &progress, &*clock),
+        );
+
+        let (phase, expires_at) = named_expiry(failure)?;
+        assert_eq!(phase, "publication", "{target:?}");
+        assert_eq!(
+            Some(expires_at),
+            promotion_expiry,
+            "{target:?}: the refusal names the lease the promotion heartbeat was asked for"
+        );
+        assert_eq!(
+            crate::RocksDbWalletSecondary::primary_state(&wallet_path, Network::ZcashRegtest)?,
+            crate::WalletPrimaryState::Unpublished,
+            "{target:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_pause_before_the_publication_control_read_refuses_publication_ready()
+    -> Result<(), Box<dyn Error>> {
+        a_pause_before_the_publication_control_read_refuses_publication_for(ControlledTarget::Ready)
+    }
+
+    #[test]
+    fn a_pause_before_the_publication_control_read_refuses_publication_fenced()
+    -> Result<(), Box<dyn Error>> {
+        a_pause_before_the_publication_control_read_refuses_publication_for(
+            ControlledTarget::SettledFence,
+        )
+    }
+
+    fn a_pause_before_the_publication_control_read_refuses_publication_for(
+        target: ControlledTarget,
+    ) -> Result<(), Box<dyn Error>> {
+        let directory = TempDir::new()?;
+        let canonical = build_ready_test_canonical_store(
+            &directory.path().join("canonical"),
+            &multi_chunk_canonical_blocks(),
+            11,
+            5,
+        )?;
+        let clock = Arc::new(SteppedClock::starting_at(BUILD_START));
+        let progress = BuildProgress::new();
+        let mut promotion_expiry = None;
+        let mut heartbeat = |request: WalletBuildLeaseHeartbeatRequest| {
+            let current_expiry = request.lease().expires_at();
+            let renew_until = lease_after(clock.now(), BUILD_LEASE).max(current_expiry);
+            if request.phase() == WalletBuildLeasePhase::BeforePromotion {
+                promotion_expiry = Some(renew_until);
+            }
+            Ok(if renew_until > current_expiry {
+                WalletBuildLeaseHeartbeat::renew(renew_until)
+            } else {
+                WalletBuildLeaseHeartbeat::without_renewal()
+            })
+        };
+        // The promotion heartbeat and the final fence check finish within the
+        // lease. The process then pauses for two leases after the last clock
+        // reading a publisher could carry from the fence check, and before
+        // the publication reads the persisted control record.
+        let paused = Arc::new(AtomicBool::new(false));
+        let pause_clock = Arc::clone(&clock);
+        let pause_ran = Arc::clone(&paused);
+        crate::store::pause_before_next_publication_control_read(move || {
+            pause_clock.advance(2 * BUILD_LEASE);
+            pause_ran.store(true, Ordering::Relaxed);
+        });
+        let wallet_path = directory.path().join("wallet");
+
+        let failure = build_controlled(
+            &canonical,
+            &wallet_path,
+            (target, controlled_build_options()),
+            (&mut heartbeat, &progress, &*clock),
+        );
+
+        assert!(paused.load(Ordering::Relaxed), "{target:?}: the pause ran");
+        let (phase, expires_at) = named_expiry(failure)?;
+        assert_eq!(phase, "publication", "{target:?}");
+        assert_eq!(
+            Some(expires_at),
+            promotion_expiry,
+            "{target:?}: the refusal names the lease the promotion heartbeat left"
+        );
+        assert_eq!(
+            crate::RocksDbWalletSecondary::primary_state(&wallet_path, Network::ZcashRegtest)?,
+            crate::WalletPrimaryState::Unpublished,
+            "{target:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_final_fence_check_within_the_lease_publishes_ready() -> Result<(), Box<dyn Error>> {
+        a_final_fence_check_within_the_lease_publishes_for(ControlledTarget::Ready)
+    }
+
+    #[test]
+    fn a_final_fence_check_within_the_lease_publishes_fenced() -> Result<(), Box<dyn Error>> {
+        a_final_fence_check_within_the_lease_publishes_for(ControlledTarget::SettledFence)
+    }
+
+    fn a_final_fence_check_within_the_lease_publishes_for(
+        target: ControlledTarget,
+    ) -> Result<(), Box<dyn Error>> {
+        let read = FenceRead::checked_by(target);
+        let directory = TempDir::new()?;
+        let canonical = build_ready_test_canonical_store(
+            &directory.path().join("canonical"),
+            &multi_chunk_canonical_blocks(),
+            11,
+            5,
+        )?;
+        let clock = Arc::new(SteppedClock::starting_at(BUILD_START));
+        let source = PausingSource {
+            canonical: &canonical,
+            clock: Arc::clone(&clock),
+            armed: Mutex::new(None),
+        };
+        let progress = BuildProgress::new();
+        let mut heartbeat = |request: WalletBuildLeaseHeartbeatRequest| {
+            let now = clock.now();
+            if request.phase() == WalletBuildLeasePhase::BeforePromotion {
+                // Most of the renewed lease passes during the check.
+                source.arm(read, BUILD_LEASE.saturating_sub(Duration::from_secs(1)));
+            }
+            let renew_until = lease_after(now, BUILD_LEASE);
+            Ok(if renew_until > request.lease().expires_at() {
+                WalletBuildLeaseHeartbeat::renew(renew_until)
+            } else {
+                WalletBuildLeaseHeartbeat::without_renewal()
+            })
+        };
+        let wallet_path = directory.path().join("wallet");
+
+        build_controlled(
+            &source,
+            &wallet_path,
+            (target, controlled_build_options()),
+            (&mut heartbeat, &progress, &*clock),
+        )?;
+
+        assert!(source.armed.lock().is_none(), "{target:?}: the pause ran");
+        let published =
+            crate::RocksDbWalletSecondary::primary_state(&wallet_path, Network::ZcashRegtest)?;
+        assert_eq!(
+            matches!(published, crate::WalletPrimaryState::Ready),
+            target == ControlledTarget::Ready,
+            "{target:?}: {published:?}"
+        );
         Ok(())
     }
 }

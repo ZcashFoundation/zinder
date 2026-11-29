@@ -3142,9 +3142,10 @@ mod tests {
                     max_accounted_reorg_undo_bytes: 16 * 1024 * 1024,
                     family_scan_ranges: std::num::NonZeroU32::MIN,
                     min_rows_per_scan_range: std::num::NonZeroU64::MIN,
+                    progress: None,
                 },
             )?
-            .publish_ready_at(UnixTimestampMillis::new(0))?;
+            .publish_ready(|| UnixTimestampMillis::new(0))?;
         Ok(())
     }
 
