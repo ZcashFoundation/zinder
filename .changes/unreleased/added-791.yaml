@@ -1,0 +1,7 @@
+kind: added
+body: Serve WalletQuery, lightwalletd compatibility, and ExplorerQuery over built-in PEM TLS. File-backed identities rotate without interrupting active streams, and WalletQuery can require client certificates.
+time: 2026-11-29T08:14:12.553517043Z
+custom:
+    Bump: minor
+    PR: "791"
+    Upgrade: compatible
