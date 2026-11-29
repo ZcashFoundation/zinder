@@ -398,8 +398,9 @@ pub struct TransparentOutpointSpendStatuses {
 
 /// Borrowed chain view pinned to one [`ChainEpoch`].
 ///
-/// Capture resolves [`ChainIndex::current_epoch`] exactly once. Canonical
-/// requests forward that epoch id; address-history streams validate their
+/// Capture resolves [`ChainIndex::current_epoch`] exactly once. On the remote
+/// client this sends a `VisibleTipBlock` RPC. Canonical requests forward
+/// that epoch id, and address-history streams validate their
 /// mandatory response header against it. A multi-call operation either
 /// remains on one chain view or receives
 /// [`IndexerError::ChainEpochPinUnavailable`] after the serving implementation
@@ -490,9 +491,9 @@ impl<'a, I: ChainIndex + ?Sized> ChainSnapshot<'a, I> {
 
     /// Streams compact blocks from the captured canonical epoch.
     ///
-    /// This is the wallet range-sync call: the blocks share the snapshot's
-    /// epoch with every other read on it. On an endpoint that serves wide
-    /// ranges, one call covers a whole first sync and keeps reading after
+    /// The blocks share the snapshot's epoch with every other read on it.
+    /// On an endpoint that serves wide ranges, one call covers a whole
+    /// first sync and keeps reading after
     /// the snapshot's epoch leaves retention. Stream errors follow
     /// [`ChainIndex::compact_blocks_in_range`].
     ///
@@ -1004,6 +1005,9 @@ pub trait ChainIndex: Send + Sync + 'static {
 
     /// Captures a borrowed canonical-chain view pinned to the current epoch.
     ///
+    /// The remote client sends a `VisibleTipBlock` RPC through
+    /// [`Self::current_epoch`] to capture the epoch.
+    ///
     /// # Examples
     ///
     /// ```no_run
@@ -1079,6 +1083,8 @@ pub trait ChainIndex: Send + Sync + 'static {
     ///
     /// The Zinder header shape is independent of the lightwalletd compact
     /// header and the upstream node's JSON-RPC `getblockheader` shape.
+    /// `zinder-query` serves it as `BlockHeaderBySelector` and advertises
+    /// `wallet.read.block_header_by_selector_v1`.
     ///
     /// # Examples
     ///

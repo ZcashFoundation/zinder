@@ -12,6 +12,8 @@
 #[cfg(feature = "remote")]
 mod capability;
 mod chain_index;
+#[cfg(feature = "remote")]
+mod compact_block_sync;
 mod error;
 mod error_reason;
 #[cfg(feature = "remote")]
@@ -42,6 +44,8 @@ pub use chain_index::{
     TransparentAddressUnspentOutputsStream, TransparentHistoryCursor,
     TransparentOutpointSpendStatuses, TransparentUnspentOutputChunk,
 };
+#[cfg(feature = "remote")]
+pub use compact_block_sync::{CompactBlockSyncCheckpoint, SyncedCompactBlock};
 pub use error::{ChainEventCursorRecovery, IndexerError, RetryPolicy};
 pub use error_reason::ErrorReason;
 #[cfg(feature = "remote")]
@@ -75,3 +79,6 @@ pub use zinder_core::{
 )]
 #[doc = include_str!("../README.md")]
 mod server_side_wallet_recipe {}
+
+#[cfg(feature = "remote")]
+pub use zinder_proto::BOUNDED_RANGE_MAX_BLOCKS;

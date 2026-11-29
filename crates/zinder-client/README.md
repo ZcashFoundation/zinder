@@ -31,6 +31,9 @@ async fn read_visible_tip(endpoint: String) -> Result<(), IndexerError> {
 }
 ```
 
+`snapshot()` calls `current_epoch()`, which sends a `VisibleTipBlock` RPC.
+The example then reads the tip in the captured epoch.
+
 For a server behind a private CA and a SOCKS5 proxy, supply the connection
 settings when opening the client:
 
@@ -59,28 +62,64 @@ async fn read_private_tip(ca_pem: Vec<u8>, spki_sha256: [u8; 32]) -> Result<(), 
 See the [remote client settings](https://github.com/ZcashFoundation/zinder/blob/main/docs/reference/integration-surfaces.md#remote-client-settings)
 for trust, proxy, retry, and WebAssembly behavior.
 
-A wallet syncs a range of compact blocks through the same snapshot, so the
-blocks share an epoch with the tree states and other reads it pairs them with:
+Use `sync_compact_blocks` to download a wallet's compact-block range and
+resume it after a disconnect. Save each checkpoint in the same transaction as
+the wallet changes for its block. Pass `None` for a first sync and your last
+saved checkpoint on resume. If the SDK requests a rewind, roll back blocks and
+derived wallet state above the final block, and save the replacement checkpoint
+in that same transaction before continuing.
 
 ```no_run
 use tokio_stream::StreamExt as _;
-use zinder_client::{BlockHeight, BlockHeightRange, ChainIndex, IndexerError};
+use zinder_client::{
+    BlockHeightRange, CompactBlockSyncCheckpoint, IndexerError, RemoteChainIndex, SyncedCompactBlock,
+};
 
-async fn scan_range<T: ChainIndex>(index: &T) -> Result<(), IndexerError> {
-    let snapshot = index.snapshot().await?;
-    let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(100));
-    let mut blocks = snapshot.compact_blocks_in_range(range).await?;
-    while let Some(block) = blocks.next().await {
-        let block = block?;
-        let _ = block;
+async fn sync_range<E: From<IndexerError>>(
+    index: &RemoteChainIndex,
+    mut range: BlockHeightRange,
+    mut saved: Option<CompactBlockSyncCheckpoint>,
+    mut apply_and_save: impl AsyncFnMut(SyncedCompactBlock) -> Result<(), E>,
+    mut rewind_and_save: impl AsyncFnMut(CompactBlockSyncCheckpoint) -> Result<(), E>,
+) -> Result<(), E> {
+    'resume: loop {
+        let mut blocks = index.sync_compact_blocks(range, saved);
+        while let Some(block) = blocks.next().await {
+            match block {
+                Ok(block) => apply_and_save(block).await?,
+                Err(IndexerError::CompactBlockSyncRewindRequired {
+                    rewind_to: Some(final_block), ..
+                }) => {
+                    let checkpoint = CompactBlockSyncCheckpoint {
+                        block: final_block,
+                        settled_tip: final_block,
+                    };
+                    rewind_and_save(checkpoint).await?;
+                    saved = Some(checkpoint);
+                    if let Some(next_height) = final_block.height.next() {
+                        range.start = range.start.min(next_height);
+                    }
+                    continue 'resume;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        return Ok(());
     }
-    Ok(())
 }
 ```
 
-The stream yields every requested height in ascending order or ends with an
-error. A server response that breaks the stream contract surfaces as
-`IndexerError::MalformedResponse`.
+When an early end leaves your checkpoint at or below the final block, the SDK
+keeps that progress and reads from the next unread height. A checkpoint above
+the final block requires a rewind, even if its block still exists on the new
+branch. If the rewind error carries no final block, rebuild from a trusted
+starting point. The stream reads through the target or the visible tip,
+whichever is lower.
+
+Use `snapshot.compact_blocks_in_range(range)` when tree states or other reads
+must share exactly one epoch with the blocks. To inspect the endpoint's per-call
+limit, use `ServerInfo::compact_block_range_limit()`. The SDK also exports
+`BOUNDED_RANGE_MAX_BLOCKS` for endpoints without wide compact-block ranges.
 
 Methods on `ChainIndex` are canonical or wallet-projection reads. Methods on
 `EndpointBackedIndex`, including broadcast, chain events, live mempool reads,

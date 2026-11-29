@@ -846,7 +846,7 @@ impl ChainIndex for RemoteChainIndex {
             if scan {
                 ensure_advertised_capability(&descriptor, Capability::CompactBlockScan)?;
             }
-            if wide && !descriptor.supports(Capability::WideCompactBlockRange) {
+            if wide && descriptor.compact_block_range_limit().is_some() {
                 return self.bounded_compact_block_requests(query).await;
             }
         }

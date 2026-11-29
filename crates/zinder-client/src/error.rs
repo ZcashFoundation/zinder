@@ -68,8 +68,8 @@ pub enum RetryPolicy {
     /// reorg window exceeded, schema mismatch, broadcast disabled. Clients
     /// must not retry without manual reconfiguration.
     OperatorActionRequired,
-    /// The request itself is malformed or out of bounds. Clients fix the
-    /// request and re-issue; retrying the same input will fail again.
+    /// The client must change the request or reconcile local state before
+    /// retrying. Retrying the same input will fail again.
     ClientError,
 }
 
@@ -109,6 +109,16 @@ pub enum IndexerError {
     CompactRangeTailChanged {
         /// The range's settled tip: the highest block it sent that stays final.
         final_block: BlockId,
+    },
+
+    /// The wallet must roll back compact-block sync state before resuming.
+    #[error("compact-block sync requires a rewind from {last_applied:?} to {rewind_to:?}")]
+    CompactBlockSyncRewindRequired {
+        /// Last applied block before the rewind.
+        last_applied: BlockId,
+        /// Final block to keep. If absent, rebuild saved state from a trusted
+        /// starting point.
+        rewind_to: Option<BlockId>,
     },
 
     /// A chain-event cursor points before the retained event window.
@@ -381,6 +391,7 @@ impl IndexerError {
             }
             Self::RemoteFailure { reason, .. } => Some(reason.clone()),
             Self::NoVisibleChainEpoch
+            | Self::CompactBlockSyncRewindRequired { .. }
             | Self::NotFound { .. }
             | Self::TransactionAbsenceUnverified { .. }
             | Self::InvalidRequest { .. }
@@ -419,9 +430,9 @@ impl IndexerError {
             | Self::FailedPrecondition { .. }
             | Self::DataLoss { .. }
             | Self::NetworkMismatch { .. } => RetryPolicy::OperatorActionRequired,
-            Self::InvalidRequest { .. } | Self::MalformedResponse { .. } => {
-                RetryPolicy::ClientError
-            }
+            Self::InvalidRequest { .. }
+            | Self::MalformedResponse { .. }
+            | Self::CompactBlockSyncRewindRequired { .. } => RetryPolicy::ClientError,
         }
     }
 
