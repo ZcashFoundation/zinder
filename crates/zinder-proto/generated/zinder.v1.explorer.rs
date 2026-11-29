@@ -1175,14 +1175,11 @@ pub struct TransactionVersionCount {
 }
 /// `ExplorerQuery.MempoolSummary` request.
 ///
-/// Optionally pins the read to a specific chain epoch so the response
-/// stays consistent with concurrent reads.
+/// Always reads the current mempool observation. The wallet-plane mempool
+/// snapshot is not bound to a chain epoch, so the request takes no epoch pin.
 #[allow(clippy::all)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct MempoolSummaryRequest {
-    #[prost(uint64, optional, tag = "1")]
-    pub at_epoch_id: ::core::option::Option<u64>,
-}
+pub struct MempoolSummaryRequest {}
 /// `ExplorerQuery.MempoolSummary` response.
 ///
 /// Aggregates the current mempool snapshot into a single page-friendly

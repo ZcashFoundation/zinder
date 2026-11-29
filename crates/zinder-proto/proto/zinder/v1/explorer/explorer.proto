@@ -1090,10 +1090,12 @@ message TransactionVersionCount {
 
 // `ExplorerQuery.MempoolSummary` request.
 //
-// Optionally pins the read to a specific chain epoch so the response
-// stays consistent with concurrent reads.
+// Always reads the current mempool observation. The wallet-plane mempool
+// snapshot is not bound to a chain epoch, so the request takes no epoch pin.
 message MempoolSummaryRequest {
-  optional uint64 at_epoch_id = 1;
+  // Removed epoch pin. No mempool read can honor it.
+  reserved 1;
+  reserved "at_epoch_id";
 }
 
 // `ExplorerQuery.MempoolSummary` response.

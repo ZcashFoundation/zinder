@@ -926,6 +926,16 @@ fn network_upgrade_status_response_round_trips_entries_and_active_pointer() -> e
     Ok(())
 }
 
+#[test]
+fn mempool_summary_request_skips_the_reserved_epoch_pin_tag() -> eyre::Result<()> {
+    // Tag 1, varint wire type, value 42: the removed `at_epoch_id` field.
+    let decoded = explorer::MempoolSummaryRequest::decode([0x08, 0x2a].as_slice())?;
+
+    assert_eq!(decoded, explorer::MempoolSummaryRequest::default());
+    assert_eq!(decoded.encode_to_vec(), Vec::<u8>::new());
+    Ok(())
+}
+
 fn round_trip<MessageType>(message: &MessageType) -> Result<MessageType, prost::DecodeError>
 where
     MessageType: Message + Default,

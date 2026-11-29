@@ -21,12 +21,12 @@ use zinder_proto::v1::explorer::{
     TransparentAddressRankingCoverage, TransparentAddressSummary as WireTransparentAddressSummary,
 };
 use zinder_proto::v1::wallet::{
-    self, AddressLookup, BlockSelector, VisibleTipBlockRequest,
-    address_lookup::Selector as AddressSelector, block_selector,
-    wallet_query_client::WalletQueryClient,
+    self, AddressLookup, BlockSelector, address_lookup::Selector as AddressSelector,
+    block_selector, wallet_query_client::WalletQueryClient,
 };
 use zinder_runtime::AuthenticatedChannel;
 
+use super::chain_epoch::resolve_chain_epoch;
 use super::clamp_max_entries;
 use super::error::ExplorerError;
 use super::freshness::{
@@ -81,7 +81,7 @@ pub(crate) async fn query_transparent_address_activity(
         DEFAULT_TRANSPARENT_ADDRESS_ACTIVITY_ENTRIES,
         MAX_TRANSPARENT_ADDRESS_ACTIVITY_ENTRIES_PER_REQUEST,
     );
-    let chain_epoch = resolve_activity_chain_epoch(wallet_client, inner.at_epoch_id).await?;
+    let chain_epoch = resolve_chain_epoch(wallet_client, inner.at_epoch_id).await?;
     let block = visible_tip_block(&chain_epoch)?;
     let store = materialized_view_store.clone();
     let address_read = tokio::task::spawn_blocking(move || {
@@ -125,21 +125,6 @@ pub(crate) async fn query_transparent_address_activity(
         summary: Some(address_read.summary),
         coverage: Some(address_read.coverage),
     }))
-}
-
-async fn resolve_activity_chain_epoch(
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
-    at_epoch_id: Option<u64>,
-) -> Result<wallet::ChainEpoch, Status> {
-    wallet_client
-        .visible_tip_block(Request::new(VisibleTipBlockRequest { at_epoch_id }))
-        .await?
-        .into_inner()
-        .chain_view
-        .and_then(|chain_view| chain_view.chain_epoch)
-        .ok_or_else(|| {
-            ExplorerError::internal("VisibleTipBlockResponse.chain_view.chain_epoch missing").into()
-        })
 }
 
 fn visible_tip_block(chain_epoch: &wallet::ChainEpoch) -> Result<BlockId, Status> {

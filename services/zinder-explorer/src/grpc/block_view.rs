@@ -7,6 +7,10 @@
 //! [ADR-0019](../../../docs/adrs/0019-explorer-plane.md) and
 //! compute `materialized_view_cursor_lag_blocks` against the wallet plane's visible
 //! tip.
+//!
+//! Each handler resolves one chain epoch from the request's `at_epoch_id`
+//! first, then derives the hash lookup, `confirmations`, `is_canonical`, and
+//! the freshness epoch from it, so one response never mixes two epochs.
 
 use prost::Message as _;
 use tonic::{Request, Response, Status};
@@ -17,11 +21,11 @@ use zinder_proto::v1::explorer::{
     BlockSummariesInRangeResponse, BlockSummary, BlockSummaryRecord, block_detail_request,
 };
 use zinder_proto::v1::wallet::{
-    self, BlockSelector, VisibleTipBlockRequest, block_selector,
-    wallet_query_client::WalletQueryClient,
+    self, BlockSelector, block_selector, wallet_query_client::WalletQueryClient,
 };
 use zinder_runtime::AuthenticatedChannel;
 
+use super::chain_epoch::resolve_chain_epoch;
 use super::error::ExplorerError;
 use super::freshness::{
     UpstreamObservationCache, attach_upstream_observation, build_explorer_freshness,
@@ -38,7 +42,6 @@ const MAX_BLOCK_SUMMARIES_PER_REQUEST: u32 = 1024;
 struct MaterializedBlockView {
     summary: zinder_proto::v1::explorer::BlockSummary,
     transaction_ids: Vec<String>,
-    chain_epoch: wallet::ChainEpoch,
 }
 
 pub(crate) async fn query_block_summaries_in_range(
@@ -52,7 +55,8 @@ pub(crate) async fn query_block_summaries_in_range(
     let end_height = inner.end_height;
     validate_block_view_range(start_height, end_height)?;
 
-    let (chain_epoch, canonical_tip) = read_canonical_tip(wallet_client).await?;
+    let chain_epoch = resolve_chain_epoch(wallet_client, inner.at_epoch_id).await?;
+    let canonical_tip = visible_tip_height(&chain_epoch)?;
     let mut summaries =
         read_materialized_block_summaries(materialized_view_store, start_height, end_height)?;
     for summary in &mut summaries {
@@ -137,14 +141,16 @@ pub(crate) async fn query_block_detail(
     request: Request<BlockDetailRequest>,
 ) -> Result<Response<BlockDetailResponse>, Status> {
     let inner = request.into_inner();
+    let chain_epoch = resolve_chain_epoch(wallet_client, inner.at_epoch_id).await?;
     let materialized =
-        read_materialized_block_view(materialized_view_store, wallet_client, &inner).await?;
+        read_materialized_block_view(materialized_view_store, wallet_client, &chain_epoch, &inner)
+            .await?;
     let freshness = attach_upstream_observation(
         upstream_observation_cache,
         build_explorer_freshness(
             Some(materialized_view_store),
             EXPLORER_BLOCK_DETAIL_V1,
-            Some(materialized.chain_epoch),
+            Some(chain_epoch),
             0,
         )?,
     )
@@ -159,9 +165,10 @@ pub(crate) async fn query_block_detail(
 async fn read_materialized_block_view(
     materialized_view_store: &MaterializedViewStore,
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_epoch: &wallet::ChainEpoch,
     request: &BlockDetailRequest,
 ) -> Result<MaterializedBlockView, Status> {
-    let height = resolve_block_height(wallet_client, request).await?;
+    let height = resolve_block_height(wallet_client, chain_epoch, request).await?;
     let key = encode_height_key_ascending(BlockHeight::new(height));
     let payload = materialized_view_store
         .get_consumer(BLOCK_SUMMARY_COLUMN_FAMILY, &key)
@@ -177,13 +184,11 @@ async fn read_materialized_block_view(
     let mut summary = record
         .summary
         .ok_or_else(|| ExplorerError::internal("BlockSummaryRecord.summary missing"))?;
-    let (chain_epoch, canonical_tip) = read_canonical_tip(wallet_client).await?;
-    annotate_request_time_fields(&mut summary, canonical_tip);
+    annotate_request_time_fields(&mut summary, visible_tip_height(chain_epoch)?);
 
     Ok(MaterializedBlockView {
         summary,
         transaction_ids: record.transaction_ids,
-        chain_epoch,
     })
 }
 
@@ -199,6 +204,7 @@ fn annotate_request_time_fields(
 
 async fn resolve_block_height(
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_epoch: &wallet::ChainEpoch,
     request: &BlockDetailRequest,
 ) -> Result<u32, Status> {
     match request
@@ -214,7 +220,7 @@ async fn resolve_block_height(
             let response = wallet_client
                 .block_id_by_selector(Request::new(wallet::BlockSelectorRequest {
                     selector: Some(selector),
-                    at_epoch_id: request.at_epoch_id,
+                    at_epoch_id: Some(chain_epoch.chain_epoch_id),
                 }))
                 .await?
                 .into_inner();
@@ -226,24 +232,13 @@ async fn resolve_block_height(
     }
 }
 
-async fn read_canonical_tip(
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
-) -> Result<(wallet::ChainEpoch, u32), Status> {
-    let latest = wallet_client
-        .visible_tip_block(Request::new(VisibleTipBlockRequest { at_epoch_id: None }))
-        .await?
-        .into_inner();
-    let chain_epoch = latest
-        .chain_view
-        .and_then(|chain_view| chain_view.chain_epoch)
+fn visible_tip_height(chain_epoch: &wallet::ChainEpoch) -> Result<u32, Status> {
+    chain_epoch
+        .visible_tip
+        .as_ref()
+        .map(|visible_tip| visible_tip.height)
         .ok_or_else(|| {
-            ExplorerError::internal("VisibleTipBlockResponse.chain_view.chain_epoch missing")
-        })?;
-    let canonical_tip = latest
-        .visible_tip_block
-        .ok_or_else(|| {
-            ExplorerError::internal("VisibleTipBlockResponse.visible_tip_block missing")
-        })?
-        .height;
-    Ok((chain_epoch, canonical_tip))
+            ExplorerError::internal("VisibleTipBlockResponse chain epoch visible_tip missing")
+                .into()
+        })
 }
