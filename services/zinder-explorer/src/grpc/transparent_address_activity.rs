@@ -21,12 +21,12 @@ use zinder_proto::v1::explorer::{
     TransparentAddressRankingCoverage, TransparentAddressSummary as WireTransparentAddressSummary,
 };
 use zinder_proto::v1::wallet::{
-    self, AddressLookup, BlockSelector, address_lookup::Selector as AddressSelector,
-    block_selector, wallet_query_client::WalletQueryClient,
+    self, AddressLookup, address_lookup::Selector as AddressSelector, block_selector,
+    wallet_query_client::WalletQueryClient,
 };
 use zinder_runtime::AuthenticatedChannel;
 
-use super::chain_epoch::resolve_chain_epoch;
+use super::chain_epoch::{epoch_block, resolve_chain_epoch};
 use super::clamp_max_entries;
 use super::error::ExplorerError;
 use super::freshness::{
@@ -104,8 +104,12 @@ pub(crate) async fn query_transparent_address_activity(
         ExplorerError::internal(format!("transparent-address activity read failed: {error}"))
     })??;
     if let Some(trailing_tip) = address_read.trailing_tip {
-        let epoch_block =
-            epoch_block_at_height(wallet_client, &chain_epoch, trailing_tip.height).await?;
+        let epoch_block = epoch_block(
+            wallet_client,
+            &chain_epoch,
+            block_selector::Selector::Height(trailing_tip.height.value()),
+        )
+        .await?;
         require_trailing_tip_on_epoch(trailing_tip, epoch_block)?;
     }
     let freshness = attach_upstream_observation(
@@ -137,28 +141,6 @@ fn visible_tip_block(chain_epoch: &wallet::ChainEpoch) -> Result<BlockId, Status
         ))
     })?;
     Ok(BlockId::new(BlockHeight::new(visible_tip.height), hash))
-}
-
-async fn epoch_block_at_height(
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
-    chain_epoch: &wallet::ChainEpoch,
-    height: BlockHeight,
-) -> Result<BlockId, Status> {
-    let block_id = wallet_client
-        .block_id_by_selector(Request::new(wallet::BlockSelectorRequest {
-            selector: Some(BlockSelector {
-                selector: Some(block_selector::Selector::Height(height.value())),
-            }),
-            at_epoch_id: Some(chain_epoch.chain_epoch_id),
-        }))
-        .await?
-        .into_inner()
-        .block_id
-        .ok_or_else(|| ExplorerError::internal("BlockIdResponse.block_id missing"))?;
-    let hash = decode_rpc_block_hash_hex(&block_id.block_hash).map_err(|error| {
-        ExplorerError::internal(format!("BlockIdResponse.block_id hash is invalid: {error}"))
-    })?;
-    Ok(BlockId::new(BlockHeight::new(block_id.height), hash))
 }
 
 /// Refuses an answer from a ranking that trails the epoch on another branch,

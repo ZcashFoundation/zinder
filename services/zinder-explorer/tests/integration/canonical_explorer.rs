@@ -75,6 +75,8 @@ use zinder_testkit::{
     open_test_materialized_view_store_for_canonical, sample_regtest_upgrade_activations,
 };
 
+mod retained_epoch;
+
 const TEST_REORG_WINDOW: u32 = 4;
 const TEST_BITS: u32 = 0x200f_0f0f;
 const BASE_TIME: i64 = 1_750_000_100;
@@ -1037,6 +1039,25 @@ async fn spawn_wallet_server(
     mut wallet_fixture: WalletServingStoreFixture,
 ) -> Result<(ServerHandle, WalletServerFixtures)> {
     let (canonical, wallet) = wallet_fixture.take_readers()?;
+    let serving_pair = Arc::new(WalletServingReadPair::new(
+        Arc::new(RocksDbCanonicalReader::new(canonical)?),
+        Arc::new(RocksDbWalletReader::new(wallet)),
+    )?);
+    let (server, ingest_control) =
+        serve_wallet_slot(WalletServingPairSlot::new(serving_pair)).await?;
+    Ok((
+        server,
+        WalletServerFixtures {
+            _wallet_fixture: wallet_fixture,
+            _ingest_control: ingest_control,
+        },
+    ))
+}
+
+/// Serves `WalletQuery` over `slot` beside an admitted ingest-control fixture.
+async fn serve_wallet_slot(
+    slot: WalletServingPairSlot,
+) -> Result<(ServerHandle, IngestControlFixture)> {
     let ingest_control_fixture = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
     let ingest_control = AdmittedIngestControl::connect(
         ingest_control_fixture.endpoint(),
@@ -1044,14 +1065,7 @@ async fn spawn_wallet_server(
         Network::ZcashRegtest,
     )
     .await?;
-    let serving_pair = Arc::new(WalletServingReadPair::new(
-        Arc::new(RocksDbCanonicalReader::new(canonical)?),
-        Arc::new(RocksDbWalletReader::new(wallet)),
-    )?);
-    let query = WalletServingQuery::from_admitted_native_serving_pair(
-        WalletServingPairSlot::new(serving_pair),
-        ingest_control,
-    );
+    let query = WalletServingQuery::from_admitted_native_serving_pair(slot, ingest_control);
     let adapter = WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default());
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -1066,13 +1080,7 @@ async fn spawn_wallet_server(
             )
             .await
     });
-    Ok((
-        ServerHandle { addr, cancel, task },
-        WalletServerFixtures {
-            _wallet_fixture: wallet_fixture,
-            _ingest_control: ingest_control_fixture,
-        },
-    ))
+    Ok((ServerHandle { addr, cancel, task }, ingest_control_fixture))
 }
 
 async fn spawn_explorer_server(

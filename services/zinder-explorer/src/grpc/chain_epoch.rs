@@ -2,8 +2,11 @@
 //! wallet-plane reads.
 
 use tonic::{Request, Status};
+use zinder_core::wire::decode_rpc_block_hash_hex;
+use zinder_core::{BlockHeight, BlockId};
 use zinder_proto::v1::wallet::{
-    self, VisibleTipBlockRequest, wallet_query_client::WalletQueryClient,
+    self, BlockSelector, BlockSelectorRequest, VisibleTipBlockRequest, block_selector,
+    wallet_query_client::WalletQueryClient,
 };
 use zinder_runtime::AuthenticatedChannel;
 
@@ -30,4 +33,28 @@ pub(crate) async fn resolve_chain_epoch(
         .ok_or_else(|| {
             ExplorerError::internal("VisibleTipBlockResponse.chain_view.chain_epoch missing").into()
         })
+}
+
+/// Resolves `selector` to the block that holds it on `chain_epoch`'s chain
+/// through `WalletQuery.BlockIdBySelector`.
+pub(crate) async fn epoch_block(
+    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    chain_epoch: &wallet::ChainEpoch,
+    selector: block_selector::Selector,
+) -> Result<BlockId, Status> {
+    let block_id = wallet_client
+        .block_id_by_selector(Request::new(BlockSelectorRequest {
+            selector: Some(BlockSelector {
+                selector: Some(selector),
+            }),
+            at_epoch_id: Some(chain_epoch.chain_epoch_id),
+        }))
+        .await?
+        .into_inner()
+        .block_id
+        .ok_or_else(|| ExplorerError::internal("BlockIdResponse.block_id missing"))?;
+    let hash = decode_rpc_block_hash_hex(&block_id.block_hash).map_err(|error| {
+        ExplorerError::internal(format!("BlockIdResponse.block_id hash is invalid: {error}"))
+    })?;
+    Ok(BlockId::new(BlockHeight::new(block_id.height), hash))
 }

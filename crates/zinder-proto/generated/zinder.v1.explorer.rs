@@ -399,17 +399,16 @@ pub struct BlockSummary {
     /// Sum of Orchard action counts across every transaction in the block.
     #[prost(uint32, tag = "11")]
     pub orchard_action_count: u32,
-    /// Distance from this block to the canonical tip at response time.
-    /// `1` when this block IS the tip, `2` for the block before, and so on.
-    /// Computed at request time from
-    /// `WalletQuery.VisibleTipBlock.visible_tip_block.height - block_height + 1`; not
-    /// stored in the materialized-view column family.
+    /// Distance from this block to the visible tip of the chain epoch the
+    /// response names. `1` when this block IS the tip, `2` for the block
+    /// before, and so on. `0` when `is_canonical` is false. Computed at request
+    /// time; not stored in the materialized-view column family.
     #[prost(uint32, tag = "12")]
     pub confirmations: u32,
-    /// True when this block is part of the canonical best chain at response
-    /// time. False during a rolling reorg window when the block has been
-    /// rewound but not yet replaced by a heavier chain. Computed at request
-    /// time; consumers render an "orphaned" badge when false.
+    /// True when this exact block is the block at `block_height` on the chain
+    /// of the epoch the response names. False for a block above that epoch's
+    /// tip and for a block on another branch. Computed at request time;
+    /// consumers render an "orphaned" badge when false.
     #[prost(bool, tag = "13")]
     pub is_canonical: bool,
     /// Sum of Ironwood action counts across every transaction in the block.
