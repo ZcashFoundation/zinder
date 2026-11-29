@@ -280,8 +280,8 @@ Ingest builds the Explorer views. `consumer` names a view.
 | `zinder_materialized_view_replay_volume_space_low` | gauge | | 1 while replay is paused for low disk space. |
 | `zinder_materialized_view_replay_volume_available_bytes` | gauge | | Last sample of free space on the store volume. |
 | `zinder_materialized_view_replay_volume_min_free_bytes` | gauge | | Configured `ingest.explorer_views_min_free_bytes`. |
-| `zinder_materialized_view_replay_policy` | gauge | `policy` | 1 for the configured policy: `canonical-first` or `continuous`. |
-| `zinder_materialized_view_replay_budget_state` | gauge | `state` | 1 for the current budget state: `normal`, `degraded`, or `paused`. |
+| `zinder_materialized_view_replay_policy` | gauge | `policy` | 1 for the fixed policy `canonical-first`. |
+| `zinder_materialized_view_replay_budget_state` | gauge | `state` | 1 for the current budget state (`normal`, `degraded`, or `paused`). Memory pressure can degrade or pause replay during tip follow. The canonical phase gate and low disk space each pause replay. |
 | `zinder_materialized_view_replay_budget_seconds` | gauge | | Replay poll interval, or 0 while paused. |
 | `zinder_materialized_view_replay_effective_batch_blocks` | gauge | | Blocks replayed per batch under the current budget. |
 | `zinder_materialized_view_replay_memory_budget_bytes` | gauge | | Memory budget under the current state. |
