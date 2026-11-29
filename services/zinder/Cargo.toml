@@ -71,6 +71,7 @@ tokio = { workspace = true, features = ["macros", "net", "process", "rt-multi-th
 tonic-types.workspace = true
 zinder-materialized-views.workspace = true
 zinder-testkit.workspace = true
+zinder-wallet-projection.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { workspace = true, features = ["process"] }

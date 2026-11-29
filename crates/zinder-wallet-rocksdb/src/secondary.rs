@@ -6,13 +6,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use rust_rocksdb::{DB, Options};
+use rust_rocksdb::{DB, ErrorKind, Options};
 use zinder_core::{
     BlockHeight, BlockHeightRange, Network, TransparentAddressScriptHash, TransparentOutPoint,
 };
 use zinder_store::{
     RocksDbInstanceMemory, RocksDbIoMode, RocksDbOpenResources, RocksDbOpenRole,
-    RocksDbResourceBudget, open_bounded_rocksdb,
+    RocksDbResourceBudget, is_missing_table_file_error, open_bounded_rocksdb,
 };
 use zinder_wallet_projection::{
     WalletAddressTransaction, WalletAddressTransactionHistoryPage, WalletAddressTransactionKey,
@@ -80,27 +80,10 @@ impl RocksDbWalletSecondary {
         expected_network: Network,
     ) -> Result<bool, RocksDbWalletError> {
         let path = primary_path.as_ref();
-        if !path.join("CURRENT").try_exists().map_err(|source| {
-            RocksDbWalletError::PathUnavailable {
-                path: path.to_path_buf(),
-                source,
-            }
-        })? {
+        if !primary_current_exists(path)? {
             return Ok(false);
         }
-        require_exact_primary_column_family_metadata(path)?;
-        let opened = open_bounded_rocksdb(
-            RocksDbOpenRole::ReadOnlyProbe { path },
-            RocksDbResourceBudget::read_only_probe_defaults(),
-            wallet_column_family_descriptors,
-        )
-        .map_err(|source| RocksDbWalletError::rocksdb("wallet readiness probe", source))?;
-        let control = decode_only_control(&opened)?;
-        match ready_evidence_from_control(&control, path, expected_network) {
-            Ok(_) => Ok(true),
-            Err(RocksDbWalletError::StoreNotReady { .. }) => Ok(false),
-            Err(error) => Err(error),
-        }
+        probe_published_primary(path, expected_network)
     }
 
     /// Opens one READY wallet secondary and catches it up to the primary's
@@ -388,6 +371,44 @@ impl RocksDbWalletSecondary {
     }
 }
 
+fn primary_current_exists(path: &Path) -> Result<bool, RocksDbWalletError> {
+    path.join("CURRENT")
+        .try_exists()
+        .map_err(|source| RocksDbWalletError::PathUnavailable {
+            path: path.to_path_buf(),
+            source,
+        })
+}
+
+fn probe_published_primary(path: &Path, network: Network) -> Result<bool, RocksDbWalletError> {
+    let probe = || {
+        require_exact_primary_column_family_metadata(path)?;
+        let opened = open_bounded_rocksdb(
+            RocksDbOpenRole::ReadOnlyProbe { path },
+            RocksDbResourceBudget::read_only_probe_defaults(),
+            wallet_column_family_descriptors,
+        )
+        .map_err(|source| RocksDbWalletError::rocksdb("wallet readiness probe", source))?;
+        decode_only_control(&opened)
+    };
+    let control = match probe() {
+        // Recovery can discard a BUILDING primary between the existence check and the open.
+        Err(RocksDbWalletError::RocksDbOperation { ref source, .. })
+            if is_missing_table_file_error(source)
+                || (matches!(source.kind(), ErrorKind::NotFound | ErrorKind::IOError)
+                    && !primary_current_exists(path)?) =>
+        {
+            return Ok(false);
+        }
+        outcome => outcome?,
+    };
+    match ready_evidence_from_control(&control, path, network) {
+        Ok(_) => Ok(true),
+        Err(RocksDbWalletError::StoreNotReady { .. }) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 fn ready_evidence_from_control(
     control: &zinder_wallet_projection::WalletStoreControlRecord,
     primary_path: &Path,
@@ -426,4 +447,23 @@ fn require_exact_column_family_names(mut observed: Vec<String>) -> Result<(), Ro
         return Err(RocksDbWalletError::ColumnFamilyContractMismatch { expected, observed });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{primary_current_exists, probe_published_primary};
+    use zinder_core::Network;
+
+    #[test]
+    fn primary_discarded_after_current_check_is_not_ready() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().to_path_buf();
+        std::fs::write(path.join("CURRENT"), "MANIFEST-000001\n")?;
+        assert!(primary_current_exists(&path)?);
+        assert!(probe_published_primary(&path, Network::ZcashRegtest).is_err());
+        directory.close()?;
+        assert!(!probe_published_primary(&path, Network::ZcashRegtest)?);
+        Ok(())
+    }
 }
