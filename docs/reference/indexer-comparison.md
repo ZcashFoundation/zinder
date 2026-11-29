@@ -327,7 +327,7 @@ The tables reflect Zinder `0.26.0` (`f40fa20`, reviewed 2026-11-26) alongside Go
 
 [^ztr-zcashd]: Unverified: ztreamer does not document or test zcashd and does not check zcashd response shapes. Embedded mode runs only bundled Zakura ([README.md](https://github.com/zcashlabs/ztreamer/blob/498258159d868d5592ff44c75e9b311353d51e35/README.md#L10), [methods.rs](https://github.com/zcashlabs/ztreamer/blob/498258159d868d5592ff44c75e9b311353d51e35/crates/remote/src/methods.rs#L1-L5), [config.rs](https://github.com/zcashlabs/ztreamer/blob/498258159d868d5592ff44c75e9b311353d51e35/crates/daemon/src/config.rs#L39-L51)).
 
-[^zinder-certified]: Zinder's live and parity lanes certify Zebra 7.1.0 and Zakura 1.8.6 ([lightwalletd-compatibility.md](lightwalletd-compatibility.md#reference-inputs)).
+[^zinder-certified]: Zinder's live and parity lanes certify Zebra 7.1.0 and Zakura 1.9.0 ([lightwalletd-compatibility.md](lightwalletd-compatibility.md#reference-inputs)).
 
 [^zingod-zakura]: Zingod's documentation and configuration name Zakura, while its live tests run only against Zebra ([README.md](https://github.com/zingolabs/zingod/blob/3664ce0bbea3f1945c84c8730359795b84959ed2/README.md#L3-L5)).
 

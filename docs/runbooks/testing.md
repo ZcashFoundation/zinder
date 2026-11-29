@@ -460,7 +460,7 @@ commits.
 
 CI runs every Regtest job twice: once against Zebra with
 [`deploy/zebra/regtest.toml`](../../deploy/zebra/regtest.toml), and once
-against Zakura 1.8.6 with
+against Zakura 1.9.0 with
 [`deploy/zakura/regtest.toml`](../../deploy/zakura/regtest.toml). A Regtest
 node started without such a file stays on Canopy and never produces
 version-5 or version-6 transactions. Both files activate the upgrades on the
@@ -530,7 +530,7 @@ start_zakura() {
     -e ZAKURA_RPC__INDEXER_TLS__KEY_FILE=/etc/zakura/indexer-tls/server-key.pem \
     -e ZAKURA_RPC__INDEXER_TLS__CLIENT_CA_FILE=/etc/zakura/indexer-tls/ca.pem \
     "$@" \
-    docker.io/zakuracore/zakura:1.8.6@sha256:e514c89b751b685686690098928507aaa994311e6b90c79373c55b0afaa45d50 \
+    docker.io/zakuracore/zakura:1.9.0@sha256:b866f34987aac997fcce522a91a6ab11cf92c8e5075cf64f222c648344c4d20e \
     --config /etc/zakura/zakurad.toml start
 }
 start_zakura
@@ -684,7 +684,7 @@ height. A tip change between successful reads returns `UNAVAILABLE`.
 In the synthetic cutoff fixture, one height supplies 100,000 outputs and a
 later height supplies one more. The node has no ending-height filter, so
 light-wallet serving returns `RESOURCE_EXHAUSTED` when it cannot establish wallet
-order. On Zebra 7.1.0 and Zakura 1.8.6, each indexed output takes at least
+order. On Zebra 7.1.0 and Zakura 1.9.0, each indexed output takes at least
 32 bytes. Those 100,000 outputs alone exceed the 2,000,000-byte block limit.
 
 Each light-wallet instance admits one nonempty UTXO request and one

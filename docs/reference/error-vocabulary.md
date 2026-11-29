@@ -63,6 +63,9 @@ than the wire disposition:
 | `RefreshMempoolSnapshot` | Discard the expired cursor and any partial snapshot. Start a new mempool snapshot and subscribe from its events resume cursor. |
 | `OperatorActionRequired` | Alert an operator. Do not retry until the deployment changes. |
 | `ClientError` | Fix the request. |
+| `RewindLocalState` | Save the checkpoint returned by `CompactBlockSyncRewindRequired` with rolled-back wallet state. If it is absent, establish a trusted starting state before reopening. For `CompactBlockSyncRangeInvalid`, restore the checkpoint from the start of the offending call (or the state before the range), then surface its cause. |
+
+Compact-block sync reports visibility and settlement lag with `CompactBlockSyncTargetNotVisible` and `CompactBlockSyncSettlementPending`. Retry with backoff and preserve the saved checkpoint. `CompactBlockSyncBasisChanged` means the refreshed reader does not have the previously settled block. Preserve saved state and alert an operator. If the resumable sync runs out of epoch refreshes, resume with the saved checkpoint when the returned retry policy allows it. The SDK verifies that checkpoint on reopen.
 
 ```rust
 use zinder_client::{IndexerError, RetryPolicy};
@@ -75,7 +78,7 @@ match error.retry_policy() {
         {
             back_off();
         }
-        // A compact range keeps its sent blocks at or below
+        // A raw compact range keeps its sent blocks at or below
         // `error.compact_range_settled_tip()` and reads the rest, or
         // discards them all when it returns `None`.
         restart_at_current_epoch();
@@ -83,6 +86,7 @@ match error.retry_policy() {
     RetryPolicy::RestartFromEarliestRetained => resubscribe_from_earliest(),
     RetryPolicy::RefreshMempoolSnapshot => restart_mempool_snapshot(),
     RetryPolicy::ClientError => fix_request(),
+    RetryPolicy::RewindLocalState => rewind_wallet(error),
     _ => alert_operator(),
 }
 ```
