@@ -1494,7 +1494,7 @@ async fn probe_capabilities_skips_storage_call_when_getblockchaininfo_is_not_adv
     Ok(())
 }
 
-/// `zakura_state::HistoricalTreeUnavailable` as Zakura v1.8.6 renders it.
+/// `zakura_state::HistoricalTreeUnavailable` as Zakura v1.9.0 renders it.
 const ZAKURA_FAST_SYNCED_TREE_STATE_MESSAGE: &str = "historical note commitment tree at Height(1000000) is unavailable: this node was fast-synced with verified commitment trees, so per-height trees below the last checkpoint Height(3418406) were never written";
 
 /// `zakura_state::HistoricalSubtreeUnavailable` with the `NotStored` reason.

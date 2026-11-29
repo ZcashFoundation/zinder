@@ -9,8 +9,10 @@ Ingest admits network-upgrade table changes strictly above the store's tip (assi
 - Run the same Zinder release across ingest, projector, query, compat, and Explorer.
 - Confirm in the release notes that your Zinder release decodes blocks for every upgrade the new node activates (certified runtimes: **Zebra 7.1.0**, **Zakura 1.9.0**).
 - Confirm the store's tip (`current_height` on ingest `/readyz`) is below any newly activated upgrade's activation height.
-- Upgrade Zakura before Mainnet passes the release's end-of-support height. Zakura halts once the chain tip passes that height.
-- If the Zakura upgrade changes the state format, back up the node's full state directory before upgrading. Include `static_files` if present. Older Zakura releases cannot open the upgraded state. To roll back, restore the backup taken before the upgrade or resync.
+- Upgrade Zakura before Mainnet passes the release's end-of-support height. Zakura halts once the chain tip passes that height. Check `end_of_support.last_supported_height` for the height and `end_of_support.remaining_blocks` for the blocks left.
+- Before a Zakura state format upgrade, stop the node and copy or snapshot its whole state directory. Roll back only from that backup. An older release started on upgraded state finds no database at its format's path and starts syncing from genesis without an error.
+- Include `static_files` in every backup of the upgraded state. It sits inside the node's database directory and holds finalized transaction bodies that a RocksDB checkpoint no longer contains. Copy the whole state directory with the node stopped or take a filesystem snapshot. Do not hard link static files into a restore.
+- The state upgrade needs free disk space while it moves transaction bodies. Check the [Zakura release notes](https://github.com/zakura-core/zakura/blob/v1.9.0/CHANGELOG.md#L177-L193) for the amount.
 - If you may roll Zinder back to an older release later, plan a separate store for rollback: an older release can refuse a store whose schedule revision was raised (`unexpected default-column-family key`).
 
 ## Upgrade the node
