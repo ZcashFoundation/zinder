@@ -288,6 +288,12 @@ impl RecordingParseableSource {
 
 #[async_trait]
 impl NodeSource for RecordingParseableSource {
+    async fn fetch_storage_mode(
+        &self,
+    ) -> Result<zinder_source::NodeStorageMode, zinder_source::SourceError> {
+        Ok(zinder_source::NodeStorageMode::Archive)
+    }
+
     fn capabilities(&self) -> NodeCapabilities {
         NodeCapabilities::default()
     }
@@ -425,6 +431,12 @@ struct HashKeyedTreeStateSource(RecordingParseableSource);
 
 #[async_trait]
 impl NodeSource for HashKeyedTreeStateSource {
+    async fn fetch_storage_mode(
+        &self,
+    ) -> Result<zinder_source::NodeStorageMode, zinder_source::SourceError> {
+        Ok(zinder_source::NodeStorageMode::Archive)
+    }
+
     fn capabilities(&self) -> NodeCapabilities {
         self.0.capabilities()
     }
@@ -543,6 +555,7 @@ async fn canonical_follower_settles_from_local_header_without_historical_source_
             mempool_ready_gate: None,
             max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
             node_failover: None,
+            retained_history_check_interval: None,
         },
         &readiness,
         &cancel,
@@ -615,6 +628,7 @@ async fn canonical_follower_cancellation_after_reorg_preparation_preserves_origi
             mempool_ready_gate: None,
             max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
             node_failover: None,
+            retained_history_check_interval: None,
         },
         &readiness,
         &cancel,
@@ -701,6 +715,7 @@ async fn canonical_follower_replaces_shallow_fork_reopens_and_continues_appendin
             mempool_ready_gate: None,
             max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
             node_failover: None,
+            retained_history_check_interval: None,
         },
         &readiness,
         &cancel,
@@ -775,6 +790,7 @@ async fn canonical_follower_replaces_shallow_fork_reopens_and_continues_appendin
             mempool_ready_gate: None,
             max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
             node_failover: None,
+            retained_history_check_interval: None,
         },
         &append_readiness,
         &append_cancel,
@@ -847,6 +863,7 @@ async fn canonical_follower_refuses_a_fork_below_settlement_without_mutation()
             mempool_ready_gate: None,
             max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
             node_failover: None,
+            retained_history_check_interval: None,
         },
         &readiness,
         &cancel,
@@ -1436,6 +1453,7 @@ async fn canonical_follower_follows_a_deeper_fork_after_an_in_place_window_raise
             mempool_ready_gate: None,
             max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
             node_failover: None,
+            retained_history_check_interval: None,
         },
         &readiness,
         &cancel,
@@ -1642,6 +1660,7 @@ async fn follow_fork_with_replacement_budget(
             mempool_ready_gate: None,
             max_replacement_bytes,
             node_failover: None,
+            retained_history_check_interval: None,
         },
         &readiness,
         &cancel,
@@ -1682,6 +1701,7 @@ fn follower_to_target<'a, Source: NodeSource>(
             mempool_ready_gate: None,
             max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
             node_failover: None,
+            retained_history_check_interval: None,
         },
         readiness,
         cancel,
@@ -1707,6 +1727,7 @@ fn single_pass_follower<'a>(
             mempool_ready_gate: None,
             max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
             node_failover: None,
+            retained_history_check_interval: None,
         },
         readiness,
         cancel,
@@ -1794,6 +1815,7 @@ async fn retention_steps_yield_to_canonical_source_observation()
                 mempool_ready_gate: None,
                 max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
                 node_failover: None,
+                retained_history_check_interval: None,
             },
             &readiness,
             &cancel,
@@ -1863,6 +1885,7 @@ async fn canonical_follower_reports_source_outage_and_resumes_after_recovery()
                 mempool_ready_gate: None,
                 max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
                 node_failover: None,
+                retained_history_check_interval: None,
             },
             &follower_readiness,
             &cancel,
@@ -1972,6 +1995,7 @@ async fn reports_around_stalled_block_read(
             mempool_ready_gate: Some(gate),
             max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
             node_failover: None,
+            retained_history_check_interval: None,
         },
         &readiness,
         &cancel,
@@ -2174,6 +2198,7 @@ pub(super) fn follower_with_default_request_timeout<'a>(
             mempool_ready_gate: None,
             max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
             node_failover: None,
+            retained_history_check_interval: None,
         },
         readiness,
         cancel,
@@ -3714,10 +3739,18 @@ async fn publish_parseable_store_at_time(
 
 pub(super) fn parseable_multi_block_chain()
 -> Result<BTreeMap<BlockHeight, SourceBlock>, Box<dyn std::error::Error>> {
+    parseable_chain(4)
+}
+
+/// A parseable chain from height 1 through `tip_height`, at most 16, the
+/// largest height one coinbase opcode encodes.
+pub(super) fn parseable_chain(
+    tip_height: u32,
+) -> Result<BTreeMap<BlockHeight, SourceBlock>, Box<dyn std::error::Error>> {
     let fixture = fixture_source_block()?;
     let mut parent_hash = Network::ZcashRegtest.genesis_hash();
     let mut blocks = BTreeMap::new();
-    for height in 1..=4 {
+    for height in 1..=tip_height {
         let height = BlockHeight::new(height);
         let mut raw_block_bytes = fixture.raw_block_bytes.clone();
         raw_block_bytes[SERIALIZED_HEADER_PARENT_OFFSET..SERIALIZED_HEADER_PARENT_END]
@@ -3864,6 +3897,7 @@ fn fixed_tip_follower<'a>(
             mempool_ready_gate: None,
             max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
             node_failover: None,
+            retained_history_check_interval: None,
         },
         readiness,
         cancel,
@@ -3993,6 +4027,7 @@ fn mempool_gated_follower<'a>(
             mempool_ready_gate: Some(gate),
             max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
             node_failover: None,
+            retained_history_check_interval: None,
         },
         readiness,
         cancel,
@@ -4375,6 +4410,7 @@ async fn canonical_follower_interleaves_bounded_retention_with_control_reads_and
             mempool_ready_gate: None,
             max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
             node_failover: None,
+            retained_history_check_interval: None,
         },
         &readiness,
         &cancel,
@@ -4519,6 +4555,7 @@ async fn sustained_concurrent_reads_do_not_starve_at_tip_poll_or_shutdown()
                 mempool_ready_gate: None,
                 max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
                 node_failover: None,
+                retained_history_check_interval: None,
             },
             &readiness,
             &follower_cancel,

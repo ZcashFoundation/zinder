@@ -69,7 +69,7 @@ directories under the writer's control while processes may be running. See
 
 | Symptom | Cause | Action |
 | --- | --- | --- |
-| Ingest exits at startup; `/readyz` showed `node_capability_missing` for `historical_block_bodies` | Node is pruned or hides storage mode | Point ingest at an archive node |
+| Ingest exits at startup; `/readyz` showed `node_capability_missing` for `historical_block_bodies` | Node is pruned or hides storage mode, and no store exists yet | Point ingest at an archive node |
 | Ingest or projector restarts with exit code 137 | Out of memory (OOM) | Tune budgets or raise container ceiling in [Bulk-catchup resource tuning](bulk-catchup-resource-tuning.md) |
 | Mainnet `docker compose up` waits for `zinder-index` | Canonical or wallet construction still in progress | Leave `zinder-index` running and follow `/readyz` on `:9105`. If Compose exits, follow the recovery step in the [quickstart](deploying.md#quickstart-with-docker-compose). |
 | Single-volume container `/readyz` stays `503` during Mainnet build | Construction still in progress (`phase: "bootstrapping_canonical"` or `"catching_up_wallet_projection"`) | Point platform liveness probes at T=0 `/healthz` (`:9108`) and wait for `/readyz` (`:9108`) ([Deploying the single-volume container](deploying-single-volume.md)) |

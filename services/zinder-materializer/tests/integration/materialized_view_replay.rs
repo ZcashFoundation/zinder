@@ -1574,6 +1574,7 @@ impl CanonicalHarness {
                 mempool_ready_gate: None,
                 max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
                 node_failover: None,
+                retained_history_check_interval: None,
             },
             &readiness,
             &cancel,
@@ -1915,6 +1916,12 @@ impl StaticChainSource {
 
 #[async_trait]
 impl NodeSource for StaticChainSource {
+    async fn fetch_storage_mode(
+        &self,
+    ) -> Result<zinder_source::NodeStorageMode, zinder_source::SourceError> {
+        Ok(zinder_source::NodeStorageMode::Archive)
+    }
+
     fn capabilities(&self) -> NodeCapabilities {
         NodeCapabilities::default()
     }

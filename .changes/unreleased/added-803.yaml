@@ -1,0 +1,7 @@
+kind: added
+body: Ingest can follow an existing store from a pruned Zakura node whose retained block bodies, its `getblockchaininfo.pruneheight`, reach the store's recovery floor of one reorg window below the settled tip. Building a store still needs a node that reports archive storage. Ingest checks the node's horizon at startup, at every endpoint switch and failed read, about once per `[node.health].poll_interval` as work in flight allows, and right before every commit, which costs one `getblockchaininfo` call per block; while the horizon is short or cannot be verified, it holds, commits no chain updates, reports `node_retained_history_insufficient`, and resumes once a check finds the floor covered. The new `wallet.read.transaction_bytes_v2` says every mined transaction body is available now and, on a store without transaction bodies, follows the query's node, so it can change while the query runs; `wallet.read.transaction_bytes_v1` keeps its lifetime promise and is advertised only by stores that retain every body, which advertise both. Clients that need bytes should require `_v2`, or either version, and read it from `ServerInfo` instead of caching it. A transaction body the node does not return fails with `TRANSACTION_BODY_UNAVAILABLE`. These in-place changes are part of native contract revision 17.
+time: 2026-11-29T09:09:08.793690612Z
+custom:
+    Bump: minor
+    PR: "803"
+    Upgrade: compatible

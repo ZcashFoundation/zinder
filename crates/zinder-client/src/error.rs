@@ -709,7 +709,8 @@ const fn retry_policy_for_remote(reason: &ErrorReason, code: Code) -> RetryPolic
         | ErrorReason::CompactBlockStreamLimitReached
         | ErrorReason::BlockRangeAdmissionRefused
         | ErrorReason::ForwardedReadLimitReached
-        | ErrorReason::BroadcastBudgetExhausted => RetryPolicy::RetryWithBackoff,
+        | ErrorReason::BroadcastBudgetExhausted
+        | ErrorReason::TransactionBodyUnavailable => RetryPolicy::RetryWithBackoff,
         ErrorReason::Unknown(_) => retry_policy_for_status(code),
     }
 }
@@ -977,6 +978,27 @@ mod tests {
         let error = IndexerError::from_status(status);
 
         assert_eq!(error.reason(), Some(ErrorReason::ServedTipMismatch));
+        assert_eq!(error.retry_policy(), RetryPolicy::RetryWithBackoff);
+    }
+
+    #[test]
+    fn transaction_body_unavailable_is_retried_with_backoff() {
+        let status = tonic::Status::with_error_details(
+            Code::Unavailable,
+            "the validator did not return the body of a located transaction",
+            ErrorDetails::with_error_info(
+                ErrorReason::TransactionBodyUnavailable.as_str(),
+                ZINDER_ERROR_DOMAIN,
+                [],
+            ),
+        );
+
+        let error = IndexerError::from_status(status);
+
+        assert_eq!(
+            error.reason(),
+            Some(ErrorReason::TransactionBodyUnavailable)
+        );
         assert_eq!(error.retry_policy(), RetryPolicy::RetryWithBackoff);
     }
 

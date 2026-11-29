@@ -44,7 +44,7 @@ Canonical Schema `v2` removes `storage.raw_blob_policy = "transactions"` and ref
 
 ## Step 3: Size your host
 
-You need an archive Zebra or Zakura node on the same network. Ingest reads every historical block and refuses a pruned node at startup. The certified node versions are **Zebra 7.1.0** and **Zakura 1.9.0**. For a Mainnet first sync, use a Zakura node that was not built with fast sync, because fast sync omits per-height commitment trees below its last checkpoint. Give the node its own disk on top of the Zinder storage below.
+You need an archive Zebra or Zakura node on the same network. Ingest reads every historical block to build its store, so it refuses a pruned node when no store exists. Once the store is built, `[node]` and any `[node_fallbacks.N]` can be pruned nodes that keep block bodies from one reorg window below the store's settled tip. A pruned endpoint short of that at startup stays excluded until ingest restarts. One that falls short while ingest follows it holds ingest: `/readyz` reports `node_retained_history_insufficient` and ingest commits nothing until the node covers the window again or you point ingest at another node. See [Chain ingestion](../architecture/chain-ingestion.md#what-ingest-checks-before-it-writes) and [Configuration](../reference/configuration.md#the-node-sections). A store without transaction bodies that only a pruned node backs cannot serve the bodies that node pruned. The certified node versions are **Zebra 7.1.0** and **Zakura 1.9.0**. For a Mainnet first sync, use a Zakura node that was not built with fast sync, because fast sync omits per-height commitment trees below its last checkpoint. Give the node its own disk on top of the Zinder storage below.
 
 ### Private or standard Mainnet VM
 

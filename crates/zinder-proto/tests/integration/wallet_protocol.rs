@@ -1723,6 +1723,58 @@ fn ops_readiness_report_round_trips_a_wallet_transition_limit_park() -> eyre::Re
 }
 
 #[test]
+fn ops_readiness_report_round_trips_a_retained_history_shortfall() -> eyre::Result<()> {
+    for earliest_retained_height in [
+        Some(BlockHeight::new(0)),
+        Some(BlockHeight::new(1_901)),
+        None,
+    ] {
+        let report = ops::ReadinessReport {
+            cause: ops::ReadinessCause::NodeRetainedHistoryInsufficient as i32,
+            current_height: Some(2_000),
+            target_height: Some(2_004),
+            detail: Some(ops::ReadinessCauseDetail {
+                payload: Some(
+                    ops::readiness_cause_detail::Payload::NodeRetainedHistoryInsufficient(
+                        zinder_proto::wire::node_retained_history_insufficient_detail(
+                            earliest_retained_height,
+                            BlockHeight::new(1_900),
+                        ),
+                    ),
+                ),
+            }),
+            materialized_view_identities: Vec::new(),
+            degraded: Vec::new(),
+            served_epoch_age_seconds: None,
+            active_node: None,
+        };
+
+        let decoded = round_trip(&report)?;
+
+        assert_eq!(decoded, report);
+        let Some(ops::readiness_cause_detail::Payload::NodeRetainedHistoryInsufficient(detail)) =
+            decoded.detail.and_then(|detail| detail.payload)
+        else {
+            return Err(eyre!("decoded report lost its retained-history detail"));
+        };
+        assert_eq!(
+            detail.earliest_retained_height,
+            earliest_retained_height.map(BlockHeight::value)
+        );
+        assert_eq!(detail.required_recovery_floor, 1_900);
+    }
+    assert_eq!(
+        ops::ReadinessCause::try_from(22)?,
+        ops::ReadinessCause::NodeRetainedHistoryInsufficient
+    );
+    assert_eq!(
+        ops::ReadinessCause::NodeRetainedHistoryInsufficient.as_str_name(),
+        "READINESS_CAUSE_NODE_RETAINED_HISTORY_INSUFFICIENT"
+    );
+    Ok(())
+}
+
+#[test]
 fn ops_readiness_report_round_trips_canonical_store_damage() -> eyre::Result<()> {
     let report = ops::ReadinessReport {
         cause: ops::ReadinessCause::CanonicalStoreDamaged as i32,

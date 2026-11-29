@@ -591,6 +591,38 @@ async fn get_transaction_without_retention_reads_node_bytes_only_for_the_served_
     Ok(())
 }
 
+/// `GetTransaction` reports a pruned body unavailable, never `NOT_FOUND`.
+///
+/// The store locates the mined transaction, and its pruned node answers as
+/// it does for an unknown transaction.
+#[tokio::test]
+async fn get_transaction_reports_a_pruned_body_unavailable_not_absent() -> Result<()> {
+    let mined = TransactionId::from_bytes([0x55; 32]);
+    let (fixture, _) = mined_without_retention(mined, Duration::from_secs(2), |_| {
+        [method("getrawtransaction").reply(RpcReply::error_with_code(
+            -5,
+            "Transaction not found in mempool or best chain",
+        ))]
+    })?;
+
+    let refusal = fixture
+        .adapter
+        .get_transaction(transaction(mined))
+        .await
+        .err()
+        .ok_or_else(|| eyre!("a pruned body must not be served"))?;
+
+    assert_eq!(refusal.code(), Code::Unavailable, "{refusal:?}");
+    assert_eq!(
+        refusal
+            .get_error_details()
+            .error_info()
+            .map(|detail| detail.reason.as_str()),
+        Some("TRANSACTION_BODY_UNAVAILABLE")
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn retained_mined_and_ingest_pending_transactions_survive_a_stopped_node() -> Result<()> {
     let chain = ChainFixture::new(Network::ZcashRegtest)

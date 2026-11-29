@@ -104,7 +104,7 @@ pub struct ReadinessDependency {
 pub struct ReadinessCauseDetail {
     #[prost(
         oneof = "readiness_cause_detail::Payload",
-        tags = "1, 2, 3, 4, 5, 8, 9, 10, 11, 12"
+        tags = "1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13"
     )]
     pub payload: ::core::option::Option<readiness_cause_detail::Payload>,
 }
@@ -133,6 +133,8 @@ pub mod readiness_cause_detail {
         WalletTransitionLimitExceeded(super::WalletTransitionLimitExceededDetail),
         #[prost(message, tag = "12")]
         CanonicalStoreDamaged(super::CanonicalStoreDamagedDetail),
+        #[prost(message, tag = "13")]
+        NodeRetainedHistoryInsufficient(super::NodeRetainedHistoryInsufficientDetail),
     }
 }
 /// Detail for READINESS_CAUSE_SYNCING.
@@ -241,6 +243,23 @@ pub struct CanonicalStoreDamagedDetail {
     /// key that is not a height or a block that fails its checksum.
     #[prost(string, optional, tag = "2")]
     pub pool: ::core::option::Option<::prost::alloc::string::String>,
+}
+/// Detail for READINESS_CAUSE_NODE_RETAINED_HISTORY_INSUFFICIENT.
+///
+/// Compares where the validator's retained block bodies start with the lowest
+/// height the store needs it to serve.
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct NodeRetainedHistoryInsufficientDetail {
+    /// Inclusive start of the validator's contiguous retained block bodies, its
+    /// `getblockchaininfo.pruneheight`. Absent when the validator reports pruned
+    /// storage without a usable horizon or stops reporting its storage mode.
+    #[prost(uint32, optional, tag = "1")]
+    pub earliest_retained_height: ::core::option::Option<u32>,
+    /// Lowest height the validator must retain: the store's settled tip minus
+    /// its reorg window, and never below the store's first retained height.
+    #[prost(uint32, tag = "2")]
+    pub required_recovery_floor: u32,
 }
 /// Detail for READINESS_CAUSE_NODE_UNAVAILABLE.
 ///
@@ -366,6 +385,13 @@ pub enum ReadinessCause {
     /// control plane up, and wallet-serving readers refuse traffic, until an
     /// operator rebuilds the store.
     CanonicalStoreDamaged = 21,
+    /// The canonical writer follows an existing store from a pruned validator
+    /// whose retained block bodies no longer reach the store's required
+    /// recovery floor, or whose prune horizon cannot be verified. The writer
+    /// commits nothing from that validator and re-checks it until the horizon
+    /// is covered again or an operator points ingest at a validator that covers
+    /// it.
+    NodeRetainedHistoryInsufficient = 22,
 }
 impl ReadinessCause {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -397,6 +423,9 @@ impl ReadinessCause {
                 "READINESS_CAUSE_WALLET_TRANSITION_LIMIT_EXCEEDED"
             }
             Self::CanonicalStoreDamaged => "READINESS_CAUSE_CANONICAL_STORE_DAMAGED",
+            Self::NodeRetainedHistoryInsufficient => {
+                "READINESS_CAUSE_NODE_RETAINED_HISTORY_INSUFFICIENT"
+            }
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -432,6 +461,9 @@ impl ReadinessCause {
             }
             "READINESS_CAUSE_CANONICAL_STORE_DAMAGED" => {
                 Some(Self::CanonicalStoreDamaged)
+            }
+            "READINESS_CAUSE_NODE_RETAINED_HISTORY_INSUFFICIENT" => {
+                Some(Self::NodeRetainedHistoryInsufficient)
             }
             _ => None,
         }
@@ -609,6 +641,14 @@ pub enum ErrorReason {
     /// The wallet listener refused a native block-range stream at admission.
     /// Retry on the existing connection after the grpc-retry-pushback-ms delay.
     BlockRangeAdmissionRefused = 60,
+    /// UNAVAILABLE family.
+    /// The canonical store locates the mined transaction, but the validator that
+    /// supplies omitted bodies did not return its body: a pruned validator no
+    /// longer stores it, or the validator has not reached or no longer holds the
+    /// block. It never reports an absence. Retry with backoff; on a store without
+    /// transaction bodies that only pruned validators back, a pruned body stays
+    /// unavailable.
+    TransactionBodyUnavailable = 61,
 }
 impl ErrorReason {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -678,6 +718,7 @@ impl ErrorReason {
             Self::ForwardedReadLimitReached => "FORWARDED_READ_LIMIT_REACHED",
             Self::ServedTipMismatch => "SERVED_TIP_MISMATCH",
             Self::BlockRangeAdmissionRefused => "BLOCK_RANGE_ADMISSION_REFUSED",
+            Self::TransactionBodyUnavailable => "TRANSACTION_BODY_UNAVAILABLE",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -752,6 +793,7 @@ impl ErrorReason {
             "FORWARDED_READ_LIMIT_REACHED" => Some(Self::ForwardedReadLimitReached),
             "SERVED_TIP_MISMATCH" => Some(Self::ServedTipMismatch),
             "BLOCK_RANGE_ADMISSION_REFUSED" => Some(Self::BlockRangeAdmissionRefused),
+            "TRANSACTION_BODY_UNAVAILABLE" => Some(Self::TransactionBodyUnavailable),
             _ => None,
         }
     }

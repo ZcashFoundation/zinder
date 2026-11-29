@@ -248,6 +248,12 @@ These series appear only with `[node_fallbacks.N]` configured. `position` is
 | `zinder_ingest_node_endpoint_state` | gauge | `position`, `state` | 1 for the endpoint's state: `active`, `pending`, `standby`, `standby_diverged`, `ineligible`, `unreachable`, or `excluded`. Initial sync evaluates standby states when a retryable failure triggers a switch check. |
 | `zinder_ingest_node_endpoint_switches_total` | counter | `from_position`, `to_position`, `failure_class` | Completed construction and follow switches, by the failure that caused them. Construction counts RPC warmup under `node_unreachable`. |
 
+This series appears with or without fallbacks.
+
+| Metric | Type | Labels | Meaning |
+| --- | --- | --- | --- |
+| `zinder_ingest_node_retained_history_holds_total` | counter | `reason` | Times the canonical writer started holding because its node's retained block bodies did not reach the store's recovery floor. `reason` is `prune_horizon_above_recovery_floor`, `prune_horizon_unverifiable`, or `storage_mode_unreported`. |
+
 ### Mempool
 
 | Metric | Type | Labels | Meaning |
