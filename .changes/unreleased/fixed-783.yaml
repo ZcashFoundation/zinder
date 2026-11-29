@@ -1,5 +1,5 @@
 kind: fixed
-body: A wallet build whose canonical replay or row validation runs longer than its build lease no longer fails with `wallet projection build lease expired`. Both phases renew the lease while they keep finishing work. A phase that stops finishing work still loses its lease within one lease duration, and the error now names the phase that was running.
+body: A wallet build whose canonical replay, sorting, SST ingestion, or row validation runs longer than its build lease no longer fails with `wallet projection build lease expired`, because these steps renew the lease while they make progress. A build that stops making progress still loses its lease no later than one lease duration after its last progress, and the error names the running phase and the expiry. The projector also retries a renewal that `zinder-ingest` does not answer at its next check instead of failing the build.
 time: 2026-11-28T20:00:00.000000000Z
 custom:
     Bump: patch
