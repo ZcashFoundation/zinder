@@ -1708,8 +1708,10 @@ the larger of the two phases' `max` with 2,000 ms
 (`tip_commit_gate_statistic`), and `tip_commit_p99_distinct_from_max` records
 whether both phases reached 100 samples. A pooled run that sets
 `--pooler-admin-database-url-env` records `SHOW CONFIG` and `SHOW VERSION`
-from the `PgBouncer` admin console in `pooler_settings`, and refuses a pooler
-not in `pool_mode = transaction`.
+from the `PgBouncer` admin console in `pooler_settings`. Its `pool_mode` is
+the mode of the readers' own pool in `SHOW POOLS`, which applies any
+per-user or per-database override of the global setting, and the run refuses
+a pool not in `transaction` mode.
 
 ### Keep finished phases
 

@@ -1314,7 +1314,7 @@ mod tests {
         let Command::PostgresSegmented(args) = parsed.command else {
             return Err("unexpected subcommand parsed".into());
         };
-        let err = super::postgres_segmented_command::run_postgres_segmented_cli(args)
+        let err = Box::pin(super::postgres_segmented_command::run_postgres_segmented_cli(args))
             .await
             .err()
             .ok_or("existing report path must reject before running postgres-segmented")?;

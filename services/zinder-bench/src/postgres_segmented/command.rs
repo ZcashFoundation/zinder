@@ -229,7 +229,7 @@ pub(super) async fn run_postgres_segmented_cli(
         .as_deref()
         .map(|var_name| read_env_url(var_name, "--reader-database-url-env"))
         .transpose()?;
-    let pooler_settings = read_pooler_settings(&args).await?;
+    let pooler_settings = read_pooler_settings(&args, reader_url.as_deref()).await?;
 
     let run_report = run_postgres_segmented_benchmark(PostgresSegmentedConfig {
         fixture_directory: args.fixture.clone(),
@@ -291,6 +291,7 @@ fn phase_log_path(args: &PostgresSegmentedArgs) -> Option<PathBuf> {
 /// Reads the `PgBouncer` settings of a pooled run before any database work.
 async fn read_pooler_settings(
     args: &PostgresSegmentedArgs,
+    reader_url: Option<&str>,
 ) -> Result<Option<PgBouncerSettings>, BenchError> {
     let Some(var_name) = args.pooler_admin_database_url_env.as_deref() else {
         return Ok(None);
@@ -300,11 +301,16 @@ async fn read_pooler_settings(
             "--pooler-admin-database-url-env requires --reader-mode pgbouncer-transaction",
         ));
     }
+    let reader_url = reader_url.ok_or_else(|| {
+        BenchError::invalid_argument(
+            "--pooler-admin-database-url-env requires --reader-database-url-env",
+        )
+    })?;
     let admin_url = read_env_url(var_name, "--pooler-admin-database-url-env")?;
-    let settings = read_pgbouncer_settings(&admin_url).await?;
+    let settings = read_pgbouncer_settings(&admin_url, reader_url).await?;
     if settings.pool_mode != "transaction" {
         return Err(BenchError::invalid_argument(format!(
-            "PgBouncer pool_mode is `{}`; --reader-mode pgbouncer-transaction needs `transaction`",
+            "PgBouncer pools the readers in `{}` mode; --reader-mode pgbouncer-transaction needs `transaction`",
             settings.pool_mode
         )));
     }

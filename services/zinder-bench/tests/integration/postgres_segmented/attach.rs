@@ -640,7 +640,10 @@ async fn assert_pooler_settings_read() -> Result<()> {
     let Ok(admin_url) = std::env::var(POOLER_ADMIN_DATABASE_URL_ENV) else {
         return Ok(());
     };
-    let settings = read_pgbouncer_settings(&admin_url).await?;
+    let reader_url = std::env::var(READER_DATABASE_URL_ENV).map_err(|_| {
+        eyre!("set {READER_DATABASE_URL_ENV} beside {POOLER_ADMIN_DATABASE_URL_ENV}")
+    })?;
+    let settings = read_pgbouncer_settings(&admin_url, &reader_url).await?;
     assert_eq!(settings.pool_mode, "transaction");
     assert!(settings.max_prepared_statements > 0);
     Ok(())
