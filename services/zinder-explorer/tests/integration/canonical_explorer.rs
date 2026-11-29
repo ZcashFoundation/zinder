@@ -45,10 +45,11 @@ use zinder_materializer::{
 use zinder_proto::ZINDER_ERROR_DOMAIN;
 use zinder_proto::capabilities::{
     EXPLORER_BLOCK_FINAL_NOTE_COMMITMENT_ROOTS_V1, EXPLORER_BLOCK_PRODUCTION_SERIES_V2,
-    EXPLORER_BLOCK_PRODUCTION_TIME_RANGE_V1, EXPLORER_BLOCK_TRANSACTIONS_V2,
-    EXPLORER_CHAIN_DISPLACED_BLOCK_DETAIL_V1, EXPLORER_CHAIN_DISPLACED_BLOCK_HISTORY_V1,
-    EXPLORER_COMMITMENT_ROOT_DISPLACED_MATCHES_V1, EXPLORER_COMMITMENT_ROOT_SEARCH_V1,
-    EXPLORER_PAID_FEE_DISTRIBUTION_V1, EXPLORER_TRANSACTION_INTRINSIC_VALUE_BALANCES_V1,
+    EXPLORER_BLOCK_PRODUCTION_TIME_RANGE_V1, EXPLORER_BLOCK_SUMMARY_V1,
+    EXPLORER_BLOCK_TRANSACTIONS_V2, EXPLORER_CHAIN_DISPLACED_BLOCK_DETAIL_V1,
+    EXPLORER_CHAIN_DISPLACED_BLOCK_HISTORY_V1, EXPLORER_COMMITMENT_ROOT_DISPLACED_MATCHES_V1,
+    EXPLORER_COMMITMENT_ROOT_SEARCH_V1, EXPLORER_PAID_FEE_DISTRIBUTION_V1,
+    EXPLORER_TRANSACTION_INTRINSIC_VALUE_BALANCES_V1,
 };
 use zinder_proto::v1::explorer::{
     BlockDetailRequest, BlockProductionInTimeRangeRequest, BlockProductionSeriesRequest,
@@ -1884,6 +1885,7 @@ async fn views_behind_a_longer_replacing_branch_serve_no_recent_transactions() -
     })
     .with_materialized_view_store(mv_secondary)
     .with_wallet_query_endpoint(format!("http://{}", wallet_server.addr));
+    let unadmitted_capabilities = lagging.advertised_capabilities();
     let (lagging_server, mut lagging_client) = spawn_explorer_server(lagging).await?;
     let (absent_server, mut absent_client) = spawn_explorer_server(absent).await?;
 
@@ -1935,6 +1937,24 @@ async fn views_behind_a_longer_replacing_branch_serve_no_recent_transactions() -
             Some(tonic::Code::Unavailable)
         );
     }
+
+    // Current views would advertise their capabilities; off the reported
+    // chain, ServerInfo withholds them.
+    assert!(unadmitted_capabilities.contains(&EXPLORER_BLOCK_SUMMARY_V1));
+    let advertised = lagging_client
+        .server_info(ServerInfoRequest {})
+        .await?
+        .into_inner()
+        .info
+        .and_then(|info| info.common)
+        .map(|common| common.capabilities)
+        .ok_or_else(|| eyre!("server info missing common"))?;
+    assert!(
+        !advertised
+            .iter()
+            .any(|capability| capability == EXPLORER_BLOCK_SUMMARY_V1),
+        "{advertised:?}"
+    );
 
     absent_server.shutdown().await?;
     lagging_server.shutdown().await?;

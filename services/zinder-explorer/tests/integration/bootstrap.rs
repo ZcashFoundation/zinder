@@ -47,7 +47,10 @@ use zinder_proto::v1::explorer::{
     TransparentDeltaKind, UnavailableReason, explorer_query_client::ExplorerQueryClient,
 };
 use zinder_proto::v1::ops::ErrorReason;
-use zinder_proto::v1::wallet::{AddressLookup, address_lookup::Selector as AddressSelector};
+use zinder_proto::v1::wallet::{
+    AddressLookup, MaterializedViewHealth, MaterializedViewStatus,
+    address_lookup::Selector as AddressSelector,
+};
 use zinder_proto::wire::{TRANSPARENT_DELTA_KIND_RECEIVED_BYTE, TRANSPARENT_DELTA_KIND_SPENT_BYTE};
 use zinder_query::{
     AdmittedIngestControl, RocksDbCanonicalReader, RocksDbWalletReader, WalletEndpointMetadata,
@@ -277,6 +280,23 @@ async fn a_replay_stop_marker_withdraws_the_block_views() -> Result<()> {
     let secondary = seeded.secondary_store.clone();
     let (mut client, explorer_handle) =
         spawn_explorer_query_server(seeded.secondary_store.clone(), wallet_addr).await?;
+    let primary = MaterializedViewStore::open(
+        seeded.tempdir.path().join("materialized-view-primary"),
+        MaterializedViewStoreOptions {
+            sync_writes: false,
+            consumers: MaterializedViewStore::bundled_consumers(),
+            rocksdb_resource_budget: zinder_store::RocksDbResourceBudget::for_local_tests(),
+            reorg_policy: None,
+        },
+    )?;
+    // The materializer last reported the views live, just now.
+    primary.put_materialized_view_status(&live_status_now()?.encode_to_vec())?;
+    secondary.try_catch_up()?;
+    assert_eq!(
+        server_info_health(&mut client).await?,
+        Some(MaterializedViewHealth::Live as i32),
+        "admitted, current views report the persisted health"
+    );
     let advertised = client
         .server_info(ServerInfoRequest {})
         .await?
@@ -301,17 +321,14 @@ async fn a_replay_stop_marker_withdraws_the_block_views() -> Result<()> {
         1
     );
 
-    let primary = MaterializedViewStore::open(
-        seeded.tempdir.path().join("materialized-view-primary"),
-        MaterializedViewStoreOptions {
-            sync_writes: false,
-            consumers: MaterializedViewStore::bundled_consumers(),
-            rocksdb_resource_budget: zinder_store::RocksDbResourceBudget::for_local_tests(),
-            reorg_policy: None,
-        },
-    )?;
+    // The materializer stops, and exits before it rewrites its status.
     primary.record_replay_stop(MaterializedViewReplayStop::TransitionReplaced)?;
     secondary.try_catch_up()?;
+    assert_ne!(
+        server_info_health(&mut client).await?,
+        Some(MaterializedViewHealth::Live as i32),
+        "a stopped view is never reported live, whatever the materializer last wrote"
+    );
 
     let withdrawn = client
         .block_summaries_in_range(summaries())
@@ -958,6 +975,30 @@ fn seed_block_summary(
     )?;
     materialized_view_store.put_chain_event_cursor(BLOCK_SUMMARY_CONSUMER_NAME, &[1])?;
     Ok(())
+}
+
+fn live_status_now() -> Result<MaterializedViewStatus> {
+    let observed_at_millis = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis(),
+    )?;
+    Ok(MaterializedViewStatus {
+        health: MaterializedViewHealth::Live as i32,
+        indexed_height: 1,
+        lag_blocks: 0,
+        observed_at_millis,
+    })
+}
+
+async fn server_info_health(client: &mut ExplorerQueryClient<Channel>) -> Result<Option<i32>> {
+    Ok(client
+        .server_info(ServerInfoRequest {})
+        .await?
+        .into_inner()
+        .info
+        .and_then(|info| info.materialized_view_status)
+        .map(|status| status.health))
 }
 
 async fn spawn_explorer_query_server(

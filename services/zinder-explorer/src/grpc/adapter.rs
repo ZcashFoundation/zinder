@@ -25,7 +25,7 @@ use zinder_core::{
     BlockHeight, Network, NetworkUpgradeActivations, wire::encode_zinder_native_chain_name,
 };
 use zinder_proto::capabilities::{
-    CapabilitySurface, EXPLORER_BLOCK_PRODUCTION_TIME_RANGE_V1,
+    CapabilitySurface, EXPLORER_BLOCK_PRODUCTION_TIME_RANGE_V1, EXPLORER_CHAIN_REORG_HISTORY_V1,
     EXPLORER_CONVENTIONAL_FEE_DISTRIBUTION_V1, EXPLORER_SERVER_INFO_V1,
     EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V2, EXPLORER_TRANSPARENT_ADDRESS_RANKING_V1,
     ExplorerReadiness, capabilities_for_surface,
@@ -84,6 +84,7 @@ use super::block_production::{
 use super::block_transactions::{BlockTransactionsContext, query_block_transactions};
 use super::block_view::{query_block_detail, query_block_summaries_in_range};
 use super::canonical_read::{SharedCanonicalSecondary, canonical_store_not_configured};
+use super::chain_epoch::resolve_chain_epoch;
 use super::chain_reorg_history::query_chain_reorg_history;
 use super::commitment_root_search::{CommitmentRootSearchContext, query_commitment_root_search};
 use super::conventional_fee_distribution::query_conventional_fee_distribution;
@@ -94,7 +95,7 @@ use super::error::ExplorerError;
 use super::fee_summary::query_fee_summary;
 use super::freshness::{
     UpstreamObservationCache, attach_upstream_observation, build_explorer_freshness,
-    read_materialized_view_status, spawn_upstream_observation_probe_task,
+    read_materialized_view_status, spawn_upstream_observation_probe_task, views_on_reported_chain,
 };
 use super::mempool::{query_mempool_activity, query_mempool_snapshot, query_mempool_summary};
 use super::mempool_event_counts::query_mempool_event_counts;
@@ -127,6 +128,7 @@ use super::value_pool_flow::{
 use super::value_pool_summary::query_value_pool_summary;
 use super::wallet_capabilities::WalletCapabilityDiscovery;
 use zinder_materialized_views::{MaterializedViewReplayStopWatch, MaterializedViewStore};
+use zinder_proto::v1::wallet::{MaterializedViewHealth, MaterializedViewStatus};
 use zinder_store::RocksDbCanonicalSecondary;
 
 /// Settings the binary populates before constructing the adapter.
@@ -346,12 +348,14 @@ impl ExplorerQueryGrpcAdapter {
         )
     }
 
-    fn advertised_capability_readiness(&self) -> ExplorerReadiness {
+    fn advertised_capability_readiness(
+        &self,
+        views: Option<&MaterializedViewStore>,
+    ) -> ExplorerReadiness {
         let wallet_query_online = self.wallet_query_endpoint.is_some();
-        let transaction_history_readiness = self
-            .materialized_views
-            .get()
-            .and_then(|views| views.transaction_history.readiness().ok());
+        let transaction_history_readiness = views
+            .and(self.materialized_views.get())
+            .and_then(|attached| attached.transaction_history.readiness().ok());
         let transaction_history_complete = transaction_history_readiness.is_some_and(|state| {
             transaction_history_matches_canonical_tip(state, self.canonical_store.as_ref())
         });
@@ -359,14 +363,13 @@ impl ExplorerQueryGrpcAdapter {
         ExplorerReadiness {
             wallet_query_online,
             canonical_store_online: self.canonical_store.is_some(),
-            materialized_view_store_online: self
-                .views()
+            materialized_view_store_online: views
                 .is_some_and(MaterializedViewStore::has_explorer_view_manifest),
-            // Prevout resolution reads the spend view, so a stopped view
-            // withholds the fee capability too.
+            // Prevout resolution reads the spend view, so withdrawn views
+            // withhold the fee capability too.
             prevout_resolution_online: self.prevout_resolution_online
                 && wallet_query_online
-                && self.views().is_some(),
+                && views.is_some(),
             transaction_history_available: transaction_history_readiness
                 .is_some_and(TransactionHistoryMaterializedViewReadiness::is_available),
             transaction_history_complete,
@@ -377,28 +380,52 @@ impl ExplorerQueryGrpcAdapter {
     /// wallet descriptor observed by `ServerInfo`.
     #[must_use]
     pub fn advertised_capabilities(&self) -> Vec<&'static str> {
-        self.capabilities_with_wallet(self.wallet_capabilities.cached().as_deref())
+        self.capabilities_with_wallet(self.wallet_capabilities.cached().as_deref(), self.views())
     }
 
+    /// Returns the capabilities `ServerInfo` advertises.
+    ///
+    /// Block-derived view capabilities need `admitted` views, which are on
+    /// the reported chain. Event-derived ones, such as the reorg-incident log,
+    /// record what was observed rather than serve chain rows, so they need
+    /// only current views.
+    fn server_info_capabilities(
+        &self,
+        wallet: Option<&zinder_proto::v1::wallet::WalletServerInfo>,
+        admitted: Option<&MaterializedViewStore>,
+    ) -> Vec<&'static str> {
+        let admitted_capabilities = self.capabilities_with_wallet(wallet, admitted);
+        self.capabilities_with_wallet(wallet, self.views())
+            .into_iter()
+            .filter(|capability| {
+                admitted_capabilities.contains(capability)
+                    || EVENT_DERIVED_VIEW_CAPABILITIES.contains(capability)
+            })
+            .collect()
+    }
+
+    /// Returns the capabilities `views` and `wallet` support; `views` is the
+    /// view store the caller admitted, or `None` to advertise no view.
     fn capabilities_with_wallet(
         &self,
         wallet: Option<&zinder_proto::v1::wallet::WalletServerInfo>,
+        views: Option<&MaterializedViewStore>,
     ) -> Vec<&'static str> {
-        let readiness = self.advertised_capability_readiness();
-        let ranking_active = self.views().is_some_and(|store| {
+        let readiness = self.advertised_capability_readiness(views);
+        let ranking_active = views.is_some_and(|store| {
             zinder_materialized_views::TransparentAddressRankingConsumer::active_metadata(store)
                 .ok()
                 .flatten()
                 .is_some()
         });
-        let conventional_fee_distribution_covered = self.views().is_some_and(|store| {
+        let conventional_fee_distribution_covered = views.is_some_and(|store| {
             zinder_materialized_views::ConventionalFeeDistributionConsumer::coverage(store)
                 .ok()
                 .flatten()
                 .is_some()
         });
         let block_production_time_covered =
-            block_production_time_materialized_view_available(self.views());
+            block_production_time_materialized_view_available(views);
         capabilities_for_surface(CapabilitySurface::Explorer)
             .filter(|spec| {
                 spec.policy
@@ -422,6 +449,43 @@ impl ExplorerQueryGrpcAdapter {
             .map(|spec| spec.string)
             .collect()
     }
+}
+
+/// Capabilities over event-derived views, which record observed events and
+/// make no claim about the current chain.
+const EVENT_DERIVED_VIEW_CAPABILITIES: &[&str] = &[EXPLORER_CHAIN_REORG_HISTORY_V1];
+
+/// How old a persisted view status may be before `ServerInfo` stops vouching
+/// for its health. The materializer refreshes it every second.
+const MATERIALIZED_VIEW_STATUS_STALE_AFTER: Duration = Duration::from_secs(30);
+
+/// The view status `ServerInfo` reports: the persisted one, except that it is
+/// never `LIVE` for views the Explorer cannot vouch for. Withdrawn views and a
+/// status the materializer stopped refreshing report an unspecified health;
+/// current views off the reported chain report that they are catching up.
+fn reported_view_status(
+    mut status: MaterializedViewStatus,
+    current: bool,
+    admitted: bool,
+    now_millis: u64,
+) -> MaterializedViewStatus {
+    let stale_after =
+        u64::try_from(MATERIALIZED_VIEW_STATUS_STALE_AFTER.as_millis()).unwrap_or(u64::MAX);
+    let stale = now_millis.saturating_sub(status.observed_at_millis) > stale_after;
+    if !current || stale {
+        status.health = MaterializedViewHealth::Unspecified as i32;
+    } else if !admitted && status.health == MaterializedViewHealth::Live as i32 {
+        status.health = MaterializedViewHealth::CatchingUp as i32;
+    }
+    status
+}
+
+fn unix_millis_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 fn transaction_history_matches_canonical_tip(
@@ -516,7 +580,18 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             build_explorer_freshness(self.attached_store(), EXPLORER_SERVER_INFO_V1, None, 0)?,
         )
         .await;
-        let materialized_view_status = read_materialized_view_status(self.attached_store())?;
+        // Capabilities and health vouch only for views that are current and
+        // on the chain WalletQuery reports.
+        let admitted = self.server_info_views().await;
+        let materialized_view_status =
+            read_materialized_view_status(self.attached_store())?.map(|status| {
+                reported_view_status(
+                    status,
+                    self.views().is_some(),
+                    admitted.is_some(),
+                    unix_millis_now(),
+                )
+            });
         let wallet = if self.wallet_channel.is_some() {
             self.wallet_capabilities
                 .current(async {
@@ -539,7 +614,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
                     service_version: env!("CARGO_PKG_VERSION").to_owned(),
                     build_git_commit: zinder_runtime::BUILD_GIT_COMMIT.to_owned(),
                     capabilities: self
-                        .capabilities_with_wallet(wallet.as_deref())
+                        .server_info_capabilities(wallet.as_deref(), admitted)
                         .into_iter()
                         .map(str::to_owned)
                         .collect(),
@@ -1631,6 +1706,19 @@ impl ExplorerQueryGrpcAdapter {
             })
     }
 
+    /// Returns the views `ServerInfo` may vouch for: current, and on the chain
+    /// WalletQuery reports. Without a WalletQuery endpoint no chain is
+    /// reported to admit them against.
+    async fn server_info_views(&self) -> Option<&MaterializedViewStore> {
+        let store = self.views()?;
+        let mut client = self.wallet_client("ServerInfo").await.ok()?;
+        let chain_epoch = resolve_chain_epoch(&mut client, None).await.ok()?;
+        views_on_reported_chain(store, &chain_epoch, &mut client)
+            .await
+            .ok()?
+            .then_some(store)
+    }
+
     /// Returns the attached view store, current or not.
     fn attached_store(&self) -> Option<&MaterializedViewStore> {
         self.materialized_views.get().map(|views| &views.store)
@@ -2501,6 +2589,41 @@ mod tests {
             .ok_or("withdrawn views must refuse the history")?;
         assert_eq!(refused.code(), tonic::Code::Unavailable);
         Ok(())
+    }
+
+    #[test]
+    fn server_info_reports_live_only_for_current_admitted_and_fresh_views() {
+        let now = 1_000_000;
+        let status = |health: MaterializedViewHealth, observed_at_millis| MaterializedViewStatus {
+            health: health as i32,
+            indexed_height: 7,
+            lag_blocks: 0,
+            observed_at_millis,
+        };
+        let reported = |health, observed_at, current, admitted| {
+            reported_view_status(status(health, observed_at), current, admitted, now).health
+        };
+        let live = MaterializedViewHealth::Live;
+        assert_eq!(reported(live, now, true, true), live as i32);
+        assert_eq!(
+            reported(live, now, false, true),
+            MaterializedViewHealth::Unspecified as i32,
+            "withdrawn views"
+        );
+        assert_eq!(
+            reported(live, now - 31_000, true, true),
+            MaterializedViewHealth::Unspecified as i32,
+            "a status the materializer stopped refreshing"
+        );
+        assert_eq!(
+            reported(live, now, true, false),
+            MaterializedViewHealth::CatchingUp as i32,
+            "views off the reported chain"
+        );
+        assert_eq!(
+            reported(MaterializedViewHealth::Paused, now, true, false),
+            MaterializedViewHealth::Paused as i32
+        );
     }
 
     #[test]
