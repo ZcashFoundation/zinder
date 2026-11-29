@@ -158,6 +158,15 @@ pub(super) fn write_fixture_dir(
     blocks: &[SourceBlock],
     activations: &NetworkUpgradeActivations,
 ) -> Result<()> {
+    write_fixture_dir_with_subtree_roots(directory, blocks, activations, SubtreeRootSet::default())
+}
+
+pub(super) fn write_fixture_dir_with_subtree_roots(
+    directory: &Path,
+    blocks: &[SourceBlock],
+    activations: &NetworkUpgradeActivations,
+    subtree_roots: SubtreeRootSet,
+) -> Result<()> {
     let first = blocks.first().ok_or_else(|| eyre!("empty blocks"))?;
     let last = blocks.last().ok_or_else(|| eyre!("empty blocks"))?;
     let descriptor = write_segment(directory, 0, blocks)?;
@@ -176,7 +185,7 @@ pub(super) fn write_fixture_dir(
         tip_hash_hex: hex::encode(last.hash.as_bytes()),
         network_upgrade_activations: regtest_activation_records(),
         segments: vec![descriptor],
-        subtree_roots: SubtreeRootSet::default(),
+        subtree_roots,
     }
     .write(directory)?;
     Ok(())

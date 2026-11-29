@@ -1660,8 +1660,10 @@ the build fixture and flags. It also refuses a schema that is not completed
 and validated, which includes a copy another attach run already used. It seeds the
 commitment trees from the tip fixture's authenticated predecessor checkpoint
 and requires the build's tip checkpoint to hold the same tree sizes and
-frontiers. It reloads the live-tail blocks, the unspent wallet outputs, and
-the row totals, and takes the next writer term. The final validation reads
+frontiers. It requires the build's stored subtree roots to be the first roots
+the tip fixture lists for each pool, and stores only the roots that complete
+after the build tip. It reloads the live-tail blocks, the unspent wallet
+outputs, and the row totals, and takes the next writer term. The final validation reads
 the whole chain on a fresh connection and requires its digest to equal the
 build fixture digest extended by the tip blocks. `configuration.run_kind` is
 `attach`, `attached_build` names the build, and
