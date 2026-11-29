@@ -1,10 +1,10 @@
 use std::{fs, io, path::Path};
 
-use rcgen::{CertifiedKey, generate_simple_self_signed};
+use rcgen::{CertifiedIssuer, CertifiedKey, KeyPair, generate_simple_self_signed};
 use rustls::{ClientConfig, RootCertStore, crypto::ring};
 use tokio::net::TcpStream;
 use tokio_rustls::{TlsConnector, client::TlsStream};
-use tonic::transport::{Certificate, ClientTlsConfig};
+use tonic::transport::{Certificate, ClientTlsConfig, Identity};
 
 use super::*;
 use crate::public_grpc_server::tls::{
@@ -16,18 +16,21 @@ fn leaf() -> Result<CertifiedKey<rcgen::KeyPair>> {
     Ok(generate_simple_self_signed(vec!["127.0.0.1".to_owned()])?)
 }
 
-pub(super) fn inline_tls(certified: &CertifiedKey<rcgen::KeyPair>) -> Result<PublicGrpcTls> {
-    let section = QueryTlsSection {
+fn inline_identity(certified: &CertifiedKey<KeyPair>) -> Result<QueryTlsSection> {
+    Ok(QueryTlsSection {
         cert_pem: Some(SecretInput::new(certified.cert.pem()).map_err(|error| eyre!(error))?),
         key_pem: Some(
             SecretInput::new(certified.signing_key.serialize_pem())
                 .map_err(|error| eyre!(error))?,
         ),
         ..QueryTlsSection::default()
-    };
+    })
+}
+
+pub(super) fn inline_tls(certified: &CertifiedKey<KeyPair>) -> Result<PublicGrpcTls> {
     Ok(PublicGrpcTls::resolve(
         "query",
-        section,
+        inline_identity(certified)?,
         ClientAddressSource::Connection,
     )?)
 }
@@ -202,11 +205,9 @@ async fn tls_reload_rejects_a_mismatch_and_keeps_an_open_stream_through_renewal(
     script.send_message(16).await?;
     assert!(within_wait_limit(response.message()).await??.is_some());
 
-    tokio::time::pause();
     fs::write(&cert, renewal.cert.pem())?;
-    tokio::time::advance(Duration::from_secs(60)).await;
+    advance_reload_timer().await;
     // Allow the reload worker to observe and reject the mismatched pair.
-    tokio::time::resume();
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(
         tls_channel(server.address, &renewal.cert, 64 * 1024)
@@ -216,9 +217,7 @@ async fn tls_reload_rejects_a_mismatch_and_keeps_an_open_stream_through_renewal(
     tls_channel(server.address, &existing.cert, 64 * 1024).await?;
 
     write_identity(&cert, &key, &renewal)?;
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(60)).await;
-    tokio::time::resume();
+    advance_reload_timer().await;
     let deadline = tokio::time::Instant::now() + WAIT_LIMIT;
     loop {
         if tls_channel(server.address, &renewal.cert, 64 * 1024)
@@ -233,6 +232,133 @@ async fn tls_reload_rejects_a_mismatch_and_keeps_an_open_stream_through_renewal(
     script.send_message(24).await?;
     script.finish().await?;
     assert_eq!(read_to_end(&mut response).await?, (1, Code::Ok));
+    server.server.abort();
+    Ok(())
+}
+
+fn client_issuer(name: &str) -> Result<CertifiedIssuer<'static, KeyPair>> {
+    let mut params = rcgen::CertificateParams::default();
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, name);
+    Ok(CertifiedIssuer::self_signed(params, KeyPair::generate()?)?)
+}
+
+fn serve_with_client_ca(identity: &CertifiedKey<KeyPair>, ca_path: &Path) -> Result<TestServer> {
+    let section = QueryTlsSection {
+        client_ca_path: Some(ca_path.to_owned()),
+        ..inline_identity(identity)?
+    };
+    serve(Bounds {
+        tls: Some(PublicGrpcTls::resolve(
+            "query",
+            section,
+            ClientAddressSource::Connection,
+        )?),
+        ..Bounds::default()
+    })
+}
+
+fn mtls_client(
+    address: SocketAddr,
+    server_cert: &rcgen::Certificate,
+    issuer: &CertifiedIssuer<'_, KeyPair>,
+) -> Result<Endpoint> {
+    let mut params = rcgen::CertificateParams::default();
+    params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+    let key = KeyPair::generate()?;
+    let cert = params.signed_by(&key, issuer)?;
+    let tls = ClientTlsConfig::new()
+        .ca_certificate(Certificate::from_pem(server_cert.pem()))
+        .identity(Identity::from_pem(cert.pem(), key.serialize_pem()));
+    Ok(Endpoint::new(format!("https://{address}"))?.tls_config(tls)?)
+}
+
+async fn authenticate_on_new_connection(client: &Endpoint) -> Result<()> {
+    let channel = client.connect().await?;
+    open_stream(&channel).await?;
+    Ok(())
+}
+
+async fn advance_reload_timer() {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::time::resume();
+}
+
+#[tokio::test]
+async fn tls_reload_replaces_the_trusted_client_ca() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ca_path = dir.path().join("client-ca.pem");
+    let original = client_issuer("original client CA")?;
+    let replacement = client_issuer("replacement client CA")?;
+    let identity = leaf()?;
+    fs::write(&ca_path, original.pem())?;
+    let server = serve_with_client_ca(&identity, &ca_path)?;
+    let old_client = mtls_client(server.address, &identity.cert, &original)?;
+    let new_client = mtls_client(server.address, &identity.cert, &replacement)?;
+    within_wait_limit(authenticate_on_new_connection(&old_client)).await??;
+    assert!(
+        within_wait_limit(authenticate_on_new_connection(&new_client))
+            .await?
+            .is_err()
+    );
+
+    fs::write(&ca_path, replacement.pem())?;
+    advance_reload_timer().await;
+    within_wait_limit(async {
+        while authenticate_on_new_connection(&new_client).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    assert!(
+        within_wait_limit(authenticate_on_new_connection(&old_client))
+            .await?
+            .is_err()
+    );
+    server.server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn tls_reload_logs_malformed_client_ca_and_keeps_previous_trust() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ca_path = dir.path().join("client-ca.pem");
+    let log = tempfile::NamedTempFile::new_in(dir.path())?;
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(log.reopen()?)
+            .finish(),
+    );
+    let original = client_issuer("trusted client CA")?;
+    let untrusted = client_issuer("untrusted client CA")?;
+    let identity = leaf()?;
+    fs::write(&ca_path, original.pem())?;
+    let server = serve_with_client_ca(&identity, &ca_path)?;
+    let trusted_client = mtls_client(server.address, &identity.cert, &original)?;
+    let untrusted_client = mtls_client(server.address, &identity.cert, &untrusted)?;
+    within_wait_limit(authenticate_on_new_connection(&trusted_client)).await??;
+
+    fs::write(
+        &ca_path,
+        "-----BEGIN CERTIFICATE-----\n!\n-----END CERTIFICATE-----\n",
+    )?;
+    advance_reload_timer().await;
+    wait_until("the malformed client CA reload is logged", || {
+        fs::read_to_string(log.path())
+            .is_ok_and(|contents| contents.contains("grpc_tls_reload_failed"))
+    })
+    .await?;
+    assert!(fs::read_to_string(log.path())?.contains("query.tls.client_ca_path"));
+    within_wait_limit(authenticate_on_new_connection(&trusted_client)).await??;
+    assert!(
+        within_wait_limit(authenticate_on_new_connection(&untrusted_client))
+            .await?
+            .is_err()
+    );
     server.server.abort();
     Ok(())
 }
