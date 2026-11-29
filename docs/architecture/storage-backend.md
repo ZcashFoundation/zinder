@@ -321,35 +321,53 @@ exceed its logical-byte limit is retried with half as many blocks.
 
 To become READY, the store replays from the canonical view it is given, which
 can be a secondary pinned at an older fence, and the current canonical writer
-admits the result. Before any step, the store adopts the writer's reorg window
-as its undo depth when that window is deeper, so the next append after READY
-fits the undo rows, and the writer retains the view's chain event. The store
-then advances to the view's settled tip, renewing that retention after each
-step. One more transition applies the unsettled blocks through the view's
-visible tip with their undo rows and records the view's epoch, tip, and chain
-event. When it retains the event, and again immediately before that write,
-the writer must record the same epoch, visible tip, settled tip, and sequence
-digest at that event. Following chains every later event from that tip and
-digest, so replacement history at the same position is refused while the store
-is still FENCED. Before the write the writer must also still retain the event
-and report the reorg window the store adopted, so following can resume with the
-undo rows the store holds. After the write, the retention is renewed once more;
-an expired or reclaimed lease cannot be renewed, so success proves the writer
-kept the event across the write, and a failure is reported as
-`ReadyHandoffRetentionLapsed` on a store that is already READY. The READY store
+admits the result. Before any step, the writer reports its reorg window and
+retains the view's chain event; the READY write records the deeper of that
+window and the store's undo depth, so the next append after READY fits the undo
+rows, and nothing records the new depth earlier. The store then advances to the
+view's settled tip, renewing that retention after each step. One more
+transition applies the unsettled blocks through the view's visible tip with
+their undo rows and records the view's epoch, tip, and chain event.
+
+When it retains the event, and again at final admission, the writer must record
+the same epoch, visible tip, settled tip, and sequence digest at that event.
+Following chains every later event from that tip and digest, so replacement
+history at the same position is refused while the store is still FENCED. Final
+admission also requires the writer to still retain the event and report the
+same reorg window. It runs after the READY batch is assembled and the control
+record is read, so only the synchronous write follows it, and its renewal must
+retain the event for at least `READY_HANDOFF_RETENTION_MARGIN` (five minutes).
+After the write, the retention is renewed once more. That renewal must succeed,
+and its lease-clock reading must precede the expiry that admission returned,
+which proves the writer retained the event across the write. The READY store
 then follows canonical events, and its evidence (projection digest and
 accumulator, row counts, UTXO summary, undo rows, and source position) equals a
 READY build at the same canonical fence. The RocksDB files themselves can
 differ.
 
-The caller's block and logical-byte limits bind that last transition and the
-undo-depth change too, including when either writes only the control record,
-and an invalid limit is refused before any write. An unsettled suffix longer
-than the block limit, or deeper than the undo depth the store can adopt, is
-refused before any step. A write whose readback does not confirm it fails with
-`PublicationUnconfirmed`: the store may already hold the new state, so the
-caller reopens it and inspects its control record before retrying, and a FENCED
-handle that saw such a failure refuses further use.
+A handoff ends in one of four outcomes:
+
+- **READY.** The store follows from the view's event, which the writer still
+  retains.
+- **Refused before the READY write.** The store is FENCED at the last completed
+  step, with the undo depth it had before the handoff. This covers every error
+  except the two below, including an unsettled suffix longer than the block
+  limit or deeper than the undo depth the READY write would record, both
+  refused before any step.
+- **`PublicationUnconfirmed`.** A write or its readback failed, so the store
+  may already hold the new state. The caller reopens it and inspects its
+  control record before retrying, and a FENCED handle that saw such a failure
+  refuses further use.
+- **`ReadyHandoffRetentionLapsed`.** The store is READY on disk, but retention
+  across the write is not proven. Following resumes from the event while the
+  writer still retains it; otherwise following reports an expired event cursor
+  and the projector rebuilds the wallet. A process paused between final
+  admission and the write for longer than the retention margin ends here,
+  because no check before the write can observe that pause.
+
+The caller's block and logical-byte limits bind every transition, including
+the READY write and a READY publication that writes only the control record,
+and an invalid limit is refused before any write.
 
 **Row digest.** The row accumulator is a 2,048-byte `LtHash16` accumulator
 over every row of the seven families (`WalletProjectionRowFamily` tags `1..=7`,

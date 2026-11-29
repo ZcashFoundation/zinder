@@ -177,27 +177,30 @@ pub enum RocksDbWalletError {
         "this FENCED wallet handle saw an unconfirmed publication and may lag the durable store; drop it and reopen the wallet store"
     )]
     FencedHandleStale,
-    /// The READY write landed, but the writer's retention of its event lapsed.
+    /// The READY write landed, but the writer's retention of its event may
+    /// have lapsed across the write.
+    ///
+    /// The store is READY on disk. Following resumes from its event when the
+    /// writer still retains it; otherwise following reports an expired event
+    /// cursor and the projector rebuilds the wallet.
     #[error(
-        "the wallet store is now READY, but the canonical writer's retention of its event could not be renewed after the READY write, so the writer may have pruned history the wallet follows from; reopen the store for following, and rebuild it if following reports an expired event cursor"
+        "the wallet store is now READY, but the canonical writer's retention of its event is not proven across the READY write: {reason}; the writer may have pruned history the wallet follows from, so reopen the store for following, and rebuild it if following reports an expired event cursor"
     )]
     ReadyHandoffRetentionLapsed {
-        /// Renewal failure observed after the READY write.
+        /// Why continuity across the write is not proven.
+        reason: &'static str,
+        /// Renewal failure observed after the READY write, if one occurred.
         #[source]
-        source: Box<Self>,
+        source: Option<Box<Self>>,
     },
     /// The current canonical writer did not admit a READY handoff.
-    #[error(
-        "the current canonical writer does not admit the READY handoff: {reason}; the wallet stays FENCED"
-    )]
+    #[error("the current canonical writer does not admit the READY handoff: {reason}")]
     ReadyHandoffNotAdmitted {
         /// Exact admission failure.
         reason: &'static str,
     },
     /// The current canonical writer refused to retain or renew the handoff's event.
-    #[error(
-        "the current canonical writer refused to retain the READY handoff's event; the wallet stays FENCED"
-    )]
+    #[error("the current canonical writer refused to retain or renew the READY handoff's event")]
     ReadyHandoffRetention {
         /// Canonical retention failure.
         #[source]
@@ -223,14 +226,16 @@ pub enum RocksDbWalletError {
         /// The caller's per-transition block limit.
         max_transition_blocks: u32,
     },
-    /// The canonical unsettled suffix exceeds the fenced wallet's undo depth.
+    /// The canonical unsettled suffix exceeds the undo depth a READY handoff
+    /// would record.
     #[error(
-        "the READY handoff needs undo rows for {unsettled_blocks} unsettled blocks, more than the wallet's supported reorg depth ({supported_reorg_depth}); raise it with RocksDbWalletFencedStore::raise_supported_reorg_depth, and the wallet stays FENCED meanwhile"
+        "the READY handoff needs undo rows for {unsettled_blocks} unsettled blocks, more than the undo depth it would record ({supported_reorg_depth}), the deeper of the writer's reorg window and the wallet's depth; raise the wallet's depth with RocksDbWalletFencedStore::raise_supported_reorg_depth, and the wallet stays FENCED meanwhile"
     )]
     ReadyHandoffExceedsUndoDepth {
         /// Blocks between the canonical settled and visible tips.
         unsettled_blocks: u32,
-        /// The wallet's recorded undo depth.
+        /// The deeper of the writer's reorg window and the wallet's recorded
+        /// undo depth.
         supported_reorg_depth: u32,
     },
     /// The canonical store does not attest a wallet's recorded settled fence.

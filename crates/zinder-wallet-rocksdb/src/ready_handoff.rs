@@ -11,6 +11,25 @@ use zinder_wallet_projection::WalletCanonicalSourceIdentity;
 
 use crate::RocksDbWalletError;
 
+/// Shortest time the writer must still retain the handoff's event when it
+/// admits the READY write.
+///
+/// The margin covers the synchronous READY write and its confirming readback.
+/// A clock check cannot cover a process paused between admission and the
+/// write for longer than the margin: the store then becomes READY while the
+/// writer may already have pruned the event, and following reports an expired
+/// event cursor, after which the projector rebuilds the wallet.
+pub const READY_HANDOFF_RETENTION_MARGIN: Duration = Duration::from_mins(5);
+
+/// One renewal of the handoff's retention, read from the writer's lease clock.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WalletRetentionRenewal {
+    /// Lease-clock reading at which the writer renewed the retention.
+    pub renewed_at: UnixTimestampMillis,
+    /// Lease-clock time until which the writer now retains the event.
+    pub retained_until: UnixTimestampMillis,
+}
+
 /// The current canonical writer's authority over one READY handoff.
 ///
 /// [`crate::RocksDbWalletFencedStore::advance_to_ready`] replays rows from the
@@ -20,18 +39,22 @@ use crate::RocksDbWalletError;
 /// authority speaks for the current writer:
 ///
 /// 1. Before any step, [`Self::reorg_window_blocks`] supplies the writer's
-///    effective reorg window, which the wallet adopts as its undo depth.
+///    effective reorg window. The READY write records the deeper of that
+///    window and the store's depth as the wallet's undo depth.
 /// 2. [`Self::retain_event`] makes the writer retain the canonical event the
 ///    handoff will publish.
 /// 3. [`Self::renew_retention`] runs after every settled step.
-/// 4. [`Self::admit_ready`] runs immediately before the READY write and must
-///    prove that the writer still admits that event.
+/// 4. Once the READY write is assembled, [`Self::admit_ready`] must prove
+///    that the writer still admits that event, and its renewal must retain
+///    the event for at least [`READY_HANDOFF_RETENTION_MARGIN`]. The write
+///    follows immediately.
 /// 5. [`Self::renew_retention`] runs once more after the READY write. It must
-///    fail when the retention lapsed or was replaced since the last renewal,
-///    so its success proves the writer kept the event across the write.
+///    succeed, and its lease-clock reading must precede the expiry that
+///    admission returned, which proves the retention was continuous across
+///    the write.
 ///
-/// Any refusal leaves the wallet FENCED. The retention stays held after the
-/// handoff; the caller releases it or keeps it as following's retention.
+/// The retention stays held after the handoff; the caller releases it or
+/// keeps it as following's retention.
 pub trait WalletReadyHandoffAuthority {
     /// Returns the current writer's effective reorg window in blocks.
     fn reorg_window_blocks(&mut self) -> Result<u32, RocksDbWalletError>;
@@ -47,19 +70,20 @@ pub trait WalletReadyHandoffAuthority {
     ///
     /// Renewal fails when that retention expired or was replaced since it was
     /// last acquired or renewed.
-    fn renew_retention(&mut self) -> Result<(), RocksDbWalletError>;
+    fn renew_retention(&mut self) -> Result<WalletRetentionRenewal, RocksDbWalletError>;
 
-    /// Proves that the current writer still admits `source`'s event.
+    /// Proves that the current writer still admits `source`'s event and
+    /// renews its retention as the last step.
     ///
     /// The writer must be on `network`, still retain the event, report the
-    /// reorg window the wallet adopted, and record the same epoch, visible
+    /// reorg window the wallet adopts, and record the same epoch, visible
     /// tip, settled tip, and sequence digest at that event, so following can
     /// resume from it with the undo rows the wallet holds.
     fn admit_ready(
         &mut self,
         network: Network,
         source: WalletCanonicalSourceIdentity,
-    ) -> Result<(), RocksDbWalletError>;
+    ) -> Result<WalletRetentionRenewal, RocksDbWalletError>;
 }
 
 /// Handoff authority backed by the in-process canonical primary.
@@ -70,15 +94,17 @@ pub struct RocksDbCanonicalHandoffAuthority<'writer> {
     writer: &'writer RocksDbCanonicalStore,
     lease_id: ProjectionBuildLeaseId,
     lease_duration: Duration,
+    lease_clock: Box<dyn Fn() -> UnixTimestampMillis + 'writer>,
     retained: Option<(WalletCanonicalSourceIdentity, ProjectionBuildLease)>,
     reported_window: Option<u32>,
 }
 
 impl<'writer> RocksDbCanonicalHandoffAuthority<'writer> {
     /// Creates an authority that retains events under `lease_id` for
-    /// `lease_duration` past each acquisition or renewal.
+    /// `lease_duration` past each acquisition or renewal, reading lease time
+    /// from the system clock.
     #[must_use]
-    pub const fn new(
+    pub fn new(
         writer: &'writer RocksDbCanonicalStore,
         lease_id: ProjectionBuildLeaseId,
         lease_duration: Duration,
@@ -87,9 +113,24 @@ impl<'writer> RocksDbCanonicalHandoffAuthority<'writer> {
             writer,
             lease_id,
             lease_duration,
+            lease_clock: Box::new(UnixTimestampMillis::now),
             retained: None,
             reported_window: None,
         }
+    }
+
+    /// Reads lease time from `lease_clock` instead of the system clock.
+    ///
+    /// The writer compares lease expiries with the readings the authority
+    /// supplies, so `lease_clock` must agree with the clock every other
+    /// lease holder and pruner on that writer uses.
+    #[must_use]
+    pub fn with_lease_clock(
+        mut self,
+        lease_clock: impl Fn() -> UnixTimestampMillis + 'writer,
+    ) -> Self {
+        self.lease_clock = Box::new(lease_clock);
+        self
     }
 
     /// Returns the retention lease the authority holds, if it retained an event.
@@ -221,7 +262,7 @@ impl WalletReadyHandoffAuthority for RocksDbCanonicalHandoffAuthority<'_> {
             CanonicalEventCursor::at(position.event_sequence)
                 .map_err(|source| RocksDbWalletError::ReadyHandoffRetention { source })?,
         );
-        let now = UnixTimestampMillis::now();
+        let now = (self.lease_clock)();
         let lease = self
             .writer
             .acquire_projection_build_lease(
@@ -240,13 +281,13 @@ impl WalletReadyHandoffAuthority for RocksDbCanonicalHandoffAuthority<'_> {
         Ok(())
     }
 
-    fn renew_retention(&mut self) -> Result<(), RocksDbWalletError> {
+    fn renew_retention(&mut self) -> Result<WalletRetentionRenewal, RocksDbWalletError> {
         let Some((source, lease)) = self.retained else {
             return Err(RocksDbWalletError::ReadyHandoffNotAdmitted {
                 reason: "the handoff renewed a retention it never acquired",
             });
         };
-        let now = UnixTimestampMillis::now();
+        let now = (self.lease_clock)();
         let renewed = self
             .writer
             .renew_projection_build_lease(
@@ -256,21 +297,24 @@ impl WalletReadyHandoffAuthority for RocksDbCanonicalHandoffAuthority<'_> {
             )
             .map_err(|source| RocksDbWalletError::ReadyHandoffRetention { source })?;
         self.retained = Some((source, renewed));
-        Ok(())
+        Ok(WalletRetentionRenewal {
+            renewed_at: now,
+            retained_until: renewed.expires_at(),
+        })
     }
 
     fn admit_ready(
         &mut self,
         network: Network,
         source: WalletCanonicalSourceIdentity,
-    ) -> Result<(), RocksDbWalletError> {
+    ) -> Result<WalletRetentionRenewal, RocksDbWalletError> {
         self.require_network(network)?;
         if self.retained.map(|(retained, _)| retained) != Some(source) {
             return Err(RocksDbWalletError::ReadyHandoffNotAdmitted {
                 reason: "the handoff's event differs from the event the writer retains",
             });
         }
-        // The wallet adopted the reported window as its undo depth.
+        // The READY write records the reported window as the undo depth.
         if self
             .reported_window
             .is_some_and(|window| window != self.writer.reorg_policy().reorg_window_blocks())
@@ -279,9 +323,9 @@ impl WalletReadyHandoffAuthority for RocksDbCanonicalHandoffAuthority<'_> {
                 reason: "the current writer's reorg window changed during the handoff",
             });
         }
+        self.require_position(source)?;
         // Renewal re-validates on the live writer that the anchored event is
         // still retained and still produces the anchored epoch.
-        self.renew_retention()?;
-        self.require_position(source)
+        self.renew_retention()
     }
 }

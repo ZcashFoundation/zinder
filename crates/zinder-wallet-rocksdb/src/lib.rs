@@ -34,7 +34,10 @@ pub use build::{
 pub use error::RocksDbWalletError;
 pub use fenced::{RocksDbWalletFencedStore, WalletFenceAdvanceOptions};
 pub use projection_load::address_transaction_sort_memory_bytes;
-pub use ready_handoff::{RocksDbCanonicalHandoffAuthority, WalletReadyHandoffAuthority};
+pub use ready_handoff::{
+    READY_HANDOFF_RETENTION_MARGIN, RocksDbCanonicalHandoffAuthority, WalletReadyHandoffAuthority,
+    WalletRetentionRenewal,
+};
 pub use secondary::{RocksDbWalletSecondary, WalletPrimaryState, WalletSecondaryCatchupOutcome};
 pub use store::{
     RocksDbWalletBuildStore, RocksDbWalletFollowingStore, RocksDbWalletStore,
