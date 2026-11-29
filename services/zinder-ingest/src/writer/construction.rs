@@ -1389,39 +1389,65 @@ struct BlockLoaderStageTimers {
     receive_wait: Histogram,
     commitment_extract: Histogram,
     tree_hashing_append: Histogram,
-    tree_append_sapling: Histogram,
-    tree_append_orchard: Histogram,
-    tree_append_ironwood: Histogram,
+    pool_append: PoolStageTimers,
     position: Histogram,
     tree_hashing_checkpoint: Histogram,
+    pool_checkpoint: PoolStageTimers,
 }
 
 impl BlockLoaderStageTimers {
     fn register() -> Self {
         let stage = |stage: &'static str| metrics::histogram!(BLOCK_LOAD_STAGE_DURATION_METRIC, "stage" => stage);
-        let pool_timer = |pool: &'static str| metrics::histogram!(TREE_APPEND_POOL_DURATION_METRIC, "pool" => pool);
         Self {
             receive_wait: stage("receive_wait"),
             commitment_extract: stage("commitment_extract"),
             tree_hashing_append: stage("tree_hashing_append"),
-            tree_append_sapling: pool_timer("sapling"),
-            tree_append_orchard: pool_timer("orchard"),
-            tree_append_ironwood: pool_timer("ironwood"),
+            pool_append: PoolStageTimers::register(TREE_APPEND_POOL_DURATION_METRIC),
             position: stage("position"),
             tree_hashing_checkpoint: stage("tree_hashing_checkpoint"),
+            pool_checkpoint: PoolStageTimers::register(
+                "zinder_ingest_canonical_tree_checkpoint_duration_seconds",
+            ),
         }
     }
 
     fn record_pool_append_durations(&self, durations: BatchPoolAppendDurations) {
         if let Some(sapling) = durations.sapling {
-            self.tree_append_sapling.record(sapling);
+            self.pool_append.sapling.record(sapling);
         }
         if let Some(orchard) = durations.orchard {
-            self.tree_append_orchard.record(orchard);
+            self.pool_append.orchard.record(orchard);
         }
         if let Some(ironwood) = durations.ironwood {
-            self.tree_append_ironwood.record(ironwood);
+            self.pool_append.ironwood.record(ironwood);
         }
+    }
+}
+
+struct PoolStageTimers {
+    sapling: Histogram,
+    orchard: Histogram,
+    ironwood: Histogram,
+}
+
+impl PoolStageTimers {
+    fn register(metric: &'static str) -> Self {
+        let pool = |pool| metrics::histogram!(metric, "pool" => pool);
+        Self {
+            sapling: pool("sapling"),
+            orchard: pool("orchard"),
+            ironwood: pool("ironwood"),
+        }
+    }
+
+    fn record(&self, pool: ShieldedProtocol, duration: std::time::Duration) {
+        match pool {
+            ShieldedProtocol::Sapling => &self.sapling,
+            ShieldedProtocol::Orchard => &self.orchard,
+            ShieldedProtocol::Ironwood => &self.ironwood,
+            _ => return,
+        }
+        .record(duration);
     }
 }
 
@@ -1722,7 +1748,9 @@ impl CanonicalBuildBlockReceiver {
         let tree_state_checkpoint = checkpoint_required
             .then(|| {
                 self.commitment_tree_accumulator
-                    .cross_checked_frontiers()
+                    .cross_checked_frontiers_observed(|pool, duration| {
+                        self.stage_timers.pool_checkpoint.record(pool, duration);
+                    })
                     .map(|frontiers| {
                         CommitmentTreeCheckpoint::new(
                             BlockId::new(height, block_hash),
@@ -1833,14 +1861,18 @@ impl CanonicalBuildBlockReceiver {
             };
         }
         let started_at = Instant::now();
-        let batch_frontiers = self.tree_hashers.as_ref().map_or_else(
-            || CommitmentTreeSnapshot::cross_checked_frontiers_batch(&snapshot_refs),
-            |tree_hashers| {
-                tree_hashers.install(|| {
-                    CommitmentTreeSnapshot::cross_checked_frontiers_batch(&snapshot_refs)
-                })
-            },
-        );
+        let cross_check = || {
+            CommitmentTreeSnapshot::cross_checked_frontiers_batch_observed(
+                &snapshot_refs,
+                |pool, duration| self.stage_timers.pool_checkpoint.record(pool, duration),
+            )
+        };
+        let batch_frontiers = self
+            .tree_hashers
+            .as_ref()
+            .map_or_else(cross_check, |tree_hashers| {
+                tree_hashers.install(cross_check)
+            });
         self.stage_timers
             .tree_hashing_checkpoint
             .record(started_at.elapsed());
@@ -1990,7 +2022,9 @@ impl CanonicalBuildBlockReceiver {
         let tree_state_checkpoint = checkpoint_required
             .then(|| {
                 self.commitment_tree_accumulator
-                    .cross_checked_frontiers()
+                    .cross_checked_frontiers_observed(|pool, duration| {
+                        self.stage_timers.pool_checkpoint.record(pool, duration);
+                    })
                     .map(|frontiers| {
                         CommitmentTreeCheckpoint::new(
                             BlockId::new(height, block_hash),
@@ -2031,22 +2065,18 @@ impl CanonicalBuildBlockReceiver {
     ) -> Result<(), CanonicalConstructionError> {
         let started_at = Instant::now();
         let accumulator = &mut self.commitment_tree_accumulator;
-        let parallel_append = should_parallelize_append(commitments);
+        let block = BlockCommitmentBatchInput {
+            block_height: height,
+            sapling_cmus: &commitments.sapling,
+            orchard_cmxs: &commitments.orchard,
+            ironwood_cmxs: &commitments.ironwood,
+        };
+        let pool_append = &self.stage_timers.pool_append;
+        let observe = |pool, duration| pool_append.record(pool, duration);
         match &self.tree_hashers {
-            Some(tree_hashers) if parallel_append => tree_hashers.install(|| {
-                accumulator.append_block_commitments_in_parallel(
-                    height,
-                    &commitments.sapling,
-                    &commitments.orchard,
-                    &commitments.ironwood,
-                )
-            }),
-            Some(_) | None => accumulator.append_block_commitments(
-                height,
-                &commitments.sapling,
-                &commitments.orchard,
-                &commitments.ironwood,
-            ),
+            Some(tree_hashers) if should_parallelize_append(commitments) => tree_hashers
+                .install(|| accumulator.append_block_commitments_observed(block, true, observe)),
+            Some(_) | None => accumulator.append_block_commitments_observed(block, false, observe),
         }
         .map_err(|source| CanonicalConstructionError::CommitmentTreeState { height, source })?;
         self.derived_subtree_roots.extend(

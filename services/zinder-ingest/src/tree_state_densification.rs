@@ -43,6 +43,8 @@ use crate::{
     writer::control::CanonicalControlHandle,
 };
 
+const COVERAGE_COMPLETE_METRIC: &str = "zinder_ingest_tree_state_densification_complete";
+
 /// Default number of strides replayed at once.
 pub const DEFAULT_TREE_STATE_DENSIFICATION_WORKERS: u32 = 2;
 /// Default average ceiling on stored blocks the pass replays per second.
@@ -216,6 +218,8 @@ async fn run_tree_state_densification<Writer: TreeStateStrideWriter>(
         );
         return;
     }
+    let coverage_complete = metrics::gauge!(COVERAGE_COMPLETE_METRIC);
+    coverage_complete.set(0.0);
     let Some(secondary) = BackgroundSecondary {
         canonical_primary_path: &context.canonical_primary_path,
         secondary_path: &context.secondary_path,
@@ -241,7 +245,12 @@ async fn run_tree_state_densification<Writer: TreeStateStrideWriter>(
         max_blocks_per_second = context.config.max_blocks_per_second.get(),
         "tree-state densification started"
     );
-    let mut pass = DensificationPass::resume(Arc::new(RwLock::new(secondary)), &context).await;
+    let mut pass = DensificationPass::resume(
+        Arc::new(RwLock::new(secondary)),
+        &context,
+        coverage_complete,
+    )
+    .await;
     loop {
         if wait_until_historical_work_or_cancelled(&context.gate, &cancel).await {
             return;
@@ -249,8 +258,8 @@ async fn run_tree_state_densification<Writer: TreeStateStrideWriter>(
         let pause = match pass.step(&context.writer, &cancel).await {
             Ok(StepOutcome::Progressed) => continue,
             Ok(StepOutcome::Cancelled) => return,
-            Ok(StepOutcome::CaughtUp) => {
-                pass.log_caught_up();
+            Ok(StepOutcome::CaughtUp(settled_tip)) => {
+                pass.record_coverage(settled_tip);
                 CAUGHT_UP_POLL_INTERVAL
             }
             Err(reason) => {
@@ -274,7 +283,7 @@ async fn run_tree_state_densification<Writer: TreeStateStrideWriter>(
 
 enum StepOutcome {
     Progressed,
-    CaughtUp,
+    CaughtUp(BlockHeight),
     Cancelled,
 }
 
@@ -294,8 +303,8 @@ struct DensificationPass {
     queue: VecDeque<TreeStateStride>,
     /// Height the next scan chunk starts from.
     scan_from: BlockHeight,
-    /// Whether the last scan chunk reached the first unsettled stride.
-    scan_reached_unsettled: bool,
+    /// Settled tip observed when the scan reached the first unsettled stride.
+    scanned_settled_tip: Option<BlockHeight>,
     /// Height of the history predecessor, below every stride end.
     predecessor_height: BlockHeight,
     /// Lowest seed of a stride skipped as an integrity failure in this run.
@@ -303,6 +312,7 @@ struct DensificationPass {
     /// Height the watermark file records for this run's selection.
     watermark: Option<BlockHeight>,
     last_watermark_write: Instant,
+    coverage_complete: metrics::Gauge,
     caught_up_logged: bool,
 }
 
@@ -311,6 +321,7 @@ impl DensificationPass {
     async fn resume<Writer: TreeStateStrideWriter>(
         secondary: Arc<RwLock<RocksDbCanonicalSecondary>>,
         context: &TreeStateDensificationContext<Writer>,
+        coverage_complete: metrics::Gauge,
     ) -> Self {
         let predecessor_height = secondary
             .read()
@@ -355,11 +366,12 @@ impl DensificationPass {
             watermark_file,
             queue: VecDeque::new(),
             scan_from: watermark.unwrap_or(BlockHeight::new(0)),
-            scan_reached_unsettled: false,
+            scanned_settled_tip: None,
             predecessor_height,
             damaged_floor: None,
             watermark,
             last_watermark_write: Instant::now(),
+            coverage_complete,
             caught_up_logged: false,
         }
     }
@@ -372,10 +384,9 @@ impl DensificationPass {
         cancel: &CancellationToken,
     ) -> Result<StepOutcome, String> {
         if self.queue.is_empty() {
-            if self.scan_reached_unsettled {
-                self.scan_reached_unsettled = false;
+            if let Some(settled_tip) = self.scanned_settled_tip.take() {
                 self.record_watermark(true).await;
-                return Ok(StepOutcome::CaughtUp);
+                return Ok(StepOutcome::CaughtUp(settled_tip));
             }
             let reads = match self.scan_chunk().await {
                 Ok(reads) => reads,
@@ -397,7 +408,6 @@ impl DensificationPass {
             }
             return Ok(StepOutcome::Progressed);
         }
-        self.caught_up_logged = false;
         let workers = usize::try_from(self.config.workers.get()).unwrap_or(usize::MAX);
         let batch = self
             .queue
@@ -450,21 +460,30 @@ impl DensificationPass {
         let selection = self.config.selection;
         let from = self.scan_from;
         let read_budget = NonZeroU32::new(SCAN_CHUNK_READS).unwrap_or(NonZeroU32::MIN);
-        let scan = tokio::task::spawn_blocking(move || {
+        let (scan, settled_tip) = tokio::task::spawn_blocking(move || {
             secondary.write().try_catch_up()?;
-            secondary
-                .read()
-                .scan_tree_state_strides(from, selection, read_budget)
+            let admitted = secondary.read();
+            let scan = admitted.scan_tree_state_strides(from, selection, read_budget)?;
+            let settled_tip = admitted
+                .ready_evidence()
+                .sequence_checkpoint
+                .through()
+                .height;
+            Ok::<_, CanonicalStoreError>((scan, settled_tip))
         })
         .await
         .map_err(|error| error.to_string())?
         .map_err(|error| error.to_string())?;
+        if !scan.incomplete.is_empty() || !scan.damaged.is_empty() {
+            self.coverage_complete.set(0.0);
+            self.caught_up_logged = false;
+        }
         for (stride, reason) in &scan.damaged {
             self.record_damaged(*stride, reason);
         }
         self.queue.extend(scan.incomplete);
         self.scan_from = scan.next_from;
-        self.scan_reached_unsettled = scan.reached_unsettled;
+        self.scanned_settled_tip = scan.reached_unsettled.then_some(settled_tip);
         record_remaining(self.queue.len());
         Ok(scan.reads)
     }
@@ -625,17 +644,38 @@ impl DensificationPass {
         }
     }
 
-    fn log_caught_up(&mut self) {
-        if self.caught_up_logged {
+    fn record_coverage(&mut self, settled_tip: BlockHeight) {
+        let covered = settled_strides_covered(
+            self.predecessor_height,
+            self.scan_from,
+            self.damaged_floor,
+            self.watermark,
+        );
+        self.coverage_complete.set(f64::from(u8::from(covered)));
+        if !covered || self.caught_up_logged {
             return;
         }
         self.caught_up_logged = true;
         tracing::info!(
             target: "zinder::ingest",
             event = "tree_state_densification_caught_up",
+            selection = ?self.config.selection,
+            through_height = self.scan_from.value(),
+            settled_tip_height = settled_tip.value(),
             "every settled stride holds the selected tree-state checkpoints"
         );
     }
+}
+
+fn settled_strides_covered(
+    predecessor: BlockHeight,
+    scanned_through: BlockHeight,
+    damaged_floor: Option<BlockHeight>,
+    watermark: Option<BlockHeight>,
+) -> bool {
+    damaged_floor.is_none()
+        && (scanned_through == predecessor
+            || watermark.is_some_and(|height| height >= scanned_through))
 }
 
 /// The pass's progress file inside the canonical store directory.
@@ -794,6 +834,38 @@ fn record_integrity_failure(seed_height: BlockHeight, end_height: BlockHeight, r
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coverage_requires_a_durable_watermark_and_no_damaged_stride() {
+        let predecessor = BlockHeight::new(5);
+        let first_end = BlockHeight::new(TREE_STATE_CHECKPOINT_STRIDE);
+        let second_end = BlockHeight::new(2 * TREE_STATE_CHECKPOINT_STRIDE);
+        assert!(settled_strides_covered(
+            predecessor,
+            predecessor,
+            None,
+            None
+        ));
+        assert!(!settled_strides_covered(predecessor, first_end, None, None));
+        assert!(settled_strides_covered(
+            predecessor,
+            first_end,
+            None,
+            Some(first_end)
+        ));
+        assert!(!settled_strides_covered(
+            predecessor,
+            second_end,
+            None,
+            Some(first_end)
+        ));
+        assert!(!settled_strides_covered(
+            predecessor,
+            second_end,
+            Some(first_end),
+            Some(first_end)
+        ));
+    }
 
     #[test]
     fn a_failed_scan_is_charged_the_worst_case_reads_of_a_mixed_density_chunk() {

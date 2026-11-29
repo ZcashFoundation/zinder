@@ -286,6 +286,11 @@ fn print_config(cli: Cli) -> ExitCode {
 }
 
 async fn run_projector(cli: Cli) -> Result<(), ProjectorError> {
+    tracing::info!(
+        target: "zinder::projector",
+        event = "wallet_projector_started",
+        "starting wallet projector"
+    );
     let load_config = StartupPhase::LoadConfig.start();
     let config_path = cli.config_path.clone();
     let mut config = match config::load_projector_config(config_path, cli.into()) {
@@ -627,7 +632,17 @@ async fn project_wallet(
             build_options,
             wallet_lease_execution,
             &mut heartbeat,
-        );
+        )
+        .inspect(|outcome| {
+            let position = outcome.report.source_position;
+            tracing::info!(
+                target: "zinder::projector",
+                event = "wallet_projection_ready_published",
+                height = position.tip.height.value(),
+                event_sequence = position.event_sequence,
+                "published the wallet projection as READY"
+            );
+        });
         let build_outcome = match build_outcome {
             Err(zinder_wallet_rocksdb::RocksDbWalletError::ProjectionBuildCancelled)
                 if shutdown_at_heartbeat => Ok(None),

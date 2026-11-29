@@ -334,6 +334,11 @@ async fn run_ingest(
     config_path: Option<PathBuf>,
     overrides: IngestConfigOverrides,
 ) -> Result<(), IngestConfigError> {
+    tracing::info!(
+        target: "zinder::ingest",
+        event = "ingest_started",
+        "starting ingest"
+    );
     let load_config_phase = StartupPhase::LoadConfig.start();
     let command_config = config::load_ingest_config(config_path, overrides)?;
     load_config_phase.complete();
