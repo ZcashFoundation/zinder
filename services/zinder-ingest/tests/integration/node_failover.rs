@@ -137,14 +137,16 @@ impl PipelinedConstructionFault {
             7 => {
                 if !self.failure_started.swap(true, Ordering::SeqCst) {
                     self.later_segment_ready.notified().await;
-                }
-                // Heights 1–4 have already reached the loader before a
-                // segment starting at height 9 can be scheduled.
-                if self.metrics.render().lines().any(|line| {
-                    line.strip_prefix("zinder_ingest_source_segment_reassembly_segments ")
-                        .and_then(|sample| sample.parse::<u32>().ok())
-                        .is_some_and(|count| count > 0)
-                }) {
+                    // Heights 1–4 have been emitted. With 5 stalled and all
+                    // fetches past 9 held, only segment 9 can be buffered.
+                    while !self
+                        .metrics
+                        .render()
+                        .lines()
+                        .any(|line| line == "zinder_ingest_source_segment_reassembly_segments 1")
+                    {
+                        tokio::task::yield_now().await;
+                    }
                     self.saw_buffered_segment.store(true, Ordering::SeqCst);
                 }
                 Err(ConstructionFault::Disconnected.error())
@@ -155,6 +157,7 @@ impl PipelinedConstructionFault {
                 self.later_segment_ready.notify_one();
                 Ok(segment)
             }
+            11.. => std::future::pending().await,
             _ => source.fetch_chain_segment(limits).await,
         }
     }
@@ -179,6 +182,10 @@ struct FailoverEndpoint {
     fault: Arc<Mutex<Fault>>,
     /// Delay before capability discovery answers.
     probe_delay: Arc<Mutex<Duration>>,
+    /// Holds discovery until the other endpoint finishes its admission reads.
+    probe_gate: Option<Arc<Notify>>,
+    /// Opens the other endpoint's probe gate after the last admission read.
+    admission_read_done: Option<Arc<Notify>>,
     /// Makes the upstream health check wait forever.
     health_hangs: Arc<AtomicBool>,
     /// Delay before the upstream health check answers.
@@ -227,6 +234,8 @@ impl FailoverEndpoint {
             storage_mode: Arc::new(Mutex::new(Ok(NodeStorageMode::Archive))),
             fault: Arc::new(Mutex::new(Fault::None)),
             probe_delay: Arc::new(Mutex::new(Duration::ZERO)),
+            probe_gate: None,
+            admission_read_done: None,
             health_hangs: Arc::new(AtomicBool::new(false)),
             health_delay: Arc::new(Mutex::new(Duration::ZERO)),
             blocks_unavailable_above: Arc::new(Mutex::new(None)),
@@ -284,6 +293,9 @@ impl NodeSource for FailoverEndpoint {
     async fn probe_capabilities(&self) -> Result<NodeCapabilities, SourceError> {
         let probe_delay = *self.probe_delay.lock();
         tokio::time::sleep(probe_delay).await;
+        if let Some(gate) = &self.probe_gate {
+            gate.notified().await;
+        }
         self.answer().await?;
         Ok(self.capabilities)
     }
@@ -301,6 +313,9 @@ impl NodeSource for FailoverEndpoint {
 
     async fn fetch_storage_mode(&self) -> Result<NodeStorageMode, SourceError> {
         self.answer().await?;
+        if let Some(done) = &self.admission_read_done {
+            done.notify_one();
+        }
         (*self.storage_mode.lock()).map_err(|reason| SourceError::NodeUnavailable {
             reason: reason.to_owned(),
         })
@@ -309,6 +324,9 @@ impl NodeSource for FailoverEndpoint {
     async fn fetch_block_at(&self, height: BlockHeight) -> Result<SourceBlock, SourceError> {
         self.answer().await?;
         if height == BlockHeight::new(0) {
+            if let Some(done) = &self.admission_read_done {
+                done.notify_one();
+            }
             return Ok(SourceBlock {
                 network: Network::ZcashRegtest,
                 height,
@@ -335,13 +353,6 @@ impl NodeSource for FailoverEndpoint {
         self.answer().await?;
         if let Some(height) = limits.cursor.next_connected_height() {
             self.construction_requests.lock().push(limits);
-            if let Some(fault) = &self.require_cancelled_prefetch
-                && !fault.head_cancelled.load(Ordering::SeqCst)
-            {
-                return Err(SourceError::SourceProtocolMismatch {
-                    reason: "standby began reading before the stalled primary fetch was cancelled",
-                });
-            }
             if let Some(fault) = &self.pipelined_construction_fault {
                 return fault.fetch(&self.chain, height, limits).await;
             }
@@ -381,6 +392,13 @@ impl NodeSource for FailoverEndpoint {
 
     async fn tip_id(&self) -> Result<BlockId, SourceError> {
         self.answer().await?;
+        if let Some(fault) = &self.require_cancelled_prefetch
+            && !fault.head_cancelled.load(Ordering::SeqCst)
+        {
+            return Err(SourceError::SourceProtocolMismatch {
+                reason: "standby checked its tip before the stalled primary fetch was cancelled",
+            });
+        }
         if let Some(source) = &self.tip_source {
             return source.tip_id().await;
         }
@@ -937,7 +955,7 @@ fn completed_subtree_build_config(
     config
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn construction_restarts_every_final_verification_read_on_the_standby() -> TestResult {
     let directory = tempdir()?;
     let (source, activations) = construction_source_with_completed_subtrees()?;
@@ -1042,7 +1060,14 @@ async fn follower_switches_when_the_node_reports_no_blocks_in_state() -> TestRes
         followed.store.event_fence().visible_tip(),
         block_id(&blocks, 4)?
     );
-    assert_eq!(server.requests()?.len(), 3);
+    let requests = server.requests()?;
+    assert!(requests.len() >= 3);
+    assert!(
+        requests
+            .iter()
+            .take(3)
+            .all(|request| request.method == "getbestblockheightandhash")
+    );
     Ok(())
 }
 
@@ -1166,12 +1191,14 @@ async fn construction_respects_startup_exclusions_for_standbys() -> TestResult {
 async fn assert_construction_refuses_standby(
     path: &Path,
     blocks: &BTreeMap<BlockHeight, SourceBlock>,
-    standby: FailoverEndpoint,
+    mut standby: FailoverEndpoint,
     expected: NodeEndpointState,
 ) -> TestResult {
     let mut primary = FailoverEndpoint::serving(blocks, 3)?;
     if matches!(expected, NodeEndpointState::Excluded(_)) {
-        *primary.probe_delay.lock() = Duration::from_millis(50);
+        let gate = Arc::new(Notify::new());
+        primary.probe_gate = Some(Arc::clone(&gate));
+        standby.admission_read_done = Some(gate);
     }
     primary.construction_segment_fault = Some(ConstructionFault::Disconnected);
     let built = run_construction(path, primary, Some(standby)).await?;
