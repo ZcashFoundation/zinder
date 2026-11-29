@@ -472,8 +472,13 @@ The follower switches after either:
   `node_unreachable` or `stream_disconnected`;
 - 300 seconds of the active endpoint reporting not ready.
 
-Other failure classes, such as a malformed response, never switch, because
-switching would hide the problem behind whichever node answers. A node that
+Other failure classes, such as a malformed response to a strict chain read
+([Node source boundary](node-source-boundary.md) lists them), never switch,
+because switching would hide the problem behind whichever node answers. The
+storage-mode sample before each commit reads `getblockchaininfo` leniently:
+a reply it cannot read is a `node_unreachable` failure that counts toward a
+switch, while a readable reply with an unverifiable horizon or no storage
+mode holds ingest instead. A node that
 refuses calls with HTTP 429 (`node_rate_limited`) is up, so the follower backs
 off and retries it instead. The follower
 tries standbys that hold ingest's tip first, in list order, then standbys on
