@@ -7,7 +7,7 @@ On an empty store, `zinder-ingest` builds the canonical store from genesis (or a
 ## Before you start
 
 - Your node is an archive Zebra 7.1.0 or non-fast-sync Zakura 1.8.6 on the target network and is fully synced.
-- `storage.path` and `wallet.path` (or `--data-dir` / `storage.data_dir`) are empty or absent.
+- `storage.path` (or `--data-dir` / `storage.data_dir`) is empty or absent, and `wallet.path` does not exist. The projector opens any existing `wallet.path`, even an empty directory, as a wallet store.
 - `ZINDER_PROJECTOR__BUILD_OWNER_HEX` (`projector.build_owner_hex`) is fixed across restarts (under `zinder serve` / unified `zinder`, omitting it auto-generates and persists `<wallet_path>.build-owner` automatically).
 - Your `--preset` (`deployment.profile`) and `--full-blocks` (`storage.full_blocks` / `storage.raw_blob_policy`) match your intended configuration before starting (see [Step 1: Choose a preset](deploying.md#choose-a-profile)).
 
@@ -81,11 +81,11 @@ Releases after v0.30.0 read only wallet schema 3. They refuse a wallet store or 
 To rebuild:
 
 1. Stop every process that opens the wallet store: `zinder serve` or `zinder index`, or the standalone `zinder-projector`, `zinder-query`, and `zinder-compat-lightwalletd`.
-2. Empty `wallet.path`; with `--data-dir`, that is its `wallet` directory. Keep the canonical store and `<wallet>.build-owner`.
+2. Move the `wallet.path` directory aside, or remove it; with `--data-dir`, that is its `wallet` directory. Do not leave an empty directory in its place: the projector opens any existing `wallet.path` as a wallet store and fails. Keep the canonical store and `<wallet>.build-owner`.
 3. Start the writers. The projector builds a schema-3 wallet from the canonical store, as in the wallet construction phase above, and readers start once it is READY.
 4. Capture a new backup ([Backups and Edge Snapshots](private-backups.md)). A schema-2 backup restores only with a release that reads schema 2.
 
-Rolling back works the same way: a release that reads schema 2 refuses a schema-3 wallet store with the same message, naming version 3. Stop it, empty `wallet.path`, and start the earlier release to rebuild, or restore a schema-2 backup with that release.
+Rolling back works the same way: a release that reads schema 2 refuses a schema-3 wallet store with the same message, naming version 3. Stop it, move the `wallet.path` directory aside or remove it, and start the earlier release to rebuild, or restore a schema-2 backup with that release. Moving the directory aside keeps the schema-3 store for a later upgrade.
 
 ## Problems
 

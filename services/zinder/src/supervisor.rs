@@ -56,7 +56,7 @@ pub enum SupervisorError {
     WalletStoreProbe(#[from] RocksDbWalletError),
     /// The wallet store is FENCED, so no reader can serve it.
     #[error(
-        "the wallet store at {} is FENCED at settled height {fence_height}: it covers a settled canonical prefix with no canonical epoch or chain event, and no Zinder runtime advances a FENCED store to READY; stop Zinder, empty wallet.path, and restart the projector to rebuild a READY wallet",
+        "the wallet store at {} is FENCED at settled height {fence_height}: it covers a settled canonical prefix with no canonical epoch or chain event, and no Zinder runtime advances a FENCED store to READY; stop Zinder, move the wallet.path directory aside or remove it, and restart the projector to rebuild a READY wallet",
         .path.display()
     )]
     WalletStoreFenced {

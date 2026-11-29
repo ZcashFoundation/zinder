@@ -375,7 +375,7 @@ async fn readers_only_refuses_a_fenced_wallet_store_with_operator_advice() -> ey
         stderr.contains(&format!(
             "is FENCED at settled height {}",
             fence_height.value()
-        )) && stderr.contains("empty wallet.path"),
+        )) && stderr.contains("move the wallet.path directory aside or remove it"),
         "supervisor did not report the FENCED wallet store: {stderr}"
     );
     Ok(())
