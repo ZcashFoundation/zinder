@@ -10,7 +10,7 @@ use std::{
 };
 
 use thiserror::Error;
-use zinder_core::Network;
+use zinder_core::{Network, UnixTimestampMillis};
 use zinder_runtime::{
     BearerToken, ConfigError, ConfigLoader, DEFAULT_ALLOW_PUBLIC_BIND, DeploymentProfile,
     DeploymentSection, IngestControlSection, NetworkSection, OpsSection, OpsServerError,
@@ -262,6 +262,20 @@ pub enum ProjectorError {
     /// Canonical control RPC or lease operation failed.
     #[error(transparent)]
     CanonicalControl(#[from] super::canonical_writer_control::CanonicalWriterControlError),
+
+    /// The writer refused to renew the canonical retention lease of a wallet build.
+    #[error(
+        "canonical retention lease renewal failed during {phase}; the build leases expire at {expires_at:?}: {source}"
+    )]
+    CanonicalRetentionLeaseRenewal {
+        /// Build phase that was running when the renewal failed.
+        phase: &'static str,
+        /// Expiry the retention lease and the build lease held before the renewal.
+        expires_at: UnixTimestampMillis,
+        /// Writer or transport failure that refused the renewal.
+        #[source]
+        source: super::canonical_writer_control::CanonicalWriterControlError,
+    },
 
     /// Blocking wallet-build task panicked or failed to join.
     #[error("projector build task failed: {0}")]

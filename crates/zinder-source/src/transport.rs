@@ -29,7 +29,6 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use futures_util::future::BoxFuture;
 use jsonrpsee::http_client::{HeaderMap, HttpClient, HttpClientBuilder, RpcServiceBuilder};
-use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _};
 use secrecy::ExposeSecret as _;
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -37,6 +36,7 @@ use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity
 
 use crate::{
     IndexerTlsMaterial, NodeIndexerTls, SourceError, SourceFailureClass, ZebraIndexerSourceTarget,
+    tls_pem::{parse_certificates, parse_private_key},
 };
 
 /// Consecutive transport-class failures that trigger a
@@ -283,7 +283,8 @@ fn load_pem_certificates(
         IndexerTlsMaterial::File(path) => read_tls_file(path, role)?,
         IndexerTlsMaterial::Inline(secret) => secret.expose_secret().as_bytes().to_vec(),
     };
-    validate_pem_certificates(&pem).map_err(|reason| tls_material_error(material, role, reason))?;
+    parse_certificates(&pem)
+        .map_err(|reason| tls_material_error(material, role, reason.to_string()))?;
     Ok(pem)
 }
 
@@ -293,32 +294,9 @@ fn load_pem_private_key(material: &IndexerTlsMaterial) -> Result<Vec<u8>, ZebraT
         IndexerTlsMaterial::File(path) => read_tls_file(path, ROLE)?,
         IndexerTlsMaterial::Inline(secret) => secret.expose_secret().as_bytes().to_vec(),
     };
-    validate_pem_private_key(&pem).map_err(|reason| tls_material_error(material, ROLE, reason))?;
+    parse_private_key(&pem)
+        .map_err(|reason| tls_material_error(material, ROLE, reason.to_string()))?;
     Ok(pem)
-}
-
-fn validate_pem_certificates(pem: &[u8]) -> Result<(), String> {
-    let mut certificate_count = 0_usize;
-    for certificate in CertificateDer::pem_slice_iter(pem) {
-        certificate.map_err(|error| error.to_string())?;
-        certificate_count = certificate_count.saturating_add(1);
-    }
-    if certificate_count == 0 {
-        return Err("contains no PEM certificate".to_owned());
-    }
-    Ok(())
-}
-
-fn validate_pem_private_key(pem: &[u8]) -> Result<(), String> {
-    PrivateKeyDer::from_pem_slice(pem)
-        .map(|_| ())
-        .map_err(|error| {
-            if matches!(error, rustls_pki_types::pem::Error::NoItemsFound) {
-                "contains no PEM private key".to_owned()
-            } else {
-                error.to_string()
-            }
-        })
 }
 
 fn tls_material_error(

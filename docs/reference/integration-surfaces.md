@@ -125,7 +125,15 @@ On the Foundation's Mainnet endpoints, wallets behind one public IPv4 address sh
 
 ## What every client must handle
 
-**Transport.** Native gRPC uses plaintext HTTP/2 (h2c) behind the operator's proxy. TLS termination and client authentication belong in the operator's proxy, which the [security boundary](../architecture/service-operations.md#security-boundary) requires and [Exposing over TLS](../runbooks/exposing-over-tls.md) sets up. Connect to the proxy's `https://` address. `zinder-explorer` can also require a shared bearer token (`explorer.bearer_token_path`), which clients send as `authorization: Bearer <token>`; the other listeners rely on the proxy for authentication.
+**Transport.** WalletQuery, lightwalletd compatibility, and ExplorerQuery use
+plaintext HTTP/2 (h2c) by default. Operators can enable built-in PEM TLS per
+listener or terminate TLS at a proxy with private backends. Connect to the
+public `https://` address. WalletQuery can require a trusted TLS client
+certificate. ExplorerQuery can require a shared bearer token, which clients
+send as `authorization: Bearer <token>`. Use an edge proxy for lightwalletd
+client authentication, Explorer client certificates, managed certificate
+issuance, HTTP/3, and per-client limits.
+[Public gRPC TLS](configuration.md#public-grpc-tls), [Exposing over TLS](../runbooks/exposing-over-tls.md).
 
 **Readiness.** A runtime that is not ready rejects new requests with `UNAVAILABLE` and `SERVICE_NOT_READY`. Retry with backoff. A request that fails with `REORG_WINDOW_EXCEEDED` cannot succeed until an operator repairs the indexer; stop creating spends against it. [Readiness](readiness.md) lists the causes.
 

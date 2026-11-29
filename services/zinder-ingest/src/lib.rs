@@ -64,8 +64,7 @@ pub use phase::classify_phase;
 pub use runtime_config::{
     CanonicalConstructionSettings, CanonicalFollowSettings, CanonicalRunOverrides,
     DEFAULT_TIP_FOLLOW_LAG_THRESHOLD_BLOCKS, HistoricalWorkGate, IngestRuntimeConfig,
-    MaterializedViewReplayConfig, MaterializedViewReplayPolicy, MempoolIngestSettings,
-    PhaseClassificationConfig,
+    MaterializedViewReplayConfig, MempoolIngestSettings, PhaseClassificationConfig,
 };
 pub use transaction_component_backfill::{
     TransactionComponentBackfillConfig, TransactionComponentBackfillContext,

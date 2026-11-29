@@ -83,6 +83,42 @@ const NODE_SHARED_BINARIES: &[&str] = &[
     "zinder-explorer",
 ];
 
+macro_rules! listener_tls_env_var_doc {
+    ($prefix:literal, $section:literal, $binary:literal, $env:literal, $field:literal, $sensitive:literal, $description:literal) => {
+        EnvVarDoc {
+            name: concat!($prefix, $env),
+            toml_path: concat!($section, $field),
+            used_by: &[$binary],
+            requirement: Requirement::Optional,
+            sensitive: $sensitive,
+            description: $description,
+        }
+    };
+}
+
+macro_rules! listener_identity_env_var_docs {
+    ($prefix:literal, $section:literal, $binary:literal) => {
+        [
+            listener_tls_env_var_doc!(
+                $prefix, $section, $binary, "CERT_PATH", "cert_path", false,
+                "Path to the server PEM certificate chain, leaf first. Mutually exclusive with the inline certificate chain."
+            ),
+            listener_tls_env_var_doc!(
+                $prefix, $section, $binary, "CERT_PEM", "cert_pem", true,
+                "Inline server PEM certificate chain, leaf first. Mutually exclusive with the certificate path."
+            ),
+            listener_tls_env_var_doc!(
+                $prefix, $section, $binary, "KEY_PATH", "key_path", false,
+                "Path to the server PEM private key. Mutually exclusive with the inline key."
+            ),
+            listener_tls_env_var_doc!(
+                $prefix, $section, $binary, "KEY_PEM", "key_pem", true,
+                "Inline server PEM private key. Mutually exclusive with the key path."
+            ),
+        ]
+    };
+}
+
 macro_rules! node_env_var_docs {
     (
         env_prefix: $env_prefix:literal,
@@ -586,12 +622,10 @@ const OPS_CONTROL_STORAGE_DOCS: &[EnvVarDoc] = &[
         ],
         requirement: Requirement::Optional,
         sensitive: false,
-        description: "Opts a binary in to binding its plaintext serving and operational \
-                      surfaces to a public or unspecified (`0.0.0.0`, `::`) address. Defaults \
-                      to `false`: a loopback or private-range bind is always allowed, but a \
-                      public or unspecified bind is refused at startup unless this is `true`. \
-                      Zinder ships no server TLS (ADR-0011); set this only when a reverse \
-                      proxy terminates TLS and authorization in front of the listener.",
+        description: "Permits plaintext serving and operational surfaces to bind a public or \
+                      unspecified (`0.0.0.0`, `::`) address. Defaults to `false`. Public gRPC listeners \
+                      with built-in TLS are exempt. Allow public plaintext binds only on a network \
+                      that restricts access to your proxy.",
     },
     EnvVarDoc {
         name: "ZINDER_INGEST_CONTROL__LISTEN_ADDR",
@@ -1412,7 +1446,12 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
         requirement: Requirement::Required,
         sensitive: false,
         description: "Wallet-build and canonical-retention lease duration in seconds. Must be at \
-                      least 14400 so a durable construction phase cannot outlive its lease.",
+                      least 14400. While canonical replay, sorting, SST ingestion, and cold row \
+                      validation record progress, the projector renews both leases, so those steps \
+                      can run longer than the duration. A build that stops making progress loses \
+                      both leases no later than one duration after it last recorded progress or \
+                      finished a phase. The flush and cold reopen before validation record no \
+                      progress and must finish within about three quarters of a duration.",
     },
     EnvVarDoc {
         name: "ZINDER_PROJECTOR__FENCE_CONVERGENCE_TIMEOUT_SECONDS",
@@ -1965,6 +2004,36 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
     },
 ];
 
+const QUERY_TLS_DOCS: &[EnvVarDoc] =
+    &listener_identity_env_var_docs!("ZINDER_QUERY__TLS__", "query.tls.", "zinder-query");
+const QUERY_CLIENT_CA_DOCS: &[EnvVarDoc] = &[
+    listener_tls_env_var_doc!(
+        "ZINDER_QUERY__TLS__",
+        "query.tls.",
+        "zinder-query",
+        "CLIENT_CA_PATH",
+        "client_ca_path",
+        false,
+        "Path to the PEM CA bundle used to require and verify TLS client certificates. Mutually exclusive with the inline client CA."
+    ),
+    listener_tls_env_var_doc!(
+        "ZINDER_QUERY__TLS__",
+        "query.tls.",
+        "zinder-query",
+        "CLIENT_CA_PEM",
+        "client_ca_pem",
+        true,
+        "Inline PEM CA bundle used to require and verify TLS client certificates. Mutually exclusive with the client CA path."
+    ),
+];
+const COMPAT_TLS_DOCS: &[EnvVarDoc] = &listener_identity_env_var_docs!(
+    "ZINDER_COMPAT__TLS__",
+    "compat.tls.",
+    "zinder-compat-lightwalletd"
+);
+const EXPLORER_TLS_DOCS: &[EnvVarDoc] =
+    &listener_identity_env_var_docs!("ZINDER_EXPLORER__TLS__", "explorer.tls.", "zinder-explorer");
+
 const DOC_GROUPS: &[&[EnvVarDoc]] = &[
     CORE_HEAD_DOCS,
     &NODE_PRIMARY_DOCS,
@@ -1975,6 +2044,10 @@ const DOC_GROUPS: &[&[EnvVarDoc]] = &[
     QUERY_COMPAT_DOCS,
     &MATERIALIZED_VIEWS_ROCKSDB_DOCS,
     TAIL_DOCS,
+    QUERY_TLS_DOCS,
+    QUERY_CLIENT_CA_DOCS,
+    COMPAT_TLS_DOCS,
+    EXPLORER_TLS_DOCS,
 ];
 
 const DOC_COUNT: usize = count_env_var_docs(DOC_GROUPS);
@@ -2154,6 +2227,12 @@ mod tests {
                 "ZINDER_QUERY__RANGE_ADMISSION__CLIENT_KEY",
                 "ZINDER_QUERY__RANGE_ADMISSION__MAX_SCHEDULING_DELAY_MS",
                 "ZINDER_QUERY__TRUST_PROXY_CLIENT_ADDRESS",
+                "ZINDER_QUERY__TLS__CERT_PATH",
+                "ZINDER_QUERY__TLS__CERT_PEM",
+                "ZINDER_QUERY__TLS__KEY_PATH",
+                "ZINDER_QUERY__TLS__KEY_PEM",
+                "ZINDER_QUERY__TLS__CLIENT_CA_PATH",
+                "ZINDER_QUERY__TLS__CLIENT_CA_PEM",
             ]
         );
         let compat_specific = ENVIRONMENT_VARIABLES
@@ -2186,6 +2265,10 @@ mod tests {
                 "ZINDER_COMPAT__RANGE_ADMISSION__CLIENT_KEY",
                 "ZINDER_COMPAT__RANGE_ADMISSION__MAX_SCHEDULING_DELAY_MS",
                 "ZINDER_COMPAT__TRUST_PROXY_CLIENT_ADDRESS",
+                "ZINDER_COMPAT__TLS__CERT_PATH",
+                "ZINDER_COMPAT__TLS__CERT_PEM",
+                "ZINDER_COMPAT__TLS__KEY_PATH",
+                "ZINDER_COMPAT__TLS__KEY_PEM",
             ]
         );
     }

@@ -19,11 +19,11 @@ Most settings have working defaults. A wallet-serving deployment of `zinder-inge
 | `projector.build_owner_hex` | projector | A stable value of 32 hexadecimal characters |
 | `projector.lease_duration_seconds` | projector | At least `14400` |
 | `ingest_control.bearer_token_path` | ingest, projector, query, compat | File holding a shared secret. Ingest requires it when `ingest_control.listen_addr` is not a loopback address. |
-| `security.allow_public_bind` | any runtime bound to `0.0.0.0`, `::`, or a public address | `true`, and only behind a proxy that terminates TLS |
+| `security.allow_public_bind` | plaintext listeners bound to `0.0.0.0`, `::`, or a public address | `true` on a network that restricts access to your proxy |
 
 Most deployments need no TOML files at all and configure everything through `ZINDER_*` environment variables (with `[storage].data_dir` path derivation). Combined TOML files passed via `--config <path>` tolerate sibling service sections, and [Deploying Zinder](../runbooks/deploying.md) walks through the zero-TOML Compose setup. Run `zinder config print` or `zinder serve --print-config` (or `--print-config` on any role binary) to see the merged result before starting.
 
-Every standalone listener binds to loopback by default. The [security boundary](../architecture/service-operations.md#security-boundary) explains which addresses `security.allow_public_bind` admits and why a public listener needs your own proxy.
+Every standalone listener binds to loopback by default. The [security boundary](../architecture/service-operations.md#security-boundary) explains which addresses `security.allow_public_bind` admits and when to use an edge proxy.
 
 The unified `ghcr.io/zcashfoundation/zinder` OCI image runs `zinder serve` (or `zinder index` in [deploy/docker-compose.yml](../../deploy/docker-compose.yml)) without a baked-in `/etc/zinder/config.toml`. Compose configures public container listeners on `[::]` with `ZINDER_SECURITY__ALLOW_PUBLIC_BIND=true` and publishes loopback host ports for `:9108` (`zinder serve` ops), `:9105` (`zinder index` ops), `:9102` (`WalletQuery`), `:9067` (`CompactTxStreamer`), `:9068` (`ExplorerQuery`, `explorer` preset), and `:9070` (Cipherscan REST, `explorer` preset), while `ingest_control.listen_addr` keeps its loopback default (see [Integration surfaces](integration-surfaces.md#endpoints)).
 
@@ -192,7 +192,7 @@ Every `ZINDER_*` variable maps directly into the unified `ZinderConfig` schema (
 | `ZINDER_NODE_FALLBACKS__<N>__HEALTH__VERIFICATION_PROGRESS_FLOOR` | zinder-ingest, zinder-query, zinder-compat-lightwalletd, zinder-explorer | Optional | `node_fallbacks.<N>.health.verification_progress_floor` | Same as `ZINDER_NODE__HEALTH__VERIFICATION_PROGRESS_FLOOR`, for fallback endpoint `<N>`. |
 | `ZINDER_NODE_FALLBACKS__<N>__HEALTH__ESTIMATED_GAP_FLOOR_BLOCKS` | zinder-ingest, zinder-query, zinder-compat-lightwalletd, zinder-explorer | Optional | `node_fallbacks.<N>.health.estimated_gap_floor_blocks` | Same as `ZINDER_NODE__HEALTH__ESTIMATED_GAP_FLOOR_BLOCKS`, for fallback endpoint `<N>`. |
 | `ZINDER_OPS__LISTEN_ADDR` | zinder-ingest, zinder-projector, zinder-query, zinder-compat-lightwalletd, zinder-explorer, zinder-compat-cipherscan | Optional | `ops.listen_addr` | Listen address for the operational HTTP endpoint (`/healthz`, `/readyz`, `/metrics`). Defaults to a per-service loopback address (`127.0.0.1:9105` ingest, `9110` projector, `9106` query, `9107` compat, `9069` explorer, `9108` cipherscan). Set to `"none"` to disable the endpoint entirely; empty values are rejected. |
-| `ZINDER_SECURITY__ALLOW_PUBLIC_BIND` | zinder-ingest, zinder-projector, zinder-query, zinder-compat-lightwalletd, zinder-explorer, zinder-compat-cipherscan | Optional | `security.allow_public_bind` | Opts a binary in to binding its plaintext serving and operational surfaces to a public or unspecified (`0.0.0.0`, `::`) address. Defaults to `false`: a loopback or private-range bind is always allowed, but a public or unspecified bind is refused at startup unless this is `true`. Zinder ships no server TLS (ADR-0011); set this only when a reverse proxy terminates TLS and authorization in front of the listener. |
+| `ZINDER_SECURITY__ALLOW_PUBLIC_BIND` | zinder-ingest, zinder-projector, zinder-query, zinder-compat-lightwalletd, zinder-explorer, zinder-compat-cipherscan | Optional | `security.allow_public_bind` | Permits plaintext serving and operational surfaces to bind a public or unspecified (`0.0.0.0`, `::`) address. Defaults to `false`. Public gRPC listeners with built-in TLS are exempt. Allow public plaintext binds only on a network that restricts access to your proxy. |
 | `ZINDER_INGEST_CONTROL__LISTEN_ADDR` | zinder-ingest | Optional | `ingest_control.listen_addr` | Listen address of the private IngestControl gRPC endpoint. Localhost-only by default; cross-host deployments must add bearer-token auth per ADR-0011. Set to `"none"` to disable the endpoint for diagnostic one-shot runs (such as `--target-height` pre-seed); empty values are rejected. |
 | `ZINDER_INGEST_CONTROL__ADDR` | zinder-projector, zinder-query, zinder-compat-lightwalletd | Optional | `ingest_control.addr` | URL of the colocated IngestControl writer (`http://host:port`). Readers use it for tip-change subscriptions, mempool reads, and writer-status lookups. Defaults to `http://127.0.0.1:9100`. |
 | `ZINDER_INGEST_CONTROL__BEARER_TOKEN_PATH` | zinder-ingest, zinder-projector, zinder-query, zinder-compat-lightwalletd | When `ingest enforces auth` | `ingest_control.bearer_token_path` | Path to the shared-secret bearer token the IngestControl endpoint enforces on every request (ADR-0011). Mutually exclusive with `ZINDER_INGEST_CONTROL__BEARER_TOKEN`. |
@@ -286,7 +286,7 @@ Every `ZINDER_*` variable maps directly into the unified `ZinderConfig` schema (
 | `ZINDER_INGEST__MEMPOOL__RECONCILIATION_BATCH_TARGET_RAW_TRANSACTION_BYTES` | zinder-ingest | Optional | `ingest.mempool.reconciliation_batch_target_raw_transaction_bytes` | Target raw transaction bytes for one durable mempool reconciliation write. A single protocol-valid transaction above the target is written alone so reconciliation can make progress. Must be greater than zero. Defaults to 16000000. |
 | `ZINDER_PROJECTOR__REORG_WINDOW_BLOCKS` | zinder-projector | Optional | `projector.reorg_window_blocks` | Wallet undo suffix depth and expected canonical replacement policy. Must match the canonical writer. Defaults to 1000. |
 | `ZINDER_PROJECTOR__BUILD_OWNER_HEX` | zinder-projector | Optional | `projector.build_owner_hex` | Stable 16-byte wallet-build lease owner encoded as 32 hexadecimal characters. When unset, `zinder-projector` reads a persisted `<wallet_path>.build-owner` file if present, or generates a cryptographic random 16-byte owner once at startup (never during `--print-config`) and persists it atomically beside `wallet.path`. |
-| `ZINDER_PROJECTOR__LEASE_DURATION_SECONDS` | zinder-projector | Required | `projector.lease_duration_seconds` | Wallet-build and canonical-retention lease duration in seconds. Must be at least 14400 so a durable construction phase cannot outlive its lease. |
+| `ZINDER_PROJECTOR__LEASE_DURATION_SECONDS` | zinder-projector | Required | `projector.lease_duration_seconds` | Wallet-build and canonical-retention lease duration in seconds. Must be at least 14400. While canonical replay, sorting, SST ingestion, and cold row validation record progress, the projector renews both leases, so those steps can run longer than the duration. A build that stops making progress loses both leases no later than one duration after it last recorded progress or finished a phase. The flush and cold reopen before validation record no progress and must finish within about three quarters of a duration. |
 | `ZINDER_PROJECTOR__FENCE_CONVERGENCE_TIMEOUT_SECONDS` | zinder-projector | Optional | `projector.fence_convergence_timeout_seconds` | Deadline for each attempt of the projector's canonical secondary to reach the writer's fence. A projector with a wallet open, including one that resumes after a restart, stops waiting once its secondary holds a block the wallet has not applied, even while the writer is ahead; a fresh wallet build waits for the writer to attest the secondary's exact fence. An attempt that passes the deadline logs `canonical_secondary_behind_writer`, reports `replica_lagging`, or `writer_status_unavailable` when the writer did not answer, until the secondary gives the wallet a block to apply, and starts another attempt; the projector does not exit. A same-sequence mismatch or a secondary ahead of the writer fails immediately. Readiness while the wallet trails is described in [Readiness](readiness.md#projector). Must be greater than zero. Defaults to 30. |
 | `ZINDER_PROJECTOR__BUILD__MAX_OUTPOINT_SORT_MEMORY_BYTES` | zinder-projector | Optional | `projector.build.max_outpoint_sort_memory_bytes` | Memory ceiling for the wallet builder's outpoint sorter. Defaults to 40% of the detected container memory limit clamped between 64 MiB (or half the limit below 128 MiB) and 4294967296 (4 GiB), and to 4294967296 without a container limit. |
 | `ZINDER_PROJECTOR__BUILD__MAX_SECONDARY_SORT_MEMORY_BYTES_PER_SORTER` | zinder-projector | Optional | `projector.build.max_secondary_sort_memory_bytes_per_sorter` | Memory ceiling for each wallet secondary-index sorter (the address-transaction sorter may also recycle up to half of `projector.build.max_outpoint_sort_memory_bytes` once the outpoint sorter has flushed to disk). Defaults to 10% of the detected container memory limit clamped between 32 MiB (or an eighth of the limit below 256 MiB) and 1073741824 (1 GiB), and to 1073741824 without a container limit. |
@@ -338,6 +338,20 @@ Every `ZINDER_*` variable maps directly into the unified `ZinderConfig` schema (
 | `ZINDER_CIPHERSCAN__HISTORICAL_PRICE_ENDPOINT_TEMPLATE` | zinder-compat-cipherscan | Optional | `cipherscan.historical_price_endpoint_template` | URL template for historical market-price lookups; `{date}` is replaced with the requested date. Defaults to the CoinGecko history URL. |
 | `ZINDER_CIPHERSCAN__BEARER_TOKEN_PATH` | zinder-compat-cipherscan | Optional | `cipherscan.bearer_token_path` | Path to the shared-secret bearer token the adapter presents to both the ExplorerQuery and WalletQuery endpoints (ADR-0011). Mutually exclusive with `ZINDER_CIPHERSCAN__BEARER_TOKEN`. Unset sends no token. |
 | `ZINDER_CIPHERSCAN__BEARER_TOKEN` | zinder-compat-cipherscan | Optional | `cipherscan.bearer_token` | Inline shared-secret bearer token the adapter presents to both the ExplorerQuery and WalletQuery endpoints (ADR-0011). Mutually exclusive with `ZINDER_CIPHERSCAN__BEARER_TOKEN_PATH`. Redacted in `--print-config` and structured logs. (sensitive; redacted) |
+| `ZINDER_QUERY__TLS__CERT_PATH` | zinder-query | Optional | `query.tls.cert_path` | Path to the server PEM certificate chain, leaf first. Mutually exclusive with the inline certificate chain. |
+| `ZINDER_QUERY__TLS__CERT_PEM` | zinder-query | Optional | `query.tls.cert_pem` | Inline server PEM certificate chain, leaf first. Mutually exclusive with the certificate path. (sensitive; redacted) |
+| `ZINDER_QUERY__TLS__KEY_PATH` | zinder-query | Optional | `query.tls.key_path` | Path to the server PEM private key. Mutually exclusive with the inline key. |
+| `ZINDER_QUERY__TLS__KEY_PEM` | zinder-query | Optional | `query.tls.key_pem` | Inline server PEM private key. Mutually exclusive with the key path. (sensitive; redacted) |
+| `ZINDER_QUERY__TLS__CLIENT_CA_PATH` | zinder-query | Optional | `query.tls.client_ca_path` | Path to the PEM CA bundle used to require and verify TLS client certificates. Mutually exclusive with the inline client CA. |
+| `ZINDER_QUERY__TLS__CLIENT_CA_PEM` | zinder-query | Optional | `query.tls.client_ca_pem` | Inline PEM CA bundle used to require and verify TLS client certificates. Mutually exclusive with the client CA path. (sensitive; redacted) |
+| `ZINDER_COMPAT__TLS__CERT_PATH` | zinder-compat-lightwalletd | Optional | `compat.tls.cert_path` | Path to the server PEM certificate chain, leaf first. Mutually exclusive with the inline certificate chain. |
+| `ZINDER_COMPAT__TLS__CERT_PEM` | zinder-compat-lightwalletd | Optional | `compat.tls.cert_pem` | Inline server PEM certificate chain, leaf first. Mutually exclusive with the certificate path. (sensitive; redacted) |
+| `ZINDER_COMPAT__TLS__KEY_PATH` | zinder-compat-lightwalletd | Optional | `compat.tls.key_path` | Path to the server PEM private key. Mutually exclusive with the inline key. |
+| `ZINDER_COMPAT__TLS__KEY_PEM` | zinder-compat-lightwalletd | Optional | `compat.tls.key_pem` | Inline server PEM private key. Mutually exclusive with the key path. (sensitive; redacted) |
+| `ZINDER_EXPLORER__TLS__CERT_PATH` | zinder-explorer | Optional | `explorer.tls.cert_path` | Path to the server PEM certificate chain, leaf first. Mutually exclusive with the inline certificate chain. |
+| `ZINDER_EXPLORER__TLS__CERT_PEM` | zinder-explorer | Optional | `explorer.tls.cert_pem` | Inline server PEM certificate chain, leaf first. Mutually exclusive with the certificate path. (sensitive; redacted) |
+| `ZINDER_EXPLORER__TLS__KEY_PATH` | zinder-explorer | Optional | `explorer.tls.key_path` | Path to the server PEM private key. Mutually exclusive with the inline key. |
+| `ZINDER_EXPLORER__TLS__KEY_PEM` | zinder-explorer | Optional | `explorer.tls.key_pem` | Inline server PEM private key. Mutually exclusive with the key path. (sensitive; redacted) |
 <!-- env-var-table:public-interfaces:end -->
 
 ### Browser origins
@@ -357,6 +371,52 @@ configure an inline or file-backed Explorer bearer token, list specific
 origins to enable gRPC-Web. ExplorerQuery checks the token on each RPC.
 See [Browser clients for the native APIs](integration-surfaces.md#browser-clients-for-the-native-apis)
 for the response headers used by browser clients.
+
+## Public gRPC TLS
+
+Set `[query.tls]`, `[compat.tls]`, or `[explorer.tls]` to enable TLS on the
+corresponding listener. Provide one certificate chain source
+(`cert_path` or `cert_pem`) and one matching private key source
+(`key_path` or `key_pem`). List the leaf certificate first in the chain.
+Inline PEM values support multiline environment variables and render as
+`[REDACTED]` in effective configuration. The query listener also accepts
+`client_ca_path` or `client_ca_pem` to require a trusted client certificate
+on every connection, including gRPC health and reflection.
+
+Missing or unreadable files, malformed PEM, and mismatched certificate and key
+pairs fail startup and name the affected field. File-backed material reloads
+every 60 seconds and on Unix `SIGHUP`. An unsuccessful reload keeps the last
+valid configuration and logs `grpc_tls_reload_failed`. Configuration errors
+name the affected field. New connections use the reloaded material, and
+established streams continue. To change inline PEM values, restart the listener.
+
+Listeners prefer TLS 1.3 and also accept TLS 1.2 with ECDHE and AEAD suites.
+TLS early data is disabled. Clients must offer ALPN `h2`. Listeners with
+[browser origins](#browser-origins) configured also accept `http/1.1` for
+gRPC-Web. Each listener allows up to 128 pending handshakes and gives each
+handshake five seconds to complete. A configured PROXY preface has its own
+deadline and must finish before the listener admits the handshake.
+Leave `trust_proxy_client_address` disabled on TLS listeners.
+
+Built-in TLS exempts its listener from `security.allow_public_bind`. The
+plaintext operations, control, and Cipherscan listeners still follow the
+plaintext bind rule. `zinder healthcheck` probes the separate `[ops]` HTTP
+listener, which defaults to loopback.
+
+The combined explorer preset normally derives plaintext upstream URLs.
+When you enable `query.tls`, set `explorer.wallet_query_endpoint` (or
+disable it with `"none"`) and `cipherscan.wallet_query_endpoint`. When you
+enable `explorer.tls`, set `cipherscan.explorer_query_endpoint`. For direct
+connections, use an HTTPS URL whose hostname matches the certificate and
+whose issuing CA the clients trust through the system roots.
+
+The combined explorer preset rejects `query.tls.client_ca_path` and
+`query.tls.client_ca_pem`. Explorer and Cipherscan cannot present a client
+certificate. To require query mTLS, run the roles separately and point their
+`wallet_query_endpoint` settings at a proxy that presents a client certificate
+to WalletQuery.
+
+See [Exposing over TLS](../runbooks/exposing-over-tls.md) for setup and rotation.
 
 ## Listener and request limits
 

@@ -13,8 +13,10 @@ On an empty store, `zinder-ingest` builds the canonical store from genesis (or a
 
 ## Start and watch the sync
 
-1. Run the start command from [Deploying Zinder](deploying.md#quickstart-with-docker-compose) or [Deploying on a VM](deploying-on-a-vm.md). Compose starts `zinder-index`, and `zinder-serve --readers-only` follows once the canonical and wallet stores are ready.
-2. Poll `/readyz` (`:9105` on `zinder-index` and `:9108` on `zinder-serve` for Mainnet) and run the smoke calls from steps 4–5 of the [quickstart](deploying.md#quickstart-with-docker-compose). See [Readiness](../reference/readiness.md#readiness-causes) for every `/readyz` cause.
+1. Run the start command from [Deploying Zinder](deploying.md#quickstart-with-docker-compose) or [Deploying on a VM](deploying-on-a-vm.md).
+2. In Compose, poll the writer's `/readyz` on port `9105` for Mainnet while stores are building. Once the readers start, poll their `/readyz` on port `9108` and run the smoke calls in the [quickstart](deploying.md#quickstart-with-docker-compose). In a single `zinder serve` process, follow the whole startup on port `9108`. See [Readiness](../reference/readiness.md#readiness-causes) for every `/readyz` cause.
+
+When `zinder serve` supervises writers, ingest publishes the canonical store and opens its control listener before the projector starts. On the `wallet`, `wallet-archive`, and `explorer` presets, readers start when the projector first reports ready, after it opens a READY wallet store and catches up. This order also applies to warm restarts. In split deployments, `zinder serve --readers-only` waits for the canonical store and, when the preset uses one, the wallet store to publish READY state before starting any reader.
 
 A startup log line with `phase=ready` means startup wiring finished, not that `/readyz` is `200`.
 
@@ -57,12 +59,14 @@ During construction, `zinder-ingest` stays on its starting node endpoint and doe
 | --- | --- | --- |
 | Ingest exits at startup; `/readyz` showed `node_capability_missing` for `historical_block_bodies` | Node is pruned or hides storage mode | Point ingest at an archive node |
 | Ingest or projector restarts with exit code 137 | Out of memory (OOM) | Tune budgets or raise container ceiling in [Bulk-catchup resource tuning](bulk-catchup-resource-tuning.md) |
-| Mainnet `docker compose up` logs slow start | Canonical or wallet construction still in progress | Leave `zinder-index` running; follow `/readyz` on `:9105` until publication completes |
+| Mainnet `docker compose up` waits for `zinder-index` | Canonical or wallet construction still in progress | Leave `zinder-index` running and follow `/readyz` on `:9105`. If Compose exits, follow the recovery step in the [quickstart](deploying.md#quickstart-with-docker-compose). |
 | Single-volume container `/readyz` stays `503` during Mainnet build | Construction still in progress (`phase: "bootstrapping_canonical"` or `"catching_up_wallet_projection"`) | Point platform liveness probes at T=0 `/healthz` (`:9108`) and wait for `/readyz` (`:9108`) ([Deploying the single-volume container](deploying-single-volume.md)) |
 | Construction stops with `capability_missing` on tree-state or subtree read | Zakura node built with fast sync | Use a non-fast-sync node |
 | Projector exits with `wallet construction needs ... temporary bytes in one sorter` or `stopped a sorter whose input had not ended` | `projector.build.max_temporary_file_bytes_per_sorter` below required spill size | Unset to use default (192 GiB) or raise above reported figure and ensure free disk space |
 | Projector fails with disk-full late in construction | Too little free space for sort spill files | Keep ~130 GB free on the volume when Mainnet wallet construction starts |
 | Projector exits with `wallet projection build lease is held by owner ...` | `projector.build_owner_hex` changed mid-build | Restore original value or wait for lease expiry |
+| Projector or `zinder-bench` exits with `wallet projection build lease expired at ... during <phase>` | The build recorded no progress and finished no phase for one lease duration, or the flush and cold reopen before validation outlasted about three quarters of the lease. Healthy replay, sorting, SST ingestion, and row validation renew the lease on their own | Check the host for a stalled disk or a starved process, then start the build again. If the flush and cold reopen are the slow step, raise `projector.lease_duration_seconds`. `zinder-bench rocksdb-storage-lifecycle` and `rocksdb-wallet-rebuild` always take a 60-minute lease and have no option to change it; when that step outlasts their lease, build the wallet with `zinder-projector` instead |
+| Projector exits with `canonical retention lease renewal failed during <phase>` | `zinder-ingest` refused the renewal, or did not answer it within two minutes at a phase boundary or before the leases expired. During a step, the projector retries an unanswered renewal at its next check while both leases last | Check that ingest is running and reachable with a matching `ingest.token`, then restart the projector |
 | Projector exits with `wallet projection build at ... is in progress` | Second projector using same wallet path | Stop the duplicate projector; do not delete `<wallet>.build-lock` |
 | Projector stays at `replica_lagging` or `writer_status_unavailable` | Secondary trailing or ingest control unreachable | Check ingest health and matching `ingest.token` |
 | Readers stay at `canonical_tip_unconfirmed` | Ingest restarted and has not confirmed tip with node | Restore node connectivity; do not restart readers |

@@ -10,11 +10,12 @@ use zinder_core::Network;
 use zinder_runtime::{
     BearerToken, BearerTokenError, BrowserOrigins, ClientAddressSource, ConfigError, ConfigLoader,
     DEFAULT_ALLOW_PUBLIC_BIND, ExplorerSection, NetworkSection, OpsSection, OpsServerError,
-    RedactedUrl, ResolvedSecondaryStorage, RuntimeService, SecretInput, SecuritySection,
-    StorageSection, Toggle, ZinderConfig, derive_canonical_path, derive_explorer_secondary_path,
-    guard_optional_serving_bind, guard_serving_bind, parse_socket_addr, resolve_allow_public_bind,
-    resolve_ops_listen_addr, resolve_optional_bearer_token, resolve_secondary_storage,
-    section_defaults::DEFAULT_DATA_DIR, validate_optional_data_dir, validate_optional_path,
+    PublicGrpcTls, RedactedUrl, ResolvedSecondaryStorage, RuntimeService, SecretInput,
+    SecuritySection, StorageSection, Toggle, ZinderConfig, derive_canonical_path,
+    derive_explorer_secondary_path, guard_optional_serving_bind, guard_public_grpc_bind,
+    parse_socket_addr, resolve_allow_public_bind, resolve_ops_listen_addr,
+    resolve_optional_bearer_token, resolve_secondary_storage, section_defaults::DEFAULT_DATA_DIR,
+    validate_optional_data_dir, validate_optional_path,
 };
 use zinder_source::NodeTarget;
 
@@ -29,6 +30,8 @@ pub struct ExplorerConfig {
     pub storage: ResolvedSecondaryStorage,
     /// Listen address for the `ExplorerQuery` gRPC endpoint.
     pub listen_addr: SocketAddr,
+    /// Validated TLS identity for the public gRPC listener.
+    pub tls: Option<PublicGrpcTls>,
     /// Browser origins permitted to use gRPC-Web. An empty list disables it.
     pub browser_origins: BrowserOrigins,
     /// Operational HTTP endpoint address, or `None` when disabled.
@@ -86,6 +89,16 @@ pub enum ExplorerConfigError {
     /// Materialized-view or canonical secondary storage failed.
     #[error(transparent)]
     Store(#[from] crate::MaterializedViewStoreError),
+
+    /// Creating the `storage.secondary_path` directory failed.
+    #[error("could not create explorer secondary directory {path:?}: {source}")]
+    SecondaryDirectoryCreate {
+        /// Configured `storage.secondary_path` directory.
+        path: PathBuf,
+        /// Underlying filesystem creation failure.
+        #[source]
+        source: std::io::Error,
+    },
 
     /// Explorer materialized-view execution failed.
     #[error("explorer runtime failed: {0}")]
@@ -165,6 +178,7 @@ pub fn explorer_config_toml(config: &ExplorerConfig) -> Result<String, ExplorerC
         storage: StorageSection::from_secondary(&config.storage),
         explorer: ExplorerSection {
             listen_addr: Some(config.listen_addr.to_string()),
+            tls: config.tls.as_ref().map(PublicGrpcTls::identity_section),
             browser_origins: config.browser_origins.clone(),
             bearer_token_path: config.bearer_token_path.clone(),
             bearer_token: (config.bearer_token.is_some() && config.bearer_token_path.is_none())
@@ -207,10 +221,13 @@ pub fn resolve_explorer_config_from_raw(
     let listen_addr_text = raw
         .explorer
         .listen_addr
+        .take()
         .unwrap_or_else(|| DEFAULT_LISTEN_ADDR.to_owned());
     let listen_addr = parse_socket_addr("explorer.listen_addr", &listen_addr_text)?;
-    let bearer_token_path =
-        validate_optional_path(raw.explorer.bearer_token_path, "explorer.bearer_token_path")?;
+    let bearer_token_path = validate_optional_path(
+        raw.explorer.bearer_token_path.take(),
+        "explorer.bearer_token_path",
+    )?;
     if raw.explorer.browser_origins.allows_any_origin()
         && (bearer_token_path.is_some() || raw.explorer.bearer_token.is_some())
     {
@@ -236,7 +253,8 @@ pub fn resolve_explorer_config_from_raw(
                 .unwrap_or(DEFAULT_ALLOW_PUBLIC_BIND),
         ),
     })?;
-    guard_serving_bind("explorer.listen_addr", listen_addr, allow_public_bind)?;
+    let (client_address_source, tls) =
+        resolve_listener_tls(&mut raw.explorer, listen_addr, allow_public_bind)?;
     guard_optional_serving_bind("ops.listen_addr", ops_listen_addr, allow_public_bind)?;
     let wallet_query_endpoint = match raw.explorer.wallet_query_endpoint {
         Toggle::Defaulted | Toggle::Disabled => None,
@@ -254,16 +272,37 @@ pub fn resolve_explorer_config_from_raw(
         network,
         storage,
         listen_addr,
+        tls,
         browser_origins: raw.explorer.browser_origins,
         ops_listen_addr,
         observability: raw.observability,
         allow_public_bind,
-        client_address_source: ClientAddressSource::from_trust_proxy_client_address(
-            raw.explorer.trust_proxy_client_address.unwrap_or(false),
-        ),
+        client_address_source,
         bearer_token_path,
         bearer_token,
         wallet_query_endpoint,
         node,
     })
+}
+
+fn resolve_listener_tls(
+    section: &mut ExplorerSection,
+    listen_addr: SocketAddr,
+    allow_public_bind: bool,
+) -> Result<(ClientAddressSource, Option<PublicGrpcTls>), ConfigError> {
+    let client_address_source = ClientAddressSource::from_trust_proxy_client_address(
+        section.trust_proxy_client_address.unwrap_or(false),
+    );
+    let tls = section
+        .tls
+        .take()
+        .map(|section| PublicGrpcTls::resolve("explorer", section.into(), client_address_source))
+        .transpose()?;
+    guard_public_grpc_bind(
+        "explorer.listen_addr",
+        listen_addr,
+        allow_public_bind,
+        tls.as_ref(),
+    )?;
+    Ok((client_address_source, tls))
 }

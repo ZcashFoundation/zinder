@@ -6,11 +6,11 @@
 mod bulk_load;
 
 pub use bulk_load::{
-    BulkLoadError, FixedRecordSorter, MAX_KEY_PREFIX_SHARD_COUNT, OrderedKeyValueEvidence,
-    OrderedKeyValueEvidenceAccumulator, OrderedSstWriter, ParallelVariableValueSorter,
-    ShardedKeyPrefixSorter, ShardedKeyPrefixWriter, ShardedSortBudget, ShardedSortedVariableValues,
-    SortedVariableValues, SstFileEvidence, SstFileSet, StagedParallelVariableRuns,
-    VariableValueRecord, VariableValueSortDurations, VariableValueSortEvidence,
-    VariableValueSortShard, VariableValueSorter, active_merge_fan_in, fixed_record_capacity,
-    key_prefix_shard_index,
+    BulkLoadError, BulkLoadProgress, FixedRecordSorter, MAX_KEY_PREFIX_SHARD_COUNT,
+    OrderedKeyValueEvidence, OrderedKeyValueEvidenceAccumulator, OrderedSstWriter,
+    PROGRESS_REPORT_RECORDS, ParallelVariableValueSorter, ShardedKeyPrefixSorter,
+    ShardedKeyPrefixWriter, ShardedSortBudget, ShardedSortedVariableValues, SortedVariableValues,
+    SstFileEvidence, SstFileSet, StagedParallelVariableRuns, VariableValueRecord,
+    VariableValueSortDurations, VariableValueSortEvidence, VariableValueSortShard,
+    VariableValueSorter, active_merge_fan_in, fixed_record_capacity, key_prefix_shard_index,
 };

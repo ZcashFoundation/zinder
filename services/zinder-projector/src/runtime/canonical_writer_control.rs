@@ -365,6 +365,13 @@ pub enum CanonicalWriterControlError {
     #[error("canonical control RPC failed: {0}")]
     Status(tonic::Status),
 
+    /// Canonical control did not answer within the wait the caller allowed.
+    #[error("canonical control did not answer within {waited:?}")]
+    TimedOut {
+        /// How long the caller waited.
+        waited: std::time::Duration,
+    },
+
     /// Canonical control response contained invalid evidence or lease fields.
     #[error("canonical control returned invalid evidence: {0}")]
     InvalidResponse(String),

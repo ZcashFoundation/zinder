@@ -8,7 +8,7 @@ use tower_http::validate_request::{ValidateRequest, ValidateRequestHeaderLayer};
 use zinder_proto::compat::lightwalletd::compact_tx_streamer_server::SERVICE_NAME;
 
 use zinder_runtime::{
-    BrowserOrigins, ClientAddressSource, GrpcProxyProtocol, GrpcRangeAdmission,
+    BrowserOrigins, ClientAddressSource, GrpcProxyProtocol, GrpcRangeAdmission, PublicGrpcTls,
     WalletRpcMetricsLayer, is_grpc_web_request,
 };
 
@@ -45,6 +45,7 @@ where
         browser_origins: &config.browser_origins,
         client_address: config.client_address_source,
         proxy_protocol: config.proxy_protocol.clone(),
+        tls: config.tls.as_ref(),
         range_admission: config.range_admission,
     };
     serve_listener(runtime, wallet_service, incoming, &listener, readiness)
@@ -55,6 +56,7 @@ pub(super) struct BrowserListener<'a> {
     pub(super) browser_origins: &'a BrowserOrigins,
     pub(super) client_address: ClientAddressSource,
     pub(super) proxy_protocol: GrpcProxyProtocol,
+    pub(super) tls: Option<&'a PublicGrpcTls>,
     pub(super) range_admission: GrpcRangeAdmission,
 }
 
@@ -83,6 +85,7 @@ where
         readiness,
         |server| {
             server
+                .with_tls(listener.tls.cloned())
                 .with_proxy_protocol(listener.proxy_protocol.clone())
                 .with_browser_transport(listener.browser_origins, SERVICE_NAME)
                 .layer(wallet_layers(

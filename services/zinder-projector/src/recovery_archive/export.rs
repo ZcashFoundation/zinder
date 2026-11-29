@@ -9,7 +9,7 @@ use zinder_wallet_rocksdb::WalletRecoveryAdmissionConfig;
 
 use super::{
     MAX_RECOVERY_ARCHIVE_MANIFEST_BYTES, PayloadLayout, RECOVERY_ARCHIVE_MANIFEST_FILE_NAME,
-    RecoveryArchiveError, RecoveryArchiveManifest, RecoveryValidationBudget, StateBundleManifest,
+    RecoveryArchiveError, RecoveryArchiveManifest, RecoveryCopyOptions, StateBundleManifest,
     admit_archive_contents, collect_payload_files, copy_archive_payload, create_private_directory,
     publish_directory, publish_manifest_last, read_bounded_regular_file, require_contract,
     resolve_existing_directory, validate_absolute_lexical_path, validate_archive_root_entries,
@@ -65,7 +65,7 @@ pub fn export_private_backup(
     archive: &Path,
     network: Network,
     expected_capture_sha256: &[u8; 32],
-    validation_budget: RecoveryValidationBudget,
+    copy: RecoveryCopyOptions,
 ) -> Result<[u8; 32], RecoveryArchiveError> {
     let candidate = validate_private_backup_destination(staging_root, archive)?;
     let source =
@@ -85,7 +85,7 @@ pub fn export_private_backup(
                 archive,
                 &manifest,
                 expected_capture_sha256,
-                validation_budget.wallet_admission(workspace),
+                copy.validation.wallet_admission(workspace),
             );
         }
         let target = workspace.join("archive");
@@ -94,7 +94,7 @@ pub fn export_private_backup(
             candidate,
             "copying the captured canonical and wallet checkpoints"
         );
-        let copied = copy_archive_payload(&source, &target, None)?;
+        let copied = copy_archive_payload(&source, &target, None, copy.workers)?;
         let (copied_manifest, copied_digest) =
             StateBundleManifest::read_with_sha256(&target, network)?;
         require_contract(
@@ -107,7 +107,7 @@ pub fn export_private_backup(
         );
         copied_manifest.cold_admit_recovery_checkpoints(
             &target,
-            validation_budget.wallet_admission(workspace),
+            copy.validation.wallet_admission(workspace),
         )?;
         let outer = RecoveryArchiveManifest::from_state_bundle(
             &copied_manifest,
