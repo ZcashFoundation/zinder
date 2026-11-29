@@ -349,6 +349,11 @@ Before publishing a pair, the reader checks it against the writer's private
 status RPC. The pair alone decides readiness. The reasons are recorded in
 [ADR-0016](../adrs/0016-wallet-serving-readiness.md).
 
+Checkpoint coverage is independent of READY and is reported by
+`zinder_ingest_tree_state_densification_complete` on the `/metrics` endpoint
+of `zinder serve` in single-volume deployments or `zinder index` in split
+deployments. [Ingest metrics](metrics.md#following-the-chain)
+
 | Cause | When |
 | --- | --- |
 | `ready` | The published pair matches what the writer attests. |

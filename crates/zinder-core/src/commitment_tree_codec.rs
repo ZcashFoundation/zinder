@@ -779,6 +779,7 @@ impl CommitmentTreeAccumulator {
     ///
     /// The observer may run concurrently on rayon's current pool when
     /// `parallel` is true. It can receive more than one interval per pool.
+    #[doc(hidden)]
     pub fn append_block_commitments_observed(
         &mut self,
         block: BlockCommitmentBatchInput<'_>,
@@ -1151,6 +1152,7 @@ impl CommitmentTreeAccumulator {
 
     /// Cross-checks the current frontiers and reports uncached checkpoint
     /// computation time for each shielded pool.
+    #[doc(hidden)]
     pub fn cross_checked_frontiers_observed(
         &mut self,
         observe: impl Fn(ShieldedProtocol, Duration) + Sync,
@@ -1278,6 +1280,7 @@ impl CommitmentTreeSnapshot {
     /// Cross-checks a batch of frontiers and reports each uncached pool
     /// computation on rayon's current thread pool.
     #[cfg(feature = "commitment-tree-codec")]
+    #[doc(hidden)]
     pub fn cross_checked_frontiers_batch_observed(
         snapshots: &[&Self],
         observe: impl Fn(ShieldedProtocol, Duration) + Sync,
