@@ -877,8 +877,9 @@ where
 /// store authenticates the prefix through that height from its persisted
 /// settled checkpoints, and the build publishes a FENCED store: complete
 /// through the fence but with no canonical epoch or chain event, so READY,
-/// following, query, and recovery opens refuse it. The target path must not
-/// exist.
+/// following, query, and recovery opens refuse it until
+/// [`RocksDbWalletFencedStore::advance_to_ready`] records them. The target
+/// path must not exist.
 ///
 /// The build attests the fence against `canonical_store` alone, both before
 /// it starts and before it publishes. A caller that passes a pinned canonical

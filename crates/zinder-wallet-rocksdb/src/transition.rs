@@ -642,12 +642,22 @@ pub(crate) fn publish_projection_advance(
 }
 
 /// Replaces the control record alone, for an advance that writes no rows.
+///
+/// The control record is held to `max_logical_bytes` like any transition.
 pub(crate) fn publish_control_only(
     bounded_open: &BoundedRocksDbOpen,
     expected_control: &WalletStoreControlRecord,
     next_control: &WalletStoreControlRecord,
+    max_logical_bytes: NonZeroU64,
 ) -> Result<(), RocksDbWalletError> {
+    let mut logical_bytes = TransitionLogicalByteAccounting::new(
+        validate_transition_logical_byte_limit(max_logical_bytes)?,
+    );
     let encoded_control = next_control.encode()?;
+    logical_bytes.reserve_control(
+        zinder_wallet_projection::WALLET_STORE_CONTROL_KEY,
+        &encoded_control,
+    )?;
     if decode_only_control(bounded_open)? != *expected_control {
         return Err(RocksDbWalletError::AdmissionChanged {
             reason: "wallet control changed before the fenced advance",

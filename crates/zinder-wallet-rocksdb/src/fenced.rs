@@ -8,9 +8,8 @@ use std::{
 
 use zinder_core::{BlockHeight, BlockHeightRange, Network};
 use zinder_store::{
-    BoundedRocksDbOpen, CanonicalReplaySliceSource, DEFAULT_SETTLED_SEGMENT_BLOCKS,
-    MAX_CANONICAL_INCREMENTAL_REPLAY_BLOCKS, RocksDbOpenRole, RocksDbResourceBudget,
-    open_bounded_rocksdb,
+    BoundedRocksDbOpen, CanonicalReplaySliceSource, MAX_CANONICAL_INCREMENTAL_REPLAY_BLOCKS,
+    RocksDbOpenRole, RocksDbResourceBudget, open_bounded_rocksdb,
 };
 use zinder_wallet_projection::{
     WalletCanonicalSourceIdentity, WalletProjectionBuildState, WalletProjectionFencedEvidence,
@@ -159,6 +158,13 @@ pub struct WalletFenceAdvanceOptions {
 }
 
 impl WalletFenceAdvanceOptions {
+    /// Logical-byte limit for a transition that writes only the control record.
+    const DEFAULT_TRANSITION_LOGICAL_BYTES: NonZeroU64 =
+        match NonZeroU64::new(crate::MAX_WALLET_PROJECTION_TRANSITION_LOGICAL_BYTES) {
+            Some(bytes) => bytes,
+            None => NonZeroU64::MIN,
+        };
+
     /// Applies up to 4,096 blocks per atomic transition within `max_transition_logical_bytes`.
     #[must_use]
     pub const fn new(max_transition_logical_bytes: NonZeroU64) -> Self {
@@ -198,11 +204,12 @@ impl RocksDbWalletFencedStore {
 
     /// Applies one atomic transition toward the settled fence at `target_height`.
     ///
-    /// `target_height` must be at or below the canonical settled tip. The
-    /// canonical store must still attest the current fence, and it must
-    /// attest the fence the step reaches before the step is written. Returns
-    /// the fence the store reached. A target at or below the current fence
-    /// leaves the store unchanged.
+    /// `target_height` must be at or below the canonical settled tip; a target
+    /// above it fails with [`RocksDbWalletError::AdvanceTargetNotSettled`]
+    /// before any step is written. The canonical store must still attest the
+    /// current fence, and it must attest the fence the step reaches before
+    /// the step is written. Returns the fence the store reached. A target at
+    /// or below the current fence leaves the store unchanged.
     pub fn advance_settled_step<Source>(
         &mut self,
         canonical_store: &Source,
@@ -216,13 +223,22 @@ impl RocksDbWalletFencedStore {
         if target_height <= current.through().height {
             return Ok(current);
         }
+        let canonical_settled_height = canonical_store
+            .wallet_projection_ready_evidence()
+            .sequence_checkpoint
+            .through()
+            .height;
+        if target_height > canonical_settled_height {
+            return Err(RocksDbWalletError::AdvanceTargetNotSettled {
+                target_height: target_height.value(),
+                canonical_settled_height: canonical_settled_height.value(),
+            });
+        }
         authenticated_settled_checkpoint(canonical_store, self.control.network, current)?;
-        let max_blocks = options
-            .max_transition_blocks
-            .get()
-            .min(MAX_CANONICAL_INCREMENTAL_REPLAY_BLOCKS);
-        let mut step_blocks =
-            settled_step_blocks(current.through().height, target_height, max_blocks);
+        let mut step_blocks = target_height
+            .value()
+            .saturating_sub(current.through().height.value())
+            .min(max_transition_blocks(options));
         loop {
             match self.try_settled_step(canonical_store, step_blocks, options) {
                 Err(RocksDbWalletError::TransitionLogicalByteLimit { .. }) if step_blocks > 1 => {
@@ -298,6 +314,15 @@ impl RocksDbWalletFencedStore {
     /// tip, event, and sequence digest. The returned store is READY and
     /// follows canonical events from that fence. On any error the store stays
     /// FENCED at the last completed step.
+    ///
+    /// Both limits in `options` bind every transition, including the final
+    /// one and a READY publication that writes only the control record. A
+    /// canonical unsettled suffix longer than
+    /// [`WalletFenceAdvanceOptions::max_transition_blocks`] fails with
+    /// [`RocksDbWalletError::ReadyHandoffExceedsTransitionBlocks`], and one
+    /// deeper than the store's undo depth fails with
+    /// [`RocksDbWalletError::ReadyHandoffExceedsUndoDepth`], both before any
+    /// step is written.
     pub fn advance_to_ready<Source>(
         mut self,
         canonical_store: &Source,
@@ -309,6 +334,24 @@ impl RocksDbWalletFencedStore {
         let canonical_ready = canonical_store.wallet_projection_ready_evidence();
         let source = canonical_source_identity(&canonical_ready);
         let settled_tip = source.settled_tip();
+        let unsettled_blocks = source
+            .source_position()
+            .tip
+            .height
+            .value()
+            .saturating_sub(settled_tip.height.value());
+        if unsettled_blocks > max_transition_blocks(options) {
+            return Err(RocksDbWalletError::ReadyHandoffExceedsTransitionBlocks {
+                unsettled_blocks,
+                max_transition_blocks: max_transition_blocks(options),
+            });
+        }
+        if unsettled_blocks > self.control.supported_reorg_depth {
+            return Err(RocksDbWalletError::ReadyHandoffExceedsUndoDepth {
+                unsettled_blocks,
+                supported_reorg_depth: self.control.supported_reorg_depth,
+            });
+        }
         self.advance_to_settled_fence(canonical_store, settled_tip.height, options)?;
         authenticated_settled_checkpoint(canonical_store, self.control.network, self.fence())?;
         if self.fence().through() != settled_tip {
@@ -363,7 +406,12 @@ impl RocksDbWalletFencedStore {
             };
             let next_control =
                 self.next_control(WalletProjectionBuildState::Ready(ready_evidence.clone()))?;
-            publish_control_only(&self.bounded_open, &self.control, &next_control)?;
+            publish_control_only(
+                &self.bounded_open,
+                &self.control,
+                &next_control,
+                options.max_transition_logical_bytes,
+            )?;
             self.control = next_control;
             return Ok(ready_evidence);
         };
@@ -403,6 +451,36 @@ impl RocksDbWalletFencedStore {
         Ok(ready_evidence)
     }
 
+    /// Raises the undo depth the store retains once it becomes READY.
+    ///
+    /// A FENCED store holds no undo rows, so it can adopt any deeper canonical
+    /// reorg window. Lowering the depth is refused, as for a READY store.
+    pub fn raise_supported_reorg_depth(
+        &mut self,
+        supported_reorg_depth: u32,
+    ) -> Result<(), RocksDbWalletError> {
+        if supported_reorg_depth == self.control.supported_reorg_depth {
+            return Ok(());
+        }
+        if supported_reorg_depth < self.control.supported_reorg_depth {
+            return Err(RocksDbWalletError::ProjectionTransitionRejected {
+                reason: "a fenced wallet's undo depth cannot be lowered",
+            });
+        }
+        let next_control = WalletStoreControlRecord {
+            supported_reorg_depth,
+            ..self.next_control(self.control.build_state.clone())?
+        };
+        publish_control_only(
+            &self.bounded_open,
+            &self.control,
+            &next_control,
+            WalletFenceAdvanceOptions::DEFAULT_TRANSITION_LOGICAL_BYTES,
+        )?;
+        self.control = next_control;
+        Ok(())
+    }
+
     fn next_control(
         &self,
         build_state: WalletProjectionBuildState,
@@ -421,14 +499,13 @@ impl RocksDbWalletFencedStore {
     }
 }
 
-/// Blocks the next settled step applies: at most `max_blocks`, ending at the
-/// next settled-segment boundary when one comes first, so the canonical
-/// store attests the step's fence from a persisted checkpoint.
-fn settled_step_blocks(current: BlockHeight, target: BlockHeight, max_blocks: u32) -> u32 {
-    let remaining = target.value().saturating_sub(current.value());
-    let to_boundary =
-        DEFAULT_SETTLED_SEGMENT_BLOCKS - current.value() % DEFAULT_SETTLED_SEGMENT_BLOCKS;
-    remaining.min(max_blocks).min(to_boundary).max(1)
+/// Most blocks one transition applies under `options`, capped at the
+/// canonical incremental replay limit.
+fn max_transition_blocks(options: WalletFenceAdvanceOptions) -> u32 {
+    options
+        .max_transition_blocks
+        .get()
+        .min(MAX_CANONICAL_INCREMENTAL_REPLAY_BLOCKS)
 }
 
 fn canonical_slice<Source>(

@@ -129,6 +129,14 @@ fn construct_canonical(
     path: &Path,
     blocks: &[CanonicalBlockFacts],
 ) -> Result<RocksDbCanonicalStore, Box<dyn std::error::Error>> {
+    construct_canonical_with_window(path, blocks, REORG_WINDOW_BLOCKS)
+}
+
+fn construct_canonical_with_window(
+    path: &Path,
+    blocks: &[CanonicalBlockFacts],
+    reorg_window_blocks: u32,
+) -> Result<RocksDbCanonicalStore, Box<dyn std::error::Error>> {
     let activations = inactive_upgrade_activations()?;
     let tip = blocks
         .last()
@@ -139,7 +147,7 @@ fn construct_canonical(
         0,
         tip,
         RawBlobRetention::All,
-        CanonicalReorgPolicy::new(REORG_WINDOW_BLOCKS)?,
+        CanonicalReorgPolicy::new(reorg_window_blocks)?,
     )?;
     let mut builder = RocksDbCanonicalBuilder::create_fresh(
         path,
@@ -819,8 +827,9 @@ fn advancing_between_settled_fences_equals_a_direct_build_at_each_fence() -> Tes
     // keeps its fence.
     assert!(matches!(
         advanced.advance_to_settled_fence(&canonical, BlockHeight::new(10), advance_options(2)?),
-        Err(RocksDbWalletError::CanonicalReplay {
-            source: CanonicalStoreError::SettledPrefixUnavailable { .. }
+        Err(RocksDbWalletError::AdvanceTargetNotSettled {
+            target_height: 10,
+            canonical_settled_height: 9
         })
     ));
     assert_eq!(advanced.fenced_evidence(), &before);
@@ -1055,4 +1064,215 @@ fn a_crash_between_advance_steps_resumes_from_the_last_written_fence() -> TestRe
     )?;
     assert_eq!(ready.ready_evidence(), direct.store.ready_evidence());
     Ok(())
+}
+
+/// Canonical store built through block 6 and followed through block 10 under
+/// `reorg_window_blocks`.
+fn followed_canonical_with_window(
+    temporary: &TempDir,
+    name: &str,
+    reorg_window_blocks: u32,
+) -> Result<RocksDbCanonicalStore, Box<dyn std::error::Error>> {
+    let blocks = chain(10, 0, u32::MAX);
+    let mut canonical = construct_canonical_with_window(
+        &temporary.path().join(name),
+        &blocks[..6],
+        reorg_window_blocks,
+    )?;
+    // Each append settles the block a full window below the new tip.
+    let settled_lag = usize::try_from(reorg_window_blocks - 1)?;
+    let activations = inactive_upgrade_activations()?;
+    for index in 6..blocks.len() {
+        let fence = canonical.event_fence();
+        let previous_settled = canonical.sequence_checkpoint().through();
+        let settled = index
+            .checked_sub(settled_lag)
+            .map(|settled_index| block_id(&blocks[settled_index]))
+            .filter(|block| block.height > previous_settled.height)
+            .unwrap_or(previous_settled);
+        canonical = canonical
+            .commit_live_append(
+                CanonicalLiveAppend::new(
+                    fence,
+                    canonical_build_block(blocks[index].clone(), true),
+                    Vec::new(),
+                    settled,
+                    UnixTimestampMillis::new(1_750_000_000_001 + u64::try_from(index)?),
+                ),
+                &activations,
+            )?
+            .0;
+    }
+    Ok(canonical)
+}
+
+fn options_with_depth(supported_reorg_depth: u32) -> RocksDbWalletBuildOptions {
+    RocksDbWalletBuildOptions {
+        supported_reorg_depth,
+        ..RocksDbWalletBuildOptions::for_local_tests()
+    }
+}
+
+#[test]
+fn a_target_above_the_canonical_settled_tip_is_refused_before_any_step() -> TestResult {
+    let temporary = TempDir::new()?;
+    let canonical = followed_canonical(&temporary, "canonical", 0, u32::MAX)?;
+    let wallet_path = temporary.path().join("wallet");
+    let mut fenced =
+        build_wallet_at_settled_fence(&canonical, &wallet_path, options(), BlockHeight::new(3))?
+            .store;
+    for attempt in [
+        fenced.advance_to_settled_fence(&canonical, BlockHeight::new(10), advance_options(2)?),
+        fenced.advance_settled_step(&canonical, BlockHeight::new(10), advance_options(2)?),
+    ] {
+        assert!(matches!(
+            attempt,
+            Err(RocksDbWalletError::AdvanceTargetNotSettled {
+                target_height: 10,
+                canonical_settled_height: 9
+            })
+        ));
+    }
+    assert_eq!(fenced.fence().through().height.value(), 3);
+    drop(fenced);
+    assert_eq!(
+        open_fenced(&wallet_path, &canonical)?
+            .fence()
+            .through()
+            .height
+            .value(),
+        3
+    );
+    Ok(())
+}
+
+#[test]
+fn a_ready_publication_without_rows_holds_to_the_logical_byte_limit() -> TestResult {
+    let temporary = TempDir::new()?;
+    // A freshly constructed canonical store has equal settled and visible tips.
+    let canonical =
+        construct_canonical(&temporary.path().join("canonical"), &chain(6, 0, u32::MAX))?;
+    assert_eq!(
+        canonical.ready_evidence().visible_tip,
+        canonical.sequence_checkpoint().through()
+    );
+    let wallet_path = temporary.path().join("wallet");
+    drop(build_wallet_at_settled_fence(
+        &canonical,
+        &wallet_path,
+        options(),
+        BlockHeight::new(6),
+    )?);
+
+    let tiny = WalletFenceAdvanceOptions {
+        max_transition_logical_bytes: NonZeroU64::MIN,
+        ..advance_options(4)?
+    };
+    assert!(matches!(
+        open_fenced(&wallet_path, &canonical)?.advance_to_ready(&canonical, tiny),
+        Err(RocksDbWalletError::TransitionLogicalByteLimit { .. })
+    ));
+    let oversized = WalletFenceAdvanceOptions {
+        max_transition_logical_bytes: NonZeroU64::new(
+            zinder_wallet_rocksdb::MAX_WALLET_PROJECTION_TRANSITION_LOGICAL_BYTES + 1,
+        )
+        .ok_or("zero bytes")?,
+        ..advance_options(4)?
+    };
+    assert!(matches!(
+        open_fenced(&wallet_path, &canonical)?.advance_to_ready(&canonical, oversized),
+        Err(RocksDbWalletError::InvalidTransitionLogicalByteLimit { .. })
+    ));
+    // Both refusals left the store FENCED at the canonical tip.
+    let ready =
+        open_fenced(&wallet_path, &canonical)?.advance_to_ready(&canonical, advance_options(4)?)?;
+    let direct = build_wallet_from_canonical(
+        &canonical,
+        temporary.path().join("wallet-direct"),
+        options(),
+    )?;
+    assert_eq!(ready.ready_evidence(), direct.store.ready_evidence());
+    Ok(())
+}
+
+#[test]
+fn a_ready_handoff_longer_than_the_transition_block_limit_is_refused_while_fenced() -> TestResult {
+    let temporary = TempDir::new()?;
+    // A three-block window settles through block 8 and leaves two unsettled.
+    let canonical = followed_canonical_with_window(&temporary, "canonical", 3)?;
+    assert_eq!(canonical.sequence_checkpoint().through().height.value(), 8);
+    let wallet_path = temporary.path().join("wallet");
+    drop(build_wallet_at_settled_fence(
+        &canonical,
+        &wallet_path,
+        options_with_depth(3),
+        BlockHeight::new(4),
+    )?);
+    assert!(matches!(
+        open_fenced(&wallet_path, &canonical)?.advance_to_ready(&canonical, advance_options(1)?),
+        Err(RocksDbWalletError::ReadyHandoffExceedsTransitionBlocks {
+            unsettled_blocks: 2,
+            max_transition_blocks: 1
+        })
+    ));
+    let fenced = open_fenced(&wallet_path, &canonical)?;
+    assert_eq!(fenced.fence().through().height.value(), 4);
+    let ready = fenced.advance_to_ready(&canonical, advance_options(2)?)?;
+    let direct = build_wallet_from_canonical(
+        &canonical,
+        temporary.path().join("wallet-direct"),
+        options_with_depth(3),
+    )?;
+    assert_eq!(ready.ready_evidence(), direct.store.ready_evidence());
+    assert_eq!(ready.ready_evidence().row_counts.reorg_undo_count, 2);
+    Ok(())
+}
+
+#[test]
+fn a_raised_reorg_window_is_adopted_by_raising_the_fenced_undo_depth() -> TestResult {
+    let temporary = TempDir::new()?;
+    let canonical = followed_canonical_with_window(&temporary, "canonical", 3)?;
+    let wallet_path = temporary.path().join("wallet");
+    let mut fenced = build_wallet_at_settled_fence(
+        &canonical,
+        &wallet_path,
+        options_with_depth(1),
+        BlockHeight::new(4),
+    )?
+    .store;
+    assert!(matches!(
+        open_fenced_after(fenced, &wallet_path, &canonical)?
+            .advance_to_ready(&canonical, advance_options(4)?),
+        Err(RocksDbWalletError::ReadyHandoffExceedsUndoDepth {
+            unsettled_blocks: 2,
+            supported_reorg_depth: 1
+        })
+    ));
+    fenced = open_fenced(&wallet_path, &canonical)?;
+    assert_eq!(fenced.fence().through().height.value(), 4);
+    assert!(matches!(
+        fenced.raise_supported_reorg_depth(0),
+        Err(RocksDbWalletError::ProjectionTransitionRejected { .. })
+    ));
+    fenced.raise_supported_reorg_depth(3)?;
+    drop(fenced);
+    let fenced = open_fenced(&wallet_path, &canonical)?;
+    assert_eq!(fenced.supported_reorg_depth(), 3);
+    let ready = fenced.advance_to_ready(&canonical, advance_options(4)?)?;
+    let direct = build_wallet_from_canonical(
+        &canonical,
+        temporary.path().join("wallet-direct"),
+        options_with_depth(3),
+    )?;
+    assert_eq!(ready.ready_evidence(), direct.store.ready_evidence());
+    Ok(())
+}
+
+fn open_fenced_after(
+    previous: RocksDbWalletFencedStore,
+    wallet_path: &Path,
+    canonical: &RocksDbCanonicalStore,
+) -> Result<RocksDbWalletFencedStore, RocksDbWalletError> {
+    drop(previous);
+    open_fenced(wallet_path, canonical)
 }

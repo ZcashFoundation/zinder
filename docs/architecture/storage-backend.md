@@ -312,16 +312,22 @@ recovery opens refuse it with `StoreFenced`, and the readiness probe reports it
 as fenced rather than ready.
 
 **Advancing a FENCED store.** A FENCED store advances in atomic steps of at
-most 4,096 blocks. Each step checks that the canonical store still attests the
-current fence, replays the next settled blocks, and writes their rows with the
-new fence in one synchronous batch, so a crash leaves the store FENCED at the
-last completed step. Steps end at settled-segment boundaries when they can, so
-the canonical store attests the new fence from a persisted checkpoint. A step
-that would exceed its logical-byte limit is retried with half as many blocks.
+most 4,096 blocks, or fewer when the caller sets a lower limit. Each step checks
+that the canonical store still attests the current fence, replays the next
+settled blocks, and writes their rows with the new fence in one synchronous
+batch, so a crash leaves the store FENCED at the last completed step. A target
+above the canonical settled tip is refused before any step. A step that would
+exceed its logical-byte limit is retried with half as many blocks.
+
 To become READY, the store first advances to the canonical settled tip. One
 more transition then applies the unsettled blocks through the visible tip with
 their undo rows and records the canonical epoch, tip, and chain event, after
-which the store follows canonical events like a freshly built READY store.
+which the store follows canonical events like a freshly built READY store. The
+caller's block and logical-byte limits bind that transition too, including when
+it writes only the control record. An unsettled suffix longer than the block
+limit, or deeper than the store's undo depth, is refused before any step. A
+FENCED store holds no undo rows, so it can raise its undo depth to a deeper
+canonical reorg window first.
 
 **Row digest.** The row accumulator is a 2,048-byte `LtHash16` accumulator
 over every row of the seven families (`WalletProjectionRowFamily` tags `1..=7`,
