@@ -164,6 +164,8 @@ services:
       - /usr/local/bin/docker-entrypoint.sh
     environment:
       # These credentials are public and valid only for this local environment.
+      # POSTGRES_USER becomes the bootstrap superuser, which the segmented
+      # runs need to list pg_wal and to run CHECKPOINT between copies.
       POSTGRES_DB: ${ZINDER_BENCH_POSTGRES_DATABASE:-zinder_bench}
       POSTGRES_USER: ${ZINDER_BENCH_POSTGRES_USER:-zinder_bench}
       POSTGRES_PASSWORD: ${ZINDER_BENCH_POSTGRES_PASSWORD:-zinder_bench_local_only}

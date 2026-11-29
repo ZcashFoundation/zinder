@@ -6,14 +6,61 @@ fail() {
   exit 1
 }
 
+# Checks a range-streaming summary, which both engines report, against the
+# tip it must end at: the range, every reader, and the rates that each
+# reader's blocks, bytes, and elapsed seconds give.
+range_streaming_definitions='
+  def lowercase_sha256: type == "string" and test("^[0-9a-f]{64}$");
+  def close_to($actual; $expected):
+    (($actual - $expected) | fabs)
+    <= ([($actual | fabs), ($expected | fabs), 1] | max) * 0.000000001;
+  def range_streaming_consistent($tip_height):
+    . as $streamed
+    | ($streamed.output) as $output
+    | ($streamed.readers | type == "array" and length > 0) as $has_readers
+    | ($streamed.reader_count | type == "number" and . >= 1)
+    and ($streamed.chunk_blocks | type == "number" and . >= 1)
+    and $streamed.end_height == $tip_height
+    and $streamed.start_height <= $streamed.end_height
+    and $streamed.block_count == ($streamed.end_height - $streamed.start_height + 1)
+    and $output.block_count == $streamed.block_count
+    and $output.first_height == $streamed.start_height
+    and $output.last_height == $streamed.end_height
+    and ($output.digest_sha256 | lowercase_sha256)
+    and $has_readers
+    and ($streamed.readers | length == $streamed.reader_count)
+    and all($streamed.readers[];
+      .block_count == $streamed.block_count
+      and .output_bytes == $output.stored_bytes
+      and (.elapsed_seconds | type == "number" and . > 0)
+      and (.blocks_per_second | type == "number" and . > 0)
+      and (.bytes_per_second | type == "number" and . > 0)
+      and close_to(.blocks_per_second; .block_count / .elapsed_seconds)
+      and close_to(.bytes_per_second; .output_bytes / .elapsed_seconds))
+    and close_to($streamed.wall_clock_seconds; [$streamed.readers[].elapsed_seconds] | max)
+    and close_to(
+      $streamed.per_reader_blocks_per_second_mean;
+      ([$streamed.readers[].blocks_per_second] | add) / $streamed.reader_count
+    )
+    and close_to($streamed.per_reader_blocks_per_second_min; [$streamed.readers[].blocks_per_second] | min)
+    and close_to(
+      $streamed.per_reader_bytes_per_second_mean;
+      ([$streamed.readers[].bytes_per_second] | add) / $streamed.reader_count
+    )
+    and close_to(
+      $streamed.aggregate_blocks_per_second;
+      ([$streamed.readers[].block_count] | add) / $streamed.wall_clock_seconds
+    )
+    and close_to(
+      $streamed.aggregate_bytes_per_second;
+      ([$streamed.readers[].output_bytes] | add) / $streamed.wall_clock_seconds
+    );
+'
+
 validate_segmented_report() {
   local report_path="$1"
   [[ -f "$report_path" ]] || fail "segmented report does not exist: $report_path"
-  jq -e '
-    def lowercase_sha256: type == "string" and test("^[0-9a-f]{64}$");
-    def close_to($actual; $expected):
-      (($actual - $expected) | fabs)
-      <= ([($actual | fabs), ($expected | fabs), 1] | max) * 0.000000001;
+  jq -e "$range_streaming_definitions"'
     def sum_or_null($left; $right):
       if $left == null or $right == null then null else $left + $right end;
     def limits_match($left; $right):
@@ -66,46 +113,27 @@ validate_segmented_report() {
       | phase_range(.tip_follow.contended_first_height; .tip_follow.contended_last_height;
           .tip_follow.contended_commit_latencies_ms.sample_count) as $contended
       | ((.attached_build.uncontended_copy_attach_seconds // null) | type == "number" and . >= 0) as $copy
+      | ((.attached_build.checkpoint_between_copies_seconds // null) | type == "number" and . >= 0) as $checkpoint
       | if $uncontended == "inconsistent" or $contended == "inconsistent" then false
         elif .configuration.tip_phase_layout == "split" then
           ($copy | not)
-          and (.attached_build == null or .attached_build.uncontended_copy_attach_seconds == null)
+          and (.attached_build == null
+            or (.attached_build.uncontended_copy_attach_seconds == null
+              and .attached_build.checkpoint_between_copies_seconds == null))
           and (if $uncontended == null then $contended == null and .configuration.tip_follow_block_count == 0
                elif $contended == null then $uncontended == [$tip_start, $tip_end]
                else $uncontended[0] == $tip_start and $contended[0] == $uncontended[1] + 1
                  and $contended[1] == $tip_end end)
         elif .configuration.tip_phase_layout == "replayed-on-copies" then
-          $copy and .configuration.run_kind == "attach"
+          $copy and $checkpoint and .configuration.run_kind == "attach"
           and $uncontended == [$tip_start, $tip_end] and $contended == $uncontended
         else false end;
     def covers_readers($observed; $readers):
       if $readers == null then $observed == null
       else ($observed | type == "number") and $observed >= $readers end;
-    def range_streaming_consistent($tip_height):
-      . as $streamed
-      | ($streamed.output) as $output
-      | ($streamed.reader_count | type == "number" and . >= 1)
-      and ($streamed.chunk_blocks | type == "number" and . >= 1)
-      and $streamed.end_height == $tip_height
-      and $streamed.start_height <= $streamed.end_height
-      and $streamed.block_count == ($streamed.end_height - $streamed.start_height + 1)
-      and $output.block_count == $streamed.block_count
-      and $output.first_height == $streamed.start_height
-      and $output.last_height == $streamed.end_height
-      and ($output.digest_sha256 | lowercase_sha256)
-      and ($streamed.readers | type == "array" and length == $streamed.reader_count)
-      and all($streamed.readers[];
-        .block_count == $streamed.block_count
-        and .output_bytes == $output.stored_bytes
-        and (.blocks_per_second | type == "number" and . > 0)
-        and (.bytes_per_second | type == "number" and . > 0))
-      and close_to(
-        $streamed.per_reader_blocks_per_second_mean;
-        ([$streamed.readers[].blocks_per_second] | add) / $streamed.reader_count
-      );
     .contract_identity == "benchmark-report"
     and .measurement_kind == "postgres-segmented-storage"
-    and .report_format_version == 5
+    and .report_format_version == 6
     and .storage_candidate.id == "postgres-segmented-storage"
     and .storage_candidate.canonical_engine == "postgres"
     and .storage_candidate.topology == "postgres-segmented"

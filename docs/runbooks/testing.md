@@ -87,7 +87,9 @@ workspace build hides.
 ### PostgreSQL gate
 
 The URL must name a fresh database, because the test leaves its schema in
-place and then checks that reuse is rejected.
+place and then checks that reuse is rejected. Connect as a superuser: the
+tier creates and drops a temporary role to check that a run refuses a role
+that cannot list `pg_wal` or run `CHECKPOINT`.
 [Storage benchmark environment](../../deploy/storage-benchmark.md#run-the-postgresql-driver-integration-gate)
 shows how to start and remove that database.
 

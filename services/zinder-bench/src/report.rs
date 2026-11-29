@@ -55,7 +55,7 @@ pub const ROCKSDB_CANONICAL_FIXTURE_REPLAY_REPORT_FORMAT_VERSION: u32 = 1;
 /// Machine-readable report schema version for `rocksdb-storage-lifecycle` reports.
 pub const ROCKSDB_STORAGE_LIFECYCLE_REPORT_FORMAT_VERSION: u32 = 2;
 /// Machine-readable report schema version for `postgres-segmented-storage` reports.
-pub const POSTGRES_SEGMENTED_REPORT_FORMAT_VERSION: u32 = 5;
+pub const POSTGRES_SEGMENTED_REPORT_FORMAT_VERSION: u32 = 6;
 /// Statistic the tip-commit latency gate compares with 2,000 ms.
 pub const TIP_COMMIT_GATE_STATISTIC: &str = "max-ms-of-uncontended-and-contended-phases";
 /// Minimum ratio of the `PostgreSQL` to `RocksDB` per-reader streaming rate (ADR-0004 Decision 7).
@@ -1685,6 +1685,9 @@ pub struct PostgresSegmentedAttachedBuildSummary {
     /// Seconds spent attaching to the uncontended copy, for the
     /// `replayed-on-copies` layout.
     pub uncontended_copy_attach_seconds: Option<f64>,
+    /// Seconds the `CHECKPOINT` between the uncontended and the contended
+    /// copy took, for the `replayed-on-copies` layout; set exactly when it ran.
+    pub checkpoint_between_copies_seconds: Option<f64>,
 }
 
 /// SHA-256 of each baseline report file the run compared against.
@@ -2690,25 +2693,31 @@ impl PostgresSegmentedStorageReport {
                     && ends_at_tip(second)
             }
             ("replayed-on-copies", Some(first), Some(second)) => {
-                self.attached_build
-                    .as_ref()
-                    .is_some_and(|build| build.uncontended_copy_attach_seconds.is_some())
+                self.attached_build.is_some()
                     && first == second
                     && starts_at_tip(first)
                     && ends_at_tip(first)
             }
             _ => false,
         };
-        let copy_recorded = self
-            .attached_build
-            .as_ref()
-            .and_then(|build| build.uncontended_copy_attach_seconds)
-            .is_some();
+        let seconds_recorded = |seconds: Option<f64>| {
+            seconds.is_some_and(|seconds| seconds.is_finite() && seconds >= 0.0)
+        };
+        let replayed = self.configuration.tip_phase_layout == "replayed-on-copies";
+        let (copy_attach, copies_checkpoint) =
+            self.attached_build.as_ref().map_or((None, None), |build| {
+                (
+                    build.uncontended_copy_attach_seconds,
+                    build.checkpoint_between_copies_seconds,
+                )
+            });
         if !consistent
-            || copy_recorded != (self.configuration.tip_phase_layout == "replayed-on-copies")
+            || copy_attach.is_some() != replayed
+            || copies_checkpoint.is_some() != replayed
+            || (replayed && !(seconds_recorded(copy_attach) && seconds_recorded(copies_checkpoint)))
         {
             return Err(BenchError::report_format(
-                "postgres-segmented tip phases must follow the halves of the tip blocks when split, or every tip block on two copies when replayed",
+                "postgres-segmented tip phases must follow the halves of the tip blocks when split, or every tip block on two copies separated by a CHECKPOINT when replayed",
             ));
         }
         Ok(())
@@ -3273,6 +3282,7 @@ pub fn build_postgres_segmented_storage_report(
     let tip_hash_hex = hex::encode(zinder_core::wire::encode_internal_block_hash(run.tip_hash));
     let fixture_sequence_digest_match = run_digest_matches_fixture(&run, &fixture);
     let (bulk_build_seconds, bulk_build_blocks_per_second) = bulk_build_rate(&run);
+    let attached_build = attached_build_summary(&run);
     let matched_baseline = matched_build_baseline(&fixture, &run, inputs.baseline.as_ref());
     let preparation = segmented_comparison::postgres_preparation_summary(
         &run,
@@ -3284,7 +3294,10 @@ pub fn build_postgres_segmented_storage_report(
     let size_comparison = segmented_comparison::compare_size(&run, matched_baseline);
     let streaming_comparison = segmented_comparison::compare_streaming(
         envelopes,
-        run.range_streaming_pre_read,
+        (
+            run.range_streaming_pre_read,
+            run.writer_state_released.is_some(),
+        ),
         inputs.streaming_baseline.as_ref(),
     );
     let adr0004_gate_evaluation = evaluate_adr0004_gates(
@@ -3308,9 +3321,6 @@ pub fn build_postgres_segmented_storage_report(
     let durable_checkpoint_performed = run.durable_checkpoint_performed;
     let range_streaming = run.range_streaming;
     let pooled_reader_clients = run.pooled_reader_clients;
-    let attached_build = run
-        .attached_build
-        .map(|evidence| attached_build_summary(evidence, run.uncontended_copy_attach_duration));
     let baseline_reports = PostgresSegmentedBaselineReports::from_inputs(
         inputs.baseline.as_ref(),
         inputs.streaming_baseline.as_ref(),
@@ -3376,25 +3386,31 @@ impl PostgresSegmentedBaselineReports {
     }
 }
 
+/// The completed build an attach run continued, with the uncontended copy's
+/// attach and checkpoint for a replayed layout.
 fn attached_build_summary(
-    evidence: crate::postgres_segmented::attach::AttachedBuildEvidence,
-    uncontended_copy_attach: Option<std::time::Duration>,
-) -> PostgresSegmentedAttachedBuildSummary {
-    PostgresSegmentedAttachedBuildSummary {
-        build_fixture_manifest_sha256: evidence.build_fixture_manifest_sha256,
+    run: &crate::postgres_segmented::PostgresSegmentedRunReport,
+) -> Option<PostgresSegmentedAttachedBuildSummary> {
+    let evidence = run.attached_build.as_ref()?;
+    Some(PostgresSegmentedAttachedBuildSummary {
+        build_fixture_manifest_sha256: evidence.build_fixture_manifest_sha256.clone(),
         build_first_height: evidence.build_first_height.value(),
         build_tip_height: evidence.build_tip_height.value(),
         build_tip_hash_hex: hex::encode(zinder_core::wire::encode_internal_block_hash(
             evidence.build_tip_hash,
         )),
-        build_sequence_digest_sha256: evidence.build_sequence_digest_hex,
+        build_sequence_digest_sha256: evidence.build_sequence_digest_hex.clone(),
         build_block_count: evidence.build_block_count,
         writer_epoch: evidence.writer_epoch,
         attach_seconds: evidence.attach_duration.as_secs_f64(),
         vacuum_wait_seconds: evidence.vacuum_wait_duration.as_secs_f64(),
-        uncontended_copy_attach_seconds: uncontended_copy_attach
+        uncontended_copy_attach_seconds: run
+            .uncontended_copy_attach_duration
             .map(|duration| duration.as_secs_f64()),
-    }
+        checkpoint_between_copies_seconds: run
+            .checkpoint_between_copies_duration
+            .map(|duration| duration.as_secs_f64()),
+    })
 }
 
 /// Whether the blocks the run prepared reproduce the fixture's sequence
@@ -6831,9 +6847,33 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
         )
     }
 
+    fn sample_postgres_segmented_timings()
+    -> crate::postgres_segmented::PostgresSegmentedBuildTimings {
+        crate::postgres_segmented::PostgresSegmentedBuildTimings {
+            wall_clock_seconds: 2.0,
+            prepare_seconds: 0.2,
+            tip_prepare_seconds: 0.05,
+            schema_create_seconds: 0.0,
+            wallet_projection_seconds: 0.0,
+            seal_seconds: 0.2,
+            bulk_copy_seconds: 0.3,
+            wallet_copy_seconds: 0.1,
+            finalize_seconds: 0.3,
+            wallet_finalize_seconds: 0.1,
+            durable_checkpoint_seconds: 0.05,
+            post_build_vacuum_seconds: 0.02,
+            uncontended_tip_follow_seconds: 0.4,
+            contended_tip_follow_seconds: 0.4,
+            fresh_validation_seconds: 0.1,
+            footprint_measurement_seconds: 0.1,
+            completion_seconds: 0.01,
+            range_streaming_seconds: 0.0,
+        }
+    }
+
     fn sample_postgres_segmented_run() -> crate::postgres_segmented::PostgresSegmentedRunReport {
         use crate::postgres_segmented::{
-            PostgresSegmentedBuildTimings, PostgresSegmentedRunReport,
+            PostgresSegmentedRunReport, WriterStateReleased,
             reader::ReaderConnectionMode,
             tip_follow::{LatencyPercentilesMillis, TipFollowRunMetrics},
         };
@@ -6853,6 +6893,8 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
             tip_phase_layout: crate::postgres_segmented::TipPhaseLayout::Split,
             tip_phase_heights: (Some((7, 8)), Some((9, 10))),
             uncontended_copy_attach_duration: None,
+            checkpoint_between_copies_duration: None,
+            writer_state_released: Some(WriterStateReleased::for_report_tests()),
             bulk_block_count: 6,
             tip_follow_block_count: 4,
             total_block_count: 10,
@@ -6864,26 +6906,7 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
             live_tail_blocks_verified: 2,
             raw_blocks_verified: 0,
             server_settings: sample_postgres_server_settings(),
-            timings: PostgresSegmentedBuildTimings {
-                wall_clock_seconds: 2.0,
-                prepare_seconds: 0.2,
-                tip_prepare_seconds: 0.05,
-                schema_create_seconds: 0.0,
-                wallet_projection_seconds: 0.0,
-                seal_seconds: 0.2,
-                bulk_copy_seconds: 0.3,
-                wallet_copy_seconds: 0.1,
-                finalize_seconds: 0.3,
-                wallet_finalize_seconds: 0.1,
-                durable_checkpoint_seconds: 0.05,
-                post_build_vacuum_seconds: 0.02,
-                uncontended_tip_follow_seconds: 0.4,
-                contended_tip_follow_seconds: 0.4,
-                fresh_validation_seconds: 0.1,
-                footprint_measurement_seconds: 0.1,
-                completion_seconds: 0.01,
-                range_streaming_seconds: 0.0,
-            },
+            timings: sample_postgres_segmented_timings(),
             tip_follow: TipFollowRunMetrics {
                 uncontended: sample_tip_phase(7, &[5.0, 6.0]),
                 contended: sample_tip_phase(9, &[7.0, 9.0]),
@@ -7166,6 +7189,74 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
                 .adr0004_gate_evaluation
                 .streaming_throughput_ratio_vs_rocksdb,
             None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn postgres_segmented_streaming_reports_the_writer_release_the_run_recorded()
+    -> Result<(), crate::BenchError> {
+        let mut inputs = sample_postgres_segmented_inputs();
+        inputs.run.range_streaming = Some(sample_range_streaming(&"ab".repeat(32), 60.0));
+        inputs.run.timings.range_streaming_seconds = 0.2;
+        let released = super::build_postgres_segmented_storage_report(
+            sample_fixture_summary(),
+            inputs.clone(),
+        );
+        released.validate()?;
+        assert!(
+            segmented(&released)?
+                .streaming_comparison
+                .postgres_writer_state_released
+        );
+
+        inputs.run.writer_state_released = None;
+        let held = super::build_postgres_segmented_storage_report(sample_fixture_summary(), inputs);
+        assert!(
+            !segmented(&held)?
+                .streaming_comparison
+                .postgres_writer_state_released
+        );
+        assert!(held.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn postgres_segmented_replayed_layout_records_the_checkpoint_between_copies()
+    -> Result<(), crate::BenchError> {
+        let (fixture, mut inputs) = sample_attach_inputs();
+        inputs.run.tip_phase_layout = crate::postgres_segmented::TipPhaseLayout::ReplayedOnCopies;
+        inputs.run.tip_phase_heights = (Some((7, 10)), Some((7, 10)));
+        inputs.run.tip_follow.uncontended = sample_tip_phase(7, &[5.0, 6.0, 5.5, 6.5]);
+        inputs.run.tip_follow.contended = sample_tip_phase(7, &[7.0, 9.0, 8.0, 7.5]);
+        inputs.run.tip_follow.mempool_admits = 32;
+        inputs.run.uncontended_copy_attach_duration = Some(std::time::Duration::from_secs(1));
+        inputs.run.checkpoint_between_copies_duration = Some(std::time::Duration::from_millis(250));
+        let replayed =
+            super::build_postgres_segmented_storage_report(fixture.clone(), inputs.clone());
+        replayed.validate()?;
+        assert_eq!(
+            segmented(&replayed)?
+                .attached_build
+                .as_ref()
+                .and_then(|build| build.checkpoint_between_copies_seconds),
+            Some(0.25)
+        );
+
+        let mut unseparated = inputs;
+        unseparated.run.checkpoint_between_copies_duration = None;
+        assert!(
+            super::build_postgres_segmented_storage_report(fixture, unseparated)
+                .validate()
+                .is_err()
+        );
+
+        let (split_fixture, mut split) = sample_attach_inputs();
+        split.run.checkpoint_between_copies_duration = Some(std::time::Duration::from_millis(250));
+        assert!(
+            super::build_postgres_segmented_storage_report(split_fixture, split)
+                .validate()
+                .is_err()
         );
         Ok(())
     }

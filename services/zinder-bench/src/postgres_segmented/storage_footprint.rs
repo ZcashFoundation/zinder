@@ -44,7 +44,8 @@ pub struct StorageFootprintSummary {
     /// `total_storage_bytes + recovery_wal_bytes`, the size the ADR-0004 gate compares.
     pub total_storage_bytes_with_recovery_wal: Option<u64>,
     /// Every file in the cluster's `pg_wal`, recycled and preallocated segments
-    /// included, when the role may list them; reported, not gated.
+    /// included. A run refuses a role that cannot list them, so a completed
+    /// run always measures it.
     pub pg_wal_directory_bytes: Option<u64>,
     /// Main heap fork bytes across all tables in the schema.
     pub total_heap_bytes: u64,
@@ -107,7 +108,7 @@ pub async fn measure_storage_footprint(
     let relations = measure_relation_footprints(client, schema).await?;
     let counts = measure_segment_counts(client, schema).await?;
     let recovery_wal_bytes = measure_recovery_wal_bytes(client).await?;
-    let pg_wal_directory_bytes = measure_pg_wal_directory_bytes(client).await?;
+    let pg_wal_directory_bytes = Some(measure_pg_wal_directory_bytes(client).await?);
 
     let mut canonical_storage_bytes = 0_u64;
     let mut wallet_storage_bytes = 0_u64;

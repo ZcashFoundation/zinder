@@ -320,8 +320,11 @@ pub async fn read_build_recorded_at_unix_micros(
 }
 
 /// Sums every file in the cluster's `pg_wal`, recycled and preallocated
-/// segments included, or returns `None` when the role may not list it.
-pub async fn measure_pg_wal_directory_bytes(client: &Client) -> Result<Option<u64>, BenchError> {
+/// segments included.
+///
+/// Listing `pg_wal` needs superuser or `pg_monitor`; without either the run
+/// fails, because the size comparison needs this figure.
+pub async fn measure_pg_wal_directory_bytes(client: &Client) -> Result<u64, BenchError> {
     match client
         .query_one(
             "SELECT COALESCE(SUM(size), 0)::BIGINT FROM pg_ls_waldir()",
@@ -329,14 +332,35 @@ pub async fn measure_pg_wal_directory_bytes(client: &Client) -> Result<Option<u6
         )
         .await
     {
-        Ok(row) => i64_to_u64(row.get(0), "pg_wal_directory_bytes").map(Some),
+        Ok(row) => i64_to_u64(row.get(0), "pg_wal_directory_bytes"),
         Err(err)
             if err.code() == Some(&tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE) =>
         {
-            Ok(None)
+            Err(candidate_error(
+                "the PostgreSQL role cannot list pg_wal with pg_ls_waldir(); grant it pg_monitor or connect as a superuser, because the size comparison needs the pg_wal directory bytes",
+            ))
         }
         Err(err) => Err(postgres_error("summing pg_wal files", &err)),
     }
+}
+
+/// Refuses a role that cannot run `CHECKPOINT`, which needs superuser or
+/// `pg_checkpoint`.
+pub async fn require_checkpoint_privilege(client: &Client) -> Result<(), BenchError> {
+    let may_checkpoint: bool = client
+        .query_one(
+            "SELECT COALESCE(pg_has_role(to_regrole('pg_checkpoint')::OID, 'USAGE'), FALSE)",
+            &[],
+        )
+        .await
+        .map_err(|err| postgres_error("checking the CHECKPOINT privilege", &err))?
+        .get(0);
+    if !may_checkpoint {
+        return Err(candidate_error(
+            "the PostgreSQL role cannot run CHECKPOINT; grant it pg_checkpoint or connect as a superuser, because the replayed-on-copies layout checkpoints between the copies",
+        ));
+    }
+    Ok(())
 }
 
 /// Measures the WAL crash recovery needs, or `None` when the role may not read

@@ -30,8 +30,8 @@ producer_lifecycle_report_format_version="$(sed -n \
 producer_segmented_report_format_version="$(sed -n \
   's/^pub const POSTGRES_SEGMENTED_REPORT_FORMAT_VERSION: u32 = \([0-9][0-9]*\);$/\1/p' \
   "$repository_root/services/zinder-bench/src/report.rs")"
-[[ "$producer_segmented_report_format_version" == "5" ]] ||
-  fail "postgres-segmented-storage producer report format version must be v5"
+[[ "$producer_segmented_report_format_version" == "6" ]] ||
+  fail "postgres-segmented-storage producer report format version must be v6"
 grep -Fq ".report_format_version == $producer_segmented_report_format_version" \
   "$validator" ||
   fail "$(basename "$validator") does not require segmented report format $producer_segmented_report_format_version"
@@ -1364,7 +1364,7 @@ cat >"$segmented_valid_report" <<'JSON'
 {
   "contract_identity": "benchmark-report",
   "measurement_kind": "postgres-segmented-storage",
-  "report_format_version": 5,
+  "report_format_version": 6,
   "storage_candidate": {
     "id": "postgres-segmented-storage",
     "canonical_engine": "postgres",
@@ -1747,7 +1747,8 @@ jq "$timed_commits_jq"'
       writer_epoch: 3,
       attach_seconds: 2.5,
       vacuum_wait_seconds: 0.1,
-      uncontended_copy_attach_seconds: null
+      uncontended_copy_attach_seconds: null,
+      checkpoint_between_copies_seconds: null
     }
   | .timings |= (.prepare_seconds = 0 | .schema_create_seconds = 0 | .wallet_projection_seconds = 0
       | .seal_seconds = 0 | .bulk_copy_seconds = 0 | .wallet_copy_seconds = 0 | .finalize_seconds = 0
@@ -1790,11 +1791,15 @@ jq '
       | .contended_commit_latencies_ms.sample_count = 200
       | .mempool_admits = 3200)
   | .attached_build.uncontended_copy_attach_seconds = 2.0
+  | .attached_build.checkpoint_between_copies_seconds = 0.5
 ' "$segmented_attach_report" >"$segmented_replayed_report"
 "$validator" --segmented-report "$segmented_replayed_report" >/dev/null ||
   fail "valid postgres-segmented-storage replayed attach report was rejected"
 for replayed_mutation in \
   '.attached_build.uncontended_copy_attach_seconds = null' \
+  '.attached_build.checkpoint_between_copies_seconds = null' \
+  'del(.attached_build.checkpoint_between_copies_seconds)' \
+  '.attached_build.checkpoint_between_copies_seconds = -1' \
   '.tip_follow.contended_first_height = 12 | .tip_follow.contended_commit_latencies_ms.sample_count = 199' \
   '.configuration.tip_phase_layout = "split"'; do
   jq "$replayed_mutation" "$segmented_replayed_report" >"$scratch_directory/segmented-replayed-mutated.json"
@@ -1807,6 +1812,7 @@ expect_attach_rejected split-phases-overlap '.tip_follow.contended_first_height 
 expect_attach_rejected split-phase-gap '.tip_follow.contended_first_height = 112 | .tip_follow.contended_commit_latencies_ms.sample_count = 99'
 expect_attach_rejected phase-heights-disagree-with-samples '.tip_follow.uncontended_last_height = 109'
 expect_attach_rejected split-with-uncontended-copy '.attached_build.uncontended_copy_attach_seconds = 1.0'
+expect_attach_rejected split-with-copies-checkpoint '.attached_build.checkpoint_between_copies_seconds = 0.5'
 expect_attach_rejected unknown-phase-layout '.configuration.tip_phase_layout = "interleaved"'
 expect_attach_rejected tip-fixture-gap '.fixture.from_height = 12 | .fixture.block_count = 199 | .configuration.tip_follow_block_count = 199 | .configuration.total_block_count = 199'
 expect_attach_rejected rebuilt-prefix '.configuration.bulk_block_count = 1 | .configuration.tip_follow_block_count = 199'
@@ -1976,6 +1982,12 @@ expect_streaming_rejected writer-state-held-while-streaming '.streaming_comparis
 expect_streaming_rejected postgres-evicted '.streaming_comparison.postgres_page_cache_eviction = "evicted-before-open"'
 expect_streaming_rejected matched-with-other-rocksdb-envelope '.streaming_comparison.rocksdb_cpu_limit_cores = 4.0'
 expect_streaming_rejected matched-with-client-sized-rocksdb '.streaming_comparison.rocksdb_cpu_limit_cores = 7.5 | .streaming_comparison.rocksdb_memory_limit_bytes = 16642998272'
+expect_streaming_rejected reader-rate-without-its-time '.range_streaming.readers[2].elapsed_seconds = 0.4'
+expect_streaming_rejected reader-bytes-rate-disagrees '.range_streaming.readers[0].bytes_per_second = 2000.0'
+expect_streaming_rejected wall-clock-not-slowest-reader '.range_streaming.wall_clock_seconds = 0.5'
+expect_streaming_rejected aggregate-rate-disagrees '.range_streaming.aggregate_blocks_per_second = 100.0'
+expect_streaming_rejected slowest-reader-rate-disagrees '.range_streaming.per_reader_blocks_per_second_min = 20.0'
+expect_streaming_rejected bytes-mean-disagrees '.range_streaming.per_reader_bytes_per_second_mean = 2500.0'
 
 segmented_campaign="$scratch_directory/segmented-campaign"
 mkdir -p "$segmented_campaign"

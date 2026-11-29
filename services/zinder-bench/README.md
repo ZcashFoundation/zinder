@@ -1470,7 +1470,14 @@ captured fixture, follows the tip under mempool churn and concurrent readers,
 and measures the four ADR-0004 Decision 7 thresholds against `RocksDB`
 reports from the same fixture and host. A campaign builds each database once
 and attaches every tip-following run to a copy of it; the last subsection gives
-the whole procedure. The report is format 5.
+the whole procedure. The report is format 6.
+
+The run checks its PostgreSQL role before it reads the fixture. The role
+needs superuser or `pg_monitor` to list `pg_wal`, which the size comparison
+needs, and the `replayed-on-copies` layout also needs superuser or
+`pg_checkpoint` for the `CHECKPOINT` between its copies. Without them the run
+fails at once and names the missing role. The Compose database's bootstrap
+role is a superuser.
 
 ### Stream a long range
 
@@ -1510,9 +1517,10 @@ Both engines prepare the same way before the timed stream:
   `--evict-page-cache`.
 - With `--streaming-warm-up`, each engine streams the exact range once with
   one reader, untimed, right before the measured pass.
-- The PostgreSQL client first releases the writer connection, the live
-  unspent-output map, the commitment trees, and the fixture source, so it
-  holds no more state than the RocksDB streaming process.
+- The PostgreSQL client first drops the fixture source and the whole writer
+  session: it closes the writer connection and drops the live unspent-output
+  map, the commitment trees, and the preparation state, so it holds no more
+  state than the RocksDB streaming process.
 
 Each engine keeps its own cache configuration: the RocksDB block cache with
 direct reads, and PostgreSQL `shared_buffers` with the database container's
@@ -1521,7 +1529,8 @@ page cache. Both reports record what was done. The RocksDB report records
 without the warm-up) and `page_cache_eviction`. The PostgreSQL
 `streaming_comparison` records `postgres_cache_treatment`
 (`warm-after-full-read`, or `after-fresh-validation` without the pre-read),
-`postgres_page_cache_eviction`, and `postgres_writer_state_released`. A
+`postgres_page_cache_eviction`, and `postgres_writer_state_released`, which
+only the step that consumes the writer session can set. A
 PostgreSQL stream without the pre-read still follows its fresh validation,
 which read the whole chain, so its caches are warm with other data too. The
 RocksDB report also records `provenance` (trial, run
@@ -1678,7 +1687,8 @@ ratio against both RocksDB stores, WAL files included, and its verdict:
   segments that `min_wal_size` and `max_wal_size` keep.
   `storage_size_with_pg_wal_directory_ratio_vs_rocksdb`
   (`combined-relations-plus-pg-wal-directory-bytes`) compares relations plus
-  that directory. Reading it needs superuser or `pg_monitor`.
+  that directory. Reading it needs superuser or `pg_monitor`, so a run whose
+  role has neither fails before it starts.
 
 Each size verdict passes only below 2 times.
 
@@ -1723,11 +1733,15 @@ tip-fixture blocks in two phases, without readers and then with
 - `replayed-on-copies` follows every tip block twice, so the difference
   between the phases is reader contention alone. The uncontended phase runs
   on a second copy of the same build, named by
-  `--uncontended-database-url-env`. The run completes that copy and releases
-  its writer state, then attaches to the `--database-url-env` copy and
+  `--uncontended-database-url-env`. The run completes that copy, runs a
+  `CHECKPOINT` and waits for it, so the background writer does not flush
+  that copy's dirty pages during the contended phase, and releases its
+  writer state. It then attaches to the `--database-url-env` copy and
   replays the same blocks with readers there. Both copies must carry the
   same `build_recorded_at_unix_micros`. The run validates and streams only
-  the contended copy.
+  the contended copy. `attached_build.checkpoint_between_copies_seconds`
+  records the `CHECKPOINT`; both validators require it for this layout and
+  refuse it for `split`.
 
 `tip_follow.uncontended_first_height` through `contended_last_height` record
 the heights each phase followed. With `--streaming-start-height`, the run then
@@ -1800,7 +1814,8 @@ the next phase starts. A build run logs `build`, `footprint`,
 `uncontended_tip_follow`, `contended_tip_follow`, `footprint`,
 `fresh_validation`, and `range_streaming`. A `replayed-on-copies` run logs
 `attach` and `uncontended_tip_follow` for the uncontended copy first, marked
-`"copy": "uncontended"`, then `attach` again for the contended copy.
+`"copy": "uncontended"`, then `checkpoint_between_copies`, then `attach`
+again for the contended copy.
 `range_streaming` appears only when the run streams. Each tip phase line
 lists every commit with its height and operation times under `commits`. A run that fails late keeps the lines of the phases it
 finished. The run refuses an existing phase log.
@@ -2027,6 +2042,10 @@ runs the same steps in Compose with pinned PostgreSQL 17 and 18 images.
 - Every trial runs RocksDB before PostgreSQL, because the PostgreSQL runs
   compare against their trial's RocksDB reports. Only the order of the
   PostgreSQL versions alternates.
+- In the `replayed-on-copies` layout the uncontended copy always runs first.
+  A `CHECKPOINT` separates the copies, but the order never alternates, and
+  the uncontended copy's tables stay in the cluster, where autovacuum may
+  process them during the contended phase.
 - The concurrent readers of the contended phase page short shielded ranges
   and a few index and wallet queries. They do not read the mempool or
   sustain the streaming workload.
@@ -2038,7 +2057,7 @@ runs the same steps in Compose with pinned PostgreSQL 17 and 18 images.
 - `report_format_version`: machine-readable report contract version.
   `canonical-replay-storage` and `rocksdb-canonical-fixture-replay` reports
   use version 1, `rocksdb-storage-lifecycle` reports use version 2, and
-  `postgres-segmented-storage` reports use version 5.
+  `postgres-segmented-storage` reports use version 6.
 - `measurement_kind`: `rocksdb-canonical-fixture-replay`,
   `canonical-replay-storage`, or `rocksdb-storage-lifecycle`. The tagged shape
   prevents block-local replay evidence from acquiring placeholder lifecycle or

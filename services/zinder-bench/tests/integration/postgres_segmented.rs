@@ -730,6 +730,10 @@ async fn postgres_segmented_streams_a_contiguous_range_matching_the_fixture_orac
         uncontended_database_url: None,
     })
     .await?;
+    assert!(
+        run.writer_state_released.is_some(),
+        "the run must release its writer session before streaming"
+    );
     let streamed = run
         .range_streaming
         .clone()
@@ -963,6 +967,115 @@ async fn postgres_segmented_renews_lease_after_long_build_and_fences_settlement(
     verify_settlement_fence_rejections(&mut conn.client, schema, fence, &tail_for_seal_test)
         .await?;
     close_postgres(conn).await?;
+    Ok(())
+}
+
+/// A direct build run of `fixture` that follows no tip blocks.
+fn direct_build_config(
+    fixture: &Path,
+    database_url: String,
+    schema: &str,
+) -> PostgresSegmentedConfig {
+    PostgresSegmentedConfig {
+        fixture_directory: fixture.to_path_buf(),
+        database_url,
+        reader_database_url: None,
+        pooler_admin_database_url: None,
+        schema_name: schema.to_owned(),
+        reader_mode: ReaderConnectionMode::Direct,
+        full_blocks: false,
+        max_segment_bytes: MAX_SETTLED_SEGMENT_BYTES,
+        settled_segment_blocks: 3,
+        live_tail_max_blocks: 3,
+        tip_follow_blocks: Some(0),
+        concurrent_readers: 0,
+        mempool_churn_txs_per_block: 0,
+        min_commit_samples_per_phase: 1,
+        range_streaming: None,
+        block_prepare_concurrency: NonZeroU32::MIN,
+        attach: None,
+        phase_log: None,
+        uncontended_database_url: None,
+    }
+}
+
+/// `url` with its user and password replaced, or `None` when it names none.
+fn with_role(url: &str, user: &str, password: &str) -> Option<String> {
+    let host_start = url.find("://")? + 3;
+    let at = host_start + url[host_start..].find('@')?;
+    Some(format!(
+        "{}{user}:{password}{}",
+        &url[..host_start],
+        &url[at..]
+    ))
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh disposable PostgreSQL database"]
+async fn postgres_segmented_refuses_a_role_without_the_measuring_privileges() -> Result<()> {
+    let database_url = std::env::var(DATABASE_URL_ENV)
+        .map_err(|_| eyre!("set {DATABASE_URL_ENV} to a fresh disposable database"))?;
+    let database: tokio_postgres::Config = database_url.parse()?;
+    let role = format!(
+        "{}_unprivileged",
+        database.get_dbname().unwrap_or("zinder_bench")
+    );
+    let password = "zinder_bench_unprivileged_local_only";
+    let Some(role_url) = with_role(&database_url, &role, password) else {
+        return Ok(());
+    };
+    let admin = connect_postgres(&database_url, "creating an unprivileged role").await?;
+    admin
+        .client
+        .batch_execute(&format!(
+            "DROP ROLE IF EXISTS {role}; CREATE ROLE {role} LOGIN PASSWORD '{password}'"
+        ))
+        .await?;
+    let schema = "zinder_bench_seg_unprivileged";
+    let fixture_dir = write_segmented_regtest_fixture(10)?;
+    let config = direct_build_config(fixture_dir.path(), role_url.clone(), schema);
+    let unmonitored = run_postgres_segmented_benchmark(config.clone()).await.err();
+
+    admin
+        .client
+        .batch_execute(&format!("GRANT pg_monitor TO {role}"))
+        .await?;
+    let replayed = PostgresSegmentedConfig {
+        attach: Some(zinder_bench::postgres_segmented::attach::AttachConfig {
+            build_fixture_directory: fixture_dir.path().to_path_buf(),
+        }),
+        tip_follow_blocks: None,
+        uncontended_database_url: Some(role_url),
+        ..config
+    };
+    let uncheckpointed = run_postgres_segmented_benchmark(replayed).await.err();
+    let schema_created: bool = admin
+        .client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1)",
+            &[&schema],
+        )
+        .await?
+        .get(0);
+    admin
+        .client
+        .batch_execute(&format!("REVOKE pg_monitor FROM {role}; DROP ROLE {role}"))
+        .await?;
+    close_postgres(admin).await?;
+
+    let unmonitored =
+        unmonitored.ok_or_else(|| eyre!("a role without pg_monitor must be refused"))?;
+    assert!(
+        unmonitored.to_string().contains("pg_monitor"),
+        "{unmonitored}"
+    );
+    let uncheckpointed = uncheckpointed
+        .ok_or_else(|| eyre!("a replayed layout without pg_checkpoint must be refused"))?;
+    assert!(
+        uncheckpointed.to_string().contains("pg_checkpoint"),
+        "{uncheckpointed}"
+    );
+    assert!(!schema_created, "the refused runs must not build anything");
     Ok(())
 }
 

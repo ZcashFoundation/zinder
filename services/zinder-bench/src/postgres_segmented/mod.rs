@@ -34,8 +34,9 @@ use phase_log::PhaseLog;
 use pooler::{PooledReaderClients, PooledReaderSet};
 
 use database::{
-    PostgresConnection, WalLsn, close_postgres, connect_postgres, measure_wal_lsn,
-    read_build_recorded_at_unix_micros, read_server_settings, reject_existing_schema,
+    PostgresConnection, WalLsn, candidate_error, close_postgres, connect_postgres,
+    measure_pg_wal_directory_bytes, measure_wal_lsn, read_build_recorded_at_unix_micros,
+    read_server_settings, reject_existing_schema, require_checkpoint_privilege,
     run_durable_checkpoint, vacuum_built_schema, validate_required_posture, wal_bytes_delta,
 };
 use loader::{
@@ -325,12 +326,34 @@ pub struct PostgresSegmentedRunReport {
     pub tip_phase_heights: TipPhaseHeightRanges,
     /// Time spent attaching to the uncontended copy, for a replayed layout.
     pub uncontended_copy_attach_duration: Option<Duration>,
+    /// Time the `CHECKPOINT` between the uncontended and the contended copy
+    /// took, for a replayed layout; set exactly when it ran.
+    pub checkpoint_between_copies_duration: Option<Duration>,
+    /// Set once the run released the writer session before streaming.
+    pub writer_state_released: Option<WriterStateReleased>,
     /// Sequence digest over only the blocks this run prepared: the whole
     /// chain for a build run, the tip fixture for an attach run.
     pub run_sequence_digest_hex: String,
     /// `schema_meta.recorded_at` of the build, in Unix microseconds: this
     /// run's own for a build run, the continued build's for an attach run.
     pub build_recorded_at_unix_micros: i64,
+}
+
+/// Proof that a run closed its writer connection and dropped the writer's
+/// in-memory state: the live unspent-output map, the commitment trees, and
+/// the preparation state.
+///
+/// Only the run's release step creates one, and that step consumes the
+/// session, so no report can carry it while the state is alive.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WriterStateReleased(());
+
+#[cfg(test)]
+impl WriterStateReleased {
+    /// A proof for report tests, which hold no writer session.
+    pub(crate) const fn for_report_tests() -> Self {
+        Self(())
+    }
 }
 
 /// Block preparation settings and stage timings recorded for a run.
@@ -406,6 +429,7 @@ pub async fn run_postgres_segmented_benchmark(
 ) -> Result<PostgresSegmentedRunReport, BenchError> {
     let run_started = Instant::now();
     validate_run_config(&config)?;
+    require_run_privileges(&config).await?;
     let mut phase_log = PhaseLog::create(config.phase_log.as_deref())?;
 
     let prepared = open_streaming_source(&config).await?;
@@ -425,6 +449,8 @@ pub async fn run_postgres_segmented_benchmark(
         ));
     }
     let uncontended_copy_attach_duration = replay.as_ref().map(|copy| copy.attach_duration);
+    let checkpoint_between_copies_duration =
+        replay.as_ref().map(|copy| copy.checkpoint_between_copies);
     let tip_outcome = Box::pin(execute_tip_and_footprint_phase(
         &config,
         &prepared,
@@ -464,14 +490,15 @@ pub async fn run_postgres_segmented_benchmark(
     report.peak_live_utxo_entries = peak_live_utxo_entries;
     report.attached_build = attached_build;
     report.uncontended_copy_attach_duration = uncontended_copy_attach_duration;
+    report.checkpoint_between_copies_duration = checkpoint_between_copies_duration;
     report.run_sequence_digest_hex = run_sequence_digest_hex;
 
     // The RocksDB stream runs in its own process with nothing but its
-    // readers, so the client releases the writer connection, the live
-    // unspent-output map, the commitment trees, and the fixture source first.
+    // readers, so the client releases the fixture source and the whole
+    // writer session first.
     let network = prepared.network;
     drop(prepared);
-    close_postgres(bulk.writer_conn).await?;
+    report.writer_state_released = Some(release_writer_state(bulk).await?);
     stream_into_report(
         &config,
         (network, streamed_tip),
@@ -481,6 +508,58 @@ pub async fn run_postgres_segmented_benchmark(
     .await?;
     report.timings.wall_clock_seconds = run_started.elapsed().as_secs_f64();
     Ok(report)
+}
+
+/// Closes the writer connection and drops every other part of the session.
+async fn release_writer_state(
+    session: BulkSessionOutcome,
+) -> Result<WriterStateReleased, BenchError> {
+    // Naming every field, without `..`, makes a new session field fail to
+    // compile here until it is released too.
+    let BulkSessionOutcome {
+        writer_conn,
+        server_settings,
+        build_recorded_at_unix_micros: _,
+        bulk_stream,
+        wal_after_bulk,
+        bulk_wal_bytes: _,
+        wallet_projection,
+        durable_checkpoint: _,
+        post_build_vacuum: _,
+    } = session;
+    drop((
+        bulk_stream,
+        wallet_projection,
+        server_settings,
+        wal_after_bulk,
+    ));
+    close_postgres(writer_conn).await?;
+    Ok(WriterStateReleased(()))
+}
+
+/// Fails before any work when the role cannot measure what the report needs:
+/// the `pg_wal` directory on the measured database, and `CHECKPOINT` on both
+/// copies of a replayed layout.
+async fn require_run_privileges(config: &PostgresSegmentedConfig) -> Result<(), BenchError> {
+    let replayed = config.uncontended_database_url.is_some();
+    for database_url in std::iter::once(config.database_url.as_str())
+        .chain(config.uncontended_database_url.as_deref())
+    {
+        let conn =
+            connect_postgres(database_url, "connecting to check the role's privileges").await?;
+        let checked = async {
+            measure_pg_wal_directory_bytes(&conn.client).await?;
+            if replayed {
+                require_checkpoint_privilege(&conn.client).await?;
+            }
+            Ok::<(), BenchError>(())
+        }
+        .await;
+        let closed = close_postgres(conn).await;
+        checked?;
+        closed?;
+    }
+    Ok(())
 }
 
 /// Validates the persisted chain on a fresh reader connection and logs it.
@@ -866,13 +945,16 @@ struct UncontendedReplay {
     duration: Duration,
     extra_prepare_duration: Duration,
     attach_duration: Duration,
+    checkpoint_between_copies: Duration,
     build_recorded_at_unix_micros: i64,
 }
 
 /// Follows the uncontended phase of a replayed layout on its own copy.
 ///
 /// It attaches to the uncontended copy of the build, follows every tip block
-/// there without readers, completes that copy, and releases its writer state
+/// there without readers, and completes that copy. A `CHECKPOINT` then
+/// writes that copy's dirty pages, so the background writer does not flush
+/// them during the contended phase, and the copy's writer state is released
 /// before the contended copy is attached.
 async fn replay_uncontended_on_copy(
     config: &PostgresSegmentedConfig,
@@ -924,17 +1006,37 @@ async fn replay_uncontended_on_copy(
     details["copy"] = json!("uncontended");
     phase_log.record("uncontended_tip_follow", details)?;
     complete_persisted_chain(&copy_config, prepared, &session).await?;
+    let checkpoint_between_copies = checkpoint_between_copies(&session.writer_conn.client).await?;
+    phase_log.record(
+        "checkpoint_between_copies",
+        json!({ "seconds": checkpoint_between_copies.as_secs_f64() }),
+    )?;
     let extra_prepare_duration = tip_state.extra_prepare_duration();
     let metrics = tip_state.into_metrics(phase, TipPhaseCommits::default());
     let build_recorded_at_unix_micros = session.build_recorded_at_unix_micros;
-    close_postgres(session.writer_conn).await?;
+    release_writer_state(session).await?;
     Ok(Some(UncontendedReplay {
         metrics,
         duration,
         extra_prepare_duration,
         attach_duration: evidence.attach_duration,
+        checkpoint_between_copies,
         build_recorded_at_unix_micros,
     }))
+}
+
+/// Runs the `CHECKPOINT` that separates the two copies of a replayed layout
+/// and returns how long it took; it returns once the checkpoint completes.
+async fn checkpoint_between_copies(
+    client: &tokio_postgres::Client,
+) -> Result<Duration, BenchError> {
+    let started = Instant::now();
+    if !run_durable_checkpoint(client).await? {
+        return Err(candidate_error(
+            "the CHECKPOINT between the copies needs superuser or pg_checkpoint",
+        ));
+    }
+    Ok(started.elapsed())
 }
 
 async fn execute_tip_and_footprint_phase(
@@ -1538,6 +1640,8 @@ fn assemble_run_report(
         tip_phase_layout: tip_phase_layout(config),
         tip_phase_heights: tip_outcome.phase_heights,
         uncontended_copy_attach_duration: None,
+        checkpoint_between_copies_duration: None,
+        writer_state_released: None,
         run_sequence_digest_hex: String::new(),
         build_recorded_at_unix_micros: bulk.build_recorded_at_unix_micros,
     }

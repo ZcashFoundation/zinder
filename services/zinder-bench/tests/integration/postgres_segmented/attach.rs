@@ -451,11 +451,14 @@ async fn attach_replays_the_tip_on_two_copies_of_one_build() -> Result<()> {
     assert_eq!(replayed.tip_follow.contended.latencies_ms.sample_count, 6);
     assert_eq!(replayed.tip_follow.mempool_admits, 2 * 6 * 4);
     assert!(replayed.uncontended_copy_attach_duration.is_some());
+    assert!(replayed.checkpoint_between_copies_duration.is_some());
+    assert!(replayed.writer_state_released.is_some());
     assert_eq!(
         logged_phases(&attach_log)?,
         [
             "attach",
             "uncontended_tip_follow",
+            "checkpoint_between_copies",
             "attach",
             "contended_tip_follow",
             "footprint",

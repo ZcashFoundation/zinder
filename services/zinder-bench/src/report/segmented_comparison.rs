@@ -247,8 +247,9 @@ pub struct PostgresSegmentedStreamingComparison {
     pub postgres_page_cache_eviction: &'static str,
     /// Page-cache eviction before the `RocksDB` stream, when a baseline was supplied.
     pub rocksdb_page_cache_eviction: Option<String>,
-    /// Whether the `PostgreSQL` client released the writer connection and the
-    /// writer's in-memory state before streaming.
+    /// Whether the `PostgreSQL` client closed the writer connection and
+    /// dropped the writer's in-memory state before streaming; only the step
+    /// that consumes the writer session sets it.
     pub postgres_writer_state_released: bool,
     /// CPU limit of the `PostgreSQL` client container, which decodes and digests the range.
     pub postgres_client_cpu_limit_cores: Option<f64>,
@@ -547,11 +548,12 @@ pub(super) fn compare_size(
 ///
 /// A `PostgreSQL` stream follows the fresh-reader validation and then, with
 /// a pre-read, streams the exact range once with one reader, as the `RocksDB`
-/// warm-up does. Neither arm evicts pages first.
+/// warm-up does. Neither arm evicts pages first. `writer_state_released`
+/// records whether the run released its writer session before streaming.
 #[must_use]
 pub(super) fn compare_streaming(
     envelopes: PostgresEnvelopes,
-    pre_read: bool,
+    (pre_read, writer_state_released): (bool, bool),
     baseline: Option<&super::PostgresSegmentedStreamingBaselineInput>,
 ) -> PostgresSegmentedStreamingComparison {
     let postgres_cache_treatment = if pre_read {
@@ -568,7 +570,7 @@ pub(super) fn compare_streaming(
         rocksdb_cache_treatment: baseline.map(|base| base.cache_treatment.clone()),
         postgres_page_cache_eviction: RANGE_STREAMING_NO_EVICTION,
         rocksdb_page_cache_eviction: baseline.map(|base| base.page_cache_eviction.clone()),
-        postgres_writer_state_released: true,
+        postgres_writer_state_released: writer_state_released,
         postgres_client_cpu_limit_cores: envelopes.client.cpu_limit_cores,
         postgres_client_memory_limit_bytes: envelopes.client.memory_limit_bytes,
         postgres_arm_cpu_limit_cores: envelopes.arm.cpu_limit_cores,
