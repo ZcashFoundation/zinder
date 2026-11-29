@@ -108,7 +108,8 @@ impl<Source: Sync> SourceBlockStreamState<'_, Source> {
                         reason: join_error.to_string(),
                     });
                 }
-                Ok(_) | Err(_) => {}
+                Ok(Ok(prefetched)) => prefetched.reject_reversions()?,
+                Ok(Err(_)) | Err(_) => {}
             }
         }
         Ok((failure.error, class))
@@ -337,6 +338,17 @@ struct PrefetchedSourceSegment {
     reservation: ByteReservation,
 }
 
+impl PrefetchedSourceSegment {
+    fn reject_reversions(&self) -> Result<(), IngestError> {
+        for update in self.segment.updates() {
+            if let SourceChainUpdate::RevertedBlock { block_id, .. } = update {
+                return Err(reverted_source_block_error(*block_id));
+            }
+        }
+        Ok(())
+    }
+}
+
 fn fetch_prefetched_chain_segment<Source>(
     request: SourceFetchRequest<Source>,
 ) -> AbortOnDropHandle<Result<PrefetchedSourceSegment, SourceRetryFailure>>
@@ -415,6 +427,7 @@ fn insert_completed_source_segment<Source>(
     state: &mut SourceBlockStreamState<'_, Source>,
     prefetched_segment: PrefetchedSourceSegment,
 ) -> Result<(), IngestError> {
+    prefetched_segment.reject_reversions()?;
     if prefetched_segment.start_height < state.from_height
         || prefetched_segment.start_height > state.to_height
     {
@@ -591,10 +604,7 @@ where
                 }
             }
             SourceChainUpdate::RevertedBlock { block_id, .. } => {
-                return Err(IngestError::from(SourceError::BlockReorgDuringFetch {
-                    height: block_id.height,
-                    reason: "source chain segment reverted during canonical construction",
-                }));
+                return Err(reverted_source_block_error(block_id));
             }
             SourceChainUpdate::SettledTip { .. } => {}
         }
@@ -608,6 +618,13 @@ where
     Ok(SourceBlockChunk {
         blocks: connected_blocks,
         _reservation: reservation,
+    })
+}
+
+fn reverted_source_block_error(block_id: BlockId) -> IngestError {
+    IngestError::from(SourceError::BlockReorgDuringFetch {
+        height: block_id.height,
+        reason: "source chain segment reverted during canonical construction",
     })
 }
 
@@ -1093,13 +1110,16 @@ mod tests {
     use futures_util::{future, stream::FuturesUnordered};
     use parking_lot::Mutex;
     use tokio_util::task::AbortOnDropHandle;
-    use zinder_core::{BlockHeight, Network, NetworkUpgradeActivations};
-    use zinder_source::{SourceChainSegment, SourceChainSegmentStats, SourceFailureClass};
+    use zinder_core::{BlockHeight, BlockId, Network, NetworkUpgradeActivations};
+    use zinder_source::{
+        SourceChainSegment, SourceChainSegmentStats, SourceChainUpdate, SourceError,
+        SourceFailureClass,
+    };
 
     use super::{
         CANONICAL_STAGE_SOURCE_FETCH, PrefetchedSourceSegment, SourceBlockStreamState,
         SourceSegmentFeedbackAction, SourceSegmentSizer, apply_source_segment_feedback_action,
-        source_prefetch_queue_accounting,
+        insert_completed_source_segment, source_prefetch_queue_accounting,
     };
     use crate::{
         chain_ingest::{IngestError, SourceRetryFailure},
@@ -1111,32 +1131,76 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         use SourceFailureClass::{NodeRateLimited, NodeUnreachable};
 
-        let exhausted = |class: SourceFailureClass| SourceRetryFailure {
-            error: IngestError::SourceRetryDeadlineExceeded {
-                operation: "getblock".to_owned(),
-                reason: class.label().to_owned(),
-            },
-            exhausted_class: Some(class),
-        };
         for (first, concurrent) in [
             (NodeUnreachable, NodeRateLimited),
             (NodeRateLimited, NodeUnreachable),
         ] {
             let mut state = test_source_prefetch_state()?;
-            let completed = tokio::spawn(async move { Err(exhausted(concurrent)) });
-            while !completed.is_finished() {
-                tokio::task::yield_now().await;
-            }
-            state
-                .in_flight_segments
-                .push(AbortOnDropHandle::new(completed));
+            queue_completed_prefetch(&state, Err(exhausted_prefetch(concurrent))).await;
             assert!(matches!(
-                state.drain_after_failure(exhausted(first)).await,
+                state.drain_after_failure(exhausted_prefetch(first)).await,
                 Err(IngestError::SourceRetryDeadlineExceeded { reason, .. })
                     if reason == NodeRateLimited.label()
             ));
         }
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn completed_reversion_wins_over_transport_failure_in_either_order()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let reverted = BlockId::new(BlockHeight::new(4), Network::ZcashRegtest.genesis_hash());
+        for reversion_first in [true, false] {
+            let mut state = test_source_prefetch_state()?;
+            let prefetched = PrefetchedSourceSegment {
+                start_height: BlockHeight::new(5),
+                max_connected_blocks: NonZeroU32::MIN,
+                segment: SourceChainSegment::new([SourceChainUpdate::reverted_block(reverted)]),
+                queued_response_bytes: 1,
+                feedback_action: None,
+                reservation: state
+                    .source_fetch_watermark
+                    .try_reserve(1)
+                    .ok_or("reversion should fit")?,
+            };
+            let transport = exhausted_prefetch(SourceFailureClass::NodeUnreachable);
+            let stopped = if reversion_first {
+                queue_completed_prefetch(&state, Err(transport)).await;
+                insert_completed_source_segment(&mut state, prefetched)
+            } else {
+                queue_completed_prefetch(&state, Ok(prefetched)).await;
+                state.drain_after_failure(transport).await.map(drop)
+            };
+            assert!(matches!(
+                stopped,
+                Err(IngestError::Source(SourceError::BlockReorgDuringFetch { height, .. }))
+                    if height == reverted.height
+            ));
+        }
+        Ok(())
+    }
+
+    async fn queue_completed_prefetch(
+        state: &SourceBlockStreamState<'_, ()>,
+        completion: Result<PrefetchedSourceSegment, SourceRetryFailure>,
+    ) {
+        let completed = tokio::spawn(async move { completion });
+        while !completed.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        state
+            .in_flight_segments
+            .push(AbortOnDropHandle::new(completed));
+    }
+
+    fn exhausted_prefetch(class: SourceFailureClass) -> SourceRetryFailure {
+        SourceRetryFailure {
+            error: IngestError::SourceRetryDeadlineExceeded {
+                operation: "getblock".to_owned(),
+                reason: class.label().to_owned(),
+            },
+            exhausted_class: Some(class),
+        }
     }
 
     #[tokio::test]
