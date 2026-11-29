@@ -60,6 +60,7 @@ mod release_gate;
 mod send_stall;
 mod serving;
 mod stream_reset;
+mod tls;
 mod wallet_rpc_metrics;
 
 use std::{
@@ -106,6 +107,7 @@ pub use self::range_admission::{GrpcRangeAdmission, RangeClientKey};
 use self::send_stall::ResponseCancellation;
 pub use self::send_stall::{GrpcSendStall, GrpcSendStallLayer};
 pub use self::serving::{PublicGrpcRouter, PublicGrpcServer};
+pub use self::tls::{PublicGrpcTls, PublicGrpcTlsSection, QueryTlsSection, guard_public_grpc_bind};
 pub(crate) use self::wallet_rpc_metrics::{RANGE_BLOCKS, RANGE_DURATION, WalletRpcMethod};
 pub use self::wallet_rpc_metrics::{WalletRpcMetrics, WalletRpcMetricsLayer};
 use self::{
@@ -593,6 +595,12 @@ fn client_address<B>(
     request: &http::Request<B>,
     source: ClientAddressSource,
 ) -> Option<ClientFairnessKey> {
+    if let Some(tls) = request.extensions().get::<TlsConnectInfo<TcpConnectInfo>>() {
+        return tls
+            .get_ref()
+            .remote_addr()
+            .map(ClientFairnessKey::Connection);
+    }
     match source {
         ClientAddressSource::Connection => {
             remote_address(request).map(ClientFairnessKey::Connection)

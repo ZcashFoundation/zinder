@@ -32,9 +32,11 @@ receipt=$(docker compose --env-file /etc/zinder/env \
   zinder-index zinder backup create --archive "$archive")
 ```
 
-Capture waits up to 1 hour by default (`--capture-timeout-seconds` overrides it); if a wait times out, retry with the same `--archive` name to recover the receipt. Reserve disk space for the combined size of both stores plus external-sort validation scratch.
+Capture waits up to 1 hour by default. Use `--capture-timeout-seconds` to allow more time. To recover the receipt after a timeout, retry with the same `--archive` name. Put checkpoint staging on the same filesystem as the stores so RocksDB can hard-link checkpoint files. Staging on another filesystem can require space for a full copy. The archive filesystem needs room for both stores and the wallet validation scratch.
 
-Save the returned manifest digest immediately under independent operator control, then copy the archive off-host and verify it before retiring old checkpoints:
+### Publish the private archive off-host
+
+Save the returned manifest digest immediately under independent operator control.
 
 ```bash
 pin_dir=/etc/zinder/backup-pins
@@ -42,19 +44,22 @@ pin=$(jq -er '.manifest_sha256' <<< "$receipt")
 (set -o noclobber; printf '%s\n' "$pin" > "$pin_dir/${archive##*/}.sha256")
 ```
 
-### Choose wallet validation limits
+Use your operator-controlled private storage and transfer client. Upload the sealed payload to a new archive prefix, then upload `recovery-archive.json` last. Give the replacement host read-only access to that prefix and deliver the pin through the separate channel where you recorded it. Use an immutable target when required by your retention policy. Download to a private staging path and keep the downloaded files fixed during verification and restore. Verify the off-host copy against the independent pin before retiring its source checkpoint.
 
-`backup`, `verify`, and `restore` re-derive address-ordered rows with two external sorts (scratch lives under the archive dir for `backup`, `TMPDIR` for `verify`, and the destination working dir for `restore`). Override defaults consistently across all three commands (for example, `--max-accounted-reorg-undo-bytes 1073741824`):
+### Choose copy and wallet validation limits
+
+`backup`, `verify`, and `restore` re-derive address-ordered rows with two external sorts (scratch lives under the archive dir for `backup`, `TMPDIR` for `verify`, and the destination working dir for `restore`). Use the same validation limits across all three commands. The copy worker limit applies to creation and restore. Each worker copies and hashes one file at a time with a 64 KiB buffer.
 
 | Limit | Default | CLI flag |
 | --- | --- | --- |
+| Concurrent file copies (1–32) | Available parallelism capped at 8, or 1 if detection fails | `--copy-workers` |
 | Memory per sorter | 128 MiB | `--max-sort-memory-bytes-per-sorter` |
 | Temporary file space per sorter | 192 GiB | `--max-temporary-file-bytes-per-sorter` |
 | Accounted reorg undo data | 512 MiB | `--max-accounted-reorg-undo-bytes` |
 
 ### Restore on an empty host
 
-Download the archive and saved pin to private storage on the replacement host (use `TMPDIR` if `verify` scratch should live outside `/tmp`), and run `restore` as the user that owns the stores into an absent destination directory:
+Reserve space for the downloaded archive on its filesystem and both restored stores plus validation scratch on the destination filesystem. If they share a filesystem, add those requirements together. A separate `verify` pass also needs sorter scratch wherever `TMPDIR` points. Run `restore` as the store owner and choose an absent destination under an existing parent outside the active lane.
 
 ```bash
 set -euo pipefail
@@ -66,15 +71,31 @@ zinder backup restore --network "$network" --archive "$archive" --sha256 "$pin" 
   --into /srv/zinder/replacement
 ```
 
-If interrupted before publication, repeat with the same paths. After publication:
+If transfer stops, resume or repeat it with your transfer client and verify against the saved pin. If restore stops before publication, retry with the same paths. The retry discards its reserved incomplete workspace. When the destination already exists, preserve it and inspect the prior attempt before choosing a fresh path.
 
-1. Point `zinder` (`--data-dir /srv/zinder/replacement`, or standalone `zinder-ingest`, `zinder-projector`, `zinder-query`, and `zinder-compat-lightwalletd`) at `/srv/zinder/replacement/canonical` and `/srv/zinder/replacement/wallet` with unique `secondary_path` directories.
-2. Give the replacement its own node config, control tokens, and a fresh `projector.build_owner_hex` (restore releases old retention leases; mempool hydrates from the node).
-3. Start the replacement outside traffic, wait for catch-up, and compare block hashes and a wallet range against the node and reference.
-4. At cutover, drain the old endpoint and stop its writers (`zinder-ingest` and `zinder-projector`) before exposing the replacement as the sole active deployment — both copies share the same `cursor_auth_key`, so running both active would let reconnecting clients switch between diverging event histories (clients whose cursor lies beyond the restored history must resume from a retained position or obtain a fresh head).
-5. Keep the old deployment and verified off-host archive through your rollback window. To roll back after cutover, drain the replacement and stop its writers first, start the previous deployment outside traffic, repeat the block-hash and wallet-range checks, and then route clients back; once retention expires, dispose of retired copies as private key material.
+### Start the inactive lane
 
-Verification and restore refuse backups from another wallet schema before copying; rebuild from empty paths on a schema bump ([ADR-0004](../adrs/0004-storage-and-deployment-topologies.md)).
+1. After restore publishes the new directory, point `zinder serve --data-dir /srv/zinder/replacement` or the standalone roles at the restored `canonical` and `wallet` directories. Check the resolved configuration for explicit overrides. Give every reader a fresh secondary path and use listener addresses separate from the active lane.
+2. Give the replacement its own node config, control tokens, and fresh `projector.build_owner_hex`. Restore releases the captured retention leases. Ingest hydrates its live mempool from the configured node.
+3. Start ingest, projector, query, and compatibility outside traffic. Set the start height to one block above `.fence.visible_tip.height` in the verified archive's `state-bundle.json`. On an idle Regtest chain, mine at least one block above the fence. Use the lower `WalletQuery.VisibleTipBlock` height as the end height when both lanes are available, or the replacement's visible tip when restoring a lost lane. Choose one synced reference validator for all cutover and rollback comparisons and save its hash at the end height before probing. Keep the replacement outside traffic until it is ready, the canonical check passes on a nonempty range, and the wallet check passes or you record that the range contains no suitable transparent output.
+
+   - **Canonical store.** Compare `WalletQuery.BlockIdBySelector` block hashes with the validator's `getblockhash` for the range, using the same byte order. If the active lane is available, compare both lanes' `CompactTxStreamer.GetBlockRange` responses for the same request.
+   - **Wallet store.** Use the validator's `getblock <height> 2` at a height in the range to find a P2PKH or P2SH output, preferably in the coinbase. Send `WalletQuery.TransparentAddressTxIdsInRange` with `address: { address: "<transparent address>" }`, `start_height` and `end_height` both set to that height, `max_entries: 16`, and an empty `from_cursor`. Require the selected transaction's ID, height, block index, and block hash to match the validator. If a full page precedes the selected transaction, choose another sample. With an active lane, compare the ordered items from the same request on both lanes, excluding the header and opaque cursors. If the range has no suitable transparent output, extend it as the tips advance or record why the wallet-store sample was skipped.
+
+   Recheck the reference validator's end-height hash after the probes and repeat them if it changed. If that hash is stable and a lane differs only in its newest blocks, wait for the lane to advance and probe again. A persistent or deeper mismatch fails the check. Keep the candidate out of traffic and preserve its stores for inspection. If the old lane is available, save the ranges, requests, and expected responses for rollback. For stronger evidence, repeat the checks as blocks [settle](../architecture/wallet-data-plane.md#how-reads-stay-consistent). The first post-fence block settles after `reorg_window_blocks + 1` new blocks, about 21 hours at the default window and a 75-second block interval.
+
+4. If the old lane is available, drain its endpoint and record the canonical writer's final visible height when you stop its writers (`zinder-ingest` and `zinder-projector`). Then expose the replacement as the sole active deployment. Both copies share the same `cursor_auth_key`, so clients must use one active lane and may need a new cursor if their last position is beyond the restored history.
+5. If you restored a lost lane, keep the verified archive through the retention window and skip rollback. Use the following procedure only if step 4 recorded a stop height.
+
+   - Keep the old deployment and verified off-host archive through the rollback window. Before stopping the replacement, save its reference responses for the range from one block above the end of the first saved range through the replacement's visible tip. This also covers any gap between the first range and the old lane's stop height. If the replacement is unavailable, use the reference validator's tip for the end height and check the second range against that validator alone. If the end is at or below the first range's end, record that there is no second range.
+   - Drain the replacement and stop its writers, then start the previous deployment outside traffic. Wait until it is ready and its `WalletQuery.VisibleTipBlock` height reaches the highest end height you will probe.
+   - Repeat the canonical-store and wallet-store checks for each range before routing clients back. If a saved range has reorganized, repeat the probes against the reference validator's current best chain and record the change.
+
+6. Once retention expires, dispose of retired stores, archives, captures, and abandoned staging as private key material after confirming none are in use.
+
+The shipped commands can report a wallet projection digest at a newly captured fence. They provide no digest lookup at an operator-selected height. The sampled wallet-store check covers the returned address history page.
+
+Verification and restore check canonical and wallet schemas before copying. Rebuild from empty paths on a schema bump ([ADR-0004](../adrs/0004-storage-and-deployment-topologies.md)).
 
 ## Verified edge snapshot bootstrap (`ADR-0024`)
 

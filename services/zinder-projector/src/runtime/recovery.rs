@@ -19,8 +19,9 @@ use zinder_runtime::{
 };
 
 use crate::recovery_archive::{
-    RecoveryArchiveError, RecoveryValidationBudget, export_private_backup, restore_private_backup,
-    validate_private_backup_destination, verify_private_backup,
+    RecoveryArchiveError, RecoveryCopyOptions, RecoveryCopyWorkers, RecoveryValidationBudget,
+    export_private_backup, restore_private_backup, validate_private_backup_destination,
+    verify_private_backup,
 };
 
 use super::{
@@ -43,6 +44,9 @@ pub enum RecoveryCommand {
         /// Maximum seconds to wait for the owner to return a capture receipt.
         #[arg(long, default_value = "3600", value_name = "SECONDS")]
         capture_timeout_seconds: NonZeroU32,
+        /// Number of files to copy at once (1-32). Defaults to available CPUs, capped at 8.
+        #[arg(long, default_value_t)]
+        copy_workers: RecoveryCopyWorkers,
         /// Bounded validation memory settings.
         #[command(flatten)]
         validation: ValidationArgs,
@@ -57,6 +61,9 @@ pub enum RecoveryCommand {
         /// Fresh destination directory for the restored canonical and wallet stores.
         #[arg(long)]
         into: PathBuf,
+        /// Number of files to copy at once (1-32). Defaults to available CPUs, capped at 8.
+        #[arg(long, default_value_t)]
+        copy_workers: RecoveryCopyWorkers,
     },
 }
 
@@ -147,6 +154,7 @@ impl RecoveryCommand {
             Self::Backup {
                 archive,
                 capture_timeout_seconds,
+                copy_workers,
                 validation,
             } => match load_backup_config(config_path, overrides) {
                 Ok((network, control)) => {
@@ -155,7 +163,10 @@ impl RecoveryCommand {
                         network,
                         &control,
                         capture_timeout_seconds,
-                        validation.into(),
+                        RecoveryCopyOptions {
+                            workers: copy_workers,
+                            validation: validation.into(),
+                        },
                     )
                     .await
                 }
@@ -169,12 +180,19 @@ impl RecoveryCommand {
             )
             .map(|()| args.sha256)
             .map_err(RecoveryCommandError::from),
-            Self::Restore { backup, into } => restore_private_backup(
+            Self::Restore {
+                backup,
+                into,
+                copy_workers,
+            } => restore_private_backup(
                 &backup.archive,
                 &into,
                 backup.network,
                 &backup.sha256,
-                backup.validation.into(),
+                RecoveryCopyOptions {
+                    workers: copy_workers,
+                    validation: backup.validation.into(),
+                },
             )
             .map(|()| backup.sha256)
             .map_err(RecoveryCommandError::from),
@@ -205,7 +223,7 @@ async fn backup(
     network: Network,
     control: &ResolvedProjectorControl,
     capture_timeout_seconds: NonZeroU32,
-    validation: RecoveryValidationBudget,
+    copy: RecoveryCopyOptions,
 ) -> Result<[u8; 32], RecoveryCommandError> {
     let (Some(address), Some(token)) = (control.listen_addr, control.bearer_token.as_ref()) else {
         return Err(RecoveryCommandError::ControlDisabled);
@@ -245,6 +263,6 @@ async fn backup(
         archive,
         network,
         &digest,
-        validation,
+        copy,
     )?)
 }

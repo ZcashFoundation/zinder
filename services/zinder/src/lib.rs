@@ -17,7 +17,7 @@ use zinder_runtime::{TracingSubscriberError, install_tracing_subscriber};
 /// Entrypoint called by the `zinder` binary.
 pub async fn main_from_env() -> ExitCode {
     let cli = Cli::parse();
-    dispatch_cli(cli).await
+    Box::pin(dispatch_cli(cli)).await
 }
 
 async fn dispatch_cli(cli: Cli) -> ExitCode {
@@ -84,6 +84,10 @@ async fn run_supervised_scope(scope: &ConfigScope, print_config: bool) -> ExitCo
 }
 
 async fn run_single_role(args: cli::RunArgs) -> ExitCode {
+    #[cfg(target_os = "linux")]
+    if let Err(error) = supervisor::bind_to_supervisor() {
+        return emit_cli_error(args.role.label(), &error.to_string());
+    }
     let forwarded: Vec<OsString> = std::iter::once(OsString::from(args.role.binary_name()))
         .chain(args.args)
         .collect();
