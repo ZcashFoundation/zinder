@@ -1,0 +1,7 @@
+kind: changed
+body: Private backup creation and restore now copy and hash multiple files concurrently. Use `--copy-workers` to tune parallelism for your storage.
+time: 2026-11-29T08:52:20.494355624Z
+custom:
+    Bump: minor
+    PR: "798"
+    Upgrade: compatible
