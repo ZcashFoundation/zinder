@@ -23,7 +23,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use parking_lot::{RwLock, RwLockReadGuard};
+use parking_lot::{Mutex, RwLock, RwLockReadGuard};
 use rust_rocksdb::{
     BottommostLevelCompaction, Cache, ColumnFamilyDescriptor, CompactOptions, DB,
     DBCompressionType, IteratorMode, Options, ReadOptions, Snapshot, WriteBatch, WriteOptions,
@@ -94,6 +94,9 @@ const MATERIALIZED_VIEW_STATE_VERSION: u8 = 1;
 const MATERIALIZED_VIEW_STATE_LEN: usize = 94;
 const CHAIN_EVENT_TRANSITION_KEY: &[u8] = b"\x00\x05chain_event_transition";
 const REPLAY_STOP_KEY: &[u8] = b"\x00\x06materialized_view_replay_stop";
+/// Revision of the view data, which every commit but a status refresh moves
+/// in the same batch, so a reader can tell whether its reads spanned a write.
+const VIEW_DATA_REVISION_KEY: &[u8] = b"\x00\x07view_data_revision";
 const REPLAY_STOP_VERSION: u8 = 1;
 const CHAIN_EVENT_TRANSITION_VERSION: u8 = 1;
 const MATERIALIZED_VIEW_ROCKSDB_PROPERTIES: [&str; 7] = [
@@ -500,6 +503,15 @@ pub enum MaterializedViewReplayStop {
     ViewWriteRefused,
 }
 
+/// Whether a commit changes what readers see of the view data.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ViewDataWrite {
+    /// Every write but a status refresh.
+    Revises,
+    /// The status record, which describes the writer rather than the views.
+    LeavesRevision,
+}
+
 /// How far one chain-event write takes its transition.
 #[derive(Clone, Copy, Debug)]
 pub enum ChainEventWriteProgress<'progress> {
@@ -605,11 +617,12 @@ pub struct MaterializedViewStore {
     io_mode: RocksDbIoMode,
     resource_gauge_throttle: Arc<ResourceGaugeThrottle>,
     logical_write_bytes: Arc<AtomicU64>,
-    /// Counts the secondary catch-ups that observed the views change: block
-    /// replay wrote, the replay-stop marker appeared or cleared, or a catch-up
-    /// failed or recovered. A reader whose reads spanned a change refuses its
-    /// response.
+    /// Counts the secondary catch-ups that failed or recovered, which the
+    /// persisted view-data revision cannot record.
     view_state_generation: Arc<AtomicU64>,
+    /// The view-data revision the last commit stamped. Held while a commit
+    /// stamps the next one, so every revision is written once.
+    view_data_revision: Arc<Mutex<u64>>,
     /// Whether the latest secondary catch-up failed, so readers serve no view
     /// from a state the secondary could not refresh or validate.
     catch_up_failed: Arc<AtomicBool>,
@@ -623,6 +636,7 @@ pub struct MaterializedViewStore {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MaterializedViewReplayStopWatch {
     generation: u64,
+    revision: Option<u64>,
     stopped: bool,
 }
 
@@ -1277,8 +1291,10 @@ impl MaterializedViewStore {
             resource_gauge_throttle: Arc::new(ResourceGaugeThrottle::default()),
             logical_write_bytes: Arc::new(AtomicU64::new(0)),
             view_state_generation: Arc::new(AtomicU64::new(0)),
+            view_data_revision: Arc::new(Mutex::new(0)),
             catch_up_failed: Arc::new(AtomicBool::new(false)),
         };
+        *store.view_data_revision.lock() = store.persisted_view_data_revision()?;
         store.admit_locked_primary(is_fresh_store, manifest_admission)?;
         store.record_rocksdb_properties();
         Ok(store)
@@ -1382,6 +1398,7 @@ impl MaterializedViewStore {
             resource_gauge_throttle: Arc::new(ResourceGaugeThrottle::default()),
             logical_write_bytes: Arc::new(AtomicU64::new(0)),
             view_state_generation: Arc::new(AtomicU64::new(0)),
+            view_data_revision: Arc::new(Mutex::new(0)),
             catch_up_failed: Arc::new(AtomicBool::new(false)),
         };
         store.admit_open_secondary_store(manifest_admission)?;
@@ -1468,42 +1485,33 @@ impl MaterializedViewStore {
     }
 
     fn catch_up_secondary(&self) -> Result<(), MaterializedViewStoreError> {
-        let before = self.replay_state();
-        let caught_up = self.db.try_catch_up_with_primary().map_err(|source| {
+        self.db.try_catch_up_with_primary().map_err(|source| {
             MaterializedViewStoreError::Operation {
                 operation: "try_catch_up_with_primary",
                 column_family: MaterializedViewStoreColumnFamily::ConsumerMetadata,
                 source,
             }
-        });
-        // A catch-up that brings in a replay write or a stop moves the
-        // generation, so a reader whose reads spanned it refuses its response.
-        // The status record, which the writer rewrites every second, is not
-        // part of the replay state and moves nothing.
-        if self.replay_state() != before {
-            self.view_state_generation.fetch_add(1, Ordering::AcqRel);
-        }
-        caught_up
+        })
     }
 
-    /// What every block-replay write changes: a chain-event cursor or the
-    /// transition record. Whether replay is stopped is part of it too.
-    fn replay_state(&self) -> (bool, Vec<Option<Vec<u8>>>) {
-        let stopped = !matches!(self.replay_stop(), Ok(None));
-        let mut written: Vec<Option<Vec<u8>>> = self
-            .chain_event_consumer_names()
-            .chain(self.event_only_chain_event_consumer_names())
-            .map(|consumer| self.get_chain_event_cursor(consumer).ok().flatten())
-            .collect();
-        written.push(
-            self.get(
-                MaterializedViewStoreTable::ConsumerMetadata,
-                CHAIN_EVENT_TRANSITION_KEY,
-            )
-            .ok()
-            .flatten(),
-        );
-        (stopped, written)
+    /// Reads the view-data revision the store's data was last committed at.
+    fn persisted_view_data_revision(&self) -> Result<u64, MaterializedViewStoreError> {
+        let Some(bytes) = self.get(
+            MaterializedViewStoreTable::ConsumerMetadata,
+            VIEW_DATA_REVISION_KEY,
+        )?
+        else {
+            return Ok(0);
+        };
+        let bytes: [u8; 8] =
+            bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| MaterializedViewStoreError::Decode {
+                    column_family: MaterializedViewStoreColumnFamily::ConsumerMetadata,
+                    reason: "view-data revision requires 8 bytes".to_owned(),
+                })?;
+        Ok(u64::from_be_bytes(bytes))
     }
 
     /// Admits the views for one response: records whether the replay-stop
@@ -1516,9 +1524,12 @@ impl MaterializedViewStore {
     #[must_use]
     pub fn replay_stop_watch(&self) -> MaterializedViewReplayStopWatch {
         let _settled = self.is_secondary.then(|| self.catch_up_barrier.read());
+        let revision = self.persisted_view_data_revision();
         MaterializedViewReplayStopWatch {
             generation: self.view_state_generation.load(Ordering::Acquire),
+            revision: revision.as_ref().ok().copied(),
             stopped: self.catch_up_failed.load(Ordering::Acquire)
+                || revision.is_err()
                 || !matches!(self.replay_stop(), Ok(None)),
         }
     }
@@ -2336,11 +2347,17 @@ impl MaterializedViewStore {
         &self,
         bytes: &[u8],
     ) -> Result<(), MaterializedViewStoreError> {
-        self.put(
-            MaterializedViewStoreTable::ConsumerMetadata,
-            MATERIALIZED_VIEW_STATUS_KEY,
-            bytes,
-        )
+        // The status changes every second and describes the writer, not the
+        // view data, so it leaves the view-data revision as it is.
+        let column_family = self.column_family(MaterializedViewStoreTable::ConsumerMetadata)?;
+        let mut batch = WriteBatch::default();
+        batch.put_cf(&column_family, MATERIALIZED_VIEW_STATUS_KEY, bytes);
+        self.commit(&batch, ViewDataWrite::LeavesRevision)
+            .map_err(|source| MaterializedViewStoreError::Operation {
+                operation: "put",
+                column_family: MaterializedViewStoreColumnFamily::ConsumerMetadata,
+                source,
+            })
     }
 
     /// Reads the materialized-view status record the ingest plane writes each replay
@@ -3079,11 +3096,43 @@ impl MaterializedViewStore {
             })
     }
 
+    /// Commits `batch` and stamps the next view-data revision into it.
+    ///
+    /// Every write of view rows, coverage, cursors, records, or markers goes
+    /// through here, so no write path can leave the revision unchanged.
     fn write(&self, batch: &WriteBatch) -> Result<(), rust_rocksdb::Error> {
+        self.commit(batch, ViewDataWrite::Revises)
+    }
+
+    fn commit(&self, batch: &WriteBatch, write: ViewDataWrite) -> Result<(), rust_rocksdb::Error> {
         let batch_bytes = u64::try_from(batch.size_in_bytes()).unwrap_or(u64::MAX);
         let mut write_options = WriteOptions::default();
         write_options.set_sync(self.sync_writes);
-        self.db.write_opt(batch, &write_options)?;
+        let mut revision = self.view_data_revision.lock();
+        let next_revision = revision.wrapping_add(1);
+        // The metadata family exists for as long as the store is open: open
+        // refuses a store without it.
+        let stamped = (write == ViewDataWrite::Revises)
+            .then(|| {
+                self.db
+                    .cf_handle(MaterializedViewStoreTable::ConsumerMetadata.column_family_name())
+            })
+            .flatten()
+            .map(|metadata| {
+                let mut stamped = WriteBatch::from_data(batch.data());
+                stamped.put_cf(
+                    &metadata,
+                    VIEW_DATA_REVISION_KEY,
+                    next_revision.to_be_bytes(),
+                );
+                stamped
+            });
+        self.db
+            .write_opt(stamped.as_ref().unwrap_or(batch), &write_options)?;
+        if stamped.is_some() {
+            *revision = next_revision;
+        }
+        drop(revision);
         self.logical_write_bytes
             .fetch_add(batch_bytes, Ordering::Relaxed);
         if self.resource_gauge_throttle.should_sample() {
@@ -3982,7 +4031,7 @@ mod tests {
     }
 
     #[test]
-    fn the_view_state_generation_moves_only_when_replay_writes() -> Result<()> {
+    fn every_commit_but_a_status_refresh_moves_the_view_data_revision() -> Result<()> {
         let directory = tempdir()?;
         let primary_path = directory.path().join("primary");
         let options = || MaterializedViewStoreOptions {
@@ -3995,24 +4044,75 @@ mod tests {
             directory.path().join("secondary"),
             options(),
         )?;
-        let admitted = secondary.replay_stop_watch();
+        let watch_after = |write: &dyn Fn() -> Result<()>| -> Result<bool> {
+            let before = secondary.replay_stop_watch();
+            write()?;
+            secondary.try_catch_up()?;
+            Ok(secondary.replay_stop_watch() != before)
+        };
 
-        primary.put_materialized_view_status(b"status")?;
-        secondary.try_catch_up()?;
-        assert_eq!(
-            secondary.replay_stop_watch(),
-            admitted,
-            "a status refresh is not a replay write"
+        assert!(
+            !watch_after(&|| Ok(primary.put_materialized_view_status(b"status")?))?,
+            "a status refresh is not a view write"
         );
-
-        primary.put_chain_event_cursor(crate::BLOCK_SUMMARY_CONSUMER_NAME, &[1])?;
-        secondary.try_catch_up()?;
-        assert_ne!(
-            secondary.replay_stop_watch(),
-            admitted,
-            "reads spanning a replay write must see the generation move"
-        );
+        // A backfill batch moves no cursor, transition record, or marker.
+        let mut backfill = WriteBatch::default();
+        let rows =
+            primary.consumer_column_family(crate::CONVENTIONAL_FEE_DISTRIBUTION_COLUMN_FAMILY)?;
+        backfill.put_cf(&rows, b"bucket", b"count");
+        assert!(watch_after(&|| Ok(primary.write_consumer_batch(
+            crate::CONVENTIONAL_FEE_DISTRIBUTION_CONSUMER_NAME,
+            &backfill,
+        )?))?);
+        for (path, write) in [
+            (
+                "put_chain_event_cursor",
+                &(|| Ok(primary.put_chain_event_cursor(crate::BLOCK_SUMMARY_CONSUMER_NAME, &[1])?))
+                    as &dyn Fn() -> Result<()>,
+            ),
+            ("put_consumer", &|| {
+                Ok(primary.put_consumer(crate::BLOCK_SUMMARY_COLUMN_FAMILY, b"row", b"v")?)
+            }),
+            ("record_replay_stop", &|| {
+                Ok(primary.record_replay_stop(MaterializedViewReplayStop::TransitionReplaced)?)
+            }),
+        ] {
+            assert!(
+                watch_after(write)?,
+                "{path} must move the view-data revision"
+            );
+        }
         Ok(())
+    }
+
+    #[test]
+    fn the_store_commits_view_data_only_through_the_revision_stamping_write() {
+        // Every write path calls `commit`, which stamps the revision unless
+        // the batch is a status refresh. A second direct write would let a
+        // path commit without it.
+        let source = include_str!("store.rs");
+        let commits = source.matches(concat!(".write", "_opt(")).count();
+        assert_eq!(commits, 1, "only `commit` may write to the database");
+        for direct in [
+            concat!(".put", "_cf_opt("),
+            concat!(".delete", "_cf_opt("),
+            concat!(".merge", "_cf("),
+            concat!("db.put", "("),
+            concat!("db.delete", "("),
+            concat!(".ingest", "_external_file"),
+        ] {
+            assert!(
+                !source.contains(direct),
+                "{direct} would bypass the revision"
+            );
+        }
+        assert_eq!(
+            source
+                .matches(concat!("ViewDataWrite::", "LeavesRevision"))
+                .count(),
+            1,
+            "only the status refresh leaves the revision as it is"
+        );
     }
 
     #[test]
