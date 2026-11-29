@@ -50,17 +50,10 @@ cannot prove that every block in a wall-clock interval was included.
    one row per canonical block under that key, so equal and out-of-order
    timestamps are handled without special cases. Completeness is proved by
    coverage over heights, not by assuming timestamps increase. A continuation
-   cursor binds the request bounds, the epoch, the view's frozen tip, the
-   view's revert generation, and the covered intervals of its first page.
-   Paging continues while the chain grows, and later pages return only rows
-   inside those intervals, so history backfilled during the scan never lands
-   behind the continuation position; heights outside them are reported as not
-   covered. Every transition that reverts rows raises the view's revert
-   generation and invalidates open cursors, including a reorg that replaces
-   the frozen tip and a later one that restores it; ordinary appends do not.
-   A page whose rows a transition in progress affects fails as retryably
-   unavailable ([ADR-0020](0020-materialized-views.md) decision 7), and its
-   cursor stays usable until that transition publishes.
+   cursor binds the request bounds, the epoch, and the view's frozen tip. Paging
+   continues while the chain grows, and a reorg at or below the frozen tip
+   invalidates the cursor. Paging across reorgs that cannot change a page's
+   results is planned in [#817](https://github.com/ZcashFoundation/zinder/issues/817).
 7. **Product labels stay in adapters.** Zinder exposes canonical payout
    facts and exact fees. A product adapter maps them to labels such as mining
    pool names.
@@ -73,7 +66,7 @@ Methods, capabilities, and response fields are described in
 - Wallet deployments do not run the Explorer or its view store.
 - Every block-derived Explorer view can be rebuilt from canonical history.
   Event-derived views keep only what their event retention allows
-  ([ADR-0020](0020-materialized-views.md) decision 12). A new fact that
+  ([ADR-0020](0020-materialized-views.md)). A new fact that
   canonical storage lacks needs a canonical schema change first.
 - Clients can tell privacy refusals, incomplete source facts, unsupported
   parsing, and lag apart without reading message text.
@@ -100,4 +93,4 @@ Methods, capabilities, and response fields are described in
 
 ## Revision history
 
-- 2026-11-29. Decision 2 names `zinder-materializer` as the view writer and links its enablement to ADR-0023. Decision 6 binds continuation cursors to the view's revert generation and its first page's covered intervals, so any reverting transition invalidates them and appends do not. The consequences scope rebuildability to block-derived views.
+- 2026-11-29. Decision 2 names `zinder-materializer` as the view writer and links its enablement to ADR-0023. Decision 6 links the planned paging contract. The consequences scope rebuildability to block-derived views.
