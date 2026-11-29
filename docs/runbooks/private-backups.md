@@ -32,15 +32,21 @@ receipt=$(docker compose --env-file /etc/zinder/env \
   zinder-index zinder backup create --archive "$archive")
 ```
 
-Capture waits up to 1 hour by default (`--capture-timeout-seconds` overrides it); if a wait times out, retry with the same `--archive` name to recover the receipt. Reserve disk space for the combined size of both stores plus external-sort validation scratch.
+Capture waits up to 1 hour by default. To recover the receipt after a timeout, retry with the same `--archive` name. Put checkpoint staging on the same filesystem as the stores so RocksDB can hard-link checkpoint files. Staging on another filesystem can require space for a full copy. The archive filesystem needs room for both stores and the wallet validation scratch.
 
-Save the returned manifest digest immediately under independent operator control, then copy the archive off-host and verify it before retiring old checkpoints:
+Creation and restore copy files in parallel. Set [`--copy-workers`](../reference/configuration.md#private-backup-copy-workers) to tune throughput for your disks. The limit applies to file copying. Wallet validation and the inventory readback have separate costs.
+
+### Publish the private archive off-host
+
+Save the returned manifest digest immediately under independent operator control.
 
 ```bash
 pin_dir=/etc/zinder/backup-pins
 pin=$(jq -er '.manifest_sha256' <<< "$receipt")
 (set -o noclobber; printf '%s\n' "$pin" > "$pin_dir/${archive##*/}.sha256")
 ```
+
+Use your operator-controlled private storage and transfer client. Upload the sealed payload to a new archive prefix, then upload `recovery-archive.json` last. Give the replacement host read-only access to that prefix and deliver the pin through the separate channel where you recorded it. Use an immutable target when required by your retention policy. Download to a private staging path and keep the downloaded files fixed during verification and restore. Verify the off-host copy against the independent pin before retiring its source checkpoint.
 
 ### Choose wallet validation limits
 
@@ -54,7 +60,7 @@ pin=$(jq -er '.manifest_sha256' <<< "$receipt")
 
 ### Restore on an empty host
 
-Download the archive and saved pin to private storage on the replacement host (use `TMPDIR` if `verify` scratch should live outside `/tmp`), and run `restore` as the user that owns the stores into an absent destination directory:
+Reserve space for the downloaded archive on its filesystem and both restored stores plus validation scratch on the destination filesystem. If they share a filesystem, add those requirements together. A separate `verify` pass also needs sorter scratch wherever `TMPDIR` points. Run `restore` as the store owner and choose an absent destination under an existing parent outside the active lane.
 
 ```bash
 set -euo pipefail
@@ -66,15 +72,17 @@ zinder backup restore --network "$network" --archive "$archive" --sha256 "$pin" 
   --into /srv/zinder/replacement
 ```
 
-If interrupted before publication, repeat with the same paths. After publication:
+If transfer stops, resume or repeat it with your transfer client and verify against the saved pin. If restore stops before publication, retry with the same paths. The retry discards its reserved incomplete workspace. When the destination already exists, preserve it and inspect the prior attempt before choosing a fresh path.
 
-1. Point `zinder` (`--data-dir /srv/zinder/replacement`, or standalone `zinder-ingest`, `zinder-projector`, `zinder-query`, and `zinder-compat-lightwalletd`) at `/srv/zinder/replacement/canonical` and `/srv/zinder/replacement/wallet` with unique `secondary_path` directories.
-2. Give the replacement its own node config, control tokens, and a fresh `projector.build_owner_hex` (restore releases old retention leases; mempool hydrates from the node).
-3. Start the replacement outside traffic, wait for catch-up, and compare block hashes and a wallet range against the node and reference.
-4. At cutover, drain the old endpoint and stop its writers (`zinder-ingest` and `zinder-projector`) before exposing the replacement as the sole active deployment — both copies share the same `cursor_auth_key`, so running both active would let reconnecting clients switch between diverging event histories (clients whose cursor lies beyond the restored history must resume from a retained position or obtain a fresh head).
-5. Keep the old deployment and verified off-host archive through your rollback window. To roll back after cutover, drain the replacement and stop its writers first, start the previous deployment outside traffic, repeat the block-hash and wallet-range checks, and then route clients back; once retention expires, dispose of retired copies as private key material.
+### Start the inactive lane
 
-Verification and restore refuse backups from another wallet schema before copying; rebuild from empty paths on a schema bump ([ADR-0004](../adrs/0004-storage-and-deployment-topologies.md)).
+1. After restore publishes the new directory, point `zinder serve --data-dir /srv/zinder/replacement` or the standalone roles at the restored `canonical` and `wallet` directories. Check the resolved configuration for explicit overrides. Give every reader a fresh secondary path and use listener addresses separate from the active lane.
+2. Give the replacement its own node config, control tokens, and fresh `projector.build_owner_hex`. Restore releases the captured retention leases. Ingest hydrates its live mempool from the configured node.
+3. Start ingest, projector, query, and compatibility through their ordinary startup paths outside traffic. Wait for readiness and catch-up. Compare the canonical block hash and wallet digest with the active lane at a common fence, then probe native and compatibility wallet reads.
+4. At cutover, drain the old endpoint and stop its writers (`zinder-ingest` and `zinder-projector`) before exposing the replacement as the sole active deployment. Both copies share the same `cursor_auth_key`. If both serve traffic, reconnecting clients can switch between diverging event histories. Clients whose cursor lies beyond the restored history must resume from a retained position or obtain a fresh head.
+5. Keep the old deployment and verified off-host archive through your rollback window. To roll back after cutover, drain the replacement and stop its writers first, start the previous deployment outside traffic, repeat the block-hash and wallet-range checks, and then route clients back. When retention expires, dispose of retired stores, archives, captures, and any abandoned staging as private key material. Confirm that no backup or restore is using a capture or staging path before deleting it.
+
+Verification and restore check canonical and wallet schemas before copying. Rebuild from empty paths on a schema bump ([ADR-0004](../adrs/0004-storage-and-deployment-topologies.md)).
 
 ## Verified edge snapshot bootstrap (`ADR-0024`)
 

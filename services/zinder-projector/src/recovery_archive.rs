@@ -8,7 +8,7 @@
 //! operation.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     ffi::OsString,
     fs::{self, File},
     io::{self, Read, Write},
@@ -33,10 +33,13 @@ use crate::state_bundle::{
     StateBundleManifest, WALLET_CHECKPOINT_DIRECTORY_NAME,
 };
 
+mod copy;
 mod export;
 mod restore;
 mod workspace;
 
+use copy::copy_archive_payload;
+pub use copy::{RecoveryCopyOptions, RecoveryCopyWorkers};
 pub use export::{export_private_backup, validate_private_backup_destination};
 use workspace::{
     create_private_directory, create_private_file, publish_directory, with_private_workspace,
@@ -510,19 +513,15 @@ impl RecoveryArchiveError {
 }
 
 #[derive(Default)]
-struct PayloadBudget<'inventory> {
-    expected: Option<BTreeMap<&'inventory str, &'inventory RecoveryArchiveFile>>,
-    files: Vec<RecoveryArchiveFile>,
+struct PayloadBudget {
+    file_count: u64,
     byte_length: u64,
 }
 
-impl PayloadBudget<'_> {
+impl PayloadBudget {
     fn reserve_file(&mut self, byte_length: u64) -> Result<(), RecoveryArchiveError> {
-        let file_count = u64::try_from(self.files.len()).map_err(|_| {
-            RecoveryArchiveError::contract("recovery payload file count does not fit in u64")
-        })?;
         require_contract(
-            file_count < MAX_RECOVERY_ARCHIVE_FILE_COUNT,
+            self.file_count < MAX_RECOVERY_ARCHIVE_FILE_COUNT,
             "recovery payload file count exceeds the fixed limit",
         )?;
         require_contract(
@@ -536,48 +535,10 @@ impl PayloadBudget<'_> {
             total <= MAX_RECOVERY_ARCHIVE_TOTAL_BYTES,
             "recovery payload byte length exceeds the fixed limit",
         )?;
+        self.file_count += 1;
         self.byte_length = total;
         Ok(())
     }
-}
-
-fn copy_archive_payload(
-    source: &Path,
-    target: &Path,
-    expected: Option<&[RecoveryArchiveFile]>,
-) -> Result<Vec<RecoveryArchiveFile>, RecoveryArchiveError> {
-    validate_archive_root_entries(source, expected.is_some())?;
-    let mut budget = PayloadBudget {
-        expected: expected.map(|files| {
-            files
-                .iter()
-                .map(|file| (file.path.as_str(), file))
-                .collect()
-        }),
-        ..PayloadBudget::default()
-    };
-    copy_regular_file(
-        &source.join(STATE_BUNDLE_MANIFEST_FILE_NAME),
-        &target.join(STATE_BUNDLE_MANIFEST_FILE_NAME),
-        Path::new(STATE_BUNDLE_MANIFEST_FILE_NAME),
-        &mut budget,
-    )?;
-    for directory in [
-        CANONICAL_CHECKPOINT_DIRECTORY_NAME,
-        WALLET_CHECKPOINT_DIRECTORY_NAME,
-    ] {
-        copy_directory(
-            &source.join(directory),
-            &target.join(directory),
-            Path::new(directory),
-            &mut budget,
-        )?;
-    }
-    sync_directory(target)?;
-    budget
-        .files
-        .sort_by(|left, right| left.path.cmp(&right.path));
-    Ok(budget.files)
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -743,9 +704,9 @@ fn visit_payload_directory(
     purpose: &'static str,
     mut on_entry: impl FnMut(
         &Path,
-        &OsString,
         &Path,
         DirectoryEntryAction,
+        &fs::Metadata,
     ) -> Result<(), RecoveryArchiveError>,
 ) -> Result<(), RecoveryArchiveError> {
     let parts = relative_components(relative)?;
@@ -762,135 +723,9 @@ fn visit_payload_directory(
         let metadata = fs::symlink_metadata(&entry_path)
             .map_err(|source| RecoveryArchiveError::io(&entry_path, source))?;
         let action = admit_directory_entry(role, &entry_path, name_str, &metadata)?;
-        on_entry(&entry_path, &name, &nested_relative, action)?;
+        on_entry(&entry_path, &nested_relative, action, &metadata)?;
     }
     Ok(())
-}
-
-fn copy_directory(
-    source: &Path,
-    target: &Path,
-    relative: &Path,
-    budget: &mut PayloadBudget<'_>,
-) -> Result<(), RecoveryArchiveError> {
-    verify_directory_nofollow(source, "state-bundle payload directory")?;
-    let parts = relative_components(relative)?;
-    let _ = classify_directory_role(&parts)?;
-    create_private_directory(target)?;
-    visit_payload_directory(
-        source,
-        relative,
-        "state-bundle payload directory",
-        |source_path, name, relative_path, action| {
-            let target_path = target.join(name);
-            match action {
-                DirectoryEntryAction::RegularFile => {
-                    copy_regular_file(source_path, &target_path, relative_path, budget)
-                }
-                DirectoryEntryAction::Subdirectory => {
-                    copy_directory(source_path, &target_path, relative_path, budget)
-                }
-            }
-        },
-    )?;
-    sync_directory(target)
-}
-
-fn copy_regular_file(
-    source: &Path,
-    target: &Path,
-    relative: &Path,
-    budget: &mut PayloadBudget<'_>,
-) -> Result<(), RecoveryArchiveError> {
-    let relative = normalized_relative_path(relative)?;
-    require_regular_file(source, "state-bundle payload file")?;
-    let metadata = fs::symlink_metadata(source)
-        .map_err(|source_error| RecoveryArchiveError::io(source, source_error))?;
-    budget.reserve_file(metadata.len())?;
-    let mut input = open_regular_file_nofollow(source, "state-bundle payload file")?;
-    let input_metadata = input
-        .metadata()
-        .map_err(|source_error| RecoveryArchiveError::io(source, source_error))?;
-    require_contract(
-        input_metadata.is_file() && input_metadata.len() == metadata.len(),
-        "state-bundle payload file changed while recovery packaging opened it",
-    )?;
-    let expected = budget
-        .expected
-        .as_ref()
-        .map(|inventory| {
-            inventory.get(relative.as_str()).copied().ok_or_else(|| {
-                RecoveryArchiveError::contract(format!(
-                    "file absent from pinned inventory: {relative}"
-                ))
-            })
-        })
-        .transpose()?;
-    if let Some(expected) = expected {
-        require_not_hard_link_metadata(source, &input_metadata, "sealed recovery payload file")?;
-        require_contract(
-            expected.byte_length == metadata.len(),
-            "backup file size differs from pinned inventory",
-        )?;
-    }
-    let (byte_length, sha256) = stream_file_copy(source, &mut input, target, metadata.len())?;
-    let file = RecoveryArchiveFile {
-        path: relative,
-        byte_length,
-        sha256,
-    };
-    file.validate()?;
-    require_contract(
-        expected.is_none_or(|pinned| pinned == &file),
-        "backup file digest differs from pinned inventory",
-    )?;
-    budget.files.push(file);
-    Ok(())
-}
-
-fn stream_file_copy(
-    source: &Path,
-    input: &mut File,
-    target: &Path,
-    expected_len: u64,
-) -> Result<(u64, String), RecoveryArchiveError> {
-    let mut output = create_private_file(target)?;
-    let mut digest = Sha256::new();
-    let mut byte_length = 0_u64;
-    let mut buffer = vec![0_u8; RECOVERY_ARCHIVE_FILE_BUFFER_BYTES];
-    loop {
-        let read = input
-            .read(&mut buffer)
-            .map_err(|source_error| RecoveryArchiveError::io(source, source_error))?;
-        if read == 0 {
-            break;
-        }
-        let next_length =
-            byte_length
-                .checked_add(u64::try_from(read).map_err(|_| {
-                    RecoveryArchiveError::contract("read length does not fit in u64")
-                })?)
-                .ok_or_else(|| {
-                    RecoveryArchiveError::contract("recovery payload byte length overflows u64")
-                })?;
-        require_contract(
-            next_length <= expected_len && next_length <= MAX_RECOVERY_ARCHIVE_FILE_BYTES,
-            "state-bundle payload file changed or exceeds the fixed byte limit while copying",
-        )?;
-        output
-            .write_all(&buffer[..read])
-            .map_err(|source_error| RecoveryArchiveError::io(target, source_error))?;
-        digest.update(&buffer[..read]);
-        byte_length = next_length;
-    }
-    require_contract(
-        byte_length == expected_len,
-        "state-bundle payload file changed while recovery packaging copied it",
-    )?;
-    output
-        .sync_all()
-        .map_err(|source_error| RecoveryArchiveError::io(target, source_error))?;
-    Ok((byte_length, hex::encode(digest.finalize())))
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -905,46 +740,49 @@ fn collect_payload_files(
 ) -> Result<Vec<RecoveryArchiveFile>, RecoveryArchiveError> {
     validate_archive_root_entries(root, layout == PayloadLayout::SealedArchive)?;
     let mut budget = PayloadBudget::default();
-    collect_regular_file(
+    let mut files = Vec::new();
+    files.push(collect_regular_file(
         &root.join(STATE_BUNDLE_MANIFEST_FILE_NAME),
         Path::new(STATE_BUNDLE_MANIFEST_FILE_NAME),
         &mut budget,
         layout,
-    )?;
+    )?);
     collect_directory(
         &root.join(CANONICAL_CHECKPOINT_DIRECTORY_NAME),
         Path::new(CANONICAL_CHECKPOINT_DIRECTORY_NAME),
         &mut budget,
         layout,
+        &mut files,
     )?;
     collect_directory(
         &root.join(WALLET_CHECKPOINT_DIRECTORY_NAME),
         Path::new(WALLET_CHECKPOINT_DIRECTORY_NAME),
         &mut budget,
         layout,
+        &mut files,
     )?;
-    budget
-        .files
-        .sort_by(|left, right| left.path.cmp(&right.path));
-    Ok(budget.files)
+    files.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(files)
 }
 
 fn collect_directory(
     directory: &Path,
     relative: &Path,
-    budget: &mut PayloadBudget<'_>,
+    budget: &mut PayloadBudget,
     layout: PayloadLayout,
+    files: &mut Vec<RecoveryArchiveFile>,
 ) -> Result<(), RecoveryArchiveError> {
     visit_payload_directory(
         directory,
         relative,
         "recovery payload directory",
-        |path, _name, nested_relative, action| match action {
+        |path, nested_relative, action, _| match action {
             DirectoryEntryAction::RegularFile => {
-                collect_regular_file(path, nested_relative, budget, layout)
+                files.push(collect_regular_file(path, nested_relative, budget, layout)?);
+                Ok(())
             }
             DirectoryEntryAction::Subdirectory => {
-                collect_directory(path, nested_relative, budget, layout)
+                collect_directory(path, nested_relative, budget, layout, files)
             }
         },
     )
@@ -953,9 +791,9 @@ fn collect_directory(
 fn collect_regular_file(
     path: &Path,
     relative: &Path,
-    budget: &mut PayloadBudget<'_>,
+    budget: &mut PayloadBudget,
     layout: PayloadLayout,
-) -> Result<(), RecoveryArchiveError> {
+) -> Result<RecoveryArchiveFile, RecoveryArchiveError> {
     let relative = normalized_relative_path(relative)?;
     require_regular_file(path, "recovery payload file")?;
     let metadata =
@@ -1000,12 +838,11 @@ fn collect_regular_file(
         byte_length == metadata.len(),
         "recovery payload file changed while admission read it",
     )?;
-    budget.files.push(RecoveryArchiveFile {
+    Ok(RecoveryArchiveFile {
         path: relative,
         byte_length,
         sha256: hex::encode(digest.finalize()),
-    });
-    Ok(())
+    })
 }
 
 fn sync_canonical_directory(directory: &Path, relative: &Path) -> Result<(), RecoveryArchiveError> {
@@ -1013,7 +850,7 @@ fn sync_canonical_directory(directory: &Path, relative: &Path) -> Result<(), Rec
         directory,
         relative,
         "restored canonical store directory",
-        |path, _name, nested_relative, action| match action {
+        |path, nested_relative, action, _| match action {
             DirectoryEntryAction::RegularFile => {
                 open_regular_file_nofollow(path, "restored canonical store file")?
                     .sync_all()
@@ -1522,6 +1359,8 @@ mod tests {
 
     use super::*;
 
+    const COPY_WORKERS: RecoveryCopyWorkers = RecoveryCopyWorkers::DEFAULT_MAX;
+
     #[test]
     fn restore_checks_pinned_file_sizes_before_allocating_the_destination_file()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -1534,7 +1373,7 @@ mod tests {
         let target = temporary.path().join("inactive");
         fs::create_dir(&target)?;
 
-        assert!(copy_archive_payload(&source, &target, Some(&inventory)).is_err());
+        assert!(copy_archive_payload(&source, &target, Some(&inventory), COPY_WORKERS).is_err());
         assert!(!target.join(relative).exists());
         Ok(())
     }
@@ -1558,21 +1397,16 @@ mod tests {
     fn packaging_rejects_nested_source_checkpoint_directories()
     -> Result<(), Box<dyn std::error::Error>> {
         let temporary = TempDir::new()?;
-        let source = temporary.path().join("source");
+        let source = fixed_archive_root(&temporary)?;
+        fs::remove_file(source.join(RECOVERY_ARCHIVE_MANIFEST_FILE_NAME))?;
+        fs::create_dir(
+            source
+                .join(CANONICAL_CHECKPOINT_DIRECTORY_NAME)
+                .join("nested"),
+        )?;
         let target = temporary.path().join("target");
-        fs::create_dir(&source)?;
-        fs::create_dir(source.join("nested"))?;
-        let mut budget = PayloadBudget::default();
-
-        assert!(
-            copy_directory(
-                &source,
-                &target,
-                Path::new("canonical.rocksdb"),
-                &mut budget
-            )
-            .is_err()
-        );
+        fs::create_dir(&target)?;
+        assert!(copy_archive_payload(&source, &target, None, COPY_WORKERS).is_err());
         Ok(())
     }
 
@@ -1583,22 +1417,18 @@ mod tests {
         use std::os::unix::fs::MetadataExt;
 
         let temporary = TempDir::new()?;
-        let source = temporary.path().join("source");
-        let target = temporary.path().join("target");
-        fs::create_dir(&source)?;
-        let first = source.join("000001.sst");
+        let source = fixed_archive_root(&temporary)?;
+        fs::remove_file(source.join(RECOVERY_ARCHIVE_MANIFEST_FILE_NAME))?;
+        let canonical = source.join(CANONICAL_CHECKPOINT_DIRECTORY_NAME);
+        let first = canonical.join("000001.sst");
         fs::write(&first, b"canonical")?;
-        fs::hard_link(&first, source.join("000002.sst"))?;
-        let mut budget = PayloadBudget::default();
-
-        copy_directory(
-            &source,
-            &target,
-            Path::new(CANONICAL_CHECKPOINT_DIRECTORY_NAME),
-            &mut budget,
-        )?;
-        assert_eq!(fs::metadata(target.join("000001.sst"))?.nlink(), 1);
-        assert_eq!(fs::metadata(target.join("000002.sst"))?.nlink(), 1);
+        fs::hard_link(&first, canonical.join("000002.sst"))?;
+        let target = temporary.path().join("target");
+        fs::create_dir(&target)?;
+        copy_archive_payload(&source, &target, None, COPY_WORKERS)?;
+        let copied = target.join(CANONICAL_CHECKPOINT_DIRECTORY_NAME);
+        assert_eq!(fs::metadata(copied.join("000001.sst"))?.nlink(), 1);
+        assert_eq!(fs::metadata(copied.join("000002.sst"))?.nlink(), 1);
         Ok(())
     }
 
@@ -1711,7 +1541,7 @@ mod tests {
                 &destination,
                 Network::ZcashRegtest,
                 &expected,
-                RecoveryValidationBudget::default(),
+                RecoveryCopyOptions::default(),
             )
             .err()
             .ok_or("an unsupported-schema backup was restored")?;
@@ -1896,7 +1726,7 @@ mod tests {
         fs::create_dir(&archives)?;
         let archive = archives.join("bundle-a");
         create_private_directory(&archive)?;
-        let copied = copy_archive_payload(&source, &archive, None)?;
+        let copied = copy_archive_payload(&source, &archive, None, COPY_WORKERS)?;
         let (state_bundle, inner_digest) =
             StateBundleManifest::read_with_sha256(&archive, Network::ZcashRegtest)?;
         assert_eq!(inner_digest, bundle_digest);
@@ -1942,7 +1772,8 @@ mod tests {
         }
         let pair = scratch.join("pair");
         create_private_directory(&pair)?;
-        let restored_files = copy_archive_payload(archive, &pair, Some(&manifest.payload_files))?;
+        let restored_files =
+            copy_archive_payload(archive, &pair, Some(&manifest.payload_files), COPY_WORKERS)?;
         assert_eq!(restored_files, manifest.payload_files);
         fs::copy(
             archive.join(RECOVERY_ARCHIVE_MANIFEST_FILE_NAME),
@@ -2083,7 +1914,7 @@ mod tests {
         fs::remove_file(source.join(RECOVERY_ARCHIVE_MANIFEST_FILE_NAME))?;
         let target = temporary.path().join("target");
         fs::create_dir(&target)?;
-        assert!(copy_archive_payload(&source, &target, None).is_err());
+        assert!(copy_archive_payload(&source, &target, None, COPY_WORKERS).is_err());
         Ok(())
     }
 
@@ -2149,7 +1980,7 @@ mod tests {
         let inventory = collect_payload_files(&source, PayloadLayout::OwnerCapture)?;
         let export_target = hardlinked_temp.path().join("export-target");
         fs::create_dir(&export_target)?;
-        let copied = copy_archive_payload(&source, &export_target, None)?;
+        let copied = copy_archive_payload(&source, &export_target, None, COPY_WORKERS)?;
         assert_eq!(copied, inventory);
         let copied_shielded = export_target
             .join(CANONICAL_CHECKPOINT_DIRECTORY_NAME)
@@ -2162,7 +1993,9 @@ mod tests {
         assert!(collect_payload_files(&source, PayloadLayout::SealedArchive).is_err());
         let restore_target = hardlinked_temp.path().join("restore-target");
         fs::create_dir(&restore_target)?;
-        assert!(copy_archive_payload(&source, &restore_target, Some(&inventory)).is_err());
+        assert!(
+            copy_archive_payload(&source, &restore_target, Some(&inventory), COPY_WORKERS).is_err()
+        );
         Ok(())
     }
 }

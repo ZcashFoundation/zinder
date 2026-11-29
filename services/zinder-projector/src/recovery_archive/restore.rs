@@ -10,11 +10,11 @@ use crate::state_bundle::StateBundleError;
 
 use super::{
     CANONICAL_CHECKPOINT_DIRECTORY_NAME, RECOVERY_ARCHIVE_MANIFEST_FILE_NAME, RecoveryArchiveError,
-    RecoveryValidationBudget, STATE_BUNDLE_MANIFEST_FILE_NAME, WALLET_CHECKPOINT_DIRECTORY_NAME,
-    admit_archive_bindings, admit_archive_contents, copy_archive_payload, create_private_directory,
-    publish_directory, read_archive_manifest, require_absent, require_contract,
-    resolve_existing_directory, sync_directory, validate_absolute_lexical_path,
-    with_private_workspace,
+    RecoveryCopyOptions, RecoveryValidationBudget, STATE_BUNDLE_MANIFEST_FILE_NAME,
+    WALLET_CHECKPOINT_DIRECTORY_NAME, admit_archive_bindings, admit_archive_contents,
+    copy_archive_payload, create_private_directory, publish_directory, read_archive_manifest,
+    require_absent, require_contract, resolve_existing_directory, sync_directory,
+    validate_absolute_lexical_path, with_private_workspace,
 };
 
 /// Verifies a private backup against the independently retained SHA-256 of its outer manifest.
@@ -72,7 +72,7 @@ pub fn restore_private_backup(
     destination: &Path,
     network: Network,
     expected_sha256: &[u8; 32],
-    validation_budget: RecoveryValidationBudget,
+    copy: RecoveryCopyOptions,
 ) -> Result<(), RecoveryArchiveError> {
     let archive = resolve_existing_directory(&absolute_path(archive)?, "private backup")?;
     let destination = absolute_path(destination)?;
@@ -100,7 +100,8 @@ pub fn restore_private_backup(
         require_absent(&destination, "private restore destination")?;
         let pair = workspace.join("pair");
         create_private_directory(&pair)?;
-        let copied = copy_archive_payload(&archive, &pair, Some(&manifest.payload_files))?;
+        let copied =
+            copy_archive_payload(&archive, &pair, Some(&manifest.payload_files), copy.workers)?;
         require_contract(
             copied == manifest.payload_files,
             "backup changed while copying its payload",
@@ -118,7 +119,7 @@ pub fn restore_private_backup(
         let scratch = workspace.join("validation");
         create_private_directory(&scratch)?;
         let observed = state_bundle
-            .cold_admit_recovery_checkpoints(&pair, validation_budget.wallet_admission(&scratch))?;
+            .cold_admit_recovery_checkpoints(&pair, copy.validation.wallet_admission(&scratch))?;
         let canonical = pair.join(CANONICAL_CHECKPOINT_DIRECTORY_NAME);
         RocksDbCanonicalStore::release_restored_projection_leases(&canonical, &observed)
             .map_err(StateBundleError::CanonicalRecovery)?;
@@ -270,7 +271,13 @@ mod tests {
             ..sufficient
         };
         assert!(matches!(
-            export_private_backup(&staging, &archive, network, &capture_digest, low_memory),
+            export_private_backup(
+                &staging,
+                &archive,
+                network,
+                &capture_digest,
+                low_memory.into()
+            ),
             Err(RecoveryArchiveError::StateBundle {
                 source: StateBundleError::WalletRecovery(RocksDbWalletError::BulkLoad(
                     BulkLoadError::AccountedMemoryLimit { limit_bytes: 1, .. },
@@ -278,10 +285,21 @@ mod tests {
             })
         ));
         assert!(!archive.exists());
-        let digest =
-            export_private_backup(&staging, &archive, network, &capture_digest, sufficient)?;
+        let digest = export_private_backup(
+            &staging,
+            &archive,
+            network,
+            &capture_digest,
+            sufficient.into(),
+        )?;
         assert!(matches!(
-            export_private_backup(&staging, &archive, network, &capture_digest, low_undo),
+            export_private_backup(
+                &staging,
+                &archive,
+                network,
+                &capture_digest,
+                low_undo.into()
+            ),
             Err(RecoveryArchiveError::StateBundle {
                 source: StateBundleError::WalletRecovery(
                     RocksDbWalletError::AccountedReorgUndoMemoryLimit { limit_bytes: 1, .. }
@@ -297,7 +315,7 @@ mod tests {
             })
         ));
         assert!(matches!(
-            restore_private_backup(&archive, &destination, network, &digest, low_undo),
+            restore_private_backup(&archive, &destination, network, &digest, low_undo.into()),
             Err(RecoveryArchiveError::StateBundle {
                 source: StateBundleError::WalletRecovery(
                     RocksDbWalletError::AccountedReorgUndoMemoryLimit { limit_bytes: 1, .. }
@@ -306,7 +324,7 @@ mod tests {
         ));
         assert!(!destination.exists());
         verify_private_backup(&archive, network, &digest, sufficient)?;
-        restore_private_backup(&archive, &destination, network, &digest, sufficient)?;
+        restore_private_backup(&archive, &destination, network, &digest, sufficient.into())?;
         Ok(())
     }
 
@@ -332,7 +350,7 @@ mod tests {
                 &archive,
                 Network::ZcashRegtest,
                 &capture_digest,
-                validation_budget
+                validation_budget.into()
             )
             .is_err()
         );
@@ -343,7 +361,7 @@ mod tests {
     #[test]
     fn private_backup_refuses_mismatched_checkpoints_and_retries_after_repair() -> eyre::Result<()>
     {
-        let validation_budget = RecoveryValidationBudget::default();
+        let copy = RecoveryCopyOptions::default();
         let temporary = TempDir::new()?;
         let root = temporary.path();
         let network = Network::ZcashRegtest;
@@ -357,46 +375,23 @@ mod tests {
         fs::write(&capture, &altered)?;
         let (inner, inner_digest) = StateBundleManifest::read_with_sha256(&source, network)?;
         let archive = root.join("backup");
+        let export = |digest| export_private_backup(&staging, &archive, network, digest, copy);
         assert!(matches!(
-            export_private_backup(
-                &staging,
-                &archive,
-                network,
-                &inner_digest,
-                validation_budget
-            ),
+            export(&inner_digest),
             Err(RecoveryArchiveError::StateBundle { .. })
         ));
         assert!(!archive.exists());
         fs::write(&capture, &original)?;
-        assert!(
-            export_private_backup(&staging, &archive, network, &[0; 32], validation_budget)
-                .is_err()
-        );
+        assert!(export(&[0; 32]).is_err());
         assert!(!archive.exists());
-        let digest = export_private_backup(
-            &staging,
-            &archive,
-            network,
-            &capture_digest,
-            validation_budget,
-        )?;
+        let digest = export(&capture_digest)?;
         assert_eq!(
             digest,
             <[u8; 32]>::from(Sha256::digest(fs::read(
                 archive.join(RECOVERY_ARCHIVE_MANIFEST_FILE_NAME)
             )?))
         );
-        assert_eq!(
-            export_private_backup(
-                &staging,
-                &archive,
-                network,
-                &capture_digest,
-                validation_budget
-            )?,
-            digest
-        );
+        assert_eq!(export(&capture_digest)?, digest);
 
         // Seal the false identity into the test archive so only cold admission can detect it.
         fs::write(archive.join(STATE_BUNDLE_MANIFEST_FILE_NAME), altered)?;
@@ -410,12 +405,12 @@ mod tests {
         fs::write(archive.join(RECOVERY_ARCHIVE_MANIFEST_FILE_NAME), encoded)?;
         admit_recovery_archive(root, "backup", network)?;
         assert!(matches!(
-            verify_private_backup(&archive, network, &digest, validation_budget),
+            verify_private_backup(&archive, network, &digest, copy.validation),
             Err(RecoveryArchiveError::StateBundle { .. })
         ));
         let destination = root.join("mismatched-restore");
         assert!(matches!(
-            restore_private_backup(&archive, &destination, network, &digest, validation_budget),
+            restore_private_backup(&archive, &destination, network, &digest, copy),
             Err(RecoveryArchiveError::StateBundle { .. })
         ));
         assert!(!destination.exists());
@@ -530,18 +525,27 @@ mod tests {
         digest: &[u8; 32],
         root: &Path,
     ) -> eyre::Result<()> {
-        let validation_budget = RecoveryValidationBudget::default();
-        fs::write(
-            archive
-                .join(WALLET_CHECKPOINT_DIRECTORY_NAME)
-                .join("CURRENT"),
-            b"damaged",
-        )?;
+        let copy = RecoveryCopyOptions::default();
+        let payload = archive
+            .join(WALLET_CHECKPOINT_DIRECTORY_NAME)
+            .join("CURRENT");
+        let mut bytes = fs::read(&payload)?;
+        bytes[0] ^= 1;
+        fs::write(&payload, bytes)?;
         let refused = root.join("refused");
-        assert!(verify_private_backup(archive, network, digest, validation_budget).is_err());
-        assert!(
-            restore_private_backup(archive, &refused, network, digest, validation_budget).is_err()
-        );
+        assert!(verify_private_backup(archive, network, digest, copy.validation).is_err());
+        assert!(matches!(
+            restore_private_backup(archive, &refused, network, digest, copy),
+            Err(RecoveryArchiveError::Contract { reason }) if reason.contains("file digest differs")
+        ));
+        assert!(!refused.exists());
+
+        fs::remove_file(&payload)?;
+        assert!(verify_private_backup(archive, network, digest, copy.validation).is_err());
+        assert!(matches!(
+            restore_private_backup(archive, &refused, network, digest, copy),
+            Err(RecoveryArchiveError::Contract { reason }) if reason.contains("file paths or sizes differ")
+        ));
         assert!(!refused.exists());
         Ok(())
     }
@@ -588,7 +592,7 @@ mod tests {
             &archive,
             network,
             &capture_digest,
-            validation_budget,
+            validation_budget.into(),
         )?;
         let destination = root.join("restored");
         assert!(
@@ -597,13 +601,19 @@ mod tests {
                 &destination,
                 Network::ZcashMainnet,
                 &digest,
-                validation_budget
+                validation_budget.into()
             )
             .is_err()
         );
         assert!(!destination.exists());
         verify_private_backup(&archive, network, &digest, validation_budget)?;
-        restore_private_backup(&archive, &destination, network, &digest, validation_budget)?;
+        restore_private_backup(
+            &archive,
+            &destination,
+            network,
+            &digest,
+            validation_budget.into(),
+        )?;
         assert_eq!(fs::read_dir(&destination)?.count(), 2);
         assert!(destination.join("wallet/CURRENT").is_file());
         let canonical = destination.join("canonical");
@@ -613,7 +623,13 @@ mod tests {
         assert_restored_reader_resumes_cursor(&owner, &canonical, &root.join("after"), &history)?;
         verify_private_backup(&archive, network, &digest, validation_budget)?;
         assert!(matches!(
-            restore_private_backup(&archive, &destination, network, &digest, validation_budget),
+            restore_private_backup(
+                &archive,
+                &destination,
+                network,
+                &digest,
+                validation_budget.into()
+            ),
             Err(RecoveryArchiveError::TargetExists { .. })
         ));
 
@@ -636,7 +652,7 @@ mod tests {
             Err(RecoveryArchiveError::Contract { reason }) if reason.contains("trusted digest")
         ));
         assert!(matches!(
-            restore_private_backup(&archive, &destination, network, &[0; 32], validation_budget),
+            restore_private_backup(&archive, &destination, network, &[0; 32], validation_budget.into()),
             Err(RecoveryArchiveError::Contract { reason }) if reason.contains("trusted digest")
         ));
         assert!(matches!(
@@ -662,25 +678,29 @@ mod tests {
         fs::create_dir(&archive)?;
         let destination = temporary.path().join("empty");
         fs::create_dir(&destination)?;
-        for target in [&destination, &archive] {
+        let active = temporary.path().join("active");
+        fs::create_dir(&active)?;
+        fs::write(active.join("keep"), b"active lane")?;
+        for target in [&destination, &archive, &active] {
             assert!(matches!(
                 restore_private_backup(
                     &archive,
                     target,
                     Network::ZcashRegtest,
                     &[0; 32],
-                    validation_budget
+                    validation_budget.into()
                 ),
                 Err(RecoveryArchiveError::TargetExists { .. })
             ));
         }
         let nested = archive.join("deployment");
         assert!(matches!(
-            restore_private_backup(&archive, &nested, Network::ZcashRegtest, &[0; 32], validation_budget),
+            restore_private_backup(&archive, &nested, Network::ZcashRegtest, &[0; 32], validation_budget.into()),
             Err(RecoveryArchiveError::Contract { reason }) if reason.contains("outside the backup")
         ));
         assert_eq!(fs::read_dir(&archive)?.count(), 0);
         assert_eq!(fs::read_dir(&destination)?.count(), 0);
+        assert_eq!(fs::read(active.join("keep"))?, b"active lane");
         Ok(())
     }
 
@@ -753,7 +773,7 @@ mod tests {
             &archive,
             network,
             &capture_digest,
-            validation_budget,
+            validation_budget.into(),
         )?;
         verify_private_backup(&archive, network, &digest, validation_budget)?;
         assert_sealed_archive_rejects_disallowed_tree(&archive, root, network, &digest)
@@ -770,7 +790,10 @@ mod tests {
         let canonical = staged_backup.join(CANONICAL_CHECKPOINT_DIRECTORY_NAME);
         let staging_dir = canonical.join("segments").join(".staging");
         fs::create_dir_all(&staging_dir)?;
-        assert!(export_private_backup(staging, archive, network, capture_digest, budget).is_err());
+        assert!(
+            export_private_backup(staging, archive, network, capture_digest, budget.into())
+                .is_err()
+        );
         assert!(!archive.exists());
         fs::remove_dir_all(canonical.join("segments"))?;
 
@@ -778,7 +801,10 @@ mod tests {
             .join(WALLET_CHECKPOINT_DIRECTORY_NAME)
             .join("sub");
         fs::create_dir(&wallet_sub)?;
-        assert!(export_private_backup(staging, archive, network, capture_digest, budget).is_err());
+        assert!(
+            export_private_backup(staging, archive, network, capture_digest, budget.into())
+                .is_err()
+        );
         assert!(!archive.exists());
         fs::remove_dir(&wallet_sub)?;
         Ok(())
@@ -798,7 +824,7 @@ mod tests {
         fs::write(&wrong_ext, b"wrong")?;
         let dest = root.join("refused-wrong-ext");
         assert!(verify_private_backup(archive, network, digest, budget).is_err());
-        assert!(restore_private_backup(archive, &dest, network, digest, budget).is_err());
+        assert!(restore_private_backup(archive, &dest, network, digest, budget.into()).is_err());
         assert!(!dest.exists());
         fs::remove_file(&wrong_ext)?;
 
@@ -806,7 +832,9 @@ mod tests {
         fs::create_dir(&staging_dir)?;
         let dest_staging = root.join("refused-staging");
         assert!(verify_private_backup(archive, network, digest, budget).is_err());
-        assert!(restore_private_backup(archive, &dest_staging, network, digest, budget).is_err());
+        assert!(
+            restore_private_backup(archive, &dest_staging, network, digest, budget.into()).is_err()
+        );
         assert!(!dest_staging.exists());
         fs::remove_dir(&staging_dir)?;
 
@@ -814,7 +842,9 @@ mod tests {
         fs::create_dir(&wallet_sub)?;
         let dest_wallet = root.join("refused-wallet");
         assert!(verify_private_backup(archive, network, digest, budget).is_err());
-        assert!(restore_private_backup(archive, &dest_wallet, network, digest, budget).is_err());
+        assert!(
+            restore_private_backup(archive, &dest_wallet, network, digest, budget.into()).is_err()
+        );
         assert!(!dest_wallet.exists());
         fs::remove_dir(&wallet_sub)?;
 
@@ -826,7 +856,10 @@ mod tests {
             std::os::unix::fs::symlink(&target, &link)?;
             let dest_link = root.join("refused-link");
             assert!(verify_private_backup(archive, network, digest, budget).is_err());
-            assert!(restore_private_backup(archive, &dest_link, network, digest, budget).is_err());
+            assert!(
+                restore_private_backup(archive, &dest_link, network, digest, budget.into())
+                    .is_err()
+            );
             assert!(!dest_link.exists());
             fs::remove_file(&link)?;
         }
