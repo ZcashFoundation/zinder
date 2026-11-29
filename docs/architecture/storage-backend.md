@@ -337,9 +337,13 @@ admission also requires the writer to still retain the event and report the
 same reorg window. It runs after the READY batch is assembled and the control
 record is read, so only the synchronous write follows it, and its renewal must
 retain the event for at least `READY_HANDOFF_RETENTION_MARGIN` (five minutes).
-After the write, the retention is renewed once more. That renewal must succeed,
-and its lease-clock reading must precede the expiry that admission returned,
-which proves the writer retained the event across the write. The READY store
+Every renewal reads the lease clock again after the writer returns, measures
+the margin from that reading, and fails when it has reached the previous or the
+renewed expiry, because the writer judged the lease live only at the reading
+taken before it renewed. After the write, the retention is renewed once more.
+That renewal must succeed, and its lease-clock reading must precede the expiry
+that admission returned, which proves the writer retained the event across the
+write. The READY store
 then follows canonical events, and its evidence (projection digest and
 accumulator, row counts, UTXO summary, undo rows, and source position) equals a
 READY build at the same canonical fence. The RocksDB files themselves can

@@ -1641,6 +1641,151 @@ impl WalletReadyHandoffAuthority for ClockPassesAdmission<'_> {
 }
 
 #[test]
+fn a_final_admission_whose_renewal_returns_after_expiry_is_refused_while_fenced() -> TestResult {
+    let temporary = TempDir::new()?;
+    let canonical = followed_canonical(&temporary, "canonical", 0, u32::MAX)?;
+    let wallet_path = temporary.path().join("wallet");
+    drop(build_wallet_at_settled_fence(
+        &canonical,
+        &wallet_path,
+        options(),
+        BlockHeight::new(9),
+    )?);
+    let mut authority = StallsRenewal::new(&canonical, StalledRenewal::FinalAdmission);
+    assert!(matches!(
+        open_fenced(&wallet_path, &canonical)?.advance_to_ready(
+            &canonical,
+            advance_options(2)?,
+            &mut authority
+        ),
+        Err(RocksDbWalletError::ReadyHandoffNotAdmitted { .. })
+    ));
+    assert!(matches!(
+        open_following(&wallet_path),
+        Err(RocksDbWalletError::StoreFenced { .. })
+    ));
+    assert_eq!(
+        open_fenced(&wallet_path, &canonical)?.fence().through(),
+        canonical.sequence_checkpoint().through()
+    );
+    Ok(())
+}
+
+#[test]
+fn a_post_write_renewal_that_returns_after_expiry_is_reported_on_a_durable_ready_store()
+-> TestResult {
+    let temporary = TempDir::new()?;
+    let canonical = followed_canonical(&temporary, "canonical", 0, u32::MAX)?;
+    let wallet_path = temporary.path().join("wallet");
+    drop(build_wallet_at_settled_fence(
+        &canonical,
+        &wallet_path,
+        options(),
+        BlockHeight::new(9),
+    )?);
+    let mut authority = StallsRenewal::new(&canonical, StalledRenewal::AfterReadyWrite);
+    assert!(matches!(
+        open_fenced(&wallet_path, &canonical)?.advance_to_ready(
+            &canonical,
+            advance_options(2)?,
+            &mut authority
+        ),
+        Err(RocksDbWalletError::ReadyHandoffRetentionLapsed { .. })
+    ));
+    // Durable READY is the documented outcome, and the error says so.
+    assert_eq!(
+        open_following(&wallet_path)?
+            .ready_evidence()
+            .source_position
+            .tip,
+        canonical.ready_evidence().visible_tip
+    );
+    Ok(())
+}
+
+/// Which retention renewal [`StallsRenewal`] stalls.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StalledRenewal {
+    FinalAdmission,
+    AfterReadyWrite,
+}
+
+/// Stalls one retention renewal until the lease it renews has expired.
+///
+/// The lease clock holds still until a stall is armed. Its next reading, the
+/// one a renewal takes before the writer renews, returns the current time and
+/// moves the clock to the lease's expiry, so the writer accepts the renewal
+/// and the renewal returns at that expiry.
+struct StallsRenewal<'writer> {
+    inner: RocksDbCanonicalHandoffAuthority<'writer>,
+    stall: Rc<Cell<Option<UnixTimestampMillis>>>,
+    stalled: StalledRenewal,
+    admitted: bool,
+}
+
+impl<'writer> StallsRenewal<'writer> {
+    fn new(writer: &'writer RocksDbCanonicalStore, stalled: StalledRenewal) -> Self {
+        let clock = Rc::new(Cell::new(UnixTimestampMillis::now()));
+        let stall = Rc::new(Cell::new(None));
+        let lease_stall = Rc::clone(&stall);
+        Self {
+            inner: writer_authority(writer).with_lease_clock(move || {
+                let now = clock.get();
+                if let Some(stalled_until) = lease_stall.take() {
+                    clock.set(stalled_until);
+                }
+                now
+            }),
+            stall,
+            stalled,
+            admitted: false,
+        }
+    }
+
+    fn arm(&self) -> Result<(), RocksDbWalletError> {
+        let lease =
+            self.inner
+                .retention_lease()
+                .ok_or(RocksDbWalletError::ReadyHandoffNotAdmitted {
+                    reason: "no retention to stall",
+                })?;
+        self.stall.set(Some(lease.expires_at()));
+        Ok(())
+    }
+}
+
+impl WalletReadyHandoffAuthority for StallsRenewal<'_> {
+    fn reorg_window_blocks(&mut self) -> Result<u32, RocksDbWalletError> {
+        self.inner.reorg_window_blocks()
+    }
+    fn retain_event(
+        &mut self,
+        network: Network,
+        source: WalletCanonicalSourceIdentity,
+    ) -> Result<(), RocksDbWalletError> {
+        self.inner.retain_event(network, source)
+    }
+    fn renew_retention(&mut self) -> Result<WalletRetentionRenewal, RocksDbWalletError> {
+        if self.admitted && self.stalled == StalledRenewal::AfterReadyWrite {
+            self.arm()?;
+        }
+        self.inner.renew_retention()
+    }
+    fn admit_ready(
+        &mut self,
+        network: Network,
+        source: WalletCanonicalSourceIdentity,
+    ) -> Result<WalletRetentionRenewal, RocksDbWalletError> {
+        if self.stalled == StalledRenewal::FinalAdmission {
+            self.arm()?;
+        }
+        let admitted = self.inner.admit_ready(network, source)?;
+        self.admitted = true;
+        Ok(admitted)
+    }
+}
+
+#[test]
 fn the_undo_depth_binding_holds_to_the_logical_byte_limit() -> TestResult {
     let temporary = TempDir::new()?;
     let canonical = followed_canonical_with_window(&temporary, "canonical", 3)?;

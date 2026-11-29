@@ -24,7 +24,7 @@ pub const READY_HANDOFF_RETENTION_MARGIN: Duration = Duration::from_mins(5);
 /// One renewal of the handoff's retention, read from the writer's lease clock.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WalletRetentionRenewal {
-    /// Lease-clock reading at which the writer renewed the retention.
+    /// Lease-clock reading taken after the writer's renewal returned.
     pub renewed_at: UnixTimestampMillis,
     /// Lease-clock time until which the writer now retains the event.
     pub retained_until: UnixTimestampMillis,
@@ -46,12 +46,13 @@ pub struct WalletRetentionRenewal {
 /// 3. [`Self::renew_retention`] runs after every settled step.
 /// 4. Once the READY write is assembled, [`Self::admit_ready`] must prove
 ///    that the writer still admits that event, and its renewal must retain
-///    the event for at least [`READY_HANDOFF_RETENTION_MARGIN`]. The write
-///    follows immediately.
+///    the event for at least [`READY_HANDOFF_RETENTION_MARGIN`] past the
+///    lease-clock reading taken after the renewal returns. The write follows
+///    immediately.
 /// 5. [`Self::renew_retention`] runs once more after the READY write. It must
-///    succeed, and its lease-clock reading must precede the expiry that
-///    admission returned, which proves the retention was continuous across
-///    the write.
+///    succeed, and its lease-clock reading, taken after the renewal returns,
+///    must precede the expiry that admission returned, which proves the
+///    retention was continuous across the write.
 ///
 /// The retention stays held after the handoff; the caller releases it or
 /// keeps it as following's retention.
@@ -69,7 +70,9 @@ pub trait WalletReadyHandoffAuthority {
     /// Renews the retention that [`Self::retain_event`] acquired.
     ///
     /// Renewal fails when that retention expired or was replaced since it was
-    /// last acquired or renewed.
+    /// last acquired or renewed, including when the lease clock reaches the
+    /// previous or the renewed expiry before the writer's renewal returns.
+    /// The returned reading is taken after that renewal returns.
     fn renew_retention(&mut self) -> Result<WalletRetentionRenewal, RocksDbWalletError>;
 
     /// Proves that the current writer still admits `source`'s event and
@@ -287,18 +290,27 @@ impl WalletReadyHandoffAuthority for RocksDbCanonicalHandoffAuthority<'_> {
                 reason: "the handoff renewed a retention it never acquired",
             });
         };
-        let now = (self.lease_clock)();
+        let requested_at = (self.lease_clock)();
         let renewed = self
             .writer
             .renew_projection_build_lease(
-                ProjectionBuildLease::new(lease.id(), lease.anchor(), self.expiry(now))
+                ProjectionBuildLease::new(lease.id(), lease.anchor(), self.expiry(requested_at))
                     .with_generation(lease.generation()),
-                now,
+                requested_at,
             )
             .map_err(|source| RocksDbWalletError::ReadyHandoffRetention { source })?;
         self.retained = Some((source, renewed));
+        // The writer judged the lease live only at `requested_at`. A renewal
+        // that returns at or after either expiry leaves a moment when the
+        // lease was not live and the writer could prune the event.
+        let renewed_at = (self.lease_clock)();
+        if renewed_at >= lease.expires_at() || renewed_at >= renewed.expires_at() {
+            return Err(RocksDbWalletError::ReadyHandoffNotAdmitted {
+                reason: "the lease clock reached the retention's expiry before its renewal returned",
+            });
+        }
         Ok(WalletRetentionRenewal {
-            renewed_at: now,
+            renewed_at,
             retained_until: renewed.expires_at(),
         })
     }

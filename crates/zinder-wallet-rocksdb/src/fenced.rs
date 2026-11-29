@@ -344,12 +344,13 @@ impl RocksDbWalletFencedStore {
     /// 4. The final transition for the unsettled blocks through the view's
     ///    visible tip is planned and assembled, and the control record is
     ///    read. Then the writer must admit the view's event and retain it for
-    ///    at least [`crate::READY_HANDOFF_RETENTION_MARGIN`], and the
+    ///    at least [`crate::READY_HANDOFF_RETENTION_MARGIN`] past the
+    ///    lease-clock reading taken after its renewal returns, and the
     ///    synchronous READY write follows.
     /// 5. After the write, the retention is renewed once more. The renewal
-    ///    must succeed and its lease-clock reading must precede the expiry
-    ///    that admission returned, which proves the writer retained the event
-    ///    across the write.
+    ///    must succeed and its lease-clock reading, taken after it returns,
+    ///    must precede the expiry that admission returned, which proves the
+    ///    writer retained the event across the write.
     ///
     /// The call ends in one of four outcomes:
     ///
