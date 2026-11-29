@@ -181,8 +181,8 @@ pub enum RocksDbWalletError {
     /// have lapsed across the write.
     ///
     /// The store is READY on disk. Following resumes from its event when the
-    /// writer still retains it; otherwise following reports an expired event
-    /// cursor and the projector rebuilds the wallet.
+    /// writer still retains it; otherwise the projector stops with
+    /// `WalletRebuildRequired`, and the operator rebuilds the wallet.
     #[error(
         "the wallet store is now READY, but the canonical writer's retention of its event is not proven across the READY write: {reason}; the writer may have pruned history the wallet follows from, so reopen the store for following, and rebuild it if following reports an expired event cursor"
     )]

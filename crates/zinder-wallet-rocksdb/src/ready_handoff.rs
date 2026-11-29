@@ -17,8 +17,8 @@ use crate::RocksDbWalletError;
 /// The margin covers the synchronous READY write and its confirming readback.
 /// A clock check cannot cover a process paused between admission and the
 /// write for longer than the margin: the store then becomes READY while the
-/// writer may already have pruned the event, and following reports an expired
-/// event cursor, after which the projector rebuilds the wallet.
+/// writer may already have pruned the event. The projector then stops with
+/// `WalletRebuildRequired`, and the operator rebuilds the wallet.
 pub const READY_HANDOFF_RETENTION_MARGIN: Duration = Duration::from_mins(5);
 
 /// One renewal of the handoff's retention, read from the writer's lease clock.

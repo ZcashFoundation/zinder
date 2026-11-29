@@ -364,10 +364,10 @@ A handoff ends in one of four outcomes:
   refuses further use.
 - **`ReadyHandoffRetentionLapsed`.** The store is READY on disk, but retention
   across the write is not proven. Following resumes from the event while the
-  writer still retains it; otherwise following reports an expired event cursor
-  and the projector rebuilds the wallet. A process paused between final
-  admission and the write for longer than the retention margin ends here,
-  because no check before the write can observe that pause.
+  writer still retains it; otherwise the projector stops with
+  `WalletRebuildRequired`, and the operator rebuilds the wallet. A process
+  paused between final admission and the write for longer than the retention
+  margin ends here, because no check before the write can observe that pause.
 
 The caller's block and logical-byte limits bind every transition, including
 the READY write and a READY publication that writes only the control record,

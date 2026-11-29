@@ -365,9 +365,9 @@ impl RocksDbWalletFencedStore {
     /// - [`RocksDbWalletError::ReadyHandoffRetentionLapsed`]. The store is
     ///   READY on disk, but retention across the write is not proven.
     ///   Following resumes from the event while the writer still retains it;
-    ///   otherwise it reports an expired event cursor and the projector
-    ///   rebuilds the wallet. A process paused between admission and the
-    ///   write for longer than the retention margin ends here, because no
+    ///   otherwise the projector stops with `WalletRebuildRequired`, and the
+    ///   operator rebuilds the wallet. A process paused between admission and
+    ///   the write for longer than the retention margin ends here, because no
     ///   clock check can detect the pause before the write.
     ///
     /// Both limits in `options` bind every transition, including the final
