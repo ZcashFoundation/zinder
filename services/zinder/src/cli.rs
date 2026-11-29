@@ -3,6 +3,10 @@
 use std::{ffi::OsString, net::SocketAddr, num::NonZeroU32, path::PathBuf};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use zinder_core::{
+    Network,
+    wire::{decode_zinder_native_chain_name, encode_zinder_native_chain_name},
+};
 use zinder_ingest::runtime::{
     IngestConfigOverrides,
     edge_snapshot::{BootstrapArgs, ExportArgs, SnapshotCommand},
@@ -306,8 +310,10 @@ pub struct BackupArgs {
     #[arg(long = "config", global = true)]
     pub config_path: Option<PathBuf>,
     /// Zinder-native network name.
-    #[arg(long, global = true)]
-    pub network: Option<String>,
+    // Clap shares a global argument's value with any subcommand argument of the
+    // same id, so this must keep the value type of `ArchiveArgs::network`.
+    #[arg(long, global = true, value_parser = decode_zinder_native_chain_name)]
+    pub network: Option<Network>,
     /// Loopback projector control `gRPC` listen address used for checkpoint capture.
     #[arg(long = "projector-control-listen-addr", global = true)]
     pub projector_control_listen_addr: Option<SocketAddr>,
@@ -350,7 +356,9 @@ impl BackupArgs {
             },
         };
         let overrides = ProjectorConfigOverrides {
-            network: self.network,
+            network: self
+                .network
+                .map(|network| encode_zinder_native_chain_name(network).to_owned()),
             projector_control_listen_addr: self.projector_control_listen_addr,
             projector_control_bearer_token_path: self.projector_control_bearer_token_path,
             projector_control_checkpoint_staging_root: self
