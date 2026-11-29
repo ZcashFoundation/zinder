@@ -356,6 +356,10 @@ validate_segmented_report() {
     and (.tip_follow.uncontended_commit_latencies_ms.max_ms | type == "number" and . >= 0)
     and (.tip_follow.contended_commit_latencies_ms.max_ms | type == "number" and . >= 0)
     and tip_phases_consistent
+    and .tip_follow.mempool_admits
+      == (.configuration.mempool_churn_txs_per_block
+        * (.tip_follow.uncontended_commit_latencies_ms.sample_count
+          + .tip_follow.contended_commit_latencies_ms.sample_count))
     and (.configuration.mempool_churn_txs_per_block | type == "number" and . >= 0)
     and (.configuration.min_commit_samples_per_phase | type == "number" and . >= 1)
     and .adr0004_gate_evaluation.uncontended_tip_commit_under_2s
@@ -461,6 +465,99 @@ segmented_campaign_program='
     elif any(.[]; provisional) then "provisional-pass"
     else "pass" end;
   def check(condition; message): if condition then empty else message end;
+  def host: .report.provenance.runner.host_id;
+  def corpus_range:
+    if .role == "rocksdb-build" then
+      [.report.canonical_storage_ready.first_retained_block.height, .report.canonical_storage_ready.visible_tip.height]
+    elif .role == "rocksdb-streaming" then
+      [.report.ready_fence.first_retained_height, .report.ready_fence.visible_tip_height]
+    elif .role == "postgres-build" then [.report.validation.first_height, .report.validation.tip_height]
+    else [.report.attached_build.build_first_height, .report.attached_build.build_tip_height] end;
+  def committed_samples:
+    .report.tip_follow.uncontended_commit_latencies_ms.sample_count
+    + .report.tip_follow.contended_commit_latencies_ms.sample_count;
+  def ratio_matches($claimed; $numerator; $denominator):
+    ($denominator | type == "number" and . > 0)
+    and ($numerator | type == "number")
+    and ($claimed | type == "number")
+    and close_to($claimed; $numerator / $denominator);
+  def lifecycle_denominators:
+    .phase_durations as $p
+    | .wallet_storage_ready.phase_durations.cold_validation_seconds as $cold
+    | {
+        canonical: ($p.source_discovery_seconds + $p.canonical_store_initialization_seconds
+          + $p.canonical_source_load_seconds + $p.canonical_cold_validation_seconds
+          + $p.canonical_ready_publication_seconds + $p.canonical_cold_reopen_seconds),
+        wallet: ($p.wallet_build_seconds - $cold + $p.final_cold_reopen_seconds),
+        combined: ($p.total_seconds - $cold),
+        cold: $cold,
+        canonical_bytes: (.canonical_storage_ready.physical_store_bytes - .canonical_storage_ready.wal_file_bytes),
+        wallet_bytes: (.wallet_storage_ready.physical_store_bytes - .wallet_storage_ready.wal_file_bytes),
+        wal_bytes: (.canonical_storage_ready.wal_file_bytes + .wallet_storage_ready.wal_file_bytes),
+        bytes_with_wal: (.canonical_storage_ready.physical_store_bytes + .wallet_storage_ready.physical_store_bytes)
+      };
+  # Recomputes a PostgreSQL build report'"'"'s build and size ratios from its
+  # trial'"'"'s RocksDB lifecycle report instead of trusting the claimed values.
+  def build_ratio_errors($lifecycle):
+    ($lifecycle | lifecycle_denominators) as $rocksdb
+    | .report.build_comparison as $build
+    | .report.size_comparison as $size
+    | .report.adr0004_gate_evaluation as $gate
+    | [
+        check(close_to($build.rocksdb_canonical_seconds; $rocksdb.canonical)
+            and close_to($build.rocksdb_wallet_seconds; $rocksdb.wallet)
+            and close_to($build.rocksdb_combined_seconds; $rocksdb.combined)
+            and close_to($build.excluded_rocksdb_wallet_cold_validation_seconds; $rocksdb.cold);
+          "\(.path) records RocksDB canonical, wallet, or combined build seconds other than its trial lifecycle report"),
+        check(ratio_matches($build.canonical_ratio; $build.canonical_seconds; $rocksdb.canonical)
+            and ratio_matches($build.wallet_ratio; $build.wallet_seconds; $rocksdb.wallet)
+            and ratio_matches($build.combined_ratio; $build.combined_seconds; $rocksdb.combined)
+            and $gate.build_time_ratio_vs_rocksdb == $build.combined_ratio;
+          "\(.path) claims build ratios that its trial lifecycle report does not give"),
+        check($size.rocksdb_canonical_bytes == $rocksdb.canonical_bytes
+            and $size.rocksdb_wallet_bytes == $rocksdb.wallet_bytes
+            and $size.rocksdb_wal_bytes == $rocksdb.wal_bytes
+            and $size.rocksdb_total_bytes_with_wal == $rocksdb.bytes_with_wal;
+          "\(.path) records RocksDB store bytes other than its trial lifecycle report"),
+        check(ratio_matches($size.canonical_ratio; $size.canonical_bytes; $rocksdb.canonical_bytes)
+            and ratio_matches($size.wallet_ratio; $size.wallet_bytes; $rocksdb.wallet_bytes)
+            and ratio_matches($size.combined_ratio_without_wal; $size.total_bytes_without_wal;
+              $rocksdb.canonical_bytes + $rocksdb.wallet_bytes)
+            and ratio_matches($size.combined_ratio_with_wal; $size.total_bytes_with_recovery_wal; $rocksdb.bytes_with_wal)
+            and $gate.storage_size_ratio_vs_rocksdb == $size.combined_ratio_with_wal;
+          "\(.path) claims size ratios that its trial lifecycle store bytes do not give")
+      ];
+  # Recomputes a PostgreSQL stream'"'"'s comparison from the linked RocksDB
+  # stream report: the same range, readers, chunks, and output digest, and
+  # rates whose ratio is the claimed one.
+  def streaming_ratio_errors($stream):
+    .report.range_streaming as $postgres
+    | ($stream.report.range_streaming) as $rocksdb
+    | .report.adr0004_gate_evaluation as $gate
+    | [
+        check([$rocksdb.start_height, $rocksdb.end_height, $rocksdb.block_count, $rocksdb.reader_count, $rocksdb.chunk_blocks]
+            == [$postgres.start_height, $postgres.end_height, $postgres.block_count, $postgres.reader_count, $postgres.chunk_blocks];
+          "\(.path) streamed another range, reader count, or chunk size than its RocksDB stream"),
+        check(($rocksdb.output.digest_sha256 | type == "string")
+            and $rocksdb.output.digest_sha256 == $postgres.output.digest_sha256
+            and $rocksdb.output.block_count == $postgres.output.block_count;
+          "\(.path) returned other blocks than its RocksDB stream"),
+        check(($rocksdb.readers | type == "array" and length == $rocksdb.reader_count)
+            and close_to($rocksdb.per_reader_blocks_per_second_mean;
+              ([$rocksdb.readers[].blocks_per_second] | add) / $rocksdb.reader_count);
+          "\($stream.path) reports a per-reader mean that its readers do not give"),
+        check(ratio_matches($gate.streaming_throughput_ratio_vs_rocksdb;
+              $postgres.per_reader_blocks_per_second_mean; $rocksdb.per_reader_blocks_per_second_mean)
+            and ratio_matches($gate.streaming_bytes_ratio_vs_rocksdb;
+              $postgres.per_reader_bytes_per_second_mean; $rocksdb.per_reader_bytes_per_second_mean)
+            and close_to($gate.rocksdb_streaming_blocks_per_second; $rocksdb.per_reader_blocks_per_second_mean)
+            and $gate.streaming_throughput_gate_passed == ($gate.streaming_throughput_ratio_vs_rocksdb >= 0.5);
+          "\(.path) claims a streaming ratio that its RocksDB stream rates do not give"),
+        check(.report.streaming_comparison.rocksdb_cache_treatment == $stream.report.range_streaming_cache_treatment
+            and .report.streaming_comparison.rocksdb_cpu_limit_cores == $stream.report.provenance.runner.cpu_limit_cores
+            and .report.streaming_comparison.rocksdb_memory_limit_bytes == $stream.report.provenance.runner.memory_limit_bytes;
+          "\(.path) records another RocksDB cache treatment or envelope than its RocksDB stream")
+      ];
   def role_matches:
     if .role == "rocksdb-build" then
       .report.measurement_kind == "rocksdb-storage-lifecycle"
@@ -495,7 +592,57 @@ segmented_campaign_program='
       builds: [$entries[] | select(.trial_id == $trial and .role == "postgres-build")],
       attaches: [$entries[] | select(.trial_id == $trial and .role == "postgres-attach")]
     }] as $trials
+  | ($matrix.postgres_majors | sort) as $majors
+  | ($matrix.reader_counts | sort) as $reader_counts
+  | ([$majors[] as $m | ("direct", "pgbouncer-transaction") as $mode | $reader_counts[] as $r | [$m, $mode, $r]]
+      | sort) as $expected_attaches
+  | ($entries | group_by(host)) as $hosts
   | [
+      check(($trial_ids | length) >= $matrix.minimum_trials; "the matrix requires at least \($matrix.minimum_trials) trials; found \($trial_ids | length)"),
+      ($trials[] | select((.builds | map(major) | sort) != $majors)
+        | "trial \(.trial_id) must build PostgreSQL \($majors | map(tostring) | join(" and ")), once each"),
+      ($trials[] | select((.attaches | map(attach_config) | sort) != $expected_attaches)
+        | "trial \(.trial_id) must attach once per PostgreSQL version, reader mode, and reader count of the matrix"),
+      ($trials[] | select((.rocksdb_streams | map(stream_readers) | sort) != $reader_counts)
+        | "trial \(.trial_id) must stream RocksDB once at each matrix reader count"),
+      ($entries[] | select(corpus_range != [$matrix.build_first_height, $matrix.build_tip_height])
+        | "\(.path) covers heights \(corpus_range | map(tostring) | join("..=")), not the declared corpus \($matrix.build_first_height)..=\($matrix.build_tip_height)"),
+      ($entries[] | select(.role == "rocksdb-streaming" or .role == "postgres-attach")
+        | select(.report.range_streaming.start_height != $matrix.streaming_start_height
+          or .report.range_streaming.end_height != $matrix.build_tip_height)
+        | "\(.path) does not stream from the declared start height \($matrix.streaming_start_height) to the corpus tip"),
+      ($entries[] | select(.role == "postgres-attach")
+        | select(.report.configuration.min_commit_samples_per_phase != $matrix.commit_samples_per_phase
+          or .report.tip_follow.uncontended_commit_latencies_ms.sample_count < $matrix.commit_samples_per_phase
+          or .report.tip_follow.contended_commit_latencies_ms.sample_count < $matrix.commit_samples_per_phase
+          or .report.adr0004_gate_evaluation.uncontended_tip_commit_under_2s == null
+          or .report.adr0004_gate_evaluation.contended_tip_commit_under_2s == null)
+        | "\(.path) must judge both tip phases on the pinned \($matrix.commit_samples_per_phase) commits per phase"),
+      ($entries[] | select(.role == "postgres-attach")
+        | select(.report.configuration.mempool_churn_txs_per_block != $matrix.mempool_churn_txs_per_block
+          or .report.tip_follow.mempool_admits != ($matrix.mempool_churn_txs_per_block * committed_samples))
+        | "\(.path) must admit the declared \($matrix.mempool_churn_txs_per_block) mempool transactions with every tip commit"),
+      ($entries[] | select(.role == "postgres-attach" and .report.configuration.tip_phase_layout != $matrix.tip_phase_layout)
+        | "\(.path) uses the \(.report.configuration.tip_phase_layout) tip phase layout, not the declared \($matrix.tip_phase_layout)"),
+      check(all($entries[]; host | type == "string" and test("^[[:alnum:]][[:alnum:]._-]*$"));
+        "every report must name the host that ran it in provenance.runner.host_id"),
+      ($trials[] | select(([.rocksdb_builds[], .rocksdb_streams[], .builds[], .attaches[] | host] | unique | length) != 1)
+        | "trial \(.trial_id) must run all of its reports on one host"),
+      ($hosts[] | select(([.[] | [.report.provenance.runner.id, .report.provenance.runner.storage_class]] | unique | length) != 1)
+        | "host \(.[0] | host) must keep one runner identity and storage class"),
+      ($hosts[] | sort_by(started) | . as $ordered | range(1; length) as $i
+        | select(($ordered[$i] | started) < ($ordered[$i - 1] | completed))
+        | "\($ordered[$i].path) overlaps the run before it on host \($ordered[$i] | host)"),
+      check(([$entries[] | select(.role == "rocksdb-streaming") | .report.host_cpu_model] | unique | length) == 1
+          and (first($entries[] | select(.role == "rocksdb-streaming") | .report.host_cpu_model) | type == "string");
+        "every RocksDB stream must observe the same host CPU model"),
+      ($trials[] | (.rocksdb_builds[0] // null) as $lifecycle | .builds[]
+        | select($lifecycle != null) | build_ratio_errors($lifecycle.report)[]),
+      ($trials[] | . as $trial | ((.builds + .attaches)[] | select(.report.range_streaming != null))
+        | stream_readers as $readers
+        | (first($trial.rocksdb_streams[] | select(stream_readers == $readers)) // null) as $stream
+        | select($stream != null and .report.baseline_reports.rocksdb_streaming_report_sha256 == $stream.sha256)
+        | streaming_ratio_errors($stream)[]),
       check(($entries | map(.path) | unique | length) == ($entries | length); "every ledger row must reference a distinct report"),
       check(($entries | map(.sha256) | unique | length) == ($entries | length); "copied or byte-identical reports cannot be distinct evidence"),
       ($entries[] | select(role_matches | not) | "\(.path) is not a \(.role) report of trial \(.trial_id)"),
@@ -580,9 +727,6 @@ segmented_campaign_program='
           and (.report.range_streaming.reader_count != .report.configuration.concurrent_readers
             or .report.adr0004_gate_evaluation.streaming_throughput_ratio_vs_rocksdb == null))
         | "\(.path) must stream its build range at its reader count against a matched RocksDB baseline"),
-      ($entries | sort_by(started) | . as $ordered | range(1; length) as $i
-        | select(($ordered[$i] | started) < ($ordered[$i - 1] | completed))
-        | "\($ordered[$i].path) overlaps the run before it"),
       ($trials[] | . as $trial | .attaches[] | (major) as $m
         | select(started < ([$trial.builds[] | select(major == $m) | completed] | max // 0))
         | "\(.path) started before its trial built PostgreSQL \($m)"),
@@ -590,15 +734,22 @@ segmented_campaign_program='
         | select(started < ([$trial.rocksdb_builds[], $trial.rocksdb_streams[] | completed] | max // 0))
         | "\(.path) started before the RocksDB baselines of its trial finished"),
       ([$trials[] | select((.builds | length) > 1) | {
-          first_start: (.builds | map(started) | min),
+          trial_id,
           first_major: (.builds | min_by(started) | major)
-        }] | sort_by(.first_start) | . as $order | range(1; length) as $i
+        }] | sort_by(.trial_id) | . as $order | range(1; length) as $i
         | select($order[$i].first_major == $order[$i - 1].first_major)
-        | "the first PostgreSQL version built must alternate between consecutive trials")
+        | "the first PostgreSQL version built must alternate between consecutive trial IDs; \($order[$i - 1].trial_id) and \($order[$i].trial_id) both start with PostgreSQL \($order[$i].first_major)")
     ] as $errors
   | if ($errors | length) > 0 then {errors: $errors}
     else {
       trial_count: ($trial_ids | length),
+      matrix: $matrix,
+      hosts: [$hosts[] | {
+        host_id: (.[0] | host),
+        runner_id: .[0].report.provenance.runner.id,
+        storage_class: .[0].report.provenance.runner.storage_class,
+        trials: (map(.trial_id) | unique)
+      }],
       builds: [$postgres | map(select(.role == "postgres-build")) | group_by(major)[] | {
         postgres_major: (.[0] | major),
         build_time_ratios: map(.report.adr0004_gate_evaluation.build_time_ratio_vs_rocksdb),
@@ -630,9 +781,36 @@ segmented_campaign_program='
     } end
 '
 
+# The matrix a segmented campaign declares before it runs: the PostgreSQL
+# major versions, the reader counts every version runs directly and pooled,
+# the build corpus, the streaming start height, the commits each tip phase
+# needs, the mempool churn, the tip phase layout, and the minimum trials.
+segmented_matrix_program='
+  def count: type == "number" and . == floor;
+  def unique_counts: type == "array" and length > 0 and all(.[]; count and . >= 1) and (unique | length) == length;
+  (keys | sort) == ([
+    "build_first_height", "build_tip_height", "commit_samples_per_phase", "mempool_churn_txs_per_block",
+    "minimum_trials", "postgres_majors", "reader_counts", "streaming_start_height", "tip_phase_layout"
+  ] | sort)
+  and (.postgres_majors | unique_counts)
+  and (.reader_counts | unique_counts)
+  and (.build_first_height | count and . >= 0)
+  and (.build_tip_height | count and . >= 0)
+  and .build_first_height <= .build_tip_height
+  and (.streaming_start_height | count)
+  and .build_first_height <= .streaming_start_height and .streaming_start_height <= .build_tip_height
+  and (.commit_samples_per_phase | count and . >= 100)
+  and (.mempool_churn_txs_per_block | count and . >= 1)
+  and (.tip_phase_layout == "split" or .tip_phase_layout == "replayed-on-copies")
+  and (.minimum_trials | count and . >= 3)
+'
+
 validate_segmented_campaign() {
-  local ledger_input="$1"
+  local ledger_input="$1" matrix_input="$2"
   [[ -f "$ledger_input" ]] || fail "segmented ledger does not exist: $ledger_input"
+  [[ -f "$matrix_input" ]] || fail "segmented campaign matrix does not exist: $matrix_input"
+  jq -e "$segmented_matrix_program" "$matrix_input" >/dev/null 2>&1 \
+    || fail "segmented campaign matrix must declare postgres_majors, reader_counts, build_first_height, build_tip_height, streaming_start_height, commit_samples_per_phase (at least 100), mempool_churn_txs_per_block (at least 1), tip_phase_layout, and minimum_trials (at least 3): $matrix_input"
   local ledger_directory
   ledger_directory="$(CDPATH='' cd -- "$(dirname -- "$ledger_input")" && pwd)"
   local expected_header=$'trial_id\trole\treport'
@@ -670,7 +848,8 @@ validate_segmented_campaign() {
   done < <(tail -n +2 "$ledger_input")
   [[ -s "$entries" ]] || fail "segmented ledger has no reports"
   local outcome
-  outcome="$(jq -s "$segmented_campaign_program" "$entries")" \
+  outcome="$(jq -s --slurpfile matrix_file "$matrix_input" \
+    "\$matrix_file[0] as \$matrix | $segmented_campaign_program" "$entries")" \
     || fail "could not evaluate the segmented ledger"
   rm -f "$entries"
   if jq -e 'has("errors")' <<<"$outcome" >/dev/null; then
@@ -694,15 +873,17 @@ if [[ "$#" -eq 2 && "$1" == "--segmented-report" ]]; then
   exit 0
 fi
 
-if [[ "$#" -eq 2 && "$1" == "--segmented-campaign" ]]; then
+if [[ "$#" -ge 1 && "$1" == "--segmented-campaign" ]]; then
+  [[ "$#" -eq 4 && "$3" == "--matrix" ]] \
+    || fail "usage: $0 --segmented-campaign SEGMENTED_LEDGER.tsv --matrix SEGMENTED_MATRIX.json"
   command -v jq >/dev/null 2>&1 || fail "jq is required"
   command -v realpath >/dev/null 2>&1 || fail "realpath is required"
-  validate_segmented_campaign "$2"
+  validate_segmented_campaign "$2" "$4"
   exit 0
 fi
 
 if [[ "$#" -ne 1 ]]; then
-  echo >&2 "usage: $0 CAMPAIGN_LEDGER.tsv | $0 --segmented-report SEGMENTED_REPORT.json | $0 --segmented-campaign SEGMENTED_LEDGER.tsv"
+  echo >&2 "usage: $0 CAMPAIGN_LEDGER.tsv | $0 --segmented-report SEGMENTED_REPORT.json | $0 --segmented-campaign SEGMENTED_LEDGER.tsv --matrix SEGMENTED_MATRIX.json"
   exit 2
 fi
 command -v jq >/dev/null 2>&1 || fail "jq is required"

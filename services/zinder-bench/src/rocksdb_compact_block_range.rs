@@ -74,6 +74,9 @@ struct CampaignProvenanceArgs {
     /// Stable operator label for the runner.
     #[arg(long)]
     runner_id: Option<String>,
+    /// Machine running this measurement, for campaigns spread over hosts.
+    #[arg(long)]
+    runner_host: Option<String>,
     /// CPU limit applied to the benchmark container, in logical cores.
     #[arg(long)]
     cpu_limit_cores: Option<f64>,
@@ -90,14 +93,15 @@ struct CampaignProvenanceArgs {
 
 impl CampaignProvenanceArgs {
     fn validate(&self) -> Result<(), BenchError> {
-        if self
-            .trial_id
-            .as_deref()
-            .is_some_and(|trial_id| !is_valid_benchmark_trial_id(trial_id))
-        {
-            return Err(BenchError::invalid_argument(
-                "--trial-id must be nonblank ASCII without control chars or path separators",
-            ));
+        for (flag, label) in [
+            ("--trial-id", self.trial_id.as_deref()),
+            ("--runner-host", self.runner_host.as_deref()),
+        ] {
+            if label.is_some_and(|label| !is_valid_benchmark_trial_id(label)) {
+                return Err(BenchError::invalid_argument(format!(
+                    "{flag} must be nonblank ASCII without control chars or path separators"
+                )));
+            }
         }
         if self
             .cpu_limit_cores
@@ -136,6 +140,7 @@ impl CampaignProvenanceArgs {
             },
             runner: RunnerProvenance {
                 id: self.runner_id.clone(),
+                host_id: self.runner_host.clone(),
                 cpu_limit_cores: self.cpu_limit_cores,
                 memory_limit_bytes: self.memory_limit_bytes,
                 storage_class: self.storage_class.clone(),

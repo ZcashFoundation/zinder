@@ -356,6 +356,8 @@ services:
       - ${ZINDER_BENCH_TRIAL_ID:?set ZINDER_BENCH_TRIAL_ID to the unique campaign trial label}
       - --runner-id
       - ${ZINDER_BENCH_RUNNER_ID:?set ZINDER_BENCH_RUNNER_ID to the immutable hardware, storage, and resource profile identity}
+      - --runner-host
+      - ${ZINDER_BENCH_RUNNER_HOST:?set ZINDER_BENCH_RUNNER_HOST to the host running this trial, unique per host in a campaign}
       - --cpu-limit-cores
       - ${ZINDER_BENCH_SEGMENTED_ARM_CPUS:-13.5}
       - --memory-limit-bytes
@@ -402,6 +404,8 @@ services:
       - ${ZINDER_BENCH_TRIAL_ID:?set ZINDER_BENCH_TRIAL_ID to the unique campaign trial label}
       - --runner-id
       - ${ZINDER_BENCH_RUNNER_ID:?set ZINDER_BENCH_RUNNER_ID to the immutable hardware, storage, and resource profile identity}
+      - --runner-host
+      - ${ZINDER_BENCH_RUNNER_HOST:?set ZINDER_BENCH_RUNNER_HOST to the host running this trial, unique per host in a campaign}
       - --cpu-limit-cores
       - ${ZINDER_BENCH_SEGMENTED_ARM_CPUS:-13.5}
       - --memory-limit-bytes
@@ -479,6 +483,8 @@ services:
       - ${ZINDER_BENCH_TRIAL_ID:?set ZINDER_BENCH_TRIAL_ID to the unique campaign trial label}
       - --runner-id
       - ${ZINDER_BENCH_RUNNER_ID:?set ZINDER_BENCH_RUNNER_ID to the immutable hardware, storage, and resource profile identity}
+      - --runner-host
+      - ${ZINDER_BENCH_RUNNER_HOST:?set ZINDER_BENCH_RUNNER_HOST to the host running this trial, unique per host in a campaign}
       - --cpu-limit-cores
       - ${ZINDER_BENCH_SEGMENTED_ARM_CPUS:-13.5}
       - --memory-limit-bytes
@@ -577,6 +583,8 @@ services:
       - ${ZINDER_BENCH_TRIAL_ID:?set ZINDER_BENCH_TRIAL_ID to the unique campaign trial label}
       - --runner-id
       - ${ZINDER_BENCH_RUNNER_ID:?set ZINDER_BENCH_RUNNER_ID to the immutable hardware, storage, and resource profile identity}
+      - --runner-host
+      - ${ZINDER_BENCH_RUNNER_HOST:?set ZINDER_BENCH_RUNNER_HOST to the host running this trial, unique per host in a campaign}
       - --cpu-limit-cores
       - ${ZINDER_BENCH_SEGMENTED_ARM_CPUS:-13.5}
       - --memory-limit-bytes
@@ -672,6 +680,8 @@ services:
       - ${ZINDER_BENCH_TRIAL_ID:?set ZINDER_BENCH_TRIAL_ID to the unique campaign trial label}
       - --runner-id
       - ${ZINDER_BENCH_RUNNER_ID:?set ZINDER_BENCH_RUNNER_ID to the immutable hardware, storage, and resource profile identity}
+      - --runner-host
+      - ${ZINDER_BENCH_RUNNER_HOST:?set ZINDER_BENCH_RUNNER_HOST to the host running this trial, unique per host in a campaign}
       - --cpu-limit-cores
       - ${ZINDER_BENCH_SEGMENTED_POSTGRES_POOLED_TOTAL_CPUS:-14.0}
       - --memory-limit-bytes

@@ -526,6 +526,7 @@ jobs:
             ZINDER_BENCH_IMAGE=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
             ZINDER_BENCH_SOFTWARE_REVISION=ci \
             ZINDER_BENCH_RUNNER_ID=ci-storage-runner \
+            ZINDER_BENCH_RUNNER_HOST=ci-storage-host \
             ZINDER_BENCH_STORAGE_CLASS=ci-local-storage \
             ZINDER_BENCH_TRIAL_ID=ci-trial \
             ZINDER_BENCH_FIXTURE_CACHE_POLICY=warm \
@@ -571,6 +572,7 @@ jobs:
           ZINDER_BENCH_IMAGE: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
           ZINDER_BENCH_SOFTWARE_REVISION: ci-compose
           ZINDER_BENCH_RUNNER_ID: ci-storage-runner
+          ZINDER_BENCH_RUNNER_HOST: ci-storage-host
           ZINDER_BENCH_STORAGE_CLASS: ci-local-storage
           ZINDER_BENCH_TRIAL_ID: ci-compose
           ZINDER_BENCH_FIXTURE_CACHE_POLICY: warm

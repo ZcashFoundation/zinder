@@ -200,6 +200,9 @@ pub(super) struct PostgresSegmentedArgs {
     /// Stable operator label for the complete benchmark arm.
     #[arg(long)]
     runner_id: Option<String>,
+    /// Machine running this benchmark arm, for campaigns spread over hosts.
+    #[arg(long)]
+    runner_host: Option<String>,
     /// Aggregate CPU limit for the complete benchmark arm.
     #[arg(long)]
     cpu_limit_cores: Option<f64>,
@@ -472,6 +475,7 @@ fn report_inputs(
         run_started_at_unix_millis,
         run_completed_at_unix_millis: UnixTimestampMillis::now().value(),
         runner_id: args.runner_id,
+        runner_host: args.runner_host,
         cpu_limit_cores: args.cpu_limit_cores,
         memory_limit_bytes: args.memory_limit_bytes,
         storage_class: args.storage_class,
@@ -538,6 +542,15 @@ fn validate_cli_provenance_and_partitions(
         "--pooler-memory-limit-bytes",
     )?;
 
+    if args
+        .runner_host
+        .as_deref()
+        .is_some_and(|host| !is_valid_benchmark_trial_id(host))
+    {
+        return Err(BenchError::invalid_argument(
+            "--runner-host must be nonblank ASCII without control chars or path separators",
+        ));
+    }
     match (&args.trial_id, args.fixture_cache_policy) {
         (None, None) => {}
         (Some(trial_id), Some(_)) if is_valid_benchmark_trial_id(trial_id) => {}

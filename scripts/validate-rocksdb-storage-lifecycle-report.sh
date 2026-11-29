@@ -360,7 +360,8 @@ jq -e \
         and (.completed_at_unix_millis | positive_integer)
         and .completed_at_unix_millis >= .started_at_unix_millis)
       and (.runner
-        | exact_keys(["cpu_limit_cores", "id", "memory_limit_bytes", "storage_class"])
+        | (del(.host_id) | exact_keys(["cpu_limit_cores", "id", "memory_limit_bytes", "storage_class"]))
+        and ((has("host_id") | not) or (.host_id | type == "string" and test("^[[:alnum:]][[:alnum:]._-]*$")))
         and .id == $expected_runner_id
         and (.cpu_limit_cores | positive_number)
         and .cpu_limit_cores == $expected_cpu_limit_cores

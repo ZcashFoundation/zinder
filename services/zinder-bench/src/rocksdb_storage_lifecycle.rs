@@ -144,6 +144,9 @@ pub(crate) struct RocksDbStorageLifecycleArgs {
     /// Stable operator label for the runner.
     #[arg(long = "runner-id")]
     runner_id: Option<String>,
+    /// Machine running this lifecycle, for campaigns spread over hosts.
+    #[arg(long = "runner-host")]
+    runner_host: Option<String>,
     /// CPU limit applied to the benchmark container, in logical cores.
     #[arg(long = "cpu-limit-cores")]
     cpu_limit_cores: f64,
@@ -572,6 +575,7 @@ async fn run_discovered_lifecycle<S: NodeSource + Clone>(
             },
             runner: RunnerProvenance {
                 id: args.runner_id,
+                host_id: args.runner_host,
                 cpu_limit_cores: Some(args.cpu_limit_cores),
                 memory_limit_bytes: Some(args.memory_limit_bytes),
                 storage_class: args.storage_class,
@@ -720,14 +724,15 @@ impl RocksDbStorageLifecycleArgs {
                 "--supported-reorg-depth must be greater than zero",
             ));
         }
-        if self
-            .trial_id
-            .as_deref()
-            .is_some_and(|trial_id| !is_valid_benchmark_trial_id(trial_id))
-        {
-            return Err(BenchError::invalid_argument(
-                "--trial-id must start with an ASCII alphanumeric character and contain only ASCII alphanumeric characters, '.', '_', or '-'",
-            ));
+        for (flag, label) in [
+            ("--trial-id", self.trial_id.as_deref()),
+            ("--runner-host", self.runner_host.as_deref()),
+        ] {
+            if label.is_some_and(|label| !is_valid_benchmark_trial_id(label)) {
+                return Err(BenchError::invalid_argument(format!(
+                    "{flag} must start with an ASCII alphanumeric character and contain only ASCII alphanumeric characters, '.', '_', or '-'"
+                )));
+            }
         }
         validate_positive_f64(Some(self.cpu_limit_cores), "--cpu-limit-cores")?;
         validate_positive_u64(Some(self.memory_limit_bytes), "--memory-limit-bytes")?;

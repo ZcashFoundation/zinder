@@ -31,6 +31,7 @@ From a clean, committed worktree, build an immutable image and append its proven
 ```bash
 test -z "$(git status --porcelain)"
 : "${ZINDER_BENCH_RUNNER_ID:?export the immutable runner profile identity}"
+: "${ZINDER_BENCH_RUNNER_HOST:?export a name for this host, unique within the campaign}"
 : "${ZINDER_BENCH_STORAGE_CLASS:?export the measured storage class identity}"
 : "${ZINDER_BENCH_TRIAL_ID:?export a unique trial label such as trial-01}"
 : "${ZINDER_BENCH_FIXTURE_CACHE_POLICY:?export warm or cold after applying the runbook policy}"
@@ -55,6 +56,8 @@ printf 'ZINDER_BENCH_SOFTWARE_REVISION=%s\n' "$software_revision" \
   >> /tmp/zinder-storage-benchmark.env
 printf 'ZINDER_BENCH_RUNNER_ID=%s\n' "$ZINDER_BENCH_RUNNER_ID" \
   >> /tmp/zinder-storage-benchmark.env
+printf 'ZINDER_BENCH_RUNNER_HOST=%s\n' "$ZINDER_BENCH_RUNNER_HOST" \
+  >> /tmp/zinder-storage-benchmark.env
 printf 'ZINDER_BENCH_STORAGE_CLASS=%s\n' "$ZINDER_BENCH_STORAGE_CLASS" \
   >> /tmp/zinder-storage-benchmark.env
 printf 'ZINDER_BENCH_TRIAL_ID=%s\n' "$ZINDER_BENCH_TRIAL_ID" \
@@ -71,6 +74,7 @@ Check the rendered Compose config and profiles (`comparison`, `postgres`, `rocks
 ZINDER_BENCH_IMAGE=sha256:0000000000000000000000000000000000000000000000000000000000000000 \
 ZINDER_BENCH_SOFTWARE_REVISION=config-validation \
 ZINDER_BENCH_RUNNER_ID=config-validation \
+ZINDER_BENCH_RUNNER_HOST=config-validation \
 ZINDER_BENCH_STORAGE_CLASS=config-validation \
 ZINDER_BENCH_TRIAL_ID=config-validation \
 ZINDER_BENCH_FIXTURE_CACHE_POLICY=warm \
@@ -83,6 +87,7 @@ docker compose \
 ZINDER_BENCH_IMAGE=sha256:0000000000000000000000000000000000000000000000000000000000000000 \
 ZINDER_BENCH_SOFTWARE_REVISION=config-validation \
 ZINDER_BENCH_RUNNER_ID=config-validation \
+ZINDER_BENCH_RUNNER_HOST=config-validation \
 ZINDER_BENCH_STORAGE_CLASS=config-validation \
 ZINDER_BENCH_TRIAL_ID=config-validation \
 ZINDER_BENCH_FIXTURE_CACHE_POLICY=warm \

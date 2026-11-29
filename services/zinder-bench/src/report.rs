@@ -506,6 +506,11 @@ impl fmt::Display for TreeStateCheckpointCoverage {
 pub struct RunnerProvenance {
     /// Stable runner identity; this label is not a substitute for the fields below.
     pub id: Option<String>,
+    /// Machine that ran the measurement, so a campaign that runs its trials
+    /// on several hosts with the same runner identity orders each host's
+    /// runs on its own timeline; absent when not given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
     /// Aggregate CPU allocation for the measured benchmark arm, in logical cores.
     pub cpu_limit_cores: Option<f64>,
     /// Aggregate memory allocation for the measured benchmark arm.
@@ -2062,6 +2067,8 @@ pub struct PostgresSegmentedReportInputs {
     pub run_completed_at_unix_millis: u64,
     /// Operator label for the complete benchmark arm.
     pub runner_id: Option<String>,
+    /// Machine that ran the benchmark arm.
+    pub runner_host: Option<String>,
     /// Aggregate CPU limit for the complete arm.
     pub cpu_limit_cores: Option<f64>,
     /// Aggregate memory limit for the complete arm.
@@ -2537,6 +2544,14 @@ impl PostgresSegmentedStorageReport {
         {
             return Err(BenchError::report_format(
                 "postgres-segmented commit verdicts must judge each phase only with mempool churn and the configured samples, contended only with readers, and every commit under 2000 ms",
+            ));
+        }
+        let commits = uncontended.sample_count + contended.sample_count;
+        if Some(self.tip_follow.mempool_admits)
+            != commits.checked_mul(u64::from(self.configuration.mempool_churn_txs_per_block))
+        {
+            return Err(BenchError::report_format(
+                "postgres-segmented mempool admissions must equal the configured churn for every tip commit",
             ));
         }
         self.validate_pooled_reader_clients()?;
@@ -3307,6 +3322,7 @@ fn build_segmented_provenance(inputs: &PostgresSegmentedReportInputs) -> ReportP
         },
         runner: RunnerProvenance {
             id: inputs.runner_id.clone(),
+            host_id: inputs.runner_host.clone(),
             cpu_limit_cores: inputs.cpu_limit_cores,
             memory_limit_bytes: inputs.memory_limit_bytes,
             storage_class: inputs.storage_class.clone(),
@@ -4215,6 +4231,7 @@ pub fn build_rocksdb_canonical_fixture_replay_report(
             },
             runner: RunnerProvenance {
                 id: None,
+                host_id: None,
                 cpu_limit_cores: None,
                 memory_limit_bytes: None,
                 storage_class: None,
@@ -4315,6 +4332,7 @@ pub fn build_canonical_replay_storage_report(
         },
         runner: RunnerProvenance {
             id: measurements.runner_id,
+            host_id: None,
             cpu_limit_cores: measurements.cpu_limit_cores,
             memory_limit_bytes: measurements.memory_limit_bytes,
             storage_class: measurements.storage_class,
@@ -5655,6 +5673,7 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
                 },
                 runner: super::RunnerProvenance {
                     id: Some("runner-01".to_owned()),
+                    host_id: None,
                     cpu_limit_cores: Some(10.0),
                     memory_limit_bytes: Some(10 * 1024 * 1024 * 1024),
                     storage_class: Some("local-nvme".to_owned()),
@@ -6562,6 +6581,8 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
         run.tip_follow.contended =
             crate::postgres_segmented::tip_follow::TipPhaseCommits::default();
         run.tip_phase_heights = (None, None);
+        run.tip_follow.mempool_admits = 0;
+        run.tip_follow.mempool_evictions = 0;
     }
 
     /// `PgBouncer` listing the sample run's two contended-phase readers.
@@ -7048,6 +7069,7 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
             run_started_at_unix_millis: 1_700_000_000_000,
             run_completed_at_unix_millis: 1_700_000_002_000,
             runner_id: None,
+            runner_host: None,
             cpu_limit_cores: None,
             memory_limit_bytes: None,
             storage_class: None,
