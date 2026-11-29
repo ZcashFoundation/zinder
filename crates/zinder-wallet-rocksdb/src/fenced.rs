@@ -2,25 +2,32 @@
 
 use std::{
     fs,
+    num::{NonZeroU32, NonZeroU64},
     path::{Path, PathBuf},
 };
 
-use zinder_core::Network;
+use zinder_core::{BlockHeight, BlockHeightRange, Network};
 use zinder_store::{
-    BoundedRocksDbOpen, RocksDbOpenRole, RocksDbResourceBudget, open_bounded_rocksdb,
+    BoundedRocksDbOpen, CanonicalReplaySliceSource, DEFAULT_SETTLED_SEGMENT_BLOCKS,
+    MAX_CANONICAL_INCREMENTAL_REPLAY_BLOCKS, RocksDbOpenRole, RocksDbResourceBudget,
+    open_bounded_rocksdb,
 };
 use zinder_wallet_projection::{
-    WalletProjectionBuildState, WalletProjectionFencedEvidence, WalletSettledFence,
-    WalletStoreControlRecord,
+    WalletCanonicalSourceIdentity, WalletProjectionBuildState, WalletProjectionFencedEvidence,
+    WalletProjectionReadyEvidence, WalletSettledFence, WalletStoreControlRecord,
 };
 
 use crate::{
-    RocksDbWalletError, WalletProjectionReplaySource,
-    build::validate_wallet_settled_fence,
-    store::{
-        decode_only_control, require_exact_column_families, validate_resource_budget,
-        wallet_column_family_descriptors,
+    RocksDbWalletError, RocksDbWalletStore, WalletProjectionReplaySource,
+    build::{
+        authenticated_settled_checkpoint, canonical_source_identity, settled_fence_from_checkpoint,
+        validate_wallet_settled_fence,
     },
+    store::{
+        BlockHashChunkCache, decode_only_control, require_exact_column_families,
+        validate_resource_budget, wallet_column_family_descriptors,
+    },
+    transition::{plan_projection_advance, publish_control_only, publish_projection_advance},
 };
 
 /// One wallet primary whose rows project a settled canonical prefix.
@@ -31,10 +38,6 @@ use crate::{
 /// refuse it with [`RocksDbWalletError::StoreFenced`], and this handle exposes
 /// no query methods.
 pub struct RocksDbWalletFencedStore {
-    #[allow(
-        dead_code,
-        reason = "the open primary excludes every other writer while the caller holds the handle"
-    )]
     bounded_open: BoundedRocksDbOpen,
     store_path: PathBuf,
     control: WalletStoreControlRecord,
@@ -144,4 +147,301 @@ impl RocksDbWalletFencedStore {
     pub fn path(&self) -> &Path {
         &self.store_path
     }
+}
+
+/// Bounds for advancing a FENCED store.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WalletFenceAdvanceOptions {
+    /// Logical bytes one atomic transition may hold, under the same rule as
+    /// following transitions. At most
+    /// [`crate::MAX_WALLET_PROJECTION_TRANSITION_LOGICAL_BYTES`].
+    pub max_transition_logical_bytes: NonZeroU64,
+    /// Most blocks one atomic transition applies. At most 4,096.
+    pub max_transition_blocks: NonZeroU32,
+}
+
+impl WalletFenceAdvanceOptions {
+    /// Applies up to 4,096 blocks per atomic transition within `max_transition_logical_bytes`.
+    #[must_use]
+    pub const fn new(max_transition_logical_bytes: NonZeroU64) -> Self {
+        Self {
+            max_transition_logical_bytes,
+            max_transition_blocks: match NonZeroU32::new(MAX_CANONICAL_INCREMENTAL_REPLAY_BLOCKS) {
+                Some(blocks) => blocks,
+                None => NonZeroU32::MIN,
+            },
+        }
+    }
+}
+
+impl RocksDbWalletFencedStore {
+    /// Advances the store to the settled fence at `target_height`.
+    ///
+    /// Each step applies at most [`WalletFenceAdvanceOptions::max_transition_blocks`]
+    /// blocks in one atomic write that also records the fence it reaches, so
+    /// a crash leaves the store FENCED at the last completed step. A step
+    /// that would exceed the logical-byte limit is retried with half as many
+    /// blocks. Returns the fence the store reached, which is `target_height`
+    /// unless it already lay below the current fence.
+    pub fn advance_to_settled_fence<Source>(
+        &mut self,
+        canonical_store: &Source,
+        target_height: BlockHeight,
+        options: WalletFenceAdvanceOptions,
+    ) -> Result<WalletSettledFence, RocksDbWalletError>
+    where
+        Source: WalletProjectionReplaySource + ?Sized,
+    {
+        while self.fence().through().height < target_height {
+            self.advance_settled_step(canonical_store, target_height, options)?;
+        }
+        Ok(self.fence())
+    }
+
+    /// Applies one atomic transition toward the settled fence at `target_height`.
+    ///
+    /// `target_height` must be at or below the canonical settled tip. The
+    /// canonical store must still attest the current fence, and it must
+    /// attest the fence the step reaches before the step is written. Returns
+    /// the fence the store reached. A target at or below the current fence
+    /// leaves the store unchanged.
+    pub fn advance_settled_step<Source>(
+        &mut self,
+        canonical_store: &Source,
+        target_height: BlockHeight,
+        options: WalletFenceAdvanceOptions,
+    ) -> Result<WalletSettledFence, RocksDbWalletError>
+    where
+        Source: WalletProjectionReplaySource + ?Sized,
+    {
+        let current = self.fence();
+        if target_height <= current.through().height {
+            return Ok(current);
+        }
+        authenticated_settled_checkpoint(canonical_store, self.control.network, current)?;
+        let max_blocks = options
+            .max_transition_blocks
+            .get()
+            .min(MAX_CANONICAL_INCREMENTAL_REPLAY_BLOCKS);
+        let mut step_blocks =
+            settled_step_blocks(current.through().height, target_height, max_blocks);
+        loop {
+            match self.try_settled_step(canonical_store, step_blocks, options) {
+                Err(RocksDbWalletError::TransitionLogicalByteLimit { .. }) if step_blocks > 1 => {
+                    step_blocks /= 2;
+                }
+                outcome => return outcome,
+            }
+        }
+    }
+
+    fn try_settled_step<Source>(
+        &mut self,
+        canonical_store: &Source,
+        step_blocks: u32,
+        options: WalletFenceAdvanceOptions,
+    ) -> Result<WalletSettledFence, RocksDbWalletError>
+    where
+        Source: WalletProjectionReplaySource + ?Sized,
+    {
+        let current = self.fence().through();
+        let first =
+            current
+                .height
+                .next()
+                .ok_or(RocksDbWalletError::ProjectionTransitionRejected {
+                    reason: "wallet fence cannot advance beyond the height domain",
+                })?;
+        let end = BlockHeight::new(current.height.value().saturating_add(step_blocks));
+        let checkpoint = canonical_store
+            .wallet_projection_settled_prefix(end)
+            .map_err(|source| RocksDbWalletError::CanonicalReplay { source })?;
+        let range = BlockHeightRange::inclusive(first, end);
+        let planned = plan_projection_advance(
+            (&self.bounded_open, &self.control),
+            &self.evidence,
+            options.max_transition_logical_bytes,
+            (
+                range,
+                canonical_slice(canonical_store)?
+                    .scan_slice(range)
+                    .map_err(|source| RocksDbWalletError::CanonicalReplay { source })?,
+            ),
+            checkpoint.through(),
+        )?;
+        if planned.tip != checkpoint.through()
+            || planned.source_sequence_digest != checkpoint.sequence_digest()
+        {
+            return Err(RocksDbWalletError::CanonicalSourceFenceMismatch {
+                reason: "advanced wallet prefix differs from the authenticated settled fence",
+            });
+        }
+        let evidence = WalletProjectionFencedEvidence {
+            fence: settled_fence_from_checkpoint(checkpoint),
+            projection_digest: planned.projection_digest,
+            projection_accumulator: planned.projection_accumulator.clone(),
+            row_counts: planned.row_counts,
+            utxo_summary: planned.utxo_summary.clone(),
+        };
+        let next_control =
+            self.next_control(WalletProjectionBuildState::Fenced(evidence.clone()))?;
+        publish_projection_advance(&self.bounded_open, &self.control, planned, &next_control)?;
+        self.control = next_control;
+        self.evidence = evidence;
+        Ok(self.fence())
+    }
+
+    /// Advances through the canonical store's READY fence and publishes READY.
+    ///
+    /// The store first advances to the canonical settled tip in settled
+    /// steps. One final atomic transition then applies the unsettled blocks
+    /// through the canonical visible tip, writes their undo rows, and
+    /// replaces FENCED with READY evidence for the canonical source's epoch,
+    /// tip, event, and sequence digest. The returned store is READY and
+    /// follows canonical events from that fence. On any error the store stays
+    /// FENCED at the last completed step.
+    pub fn advance_to_ready<Source>(
+        mut self,
+        canonical_store: &Source,
+        options: WalletFenceAdvanceOptions,
+    ) -> Result<RocksDbWalletStore, RocksDbWalletError>
+    where
+        Source: WalletProjectionReplaySource + ?Sized,
+    {
+        let canonical_ready = canonical_store.wallet_projection_ready_evidence();
+        let source = canonical_source_identity(&canonical_ready);
+        let settled_tip = source.settled_tip();
+        self.advance_to_settled_fence(canonical_store, settled_tip.height, options)?;
+        authenticated_settled_checkpoint(canonical_store, self.control.network, self.fence())?;
+        if self.fence().through() != settled_tip {
+            return Err(RocksDbWalletError::CanonicalSourceFenceMismatch {
+                reason: "wallet fence differs from the canonical settled tip",
+            });
+        }
+        let ready_evidence = self.publish_ready(canonical_store, source, options)?;
+        let block_hash_cache = BlockHashChunkCache::for_bounded_open(&self.bounded_open);
+        Ok(RocksDbWalletStore {
+            bounded_open: self.bounded_open,
+            control: self.control,
+            ready_evidence,
+            block_hash_cache,
+            verified_undo_suffix_generation: None,
+            last_transition_footprint: None,
+        })
+    }
+
+    /// Writes READY evidence for `source` on top of a store fenced at its settled tip.
+    fn publish_ready<Source>(
+        &mut self,
+        canonical_store: &Source,
+        source: WalletCanonicalSourceIdentity,
+        options: WalletFenceAdvanceOptions,
+    ) -> Result<WalletProjectionReadyEvidence, RocksDbWalletError>
+    where
+        Source: WalletProjectionReplaySource + ?Sized,
+    {
+        let settled_tip = source.settled_tip();
+        let visible_tip = source.source_position().tip;
+        let Some(first_unsettled) = settled_tip
+            .height
+            .next()
+            .filter(|height| *height <= visible_tip.height)
+        else {
+            if self.evidence.fence.sequence_digest() != source.source_sequence_digest()
+                || visible_tip != settled_tip
+            {
+                return Err(RocksDbWalletError::CanonicalSourceFenceMismatch {
+                    reason: "wallet fence differs from the canonical READY fence",
+                });
+            }
+            let ready_evidence = WalletProjectionReadyEvidence {
+                source_position: source.source_position(),
+                source_sequence_digest: source.source_sequence_digest(),
+                settled_tip,
+                projection_digest: self.evidence.projection_digest,
+                projection_accumulator: self.evidence.projection_accumulator.clone(),
+                row_counts: self.evidence.row_counts,
+                utxo_summary: self.evidence.utxo_summary.clone(),
+            };
+            let next_control =
+                self.next_control(WalletProjectionBuildState::Ready(ready_evidence.clone()))?;
+            publish_control_only(&self.bounded_open, &self.control, &next_control)?;
+            self.control = next_control;
+            return Ok(ready_evidence);
+        };
+        let range = BlockHeightRange::inclusive(first_unsettled, visible_tip.height);
+        let planned = plan_projection_advance(
+            (&self.bounded_open, &self.control),
+            &self.evidence,
+            options.max_transition_logical_bytes,
+            (
+                range,
+                canonical_slice(canonical_store)?
+                    .scan_slice(range)
+                    .map_err(|source| RocksDbWalletError::CanonicalReplay { source })?,
+            ),
+            settled_tip,
+        )?;
+        if planned.tip != visible_tip
+            || planned.source_sequence_digest != source.source_sequence_digest()
+        {
+            return Err(RocksDbWalletError::CanonicalSourceFenceMismatch {
+                reason: "advanced wallet replay differs from the canonical READY fence",
+            });
+        }
+        let ready_evidence = WalletProjectionReadyEvidence {
+            source_position: source.source_position(),
+            source_sequence_digest: planned.source_sequence_digest,
+            settled_tip: planned.settled_tip,
+            projection_digest: planned.projection_digest,
+            projection_accumulator: planned.projection_accumulator.clone(),
+            row_counts: planned.row_counts,
+            utxo_summary: planned.utxo_summary.clone(),
+        };
+        let next_control =
+            self.next_control(WalletProjectionBuildState::Ready(ready_evidence.clone()))?;
+        publish_projection_advance(&self.bounded_open, &self.control, planned, &next_control)?;
+        self.control = next_control;
+        Ok(ready_evidence)
+    }
+
+    fn next_control(
+        &self,
+        build_state: WalletProjectionBuildState,
+    ) -> Result<WalletStoreControlRecord, RocksDbWalletError> {
+        Ok(WalletStoreControlRecord {
+            network: self.control.network,
+            supported_reorg_depth: self.control.supported_reorg_depth,
+            writer_generation: self
+                .control
+                .writer_generation
+                .checked_add(1)
+                .ok_or(RocksDbWalletError::ProjectionTransitionGenerationOverflow)?,
+            build_lease: None,
+            build_state,
+        })
+    }
+}
+
+/// Blocks the next settled step applies: at most `max_blocks`, ending at the
+/// next settled-segment boundary when one comes first, so the canonical
+/// store attests the step's fence from a persisted checkpoint.
+fn settled_step_blocks(current: BlockHeight, target: BlockHeight, max_blocks: u32) -> u32 {
+    let remaining = target.value().saturating_sub(current.value());
+    let to_boundary =
+        DEFAULT_SETTLED_SEGMENT_BLOCKS - current.value() % DEFAULT_SETTLED_SEGMENT_BLOCKS;
+    remaining.min(max_blocks).min(to_boundary).max(1)
+}
+
+fn canonical_slice<Source>(
+    canonical_store: &Source,
+) -> Result<CanonicalReplaySliceSource<'_>, RocksDbWalletError>
+where
+    Source: WalletProjectionReplaySource + ?Sized,
+{
+    canonical_store.wallet_projection_slice_source().ok_or(
+        RocksDbWalletError::CanonicalSourceFenceMismatch {
+            reason: "fenced advances require a sliceable canonical replay source",
+        },
+    )
 }

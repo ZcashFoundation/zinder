@@ -1395,7 +1395,7 @@ where
     }
 }
 
-fn canonical_source_identity(
+pub(crate) fn canonical_source_identity(
     evidence: &CanonicalStoreReadyEvidence,
 ) -> WalletCanonicalSourceIdentity {
     WalletCanonicalSourceIdentity::new(

@@ -301,6 +301,18 @@ nothing. Every later open of a FENCED store repeats the check against the
 canonical store it is given. A FENCED store does not cover the canonical tip,
 so READY, following, and query opens refuse it with `StoreFenced`.
 
+**Advancing a FENCED store.** A FENCED store advances in atomic steps of at
+most 4,096 blocks. Each step checks that the canonical store still attests the
+current fence, replays the next settled blocks, and writes their rows with the
+new fence in one synchronous batch, so a crash leaves the store FENCED at the
+last completed step. Steps end at settled-segment boundaries when they can, so
+the canonical store attests the new fence from a persisted checkpoint. A step
+that would exceed its logical-byte limit is retried with half as many blocks.
+To become READY, the store first advances to the canonical settled tip. One
+more transition then applies the unsettled blocks through the visible tip with
+their undo rows and records the canonical epoch, tip, and chain event, after
+which the store follows canonical events like a freshly built READY store.
+
 **Row digest.** The row accumulator is a 2,048-byte `LtHash16` accumulator
 over every row of the seven families (`WalletProjectionRowFamily` tags `1..=7`,
 including `BlockHashByHeight = 7`): 1,024 little-endian 16-bit lanes, summed
