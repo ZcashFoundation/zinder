@@ -1418,6 +1418,7 @@ cat >"$segmented_valid_report" <<'JSON'
     "concurrent_readers": 4,
     "mempool_churn_txs_per_block": 8,
     "min_commit_samples_per_phase": 2,
+    "tip_phase_layout": "split",
     "bulk_block_count": 6,
     "tip_follow_block_count": 4,
     "total_block_count": 10
@@ -1451,6 +1452,10 @@ cat >"$segmented_valid_report" <<'JSON'
   "tip_follow": {
     "uncontended_commit_latencies_ms": { "sample_count": 2, "max_ms": 8.0 },
     "contended_commit_latencies_ms": { "sample_count": 2, "max_ms": 12.0 },
+    "uncontended_first_height": 7,
+    "uncontended_last_height": 8,
+    "contended_first_height": 9,
+    "contended_last_height": 10,
     "uncontended_slowest_commits": [
       { "height": 8, "total_ms": 8.0, "mempool_admission_ms": 1.0, "wallet_staging_ms": 0.5, "seal_preparation_ms": 0.5, "block_transaction_ms": 6.0, "seal_write_ms": 0.5, "sealed": true },
       { "height": 7, "total_ms": 6.0, "mempool_admission_ms": 1.0, "wallet_staging_ms": 0.5, "seal_preparation_ms": 0.0, "block_transaction_ms": 4.0, "seal_write_ms": 0.0, "sealed": false }
@@ -1717,7 +1722,8 @@ jq "$timed_commits_jq"'
       build_block_count: 10,
       writer_epoch: 3,
       attach_seconds: 2.5,
-      vacuum_wait_seconds: 0.1
+      vacuum_wait_seconds: 0.1,
+      uncontended_copy_attach_seconds: null
     }
   | .timings |= (.prepare_seconds = 0 | .schema_create_seconds = 0 | .wallet_projection_seconds = 0
       | .seal_seconds = 0 | .bulk_copy_seconds = 0 | .wallet_copy_seconds = 0 | .finalize_seconds = 0
@@ -1730,6 +1736,8 @@ jq "$timed_commits_jq"'
   | .configuration.concurrent_readers = 4
   | .tip_follow.uncontended_commit_latencies_ms.sample_count = 100
   | .tip_follow.contended_commit_latencies_ms.sample_count = 100
+  | .tip_follow |= (.uncontended_first_height = 11 | .uncontended_last_height = 110
+      | .contended_first_height = 111 | .contended_last_height = 210)
   | .tip_follow.uncontended_slowest_commits = slowest_of(11; 8.0)
   | .tip_follow.contended_slowest_commits = slowest_of(111; 12.0)
   | .adr0004_gate_evaluation.tip_commit_p99_distinct_from_max = true
@@ -1746,6 +1754,33 @@ expect_attach_rejected() {
   fi
 }
 
+segmented_replayed_report="$scratch_directory/segmented-replayed.json"
+jq '
+  .configuration.tip_phase_layout = "replayed-on-copies"
+  | .configuration.tip_follow_block_count = 200
+  | .tip_follow |= (.uncontended_first_height = 11 | .uncontended_last_height = 210
+      | .contended_first_height = 11 | .contended_last_height = 210
+      | .uncontended_commit_latencies_ms.sample_count = 200
+      | .contended_commit_latencies_ms.sample_count = 200)
+  | .attached_build.uncontended_copy_attach_seconds = 2.0
+' "$segmented_attach_report" >"$segmented_replayed_report"
+"$validator" --segmented-report "$segmented_replayed_report" >/dev/null ||
+  fail "valid postgres-segmented-storage replayed attach report was rejected"
+for replayed_mutation in \
+  '.attached_build.uncontended_copy_attach_seconds = null' \
+  '.tip_follow.contended_first_height = 12 | .tip_follow.contended_commit_latencies_ms.sample_count = 199' \
+  '.configuration.tip_phase_layout = "split"'; do
+  jq "$replayed_mutation" "$segmented_replayed_report" >"$scratch_directory/segmented-replayed-mutated.json"
+  if "$validator" --segmented-report "$scratch_directory/segmented-replayed-mutated.json" >/dev/null 2>&1; then
+    fail "segmented replayed report was accepted after: $replayed_mutation"
+  fi
+done
+
+expect_attach_rejected split-phases-overlap '.tip_follow.contended_first_height = 110 | .tip_follow.contended_commit_latencies_ms.sample_count = 101'
+expect_attach_rejected split-phase-gap '.tip_follow.contended_first_height = 112 | .tip_follow.contended_commit_latencies_ms.sample_count = 99'
+expect_attach_rejected phase-heights-disagree-with-samples '.tip_follow.uncontended_last_height = 109'
+expect_attach_rejected split-with-uncontended-copy '.attached_build.uncontended_copy_attach_seconds = 1.0'
+expect_attach_rejected unknown-phase-layout '.configuration.tip_phase_layout = "interleaved"'
 expect_attach_rejected tip-fixture-gap '.fixture.from_height = 12 | .fixture.block_count = 199 | .configuration.tip_follow_block_count = 199 | .configuration.total_block_count = 199'
 expect_attach_rejected rebuilt-prefix '.configuration.bulk_block_count = 1 | .configuration.tip_follow_block_count = 199'
 expect_attach_rejected validation-from-tip-fixture '.validation.first_height = 11'
@@ -1772,6 +1807,8 @@ jq '
   | .tip_follow.contended_commit_latencies_ms |= (.sample_count = 0 | .max_ms = 0)
   | .tip_follow.uncontended_slowest_commits = []
   | .tip_follow.contended_slowest_commits = []
+  | .tip_follow |= (.uncontended_first_height = null | .uncontended_last_height = null
+      | .contended_first_height = null | .contended_last_height = null)
   | .pooled_reader_clients = null
   | .adr0004_gate_evaluation |= (.tip_commit_latency_under_2s = null
       | .uncontended_tip_commit_under_2s = null | .contended_tip_commit_under_2s = null)

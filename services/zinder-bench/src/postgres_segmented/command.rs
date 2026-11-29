@@ -65,6 +65,17 @@ impl From<CliReaderMode> for ReaderConnectionMode {
     }
 }
 
+/// How an attach run's two tip phases divide the tip blocks.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+#[clap(rename_all = "kebab-case")]
+pub(super) enum CliTipPhaseLayout {
+    /// The phases follow the two halves of the tip blocks on one database.
+    #[default]
+    Split,
+    /// Each phase follows every tip block on its own copy of the build.
+    ReplayedOnCopies,
+}
+
 /// CLI options for `zinder-bench postgres-segmented`.
 #[derive(Args)]
 pub(super) struct PostgresSegmentedArgs {
@@ -82,6 +93,15 @@ pub(super) struct PostgresSegmentedArgs {
     /// and to confirm that every reader connects through the pooler.
     #[arg(long)]
     pooler_admin_database_url_env: Option<String>,
+    /// How the tip phases divide the tip blocks; `replayed-on-copies`
+    /// requires `--uncontended-database-url-env`.
+    #[arg(long, value_enum, default_value_t = CliTipPhaseLayout::Split)]
+    tip_phase_layout: CliTipPhaseLayout,
+    /// Environment variable carrying the writer URL of a second copy of the
+    /// build, on which the uncontended phase follows every tip block. An
+    /// empty value means the split layout.
+    #[arg(long, requires = "attach_build_fixture")]
+    uncontended_database_url_env: Option<String>,
     /// JSON-lines file that receives each phase's results as it completes;
     /// defaults to `<report>.phases.jsonl` when `--report` is set.
     #[arg(long)]
@@ -228,6 +248,7 @@ pub(super) async fn run_postgres_segmented_cli(
     )?;
 
     let (writer_url, reader_url, pooler_admin_url) = read_connection_urls(&args)?;
+    let uncontended_url = read_uncontended_url(&args)?;
     let pooler_settings =
         read_pooler_settings(&args, reader_url.as_deref(), pooler_admin_url.as_deref()).await?;
 
@@ -255,6 +276,7 @@ pub(super) async fn run_postgres_segmented_cli(
                 build_fixture_directory,
             }),
         phase_log: phase_log_path(&args),
+        uncontended_database_url: uncontended_url,
     })
     .await?;
     require_streaming_digest_parity(&run_report, baselines.streaming_baseline.as_ref())?;
@@ -299,6 +321,26 @@ fn read_connection_urls(
             "--pooler-admin-database-url-env",
         )?,
     ))
+}
+
+/// The uncontended copy's writer URL, which `--tip-phase-layout` must agree
+/// with: present for `replayed-on-copies`, absent or empty for `split`.
+fn read_uncontended_url(args: &PostgresSegmentedArgs) -> Result<Option<String>, BenchError> {
+    let url = args
+        .uncontended_database_url_env
+        .as_deref()
+        .and_then(|var_name| env::var(var_name).ok())
+        .filter(|url| !url.trim().is_empty());
+    match (args.tip_phase_layout, url) {
+        (CliTipPhaseLayout::Split, None) => Ok(None),
+        (CliTipPhaseLayout::ReplayedOnCopies, Some(url)) => Ok(Some(url)),
+        (CliTipPhaseLayout::Split, Some(_)) => Err(BenchError::invalid_argument(
+            "--uncontended-database-url-env names a copy, which only --tip-phase-layout replayed-on-copies uses",
+        )),
+        (CliTipPhaseLayout::ReplayedOnCopies, None) => Err(BenchError::invalid_argument(
+            "--tip-phase-layout replayed-on-copies requires --uncontended-database-url-env naming a nonempty URL of a second copy of the build",
+        )),
+    }
 }
 
 /// The phase log path: `--phase-log`, or `<report>.phases.jsonl` beside `--report`.

@@ -53,6 +53,31 @@ validate_segmented_report() {
       if $uncontended == false or $contended == false then false
       elif $uncontended == true and $contended == true then true
       else null end;
+    def phase_range($first; $last; $samples):
+      if $first == null and $last == null then (if $samples == 0 then null else "inconsistent" end)
+      elif ($first | type) == "number" and ($last | type) == "number" and $first <= $last
+        and ($last - $first + 1) == $samples then [$first, $last]
+      else "inconsistent" end;
+    def tip_phases_consistent:
+      (.fixture.from_height + .configuration.bulk_block_count) as $tip_start
+      | .fixture.to_height as $tip_end
+      | phase_range(.tip_follow.uncontended_first_height; .tip_follow.uncontended_last_height;
+          .tip_follow.uncontended_commit_latencies_ms.sample_count) as $uncontended
+      | phase_range(.tip_follow.contended_first_height; .tip_follow.contended_last_height;
+          .tip_follow.contended_commit_latencies_ms.sample_count) as $contended
+      | ((.attached_build.uncontended_copy_attach_seconds // null) | type == "number" and . >= 0) as $copy
+      | if $uncontended == "inconsistent" or $contended == "inconsistent" then false
+        elif .configuration.tip_phase_layout == "split" then
+          ($copy | not)
+          and (.attached_build == null or .attached_build.uncontended_copy_attach_seconds == null)
+          and (if $uncontended == null then $contended == null and .configuration.tip_follow_block_count == 0
+               elif $contended == null then $uncontended == [$tip_start, $tip_end]
+               else $uncontended[0] == $tip_start and $contended[0] == $uncontended[1] + 1
+                 and $contended[1] == $tip_end end)
+        elif .configuration.tip_phase_layout == "replayed-on-copies" then
+          $copy and .configuration.run_kind == "attach"
+          and $uncontended == [$tip_start, $tip_end] and $contended == $uncontended
+        else false end;
     def covers_readers($observed; $readers):
       if $readers == null then $observed == null
       else ($observed | type == "number") and $observed >= $readers end;
@@ -330,6 +355,7 @@ validate_segmented_report() {
     and (.tip_follow.contended_commit_latencies_ms.sample_count | type == "number" and . >= 0)
     and (.tip_follow.uncontended_commit_latencies_ms.max_ms | type == "number" and . >= 0)
     and (.tip_follow.contended_commit_latencies_ms.max_ms | type == "number" and . >= 0)
+    and tip_phases_consistent
     and (.configuration.mempool_churn_txs_per_block | type == "number" and . >= 0)
     and (.configuration.min_commit_samples_per_phase | type == "number" and . >= 1)
     and .adr0004_gate_evaluation.uncontended_tip_commit_under_2s

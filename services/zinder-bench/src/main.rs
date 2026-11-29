@@ -154,7 +154,7 @@ enum Command {
     ActiveWriterPublication(ActiveWriterPublicationArgs),
     /// Run the segmented PostgreSQL canonical + wallet build, tip-follow, mempool churn, and pooled-reader benchmark arm.
     #[command(name = "postgres-segmented")]
-    PostgresSegmented(postgres_segmented_command::PostgresSegmentedArgs),
+    PostgresSegmented(Box<postgres_segmented_command::PostgresSegmentedArgs>),
 }
 
 #[derive(Args)]
@@ -423,8 +423,10 @@ async fn run(cli: Cli) -> Result<(), BenchError> {
             Box::pin(run_active_writer_publication_command(args)).await
         }
         Command::PostgresSegmented(args) => {
-            let output =
-                Box::pin(postgres_segmented_command::run_postgres_segmented_cli(args)).await?;
+            let output = Box::pin(postgres_segmented_command::run_postgres_segmented_cli(
+                *args,
+            ))
+            .await?;
             emit_report(&output.report, output.report_path.as_deref())
         }
     }
@@ -1314,7 +1316,7 @@ mod tests {
         let Command::PostgresSegmented(args) = parsed.command else {
             return Err("unexpected subcommand parsed".into());
         };
-        let err = Box::pin(super::postgres_segmented_command::run_postgres_segmented_cli(args))
+        let err = Box::pin(super::postgres_segmented_command::run_postgres_segmented_cli(*args))
             .await
             .err()
             .ok_or("existing report path must reject before running postgres-segmented")?;

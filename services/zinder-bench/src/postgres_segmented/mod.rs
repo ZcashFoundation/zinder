@@ -103,6 +103,34 @@ pub struct PostgresSegmentedConfig {
     pub attach: Option<AttachConfig>,
     /// JSON-lines file that receives each phase's results as it completes.
     pub phase_log: Option<PathBuf>,
+    /// Writer URL of a second, equivalent copy of the build for an attach
+    /// run. With it, the uncontended phase follows every tip block on this
+    /// copy and the contended phase replays the same blocks on
+    /// `database_url`, so the phases differ only in reader contention.
+    pub uncontended_database_url: Option<String>,
+}
+
+/// How the two tip phases divide the tip blocks.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TipPhaseLayout {
+    /// The uncontended phase follows the first half of the tip blocks and
+    /// the contended phase the second half, on one database.
+    #[default]
+    Split,
+    /// Each phase follows every tip block, the uncontended phase on one copy
+    /// of the build and the contended phase on another.
+    ReplayedOnCopies,
+}
+
+impl TipPhaseLayout {
+    /// Report label of the layout.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Split => "split",
+            Self::ReplayedOnCopies => "replayed-on-copies",
+        }
+    }
 }
 
 /// Commits each tip phase needs, by default, before the commit gate is
@@ -166,6 +194,10 @@ impl fmt::Debug for PostgresSegmentedConfig {
             .field("block_prepare_concurrency", &self.block_prepare_concurrency)
             .field("attach", &self.attach)
             .field("phase_log", &self.phase_log)
+            .field(
+                "uncontended_database_url",
+                &self.uncontended_database_url.as_ref().map(|_| "<redacted>"),
+            )
             .finish()
     }
 }
@@ -279,6 +311,12 @@ pub struct PostgresSegmentedRunReport {
     pub peak_live_utxo_entries: u64,
     /// Completed build this run continued, for an attach run.
     pub attached_build: Option<AttachedBuildEvidence>,
+    /// How the tip phases divided the tip blocks.
+    pub tip_phase_layout: TipPhaseLayout,
+    /// First and last height the uncontended and the contended phase followed.
+    pub tip_phase_heights: TipPhaseHeightRanges,
+    /// Time spent attaching to the uncontended copy, for a replayed layout.
+    pub uncontended_copy_attach_duration: Option<Duration>,
     /// Sequence digest over only the blocks this run prepared: the whole
     /// chain for a build run, the tip fixture for an attach run.
     pub run_sequence_digest_hex: String,
@@ -342,6 +380,7 @@ struct TipAndFootprintOutcome {
     wallet_utxo_rows: u64,
     wallet_address_tx_rows: u64,
     pooled_contended_clients: Option<u64>,
+    phase_heights: TipPhaseHeightRanges,
 }
 
 struct ContendedPhaseContext<'a> {
@@ -361,10 +400,20 @@ pub async fn run_postgres_segmented_benchmark(
     let mut phase_log = PhaseLog::create(config.phase_log.as_deref())?;
 
     let prepared = open_streaming_source(&config).await?;
+    let replay = replay_uncontended_on_copy(&config, &prepared, &mut phase_log).await?;
     let (mut bulk, attached_build) =
         open_writer_session(&config, &prepared, &mut phase_log).await?;
+    if replay.as_ref().is_some_and(|copy| {
+        copy.build_recorded_at_unix_micros != bulk.build_recorded_at_unix_micros
+    }) {
+        return Err(BenchError::invalid_argument(
+            "the uncontended and contended databases are copies of different builds",
+        ));
+    }
+    let uncontended_copy_attach_duration = replay.as_ref().map(|copy| copy.attach_duration);
     let tip_outcome =
-        execute_tip_and_footprint_phase(&config, &prepared, &mut bulk, &mut phase_log).await?;
+        execute_tip_and_footprint_phase(&config, &prepared, &mut bulk, &mut phase_log, replay)
+            .await?;
     phase_log.record("footprint", footprint_details(&tip_outcome.footprint))?;
 
     let expectations = build_validation_expectations(&config, &prepared, &tip_outcome);
@@ -417,6 +466,7 @@ pub async fn run_postgres_segmented_benchmark(
     );
     report.peak_live_utxo_entries = peak_live_utxo_entries;
     report.attached_build = attached_build;
+    report.uncontended_copy_attach_duration = uncontended_copy_attach_duration;
     report.run_sequence_digest_hex = run_sequence_digest_hex;
     if range_streaming.is_some() {
         report.timings.range_streaming_seconds = range_streaming_duration.as_secs_f64();
@@ -717,11 +767,89 @@ fn build_prepare_state(
     )
 }
 
+/// The uncontended phase of a replayed layout, followed on its own copy.
+struct UncontendedReplay {
+    metrics: TipFollowRunMetrics,
+    duration: Duration,
+    extra_prepare_duration: Duration,
+    attach_duration: Duration,
+    build_recorded_at_unix_micros: i64,
+}
+
+/// Follows the uncontended phase of a replayed layout on its own copy.
+///
+/// It attaches to the uncontended copy of the build, follows every tip block
+/// there without readers, completes that copy, and releases its writer state
+/// before the contended copy is attached.
+async fn replay_uncontended_on_copy(
+    config: &PostgresSegmentedConfig,
+    prepared: &PreparedSourceInputs,
+    phase_log: &mut PhaseLog,
+) -> Result<Option<UncontendedReplay>, BenchError> {
+    let (Some(url), Some(build_manifest)) = (
+        config.uncontended_database_url.as_deref(),
+        prepared.build_manifest.as_ref(),
+    ) else {
+        return Ok(None);
+    };
+    let copy_config = PostgresSegmentedConfig {
+        database_url: url.to_owned(),
+        ..config.clone()
+    };
+    let (mut session, evidence) =
+        attach_built_schema(&copy_config, prepared, build_manifest).await?;
+    phase_log.record(
+        "attach",
+        json!({
+            "copy": "uncontended",
+            "attach_seconds": evidence.attach_duration.as_secs_f64(),
+            "vacuum_wait_seconds": evidence.vacuum_wait_duration.as_secs_f64(),
+            "writer_epoch": evidence.writer_epoch,
+        }),
+    )?;
+    let range = full_tip_follow_heights(prepared)?;
+    let mut tip_state = TipFollowState::new(
+        tip_follow_parameters(
+            &copy_config,
+            prepared.network,
+            session.bulk_stream.writer_epoch,
+        ),
+        std::mem::take(&mut session.bulk_stream.initial_tail),
+        session.bulk_stream.initial_max_segment_bytes,
+    );
+    let mut advance_target = TipAdvanceTarget {
+        source: &prepared.source,
+        prepare_state: &mut session.bulk_stream.prepare_state,
+        wallet_projection: &mut session.wallet_projection,
+    };
+    let started = Instant::now();
+    let phase = tip_state
+        .advance_height_range(&mut session.writer_conn.client, &mut advance_target, range)
+        .await?;
+    let duration = started.elapsed();
+    let mut details = tip_phase_details(range, duration, &phase, None);
+    details["copy"] = json!("uncontended");
+    phase_log.record("uncontended_tip_follow", details)?;
+    complete_persisted_chain(&copy_config, prepared, &session).await?;
+    let extra_prepare_duration = tip_state.extra_prepare_duration();
+    let metrics = tip_state.into_metrics(phase, TipPhaseCommits::default());
+    let build_recorded_at_unix_micros = session.build_recorded_at_unix_micros;
+    close_postgres(session.writer_conn).await?;
+    Ok(Some(UncontendedReplay {
+        metrics,
+        duration,
+        extra_prepare_duration,
+        attach_duration: evidence.attach_duration,
+        build_recorded_at_unix_micros,
+    }))
+}
+
 async fn execute_tip_and_footprint_phase(
     config: &PostgresSegmentedConfig,
     prepared: &PreparedSourceInputs,
     bulk: &mut BulkSessionOutcome,
     phase_log: &mut PhaseLog,
+    replay: Option<UncontendedReplay>,
 ) -> Result<TipAndFootprintOutcome, BenchError> {
     let initial_tail = std::mem::take(&mut bulk.bulk_stream.initial_tail);
     let mut tip_state = TipFollowState::new(
@@ -729,34 +857,38 @@ async fn execute_tip_and_footprint_phase(
         initial_tail,
         bulk.bulk_stream.initial_max_segment_bytes,
     );
-    let (uncontended_range, contended_range) =
-        split_tip_follow_heights(&prepared.manifest, prepared.bulk_count, prepared.tip_count)?;
+    let (uncontended_range, contended_range) = tip_phase_heights(config, prepared)?;
     let mut advance_target = TipAdvanceTarget {
         source: &prepared.source,
         prepare_state: &mut bulk.bulk_stream.prepare_state,
         wallet_projection: &mut bulk.wallet_projection,
     };
 
-    let uncontended_started = Instant::now();
-    let uncontended_stats = tip_state
-        .advance_height_range(
-            &mut bulk.writer_conn.client,
-            &mut advance_target,
-            uncontended_range,
-        )
-        .await?;
-    let uncontended_duration = uncontended_started.elapsed();
-    if uncontended_range.is_some() {
-        phase_log.record(
-            "uncontended_tip_follow",
-            tip_phase_details(
+    let (uncontended_stats, uncontended_duration) = if let Some(copy) = replay.as_ref() {
+        (copy.metrics.uncontended.clone(), copy.duration)
+    } else {
+        let uncontended_started = Instant::now();
+        let uncontended_stats = tip_state
+            .advance_height_range(
+                &mut bulk.writer_conn.client,
+                &mut advance_target,
                 uncontended_range,
-                uncontended_duration,
-                &uncontended_stats,
-                None,
-            ),
-        )?;
-    }
+            )
+            .await?;
+        let uncontended_duration = uncontended_started.elapsed();
+        if uncontended_range.is_some() {
+            phase_log.record(
+                "uncontended_tip_follow",
+                tip_phase_details(
+                    uncontended_range,
+                    uncontended_duration,
+                    &uncontended_stats,
+                    None,
+                ),
+            )?;
+        }
+        (uncontended_stats, uncontended_duration)
+    };
 
     let contended = run_contended_phase(
         ContendedPhaseContext {
@@ -793,7 +925,66 @@ async fn execute_tip_and_footprint_phase(
     )
     .await?;
     outcome.pooled_contended_clients = contended.pooled_reader_clients;
+    outcome.phase_heights = (uncontended_range, contended_range);
+    if let Some(copy) = replay {
+        outcome.add_uncontended_copy(&copy);
+    }
     Ok(outcome)
+}
+
+impl TipAndFootprintOutcome {
+    /// Adds the churn, seals, and preparation of the uncontended copy.
+    fn add_uncontended_copy(&mut self, copy: &UncontendedReplay) {
+        let tip = &mut self.tip_follow;
+        tip.tail_seal_transitions += copy.metrics.tail_seal_transitions;
+        tip.mempool_admits += copy.metrics.mempool_admits;
+        tip.mempool_evictions += copy.metrics.mempool_evictions;
+        tip.max_segment_bytes_observed = tip
+            .max_segment_bytes_observed
+            .max(copy.metrics.max_segment_bytes_observed);
+        self.extra_prepare_duration += copy.extra_prepare_duration;
+    }
+}
+
+/// The layout the run follows: replayed when it has an uncontended copy.
+const fn tip_phase_layout(config: &PostgresSegmentedConfig) -> TipPhaseLayout {
+    if config.uncontended_database_url.is_some() {
+        TipPhaseLayout::ReplayedOnCopies
+    } else {
+        TipPhaseLayout::Split
+    }
+}
+
+/// Heights each phase follows: halves of the tip blocks when split, every
+/// tip block for both phases when replayed on copies.
+fn tip_phase_heights(
+    config: &PostgresSegmentedConfig,
+    prepared: &PreparedSourceInputs,
+) -> Result<TipPhaseHeightRanges, BenchError> {
+    match tip_phase_layout(config) {
+        TipPhaseLayout::Split => {
+            split_tip_follow_heights(&prepared.manifest, prepared.bulk_count, prepared.tip_count)
+        }
+        TipPhaseLayout::ReplayedOnCopies => {
+            let full = full_tip_follow_heights(prepared)?;
+            Ok((full, full))
+        }
+    }
+}
+
+/// Every tip-followed height, or `None` without tip blocks.
+fn full_tip_follow_heights(
+    prepared: &PreparedSourceInputs,
+) -> Result<Option<(u32, u32)>, BenchError> {
+    if prepared.tip_count == 0 {
+        return Ok(None);
+    }
+    let bulk = u32::try_from(prepared.bulk_count)
+        .map_err(|_| BenchError::invalid_argument("bulk_count exceeds u32"))?;
+    let tip = u32::try_from(prepared.tip_count)
+        .map_err(|_| BenchError::invalid_argument("tip_count exceeds u32"))?;
+    let start = prepared.manifest.from_height.saturating_add(bulk);
+    Ok(Some((start, start.saturating_add(tip - 1))))
 }
 
 fn tip_follow_parameters(
@@ -860,7 +1051,8 @@ pub async fn mark_build_report_validated(
     closed
 }
 
-type TipPhaseHeightRanges = (Option<(u32, u32)>, Option<(u32, u32)>);
+/// Inclusive height ranges of the uncontended and the contended tip phase.
+pub type TipPhaseHeightRanges = (Option<(u32, u32)>, Option<(u32, u32)>);
 
 #[allow(
     clippy::too_many_arguments,
@@ -928,6 +1120,7 @@ async fn measure_final_tip_and_footprint(
         wallet_utxo_rows: bulk.wallet_projection.utxo_count(),
         wallet_address_tx_rows: bulk.wallet_projection.address_tx_count(),
         pooled_contended_clients: None,
+        phase_heights: (None, None),
     })
 }
 
@@ -1006,6 +1199,11 @@ fn validate_run_config(config: &PostgresSegmentedConfig) -> Result<(), BenchErro
     if pooled != config.pooler_admin_database_url.is_some() {
         return Err(BenchError::invalid_argument(
             "--reader-mode pgbouncer-transaction requires --pooler-admin-database-url-env, which confirms the readers connect through PgBouncer, and a direct run takes no admin URL",
+        ));
+    }
+    if config.uncontended_database_url.is_some() && config.attach.is_none() {
+        return Err(BenchError::invalid_argument(
+            "--uncontended-database-url-env names a second copy of a build; it requires --attach-build-fixture",
         ));
     }
     if config.min_commit_samples_per_phase == 0 {
@@ -1229,6 +1427,9 @@ fn assemble_run_report(
         durable_checkpoint_performed: bulk.durable_checkpoint.1,
         peak_live_utxo_entries: 0,
         attached_build: None,
+        tip_phase_layout: tip_phase_layout(config),
+        tip_phase_heights: tip_outcome.phase_heights,
+        uncontended_copy_attach_duration: None,
         run_sequence_digest_hex: String::new(),
         build_recorded_at_unix_micros: bulk.build_recorded_at_unix_micros,
     }

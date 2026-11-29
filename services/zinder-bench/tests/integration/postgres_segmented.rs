@@ -299,6 +299,7 @@ async fn postgres_segmented_matches_rocksdb_digest_and_rejects_schema_reuse() ->
         block_prepare_concurrency: NonZeroU32::MIN,
         attach: None,
         phase_log: None,
+        uncontended_database_url: None,
     };
 
     let run_started = UnixTimestampMillis::now().value();
@@ -721,6 +722,7 @@ async fn postgres_segmented_streams_a_contiguous_range_matching_the_fixture_orac
         block_prepare_concurrency: NonZeroU32::MIN,
         attach: None,
         phase_log: None,
+        uncontended_database_url: None,
     })
     .await?;
     let streamed = run
@@ -791,6 +793,7 @@ async fn postgres_segmented_refuses_a_direct_reader_url_labelled_pooled() -> Res
         block_prepare_concurrency: NonZeroU32::MIN,
         attach: None,
         phase_log: None,
+        uncontended_database_url: None,
     })
     .await
     .err()
@@ -830,6 +833,7 @@ async fn postgres_segmented_full_blocks_verifies_raw_block_segments() -> Result<
         block_prepare_concurrency: NonZeroU32::MIN,
         attach: None,
         phase_log: None,
+        uncontended_database_url: None,
     })
     .await?;
 

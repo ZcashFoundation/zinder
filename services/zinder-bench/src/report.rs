@@ -1607,6 +1607,10 @@ pub struct PostgresSegmentedConfigSummary {
     pub mempool_churn_txs_per_block: u32,
     /// Commits each tip phase needs before the commit gate is evaluated.
     pub min_commit_samples_per_phase: u32,
+    /// `split` when the phases follow the two halves of the tip blocks on one
+    /// database, `replayed-on-copies` when each follows every tip block on
+    /// its own copy of the build.
+    pub tip_phase_layout: &'static str,
     /// `schema_meta.recorded_at` of the build, in Unix microseconds; an attach
     /// run reports the value of the build it continued, which links the two.
     pub build_recorded_at_unix_micros: i64,
@@ -1664,6 +1668,9 @@ pub struct PostgresSegmentedAttachedBuildSummary {
     pub attach_seconds: f64,
     /// Part of `attach_seconds` spent waiting for running vacuums to finish.
     pub vacuum_wait_seconds: f64,
+    /// Seconds spent attaching to the uncontended copy, for the
+    /// `replayed-on-copies` layout.
+    pub uncontended_copy_attach_seconds: Option<f64>,
 }
 
 /// SHA-256 of each baseline report file the run compared against.
@@ -1726,6 +1733,14 @@ pub struct PostgresSegmentedTipFollowSummary {
     pub uncontended_commit_latencies_ms: PostgresSegmentedLatencySummary,
     /// Per-block commit latency percentiles with concurrent readers running.
     pub contended_commit_latencies_ms: PostgresSegmentedLatencySummary,
+    /// First height the uncontended phase followed.
+    pub uncontended_first_height: Option<u32>,
+    /// Last height the uncontended phase followed.
+    pub uncontended_last_height: Option<u32>,
+    /// First height the contended phase followed.
+    pub contended_first_height: Option<u32>,
+    /// Last height the contended phase followed.
+    pub contended_last_height: Option<u32>,
     /// Slowest uncontended commits, slowest first, with height and the time
     /// each operation took; the phase log lists every commit.
     pub uncontended_slowest_commits: Vec<TipCommitTiming>,
@@ -2525,6 +2540,7 @@ impl PostgresSegmentedStorageReport {
             ));
         }
         self.validate_pooled_reader_clients()?;
+        self.validate_tip_phase_layout()?;
         let rw = &self.reader_workload;
         if rw.ready_workers > self.configuration.concurrent_readers
             || rw.overlapping_workers > rw.ready_workers
@@ -2544,6 +2560,65 @@ impl PostgresSegmentedStorageReport {
             ));
         }
         self.validate_runtime_resources()
+    }
+
+    /// Each phase followed a contiguous height range, one commit per height:
+    /// halves of the tip blocks when split, every tip block for both phases
+    /// when replayed on copies of an attached build.
+    fn validate_tip_phase_layout(&self) -> Result<(), BenchError> {
+        let tip = &self.tip_follow;
+        let phase = |first: Option<u32>, last: Option<u32>, samples: u64| match (first, last) {
+            (Some(first), Some(last)) if first <= last => {
+                (u64::from(last - first) + 1 == samples).then_some((first, last))
+            }
+            (None, None) if samples == 0 => None,
+            _ => Some((1, 0)),
+        };
+        let uncontended = phase(
+            tip.uncontended_first_height,
+            tip.uncontended_last_height,
+            tip.uncontended_commit_latencies_ms.sample_count,
+        );
+        let contended = phase(
+            tip.contended_first_height,
+            tip.contended_last_height,
+            tip.contended_commit_latencies_ms.sample_count,
+        );
+        let tip_start = u64::from(self.fixture.from_height) + self.configuration.bulk_block_count;
+        let tip_end = u64::from(self.fixture.to_height);
+        let starts_at_tip = |range: (u32, u32)| u64::from(range.0) == tip_start;
+        let ends_at_tip = |range: (u32, u32)| u64::from(range.1) == tip_end;
+        let consistent = match (self.configuration.tip_phase_layout, uncontended, contended) {
+            ("split", None, None) => self.configuration.tip_follow_block_count == 0,
+            ("split", Some(first), None) => starts_at_tip(first) && ends_at_tip(first),
+            ("split", Some(first), Some(second)) => {
+                starts_at_tip(first)
+                    && second.0.checked_sub(1) == Some(first.1)
+                    && ends_at_tip(second)
+            }
+            ("replayed-on-copies", Some(first), Some(second)) => {
+                self.attached_build
+                    .as_ref()
+                    .is_some_and(|build| build.uncontended_copy_attach_seconds.is_some())
+                    && first == second
+                    && starts_at_tip(first)
+                    && ends_at_tip(first)
+            }
+            _ => false,
+        };
+        let copy_recorded = self
+            .attached_build
+            .as_ref()
+            .and_then(|build| build.uncontended_copy_attach_seconds)
+            .is_some();
+        if !consistent
+            || copy_recorded != (self.configuration.tip_phase_layout == "replayed-on-copies")
+        {
+            return Err(BenchError::report_format(
+                "postgres-segmented tip phases must follow the halves of the tip blocks when split, or every tip block on two copies when replayed",
+            ));
+        }
+        Ok(())
     }
 
     /// A pooled run lists, for each reader set it connected, at least as
@@ -3059,17 +3134,7 @@ pub fn build_postgres_segmented_storage_report(
     let run = inputs.run;
     let tip_hash_hex = hex::encode(zinder_core::wire::encode_internal_block_hash(run.tip_hash));
     let fixture_sequence_digest_match = run_digest_matches_fixture(&run, &fixture);
-    let bulk_build_seconds = run.timings.prepare_seconds
-        + run.timings.schema_create_seconds
-        + run.timings.wallet_projection_seconds
-        + run.timings.seal_seconds
-        + run.timings.bulk_copy_seconds
-        + run.timings.finalize_seconds;
-    let bulk_build_blocks_per_second = if bulk_build_seconds > 0.0 {
-        u64_to_f64(run.bulk_block_count) / bulk_build_seconds
-    } else {
-        0.0
-    };
+    let (bulk_build_seconds, bulk_build_blocks_per_second) = bulk_build_rate(&run);
     let matched_baseline = matched_build_baseline(&fixture, &run, inputs.baseline.as_ref());
     let preparation = segmented_comparison::postgres_preparation_summary(
         &run,
@@ -3102,7 +3167,9 @@ pub fn build_postgres_segmented_storage_report(
     let durable_checkpoint_performed = run.durable_checkpoint_performed;
     let range_streaming = run.range_streaming;
     let pooled_reader_clients = run.pooled_reader_clients;
-    let attached_build = run.attached_build.map(attached_build_summary);
+    let attached_build = run
+        .attached_build
+        .map(|evidence| attached_build_summary(evidence, run.uncontended_copy_attach_duration));
     let baseline_reports = PostgresSegmentedBaselineReports::from_inputs(
         inputs.baseline.as_ref(),
         inputs.streaming_baseline.as_ref(),
@@ -3138,6 +3205,23 @@ pub fn build_postgres_segmented_storage_report(
     }))
 }
 
+/// The bulk build's seconds, its phases summed, and its block rate.
+fn bulk_build_rate(run: &PostgresSegmentedRunReport) -> (f64, f64) {
+    let timings = &run.timings;
+    let seconds = timings.prepare_seconds
+        + timings.schema_create_seconds
+        + timings.wallet_projection_seconds
+        + timings.seal_seconds
+        + timings.bulk_copy_seconds
+        + timings.finalize_seconds;
+    let rate = if seconds > 0.0 {
+        u64_to_f64(run.bulk_block_count) / seconds
+    } else {
+        0.0
+    };
+    (seconds, rate)
+}
+
 impl PostgresSegmentedBaselineReports {
     fn from_inputs(
         baseline: Option<&PostgresSegmentedBaselineInput>,
@@ -3153,6 +3237,7 @@ impl PostgresSegmentedBaselineReports {
 
 fn attached_build_summary(
     evidence: crate::postgres_segmented::attach::AttachedBuildEvidence,
+    uncontended_copy_attach: Option<std::time::Duration>,
 ) -> PostgresSegmentedAttachedBuildSummary {
     PostgresSegmentedAttachedBuildSummary {
         build_fixture_manifest_sha256: evidence.build_fixture_manifest_sha256,
@@ -3166,6 +3251,8 @@ fn attached_build_summary(
         writer_epoch: evidence.writer_epoch,
         attach_seconds: evidence.attach_duration.as_secs_f64(),
         vacuum_wait_seconds: evidence.vacuum_wait_duration.as_secs_f64(),
+        uncontended_copy_attach_seconds: uncontended_copy_attach
+            .map(|duration| duration.as_secs_f64()),
     }
 }
 
@@ -3250,6 +3337,7 @@ fn build_segmented_config_summary(
         concurrent_readers: run.concurrent_readers,
         mempool_churn_txs_per_block: run.mempool_churn_txs_per_block,
         min_commit_samples_per_phase: run.min_commit_samples_per_phase,
+        tip_phase_layout: run.tip_phase_layout.as_str(),
         build_recorded_at_unix_micros: run.build_recorded_at_unix_micros,
         bulk_block_count: run.bulk_block_count,
         tip_follow_block_count: run.tip_follow_block_count,
@@ -3314,6 +3402,10 @@ fn build_segmented_tip_follow_summary(
         contended_commit_latencies_ms: PostgresSegmentedLatencySummary::from(
             &run.tip_follow.contended.latencies_ms,
         ),
+        uncontended_first_height: run.tip_phase_heights.0.map(|(first, _)| first),
+        uncontended_last_height: run.tip_phase_heights.0.map(|(_, last)| last),
+        contended_first_height: run.tip_phase_heights.1.map(|(first, _)| first),
+        contended_last_height: run.tip_phase_heights.1.map(|(_, last)| last),
         uncontended_slowest_commits: run.tip_follow.uncontended.slowest(),
         contended_slowest_commits: run.tip_follow.contended.slowest(),
         tail_seal_transitions: run.tip_follow.tail_seal_transitions,
@@ -5840,6 +5932,7 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
         let mut full_bulk = inputs;
         full_bulk.run.bulk_block_count = 10;
         full_bulk.run.tip_follow_block_count = 0;
+        clear_tip_phases(&mut full_bulk.run);
         full_bulk.run.concurrent_readers = 0;
         full_bulk.run.reader_workload.ready_workers = 0;
         full_bulk.run.reader_workload.overlapping_workers = 0;
@@ -5888,6 +5981,7 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
         let mut inputs = sample_postgres_segmented_inputs();
         inputs.run.bulk_block_count = 10;
         inputs.run.tip_follow_block_count = 0;
+        clear_tip_phases(&mut inputs.run);
         inputs.run.concurrent_readers = 0;
         inputs.run.reader_workload.ready_workers = 0;
         inputs.run.reader_workload.overlapping_workers = 0;
@@ -6110,6 +6204,7 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
         let mut inputs = sample_postgres_segmented_inputs();
         inputs.run.bulk_block_count = 10;
         inputs.run.tip_follow_block_count = 0;
+        clear_tip_phases(&mut inputs.run);
         inputs.run.concurrent_readers = 0;
         inputs.run.reader_workload.ready_workers = 0;
         inputs.run.reader_workload.overlapping_workers = 0;
@@ -6460,6 +6555,15 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
         );
     }
 
+    /// Turns the sample run into a full bulk build that followed no tip blocks.
+    fn clear_tip_phases(run: &mut crate::postgres_segmented::PostgresSegmentedRunReport) {
+        run.tip_follow.uncontended =
+            crate::postgres_segmented::tip_follow::TipPhaseCommits::default();
+        run.tip_follow.contended =
+            crate::postgres_segmented::tip_follow::TipPhaseCommits::default();
+        run.tip_phase_heights = (None, None);
+    }
+
     /// `PgBouncer` listing the sample run's two contended-phase readers.
     fn sample_pooled_reader_clients() -> crate::postgres_segmented::pooler::PooledReaderClients {
         crate::postgres_segmented::pooler::PooledReaderClients {
@@ -6512,6 +6616,9 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
             mempool_churn_txs_per_block: 4,
             min_commit_samples_per_phase: 2,
             pooled_reader_clients: None,
+            tip_phase_layout: crate::postgres_segmented::TipPhaseLayout::Split,
+            tip_phase_heights: (Some((7, 8)), Some((9, 10))),
+            uncontended_copy_attach_duration: None,
             bulk_block_count: 6,
             tip_follow_block_count: 4,
             total_block_count: 10,

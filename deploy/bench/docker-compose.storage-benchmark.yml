@@ -504,6 +504,9 @@ services:
         condition: service_healthy
     environment:
       ZINDER_BENCH_POSTGRES_DATABASE_URL: "postgresql://${ZINDER_BENCH_POSTGRES_USER:-zinder_bench}:${ZINDER_BENCH_POSTGRES_PASSWORD:-zinder_bench_local_only}@postgres-database:5432/${ZINDER_BENCH_SEGMENTED_ATTACH_DATABASE:-unset_attach_database}"
+      # Set only for --tip-phase-layout replayed-on-copies: the second copy
+      # of the build, on which the uncontended phase follows every tip block.
+      ZINDER_BENCH_POSTGRES_UNCONTENDED_DATABASE_URL: "${ZINDER_BENCH_SEGMENTED_UNCONTENDED_ATTACH_DATABASE:+postgresql://${ZINDER_BENCH_POSTGRES_USER:-zinder_bench}:${ZINDER_BENCH_POSTGRES_PASSWORD:-zinder_bench_local_only}@postgres-database:5432/${ZINDER_BENCH_SEGMENTED_UNCONTENDED_ATTACH_DATABASE}}"
     volumes: &segmented-attach-volumes
       - type: bind
         source: ${ZINDER_BENCH_FIXTURE_PATH:-../../fixtures/mainnet-150k-200k}
@@ -530,6 +533,10 @@ services:
       - /benchmark/fixture
       - --database-url-env
       - ZINDER_BENCH_POSTGRES_DATABASE_URL
+      - --tip-phase-layout
+      - ${ZINDER_BENCH_SEGMENTED_TIP_PHASE_LAYOUT:-split}
+      - --uncontended-database-url-env
+      - ZINDER_BENCH_POSTGRES_UNCONTENDED_DATABASE_URL
       - --reader-mode
       - direct
       - --concurrent-readers
@@ -597,6 +604,9 @@ services:
         condition: service_healthy
     environment:
       ZINDER_BENCH_POSTGRES_DATABASE_URL: "postgresql://${ZINDER_BENCH_POSTGRES_USER:-zinder_bench}:${ZINDER_BENCH_POSTGRES_PASSWORD:-zinder_bench_local_only}@postgres-database:5432/${ZINDER_BENCH_SEGMENTED_ATTACH_DATABASE:-unset_attach_database}"
+      # Set only for --tip-phase-layout replayed-on-copies: the second copy
+      # of the build, on which the uncontended phase follows every tip block.
+      ZINDER_BENCH_POSTGRES_UNCONTENDED_DATABASE_URL: "${ZINDER_BENCH_SEGMENTED_UNCONTENDED_ATTACH_DATABASE:+postgresql://${ZINDER_BENCH_POSTGRES_USER:-zinder_bench}:${ZINDER_BENCH_POSTGRES_PASSWORD:-zinder_bench_local_only}@postgres-database:5432/${ZINDER_BENCH_SEGMENTED_UNCONTENDED_ATTACH_DATABASE}}"
       ZINDER_BENCH_POSTGRES_READER_DATABASE_URL: "postgresql://${ZINDER_BENCH_POSTGRES_USER:-zinder_bench}:${ZINDER_BENCH_POSTGRES_PASSWORD:-zinder_bench_local_only}@postgres-pgbouncer:5432/${ZINDER_BENCH_SEGMENTED_ATTACH_DATABASE:-unset_attach_database}"
       ZINDER_BENCH_PGBOUNCER_ADMIN_DATABASE_URL: "postgresql://${ZINDER_BENCH_POSTGRES_USER:-zinder_bench}:${ZINDER_BENCH_POSTGRES_PASSWORD:-zinder_bench_local_only}@postgres-pgbouncer:5432/pgbouncer"
     volumes: *segmented-attach-volumes
@@ -608,6 +618,10 @@ services:
       - /benchmark/fixture
       - --database-url-env
       - ZINDER_BENCH_POSTGRES_DATABASE_URL
+      - --tip-phase-layout
+      - ${ZINDER_BENCH_SEGMENTED_TIP_PHASE_LAYOUT:-split}
+      - --uncontended-database-url-env
+      - ZINDER_BENCH_POSTGRES_UNCONTENDED_DATABASE_URL
       - --reader-database-url-env
       - ZINDER_BENCH_POSTGRES_READER_DATABASE_URL
       - --reader-mode

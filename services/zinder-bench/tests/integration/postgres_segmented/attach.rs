@@ -11,7 +11,7 @@ use zinder_bench::{
     canonical_fixture_replay::capture_canonical_fixture_replay_plan,
     fixture::{CapturedBlockId, CapturedSubtreeRoot, FixtureManifest, SubtreeRootSet},
     postgres_segmented::{
-        PostgresSegmentedConfig, PostgresSegmentedRunReport, RangeStreamingConfig,
+        PostgresSegmentedConfig, PostgresSegmentedRunReport, RangeStreamingConfig, TipPhaseLayout,
         attach::AttachConfig,
         database::{close_postgres, connect_postgres},
         mark_build_report_validated,
@@ -222,6 +222,7 @@ fn segmented_config(
         block_prepare_concurrency: NonZeroU32::MIN,
         attach: None,
         phase_log: Some(phase_log.to_path_buf()),
+        uncontended_database_url: None,
     }
 }
 
@@ -358,6 +359,126 @@ async fn attach_continues_a_completed_build_without_rebuilding() -> Result<()> {
         "unexpected error: {reused}"
     );
     assert_pooler_settings_read().await
+}
+
+/// `url` with its database name replaced by `database`.
+fn with_database(url: &str, database: &str) -> Result<String> {
+    let (base, query) = url
+        .split_once('?')
+        .map_or((url, None), |(base, query)| (base, Some(query)));
+    let host_start = base
+        .find("://")
+        .ok_or_else(|| eyre!("expected a postgresql:// URL"))?
+        + 3;
+    let path_start = base[host_start..]
+        .find('/')
+        .map_or(base.len(), |offset| host_start + offset);
+    let mut replaced = format!("{}/{database}", &base[..path_start]);
+    if let Some(query) = query {
+        replaced.push('?');
+        replaced.push_str(query);
+    }
+    Ok(replaced)
+}
+
+/// Creates `copies` of `source` after closing every session on it.
+async fn copy_database(admin_url: &str, source: &str, copies: &[&str]) -> Result<()> {
+    let admin = connect_postgres(admin_url, "connecting to copy the build").await?;
+    admin
+        .client
+        .execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+             WHERE datname = $1 AND pid <> pg_backend_pid()",
+            &[&source],
+        )
+        .await?;
+    for copy in copies {
+        admin
+            .client
+            .batch_execute(&format!("DROP DATABASE IF EXISTS {copy} WITH (FORCE)"))
+            .await?;
+        admin
+            .client
+            .batch_execute(&format!("CREATE DATABASE {copy} TEMPLATE {source}"))
+            .await?;
+    }
+    close_postgres(admin).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh disposable PostgreSQL database"]
+async fn attach_replays_the_tip_on_two_copies_of_one_build() -> Result<()> {
+    let database_url = std::env::var(DATABASE_URL_ENV)
+        .map_err(|_| eyre!("set {DATABASE_URL_ENV} to a fresh disposable database"))?;
+    let config: tokio_postgres::Config = database_url.parse()?;
+    let prefix = config.get_dbname().unwrap_or("zinder_bench").to_owned();
+    let (source, uncontended, contended) = (
+        format!("{prefix}_replay_build"),
+        format!("{prefix}_replay_uncontended"),
+        format!("{prefix}_replay_contended"),
+    );
+    copy_database(&database_url, "template0", &[source.as_str()]).await?;
+    let fixtures = write_attach_fixtures().await?;
+    let logs = tempdir()?;
+    let schema = "zinder_bench_seg_replay";
+    let source_url = with_database(&database_url, &source)?;
+    run_postgres_segmented_benchmark(segmented_config(
+        fixtures.build.path(),
+        &source_url,
+        schema,
+        &logs.path().join("build.phases.jsonl"),
+    ))
+    .await?;
+    mark_build_report_validated(&source_url, schema).await?;
+    copy_database(&database_url, &source, &[&uncontended, &contended]).await?;
+
+    let attach_log = logs.path().join("replay.phases.jsonl");
+    let contended_url = with_database(&database_url, &contended)?;
+    let mut config = attach_config(&fixtures, &contended_url, schema, &attach_log);
+    config.reader_database_url = config
+        .reader_database_url
+        .as_deref()
+        .map(|reader_url| with_database(reader_url, &contended))
+        .transpose()?;
+    config.uncontended_database_url = Some(with_database(&database_url, &uncontended)?);
+    let replayed = run_postgres_segmented_benchmark(config).await?;
+
+    assert_eq!(replayed.tip_phase_layout, TipPhaseLayout::ReplayedOnCopies);
+    assert_eq!(replayed.tip_phase_heights, (Some((7, 12)), Some((7, 12))));
+    assert_eq!(replayed.tip_follow.uncontended.latencies_ms.sample_count, 6);
+    assert_eq!(replayed.tip_follow.contended.latencies_ms.sample_count, 6);
+    assert_eq!(replayed.tip_follow.mempool_admits, 2 * 6 * 4);
+    assert!(replayed.uncontended_copy_attach_duration.is_some());
+    assert_eq!(
+        logged_phases(&attach_log)?,
+        [
+            "attach",
+            "uncontended_tip_follow",
+            "attach",
+            "contended_tip_follow",
+            "footprint",
+            "fresh_validation",
+            "range_streaming"
+        ]
+    );
+    let tip = FixtureManifest::read(fixtures.tip.path())?;
+    let report = build_postgres_segmented_storage_report(
+        FixtureSummary::try_from(&tip)?,
+        bare_report_inputs(replayed),
+    );
+    report.validate()?;
+    assert_report_validator_accepts(&report)?;
+
+    let admin = connect_postgres(&database_url, "dropping the replay copies").await?;
+    for database in [&source, &uncontended, &contended] {
+        admin
+            .client
+            .batch_execute(&format!("DROP DATABASE IF EXISTS {database} WITH (FORCE)"))
+            .await?;
+    }
+    close_postgres(admin).await?;
+    Ok(())
 }
 
 /// The attach run continued the 6-block build with the 6 tip blocks and
