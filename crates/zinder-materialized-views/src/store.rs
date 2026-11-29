@@ -629,6 +629,29 @@ pub struct MaterializedViewStore {
     io_mode: RocksDbIoMode,
     resource_gauge_throttle: Arc<ResourceGaugeThrottle>,
     logical_write_bytes: Arc<AtomicU64>,
+    /// Counts the secondary catch-ups that observed a change in whether the
+    /// replay-stop marker is present, so a reader can tell whether its view
+    /// reads spanned one.
+    replay_stop_generation: Arc<AtomicU64>,
+}
+
+/// Whether the replay-stop marker was absent when a reader admitted the views,
+/// and the catch-up generation it saw.
+///
+/// See [`MaterializedViewStore::replay_stop_watch`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MaterializedViewReplayStopWatch {
+    generation: u64,
+    stopped: bool,
+}
+
+impl MaterializedViewReplayStopWatch {
+    /// Returns whether the views were stopped, or the marker unreadable, when
+    /// the watch was taken.
+    #[must_use]
+    pub const fn stopped(self) -> bool {
+        self.stopped
+    }
 }
 
 /// Consistent read view over one `MaterializedViewStore` sequence.
@@ -676,6 +699,29 @@ impl MaterializedViewStoreReadSnapshot<'_> {
             })?
             .map(|payload| decode_materialized_view_state(consumer, &payload))
             .transpose()
+    }
+
+    /// Reads why block replay stopped, from this snapshot, or `None` while
+    /// replay can continue.
+    ///
+    /// A response that reads view rows from this snapshot checks the marker
+    /// here, so the marker and the rows describe one store state.
+    pub fn replay_stop(
+        &self,
+    ) -> Result<Option<MaterializedViewReplayStop>, MaterializedViewStoreError> {
+        let column_family = self
+            .store
+            .column_family(MaterializedViewStoreTable::ConsumerMetadata)?;
+        Ok(self
+            .store
+            .db
+            .get_cf_opt(&column_family, REPLAY_STOP_KEY, &self.read_options())
+            .map_err(|source| MaterializedViewStoreError::Operation {
+                operation: "get",
+                column_family: MaterializedViewStoreColumnFamily::ConsumerMetadata,
+                source,
+            })?
+            .map(|payload| decode_replay_stop(&payload)))
     }
 
     /// Reads a chain-event consumer's persisted cursor from this snapshot.
@@ -1219,6 +1265,7 @@ impl MaterializedViewStore {
             io_mode: bounded_open.io_mode,
             resource_gauge_throttle: Arc::new(ResourceGaugeThrottle::default()),
             logical_write_bytes: Arc::new(AtomicU64::new(0)),
+            replay_stop_generation: Arc::new(AtomicU64::new(0)),
         };
         store.admit_locked_primary(is_fresh_store, manifest_admission)?;
         store.record_rocksdb_properties();
@@ -1322,6 +1369,7 @@ impl MaterializedViewStore {
             io_mode: bounded_open.io_mode,
             resource_gauge_throttle: Arc::new(ResourceGaugeThrottle::default()),
             logical_write_bytes: Arc::new(AtomicU64::new(0)),
+            replay_stop_generation: Arc::new(AtomicU64::new(0)),
         };
         store.admit_open_secondary_store(manifest_admission)?;
         store.record_rocksdb_properties();
@@ -1397,13 +1445,47 @@ impl MaterializedViewStore {
     }
 
     fn catch_up_secondary(&self) -> Result<(), MaterializedViewStoreError> {
-        self.db.try_catch_up_with_primary().map_err(|source| {
+        let stopped_before = !matches!(self.replay_stop(), Ok(None));
+        let caught_up = self.db.try_catch_up_with_primary().map_err(|source| {
             MaterializedViewStoreError::Operation {
                 operation: "try_catch_up_with_primary",
                 column_family: MaterializedViewStoreColumnFamily::ConsumerMetadata,
                 source,
             }
-        })
+        });
+        // A catch-up that observes the marker change, either way, moves the
+        // generation, so a reader whose reads spanned it refuses its response.
+        if stopped_before != !matches!(self.replay_stop(), Ok(None)) {
+            self.replay_stop_generation.fetch_add(1, Ordering::AcqRel);
+        }
+        caught_up
+    }
+
+    /// Admits the views for one response: records whether the replay-stop
+    /// marker is present, or unreadable, and the catch-up generation.
+    ///
+    /// On a secondary the watch waits for an in-progress catch-up, so the
+    /// generation it records covers every state a later read can see. Pass
+    /// it to [`Self::replay_stop_unchanged_since`] after the response's view
+    /// reads.
+    #[must_use]
+    pub fn replay_stop_watch(&self) -> MaterializedViewReplayStopWatch {
+        let _settled = self.is_secondary.then(|| self.catch_up_barrier.read());
+        MaterializedViewReplayStopWatch {
+            generation: self.replay_stop_generation.load(Ordering::Acquire),
+            stopped: !matches!(self.replay_stop(), Ok(None)),
+        }
+    }
+
+    /// Returns whether a response admitted with `watch` read only states in
+    /// which replay was not stopped.
+    ///
+    /// It holds when the watch saw no marker, no secondary catch-up since then
+    /// observed the marker appear or clear, and the marker is still absent.
+    #[must_use]
+    pub fn replay_stop_unchanged_since(&self, watch: MaterializedViewReplayStopWatch) -> bool {
+        let current = self.replay_stop_watch();
+        !watch.stopped && current == watch
     }
 
     /// Flushes the write-ahead log to disk so every prior write is durable.
@@ -3735,6 +3817,38 @@ mod tests {
             Err(MaterializedViewStoreError::Open { .. })
         ));
         assert_eq!(std::fs::read_dir(tempdir.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_secondary_catch_up_that_brings_in_the_stop_marker_invalidates_an_earlier_watch()
+    -> Result<()> {
+        let directory = tempdir()?;
+        let primary_path = directory.path().join("primary");
+        let primary =
+            MaterializedViewStore::open(&primary_path, MaterializedViewStoreOptions::default())?;
+        let secondary = MaterializedViewStore::open_secondary(
+            &primary_path,
+            directory.path().join("secondary"),
+            MaterializedViewStoreOptions::default(),
+        )?;
+
+        let quiet = secondary.replay_stop_watch();
+        secondary.try_catch_up()?;
+        assert!(
+            secondary.replay_stop_unchanged_since(quiet),
+            "a catch-up with no marker change keeps the watch valid"
+        );
+
+        let admitted = secondary.replay_stop_watch();
+        assert!(!admitted.stopped());
+        primary.record_replay_stop(MaterializedViewReplayStop::TransitionReplaced)?;
+        secondary.try_catch_up()?;
+        assert!(
+            !secondary.replay_stop_unchanged_since(admitted),
+            "rows read after this catch-up may belong to a stopped view"
+        );
+        assert!(secondary.replay_stop_watch().stopped());
         Ok(())
     }
 

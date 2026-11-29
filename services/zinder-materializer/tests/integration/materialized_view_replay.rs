@@ -68,6 +68,7 @@ const REORG_WINDOW_BLOCKS: u32 = 2;
 const UNCURSORED_HEAD_REPLACED_EVENT: &str = "materialized_view_replay_uncursored_head_replaced";
 const CURSOR_EXPIRED_EVENT: &str = "materialized_view_replay_cursor_expired";
 const TRANSITION_RESUMED_EVENT: &str = "materialized_view_transition_resumed";
+const TRANSITION_CONTINUED_EVENT: &str = "materialized_view_transition_continued";
 const RANKING_ACTIVATED_EVENT: &str = "transparent_address_ranking_activated";
 const RANKING_JOINED_REPLAY_EVENT: &str = "transparent_address_ranking_joined_replay";
 
@@ -248,6 +249,45 @@ async fn a_second_reorg_over_an_interrupted_transition_stops_replay_before_expir
         rows,
         "a stopped transition writes no block-derived rows"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_expired_cursor_rebuild_interrupted_partway_continues_toward_a_newer_fence()
+-> Result<(), Box<dyn Error>> {
+    let mut harness = CanonicalHarness::baseline().await?;
+    let (_directory, view) = view_store()?;
+    harness.tailer(&view).catch_up()?;
+    harness.follow_to_tip().await?;
+    harness.prune_events_to_fence()?;
+    harness.write_first_page_of_synthetic_rebuild(&view, BlockHeight::new(3))?;
+    let recorded = view
+        .chain_event_transition()?
+        .ok_or("the interrupted rebuild must record its progress")?;
+    harness.reorg_to(5, CHAIN_TIP_HEIGHT, 0).await?;
+
+    let capture = LogCapture::install_for_target("zinder::materializer");
+    harness.tailer(&view).catch_up()?;
+
+    assert!(
+        capture.any(|event| event.field("event") == Some(TRANSITION_CONTINUED_EVENT)),
+        "the synthetic rebuild must continue the recorded transition toward the newer fence"
+    );
+    assert_eq!(recorded.next_height, BlockHeight::new(4));
+    assert_eq!(view.chain_event_transition()?, None);
+    assert_eq!(view.replay_stop()?, None);
+    let (_rebuilt_directory, rebuilt) = view_store()?;
+    harness.tailer(&rebuilt).catch_up()?;
+    assert_eq!(block_summary_hashes(&view, 5)?, harness.canonical_hashes(5));
+    for definition in bundled_materialized_view_consumer_definitions() {
+        for &column_family in definition.schema.column_families {
+            assert_eq!(
+                view_rows(&view, column_family)?,
+                view_rows(&rebuilt, column_family)?,
+                "{column_family} must match a fresh store at the newer fence"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1365,6 +1405,75 @@ impl CanonicalHarness {
             ChainEventWriteProgress::Partial(&progress),
         )?;
         Ok(first_page.end)
+    }
+
+    /// Writes the first page of a synthetic rebuild toward the current fence,
+    /// through `page_end`, exactly as an interrupted expired-cursor recovery
+    /// leaves it.
+    fn write_first_page_of_synthetic_rebuild(
+        &self,
+        view: &MaterializedViewStore,
+        page_end: BlockHeight,
+    ) -> Result<(), Box<dyn Error>> {
+        self.canonical.write().try_catch_up()?;
+        let canonical = self.canonical.read();
+        let epoch = canonical.chain_epoch()?;
+        let fence_sequence = canonical.event_fence().chain_event_sequence();
+        let first = view
+            .last_materialized_height_ascending(
+                zinder_materialized_views::TRANSPARENT_OUTPOINT_SPEND_INDEX_COLUMN_FAMILY,
+            )?
+            .and_then(BlockHeight::next)
+            .ok_or("the view must hold the baseline")?;
+        let page = BlockHeightRange::inclusive(first, page_end);
+        let contexts = CanonicalBlockContextReader::new(&canonical, &self.activations)
+            .read_block_commit_contexts(page)?;
+        drop(canonical);
+        let survivor_hash = contexts
+            .get(&page_end)
+            .ok_or("the page must hydrate its last block")?
+            .block_hash;
+        let chain_cursor = zinder_store::CanonicalEventCursor::at(fence_sequence)?.as_bytes();
+        let event = ChainEvent::ChainCommitted {
+            committed: ChainEpochCommitted {
+                chain_epoch: epoch,
+                block_range: page,
+            },
+        };
+        let progress = MaterializedViewTransitionProgress {
+            target: MaterializedViewTransitionTarget {
+                tip: BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash),
+                settled_tip: BlockId::new(epoch.settled_tip_height, epoch.settled_tip_hash),
+                chain_cursor: chain_cursor.to_vec(),
+            },
+            phase: MaterializedViewTransitionPhase::Apply,
+            surviving_tip: BlockId::new(page_end, survivor_hash),
+            next_height: page_end.next().ok_or("height overflow")?,
+            dirty_from_height: first,
+            reverted: false,
+        };
+        let mut constructed = replaying_block_consumers(view)?;
+        let mut block_consumers: Vec<&mut dyn BlockKeyedConsumer> = constructed
+            .iter_mut()
+            .map(|consumer| consumer.as_mut() as &mut dyn BlockKeyedConsumer)
+            .collect();
+        let mut event_consumers: [&mut dyn MaterializedViewConsumer; 0] = [];
+        view.write_chain_event_page(
+            ChainEventDispatchConsumers {
+                block_consumers: &mut block_consumers,
+                event_consumers: &mut event_consumers,
+            },
+            ChainEventDispatchInputs {
+                chain_epoch: epoch,
+                chain_event: &event,
+                chain_cursor: &chain_cursor,
+                event_sequence: fence_sequence,
+                settled_tip_height: epoch.settled_tip_height,
+            },
+            &contexts,
+            ChainEventWriteProgress::Partial(&progress),
+        )?;
+        Ok(())
     }
 
     /// Prunes every retained transition below the current fence, expiring any

@@ -33,6 +33,9 @@ const STORE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const STORE_PROBE_ATTEMPTS: u8 = 3;
 const STEADY_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(20);
+/// Longest the Explorer waits for a view store before it starts serving only
+/// its canonical methods, as it does when it refuses a store.
+const VIEW_STORE_SETTLE_TIMEOUT: Duration = Duration::from_secs(120);
 #[cfg(target_os = "linux")]
 const SUPERVISOR_PID_ENV: &str = "_ZINDER_SUPERVISOR_PID";
 
@@ -99,10 +102,11 @@ enum StartupGate {
         control_addr: SocketAddr,
     },
     ProjectorReady,
-    /// The view store exists, or the supervised materializer exited and was
-    /// dropped.
+    /// The view store exists, the supervised materializer exited and was
+    /// dropped, or the wait reached its bound.
     ViewStoreSettled {
         view_store_path: PathBuf,
+        wait_until: tokio::time::Instant,
     },
     TcpEndpoint {
         addr: SocketAddr,
@@ -250,6 +254,18 @@ async fn start_children(
         wait_for_gate(managed, &gate_before, shared_ops, cancel).await?;
         if cancel.is_cancelled() {
             return Ok(());
+        }
+        if let StartupGate::ViewStoreSettled {
+            view_store_path, ..
+        } = &gate_before
+            && !view_store_path.join("CURRENT").exists()
+        {
+            tracing::warn!(
+                target: "zinder::supervisor",
+                role = role.label(),
+                view_store_path = %view_store_path.display(),
+                "starting the Explorer without a view store; it serves only canonical methods until it restarts over built views"
+            );
         }
         // Linux ties parent-death signals to the spawning thread. Spawn on the main thread.
         let child = spawn_role_process(exe_path, &managed[idx])?;
@@ -490,14 +506,17 @@ fn startup_gate_after(role: ServiceRole, plan: &SupervisionPlan) -> StartupGate 
 /// Returns what must hold before `role` spawns.
 ///
 /// Only the Explorer waits on view work: it opens the view store once, at
-/// startup, so it waits until the store exists or a supervised materializer
-/// has exited, and then serves its canonical methods if the store is absent
-/// or refused. Wallet roles never wait on view work.
+/// startup, so it waits until the store exists, a supervised materializer has
+/// exited, or [`VIEW_STORE_SETTLE_TIMEOUT`] passes, and then serves its
+/// canonical methods if the store is absent or refused. The bound matters
+/// under `--readers-only`, where no supervised materializer can exit. Wallet
+/// roles never wait on view work.
 fn startup_gate_before(role: ServiceRole, canonical_path: &Path) -> StartupGate {
     if role == ServiceRole::Explorer {
         StartupGate::ViewStoreSettled {
             view_store_path: canonical_path
                 .join(zinder_materialized_views::MATERIALIZED_VIEW_STORE_SUBDIR),
+            wait_until: tokio::time::Instant::now() + VIEW_STORE_SETTLE_TIMEOUT,
         }
     } else {
         StartupGate::None
@@ -545,8 +564,12 @@ async fn gate_satisfied<'a>(
         StartupGate::ProjectorReady => {
             snapshots.any(|snapshot| snapshot.role_kind == ServiceRole::Projector && snapshot.ready)
         }
-        StartupGate::ViewStoreSettled { view_store_path } => {
+        StartupGate::ViewStoreSettled {
+            view_store_path,
+            wait_until,
+        } => {
             view_store_path.join("CURRENT").exists()
+                || tokio::time::Instant::now() >= *wait_until
                 || snapshots.any(|snapshot| {
                     snapshot.role_kind == ServiceRole::Materializer && snapshot.state == "exited"
                 })
@@ -909,6 +932,7 @@ mod tests {
         let view_store_path = directory.path().join("materialized-views");
         let gate = StartupGate::ViewStoreSettled {
             view_store_path: view_store_path.clone(),
+            wait_until: tokio::time::Instant::now() + Duration::from_secs(600),
         };
         let mut materializer = RoleOpsSnapshot::starting(ServiceRole::Materializer, false, None);
         let projector = RoleOpsSnapshot::starting(ServiceRole::Projector, true, None);
@@ -924,13 +948,33 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn a_readers_only_explorer_stops_waiting_for_a_view_store_at_the_bound() {
+        let directory = std::env::temp_dir().join("zinder-view-store-that-never-appears");
+        let pending = StartupGate::ViewStoreSettled {
+            view_store_path: directory.clone(),
+            wait_until: tokio::time::Instant::now() + Duration::from_secs(600),
+        };
+        let expired = StartupGate::ViewStoreSettled {
+            view_store_path: directory,
+            wait_until: tokio::time::Instant::now(),
+        };
+        let query = RoleOpsSnapshot::starting(ServiceRole::Query, true, None);
+
+        assert!(!gate_satisfied(&pending, [&query].into_iter()).await);
+        assert!(
+            gate_satisfied(&expired, [&query].into_iter()).await,
+            "with no materializer to exit, the bound must release the Explorer"
+        );
+    }
+
     #[test]
     fn nothing_but_the_explorer_waits_on_view_work() {
         let canonical_path = Path::new("canonical");
         assert!(role_is_optional(ServiceRole::Materializer));
         assert!(matches!(
             startup_gate_before(ServiceRole::Explorer, canonical_path),
-            StartupGate::ViewStoreSettled { ref view_store_path }
+            StartupGate::ViewStoreSettled { ref view_store_path, .. }
                 if view_store_path == &canonical_path.join("materialized-views")
         ));
         for role in [

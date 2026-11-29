@@ -82,6 +82,8 @@ pub(crate) enum TransactionHistoryMaterializedViewReadError {
     Omitted,
     #[error("transaction-history materialized view has not recorded a durable position")]
     Materializing,
+    #[error("transaction-history materialized view is not current: {0}")]
+    Stopped(String),
     #[error("transaction-history materialized-view storage read failed: {0}")]
     Storage(#[source] MaterializedViewStoreError),
     #[error("transaction-history materialized-view request failed: {0}")]
@@ -98,6 +100,10 @@ impl TransactionHistoryMaterializedViewReadError {
             Self::Materializing => ExplorerError::unsatisfied_precondition(
                 "transaction-history materialized-view state is not available",
             )
+            .into(),
+            Self::Stopped(reason) => ExplorerError::upstream_unreachable(format!(
+                "TransactionHistory is unavailable because {reason}"
+            ))
             .into(),
             Self::Storage(error) => ExplorerError::internal(error.to_string()).into(),
             Self::Request(status) => status,
@@ -147,6 +153,21 @@ impl TransactionHistoryMaterializedViewReadApi for TransactionHistoryMaterialize
         self.store
             .try_catch_up()
             .map_err(TransactionHistoryMaterializedViewReadError::Storage)?;
+        match self.store.replay_stop() {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                return Err(TransactionHistoryMaterializedViewReadError::Stopped(
+                    "materialized-view replay stopped on an interrupted transition; the operator \
+                     must rebuild the views"
+                        .to_owned(),
+                ));
+            }
+            Err(error) => {
+                return Err(TransactionHistoryMaterializedViewReadError::Stopped(
+                    format!("the materialized-view replay state could not be read: {error}"),
+                ));
+            }
+        }
         let state = self
             .store
             .consumer_state(TRANSACTION_HISTORY_CONSUMER_NAME)
@@ -335,6 +356,7 @@ fn read_transaction_history_snapshot(
     request: &TransactionHistorySnapshotRequest,
 ) -> Result<TransactionHistorySnapshotRead, Status> {
     let snapshot = materialized_view_store.read_snapshot();
+    super::error::require_current_views(&snapshot, "TransactionHistory")?;
     let materialized_view_state = snapshot
         .consumer_state(TRANSACTION_HISTORY_CONSUMER_NAME)
         .map_err(|error| ExplorerError::internal(error.to_string()))?

@@ -66,6 +66,17 @@ cache to that limit even when RocksDB uses direct I/O. If the admitted corpus
 exceeds the budget sampled at open, Zinder logs a warning and requests
 disabled speculative readahead and drop-behind of consumed payload pages.
 
+Under the `explorer` preset, `zinder index` runs `zinder-materializer` in the
+same container and memory limit as ingest and the projector. At startup the
+materializer sets its own Linux `oom_score_adj` to 1000, so the kernel's
+out-of-memory killer picks it before any other process in that container;
+the supervisor then drops it and the other roles keep running. Raising the
+score needs no privilege. Where the host forbids the write, such as a
+read-only `/proc`, the materializer logs `materializer_oom_score_unchanged`
+and keeps the kernel's default choice. The score does not cap the
+materializer's memory; run it as its own service with its own limit, as the
+native systemd units do, to contain it.
+
 ### Testnet and Regtest baselines
 
 | Network | Suggested container memory (`zinder-index` / `zinder-serve`) | First sync notes |

@@ -181,6 +181,7 @@ fn read_address_at_block(
     scan: &ActivityScanParameters<'_>,
 ) -> Result<AddressReadAtBlock, Status> {
     let snapshot = materialized_view_store.read_snapshot();
+    super::error::require_current_views(&snapshot, "TransparentAddressActivity")?;
     let summary_at_block = TransparentAddressRankingConsumer::summary_at_block(
         &snapshot,
         resolved_address.script_hash,

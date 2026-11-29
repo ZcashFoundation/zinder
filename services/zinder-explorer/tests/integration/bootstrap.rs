@@ -310,6 +310,16 @@ async fn a_replay_stop_marker_withdraws_the_block_views() -> Result<()> {
         .err()
         .ok_or_else(|| eyre!("a stopped view must not be served as current"))?;
     assert_eq!(withdrawn.code(), tonic::Code::Unavailable);
+    let history = client
+        .transaction_history(zinder_proto::v1::explorer::TransactionHistoryRequest::default())
+        .await
+        .err()
+        .ok_or_else(|| eyre!("a stopped transaction history must not be served"))?;
+    assert_eq!(
+        history.code(),
+        tonic::Code::Unavailable,
+        "the transaction-history reader must honor the replay-stop marker: {history:?}"
+    );
     let server_info = client.server_info(ServerInfoRequest {}).await?.into_inner();
     let capabilities = server_info
         .info

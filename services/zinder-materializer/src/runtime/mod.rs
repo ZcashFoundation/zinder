@@ -426,24 +426,41 @@ async fn await_view_workers(
 
 /// Highest Linux `oom_score_adj`: the kernel's out-of-memory killer picks this
 /// process before any other in the same memory cgroup.
-#[cfg(target_os = "linux")]
 const MATERIALIZER_OOM_SCORE_ADJ: &str = "1000";
+
+/// Linux path through which a process sets its own out-of-memory score.
+#[cfg(target_os = "linux")]
+const OWN_OOM_SCORE_ADJ_PATH: &str = "/proc/self/oom_score_adj";
 
 /// Makes the materializer the first process the out-of-memory killer picks.
 ///
 /// Under a unified supervisor the roles share one container memory limit.
-/// Raising the score never needs privileges, and it keeps an out-of-memory
-/// kill on the optional view writer instead of ingest or wallet serving.
+/// Raising the score needs no privilege, and it keeps an out-of-memory kill on
+/// the optional view writer instead of ingest or wallet serving. Where the
+/// host forbids the write, the materializer logs it and keeps the default
+/// score; nothing else changes.
 fn prefer_materializer_as_oom_victim() {
     #[cfg(target_os = "linux")]
-    if let Err(error) = std::fs::write("/proc/self/oom_score_adj", MATERIALIZER_OOM_SCORE_ADJ) {
+    if let Err(error) = write_oom_score_adj(std::path::Path::new(OWN_OOM_SCORE_ADJ_PATH)) {
         tracing::warn!(
             target: "zinder::materializer",
             event = "materializer_oom_score_unchanged",
             error = %error,
-            "could not raise the materializer's out-of-memory score; it shares the kernel's default victim choice"
+            "could not raise the materializer's out-of-memory score; it keeps the kernel's default victim choice"
         );
     }
+}
+
+/// Writes [`MATERIALIZER_OOM_SCORE_ADJ`] to an `oom_score_adj` file.
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(
+        dead_code,
+        reason = "only Linux exposes oom_score_adj; the test covers the write"
+    )
+)]
+fn write_oom_score_adj(path: &std::path::Path) -> std::io::Result<()> {
+    std::fs::write(path, MATERIALIZER_OOM_SCORE_ADJ)
 }
 
 /// Retries the canonical secondary open until the writer publishes a READY
@@ -602,4 +619,31 @@ fn emit_runtime_error(error: &MaterializerRunError) -> ExitCode {
         "materialized-view writer run failed"
     );
     ExitCode::FAILURE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MATERIALIZER_OOM_SCORE_ADJ, write_oom_score_adj};
+
+    #[test]
+    fn the_oom_score_write_sets_the_highest_adjustment() -> std::io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("oom_score_adj");
+        std::fs::write(&path, "0")?;
+
+        write_oom_score_adj(&path)?;
+
+        assert_eq!(std::fs::read_to_string(&path)?, MATERIALIZER_OOM_SCORE_ADJ);
+        Ok(())
+    }
+
+    #[test]
+    fn a_forbidden_oom_score_write_reports_an_error_instead_of_failing_startup()
+    -> std::io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let unwritable = directory.path().join("missing").join("oom_score_adj");
+
+        assert!(write_oom_score_adj(&unwritable).is_err());
+        Ok(())
+    }
 }
