@@ -296,10 +296,20 @@ the store as FENCED, with the fence in its control record.
 Settlement is monotonic, so a fence never moves after it is attested. A
 canonical tip that advances while the build runs leaves the fence unchanged,
 and the check before publication passes. A canonical store whose prefix at the
-fence differs, such as a rebuilt one, fails that check, and the build publishes
-nothing. Every later open of a FENCED store repeats the check against the
-canonical store it is given. A FENCED store does not cover the canonical tip,
-so READY, following, and query opens refuse it with `StoreFenced`.
+fence differs, such as a rebuilt one, fails that check with
+`SettledFenceMismatch`, and the build publishes nothing. A canonical view that
+has not settled through the fence yet fails with `SettledFenceNotYetSettled`
+instead, because it may still catch up. The build checks the canonical view
+the caller passes, so a caller that builds from a pinned secondary checks the
+current writer itself. Every later open of a FENCED store repeats the check
+against the canonical store it is given.
+
+A FENCED store records no canonical epoch or chain event, so no reader can pair
+it with a canonical view. It stays FENCED even when its fence equals the
+canonical visible tip, as it can right after canonical publication, when the
+settled and visible tips are the same block. READY, following, query, and
+recovery opens refuse it with `StoreFenced`, and the readiness probe reports it
+as fenced rather than ready.
 
 **Advancing a FENCED store.** A FENCED store advances in atomic steps of at
 most 4,096 blocks. Each step checks that the canonical store still attests the

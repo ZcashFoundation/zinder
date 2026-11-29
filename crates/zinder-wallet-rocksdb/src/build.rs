@@ -71,7 +71,7 @@ pub trait WalletProjectionReplaySource {
     /// Returns a `Sync` slice source for concurrent height-chunk canonical
     /// replay scanning, or `None` to fall back to [`Self::wallet_projection_scan`].
     ///
-    /// Settled-fence builds require a slice source.
+    /// Settled-fence builds require a slice source and fail without one.
     fn wallet_projection_slice_source(&self) -> Option<CanonicalReplaySliceSource<'_>> {
         None
     }
@@ -79,7 +79,11 @@ pub trait WalletProjectionReplaySource {
     /// Returns the authenticated sequence checkpoint through one settled height.
     ///
     /// Implementations derive it from the canonical store's persisted settled
-    /// checkpoints, never from rows the wallet has already read.
+    /// checkpoints, never from rows the wallet has already read. This method
+    /// has no default, so every implementor must provide it, including one
+    /// that serves only READY builds; such an implementor may return
+    /// [`CanonicalStoreError::SettledPrefixUnavailable`] for every height,
+    /// which refuses settled-fence builds against it.
     fn wallet_projection_settled_prefix(
         &self,
         height: BlockHeight,
@@ -254,6 +258,9 @@ impl WalletProjectionReplaySource for RocksDbCanonicalSecondary {
 /// attests that settled prefix, so a canonical tip that advanced during the
 /// build passes. A mismatch rejects publication before the wallet control
 /// record changes.
+///
+/// The check reads only `canonical_store`. When that is a pinned secondary,
+/// it proves the fence against the pinned view, not the current writer.
 pub fn validate_wallet_projection_pre_promotion_fence<Source>(
     canonical_store: &Source,
     lease: WalletProjectionBuildLease,
@@ -869,8 +876,20 @@ where
 /// `fence_height` must be at or below the canonical settled tip. The canonical
 /// store authenticates the prefix through that height from its persisted
 /// settled checkpoints, and the build publishes a FENCED store: complete
-/// through the fence, refused by every READY and query open, and able to
-/// advance to a later fence. The target path must not exist.
+/// through the fence but with no canonical epoch or chain event, so READY,
+/// following, query, and recovery opens refuse it. The target path must not
+/// exist.
+///
+/// The build attests the fence against `canonical_store` alone, both before
+/// it starts and before it publishes. A caller that passes a pinned canonical
+/// secondary gets a fence attested by that pinned view, even if the
+/// configured canonical store is replaced while the build runs. Admission
+/// against the current canonical writer belongs to the caller, from the
+/// [`WalletBuildLeasePhase::BeforePromotion`] heartbeat of
+/// [`build_wallet_at_settled_fence_with_lease_and_heartbeat`]. Every later
+/// [`RocksDbWalletFencedStore::open`] attests the fence again against the
+/// canonical store it is given, so a fence the current store does not attest
+/// is refused there.
 pub fn build_wallet_at_settled_fence<Source>(
     canonical_store: &Source,
     wallet_path: impl AsRef<Path>,
@@ -977,6 +996,9 @@ where
 /// height from its persisted settled checkpoints. A canonical tip that
 /// advanced since the fence was recorded passes. A rebuilt or replaced
 /// canonical history fails with [`RocksDbWalletError::SettledFenceMismatch`].
+/// A canonical view that has not settled through the fence yet fails with
+/// [`RocksDbWalletError::SettledFenceNotYetSettled`] and may pass after it
+/// catches up.
 pub fn validate_wallet_settled_fence<Source>(
     canonical_store: &Source,
     network: Network,
@@ -1007,9 +1029,23 @@ where
     let checkpoint = match canonical_store.wallet_projection_settled_prefix(fence.through().height)
     {
         Ok(checkpoint) => checkpoint,
-        Err(CanonicalStoreError::SettledPrefixUnavailable { .. }) => {
-            return Err(RocksDbWalletError::SettledFenceMismatch {
-                fence_height: fence.through().height.value(),
+        Err(CanonicalStoreError::SettledPrefixUnavailable {
+            first_retained_height,
+            settled_tip_height,
+            ..
+        }) => {
+            // Only a fence below the retained history proves a different
+            // canonical store; a view that has not settled through it may
+            // still catch up.
+            return Err(if fence.through().height < first_retained_height {
+                RocksDbWalletError::SettledFenceMismatch {
+                    fence_height: fence.through().height.value(),
+                }
+            } else {
+                RocksDbWalletError::SettledFenceNotYetSettled {
+                    fence_height: fence.through().height.value(),
+                    canonical_settled_height: settled_tip_height.value(),
+                }
             });
         }
         Err(source) => return Err(RocksDbWalletError::CanonicalReplay { source }),
