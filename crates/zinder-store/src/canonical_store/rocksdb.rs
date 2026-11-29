@@ -1689,7 +1689,10 @@ mod tests {
         CanonicalLiveAppend, CanonicalReorgPolicy, CanonicalStoreBuildPlan,
         CanonicalStoreRequirements, RocksDbCanonicalBuilder, RocksDbCanonicalSecondary,
         RocksDbOpenResources, SharedBlockCache,
-        canonical_store::live_replacement_tests::{published_store, replacement_block},
+        canonical_store::{
+            live_replacement_tests::{published_store, replacement_block},
+            stored_set_tests::STORED_SET_COMPOSITIONS,
+        },
     };
 
     /// A canonical secondary may share its block cache with other secondaries
@@ -1796,7 +1799,7 @@ mod tests {
             "tree_state_checkpoint",
         ];
         expected.sort_unstable();
-        for retention in [RawBlobRetention::None, RawBlobRetention::All] {
+        for retention in STORED_SET_COMPOSITIONS {
             let path = temporary.path().join(format!("{retention}"));
             let build_plan = CanonicalStoreBuildPlan::complete(
                 &activations,
@@ -1967,43 +1970,174 @@ mod tests {
         Ok(())
     }
 
+    /// The 15 column families of the retired Schema v1 canonical store.
+    const SCHEMA_V1_COLUMN_FAMILIES: [&str; 15] = [
+        "block_header",
+        "block_hash_index",
+        "block_replay",
+        "daily_value_pool_balance",
+        "transaction_location",
+        "compact_block",
+        "tree_state_checkpoint",
+        "block_final_note_commitment_roots",
+        "subtree_root",
+        "chain_epoch",
+        "chain_event",
+        "mempool_event",
+        "displaced_block_facts",
+        "block_blob",
+        "transaction_blob",
+    ];
+    const SCHEMA_V1_ROW_KEY: &[u8] = b"v1-compact-block";
+    const SCHEMA_V1_ROW: &[u8] = b"v1-compact-block-bytes";
+
+    #[test]
+    fn schema_v1_store_is_refused_by_every_v2_open_path_without_mutation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let path = temporary.path().join("schema-v1");
+        let mut v1_control = CANONICAL_STORE_IDENTITY.as_bytes().to_vec();
+        v1_control.extend_from_slice(&1_u16.to_le_bytes());
+        v1_control.extend_from_slice(&[0x5a; 8]);
+        let mut options = Options::default();
+        options.create_if_missing(true);
+        options.create_missing_column_families(true);
+        let descriptors = SCHEMA_V1_COLUMN_FAMILIES
+            .into_iter()
+            .map(|name| ColumnFamilyDescriptor::new(name, Options::default()));
+        let db = DB::open_cf_descriptors(&options, &path, descriptors)?;
+        db.put(STORE_CONTROL_KEY, &v1_control)?;
+        let compact_blocks = db
+            .cf_handle("compact_block")
+            .ok_or("the v1 compact_block family must exist")?;
+        db.put_cf(&compact_blocks, SCHEMA_V1_ROW_KEY, SCHEMA_V1_ROW)?;
+        drop(compact_blocks);
+        drop(db);
+        let before = schema_v1_state(&path)?;
+        assert_eq!(
+            before.column_families.len(),
+            SCHEMA_V1_COLUMN_FAMILIES.len() + 1
+        );
+        assert_eq!(before.compact_block_row.as_deref(), Some(SCHEMA_V1_ROW));
+
+        let activations =
+            crate::canonical_store::test_network_upgrade_activations(Network::ZcashTestnet)?;
+        let reorg_policy = CanonicalReorgPolicy::new(100)?;
+        for retention in STORED_SET_COMPOSITIONS {
+            let refusals = [
+                (
+                    "writer",
+                    RocksDbCanonicalStore::open_ready(
+                        &path,
+                        &activations,
+                        retention,
+                        reorg_policy,
+                        RocksDbResourceBudget::for_local_tests(),
+                    )
+                    .err(),
+                ),
+                (
+                    "secondary",
+                    RocksDbCanonicalSecondary::open_ready(
+                        &path,
+                        temporary.path().join(format!("secondary-{retention}")),
+                        &activations,
+                        CanonicalStoreRequirements::for_blob_retention(retention),
+                        reorg_policy,
+                        RocksDbResourceBudget::for_local_tests(),
+                    )
+                    .err(),
+                ),
+                (
+                    "ready summary",
+                    RocksDbCanonicalStore::read_ready_summary(&path).err(),
+                ),
+            ];
+            for (open_path, refusal) in refusals {
+                let refusal =
+                    refusal.ok_or_else(|| format!("{open_path} must refuse a Schema v1 store"))?;
+                assert!(
+                    matches!(
+                        &refusal,
+                        CanonicalStoreError::AdmissionRefused { reason, .. }
+                            if reason.contains("do not exactly match required canonical set")
+                                && reason.contains("compact_block")
+                    ),
+                    "{open_path} / {retention}: {refusal:?}"
+                );
+                assert_eq!(
+                    schema_v1_state(&path)?,
+                    before,
+                    "{open_path} / {retention} mutated the Schema v1 store"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Column families, the control row, and the v1 compact-block row of a
+    /// Schema v1 store, read without opening it for writes.
+    #[derive(Debug, Eq, PartialEq)]
+    struct SchemaV1State {
+        column_families: Vec<String>,
+        control: Option<Vec<u8>>,
+        compact_block_row: Option<Vec<u8>>,
+    }
+
+    fn schema_v1_state(path: &Path) -> Result<SchemaV1State, Box<dyn std::error::Error>> {
+        let column_families = DB::list_cf(&Options::default(), path)?;
+        let db = DB::open_cf_for_read_only(&Options::default(), path, &column_families, false)?;
+        let compact_blocks = db
+            .cf_handle("compact_block")
+            .ok_or("the v1 compact_block family must exist")?;
+        Ok(SchemaV1State {
+            control: db.get(STORE_CONTROL_KEY)?,
+            compact_block_row: db.get_cf(&compact_blocks, SCHEMA_V1_ROW_KEY)?,
+            column_families,
+        })
+    }
+
     #[test]
     fn another_schema_version_is_refused_without_rewriting_control()
     -> Result<(), Box<dyn std::error::Error>> {
         let temporary = TempDir::new()?;
-        let path = temporary.path().join("wrong-schema-version");
-        let store = RocksDbCanonicalBuilder::create_fresh(
-            &path,
-            complete_build_plan()?,
-            RocksDbResourceBudget::for_local_tests(),
-        )?;
-        drop(store);
+        for retention in STORED_SET_COMPOSITIONS {
+            let path = temporary
+                .path()
+                .join(format!("wrong-schema-version-{retention}"));
+            let store = RocksDbCanonicalBuilder::create_fresh(
+                &path,
+                complete_build_plan_with_retention(retention)?,
+                RocksDbResourceBudget::for_local_tests(),
+            )?;
+            drop(store);
 
-        let column_families = DB::list_cf(&Options::default(), &path)?;
-        let db = DB::open_cf(&Options::default(), &path, &column_families)?;
-        let mut control = db.get(STORE_CONTROL_KEY)?.ok_or("control should exist")?;
-        let schema_version_start = CANONICAL_STORE_IDENTITY.len();
-        control[schema_version_start..schema_version_start + 2]
-            .copy_from_slice(&7_u16.to_le_bytes());
-        db.put(STORE_CONTROL_KEY, &control)?;
-        drop(db);
+            let column_families = DB::list_cf(&Options::default(), &path)?;
+            let db = DB::open_cf(&Options::default(), &path, &column_families)?;
+            let mut control = db.get(STORE_CONTROL_KEY)?.ok_or("control should exist")?;
+            let schema_version_start = CANONICAL_STORE_IDENTITY.len();
+            control[schema_version_start..schema_version_start + 2]
+                .copy_from_slice(&7_u16.to_le_bytes());
+            db.put(STORE_CONTROL_KEY, &control)?;
+            drop(db);
 
-        let error = RocksDbCanonicalStore::open_ready(
-            &path,
-            &crate::canonical_store::test_network_upgrade_activations(Network::ZcashTestnet)?,
-            RawBlobRetention::All,
-            CanonicalReorgPolicy::new(100)?,
-            RocksDbResourceBudget::for_local_tests(),
-        )
-        .err()
-        .ok_or("another schema version should be rejected")?;
-        assert!(
-            error
-                .to_string()
-                .contains("schema version 7 does not equal required version 2"),
-            "{error}"
-        );
-        assert_eq!(read_control(&path)?, control);
+            let error = RocksDbCanonicalStore::open_ready(
+                &path,
+                &crate::canonical_store::test_network_upgrade_activations(Network::ZcashTestnet)?,
+                retention,
+                CanonicalReorgPolicy::new(100)?,
+                RocksDbResourceBudget::for_local_tests(),
+            )
+            .err()
+            .ok_or("another schema version should be rejected")?;
+            assert!(
+                error
+                    .to_string()
+                    .contains("schema version 7 does not equal required version 2"),
+                "{retention}: {error}"
+            );
+            assert_eq!(read_control(&path)?, control, "{retention}");
+        }
         Ok(())
     }
 
@@ -2011,42 +2145,46 @@ mod tests {
     fn ready_open_does_not_recreate_a_missing_required_family()
     -> Result<(), Box<dyn std::error::Error>> {
         let temporary = TempDir::new()?;
-        let path = temporary.path().join("missing-family");
-        let store = RocksDbCanonicalBuilder::create_fresh(
-            &path,
-            complete_build_plan()?,
-            RocksDbResourceBudget::for_local_tests(),
-        )?;
-        drop(store);
+        for retention in STORED_SET_COMPOSITIONS {
+            let path = temporary.path().join(format!("missing-family-{retention}"));
+            let store = RocksDbCanonicalBuilder::create_fresh(
+                &path,
+                complete_build_plan_with_retention(retention)?,
+                RocksDbResourceBudget::for_local_tests(),
+            )?;
+            drop(store);
 
-        let column_families = DB::list_cf(&Options::default(), &path)?;
-        let db = DB::open_cf(&Options::default(), &path, &column_families)?;
-        db.drop_cf(LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY)?;
-        drop(db);
-        let families_without_raw_blocks = DB::list_cf(&Options::default(), &path)?;
+            let column_families = DB::list_cf(&Options::default(), &path)?;
+            let db = DB::open_cf(&Options::default(), &path, &column_families)?;
+            db.drop_cf(LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY)?;
+            drop(db);
+            let families_without_raw_blocks = DB::list_cf(&Options::default(), &path)?;
 
-        let error = RocksDbCanonicalStore::open_ready(
-            &path,
-            &crate::canonical_store::test_network_upgrade_activations(Network::ZcashTestnet)?,
-            RawBlobRetention::All,
-            CanonicalReorgPolicy::new(100)?,
-            RocksDbResourceBudget::for_local_tests(),
-        )
-        .err()
-        .ok_or("missing required family should be rejected")?;
-        assert!(matches!(
-            error,
-            CanonicalStoreError::AdmissionRefused { .. }
-        ));
-        assert_eq!(
-            DB::list_cf(&Options::default(), &path)?,
-            families_without_raw_blocks
-        );
-        assert!(
-            !families_without_raw_blocks
-                .iter()
-                .any(|family| family == LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY)
-        );
+            let error = RocksDbCanonicalStore::open_ready(
+                &path,
+                &crate::canonical_store::test_network_upgrade_activations(Network::ZcashTestnet)?,
+                retention,
+                CanonicalReorgPolicy::new(100)?,
+                RocksDbResourceBudget::for_local_tests(),
+            )
+            .err()
+            .ok_or("missing required family should be rejected")?;
+            assert!(
+                matches!(error, CanonicalStoreError::AdmissionRefused { .. }),
+                "{retention}: {error:?}"
+            );
+            assert_eq!(
+                DB::list_cf(&Options::default(), &path)?,
+                families_without_raw_blocks,
+                "{retention}"
+            );
+            assert!(
+                !families_without_raw_blocks
+                    .iter()
+                    .any(|family| family == LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY),
+                "{retention}"
+            );
+        }
         Ok(())
     }
 
@@ -2114,13 +2252,19 @@ mod tests {
     }
 
     fn complete_build_plan() -> Result<CanonicalStoreBuildPlan, Box<dyn std::error::Error>> {
+        complete_build_plan_with_retention(RawBlobRetention::All)
+    }
+
+    fn complete_build_plan_with_retention(
+        retention: RawBlobRetention,
+    ) -> Result<CanonicalStoreBuildPlan, Box<dyn std::error::Error>> {
         let activations =
             crate::canonical_store::test_network_upgrade_activations(Network::ZcashTestnet)?;
         Ok(CanonicalStoreBuildPlan::complete(
             &activations,
             0,
             BlockId::new(BlockHeight::new(2), BlockHash::from_bytes([2; 32])),
-            RawBlobRetention::All,
+            retention,
             CanonicalReorgPolicy::new(100)?,
         )?)
     }

@@ -25,6 +25,7 @@ use super::{
     },
     publication::encode_live_event,
     rocksdb::{BLOCK_HASH_INDEX_COLUMN_FAMILY, DISPLACED_BLOCK_FACTS_COLUMN_FAMILY},
+    stored_set_tests::STORED_SET_COMPOSITIONS,
 };
 use crate::{
     BlockHashLookup, ChainEpochCommitted, ChainEvent, ChainEventHistoryRequest,
@@ -38,15 +39,31 @@ const REPLACEMENT_CRASH_CHILD: &str =
     "canonical_store::live_replacement_tests::replacement_crash_child_process";
 
 #[test]
+fn maximum_depth_replacement_is_atomic_archived_and_reopenable_then_appends()
+-> Result<(), Box<dyn std::error::Error>> {
+    for retention in STORED_SET_COMPOSITIONS {
+        assert_maximum_depth_replacement_lifecycle(retention)
+            .map_err(|error| format!("{retention}: {error}"))?;
+    }
+    Ok(())
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "one end-to-end proof checks the atomic replacement, archive, stale-row deletion, reopen, and following append boundary"
 )]
-fn maximum_depth_replacement_is_atomic_archived_and_reopenable_then_appends()
--> Result<(), Box<dyn std::error::Error>> {
+fn assert_maximum_depth_replacement_lifecycle(
+    retention: RawBlobRetention,
+) -> Result<(), Box<dyn std::error::Error>> {
     let temporary = TempDir::new()?;
     let store_path = temporary.path().join("canonical");
-    let mut store = published_store(&store_path, 2, BlockHeight::new(4), BlockHeight::new(2))?;
+    let mut store = published_store_with_retention(
+        &store_path,
+        2,
+        BlockHeight::new(4),
+        BlockHeight::new(2),
+        retention,
+    )?;
     let activations = super::test_network_upgrade_activations(Network::ZcashTestnet)?;
     let old_fence = store.event_fence();
     let old_three_location = transaction_location(BlockHeight::new(3), [3; 32], 103);
@@ -70,9 +87,10 @@ fn maximum_depth_replacement_is_atomic_archived_and_reopenable_then_appends()
         store
             .transaction_blob(old_three_location)?
             .map(|blob| blob.raw_transaction_bytes),
-        Some(vec![103])
+        retention.retains_transaction_blobs().then(|| vec![103])
     );
-    let replacement_three = replacement_block(BlockHeight::new(3), [33; 32], [2; 32], 203)?;
+    let replacement_three =
+        replacement_block_with_retention(BlockHeight::new(3), [33; 32], [2; 32], 203, retention)?;
 
     let (next, outcome) = store.commit_live_replacement(
         CanonicalLiveReplacement::new(
@@ -201,11 +219,12 @@ fn maximum_depth_replacement_is_atomic_archived_and_reopenable_then_appends()
     drop(old_hash_family);
     drop(store);
 
-    let reopened = open_store(&store_path, &activations, 2)?;
+    let reopened = open_store_with_retention(&store_path, &activations, 2, retention)?;
     assert_eq!(reopened.event_fence(), outcome);
     assert_eq!(reopened.displaced_block_count()?, 2);
     let append_fence = reopened.event_fence();
-    let block_four = replacement_block(BlockHeight::new(4), [44; 32], [33; 32], 204)?;
+    let block_four =
+        replacement_block_with_retention(BlockHeight::new(4), [44; 32], [33; 32], 204, retention)?;
     let (store, append_outcome) = reopened.commit_live_append(
         CanonicalLiveAppend::new(
             append_fence,
@@ -1879,19 +1898,41 @@ fn ready_open_rejects_missing_or_inconsistent_reorg_archive_rows()
         BlockHeight::new(3),
         BlockHash::from_bytes([3; 32]),
     );
-    let temporary = TempDir::new()?;
-    let store_path = temporary.path().join("canonical");
-    let store = replaced_store(&store_path)?;
-    drop(store);
     let activations = super::test_network_upgrade_activations(Network::ZcashTestnet)?;
-    for key in [vec![0x00], context_key, order_key, pointer_key] {
-        let encoded_row = replace_archive_row(&store_path, &key, None)?
+    for retention in STORED_SET_COMPOSITIONS {
+        let temporary = TempDir::new()?;
+        let store_path = temporary.path().join("canonical");
+        drop(replaced_store_with_retention(&store_path, retention)?);
+        assert_corrupt_archive_refused(
+            &store_path,
+            &activations,
+            retention,
+            &[
+                vec![0x00],
+                context_key.clone(),
+                order_key.clone(),
+                pointer_key.clone(),
+            ],
+        )
+        .map_err(|error| format!("{retention}: {error}"))?;
+    }
+    Ok(())
+}
+
+fn assert_corrupt_archive_refused(
+    store_path: &Path,
+    activations: &zinder_core::NetworkUpgradeActivations,
+    retention: RawBlobRetention,
+    deleted_keys: &[Vec<u8>],
+) -> Result<(), Box<dyn std::error::Error>> {
+    for key in deleted_keys {
+        let encoded_row = replace_archive_row(store_path, key, None)?
             .ok_or("archive corruption target must exist")?;
-        let error = open_store(&store_path, &activations, 2)
+        let error = open_store_with_retention(store_path, activations, 2, retention)
             .err()
             .ok_or("corrupt reorg archive must fail READY admission")?;
         assert!(error.to_string().contains("archive"));
-        replace_archive_row(&store_path, &key, Some(&encoded_row))?;
+        replace_archive_row(store_path, key, Some(&encoded_row))?;
     }
 
     let corrupt_state = encode_test_archive_state(
@@ -1902,14 +1943,14 @@ fn ready_open_rejects_missing_or_inconsistent_reorg_archive_rows()
         },
         3,
     );
-    let original_state = replace_archive_row(&store_path, &[0x00], Some(&corrupt_state))?
+    let original_state = replace_archive_row(store_path, &[0x00], Some(&corrupt_state))?
         .ok_or("archive state must exist")?;
-    let error = open_store(&store_path, &activations, 2)
+    let error = open_store_with_retention(store_path, activations, 2, retention)
         .err()
         .ok_or("inconsistent archive count must fail READY admission")?;
     assert!(error.to_string().contains("archive"));
-    replace_archive_row(&store_path, &[0x00], Some(&original_state))?;
-    let reopened = open_store(&store_path, &activations, 2)?;
+    replace_archive_row(store_path, &[0x00], Some(&original_state))?;
+    let reopened = open_store_with_retention(store_path, activations, 2, retention)?;
     assert_eq!(reopened.displaced_block_count()?, 2);
     Ok(())
 }
@@ -2059,10 +2100,24 @@ fn replacement_crash_child_process() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn replaced_store(path: &Path) -> Result<RocksDbCanonicalStore, Box<dyn std::error::Error>> {
-    let store = published_store(path, 2, BlockHeight::new(4), BlockHeight::new(2))?;
+    replaced_store_with_retention(path, RawBlobRetention::All)
+}
+
+fn replaced_store_with_retention(
+    path: &Path,
+    retention: RawBlobRetention,
+) -> Result<RocksDbCanonicalStore, Box<dyn std::error::Error>> {
+    let store = published_store_with_retention(
+        path,
+        2,
+        BlockHeight::new(4),
+        BlockHeight::new(2),
+        retention,
+    )?;
     let activations = super::test_network_upgrade_activations(Network::ZcashTestnet)?;
     let fence = store.event_fence();
-    let replacement = replacement_block(BlockHeight::new(3), [33; 32], [2; 32], 203)?;
+    let replacement =
+        replacement_block_with_retention(BlockHeight::new(3), [33; 32], [2; 32], 203, retention)?;
     let (store, _) = store.commit_live_replacement(
         CanonicalLiveReplacement::new(
             fence,

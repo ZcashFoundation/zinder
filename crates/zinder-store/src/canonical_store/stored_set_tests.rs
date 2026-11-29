@@ -1,22 +1,34 @@
+use std::path::Path;
+
+use rust_rocksdb::DEFAULT_COLUMN_FAMILY_NAME;
 use tempfile::TempDir;
 use zinder_core::{BlockHeight, Network};
 
 use super::{
     CanonicalEventFence, CanonicalReorgPolicy, CanonicalStoreBuildPlan, CanonicalStoreError,
     CanonicalStoreRequirements, CanonicalStoredData, RocksDbCanonicalSecondary,
-    RocksDbCanonicalStore, construction_manifest::validate_ready_construction_manifest,
+    RocksDbCanonicalStore,
+    construction_manifest::validate_ready_construction_manifest,
     live_replacement_tests::published_store_with_retention,
+    stored_set::{CANONICAL_DATA_COLUMN_FAMILIES, validate_exact_column_families},
 };
 use crate::{RawBlobRetention, RocksDbResourceBudget};
 
-const RETENTIONS: [RawBlobRetention; 2] = [RawBlobRetention::None, RawBlobRetention::All];
+/// Every optional-module composition of the canonical store.
+///
+/// Retained raw blobs (`storage.full_blocks`) are the store's only optional
+/// module: core only, or core plus block and transaction bodies. Explorer
+/// views are built by a separate writer into their own store and never change
+/// the canonical column-family set, so they add no composition here.
+pub(super) const STORED_SET_COMPOSITIONS: [RawBlobRetention; 2] =
+    [RawBlobRetention::None, RawBlobRetention::All];
 
 #[test]
 fn published_sets_admit_reader_supersets_and_require_exact_writer_and_manifest_identity()
 -> Result<(), Box<dyn std::error::Error>> {
     let activations = super::test_network_upgrade_activations(Network::ZcashTestnet)?;
     let reorg_policy = CanonicalReorgPolicy::new(2)?;
-    for retained in RETENTIONS {
+    for retained in STORED_SET_COMPOSITIONS {
         let temporary = TempDir::new()?;
         let path = temporary.path().join("canonical");
         let writer = published_store_with_retention(
@@ -32,7 +44,7 @@ fn published_sets_admit_reader_supersets_and_require_exact_writer_and_manifest_i
         let build_plan = writer.build_plan().clone();
         drop(writer);
 
-        for requested in RETENTIONS {
+        for requested in STORED_SET_COMPOSITIONS {
             let exact = requested == retained;
             let writer = RocksDbCanonicalStore::open_ready(
                 &path,
@@ -124,4 +136,71 @@ fn missing_requirement(
         }
         _ => None,
     }
+}
+
+/// Column families of the retired Schema v1 canonical store that Schema v2 no
+/// longer has.
+const RETIRED_V1_COLUMN_FAMILY: &str = "compact_block";
+
+#[test]
+fn exact_column_family_validation_requires_precisely_the_v2_set()
+-> Result<(), Box<dyn std::error::Error>> {
+    let exact = || -> Vec<String> {
+        CANONICAL_DATA_COLUMN_FAMILIES
+            .iter()
+            .rev()
+            .copied()
+            .chain([DEFAULT_COLUMN_FAMILY_NAME])
+            .map(str::to_owned)
+            .collect()
+    };
+    let without = |family: &str| -> Vec<String> {
+        exact()
+            .into_iter()
+            .filter(|observed| observed != family)
+            .collect()
+    };
+    let with = |family: &str| -> Vec<String> {
+        let mut observed = exact();
+        observed.push(family.to_owned());
+        observed
+    };
+    let cases = [
+        ("exact set in any order", exact(), true),
+        (
+            "missing data family",
+            without(CANONICAL_DATA_COLUMN_FAMILIES[0]),
+            false,
+        ),
+        (
+            "missing default family",
+            without(DEFAULT_COLUMN_FAMILY_NAME),
+            false,
+        ),
+        (
+            "extra retired v1 family",
+            with(RETIRED_V1_COLUMN_FAMILY),
+            false,
+        ),
+        ("empty inventory", Vec::new(), false),
+    ];
+    let path = Path::new("canonical");
+    for (case, mut observed, admitted) in cases {
+        match validate_exact_column_families(path, &mut observed) {
+            Ok(()) => assert!(admitted, "{case}: inventory must be refused"),
+            Err(CanonicalStoreError::AdmissionRefused {
+                path: refused_path,
+                reason,
+            }) => {
+                assert!(!admitted, "{case}: inventory must be admitted");
+                assert_eq!(refused_path, path, "{case}");
+                assert!(
+                    reason.contains("do not exactly match required canonical set"),
+                    "{case}: {reason}"
+                );
+            }
+            Err(error) => return Err(format!("{case}: unexpected error {error:?}").into()),
+        }
+    }
+    Ok(())
 }
