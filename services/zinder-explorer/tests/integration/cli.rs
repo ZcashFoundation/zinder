@@ -215,12 +215,13 @@ fn invalid_explorer_bearer_token_path_is_rejected() -> eyre::Result<()> {
 #[tokio::test]
 async fn runtime_starts_without_materialized_view_store_and_omits_materialized_view_capabilities()
 -> eyre::Result<()> {
-    // The explorer never opens a canonical primary; `storage.path` only locates
-    // the materialized-view primary, which this empty directory lacks.
+    // With no primary store there is no secondary to open, so a secondary path that
+    // cannot be created (a regular file here) must not stop a storeless start.
     let tempdir = tempdir()?;
     let storage_path = tempdir.path().join("store");
     fs::create_dir(&storage_path)?;
     let secondary_path = tempdir.path().join("explorer-secondary");
+    fs::write(&secondary_path, "not a directory")?;
     let config_path = tempdir.path().join("zinder-explorer.toml");
     let listen_addr = unused_loopback_addr()?;
     fs::write(
@@ -574,6 +575,45 @@ async fn assert_explorer_metrics_session(
         settled_segment_metric(&final_metrics, "pread_bytes_total", "supplement")?
             > initial_supplement_pread_bytes
     );
+    Ok(())
+}
+
+#[test]
+fn startup_with_a_primary_fails_naming_an_uncreatable_secondary_path() -> eyre::Result<()> {
+    let seeded = seed_settled_explorer_fixture()?;
+    let dir = tempdir()?;
+    let secondary_path = dir.path().join("secondary");
+    fs::write(&secondary_path, "not a directory")?;
+    let token_path = dir.path().join("explorer.token");
+    fs::write(&token_path, "test-token")?;
+    let grpc = unused_loopback_addr()?;
+    let ops = unused_loopback_addr()?;
+
+    let output = zinder_explorer_command()
+        .args([
+            "--network",
+            "zcash-regtest",
+            "--storage-path",
+            path_str(seeded.canonical_primary_path())?,
+            "--secondary-path",
+            path_str(&secondary_path)?,
+            "--listen-addr",
+            &grpc.to_string(),
+            "--ops-listen-addr",
+            &ops.to_string(),
+            "--bearer-token-path",
+            path_str(&token_path)?,
+        ])
+        .output()?;
+
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(
+        stderr.contains("could not create explorer secondary directory")
+            && stderr.contains(path_str(&secondary_path)?),
+        "{stderr}"
+    );
+    drop(seeded);
     Ok(())
 }
 

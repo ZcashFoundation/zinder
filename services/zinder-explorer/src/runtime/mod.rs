@@ -261,16 +261,20 @@ fn open_explorer_stores(
     ),
     ExplorerConfigError,
 > {
-    // RocksDB creates only the leaf directory of each secondary, so the shared parent must exist.
-    std::fs::create_dir_all(&explorer_config.storage.secondary_path).map_err(|source| {
-        ExplorerConfigError::SecondaryDirectoryCreate {
-            path: explorer_config.storage.secondary_path.clone(),
-            source,
-        }
-    })?;
     let canonical_secondary = open_canonical_secondary(explorer_config)?;
     let materialized_view_store = open_materialized_view_store(explorer_config)?;
     Ok((canonical_secondary, materialized_view_store))
+}
+
+// RocksDB creates only the leaf directory of a secondary, so the shared parent must exist.
+// Callers invoke this only once a primary store is present, so an explorer that serves without
+// stores never touches the path.
+fn ensure_secondary_directory(explorer_config: &ExplorerConfig) -> Result<(), ExplorerConfigError> {
+    let path = &explorer_config.storage.secondary_path;
+    std::fs::create_dir_all(path).map_err(|source| ExplorerConfigError::SecondaryDirectoryCreate {
+        path: path.clone(),
+        source,
+    })
 }
 
 fn build_materialized_view_catchup_task(
@@ -547,6 +551,10 @@ fn open_canonical_secondary(
         }
     };
 
+    if let Err(error) = ensure_secondary_directory(explorer_config) {
+        open_storage_phase.fail(&error);
+        return Err(error);
+    }
     let secondary_path = explorer_config.storage.secondary_path.join("canonical");
     match RocksDbCanonicalSecondary::open_ready_adopting_writer_schedule(
         primary_path,
@@ -635,6 +643,10 @@ fn open_materialized_view_store(
             open_storage_phase.fail(&wrapped);
             return Err(wrapped);
         }
+    }
+    if let Err(error) = ensure_secondary_directory(explorer_config) {
+        open_storage_phase.fail(&error);
+        return Err(error);
     }
     match MaterializedViewStore::open_explorer_views_secondary(
         &materialized_view_path,
@@ -838,7 +850,7 @@ mod tests {
     };
 
     use super::{
-        ExplorerConfigError, ExplorerConfigOverrides, load_explorer_config, open_explorer_stores,
+        ExplorerConfigOverrides, load_explorer_config, open_explorer_stores,
         spawn_materialized_view_catchup_task,
     };
     use crate::MaterializedViewStoreError;
@@ -851,7 +863,7 @@ mod tests {
     }
 
     #[test]
-    fn secondary_directory_creation_failure_names_the_path() -> eyre::Result<()> {
+    fn storeless_start_never_touches_an_uncreatable_secondary_path() -> eyre::Result<()> {
         let dir = tempfile::tempdir()?;
         let blocked = dir.path().join("secondary");
         std::fs::write(&blocked, "not a directory")?;
@@ -860,26 +872,15 @@ mod tests {
             ExplorerConfigOverrides {
                 network: Some("zcash-regtest".to_owned()),
                 storage_path: Some(dir.path().join("store")),
-                secondary_path: Some(blocked.clone()),
+                secondary_path: Some(blocked),
                 ..ExplorerConfigOverrides::default()
             },
         )?;
 
-        let error = open_explorer_stores(&config)
-            .err()
-            .ok_or_else(|| eyre::eyre!("a regular file at the secondary path must fail"))?;
+        let (canonical_secondary, materialized_view_store) = open_explorer_stores(&config)?;
 
-        assert!(
-            matches!(
-                &error,
-                ExplorerConfigError::SecondaryDirectoryCreate { path, .. } if *path == blocked
-            ),
-            "{error}"
-        );
-        assert!(
-            error.to_string().contains(&blocked.display().to_string()),
-            "{error}"
-        );
+        assert!(canonical_secondary.is_none());
+        assert!(materialized_view_store.is_none());
         Ok(())
     }
 
