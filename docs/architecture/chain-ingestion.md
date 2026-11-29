@@ -504,10 +504,12 @@ Before it opens storage, ingest checks each endpoint it will read:
   cause `node_retained_history_insufficient`. A node that does not report its
   storage mode cannot become active; with fallbacks, ingest checks it again
   later. The floor at startup uses the reorg window the writer opens the
-  store with. While following, ingest checks the active node's horizon
-  again at least once per `[node.health]` poll interval, after every switch
-  and failed read, and after the reads of every append or replacement before
-  it commits, and parks without committing while the horizon is short, as
+  store with, and a configured window below the persisted one refuses
+  startup. While following, ingest checks the active node's horizon again
+  once per `[node.health]` poll interval as work in flight allows, after
+  every switch and failed read, and right before every append or replacement
+  commits unless its last passing sample reported archive storage, and parks
+  without committing chain updates while the horizon is short, as
   [Readiness](../reference/readiness.md#ingest) describes. A switch checks
   the candidate's horizon before it becomes active.
 - **Capabilities.** The node must provide the JSON-RPC methods ingest needs;

@@ -73,6 +73,12 @@ enum FinalCall {
     Block(BlockHeight),
 }
 
+/// Permits capability discovery takes first, and how many.
+type ProbeGate = (Arc<tokio::sync::Semaphore>, u32);
+
+/// The call that hands a permit out, and where.
+type PermitRelease = (FinalCall, Arc<tokio::sync::Semaphore>);
+
 /// A node endpoint with switchable faults over a parseable fixture chain.
 #[derive(Clone)]
 struct FailoverEndpoint {
@@ -99,9 +105,9 @@ struct FailoverEndpoint {
     storage_reads: Arc<std::sync::atomic::AtomicUsize>,
     /// Capability discovery first takes this many permits, so the endpoint
     /// answers only after the endpoints that hand them out.
-    probe_waits_for: Arc<Mutex<Option<(Arc<tokio::sync::Semaphore>, u32)>>>,
+    probe_waits_for: Arc<Mutex<Option<ProbeGate>>>,
     /// Hands one permit out as the named call returns.
-    releases_after: Arc<Mutex<Option<(FinalCall, Arc<tokio::sync::Semaphore>)>>>,
+    releases_after: Arc<Mutex<Option<PermitRelease>>>,
     ready: Arc<AtomicBool>,
 }
 

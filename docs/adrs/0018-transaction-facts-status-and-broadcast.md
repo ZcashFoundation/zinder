@@ -153,7 +153,7 @@ with their retry rules are in
 
 ## Revision history
 
-- 2026-11-29. Decision 9 names the `TRANSACTION_BODY_UNAVAILABLE` reason both surfaces return for a located body the validator does not return. `contract_revision` is 17 because `MinedTransaction.raw_transaction_bytes` and `wallet.read.transaction_bytes_v1` change meaning in place: the field can be present without the capability, and the capability can change while the process runs. Whether native `Transaction` should instead report a mined status without bytes is open ([#713](https://github.com/ZcashFoundation/zinder/issues/713)).
+- 2026-11-29. Decision 9 names the `TRANSACTION_BODY_UNAVAILABLE` reason both surfaces return for a located body the validator does not return. `MinedTransaction.raw_transaction_bytes` changes meaning in place, since it can be present without the capability that describes it, so it shares `contract_revision` 17 with the other changes of this release window; `wallet.read.transaction_bytes_v2`, which a node-backed endpoint can withdraw, replaces the retired `wallet.read.transaction_bytes_v1`. Whether native `Transaction` should instead report a mined status without bytes is open ([#713](https://github.com/ZcashFoundation/zinder/issues/713)).
 
 - 2026-11-28. Decisions 9 and 10 define pruned-history errors and reaffirm validator authority for byte forwarding and broadcast.
 

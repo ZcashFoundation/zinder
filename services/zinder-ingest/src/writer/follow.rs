@@ -821,15 +821,19 @@ where
                     )
                     .await
                 {
-                    Ok(sample) => match sample.shortfall {
-                        Some(shortfall) => FollowIteration::RetainedHistoryShortfall(shortfall),
-                        None => {
-                            if let Some(check) = retained_history.as_mut() {
-                                check.passed(sample.archive);
-                            }
-                            iteration
+                    Ok(RetainedHistorySample {
+                        shortfall: Some(shortfall),
+                        ..
+                    }) => FollowIteration::RetainedHistoryShortfall(shortfall),
+                    Ok(RetainedHistorySample {
+                        shortfall: None,
+                        archive,
+                    }) => {
+                        if let Some(check) = retained_history.as_mut() {
+                            check.passed(archive);
                         }
-                    },
+                        iteration
+                    }
                     // The next iteration checks first and recovers from the
                     // failure as from any source read.
                     Err(CanonicalFollowError::Source(_)) => {
@@ -842,7 +846,10 @@ where
                     Err(error) => return Err(error),
                 }
             }
-            iteration => iteration,
+            iteration @ (FollowIteration::RetainedHistoryShortfall(_)
+            | FollowIteration::AtTip { .. }
+            | FollowIteration::Append { .. }
+            | FollowIteration::Replacement { .. }) => iteration,
         };
 
         match prepared {
