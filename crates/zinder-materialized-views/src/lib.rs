@@ -176,6 +176,7 @@ pub use store::{
     MATERIALIZED_VIEW_STORE_FORMAT_VERSION, MATERIALIZED_VIEW_STORE_SUBDIR,
     MaterializedViewCoverage, MaterializedViewCursorEntry, MaterializedViewState,
     MaterializedViewStore, MaterializedViewStoreOptions, MaterializedViewStoreReadSnapshot,
-    MaterializedViewStoreTable, MaterializedViewTransitionProgress,
+    MaterializedViewStoreTable, MaterializedViewTransitionPhase,
+    MaterializedViewTransitionProgress, MaterializedViewTransitionTarget,
     MaterializedViewWriteMeasurement, UndoIndexPruning,
 };

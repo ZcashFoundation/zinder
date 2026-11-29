@@ -31,7 +31,8 @@ use zinder_materialized_views::{
     ChainEventBlockJoin, ChainEventDispatchConsumers, ChainEventDispatchInputs,
     ChainEventWriteProgress, ConventionalFeeDistributionConsumer, MaterializedViewConsumer,
     MaterializedViewConsumerName, MaterializedViewDispatch, MaterializedViewState,
-    MaterializedViewStore, MaterializedViewStoreOptions, MaterializedViewTransitionProgress,
+    MaterializedViewStore, MaterializedViewStoreOptions, MaterializedViewTransitionPhase,
+    MaterializedViewTransitionProgress, MaterializedViewTransitionTarget,
     MaterializedViewWriteMeasurement, PAID_FEE_DISTRIBUTION_CONSUMER_NAME,
     TRANSACTION_COMPONENT_SUMMARY_CONSUMER_NAME, TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME,
     TRANSPARENT_OUTPOINT_SPEND_INDEX_COLUMN_FAMILY, TransactionComponentSummaryConsumer,
@@ -1199,9 +1200,11 @@ impl MaterializedViewTailer {
             );
             let contexts = contexts_outcome?;
             let partial = (page.end < committed.end)
-                .then(|| last_block_of_page(&contexts, page))
-                .transpose()?
-                .map(|last_written| transition.progress_through(last_written));
+                .then(|| {
+                    last_block_of_page(&contexts, page)
+                        .and_then(|last_written| transition.progress_through(last_written))
+                })
+                .transpose()?;
             self.dispatch_page(
                 &transition.for_page(first_page && revert_pending),
                 page,
@@ -1228,12 +1231,12 @@ impl MaterializedViewTailer {
     /// Returns the height an interrupted run of `transition` resumes at, or
     /// `None` when the store records no partial run of this transition.
     ///
-    /// A record matches only the same event cursor, committed start, reverted
-    /// range, and target tip, so a record left by any other transition is
-    /// ignored and then replaced by this transition's first page. A matching
-    /// record resumes only while its target tip and its last written block are
-    /// still canonical; otherwise its partial generation must be reconciled to
-    /// the current chain, and replay refuses to continue on it.
+    /// A record matches only the same target fence with its next height inside
+    /// the committed range, so a record left by any other transition is ignored
+    /// and then replaced by this transition's first page. A matching record
+    /// resumes only in its apply phase and only while its target tip and its
+    /// surviving tip are still canonical; otherwise its partial generation must
+    /// be reconciled to the current chain, and replay refuses to continue on it.
     fn resumed_transition_start(
         &self,
         canonical: &RocksDbCanonicalSecondary,
@@ -1242,32 +1245,34 @@ impl MaterializedViewTailer {
         let Some(recorded) = self.materialized_view_store.chain_event_transition()? else {
             return Ok(None);
         };
-        if recorded != transition.progress_through(recorded.last_written)
-            || recorded.last_written.height >= transition.committed_range.end
-        {
+        if recorded.target != transition.target() {
             return Ok(None);
         }
-        if !block_is_canonical(canonical, recorded.target_tip)?
-            || !block_is_canonical(canonical, recorded.last_written)?
-        {
-            return Err(MaterializerError::InterruptedTransitionReplaced {
-                last_written_height: recorded.last_written.height,
+        if recorded.phase != MaterializedViewTransitionPhase::Apply {
+            return Err(MaterializerError::InterruptedRollbackUnsupported {
+                next_height: recorded.next_height,
             });
         }
-        let resume_at = recorded.last_written.height.next().ok_or_else(|| {
-            MaterializerError::MaterializedViewDispatch(
-                "materialized-view transition resume height overflow".to_owned(),
-            )
-        })?;
+        let committed = transition.committed_range;
+        if recorded.next_height <= committed.start || recorded.next_height > committed.end {
+            return Ok(None);
+        }
+        if !block_is_canonical(canonical, recorded.target.tip)?
+            || !block_is_canonical(canonical, recorded.surviving_tip)?
+        {
+            return Err(MaterializerError::InterruptedTransitionReplaced {
+                surviving_tip_height: recorded.surviving_tip.height,
+            });
+        }
         tracing::info!(
             target: "zinder::materializer",
             event = "materialized_view_transition_resumed",
             event_sequence = transition.cursor.event_sequence(),
-            resume_height = resume_at.value(),
-            revert_committed = recorded.reverted.is_some(),
-            "materialized-view replay resumed an interrupted transition after its last written height"
+            resume_height = recorded.next_height.value(),
+            dirty_from_height = recorded.dirty_from_height.value(),
+            "materialized-view replay resumed an interrupted transition at its recorded next height"
         );
-        Ok(Some(resume_at))
+        Ok(Some(recorded.next_height))
     }
 
     fn dispatch_page(
@@ -1521,18 +1526,48 @@ impl DispatchedTransition {
         }
     }
 
-    /// Returns the progress record a page whose last block is `last_written` leaves.
-    fn progress_through(&self, last_written: BlockId) -> MaterializedViewTransitionProgress {
-        MaterializedViewTransitionProgress {
-            chain_cursor: self.cursor.as_bytes().to_vec(),
-            committed_from_height: self.committed_range.start,
-            reverted: self.reverted.map(|reverted| reverted.block_range),
-            target_tip: BlockId::new(
+    /// Returns the fence this transition publishes when its final page commits.
+    fn target(&self) -> MaterializedViewTransitionTarget {
+        MaterializedViewTransitionTarget {
+            tip: BlockId::new(
                 self.chain_epoch.visible_tip_height,
                 self.chain_epoch.visible_tip_hash,
             ),
-            last_written,
+            settled_tip: BlockId::new(
+                self.chain_epoch.settled_tip_height,
+                self.chain_epoch.settled_tip_hash,
+            ),
+            chain_cursor: self.cursor.as_bytes().to_vec(),
         }
+    }
+
+    /// Returns the progress record an apply page whose last block is
+    /// `last_written` leaves.
+    ///
+    /// The revert commits with the first page, so every recorded page is in
+    /// the apply phase, and the dirty range starts at the lower of the
+    /// reverted and committed starts.
+    fn progress_through(
+        &self,
+        last_written: BlockId,
+    ) -> Result<MaterializedViewTransitionProgress, MaterializerError> {
+        let next_height = last_written.height.next().ok_or_else(|| {
+            MaterializerError::MaterializedViewDispatch(
+                "materialized-view transition resume height overflow".to_owned(),
+            )
+        })?;
+        let dirty_from_height = self
+            .reverted
+            .map_or(self.committed_range.start, |reverted| {
+                reverted.block_range.start.min(self.committed_range.start)
+            });
+        Ok(MaterializedViewTransitionProgress {
+            target: self.target(),
+            phase: MaterializedViewTransitionPhase::Apply,
+            surviving_tip: last_written,
+            next_height,
+            dirty_from_height,
+        })
     }
 
     fn page_event(&self, page: BlockHeightRange) -> ChainEvent {

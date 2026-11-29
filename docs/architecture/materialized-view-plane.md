@@ -90,7 +90,7 @@ Replay feeds retained chain events in order, hydrates the blocks each event name
 
 If replay cannot read canonical history or rebuild commitment state, it logs the failure and retries on its next pass; ingest's tree-state verification runs on its own schedule and reports damage when it confirms it. A well-formed stored root that disagrees with its frontier can enter the search index before background verification detects the mismatch. If you replace a damaged canonical store, rebuild the views from the replacement on a fresh view-store path. [Tree-state verification](chain-ingestion.md#tree-state-verification) and [the Explorer rebuild procedure](../runbooks/deploying-on-a-vm.md#add-the-explorer) describe detection and recovery.
 
-A transition wider than one replay batch writes its rows in several batches. Every batch but the last records how far the transition reached, with the hash of its last written block and of the tip it publishes, and the first batch commits the revert. Only the last batch advances the consumer cursors and clears that record. After a restart, replay resumes such a transition after its last written height without reverting again, provided the recorded blocks are still canonical; otherwise it stops with `InterruptedTransitionReplaced` rather than reapply a revert whose undo rows are gone.
+A transition wider than one replay batch writes its rows in several batches. The first batch commits the whole revert together with the first rows it applies. Every batch but the last also writes a transition record: the fence the transition publishes (its tip, settled tip, and event cursor), its phase, the highest block whose rows remain, the next height to apply, and the lowest height whose rows differ from the last completed transition. Only the last batch advances the consumer cursors and clears that record. After a restart, replay resumes such a transition at its recorded next height without reverting again, provided its target tip and surviving block are still canonical. Otherwise it stops with `InterruptedTransitionReplaced` rather than reapply a revert whose undo rows are gone, and the views must be rebuilt on a fresh path. This release never pages a rollback, so a record in the rollback phase stops replay with `InterruptedRollbackUnsupported`. Each view's `MaterializedViewState` advances with every batch, so Explorer reads can return rows of a transition still in progress.
 
 When the shared cursor has expired, or the consumers disagree about it, retained events cannot show whether a reorg replaced rows the views hold. Replay then rebuilds from canonical heights instead. It first reverts the reorg window below the newest materialized height, unless the last checkpointed block is still canonical.
 
@@ -100,7 +100,7 @@ A cursor position is progress, not proof of completeness. Views that make comple
 
 ## Schema versions
 
-`MATERIALIZED_VIEW_STORE_FORMAT_VERSION` versions the shared container: manifest layout, cursor encoding, and metadata families. Each consumer versions its own rows.
+`MATERIALIZED_VIEW_STORE_FORMAT_VERSION` versions the shared container: manifest layout, cursor encoding, the transition record, and metadata families. Each consumer versions its own rows. Format 2 adds the transition record, so a format 1 store fails admission and must be rebuilt on a fresh path.
 
 A fresh store records its complete manifest at creation. Every later open, primary or secondary, requires the exact consumer names, versions, column families, and physical column-family set. Any difference fails without changing the store:
 
@@ -110,7 +110,7 @@ A fresh store records its complete manifest at creation. Every later open, prima
 
 No service deletes or migrates a view store. After a release that adds, removes, or changes a view, rebuild the views on a fresh path; [Add the Explorer](../runbooks/deploying-on-a-vm.md#add-the-explorer) gives the procedure.
 
-A consumer may add a payload field within one version only when its reader still decodes every earlier row. An older release may then misread the new rows, so rolling back requires rebuilding the views.
+Any change to a consumer's keys or payloads, including an added field, raises that consumer's version, so the views rebuild on a fresh path and no release reads rows it would misread. A change to shared metadata, the cursor encoding, or the transition record raises the container format.
 
 ## Adding a consumer
 

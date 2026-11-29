@@ -27,7 +27,8 @@ use zinder_materialized_views::{
     BlockSummaryConsumer, ChainEventBlockJoin, ChainEventDispatchConsumers,
     ChainEventDispatchInputs, ChainEventWriteProgress, MaterializedViewConsumer,
     MaterializedViewConsumerName, MaterializedViewDispatch, MaterializedViewStore,
-    MaterializedViewStoreOptions, MaterializedViewStoreTable, MaterializedViewTransitionProgress,
+    MaterializedViewStoreOptions, MaterializedViewStoreTable, MaterializedViewTransitionPhase,
+    MaterializedViewTransitionProgress, MaterializedViewTransitionTarget,
     RECENT_TRANSACTIONS_CONSUMER_NAME, REORG_INCIDENTS_CONSUMER_NAME,
     TRANSPARENT_ADDRESS_RANKING_COLUMN_FAMILIES, TRANSPARENT_ADDRESS_RANKING_CONSUMER_NAME,
     TRANSPARENT_ADDRESS_RANKING_MAX_PAGE_SIZE, TransparentAddressRankingConsumer,
@@ -137,14 +138,16 @@ async fn a_reorg_interrupted_after_its_first_page_resumes_without_reverting_agai
     harness.tailer(&view).catch_up()?;
     harness.replace_tip().await?;
 
-    let interrupted_at = harness.write_first_page_of_next_transition(&view)?;
+    let interrupted_at = harness.write_first_page_of_next_transition(&view, |_| {})?;
     let recorded = view
         .chain_event_transition()?
         .ok_or("an interrupted transition must record its progress")?;
-    assert_eq!(recorded.last_written.height, interrupted_at);
+    assert_eq!(recorded.phase, MaterializedViewTransitionPhase::Apply);
+    assert_eq!(recorded.surviving_tip.height, interrupted_at);
+    assert_eq!(recorded.next_height, interrupted_at.next().ok_or("height")?);
     assert!(
-        recorded.reverted.is_some(),
-        "the first page commits the revert"
+        recorded.dirty_from_height <= interrupted_at,
+        "the first page commits the revert, so the dirty range starts at or below it"
     );
     let capture = LogCapture::install_for_target("zinder::materializer");
     harness.tailer(&view).catch_up()?;
@@ -170,6 +173,67 @@ async fn a_reorg_interrupted_after_its_first_page_resumes_without_reverting_agai
             );
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_interrupted_transition_whose_surviving_tip_was_replaced_stops_without_writing()
+-> Result<(), Box<dyn Error>> {
+    let mut harness = CanonicalHarness::baseline().await?;
+    harness.follow_to_tip().await?;
+    let (_directory, view) = view_store()?;
+    harness.tailer(&view).catch_up()?;
+    harness.replace_tip().await?;
+    harness.write_first_page_of_next_transition(&view, |recorded| {
+        recorded.surviving_tip = BlockId::new(
+            recorded.surviving_tip.height,
+            BlockHash::from_bytes([0xab; 32]),
+        );
+    })?;
+    let recorded = view.chain_event_transition()?;
+    let cursors = chain_event_cursors(&view)?;
+
+    let outcome = harness.tailer(&view).catch_up();
+
+    assert!(
+        matches!(
+            outcome,
+            Err(MaterializerError::InterruptedTransitionReplaced { surviving_tip_height })
+                if Some(surviving_tip_height) == recorded.as_ref().map(|r| r.surviving_tip.height)
+        ),
+        "a surviving tip canonical storage no longer holds must stop replay, got {outcome:?}"
+    );
+    assert_eq!(view.chain_event_transition()?, recorded);
+    assert_eq!(chain_event_cursors(&view)?, cursors);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_interrupted_rollback_stops_replay_because_this_release_cannot_resume_it()
+-> Result<(), Box<dyn Error>> {
+    let mut harness = CanonicalHarness::baseline().await?;
+    harness.follow_to_tip().await?;
+    let (_directory, view) = view_store()?;
+    harness.tailer(&view).catch_up()?;
+    harness.replace_tip().await?;
+    harness.write_first_page_of_next_transition(&view, |recorded| {
+        recorded.phase = MaterializedViewTransitionPhase::Rollback;
+    })?;
+    let recorded = view.chain_event_transition()?;
+    let cursors = chain_event_cursors(&view)?;
+
+    let outcome = harness.tailer(&view).catch_up();
+
+    assert!(
+        matches!(
+            outcome,
+            Err(MaterializerError::InterruptedRollbackUnsupported { next_height })
+                if Some(next_height) == recorded.as_ref().map(|r| r.next_height)
+        ),
+        "a recorded rollback phase must stop replay, got {outcome:?}"
+    );
+    assert_eq!(view.chain_event_transition()?, recorded);
+    assert_eq!(chain_event_cursors(&view)?, cursors);
     Ok(())
 }
 
@@ -1114,10 +1178,12 @@ impl CanonicalHarness {
     }
 
     /// Writes the first page of the next retained transition exactly as an
-    /// interrupted replay leaves it, and returns the last height it wrote.
+    /// interrupted replay leaves it, after `adjust` edits the progress record,
+    /// and returns the last height it wrote.
     fn write_first_page_of_next_transition(
         &self,
         view: &MaterializedViewStore,
+        adjust: impl FnOnce(&mut MaterializedViewTransitionProgress),
     ) -> Result<BlockHeight, Box<dyn Error>> {
         self.canonical.write().try_catch_up()?;
         let canonical = self.canonical.read();
@@ -1155,6 +1221,24 @@ impl CanonicalHarness {
             },
         };
         let chain_cursor = retained.cursor().as_bytes();
+        let mut progress = MaterializedViewTransitionProgress {
+            target: MaterializedViewTransitionTarget {
+                tip: BlockId::new(
+                    resulting_epoch.visible_tip_height,
+                    resulting_epoch.visible_tip_hash,
+                ),
+                settled_tip: BlockId::new(
+                    resulting_epoch.settled_tip_height,
+                    resulting_epoch.settled_tip_hash,
+                ),
+                chain_cursor: chain_cursor.to_vec(),
+            },
+            phase: MaterializedViewTransitionPhase::Apply,
+            surviving_tip: BlockId::new(first_page.end, last_written_hash),
+            next_height: first_page.end.next().ok_or("height overflow")?,
+            dirty_from_height: reverted.start.min(committed.start),
+        };
+        adjust(&mut progress);
         let mut constructed = replaying_block_consumers(view)?;
         let mut block_consumers: Vec<&mut dyn BlockKeyedConsumer> = constructed
             .iter_mut()
@@ -1174,16 +1258,7 @@ impl CanonicalHarness {
                 settled_tip_height: resulting_epoch.settled_tip_height,
             },
             &contexts,
-            ChainEventWriteProgress::Partial(&MaterializedViewTransitionProgress {
-                chain_cursor: chain_cursor.to_vec(),
-                committed_from_height: committed.start,
-                reverted: Some(reverted),
-                target_tip: BlockId::new(
-                    resulting_epoch.visible_tip_height,
-                    resulting_epoch.visible_tip_hash,
-                ),
-                last_written: BlockId::new(first_page.end, last_written_hash),
-            }),
+            ChainEventWriteProgress::Partial(&progress),
         )?;
         Ok(first_page.end)
     }

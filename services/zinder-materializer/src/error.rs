@@ -74,14 +74,24 @@ pub enum MaterializerError {
         height: BlockHeight,
     },
 
-    /// A transition interrupted partway names a target or a last written block
+    /// A transition interrupted partway names a target or a surviving tip
     /// that canonical storage has since replaced.
     #[error(
-        "an interrupted materialized-view transition wrote through height {last_written_height:?} on a branch canonical storage replaced; the partial generation must be reconciled"
+        "an interrupted materialized-view transition left rows through height {surviving_tip_height:?} on a branch canonical storage replaced; the partial generation must be reconciled"
     )]
     InterruptedTransitionReplaced {
-        /// Last height the interrupted transition wrote.
-        last_written_height: BlockHeight,
+        /// Height of the highest block whose rows the interrupted transition left.
+        surviving_tip_height: BlockHeight,
+    },
+
+    /// A transition interrupted in its rollback phase, which this release
+    /// cannot resume because it commits every revert in one batch.
+    #[error(
+        "an interrupted materialized-view rollback stopped before height {next_height:?}; this release cannot resume a paged rollback"
+    )]
+    InterruptedRollbackUnsupported {
+        /// Height the interrupted rollback would have reverted next.
+        next_height: BlockHeight,
     },
 
     /// Canonical storage failed.
@@ -113,6 +123,7 @@ impl MaterializerError {
             Self::CommitmentTreeState { .. } => "commitment_tree_state",
             Self::TransactionIndexOverflow { .. } => "transaction_index_overflow",
             Self::InterruptedTransitionReplaced { .. } => "interrupted_transition_replaced",
+            Self::InterruptedRollbackUnsupported { .. } => "interrupted_rollback_unsupported",
             Self::CanonicalStore(_) => "canonical_store",
             Self::BlockingTaskFailed { .. } => "blocking_task_failed",
         }

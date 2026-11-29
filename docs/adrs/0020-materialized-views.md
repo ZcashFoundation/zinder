@@ -79,9 +79,9 @@ and readers keep reading throughout.
 5. **Admission is exact, and any row change needs a fresh store.** Every
    open, primary or secondary, requires the store's recorded container format
    and view manifest to match the running release exactly: the same view
-   set, column families, and schema versions. Container format 1 stores
-   transparent address activity and delta transaction IDs as 32
-   internal-order bytes. Explorer responses render these IDs in RPC hex order
+   set, column families, and schema versions. Container format 2 holds the
+   transition record of decision 6 and stores transparent address activity
+   and delta transaction IDs as 32 internal-order bytes. Explorer responses render these IDs in RPC hex order
    at the protocol boundary. A mismatch fails before the store is changed.
    Opening never clears rows, resets cursors, or creates missing views. Any
    change to a view's keys or payloads, including an added field, raises
@@ -444,6 +444,7 @@ observes.
 
 ## Revision history
 
+- 2026-11-29. Decision 5 names container format 2, which adds the transition record.
 - 2026-11-29. Decision 1 moves the writer into the `zinder-materializer`
   process, scoping its RocksDB secondary and lock to that topology. Decisions
   6 to 8 separate the published fence from work in progress, give every
