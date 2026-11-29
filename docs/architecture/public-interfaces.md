@@ -277,6 +277,10 @@ crates never expose generated types in their public APIs.
   is a breaking change.
 - Vendored wallet, Darkside, and Zebra schemas change only with an explicit
   update to their pinned source and provenance record.
+- An intentional break to a native schema merges from a pull request a
+  maintainer labels `allow-proto-breaking`. The
+  [Testing Runbook](../runbooks/testing.md#continuous-integration) describes
+  how CI treats it until a release contains it.
 
 ## Wire conventions
 

@@ -12,7 +12,7 @@ Every tracked script, harness, fixture helper, and policy asset under `scripts/`
 | [check-zcash-upstream-alignment.sh](check-zcash-upstream-alignment.sh) | Checks pinned `zebra-chain`, `librustzcash` crate cohort, and Zebra/Zakura digests |
 | [generate-api-artifacts.sh](generate-api-artifacts.sh) | Builds API artifacts and packages the versioned archive when given a release tag |
 | [check-api-artifact.sh](check-api-artifact.sh) | Compares an API archive with its source and runs Buf and protoc from a standalone extraction |
-| [check-published-proto-compatibility.sh](check-published-proto-compatibility.sh) | Checks protobuf compatibility against the most recently published release and latest stable release carrying the contract archive |
+| [check-published-proto-compatibility.sh](check-published-proto-compatibility.sh) | Checks protobuf compatibility against the most recently published release and latest stable release carrying the contract archive, reporting only breaks the pull request base does not already have |
 | [install-ci-tool.sh](install-ci-tool.sh) | Installs SHA-256 verified prebuilt CI tools pinned in `.github/ci-tools.lock` |
 | [regenerate-zinder-proto.sh](regenerate-zinder-proto.sh) | Regenerates (`--write`) or drift-checks (`--check`) `crates/zinder-proto/generated/` |
 | [runbook-lint.sh](runbook-lint.sh) | Lints documented test commands and `bash -n` syntax of fenced `bash` blocks in runbooks |
@@ -26,6 +26,7 @@ Every tracked script, harness, fixture helper, and policy asset under `scripts/`
 | [test-lthash16-backends.sh](test-lthash16-backends.sh) | Verifies `lthash16` backend equivalence across feature flags |
 | [test-personal-compose.sh](test-personal-compose.sh) | Starts the personal-node Compose bundle on a disposable Regtest chain and checks readiness |
 | [test-nextest-selectors.sh](test-nextest-selectors.sh) | Verifies `.config/nextest.toml` profile selectors and test tier filters |
+| [test-published-proto-compatibility.sh](test-published-proto-compatibility.sh) | Tests `check-published-proto-compatibility.sh` with Buf and a fake `gh` |
 | [test-runbook-lint.sh](test-runbook-lint.sh) | Tests Bash syntax checks for top-level fences and fences inside numbered steps |
 | [test-workflow-action-pins.sh](test-workflow-action-pins.sh) | Verifies every external GitHub Action under `.github/` is pinned to a full commit SHA |
 | [validate-changelog.sh](validate-changelog.sh) | Validates `.changes/unreleased/*.yaml` fragments or the exact PR no-note waiver |

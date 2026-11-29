@@ -78,11 +78,16 @@ Run these in addition to the default gate when your change touches the area.
 | The PostgreSQL canonical-replay path or its driver dependencies | The [PostgreSQL gate](#postgresql-gate) |
 | Storage commit paths, parsers, or the canonical live commit, replacement, or event lifecycle | The [heavy probes](#heavy-probes) |
 | Node-facing code | The [live tests](#live-tests) on Regtest |
+| `scripts/check-published-proto-compatibility.sh` or the `proto breaking` job | `scripts/test-published-proto-compatibility.sh`, with Buf on `PATH` |
 
 `scripts/verify-sdk-packages.sh` packages the three public crates, builds them
 with `PROTOC` unavailable, and compiles a standalone consumer against the
 extracted packages. It catches path leakage and missing package files that a
 workspace build hides.
+
+`scripts/test-published-proto-compatibility.sh` builds fixture contracts with
+Buf and serves them as published releases through a fake `gh`, so it needs no
+network. The `proto breaking` job runs it before comparing contracts.
 
 ### PostgreSQL gate
 
@@ -231,11 +236,19 @@ exercises it.
 | Workflow | Runs on | What it checks |
 | --- | --- | --- |
 | `ci-pr` | Every pull request, pushes to `main`, and weekly | The Rust jobs below, `dependency hygiene` (changelog, runbook, alignment, and release-policy scripts, `cargo deny`, and `cargo machete`), and the vendored protocols. `ci gate` passes only when all of them do. Coverage and mutation run only on the weekly schedule or a manual run. |
-| `protocol-contracts` | Pull requests and `main` pushes that touch the protocol | Checked-in generated code, standalone API archive verification, and capability coverage. On pull requests, Buf checks compatibility against the base commit and the latest published contract unless `allow-proto-breaking` is set. |
+| `protocol-contracts` | Pull requests and `main` pushes that touch the protocol | Checked-in generated code, standalone API archive verification, and capability coverage. On pull requests, Buf checks compatibility against the commit the pull request merges into, and against the latest published and latest stable contracts. The published comparison reports only breaks that commit does not already have. `allow-proto-breaking` skips both comparisons. On `main` pushes, a break of the previous `main` contract fails unless its pull request carries the label. |
 | `live-tests` | Node-facing pull requests, nightly Regtest, weekly Testnet, and manual Mainnet | The T3 suite against Zebra and Zakura on Regtest. The Zebra job also installs a release-shaped GNU/Linux archive and probes the native systemd services. |
 | `parity-compat` | Node-facing pull requests and nightly | Live parity against a reference lightwalletd and a pinned CBB light client, on both nodes, from binaries that `build parity binaries` compiles once |
 | `binary-archives` | Pull requests and `main` pushes that touch build inputs | Release binary archives for both platforms |
 | `build-images` | Pull requests and `main` pushes that touch images or deployment files | Deployment admission and runtime image smoke builds |
+
+An intentional protobuf break merges from a pull request labeled
+`allow-proto-breaking`. After it merges, later pull requests find the break on
+their base, so the published-contract comparison does not report it, and it
+disappears once a published release contains it. Nothing is recorded or
+cleared by hand. If a push to `main` fails `proto breaking` because its pull
+request lacked the label, revert the commit, or label the pull request and
+re-run the job.
 
 The `ci-pr` Rust jobs run in parallel:
 
