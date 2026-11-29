@@ -34,6 +34,7 @@ const SOURCE_SEGMENT_GROW_DENOMINATOR: u32 = 4;
 const SOURCE_RESPONSE_RESERVATION_HEADROOM_NUMERATOR: u64 = 3;
 const SOURCE_RESPONSE_RESERVATION_HEADROOM_DENOMINATOR: u64 = 2;
 
+#[derive(Clone, Copy)]
 pub(super) struct ConstructionFailover<'a> {
     pub(super) nodes: &'a NodeFailover,
     pub(super) build_tip: BlockId,
@@ -75,6 +76,34 @@ struct SourceBlockStreamState<'a, Source> {
         FuturesUnordered<AbortOnDropHandle<Result<PrefetchedSourceSegment, SourceRetryFailure>>>,
     completed_segments: BTreeMap<BlockHeight, PrefetchedSourceSegment>,
     last_connected_block_id: Option<BlockId>,
+}
+
+impl<Source: Sync> SourceBlockStreamState<'_, Source> {
+    async fn abort_in_flight_segments(&mut self) -> Result<(), IngestError> {
+        // Join aborted prefetches before changing the active NodeSet endpoint,
+        // so even a retry already being polled cannot issue a read on the standby.
+        for task in &self.in_flight_segments {
+            task.abort();
+        }
+        while let Some(completed) = self.in_flight_segments.next().await {
+            match completed {
+                Ok(Err(concurrent_failure))
+                    if !concurrent_failure
+                        .exhausted_class
+                        .is_some_and(is_transport_failure) =>
+                {
+                    return Err(concurrent_failure.error);
+                }
+                Err(join_error) if !join_error.is_cancelled() => {
+                    return Err(IngestError::SourceSegmentFetchTaskStopped {
+                        reason: join_error.to_string(),
+                    });
+                }
+                Ok(_) | Err(_) => {}
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn build_source_block_stream<'a, Source>(
@@ -178,7 +207,7 @@ async fn recover_source_fetch<Source: NodeSource>(
     failure: SourceRetryFailure,
 ) -> Result<(), IngestError> {
     let (Some(failover), Some(class)) = (
-        state.failover.as_ref(),
+        state.failover,
         failure
             .exhausted_class
             .filter(|class| is_transport_failure(*class)),
@@ -186,24 +215,7 @@ async fn recover_source_fetch<Source: NodeSource>(
         return Err(failure.error);
     };
 
-    // Join aborted prefetches before changing the active NodeSet endpoint,
-    // so even a retry already being polled cannot issue a read on the standby.
-    for task in &state.in_flight_segments {
-        task.abort();
-    }
-    while let Some(completed) = state.in_flight_segments.next().await {
-        match completed {
-            Ok(Err(concurrent_failure)) if concurrent_failure.exhausted_class.is_none() => {
-                return Err(concurrent_failure.error);
-            }
-            Err(join_error) if !join_error.is_cancelled() => {
-                return Err(IngestError::SourceSegmentFetchTaskStopped {
-                    reason: join_error.to_string(),
-                });
-            }
-            Ok(_) | Err(_) => {}
-        }
-    }
+    state.abort_in_flight_segments().await?;
     state.completed_segments.clear();
     state.completed_segment_bytes = 0;
     record_source_fetch_queue_state(state);
@@ -1079,14 +1091,44 @@ mod tests {
     use parking_lot::Mutex;
     use tokio_util::task::AbortOnDropHandle;
     use zinder_core::{BlockHeight, Network, NetworkUpgradeActivations};
-    use zinder_source::{SourceChainSegment, SourceChainSegmentStats};
+    use zinder_source::{SourceChainSegment, SourceChainSegmentStats, SourceFailureClass};
 
     use super::{
         CANONICAL_STAGE_SOURCE_FETCH, PrefetchedSourceSegment, SourceBlockStreamState,
         SourceSegmentFeedbackAction, SourceSegmentSizer, apply_source_segment_feedback_action,
         source_prefetch_queue_accounting,
     };
-    use crate::writer::construction::watermark::ByteWatermark;
+    use crate::{
+        chain_ingest::{IngestError, SourceRetryFailure},
+        writer::construction::watermark::ByteWatermark,
+    };
+
+    #[tokio::test]
+    async fn aborting_prefetch_preserves_a_completed_rate_limit_failure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut state = test_source_prefetch_state()?;
+        let rate_limited = tokio::spawn(async {
+            Err(SourceRetryFailure {
+                error: IngestError::SourceRetryDeadlineExceeded {
+                    operation: "getblock".to_owned(),
+                    reason: "HTTP 429".to_owned(),
+                },
+                exhausted_class: Some(SourceFailureClass::NodeRateLimited),
+            })
+        });
+        while !rate_limited.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        state
+            .in_flight_segments
+            .push(AbortOnDropHandle::new(rate_limited));
+
+        assert!(matches!(
+            state.abort_in_flight_segments().await,
+            Err(IngestError::SourceRetryDeadlineExceeded { reason, .. }) if reason == "HTTP 429"
+        ));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn response_too_large_feedback_retains_disjoint_future_source_prefetch()
