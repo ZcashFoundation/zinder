@@ -17,7 +17,12 @@ use zinder_ingest::{
     CanonicalFollower, CanonicalStoreDamageSignal, DEFAULT_MAX_REPLACEMENT_BYTES,
     canonical_control_channel, follow_canonical_tip_with_control,
 };
-use zinder_projector::recovery_archive::RECOVERY_ARCHIVE_MANIFEST_FILE_NAME;
+use zinder_projector::{
+    recovery_archive::RECOVERY_ARCHIVE_MANIFEST_FILE_NAME,
+    state_bundle::{
+        STATE_BUNDLE_FORMAT_VERSION, STATE_BUNDLE_MANIFEST_FILE_NAME, STATE_BUNDLE_TOPOLOGY,
+    },
+};
 use zinder_runtime::{BearerToken, ComposedReadiness, Readiness};
 use zinder_source::{NodeAuth, ZebraJsonRpcSource};
 use zinder_store::{RawBlobRetention, RocksDbResourceBudget};
@@ -103,7 +108,73 @@ async fn backup_receipt_verifies_and_restores_the_owner_checkpoint_offline() -> 
         },
     };
     drop(node);
+    assert_state_bundle_format_and_topology_are_pinned(root, &archive, &pin).await?;
     verify_and_restore_offline(root, &archive, &pin).await
+}
+
+/// A fresh bundle carries format 2 and topology `rocksdb`.
+///
+/// Rewriting either field in place is refused by both offline operations with
+/// the matching manifest error, before any payload is copied. The outer
+/// manifest is left as is, because its digest check runs after the inner
+/// manifest validation.
+async fn assert_state_bundle_format_and_topology_are_pinned(
+    root: &Path,
+    archive: &Path,
+    pin: &str,
+) -> Result<()> {
+    let manifest_path = archive.join(STATE_BUNDLE_MANIFEST_FILE_NAME);
+    let original = fs::read(&manifest_path)?;
+    let fresh: serde_json::Value = serde_json::from_slice(&original)?;
+    assert_eq!(fresh["format_version"], 2);
+    assert_eq!(fresh["format_version"], STATE_BUNDLE_FORMAT_VERSION);
+    assert_eq!(fresh["topology"], "rocksdb");
+    assert_eq!(fresh["topology"], STATE_BUNDLE_TOPOLOGY);
+
+    let destination = root.join("refused-restore");
+    let cases = [
+        ("format_version", json!(1), "format version must be 2"),
+        (
+            "topology",
+            json!("rocksdb-single-host"),
+            "topology must be exactly rocksdb",
+        ),
+    ];
+    for (field, replacement, expected) in cases {
+        let mut rewritten = fresh.clone();
+        rewritten[field] = replacement;
+        fs::write(&manifest_path, serde_json::to_vec(&rewritten)?)?;
+        for operation in ["verify", "restore"] {
+            let mut command = projector(root);
+            command
+                .args([operation, "--network", "zcash-regtest", "--sha256", pin])
+                .arg("--archive")
+                .arg(archive);
+            if operation == "restore" {
+                command.arg("--into").arg(&destination);
+            }
+            let output = timeout(WAIT, command.output()).await??;
+            assert_eq!(output.status.code(), Some(1), "{operation} {field}");
+            assert_eq!(output.stdout, b"");
+            let stderr = String::from_utf8(output.stderr)?;
+            assert!(
+                stderr.contains(expected),
+                "{operation} {field} was not refused for {expected:?}: {stderr}"
+            );
+            assert!(!destination.exists(), "{operation} {field}");
+            let staged = fs::read_dir(root)?
+                .filter_map(std::result::Result::ok)
+                .any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".zinder-restore-")
+                });
+            assert!(!staged, "{operation} {field} left a restore stage");
+        }
+    }
+    fs::write(&manifest_path, original)?;
+    Ok(())
 }
 
 fn write_projector_config(

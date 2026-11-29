@@ -4,14 +4,14 @@ Pick the section that matches what you are doing. Each page states at the top wh
 
 ## Start & Evaluate
 
-- [Features and roadmap](features.md): why choose Zinder, reliability and verification guarantees, deployment profiles, packaging options, and what is supported in `v0.26.0` versus in flight or planned.
+- [Features and roadmap](features.md): why choose Zinder, reliability and verification guarantees, deployment profiles, packaging options, and what is supported on `main` versus in flight or planned.
 - [Use cases](use-cases.md): consumer integration patterns for light wallets, browser wallets, native backends, payment trackers, faucets, and explorers.
 - [Indexer comparison](reference/indexer-comparison.md): Zinder beside Zebra, Zakura, ztreamer, Zingod, and Go lightwalletd, feature by feature.
 - [How Zinder works](architecture/overview.md): the runtimes, the stores, and how a block becomes a wallet response.
 
 ## Deploy & Operate
 
-Start with [Deploying Zinder](runbooks/deploying.md) for preset selection, `v0.26.0` host sizing, ports, cloud options, and the zero-TOML Docker Compose quickstart (or browse [deploy/README.md](../deploy/README.md)).
+Start with [Deploying Zinder](runbooks/deploying.md) for preset selection, host sizing, ports, cloud options, and the zero-TOML Docker Compose quickstart (or browse [deploy/README.md](../deploy/README.md)).
 
 - [Deploying on a VM](runbooks/deploying-on-a-vm.md): Compose + systemd, Zakura, node failover, and `zinder` binary verification.
 - [Deploying the single-volume container](runbooks/deploying-single-volume.md): single-volume `zinder serve` deployments on PaaS platforms (e.g., Railway) and Kubernetes `StatefulSet`.
