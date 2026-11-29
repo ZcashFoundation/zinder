@@ -18,6 +18,7 @@ use zinder_wallet_projection::{
 
 use crate::{
     RocksDbWalletError, RocksDbWalletStore, WalletProjectionReplaySource,
+    WalletReadyHandoffAuthority,
     build::{
         authenticated_settled_checkpoint, canonical_source_identity, settled_fence_from_checkpoint,
         validate_wallet_settled_fence,
@@ -41,6 +42,8 @@ pub struct RocksDbWalletFencedStore {
     store_path: PathBuf,
     control: WalletStoreControlRecord,
     evidence: WalletProjectionFencedEvidence,
+    /// Set when a publication's outcome is unknown, so this handle may lag disk.
+    stale: bool,
 }
 
 impl RocksDbWalletFencedStore {
@@ -55,6 +58,7 @@ impl RocksDbWalletFencedStore {
             store_path,
             control,
             evidence,
+            stale: false,
         }
     }
 
@@ -64,9 +68,17 @@ impl RocksDbWalletFencedStore {
     /// digest the wallet recorded at its fence height, derived from its
     /// persisted settled checkpoints. A canonical tip that advanced since the
     /// wallet was built passes. A rebuilt or replaced canonical history fails
-    /// with [`RocksDbWalletError::SettledFenceMismatch`] and leaves the wallet
-    /// unchanged. A BUILDING store fails with
+    /// with [`RocksDbWalletError::SettledFenceMismatch`], and a view that has
+    /// not settled through the fence fails with
+    /// [`RocksDbWalletError::SettledFenceNotYetSettled`]; both leave the
+    /// wallet unchanged. A BUILDING store fails with
     /// [`RocksDbWalletError::StoreNotReady`].
+    ///
+    /// The check reads only `canonical_store`. When that is a pinned
+    /// secondary, it attests the fence against the pinned view, not against
+    /// the current canonical writer. [`Self::advance_to_ready`] proves
+    /// current-writer admission through its [`WalletReadyHandoffAuthority`]
+    /// before it publishes READY.
     pub fn open<Source>(
         path: impl AsRef<Path>,
         expected_network: Network,
@@ -112,6 +124,7 @@ impl RocksDbWalletFencedStore {
             store_path,
             control,
             evidence,
+            stale: false,
         })
     }
 
@@ -219,6 +232,7 @@ impl RocksDbWalletFencedStore {
     where
         Source: WalletProjectionReplaySource + ?Sized,
     {
+        self.require_current()?;
         let current = self.fence();
         if target_height <= current.through().height {
             return Ok(current);
@@ -299,7 +313,9 @@ impl RocksDbWalletFencedStore {
         };
         let next_control =
             self.next_control(WalletProjectionBuildState::Fenced(evidence.clone()))?;
-        publish_projection_advance(&self.bounded_open, &self.control, planned, &next_control)?;
+        let published =
+            publish_projection_advance(&self.bounded_open, &self.control, planned, &next_control);
+        self.mark_stale_on_unconfirmed(published)?;
         self.control = next_control;
         self.evidence = evidence;
         Ok(self.fence())
@@ -307,30 +323,44 @@ impl RocksDbWalletFencedStore {
 
     /// Advances through the canonical store's READY fence and publishes READY.
     ///
-    /// The store first advances to the canonical settled tip in settled
-    /// steps. One final atomic transition then applies the unsettled blocks
-    /// through the canonical visible tip, writes their undo rows, and
-    /// replaces FENCED with READY evidence for the canonical source's epoch,
-    /// tip, event, and sequence digest. The returned store is READY and
-    /// follows canonical events from that fence. On any error the store stays
-    /// FENCED at the last completed step.
+    /// The rows come from `canonical_store`, which may be a secondary pinned
+    /// at an older fence; the published READY evidence names that view's
+    /// epoch, tip, event, and sequence digest. `authority` speaks for the
+    /// current canonical writer, and the handoff runs in this order:
+    ///
+    /// 1. The store adopts the writer's effective reorg window as its undo
+    ///    depth when that window is deeper, so the next append after READY
+    ///    fits the undo suffix.
+    /// 2. The writer retains the view's event before any step is written.
+    /// 3. The store advances to the view's settled tip in settled steps, and
+    ///    the retention is renewed after each one.
+    /// 4. One final transition is planned for the unsettled blocks through
+    ///    the view's visible tip with their undo rows. Immediately before its
+    ///    write, the writer must still admit the view's event.
+    ///
+    /// The returned store is READY and follows canonical events from that
+    /// event, whose retention `authority` still holds. A refusal leaves the
+    /// store FENCED at the last completed step.
     ///
     /// Both limits in `options` bind every transition, including the final
     /// one and a READY publication that writes only the control record. A
     /// canonical unsettled suffix longer than
     /// [`WalletFenceAdvanceOptions::max_transition_blocks`] fails with
-    /// [`RocksDbWalletError::ReadyHandoffExceedsTransitionBlocks`], and one
-    /// deeper than the store's undo depth fails with
-    /// [`RocksDbWalletError::ReadyHandoffExceedsUndoDepth`], both before any
-    /// step is written.
-    pub fn advance_to_ready<Source>(
+    /// [`RocksDbWalletError::ReadyHandoffExceedsTransitionBlocks`] before any
+    /// step is written. A publication whose outcome is unknown fails with
+    /// [`RocksDbWalletError::PublicationUnconfirmed`]: the store may already
+    /// be READY, so reopen it and inspect its state before retrying.
+    pub fn advance_to_ready<Source, Authority>(
         mut self,
         canonical_store: &Source,
         options: WalletFenceAdvanceOptions,
+        authority: &mut Authority,
     ) -> Result<RocksDbWalletStore, RocksDbWalletError>
     where
         Source: WalletProjectionReplaySource + ?Sized,
+        Authority: WalletReadyHandoffAuthority + ?Sized,
     {
+        self.require_current()?;
         let canonical_ready = canonical_store.wallet_projection_ready_evidence();
         let source = canonical_source_identity(&canonical_ready);
         let settled_tip = source.settled_tip();
@@ -346,20 +376,29 @@ impl RocksDbWalletFencedStore {
                 max_transition_blocks: max_transition_blocks(options),
             });
         }
+        let writer_window = authority.reorg_window_blocks()?;
+        if writer_window > self.control.supported_reorg_depth {
+            self.raise_supported_reorg_depth(writer_window)?;
+        }
         if unsettled_blocks > self.control.supported_reorg_depth {
             return Err(RocksDbWalletError::ReadyHandoffExceedsUndoDepth {
                 unsettled_blocks,
                 supported_reorg_depth: self.control.supported_reorg_depth,
             });
         }
-        self.advance_to_settled_fence(canonical_store, settled_tip.height, options)?;
-        authenticated_settled_checkpoint(canonical_store, self.control.network, self.fence())?;
+        let network = self.control.network;
+        authority.retain_event(network, source)?;
+        while self.fence().through().height < settled_tip.height {
+            self.advance_settled_step(canonical_store, settled_tip.height, options)?;
+            authority.renew_retention()?;
+        }
+        authenticated_settled_checkpoint(canonical_store, network, self.fence())?;
         if self.fence().through() != settled_tip {
             return Err(RocksDbWalletError::CanonicalSourceFenceMismatch {
                 reason: "wallet fence differs from the canonical settled tip",
             });
         }
-        let ready_evidence = self.publish_ready(canonical_store, source, options)?;
+        let ready_evidence = self.publish_ready(canonical_store, source, options, authority)?;
         let block_hash_cache = BlockHashChunkCache::for_bounded_open(&self.bounded_open);
         Ok(RocksDbWalletStore {
             bounded_open: self.bounded_open,
@@ -372,15 +411,18 @@ impl RocksDbWalletFencedStore {
     }
 
     /// Writes READY evidence for `source` on top of a store fenced at its settled tip.
-    fn publish_ready<Source>(
+    fn publish_ready<Source, Authority>(
         &mut self,
         canonical_store: &Source,
         source: WalletCanonicalSourceIdentity,
         options: WalletFenceAdvanceOptions,
+        authority: &mut Authority,
     ) -> Result<WalletProjectionReadyEvidence, RocksDbWalletError>
     where
         Source: WalletProjectionReplaySource + ?Sized,
+        Authority: WalletReadyHandoffAuthority + ?Sized,
     {
+        let network = self.control.network;
         let settled_tip = source.settled_tip();
         let visible_tip = source.source_position().tip;
         let Some(first_unsettled) = settled_tip
@@ -406,12 +448,14 @@ impl RocksDbWalletFencedStore {
             };
             let next_control =
                 self.next_control(WalletProjectionBuildState::Ready(ready_evidence.clone()))?;
-            publish_control_only(
+            authority.admit_ready(network, source)?;
+            let published = publish_control_only(
                 &self.bounded_open,
                 &self.control,
                 &next_control,
                 options.max_transition_logical_bytes,
-            )?;
+            );
+            self.mark_stale_on_unconfirmed(published)?;
             self.control = next_control;
             return Ok(ready_evidence);
         };
@@ -446,7 +490,10 @@ impl RocksDbWalletFencedStore {
         };
         let next_control =
             self.next_control(WalletProjectionBuildState::Ready(ready_evidence.clone()))?;
-        publish_projection_advance(&self.bounded_open, &self.control, planned, &next_control)?;
+        authority.admit_ready(network, source)?;
+        let published =
+            publish_projection_advance(&self.bounded_open, &self.control, planned, &next_control);
+        self.mark_stale_on_unconfirmed(published)?;
         self.control = next_control;
         Ok(ready_evidence)
     }
@@ -459,6 +506,7 @@ impl RocksDbWalletFencedStore {
         &mut self,
         supported_reorg_depth: u32,
     ) -> Result<(), RocksDbWalletError> {
+        self.require_current()?;
         if supported_reorg_depth == self.control.supported_reorg_depth {
             return Ok(());
         }
@@ -471,14 +519,37 @@ impl RocksDbWalletFencedStore {
             supported_reorg_depth,
             ..self.next_control(self.control.build_state.clone())?
         };
-        publish_control_only(
+        let published = publish_control_only(
             &self.bounded_open,
             &self.control,
             &next_control,
             WalletFenceAdvanceOptions::DEFAULT_TRANSITION_LOGICAL_BYTES,
-        )?;
+        );
+        self.mark_stale_on_unconfirmed(published)?;
         self.control = next_control;
         Ok(())
+    }
+
+    /// Refuses further use of a handle whose last publication was unconfirmed.
+    const fn require_current(&self) -> Result<(), RocksDbWalletError> {
+        if self.stale {
+            return Err(RocksDbWalletError::FencedHandleStale);
+        }
+        Ok(())
+    }
+
+    /// Marks the handle stale when a publication's outcome is unknown.
+    fn mark_stale_on_unconfirmed(
+        &mut self,
+        published: Result<(), RocksDbWalletError>,
+    ) -> Result<(), RocksDbWalletError> {
+        if matches!(
+            published,
+            Err(RocksDbWalletError::PublicationUnconfirmed { .. })
+        ) {
+            self.stale = true;
+        }
+        published
     }
 
     fn next_control(
@@ -520,3 +591,6 @@ where
         },
     )
 }
+
+#[cfg(test)]
+mod tests;

@@ -95,7 +95,7 @@ If transfer stops, resume or repeat it with your transfer client and verify agai
 
 The shipped commands can report a wallet projection digest at a newly captured fence. They provide no digest lookup at an operator-selected height. The sampled wallet-store check covers the returned address history page.
 
-Verification and restore check canonical and wallet schemas before copying. Rebuild from empty paths on a schema bump ([ADR-0004](../adrs/0004-storage-and-deployment-topologies.md)).
+Verification and restore check canonical and wallet schemas before copying. Rebuild from empty paths on a schema bump ([ADR-0004](../adrs/0004-storage-and-deployment-topologies.md)). Releases after v0.30.0 read only wallet schema 3, so they refuse a backup captured with wallet schema 2 before copying it; [Rebuild a refused wallet store](initial-sync.md#rebuild-a-refused-wallet-store) gives the message and the rebuild steps. Capture a new backup once the rebuilt wallet is READY.
 
 ## Verified edge snapshot bootstrap (`ADR-0024`)
 

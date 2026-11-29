@@ -319,15 +319,28 @@ batch, so a crash leaves the store FENCED at the last completed step. A target
 above the canonical settled tip is refused before any step. A step that would
 exceed its logical-byte limit is retried with half as many blocks.
 
-To become READY, the store first advances to the canonical settled tip. One
-more transition then applies the unsettled blocks through the visible tip with
-their undo rows and records the canonical epoch, tip, and chain event, after
-which the store follows canonical events like a freshly built READY store. The
-caller's block and logical-byte limits bind that transition too, including when
-it writes only the control record. An unsettled suffix longer than the block
-limit, or deeper than the store's undo depth, is refused before any step. A
-FENCED store holds no undo rows, so it can raise its undo depth to a deeper
-canonical reorg window first.
+To become READY, the store replays from the canonical view it is given, which
+can be a secondary pinned at an older fence, and the current canonical writer
+admits the result. Before any step, the store adopts the writer's reorg window
+as its undo depth when that window is deeper, so the next append after READY
+fits the undo rows, and the writer retains the view's chain event. The store
+then advances to the view's settled tip, renewing that retention after each
+step. One more transition applies the unsettled blocks through the view's
+visible tip with their undo rows and records the view's epoch, tip, and chain
+event. Immediately before that write, the writer must still retain the event
+and record the same tip for its epoch, so following can resume from it. The
+READY store then follows canonical events, and its evidence (projection
+digest and accumulator, row counts, UTXO summary, undo rows, and source
+position) equals a READY build at the same canonical fence. The RocksDB files
+themselves can differ.
+
+The caller's block and logical-byte limits bind that last transition too,
+including when it writes only the control record. An unsettled suffix longer
+than the block limit, or deeper than the undo depth the store can adopt, is
+refused before any step. A write whose readback does not confirm it fails with
+`PublicationUnconfirmed`: the store may already hold the new state, so the
+caller reopens it and inspects its control record before retrying, and a FENCED
+handle that saw such a failure refuses further use.
 
 **Row digest.** The row accumulator is a 2,048-byte `LtHash16` accumulator
 over every row of the seven families (`WalletProjectionRowFamily` tags `1..=7`,

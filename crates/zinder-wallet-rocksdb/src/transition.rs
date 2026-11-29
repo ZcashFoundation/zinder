@@ -628,16 +628,12 @@ pub(crate) fn publish_projection_advance(
     let mut write_options = WriteOptions::default();
     write_options.set_sync(true);
     crash_point("wallet_projection.fenced_advance.before_atomic_write");
-    bounded_open
+    let written = bounded_open
         .db
         .write_opt(&batch, &write_options)
-        .map_err(|source| RocksDbWalletError::rocksdb("atomic wallet fenced advance", source))?;
+        .map_err(|source| RocksDbWalletError::rocksdb("atomic wallet fenced advance", source));
     crash_point("wallet_projection.fenced_advance.after_atomic_write");
-    if decode_only_control(bounded_open)? != *next_control {
-        return Err(RocksDbWalletError::AdmissionChanged {
-            reason: "wallet control differs after the atomic fenced advance",
-        });
-    }
+    confirm_publication(bounded_open, next_control, "fenced advance", written)?;
     Ok(())
 }
 
@@ -665,22 +661,65 @@ pub(crate) fn publish_control_only(
     }
     let mut write_options = WriteOptions::default();
     write_options.set_sync(true);
-    bounded_open
+    let written = bounded_open
         .db
         .put_opt(
             zinder_wallet_projection::WALLET_STORE_CONTROL_KEY,
             &encoded_control,
             &write_options,
         )
-        .map_err(|source| {
-            RocksDbWalletError::rocksdb("wallet fenced control publication", source)
-        })?;
-    if decode_only_control(bounded_open)? != *next_control {
-        return Err(RocksDbWalletError::AdmissionChanged {
-            reason: "wallet control differs after the fenced control publication",
-        });
+        .map_err(|source| RocksDbWalletError::rocksdb("wallet fenced control publication", source));
+    confirm_publication(
+        bounded_open,
+        next_control,
+        "fenced control publication",
+        written,
+    )
+}
+
+/// Confirms a synchronous publication by reading its control record back.
+///
+/// Everything before the write is a refusal that changed nothing. From the
+/// write on, a failure leaves the durable state unknown, so it is reported
+/// as [`RocksDbWalletError::PublicationUnconfirmed`] and the caller must
+/// reopen the store before it retries.
+fn confirm_publication(
+    bounded_open: &BoundedRocksDbOpen,
+    next_control: &WalletStoreControlRecord,
+    operation: &'static str,
+    written: Result<(), RocksDbWalletError>,
+) -> Result<(), RocksDbWalletError> {
+    let unconfirmed = |source: RocksDbWalletError| RocksDbWalletError::PublicationUnconfirmed {
+        operation,
+        source: Box::new(source),
+    };
+    written.map_err(unconfirmed)?;
+    #[cfg(test)]
+    if FAIL_NEXT_PUBLICATION_CONFIRMATION.replace(false) {
+        return Err(unconfirmed(RocksDbWalletError::AdmissionChanged {
+            reason: "injected control readback failure after the publication write",
+        }));
+    }
+    if decode_only_control(bounded_open).map_err(unconfirmed)? != *next_control {
+        return Err(unconfirmed(RocksDbWalletError::AdmissionChanged {
+            reason: "wallet control differs after the publication write",
+        }));
     }
     Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes the next publication on this thread fail after its write.
+    static FAIL_NEXT_PUBLICATION_CONFIRMATION: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Makes the next fenced publication on this thread report an unconfirmed
+/// write after its synchronous write succeeds.
+#[cfg(test)]
+pub(crate) fn fail_next_publication_confirmation() {
+    FAIL_NEXT_PUBLICATION_CONFIRMATION.set(true);
 }
 
 #[cfg(test)]

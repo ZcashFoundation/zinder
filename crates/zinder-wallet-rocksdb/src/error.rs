@@ -157,6 +157,43 @@ pub enum RocksDbWalletError {
         /// Settled tip height of the canonical view that was checked.
         canonical_settled_height: u32,
     },
+    /// A synchronous wallet publication may have reached disk without confirmation.
+    ///
+    /// The write itself failed or its control readback did not confirm it, so
+    /// the durable state may already be the new one. Reopen the store and
+    /// inspect its control record before retrying.
+    #[error(
+        "wallet {operation} may have been written but was not confirmed; reopen the wallet store and inspect its control record before retrying"
+    )]
+    PublicationUnconfirmed {
+        /// Publication whose outcome is unknown.
+        operation: &'static str,
+        /// Write or readback failure that left the outcome unknown.
+        #[source]
+        source: Box<Self>,
+    },
+    /// A FENCED handle saw an unconfirmed publication and no longer matches disk.
+    #[error(
+        "this FENCED wallet handle saw an unconfirmed publication and may lag the durable store; drop it and reopen the wallet store"
+    )]
+    FencedHandleStale,
+    /// The current canonical writer did not admit a READY handoff.
+    #[error(
+        "the current canonical writer does not admit the READY handoff: {reason}; the wallet stays FENCED"
+    )]
+    ReadyHandoffNotAdmitted {
+        /// Exact admission failure.
+        reason: &'static str,
+    },
+    /// The current canonical writer refused to retain or renew the handoff's event.
+    #[error(
+        "the current canonical writer refused to retain the READY handoff's event; the wallet stays FENCED"
+    )]
+    ReadyHandoffRetention {
+        /// Canonical retention failure.
+        #[source]
+        source: CanonicalStoreError,
+    },
     /// A fenced advance named a target above the canonical settled tip.
     #[error(
         "fenced wallet advance target height {target_height} lies above the canonical settled tip at height {canonical_settled_height}; no step was written"

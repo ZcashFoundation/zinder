@@ -24,3 +24,7 @@ docs/prd/
 
 # Browser-automation scratch (Playwright MCP).
 .playwright-mcp/
+
+# Python bytecode written when repository scripts run.
+__pycache__/
+*.py[cod]
