@@ -24,6 +24,7 @@ pub const fn default_ops_listen_addr(service: RuntimeService) -> &'static str {
         RuntimeService::CompatLightwalletd => "127.0.0.1:9107",
         RuntimeService::CompatCipherscan => "127.0.0.1:9108",
         RuntimeService::Explorer => "127.0.0.1:9069",
+        RuntimeService::Materializer => "127.0.0.1:9111",
     }
 }
 
@@ -38,9 +39,10 @@ pub const fn default_grpc_listen_addr(service: RuntimeService) -> Option<&'stati
         RuntimeService::Query => Some("127.0.0.1:9102"),
         RuntimeService::CompatLightwalletd => Some("127.0.0.1:9067"),
         RuntimeService::Explorer => Some("127.0.0.1:9068"),
-        RuntimeService::CompatCipherscan | RuntimeService::Ingest | RuntimeService::Projector => {
-            None
-        }
+        RuntimeService::CompatCipherscan
+        | RuntimeService::Ingest
+        | RuntimeService::Projector
+        | RuntimeService::Materializer => None,
     }
 }
 
@@ -73,14 +75,15 @@ mod tests {
             default_ops_listen_addr(RuntimeService::CompatLightwalletd),
             default_ops_listen_addr(RuntimeService::CompatCipherscan),
             default_ops_listen_addr(RuntimeService::Explorer),
+            default_ops_listen_addr(RuntimeService::Materializer),
         ]
         .into_iter()
         .collect();
         assert_eq!(
             ports.len(),
-            6,
+            7,
             "per-service ops ports must be distinct so a single host can run \
-             all six binaries without port conflicts",
+             all seven binaries without port conflicts",
         );
     }
 

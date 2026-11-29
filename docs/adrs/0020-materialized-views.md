@@ -54,15 +54,18 @@ this one, or [ADR-0019](0019-explorer-plane.md) for Explorer paging.
    The projector and the wallet readers never wait for the materializer, and
    an Explorer that cannot admit the view store serves only its canonical
    methods. Isolation beyond that depends on the deployment layout. As a
-   separate service with its own memory limit, such as a native systemd unit
-   or its own container, the materializer's crash, out-of-memory kill, and
-   restart are its own, and a canonical writer restart does not restart it.
+   separate service, such as a native systemd unit or its own container, the
+   materializer's crash and restart are its own, and a canonical writer
+   restart does not restart it. Its out-of-memory kill is its own only when
+   the operator gives that service a memory limit; the shipped native units
+   set none, and a separate service alone gives a separate cgroup, not a
+   limit. Every layout starts the Explorer once the materializer has recorded
+   the view store's manifest or two minutes pass, whichever comes first.
    Under a unified supervisor (`zinder index` or `zinder serve`) the roles
    share one process group and one container memory limit: the supervisor
-   starts the Explorer once the view store exists, the materializer has
-   exited, or two minutes pass, drops an exited materializer without stopping
-   the other roles,
-   and never requires it for readiness. The materializer there makes itself
+   also starts the Explorer as soon as a supervised materializer exits, drops
+   an exited materializer without stopping the other roles, and never
+   requires it for readiness. The materializer there makes itself
    the kernel's first out-of-memory victim and pauses replay as the
    container nears its limit, which does not cap its memory. Any other
    role's exit, ingest's included, still drains the whole group; that shared
@@ -125,10 +128,11 @@ this one, or [ADR-0019](0019-explorer-plane.md) for Explorer paging.
    whole heights in height order; when a height cannot be read, the batch
    writes nothing and replay retries. Replay applies a retained event only
    while its target tip is canonical at the admitted fence, so the heights it
-   reads hold that event's branch. Without a transition record, when the next
-   retained event's target tip is not canonical, replay applies no retained
-   event and recovers from canonical heights (decision 8). A record keeps the
-   rules of decision 7.
+   reads hold that event's branch. When the next retained event's target tip
+   is not canonical, replay applies no retained event and recovers from
+   canonical heights (decision 8), with or without a transition record. A
+   recovery that yields with a record continues on the next pass under
+   decision 7, even while the displaced event is still retained.
    The first batch of a reverting transition removes every reverted row, from
    view-local rows and undo, in the same write that applies the first
    replacement heights. Every batch but the last writes, in the same write as
@@ -144,11 +148,15 @@ this one, or [ADR-0019](0019-explorer-plane.md) for Explorer paging.
      exists, even when rows return to their earlier values; and
    - whether any batch since the last completed transition removed rows.
 
-   The dirty height and the revert indicator carry forward until a transition
+   A record whose surviving tip is not below its target tip, whose next height
+   is not one above its surviving tip, whose dirty height is above its
+   surviving tip, or whose settled tip is above its tip does not decode. The
+   dirty height and the revert indicator carry forward until a transition
    completes. The last batch advances the cursors of the views in shared
-   replay to the target and deletes the record and any replay-stop marker in
-   the same write. A transition with no heights left to apply completes in
-   one metadata-only write. This layer writes only the `apply` phase and
+   replay to the target and deletes the record in the same write. A
+   transition with no heights left to apply completes in one metadata-only
+   write, including a recovery whose views already hold every canonical
+   height up to its fence. This layer writes only the `apply` phase and
    refuses any other with the stop in decision 8.
 7. **A restart resolves the record before it chooses any block work.**
    Replay's next transition is the retained event strictly after the views'
@@ -181,20 +189,24 @@ this one, or [ADR-0019](0019-explorer-plane.md) for Explorer paging.
    with `InterruptedRollbackUnsupported`, a record this release cannot
    decode, such as a later record version, stops it with a decode error, and
    any other pairing of a record with the next transition stops it with
-   `TransitionRecordMismatch`. While stopped, the materializer writes no
-   block-derived rows, keeps retrying each pass, writes a replay-stop marker
-   with the reason into the view store in a batch of its own, and reports it
-   in `zinder_materialized_view_replay_stopped`. The operator rebuilds the
+   `TransitionRecordMismatch`. On a stop, the materializer writes a
+   replay-stop marker with the reason into the view store in a batch of its
+   own and reports it in `zinder_materialized_view_replay_stopped`. The
+   marker is terminal: no later write clears it, and every later pass stops
+   on it before reading the record and writes no block-derived rows, even
+   when the stopped branch becomes canonical again. The operator rebuilds the
    views on a fresh path, as the
    [Explorer runbook](../runbooks/deploying-on-a-vm.md#add-the-explorer)
-   describes. A revert that needs a missing undo row also fails without
-   writing, so the views keep the state of their last batch. Without a
-   record, when retained events no longer cover the views' cursor, the views
-   have no unanimous cursor, or the next retained event's target tip is not
-   canonical, the materializer checks the newest block the views applied: when it is canonical, it applies the canonical heights
-   above it toward a target at its admitted fence; when it was replaced, it
-   reverts the reorg window below it and reapplies from canonical heights.
-   That trusts the newest applied block for every row below it.
+   describes. A revert that finds any view's undo entry for a height missing
+   fails the whole write, so no view's rows, state, or cursor moves. When
+   retained events no longer cover the views' cursor, the views have no
+   unanimous cursor, or the next retained event's target tip is not
+   canonical, the materializer checks the newest block the views applied:
+   when it is canonical, it applies the canonical heights above it toward a
+   target at its admitted fence; when it was replaced, it reverts the reorg
+   window below it and reapplies from canonical heights. Either way the
+   recovery completes at that fence. That trusts the newest applied block for
+   every row below it.
 9. **Reverts are path independent for block-derived rows.** After any
    sequence of reorgs, pauses, and restarts that replay completes, every
    block-derived view holds the same bytes as a fresh store that applied only
@@ -215,9 +227,14 @@ this one, or [ADR-0019](0019-explorer-plane.md) for Explorer paging.
     while `IngestControl.WriterStatus` reports `FOLLOWING_TIP`, the memory
     governor permits, and, on the `rocksdb` topology, the volume holds more
     than `materializer.min_free_bytes`. Replay checks these gates between
-    event pages and before every write batch, and pauses while the writer
-    constructs, catches up, or cannot answer. The per-view backfills and the
-    ranking build also wait until block replay covers the visible tip.
+    event pages, after it reads a batch's blocks, and again under the view
+    write lock before every write, and pauses while the writer constructs,
+    catches up, or cannot answer. The ranking build checks them under the
+    same lock before each step's write. Cursor seeding runs once at startup,
+    after the gates first admit view work. The per-view backfills also wait
+    until the newest block the views applied is the visible tip, by height
+    and hash. The ranking build runs beside block replay over settled heights
+    no higher than the views' and joins them at a settled height.
     Undo-index pruning is exempt, because it only deletes undo below the
     reorg window and frees space. Canonical storage alone cannot tell catch-up
     from tip follow, so the phase comes from the writer
@@ -245,7 +262,9 @@ this one, or [ADR-0019](0019-explorer-plane.md) for Explorer paging.
     response records the marker and the secondary's catch-up generation when
     it starts, and is refused if a secondary catch-up during the request
     observed the marker appear or clear; a writer-side batch boundary alone
-    does not order a reader's check before its row reads. While the marker is
+    does not order a reader's check before its row reads. A response that
+    combines several views without one snapshot, such as `RecentTransactions`,
+    is also refused when any catch-up lands between its view reads. While the marker is
     present, a request that requires a view fails as retryably unavailable, an
     optional view-backed field is left empty and named unavailable (ADR-0019
     decision 4), and view capabilities are withheld. Canonical methods keep
@@ -353,8 +372,25 @@ observes in this layer.
   replacement's blocks are readable at the admitted fence and the displaced
   rows' undo is present, the views revert the displaced rows and equal a
   fresh store on the winning branch. When a block cannot be read, the batch
-  writes nothing and replay retries; when undo is missing, replay fails
-  without writing (decision 8).
+  writes nothing and replay retries; when any view's undo entry is missing,
+  the whole write fails and no view's rows, state, or cursor moves
+  (decision 8).
+- **A stopped branch that wins again.** Replay stopped with
+  `InterruptedTransitionReplaced`, and a later reorg makes the stopped
+  branch canonical again. Replay stays stopped on the marker, writes no
+  rows, and keeps the record and cursors.
+- **A recovery that yields over a displaced event.** The views hold A, a
+  retained event names B, and C has replaced B. Recovery writes its first
+  page toward C and yields while B's event is still retained; the next pass
+  continues the recovery instead of selecting B, and the result equals a
+  fresh store on C.
+- **A branch that returns before replay sees the reorg.** The views hold A,
+  and the chain moves to B and back to A before replay applies B's event.
+  Recovery finds every canonical height already applied and completes in a
+  metadata-only write that moves the cursors to its fence.
+- **A record that skips its successor.** A record whose next height is not
+  one above its surviving tip does not decode; replay stops and writes no
+  rows.
 - **A writer that is not following the tip.** No view rows are written until
   `WriterStatus` reports `FOLLOWING_TIP`.
 
@@ -386,10 +422,11 @@ observes in this layer.
 - Replay cost per height stays one fact load per batch, however many views
   it dispatches.
 - An Explorer deployment runs one more process. A materializer crash stops
-  neither canonical ingest nor wallet serving in any layout. Out-of-memory
-  containment and independent restarts hold only where the materializer runs
-  as its own service with its own limit; under a unified supervisor, an
-  ingest exit restarts the whole group, views included.
+  neither canonical ingest nor wallet serving in any layout. Independent
+  restarts hold where the materializer runs as its own service, and
+  out-of-memory containment only where that service also has a memory limit
+  the operator sets; under a unified supervisor, an ingest exit restarts the
+  whole group, views included.
 - The materializer needs the writer's control endpoint for scheduling. When
   that endpoint is down the views pause, and the Explorer keeps serving what
   they hold.
@@ -435,6 +472,8 @@ observes in this layer.
 
 ## Revision history
 
+- 2026-11-29. Decision 1 starts the Explorer once the view store's manifest is recorded. Decision 6 validates the record's height invariants and continues a recovery over a displaced retained event. Decision 8 makes the replay-stop marker terminal, fails the whole write on a missing undo entry, and completes every recovery at its fence. Decision 10 rechecks the gates after a batch's reads and under the write lock, gates the backfills on the views' tip identity, and runs the ranking build beside replay. Decision 11 refuses a multi-view response that spans a catch-up.
+- 2026-11-29. Decision 1 states that a separate service gives the materializer its own cgroup but not a memory limit, which the operator sets, and that every layout bounds the Explorer's wait for the view store.
 - 2026-11-29. Decision 1 moves the writer into the `zinder-materializer`
   process, scopes its RocksDB secondary and lock to that topology, and keeps
   wallet serving independent of it, with isolation stated per deployment

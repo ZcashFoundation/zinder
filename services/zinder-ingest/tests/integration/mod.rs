@@ -1,10 +1,8 @@
-mod canonical_block_context;
 mod canonical_construction;
 mod canonical_follow;
 mod cli;
 mod env_var_contract;
 mod fixture_block;
-mod materialized_view_replay;
 mod mempool_control_deadline;
 mod mempool_cursor_recovery;
 mod mempool_snapshot_paging;
@@ -13,3 +11,4 @@ mod release_image;
 mod runtime_allocator;
 mod tree_state_densification;
 mod tree_state_verification;
+mod view_isolation;

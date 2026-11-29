@@ -124,6 +124,7 @@ above, and brevity.
 | `zinder` (`services/zinder`) | Unified CLI (`serve`, `index`, `run`, `snapshot`, `backup`, `config`, `healthcheck`) and preset supervisor shipped as the single release binary and OCI image |
 | `zinder-ingest` | Only canonical writer and owner of the live mempool |
 | `zinder-projector` | Only wallet projection writer |
+| `zinder-materializer` | Only materialized-view writer |
 | `zinder-query` | Native `WalletQuery` gRPC server |
 | `zinder-compat-lightwalletd` | Lightwalletd-compatible `CompactTxStreamer` server |
 | `zinder-explorer` | Optional `ExplorerQuery` server |

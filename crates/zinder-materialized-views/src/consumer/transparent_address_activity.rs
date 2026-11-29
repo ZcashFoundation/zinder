@@ -180,7 +180,13 @@ impl BlockKeyedConsumer for TransparentAddressActivityConsumer {
             .store
             .get_consumer(TRANSPARENT_ADDRESS_ACTIVITY_INDEX_COLUMN_FAMILY, &index_key)?
         else {
-            return Ok(());
+            // Every applied height writes an undo entry, even an empty one,
+            // so a missing entry means the view cannot revert this height.
+            return Err(Box::new(
+                TransparentAddressActivityConsumerError::UndoMissing {
+                    height: height.value(),
+                },
+            ));
         };
         if index_payload.len() % INDEX_ENTRY_LEN != 0 {
             return Err(Box::new(
@@ -373,6 +379,15 @@ fn flag_partial_rows(
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum TransparentAddressActivityConsumerError {
+    /// The per-height undo entry a revert needs is missing, so the view
+    /// cannot revert that height and must be rebuilt.
+    #[error(
+        "transparent-address-activity undo entry is missing at height {height}; the view must be rebuilt"
+    )]
+    UndoMissing {
+        /// Height whose undo entry is missing.
+        height: u32,
+    },
     /// Storage encoding of the materialized record failed.
     #[error("TransparentAddressActivityRecord prost encode failed: {0}")]
     Encode(String),
@@ -407,6 +422,32 @@ mod tests {
     use crate::{MaterializedViewStore, MaterializedViewStoreOptions};
 
     type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
+
+    #[test]
+    fn reverting_a_height_without_its_undo_entry_fails() -> TestResult {
+        let directory = tempdir()?;
+        let store = MaterializedViewStore::open(
+            directory.path(),
+            MaterializedViewStoreOptions {
+                consumers: &[TRANSPARENT_ADDRESS_ACTIVITY_SCHEMA],
+                rocksdb_resource_budget: RocksDbResourceBudget::for_local_tests(),
+                ..MaterializedViewStoreOptions::default()
+            },
+        )?;
+        let mut batch = WriteBatch::default();
+        let mut ctx = MaterializedViewConsumerCtx {
+            store: &store,
+            batch: &mut batch,
+        };
+        let outcome =
+            TransparentAddressActivityConsumer::new().revert_block(BlockHeight::new(7), &mut ctx);
+        let error = outcome.err().ok_or("a revert without undo must fail")?;
+        assert!(matches!(
+            error.downcast_ref::<TransparentAddressActivityConsumerError>(),
+            Some(TransparentAddressActivityConsumerError::UndoMissing { height: 7 })
+        ));
+        Ok(())
+    }
 
     #[test]
     fn activity_rows_store_the_transaction_id_as_internal_bytes() -> TestResult {

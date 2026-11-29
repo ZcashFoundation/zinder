@@ -21,9 +21,9 @@ epoch-bound read and secondary model.
 | --- | --- | --- | --- | --- |
 | Canonical | `zinder-ingest` | `storage.path` | Chain truth and chain event history | The node |
 | Wallet | `zinder-projector` | `wallet.path` | Transparent address indexes | The canonical store |
-| Materialized views | `zinder-ingest`, when `ingest.explorer_views = true` | `materialized-views` under `storage.path` | Explorer aggregates | The canonical store |
+| Materialized views | `zinder-materializer` | `materialized-views` under `storage.path` | Explorer aggregates | The canonical store |
 
-The canonical and wallet paths must be separate directories. When running through the unified `zinder` CLI (`zinder serve` or `zinder index`), setting `storage.data_dir` (`ZINDER_STORAGE__DATA_DIR`, defaulting to `/var/lib/zinder`) automatically derives isolated subdirectories (`canonical`, `canonical-secondary/<role>`, `wallet`, `wallet-secondary/<role>`, `checkpoints`, and `materialized-views` under `canonical`). When configuring standalone binaries explicitly, each reader (including `zinder-projector`) needs its own `storage.secondary_path` metadata directory and shares `storage.path`, with `wallet.secondary_path` added for wallet-serving readers. The [configuration reference](../reference/configuration.md) lists every key.
+The canonical and wallet paths must be separate directories. When running through the unified `zinder` CLI (`zinder serve` or `zinder index`), setting `storage.data_dir` (`ZINDER_STORAGE__DATA_DIR`, defaulting to `/var/lib/zinder`) automatically derives isolated subdirectories (`canonical`, `canonical-secondary/<role>`, `wallet`, `wallet-secondary/<role>`, `checkpoints`, and `materialized-views` under `canonical`). When configuring standalone binaries explicitly, each reader (including `zinder-projector` and `zinder-materializer`) needs its own `storage.secondary_path` metadata directory and shares `storage.path`, with `wallet.secondary_path` added for wallet-serving readers. The [configuration reference](../reference/configuration.md) lists every key.
 
 New RocksDB SSTs use block-based table format 7, the bundled engine's current
 default. The explicit setting keeps SST output at format 7 if a future engine

@@ -371,6 +371,11 @@ fn resolve_materialized_transparent_output_spends(
         .ok_or_else(|| ExplorerError::internal("MinedTransaction missing block location"))?;
     let spends = {
         let snapshot = materialized_view_store.read_snapshot();
+        // Spends are optional: unless this snapshot proves replay is not
+        // stopped, they stay unavailable.
+        if !matches!(snapshot.replay_stop(), Ok(None)) {
+            return Ok(None);
+        }
         let state = snapshot
             .consumer_state(TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME)
             .map_err(|error| ExplorerError::internal(error.to_string()))?;

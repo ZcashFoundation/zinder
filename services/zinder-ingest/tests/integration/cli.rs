@@ -75,50 +75,6 @@ fn print_config_applies_ops_listener_override() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn print_config_resolves_the_materialized_view_writer_budget() -> Result<(), Box<dyn Error>> {
-    let tempdir = tempdir()?;
-    let storage_path = tempdir.path().join("materialized-view-budget-store");
-    let config_path = tempdir.path().join("zinder-ingest.toml");
-    fs::write(&config_path, ingest_config_toml(&storage_path)?)?;
-
-    let output = zinder_ingest_command()
-        .args(["--print-config", "--config", path_str(&config_path)?])
-        .output()?;
-
-    assert!(output.status.success(), "{output:?}");
-    let stdout = String::from_utf8(output.stdout)?;
-    assert!(
-        stdout.contains("[storage.materialized_views.rocksdb]"),
-        "{stdout}"
-    );
-    assert!(stdout.contains("block_cache_bytes = 268435456"), "{stdout}");
-
-    Ok(())
-}
-
-#[test]
-fn print_config_applies_materialized_view_budget_overrides() -> Result<(), Box<dyn Error>> {
-    let tempdir = tempdir()?;
-    let storage_path = tempdir.path().join("materialized-view-override-store");
-    let config_path = tempdir.path().join("zinder-ingest.toml");
-    let config = format!(
-        "{}\n[storage.materialized_views.rocksdb]\nmax_open_files = 96\n",
-        ingest_config_toml(&storage_path)?
-    );
-    fs::write(&config_path, config)?;
-
-    let output = zinder_ingest_command()
-        .args(["--print-config", "--config", path_str(&config_path)?])
-        .output()?;
-
-    assert!(output.status.success(), "{output:?}");
-    let stdout = String::from_utf8(output.stdout)?;
-    assert!(stdout.contains("max_open_files = 96"), "{stdout}");
-
-    Ok(())
-}
-
-#[test]
 fn print_config_accepts_zebra_cookie_auth() -> Result<(), Box<dyn Error>> {
     let tempdir = tempdir()?;
     let storage_path = tempdir.path().join("cookie-auth-store");
@@ -431,7 +387,6 @@ fn print_config_renders_ingest_sub_sections() -> Result<(), Box<dyn Error>> {
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8(output.stdout)?;
     assert!(stdout.contains("[ingest]"));
-    assert!(stdout.contains("explorer_views = false"), "{stdout}");
     assert!(stdout.contains("reorg_window_blocks = 100"));
     assert!(stdout.contains("[ingest.phase_classification]"));
     assert!(stdout.contains("catchup_threshold_blocks ="));
@@ -806,7 +761,6 @@ fn wallet_serving_print_config_marks_coverage() -> Result<(), Box<dyn Error>> {
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8(output.stdout)?;
     assert!(stdout.contains("coverage = \"wallet-serving\""), "{stdout}");
-    assert!(stdout.contains("explorer_views = false"), "{stdout}");
     assert!(stdout.contains("raw_blob_policy = \"none\""), "{stdout}");
 
     Ok(())
@@ -829,7 +783,7 @@ fn packaged_wallet_configs_select_dense_construction_unless_overridden_or_servin
             format!(
                 concat!(
                     "[storage]\npath = \"/var/lib/zinder/canonical\"\n\n",
-                    "[ingest]\nsource = \"{source}\"\nexplorer_views = false\nreorg_window_blocks = 1000\n\n",
+                    "[ingest]\nsource = \"{source}\"\nreorg_window_blocks = 1000\n\n",
                     "[ingest.run_overrides]\ncoverage = \"wallet-serving\"\n\n",
                     "[ingest_control]\nlisten_addr = \"127.0.0.1:9100\"\n",
                     "checkpoint_staging_root = \"/var/lib/zinder/checkpoints\"\n",
@@ -847,7 +801,7 @@ fn packaged_wallet_configs_select_dense_construction_unless_overridden_or_servin
     for (label, config_path) in [("json-rpc", &json_rpc_toml), ("indexer-grpc", &grpc_toml)] {
         for (setting, dense) in [
             (None, true),
-            (Some(("ZINDER_INGEST__EXPLORER_VIEWS", "true")), false),
+            (Some(("ZINDER_DEPLOYMENT__PROFILE", "explorer")), false),
             (
                 Some((
                     "ZINDER_INGEST__TREE_STATE_DENSIFICATION__DURING_CONSTRUCTION",
@@ -891,71 +845,16 @@ fn packaged_wallet_configs_select_dense_construction_unless_overridden_or_servin
 }
 
 #[test]
-fn explorer_views_can_be_enabled_through_environment_without_changing_coverage()
--> Result<(), Box<dyn Error>> {
+fn ingest_rejects_the_removed_explorer_views_setting() -> Result<(), Box<dyn Error>> {
     let temporary = tempdir()?;
     let storage_path = temporary.path().join("explorer-views-store");
-    let config_path = temporary.path().join("zinder-ingest.toml");
-    fs::write(&config_path, ingest_config_toml(&storage_path)?)?;
-
-    let output = zinder_ingest_command()
-        .args(["--print-config", "--config", path_str(&config_path)?])
-        .env("ZINDER_INGEST__EXPLORER_VIEWS", "true")
-        .output()?;
-
-    assert!(output.status.success(), "{output:?}");
-    let stdout = String::from_utf8(output.stdout)?;
-    assert!(stdout.contains("explorer_views = true"), "{stdout}");
-    assert!(stdout.contains("coverage = \"explicit\""), "{stdout}");
-    Ok(())
-}
-
-#[test]
-fn explorer_views_free_space_floor_defaults_to_ten_gib_and_accepts_zero()
--> Result<(), Box<dyn Error>> {
-    let temporary = tempdir()?;
-    let storage_path = temporary.path().join("explorer-views-store");
-    let config_path = temporary.path().join("zinder-ingest.toml");
-    fs::write(&config_path, ingest_config_toml(&storage_path)?)?;
-
-    let default_output = zinder_ingest_command()
-        .args(["--print-config", "--config", path_str(&config_path)?])
-        .output()?;
-    let disabled_output = zinder_ingest_command()
-        .args(["--print-config", "--config", path_str(&config_path)?])
-        .env("ZINDER_INGEST__EXPLORER_VIEWS_MIN_FREE_BYTES", "0")
-        .output()?;
-
-    assert!(default_output.status.success(), "{default_output:?}");
-    let default_stdout = String::from_utf8(default_output.stdout)?;
-    assert!(
-        default_stdout.contains("explorer_views_min_free_bytes = 10737418240"),
-        "{default_stdout}"
-    );
-    assert!(disabled_output.status.success(), "{disabled_output:?}");
-    let disabled_stdout = String::from_utf8(disabled_output.stdout)?;
-    assert!(
-        disabled_stdout.contains("explorer_views_min_free_bytes = 0"),
-        "{disabled_stdout}"
-    );
-    Ok(())
-}
-
-#[test]
-fn explorer_views_reject_positive_checkpoint_before_storage_mutation() -> Result<(), Box<dyn Error>>
-{
-    let temporary = tempdir()?;
-    let storage_path = temporary.path().join("explorer-views-checkpoint-store");
     let config_path = temporary.path().join("zinder-ingest.toml");
     let config = ingest_config_toml(&storage_path)?.replacen(
         "[ingest]\nsource = \"zebra-json-rpc\"\n",
         "[ingest]\nsource = \"zebra-json-rpc\"\nexplorer_views = true\n",
         1,
     );
-    fs::write(
-        &config_path,
-        format!("{config}\n[ingest.run_overrides]\ncheckpoint_height = 1\n"),
-    )?;
+    fs::write(&config_path, config)?;
 
     let output = zinder_ingest_command()
         .args(["--print-config", "--config", path_str(&config_path)?])
@@ -963,7 +862,7 @@ fn explorer_views_reject_positive_checkpoint_before_storage_mutation() -> Result
 
     assert!(!output.status.success(), "{output:?}");
     let stderr = String::from_utf8(output.stderr)?;
-    assert!(stderr.contains("explorer_views = true"), "{stderr}");
+    assert!(stderr.contains("explorer_views"), "{stderr}");
     assert!(!storage_path.exists());
     Ok(())
 }
@@ -1013,7 +912,6 @@ fn assert_profile_print_and_conflict(
     }
     assert!(!stdout.contains("coverage ="), "{stdout}");
     assert!(!stdout.contains("raw_blob_policy ="), "{stdout}");
-    assert!(!stdout.contains("explorer_views ="), "{stdout}");
 
     let conflicting_policy = if full_blocks == Some("true") {
         "none"
@@ -1067,30 +965,6 @@ fn deployment_profiles_render_and_reject_conflicting_retention() -> Result<(), B
     ] {
         assert_profile_print_and_conflict(&config_path, profile, full_blocks)?;
     }
-
-    // Wallet/light-wallet presets allow opting in to explorer_views = true, while
-    // explorer enables explorer_views = true automatically and rejects false.
-    let wallet_with_explorer = zinder_ingest_command()
-        .args(["--print-config", "--config", path_str(&config_path)?])
-        .env("ZINDER_DEPLOYMENT__PROFILE", "wallet")
-        .env("ZINDER_INGEST__EXPLORER_VIEWS", "true")
-        .output()?;
-    assert!(
-        wallet_with_explorer.status.success(),
-        "{wallet_with_explorer:?}"
-    );
-    let wallet_stdout = String::from_utf8(wallet_with_explorer.stdout)?;
-    assert!(
-        wallet_stdout.contains("explorer_views = true"),
-        "{wallet_stdout}"
-    );
-
-    let explorer_false = zinder_ingest_command()
-        .args(["--print-config", "--config", path_str(&config_path)?])
-        .env("ZINDER_DEPLOYMENT__PROFILE", "explorer")
-        .env("ZINDER_INGEST__EXPLORER_VIEWS", "false")
-        .output()?;
-    assert!(!explorer_false.status.success(), "{explorer_false:?}");
 
     let legacy_key = zinder_ingest_command()
         .args(["--print-config", "--config", path_str(&config_path)?])
@@ -1697,7 +1571,7 @@ async fn legacy_transactions_policy_fails_closed_and_binary_retention_mismatch_i
         &wallet_serving_ingest_config,
         concat!(
             "[storage]\npath = \"/var/lib/zinder/canonical\"\n\n",
-            "[ingest]\nsource = \"zebra-indexer-grpc\"\nexplorer_views = false\nreorg_window_blocks = 1000\n\n",
+            "[ingest]\nsource = \"zebra-indexer-grpc\"\nreorg_window_blocks = 1000\n\n",
             "[ingest.run_overrides]\ncoverage = \"wallet-serving\"\n\n",
             "[ingest_control]\nlisten_addr = \"127.0.0.1:9100\"\n",
             "checkpoint_staging_root = \"/var/lib/zinder/checkpoints\"\n",
@@ -1745,7 +1619,7 @@ async fn mounted_toml_wallet_profile_with_full_blocks_preserves_all_retention()
         concat!(
             "[deployment]\nprofile = \"wallet\"\n\n",
             "[storage]\nfull_blocks = true\npath = \"/var/lib/zinder/canonical\"\n\n",
-            "[ingest]\nsource = \"zebra-indexer-grpc\"\nexplorer_views = false\nreorg_window_blocks = 1000\n\n",
+            "[ingest]\nsource = \"zebra-indexer-grpc\"\nreorg_window_blocks = 1000\n\n",
             "[ingest_control]\nlisten_addr = \"127.0.0.1:9100\"\n",
             "checkpoint_staging_root = \"/var/lib/zinder/checkpoints\"\n",
             "bearer_token_path = \"/var/run/zinder-control/ingest.token\"\n",

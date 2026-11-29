@@ -76,6 +76,17 @@ pub(crate) async fn query_recent_transactions(
     // Cursor rows are exclusive, so request one extra row to skip the
     // resume row without short-changing the page.
     let scan_cap = (max_entries as usize).saturating_add(usize::from(cursor_start.is_some()));
+    let latest = wallet_client
+        .visible_tip_block(Request::new(VisibleTipBlockRequest { at_epoch_id: None }))
+        .await?
+        .into_inner();
+    let chain_epoch = latest
+        .chain_view
+        .and_then(|chain_view| chain_view.chain_epoch)
+        .ok_or_else(|| {
+            ExplorerError::internal("VisibleTipBlockResponse.chain_view.chain_epoch missing")
+        })?;
+    let read_generation = materialized_view_store.read_generation();
     let rows = materialized_view_store
         .range_iterate_consumer(
             RECENT_TRANSACTIONS_COLUMN_FAMILY,
@@ -104,28 +115,22 @@ pub(crate) async fn query_recent_transactions(
         }
     }
 
-    let latest = wallet_client
-        .visible_tip_block(Request::new(VisibleTipBlockRequest { at_epoch_id: None }))
-        .await?
-        .into_inner();
-    let chain_epoch = latest
-        .chain_view
-        .and_then(|chain_view| chain_view.chain_epoch)
-        .ok_or_else(|| {
-            ExplorerError::internal("VisibleTipBlockResponse.chain_view.chain_epoch missing")
-        })?;
     join_paid_fees(materialized_view_store, &mut entries)?;
     let cursor = last_key.map_or_else(Vec::new, |key| key.to_vec());
-    let freshness = attach_upstream_observation(
-        upstream_observation_cache,
-        build_explorer_freshness(
-            Some(materialized_view_store),
-            EXPLORER_TRANSACTION_RECENT_V1,
-            Some(chain_epoch),
-            0,
-        )?,
-    )
-    .await;
+    let freshness = build_explorer_freshness(
+        Some(materialized_view_store),
+        EXPLORER_TRANSACTION_RECENT_V1,
+        Some(chain_epoch),
+        0,
+    )?;
+    // Rows, fees, and the indexed tip must describe one view state.
+    if materialized_view_store.read_generation() != read_generation {
+        return Err(ExplorerError::upstream_unreachable(
+            "RecentTransactions read views across a secondary catch-up; retry",
+        )
+        .into());
+    }
+    let freshness = attach_upstream_observation(upstream_observation_cache, freshness).await;
     let chunk = RecentTransactionsChunk {
         freshness: Some(freshness),
         cursor,

@@ -46,6 +46,8 @@ zinder-compat-lightwalletd.workspace = true
 zinder-core.workspace = true
 zinder-explorer.workspace = true
 zinder-ingest.workspace = true
+zinder-materialized-views.workspace = true
+zinder-materializer.workspace = true
 zinder-projector.workspace = true
 zinder-proto.workspace = true
 zinder-query.workspace = true
@@ -70,7 +72,6 @@ reqwest = { workspace = true, features = ["http2"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 tonic-types.workspace = true
-zinder-materialized-views.workspace = true
 zinder-testkit.workspace = true
 zinder-wallet-projection.workspace = true
 

@@ -22,6 +22,8 @@ pub enum RuntimeService {
     CompatCipherscan,
     /// `zinder-explorer`: explorer-plane materialized-view reader.
     Explorer,
+    /// `zinder-materializer`: materialized-view writer.
+    Materializer,
 }
 
 impl RuntimeService {
@@ -36,6 +38,7 @@ impl RuntimeService {
             Self::CompatLightwalletd => "zinder-compat-lightwalletd",
             Self::CompatCipherscan => "zinder-compat-cipherscan",
             Self::Explorer => "zinder-explorer",
+            Self::Materializer => "zinder-materializer",
         }
     }
 }
@@ -59,6 +62,7 @@ mod tests {
             RuntimeService::CompatLightwalletd,
             RuntimeService::CompatCipherscan,
             RuntimeService::Explorer,
+            RuntimeService::Materializer,
         ] {
             assert_eq!(service.binary_name(), service.to_string());
         }

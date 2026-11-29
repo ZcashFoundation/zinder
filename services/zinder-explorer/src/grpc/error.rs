@@ -93,6 +93,30 @@ impl ExplorerError {
     }
 }
 
+/// Fails `method` as retryably unavailable when `snapshot` holds the
+/// materialized-view replay-stop marker.
+///
+/// The check reads the same snapshot as the view rows the response uses, so
+/// the marker and the rows describe one store state.
+pub(crate) fn require_current_views(
+    snapshot: &zinder_materialized_views::MaterializedViewStoreReadSnapshot<'_>,
+    method: &str,
+) -> Result<(), Status> {
+    match snapshot.replay_stop() {
+        Ok(None) => Ok(()),
+        Ok(Some(_)) => Err(ExplorerError::upstream_unreachable(format!(
+            "{method} is unavailable because materialized-view replay stopped on an \
+             interrupted transition; the operator must rebuild the views"
+        ))
+        .into()),
+        Err(error) => Err(ExplorerError::upstream_unreachable(format!(
+            "{method} is unavailable because the materialized-view replay state could not be \
+             read: {error}"
+        ))
+        .into()),
+    }
+}
+
 impl BoundaryError for ExplorerError {
     fn error_reason(&self) -> ErrorReason {
         match self {

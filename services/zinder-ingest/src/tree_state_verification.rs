@@ -299,7 +299,7 @@ async fn run_tree_state_verification(
         resource_budget: context.resource_budget,
     }
     .open_when_published(
-        || rechecks_recorded_damage || context.gate.admits_verification(),
+        || rechecks_recorded_damage || context.gate.record_open_metric(),
         &cancel,
         "tree_state_verification_secondary_unavailable",
     )
@@ -323,7 +323,7 @@ async fn run_tree_state_verification(
         return;
     }
     loop {
-        if wait_for_work_or_cancelled(|| context.gate.take_verification_step(), &cancel).await {
+        if wait_for_work_or_cancelled(|| context.gate.record_open_metric(), &cancel).await {
             return;
         }
         let pause = match pass.step(&cancel).await {

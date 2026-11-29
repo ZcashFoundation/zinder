@@ -209,7 +209,13 @@ impl BlockKeyedConsumer for TransparentOutpointSpendConsumer {
             .store
             .get_consumer(TRANSPARENT_OUTPOINT_SPEND_INDEX_COLUMN_FAMILY, &index_key)?
         else {
-            return Ok(());
+            // Every applied height writes an undo entry, even an empty one,
+            // so a missing entry means the view cannot revert this height.
+            return Err(Box::new(
+                TransparentOutpointSpendConsumerError::UndoMissing {
+                    height: height.value(),
+                },
+            ));
         };
         if index_payload.len() % OUTPOINT_KEY_LEN != 0 {
             return Err(Box::new(
@@ -384,13 +390,15 @@ mod tests {
     use rust_rocksdb::WriteBatch;
     use tempfile::tempdir;
     use zinder_core::{
-        ArtifactSchemaVersion, BlockHash, BlockHeight, BlockHeightRange, ChainEpoch, ChainEpochId,
-        ChainTipMetadata, LockTime, Network, PrivacyShape, TransactionComponentCounts,
-        TransactionFactsArtifact, TransactionId, TransactionLocation, TransactionPublicFacts,
-        TransactionVersion, TransparentAddressScriptHash, TransparentInputFact,
-        TransparentOutPoint, TransparentSpendFact, UnixTimestampMillis,
+        ArtifactSchemaVersion, BlockHash, BlockHeight, BlockHeightRange, BlockId, ChainEpoch,
+        ChainEpochId, ChainTipMetadata, LockTime, Network, PrivacyShape,
+        TransactionComponentCounts, TransactionFactsArtifact, TransactionId, TransactionLocation,
+        TransactionPublicFacts, TransactionVersion, TransparentAddressScriptHash,
+        TransparentInputFact, TransparentOutPoint, TransparentSpendFact, UnixTimestampMillis,
     };
-    use zinder_store::{ChainEpochCommitted, ChainEvent, RocksDbResourceBudget};
+    use zinder_store::{
+        ChainEpochCommitted, ChainEvent, ChainRangeReverted, RocksDbResourceBudget,
+    };
     use zinder_testkit::process_crash;
 
     use super::{
@@ -404,7 +412,9 @@ mod tests {
         BlockKeyedConsumer, MaterializedViewBlockCheckpoint, MaterializedViewConsumerCtx,
     };
     use crate::store::{
-        ChainEventDispatchInputs, MaterializedViewStore, MaterializedViewStoreOptions,
+        ChainEventDispatchConsumers, ChainEventDispatchInputs, ChainEventWriteProgress,
+        MaterializedViewStore, MaterializedViewStoreOptions, MaterializedViewTransitionPhase,
+        MaterializedViewTransitionProgress, MaterializedViewTransitionTarget,
     };
 
     const SPENT_ADDRESS: TransparentAddressScriptHash =
@@ -816,6 +826,162 @@ mod tests {
     }
 
     #[cfg(unix)]
+    const REORG_PAGE_CRASH_CHILD: &str =
+        "consumer::transparent_outpoint_spend::tests::reorg_page_crash_child";
+    const REORG_EVENT_CURSOR: &[u8] = b"canonical-event-cursor-3";
+    const REPLACEMENT_HASH_SEED: u8 = 55;
+
+    /// A block at the spend height on a branch that does not spend the output.
+    fn replacement_block() -> BlockCommitContext {
+        let location =
+            TransactionLocation::new(transaction_id(40), SPEND_HEIGHT, block_hash(55), 0);
+        let transaction = TransactionFactsArtifact::new(location, public_facts(40))
+            .with_transparent_facts(
+                vec![TransparentInputFact::new(
+                    0,
+                    TransparentOutPoint::COINBASE_SENTINEL,
+                )],
+                Vec::new(),
+            );
+        BlockCommitContext::new(
+            BlockCommitInput {
+                height: SPEND_HEIGHT,
+                block_hash: block_hash(REPLACEMENT_HASH_SEED),
+                previous_block_hash: block_hash(4),
+                block_time_unix_seconds: 1_700_000_600,
+                block_size_bytes: 0,
+                transactions: vec![transaction],
+                final_note_commitment_roots: None,
+            },
+            TransparentSpendFacts::Static(Arc::new(HashMap::new())),
+        )
+    }
+
+    fn reorg_page_progress() -> MaterializedViewTransitionProgress {
+        MaterializedViewTransitionProgress {
+            target: MaterializedViewTransitionTarget {
+                tip: BlockId::new(BlockHeight::new(107), block_hash(77)),
+                settled_tip: BlockId::new(BlockHeight::new(1), block_hash(1)),
+                chain_cursor: REORG_EVENT_CURSOR.to_vec(),
+            },
+            phase: MaterializedViewTransitionPhase::Apply,
+            surviving_tip: BlockId::new(SPEND_HEIGHT, block_hash(REPLACEMENT_HASH_SEED)),
+            next_height: BlockHeight::new(106),
+            dirty_from_height: SPEND_HEIGHT,
+            reverted: true,
+        }
+    }
+
+    /// Writes the first page of a reorg that replaces 105 and 106, applying
+    /// only the replacement 105 and recording the rest of the transition.
+    fn write_reorg_first_page(
+        store: &MaterializedViewStore,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let target_epoch = chain_epoch(3, BlockHeight::new(107), block_hash(77));
+        let event = ChainEvent::ChainReorged {
+            reverted: ChainRangeReverted {
+                chain_epoch: target_epoch,
+                block_range: BlockHeightRange::inclusive(SPEND_HEIGHT, BlockHeight::new(106)),
+            },
+            committed: ChainEpochCommitted {
+                chain_epoch: target_epoch,
+                block_range: BlockHeightRange::inclusive(SPEND_HEIGHT, SPEND_HEIGHT),
+            },
+        };
+        let blocks = HashMap::from([(SPEND_HEIGHT, Arc::new(replacement_block()))]);
+        let mut consumer = TransparentOutpointSpendConsumer::new();
+        let mut block_consumers: [&mut dyn BlockKeyedConsumer; 1] = [&mut consumer];
+        let mut event_consumers: [&mut dyn crate::consumer::MaterializedViewConsumer; 0] = [];
+        let progress = reorg_page_progress();
+        store.write_chain_event_page(
+            ChainEventDispatchConsumers {
+                block_consumers: &mut block_consumers,
+                event_consumers: &mut event_consumers,
+            },
+            ChainEventDispatchInputs {
+                chain_epoch: target_epoch,
+                chain_event: &event,
+                chain_cursor: REORG_EVENT_CURSOR,
+                event_sequence: 3,
+                settled_tip_height: BlockHeight::new(1),
+            },
+            &blocks,
+            ChainEventWriteProgress::Partial(&progress),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn reorg_page_crash_child() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let Some(child) = process_crash::crash_child() else {
+            return Ok(());
+        };
+        let store = open_store_at(child.store_path())?;
+        write_reorg_first_page(&store)?;
+        Err("reorg page returned without reaching its crash point".into())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_reorg_page_reopens_with_its_rows_undo_state_and_record_together_across_process_abort()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let temporary = tempdir()?;
+        for (crash_point, page_durable) in [("before_write", false), ("after_write", true)] {
+            let store_path = temporary.path().join(crash_point);
+            {
+                let store = open_store_at(&store_path)?;
+                write_spend_event_chunk(&store, true)?;
+            }
+            process_crash::run_crash_child(
+                REORG_PAGE_CRASH_CHILD,
+                &store_path,
+                &format!("materialized_view.chain_event_chunk.{crash_point}"),
+            )?;
+
+            let reopened = open_store_at(&store_path)?;
+            let spends = TransparentOutpointSpendConsumer::read_spends_by_outpoints(
+                &reopened,
+                &[received_outpoint()],
+            )?;
+            let state = reopened
+                .consumer_state(TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME)?
+                .ok_or("the first chunk publishes a view state")?;
+            assert_eq!(
+                spends.contains_key(&received_outpoint()),
+                !page_durable,
+                "the revert removes the spend only with the page that records it"
+            );
+            assert_eq!(
+                reopened.last_materialized_height_ascending(
+                    TRANSPARENT_OUTPOINT_SPEND_INDEX_COLUMN_FAMILY
+                )?,
+                Some(if page_durable {
+                    SPEND_HEIGHT
+                } else {
+                    BlockHeight::new(106)
+                }),
+                "the undo index follows the page atomically"
+            );
+            let expected_tip = if page_durable {
+                (SPEND_HEIGHT, block_hash(REPLACEMENT_HASH_SEED))
+            } else {
+                (BlockHeight::new(106), block_hash(6))
+            };
+            assert_eq!((state.tip_height, state.tip_hash), expected_tip);
+            assert_eq!(
+                reopened.chain_event_transition()?,
+                page_durable.then(reorg_page_progress)
+            );
+            assert_eq!(
+                reopened.get_chain_event_cursor(TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME)?,
+                Some(CRASH_EVENT_CURSOR.to_vec()),
+                "a partial page never advances the cursor"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
     #[test]
     fn chain_event_chunk_reopens_at_one_complete_batch_across_process_abort()
     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -864,6 +1030,15 @@ mod tests {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum TransparentOutpointSpendConsumerError {
+    /// The per-height undo entry a revert needs is missing, so the view
+    /// cannot revert that height and must be rebuilt.
+    #[error(
+        "transparent-outpoint-spend undo entry is missing at height {height}; the view must be rebuilt"
+    )]
+    UndoMissing {
+        /// Height whose undo entry is missing.
+        height: u32,
+    },
     /// Per-height delete index payload had a malformed byte length.
     #[error(
         "transparent_outpoint_spend_index entry for height {height} has {bytes} bytes, not a multiple of {OUTPOINT_KEY_LEN}"

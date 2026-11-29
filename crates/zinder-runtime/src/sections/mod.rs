@@ -34,8 +34,8 @@ pub use roles::{
     CipherscanSection, CompatSection, CompatServing, ExplorerSection, IngestConstructionSection,
     IngestCoverage, IngestFollowSection, IngestMempoolSection, IngestPhaseClassificationSection,
     IngestRunOverridesSection, IngestSection, IngestTreeStateDensificationSection,
-    IngestTreeStateVerificationSection, ProjectorBuildSection, ProjectorFollowSection,
-    ProjectorSection, QuerySection, TreeStateSelectionName,
+    IngestTreeStateVerificationSection, MaterializerSection, ProjectorBuildSection,
+    ProjectorFollowSection, ProjectorSection, QuerySection, TreeStateSelectionName,
 };
 pub use runtime_service::RuntimeService;
 pub use security::{DEFAULT_ALLOW_PUBLIC_BIND, SecuritySection, resolve_allow_public_bind};

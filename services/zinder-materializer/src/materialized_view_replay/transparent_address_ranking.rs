@@ -42,9 +42,9 @@ use super::{
     materialized_view_write_guard, persisted_chain_event_cursor, replay_page,
 };
 use crate::{
-    CanonicalBlockContextReader, IngestError, PrevoutCache,
+    CanonicalBlockContextReader, MaterializerError, PrevoutCache,
     canonical_block_context::PREVOUT_CACHE_WARMUP_MIN_REMAINING_BLOCKS,
-    require_genesis_complete_history, runtime_config::sleep_or_cancel,
+    replay_schedule::sleep_or_cancel, require_genesis_complete_history,
 };
 
 /// Longest one build step holds the canonical secondary before it yields, so
@@ -220,7 +220,7 @@ impl RankingBuildProgress {
         let waits = trailing.is_some() && !stalled;
         if stalled && !self.stall_reported.swap(true, Ordering::Relaxed) {
             tracing::warn!(
-                target: "zinder::ingest",
+                target: "zinder::materializer",
                 event = "materialized_view_replay_ranking_build_stalled",
                 stalled_seconds = self.stall_timeout.as_secs(),
                 built_through_height = trailing.map_or(0, |build| build.built_through.value()),
@@ -234,7 +234,7 @@ impl RankingBuildProgress {
             .set(if waits { 1.0 } else { 0.0 });
         if let Some(build) = trailing.filter(|_| waits) {
             tracing::info!(
-                target: "zinder::ingest",
+                target: "zinder::materializer",
                 event = "materialized_view_replay_waiting_for_ranking_build",
                 built_through_height = build.built_through.value(),
                 join_height = build.join_height.value(),
@@ -242,7 +242,7 @@ impl RankingBuildProgress {
             );
         } else {
             tracing::info!(
-                target: "zinder::ingest",
+                target: "zinder::materializer",
                 event = "materialized_view_replay_resumed_after_ranking_build",
                 "Explorer view replay resumed after waiting for the transparent-address ranking build"
             );
@@ -275,7 +275,7 @@ impl MaterializedViewTailer {
     pub(super) fn join_transparent_address_ranking_at_genesis(
         &self,
         canonical: &RocksDbCanonicalSecondary,
-    ) -> Result<(), IngestError> {
+    ) -> Result<(), MaterializerError> {
         if !transparent_address_ranking_is_unpublished(&self.materialized_view_store)?
             || self.materialized_height()?.is_some()
         {
@@ -290,7 +290,7 @@ impl MaterializedViewTailer {
             .map_err(ranking_error)?
         };
         tracing::info!(
-            target: "zinder::ingest",
+            target: "zinder::materializer",
             event = "transparent_address_ranking_joined_at_genesis",
             generation = metadata.generation,
             "transparent-address ranking joined the first Explorer views build at genesis"
@@ -303,12 +303,12 @@ impl MaterializedViewTailer {
     ///
     /// The step reads through the shared canonical secondary and resolves
     /// spends through the ranking build's own prevout cache, so it can run on
-    /// its own thread while the replay tailer walks other heights. The ingest
-    /// runtime calls it from the ranking build worker; tests call it directly
+    /// its own thread while the replay tailer walks other heights. The
+    /// materializer calls it from the ranking build worker; tests call it directly
     /// to place a build at a chosen replay position.
     pub fn advance_transparent_address_ranking_build(
         &self,
-    ) -> Result<TransparentAddressRankingBuildStep, IngestError> {
+    ) -> Result<TransparentAddressRankingBuildStep, MaterializerError> {
         let mut pass = ReplayPass::new(
             MaterializedViewReplayBudget::new(self.config)
                 .with_volume_space_guard(self.volume_space_guard.clone()),
@@ -326,7 +326,7 @@ impl MaterializedViewTailer {
     pub(super) fn trailing_ranking_build(
         &self,
         canonical: &RocksDbCanonicalSecondary,
-    ) -> Result<Option<TrailingRankingBuild>, IngestError> {
+    ) -> Result<Option<TrailingRankingBuild>, MaterializerError> {
         let store = &self.materialized_view_store;
         if !transparent_address_ranking_is_unpublished(store)? {
             return Ok(None);
@@ -356,7 +356,7 @@ impl MaterializedViewTailer {
     pub(super) fn join_trailing_ranking_build(
         &self,
         budget: MaterializedViewReplayBudget,
-    ) -> Result<(), IngestError> {
+    ) -> Result<(), MaterializerError> {
         self.canonical.write().try_catch_up()?;
         let progress = std::sync::Arc::new(RankingBuildProgress::new());
         let mut pass = ReplayPass::new(budget).with_ranking_build(std::sync::Arc::clone(&progress));
@@ -368,7 +368,7 @@ impl MaterializedViewTailer {
             if let Err(error) = self.advance_ranking_build_step(&mut pass) {
                 // Replay still runs; the step after it reports the failure.
                 tracing::warn!(
-                    target: "zinder::ingest",
+                    target: "zinder::materializer",
                     event = "transparent_address_ranking_build_failed",
                     error = %error,
                     "transparent-address ranking build step failed before replay; replaying without it"
@@ -385,7 +385,7 @@ impl MaterializedViewTailer {
     pub(super) fn advance_ranking_build_step(
         &self,
         pass: &mut ReplayPass,
-    ) -> Result<TransparentAddressRankingBuildStep, IngestError> {
+    ) -> Result<TransparentAddressRankingBuildStep, MaterializerError> {
         let canonical = self.canonical.read();
         self.advance_ranking_build(&canonical, pass)
     }
@@ -394,7 +394,7 @@ impl MaterializedViewTailer {
         &self,
         canonical: &RocksDbCanonicalSecondary,
         pass: &mut ReplayPass,
-    ) -> Result<TransparentAddressRankingBuildStep, IngestError> {
+    ) -> Result<TransparentAddressRankingBuildStep, MaterializerError> {
         if !transparent_address_ranking_is_unpublished(&self.materialized_view_store)? {
             self.prevout_caches.ranking_build.lock().clear();
             record_ranking_build_progress(None);
@@ -483,7 +483,7 @@ async fn run_transparent_address_ranking_builder(
                     if let Err(error) = outcome {
                         failed = true;
                         tracing::warn!(
-                            target: "zinder::ingest",
+                            target: "zinder::materializer",
                             event = "transparent_address_ranking_build_failed",
                             error = %error,
                             "transparent-address ranking build step failed; retrying"
@@ -492,7 +492,7 @@ async fn run_transparent_address_ranking_builder(
                 }
                 Err(join_error) => {
                     tracing::warn!(
-                        target: "zinder::ingest",
+                        target: "zinder::materializer",
                         event = "transparent_address_ranking_build_failed",
                         error = %join_error,
                         "transparent-address ranking build step did not complete; retrying"
@@ -530,7 +530,7 @@ impl<'build> RankingBuild<'build> {
         canonical: &'build RocksDbCanonicalSecondary,
         prevouts: &'build mut PrevoutCache,
         chain_epoch: ChainEpoch,
-    ) -> Result<Self, IngestError> {
+    ) -> Result<Self, MaterializerError> {
         let store = &tailer.materialized_view_store;
         let generation = TransparentAddressRankingConsumer::build_metadata(store)?
             .map_or(1, |build| build.generation);
@@ -555,7 +555,7 @@ impl<'build> RankingBuild<'build> {
         let resumed_through = build_through(store)?;
         if resumed_through == BlockHeight::new(0) {
             tracing::info!(
-                target: "zinder::ingest",
+                target: "zinder::materializer",
                 event = "transparent_address_ranking_build_started",
                 generation,
                 target_height = chain_epoch.visible_tip_height.value(),
@@ -582,7 +582,7 @@ impl<'build> RankingBuild<'build> {
     fn run(
         mut self,
         pass: &mut ReplayPass,
-    ) -> Result<TransparentAddressRankingBuildStep, IngestError> {
+    ) -> Result<TransparentAddressRankingBuildStep, MaterializerError> {
         let settled_tip_height = self
             .chain_epoch
             .settled_tip_height
@@ -618,6 +618,10 @@ impl<'build> RankingBuild<'build> {
                 let page = replay_page(next_height(through)?, goal, limits.batch_blocks)?;
                 let blocks = self.read_page(page)?;
                 let _write_guard = materialized_view_write_guard();
+                // Reading the page and waiting for the lock can outlast admission.
+                if pass.yields() {
+                    return Ok(self.paused_at(through));
+                }
                 TransparentAddressRankingConsumer::write_snapshot_tail_blocks(
                     &self.tailer.materialized_view_store,
                     self.generation,
@@ -662,7 +666,7 @@ impl<'build> RankingBuild<'build> {
     fn join_shared_replay(
         &self,
         through: BlockHeight,
-    ) -> Result<Option<TransparentAddressRankingMetadata>, IngestError> {
+    ) -> Result<Option<TransparentAddressRankingMetadata>, MaterializerError> {
         let store = &self.tailer.materialized_view_store;
         let _write_guard = materialized_view_write_guard();
         if self.tailer.materialized_height()? != Some(through)
@@ -700,7 +704,7 @@ impl<'build> RankingBuild<'build> {
         through: BlockHeight,
         started_at: Instant,
         pass: &mut ReplayPass,
-    ) -> Result<bool, IngestError> {
+    ) -> Result<bool, MaterializerError> {
         let before = self.cache_height();
         let warmed = self.hydrator.warm_prevout_cache(through, &mut || {
             (started_at.elapsed() < RANKING_BUILD_STEP_BUDGET)
@@ -737,7 +741,7 @@ impl<'build> RankingBuild<'build> {
         };
         if replay.take_over(build) {
             tracing::info!(
-                target: "zinder::ingest",
+                target: "zinder::materializer",
                 event = "materialized_view_prevout_cache_handed_to_replay",
                 joined_height = joined.value(),
                 cached_outputs = replay.len(),
@@ -756,7 +760,7 @@ impl<'build> RankingBuild<'build> {
         &mut self,
         through: BlockHeight,
         pass: &mut ReplayPass,
-    ) -> Result<Option<TransparentAddressRankingMetadata>, IngestError> {
+    ) -> Result<Option<TransparentAddressRankingMetadata>, MaterializerError> {
         let cursor = fence_cursor(self.canonical)?;
         if !self.views_cover_fence(cursor)? {
             return Ok(None);
@@ -780,7 +784,7 @@ impl<'build> RankingBuild<'build> {
         .map_err(ranking_error)
     }
 
-    fn views_cover_fence(&self, cursor: CanonicalEventCursor) -> Result<bool, IngestError> {
+    fn views_cover_fence(&self, cursor: CanonicalEventCursor) -> Result<bool, MaterializerError> {
         Ok(
             persisted_chain_event_cursor(&self.tailer.materialized_view_store)? == Some(cursor)
                 && self.tailer.materialized_height()? == Some(self.chain_epoch.visible_tip_height),
@@ -792,7 +796,7 @@ impl<'build> RankingBuild<'build> {
         &mut self,
         through: BlockHeight,
         pass: &mut ReplayPass,
-    ) -> Result<Vec<BlockCommitContext>, IngestError> {
+    ) -> Result<Vec<BlockCommitContext>, MaterializerError> {
         let visible_tip_height = self.chain_epoch.visible_tip_height;
         let mut tail = Vec::new();
         let mut next = next_height(through)?;
@@ -807,10 +811,10 @@ impl<'build> RankingBuild<'build> {
     fn read_page(
         &mut self,
         page: BlockHeightRange,
-    ) -> Result<Vec<BlockCommitContext>, IngestError> {
+    ) -> Result<Vec<BlockCommitContext>, MaterializerError> {
         let blocks = self.hydrator.read_ordered_block_commit_contexts(page)?;
         if blocks.len() != page.into_iter().len() {
-            return Err(IngestError::MaterializedViewDispatch(format!(
+            return Err(MaterializerError::MaterializedViewDispatch(format!(
                 "canonical heights {}..={} hydrated {} blocks for the transparent-address ranking build",
                 page.start.value(),
                 page.end.value(),
@@ -834,7 +838,7 @@ impl<'build> RankingBuild<'build> {
             return;
         }
         tracing::info!(
-            target: "zinder::ingest",
+            target: "zinder::materializer",
             event = "transparent_address_ranking_build_progress",
             generation = self.generation,
             through_height = through.value(),
@@ -852,7 +856,7 @@ fn activated(
     record_ranking_build_progress(None);
     let height = metadata.coverage.balance_complete_through_height;
     tracing::info!(
-        target: "zinder::ingest",
+        target: "zinder::materializer",
         event,
         generation = metadata.generation,
         through_height = height.value(),
@@ -880,26 +884,26 @@ fn record_ranking_build_progress(progress: Option<(BlockHeight, BlockHeight)>) {
 /// Returns whether the store declares the ranking and has not activated it.
 fn transparent_address_ranking_is_unpublished(
     store: &MaterializedViewStore,
-) -> Result<bool, IngestError> {
+) -> Result<bool, MaterializerError> {
     Ok(
         store.has_consumer(TRANSPARENT_ADDRESS_RANKING_CONSUMER_NAME)
             && TransparentAddressRankingConsumer::active_metadata(store)?.is_none(),
     )
 }
 
-fn build_through(store: &MaterializedViewStore) -> Result<BlockHeight, IngestError> {
+fn build_through(store: &MaterializedViewStore) -> Result<BlockHeight, MaterializerError> {
     TransparentAddressRankingConsumer::build_metadata(store)?
         .map(|build| build.coverage.balance_complete_through_height)
         .ok_or_else(|| {
-            IngestError::MaterializedViewDispatch(
+            MaterializerError::MaterializedViewDispatch(
                 "transparent-address ranking build disappeared after initialization".to_owned(),
             )
         })
 }
 
-fn next_height(height: BlockHeight) -> Result<BlockHeight, IngestError> {
+fn next_height(height: BlockHeight) -> Result<BlockHeight, MaterializerError> {
     height.next().ok_or_else(|| {
-        IngestError::MaterializedViewDispatch(
+        MaterializerError::MaterializedViewDispatch(
             "transparent-address ranking build height overflow".to_owned(),
         )
     })
@@ -909,8 +913,8 @@ fn next_height(height: BlockHeight) -> Result<BlockHeight, IngestError> {
     clippy::needless_pass_by_value,
     reason = "the signature is used directly by Result::map_err"
 )]
-fn ranking_error(error: TransparentAddressRankingConsumerError) -> IngestError {
-    IngestError::MaterializedViewDispatch(error.to_string())
+fn ranking_error(error: TransparentAddressRankingConsumerError) -> MaterializerError {
+    MaterializerError::MaterializedViewDispatch(error.to_string())
 }
 
 #[cfg(test)]

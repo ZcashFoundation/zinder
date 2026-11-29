@@ -22,8 +22,8 @@ use zinder_runtime::{
     ZinderConfig, derive_canonical_path, duration_as_millis_u64, guard_optional_serving_bind,
     require_field, resolve_allow_public_bind, resolve_canonical_writer_rocksdb_budget,
     resolve_ingest_control_writer_with_data_dir, resolve_manual_raw_blob_retention,
-    resolve_materialized_view_writer_rocksdb_budget, resolve_ops_listen_addr, resolve_retention,
-    section_defaults::DEFAULT_DATA_DIR, validate_optional_data_dir, validate_optional_path,
+    resolve_ops_listen_addr, resolve_retention, section_defaults::DEFAULT_DATA_DIR,
+    validate_optional_data_dir, validate_optional_path,
 };
 use zinder_source::{
     DEFAULT_MEMPOOL_MAX_TOTAL_RAW_TRANSACTION_BYTES, DEFAULT_MEMPOOL_MAX_TRANSACTION_COUNT,
@@ -34,8 +34,7 @@ use zinder_store::TreeStateCheckpointSelection;
 
 use crate::{
     CanonicalConstructionSettings, CanonicalFollowSettings, CanonicalPipelineLimits,
-    CanonicalRunOverrides, DEFAULT_EXPLORER_VIEWS_MIN_FREE_BYTES,
-    DEFAULT_RECONCILIATION_BATCH_TARGET_RAW_TRANSACTION_BYTES,
+    CanonicalRunOverrides, DEFAULT_RECONCILIATION_BATCH_TARGET_RAW_TRANSACTION_BYTES,
     DEFAULT_TIP_FOLLOW_LAG_THRESHOLD_BLOCKS, DEFAULT_TREE_STATE_COMMITMENT_BUDGET, IngestError,
     IngestRuntimeConfig, MempoolIngestSettings, NodeSourceKind, PhaseClassificationConfig,
     RawBlobPolicy, TreeStateDensificationConfig, TreeStateVerificationConfig,
@@ -62,10 +61,6 @@ pub struct IngestCommandConfig {
     pub runtime_config: IngestRuntimeConfig,
     /// Selected bootstrap coverage policy.
     pub coverage: IngestCoverage,
-    /// Whether complete bundled Explorer materialized views are enabled.
-    pub explorer_views: bool,
-    /// Free-space floor, in bytes, below which Explorer view replay pauses.
-    pub explorer_views_min_free_bytes: u64,
     /// Optional `IngestControl` gRPC listen address.
     pub ingest_control_listen_addr: Option<SocketAddr>,
     /// Path to the shared-secret bearer token file for `IngestControl`.
@@ -306,17 +301,10 @@ pub fn redacted_ingest_config_toml(
                 .is_none()
                 .then_some(runtime_config.raw_blob_policy.to_retention()),
             canonical: StorageRoleSection::from_resolved(runtime_config.canonical_rocksdb_budget),
-            materialized_views: StorageRoleSection::from_resolved(
-                runtime_config.materialized_view_rocksdb_budget,
-            ),
             ..StorageSection::default()
         },
         ingest: IngestSection {
             source: Some(node_source_name(runtime_config.node_source).to_owned()),
-            explorer_views: (config.profile != Some(DeploymentProfile::Explorer)
-                && (config.profile.is_none() || config.explorer_views))
-                .then_some(config.explorer_views),
-            explorer_views_min_free_bytes: Some(config.explorer_views_min_free_bytes),
             reorg_window_blocks: Some(runtime_config.reorg_window_blocks),
             phase_classification: IngestPhaseClassificationSection {
                 catchup_threshold_blocks: Some(
@@ -569,12 +557,9 @@ pub fn resolve_ingest_config_from_raw(
     let (smallest_node_response_bytes, largest_node_response_bytes) =
         node_response_byte_range(&node_target, &node_fallbacks);
     let coverage = config.ingest.run_overrides.coverage.unwrap_or_default();
-    let explorer_views = resolve_explorer_views(
-        config.ingest.explorer_views.unwrap_or(false),
-        config.ingest.run_overrides.checkpoint_height,
-    )?;
+    let explorer_profile = config.deployment.profile == Some(DeploymentProfile::Explorer);
     let mut densification = config.ingest.tree_state_densification;
-    if matches!(coverage, IngestCoverage::WalletServing) && !explorer_views {
+    if matches!(coverage, IngestCoverage::WalletServing) && !explorer_profile {
         densification.during_construction.get_or_insert(true);
     }
     let tree_state_densification = resolve_tree_state_densification(densification)?;
@@ -609,8 +594,6 @@ pub fn resolve_ingest_config_from_raw(
         });
     let canonical_rocksdb_budget =
         resolve_canonical_writer_rocksdb_budget(config.storage.canonical.rocksdb)?;
-    let materialized_view_rocksdb_budget =
-        resolve_materialized_view_writer_rocksdb_budget(config.storage.materialized_views.rocksdb)?;
 
     let reorg_window_blocks = config
         .ingest
@@ -744,10 +727,6 @@ pub fn resolve_ingest_config_from_raw(
         storage_full_blocks,
         configured_raw_blob_policy,
     )?;
-    let explorer_views_min_free_bytes = config
-        .ingest
-        .explorer_views_min_free_bytes
-        .unwrap_or(DEFAULT_EXPLORER_VIEWS_MIN_FREE_BYTES);
 
     if matches!(coverage, IngestCoverage::WalletServing)
         && config.ingest.run_overrides.checkpoint_height.is_some()
@@ -810,7 +789,6 @@ pub fn resolve_ingest_config_from_raw(
         node_source,
         storage_path,
         canonical_rocksdb_budget,
-        materialized_view_rocksdb_budget,
         raw_blob_policy,
         reorg_window_blocks,
         phase_classification: PhaseClassificationConfig {
@@ -838,8 +816,6 @@ pub fn resolve_ingest_config_from_raw(
         storage_full_blocks,
         runtime_config,
         coverage,
-        explorer_views,
-        explorer_views_min_free_bytes,
         ingest_control_listen_addr,
         ingest_control_bearer_token_path,
         ingest_control_checkpoint_bearer_token_path,
@@ -919,18 +895,6 @@ fn resolve_tree_state_densification(
     })
 }
 
-fn resolve_explorer_views(
-    explorer_views: bool,
-    checkpoint_height: Option<u32>,
-) -> Result<bool, ConfigError> {
-    if explorer_views && checkpoint_height.is_some_and(|height| height > 0) {
-        return Err(ConfigError::invalid(
-            "ingest.explorer_views = true requires genesis-complete canonical history or checkpoint_height = 0; checkpoint heights above zero are not supported for Explorer views, or set explorer_views = false",
-        ));
-    }
-    Ok(explorer_views)
-}
-
 fn guard_ingest_control_bearer_token(
     listen_addr: Option<SocketAddr>,
     bearer_token: Option<&zinder_runtime::BearerToken>,
@@ -960,11 +924,6 @@ fn apply_deployment_profile(config: &mut ZinderConfig) -> Result<(), ConfigError
                 ConfigError::invalid(format!("{message}; remove conflicting overrides"))
             }
         })?;
-    if profile == DeploymentProfile::Explorer && config.ingest.explorer_views == Some(false) {
-        return Err(ConfigError::invalid(
-            "deployment.profile = \"explorer\" requires ingest.explorer_views = true; remove ingest.explorer_views or choose a wallet profile",
-        ));
-    }
     let conflicting_coverage = config
         .ingest
         .run_overrides
@@ -977,9 +936,6 @@ fn apply_deployment_profile(config: &mut ZinderConfig) -> Result<(), ConfigError
         )));
     }
     config.ingest.run_overrides.coverage = Some(IngestCoverage::WalletServing);
-    if profile == DeploymentProfile::Explorer {
-        config.ingest.explorer_views.get_or_insert(true);
-    }
     config.storage.raw_blob_policy = Some(retention);
     Ok(())
 }
@@ -1160,26 +1116,6 @@ mod tests {
             error.contains("ingest.tree_state_verification.max_rows_per_second"),
             "{error}"
         );
-    }
-
-    #[test]
-    fn explorer_views_default_false_for_every_coverage() {
-        assert!(matches!(resolve_explorer_views(false, None), Ok(false)));
-        assert!(matches!(
-            resolve_explorer_views(false, Some(100)),
-            Ok(false)
-        ));
-    }
-
-    #[test]
-    fn explorer_views_accept_zero_checkpoint_and_reject_positive_checkpoint() {
-        assert!(matches!(resolve_explorer_views(true, Some(0)), Ok(true)));
-        let error_result = resolve_explorer_views(true, Some(100));
-        assert!(error_result.is_err());
-        let Some(error) = error_result.err() else {
-            return;
-        };
-        assert!(error.to_string().contains("explorer_views = true"));
     }
 
     #[test]

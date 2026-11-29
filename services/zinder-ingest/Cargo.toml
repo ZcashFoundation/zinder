@@ -33,14 +33,11 @@ tonic = { workspace = true, features = ["server", "transport"] }
 tracing.workspace = true
 zebra-chain.workspace = true
 zinder-core.workspace = true
-zinder-materialized-views.workspace = true
 zinder-proto.workspace = true
 zinder-runtime.workspace = true
 zinder-source.workspace = true
 zinder-store.workspace = true
 
-[target.'cfg(unix)'.dependencies]
-rustix.workspace = true
 
 [lints]
 workspace = true
@@ -63,6 +60,7 @@ tokio-util.workspace = true
 tonic.workspace = true
 tonic-types.workspace = true
 zcash_primitives.workspace = true
+zinder-materialized-views.workspace = true
 zinder-client.workspace = true
 zinder-query.workspace = true
 zinder-testkit.workspace = true

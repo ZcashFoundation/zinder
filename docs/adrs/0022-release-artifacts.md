@@ -59,9 +59,10 @@ the release claiming precision it does not have for native libraries.
    the declared deployment target, and system-provided dynamic libraries
    including `libSystem` and `libc++`. The workflow builds and runs the binary
    on an Apple Silicon runner using Xcode 16.4.
-6. **No credentials before approval.** Builds run with a read-only token and
-   no OIDC token. A protected `release` environment gates crate publication,
-   signing, attestation, and every registry write.
+6. **No credentials before approval.** Release builds run with a read-only
+   token and no OIDC token. A protected `release` environment gates crate
+   publication, signing, attestation, and every registry write of a release.
+   Decision 12 covers the only registry write outside a release.
 7. **Every artifact carries provenance and an SBOM.** Each archive gets an
    SPDX 2.3 SBOM built from the dependency graph that `cargo-auditable`
    embeds, plus SLSA provenance and SBOM attestations. Each image platform
@@ -103,6 +104,19 @@ the release claiming precision it does not have for native libraries.
     `rustc`. Reconsider a lower SDK MSRV only when a concrete Rust-source
     consumer needs it and CI covers the split dependency graph.
 
+12. **Edge images validate `main` without releasing it.** A maintainer
+    dispatches the `edge-images` workflow from `main`. It does not run on
+    every push. It compiles the `zinder` image target in `deploy/Dockerfile`
+    once per platform, using the restored BuildKit Cargo cache, and does not
+    reproduce the build or wait for the `release` environment. It publishes
+    the optimized amd64 image and the arm64 image under the tags `edge` and
+    `edge-<commit>` of `ghcr.io/zcashfoundation/zinder`. The index carries a
+    GitHub provenance attestation from `edge-images.yml`, and has no Cosign
+    signature or SBOM attestation. A dispatch from another branch can run a
+    modified copy of the workflow, so verification binds an edge image to
+    `main` by its attested source ref and commit. Edge tags never become a version tag or
+    `latest`. They are not a supported deployment artifact.
+
 The release procedure and how operators verify a download are in
 [Releasing](../runbooks/releasing.md) and
 [Deploying on a VM](../runbooks/deploying-on-a-vm.md).
@@ -113,6 +127,11 @@ The release procedure and how operators verify a download are in
   compatibility baseline. Waiting for `sync_compact_blocks` gives them a
   common recovery contract. Reopen if a committed consumer demonstrates a
   distribution requirement the pinned contract cannot meet.
+- Decision 12: Judgment. Pre-release validation needs a `main` image in
+  well under the time of two reproduced builds and an approval. The release
+  verification binds signatures to `release.yml` and a tag, so an edge index
+  can never pass as a release. Reopen if edge images become a supported
+  channel for operators.
 - Decision 11: Judgment. One MSRV keeps one supported Rust dependency graph. A
   concrete Rust-source consumer that needs a lower version and CI coverage of
   the split graph would reopen it.
@@ -176,6 +195,7 @@ The release procedure and how operators verify a download are in
 
 ## Revision history
 
+- 2026-11-29. Decision 12 adds on-demand `edge` images from `main` for pre-release validation, and decision 6 scopes the approval gate to release publication.
 - 2026-11-28. Added portable image tags and a digest-pinned personal-node Compose manifest for baseline x86-64 hosts.
 - 2026-11-28. Decisions 10 and 11 record the implemented contract packaging, remaining SDK rollout gate, and workspace MSRV policy.
 - 2026-11-27. Added Apple Silicon and baseline x86-64 archives to the reproducible release workflow and included the personal-node Compose manifest in the signed asset catalog.

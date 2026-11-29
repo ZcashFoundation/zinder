@@ -25,14 +25,9 @@ use zinder_core::{
     UnixTimestampMillis,
 };
 use zinder_ingest::{
-    CanonicalBlockContextReader, CanonicalConstructionConfig, CanonicalFollowConfig,
-    CanonicalFollower, ConventionalFeeDistributionBackfillConfig,
-    ConventionalFeeDistributionBackfillContext, DEFAULT_MAX_REPLACEMENT_BYTES, IngestError,
-    MaterializedViewReplayConfig, MaterializedViewTailer, PrevoutCache, RawBlobPolicy,
-    ReplayPrevoutCaches, TransactionComponentBackfillConfig, TransactionComponentBackfillContext,
-    follow_canonical_tip, load_fresh_canonical, prepare_canonical_block,
-    require_genesis_complete_history, spawn_conventional_fee_distribution_backfill_task,
-    spawn_transaction_component_backfill_task,
+    CanonicalConstructionConfig, CanonicalFollowConfig, CanonicalFollower,
+    DEFAULT_MAX_REPLACEMENT_BYTES, RawBlobPolicy, follow_canonical_tip, load_fresh_canonical,
+    prepare_canonical_block,
 };
 use zinder_materialized_views::{
     BLOCK_SUMMARY_SCHEMA, BlockCommitContext, COMMITMENT_ROOT_SEARCH_SCHEMA,
@@ -43,6 +38,14 @@ use zinder_materialized_views::{
     TRANSPARENT_OUTPOINT_SPEND_SCHEMA, TransactionComponentBackfillCoverage,
     TransactionComponentSummaryConsumer, TransparentAddressRankingConsumer,
     bundled_materialized_view_consumer_definitions,
+};
+use zinder_materializer::{
+    CanonicalBlockContextReader, ConventionalFeeDistributionBackfillConfig,
+    ConventionalFeeDistributionBackfillContext, MaterializedViewReplayConfig,
+    MaterializedViewTailer, MaterializerError, PrevoutCache, ReplayPrevoutCaches,
+    TransactionComponentBackfillConfig, TransactionComponentBackfillContext,
+    require_genesis_complete_history, spawn_conventional_fee_distribution_backfill_task,
+    spawn_transaction_component_backfill_task,
 };
 use zinder_runtime::{ComposedReadiness, Readiness};
 use zinder_source::{
@@ -59,11 +62,14 @@ use zinder_testkit::{
     sample_regtest_upgrade_activations,
 };
 
+use super::fixture_block::following_tip_gate;
 use super::fixture_block::{fixture_orchard_source_block, fixture_sapling_source_block};
 use super::materialized_view_replay::{
     clear_transparent_address_ranking, transparent_address_ranking, view_rows, view_store,
 };
-use super::tree_state_densification::following_tip_gate;
+use crate::common::construction_fixture::{
+    chained_source_block, pool_commitments, shielded_transactions,
+};
 
 const CHAIN_TIP_HEIGHT: u32 = 4;
 const SAPLING_BLOCK_HEIGHT: u32 = 2;
@@ -212,7 +218,7 @@ async fn a_reader_without_final_roots_hydrates_the_same_facts_without_reading_tr
     assert!(
         matches!(
             refused,
-            Err(IngestError::CanonicalStore(
+            Err(MaterializerError::CanonicalStore(
                 CanonicalStoreError::AdmissionRefused { .. }
             ))
         ),
@@ -282,7 +288,7 @@ async fn the_ranking_build_writes_the_ranking_the_shared_replay_writes()
     clear_transparent_address_ranking(built_directory.path())?;
     let built = open_root_and_ranking_view_store(built_directory.path())?;
     assert!(TransparentAddressRankingConsumer::active_metadata(&built)?.is_none());
-    let capture = LogCapture::install_for_target("zinder::ingest");
+    let capture = LogCapture::install_for_target("zinder::materializer");
     // The other views are already at the tip, so this catch-up hydrates only
     // for the ranking build. Under a table the store did not admit, a build
     // that derived roots would fail its tree-state read.
@@ -550,7 +556,7 @@ async fn unresolvable_transparent_prevouts_fail_hydration() -> Result<(), Box<dy
         .err()
         .ok_or("hydration must refuse an unresolvable prevout")?;
 
-    let IngestError::TransparentPrevoutUnresolved {
+    let MaterializerError::TransparentPrevoutUnresolved {
         transaction_id,
         output_index,
         ..
@@ -574,7 +580,7 @@ async fn materialized_view_hydration_requires_genesis_complete_history()
         .err()
         .ok_or("a checkpointed store must be refused")?;
 
-    let IngestError::MaterializedViewHistoryIncomplete {
+    let MaterializerError::MaterializedViewHistoryIncomplete {
         first_available_height,
     } = error
     else {
@@ -847,7 +853,7 @@ struct PrevoutReads {
 }
 
 fn with_prevout_metrics<T>(
-    hydrate: impl FnOnce() -> Result<T, IngestError>,
+    hydrate: impl FnOnce() -> Result<T, MaterializerError>,
 ) -> Result<(T, PrevoutReads), Box<dyn Error>> {
     let recorder = PrometheusBuilder::new().build_recorder();
     let handle = recorder.handle();
@@ -1572,11 +1578,6 @@ fn append_source_block(
     )?;
     Ok(())
 }
-
-pub(super) use crate::common::construction_fixture::{
-    chained_source_block, pool_commitments, shielded_transactions,
-    shielded_transactions_with_lock_time,
-};
 
 fn sapling_only_frontiers()
 -> Result<CommitmentTreeFrontiers, zinder_core::CommitmentTreeFrontiersError> {
