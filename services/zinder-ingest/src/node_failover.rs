@@ -26,9 +26,11 @@ use async_trait::async_trait;
 use futures_util::{Stream, StreamExt as _, stream::FuturesOrdered};
 use parking_lot::Mutex;
 use tokio::sync::watch;
-use zinder_core::{BlockHash, BlockId, NetworkUpgradeActivations};
+use zinder_core::{BlockHash, BlockHeight, BlockId, NetworkUpgradeActivations};
 use zinder_runtime::{ActiveNodeEndpoint, ComposedReadiness, ReadinessCause, ReadinessInput};
-use zinder_source::{NodeSet, NodeSetSwitch, NodeSource, NodeStorageMode, SourceFailureClass};
+use zinder_source::{
+    NodeSet, NodeSetSwitch, NodeSource, NodeStorageMode, SourceError, SourceFailureClass,
+};
 
 pub use admission::{
     AdmittedEndpoint, EndpointAdmission, EndpointExclusion, NoNodeEndpointAdmitted,
@@ -322,12 +324,11 @@ impl NodeFailover {
         activations: &NetworkUpgradeActivations,
         class: SourceFailureClass,
         failed_positions: &mut Vec<usize>,
-    ) -> bool {
+    ) -> Option<BlockHeight> {
         failed_positions.push(self.active_position());
         self.shared
             .switch_for_build_tip(build_tip, activations, class.label(), failed_positions)
             .await
-            .is_some()
     }
 
     pub(crate) async fn switch_after_unready(&self) -> Option<NodeEndpointSwitch> {
@@ -369,7 +370,7 @@ trait EndpointSwitching: Send + Sync {
         activations: &NetworkUpgradeActivations,
         failure_class: &'static str,
         failed_positions: &[usize],
-    ) -> Option<NodeEndpointSwitch>;
+    ) -> Option<BlockHeight>;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -597,7 +598,7 @@ where
         endpoint: &Endpoint,
         build_tip: BlockId,
         activations: &NetworkUpgradeActivations,
-    ) -> Result<(), NodeEndpointState> {
+    ) -> Result<BlockHeight, NodeEndpointState> {
         let refused = |reason| NodeEndpointState::Ineligible(reason);
         let unreachable = |_| NodeEndpointState::Unreachable;
         monitor::check_candidate_admission(self, endpoint, activations).await?;
@@ -619,33 +620,41 @@ where
         let held = endpoint
             .fetch_block_at(build_tip.height)
             .await
-            .map_err(unreachable)?;
+            .map_err(|error| {
+                if matches!(
+                    error,
+                    SourceError::BlockUnavailable { .. }
+                        | SourceError::BlockReorgDuringFetch { .. }
+                ) {
+                    refused(IneligibleReason::BuildTipMismatch)
+                } else {
+                    NodeEndpointState::Unreachable
+                }
+            })?;
         if held.height != build_tip.height
             || held.hash != build_tip.hash
             || held.network != activations.network()
         {
             return Err(refused(IneligibleReason::BuildTipMismatch));
         }
-        Ok(())
+        Ok(tip.height)
     }
 
-    async fn select_confirmed_candidate(
+    async fn select_confirmed_candidate<Evidence>(
         &self,
-        mut confirmations: impl Stream<Item = (usize, Option<bool>)> + Unpin,
+        mut confirmations: impl Stream<Item = (usize, Option<(bool, Evidence)>)> + Unpin,
         failure_class: &'static str,
-    ) -> Option<NodeEndpointSwitch> {
+    ) -> Option<(NodeEndpointSwitch, Evidence)> {
         let from_position = self.nodes.active_position();
-        while let Some((position, diverged)) = confirmations.next().await {
-            if let Some(diverged) = diverged
+        while let Some((position, confirmed)) = confirmations.next().await {
+            if let Some((diverged, evidence)) = confirmed
                 && self
                     .switch
                     .switch_to_with(position, || self.reset_node_source_input())
             {
-                return Some(self.complete_switch(
-                    from_position,
-                    position,
-                    failure_class,
-                    diverged,
+                return Some((
+                    self.complete_switch(from_position, position, failure_class, diverged),
+                    evidence,
                 ));
             }
         }
@@ -761,10 +770,10 @@ where
             .into_iter()
             .map(|(position, evaluation)| async move {
                 let confirmed = self.confirm_candidate(position, evaluation).await;
-                (position, confirmed.then_some(evaluation.diverged))
+                (position, confirmed.then_some((evaluation.diverged, ())))
             })
             .collect::<FuturesOrdered<_>>();
-        if let Some(switch) = self
+        if let Some((switch, ())) = self
             .select_confirmed_candidate(confirmations, failure_class)
             .await
         {
@@ -780,7 +789,7 @@ where
         activations: &NetworkUpgradeActivations,
         failure_class: &'static str,
         failed_positions: &[usize],
-    ) -> Option<NodeEndpointSwitch> {
+    ) -> Option<BlockHeight> {
         let excluded = self
             .board
             .lock()
@@ -802,7 +811,7 @@ where
                 )
                 .await
                 .unwrap_or(Err(NodeEndpointState::Unreachable));
-                let state = checked.map_or_else(|state| state, |()| NodeEndpointState::Standby);
+                let state = checked.map_or_else(|state| state, |_| NodeEndpointState::Standby);
                 let mut board = self.board.lock();
                 if let Some(record) = board.records.get_mut(position) {
                     if record.state != state {
@@ -812,7 +821,7 @@ where
                 }
                 record_state_metrics(&board.records);
                 drop(board);
-                (position, checked.ok().map(|()| false))
+                (position, checked.ok().map(|tip_height| (false, tip_height)))
             })
             .collect::<FuturesOrdered<_>>();
         let switched = self
@@ -827,7 +836,7 @@ where
                 "no standby node endpoint can continue canonical construction"
             );
         }
-        switched
+        switched.map(|(_, tip_height)| tip_height)
     }
 }
 

@@ -192,17 +192,23 @@ async fn recover_source_fetch<Source: NodeSource>(
         task.abort();
     }
     while let Some(completed) = state.in_flight_segments.next().await {
-        if let Ok(Err(concurrent_failure)) = completed
-            && concurrent_failure.exhausted_class.is_none()
-        {
-            return Err(concurrent_failure.error);
+        match completed {
+            Ok(Err(concurrent_failure)) if concurrent_failure.exhausted_class.is_none() => {
+                return Err(concurrent_failure.error);
+            }
+            Err(join_error) if !join_error.is_cancelled() => {
+                return Err(IngestError::SourceSegmentFetchTaskStopped {
+                    reason: join_error.to_string(),
+                });
+            }
+            Ok(_) | Err(_) => {}
         }
     }
     state.completed_segments.clear();
     state.completed_segment_bytes = 0;
     record_source_fetch_queue_state(state);
 
-    if !failover
+    let Some(standby_tip_height) = failover
         .nodes
         .switch_during_construction(
             failover.build_tip,
@@ -211,15 +217,17 @@ async fn recover_source_fetch<Source: NodeSource>(
             &mut state.failed_positions,
         )
         .await
-    {
+    else {
         return Err(failure.error);
-    }
+    };
     if let Some(next_height) = state.next_emit_height {
         state.from_height = next_height;
         state.history_predecessor = state.last_connected_block_id;
     }
     state.next_fetch_height = state.next_emit_height;
-    state.known_source_tip = None;
+    state.known_source_tip = state.known_source_tip.map(|previous_tip| {
+        SourceKnownTip::new(standby_tip_height, previous_tip.reorg_window_blocks)
+    });
     state.source_segment_sizer.lock().reset_probe_in_flight();
     Ok(())
 }

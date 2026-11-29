@@ -15,8 +15,9 @@ use std::{
 };
 
 use async_trait::async_trait;
-use metrics_exporter_prometheus::PrometheusBuilder;
+use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use parking_lot::Mutex;
+use serde_json::json;
 use tempfile::tempdir;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -37,12 +38,15 @@ use zinder_runtime::{
     ActiveNodeEndpoint, ComposedReadiness, Readiness, ReadinessCause, ReadinessInput,
 };
 use zinder_source::{
-    NodeCapabilities, NodeCapability, NodeSet, NodeSource, NodeStorageMode, SourceBlock,
-    SourceChainSegment, SourceChainSegmentLimits, SourceError, SourceSubtreeRoots,
-    UPSTREAM_HEALTH_SOURCE_VERIFICATION_PROGRESS_FALLBACK, UpstreamHealthSnapshot,
+    NodeAuth, NodeCapabilities, NodeCapability, NodeSet, NodeSource, NodeStorageMode, SourceBlock,
+    SourceChainCursor, SourceChainSegment, SourceChainSegmentLimits, SourceError, SourceKnownTip,
+    SourceSubtreeRoots, UPSTREAM_HEALTH_SOURCE_VERIFICATION_PROGRESS_FALLBACK,
+    UpstreamHealthSnapshot, ZebraJsonRpcSource,
 };
 use zinder_store::RocksDbCanonicalStore;
-use zinder_testkit::{LogCapture, sample_regtest_upgrade_activations};
+use zinder_testkit::{
+    JsonRpcTestServer, LogCapture, RpcReply, method, sample_regtest_upgrade_activations,
+};
 
 use crate::common::construction_fixture::multi_block_writer_config;
 
@@ -97,6 +101,49 @@ impl ConstructionFault {
     }
 }
 
+#[derive(Clone)]
+struct PipelinedConstructionFault {
+    metrics: PrometheusHandle,
+    head_cancelled: Arc<AtomicBool>,
+}
+
+struct StalledFetch<'a>(&'a AtomicBool);
+
+impl Drop for StalledFetch<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+impl PipelinedConstructionFault {
+    async fn answer(&self, height: BlockHeight) -> Result<(), SourceError> {
+        match height.value() {
+            5 => {
+                let _stalled = StalledFetch(&self.head_cancelled);
+                std::future::pending().await
+            }
+            7 => {
+                // Wait for the writer to buffer a response beyond the missing head segment.
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while !self.metrics.render().lines().any(|line| {
+                        line.strip_prefix("zinder_ingest_source_segment_reassembly_segments ")
+                            .and_then(|sample| sample.parse::<u32>().ok())
+                            .is_some_and(|count| count > 0)
+                    }) {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .map_err(|_| SourceError::SourceProtocolMismatch {
+                    reason: "fixture never observed completed out-of-order prefetch",
+                })?;
+                Err(ConstructionFault::Disconnected.error())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 /// A node endpoint with switchable faults over a parseable fixture chain.
 #[derive(Clone)]
 struct FailoverEndpoint {
@@ -119,7 +166,9 @@ struct FailoverEndpoint {
     ready: Arc<AtomicBool>,
     construction_segment_fault: Option<ConstructionFault>,
     construction_checkpoint_fault: Option<ConstructionFault>,
-    construction_requests: Arc<Mutex<Vec<BlockHeight>>>,
+    construction_requests: Arc<Mutex<Vec<SourceChainSegmentLimits>>>,
+    construction_tip_source: Option<ZebraJsonRpcSource>,
+    pipelined_construction_fault: Option<PipelinedConstructionFault>,
 }
 
 impl FailoverEndpoint {
@@ -151,6 +200,8 @@ impl FailoverEndpoint {
             construction_segment_fault: None,
             construction_checkpoint_fault: None,
             construction_requests: Arc::default(),
+            construction_tip_source: None,
+            pipelined_construction_fault: None,
         })
     }
 
@@ -244,7 +295,15 @@ impl NodeSource for FailoverEndpoint {
     ) -> Result<SourceChainSegment, SourceError> {
         self.answer().await?;
         if let Some(height) = limits.cursor.next_connected_height() {
-            self.construction_requests.lock().push(height);
+            self.construction_requests.lock().push(limits);
+            if let Some(fault) = &self.pipelined_construction_fault {
+                fault.answer(height).await?;
+            }
+            if height >= BlockHeight::new(2)
+                && let Some(source) = &self.construction_tip_source
+            {
+                let _tip = source.tip_id().await?;
+            }
             if height >= BlockHeight::new(2)
                 && let Some(fault) = self.construction_segment_fault
             {
@@ -523,6 +582,16 @@ async fn run_construction(
     primary: FailoverEndpoint,
     fallback: Option<FailoverEndpoint>,
 ) -> TestResult<ConstructionRun> {
+    run_construction_with_pipeline(path, primary, fallback, NonZeroU32::MIN, NonZeroU32::MIN).await
+}
+
+async fn run_construction_with_pipeline(
+    path: &Path,
+    primary: FailoverEndpoint,
+    fallback: Option<FailoverEndpoint>,
+    blocks_per_segment: NonZeroU32,
+    in_flight_requests: NonZeroU32,
+) -> TestResult<ConstructionRun> {
     let (nodes, switch) = NodeSet::new(primary, fallback);
     let readiness = Readiness::default();
     let composed = ComposedReadiness::new(readiness.clone(), &[]);
@@ -531,11 +600,11 @@ async fn run_construction(
     config
         .construction
         .pipeline_limits
-        .source_segment_max_blocks = NonZeroU32::MIN;
+        .source_segment_max_blocks = blocks_per_segment;
     config
         .construction
         .pipeline_limits
-        .source_fetch_max_in_flight_requests = NonZeroU32::MIN;
+        .source_fetch_max_in_flight_requests = in_flight_requests;
     let failover = if nodes.has_fallbacks() {
         let admissions = NodeEndpointAdmissions::admit(&nodes, Network::ZcashRegtest, None).await?;
         Some(
@@ -595,20 +664,169 @@ async fn construction_switches_mid_build_and_publishes_the_same_digest() -> Test
         switched.event_fence().sequence_digest(),
         baseline.event_fence().sequence_digest()
     );
-    assert_eq!(primary_requests.lock().first(), Some(&BlockHeight::new(1)));
+    assert_eq!(
+        primary_requests
+            .lock()
+            .first()
+            .and_then(|request| request.cursor.next_connected_height()),
+        Some(BlockHeight::new(1))
+    );
     assert_eq!(
         primary_requests
             .lock()
             .iter()
-            .filter(|height| height.value() == 2)
+            .filter(|request| request.cursor.next_connected_height() == Some(BlockHeight::new(2)))
             .count(),
         5
     );
-    assert_eq!(fallback_requests.lock().as_slice(), &[BlockHeight::new(2)]);
+    assert_eq!(
+        fallback_requests
+            .lock()
+            .iter()
+            .filter_map(|request| request.cursor.next_connected_height())
+            .collect::<Vec<_>>(),
+        vec![BlockHeight::new(2)]
+    );
     assert_eq!(
         readiness.report().active_node,
         Some(ActiveNodeEndpoint { position: 1 })
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn construction_recovers_with_pending_and_completed_prefetch() -> TestResult {
+    let directory = tempdir()?;
+    let blocks = forked_parseable_chain(&BTreeMap::new(), 1, 14, 37)?;
+    let blocks_per_segment = NonZeroU32::MIN.saturating_add(1);
+    let in_flight_requests = NonZeroU32::MIN.saturating_add(2);
+    let baseline = run_construction_with_pipeline(
+        &directory.path().join("baseline"),
+        FailoverEndpoint::serving(&blocks, 14)?,
+        None,
+        blocks_per_segment,
+        in_flight_requests,
+    )
+    .await?
+    .outcome?;
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let _local_recorder = metrics::set_default_local_recorder(&recorder);
+    let head_cancelled = Arc::new(AtomicBool::new(false));
+    let mut primary = FailoverEndpoint::serving(&blocks, 14)?;
+    primary.pipelined_construction_fault = Some(PipelinedConstructionFault {
+        metrics: recorder.handle(),
+        head_cancelled: Arc::clone(&head_cancelled),
+    });
+    let standby = FailoverEndpoint::serving(&blocks, 13)?;
+    let standby_requests = Arc::clone(&standby.construction_requests);
+    let built = run_construction_with_pipeline(
+        &directory.path().join("failover"),
+        primary,
+        Some(standby),
+        blocks_per_segment,
+        in_flight_requests,
+    )
+    .await?;
+
+    assert!(head_cancelled.load(Ordering::SeqCst));
+    assert_eq!(
+        built.outcome?.event_fence().sequence_digest(),
+        baseline.event_fence().sequence_digest()
+    );
+    let requests = standby_requests.lock();
+    let first = requests
+        .first()
+        .ok_or("standby did not fetch any segments")?;
+    assert_eq!(
+        first.cursor,
+        SourceChainCursor::at_block(block_id(&blocks, 4)?)
+    );
+    assert_eq!(
+        first.known_tip,
+        Some(SourceKnownTip::new(BlockHeight::new(13), 1))
+    );
+    let mut requested_heights = requests
+        .iter()
+        .filter_map(|request| {
+            request
+                .cursor
+                .next_connected_height()
+                .map(|height| (height, request))
+        })
+        .flat_map(|(start, request)| {
+            start.value()..start.value() + request.max_connected_blocks.get()
+        })
+        .collect::<Vec<_>>();
+    drop(requests);
+    requested_heights.sort_unstable();
+    assert_eq!(requested_heights, (5..=13).collect::<Vec<_>>());
+    Ok(())
+}
+
+#[tokio::test]
+async fn construction_does_not_switch_on_a_malformed_tip_reply() -> TestResult {
+    let directory = tempdir()?;
+    let blocks = parseable_multi_block_chain()?;
+    let server = JsonRpcTestServer::start([
+        method("getbestblockheightandhash").reply(RpcReply::result(json!({ "height": "two" })))
+    ])?;
+    let mut primary = FailoverEndpoint::serving(&blocks, 3)?;
+    primary.construction_tip_source = Some(ZebraJsonRpcSource::new(
+        Network::ZcashRegtest,
+        server.url(),
+        NodeAuth::None,
+        Duration::from_secs(5),
+    )?);
+    let standby = FailoverEndpoint::serving(&blocks, 4)?;
+    let standby_requests = Arc::clone(&standby.construction_requests);
+    let path = directory.path().join("canonical");
+    let built = run_construction(&path, primary, Some(standby)).await?;
+    assert!(matches!(
+        built.outcome,
+        Err(CanonicalWriterError::Construction(
+            CanonicalConstructionError::Source {
+                source: IngestError::Source(SourceError::SourceProtocolMismatch {
+                    reason: "getbestblockheightandhash returned an invalid tip object",
+                }),
+            }
+        ))
+    ));
+    assert_eq!(server.requests()?.len(), 1);
+    assert!(standby_requests.lock().is_empty());
+    assert_eq!(
+        built.readiness.report().active_node,
+        Some(ActiveNodeEndpoint { position: 0 })
+    );
+    assert!(!path.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn construction_does_not_revisit_a_failed_endpoint_without_progress() -> TestResult {
+    let directory = tempdir()?;
+    let blocks = parseable_multi_block_chain()?;
+    let mut primary = FailoverEndpoint::serving(&blocks, 3)?;
+    let mut standby = FailoverEndpoint::serving(&blocks, 4)?;
+    primary.construction_segment_fault = Some(ConstructionFault::Disconnected);
+    standby.construction_segment_fault = Some(ConstructionFault::Disconnected);
+    let standby_requests = Arc::clone(&standby.construction_requests);
+    let path = directory.path().join("canonical");
+    let built = Box::pin(run_construction(&path, primary, Some(standby))).await?;
+    assert!(matches!(
+        built.outcome,
+        Err(CanonicalWriterError::Construction(
+            CanonicalConstructionError::Source {
+                source: IngestError::SourceRetryDeadlineExceeded { .. },
+            }
+        ))
+    ));
+    assert_eq!(standby_requests.lock().len(), 5);
+    assert_eq!(
+        built.readiness.report().active_node,
+        Some(ActiveNodeEndpoint { position: 1 })
+    );
+    assert!(!path.exists());
     Ok(())
 }
 
@@ -635,6 +853,24 @@ async fn construction_switches_if_the_final_checkpoint_read_fails() -> TestResul
 }
 
 #[tokio::test]
+async fn construction_exhausts_final_checkpoint_retries_without_a_standby() -> TestResult {
+    let directory = tempdir()?;
+    let blocks = parseable_multi_block_chain()?;
+    let mut primary = FailoverEndpoint::serving(&blocks, 3)?;
+    primary.construction_checkpoint_fault = Some(ConstructionFault::Disconnected);
+    let path = directory.path().join("canonical");
+    let built = run_construction(&path, primary, None).await?;
+    assert!(matches!(
+        built.outcome,
+        Err(CanonicalWriterError::Construction(CanonicalConstructionError::Source {
+            source: IngestError::SourceRetryDeadlineExceeded { operation, .. },
+        })) if operation == "fetch fixed-tip checkpoint"
+    ));
+    assert!(!path.exists());
+    Ok(())
+}
+
+#[tokio::test]
 async fn construction_refuses_a_divergent_build_tip_or_a_pruned_standby() -> TestResult {
     let directory = tempdir()?;
     let blocks = parseable_multi_block_chain()?;
@@ -642,8 +878,11 @@ async fn construction_refuses_a_divergent_build_tip_or_a_pruned_standby() -> Tes
     let wrong_tip = FailoverEndpoint::serving(&fork, 4)?;
     let pruned = FailoverEndpoint::serving(&blocks, 4)?;
     *pruned.storage_mode.lock() = Ok(NodeStorageMode::Pruned);
+    let missing_tip = FailoverEndpoint::serving(&blocks, 4)?;
+    *missing_tip.blocks_unavailable_above.lock() = Some(BlockHeight::new(1));
     for (name, standby, reason) in [
         ("forked", wrong_tip, IneligibleReason::BuildTipMismatch),
+        ("missing", missing_tip, IneligibleReason::BuildTipMismatch),
         (
             "pruned",
             pruned,

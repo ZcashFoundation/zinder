@@ -699,7 +699,7 @@ information and query.
 | `canonical_live_append_committed`, `canonical_live_replacement_committed` | ingest | A block or a reorg replacement was committed. A replacement includes the previous tip and the common parent. |
 | `canonical_source_recovery` | ingest | A node outage started or changed class. |
 | `upstream_health_probe_started`, `upstream_health_endpoint_unreachable` | ingest | The node health probe started, or cannot reach its endpoint. |
-| `node_endpoint_admitted`, `node_endpoint_excluded`, `node_endpoint_unreachable`, `node_endpoint_deferred` | ingest | Startup checks of fallback nodes. |
+| `node_endpoint_admitted`, `node_endpoint_excluded`, `node_endpoint_unreachable`, `node_endpoint_skipped`, `node_endpoint_deferred` | ingest | Startup checks of fallback nodes. |
 | `node_endpoint_state_changed`, `node_endpoint_switched`, `node_endpoint_switch_unavailable`, `node_endpoint_skipped` | ingest | Fallback node states, switch outcomes, and refusals. During construction, `build_tip_mismatch` means the standby does not hold the fixed build-tip block at its height. |
 | `mempool_source_selected` | ingest | Each endpoint's mempool backend, `streaming` or `polling`. |
 | `materialized_view_replay_volume_space_low`, `materialized_view_replay_volume_space_recovered` | ingest | View replay paused or resumed for disk space. |

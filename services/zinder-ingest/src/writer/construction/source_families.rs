@@ -3,7 +3,7 @@
 use std::{future::Future, time::Instant};
 
 use zinder_core::{BlockId, CommitmentTreeCheckpoint, SubtreeRootRange};
-use zinder_source::{NodeSource, SourceError, SourceFailureClass};
+use zinder_source::{NodeSource, SourceError};
 use zinder_store::CanonicalBuildSubtreeRoot;
 
 use super::{
@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{
     NodeFailover,
-    chain_ingest::{IngestError, IngestRetryState, retry_source_request},
+    chain_ingest::{IngestRetryState, SourceRetryFailure, retry_source_request},
     node_failover::is_transport_failure,
     subtree_verification::SubtreeVerificationObservation,
 };
@@ -58,12 +58,12 @@ pub(super) async fn load_source_families<Source: NodeSource>(
     builder.confirm_source_tip_checkpoint(&checkpoint)?;
     if first_differing_subtree_root(&derived_subtree_roots, &source_subtree_roots).is_some() {
         observation.begin_recheck();
-        // A node that switched away and back between the two reads answered
-        // the first one for another chain, so ask that same node once more.
-        let roots = reads
-            .subtree_roots(false)
-            .await
-            .map_err(|failure| failure.error)?;
+        // A reorg between the first reads can explain a provisional mismatch.
+        // Authenticate the second observation against the fixed tip as well.
+        let (roots, checkpoint) = reads
+            .read_with_failover(builder.build_plan().build_tip(), failover)
+            .await?;
+        builder.confirm_source_tip_checkpoint(&checkpoint)?;
         if let Some(differing_root) = first_differing_subtree_root(&derived_subtree_roots, &roots) {
             observation.mismatch();
             return Err(CanonicalConstructionError::SourceSubtreeRootMismatch {
@@ -92,11 +92,6 @@ struct SourceFamilyReads<'a, Source> {
     ranges: &'a [SubtreeRootRange],
 }
 
-struct SourceFamilyReadFailure {
-    error: CanonicalConstructionError,
-    exhausted_class: Option<SourceFailureClass>,
-}
-
 impl<Source: NodeSource> SourceFamilyReads<'_, Source> {
     async fn read_with_failover(
         &self,
@@ -108,7 +103,7 @@ impl<Source: NodeSource> SourceFamilyReads<'_, Source> {
     > {
         let mut failed_positions = Vec::new();
         loop {
-            match self.read_fixed_tip(fixed_tip, failover.is_some()).await {
+            match self.read_fixed_tip(fixed_tip).await {
                 Ok(evidence) => return Ok(evidence),
                 Err(failure) => {
                     if let (Some(failover), Some(class)) = (failover, failure.exhausted_class)
@@ -121,10 +116,13 @@ impl<Source: NodeSource> SourceFamilyReads<'_, Source> {
                                 &mut failed_positions,
                             )
                             .await
+                            .is_some()
                     {
                         continue;
                     }
-                    return Err(failure.error);
+                    return Err(CanonicalConstructionError::Source {
+                        source: failure.error,
+                    });
                 }
             }
         }
@@ -133,14 +131,13 @@ impl<Source: NodeSource> SourceFamilyReads<'_, Source> {
     async fn read_fixed_tip(
         &self,
         fixed_tip: BlockId,
-        retry: bool,
-    ) -> Result<(Vec<CanonicalBuildSubtreeRoot>, CommitmentTreeCheckpoint), SourceFamilyReadFailure>
+    ) -> Result<(Vec<CanonicalBuildSubtreeRoot>, CommitmentTreeCheckpoint), SourceRetryFailure>
     {
-        let roots = self.subtree_roots(retry).await?;
+        let roots = self.subtree_roots().await?;
         // The subtree-root reads name no block. Check the exact tip on the
         // same endpoint after reading roots, and repeat both reads on failover.
         let checkpoint = self
-            .read("fetch fixed-tip checkpoint", retry, || {
+            .read("fetch fixed-tip checkpoint", || {
                 self.source.fetch_chain_checkpoint_for_block(
                     fixed_tip,
                     &self.config.network_upgrade_activations,
@@ -150,14 +147,11 @@ impl<Source: NodeSource> SourceFamilyReads<'_, Source> {
         Ok((roots, checkpoint))
     }
 
-    async fn subtree_roots(
-        &self,
-        retry: bool,
-    ) -> Result<Vec<CanonicalBuildSubtreeRoot>, SourceFamilyReadFailure> {
+    async fn subtree_roots(&self) -> Result<Vec<CanonicalBuildSubtreeRoot>, SourceRetryFailure> {
         let mut subtree_roots = Vec::new();
         for range in self.ranges {
             let source_roots = self
-                .read("fetch exact subtree-root range", retry, || {
+                .read("fetch exact subtree-root range", || {
                     self.source.fetch_subtree_root_range(*range)
                 })
                 .await?;
@@ -176,50 +170,28 @@ impl<Source: NodeSource> SourceFamilyReads<'_, Source> {
     async fn read<Response, Request>(
         &self,
         operation: &'static str,
-        retry: bool,
         mut request: impl FnMut() -> Request,
-    ) -> Result<Response, SourceFamilyReadFailure>
+    ) -> Result<Response, SourceRetryFailure>
     where
         Request: Future<Output = Result<Response, SourceError>>,
     {
         let timeout = self.config.request_timeout;
-        if retry {
-            return retry_source_request(
-                operation,
-                operation.to_owned(),
-                timeout,
-                &mut IngestRetryState::default(),
-                || {
-                    let request = request();
-                    async move {
-                        tokio::time::timeout(timeout, request).await.map_err(|_| {
-                            SourceError::NodeUnavailable {
-                                reason: format!("{operation} exceeded timeout {timeout:?}"),
-                            }
-                        })?
-                    }
-                },
-            )
-            .await
-            .map_err(|failure| SourceFamilyReadFailure {
-                error: CanonicalConstructionError::Source {
-                    source: failure.error,
-                },
-                exhausted_class: failure.exhausted_class,
-            });
-        }
-        match tokio::time::timeout(timeout, request()).await {
-            Ok(Ok(response)) => Ok(response),
-            Ok(Err(source)) => Err(SourceFamilyReadFailure {
-                error: CanonicalConstructionError::Source {
-                    source: IngestError::from(source),
-                },
-                exhausted_class: None,
-            }),
-            Err(_) => Err(SourceFamilyReadFailure {
-                error: CanonicalConstructionError::SourceRequestTimedOut { operation, timeout },
-                exhausted_class: None,
-            }),
-        }
+        retry_source_request(
+            operation,
+            operation.to_owned(),
+            timeout,
+            &mut IngestRetryState::default(),
+            || {
+                let request = request();
+                async move {
+                    tokio::time::timeout(timeout, request).await.map_err(|_| {
+                        SourceError::NodeUnavailable {
+                            reason: format!("{operation} exceeded timeout {timeout:?}"),
+                        }
+                    })?
+                }
+            },
+        )
+        .await
     }
 }

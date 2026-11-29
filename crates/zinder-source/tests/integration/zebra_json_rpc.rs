@@ -305,13 +305,13 @@ async fn missing_json_rpc_result_maps_to_protocol_mismatch() -> eyre::Result<()>
         Err(error) => error,
     };
 
-    assert!(matches!(error, SourceError::NodeUnavailable { .. }));
+    assert!(matches!(error, SourceError::SourceProtocolMismatch { .. }));
 
     Ok(())
 }
 
 #[tokio::test]
-async fn tip_result_of_another_shape_stays_node_unavailable() -> eyre::Result<()> {
+async fn tip_result_of_another_shape_is_a_protocol_mismatch() -> eyre::Result<()> {
     let server = JsonRpcTestServer::start([
         method("getbestblockheightandhash").reply(RpcReply::result(json!({ "height": "ten" })))
     ])?;
@@ -323,7 +323,7 @@ async fn tip_result_of_another_shape_stays_node_unavailable() -> eyre::Result<()
     };
 
     assert!(
-        matches!(error, SourceError::NodeUnavailable { .. }),
+        matches!(error, SourceError::SourceProtocolMismatch { .. }),
         "unexpected error {error:?}"
     );
     Ok(())

@@ -212,7 +212,7 @@ another network or chain. See
 
 | Class | Meaning |
 | --- | --- |
-| `node_unreachable` | The endpoint cannot be reached or refused the credentials |
+| `node_unreachable` | The endpoint cannot be reached, refused the credentials, or is warming up |
 | `node_rate_limited` | The node refused the call with HTTP 429 because it holds its connection limit |
 | `upstream_view_changed` | The node's best chain changed during the operation |
 | `stream_disconnected` | An indexer subscription disconnected |
@@ -220,6 +220,13 @@ another network or chain. See
 | `protocol_mismatch` | A response violates the expected wire contract |
 | `malformed` | Node bytes cannot be parsed |
 | `configuration` | The adapter configuration or a request limit refused the operation |
+
+A malformed tip reply from `getbestblockheightandhash` is a
+`protocol_mismatch` during construction and following. Invalid JSON-RPC
+result shapes and mismatched response IDs also report `protocol_mismatch`.
+A batch refusal for response size still splits the request. Explicit startup
+and initial-download refusals of a construction batch or final verification
+read report `node_unreachable` and are eligible for bounded retries.
 
 Zebra refuses a connection over its JSON-RPC connection limit with HTTP 429.
 The source reports it as `NodeRateLimited`, classed `node_rate_limited`. The

@@ -759,8 +759,7 @@ impl ZebraJsonRpcSource {
     /// [`SourceError::SourceProtocolMismatch`] with `shape_mismatch_reason`.
     /// It does not count toward the client rebuild, because the node
     /// answered and a fresh connection gets the same answer.
-    /// [`Self::call_typed`] reports such a result as
-    /// [`SourceError::NodeUnavailable`] instead.
+    /// [`Self::call_typed`] uses the generic response or ID mismatch reason.
     async fn call_with_result_shape<Response>(
         &self,
         method: JsonRpcMethod,
@@ -775,13 +774,7 @@ impl ZebraJsonRpcSource {
             method,
             params,
             map_call_error,
-            |raw_result: Box<RawValue>| {
-                serde_json::from_str(raw_result.get()).map_err(|_| {
-                    SourceError::SourceProtocolMismatch {
-                        reason: shape_mismatch_reason,
-                    }
-                })
-            },
+            |raw_result: Box<RawValue>| decode_result_shape(&raw_result, shape_mismatch_reason),
         )
         .await
     }
@@ -1870,7 +1863,17 @@ impl ZebraJsonRpcSource {
         let method = JsonRpcMethod::GetBestBlockHeightAndHash;
         let _slot = self.admit(lane, method.as_str()).await?;
         let observed_tip: ZebraBestBlockHeightAndHash = self
-            .call_decoding_admitted(method, ArrayParams::new(), map_node_unavailable, Ok)
+            .call_decoding_admitted(
+                method,
+                ArrayParams::new(),
+                tip_call_error,
+                |raw_result: Box<RawValue>| {
+                    decode_result_shape(
+                        &raw_result,
+                        "getbestblockheightandhash returned an invalid tip object",
+                    )
+                },
+            )
             .await?;
         Ok(BlockId::new(
             BlockHeight::new(observed_tip.height),
@@ -2106,6 +2109,24 @@ impl TransactionBroadcaster for ZebraJsonRpcSource {
                 reason: "getstandardfee reported a zero standard fee",
             },
         )
+    }
+}
+
+fn decode_result_shape<Response: for<'de> Deserialize<'de>>(
+    raw_result: &RawValue,
+    reason: &'static str,
+) -> Result<Response, SourceError> {
+    serde_json::from_str(raw_result.get())
+        .map_err(|_| SourceError::SourceProtocolMismatch { reason })
+}
+
+fn tip_call_error(error: JsonRpcCallError) -> SourceError {
+    if error.code.is_some_and(node_not_ready_code) {
+        map_node_unavailable(error)
+    } else {
+        SourceError::SourceProtocolMismatch {
+            reason: "getbestblockheightandhash refused a valid tip request",
+        }
     }
 }
 
@@ -3389,6 +3410,13 @@ fn map_transport_error(
         SourceError::SourceResponseTooLarge {
             operation,
             max_response_bytes: max_response_bytes.get(),
+        }
+    } else if matches!(
+        error,
+        ClientError::ParseError(_) | ClientError::InvalidRequestId(_)
+    ) {
+        SourceError::SourceProtocolMismatch {
+            reason: "invalid JSON-RPC response or request ID",
         }
     } else if client_error_is_unauthorized(error) {
         SourceError::NodeUnavailable {

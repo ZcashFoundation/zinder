@@ -88,10 +88,12 @@ block memory. The stored trees, checkpoints, final roots, and subtree roots do
 not depend on the worker count.
 
 Before publishing, construction compares its derived tree state at the build
-tip, and every subtree root the loaded blocks complete, with the node's. A
-mismatch stops construction with an error that names it, such as
-`SourceSubtreeRootMismatch`, and nothing is published. Publication validates
-the whole build and installs it in one step.
+tip, and every subtree root the loaded blocks complete, with the node's.
+If the roots disagree on the first comparison, ingest repeats the reads and
+authenticates them against the fixed build tip again. Each read has bounded
+retries even with a single configured endpoint. A confirmed mismatch stops
+construction before publication. Publication validates the whole build and
+installs it in one step.
 
 The `[ingest.construction]` settings bound batch size, request concurrency, and
 the memory held by blocks in flight. See

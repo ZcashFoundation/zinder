@@ -77,7 +77,6 @@ Node health is a property of the node, not of the ingest phase. When `[node.heal
 ## Revision history
 
 - 2026-11-29. Decision 2 records in-process construction failover with the existing publication boundary.
-
 - 2026-11-21. Decision 5 keeps sparse checkpoints as the fresh construction default and allows operators to opt into dense writes before READY.
 - 2026-11-22. Decision 5 applies the optional commitment budget during fresh construction.
 - 2026-11-22. Decision 4 allows commitment-tree hashing on bounded worker threads while blocks still reach the store in height order.

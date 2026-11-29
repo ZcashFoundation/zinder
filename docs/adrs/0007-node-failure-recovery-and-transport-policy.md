@@ -75,7 +75,6 @@ Public listeners accept clients Zinder does not control. Slow or oversized reque
 ## Revision history
 
 - 2026-11-29. Implemented Decision 5 for fresh construction under [#302](https://github.com/ZcashFoundation/zinder/issues/302).
-
 - 2026-11-28. Ratified construction failover to `[node_fallbacks.N]` archive (`pruned: false`) standbys holding `build_tip` in Decision 5 while aligning Decision 1 and retaining Decision 11's recovery-interval rules for live-follow candidates (pending [#302](https://github.com/ZcashFoundation/zinder/issues/302)); updated Decision 9 for `*_path`/`*_pem` TLS config and recorded the ratified public-listener PEM TLS + `allow_public_bind` contract in Decisions 9 and 10 (pending [#300](https://github.com/ZcashFoundation/zinder/issues/300)).
 - 2026-11-28. Decision 11 applies continuous pruned-validator admission to live following and every configured fallback.
 - 2026-11-24. Decision 8 classifies an HTTP 429 node refusal as `node_rate_limited`, which never rebuilds the client, and bounds the JSON-RPC calls a node client has in flight with `node.max_concurrent_requests`, with a separate slot for readiness probes.
