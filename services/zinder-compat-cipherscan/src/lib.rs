@@ -362,6 +362,39 @@ impl OrchardCandidateScanRange {
     }
 }
 
+/// Chooses where a candidate scan opens, so a small range never pages through
+/// unrelated history.
+///
+/// A scan that starts above height 1 reads newer pages from the block before
+/// it. The history view has no row at height 0, so a scan that starts at 0 or
+/// 1 reads older pages from the block after its end instead.
+fn orchard_scan_opening(
+    range: OrchardCandidateScanRange,
+) -> (
+    TransactionHistoryDirection,
+    Option<transaction_history_request::Start>,
+) {
+    let anchor = |block_height| {
+        Some(transaction_history_request::Start::Anchor(
+            TransactionHistoryAnchor {
+                block_height,
+                transaction_index: 0,
+            },
+        ))
+    };
+    if range.start_height <= 1 {
+        (
+            TransactionHistoryDirection::Older,
+            anchor(range.end_height.saturating_add(1)),
+        )
+    } else {
+        (
+            TransactionHistoryDirection::Newer,
+            anchor(range.start_height - 1),
+        )
+    }
+}
+
 #[derive(Default)]
 struct OrchardCandidateScan {
     entries: Vec<explorer::TransactionHistoryEntry>,
@@ -1667,36 +1700,35 @@ impl CipherscanRestAdapter {
         };
         let mut scan = OrchardCandidateScan::default();
         let mut cursor = None;
-        // A newer page needs an anchor row, and the view has none at height 0
-        // (genesis), so scans that begin at height 0 or 1 read from the tip.
-        let (direction, initial_start) = if range.start_height <= 1 {
-            (TransactionHistoryDirection::Older, None)
-        } else {
-            (
-                TransactionHistoryDirection::Newer,
-                Some(transaction_history_request::Start::Anchor(
-                    TransactionHistoryAnchor {
-                        block_height: range.start_height - 1,
-                        transaction_index: 0,
-                    },
-                )),
-            )
-        };
+        let (direction, initial_start) = orchard_scan_opening(range);
+        let mut opened_past_range_end = range.start_height <= 1;
 
         for _ in 0..MAX_ORCHARD_CANDIDATE_SCAN_PAGES {
-            let response = self
-                .fetch_transaction_history(TransactionHistoryRequest {
-                    page_size: TRANSACTION_HISTORY_PAGE_SIZE,
-                    start: cursor.clone().map_or_else(
-                        || initial_start.clone(),
-                        |cursor| Some(transaction_history_request::Start::Cursor(cursor)),
-                    ),
-                    direction: direction as i32,
-                    filter: Some(filter.clone()),
-                    include_total_count: false,
-                    read_fence: scan.read_fence.clone(),
-                })
-                .await?;
+            let start = cursor.clone().map_or_else(
+                || initial_start.clone(),
+                |cursor| Some(transaction_history_request::Start::Cursor(cursor)),
+            );
+            let request = |start| TransactionHistoryRequest {
+                page_size: TRANSACTION_HISTORY_PAGE_SIZE,
+                start,
+                direction: direction as i32,
+                filter: Some(filter.clone()),
+                include_total_count: false,
+                read_fence: scan.read_fence.clone(),
+            };
+            let response = match self.fetch_transaction_history(request(start)).await {
+                // The view has no row past the range end, so its tip is at or
+                // below the range end and no newer history can crowd the scan.
+                Err(CipherscanRestError::Upstream(status))
+                    if cursor.is_none()
+                        && opened_past_range_end
+                        && status.code() == Code::FailedPrecondition =>
+                {
+                    opened_past_range_end = false;
+                    self.fetch_transaction_history(request(None)).await?
+                }
+                response => response?,
+            };
             let (has_more, next_cursor) = if direction == TransactionHistoryDirection::Newer {
                 (response.has_newer, response.newer_cursor.clone())
             } else {
@@ -16872,6 +16904,32 @@ mod tests {
                 start_height: 10,
                 end_height: 10,
             })
+        );
+    }
+
+    #[test]
+    fn orchard_scan_opens_beside_the_range_not_at_the_tip() {
+        let anchor = |block_height| {
+            Some(transaction_history_request::Start::Anchor(
+                TransactionHistoryAnchor {
+                    block_height,
+                    transaction_index: 0,
+                },
+            ))
+        };
+        let scan = |start_height, end_height| {
+            orchard_scan_opening(OrchardCandidateScanRange {
+                start_height,
+                end_height,
+            })
+        };
+
+        assert_eq!(scan(0, 2), (TransactionHistoryDirection::Older, anchor(3)));
+        assert_eq!(scan(1, 2), (TransactionHistoryDirection::Older, anchor(3)));
+        assert_eq!(scan(2, 9), (TransactionHistoryDirection::Newer, anchor(1)));
+        assert_eq!(
+            scan(10, 12),
+            (TransactionHistoryDirection::Newer, anchor(9))
         );
     }
 

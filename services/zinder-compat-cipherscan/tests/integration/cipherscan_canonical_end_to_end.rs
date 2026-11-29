@@ -2042,6 +2042,8 @@ async fn transaction_history_routes_serve_exact_history_when_coverage_is_complet
     assert_eq!(sapling_only["pagination"]["total"], json!(0));
     assert_eq!(sapling_only["transactions"], json!([]));
 
+    // The range ends at the tip, so no row exists past its end to open from
+    // and the scan falls back to reading from the tip.
     let (status, scan) = HistoryRoute::OrchardScan(r#"{"startHeight":1,"endHeight":3}"#)
         .send(&client, &base)
         .await?;
@@ -2053,12 +2055,21 @@ async fn transaction_history_routes_serve_exact_history_when_coverage_is_complet
     );
     assert_eq!(scan["transactions"][0]["block_height"], json!("3"));
 
+    // This range ends below the tip, so the scan opens from the block after it.
     let (status, below_orchard_block) =
         HistoryRoute::OrchardScan(r#"{"startHeight":1,"endHeight":2}"#)
             .send(&client, &base)
             .await?;
     assert_eq!(status, 200, "{below_orchard_block}");
     assert_eq!(below_orchard_block["orchardTransactions"], json!(0));
+
+    // History does not cover heights above the tip, so the route refuses the
+    // range instead of reporting an empty result for it.
+    let (status, beyond_tip) = HistoryRoute::OrchardScan(r#"{"startHeight":1,"endHeight":1000}"#)
+        .send(&client, &base)
+        .await?;
+    assert_eq!(status, 503, "{beyond_tip}");
+    assert_eq!(beyond_tip["code"], json!("candidate_scan_unavailable"));
 
     shut_down(env).await;
     Ok(())
