@@ -3213,6 +3213,26 @@ impl InterleavedSubtreeChains {
     }
 }
 
+/// A checkpointed chain that completes both Sapling and Orchard subtree zero
+/// before the build tip at height 4.
+pub(super) fn construction_source_with_completed_subtrees()
+-> Result<(RecordingParseableSource, Arc<NetworkUpgradeActivations>), Box<dyn std::error::Error>> {
+    let chains = InterleavedSubtreeChains::new()?;
+    let mut chain = chains.chain(&fixture_orchard_source_block()?, 1)?;
+    let tip = chained_source_block(
+        BlockHeight::new(5),
+        block_id(&chain.blocks, 4)?.hash,
+        1,
+        Vec::new(),
+    )?;
+    chain.tip_height = tip.height;
+    chain.blocks.insert(tip.height, tip);
+    chain
+        .checkpoints
+        .insert(chains.predecessor.block_id.height, chains.predecessor);
+    Ok((RecordingParseableSource::serving(chain), chains.activations))
+}
+
 /// Height at which each subtree-completing sibling completes Orchard subtree 0.
 const SUBTREE_COMPLETION_HEIGHT: BlockHeight = BlockHeight::new(4);
 

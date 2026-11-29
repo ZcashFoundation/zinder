@@ -126,8 +126,12 @@ pub enum IneligibleReason {
     /// The endpoint's chain differs from ingest's at or below the settled
     /// tip, so following it would park the writer.
     DivergedAtOrBelowSettlement,
-    /// The endpoint holds a different block at the fixed construction tip height.
+    /// The endpoint does not serve the fixed build-tip block at its height.
     BuildTipMismatch,
+    /// The endpoint answered with a response that violated the wire contract.
+    ProtocolMismatch,
+    /// The endpoint answered with undecodable data.
+    MalformedResponse,
     /// The endpoint answered with evidence it cannot serve this store, such
     /// as pruned storage or another activation table.
     Refused(EndpointExclusion),
@@ -146,6 +150,8 @@ impl IneligibleReason {
             Self::Lagging => "lagging",
             Self::DivergedAtOrBelowSettlement => "diverged_at_or_below_settlement",
             Self::BuildTipMismatch => "build_tip_mismatch",
+            Self::ProtocolMismatch => "protocol_mismatch",
+            Self::MalformedResponse => "malformed",
             Self::Refused(exclusion) => exclusion.label(),
             Self::CapabilityMismatch => "capability_mismatch",
         }
@@ -197,6 +203,17 @@ impl NodeEndpointState {
             Self::Unreachable => "unreachable",
             Self::Excluded(_) => "excluded",
         }
+    }
+}
+
+fn standby_source_error(error: &SourceError) -> NodeEndpointState {
+    let class = error.upstream_classification();
+    if class == SourceFailureClass::ProtocolMismatch {
+        NodeEndpointState::Ineligible(IneligibleReason::ProtocolMismatch)
+    } else if class == SourceFailureClass::Malformed {
+        NodeEndpointState::Ineligible(IneligibleReason::MalformedResponse)
+    } else {
+        NodeEndpointState::Unreachable
     }
 }
 
@@ -453,7 +470,7 @@ impl EndpointRecord {
             EndpointAdmission::Admitted(_) | EndpointAdmission::Deferred => {
                 (None, NodeEndpointState::Pending)
             }
-            EndpointAdmission::Unreachable(_) => (None, NodeEndpointState::Unreachable),
+            EndpointAdmission::Unreachable(error) => (None, standby_source_error(error)),
             EndpointAdmission::Ineligible(reason) => (None, NodeEndpointState::Ineligible(*reason)),
         };
         Self {
@@ -576,13 +593,19 @@ where
                 false
             }
             Ok(Err(error)) => {
+                let reason =
+                    if let NodeEndpointState::Ineligible(reason) = standby_source_error(&error) {
+                        reason.label()
+                    } else {
+                        "unreachable"
+                    };
                 tracing::warn!(
                     target: "zinder::ingest",
                     event = "node_endpoint_skipped",
                     position,
-                    reason = "unreachable",
+                    reason,
                     %error,
-                    "node endpoint did not answer the final switch check"
+                    "node endpoint failed the final switch check"
                 );
                 false
             }
@@ -600,9 +623,11 @@ where
         activations: &NetworkUpgradeActivations,
     ) -> Result<BlockHeight, NodeEndpointState> {
         let refused = |reason| NodeEndpointState::Ineligible(reason);
-        let unreachable = |_| NodeEndpointState::Unreachable;
         monitor::check_candidate_admission(self, endpoint, activations).await?;
-        let storage_mode = endpoint.fetch_storage_mode().await.map_err(unreachable)?;
+        let storage_mode = endpoint
+            .fetch_storage_mode()
+            .await
+            .map_err(|error| standby_source_error(&error))?;
         if storage_mode != NodeStorageMode::Archive {
             let exclusion = if storage_mode == NodeStorageMode::Pruned {
                 EndpointExclusion::Pruned
@@ -613,7 +638,10 @@ where
             };
             return Err(refused(IneligibleReason::Refused(exclusion)));
         }
-        let tip = endpoint.tip_id().await.map_err(unreachable)?;
+        let tip = endpoint
+            .tip_id()
+            .await
+            .map_err(|error| standby_source_error(&error))?;
         if tip.height < build_tip.height {
             return Err(refused(IneligibleReason::Lagging));
         }
@@ -628,7 +656,7 @@ where
                 ) {
                     refused(IneligibleReason::BuildTipMismatch)
                 } else {
-                    NodeEndpointState::Unreachable
+                    standby_source_error(&error)
                 }
             })?;
         if held.height != build_tip.height

@@ -253,10 +253,6 @@ where
         state: NodeEndpointState::Ineligible(reason),
         evaluation: None,
     };
-    let unreachable = Observation::Standby {
-        state: NodeEndpointState::Unreachable,
-        evaluation: None,
-    };
     if let Err(state) = check_candidate_admission(shared, endpoint, admitted_activations).await {
         return Observation::Standby {
             state,
@@ -285,7 +281,10 @@ where
         Err(ChainStandingError::DivergedAtOrBelowSettlement) => {
             ineligible(IneligibleReason::DivergedAtOrBelowSettlement)
         }
-        Err(ChainStandingError::Unreachable(_)) => unreachable,
+        Err(ChainStandingError::Unreachable(error)) => Observation::Standby {
+            state: super::standby_source_error(&error),
+            evaluation: None,
+        },
     }
 }
 
@@ -315,14 +314,13 @@ pub(super) async fn check_candidate_admission<Endpoint: NodeSource>(
             )));
         }
         EndpointAdmission::Ineligible(reason) => return Err(NodeEndpointState::Ineligible(reason)),
-        EndpointAdmission::Unreachable(_) | EndpointAdmission::Deferred => {
-            return Err(NodeEndpointState::Unreachable);
-        }
+        EndpointAdmission::Unreachable(error) => return Err(super::standby_source_error(&error)),
+        EndpointAdmission::Deferred => return Err(NodeEndpointState::Unreachable),
     }
     match readiness_of(endpoint).await {
         Ok(true) => Ok(()),
         Ok(false) => Err(NodeEndpointState::Ineligible(IneligibleReason::NotReady)),
-        Err(_) => Err(NodeEndpointState::Unreachable),
+        Err(error) => Err(super::standby_source_error(&error)),
     }
 }
 

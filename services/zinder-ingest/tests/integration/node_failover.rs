@@ -19,19 +19,21 @@ use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use parking_lot::Mutex;
 use serde_json::json;
 use tempfile::tempdir;
-use tokio::task::JoinHandle;
+use tokio::{sync::Notify, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use zinder_core::{
     BlockHash, BlockHeight, BlockId, CommitmentTreeCheckpoint, ConsensusBranchId, Network,
-    NetworkUpgradeActivation, NetworkUpgradeActivations, SubtreeRootRange,
+    NetworkUpgradeActivation, NetworkUpgradeActivations, ShieldedProtocol, SubtreeRootIndex,
+    SubtreeRootRange,
 };
 use zinder_ingest::{
-    CanonicalConstructionError, CanonicalFollowConfig, CanonicalFollower, CanonicalWriterError,
-    EndpointAdmission, EndpointExclusion, FailoverReadiness, IneligibleReason, IngestError,
-    MempoolReadyGate, NodeEndpointAdmissions, NodeEndpointState, NodeFailover, NodeFailoverPolicy,
-    REQUIRED_INGEST_NODE_CAPABILITIES, admit_canonical_store, check_single_endpoint_genesis,
-    follow_canonical_tip, follow_canonical_tip_with_control, mempool_ready_channel,
-    read_ready_store_summary, spawn_node_endpoint_monitor, spawn_upstream_health_probe_task,
+    CanonicalConstructionError, CanonicalFollowConfig, CanonicalFollower, CanonicalWriterConfig,
+    CanonicalWriterError, EndpointAdmission, EndpointExclusion, FailoverReadiness,
+    IneligibleReason, IngestError, MempoolReadyGate, NodeEndpointAdmissions, NodeEndpointState,
+    NodeFailover, NodeFailoverPolicy, REQUIRED_INGEST_NODE_CAPABILITIES, admit_canonical_store,
+    check_single_endpoint_genesis, follow_canonical_tip, follow_canonical_tip_with_control,
+    mempool_ready_channel, read_ready_store_summary, spawn_node_endpoint_monitor,
+    spawn_upstream_health_probe_task,
 };
 use zinder_proto::v1::ingest::CanonicalWriterStatusResponse;
 use zinder_runtime::{
@@ -51,7 +53,8 @@ use zinder_testkit::{
 use crate::common::construction_fixture::multi_block_writer_config;
 
 use super::canonical_follow::{
-    RecordingParseableSource, block_id, checkpoints_for_parseable_chain, forked_parseable_chain,
+    RecordingParseableSource, block_id, checkpoints_for_parseable_chain,
+    construction_source_with_completed_subtrees, forked_parseable_chain,
     parseable_multi_block_chain, publish_parseable_store,
 };
 
@@ -101,10 +104,13 @@ impl ConstructionFault {
     }
 }
 
-#[derive(Clone)]
 struct PipelinedConstructionFault {
     metrics: PrometheusHandle,
-    head_cancelled: Arc<AtomicBool>,
+    head_started: Notify,
+    later_segment_ready: Notify,
+    failure_started: AtomicBool,
+    saw_buffered_segment: AtomicBool,
+    head_cancelled: AtomicBool,
 }
 
 struct StalledFetch<'a>(&'a AtomicBool);
@@ -116,32 +122,48 @@ impl Drop for StalledFetch<'_> {
 }
 
 impl PipelinedConstructionFault {
-    async fn answer(&self, height: BlockHeight) -> Result<(), SourceError> {
+    async fn fetch(
+        &self,
+        source: &RecordingParseableSource,
+        height: BlockHeight,
+        limits: SourceChainSegmentLimits,
+    ) -> Result<SourceChainSegment, SourceError> {
         match height.value() {
             5 => {
                 let _stalled = StalledFetch(&self.head_cancelled);
+                self.head_started.notify_one();
                 std::future::pending().await
             }
             7 => {
-                // Wait for the writer to buffer a response beyond the missing head segment.
-                tokio::time::timeout(Duration::from_secs(10), async {
-                    while !self.metrics.render().lines().any(|line| {
-                        line.strip_prefix("zinder_ingest_source_segment_reassembly_segments ")
-                            .and_then(|sample| sample.parse::<u32>().ok())
-                            .is_some_and(|count| count > 0)
-                    }) {
-                        tokio::time::sleep(Duration::from_millis(1)).await;
-                    }
-                })
-                .await
-                .map_err(|_| SourceError::SourceProtocolMismatch {
-                    reason: "fixture never observed completed out-of-order prefetch",
-                })?;
+                if !self.failure_started.swap(true, Ordering::SeqCst) {
+                    self.later_segment_ready.notified().await;
+                }
+                // Heights 1–4 have already reached the loader before a
+                // segment starting at height 9 can be scheduled.
+                if self.metrics.render().lines().any(|line| {
+                    line.strip_prefix("zinder_ingest_source_segment_reassembly_segments ")
+                        .and_then(|sample| sample.parse::<u32>().ok())
+                        .is_some_and(|count| count > 0)
+                }) {
+                    self.saw_buffered_segment.store(true, Ordering::SeqCst);
+                }
                 Err(ConstructionFault::Disconnected.error())
             }
-            _ => Ok(()),
+            9 => {
+                self.head_started.notified().await;
+                let segment = source.fetch_chain_segment(limits).await?;
+                self.later_segment_ready.notify_one();
+                Ok(segment)
+            }
+            _ => source.fetch_chain_segment(limits).await,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum VerificationRead {
+    Checkpoint(BlockHeight),
+    Roots(SubtreeRootRange),
 }
 
 /// A node endpoint with switchable faults over a parseable fixture chain.
@@ -166,9 +188,14 @@ struct FailoverEndpoint {
     ready: Arc<AtomicBool>,
     construction_segment_fault: Option<ConstructionFault>,
     construction_checkpoint_fault: Option<ConstructionFault>,
+    construction_checkpoint_hang: Option<BlockHeight>,
+    construction_subtree_fault: Option<SubtreeRootRange>,
+    verification_requests: Arc<Mutex<Vec<VerificationRead>>>,
     construction_requests: Arc<Mutex<Vec<SourceChainSegmentLimits>>>,
     construction_tip_source: Option<ZebraJsonRpcSource>,
-    pipelined_construction_fault: Option<PipelinedConstructionFault>,
+    tip_source: Option<ZebraJsonRpcSource>,
+    pipelined_construction_fault: Option<Arc<PipelinedConstructionFault>>,
+    require_cancelled_prefetch: Option<Arc<PipelinedConstructionFault>>,
 }
 
 impl FailoverEndpoint {
@@ -179,6 +206,13 @@ impl FailoverEndpoint {
             checkpoints_for_parseable_chain(blocks, &activations)?,
             BlockHeight::new(tip_height),
         );
+        Self::from_chain(chain, activations)
+    }
+
+    fn from_chain(
+        chain: RecordingParseableSource,
+        activations: NetworkUpgradeActivations,
+    ) -> TestResult<Self> {
         Ok(Self {
             chain,
             capabilities: NodeCapabilities::new(
@@ -199,9 +233,14 @@ impl FailoverEndpoint {
             ready: Arc::new(AtomicBool::new(true)),
             construction_segment_fault: None,
             construction_checkpoint_fault: None,
+            construction_checkpoint_hang: None,
+            construction_subtree_fault: None,
+            verification_requests: Arc::default(),
             construction_requests: Arc::default(),
             construction_tip_source: None,
+            tip_source: None,
             pipelined_construction_fault: None,
+            require_cancelled_prefetch: None,
         })
     }
 
@@ -296,8 +335,15 @@ impl NodeSource for FailoverEndpoint {
         self.answer().await?;
         if let Some(height) = limits.cursor.next_connected_height() {
             self.construction_requests.lock().push(limits);
+            if let Some(fault) = &self.require_cancelled_prefetch
+                && !fault.head_cancelled.load(Ordering::SeqCst)
+            {
+                return Err(SourceError::SourceProtocolMismatch {
+                    reason: "standby began reading before the stalled primary fetch was cancelled",
+                });
+            }
             if let Some(fault) = &self.pipelined_construction_fault {
-                fault.answer(height).await?;
+                return fault.fetch(&self.chain, height, limits).await;
             }
             if height >= BlockHeight::new(2)
                 && let Some(source) = &self.construction_tip_source
@@ -319,6 +365,12 @@ impl NodeSource for FailoverEndpoint {
         network_upgrade_activations: &NetworkUpgradeActivations,
     ) -> Result<CommitmentTreeCheckpoint, SourceError> {
         self.answer().await?;
+        self.verification_requests
+            .lock()
+            .push(VerificationRead::Checkpoint(height));
+        if self.construction_checkpoint_hang == Some(height) {
+            return std::future::pending().await;
+        }
         if let Some(fault) = self.construction_checkpoint_fault {
             return Err(fault.error());
         }
@@ -329,6 +381,9 @@ impl NodeSource for FailoverEndpoint {
 
     async fn tip_id(&self) -> Result<BlockId, SourceError> {
         self.answer().await?;
+        if let Some(source) = &self.tip_source {
+            return source.tip_id().await;
+        }
         self.chain.tip_id().await
     }
 
@@ -337,6 +392,12 @@ impl NodeSource for FailoverEndpoint {
         range: SubtreeRootRange,
     ) -> Result<SourceSubtreeRoots, SourceError> {
         self.answer().await?;
+        self.verification_requests
+            .lock()
+            .push(VerificationRead::Roots(range));
+        if self.construction_subtree_fault == Some(range) {
+            return Err(ConstructionFault::Disconnected.error());
+        }
         self.chain.fetch_subtree_root_range(range).await
     }
 
@@ -592,9 +653,6 @@ async fn run_construction_with_pipeline(
     blocks_per_segment: NonZeroU32,
     in_flight_requests: NonZeroU32,
 ) -> TestResult<ConstructionRun> {
-    let (nodes, switch) = NodeSet::new(primary, fallback);
-    let readiness = Readiness::default();
-    let composed = ComposedReadiness::new(readiness.clone(), &[]);
     let activations = Arc::new(sample_regtest_upgrade_activations());
     let mut config = multi_block_writer_config(path.to_owned(), Arc::clone(&activations), true);
     config
@@ -605,6 +663,18 @@ async fn run_construction_with_pipeline(
         .construction
         .pipeline_limits
         .source_fetch_max_in_flight_requests = in_flight_requests;
+    run_construction_config(config, primary, fallback).await
+}
+
+async fn run_construction_config(
+    mut config: CanonicalWriterConfig,
+    primary: FailoverEndpoint,
+    fallback: Option<FailoverEndpoint>,
+) -> TestResult<ConstructionRun> {
+    let (nodes, switch) = NodeSet::new(primary, fallback);
+    let readiness = Readiness::default();
+    let composed = ComposedReadiness::new(readiness.clone(), &[]);
+    let activations = Arc::clone(&config.construction.network_upgrade_activations);
     let failover = if nodes.has_fallbacks() {
         let admissions = NodeEndpointAdmissions::admit(&nodes, Network::ZcashRegtest, None).await?;
         Some(
@@ -712,13 +782,18 @@ async fn construction_recovers_with_pending_and_completed_prefetch() -> TestResu
 
     let recorder = PrometheusBuilder::new().build_recorder();
     let _local_recorder = metrics::set_default_local_recorder(&recorder);
-    let head_cancelled = Arc::new(AtomicBool::new(false));
-    let mut primary = FailoverEndpoint::serving(&blocks, 14)?;
-    primary.pipelined_construction_fault = Some(PipelinedConstructionFault {
+    let fault = Arc::new(PipelinedConstructionFault {
         metrics: recorder.handle(),
-        head_cancelled: Arc::clone(&head_cancelled),
+        head_started: Notify::new(),
+        later_segment_ready: Notify::new(),
+        failure_started: AtomicBool::new(false),
+        saw_buffered_segment: AtomicBool::new(false),
+        head_cancelled: AtomicBool::new(false),
     });
-    let standby = FailoverEndpoint::serving(&blocks, 13)?;
+    let mut primary = FailoverEndpoint::serving(&blocks, 14)?;
+    primary.pipelined_construction_fault = Some(Arc::clone(&fault));
+    let mut standby = FailoverEndpoint::serving(&blocks, 13)?;
+    standby.require_cancelled_prefetch = Some(Arc::clone(&fault));
     let standby_requests = Arc::clone(&standby.construction_requests);
     let built = run_construction_with_pipeline(
         &directory.path().join("failover"),
@@ -729,7 +804,7 @@ async fn construction_recovers_with_pending_and_completed_prefetch() -> TestResu
     )
     .await?;
 
-    assert!(head_cancelled.load(Ordering::SeqCst));
+    assert!(fault.saw_buffered_segment.load(Ordering::SeqCst));
     assert_eq!(
         built.outcome?.event_fence().sequence_digest(),
         baseline.event_fence().sequence_digest()
@@ -852,6 +927,125 @@ async fn construction_switches_if_the_final_checkpoint_read_fails() -> TestResul
     Ok(())
 }
 
+fn completed_subtree_build_config(
+    path: &Path,
+    activations: Arc<NetworkUpgradeActivations>,
+) -> CanonicalWriterConfig {
+    let mut config = multi_block_writer_config(path.to_owned(), activations, false);
+    config.checkpoint_height = Some(BlockHeight::new(2));
+    config.construction.request_timeout = Duration::from_millis(100);
+    config
+}
+
+#[tokio::test]
+async fn construction_restarts_every_final_verification_read_on_the_standby() -> TestResult {
+    let directory = tempdir()?;
+    let (source, activations) = construction_source_with_completed_subtrees()?;
+    let endpoint = || FailoverEndpoint::from_chain(source.clone(), activations.as_ref().clone());
+    let config = |name| {
+        completed_subtree_build_config(&directory.path().join(name), Arc::clone(&activations))
+    };
+    let baseline = run_construction_config(config("baseline"), endpoint()?, None)
+        .await?
+        .outcome?;
+    let sapling = SubtreeRootRange::new(
+        ShieldedProtocol::Sapling,
+        SubtreeRootIndex::new(0),
+        NonZeroU32::MIN,
+    );
+    let orchard = SubtreeRootRange::new(
+        ShieldedProtocol::Orchard,
+        SubtreeRootIndex::new(0),
+        NonZeroU32::MIN,
+    );
+    let build_tip = BlockHeight::new(4);
+
+    for (name, fail_at_checkpoint) in [("root-outage", false), ("checkpoint-timeout", true)] {
+        let mut primary = endpoint()?;
+        if fail_at_checkpoint {
+            primary.construction_checkpoint_hang = Some(build_tip);
+        } else {
+            primary.construction_subtree_fault = Some(orchard);
+        }
+        let primary_reads = Arc::clone(&primary.verification_requests);
+        let standby = endpoint()?;
+        let standby_reads = Arc::clone(&standby.verification_requests);
+        let built = run_construction_config(config(name), primary, Some(standby)).await?;
+        let switched = built.outcome?;
+        assert_eq!(
+            built.readiness.report().active_node,
+            Some(ActiveNodeEndpoint { position: 1 })
+        );
+        assert_eq!(
+            switched.event_fence().sequence_digest(),
+            baseline.event_fence().sequence_digest()
+        );
+        for range in [sapling, orchard] {
+            let roots = switched.subtree_roots(range)?;
+            assert_eq!(roots.len(), 1);
+            assert_eq!(roots, baseline.subtree_roots(range)?);
+        }
+        let mut expected_primary_reads = vec![
+            VerificationRead::Checkpoint(BlockHeight::new(2)),
+            VerificationRead::Roots(sapling),
+        ];
+        if fail_at_checkpoint {
+            expected_primary_reads.push(VerificationRead::Roots(orchard));
+        }
+        let retried_read = if fail_at_checkpoint {
+            VerificationRead::Checkpoint(build_tip)
+        } else {
+            VerificationRead::Roots(orchard)
+        };
+        expected_primary_reads.extend([retried_read; 5]);
+        assert_eq!(primary_reads.lock().as_slice(), expected_primary_reads);
+        assert_eq!(
+            standby_reads.lock().as_slice(),
+            &[
+                VerificationRead::Roots(sapling),
+                VerificationRead::Roots(orchard),
+                VerificationRead::Checkpoint(build_tip),
+            ]
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn follower_switches_when_the_node_reports_no_blocks_in_state() -> TestResult {
+    let PublishedStore {
+        blocks,
+        store,
+        _directory,
+    } = published_store().await?;
+    let server = JsonRpcTestServer::start((0..3).map(|_| {
+        method("getbestblockheightandhash")
+            .reply(RpcReply::error_with_code(-1, "No blocks in state"))
+    }))?;
+    let mut primary = FailoverEndpoint::serving(&blocks, 2)?;
+    primary.tip_source = Some(ZebraJsonRpcSource::new(
+        Network::ZcashRegtest,
+        server.url(),
+        NodeAuth::None,
+        Duration::from_secs(5),
+    )?);
+    let standby = FailoverEndpoint::serving(&blocks, 4)?;
+    let followed = follow_with_failover(
+        store,
+        vec![primary, standby],
+        FailoverRun::to_height(4),
+        || {},
+    )
+    .await?;
+    assert_eq!(followed.failover.active_position(), 1);
+    assert_eq!(
+        followed.store.event_fence().visible_tip(),
+        block_id(&blocks, 4)?
+    );
+    assert_eq!(server.requests()?.len(), 3);
+    Ok(())
+}
+
 #[tokio::test]
 async fn construction_exhausts_final_checkpoint_retries_without_a_standby() -> TestResult {
     let directory = tempdir()?;
@@ -889,30 +1083,114 @@ async fn construction_refuses_a_divergent_build_tip_or_a_pruned_standby() -> Tes
             IneligibleReason::Refused(EndpointExclusion::Pruned),
         ),
     ] {
-        let path = directory.path().join(name);
-        let mut primary = FailoverEndpoint::serving(&blocks, 3)?;
-        primary.construction_segment_fault = Some(ConstructionFault::Disconnected);
-        let built = run_construction(&path, primary, Some(standby)).await?;
-        assert!(matches!(
-            built.outcome,
-            Err(CanonicalWriterError::Construction(
-                CanonicalConstructionError::Source {
-                    source: IngestError::SourceRetryDeadlineExceeded { .. },
-                }
-            ))
-        ));
-        let failover = built
-            .failover
-            .ok_or("construction requires configured failover")?;
-        assert_eq!(
-            failover.endpoint_states(),
-            vec![
-                NodeEndpointState::Active,
-                NodeEndpointState::Ineligible(reason)
-            ]
-        );
-        assert!(!path.exists());
+        assert_construction_refuses_standby(
+            &directory.path().join(name),
+            &blocks,
+            standby,
+            NodeEndpointState::Ineligible(reason),
+        )
+        .await?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn construction_refuses_a_lagging_or_malformed_standby() -> TestResult {
+    let directory = tempdir()?;
+    let blocks = parseable_multi_block_chain()?;
+    let server = JsonRpcTestServer::start([
+        method("getbestblockheightandhash").reply(RpcReply::result(json!({ "height": "two" })))
+    ])?;
+    let mut malformed = FailoverEndpoint::serving(&blocks, 4)?;
+    malformed.tip_source = Some(ZebraJsonRpcSource::new(
+        Network::ZcashRegtest,
+        server.url(),
+        NodeAuth::None,
+        Duration::from_secs(5),
+    )?);
+    for (name, standby, reason) in [
+        (
+            "lagging",
+            FailoverEndpoint::serving(&blocks, 1)?,
+            IneligibleReason::Lagging,
+        ),
+        ("malformed", malformed, IneligibleReason::ProtocolMismatch),
+    ] {
+        assert_construction_refuses_standby(
+            &directory.path().join(name),
+            &blocks,
+            standby,
+            NodeEndpointState::Ineligible(reason),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn construction_respects_startup_exclusions_for_standbys() -> TestResult {
+    let directory = tempdir()?;
+    let blocks = parseable_multi_block_chain()?;
+    let mut wrong_genesis = FailoverEndpoint::serving(&blocks, 4)?;
+    wrong_genesis.genesis_hash = Network::ZcashTestnet.genesis_hash();
+    let other_schedule = FailoverEndpoint::serving(&blocks, 4)?;
+    *other_schedule.advertised_activations.lock() =
+        Some(with_future_upgrade(&other_schedule.activations)?);
+    let mut pruned = FailoverEndpoint::serving(&blocks, 4)?;
+    pruned.capabilities = archive_capabilities_withheld(pruned.capabilities)?;
+    *pruned.storage_mode.lock() = Ok(NodeStorageMode::Pruned);
+    for (name, standby, exclusion) in [
+        (
+            "wrong-network",
+            wrong_genesis,
+            EndpointExclusion::GenesisMismatch,
+        ),
+        (
+            "other-schedule",
+            other_schedule,
+            EndpointExclusion::ScheduleConflict,
+        ),
+        ("pruned", pruned, EndpointExclusion::Pruned),
+    ] {
+        assert_construction_refuses_standby(
+            &directory.path().join(name),
+            &blocks,
+            standby,
+            NodeEndpointState::Excluded(exclusion),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn assert_construction_refuses_standby(
+    path: &Path,
+    blocks: &BTreeMap<BlockHeight, SourceBlock>,
+    standby: FailoverEndpoint,
+    expected: NodeEndpointState,
+) -> TestResult {
+    let mut primary = FailoverEndpoint::serving(blocks, 3)?;
+    if matches!(expected, NodeEndpointState::Excluded(_)) {
+        *primary.probe_delay.lock() = Duration::from_millis(50);
+    }
+    primary.construction_segment_fault = Some(ConstructionFault::Disconnected);
+    let built = run_construction(path, primary, Some(standby)).await?;
+    assert!(matches!(
+        built.outcome,
+        Err(CanonicalWriterError::Construction(
+            CanonicalConstructionError::Source {
+                source: IngestError::SourceRetryDeadlineExceeded { .. }
+            },
+        ))
+    ));
+    let failover = built
+        .failover
+        .ok_or("construction requires configured failover")?;
+    assert_eq!(
+        failover.endpoint_states(),
+        vec![NodeEndpointState::Active, expected]
+    );
+    assert!(!path.exists());
     Ok(())
 }
 

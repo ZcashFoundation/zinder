@@ -14,7 +14,7 @@ use tokio_util::task::AbortOnDropHandle;
 use zinder_core::{BlockHeight, BlockId, ConsensusBranchId, NetworkUpgradeActivations};
 use zinder_source::{
     NodeSource, SourceBlock, SourceChainCursor, SourceChainSegment, SourceChainSegmentLimits,
-    SourceChainSegmentStats, SourceChainUpdate, SourceError, SourceKnownTip,
+    SourceChainSegmentStats, SourceChainUpdate, SourceError, SourceFailureClass, SourceKnownTip,
 };
 
 use super::watermark::{ByteReservation, ByteWatermark, record_queue_depth, record_reorder_buffer};
@@ -79,7 +79,16 @@ struct SourceBlockStreamState<'a, Source> {
 }
 
 impl<Source: Sync> SourceBlockStreamState<'_, Source> {
-    async fn abort_in_flight_segments(&mut self) -> Result<(), IngestError> {
+    async fn drain_after_failure(
+        &mut self,
+        failure: SourceRetryFailure,
+    ) -> Result<(IngestError, SourceFailureClass), IngestError> {
+        let Some(class) = failure
+            .exhausted_class
+            .filter(|class| is_transport_failure(*class))
+        else {
+            return Err(failure.error);
+        };
         // Join aborted prefetches before changing the active NodeSet endpoint,
         // so even a retry already being polled cannot issue a read on the standby.
         for task in &self.in_flight_segments {
@@ -102,7 +111,7 @@ impl<Source: Sync> SourceBlockStreamState<'_, Source> {
                 Ok(_) | Err(_) => {}
             }
         }
-        Ok(())
+        Ok((failure.error, class))
     }
 }
 
@@ -206,16 +215,10 @@ async fn recover_source_fetch<Source: NodeSource>(
     state: &mut SourceBlockStreamState<'_, Source>,
     failure: SourceRetryFailure,
 ) -> Result<(), IngestError> {
-    let (Some(failover), Some(class)) = (
-        state.failover,
-        failure
-            .exhausted_class
-            .filter(|class| is_transport_failure(*class)),
-    ) else {
+    let Some(failover) = state.failover else {
         return Err(failure.error);
     };
-
-    state.abort_in_flight_segments().await?;
+    let (error, class) = state.drain_after_failure(failure).await?;
     state.completed_segments.clear();
     state.completed_segment_bytes = 0;
     record_source_fetch_queue_state(state);
@@ -230,7 +233,7 @@ async fn recover_source_fetch<Source: NodeSource>(
         )
         .await
     else {
-        return Err(failure.error);
+        return Err(error);
     };
     if let Some(next_height) = state.next_emit_height {
         state.from_height = next_height;
@@ -1104,29 +1107,35 @@ mod tests {
     };
 
     #[tokio::test]
-    async fn aborting_prefetch_preserves_a_completed_rate_limit_failure()
+    async fn completed_rate_limit_wins_over_transport_failure_in_either_order()
     -> Result<(), Box<dyn std::error::Error>> {
-        let mut state = test_source_prefetch_state()?;
-        let rate_limited = tokio::spawn(async {
-            Err(SourceRetryFailure {
-                error: IngestError::SourceRetryDeadlineExceeded {
-                    operation: "getblock".to_owned(),
-                    reason: "HTTP 429".to_owned(),
-                },
-                exhausted_class: Some(SourceFailureClass::NodeRateLimited),
-            })
-        });
-        while !rate_limited.is_finished() {
-            tokio::task::yield_now().await;
-        }
-        state
-            .in_flight_segments
-            .push(AbortOnDropHandle::new(rate_limited));
+        use SourceFailureClass::{NodeRateLimited, NodeUnreachable};
 
-        assert!(matches!(
-            state.abort_in_flight_segments().await,
-            Err(IngestError::SourceRetryDeadlineExceeded { reason, .. }) if reason == "HTTP 429"
-        ));
+        let exhausted = |class: SourceFailureClass| SourceRetryFailure {
+            error: IngestError::SourceRetryDeadlineExceeded {
+                operation: "getblock".to_owned(),
+                reason: class.label().to_owned(),
+            },
+            exhausted_class: Some(class),
+        };
+        for (first, concurrent) in [
+            (NodeUnreachable, NodeRateLimited),
+            (NodeRateLimited, NodeUnreachable),
+        ] {
+            let mut state = test_source_prefetch_state()?;
+            let completed = tokio::spawn(async move { Err(exhausted(concurrent)) });
+            while !completed.is_finished() {
+                tokio::task::yield_now().await;
+            }
+            state
+                .in_flight_segments
+                .push(AbortOnDropHandle::new(completed));
+            assert!(matches!(
+                state.drain_after_failure(exhausted(first)).await,
+                Err(IngestError::SourceRetryDeadlineExceeded { reason, .. })
+                    if reason == NodeRateLimited.label()
+            ));
+        }
         Ok(())
     }
 
