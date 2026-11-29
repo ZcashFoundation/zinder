@@ -24,7 +24,7 @@ cannot prove that every block in a wall-clock interval was included.
 ## Decision
 
 1. **The Explorer is its own optional runtime enabled cleanly by the `explorer` preset.** `zinder-explorer` serves `ExplorerQuery` (and pairs with `zinder-compat-cipherscan` when `zinder serve --preset explorer` runs). Its role, `[explorer]` config section, `ZINDER_EXPLORER__*` variables, `explorer.*` capabilities, and `zinder_explorer_*` metrics share one name. The reusable view library keeps `MaterializedView*` names, because it describes a pattern rather than this product ([ADR-0020](0020-materialized-views.md)).
-2. **Canonical data is the only authority.** `zinder-explorer` reads core block, transaction, commitment-root, and displaced-block facts directly from its read-only canonical secondary (`RocksDbCanonicalSecondary`), composes wallet reads through `WalletQuery`, and reads optional materialized views (`ingest.explorer_views = true`, enabled automatically under `--preset explorer`) for search, fee distributions, value-pool flows, and rankings. Its own node use is limited to parsing transaction bytes and optionally observing node health for freshness. It never follows the chain itself and never falls back to the node when a canonical fact is missing. A view that needs a new fact extends the node and canonical boundaries first.
+2. **Canonical data is the only authority.** `zinder-explorer` reads core block, transaction, commitment-root, and displaced-block facts directly from its read-only canonical secondary (`RocksDbCanonicalSecondary`), composes wallet reads through `WalletQuery`, and reads optional materialized views, written by `zinder-materializer` in the deployments [ADR-0023](0023-deployment-profiles.md) composes, for search, fee distributions, value-pool flows, and rankings. Its own node use is limited to parsing transaction bytes and optionally observing node health for freshness. It never follows the chain itself and never falls back to the node when a canonical fact is missing. A view that needs a new fact extends the node and canonical boundaries first.
 3. **Every response states its freshness on independent axes.** A shared
    `ChainView` carries the chain epoch, the views' indexed tip, the node's
    observed tip, and view replay health. An absent axis means unknown or not
@@ -50,9 +50,12 @@ cannot prove that every block in a wall-clock interval was included.
    one row per canonical block under that key, so equal and out-of-order
    timestamps are handled without special cases. Completeness is proved by
    coverage over heights, not by assuming timestamps increase. A continuation
-   cursor binds the request bounds, the epoch, and the view's frozen tip. Paging
-   continues while the chain grows, and a reorg at or below the frozen tip
-   invalidates the cursor.
+   cursor binds the request bounds, the admitted epoch, and the view's
+   revision and tip height and hash. A later page fails with
+   `FAILED_PRECONDITION` when any of them changed, an ordinary append
+   included, and the client restarts the scan from a first page. Keeping
+   cursors valid across changes that cannot alter a page's results is
+   planned in [#817](https://github.com/ZcashFoundation/zinder/issues/817).
 7. **Product labels stay in adapters.** Zinder exposes canonical payout
    facts and exact fees. A product adapter maps them to labels such as mining
    pool names.
@@ -63,13 +66,16 @@ Methods, capabilities, and response fields are described in
 ## Consequences
 
 - Wallet deployments do not run the Explorer or its view store.
-- Every Explorer view can be rebuilt from retained canonical inputs. A new
-  fact that canonical storage lacks needs a canonical schema change first.
+- Every block-derived Explorer view can be rebuilt from canonical history.
+  Event-derived views keep only what their event retention allows
+  ([ADR-0020](0020-materialized-views.md)). A new fact that
+  canonical storage lacks needs a canonical schema change first.
 - Clients can tell privacy refusals, incomplete source facts, unsupported
   parsing, and lag apart without reading message text.
 - Search needs no view store and no search index.
-- Long time-range scans have stable membership while the chain grows, and
-  fail closed across a reorg that touches them.
+- A time-range scan never mixes view states: any view change between pages,
+  an append included, fails the next page closed, so a long scan over a
+  moving tip restarts until #817 lands.
 
 ## Alternatives rejected
 
@@ -87,3 +93,7 @@ Methods, capabilities, and response fields are described in
   already use canonical indexes.
 - **Height-ordered scans for time ranges.** They cannot prove completeness
   when header times repeat or go backwards.
+
+## Revision history
+
+- 2026-11-29. Decision 2 names `zinder-materializer` as the view writer and links its enablement to ADR-0023. Decision 6 states the continuation rule the Explorer implements and links the planned paging contract. The consequences scope rebuildability to block-derived views.
