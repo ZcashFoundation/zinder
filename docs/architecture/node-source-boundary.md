@@ -224,9 +224,12 @@ another network or chain. See
 Malformed replies and mismatched response IDs on ingest chain reads report
 `protocol_mismatch`. These reads include `getbestblockheightandhash`, raw
 block reads, hash-keyed `z_gettreestate` checkpoints, and
-`z_getsubtreesbyindex` ranges. Tip call refusals such as Zebra's
-`No blocks in state` report `node_unreachable`. A batch refusal for response
-size splits the request. During construction and following, explicit
+`z_getsubtreesbyindex` ranges. A non-JSON HTTP 200 response, such as a
+proxy's HTML maintenance page, stops construction and does not count toward
+a follower switch. Mempool tip fences and readiness probes read the same
+tip method and keep `node_unreachable` for unusable replies. Tip call
+refusals such as Zebra's `No blocks in state` also report
+`node_unreachable`. A batch refusal for response size splits the request. During construction and following, explicit
 startup and initial-download refusals (codes `-28` and `-10`) on block
 batches, hash-keyed tree checkpoints, and subtree root ranges report
 `node_unreachable` and are eligible for bounded retries.

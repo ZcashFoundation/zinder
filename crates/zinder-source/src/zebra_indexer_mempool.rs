@@ -1141,6 +1141,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resnapshot_treats_unreadable_tip_fences_as_node_unavailable() -> eyre::Result<()> {
+        use zinder_testkit::{JsonRpcTestServer, RpcReply, method};
+
+        for (start_fence_succeeds, hydration_reply) in [
+            (false, RpcReply::result(serde_json::json!("deadbeef"))),
+            (true, RpcReply::result(serde_json::json!("deadbeef"))),
+            (true, RpcReply::error_with_code(-5, "transaction not found")),
+        ] {
+            let tip_method = method("getbestblockheightandhash");
+            let start_tip = start_fence_succeeds.then(|| {
+                method("getbestblockheightandhash").reply(RpcReply::result(serde_json::json!({
+                    "height": 7,
+                    "hash": vec![0x07; 32],
+                })))
+            });
+            let server = JsonRpcTestServer::start(
+                start_tip.into_iter().chain([
+                    tip_method.reply(RpcReply::RawBody("<html>Maintenance</html>".to_owned())),
+                    method("getrawmempool")
+                        .reply(RpcReply::result(serde_json::json!(["11".repeat(32)]))),
+                    method("getrawtransaction").reply(hydration_reply),
+                ]),
+            )?;
+            let source = ZebraJsonRpcSource::new(
+                zinder_core::Network::ZcashRegtest,
+                server.url(),
+                crate::NodeAuth::None,
+                Duration::from_secs(5),
+            )?;
+            let (event_sender, _event_receiver) = mpsc::channel(4);
+
+            let outcome = resnapshot_current_mempool(
+                source,
+                MempoolSourceAdmissionLimits::default(),
+                &event_sender,
+            )
+            .await;
+            assert!(matches!(outcome, Err(SourceError::NodeUnavailable { .. })));
+            assert_eq!(
+                server.requests_for("getbestblockheightandhash")?.len(),
+                usize::from(start_fence_succeeds) + 1,
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn resnapshot_rejects_transaction_count_before_hydration() -> eyre::Result<()> {
         let server = zinder_testkit::JsonRpcTestServer::start([
             zinder_testkit::method("getbestblockheightandhash").reply(

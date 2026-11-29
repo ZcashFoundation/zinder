@@ -243,6 +243,8 @@ async fn recover_source_fetch<Source: NodeSource>(
         return Err(failure.error);
     };
     let (error, class) = state.drain_after_failure(failure).await?;
+    // The standby re-anchors on the last emitted block's hash and refetches
+    // every later height, so buffered segments never cross the handoff.
     state.completed_segments.clear();
     state.completed_segment_bytes = 0;
     record_source_fetch_queue_state(state);

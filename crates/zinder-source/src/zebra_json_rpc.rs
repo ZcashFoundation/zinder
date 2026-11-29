@@ -2464,6 +2464,11 @@ fn decode_batch_block_entries(
         blocks.push(source_block);
     }
     if let Some(error) = warmup {
+        for consecutive in
+            blocks.chunk_by(|previous, current| previous.height.next() == Some(current.height))
+        {
+            validate_source_block_links(consecutive)?;
+        }
         return Err(error);
     }
     Ok(BatchedSourceBlocks {
@@ -2531,13 +2536,14 @@ async fn fetch_settled_chain_segment_without_tip_poll(
         (range.expected_parent_id, batched_blocks.blocks.first())
         && first_block.parent_hash != expected_parent_id.hash
     {
-        let _observed_tip_id = source.tip_id().await?;
+        // Refresh the tip for observation without replacing the reversion.
+        let _observed_tip = source.tip_id().await;
         return Ok(SourceChainSegment::new([
             SourceChainUpdate::reverted_block(expected_parent_id),
         ]));
     }
     if let Err(error) = validate_source_block_links(&batched_blocks.blocks) {
-        let _observed_tip_id = source.tip_id().await?;
+        let _observed_tip = source.tip_id().await;
         return Err(error);
     }
     Ok(SourceChainSegment::connected_blocks_with_stats(

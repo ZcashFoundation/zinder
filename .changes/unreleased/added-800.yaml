@@ -1,5 +1,5 @@
 kind: added
-body: During a first sync, ingest can continue on a configured archive standby after retries for a transport or node-not-ready failure expire. The standby must match the fixed build-tip block, network, and activation schedule. Malformed JSON-RPC replies and invalid response IDs on ingest chain reads are protocol mismatches. During construction and following, explicit node warmup refusals on block batches, hash-keyed tree checkpoints, and subtree root ranges are retryable.
+body: During a first sync, ingest can continue on a configured archive standby after retries for a transport or node-not-ready failure expire. The standby must match the fixed build-tip block, network, and activation schedule. Malformed replies on ingest chain reads, including a proxy's non-JSON HTTP 200 response or an invalid JSON-RPC response ID, stop construction and do not count toward a follower switch. During construction and following, explicit node warmup refusals on block batches, hash-keyed tree checkpoints, and subtree root ranges are retryable.
 time: 2026-11-29T08:57:57.785990834Z
 custom:
     Bump: minor

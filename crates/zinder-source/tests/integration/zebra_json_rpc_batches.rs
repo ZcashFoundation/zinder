@@ -461,6 +461,40 @@ async fn fetch_chain_segment_rejects_batch_members_that_are_not_parent_linked() 
 }
 
 #[tokio::test]
+async fn broken_links_between_successful_batch_members_take_precedence_over_warmup()
+-> eyre::Result<()> {
+    let raw_block_hex = hex::encode(fixture_raw_block_bytes()?);
+    let tip = tip_of(&linked_chain(3)?)?;
+    for (warmup_height, warmup_code, mismatched_height) in
+        [("1", -28, Some(3)), ("2", -28, None), ("3", -10, Some(2))]
+    {
+        let block_hex = raw_block_hex.clone();
+        let server = JsonRpcTestServer::start([
+            tip_stub(tip),
+            method("getblock").reply_with(move |params| {
+                if params[0] == warmup_height {
+                    RpcReply::error_with_code(warmup_code, "node not ready")
+                } else {
+                    RpcReply::result(json!(block_hex))
+                }
+            }),
+        ])?;
+        let source = regtest_source(&server)?;
+        let outcome = fetch_from_first_block(&source, 3).await?;
+        match mismatched_height {
+            Some(expected) => assert!(
+                matches!(&outcome, Err(SourceError::BlockReorgDuringFetch { height, .. })
+                    if *height == BlockHeight::new(expected)),
+                "{outcome:?}",
+            ),
+            None => assert!(matches!(outcome, Err(SourceError::NodeUnavailable { .. }))),
+        }
+        assert_eq!(server.batch_sizes(), [3]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn fetch_chain_segment_rejects_batch_responses_with_unknown_ids() -> eyre::Result<()> {
     let blocks = linked_chain(4)?;
     let server = chain_server(&blocks)?;
@@ -752,6 +786,55 @@ async fn fetch_chain_segment_observes_tip_and_reverts_on_settled_parent_mismatch
         segment.updates(),
         &[SourceChainUpdate::reverted_block(block_1.id)]
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn settled_segment_preserves_chain_mismatch_when_tip_refresh_fails() -> eyre::Result<()> {
+    let fixture_bytes = fixture_raw_block_bytes()?;
+    let block_1 = chain_block(&fixture_bytes, 1, None)?;
+    let block_2 = chain_block(
+        &fixture_bytes,
+        2,
+        Some(BlockHash::from_bytes(UNRELATED_PARENT_HASH)),
+    )?;
+    let block_3 = chain_block(&fixture_bytes, 3, Some(block_1.id.hash))?;
+    let known_tip = SourceKnownTip::new(BlockHeight::new(10), 4);
+    for (cursor, limit) in [
+        (SourceChainCursor::at_block(block_1.id), 1),
+        (SourceChainCursor::before_height(block_2.id.height), 2),
+    ] {
+        let server = JsonRpcTestServer::start([
+            method("getbestblockheightandhash").reply(RpcReply::http_status(503)),
+            getblock_stub(&[block_2.clone(), block_3.clone()], HashMap::new()),
+        ])?;
+        let source = regtest_source(&server)?;
+        let outcome = source
+            .fetch_chain_segment(segment_limits(cursor, limit)?.with_known_tip(known_tip))
+            .await;
+        if limit == 1 {
+            assert_eq!(
+                outcome?.updates(),
+                &[SourceChainUpdate::reverted_block(block_1.id)]
+            );
+        } else {
+            assert!(
+                matches!(
+                    &outcome,
+                    Err(SourceError::BlockReorgDuringFetch { height, .. }) if *height == block_3.id.height
+                ),
+                "{outcome:?}"
+            );
+        }
+        let request_methods: Vec<_> = server
+            .requests()?
+            .into_iter()
+            .map(|request| request.method)
+            .collect();
+        let mut expected_methods = vec!["getblock"; usize::try_from(limit)?];
+        expected_methods.push("getbestblockheightandhash");
+        assert_eq!(request_methods, expected_methods);
+    }
     Ok(())
 }
 
