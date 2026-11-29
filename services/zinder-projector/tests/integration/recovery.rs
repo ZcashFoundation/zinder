@@ -246,7 +246,11 @@ async fn assert_interrupted_copy_is_unpublished(
     let output = timeout(
         WAIT,
         Command::new("/bin/sh")
-            .args(["-c", "ulimit -f 1 && exec \"$@\"", "interrupted-restore"])
+            .args([
+                "-c",
+                "ulimit -c 0 && ulimit -f 1 && exec \"$@\"",
+                "interrupted-restore",
+            ])
             .arg(restore.get_program())
             .args(restore.get_args())
             .current_dir(root)
@@ -256,7 +260,11 @@ async fn assert_interrupted_copy_is_unpublished(
             .output(),
     )
     .await??;
-    assert!(output.status.signal().is_some(), "{output:?}");
+    assert_eq!(
+        output.status.signal(),
+        Some(rustix::process::Signal::XFSZ.as_raw()),
+        "{output:?}"
+    );
     assert_eq!(output.stdout, b"");
     assert!(!destination.exists());
 

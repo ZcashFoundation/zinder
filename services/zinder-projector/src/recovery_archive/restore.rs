@@ -536,7 +536,8 @@ mod tests {
         assert!(verify_private_backup(archive, network, digest, copy.validation).is_err());
         assert!(matches!(
             restore_private_backup(archive, &refused, network, digest, copy),
-            Err(RecoveryArchiveError::Contract { reason }) if reason.contains("file digest differs")
+            Err(RecoveryArchiveError::Contract { reason })
+                if reason == "backup file digest differs from pinned inventory: wallet.rocksdb/CURRENT"
         ));
         assert!(!refused.exists());
 
@@ -544,7 +545,8 @@ mod tests {
         assert!(verify_private_backup(archive, network, digest, copy.validation).is_err());
         assert!(matches!(
             restore_private_backup(archive, &refused, network, digest, copy),
-            Err(RecoveryArchiveError::Contract { reason }) if reason.contains("file paths or sizes differ")
+            Err(RecoveryArchiveError::Contract { reason })
+                if reason.starts_with("backup inventory mismatch: expected wallet.rocksdb/CURRENT (")
         ));
         assert!(!refused.exists());
         Ok(())

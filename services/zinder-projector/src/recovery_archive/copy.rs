@@ -1,10 +1,11 @@
 //! Parallel file transfer into a private, unpublished workspace.
 
 use std::{
-    fs::{self, File},
+    fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
     str::FromStr,
+    sync::atomic::{AtomicBool, Ordering},
     thread,
 };
 
@@ -140,13 +141,7 @@ pub(super) fn copy_archive_payload(
     plan.files
         .sort_unstable_by(|left, right| left.0.cmp(&right.0));
     if let Some(pinned) = expected {
-        require_contract(
-            plan.files
-                .iter()
-                .map(|(path, bytes)| (path, *bytes))
-                .eq(pinned.iter().map(|file| (&file.path, file.byte_length))),
-            "backup file paths or sizes differ from pinned inventory",
-        )?;
+        validate_copy_inventory(&plan.files, pinned)?;
     }
     for directory in plan.directories.iter().rev() {
         create_private_directory(&target.join(directory))?;
@@ -155,13 +150,22 @@ pub(super) fn copy_archive_payload(
         .num_threads(usize::from(workers.0).min(plan.files.len()))
         .build()
         .map_err(|error| RecoveryArchiveError::io(target, io::Error::other(error)))?;
+    let abort = AtomicBool::new(false);
     let mut copied = pool.install(|| {
         plan.files
             .into_par_iter()
             .enumerate()
-            .map(|(index, (relative, bytes))| {
+            .filter_map(|(index, (relative, bytes))| {
+                if abort.load(Ordering::Relaxed) {
+                    return None;
+                }
                 let pinned = expected.map(|files| &files[index]);
-                copy_regular_file(source, target, relative, bytes, pinned)
+                let copied = copy_regular_file(source, target, (relative, bytes), pinned, &abort);
+                if copied.is_err() {
+                    abort.store(true, Ordering::Relaxed);
+                }
+                // Cancelled workers return no file so the original copy error reaches the caller.
+                copied.transpose()
             })
             .collect::<Result<Vec<_>, RecoveryArchiveError>>()
     })?;
@@ -174,51 +178,88 @@ pub(super) fn copy_archive_payload(
     Ok(copied)
 }
 
+fn validate_copy_inventory(
+    observed: &[(String, u64)],
+    pinned: &[RecoveryArchiveFile],
+) -> Result<(), RecoveryArchiveError> {
+    for index in 0..observed.len().max(pinned.len()) {
+        match (observed.get(index), pinned.get(index)) {
+            (Some((path, bytes)), Some(file))
+                if *path == file.path && *bytes == file.byte_length => {}
+            (observed, pinned) => {
+                let observed = observed.map_or_else(
+                    || "no file".to_owned(),
+                    |(path, bytes)| format!("{path} ({bytes} bytes)"),
+                );
+                let expected = pinned.map_or_else(
+                    || "no file".to_owned(),
+                    |file| format!("{} ({} bytes)", file.path, file.byte_length),
+                );
+                return Err(RecoveryArchiveError::contract(format!(
+                    "backup inventory mismatch: expected {expected}, found {observed}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn copy_regular_file(
     source: &Path,
     target: &Path,
-    relative: String,
-    bytes: u64,
+    (relative, bytes): (String, u64),
     pinned: Option<&RecoveryArchiveFile>,
-) -> Result<RecoveryArchiveFile, RecoveryArchiveError> {
+    abort: &AtomicBool,
+) -> Result<Option<RecoveryArchiveFile>, RecoveryArchiveError> {
     let source = source.join(&relative);
     let mut input = open_regular_file_nofollow(&source, "state-bundle payload file")?;
     let metadata = input
         .metadata()
         .map_err(|error| RecoveryArchiveError::io(&source, error))?;
-    require_contract(
-        metadata.is_file() && metadata.len() == bytes,
-        "state-bundle payload file changed while recovery packaging opened it",
-    )?;
+    if !metadata.is_file() || metadata.len() != bytes {
+        return Err(RecoveryArchiveError::contract(format!(
+            "state-bundle payload file changed while opening {relative}: expected a regular file of {bytes} bytes, found {} bytes",
+            metadata.len()
+        )));
+    }
     if pinned.is_some() {
         require_not_hard_link_metadata(&source, &metadata, "sealed recovery payload file")?;
     }
-    let (byte_length, sha256) =
-        stream_file_copy(&source, &mut input, &target.join(&relative), bytes)?;
+    let Some((byte_length, sha256)) =
+        stream_file_copy(&source, &mut input, &target.join(&relative), bytes, abort)?
+    else {
+        return Ok(None);
+    };
     let file = RecoveryArchiveFile {
         path: relative,
         byte_length,
         sha256,
     };
     file.validate()?;
-    require_contract(
-        pinned.is_none_or(|expected| *expected == file),
-        "backup file digest differs from pinned inventory",
-    )?;
-    Ok(file)
+    if pinned.is_some_and(|expected| *expected != file) {
+        return Err(RecoveryArchiveError::contract(format!(
+            "backup file digest differs from pinned inventory: {}",
+            file.path
+        )));
+    }
+    Ok(Some(file))
 }
 
 fn stream_file_copy(
     source: &Path,
-    input: &mut File,
+    input: &mut impl Read,
     target: &Path,
     expected_len: u64,
-) -> Result<(u64, String), RecoveryArchiveError> {
+    abort: &AtomicBool,
+) -> Result<Option<(u64, String)>, RecoveryArchiveError> {
     let mut output = create_private_file(target)?;
     let mut digest = Sha256::new();
     let mut byte_length = 0_u64;
     let mut buffer = vec![0_u8; RECOVERY_ARCHIVE_FILE_BUFFER_BYTES];
     loop {
+        if abort.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         let read = input
             .read(&mut buffer)
             .map_err(|source_error| RecoveryArchiveError::io(source, source_error))?;
@@ -243,6 +284,9 @@ fn stream_file_copy(
         digest.update(&buffer[..read]);
         byte_length = next_length;
     }
+    if abort.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
     require_contract(
         byte_length == expected_len,
         "state-bundle payload file changed while recovery packaging copied it",
@@ -250,5 +294,40 @@ fn stream_file_copy(
     output
         .sync_all()
         .map_err(|source_error| RecoveryArchiveError::io(target, source_error))?;
-    Ok((byte_length, hex::encode(digest.finalize())))
+    Ok(Some((byte_length, hex::encode(digest.finalize()))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn payload_copy_stops_at_the_next_buffer_after_a_peer_fails() -> eyre::Result<()> {
+        struct AbortAfterRead<'a>(&'a AtomicBool);
+
+        impl Read for AbortAfterRead<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                assert!(!self.0.swap(true, Ordering::Relaxed));
+                buffer.fill(b'x');
+                Ok(buffer.len())
+            }
+        }
+
+        let root = tempfile::tempdir()?;
+        let target = root.path().join("partial");
+        let abort = AtomicBool::new(false);
+        let expected_len = u64::try_from(RECOVERY_ARCHIVE_FILE_BUFFER_BYTES * 2)?;
+        assert!(
+            stream_file_copy(
+                Path::new("fixture"),
+                &mut AbortAfterRead(&abort),
+                &target,
+                expected_len,
+                &abort,
+            )?
+            .is_none()
+        );
+        assert_eq!(fs::metadata(target)?.len(), expected_len / 2);
+        Ok(())
+    }
 }

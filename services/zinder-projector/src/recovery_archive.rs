@@ -1373,7 +1373,11 @@ mod tests {
         let target = temporary.path().join("inactive");
         fs::create_dir(&target)?;
 
-        assert!(copy_archive_payload(&source, &target, Some(&inventory), COPY_WORKERS).is_err());
+        assert!(matches!(
+            copy_archive_payload(&source, &target, Some(&inventory), COPY_WORKERS),
+            Err(RecoveryArchiveError::Contract { reason })
+                if reason == "backup inventory mismatch: expected canonical.rocksdb/000001.sst (8 bytes), found canonical.rocksdb/000001.sst (27 bytes)"
+        ));
         assert!(!target.join(relative).exists());
         Ok(())
     }

@@ -40,6 +40,7 @@ zinder-wallet-rocksdb.workspace = true
 eyre.workspace = true
 parking_lot.workspace = true
 rust-rocksdb.workspace = true
+rustix = { workspace = true, features = ["process"] }
 tokio = { workspace = true, features = ["process"] }
 zinder-ingest.workspace = true
 zinder-source.workspace = true
