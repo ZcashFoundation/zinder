@@ -18,6 +18,7 @@ use std::{
 
 use async_trait::async_trait;
 use serde_json::Value as JsonValue;
+use sha2::{Digest as _, Sha256};
 use zebra_chain::{
     block::{Block, merkle::Root as MerkleRoot},
     parameters::NetworkKind,
@@ -55,6 +56,8 @@ const ORCHARD_TX_BLOCK_JSON: &str =
 const BASE_UNIX_TIMESTAMP_MILLIS: u64 = 1_783_933_200_000;
 const COINBASE_SCRIPTSIG_TAIL_TAG: [u8; 4] = [0xff, 0xff, 0xff, 0xff];
 const ORCHARD_ACTION_BYTES: usize = 820;
+const ORCHARD_ENC_CIPHERTEXT_OFFSET: usize = 5 * 32;
+const REPLACEMENT_CIPHERTEXT_SEED: u64 = 472;
 const ORCHARD_SPEND_AUTH_SIG_BYTES: usize = 64;
 const ORCHARD_FIXED_MID_BYTES: usize = 1 + 8 + 32;
 const V5_COMMON_HEADER_BYTES: usize = 20;
@@ -98,18 +101,28 @@ impl GeneratedChain {
     /// Generates connected Regtest blocks `1..=(base_blocks + live_blocks)` and
     /// precomputes their exact commitment-tree checkpoints and completed subtrees.
     pub(crate) fn build(spec: ChainSpecConfig) -> Result<Self, BenchError> {
-        Self::build_with_tip_actions(spec, spec.dense_orchard_actions_per_tx)
+        Self::build_with_tip_variant(spec, None)
     }
 
-    /// Generates the same prefix while allowing a different dense tip payload.
-    pub(super) fn build_with_tip_actions(
+    /// Generates the same prefix with independently seeded tip ciphertexts.
+    pub(super) fn build_with_replacement_tip(spec: ChainSpecConfig) -> Result<Self, BenchError> {
+        let actions = spec
+            .dense_orchard_actions_per_tx
+            .checked_add(1)
+            .ok_or_else(|| {
+                BenchError::invalid_argument("replacement Orchard action count overflows")
+            })?;
+        Self::build_with_tip_variant(spec, Some(actions))
+    }
+
+    fn build_with_tip_variant(
         spec: ChainSpecConfig,
-        tip_actions: u32,
+        replacement_tip_actions: Option<u32>,
     ) -> Result<Self, BenchError> {
         let base_raw = decode_fixture_block_bytes(REGTEST_BLOCK_1_JSON)?;
         let sample_v5_tx = extract_v5_shielded_tx_bytes(ORCHARD_TX_BLOCK_JSON)?;
         let dense_v5_tx =
-            scale_v5_orchard_actions(&sample_v5_tx, spec.dense_orchard_actions_per_tx)?;
+            scale_v5_orchard_actions(&sample_v5_tx, spec.dense_orchard_actions_per_tx, None)?;
         let (template_header_and_sol, template_coinbase) = split_coinbase_block(&base_raw)?;
         let activations = Arc::new(regtest_activations()?);
         let recipient_pkhs = deterministic_recipient_pkhs();
@@ -126,8 +139,10 @@ impl GeneratedChain {
             dense_v5_tx: &dense_v5_tx,
             recipient_pkhs: &recipient_pkhs,
         };
-        let tip_tx = (tip_actions != spec.dense_orchard_actions_per_tx)
-            .then(|| scale_v5_orchard_actions(&sample_v5_tx, tip_actions))
+        let tip_tx = replacement_tip_actions
+            .map(|actions| {
+                scale_v5_orchard_actions(&sample_v5_tx, actions, Some(REPLACEMENT_CIPHERTEXT_SEED))
+            })
             .transpose()?;
         let tip_templates = BlockTemplateInputs {
             dense_v5_tx: tip_tx.as_deref().unwrap_or(&dense_v5_tx),
@@ -875,11 +890,12 @@ fn parse_stripped_orchard_template(
 fn scale_v5_orchard_actions(
     stripped_v5_tx: &[u8],
     target_actions: u32,
+    ciphertext_seed: Option<u64>,
 ) -> Result<Vec<u8>, BenchError> {
     let tpl = parse_stripped_orchard_template(stripped_v5_tx)?;
     let target = usize::try_from(target_actions)
         .map_err(|_| BenchError::invalid_argument("action count overflow"))?;
-    if target == tpl.actions.len() {
+    if target == tpl.actions.len() && ciphertext_seed.is_none() {
         return Ok(stripped_v5_tx.to_vec());
     }
     let mut out = Vec::with_capacity(
@@ -897,6 +913,17 @@ fn scale_v5_orchard_actions(
         let ordinal = u32::try_from(idx).unwrap_or(0).to_le_bytes();
         for (dst, src) in action[32..36].iter_mut().zip(ordinal) {
             *dst ^= src;
+        }
+        if let Some(seed) = ciphertext_seed {
+            let mut mask = Sha256::new();
+            mask.update(seed.to_le_bytes());
+            mask.update(ordinal);
+            for (dst, src) in action[ORCHARD_ENC_CIPHERTEXT_OFFSET..]
+                .iter_mut()
+                .zip(mask.finalize())
+            {
+                *dst ^= src;
+            }
         }
         out.extend_from_slice(&action);
     }

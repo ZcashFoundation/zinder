@@ -1603,8 +1603,9 @@ raw wire-byte SHA-256 parity validated by
 `zinder-bench live-tail-reuse` measures a single loopback lightwalletd wallet
 listener after three Regtest appends and a same-height tip replacement. It
 builds disposable canonical and wallet stores from a deterministic Orchard
-fixture. Each directional RPC is compared byte-for-byte with the canonical
-writer's shielded frames, including the replacement block.
+fixture. The replacement tip uses a separate ciphertext seed. Each
+directional RPC is compared byte-for-byte with the canonical writer's
+shielded frames, including the replacement block.
 
 ```bash
 zinder-bench live-tail-reuse \
@@ -1619,7 +1620,8 @@ exceed the live-tail cache budget. Use `--descending-first` to change which end
 of the range gets the first opportunity to fill the cache. Each generation
 runs the first directional request on the newly published reader, the reverse
 leg, and any subsequent bidirectional repeats. Eight earlier blocks provide a
-disjoint control.
+disjoint control. `--request-timeout-secs` bounds opening and consuming each
+range RPC, with a default of 30 seconds.
 
 The JSON records the preparation and commit, canonical oracle read, wallet
 projection, and reader publication intervals separately from the RPC. The RPC

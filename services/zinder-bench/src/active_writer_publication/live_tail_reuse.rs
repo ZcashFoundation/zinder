@@ -1,6 +1,11 @@
 //! Sequential shielded range probes across published wallet reader generations.
 
-use std::{num::NonZeroU32, path::PathBuf, sync::Arc, time::Instant};
+use std::{
+    num::NonZeroU32,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use prost::bytes::Bytes;
 use rustix::time::{ClockId, clock_gettime};
@@ -53,6 +58,8 @@ pub struct LiveTailReuseConfig {
     pub descending_first: bool,
     /// Number of Orchard actions in each dense block.
     pub orchard_actions: NonZeroU32,
+    /// Deadline to open a range and read it through EOF.
+    pub request_timeout: Duration,
     /// Parent directory for disposable stores.
     pub scratch_dir: Option<PathBuf>,
 }
@@ -64,6 +71,7 @@ pub struct LiveTailReuseReport {
     rounds: NonZeroU32,
     descending_first: bool,
     orchard_actions: NonZeroU32,
+    request_timeout_secs: f64,
     generations: Vec<Generation>,
 }
 
@@ -97,6 +105,7 @@ struct RangeSample {
 struct RangeReader<'a> {
     grpc: Grpc<AuthenticatedChannel>,
     publisher: &'a Arc<TwoGenWalletPairPublisher>,
+    request_timeout: Duration,
 }
 
 /// Runs shielded lightwalletd range reads on a Regtest wallet serving pair.
@@ -105,10 +114,6 @@ struct RangeReader<'a> {
 ///
 /// Returns an error for invalid window bounds, failed store transitions, a
 /// failed range, or a response whose raw frames differ from the canonical writer.
-#[allow(
-    clippy::too_many_lines,
-    reason = "keeps the timed writer, publication, and request sequence together"
-)]
 pub async fn run_live_tail_reuse(
     config: &LiveTailReuseConfig,
 ) -> Result<LiveTailReuseReport, BenchError> {
@@ -124,7 +129,7 @@ pub async fn run_live_tail_reuse(
     )
     .await?;
     let paths = ModePaths::prepare(&template, config.scratch_dir.as_deref(), "tail-reuse")?;
-    let (mut writer, mut stores, publisher) = TrialStores::open(&paths, &chain, io)?;
+    let (writer, mut stores, publisher) = TrialStores::open(&paths, &chain, io)?;
     let initial_epoch = publisher.query().capture_pair().chain_epoch();
     let (_tip_watcher_tx, tip_watcher) = create_tip_watcher(initial_epoch.id);
     let server = SupervisedGrpcServer::spawn_wallet_serving(
@@ -133,68 +138,34 @@ pub async fn run_live_tail_reuse(
         tip_watcher,
     )
     .await?;
-    let mut reader = RangeReader {
-        grpc: Grpc::new(connect_channel(server.addr).await?)
-            .max_decoding_message_size(16 * 1024 * 1024),
-        publisher: &publisher,
-    };
-
-    let historical = oracle(&writer, HISTORICAL_START, HISTORICAL_END)?;
-    // Establish a populated prior generation before measuring invalidation.
-    reader
-        .sample(
-            BASE_HEIGHT,
-            BASE_HEIGHT - config.window_blocks + 1,
-            &oracle(&writer, BASE_HEIGHT - config.window_blocks + 1, BASE_HEIGHT)?,
-        )
-        .await?;
-    let mut generations = Vec::new();
-    for offset in 1..=APPENDS + 1 {
-        let replacing = offset > APPENDS;
-        let tip = BlockHeight::new(BASE_HEIGHT + offset.min(APPENDS));
-        let top = tip.value();
-        let floor = top - config.window_blocks + 1;
-        let clock = Instant::now();
-        let active_chain = if replacing { &replacement } else { &chain };
-        writer = commit(writer, active_chain, tip, replacing).await?;
-        let commit_ns = nanoseconds(clock.elapsed());
-        let fence = writer.event_fence();
-        if fence.visible_tip() != active_chain.block_id(tip)? {
-            return Err(BenchError::canonical_read(
-                "writer did not reach the expected tip",
-            ));
-        }
-        let clock = Instant::now();
-        let expected = oracle(&writer, floor, top)?;
-        let oracle_ns = nanoseconds(clock.elapsed());
-        let (projector_ns, publication_ns) = stores.publish(&publisher, fence).await?;
-        let requests = reader.rounds(config, floor, top, &expected).await?;
-        let historical = reader
-            .sample(HISTORICAL_END, HISTORICAL_START, &historical)
-            .await?;
-        let (cached_frames, cached_framed_bytes) = reader.cached_frames(floor, &expected).await?;
-        generations.push(Generation {
-            replacement: replacing,
-            height: top,
-            hash: hex::encode(fence.visible_tip().hash.as_bytes()),
-            event_sequence: fence.chain_event_sequence(),
-            commit_ns,
-            oracle_ns,
-            projector_ns,
-            publication_ns,
-            requests,
-            historical,
-            cached_frames,
-            cached_framed_bytes,
-        });
+    let observed = async {
+        let channel = connect_channel(server.addr).await?;
+        let mut reader = RangeReader {
+            grpc: Grpc::new(channel).max_decoding_message_size(16 * 1024 * 1024),
+            publisher: &publisher,
+            request_timeout: config.request_timeout,
+        };
+        stores
+            .measure(config, writer, (&chain, &replacement), &mut reader)
+            .await
     }
-    drop(reader);
-    server.shutdown().await?;
+    .await;
+    let generations = match observed {
+        Ok(generations) => {
+            server.shutdown().await?;
+            generations
+        }
+        Err(error) => {
+            server.abort().await;
+            return Err(error);
+        }
+    };
     Ok(LiveTailReuseReport {
         window_blocks: config.window_blocks,
         rounds: config.rounds,
         descending_first: config.descending_first,
         orchard_actions: config.orchard_actions,
+        request_timeout_secs: config.request_timeout.as_secs_f64(),
         generations,
     })
 }
@@ -208,9 +179,11 @@ fn build_fixture(
         ));
     }
     let actions = config.orchard_actions.get();
-    let replacement_actions = actions.checked_add(1).ok_or_else(|| {
-        BenchError::invalid_argument("replacement Orchard action count overflows")
-    })?;
+    if config.request_timeout.is_zero() {
+        return Err(BenchError::invalid_argument(
+            "range request timeout must be positive",
+        ));
+    }
     let spec = ChainSpecConfig {
         base_blocks: BASE_HEIGHT,
         live_blocks: APPENDS,
@@ -221,7 +194,7 @@ fn build_fixture(
     };
     Ok((
         GeneratedChain::build(spec)?,
-        GeneratedChain::build_with_tip_actions(spec, replacement_actions)?,
+        GeneratedChain::build_with_replacement_tip(spec)?,
     ))
 }
 
@@ -266,6 +239,66 @@ impl TrialStores {
             budget: reader_budget(io),
         })?;
         Ok((writer, Self { projector, wallet }, publisher))
+    }
+
+    async fn measure(
+        &mut self,
+        config: &LiveTailReuseConfig,
+        mut writer: RocksDbCanonicalStore,
+        (chain, replacement): (&GeneratedChain, &GeneratedChain),
+        reader: &mut RangeReader<'_>,
+    ) -> Result<Vec<Generation>, BenchError> {
+        let historical = oracle(&writer, HISTORICAL_START, HISTORICAL_END)?;
+        // Establish a populated prior generation before measuring invalidation.
+        reader
+            .sample(
+                BASE_HEIGHT,
+                BASE_HEIGHT - config.window_blocks + 1,
+                &oracle(&writer, BASE_HEIGHT - config.window_blocks + 1, BASE_HEIGHT)?,
+            )
+            .await?;
+        let mut generations = Vec::new();
+        for offset in 1..=APPENDS + 1 {
+            let replacing = offset > APPENDS;
+            let tip = BlockHeight::new(BASE_HEIGHT + offset.min(APPENDS));
+            let top = tip.value();
+            let floor = top - config.window_blocks + 1;
+            let clock = Instant::now();
+            let active_chain = if replacing { replacement } else { chain };
+            writer = commit(writer, active_chain, tip, replacing).await?;
+            let commit_ns = nanoseconds(clock.elapsed());
+            let fence = writer.event_fence();
+            if fence.visible_tip() != active_chain.block_id(tip)? {
+                return Err(BenchError::canonical_read(
+                    "writer did not reach the expected tip",
+                ));
+            }
+            let clock = Instant::now();
+            let expected = oracle(&writer, floor, top)?;
+            let oracle_ns = nanoseconds(clock.elapsed());
+            let (projector_ns, publication_ns) = self.publish(reader.publisher, fence).await?;
+            let requests = reader.rounds(config, floor, top, &expected).await?;
+            let historical = reader
+                .sample(HISTORICAL_END, HISTORICAL_START, &historical)
+                .await?;
+            let (cached_frames, cached_framed_bytes) =
+                reader.cached_frames(floor, &expected).await?;
+            generations.push(Generation {
+                replacement: replacing,
+                height: top,
+                hash: hex::encode(fence.visible_tip().hash.as_bytes()),
+                event_sequence: fence.chain_event_sequence(),
+                commit_ns,
+                oracle_ns,
+                projector_ns,
+                publication_ns,
+                requests,
+                historical,
+                cached_frames,
+                cached_framed_bytes,
+            });
+        }
+        Ok(generations)
     }
 
     async fn publish(
@@ -424,19 +457,16 @@ impl RangeReader<'_> {
         expected: &[Bytes],
     ) -> Result<RangeSample, BenchError> {
         let keys_before = self.publisher.canonical_multiget_keys()?;
-        let mut frames = Vec::with_capacity(expected.len());
         let cpu_before = process_cpu_ns();
         let started = Instant::now();
-        let mut stream = open_raw_block_range(&mut self.grpc, start, end).await?;
-        let mut first_frame_ns = None;
-        while let Some(frame) = stream
-            .message()
-            .await
-            .map_err(|err| BenchError::canonical_read(err.to_string()))?
-        {
-            first_frame_ns.get_or_insert_with(|| nanoseconds(started.elapsed()));
-            frames.push(frame);
-        }
+        let (frames, first_frame_ns) = read_frames(
+            &mut self.grpc,
+            (start, end),
+            self.request_timeout,
+            expected.len(),
+            started,
+        )
+        .await?;
         let completion_ns = nanoseconds(started.elapsed());
         let process_cpu_ns = process_cpu_ns().saturating_sub(cpu_before);
         let canonical_multiget_keys = self
@@ -453,8 +483,6 @@ impl RangeReader<'_> {
                 "raw frame mismatch for range {start}:{end}"
             )));
         }
-        let first_frame_ns =
-            first_frame_ns.ok_or_else(|| BenchError::canonical_read("range returned no frames"))?;
         Ok(RangeSample {
             start,
             end,
@@ -486,6 +514,42 @@ impl RangeReader<'_> {
     }
 }
 
+async fn read_frames(
+    grpc: &mut Grpc<AuthenticatedChannel>,
+    (start, end): (u32, u32),
+    request_timeout: Duration,
+    expected_frames: usize,
+    started: Instant,
+) -> Result<(Vec<Bytes>, u64), BenchError> {
+    tokio::time::timeout(request_timeout, async {
+        let mut frames = Vec::with_capacity(expected_frames);
+        let mut stream = open_raw_block_range(grpc, start, end).await?;
+        let mut first_frame_ns = None;
+        while let Some(frame) = stream
+            .message()
+            .await
+            .map_err(|err| BenchError::canonical_read(err.to_string()))?
+        {
+            if frames.len() == expected_frames {
+                return Err(BenchError::canonical_read(format!(
+                    "GetBlockRange({start}:{end}) exceeded {expected_frames} frames"
+                )));
+            }
+            first_frame_ns.get_or_insert_with(|| nanoseconds(started.elapsed()));
+            frames.push(frame);
+        }
+        let first_frame_ns =
+            first_frame_ns.ok_or_else(|| BenchError::canonical_read("range returned no frames"))?;
+        Ok((frames, first_frame_ns))
+    })
+    .await
+    .map_err(|_| {
+        BenchError::canonical_read(format!(
+            "GetBlockRange({start}:{end}) exceeded its {request_timeout:?} deadline"
+        ))
+    })?
+}
+
 fn nanoseconds(duration: std::time::Duration) -> u64 {
     u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
@@ -501,17 +565,74 @@ fn process_cpu_ns() -> u64 {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn tip_replays_refill_after_append_and_same_height_replacement() -> Result<(), BenchError>
-    {
-        let report = run_live_tail_reuse(&LiveTailReuseConfig {
+    fn fixture_config() -> LiveTailReuseConfig {
+        LiveTailReuseConfig {
             window_blocks: 5,
             rounds: NonZeroU32::MIN,
             descending_first: true,
-            orchard_actions: NonZeroU32::MIN,
+            orchard_actions: NonZeroU32::new(2).unwrap_or(NonZeroU32::MIN),
+            request_timeout: Duration::from_secs(30),
             scratch_dir: None,
-        })
-        .await?;
+        }
+    }
+
+    #[test]
+    fn replacement_changes_existing_ciphertexts_and_preserves_its_parent() -> Result<(), BenchError>
+    {
+        let (chain, replacement) = build_fixture(&fixture_config())?;
+        let compact_ciphertexts = |branch: &GeneratedChain| -> Result<Vec<_>, BenchError> {
+            let source = branch
+                .blocks
+                .get(&branch.final_tip_height)
+                .ok_or_else(|| BenchError::fixture_format("missing fixture tip"))?;
+            let block = prepare_canonical_block(source, &branch.activations, RawBlobPolicy::All)?;
+            Ok(block
+                .partial_compact_block
+                .transactions()
+                .iter()
+                .flat_map(|tx| &tx.data.orchard_actions)
+                .map(|action| action.ciphertext)
+                .collect())
+        };
+        let parent = BlockHeight::new(chain.final_tip_height.value() - 1);
+        assert_eq!(chain.block_id(parent)?, replacement.block_id(parent)?);
+        let before = compact_ciphertexts(&chain)?;
+        let after = compact_ciphertexts(&replacement)?;
+        assert_eq!(before.len(), 2);
+        assert_eq!(after.len(), before.len() + 1);
+        assert!(before.iter().zip(&after).all(|(old, new)| old != new));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn range_deadline_bounds_an_idle_peer() -> Result<(), Box<dyn std::error::Error>> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint =
+            tonic::transport::Endpoint::from_shared(format!("http://{}", listener.local_addr()?))?;
+        let interceptor = zinder_runtime::BearerTokenClientInterceptor::new(None)?;
+        let mut grpc = Grpc::new(AuthenticatedChannel::new(
+            endpoint.connect_lazy(),
+            interceptor,
+        ));
+        let result = read_frames(
+            &mut grpc,
+            (1, 2),
+            Duration::from_millis(20),
+            2,
+            Instant::now(),
+        )
+        .await;
+        let Err(error) = result else {
+            return Err("range from an idle peer should time out".into());
+        };
+        assert!(error.to_string().contains("exceeded its 20ms deadline"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tip_replays_refill_after_append_and_same_height_replacement() -> Result<(), BenchError>
+    {
+        let report = Box::pin(run_live_tail_reuse(&fixture_config())).await?;
         assert_eq!(report.generations.len(), 4);
         for (index, generation) in report.generations.iter().enumerate() {
             let [cold, warm] = generation.requests.as_slice() else {

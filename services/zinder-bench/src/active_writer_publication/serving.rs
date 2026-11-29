@@ -1399,6 +1399,12 @@ impl SupervisedGrpcServer {
             .await
             .map_err(|err| BenchError::canonical_read(err.to_string()))?
     }
+
+    /// Stops the listener and waits for its task after a probe fails.
+    pub(super) async fn abort(self) {
+        self.handle.abort();
+        let _ = self.handle.await;
+    }
 }
 
 async fn bind_listener() -> Result<

@@ -174,6 +174,9 @@ struct LiveTailReuseArgs {
     /// Orchard actions per dense fixture block.
     #[arg(long, default_value = "900")]
     orchard_actions: NonZeroU32,
+    /// Deadline in seconds for opening and consuming a range RPC.
+    #[arg(long, default_value = "30")]
+    request_timeout_secs: NonZeroU64,
     /// Optional parent directory for disposable stores.
     #[arg(long)]
     scratch_dir: Option<PathBuf>,
@@ -462,6 +465,7 @@ async fn run_live_tail_reuse_command(args: LiveTailReuseArgs) -> Result<(), Benc
         rounds: args.rounds,
         descending_first: args.descending_first,
         orchard_actions: args.orchard_actions,
+        request_timeout: Duration::from_secs(args.request_timeout_secs.get()),
         scratch_dir: args.scratch_dir,
     };
     let report = Box::pin(run_live_tail_reuse(&config)).await?;
