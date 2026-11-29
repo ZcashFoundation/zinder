@@ -88,21 +88,35 @@ Mainnet canary projected at several days.
    stale. A response that claims completeness requires the joined range
    through the fenced tip with a matching hash.
 10. **History builds tip-first in the background.** When a height-local view
-    has no coverage, the materializer fixes its tail boundary at the canonical
-    settled tip plus one and builds the tail first, so recent blocks are
-    served before any history is built. It then builds the historical
-    interval upward from height 1 as bounded background work that reads
-    canonical storage only and resumes after a restart. The historical build
-    writes only settled heights, which never change, and the tail boundary is
-    never below a settled tip, so a reorg reverts only tail rows. A cumulative
-    view builds from height 1 beside the others and joins the live chain only
-    across a contiguous, hash-consistent boundary.
+    has no coverage, the materializer fixes its tail boundary once, at the
+    canonical settled tip plus one, and never moves it. The tail interval
+    covers the boundary through the tail's last height, both inclusive, and
+    builds first, so recent blocks are served before any history is built.
+    The historical interval then grows upward from height 1 as bounded
+    background work that reads canonical storage only, writes only heights
+    below the boundary, and resumes after a restart. The two join once the
+    historical interval's last height reaches the boundary minus one. Every
+    height below the boundary was settled when the boundary was fixed, and
+    settled heights never change, so the historical build writes rows no
+    reorg can touch. As settlement advances past the boundary, the tail's
+    settled prefix becomes immutable too: a reorg reverts only the tail's
+    heights above the current settled tip. A cumulative view builds from
+    height 1 beside the others and joins the live chain only across a
+    contiguous, hash-consistent boundary.
 11. **The materializer follows canonical storage under the projector's fence
     and epoch rules.** Each pass catches its canonical secondary up to the
-    writer's newest published fence, reads only at that admitted fence, and
-    stamps every batch with that fence's event cursor. Retained chain events
-    apply in order, and a reorg reverts the replaced heights before the
-    replacement applies. The materializer holds no canonical retention lease.
+    writer's newest published fence and reads only at that admitted fence.
+    Retained chain events apply one at a time in event order, and a reorg
+    reverts the replaced heights before the replacement applies. A view's
+    cursor records the last event it applied completely: a transition wider
+    than one batch writes its rows in several batches, and only the batch
+    that applies its last page advances the cursor to that event. A rebuild
+    from canonical heights advances the cursor to the admitted fence only in
+    the batch that applies the last height of its range. After a crash, the
+    materializer resumes at the persisted cursor, re-applies the
+    interrupted transition from its first page, which rewrites the same rows,
+    and then applies every later event. The materializer holds no canonical
+    retention lease.
     When a block-derived view's cursor falls out of retention, the
     materializer reverts the reorg window below its newest height and
     rebuilds from canonical heights, which complete history from height 1
@@ -112,12 +126,15 @@ Mainnet canary projected at several days.
     phase: view work runs only while `IngestControl.WriterStatus` reports
     `FOLLOWING_TIP`, and pauses while the writer constructs, catches up, or
     cannot be reached.
-12. **The store has one owner and no lease.** The materializer holds the
-    RocksDB primary lock on `<storage.path>/materialized-views` for its
-    lifetime, so a second writer fails to open. The views have no unpublished
-    construction phase to protect: every batch publishes rows and progress
-    together, so a restarted materializer resumes at its persisted cursors and
-    coverage at once.
+12. **The store has one owner and no lease.** `zinder-materializer` is the
+    only process that opens `<storage.path>/materialized-views` as a primary,
+    and it holds that store's RocksDB lock for its lifetime, so a second
+    writer fails to open and a crashed writer's lock is released with its
+    process. No construction or build lease exists, because the views have no
+    unpublished construction phase to protect: every batch publishes rows and
+    progress together. The canonical fence a view reflects is the cursor in
+    its own rows (decision 11), not a lease, so a restarted materializer
+    resumes at its persisted cursors and coverage at once.
 13. **Partial history is served as partial.** A height-bounded method is
     complete when its range lies inside one covered interval. A time-bounded
     method is complete only over the joined range, because block timestamps
@@ -229,9 +246,10 @@ The mechanism, the bundled views, and the rebuild procedure are in
 
 - 2026-11-29. Decisions 1, 11, and 12 move the writer into the
   `zinder-materializer` process with its own canonical secondary, phase-based
-  scheduling, and store ownership. Decisions 9 and 10 replace single-range
-  coverage with tip-first tail and historical intervals for block-derived
-  views and event ranges with gaps for event-derived views, and decisions 13
+  scheduling, store ownership without a lease, and cursors that advance only
+  with a fully applied transition. Decisions 9 and 10 replace single-range
+  coverage with a fixed, inclusive tail boundary and an upward historical
+  interval for block-derived views and event ranges with gaps for event-derived views, and decisions 13
   and 14 define partial-history advertisement, time-bounded completeness, and
   canonical fee facts.
 - 2026-11-24. Decision 7 specifies the format 1 container and binary transparent transaction IDs.
