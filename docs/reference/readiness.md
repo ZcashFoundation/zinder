@@ -279,7 +279,7 @@ snapshot for up to 30 seconds while it loads the next one.
 | --- | --- |
 | `starting` | Until startup finishes. With `node.health.addr` set, also until the first successful health probe. |
 | `syncing` | During fresh construction, while trailing the node, when the certified mempool snapshot trails the tip for 30 seconds, or when a replacement has waited 30 seconds for certification. |
-| `node_unavailable` | The active node fails. Ingest keeps its state and retries. |
+| `node_unavailable` | The active node fails. During following, ingest keeps its state and retries. During construction, see the failover conditions below. |
 | `upstream_not_ready` | The `[node.health]` probe reports the node not synchronized. |
 | `reorg_window_exceeded` | A reorg was deeper than the window. Only shutdown replaces it. |
 | `canonical_store_damaged` | The tree-state verification pass found a damaged checkpoint row, logged as `tree_state_verification_mismatch`. Ingest keeps following but stays not ready until it stops. Every `CanonicalControl.WriterStatus` answer reports the damage, so readers refuse traffic on their next refresh. After a restart, writer status reports the recorded damage from its first answer, and ingest reports this cause again once the verification pass confirms it, which it checks as soon as the store is published. A verification record ingest cannot read is damage without a height until a full verification cycle passes. Rebuild the canonical store. See [Chain ingestion](../architecture/chain-ingestion.md#tree-state-verification). |
@@ -298,6 +298,10 @@ During fresh construction, `/readyz` stays `not_ready` (`503`) with
   `current_height`, `lag_blocks`, and `zinder_readiness_sync_lag_blocks` at a
   bounded cadence until `current_height` reaches `target_height` and
   `lag_blocks` reaches `0`.
+- If construction switches endpoints, `active_node.position` changes and
+  `target_height` retains the fixed build tip. Check `node_endpoint_skipped`
+  for refusals such as `build_tip_mismatch` and `pruned`. See
+  [Node endpoint failover](../architecture/chain-ingestion.md#node-endpoint-failover).
 - Ingest stays `not_ready` in `bulk_catchup` through subtree verification,
   baseline publication, and store installation, then transitions to
   `following_tip`. See [Fresh construction](metrics.md#fresh-construction) for
@@ -316,7 +320,7 @@ While ingest follows the node, its `/readyz` can include the optional field
 health probe says the node is syncing, even while ingest's own `/readyz`
 shows `syncing`. If a later probe fails to obtain a health response, its
 input becomes `node_unavailable` and writer status clears `upstream_not_ready`.
-Ingest then keeps retrying until the node synchronizes.
+While following, ingest keeps retrying until a node synchronizes.
 With fallback nodes, a switch resets the probe's input to `starting` until
 the first successful observation of the new endpoint. See
 [Chain ingestion](../architecture/chain-ingestion.md#node-endpoint-failover).

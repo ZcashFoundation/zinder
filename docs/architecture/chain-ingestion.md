@@ -102,9 +102,9 @@ the memory held by blocks in flight. See
 
 A restart during construction starts the build over. Any stop before
 publication discards staging, and the next start rebuilds from genesis.
-Construction does not fail over between nodes. The projector follows the same
-rule; see
-[Initial sync](../runbooks/initial-sync.md#restarts-during-the-first-sync).
+Within a running build, an admitted standby can take over under the
+[node endpoint failover rules](#node-endpoint-failover). The projector also
+restarts unfinished builds. See [Initial sync](../runbooks/initial-sync.md#restarts-during-the-first-sync).
 
 ## Continuous following
 
@@ -444,7 +444,7 @@ the rules.
 | --- | --- |
 | Continuous following | Ingest switches between follow iterations. |
 | Broadcast from `zinder-query` or wallet-mode compatibility, and `GetStandardFee` in wallet-mode compatibility | Moves to the next verified endpoint within the request. |
-| Fresh construction | None. A node failure exits, and the restart begins again. |
+| Fresh construction | Ingest switches after bounded retries on a transport or node-not-ready failure, once it has fixed the build tip. |
 | Explorer | None. It reads only `[node]`. |
 
 **At startup**, ingest checks every endpoint concurrently and starts on the
@@ -477,10 +477,24 @@ another branch above the settled tip, which it handles as a reorg. It logs
 `node_endpoint_switched`, restarts the mempool stream from the new endpoint,
 and stays not ready until that snapshot loads.
 
+**During fresh construction**, ingest checks candidates in configured order
+when a source request exhausts its retries for transport or node-not-ready failures. A candidate
+must pass admission, report ready and `pruned: false`, and hold the exact
+build-tip block at its height. A standby may have a higher chain tip. Ingest
+drops outstanding prefetches, keeps blocks already handed to preparation
+and ordered loading, and fetches from the next height in that pipeline. If a
+failure occurs while reading the subtree roots or fixed-tip checkpoint,
+ingest repeats those reads on the new endpoint.
+
+Ingest exits if no candidate qualifies or the failure does not allow a switch.
+Chain and protocol mismatches, malformed data, and exhausted HTTP 429 retries
+do not trigger failover. A restart discards unpublished staging.
+
 Failover rules:
 
-- The follower stays on its new endpoint until the next switch, which walks
-  the list from position 0. A restart also starts at position 0.
+- Ingest stays on its new endpoint until another eligible failure. Construction
+  skips endpoints that exhausted their retries without further progress. Each
+  switch and process restart considers endpoints from position 0 in order.
 - Every endpoint must advertise the same activation table.
 - Each endpoint keeps its own `request_timeout_secs` and `max_response_bytes`.
 

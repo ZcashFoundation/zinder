@@ -5,6 +5,7 @@
 
 use std::{
     collections::BTreeMap,
+    num::NonZeroU32,
     path::Path,
     sync::{
         Arc,
@@ -24,12 +25,12 @@ use zinder_core::{
     NetworkUpgradeActivation, NetworkUpgradeActivations, SubtreeRootRange,
 };
 use zinder_ingest::{
-    CanonicalFollowConfig, CanonicalFollower, EndpointAdmission, EndpointExclusion,
-    FailoverReadiness, IneligibleReason, MempoolReadyGate, NodeEndpointAdmissions,
-    NodeEndpointState, NodeFailover, NodeFailoverPolicy, REQUIRED_INGEST_NODE_CAPABILITIES,
-    check_single_endpoint_genesis, follow_canonical_tip, follow_canonical_tip_with_control,
-    mempool_ready_channel, read_ready_store_summary, spawn_node_endpoint_monitor,
-    spawn_upstream_health_probe_task,
+    CanonicalConstructionError, CanonicalFollowConfig, CanonicalFollower, CanonicalWriterError,
+    EndpointAdmission, EndpointExclusion, FailoverReadiness, IneligibleReason, IngestError,
+    MempoolReadyGate, NodeEndpointAdmissions, NodeEndpointState, NodeFailover, NodeFailoverPolicy,
+    REQUIRED_INGEST_NODE_CAPABILITIES, admit_canonical_store, check_single_endpoint_genesis,
+    follow_canonical_tip, follow_canonical_tip_with_control, mempool_ready_channel,
+    read_ready_store_summary, spawn_node_endpoint_monitor, spawn_upstream_health_probe_task,
 };
 use zinder_proto::v1::ingest::CanonicalWriterStatusResponse;
 use zinder_runtime::{
@@ -42,6 +43,8 @@ use zinder_source::{
 };
 use zinder_store::RocksDbCanonicalStore;
 use zinder_testkit::{LogCapture, sample_regtest_upgrade_activations};
+
+use crate::common::construction_fixture::multi_block_writer_config;
 
 use super::canonical_follow::{
     RecordingParseableSource, block_id, checkpoints_for_parseable_chain, forked_parseable_chain,
@@ -60,6 +63,38 @@ enum Fault {
     StreamDisconnected,
     /// Every call waits forever, as a black-holed host does.
     Hangs,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ConstructionFault {
+    WarmingUp,
+    Disconnected,
+    RateLimited,
+    ProtocolMismatch,
+    Reorg,
+}
+
+impl ConstructionFault {
+    fn error(self) -> SourceError {
+        match self {
+            Self::WarmingUp => SourceError::NodeUnavailable {
+                reason: "node is warming up".to_owned(),
+            },
+            Self::Disconnected => SourceError::ChainTipStreamUnavailable {
+                reason: "connection lost".to_owned(),
+            },
+            Self::RateLimited => SourceError::NodeRateLimited {
+                operation: "getblock",
+            },
+            Self::ProtocolMismatch => SourceError::SourceProtocolMismatch {
+                reason: "bad block metadata",
+            },
+            Self::Reorg => SourceError::BlockReorgDuringFetch {
+                height: BlockHeight::new(2),
+                reason: "parent block changed",
+            },
+        }
+    }
 }
 
 /// A node endpoint with switchable faults over a parseable fixture chain.
@@ -82,6 +117,9 @@ struct FailoverEndpoint {
     /// Blocks above this height are unavailable.
     blocks_unavailable_above: Arc<Mutex<Option<BlockHeight>>>,
     ready: Arc<AtomicBool>,
+    construction_segment_fault: Option<ConstructionFault>,
+    construction_checkpoint_fault: Option<ConstructionFault>,
+    construction_requests: Arc<Mutex<Vec<BlockHeight>>>,
 }
 
 impl FailoverEndpoint {
@@ -110,6 +148,9 @@ impl FailoverEndpoint {
             health_delay: Arc::new(Mutex::new(Duration::ZERO)),
             blocks_unavailable_above: Arc::new(Mutex::new(None)),
             ready: Arc::new(AtomicBool::new(true)),
+            construction_segment_fault: None,
+            construction_checkpoint_fault: None,
+            construction_requests: Arc::default(),
         })
     }
 
@@ -202,6 +243,14 @@ impl NodeSource for FailoverEndpoint {
         limits: SourceChainSegmentLimits,
     ) -> Result<SourceChainSegment, SourceError> {
         self.answer().await?;
+        if let Some(height) = limits.cursor.next_connected_height() {
+            self.construction_requests.lock().push(height);
+            if height >= BlockHeight::new(2)
+                && let Some(fault) = self.construction_segment_fault
+            {
+                return Err(fault.error());
+            }
+        }
         self.chain.fetch_chain_segment(limits).await
     }
 
@@ -211,6 +260,9 @@ impl NodeSource for FailoverEndpoint {
         network_upgrade_activations: &NetworkUpgradeActivations,
     ) -> Result<CommitmentTreeCheckpoint, SourceError> {
         self.answer().await?;
+        if let Some(fault) = self.construction_checkpoint_fault {
+            return Err(fault.error());
+        }
         self.chain
             .fetch_chain_checkpoint(height, network_upgrade_activations)
             .await
@@ -458,6 +510,235 @@ async fn follow_with_failover(
         readiness,
         composed,
     })
+}
+
+struct ConstructionRun {
+    outcome: Result<RocksDbCanonicalStore, CanonicalWriterError>,
+    failover: Option<NodeFailover>,
+    readiness: Readiness,
+}
+
+async fn run_construction(
+    path: &Path,
+    primary: FailoverEndpoint,
+    fallback: Option<FailoverEndpoint>,
+) -> TestResult<ConstructionRun> {
+    let (nodes, switch) = NodeSet::new(primary, fallback);
+    let readiness = Readiness::default();
+    let composed = ComposedReadiness::new(readiness.clone(), &[]);
+    let activations = Arc::new(sample_regtest_upgrade_activations());
+    let mut config = multi_block_writer_config(path.to_owned(), Arc::clone(&activations), true);
+    config
+        .construction
+        .pipeline_limits
+        .source_segment_max_blocks = NonZeroU32::MIN;
+    config
+        .construction
+        .pipeline_limits
+        .source_fetch_max_in_flight_requests = NonZeroU32::MIN;
+    let failover = if nodes.has_fallbacks() {
+        let admissions = NodeEndpointAdmissions::admit(&nodes, Network::ZcashRegtest, None).await?;
+        Some(
+            NodeFailover::new(
+                nodes.clone(),
+                switch,
+                &admissions,
+                fast_policy(),
+                FailoverReadiness {
+                    readiness: composed.clone(),
+                    gates_node_source_input: false,
+                },
+            )
+            .0,
+        )
+    } else {
+        None
+    };
+    config.follow.node_failover.clone_from(&failover);
+    let outcome = Box::pin(admit_canonical_store(
+        &nodes,
+        activations,
+        &config,
+        &composed,
+        &CancellationToken::new(),
+    ))
+    .await;
+    Ok(ConstructionRun {
+        outcome,
+        failover,
+        readiness,
+    })
+}
+
+#[tokio::test]
+async fn construction_switches_mid_build_and_publishes_the_same_digest() -> TestResult {
+    let directory = tempdir()?;
+    let blocks = parseable_multi_block_chain()?;
+    let baseline = run_construction(
+        &directory.path().join("baseline"),
+        FailoverEndpoint::serving(&blocks, 3)?,
+        None,
+    )
+    .await?
+    .outcome?;
+    let mut primary = FailoverEndpoint::serving(&blocks, 3)?;
+    primary.construction_segment_fault = Some(ConstructionFault::WarmingUp);
+    let primary_requests = Arc::clone(&primary.construction_requests);
+    let fallback = FailoverEndpoint::serving(&blocks, 4)?;
+    let fallback_requests = Arc::clone(&fallback.construction_requests);
+    let ConstructionRun {
+        outcome, readiness, ..
+    } = run_construction(&directory.path().join("failover"), primary, Some(fallback)).await?;
+    let switched = outcome?;
+    assert_eq!(switched.event_fence().visible_tip(), block_id(&blocks, 2)?);
+    assert_eq!(
+        switched.event_fence().sequence_digest(),
+        baseline.event_fence().sequence_digest()
+    );
+    assert_eq!(primary_requests.lock().first(), Some(&BlockHeight::new(1)));
+    assert_eq!(
+        primary_requests
+            .lock()
+            .iter()
+            .filter(|height| height.value() == 2)
+            .count(),
+        5
+    );
+    assert_eq!(fallback_requests.lock().as_slice(), &[BlockHeight::new(2)]);
+    assert_eq!(
+        readiness.report().active_node,
+        Some(ActiveNodeEndpoint { position: 1 })
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn construction_switches_if_the_final_checkpoint_read_fails() -> TestResult {
+    let directory = tempdir()?;
+    let blocks = parseable_multi_block_chain()?;
+    let mut primary = FailoverEndpoint::serving(&blocks, 3)?;
+    primary.construction_checkpoint_fault = Some(ConstructionFault::Disconnected);
+    let fallback = FailoverEndpoint::serving(&blocks, 4)?;
+    let fallback_requests = Arc::clone(&fallback.construction_requests);
+    let built =
+        run_construction(&directory.path().join("canonical"), primary, Some(fallback)).await?;
+    assert_eq!(
+        built.outcome?.event_fence().visible_tip(),
+        block_id(&blocks, 2)?
+    );
+    assert_eq!(
+        built.readiness.report().active_node,
+        Some(ActiveNodeEndpoint { position: 1 })
+    );
+    assert!(fallback_requests.lock().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn construction_refuses_a_divergent_build_tip_or_a_pruned_standby() -> TestResult {
+    let directory = tempdir()?;
+    let blocks = parseable_multi_block_chain()?;
+    let fork = forked_parseable_chain(&blocks, 1, 4, 37)?;
+    let wrong_tip = FailoverEndpoint::serving(&fork, 4)?;
+    let pruned = FailoverEndpoint::serving(&blocks, 4)?;
+    *pruned.storage_mode.lock() = Ok(NodeStorageMode::Pruned);
+    for (name, standby, reason) in [
+        ("forked", wrong_tip, IneligibleReason::BuildTipMismatch),
+        (
+            "pruned",
+            pruned,
+            IneligibleReason::Refused(EndpointExclusion::Pruned),
+        ),
+    ] {
+        let path = directory.path().join(name);
+        let mut primary = FailoverEndpoint::serving(&blocks, 3)?;
+        primary.construction_segment_fault = Some(ConstructionFault::Disconnected);
+        let built = run_construction(&path, primary, Some(standby)).await?;
+        assert!(matches!(
+            built.outcome,
+            Err(CanonicalWriterError::Construction(
+                CanonicalConstructionError::Source {
+                    source: IngestError::SourceRetryDeadlineExceeded { .. },
+                }
+            ))
+        ));
+        let failover = built
+            .failover
+            .ok_or("construction requires configured failover")?;
+        assert_eq!(
+            failover.endpoint_states(),
+            vec![
+                NodeEndpointState::Active,
+                NodeEndpointState::Ineligible(reason)
+            ]
+        );
+        assert!(!path.exists());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn construction_exits_when_transport_retries_expire_without_a_standby() -> TestResult {
+    let directory = tempdir()?;
+    let blocks = parseable_multi_block_chain()?;
+    let mut primary = FailoverEndpoint::serving(&blocks, 3)?;
+    primary.construction_segment_fault = Some(ConstructionFault::Disconnected);
+    let path = directory.path().join("canonical");
+    let built = run_construction(&path, primary, None).await?;
+    assert!(matches!(
+        built.outcome,
+        Err(CanonicalWriterError::Construction(
+            CanonicalConstructionError::Source {
+                source: IngestError::SourceRetryDeadlineExceeded { .. },
+            }
+        ))
+    ));
+    assert!(!path.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn construction_does_not_switch_on_protocol_chain_or_rate_limit_failures() -> TestResult {
+    let directory = tempdir()?;
+    let blocks = parseable_multi_block_chain()?;
+    for (name, fault) in [
+        ("protocol", ConstructionFault::ProtocolMismatch),
+        ("reorg", ConstructionFault::Reorg),
+        ("rate-limited", ConstructionFault::RateLimited),
+    ] {
+        let path = directory.path().join(name);
+        let mut primary = FailoverEndpoint::serving(&blocks, 3)?;
+        primary.construction_segment_fault = Some(fault);
+        let standby = FailoverEndpoint::serving(&blocks, 4)?;
+        let requests = Arc::clone(&standby.construction_requests);
+        let built = run_construction(&path, primary, Some(standby)).await?;
+        let Err(CanonicalWriterError::Construction(CanonicalConstructionError::Source { source })) =
+            built.outcome
+        else {
+            return Err("expected a construction source failure".into());
+        };
+        if matches!(fault, ConstructionFault::RateLimited) {
+            assert!(matches!(
+                source,
+                IngestError::SourceRetryDeadlineExceeded { .. }
+            ));
+        } else {
+            let IngestError::Source(error) = source else {
+                return Err("unexpected construction failure".into());
+            };
+            assert_eq!(
+                error.upstream_classification(),
+                fault.error().upstream_classification()
+            );
+        }
+        assert_eq!(
+            built.readiness.report().active_node,
+            Some(ActiveNodeEndpoint { position: 0 })
+        );
+        assert!(requests.lock().is_empty());
+        assert!(!path.exists());
+    }
+    Ok(())
 }
 
 #[tokio::test]

@@ -1,6 +1,7 @@
 //! Fresh canonical construction from one ordered node-source pass.
 
 pub(crate) mod progress;
+mod source_families;
 pub(crate) mod source_fetch;
 mod tree_hashing;
 pub(crate) mod watermark;
@@ -32,7 +33,7 @@ use zinder_core::{
     ChainTipMetadata, CommitmentTreeAccumulator, CommitmentTreeAccumulatorError,
     CommitmentTreeCheckpoint, CommitmentTreeSnapshot, Network, NetworkUpgradeActivations,
     NetworkUpgradeActivationsFingerprint, NetworkUpgradeActivationsFingerprintVersion,
-    ShieldedProtocol, SubtreeRootIndex, SubtreeRootRange,
+    ShieldedProtocol, SubtreeRootIndex,
 };
 use zinder_source::{NodeSource, SourceBlock, SourceKnownTip};
 use zinder_store::{
@@ -43,16 +44,18 @@ use zinder_store::{
 };
 
 use crate::{
+    NodeFailover,
     artifact_builder::{
         CommitmentTreeSizes, PositionedCanonicalBlock, PreparedCanonicalBlock, RetainedRawBlobs,
         position_canonical_block, prepare_canonical_block_for_retention,
     },
     chain_ingest::IngestError,
-    subtree_verification::SubtreeVerificationObservation,
 };
 use progress::ConstructionProgress;
+pub use source_families::load_fresh_canonical_source_families;
 use source_fetch::{
-    CanonicalSourceFetchConfig, SourceBlockChunk, SourceSegmentSizer, build_source_block_stream,
+    CanonicalSourceFetchConfig, ConstructionFailover, SourceBlockChunk, SourceSegmentSizer,
+    build_source_block_stream,
 };
 use tree_hashing::{GuardedBuildBlock, PipelinedBuildBlocks, TreeHashers};
 
@@ -449,6 +452,7 @@ pub(crate) struct FreshCanonicalLoadOptions<'a> {
     pub(crate) cancel: &'a CancellationToken,
     pub(crate) progress: Option<ConstructionProgress>,
     pub(crate) known_source_tip_height: Option<BlockHeight>,
+    pub(crate) node_failover: Option<&'a NodeFailover>,
 }
 
 /// Loads every block-local canonical family from one ordered source pass.
@@ -475,6 +479,7 @@ where
             cancel: &cancel,
             progress: None,
             known_source_tip_height: None,
+            node_failover: None,
         },
     ))
     .await
@@ -493,9 +498,6 @@ where
     register_prohibited_read_metrics();
     let build_plan = builder.build_plan().clone();
     validate_construction_identity(&build_plan, config)?;
-    let progress = options
-        .progress
-        .unwrap_or_else(|| ConstructionProgress::start(&build_plan, None));
     let prepare_concurrency =
         usize::try_from(config.pipeline_limits.block_prepare_concurrency.get())
             .unwrap_or(usize::MAX)
@@ -510,8 +512,11 @@ where
         &build_plan,
         config,
         builder.raw_blob_retention(),
-        options.known_source_tip_height,
+        &options,
     );
+    let progress = options
+        .progress
+        .unwrap_or_else(|| ConstructionProgress::start(&build_plan, None));
     let checkpoint_selection = builder.tree_state_checkpoint_selection();
     let outcome = drive_block_loader(
         builder,
@@ -528,112 +533,6 @@ where
     .await?;
     record_construction_phase("block_load", started_at);
     Ok(outcome)
-}
-
-/// Authenticates the final fixed tip and loads the subtree roots derived from
-/// the loaded blocks once the node reports the same roots.
-pub async fn load_fresh_canonical_source_families<Source>(
-    block_outcome: CanonicalBlockLoadOutcome,
-    source: &Source,
-    config: &CanonicalConstructionConfig,
-) -> Result<CanonicalSourceLoadOutcome, CanonicalConstructionError>
-where
-    Source: NodeSource,
-{
-    let started_at = Instant::now();
-    let CanonicalBlockLoadOutcome {
-        mut builder,
-        evidence: block_evidence,
-        derived_subtree_roots,
-    } = block_outcome;
-    validate_network_upgrade_activations(
-        builder.build_plan(),
-        &config.network_upgrade_activations,
-    )?;
-    let required_ranges = builder.required_subtree_root_ranges()?;
-    let mut observation =
-        SubtreeVerificationObservation::new(required_ranges.iter().map(|range| range.protocol));
-    let source_subtree_roots = fetch_source_subtree_roots(source, config, &required_ranges).await?;
-    // The subtree-root reads name no block. The fixed tip is read by hash
-    // after them, so a node that no longer holds it refuses that read.
-    let fixed_tip = builder.build_plan().build_tip();
-    let source_tip_checkpoint = tokio::time::timeout(
-        config.request_timeout,
-        source.fetch_chain_checkpoint_for_block(fixed_tip, &config.network_upgrade_activations),
-    )
-    .await
-    .map_err(|_| CanonicalConstructionError::SourceRequestTimedOut {
-        operation: "fetch fixed-tip checkpoint",
-        timeout: config.request_timeout,
-    })?
-    .map_err(|source| CanonicalConstructionError::Source {
-        source: IngestError::from(source),
-    })?;
-    builder.confirm_source_tip_checkpoint(&source_tip_checkpoint)?;
-    if first_differing_subtree_root(&derived_subtree_roots, &source_subtree_roots).is_some() {
-        observation.begin_recheck();
-        // A node that switched away and back between the two reads answered
-        // the first one for another chain, so it is asked once more while it
-        // holds the fixed tip.
-        let source_subtree_roots =
-            fetch_source_subtree_roots(source, config, &required_ranges).await?;
-        if let Some(differing_root) =
-            first_differing_subtree_root(&derived_subtree_roots, &source_subtree_roots)
-        {
-            observation.mismatch();
-            return Err(CanonicalConstructionError::SourceSubtreeRootMismatch {
-                protocol: differing_root.protocol,
-                subtree_index: differing_root.subtree_index,
-            });
-        }
-        observation.recheck_match();
-    } else {
-        observation.first_match();
-    }
-    drop(observation);
-    let subtree_root_evidence = builder.load_subtree_roots(derived_subtree_roots)?;
-    builder.record_resource_gauges();
-    record_construction_phase("source_families", started_at);
-    Ok(CanonicalSourceLoadOutcome {
-        builder,
-        block_evidence,
-        subtree_root_evidence,
-    })
-}
-
-/// Reads the node's roots for `ranges`, in range order.
-async fn fetch_source_subtree_roots<Source>(
-    source: &Source,
-    config: &CanonicalConstructionConfig,
-    ranges: &[SubtreeRootRange],
-) -> Result<Vec<CanonicalBuildSubtreeRoot>, CanonicalConstructionError>
-where
-    Source: NodeSource,
-{
-    let mut subtree_roots = Vec::new();
-    for range in ranges {
-        let source_roots = tokio::time::timeout(
-            config.request_timeout,
-            source.fetch_subtree_root_range(*range),
-        )
-        .await
-        .map_err(|_| CanonicalConstructionError::SourceRequestTimedOut {
-            operation: "fetch exact subtree-root range",
-            timeout: config.request_timeout,
-        })?
-        .map_err(|source| CanonicalConstructionError::Source {
-            source: IngestError::from(source),
-        })?;
-        subtree_roots.extend(source_roots.subtree_roots.into_iter().map(|root| {
-            CanonicalBuildSubtreeRoot {
-                protocol: source_roots.protocol,
-                subtree_index: root.subtree_index,
-                root_hash: root.root_hash,
-                completing_block_height: root.completing_block_height,
-            }
-        }));
-    }
-    Ok(subtree_roots)
 }
 
 /// Loads every clean-v1 source family needed before publication validation.
@@ -654,6 +553,7 @@ where
             cancel: &cancel,
             progress: None,
             known_source_tip_height: None,
+            node_failover: None,
         },
     ))
     .await
@@ -674,13 +574,15 @@ where
     Source: NodeSource + Clone,
 {
     let cancel = options.cancel;
+    let node_failover = options.node_failover;
     let block_outcome =
         load_fresh_canonical_blocks_until_cancelled(builder, source, config, options).await?;
     cancel
-        .run_until_cancelled(load_fresh_canonical_source_families(
+        .run_until_cancelled(source_families::load_source_families(
             block_outcome,
             source,
             config,
+            node_failover,
         ))
         .await
         .unwrap_or_else(|| {
@@ -862,9 +764,9 @@ fn canonical_source_fetch_config(
 fn build_prepared_block_stream<'source, Source>(
     source: &'source Source,
     build_plan: &zinder_store::CanonicalStoreBuildPlan,
-    config: &CanonicalConstructionConfig,
+    config: &'source CanonicalConstructionConfig,
     raw_blob_retention: RawBlobRetention,
-    known_source_tip_height: Option<BlockHeight>,
+    options: &FreshCanonicalLoadOptions<'source>,
 ) -> impl Stream<Item = Result<QueuedPreparedBlock, CanonicalConstructionError>>
 + Send
 + use<'source, Source>
@@ -873,7 +775,12 @@ where
 {
     let source_chunks = build_source_block_stream(
         source,
-        canonical_source_fetch_config(build_plan, config, known_source_tip_height),
+        canonical_source_fetch_config(build_plan, config, options.known_source_tip_height),
+        options.node_failover.map(|nodes| ConstructionFailover {
+            nodes,
+            build_tip: build_plan.build_tip(),
+            activations: &config.network_upgrade_activations,
+        }),
     )
     .boxed();
 

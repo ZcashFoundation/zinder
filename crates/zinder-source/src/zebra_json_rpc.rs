@@ -134,6 +134,9 @@ const JSON_RPC_DUPLICATE_TRANSACTION_CODE: i32 = -27;
 const JSON_RPC_INVALID_ADDRESS_OR_KEY_CODE: i32 = -5;
 /// JSON-RPC 2.0 code for a method the server does not implement.
 const JSON_RPC_METHOD_NOT_FOUND_CODE: i64 = -32_601;
+/// Explicit server refusals during startup or initial block download.
+const JSON_RPC_IN_WARMUP_CODE: i64 = -28;
+const JSON_RPC_CLIENT_IN_INITIAL_DOWNLOAD_CODE: i64 = -10;
 /// JSON-RPC code Zebra's and Zakura's servers answer instead of a response
 /// larger than their `rpc.max_response_body_size`.
 const JSON_RPC_OVERSIZED_RESPONSE_CODE: i64 = -32_008;
@@ -475,7 +478,7 @@ impl ZebraJsonRpcSource {
         let request_key =
             block_hash.map_or_else(|| height.value().to_string(), encode_rpc_block_hash);
         let tree_state: ZebraGetTreestate = self
-            .call_typed(
+            .call_with_result_shape(
                 JsonRpcMethod::ZGetTreestate,
                 positional_params([Value::from(request_key)])?,
                 |error| match block_hash {
@@ -484,6 +487,7 @@ impl ZebraJsonRpcSource {
                     }
                     None => tree_state_call_error(height, error),
                 },
+                "z_gettreestate returned an invalid checkpoint object",
             )
             .await?;
         if tree_state.height != height.value() {
@@ -1461,7 +1465,7 @@ impl ZebraJsonRpcSource {
         max_entries: NonZeroU32,
     ) -> Result<SourceSubtreeRoots, SourceError> {
         let subtree_response: ZebraSubtreeRootsByIndex = self
-            .call_typed(
+            .call_with_result_shape(
                 JsonRpcMethod::ZGetSubtreesByIndex,
                 positional_params([
                     Value::from(protocol.rpc_pool_name()),
@@ -1469,6 +1473,7 @@ impl ZebraJsonRpcSource {
                     Value::from(max_entries.get()),
                 ])?,
                 |error| subtree_roots_call_error(protocol, start_index, error),
+                "z_getsubtreesbyindex returned an invalid subtree-root object",
             )
             .await?;
 
@@ -2170,11 +2175,14 @@ fn tree_state_call_error(height: BlockHeight, error: JsonRpcCallError) -> Source
 /// Maps a call error from a `z_gettreestate` read keyed by the hash of a block
 /// the node served.
 ///
-/// Only a block that left the best chain, a fast-synced node's permanent
-/// refusal, or a refusal to reassemble the stored block is an expected
-/// answer. Any other refusal of that hash breaks the node contract, so it is
-/// not reported as a changed view.
+/// Node warmup is a temporary node outage. A block that left the best
+/// chain, a fast-synced node's permanent refusal, and a refusal to
+/// reassemble the stored block also have typed reasons. Any other refusal
+/// of that hash breaks the node contract.
 fn block_tree_state_call_error(block_id: BlockId, error: JsonRpcCallError) -> SourceError {
+    if error.code.is_some_and(node_not_ready_code) {
+        return map_node_unavailable(error);
+    }
     if error.message.contains(BLOCK_OUTSIDE_BEST_CHAIN_REFUSAL)
         || error.message.contains(FAST_SYNCED_TREE_STATE_REFUSAL)
         || is_unreadable_stored_block_refusal(&error.message)
@@ -2200,7 +2208,9 @@ fn subtree_roots_call_error(
     start_index: SubtreeRootIndex,
     error: JsonRpcCallError,
 ) -> SourceError {
-    if error.message.contains(FAST_SYNCED_SUBTREE_REFUSAL) {
+    if error.code.is_some_and(node_not_ready_code) {
+        map_node_unavailable(error)
+    } else if error.message.contains(FAST_SYNCED_SUBTREE_REFUSAL) {
         SourceError::HistoricalSubtreeRootsUnavailable {
             protocol,
             start_index,
@@ -2656,7 +2666,20 @@ fn offending_range_split_retry_accounting(
 }
 
 fn batch_block_error(height: BlockHeight, error: &ErrorObject<'_>) -> SourceError {
-    block_read_error(height, format!("getblock: {}", error.message()))
+    if node_not_ready_code(i64::from(error.code())) {
+        SourceError::NodeUnavailable {
+            reason: error.message().to_owned(),
+        }
+    } else {
+        block_read_error(height, format!("getblock: {}", error.message()))
+    }
+}
+
+const fn node_not_ready_code(code: i64) -> bool {
+    matches!(
+        code,
+        JSON_RPC_IN_WARMUP_CODE | JSON_RPC_CLIENT_IN_INITIAL_DOWNLOAD_CODE
+    )
 }
 
 pub(crate) fn validate_source_block_links(blocks: &[SourceBlock]) -> Result<(), SourceError> {
@@ -3622,6 +3645,23 @@ mod tests {
         assert!(matches!(
             batch_block_error(height, &out_of_range),
             SourceError::BlockUnavailable { height: refused, .. } if refused == height
+        ));
+    }
+
+    #[test]
+    fn batch_getblock_distinguishes_node_startup_from_a_changed_chain_view() {
+        let height = BlockHeight::new(7);
+        for code in [-28, -10] {
+            let error = ErrorObjectOwned::owned(code, "node not ready", None::<()>);
+            assert!(matches!(
+                batch_block_error(height, &error),
+                SourceError::NodeUnavailable { .. }
+            ));
+        }
+        let missing = ErrorObjectOwned::owned(-8, "not in the main chain", None::<()>);
+        assert!(matches!(
+            batch_block_error(height, &missing),
+            SourceError::BlockUnavailable { .. }
         ));
     }
 

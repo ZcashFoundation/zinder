@@ -312,8 +312,6 @@ async fn missing_json_rpc_result_maps_to_protocol_mismatch() -> eyre::Result<()>
 
 #[tokio::test]
 async fn tip_result_of_another_shape_stays_node_unavailable() -> eyre::Result<()> {
-    // Only the transparent-address lookups report a result of another shape
-    // as a protocol mismatch.
     let server = JsonRpcTestServer::start([
         method("getbestblockheightandhash").reply(RpcReply::result(json!({ "height": "ten" })))
     ])?;
@@ -906,7 +904,7 @@ async fn fetch_subtree_roots_rejects_descending_completion_heights() -> eyre::Re
 }
 
 #[tokio::test]
-async fn json_rpc_warming_up_error_marks_subtree_roots_unavailable_retryable() -> eyre::Result<()> {
+async fn json_rpc_warming_up_error_marks_subtree_source_unreachable() -> eyre::Result<()> {
     let server = JsonRpcTestServer::start([
         method("z_getsubtreesbyindex").reply(RpcReply::error_with_code(-28, "node warming up"))
     ])?;
@@ -926,17 +924,10 @@ async fn json_rpc_warming_up_error_marks_subtree_roots_unavailable_retryable() -
         Err(error) => error,
     };
 
-    assert!(matches!(
-        error,
-        SourceError::SubtreeRootsUnavailable {
-            protocol: ShieldedProtocol::Sapling,
-            start_index,
-            ..
-        } if start_index == SubtreeRootIndex::new(0)
-    ));
+    assert!(matches!(error, SourceError::NodeUnavailable { .. }));
     assert_eq!(
         error.upstream_classification(),
-        zinder_source::SourceFailureClass::UpstreamViewChanged,
+        zinder_source::SourceFailureClass::NodeUnreachable,
     );
 
     Ok(())
@@ -2054,6 +2045,7 @@ async fn fetch_chain_checkpoint_for_block_classifies_refusals_that_are_not_a_cha
         decode_rpc_block_hash(CHECKPOINT_BLOCK_HASH_HEX)?,
     );
     for (code, message, expected_class) in [
+        (-28, "node warming up", SourceFailureClass::NodeUnreachable),
         (
             -8,
             "parse error: could not convert the input string to a hash or height",
