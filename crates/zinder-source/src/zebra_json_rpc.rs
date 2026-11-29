@@ -3444,16 +3444,18 @@ fn map_transport_error(
 
 /// The HTTP reader can reject a non-JSON body before RPC decoding starts.
 fn client_error_is_unusable_reply(error: &ClientError) -> bool {
-    match error {
-        ClientError::ParseError(_) | ClientError::InvalidRequestId(_) => true,
-        ClientError::Transport(source) => matches!(
+    if let ClientError::Transport(source) = error {
+        return matches!(
             source.downcast_ref::<jsonrpsee::http_client::transport::Error>(),
             Some(jsonrpsee::http_client::transport::Error::Http(
                 HttpError::Malformed
             ))
-        ),
-        _ => false,
+        );
     }
+    matches!(
+        error,
+        ClientError::ParseError(_) | ClientError::InvalidRequestId(_)
+    )
 }
 
 /// Returns whether the node refused the request credentials.
