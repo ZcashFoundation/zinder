@@ -148,29 +148,7 @@ async fn hash_block_range(
     } else {
         u64::from(start.saturating_sub(end)).saturating_add(1)
     };
-    grpc.ready()
-        .await
-        .map_err(|err| BenchError::canonical_read(err.to_string()))?;
-    let mut stream = grpc
-        .server_streaming(
-            tonic::Request::new(BlockRange {
-                start: Some(BlockId {
-                    height: u64::from(start),
-                    hash: Vec::new(),
-                }),
-                end: Some(BlockId {
-                    height: u64::from(end),
-                    hash: Vec::new(),
-                }),
-                pool_types: Vec::new(),
-            }),
-            PathAndQuery::from_static(GET_BLOCK_RANGE_PATH),
-            RawReplyCodec::<BlockRange>::default(),
-        )
-        .await
-        .map_err(|status| BenchError::canonical_read(status.to_string()))?
-        .into_inner();
-
+    let mut stream = open_raw_block_range(grpc, start, end).await?;
     let mut hasher = Sha256::new();
     let mut observed_frames = 0_u64;
     while let Some(raw_frame) = stream
@@ -187,6 +165,35 @@ async fn hash_block_range(
         )));
     }
     Ok(hex::encode(hasher.finalize()))
+}
+
+pub(super) async fn open_raw_block_range(
+    grpc: &mut Grpc<AuthenticatedChannel>,
+    start: u32,
+    end: u32,
+) -> Result<tonic::Streaming<Bytes>, BenchError> {
+    grpc.ready()
+        .await
+        .map_err(|err| BenchError::canonical_read(err.to_string()))?;
+    let response = grpc
+        .server_streaming(
+            tonic::Request::new(BlockRange {
+                start: Some(BlockId {
+                    height: u64::from(start),
+                    hash: Vec::new(),
+                }),
+                end: Some(BlockId {
+                    height: u64::from(end),
+                    hash: Vec::new(),
+                }),
+                pool_types: Vec::new(),
+            }),
+            PathAndQuery::from_static(GET_BLOCK_RANGE_PATH),
+            RawReplyCodec::<BlockRange>::default(),
+        )
+        .await
+        .map_err(|status| BenchError::canonical_read(status.to_string()))?;
+    Ok(response.into_inner())
 }
 
 async fn hash_tree_states(

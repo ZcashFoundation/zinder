@@ -1576,7 +1576,7 @@ Key command flags:
 - `--scratch-dir <PATH>`: optional parent directory for per-arm RocksDB stores (defaults to the system temporary directory).
 - `--io-mode <direct|buffered>`: requests `RocksDbIoMode::Direct` (with buffered fallback if the filesystem rejects direct I/O) or forces `Buffered` (default `direct`).
 - `--tail-probe-blocks <N>`: width in blocks (`>= 2`) of descending live-tail `GetBlockRange(tip, floor)` probes (default `24`).
-- `--dense-orchard-actions-per-tx <N>`: Orchard actions synthesized per dense shielded transaction (default `2`).
+- `--dense-orchard-actions-per-tx <N>`: Orchard actions synthesized per dense shielded transaction (1 through 2,250, default `2`). All transactions in a generated block must fit within the 2,000,000-byte block limit.
 - `--segment-blocks <N>`, `--publish-workers <N>`, `--require-tail-eviction`: retained CLI compatibility flags after retiring `history-publisher` and `EncodedTail`; `--segment-blocks` no longer configures canonical sealing (always 4,096 blocks) or qualification boundary claims, and `--require-tail-eviction` fails validation because `EncodedTail` is retired.
 
 The three matched modes are `quiescent_control`, `ingest_active`, and
@@ -1597,3 +1597,52 @@ shared-pool deduplicated RocksDB tickers (`canonical_writer`,
 `projector_secondary`), stage differentials (`ModeDifferential`), and final-tip
 raw wire-byte SHA-256 parity validated by
 `ActiveWriterPublicationReport::validate(&config)`.
+
+## Measure shielded live-tail reuse across generations
+
+`zinder-bench live-tail-reuse` measures sequential requests from one loopback
+lightwalletd client after three Regtest appends and a same-height tip
+replacement. The `TwoGenWalletPairPublisher` benchmark replica publishes the
+canonical and wallet reader pair. The replacement tip changes the first 32
+of the 52 compact ciphertext bytes at existing Orchard action positions and
+adds one action. Each directional RPC is compared byte-for-byte with the
+canonical writer's shielded frames.
+
+```bash
+zinder-bench live-tail-reuse \
+  --window-blocks 24 \
+  --rounds 32 \
+  --scratch-dir ./.tmp/live-tail-reuse \
+  --report ./.tmp/live-tail-reuse.json
+```
+
+Use `--window-blocks 48` with the default 900 Orchard actions per dense block to
+exceed the live-tail cache budget. Use `--descending-first` to change which end
+of the range gets the first opportunity to fill the cache. Each generation
+runs the first directional request on the newly published reader, the reverse
+leg, and any subsequent bidirectional repeats. Eight earlier blocks provide a
+disjoint control. `--request-timeout-secs` bounds opening and consuming each
+range RPC, with a default of 30 seconds.
+
+`--orchard-actions` accepts 1 through 2,249 actions in each dense fixture
+block. The replacement tip adds one action within the shared fixture limit
+of 2,250 actions per transaction.
+
+The JSON includes `report_format_version: 1` and records the preparation and
+commit, canonical oracle read, wallet projection, and reader publication
+intervals separately from the RPC. Per-RPC samples include first-frame time,
+completion time, process CPU time, payload bytes, and canonical RocksDB
+MultiGet key deltas. With one client reading sequentially, the delta shows
+whether a request issued any MultiGet keys. A positive delta cannot distinguish
+a fill from cap fallback and may include speculative keys beyond the current
+chunk. Dedicated
+`LiveTailShieldedCache` counters are a follow-up for #472. Single-height
+cache-witness probes after the measured requests count retained frames by
+zero MultiGet keys. Reported framed bytes exclude cache bookkeeping.
+
+Process CPU includes the listener, client, and background work such as RocksDB
+flushes and compaction. The default probes immediately after publication. Set
+`--post-publication-idle-millis` to record elapsed wall time and process CPU
+with no range RPC before each generation's first request. This sample can
+show background activity during the interval. Measuring break-even requires
+a matched cache-disabled arm.

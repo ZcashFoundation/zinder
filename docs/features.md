@@ -57,7 +57,7 @@ Zinder keeps shipped behavior, active engineering work, and decided future archi
 
 ### Supported today (Canonical Schema `v2`, alpha)
 
-- **Topology & layout:** Single-host `rocksdb` ([ADR-0004](adrs/0004-storage-and-deployment-topologies.md)), Canonical Schema `v2` (`CANONICAL_STORE_SCHEMA_VERSION = 2` with deduplicated `ZSHRNG02`/`ZSTSUP01`/`ZSBLKB01` external settled segments and `live_tail_block`/`live_tail_raw_block`), wallet projection schema `v3`, state bundle format `v2`, and native contract revision `15`.
+- **Topology & layout:** Single-host `rocksdb` ([ADR-0004](adrs/0004-storage-and-deployment-topologies.md)), Canonical Schema `v2` (`CANONICAL_STORE_SCHEMA_VERSION = 2` with deduplicated `ZSHRNG02`/`ZSTSUP01`/`ZSBLKB01` external settled segments and `live_tail_block`/`live_tail_raw_block`), wallet projection schema `v3`, state bundle format `v2`, and native contract revision `17`.
 - **Presets and surfaces:** `wallet`, `light-wallet`, and `explorer` presets (each combinable with `--full-blocks` / `storage.full_blocks`, setting `storage.raw_blob_policy = "all"`; legacy `"transactions"` is removed and refused); `CompactTxStreamer` (with gRPC-Web), `WalletQuery` + `zinder-client`, `ExplorerQuery`, and `zinder-compat-cipherscan`.
 - **Node sources:** Certified Zebra 7.1.0 and Zakura 1.8.6 over JSON-RPC and `zebra-indexer-grpc` binary block fetch.
 - **Verification and recovery:** SHA-256 and optional `fs-verity`-verified canonical `ZSHRNG02` settled segments streamed directly by `zinder-compat-lightwalletd` (without `history-publisher` or duplicate `ZSHRNG01` catalogs), SHA-256 verified node-forwarded tx bodies, verified edge-snapshot bootstrap ([ADR-0024](adrs/0024-verified-edge-snapshot-bootstrap.md)), and coherent private backups.
