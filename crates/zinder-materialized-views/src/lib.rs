@@ -173,10 +173,11 @@ pub use error::{
 };
 pub use store::{
     ChainEventDispatchConsumers, ChainEventDispatchInputs, ChainEventWriteProgress, ConsumerEntry,
-    MATERIALIZED_VIEW_STORE_FORMAT_VERSION, MATERIALIZED_VIEW_STORE_SUBDIR,
-    MaterializedViewCoverage, MaterializedViewCursorEntry, MaterializedViewReplayStop,
-    MaterializedViewReplayStopWatch, MaterializedViewState, MaterializedViewStore,
-    MaterializedViewStoreOptions, MaterializedViewStoreReadSnapshot, MaterializedViewStoreTable,
-    MaterializedViewTransitionPhase, MaterializedViewTransitionProgress,
-    MaterializedViewTransitionTarget, MaterializedViewWriteMeasurement, UndoIndexPruning,
+    MATERIALIZED_VIEW_CATCH_UP_SETTLE_WAIT, MATERIALIZED_VIEW_STORE_FORMAT_VERSION,
+    MATERIALIZED_VIEW_STORE_SUBDIR, MaterializedViewCoverage, MaterializedViewCursorEntry,
+    MaterializedViewReplayStop, MaterializedViewReplayStopWatch, MaterializedViewState,
+    MaterializedViewStore, MaterializedViewStoreOptions, MaterializedViewStoreReadSnapshot,
+    MaterializedViewStoreTable, MaterializedViewTransitionPhase,
+    MaterializedViewTransitionProgress, MaterializedViewTransitionTarget,
+    MaterializedViewWriteMeasurement, UndoIndexPruning,
 };

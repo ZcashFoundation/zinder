@@ -94,9 +94,12 @@ const MATERIALIZED_VIEW_STATE_VERSION: u8 = 1;
 const MATERIALIZED_VIEW_STATE_LEN: usize = 94;
 const CHAIN_EVENT_TRANSITION_KEY: &[u8] = b"\x00\x05chain_event_transition";
 const REPLAY_STOP_KEY: &[u8] = b"\x00\x06materialized_view_replay_stop";
-/// Longest a reader waits for an in-progress secondary catch-up. Past it the
-/// reader treats the views as unsettled instead of blocking its thread.
-const CATCH_UP_SETTLE_WAIT: Duration = Duration::from_millis(100);
+/// Longest a reader waits for an in-progress secondary catch-up.
+///
+/// Past it the reader treats the views as unsettled instead of blocking its
+/// thread, and a catch-up still running counts as stalled.
+pub const MATERIALIZED_VIEW_CATCH_UP_SETTLE_WAIT: Duration = Duration::from_millis(100);
+const CATCH_UP_SETTLE_WAIT: Duration = MATERIALIZED_VIEW_CATCH_UP_SETTLE_WAIT;
 /// Revision of the view data, which every commit but a status refresh moves
 /// in the same batch, so a reader can tell whether its reads spanned a write.
 const VIEW_DATA_REVISION_KEY: &[u8] = b"\x00\x07view_data_revision";

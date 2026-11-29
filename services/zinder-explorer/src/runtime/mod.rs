@@ -37,7 +37,13 @@ use crate::{
     describe_request_metrics,
 };
 
-use secondaries::{ViewAttachment, spawn_secondary_catchup_task};
+use secondaries::{
+    CatchUpWorkerThreads, ViewAttachment, ViewRefresh, spawn_secondary_catchup_task,
+};
+
+/// How long shutdown waits for a secondary catch-up call in flight to return
+/// before it leaves the call to end with the process.
+const SECONDARY_WORKER_SHUTDOWN_WAIT: Duration = Duration::from_secs(1);
 
 pub use config::{
     ExplorerConfig, ExplorerConfigError, ExplorerConfigOverrides, explorer_config_toml,
@@ -275,7 +281,7 @@ fn spawn_secondary_refresh(
     view_attachment: ViewAttachment,
     composed_readiness: &ComposedReadiness,
     stopping: CancellationToken,
-) -> JoinHandle<()> {
+) -> (JoinHandle<()>, CatchUpWorkerThreads) {
     let readiness = composed_readiness.runtime_readiness();
     let canonical = canonical_secondary.map(|store| {
         move || {
@@ -289,9 +295,13 @@ fn spawn_secondary_refresh(
             outcome
         }
     });
+    let attached = view_attachment.attached();
     spawn_secondary_catchup_task(
         canonical,
-        move || view_attachment.store().map(|store| store.try_catch_up()),
+        ViewRefresh {
+            catch_up: move || view_attachment.store().map(|store| store.try_catch_up()),
+            attached,
+        },
         composed_readiness.clone(),
         explorer_config.storage.secondary_catchup_interval,
         stopping,
@@ -380,7 +390,7 @@ async fn serve_explorer(
     describe_request_metrics();
     let upstream_observation =
         spawn_upstream_observation_probe(&explorer_config, &grpc_adapter, runtime.stopping())?;
-    let secondary_refresh = spawn_secondary_refresh(
+    let (secondary_refresh, secondary_workers) = spawn_secondary_refresh(
         &explorer_config,
         canonical_secondary,
         view_attachment,
@@ -414,9 +424,20 @@ async fn serve_explorer(
                 .await
         }
     };
-    runtime
+    let supervised = runtime
         .supervise(server, tasks, || composed_readiness.publish_shutting_down())
-        .await?;
+        .await;
+    if !secondary_workers
+        .join_within(SECONDARY_WORKER_SHUTDOWN_WAIT)
+        .await
+    {
+        tracing::warn!(
+            target: "zinder::explorer",
+            event = "secondary_catchup_worker_detached",
+            "a secondary catch-up call is still running at shutdown; leaving it to end with the process"
+        );
+    }
+    supervised?;
 
     tracing::info!(
         target: "zinder::explorer",
@@ -699,7 +720,7 @@ mod tests {
 
     use super::secondaries::{ViewStoreOpen, try_open_materialized_view_store};
     use super::{
-        ExplorerConfigOverrides, load_explorer_config, open_canonical_secondary,
+        ExplorerConfigOverrides, ViewRefresh, load_explorer_config, open_canonical_secondary,
         spawn_secondary_catchup_task,
     };
     use crate::{MaterializedViewStoreError, MaterializedViewStoreOptions};
@@ -761,20 +782,23 @@ mod tests {
         let (readiness, composed) = explorer_readiness();
         let schema_mismatch = Arc::new(AtomicBool::new(true));
         let cancel = CancellationToken::new();
-        let handle = spawn_secondary_catchup_task(
+        let (handle, workers) = spawn_secondary_catchup_task(
             Some(|| Ok(())),
-            {
-                let schema_mismatch = Arc::clone(&schema_mismatch);
-                move || {
-                    Some(if schema_mismatch.load(Ordering::SeqCst) {
-                        Err(MaterializedViewStoreError::SchemaMismatch {
-                            persisted: 1,
-                            running: 2,
+            ViewRefresh {
+                catch_up: {
+                    let schema_mismatch = Arc::clone(&schema_mismatch);
+                    move || {
+                        Some(if schema_mismatch.load(Ordering::SeqCst) {
+                            Err(MaterializedViewStoreError::SchemaMismatch {
+                                persisted: 1,
+                                running: 2,
+                            })
+                        } else {
+                            Ok(())
                         })
-                    } else {
-                        Ok(())
-                    })
-                }
+                    }
+                },
+                attached: || true,
             },
             composed,
             Duration::from_millis(1),
@@ -788,6 +812,7 @@ mod tests {
         let recovered = degraded_views(&readiness);
         cancel.cancel();
         handle.await?;
+        workers.join();
 
         assert!(
             faulted.is_ready,
@@ -807,7 +832,7 @@ mod tests {
         let (readiness, composed) = explorer_readiness();
         let failing = Arc::new(AtomicBool::new(true));
         let cancel = CancellationToken::new();
-        let handle = spawn_secondary_catchup_task(
+        let (handle, workers) = spawn_secondary_catchup_task(
             Some({
                 let failing = Arc::clone(&failing);
                 move || {
@@ -821,7 +846,10 @@ mod tests {
                     }
                 }
             }),
-            || None,
+            ViewRefresh {
+                catch_up: || None,
+                attached: || true,
+            },
             composed,
             Duration::from_millis(1),
             cancel.clone(),
@@ -833,6 +861,7 @@ mod tests {
         wait_for(&readiness, |readiness| readiness.report().is_ready).await;
         cancel.cancel();
         handle.await?;
+        workers.join();
 
         assert!(!faulted.is_ready);
         assert_eq!(faulted.cause, ReadinessCause::StorageUnavailable);
@@ -883,7 +912,7 @@ mod tests {
 
         let (readiness, composed) = explorer_readiness();
         let cancel = CancellationToken::new();
-        let handle = spawn_secondary_catchup_task(
+        let (handle, workers) = spawn_secondary_catchup_task(
             Some({
                 let canonical_secondary = Arc::clone(&canonical_secondary);
                 move || {
@@ -897,9 +926,12 @@ mod tests {
                         })
                 }
             }),
-            {
-                let mv_secondary = mv_secondary.clone();
-                move || Some(mv_secondary.try_catch_up())
+            ViewRefresh {
+                catch_up: {
+                    let mv_secondary = mv_secondary.clone();
+                    move || Some(mv_secondary.try_catch_up())
+                },
+                attached: || true,
             },
             composed,
             Duration::from_millis(1),
@@ -908,6 +940,7 @@ mod tests {
         wait_for(&readiness, |readiness| degraded_views(readiness).is_some()).await;
         cancel.cancel();
         handle.await?;
+        workers.join();
 
         assert!(readiness.report().is_ready);
         assert!(degraded_views(&readiness).is_some());
@@ -929,7 +962,7 @@ mod tests {
         let canonical_catch_ups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let release = Arc::new(AtomicBool::new(false));
         let cancel = CancellationToken::new();
-        let handle = spawn_secondary_catchup_task(
+        let (handle, workers) = spawn_secondary_catchup_task(
             Some({
                 let canonical_catch_ups = Arc::clone(&canonical_catch_ups);
                 move || {
@@ -937,15 +970,18 @@ mod tests {
                     Ok(())
                 }
             }),
-            {
-                let release = Arc::clone(&release);
-                // A view open that does not return until the test ends.
-                move || {
-                    while !release.load(Ordering::SeqCst) {
-                        std::thread::sleep(Duration::from_millis(1));
+            ViewRefresh {
+                catch_up: {
+                    let release = Arc::clone(&release);
+                    // A view open that does not return until the test ends.
+                    move || {
+                        while !release.load(Ordering::SeqCst) {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        None
                     }
-                    None
-                }
+                },
+                attached: || false,
             },
             composed,
             Duration::from_millis(1),
@@ -961,10 +997,66 @@ mod tests {
         cancel.cancel();
         let stopped = tokio::time::timeout(Duration::from_secs(2), handle).await;
         release.store(true, Ordering::SeqCst);
+        workers.join();
         assert!(
             matches!(stopped, Ok(Ok(()))),
             "shutdown must not wait for the stalled view open"
         );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stalled_view_catch_up_degrades_the_views_until_it_returns()
+    -> Result<(), tokio::task::JoinError> {
+        let (readiness, composed) = explorer_readiness();
+        let release = Arc::new(AtomicBool::new(false));
+        let view_catch_ups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cancel = CancellationToken::new();
+        let (handle, workers) = spawn_secondary_catchup_task(
+            Some(|| Ok(())),
+            ViewRefresh {
+                catch_up: {
+                    let release = Arc::clone(&release);
+                    let view_catch_ups = Arc::clone(&view_catch_ups);
+                    // A catch-up of attached views that returns once released.
+                    move || {
+                        view_catch_ups.fetch_add(1, Ordering::SeqCst);
+                        while !release.load(Ordering::SeqCst) {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Some(Ok(()))
+                    }
+                },
+                attached: || true,
+            },
+            composed,
+            Duration::from_millis(1),
+            cancel.clone(),
+        );
+
+        wait_for(&readiness, |readiness| degraded_views(readiness).is_some()).await;
+        let stalled = readiness.report();
+        let stalled_cause = degraded_views(&readiness);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let calls_while_stalled = view_catch_ups.load(Ordering::SeqCst);
+        release.store(true, Ordering::SeqCst);
+        wait_for(&readiness, |readiness| degraded_views(readiness).is_none()).await;
+        let recovered = degraded_views(&readiness);
+        cancel.cancel();
+        handle.await?;
+        workers.join();
+
+        assert!(
+            stalled.is_ready,
+            "a stalled view catch-up degrades the Explorer without making it unready"
+        );
+        assert_eq!(stalled_cause, Some(ReadinessCause::StorageUnavailable));
+        assert_eq!(
+            calls_while_stalled, 1,
+            "the loop waits on the stalled call instead of starting more"
+        );
+        assert_eq!(recovered, None, "the cause clears once the call returns");
+        assert!(readiness.report().is_ready);
         Ok(())
     }
 

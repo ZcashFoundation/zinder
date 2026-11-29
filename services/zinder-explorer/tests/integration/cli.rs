@@ -677,6 +677,16 @@ async fn explorer_startup_exports_settled_segment_metrics_from_opened_readers() 
 }
 
 async fn readyz_status(ops_addr: SocketAddr) -> eyre::Result<String> {
+    Ok(readyz_response(ops_addr)
+        .await?
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_owned())
+}
+
+/// Returns the whole `/readyz` response, status line and body.
+async fn readyz_response(ops_addr: SocketAddr) -> eyre::Result<String> {
     let mut stream = TcpStream::connect(ops_addr).await?;
     stream
         .write_all(
@@ -686,8 +696,56 @@ async fn readyz_status(ops_addr: SocketAddr) -> eyre::Result<String> {
         .await?;
     let mut response = Vec::new();
     stream.read_to_end(&mut response).await?;
-    let text = String::from_utf8(response)?;
-    Ok(text.lines().next().unwrap_or_default().to_owned())
+    Ok(String::from_utf8(response)?)
+}
+
+/// Waits until `/readyz` answers 200 and lists the views as a degraded
+/// dependency exactly when `degraded` is set.
+async fn await_readyz_view_degradation(ops: SocketAddr, degraded: bool) -> eyre::Result<()> {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(response) = readyz_response(ops).await {
+                let ready = response
+                    .lines()
+                    .next()
+                    .is_some_and(|line| line.contains("200"));
+                if ready && response.contains("\"materialized_view_catchup\"") == degraded {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .map_err(|_| eyre::eyre!("/readyz never answered ready with degraded views={degraded}"))
+}
+
+/// Replaces the view store's `CURRENT` with a FIFO, so the Explorer's next
+/// view catch-up blocks reading it, holding its catch-up barrier.
+fn stall_view_catch_ups(current: &Path) -> eyre::Result<()> {
+    fs::remove_file(current)?;
+    eyre::ensure!(Command::new("mkfifo").arg(current).status()?.success());
+    Ok(())
+}
+
+/// Restores `CURRENT` and feeds `contents` to the catch-up blocked on the
+/// FIFO, which then returns.
+fn release_view_catch_ups(current: &Path, contents: Vec<u8>) -> eyre::Result<()> {
+    let fifo = current.with_file_name("CURRENT.stalled");
+    fs::hard_link(current, &fifo)?;
+    let restored = current.with_file_name("CURRENT.restored");
+    fs::write(&restored, &contents)?;
+    fs::rename(&restored, current)?;
+    // Opening the FIFO's write end waits for its blocked reader.
+    std::thread::spawn(move || {
+        let fed = fs::OpenOptions::new()
+            .write(true)
+            .open(&fifo)
+            .and_then(|mut writer| std::io::Write::write_all(&mut writer, &contents));
+        drop(fs::remove_file(&fifo));
+        fed
+    });
+    Ok(())
 }
 
 type AuthenticatedExplorerClient = ExplorerQueryClient<
@@ -803,10 +861,18 @@ async fn a_stalled_view_catch_up_blocks_neither_rpcs_nor_shutdown() -> eyre::Res
             BearerTokenClientInterceptor::new(Some(&token))?,
         );
         await_view_rpc(&explorer, true).await?;
-        // From here, reading the view store's CURRENT file blocks, so the
-        // Explorer's next view catch-up stalls holding its catch-up barrier.
-        fs::remove_file(&current)?;
-        eyre::ensure!(Command::new("mkfifo").arg(&current).status()?.success());
+        await_readyz_view_degradation(ops, false).await?;
+        let current_contents = fs::read(&current)?;
+        stall_view_catch_ups(&current)?;
+        await_view_rpc(&explorer, false).await?;
+        // The stalled catch-up degrades the views without taking the
+        // Explorer out of rotation, and the cause clears once it returns.
+        await_readyz_view_degradation(ops, true).await?;
+        release_view_catch_ups(&current, current_contents)?;
+        await_view_rpc(&explorer, true).await?;
+        await_readyz_view_degradation(ops, false).await?;
+
+        stall_view_catch_ups(&current)?;
         await_view_rpc(&explorer, false).await?;
 
         assert_concurrent_view_rpcs_refused_promptly(&explorer).await?;

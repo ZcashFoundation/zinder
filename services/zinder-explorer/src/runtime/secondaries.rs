@@ -20,6 +20,7 @@ use crate::{
     ExplorerQueryGrpcAdapter, MaterializedViewStore, MaterializedViewStoreError,
     MaterializedViewStoreOptions,
 };
+use zinder_materialized_views::MATERIALIZED_VIEW_CATCH_UP_SETTLE_WAIT;
 
 /// How long an Explorer without an admitted view store waits between attempts
 /// to attach one.
@@ -110,6 +111,14 @@ impl ViewAttachment {
         }
     }
 
+    /// Returns a probe of whether a view store is attached, which reads the
+    /// adapter rather than the attachment state, so it never waits on an
+    /// open in progress.
+    pub(super) fn attached(&self) -> impl Fn() -> bool + Send + 'static {
+        let adapter = self.adapter.clone();
+        move || adapter.has_materialized_view_store()
+    }
+
     /// Returns the attached store, after trying to attach one when no store
     /// is attached and an attempt is due.
     pub(super) fn store(&self) -> Option<MaterializedViewStore> {
@@ -189,51 +198,162 @@ impl ViewAttachment {
 /// degraded dependency, and the store itself withdraws them while it fails.
 /// A slow or stalled view open or catch-up therefore delays neither the
 /// canonical refresh nor shutdown. The returned task ends once both loops
-/// stop.
-pub(super) fn spawn_secondary_catchup_task<Canonical, Views>(
+/// stop; the returned worker threads end once their last call returns after
+/// that.
+pub(super) fn spawn_secondary_catchup_task<Canonical, Views, ViewsAttached>(
     canonical: Option<Canonical>,
-    views: Views,
+    views: ViewRefresh<Views, ViewsAttached>,
     readiness: ComposedReadiness,
     interval: Duration,
     cancel: CancellationToken,
-) -> JoinHandle<()>
+) -> (JoinHandle<()>, CatchUpWorkerThreads)
 where
     Canonical: Fn() -> Result<(), MaterializedViewStoreError> + Send + Sync + 'static,
     Views: Fn() -> Option<Result<(), MaterializedViewStoreError>> + Send + Sync + 'static,
+    ViewsAttached: Fn() -> bool + Send + 'static,
 {
+    let workers = CatchUpWorkerThreads::default();
+    let ViewRefresh {
+        catch_up: views,
+        attached: views_attached,
+    } = views;
     let canonical_loop = canonical.map(|catch_up| {
         let readiness = readiness.clone();
         spawn_catch_up_loop(
             catch_up,
             "canonical-catch-up",
-            interval,
-            cancel.clone(),
-            move |outcome| {
-                readiness.publish_input(
-                    ReadinessInput::CanonicalCatchup,
-                    catch_up_cause(outcome, "canonical_secondary_catchup_failed"),
-                );
+            CatchUpCadence {
+                interval,
+                cancel: cancel.clone(),
+                workers: workers.clone(),
+            },
+            move |report| {
+                if let CatchUpReport::Finished(outcome) = report {
+                    readiness.publish_input(
+                        ReadinessInput::CanonicalCatchup,
+                        catch_up_cause(outcome, "canonical_secondary_catchup_failed"),
+                    );
+                }
             },
         )
     });
-    let views_loop =
-        spawn_catch_up_loop(views, "view-catch-up", interval, cancel, move |outcome| {
-            let outcome = match outcome {
-                Ok(None) => return,
-                Ok(Some(outcome)) => Ok(outcome),
-                Err(stopped) => Err(stopped),
+    let views_loop = spawn_catch_up_loop(
+        views,
+        "view-catch-up",
+        CatchUpCadence {
+            interval,
+            cancel,
+            workers: workers.clone(),
+        },
+        move |report| {
+            let outcome = match report {
+                // A stalled catch-up of attached views is a view fault the
+                // readiness report lists, until the call returns.
+                CatchUpReport::Stalled => {
+                    if views_attached() {
+                        tracing::warn!(
+                            target: "zinder::explorer",
+                            event = "materialized_view_secondary_catchup_stalled",
+                            "materialized-view secondary catch-up is stalled; the views are withdrawn until it returns"
+                        );
+                        readiness.publish_input(
+                            ReadinessInput::MaterializedViewCatchup,
+                            ReadinessCause::StorageUnavailable,
+                        );
+                    }
+                    return;
+                }
+                CatchUpReport::Finished(Ok(None)) => return,
+                CatchUpReport::Finished(Ok(Some(outcome))) => Ok(outcome),
+                CatchUpReport::Finished(Err(stopped)) => Err(stopped),
             };
             readiness.publish_input(
                 ReadinessInput::MaterializedViewCatchup,
                 catch_up_cause(outcome, "materialized_view_secondary_catchup_failed"),
             );
-        });
-    tokio::spawn(async move {
+        },
+    );
+    let task = tokio::spawn(async move {
         if let Some(canonical_loop) = canonical_loop {
             drop(canonical_loop.await);
         }
         drop(views_loop.await);
-    })
+    });
+    (task, workers)
+}
+
+/// The view store's refresh: `catch_up` attaches or catches up the store,
+/// and `attached` tells whether a stalled `catch_up` is a catch-up of
+/// attached views rather than an open.
+pub(super) struct ViewRefresh<CatchUp, Attached> {
+    pub(super) catch_up: CatchUp,
+    pub(super) attached: Attached,
+}
+
+/// How one catch-up loop runs: every `interval` until `cancel`, on a worker
+/// thread registered in `workers`.
+struct CatchUpCadence {
+    interval: Duration,
+    cancel: CancellationToken,
+    workers: CatchUpWorkerThreads,
+}
+
+/// The catch-up worker threads, which keep running a call that is in flight
+/// when their loop stops.
+///
+/// Shutdown waits a bounded time for them, so a normal stop releases the
+/// stores before the runtime returns, and leaves a stalled call behind: a
+/// secondary catch-up writes nothing durable, and it must not hold the
+/// process after `SIGTERM`. A caller that removes the stores, such as a
+/// test, joins them first.
+#[derive(Clone, Default)]
+pub(super) struct CatchUpWorkerThreads {
+    threads: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
+}
+
+impl CatchUpWorkerThreads {
+    fn register(&self, thread: std::thread::JoinHandle<()>) {
+        let mut threads = self.threads.lock();
+        threads.retain(|running| !running.is_finished());
+        threads.push(thread);
+    }
+
+    /// Waits up to `bound` for every worker thread to return from its last
+    /// call, and returns whether they all did. Threads still running are left
+    /// detached.
+    pub(super) async fn join_within(&self, bound: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + bound;
+        loop {
+            let finished = self
+                .threads
+                .lock()
+                .iter()
+                .all(std::thread::JoinHandle::is_finished);
+            if finished {
+                let threads = std::mem::take(&mut *self.threads.lock());
+                for thread in threads {
+                    drop(thread.join());
+                }
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Waits until every worker thread has returned from its last call.
+    ///
+    /// Call it after the task from [`spawn_secondary_catchup_task`] ends,
+    /// which releases the workers' request channels.
+    #[cfg(test)]
+    pub(super) fn join(&self) {
+        let threads = std::mem::take(&mut *self.threads.lock());
+        for thread in threads {
+            drop(thread.join());
+        }
+    }
 }
 
 /// Runs `catch_up` every `interval` and passes each outcome to `publish`.
@@ -247,16 +367,20 @@ where
 fn spawn_catch_up_loop<CatchUp, Outcome, Publish>(
     catch_up: CatchUp,
     name: &'static str,
-    interval: Duration,
-    cancel: CancellationToken,
+    cadence: CatchUpCadence,
     mut publish: Publish,
 ) -> JoinHandle<()>
 where
     CatchUp: Fn() -> Outcome + Send + Sync + 'static,
     Outcome: Send + 'static,
-    Publish: FnMut(Result<Outcome, CatchUpWorkerStopped>) + Send + 'static,
+    Publish: FnMut(CatchUpReport<Outcome>) + Send + 'static,
 {
     let catch_up = Arc::new(catch_up);
+    let CatchUpCadence {
+        interval,
+        cancel,
+        workers,
+    } = cadence;
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -268,28 +392,54 @@ where
             }
             let reply = worker
                 .take()
-                .map_or_else(|| CatchUpWorker::spawn(Arc::clone(&catch_up), name), Ok)
+                .map_or_else(
+                    || CatchUpWorker::spawn(Arc::clone(&catch_up), name, &workers),
+                    Ok,
+                )
                 .and_then(|running| {
                     let reply = running.request()?;
                     worker = Some(running);
                     Ok(reply)
                 });
-            let Ok(reply) = reply else {
-                publish(Err(CatchUpWorkerStopped));
+            let Ok(mut reply) = reply else {
+                publish(CatchUpReport::Finished(Err(CatchUpWorkerStopped)));
                 continue;
             };
-            tokio::select! {
-                outcome = reply => {
-                    if outcome.is_err() {
-                        // The worker's call panicked; the next tick starts another.
-                        worker = None;
+            // Past the settle bound the call counts as stalled; the loop keeps
+            // waiting on the same call rather than starting another.
+            let mut settle =
+                std::pin::pin!(tokio::time::sleep(MATERIALIZED_VIEW_CATCH_UP_SETTLE_WAIT));
+            let mut stalled = false;
+            let outcome = loop {
+                tokio::select! {
+                    outcome = &mut reply => break Some(outcome),
+                    () = &mut settle, if !stalled => {
+                        stalled = true;
+                        publish(CatchUpReport::Stalled);
                     }
-                    publish(outcome.map_err(|_| CatchUpWorkerStopped));
+                    () = cancel.cancelled() => break None,
                 }
-                () = cancel.cancelled() => break,
+            };
+            let Some(outcome) = outcome else {
+                break;
+            };
+            if outcome.is_err() {
+                // The worker's call panicked; the next tick starts another.
+                worker = None;
             }
+            publish(CatchUpReport::Finished(
+                outcome.map_err(|_| CatchUpWorkerStopped),
+            ));
         }
     })
+}
+
+/// What one catch-up call reports to its loop's publisher.
+enum CatchUpReport<Outcome> {
+    /// The call is still running past the settle bound.
+    Stalled,
+    /// The call returned, or its worker stopped.
+    Finished(Result<Outcome, CatchUpWorkerStopped>),
 }
 
 /// The catch-up worker thread stopped before it answered.
@@ -311,13 +461,14 @@ impl<Outcome: Send + 'static> CatchUpWorker<Outcome> {
     fn spawn<CatchUp>(
         catch_up: Arc<CatchUp>,
         name: &'static str,
+        workers: &CatchUpWorkerThreads,
     ) -> Result<Self, CatchUpWorkerStopped>
     where
         CatchUp: Fn() -> Outcome + Send + Sync + 'static,
     {
         let (requests, received) =
             std::sync::mpsc::channel::<tokio::sync::oneshot::Sender<Outcome>>();
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name(name.to_owned())
             .spawn(move || {
                 while let Ok(reply) = received.recv() {
@@ -325,6 +476,7 @@ impl<Outcome: Send + 'static> CatchUpWorker<Outcome> {
                 }
             })
             .map_err(|_| CatchUpWorkerStopped)?;
+        workers.register(thread);
         Ok(Self { requests })
     }
 
