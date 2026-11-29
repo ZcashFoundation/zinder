@@ -310,7 +310,8 @@ async fn a_dropped_unpinned_range_reports_its_opening_cutoff() -> Result<()> {
     };
     assert_eq!(*settled_tip, block_id(OPENING_EPOCH, SETTLED_TIP)?);
     assert!(matches!(**cause, IndexerError::ServiceUnavailable { .. }));
-    assert_eq!(error.retry_policy(), RetryPolicy::RetryWithBackoff);
+    assert_eq!(error.retry_policy(), RetryPolicy::RefreshChainEpoch);
+    assert_eq!(cause.retry_policy(), RetryPolicy::RetryWithBackoff);
     assert_eq!(error.compact_range_settled_tip(), Some(*settled_tip));
 
     let newer_cutoff = index.snapshot().await?.chain_epoch().settled_tip_height;
@@ -364,5 +365,94 @@ async fn a_reported_settled_tip_off_the_header_is_malformed() -> Result<()> {
         matches!(error, IndexerError::MalformedResponse { field, .. } if field == "error_info.metadata.settled_tip"),
         "unexpected range end {error:?}"
     );
+    Ok(())
+}
+
+/// What the dispatcher in the error vocabulary chooses for an error.
+#[derive(Debug, Eq, PartialEq)]
+enum Recovery {
+    /// Retry the same request after a backoff.
+    RetrySameRequest,
+    /// Read the current epoch again and restart, after the cause's backoff
+    /// when it asks for one, keeping only blocks at or below `settled_tip`.
+    RestartAtCurrentEpoch {
+        back_off_first: bool,
+        settled_tip: Option<BlockId>,
+    },
+    /// Stop under any other policy.
+    Stop(RetryPolicy),
+}
+
+/// The dispatcher `docs/reference/error-vocabulary.md` documents.
+fn dispatch(error: &IndexerError) -> Recovery {
+    let policy = error.retry_policy();
+    if policy == RetryPolicy::RetryWithBackoff {
+        Recovery::RetrySameRequest
+    } else if policy == RetryPolicy::RefreshChainEpoch {
+        Recovery::RestartAtCurrentEpoch {
+            back_off_first: matches!(
+                error,
+                IndexerError::CompactRangeInterrupted { cause, .. }
+                    if cause.retry_policy() == RetryPolicy::RetryWithBackoff
+            ),
+            settled_tip: error.compact_range_settled_tip(),
+        }
+    } else {
+        Recovery::Stop(policy)
+    }
+}
+
+/// The documented dispatcher sends a dropped pinned range to a new snapshot,
+/// not back to its pin.
+///
+/// The range sent blocks of the opening epoch above its settled tip, a reorg
+/// replaced them, and the connection dropped. The old pin still serves the
+/// replaced branch while it is retained, so retrying the same request would
+/// mix branches; the dispatcher backs off, then resumes from a new snapshot
+/// and ends on the replacement branch.
+#[tokio::test]
+async fn the_documented_dispatcher_resumes_a_dropped_pinned_range_at_a_new_epoch() -> Result<()> {
+    let index = ReorgedEndpoint::spawn(OpeningEnd::Disconnects).await?;
+    let opening = Some(ChainEpochId::new(OPENING_EPOCH));
+    let (sent, error) = read_opening_range(&index, opening).await?;
+
+    let recovery = dispatch(&error);
+    assert_eq!(
+        recovery,
+        Recovery::RestartAtCurrentEpoch {
+            back_off_first: true,
+            settled_tip: Some(block_id(OPENING_EPOCH, SETTLED_TIP)?),
+        }
+    );
+    let retried: Vec<_> = futures_util::StreamExt::collect::<Vec<_>>(
+        index
+            .compact_blocks_in_range(
+                BlockHeightRange::inclusive(
+                    BlockHeight::new(SETTLED_TIP + 1),
+                    BlockHeight::new(LAST_SENT),
+                ),
+                opening,
+            )
+            .await?,
+    )
+    .await
+    .into_iter()
+    .collect::<std::result::Result<_, _>>()?;
+    let reorged = branch(REORGED_EPOCH, 1..=TIP)?;
+    assert!(
+        retried
+            .iter()
+            .any(|block| !reorged.contains(&BlockId::new(block.height(), block.block_hash()))),
+        "the old pin still serves the replaced branch"
+    );
+
+    let Recovery::RestartAtCurrentEpoch {
+        settled_tip: Some(settled_tip),
+        ..
+    } = recovery
+    else {
+        return Err(eyre::eyre!("the dispatcher did not restart the range"));
+    };
+    assert_eq!(resume(&index, sent, settled_tip).await?, reorged);
     Ok(())
 }

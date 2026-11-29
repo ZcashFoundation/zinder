@@ -34,6 +34,7 @@ use super::WalletRevision;
 
 const EPOCH_ID: u64 = 7;
 const VISIBLE_TIP: u32 = 3_000;
+const SETTLED_TIP: u32 = VISIBLE_TIP - 10;
 const RANGE_END: u32 = 2_500;
 
 /// One `CompactBlocksInRange` request as the endpoint received it.
@@ -45,21 +46,34 @@ type RecordedRange = (u32, u32, Option<u64>);
 #[derive(Clone)]
 struct RangeEndpoint {
     wide: bool,
-    failing_start: Option<u32>,
+    failure: Option<(u32, CallFailure)>,
     requests: mpsc::UnboundedSender<RecordedRange>,
+}
+
+/// How the endpoint fails the call that starts at a chosen height.
+#[derive(Clone, Copy, Debug)]
+enum CallFailure {
+    /// Refuses the call because the pinned epoch left retention.
+    RefusesOpen,
+    /// Opens the call, then drops it before its header.
+    DropsBeforeHeader,
+    /// Sends a header for another epoch.
+    OtherEpoch,
+    /// Sends a header for the pinned epoch with another settled tip.
+    OtherSettledTip,
 }
 
 impl RangeEndpoint {
     async fn spawn(
         wide: bool,
-        failing_start: Option<u32>,
+        failure: Option<(u32, CallFailure)>,
     ) -> Result<(RemoteChainIndex, mpsc::UnboundedReceiver<RecordedRange>)> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let endpoint = format!("http://{}", listener.local_addr()?);
         let (requests, recorded) = mpsc::unbounded_channel();
         let service = Self {
             wide,
-            failing_start,
+            failure,
             requests,
         };
         tokio::spawn(
@@ -97,9 +111,13 @@ impl RangeEndpoint {
 }
 
 fn chain_view() -> wallet::ChainView {
+    chain_view_reporting(EPOCH_ID, SETTLED_TIP)
+}
+
+fn chain_view_reporting(epoch: u64, settled_tip: u32) -> wallet::ChainView {
     wallet::ChainView {
         chain_epoch: Some(wallet::ChainEpoch {
-            chain_epoch_id: EPOCH_ID,
+            chain_epoch_id: epoch,
             network_name: zinder_core::wire::encode_zinder_native_chain_name(Network::ZcashRegtest)
                 .to_owned(),
             artifact_schema_version: 1,
@@ -109,8 +127,8 @@ fn chain_view() -> wallet::ChainView {
                 hash: block_hash(VISIBLE_TIP),
             }),
             settled_tip: Some(wallet::BlockTip {
-                height: VISIBLE_TIP - 10,
-                hash: block_hash(VISIBLE_TIP - 10),
+                height: settled_tip,
+                hash: block_hash(settled_tip),
             }),
             sapling_commitment_tree_size: 0,
             orchard_commitment_tree_size: 0,
@@ -216,8 +234,8 @@ impl UnaryService<wallet::SettledTipBlockRequest> for SettledTip {
         ready(Ok(Response::new(wallet::SettledTipBlockResponse {
             chain_view: Some(chain_view()),
             settled_tip_block: Some(wallet::BlockId {
-                height: VISIBLE_TIP - 10,
-                block_hash: block_hash(VISIBLE_TIP - 10),
+                height: SETTLED_TIP,
+                block_hash: block_hash(SETTLED_TIP),
             }),
         })))
     }
@@ -242,12 +260,24 @@ impl ServerStreamingService<wallet::CompactBlocksInRangeRequest> for RangeEndpoi
         if request.at_epoch_id.is_some_and(|epoch| epoch != EPOCH_ID) {
             return ready(Err(Status::failed_precondition("epoch not served")));
         }
-        if self.failing_start == Some(start) {
-            return ready(Err(zinder_proto::status_for_reason(
-                zinder_proto::v1::ops::ErrorReason::ChainEpochPinUnavailable,
-                "the pinned epoch is no longer retained",
-            )));
-        }
+        let failure = self
+            .failure
+            .and_then(|(failing_start, failure)| (failing_start == start).then_some(failure));
+        let header_view = match failure {
+            Some(CallFailure::RefusesOpen) => {
+                return ready(Err(zinder_proto::status_for_reason(
+                    zinder_proto::v1::ops::ErrorReason::ChainEpochPinUnavailable,
+                    "the pinned epoch is no longer retained",
+                )));
+            }
+            Some(CallFailure::DropsBeforeHeader) => {
+                let dropped = vec![Err(Status::unavailable("connection reset by peer"))];
+                return ready(Ok(Response::new(futures_util::stream::iter(dropped))));
+            }
+            Some(CallFailure::OtherEpoch) => chain_view_reporting(EPOCH_ID + 1, SETTLED_TIP),
+            Some(CallFailure::OtherSettledTip) => chain_view_reporting(EPOCH_ID, SETTLED_TIP - 1),
+            None => chain_view(),
+        };
         let heights: Vec<u32> = if start <= end {
             (start..=end).collect()
         } else {
@@ -255,7 +285,7 @@ impl ServerStreamingService<wallet::CompactBlocksInRangeRequest> for RangeEndpoi
         };
         let header = wallet::CompactBlocksInRangeChunk {
             body: Some(wallet::compact_blocks_in_range_chunk::Body::Header(
-                chain_view(),
+                header_view,
             )),
         };
         let chunks = std::iter::once(header)
@@ -350,7 +380,8 @@ async fn a_bounded_endpoint_receives_bounded_requests_at_one_epoch() -> Result<(
 /// of them and still reads the requested heights it did not receive.
 #[tokio::test]
 async fn a_failed_bounded_request_ends_the_range_once() -> Result<()> {
-    let (index, mut requests) = RangeEndpoint::spawn(false, Some(1_001)).await?;
+    let (index, mut requests) =
+        RangeEndpoint::spawn(false, Some((1_001, CallFailure::RefusesOpen))).await?;
     let mut blocks = index
         .compact_blocks_in_range(
             BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(RANGE_END)),
@@ -371,8 +402,8 @@ async fn a_failed_bounded_request_ends_the_range_once() -> Result<()> {
     assert!(futures_util::StreamExt::next(&mut blocks).await.is_none());
     assert_eq!(delivered, (1..=1_000).collect::<Vec<_>>());
     let expected = zinder_client::BlockId::new(
-        BlockHeight::new(VISIBLE_TIP - 10),
-        zinder_core::wire::decode_rpc_block_hash_hex(&block_hash(VISIBLE_TIP - 10))?,
+        BlockHeight::new(SETTLED_TIP),
+        zinder_core::wire::decode_rpc_block_hash_hex(&block_hash(SETTLED_TIP))?,
     );
     let zinder_client::IndexerError::CompactRangeEpochUnavailable { settled_tip } = failure else {
         return Err(eyre::eyre!("unexpected failure {failure:?}"));
@@ -393,4 +424,93 @@ async fn a_failed_bounded_request_ends_the_range_once() -> Result<()> {
         [(1, 1_000, Some(EPOCH_ID)), (1_001, 2_000, Some(EPOCH_ID))]
     );
     Ok(())
+}
+
+/// A later bounded call that fails before or at its header still reports the
+/// range's settled tip, while the same failure on the first call, before any
+/// block was sent, stays bare.
+#[tokio::test]
+async fn every_later_bounded_call_failure_reports_the_settled_tip() -> Result<()> {
+    let expected = zinder_client::BlockId::new(
+        BlockHeight::new(SETTLED_TIP),
+        zinder_core::wire::decode_rpc_block_hash_hex(&block_hash(SETTLED_TIP))?,
+    );
+    for (failure, cause_field) in [
+        (CallFailure::DropsBeforeHeader, None),
+        (
+            CallFailure::OtherEpoch,
+            Some("chain_view.chain_epoch.chain_epoch_id"),
+        ),
+        (
+            CallFailure::OtherSettledTip,
+            Some("chain_view.chain_epoch.settled_tip"),
+        ),
+    ] {
+        let (index, mut requests) = RangeEndpoint::spawn(false, Some((1_001, failure))).await?;
+        let (delivered, error) = read_pinned_range(&index).await?;
+        assert_eq!(delivered, (1..=1_000).collect::<Vec<_>>(), "{failure:?}");
+        let zinder_client::IndexerError::CompactRangeInterrupted { settled_tip, cause } = &error
+        else {
+            return Err(eyre::eyre!("{failure:?} ended with {error:?}"));
+        };
+        assert_eq!(*settled_tip, expected, "{failure:?}");
+        match cause_field {
+            None => assert!(
+                matches!(
+                    **cause,
+                    zinder_client::IndexerError::ServiceUnavailable { .. }
+                ),
+                "{failure:?} cause {cause:?}"
+            ),
+            Some(field) => assert!(
+                matches!(**cause, zinder_client::IndexerError::MalformedResponse { field: reported, .. } if reported == field),
+                "{failure:?} cause {cause:?}"
+            ),
+        }
+        assert_eq!(
+            recorded(&mut requests),
+            [(1, 1_000, Some(EPOCH_ID)), (1_001, 2_000, Some(EPOCH_ID))],
+            "{failure:?}"
+        );
+    }
+
+    let (index, _requests) =
+        RangeEndpoint::spawn(false, Some((1, CallFailure::DropsBeforeHeader))).await?;
+    let (delivered, error) = read_pinned_range(&index).await?;
+    assert_eq!(delivered, Vec::<u32>::new());
+    assert!(
+        matches!(
+            error,
+            zinder_client::IndexerError::ServiceUnavailable { .. }
+        ),
+        "the first call's failure before any block stays bare: {error:?}"
+    );
+    assert_eq!(error.compact_range_settled_tip(), None);
+    Ok(())
+}
+
+/// Reads heights 1 through the range end pinned to the endpoint's epoch
+/// until the range ends with an error, returning the heights it sent.
+async fn read_pinned_range(
+    index: &RemoteChainIndex,
+) -> Result<(Vec<u32>, zinder_client::IndexerError)> {
+    let mut blocks = index
+        .compact_blocks_in_range(
+            BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(RANGE_END)),
+            Some(ChainEpochId::new(EPOCH_ID)),
+        )
+        .await?;
+    let mut delivered = Vec::new();
+    loop {
+        match futures_util::StreamExt::next(&mut blocks)
+            .await
+            .ok_or_eyre("the range ended without an error")?
+        {
+            Ok(block) => delivered.push(block.height().value()),
+            Err(error) => {
+                assert!(futures_util::StreamExt::next(&mut blocks).await.is_none());
+                return Ok((delivered, error));
+            }
+        }
+    }
 }

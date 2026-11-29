@@ -65,17 +65,28 @@ than the wire disposition:
 | `ClientError` | Fix the request. |
 
 ```rust
-use zinder_client::RetryPolicy;
+use zinder_client::{IndexerError, RetryPolicy};
 
 match error.retry_policy() {
     RetryPolicy::RetryWithBackoff => retry_with_backoff(),
-    RetryPolicy::RefreshChainEpoch => restart_at_current_epoch(),
+    RetryPolicy::RefreshChainEpoch => {
+        if let IndexerError::CompactRangeInterrupted { cause, .. } = &error
+            && cause.retry_policy() == RetryPolicy::RetryWithBackoff
+        {
+            back_off();
+        }
+        // A compact range keeps its sent blocks at or below
+        // `error.compact_range_settled_tip()` and reads the rest.
+        restart_at_current_epoch();
+    }
     RetryPolicy::RestartFromEarliestRetained => resubscribe_from_earliest(),
     RetryPolicy::RefreshMempoolSnapshot => restart_mempool_snapshot(),
     RetryPolicy::ClientError => fix_request(),
     _ => alert_operator(),
 }
 ```
+
+`IndexerError::CompactRangeInterrupted` reports `RefreshChainEpoch` when its cause can be retried, even when the cause alone would report `RetryWithBackoff`: a range that sent blocks above its settled tip cannot safely retry the same pinned request, because that epoch can still serve a branch a reorg replaced while it is retained. Back off first when the cause asks for it. A terminal cause keeps its policy, such as `ClientError` for a broken stream contract. [Resume a range on one branch](../architecture/wallet-data-plane.md#resume-a-range-on-one-branch) gives the resume rule.
 
 The client converts known reason strings to `ErrorReason` variants and keeps
 unknown ones as `ErrorReason::Unknown(String)`. For an unknown reason, it
