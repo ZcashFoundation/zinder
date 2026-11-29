@@ -164,14 +164,28 @@ pub(crate) struct IngestRetryState {
     retryable_failures: u32,
 }
 
-/// Fetches a bounded source-chain segment with the same retry policy as
-/// single-block fetches.
+/// Preserves the last failure class when a request reaches its retry limit.
+pub(crate) struct SourceRetryFailure {
+    pub(crate) error: IngestError,
+    pub(crate) exhausted_class: Option<SourceFailureClass>,
+}
+
+impl From<IngestError> for SourceRetryFailure {
+    fn from(error: IngestError) -> Self {
+        Self {
+            error,
+            exhausted_class: None,
+        }
+    }
+}
+
+/// Fetches a bounded source-chain segment within the construction retry limit.
 pub(crate) async fn fetch_chain_segment_with_retry<Source>(
     request_timeout: Duration,
     source: &Source,
     limits: SourceChainSegmentLimits,
     retry_state: &mut IngestRetryState,
-) -> Result<SourceChainSegment, IngestError>
+) -> Result<SourceChainSegment, SourceRetryFailure>
 where
     Source: NodeSource,
 {
@@ -202,13 +216,13 @@ where
     source_outcome
 }
 
-async fn retry_source_request<RequestResult, Fut, MakeRequest>(
+pub(crate) async fn retry_source_request<RequestResult, Fut, MakeRequest>(
     operation_label: &'static str,
     operation: String,
     request_timeout: Duration,
     retry_state: &mut IngestRetryState,
     mut request: MakeRequest,
-) -> Result<RequestResult, IngestError>
+) -> Result<RequestResult, SourceRetryFailure>
 where
     MakeRequest: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<RequestResult, SourceError>>,
@@ -229,19 +243,25 @@ where
                 )
                 .increment(1);
                 if retry_state.retryable_failures > FETCH_RETRY_FAILURE_BUDGET {
-                    return Err(IngestError::SourceRetryBudgetExceeded {
-                        operation,
-                        retryable_failures: retry_state.retryable_failures,
-                        failure_budget: FETCH_RETRY_FAILURE_BUDGET,
+                    return Err(SourceRetryFailure {
+                        error: IngestError::SourceRetryBudgetExceeded {
+                            operation,
+                            retryable_failures: retry_state.retryable_failures,
+                            failure_budget: FETCH_RETRY_FAILURE_BUDGET,
+                        },
+                        exhausted_class: Some(error.upstream_classification()),
                     });
                 }
 
                 if attempt >= FETCH_RETRY_MAX_ATTEMPTS
                     || started_at.elapsed().saturating_add(next_backoff) > deadline
                 {
-                    return Err(IngestError::SourceRetryDeadlineExceeded {
-                        operation,
-                        reason: error.to_string(),
+                    return Err(SourceRetryFailure {
+                        error: IngestError::SourceRetryDeadlineExceeded {
+                            operation,
+                            reason: error.to_string(),
+                        },
+                        exhausted_class: Some(error.upstream_classification()),
                     });
                 }
 
@@ -249,7 +269,7 @@ where
                 next_backoff = next_fetch_retry_backoff(next_backoff);
                 attempt = attempt.saturating_add(1);
             }
-            Err(error) => return Err(IngestError::Source(error)),
+            Err(error) => return Err(IngestError::Source(error).into()),
         }
     }
 }
@@ -290,20 +310,20 @@ fn per_call_retry_permitted(error: &SourceError) -> bool {
 fn record_ingest_source_outcome<Response>(
     operation: &'static str,
     started_at: Instant,
-    source_outcome: &Result<Response, IngestError>,
+    source_outcome: &Result<Response, SourceRetryFailure>,
 ) {
     metrics::histogram!(
         "zinder_ingest_source_request_duration_seconds",
         "operation" => operation,
         "status" => outcome_status(source_outcome),
-        "error_class" => ingest_error_class(source_outcome.as_ref().err())
+        "error_class" => ingest_error_class(source_outcome.as_ref().err().map(|failure| &failure.error))
     )
     .record(started_at.elapsed());
     metrics::counter!(
         "zinder_ingest_source_request_total",
         "operation" => operation,
         "status" => outcome_status(source_outcome),
-        "error_class" => ingest_error_class(source_outcome.as_ref().err())
+        "error_class" => ingest_error_class(source_outcome.as_ref().err().map(|failure| &failure.error))
     )
     .increment(1);
 }

@@ -105,7 +105,7 @@ method = "cookie"
 path = "/var/run/auth-fallback/.cookie"
 ```
 
-[Node endpoint failover](../architecture/chain-ingestion.md#node-endpoint-failover) describes how each runtime uses the list.
+For first-sync failover, configure archive standbys that report `pruned: false` and agree with the primary on the network, activation table, and fixed build-tip block. See [Node endpoint failover](../architecture/chain-ingestion.md#node-endpoint-failover) for each runtime’s switch rules.
 
 `max_concurrent_requests` caps the JSON-RPC calls one process has in flight to one node endpoint. It defaults to 64 and accepts 1 to 1024. Zebra accepts 100 JSON-RPC connections by default and refuses more with HTTP 429, which Zinder reports as `NODE_RATE_LIMITED`. A call beyond the cap waits for a free slot for at most its own timeout, then fails with `NODE_UNAVAILABLE` without reaching the node. Readiness probes use a slot of their own, so a busy node does not fail readiness. When ingest and readers share one node, keep the sum of their caps below the node's connection limit:
 
