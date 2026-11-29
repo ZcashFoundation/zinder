@@ -256,6 +256,7 @@ exercises it.
 | `parity-compat` | Node-facing pull requests and nightly | Live parity against a reference lightwalletd and a pinned CBB light client, on both nodes, from binaries that `build parity binaries` compiles once |
 | `binary-archives` | Pull requests and `main` pushes that touch build inputs | Release binary archives for both platforms |
 | `build-images` | Pull requests and `main` pushes that touch images or deployment files | Deployment admission and runtime image smoke builds |
+| `edge-images` | Manual dispatch from `main` only | Builds, smoke tests, and pushes the `edge` and `edge-<commit>` runtime images, as [Releasing](releasing.md#validate-main-with-an-edge-image) describes |
 
 The `ci-pr` Rust jobs run in parallel:
 
@@ -313,11 +314,13 @@ All workflows follow these rules:
   third-party `Cargo.lock` entries, so workspace-only changes reuse it, and a
   prefix match seeds a build after a dependency bump. `binary-archives` saves
   it from `main` without workspace artifacts, and both `binary-archives` and
-  `build-images` restore it. `build-images` saves the `zinder-build-base` layer
-  cache once per platform from `main`. Both workflows run
-  `crazy-max/ghaction-github-runtime` first, because `docker buildx build`
-  reaches the Actions cache only through the `ACTIONS_*` variables it
-  exports. `release.yml` builds without either cache.
+  `build-images` and `edge-images` restore it. `build-images` saves the `zinder-build-base` layer
+  cache once per platform from `main`, and `edge-images` reads it. The
+  workflows that call `docker buildx build` directly run
+  `crazy-max/ghaction-github-runtime` first, because the command reaches the
+  Actions cache only through the `ACTIONS_*` variables it exports.
+  `edge-images` builds through `docker/build-push-action`, which passes them
+  itself. `release.yml` builds without either cache.
 - **Live and parity share one path filter.** Keep the `paths` lists in
   `live-tests.yml` and `parity-compat.yml` identical.
 - **Live and parity Cargo commands use `--locked`**, so a stale lockfile fails
