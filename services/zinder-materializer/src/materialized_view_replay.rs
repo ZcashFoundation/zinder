@@ -1048,7 +1048,7 @@ impl MaterializedViewTailer {
                 if pass.yields() {
                     return Ok(TransitionOutcome::Yielded);
                 }
-                if self.retained_branch_replaced(canonical, retained)? {
+                if Self::retained_branch_replaced(canonical, retained)? {
                     return self.recover_from_canonical_heights(
                         canonical,
                         pass,
@@ -1076,7 +1076,6 @@ impl MaterializedViewTailer {
     /// under [`Self::resume_point`], so a recovery that yielded is never
     /// replaced by the displaced event on the next pass.
     fn retained_branch_replaced(
-        &self,
         canonical: &RocksDbCanonicalSecondary,
         retained: CanonicalRetainedEvent,
     ) -> Result<bool, MaterializerError> {
@@ -1251,22 +1250,10 @@ impl MaterializedViewTailer {
         transition: &DispatchedTransition,
     ) -> Result<TransitionOutcome, MaterializerError> {
         let committed = transition.committed_range;
-        // The record is matched before any write, including the
-        // metadata-only completion of a transition with no heights left.
+        // Match the record before any write, a metadata-only one included.
         let resume = self.resume_point(canonical, transition)?;
         if committed.start > committed.end {
-            let written = self.dispatch_page(
-                pass,
-                transition,
-                committed,
-                &HashMap::new(),
-                ChainEventWriteProgress::Complete,
-            )?;
-            return Ok(if written {
-                TransitionOutcome::Completed
-            } else {
-                TransitionOutcome::Yielded
-            });
+            return self.complete_without_heights(pass, transition);
         }
         // A revert applies on the first page, so a reverting transition
         // dispatches that page before it may wait.
@@ -1284,9 +1271,7 @@ impl MaterializedViewTailer {
                 >= PREVOUT_CACHE_WARMUP_MIN_REMAINING_BLOCKS
             && let Some(below) = resume.start.value().checked_sub(1)
             && !hydrator.warm_prevout_cache(BlockHeight::new(below), &mut || {
-                if pass.status_persist_is_due() {
-                    self.persist_status(canonical, pass.budget.applied_state);
-                }
+                self.persist_status_when_due(canonical, pass);
                 pass.warm_up_window()
             })?
         {
@@ -1336,9 +1321,7 @@ impl MaterializedViewTailer {
                 return Ok(TransitionOutcome::Yielded);
             }
             self.record_replay_progress(page.end, transition.chain_epoch.visible_tip_height);
-            if pass.status_persist_is_due() {
-                self.persist_status(canonical, pass.budget.applied_state);
-            }
+            self.persist_status_when_due(canonical, pass);
             next_height = page.end.next().ok_or_else(|| {
                 MaterializerError::MaterializedViewDispatch(
                     "materialized-view replay height overflow".to_owned(),
@@ -1347,6 +1330,27 @@ impl MaterializedViewTailer {
             first_page = false;
         }
         Ok(TransitionOutcome::Completed)
+    }
+
+    /// Completes a transition with no heights left in one metadata-only
+    /// write, or yields when admission closed before it.
+    fn complete_without_heights(
+        &self,
+        pass: &mut ReplayPass,
+        transition: &DispatchedTransition,
+    ) -> Result<TransitionOutcome, MaterializerError> {
+        let written = self.dispatch_page(
+            pass,
+            transition,
+            transition.committed_range,
+            &HashMap::new(),
+            ChainEventWriteProgress::Complete,
+        )?;
+        Ok(if written {
+            TransitionOutcome::Completed
+        } else {
+            TransitionOutcome::Yielded
+        })
     }
 
     /// Returns where `transition` starts given the transition record.
@@ -1423,6 +1427,10 @@ impl MaterializedViewTailer {
 
     /// Writes one page, or nothing when admission closed while the page
     /// waited for the write lock; returns whether it wrote.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the pass rechecks admission under the write lock for this page"
+    )]
     fn dispatch_page(
         &self,
         pass: &mut ReplayPass,
@@ -1556,6 +1564,17 @@ impl MaterializedViewTailer {
             progress_height,
             canonical_tip,
         );
+    }
+
+    /// Persists the status when the pass's status cadence is due.
+    fn persist_status_when_due(
+        &self,
+        canonical: &RocksDbCanonicalSecondary,
+        pass: &mut ReplayPass,
+    ) {
+        if pass.status_persist_is_due() {
+            self.persist_status(canonical, pass.budget.applied_state);
+        }
     }
 
     /// Persists the materialized-view plane's status into the shared materialized-view store.

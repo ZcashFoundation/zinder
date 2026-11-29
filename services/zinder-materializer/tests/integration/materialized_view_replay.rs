@@ -1303,11 +1303,12 @@ fn delete_consumer_row(
     Ok(())
 }
 
+/// Rows by column family, each keyed by its stored key.
+type RowsByColumnFamily = BTreeMap<&'static str, BTreeMap<Vec<u8>, Vec<u8>>>;
+
 /// Every row of every block-derived view: the reorg-incident log follows its
 /// own event cursor and records the reorg whatever block replay does.
-fn all_view_rows(
-    view: &MaterializedViewStore,
-) -> Result<BTreeMap<&'static str, BTreeMap<Vec<u8>, Vec<u8>>>, Box<dyn Error>> {
+fn all_view_rows(view: &MaterializedViewStore) -> Result<RowsByColumnFamily, Box<dyn Error>> {
     let mut rows = BTreeMap::new();
     for definition in bundled_materialized_view_consumer_definitions() {
         if definition.schema.name == REORG_INCIDENTS_CONSUMER_NAME {
