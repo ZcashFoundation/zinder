@@ -133,6 +133,24 @@ pub enum RocksDbWalletError {
         /// Rejected store path.
         path: PathBuf,
     },
+    /// A READY open encountered a store that covers only a settled prefix.
+    #[error(
+        "wallet RocksDB store {path} is FENCED at settled height {fence_height} and does not cover the canonical tip; advance it to a canonical READY fence before serving or following"
+    )]
+    StoreFenced {
+        /// Rejected store path.
+        path: PathBuf,
+        /// Last canonical height the store projects.
+        fence_height: u32,
+    },
+    /// The canonical store no longer attests a wallet's recorded settled fence.
+    #[error(
+        "canonical settled prefix through height {fence_height} differs from the wallet's recorded fence; the canonical store was rebuilt or replaced, so rebuild the wallet"
+    )]
+    SettledFenceMismatch {
+        /// Height of the wallet's recorded fence.
+        fence_height: u32,
+    },
     /// The admitted store belongs to a different network.
     #[error("wallet RocksDB network mismatch; expected {expected:?}, observed {observed:?}")]
     NetworkMismatch {

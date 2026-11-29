@@ -1,0 +1,558 @@
+//! Wallet builds pinned to an authenticated settled canonical prefix.
+
+use std::path::Path;
+
+use tempfile::TempDir;
+use zinder_core::{
+    BlockHeight, BlockId, CanonicalBlockFacts, CommitmentTreeCheckpoint, CommitmentTreeFrontiers,
+    Network, TransactionId, TransparentAddressScriptHash, TransparentInputFact,
+    TransparentOutPoint, TransparentOutputFact, UnixTimestampMillis,
+};
+use zinder_store::{
+    CanonicalBaselinePublication, CanonicalLiveAppend, CanonicalReorgPolicy,
+    CanonicalStoreBuildPlan, CanonicalStoreError, CanonicalStoreRequirements, RawBlobRetention,
+    RocksDbCanonicalBuilder, RocksDbCanonicalSecondary, RocksDbCanonicalStore,
+    RocksDbResourceBudget,
+};
+use zinder_wallet_projection::{
+    WalletProjectionBuildLeaseRequest, WalletProjectionBuildOwner, WalletSettledFence,
+};
+use zinder_wallet_rocksdb::{
+    RocksDbWalletBuildOptions, RocksDbWalletBuildStore, RocksDbWalletError,
+    RocksDbWalletFencedStore, RocksDbWalletSecondary, RocksDbWalletStore,
+    WalletBuildLeaseHeartbeat, WalletBuildLeasePhase, WalletProjectionBuildLeaseExecution,
+    authenticate_settled_fence, build_wallet_at_settled_fence,
+    build_wallet_at_settled_fence_with_lease_and_heartbeat, build_wallet_from_canonical,
+    build_wallet_from_canonical_with_lease_and_heartbeat,
+    validate_wallet_projection_pre_promotion_fence,
+};
+
+use super::fixed_tip_build::{
+    block_facts, block_id, canonical_build_block, inactive_upgrade_activations, transaction_facts,
+};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+const REORG_WINDOW_BLOCKS: u32 = 2;
+
+/// Deterministic chain with transparent outputs and cross-block spends.
+///
+/// Block `h` pays two coinbase outputs and, from height 3, spends the first
+/// coinbase output of block `h - 2`, so every fence has spends of outputs
+/// created on both sides of it. `branch` changes every hash and transaction
+/// identity from `first_branch_height` upward.
+fn chain(length: u32, branch: u8, first_branch_height: u32) -> Vec<CanonicalBlockFacts> {
+    let address_a = TransparentAddressScriptHash::from_bytes([0xa1; 32]);
+    let address_b = TransparentAddressScriptHash::from_bytes([0xb2; 32]);
+    let address_c = TransparentAddressScriptHash::from_bytes([0xc3; 32]);
+    let tag = |height: u32| {
+        if height >= first_branch_height {
+            branch
+        } else {
+            0
+        }
+    };
+    let block_hash = |height: u32| -> [u8; 32] {
+        let mut hash = [tag(height); 32];
+        hash[..4].copy_from_slice(&height.to_be_bytes());
+        hash[4] = 0xbb;
+        hash
+    };
+    let coinbase_id = |height: u32| -> TransactionId {
+        let mut id = [tag(height); 32];
+        id[..4].copy_from_slice(&height.to_be_bytes());
+        id[4] = 0xcb;
+        TransactionId::from_bytes(id)
+    };
+    let spend_id = |height: u32| -> TransactionId {
+        let mut id = [tag(height); 32];
+        id[..4].copy_from_slice(&height.to_be_bytes());
+        id[4] = 0x5d;
+        TransactionId::from_bytes(id)
+    };
+    (1..=length)
+        .map(|height| {
+            let parent = if height == 1 {
+                Network::ZcashRegtest.genesis_hash().as_bytes()
+            } else {
+                block_hash(height - 1)
+            };
+            let (first, second) = if height % 2 == 0 {
+                (address_a, address_b)
+            } else {
+                (address_b, address_a)
+            };
+            let output_zat = u64::from(height) * 10;
+            let mut transactions = vec![transaction_facts(
+                coinbase_id(height),
+                true,
+                vec![TransparentInputFact::new(
+                    0,
+                    TransparentOutPoint::COINBASE_SENTINEL,
+                )],
+                vec![
+                    TransparentOutputFact::new(0, output_zat, [0x51], first),
+                    TransparentOutputFact::new(1, output_zat + 1, [0x52], second),
+                ],
+            )];
+            if height >= 3 {
+                transactions.push(transaction_facts(
+                    spend_id(height),
+                    false,
+                    vec![TransparentInputFact::new(
+                        0,
+                        TransparentOutPoint::new(coinbase_id(height - 2), 0),
+                    )],
+                    vec![TransparentOutputFact::new(
+                        0,
+                        output_zat - 1,
+                        [0x53],
+                        address_c,
+                    )],
+                ));
+            }
+            block_facts(height, parent, block_hash(height), transactions)
+        })
+        .collect()
+}
+
+/// Constructs a READY canonical store at the last block, whose settled tip
+/// is that block.
+fn construct_canonical(
+    path: &Path,
+    blocks: &[CanonicalBlockFacts],
+) -> Result<RocksDbCanonicalStore, Box<dyn std::error::Error>> {
+    let activations = inactive_upgrade_activations()?;
+    let tip = blocks
+        .last()
+        .map(block_id)
+        .ok_or("chain must not be empty")?;
+    let build_plan = CanonicalStoreBuildPlan::complete(
+        &activations,
+        0,
+        tip,
+        RawBlobRetention::All,
+        CanonicalReorgPolicy::new(REORG_WINDOW_BLOCKS)?,
+    )?;
+    let mut builder = RocksDbCanonicalBuilder::create_fresh(
+        path,
+        build_plan,
+        RocksDbResourceBudget::for_local_tests(),
+    )?;
+    let last_index = blocks.len() - 1;
+    builder.bulk_load_blocks(
+        &activations,
+        blocks.iter().enumerate().map(|(index, facts)| {
+            Ok::<_, std::io::Error>(canonical_build_block(facts.clone(), index == last_index))
+        }),
+    )?;
+    builder.load_subtree_roots(std::iter::empty())?;
+    builder.confirm_source_tip_checkpoint(&CommitmentTreeCheckpoint::new(
+        tip,
+        tip.height.value(),
+        CommitmentTreeFrontiers::default(),
+    ))?;
+    let validated = builder.prepare_cold_certified_publication()?;
+    let publication = validated.prepare_baseline(CanonicalBaselinePublication::new(
+        tip,
+        UnixTimestampMillis::new(1_750_000_000_000),
+    ))?;
+    Ok(validated.publish_baseline(publication)?)
+}
+
+/// Appends `blocks` to a READY canonical store one live commit at a time.
+fn append_blocks(
+    mut canonical: RocksDbCanonicalStore,
+    blocks: &[CanonicalBlockFacts],
+) -> Result<RocksDbCanonicalStore, Box<dyn std::error::Error>> {
+    let activations = inactive_upgrade_activations()?;
+    for (offset, facts) in blocks.iter().enumerate() {
+        let fence = canonical.event_fence();
+        let (next, _) = canonical.commit_live_append(
+            CanonicalLiveAppend::new(
+                fence,
+                canonical_build_block(facts.clone(), true),
+                Vec::new(),
+                fence.visible_tip(),
+                UnixTimestampMillis::new(1_750_000_000_001 + u64::try_from(offset)?),
+            ),
+            &activations,
+        )?;
+        canonical = next;
+    }
+    Ok(canonical)
+}
+
+/// Canonical store built through block 6 and followed through block 10, so
+/// its two-block reorg window settles it through block 9.
+fn followed_canonical(
+    temporary: &TempDir,
+    name: &str,
+    branch: u8,
+    first_branch_height: u32,
+) -> Result<RocksDbCanonicalStore, Box<dyn std::error::Error>> {
+    let blocks = chain(10, branch, first_branch_height);
+    let canonical = construct_canonical(&temporary.path().join(name), &blocks[..6])?;
+    let canonical = append_blocks(canonical, &blocks[6..])?;
+    assert_eq!(canonical.ready_evidence().visible_tip, block_id(&blocks[9]));
+    assert_eq!(
+        canonical.sequence_checkpoint().through(),
+        block_id(&blocks[8])
+    );
+    Ok(canonical)
+}
+
+fn open_secondary(
+    temporary: &TempDir,
+    primary: &str,
+    secondary: &str,
+) -> Result<RocksDbCanonicalSecondary, Box<dyn std::error::Error>> {
+    Ok(RocksDbCanonicalSecondary::open_ready(
+        temporary.path().join(primary),
+        temporary.path().join(secondary),
+        &inactive_upgrade_activations()?,
+        CanonicalStoreRequirements::for_blob_retention(RawBlobRetention::All),
+        CanonicalReorgPolicy::new(REORG_WINDOW_BLOCKS)?,
+        RocksDbResourceBudget::for_local_tests(),
+    )?)
+}
+
+fn options() -> RocksDbWalletBuildOptions {
+    RocksDbWalletBuildOptions {
+        supported_reorg_depth: REORG_WINDOW_BLOCKS,
+        ..RocksDbWalletBuildOptions::for_local_tests()
+    }
+}
+
+fn serial_options() -> RocksDbWalletBuildOptions {
+    RocksDbWalletBuildOptions {
+        accumulator_hashing_workers: std::num::NonZeroU32::MIN,
+        ..options()
+    }
+}
+
+#[test]
+fn a_settled_prefix_build_equals_a_complete_build_of_the_truncated_chain() -> TestResult {
+    let temporary = TempDir::new()?;
+    let canonical = followed_canonical(&temporary, "canonical", 0, u32::MAX)?;
+    let blocks = chain(10, 0, u32::MAX);
+    for fence_height in [1_u32, 3, 6, 9] {
+        let truncated = construct_canonical(
+            &temporary
+                .path()
+                .join(format!("canonical-through-{fence_height}")),
+            &blocks[..usize::try_from(fence_height)?],
+        )?;
+        let reference = build_wallet_from_canonical(
+            &truncated,
+            temporary
+                .path()
+                .join(format!("wallet-reference-{fence_height}")),
+            options(),
+        )?;
+        for (label, build_options) in [("parallel", options()), ("serial", serial_options())] {
+            let fenced = build_wallet_at_settled_fence(
+                &canonical,
+                temporary
+                    .path()
+                    .join(format!("wallet-fenced-{label}-{fence_height}")),
+                build_options,
+                BlockHeight::new(fence_height),
+            )?;
+            let report = &fenced.report;
+            assert_eq!(report.fence.through(), reference.report.source_position.tip);
+            assert_eq!(
+                report.fence.sequence_digest(),
+                reference.report.source_sequence_digest
+            );
+            assert_eq!(report.projection_digest, reference.report.projection_digest);
+            assert_eq!(report.row_counts, reference.report.row_counts);
+            assert_eq!(report.utxo_summary, reference.report.utxo_summary);
+            assert_eq!(report.row_counts.reorg_undo_count, 0);
+            assert_eq!(report.scanned_block_count, u64::from(fence_height));
+            assert_eq!(fenced.store.fence(), report.fence);
+            assert_eq!(
+                fenced.store.fenced_evidence().projection_accumulator,
+                reference.report.projection_accumulator
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_fence_above_the_canonical_settled_tip_is_refused_before_any_wallet_state_exists() -> TestResult
+{
+    let temporary = TempDir::new()?;
+    let canonical = followed_canonical(&temporary, "canonical", 0, u32::MAX)?;
+    let wallet_path = temporary.path().join("wallet");
+    // Block 10 is visible but unsettled under the two-block reorg window.
+    for unsettled in [10_u32, 11] {
+        assert!(matches!(
+            build_wallet_at_settled_fence(
+                &canonical,
+                &wallet_path,
+                options(),
+                BlockHeight::new(unsettled),
+            ),
+            Err(RocksDbWalletError::CanonicalReplay {
+                source: CanonicalStoreError::SettledPrefixUnavailable { .. }
+            })
+        ));
+    }
+    assert!(!wallet_path.exists());
+    Ok(())
+}
+
+#[test]
+fn every_open_reverifies_the_recorded_fence_against_the_canonical_settled_prefix() -> TestResult {
+    let temporary = TempDir::new()?;
+    let canonical = followed_canonical(&temporary, "canonical", 0, u32::MAX)?;
+    let wallet_path = temporary.path().join("wallet");
+    let built =
+        build_wallet_at_settled_fence(&canonical, &wallet_path, options(), BlockHeight::new(5))?;
+    let fence = built.store.fence();
+    drop(built);
+
+    // The canonical tip and settled tip keep advancing; the fence still holds.
+    let more = chain(12, 0, u32::MAX);
+    let canonical = append_blocks(canonical, &more[10..])?;
+    assert_eq!(canonical.sequence_checkpoint().through().height.value(), 11);
+    let reopened = RocksDbWalletFencedStore::open(
+        &wallet_path,
+        Network::ZcashRegtest,
+        RocksDbResourceBudget::for_local_tests(),
+        &canonical,
+    )?;
+    assert_eq!(reopened.fence(), fence);
+    drop(reopened);
+    let secondary = open_secondary(&temporary, "canonical", "canonical-secondary")?;
+    drop(RocksDbWalletFencedStore::open(
+        &wallet_path,
+        Network::ZcashRegtest,
+        RocksDbResourceBudget::for_local_tests(),
+        &secondary,
+    )?);
+
+    // A canonical history that differs at or below the fence is refused, as
+    // is one that has not settled through the fence.
+    let rebuilt = followed_canonical(&temporary, "canonical-rebuilt", 0x7e, 4)?;
+    let short = construct_canonical(&temporary.path().join("canonical-short"), &more[..4])?;
+    for other in [&rebuilt, &short] {
+        assert!(matches!(
+            RocksDbWalletFencedStore::open(
+                &wallet_path,
+                Network::ZcashRegtest,
+                RocksDbResourceBudget::for_local_tests(),
+                other,
+            ),
+            Err(RocksDbWalletError::SettledFenceMismatch { fence_height: 5 })
+        ));
+    }
+
+    // A canonical history that differs only above the fence still attests it.
+    let diverged_above = followed_canonical(&temporary, "canonical-diverged-above", 0x6d, 6)?;
+    drop(RocksDbWalletFencedStore::open(
+        &wallet_path,
+        Network::ZcashRegtest,
+        RocksDbResourceBudget::for_local_tests(),
+        &diverged_above,
+    )?);
+    Ok(())
+}
+
+#[test]
+fn a_fenced_store_is_never_served_followed_or_discarded_as_unpublished() -> TestResult {
+    let temporary = TempDir::new()?;
+    let canonical = followed_canonical(&temporary, "canonical", 0, u32::MAX)?;
+    let wallet_path = temporary.path().join("wallet");
+    let reference =
+        build_wallet_from_canonical(&canonical, temporary.path().join("wallet-ready"), options())?;
+    drop(build_wallet_at_settled_fence(
+        &canonical,
+        &wallet_path,
+        options(),
+        BlockHeight::new(8),
+    )?);
+
+    assert!(matches!(
+        RocksDbWalletStore::open_ready_for_following(
+            &wallet_path,
+            Network::ZcashRegtest,
+            RocksDbResourceBudget::for_local_tests(),
+        ),
+        Err(RocksDbWalletError::StoreFenced {
+            fence_height: 8,
+            ..
+        })
+    ));
+    assert!(matches!(
+        RocksDbWalletStore::open_ready(
+            &wallet_path,
+            Network::ZcashRegtest,
+            reference.report.canonical_source_identity(),
+            RocksDbResourceBudget::for_local_tests(),
+        ),
+        Err(RocksDbWalletError::StoreFenced {
+            fence_height: 8,
+            ..
+        })
+    ));
+    assert!(
+        RocksDbWalletSecondary::open_ready(
+            &wallet_path,
+            temporary.path().join("wallet-secondary"),
+            Network::ZcashRegtest,
+            RocksDbResourceBudget::for_local_tests(),
+        )
+        .is_err()
+    );
+    assert!(matches!(
+        RocksDbWalletBuildStore::open(
+            &wallet_path,
+            Network::ZcashRegtest,
+            RocksDbResourceBudget::for_local_tests(),
+        ),
+        Err(RocksDbWalletError::StoreNotReady { .. })
+    ));
+    Ok(())
+}
+
+fn settled_fence_execution(fence: WalletSettledFence) -> WalletProjectionBuildLeaseExecution {
+    WalletProjectionBuildLeaseExecution::new(
+        WalletProjectionBuildLeaseRequest::for_settled_fence(
+            WalletProjectionBuildOwner::from_bytes([0x91; 16]),
+            fence,
+            UnixTimestampMillis::new(u64::MAX),
+        ),
+        UnixTimestampMillis::new(0),
+    )
+}
+
+#[test]
+fn promotion_passes_a_canonical_tip_that_advanced_and_refuses_a_changed_settled_prefix()
+-> TestResult {
+    let temporary = TempDir::new()?;
+    let canonical = followed_canonical(&temporary, "canonical", 0, u32::MAX)?;
+    let pinned = open_secondary(&temporary, "canonical", "canonical-secondary-pinned")?;
+    let fence = authenticate_settled_fence(&pinned, BlockHeight::new(6))?;
+
+    // The writer advances while the build runs from a secondary pinned at
+    // the old tip. A caught-up view at promotion still attests the fence.
+    let more = chain(12, 0, u32::MAX);
+    let mut writer = Some(canonical);
+    let mut advanced_view = None;
+    let fenced = build_wallet_at_settled_fence_with_lease_and_heartbeat(
+        &pinned,
+        temporary.path().join("wallet-advanced"),
+        options(),
+        settled_fence_execution(fence),
+        &mut |phase, lease| {
+            if phase == WalletBuildLeasePhase::BeforePromotion {
+                let canonical = writer
+                    .take()
+                    .ok_or(RocksDbWalletError::ProjectionBuildCancelled)?;
+                drop(
+                    append_blocks(canonical, &more[10..])
+                        .map_err(|_| RocksDbWalletError::ProjectionBuildCancelled)?,
+                );
+                let view = open_secondary(&temporary, "canonical", "canonical-secondary-promotion")
+                    .map_err(|_| RocksDbWalletError::ProjectionBuildCancelled)?;
+                assert_eq!(view.ready_evidence().visible_tip.height.value(), 12);
+                validate_wallet_projection_pre_promotion_fence(&view, lease)?;
+                advanced_view = Some(view);
+            }
+            Ok(WalletBuildLeaseHeartbeat::at(UnixTimestampMillis::new(1)))
+        },
+    )?;
+    assert_eq!(fenced.store.fence(), fence);
+    let advanced_view = advanced_view.ok_or("promotion heartbeat must run")?;
+    // The same advanced view would refuse a lease pinned to the old visible tip.
+    assert_ne!(
+        advanced_view.ready_evidence().visible_tip,
+        pinned.ready_evidence().visible_tip
+    );
+
+    // A rebuilt canonical history at promotion fails the build closed.
+    let rebuilt = followed_canonical(&temporary, "canonical-rebuilt", 0x7e, 2)?;
+    let refused_path = temporary.path().join("wallet-refused");
+    let refused = build_wallet_at_settled_fence_with_lease_and_heartbeat(
+        &pinned,
+        &refused_path,
+        options(),
+        settled_fence_execution(fence),
+        &mut |phase, lease| {
+            if phase == WalletBuildLeasePhase::BeforePromotion {
+                validate_wallet_projection_pre_promotion_fence(&rebuilt, lease)?;
+            }
+            Ok(WalletBuildLeaseHeartbeat::at(UnixTimestampMillis::new(1)))
+        },
+    );
+    assert!(matches!(
+        refused,
+        Err(RocksDbWalletError::SettledFenceMismatch { fence_height: 6 })
+    ));
+    // Nothing was published, and the lease was released for discard.
+    RocksDbWalletBuildStore::open(
+        &refused_path,
+        Network::ZcashRegtest,
+        RocksDbResourceBudget::for_local_tests(),
+    )?
+    .discard_unpublished(
+        WalletProjectionBuildOwner::from_bytes([0x91; 16]),
+        UnixTimestampMillis::new(2),
+    )?;
+    assert!(!refused_path.exists());
+    Ok(())
+}
+
+#[test]
+fn a_lease_whose_anchor_differs_from_the_build_kind_or_the_canonical_prefix_is_refused()
+-> TestResult {
+    let temporary = TempDir::new()?;
+    let canonical = followed_canonical(&temporary, "canonical", 0, u32::MAX)?;
+    let fence = authenticate_settled_fence(&canonical, BlockHeight::new(6))?;
+    let accept = &mut |_: WalletBuildLeasePhase, _| {
+        Ok(WalletBuildLeaseHeartbeat::at(UnixTimestampMillis::new(1)))
+    };
+
+    // A settled-fence lease cannot drive a READY build.
+    let ready_path = temporary.path().join("wallet-ready");
+    assert!(matches!(
+        build_wallet_from_canonical_with_lease_and_heartbeat(
+            &canonical,
+            &ready_path,
+            options(),
+            settled_fence_execution(fence),
+            accept,
+        ),
+        Err(RocksDbWalletError::WalletProjectionBuildLeaseCanonicalAnchorMismatch { .. })
+    ));
+    assert!(!ready_path.exists());
+
+    // A fence the canonical store does not attest is refused before any
+    // wallet state exists.
+    let other = followed_canonical(&temporary, "canonical-other", 0x7e, 3)?;
+    let foreign_fence = authenticate_settled_fence(&other, BlockHeight::new(6))?;
+    let fenced_path = temporary.path().join("wallet-fenced");
+    for unattested in [
+        foreign_fence,
+        WalletSettledFence::new(
+            BlockId::new(BlockHeight::new(6), fence.through().hash),
+            foreign_fence.sequence_digest(),
+        ),
+    ] {
+        assert!(matches!(
+            build_wallet_at_settled_fence_with_lease_and_heartbeat(
+                &canonical,
+                &fenced_path,
+                options(),
+                settled_fence_execution(unattested),
+                accept,
+            ),
+            Err(RocksDbWalletError::SettledFenceMismatch { fence_height: 6 })
+        ));
+        assert!(!fenced_path.exists());
+    }
+    Ok(())
+}

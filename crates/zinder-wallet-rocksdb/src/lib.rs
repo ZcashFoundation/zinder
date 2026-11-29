@@ -12,6 +12,7 @@ mod accumulator_hashing;
 mod build;
 mod build_lock;
 mod error;
+mod fenced;
 mod projection_load;
 mod secondary;
 mod store;
@@ -19,15 +20,18 @@ mod transition;
 
 pub use build::{
     MAX_ACCUMULATOR_HASHING_WORKERS, RocksDbWalletBuildOptions, RocksDbWalletBuildOutcome,
-    RocksDbWalletBuildReport, WalletBuildLeaseHeartbeat, WalletBuildLeasePhase,
-    WalletBuildPhaseDurations, WalletBuildStageDuration, WalletColdReopenPhaseDurations,
-    WalletColdValidationPhaseDurations, WalletProjectionBuildLeaseExecution,
-    WalletProjectionReplaySource, WalletSecondaryRowDerivationPhaseDurations,
-    WalletSstWriteDurations, build_wallet_from_canonical, build_wallet_from_canonical_with_lease,
-    build_wallet_from_canonical_with_lease_and_heartbeat,
-    validate_wallet_projection_pre_promotion_fence,
+    RocksDbWalletBuildReport, RocksDbWalletFencedBuildOutcome, RocksDbWalletFencedBuildReport,
+    WalletBuildLeaseHeartbeat, WalletBuildLeasePhase, WalletBuildPhaseDurations,
+    WalletBuildStageDuration, WalletColdReopenPhaseDurations, WalletColdValidationPhaseDurations,
+    WalletProjectionBuildLeaseExecution, WalletProjectionReplaySource,
+    WalletSecondaryRowDerivationPhaseDurations, WalletSstWriteDurations,
+    authenticate_settled_fence, build_wallet_at_settled_fence,
+    build_wallet_at_settled_fence_with_lease_and_heartbeat, build_wallet_from_canonical,
+    build_wallet_from_canonical_with_lease, build_wallet_from_canonical_with_lease_and_heartbeat,
+    validate_wallet_projection_pre_promotion_fence, validate_wallet_settled_fence,
 };
 pub use error::RocksDbWalletError;
+pub use fenced::RocksDbWalletFencedStore;
 pub use projection_load::address_transaction_sort_memory_bytes;
 pub use secondary::{RocksDbWalletSecondary, WalletSecondaryCatchupOutcome};
 pub use store::{

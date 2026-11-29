@@ -1699,7 +1699,7 @@ mod tests {
     #[test]
     fn restore_refuses_an_unsupported_schema_backup_before_copying_its_payload()
     -> Result<(), Box<dyn std::error::Error>> {
-        for unsupported_schema in [1_u16, 3_u16] {
+        for unsupported_schema in [2_u16, 4_u16] {
             let temporary = TempDir::new()?;
             let archive = temporary.path().join("backup");
             let expected =
@@ -1730,7 +1730,7 @@ mod tests {
     #[test]
     fn verification_refuses_an_unsupported_schema_backup_before_walking_its_payload()
     -> Result<(), Box<dyn std::error::Error>> {
-        for unsupported_schema in [1_u16, 3_u16] {
+        for unsupported_schema in [2_u16, 4_u16] {
             let temporary = TempDir::new()?;
             let archive = temporary.path().join("backup");
             let expected =
