@@ -30,8 +30,8 @@ producer_lifecycle_report_format_version="$(sed -n \
 producer_segmented_report_format_version="$(sed -n \
   's/^pub const POSTGRES_SEGMENTED_REPORT_FORMAT_VERSION: u32 = \([0-9][0-9]*\);$/\1/p' \
   "$repository_root/services/zinder-bench/src/report.rs")"
-[[ "$producer_segmented_report_format_version" == "4" ]] ||
-  fail "postgres-segmented-storage producer report format version must be v4"
+[[ "$producer_segmented_report_format_version" == "5" ]] ||
+  fail "postgres-segmented-storage producer report format version must be v5"
 grep -Fq ".report_format_version == $producer_segmented_report_format_version" \
   "$validator" ||
   fail "$(basename "$validator") does not require segmented report format $producer_segmented_report_format_version"
@@ -1364,7 +1364,7 @@ cat >"$segmented_valid_report" <<'JSON'
 {
   "contract_identity": "benchmark-report",
   "measurement_kind": "postgres-segmented-storage",
-  "report_format_version": 4,
+  "report_format_version": 5,
   "storage_candidate": {
     "id": "postgres-segmented-storage",
     "canonical_engine": "postgres",
@@ -1448,7 +1448,15 @@ cat >"$segmented_valid_report" <<'JSON'
   },
   "tip_follow": {
     "uncontended_commit_latencies_ms": { "sample_count": 2, "max_ms": 8.0 },
-    "contended_commit_latencies_ms": { "sample_count": 2, "max_ms": 12.0 }
+    "contended_commit_latencies_ms": { "sample_count": 2, "max_ms": 12.0 },
+    "uncontended_slowest_commits": [
+      { "height": 8, "total_ms": 8.0, "mempool_admission_ms": 1.0, "wallet_staging_ms": 0.5, "seal_preparation_ms": 0.5, "block_transaction_ms": 6.0, "seal_write_ms": 0.5, "sealed": true },
+      { "height": 7, "total_ms": 6.0, "mempool_admission_ms": 1.0, "wallet_staging_ms": 0.5, "seal_preparation_ms": 0.0, "block_transaction_ms": 4.0, "seal_write_ms": 0.0, "sealed": false }
+    ],
+    "contended_slowest_commits": [
+      { "height": 10, "total_ms": 12.0, "mempool_admission_ms": 1.0, "wallet_staging_ms": 0.5, "seal_preparation_ms": 0.0, "block_transaction_ms": 10.0, "seal_write_ms": 0.0, "sealed": false },
+      { "height": 9, "total_ms": 9.0, "mempool_admission_ms": 1.0, "wallet_staging_ms": 0.5, "seal_preparation_ms": 0.0, "block_transaction_ms": 7.0, "seal_write_ms": 0.0, "sealed": false }
+    ]
   },
   "reader_workload": {
     "ready_workers": 4,
@@ -1657,10 +1665,21 @@ expect_segmented_rejected session-pooling '.pooler_settings.pool_mode = "session
 expect_segmented_rejected direct-readers-with-pooler '.configuration.reader_mode = "direct" | .runtime_evidence.pooler_cpu_limit_cores = null | .runtime_evidence.pooler_memory_limit_bytes = null | .runtime_evidence.client_cpu_limit_cores = 2.0 | .runtime_evidence.client_memory_limit_bytes = 8589934592'
 expect_segmented_rejected p99-flag-without-samples '.adr0004_gate_evaluation.tip_commit_p99_distinct_from_max = true'
 expect_segmented_rejected wrong-commit-statistic '.adr0004_gate_evaluation.tip_commit_gate_statistic = "p99-ms"'
+expect_segmented_rejected slowest-commit-below-phase-max '.tip_follow.contended_slowest_commits[0].total_ms = 11.0 | .tip_follow.contended_slowest_commits[0].block_transaction_ms = 9.0'
+expect_segmented_rejected slowest-commits-truncated '.tip_follow.uncontended_slowest_commits |= .[0:1]'
+expect_segmented_rejected slowest-commits-unordered '.tip_follow.contended_slowest_commits |= reverse'
+expect_segmented_rejected commit-operations-exceed-total '.tip_follow.uncontended_slowest_commits[0].block_transaction_ms = 8.0'
+expect_segmented_rejected seal-write-without-seal '.tip_follow.uncontended_slowest_commits[1].seal_write_ms = 0.1'
 expect_segmented_rejected malformed-baseline-digest '.baseline_reports.rocksdb_build_report_sha256 = "abc"'
 
+# A phase with at least five commits lists its five slowest, slowest first.
+timed_commits_jq='
+  def timed_commit($height; $total):
+    {height: $height, total_ms: $total, mempool_admission_ms: 1.0, wallet_staging_ms: 0.5,
+     seal_preparation_ms: 0.0, block_transaction_ms: ($total - 2.0), seal_write_ms: 0.0, sealed: false};
+  def slowest_of($first_height; $max): [range(5) as $i | timed_commit($first_height + $i; $max - $i)];'
 segmented_attach_report="$scratch_directory/segmented-attach.json"
-jq '
+jq "$timed_commits_jq"'
   .configuration.run_kind = "attach"
   | .configuration.bulk_block_count = 0
   | .configuration.tip_follow_block_count = 200
@@ -1695,6 +1714,8 @@ jq '
   | .configuration.concurrent_readers = 4
   | .tip_follow.uncontended_commit_latencies_ms.sample_count = 100
   | .tip_follow.contended_commit_latencies_ms.sample_count = 100
+  | .tip_follow.uncontended_slowest_commits = slowest_of(11; 8.0)
+  | .tip_follow.contended_slowest_commits = slowest_of(111; 12.0)
   | .adr0004_gate_evaluation.tip_commit_p99_distinct_from_max = true
 ' "$segmented_valid_report" >"$segmented_attach_report"
 "$validator" --segmented-report "$segmented_attach_report" >/dev/null ||
@@ -1731,8 +1752,10 @@ jq '
   | .runtime_evidence |= (.pooler_cpu_limit_cores = null | .pooler_memory_limit_bytes = null)
   | .provenance.runner |= (.cpu_limit_cores = 13.5 | .memory_limit_bytes = 25232932864)
   | .timings.tip_prepare_seconds = 0
-  | .tip_follow.uncontended_commit_latencies_ms.sample_count = 0
-  | .tip_follow.contended_commit_latencies_ms.sample_count = 0
+  | .tip_follow.uncontended_commit_latencies_ms |= (.sample_count = 0 | .max_ms = 0)
+  | .tip_follow.contended_commit_latencies_ms |= (.sample_count = 0 | .max_ms = 0)
+  | .tip_follow.uncontended_slowest_commits = []
+  | .tip_follow.contended_slowest_commits = []
   | .adr0004_gate_evaluation.tip_commit_latency_under_2s = null
   | .build_comparison.rocksdb_canonical_seconds = 0.5
   | .build_comparison.rocksdb_wallet_seconds = 0.3
@@ -1904,6 +1927,7 @@ write_postgres_version() {
       | .attached_build.build_fixture_manifest_sha256 = \$digest
       | .range_streaming.end_height = 10
       | .tip_follow.contended_commit_latencies_ms.max_ms = (12.0 + ${trial_id##*-0})
+      | .tip_follow.contended_slowest_commits[0] |= (.total_ms = (12.0 + ${trial_id##*-0}) | .block_transaction_ms = (10.0 + ${trial_id##*-0}))
       | if \$mode == \"pooled\" then
           .runtime_evidence.pooler_image_reference = \$pooler_image
         else

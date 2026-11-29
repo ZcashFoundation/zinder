@@ -29,6 +29,20 @@ validate_segmented_report() {
     def ratio_of($ratio; $numerator; $denominator):
       $ratio == null
       or ($denominator != null and $denominator > 0 and close_to($ratio; $numerator / $denominator));
+    def slowest_commits_consistent($latencies; $slowest):
+      ($slowest | type == "array")
+      and ($slowest | length) == ([$latencies.sample_count, 5] | min)
+      and all($slowest[];
+        (.height | type == "number")
+        and (.sealed | type == "boolean")
+        and ([.total_ms, .mempool_admission_ms, .wallet_staging_ms, .seal_preparation_ms,
+              .block_transaction_ms, .seal_write_ms] | all(.[]; type == "number" and . >= 0))
+        and (.mempool_admission_ms + .wallet_staging_ms + .seal_preparation_ms + .block_transaction_ms)
+          <= (.total_ms * (1 + 0.000000001) + 0.000000001)
+        and .seal_write_ms <= .block_transaction_ms
+        and (.sealed or .seal_write_ms == 0))
+      and ([range(1; $slowest | length)] | all(.[]; $slowest[. - 1].total_ms >= $slowest[.].total_ms))
+      and (($slowest | length) == 0 or $slowest[0].total_ms == $latencies.max_ms);
     def range_streaming_consistent($tip_height):
       . as $streamed
       | ($streamed.output) as $output
@@ -53,7 +67,7 @@ validate_segmented_report() {
       );
     .contract_identity == "benchmark-report"
     and .measurement_kind == "postgres-segmented-storage"
-    and .report_format_version == 4
+    and .report_format_version == 5
     and .storage_candidate.id == "postgres-segmented-storage"
     and .storage_candidate.canonical_engine == "postgres"
     and .storage_candidate.topology == "postgres-segmented"
@@ -298,6 +312,8 @@ validate_segmented_report() {
     and (.reader_workload.per_reader_blocks_per_second_mean | type == "number" and . >= 0)
     and (.reader_workload.per_reader_bytes_per_second_mean | type == "number" and . >= 0)
     and (.tip_follow.uncontended_commit_latencies_ms.sample_count | type == "number" and . >= 0)
+    and slowest_commits_consistent(.tip_follow.uncontended_commit_latencies_ms; .tip_follow.uncontended_slowest_commits)
+    and slowest_commits_consistent(.tip_follow.contended_commit_latencies_ms; .tip_follow.contended_slowest_commits)
     and (.tip_follow.contended_commit_latencies_ms.sample_count | type == "number" and . >= 0)
     and (.tip_follow.uncontended_commit_latencies_ms.max_ms | type == "number" and . >= 0)
     and (.tip_follow.contended_commit_latencies_ms.max_ms | type == "number" and . >= 0)

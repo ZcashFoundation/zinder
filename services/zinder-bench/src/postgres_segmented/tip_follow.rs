@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio_postgres::Client;
 use zinder_core::{BlockHeight, Network};
@@ -52,13 +53,72 @@ pub struct TipAdvanceTarget<'a> {
     pub wallet_projection: &'a mut ProvisionalWalletProjection,
 }
 
+/// Commits that rank slowest in each phase's report summary.
+pub const SLOWEST_COMMITS_REPORTED: usize = 5;
+
+/// Time one tip commit spent in each operation, in milliseconds.
+///
+/// `total_ms` runs from the mempool admission to the end of the post-commit
+/// bookkeeping, so it is at least the sum of the four operations before
+/// `seal_write_ms`; `seal_write_ms` is the part of `block_transaction_ms`
+/// spent writing a seal.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TipCommitTiming {
+    /// Height of the committed block.
+    pub height: u32,
+    /// Whole commit, the gated sample.
+    pub total_ms: f64,
+    /// Synthetic mempool admission, in its own transaction before the block.
+    pub mempool_admission_ms: f64,
+    /// Wallet delta staging and mined-eviction planning, in the client.
+    pub wallet_staging_ms: f64,
+    /// Building the settled segments of a seal, in the client; zero without a seal.
+    pub seal_preparation_ms: f64,
+    /// The block transaction, from `BEGIN` through `COMMIT`.
+    pub block_transaction_ms: f64,
+    /// Seal statements inside the block transaction; zero without a seal.
+    pub seal_write_ms: f64,
+    /// Whether this commit sealed live-tail blocks into settled segments.
+    pub sealed: bool,
+}
+
+/// Every commit of one tip-follow phase and their latency percentiles.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TipPhaseCommits {
+    /// Nearest-rank percentiles of `total_ms`.
+    pub latencies_ms: LatencyPercentilesMillis,
+    /// Commits in height order.
+    pub commits: Vec<TipCommitTiming>,
+}
+
+impl TipPhaseCommits {
+    /// Summarizes `commits`, given in height order.
+    #[must_use]
+    pub fn from_commits(commits: Vec<TipCommitTiming>) -> Self {
+        let samples: Vec<f64> = commits.iter().map(|commit| commit.total_ms).collect();
+        Self {
+            latencies_ms: LatencyPercentilesMillis::from_samples(&samples),
+            commits,
+        }
+    }
+
+    /// The [`SLOWEST_COMMITS_REPORTED`] slowest commits, slowest first.
+    #[must_use]
+    pub fn slowest(&self) -> Vec<TipCommitTiming> {
+        let mut ranked = self.commits.clone();
+        ranked.sort_by(|left, right| right.total_ms.total_cmp(&left.total_ms));
+        ranked.truncate(SLOWEST_COMMITS_REPORTED);
+        ranked
+    }
+}
+
 /// Accumulated tip-follow outcome returned at end of both tip-follow phases.
 #[derive(Clone, Debug)]
 pub struct TipFollowRunMetrics {
-    /// Latency percentiles across uncontended tip commits.
-    pub uncontended_commit_latencies_ms: LatencyPercentilesMillis,
-    /// Latency percentiles across reader-contended tip commits.
-    pub contended_commit_latencies_ms: LatencyPercentilesMillis,
+    /// Commits and latency percentiles of the uncontended phase.
+    pub uncontended: TipPhaseCommits,
+    /// Commits and latency percentiles of the reader-contended phase.
+    pub contended: TipPhaseCommits,
     /// Count of runtime tail-to-settled segment transitions executed.
     pub tail_seal_transitions: u64,
     /// Count of mempool admit operations executed.
@@ -124,15 +184,15 @@ impl TipFollowState {
         client: &mut Client,
         target: &mut TipAdvanceTarget<'_>,
         height_range: Option<(u32, u32)>,
-    ) -> Result<LatencyPercentilesMillis, BenchError> {
+    ) -> Result<TipPhaseCommits, BenchError> {
         let Some((start_h, end_h)) = height_range else {
-            return Ok(LatencyPercentilesMillis::default());
+            return Ok(TipPhaseCommits::default());
         };
         if start_h > end_h {
-            return Ok(LatencyPercentilesMillis::default());
+            return Ok(TipPhaseCommits::default());
         }
         let block_span = usize::try_from(end_h - start_h + 1).unwrap_or(0);
-        let mut commit_samples_ms = Vec::with_capacity(block_span);
+        let mut commits = Vec::with_capacity(block_span);
         for height_val in start_h..=end_h {
             let prep_started = Instant::now();
             let source_block = target
@@ -148,13 +208,13 @@ impl TipFollowState {
                 .await?;
             self.extra_prepare_duration += prep_started.elapsed();
 
-            let commit_ms = self
+            let commit = self
                 .commit_prepared_tip_block(client, &block, target.wallet_projection)
                 .await?;
             self.tail_buffer.push(block);
-            commit_samples_ms.push(commit_ms);
+            commits.push(commit);
         }
-        Ok(LatencyPercentilesMillis::from_samples(&commit_samples_ms))
+        Ok(TipPhaseCommits::from_commits(commits))
     }
 
     async fn commit_prepared_tip_block(
@@ -162,9 +222,10 @@ impl TipFollowState {
         client: &mut Client,
         block: &PreparedSegmentedBlock,
         wallet_projection: &mut ProvisionalWalletProjection,
-    ) -> Result<f64, BenchError> {
+    ) -> Result<TipCommitTiming, BenchError> {
         let started = Instant::now();
         self.admit_mempool_entries(client, block.height).await?;
+        let admitted = Instant::now();
 
         let staged_wallet = wallet_projection.stage_block(&block.facts)?;
         let evict_count = self.planned_mined_eviction_count();
@@ -174,7 +235,9 @@ impl TipFollowState {
             .take(evict_count)
             .copied()
             .collect();
+        let staged = Instant::now();
         let pending_seal = self.prepare_precommit_seal_transition().await?;
+        let seal_prepared = Instant::now();
 
         let txn = client
             .transaction()
@@ -188,10 +251,11 @@ impl TipFollowState {
             evicted_mempool_txids: &evicted_txids,
             pending_seal: pending_seal.as_ref(),
         };
-        persist_tip_block_in_txn(&txn, &self.schema_name, &payload).await?;
+        let seal_write = persist_tip_block_in_txn(&txn, &self.schema_name, &payload).await?;
         txn.commit()
             .await
             .map_err(|err| postgres_error("committing tip-follow transaction", &err))?;
+        let committed = Instant::now();
 
         wallet_projection.commit_staged_persisted(staged_wallet);
         for _ in 0..evicted_txids.len() {
@@ -201,6 +265,7 @@ impl TipFollowState {
             .mempool_evictions
             .saturating_add(u64::try_from(evicted_txids.len()).unwrap_or(0));
 
+        let sealed = pending_seal.is_some();
         if let Some(seal) = pending_seal {
             self.tail_buffer.drain(..seal.seal_count);
             self.max_segment_bytes_observed = self
@@ -209,7 +274,17 @@ impl TipFollowState {
             self.tail_seal_transitions = self.tail_seal_transitions.saturating_add(1);
         }
 
-        Ok(started.elapsed().as_secs_f64() * 1000.0)
+        let millis = |duration: Duration| duration.as_secs_f64() * 1000.0;
+        Ok(TipCommitTiming {
+            height: block.height.value(),
+            total_ms: millis(started.elapsed()),
+            mempool_admission_ms: millis(admitted - started),
+            wallet_staging_ms: millis(staged - admitted),
+            seal_preparation_ms: millis(seal_prepared - staged),
+            block_transaction_ms: millis(committed - seal_prepared),
+            seal_write_ms: millis(seal_write),
+            sealed,
+        })
     }
 
     async fn prepare_precommit_seal_transition(
@@ -271,12 +346,12 @@ impl TipFollowState {
     #[must_use]
     pub fn into_metrics(
         self,
-        uncontended_commit_latencies_ms: LatencyPercentilesMillis,
-        contended_commit_latencies_ms: LatencyPercentilesMillis,
+        uncontended: TipPhaseCommits,
+        contended: TipPhaseCommits,
     ) -> TipFollowRunMetrics {
         TipFollowRunMetrics {
-            uncontended_commit_latencies_ms,
-            contended_commit_latencies_ms,
+            uncontended,
+            contended,
             tail_seal_transitions: self.tail_seal_transitions,
             mempool_admits: self.mempool_admits,
             mempool_evictions: self.mempool_evictions,

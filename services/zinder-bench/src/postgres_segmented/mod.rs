@@ -55,7 +55,7 @@ use schema::{BENCHMARK_LEASE_DURATION_MS, MAX_SETTLED_SEGMENT_BYTES, validate_sc
 use storage_footprint::{StorageFootprintSummary, measure_storage_footprint};
 use tip_follow::{
     LatencyPercentilesMillis, TipAdvanceTarget, TipFollowParameters, TipFollowRunMetrics,
-    TipFollowState,
+    TipFollowState, TipPhaseCommits,
 };
 use wallet_projection::ProvisionalWalletProjection;
 
@@ -454,14 +454,15 @@ fn footprint_details(footprint: &StorageFootprintSummary) -> serde_json::Value {
 fn tip_phase_details(
     range: Option<(u32, u32)>,
     duration: Duration,
-    latencies: &LatencyPercentilesMillis,
+    phase: &TipPhaseCommits,
     readers: Option<&ConcurrentReaderSummary>,
 ) -> serde_json::Value {
     json!({
         "first_height": range.map(|(start, _)| start),
         "last_height": range.map(|(_, end)| end),
         "seconds": duration.as_secs_f64(),
-        "commit_latencies_ms": latencies,
+        "commit_latencies_ms": phase.latencies_ms,
+        "commits": phase.commits,
         "reader_ready_workers": readers.map(|summary| summary.ready_workers),
         "reader_overlapping_workers": readers.map(|summary| summary.overlapping_workers),
         "reader_completed_transactions": readers.map(|summary| summary.completed_transactions),
@@ -818,7 +819,7 @@ async fn measure_final_tip_and_footprint(
     bulk: &BulkSessionOutcome,
     durations: (Duration, Duration),
     tip_state: TipFollowState,
-    latencies: (LatencyPercentilesMillis, LatencyPercentilesMillis),
+    phases: (TipPhaseCommits, TipPhaseCommits),
     reader_workload: ConcurrentReaderSummary,
     first_height: BlockHeight,
 ) -> Result<TipAndFootprintOutcome, BenchError> {
@@ -838,7 +839,7 @@ async fn measure_final_tip_and_footprint(
     let extra_prepare_duration = tip_state.extra_prepare_duration();
     let reader_latencies_ms =
         LatencyPercentilesMillis::from_samples(&reader_workload.tx_latencies_ms);
-    let tip_follow = tip_state.into_metrics(latencies.0, latencies.1);
+    let tip_follow = tip_state.into_metrics(phases.0, phases.1);
 
     let (tip_height, tip_hash, _) =
         bulk.bulk_stream
@@ -982,10 +983,10 @@ async fn run_contended_phase(
     ctx: ContendedPhaseContext<'_>,
     writer_client: &mut tokio_postgres::Client,
     contended_range: Option<(u32, u32)>,
-) -> Result<(LatencyPercentilesMillis, Duration, ConcurrentReaderSummary), BenchError> {
+) -> Result<(TipPhaseCommits, Duration, ConcurrentReaderSummary), BenchError> {
     if contended_range.is_none() {
         return Ok((
-            LatencyPercentilesMillis::default(),
+            TipPhaseCommits::default(),
             Duration::ZERO,
             ConcurrentReaderSummary::default(),
         ));

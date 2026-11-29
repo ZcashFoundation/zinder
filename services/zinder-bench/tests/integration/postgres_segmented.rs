@@ -884,16 +884,41 @@ async fn postgres_segmented_renews_lease_after_long_build_and_fences_settlement(
         prepare_state: &mut bulk.prepare_state,
         wallet_projection: &mut wallet_projection,
     };
-    let latencies = tip_state
+    let phase = tip_state
         .advance_height_range(&mut conn.client, &mut target, Some((7, 8)))
         .await?;
-    assert_eq!(latencies.sample_count, 2);
+    assert_commits_timed_by_height(&phase, &[7, 8]);
 
     verify_expired_tip_rejection(&mut conn.client, schema, fence, &mut target).await?;
     verify_settlement_fence_rejections(&mut conn.client, schema, fence, &tail_for_seal_test)
         .await?;
     close_postgres(conn).await?;
     Ok(())
+}
+
+/// Every commit of the phase appears once, in height order, with operation
+/// times that fit inside its total.
+fn assert_commits_timed_by_height(
+    phase: &zinder_bench::postgres_segmented::tip_follow::TipPhaseCommits,
+    heights: &[u32],
+) {
+    assert_eq!(
+        phase.latencies_ms.sample_count,
+        u64::try_from(heights.len()).unwrap_or(u64::MAX)
+    );
+    assert_eq!(
+        phase
+            .commits
+            .iter()
+            .map(|commit| commit.height)
+            .collect::<Vec<_>>(),
+        heights
+    );
+    assert!(phase.commits.iter().all(|commit| {
+        commit.block_transaction_ms > 0.0
+            && commit.block_transaction_ms <= commit.total_ms
+            && commit.seal_write_ms <= commit.block_transaction_ms
+    }));
 }
 
 async fn assert_initial_segment_kind_classification(

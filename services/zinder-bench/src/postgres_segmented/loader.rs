@@ -1307,21 +1307,25 @@ async fn copy_wallet_address_txs(
 ///
 /// Updates canonical index tables, wallet delta, mempool evictions, `canonical_live_tail`,
 /// and (when `pending_seal` is present) `canonical_settled_segment` eviction in one txn.
+///
+/// Returns the time spent writing the seal, zero without one.
 pub async fn persist_tip_block_in_txn(
     txn: &Transaction<'_>,
     schema: &str,
     payload: &TipCommitPayload<'_>,
-) -> Result<(), BenchError> {
+) -> Result<Duration, BenchError> {
     renew_writer_fence(txn, schema, payload.fence).await?;
     let block = payload.block;
     insert_single_header_and_indexes(txn, schema, block).await?;
     insert_single_wallet_delta(txn, schema, payload.wallet_delta).await?;
     evict_mined_mempool_in_txn(txn, schema, block.height, payload.evicted_mempool_txids).await?;
     insert_live_tail_and_advance_tip(txn, schema, payload.full_blocks, block).await?;
-    if let Some(seal) = payload.pending_seal {
-        apply_sealed_tail_transition_in_txn(txn, schema, payload.full_blocks, seal).await?;
-    }
-    Ok(())
+    let Some(seal) = payload.pending_seal else {
+        return Ok(Duration::ZERO);
+    };
+    let started = Instant::now();
+    apply_sealed_tail_transition_in_txn(txn, schema, payload.full_blocks, seal).await?;
+    Ok(started.elapsed())
 }
 
 async fn renew_writer_fence(

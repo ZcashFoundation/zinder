@@ -20,8 +20,9 @@ use crate::{
     },
     metrics_scrape::{MetricSample, parse_prometheus_samples, sum_by_name},
     postgres_segmented::{
-        PostgresSegmentedRunReport, schema::MAX_SETTLED_SEGMENT_BYTES,
-        tip_follow::LatencyPercentilesMillis,
+        PostgresSegmentedRunReport,
+        schema::MAX_SETTLED_SEGMENT_BYTES,
+        tip_follow::{LatencyPercentilesMillis, SLOWEST_COMMITS_REPORTED, TipCommitTiming},
     },
     preparation_stages::PreparationStageSeconds,
     range_streaming::RangeStreamingSummary,
@@ -45,7 +46,7 @@ pub const ROCKSDB_CANONICAL_FIXTURE_REPLAY_REPORT_FORMAT_VERSION: u32 = 1;
 /// Machine-readable report schema version for `rocksdb-storage-lifecycle` reports.
 pub const ROCKSDB_STORAGE_LIFECYCLE_REPORT_FORMAT_VERSION: u32 = 2;
 /// Machine-readable report schema version for `postgres-segmented-storage` reports.
-pub const POSTGRES_SEGMENTED_REPORT_FORMAT_VERSION: u32 = 4;
+pub const POSTGRES_SEGMENTED_REPORT_FORMAT_VERSION: u32 = 5;
 /// Statistic the tip-commit latency gate compares with 2,000 ms.
 pub const TIP_COMMIT_GATE_STATISTIC: &str = "max-ms-of-uncontended-and-contended-phases";
 /// Minimum ratio of the `PostgreSQL` to `RocksDB` per-reader streaming rate (ADR-0004 Decision 7).
@@ -1723,6 +1724,11 @@ pub struct PostgresSegmentedTipFollowSummary {
     pub uncontended_commit_latencies_ms: PostgresSegmentedLatencySummary,
     /// Per-block commit latency percentiles with concurrent readers running.
     pub contended_commit_latencies_ms: PostgresSegmentedLatencySummary,
+    /// Slowest uncontended commits, slowest first, with height and the time
+    /// each operation took; the phase log lists every commit.
+    pub uncontended_slowest_commits: Vec<TipCommitTiming>,
+    /// Slowest contended commits, slowest first, as for the uncontended phase.
+    pub contended_slowest_commits: Vec<TipCommitTiming>,
     /// Number of runtime tail-to-settled segment seal transitions completed.
     pub tail_seal_transitions: u64,
     /// Cumulative `mempool_active_entry` admit operations.
@@ -2826,8 +2832,61 @@ impl PostgresSegmentedStorageReport {
                 }
             }
         }
+        let tip = &self.tip_follow;
+        for (label, latencies, slowest) in [
+            (
+                "uncontended",
+                &tip.uncontended_commit_latencies_ms,
+                &tip.uncontended_slowest_commits,
+            ),
+            (
+                "contended",
+                &tip.contended_commit_latencies_ms,
+                &tip.contended_slowest_commits,
+            ),
+        ] {
+            if !slowest_commits_consistent(latencies, slowest) {
+                return Err(BenchError::report_format(format!(
+                    "postgres-segmented {label} slowest commits disagree with the phase latencies or their own operation times"
+                )));
+            }
+        }
         Ok(())
     }
+}
+
+/// Whether `slowest` lists a phase's slowest commits, slowest first, ending
+/// at the phase maximum, each with operation times that fit in its total.
+fn slowest_commits_consistent(
+    latencies: &PostgresSegmentedLatencySummary,
+    slowest: &[TipCommitTiming],
+) -> bool {
+    let expected_len = usize::try_from(latencies.sample_count)
+        .unwrap_or(usize::MAX)
+        .min(SLOWEST_COMMITS_REPORTED);
+    let operations_fit = |commit: &TipCommitTiming| {
+        let parts = [
+            commit.mempool_admission_ms,
+            commit.wallet_staging_ms,
+            commit.seal_preparation_ms,
+            commit.block_transaction_ms,
+            commit.seal_write_ms,
+        ];
+        let summed = parts[..4].iter().sum::<f64>();
+        commit.total_ms.is_finite()
+            && parts.iter().all(|part| part.is_finite() && *part >= 0.0)
+            && summed <= commit.total_ms.mul_add(1.0 + 1e-9, 1e-9)
+            && commit.seal_write_ms <= commit.block_transaction_ms
+            && (commit.sealed || commit.seal_write_ms.total_cmp(&0.0).is_eq())
+    };
+    slowest.len() == expected_len
+        && slowest.iter().all(operations_fit)
+        && slowest
+            .windows(2)
+            .all(|pair| pair[0].total_ms >= pair[1].total_ms)
+        && slowest
+            .first()
+            .is_none_or(|commit| commit.total_ms.total_cmp(&latencies.max_ms).is_eq())
 }
 
 /// Validates internal consistency of one long-range streaming measurement whose
@@ -3187,11 +3246,13 @@ fn build_segmented_tip_follow_summary(
 ) -> PostgresSegmentedTipFollowSummary {
     PostgresSegmentedTipFollowSummary {
         uncontended_commit_latencies_ms: PostgresSegmentedLatencySummary::from(
-            &run.tip_follow.uncontended_commit_latencies_ms,
+            &run.tip_follow.uncontended.latencies_ms,
         ),
         contended_commit_latencies_ms: PostgresSegmentedLatencySummary::from(
-            &run.tip_follow.contended_commit_latencies_ms,
+            &run.tip_follow.contended.latencies_ms,
         ),
+        uncontended_slowest_commits: run.tip_follow.uncontended.slowest(),
+        contended_slowest_commits: run.tip_follow.contended.slowest(),
         tail_seal_transitions: run.tip_follow.tail_seal_transitions,
         mempool_admits: run.tip_follow.mempool_admits,
         mempool_evictions: run.tip_follow.mempool_evictions,
@@ -3352,8 +3413,8 @@ fn evaluate_streaming_comparison(
 }
 
 fn evaluate_tip_commit_latency(run: &PostgresSegmentedRunReport) -> Option<bool> {
-    let uncontended = &run.tip_follow.uncontended_commit_latencies_ms;
-    let contended = &run.tip_follow.contended_commit_latencies_ms;
+    let uncontended = &run.tip_follow.uncontended.latencies_ms;
+    let contended = &run.tip_follow.contended.latencies_ms;
     if (uncontended.sample_count > 0 && uncontended.max_ms >= 2_000.0)
         || (contended.sample_count > 0 && contended.max_ms >= 2_000.0)
     {
@@ -3378,7 +3439,7 @@ fn evaluate_adr0004_gates(
         Option<&PostgresSegmentedStreamingBaselineInput>,
     ),
 ) -> PostgresSegmentedGateEvaluation {
-    let contended = &run.tip_follow.contended_commit_latencies_ms;
+    let contended = &run.tip_follow.contended.latencies_ms;
     let tip_commit_latency_under_2s = evaluate_tip_commit_latency(run);
 
     let max_segment_bytes_respected = run.footprint.max_segment_byte_len <= run.max_segment_bytes
@@ -3426,10 +3487,7 @@ fn evaluate_adr0004_gates(
     PostgresSegmentedGateEvaluation {
         tip_commit_latency_under_2s,
         tip_commit_gate_statistic: TIP_COMMIT_GATE_STATISTIC,
-        tip_commit_p99_distinct_from_max: run
-            .tip_follow
-            .uncontended_commit_latencies_ms
-            .sample_count
+        tip_commit_p99_distinct_from_max: run.tip_follow.uncontended.latencies_ms.sample_count
             >= P99_DISTINCT_FROM_MAX_MIN_SAMPLES
             && contended.sample_count >= P99_DISTINCT_FROM_MAX_MIN_SAMPLES,
         max_segment_bytes_respected,
@@ -6105,8 +6163,8 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
     fn postgres_segmented_zero_tip_samples_leave_latency_gate_unset()
     -> Result<(), crate::BenchError> {
         let mut inputs = sample_postgres_segmented_inputs();
-        inputs.run.tip_follow.contended_commit_latencies_ms =
-            crate::postgres_segmented::tip_follow::LatencyPercentilesMillis::default();
+        inputs.run.tip_follow.contended =
+            crate::postgres_segmented::tip_follow::TipPhaseCommits::default();
         let single_tip =
             super::build_postgres_segmented_storage_report(sample_fixture_summary(), inputs);
         let seg_single = single_tip
@@ -6257,6 +6315,31 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
         }
     }
 
+    /// One tip phase from `first_height` whose commits spent their whole time
+    /// in the block transaction.
+    fn sample_tip_phase(
+        first_height: u32,
+        totals_ms: &[f64],
+    ) -> crate::postgres_segmented::tip_follow::TipPhaseCommits {
+        crate::postgres_segmented::tip_follow::TipPhaseCommits::from_commits(
+            (first_height..)
+                .zip(totals_ms)
+                .map(
+                    |(height, total_ms)| crate::postgres_segmented::tip_follow::TipCommitTiming {
+                        height,
+                        total_ms: *total_ms,
+                        mempool_admission_ms: 0.0,
+                        wallet_staging_ms: 0.0,
+                        seal_preparation_ms: 0.0,
+                        block_transaction_ms: *total_ms,
+                        seal_write_ms: 0.0,
+                        sealed: false,
+                    },
+                )
+                .collect(),
+        )
+    }
+
     fn sample_postgres_segmented_run() -> crate::postgres_segmented::PostgresSegmentedRunReport {
         use crate::postgres_segmented::{
             PostgresSegmentedBuildTimings, PostgresSegmentedRunReport,
@@ -6305,10 +6388,8 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
                 range_streaming_seconds: 0.0,
             },
             tip_follow: TipFollowRunMetrics {
-                uncontended_commit_latencies_ms: LatencyPercentilesMillis::from_samples(&[
-                    5.0, 6.0,
-                ]),
-                contended_commit_latencies_ms: LatencyPercentilesMillis::from_samples(&[7.0, 9.0]),
+                uncontended: sample_tip_phase(7, &[5.0, 6.0]),
+                contended: sample_tip_phase(9, &[7.0, 9.0]),
                 tail_seal_transitions: 1,
                 mempool_admits: 16,
                 mempool_evictions: 8,
