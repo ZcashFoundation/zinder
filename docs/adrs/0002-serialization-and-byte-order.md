@@ -30,7 +30,7 @@ Hashes add a second problem. A Zcash 32-byte hash exists in two byte orders. The
 
 ## Evidence
 
-- Decision 3, pre-encoded settled compact-block frames: measured (historical Schema v1 `ZSHRNG01` prototype motivating Canonical Schema v2 `ZSHRNG02`). On a frozen Testnet store, a warm lightwalletd `GetBlockRange` cost 1.67 to 2.08 µs of reader CPU per block when the reader fetched, validated, converted, and re-encoded canonical rows, and 0.48 to 0.53 µs per block when it sent pre-encoded wire frames from signed segments, at 1 and 16 clients. About half of the row-decode path's CPU was decoding, validation, conversion, and re-encoding ([#372](https://github.com/ZcashFoundation/zinder/issues/372)). Canonical Schema v2 moves that pre-encoded shielded representation directly into canonical `ZSHRNG02` settled segments and `live_tail_block`, eliminating the duplicate second copy ([ADR-0014](0014-consumer-neutral-wallet-data-plane.md)).
+- Decision 3, pre-encoded settled compact-block frames: measured (a pre-encoded settled-segment prototype). On a frozen Testnet store, a warm lightwalletd `GetBlockRange` cost 1.67 to 2.08 µs of reader CPU per block when the reader fetched, validated, converted, and re-encoded canonical rows, and 0.48 to 0.53 µs per block when it sent pre-encoded wire frames from signed segments, at 1 and 16 clients. About half of the row-decode path's CPU was decoding, validation, conversion, and re-encoding ([#372](https://github.com/ZcashFoundation/zinder/issues/372)). Canonical Schema v2 stores that pre-encoded shielded representation directly in canonical `ZSHRNG02` settled segments and `live_tail_block`, with no second copy ([ADR-0014](0014-consumer-neutral-wallet-data-plane.md)).
 
 ## Consequences
 

@@ -1,0 +1,293 @@
+//! Store-level tamper checks for every settled segment file format.
+//!
+//! One byte of a sealed `ZSHRNG02`, `ZSTSUP01`, or `ZSBLKB01` file is flipped in a
+//! built store. Cold certification, READY admission, and cold checkpoint
+//! admission must each refuse the store with a typed settled-segment error, and
+//! must admit it again once the original bytes are restored.
+
+use std::io;
+
+use super::*;
+use crate::canonical_store::settled_segments::layout::{SettledSegmentKind, segment_file_path};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+const TIP_HEIGHT: u32 = 4_104;
+const REORG_WINDOW: u32 = 8;
+const SETTLED_HEIGHT: u32 = TIP_HEIGHT - REORG_WINDOW;
+
+const SEGMENT_FORMATS: [(SettledSegmentKind, &str); 3] = [
+    (
+        SettledSegmentKind::Shielded,
+        "settled shielded segment error",
+    ),
+    (
+        SettledSegmentKind::Supplement,
+        "settled supplement segment error",
+    ),
+    (
+        SettledSegmentKind::RawBlock,
+        "settled raw block segment error",
+    ),
+];
+
+#[derive(Clone, Copy, Debug)]
+enum FlippedByte {
+    First,
+    Middle,
+    Last,
+}
+
+const FLIPPED_BYTES: [FlippedByte; 3] =
+    [FlippedByte::First, FlippedByte::Middle, FlippedByte::Last];
+
+impl FlippedByte {
+    /// The middle position lands in block payload bytes. A `ZSBLKB01` file
+    /// spends most of its length on the row index, so its middle position is
+    /// the last byte of `Slab 0`, which belongs to the final block's payload
+    /// rather than to a frame length prefix. The header's `slab_offset` and
+    /// `tx_table_offset` fields bound the slab.
+    fn index(
+        self,
+        kind: SettledSegmentKind,
+        bytes: &[u8],
+    ) -> Result<usize, Box<dyn std::error::Error>> {
+        Ok(match (self, kind) {
+            (Self::First, _) => 0,
+            (Self::Middle, SettledSegmentKind::RawBlock) => {
+                let slab_offset = header_offset(bytes, 88)?;
+                let tx_table_offset = header_offset(bytes, 96)?;
+                if tx_table_offset <= slab_offset {
+                    return Err("raw block segment has an empty slab".into());
+                }
+                tx_table_offset - 1
+            }
+            (Self::Middle, _) => bytes.len() / 2,
+            (Self::Last, _) => bytes.len().saturating_sub(1),
+        })
+    }
+
+    /// The first byte is the format magic; every later byte is covered by the
+    /// pinned identity digests.
+    const fn refusal_fragment(self) -> &'static str {
+        match self {
+            Self::First => "magic mismatch",
+            Self::Middle | Self::Last => "payload integrity error",
+        }
+    }
+}
+
+/// Reads a big-endian `u64` offset from a `ZSBLKB01` header field.
+fn header_offset(bytes: &[u8], start: usize) -> Result<usize, Box<dyn std::error::Error>> {
+    let field = bytes
+        .get(start..start + 8)
+        .ok_or("raw block segment header is truncated")?;
+    Ok(usize::try_from(u64::from_be_bytes(field.try_into()?))?)
+}
+
+fn sealed_hash(height: u32) -> [u8; 32] {
+    let mut hash = [0_u8; 32];
+    hash[..4].copy_from_slice(&height.to_be_bytes());
+    hash[4] = 0xa7;
+    hash
+}
+
+fn sealed_block_id(height: u32) -> BlockId {
+    BlockId::new(
+        BlockHeight::new(height),
+        BlockHash::from_bytes(sealed_hash(height)),
+    )
+}
+
+fn sealed_chain()
+-> Result<Vec<Result<crate::CanonicalBuildBlock, io::Error>>, Box<dyn std::error::Error>> {
+    let mut blocks = Vec::new();
+    let mut parent = Network::ZcashTestnet.genesis_hash().as_bytes();
+    for height in 1..=TIP_HEIGHT {
+        let hash = sealed_hash(height);
+        let mut block = canonical_build_block_with_block_blob(
+            BlockHeight::new(height),
+            hash,
+            parent,
+            height.to_be_bytes().to_vec(),
+        );
+        if height == TIP_HEIGHT || height.is_multiple_of(crate::TREE_STATE_CHECKPOINT_STRIDE) {
+            add_tree_state_checkpoint(&mut block)?;
+        }
+        blocks.push(Ok(block));
+        parent = hash;
+    }
+    Ok(blocks)
+}
+
+/// A complete full-blocks build whose first 4096 blocks are sealed into one
+/// segment of every format, loaded but not yet cold-certified.
+fn loaded_sealed_builder(
+    store_path: &Path,
+) -> Result<RocksDbCanonicalBuilder, Box<dyn std::error::Error>> {
+    let activations = testnet_activations()?;
+    let build_plan = CanonicalStoreBuildPlan::complete(
+        &activations,
+        0,
+        sealed_block_id(TIP_HEIGHT),
+        RawBlobRetention::All,
+        CanonicalReorgPolicy::new(REORG_WINDOW)?,
+    )?;
+    let mut builder = RocksDbCanonicalBuilder::create_fresh(
+        store_path,
+        build_plan,
+        RocksDbResourceBudget::for_local_tests(),
+    )?;
+    builder.bulk_load_blocks(&activations, sealed_chain()?)?;
+    builder.load_subtree_roots(std::iter::empty())?;
+    builder.confirm_source_tip_checkpoint(&zinder_core::CommitmentTreeCheckpoint::new(
+        sealed_block_id(TIP_HEIGHT),
+        TIP_HEIGHT,
+        crate::canonical_store::test_checkpoint_frontiers(
+            &activations,
+            BlockHeight::new(TIP_HEIGHT),
+        )?,
+    ))?;
+    Ok(builder)
+}
+
+fn published_sealed_store(
+    store_path: &Path,
+) -> Result<RocksDbCanonicalStore, Box<dyn std::error::Error>> {
+    let validated = loaded_sealed_builder(store_path)?.prepare_cold_certified_publication()?;
+    let publication = validated.prepare_baseline(crate::CanonicalBaselinePublication::new(
+        sealed_block_id(SETTLED_HEIGHT),
+        UnixTimestampMillis::new(1_750_000_000_000),
+    ))?;
+    Ok(validated.publish_baseline(publication)?)
+}
+
+fn open_ready_sealed_store(
+    store_path: &Path,
+) -> Result<Result<RocksDbCanonicalStore, CanonicalStoreError>, Box<dyn std::error::Error>> {
+    let activations =
+        crate::canonical_store::test_network_upgrade_activations(Network::ZcashTestnet)?;
+    Ok(RocksDbCanonicalStore::open_ready(
+        store_path,
+        &activations,
+        RawBlobRetention::All,
+        CanonicalReorgPolicy::new(REORG_WINDOW)?,
+        RocksDbResourceBudget::for_local_tests(),
+    ))
+}
+
+/// The single sealed segment covers blocks 1 through 4096.
+fn sealed_segment_file(
+    store_root: &Path,
+    kind: SettledSegmentKind,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    Ok(segment_file_path(
+        store_root,
+        kind,
+        BlockHeight::new(1),
+        BlockHeight::new(SETTLED_HEIGHT),
+    )?)
+}
+
+/// Replaces `path` with a copy whose byte at `position` is inverted, so a
+/// hard-linked twin of the file keeps its original bytes.
+fn flip_byte(
+    path: &Path,
+    kind: SettledSegmentKind,
+    position: FlippedByte,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let original = fs::read(path)?;
+    let mut tampered = original.clone();
+    let index = position.index(kind, &original)?;
+    let byte = tampered.get_mut(index).ok_or("segment file is empty")?;
+    *byte ^= 0xff;
+    replace_file(path, &tampered)?;
+    Ok(original)
+}
+
+fn replace_file(path: &Path, bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+    let replacement = path.with_extension("replacement");
+    fs::write(&replacement, bytes)?;
+    fs::rename(&replacement, path)?;
+    Ok(())
+}
+
+fn assert_segment_refusal<Admitted>(
+    outcome: Result<Admitted, CanonicalStoreError>,
+    label: &str,
+    (format_prefix, fragment): (&str, &str),
+) -> Result<(), Box<dyn std::error::Error>> {
+    match outcome.err() {
+        Some(CanonicalStoreError::SettledSegment { reason })
+            if reason.starts_with(format_prefix) && reason.contains(fragment) =>
+        {
+            Ok(())
+        }
+        Some(other) => Err(format!("{label}: refused with the wrong error: {other:?}").into()),
+        None => Err(format!("{label}: tampered segment was admitted").into()),
+    }
+}
+
+#[test]
+fn cold_certification_refuses_a_tampered_segment_of_every_format() -> TestResult {
+    for (kind, format_prefix) in SEGMENT_FORMATS {
+        let temporary = TempDir::new()?;
+        let store_path = temporary.path().join("canonical");
+        let builder = loaded_sealed_builder(&store_path)?;
+        let segment = sealed_segment_file(&store_path, kind)?;
+        flip_byte(&segment, kind, FlippedByte::Middle)?;
+        assert_segment_refusal(
+            builder.prepare_cold_certified_publication(),
+            &format!("cold certification of a tampered {kind:?} segment"),
+            (format_prefix, FlippedByte::Middle.refusal_fragment()),
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn ready_and_checkpoint_admission_refuse_a_tampered_segment_of_every_format() -> TestResult {
+    for (kind, format_prefix) in SEGMENT_FORMATS {
+        let temporary = TempDir::new()?;
+        let store_path = temporary.path().join("canonical");
+        let checkpoint_path = temporary.path().join("checkpoint");
+        let mut published = published_sealed_store(&store_path)?;
+        let admission = published.create_owner_checkpoint_physical(&checkpoint_path)?;
+        drop(published);
+
+        for position in FLIPPED_BYTES {
+            let label = format!("{kind:?} segment with its {position:?} byte flipped");
+            let expected = (format_prefix, position.refusal_fragment());
+
+            let checkpoint_segment = sealed_segment_file(&checkpoint_path, kind)?;
+            let original = flip_byte(&checkpoint_segment, kind, position)?;
+            assert_segment_refusal(
+                RocksDbCanonicalStore::cold_admit_owner_checkpoint(
+                    &checkpoint_path,
+                    &admission,
+                    RocksDbResourceBudget::for_local_tests(),
+                ),
+                &format!("cold checkpoint admission of a {label}"),
+                expected,
+            )?;
+            replace_file(&checkpoint_segment, &original)?;
+
+            let primary_segment = sealed_segment_file(&store_path, kind)?;
+            let original = flip_byte(&primary_segment, kind, position)?;
+            assert_segment_refusal(
+                open_ready_sealed_store(&store_path)?,
+                &format!("READY admission of a {label}"),
+                expected,
+            )?;
+            replace_file(&primary_segment, &original)?;
+        }
+
+        RocksDbCanonicalStore::cold_admit_owner_checkpoint(
+            &checkpoint_path,
+            &admission,
+            RocksDbResourceBudget::for_local_tests(),
+        )?;
+        open_ready_sealed_store(&store_path)??;
+    }
+    Ok(())
+}

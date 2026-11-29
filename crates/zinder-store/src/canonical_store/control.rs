@@ -733,7 +733,7 @@ mod tests {
     use std::{num::NonZeroU32, path::Path};
 
     use super::*;
-    use crate::CanonicalReorgPolicy;
+    use crate::{CanonicalReorgPolicy, canonical_store::stored_set_tests::STORED_SET_COMPOSITIONS};
 
     const CURSOR_AUTH_KEY: [u8; 32] = [7; 32];
     const ACTIVATIONS_FINGERPRINT: NetworkUpgradeActivationsFingerprint =
@@ -1131,7 +1131,7 @@ mod tests {
             return Err("the READY fixture must carry READY evidence".into());
         };
         let mut seen = Vec::new();
-        for retention in [RawBlobRetention::None, RawBlobRetention::All] {
+        for retention in STORED_SET_COMPOSITIONS {
             let build_plan = CanonicalStoreBuildPlan {
                 raw_blob_retention: retention,
                 ..complete_build_plan(Network::ZcashTestnet)

@@ -2426,12 +2426,19 @@ pub(super) struct DecodedChainEvent {
 
 #[cfg(test)]
 mod tests {
+    use tempfile::TempDir;
     use zinder_core::{
         CanonicalBlockFactsDigestVersion, CanonicalBlockFactsSequenceDigestVersion,
-        CanonicalBlockReplayFormatVersion,
+        CanonicalBlockReplayFormatVersion, Network,
     };
 
     use super::*;
+    use crate::{
+        CanonicalReorgPolicy, CanonicalStoreBuildPlan, RawBlobRetention, RocksDbResourceBudget,
+        canonical_store::settled_segments::layout::SettledSegmentModules,
+    };
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     #[test]
     fn cold_family_scan_evidence_requires_matching_rows_and_logical_bytes()
@@ -2610,17 +2617,412 @@ mod tests {
         Ok(())
     }
 
+    #[derive(Clone, Copy)]
+    struct SealedSpan {
+        start: u32,
+        end: u32,
+        terminal_matches_ready: bool,
+    }
+
+    #[derive(Clone, Copy)]
+    enum Expected {
+        Accepted,
+        Refused(&'static str),
+    }
+
+    struct TailBoundaryCase {
+        name: &'static str,
+        retention: RawBlobRetention,
+        spans: &'static [SealedSpan],
+        rows: &'static [(&'static str, u32)],
+        expected: Expected,
+    }
+
+    const FIRST_SEGMENT: SealedSpan = SealedSpan {
+        start: 10,
+        end: 15,
+        terminal_matches_ready: false,
+    };
+
+    const TAIL_BOUNDARY_CASES: &[TailBoundaryCase] = &[
+        TailBoundaryCase {
+            name: "sealed prefix starting after first_retained_block",
+            retention: RawBlobRetention::None,
+            spans: &[SealedSpan {
+                start: 11,
+                ..FIRST_SEGMENT
+            }],
+            rows: &[],
+            expected: Expected::Refused("settled_segment_index must begin at first_retained_block"),
+        },
+        TailBoundaryCase {
+            name: "segment index extending past READY settled_tip",
+            retention: RawBlobRetention::None,
+            spans: &[SealedSpan {
+                end: 21,
+                terminal_matches_ready: true,
+                ..FIRST_SEGMENT
+            }],
+            rows: &[],
+            expected: Expected::Refused("settled_segment_index extends past READY settled_tip"),
+        },
+        TailBoundaryCase {
+            name: "terminal segment checkpoint disagreeing with READY",
+            retention: RawBlobRetention::None,
+            spans: &[SealedSpan {
+                end: 20,
+                ..FIRST_SEGMENT
+            }],
+            rows: &[],
+            expected: Expected::Refused(
+                "terminal settled segment sequence checkpoint disagrees with READY settled checkpoint",
+            ),
+        },
+        TailBoundaryCase {
+            name: "terminal segment checkpoint agreeing with READY",
+            retention: RawBlobRetention::All,
+            spans: &[SealedSpan {
+                end: 20,
+                terminal_matches_ready: true,
+                ..FIRST_SEGMENT
+            }],
+            rows: &[],
+            expected: Expected::Accepted,
+        },
+        TailBoundaryCase {
+            name: "interior segment checkpoint is not compared to READY",
+            retention: RawBlobRetention::All,
+            spans: &[FIRST_SEGMENT],
+            rows: &[
+                (LIVE_TAIL_BLOCK_COLUMN_FAMILY, 16),
+                (LIVE_TAIL_BLOCK_COLUMN_FAMILY, 20),
+                (LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY, 16),
+                (LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY, 20),
+            ],
+            expected: Expected::Accepted,
+        },
+        TailBoundaryCase {
+            name: "live_tail_block row inside a sealed segment",
+            retention: RawBlobRetention::None,
+            spans: &[FIRST_SEGMENT],
+            rows: &[(LIVE_TAIL_BLOCK_COLUMN_FAMILY, 15)],
+            expected: Expected::Refused(
+                "live_tail_block contains unpruned rows inside settled segments",
+            ),
+        },
+        TailBoundaryCase {
+            name: "live_tail_raw_block row inside a sealed segment",
+            retention: RawBlobRetention::All,
+            spans: &[FIRST_SEGMENT],
+            rows: &[(LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY, 15)],
+            expected: Expected::Refused(
+                "live_tail_raw_block contains unpruned rows inside settled segments",
+            ),
+        },
+        TailBoundaryCase {
+            name: "live_tail_block row below first_retained_block without segments",
+            retention: RawBlobRetention::None,
+            spans: &[],
+            rows: &[(LIVE_TAIL_BLOCK_COLUMN_FAMILY, 9)],
+            expected: Expected::Refused(
+                "live_tail_block contains unpruned rows inside settled segments",
+            ),
+        },
+        TailBoundaryCase {
+            name: "live_tail_block row above visible_tip",
+            retention: RawBlobRetention::None,
+            spans: &[FIRST_SEGMENT],
+            rows: &[(LIVE_TAIL_BLOCK_COLUMN_FAMILY, 21)],
+            expected: Expected::Refused("live_tail_block contains rows beyond visible_tip"),
+        },
+        TailBoundaryCase {
+            name: "live_tail_raw_block row above visible_tip",
+            retention: RawBlobRetention::All,
+            spans: &[FIRST_SEGMENT],
+            rows: &[(LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY, 21)],
+            expected: Expected::Refused("live_tail_raw_block contains rows beyond visible_tip"),
+        },
+        TailBoundaryCase {
+            name: "live_tail_raw_block row without full_blocks",
+            retention: RawBlobRetention::None,
+            spans: &[FIRST_SEGMENT],
+            rows: &[(LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY, 16)],
+            expected: Expected::Refused(
+                "live_tail_raw_block must be empty when full_blocks is disabled",
+            ),
+        },
+        TailBoundaryCase {
+            name: "live_tail_block rows without full_blocks",
+            retention: RawBlobRetention::None,
+            spans: &[FIRST_SEGMENT],
+            rows: &[
+                (LIVE_TAIL_BLOCK_COLUMN_FAMILY, 16),
+                (LIVE_TAIL_BLOCK_COLUMN_FAMILY, 20),
+            ],
+            expected: Expected::Accepted,
+        },
+    ];
+
+    #[test]
+    fn settled_live_tail_boundaries_fail_closed_on_every_refusal() -> TestResult {
+        for case in TAIL_BOUNDARY_CASES {
+            for flush_to_sst in [false, true] {
+                let fixture = TailFixture::open(case.retention)?;
+                for (family_name, height) in case.rows {
+                    fixture.put_tail_row(family_name, *height, flush_to_sst)?;
+                }
+                let ready = ready_evidence();
+                let sealed = case
+                    .spans
+                    .iter()
+                    .map(|span| sealed_entry(*span, &ready))
+                    .collect::<Vec<_>>();
+                let observed = validate_settled_live_tail_boundaries(
+                    fixture.context(&sealed),
+                    &fixture.builder.build_plan,
+                    &ready,
+                );
+                match (case.expected, observed) {
+                    (Expected::Accepted, Ok(())) => {}
+                    (
+                        Expected::Refused(expected),
+                        Err(CanonicalStoreError::PublicationRefused { reason }),
+                    ) if reason == expected => {}
+                    (_, observed) => {
+                        return Err(format!(
+                            "{} (flush_to_sst={flush_to_sst}) was not handled as expected: {observed:?}",
+                            case.name
+                        )
+                        .into());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Segments are bounded by the settled tip, not by `visible_tip`.
+    ///
+    /// The settled checkpoint stays at height 20 while the visible tip moves
+    /// to 22, so comparing with `visible_tip` would admit a segment sealed
+    /// inside the replaceable tail.
+    #[test]
+    fn settled_tip_bounds_segments_when_the_visible_tip_is_ahead() -> TestResult {
+        const CASES: [(&str, SealedSpan, &[u32], Expected); 3] = [
+            (
+                "segment sealed past the settled tip but below visible_tip",
+                SealedSpan {
+                    end: 21,
+                    ..FIRST_SEGMENT
+                },
+                &[],
+                Expected::Refused("settled_segment_index extends past READY settled_tip"),
+            ),
+            (
+                "segment ending at the settled tip with live rows up to visible_tip",
+                SealedSpan {
+                    end: 20,
+                    terminal_matches_ready: true,
+                    ..FIRST_SEGMENT
+                },
+                &[21, 22],
+                Expected::Accepted,
+            ),
+            (
+                "live row past the advanced visible_tip",
+                SealedSpan {
+                    end: 20,
+                    terminal_matches_ready: true,
+                    ..FIRST_SEGMENT
+                },
+                &[23],
+                Expected::Refused("live_tail_block contains rows beyond visible_tip"),
+            ),
+        ];
+        let ready = ready_evidence_with_visible_tip(22);
+        for (name, span, live_heights, expected) in CASES {
+            let fixture = TailFixture::open(RawBlobRetention::None)?;
+            for height in live_heights {
+                fixture.put_tail_row(LIVE_TAIL_BLOCK_COLUMN_FAMILY, *height, false)?;
+            }
+            let sealed = [sealed_entry(span, &ready)];
+            let observed = validate_settled_live_tail_boundaries(
+                fixture.context(&sealed),
+                &fixture.builder.build_plan,
+                &ready,
+            );
+            match (expected, observed) {
+                (Expected::Accepted, Ok(())) => {}
+                (
+                    Expected::Refused(reason),
+                    Err(CanonicalStoreError::PublicationRefused { reason: observed }),
+                ) if observed == reason => {}
+                (_, observed) => {
+                    return Err(format!("{name} was not handled as expected: {observed:?}").into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tail_family_bounds_refuse_every_row_when_the_family_may_not_have_rows() -> TestResult {
+        for family_name in [
+            LIVE_TAIL_BLOCK_COLUMN_FAMILY,
+            LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY,
+        ] {
+            for flush_to_sst in [false, true] {
+                let fixture = TailFixture::open(RawBlobRetention::None)?;
+                let bounds = TailFamilyBounds {
+                    first_unsealed_height: Some(BlockHeight::new(10)),
+                    visible_tip_height: BlockHeight::new(20),
+                    may_have_rows: false,
+                };
+                let db = &fixture.builder.bounded_open.db;
+                validate_tail_family_bounds(db, &db.live_files()?, family_name, bounds)?;
+
+                fixture.put_tail_row(family_name, 15, flush_to_sst)?;
+                let refusal =
+                    validate_tail_family_bounds(db, &db.live_files()?, family_name, bounds)
+                        .err()
+                        .ok_or("a populated family that may not have rows was admitted")?;
+                let CanonicalStoreError::PublicationRefused { reason } = refusal else {
+                    return Err(format!("unexpected refusal variant: {refusal:?}").into());
+                };
+                assert_eq!(
+                    reason,
+                    format!("{family_name} must be empty when full_blocks is disabled")
+                );
+            }
+        }
+        Ok(())
+    }
+
+    struct TailFixture {
+        _directory: TempDir,
+        builder: RocksDbCanonicalBuilder,
+    }
+
+    impl TailFixture {
+        fn open(retention: RawBlobRetention) -> Result<Self, Box<dyn std::error::Error>> {
+            let directory = TempDir::new()?;
+            let activations =
+                crate::canonical_store::test_network_upgrade_activations(Network::ZcashTestnet)?;
+            let build_plan = CanonicalStoreBuildPlan::complete(
+                &activations,
+                0,
+                ready_evidence().visible_tip,
+                retention,
+                CanonicalReorgPolicy::new(8)?,
+            )?;
+            let builder = RocksDbCanonicalBuilder::create_fresh(
+                directory.path().join("canonical"),
+                build_plan,
+                RocksDbResourceBudget::for_local_tests(),
+            )?;
+            Ok(Self {
+                _directory: directory,
+                builder,
+            })
+        }
+
+        fn context<'a>(
+            &'a self,
+            sealed_segments: &'a [SettledSegmentIndexEntry],
+        ) -> SegmentStoreContext<'a> {
+            SegmentStoreContext {
+                db: &self.builder.bounded_open.db,
+                segment_cache: None,
+                sealed_segments: Some(sealed_segments),
+            }
+        }
+
+        fn put_tail_row(
+            &self,
+            family_name: &'static str,
+            height: u32,
+            flush_to_sst: bool,
+        ) -> TestResult {
+            let db = &self.builder.bounded_open.db;
+            let family = column_family(db, family_name)?;
+            db.put_cf(
+                &family,
+                encode_block_position(BlockHeight::new(height)),
+                b"tail row",
+            )?;
+            if flush_to_sst {
+                db.flush_cf(&family)?;
+            }
+            Ok(())
+        }
+    }
+
+    fn sealed_entry(
+        span: SealedSpan,
+        ready: &CanonicalStoreReadyEvidence,
+    ) -> SettledSegmentIndexEntry {
+        let end_hash = if span.terminal_matches_ready {
+            ready.sequence_checkpoint.through().hash
+        } else {
+            BlockHash::from_bytes([9; 32])
+        };
+        let end_block = BlockId::new(BlockHeight::new(span.end), end_hash);
+        let end_sequence_checkpoint = if span.terminal_matches_ready {
+            ready.sequence_checkpoint
+        } else {
+            CanonicalSequenceCheckpoint::from_admitted_parts(
+                end_block,
+                11,
+                zinder_core::CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
+                    CanonicalBlockFactsSequenceDigestVersion::V1,
+                    11,
+                    [7; 32],
+                ),
+                2,
+            )
+        };
+        SettledSegmentIndexEntry {
+            start_height: BlockHeight::new(span.start),
+            end_block,
+            modules: SettledSegmentModules {
+                supplement: false,
+                raw_bodies: false,
+            },
+            shielded_identity: crate::ShieldedSegmentIdentity {
+                network: Network::ZcashTestnet,
+                artifact_schema_version: crate::CURRENT_ARTIFACT_SCHEMA_VERSION.value(),
+                start_height: BlockHeight::new(span.start),
+                end_block,
+                sha256: [8; 32],
+                index_sha256: [8; 32],
+                fs_verity_sha256: None,
+            },
+            supplement_identity: None,
+            raw_block_identity: None,
+            end_sequence_checkpoint,
+        }
+    }
+
     fn ready_evidence() -> CanonicalStoreReadyEvidence {
+        ready_evidence_with_visible_tip(20)
+    }
+
+    /// READY evidence settled through height 20 whose visible tip is
+    /// `visible_height`, which must be at least 20.
+    fn ready_evidence_with_visible_tip(visible_height: u32) -> CanonicalStoreReadyEvidence {
         CanonicalStoreReadyEvidence {
             schema_version: crate::CANONICAL_STORE_SCHEMA_VERSION,
             first_retained_block: BlockId::new(
                 BlockHeight::new(10),
                 BlockHash::from_bytes([1; 32]),
             ),
-            visible_tip: BlockId::new(BlockHeight::new(20), BlockHash::from_bytes([2; 32])),
+            visible_tip: BlockId::new(
+                BlockHeight::new(visible_height),
+                BlockHash::from_bytes([2; 32]),
+            ),
             visible_epoch: ChainEpochId::new(1),
             visible_event_sequence: 1,
-            visible_block_count: 11,
+            visible_block_count: u64::from(visible_height - 9),
             block_digest_version: CanonicalBlockFactsDigestVersion::V1,
             replay_format_version: CanonicalBlockReplayFormatVersion::V1,
             sequence_digest_version: CanonicalBlockFactsSequenceDigestVersion::V1,

@@ -33,6 +33,7 @@ use super::{
         LIVE_TAIL_BLOCK_COLUMN_FAMILY, STORE_CONTROL_KEY, TREE_STATE_CHECKPOINT_COLUMN_FAMILY,
         validate_open_store_control,
     },
+    stored_set_tests::STORED_SET_COMPOSITIONS,
 };
 use crate::{
     HeightOrder, RawBlobRetention, RocksDbOpenResources, RocksDbResourceBudget,
@@ -1207,51 +1208,54 @@ fn a_store_control_scan_reports_a_compacted_away_table_file_as_missing()
 /// A corrupt default-family table file still refuses admission.
 #[test]
 fn a_corrupt_store_control_row_refuses_admission() -> Result<(), Box<dyn std::error::Error>> {
-    let temporary = TempDir::new()?;
-    let store_path = temporary.path().join("canonical");
     let activations = super::test_network_upgrade_activations(Network::ZcashTestnet)?;
-    let store = published_store(
-        &store_path,
-        REORG_WINDOW,
-        BlockHeight::new(4),
-        BlockHeight::new(2),
-    )?;
-    split_rows_into_table_files(&store.bounded_open.db, DEFAULT_COLUMN_FAMILY_NAME)?;
-    for file in store
-        .bounded_open
-        .db
-        .live_files()?
-        .into_iter()
-        .filter(|file| file.column_family_name == DEFAULT_COLUMN_FAMILY_NAME && file.level == 0)
-    {
-        // Flipping the first byte breaks the first data block's checksum
-        // without touching the footer or index.
-        let corrupted_file = table_file_path(&file);
-        let mut table_bytes = std::fs::read(&corrupted_file)?;
-        let first_byte = table_bytes
-            .first_mut()
-            .ok_or("a table file is never empty")?;
-        *first_byte ^= 0xff;
-        std::fs::write(&corrupted_file, table_bytes)?;
-    }
+    for retention in STORED_SET_COMPOSITIONS {
+        let temporary = TempDir::new()?;
+        let store_path = temporary.path().join("canonical");
+        let store = published_store_with_retention(
+            &store_path,
+            REORG_WINDOW,
+            BlockHeight::new(4),
+            BlockHeight::new(2),
+            retention,
+        )?;
+        split_rows_into_table_files(&store.bounded_open.db, DEFAULT_COLUMN_FAMILY_NAME)?;
+        for file in store
+            .bounded_open
+            .db
+            .live_files()?
+            .into_iter()
+            .filter(|file| file.column_family_name == DEFAULT_COLUMN_FAMILY_NAME && file.level == 0)
+        {
+            // Flipping the first byte breaks the first data block's checksum
+            // without touching the footer or index.
+            let corrupted_file = table_file_path(&file);
+            let mut table_bytes = std::fs::read(&corrupted_file)?;
+            let first_byte = table_bytes
+                .first_mut()
+                .ok_or("a table file is never empty")?;
+            *first_byte ^= 0xff;
+            std::fs::write(&corrupted_file, table_bytes)?;
+        }
 
-    let failure = open_secondary(
-        &store_path,
-        temporary.path().join("secondary"),
-        &activations,
-        RawBlobRetention::All,
-    )?
-    .err()
-    .ok_or("a corrupt store-control row must refuse admission")?;
-    assert!(
-        matches!(
-            &failure,
-            CanonicalStoreError::AdmissionRefused { reason, .. }
-                if reason.starts_with("store-control iteration failed: Corruption")
-        ),
-        "unexpected failure: {failure:?}"
-    );
-    assert!(!failure.is_missing_table_file());
+        let failure = open_secondary(
+            &store_path,
+            temporary.path().join("secondary"),
+            &activations,
+            retention,
+        )?
+        .err()
+        .ok_or("a corrupt store-control row must refuse admission")?;
+        assert!(
+            matches!(
+                &failure,
+                CanonicalStoreError::AdmissionRefused { reason, .. }
+                    if reason.starts_with("store-control iteration failed: Corruption")
+            ),
+            "{retention}: unexpected failure: {failure:?}"
+        );
+        assert!(!failure.is_missing_table_file(), "{retention}");
+    }
     Ok(())
 }
 
@@ -1353,33 +1357,37 @@ fn a_secondary_adopting_the_writer_schedule_refuses_another_network()
 #[test]
 fn secondary_and_reopened_primary_serve_the_last_durable_fence_after_the_primary_drops()
 -> Result<(), Box<dyn std::error::Error>> {
-    let temporary = TempDir::new()?;
-    let store_path = temporary.path().join("canonical");
     let activations = super::test_network_upgrade_activations(Network::ZcashTestnet)?;
-    let (final_fence, final_epoch) = {
-        let store = published_store(
+    for retention in STORED_SET_COMPOSITIONS {
+        let temporary = TempDir::new()?;
+        let store_path = temporary.path().join("canonical");
+        let (final_fence, final_epoch) = {
+            let store = published_store_with_retention(
+                &store_path,
+                REORG_WINDOW,
+                BlockHeight::new(4),
+                BlockHeight::new(2),
+                retention,
+            )?;
+            let store = append_block_five_with_retention(store, &activations, retention)?;
+            (store.event_fence(), store.chain_epoch()?)
+        };
+
+        let secondary = open_secondary(
             &store_path,
-            REORG_WINDOW,
-            BlockHeight::new(4),
-            BlockHeight::new(2),
-        )?;
-        let store = append_block_five(store, &activations)?;
-        (store.event_fence(), store.chain_epoch()?)
-    };
+            temporary.path().join("secondary"),
+            &activations,
+            retention,
+        )??;
+        assert_eq!(secondary.event_fence(), final_fence, "{retention}");
+        assert_eq!(secondary.chain_epoch()?, final_epoch, "{retention}");
+        assert!(secondary.block_header_at(BlockHeight::new(5))?.is_some());
 
-    let secondary = open_secondary(
-        &store_path,
-        temporary.path().join("secondary"),
-        &activations,
-        RawBlobRetention::All,
-    )??;
-    assert_eq!(secondary.event_fence(), final_fence);
-    assert_eq!(secondary.chain_epoch()?, final_epoch);
-    assert!(secondary.block_header_at(BlockHeight::new(5))?.is_some());
-
-    let restarted = open_store(&store_path, &activations, REORG_WINDOW)?;
-    assert_eq!(restarted.event_fence(), final_fence);
-    assert_eq!(restarted.chain_epoch()?, final_epoch);
+        let restarted =
+            open_store_with_retention(&store_path, &activations, REORG_WINDOW, retention)?;
+        assert_eq!(restarted.event_fence(), final_fence, "{retention}");
+        assert_eq!(restarted.chain_epoch()?, final_epoch, "{retention}");
+    }
     Ok(())
 }
 
@@ -1771,11 +1779,25 @@ fn append_block_five(
     store: RocksDbCanonicalStore,
     activations: &zinder_core::NetworkUpgradeActivations,
 ) -> Result<RocksDbCanonicalStore, Box<dyn std::error::Error>> {
+    append_block_five_with_retention(store, activations, RawBlobRetention::All)
+}
+
+fn append_block_five_with_retention(
+    store: RocksDbCanonicalStore,
+    activations: &zinder_core::NetworkUpgradeActivations,
+    retention: RawBlobRetention,
+) -> Result<RocksDbCanonicalStore, Box<dyn std::error::Error>> {
     let fence = store.event_fence();
     let (store, _) = store.commit_live_append(
         CanonicalLiveAppend::new(
             fence,
-            replacement_block(BlockHeight::new(5), [5; 32], [4; 32], 105)?,
+            replacement_block_with_retention(
+                BlockHeight::new(5),
+                [5; 32],
+                [4; 32],
+                105,
+                retention,
+            )?,
             Vec::new(),
             BlockId::new(BlockHeight::new(3), BlockHash::from_bytes([3; 32])),
             UnixTimestampMillis::new(1_750_000_000_002),

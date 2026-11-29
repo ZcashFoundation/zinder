@@ -519,6 +519,8 @@ mod tests {
     const ACTIVATION_SCHEDULE_CRASH_CHILD: &str =
         "canonical_store::builder::tests::activation_schedule_crash_child_process";
 
+    mod settled_segment_tamper;
+
     #[test]
     fn builder_refuses_every_existing_path() -> Result<(), Box<dyn std::error::Error>> {
         let temporary = TempDir::new()?;
