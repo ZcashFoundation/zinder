@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use tokio::task::{JoinError, JoinHandle};
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use zinder_runtime::{ComposedReadiness, Readiness, ReadinessCause, ReadinessInput};
 use zinder_store::CanonicalStoreError;
@@ -203,24 +203,31 @@ where
 {
     let canonical_loop = canonical.map(|catch_up| {
         let readiness = readiness.clone();
-        spawn_catch_up_loop(catch_up, interval, cancel.clone(), move |outcome| {
+        spawn_catch_up_loop(
+            catch_up,
+            "canonical-catch-up",
+            interval,
+            cancel.clone(),
+            move |outcome| {
+                readiness.publish_input(
+                    ReadinessInput::CanonicalCatchup,
+                    catch_up_cause(outcome, "canonical_secondary_catchup_failed"),
+                );
+            },
+        )
+    });
+    let views_loop =
+        spawn_catch_up_loop(views, "view-catch-up", interval, cancel, move |outcome| {
+            let outcome = match outcome {
+                Ok(None) => return,
+                Ok(Some(outcome)) => Ok(outcome),
+                Err(stopped) => Err(stopped),
+            };
             readiness.publish_input(
-                ReadinessInput::CanonicalCatchup,
-                catch_up_cause(outcome, "canonical_secondary_catchup_failed"),
+                ReadinessInput::MaterializedViewCatchup,
+                catch_up_cause(outcome, "materialized_view_secondary_catchup_failed"),
             );
-        })
-    });
-    let views_loop = spawn_catch_up_loop(views, interval, cancel, move |outcome| {
-        let outcome = match outcome {
-            Ok(None) => return,
-            Ok(Some(outcome)) => Ok(outcome),
-            Err(join_error) => Err(join_error),
-        };
-        readiness.publish_input(
-            ReadinessInput::MaterializedViewCatchup,
-            catch_up_cause(outcome, "materialized_view_secondary_catchup_failed"),
-        );
-    });
+        });
     tokio::spawn(async move {
         if let Some(canonical_loop) = canonical_loop {
             drop(canonical_loop.await);
@@ -229,11 +236,17 @@ where
     })
 }
 
-/// Runs `catch_up` on a blocking thread every `interval` and passes each
-/// outcome to `publish`. Cancellation ends the loop even while a call is in
-/// flight; the call finishes on its own thread.
+/// Runs `catch_up` every `interval` and passes each outcome to `publish`.
+///
+/// The calls run on a dedicated worker thread rather than the runtime's
+/// blocking pool, because the runtime waits for its blocking pool when it
+/// shuts down: a stalled `RocksDB` call there would keep the process alive
+/// after `SIGTERM`. Cancellation ends the loop even while a call is in flight.
+/// The worker then exits once its call returns, releasing what `catch_up`
+/// holds, and a call that never returns ends with the process.
 fn spawn_catch_up_loop<CatchUp, Outcome, Publish>(
     catch_up: CatchUp,
+    name: &'static str,
     interval: Duration,
     cancel: CancellationToken,
     mut publish: Publish,
@@ -241,28 +254,92 @@ fn spawn_catch_up_loop<CatchUp, Outcome, Publish>(
 where
     CatchUp: Fn() -> Outcome + Send + Sync + 'static,
     Outcome: Send + 'static,
-    Publish: FnMut(Result<Outcome, JoinError>) + Send + 'static,
+    Publish: FnMut(Result<Outcome, CatchUpWorkerStopped>) + Send + 'static,
 {
     let catch_up = Arc::new(catch_up);
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut worker: Option<CatchUpWorker<Outcome>> = None;
         loop {
             tokio::select! {
                 _ = interval.tick() => {}
                 () = cancel.cancelled() => break,
             }
-            let catch_up = Arc::clone(&catch_up);
+            let reply = match worker.take() {
+                Some(running) => Ok(running),
+                None => CatchUpWorker::spawn(Arc::clone(&catch_up), name),
+            }
+            .and_then(|running| {
+                let reply = running.request()?;
+                worker = Some(running);
+                Ok(reply)
+            });
+            let Ok(reply) = reply else {
+                publish(Err(CatchUpWorkerStopped));
+                continue;
+            };
             tokio::select! {
-                outcome = tokio::task::spawn_blocking(move || catch_up()) => publish(outcome),
+                outcome = reply => {
+                    if outcome.is_err() {
+                        // The worker's call panicked; the next tick starts another.
+                        worker = None;
+                    }
+                    publish(outcome.map_err(|_| CatchUpWorkerStopped));
+                }
                 () = cancel.cancelled() => break,
             }
         }
     })
 }
 
+/// The catch-up worker thread stopped before it answered.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CatchUpWorkerStopped;
+
+impl std::fmt::Display for CatchUpWorkerStopped {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the catch-up worker thread stopped before it answered")
+    }
+}
+
+/// One thread that runs a catch-up per request, detached from the runtime.
+struct CatchUpWorker<Outcome> {
+    requests: std::sync::mpsc::Sender<tokio::sync::oneshot::Sender<Outcome>>,
+}
+
+impl<Outcome: Send + 'static> CatchUpWorker<Outcome> {
+    fn spawn<CatchUp>(
+        catch_up: Arc<CatchUp>,
+        name: &'static str,
+    ) -> Result<Self, CatchUpWorkerStopped>
+    where
+        CatchUp: Fn() -> Outcome + Send + Sync + 'static,
+    {
+        let (requests, received) =
+            std::sync::mpsc::channel::<tokio::sync::oneshot::Sender<Outcome>>();
+        std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(move || {
+                while let Ok(reply) = received.recv() {
+                    drop(reply.send(catch_up()));
+                }
+            })
+            .map_err(|_| CatchUpWorkerStopped)?;
+        Ok(Self { requests })
+    }
+
+    fn request(&self) -> Result<tokio::sync::oneshot::Receiver<Outcome>, CatchUpWorkerStopped> {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        self.requests
+            .send(reply)
+            .map_err(|_| CatchUpWorkerStopped)?;
+        Ok(answer)
+    }
+}
+
 fn catch_up_cause(
-    outcome: Result<Result<(), MaterializedViewStoreError>, JoinError>,
+    outcome: Result<Result<(), MaterializedViewStoreError>, CatchUpWorkerStopped>,
     failure_event: &'static str,
 ) -> ReadinessCause {
     match outcome {
@@ -276,12 +353,12 @@ fn catch_up_cause(
             );
             catch_up_failure_cause(&error)
         }
-        Err(join_error) => {
+        Err(stopped) => {
             tracing::warn!(
                 target: "zinder::explorer",
                 event = failure_event,
-                error = %join_error,
-                "explorer secondary catch-up task failed"
+                error = %stopped,
+                "explorer secondary catch-up worker failed"
             );
             ReadinessCause::StorageUnavailable
         }

@@ -94,6 +94,9 @@ const MATERIALIZED_VIEW_STATE_VERSION: u8 = 1;
 const MATERIALIZED_VIEW_STATE_LEN: usize = 94;
 const CHAIN_EVENT_TRANSITION_KEY: &[u8] = b"\x00\x05chain_event_transition";
 const REPLAY_STOP_KEY: &[u8] = b"\x00\x06materialized_view_replay_stop";
+/// Longest a reader waits for an in-progress secondary catch-up. Past it the
+/// reader treats the views as unsettled instead of blocking its thread.
+const CATCH_UP_SETTLE_WAIT: Duration = Duration::from_millis(100);
 /// Revision of the view data, which every commit but a status refresh moves
 /// in the same batch, so a reader can tell whether its reads spanned a write.
 const VIEW_DATA_REVISION_KEY: &[u8] = b"\x00\x07view_data_revision";
@@ -626,6 +629,9 @@ pub struct MaterializedViewStore {
     /// Whether the latest secondary catch-up failed, so readers serve no view
     /// from a state the secondary could not refresh or validate.
     catch_up_failed: Arc<AtomicBool>,
+    /// When the secondary catch-up in progress started, so a reader can tell
+    /// a stalled catch-up without waiting on the barrier again.
+    catch_up_started: Arc<Mutex<Option<Instant>>>,
 }
 
 /// Whether the views were current when a reader admitted them: the
@@ -637,6 +643,7 @@ pub struct MaterializedViewStore {
 pub struct MaterializedViewReplayStopWatch {
     generation: u64,
     revision: Option<u64>,
+    unsettled: bool,
     stopped: bool,
 }
 
@@ -662,7 +669,7 @@ pub struct MaterializedViewStoreReadSnapshot<'store> {
 enum MaterializedViewReadConsistency<'store> {
     Primary(Snapshot<'store>),
     Secondary {
-        _catch_up_guard: RwLockReadGuard<'store, ()>,
+        _catch_up_guard: Option<RwLockReadGuard<'store, ()>>,
     },
 }
 
@@ -1058,8 +1065,11 @@ impl MaterializedViewStore {
     #[must_use]
     pub fn read_snapshot(&self) -> MaterializedViewStoreReadSnapshot<'_> {
         let consistency = if self.is_secondary {
+            // A stalled catch-up must not block a reader: past the bound it
+            // reads without the guard, and the response's view watch, which
+            // records the catch-up as unsettled, refuses it.
             MaterializedViewReadConsistency::Secondary {
-                _catch_up_guard: self.catch_up_barrier.read(),
+                _catch_up_guard: self.settled_read(),
             }
         } else {
             MaterializedViewReadConsistency::Primary(Snapshot::new(self.db.as_ref()))
@@ -1293,6 +1303,7 @@ impl MaterializedViewStore {
             view_state_generation: Arc::new(AtomicU64::new(0)),
             view_data_revision: Arc::new(Mutex::new(0)),
             catch_up_failed: Arc::new(AtomicBool::new(false)),
+            catch_up_started: Arc::new(Mutex::new(None)),
         };
         *store.view_data_revision.lock() = store.persisted_view_data_revision()?;
         store.admit_locked_primary(is_fresh_store, manifest_admission)?;
@@ -1400,6 +1411,7 @@ impl MaterializedViewStore {
             view_state_generation: Arc::new(AtomicU64::new(0)),
             view_data_revision: Arc::new(Mutex::new(0)),
             catch_up_failed: Arc::new(AtomicBool::new(false)),
+            catch_up_started: Arc::new(Mutex::new(None)),
         };
         store.admit_open_secondary_store(manifest_admission)?;
         store.record_rocksdb_properties();
@@ -1439,7 +1451,8 @@ impl MaterializedViewStore {
         if !self.is_secondary {
             return Ok(());
         }
-        let _catch_up_guard = self.catch_up_barrier.write();
+        *self.catch_up_started.lock() = Some(Instant::now());
+        let catch_up_guard = self.catch_up_barrier.write();
         let outcome = Self::retry_secondary_validation(
             true,
             || self.catch_up_secondary(),
@@ -1457,7 +1470,32 @@ impl MaterializedViewStore {
         {
             self.view_state_generation.fetch_add(1, Ordering::AcqRel);
         }
+        *self.catch_up_started.lock() = None;
+        drop(catch_up_guard);
         outcome
+    }
+
+    /// Waits a bounded time for an in-progress secondary catch-up, or not at
+    /// all once one has held the barrier past the bound, and returns the read
+    /// guard when the catch-up settled. `None` means the views are unsettled.
+    fn settled_read(&self) -> Option<RwLockReadGuard<'_, ()>> {
+        if self.catch_up_stalled() {
+            return None;
+        }
+        self.catch_up_barrier.try_read_for(CATCH_UP_SETTLE_WAIT)
+    }
+
+    /// Returns whether a secondary catch-up has held the barrier past the
+    /// settle bound.
+    ///
+    /// A stalled catch-up can hold `RocksDB`'s own database lock, so a read
+    /// started meanwhile may block too: while this holds, readers withdraw the
+    /// views instead of reading the store.
+    #[must_use]
+    pub fn catch_up_stalled(&self) -> bool {
+        self.catch_up_started
+            .lock()
+            .is_some_and(|started| started.elapsed() >= CATCH_UP_SETTLE_WAIT)
     }
 
     fn retry_secondary_validation(
@@ -1523,12 +1561,26 @@ impl MaterializedViewStore {
     /// reads.
     #[must_use]
     pub fn replay_stop_watch(&self) -> MaterializedViewReplayStopWatch {
-        let _settled = self.is_secondary.then(|| self.catch_up_barrier.read());
+        let settled = self.is_secondary.then(|| self.settled_read());
+        // A catch-up that holds the barrier past the bound leaves the views
+        // unsettled: they are withdrawn, and the watch reads nothing from a
+        // store whose reads could block behind it.
+        let unsettled = matches!(settled, Some(None));
+        if unsettled {
+            return MaterializedViewReplayStopWatch {
+                generation: self.view_state_generation.load(Ordering::Acquire),
+                revision: None,
+                unsettled,
+                stopped: true,
+            };
+        }
         let revision = self.persisted_view_data_revision();
         MaterializedViewReplayStopWatch {
             generation: self.view_state_generation.load(Ordering::Acquire),
             revision: revision.as_ref().ok().copied(),
-            stopped: self.catch_up_failed.load(Ordering::Acquire)
+            unsettled,
+            stopped: unsettled
+                || self.catch_up_failed.load(Ordering::Acquire)
                 || revision.is_err()
                 || !matches!(self.replay_stop(), Ok(None)),
         }
@@ -4144,6 +4196,52 @@ mod tests {
             "rows read after this catch-up may belong to a stopped view"
         );
         assert!(secondary.replay_stop_watch().stopped());
+        Ok(())
+    }
+
+    #[test]
+    fn a_stalled_catch_up_leaves_readers_unblocked_and_the_views_unsettled() -> Result<()> {
+        let directory = tempdir()?;
+        let primary_path = directory.path().join("primary");
+        let primary =
+            MaterializedViewStore::open(&primary_path, MaterializedViewStoreOptions::default())?;
+        let secondary = MaterializedViewStore::open_secondary(
+            &primary_path,
+            directory.path().join("secondary"),
+            MaterializedViewStoreOptions::default(),
+        )?;
+        drop(primary);
+        // Reading a FIFO blocks until a writer opens it, as a stalled
+        // file read does.
+        let current = primary_path.join("CURRENT");
+        std::fs::remove_file(&current)?;
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&current)
+                .status()?
+                .success()
+        );
+        let stalled = secondary.clone();
+        let catch_up = std::thread::spawn(move || drop(stalled.try_catch_up()));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !secondary.replay_stop_watch().stopped() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let started = Instant::now();
+        let watch = secondary.replay_stop_watch();
+        drop(secondary.read_snapshot().replay_stop());
+        assert!(
+            watch.stopped(),
+            "views a stalled catch-up holds are withdrawn"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "readers must not wait for the stalled catch-up"
+        );
+        // Release the stalled read so the catch-up thread ends.
+        drop(std::fs::OpenOptions::new().write(true).open(&current)?);
+        assert!(catch_up.join().is_ok(), "the catch-up thread panicked");
         Ok(())
     }
 

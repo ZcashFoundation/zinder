@@ -29,8 +29,8 @@ use zinder_proto::{
         EXPLORER_TRANSACTION_FEES_V1,
     },
     v1::explorer::{
-        BlockDetailRequest, BlockSummary, BlockSummaryRecord, ServerInfoRequest,
-        block_detail_request, explorer_query_client::ExplorerQueryClient,
+        BlockDetailRequest, BlockSummary, BlockSummaryRecord, DisplacedBlockHistoryRequest,
+        ServerInfoRequest, block_detail_request, explorer_query_client::ExplorerQueryClient,
     },
 };
 use zinder_runtime::BearerTokenClientInterceptor;
@@ -672,6 +672,145 @@ async fn explorer_startup_exports_settled_segment_metrics_from_opened_readers() 
 
     let _ = child.0.kill().await;
     let _ = child.0.wait().await;
+    drop(seeded);
+    outcome
+}
+
+async fn readyz_status(ops_addr: SocketAddr) -> eyre::Result<String> {
+    let mut stream = TcpStream::connect(ops_addr).await?;
+    stream
+        .write_all(
+            format!("GET /readyz HTTP/1.1\r\nHost: {ops_addr}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await?;
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await?;
+    let text = String::from_utf8(response)?;
+    Ok(text.lines().next().unwrap_or_default().to_owned())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stalled_view_catch_up_blocks_neither_rpcs_nor_shutdown() -> eyre::Result<()> {
+    let seeded = seed_settled_explorer_fixture()?;
+    let grpc = unused_loopback_addr()?;
+    let ops = unused_loopback_addr()?;
+    let dir = tempdir()?;
+    let token_path = dir.path().join("explorer.token");
+    fs::write(&token_path, "test-token")?;
+    let mut child = ExplorerChildGuard(
+        zinder_explorer_tokio_command()
+            .args([
+                "--network",
+                "zcash-regtest",
+                "--storage-path",
+                path_str(seeded.canonical_primary_path())?,
+                "--secondary-path",
+                path_str(&dir.path().join("secondary"))?,
+                "--listen-addr",
+                &grpc.to_string(),
+                "--ops-listen-addr",
+                &ops.to_string(),
+                "--bearer-token-path",
+                path_str(&token_path)?,
+            ])
+            .spawn()?,
+    );
+    let current = zinder_materialized_views::MaterializedViewStore::path_for_canonical(
+        seeded.canonical_primary_path(),
+    )
+    .join("CURRENT");
+
+    let outcome = async {
+        let probe = await_explorer_subprocess_ready(grpc, ops, &mut child).await?;
+        let token = "test-token".parse()?;
+        let explorer = ExplorerQueryClient::with_interceptor(
+            probe.channel(),
+            BearerTokenClientInterceptor::new(Some(&token))?,
+        );
+        let block_one = || BlockDetailRequest {
+            selector: Some(block_detail_request::Selector::BlockHeight(1)),
+            at_epoch_id: None,
+        };
+        timeout(Duration::from_secs(10), async {
+            while explorer
+                .clone()
+                .block_transactions(block_one())
+                .await
+                .is_err()
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .map_err(|_| eyre::eyre!("the Explorer never served its views"))?;
+
+        // From here, reading the view store's CURRENT file blocks, so the
+        // Explorer's next view catch-up stalls holding its catch-up barrier.
+        fs::remove_file(&current)?;
+        eyre::ensure!(Command::new("mkfifo").arg(&current).status()?.success());
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let refused = explorer
+                    .clone()
+                    .block_transactions(block_one())
+                    .await
+                    .err()
+                    .is_some_and(|status| status.code() == tonic::Code::Unavailable);
+                if refused {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .map_err(|_| eyre::eyre!("view RPCs kept serving through the stalled catch-up"))?;
+
+        let started = tokio::time::Instant::now();
+        let mut calls = tokio::task::JoinSet::new();
+        for _ in 0..32 {
+            let mut client = explorer.clone();
+            calls.spawn(async move { client.block_transactions(block_one()).await });
+        }
+        while let Some(call) = calls.join_next().await {
+            let code = call?.err().map(|status| status.code());
+            eyre::ensure!(
+                code == Some(tonic::Code::Unavailable),
+                "a view RPC during the stall returned {code:?}"
+            );
+        }
+        eyre::ensure!(
+            started.elapsed() < Duration::from_secs(5),
+            "view RPCs waited on the stalled catch-up"
+        );
+        explorer
+            .clone()
+            .displaced_block_history(DisplacedBlockHistoryRequest::default())
+            .await?;
+        let readyz = readyz_status(ops).await?;
+        eyre::ensure!(readyz.contains("200"), "{readyz}");
+
+        let pid = child
+            .0
+            .id()
+            .ok_or_else(|| eyre::eyre!("the Explorer has no pid"))?;
+        eyre::ensure!(
+            Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status()?
+                .success()
+        );
+        let exited = timeout(Duration::from_secs(10), child.0.wait())
+            .await
+            .map_err(|_| {
+                eyre::eyre!("the Explorer outlived SIGTERM behind the stalled catch-up")
+            })??;
+        eyre::ensure!(exited.success(), "{exited}");
+        Ok(())
+    }
+    .await;
+
+    let _ = fs::remove_file(&current);
     drop(seeded);
     outcome
 }

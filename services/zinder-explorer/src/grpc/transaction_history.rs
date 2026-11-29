@@ -152,9 +152,6 @@ impl TransactionHistoryMaterializedViewReadApi for TransactionHistoryMaterialize
         if !self.store.has_consumer(TRANSACTION_HISTORY_CONSUMER_NAME) {
             return Ok(TransactionHistoryMaterializedViewReadiness::Omitted);
         }
-        self.store
-            .try_catch_up()
-            .map_err(TransactionHistoryMaterializedViewReadError::Storage)?;
         match self.store.replay_stop() {
             Ok(None) => {}
             Ok(Some(_)) => {
@@ -322,6 +319,22 @@ pub(crate) async fn transaction_history(
         ) as i32,
     };
     Ok(Response::new(response))
+}
+
+/// Returns whether the transaction history's recorded epoch resolves through
+/// `WalletQuery`, as the method's first wallet call requires, so `ServerInfo`
+/// advertises the history only while the method can answer.
+pub(crate) async fn transaction_history_epoch_resolves(
+    reader: &dyn TransactionHistoryMaterializedViewReadApi,
+    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+) -> bool {
+    let Ok(TransactionHistoryMaterializedViewReadiness::Available(state)) = reader.readiness()
+    else {
+        return false;
+    };
+    resolve_transaction_history_chain_epoch(wallet_client, state)
+        .await
+        .is_ok()
 }
 
 async fn resolve_transaction_history_chain_epoch(

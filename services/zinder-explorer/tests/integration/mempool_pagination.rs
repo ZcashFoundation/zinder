@@ -729,9 +729,20 @@ impl WalletQuery for ScriptedWalletQuery {
 
     async fn visible_tip_block(
         &self,
-        _request: Request<VisibleTipBlockRequest>,
+        request: Request<VisibleTipBlockRequest>,
     ) -> Result<Response<VisibleTipBlockResponse>, Status> {
         self.run_hook("VisibleTipBlock")?;
+        // This reader retains only its current epoch, 1.
+        if request
+            .into_inner()
+            .at_epoch_id
+            .is_some_and(|epoch_id| epoch_id != 1)
+        {
+            return Err(zinder_proto::status_for_reason(
+                ErrorReason::ChainEpochPinUnavailable,
+                "the epoch is no longer retained",
+            ));
+        }
         Ok(Response::new(VisibleTipBlockResponse {
             chain_view: Some(test_chain_view(1)),
             visible_tip_block: Some(wallet::BlockId {
@@ -995,6 +1006,208 @@ async fn a_replay_write_during_the_recent_transactions_tip_call_refuses_the_page
     assert!(
         retried.is_ok(),
         "the retry reads one view state: {retried:?}"
+    );
+    Ok(())
+}
+
+/// Seeds view rows for `height` on a branch whose block there is `hash`.
+fn seed_view_block(
+    primary: &MaterializedViewStore,
+    height: u32,
+    hash: &str,
+    transaction_id: &str,
+) -> Result<()> {
+    primary.put_consumer(
+        BLOCK_SUMMARY_COLUMN_FAMILY,
+        &BlockSummaryConsumer::key_for_height(BlockHeight::new(height)),
+        &BlockSummaryRecord {
+            summary: Some(BlockSummary {
+                block_height: height,
+                block_hash: hash.to_owned(),
+                transaction_count: 1,
+                confirmations: 1,
+                is_canonical: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+        .encode_to_vec(),
+    )?;
+    primary.put_consumer(
+        zinder_materialized_views::RECENT_TRANSACTIONS_COLUMN_FAMILY,
+        &zinder_materialized_views::RecentTransactionsConsumer::key_for_row(
+            BlockHeight::new(height),
+            0,
+        ),
+        &zinder_proto::v1::explorer::RecentTransactionEntry {
+            transaction_id: transaction_id.to_owned(),
+            block_height: height,
+            block_hash: hash.to_owned(),
+            is_coinbase: true,
+            ..Default::default()
+        }
+        .encode_to_vec(),
+    )?;
+    primary.put_consumer(
+        zinder_materialized_views::TRANSACTION_HISTORY_COLUMN_FAMILY,
+        &zinder_materialized_views::TransactionHistoryConsumer::key_for_row(
+            BlockHeight::new(height),
+            0,
+        ),
+        &zinder_proto::v1::explorer::TransactionHistoryEntry {
+            transaction_id: transaction_id.to_owned(),
+            block_height: height,
+            block_hash: hash.to_owned(),
+            is_coinbase: true,
+            ..Default::default()
+        }
+        .encode_to_vec(),
+    )?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn views_ahead_of_the_reported_tip_serve_only_rows_at_or_below_it() -> Result<()> {
+    let chain_fixture = ChainFixture::new(Network::ZcashRegtest).extend_blocks(1);
+    let (tempdir, secondary) = open_seeded_materialized_view_store(&chain_fixture)?;
+    {
+        // WalletQuery reports P at height 1. The views hold P and a block A
+        // above it on a branch the canonical chain may already have replaced.
+        let primary = MaterializedViewStore::open(
+            tempdir.path().join("mv-primary"),
+            MaterializedViewStoreOptions {
+                sync_writes: false,
+                consumers: MaterializedViewStore::bundled_consumers(),
+                rocksdb_resource_budget: zinder_store::RocksDbResourceBudget::for_local_tests(),
+                reorg_policy: None,
+            },
+        )?;
+        seed_view_block(&primary, 1, &test_block_tip().hash, &"c1".repeat(32))?;
+        seed_view_block(&primary, 2, &"a2".repeat(32), &"a2".repeat(32))?;
+    }
+    secondary.try_catch_up()?;
+    let activations = NetworkUpgradeActivations::empty(Network::ZcashRegtest);
+    let wallet = ScriptedWalletQuery::three_page_snapshot(
+        build_wallet_entries(0, 1, 1_750_000_000_000, &activations)?,
+        build_wallet_entries(1, 1, 1_750_000_100_000, &activations)?,
+        build_wallet_entries(2, 1, 1_750_000_200_000, &activations)?,
+    );
+    let (mut client, guard) = spawn_explorer_over_views(wallet, tempdir, secondary).await?;
+
+    let recent = client
+        .recent_transactions(RecentTransactionsRequest {
+            max_entries: 10,
+            from_cursor: Vec::new(),
+        })
+        .await?
+        .into_inner();
+    let mut recent_heights = Vec::new();
+    let mut recent_stream = recent;
+    while let Some(chunk) = recent_stream.message().await? {
+        recent_heights.extend(chunk.entries.iter().map(|entry| entry.block_height));
+    }
+    let overview = client
+        .overview_snapshot(OverviewSnapshotRequest::default())
+        .await?
+        .into_inner();
+    let fees = client
+        .fee_summary(zinder_proto::v1::explorer::FeeSummaryRequest {
+            start_height: 1,
+            end_height: 2,
+        })
+        .await?
+        .into_inner();
+    guard.shutdown().await;
+
+    assert_eq!(recent_heights, vec![1], "A's row is above the reported tip");
+    assert_eq!(
+        overview
+            .recent_transactions
+            .iter()
+            .map(|entry| entry.block_height)
+            .collect::<Vec<_>>(),
+        vec![1]
+    );
+    assert_eq!(
+        fees.block_count, 1,
+        "the fee summary stops at the reported tip"
+    );
+    assert_eq!(
+        fees.freshness
+            .and_then(|freshness| freshness.chain_view)
+            .and_then(|chain_view| chain_view.indexed_tip)
+            .and_then(|indexed| indexed.tip)
+            .map(|tip| tip.height),
+        Some(1),
+        "the rows describe the views through the reported tip"
+    );
+    Ok(())
+}
+
+async fn server_info_capabilities_over_history_at_epoch(epoch_id: u64) -> Result<Vec<String>> {
+    let chain_fixture = ChainFixture::new(Network::ZcashRegtest).extend_blocks(1);
+    let (tempdir, secondary) = open_seeded_materialized_view_store(&chain_fixture)?;
+    {
+        let primary = MaterializedViewStore::open(
+            tempdir.path().join("mv-primary"),
+            MaterializedViewStoreOptions {
+                sync_writes: false,
+                consumers: MaterializedViewStore::bundled_consumers(),
+                rocksdb_resource_budget: zinder_store::RocksDbResourceBudget::for_local_tests(),
+                reorg_policy: None,
+            },
+        )?;
+        let tip_hash = zinder_core::wire::decode_rpc_block_hash_hex(&test_block_tip().hash)?;
+        primary.put_consumer_state(
+            zinder_materialized_views::TRANSACTION_HISTORY_CONSUMER_NAME,
+            zinder_materialized_views::MaterializedViewState {
+                chain_epoch_id: zinder_core::ChainEpochId::new(epoch_id),
+                tip_height: BlockHeight::new(1),
+                tip_hash,
+                revision: 1,
+                coverage: Some(zinder_materialized_views::MaterializedViewCoverage {
+                    complete_from_height: BlockHeight::new(1),
+                    complete_through_height: BlockHeight::new(1),
+                    complete_through_hash: tip_hash,
+                }),
+            },
+        )?;
+    }
+    secondary.try_catch_up()?;
+    let activations = NetworkUpgradeActivations::empty(Network::ZcashRegtest);
+    let wallet = ScriptedWalletQuery::three_page_snapshot(
+        build_wallet_entries(0, 1, 1_750_000_000_000, &activations)?,
+        build_wallet_entries(1, 1, 1_750_000_100_000, &activations)?,
+        build_wallet_entries(2, 1, 1_750_000_200_000, &activations)?,
+    );
+    let (mut client, guard) = spawn_explorer_over_views(wallet, tempdir, secondary).await?;
+    let capabilities = client
+        .server_info(zinder_proto::v1::explorer::ServerInfoRequest {})
+        .await?
+        .into_inner()
+        .info
+        .and_then(|server_info| server_info.common)
+        .map(|common| common.capabilities)
+        .ok_or_else(|| eyre!("server info missing common"))?;
+    guard.shutdown().await;
+    Ok(capabilities)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn history_recorded_at_an_expired_epoch_is_not_advertised() -> Result<()> {
+    let advertises_history = |capabilities: &[String]| {
+        capabilities.iter().any(|capability| {
+            capability == zinder_proto::capabilities::EXPLORER_TRANSACTION_HISTORY_V1
+                || capability == zinder_proto::capabilities::EXPLORER_TRANSACTION_HISTORY_V2
+        })
+    };
+    let current = server_info_capabilities_over_history_at_epoch(1).await?;
+    let expired = server_info_capabilities_over_history_at_epoch(7).await?;
+
+    assert!(advertises_history(&current), "{current:?}");
+    assert!(
+        !advertises_history(&expired),
+        "the history method fails while its epoch no longer resolves: {expired:?}"
     );
     Ok(())
 }

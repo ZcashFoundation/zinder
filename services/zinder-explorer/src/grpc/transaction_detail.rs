@@ -351,9 +351,6 @@ fn resolve_materialized_transparent_output_spends(
     transaction: &ResolvedTransactionDetail,
     requested_outpoints: &[TransparentOutPoint],
 ) -> Result<TransparentOutputSpends, Status> {
-    materialized_view_store
-        .try_catch_up()
-        .map_err(|error| ExplorerError::internal(error.to_string()))?;
     let expected_epoch = chain_epoch_from_message(chain_epoch.clone())
         .map_err(|error| ExplorerError::internal(error.to_string()))?;
     let mined_height = transaction

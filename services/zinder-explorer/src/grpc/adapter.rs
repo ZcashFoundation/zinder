@@ -26,7 +26,8 @@ use zinder_core::{
 };
 use zinder_proto::capabilities::{
     CapabilitySurface, EXPLORER_BLOCK_PRODUCTION_TIME_RANGE_V1, EXPLORER_CHAIN_REORG_HISTORY_V1,
-    EXPLORER_CONVENTIONAL_FEE_DISTRIBUTION_V1, EXPLORER_SERVER_INFO_V1,
+    EXPLORER_CONVENTIONAL_FEE_DISTRIBUTION_V1, EXPLORER_FEE_SUMMARY_V1,
+    EXPLORER_OVERVIEW_SNAPSHOT_V1, EXPLORER_SERVER_INFO_V1, EXPLORER_TRANSACTION_RECENT_V1,
     EXPLORER_TRANSPARENT_ADDRESS_ACTIVITY_V2, EXPLORER_TRANSPARENT_ADDRESS_RANKING_V1,
     ExplorerReadiness, capabilities_for_surface,
 };
@@ -94,8 +95,8 @@ use super::displaced_blocks::{
 use super::error::ExplorerError;
 use super::fee_summary::query_fee_summary;
 use super::freshness::{
-    UpstreamObservationCache, attach_upstream_observation, build_explorer_freshness,
-    read_materialized_view_status, spawn_upstream_observation_probe_task, views_on_reported_chain,
+    UpstreamObservationCache, ViewAdmission, attach_upstream_observation, build_explorer_freshness,
+    read_materialized_view_status, spawn_upstream_observation_probe_task, view_admission,
     vouched_view_status,
 };
 use super::mempool::{query_mempool_activity, query_mempool_snapshot, query_mempool_summary};
@@ -114,6 +115,7 @@ use super::transaction_history::{
     TransactionHistoryContext, TransactionHistoryMaterializedViewReadApi,
     TransactionHistoryMaterializedViewReadError, TransactionHistoryMaterializedViewReader,
     TransactionHistoryMaterializedViewReadiness, transaction_history,
+    transaction_history_epoch_resolves,
 };
 use super::transparent_address_activity::{
     TransparentAddressActivityContext, query_transparent_address_activity,
@@ -351,9 +353,11 @@ impl ExplorerQueryGrpcAdapter {
     fn advertised_capability_readiness(
         &self,
         views: Option<&MaterializedViewStore>,
+        history_admitted: bool,
     ) -> ExplorerReadiness {
         let wallet_query_online = self.wallet_query_endpoint.is_some();
         let transaction_history_readiness = views
+            .filter(|_| history_admitted)
             .and_then(|_| self.materialized_views.get())
             .and_then(|attached| attached.transaction_history.readiness().ok());
         let transaction_history_complete = transaction_history_readiness.is_some_and(|state| {
@@ -380,26 +384,41 @@ impl ExplorerQueryGrpcAdapter {
     /// wallet descriptor observed by `ServerInfo`.
     #[must_use]
     pub fn advertised_capabilities(&self) -> Vec<&'static str> {
-        self.capabilities_with_wallet(self.wallet_capabilities.cached().as_deref(), self.views())
+        self.capabilities_with_wallet(
+            self.wallet_capabilities.cached().as_deref(),
+            self.views(),
+            true,
+        )
     }
 
     /// Returns the capabilities `ServerInfo` advertises.
     ///
-    /// Block-derived view capabilities need `admitted` views, which are on
-    /// the reported chain. Event-derived ones, such as the reorg-incident log,
-    /// record what was observed rather than serve chain rows, so they need
-    /// only current views.
+    /// Each view capability follows the admission its handler runs: all of
+    /// them while the views end on the reported chain, only those of the
+    /// handlers that read at or below the reported tip while the views are
+    /// ahead of it, and the history capabilities only while the history's own
+    /// recorded epoch resolves. Event-derived capabilities, such as the
+    /// reorg-incident log, record what was observed rather than serve chain
+    /// rows, so they need only current views.
     fn server_info_capabilities(
         &self,
         wallet: Option<&zinder_proto::v1::wallet::WalletServerInfo>,
-        admitted: Option<&MaterializedViewStore>,
+        admission: ViewAdmission,
+        history_admitted: bool,
     ) -> Vec<&'static str> {
-        let admitted_capabilities = self.capabilities_with_wallet(wallet, admitted);
-        self.capabilities_with_wallet(wallet, self.views())
+        let without_views = self.capabilities_with_wallet(wallet, None, false);
+        self.capabilities_with_wallet(wallet, self.views(), history_admitted)
             .into_iter()
             .filter(|capability| {
-                admitted_capabilities.contains(capability)
+                without_views.contains(capability)
                     || EVENT_DERIVED_VIEW_CAPABILITIES.contains(capability)
+                    || match admission {
+                        ViewAdmission::OnReportedChain => true,
+                        ViewAdmission::AheadOfReportedTip => {
+                            FENCED_VIEW_CAPABILITIES.contains(capability)
+                        }
+                        ViewAdmission::NotEstablished => false,
+                    }
             })
             .collect()
     }
@@ -410,8 +429,9 @@ impl ExplorerQueryGrpcAdapter {
         &self,
         wallet: Option<&zinder_proto::v1::wallet::WalletServerInfo>,
         views: Option<&MaterializedViewStore>,
+        history_admitted: bool,
     ) -> Vec<&'static str> {
-        let readiness = self.advertised_capability_readiness(views);
+        let readiness = self.advertised_capability_readiness(views, history_admitted);
         let ranking_active = views.is_some_and(|store| {
             zinder_materialized_views::TransparentAddressRankingConsumer::active_metadata(store)
                 .ok()
@@ -454,6 +474,14 @@ impl ExplorerQueryGrpcAdapter {
 /// Capabilities over event-derived views, which record observed events and
 /// make no claim about the current chain.
 const EVENT_DERIVED_VIEW_CAPABILITIES: &[&str] = &[EXPLORER_CHAIN_REORG_HISTORY_V1];
+
+/// Capabilities whose handlers read only rows at or below the reported tip,
+/// so they serve views that are ahead of it.
+const FENCED_VIEW_CAPABILITIES: &[&str] = &[
+    EXPLORER_TRANSACTION_RECENT_V1,
+    EXPLORER_OVERVIEW_SNAPSHOT_V1,
+    EXPLORER_FEE_SUMMARY_V1,
+];
 
 fn transaction_history_matches_canonical_tip(
     readiness_state: TransactionHistoryMaterializedViewReadiness,
@@ -544,15 +572,19 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
         // upstream observation carry the rest of the freshness signal.
         let freshness = attach_upstream_observation(
             &self.upstream_observation_cache,
-            build_explorer_freshness(self.attached_store(), EXPLORER_SERVER_INFO_V1, None, 0)?,
+            build_explorer_freshness(self.readable_store(), EXPLORER_SERVER_INFO_V1, None, 0)?,
         )
         .await;
         // Capabilities and health vouch only for views that are current and
         // on the chain WalletQuery reports.
-        let admitted = self.server_info_views().await;
+        let (admission, history_admitted) = self.server_info_admission().await;
         let materialized_view_status =
-            read_materialized_view_status(self.attached_store())?.map(|status| {
-                vouched_view_status(status, self.views().is_some(), Some(admitted.is_some()))
+            read_materialized_view_status(self.readable_store())?.map(|status| {
+                vouched_view_status(
+                    status,
+                    self.views().is_some(),
+                    Some(admission == ViewAdmission::OnReportedChain),
+                )
             });
         // One vouched status for every field that reports view health.
         let mut freshness = freshness;
@@ -583,7 +615,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
                     service_version: env!("CARGO_PKG_VERSION").to_owned(),
                     build_git_commit: zinder_runtime::BUILD_GIT_COMMIT.to_owned(),
                     capabilities: self
-                        .server_info_capabilities(wallet.as_deref(), admitted)
+                        .server_info_capabilities(wallet.as_deref(), admission, history_admitted)
                         .into_iter()
                         .map(str::to_owned)
                         .collect(),
@@ -1675,17 +1707,42 @@ impl ExplorerQueryGrpcAdapter {
             })
     }
 
-    /// Returns the views `ServerInfo` may vouch for: current, and on the chain
-    /// `WalletQuery` reports. Without a `WalletQuery` endpoint no chain is
-    /// reported to admit them against.
-    async fn server_info_views(&self) -> Option<&MaterializedViewStore> {
-        let store = self.views()?;
-        let mut client = self.wallet_client("ServerInfo").await.ok()?;
-        let chain_epoch = resolve_chain_epoch(&mut client, None).await.ok()?;
-        views_on_reported_chain(store, &chain_epoch, &mut client)
+    /// Runs, for `ServerInfo`, the admissions the view handlers run: how far
+    /// the current views are on the chain `WalletQuery` reports, and whether
+    /// the transaction history's recorded epoch resolves. Without a
+    /// `WalletQuery` endpoint no chain is reported to admit them against.
+    async fn server_info_admission(&self) -> (ViewAdmission, bool) {
+        let Some(store) = self.views() else {
+            return (ViewAdmission::NotEstablished, false);
+        };
+        let Ok(mut client) = self.wallet_client("ServerInfo").await else {
+            return (ViewAdmission::NotEstablished, false);
+        };
+        let Ok(chain_epoch) = resolve_chain_epoch(&mut client, None).await else {
+            return (ViewAdmission::NotEstablished, false);
+        };
+        let admission = view_admission(store, &chain_epoch, &mut client)
             .await
-            .ok()?
-            .then_some(store)
+            .unwrap_or(ViewAdmission::NotEstablished);
+        let history_admitted = admission == ViewAdmission::OnReportedChain
+            && match self.materialized_views.get() {
+                Some(attached) => {
+                    transaction_history_epoch_resolves(
+                        attached.transaction_history.as_ref(),
+                        &mut client,
+                    )
+                    .await
+                }
+                None => false,
+            };
+        (admission, history_admitted)
+    }
+
+    /// Returns the attached view store unless a stalled catch-up could block
+    /// a read of it, current or not.
+    fn readable_store(&self) -> Option<&MaterializedViewStore> {
+        self.attached_store()
+            .filter(|store| !store.catch_up_stalled())
     }
 
     /// Returns the attached view store, current or not.
