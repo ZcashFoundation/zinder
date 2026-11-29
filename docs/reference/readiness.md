@@ -474,11 +474,14 @@ On a canonical catch-up failure, `/readyz` returns 503, gRPC health reports
 `NOT_SERVING`, and new `ExplorerQuery` calls fail with `UNAVAILABLE` and the
 readiness cause. The next successful catch-up reopens the gate.
 
-The views never make the Explorer unready. It serves before it opens the view
-store, and without an admitted store it serves its canonical methods and tries
+The views never make the Explorer unready. It never waits for view work to
+serve, and without an admitted store it serves its canonical methods and tries
 to attach one every five seconds, so views the materializer builds later attach
-without a restart. View catch-ups run apart from canonical ones, so a slow view
-store never delays the canonical catch-up that decides readiness. While the
+without a restart. View catch-ups run on their own worker thread, apart from
+canonical ones, so a slow view store never delays the canonical catch-up that
+decides readiness, and a catch-up that stalls neither blocks a request nor
+keeps the Explorer from exiting on `SIGTERM`: after 100 milliseconds the views
+are withdrawn until it returns. While the
 latest view catch-up failed or block replay is stopped, view-backed methods
 fail with `UNAVAILABLE`, view capabilities are withdrawn, and a failed
 catch-up lists `materialized_view_catchup` under `degraded`.
