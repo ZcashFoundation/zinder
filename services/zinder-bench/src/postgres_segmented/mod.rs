@@ -1,8 +1,11 @@
 //! Segmented `PostgreSQL` build, tip-following, mempool churn, and pooled
 //! concurrent reader benchmark arm (ADR-0004 Decision 7 diagnostic harness).
 
+pub mod attach;
 pub mod database;
 pub mod loader;
+pub mod phase_log;
+pub mod pooler;
 pub mod preparation;
 pub mod range_reader;
 pub mod reader;
@@ -17,12 +20,17 @@ use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use serde_json::json;
 use zinder_core::{BlockHash, BlockHeight, Network};
 
 use crate::canonical_replay_storage::postgres::PostgresServerSettings;
 use crate::error::BenchError;
 use crate::fixture::{FixtureManifest, FixtureNodeSource};
+use crate::latency::P99_DISTINCT_FROM_MAX_MIN_SAMPLES;
 use crate::range_streaming::{RangeStreamingPlan, RangeStreamingSummary, run_range_streaming};
+
+use attach::{AttachConfig, AttachedBuildEvidence, attach_built_schema};
+use phase_log::PhaseLog;
 
 use database::{
     PostgresConnection, WalLsn, close_postgres, connect_postgres, measure_wal_lsn,
@@ -84,7 +92,16 @@ pub struct PostgresSegmentedConfig {
     pub range_streaming: Option<RangeStreamingConfig>,
     /// Blocks parsed concurrently, matched to the `RocksDB` writer's setting.
     pub block_prepare_concurrency: NonZeroU32,
+    /// Completed build to continue instead of building; `fixture_directory`
+    /// then holds the tip fixture that starts after the build tip.
+    pub attach: Option<AttachConfig>,
+    /// JSON-lines file that receives each phase's results as it completes.
+    pub phase_log: Option<PathBuf>,
 }
+
+/// Tip-followed blocks when `tip_follow_blocks` is unset: enough for each of
+/// the two tip phases to reach a nearest-rank `p99` distinct from `max`.
+pub const DEFAULT_TIP_FOLLOW_BLOCKS: u64 = 2 * P99_DISTINCT_FROM_MAX_MIN_SAMPLES;
 
 /// Long-range compact-block streaming measured after the build completes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -121,6 +138,8 @@ impl fmt::Debug for PostgresSegmentedConfig {
             )
             .field("range_streaming", &self.range_streaming)
             .field("block_prepare_concurrency", &self.block_prepare_concurrency)
+            .field("attach", &self.attach)
+            .field("phase_log", &self.phase_log)
             .finish()
     }
 }
@@ -225,6 +244,11 @@ pub struct PostgresSegmentedRunReport {
     pub durable_checkpoint_performed: bool,
     /// Largest live unspent transparent output set the client held in memory.
     pub peak_live_utxo_entries: u64,
+    /// Completed build this run continued, for an attach run.
+    pub attached_build: Option<AttachedBuildEvidence>,
+    /// Sequence digest over only the blocks this run prepared: the whole
+    /// chain for a build run, the tip fixture for an attach run.
+    pub run_sequence_digest_hex: String,
 }
 
 /// Block preparation settings and stage timings recorded for a run.
@@ -246,6 +270,9 @@ struct PreparedSourceInputs {
     source_open_duration: Duration,
     bulk_count: usize,
     tip_count: usize,
+    build_manifest: Option<FixtureManifest>,
+    chain_first_height: BlockHeight,
+    chain_block_count: u64,
 }
 
 struct BulkSessionOutcome {
@@ -292,10 +319,14 @@ pub async fn run_postgres_segmented_benchmark(
 ) -> Result<PostgresSegmentedRunReport, BenchError> {
     let run_started = Instant::now();
     validate_run_config(&config)?;
+    let mut phase_log = PhaseLog::create(config.phase_log.as_deref())?;
 
     let prepared = open_streaming_source(&config).await?;
-    let mut bulk = execute_writer_bulk_phase(&config, &prepared).await?;
-    let tip_outcome = execute_tip_and_footprint_phase(&config, &prepared, &mut bulk).await?;
+    let (mut bulk, attached_build) =
+        open_writer_session(&config, &prepared, &mut phase_log).await?;
+    let tip_outcome =
+        execute_tip_and_footprint_phase(&config, &prepared, &mut bulk, &mut phase_log).await?;
+    phase_log.record("footprint", footprint_details(&tip_outcome.footprint))?;
 
     let expectations = build_validation_expectations(&config, &prepared, &tip_outcome);
     let validation_url = config
@@ -304,12 +335,32 @@ pub async fn run_postgres_segmented_benchmark(
         .unwrap_or(&config.database_url);
     let (validation, fresh_val_duration) =
         run_fresh_reader_validation(validation_url, &expectations).await?;
+    phase_log.record(
+        "fresh_validation",
+        json!({
+            "seconds": fresh_val_duration.as_secs_f64(),
+            "persisted_sequence_digest_hex": validation.observed_sequence_digest_hex,
+            "settled_blocks_verified": validation.settled_blocks_verified,
+            "live_tail_blocks_verified": validation.live_tail_blocks_verified,
+        }),
+    )?;
     let streaming_started = Instant::now();
     let range_streaming =
         run_configured_range_streaming(&config, prepared.network, tip_outcome.tip_height).await?;
     let range_streaming_duration = streaming_started.elapsed();
+    if let Some(streamed) = range_streaming.as_ref() {
+        phase_log.record("range_streaming", serde_json::to_value(streamed)?)?;
+    }
 
     let peak_live_utxo_entries = bulk.wallet_projection.peak_live_utxo_count();
+    let run_sequence_digest_hex = hex::encode(
+        bulk.bulk_stream
+            .prepare_state
+            .run_sequence_builder
+            .clone()
+            .finish()
+            .as_bytes(),
+    );
     let mut report = assemble_run_report(
         &config,
         &prepared,
@@ -320,11 +371,86 @@ pub async fn run_postgres_segmented_benchmark(
         validation,
     );
     report.peak_live_utxo_entries = peak_live_utxo_entries;
+    report.attached_build = attached_build;
+    report.run_sequence_digest_hex = run_sequence_digest_hex;
     if range_streaming.is_some() {
         report.timings.range_streaming_seconds = range_streaming_duration.as_secs_f64();
     }
     report.range_streaming = range_streaming;
     Ok(report)
+}
+
+/// Builds the schema, or attaches to a completed build, and logs that phase.
+async fn open_writer_session(
+    config: &PostgresSegmentedConfig,
+    prepared: &PreparedSourceInputs,
+    phase_log: &mut PhaseLog,
+) -> Result<(BulkSessionOutcome, Option<AttachedBuildEvidence>), BenchError> {
+    if let Some(build_manifest) = prepared.build_manifest.as_ref() {
+        let (session, evidence) = attach_built_schema(config, prepared, build_manifest).await?;
+        phase_log.record(
+            "attach",
+            json!({
+                "attach_seconds": evidence.attach_duration.as_secs_f64(),
+                "build_fixture_manifest_sha256": evidence.build_fixture_manifest_sha256,
+                "build_tip_height": evidence.build_tip_height.value(),
+                "writer_epoch": evidence.writer_epoch,
+                "live_tail_blocks": session.bulk_stream.initial_tail.len(),
+                "live_utxo_entries": session.wallet_projection.live_utxo_count(),
+            }),
+        )?;
+        return Ok((session, Some(evidence)));
+    }
+    let session = execute_writer_bulk_phase(config, prepared).await?;
+    let timings = &session.bulk_stream.timings;
+    phase_log.record(
+        "build",
+        json!({
+            "bulk_block_count": prepared.bulk_count,
+            "prepare_seconds": (prepared.source_open_duration + timings.prepare_duration).as_secs_f64(),
+            "schema_create_seconds": timings.schema_create_duration.as_secs_f64(),
+            "wallet_projection_seconds": timings.wallet_projection_duration.as_secs_f64(),
+            "seal_seconds": timings.seal_duration.as_secs_f64(),
+            "bulk_copy_seconds": timings.copy_duration.as_secs_f64(),
+            "wallet_copy_seconds": timings.wallet_copy_duration.as_secs_f64(),
+            "finalize_seconds": timings.finalize_duration.as_secs_f64(),
+            "wallet_finalize_seconds": timings.wallet_finalize_duration.as_secs_f64(),
+            "durable_checkpoint_seconds": session.durable_checkpoint.0.as_secs_f64(),
+            "durable_checkpoint_performed": session.durable_checkpoint.1,
+            "bulk_wal_bytes": session.bulk_wal_bytes,
+        }),
+    )?;
+    Ok((session, None))
+}
+
+fn footprint_details(footprint: &StorageFootprintSummary) -> serde_json::Value {
+    json!({
+        "canonical_storage_bytes": footprint.canonical_storage_bytes,
+        "wallet_storage_bytes": footprint.wallet_storage_bytes,
+        "total_storage_bytes": footprint.total_storage_bytes,
+        "retained_wal_bytes": footprint.retained_wal_bytes,
+        "bulk_wal_bytes": footprint.bulk_wal_bytes,
+        "tip_follow_wal_bytes": footprint.tip_follow_wal_bytes,
+        "live_tail_rows": footprint.live_tail_rows,
+    })
+}
+
+fn tip_phase_details(
+    range: Option<(u32, u32)>,
+    duration: Duration,
+    latencies: &LatencyPercentilesMillis,
+    readers: Option<&ConcurrentReaderSummary>,
+) -> serde_json::Value {
+    json!({
+        "first_height": range.map(|(start, _)| start),
+        "last_height": range.map(|(_, end)| end),
+        "seconds": duration.as_secs_f64(),
+        "commit_latencies_ms": latencies,
+        "reader_ready_workers": readers.map(|summary| summary.ready_workers),
+        "reader_overlapping_workers": readers.map(|summary| summary.overlapping_workers),
+        "reader_completed_transactions": readers.map(|summary| summary.completed_transactions),
+        "reader_blocks_per_second_mean": readers.map(|summary| summary.per_reader_blocks_per_second_mean),
+    })
 }
 
 /// Streams the configured range through `config.range_streaming.reader_count`
@@ -364,7 +490,34 @@ async fn open_streaming_source(
     let manifest_sha256 = manifest.digest_sha256()?;
     let total_blocks = usize::try_from(manifest.block_count)
         .map_err(|_| BenchError::fixture_format("manifest.block_count exceeds usize"))?;
-    let tip_count = resolve_tip_follow_block_count(total_blocks, config.tip_follow_blocks)?;
+    let build_manifest = config
+        .attach
+        .as_ref()
+        .map(|attach| FixtureManifest::read(&attach.build_fixture_directory))
+        .transpose()?;
+    let tip_count = match (&build_manifest, config.tip_follow_blocks) {
+        (Some(_), Some(_)) => {
+            return Err(BenchError::invalid_argument(
+                "an attach run follows every block of the tip fixture; omit --tip-follow-blocks",
+            ));
+        }
+        (Some(_), None) => total_blocks,
+        (None, explicit) => resolve_tip_follow_block_count(total_blocks, explicit)?,
+    };
+    let (chain_first_height, chain_block_count) = build_manifest.as_ref().map_or_else(
+        || {
+            (
+                BlockHeight::new(manifest.from_height),
+                u64::from(manifest.block_count),
+            )
+        },
+        |build| {
+            (
+                BlockHeight::new(build.from_height),
+                u64::from(build.block_count).saturating_add(u64::from(manifest.block_count)),
+            )
+        },
+    );
     if tip_count < 2 && config.concurrent_readers > 0 {
         return Err(BenchError::invalid_argument(
             "--concurrent-readers must be 0 when fewer than 2 tip-follow blocks are configured (no contended tip-follow phase)",
@@ -396,6 +549,9 @@ async fn open_streaming_source(
         source_open_duration,
         bulk_count,
         tip_count,
+        build_manifest,
+        chain_first_height,
+        chain_block_count,
     })
 }
 
@@ -490,30 +646,16 @@ async fn execute_tip_and_footprint_phase(
     config: &PostgresSegmentedConfig,
     prepared: &PreparedSourceInputs,
     bulk: &mut BulkSessionOutcome,
+    phase_log: &mut PhaseLog,
 ) -> Result<TipAndFootprintOutcome, BenchError> {
     let initial_tail = std::mem::take(&mut bulk.bulk_stream.initial_tail);
-    let first_height = BlockHeight::new(prepared.manifest.from_height);
     let mut tip_state = TipFollowState::new(
-        TipFollowParameters {
-            network: prepared.network,
-            schema_name: config.schema_name.clone(),
-            fence: WriterFenceHandle {
-                writer_epoch: bulk.bulk_stream.writer_epoch,
-                lease_duration_ms: BENCHMARK_LEASE_DURATION_MS,
-            },
-            full_blocks: config.full_blocks,
-            max_segment_bytes: config.max_segment_bytes,
-            settled_segment_blocks: config.settled_segment_blocks,
-            live_tail_max_blocks: config.live_tail_max_blocks,
-            mempool_churn_txs_per_block: config.mempool_churn_txs_per_block,
-        },
+        tip_follow_parameters(config, prepared.network, bulk.bulk_stream.writer_epoch),
         initial_tail,
         bulk.bulk_stream.initial_max_segment_bytes,
     );
-
     let (uncontended_range, contended_range) =
         split_tip_follow_heights(&prepared.manifest, prepared.bulk_count, prepared.tip_count)?;
-
     let mut advance_target = TipAdvanceTarget {
         source: &prepared.source,
         prepare_state: &mut bulk.bulk_stream.prepare_state,
@@ -529,6 +671,17 @@ async fn execute_tip_and_footprint_phase(
         )
         .await?;
     let uncontended_duration = uncontended_started.elapsed();
+    if uncontended_range.is_some() {
+        phase_log.record(
+            "uncontended_tip_follow",
+            tip_phase_details(
+                uncontended_range,
+                uncontended_duration,
+                &uncontended_stats,
+                None,
+            ),
+        )?;
+    }
 
     let (contended_stats, contended_duration, reader_workload) = run_contended_phase(
         ContendedPhaseContext {
@@ -541,18 +694,19 @@ async fn execute_tip_and_footprint_phase(
         contended_range,
     )
     .await?;
-
-    let prepare_state = &bulk.bulk_stream.prepare_state;
-    if prepare_state.hashes_commitment_trees()
-        && let Some((tip_height, _, _)) = prepare_state.last_block_meta
-    {
-        verify_derived_subtree_roots(
-            &prepare_state.derived_subtree_roots,
-            &prepared.manifest.subtree_root_artifacts()?,
-            (first_height, tip_height),
+    if contended_range.is_some() {
+        phase_log.record(
+            "contended_tip_follow",
+            tip_phase_details(
+                contended_range,
+                contended_duration,
+                &contended_stats,
+                Some(&reader_workload),
+            ),
         )?;
     }
-    mark_schema_completed(&bulk.writer_conn.client, &config.schema_name).await?;
+
+    complete_persisted_chain(config, prepared, bulk).await?;
     measure_final_tip_and_footprint(
         config,
         bulk,
@@ -560,7 +714,53 @@ async fn execute_tip_and_footprint_phase(
         tip_state,
         (uncontended_stats, contended_stats),
         reader_workload,
-        first_height,
+        prepared.chain_first_height,
+    )
+    .await
+}
+
+fn tip_follow_parameters(
+    config: &PostgresSegmentedConfig,
+    network: Network,
+    writer_epoch: i64,
+) -> TipFollowParameters {
+    TipFollowParameters {
+        network,
+        schema_name: config.schema_name.clone(),
+        fence: WriterFenceHandle {
+            writer_epoch,
+            lease_duration_ms: BENCHMARK_LEASE_DURATION_MS,
+        },
+        full_blocks: config.full_blocks,
+        max_segment_bytes: config.max_segment_bytes,
+        settled_segment_blocks: config.settled_segment_blocks,
+        live_tail_max_blocks: config.live_tail_max_blocks,
+        mempool_churn_txs_per_block: config.mempool_churn_txs_per_block,
+    }
+}
+
+/// Checks the subtree roots the run derived against the fixture and records
+/// the whole persisted chain's digest as the completed schema's oracle.
+async fn complete_persisted_chain(
+    config: &PostgresSegmentedConfig,
+    prepared: &PreparedSourceInputs,
+    bulk: &BulkSessionOutcome,
+) -> Result<(), BenchError> {
+    let prepare_state = &bulk.bulk_stream.prepare_state;
+    if prepare_state.hashes_commitment_trees()
+        && let Some((tip_height, _, _)) = prepare_state.last_block_meta
+    {
+        verify_derived_subtree_roots(
+            &prepare_state.derived_subtree_roots,
+            &prepared.manifest.subtree_root_artifacts()?,
+            (BlockHeight::new(prepared.manifest.from_height), tip_height),
+        )?;
+    }
+    let chain_digest_hex = hex::encode(prepare_state.sequence_builder.clone().finish().as_bytes());
+    mark_schema_completed(
+        &bulk.writer_conn.client,
+        &config.schema_name,
+        &chain_digest_hex,
     )
     .await
 }
@@ -674,7 +874,7 @@ fn build_validation_expectations(
         expected_tip_hash: tip_outcome.tip_hash,
         expected_sequence_digest_hex: tip_outcome.oracle_sequence_digest_hex.clone(),
         expected_transaction_location_rows: tip_outcome.total_tx_count,
-        expected_block_hash_index_rows: u64::from(prepared.manifest.block_count),
+        expected_block_hash_index_rows: prepared.chain_block_count,
         expected_tree_state_checkpoint_rows: tip_outcome.total_checkpoint_count,
         expected_subtree_root_rows: tip_outcome.subtree_root_count,
         expected_wallet_utxo_rows: tip_outcome.wallet_utxo_rows,
@@ -718,20 +918,22 @@ fn resolve_tip_follow_block_count(
             "postgres-segmented requires a fixture with at least 2 blocks",
         ));
     }
-    match explicit {
-        Some(count) => {
-            let count_usize = usize::try_from(count)
-                .map_err(|_| BenchError::invalid_argument("--tip-follow-blocks exceeds usize"))?;
-            if count_usize >= total_blocks {
-                return Err(BenchError::invalid_argument(format!(
-                    "--tip-follow-blocks ({count_usize}) must leave at least 1 bulk block from {total_blocks} total blocks"
-                )));
-            }
-            Ok(count_usize)
-        }
-        None if total_blocks >= 64 => Ok(32),
-        None => Ok((total_blocks / 3).max(1)),
+    let Some(count) = explicit else {
+        let default_blocks = usize::try_from(DEFAULT_TIP_FOLLOW_BLOCKS).unwrap_or(usize::MAX);
+        return Ok(if total_blocks > default_blocks {
+            default_blocks
+        } else {
+            (total_blocks / 3).max(1)
+        });
+    };
+    let count_usize = usize::try_from(count)
+        .map_err(|_| BenchError::invalid_argument("--tip-follow-blocks exceeds usize"))?;
+    if count_usize >= total_blocks {
+        return Err(BenchError::invalid_argument(format!(
+            "--tip-follow-blocks ({count_usize}) must leave at least 1 bulk block from {total_blocks} total blocks"
+        )));
     }
+    Ok(count_usize)
 }
 
 async fn run_contended_phase(
@@ -878,5 +1080,7 @@ fn assemble_run_report(
         },
         durable_checkpoint_performed: bulk.durable_checkpoint.1,
         peak_live_utxo_entries: 0,
+        attached_build: None,
+        run_sequence_digest_hex: String::new(),
     }
 }

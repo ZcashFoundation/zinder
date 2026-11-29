@@ -1464,7 +1464,9 @@ campaign case's `match` list when comparing reports that expose this flag.
 `postgres-segmented` builds the version 3 settled-segment PostgreSQL schema from a
 captured fixture, follows the tip under mempool churn and concurrent readers,
 and measures the four ADR-0004 Decision 7 thresholds against `RocksDB`
-reports from the same fixture and host.
+reports from the same fixture and host. A campaign builds each database once
+and attaches every tip-following run to a copy of it; the last subsection gives
+the whole procedure. The report is format 4.
 
 ### Stream a long range
 
@@ -1574,6 +1576,169 @@ the PostgreSQL arm does not build. The combined ratios carry the same
 limitation. `client_memory.peak_live_utxo_entries` records the largest live
 unspent output set the benchmark client held while projecting the wallet.
 
+### Follow the tip on a built database
+
+A build run (`--tip-follow-blocks 0`) records the build, size, and streaming
+measurements and leaves a completed schema. An attach run continues that
+schema instead of building one: `--attach-build-fixture` names the fixture the
+build loaded, and `--fixture` names a tip fixture that starts at the next
+height and carries its own `canonical-replay-plan.json`. The attach run
+follows every tip-fixture block, half without readers and half with
+`--concurrent-readers` readers, under the same mempool churn as a single run.
+
+Before it writes anything, the attach run refuses a schema whose recorded
+build fixture manifest digest, first height, tip, sequence digest, schema
+version, stored module set (`--full-blocks`), or segment layout differs from
+the build fixture and flags. It also refuses a schema that is not completed,
+which includes a copy another attach run already used. It seeds the
+commitment trees from the tip fixture's authenticated predecessor checkpoint
+and requires the build's tip checkpoint to hold the same tree sizes and
+frontiers. It reloads the live-tail blocks, the unspent wallet outputs, and
+the row totals, and takes the next writer term. The final validation reads
+the whole chain on a fresh connection and requires its digest to equal the
+build fixture digest extended by the tip blocks. `configuration.run_kind` is
+`attach`, `attached_build` names the build, and
+`validation.run_sequence_digest_hex` is the tip fixture's digest.
+
+Tip following defaults to 200 blocks, 100 per phase: from 100 samples the
+nearest-rank `p99` is a different sample than `max`. The commit gate compares
+the larger of the two phases' `max` with 2,000 ms
+(`tip_commit_gate_statistic`), and `tip_commit_p99_distinct_from_max` records
+whether both phases reached 100 samples. A pooled run that sets
+`--pooler-admin-database-url-env` records `SHOW CONFIG` and `SHOW VERSION`
+from the `PgBouncer` admin console in `pooler_settings`, and refuses a pooler
+not in `pool_mode = transaction`.
+
+### Keep finished phases
+
+Each run appends one JSON line per finished phase to `--phase-log`, which
+defaults to `<report>.phases.jsonl` beside `--report`, and syncs it before
+the next phase starts. A build run logs `build`, `footprint`,
+`fresh_validation`, and `range_streaming`; an attach run logs `attach`,
+`uncontended_tip_follow`, `contended_tip_follow`, `footprint`, and
+`fresh_validation`. A run that fails late keeps the lines of the phases it
+finished. The run refuses an existing phase log.
+
+### Run a campaign
+
+A campaign repeats one trial at least 3 times on one idle host, from one
+revision and image, with fixed resource limits. Each trial runs the RocksDB
+baseline and, for every PostgreSQL major version, one build and one attach run
+per reader configuration. Each build compares against its trial's RocksDB
+reports, so the RocksDB baseline runs first; consecutive trials alternate
+which PostgreSQL version they build first.
+[Storage benchmark environment](../../deploy/storage-benchmark.md#run-a-segmented-postgresql-campaign)
+runs the same steps in Compose with pinned PostgreSQL 17 and 18 images.
+
+1. Capture the build fixture from height 1 and a tip fixture of at least 200
+   blocks that starts right after it, each with its replay plan:
+
+   ```bash
+   zinder-bench capture --network zcash-mainnet --json-rpc-addr "$node" \
+     --from-height 1 --to-height "$build_tip" --out "$fixture"
+   zinder-bench capture --network zcash-mainnet --json-rpc-addr "$node" \
+     --from-height "$((build_tip + 1))" --to-height "$tip" --out "$tip_fixture"
+   for dir in "$fixture" "$tip_fixture"; do
+     zinder-bench capture-canonical-fixture-checkpoints \
+       --fixture "$dir" --network zcash-mainnet --json-rpc-addr "$node"
+   done
+   ```
+
+2. Build the RocksDB stores from the build fixture and stream the range:
+
+   ```bash
+   zinder-bench rocksdb-storage-lifecycle --network zcash-mainnet \
+     --fixture "$fixture" \
+     --canonical-store "$rocksdb/canonical" --wallet-store "$rocksdb/wallet" \
+     --cpu-limit-cores 7.5 --memory-limit-bytes 16642998272 \
+     --software-revision "$revision" --trial-id "$trial" \
+     --report "$results/$trial-rocksdb-build.json"
+
+   zinder-bench rocksdb-compact-block-range \
+     --fixture "$fixture" --canonical-store "$rocksdb/canonical" \
+     --secondary-root "$rocksdb/streaming-secondary" \
+     --software-revision "$revision" --evict-page-cache \
+     --streaming-start-height 419200 --streaming-readers 16 \
+     --report "$results/$trial-rocksdb-streaming.json"
+   ```
+
+3. Build each PostgreSQL major version once, on a cluster that holds only the
+   benchmark database, with the RocksDB concurrency:
+
+   ```bash
+   concurrency="$(jq '.resource_limits.block_prepare_concurrency' \
+     "$results/$trial-rocksdb-build.json")"
+   zinder-bench postgres-segmented --fixture "$fixture" \
+     --database-url-env BUILD_DATABASE_URL --schema zinder_bench_segmented \
+     --tip-follow-blocks 0 --concurrent-readers 0 \
+     --block-prepare-concurrency "$concurrency" \
+     --rocksdb-baseline-report "$results/$trial-rocksdb-build.json" \
+     --streaming-start-height 419200 --streaming-readers 16 \
+     --rocksdb-streaming-baseline-report "$results/$trial-rocksdb-streaming.json" \
+     --database-image-reference "$postgres_image" \
+     --software-revision "$revision" --image-reference "$image" \
+     --trial-id "$trial" --fixture-cache-policy warm \
+     --runner-id "$runner" --storage-class "$storage_class" \
+     --report "$results/$trial-pg18-build.json"
+   ```
+
+4. For each reader configuration, copy the build database while nothing is
+   connected to it, then attach to the copy:
+
+   ```bash
+   psql "$admin_url" --command \
+     "CREATE DATABASE zinder_attach_pooled_16 TEMPLATE zinder_bench STRATEGY FILE_COPY"
+   zinder-bench postgres-segmented --fixture "$tip_fixture" \
+     --attach-build-fixture "$fixture" \
+     --database-url-env ATTACH_DATABASE_URL \
+     --reader-database-url-env ATTACH_POOLED_READER_URL \
+     --reader-mode pgbouncer-transaction \
+     --pooler-admin-database-url-env PGBOUNCER_ADMIN_URL \
+     --schema zinder_bench_segmented --concurrent-readers 16 \
+     --block-prepare-concurrency "$concurrency" \
+     --database-image-reference "$postgres_image" \
+     --pooler-image-reference "$pgbouncer_image" \
+     --software-revision "$revision" --image-reference "$image" \
+     --trial-id "$trial" --fixture-cache-policy warm \
+     --runner-id "$runner" --storage-class "$storage_class" \
+     --report "$results/$trial-pg18-attach-pooled-16.json"
+   psql "$admin_url" --command "DROP DATABASE zinder_attach_pooled_16 WITH (FORCE)"
+   ```
+
+   A direct-reader run omits the reader URL, the pooler flags, and
+   `--pooler-image-reference`, and uses `--reader-mode direct`. `PgBouncer`
+   must forward the copy's database name, for example with a wildcard
+   database entry.
+
+5. List every report in a tab-separated ledger with the columns `trial_id`,
+   `role` (`rocksdb-build`, `rocksdb-streaming`, `postgres-build`, or
+   `postgres-attach`), and `report`, then validate it:
+
+   ```bash
+   scripts/validate-storage-benchmark-campaign.sh \
+     --segmented-campaign "$results/segmented-ledger.tsv" \
+     > "$results/segmented-campaign-summary.json"
+   ```
+
+   The validator first checks each PostgreSQL report alone, then rejects a
+   campaign with fewer than 3 trials, a trial missing a role or repeating a
+   configuration, trials that differ in PostgreSQL versions or attach
+   configurations, more than one revision, benchmark image, runner, build
+   fixture, or tip fixture, a database image that is not digest-pinned or
+   differs within a version, server settings that differ within a version, a
+   pooled run without recorded pooler settings and a digest-pinned pooler
+   image, a direct run that records a pooler, pooler settings that differ, a
+   build that did not compare against its own trial's RocksDB report files
+   (by SHA-256), a build with an unmeasured build, size, or streaming gate,
+   an attach run without readers or with fewer than 100 samples per phase,
+   overlapping runs, a build that started before its trial's RocksDB baseline
+   finished, an attach run that started before its build finished, and a first
+   PostgreSQL version that does not alternate. The summary lists each gate's
+   ratio or commit latency per trial and whether every trial passed. The
+   RocksDB streaming report records no trial or run time, so the validator
+   links it to its trial only through the build report's baseline digest and
+   cannot order it.
+
 ## Report fields
 
 - `contract_identity`: exact benchmark report contract identity. The current identity is
@@ -1581,7 +1746,7 @@ unspent output set the benchmark client held while projecting the wallet.
 - `report_format_version`: machine-readable report contract version.
   `canonical-replay-storage` and `rocksdb-canonical-fixture-replay` reports
   use version 1, `rocksdb-storage-lifecycle` reports use version 2, and
-  `postgres-segmented-storage` reports use version 3.
+  `postgres-segmented-storage` reports use version 4.
 - `measurement_kind`: `rocksdb-canonical-fixture-replay`,
   `canonical-replay-storage`, or `rocksdb-storage-lifecycle`. The tagged shape
   prevents block-local replay evidence from acquiring placeholder lifecycle or

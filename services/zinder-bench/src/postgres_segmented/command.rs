@@ -7,11 +7,14 @@ use std::{
 };
 
 use clap::{Args, ValueEnum};
+use sha2::{Digest, Sha256};
 use zinder_bench::{
     BenchError,
     fixture::FixtureManifest,
     postgres_segmented::{
         PostgresSegmentedConfig, RangeStreamingConfig,
+        attach::AttachConfig,
+        pooler::{PgBouncerSettings, read_pgbouncer_settings},
         reader::ReaderConnectionMode,
         run_postgres_segmented_benchmark,
         schema::{
@@ -64,9 +67,22 @@ impl From<CliReaderMode> for ReaderConnectionMode {
 /// CLI options for `zinder-bench postgres-segmented`.
 #[derive(Args)]
 pub(super) struct PostgresSegmentedArgs {
-    /// Captured fixture directory containing `manifest.json` and `.seg` files.
+    /// Captured fixture directory containing `manifest.json` and `.seg` files;
+    /// with `--attach-build-fixture`, the tip fixture that starts after the build tip.
     #[arg(long)]
     fixture: PathBuf,
+    /// Continue the completed build of this fixture in `--schema` instead of
+    /// building: follow every `--fixture` block as the tip under readers.
+    #[arg(long, conflicts_with_all = ["rocksdb_baseline_report", "streaming_start_height", "tip_follow_blocks"])]
+    attach_build_fixture: Option<PathBuf>,
+    /// Environment variable carrying a `PgBouncer` admin console URL (database
+    /// `pgbouncer`), read to record the pooler settings of a pooled run.
+    #[arg(long)]
+    pooler_admin_database_url_env: Option<String>,
+    /// JSON-lines file that receives each phase's results as it completes;
+    /// defaults to `<report>.phases.jsonl` when `--report` is set.
+    #[arg(long)]
+    phase_log: Option<PathBuf>,
     /// Environment variable carrying the primary writer PostgreSQL URL.
     #[arg(long, default_value = DEFAULT_POSTGRES_DATABASE_URL_ENV)]
     database_url_env: String,
@@ -201,6 +217,7 @@ pub(super) async fn run_postgres_segmented_cli(
         .as_deref()
         .map(|var_name| read_env_url(var_name, "--reader-database-url-env"))
         .transpose()?;
+    let pooler_settings = read_pooler_settings(&args).await?;
 
     let run_report = run_postgres_segmented_benchmark(PostgresSegmentedConfig {
         fixture_directory: args.fixture.clone(),
@@ -217,6 +234,13 @@ pub(super) async fn run_postgres_segmented_cli(
         mempool_churn_txs_per_block: args.mempool_churn_txs_per_block,
         range_streaming: baselines.range_streaming,
         block_prepare_concurrency: args.block_prepare_concurrency,
+        attach: args
+            .attach_build_fixture
+            .clone()
+            .map(|build_fixture_directory| AttachConfig {
+                build_fixture_directory,
+            }),
+        phase_log: phase_log_path(&args),
     })
     .await?;
     require_streaming_digest_parity(&run_report, baselines.streaming_baseline.as_ref())?;
@@ -225,12 +249,51 @@ pub(super) async fn run_postgres_segmented_cli(
     let construction_stage_metrics = preparation_stages_from_prometheus(&metrics.render());
     let mut inputs = report_inputs(args, run_report, baselines, run_started_at_unix_millis);
     inputs.construction_stage_metrics = construction_stage_metrics;
+    inputs.pooler_settings = pooler_settings;
     let report = build_postgres_segmented_storage_report(fixture_summary, inputs);
     report.validate()?;
     Ok(PostgresSegmentedCommandOutput {
         report,
         report_path,
     })
+}
+
+/// The phase log path: `--phase-log`, or `<report>.phases.jsonl` beside `--report`.
+fn phase_log_path(args: &PostgresSegmentedArgs) -> Option<PathBuf> {
+    args.phase_log.clone().or_else(|| {
+        args.report.as_ref().map(|report| {
+            let mut file_name = report.file_name().unwrap_or_default().to_os_string();
+            file_name.push(".phases.jsonl");
+            report.with_file_name(file_name)
+        })
+    })
+}
+
+/// Reads the `PgBouncer` settings of a pooled run before any database work.
+async fn read_pooler_settings(
+    args: &PostgresSegmentedArgs,
+) -> Result<Option<PgBouncerSettings>, BenchError> {
+    let Some(var_name) = args.pooler_admin_database_url_env.as_deref() else {
+        return Ok(None);
+    };
+    if args.reader_mode != CliReaderMode::PgbouncerTransaction {
+        return Err(BenchError::invalid_argument(
+            "--pooler-admin-database-url-env requires --reader-mode pgbouncer-transaction",
+        ));
+    }
+    let admin_url = read_env_url(var_name, "--pooler-admin-database-url-env")?;
+    let settings = read_pgbouncer_settings(&admin_url).await?;
+    if settings.pool_mode != "transaction" {
+        return Err(BenchError::invalid_argument(format!(
+            "PgBouncer pool_mode is `{}`; --reader-mode pgbouncer-transaction needs `transaction`",
+            settings.pool_mode
+        )));
+    }
+    Ok(Some(settings))
+}
+
+fn file_sha256(raw: &[u8]) -> String {
+    hex::encode(Sha256::digest(raw))
 }
 
 /// Baselines and streaming configuration validated before any database work.
@@ -292,6 +355,7 @@ fn report_inputs(
         baseline: baselines.baseline,
         streaming_baseline: baselines.streaming_baseline,
         construction_stage_metrics: Vec::new(),
+        pooler_settings: None,
         runtime_evidence: PostgresSegmentedRuntimeEvidence {
             database_image_reference: args.database_image_reference,
             pooler_image_reference: args.pooler_image_reference,
@@ -621,7 +685,14 @@ fn read_rocksdb_baseline_report(
         ));
     }
     match json_req_str(&json_doc, "/measurement_kind")? {
-        "rocksdb-storage-lifecycle" => parse_rocksdb_lifecycle_baseline(&json_doc, expected),
+        "rocksdb-storage-lifecycle" => {
+            parse_rocksdb_lifecycle_baseline(&json_doc, expected).map(|baseline| {
+                PostgresSegmentedBaselineInput {
+                    report_sha256: file_sha256(&raw),
+                    ..baseline
+                }
+            })
+        }
         "rocksdb-canonical-fixture-replay" => {
             if json_req_str(&json_doc, "/storage_candidate/canonical_engine")? != "rocksdb" {
                 return Err(BenchError::report_format(
@@ -680,6 +751,7 @@ fn parse_rocksdb_lifecycle_baseline(
             .clone(),
         full_blocks: expected.full_blocks,
         includes_wallet_projection: true,
+        report_sha256: String::new(),
     })
 }
 
@@ -832,6 +904,7 @@ fn read_rocksdb_streaming_baseline_report(
         ));
     }
     Ok(PostgresSegmentedStreamingBaselineInput {
+        report_sha256: file_sha256(&raw),
         fixture_manifest_sha256: expected.fixture.digest_sha256.clone(),
         full_blocks: expected.full_blocks,
         start_height: expected.streaming.start_height.value(),

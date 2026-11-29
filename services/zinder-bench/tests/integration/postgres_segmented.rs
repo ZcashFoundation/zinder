@@ -60,6 +60,8 @@ use zinder_testkit::{
 
 use crate::common::regtest_activation_records;
 
+mod attach;
+
 const DATABASE_URL_ENV: &str = "ZINDER_TEST_POSTGRES_DATABASE_URL";
 const READER_DATABASE_URL_ENV: &str = "ZINDER_TEST_POSTGRES_READER_DATABASE_URL";
 
@@ -72,6 +74,19 @@ const SPEND_OUTPUT_VALUE_ZATS: u64 = 12_345;
 const SPEND_TARGET_HEIGHT: u32 = 120;
 
 fn write_segmented_regtest_fixture(block_count: u32) -> Result<TempDir> {
+    let ordered_blocks = regtest_chain_blocks(block_count, &[4, 9])?;
+    let fixture_dir = tempdir()?;
+    let activations = sample_regtest_upgrade_activations();
+    write_fixture_dir(fixture_dir.path(), &ordered_blocks, &activations)?;
+    Ok(fixture_dir)
+}
+
+/// Builds a linked synthetic Regtest chain from height 1; each block in
+/// `spend_heights` also spends the coinbase of the block below it.
+pub(super) fn regtest_chain_blocks(
+    block_count: u32,
+    spend_heights: &[u32],
+) -> Result<Vec<SourceBlock>> {
     let fixture: Value = serde_json::from_str(REGTEST_BLOCK_1)?;
     let raw_block_bytes = hex::decode(
         fixture
@@ -89,7 +104,7 @@ fn write_segmented_regtest_fixture(block_count: u32) -> Result<TempDir> {
             .copy_from_slice(&parent_hash.as_bytes());
         block_bytes[COINBASE_HEIGHT_OPCODE_OFFSET] =
             0x50_u8.saturating_add(u8::try_from(height_num)?);
-        if height_num == 4 || height_num == 9 {
+        if spend_heights.contains(&height_num) {
             let below = blocks_by_height
                 .get(&BlockHeight::new(height_num - 1))
                 .ok_or_else(|| eyre!("missing prior block for coinbase spend"))?;
@@ -101,11 +116,7 @@ fn write_segmented_regtest_fixture(block_count: u32) -> Result<TempDir> {
         blocks_by_height.insert(height, block.clone());
         ordered_blocks.push(block);
     }
-
-    let fixture_dir = tempdir()?;
-    let activations = sample_regtest_upgrade_activations();
-    write_fixture_dir(fixture_dir.path(), &ordered_blocks, &activations)?;
-    Ok(fixture_dir)
+    Ok(ordered_blocks)
 }
 
 fn with_coinbase_spends(block_bytes: &[u8], below: &SourceBlock) -> Result<Vec<u8>> {
@@ -139,7 +150,7 @@ fn p2pkh_spend(spent: transaction::Hash, spent_value_zats: u64) -> Result<Transa
     Ok(Transaction::zcash_deserialize(bytes.as_slice())?)
 }
 
-fn write_fixture_dir(
+pub(super) fn write_fixture_dir(
     directory: &Path,
     blocks: &[SourceBlock],
     activations: &NetworkUpgradeActivations,
@@ -210,6 +221,8 @@ async fn postgres_segmented_matches_rocksdb_digest_and_rejects_schema_reuse() ->
         mempool_churn_txs_per_block: 4,
         range_streaming: None,
         block_prepare_concurrency: NonZeroU32::MIN,
+        attach: None,
+        phase_log: None,
     };
 
     let run_started = UnixTimestampMillis::now().value();
@@ -292,6 +305,7 @@ async fn verify_compact_report_and_schema_reuse(ctx: CompactVerificationContext<
             baseline: None,
             streaming_baseline: None,
             construction_stage_metrics: Vec::new(),
+            pooler_settings: None,
             runtime_evidence: PostgresSegmentedRuntimeEvidence {
                 database_image_reference: None,
                 pooler_image_reference: None,
@@ -511,6 +525,7 @@ fn bare_report_inputs(
         baseline: None,
         streaming_baseline: None,
         construction_stage_metrics: Vec::new(),
+        pooler_settings: None,
         runtime_evidence: PostgresSegmentedRuntimeEvidence {
             database_image_reference: None,
             pooler_image_reference: None,
@@ -567,6 +582,8 @@ async fn postgres_segmented_streams_a_contiguous_range_matching_the_fixture_orac
         mempool_churn_txs_per_block: 0,
         range_streaming: Some(streaming),
         block_prepare_concurrency: NonZeroU32::MIN,
+        attach: None,
+        phase_log: None,
     })
     .await?;
     let streamed = run
@@ -598,6 +615,7 @@ async fn postgres_segmented_streams_a_contiguous_range_matching_the_fixture_orac
         per_reader_bytes_per_second_mean: streamed.per_reader_bytes_per_second_mean / 2.0,
         output_block_count: oracle.block_count,
         output_digest_sha256: oracle.digest_sha256,
+        report_sha256: "66".repeat(32),
     };
     let mut inputs = bare_report_inputs(run);
     inputs.streaming_baseline = Some(streaming_baseline);
@@ -638,6 +656,8 @@ async fn postgres_segmented_full_blocks_verifies_raw_block_segments() -> Result<
         mempool_churn_txs_per_block: 2,
         range_streaming: None,
         block_prepare_concurrency: NonZeroU32::MIN,
+        attach: None,
+        phase_log: None,
     })
     .await?;
 
@@ -654,6 +674,7 @@ async fn postgres_segmented_full_blocks_verifies_raw_block_segments() -> Result<
             baseline: None,
             streaming_baseline: None,
             construction_stage_metrics: Vec::new(),
+            pooler_settings: None,
             runtime_evidence: PostgresSegmentedRuntimeEvidence {
                 database_image_reference: None,
                 pooler_image_reference: None,

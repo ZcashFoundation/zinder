@@ -38,7 +38,7 @@ validate_segmented_report() {
       );
     .contract_identity == "benchmark-report"
     and .measurement_kind == "postgres-segmented-storage"
-    and .report_format_version == 3
+    and .report_format_version == 4
     and .storage_candidate.id == "postgres-segmented-storage"
     and .storage_candidate.canonical_engine == "postgres"
     and .storage_candidate.topology == "postgres-segmented"
@@ -50,14 +50,41 @@ validate_segmented_report() {
     and .server_settings.synchronous_commit == "on"
     and (.server_settings.wal_level == "replica" or .server_settings.wal_level == "logical")
     and .configuration.schema_version == 3
+    and (.configuration.run_kind == "build" or .configuration.run_kind == "attach")
     and (.configuration.max_segment_bytes > 0 and .configuration.max_segment_bytes <= 268435456)
     and .configuration.total_block_count == .fixture.block_count
     and (.configuration.bulk_block_count + .configuration.tip_follow_block_count) == .configuration.total_block_count
     and (.validation.persisted_sequence_digest_hex | lowercase_sha256)
-    and (.validation.persisted_sequence_digest_hex == .fixture.canonical_block_facts_digest_evidence.sequence_digest_sha256)
+    and (.validation.run_sequence_digest_hex == .fixture.canonical_block_facts_digest_evidence.sequence_digest_sha256)
     and .validation.fixture_sequence_digest_match == true
     and .validation.fresh_reader_validated == true
-    and .validation.first_height == .fixture.from_height
+    and (
+      if .configuration.run_kind == "build" then
+        .attached_build == null
+        and .validation.persisted_sequence_digest_hex == .validation.run_sequence_digest_hex
+        and .validation.first_height == .fixture.from_height
+      elif .configuration.run_kind == "attach" then
+        (.attached_build.build_fixture_manifest_sha256 | lowercase_sha256)
+        and (.attached_build.build_sequence_digest_sha256 | lowercase_sha256)
+        and (.attached_build.build_tip_height + 1) == .fixture.from_height
+        and .validation.first_height == .attached_build.build_first_height
+        and .configuration.bulk_block_count == 0
+        and .baseline_reports.rocksdb_build_report_sha256 == null
+        and .range_streaming == null
+        and (.attached_build.attach_seconds | type == "number" and . >= 0)
+      else false end
+    )
+    and ([.baseline_reports.rocksdb_build_report_sha256, .baseline_reports.rocksdb_streaming_report_sha256]
+      | all(.[]; . == null or lowercase_sha256))
+    and (
+      if .configuration.reader_mode == "direct" then .pooler_settings == null
+      elif .pooler_settings != null then .pooler_settings.pool_mode == "transaction"
+      else true end
+    )
+    and .adr0004_gate_evaluation.tip_commit_gate_statistic == "max-ms-of-uncontended-and-contended-phases"
+    and .adr0004_gate_evaluation.tip_commit_p99_distinct_from_max
+      == (.tip_follow.uncontended_commit_latencies_ms.sample_count >= 100
+        and .tip_follow.contended_commit_latencies_ms.sample_count >= 100)
     and .validation.tip_height == .fixture.to_height
     and .validation.tip_hash_hex == .fixture.tip_hash_hex
     and (.footprint.max_segment_byte_len <= .configuration.max_segment_bytes)
@@ -237,14 +264,218 @@ validate_segmented_report() {
   cat "$report_path"
 }
 
+# Checks one segmented campaign as a whole: every trial ran the same RocksDB
+# baseline, PostgreSQL builds, and attach configurations from the same
+# fixtures, binary, images, and settings, without overlapping runs. A
+# PostgreSQL build reads its trial's RocksDB report, so the RocksDB baseline
+# runs first; the first PostgreSQL version built alternates between trials.
+# Prints the ADR-0004 Decision 7 gate values per trial.
+segmented_campaign_program='
+  def immutable_image:
+    type == "string"
+    and test("(^sha256:|@sha256:)[0-9A-Fa-f]{64}$")
+    and ((capture("sha256:(?<digest>[0-9A-Fa-f]{64})$").digest | test("^0+$")) | not);
+  def revision:
+    if .role == "rocksdb-streaming" then .report.software_revision
+    else .report.provenance.software_revision end;
+  def build_fixture_digest:
+    if .role == "rocksdb-build" then .report.source.fixture_manifest_sha256
+    elif .role == "rocksdb-streaming" then .report.fixture_manifest_digest_sha256
+    elif .role == "postgres-build" then .report.fixture.digest_sha256
+    else .report.attached_build.build_fixture_manifest_sha256 end;
+  def major: .report.server_settings.server_version_number / 10000 | floor;
+  def started: .report.provenance.run.started_at_unix_millis;
+  def completed: .report.provenance.run.completed_at_unix_millis;
+  def attach_config: [major, .report.configuration.reader_mode, .report.configuration.concurrent_readers];
+  def check(condition; message): if condition then empty else message end;
+  def role_matches:
+    if .role == "rocksdb-build" then
+      .report.measurement_kind == "rocksdb-storage-lifecycle"
+      and .report.report_format_version == 2
+      and .report.source.family == "canonical-fixture"
+      and .report.provenance.run.trial_id == .trial_id
+    elif .role == "rocksdb-streaming" then
+      .report.contract_identity == "rocksdb-compact-block-range"
+      and .report.report_format_version == 5
+      and .report.mode == "range-streaming"
+      and .report.range_streaming != null
+    elif .role == "postgres-build" then
+      .report.configuration.run_kind == "build"
+      and .report.configuration.tip_follow_block_count == 0
+      and .report.provenance.run.trial_id == .trial_id
+    else
+      .report.configuration.run_kind == "attach"
+      and .report.provenance.run.trial_id == .trial_id
+    end;
+  . as $entries
+  | ($entries | map(select(.role | startswith("postgres")))) as $postgres
+  | ($entries | map(select(.role != "rocksdb-streaming"))) as $timed
+  | ($entries | map(.trial_id) | unique) as $trial_ids
+  | [$trial_ids[] as $trial | {
+      trial_id: $trial,
+      rocksdb_builds: [$entries[] | select(.trial_id == $trial and .role == "rocksdb-build")],
+      rocksdb_streams: [$entries[] | select(.trial_id == $trial and .role == "rocksdb-streaming")],
+      builds: [$entries[] | select(.trial_id == $trial and .role == "postgres-build")],
+      attaches: [$entries[] | select(.trial_id == $trial and .role == "postgres-attach")]
+    }] as $trials
+  | [
+      check(($entries | map(.path) | unique | length) == ($entries | length); "every ledger row must reference a distinct report"),
+      check(($entries | map(.sha256) | unique | length) == ($entries | length); "copied or byte-identical reports cannot be distinct evidence"),
+      ($entries[] | select(role_matches | not) | "\(.path) is not a \(.role) report of trial \(.trial_id)"),
+      check(($trial_ids | length) >= 3; "at least three trials are required; found \($trial_ids | length)"),
+      ($trials[] | select((.rocksdb_builds | length) != 1 or (.rocksdb_streams | length) != 1)
+        | "trial \(.trial_id) needs exactly one rocksdb-build and one rocksdb-streaming report"),
+      ($trials[] | select((.builds | map(major) | unique | length) != (.builds | length))
+        | "trial \(.trial_id) has more than one postgres-build per PostgreSQL major version"),
+      ($trials[] | select((.attaches | map(attach_config) | unique | length) != (.attaches | length))
+        | "trial \(.trial_id) repeats an attach configuration"),
+      check(($trials | map(.builds | map(major) | sort) | unique | length) == 1; "every trial must build the same PostgreSQL major versions"),
+      check(($trials | map(.attaches | map(attach_config) | sort) | unique | length) == 1; "every trial must run the same attach configurations"),
+      ($trials[] | . as $trial | .attaches[]
+        | select((major) as $m | ($trial.builds | map(major) | index($m)) == null)
+        | "\(.path) attaches to a PostgreSQL major version its trial did not build"),
+      check(([$entries[] | revision] | unique | length) == 1 and ($entries[0] | revision | type == "string" and test("^([0-9a-f]{40}|[0-9a-f]{64})$")); "every report must share one full software revision"),
+      check(([$timed[] | .report.provenance.image_reference] | unique | length) == 1 and ($timed[0].report.provenance.image_reference | immutable_image); "every report must share one immutable benchmark image"),
+      check(([$timed[] | [.report.provenance.runner.id, .report.provenance.runner.storage_class]] | unique | length) == 1 and ($timed[0].report.provenance.runner.id | type == "string"); "every report must share one runner and storage class"),
+      check(([$entries[] | build_fixture_digest] | unique | length) == 1; "every build and attach must use the same build fixture"),
+      check(([$entries[] | select(.role == "postgres-attach") | .report.fixture.digest_sha256] | unique | length) <= 1; "every attach must replay the same tip fixture"),
+      ($postgres | group_by(major)[] | select(([.[] | .report.runtime_evidence.database_image_reference] | unique | length) != 1 or (.[0].report.runtime_evidence.database_image_reference | immutable_image | not))
+        | "PostgreSQL \(.[0] | major) reports must share one immutable database image"),
+      ($postgres | group_by(major)[] | select(([.[] | .report.server_settings] | unique | length) != 1)
+        | "PostgreSQL \(.[0] | major) reports must share identical server settings"),
+      ($postgres[] | select(.report.configuration.reader_mode == "pgbouncer-transaction"
+          and (.report.pooler_settings == null or (.report.runtime_evidence.pooler_image_reference | immutable_image | not)))
+        | "\(.path) uses pgbouncer-transaction readers without recorded pooler settings and an immutable pooler image"),
+      ($postgres[] | select(.report.configuration.reader_mode == "direct"
+          and (.report.pooler_settings != null or .report.runtime_evidence.pooler_image_reference != null))
+        | "\(.path) uses direct readers but records a pooler"),
+      check(([$postgres[] | select(.report.configuration.reader_mode == "pgbouncer-transaction") | [.report.pooler_settings, .report.runtime_evidence.pooler_image_reference]] | unique | length) <= 1; "every pooled run must use the same pooler image and settings"),
+      ($trials[] | . as $trial | .builds[]
+        | select(.report.baseline_reports.rocksdb_build_report_sha256 != ($trial.rocksdb_builds[0].sha256 // null)
+          or .report.baseline_reports.rocksdb_streaming_report_sha256 != ($trial.rocksdb_streams[0].sha256 // null))
+        | "\(.path) did not compare against its trial RocksDB baseline reports"),
+      ($entries[] | select(.role == "postgres-build"
+          and (.report.adr0004_gate_evaluation.build_time_ratio_vs_rocksdb == null
+            or .report.adr0004_gate_evaluation.storage_size_ratio_vs_rocksdb == null
+            or .report.adr0004_gate_evaluation.streaming_throughput_ratio_vs_rocksdb == null))
+        | "\(.path) leaves a build, size, or streaming gate unmeasured"),
+      ($entries[] | select(.role == "postgres-attach"
+          and (.report.adr0004_gate_evaluation.tip_commit_latency_under_2s == null
+            or .report.adr0004_gate_evaluation.tip_commit_p99_distinct_from_max != true
+            or .report.configuration.concurrent_readers == 0))
+        | "\(.path) needs readers, a measured commit gate, and at least 100 samples per tip phase"),
+      ($timed | sort_by(started) | . as $ordered | range(1; length) as $i
+        | select(($ordered[$i] | started) < ($ordered[$i - 1] | completed))
+        | "\($ordered[$i].path) overlaps the run before it"),
+      ($trials[] | . as $trial | .attaches[] | (major) as $m
+        | select(started < ([$trial.builds[] | select(major == $m) | completed] | max // 0))
+        | "\(.path) started before its trial built PostgreSQL \($m)"),
+      ($trials[] | select((.rocksdb_builds | length) == 1) | . as $trial | .builds[]
+        | select(started < ($trial.rocksdb_builds[0] | completed))
+        | "\(.path) started before the RocksDB baseline of its trial finished"),
+      ([$trials[] | select((.builds | length) > 1) | {
+          first_start: (.builds | map(started) | min),
+          first_major: (.builds | min_by(started) | major)
+        }] | sort_by(.first_start) | . as $order | range(1; length) as $i
+        | select($order[$i].first_major == $order[$i - 1].first_major)
+        | "the first PostgreSQL version built must alternate between consecutive trials")
+    ] as $errors
+  | if ($errors | length) > 0 then {errors: $errors}
+    else {
+      trial_count: ($trial_ids | length),
+      builds: [$postgres | map(select(.role == "postgres-build")) | group_by(major)[] | {
+        postgres_major: (.[0] | major),
+        build_time_ratios: map(.report.adr0004_gate_evaluation.build_time_ratio_vs_rocksdb),
+        build_time_gate_passed: all(.[]; .report.adr0004_gate_evaluation.build_time_gate_passed == true),
+        storage_size_ratios: map(.report.adr0004_gate_evaluation.storage_size_ratio_vs_rocksdb),
+        storage_size_gate_passed: all(.[]; .report.adr0004_gate_evaluation.storage_size_gate_passed == true),
+        streaming_throughput_ratios: map(.report.adr0004_gate_evaluation.streaming_throughput_ratio_vs_rocksdb),
+        streaming_throughput_gate_passed: all(.[]; .report.adr0004_gate_evaluation.streaming_throughput_gate_passed == true)
+      }],
+      tip_commits: [$postgres | map(select(.role == "postgres-attach")) | group_by(attach_config)[] | {
+        postgres_major: (.[0] | major),
+        reader_mode: .[0].report.configuration.reader_mode,
+        concurrent_readers: .[0].report.configuration.concurrent_readers,
+        max_commit_ms: map([.report.tip_follow.uncontended_commit_latencies_ms.max_ms, .report.tip_follow.contended_commit_latencies_ms.max_ms] | max),
+        p99_commit_ms: map([.report.tip_follow.uncontended_commit_latencies_ms.p99_ms, .report.tip_follow.contended_commit_latencies_ms.p99_ms] | max),
+        tip_commit_gate_passed: all(.[]; .report.adr0004_gate_evaluation.tip_commit_latency_under_2s == true)
+      }]
+    } end
+'
+
+validate_segmented_campaign() {
+  local ledger_input="$1"
+  [[ -f "$ledger_input" ]] || fail "segmented ledger does not exist: $ledger_input"
+  local ledger_directory
+  ledger_directory="$(CDPATH='' cd -- "$(dirname -- "$ledger_input")" && pwd)"
+  local expected_header=$'trial_id\trole\treport'
+  [[ "$(sed -n '1p' "$ledger_input")" == "$expected_header" ]] \
+    || fail "segmented ledger header must be: $expected_header"
+  local entries
+  entries="$(mktemp)"
+  local line_number=1 trial_id role report extra report_path
+  while IFS=$'\t' read -r trial_id role report extra; do
+    line_number=$((line_number + 1))
+    [[ -z "$extra" && -n "$trial_id" && -n "$role" && -n "$report" ]] \
+      || fail "segmented ledger line $line_number must have exactly three nonempty columns"
+    [[ "$trial_id" =~ ^[[:alnum:]][[:alnum:]._-]*$ ]] \
+      || fail "segmented ledger line $line_number has an invalid trial ID"
+    case "$role" in
+      rocksdb-build | rocksdb-streaming | postgres-build | postgres-attach) ;;
+      *) fail "segmented ledger line $line_number has unknown role $role" ;;
+    esac
+    case "$report" in
+      /*) report_path="$report" ;;
+      *) report_path="$ledger_directory/$report" ;;
+    esac
+    [[ -f "$report_path" ]] || fail "report does not exist: $report_path"
+    report_path="$(realpath "$report_path")"
+    if [[ "$role" == postgres-* ]]; then
+      validate_segmented_report "$report_path" >/dev/null
+    fi
+    jq -c \
+      --arg trial_id "$trial_id" \
+      --arg role "$role" \
+      --arg path "$report_path" \
+      --arg sha256 "$(artifact_sha256 "$report_path")" \
+      '{trial_id: $trial_id, role: $role, path: $path, sha256: $sha256, report: .}' \
+      "$report_path" >>"$entries" || fail "report is not JSON: $report_path"
+  done < <(tail -n +2 "$ledger_input")
+  [[ -s "$entries" ]] || fail "segmented ledger has no reports"
+  local outcome
+  outcome="$(jq -s "$segmented_campaign_program" "$entries")" \
+    || fail "could not evaluate the segmented ledger"
+  rm -f "$entries"
+  if jq -e 'has("errors")' <<<"$outcome" >/dev/null; then
+    jq -r '.errors[]' <<<"$outcome" >&2
+    fail "segmented campaign ledger rejected: $ledger_input"
+  fi
+  printf '%s\n' "$outcome"
+}
+
+artifact_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
+
 if [[ "$#" -eq 2 && "$1" == "--segmented-report" ]]; then
   command -v jq >/dev/null 2>&1 || fail "jq is required"
   validate_segmented_report "$2"
   exit 0
 fi
 
+if [[ "$#" -eq 2 && "$1" == "--segmented-campaign" ]]; then
+  command -v jq >/dev/null 2>&1 || fail "jq is required"
+  command -v realpath >/dev/null 2>&1 || fail "realpath is required"
+  validate_segmented_campaign "$2"
+  exit 0
+fi
+
 if [[ "$#" -ne 1 ]]; then
-  echo >&2 "usage: $0 CAMPAIGN_LEDGER.tsv | $0 --segmented-report SEGMENTED_REPORT.json"
+  echo >&2 "usage: $0 CAMPAIGN_LEDGER.tsv | $0 --segmented-report SEGMENTED_REPORT.json | $0 --segmented-campaign SEGMENTED_LEDGER.tsv"
   exit 2
 fi
 command -v jq >/dev/null 2>&1 || fail "jq is required"
@@ -290,14 +521,6 @@ resolve_artifact_path() {
   esac
   [[ -f "$unresolved_path" ]] || fail "artifact does not exist: $unresolved_path"
   realpath "$unresolved_path"
-}
-
-artifact_sha256() {
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$1" | awk '{print $1}'
-  else
-    shasum -a 256 "$1" | awk '{print $1}'
-  fi
 }
 
 validate_report() {

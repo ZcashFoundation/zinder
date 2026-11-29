@@ -98,7 +98,9 @@ ZINDER_TEST_POSTGRES_DATABASE_URL='postgresql://zinder_bench:zinder_bench_local_
 
 Set `ZINDER_TEST_POSTGRES_READER_DATABASE_URL` to a `PgBouncer` endpoint in
 `pool_mode = transaction` in front of the same database to run the segmented
-readers through the pooler. CI runs the gate three times: against PostgreSQL
+readers through the pooler. Set `ZINDER_TEST_POSTGRES_POOLER_ADMIN_DATABASE_URL`
+to that pooler's admin console (database `pgbouncer`, a user in
+`admin_users`) to also check the pooler settings a pooled run records. CI runs the gate three times: against PostgreSQL
 18 directly, against PostgreSQL 18 through `PgBouncer`, and against
 PostgreSQL 17 directly.
 
