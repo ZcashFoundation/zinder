@@ -226,6 +226,7 @@ async fn start_children(
             return Ok(());
         }
         let role = managed[idx].spec.role;
+        // Linux ties parent-death signals to the spawning thread. Spawn on the main thread.
         let child = spawn_role_process(exe_path, &managed[idx])?;
         managed[idx].process = Some(child);
         tracing::info!(

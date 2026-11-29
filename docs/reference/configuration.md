@@ -383,11 +383,12 @@ Inline PEM values support multiline environment variables and render as
 `client_ca_path` or `client_ca_pem` to require a trusted client certificate
 on every connection, including gRPC health and reflection.
 
-A missing, unreadable, malformed, or mismatched identity fails startup and
-names the affected field. File-backed material reloads every 60 seconds and
-on Unix `SIGHUP`. An unsuccessful reload keeps the last valid configuration.
-New connections use the reloaded material, and established streams continue.
-To change inline PEM values, restart the listener.
+Missing or unreadable files, malformed PEM, and mismatched certificate and key
+pairs fail startup and name the affected field. File-backed material reloads
+every 60 seconds and on Unix `SIGHUP`. An unsuccessful reload keeps the last
+valid configuration and logs `grpc_tls_reload_failed`. Configuration errors
+name the affected field. New connections use the reloaded material, and
+established streams continue. To change inline PEM values, restart the listener.
 
 Listeners prefer TLS 1.3 and also accept TLS 1.2 with ECDHE and AEAD suites.
 TLS early data is disabled. Clients must offer ALPN `h2`. Listeners with

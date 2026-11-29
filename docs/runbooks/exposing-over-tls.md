@@ -40,13 +40,20 @@ gRPC probe above checks certificate trust and the serving route separately.
 To rotate the certificate, replace the PEM files. After the TLS listener
 starts serving, send `SIGHUP` to the `zinder serve` supervisor PID on Unix.
 The supervisor forwards the signal to serving roles with file-backed TLS.
-For a standalone role, send it to that role's PID.
+For a standalone role, send it to that role's PID. With TLS enabled, the
+supervisor treats a terminal hangup as a reload. Stop it with `SIGTERM` or
+`SIGINT`.
 
 On Linux, a TLS-enabled `zinder serve` starts each child in a separate process
-group. The kernel sends `SIGTERM` to the children if the supervisor dies. On
-other Unix platforms, the supervisor and children share a process group, and a
-group-wide `SIGHUP` can stop roles. Target the specific PID when reloading under
-a service manager.
+group and arms `SIGTERM` for supervisor death. When the supervisor is PID 1
+in its PID namespace, as in the default distroless image setup, teardown kills
+the remaining processes with `SIGKILL`.
+
+Other Unix platforms and plaintext-only Linux deployments keep a shared
+process group. When a hard kill targets only the supervisor and leaves roles
+running, stop the remaining roles with `SIGTERM` or stop the entire service
+unit before restarting. On other Unix platforms, a group-wide `SIGHUP` can
+stop roles. Send reload signals to the supervisor PID.
 
 Zinder also checks the files every 60 seconds. Verify the new certificate from
 a fresh connection. If a reload fails, check for `grpc_tls_reload_failed`,

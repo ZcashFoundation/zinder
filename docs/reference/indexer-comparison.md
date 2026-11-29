@@ -36,7 +36,7 @@ On this page:
 | **Go lightwalletd** | Single-binary lightwalletd cache | You need a simple `CompactTxStreamer` cache with built-in TLS on Zebra, Zakura, or deprecated zcashd. | Follows one node with no failover; node-bound restores (`1.83 wallets/s` in Zebra benchmark) and fails at high concurrency. |
 | **Zingod** | Failover lightwalletd indexer | You need failover across up to 64 validators, built-in TLS, and cached shielded sync behind a pruned node. | Lacks `GetBlockNullifiers` and `Ping`; fails at `128–256` clients per IP; no full blocks or shared cross-process index. |
 | **ztreamer** | Zakura-coupled indexer | You run Zakura and want embedded single-process serving, maximum range throughput, or index replication. | Embedded mode and tests target Zakura only (Zebra/zcashd unverified, no failover, rejects Regtest in remote mode, no published v0.2.0 binaries/images). |
-| **Zinder** (`v0.26.0`) | Multi-protocol indexer (alpha) | You want lightwalletd gRPC + native `gRPC-Web`, native `WalletQuery` (pinned epochs, resumable reorg events, outpoint spend status), optional Explorer views, validator failover, or verified edge snapshots. | Single-host `rocksdb` multi-process topology today; no built-in TLS (front with a reverse proxy); non-resumable initial build before publication; alpha stability. |
+| **Zinder** | Multi-protocol indexer (alpha) | You want lightwalletd gRPC + native `gRPC-Web`, native `WalletQuery` (pinned epochs, resumable reorg events, outpoint spend status), optional Explorer views, validator failover, or verified edge snapshots. | Single-host `rocksdb` multi-process topology, non-resumable initial build before publication, and alpha stability. |
 
 ## What each project is
 
@@ -309,11 +309,12 @@ Limits:
 - Alpha stability: APIs, storage layouts, and topology will evolve, and layout bumps require a fresh rebuild or same-schema snapshot restore.
 - Single-host `rocksdb` multi-process topology today (`postgres` horizontal serving is decided in [ADR-0004](../adrs/0004-storage-and-deployment-topologies.md), not implemented); public range endpoints need [memory headroom for settled-segment scans](../runbooks/deploying.md#step-3-size-your-host).
 - Initial builds restart from scratch if interrupted before publication; `zinder-ingest` requires an archive validator and readers stop 5 minutes after ingest stops.
-- No built-in TLS or wallet-listener client auth (front with a reverse proxy); full blocks require `storage.raw_blob_policy = "all"` and Explorer views require `zinder-explorer` and `ingest.explorer_views = true`.
+- Built-in PEM TLS is opt-in for WalletQuery, lightwalletd compatibility, and ExplorerQuery. WalletQuery can require client certificates, and ExplorerQuery can require a bearer token. Use an edge proxy for lightwalletd client authentication, managed certificate issuance, HTTP/3, and per-client limits. [Public gRPC TLS](configuration.md#public-grpc-tls).
+- Full blocks require `storage.raw_blob_policy = "all"`. Explorer views require `zinder-explorer` and `ingest.explorer_views = true`.
 
 ## Source revisions
 
-The tables reflect Zinder `0.26.0` (`f40fa20`, reviewed 2026-11-26) alongside Go lightwalletd (reviewed 2026-11-20) and the other four projects (reviewed 2026-11-17). Published builds and enabled features can differ; exercise your client's sync, restore, and send flows before relying on a compatibility claim. [Zinder compatibility evidence](lightwalletd-compatibility.md#claim-boundary) defines Zinder's own claim levels.
+The tables reflect Zinder `0.26.0` (`f40fa20`, reviewed 2026-11-26) alongside Go lightwalletd (reviewed 2026-11-20) and the other four projects (reviewed 2026-11-17). Zinder's public gRPC TLS entries describe the current source. Published builds and enabled features can differ. Exercise your client's sync, restore, and send flows before relying on a compatibility claim. [Zinder compatibility evidence](lightwalletd-compatibility.md#claim-boundary).
 
 - [Zinder 0.26.0 at `f40fa20`](https://github.com/ZcashFoundation/zinder/commit/f40fa20)
 - [Zebra `main` at `86f3ac7`](https://github.com/ZcashFoundation/zebra/commit/86f3ac7e4dcf7644a88222b8678790ed68734e63)
@@ -492,7 +493,7 @@ The tables reflect Zinder `0.26.0` (`f40fa20`, reviewed 2026-11-26) alongside Go
 
 [^ztr-auth]: No client authentication on the lightwalletd/Replicator listener ([README.md](https://github.com/zcashlabs/ztreamer/blob/498258159d868d5592ff44c75e9b311353d51e35/README.md#L81-L95)).
 
-[^zinder-explorer-auth]: `zinder-explorer` checks `explorer.bearer_token_path` when set; `zinder-query` and `zinder-compat-lightwalletd` have no built-in client authentication ([config.rs](../../services/zinder-explorer/src/bin/zinder-explorer/config.rs#L30-L31), [explorer-plane.md](../architecture/explorer-plane.md#turn-it-on)).
+[^zinder-explorer-auth]: `zinder-explorer` can require a bearer token for application RPCs. [Explorer opt-in](../architecture/explorer-plane.md#turn-it-on).
 
 [^forwarded]: Forwards all or part of this call to its validator; see [When the validator is down](#when-the-validator-is-down) ([ztreamer state_backend.rs](https://github.com/zcashlabs/ztreamer/blob/498258159d868d5592ff44c75e9b311353d51e35/crates/remote/src/backend/state_backend.rs#L123-L253), [Zingod transactions.rs](https://github.com/zingolabs/zingod/blob/3664ce0bbea3f1945c84c8730359795b84959ed2/packages/zingod-grpc/src/routes/transactions.rs#L22-L88), Go lightwalletd service.go [addresses](https://github.com/zcash/lightwalletd/blob/f8fe2cca7ede03b1f06b1d637a2ab467d151b79d/frontend/service.go#L140-L235) and [other calls](https://github.com/zcash/lightwalletd/blob/f8fe2cca7ede03b1f06b1d637a2ab467d151b79d/frontend/service.go#L407-L642), [Zinder lib.rs](../../services/zinder-query/src/lib.rs#L3-L6)).
 
