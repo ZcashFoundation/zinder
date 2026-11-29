@@ -338,7 +338,8 @@ jobs:
       # none when no credential is set, so the username and password are
       # required only for basic auth, and an explicit method is required when
       # either is set. Blank means empty or whitespace only, as in the node
-      # target resolver. The step reports setting names, never values.
+      # target resolver, which rejects a blank password whatever the method, so
+      # the step does too. The step reports setting names, never values.
       - name: Check the hosted Testnet node secrets
         env:
           NODE_JSON_RPC_ADDR: ${{ secrets.NODE_TESTNET_JSON_RPC_ADDR }}
@@ -351,6 +352,9 @@ jobs:
           if is_blank "${NODE_JSON_RPC_ADDR}"; then
             problems+=("NODE_TESTNET_JSON_RPC_ADDR is empty or blank")
           fi
+          if [[ -n "${NODE_AUTH_PASSWORD}" ]] && is_blank "${NODE_AUTH_PASSWORD}"; then
+            problems+=("NODE_TESTNET_AUTH_PASSWORD is blank, which the node target rejects whatever the auth method is")
+          fi
           case "${NODE_AUTH_METHOD:-none}" in
             none)
               if [[ -z "${NODE_AUTH_METHOD}" && ( -n "${NODE_AUTH_USERNAME}" || -n "${NODE_AUTH_PASSWORD}" ) ]]; then
@@ -361,8 +365,8 @@ jobs:
               if is_blank "${NODE_AUTH_USERNAME}"; then
                 problems+=("NODE_TESTNET_AUTH_USERNAME is empty or blank")
               fi
-              if is_blank "${NODE_AUTH_PASSWORD}"; then
-                problems+=("NODE_TESTNET_AUTH_PASSWORD is empty or blank")
+              if [[ -z "${NODE_AUTH_PASSWORD}" ]]; then
+                problems+=("NODE_TESTNET_AUTH_PASSWORD is empty")
               fi
               ;;
             *)
