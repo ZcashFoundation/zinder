@@ -162,6 +162,9 @@ impl<'renewal> LeaseRenewal<'renewal> {
             heartbeat,
             cleanup,
         } = self;
+        // Read before the worker starts, so a unit it finishes before this
+        // thread first runs still counts as progress.
+        let mut last_observed = progress.observed();
         std::thread::scope(|scope| {
             let (finished_tx, finished_rx) = mpsc::channel::<()>();
             let worker = std::thread::Builder::new()
@@ -175,7 +178,6 @@ impl<'renewal> LeaseRenewal<'renewal> {
                 })?;
 
             let mut lease = lease;
-            let mut last_observed = progress.observed();
             let mut renewal_failure = None;
             // The worker never sends; its closure drops the sender when the
             // phase ends, which disconnects the channel and ends this loop.
@@ -460,6 +462,69 @@ mod tests {
 
         assert_eq!(renewals, 0);
         assert_eq!(held.builder.lease().expires_at(), held.initial_expiry);
+        Ok(())
+    }
+
+    #[test]
+    fn a_unit_finished_as_the_phase_starts_renews_the_lease() -> Result<(), Box<dyn Error>> {
+        let mut held = HeldLease::acquire()?;
+        let progress = BuildProgress::new();
+        let mut renewals = 0_u32;
+        let mut heartbeat = |_, lease| {
+            renewals += 1;
+            Ok(renewing_heartbeat(lease))
+        };
+
+        LeaseRenewal::new(
+            &progress,
+            LEASE_DURATION,
+            WalletBuildLeasePhase::CanonicalReplayInProgress,
+            &mut heartbeat,
+            &mut held.cleanup,
+        )
+        .supervise(
+            held.builder.lease(),
+            || {
+                progress.record();
+                std::thread::sleep(LEASE_DURATION / 2);
+                Ok(())
+            },
+            |requested| apply_to(&mut held.builder, requested),
+        )?;
+
+        assert_eq!(renewals, 1);
+        assert!(held.builder.lease().expires_at() > held.initial_expiry);
+        Ok(())
+    }
+
+    #[test]
+    fn a_finished_phase_returns_without_waiting_for_the_next_check() -> Result<(), Box<dyn Error>> {
+        let mut held = HeldLease::acquire()?;
+        let progress = BuildProgress::new();
+        let mut heartbeat = |_, lease| Ok(renewing_heartbeat(lease));
+        let started = Instant::now();
+
+        LeaseRenewal::new(
+            &progress,
+            Duration::from_hours(1),
+            WalletBuildLeasePhase::ColdValidationInProgress,
+            &mut heartbeat,
+            &mut held.cleanup,
+        )
+        .supervise(
+            held.builder.lease(),
+            || {
+                progress.record();
+                Ok(())
+            },
+            |requested| apply_to(&mut held.builder, requested),
+        )?;
+
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "a 15-minute check interval delayed a finished phase by {:?}",
+            started.elapsed()
+        );
         Ok(())
     }
 
