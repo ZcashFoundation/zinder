@@ -16,21 +16,36 @@ rebuild of the others, and a release must never open a store it would
 misread. A view added later must fill in history without blocking the live
 chain, and readers must be able to tell partial results from complete ones.
 
+View work is heavy and optional. Resolving transparent spends across all of
+history holds hundreds of megabytes of cached outputs and issues random reads
+for every cache miss. A writer that does this inside the canonical writer's
+process shares that process's memory, crash, restart, and readiness, even when
+no commit waits on it. A store built only by walking forward from genesis
+also answers nothing about recent blocks until the walk ends, which a
+Mainnet canary projected at several days.
+
 ## Decision
 
-1. **Views are rebuildable projections of canonical data.** Ingest's replay
-   host is the only writer, and views derive only from canonical data, never
-   from the node. Canonical storage never waits on view progress and never
-   deletes data because of view rows.
-2. **One shared block context per height.** The replay host loads each
-   block's facts once and passes them to every view. Views never fetch block
+1. **Views are rebuildable projections of canonical data, written by one
+   isolated process.** `zinder-materializer` (`zinder run materializer`) is
+   the only writer of the view store. It reads canonical storage only through
+   its own RocksDB secondary and never through the node. `zinder-ingest`
+   never opens the view store, never reads or waits on view state, and never
+   deletes data because of view rows. The Explorer and every other reader
+   open the view store as secondaries.
+2. **One shared block context per height.** The materializer loads each
+   block's facts once from the canonical read interfaces and passes them to
+   every view: settled blocks from the `ZSHRNG02` and `ZSTSUP01` segments in
+   height order, live blocks from `live_tail_block`. Views never fetch block
    data themselves.
 3. **A closed registry declares every bundled view.** Each entry names the
-   view, its schema version, its column families, and how replay drives it.
-   The store manifest and the replay host's dispatch derive from that table.
-4. **Rows and progress commit together.** A view's rows, its state, and its
-   chain-event cursor are written in one batch. A batch lost in a crash loses
-   its cursor too, so replay re-derives exactly those rows.
+   view, its schema version, its column families, how the materializer drives
+   it, and its history dependency (decision 9). The store manifest and the
+   materializer's dispatch derive from that table.
+4. **Rows and progress commit together.** A view's rows, its state, its
+   coverage, and its chain-event cursor are written in one batch. A batch
+   lost in a crash loses its cursor and coverage too, so the next run
+   re-derives exactly those rows.
 5. **Key encodings live in the core wire module.** A view that needs a new
    key shape adds a shared helper there instead of encoding bytes inline.
 6. **Reverts are path independent.** After any sequence of reorgs, every
@@ -53,25 +68,107 @@ chain, and readers must be able to tell partial results from complete ones.
    from canonical history that is complete from height 1. A view may add a
    payload field without a version change only when the current reader still
    decodes every older row.
-9. **Coverage is explicit.** A view that fills history separately from its
-   live tail records its epoch, tip, revision, and contiguous covered range.
-   A request reads that record and the rows from one snapshot, and paging
-   cursors fail closed when that fence goes stale. A response that claims
-   completeness requires verified coverage through the fenced tip with a
-   matching hash.
-10. **Backfills are writer-owned background work.** They read canonical
-    storage only, resume after a restart, and start only after canonical
-    ingest follows the tip and view replay has caught up. A backfilled range
-    joins the live tail only across a contiguous, hash-consistent boundary.
+9. **Coverage is explicit and has at most two intervals.** Each registry
+   entry declares whether a view is height-local or cumulative. A
+   height-local view derives the rows for a height from that height's
+   canonical facts and the transparent outputs its inputs spend, so it can
+   build any range in any order. A cumulative view, such as the
+   transparent-address ranking, depends on every earlier height and builds
+   only upward from height 1. A view's coverage is a
+   `MaterializedViewCoverageIntervals` record: a tail interval that starts at
+   a fixed boundary and follows the live chain, and a historical interval that
+   grows upward from height 1. Each interval records its epoch, last height,
+   hash, and revision. The intervals join into one contiguous range once the
+   historical interval reaches the tail boundary. A request reads the record
+   and the rows from one snapshot, and paging cursors fail closed when that
+   fence goes stale. A response that claims completeness requires the joined
+   range through the fenced tip with a matching hash.
+10. **History builds tip-first in the background.** When a height-local view
+    has no coverage, the materializer fixes its tail boundary at the canonical
+    settled tip plus one and builds the tail first, so recent blocks are
+    served within minutes of the first start. It then builds the historical
+    interval upward from height 1 as bounded background work that reads
+    canonical storage only and resumes after a restart. The historical build
+    writes only settled heights, which never change, and the tail boundary is
+    never below a settled tip, so a reorg reverts only tail rows. A cumulative
+    view builds from height 1 beside the others and joins the live chain only
+    across a contiguous, hash-consistent boundary.
+11. **The materializer follows canonical storage under the projector's fence
+    and epoch rules.** Each pass catches its canonical secondary up to the
+    writer's newest published fence, reads only at that admitted fence, and
+    stamps every batch with that fence's event cursor. Retained chain events
+    apply in order, and a reorg reverts the replaced heights before the
+    replacement applies. The materializer holds no canonical retention lease:
+    when its cursor falls out of retention, it reverts the reorg window below
+    its newest height and rebuilds from canonical heights, which complete
+    history from height 1 permits. It schedules from the writer's reported
+    phase: view work runs only while `IngestControl.WriterStatus` reports
+    `FOLLOWING_TIP`, and pauses while the writer constructs, catches up, or
+    cannot be reached.
+12. **The store has one owner and no lease.** The materializer holds the
+    RocksDB primary lock on `<storage.path>/materialized-views` for its
+    lifetime, so a second writer fails to open. The views have no unpublished
+    construction phase to protect: every batch publishes rows and progress
+    together, so a restarted materializer resumes at its persisted cursors and
+    coverage at once.
+13. **Partial history is served as partial.** A method bounded to a height or
+    time range is served when that range lies inside one covered interval,
+    and otherwise reports incomplete coverage, never zeros. A capability whose
+    responses claim completeness, such as `explorer.transaction.history_v2`
+    or the address ranking, is advertised only while the view's joined range
+    reaches the fenced tip. `ServerInfo` reports each view's intervals.
+14. **Fee and value semantics come from canonical facts.** Views read the
+    ZIP-317 logical action count, the paid fee, and the burned amount that
+    canonical storage records for each transaction, and apply the marginal-fee
+    rule admitted at that height. A view never hardcodes a marginal fee and
+    never derives a paid fee by subtracting the block subsidy. A transaction
+    whose canonical facts lack a value reports it as unknown. Canonical
+    commits never read earlier blocks
+    ([ADR-0004](0004-storage-and-deployment-topologies.md)), so the value of an
+    output a transparent input spends is resolved by the materializer: from
+    the blocks in hand, then a bounded cache of outputs earlier heights
+    produced, and last from the producing block in canonical storage.
+
+Decision 1 and decisions 9 through 14 are the ratified contract for
+[#559](https://github.com/ZcashFoundation/zinder/issues/559).
 
 The mechanism, the bundled views, and the rebuild procedure are in
 [Materialized-view plane](../architecture/materialized-view-plane.md).
 
+## Evidence
+
+- Decisions 1, 11, and 12: judgment. The canonical writer's commit path never
+  waited on views, but the views shared its process. A separate process gives
+  them their own memory bound, crash, restart, and readiness, at the cost of
+  one more process per Explorer deployment. Running two writers, or a
+  canonical commit that waits on view state, reopens them.
+- Decision 11, scheduling from the writer's phase: measured. On a Mainnet
+  canary, view replay running beside canonical catch-up and backfills
+  projected a multi-day drain and added compaction stalls
+  ([ADR-0009](0009-ingest-lifecycle-and-construction.md)). The canonical store
+  cannot tell catch-up from tip follow, so the materializer asks the writer.
+- Decision 10, tip-first history: judgment, not measured. Backfill throughput
+  and the time to cover recent blocks on Mainnet have no measurement. A
+  measurement in which the historical build costs canonical commit latency
+  reopens it.
+- Decision 14, spends resolved in the materializer: judgment. Recording spent
+  output values in canonical storage would make every commit read earlier
+  blocks. The remaining random reads on cache misses are not measured on
+  Mainnet.
+
 ## Consequences
 
-- A new view implements apply and revert for one block, declares its schema,
-  and adds one registry entry.
+- A new view implements apply and revert for one block, declares its schema
+  and history dependency, and adds one registry entry.
 - Replay cost per height stays one fact load, however many views exist.
+- An Explorer deployment runs one more process. A materializer crash or
+  out-of-memory kill stops neither canonical ingest nor wallet serving, and a
+  canonical writer restart does not restart the views.
+- The materializer needs the writer's control endpoint for scheduling. When
+  that endpoint is down the views pause, and the Explorer keeps serving what
+  they hold.
+- Ingest's own historical passes no longer wait for view replay. They can run
+  while the materializer replays, sharing only the volume.
 - Upgrading to a release that changes any view's schema, or adds or removes a
   view, requires rebuilding the views on a fresh path. Canonical storage and
   the wallet store are unaffected.
@@ -79,8 +176,11 @@ The mechanism, the bundled views, and the rebuild procedure are in
   they need history from height 1.
 - An additive payload field is forward-only. Rolling back past it requires
   rebuilding the affected views.
-- Ingest readiness does not wait for backfills. Clients see partial coverage
+- Explorer readiness does not wait for history. Clients see partial coverage
   in the response and must not read it as complete.
+- The PostgreSQL topology reuses this boundary: a materializer on PostgreSQL
+  reads the same canonical model through its own connections
+  ([#777](https://github.com/ZcashFoundation/zinder/issues/777)).
 
 ## Alternatives rejected
 
@@ -94,7 +194,27 @@ The mechanism, the bundled views, and the rebuild procedure are in
   storage returns the new block, not the one whose rows the view wrote.
 - **Infer completeness from a shared tip.** A shared tip cannot prove that
   one view is contiguous or that its rows come from the same snapshot.
+- **Keep the writer inside `zinder-ingest`.** View memory, crashes, and
+  restarts would stay coupled to the canonical writer, and ingest's
+  historical passes would keep waiting on view progress.
+- **Make the writer a mode of `zinder-explorer`.** Serving availability would
+  depend on writing, and two Explorer replicas would be two writers.
+- **Hold a canonical retention lease, as the projector does.** A lagging view
+  would hold canonical event retention for an optional workload, while
+  complete history already lets the views rebuild across an expired cursor.
+- **Build only forward from genesis.** Recent blocks would wait for all of
+  history.
+- **Build history downward from the tail.** Recent history would arrive
+  first, but every spend of an older output would miss the cache that an
+  upward walk keeps warm.
+- **Schedule from canonical storage alone.** Persisted evidence shows the
+  writer's fence, not whether it is catching up.
 
 ## Revision history
 
+- 2026-11-29. Decisions 1, 11, and 12 move the writer into the
+  `zinder-materializer` process with its own canonical secondary, phase-based
+  scheduling, and store ownership. Decisions 9 and 10 replace single-range
+  coverage with tip-first tail and historical intervals, and decisions 13 and
+  14 define partial-history advertisement and canonical fee facts.
 - 2026-11-24. Decision 7 specifies the format 1 container and binary transparent transaction IDs.
