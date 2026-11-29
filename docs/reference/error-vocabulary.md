@@ -120,7 +120,7 @@ with a `type` and `subject`.
 | `CHAIN_EVENT_CURSOR_EXPIRED` | The cursor is older than retained chain events. Client policy: `RestartFromEarliestRetained`. |
 | `MEMPOOL_EVENT_CURSOR_EXPIRED` | The event cursor is older than retained mempool events. The client reports `RefreshMempoolSnapshot`. |
 | `SNAPSHOT_PAGE_CURSOR_EXPIRED` | The snapshot page cursor is ahead of the writer’s applied events, or its pinned multi-page snapshot is no longer retained after the writer’s applied events moved on. The client reports `RefreshMempoolSnapshot`. |
-| `CHAIN_EPOCH_PIN_UNAVAILABLE` | The pinned epoch is no longer retained. A `TransparentAddressUnspentOutputs` or `FullBlocksInRange` stream can also end with it after sending items, when its serving pair is released or replaced. `ExplorerQuery` methods that take `at_epoch_id` return it for the same pins ([Explorer epoch pins](../architecture/explorer-plane.md#epoch-pins)). Discard the partial result and read again at a newer epoch. Client policy: `RefreshChainEpoch`. |
+| `CHAIN_EPOCH_PIN_UNAVAILABLE` | The pinned epoch is no longer retained. A `TransparentAddressUnspentOutputs` or `FullBlocksInRange` stream can also end with it after sending items, when its serving pair is released or replaced. `ExplorerQuery` methods whose pin the wallet reader resolves return it for the same pins. `BlockTransactions` and the block-production methods return `EXPLORER_PRECONDITION_UNSATISFIED` instead ([Explorer epoch pins](../architecture/explorer-plane.md#epoch-pins)). Discard the partial result and read again at a newer epoch. Client policy: `RefreshChainEpoch`. |
 | `SCHEMA_MISMATCH` | The store's schema does not match the running binary. |
 | `SCHEMA_TOO_NEW` | A newer Zinder wrote the store. Rolling back is unsafe. |
 | `REORG_WINDOW_EXCEEDED` | A reorg went deeper than the reorg window, and the writer is parked until an operator reconciles it. Native query also sends it as the last item of open `ChainEvents` and `MempoolEvents` streams. Metadata: `readiness_cause`, `replacement_depth_blocks`, `reorg_window_blocks`, `covered_depth_blocks`. |
@@ -130,7 +130,7 @@ with a `type` and `subject`.
 | `ENDPOINT_CAPABILITY_UNAVAILABLE` | This wallet endpoint does not advertise the capability the method needs. Violation subject: the capability. |
 | `DEPENDENCY_NOT_CONFIGURED` | An explorer request needs a dependency that is not configured: the canonical store, a materialized view, or a wallet query endpoint. Waiting never clears it. |
 | `NODE_CAPABILITY_MISSING` | The node lacks a capability the request needs. Only broadcast returns it. |
-| `EXPLORER_PRECONDITION_UNSATISFIED` | An explorer read cannot serve the requested transaction state. |
+| `EXPLORER_PRECONDITION_UNSATISFIED` | An explorer read cannot serve the requested transaction or block state. It includes an epoch pin that `BlockTransactions` or a block-production method cannot serve, and a `BlockDetail` hash whose block the views have replaced or not yet applied at the epoch the read resolved ([Explorer epoch pins](../architecture/explorer-plane.md#epoch-pins)). |
 | `CANONICAL_HISTORY_UNAVAILABLE` | The store's history starts at a checkpoint, so a transaction lookup or `TransparentOutpointSpendStatus` miss cannot prove an absence. An unpinned lookup checks the live mempool first. Metadata: `first_available_height`. Client policy: `OperatorActionRequired`. A store with complete history answers with a proven absence instead. |
 
 ### `NOT_FOUND`
