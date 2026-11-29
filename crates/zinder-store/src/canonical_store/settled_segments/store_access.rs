@@ -2537,6 +2537,229 @@ mod tests {
         Ok(())
     }
 
+    struct ManifestTamper {
+        name: &'static str,
+        edits: Vec<(&'static str, serde_json::Value)>,
+        expected_reason: &'static str,
+    }
+
+    const ENTRIES_DISAGREE: &str =
+        "segments manifest entries (2) disagree with settled_segment_index (2)";
+
+    fn forged_sha256() -> serde_json::Value {
+        serde_json::Value::String("a".repeat(64))
+    }
+
+    fn manifest_identity_tamper_cases() -> Vec<ManifestTamper> {
+        [
+            ("first shielded hash", "/entries/0/shielded_identity/sha256"),
+            ("last shielded hash", "/entries/1/shielded_identity/sha256"),
+            (
+                "shielded index hash",
+                "/entries/1/shielded_identity/index_sha256",
+            ),
+            ("supplement hash", "/entries/0/supplement_identity/sha256"),
+            ("raw block hash", "/entries/1/raw_block_identity/sha256"),
+            (
+                "sequence digest",
+                "/entries/1/end_sequence_checkpoint/sequence_digest_sha256",
+            ),
+        ]
+        .into_iter()
+        .map(|(name, pointer)| ManifestTamper {
+            name,
+            edits: vec![(pointer, forged_sha256())],
+            expected_reason: ENTRIES_DISAGREE,
+        })
+        .collect()
+    }
+
+    fn manifest_range_and_network_tamper_cases() -> Vec<ManifestTamper> {
+        vec![
+            ManifestTamper {
+                name: "sealed tip hash",
+                edits: vec![("/sealed_tip/hash", forged_sha256())],
+                expected_reason: "manifest sealed_tip disagrees with trailing entry end_block",
+            },
+            ManifestTamper {
+                name: "last entry end height",
+                edits: vec![("/entries/1/end_block/height", serde_json::json!(5))],
+                expected_reason: "shielded segment identity span does not match index entry",
+            },
+            ManifestTamper {
+                name: "last entry start height",
+                edits: vec![("/entries/1/start_height", serde_json::json!(4))],
+                expected_reason: "shielded segment identity span does not match index entry",
+            },
+            ManifestTamper {
+                name: "manifest network",
+                edits: vec![("/network", serde_json::json!("zcash-testnet"))],
+                expected_reason: "manifest network disagrees with segment entries",
+            },
+        ]
+    }
+
+    fn manifest_module_tamper_cases() -> Vec<ManifestTamper> {
+        vec![
+            ManifestTamper {
+                name: "raw_bodies flag without raw identity",
+                edits: vec![("/entries/1/modules/raw_bodies", serde_json::json!(false))],
+                expected_reason: "raw_bodies module flag does not match raw_block_identity presence",
+            },
+            ManifestTamper {
+                name: "supplement flag without supplement identity",
+                edits: vec![("/entries/0/modules/supplement", serde_json::json!(false))],
+                expected_reason: "supplement module flag does not match supplement_identity presence",
+            },
+            ManifestTamper {
+                name: "self-consistent manifest without raw bodies",
+                edits: vec![
+                    ("/entries/0/modules/raw_bodies", serde_json::json!(false)),
+                    ("/entries/0/raw_block_identity", serde_json::Value::Null),
+                    ("/entries/1/modules/raw_bodies", serde_json::json!(false)),
+                    ("/entries/1/raw_block_identity", serde_json::Value::Null),
+                ],
+                expected_reason: ENTRIES_DISAGREE,
+            },
+        ]
+    }
+
+    fn assert_cold_admission_refused(
+        root: &Path,
+        db: &DB,
+        network: Network,
+        stored_set: CanonicalStoredSet,
+        (label, expected_reason): (&str, &str),
+    ) -> TestResult {
+        let refusal = verify_cold_segments_and_manifest(root, db, network, stored_set)
+            .err()
+            .ok_or_else(|| format!("{label}: cold admission accepted the store"))?;
+        let CanonicalStoreError::SettledSegment { reason } = refusal else {
+            return Err(format!("{label}: unexpected refusal variant {refusal:?}").into());
+        };
+        if !reason.contains(expected_reason) {
+            return Err(format!("{label}: unexpected refusal reason {reason:?}").into());
+        }
+        Ok(())
+    }
+
+    fn seeded_two_segment_store(
+        dir: &Path,
+        db: &DB,
+        stored_set: CanonicalStoredSet,
+    ) -> Result<Vec<SettledSegmentIndexEntry>, Box<dyn std::error::Error>> {
+        let (entries, _, _) = seed_segment_and_live_tail_db(dir, db, stored_set, 4)?;
+        assert_eq!(entries.len(), 2);
+        sync_segments_manifest_from_db(db, Network::ZcashRegtest)?;
+        verify_cold_segments_and_manifest(dir, db, Network::ZcashRegtest, stored_set)?;
+        Ok(entries)
+    }
+
+    #[test]
+    fn cold_admission_refuses_manifest_content_that_disagrees_with_the_index() -> TestResult {
+        let dir = TempDir::new()?;
+        let db = open_bridge_test_db(dir.path())?;
+        let stored_all = CanonicalStoredSet::for_history(
+            RawBlobRetention::All,
+            CanonicalHistoryBounds::complete(),
+        );
+        seeded_two_segment_store(dir.path(), &db, stored_all)?;
+        let manifest_path = dir.path().join(crate::SEGMENTS_MANIFEST_FILE_NAME);
+        let pristine = std::fs::read(&manifest_path)?;
+
+        let cases = manifest_identity_tamper_cases()
+            .into_iter()
+            .chain(manifest_range_and_network_tamper_cases())
+            .chain(manifest_module_tamper_cases());
+        for case in cases {
+            let mut document: serde_json::Value = serde_json::from_slice(&pristine)?;
+            for (pointer, replacement) in case.edits {
+                *document
+                    .pointer_mut(pointer)
+                    .ok_or_else(|| format!("{}: manifest has no {pointer}", case.name))? =
+                    replacement;
+            }
+            std::fs::write(&manifest_path, serde_json::to_vec_pretty(&document)?)?;
+            assert_cold_admission_refused(
+                dir.path(),
+                &db,
+                Network::ZcashRegtest,
+                stored_all,
+                (case.name, case.expected_reason),
+            )?;
+        }
+
+        std::fs::write(&manifest_path, &pristine)?;
+        verify_cold_segments_and_manifest(dir.path(), &db, Network::ZcashRegtest, stored_all)?;
+        Ok(())
+    }
+
+    #[test]
+    fn cold_admission_refuses_network_module_and_entry_count_disagreement() -> TestResult {
+        let dir = TempDir::new()?;
+        let db = open_bridge_test_db(dir.path())?;
+        let stored_all = CanonicalStoredSet::for_history(
+            RawBlobRetention::All,
+            CanonicalHistoryBounds::complete(),
+        );
+        let stored_none = CanonicalStoredSet::for_history(
+            RawBlobRetention::None,
+            CanonicalHistoryBounds::complete(),
+        );
+        let entries = seeded_two_segment_store(dir.path(), &db, stored_all)?;
+
+        assert_cold_admission_refused(
+            dir.path(),
+            &db,
+            Network::ZcashTestnet,
+            stored_all,
+            (
+                "expected network differs from the manifest network",
+                "segments manifest network ZcashRegtest disagrees with expected store network ZcashTestnet",
+            ),
+        )?;
+        assert_cold_admission_refused(
+            dir.path(),
+            &db,
+            Network::ZcashRegtest,
+            stored_none,
+            (
+                "admitted modules differ from the index",
+                "disagree with stored set",
+            ),
+        )?;
+
+        let shortened =
+            CanonicalSegmentsManifest::from_entries(Network::ZcashRegtest, entries[..1].to_vec())?;
+        write_segments_manifest_atomic(dir.path(), &shortened)?;
+        assert_cold_admission_refused(
+            dir.path(),
+            &db,
+            Network::ZcashRegtest,
+            stored_all,
+            (
+                "manifest omits the trailing segment",
+                "segments manifest entries (1) disagree with settled_segment_index (2)",
+            ),
+        )?;
+
+        sync_segments_manifest_from_db(&db, Network::ZcashRegtest)?;
+        let index = db
+            .cf_handle(SETTLED_SEGMENT_INDEX_COLUMN_FAMILY)
+            .ok_or("settled_segment_index family is absent")?;
+        db.delete_cf(&index, encode_height_key_ascending(entries[1].start_height))?;
+        assert_cold_admission_refused(
+            dir.path(),
+            &db,
+            Network::ZcashRegtest,
+            stored_all,
+            (
+                "index omits the trailing segment",
+                "segments manifest entries (2) disagree with settled_segment_index (1)",
+            ),
+        )
+    }
+
     #[test]
     fn empty_settled_index_still_writes_network_manifest() -> TestResult {
         let dir = TempDir::new()?;
