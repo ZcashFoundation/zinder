@@ -228,6 +228,7 @@ async fn readers_only_waits_for_missing_canonical_store() -> eyre::Result<()> {
     let missing_canon = sandbox.path().join("missing-canonical-primary");
     let sec_root = sandbox.path().join("secondary-root");
     let unreachable_ctrl = allocate_free_port()?;
+    let unreachable_node = allocate_free_port()?;
     let compat_addr = allocate_free_port()?;
     let cfg_path = sandbox.path().join("readers-only.toml");
     let canon_display = missing_canon.display();
@@ -237,6 +238,7 @@ async fn readers_only_waits_for_missing_canonical_store() -> eyre::Result<()> {
         format!(
             "[network]\nname = \"zcash-regtest\"\n\n\
              [ops]\nlisten_addr = \"{ops_addr}\"\n\n\
+             [node]\njson_rpc_addr = \"http://{unreachable_node}\"\n\n\
              [storage]\npath = \"{canon_display}\"\nsecondary_path = \"{sec_display}\"\ninitial_catchup_timeout_ms = 200\n\n\
              [ingest_control]\naddr = \"http://{unreachable_ctrl}\"\n\n\
              [compat]\nlisten_addr = \"{compat_addr}\"\n"
