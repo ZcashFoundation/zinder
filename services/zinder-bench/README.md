@@ -1597,3 +1597,35 @@ shared-pool deduplicated RocksDB tickers (`canonical_writer`,
 `projector_secondary`), stage differentials (`ModeDifferential`), and final-tip
 raw wire-byte SHA-256 parity validated by
 `ActiveWriterPublicationReport::validate(&config)`.
+
+## Measure shielded live-tail reuse across generations
+
+`zinder-bench live-tail-reuse` measures a single loopback lightwalletd wallet
+listener after three Regtest appends and a same-height tip replacement. It
+builds disposable canonical and wallet stores from a deterministic Orchard
+fixture. Each directional RPC is compared byte-for-byte with the canonical
+writer's shielded frames, including the replacement block.
+
+```bash
+zinder-bench live-tail-reuse \
+  --window-blocks 24 \
+  --rounds 32 \
+  --scratch-dir ./.tmp/live-tail-reuse \
+  --report ./.tmp/live-tail-reuse.json
+```
+
+Use `--window-blocks 48` with the default 900 Orchard actions per dense block to
+exceed the live-tail cache budget. Use `--descending-first` to change which end
+of the range gets the first opportunity to fill the cache. Each generation
+runs the first directional request on the newly published reader, the reverse
+leg, and any subsequent bidirectional repeats. Eight earlier blocks provide a
+disjoint control.
+
+The JSON records the preparation and commit, canonical oracle read, wallet
+projection, and reader publication intervals separately from the RPC. The RPC
+samples include first-frame time, completion time, process CPU time, payload
+bytes, and the delta in canonical RocksDB MultiGet keys, which can include
+speculative keys beyond the current chunk. Single-height probes after the
+measured requests count the frames that required no MultiGet keys. Their
+framed bytes exclude cache bookkeeping. Process CPU includes both the listener
+and its loopback client.

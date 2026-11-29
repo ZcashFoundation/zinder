@@ -14,7 +14,8 @@ use clap::{Args, Parser, Subcommand};
 use zinder_bench::{
     BenchError,
     active_writer_publication::{
-        ActiveWriterPublicationConfig, run_active_writer_publication, validate_config,
+        ActiveWriterPublicationConfig, LiveTailReuseConfig, run_active_writer_publication,
+        run_live_tail_reuse, validate_config,
     },
     canonical_fixture_replay::capture_canonical_fixture_replay_plan,
     canonical_fixture_transport_server::{
@@ -152,9 +153,33 @@ enum Command {
     /// Benchmark reader publication across four matched active-writer states.
     #[command(name = "active-writer-publication")]
     ActiveWriterPublication(ActiveWriterPublicationArgs),
+    /// Measure cold and repeated shielded ranges across Regtest wallet reader generations.
+    LiveTailReuse(LiveTailReuseArgs),
     /// Run the segmented PostgreSQL canonical + wallet build, tip-follow, mempool churn, and pooled-reader benchmark arm.
     #[command(name = "postgres-segmented")]
     PostgresSegmented(postgres_segmented_command::PostgresSegmentedArgs),
+}
+
+#[derive(Args)]
+struct LiveTailReuseArgs {
+    /// Tip range width in blocks (2 through 48).
+    #[arg(long, default_value_t = 24, value_parser = clap::value_parser!(u32).range(2..=48))]
+    window_blocks: u32,
+    /// Bidirectional rounds per generation.
+    #[arg(long, default_value = "32")]
+    rounds: NonZeroU32,
+    /// Start each round with a descending range.
+    #[arg(long)]
+    descending_first: bool,
+    /// Orchard actions per dense fixture block.
+    #[arg(long, default_value = "900")]
+    orchard_actions: NonZeroU32,
+    /// Optional parent directory for disposable stores.
+    #[arg(long)]
+    scratch_dir: Option<PathBuf>,
+    /// Write the JSON report to a new file.
+    #[arg(long)]
+    report: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -421,6 +446,17 @@ async fn run(cli: Cli) -> Result<(), BenchError> {
         Command::RawRangeProbe(args) => run_raw_range_probe_command(args).await,
         Command::ActiveWriterPublication(args) => {
             Box::pin(run_active_writer_publication_command(args)).await
+        }
+        Command::LiveTailReuse(args) => {
+            let config = LiveTailReuseConfig {
+                window_blocks: args.window_blocks,
+                rounds: args.rounds,
+                descending_first: args.descending_first,
+                orchard_actions: args.orchard_actions,
+                scratch_dir: args.scratch_dir,
+            };
+            let report = Box::pin(run_live_tail_reuse(&config)).await?;
+            emit_report(&report, args.report.as_deref())
         }
         Command::PostgresSegmented(args) => {
             let output =

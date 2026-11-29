@@ -892,7 +892,7 @@ fn try_drain_projector_batch(
     Ok((applied, false))
 }
 
-fn apply_projector_event(
+pub(super) fn apply_projector_event(
     secondary: &RocksDbCanonicalSecondary,
     wallet: &mut RocksDbWalletFollowingStore,
     event: CanonicalRetainedEvent,
@@ -978,7 +978,7 @@ fn spawn_serving_catchup_loop(mut inputs: CatchupLoopInputs) -> JoinHandle<Resul
     })
 }
 
-fn follow_config_for(target_height: BlockHeight) -> CanonicalFollowConfig {
+pub(super) fn follow_config_for(target_height: BlockHeight) -> CanonicalFollowConfig {
     CanonicalFollowConfig {
         request_timeout: Duration::from_secs(10),
         poll_interval: Duration::ZERO,

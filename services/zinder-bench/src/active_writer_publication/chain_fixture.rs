@@ -98,6 +98,14 @@ impl GeneratedChain {
     /// Generates connected Regtest blocks `1..=(base_blocks + live_blocks)` and
     /// precomputes their exact commitment-tree checkpoints and completed subtrees.
     pub(crate) fn build(spec: ChainSpecConfig) -> Result<Self, BenchError> {
+        Self::build_with_tip_actions(spec, spec.dense_orchard_actions_per_tx)
+    }
+
+    /// Generates the same prefix while allowing a different dense tip payload.
+    pub(super) fn build_with_tip_actions(
+        spec: ChainSpecConfig,
+        tip_actions: u32,
+    ) -> Result<Self, BenchError> {
         let base_raw = decode_fixture_block_bytes(REGTEST_BLOCK_1_JSON)?;
         let sample_v5_tx = extract_v5_shielded_tx_bytes(ORCHARD_TX_BLOCK_JSON)?;
         let dense_v5_tx =
@@ -118,8 +126,20 @@ impl GeneratedChain {
             dense_v5_tx: &dense_v5_tx,
             recipient_pkhs: &recipient_pkhs,
         };
+        let tip_tx = (tip_actions != spec.dense_orchard_actions_per_tx)
+            .then(|| scale_v5_orchard_actions(&sample_v5_tx, tip_actions))
+            .transpose()?;
+        let tip_templates = BlockTemplateInputs {
+            dense_v5_tx: tip_tx.as_deref().unwrap_or(&dense_v5_tx),
+            ..templates
+        };
         for raw_height in 1_u32..=total_blocks {
-            build_state.push_block(raw_height, templates)?;
+            let inputs = if raw_height == total_blocks {
+                tip_templates
+            } else {
+                templates
+            };
+            build_state.push_block(raw_height, inputs)?;
         }
 
         let (checkpoints, subtrees) = derive_chain_commitments(&build_state.blocks, &activations)?;
