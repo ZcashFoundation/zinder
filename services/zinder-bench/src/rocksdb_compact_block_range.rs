@@ -29,7 +29,9 @@ use zinder_query::{
     CanonicalReader, DEFAULT_MAX_COMPACT_BLOCK_RANGE, RocksDbCanonicalReader,
     read_on_blocking_thread,
 };
-use zinder_store::{CanonicalStoreReadyEvidence, HeightOrder, RocksDbStatisticsLevel};
+use zinder_store::{
+    CanonicalStoreReadyEvidence, HeightOrder, RawBlobRetention, RocksDbStatisticsLevel,
+};
 
 use crate::rocksdb_read_bench::{
     ReadCounters, ReadEnvironment, ReadStore, ReadStoreArgs, ReadyFenceSummary, TimedRead, measure,
@@ -151,7 +153,9 @@ pub(crate) struct RocksDbCompactBlockRangeReport {
     report_format_version: u16,
     /// `fixed-cases` or `range-streaming`.
     mode: &'static str,
-    /// Raw-blob retention persisted in the measured store, which fixes its stored module set.
+    /// Raw-blob retention the measured store admitted, which fixes its stored
+    /// module set. A reader requirement of `none` also admits an `all` store,
+    /// so this is read from the opened store, not from `--raw-blob-retention`.
     raw_blob_retention: &'static str,
     /// Trial, run interval, runner, and container resource limits.
     provenance: ReportProvenance,
@@ -219,6 +223,7 @@ struct StreamingRequest {
 struct ModeMeasurement {
     mode: &'static str,
     ready: CanonicalStoreReadyEvidence,
+    raw_blob_retention: RawBlobRetention,
     cases: Vec<CompactBlockRangeCase>,
     bounded_cases: Vec<CompactBlockRangeCase>,
     range_streaming_cache_treatment: Option<&'static str>,
@@ -254,7 +259,7 @@ pub(crate) async fn run_rocksdb_compact_block_range(
         contract_identity: "rocksdb-compact-block-range",
         report_format_version: REPORT_FORMAT_VERSION,
         mode: measured.mode,
-        raw_blob_retention: store.raw_blob_retention.as_kebab_case(),
+        raw_blob_retention: measured.raw_blob_retention.as_kebab_case(),
         provenance,
         environment,
         ready_fence: measured.ready.into(),
@@ -267,6 +272,7 @@ pub(crate) async fn run_rocksdb_compact_block_range(
 
 async fn run_fixed_cases_mode(store: &ReadStore) -> Result<ModeMeasurement, BenchError> {
     let mut ready = None;
+    let mut raw_blob_retention = None;
     let mut cases = Vec::new();
     for block_count in RANGE_BLOCK_COUNTS {
         let request = RangeRead {
@@ -274,7 +280,7 @@ async fn run_fixed_cases_mode(store: &ReadStore) -> Result<ModeMeasurement, Benc
             order: HeightOrder::Ascending,
             max_bytes: None,
         };
-        cases.push(measure_case(store, &mut ready, request).await?);
+        cases.push(measure_case(store, (&mut ready, &mut raw_blob_retention), request).await?);
     }
     let mut bounded_cases = Vec::new();
     for order in [HeightOrder::Ascending, HeightOrder::Descending] {
@@ -287,13 +293,17 @@ async fn run_fixed_cases_mode(store: &ReadStore) -> Result<ModeMeasurement, Benc
                 order,
                 max_bytes: Some(max_bytes),
             };
-            bounded_cases.push(measure_case(store, &mut ready, request).await?);
+            bounded_cases
+                .push(measure_case(store, (&mut ready, &mut raw_blob_retention), request).await?);
         }
     }
     let ready = ready.ok_or_else(|| BenchError::report_format("no compact-block cases"))?;
+    let raw_blob_retention =
+        raw_blob_retention.ok_or_else(|| BenchError::report_format("no compact-block cases"))?;
     Ok(ModeMeasurement {
         mode: "fixed-cases",
         ready,
+        raw_blob_retention,
         cases,
         bounded_cases,
         range_streaming_cache_treatment: None,
@@ -334,6 +344,7 @@ async fn run_range_streaming_mode(
 ) -> Result<ModeMeasurement, BenchError> {
     let (secondary, _open_seconds) = store.open("range-streaming", None)?;
     let ready = secondary.ready_evidence();
+    let raw_blob_retention = secondary.raw_blob_retention();
     if request.start_height < ready.first_retained_block.height {
         return Err(BenchError::invalid_argument(
             "--streaming-start-height precedes the retained canonical history",
@@ -374,6 +385,7 @@ async fn run_range_streaming_mode(
     Ok(ModeMeasurement {
         mode: "range-streaming",
         ready,
+        raw_blob_retention,
         cases: Vec::new(),
         bounded_cases: Vec::new(),
         range_streaming_cache_treatment: Some(if request.warm_up {
@@ -385,9 +397,14 @@ async fn run_range_streaming_mode(
     })
 }
 
+/// Opens at `fence` when one is set, then records the READY fence and the
+/// raw-blob retention the opened store admitted.
 async fn measure_case(
     store: &ReadStore,
-    fence: &mut Option<CanonicalStoreReadyEvidence>,
+    (fence, raw_blob_retention): (
+        &mut Option<CanonicalStoreReadyEvidence>,
+        &mut Option<RawBlobRetention>,
+    ),
     request: RangeRead,
 ) -> Result<CompactBlockRangeCase, BenchError> {
     let order = match request.order {
@@ -403,6 +420,7 @@ async fn measure_case(
     let io_mode = secondary.io_mode().as_str();
     let ready = secondary.ready_evidence();
     *fence = Some(ready);
+    *raw_blob_retention = Some(secondary.raw_blob_retention());
     let range = range_ending_at_ready_tip(&ready, request.block_count)?;
     let direct = || {
         let sample = measure(&secondary, store.budget.statistics_level, || {
@@ -627,7 +645,7 @@ mod tests {
                 order,
                 max_bytes: Some(1),
             };
-            let case = super::measure_case(&store, &mut None, request).await?;
+            let case = super::measure_case(&store, (&mut None, &mut None), request).await?;
             let expected_height = match order {
                 HeightOrder::Ascending => case.range_start_height,
                 HeightOrder::Descending => case.range_end_height,
@@ -705,7 +723,7 @@ mod tests {
                     order,
                     max_bytes: Some(budget),
                 };
-                let case = super::measure_case(&store, &mut None, request).await?;
+                let case = super::measure_case(&store, (&mut None, &mut None), request).await?;
                 assert_eq!(
                     (
                         case.cold.output.block_count,
@@ -802,6 +820,58 @@ mod tests {
             before_history,
             Err(BenchError::InvalidArgument { .. })
         ));
+        Ok(())
+    }
+
+    /// The default `none` requirement also admits a store that keeps raw
+    /// blocks, so both modes report the retention the store admitted.
+    #[tokio::test]
+    async fn an_all_store_opened_with_the_default_requirement_reports_all()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use zinder_store::RawBlobRetention;
+
+        let chain = zinder_testkit::ChainFixture::new(zinder_core::Network::ZcashRegtest)
+            .with_raw_blob_retention(RawBlobRetention::All)
+            .extend_blocks(4);
+        let activations = zinder_testkit::sample_regtest_upgrade_activations();
+        let writer = zinder_testkit::CanonicalWriterFixture::publish(
+            &zinder_testkit::CanonicalBaseline::new(&chain),
+            &activations,
+        )?;
+        let scratch = tempfile::TempDir::new()?;
+        let store = ReadStore {
+            primary: writer.canonical_primary_path().to_path_buf(),
+            secondary_root: scratch.path().into(),
+            activations,
+            reorg_policy: writer.canonical_primary()?.reorg_policy(),
+            raw_blob_retention: RawBlobRetention::None,
+            budget: zinder_store::RocksDbResourceBudget::canonical_reader_defaults(),
+            evict_page_cache: false,
+        };
+        let streamed = run_range_streaming_mode(
+            &store,
+            super::StreamingRequest {
+                start_height: BlockHeight::new(1),
+                reader_count: NonZeroU32::MIN,
+                chunk_blocks: NonZeroU32::MIN,
+                warm_up: false,
+            },
+        )
+        .await?;
+        assert_eq!(streamed.raw_blob_retention, RawBlobRetention::All);
+
+        let mut raw_blob_retention = None;
+        super::measure_case(
+            &store,
+            (&mut None, &mut raw_blob_retention),
+            super::RangeRead {
+                block_count: 2,
+                order: zinder_store::HeightOrder::Ascending,
+                max_bytes: None,
+            },
+        )
+        .await?;
+        assert_eq!(raw_blob_retention, Some(RawBlobRetention::All));
         Ok(())
     }
 }
