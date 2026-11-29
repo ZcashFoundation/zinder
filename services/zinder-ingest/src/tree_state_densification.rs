@@ -469,6 +469,7 @@ impl DensificationPass {
                 .sequence_checkpoint
                 .through()
                 .height;
+            drop(admitted);
             Ok::<_, CanonicalStoreError>((scan, settled_tip))
         })
         .await
@@ -652,10 +653,10 @@ impl DensificationPass {
             self.watermark,
         );
         self.coverage_complete.set(f64::from(u8::from(covered)));
-        if !covered || self.caught_up_logged {
+        let already_logged = std::mem::replace(&mut self.caught_up_logged, covered);
+        if !covered || already_logged {
             return;
         }
-        self.caught_up_logged = true;
         tracing::info!(
             target: "zinder::ingest",
             event = "tree_state_densification_caught_up",
