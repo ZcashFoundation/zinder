@@ -43,18 +43,25 @@ Mainnet canary projected at several days.
    it, and its history dependency (decision 9). The store manifest and the
    materializer's dispatch derive from that table.
 4. **Rows and progress commit together.** A view's rows, its state, its
-   coverage, and its chain-event cursor are written in one batch. A batch
-   lost in a crash loses its cursor and coverage too, so the next run
-   re-derives exactly those rows.
+   coverage, its undo rows, and its progress are written in one batch. Its
+   progress is its chain-event cursor and, while one transition spans several
+   batches, a transition record naming that event, whether its revert has
+   committed, and the last height its replacement wrote. A batch lost in a
+   crash loses its progress too, so the next run re-derives exactly those
+   rows, and a committed revert is never applied twice.
 5. **Key encodings live in the core wire module.** A view that needs a new
    key shape adds a shared helper there instead of encoding bytes inline.
 6. **Reverts are path independent.** After any sequence of reorgs, every
    view must hold the same bytes as a fresh store that applied only the
-   winning branch, however blocks were batched. A view whose key does not
-   start with height keeps a per-height undo index of what it wrote, kept
-   only for the reorg window's newest heights, because no revert reaches
-   below the settled tip
-   ([ADR-0010](0010-reorg-window-and-displaced-blocks.md)).
+   winning branch, however blocks were batched or the materializer was
+   paused. A view whose key does not start with height keeps a per-height
+   undo index of what it wrote. The index is kept for the reorg window above
+   the settled tip of the last event the view applied, not the writer's
+   current one, because no revert reaches below a settled tip
+   ([ADR-0010](0010-reorg-window-and-displaced-blocks.md)) and the view
+   learns of a settlement only by applying it. A revert reads only the view's
+   own height-keyed rows and undo index, never displaced blocks from
+   canonical storage.
 7. **Admission is exact.** Every open, primary or secondary, requires the
    store's recorded container format and view manifest to match the running
    release exactly: the same view set, column families, and schema versions.
@@ -98,29 +105,37 @@ Mainnet canary projected at several days.
     historical interval's last height reaches the boundary minus one. Every
     height below the boundary was settled when the boundary was fixed, and
     settled heights never change, so the historical build writes rows no
-    reorg can touch. As settlement advances past the boundary, the tail's
-    settled prefix becomes immutable too: a reorg reverts only the tail's
-    heights above the current settled tip. A cumulative view builds from
+    reorg can touch. As the view applies settlements past the boundary, the
+    tail's settled prefix becomes immutable too: a reorg reverts only tail
+    heights above the settled tip of the last event the view applied. A
+    cumulative view builds from
     height 1 beside the others and joins the live chain only across a
     contiguous, hash-consistent boundary.
 11. **The materializer follows canonical storage under the projector's fence
     and epoch rules.** Each pass catches its canonical secondary up to the
     writer's newest published fence and reads only at that admitted fence.
     Retained chain events apply one at a time in event order, and a reorg
-    reverts the replaced heights before the replacement applies. A view's
-    cursor records the last event it applied completely: a transition wider
-    than one batch writes its rows in several batches, and only the batch
-    that applies its last page advances the cursor to that event. A rebuild
-    from canonical heights advances the cursor to the admitted fence only in
-    the batch that applies the last height of its range. After a crash, the
-    materializer resumes at the persisted cursor, re-applies the
-    interrupted transition from its first page, which rewrites the same rows,
-    and then applies every later event. The materializer holds no canonical
-    retention lease.
+    reverts the replaced heights before the replacement applies, so a reorg
+    the writer committed and settled while the materializer was paused is
+    reverted before the view adopts any later settled tip. A view's cursor
+    records the last event it applied completely. A transition wider than one
+    batch commits its revert with its first replacement page, records its
+    progress in every batch (decision 4), and advances the cursor to its
+    event only in the batch that writes its last page. A rebuild from
+    canonical heights advances the cursor to the admitted fence only in the
+    batch that writes the last height of its range. After a crash, the
+    materializer resumes at the persisted progress: an interrupted transition
+    whose revert committed continues after its last written height without
+    reverting again, one whose revert did not commit starts over, and every
+    later event follows. The materializer holds no canonical retention
+    lease.
     When a block-derived view's cursor falls out of retention, the
-    materializer reverts the reorg window below its newest height and
-    rebuilds from canonical heights, which complete history from height 1
-    permits. An event-derived view's expired cursor restarts it at the oldest
+    materializer compares the hash of the view's newest checkpointed block
+    with the canonical block at that height. A match proves every row at or
+    below it canonical, because blocks commit to their parents. A mismatch
+    reverts the reorg window below the view's newest height, from the view's
+    own rows. Either way, the view then rebuilds from canonical heights,
+    which complete history from height 1 permits. An event-derived view's expired cursor restarts it at the oldest
     retained event, and the skipped events stay a recorded gap that no later
     replay fills. The materializer schedules from the writer's reported
     phase: view work runs only while `IngestControl.WriterStatus` reports
@@ -247,7 +262,9 @@ The mechanism, the bundled views, and the rebuild procedure are in
 - 2026-11-29. Decisions 1, 11, and 12 move the writer into the
   `zinder-materializer` process with its own canonical secondary, phase-based
   scheduling, store ownership without a lease, and cursors that advance only
-  with a fully applied transition. Decisions 9 and 10 replace single-range
+  with a fully applied transition. Decisions 4 and 6 record transition
+  progress so a committed revert is never repeated, and tie undo retention to
+  the settled tip the view applied. Decisions 9 and 10 replace single-range
   coverage with a fixed, inclusive tail boundary and an upward historical
   interval for block-derived views and event ranges with gaps for event-derived views, and decisions 13
   and 14 define partial-history advertisement, time-bounded completeness, and
