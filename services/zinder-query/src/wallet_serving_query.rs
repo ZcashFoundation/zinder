@@ -548,7 +548,14 @@ impl<NativeIngest>
     /// when the admitted canonical store has no transaction blobs.
     ///
     /// The reads wait for node-call slots of `reads` and share its verified
-    /// byte cache with every other user of the same limit.
+    /// byte cache with every other user of the same limit. A body the node
+    /// does not return fails with [`QueryError::TransactionBodyUnavailable`],
+    /// never with an absence.
+    ///
+    /// This does not advertise `wallet.read.transaction_bytes_v1`: a pruned
+    /// node can drop historical bodies, so the capability needs
+    /// [`Self::with_archive_node_transaction_bytes`] to verify that the node
+    /// keeps every body.
     #[must_use]
     pub fn with_verified_cold_transactions(mut self, reads: crate::ForwardedReadLimit) -> Self {
         if !self
@@ -562,9 +569,42 @@ impl<NativeIngest>
             self.cold_transactions = Some(Arc::new(
                 crate::cold_transaction::ColdTransactionSource::new(source.clone(), reads),
             ));
-            self.native_endpoint_capabilities = self
-                .native_endpoint_capabilities
-                .with_cold_transaction_bytes();
+        }
+        self
+    }
+
+    /// Advertises `wallet.read.transaction_bytes_v1` for the bodies the
+    /// store omits once the node that supplies them reports archive storage.
+    ///
+    /// The capability is fixed for the life of the process, so it is granted
+    /// only on positive evidence: a node that reports pruned storage, reports
+    /// no storage mode, or does not answer leaves it withheld until restart.
+    /// Bodies are still read from the node, and a pruned body fails with
+    /// [`QueryError::TransactionBodyUnavailable`]. A store that retains its
+    /// transaction bodies advertises the capability without a node.
+    #[must_use]
+    pub async fn with_archive_node_transaction_bytes(mut self) -> Self {
+        let Some(cold_transactions) = self.cold_transactions.as_ref() else {
+            return self;
+        };
+        match cold_transactions.storage_mode().await {
+            Ok(zinder_source::NodeStorageMode::Archive) => {
+                self.native_endpoint_capabilities = self
+                    .native_endpoint_capabilities
+                    .with_cold_transaction_bytes();
+            }
+            Ok(storage_mode) => tracing::warn!(
+                target: "zinder::query",
+                event = "transaction_bytes_capability_withheld",
+                storage_mode = ?storage_mode,
+                "the node that supplies omitted transaction bodies is not an archive, so wallet.read.transaction_bytes_v1 is not advertised; historical bodies it pruned are unavailable"
+            ),
+            Err(error) => tracing::warn!(
+                target: "zinder::query",
+                event = "transaction_bytes_capability_withheld",
+                %error,
+                "the node that supplies omitted transaction bodies did not report its storage mode, so wallet.read.transaction_bytes_v1 is not advertised until restart"
+            ),
         }
         self
     }

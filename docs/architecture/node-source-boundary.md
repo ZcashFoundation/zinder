@@ -187,9 +187,22 @@ it only when `getblockchaininfo` reports `pruned: false`. A failed call or a
 missing field withholds it. Zebra always reports `pruned: false`; Zakura
 reports `pruned: true` in its pruned mode.
 
+`NodeSource::fetch_storage_mode` reports the storage itself. A pruned node's
+`pruneheight` becomes its earliest retained height: the inclusive start of
+the contiguous block bodies it keeps through its tip, `0` right after an
+archive enables pruning. The horizon is unverifiable when `pruneheight` is
+missing, null, not an unsigned 32-bit integer, or above the `blocks` tip of
+the same response. Below the horizon a pruned Zakura node fails `getblock` at
+every verbosity but still answers `getblockheader` and `z_gettreestate`, and
+`getrawtransaction` returns the same `-5` error as for an unknown
+transaction.
+
 Ingest requires `json_rpc`, `best_chain_blocks`, `tip_id`, `tree_state`,
 `subtree_roots`, and `historical_block_bodies`. Without one, ingest does not
-start, and readiness reports `node_capability_missing`.
+start, and readiness reports `node_capability_missing`. A node without
+`historical_block_bodies` can still follow an existing READY store when its
+earliest retained height reaches the store's recovery floor; see
+[Chain ingestion](chain-ingestion.md#what-ingest-checks-before-it-writes).
 
 A reader that broadcasts verifies each node on first contact instead:
 

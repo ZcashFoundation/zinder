@@ -1313,6 +1313,7 @@ mod tests {
                 mempool_ready_gate: None,
                 max_replacement_bytes: crate::DEFAULT_MAX_REPLACEMENT_BYTES,
                 node_failover: None,
+                retained_history_check_interval: None,
             },
         }
     }
@@ -1491,6 +1492,7 @@ mod tests {
                 mempool_ready_gate: None,
                 max_replacement_bytes: crate::DEFAULT_MAX_REPLACEMENT_BYTES,
                 node_failover: None,
+                retained_history_check_interval: None,
             },
         };
         let plan = resolve_build_plan(

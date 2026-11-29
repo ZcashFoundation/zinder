@@ -97,6 +97,7 @@ define_error_reasons! {
     NodeRateLimited => "NODE_RATE_LIMITED",
     ForwardedReadLimitReached => "FORWARDED_READ_LIMIT_REACHED",
     ServedTipMismatch => "SERVED_TIP_MISMATCH",
+    TransactionBodyUnavailable => "TRANSACTION_BODY_UNAVAILABLE",
 }
 
 #[cfg(all(test, feature = "remote"))]
@@ -165,6 +166,7 @@ mod tests {
             WireErrorReason::NodeRateLimited,
             WireErrorReason::ForwardedReadLimitReached,
             WireErrorReason::ServedTipMismatch,
+            WireErrorReason::TransactionBodyUnavailable,
         ];
 
         for generated in generated_reasons {

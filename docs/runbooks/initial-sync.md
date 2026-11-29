@@ -55,7 +55,7 @@ During construction, `zinder-ingest` stays on its starting node endpoint and doe
 
 | Symptom | Cause | Action |
 | --- | --- | --- |
-| Ingest exits at startup; `/readyz` showed `node_capability_missing` for `historical_block_bodies` | Node is pruned or hides storage mode | Point ingest at an archive node |
+| Ingest exits at startup; `/readyz` showed `node_capability_missing` for `historical_block_bodies` | Node is pruned or hides storage mode, and no store exists yet | Point ingest at an archive node |
 | Ingest or projector restarts with exit code 137 | Out of memory (OOM) | Tune budgets or raise container ceiling in [Bulk-catchup resource tuning](bulk-catchup-resource-tuning.md) |
 | Mainnet `docker compose up` logs slow start | Canonical or wallet construction still in progress | Leave `zinder-index` running; follow `/readyz` on `:9105` until publication completes |
 | Single-volume container `/readyz` stays `503` during Mainnet build | Construction still in progress (`phase: "bootstrapping_canonical"` or `"catching_up_wallet_projection"`) | Point platform liveness probes at T=0 `/healthz` (`:9108`) and wait for `/readyz` (`:9108`) ([Deploying the single-volume container](deploying-single-volume.md)) |

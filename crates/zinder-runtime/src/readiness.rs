@@ -221,6 +221,21 @@ pub enum ReadinessCause {
         #[serde(skip_serializing_if = "Option::is_none")]
         pool: Option<&'static str>,
     },
+    /// The canonical writer follows an existing store from a pruned validator
+    /// whose retained block bodies no longer reach the store's required
+    /// recovery floor, or whose prune horizon cannot be verified. The writer
+    /// commits nothing from that validator and checks it again until the
+    /// horizon is covered.
+    NodeRetainedHistoryInsufficient {
+        /// Start of the validator's contiguous retained block bodies, or
+        /// `None` when it reports pruned storage without a usable horizon or
+        /// stops reporting its storage mode.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        earliest_retained_height: Option<u32>,
+        /// Lowest height the validator must retain: the store's settled tip
+        /// minus its reorg window, never below its first retained height.
+        required_recovery_floor: u32,
+    },
     /// Service is shutting down and no longer accepting new traffic.
     ShuttingDown,
     /// Upstream node is reachable but reports it is itself behind the
@@ -407,6 +422,7 @@ impl ReadinessCause {
         "canonical_tip_unconfirmed",
         "cursor_at_risk",
         "canonical_store_damaged",
+        "node_retained_history_insufficient",
         "shutting_down",
         "upstream_not_ready",
     ];
@@ -431,6 +447,7 @@ impl ReadinessCause {
             Self::CanonicalTipUnconfirmed => "canonical_tip_unconfirmed",
             Self::CursorAtRisk { .. } => "cursor_at_risk",
             Self::CanonicalStoreDamaged { .. } => "canonical_store_damaged",
+            Self::NodeRetainedHistoryInsufficient { .. } => "node_retained_history_insufficient",
             Self::ShuttingDown => "shutting_down",
             Self::UpstreamNotReady(_) => "upstream_not_ready",
         }
@@ -462,6 +479,7 @@ impl ReadinessCause {
             | Self::CanonicalTipUnconfirmed
             | Self::CursorAtRisk { .. }
             | Self::CanonicalStoreDamaged { .. }
+            | Self::NodeRetainedHistoryInsufficient { .. }
             | Self::ShuttingDown
             | Self::UpstreamNotReady(_) => None,
         }
@@ -916,6 +934,7 @@ pub fn not_ready_status(cause: &ReadinessCause) -> Status {
         ReadinessCause::SchemaMismatch
             | ReadinessCause::CanonicalStoreDamaged { .. }
             | ReadinessCause::NodeCapabilityMissing { .. }
+            | ReadinessCause::NodeRetainedHistoryInsufficient { .. }
             | ReadinessCause::WalletTransitionLimitExceeded { .. }
     ) {
         crate::RetryPushback::DoNotRetry
@@ -1134,6 +1153,28 @@ impl ReadinessState {
         }
     }
 
+    /// Returns the state of a canonical writer that holds its store because
+    /// its validator's retained block bodies do not reach
+    /// `required_recovery_floor`.
+    ///
+    /// `earliest_retained_height` is the validator's reported horizon, or
+    /// `None` when it reported none it could verify.
+    #[must_use]
+    pub const fn node_retained_history_insufficient(
+        earliest_retained_height: Option<u32>,
+        required_recovery_floor: u32,
+    ) -> Self {
+        Self {
+            cause: ReadinessCause::NodeRetainedHistoryInsufficient {
+                earliest_retained_height,
+                required_recovery_floor,
+            },
+            current_height: None,
+            target_height: None,
+            phase: None,
+        }
+    }
+
     /// Returns a replica-lagging state for secondary readers.
     #[must_use]
     pub const fn replica_lagging(lag_chain_epochs: u64, current_height: Option<u32>) -> Self {
@@ -1254,6 +1295,9 @@ impl From<&ReadinessCause> for ops_proto::ReadinessCause {
             ReadinessCause::CanonicalTipUnconfirmed => Self::CanonicalTipUnconfirmed,
             ReadinessCause::CursorAtRisk { .. } => Self::CursorAtRisk,
             ReadinessCause::CanonicalStoreDamaged { .. } => Self::CanonicalStoreDamaged,
+            ReadinessCause::NodeRetainedHistoryInsufficient { .. } => {
+                Self::NodeRetainedHistoryInsufficient
+            }
             ReadinessCause::ShuttingDown => Self::ShuttingDown,
             ReadinessCause::UpstreamNotReady(_) => Self::UpstreamNotReady,
         }
@@ -1422,6 +1466,15 @@ impl From<&ReadinessCause> for Option<ops_proto::ReadinessCauseDetail> {
                     },
                 )
             }
+            ReadinessCause::NodeRetainedHistoryInsufficient {
+                earliest_retained_height,
+                required_recovery_floor,
+            } => ops_proto::readiness_cause_detail::Payload::NodeRetainedHistoryInsufficient(
+                ops_proto::NodeRetainedHistoryInsufficientDetail {
+                    earliest_retained_height: *earliest_retained_height,
+                    required_recovery_floor: *required_recovery_floor,
+                },
+            ),
             ReadinessCause::Starting
             | ReadinessCause::Ready
             | ReadinessCause::StorageUnavailable
@@ -1921,6 +1974,66 @@ mod tests {
         Ok(())
     }
 
+    /// A writer held on a pruned validator refuses traffic without a retry.
+    ///
+    /// It reports both heights on `/readyz` and in the proto report, and
+    /// omits the horizon it could not verify.
+    #[test]
+    fn node_retained_history_insufficient_refuses_traffic_and_carries_both_heights()
+    -> Result<(), serde_json::Error> {
+        let readiness = Readiness::new(ReadinessState::node_retained_history_insufficient(
+            Some(1_901),
+            1_900,
+        ));
+        let report = readiness.report();
+        assert!(!report.is_ready);
+        assert_eq!(
+            report.cause.metric_label(),
+            "node_retained_history_insufficient"
+        );
+        assert_eq!(
+            serde_json::to_value(&report)?["cause"],
+            serde_json::json!({
+                "node_retained_history_insufficient": {
+                    "earliest_retained_height": 1_901,
+                    "required_recovery_floor": 1_900,
+                }
+            })
+        );
+        let proto = ops_proto::ReadinessReport::from(&report);
+        assert_eq!(
+            proto.cause,
+            ops_proto::ReadinessCause::NodeRetainedHistoryInsufficient as i32
+        );
+        assert_eq!(
+            proto.detail.and_then(|detail| detail.payload),
+            Some(
+                ops_proto::readiness_cause_detail::Payload::NodeRetainedHistoryInsufficient(
+                    ops_proto::NodeRetainedHistoryInsufficientDetail {
+                        earliest_retained_height: Some(1_901),
+                        required_recovery_floor: 1_900,
+                    }
+                )
+            )
+        );
+        let refusal = not_ready_status(&report.cause);
+        assert_eq!(
+            refusal.metadata().get("grpc-retry-pushback-ms"),
+            Some(&tonic::metadata::MetadataValue::from_static("-1"))
+        );
+
+        let unverifiable = Readiness::new(ReadinessState::node_retained_history_insufficient(
+            None, 1_900,
+        ));
+        assert_eq!(
+            serde_json::to_value(unverifiable.report())?["cause"],
+            serde_json::json!({
+                "node_retained_history_insufficient": { "required_recovery_floor": 1_900 }
+            })
+        );
+        Ok(())
+    }
+
     #[test]
     fn replica_lagging_carries_lag_chain_epochs() {
         let readiness = Readiness::new(ReadinessState::replica_lagging(4, Some(100)));
@@ -1997,6 +2110,10 @@ mod tests {
                 height: Some(0),
                 pool: None,
             },
+            ReadinessCause::NodeRetainedHistoryInsufficient {
+                earliest_retained_height: None,
+                required_recovery_floor: 0,
+            },
             ReadinessCause::ShuttingDown,
             ReadinessCause::UpstreamNotReady(UpstreamNotReadyDetail {
                 upstream_committed_height: None,
@@ -2053,6 +2170,9 @@ mod tests {
             ReadinessCause::CursorAtRisk { .. } => ops_proto::ReadinessCause::CursorAtRisk,
             ReadinessCause::CanonicalStoreDamaged { .. } => {
                 ops_proto::ReadinessCause::CanonicalStoreDamaged
+            }
+            ReadinessCause::NodeRetainedHistoryInsufficient { .. } => {
+                ops_proto::ReadinessCause::NodeRetainedHistoryInsufficient
             }
             ReadinessCause::ShuttingDown => ops_proto::ReadinessCause::ShuttingDown,
             ReadinessCause::UpstreamNotReady(_) => ops_proto::ReadinessCause::UpstreamNotReady,
@@ -2113,6 +2233,10 @@ mod tests {
             ReadinessCause::CanonicalStoreDamaged {
                 height: Some(0),
                 pool: None,
+            },
+            ReadinessCause::NodeRetainedHistoryInsufficient {
+                earliest_retained_height: None,
+                required_recovery_floor: 0,
             },
             ReadinessCause::ShuttingDown,
             ReadinessCause::UpstreamNotReady(UpstreamNotReadyDetail {

@@ -327,7 +327,8 @@ docker run --rm -it \
 | Symptom | Cause | Action |
 | --- | --- | --- |
 | Ingest logs `node_endpoints_unavailable` (`block 0 is not the configured network's genesis block`) | Node network mismatches `ZINDER_NETWORK__NAME`. | Point `ZINDER_NODE__JSON_RPC_ADDR` at the right network. |
-| Ingest exits; `/readyz` showed `node_capability_missing` for `historical_block_bodies` | Node is pruned. | Use an archive node. |
+| Ingest exits; `/readyz` showed `node_capability_missing` for `historical_block_bodies` | Node is pruned and no store exists yet. | Use an archive node to build the store. |
+| Ingest stops advancing; `/readyz` shows `node_retained_history_insufficient` | The pruned node no longer retains block bodies from the store's recovery floor. | Point ingest at an archive node, or at a pruned node that retains more history. |
 | Ingest `/readyz` reports `node_unavailable` while node answers | Node cookie not readable by UID 10001. | Run the node as UID 10001; do not set `user:` on Zinder containers. |
 | Projector `/readyz` reports `wallet_transition_limit_exceeded` | Wallet update exceeds `max_transition_logical_bytes`. | Raise `ZINDER_PROJECTOR__FOLLOW__MAX_TRANSITION_LOGICAL_BYTES` and restart; see [Wallet transition exceeds its logical-byte limit](deploying-single-volume.md#wallet-transition-exceeds-its-logical-byte-limit). |
 | Query and compat refuse with `REORG_WINDOW_EXCEEDED` | Reorg deeper than `1000` blocks parked ingest. | Verify chain health, then rebuild on empty paths (a restart parks again). |

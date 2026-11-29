@@ -26,14 +26,16 @@ use async_trait::async_trait;
 use futures_util::{StreamExt as _, stream::FuturesOrdered};
 use parking_lot::Mutex;
 use tokio::sync::watch;
-use zinder_core::{BlockHash, BlockId};
+use zinder_core::{BlockHash, BlockHeight, BlockId};
 use zinder_runtime::{ActiveNodeEndpoint, ComposedReadiness, ReadinessCause, ReadinessInput};
 use zinder_source::{NodeSet, NodeSetSwitch, NodeSource, SourceFailureClass};
+
+use crate::RetainedHistoryRequirement;
 
 pub use admission::{
     AdmittedEndpoint, EndpointAdmission, EndpointExclusion, NoNodeEndpointAdmitted,
     NodeEndpointAdmissions, REQUIRED_INGEST_NODE_CAPABILITIES, check_single_endpoint_genesis,
-    missing_required_capability,
+    check_single_endpoint_retained_history, missing_required_capability,
 };
 pub use monitor::{NodeEndpointMonitor, spawn_node_endpoint_monitor};
 
@@ -125,7 +127,8 @@ pub enum IneligibleReason {
     /// tip, so following it would park the writer.
     DivergedAtOrBelowSettlement,
     /// The endpoint answered with evidence it cannot serve this store, such
-    /// as pruned storage or another activation table.
+    /// as retained history short of the recovery floor or another activation
+    /// table.
     Refused(EndpointExclusion),
     /// The endpoint advertises other value-pool capabilities than the
     /// endpoint ingest started on, which would change ingest-control's
@@ -260,6 +263,7 @@ impl NodeFailover {
             policy,
             readiness,
             genesis_hash: admissions.genesis_hash(),
+            startup_retained_history: admissions.retained_history(),
             value_pool_capabilities: admissions
                 .active()
                 .map_or_default(|active| ValuePoolCapabilities::of(active.capabilities)),
@@ -291,10 +295,16 @@ impl NodeFailover {
         self.shared.endpoint_states()
     }
 
-    pub(crate) fn observe_fence(&self, local_tip: BlockId, settled_tip: BlockId) {
+    pub(crate) fn observe_fence(
+        &self,
+        local_tip: BlockId,
+        settled_tip: BlockId,
+        required_recovery_floor: BlockHeight,
+    ) {
         self.shared.observe_fence(FenceTips {
             local_tip,
             settled_tip,
+            required_recovery_floor,
         });
     }
 
@@ -348,17 +358,26 @@ trait EndpointSwitching: Send + Sync {
     async fn switch_away(&self, failure_class: &'static str) -> Option<NodeEndpointSwitch>;
 }
 
+/// The follower's fence that candidates are compared with.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct FenceTips {
     local_tip: BlockId,
     settled_tip: BlockId,
+    /// Lowest height a candidate must retain, derived from the follower's
+    /// store so a raised reorg window is reflected.
+    required_recovery_floor: BlockHeight,
 }
 
 impl FenceTips {
-    const fn of_store(store: &zinder_store::CanonicalReadyStoreSummary) -> Self {
+    fn of_store(store: &zinder_store::CanonicalReadyStoreSummary) -> Self {
         Self {
             local_tip: store.visible_tip(),
             settled_tip: store.settled_tip(),
+            required_recovery_floor: crate::required_recovery_floor(
+                store.settled_tip().height,
+                store.reorg_policy().reorg_window_blocks(),
+                store.first_retained_height(),
+            ),
         }
     }
 }
@@ -386,6 +405,9 @@ struct FailoverShared<Endpoint> {
     policy: NodeFailoverPolicy,
     readiness: FailoverReadiness,
     genesis_hash: BlockHash,
+    /// Retained history startup admission required, which candidates meet
+    /// until the follower publishes its first fence.
+    startup_retained_history: RetainedHistoryRequirement,
     value_pool_capabilities: ValuePoolCapabilities,
     /// The follower's fence, which candidates are compared with. `None`
     /// until the follower's first iteration publishes it.
@@ -745,6 +767,7 @@ mod tests {
         FenceTips {
             local_tip: visible_tip(),
             settled_tip: visible_tip(),
+            required_recovery_floor: BlockHeight::new(1),
         }
     }
 
@@ -853,6 +876,9 @@ mod tests {
                 gates_node_source_input: false,
             },
             genesis_hash: Network::ZcashRegtest.genesis_hash(),
+            startup_retained_history: RetainedHistoryRequirement::RecoveryFloor(BlockHeight::new(
+                1,
+            )),
             value_pool_capabilities: ValuePoolCapabilities::default(),
             fence: watch::Sender::new(Some(visible_fence())),
             board: Mutex::new(FailoverBoard {

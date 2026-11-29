@@ -1350,6 +1350,12 @@ fn canonical_writer_config(
             event_retention_check_interval: command_config.retention.chain_event_check_interval(),
             mempool_ready_gate: None,
             node_failover: None,
+            retained_history_check_interval: Some(
+                command_config.runtime_config.node.health.as_ref().map_or(
+                    Duration::from_millis(zinder_source::DEFAULT_NODE_HEALTH_POLL_INTERVAL_MS),
+                    |health| health.poll_interval,
+                ),
+            ),
         },
     }
 }
@@ -1410,6 +1416,7 @@ fn resolve_wallet_serving_modifiers(command_config: &mut IngestCommandConfig) {
 
 async fn ensure_node_capabilities(
     source: &impl NodeSource,
+    retained_history: crate::RetainedHistoryRequirement,
     readiness: &ComposedReadiness,
 ) -> Result<NodeCapabilities, IngestConfigError> {
     let probed_capabilities = match source.probe_capabilities().await {
@@ -1451,6 +1458,15 @@ async fn ensure_node_capabilities(
     }
 
     if let Err(error) = require_ingest_node_capabilities(probed_capabilities) {
+        if matches!(
+            &error,
+            zinder_source::SourceError::NodeCapabilityMissing {
+                capability: NodeCapability::HistoricalBlockBodies,
+            }
+        ) && admits_pruned_following(source, retained_history, readiness).await?
+        {
+            return Ok(probed_capabilities);
+        }
         if let zinder_source::SourceError::NodeCapabilityMissing { capability } = &error {
             readiness.publish_admission(ReadinessState::node_capability_missing(capability.name()));
             tracing::error!(
@@ -1468,11 +1484,47 @@ async fn ensure_node_capabilities(
     Ok(probed_capabilities)
 }
 
+/// Returns whether a node whose discovery withheld historical block bodies
+/// can still follow the READY store under `retained_history`.
+///
+/// A pruned node short of the store's recovery floor is refused here with
+/// its own readiness. Any other verdict returns `false`, so the caller
+/// reports the missing capability as before.
+async fn admits_pruned_following(
+    source: &impl NodeSource,
+    retained_history: crate::RetainedHistoryRequirement,
+    readiness: &ComposedReadiness,
+) -> Result<bool, IngestConfigError> {
+    match crate::check_single_endpoint_retained_history(source, retained_history).await {
+        Ok(()) => {
+            tracing::info!(
+                target: "zinder::ingest",
+                event = "pruned_node_admitted_for_following",
+                "pruned node admitted: its retained block bodies reach the READY store's recovery floor"
+            );
+            Ok(true)
+        }
+        Err(refusal)
+            if matches!(
+                refusal.primary(),
+                Some(EndpointAdmission::Excluded(
+                    crate::EndpointExclusion::RetainedHistory(_)
+                ))
+            ) =>
+        {
+            publish_endpoint_refusal(&refusal, readiness);
+            Err(refusal.into())
+        }
+        Err(_) => Ok(false),
+    }
+}
+
 /// Operator guidance appended to the missing-capability log line.
 fn missing_capability_remediation(capability: NodeCapability) -> &'static str {
     if capability == NodeCapability::HistoricalBlockBodies {
         ". The node reports pruned storage or did not report its storage mode. \
-         Point zinder-ingest at an archive node."
+         Constructing a store needs an archive node; a pruned node can follow only an \
+         existing READY store whose recovery floor its retained block bodies reach."
     } else {
         ""
     }
@@ -1532,8 +1584,14 @@ async fn admit_node_endpoints(
     readiness: &ComposedReadiness,
 ) -> Result<(Arc<NetworkUpgradeActivations>, AdmittedNodeFailover), IngestConfigError> {
     let node = &command_config.runtime_config.node;
+    let store = crate::read_ready_store_summary(&command_config.runtime_config.storage_path)?;
     if !nodes.has_fallbacks() {
-        ensure_node_capabilities(&nodes, readiness).await?;
+        ensure_node_capabilities(
+            &nodes,
+            crate::RetainedHistoryRequirement::for_store(store.as_ref()),
+            readiness,
+        )
+        .await?;
         let activations = nodes
             .fetch_network_upgrade_activations()
             .await
@@ -1545,7 +1603,6 @@ async fn admit_node_endpoints(
         zinder_source::record_network_upgrade_activations_discovered(&activations, "zinder-ingest");
         return Ok((Arc::new(activations), None));
     }
-    let store = crate::read_ready_store_summary(&command_config.runtime_config.storage_path)?;
     let admissions = match NodeEndpointAdmissions::admit(&nodes, node.network, store.as_ref()).await
     {
         Ok(admissions) => admissions,
@@ -1598,6 +1655,9 @@ fn publish_endpoint_refusal(refusal: &NoNodeEndpointAdmitted, readiness: &Compos
         ))) => ReadinessState::node_capability_missing(capability.name()),
         Some(EndpointAdmission::Excluded(crate::EndpointExclusion::Pruned)) => {
             ReadinessState::node_capability_missing(NodeCapability::HistoricalBlockBodies.name())
+        }
+        Some(EndpointAdmission::Excluded(crate::EndpointExclusion::RetainedHistory(shortfall))) => {
+            shortfall.readiness_state()
         }
         Some(EndpointAdmission::Excluded(exclusion)) => {
             ReadinessState::node_unavailable_with_detail(

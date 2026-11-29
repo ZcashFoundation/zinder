@@ -55,6 +55,14 @@ impl ColdTransactionSource {
             .await
     }
 
+    /// Reads the storage mode the node reports.
+    pub(crate) async fn storage_mode(
+        &self,
+    ) -> Result<zinder_source::NodeStorageMode, zinder_source::SourceError> {
+        use zinder_source::NodeSource as _;
+        self.node.fetch_storage_mode().await
+    }
+
     /// Returns the cached verified bytes of `mined` without contacting the node.
     pub(crate) fn cached(&self, mined: &MinedTransactionDigest) -> Option<std::sync::Arc<[u8]>> {
         self.reads.cached_transaction(mined)
@@ -322,6 +330,70 @@ mod tests {
             Err(QueryError::ChainEpochPinUnavailable { chain_epoch_id }) if chain_epoch_id == epoch
         ));
         assert_eq!(calls.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+        Ok(())
+    }
+
+    /// A body a pruned node dropped is unavailable, never absent.
+    ///
+    /// The store still locates the mined transaction, and the node answers
+    /// as it does for an unknown one, so the lookup fails with the typed body
+    /// unavailability.
+    #[tokio::test]
+    async fn a_body_the_pruned_node_dropped_is_unavailable_not_absent() -> Result<()> {
+        use crate::{
+            OrderedBroadcaster, RocksDbCanonicalReader, RocksDbWalletReader, WalletQueryApi,
+            WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
+        };
+        use zinder_store::RawBlobRetention;
+        use zinder_testkit::FixtureTransactionRows;
+
+        let schedule = verified_node_schedule()?;
+        let chain = ChainFixture::new(Network::ZcashRegtest)
+            .with_raw_blob_retention(RawBlobRetention::None)
+            .extend_blocks(1);
+        let block = chain
+            .blocks()
+            .first()
+            .ok_or_else(|| eyre!("missing fixture block"))?;
+        let id = TransactionId::from_bytes([0x55; 32]);
+        let mined_height = block.height;
+        let rows = FixtureTransactionRows::coinbase(id, block.height, block.hash, vec![0x55]);
+        let mut store =
+            WalletServingStoreFixture::from_chain(&chain.with_transaction_rows(rows), &schedule)?;
+        let (canonical, wallet) = store.take_readers()?;
+        let pair = Arc::new(WalletServingReadPair::new(
+            Arc::new(RocksDbCanonicalReader::new(canonical)?),
+            Arc::new(RocksDbWalletReader::new(wallet)),
+        )?);
+        let epoch = pair.canonical_fence().chain_epoch_id();
+        let tip = pair.canonical_fence().visible_tip();
+        let node = cold_fetch_node(
+            &schedule,
+            tip,
+            method("getrawtransaction").reply_with(|_| {
+                RpcReply::error_with_code(-5, "Transaction not found in mempool or best chain")
+            }),
+        )?;
+        let source = ZebraJsonRpcSource::new(
+            Network::ZcashRegtest,
+            node.url(),
+            NodeAuth::None,
+            Duration::from_secs(20),
+        )?;
+        let query = WalletServingQuery::from_serving_pair_slot(WalletServingPairSlot::new(pair))
+            .with_node_broadcast(Some(OrderedBroadcaster::new(source, [])))
+            .with_verified_cold_transactions(crate::ForwardedReadLimit::default());
+
+        let lookup = query.transaction(id, Some(epoch)).await;
+
+        assert!(
+            matches!(
+                lookup,
+                Err(QueryError::TransactionBodyUnavailable { transaction_id, block_height })
+                    if transaction_id == id && block_height == mined_height
+            ),
+            "{lookup:?}"
+        );
         Ok(())
     }
 

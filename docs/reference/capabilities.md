@@ -31,7 +31,11 @@ For example, `wallet.read.compact_block_range_v2` gates
   `ENDPOINT_CAPABILITY_UNAVAILABLE`.
 - Field capabilities, such as `wallet.read.transaction_bytes_v1`, gate an
   optional field on another method. Without the capability, the field is
-  absent, and absence says nothing about the chain.
+  absent, and absence says nothing about the chain. One case differs: a
+  store without transaction bodies whose `[node]` prunes withholds
+  `wallet.read.transaction_bytes_v1`, yet `Transaction` still carries the
+  bodies that node retains and fails with `TRANSACTION_BODY_UNAVAILABLE` for
+  a body it pruned.
 - Capability names describe meaning, not implementation. They never name a
   storage engine, a transport, or a consumer product.
 
@@ -182,7 +186,7 @@ persisted retention.
 | `wallet.read.subtree_roots_in_range_v1` | `SubtreeRoots` | Always |
 | `wallet.read.subtree_roots_ironwood_v1` | Ironwood protocol on `SubtreeRoots` | Always |
 | `wallet.read.transaction_by_id_v2` | `Transaction` | Ingest control serves mempool transaction lookups |
-| `wallet.read.transaction_bytes_v1` | `raw_transaction_bytes` on `Transaction` | As above, and the admitted query retains transaction bodies or has a verified node byte source |
+| `wallet.read.transaction_bytes_v1` | `raw_transaction_bytes` on `Transaction` | As above, and the admitted query retains transaction bodies, or its `[node]` reported archive storage when the query started |
 | `wallet.read.server_info_v2` | `ServerInfo` | Always |
 | `wallet.read.network_upgrade_activations_v1` | `NetworkUpgradeActivations` | Always |
 | `wallet.broadcast.transaction_v1` | `BroadcastTransaction` | A `[node]` endpoint is configured |

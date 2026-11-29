@@ -37,7 +37,7 @@ A name for a deployment shape must not become a second source of truth. Capabili
    The encoding of transaction evidence, the construction of prefix evidence, and the length of retained replay belong to the format specification.
 6. **Wallet and Explorer presets retain complete history.** `wallet` runs the projector, native query, and wallet compatibility without raw blobs (`raw_blob_policy = "none"` unless `--full-blocks` / `storage.full_blocks = true` is set, requiring a verified primary node byte source). `explorer` enables `ingest.explorer_views = true` alongside the full `wallet` stack plus `zinder-explorer` and `zinder-compat-cipherscan`. Combining `--full-blocks` (`storage.full_blocks = true`) with any preset sets `raw_blob_policy = "all"` cleanly without requiring a separate `wallet-archive` profile.
 
-7. **Upstream retention and the local stored set are independent.** The ratified policy admits pruned following for an existing, verified `READY` Schema v2 store under any admitted preset or explicit composition, including lean and `--full-blocks`, when the horizon and recovery conditions in [ADR-0006](0006-node-source-boundary.md) hold. Fresh construction still requires archive history. Local full retention supplies historical transaction bodies. A lean store backed solely by pruned validators cannot promise those bodies. Discovery and errors follow [ADR-0015](0015-wallet-runtime-composition.md) and [ADR-0018](0018-transaction-facts-status-and-broadcast.md).
+7. **Upstream retention and the local stored set are independent.** Ingest admits a pruned validator for following an existing, verified `READY` Schema v2 store under any admitted preset or explicit composition, including lean and `--full-blocks`, when the horizon and recovery conditions in [ADR-0006](0006-node-source-boundary.md) hold. Fresh construction still requires archive history. Local full retention supplies historical transaction bodies. A lean store backed solely by pruned validators cannot promise those bodies. Discovery and errors follow [ADR-0015](0015-wallet-runtime-composition.md) and [ADR-0018](0018-transaction-facts-status-and-broadcast.md).
 
 8. **Shifted-key hints are outside the canonical stored set.** The optional rebuildable sidecar in [ADR-0014](0014-consumer-neutral-wallet-data-plane.md) decision 10 adds no default storage cost to any preset. Production implementation remains gated on independent client safety, a measured end-to-end mobile win, and a committed consumer.
 
@@ -84,6 +84,8 @@ A name for a deployment shape must not become a second source of truth. Capabili
 - **Store Equihash solutions twice on full-block deployments.** The raw block already contains the required consensus header.
 
 ## Revision history
+
+- 2026-11-29. Decision 7 describes pruned following as implemented.
 
 - 2026-11-28. Decisions 7 through 10 specify pruned following, optional shifted-key hints, the opt-in proof stored set, and Schema v2 qualification gates.
 - 2026-11-27. Removed `storage.raw_blob_policy = "transactions"` carry-forward guidance and reconciled evidence with shipped Canonical Schema v2 (`none | all`).

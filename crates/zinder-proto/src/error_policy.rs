@@ -129,7 +129,8 @@ pub const fn reason_policy(reason: ErrorReason) -> ReasonPolicy {
         | ErrorReason::ServiceNotReady
         | ErrorReason::NoVisibleChainEpoch
         | ErrorReason::BroadcastBudgetExhausted
-        | ErrorReason::BlockRangeAdmissionRefused => {
+        | ErrorReason::BlockRangeAdmissionRefused
+        | ErrorReason::TransactionBodyUnavailable => {
             ReasonPolicy::new(Code::Unavailable, RetryAfterBackoff)
         }
 

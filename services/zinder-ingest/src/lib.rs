@@ -15,6 +15,7 @@ mod memory_pressure;
 mod mempool;
 mod node_failover;
 mod phase;
+mod retained_history;
 pub mod runtime;
 mod runtime_config;
 mod source_recovery;
@@ -58,9 +59,14 @@ pub use node_failover::{
     AdmittedEndpoint, EndpointAdmission, EndpointExclusion, FailoverReadiness, IneligibleReason,
     NoNodeEndpointAdmitted, NodeEndpointAdmissions, NodeEndpointMonitor, NodeEndpointState,
     NodeEndpointSwitch, NodeFailover, NodeFailoverPolicy, REQUIRED_INGEST_NODE_CAPABILITIES,
-    check_single_endpoint_genesis, missing_required_capability, spawn_node_endpoint_monitor,
+    check_single_endpoint_genesis, check_single_endpoint_retained_history,
+    missing_required_capability, spawn_node_endpoint_monitor,
 };
 pub use phase::classify_phase;
+pub use retained_history::{
+    RetainedHistoryRequirement, RetainedHistoryShortfall, RetainedHistoryVerdict,
+    required_recovery_floor,
+};
 pub use runtime_config::{
     CanonicalConstructionSettings, CanonicalFollowSettings, CanonicalRunOverrides,
     DEFAULT_TIP_FOLLOW_LAG_THRESHOLD_BLOCKS, HistoricalWorkGate, IngestRuntimeConfig,

@@ -361,9 +361,19 @@ pub enum ForwardedTransactionError {
     /// The node-call budget refused the read.
     #[error(transparent)]
     Refused(#[from] ForwardedReadRefused),
-    /// The node does not report the transaction mined in the served block.
+    /// The node reports the transaction mined in a block other than the
+    /// served one.
     #[error("node does not mine the transaction in the served block; retry with backoff")]
     OutsideServedView,
+    /// The node returned no transaction the served block mines: a pruned
+    /// node no longer stores its body, or the node has not reached or no
+    /// longer holds the block. The store's location stays authoritative, so
+    /// this is never an absence.
+    #[error("node did not return the body of a transaction the served block mines")]
+    BodyNotReturned {
+        /// Where the served chain mines the transaction.
+        location: zinder_core::TransactionLocation,
+    },
     /// The node returned bytes other than the ones ingest committed.
     #[error("node transaction bytes differ from the bytes committed to the served chain")]
     DigestMismatch,
@@ -380,6 +390,12 @@ impl From<ForwardedTransactionError> for QueryError {
                 Self::Node(SourceError::NodeUnavailable {
                     reason: error.to_string(),
                 })
+            }
+            ForwardedTransactionError::BodyNotReturned { location } => {
+                Self::TransactionBodyUnavailable {
+                    transaction_id: location.transaction_id,
+                    block_height: location.block_height,
+                }
             }
             ForwardedTransactionError::DigestMismatch => Self::ArtifactCorrupt {
                 family: zinder_store::ArtifactFamily::TransactionLocation,
@@ -667,8 +683,10 @@ impl ForwardedReadLimit {
     /// # Errors
     ///
     /// Returns [`ForwardedTransactionError::Refused`] when no slot frees
-    /// before `deadline`, [`ForwardedTransactionError::OutsideServedView`]
-    /// when the node does not mine the transaction in the served block,
+    /// before `deadline`, [`ForwardedTransactionError::BodyNotReturned`] when
+    /// the node returns no such transaction,
+    /// [`ForwardedTransactionError::OutsideServedView`] when the node mines
+    /// it in another block,
     /// [`ForwardedTransactionError::DigestMismatch`] when its bytes differ,
     /// and [`ForwardedTransactionError::Node`] when the call fails.
     pub async fn mined_transaction_bytes(
@@ -717,7 +735,7 @@ impl ForwardedReadLimit {
         }
         let (block, bytes) = outcome
             .map_err(|error| ForwardedTransactionError::Node(Arc::new(error)))?
-            .ok_or(ForwardedTransactionError::OutsideServedView)?;
+            .ok_or(ForwardedTransactionError::BodyNotReturned { location })?;
         if block != zinder_core::BlockId::new(location.block_height, location.block_hash) {
             return Err(ForwardedTransactionError::OutsideServedView);
         }

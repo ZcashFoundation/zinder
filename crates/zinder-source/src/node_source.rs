@@ -21,8 +21,18 @@ use crate::{
 pub enum NodeStorageMode {
     /// The node keeps every block body, so any best-chain height can be read.
     Archive,
-    /// The node discards old block bodies.
-    Pruned,
+    /// The node discards old block bodies and reports where its retained
+    /// bodies start.
+    Pruned {
+        /// Inclusive start of the contiguous range of full block bodies the
+        /// node retains through its tip. Bodies below it are gone, apart from
+        /// any the node keeps outside that range, such as genesis.
+        earliest_retained_height: BlockHeight,
+    },
+    /// The node reports pruned storage but no usable horizon: the horizon is
+    /// missing, malformed, out of range, or above the node's tip. Nothing
+    /// proves which heights the node can still serve.
+    PrunedHorizonUnverifiable,
     /// The node answered without reporting its storage mode.
     Unreported,
 }

@@ -30,7 +30,8 @@ use zinder_store::{
 
 use crate::{
     CanonicalBlockConstructionError, CanonicalConstructionError, CommitmentTreeSizes, IngestError,
-    MempoolReadyGate, NodeEndpointSwitch, NodeFailover,
+    MempoolReadyGate, NodeEndpointSwitch, NodeFailover, RetainedHistoryRequirement,
+    RetainedHistoryShortfall, RetainedHistoryVerdict,
     artifact_builder::prepare_canonical_block_for_retention,
     position_canonical_block,
     source_recovery::{
@@ -76,6 +77,13 @@ pub struct CanonicalFollowConfig {
     /// standby node endpoint between follow iterations after repeated
     /// transport failures or a sustained not-ready upstream.
     pub node_failover: Option<NodeFailover>,
+    /// Cadence of the retained-history check of the node the follower reads
+    /// from. When present, the follower reads the node's storage mode before
+    /// its first iteration, after every endpoint switch, and then at most
+    /// once per interval, and commits nothing while the node's retained
+    /// block bodies do not reach the store's recovery floor. `None` skips
+    /// the check, for sources that report no storage mode.
+    pub retained_history_check_interval: Option<Duration>,
 }
 
 /// Default for [`CanonicalFollowConfig::max_replacement_bytes`]: 2 GiB, room
@@ -614,6 +622,10 @@ where
     // from a source observation, never from the persisted fence itself.
     let mut tip_confirmation = TipConfirmation::Unconfirmed;
     let mut skip_top_control_drain = false;
+    let mut retained_history = follower
+        .config
+        .retained_history_check_interval
+        .map(RetainedHistoryCheck::due_now);
 
     loop {
         if follower.cancel.is_cancelled() {
@@ -642,6 +654,9 @@ where
                 source_outage = None;
                 tip_confirmation =
                     follower.after_endpoint_switch(&switch, store.event_fence().visible_tip());
+                if let Some(check) = retained_history.as_mut() {
+                    check.require_now();
+                }
                 continue;
             }
         }
@@ -662,12 +677,15 @@ where
             return Ok(store);
         }
 
+        let check_retained_history = retained_history
+            .as_ref()
+            .is_some_and(RetainedHistoryCheck::is_due);
         let Some(prepared) = control
             .serve_reads_until(
                 &store,
                 tip_confirmation,
                 Box::pin(await_follow_preparation_or_mempool_change(
-                    prepare_follow_iteration(&store, &follower),
+                    prepare_follow_iteration(&store, &follower, check_retained_history),
                     &mut mempool_hydration_changes,
                     follower.readiness,
                     store.event_fence().visible_tip(),
@@ -704,6 +722,9 @@ where
                         source_outage = None;
                         tip_confirmation = follower
                             .after_endpoint_switch(&switch, store.event_fence().visible_tip());
+                        if let Some(check) = retained_history.as_mut() {
+                            check.require_now();
+                        }
                     }
                 }
                 continue;
@@ -725,6 +746,18 @@ where
             Err(error) => return Err(error),
         };
         source_outage = None;
+        if let Some(check) = retained_history.as_mut()
+            && check_retained_history
+        {
+            match &prepared {
+                FollowIteration::RetainedHistoryShortfall(shortfall) => {
+                    check.hold(*shortfall, follower.readiness, &store);
+                }
+                FollowIteration::AtTip { .. }
+                | FollowIteration::Append { .. }
+                | FollowIteration::Replacement { .. } => check.passed(),
+            }
+        }
 
         // Preparation is read-only. Shutdown at this boundary must preserve
         // the previously admitted canonical fence and displaced archive.
@@ -737,6 +770,23 @@ where
         }
 
         match prepared {
+            FollowIteration::RetainedHistoryShortfall(_) => {
+                let interval = retained_history
+                    .as_ref()
+                    .map_or(follower.config.poll_interval, |check| check.interval);
+                let cancelled = control
+                    .serve_reads_until(&store, tip_confirmation, async {
+                        tokio::select! {
+                            biased;
+                            () = follower.cancel.cancelled() => true,
+                            () = tokio::time::sleep(interval) => false,
+                        }
+                    })
+                    .await;
+                if cancelled {
+                    return Ok(store);
+                }
+            }
             FollowIteration::AtTip { observed_tip } => {
                 if observed_tip == store.event_fence().visible_tip() {
                     tip_confirmation = TipConfirmation::Confirmed;
@@ -948,12 +998,154 @@ fn observe_fence_for_failover(
         return Ok(());
     }
     let anchor = store.append_anchor()?;
-    node_failover.observe_fence(visible_tip, anchor.settled_tip());
+    node_failover.observe_fence(
+        visible_tip,
+        anchor.settled_tip(),
+        store_recovery_floor(store, anchor.settled_tip()),
+    );
     *observed_fence_tip = Some(visible_tip);
     Ok(())
 }
 
+/// Lowest height a node must retain for the writer to follow `store`, from
+/// its settled tip, its effective reorg window, and its first retained
+/// height.
+fn store_recovery_floor(store: &RocksDbCanonicalStore, settled_tip: BlockId) -> BlockHeight {
+    crate::required_recovery_floor(
+        settled_tip.height,
+        store.reorg_policy().reorg_window_blocks(),
+        store.history_bounds().first_available_height(),
+    )
+}
+
+/// Continuous retained-history admission of the node the follower reads
+/// from.
+///
+/// A node can prune past the store's recovery floor after it was admitted,
+/// so the follower checks it again on a cadence and after every switch, and
+/// commits nothing while a shortfall holds. The hold is not terminal: a
+/// later check that finds the floor covered, for example after the operator
+/// replaces the node, resumes following.
+struct RetainedHistoryCheck {
+    interval: Duration,
+    next_check: tokio::time::Instant,
+    holding: Option<RetainedHistoryShortfall>,
+}
+
+impl RetainedHistoryCheck {
+    fn due_now(interval: Duration) -> Self {
+        Self {
+            interval,
+            next_check: tokio::time::Instant::now(),
+            holding: None,
+        }
+    }
+
+    fn is_due(&self) -> bool {
+        tokio::time::Instant::now() >= self.next_check
+    }
+
+    fn require_now(&mut self) {
+        self.next_check = tokio::time::Instant::now();
+    }
+
+    fn passed(&mut self) {
+        if let Some(shortfall) = self.holding.take() {
+            tracing::info!(
+                target: "zinder::ingest",
+                event = "node_retained_history_covered",
+                previous_reason = shortfall.label(),
+                "the node's retained block bodies reach the store's recovery floor again; following resumes"
+            );
+        }
+        self.next_check = tokio::time::Instant::now() + self.interval;
+    }
+
+    /// Holds the writer on `shortfall` and publishes it as the writer's
+    /// readiness. The next check runs as soon as the follower's wait of one
+    /// interval ends.
+    fn hold(
+        &mut self,
+        shortfall: RetainedHistoryShortfall,
+        readiness: &ComposedReadiness,
+        store: &RocksDbCanonicalStore,
+    ) {
+        let visible_tip = store.event_fence().visible_tip();
+        readiness.publish_admission(
+            ReadinessState {
+                current_height: Some(visible_tip.height.value()),
+                ..shortfall.readiness_state()
+            }
+            .with_phase(IngestPhase::FollowingTip),
+        );
+        if self.holding != Some(shortfall) {
+            metrics::counter!(
+                "zinder_ingest_node_retained_history_holds_total",
+                "reason" => shortfall.label()
+            )
+            .increment(1);
+            tracing::error!(
+                target: "zinder::ingest",
+                event = "node_retained_history_insufficient",
+                reason = shortfall.label(),
+                earliest_retained_height = ?shortfall.earliest_retained_height().map(BlockHeight::value),
+                required_recovery_floor = shortfall.required_recovery_floor().value(),
+                visible_tip_height = visible_tip.height.value(),
+                detail = %shortfall,
+                "canonical writer holds: the node it reads from cannot serve the store's recovery interval. Point ingest at an archive node or a pruned node that retains more history"
+            );
+        }
+        self.holding = Some(shortfall);
+        self.next_check = tokio::time::Instant::now();
+    }
+}
+
+/// Reads the node's storage mode and returns the shortfall that keeps the
+/// writer from following `store`, or `None` when the node's retained bodies
+/// reach the store's recovery floor.
+///
+/// A node that stops reporting its storage mode proves nothing about its
+/// history, so it holds the writer too. A failed read is a source failure
+/// the follower recovers from like any other.
+async fn retained_history_shortfall<Source>(
+    store: &RocksDbCanonicalStore,
+    follower: &CanonicalFollower<'_, Source>,
+    settled_tip: BlockId,
+) -> Result<Option<RetainedHistoryShortfall>, CanonicalFollowError>
+where
+    Source: NodeSource,
+{
+    let storage_mode = source_request(
+        follower.config.request_timeout,
+        follower.cancel,
+        follower.source.fetch_storage_mode(),
+    )
+    .await?;
+    let required_recovery_floor = store_recovery_floor(store, settled_tip);
+    Ok(
+        match RetainedHistoryRequirement::RecoveryFloor(required_recovery_floor)
+            .verdict(storage_mode)
+        {
+            RetainedHistoryVerdict::Covered => None,
+            RetainedHistoryVerdict::Shortfall(shortfall) => Some(shortfall),
+            RetainedHistoryVerdict::PrunedWithoutStore => {
+                Some(RetainedHistoryShortfall::HorizonUnverifiable {
+                    required_recovery_floor,
+                })
+            }
+            RetainedHistoryVerdict::Unreported => {
+                Some(RetainedHistoryShortfall::StorageModeUnreported {
+                    required_recovery_floor,
+                })
+            }
+        },
+    )
+}
+
 enum FollowIteration {
+    /// The node's retained history does not reach the store's recovery
+    /// floor, so the iteration reads nothing else from it.
+    RetainedHistoryShortfall(RetainedHistoryShortfall),
     AtTip {
         observed_tip: BlockId,
     },
@@ -975,6 +1167,7 @@ enum FollowIteration {
 async fn prepare_follow_iteration<Source>(
     store: &RocksDbCanonicalStore,
     follower: &CanonicalFollower<'_, Source>,
+    check_retained_history: bool,
 ) -> Result<FollowIteration, CanonicalFollowError>
 where
     Source: NodeSource,
@@ -984,6 +1177,12 @@ where
     let cancel = follower.cancel;
     let network_upgrade_activations = &follower.network_upgrade_activations;
     let anchor = store.append_anchor()?;
+    if check_retained_history
+        && let Some(shortfall) =
+            retained_history_shortfall(store, follower, anchor.settled_tip()).await?
+    {
+        return Ok(FollowIteration::RetainedHistoryShortfall(shortfall));
+    }
     let observed_tip = source_request(config.request_timeout, cancel, source.tip_id()).await?;
     let local_tip = anchor.event_fence().visible_tip();
     if local_tip != observed_tip {

@@ -955,6 +955,7 @@ fn idle_follower<'follow>(
             mempool_ready_gate: None,
             max_replacement_bytes: zinder_ingest::DEFAULT_MAX_REPLACEMENT_BYTES,
             node_failover: None,
+            retained_history_check_interval: None,
         },
         readiness,
         cancel,

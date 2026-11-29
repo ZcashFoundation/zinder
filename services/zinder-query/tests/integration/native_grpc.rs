@@ -768,6 +768,89 @@ async fn lean_wallet_transaction_miss_verifies_the_forwarding_node_before_the_me
     Ok(())
 }
 
+/// A lean store advertises transaction bytes only for an archive node.
+///
+/// A pruned node, one that reports no storage mode, and one that does not
+/// answer leave the capability withheld, though the store still forwards
+/// body reads to it.
+#[tokio::test]
+async fn lean_wallet_advertises_transaction_bytes_only_for_an_archive_node() -> eyre::Result<()> {
+    use zinder_testkit::{JsonRpcTestServer, RpcReply, method};
+
+    for (storage, advertised) in [
+        (
+            Some(serde_json::json!({"blocks": 1, "pruned": false})),
+            true,
+        ),
+        (
+            Some(serde_json::json!({"blocks": 1, "pruned": true, "pruneheight": 0})),
+            false,
+        ),
+        (Some(serde_json::json!({"blocks": 1})), false),
+        (None, false),
+    ] {
+        let chain = ChainFixture::new(Network::ZcashRegtest)
+            .with_raw_blob_retention(RawBlobRetention::None)
+            .extend_blocks(1);
+        let schedule = one_upgrade_per_height()?;
+        let mut store_fixture = WalletServingStoreFixture::from_chain(&chain, &schedule)?;
+        let (canonical, wallet) = store_fixture.take_readers()?;
+        let pair = Arc::new(WalletServingReadPair::new(
+            Arc::new(RocksDbCanonicalReader::new(canonical)?),
+            Arc::new(RocksDbWalletReader::new(wallet)),
+        )?);
+        let (ingest_control_addr, cancel, server_task) =
+            spawn_ingest_control_server(StaticIngestControl::new()).await?;
+        let admitted = AdmittedIngestControl::connect(
+            &format!("http://{ingest_control_addr}"),
+            None,
+            Network::ZcashRegtest,
+        )
+        .await?;
+        let node = match &storage {
+            Some(blockchain_info) => {
+                let blockchain_info = blockchain_info.clone();
+                Some(JsonRpcTestServer::start([method("getblockchaininfo")
+                    .reply_with(move |_| {
+                        RpcReply::result(blockchain_info.clone())
+                    })])?)
+            }
+            None => None,
+        };
+        let node_url = node
+            .as_ref()
+            .map_or_else(|| "http://127.0.0.1:9".to_owned(), JsonRpcTestServer::url);
+        let source = zinder_source::ZebraJsonRpcSource::new(
+            Network::ZcashRegtest,
+            node_url,
+            zinder_source::NodeAuth::None,
+            Duration::from_secs(2),
+        )?;
+
+        let query = WalletServingQuery::from_admitted_native_serving_pair(
+            WalletServingPairSlot::new(pair),
+            admitted,
+        )
+        .with_node_broadcast(Some(OrderedBroadcaster::new(source, [])))
+        .with_verified_cold_transactions(zinder_query::ForwardedReadLimit::default())
+        .with_archive_node_transaction_bytes()
+        .await;
+
+        assert!(query.has_verified_cold_tx_source(), "{storage:?}");
+        assert_eq!(
+            query
+                .native_endpoint_capabilities()
+                .contains(WALLET_READ_TRANSACTION_BYTES_V1),
+            advertised,
+            "{storage:?}"
+        );
+        drop(node);
+        cancel.cancel();
+        server_task.await??;
+    }
+    Ok(())
+}
+
 /// An unpinned lookup below the history floor of a lean store verifies the
 /// forwarding node first, so a stopped node is `UNAVAILABLE` and the mempool
 /// is never consulted.

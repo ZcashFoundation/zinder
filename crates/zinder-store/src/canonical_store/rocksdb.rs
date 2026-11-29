@@ -6,7 +6,7 @@ use rust_rocksdb::{
     WriteOptions, checkpoint::Checkpoint,
 };
 use zinder_core::{
-    BlockId, CanonicalHistoryBounds, Network, NetworkUpgradeActivations,
+    BlockHeight, BlockId, CanonicalHistoryBounds, Network, NetworkUpgradeActivations,
     NetworkUpgradeActivationsFingerprint, NetworkUpgradeActivationsFingerprintVersion,
 };
 
@@ -62,11 +62,20 @@ pub struct CanonicalReadyStoreSummary {
     admitted_activations: Option<NetworkUpgradeActivations>,
     construction_activations_fingerprint: NetworkUpgradeActivationsFingerprint,
     reorg_policy: super::CanonicalReorgPolicy,
+    first_retained_height: BlockHeight,
     visible_tip: BlockId,
     settled_tip: BlockId,
 }
 
 impl CanonicalReadyStoreSummary {
+    /// Returns the first height whose block the store retains: `1` for a
+    /// store with complete history, or the height after its construction
+    /// checkpoint.
+    #[must_use]
+    pub const fn first_retained_height(&self) -> BlockHeight {
+        self.first_retained_height
+    }
+
     /// Returns the effective canonical replacement depth admitted by this store.
     #[must_use]
     pub const fn reorg_policy(&self) -> super::CanonicalReorgPolicy {
@@ -966,6 +975,7 @@ impl RocksDbCanonicalStore {
                 .build_plan
                 .network_upgrade_activations_fingerprint(),
             reorg_policy,
+            first_retained_height: control.build_plan.history_bounds().first_available_height(),
             visible_tip,
             settled_tip,
         }))

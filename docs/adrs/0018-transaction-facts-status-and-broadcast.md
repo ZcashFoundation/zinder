@@ -78,15 +78,17 @@ matched substrings of node messages broke whenever the wording changed.
    [Storage backend](../architecture/storage-backend.md#canonical-store)
    defines the 72-byte row value.
 
-9. **Pruned history is a body availability failure.** Under the ratified
-   pruned-follow policy, a lean `READY` store backed solely by pruned
-   validators can locate a mined transaction after the validator prunes
-   its body. If forwarded history is pruned out,
-   `CompactTxStreamer.GetTransaction` returns `UNAVAILABLE`. An unavailable
-   native byte lookup returns a typed historical-body unavailability
-   error. Neither case can produce `TRANSACTION_NOT_FOUND`. The indexed
-   location and digest remain authoritative, and any bytes a validator
-   supplies must still pass decision 8. Discovery follows
+9. **Pruned history is a body availability failure.** A lean `READY`
+   store that follows a pruned validator can locate a mined transaction
+   after the validator prunes its body. A pruned validator answers
+   `getrawtransaction` for that body with the same `-5` error as for an
+   unknown transaction, so a forwarded body the validator does not return
+   fails with `UNAVAILABLE` and the `TRANSACTION_BODY_UNAVAILABLE` reason,
+   on `WalletQuery.Transaction` and on `CompactTxStreamer.GetTransaction`
+   alike. Neither surface can produce `TRANSACTION_NOT_FOUND` for a
+   located transaction. The indexed location and digest remain
+   authoritative, and any bytes a validator supplies must still pass
+   decision 8. Discovery follows
    [ADR-0015](0015-wallet-runtime-composition.md) decision 15.
    [#713](https://github.com/ZcashFoundation/zinder/issues/713).
 
@@ -105,8 +107,10 @@ with their retry rules are in
 ## Evidence
 
 - Decision 9: Judgment. The store can prove a transaction is mined even when
-  the source lacks its body. Reopen if a consumer cannot distinguish a pruned
-  body from proven absence using the typed status.
+  the source lacks its body, and the validator's answer cannot tell a pruned
+  body from an unknown one, so the unavailability comes from the store's
+  location, not the validator's reply. Reopen if a consumer cannot
+  distinguish a pruned body from proven absence using the typed status.
 - Decision 10: Judgment. Validator endpoints preserve the admitted authority
   for chain and broadcast decisions.
   [ADR-0006](0006-node-source-boundary.md#evidence) decision 10 gives the
@@ -148,6 +152,8 @@ with their retry rules are in
   [#709](https://github.com/ZcashFoundation/zinder/issues/709).
 
 ## Revision history
+
+- 2026-11-29. Decision 9 names the `TRANSACTION_BODY_UNAVAILABLE` reason both surfaces return for a located body the validator does not return.
 
 - 2026-11-28. Decisions 9 and 10 define pruned-history errors and reaffirm validator authority for byte forwarding and broadcast.
 

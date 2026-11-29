@@ -989,6 +989,7 @@ fn follow_config_for(target_height: BlockHeight) -> CanonicalFollowConfig {
         mempool_ready_gate: None,
         max_replacement_bytes: DEFAULT_MAX_REPLACEMENT_BYTES,
         node_failover: None,
+        retained_history_check_interval: None,
     }
 }
 
