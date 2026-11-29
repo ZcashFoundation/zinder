@@ -1124,6 +1124,10 @@ where
 /// 4,096-block strides of canonical rows. It records no progress, so no
 /// renewal runs during it, and the publication expiry check is what refuses a
 /// write once the lease has expired during it.
+///
+/// The build and that check attest only the canonical view passed in.
+/// Admission by the current writer belongs to the
+/// [`WalletBuildLeasePhase::BeforePromotion`] heartbeat.
 pub fn build_wallet_at_settled_fence_with_lease_and_heartbeat<Source, Heartbeat>(
     canonical_store: &Source,
     wallet_path: impl AsRef<Path>,
@@ -1724,9 +1728,12 @@ struct PublicationClock {
 
 impl PublicationClock {
     fn start(clock: &dyn LeaseClock) -> Self {
+        // Monotonic first: a pause between the two readings is then inside
+        // the monotonic measurement even if the wall clock also steps back.
+        let monotonic_at_start = clock.monotonic_reading();
         Self {
             wall_at_start: clock.now(),
-            monotonic_at_start: clock.monotonic_reading(),
+            monotonic_at_start,
         }
     }
 
@@ -2029,6 +2036,51 @@ mod tests {
         // the monotonic source counts only six seconds.
         clock.set(70_000, Duration::from_secs(106));
         assert_eq!(publication.now(&clock), UnixTimestampMillis::new(70_000));
+    }
+
+    /// Clock that pauses for seventy seconds after its first reading while
+    /// the wall clock steps back by the same amount.
+    struct PausesAfterFirstReading {
+        read_once: parking_lot::Mutex<bool>,
+    }
+
+    impl PausesAfterFirstReading {
+        fn paused(&self) -> bool {
+            std::mem::replace(&mut *self.read_once.lock(), true)
+        }
+    }
+
+    impl LeaseClock for PausesAfterFirstReading {
+        fn now(&self) -> UnixTimestampMillis {
+            self.paused();
+            UnixTimestampMillis::new(10_000)
+        }
+
+        fn monotonic_reading(&self) -> Duration {
+            if self.paused() {
+                Duration::from_secs(170)
+            } else {
+                Duration::from_secs(100)
+            }
+        }
+
+        fn begin_step(&self) {}
+
+        fn end_step(&self) {}
+
+        fn wait_for_check(&self, _interval: Duration) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn publication_time_counts_a_pause_between_the_two_starting_readings() {
+        let clock = PausesAfterFirstReading {
+            read_once: parking_lot::Mutex::new(false),
+        };
+        let publication = PublicationClock::start(&clock);
+
+        assert_eq!(publication.now(&clock), UnixTimestampMillis::new(80_000));
     }
 
     #[test]
