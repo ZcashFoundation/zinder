@@ -170,7 +170,7 @@ Missing data is reported as absent, through an `unavailable` entry or incomplete
 Cursors are opaque bytes. Their lifetime depends on the method:
 
 - Most cursors, such as those of `RecentTransactions` and the transparent-address methods, encode the last row returned and resume after it. They do not detect a reorg between pages.
-- `TransactionHistory` binds its cursor to the filter and the view's read fence: epoch, revision, and view tip. Any view change, including a new block, makes the next page fail with `FAILED_PRECONDITION` and `EXPLORER_PRECONDITION_UNSATISFIED`. Restart from a new anchor, and include the fence in any cache key.
+- `TransactionHistory` binds its cursor to the filter and the view's read fence: epoch, revision, and view tip. `BlockProductionInTimeRange` binds its cursor to the time bounds and the same fence. Any view change, including a new block, makes the next page fail with `FAILED_PRECONDITION` and `EXPLORER_PRECONDITION_UNSATISFIED`. Restart from a new anchor, and include the fence in any cache key.
 - Mempool pages can interleave with new arrivals. Use `MempoolSnapshot` when totals and rows must come from one snapshot.
 
 The proto defines a `CursorExpiredError` message, but no method returns it.

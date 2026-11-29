@@ -52,7 +52,7 @@ use canonical_replay_storage_command::{CanonicalReplayStorageArgs, run_canonical
 use rocksdb_canonical_fixture_replay::{
     RocksDbCanonicalFixtureReplayArgs, run_rocksdb_canonical_fixture_replay,
 };
-use rocksdb_compact_block_range::run_rocksdb_compact_block_range;
+use rocksdb_compact_block_range::{CompactBlockRangeArgs, run_rocksdb_compact_block_range};
 use rocksdb_raw_blob_retention_comparison::{
     RocksDbRawBlobRetentionComparisonArgs, run_rocksdb_raw_blob_retention_comparison,
 };
@@ -120,9 +120,9 @@ enum Command {
     /// Measure per-CF wallet `RocksDB` footprint, cold readback, and warm transparent query latency.
     #[command(name = "rocksdb-wallet-footprint")]
     RocksDbWalletFootprint(rocksdb_wallet_footprint::RocksDbWalletFootprintArgs),
-    /// Measure unbounded ranges and byte-bounded serving chunks on a READY store.
+    /// Measure unbounded ranges and byte-bounded serving chunks, or stream one long range, on a READY store.
     #[command(name = "rocksdb-compact-block-range")]
-    RocksDbCompactBlockRange(ReadStoreArgs),
+    RocksDbCompactBlockRange(CompactBlockRangeArgs),
     /// Measure cold and warm reads of a subtree-root page.
     #[command(name = "rocksdb-subtree-roots")]
     RocksDbSubtreeRoots(rocksdb_subtree_roots::SubtreeArgs),
@@ -157,7 +157,7 @@ enum Command {
     LiveTailReuse(LiveTailReuseArgs),
     /// Run the segmented PostgreSQL canonical + wallet build, tip-follow, mempool churn, and pooled-reader benchmark arm.
     #[command(name = "postgres-segmented")]
-    PostgresSegmented(postgres_segmented_command::PostgresSegmentedArgs),
+    PostgresSegmented(Box<postgres_segmented_command::PostgresSegmentedArgs>),
 }
 
 #[derive(Args)]
@@ -428,7 +428,7 @@ async fn run(cli: Cli) -> Result<(), BenchError> {
         }
         Command::RocksDbCompactBlockRange(args) => {
             let report = run_rocksdb_compact_block_range(&args).await?;
-            emit_report(&report, args.report.as_deref())
+            emit_report(&report, args.store.report.as_deref())
         }
         Command::RocksDbSubtreeRoots(args) => {
             let report = rocksdb_subtree_roots::run(&args).await?;
@@ -455,8 +455,10 @@ async fn run(cli: Cli) -> Result<(), BenchError> {
         }
         Command::LiveTailReuse(args) => run_live_tail_reuse_command(args).await,
         Command::PostgresSegmented(args) => {
-            let output =
-                Box::pin(postgres_segmented_command::run_postgres_segmented_cli(args)).await?;
+            let output = Box::pin(postgres_segmented_command::run_postgres_segmented_cli(
+                *args,
+            ))
+            .await?;
             emit_report(&output.report, output.report_path.as_deref())
         }
     }
@@ -919,6 +921,45 @@ mod tests {
             Cli::try_parse_from(base.into_iter().chain(["--canonical-io-mode", "invalid"]))
                 .is_err()
         );
+        assert!(
+            Cli::try_parse_from(base.into_iter().chain([
+                "--streaming-start-height",
+                "419200",
+                "--streaming-readers",
+                "16",
+                "--streaming-chunk-blocks",
+                "1000"
+            ]))
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(base.into_iter().chain(["--streaming-readers", "4"])).is_err(),
+            "--streaming-readers requires --streaming-start-height"
+        );
+        assert!(
+            Cli::try_parse_from(base.into_iter().chain([
+                "--streaming-start-height",
+                "419200",
+                "--streaming-warm-up",
+                "--trial-id",
+                "trial-01",
+                "--runner-id",
+                "runner-01",
+                "--cpu-limit-cores",
+                "7.5",
+                "--memory-limit-bytes",
+                "16642998272",
+                "--storage-class",
+                "local-nvme",
+                "--image-reference",
+                "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            ]))
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(base.into_iter().chain(["--streaming-warm-up"])).is_err(),
+            "--streaming-warm-up requires --streaming-start-height"
+        );
         Ok(())
     }
 
@@ -1321,7 +1362,7 @@ mod tests {
         let Command::PostgresSegmented(args) = parsed.command else {
             return Err("unexpected subcommand parsed".into());
         };
-        let err = super::postgres_segmented_command::run_postgres_segmented_cli(args)
+        let err = Box::pin(super::postgres_segmented_command::run_postgres_segmented_cli(*args))
             .await
             .err()
             .ok_or("existing report path must reject before running postgres-segmented")?;

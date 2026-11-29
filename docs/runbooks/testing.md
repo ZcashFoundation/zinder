@@ -96,7 +96,9 @@ network. The `proto breaking` job runs all three before comparing contracts.
 ### PostgreSQL gate
 
 The URL must name a fresh database, because the test leaves its schema in
-place and then checks that reuse is rejected.
+place and then checks that reuse is rejected. Connect as a superuser: the
+tier creates and drops a temporary role to check that a run refuses a role
+that cannot list `pg_wal` or run `CHECKPOINT`.
 [Storage benchmark environment](../../deploy/storage-benchmark.md#run-the-postgresql-driver-integration-gate)
 shows how to start and remove that database.
 
@@ -104,6 +106,15 @@ shows how to start and remove that database.
 ZINDER_TEST_POSTGRES_DATABASE_URL='postgresql://zinder_bench:zinder_bench_local_only@127.0.0.1:55432/zinder_bench' \
   cargo nextest run -p zinder-bench --profile=ci-postgres --run-ignored=all
 ```
+
+Set `ZINDER_TEST_POSTGRES_READER_DATABASE_URL` to a `PgBouncer` endpoint in
+`pool_mode = transaction` in front of the same database to run the segmented
+readers through the pooler, and set `ZINDER_TEST_POSTGRES_POOLER_ADMIN_DATABASE_URL`
+to that pooler's admin console (database `pgbouncer`, a user in
+`admin_users`). A pooled run needs the admin console to confirm that every
+reader connects through the pooler and to record its settings. CI runs the gate three times: against PostgreSQL
+18 directly, against PostgreSQL 18 through `PgBouncer`, and against
+PostgreSQL 17 directly.
 
 #### Containerized stateless-topology testing ground
 
@@ -449,7 +460,7 @@ commits.
 
 CI runs every Regtest job twice: once against Zebra with
 [`deploy/zebra/regtest.toml`](../../deploy/zebra/regtest.toml), and once
-against Zakura 1.8.6 with
+against Zakura 1.9.0 with
 [`deploy/zakura/regtest.toml`](../../deploy/zakura/regtest.toml). A Regtest
 node started without such a file stays on Canopy and never produces
 version-5 or version-6 transactions. Both files activate the upgrades on the
@@ -519,7 +530,7 @@ start_zakura() {
     -e ZAKURA_RPC__INDEXER_TLS__KEY_FILE=/etc/zakura/indexer-tls/server-key.pem \
     -e ZAKURA_RPC__INDEXER_TLS__CLIENT_CA_FILE=/etc/zakura/indexer-tls/ca.pem \
     "$@" \
-    docker.io/zakuracore/zakura:1.8.6@sha256:e514c89b751b685686690098928507aaa994311e6b90c79373c55b0afaa45d50 \
+    docker.io/zakuracore/zakura:1.9.0@sha256:b866f34987aac997fcce522a91a6ab11cf92c8e5075cf64f222c648344c4d20e \
     --config /etc/zakura/zakurad.toml start
 }
 start_zakura
@@ -673,7 +684,7 @@ height. A tip change between successful reads returns `UNAVAILABLE`.
 In the synthetic cutoff fixture, one height supplies 100,000 outputs and a
 later height supplies one more. The node has no ending-height filter, so
 light-wallet serving returns `RESOURCE_EXHAUSTED` when it cannot establish wallet
-order. On Zebra 7.1.0 and Zakura 1.8.6, each indexed output takes at least
+order. On Zebra 7.1.0 and Zakura 1.9.0, each indexed output takes at least
 32 bytes. Those 100,000 outputs alone exceed the 2,000,000-byte block limit.
 
 Each light-wallet instance admits one nonempty UTXO request and one
@@ -1300,6 +1311,7 @@ wallet.read.subtree_roots_in_range_v1
 wallet.read.subtree_roots_ironwood_v1
 wallet.read.transaction_by_id_v2
 wallet.read.transaction_bytes_v1
+wallet.read.transaction_bytes_v2
 wallet.read.server_info_v2
 wallet.read.network_upgrade_activations_v1
 wallet.broadcast.transaction_v1

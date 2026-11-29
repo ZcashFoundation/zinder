@@ -451,8 +451,9 @@ the rules.
 
 **At startup**, ingest checks every endpoint concurrently and starts on the
 first one in list order that passes, without waiting for slower higher
-positions. An endpoint is excluded until restart when it reports pruned
-storage, lacks a required capability, has another genesis block, or advertises
+positions. An endpoint is excluded until restart when its retained history
+does not meet [the archive storage check](#what-ingest-checks-before-it-writes),
+it lacks a required capability, has another genesis block, or advertises
 another activation table. Only `[node]` can introduce a new table. An endpoint
 that does not answer is checked again later. With an existing store, a
 fallback must also be ready, reach the store's tip, and hold the store's tip
@@ -462,7 +463,8 @@ endpoint passes, startup fails with the readiness `[node]` alone would report.
 **While following**, a standby monitor checks every endpoint each
 `[node.health]` poll interval (30 seconds by default). A standby must be ready,
 advertise the required capabilities and the store's activation table, have the
-configured genesis block, and have a tip at or above ingest's tip.
+configured genesis block, have a tip at or above ingest's tip, and, when it
+prunes, retain block bodies from the follower's current recovery floor.
 
 The follower switches after either:
 
@@ -470,8 +472,13 @@ The follower switches after either:
   `node_unreachable` or `stream_disconnected`;
 - 300 seconds of the active endpoint reporting not ready.
 
-Other failure classes, such as a malformed response, never switch, because
-switching would hide the problem behind whichever node answers. A node that
+Other failure classes, such as a malformed response to a strict chain read
+([Node source boundary](node-source-boundary.md) lists them), never switch,
+because switching would hide the problem behind whichever node answers. The
+storage-mode sample before each commit reads `getblockchaininfo` leniently:
+a reply it cannot read is a `node_unreachable` failure that counts toward a
+switch, while a readable reply with an unverifiable horizon or no storage
+mode holds ingest instead. A node that
 refuses calls with HTTP 429 (`node_rate_limited`) is up, so the follower backs
 off and retries it instead. The follower
 tries standbys that hold ingest's tip first, in list order, then standbys on
@@ -506,10 +513,26 @@ Failover rules:
 
 Before it opens storage, ingest checks each endpoint it will read:
 
-- **Archive storage.** The node must report `pruned: false`. A pruned node is
-  refused, including as a fallback, with readiness cause
-  `node_capability_missing`. A node that does not report its storage mode
-  cannot become active; with fallbacks, ingest checks it again later.
+- **Archive storage, or enough retained history to follow.** Fresh
+  construction reads every block, so without a READY store the node must
+  report `pruned: false`, and a pruned node is refused with readiness cause
+  `node_capability_missing`. With a READY store, a pruned node is admitted
+  when its `getblockchaininfo.pruneheight`, the first height of the block
+  bodies it retains through its tip, is at or below the store's recovery
+  floor: the settled tip minus the effective reorg window, never below the
+  store's first retained height. A pruned node above the floor, or one whose
+  horizon is missing, malformed, or above its tip, is refused with readiness
+  cause `node_retained_history_insufficient`. A node that does not report its
+  storage mode cannot become active; with fallbacks, ingest checks it again
+  later. The floor at startup uses the reorg window the writer opens the
+  store with, and a configured window below the persisted one refuses
+  startup. While following, ingest checks the active node's horizon again
+  once per `[node.health]` poll interval as work in flight allows, after
+  every switch and failed read, and right before every append or replacement
+  commits, and holds
+  without committing chain updates while the horizon is short, as
+  [Readiness](../reference/readiness.md#ingest) describes. A switch checks
+  the candidate's horizon before it becomes active.
 - **Capabilities.** The node must provide the JSON-RPC methods ingest needs;
   see [Node source boundary](node-source-boundary.md).
 - **Network identity.** Block 0 must have the configured network's genesis

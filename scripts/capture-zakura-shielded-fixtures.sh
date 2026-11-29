@@ -42,11 +42,15 @@ orchard_block_height=111
 ironwood_block_height=$((nu6_3_height + 2))
 nu7_block_height=$((nu7_height + 2))
 
+rpc_response() {
+  curl -s -X POST -H 'content-type: application/json' \
+    -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$1\",\"params\":$2}" \
+    "$rpc_url"
+}
+
 rpc() {
   local response
-  response="$(curl -s -X POST -H 'content-type: application/json' \
-    -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$1\",\"params\":$2}" \
-    "$rpc_url")" || true
+  response="$(rpc_response "$1" "$2")" || true
   if ! jq -e 'has("result") and .error == null' <<<"$response" >/dev/null 2>&1; then
     echo >&2 "node $1 failed: ${response:-no response}"
     exit 1
@@ -84,11 +88,29 @@ node_build="$(rpc getinfo '[]' | jq -r '.build')"
 node_version="$(rpc getinfo '[]' | jq -r '.subversion | capture("Zakura:(?<v>[^/]+)").v')"
 
 mine_to() {
-  local tip
+  local target_tip="$1" tip response attempt
   tip="$(rpc getblockcount '[]')"
-  if [[ "$tip" -lt "$1" ]]; then
-    rpc generate "[$(($1 - tip))]" >/dev/null
+  if [[ "$tip" -ge "$target_tip" ]]; then
+    return 0
   fi
+  for attempt in {1..10}; do
+    response="$(rpc_response generate "[$((target_tip - tip))]")" || true
+    if jq -e 'has("result") and .error == null' <<<"$response" >/dev/null 2>&1; then
+      return 0
+    elif ! jq -e '.error.code == -1 and .error.message == "0: mempool is not active: wait for Zakura to sync to the tip"' <<<"$response" >/dev/null 2>&1; then
+      echo >&2 "node generate failed: ${response:-no response}"
+      exit 1
+    fi
+    # A multi-block generate can commit blocks before returning an error.
+    tip="$(rpc getblockcount '[]')"
+    if [[ "$tip" -ge "$target_tip" ]]; then
+      return 0
+    elif [[ "$attempt" -eq 10 ]]; then
+      echo >&2 "node generate failed: Zakura mempool still inactive after ${attempt} attempts"
+      exit 1
+    fi
+    sleep 1
+  done
 }
 
 # Outpoints this capture already spent, one "txid:vout" per line. A file,

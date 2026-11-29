@@ -63,6 +63,9 @@ than the wire disposition:
 | `RefreshMempoolSnapshot` | Discard the expired cursor and any partial snapshot. Start a new mempool snapshot and subscribe from its events resume cursor. |
 | `OperatorActionRequired` | Alert an operator. Do not retry until the deployment changes. |
 | `ClientError` | Fix the request. |
+| `RewindLocalState` | Save the checkpoint returned by `CompactBlockSyncRewindRequired` with rolled-back wallet state. If it is absent, establish a trusted starting state before reopening. For `CompactBlockSyncRangeInvalid`, restore the checkpoint from the start of the offending call (or the state before the range), then surface its cause. |
+
+Compact-block sync reports visibility and settlement lag with `CompactBlockSyncTargetNotVisible` and `CompactBlockSyncSettlementPending`. Retry with backoff and preserve the saved checkpoint. `CompactBlockSyncBasisChanged` means the refreshed reader does not have the previously settled block. Preserve saved state and alert an operator. If the resumable sync runs out of epoch refreshes, resume with the saved checkpoint when the returned retry policy allows it. The SDK verifies that checkpoint on reopen.
 
 ```rust
 use zinder_client::{IndexerError, RetryPolicy};
@@ -75,7 +78,7 @@ match error.retry_policy() {
         {
             back_off();
         }
-        // A compact range keeps its sent blocks at or below
+        // A raw compact range keeps its sent blocks at or below
         // `error.compact_range_settled_tip()` and reads the rest, or
         // discards them all when it returns `None`.
         restart_at_current_epoch();
@@ -83,6 +86,7 @@ match error.retry_policy() {
     RetryPolicy::RestartFromEarliestRetained => resubscribe_from_earliest(),
     RetryPolicy::RefreshMempoolSnapshot => restart_mempool_snapshot(),
     RetryPolicy::ClientError => fix_request(),
+    RetryPolicy::RewindLocalState => rewind_wallet(error),
     _ => alert_operator(),
 }
 ```
@@ -192,6 +196,7 @@ data may be corrupt.
 | `BLOCK_RANGE_ADMISSION_REFUSED` | The public wallet listener refused a native `CompactBlocksInRange`, `CompactNullifiersInRange`, or `FullBlocksInRange` call because its client quota or tracking table was full, or the listener was shedding new ranges. The response attaches `grpc-retry-pushback-ms: 250`. Back off and retry on the existing connection. Lightwalletd range refusals carry the same code and pushback without `zinder.dev` ErrorInfo. |
 | `NODE_UNAVAILABLE` | The node is unreachable or failing. A broadcast also returns it, without sending, until one configured endpoint passes first-contact verification and whenever every verified endpoint is unreachable. The writer's mempool returns it while it hydrates from the node, and query forwards that for mempool calls. |
 | `NODE_RATE_LIMITED` | The node refused a forwarded call with HTTP 429 because it already holds its JSON-RPC connection limit, 100 by default on Zebra. The node is up. The response carries [retry pushback](#retry-pushback). A broadcast tries the next verified endpoint first and returns this reason only when no endpoint accepted the transaction. |
+| `TRANSACTION_BODY_UNAVAILABLE` | The store locates a mined transaction it keeps no body for, and the node that supplies omitted bodies did not return it: a pruned node no longer stores it, or the node has not reached or no longer holds the block. `WalletQuery.Transaction` and lightwalletd `GetTransaction` both return it, and it never reports an absence. On a store that only pruned nodes back, a pruned body stays unavailable until ingest and the reader use an archive node. |
 | `SERVED_TIP_MISMATCH` | A forwarded transparent UTXO or balance lookup in light-wallet serving answered at a different tip than the reader's served tip, or consecutive UTXO pages disagreed at that tip. The node is up. Retry after the delay in [retry pushback](#retry-pushback). |
 | `STORAGE_UNAVAILABLE` | Local storage cannot serve the request. Native query forwards this reason for mempool reads and stream establishment when the writer’s store owner stalls or stops. The writer reserves up to one second of the caller’s deadline to return the refusal. Reads without a deadline and owner writes retain the 60-second bound. |
 | `UPSTREAM_UNREACHABLE` | A configured federated endpoint, such as the explorer's wallet query endpoint or native query's ingest control, is temporarily unreachable. |

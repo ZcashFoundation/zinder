@@ -6,95 +6,446 @@ Status: Accepted
 
 The Explorer serves reads that canonical storage does not index, such as
 fees, address activity, and spenders. Zinder builds these as materialized
-views: derived tables in a separate RocksDB store, written as canonical blocks
+views: derived tables in a separate store, written as canonical blocks
 arrive. Every view needs the same block facts, reorg handling, and crash
 safety. If each view solved these itself, the views would drift apart and
 replay cost would grow with every view.
 
-Views must also survive change. A change to one view should not force a
-rebuild of the others, and a release must never open a store it would
-misread. A view added later must fill in history without blocking the live
-chain, and readers must be able to tell partial results from complete ones.
+Views must also survive change. A release must never open a store it would
+misread, and a schema change must name the view it changed.
+
+View work is heavy and optional. Resolving transparent spends across all of
+history holds hundreds of megabytes of cached outputs and issues random reads
+for every cache miss. A writer that does this inside the canonical writer's
+process shares that process's memory, crash, restart, and readiness, even when
+no commit waits on it.
+
+A transition wider than one write batch, such as a deep reorg or a rebuild
+from genesis, spans several batches. A crash between them must neither repeat
+a revert whose undo is gone nor leave the views on a branch canonical storage
+has replaced.
+
+This ADR records what is decided and what the first materializer layer
+([#804](https://github.com/ZcashFoundation/zinder/pull/804)) ships. That
+layer's runtime contract is the `rocksdb` topology. The contracts later
+layers implement are listed under
+[Planned contracts](#planned-contracts-not-yet-decided), and each is decided
+in the pull request that implements it, by editing its owning ADR in place:
+this one, or [ADR-0019](0019-explorer-plane.md) for Explorer paging.
 
 ## Decision
 
-1. **Views are rebuildable projections of canonical data.** Ingest's replay
-   host is the only writer, and views derive only from canonical data, never
-   from the node. Canonical storage never waits on view progress and never
-   deletes data because of view rows.
-2. **One shared block context per height.** The replay host loads each
-   block's facts once and passes them to every view. Views never fetch block
-   data themselves.
+### Ownership and inputs
+
+1. **One process writes the views, and wallet serving never depends on
+   it.** `zinder-materializer` (`zinder run materializer`) is the only writer
+   of the view store, and the views derive only from canonical data, never
+   from the node. `zinder-ingest` never opens the view store, never reads or
+   waits on view state, and never deletes data because of view rows. On the
+   `rocksdb` topology the materializer reads canonical storage through its own
+   RocksDB secondary and holds the RocksDB primary lock on
+   `<storage.path>/materialized-views` for its lifetime, so a second writer
+   fails to open and a crashed writer's lock is released with its process. The
+   `postgres` topology keeps the same single-writer rule under
+   [ADR-0004](0004-storage-and-deployment-topologies.md)
+   ([#777](https://github.com/ZcashFoundation/zinder/issues/777)); this layer
+   runs only on the `rocksdb` topology. The materializer holds no construction
+   lease and no canonical retention lease.
+   The projector and the wallet readers never wait for the materializer, and
+   an Explorer that cannot admit the view store serves only its canonical
+   methods. Isolation beyond that depends on the deployment layout. As a
+   separate service with its own memory limit, such as a native systemd unit
+   or its own container, the materializer's crash, out-of-memory kill, and
+   restart are its own, and a canonical writer restart does not restart it.
+   Under a unified supervisor (`zinder index` or `zinder serve`) the roles
+   share one process group and one container memory limit: the supervisor
+   starts the Explorer once the view store exists, the materializer has
+   exited, or two minutes pass, drops an exited materializer without stopping
+   the other roles,
+   and never requires it for readiness. The materializer there makes itself
+   the kernel's first out-of-memory victim and pauses replay as the
+   container nears its limit, which does not cap its memory. Any other
+   role's exit, ingest's included, still drains the whole group; that shared
+   exit boundary is a limit of the single-process-group presets.
+2. **One block context per height for every view a batch dispatches.** The
+   materializer loads each block's facts once per batch from the canonical read
+   interfaces at its admitted fence and passes them to every block-derived
+   view the batch dispatches; a view's own historical backfill or build loads
+   its own. Views never fetch block data themselves. Canonical commits never
+   read earlier blocks ([ADR-0004](0004-storage-and-deployment-topologies.md)),
+   so the materializer resolves the output each transparent input spends: from
+   the blocks in hand, then a bounded cache of outputs earlier heights
+   produced, and last from the transaction location and the producing block at
+   the same fence. An input it cannot resolve stops replay, so view stores
+   require canonical history complete from height 1. This fallback stands
+   subject to the measured performance gate of
+   [#559](https://github.com/ZcashFoundation/zinder/issues/559); an indexed,
+   fence-bound spent-output source is built only if that gate fails.
 3. **A closed registry declares every bundled view.** Each entry names the
-   view, its schema version, its column families, and how replay drives it.
-   The store manifest and the replay host's dispatch derive from that table.
-4. **Rows and progress commit together.** A view's rows, its state, and its
-   chain-event cursor are written in one batch. A batch lost in a crash loses
-   its cursor too, so replay re-derives exactly those rows.
-5. **Key encodings live in the core wire module.** A view that needs a new
+   view, its schema version, its column families, and how the materializer
+   drives it. The store manifest and the materializer's dispatch derive from
+   that table.
+4. **Key encodings live in the core wire module.** A view that needs a new
    key shape adds a shared helper there instead of encoding bytes inline.
-6. **Reverts are path independent.** After any sequence of reorgs, every
-   view must hold the same bytes as a fresh store that applied only the
-   winning branch, however blocks were batched. A view whose key does not
-   start with height keeps a per-height undo index of what it wrote, kept
-   only for the reorg window's newest heights, because no revert reaches
-   below the settled tip
-   ([ADR-0010](0010-reorg-window-and-displaced-blocks.md)).
-7. **Admission is exact.** Every open, primary or secondary, requires the
-   store's recorded container format and view manifest to match the running
-   release exactly: the same view set, column families, and schema versions.
-   Container format 1 stores transparent address activity and delta transaction
-   IDs as 32 internal-order bytes. Explorer responses render these IDs in RPC
-   hex order at the protocol boundary.
-   A mismatch fails before the store is changed. Opening never clears rows,
-   resets cursors, or creates missing views.
-8. **Schema changes need a fresh store.** A key or payload change raises that
-   view's schema version, and the operator rebuilds the views on a new path
-   from canonical history that is complete from height 1. A view may add a
-   payload field without a version change only when the current reader still
-   decodes every older row.
-9. **Coverage is explicit.** A view that fills history separately from its
-   live tail records its epoch, tip, revision, and contiguous covered range.
-   A request reads that record and the rows from one snapshot, and paging
-   cursors fail closed when that fence goes stale. A response that claims
-   completeness requires verified coverage through the fenced tip with a
-   matching hash.
-10. **Backfills are writer-owned background work.** They read canonical
-    storage only, resume after a restart, and start only after canonical
-    ingest follows the tip and view replay has caught up. A backfilled range
-    joins the live tail only across a contiguous, hash-consistent boundary.
+5. **Admission is exact, and any row change needs a fresh store.** Every
+   open, primary or secondary, requires the store's recorded container format
+   and view manifest to match the running release exactly: the same view
+   set, column families, and schema versions. A primary decides that a path
+   is fresh only while it holds the RocksDB lock, and treats a store it
+   cannot list as unopenable, never as fresh. Container format 2 holds the
+   transition record of decision 6 and the replay-stop marker of decision 8,
+   and stores transparent address activity and delta transaction IDs as 32
+   internal-order bytes. Explorer responses render these IDs in RPC hex order
+   at the protocol boundary. A mismatch fails before the store is changed.
+   Opening never clears rows, resets cursors, or creates missing views. Any
+   change to a view's keys or payloads, including an added field, raises that
+   view's schema version, and the operator then rebuilds every view on a
+   fresh path, because admission requires the exact manifest. A change to
+   shared metadata or cursor encodings that an older release would misread
+   raises the container format. The transition record carries its own
+   version: a release resumes only record versions it implements and stops on
+   any other, so a later layer can add a record version within one container
+   format.
+
+### Transitions in this layer
+
+6. **A transition writes whole heights for the views in shared replay and
+   records its progress as post-batch state.** Shared replay dispatches to
+   the block-keyed views that follow the shared chain-event cursor: every view
+   the registry drives by replay or by a backfill that joins the live tail,
+   and a separately built view, such as the transparent-address ranking, only
+   once it is active. A separately built view's own progress and the
+   event-derived views' cursors stay outside every transition. A transition
+   applies one retained chain event, or a synthetic transition the
+   materializer derives at its admitted fence to build unmaterialized heights
+   or to recover an expired cursor, to the views in shared replay. Its target
+   fence is the resulting tip and the settled tip (each a height and hash)
+   and the event cursor those views advance to. Each batch reads the blocks
+   at its heights from canonical storage at the admitted fence and applies
+   whole heights in height order; when a height cannot be read, the batch
+   writes nothing and replay retries. Replay applies a retained event only
+   while its target tip is canonical at the admitted fence, so the heights it
+   reads hold that event's branch. Without a transition record, when the next
+   retained event's target tip is not canonical, replay applies no retained
+   event and recovers from canonical heights (decision 8). A record keeps the
+   rules of decision 7.
+   The first batch of a reverting transition removes every reverted row, from
+   view-local rows and undo, in the same write that applies the first
+   replacement heights. Every batch but the last writes, in the same write as
+   its rows, undo changes, and view states, a version 1 transition record of
+   the state after that batch:
+   - the target fence;
+   - the phase, `apply`;
+   - the surviving tip, the last block the batch applied, whether or not any
+     view wrote a row for it;
+   - the next height, one above the surviving tip;
+   - the dirty height, a conservative watermark: no row below it differs from
+     the last completed transition, and it only falls while the record
+     exists, even when rows return to their earlier values; and
+   - whether any batch since the last completed transition removed rows.
+
+   The dirty height and the revert indicator carry forward until a transition
+   completes. The last batch advances the cursors of the views in shared
+   replay to the target and deletes the record and any replay-stop marker in
+   the same write. A transition with no heights left to apply completes in
+   one metadata-only write. This layer writes only the `apply` phase and
+   refuses any other with the stop in decision 8.
+7. **A restart resolves the record before it chooses any block work.**
+   Replay's next transition is the retained event strictly after the views'
+   unanimous cursor while retained events still cover that cursor, and
+   otherwise a synthetic transition at the admitted fence. A record matches a
+   transition when their target fences are equal: the same tip and
+   settled-tip heights and hashes and the same event cursor bytes. Version 1
+   stores no origin; whether the next transition is retained or synthetic
+   follows only from the cursor and retention. A recorded block is canonical
+   when canonical storage at the admitted fence holds its hash at its
+   recorded height in the visible best chain. Each recorded state has one
+   meaning:
+   - No record: each view's cursor and state describe its last completed
+     transition.
+   - An `apply` record whose surviving tip is canonical: when the next
+     transition matches the record and its target tip is canonical, replay
+     continues it at the next height without reverting again. When the next
+     transition is synthetic, does not match, and starts exactly at the next
+     height without a revert, replay continues toward that synthetic target
+     and keeps the record's dirty height and revert indicator. Any other
+     pairing stops replay.
+   - Any other record stops replay (decision 8).
+
+   Replay stops at the first transition it cannot finish in a pass, and starts
+   no later transition until that one completes.
+8. **A recorded state this release cannot continue stops replay instead of
+   reconciling.** A record whose surviving tip, or the target tip of a
+   matching transition, is not canonical stops block replay with
+   `InterruptedTransitionReplaced`. A record in any phase but `apply` stops it
+   with `InterruptedRollbackUnsupported`, a record this release cannot
+   decode, such as a later record version, stops it with a decode error, and
+   any other pairing of a record with the next transition stops it with
+   `TransitionRecordMismatch`. While stopped, the materializer writes no
+   block-derived rows, keeps retrying each pass, writes a replay-stop marker
+   with the reason into the view store in a batch of its own, and reports it
+   in `zinder_materialized_view_replay_stopped`. The operator rebuilds the
+   views on a fresh path, as the
+   [Explorer runbook](../runbooks/deploying-on-a-vm.md#add-the-explorer)
+   describes. A revert that needs a missing undo row also fails without
+   writing, so the views keep the state of their last batch. Without a
+   record, when retained events no longer cover the views' cursor, the views
+   have no unanimous cursor, or the next retained event's target tip is not
+   canonical, the materializer checks the newest block the views applied: when it is canonical, it applies the canonical heights
+   above it toward a target at its admitted fence; when it was replaced, it
+   reverts the reorg window below it and reapplies from canonical heights.
+   That trusts the newest applied block for every row below it.
+9. **Reverts are path independent for block-derived rows.** After any
+   sequence of reorgs, pauses, and restarts that replay completes, every
+   block-derived view holds the same bytes as a fresh store that applied only
+   the winning branch, however blocks were batched. A view whose key does not
+   start with height keeps a per-height undo index of what it wrote. Applying
+   height h prunes the undo of height h − W, where W is the canonical reorg
+   window; because the views apply only blocks the canonical store already
+   holds, that keeps undo for every height a canonical reorg can still
+   replace. A reorg deeper than the undo the views kept, as after a window
+   raised in place, fails closed under decision 8. Event-derived rows record
+   what was observed and are exempt.
+
+### Scheduling and readers
+
+10. **View work runs only while the canonical writer follows the tip.**
+    Block replay, event-derived replay, cursor seeding, the per-view
+    backfills, and the transparent-address ranking build write view rows only
+    while `IngestControl.WriterStatus` reports `FOLLOWING_TIP`, the memory
+    governor permits, and, on the `rocksdb` topology, the volume holds more
+    than `materializer.min_free_bytes`. Replay checks these gates between
+    event pages and before every write batch, and pauses while the writer
+    constructs, catches up, or cannot answer. The per-view backfills and the
+    ranking build also wait until block replay covers the visible tip.
+    Undo-index pruning is exempt, because it only deletes undo below the
+    reorg window and frees space. Canonical storage alone cannot tell catch-up
+    from tip follow, so the phase comes from the writer
+    ([ADR-0009](0009-ingest-lifecycle-and-construction.md)).
+11. **Readers see each view as its last batch left it, under the existing
+    admission rules, unless replay stopped on a record.** The Explorer reads
+    the views from its own secondary, and every view write is one atomic
+    batch, so a reader sees a view before or after each batch, never inside
+    one. A transition's first batch removes every reverted row together with
+    its first replacement heights, and later batches append whole heights.
+    Between batches, each view's state names the last block applied, on the
+    target branch, stamped with the target epoch. A view therefore trails the
+    canonical tip during a multi-batch transition, but never holds rows of
+    both branches above their common ancestor; this is the visibility the
+    views had when ingest wrote them. The admission rules that already apply
+    keep applying: a response reads the view rows, state, and coverage it
+    uses from one snapshot
+    ([ADR-0003](0003-epoch-bound-reads-and-storage-roles.md)), claims
+    completeness only with verified coverage through a view tip whose epoch,
+    height, and hash match the admitted canonical tip, and binds its cursor
+    as [ADR-0019](0019-explorer-plane.md) decision 6 states. The replay-stop
+    marker is part of the view state a response reads, and a marker that
+    cannot be read counts as present. A response that reads views from one
+    snapshot checks the marker in that snapshot. Any other view-backed
+    response records the marker and the secondary's catch-up generation when
+    it starts, and is refused if a secondary catch-up during the request
+    observed the marker appear or clear; a writer-side batch boundary alone
+    does not order a reader's check before its row reads. While the marker is
+    present, a request that requires a view fails as retryably unavailable, an
+    optional view-backed field is left empty and named unavailable (ADR-0019
+    decision 4), and view capabilities are withheld. Canonical methods keep
+    serving.
+
+### Inputs later layers use
+
+12. **Fee views wait for canonical fee facts.** Exact fee facts land in
+    canonical storage in their own pull request, identical on the live and
+    settled read paths, before the fee layer of #559 starts
+    ([#816](https://github.com/ZcashFoundation/zinder/issues/816)). Until
+    then the bundled fee views keep the inputs they have. Reopen if canonical
+    facts cannot express a fee rule the Explorer must serve.
+13. **Mempool event counts consume `IngestControl.MempoolEvents`.** The
+    materializer reads mempool events from the writer's control interface on
+    every topology. Until it does, the mempool event counts hold no rows and
+    stay unadvertised. Reopen if a topology cannot reach `IngestControl`.
 
 The mechanism, the bundled views, and the rebuild procedure are in
 [Materialized-view plane](../architecture/materialized-view-plane.md).
+
+## Planned contracts, not yet decided
+
+Each item states requirements the design reviews of
+[#790](https://github.com/ZcashFoundation/zinder/pull/790) established and the
+question its implementing pull request must answer. None of them is in force
+until that pull request decides it in its owning ADR: this one, or
+[ADR-0019](0019-explorer-plane.md) for paging continuity.
+
+- **Paged rollback and reconciliation
+  ([#812](https://github.com/ZcashFoundation/zinder/issues/812)).** Page a
+  rollback deeper than one batch with a durable phase handoff; give every
+  transition an exact target fence bound to one source fence that stays
+  admitted through publication; reconcile from view-local rows and undo to a
+  common ancestor within an explicit revert bound; recover expired cursors
+  from verified intervals; prune undo only against the published settled tip.
+  Open: which undo must be kept, and against which fence, when recovery runs
+  more than a reorg window ahead of the published settled tip.
+- **Reader publication and dependency admission
+  ([#813](https://github.com/ZcashFoundation/zinder/issues/813)).** Keep a
+  published fence separate from work in progress; admit each result by a
+  dependency domain defined independently of the rows found, including
+  absence and aggregate inputs; define scoped completeness once and use it for
+  `ServerInfo`, time windows, and whole-view capabilities. Open: whether the
+  absence proof comes from the query shape or from snapshot metadata.
+- **Tip-first coverage and scheduling
+  ([#814](https://github.com/ZcashFoundation/zinder/issues/814)).** Seed a
+  fixed boundary, its parent hash, and the tail's replay position from one
+  admitted fence after materializing that fence's visible tail; join
+  cumulative views at a verified settled fence; give live work positive, fair
+  service under an explicit budget. Open: whether history gets a reserved
+  quantum under sustained overload.
+- **Event-stream identity, gaps, and transfer
+  ([#815](https://github.com/ZcashFoundation/zinder/issues/815)).** Bind each
+  event-derived cursor to a durable stream identity from canonical storage,
+  record only nonempty gaps, and transfer rows only with their cursor and
+  coverage. Open: which component mints the identity and how both read
+  interfaces expose it.
+- **Canonical fee facts
+  ([#816](https://github.com/ZcashFoundation/zinder/issues/816)).** Exact,
+  extensible fee and value facts on both read paths, with the known-subset rule
+  for totals with unknown contributors. Open: whether older segments are
+  rebuilt or report unknown facts.
+- **Paging continuity across reorgs
+  ([#817](https://github.com/ZcashFoundation/zinder/issues/817)).** Keep
+  cursors valid across reorgs and appends that cannot change their results,
+  and reject a frozen tip replaced and restored between pages. Open:
+  settled-only scan scopes, retained per-revert affected heights, or both.
+
+## Conformance cases
+
+Each case names the durable state a crash or race leaves and what a reader
+observes in this layer.
+
+- **A reorg interrupted after its first batch.** The store holds the reverted
+  rows' removal, the first replacement heights, their undo, the views' states
+  at the surviving tip, and the transition record, all from one write; the
+  cursors still name the previous event. A reader sees the views trailing the
+  canonical tip on the target branch. A restart resumes at the next height
+  without reverting again, and the result equals a fresh store that applied
+  only the winning branch.
+- **A surviving tip replaced while stopped.** A second reorg replaces the
+  surviving tip and retention expires the old cursor. Replay stops with
+  `InterruptedTransitionReplaced` before any expired-cursor recovery, leaves
+  the record and cursors unchanged, and writes the replay-stop marker; the
+  Explorer reports view-backed methods as retryably unavailable and
+  unadvertises their capabilities.
+- **A rollback-phase record.** Replay stops with
+  `InterruptedRollbackUnsupported`, writes the replay-stop marker and no view
+  rows, and leaves the record and cursors unchanged; the Explorer reports
+  view-backed methods as retryably unavailable and unadvertises their
+  capabilities.
+- **An expired-cursor rebuild interrupted partway.** A synthetic transition
+  commits through block 105 toward target 110 and stops; 105 stays
+  canonical, the chain grows to 111, and the old cursor stays expired. The
+  restart's next transition is synthetic, starts at 106 without a revert,
+  does not match the record, and continues toward 111 with the record's
+  dirty height; the result equals a fresh store at 111.
+- **An append on a replaced branch.** The views hold A through 104, a
+  retained append names A105, and a reorg has replaced A104 and A105 before
+  the views apply either. Replay applies neither retained event, recovers
+  from canonical heights, and never writes the replacing branch's rows above
+  A's; the result equals a fresh store on the replacing branch.
+- **A reorg settled while the materializer was paused.** When the
+  replacement's blocks are readable at the admitted fence and the displaced
+  rows' undo is present, the views revert the displaced rows and equal a
+  fresh store on the winning branch. When a block cannot be read, the batch
+  writes nothing and replay retries; when undo is missing, replay fails
+  without writing (decision 8).
+- **A writer that is not following the tip.** No view rows are written until
+  `WriterStatus` reports `FOLLOWING_TIP`.
+
+## Evidence
+
+- Decision 1: judgment. A separate process gives view work its own crash and
+  readiness, at the cost of one more process per Explorer deployment; its own
+  memory limit and restart come only from a layout that gives it its own
+  service. Running two writers, or a canonical commit or wallet role that
+  waits on view state, reopens it.
+- Decision 2: judgment, not measured. The spent-output fallback's random-read
+  cost on Mainnet is measured by #559's performance gate; a failing gate
+  reopens it.
+- Decisions 6 to 8: judgment. A revert removes undo before replacement rows
+  exist, so only a record written with each batch tells a restart what it may
+  still revert, and a record resolved after new work is chosen can be
+  silently replaced. A restart that cannot derive its next work from the
+  record reopens them.
+- Decision 10: scheduling from the writer's phase rests on the evidence in
+  [ADR-0009](0009-ingest-lifecycle-and-construction.md).
+- Decision 11: judgment. The per-batch visibility matches what ingest-hosted
+  views exposed; a transition stopped on its record would otherwise expose a
+  partial branch indefinitely, so the stop marker withdraws it.
 
 ## Consequences
 
 - A new view implements apply and revert for one block, declares its schema,
   and adds one registry entry.
-- Replay cost per height stays one fact load, however many views exist.
-- Upgrading to a release that changes any view's schema, or adds or removes a
-  view, requires rebuilding the views on a fresh path. Canonical storage and
-  the wallet store are unaffected.
+- Replay cost per height stays one fact load per batch, however many views
+  it dispatches.
+- An Explorer deployment runs one more process. A materializer crash stops
+  neither canonical ingest nor wallet serving in any layout. Out-of-memory
+  containment and independent restarts hold only where the materializer runs
+  as its own service with its own limit; under a unified supervisor, an
+  ingest exit restarts the whole group, views included.
+- The materializer needs the writer's control endpoint for scheduling. When
+  that endpoint is down the views pause, and the Explorer keeps serving what
+  they hold.
+- Ingest's own historical passes no longer wait for view replay. They can run
+  while the materializer replays, sharing only the volume.
+- An interrupted transition whose branch canonical storage replaced needs an
+  operator rebuild until #812 lands.
+- Any view schema change rebuilds every view on a fresh path. Canonical
+  storage and the wallet store are unaffected; event-derived history older
+  than canonical event retention is lost.
 - A checkpoint-bootstrapped canonical store cannot host the views, because
   they need history from height 1.
-- An additive payload field is forward-only. Rolling back past it requires
-  rebuilding the affected views.
-- Ingest readiness does not wait for backfills. Clients see partial coverage
+- Explorer readiness does not wait for history. Clients see partial coverage
   in the response and must not read it as complete.
 
 ## Alternatives rejected
 
 - **Let each view load its own block data.** Replay cost would multiply by
   the number of views, and loading logic would drift.
-- **One version for the whole store.** A change to one view would invalidate
-  all of them.
-- **Migrate a mismatched store on open.** Open would gain migration
-  branches, while rebuilding from canonical history is already supported.
+- **One version for the whole store.** A mismatch could not name the view
+  that changed, and view schemas would drift from one shared number.
+- **Migrate a mismatched store on open, or add payload fields in place.** Open
+  would gain migration branches, and an older release could admit rows it
+  cannot read, while rebuilding from canonical history is already supported.
 - **Revert by re-reading the replaced block.** After a reorg, canonical
   storage returns the new block, not the one whose rows the view wrote.
-- **Infer completeness from a shared tip.** A shared tip cannot prove that
-  one view is contiguous or that its rows come from the same snapshot.
+- **Resume after the last written height alone, or replay a revert again.**
+  A committed revert has already consumed the undo it needs, and a later
+  transition can replace the record's branch.
+- **Keep the writer inside `zinder-ingest`.** View memory, crashes, and
+  restarts would stay coupled to the canonical writer, and ingest's
+  historical passes would keep waiting on view progress.
+- **Make the writer a mode of `zinder-explorer`.** Serving availability would
+  depend on writing, and two Explorer replicas would be two writers.
+- **Hold a canonical retention lease, as the projector does.** A lagging view
+  would hold canonical event retention for an optional workload.
+- **Reading outpoints from the wallet store.** The views would depend on a
+  store that another runtime owns, that may not exist, and that can lag or be
+  rebuilt independently.
+- **Unbounded read concurrency or larger batches during replay.** Neither
+  reduces the number of spent-output reads, and both let one replay step
+  saturate the volume that ingest and wallet serving share.
 
 ## Revision history
 
+- 2026-11-29. Decision 1 moves the writer into the `zinder-materializer`
+  process, scopes its RocksDB secondary and lock to that topology, and keeps
+  wallet serving independent of it, with isolation stated per deployment
+  layout. Decision 5 adds container format 2, the
+  locked fresh-store decision, and record versions. Decisions 6 to 9 define
+  the first layer's shared-replay scope, transition record, restart matching
+  by target fence and canonical membership, stop conditions, and undo
+  retention. Decision 10 gates all view work on the writer's phase, and
+  decision 11 states what readers see under the existing snapshot,
+  coverage, and cursor rules. Decisions 2, 12, and 13 settle the
+  spent-output fallback, the fee-fact prerequisite, and the mempool source.
+  Contracts later layers implement are tracked as planned contracts
+  (#812 to #817).
 - 2026-11-24. Decision 7 specifies the format 1 container and binary transparent transaction IDs.

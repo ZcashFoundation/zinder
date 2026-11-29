@@ -18,16 +18,17 @@ use zinder_bench::{
         RocksDbCanonicalReplayConfig, run_rocksdb_canonical_replay_storage,
     },
     capture::measure_fixture_blocks,
+    compact_block_range_output::{CompactBlockRangeOutputEvidence, compact_block_range_output},
     fixture::{
         FIXTURE_CONTRACT_IDENTITY, FIXTURE_FORMAT_VERSION, FixtureManifest, FixtureNodeSource,
         SubtreeRootSet, write_segment,
     },
     postgres_segmented::{
-        PostgresSegmentedConfig,
+        PostgresSegmentedConfig, RangeStreamingConfig,
         database::{close_postgres, connect_postgres},
         loader::{
-            BulkStreamConfig, PendingSealTransition, TipCommitPayload, WriterFenceHandle,
-            acquire_post_finalize_writer_term, execute_streaming_bulk_load,
+            BulkStreamConfig, PendingSealTransition, StreamingPrepareState, TipCommitPayload,
+            WriterFenceHandle, acquire_post_finalize_writer_term, execute_streaming_bulk_load,
             persist_sealed_tail_transition, persist_tip_block_in_txn,
             prepare_block_range_from_source,
         },
@@ -38,16 +39,19 @@ use zinder_bench::{
         schema::{BENCHMARK_LEASE_DURATION_MS, MAX_SETTLED_SEGMENT_BYTES},
         segment_builder::seal_settled_segments,
         tip_follow::{TipAdvanceTarget, TipFollowParameters, TipFollowState},
+        vacuum_build_and_renew_writer_term,
         wallet_projection::ProvisionalWalletProjection,
     },
+    range_streaming::{RANGE_STREAMING_WARM_CACHE_TREATMENT, RangeStreamingSummary},
     report::{
-        FixtureSummary, PostgresSegmentedReportInputs, PostgresSegmentedRuntimeEvidence,
+        BenchmarkReport, FixtureSummary, PostgresSegmentedReportInputs,
+        PostgresSegmentedRuntimeEvidence, PostgresSegmentedStreamingBaselineInput,
         build_postgres_segmented_storage_report,
     },
     rss::peak_rss,
 };
 use zinder_core::{
-    BlockHeight, Network, NetworkUpgradeActivations, UnixTimestampMillis,
+    BlockHeight, BlockHeightRange, Network, NetworkUpgradeActivations, UnixTimestampMillis,
     wire::encode_zinder_native_chain_name,
 };
 use zinder_source::SourceBlock;
@@ -59,11 +63,34 @@ use zinder_testkit::{
 
 use crate::common::regtest_activation_records;
 
+mod attach;
+
 const DATABASE_URL_ENV: &str = "ZINDER_TEST_POSTGRES_DATABASE_URL";
+/// Default PostgreSQL WAL segment size, which the CI servers keep.
+const WAL_SEGMENT_BYTES: u64 = 16 * 1024 * 1024;
 const READER_DATABASE_URL_ENV: &str = "ZINDER_TEST_POSTGRES_READER_DATABASE_URL";
+const POOLER_ADMIN_DATABASE_URL_ENV: &str = "ZINDER_TEST_POSTGRES_POOLER_ADMIN_DATABASE_URL";
+
+/// The pooler admin console URL of a pooled run, which confirms that its
+/// readers connect through `PgBouncer`.
+fn pooler_admin_url(reader_url: Option<&String>) -> Option<String> {
+    reader_url.and_then(|_| std::env::var(POOLER_ADMIN_DATABASE_URL_ENV).ok())
+}
 
 const REGTEST_BLOCK_1: &str =
     include_str!("../../../zinder-ingest/tests/fixtures/z3-regtest-block-1.json");
+/// Mainnet block whose transaction at index 3 is a fully shielded Sapling
+/// transfer: one spend, two outputs, and no transparent inputs.
+const SAPLING_TRANSFER_BLOCK: &str = include_str!(
+    "../../../zinder-ingest/tests/fixtures/zcash-mainnet-sapling-spend-block-419202.json"
+);
+const SAPLING_TRANSFER_INDEX: usize = 3;
+/// Offset of the first spend's nullifier in that version 4 transaction.
+///
+/// The header, version group, empty transparent counts, lock time, expiry,
+/// value balance, spend count, and the spend's value commitment and anchor
+/// come before it.
+const SAPLING_TRANSFER_NULLIFIER_OFFSET: usize = 4 + 4 + 1 + 1 + 4 + 4 + 8 + 1 + 32 + 32;
 const SERIALIZED_HEADER_PARENT_OFFSET: usize = 4;
 const SERIALIZED_HEADER_PARENT_END: usize = SERIALIZED_HEADER_PARENT_OFFSET + 32;
 const COINBASE_HEIGHT_OPCODE_OFFSET: usize = 1_534;
@@ -71,6 +98,30 @@ const SPEND_OUTPUT_VALUE_ZATS: u64 = 12_345;
 const SPEND_TARGET_HEIGHT: u32 = 120;
 
 fn write_segmented_regtest_fixture(block_count: u32) -> Result<TempDir> {
+    let ordered_blocks = regtest_chain_blocks(block_count, &[4, 9])?;
+    let fixture_dir = tempdir()?;
+    let activations = sample_regtest_upgrade_activations();
+    write_fixture_dir(fixture_dir.path(), &ordered_blocks, &activations)?;
+    Ok(fixture_dir)
+}
+
+/// Builds a linked synthetic Regtest chain from height 1; each block in
+/// `spend_heights` also spends the coinbase of the block below it.
+pub(super) fn regtest_chain_blocks(
+    block_count: u32,
+    spend_heights: &[u32],
+) -> Result<Vec<SourceBlock>> {
+    regtest_chain_blocks_with_sapling_transfers(block_count, spend_heights, &[])
+}
+
+/// Builds the chain [`regtest_chain_blocks`] builds; each block in
+/// `sapling_heights` also carries its own copy of the Mainnet Sapling
+/// transfer, adding two Sapling note commitments.
+pub(super) fn regtest_chain_blocks_with_sapling_transfers(
+    block_count: u32,
+    spend_heights: &[u32],
+    sapling_heights: &[u32],
+) -> Result<Vec<SourceBlock>> {
     let fixture: Value = serde_json::from_str(REGTEST_BLOCK_1)?;
     let raw_block_bytes = hex::decode(
         fixture
@@ -88,11 +139,14 @@ fn write_segmented_regtest_fixture(block_count: u32) -> Result<TempDir> {
             .copy_from_slice(&parent_hash.as_bytes());
         block_bytes[COINBASE_HEIGHT_OPCODE_OFFSET] =
             0x50_u8.saturating_add(u8::try_from(height_num)?);
-        if height_num == 4 || height_num == 9 {
+        if spend_heights.contains(&height_num) {
             let below = blocks_by_height
                 .get(&BlockHeight::new(height_num - 1))
                 .ok_or_else(|| eyre!("missing prior block for coinbase spend"))?;
             block_bytes = with_coinbase_spends(&block_bytes, below)?;
+        }
+        if sapling_heights.contains(&height_num) {
+            block_bytes = with_sapling_transfer(&block_bytes, height_num)?;
         }
         let height = BlockHeight::new(height_num);
         let block = SourceBlock::from_raw_block_bytes(Network::ZcashRegtest, height, block_bytes)?;
@@ -100,11 +154,7 @@ fn write_segmented_regtest_fixture(block_count: u32) -> Result<TempDir> {
         blocks_by_height.insert(height, block.clone());
         ordered_blocks.push(block);
     }
-
-    let fixture_dir = tempdir()?;
-    let activations = sample_regtest_upgrade_activations();
-    write_fixture_dir(fixture_dir.path(), &ordered_blocks, &activations)?;
-    Ok(fixture_dir)
+    Ok(ordered_blocks)
 }
 
 fn with_coinbase_spends(block_bytes: &[u8], below: &SourceBlock) -> Result<Vec<u8>> {
@@ -125,6 +175,34 @@ fn with_coinbase_spends(block_bytes: &[u8], below: &SourceBlock) -> Result<Vec<u
     Ok(block.zcash_serialize_to_vec()?)
 }
 
+/// Appends a copy of the Mainnet Sapling transfer whose nullifier is tagged
+/// with `height`, so every copy has its own transaction ID and nullifier.
+fn with_sapling_transfer(block_bytes: &[u8], height: u32) -> Result<Vec<u8>> {
+    let fixture: Value = serde_json::from_str(SAPLING_TRANSFER_BLOCK)?;
+    let source_block = Block::zcash_deserialize(
+        hex::decode(
+            fixture
+                .get("raw_block_hex")
+                .and_then(Value::as_str)
+                .ok_or_else(|| eyre!("Sapling fixture raw_block_hex must be a string"))?,
+        )?
+        .as_slice(),
+    )?;
+    let transfer = source_block
+        .transactions
+        .get(SAPLING_TRANSFER_INDEX)
+        .ok_or_else(|| eyre!("Sapling fixture lacks its shielded transfer"))?;
+    let mut transfer_bytes = transfer.zcash_serialize_to_vec()?;
+    let tag = transfer_bytes
+        .get_mut(SAPLING_TRANSFER_NULLIFIER_OFFSET..SAPLING_TRANSFER_NULLIFIER_OFFSET + 4)
+        .ok_or_else(|| eyre!("Sapling transfer is shorter than its first nullifier"))?;
+    tag.copy_from_slice(&height.to_le_bytes());
+    let tagged = Transaction::zcash_deserialize(transfer_bytes.as_slice())?;
+    let mut block = Block::zcash_deserialize(block_bytes)?;
+    block.transactions.push(Arc::new(tagged));
+    Ok(block.zcash_serialize_to_vec()?)
+}
+
 fn p2pkh_spend(spent: transaction::Hash, spent_value_zats: u64) -> Result<Transaction> {
     let key = TransparentTestKey::from_seed(&TRANSPARENT_BROADCAST_TEST_SEED)?;
     let recipient = key.scratch_recipient_address(1);
@@ -138,10 +216,19 @@ fn p2pkh_spend(spent: transaction::Hash, spent_value_zats: u64) -> Result<Transa
     Ok(Transaction::zcash_deserialize(bytes.as_slice())?)
 }
 
-fn write_fixture_dir(
+pub(super) fn write_fixture_dir(
     directory: &Path,
     blocks: &[SourceBlock],
     activations: &NetworkUpgradeActivations,
+) -> Result<()> {
+    write_fixture_dir_with_subtree_roots(directory, blocks, activations, SubtreeRootSet::default())
+}
+
+pub(super) fn write_fixture_dir_with_subtree_roots(
+    directory: &Path,
+    blocks: &[SourceBlock],
+    activations: &NetworkUpgradeActivations,
+    subtree_roots: SubtreeRootSet,
 ) -> Result<()> {
     let first = blocks.first().ok_or_else(|| eyre!("empty blocks"))?;
     let last = blocks.last().ok_or_else(|| eyre!("empty blocks"))?;
@@ -161,7 +248,7 @@ fn write_fixture_dir(
         tip_hash_hex: hex::encode(last.hash.as_bytes()),
         network_upgrade_activations: regtest_activation_records(),
         segments: vec![descriptor],
-        subtree_roots: SubtreeRootSet::default(),
+        subtree_roots,
     }
     .write(directory)?;
     Ok(())
@@ -197,6 +284,7 @@ async fn postgres_segmented_matches_rocksdb_digest_and_rejects_schema_reuse() ->
     let config = PostgresSegmentedConfig {
         fixture_directory: fixture_dir.path().to_path_buf(),
         database_url: database_url.clone(),
+        pooler_admin_database_url: pooler_admin_url(reader_url.as_ref()),
         reader_database_url: reader_url.clone(),
         schema_name: schema_name.clone(),
         reader_mode,
@@ -207,6 +295,12 @@ async fn postgres_segmented_matches_rocksdb_digest_and_rejects_schema_reuse() ->
         tip_follow_blocks: Some(6),
         concurrent_readers: 4,
         mempool_churn_txs_per_block: 4,
+        min_commit_samples_per_phase: 3,
+        range_streaming: None,
+        block_prepare_concurrency: NonZeroU32::MIN,
+        attach: None,
+        phase_log: None,
+        uncontended_database_url: None,
     };
 
     let run_started = UnixTimestampMillis::now().value();
@@ -266,6 +360,24 @@ fn assert_compact_segmented_run(
         seg_run.footprint.total_storage_bytes,
         seg_run.footprint.canonical_storage_bytes + seg_run.footprint.wallet_storage_bytes
     );
+    assert!(seg_run.preparation.commitment_tree_hashing);
+    assert_eq!(seg_run.preparation.timers.blocks, 12);
+    assert_eq!(
+        seg_run.footprint.total_storage_bytes_with_recovery_wal,
+        seg_run
+            .footprint
+            .recovery_wal_bytes
+            .map(|wal| seg_run.footprint.total_storage_bytes + wal)
+    );
+    // Recovery WAL counts whole segments, never the recycled ones `pg_wal` keeps.
+    assert!(
+        seg_run
+            .footprint
+            .recovery_wal_bytes
+            .is_some_and(|wal| wal > 0 && wal % WAL_SEGMENT_BYTES == 0)
+    );
+    assert!(seg_run.timings.wallet_copy_seconds <= seg_run.timings.bulk_copy_seconds);
+    assert!(seg_run.timings.wallet_finalize_seconds <= seg_run.timings.finalize_seconds);
 }
 
 async fn verify_compact_report_and_schema_reuse(ctx: CompactVerificationContext<'_>) -> Result<()> {
@@ -276,6 +388,9 @@ async fn verify_compact_report_and_schema_reuse(ctx: CompactVerificationContext<
         PostgresSegmentedReportInputs {
             run: ctx.seg_run,
             baseline: None,
+            streaming_baseline: None,
+            construction_stage_metrics: Vec::new(),
+            pooler_settings: None,
             runtime_evidence: PostgresSegmentedRuntimeEvidence {
                 database_image_reference: None,
                 pooler_image_reference: None,
@@ -293,6 +408,7 @@ async fn verify_compact_report_and_schema_reuse(ctx: CompactVerificationContext<
             run_started_at_unix_millis: ctx.run_started,
             run_completed_at_unix_millis: ctx.run_completed,
             runner_id: None,
+            runner_host: None,
             cpu_limit_cores: None,
             memory_limit_bytes: None,
             storage_class: None,
@@ -300,6 +416,7 @@ async fn verify_compact_report_and_schema_reuse(ctx: CompactVerificationContext<
         },
     );
     report.validate()?;
+    assert_report_validator_accepts(&report)?;
     let seg_report = report
         .postgres_segmented_storage()
         .ok_or_else(|| eyre!("expected segmented report variant"))?;
@@ -309,6 +426,12 @@ async fn verify_compact_report_and_schema_reuse(ctx: CompactVerificationContext<
             .tip_commit_latency_under_2s,
         Some(true)
     );
+    if ctx.config.pooler_admin_database_url.is_some() {
+        let contended_clients = seg_report
+            .pooled_reader_clients
+            .and_then(|clients| clients.contended_phase);
+        assert!(contended_clients >= Some(u64::from(ctx.config.concurrent_readers)));
+    }
 
     let database_url = ctx.config.database_url.clone();
     let reader_url = ctx.config.reader_database_url.clone();
@@ -363,6 +486,7 @@ async fn verify_tampered_live_segment_kind_rejected(
         .await?;
     assert!(updated > 0, "expected live tail transaction_location rows");
     assert_wallet_utxo_spent_and_live_counts(&conn.client, schema_name).await?;
+    assert_checkpoints_carry_frontiers(&conn.client, schema_name).await?;
     let tip_hash = zinder_core::wire::decode_internal_block_hash(
         hex::decode(&seg_report.validation.tip_hash_hex)?.as_slice(),
     )?;
@@ -392,6 +516,35 @@ async fn verify_tampered_live_segment_kind_rejected(
         err.to_string()
             .contains("transaction_location segment_kind mismatch"),
         "unexpected error: {err}"
+    );
+    Ok(())
+}
+
+/// Every tree-state checkpoint stores the Sapling frontier, and every
+/// tip-followed block carries a checkpoint, as the `RocksDB` tip path does.
+async fn assert_checkpoints_carry_frontiers(
+    client: &tokio_postgres::Client,
+    schema_name: &str,
+) -> Result<()> {
+    let row = client
+        .query_one(
+            &format!(
+                "SELECT
+                    COUNT(*)::BIGINT,
+                    COUNT(*) FILTER (WHERE sapling_frontier IS NOT NULL)::BIGINT,
+                    COUNT(*) FILTER (WHERE height > 6)::BIGINT
+                 FROM {schema_name}.tree_state_checkpoint"
+            ),
+            &[],
+        )
+        .await?;
+    let checkpoints = row.get::<_, i64>(0);
+    assert!(checkpoints > 0, "expected tree-state checkpoints");
+    assert_eq!(row.get::<_, i64>(1), checkpoints);
+    assert_eq!(
+        row.get::<_, i64>(2),
+        6,
+        "every tip-followed block checkpoints"
     );
     Ok(())
 }
@@ -427,6 +580,242 @@ async fn assert_wallet_utxo_spent_and_live_counts(
     Ok(())
 }
 
+/// Positions every fixture block once and returns the output evidence a
+/// correct engine must stream for `range`.
+async fn fixture_compact_block_oracle(
+    fixture_path: &Path,
+    range: BlockHeightRange,
+) -> Result<CompactBlockRangeOutputEvidence> {
+    let manifest = FixtureManifest::read(fixture_path)?;
+    let source = FixtureNodeSource::open(fixture_path, &manifest)?;
+    let mut prepare_state = StreamingPrepareState::new(
+        manifest.activations_typed()?,
+        false,
+        BlockHeight::new(manifest.from_height),
+    );
+    let prepared = prepare_block_range_from_source(
+        &source,
+        &mut prepare_state,
+        manifest.from_height,
+        manifest.to_height,
+    )
+    .await?;
+    let blocks: Vec<_> = prepared
+        .into_iter()
+        .filter(|block| block.height >= range.start && block.height <= range.end)
+        .map(|block| block.compact_block)
+        .collect();
+    let count = u32::try_from(blocks.len())?;
+    Ok(compact_block_range_output(&blocks, range, count)?)
+}
+
+/// Passes a report the Rust code produced through the campaign script's
+/// `--segmented-report` contract, so the Rust and `jq` contracts cannot drift.
+pub(super) fn assert_report_validator_accepts(report: &BenchmarkReport) -> Result<()> {
+    let report_file = tempfile::NamedTempFile::new()?;
+    serde_json::to_writer(report_file.as_file(), report)?;
+    let validator = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/validate-storage-benchmark-campaign.sh");
+    let output = std::process::Command::new("bash")
+        .arg(validator)
+        .arg("--segmented-report")
+        .arg(report_file.path())
+        .output()?;
+    if !output.status.success() {
+        return Err(eyre!(
+            "the segmented report validator rejected a produced report: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(())
+}
+
+/// Report inputs carrying no provenance, resource partition, or baseline.
+pub(super) fn bare_report_inputs(
+    run: zinder_bench::postgres_segmented::PostgresSegmentedRunReport,
+) -> PostgresSegmentedReportInputs {
+    PostgresSegmentedReportInputs {
+        run,
+        baseline: None,
+        streaming_baseline: None,
+        construction_stage_metrics: Vec::new(),
+        pooler_settings: None,
+        runtime_evidence: PostgresSegmentedRuntimeEvidence {
+            database_image_reference: None,
+            pooler_image_reference: None,
+            client_cpu_limit_cores: None,
+            client_memory_limit_bytes: None,
+            database_cpu_limit_cores: None,
+            database_memory_limit_bytes: None,
+            pooler_cpu_limit_cores: None,
+            pooler_memory_limit_bytes: None,
+        },
+        benchmark_client_peak_rss: peak_rss(),
+        software_revision: None,
+        trial_id: None,
+        fixture_cache_policy: None,
+        run_started_at_unix_millis: UnixTimestampMillis::now().value(),
+        run_completed_at_unix_millis: UnixTimestampMillis::now().value(),
+        runner_id: None,
+        runner_host: None,
+        cpu_limit_cores: None,
+        memory_limit_bytes: None,
+        storage_class: None,
+        image_reference: None,
+    }
+}
+
+/// A warm `RocksDB` baseline over the same range that streamed half as fast.
+fn half_rate_streaming_baseline(
+    fixture_summary: &FixtureSummary,
+    streamed: &RangeStreamingSummary,
+    oracle: CompactBlockRangeOutputEvidence,
+) -> PostgresSegmentedStreamingBaselineInput {
+    PostgresSegmentedStreamingBaselineInput {
+        fixture_manifest_sha256: fixture_summary.digest_sha256.clone(),
+        full_blocks: false,
+        start_height: streamed.start_height,
+        end_height: streamed.end_height,
+        reader_count: streamed.reader_count,
+        chunk_blocks: streamed.chunk_blocks,
+        per_reader_blocks_per_second_mean: streamed.per_reader_blocks_per_second_mean / 2.0,
+        page_cache_eviction: "not-requested".to_owned(),
+        per_reader_bytes_per_second_mean: streamed.per_reader_bytes_per_second_mean / 2.0,
+        output_block_count: oracle.block_count,
+        output_digest_sha256: oracle.digest_sha256,
+        cache_treatment: RANGE_STREAMING_WARM_CACHE_TREATMENT.to_owned(),
+        cpu_limit_cores: None,
+        memory_limit_bytes: None,
+        report_sha256: "66".repeat(32),
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh disposable PostgreSQL database"]
+async fn postgres_segmented_streams_a_contiguous_range_matching_the_fixture_oracle() -> Result<()> {
+    let database_url = std::env::var(DATABASE_URL_ENV)
+        .map_err(|_| eyre!("set {DATABASE_URL_ENV} to a fresh disposable database"))?;
+    let reader_url = std::env::var(READER_DATABASE_URL_ENV).ok();
+    let reader_mode = if reader_url.is_some() {
+        ReaderConnectionMode::PgbouncerTransaction
+    } else {
+        ReaderConnectionMode::Direct
+    };
+    let fixture_dir = write_segmented_regtest_fixture(12)?;
+    let streaming = RangeStreamingConfig {
+        start_height: BlockHeight::new(2),
+        reader_count: NonZeroU32::new(3).ok_or_else(|| eyre!("three readers"))?,
+        chunk_blocks: NonZeroU32::new(4).ok_or_else(|| eyre!("four-block chunks"))?,
+        pre_read: true,
+    };
+    let run = run_postgres_segmented_benchmark(PostgresSegmentedConfig {
+        fixture_directory: fixture_dir.path().to_path_buf(),
+        database_url,
+        pooler_admin_database_url: pooler_admin_url(reader_url.as_ref()),
+        reader_database_url: reader_url,
+        schema_name: "zinder_bench_seg_stream".to_owned(),
+        reader_mode,
+        full_blocks: false,
+        max_segment_bytes: MAX_SETTLED_SEGMENT_BYTES,
+        settled_segment_blocks: 3,
+        live_tail_max_blocks: 3,
+        tip_follow_blocks: Some(0),
+        concurrent_readers: 0,
+        mempool_churn_txs_per_block: 0,
+        min_commit_samples_per_phase: 1,
+        range_streaming: Some(streaming),
+        block_prepare_concurrency: NonZeroU32::MIN,
+        attach: None,
+        phase_log: None,
+        uncontended_database_url: None,
+    })
+    .await?;
+    assert!(
+        run.writer_state_released.is_some(),
+        "the run must release its writer session before streaming"
+    );
+    let streamed = run
+        .range_streaming
+        .clone()
+        .ok_or_else(|| eyre!("streaming summary must be present"))?;
+    let range = BlockHeightRange::inclusive(BlockHeight::new(2), BlockHeight::new(12));
+    let oracle = fixture_compact_block_oracle(fixture_dir.path(), range).await?;
+    assert_eq!(streamed.output, oracle);
+    assert_eq!(streamed.readers.len(), 3);
+    assert!(
+        streamed
+            .readers
+            .iter()
+            .all(|reader| reader.fetched_bytes > 0)
+    );
+    assert_eq!(streamed.chunk_latencies_ms.sample_count, 9);
+
+    let manifest = FixtureManifest::read(fixture_dir.path())?;
+    let fixture_summary = FixtureSummary::try_from(&manifest)?;
+    let mut inputs = bare_report_inputs(run);
+    inputs.streaming_baseline = Some(half_rate_streaming_baseline(
+        &fixture_summary,
+        &streamed,
+        oracle,
+    ));
+    let report = build_postgres_segmented_storage_report(fixture_summary, inputs);
+    report.validate()?;
+    assert_report_validator_accepts(&report)?;
+    let gate = &report
+        .postgres_segmented_storage()
+        .ok_or_else(|| eyre!("expected segmented report variant"))?
+        .adr0004_gate_evaluation;
+    assert_eq!(gate.streaming_output_digest_matches_rocksdb, Some(true));
+    assert_eq!(gate.streaming_throughput_gate_passed, Some(true));
+    assert!(
+        gate.streaming_throughput_ratio_vs_rocksdb
+            .is_some_and(|ratio| (ratio - 2.0).abs() < 1e-9)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh disposable PostgreSQL database"]
+async fn postgres_segmented_refuses_a_direct_reader_url_labelled_pooled() -> Result<()> {
+    let database_url = std::env::var(DATABASE_URL_ENV)
+        .map_err(|_| eyre!("set {DATABASE_URL_ENV} to a fresh disposable database"))?;
+    let Ok(admin_url) = std::env::var(POOLER_ADMIN_DATABASE_URL_ENV) else {
+        return Ok(());
+    };
+    let fixture_dir = write_segmented_regtest_fixture(8)?;
+    let refused = run_postgres_segmented_benchmark(PostgresSegmentedConfig {
+        fixture_directory: fixture_dir.path().to_path_buf(),
+        reader_database_url: Some(database_url.clone()),
+        database_url,
+        pooler_admin_database_url: Some(admin_url),
+        schema_name: "zinder_bench_seg_mislabelled".to_owned(),
+        reader_mode: ReaderConnectionMode::PgbouncerTransaction,
+        full_blocks: false,
+        max_segment_bytes: MAX_SETTLED_SEGMENT_BYTES,
+        settled_segment_blocks: 3,
+        live_tail_max_blocks: 3,
+        tip_follow_blocks: Some(4),
+        concurrent_readers: 2,
+        mempool_churn_txs_per_block: 2,
+        min_commit_samples_per_phase: 2,
+        range_streaming: None,
+        block_prepare_concurrency: NonZeroU32::MIN,
+        attach: None,
+        phase_log: None,
+        uncontended_database_url: None,
+    })
+    .await
+    .err()
+    .ok_or_else(|| eyre!("a direct reader URL labelled pooled must be refused"))?;
+    assert!(
+        refused
+            .to_string()
+            .contains("does not go through the pooler"),
+        "{refused}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires a fresh disposable PostgreSQL database"]
 async fn postgres_segmented_full_blocks_verifies_raw_block_segments() -> Result<()> {
@@ -438,6 +827,7 @@ async fn postgres_segmented_full_blocks_verifies_raw_block_segments() -> Result<
         fixture_directory: fixture_dir.path().to_path_buf(),
         database_url,
         reader_database_url: None,
+        pooler_admin_database_url: None,
         schema_name: "zinder_bench_seg_full".to_owned(),
         reader_mode: ReaderConnectionMode::Direct,
         full_blocks: true,
@@ -447,6 +837,12 @@ async fn postgres_segmented_full_blocks_verifies_raw_block_segments() -> Result<
         tip_follow_blocks: Some(4),
         concurrent_readers: 2,
         mempool_churn_txs_per_block: 2,
+        min_commit_samples_per_phase: 2,
+        range_streaming: None,
+        block_prepare_concurrency: NonZeroU32::MIN,
+        attach: None,
+        phase_log: None,
+        uncontended_database_url: None,
     })
     .await?;
 
@@ -461,6 +857,9 @@ async fn postgres_segmented_full_blocks_verifies_raw_block_segments() -> Result<
         PostgresSegmentedReportInputs {
             run: run_report,
             baseline: None,
+            streaming_baseline: None,
+            construction_stage_metrics: Vec::new(),
+            pooler_settings: None,
             runtime_evidence: PostgresSegmentedRuntimeEvidence {
                 database_image_reference: None,
                 pooler_image_reference: None,
@@ -478,6 +877,7 @@ async fn postgres_segmented_full_blocks_verifies_raw_block_segments() -> Result<
             run_started_at_unix_millis: UnixTimestampMillis::now().value(),
             run_completed_at_unix_millis: UnixTimestampMillis::now().value(),
             runner_id: None,
+            runner_host: None,
             cpu_limit_cores: None,
             memory_limit_bytes: None,
             storage_class: None,
@@ -516,6 +916,11 @@ async fn postgres_segmented_renews_lease_after_long_build_and_fences_settlement(
             seed_lease_duration_ms: 1,
             post_finalize_lease_duration_ms: BENCHMARK_LEASE_DURATION_MS,
         },
+        StreamingPrepareState::new(
+            manifest.activations_typed()?,
+            false,
+            BlockHeight::new(manifest.from_height),
+        ),
         &mut wallet_projection,
     )
     .await?;
@@ -539,7 +944,6 @@ async fn postgres_segmented_renews_lease_after_long_build_and_fences_settlement(
             network: Network::ZcashRegtest,
             schema_name: schema.to_owned(),
             fence,
-            first_height: BlockHeight::new(1),
             full_blocks: false,
             max_segment_bytes: MAX_SETTLED_SEGMENT_BYTES,
             settled_segment_blocks: 3,
@@ -554,16 +958,234 @@ async fn postgres_segmented_renews_lease_after_long_build_and_fences_settlement(
         prepare_state: &mut bulk.prepare_state,
         wallet_projection: &mut wallet_projection,
     };
-    let latencies = tip_state
+    let phase = tip_state
         .advance_height_range(&mut conn.client, &mut target, Some((7, 8)))
         .await?;
-    assert_eq!(latencies.sample_count, 2);
+    assert_commits_timed_by_height(&phase, &[7, 8]);
 
     verify_expired_tip_rejection(&mut conn.client, schema, fence, &mut target).await?;
     verify_settlement_fence_rejections(&mut conn.client, schema, fence, &tail_for_seal_test)
         .await?;
     close_postgres(conn).await?;
     Ok(())
+}
+
+/// A direct build run of `fixture` that follows no tip blocks.
+fn direct_build_config(
+    fixture: &Path,
+    database_url: String,
+    schema: &str,
+) -> PostgresSegmentedConfig {
+    PostgresSegmentedConfig {
+        fixture_directory: fixture.to_path_buf(),
+        database_url,
+        reader_database_url: None,
+        pooler_admin_database_url: None,
+        schema_name: schema.to_owned(),
+        reader_mode: ReaderConnectionMode::Direct,
+        full_blocks: false,
+        max_segment_bytes: MAX_SETTLED_SEGMENT_BYTES,
+        settled_segment_blocks: 3,
+        live_tail_max_blocks: 3,
+        tip_follow_blocks: Some(0),
+        concurrent_readers: 0,
+        mempool_churn_txs_per_block: 0,
+        min_commit_samples_per_phase: 1,
+        range_streaming: None,
+        block_prepare_concurrency: NonZeroU32::MIN,
+        attach: None,
+        phase_log: None,
+        uncontended_database_url: None,
+    }
+}
+
+/// `url` with its user and password replaced, or `None` when it names none.
+fn with_role(url: &str, user: &str, password: &str) -> Option<String> {
+    let host_start = url.find("://")? + 3;
+    let at = host_start + url[host_start..].find('@')?;
+    Some(format!(
+        "{}{user}:{password}{}",
+        &url[..host_start],
+        &url[at..]
+    ))
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh disposable PostgreSQL database"]
+async fn postgres_segmented_refuses_a_role_without_the_measuring_privileges() -> Result<()> {
+    let database_url = std::env::var(DATABASE_URL_ENV)
+        .map_err(|_| eyre!("set {DATABASE_URL_ENV} to a fresh disposable database"))?;
+    let database: tokio_postgres::Config = database_url.parse()?;
+    let role = format!(
+        "{}_unprivileged",
+        database.get_dbname().unwrap_or("zinder_bench")
+    );
+    let password = "zinder_bench_unprivileged_local_only";
+    let Some(role_url) = with_role(&database_url, &role, password) else {
+        return Ok(());
+    };
+    let admin = connect_postgres(&database_url, "creating an unprivileged role").await?;
+    admin
+        .client
+        .batch_execute(&format!(
+            "DROP ROLE IF EXISTS {role}; CREATE ROLE {role} LOGIN PASSWORD '{password}'"
+        ))
+        .await?;
+    let schema = "zinder_bench_seg_unprivileged";
+    let fixture_dir = write_segmented_regtest_fixture(10)?;
+    let config = direct_build_config(fixture_dir.path(), role_url.clone(), schema);
+    let unmonitored = run_postgres_segmented_benchmark(config.clone()).await.err();
+
+    admin
+        .client
+        .batch_execute(&format!("GRANT pg_monitor TO {role}"))
+        .await?;
+    let replayed = PostgresSegmentedConfig {
+        attach: Some(zinder_bench::postgres_segmented::attach::AttachConfig {
+            build_fixture_directory: fixture_dir.path().to_path_buf(),
+        }),
+        tip_follow_blocks: None,
+        uncontended_database_url: Some(role_url),
+        ..config
+    };
+    let uncheckpointed = run_postgres_segmented_benchmark(replayed).await.err();
+    let schema_created: bool = admin
+        .client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1)",
+            &[&schema],
+        )
+        .await?
+        .get(0);
+    admin
+        .client
+        .batch_execute(&format!("REVOKE pg_monitor FROM {role}; DROP ROLE {role}"))
+        .await?;
+    close_postgres(admin).await?;
+
+    let unmonitored =
+        unmonitored.ok_or_else(|| eyre!("a role without pg_monitor must be refused"))?;
+    assert!(
+        unmonitored.to_string().contains("pg_monitor"),
+        "{unmonitored}"
+    );
+    let uncheckpointed = uncheckpointed
+        .ok_or_else(|| eyre!("a replayed layout without pg_checkpoint must be refused"))?;
+    assert!(
+        uncheckpointed.to_string().contains("pg_checkpoint"),
+        "{uncheckpointed}"
+    );
+    assert!(!schema_created, "the refused runs must not build anything");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh disposable PostgreSQL database"]
+async fn postgres_segmented_renews_the_writer_term_after_post_build_maintenance() -> Result<()> {
+    let database_url = std::env::var(DATABASE_URL_ENV)
+        .map_err(|_| eyre!("set {DATABASE_URL_ENV} to a fresh disposable database"))?;
+    let fixture_dir = write_segmented_regtest_fixture(10)?;
+    let manifest = FixtureManifest::read(fixture_dir.path())?;
+    let manifest_sha256 = manifest.digest_sha256()?;
+    let source = FixtureNodeSource::open(fixture_dir.path(), &manifest)?;
+    let schema = "zinder_bench_seg_maintenance_lease";
+
+    let mut conn = connect_postgres(&database_url, "connect maintenance lease test").await?;
+    let mut wallet_projection = ProvisionalWalletProjection::new();
+    // The build grants a lease shorter than any maintenance, as a long
+    // VACUUM and CHECKPOINT outlast the real 30-second lease.
+    let mut bulk = execute_streaming_bulk_load(
+        &mut conn.client,
+        &source,
+        &BulkStreamConfig {
+            manifest: &manifest,
+            manifest_sha256: &manifest_sha256,
+            schema_name: schema,
+            full_blocks: false,
+            max_segment_bytes: MAX_SETTLED_SEGMENT_BYTES,
+            settled_segment_blocks: 3,
+            live_tail_max_blocks: 3,
+            bulk_block_count: 6,
+            seed_lease_duration_ms: 1,
+            post_finalize_lease_duration_ms: 1,
+        },
+        StreamingPrepareState::new(
+            manifest.activations_typed()?,
+            false,
+            BlockHeight::new(manifest.from_height),
+        ),
+        &mut wallet_projection,
+    )
+    .await?;
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let lease_expired: bool = conn
+        .client
+        .query_one(
+            &format!(
+                "SELECT lease_expires_at <= clock_timestamp() FROM {schema}.canonical_writer_fence WHERE singleton"
+            ),
+            &[],
+        )
+        .await?
+        .get(0);
+    assert!(lease_expired, "the build's 1 ms lease must have expired");
+    let (_, renewed_epoch) =
+        vacuum_build_and_renew_writer_term(&conn.client, schema, bulk.writer_epoch).await?;
+    assert_eq!(renewed_epoch, bulk.writer_epoch + 1);
+
+    let mut tip_state = TipFollowState::new(
+        TipFollowParameters {
+            network: Network::ZcashRegtest,
+            schema_name: schema.to_owned(),
+            fence: WriterFenceHandle {
+                writer_epoch: renewed_epoch,
+                lease_duration_ms: BENCHMARK_LEASE_DURATION_MS,
+            },
+            full_blocks: false,
+            max_segment_bytes: MAX_SETTLED_SEGMENT_BYTES,
+            settled_segment_blocks: 3,
+            live_tail_max_blocks: 3,
+            mempool_churn_txs_per_block: 1,
+        },
+        std::mem::take(&mut bulk.initial_tail),
+        bulk.initial_max_segment_bytes,
+    );
+    let mut target = TipAdvanceTarget {
+        source: &source,
+        prepare_state: &mut bulk.prepare_state,
+        wallet_projection: &mut wallet_projection,
+    };
+    let phase = tip_state
+        .advance_height_range(&mut conn.client, &mut target, Some((7, 8)))
+        .await?;
+    assert_commits_timed_by_height(&phase, &[7, 8]);
+    close_postgres(conn).await?;
+    Ok(())
+}
+
+/// Every commit of the phase appears once, in height order, with operation
+/// times that fit inside its total.
+fn assert_commits_timed_by_height(
+    phase: &zinder_bench::postgres_segmented::tip_follow::TipPhaseCommits,
+    heights: &[u32],
+) {
+    assert_eq!(
+        phase.latencies_ms.sample_count,
+        u64::try_from(heights.len()).unwrap_or(u64::MAX)
+    );
+    assert_eq!(
+        phase
+            .commits
+            .iter()
+            .map(|commit| commit.height)
+            .collect::<Vec<_>>(),
+        heights
+    );
+    assert!(phase.commits.iter().all(|commit| {
+        commit.block_transaction_ms > 0.0
+            && commit.block_transaction_ms <= commit.total_ms
+            && commit.seal_write_ms <= commit.block_transaction_ms
+    }));
 }
 
 async fn assert_initial_segment_kind_classification(
@@ -629,7 +1251,6 @@ async fn verify_expired_tip_rejection(
         &TipCommitPayload {
             fence,
             full_blocks: false,
-            first_height: BlockHeight::new(1),
             block: block_9,
             wallet_delta: &staged_wallet.delta,
             evicted_mempool_txids: &[],
@@ -661,8 +1282,12 @@ async fn verify_settlement_fence_rejections(
     let last_sealed = tail_slice
         .last()
         .ok_or_else(|| eyre!("missing tail slice"))?;
+    let first_sealed = tail_slice
+        .first()
+        .ok_or_else(|| eyre!("missing tail slice"))?;
     let pending_seal = PendingSealTransition {
         bundles: sealed_out.bundles,
+        first_sealed_height: first_sealed.height,
         settled_height: last_sealed.height,
         settled_hash: last_sealed.block_hash,
         settled_prev: last_sealed.previous_block_hash,

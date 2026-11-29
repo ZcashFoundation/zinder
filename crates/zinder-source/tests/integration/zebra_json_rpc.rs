@@ -1451,8 +1451,14 @@ async fn storage_mode_separates_reported_modes_from_a_failed_call() -> eyre::Res
             Some(NodeStorageMode::Archive),
         ),
         (
+            RpcReply::result(json!({"blocks": 10, "pruned": true, "pruneheight": 4})),
+            Some(NodeStorageMode::Pruned {
+                earliest_retained_height: BlockHeight::new(4),
+            }),
+        ),
+        (
             RpcReply::result(json!({"blocks": 10, "pruned": true})),
-            Some(NodeStorageMode::Pruned),
+            Some(NodeStorageMode::PrunedHorizonUnverifiable),
         ),
         (
             RpcReply::result(json!({"blocks": 10})),
@@ -1471,6 +1477,90 @@ async fn storage_mode_separates_reported_modes_from_a_failed_call() -> eyre::Res
                 Err(SourceError::NodeUnavailable { .. })
             )),
         }
+    }
+    Ok(())
+}
+
+/// A pruned node's horizon is verified only at or below its reported tip.
+///
+/// The horizon must be an unsigned height. Zero, the horizon of an archive
+/// that just enabled pruning, and a horizon equal to the tip are accepted;
+/// every other value leaves the horizon unverifiable.
+#[tokio::test]
+async fn pruned_storage_mode_verifies_its_horizon_against_the_reported_tip() -> eyre::Result<()> {
+    let verified = |height| {
+        Some(NodeStorageMode::Pruned {
+            earliest_retained_height: BlockHeight::new(height),
+        })
+    };
+    let unverifiable = Some(NodeStorageMode::PrunedHorizonUnverifiable);
+    for (blockchain_info, expected) in [
+        (
+            json!({"blocks": 2_050, "pruned": true, "pruneheight": 0}),
+            verified(0),
+        ),
+        (
+            json!({"blocks": 2_050, "pruned": true, "pruneheight": 50}),
+            verified(50),
+        ),
+        (
+            json!({"blocks": 2_050, "pruned": true, "pruneheight": 2_050}),
+            verified(2_050),
+        ),
+        (
+            json!({"blocks": 2_050, "pruned": true, "pruneheight": 2_051}),
+            unverifiable,
+        ),
+        (
+            json!({"blocks": 2_050, "pruned": true, "pruneheight": null}),
+            unverifiable,
+        ),
+        (
+            json!({"blocks": 2_050, "pruned": true, "pruneheight": -1}),
+            unverifiable,
+        ),
+        (
+            json!({"blocks": 2_050, "pruned": true, "pruneheight": 50.5}),
+            unverifiable,
+        ),
+        (
+            json!({"blocks": 2_050, "pruned": true, "pruneheight": "50"}),
+            unverifiable,
+        ),
+        (
+            json!({"blocks": 2_050, "pruned": true, "pruneheight": 4_294_967_296_u64}),
+            unverifiable,
+        ),
+        (json!({"pruned": true, "pruneheight": 50}), unverifiable),
+        (
+            json!({"blocks": 2_050, "pruned": false}),
+            Some(NodeStorageMode::Archive),
+        ),
+        (
+            json!({"blocks": 2_050, "pruned": false, "pruneheight": null}),
+            Some(NodeStorageMode::Archive),
+        ),
+        // An archive report carries no horizon, so one beside `pruned: false`
+        // contradicts it, well-formed or not.
+        (
+            json!({"blocks": 2_050, "pruned": false, "pruneheight": 850}),
+            unverifiable,
+        ),
+        (
+            json!({"blocks": 2_050, "pruned": false, "pruneheight": "850"}),
+            unverifiable,
+        ),
+    ] {
+        let server = JsonRpcTestServer::start([
+            method("getblockchaininfo").reply(RpcReply::result(blockchain_info.clone()))
+        ])?;
+        let source = regtest_source(&server)?;
+
+        assert_eq!(
+            Some(source.fetch_storage_mode().await?),
+            expected,
+            "{blockchain_info}"
+        );
     }
     Ok(())
 }
@@ -1499,7 +1589,7 @@ async fn probe_capabilities_skips_storage_call_when_getblockchaininfo_is_not_adv
     Ok(())
 }
 
-/// `zakura_state::HistoricalTreeUnavailable` as Zakura v1.8.6 renders it.
+/// `zakura_state::HistoricalTreeUnavailable` as Zakura v1.9.0 renders it.
 const ZAKURA_FAST_SYNCED_TREE_STATE_MESSAGE: &str = "historical note commitment tree at Height(1000000) is unavailable: this node was fast-synced with verified commitment trees, so per-height trees below the last checkpoint Height(3418406) were never written";
 
 /// `zakura_state::HistoricalSubtreeUnavailable` with the `NotStored` reason.

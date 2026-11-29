@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio_postgres::Client;
 use zinder_core::{BlockHeight, Network};
@@ -14,58 +15,13 @@ use crate::fixture::FixtureNodeSource;
 
 use super::database::{candidate_error, postgres_error, u32_to_i64, usize_to_i64};
 use super::loader::{
-    PendingSealTransition, StreamingPrepareState, TipCommitPayload, WriterFenceHandle,
+    PendingSealTransition, StreamingPrepareState, TipCommitPayload, WriterFenceHandle, byte_slices,
     persist_tip_block_in_txn,
 };
 use super::segment_builder::{PreparedSegmentedBlock, seal_settled_segments};
 use super::wallet_projection::ProvisionalWalletProjection;
 
-/// Nearest-rank latency percentiles in milliseconds (`p50`, `p95`, `p99`, `max`).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct LatencyPercentilesMillis {
-    /// Number of observations included.
-    pub sample_count: u64,
-    /// Median latency (`p50`).
-    pub p50_ms: f64,
-    /// 95th-percentile latency (`p95`).
-    pub p95_ms: f64,
-    /// 99th-percentile latency (`p99`).
-    pub p99_ms: f64,
-    /// Maximum observed latency (`max`).
-    pub max_ms: f64,
-}
-
-impl LatencyPercentilesMillis {
-    /// Computes deterministic nearest-rank percentiles over millisecond samples.
-    #[must_use]
-    pub fn from_samples(raw_samples: &[f64]) -> Self {
-        if raw_samples.is_empty() {
-            return Self::default();
-        }
-        let mut sorted = raw_samples.to_vec();
-        sorted.sort_by(f64::total_cmp);
-        let sample_count = u64::try_from(sorted.len()).unwrap_or(u64::MAX);
-        Self {
-            sample_count,
-            p50_ms: nearest_rank(&sorted, 50),
-            p95_ms: nearest_rank(&sorted, 95),
-            p99_ms: nearest_rank(&sorted, 99),
-            max_ms: sorted.last().copied().unwrap_or(0.0),
-        }
-    }
-}
-
-fn nearest_rank(sorted: &[f64], percentile: usize) -> f64 {
-    let len = sorted.len();
-    if len == 0 {
-        return 0.0;
-    }
-    let idx = (len.saturating_mul(percentile))
-        .div_ceil(100)
-        .saturating_sub(1)
-        .min(len - 1);
-    sorted[idx]
-}
+pub use crate::latency::LatencyPercentilesMillis;
 
 /// Configuration constructing [`TipFollowState`].
 pub struct TipFollowParameters {
@@ -75,8 +31,6 @@ pub struct TipFollowParameters {
     pub schema_name: String,
     /// Active fenced writer term verified on every tip commit.
     pub fence: WriterFenceHandle,
-    /// First block height of the benchmark chain.
-    pub first_height: BlockHeight,
     /// Whether `ZSBLKB01` / `raw_block_bytes` retention is enabled.
     pub full_blocks: bool,
     /// Settled segment byte upper bound.
@@ -99,13 +53,72 @@ pub struct TipAdvanceTarget<'a> {
     pub wallet_projection: &'a mut ProvisionalWalletProjection,
 }
 
+/// Commits that rank slowest in each phase's report summary.
+pub const SLOWEST_COMMITS_REPORTED: usize = 5;
+
+/// Time one tip commit spent in each operation, in milliseconds.
+///
+/// `total_ms` runs from the mempool admission to the end of the post-commit
+/// bookkeeping, so it is at least the sum of the four operations before
+/// `seal_write_ms`; `seal_write_ms` is the part of `block_transaction_ms`
+/// spent writing a seal.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TipCommitTiming {
+    /// Height of the committed block.
+    pub height: u32,
+    /// Whole commit, the gated sample.
+    pub total_ms: f64,
+    /// Synthetic mempool admission, in its own transaction before the block.
+    pub mempool_admission_ms: f64,
+    /// Wallet delta staging and mined-eviction planning, in the client.
+    pub wallet_staging_ms: f64,
+    /// Building the settled segments of a seal, in the client; zero without a seal.
+    pub seal_preparation_ms: f64,
+    /// The block transaction, from `BEGIN` through `COMMIT`.
+    pub block_transaction_ms: f64,
+    /// Seal statements inside the block transaction; zero without a seal.
+    pub seal_write_ms: f64,
+    /// Whether this commit sealed live-tail blocks into settled segments.
+    pub sealed: bool,
+}
+
+/// Every commit of one tip-follow phase and their latency percentiles.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TipPhaseCommits {
+    /// Nearest-rank percentiles of `total_ms`.
+    pub latencies_ms: LatencyPercentilesMillis,
+    /// Commits in height order.
+    pub commits: Vec<TipCommitTiming>,
+}
+
+impl TipPhaseCommits {
+    /// Summarizes `commits`, given in height order.
+    #[must_use]
+    pub fn from_commits(commits: Vec<TipCommitTiming>) -> Self {
+        let samples: Vec<f64> = commits.iter().map(|commit| commit.total_ms).collect();
+        Self {
+            latencies_ms: LatencyPercentilesMillis::from_samples(&samples),
+            commits,
+        }
+    }
+
+    /// The [`SLOWEST_COMMITS_REPORTED`] slowest commits, slowest first.
+    #[must_use]
+    pub fn slowest(&self) -> Vec<TipCommitTiming> {
+        let mut ranked = self.commits.clone();
+        ranked.sort_by(|left, right| right.total_ms.total_cmp(&left.total_ms));
+        ranked.truncate(SLOWEST_COMMITS_REPORTED);
+        ranked
+    }
+}
+
 /// Accumulated tip-follow outcome returned at end of both tip-follow phases.
 #[derive(Clone, Debug)]
 pub struct TipFollowRunMetrics {
-    /// Latency percentiles across uncontended tip commits.
-    pub uncontended_commit_latencies_ms: LatencyPercentilesMillis,
-    /// Latency percentiles across reader-contended tip commits.
-    pub contended_commit_latencies_ms: LatencyPercentilesMillis,
+    /// Commits and latency percentiles of the uncontended phase.
+    pub uncontended: TipPhaseCommits,
+    /// Commits and latency percentiles of the reader-contended phase.
+    pub contended: TipPhaseCommits,
     /// Count of runtime tail-to-settled segment transitions executed.
     pub tail_seal_transitions: u64,
     /// Count of mempool admit operations executed.
@@ -121,7 +134,6 @@ pub struct TipFollowState {
     network: Network,
     schema_name: String,
     fence: WriterFenceHandle,
-    first_height: BlockHeight,
     full_blocks: bool,
     max_segment_bytes: u64,
     settled_segment_blocks: u32,
@@ -149,7 +161,6 @@ impl TipFollowState {
             network: params.network,
             schema_name: params.schema_name,
             fence: params.fence,
-            first_height: params.first_height,
             full_blocks: params.full_blocks,
             max_segment_bytes: params.max_segment_bytes,
             settled_segment_blocks: params.settled_segment_blocks,
@@ -173,15 +184,15 @@ impl TipFollowState {
         client: &mut Client,
         target: &mut TipAdvanceTarget<'_>,
         height_range: Option<(u32, u32)>,
-    ) -> Result<LatencyPercentilesMillis, BenchError> {
+    ) -> Result<TipPhaseCommits, BenchError> {
         let Some((start_h, end_h)) = height_range else {
-            return Ok(LatencyPercentilesMillis::default());
+            return Ok(TipPhaseCommits::default());
         };
         if start_h > end_h {
-            return Ok(LatencyPercentilesMillis::default());
+            return Ok(TipPhaseCommits::default());
         }
         let block_span = usize::try_from(end_h - start_h + 1).unwrap_or(0);
-        let mut commit_samples_ms = Vec::with_capacity(block_span);
+        let mut commits = Vec::with_capacity(block_span);
         for height_val in start_h..=end_h {
             let prep_started = Instant::now();
             let source_block = target
@@ -197,13 +208,13 @@ impl TipFollowState {
                 .await?;
             self.extra_prepare_duration += prep_started.elapsed();
 
-            let commit_ms = self
+            let commit = self
                 .commit_prepared_tip_block(client, &block, target.wallet_projection)
                 .await?;
             self.tail_buffer.push(block);
-            commit_samples_ms.push(commit_ms);
+            commits.push(commit);
         }
-        Ok(LatencyPercentilesMillis::from_samples(&commit_samples_ms))
+        Ok(TipPhaseCommits::from_commits(commits))
     }
 
     async fn commit_prepared_tip_block(
@@ -211,9 +222,10 @@ impl TipFollowState {
         client: &mut Client,
         block: &PreparedSegmentedBlock,
         wallet_projection: &mut ProvisionalWalletProjection,
-    ) -> Result<f64, BenchError> {
+    ) -> Result<TipCommitTiming, BenchError> {
         let started = Instant::now();
         self.admit_mempool_entries(client, block.height).await?;
+        let admitted = Instant::now();
 
         let staged_wallet = wallet_projection.stage_block(&block.facts)?;
         let evict_count = self.planned_mined_eviction_count();
@@ -223,7 +235,9 @@ impl TipFollowState {
             .take(evict_count)
             .copied()
             .collect();
+        let staged = Instant::now();
         let pending_seal = self.prepare_precommit_seal_transition().await?;
+        let seal_prepared = Instant::now();
 
         let txn = client
             .transaction()
@@ -232,16 +246,16 @@ impl TipFollowState {
         let payload = TipCommitPayload {
             fence: self.fence,
             full_blocks: self.full_blocks,
-            first_height: self.first_height,
             block,
             wallet_delta: &staged_wallet.delta,
             evicted_mempool_txids: &evicted_txids,
             pending_seal: pending_seal.as_ref(),
         };
-        persist_tip_block_in_txn(&txn, &self.schema_name, &payload).await?;
+        let seal_write = persist_tip_block_in_txn(&txn, &self.schema_name, &payload).await?;
         txn.commit()
             .await
             .map_err(|err| postgres_error("committing tip-follow transaction", &err))?;
+        let committed = Instant::now();
 
         wallet_projection.commit_staged_persisted(staged_wallet);
         for _ in 0..evicted_txids.len() {
@@ -251,6 +265,7 @@ impl TipFollowState {
             .mempool_evictions
             .saturating_add(u64::try_from(evicted_txids.len()).unwrap_or(0));
 
+        let sealed = pending_seal.is_some();
         if let Some(seal) = pending_seal {
             self.tail_buffer.drain(..seal.seal_count);
             self.max_segment_bytes_observed = self
@@ -259,7 +274,17 @@ impl TipFollowState {
             self.tail_seal_transitions = self.tail_seal_transitions.saturating_add(1);
         }
 
-        Ok(started.elapsed().as_secs_f64() * 1000.0)
+        let millis = |duration: Duration| duration.as_secs_f64() * 1000.0;
+        Ok(TipCommitTiming {
+            height: block.height.value(),
+            total_ms: millis(started.elapsed()),
+            mempool_admission_ms: millis(admitted - started),
+            wallet_staging_ms: millis(staged - admitted),
+            seal_preparation_ms: millis(seal_prepared - staged),
+            block_transaction_ms: millis(committed - seal_prepared),
+            seal_write_ms: millis(seal_write),
+            sealed,
+        })
     }
 
     async fn prepare_precommit_seal_transition(
@@ -280,6 +305,10 @@ impl TipFollowState {
         );
         let seal_count = preferred_batch.min(self.tail_buffer.len());
         let candidate_slice = self.tail_buffer[..seal_count].to_vec();
+        let first_sealed_height = candidate_slice
+            .first()
+            .map(|block| block.height)
+            .ok_or_else(|| candidate_error("empty tail seal slice"))?;
         let last = candidate_slice
             .last()
             .ok_or_else(|| candidate_error("empty tail seal slice"))?;
@@ -298,6 +327,7 @@ impl TipFollowState {
 
         Ok(Some(PendingSealTransition {
             bundles: sealed.bundles,
+            first_sealed_height,
             settled_height,
             settled_hash,
             settled_prev,
@@ -316,12 +346,12 @@ impl TipFollowState {
     #[must_use]
     pub fn into_metrics(
         self,
-        uncontended_commit_latencies_ms: LatencyPercentilesMillis,
-        contended_commit_latencies_ms: LatencyPercentilesMillis,
+        uncontended: TipPhaseCommits,
+        contended: TipPhaseCommits,
     ) -> TipFollowRunMetrics {
         TipFollowRunMetrics {
-            uncontended_commit_latencies_ms,
-            contended_commit_latencies_ms,
+            uncontended,
+            contended,
             tail_seal_transitions: self.tail_seal_transitions,
             mempool_admits: self.mempool_admits,
             mempool_evictions: self.mempool_evictions,
@@ -351,37 +381,39 @@ impl TipFollowState {
         }
         let schema = &self.schema_name;
         let height_pg = u32_to_i64(block_height.value());
-        let mut staged_txids =
-            Vec::with_capacity(usize::try_from(self.mempool_churn_txs_per_block).unwrap_or(0));
+        let mut bumped_seq = self.mempool_seq_counter;
+        let staged_txids: Vec<[u8; 32]> = (0..self.mempool_churn_txs_per_block)
+            .map(|_| {
+                bumped_seq = bumped_seq.saturating_add(1);
+                synthetic_mempool_txid(block_height, bumped_seq)
+            })
+            .collect();
+        let txid_array = byte_slices(&staged_txids);
+        let payload = vec![0x05_u8; 256];
+        let payload_len = usize_to_i64(payload.len(), "mempool tx len")?;
         let txn = client
             .transaction()
             .await
             .map_err(|err| postgres_error("starting mempool admit txn", &err))?;
-
-        let mut bumped_seq = self.mempool_seq_counter;
-        for _ in 0..self.mempool_churn_txs_per_block {
-            bumped_seq = bumped_seq.saturating_add(1);
-            let txid = synthetic_mempool_txid(block_height, bumped_seq);
-            let payload = vec![0x05_u8; 256];
-            let payload_len = usize_to_i64(payload.len(), "mempool tx len")?;
-            txn.execute(
-                &format!(
-                    "INSERT INTO {schema}.mempool_active_entry (txid, raw_tx_bytes, tx_byte_len) VALUES ($1, $2, $3)"
-                ),
-                &[&txid.as_slice(), &payload.as_slice(), &payload_len],
-            )
-            .await
-            .map_err(|err| postgres_error("inserting mempool_active_entry", &err))?;
-            txn.execute(
-                &format!(
-                    "INSERT INTO {schema}.mempool_event (event_kind, txid, block_height) VALUES ('admit', $1, $2)"
-                ),
-                &[&txid.as_slice(), &height_pg],
-            )
-            .await
-            .map_err(|err| postgres_error("inserting admit mempool_event", &err))?;
-            staged_txids.push(txid);
-        }
+        txn.execute(
+            &format!(
+                "INSERT INTO {schema}.mempool_active_entry (txid, raw_tx_bytes, tx_byte_len)
+                 SELECT txid, $2, $3 FROM UNNEST($1::BYTEA[]) AS a(txid)"
+            ),
+            &[&txid_array, &payload.as_slice(), &payload_len],
+        )
+        .await
+        .map_err(|err| postgres_error("inserting mempool_active_entry", &err))?;
+        txn.execute(
+            &format!(
+                "INSERT INTO {schema}.mempool_event (event_kind, txid, block_height)
+                 SELECT 'admit', txid, $2 FROM UNNEST($1::BYTEA[]) WITH ORDINALITY AS a(txid, position)
+                 ORDER BY position"
+            ),
+            &[&txid_array, &height_pg],
+        )
+        .await
+        .map_err(|err| postgres_error("inserting admit mempool_event", &err))?;
         txn.commit()
             .await
             .map_err(|err| postgres_error("committing mempool admit txn", &err))?;
@@ -401,31 +433,4 @@ fn synthetic_mempool_txid(height: BlockHeight, counter: u64) -> [u8; 32] {
     hasher.update(height.value().to_le_bytes());
     hasher.update(counter.to_le_bytes());
     hasher.finalize().into()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::LatencyPercentilesMillis;
-
-    #[test]
-    fn nearest_rank_percentiles_match_standard_boundaries() {
-        let empty = LatencyPercentilesMillis::from_samples(&[]);
-        assert_eq!(empty.sample_count, 0);
-        assert_eq!(empty.max_ms, 0.0);
-
-        let one = LatencyPercentilesMillis::from_samples(&[4.2]);
-        assert_eq!(one.sample_count, 1);
-        assert_eq!(one.p50_ms, 4.2);
-        assert_eq!(one.p95_ms, 4.2);
-        assert_eq!(one.p99_ms, 4.2);
-        assert_eq!(one.max_ms, 4.2);
-
-        let samples: Vec<f64> = (1..=100).rev().map(f64::from).collect();
-        let stats = LatencyPercentilesMillis::from_samples(&samples);
-        assert_eq!(stats.sample_count, 100);
-        assert_eq!(stats.p50_ms, 50.0);
-        assert_eq!(stats.p95_ms, 95.0);
-        assert_eq!(stats.p99_ms, 99.0);
-        assert_eq!(stats.max_ms, 100.0);
-    }
 }

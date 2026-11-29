@@ -467,6 +467,6 @@ The vendored protocol and the images the parity suite runs are:
 - `lightwalletd` `v0.6.3` (`becbf995922d54a778ca360bfc3c743677679ab1`) as the source reference, which parses the version-6 transactions that NU6.3 introduced;
 - `electriccoinco/lightwalletd:v0.6.3@sha256:40d72a159150e152e099f888c154077273babb21ade60b2281ab932b7d2c752e`;
 - `docker.io/zfnd/zebra:7.1.0@sha256:4f9536c8061e407f9f2ec81b7e0dd2f1762f81deec316abb1530dca8796a33ba`, started on Regtest with `deploy/zebra/regtest.toml`, which activates every upgrade through NU7 (see [Regtest through NU7](../runbooks/testing.md#regtest-through-nu7));
-- `docker.io/zakuracore/zakura:1.8.6@sha256:e514c89b751b685686690098928507aaa994311e6b90c79373c55b0afaa45d50`, started on Regtest with `deploy/zakura/regtest.toml`, which uses the same schedule.
+- `docker.io/zakuracore/zakura:1.9.0@sha256:b866f34987aac997fcce522a91a6ab11cf92c8e5075cf64f222c648344c4d20e`, started on Regtest with `deploy/zakura/regtest.toml`, which uses the same schedule.
 
 A release needs the parity suite to pass with both node images. The test setup is in [Testing](../runbooks/testing.md).

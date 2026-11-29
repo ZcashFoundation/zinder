@@ -4,7 +4,9 @@
 use crate::error::BenchError;
 
 /// Persisted schema contract revision for `postgres-segmented-storage`.
-pub const POSTGRES_SEGMENTED_SCHEMA_VERSION: u16 = 2;
+///
+/// Version 3 stores commitment-tree frontiers with every tree-state checkpoint.
+pub const POSTGRES_SEGMENTED_SCHEMA_VERSION: u16 = 3;
 
 /// Default schema name isolated from application and `v1` diagnostic tables.
 pub const DEFAULT_POSTGRES_SEGMENTED_SCHEMA: &str = "zinder_bench_segmented";
@@ -67,6 +69,11 @@ pub fn validate_schema_name(schema_name: &str) -> Result<&str, BenchError> {
 
 /// Builds DDL statements that create an isolated schema and unindexed bulk-load
 /// tables with `BYTEA STORAGE EXTERNAL` enabled on settled segments and live tail blobs.
+///
+/// Autovacuum stays off for every table until the post-build `VACUUM (FREEZE)`
+/// resets it. The bulk `COPY` commits before the indexes are built, so
+/// otherwise insert-triggered autovacuum scans the loaded tables during the
+/// compared index build until each index build cancels it.
 pub fn build_create_schema_sql(schema_name: &str) -> Result<String, BenchError> {
     let schema = validate_schema_name(schema_name)?;
     Ok([
@@ -74,8 +81,28 @@ pub fn build_create_schema_sql(schema_name: &str) -> Result<String, BenchError> 
         create_settled_segment_table_sql(schema),
         create_canonical_tail_and_index_tables_sql(schema),
         create_mempool_and_wallet_tables_sql(schema),
+        disable_build_autovacuum_sql(schema),
     ]
     .join("\n"))
+}
+
+fn disable_build_autovacuum_sql(schema: &str) -> String {
+    format!(
+        r"
+DO $$
+DECLARE
+    built_table TEXT;
+BEGIN
+    FOR built_table IN
+        SELECT format('%I.%I', schemaname, tablename) FROM pg_tables WHERE schemaname = '{schema}'
+    LOOP
+        EXECUTE 'ALTER TABLE ' || built_table
+            || ' SET (autovacuum_enabled = false, toast.autovacuum_enabled = false)';
+    END LOOP;
+END
+$$;
+"
+    )
 }
 
 fn create_core_control_tables_sql(schema: &str) -> String {
@@ -94,6 +121,7 @@ CREATE TABLE {schema}.schema_meta (
     settled_segment_blocks BIGINT NOT NULL CHECK (settled_segment_blocks > 0),
     live_tail_max_blocks BIGINT NOT NULL CHECK (live_tail_max_blocks > 0),
     completed BOOLEAN NOT NULL DEFAULT FALSE,
+    build_report_validated BOOLEAN NOT NULL DEFAULT FALSE,
     first_height BIGINT NOT NULL,
     settled_tip_height BIGINT,
     canonical_tip_height BIGINT NOT NULL,
@@ -205,7 +233,10 @@ CREATE TABLE {schema}.tree_state_checkpoint (
     sapling_tree_size BIGINT NOT NULL,
     orchard_tree_size BIGINT NOT NULL,
     ironwood_tree_size BIGINT NOT NULL,
-    commitment_bytes BYTEA NOT NULL
+    commitment_bytes BYTEA NOT NULL,
+    sapling_frontier BYTEA,
+    orchard_frontier BYTEA,
+    ironwood_frontier BYTEA
 );
 
 CREATE TABLE {schema}.transaction_location (
@@ -267,8 +298,8 @@ CREATE TABLE {schema}.wallet_address_tx (
     )
 }
 
-/// Builds finalization DDL that adds primary keys and secondary lookup indexes
-/// after bulk `COPY` ingest completes.
+/// Builds finalization DDL that adds canonical primary keys and secondary
+/// lookup indexes after bulk `COPY` ingest completes.
 pub fn build_finalize_schema_sql(schema_name: &str) -> Result<String, BenchError> {
     let schema = validate_schema_name(schema_name)?;
     Ok(format!(
@@ -289,7 +320,16 @@ ALTER TABLE {schema}.transaction_location
 
 CREATE INDEX transaction_location_height_idx
     ON {schema}.transaction_location (block_height, tx_index);
+"
+    ))
+}
 
+/// Builds finalization DDL for the provisional wallet tables, timed apart
+/// from the canonical tables so wallet and canonical build costs separate.
+pub fn build_wallet_finalize_schema_sql(schema_name: &str) -> Result<String, BenchError> {
+    let schema = validate_schema_name(schema_name)?;
+    Ok(format!(
+        r"
 ALTER TABLE {schema}.wallet_utxo
     ADD CONSTRAINT wallet_utxo_pkey PRIMARY KEY (txid, output_index);
 
@@ -303,8 +343,8 @@ ALTER TABLE {schema}.wallet_address_tx
     ))
 }
 
-/// Builds `ANALYZE` statements covering every schema table before steady-state
-/// reads and tip-following begin.
+/// Builds `ANALYZE` statements covering every canonical and operational table
+/// before steady-state reads and tip-following begin.
 pub fn build_analyze_sql(schema_name: &str) -> Result<String, BenchError> {
     let schema = validate_schema_name(schema_name)?;
     Ok(format!(
@@ -322,6 +362,15 @@ ANALYZE {schema}.transaction_location;
 ANALYZE {schema}.subtree_root;
 ANALYZE {schema}.mempool_active_entry;
 ANALYZE {schema}.mempool_event;
+"
+    ))
+}
+
+/// Builds `ANALYZE` statements for the provisional wallet tables.
+pub fn build_wallet_analyze_sql(schema_name: &str) -> Result<String, BenchError> {
+    let schema = validate_schema_name(schema_name)?;
+    Ok(format!(
+        r"
 ANALYZE {schema}.wallet_utxo;
 ANALYZE {schema}.wallet_address_tx;
 "
@@ -354,8 +403,10 @@ mod tests {
     fn generated_ddl_enforces_external_toast_constraints_and_pooler_safety()
     -> Result<(), BenchError> {
         let create_sql = build_create_schema_sql(DEFAULT_POSTGRES_SEGMENTED_SCHEMA)?;
-        let finalize_sql = build_finalize_schema_sql(DEFAULT_POSTGRES_SEGMENTED_SCHEMA)?;
-        let analyze_sql = build_analyze_sql(DEFAULT_POSTGRES_SEGMENTED_SCHEMA)?;
+        let finalize_sql = build_finalize_schema_sql(DEFAULT_POSTGRES_SEGMENTED_SCHEMA)?
+            + &build_wallet_finalize_schema_sql(DEFAULT_POSTGRES_SEGMENTED_SCHEMA)?;
+        let analyze_sql = build_analyze_sql(DEFAULT_POSTGRES_SEGMENTED_SCHEMA)?
+            + &build_wallet_analyze_sql(DEFAULT_POSTGRES_SEGMENTED_SCHEMA)?;
 
         for expected_fragment in [
             "SET STORAGE EXTERNAL",
@@ -386,6 +437,24 @@ mod tests {
         assert!(finalize_sql.contains("transaction_location_height_idx"));
         assert!(finalize_sql.contains("wallet_utxo_script_unspent_idx"));
         assert!(analyze_sql.contains("ANALYZE zinder_bench_segmented.wallet_address_tx"));
+        Ok(())
+    }
+
+    #[test]
+    fn generated_ddl_disables_autovacuum_on_every_built_table_after_creating_it()
+    -> Result<(), BenchError> {
+        let create_sql = build_create_schema_sql(DEFAULT_POSTGRES_SEGMENTED_SCHEMA)?;
+        let disable = create_sql
+            .find("autovacuum_enabled = false, toast.autovacuum_enabled = false")
+            .ok_or_else(|| BenchError::invalid_argument("create SQL keeps autovacuum enabled"))?;
+        let last_table = create_sql
+            .rfind("CREATE TABLE")
+            .ok_or_else(|| BenchError::invalid_argument("create SQL creates no table"))?;
+        assert!(
+            last_table < disable,
+            "autovacuum is disabled before every table exists"
+        );
+        assert!(create_sql.contains("WHERE schemaname = 'zinder_bench_segmented'"));
         Ok(())
     }
 }

@@ -62,15 +62,52 @@ pub struct CanonicalReadyStoreSummary {
     admitted_activations: Option<NetworkUpgradeActivations>,
     construction_activations_fingerprint: NetworkUpgradeActivationsFingerprint,
     reorg_policy: super::CanonicalReorgPolicy,
+    first_retained_height: BlockHeight,
     visible_tip: BlockId,
     settled_tip: BlockId,
 }
 
 impl CanonicalReadyStoreSummary {
+    /// Returns the first height whose block the store retains: `1` for a
+    /// store with complete history, or the height after its construction
+    /// checkpoint.
+    #[must_use]
+    pub const fn first_retained_height(&self) -> BlockHeight {
+        self.first_retained_height
+    }
+
     /// Returns the effective canonical replacement depth admitted by this store.
     #[must_use]
     pub const fn reorg_policy(&self) -> super::CanonicalReorgPolicy {
         self.reorg_policy
+    }
+
+    /// Returns the summary as a writer that opens the store at `path` with
+    /// `configured` sees it.
+    ///
+    /// Opening raises the persisted window to a larger configured one, so
+    /// checks made before the open, such as a node's retained history, use
+    /// the raised window.
+    ///
+    /// # Errors
+    ///
+    /// Returns the admission refusal the open itself returns when
+    /// `configured` is below the store's effective window: a window is
+    /// never lowered in place.
+    pub fn opened_with_reorg_policy(
+        mut self,
+        path: impl AsRef<Path>,
+        configured: super::CanonicalReorgPolicy,
+    ) -> Result<Self, CanonicalStoreError> {
+        if configured < self.reorg_policy {
+            return Err(reorg_policy_lowering_refused(
+                path.as_ref(),
+                self.reorg_policy,
+                configured,
+            ));
+        }
+        self.reorg_policy = configured;
+        Ok(self)
     }
 
     /// Returns the visible tip of the store's READY fence.
@@ -960,6 +997,7 @@ impl RocksDbCanonicalStore {
                 .build_plan
                 .network_upgrade_activations_fingerprint(),
             reorg_policy,
+            first_retained_height: control.build_plan.history_bounds().first_available_height(),
             visible_tip,
             settled_tip,
         }))

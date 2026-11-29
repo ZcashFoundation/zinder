@@ -94,7 +94,7 @@ calculates confirmed balances from the verified outputs.
 Every method takes a `TransparentAddressLookup`: 1 to 10,000 distinct
 addresses of the source's network. TEX addresses are refused, because the
 index holds the P2PKH address a TEX address encodes; Zebra refuses one and
-Zakura matches nothing for it. Zebra 7.1.0 and Zakura 1.8.6 answer
+Zakura matches nothing for it. Zebra 7.1.0 and Zakura 1.9.0 answer
 differently, and the source gives both the same result:
 
 - **Row limit.** One answer holds at most 100,000 rows. Zebra refuses a
@@ -187,9 +187,25 @@ it only when `getblockchaininfo` reports `pruned: false`. A failed call or a
 missing field withholds it. Zebra always reports `pruned: false`; Zakura
 reports `pruned: true` in its pruned mode.
 
+`NodeSource::fetch_storage_mode` reports the storage itself. A pruned node's
+`pruneheight` becomes its earliest retained height: the inclusive start of
+the contiguous block bodies it keeps through its tip. The horizon is
+unverifiable when `pruneheight` is missing, null, not an unsigned 32-bit
+integer, or above the `blocks` tip of the same response. An archive report
+carries no horizon, so `pruned: false` beside a non-null `pruneheight`
+contradicts itself and is classified as an unverifiable horizon, not as
+archive storage. On a pruned Zakura 1.8.6 Regtest node, `pruneheight` was `0`
+right after an archive enabled pruning. Below the horizon that node failed
+`getblock` at every verbosity but still answered `getblockheader` and
+`z_gettreestate`, and `getrawtransaction` returned the same `-5` error as for
+an unknown transaction.
+
 Ingest requires `json_rpc`, `best_chain_blocks`, `tip_id`, `tree_state`,
 `subtree_roots`, and `historical_block_bodies`. Without one, ingest does not
-start, and readiness reports `node_capability_missing`.
+start, and readiness reports `node_capability_missing`. A node without
+`historical_block_bodies` can still follow an existing READY store when its
+earliest retained height reaches the store's recovery floor; see
+[Chain ingestion](chain-ingestion.md#what-ingest-checks-before-it-writes).
 
 A reader that broadcasts verifies each node on first contact instead:
 
@@ -224,9 +240,13 @@ another network or chain. See
 Malformed replies and mismatched response IDs on ingest chain reads report
 `protocol_mismatch`. These reads include `getbestblockheightandhash`, raw
 block reads, hash-keyed `z_gettreestate` checkpoints, and
-`z_getsubtreesbyindex` ranges. A non-JSON HTTP 200 response, such as a
-proxy's HTML maintenance page, stops construction and does not count toward
-a follower switch. Mempool tip fences and readiness probes read the same
+`z_getsubtreesbyindex` ranges. A non-JSON HTTP 200 response to one of these
+reads, such as a proxy's HTML maintenance page, stops construction and does
+not count toward a follower switch. The storage-mode read of
+`getblockchaininfo` is not one of them: an unreadable reply, an HTML page or
+an invalid `pruned` field included, reports `node_unreachable` and counts
+toward a switch, while a readable reply with an unverifiable horizon or no
+storage mode takes the retained-history hold. Mempool tip fences and readiness probes read the same
 tip method and keep `node_unreachable` for unusable replies. Tip call
 refusals such as Zebra's `No blocks in state` also report
 `node_unreachable`. A batch refusal for response size splits the request. During construction and following, explicit

@@ -819,6 +819,7 @@ async fn bootstrapped_store_passes_normal_writer_admission() -> TestResult {
                     mempool_ready_gate: None,
                     max_replacement_bytes: DEFAULT_MAX_REPLACEMENT_BYTES,
                     node_failover: None,
+                    retained_history_check_interval: None,
                 },
             };
             admit_canonical_store(

@@ -483,7 +483,7 @@ async fn transparent_address_row_cap_refusal_is_typed() -> eyre::Result<()> {
 
 #[tokio::test]
 async fn transparent_address_row_cap_holds_for_a_node_without_one() -> eyre::Result<()> {
-    // Zakura 1.8.6 answers getaddresstxids without a row cap.
+    // Zakura 1.9.0 answers getaddresstxids without a row cap.
     let over_cap: Vec<String> = std::iter::repeat_n(display_txid(5), 100_001).collect();
     let server = start_node([
         method("getbestblockheightandhash").reply_with(|_| tip_reply(10)),
@@ -584,7 +584,7 @@ async fn transparent_address_utxos_ask_for_the_complete_set_and_refuse_a_capped_
 #[tokio::test]
 async fn transparent_address_utxos_return_every_output_at_or_above_the_start_height_and_their_tip()
 -> eyre::Result<()> {
-    // Zakura 1.8.6 ignores startHeight and maxEntries and returns every
+    // Zakura 1.9.0 ignores startHeight and maxEntries and returns every
     // unspent output in chain order.
     let server = start_node([
         method("getaddressutxos").reply(RpcReply::result(utxos_at_tip(&json!([
@@ -655,7 +655,7 @@ async fn transparent_address_utxo_prefix_sends_its_bounds_and_decodes_rows() -> 
 
 #[tokio::test]
 async fn transparent_address_utxo_prefix_bounds_a_node_that_ignores_paging() -> eyre::Result<()> {
-    // Zakura 1.8.6 ignores startHeight and maxEntries and returns every
+    // Zakura 1.9.0 ignores startHeight and maxEntries and returns every
     // unspent output in chain order.
     let server = start_node([
         method("getaddressutxos").reply(RpcReply::result(utxos_at_tip(&json!([
@@ -1124,7 +1124,7 @@ async fn transparent_address_answer_of_another_shape_keeps_the_client() -> eyre:
 
 #[tokio::test]
 async fn transparent_address_lookups_during_a_block_commit_are_view_changes() -> eyre::Result<()> {
-    // Zebra 7.1.0 and Zakura 1.8.6 answer -1 with these messages when their
+    // Zebra 7.1.0 and Zakura 1.9.0 answer -1 with these messages when their
     // finalized state commits a block during the address index read.
     let server = start_node([
         method("getbestblockheightandhash").reply_with(|_| tip_reply(10)),

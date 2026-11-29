@@ -6,7 +6,7 @@ On an empty store, `zinder-ingest` builds the canonical store from genesis (or a
 
 ## Before you start
 
-- Your node is an archive Zebra 7.1.0 or non-fast-sync Zakura 1.8.6 on the target network and is fully synced.
+- Your node is an archive Zebra 7.1.0 or non-fast-sync Zakura 1.9.0 on the target network and is fully synced.
 - `storage.path` (or `--data-dir` / `storage.data_dir`) is empty or absent, and `wallet.path` does not exist. The projector opens any existing `wallet.path`, even an empty directory, as a wallet store.
 - `ZINDER_PROJECTOR__BUILD_OWNER_HEX` (`projector.build_owner_hex`) is fixed across restarts (under `zinder serve` / unified `zinder`, omitting it auto-generates and persists `<wallet_path>.build-owner` automatically).
 - Your `--preset` (`deployment.profile`) and `--full-blocks` (`storage.full_blocks` / `storage.raw_blob_policy`) match your intended configuration before starting (see [Step 1: Choose a preset](deploying.md#choose-a-profile)).
@@ -91,7 +91,7 @@ Rolling back works the same way: a release that reads schema 2 refuses a schema-
 
 | Symptom | Cause | Action |
 | --- | --- | --- |
-| Ingest exits at startup; `/readyz` showed `node_capability_missing` for `historical_block_bodies` | Node is pruned or hides storage mode | Point ingest at an archive node |
+| Ingest exits at startup; `/readyz` showed `node_capability_missing` for `historical_block_bodies` | Node is pruned or hides storage mode, and no store exists yet | Point ingest at an archive node |
 | Ingest or projector restarts with exit code 137 | Out of memory (OOM) | Tune budgets or raise container ceiling in [Bulk-catchup resource tuning](bulk-catchup-resource-tuning.md) |
 | Mainnet `docker compose up` waits for `zinder-index` | Canonical or wallet construction still in progress | Leave `zinder-index` running and follow `/readyz` on `:9105`. If Compose exits, follow the recovery step in the [quickstart](deploying.md#quickstart-with-docker-compose). |
 | Single-volume container `/readyz` stays `503` during Mainnet build | Construction still in progress (`phase: "bootstrapping_canonical"` or `"catching_up_wallet_projection"`) | Point platform liveness probes at T=0 `/healthz` (`:9108`) and wait for `/readyz` (`:9108`) ([Deploying the single-volume container](deploying-single-volume.md)) |

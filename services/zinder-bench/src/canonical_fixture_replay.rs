@@ -281,6 +281,26 @@ pub struct CanonicalFixtureRocksDbReplayOutcome {
 }
 
 impl CanonicalFixtureNodeSource {
+    /// Wraps an already opened fixture source with the checkpoints of a plan
+    /// whose contract was read with [`CanonicalFixtureReplayPlan::read_contract`].
+    ///
+    /// Opening the fixture source already verified every segment digest, so no
+    /// fixture byte is read again. The canonical builder authenticates the
+    /// predecessor link and the fixed-tip frontiers while it loads the blocks.
+    pub fn from_fixture_source(
+        fixture_source: FixtureNodeSource,
+        activations: &NetworkUpgradeActivations,
+        replay_plan: &CanonicalFixtureReplayPlan,
+    ) -> Result<Self, BenchError> {
+        Ok(Self {
+            fixture_source,
+            history_predecessor: replay_plan.history_predecessor_checkpoint()?,
+            source_tip_checkpoint: replay_plan.source_tip_checkpoint()?,
+            activations_fingerprint: activations
+                .fingerprint(NetworkUpgradeActivationsFingerprintVersion::V1),
+        })
+    }
+
     /// Opens a fixture source after admitting its replay plan and activation table.
     pub fn open(fixture_directory: &Path, manifest: &FixtureManifest) -> Result<Self, BenchError> {
         Self::open_with_segment_delay(fixture_directory, manifest, Duration::ZERO)
@@ -328,6 +348,12 @@ impl CanonicalFixtureNodeSource {
 
 #[async_trait]
 impl NodeSource for CanonicalFixtureNodeSource {
+    async fn fetch_storage_mode(
+        &self,
+    ) -> Result<zinder_source::NodeStorageMode, zinder_source::SourceError> {
+        Ok(zinder_source::NodeStorageMode::Archive)
+    }
+
     fn capabilities(&self) -> NodeCapabilities {
         self.fixture_source.capabilities()
     }
@@ -916,6 +942,26 @@ impl CanonicalFixtureReplayPlan {
         replay_plan.validate_contract(manifest, activations)?;
         let fixture_boundaries = admit_fixture_corpus(fixture_directory, manifest)?;
         replay_plan.validate_checkpoint_links(manifest, &fixture_boundaries)?;
+        Ok(replay_plan)
+    }
+
+    /// Reads a replay plan and checks its contract, manifest digest, activation
+    /// fingerprint, checkpoint frontiers, and fixed tip, without the full
+    /// corpus linkage pass that [`Self::read`] performs.
+    pub fn read_contract(
+        fixture_directory: &Path,
+        manifest: &FixtureManifest,
+        activations: &NetworkUpgradeActivations,
+    ) -> Result<Self, BenchError> {
+        let path = fixture_directory.join(CANONICAL_FIXTURE_REPLAY_PLAN_FILE_NAME);
+        let bytes = std::fs::read(&path).map_err(|source| BenchError::io(&path, source))?;
+        let replay_plan: Self = serde_json::from_slice(&bytes)?;
+        replay_plan.validate_contract(manifest, activations)?;
+        if replay_plan.source_tip_checkpoint()?.block_id != manifest.tip_id()? {
+            return Err(BenchError::fixture_format(
+                "canonical fixture replay plan fixed tip differs from the manifest tip".to_owned(),
+            ));
+        }
         Ok(replay_plan)
     }
 

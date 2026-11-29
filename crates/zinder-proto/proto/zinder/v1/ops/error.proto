@@ -175,4 +175,13 @@ enum ErrorReason {
   // The wallet listener refused a native block-range stream at admission.
   // Retry on the existing connection after the grpc-retry-pushback-ms delay.
   BLOCK_RANGE_ADMISSION_REFUSED = 60;
+
+  // UNAVAILABLE family.
+  // The canonical store locates the mined transaction, but the validator that
+  // supplies omitted bodies did not return its body: a pruned validator no
+  // longer stores it, or the validator has not reached or no longer holds the
+  // block. It never reports an absence. Retry with backoff; on a store without
+  // transaction bodies that only pruned validators back, a pruned body stays
+  // unavailable.
+  TRANSACTION_BODY_UNAVAILABLE = 61;
 }
