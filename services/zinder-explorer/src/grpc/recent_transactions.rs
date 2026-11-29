@@ -21,10 +21,12 @@ use zinder_proto::v1::wallet::{VisibleTipBlockRequest, wallet_query_client::Wall
 use zinder_proto::wire::decode_privacy_shape;
 use zinder_runtime::AuthenticatedChannel;
 
+use super::canonical_read::SharedCanonicalSecondary;
 use super::clamp_max_entries;
 use super::error::ExplorerError;
 use super::freshness::{
     UpstreamObservationCache, attach_upstream_observation, build_explorer_freshness,
+    require_indexed_tip_canonical,
 };
 use zinder_materialized_views::{
     MaterializedViewStore, RECENT_TRANSACTIONS_COLUMN_FAMILY, TransactionFeesConsumer,
@@ -50,6 +52,7 @@ pub(crate) type RecentTransactionsStream =
 )]
 pub(crate) async fn query_recent_transactions(
     materialized_view_store: &MaterializedViewStore,
+    canonical_store: Option<&SharedCanonicalSecondary>,
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
     upstream_observation_cache: &UpstreamObservationCache,
     request: Request<RecentTransactionsRequest>,
@@ -120,7 +123,7 @@ pub(crate) async fn query_recent_transactions(
     let freshness = build_explorer_freshness(
         Some(materialized_view_store),
         EXPLORER_TRANSACTION_RECENT_V1,
-        Some(chain_epoch),
+        Some(chain_epoch.clone()),
         0,
     )?;
     // Rows, fees, and the indexed tip must describe one view state.
@@ -130,6 +133,13 @@ pub(crate) async fn query_recent_transactions(
         )
         .into());
     }
+    // That state must also end on the canonical chain the response reports.
+    require_indexed_tip_canonical(
+        &freshness,
+        &chain_epoch,
+        canonical_store,
+        "RecentTransactions",
+    )?;
     let freshness = attach_upstream_observation(upstream_observation_cache, freshness).await;
     let chunk = RecentTransactionsChunk {
         freshness: Some(freshness),

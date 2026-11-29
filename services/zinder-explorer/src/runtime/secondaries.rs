@@ -1,0 +1,277 @@
+//! Keeps the Explorer's read-only secondaries current and attaches the view
+//! store once it becomes admissible.
+//!
+//! Only the canonical secondary decides readiness, because the canonical
+//! methods read it. The view store is optional: the Explorer starts without
+//! it, retries attaching it, and a failed view catch-up withdraws only the
+//! views, which the readiness report lists as a degraded dependency.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+use tokio::task::{JoinError, JoinHandle};
+use tokio_util::sync::CancellationToken;
+use zinder_runtime::{ComposedReadiness, Readiness, ReadinessCause, ReadinessInput};
+use zinder_store::CanonicalStoreError;
+
+use super::{ExplorerConfig, ExplorerConfigError, ensure_secondary_directory};
+use crate::{
+    ExplorerQueryGrpcAdapter, MaterializedViewStore, MaterializedViewStoreError,
+    MaterializedViewStoreOptions,
+};
+
+/// How long an Explorer without an admitted view store waits between attempts
+/// to attach one.
+pub(super) const MATERIALIZED_VIEW_ATTACH_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+
+/// The result of one attempt to open the view store.
+#[derive(Debug)]
+pub(super) enum ViewStoreOpen {
+    /// The store is admitted.
+    Admitted(MaterializedViewStore),
+    /// No store exists yet, or it cannot be opened now.
+    Unavailable(String),
+    /// A store exists that this release does not admit, such as one in
+    /// another format or one whose manifest is not recorded yet.
+    Refused(String),
+}
+
+/// Opens the view store as a secondary when it exists and this release admits
+/// it.
+pub(super) fn try_open_materialized_view_store(
+    explorer_config: &ExplorerConfig,
+) -> Result<ViewStoreOpen, ExplorerConfigError> {
+    let materialized_view_path =
+        MaterializedViewStore::path_for_canonical(&explorer_config.storage.path);
+    match MaterializedViewStore::exists_at_path(&materialized_view_path) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Ok(ViewStoreOpen::Unavailable(
+                "no materialized-view store exists yet".to_owned(),
+            ));
+        }
+        Err(error @ MaterializedViewStoreError::Open { .. }) => {
+            return Ok(ViewStoreOpen::Unavailable(error.to_string()));
+        }
+        Err(error) => return Ok(ViewStoreOpen::Refused(error.to_string())),
+    }
+    ensure_secondary_directory(explorer_config)?;
+    match MaterializedViewStore::open_explorer_views_secondary(
+        &materialized_view_path,
+        explorer_config
+            .storage
+            .secondary_path
+            .join("materialized-views"),
+        MaterializedViewStoreOptions {
+            sync_writes: false,
+            rocksdb_resource_budget: explorer_config.storage.materialized_view_rocksdb_budget,
+            ..MaterializedViewStoreOptions::default()
+        },
+    ) {
+        Ok(store) => Ok(ViewStoreOpen::Admitted(store)),
+        Err(error @ MaterializedViewStoreError::Open { .. }) => {
+            Ok(ViewStoreOpen::Unavailable(error.to_string()))
+        }
+        Err(error) => Ok(ViewStoreOpen::Refused(error.to_string())),
+    }
+}
+
+/// Attaches the view store to the adapter once it becomes admissible.
+pub(super) struct ViewAttachment {
+    explorer_config: ExplorerConfig,
+    adapter: ExplorerQueryGrpcAdapter,
+    readiness: Readiness,
+    state: Mutex<AttachmentState>,
+}
+
+struct AttachmentState {
+    store: Option<MaterializedViewStore>,
+    next_attempt_at: Instant,
+    /// The last reason logged for not attaching, so a retry logs only a change.
+    reported: Option<String>,
+}
+
+impl ViewAttachment {
+    pub(super) fn new(
+        explorer_config: ExplorerConfig,
+        adapter: ExplorerQueryGrpcAdapter,
+        readiness: Readiness,
+    ) -> Self {
+        Self {
+            explorer_config,
+            adapter,
+            readiness,
+            state: Mutex::new(AttachmentState {
+                store: None,
+                next_attempt_at: Instant::now(),
+                reported: None,
+            }),
+        }
+    }
+
+    /// Returns the attached store, after trying to attach one when no store
+    /// is attached and an attempt is due.
+    pub(super) fn store(&self) -> Option<MaterializedViewStore> {
+        let mut state = self.state.lock();
+        if state.store.is_none() && Instant::now() >= state.next_attempt_at {
+            state.next_attempt_at = Instant::now() + MATERIALIZED_VIEW_ATTACH_RETRY_INTERVAL;
+            state.store = self.try_attach(&mut state.reported);
+        }
+        state.store.clone()
+    }
+
+    fn try_attach(&self, reported: &mut Option<String>) -> Option<MaterializedViewStore> {
+        let reason = match try_open_materialized_view_store(&self.explorer_config) {
+            Ok(ViewStoreOpen::Admitted(store)) => {
+                // Only this task attaches, so the slot is still empty here.
+                let attached = self.adapter.attach_materialized_view_store(store.clone());
+                debug_assert!(attached, "the view store attaches once");
+                self.readiness.set_materialized_view_identities(
+                    store
+                        .consumer_identities()
+                        .map(|identity| identity.as_str().to_owned())
+                        .collect(),
+                );
+                tracing::info!(
+                    target: "zinder::explorer",
+                    event = "materialized_view_store_attached",
+                    "materialized-view store attached; materialized-view-backed explorer capabilities enabled"
+                );
+                return Some(store);
+            }
+            Ok(ViewStoreOpen::Unavailable(reason)) => {
+                if reported.as_ref() != Some(&reason) {
+                    tracing::info!(
+                        target: "zinder::explorer",
+                        event = "materialized_view_store_unavailable",
+                        reason = %reason,
+                        "materialized-view store unavailable; serving canonical methods and retrying"
+                    );
+                }
+                reason
+            }
+            Ok(ViewStoreOpen::Refused(reason)) => {
+                if reported.as_ref() != Some(&reason) {
+                    tracing::warn!(
+                        target: "zinder::explorer",
+                        event = "materialized_view_store_refused",
+                        error = %reason,
+                        "materialized-view store refused; serving canonical methods and retrying until the views are rebuilt"
+                    );
+                }
+                reason
+            }
+            Err(error) => {
+                let reason = error.to_string();
+                if reported.as_ref() != Some(&reason) {
+                    tracing::warn!(
+                        target: "zinder::explorer",
+                        event = "materialized_view_store_unavailable",
+                        error = %reason,
+                        "materialized-view store could not be opened; serving canonical methods and retrying"
+                    );
+                }
+                reason
+            }
+        };
+        *reported = Some(reason);
+        None
+    }
+}
+
+/// Refreshes the canonical secondary and the views every `interval`.
+///
+/// `canonical` catches up the canonical secondary, whose outcome decides
+/// readiness. `views` catches up the attached view store, or returns `None`
+/// while none is attached; its outcome only reports the views as a degraded
+/// dependency, and the store itself withdraws them while it fails.
+pub(super) fn spawn_secondary_catchup_task<Canonical, Views>(
+    canonical: Option<Canonical>,
+    views: Views,
+    readiness: ComposedReadiness,
+    interval: Duration,
+    cancel: CancellationToken,
+) -> JoinHandle<()>
+where
+    Canonical: Fn() -> Result<(), MaterializedViewStoreError> + Send + Sync + 'static,
+    Views: Fn() -> Option<Result<(), MaterializedViewStoreError>> + Send + Sync + 'static,
+{
+    let canonical = canonical.map(Arc::new);
+    let views = Arc::new(views);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(interval);
+        loop {
+            tokio::select! {
+                _ = interval.tick() => {
+                    if let Some(canonical) = &canonical {
+                        let catch_up = Arc::clone(canonical);
+                        let outcome = tokio::task::spawn_blocking(move || catch_up()).await;
+                        readiness.publish_input(
+                            ReadinessInput::CanonicalCatchup,
+                            catch_up_cause(outcome, "canonical_secondary_catchup_failed"),
+                        );
+                    }
+                    let catch_up = Arc::clone(&views);
+                    let outcome = match tokio::task::spawn_blocking(move || catch_up()).await {
+                        Ok(None) => None,
+                        Ok(Some(outcome)) => Some(Ok(outcome)),
+                        Err(join_error) => Some(Err(join_error)),
+                    };
+                    if let Some(outcome) = outcome {
+                        readiness.publish_input(
+                            ReadinessInput::MaterializedViewCatchup,
+                            catch_up_cause(outcome, "materialized_view_secondary_catchup_failed"),
+                        );
+                    }
+                }
+                () = cancel.cancelled() => break,
+            }
+        }
+    })
+}
+
+fn catch_up_cause(
+    outcome: Result<Result<(), MaterializedViewStoreError>, JoinError>,
+    failure_event: &'static str,
+) -> ReadinessCause {
+    match outcome {
+        Ok(Ok(())) => ReadinessCause::Ready,
+        Ok(Err(error)) => {
+            tracing::warn!(
+                target: "zinder::explorer",
+                event = failure_event,
+                error = %error,
+                "explorer secondary catch-up failed"
+            );
+            catch_up_failure_cause(&error)
+        }
+        Err(join_error) => {
+            tracing::warn!(
+                target: "zinder::explorer",
+                event = failure_event,
+                error = %join_error,
+                "explorer secondary catch-up task failed"
+            );
+            ReadinessCause::StorageUnavailable
+        }
+    }
+}
+
+const fn catch_up_failure_cause(error: &MaterializedViewStoreError) -> ReadinessCause {
+    if matches!(
+        error,
+        MaterializedViewStoreError::SchemaMismatch { .. }
+            | MaterializedViewStoreError::ConsumerSchemaMismatch { .. }
+            | MaterializedViewStoreError::ConsumerNotDeclared { .. }
+            | MaterializedViewStoreError::ColumnFamilyIdentityMismatch { .. }
+            | MaterializedViewStoreError::CanonicalSecondary {
+                source: CanonicalStoreError::AdmissionRefused { .. },
+                ..
+            }
+    ) {
+        ReadinessCause::SchemaMismatch
+    } else {
+        ReadinessCause::StorageUnavailable
+    }
+}

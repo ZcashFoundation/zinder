@@ -30,9 +30,9 @@ use zinder_materialized_views::{
     BlockKeyedConsumer, BlockProductionTimeConsumer, CONVENTIONAL_FEE_DISTRIBUTION_CONSUMER_NAME,
     ChainEventBlockJoin, ChainEventDispatchConsumers, ChainEventDispatchInputs,
     ChainEventWriteProgress, ConventionalFeeDistributionConsumer, MaterializedViewConsumer,
-    MaterializedViewConsumerName, MaterializedViewDispatch, MaterializedViewReplayStop,
-    MaterializedViewState, MaterializedViewStore, MaterializedViewStoreError,
-    MaterializedViewStoreOptions, MaterializedViewTransitionPhase,
+    MaterializedViewConsumerName, MaterializedViewDispatch, MaterializedViewError,
+    MaterializedViewReplayStop, MaterializedViewState, MaterializedViewStore,
+    MaterializedViewStoreError, MaterializedViewStoreOptions, MaterializedViewTransitionPhase,
     MaterializedViewTransitionProgress, MaterializedViewTransitionTarget,
     MaterializedViewWriteMeasurement, PAID_FEE_DISTRIBUTION_CONSUMER_NAME,
     TRANSACTION_COMPONENT_SUMMARY_CONSUMER_NAME, TRANSPARENT_OUTPOINT_SPEND_CONSUMER_NAME,
@@ -849,7 +849,19 @@ impl MaterializedViewTailer {
         Ok(())
     }
 
+    /// Runs one replay pass and stops replay for good when a view refused a
+    /// write no retry can heal, so readers withdraw the views instead of
+    /// serving rows the refused write would have replaced. Hydration and
+    /// storage failures leave replay retrying.
     fn catch_up_with_pass(&self, pass: &mut ReplayPass) -> Result<(), MaterializerError> {
+        let outcome = self.replay_with_pass(pass);
+        if matches!(outcome, Err(MaterializerError::ViewWriteRefused { .. })) {
+            self.stop_replay(MaterializedViewReplayStop::ViewWriteRefused)?;
+        }
+        outcome
+    }
+
+    fn replay_with_pass(&self, pass: &mut ReplayPass) -> Result<(), MaterializerError> {
         if !self.materialized_view_store.has_consumer_column_families() {
             return Ok(());
         }
@@ -967,7 +979,7 @@ impl MaterializedViewTailer {
                 target: "zinder::materializer",
                 event = "materialized_view_replay_stopped",
                 reason = replay_stop_label(stop),
-                "materialized-view block replay stopped on an interrupted transition it cannot continue; rebuild the views on a fresh path"
+                "materialized-view block replay stopped on a state it cannot continue; rebuild the views on a fresh path"
             );
         }
         record_materialized_view_replay_stop(Some(stop));
@@ -1609,9 +1621,15 @@ impl MaterializedViewTailer {
             (None, _) => 0,
         };
         record_materialized_view_replay_status_metrics(indexed_height, canonical_tip);
+        // Equal heights are not enough: views on a displaced branch at the
+        // canonical tip's height, or stopped ones, are not live.
+        let live = indexed_height.is_some()
+            && lag_blocks == 0
+            && matches!(self.replay_caught_up(canonical), Ok(true))
+            && matches!(self.materialized_view_store.replay_stop(), Ok(None));
         let health = if budget_state.is_paused() {
             MaterializedViewHealth::Paused
-        } else if indexed_height.is_some() && lag_blocks == 0 {
+        } else if live {
             MaterializedViewHealth::Live
         } else {
             MaterializedViewHealth::CatchingUp
@@ -2378,6 +2396,18 @@ impl ReplayPass {
     }
 }
 
+/// Keeps a view's deterministic refusal distinct from failures a retry can
+/// heal, so replay stops on the first and retries the second.
+fn view_write_error(error: &MaterializedViewError) -> MaterializerError {
+    if error.refuses_deterministically() {
+        MaterializerError::ViewWriteRefused {
+            reason: error.to_string(),
+        }
+    } else {
+        MaterializerError::MaterializedViewDispatch(error.to_string())
+    }
+}
+
 /// Dispatches block-keyed chain-event consumers against parsed block contexts
 /// and lets `MaterializedViewStore` own the write-batch boundary.
 ///
@@ -2415,7 +2445,7 @@ pub(crate) fn dispatch_chain_event(
             blocks,
             progress,
         )
-        .map_err(|error| MaterializerError::MaterializedViewDispatch(error.to_string()))?;
+        .map_err(|error| view_write_error(&error))?;
     record_materialized_view_write_measurements(
         &measurements,
         MATERIALIZED_VIEW_WRITE_SOURCE_CHAIN_EVENT,
@@ -2450,7 +2480,7 @@ fn dispatch_event_only_chain_event(
             &blocks,
             true,
         )
-        .map_err(|error| MaterializerError::MaterializedViewDispatch(error.to_string()))?;
+        .map_err(|error| view_write_error(&error))?;
     record_materialized_view_write_measurements(
         &measurements,
         MATERIALIZED_VIEW_WRITE_SOURCE_CHAIN_EVENT,
@@ -2717,6 +2747,7 @@ const fn replay_stop_label(stop: MaterializedViewReplayStop) -> &'static str {
     match stop {
         MaterializedViewReplayStop::TransitionReplaced => "transition_replaced",
         MaterializedViewReplayStop::TransitionUnsupported => "transition_unsupported",
+        MaterializedViewReplayStop::ViewWriteRefused => "view_write_refused",
         _ => "unknown",
     }
 }
@@ -2727,6 +2758,7 @@ fn record_materialized_view_replay_stop(stop: Option<MaterializedViewReplayStop>
     for reason in [
         MaterializedViewReplayStop::TransitionReplaced,
         MaterializedViewReplayStop::TransitionUnsupported,
+        MaterializedViewReplayStop::ViewWriteRefused,
     ] {
         metrics::gauge!(
             "zinder_materialized_view_replay_stopped",

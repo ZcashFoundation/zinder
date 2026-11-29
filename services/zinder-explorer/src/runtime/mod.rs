@@ -1,6 +1,7 @@
 //! Reusable runtime entrypoints and CLI parsing for `zinder-explorer`.
 
 pub mod config;
+mod secondaries;
 
 use std::{
     ffi::OsString,
@@ -19,11 +20,11 @@ use zinder_core::wire::encode_zinder_native_chain_name;
 use zinder_proto::v1::explorer::explorer_query_server::SERVICE_NAME;
 use zinder_runtime::{
     ComposedReadiness, OpsEndpointHandle, OpsHealthcheckArgs, OpsServerError, Readiness,
-    ReadinessCause, ReadinessInput, ReadinessState, RuntimeService, RuntimeSupervisionError,
-    StartupPhase, SupervisedRuntime, SupervisedTasks, TracingSubscriberError,
-    guard_public_grpc_bind, host_cpu_meets_compiled_baseline,
-    host_cpu_meets_pasta_backend_baseline, install_metrics_recorder_for_service,
-    install_tracing_subscriber, section_defaults::default_ops_listen_addr, spawn_ops_endpoint_for,
+    ReadinessInput, ReadinessState, RuntimeService, RuntimeSupervisionError, StartupPhase,
+    SupervisedRuntime, SupervisedTasks, TracingSubscriberError, guard_public_grpc_bind,
+    host_cpu_meets_compiled_baseline, host_cpu_meets_pasta_backend_baseline,
+    install_metrics_recorder_for_service, install_tracing_subscriber,
+    section_defaults::default_ops_listen_addr, spawn_ops_endpoint_for,
 };
 use zinder_source::{NodeTarget, ZebraJsonRpcSource, ZebraJsonRpcSourceOptions};
 use zinder_store::{
@@ -32,9 +33,11 @@ use zinder_store::{
 };
 
 use crate::{
-    ExplorerQueryGrpcAdapter, ExplorerServerInfoSettings, MaterializedViewStore,
-    MaterializedViewStoreError, MaterializedViewStoreOptions, describe_request_metrics,
+    ExplorerQueryGrpcAdapter, ExplorerServerInfoSettings, MaterializedViewStoreError,
+    describe_request_metrics,
 };
+
+use secondaries::{ViewAttachment, spawn_secondary_catchup_task};
 
 pub use config::{
     ExplorerConfig, ExplorerConfigError, ExplorerConfigOverrides, explorer_config_toml,
@@ -253,20 +256,6 @@ async fn run_explorer(cli: Cli) -> Result<(), ExplorerConfigError> {
     serve_explorer(explorer_config, runtime, Readiness::default(), None).await
 }
 
-fn open_explorer_stores(
-    explorer_config: &ExplorerConfig,
-) -> Result<
-    (
-        Option<SharedCanonicalSecondary>,
-        Option<MaterializedViewStore>,
-    ),
-    ExplorerConfigError,
-> {
-    let canonical_secondary = open_canonical_secondary(explorer_config)?;
-    let materialized_view_store = open_materialized_view_store(explorer_config)?;
-    Ok((canonical_secondary, materialized_view_store))
-}
-
 // RocksDB creates only the leaf directory of a secondary, so the shared parent must exist.
 // Callers invoke this only once a primary store is present, so an explorer that serves without
 // stores never touches the path.
@@ -278,29 +267,35 @@ fn ensure_secondary_directory(explorer_config: &ExplorerConfig) -> Result<(), Ex
     })
 }
 
-fn build_materialized_view_catchup_task(
+/// Keeps both secondaries current and attaches the view store once it is
+/// admissible. Only the canonical catch-up decides readiness.
+fn spawn_secondary_refresh(
     explorer_config: &ExplorerConfig,
-    materialized_view_store: Option<MaterializedViewStore>,
     canonical_secondary: Option<SharedCanonicalSecondary>,
+    view_attachment: ViewAttachment,
     composed_readiness: &ComposedReadiness,
     stopping: CancellationToken,
-) -> Option<JoinHandle<()>> {
-    match (materialized_view_store, canonical_secondary) {
-        (None, None) => None,
-        (mv_store, canonical_store) => {
-            let readiness = composed_readiness.runtime_readiness();
-            Some(spawn_materialized_view_catchup_task(
-                move || {
-                    let outcome = catch_up_secondaries(mv_store.as_ref(), canonical_store.as_ref());
-                    publish_served_epoch(&readiness, canonical_store.as_ref());
-                    outcome
-                },
-                composed_readiness.clone(),
-                explorer_config.storage.secondary_catchup_interval,
-                stopping,
-            ))
+) -> JoinHandle<()> {
+    let readiness = composed_readiness.runtime_readiness();
+    let canonical = canonical_secondary.map(|store| {
+        move || {
+            let outcome = store.write().try_catch_up().map(drop).map_err(|source| {
+                MaterializedViewStoreError::CanonicalSecondary {
+                    operation: "catch up canonical secondary",
+                    source,
+                }
+            });
+            publish_served_epoch(&readiness, Some(&store));
+            outcome
         }
-    }
+    });
+    spawn_secondary_catchup_task(
+        canonical,
+        move || view_attachment.store().map(|store| store.try_catch_up()),
+        composed_readiness.clone(),
+        explorer_config.storage.secondary_catchup_interval,
+        stopping,
+    )
 }
 
 #[allow(
@@ -330,29 +325,36 @@ async fn serve_explorer(
         return Err(error.into());
     }
 
-    let (canonical_secondary, materialized_view_store) =
-        match open_explorer_stores(&explorer_config) {
-            Ok(stores) => stores,
-            Err(error) => {
-                start_api_phase.fail(&error);
-                return Err(error);
-            }
-        };
-    report_materialized_view_identities(&readiness, materialized_view_store.as_ref());
+    let canonical_secondary = match open_canonical_secondary(&explorer_config) {
+        Ok(canonical_secondary) => canonical_secondary,
+        Err(error) => {
+            start_api_phase.fail(&error);
+            return Err(error);
+        }
+    };
     publish_served_epoch(&readiness, canonical_secondary.as_ref());
-    let required_inputs: &[ReadinessInput] =
-        if materialized_view_store.is_some() || canonical_secondary.is_some() {
-            &[ReadinessInput::MaterializedViewCatchup]
-        } else {
-            &[]
-        };
-    let composed_readiness = ComposedReadiness::new(readiness.clone(), required_inputs);
-
-    let grpc_adapter = build_grpc_adapter(
-        &explorer_config,
-        canonical_secondary.clone(),
-        materialized_view_store.clone(),
+    // A view fault never makes the Explorer unready: it serves its canonical
+    // methods and reports the views as a degraded dependency.
+    let required_inputs: &[ReadinessInput] = if canonical_secondary.is_some() {
+        &[ReadinessInput::CanonicalCatchup]
+    } else {
+        &[]
+    };
+    let composed_readiness = ComposedReadiness::with_required_and_dependency_inputs(
+        readiness.clone(),
+        required_inputs,
+        &[ReadinessInput::MaterializedViewCatchup],
     );
+
+    let grpc_adapter = build_grpc_adapter(&explorer_config, canonical_secondary.clone());
+    // Attach a store that is already admissible before the capabilities are
+    // snapshotted; later attempts run beside the catch-ups.
+    let view_attachment = ViewAttachment::new(
+        explorer_config.clone(),
+        grpc_adapter.clone(),
+        readiness.clone(),
+    );
+    let attached_at_startup = view_attachment.store().is_some();
     let advertised_capabilities = grpc_adapter.advertised_capabilities();
     let router = runtime.public_grpc_router_with_transport(
         (
@@ -379,14 +381,14 @@ async fn serve_explorer(
     describe_request_metrics();
     let upstream_observation =
         spawn_upstream_observation_probe(&explorer_config, &grpc_adapter, runtime.stopping())?;
-    let materialized_view_catchup = build_materialized_view_catchup_task(
+    let secondary_refresh = spawn_secondary_refresh(
         &explorer_config,
-        materialized_view_store,
         canonical_secondary,
+        view_attachment,
         &composed_readiness,
         runtime.stopping(),
     );
-    let tasks = supervised_tasks(ops_handle, upstream_observation, materialized_view_catchup);
+    let tasks = supervised_tasks(ops_handle, upstream_observation, Some(secondary_refresh));
 
     start_api_phase.complete();
     StartupPhase::Ready.start().complete();
@@ -398,6 +400,7 @@ async fn serve_explorer(
         network = encode_zinder_native_chain_name(explorer_config.network),
         listen_addr = %explorer_config.listen_addr,
         storage_path = %explorer_config.storage.path.display(),
+        materialized_views_attached = attached_at_startup,
         "explorer query gRPC server started"
     );
 
@@ -434,32 +437,17 @@ fn publish_served_epoch(
     }
 }
 
-fn report_materialized_view_identities(
-    readiness: &Readiness,
-    materialized_view_store: Option<&MaterializedViewStore>,
-) {
-    let Some(materialized_view_store) = materialized_view_store else {
-        return;
-    };
-    readiness.set_materialized_view_identities(
-        materialized_view_store
-            .consumer_identities()
-            .map(|identity| identity.as_str().to_owned())
-            .collect(),
-    );
-}
-
 fn supervised_tasks(
     operations: Option<OpsEndpointHandle>,
     upstream_observation: Option<JoinHandle<()>>,
-    materialized_view_catchup: Option<JoinHandle<()>>,
+    secondary_refresh: Option<JoinHandle<()>>,
 ) -> SupervisedTasks {
     let mut tasks = SupervisedTasks::new().with_operations_endpoint(operations);
     if let Some(handle) = upstream_observation {
         tasks = tasks.with("upstream-observation probe", handle);
     }
-    if let Some(handle) = materialized_view_catchup {
-        tasks = tasks.with("materialized-view catch-up", handle);
+    if let Some(handle) = secondary_refresh {
+        tasks = tasks.with("secondary catch-up", handle);
     }
     tasks
 }
@@ -599,189 +587,19 @@ fn canonical_secondary_error(
     ExplorerConfigError::Store(MaterializedViewStoreError::CanonicalSecondary { operation, source })
 }
 
-fn catch_up_secondaries(
-    materialized_view_store: Option<&MaterializedViewStore>,
-    canonical_secondary: Option<&SharedCanonicalSecondary>,
-) -> Result<(), MaterializedViewStoreError> {
-    let mv_outcome = materialized_view_store.map_or(Ok(()), MaterializedViewStore::try_catch_up);
-    let canonical_outcome = canonical_secondary.map_or(Ok(()), |store| {
-        store.write().try_catch_up().map(|_| ()).map_err(|source| {
-            MaterializedViewStoreError::CanonicalSecondary {
-                operation: "catch up canonical secondary",
-                source,
-            }
-        })
-    });
-    mv_outcome.and(canonical_outcome)
-}
-
-fn open_materialized_view_store(
-    explorer_config: &ExplorerConfig,
-) -> Result<Option<MaterializedViewStore>, ExplorerConfigError> {
-    let materialized_view_path =
-        MaterializedViewStore::path_for_canonical(&explorer_config.storage.path);
-    let secondary_path = explorer_config
-        .storage
-        .secondary_path
-        .join("materialized-views");
-    let open_storage_phase = StartupPhase::OpenStorage.start();
-    match MaterializedViewStore::exists_at_path(&materialized_view_path) {
-        Ok(true) => {}
-        Ok(false) => {
-            tracing::info!(
-                target: "zinder::explorer",
-                event = "materialized_view_store_unavailable",
-                "materialized-view store unavailable; materialized-view-backed explorer capabilities disabled"
-            );
-            open_storage_phase.complete();
-            return Ok(None);
-        }
-        Err(error @ MaterializedViewStoreError::Open { .. }) => {
-            tracing::info!(
-                target: "zinder::explorer",
-                event = "materialized_view_store_unavailable",
-                error = %error,
-                "materialized-view store unavailable; materialized-view-backed explorer capabilities disabled"
-            );
-            open_storage_phase.complete();
-            return Ok(None);
-        }
-        Err(error) => {
-            log_refused_materialized_view_store(&error);
-            open_storage_phase.complete();
-            return Ok(None);
-        }
-    }
-    if let Err(error) = ensure_secondary_directory(explorer_config) {
-        open_storage_phase.fail(&error);
-        return Err(error);
-    }
-    match MaterializedViewStore::open_explorer_views_secondary(
-        &materialized_view_path,
-        &secondary_path,
-        MaterializedViewStoreOptions {
-            sync_writes: false,
-            rocksdb_resource_budget: explorer_config.storage.materialized_view_rocksdb_budget,
-            ..MaterializedViewStoreOptions::default()
-        },
-    ) {
-        Ok(handle) => {
-            open_storage_phase.complete();
-            Ok(Some(handle))
-        }
-        Err(error @ MaterializedViewStoreError::Open { .. }) => {
-            tracing::info!(
-                target: "zinder::explorer",
-                event = "materialized_view_store_unavailable",
-                error = %error,
-                "materialized-view store unavailable; materialized-view-backed explorer capabilities disabled"
-            );
-            open_storage_phase.complete();
-            Ok(None)
-        }
-        Err(error) => {
-            log_refused_materialized_view_store(&error);
-            open_storage_phase.complete();
-            Ok(None)
-        }
-    }
-}
-
-/// Logs a view store the Explorer refused to admit.
-///
-/// A refused view store disables only the view-backed methods: the Explorer
-/// keeps serving its canonical methods, and wallet serving never depends on
-/// it.
-fn log_refused_materialized_view_store(error: &MaterializedViewStoreError) {
-    tracing::warn!(
-        target: "zinder::explorer",
-        event = "materialized_view_store_refused",
-        error = %error,
-        "materialized-view store refused; materialized-view-backed explorer capabilities disabled until the views are rebuilt"
-    );
-}
-
-fn spawn_materialized_view_catchup_task<CatchUp>(
-    catch_up: CatchUp,
-    readiness: ComposedReadiness,
-    interval: Duration,
-    cancel: CancellationToken,
-) -> JoinHandle<()>
-where
-    CatchUp: Fn() -> Result<(), MaterializedViewStoreError> + Send + Sync + 'static,
-{
-    let catch_up = Arc::new(catch_up);
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(interval);
-        loop {
-            tokio::select! {
-                _ = interval.tick() => {
-                    let catch_up_fn = Arc::clone(&catch_up);
-                    let cause = match tokio::task::spawn_blocking(move || catch_up_fn()).await {
-                        Ok(Ok(())) => ReadinessCause::Ready,
-                        Ok(Err(error)) => {
-                            tracing::warn!(
-                                target: "zinder::explorer",
-                                event = "materialized_view_secondary_catchup_failed",
-                                error = %error,
-                                "materialized-view store secondary catchup failed"
-                            );
-                            materialized_view_catchup_failure_cause(&error)
-                        }
-                        Err(join_error) => {
-                            tracing::warn!(
-                                target: "zinder::explorer",
-                                event = "materialized_view_secondary_catchup_panicked",
-                                error = %join_error,
-                                "materialized-view store secondary catchup task failed"
-                            );
-                            ReadinessCause::StorageUnavailable
-                        }
-                    };
-                    readiness.publish_input(ReadinessInput::MaterializedViewCatchup, cause);
-                }
-                () = cancel.cancelled() => break,
-            }
-        }
-    })
-}
-
-const fn materialized_view_catchup_failure_cause(
-    error: &MaterializedViewStoreError,
-) -> ReadinessCause {
-    if matches!(
-        error,
-        MaterializedViewStoreError::SchemaMismatch { .. }
-            | MaterializedViewStoreError::ConsumerSchemaMismatch { .. }
-            | MaterializedViewStoreError::ConsumerNotDeclared { .. }
-            | MaterializedViewStoreError::ColumnFamilyIdentityMismatch { .. }
-            | MaterializedViewStoreError::CanonicalSecondary {
-                source: CanonicalStoreError::AdmissionRefused { .. },
-                ..
-            }
-    ) {
-        ReadinessCause::SchemaMismatch
-    } else {
-        ReadinessCause::StorageUnavailable
-    }
-}
-
 fn build_grpc_adapter(
     explorer_config: &ExplorerConfig,
     canonical_secondary: Option<SharedCanonicalSecondary>,
-    materialized_view_store: Option<MaterializedViewStore>,
 ) -> ExplorerQueryGrpcAdapter {
     let server_info = ExplorerServerInfoSettings {
         network: explorer_config.network,
     };
-    let has_materialized_view_store = materialized_view_store.is_some();
-    let mut grpc_adapter = ExplorerQueryGrpcAdapter::new(server_info)
-        .with_prevout_resolution_online(has_materialized_view_store);
+    // The fee capability also needs attached, current views, which the
+    // adapter checks per response; the store may attach after startup.
+    let mut grpc_adapter =
+        ExplorerQueryGrpcAdapter::new(server_info).with_prevout_resolution_online(true);
     if let Some(canonical_secondary) = canonical_secondary {
         grpc_adapter = grpc_adapter.with_canonical_store(canonical_secondary);
-    }
-    if let Some(materialized_view_store) = materialized_view_store {
-        grpc_adapter = grpc_adapter.with_materialized_view_store(materialized_view_store);
     }
     if let Some(endpoint) = explorer_config.wallet_query_endpoint.clone() {
         grpc_adapter = grpc_adapter.with_wallet_query_endpoint(endpoint);
@@ -866,22 +684,54 @@ mod tests {
         time::Duration,
     };
 
+    use parking_lot::RwLock;
     use tokio_util::sync::CancellationToken;
+    use zinder_core::{BlockHeight, Network};
+    use zinder_materialized_views::MaterializedViewStore;
     use zinder_runtime::{
         ComposedReadiness, Readiness, ReadinessCause, ReadinessInput, ReadinessState,
     };
-
-    use super::{
-        ExplorerConfigOverrides, load_explorer_config, open_explorer_stores,
-        spawn_materialized_view_catchup_task,
+    use zinder_store::{
+        CanonicalReorgPolicy, CanonicalStoreRequirements, RawBlobRetention,
+        RocksDbCanonicalSecondary, RocksDbResourceBudget,
     };
-    use crate::MaterializedViewStoreError;
+    use zinder_testkit::{
+        CanonicalBaseline, CanonicalWriterFixture, ChainFixture, sample_regtest_upgrade_activations,
+    };
 
-    async fn wait_for_cause(readiness: &Readiness, expected: &ReadinessCause) {
+    use super::secondaries::{ViewStoreOpen, try_open_materialized_view_store};
+    use super::{
+        ExplorerConfigOverrides, load_explorer_config, open_canonical_secondary,
+        spawn_secondary_catchup_task,
+    };
+    use crate::{MaterializedViewStoreError, MaterializedViewStoreOptions};
+
+    async fn wait_for(readiness: &Readiness, condition: impl Fn(&Readiness) -> bool) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while readiness.report().cause != *expected && tokio::time::Instant::now() < deadline {
+        while !condition(readiness) && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+    }
+
+    fn degraded_views(readiness: &Readiness) -> Option<ReadinessCause> {
+        readiness
+            .report()
+            .degraded
+            .into_iter()
+            .find(|dependency| dependency.input == ReadinessInput::MaterializedViewCatchup)
+            .map(|dependency| dependency.cause)
+    }
+
+    fn explorer_readiness() -> (Readiness, ComposedReadiness) {
+        let readiness = Readiness::default();
+        let composed = ComposedReadiness::with_required_and_dependency_inputs(
+            readiness.clone(),
+            &[ReadinessInput::CanonicalCatchup],
+            &[ReadinessInput::MaterializedViewCatchup],
+        );
+        composed.publish_admission(ReadinessState::ready(None));
+        composed.publish_input(ReadinessInput::CanonicalCatchup, ReadinessCause::Ready);
+        (readiness, composed)
     }
 
     #[test]
@@ -899,107 +749,103 @@ mod tests {
             },
         )?;
 
-        let (canonical_secondary, materialized_view_store) = open_explorer_stores(&config)?;
-
-        assert!(canonical_secondary.is_none());
-        assert!(materialized_view_store.is_none());
+        assert!(open_canonical_secondary(&config)?.is_none());
+        assert!(matches!(
+            try_open_materialized_view_store(&config)?,
+            ViewStoreOpen::Unavailable(_)
+        ));
         Ok(())
     }
 
     #[tokio::test]
-    async fn persistent_catchup_failure_lowers_readiness_with_typed_cause()
+    async fn a_failing_view_catch_up_degrades_the_explorer_without_making_it_unready()
     -> Result<(), tokio::task::JoinError> {
-        let readiness = Readiness::default();
-        let composed = ComposedReadiness::new(
-            readiness.clone(),
-            &[ReadinessInput::MaterializedViewCatchup],
-        );
-        composed.publish_admission(ReadinessState::ready(None));
+        let (readiness, composed) = explorer_readiness();
         let schema_mismatch = Arc::new(AtomicBool::new(true));
         let cancel = CancellationToken::new();
-        let handle = spawn_materialized_view_catchup_task(
+        let handle = spawn_secondary_catchup_task(
+            Some(|| Ok(())),
             {
                 let schema_mismatch = Arc::clone(&schema_mismatch);
                 move || {
-                    if schema_mismatch.load(Ordering::SeqCst) {
+                    Some(if schema_mismatch.load(Ordering::SeqCst) {
                         Err(MaterializedViewStoreError::SchemaMismatch {
                             persisted: 1,
                             running: 2,
                         })
                     } else {
-                        Err(MaterializedViewStoreError::ConsumerManifest {
-                            operation: "read",
-                            reason: "unreadable manifest".to_owned(),
-                        })
-                    }
+                        Ok(())
+                    })
                 }
             },
-            composed.clone(),
-            Duration::from_millis(1),
-            cancel.clone(),
-        );
-
-        wait_for_cause(&readiness, &ReadinessCause::SchemaMismatch).await;
-        let schema_cause = readiness.report().cause;
-        schema_mismatch.store(false, Ordering::SeqCst);
-        wait_for_cause(&readiness, &ReadinessCause::StorageUnavailable).await;
-        let storage_cause = readiness.report().cause;
-        cancel.cancel();
-        handle.await?;
-
-        assert_eq!(schema_cause, ReadinessCause::SchemaMismatch);
-        assert_eq!(storage_cause, ReadinessCause::StorageUnavailable);
-        assert!(!readiness.report().is_ready);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn successful_catchup_restores_readiness() -> Result<(), tokio::task::JoinError> {
-        let readiness = Readiness::default();
-        let composed = ComposedReadiness::new(
-            readiness.clone(),
-            &[ReadinessInput::MaterializedViewCatchup],
-        );
-        composed.publish_admission(ReadinessState::ready(None));
-        composed.publish_input(
-            ReadinessInput::MaterializedViewCatchup,
-            ReadinessCause::StorageUnavailable,
-        );
-        let cancel = CancellationToken::new();
-        let handle = spawn_materialized_view_catchup_task(
-            || Ok(()),
             composed,
             Duration::from_millis(1),
             cancel.clone(),
         );
 
-        wait_for_cause(&readiness, &ReadinessCause::Ready).await;
+        wait_for(&readiness, |readiness| degraded_views(readiness).is_some()).await;
+        let faulted = readiness.report();
+        schema_mismatch.store(false, Ordering::SeqCst);
+        wait_for(&readiness, |readiness| degraded_views(readiness).is_none()).await;
+        let recovered = degraded_views(&readiness);
         cancel.cancel();
         handle.await?;
 
+        assert!(
+            faulted.is_ready,
+            "a view fault must not take the Explorer out of rotation"
+        );
+        assert!(faulted.degraded.iter().any(|dependency| dependency.input
+            == ReadinessInput::MaterializedViewCatchup
+            && dependency.cause == ReadinessCause::SchemaMismatch));
+        assert_eq!(recovered, None);
         assert!(readiness.report().is_ready);
         Ok(())
     }
 
-    #[test]
-    fn catch_up_secondaries_advances_canonical_when_materialized_view_catchup_fails()
+    #[tokio::test]
+    async fn a_failing_canonical_catch_up_lowers_readiness_with_typed_cause()
+    -> Result<(), tokio::task::JoinError> {
+        let (readiness, composed) = explorer_readiness();
+        let failing = Arc::new(AtomicBool::new(true));
+        let cancel = CancellationToken::new();
+        let handle = spawn_secondary_catchup_task(
+            Some({
+                let failing = Arc::clone(&failing);
+                move || {
+                    if failing.load(Ordering::SeqCst) {
+                        Err(MaterializedViewStoreError::ConsumerManifest {
+                            operation: "read",
+                            reason: "unreadable".to_owned(),
+                        })
+                    } else {
+                        Ok(())
+                    }
+                }
+            }),
+            || None,
+            composed,
+            Duration::from_millis(1),
+            cancel.clone(),
+        );
+
+        wait_for(&readiness, |readiness| !readiness.report().is_ready).await;
+        let faulted = readiness.report();
+        failing.store(false, Ordering::SeqCst);
+        wait_for(&readiness, |readiness| readiness.report().is_ready).await;
+        cancel.cancel();
+        handle.await?;
+
+        assert!(!faulted.is_ready);
+        assert_eq!(faulted.cause, ReadinessCause::StorageUnavailable);
+        assert!(readiness.report().is_ready);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_view_store_removed_under_the_explorer_leaves_canonical_reads_ready()
     -> Result<(), Box<dyn std::error::Error>> {
-        use parking_lot::RwLock;
-        use tempfile::tempdir;
-        use zinder_core::{BlockHeight, Network};
-        use zinder_materialized_views::MaterializedViewStore;
-        use zinder_store::{
-            CanonicalReorgPolicy, CanonicalStoreRequirements, RawBlobRetention,
-            RocksDbCanonicalSecondary, RocksDbResourceBudget,
-        };
-        use zinder_testkit::{
-            CanonicalBaseline, CanonicalWriterFixture, ChainFixture,
-            sample_regtest_upgrade_activations,
-        };
-
-        use crate::MaterializedViewStoreOptions;
-
-        let temp = tempdir()?;
+        let temp = tempfile::tempdir()?;
         let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(2);
         let activations = sample_regtest_upgrade_activations();
         let mut writer = CanonicalWriterFixture::publish(
@@ -1033,18 +879,57 @@ mod tests {
                 ..MaterializedViewStoreOptions::default()
             },
         )?;
-
         drop(mv_primary);
         std::fs::remove_dir_all(&mv_primary_path)?;
         writer.append_live_block(&chain)?;
 
-        let outcome = super::catch_up_secondaries(Some(&mv_secondary), Some(&canonical_secondary));
-        assert!(outcome.is_err());
+        let (readiness, composed) = explorer_readiness();
+        let cancel = CancellationToken::new();
+        let handle = spawn_secondary_catchup_task(
+            Some({
+                let canonical_secondary = Arc::clone(&canonical_secondary);
+                move || {
+                    canonical_secondary
+                        .write()
+                        .try_catch_up()
+                        .map(drop)
+                        .map_err(|source| MaterializedViewStoreError::CanonicalSecondary {
+                            operation: "catch up canonical secondary",
+                            source,
+                        })
+                }
+            }),
+            {
+                let mv_secondary = mv_secondary.clone();
+                move || Some(mv_secondary.try_catch_up())
+            },
+            composed,
+            Duration::from_millis(1),
+            cancel.clone(),
+        );
+        wait_for(&readiness, |readiness| degraded_views(readiness).is_some()).await;
+        cancel.cancel();
+        handle.await?;
+
+        assert!(readiness.report().is_ready);
+        assert!(degraded_views(&readiness).is_some());
+        assert!(
+            mv_secondary.replay_stop_watch().stopped(),
+            "views the secondary cannot refresh are withdrawn"
+        );
         assert_eq!(
             canonical_secondary.read().chain_epoch()?.visible_tip_height,
             BlockHeight::new(2)
         );
         Ok(())
+    }
+
+    #[test]
+    fn an_explorer_without_views_reports_no_view_dependency() {
+        let (readiness, _composed) = explorer_readiness();
+
+        assert!(readiness.report().is_ready);
+        assert_eq!(degraded_views(&readiness), None);
     }
 }
 

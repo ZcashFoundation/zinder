@@ -1423,16 +1423,26 @@ fn seeded_deltas() -> [SeedDelta; 3] {
     ]
 }
 
+/// Returns the view store's directory too: the Explorer's secondary catches
+/// up from the primary inside it for as long as the test runs.
 async fn spawn_deltas_explorer(
     deltas: &[SeedDelta],
-) -> Result<(ExplorerQueryClient<Channel>, ServerHandle, ServerHandle)> {
+) -> Result<(
+    ExplorerQueryClient<Channel>,
+    ServerHandle,
+    ServerHandle,
+    tempfile::TempDir,
+)> {
     let chain_fixture = ChainFixture::new(Network::ZcashRegtest).extend_blocks(1);
     let (_store_fixture, wallet_addr, wallet_handle) =
         spawn_wallet_query_server(&chain_fixture).await?;
-    let seeded = seeded_deltas_materialized_view_store(DELTAS_TEST_ADDRESS, deltas)?;
+    let SeededMaterializedViewStore {
+        tempdir,
+        secondary_store,
+    } = seeded_deltas_materialized_view_store(DELTAS_TEST_ADDRESS, deltas)?;
     let (client, explorer_handle) =
-        spawn_explorer_query_server(seeded.secondary_store, wallet_addr).await?;
-    Ok((client, explorer_handle, wallet_handle))
+        spawn_explorer_query_server(secondary_store, wallet_addr).await?;
+    Ok((client, explorer_handle, wallet_handle, tempdir))
 }
 
 /// Per-event rows arrive ascending by height with correct signs and indices,
@@ -1440,7 +1450,8 @@ async fn spawn_deltas_explorer(
 #[tokio::test]
 async fn explorer_query_serves_transparent_address_deltas_ascending() -> Result<()> {
     let deltas = seeded_deltas();
-    let (mut client, explorer_handle, wallet_handle) = spawn_deltas_explorer(&deltas).await?;
+    let (mut client, explorer_handle, wallet_handle, _views_directory) =
+        spawn_deltas_explorer(&deltas).await?;
 
     let common = client
         .server_info(ServerInfoRequest {})
@@ -1484,7 +1495,8 @@ async fn explorer_query_serves_transparent_address_deltas_ascending() -> Result<
 #[tokio::test]
 async fn explorer_query_pages_transparent_address_deltas() -> Result<()> {
     let deltas = seeded_deltas();
-    let (mut client, explorer_handle, wallet_handle) = spawn_deltas_explorer(&deltas).await?;
+    let (mut client, explorer_handle, wallet_handle, _views_directory) =
+        spawn_deltas_explorer(&deltas).await?;
 
     let ranged = client
         .transparent_address_deltas(deltas_request(DELTAS_TEST_ADDRESS, 11, 100, 0, Vec::new()))

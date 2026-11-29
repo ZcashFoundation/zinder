@@ -18,7 +18,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -486,7 +486,7 @@ pub struct MaterializedViewTransitionProgress {
     pub reverted: bool,
 }
 
-/// Why block replay stopped on a recorded transition instead of continuing it.
+/// Why block replay stopped instead of continuing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum MaterializedViewReplayStop {
@@ -495,6 +495,9 @@ pub enum MaterializedViewReplayStop {
     /// The record is in a phase, version, or pairing this release cannot
     /// continue.
     TransitionUnsupported,
+    /// A view refused a write in a way retrying cannot heal, such as a revert
+    /// whose undo entry is missing.
+    ViewWriteRefused,
 }
 
 /// How far one chain-event write takes its transition.
@@ -609,10 +612,14 @@ pub struct MaterializedViewStore {
     /// Counts completed secondary catch-ups, so a reader can tell whether its
     /// direct reads all came from one secondary state.
     catch_up_generation: Arc<AtomicU64>,
+    /// Whether the latest secondary catch-up failed, so readers serve no view
+    /// from a state the secondary could not refresh or validate.
+    catch_up_failed: Arc<AtomicBool>,
 }
 
-/// Whether the replay-stop marker was absent when a reader admitted the views,
-/// and the catch-up generation it saw.
+/// Whether the views were current when a reader admitted them: the
+/// replay-stop marker absent and the latest secondary catch-up successful. It
+/// also records the generation of those observations.
 ///
 /// See [`MaterializedViewStore::replay_stop_watch`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -622,8 +629,8 @@ pub struct MaterializedViewReplayStopWatch {
 }
 
 impl MaterializedViewReplayStopWatch {
-    /// Returns whether the views were stopped, or the marker unreadable, when
-    /// the watch was taken.
+    /// Returns whether the views were stopped, the marker unreadable, or the
+    /// latest secondary catch-up failed when the watch was taken.
     #[must_use]
     pub const fn stopped(self) -> bool {
         self.stopped
@@ -1162,28 +1169,6 @@ impl MaterializedViewStore {
         Self::open_primary(path.as_ref(), options, ManifestAdmission::ExactBundled)
     }
 
-    /// Returns whether `path` holds a view store whose writer has recorded
-    /// its manifest, so a reader that opens it now sees its final admission.
-    ///
-    /// A store this release would refuse, such as an older format, counts as
-    /// recorded, because waiting cannot change the reader's answer; a store
-    /// that cannot be read yet does not.
-    #[must_use]
-    pub fn manifest_recorded_at_path(path: impl AsRef<Path>) -> bool {
-        match Self::probe_existing_store_at_path(
-            path.as_ref(),
-            RocksDbResourceBudget::read_only_probe_defaults(),
-        ) {
-            Ok(Some(probed)) => !probed.recorded_consumers.is_empty(),
-            Ok(None)
-            | Err(
-                MaterializedViewStoreError::Open { .. }
-                | MaterializedViewStoreError::Operation { .. },
-            ) => false,
-            Err(_) => true,
-        }
-    }
-
     /// Reports whether `path` holds an initialized materialized-view store,
     /// without opening it for writes.
     ///
@@ -1298,6 +1283,7 @@ impl MaterializedViewStore {
             logical_write_bytes: Arc::new(AtomicU64::new(0)),
             replay_stop_generation: Arc::new(AtomicU64::new(0)),
             catch_up_generation: Arc::new(AtomicU64::new(0)),
+            catch_up_failed: Arc::new(AtomicBool::new(false)),
         };
         store.admit_locked_primary(is_fresh_store, manifest_admission)?;
         store.record_rocksdb_properties();
@@ -1403,6 +1389,7 @@ impl MaterializedViewStore {
             logical_write_bytes: Arc::new(AtomicU64::new(0)),
             replay_stop_generation: Arc::new(AtomicU64::new(0)),
             catch_up_generation: Arc::new(AtomicU64::new(0)),
+            catch_up_failed: Arc::new(AtomicBool::new(false)),
         };
         store.admit_open_secondary_store(manifest_admission)?;
         store.record_rocksdb_properties();
@@ -1443,14 +1430,24 @@ impl MaterializedViewStore {
             return Ok(());
         }
         let _catch_up_guard = self.catch_up_barrier.write();
-        Self::retry_secondary_validation(
+        let outcome = Self::retry_secondary_validation(
             true,
             || self.catch_up_secondary(),
             || {
                 self.require_matching_store_format_version()?;
                 self.validate_consumer_schemas()
             },
-        )
+        );
+        // A failed catch-up withdraws the views until one succeeds, and
+        // either change moves the generation a reader's watch compares.
+        if self
+            .catch_up_failed
+            .swap(outcome.is_err(), Ordering::AcqRel)
+            != outcome.is_err()
+        {
+            self.replay_stop_generation.fetch_add(1, Ordering::AcqRel);
+        }
+        outcome
     }
 
     fn retry_secondary_validation(
@@ -1519,7 +1516,8 @@ impl MaterializedViewStore {
         let _settled = self.is_secondary.then(|| self.catch_up_barrier.read());
         MaterializedViewReplayStopWatch {
             generation: self.replay_stop_generation.load(Ordering::Acquire),
-            stopped: !matches!(self.replay_stop(), Ok(None)),
+            stopped: self.catch_up_failed.load(Ordering::Acquire)
+                || !matches!(self.replay_stop(), Ok(None)),
         }
     }
 
@@ -3592,12 +3590,14 @@ const fn encode_replay_stop(stop: MaterializedViewReplayStop) -> u8 {
     match stop {
         MaterializedViewReplayStop::TransitionReplaced => 1,
         MaterializedViewReplayStop::TransitionUnsupported => 2,
+        MaterializedViewReplayStop::ViewWriteRefused => 3,
     }
 }
 
 const fn decode_replay_stop(payload: &[u8]) -> MaterializedViewReplayStop {
     match payload {
         [REPLAY_STOP_VERSION, 1] => MaterializedViewReplayStop::TransitionReplaced,
+        [REPLAY_STOP_VERSION, 3] => MaterializedViewReplayStop::ViewWriteRefused,
         _ => MaterializedViewReplayStop::TransitionUnsupported,
     }
 }
@@ -4043,6 +4043,51 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_secondary_catch_up_withdraws_the_views_until_one_succeeds() -> Result<()> {
+        let directory = tempdir()?;
+        let primary_path = directory.path().join("primary");
+        let primary =
+            MaterializedViewStore::open(&primary_path, MaterializedViewStoreOptions::default())?;
+        let secondary = MaterializedViewStore::open_secondary(
+            &primary_path,
+            directory.path().join("secondary"),
+            MaterializedViewStoreOptions::default(),
+        )?;
+        let admitted = secondary.replay_stop_watch();
+        assert!(!admitted.stopped());
+
+        let other_format = MATERIALIZED_VIEW_STORE_FORMAT_VERSION.wrapping_add(1);
+        primary.put(
+            MaterializedViewStoreTable::ConsumerMetadata,
+            STORE_FORMAT_VERSION_KEY,
+            &other_format.to_be_bytes(),
+        )?;
+        assert!(secondary.try_catch_up().is_err());
+        assert!(
+            secondary.replay_stop_watch().stopped(),
+            "views the secondary could not validate are not current"
+        );
+        assert!(!secondary.replay_stop_unchanged_since(admitted));
+
+        primary.put(
+            MaterializedViewStoreTable::ConsumerMetadata,
+            STORE_FORMAT_VERSION_KEY,
+            &MATERIALIZED_VIEW_STORE_FORMAT_VERSION.to_be_bytes(),
+        )?;
+        secondary.try_catch_up()?;
+        let recovered = secondary.replay_stop_watch();
+        assert!(
+            !recovered.stopped(),
+            "a successful catch-up restores the views"
+        );
+        assert_ne!(
+            recovered, admitted,
+            "a watch from before the fault stays invalid"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_replay_stop_marker_reads_back_and_no_page_write_clears_it() -> Result<()> {
         let directory = tempdir()?;
         let store =
@@ -4051,6 +4096,7 @@ mod tests {
         for stop in [
             MaterializedViewReplayStop::TransitionReplaced,
             MaterializedViewReplayStop::TransitionUnsupported,
+            MaterializedViewReplayStop::ViewWriteRefused,
         ] {
             store.record_replay_stop(stop)?;
             assert_eq!(store.replay_stop()?, Some(stop));

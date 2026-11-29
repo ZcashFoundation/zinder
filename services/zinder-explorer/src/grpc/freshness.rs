@@ -22,10 +22,13 @@ use zinder_materialized_views::{
     BLOCK_SUMMARY_COLUMN_FAMILY, BLOCK_SUMMARY_CONSUMER_NAME, MaterializedViewStore,
 };
 
+use super::canonical_read::SharedCanonicalSecondary;
 use super::error::ExplorerError;
+use zinder_core::wire::decode_rpc_block_hash_hex;
 use zinder_proto::v1::explorer::{BlockSummaryRecord, ExplorerFreshness};
 use zinder_proto::v1::wallet::{self, ChainView, IndexedTip, MaterializedViewStatus, UpstreamTip};
 use zinder_source::{NodeSource, UpstreamHealthSnapshot};
+use zinder_store::BlockHashLookup;
 
 /// Shared, lock-protected handle to the most recent
 /// [`UpstreamHealthSnapshot`] the adapter has observed.
@@ -55,6 +58,14 @@ impl UpstreamObservationCache {
 
     async fn store(&self, snapshot: UpstreamHealthSnapshot) {
         *self.inner.write().await = Some(snapshot);
+    }
+
+    /// Holds the cache, so a test can park a handler at its first await.
+    #[cfg(test)]
+    pub(crate) async fn hold(
+        &self,
+    ) -> tokio::sync::RwLockWriteGuard<'_, Option<UpstreamHealthSnapshot>> {
+        self.inner.write().await
     }
 }
 
@@ -197,6 +208,58 @@ fn explorer_freshness(
         snapshot_age_millis,
         capability_version: capability_version.to_owned(),
         unavailable: Vec::new(),
+    }
+}
+
+/// Refuses a response whose view rows end on a block the canonical chain
+/// replaced.
+///
+/// Heights alone cannot tell a lagging view from a displaced one, so the
+/// views' newest block is compared by hash: with the tip `chain_epoch` reports
+/// when both sit at one height, and with the visible best chain of the
+/// Explorer's canonical secondary when it has one. A secondary that has not
+/// yet indexed the views' newest block cannot refuse it.
+pub(crate) fn require_indexed_tip_canonical(
+    freshness: &ExplorerFreshness,
+    chain_epoch: &wallet::ChainEpoch,
+    canonical_store: Option<&SharedCanonicalSecondary>,
+    method: &'static str,
+) -> Result<(), Status> {
+    let Some(indexed) = freshness
+        .chain_view
+        .as_ref()
+        .and_then(|chain_view| chain_view.indexed_tip.as_ref())
+        .and_then(|indexed_tip| indexed_tip.tip.as_ref())
+    else {
+        return Ok(());
+    };
+    let displaced_from_reported_tip = chain_epoch
+        .visible_tip
+        .as_ref()
+        .is_some_and(|visible| visible.height == indexed.height && visible.hash != indexed.hash);
+    if displaced_from_reported_tip
+        || canonical_store.is_some_and(|store| indexed_tip_displaced(store, indexed))
+    {
+        return Err(ExplorerError::upstream_unreachable(format!(
+            "{method} is unavailable because the materialized views end on a block the \
+             canonical chain replaced; retry once they catch up"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+fn indexed_tip_displaced(store: &SharedCanonicalSecondary, indexed: &wallet::BlockTip) -> bool {
+    let Ok(hash) = decode_rpc_block_hash_hex(&indexed.hash) else {
+        return true;
+    };
+    let canonical = store.read();
+    match canonical.block_hash_lookup(hash) {
+        Ok(BlockHashLookup::Resolved(block)) => block.height.value() != indexed.height,
+        Ok(BlockHashLookup::NotInBestChain) | Err(_) => true,
+        Ok(BlockHashLookup::NotIndexed) => canonical
+            .chain_epoch()
+            .is_ok_and(|epoch| epoch.visible_tip_height.value() >= indexed.height),
     }
 }
 

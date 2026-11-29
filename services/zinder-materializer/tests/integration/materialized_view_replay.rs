@@ -605,12 +605,70 @@ async fn a_reorg_whose_undo_entry_is_missing_fails_without_changing_rows_state_o
     let outcome = harness.tailer(&view).catch_up();
 
     assert!(
-        outcome.is_err(),
-        "a revert without its undo entry must fail the whole write"
+        matches!(outcome, Err(MaterializerError::ViewWriteRefused { .. })),
+        "a revert without its undo entry must fail the whole write: {outcome:?}"
     );
     assert_eq!(all_view_rows(&view)?, rows_before);
     assert_eq!(consumer_states(&view)?, states_before);
     assert_eq!(chain_event_cursors(&view)?, cursors_before);
+    // No retry can supply the undo entry, so the refusal stops replay for
+    // good and readers withdraw the displaced rows.
+    assert_eq!(
+        view.replay_stop()?,
+        Some(MaterializedViewReplayStop::ViewWriteRefused)
+    );
+    assert!(matches!(
+        harness.tailer(&view).catch_up(),
+        Err(MaterializerError::ReplayStopped { .. })
+    ));
+    assert_eq!(all_view_rows(&view)?, rows_before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn views_stopped_on_a_displaced_branch_never_report_live() -> Result<(), Box<dyn Error>> {
+    let mut harness = CanonicalHarness::baseline().await?;
+    harness.follow_to_tip().await?;
+    let (directory, view) = view_store()?;
+    harness.tailer(&view).catch_up()?;
+    drop(view);
+    delete_consumer_row(
+        directory.path(),
+        zinder_materialized_views::TRANSPARENT_OUTPOINT_SPEND_INDEX_COLUMN_FAMILY,
+        &zinder_core::wire::encode_height_key_ascending(BlockHeight::new(CHAIN_TIP_HEIGHT)),
+    )?;
+    let view = open_view_store(directory.path())?;
+    harness.replace_tip().await?;
+    // The tailer's first status refresh then already compares the views with
+    // the replacing branch.
+    harness.canonical.write().try_catch_up()?;
+    let readiness = ComposedReadiness::new(Readiness::default(), &[]);
+    readiness.update_admission(|admission| admission.phase = Some(IngestPhase::FollowingTip));
+    let gate = zinder_materializer::ViewBackfillGate::new(readiness);
+    let cancel = CancellationToken::new();
+
+    let handle = spawn_materialized_view_tailer_task(
+        harness.tailer(&view),
+        Duration::from_millis(10),
+        gate.clone(),
+        cancel.clone(),
+    );
+    let stopped = wait_until(|| {
+        matches!(
+            view.replay_stop(),
+            Ok(Some(MaterializedViewReplayStop::ViewWriteRefused))
+        ) && materialized_view_status(&view).is_ok()
+    })
+    .await;
+    cancel.cancel();
+    handle.await?;
+    stopped?;
+
+    assert_ne!(
+        materialized_view_status(&view)?.health,
+        MaterializedViewHealth::Live as i32
+    );
+    assert!(!gate.is_open(), "historical work must stay closed");
     Ok(())
 }
 

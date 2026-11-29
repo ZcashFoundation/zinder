@@ -955,7 +955,8 @@ fn open_seeded_materialized_view_store(
     let record = BlockSummaryRecord {
         summary: Some(BlockSummary {
             block_height: 1,
-            block_hash: encode_rpc_block_hash_hex(fixture_block.hash),
+            // The fake WalletQuery reports this block as its canonical tip.
+            block_hash: test_block_tip().hash,
             block_time_unix_seconds: i64::from(fixture_block.block_time_seconds),
             transaction_count: 1,
             previous_block_hash: encode_rpc_block_hash_hex(fixture_block.parent_hash),

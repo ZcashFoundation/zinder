@@ -39,8 +39,6 @@ pub enum StartupStage {
     BootstrappingCanonical,
     /// Catching up wallet projection from the canonical store.
     CatchingUpWalletProjection,
-    /// Waiting for Explorer materialized views and `ExplorerQuery` readiness.
-    WaitingForExplorerViews,
     /// Waiting for public serving listeners to transition ready.
     WaitingForServingListeners,
     /// All required roles are healthy and serving.
@@ -58,7 +56,6 @@ impl StartupStage {
         match self {
             Self::BootstrappingCanonical => "bootstrapping_canonical",
             Self::CatchingUpWalletProjection => "catching_up_wallet_projection",
-            Self::WaitingForExplorerViews => "waiting_for_explorer_views",
             Self::WaitingForServingListeners => "waiting_for_serving_listeners",
             Self::Ready => "ready",
             Self::ShuttingDown => "shutting_down",
@@ -762,6 +759,34 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn an_explorer_preset_is_ready_while_its_materializer_is_absent() {
+        let ready = |role| {
+            let mut snapshot = RoleOpsSnapshot::starting(role, true, None);
+            snapshot.ready = true;
+            snapshot
+        };
+        let mut materializer = RoleOpsSnapshot::starting(ServiceRole::Materializer, false, None);
+        "exited".clone_into(&mut materializer.state);
+        let shared = SharedOpsState::new(
+            "serve",
+            "explorer",
+            "zcash-regtest",
+            vec![
+                ready(ServiceRole::Ingest),
+                materializer,
+                ready(ServiceRole::Projector),
+                ready(ServiceRole::Query),
+                ready(ServiceRole::CompatLightwalletd),
+                ready(ServiceRole::Explorer),
+                ready(ServiceRole::CompatCipherscan),
+            ],
+        );
+        shared.set_stage(StartupStage::Ready);
+
+        assert_eq!(shared.ready_summary().status, "ready");
     }
 
     #[test]

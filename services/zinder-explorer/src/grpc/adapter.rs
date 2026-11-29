@@ -11,7 +11,7 @@
 //! `Channel` is internally pooled and clone-cheap) so the explorer never
 //! opens one HTTP/2 connection per request.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
@@ -157,14 +157,31 @@ pub struct ExplorerQueryGrpcAdapter {
     wallet_query_bearer_token: Option<BearerToken>,
     bearer_token: Option<BearerToken>,
     canonical_store: Option<SharedCanonicalSecondary>,
-    materialized_view_store: Option<MaterializedViewStore>,
-    transaction_history_materialized_view_reader:
-        Option<Arc<dyn TransactionHistoryMaterializedViewReadApi>>,
+    /// Set at most once, possibly after the adapter starts serving; every
+    /// clone shares it.
+    materialized_views: Arc<OnceLock<AttachedViews>>,
     network_upgrade_activations: NetworkUpgradeActivationsCache,
     wallet_channel: Option<LazyZinderGrpcChannel>,
     wallet_capabilities: WalletCapabilityDiscovery,
     prevout_resolution_online: bool,
     upstream_observation_cache: UpstreamObservationCache,
+}
+
+/// The admitted view store and the reader built over it, attached together.
+struct AttachedViews {
+    store: MaterializedViewStore,
+    transaction_history: Arc<dyn TransactionHistoryMaterializedViewReadApi>,
+}
+
+impl AttachedViews {
+    fn new(store: MaterializedViewStore) -> Self {
+        Self {
+            transaction_history: Arc::new(TransactionHistoryMaterializedViewReader::new(
+                store.clone(),
+            )),
+            store,
+        }
+    }
 }
 
 impl ExplorerQueryGrpcAdapter {
@@ -177,8 +194,7 @@ impl ExplorerQueryGrpcAdapter {
             wallet_query_bearer_token: None,
             bearer_token: None,
             canonical_store: None,
-            materialized_view_store: None,
-            transaction_history_materialized_view_reader: None,
+            materialized_views: Arc::new(OnceLock::new()),
             network_upgrade_activations: NetworkUpgradeActivationsCache::new(settings.network),
             wallet_channel: None,
             wallet_capabilities: WalletCapabilityDiscovery::default(),
@@ -201,11 +217,27 @@ impl ExplorerQueryGrpcAdapter {
     /// materialized `BlockSummary` records.
     #[must_use]
     pub fn with_materialized_view_store(mut self, store: MaterializedViewStore) -> Self {
-        self.transaction_history_materialized_view_reader = Some(Arc::new(
-            TransactionHistoryMaterializedViewReader::new(store.clone()),
-        ));
-        self.materialized_view_store = Some(store);
+        self.materialized_views = Arc::new(OnceLock::from(AttachedViews::new(store)));
         self
+    }
+
+    /// Attaches the view store to an adapter that may already be serving.
+    ///
+    /// Every clone of the adapter, including the one inside a running server,
+    /// sees the store from its next request. A response that spans the
+    /// attachment is refused as retryably unavailable. Returns `false`, and
+    /// keeps the attached store, when one is already attached.
+    #[must_use]
+    pub fn attach_materialized_view_store(&self, store: MaterializedViewStore) -> bool {
+        self.materialized_views
+            .set(AttachedViews::new(store))
+            .is_ok()
+    }
+
+    /// Returns whether a view store is attached.
+    #[must_use]
+    pub fn has_materialized_view_store(&self) -> bool {
+        self.materialized_views.get().is_some()
     }
 
     /// Configures the `WalletQuery` endpoint the balance handler reads from.
@@ -317,9 +349,9 @@ impl ExplorerQueryGrpcAdapter {
     fn advertised_capability_readiness(&self) -> ExplorerReadiness {
         let wallet_query_online = self.wallet_query_endpoint.is_some();
         let transaction_history_readiness = self
-            .transaction_history_materialized_view_reader
-            .as_ref()
-            .and_then(|reader| reader.readiness().ok());
+            .materialized_views
+            .get()
+            .and_then(|views| views.transaction_history.readiness().ok());
         let transaction_history_complete = transaction_history_readiness.is_some_and(|state| {
             transaction_history_matches_canonical_tip(state, self.canonical_store.as_ref())
         });
@@ -481,16 +513,10 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
         // upstream observation carry the rest of the freshness signal.
         let freshness = attach_upstream_observation(
             &self.upstream_observation_cache,
-            build_explorer_freshness(
-                self.materialized_view_store.as_ref(),
-                EXPLORER_SERVER_INFO_V1,
-                None,
-                0,
-            )?,
+            build_explorer_freshness(self.attached_store(), EXPLORER_SERVER_INFO_V1, None, 0)?,
         )
         .await;
-        let materialized_view_status =
-            read_materialized_view_status(self.materialized_view_store.as_ref())?;
+        let materialized_view_status = read_materialized_view_status(self.attached_store())?;
         let wallet = if self.wallet_channel.is_some() {
             self.wallet_capabilities
                 .current(async {
@@ -1451,6 +1477,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             let mut client = self.wallet_client(OP.method).await?;
             query_recent_transactions(
                 materialized_view_store,
+                self.canonical_store.as_ref(),
                 &mut client,
                 &self.upstream_observation_cache,
                 request,
@@ -1478,6 +1505,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             let mut client = self.wallet_client(OP.method).await?;
             query_overview_snapshot(
                 materialized_view_store,
+                self.canonical_store.as_ref(),
                 &mut client,
                 &self.upstream_observation_cache,
                 request,
@@ -1576,8 +1604,9 @@ impl ExplorerQueryGrpcAdapter {
     fn require_transaction_history_materialized_view_reader(
         &self,
     ) -> Result<&Arc<dyn TransactionHistoryMaterializedViewReadApi>, Status> {
-        self.transaction_history_materialized_view_reader
-            .as_ref()
+        self.materialized_views
+            .get()
+            .map(|views| &views.transaction_history)
             .ok_or_else(|| {
                 ExplorerError::dependency_not_configured(
                     "TransactionHistory requires a materialized-view reader",
@@ -1590,8 +1619,7 @@ impl ExplorerQueryGrpcAdapter {
     /// the store carries the exact Explorer view manifest, because only that
     /// manifest admits the view-backed readers.
     fn materialized_view_identities(&self) -> Vec<String> {
-        self.materialized_view_store
-            .as_ref()
+        self.attached_store()
             .filter(|store| store.has_explorer_view_manifest())
             .map_or_else(Vec::new, |store| {
                 store
@@ -1601,33 +1629,36 @@ impl ExplorerQueryGrpcAdapter {
             })
     }
 
-    /// Returns the view store only while it proves replay is not stopped.
+    /// Returns the attached view store, current or not.
+    fn attached_store(&self) -> Option<&MaterializedViewStore> {
+        self.materialized_views.get().map(|views| &views.store)
+    }
+
+    /// Returns the view store only while its views are current.
     ///
-    /// A stopped replay, or a marker that cannot be read, serves no view as
-    /// current, so optional view-backed fields stay unavailable and view
-    /// capabilities are withheld.
+    /// A stopped replay, a marker that cannot be read, or a failed secondary
+    /// catch-up serves no view as current, so optional view-backed fields stay
+    /// unavailable and view capabilities are withheld.
     fn views(&self) -> Option<&MaterializedViewStore> {
-        self.materialized_view_store
-            .as_ref()
+        self.attached_store()
             .filter(|store| !store.replay_stop_watch().stopped())
     }
 
     /// Admits the views for one response, before any view read.
     fn views_watch(&self) -> Option<MaterializedViewReplayStopWatch> {
-        self.materialized_view_store
-            .as_ref()
+        self.attached_store()
             .map(MaterializedViewStore::replay_stop_watch)
     }
 
     /// Refuses a response whose view reads may have spanned a state in which
-    /// replay was stopped.
+    /// the views were not current, or the attachment of the view store.
     ///
     /// The secondary moves between states only by catching up, and every
-    /// catch-up that observes the replay-stop marker appear or clear moves the
-    /// watch's generation. A response admitted while the views were current
-    /// is served only if no catch-up during it observed the marker, so the
-    /// marker and every view row it read describe states in which replay was
-    /// not stopped.
+    /// catch-up that observes the replay-stop marker appear or clear, or that
+    /// fails or recovers, moves the watch's generation. A response admitted
+    /// while the views were current is served only if no catch-up during it
+    /// observed such a change, so every view row it read describes states in
+    /// which the views were current.
     fn confirm_views<T>(
         &self,
         watch: Option<MaterializedViewReplayStopWatch>,
@@ -1635,33 +1666,36 @@ impl ExplorerQueryGrpcAdapter {
         outcome: Result<T, Status>,
     ) -> Result<T, Status> {
         let response = outcome?;
-        let (Some(watch), Some(store)) = (watch, self.materialized_view_store.as_ref()) else {
-            return Ok(response);
-        };
         // The watch must be unchanged whether the request began with the
-        // views current or stopped: a stop or a catch-up that observed one
-        // during the request means its reads may span both states.
-        if store.replay_stop_watch() == watch {
+        // views current or not: a change during the request means its reads
+        // may span both states. A store attached during the request means its
+        // reads may span its absence and its presence.
+        let unchanged = match (watch, self.attached_store()) {
+            (None, None) => true,
+            (Some(watch), Some(store)) => store.replay_stop_watch() == watch,
+            (None, Some(_)) | (Some(_), None) => false,
+        };
+        if unchanged {
             return Ok(response);
         }
         Err(ExplorerError::upstream_unreachable(format!(
-            "{method} is unavailable because materialized-view replay stopped while the \
+            "{method} is unavailable because the materialized views changed state while the \
              response was read; retry"
         ))
         .into())
     }
 
     /// Returns the view store for `method`, failing as retryably unavailable
-    /// while block replay is stopped on an interrupted transition.
+    /// while its views are not current.
     fn views_for(&self, method: &'static str) -> Result<Option<&MaterializedViewStore>, Status> {
-        let Some(store) = self.materialized_view_store.as_ref() else {
+        let Some(store) = self.attached_store() else {
             return Ok(None);
         };
         if store.replay_stop_watch().stopped() {
             return Err(ExplorerError::upstream_unreachable(format!(
-                "{method} is unavailable because materialized-view replay stopped on an \
-                 interrupted transition, or its replay state could not be read; the operator \
-                 must rebuild the views"
+                "{method} is unavailable because the materialized views are not current: \
+                 replay stopped, which needs the operator to rebuild the views, or the view \
+                 store could not be read; retry"
             ))
             .into());
         }
@@ -2358,6 +2392,80 @@ mod tests {
             readiness_state,
             Some(&shared),
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_store_attached_while_serving_reaches_every_clone_and_refuses_a_spanning_response()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempdir()?;
+        let store =
+            MaterializedViewStore::open(directory.path(), MaterializedViewStoreOptions::default())?;
+        let serving = ExplorerQueryGrpcAdapter::new(ExplorerServerInfoSettings {
+            network: zinder_core::Network::ZcashRegtest,
+        });
+        let attacher = serving.clone();
+
+        let watch = serving.views_watch();
+        assert!(serving.views().is_none(), "no store is attached yet");
+        assert!(attacher.attach_materialized_view_store(store.clone()));
+
+        assert!(
+            serving.views().is_some(),
+            "the serving clone sees the store from its next request"
+        );
+        let refused = serving
+            .confirm_views(watch, "BlockSummariesInRange", Ok(()))
+            .err()
+            .ok_or("a response that spanned the attachment must be refused")?;
+        assert_eq!(refused.code(), tonic::Code::Unavailable);
+        assert!(
+            !attacher.attach_materialized_view_store(store),
+            "a second attachment keeps the first store"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_server_info_response_that_spans_a_replay_stop_is_refused()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempdir()?;
+        let primary_path = directory.path().join("primary");
+        let primary =
+            MaterializedViewStore::open(&primary_path, MaterializedViewStoreOptions::default())?;
+        let secondary = MaterializedViewStore::open_secondary(
+            &primary_path,
+            directory.path().join("secondary"),
+            MaterializedViewStoreOptions::default(),
+        )?;
+        let adapter = ExplorerQueryGrpcAdapter::new(ExplorerServerInfoSettings {
+            network: zinder_core::Network::ZcashRegtest,
+        })
+        .with_materialized_view_store(secondary.clone());
+
+        // ServerInfo admits the views, reads their freshness, and then waits
+        // on the upstream observation this test holds.
+        let held = adapter.upstream_observation_cache.hold().await;
+        let request = tokio::spawn({
+            let adapter = adapter.clone();
+            async move {
+                adapter
+                    .server_info(Request::new(ServerInfoRequest {}))
+                    .await
+            }
+        });
+        tokio::task::yield_now().await;
+        primary.record_replay_stop(
+            zinder_materialized_views::MaterializedViewReplayStop::TransitionReplaced,
+        )?;
+        secondary.try_catch_up()?;
+        drop(held);
+
+        let refused = request
+            .await?
+            .err()
+            .ok_or("a ServerInfo response that spanned the stop must be refused")?;
+        assert_eq!(refused.code(), tonic::Code::Unavailable);
         Ok(())
     }
 
