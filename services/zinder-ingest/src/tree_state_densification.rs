@@ -312,6 +312,8 @@ struct DensificationPass {
     /// Height the watermark file records for this run's selection.
     watermark: Option<BlockHeight>,
     last_watermark_write: Instant,
+    /// Verified progress a restart can restore without logging completion again.
+    resumed_watermark: Option<BlockHeight>,
     coverage_complete: metrics::Gauge,
     caught_up_logged: bool,
 }
@@ -371,6 +373,7 @@ impl DensificationPass {
             damaged_floor: None,
             watermark,
             last_watermark_write: Instant::now(),
+            resumed_watermark: watermark,
             coverage_complete,
             caught_up_logged: false,
         }
@@ -476,6 +479,7 @@ impl DensificationPass {
         .map_err(|error| error.to_string())?
         .map_err(|error| error.to_string())?;
         if !scan.incomplete.is_empty() || !scan.damaged.is_empty() {
+            self.resumed_watermark = None;
             self.coverage_complete.set(0.0);
             self.caught_up_logged = false;
         }
@@ -654,7 +658,8 @@ impl DensificationPass {
         );
         self.coverage_complete.set(f64::from(u8::from(covered)));
         let already_logged = std::mem::replace(&mut self.caught_up_logged, covered);
-        if !covered || already_logged {
+        let resumed_coverage = self.resumed_watermark.take() == Some(self.scan_from);
+        if !covered || already_logged || resumed_coverage {
             return;
         }
         tracing::info!(

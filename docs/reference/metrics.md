@@ -698,7 +698,7 @@ information and query.
 | `ingest_started` | ingest | Ingest entered runtime startup before loading configuration. |
 | `canonical_fresh_construction_ready` | ingest | The canonical baseline was published, installed, and cold-reopened. |
 | `wallet_projector_started`, `wallet_projection_ready_published` | projector | The projector entered runtime startup and later published its fresh wallet store as READY. |
-| `tree_state_densification_caught_up` | ingest | The coverage gauge reached 1. Fields include the configured `selection`, the confirmed `through_height`, and the observed `settled_tip_height`. |
+| `tree_state_densification_caught_up` | ingest | The pass confirmed a new coverage completion. Resuming verified coverage restores the gauge without another completion event. Fields include the configured `selection`, the confirmed `through_height`, and the observed `settled_tip_height`. |
 | `canonical_writer_started` | ingest | The writer started. |
 | `canonical_ready_store_reopened` | ingest | An existing store was reopened. |
 | `canonical_empty_construction_staging_removed`, `canonical_unpublished_construction_restarted` | ingest | A first sync restarted from scratch. |
