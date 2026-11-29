@@ -43,6 +43,19 @@ validate_segmented_report() {
         and (.sealed or .seal_write_ms == 0))
       and ([range(1; $slowest | length)] | all(.[]; $slowest[. - 1].total_ms >= $slowest[.].total_ms))
       and (($slowest | length) == 0 or $slowest[0].total_ms == $latencies.max_ms);
+    def phase_commit_verdict($latencies; $contended):
+      if .configuration.mempool_churn_txs_per_block > 0
+        and $latencies.sample_count >= .configuration.min_commit_samples_per_phase
+        and (($contended | not) or .configuration.concurrent_readers > 0)
+      then $latencies.max_ms < 2000
+      else null end;
+    def overall_commit_verdict($uncontended; $contended):
+      if $uncontended == false or $contended == false then false
+      elif $uncontended == true and $contended == true then true
+      else null end;
+    def covers_readers($observed; $readers):
+      if $readers == null then $observed == null
+      else ($observed | type == "number") and $observed >= $readers end;
     def range_streaming_consistent($tip_height):
       . as $streamed
       | ($streamed.output) as $output
@@ -317,6 +330,25 @@ validate_segmented_report() {
     and (.tip_follow.contended_commit_latencies_ms.sample_count | type == "number" and . >= 0)
     and (.tip_follow.uncontended_commit_latencies_ms.max_ms | type == "number" and . >= 0)
     and (.tip_follow.contended_commit_latencies_ms.max_ms | type == "number" and . >= 0)
+    and (.configuration.mempool_churn_txs_per_block | type == "number" and . >= 0)
+    and (.configuration.min_commit_samples_per_phase | type == "number" and . >= 1)
+    and .adr0004_gate_evaluation.uncontended_tip_commit_under_2s
+      == phase_commit_verdict(.tip_follow.uncontended_commit_latencies_ms; false)
+    and .adr0004_gate_evaluation.contended_tip_commit_under_2s
+      == phase_commit_verdict(.tip_follow.contended_commit_latencies_ms; true)
+    and .adr0004_gate_evaluation.tip_commit_latency_under_2s
+      == overall_commit_verdict(.adr0004_gate_evaluation.uncontended_tip_commit_under_2s;
+        .adr0004_gate_evaluation.contended_tip_commit_under_2s)
+    and (
+      if .configuration.reader_mode == "pgbouncer-transaction" then
+        (.pooled_reader_clients | type == "object")
+        and covers_readers(.pooled_reader_clients.contended_phase;
+          (if .configuration.concurrent_readers > 0
+              and .tip_follow.contended_commit_latencies_ms.sample_count > 0
+            then .configuration.concurrent_readers else null end))
+        and covers_readers(.pooled_reader_clients.range_streaming; .range_streaming.reader_count)
+      else .pooled_reader_clients == null end
+    )
     and (if .adr0004_gate_evaluation.tip_commit_latency_under_2s == true then .tip_follow.uncontended_commit_latencies_ms.sample_count > 0 and .tip_follow.contended_commit_latencies_ms.sample_count > 0 and .tip_follow.uncontended_commit_latencies_ms.max_ms < 2000 and .tip_follow.contended_commit_latencies_ms.max_ms < 2000 else true end)
     and (if .configuration.concurrent_readers > 0 then .reader_workload.ready_workers == .configuration.concurrent_readers and .reader_workload.overlapping_workers == .configuration.concurrent_readers and .reader_workload.completed_transactions > 0 and .reader_workload.per_reader_blocks_per_second_mean > 0 else true end)
     and (if .adr0004_gate_evaluation.build_time_ratio_vs_rocksdb != null or .adr0004_gate_evaluation.build_time_gate_passed != null then .configuration.tip_follow_block_count == 0 and .configuration.bulk_block_count == .configuration.total_block_count else true end)
@@ -557,6 +589,12 @@ segmented_campaign_program='
         concurrent_readers: .[0].report.configuration.concurrent_readers,
         max_commit_ms: map([.report.tip_follow.uncontended_commit_latencies_ms.max_ms, .report.tip_follow.contended_commit_latencies_ms.max_ms] | max),
         p99_commit_ms: map([.report.tip_follow.uncontended_commit_latencies_ms.p99_ms, .report.tip_follow.contended_commit_latencies_ms.p99_ms] | max),
+        uncontended_max_commit_ms: map(.report.tip_follow.uncontended_commit_latencies_ms.max_ms),
+        contended_max_commit_ms: map(.report.tip_follow.contended_commit_latencies_ms.max_ms),
+        uncontended_tip_commit_verdict: (map(.report.adr0004_gate_evaluation)
+          | verdict(.uncontended_tip_commit_under_2s; false)),
+        contended_tip_commit_verdict: (map(.report.adr0004_gate_evaluation)
+          | verdict(.contended_tip_commit_under_2s; false)),
         tip_commit_verdict: (map(.report.adr0004_gate_evaluation)
           | verdict(.tip_commit_latency_under_2s; false)),
         streaming_throughput_ratios: map(.report.adr0004_gate_evaluation.streaming_throughput_ratio_vs_rocksdb),

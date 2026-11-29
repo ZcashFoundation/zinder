@@ -31,6 +31,7 @@ use crate::range_streaming::{RangeStreamingPlan, RangeStreamingSummary, run_rang
 
 use attach::{AttachConfig, AttachedBuildEvidence, attach_built_schema};
 use phase_log::PhaseLog;
+use pooler::{PooledReaderClients, PooledReaderSet};
 
 use database::{
     PostgresConnection, WalLsn, close_postgres, connect_postgres, measure_wal_lsn,
@@ -70,6 +71,9 @@ pub struct PostgresSegmentedConfig {
     pub database_url: String,
     /// Optional separate connection URL for concurrent readers (e.g. `PgBouncer` transaction pool).
     pub reader_database_url: Option<String>,
+    /// `PgBouncer` admin console URL; a pooled run needs it to confirm that
+    /// its readers connect through the pooler.
+    pub pooler_admin_database_url: Option<String>,
     /// Target `PostgreSQL` schema isolated for this benchmark run.
     pub schema_name: String,
     /// Declared reader pooling mode.
@@ -88,6 +92,8 @@ pub struct PostgresSegmentedConfig {
     pub concurrent_readers: u32,
     /// Synthetic mempool transactions admitted+evicted per tip block.
     pub mempool_churn_txs_per_block: u32,
+    /// Commits each tip phase needs before the commit gate is evaluated.
+    pub min_commit_samples_per_phase: u32,
     /// Optional long-range streaming measurement run with no writer active.
     pub range_streaming: Option<RangeStreamingConfig>,
     /// Blocks parsed concurrently, matched to the `RocksDB` writer's setting.
@@ -99,9 +105,18 @@ pub struct PostgresSegmentedConfig {
     pub phase_log: Option<PathBuf>,
 }
 
+/// Commits each tip phase needs, by default, before the commit gate is
+/// evaluated: twice the samples at which nearest-rank `p99` differs from `max`.
+pub const DEFAULT_MIN_COMMIT_SAMPLES_PER_PHASE: u32 = 200;
+
 /// Tip-followed blocks when `tip_follow_blocks` is unset: enough for each of
-/// the two tip phases to reach a nearest-rank `p99` distinct from `max`.
-pub const DEFAULT_TIP_FOLLOW_BLOCKS: u64 = 2 * P99_DISTINCT_FROM_MAX_MIN_SAMPLES;
+/// the two tip phases to reach the default commit samples.
+pub const DEFAULT_TIP_FOLLOW_BLOCKS: u64 = 2 * DEFAULT_MIN_COMMIT_SAMPLES_PER_PHASE as u64;
+
+const _: () = assert!(
+    DEFAULT_MIN_COMMIT_SAMPLES_PER_PHASE as u64 >= P99_DISTINCT_FROM_MAX_MIN_SAMPLES,
+    "the default commit samples must separate p99 from max"
+);
 
 /// Long-range compact-block streaming measured after the build completes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -124,6 +139,13 @@ impl fmt::Debug for PostgresSegmentedConfig {
                 "reader_database_url",
                 &self.reader_database_url.as_ref().map(|_| "<redacted>"),
             )
+            .field(
+                "pooler_admin_database_url",
+                &self
+                    .pooler_admin_database_url
+                    .as_ref()
+                    .map(|_| "<redacted>"),
+            )
             .field("schema_name", &self.schema_name)
             .field("reader_mode", &self.reader_mode)
             .field("full_blocks", &self.full_blocks)
@@ -135,6 +157,10 @@ impl fmt::Debug for PostgresSegmentedConfig {
             .field(
                 "mempool_churn_txs_per_block",
                 &self.mempool_churn_txs_per_block,
+            )
+            .field(
+                "min_commit_samples_per_phase",
+                &self.min_commit_samples_per_phase,
             )
             .field("range_streaming", &self.range_streaming)
             .field("block_prepare_concurrency", &self.block_prepare_concurrency)
@@ -207,6 +233,10 @@ pub struct PostgresSegmentedRunReport {
     pub concurrent_readers: u32,
     /// Configured mempool churn entries per block.
     pub mempool_churn_txs_per_block: u32,
+    /// Commits each tip phase needs before the commit gate is evaluated.
+    pub min_commit_samples_per_phase: u32,
+    /// Reader clients the `PgBouncer` admin console listed, for a pooled run.
+    pub pooled_reader_clients: Option<PooledReaderClients>,
     /// Blocks loaded in initial bulk prefix.
     pub bulk_block_count: u64,
     /// Blocks committed incrementally during tip-following phases.
@@ -311,6 +341,7 @@ struct TipAndFootprintOutcome {
     subtree_root_count: u64,
     wallet_utxo_rows: u64,
     wallet_address_tx_rows: u64,
+    pooled_contended_clients: Option<u64>,
 }
 
 struct ContendedPhaseContext<'a> {
@@ -358,9 +389,10 @@ pub async fn run_postgres_segmented_benchmark(
         .as_ref()
         .map_or(tip_outcome.tip_height, |build| build.build_tip_height);
     let streaming_started = Instant::now();
-    let range_streaming =
-        run_configured_range_streaming(&config, prepared.network, streamed_tip).await?;
+    let streamed = run_configured_range_streaming(&config, prepared.network, streamed_tip).await?;
     let range_streaming_duration = streaming_started.elapsed();
+    let pooled_streaming_clients = streamed.as_ref().and_then(|(_, clients)| *clients);
+    let range_streaming = streamed.map(|(summary, _)| summary);
     if let Some(streamed) = range_streaming.as_ref() {
         phase_log.record("range_streaming", serde_json::to_value(streamed)?)?;
     }
@@ -390,6 +422,9 @@ pub async fn run_postgres_segmented_benchmark(
         report.timings.range_streaming_seconds = range_streaming_duration.as_secs_f64();
     }
     report.range_streaming = range_streaming;
+    if let Some(clients) = report.pooled_reader_clients.as_mut() {
+        clients.range_streaming = pooled_streaming_clients;
+    }
     Ok(report)
 }
 
@@ -476,7 +511,7 @@ async fn run_configured_range_streaming(
     config: &PostgresSegmentedConfig,
     network: Network,
     tip_height: BlockHeight,
-) -> Result<Option<RangeStreamingSummary>, BenchError> {
+) -> Result<Option<(RangeStreamingSummary, Option<u64>)>, BenchError> {
     let Some(streaming) = config.range_streaming else {
         return Ok(None);
     };
@@ -490,13 +525,28 @@ async fn run_configured_range_streaming(
         .reader_database_url
         .as_deref()
         .unwrap_or(&config.database_url);
+    let admin_and_readers = config
+        .pooler_admin_database_url
+        .as_deref()
+        .map(|admin_url| (admin_url, PooledReaderSet::tag(reader_url, "streaming")));
+    let reader_url = admin_and_readers
+        .as_ref()
+        .map_or(reader_url, |(_, set)| set.reader_database_url.as_str());
     let mut readers = Vec::with_capacity(usize::try_from(plan.reader_count.get()).unwrap_or(1));
     for _ in 0..plan.reader_count.get() {
         readers.push(
             PostgresRangeChunkReader::connect(reader_url, &config.schema_name, network).await?,
         );
     }
-    run_range_streaming(plan, readers).await.map(Some)
+    let pooled_reader_clients = match admin_and_readers.as_ref() {
+        Some((admin_url, set)) => Some(
+            set.require_pooled(admin_url, plan.reader_count.get())
+                .await?,
+        ),
+        None => None,
+    };
+    let summary = run_range_streaming(plan, readers).await?;
+    Ok(Some((summary, pooled_reader_clients)))
 }
 
 async fn open_streaming_source(
@@ -708,7 +758,7 @@ async fn execute_tip_and_footprint_phase(
         )?;
     }
 
-    let (contended_stats, contended_duration, reader_workload) = run_contended_phase(
+    let contended = run_contended_phase(
         ContendedPhaseContext {
             config,
             network: prepared.network,
@@ -724,24 +774,26 @@ async fn execute_tip_and_footprint_phase(
             "contended_tip_follow",
             tip_phase_details(
                 contended_range,
-                contended_duration,
-                &contended_stats,
-                Some(&reader_workload),
+                contended.duration,
+                &contended.phase,
+                Some(&contended.readers),
             ),
         )?;
     }
 
     complete_persisted_chain(config, prepared, bulk).await?;
-    measure_final_tip_and_footprint(
+    let mut outcome = measure_final_tip_and_footprint(
         config,
         bulk,
-        (uncontended_duration, contended_duration),
+        (uncontended_duration, contended.duration),
         tip_state,
-        (uncontended_stats, contended_stats),
-        reader_workload,
+        (uncontended_stats, contended.phase),
+        contended.readers,
         prepared.chain_first_height,
     )
-    .await
+    .await?;
+    outcome.pooled_contended_clients = contended.pooled_reader_clients;
+    Ok(outcome)
 }
 
 fn tip_follow_parameters(
@@ -875,6 +927,7 @@ async fn measure_final_tip_and_footprint(
         subtree_root_count: bulk.bulk_stream.subtree_root_count,
         wallet_utxo_rows: bulk.wallet_projection.utxo_count(),
         wallet_address_tx_rows: bulk.wallet_projection.address_tx_count(),
+        pooled_contended_clients: None,
     })
 }
 
@@ -949,6 +1002,17 @@ fn validate_run_config(config: &PostgresSegmentedConfig) -> Result<(), BenchErro
             "--reader-mode pgbouncer-transaction requires --reader-database-url-env or distinct reader URL",
         ));
     }
+    let pooled = config.reader_mode == ReaderConnectionMode::PgbouncerTransaction;
+    if pooled != config.pooler_admin_database_url.is_some() {
+        return Err(BenchError::invalid_argument(
+            "--reader-mode pgbouncer-transaction requires --pooler-admin-database-url-env, which confirms the readers connect through PgBouncer, and a direct run takes no admin URL",
+        ));
+    }
+    if config.min_commit_samples_per_phase == 0 {
+        return Err(BenchError::invalid_argument(
+            "--min-commit-samples-per-phase must be at least 1",
+        ));
+    }
     Ok(())
 }
 
@@ -979,23 +1043,37 @@ fn resolve_tip_follow_block_count(
     Ok(count_usize)
 }
 
+/// What the reader-contended tip phase measured.
+#[derive(Default)]
+struct ContendedPhaseOutcome {
+    phase: TipPhaseCommits,
+    duration: Duration,
+    readers: ConcurrentReaderSummary,
+    /// Reader clients `PgBouncer` listed once every reader was connected.
+    pooled_reader_clients: Option<u64>,
+}
+
 async fn run_contended_phase(
     ctx: ContendedPhaseContext<'_>,
     writer_client: &mut tokio_postgres::Client,
     contended_range: Option<(u32, u32)>,
-) -> Result<(TipPhaseCommits, Duration, ConcurrentReaderSummary), BenchError> {
+) -> Result<ContendedPhaseOutcome, BenchError> {
     if contended_range.is_none() {
-        return Ok((
-            TipPhaseCommits::default(),
-            Duration::ZERO,
-            ConcurrentReaderSummary::default(),
-        ));
+        return Ok(ContendedPhaseOutcome::default());
     }
     let reader_url = ctx
         .config
         .reader_database_url
         .as_deref()
         .unwrap_or(&ctx.config.database_url);
+    let admin_and_readers = ctx
+        .config
+        .pooler_admin_database_url
+        .as_deref()
+        .map(|admin_url| (admin_url, PooledReaderSet::tag(reader_url, "contended")));
+    let reader_url = admin_and_readers
+        .as_ref()
+        .map_or(reader_url, |(_, set)| set.reader_database_url.as_str());
     let mut pool = if ctx.config.concurrent_readers > 0 {
         Some(
             spawn_concurrent_readers(ConcurrentReaderPoolConfig {
@@ -1012,13 +1090,27 @@ async fn run_contended_phase(
         None
     };
 
-    if let Some(ref mut active_pool) = pool
-        && let Err(err) = active_pool.begin_writer_phase().await
-    {
-        if let Some(failed_pool) = pool {
-            let _ = failed_pool.stop_and_collect().await?;
+    let mut pooled_reader_clients = None;
+    if let Some(ref mut active_pool) = pool {
+        let ready = match active_pool.begin_writer_phase().await {
+            Ok(()) => match admin_and_readers.as_ref() {
+                Some((admin_url, set)) => set
+                    .require_pooled(admin_url, ctx.config.concurrent_readers)
+                    .await
+                    .map(Some),
+                None => Ok(None),
+            },
+            Err(err) => Err(err),
+        };
+        match ready {
+            Ok(observed) => pooled_reader_clients = observed,
+            Err(err) => {
+                if let Some(failed_pool) = pool {
+                    let _ = failed_pool.stop_and_collect().await?;
+                }
+                return Err(err);
+            }
         }
-        return Err(err);
     }
 
     let started = Instant::now();
@@ -1026,18 +1118,23 @@ async fn run_contended_phase(
         .tip_state
         .advance_height_range(writer_client, ctx.advance_target, contended_range)
         .await;
-    let contended_elapsed = started.elapsed();
+    let duration = started.elapsed();
     let reader_outcome = match pool {
         Some(active_pool) => Some(active_pool.stop_and_collect().await),
         None => None,
     };
 
-    let stats = commit_outcome?;
-    let summary = match reader_outcome {
+    let phase = commit_outcome?;
+    let readers = match reader_outcome {
         Some(res) => res?,
         None => ConcurrentReaderSummary::default(),
     };
-    Ok((stats, contended_elapsed, summary))
+    Ok(ContendedPhaseOutcome {
+        phase,
+        duration,
+        readers,
+        pooled_reader_clients,
+    })
 }
 
 async fn run_fresh_reader_validation(
@@ -1100,6 +1197,13 @@ fn assemble_run_report(
         reader_mode: config.reader_mode,
         concurrent_readers: config.concurrent_readers,
         mempool_churn_txs_per_block: config.mempool_churn_txs_per_block,
+        min_commit_samples_per_phase: config.min_commit_samples_per_phase,
+        pooled_reader_clients: config.pooler_admin_database_url.as_ref().map(|_| {
+            PooledReaderClients {
+                contended_phase: tip_outcome.pooled_contended_clients,
+                range_streaming: None,
+            }
+        }),
         bulk_block_count: u64::try_from(prepared.bulk_count).unwrap_or(0),
         tip_follow_block_count: u64::try_from(prepared.tip_count).unwrap_or(0),
         total_block_count: u64::from(prepared.manifest.block_count),

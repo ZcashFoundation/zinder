@@ -1416,6 +1416,8 @@ cat >"$segmented_valid_report" <<'JSON'
     "max_segment_bytes": 268435456,
     "live_tail_max_blocks": 4,
     "concurrent_readers": 4,
+    "mempool_churn_txs_per_block": 8,
+    "min_commit_samples_per_phase": 2,
     "bulk_block_count": 6,
     "tip_follow_block_count": 4,
     "total_block_count": 10
@@ -1488,6 +1490,10 @@ cat >"$segmented_valid_report" <<'JSON'
     "max_db_connections": 0,
     "max_prepared_statements": 200,
     "server_reset_query": "DISCARD ALL"
+  },
+  "pooled_reader_clients": {
+    "contended_phase": 4,
+    "range_streaming": null
   },
   "baseline_reports": {
     "rocksdb_build_report_sha256": null,
@@ -1587,6 +1593,8 @@ cat >"$segmented_valid_report" <<'JSON'
     "storage_size_gate_passed": null,
     "storage_size_gate_provisional": true,
     "tip_commit_latency_under_2s": true,
+    "uncontended_tip_commit_under_2s": true,
+    "contended_tip_commit_under_2s": true,
     "max_segment_bytes_respected": true,
     "live_tail_bounded": true,
     "concurrent_readers_zero_errors": true,
@@ -1670,6 +1678,14 @@ expect_segmented_rejected slowest-commits-truncated '.tip_follow.uncontended_slo
 expect_segmented_rejected slowest-commits-unordered '.tip_follow.contended_slowest_commits |= reverse'
 expect_segmented_rejected commit-operations-exceed-total '.tip_follow.uncontended_slowest_commits[0].block_transaction_ms = 8.0'
 expect_segmented_rejected seal-write-without-seal '.tip_follow.uncontended_slowest_commits[1].seal_write_ms = 0.1'
+expect_segmented_rejected zero-churn-claiming-pass '.configuration.mempool_churn_txs_per_block = 0'
+expect_segmented_rejected too-few-samples-claiming-pass '.configuration.min_commit_samples_per_phase = 3'
+expect_segmented_rejected missing-sample-requirement 'del(.configuration.min_commit_samples_per_phase)'
+expect_segmented_rejected phase-verdict-dropped '.adr0004_gate_evaluation.contended_tip_commit_under_2s = null'
+expect_segmented_rejected overall-verdict-disagrees '.adr0004_gate_evaluation.tip_commit_latency_under_2s = null'
+expect_segmented_rejected uncontended-miss-hidden '.tip_follow.uncontended_commit_latencies_ms.max_ms = 2500.0 | .tip_follow.uncontended_slowest_commits[0] |= (.total_ms = 2500.0 | .block_transaction_ms = 2490.0)'
+expect_segmented_rejected pooled-without-client-observation '.pooled_reader_clients = null'
+expect_segmented_rejected pooled-with-missing-reader-clients '.pooled_reader_clients.contended_phase = 3'
 expect_segmented_rejected malformed-baseline-digest '.baseline_reports.rocksdb_build_report_sha256 = "abc"'
 
 # A phase with at least five commits lists its five slowest, slowest first.
@@ -1756,7 +1772,9 @@ jq '
   | .tip_follow.contended_commit_latencies_ms |= (.sample_count = 0 | .max_ms = 0)
   | .tip_follow.uncontended_slowest_commits = []
   | .tip_follow.contended_slowest_commits = []
-  | .adr0004_gate_evaluation.tip_commit_latency_under_2s = null
+  | .pooled_reader_clients = null
+  | .adr0004_gate_evaluation |= (.tip_commit_latency_under_2s = null
+      | .uncontended_tip_commit_under_2s = null | .contended_tip_commit_under_2s = null)
   | .build_comparison.rocksdb_canonical_seconds = 0.5
   | .build_comparison.rocksdb_wallet_seconds = 0.3
   | .build_comparison.rocksdb_combined_seconds = 1.0
@@ -1793,6 +1811,7 @@ expect_bulk_rejected() {
   fi
 }
 
+expect_bulk_rejected direct-with-client-observation '.pooled_reader_clients = {contended_phase: null, range_streaming: null}'
 expect_bulk_rejected build-ratio-unmatched-preparation '.build_comparison.preparation.matched = false'
 expect_bulk_rejected build-ratio-with-missing-stage '.build_comparison.preparation.missing_in_postgres = ["tree_hashing_append"]'
 expect_bulk_rejected build-ratio-not-combined '.adr0004_gate_evaluation.build_time_ratio_vs_rocksdb = 1.02'
@@ -1813,6 +1832,7 @@ expect_bulk_rejected size-gate-at-threshold '.adr0004_gate_evaluation.storage_si
 segmented_streaming_report="$scratch_directory/segmented-streaming.json"
 jq '
   .timings.range_streaming_seconds = 0.4
+  | .pooled_reader_clients.range_streaming = 4
   | .range_streaming = {
       start_height: 2,
       end_height: 10,
@@ -1854,6 +1874,7 @@ expect_streaming_rejected() {
   fi
 }
 
+expect_streaming_rejected streaming-readers-not-pooled '.pooled_reader_clients.range_streaming = null'
 expect_streaming_rejected range-not-at-tip '.range_streaming.end_height = 9 | .range_streaming.block_count = 8'
 expect_streaming_rejected block-count-mismatch '.range_streaming.output.block_count = 8'
 expect_streaming_rejected missing-reader '.range_streaming.readers |= .[0:1]'
@@ -1894,6 +1915,7 @@ segmented_postgres_identity='
   | .configuration.build_recorded_at_unix_micros = $build_identity'
 segmented_streaming_gate='
   | .range_streaming = $streaming[0].range_streaming
+  | .pooled_reader_clients = $streaming[0].pooled_reader_clients
   | .timings.range_streaming_seconds = $streaming[0].timings.range_streaming_seconds
   | .streaming_comparison = $streaming[0].streaming_comparison
   | .adr0004_gate_evaluation.streaming_output_digest_matches_rocksdb = true
@@ -1933,6 +1955,7 @@ write_postgres_version() {
         else
           .configuration.reader_mode = \"direct\"
           | .pooler_settings = null
+          | .pooled_reader_clients = null
           | .runtime_evidence |= (.pooler_cpu_limit_cores = null | .pooler_memory_limit_bytes = null)
           | .provenance.runner |= (.cpu_limit_cores = 13.5 | .memory_limit_bytes = 25232932864)
         end
@@ -2005,6 +2028,7 @@ jq -e '
   and all(.builds[]; .storage_size_verdict == "provisional-pass")
   and (.attaches | length) == 4
   and all(.attaches[]; .tip_commit_verdict == "pass" and (.max_commit_ms | sort) == [13, 14, 15])
+  and all(.attaches[]; .uncontended_tip_commit_verdict == "pass" and .contended_tip_commit_verdict == "pass")
   and all(.attaches[]; .streaming_throughput_verdict == "pass" and (.streaming_throughput_ratios | length) == 3)
 ' <<<"$segmented_campaign_summary" >/dev/null || fail "segmented campaign summary is incomplete"
 

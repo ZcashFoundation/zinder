@@ -37,6 +37,15 @@ pub struct PgBouncerSettings {
     pub server_reset_query: String,
 }
 
+/// Reader clients `PgBouncer` listed while each pooled reader set was connected.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct PooledReaderClients {
+    /// Clients listed while the contended tip phase's readers were connected.
+    pub contended_phase: Option<u64>,
+    /// Clients listed while the range-streaming readers were connected.
+    pub range_streaming: Option<u64>,
+}
+
 /// One admin-console row by column name; `NULL` columns are absent.
 type AdminRow = BTreeMap<String, String>;
 
@@ -95,6 +104,76 @@ pub async fn read_pgbouncer_settings(
         max_prepared_statements: count("max_prepared_statements")?,
         server_reset_query: setting("server_reset_query")?,
     })
+}
+
+/// One set of pooled readers, tagged so `PgBouncer` lists them apart from
+/// any other client of the same database and user.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PooledReaderSet {
+    /// Reader URL with the set's `application_name`.
+    pub reader_database_url: String,
+    application_name: String,
+}
+
+impl PooledReaderSet {
+    /// Tags `reader_database_url` with an `application_name` unique to this
+    /// process and `readers`, such as `contended` or `streaming`.
+    #[must_use]
+    pub fn tag(reader_database_url: &str, readers: &str) -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        let application_name = format!("zinder-bench-{readers}-{}-{nanos}", std::process::id());
+        let separator = if !reader_database_url.contains("://") {
+            " "
+        } else if reader_database_url.contains('?') {
+            "&"
+        } else {
+            "?"
+        };
+        Self {
+            reader_database_url: format!(
+                "{reader_database_url}{separator}application_name={application_name}"
+            ),
+            application_name,
+        }
+    }
+
+    /// Requires `PgBouncer` to list at least `expected` clients of this set.
+    ///
+    /// Call it while every reader is connected. A reader URL that bypasses
+    /// the pooler leaves the readers out of `SHOW CLIENTS`.
+    pub async fn require_pooled(
+        &self,
+        admin_database_url: &str,
+        expected: u32,
+    ) -> Result<u64, BenchError> {
+        let (database, user) = reader_pool_identity(&self.reader_database_url)?;
+        let admin =
+            connect_postgres(admin_database_url, "connecting PgBouncer admin console").await?;
+        let clients = admin_rows(&admin, "SHOW CLIENTS", "reading PgBouncer SHOW CLIENTS").await;
+        close_postgres(admin).await?;
+        let observed = count_clients(&clients?, &database, &user, &self.application_name);
+        if observed < u64::from(expected) {
+            return Err(candidate_error(format!(
+                "PgBouncer lists {observed} of the {expected} `{}` readers; the reader URL does not go through the pooler",
+                self.application_name
+            )));
+        }
+        Ok(observed)
+    }
+}
+
+fn count_clients(clients: &[AdminRow], database: &str, user: &str, application_name: &str) -> u64 {
+    let listed = clients
+        .iter()
+        .filter(|row| {
+            column(row, "database") == Some(database)
+                && column(row, "user") == Some(user)
+                && column(row, "application_name") == Some(application_name)
+        })
+        .count();
+    u64::try_from(listed).unwrap_or(u64::MAX)
 }
 
 /// The database and user a reader connection asks `PgBouncer` for. Like
@@ -181,7 +260,9 @@ fn simple_row(message: &SimpleQueryMessage) -> Option<&SimpleQueryRow> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AdminRow, effective_pool_mode, reader_pool_identity};
+    use super::{
+        AdminRow, PooledReaderSet, count_clients, effective_pool_mode, reader_pool_identity,
+    };
     use crate::BenchError;
 
     fn row(columns: &[(&str, &str)]) -> AdminRow {
@@ -261,6 +342,54 @@ mod tests {
             effective_pool_mode(&databases, &pools, "forceddb", "reader")?,
             "session"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_tagged_readers_count_as_reader_clients() {
+        let client = |user: &str, database: &str, application_name: &str| {
+            row(&[
+                ("type", "C"),
+                ("user", user),
+                ("database", database),
+                ("application_name", application_name),
+            ])
+        };
+        let clients = vec![
+            client("zb", "attach_copy", "readers-1"),
+            client("zb", "attach_copy", "readers-1"),
+            client("zb", "attach_copy", "readers-2"),
+            client("zb", "pgbouncer", "readers-1"),
+            client("other", "attach_copy", "readers-1"),
+        ];
+        assert_eq!(count_clients(&clients, "attach_copy", "zb", "readers-1"), 2);
+        assert_eq!(
+            count_clients(&clients, "zinder_bench", "zb", "readers-1"),
+            0
+        );
+    }
+
+    #[test]
+    fn a_tagged_reader_url_keeps_its_pool_and_names_its_set() -> Result<(), BenchError> {
+        for url in [
+            "postgresql://reader:secret@pooler:6432/attach_copy",
+            "postgresql://reader:secret@pooler:6432/attach_copy?sslmode=disable",
+            "host=pooler port=6432 user=reader dbname=attach_copy",
+        ] {
+            let set = PooledReaderSet::tag(url, "streaming");
+            assert_eq!(
+                reader_pool_identity(&set.reader_database_url)?,
+                ("attach_copy".to_owned(), "reader".to_owned())
+            );
+            let config: tokio_postgres::Config = set
+                .reader_database_url
+                .parse()
+                .map_err(|_| BenchError::invalid_argument("tagged URL does not parse"))?;
+            assert_eq!(
+                config.get_application_name(),
+                Some(set.application_name.as_str())
+            );
+        }
         Ok(())
     }
 

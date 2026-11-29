@@ -68,6 +68,13 @@ const DATABASE_URL_ENV: &str = "ZINDER_TEST_POSTGRES_DATABASE_URL";
 /// Default PostgreSQL WAL segment size, which the CI servers keep.
 const WAL_SEGMENT_BYTES: u64 = 16 * 1024 * 1024;
 const READER_DATABASE_URL_ENV: &str = "ZINDER_TEST_POSTGRES_READER_DATABASE_URL";
+const POOLER_ADMIN_DATABASE_URL_ENV: &str = "ZINDER_TEST_POSTGRES_POOLER_ADMIN_DATABASE_URL";
+
+/// The pooler admin console URL of a pooled run, which confirms that its
+/// readers connect through `PgBouncer`.
+fn pooler_admin_url(reader_url: Option<&String>) -> Option<String> {
+    reader_url.and_then(|_| std::env::var(POOLER_ADMIN_DATABASE_URL_ENV).ok())
+}
 
 const REGTEST_BLOCK_1: &str =
     include_str!("../../../zinder-ingest/tests/fixtures/z3-regtest-block-1.json");
@@ -276,6 +283,7 @@ async fn postgres_segmented_matches_rocksdb_digest_and_rejects_schema_reuse() ->
     let config = PostgresSegmentedConfig {
         fixture_directory: fixture_dir.path().to_path_buf(),
         database_url: database_url.clone(),
+        pooler_admin_database_url: pooler_admin_url(reader_url.as_ref()),
         reader_database_url: reader_url.clone(),
         schema_name: schema_name.clone(),
         reader_mode,
@@ -286,6 +294,7 @@ async fn postgres_segmented_matches_rocksdb_digest_and_rejects_schema_reuse() ->
         tip_follow_blocks: Some(6),
         concurrent_readers: 4,
         mempool_churn_txs_per_block: 4,
+        min_commit_samples_per_phase: 3,
         range_streaming: None,
         block_prepare_concurrency: NonZeroU32::MIN,
         attach: None,
@@ -414,6 +423,12 @@ async fn verify_compact_report_and_schema_reuse(ctx: CompactVerificationContext<
             .tip_commit_latency_under_2s,
         Some(true)
     );
+    if ctx.config.pooler_admin_database_url.is_some() {
+        let contended_clients = seg_report
+            .pooled_reader_clients
+            .and_then(|clients| clients.contended_phase);
+        assert!(contended_clients >= Some(u64::from(ctx.config.concurrent_readers)));
+    }
 
     let database_url = ctx.config.database_url.clone();
     let reader_url = ctx.config.reader_database_url.clone();
@@ -690,6 +705,7 @@ async fn postgres_segmented_streams_a_contiguous_range_matching_the_fixture_orac
     let run = run_postgres_segmented_benchmark(PostgresSegmentedConfig {
         fixture_directory: fixture_dir.path().to_path_buf(),
         database_url,
+        pooler_admin_database_url: pooler_admin_url(reader_url.as_ref()),
         reader_database_url: reader_url,
         schema_name: "zinder_bench_seg_stream".to_owned(),
         reader_mode,
@@ -700,6 +716,7 @@ async fn postgres_segmented_streams_a_contiguous_range_matching_the_fixture_orac
         tip_follow_blocks: Some(0),
         concurrent_readers: 0,
         mempool_churn_txs_per_block: 0,
+        min_commit_samples_per_phase: 1,
         range_streaming: Some(streaming),
         block_prepare_concurrency: NonZeroU32::MIN,
         attach: None,
@@ -748,6 +765,47 @@ async fn postgres_segmented_streams_a_contiguous_range_matching_the_fixture_orac
 
 #[tokio::test]
 #[ignore = "requires a fresh disposable PostgreSQL database"]
+async fn postgres_segmented_refuses_a_direct_reader_url_labelled_pooled() -> Result<()> {
+    let database_url = std::env::var(DATABASE_URL_ENV)
+        .map_err(|_| eyre!("set {DATABASE_URL_ENV} to a fresh disposable database"))?;
+    let Ok(admin_url) = std::env::var(POOLER_ADMIN_DATABASE_URL_ENV) else {
+        return Ok(());
+    };
+    let fixture_dir = write_segmented_regtest_fixture(8)?;
+    let refused = run_postgres_segmented_benchmark(PostgresSegmentedConfig {
+        fixture_directory: fixture_dir.path().to_path_buf(),
+        reader_database_url: Some(database_url.clone()),
+        database_url,
+        pooler_admin_database_url: Some(admin_url),
+        schema_name: "zinder_bench_seg_mislabelled".to_owned(),
+        reader_mode: ReaderConnectionMode::PgbouncerTransaction,
+        full_blocks: false,
+        max_segment_bytes: MAX_SETTLED_SEGMENT_BYTES,
+        settled_segment_blocks: 3,
+        live_tail_max_blocks: 3,
+        tip_follow_blocks: Some(4),
+        concurrent_readers: 2,
+        mempool_churn_txs_per_block: 2,
+        min_commit_samples_per_phase: 2,
+        range_streaming: None,
+        block_prepare_concurrency: NonZeroU32::MIN,
+        attach: None,
+        phase_log: None,
+    })
+    .await
+    .err()
+    .ok_or_else(|| eyre!("a direct reader URL labelled pooled must be refused"))?;
+    assert!(
+        refused
+            .to_string()
+            .contains("does not go through the pooler"),
+        "{refused}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh disposable PostgreSQL database"]
 async fn postgres_segmented_full_blocks_verifies_raw_block_segments() -> Result<()> {
     let database_url = std::env::var(DATABASE_URL_ENV)
         .map_err(|_| eyre!("set {DATABASE_URL_ENV} to a fresh disposable database"))?;
@@ -757,6 +815,7 @@ async fn postgres_segmented_full_blocks_verifies_raw_block_segments() -> Result<
         fixture_directory: fixture_dir.path().to_path_buf(),
         database_url,
         reader_database_url: None,
+        pooler_admin_database_url: None,
         schema_name: "zinder_bench_seg_full".to_owned(),
         reader_mode: ReaderConnectionMode::Direct,
         full_blocks: true,
@@ -766,6 +825,7 @@ async fn postgres_segmented_full_blocks_verifies_raw_block_segments() -> Result<
         tip_follow_blocks: Some(4),
         concurrent_readers: 2,
         mempool_churn_txs_per_block: 2,
+        min_commit_samples_per_phase: 2,
         range_streaming: None,
         block_prepare_concurrency: NonZeroU32::MIN,
         attach: None,

@@ -10,7 +10,7 @@ use zinder_store::{
 };
 
 use crate::latency::P99_DISTINCT_FROM_MAX_MIN_SAMPLES;
-use crate::postgres_segmented::pooler::PgBouncerSettings;
+use crate::postgres_segmented::pooler::{PgBouncerSettings, PooledReaderClients};
 use crate::{
     canonical_replay_storage::postgres::PostgresServerSettings,
     error::BenchError,
@@ -1605,6 +1605,8 @@ pub struct PostgresSegmentedConfigSummary {
     pub concurrent_readers: u32,
     /// Mempool churn entries admitted and evicted per tip block.
     pub mempool_churn_txs_per_block: u32,
+    /// Commits each tip phase needs before the commit gate is evaluated.
+    pub min_commit_samples_per_phase: u32,
     /// `schema_meta.recorded_at` of the build, in Unix microseconds; an attach
     /// run reports the value of the build it continued, which links the two.
     pub build_recorded_at_unix_micros: i64,
@@ -1888,8 +1890,16 @@ pub struct PostgresSegmentedStreamingBaselineInput {
 )]
 #[derive(Clone, Debug, Serialize)]
 pub struct PostgresSegmentedGateEvaluation {
-    /// `Some(true)` only when both uncontended and contended phases recorded nonzero samples below 2,000 ms; `None` if either phase recorded zero samples.
+    /// Both phases' commit verdicts together: `Some(false)` when either phase
+    /// missed, `Some(true)` when both passed, and `None` otherwise.
     pub tip_commit_latency_under_2s: Option<bool>,
+    /// Whether every uncontended commit took under 2,000 ms; `None` without
+    /// mempool churn or with fewer than `min_commit_samples_per_phase` commits.
+    pub uncontended_tip_commit_under_2s: Option<bool>,
+    /// Whether every reader-contended commit took under 2,000 ms; `None`
+    /// without readers, without mempool churn, or with fewer than
+    /// `min_commit_samples_per_phase` commits.
+    pub contended_tip_commit_under_2s: Option<bool>,
     /// Statistic the tip-commit gate compares.
     pub tip_commit_gate_statistic: &'static str,
     /// Whether both tip phases recorded enough samples for nearest-rank `p99` to differ from `max`.
@@ -1986,6 +1996,9 @@ pub struct PostgresSegmentedStorageReport {
     pub attached_build: Option<PostgresSegmentedAttachedBuildSummary>,
     /// `PgBouncer` settings the pooled readers went through, when read.
     pub pooler_settings: Option<PgBouncerSettings>,
+    /// Reader clients the `PgBouncer` admin console listed while each pooled
+    /// reader set was connected; `None` for a direct run.
+    pub pooled_reader_clients: Option<PooledReaderClients>,
     /// Digests of the baseline report files the run compared against.
     pub baseline_reports: PostgresSegmentedBaselineReports,
     /// Whether the post-build `CHECKPOINT` ran.
@@ -2489,15 +2502,29 @@ impl PostgresSegmentedStorageReport {
     fn validate_gates_and_resources(&self) -> Result<(), BenchError> {
         let uncontended = &self.tip_follow.uncontended_commit_latencies_ms;
         let contended = &self.tip_follow.contended_commit_latencies_ms;
-        let missing_samples = uncontended.sample_count == 0 || contended.sample_count == 0;
-        let exceeded_threshold = uncontended.max_ms >= 2_000.0 || contended.max_ms >= 2_000.0;
-        if self.adr0004_gate_evaluation.tip_commit_latency_under_2s == Some(true)
-            && (missing_samples || exceeded_threshold)
+        let gate = &self.adr0004_gate_evaluation;
+        let expected = TipCommitGateInputs {
+            min_samples: self.configuration.min_commit_samples_per_phase,
+            mempool_churn_txs_per_block: self.configuration.mempool_churn_txs_per_block,
+            concurrent_readers: self.configuration.concurrent_readers,
+        }
+        .verdicts((
+            (uncontended.sample_count, uncontended.max_ms),
+            (contended.sample_count, contended.max_ms),
+        ));
+        if self.configuration.min_commit_samples_per_phase == 0
+            || expected
+                != (
+                    gate.uncontended_tip_commit_under_2s,
+                    gate.contended_tip_commit_under_2s,
+                    gate.tip_commit_latency_under_2s,
+                )
         {
             return Err(BenchError::report_format(
-                "postgres-segmented tip_commit_latency_under_2s cannot be true when tip-commit samples are missing or max_ms >= 2000 ms",
+                "postgres-segmented commit verdicts must judge each phase only with mempool churn and the configured samples, contended only with readers, and every commit under 2000 ms",
             ));
         }
+        self.validate_pooled_reader_clients()?;
         let rw = &self.reader_workload;
         if rw.ready_workers > self.configuration.concurrent_readers
             || rw.overlapping_workers > rw.ready_workers
@@ -2517,6 +2544,39 @@ impl PostgresSegmentedStorageReport {
             ));
         }
         self.validate_runtime_resources()
+    }
+
+    /// A pooled run lists, for each reader set it connected, at least as
+    /// many `PgBouncer` clients as readers; a direct run lists none.
+    fn validate_pooled_reader_clients(&self) -> Result<(), BenchError> {
+        let pooled = self.configuration.reader_mode == "pgbouncer-transaction";
+        let consistent = match (&self.pooled_reader_clients, pooled) {
+            (None, false) => true,
+            (Some(clients), true) => {
+                let contended_readers = (self.configuration.concurrent_readers > 0
+                    && self.tip_follow.contended_commit_latencies_ms.sample_count > 0)
+                    .then_some(u64::from(self.configuration.concurrent_readers));
+                let streaming_readers = self
+                    .range_streaming
+                    .as_ref()
+                    .map(|streamed| u64::from(streamed.reader_count));
+                let covers = |observed: Option<u64>, readers: Option<u64>| match (observed, readers)
+                {
+                    (None, None) => true,
+                    (Some(observed), Some(readers)) => observed >= readers,
+                    _ => false,
+                };
+                covers(clients.contended_phase, contended_readers)
+                    && covers(clients.range_streaming, streaming_readers)
+            }
+            _ => false,
+        };
+        if !consistent {
+            return Err(BenchError::report_format(
+                "postgres-segmented pooled runs must observe every reader set as PgBouncer clients, and direct runs record none",
+            ));
+        }
+        Ok(())
     }
 
     fn validate_runtime_resources(&self) -> Result<(), BenchError> {
@@ -3041,6 +3101,7 @@ pub fn build_postgres_segmented_storage_report(
     };
     let durable_checkpoint_performed = run.durable_checkpoint_performed;
     let range_streaming = run.range_streaming;
+    let pooled_reader_clients = run.pooled_reader_clients;
     let attached_build = run.attached_build.map(attached_build_summary);
     let baseline_reports = PostgresSegmentedBaselineReports::from_inputs(
         inputs.baseline.as_ref(),
@@ -3068,6 +3129,7 @@ pub fn build_postgres_segmented_storage_report(
         streaming_comparison,
         attached_build,
         pooler_settings: inputs.pooler_settings,
+        pooled_reader_clients,
         baseline_reports,
         durable_checkpoint_performed,
         client_memory,
@@ -3187,6 +3249,7 @@ fn build_segmented_config_summary(
         reader_mode: run.reader_mode.as_str().to_owned(),
         concurrent_readers: run.concurrent_readers,
         mempool_churn_txs_per_block: run.mempool_churn_txs_per_block,
+        min_commit_samples_per_phase: run.min_commit_samples_per_phase,
         build_recorded_at_unix_micros: run.build_recorded_at_unix_micros,
         bulk_block_count: run.bulk_block_count,
         tip_follow_block_count: run.tip_follow_block_count,
@@ -3412,18 +3475,55 @@ fn evaluate_streaming_comparison(
     }
 }
 
-fn evaluate_tip_commit_latency(run: &PostgresSegmentedRunReport) -> Option<bool> {
+/// Commit latency the gate requires every commit to stay under.
+pub const TIP_COMMIT_MAX_MS: f64 = 2_000.0;
+
+/// What the commit gate needs from a run before it judges a phase.
+#[derive(Clone, Copy)]
+struct TipCommitGateInputs {
+    min_samples: u32,
+    mempool_churn_txs_per_block: u32,
+    concurrent_readers: u32,
+}
+
+/// Per-phase and overall commit verdicts: uncontended, contended, overall.
+type TipCommitVerdicts = (Option<bool>, Option<bool>, Option<bool>);
+
+impl TipCommitGateInputs {
+    /// The verdict of one phase from its sample count and maximum. A phase
+    /// without mempool churn, with fewer commits than the configured
+    /// samples, or a contended phase without readers is not judged.
+    fn phase_verdict(self, sample_count: u64, max_ms: f64, contended: bool) -> Option<bool> {
+        (self.mempool_churn_txs_per_block > 0
+            && sample_count >= u64::from(self.min_samples)
+            && (!contended || self.concurrent_readers > 0))
+            .then_some(max_ms < TIP_COMMIT_MAX_MS)
+    }
+
+    fn verdicts(self, (uncontended, contended): ((u64, f64), (u64, f64))) -> TipCommitVerdicts {
+        let uncontended = self.phase_verdict(uncontended.0, uncontended.1, false);
+        let contended = self.phase_verdict(contended.0, contended.1, true);
+        let overall = match (uncontended, contended) {
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (Some(true), Some(true)) => Some(true),
+            _ => None,
+        };
+        (uncontended, contended, overall)
+    }
+}
+
+fn evaluate_tip_commit_latency(run: &PostgresSegmentedRunReport) -> TipCommitVerdicts {
     let uncontended = &run.tip_follow.uncontended.latencies_ms;
     let contended = &run.tip_follow.contended.latencies_ms;
-    if (uncontended.sample_count > 0 && uncontended.max_ms >= 2_000.0)
-        || (contended.sample_count > 0 && contended.max_ms >= 2_000.0)
-    {
-        Some(false)
-    } else if uncontended.sample_count > 0 && contended.sample_count > 0 {
-        Some(true)
-    } else {
-        None
+    TipCommitGateInputs {
+        min_samples: run.min_commit_samples_per_phase,
+        mempool_churn_txs_per_block: run.mempool_churn_txs_per_block,
+        concurrent_readers: run.concurrent_readers,
     }
+    .verdicts((
+        (uncontended.sample_count, uncontended.max_ms),
+        (contended.sample_count, contended.max_ms),
+    ))
 }
 
 fn evaluate_adr0004_gates(
@@ -3440,7 +3540,11 @@ fn evaluate_adr0004_gates(
     ),
 ) -> PostgresSegmentedGateEvaluation {
     let contended = &run.tip_follow.contended.latencies_ms;
-    let tip_commit_latency_under_2s = evaluate_tip_commit_latency(run);
+    let (
+        uncontended_tip_commit_under_2s,
+        contended_tip_commit_under_2s,
+        tip_commit_latency_under_2s,
+    ) = evaluate_tip_commit_latency(run);
 
     let max_segment_bytes_respected = run.footprint.max_segment_byte_len <= run.max_segment_bytes
         && run.max_segment_bytes <= MAX_SETTLED_SEGMENT_BYTES;
@@ -3486,6 +3590,8 @@ fn evaluate_adr0004_gates(
 
     PostgresSegmentedGateEvaluation {
         tip_commit_latency_under_2s,
+        uncontended_tip_commit_under_2s,
+        contended_tip_commit_under_2s,
         tip_commit_gate_statistic: TIP_COMMIT_GATE_STATISTIC,
         tip_commit_p99_distinct_from_max: run.tip_follow.uncontended.latencies_ms.sample_count
             >= P99_DISTINCT_FROM_MAX_MIN_SAMPLES
@@ -6143,6 +6249,7 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
         let mut pooled = sample_postgres_segmented_inputs();
         pooled.run.reader_mode =
             crate::postgres_segmented::reader::ReaderConnectionMode::PgbouncerTransaction;
+        pooled.run.pooled_reader_clients = Some(sample_pooled_reader_clients());
         pooled.runtime_evidence.pooler_cpu_limit_cores = None;
         pooled.pooler_settings = Some(settings.clone());
         super::build_postgres_segmented_storage_report(sample_fixture_summary(), pooled.clone())
@@ -6195,6 +6302,7 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
         let mut inputs = sample_postgres_segmented_inputs();
         inputs.run.reader_mode =
             crate::postgres_segmented::reader::ReaderConnectionMode::PgbouncerTransaction;
+        inputs.run.pooled_reader_clients = Some(sample_pooled_reader_clients());
         inputs.cpu_limit_cores = Some(8.0);
         inputs.memory_limit_bytes = Some(17_179_869_184);
         inputs.runtime_evidence = super::PostgresSegmentedRuntimeEvidence {
@@ -6315,6 +6423,51 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
         }
     }
 
+    #[test]
+    fn commit_verdicts_need_churn_samples_and_readers_and_keep_a_measured_miss() {
+        let gate = super::TipCommitGateInputs {
+            min_samples: 200,
+            mempool_churn_txs_per_block: 8,
+            concurrent_readers: 4,
+        };
+        let fast = (200, 1_999.0);
+        let slow = (200, 2_000.0);
+        assert_eq!(
+            gate.verdicts((fast, fast)),
+            (Some(true), Some(true), Some(true))
+        );
+        assert_eq!(
+            gate.verdicts((slow, fast)),
+            (Some(false), Some(true), Some(false))
+        );
+        assert_eq!(gate.verdicts(((199, 1.0), fast)), (None, Some(true), None));
+        assert_eq!(
+            gate.verdicts(((199, 1.0), slow)),
+            (None, Some(false), Some(false))
+        );
+        let without_churn = super::TipCommitGateInputs {
+            mempool_churn_txs_per_block: 0,
+            ..gate
+        };
+        assert_eq!(without_churn.verdicts((slow, slow)), (None, None, None));
+        let without_readers = super::TipCommitGateInputs {
+            concurrent_readers: 0,
+            ..gate
+        };
+        assert_eq!(
+            without_readers.verdicts((fast, fast)),
+            (Some(true), None, None)
+        );
+    }
+
+    /// `PgBouncer` listing the sample run's two contended-phase readers.
+    fn sample_pooled_reader_clients() -> crate::postgres_segmented::pooler::PooledReaderClients {
+        crate::postgres_segmented::pooler::PooledReaderClients {
+            contended_phase: Some(2),
+            range_streaming: None,
+        }
+    }
+
     /// One tip phase from `first_height` whose commits spent their whole time
     /// in the block transaction.
     fn sample_tip_phase(
@@ -6357,6 +6510,8 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
             reader_mode: ReaderConnectionMode::Direct,
             concurrent_readers: 2,
             mempool_churn_txs_per_block: 4,
+            min_commit_samples_per_phase: 2,
+            pooled_reader_clients: None,
             bulk_block_count: 6,
             tip_follow_block_count: 4,
             total_block_count: 10,

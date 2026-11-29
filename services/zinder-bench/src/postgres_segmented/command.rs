@@ -12,7 +12,7 @@ use zinder_bench::{
     BenchError,
     fixture::FixtureManifest,
     postgres_segmented::{
-        PostgresSegmentedConfig, RangeStreamingConfig,
+        DEFAULT_MIN_COMMIT_SAMPLES_PER_PHASE, PostgresSegmentedConfig, RangeStreamingConfig,
         attach::AttachConfig,
         mark_build_report_validated,
         pooler::{PgBouncerSettings, read_pgbouncer_settings},
@@ -78,7 +78,8 @@ pub(super) struct PostgresSegmentedArgs {
     #[arg(long, conflicts_with_all = ["rocksdb_baseline_report", "tip_follow_blocks"])]
     attach_build_fixture: Option<PathBuf>,
     /// Environment variable carrying a `PgBouncer` admin console URL (database
-    /// `pgbouncer`), read to record the pooler settings of a pooled run.
+    /// `pgbouncer`); a pooled run requires it to record the pooler settings
+    /// and to confirm that every reader connects through the pooler.
     #[arg(long)]
     pooler_admin_database_url_env: Option<String>,
     /// JSON-lines file that receives each phase's results as it completes;
@@ -118,6 +119,9 @@ pub(super) struct PostgresSegmentedArgs {
     /// Synthetic mempool transactions admitted and evicted per tip block.
     #[arg(long, default_value_t = 8)]
     mempool_churn_txs_per_block: u32,
+    /// Commits each tip phase needs before the commit gate judges it.
+    #[arg(long, default_value_t = DEFAULT_MIN_COMMIT_SAMPLES_PER_PHASE)]
+    min_commit_samples_per_phase: u32,
     /// Blocks parsed concurrently; a build baseline must report the same value.
     #[arg(long, default_value_t = NonZeroU32::MIN)]
     block_prepare_concurrency: NonZeroU32,
@@ -223,18 +227,15 @@ pub(super) async fn run_postgres_segmented_cli(
         build_fixture_summary.as_ref().unwrap_or(&fixture_summary),
     )?;
 
-    let writer_url = read_env_url(&args.database_url_env, "--database-url-env")?;
-    let reader_url = args
-        .reader_database_url_env
-        .as_deref()
-        .map(|var_name| read_env_url(var_name, "--reader-database-url-env"))
-        .transpose()?;
-    let pooler_settings = read_pooler_settings(&args, reader_url.as_deref()).await?;
+    let (writer_url, reader_url, pooler_admin_url) = read_connection_urls(&args)?;
+    let pooler_settings =
+        read_pooler_settings(&args, reader_url.as_deref(), pooler_admin_url.as_deref()).await?;
 
     let run_report = run_postgres_segmented_benchmark(PostgresSegmentedConfig {
         fixture_directory: args.fixture.clone(),
         database_url: writer_url.clone(),
         reader_database_url: reader_url,
+        pooler_admin_database_url: pooler_admin_url,
         schema_name: args.schema.clone(),
         reader_mode: args.reader_mode.into(),
         full_blocks: args.full_blocks,
@@ -244,6 +245,7 @@ pub(super) async fn run_postgres_segmented_cli(
         tip_follow_blocks: args.tip_follow_blocks,
         concurrent_readers: args.concurrent_readers,
         mempool_churn_txs_per_block: args.mempool_churn_txs_per_block,
+        min_commit_samples_per_phase: args.min_commit_samples_per_phase,
         range_streaming: baselines.range_streaming,
         block_prepare_concurrency: args.block_prepare_concurrency,
         attach: args
@@ -277,6 +279,28 @@ pub(super) async fn run_postgres_segmented_cli(
     })
 }
 
+/// The writer, reader, and pooler admin URLs named by their `--*-env` flags.
+fn read_connection_urls(
+    args: &PostgresSegmentedArgs,
+) -> Result<(String, Option<String>, Option<String>), BenchError> {
+    let optional = |var_name: Option<&str>, flag: &str| {
+        var_name
+            .map(|var_name| read_env_url(var_name, flag))
+            .transpose()
+    };
+    Ok((
+        read_env_url(&args.database_url_env, "--database-url-env")?,
+        optional(
+            args.reader_database_url_env.as_deref(),
+            "--reader-database-url-env",
+        )?,
+        optional(
+            args.pooler_admin_database_url_env.as_deref(),
+            "--pooler-admin-database-url-env",
+        )?,
+    ))
+}
+
 /// The phase log path: `--phase-log`, or `<report>.phases.jsonl` beside `--report`.
 fn phase_log_path(args: &PostgresSegmentedArgs) -> Option<PathBuf> {
     args.phase_log.clone().or_else(|| {
@@ -292,8 +316,14 @@ fn phase_log_path(args: &PostgresSegmentedArgs) -> Option<PathBuf> {
 async fn read_pooler_settings(
     args: &PostgresSegmentedArgs,
     reader_url: Option<&str>,
+    admin_url: Option<&str>,
 ) -> Result<Option<PgBouncerSettings>, BenchError> {
-    let Some(var_name) = args.pooler_admin_database_url_env.as_deref() else {
+    let Some(admin_url) = admin_url else {
+        if args.reader_mode == CliReaderMode::PgbouncerTransaction {
+            return Err(BenchError::invalid_argument(
+                "--reader-mode pgbouncer-transaction requires --pooler-admin-database-url-env, which confirms that the readers connect through PgBouncer",
+            ));
+        }
         return Ok(None);
     };
     if args.reader_mode != CliReaderMode::PgbouncerTransaction {
@@ -306,8 +336,7 @@ async fn read_pooler_settings(
             "--pooler-admin-database-url-env requires --reader-database-url-env",
         )
     })?;
-    let admin_url = read_env_url(var_name, "--pooler-admin-database-url-env")?;
-    let settings = read_pgbouncer_settings(&admin_url, reader_url).await?;
+    let settings = read_pgbouncer_settings(admin_url, reader_url).await?;
     if settings.pool_mode != "transaction" {
         return Err(BenchError::invalid_argument(format!(
             "PgBouncer pools the readers in `{}` mode; --reader-mode pgbouncer-transaction needs `transaction`",

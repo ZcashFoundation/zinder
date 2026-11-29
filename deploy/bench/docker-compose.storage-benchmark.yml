@@ -536,6 +536,8 @@ services:
       - ${ZINDER_BENCH_SEGMENTED_CONCURRENT_READERS:-4}
       - --mempool-churn-txs-per-block
       - ${ZINDER_BENCH_SEGMENTED_MEMPOOL_CHURN:-8}
+      - --min-commit-samples-per-phase
+      - ${ZINDER_BENCH_SEGMENTED_MIN_COMMIT_SAMPLES:-200}
       - --streaming-start-height
       - ${ZINDER_BENCH_SEGMENTED_STREAMING_START_HEIGHT:-419200}
       - --streaming-readers
@@ -616,6 +618,8 @@ services:
       - ${ZINDER_BENCH_SEGMENTED_CONCURRENT_READERS:-4}
       - --mempool-churn-txs-per-block
       - ${ZINDER_BENCH_SEGMENTED_MEMPOOL_CHURN:-8}
+      - --min-commit-samples-per-phase
+      - ${ZINDER_BENCH_SEGMENTED_MIN_COMMIT_SAMPLES:-200}
       - --streaming-start-height
       - ${ZINDER_BENCH_SEGMENTED_STREAMING_START_HEIGHT:-419200}
       - --streaming-readers

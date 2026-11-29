@@ -207,6 +207,7 @@ fn segmented_config(
         fixture_directory: fixture.to_path_buf(),
         database_url: database_url.to_owned(),
         reader_database_url: None,
+        pooler_admin_database_url: None,
         schema_name: schema_name.to_owned(),
         reader_mode: ReaderConnectionMode::Direct,
         full_blocks: false,
@@ -216,6 +217,7 @@ fn segmented_config(
         tip_follow_blocks: Some(0),
         concurrent_readers: 0,
         mempool_churn_txs_per_block: 0,
+        min_commit_samples_per_phase: 1,
         range_streaming: None,
         block_prepare_concurrency: NonZeroU32::MIN,
         attach: None,
@@ -236,6 +238,9 @@ fn attach_config(
         } else {
             ReaderConnectionMode::Direct
         },
+        pooler_admin_database_url: reader_url
+            .as_ref()
+            .and_then(|_| std::env::var(POOLER_ADMIN_DATABASE_URL_ENV).ok()),
         reader_database_url: reader_url,
         tip_follow_blocks: None,
         concurrent_readers: 4,
