@@ -59,8 +59,9 @@ this one, or [ADR-0019](0019-explorer-plane.md) for Explorer paging.
    restart are its own, and a canonical writer restart does not restart it.
    Under a unified supervisor (`zinder index` or `zinder serve`) the roles
    share one process group and one container memory limit: the supervisor
-   starts the Explorer once the view store exists or the materializer has
-   exited, drops an exited materializer without stopping the other roles,
+   starts the Explorer once the view store exists, the materializer has
+   exited, or two minutes pass, drops an exited materializer without stopping
+   the other roles,
    and never requires it for readiness. The materializer there makes itself
    the kernel's first out-of-memory victim and pauses replay as the
    container nears its limit, which does not cap its memory. Any other
@@ -236,15 +237,18 @@ this one, or [ADR-0019](0019-explorer-plane.md) for Explorer paging.
     ([ADR-0003](0003-epoch-bound-reads-and-storage-roles.md)), claims
     completeness only with verified coverage through a view tip whose epoch,
     height, and hash match the admitted canonical tip, and binds its cursor
-    as [ADR-0019](0019-explorer-plane.md) decision 6 states. While a
-    replay-stop marker is present, the Explorer serves no view as current: a
-    request that requires a view fails as retryably unavailable when that
-    request's snapshot holds the marker, an optional view-backed field is left
-    empty and named unavailable (ADR-0019 decision 4), and view capabilities
-    are withheld. Canonical methods keep serving. Because the marker is
-    written in a batch of its own and cleared only by the batch that resumes
-    writing rows, a marker check and the rows a response reads afterward
-    always describe a state the Explorer may serve.
+    as [ADR-0019](0019-explorer-plane.md) decision 6 states. The replay-stop
+    marker is part of the view state a response reads, and a marker that
+    cannot be read counts as present. A response that reads views from one
+    snapshot checks the marker in that snapshot. Any other view-backed
+    response records the marker and the secondary's catch-up generation when
+    it starts, and is refused if a secondary catch-up during the request
+    observed the marker appear or clear; a writer-side batch boundary alone
+    does not order a reader's check before its row reads. While the marker is
+    present, a request that requires a view fails as retryably unavailable, an
+    optional view-backed field is left empty and named unavailable (ADR-0019
+    decision 4), and view capabilities are withheld. Canonical methods keep
+    serving.
 
 ### Inputs later layers use
 
