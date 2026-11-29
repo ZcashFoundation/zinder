@@ -94,7 +94,7 @@ disposition and the Rust client's policy.
 | Reason | Meaning |
 | --- | --- |
 | `INVALID_BLOCK_RANGE` | `start_height` is above `end_height`. |
-| `BLOCK_RANGE_TOO_LARGE` | A compact-block or full-block range asks for more than 1,000 blocks. |
+| `BLOCK_RANGE_TOO_LARGE` | A `CompactNullifiersInRange` or `FullBlocksInRange` range asks for more than 1,000 blocks, or a `CompactBlocksInRange` range does on a server that does not advertise `wallet.read.wide_compact_block_range_v1`. |
 | `SUBTREE_ROOT_RANGE_TOO_LARGE` | `max_entries` is above 1,024. |
 | `TRANSPARENT_OUTPOINT_COUNT_OUT_OF_RANGE` | A `TransparentOutpointSpendStatus` request has no outpoints or more than 1,024. |
 | `TRANSPARENT_BALANCE_ADDRESS_COUNT_EXCEEDED` | A lightwalletd transparent balance request has no addresses or more than 256. |
@@ -120,7 +120,7 @@ with a `type` and `subject`.
 | `CHAIN_EVENT_CURSOR_EXPIRED` | The cursor is older than retained chain events. Client policy: `RestartFromEarliestRetained`. |
 | `MEMPOOL_EVENT_CURSOR_EXPIRED` | The event cursor is older than retained mempool events. The client reports `RefreshMempoolSnapshot`. |
 | `SNAPSHOT_PAGE_CURSOR_EXPIRED` | The snapshot page cursor is ahead of the writer’s applied events, or its pinned multi-page snapshot is no longer retained after the writer’s applied events moved on. The client reports `RefreshMempoolSnapshot`. |
-| `CHAIN_EPOCH_PIN_UNAVAILABLE` | The pinned epoch is no longer retained. A `TransparentAddressUnspentOutputs` or `FullBlocksInRange` stream can also end with it after sending items, when its serving pair is released or replaced. Discard the partial result and read again at a newer epoch. Client policy: `RefreshChainEpoch`. |
+| `CHAIN_EPOCH_PIN_UNAVAILABLE` | The pinned epoch is no longer retained. A `TransparentAddressUnspentOutputs` or `FullBlocksInRange` stream can also end with it after sending items, when its serving pair is released or replaced; discard the partial result and read again at a newer epoch. A `CompactBlocksInRange` or `CompactNullifiersInRange` stream ends with it after sending items only when a block above its header's settled tip changed; the blocks it sent stay valid for its header epoch, so keep them and read the rest at a newer epoch. Client policy: `RefreshChainEpoch`. |
 | `SCHEMA_MISMATCH` | The store's schema does not match the running binary. |
 | `SCHEMA_TOO_NEW` | A newer Zinder wrote the store. Rolling back is unsafe. |
 | `REORG_WINDOW_EXCEEDED` | A reorg went deeper than the reorg window, and the writer is parked until an operator reconciles it. Native query also sends it as the last item of open `ChainEvents` and `MempoolEvents` streams. Metadata: `readiness_cause`, `replacement_depth_blocks`, `reorg_window_blocks`, `covered_depth_blocks`. |

@@ -610,20 +610,26 @@ where
         }
         let pools = decode_compact_pools(request.pool_types)?;
         let at_epoch = chain_epoch_id_from_request(request.at_epoch_id);
+        let wide = self
+            .query_api
+            .native_endpoint_capabilities()
+            .contains(capabilities::WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1);
         // Only a valid range takes a slot. The query rejects any other range
         // before it reads, and records that rejection with its own error.
-        let stream_slot =
-            if crate::validate_block_range(block_range, crate::DEFAULT_MAX_COMPACT_BLOCK_RANGE)
+        // Endpoint order is already normalized, so every range is valid on an
+        // endpoint that serves wide ranges.
+        let stream_slot = if wide
+            || crate::validate_block_range(block_range, crate::DEFAULT_MAX_COMPACT_BLOCK_RANGE)
                 .is_ok()
-            {
-                Some(
-                    self.compact_block_streams
-                        .try_open()
-                        .map_err(|error| status_from_query_error(&error))?,
-                )
-            } else {
-                None
-            };
+        {
+            Some(
+                self.compact_block_streams
+                    .try_open()
+                    .map_err(|error| status_from_query_error(&error))?,
+            )
+        } else {
+            None
+        };
 
         // The query's blocking reads and the task issuing them take clones of
         // the slot, so a cancelled request or a dropped stream keeps it until

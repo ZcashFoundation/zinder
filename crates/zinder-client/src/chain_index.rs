@@ -491,7 +491,9 @@ impl<'a, I: ChainIndex + ?Sized> ChainSnapshot<'a, I> {
     /// Streams compact blocks from the captured canonical epoch.
     ///
     /// This is the wallet range-sync call: the blocks share the snapshot's
-    /// epoch with every other read on it. Stream errors follow
+    /// epoch with every other read on it. On an endpoint that serves wide
+    /// ranges, one call covers a whole first sync and keeps reading after
+    /// the snapshot's epoch leaves retention. Stream errors follow
     /// [`ChainIndex::compact_blocks_in_range`].
     ///
     /// # Examples
@@ -1118,6 +1120,22 @@ pub trait ChainIndex: Send + Sync + 'static {
     /// contract, including a missing, late, or repeated chain-view header,
     /// ends with [`IndexerError::MalformedResponse`]. The stream ends after
     /// its first error.
+    ///
+    /// The range can be any width inside the endpoint's retained history.
+    /// For a range wider than 1,000 blocks, [`crate::RemoteChainIndex`] first
+    /// reads `ServerInfo`. When the endpoint advertises
+    /// `Capability::WideCompactBlockRange`, it asks for the range in one call.
+    /// Otherwise it makes consecutive calls of at most 1,000 blocks, pinned
+    /// to `at_epoch_id` or, when that is absent, to the current epoch it reads
+    /// first.
+    ///
+    /// A wide stream reads blocks at or below its epoch's settled tip from
+    /// later epochs, because they never change, and checks every block above
+    /// it against its epoch. It ends with
+    /// [`IndexerError::ChainEpochPinUnavailable`] when a reorg has replaced
+    /// a block above the settled tip that it has not sent yet. The blocks it
+    /// already sent belong to its epoch, so a wallet can keep its settled
+    /// progress and read the rest from a new snapshot.
     ///
     /// Wallets that combine the blocks with tree states or other reads
     /// should stream through a [`ChainSnapshot`] so every read shares the

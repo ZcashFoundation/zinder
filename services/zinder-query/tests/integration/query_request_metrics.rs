@@ -148,7 +148,7 @@ fn release_native_reads_record_query_request_samples() -> eyre::Result<()> {
             Request::new(wallet::VisibleTipBlockRequest::default()),
         )
         .await?;
-        let over_cap = WalletQueryService::compact_blocks_in_range(
+        let past_tip = WalletQueryService::compact_blocks_in_range(
             &release.adapter,
             Request::new(wallet::CompactBlocksInRangeRequest {
                 start_height: 1,
@@ -158,8 +158,10 @@ fn release_native_reads_record_query_request_samples() -> eyre::Result<()> {
             }),
         )
         .await;
-        if over_cap.is_ok() {
-            return Err(eyre!("over-cap compact block range was served"));
+        if past_tip.is_ok() {
+            return Err(eyre!(
+                "a compact block range past the visible tip was served"
+            ));
         }
         Ok(())
     })?;
@@ -174,7 +176,7 @@ fn release_native_reads_record_query_request_samples() -> eyre::Result<()> {
             &exposition,
             "compact_blocks_in_range",
             "error",
-            "block_range_too_large"
+            "artifact_unavailable"
         ),
         1,
         "{exposition}"

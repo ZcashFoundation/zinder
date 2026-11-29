@@ -317,12 +317,98 @@ impl RemoteChainIndex {
     }
 
     async fn require_capability(&self, capability: Capability) -> Result<(), IndexerError> {
-        let descriptor = tokio::time::timeout(CONNECT_TIMEOUT, self.server_info())
+        ensure_advertised_capability(&self.capability_descriptor().await?, capability)
+    }
+
+    /// Reads the endpoint's descriptor for a capability check.
+    async fn capability_descriptor(&self) -> Result<ServerInfo, IndexerError> {
+        tokio::time::timeout(CONNECT_TIMEOUT, self.server_info())
             .await
             .map_err(|_| IndexerError::ServiceUnavailable {
                 reason: "wallet capability lookup timed out".to_owned(),
-            })??;
-        ensure_advertised_capability(&descriptor, capability)
+            })?
+    }
+
+    /// Opens one `CompactBlocksInRange` call for `query`.
+    async fn compact_block_range_request(
+        &self,
+        query: CompactRangeQuery,
+    ) -> Result<IndexStream<CompactBlockArtifact>, IndexerError> {
+        let response = self
+            .read_rpc(
+                wallet::CompactBlocksInRangeRequest {
+                    start_height: query.start_height.value(),
+                    end_height: query.end_height.value(),
+                    at_epoch_id: query.at_epoch_id.map(ChainEpochId::value),
+                    pool_types: encode_compact_pools(&query.pools),
+                },
+                async |mut client, request| client.compact_blocks_in_range(request).await,
+            )
+            .await
+            .map_err(|status| self.map_status(status))?;
+        let recovery = self.clone();
+        let wire_stream =
+            tokio_stream::StreamExt::map(response.into_inner(), move |chunk_result| {
+                chunk_result.map_err(|status| recovery.map_status(status))
+            });
+        Ok(compact_block_range_stream(
+            Box::pin(wire_stream),
+            CompactBlockRangeStreamState::new(
+                self.network,
+                query.at_epoch_id,
+                BlockHeightRange::inclusive(query.start_height, query.end_height),
+            ),
+        ))
+    }
+
+    /// Streams `query` as consecutive calls of at most
+    /// [`zinder_proto::BOUNDED_RANGE_MAX_BLOCKS`] heights, for an endpoint
+    /// that refuses wider ranges.
+    ///
+    /// Every call is pinned to one epoch: the query's, or the current epoch
+    /// when the query names none. The next call opens when the previous one
+    /// ends, and the stream ends after its first error.
+    async fn bounded_compact_block_requests(
+        &self,
+        query: CompactRangeQuery,
+    ) -> Result<IndexStream<CompactBlockArtifact>, IndexerError> {
+        let at_epoch_id = match query.at_epoch_id {
+            Some(at_epoch_id) => at_epoch_id,
+            None => self.current_epoch().await?.id,
+        };
+        let request = move |(start_height, end_height)| CompactRangeQuery {
+            start_height,
+            end_height,
+            at_epoch_id: Some(at_epoch_id),
+            pools: query.pools.clone(),
+        };
+        let mut bounds = BoundedRangeRequests::new(query.start_height, query.end_height);
+        let first = bounds
+            .next()
+            .map(&request)
+            .ok_or_else(|| IndexerError::invalid_request("compact block range is empty"))?;
+        let first = self.compact_block_range_request(first).await?;
+        let index = self.clone();
+        let rest = futures_util::StreamExt::then(futures_util::stream::iter(bounds), move |next| {
+            let index = index.clone();
+            let next = request(next);
+            async move { index.compact_block_range_request(next).await }
+        });
+        let blocks: IndexStream<CompactBlockArtifact> = Box::pin(futures_util::StreamExt::chain(
+            first,
+            futures_util::TryStreamExt::try_flatten(rest),
+        ));
+        // Dropping the requests at the first error keeps later ones from
+        // opening.
+        Ok(Box::pin(futures_util::stream::unfold(
+            Some(blocks),
+            |blocks| async move {
+                let mut blocks = blocks?;
+                let block = futures_util::StreamExt::next(&mut blocks).await?;
+                let blocks = block.is_ok().then_some(blocks);
+                Some((block, blocks))
+            },
+        )))
     }
 
     fn unspent_outputs_stream(
@@ -734,35 +820,22 @@ impl ChainIndex for RemoteChainIndex {
         &self,
         query: CompactRangeQuery,
     ) -> Result<IndexStream<CompactBlockArtifact>, IndexerError> {
-        if query.start_height > query.end_height || !query.pools.is_empty() {
-            self.require_capability(Capability::CompactBlockScan)
-                .await?;
+        let scan = query.start_height > query.end_height || !query.pools.is_empty();
+        let wide = query
+            .start_height
+            .value()
+            .abs_diff(query.end_height.value())
+            >= zinder_proto::BOUNDED_RANGE_MAX_BLOCKS.get();
+        if scan || wide {
+            let descriptor = self.capability_descriptor().await?;
+            if scan {
+                ensure_advertised_capability(&descriptor, Capability::CompactBlockScan)?;
+            }
+            if wide && !descriptor.supports(Capability::WideCompactBlockRange) {
+                return self.bounded_compact_block_requests(query).await;
+            }
         }
-        let response = self
-            .read_rpc(
-                wallet::CompactBlocksInRangeRequest {
-                    start_height: query.start_height.value(),
-                    end_height: query.end_height.value(),
-                    at_epoch_id: query.at_epoch_id.map(ChainEpochId::value),
-                    pool_types: encode_compact_pools(&query.pools),
-                },
-                async |mut client, request| client.compact_blocks_in_range(request).await,
-            )
-            .await
-            .map_err(|status| self.map_status(status))?;
-        let recovery = self.clone();
-        let wire_stream =
-            tokio_stream::StreamExt::map(response.into_inner(), move |chunk_result| {
-                chunk_result.map_err(|status| recovery.map_status(status))
-            });
-        Ok(compact_block_range_stream(
-            Box::pin(wire_stream),
-            CompactBlockRangeStreamState::new(
-                self.network,
-                query.at_epoch_id,
-                BlockHeightRange::inclusive(query.start_height, query.end_height),
-            ),
-        ))
+        self.compact_block_range_request(query).await
     }
 
     async fn scan_compact_nullifiers(
@@ -2190,6 +2263,42 @@ fn transparent_unspent_output_stream_item(
                 output,
             }))
         }
+    }
+}
+
+/// Consecutive request bounds of at most
+/// [`zinder_proto::BOUNDED_RANGE_MAX_BLOCKS`] heights that cover an inclusive
+/// range in the order of its endpoints.
+struct BoundedRangeRequests {
+    next_start: Option<BlockHeight>,
+    end: BlockHeight,
+}
+
+impl BoundedRangeRequests {
+    const fn new(start: BlockHeight, end: BlockHeight) -> Self {
+        Self {
+            next_start: Some(start),
+            end,
+        }
+    }
+}
+
+impl Iterator for BoundedRangeRequests {
+    type Item = (BlockHeight, BlockHeight);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let start = self.next_start?.value();
+        let end = self.end.value();
+        let span = zinder_proto::BOUNDED_RANGE_MAX_BLOCKS.get() - 1;
+        let (last, after_last) = if start <= end {
+            let last = start.saturating_add(span).min(end);
+            (last, last.checked_add(1))
+        } else {
+            let last = start.saturating_sub(span).max(end);
+            (last, last.checked_sub(1))
+        };
+        self.next_start = after_last.filter(|_| last != end).map(BlockHeight::new);
+        Some((BlockHeight::new(start), BlockHeight::new(last)))
     }
 }
 
@@ -3675,6 +3784,24 @@ mod tests {
                 },
             )),
         }
+    }
+
+    #[test]
+    fn bounded_range_requests_cover_the_range_in_its_order() {
+        let bounds = |start: u32, end: u32| {
+            BoundedRangeRequests::new(BlockHeight::new(start), BlockHeight::new(end))
+                .map(|(first, last)| (first.value(), last.value()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(bounds(1, 1), [(1, 1)]);
+        assert_eq!(bounds(1, 1_000), [(1, 1_000)]);
+        assert_eq!(bounds(1, 1_001), [(1, 1_000), (1_001, 1_001)]);
+        assert_eq!(bounds(1_001, 1), [(1_001, 2), (1, 1)]);
+        assert_eq!(
+            bounds(u32::MAX - 1_000, u32::MAX),
+            [(u32::MAX - 1_000, u32::MAX - 1), (u32::MAX, u32::MAX)]
+        );
+        assert_eq!(bounds(999, 0), [(999, 0)]);
     }
 
     #[test]

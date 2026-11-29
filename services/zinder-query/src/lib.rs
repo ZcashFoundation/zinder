@@ -660,8 +660,14 @@ pub trait WalletQueryApi: Send + Sync + 'static {
     }
 }
 
-/// Default maximum compact-block count returned by one range call.
-pub const DEFAULT_MAX_COMPACT_BLOCK_RANGE: NonZeroU32 = NonZeroU32::MIN.saturating_add(999);
+/// Maximum compact-block count of one bounded range read.
+///
+/// It bounds the in-process [`WalletQueryApi::compact_blocks_in_range`] read,
+/// which holds its whole range in memory, and `CompactNullifiersInRange`.
+/// `CompactBlocksInRange` streams wider ranges on a query that advertises
+/// `wallet.read.wide_compact_block_range_v1`. The value is the protocol's
+/// [`zinder_proto::BOUNDED_RANGE_MAX_BLOCKS`].
+pub const DEFAULT_MAX_COMPACT_BLOCK_RANGE: NonZeroU32 = zinder_proto::BOUNDED_RANGE_MAX_BLOCKS;
 
 /// Stored compact-block bytes one read of a compact-block stream keeps.
 ///
@@ -677,8 +683,9 @@ pub const COMPACT_BLOCK_STREAM_CHANNEL_CAPACITY: usize = 16;
 ///
 /// Sized to one wallet initial-scan batch so a 1000-block window is a single
 /// stream. The range is served demand-driven, so this bounds request width,
-/// not memory.
-pub const DEFAULT_MAX_FULL_BLOCK_RANGE: NonZeroU32 = NonZeroU32::MIN.saturating_add(999);
+/// not memory. The value is the protocol's
+/// [`zinder_proto::BOUNDED_RANGE_MAX_BLOCKS`].
+pub const DEFAULT_MAX_FULL_BLOCK_RANGE: NonZeroU32 = zinder_proto::BOUNDED_RANGE_MAX_BLOCKS;
 
 /// Blocks read per store multi-get while streaming a full-block range.
 ///
@@ -1620,7 +1627,7 @@ fn validate_subtree_root_range(subtree_root_range: SubtreeRootRange) -> Result<(
     clippy::cast_possible_truncation,
     reason = "zinder-core rejects targets with pointer widths below 32 bits"
 )]
-const fn u32_to_usize(count: u32) -> usize {
+pub(crate) const fn u32_to_usize(count: u32) -> usize {
     count as usize
 }
 
