@@ -11,7 +11,14 @@ on:
       - "scripts/generate-api-artifacts.sh"
       - "scripts/check-api-artifact.sh"
       - "scripts/check-native-proto-closure.sh"
+      - "scripts/build-proto-contract.sh"
+      - "scripts/check-base-proto-compatibility.sh"
+      - "scripts/check-proto-break-approvals.sh"
+      - "scripts/check-proto-breaking.sh"
       - "scripts/check-published-proto-compatibility.sh"
+      - "scripts/test-base-proto-compatibility.sh"
+      - "scripts/test-proto-break-approvals.sh"
+      - "scripts/test-published-proto-compatibility.sh"
       - "scripts/regenerate-zinder-proto.sh"
       - "crates/zinder-client/src/**"
       - "crates/zinder-client/tests/integration/capability_coverage.rs"
@@ -35,7 +42,14 @@ on:
       - "scripts/generate-api-artifacts.sh"
       - "scripts/check-api-artifact.sh"
       - "scripts/check-native-proto-closure.sh"
+      - "scripts/build-proto-contract.sh"
+      - "scripts/check-base-proto-compatibility.sh"
+      - "scripts/check-proto-break-approvals.sh"
+      - "scripts/check-proto-breaking.sh"
       - "scripts/check-published-proto-compatibility.sh"
+      - "scripts/test-base-proto-compatibility.sh"
+      - "scripts/test-proto-break-approvals.sh"
+      - "scripts/test-published-proto-compatibility.sh"
       - "scripts/regenerate-zinder-proto.sh"
       - "crates/zinder-client/src/**"
       - "crates/zinder-client/tests/integration/capability_coverage.rs"
@@ -103,6 +117,9 @@ jobs:
     name: proto breaking
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -121,6 +138,18 @@ jobs:
           version: ${{ env.PROTOC_VERSION }}
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Test the published-release compatibility check
+        if: ${{ !cancelled() }}
+        run: scripts/test-published-proto-compatibility.sh
+
+      - name: Test the pull request base compatibility check
+        if: ${{ !cancelled() }}
+        run: scripts/test-base-proto-compatibility.sh
+
+      - name: Test the protobuf break audit
+        if: ${{ !cancelled() }}
+        run: scripts/test-proto-break-approvals.sh
+
       - name: Generate and verify the API release archive
         id: archive
         run: |
@@ -128,39 +157,43 @@ jobs:
           scripts/generate-api-artifacts.sh v0.0.0-ci
           scripts/check-api-artifact.sh dist/zinder-api-docs-v0.0.0-ci.tar.gz
 
-      - name: Check protobuf compatibility against the pull request base
-        if: >-
-          ${{
-          !cancelled() && steps.archive.outcome == 'success' &&
-          github.event_name == 'pull_request' &&
-          !contains(github.event.pull_request.labels.*.name, 'allow-proto-breaking')
-          }}
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      # The base is the commit the pull request's merge commit was built on.
+      - name: Build the pull request base contract
+        id: base
+        if: ${{ !cancelled() && steps.archive.outcome == 'success' && github.event_name == 'pull_request' }}
         run: |
           set -euo pipefail
-          scratch="$(mktemp -d)"
-          trap 'rm -rf "$scratch"' EXIT
-          mkdir -p "$scratch/base"
-          git archive "$BASE_SHA" -- crates/zinder-proto/proto \
-            | tar -xf - --strip-components=2 -C "$scratch/base"
-          cp crates/zinder-proto/buf.release.yaml "$scratch/base/buf.yaml"
-          buf build "$scratch/base" --as-file-descriptor-set \
-            --output "$scratch/base.contract.descriptor.bin"
-          buf breaking dist/zinder.contract.descriptor.bin \
-            --against "$scratch/base.contract.descriptor.bin" \
-            --config crates/zinder-proto/buf.release.yaml
+          git rev-parse --verify --quiet 'HEAD^2' >/dev/null || {
+            echo "::error::Expected the pull request merge commit; cannot find the base it was built on"
+            exit 1
+          }
+          scripts/build-proto-contract.sh 'HEAD^1' "$RUNNER_TEMP/base"
+
+      - name: Check protobuf compatibility against the pull request base
+        if: ${{ !cancelled() && steps.base.outcome == 'success' }}
+        env:
+          LABELED: ${{ contains(github.event.pull_request.labels.*.name, 'allow-proto-breaking') }}
+        run: scripts/check-base-proto-compatibility.sh dist "$RUNNER_TEMP/base" "$LABELED"
 
       - name: Check protobuf compatibility against the published release
         if: >-
           ${{
-          !cancelled() && steps.archive.outcome == 'success' &&
-          github.event_name == 'pull_request' &&
+          !cancelled() && steps.base.outcome == 'success' &&
           !contains(github.event.pull_request.labels.*.name, 'allow-proto-breaking')
           }}
         env:
           GH_TOKEN: ${{ github.token }}
-        run: scripts/check-published-proto-compatibility.sh "$GITHUB_REPOSITORY" dist/zinder.contract.descriptor.bin
+        run: scripts/check-published-proto-compatibility.sh "$GITHUB_REPOSITORY" dist "$RUNNER_TEMP/base"
+
+      # Later pull requests treat a break on main as accepted, so each pushed
+      # commit that breaks its parent's contract must come from a pull request
+      # carrying the label.
+      - name: Check that protobuf breaks merged to main were approved
+        if: ${{ !cancelled() && github.event_name == 'push' }}
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/check-proto-break-approvals.sh "$GITHUB_REPOSITORY" "$BEFORE_SHA" "$GITHUB_SHA"
 
   capability-coverage:
     name: capability coverage
