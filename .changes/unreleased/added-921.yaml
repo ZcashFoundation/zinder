@@ -1,0 +1,7 @@
+kind: added
+body: The lightwalletd-compatible and WalletQuery listeners accept `range_admission.trusted_aggregator_cidrs`, a CIDR allowlist of trusted aggregators such as an Oblivious HTTP gateway. Their block-range calls skip the per-client limit and count only against process-wide limits, so a gateway that pools its connections keeps every wallet's range streams. Zinder matches the connection's address, redacts the allowlist in effective configuration, and refuses it with built-in TLS or `trust_proxy_client_address`. The new Serve wallets behind an Oblivious HTTP gateway runbook and `deploy/profiles/ohttp-gateway.env` describe running Zinder behind `zodl-ohttp`.
+time: 2026-11-30T10:13:12.605433688Z
+custom:
+    Bump: minor
+    PR: "921"
+    Upgrade: compatible

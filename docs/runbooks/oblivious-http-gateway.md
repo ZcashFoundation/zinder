@@ -152,7 +152,9 @@ of them streaming 1,000-block ranges and the rest calling unary wallet
 methods. It runs with one connection per call and with four pooled
 connections, on one reader with four runtime workers, and fails on any
 refusal other than the receive limit's. Across repeated debug and release
-runs on one shared host:
+runs on one shared host, which
+[the pull request that added the test](https://github.com/ZcashFoundation/zinder/pull/921)
+records:
 
 - At 32 calls in flight, no call was refused.
 - At 128 calls in flight with one connection per call, no call was refused.
