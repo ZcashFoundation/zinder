@@ -2,6 +2,9 @@
 
 pub(crate) mod light_wallet;
 
+#[cfg(test)]
+mod utxo_buffer_tests;
+
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -91,6 +94,9 @@ const TRANSPARENT_HISTORY_STREAM_CHANNEL_CAPACITY: usize = 8;
 const SUBTREE_ROOT_STREAM_CHANNEL_CAPACITY: usize = 64;
 /// Rows a `GetAddressUtxosStream` response merges ahead of its client.
 const ADDRESS_UTXO_STREAM_CHANNEL_CAPACITY: usize = 64;
+// The transaction byte limit is the consensus block byte limit. Each output
+// consumes at least eight value bytes and one script length byte of that block.
+const MAX_TRANSPARENT_OUTPUTS_PER_BLOCK: usize = zinder_core::MAX_RAW_TRANSACTION_BYTES / 9;
 /// Outputs the first pages of one UTXO request's address streams share, so
 /// up to eight distinct addresses read full 1,024-output first pages.
 const ADDRESS_UTXO_FIRST_PAGE_BUDGET: usize = 8 * 1_024;
@@ -125,12 +131,13 @@ pub struct LightwalletdResponseLimits {
     /// remaining root, as in upstream lightwalletd.
     pub max_subtree_roots: NonZeroU32,
     /// Most UTXOs one unary `GetAddressUtxos` reply or height-complete page
-    /// returns. A `GetAddressUtxosStream` request with zero `maxEntries`
-    /// streams the complete set without this cap.
+    /// returns. In wallet serving, `GetAddressUtxosStream` with zero
+    /// `maxEntries` streams the complete set without this cap.
     ///
     /// With a positive `maxEntries`, a page omits a subsequent height that
     /// would exceed the bound. If the first height or an unpaginated unary
     /// reply exceeds the bound, the call fails with `RESOURCE_EXHAUSTED`.
+    /// The bound also applies to complete forwarded streams.
     pub max_address_utxos: NonZeroU32,
 }
 
@@ -2093,6 +2100,10 @@ impl AddressUtxoMerge {
                     self.ended = true;
                     return Ok(Vec::new());
                 }
+            } else if outputs.len() == MAX_TRANSPARENT_OUTPUTS_PER_BLOCK {
+                return Err(Status::data_loss(
+                    "wallet projection exceeds the transparent output limit for one block",
+                ));
             }
             self.read_next_output(next_output.address_position).await?;
             outputs.push(next_output);
@@ -2117,6 +2128,7 @@ impl ResponseSource for AddressUtxoMerge {
         if let Some(output) = self.current_height.next() {
             return Some(Ok(output.reply));
         }
+        self.current_height = std::vec::IntoIter::default();
         if self.ended
             || self
                 .budget

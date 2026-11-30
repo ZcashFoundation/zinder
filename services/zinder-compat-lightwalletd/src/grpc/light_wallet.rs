@@ -346,30 +346,6 @@ impl NodeBackedLightWallet {
         )>,
         Status,
     > {
-        let max_entries = request.max_entries;
-        let Some((rows, response_permit)) = self
-            .utxo_rows(
-                request,
-                max_entries.min(response_limit.get()),
-                method,
-                tip_wait,
-            )
-            .await?
-        else {
-            return Ok(None);
-        };
-        let replies = utxo_page_replies(rows, max_entries, u32_to_usize(response_limit.get()))?;
-        Ok((!replies.is_empty()).then_some((replies, response_permit)))
-    }
-
-    async fn utxo_rows(
-        &self,
-        request: lightwalletd::GetAddressUtxosArg,
-        max_entries: u32,
-        method: &'static str,
-        tip_wait: &TipWait,
-    ) -> Result<Option<(Vec<SourceTransparentUnspentOutput>, ForwardedResponsePermit)>, Status>
-    {
         if request.addresses.is_empty() {
             return Ok(None);
         }
@@ -410,12 +386,21 @@ impl NodeBackedLightWallet {
                     kind: ForwardedReadKind::Utxo,
                     deadline,
                 };
+                let max_entries = request.max_entries.min(response_limit.get());
                 let rows =
                     height_complete_utxos(&reads, &lookup, height, max_entries, view.tip).await?;
                 Ok((rows, response_permit))
             })
             .await?;
-        Ok((!rows.is_empty()).then_some((rows, response_permit)))
+        let replies = utxo_page_replies(
+            rows,
+            request.max_entries,
+            u32_to_usize(response_limit.get()),
+        )?;
+        if replies.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some((replies, response_permit)))
     }
 
     async fn run_with_tip_wait<T, Attempt, Fut>(
@@ -742,23 +727,6 @@ fn utxo_reply(
             .map_err(|_| Status::data_loss("transparent output value exceeds i64"))?,
         height: u64::from(row.block_height.value()),
     })
-}
-
-fn forwarded_utxo_stream(
-    rows: impl ExactSizeIterator<Item = Result<lightwalletd::GetAddressUtxosReply, Status>>
-    + Send
-    + 'static,
-    permit: ForwardedResponsePermit,
-) -> GrpcStream<lightwalletd::GetAddressUtxosReply> {
-    Box::pin(try_unfold(Some((rows, permit)), |remaining| async move {
-        let Some((mut rows, permit)) = remaining else {
-            return Ok(None);
-        };
-        let Some(reply) = rows.next().transpose()? else {
-            return Ok(None);
-        };
-        Ok(Some((reply, (rows.len() != 0).then_some((rows, permit)))))
-    }))
 }
 
 /// A forwarded address-history stream bound to the served tip it started at.
@@ -1549,33 +1517,30 @@ impl compact_tx_streamer_server::CompactTxStreamer
         &self,
         request: Request<lightwalletd::GetAddressUtxosArg>,
     ) -> Result<Response<Self::GetAddressUtxosStreamStream>, Status> {
-        let request = request.into_inner();
-        let tip_wait = self.block_methods.tip_wait();
-        if request.max_entries == 0 {
-            let outputs = self
-                .query_api
-                .utxo_rows(request, 0, "get_address_utxos_stream", tip_wait)
-                .await?;
-            let stream: Self::GetAddressUtxosStreamStream = match outputs {
-                None => Box::pin(stream::empty()),
-                Some((rows, permit)) => {
-                    forwarded_utxo_stream(rows.into_iter().map(utxo_reply), permit)
-                }
-            };
-            return Ok(Response::new(stream));
-        }
         let outputs = self
             .query_api
             .utxos(
-                request,
+                request.into_inner(),
                 self.response_limits.max_address_utxos,
                 "get_address_utxos_stream",
-                tip_wait,
+                self.block_methods.tip_wait(),
             )
             .await?;
         let outputs: Self::GetAddressUtxosStreamStream = match outputs {
             None => Box::pin(stream::empty()),
-            Some((rows, permit)) => forwarded_utxo_stream(rows.into_iter().map(Ok), permit),
+            Some((rows, permit)) => Box::pin(try_unfold(
+                (rows.into_iter(), Some(permit)),
+                |(mut rows, mut permit)| async move {
+                    let Some(reply) = rows.next() else {
+                        return Ok(None);
+                    };
+                    if rows.as_slice().is_empty() {
+                        rows = Vec::new().into_iter();
+                        permit = None;
+                    }
+                    Ok(Some((reply, (rows, permit))))
+                },
+            )),
         };
         Ok(Response::new(outputs))
     }

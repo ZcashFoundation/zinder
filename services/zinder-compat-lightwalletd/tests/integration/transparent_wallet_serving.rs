@@ -5,16 +5,18 @@
 
 use std::{
     collections::HashSet,
-    num::{NonZeroU16, NonZeroU32},
+    num::{NonZeroU8, NonZeroU16, NonZeroU32, NonZeroU64},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
 use prost::Message as _;
 use tokio::{net::TcpListener, sync::oneshot};
 use tokio_stream::{StreamExt as _, wrappers::TcpListenerStream};
+use tokio_util::sync::CancellationToken;
 use tonic::{Code, Request, transport::Server};
 use tonic_types::StatusExt as _;
 use zebra_chain::{
@@ -30,24 +32,35 @@ use zinder_core::{
     TransparentAddressScriptHash, TransparentOutPoint, TransparentOutpointSpendStatus,
     TransparentOutputFact, TransparentUnspentOutput, wire::encode_branch_id_hex,
 };
-use zinder_proto::compat::lightwalletd::{
-    self, compact_tx_streamer_client::CompactTxStreamerClient,
-    compact_tx_streamer_server::CompactTxStreamer,
+use zinder_proto::{
+    compat::lightwalletd::{
+        self, compact_tx_streamer_client::CompactTxStreamerClient,
+        compact_tx_streamer_server::CompactTxStreamer,
+    },
+    v1::ingest::canonical_control_server::CanonicalControlServer,
 };
 use zinder_query::{
-    CanonicalReader, IndexedTransaction, RocksDbCanonicalReader, RocksDbWalletReader,
-    SpendStatusReadEnd, StorageReadError, WalletProjectionReader, WalletServingPairSlot,
-    WalletServingQuery, WalletServingReadPair,
+    CanonicalReader, EpochPinRetention, IndexedTransaction, RocksDbCanonicalReader,
+    RocksDbWalletReader, SpendStatusReadEnd, StorageReadError, WalletProjectionReader,
+    WalletServingPairConfig, WalletServingPairPublisher, WalletServingPairSlot, WalletServingQuery,
+    WalletServingReadPair, WalletServingReadiness,
 };
 use zinder_runtime::{Readiness, ReadinessCause, ReadinessState, TrafficReadinessInterceptor};
 use zinder_store::{
-    CanonicalEventFence, ChainEventEnvelope, ChainEventStreamFamily, ChainEventStreamResume,
-    EventStreamStartPosition, RawBlobRetention, ServedTreeState,
+    CanonicalEventFence, CanonicalEventHistoryRequest, CanonicalStoreRequirements,
+    ChainEventEnvelope, ChainEventStreamFamily, ChainEventStreamResume, EventStreamStartPosition,
+    RawBlobRetention, RocksDbCanonicalSecondary, RocksDbCanonicalStore, RocksDbResourceBudget,
+    ServedTreeState,
 };
 use zinder_testkit::{
     CanonicalBaseline, CanonicalWriterFixture, ChainFixture, FixtureTransactionRows,
     WalletServingStoreFixture, sample_regtest_upgrade_activations,
 };
+use zinder_wallet_rocksdb::{
+    RocksDbWalletBuildOptions, RocksDbWalletBuildOutcome, build_wallet_from_canonical,
+};
+
+use crate::common::{MutableCanonicalControl, writer_status_for_fence};
 
 type WalletServingAdapter = LightwalletdGrpcAdapter<WalletServingQuery<()>>;
 
@@ -949,60 +962,199 @@ async fn wallet_stream_with_zero_limit_returns_every_output_above_unary_limits()
 }
 
 #[tokio::test]
-async fn wallet_stream_with_zero_limit_bounds_read_ahead_and_survives_append() -> eyre::Result<()> {
+async fn wallet_stream_with_zero_limit_finishes_at_its_epoch_after_publication() -> eyre::Result<()>
+{
     const HEIGHTS: u32 = 10;
     const OUTPUTS_PER_HEIGHT: u32 = 350;
-    const MAX_STORAGE_PAGE: usize = 1_024;
-    const CHANNEL_CAPACITY: usize = 64;
     let (chain, address) = utxos_at_each_height(HEIGHTS, OUTPUTS_PER_HEIGHT)?;
+    let activations = sample_regtest_upgrade_activations();
     let mut writer = CanonicalWriterFixture::publish(
         &CanonicalBaseline::new(&chain).through(BlockHeight::new(HEIGHTS - 1)),
-        &sample_regtest_upgrade_activations(),
+        &activations,
     )?;
-    let mut fixture = writer.serving_store_fixture()?;
-    let (adapter, reads) = counting_utxo_adapter(&mut fixture, None)?;
-    let request = all_address_utxos(address);
+    let directory = tempfile::tempdir()?;
+    let config = utxo_pair_config(&writer, directory.path())?;
+    let primary = writer.canonical_primary()?;
+    let mut wallet = build_wallet_from_canonical(
+        primary,
+        &config.wallet_primary_path,
+        RocksDbWalletBuildOptions::for_local_tests(),
+    )?;
+    let cancel = CancellationToken::new();
+    let _cancel_guard = cancel.clone().drop_guard();
+    let drained = CancellationToken::new();
+    let _drained_guard = drained.clone().drop_guard();
+    let (control, endpoint, control_task) =
+        serve_utxo_writer_status(primary, cancel.clone()).await?;
+    let (publisher, slot) = WalletServingPairPublisher::bootstrap_from_writer_status_endpoint(
+        config.clone(),
+        WalletServingReadiness::pair_only(Readiness::new(ReadinessState::starting())),
+        &endpoint,
+        None,
+    )
+    .await?;
+    let publisher_task = publisher.spawn(cancel.clone(), drained.clone());
+    let adapter = LightwalletdGrpcAdapter::from_admitted_compatibility_query(
+        WalletServingQuery::from_serving_pair_slot(slot.clone()),
+    )?;
+    let mut request = all_address_utxos(address);
     let mut outputs = adapter
         .get_address_utxos_stream(Request::new(request.clone()))
         .await?
         .into_inner();
-    let first = outputs.next().await.transpose()?;
-    assert_eq!(first.map(|row| (row.height, row.index)), Some((1, 0)));
-    let reads_before_append = reads.outputs();
-    assert_eq!(reads_before_append, MAX_STORAGE_PAGE);
+    assert_utxo_row(&mut outputs, 1, 0).await?;
     let committed = writer.append_live_block(&chain)?;
-    assert_eq!(committed.visible_tip().height, BlockHeight::new(HEIGHTS));
+    project_utxo_append(&mut wallet, &config, &activations, &writer)?;
+    let mut publication = slot.subscribe_publications();
+    *control.status.lock() = writer_status_for_fence(
+        committed,
+        config.network,
+        writer.canonical_primary()?.network_upgrade_schedule(),
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while slot.capture_ephemeral().chain_epoch().id != committed.chain_epoch_id() {
+            publication.changed().await?;
+        }
+        Ok::<(), tokio::sync::watch::error::RecvError>(())
+    })
+    .await??;
 
-    for received in 1..(HEIGHTS - 1) * OUTPUTS_PER_HEIGHT {
-        let row = outputs
-            .next()
-            .await
-            .transpose()?
-            .ok_or_else(|| eyre::eyre!("missing captured output {received}"))?;
-        assert_eq!(row.height, u64::from(received / OUTPUTS_PER_HEIGHT + 1));
-        assert_eq!(row.index, i32::try_from(received % OUTPUTS_PER_HEIGHT)?);
-        let read_ahead = reads.outputs() - u32_to_usize(received);
-        let bound = u32_to_usize(OUTPUTS_PER_HEIGHT) + MAX_STORAGE_PAGE + CHANNEL_CAPACITY + 1;
-        assert!(
-            read_ahead <= bound,
-            "{read_ahead} outputs ahead of the client"
-        );
-    }
-    assert!(outputs.next().await.is_none());
-    assert!(reads.outputs() > reads_before_append);
-
-    let mut current = writer.serving_store_fixture()?;
-    let current_adapter = build_wallet_serving_adapter(&mut current)?;
-    let mut newest = request;
-    newest.start_height = u64::from(HEIGHTS);
-    let current_outputs = current_adapter
-        .get_address_utxos(Request::new(newest))
+    request.start_height = u64::from(HEIGHTS);
+    let mut current = adapter
+        .get_address_utxos_stream(Request::new(request))
         .await?
         .into_inner();
-    assert_eq!(
-        current_outputs.address_utxos.len(),
-        u32_to_usize(OUTPUTS_PER_HEIGHT)
+    for index in 0..OUTPUTS_PER_HEIGHT {
+        assert_utxo_row(&mut current, HEIGHTS, index).await?;
+    }
+    assert!(current.next().await.is_none());
+
+    for received in 1..(HEIGHTS - 1) * OUTPUTS_PER_HEIGHT {
+        assert_utxo_row(
+            &mut outputs,
+            received / OUTPUTS_PER_HEIGHT + 1,
+            received % OUTPUTS_PER_HEIGHT,
+        )
+        .await?;
+    }
+    assert!(outputs.next().await.is_none());
+    drop(adapter);
+    drop(slot);
+    cancel.cancel();
+    drained.cancel();
+    publisher_task.await??;
+    control_task.await??;
+    Ok(())
+}
+
+async fn assert_utxo_row(
+    outputs: &mut (
+             impl tokio_stream::Stream<Item = Result<lightwalletd::GetAddressUtxosReply, tonic::Status>>
+             + Unpin
+         ),
+    height: u32,
+    index: u32,
+) -> eyre::Result<()> {
+    let row = outputs
+        .next()
+        .await
+        .transpose()?
+        .ok_or_else(|| eyre::eyre!("missing output {index} at height {height}"))?;
+    assert_eq!(row.height, u64::from(height));
+    assert_eq!(row.txid, history_transaction_id(height).as_bytes());
+    assert_eq!(row.index, i32::try_from(index)?);
+    Ok(())
+}
+
+async fn serve_utxo_writer_status(
+    primary: &RocksDbCanonicalStore,
+    cancel: CancellationToken,
+) -> eyre::Result<(
+    MutableCanonicalControl,
+    String,
+    tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
+)> {
+    let control = MutableCanonicalControl {
+        status: Arc::new(parking_lot::Mutex::new(writer_status_for_fence(
+            primary.event_fence(),
+            primary.network(),
+            primary.network_upgrade_schedule(),
+        ))),
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let task = tokio::spawn(
+        Server::builder()
+            .add_service(CanonicalControlServer::new(control.clone()))
+            .serve_with_incoming_shutdown(
+                TcpListenerStream::new(listener),
+                cancel.cancelled_owned(),
+            ),
     );
+    Ok((control, endpoint, task))
+}
+
+fn utxo_pair_config(
+    writer: &CanonicalWriterFixture,
+    directory: &std::path::Path,
+) -> eyre::Result<WalletServingPairConfig> {
+    Ok(WalletServingPairConfig {
+        canonical_primary_path: writer.canonical_primary_path().to_owned(),
+        canonical_secondary_root: directory.join("canonical-secondaries"),
+        wallet_primary_path: directory.join("wallet-primary"),
+        wallet_secondary_root: directory.join("wallet-secondaries"),
+        network: Network::ZcashRegtest,
+        canonical_requirements: CanonicalStoreRequirements::for_blob_retention(
+            RawBlobRetention::All,
+        ),
+        canonical_reorg_policy: writer.canonical_primary()?.reorg_policy(),
+        canonical_resource_budget: RocksDbResourceBudget::for_local_tests(),
+        wallet_resource_budget: RocksDbResourceBudget::for_local_tests(),
+        catchup_interval: Duration::from_millis(10),
+        convergence_timeout: Duration::from_secs(2),
+        convergence_attempts: NonZeroU8::MIN.saturating_add(3),
+        replica_lag_threshold_chain_epochs: 4,
+        serving_pair_staleness_ceiling: Duration::from_secs(30),
+        epoch_pin_retention: EpochPinRetention::default(),
+    })
+}
+
+fn project_utxo_append(
+    wallet: &mut RocksDbWalletBuildOutcome,
+    config: &WalletServingPairConfig,
+    activations: &NetworkUpgradeActivations,
+    writer: &CanonicalWriterFixture,
+) -> eyre::Result<()> {
+    let anchor = writer.canonical_primary()?.append_anchor()?;
+    let fence = anchor.event_fence();
+    let source = wallet.report.canonical_source_identity();
+    let replay = RocksDbCanonicalSecondary::open_ready(
+        &config.canonical_primary_path,
+        config
+            .canonical_secondary_root
+            .with_file_name("projector-secondary"),
+        activations,
+        config.canonical_requirements.clone(),
+        config.canonical_reorg_policy,
+        config.canonical_resource_budget,
+    )?;
+    let height = fence.visible_tip().height;
+    let range = BlockHeightRange::inclusive(height, height);
+    let cursor = source.source_position().event_cursor.as_bytes();
+    let events = replay.canonical_event_history(CanonicalEventHistoryRequest::new(
+        Some(&cursor),
+        NonZeroU32::MIN,
+    ))?;
+    wallet.store.reconcile_canonical_event_sequence(
+        source,
+        &events,
+        fence,
+        anchor.settled_tip(),
+        None,
+        range,
+        NonZeroU64::MIN.saturating_add(1024 * 1024 - 1),
+        replay.scan_canonical_replay_range(range)?,
+    )?;
     Ok(())
 }
 

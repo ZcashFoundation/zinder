@@ -52,7 +52,7 @@ Light-wallet serving supports the methods in the Wallet serving column, with nod
 | `GetTreeState` | Served | `UNIMPLEMENTED` | Retained heights at or after Sapling activation |
 | `GetLatestTreeState` | Served | `UNIMPLEMENTED` | |
 | `GetSubtreeRoots` | Served | `UNIMPLEMENTED` | `maxEntries = 0` streams every remaining root |
-| `GetAddressUtxos`, `GetAddressUtxosStream` | Served | `UNIMPLEMENTED` | Height-complete pages and complete-set streaming |
+| `GetAddressUtxos`, `GetAddressUtxosStream` | Served | `UNIMPLEMENTED` | Height-complete pages and complete-set streaming from the wallet projection |
 | `GetStandardFee` | Served when a configured node implements `getstandardfee` | `UNIMPLEMENTED` | See [`GetStandardFee`](#getstandardfee) |
 | `Ping` | Refused unless enabled | Refused unless enabled | See above |
 
@@ -396,37 +396,43 @@ With a positive `maxEntries`, pass the last returned height plus one as
 request sees the chain available when it starts. A reorg or a newly mined
 spend can change the set between pages.
 
-`GetAddressUtxosStream` with `maxEntries = 0` requests every matching output
-in one stream, without Zinder's total row or byte caps. Light-wallet serving
-is subject to the upstream node limits below.
+The 16 MiB limit counts 16,777,216 bytes of encoded protobuf reply-list data,
+including per-output field framing. It applies in the cases below.
 
-Unary replies and pages requested with a positive `maxEntries` are limited
-to 100,000 outputs and 16 MiB (16,777,216 bytes) of encoded protobuf reply-list
-data, including the per-output field framing. A page ends before a subsequent
-height that would exceed either limit. If the first matching height alone
-exceeds either limit, the page fails with `RESOURCE_EXHAUSTED` before sending
-any rows. A unary request with `maxEntries = 0` fails with `RESOURCE_EXHAUSTED`
-if its complete reply would exceed either limit. Unary gRPC clients may need
-to raise their receive limit or use the streaming method.
+- **Wallet-serving streams with `maxEntries = 0`** send every matching
+  output. The total result has no row or byte cap.
+- **Unary `GetAddressUtxos` replies** are capped at 100,000 outputs and 16 MiB.
+  With `maxEntries = 0`, exceeding either cap fails with `RESOURCE_EXHAUSTED`.
+  Unary gRPC clients may need to raise their receive limit.
+- **Pages with positive `maxEntries`**, unary or streaming, also observe the
+  100,000-output and 16 MiB caps. A page ends before a subsequent height that
+  would exceed either cap. If the first matching height alone exceeds either
+  cap, the request fails with `RESOURCE_EXHAUSTED` before sending rows.
+- **Complete forwarded lookups with `maxEntries = 0`**, unary or streaming,
+  enforce the same preflight reply caps. Zinder's source decoder refuses more
+  than 100,000 matching rows even if the node supplies them. The lookup also
+  observes the node's row limit and `node.max_response_bytes` (64 MiB by
+  default). The stream opens only after Zinder validates and converts the
+  complete reply.
 
 In wallet serving, both methods merge on-demand reads for distinct addresses at
 one chain epoch. Each address starts with an even share of 8,192 outputs,
 capped at 1,024 and at a positive `maxEntries`, with a minimum of 16. Subsequent
 storage pages double up to 1,024 outputs as the merge consumes them. The merge
-stages at most one block's matching outputs to order them and checks one
-output ahead per address for the height boundary. The streaming method queues
-up to 64 replies beyond that staging. New blocks do not change the set of
+stages one block's matching outputs for transaction ordering and keeps one
+lookahead row per address. For a zero-limit stream it enforces a staging bound
+of 222,222 rows, from the 2,000,000-byte block limit and the nine-byte minimum
+serialized size of a transparent output. A projection that exceeds this bound
+ends the stream with `DATA_LOSS`. The response channel holds up to 64 additional
+replies. New blocks do not change the set of
 outputs in a stream already reading at its captured epoch. Treat any stream
 that ends with an error as incomplete, including one that has already sent
 earlier heights.
 
 In light-wallet serving, both methods read a bounded node prefix for a
 positive `maxEntries`, clamped to 100,000, and verify the completeness of
-its final height. A zero-limit stream converts rows as the transport reads
-them from the node's buffered unary reply. The node's reply is subject to its
-own row limit and `node.max_response_bytes` (64 MiB by default). The call
-fails with `RESOURCE_EXHAUSTED` if those limits prevent a complete lookup or
-preclude verifying a page's final height. For example, the first matching
+its final height. The call fails with `RESOURCE_EXHAUSTED` if the node's row
+or byte limits preclude verifying a page's final height. For example, the first matching
 height may hold 100,000 outputs with another matching height after it. The
 node RPC has no upper-height bound. Its response cap prevents Zinder from
 proving that the 100,000th output completes the first height. Each node page
