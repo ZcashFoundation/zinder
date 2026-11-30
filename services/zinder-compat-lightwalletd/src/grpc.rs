@@ -82,6 +82,8 @@ const MAX_SUBTREE_ROOT_PAGE_SIZE: NonZeroU32 =
     NonZeroU32::MIN.saturating_add(MAX_SUBTREE_ROOTS_PER_REQUEST - 1);
 /// Page size used to drain the native mempool snapshot for lightwalletd.
 const LIGHTWALLETD_MEMPOOL_SNAPSHOT_PAGE_SIZE: u32 = 1024;
+/// Time a `GetTransaction` canonical miss may wait for the live mempool.
+const MEMPOOL_TRANSACTION_TIMEOUT: Duration = Duration::from_secs(8);
 /// Transactions a `GetTaddressTransactions` or `GetTaddressTxids` response
 /// reads ahead of its client.
 const TRANSPARENT_HISTORY_STREAM_CHANNEL_CAPACITY: usize = 8;
@@ -407,10 +409,17 @@ impl<QueryApi: Sync> LightwalletdGrpcAdapter<QueryApi> {
         let Some(mempool_surface) = self.mempool_surface.as_ref() else {
             return Err(canonical_miss.into_status());
         };
-        let lookup = mempool_surface
-            .mempool_transaction(transaction_id)
-            .await
-            .map_err(status_from_mempool_surface_error)?;
+        let lookup = tokio::time::timeout(
+            MEMPOOL_TRANSACTION_TIMEOUT,
+            mempool_surface.mempool_transaction(transaction_id),
+        )
+        .await
+        .map_err(|_| {
+            RetryPushback::Backoff.apply(Status::unavailable(
+                "live mempool transaction lookup timed out",
+            ))
+        })?
+        .map_err(status_from_mempool_surface_error)?;
         match (lookup, canonical_miss) {
             (MempoolTransactionLookup::Pending(entry), _) => Ok(mempool_raw_transaction(&entry)),
             (
@@ -1310,7 +1319,7 @@ where
             .query_api
             .broadcast_transaction(raw_transaction)
             .await
-            .map_err(|error| status_from_query_error(&error))?;
+            .map_err(|error| send_transaction_status(&error))?;
         Ok(Response::new(send_response_from_broadcast_outcome(
             broadcast_outcome,
         )))
@@ -2461,6 +2470,14 @@ fn lightwalletd_subtree_roots(subtree_roots: &SubtreeRoots) -> Vec<lightwalletd:
             completing_block_height: u64::from(subtree_root.completing_block_height.value()),
         })
         .collect()
+}
+
+fn send_transaction_status(error: &QueryError) -> Status {
+    let status = status_from_query_error(error);
+    if matches!(error, QueryError::Node(SourceError::NodeUnavailable { .. })) {
+        return RetryPushback::Backoff.apply(status);
+    }
+    status
 }
 
 /// Maps a typed broadcast outcome to the lightwalletd `SendResponse` shape.

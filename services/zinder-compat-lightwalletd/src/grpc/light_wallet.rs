@@ -1334,7 +1334,7 @@ impl compact_tx_streamer_server::CompactTxStreamer
             .query
             .broadcast(RawTransactionBytes::new(request.into_inner().data))
             .await
-            .map_err(|e| status_from_query_error(&e))?;
+            .map_err(|error| super::send_transaction_status(&error))?;
         Ok(Response::new(send_response_from_broadcast_outcome(outcome)))
     }
 

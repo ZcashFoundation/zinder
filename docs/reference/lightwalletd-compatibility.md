@@ -29,7 +29,7 @@ For which serving mode, history, and retention each named wallet needs, see [Whi
 - `compact-blocks` serves `GetLightdInfo`, `GetLatestBlock`, `GetBlock`, and `GetBlockRange` from the canonical store and answers them as wallet serving does, except that `taddrSupport` is `false`. Every other method except `Ping` returns `UNIMPLEMENTED`. It never contacts a node, so it refuses to start with a `[wallet]` section, a `[node]` or `[node_fallbacks.N]` section, `--node-json-rpc-addr`, or any `ZINDER_NODE__*` or `ZINDER_NODE_FALLBACKS__*` variable.
 - `light-wallet` serves the wallet methods from the canonical store, ingest control, and one configured node. The node handles transparent address reads, supplies omitted transaction bodies, accepts broadcasts, and provides the recommended fee. See [During a node outage](readiness.md#during-a-node-outage) for the behavior of the listener and its dependencies.
 
-By default, `Ping` is refused with `FAILED_PRECONDITION`, as reference lightwalletd refuses it. Setting `compat.ping_very_insecure = true` (`ZINDER_COMPAT__PING_VERY_INSECURE`, or `--ping-very-insecure`) makes it answer as `lightwalletd --ping-very-insecure` does. The response's `entry` and `exit` report the calls in flight, and the call sleeps `interval_us` microseconds, wrapping on overflow as Go's `time.Duration` does. Each call holds a server task as long as the client asks, so enable it only on a server under load test. A call still sleeping at shutdown ends with `UNAVAILABLE`.
+By default, `Ping` is refused with `FAILED_PRECONDITION`, as reference lightwalletd refuses it. Enable it only on a server under load test. Set `compat.ping_very_insecure = true` (`ZINDER_COMPAT__PING_VERY_INSECURE`, or `--ping-very-insecure`). The response's `entry` and `exit` report the calls in flight, and the call sleeps `interval_us` microseconds, wrapping on overflow as Go's `time.Duration` does. If the sleep is still in progress when the [unary response budget](#rpc-wait-budgets) expires, the listener returns `UNAVAILABLE` with retry pushback. A call still sleeping at shutdown ends with `UNAVAILABLE`.
 
 ## Methods
 
@@ -89,7 +89,7 @@ Twelve slots are shared at the default. Other budgets scale the same proportions
 
 The second layer bounds what a forwarded response holds while the client reads it. At most 16 unspent-output responses (with 1,024 waiting places) and 32 address-history streams (with 128 waiting places) are open at once. A request takes its response slot before any node-call slot.
 
-A request that finds its kind's slots taken waits in arrival order for up to `compat.forwarded_read_wait_ms` (10,000 ms by default). Each kind has `compat.forwarded_read_waiters_per_slot` waiting places per slot of its cap (64 by default). When the wait ends, or when every waiting place is taken, the request fails with `UNAVAILABLE`, which wallets retry. This is the same code a full block-range or tree-state rebuild limit returns. `RESOURCE_EXHAUSTED` stays reserved for size and row limits that a retry cannot pass. A client deadline shorter than the wait ends the wait at that deadline. A request whose client leaves gives up its place at once. Native `WalletQuery` refuses the same reads with `RESOURCE_EXHAUSTED` and `FORWARDED_READ_LIMIT_REACHED`.
+A request that finds its kind's slots taken waits in arrival order for up to `compat.forwarded_read_wait_ms` (8,000 ms by default). Each kind has `compat.forwarded_read_waiters_per_slot` waiting places per slot of its cap (64 by default). When the wait ends, or when every waiting place is taken, the request fails with `UNAVAILABLE`, which wallets retry. This is the same code a full block-range or tree-state rebuild limit returns. `RESOURCE_EXHAUSTED` stays reserved for size and row limits that a retry cannot pass. The [unary response budget](#rpc-wait-budgets) can end a unary wait sooner. A request whose client leaves gives up its place at once. Native `WalletQuery` refuses the same reads with `RESOURCE_EXHAUSTED` and `FORWARDED_READ_LIMIT_REACHED`.
 
 `compact-blocks` serving forwards nothing and refuses these settings. The admission metrics are listed in [Metrics](metrics.md#forwarded-reads).
 
@@ -186,7 +186,7 @@ A waiting request wakes each time the reader publishes a new tip and checks the 
 - When a publication moves the tip down so that the height is outside the window, the wait ends at once.
 - When the reader adopts a different block at the awaited height, a request by height alone serves the local block. A request by height and hash gets the usual `NOT_FOUND` with `requested block hash does not match indexed block`.
 - When shutdown begins, every wait ends at once.
-- When the client sets a `grpc-timeout` shorter than the wait, the request ends with `DEADLINE_EXCEEDED`. A public listener answers any expired `grpc-timeout` whose response has not started with `DEADLINE_EXCEEDED`, as the gRPC status-code specification and grpc-go servers such as lightwalletd do.
+- For a unary call with a shorter `grpc-timeout`, the [unary response budget](#rpc-wait-budgets) ends the wait early with `UNAVAILABLE` and retry pushback. A streaming request whose `grpc-timeout` expires before the response starts ends with `DEADLINE_EXCEEDED`.
 
 A waiting request holds no reader generation, serving pair, forwarded-read slot, or block-range stream slot, so waiting requests never use the stream or forwarded-read slots below. [Metrics](metrics.md#zinder-compat-lightwalletd) lists `zinder_compat_tip_wait_total`, `zinder_compat_tip_wait_duration_seconds`, and `zinder_compat_tip_waiters`.
 
@@ -291,12 +291,12 @@ Light-wallet serving requires every completed root from index zero in each pool 
 
 ### `GetTransaction`
 
-The request must carry a transaction id; an empty hash is `INVALID_ARGUMENT`. Zinder reads the canonical chain first. On a miss, it asks the writer's live mempool through ingest control, with a 15-second timeout:
+The request must carry a transaction id; an empty hash is `INVALID_ARGUMENT`. Zinder reads the canonical chain first. On a miss, it asks the writer's live mempool through ingest control, for up to 8 seconds within the [unary response budget](#rpc-wait-budgets).
 
 - A pending transaction is returned at height 0, the protocol's "in the mempool" marker, as lightwalletd returns it from Zebra.
 - A transaction in neither place is `NOT_FOUND`, but only when the writer answered at the same chain epoch as the canonical read. A miss at another epoch is a retryable `UNAVAILABLE`.
 - On a store whose history starts at a checkpoint, a mempool miss is `FAILED_PRECONDITION` with `CANONICAL_HISTORY_UNAVAILABLE`, because the transaction may be mined below the checkpoint.
-- A failed or timed-out mempool read is `UNAVAILABLE`, not `NOT_FOUND`, because the transaction may be pending.
+- A failed mempool read is `UNAVAILABLE` because the transaction may be pending. A timeout also carries retry pushback.
 
 Wallet SDKs treat height 0 as pending and `NOT_FOUND` as an unknown id, so a just-broadcast transaction reads as pending.
 
@@ -308,7 +308,7 @@ Forwarded lookups wait for a slot as [Admission](#admission) describes. Reads of
 
 Wallet serving uses the native `BroadcastTransaction` path, including endpoint verification on first contact, failover across `[node_fallbacks.N]`, and the 16 MiB in-flight byte budget. A wallet listener without `[node]` returns `FAILED_PRECONDITION` with `ENDPOINT_CAPABILITY_UNAVAILABLE`. See [Wallet data plane](../architecture/wallet-data-plane.md).
 
-Light-wallet serving uses the same byte budget and sends through its one configured node after verification against the current reader. If the served fence or schedule changes during verification, the send fails with `UNAVAILABLE`. During a node outage, the call fails with `UNAVAILABLE`. Zinder has no queue for later submission.
+Light-wallet serving uses the same byte budget and sends through its one configured node after verification against the current reader. If the served fence or schedule changes during verification, the send fails with `UNAVAILABLE`. When a node outage or timeout prevents a reply, `SendTransaction` returns `UNAVAILABLE` with [retry pushback](error-vocabulary.md#retry-pushback). Zinder has no queue for later submission.
 
 The typed outcome maps to `SendResponse.errorCode`. When the node supplied a code, Zinder forwards it; otherwise it uses these defaults:
 
@@ -448,6 +448,31 @@ A pool list containing only unrecognized numeric values yields an empty stream. 
 - An admitted mempool entry that exceeds the 3.5 MiB unary snapshot response budget fails the stream with `UNAVAILABLE` and `UNSUPPORTED_WALLET_ENCODING` (after any earlier snapshot pages already sent).
 - One stream sends at most 100,000 distinct transactions between tip changes. The next new one ends it with `UNAVAILABLE`, which clients retry.
 
+## RPC wait budgets
+
+The public compatibility listener gives each unary method up to 9 seconds to start its response, including request decoding, storage reads, admission, and upstream calls. With a valid `grpc-timeout`, the listener uses the earlier of that limit and the client deadline minus a reserve. The reserve is a quarter of the remaining client time, up to 250 ms. A call that runs out of server time returns `UNAVAILABLE` with [retry pushback](error-vocabulary.md#retry-pushback). The reserve leaves time to send that response. The time a client or its proxy spends transmitting a request or response also counts against its own deadline.
+
+A timed-out `SendTransaction` may already have reached the node. Check transaction status before submitting again. Server-streaming methods and the client-streaming balance method keep their existing deadlines. Their client `grpc-timeout` bounds response start when present.
+
+| Method | Server-side wait with default configuration | Client budget |
+| --- | --- | --- |
+| `GetLatestBlock`, `GetLightdInfo`, `GetLatestTreeState` | 9 s unary limit for local reads | 10 s unary in Zingo, Edge, legacy ZODL Android, and the OHTTP gateway. 30 s in Slipstream |
+| `GetBlock`, `GetBlockNullifiers` | Up to 3 s for tip catch-up within the 9 s unary limit | Same unary budgets |
+| `GetTreeState` | Up to 3 s for tip catch-up and 2 s for replay admission within the 9 s unary limit | Same unary budgets |
+| `GetTransaction` | Up to 8 s for forwarded-read admission or 8 s for the mempool lookup, subject to one 9 s unary limit across both | Same unary budgets |
+| `GetTaddressBalance`, `GetAddressUtxos` | Up to 8 s to wait for forwarded-read slots, with tip catch-up sharing that wait budget, within the 9 s unary limit | Same unary budgets |
+| `SendTransaction`, `GetStandardFee` | 9 s unary limit across endpoint verification and node calls | Same unary budgets |
+| `Ping` | Requested sleep within the 9 s unary limit, when enabled | Same unary budgets |
+| `GetBlockRange`, `GetBlockRangeNullifiers` | Up to 3 s for tip catch-up plus 10 s for range admission before headers. No fixed server message-gap or total limit | 15 s Zingo message gap, 20 s gateway idle, 30 s Slipstream idle, 90 s legacy ZODL Android and 120 s Zingo finite stream deadlines |
+| `GetTaddressTxids`, `GetTaddressTransactions` | Forwarded history has a 60 s total deadline including slot waits. Wallet serving reads local history with no fixed total limit | Same streaming budgets |
+| `GetAddressUtxosStream` | Up to 8 s to wait for forwarded-read slots, shared with tip catch-up. No fixed server total limit | Same streaming budgets |
+| `GetTaddressBalanceStream` | 20 s to receive each request message. After upload, up to 8 s for forwarded-read admission, shared with tip catch-up. No fixed server total limit | Client-streaming deadline when supplied |
+| `GetMempoolTx` | Up to 15 s per ingest-control snapshot page. No fixed server total limit | Same streaming budgets |
+| `GetMempoolStream` | Up to 15 s per ingest-control snapshot page or to establish the event subscription. The stream can then stay open until a tip change | Streaming idle budgets where applied by the client |
+| `GetSubtreeRoots` | Local paged reads with no fixed server message-gap or total limit | Same streaming budgets |
+
+The streaming limits in the table bound specific waits. Whether a response meets a client idle or total deadline also depends on storage, upstream latency, and flow control.
+
 ## Behind an Oblivious HTTP gateway
 
 ZODL wallets sync through a third-party Oblivious HTTP gateway by default. [ADR-0025](../adrs/0025-oblivious-http-gateway-boundary.md) records the route and the backend profile a gateway-fronted listener must meet. This listener is not yet qualified behind one. Measured against that profile:
@@ -456,7 +481,7 @@ ZODL wallets sync through a third-party Oblivious HTTP gateway by default. [ADR-
 | --- | --- |
 | Cleartext HTTP/2 (h2c) from the gateway over a private network | Served on a private bind |
 | `identity` responses, `grpc-status` in trailers, `grpc-timeout` honored | Met. Responses are compressed only when the request lists a compression encoding |
-| Every unary call answered or refused retryably within 10 seconds | Not met. The `GetTransaction` mempool lookup can wait 15 seconds, and a forwarded read waits up to `compat.forwarded_read_wait_ms` (10,000 ms by default) |
+| Every unary call answered or refused retryably within 10 seconds | The listener starts a response within its [9-second unary budget](#rpc-wait-budgets) or returns `UNAVAILABLE` with retry pushback. Gateway qualification is pending |
 | A stream's next message within 20 seconds, and the whole stream within 80 seconds | Headers arrive within the tip wait plus the 10-second slot wait. Whether a dense 10,000-block Mainnet range ends within 80 seconds is unmeasured |
 | The gateway admitted as one aggregator peer | Not implemented. The per-connection and `subnet` admission keys both treat a pooling gateway as a few clients |
 | Every reader the gateway reaches gives the same answer at the same tip | Holds on one reader. The gateway picks a reader for each call, so behind several readers `GetLatestBlock` can differ by a block between requests. [Several readers behind the gateway](../architecture/service-operations.md#several-readers-behind-the-zodl-ohttp-gateway) lists the settings |

@@ -1194,7 +1194,7 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
         sensitive: false,
         description: "Milliseconds a forwarded read waits for a slot before it fails with `UNAVAILABLE`. \
                       Applies to wallet and light-wallet serving. Compact-blocks serving rejects \
-                      it. Accepts 0 to 30000 and defaults to 10000. A value of 0 refuses at once \
+                      it. Accepts 0 to 30000 and defaults to 8000. A value of 0 refuses at once \
                       when every slot is taken.",
     },
     EnvVarDoc {

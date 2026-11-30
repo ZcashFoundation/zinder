@@ -220,12 +220,8 @@ The `zodl-ohttp` citations are to
   [PIR sidecar](0026-private-information-retrieval-sidecar-boundary.md).
 - Native Zinder facts, such as chain epochs, `ErrorInfo` reasons, resume
   tokens, and capabilities, do not reach wallets on this route.
-- Decision 2 requires every compat unary wait to end below the gateway's
-  unary deadline. The `GetTransaction` mempool lookup timeout (15 seconds)
-  and the forwarded-read wait (10 seconds by default) exceed or equal that
-  deadline, so a gateway-fronted listener does not yet meet the profile
-  ([`GetTransaction`](../reference/lightwalletd-compatibility.md#gettransaction),
-  [Admission](../reference/lightwalletd-compatibility.md#admission)).
+- The compatibility listener's [unary response budget](../reference/lightwalletd-compatibility.md#rpc-wait-budgets)
+  leaves time to return retryable refusals before the gateway's unary deadline.
 - The listener needs an admission key for a trusted aggregator peer under
   [ADR-0007](0007-node-failure-recovery-and-transport-policy.md) decision 10.
   Neither the per-connection nor the `subnet` key fits a gateway.

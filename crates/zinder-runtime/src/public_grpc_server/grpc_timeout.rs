@@ -19,6 +19,7 @@ use std::{
 
 use bytes::Bytes;
 use futures_util::future::{BoxFuture, Either, FutureExt as _, Map};
+use tokio::time::Instant;
 use tonic::{Status, body::Body};
 use tower::Service;
 
@@ -48,23 +49,39 @@ fn client_deadline(headers: &http::HeaderMap) -> Option<Duration> {
     }
 }
 
-/// Marks a request whose `grpc-timeout` expired before its response started.
+/// The absolute client deadline recorded in a public gRPC request's extensions.
 ///
-/// [`GrpcDeadline`] puts one in each request it bounds and sets it before it
-/// drops the call it abandoned, so middleware inside the deadline, such as
-/// the wallet RPC metrics, can record `DEADLINE_EXCEEDED` as its outcome.
-#[derive(Clone, Debug, Default)]
-pub(super) struct DeadlineExpiry(Arc<AtomicBool>);
+/// [`GrpcDeadline`] inserts this before invoking inner middleware when the
+/// request carries a valid `grpc-timeout`.
+#[derive(Clone, Debug)]
+pub struct GrpcRequestDeadline {
+    expires_at: Instant,
+    expired: Arc<AtomicBool>,
+}
 
-impl DeadlineExpiry {
+impl GrpcRequestDeadline {
+    fn new(timeout: Duration) -> Self {
+        Self {
+            expires_at: Instant::now() + timeout,
+            expired: Arc::default(),
+        }
+    }
+
+    /// Returns the time when the listener will end a call whose response has
+    /// yet to start.
+    #[must_use]
+    pub const fn expires_at(&self) -> Instant {
+        self.expires_at
+    }
+
     /// Reports whether the request's deadline expired before its response
     /// started.
     pub(super) fn expired(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.expired.load(Ordering::Acquire)
     }
 
     fn mark(&self) {
-        self.0.store(true, Ordering::Release);
+        self.expired.store(true, Ordering::Release);
     }
 }
 
@@ -108,22 +125,17 @@ where
     }
 
     fn call(&mut self, mut request: http::Request<Body>) -> Self::Future {
-        let Some(deadline) = client_deadline(request.headers()) else {
+        let Some(timeout) = client_deadline(request.headers()) else {
             return Either::Left(self.inner.call(request).map(map_body::<B, S::Error>));
         };
-        let expiry = DeadlineExpiry::default();
-        request.extensions_mut().insert(expiry.clone());
-        Either::Right(Box::pin(respond_within(
-            deadline,
-            expiry,
-            self.inner.call(request),
-        )))
+        let deadline = GrpcRequestDeadline::new(timeout);
+        request.extensions_mut().insert(deadline.clone());
+        Either::Right(Box::pin(respond_within(deadline, self.inner.call(request))))
     }
 }
 
 async fn respond_within<B, E>(
-    deadline: Duration,
-    expiry: DeadlineExpiry,
+    deadline: GrpcRequestDeadline,
     response: impl Future<Output = Result<http::Response<B>, E>>,
 ) -> Result<http::Response<Body>, E>
 where
@@ -136,8 +148,8 @@ where
     tokio::select! {
         biased;
         outcome = &mut response => map_body(outcome),
-        () = tokio::time::sleep(deadline) => {
-            expiry.mark();
+        () = tokio::time::sleep_until(deadline.expires_at()) => {
+            deadline.mark();
             Ok(Status::deadline_exceeded("Timeout expired").into_http())
         }
     }
@@ -201,8 +213,7 @@ mod tests {
     async fn a_response_that_misses_the_deadline_exceeds_it() -> Result<(), std::convert::Infallible>
     {
         let response = respond_within(
-            Duration::from_millis(10),
-            super::DeadlineExpiry::default(),
+            super::GrpcRequestDeadline::new(Duration::from_millis(10)),
             future::pending::<Result<http::Response<Body>, std::convert::Infallible>>(),
         )
         .await?;

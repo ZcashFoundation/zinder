@@ -21,7 +21,7 @@ use http_body::Frame;
 use http_body_util::{BodyExt as _, Full, StreamBody};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use metrics_exporter_prometheus::PrometheusBuilder;
-use prost::bytes::Bytes;
+use prost::{Message as _, bytes::Bytes};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::{TcpListener, TcpSocket, TcpStream},
@@ -546,4 +546,101 @@ async fn a_binary_grpc_web_deadline_preserves_encoding_and_cors() -> Result<()> 
 #[tokio::test]
 async fn a_text_grpc_web_deadline_preserves_encoding_and_cors() -> Result<()> {
     check_browser_deadline(TEXT).await
+}
+
+async fn check_unary_budget(
+    address: SocketAddr,
+    method: &str,
+    grpc_timeout: Option<&str>,
+    budget: Duration,
+    client_deadline: Duration,
+) -> Result<()> {
+    let io = TokioIo::new(TcpStream::connect(address).await?);
+    let (mut sender, connection) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+        .handshake(io)
+        .await?;
+    tokio::spawn(connection);
+    let mut request = Request::post(format!("http://{address}/{SERVICE_NAME}/{method}"))
+        .header(header::CONTENT_TYPE, "application/grpc")
+        .header(header::TE, "trailers");
+    if let Some(grpc_timeout) = grpc_timeout {
+        request = request.header("grpc-timeout", grpc_timeout);
+    }
+    let request = request.body(Full::new(Bytes::from_static(&[0; 5])))?;
+    let started = Instant::now();
+    let response = tokio::time::timeout(client_deadline, sender.send_request(request)).await??;
+    let waited = started.elapsed();
+    let status = Status::from_header_map(response.headers())
+        .ok_or_else(|| eyre!("{method} did not return a trailers-only status"))?;
+    assert_eq!(status.code(), tonic::Code::Unavailable, "{method}");
+    assert!(
+        status.message().contains("unary response budget"),
+        "{status}"
+    );
+    let pushback = status
+        .metadata()
+        .get("grpc-retry-pushback-ms")
+        .ok_or_else(|| eyre!("{method} did not return retry pushback"))?
+        .to_str()?
+        .parse::<u32>()?;
+    assert!(
+        (500..=1_500).contains(&pushback),
+        "{method} pushback {pushback}"
+    );
+    assert!(
+        waited >= budget && waited < client_deadline,
+        "{method} waited {waited:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn all_unary_methods_refuse_stalled_work_before_the_ten_second_client_deadline() -> Result<()>
+{
+    let server = serve_with_response_delay(WAIT_LIMIT * 2).await?;
+    let descriptors = prost_types::FileDescriptorSet::decode(
+        zinder_proto::LIGHTWALLETD_COMPAT_FILE_DESCRIPTOR_SET,
+    )?;
+    let service = descriptors
+        .file
+        .iter()
+        .flat_map(|file| &file.service)
+        .find(|service| service.name() == "CompactTxStreamer")
+        .ok_or_else(|| eyre!("missing CompactTxStreamer descriptor"))?;
+    let ten_seconds = Duration::from_secs(10);
+    let unary_checks = service
+        .method
+        .iter()
+        .filter(|method| !method.client_streaming() && !method.server_streaming())
+        .map(|method| {
+            check_unary_budget(
+                server.address,
+                method.name(),
+                Some("10S"),
+                Duration::from_secs(9),
+                ten_seconds,
+            )
+        });
+    let without_header = check_unary_budget(
+        server.address,
+        "GetTransaction",
+        None,
+        Duration::from_secs(9),
+        ten_seconds,
+    );
+    futures_util::future::try_join_all(unary_checks.chain(std::iter::once(without_header))).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_short_unary_deadline_leaves_time_to_return_a_retryable_status() -> Result<()> {
+    let server = serve_with_response_delay(WAIT_LIMIT * 2).await?;
+    check_unary_budget(
+        server.address,
+        "GetTransaction",
+        Some("1S"),
+        Duration::from_millis(750),
+        Duration::from_secs(1),
+    )
+    .await
 }
