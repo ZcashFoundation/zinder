@@ -7,7 +7,7 @@ use tokio::sync::Semaphore;
 use tonic::{Code, transport::Server};
 use zinder_compat_lightwalletd::{LightwalletdGrpcAdapter, StaleTipLimit};
 use zinder_core::{
-    BlockHeight, BlockHeightRange, BlockId, CommitmentTreeAccumulator, CommitmentTreeFrontier,
+    BlockHeight, BlockId, CommitmentTreeAccumulator, CommitmentTreeFrontier,
     CommitmentTreeFrontiers, CompactBlockArtifact, CompactChainMetadata, CompactSaplingOutput,
     CompactTransaction, CompactTransactionData, SUBTREE_LEAF_COUNT, ShieldedProtocol,
     SubtreeRootHash, SubtreeRootIndex, TransactionId,
@@ -25,8 +25,8 @@ use zinder_testkit::{
 
 use super::{
     Endpoint, EpochPinRecorder, NETWORK, ReaderFixture, assert_one_linked_chain,
-    assert_stream_ended_with, block_range_request, damage_compact_block_row, direct_recorder,
-    drain_slowly, fixture_block,
+    assert_stream_ended_with, block_range_request, damage_compact_block_row, dense_history,
+    direct_recorder, drain_slowly, fixture_block,
 };
 use crate::integration::lightwalletd_grpc::{later_chunk_read_at_gate, unix_now};
 
@@ -222,6 +222,7 @@ impl ReorgEndpoint {
     }
 
     pub(crate) async fn hold_range(&mut self, first: u32, last: u32) -> Result<HeldRange> {
+        let read_index = self.recorder.recorded_encoded_ranges.lock().len();
         let mut stream = self
             .endpoint
             .client
@@ -229,23 +230,26 @@ impl ReorgEndpoint {
             .await?
             .into_inner();
         later_chunk_read_at_gate(&self.recorder).await?;
-        let covered = BlockHeightRange::inclusive(
-            BlockHeight::new(first),
-            BlockHeight::new(first + CHUNK_END - 1),
-        );
-        assert_eq!(
-            self.recorder.recorded_encoded_ranges.lock().last(),
-            Some(&covered)
-        );
+        let covered = self
+            .recorder
+            .recorded_encoded_ranges
+            .lock()
+            .get(read_index)
+            .copied()
+            .ok_or_else(|| eyre!("first compact-block chunk was not recorded"))?;
+        assert_eq!(covered.start, BlockHeight::new(first));
+        let prefix_end = covered.end.value();
+        assert!((first..last).contains(&prefix_end));
+        assert!(prefix_end - first < CHUNK_END);
         let mut prefix = Vec::new();
-        for height in first..first + CHUNK_END {
+        for height in covered {
             let block = stream
                 .message()
                 .await?
-                .ok_or_else(|| eyre!("range ended before height {height}"))?;
+                .ok_or_else(|| eyre!("range ended before height {}", height.value()))?;
             prefix.push(block);
         }
-        assert_one_linked_chain(&prefix, u64::from(first), u64::from(first + CHUNK_END - 1));
+        assert_one_linked_chain(&prefix, u64::from(first), u64::from(prefix_end));
         Ok(HeldRange { prefix, stream })
     }
 
@@ -309,6 +313,49 @@ impl ReorgEndpoint {
         held.prefix.extend(tail.blocks);
         Ok(held.prefix)
     }
+}
+
+#[tokio::test]
+async fn a_dense_prefix_aborts_without_skipping_heights_when_replaced() -> Result<()> {
+    let tip = CHUNK_END + 1;
+    let dense = dense_history()?;
+    let dense_tip = dense
+        .tip_height()
+        .ok_or_else(|| eyre!("dense fixture is empty"))?;
+    let original = dense.extend_blocks(tip - dense_tip.value());
+    let fork = BlockHeight::new(2);
+    let replacement = original
+        .fork_at(fork)?
+        .extend_blocks(tip - fork.value() + 1);
+    let reader = |chain: &ChainFixture| {
+        ReaderFixture::new(
+            CanonicalWriterFixture::publish(
+                &CanonicalBaseline::new(chain)
+                    .with_settled_tip(BlockHeight::new(1))
+                    .with_reorg_policy(CanonicalReorgPolicy::new(CHUNK_END)?),
+                &sample_regtest_upgrade_activations(),
+            )?
+            .into_serving_store_fixture()?,
+        )
+    };
+    let before = reader(&original)?;
+    let mut endpoint = ReorgEndpoint::start(before.query.clone()).await?;
+    let held = endpoint.hold_range(1, tip).await?;
+    let prefix_end = held
+        .prefix
+        .last()
+        .ok_or_else(|| eyre!("missing first chunk"))?
+        .height;
+    assert!((u64::from(fork.value())..u64::from(CHUNK_END)).contains(&prefix_end));
+    assert_branch(&held.prefix, &original, 1, u32::try_from(prefix_end)?)?;
+
+    let after = reader(&replacement)?;
+    endpoint.publish(after.query.clone());
+    endpoint.gate.add_permits(1);
+    let tail = drain_slowly(held.stream).await;
+    assert_eq!(tail.blocks, [] as [lightwalletd::CompactBlock; 0]);
+    assert_stream_ended_with(tail.ending.as_ref(), Code::Aborted);
+    Ok(())
 }
 
 fn sapling_seed() -> Result<CommitmentTreeFrontiers> {

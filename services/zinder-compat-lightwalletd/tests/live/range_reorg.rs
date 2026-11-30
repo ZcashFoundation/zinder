@@ -229,12 +229,13 @@ async fn exercise_replacement(
     let mut streams = Vec::new();
     for first in [SEGMENT_END - 999, last - 1_000] {
         let held = endpoint.hold_range(first, last).await?;
-        let prefix_tip = BlockHeight::new(first + 999);
-        let expected = source.fetch_block_hash(prefix_tip).await?;
-        assert_eq!(
-            held.prefix.last().map(|block| block.hash.as_slice()),
-            Some(encode_internal_block_hash(expected).as_slice())
-        );
+        let prefix_tip = held
+            .prefix
+            .last()
+            .ok_or_else(|| eyre!("missing first chunk"))?;
+        let height = BlockHeight::new(u32::try_from(prefix_tip.height)?);
+        let expected = source.fetch_block_hash(height).await?;
+        assert_eq!(prefix_tip.hash, encode_internal_block_hash(expected));
         streams.push((first, held));
     }
 
