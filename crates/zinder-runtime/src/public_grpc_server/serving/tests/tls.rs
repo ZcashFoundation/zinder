@@ -5,6 +5,9 @@ use rustls::{ClientConfig, RootCertStore, crypto::ring};
 use tokio::net::TcpStream;
 use tokio_rustls::{TlsConnector, client::TlsStream};
 use tonic::transport::{Certificate, ClientTlsConfig, Identity};
+use tonic_health::pb::{
+    HealthCheckRequest, health_check_response::ServingStatus, health_client::HealthClient,
+};
 
 use super::*;
 use crate::public_grpc_server::tls::{
@@ -114,6 +117,36 @@ async fn tls_requires_alpn_and_admits_http1_only_when_enabled() -> Result<()> {
         );
         server.server.abort();
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn tonic_assume_http2_client_connects_with_h2_alpn() -> Result<()> {
+    let certified = leaf()?;
+    let (_reporter, health) = tonic_health::server::health_reporter();
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let server = tokio::spawn(
+        PublicGrpcServer::new(STALL)
+            .with_tls(Some(inline_tls(&certified)?))
+            .add_service(health)
+            .serve_with_incoming(listener),
+    );
+    let channel = Endpoint::new(format!("https://{address}"))?
+        .tls_config(
+            ClientTlsConfig::new()
+                .ca_certificate(Certificate::from_pem(certified.cert.pem()))
+                .assume_http2(true),
+        )?
+        .connect_timeout(WAIT_LIMIT)
+        .connect()
+        .await?;
+    let response =
+        within_wait_limit(HealthClient::new(channel).check(HealthCheckRequest::default()))
+            .await??;
+    // The TLS listener dispatches HTTP/2 only after negotiating ALPN h2.
+    assert_eq!(response.into_inner().status(), ServingStatus::Serving);
+    server.abort();
     Ok(())
 }
 

@@ -5,12 +5,20 @@ and `ExplorerQuery` gRPC listeners. Use an edge proxy for managed certificate
 issuance, HTTP/3, and per-client limits. Keep ops, control, and observability
 ports private. [Security boundary](../architecture/service-operations.md#security-boundary).
 
+## Choose a certificate trusted by wallets
+
+For either built-in TLS or an edge proxy, obtain a certificate for the DNS name
+wallets use. The certificate must chain to a Mozilla root included in
+`webpki-roots`. Slipstream, zingolib, Edge, Vizor, and zcash-devtool use these
+bundled roots. They reject private CAs and roots present only in the platform
+trust store. For ZODL iOS, the chain must also pass Apple platform trust.
+
 ## Serve TLS directly
 
-Obtain a PEM certificate chain for the DNS name clients use and a matching PEM
-private key. Give the Zinder service account read access to both files and
-restrict access to the key. Set the listener address and identity in the
-runtime environment. For the lightwalletd listener:
+Use the PEM certificate chain and its matching PEM private key. Give the Zinder
+service account read access to both files and restrict access to the key.
+Set the listener address and identity in the runtime environment. For the
+lightwalletd listener:
 
 ```bash
 export ZINDER_COMPAT__LISTEN_ADDR=0.0.0.0:9067
@@ -18,6 +26,15 @@ export ZINDER_COMPAT__TLS__CERT_PATH=/run/secrets/lightwalletd-chain.pem
 export ZINDER_COMPAT__TLS__KEY_PATH=/run/secrets/lightwalletd-key.pem
 zinder config validate
 ```
+
+Native wallet gRPC requires ALPN `h2`. Browser-enabled listeners also accept
+`http/1.1` for gRPC-Web. The built-in listener refuses clients that offer no ALPN.
+
+For zingolib, the `:9067` example is suitable for clearnet sync only. Private
+sends over the mixnet require an `https://` endpoint on port `443` and use
+`SendTransaction`, `GetLatestBlock`, `GetLightdInfo`, `GetStandardFee`, and
+`GetTransaction`. Bind the public listener to `:443` or terminate TLS on an
+edge proxy at `:443` and forward HTTP/2 to Zinder.
 
 Use the corresponding `ZINDER_QUERY__TLS__*` or `ZINDER_EXPLORER__TLS__*`
 variables for the other listeners. The query listener can require a client
@@ -37,12 +54,20 @@ grpcurl lightwalletd.example.org:9067 \
 Continue using `zinder healthcheck` for the operational HTTP endpoint. The
 gRPC probe above checks certificate trust and the serving route separately.
 
-To rotate the certificate, replace the PEM files. After the TLS listener
-starts serving, send `SIGHUP` to the `zinder serve` supervisor PID on Unix.
-The supervisor forwards the signal to serving roles with file-backed TLS.
-For a standalone role, send it to that role's PID. With TLS enabled, the
-supervisor treats a terminal hangup as a reload. Stop it with `SIGTERM` or
-`SIGINT`.
+### Renew certificates without breaking pinned clients
+
+Keep the leaf private key when renewing, for example with
+`certbot renew --reuse-key`. For a pinned name, publish backup pins to clients
+before changing the leaf key. zingolib proposes pinning the leaf SPKI for its
+default indexer name. [zingolib pinning proposal](https://github.com/zingolabs/zingolib/pull/3054).
+
+Replace the PEM files after renewal. Reload Caddy if it terminates TLS.
+Built-in TLS picks up file changes within 60 seconds. On Unix you can reload
+immediately by sending `SIGHUP` to the `zinder serve` supervisor PID after the
+listener starts serving. The supervisor forwards the signal to serving roles
+with file-backed TLS. For a standalone role, send it to that role's PID. With
+TLS enabled, the supervisor treats a terminal hangup as a reload. Stop it
+with `SIGTERM` or `SIGINT`.
 
 On Linux, a TLS-enabled `zinder serve` starts each child in a separate process
 group and arms `SIGTERM` for supervisor death. When the supervisor is PID 1
@@ -55,8 +80,8 @@ running, stop the remaining roles with `SIGTERM` or stop the entire service
 unit before restarting. On other Unix platforms, a group-wide `SIGHUP` can
 stop roles. Send reload signals to the supervisor PID.
 
-Zinder also checks the files every 60 seconds. Verify the new certificate from
-a fresh connection. If a reload fails, check for `grpc_tls_reload_failed`,
+Verify the new certificate from a fresh connection. If a Zinder reload
+fails, check for `grpc_tls_reload_failed`,
 correct the named field, and repeat the reload. Zinder keeps serving with the
 previous valid material while you correct the files.
 
@@ -72,7 +97,7 @@ For the hosted NGINX edge design, see
 ### Prerequisites
 
 - All `/readyz` endpoints return `200` ([Initial sync](initial-sync.md)) on the host loopback ports in [Processes and canonical ports](deploying.md#what-you-deploy).
-- A public DNS name (`A` and optional `AAAA` records) pointing to the Caddy host, and a certificate/key chain trusted by WebPKI/platform roots for that exact FQDN. (Installing a private CA on a device does not establish that mobile or bundled-root wallets will trust it.)
+- A public DNS name (`A` and optional `AAAA` records) pointing to the Caddy host, and a [wallet-trusted certificate](#choose-a-certificate-trusted-by-wallets) for that exact name.
 - Caddy on the Zinder host (tested with Caddy 2.11.9) and `grpcurl` on an external host. For QUIC connection migration, use a Caddy build with quic-go 0.50.0 or later. [quic-go server-side path validation](https://github.com/quic-go/quic-go/releases/tag/v0.50.0).
 - Inbound TCP `443` for HTTP/2 and UDP `443` for HTTP/3 through the host firewall and any network firewall, port forward, or container port mapping in front of Caddy. Keep all other Zinder ports closed externally.
 
@@ -100,7 +125,9 @@ Apply in this exact order so Caddy strips client-supplied headers **before** Zin
 2. Load the config into Caddy (e.g. `caddy reload` or restart the Caddy service).
 3. Verify the isolation requirements in [Keep wallets apart in the receive limit](#keep-wallets-apart-in-the-receive-limit), add `ZINDER_COMPAT__TRUST_PROXY_CLIENT_ADDRESS=true` to your Compose runtime `zinder.env` file (or `compat.trust_proxy_client_address = true` outside Compose), and recreate `zinder-serve` (or standalone `zinder-compat-lightwalletd`) using the deployment's `deploy.env` file and `-f` list.
 
-The template sets `auto_https off` and uses the supplied certificate. When renewing certificates, replace the files and reload Caddy.
+The template sets `auto_https off` and uses the supplied certificate. Follow
+the [renewal steps](#renew-certificates-without-breaking-pinned-clients) when
+replacing it.
 
 The template explicitly sets `protocols h1 h2 h3`. Caddy advertises HTTP/3 on responses over HTTP/2 with an `Alt-Svc` header containing `h3=":443"`. Clients that fall back to HTTP/2 can reach the endpoint over TCP `443` when UDP is blocked. Native gRPC clients that use HTTP/2 continue to negotiate `h2`. [HTTP/3 discovery](https://www.rfc-editor.org/rfc/rfc9114#section-3.1).
 
@@ -179,6 +206,30 @@ To expose `WalletQuery` or `ExplorerQuery` (with `ZINDER_DEPLOYMENT__PROFILE=exp
 
 - **Native `WalletQuery`:** `DEPLOY_SERVE_OPS_HOST_PORT` (`9108` under `zinder-serve`, or `9106` standalone) and `DEPLOY_QUERY_HOST_PORT` (`9102` Mainnet); once Caddy reloads, set `ZINDER_QUERY__TRUST_PROXY_CLIENT_ADDRESS=true` in `zinder.env` and verify `zinder.v1.wallet.WalletQuery/ServerInfo`. See [Integration surfaces](../reference/integration-surfaces.md).
 - **`ExplorerQuery`:** `DEPLOY_SERVE_OPS_HOST_PORT` (`9108` under `zinder-serve`, or `9069` standalone) and `DEPLOY_EXPLORER_HOST_PORT` (`9068` Mainnet); once Caddy reloads, set `ZINDER_EXPLORER__TRUST_PROXY_CLIENT_ADDRESS=true` in `zinder.env` and verify `zinder.v1.explorer.ExplorerQuery/ServerInfo`.
+
+## Verify TLS negotiation
+
+In a loopback TLS 1.3 test with OpenSSL 3.5.5 offering the hybrid group first,
+the built-in listener (rustls 0.23.46 with `ring`) negotiated `X25519`. The
+supplied Caddy template on Caddy 2.11.9 negotiated `X25519MLKEM768`. Both
+negotiated ALPN `h2`. The built-in listener's classical fallback is compatible
+with zingolib. Caddy's selection depends on the deployed TLS stack and settings.
+
+Check the group selected by your endpoint:
+
+```bash
+openssl s_client -connect lightwalletd.example.org:443 \
+  -servername lightwalletd.example.org \
+  -groups X25519MLKEM768:X25519 -alpn h2 </dev/null
+```
+
+Read the group in the `Negotiated TLS1.3 group`, `Peer Temp Key`, or
+`Server Temp Key` field, depending on the OpenSSL version and group.
+
+A loopback test with Zinder's tonic 0.14.9 and `assume_http2(true)` completed
+a unary health RPC on the built-in TLS listener. That listener dispatches
+HTTP/2 only when ALPN negotiates `h2`. The test used Zinder's tonic version.
+zcash-devtool resolves tonic 0.14.6 at commit `9311181c2f5f`. [zcash-devtool lockfile](https://github.com/zcash/zcash-devtool/blob/9311181c2f5f/Cargo.lock#L6884-L6885).
 
 ## Verify from outside
 
@@ -269,7 +320,8 @@ zinder-bench lightwalletd-wallet-load --endpoint https://127.0.0.1:32543 \
   --workload classic-sdk --wallets 1 --from-height 150 --to-height 150
 ```
 
-Stop Caddy and delete `.tmp/wallet-tls` (`*-key.pem`) once finished. Note that unmodified apps bundling `webpki-roots` (such as Zingolib 8.0.0 or Zkool v6.37.0 CLI paths) reject private CAs with `UnknownIssuer`; qualifying unmodified apps requires a publicly trusted cert or a client CA flag, while Android ([Network Security Configuration](https://developer.android.com/privacy-and-security/security-config)) and Apple ([manually installed certificate profiles](https://support.apple.com/en-us/102390)) platform-trust paths require device-owner trust configuration.
+Stop Caddy and delete `.tmp/wallet-tls` once finished. Before testing a wallet
+with this fixture, check its [certificate trust requirements](#choose-a-certificate-trusted-by-wallets).
 
 ### Attribute wallet traffic and exclude fallback
 
