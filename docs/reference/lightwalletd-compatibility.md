@@ -284,6 +284,37 @@ Canonical `ZSHRNG02` settled segments store immutable pre-encoded `DEFAULT_RANGE
 
 Each chunk is read at the current canonical view and joins contiguous chunks by `(height, block_hash, previous_block_hash)` linkage (`ABORTED` on reorg discontinuity, `OUT_OF_RANGE` if the tip falls below remaining heights). Up to 16 concurrent direct encoded-range chunk reads are admitted per listener; above 16 active block-range streams, the listener scales each chunk's native-byte budget proportionally across a 32 MiB shared allowance (`(16 * 2 MiB) / active`, retaining the single-oversized-block exception). On uncompressed streams, `EncodedBlockBatcher` coalesces short messages (`< 32 KiB`) into an `8 KiB` opening wire batch and `32 KiB` subsequent batches within a `512 KiB` slab allocation cap, while larger frames pass through directly without copying into tonic's encode buffer.
 
+Gzip and zstd range responses skip `EncodedBlockBatcher` and send tonic's
+encoder chunks. The encoder flushes what it holds each time the producer
+pauses, so compressed DATA frame sizes depend on producer timing and on the
+compressed message sizes, and have no batch floor. h2 0.4.16 through 0.4.18
+default to a 25,600-byte budget for small DATA frames whatever the window
+size, so clients on those versions should request identity encoding for long
+ranges.
+
+When a range's producer pauses, the listener sends the last byte of a held
+batch over 4 KiB as a DATA frame of its own, so that it can wait for HTTP/2 to
+encode the data ahead of that byte (see
+[Public gRPC listeners](configuration.md#public-grpc-listeners)).
+Every h2 release with the small-frame guard credits the larger frame before
+that byte against the budget, so on a connection carrying one range, these
+1-byte frames cannot accumulate however long the client leaves them unread.
+The budget covers the whole connection, so concurrent streams can each have
+one byte charged at the same time.
+
+The [slow-reader tests](../runbooks/testing.md#check-slow-lightwalletd-range-readers)
+stream 10,000 sparse blocks to a client that lets h2 buffer the range before
+it reads each block. Every 100th block carries one small transaction, and the
+rest are empty. Every case must end
+with `OK`, deliver every block in order, and leave the connection open for
+another call. On identity responses, a case also fails if more than 100 DATA
+frames are under 256 bytes.
+
+| h2 client | Identity | Gzip | Zstd |
+|---|---|---|---|
+| 0.4.15, 0.4.16, 0.4.18, and 0.4.20 | Completes | Completes | Not tested |
+| 0.4.21, with the default budget and a 25,600-byte budget | Completes | Completes | Completes |
+
 `PublicGrpcServer` sizes each stream's HTTP/2 send buffer to `1 MiB` and feeds response chunks in pieces of at most `64 KiB` bounded by the send-stall deadline and cooperative cancellation (`CancelBridge`). A disconnect propagates `AtomicBool` cancellation into blocking `zinder-store` segment and live-tail reads, halting queued work immediately. Every `ZSHRNG02` segment read validates frame lengths and payload SHA-256 digests (and kernel `fs-verity` measurements when enabled); a corrupt frame or digest mismatch terminates the affected stream with `DATA_LOSS`.
 
 ### `GetTreeState` and `GetLatestTreeState`
