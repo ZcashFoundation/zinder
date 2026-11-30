@@ -159,6 +159,19 @@ that setup, map the onion port to the TLS proxy on the shared loopback and
 forward from there to Zinder using h2c. Keep the ops and control ports private. Both
 options expose the decoded RPC to Zinder.
 
+Wallets differ in the transport they use for onion endpoints:
+
+| Wallet | Transport to a `.onion` endpoint |
+| --- | --- |
+| ZODL iOS with Slipstream | TLS is required. The certificate must name the onion host and chain to a root trusted by both Apple and `webpki-roots`. Its legacy Rust Tor engine refuses onion hosts. |
+| ZODL Android | Plaintext HTTP/2 over Tor. |
+| zcash-devtool | Plaintext HTTP/2. |
+| Zkool | `http` (plaintext HTTP/2). |
+| Vizor | Connects to onion hosts through Tor and follows the endpoint URI scheme. |
+
+For public clearnet endpoints, see [Exposing over TLS](exposing-over-tls.md)
+for certificate, ALPN, and port requirements.
+
 ### Size timeouts for range streams
 
 Measure Tor connection setup and `GetBlockRange` throughput from the wallet's

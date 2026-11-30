@@ -19,6 +19,13 @@ export ZINDER_COMPAT__TLS__KEY_PATH=/run/secrets/lightwalletd-key.pem
 zinder config validate
 ```
 
+The built-in listener requires clients to offer ALPN `h2`; clients that do not
+offer ALPN are refused. The `:9067` example supports clearnet wallet sync, but
+zingolib's private mixnet sends require an `https://` endpoint on port `443`.
+Those sends use `SendTransaction`, `GetLatestBlock`, `GetLightdInfo`,
+`GetStandardFee`, and `GetTransaction`. Bind the public listener to `:443`, or
+terminate TLS on an edge proxy at `:443` and forward HTTP/2 to Zinder.
+
 Use the corresponding `ZINDER_QUERY__TLS__*` or `ZINDER_EXPLORER__TLS__*`
 variables for the other listeners. The query listener can require a client
 certificate through `ZINDER_QUERY__TLS__CLIENT_CA_PATH`. Review the
@@ -36,6 +43,17 @@ grpcurl lightwalletd.example.org:9067 \
 
 Continue using `zinder healthcheck` for the operational HTTP endpoint. The
 gRPC probe above checks certificate trust and the serving route separately.
+
+### Renew certificates without breaking pinned clients
+
+Keep the leaf private key when renewing, for example with
+`certbot renew --reuse-key`. zingolib is adding leaf SPKI pins for its default
+indexer name; before changing a key for a pinned name, publish backup pins to
+clients. Built-in TLS reloads file changes within 60 seconds, or immediately
+after `SIGHUP` to the `zinder serve` supervisor PID on Unix.
+
+For Caddy, renew with the same key and reload Caddy after replacing the files.
+Verify the renewed certificate from a fresh client connection.
 
 To rotate the certificate, replace the PEM files. After the TLS listener
 starts serving, send `SIGHUP` to the `zinder serve` supervisor PID on Unix.
@@ -72,7 +90,7 @@ For the hosted NGINX edge design, see
 ### Prerequisites
 
 - All `/readyz` endpoints return `200` ([Initial sync](initial-sync.md)) on the host loopback ports in [Processes and canonical ports](deploying.md#what-you-deploy).
-- A public DNS name (`A` and optional `AAAA` records) pointing to the Caddy host, and a certificate/key chain trusted by WebPKI/platform roots for that exact FQDN. (Installing a private CA on a device does not establish that mobile or bundled-root wallets will trust it.)
+- A public DNS name (`A` and optional `AAAA` records) pointing to the Caddy host, and a certificate chain for that exact FQDN that chains to a root in Mozilla's root program as shipped in `webpki-roots`. Slipstream, zingolib, Edge, Vizor, and zcash-devtool use bundled WebPKI roots; a private CA or a root present only in the platform trust store will not work for them. ZODL iOS additionally requires Apple platform trust. The certificate must be accepted by both stores for that wallet.
 - Caddy on the Zinder host (tested with Caddy 2.11.9) and `grpcurl` on an external host. For QUIC connection migration, use a Caddy build with quic-go 0.50.0 or later. [quic-go server-side path validation](https://github.com/quic-go/quic-go/releases/tag/v0.50.0).
 - Inbound TCP `443` for HTTP/2 and UDP `443` for HTTP/3 through the host firewall and any network firewall, port forward, or container port mapping in front of Caddy. Keep all other Zinder ports closed externally.
 
@@ -103,6 +121,25 @@ Apply in this exact order so Caddy strips client-supplied headers **before** Zin
 The template sets `auto_https off` and uses the supplied certificate. When renewing certificates, replace the files and reload Caddy.
 
 The template explicitly sets `protocols h1 h2 h3`. Caddy advertises HTTP/3 on responses over HTTP/2 with an `Alt-Svc` header containing `h3=":443"`. Clients that fall back to HTTP/2 can reach the endpoint over TCP `443` when UDP is blocked. Native gRPC clients that use HTTP/2 continue to negotiate `h2`. [HTTP/3 discovery](https://www.rfc-editor.org/rfc/rfc9114#section-3.1).
+
+The built-in listener uses rustls 0.23.46 with the `ring` crypto provider
+(rather than `aws-lc-rs`), whose default supported key exchange groups begin
+with X25519 and do not include the hybrid `X25519MLKEM768` group. A
+post-quantum-preferring client therefore falls back to X25519 with built-in
+TLS; that classical fallback is accepted by zingolib. For the Caddy path, the
+negotiated group depends on the Caddy build's TLS library, version, and
+configuration. Check each live endpoint with a client that offers the hybrid
+group first:
+
+```bash
+openssl s_client -connect lightwalletd.example.org:443 \
+  -servername lightwalletd.example.org \
+  -groups X25519MLKEM768:X25519 -alpn h2 </dev/null
+```
+
+The output's `Negotiated TLS1.3 group` (or `Server Temp Key` on older OpenSSL)
+reports the group selected by that endpoint. This is an operator check; the
+result for Caddy is specific to its deployed TLS stack and settings.
 
 An active HTTP/3 stream can survive a network change when the client initiates QUIC connection migration and Caddy can validate and switch to the new path. That path must reach the same Caddy instance. Loopback testing covered a change of client IP and port. Physical handoffs between Wi-Fi and cellular remain unverified. [QUIC connection migration](https://www.rfc-editor.org/rfc/rfc9000#section-9).
 

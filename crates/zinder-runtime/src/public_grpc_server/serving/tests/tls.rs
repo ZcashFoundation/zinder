@@ -118,6 +118,27 @@ async fn tls_requires_alpn_and_admits_http1_only_when_enabled() -> Result<()> {
 }
 
 #[tokio::test]
+async fn tonic_assume_http2_client_connects_with_h2_alpn() -> Result<()> {
+    let certified = leaf()?;
+    let server = serve(Bounds {
+        tls: Some(inline_tls(&certified)?),
+        ..Bounds::default()
+    })?;
+    let channel = Endpoint::new(format!("https://{}", server.address))?
+        .tls_config(
+            ClientTlsConfig::new()
+                .ca_certificate(Certificate::from_pem(certified.cert.pem()))?
+                .assume_http2(true),
+        )?
+        .connect_timeout(WAIT_LIMIT)
+        .connect()
+        .await?;
+    assert!(channel.is_ready());
+    server.server.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn tls_caps_pending_handshakes_and_reclaims_timed_out_slots() -> Result<()> {
     let certified = leaf()?;
     let server = serve(Bounds {
