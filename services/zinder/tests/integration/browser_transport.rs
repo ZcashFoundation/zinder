@@ -112,6 +112,21 @@ where
     .await?
 }
 
+/// Waits for the Explorer to attach its materialized-view store.
+///
+/// Explorer readiness can precede view attachment, because the view store is an
+/// optional dependency attached by a background task. The identities are
+/// published only after the store attaches.
+async fn wait_for_materialized_views(readiness: &Readiness) -> Result<()> {
+    tokio::time::timeout(WAIT, async {
+        while readiness.report().materialized_view_identities.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
 async fn assert_preflight_and_denied_post(listener: &NativeListener, http: &Client) -> Result<()> {
     for (origin, expected) in [
         (ALLOWED_ORIGIN, StatusCode::OK),
@@ -206,6 +221,18 @@ async fn read_web_messages<M: Message + Default>(
         .headers()
         .get("grpc-encoding")
         .is_some_and(|encoding| encoding == "gzip");
+    let trailers_only_status = response
+        .headers()
+        .get("grpc-status")
+        .and_then(|status| status.to_str().ok())
+        .map(|status| {
+            let message = response
+                .headers()
+                .get("grpc-message")
+                .and_then(|message| message.to_str().ok())
+                .unwrap_or_default();
+            format!("grpc-status {status}: {message}")
+        });
     let body = response.bytes().await?;
     let mut decoded = Vec::new();
     let mut wire = if encoding == TEXT {
@@ -245,7 +272,10 @@ async fn read_web_messages<M: Message + Default>(
         }
         wire = tail;
     }
-    bail!("response has no terminal gRPC status frame")
+    match trailers_only_status {
+        Some(status) => bail!("gRPC-Web call ended with a trailers-only response: {status}"),
+        None => bail!("response has no terminal gRPC status frame"),
+    }
 }
 
 async fn assert_wallet_browser_compression(
@@ -687,6 +717,9 @@ async fn explorer_query_serves_authenticated_browser_calls_when_configured() -> 
             ),
         )
         .await?;
+        if browser_enabled {
+            wait_for_materialized_views(&readiness).await?;
+        }
         let mut native = ExplorerQueryClient::connect(format!("http://{}", listener.addr)).await?;
         let mut request = tonic::Request::new(explorer::ServerInfoRequest {});
         request
