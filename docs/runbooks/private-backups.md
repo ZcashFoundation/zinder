@@ -26,7 +26,7 @@ Inside Compose (`deploy/docker-compose.yml`), `zinder-index` already sets `ZINDE
 ```bash
 set -euo pipefail
 archive=/srv/zinder-backups/wallet-20261120
-receipt=$(docker compose --env-file /etc/zinder/env \
+receipt=$(docker compose --env-file /etc/zinder/deploy.env \
   -f deploy/docker-compose.yml -f /etc/zinder/docker-compose.override.yml \
   exec -T -u 10001:10001 \
   zinder-index zinder backup create --archive "$archive")
@@ -76,7 +76,7 @@ If transfer stops, resume or repeat it with your transfer client and verify agai
 ### Start the inactive lane
 
 1. After restore publishes the new directory, point `zinder serve --data-dir /srv/zinder/replacement` or the standalone roles at the restored `canonical` and `wallet` directories. Check the resolved configuration for explicit overrides. Give every reader a fresh secondary path and use listener addresses separate from the active lane.
-2. Give the replacement its own node config, control tokens, and fresh `projector.build_owner_hex`. Restore releases the captured retention leases. Ingest hydrates its live mempool from the configured node.
+2. Give the replacement its own node config and control tokens. Leave `projector.build_owner_hex` unset so the replacement generates its own owner, or set a new value; two live projectors need different owners. Restore releases the captured retention leases. Ingest hydrates its live mempool from the configured node.
 3. Start ingest, projector, query, and compatibility outside traffic. Set the start height to one block above `.fence.visible_tip.height` in the verified archive's `state-bundle.json`. On an idle Regtest chain, mine at least one block above the fence. Use the lower `WalletQuery.VisibleTipBlock` height as the end height when both lanes are available, or the replacement's visible tip when restoring a lost lane. Choose one synced reference validator for all cutover and rollback comparisons and save its hash at the end height before probing. Keep the replacement outside traffic until it is ready, the canonical check passes on a nonempty range, and the wallet check passes or you record that the range contains no suitable transparent output.
 
    - **Canonical store.** Compare `WalletQuery.BlockIdBySelector` block hashes with the validator's `getblockhash` for the range, using the same byte order. If the active lane is available, compare both lanes' `CompactTxStreamer.GetBlockRange` responses for the same request.
@@ -95,7 +95,7 @@ If transfer stops, resume or repeat it with your transfer client and verify agai
 
 The shipped commands can report a wallet projection digest at a newly captured fence. They provide no digest lookup at an operator-selected height. The sampled wallet-store check covers the returned address history page.
 
-Verification and restore check canonical and wallet schemas before copying. Rebuild from empty paths on a schema bump ([ADR-0004](../adrs/0004-storage-and-deployment-topologies.md)). Releases after v0.30.0 read only wallet schema 3, so they refuse a backup captured with wallet schema 2 before copying it; [Rebuild a refused wallet store](initial-sync.md#rebuild-a-refused-wallet-store) gives the message and the rebuild steps. Capture a new backup once the rebuilt wallet is READY.
+Verification and restore check canonical and wallet schemas before copying. Rebuild from empty paths on a schema bump ([ADR-0004](../adrs/0004-storage-and-deployment-topologies.md)). Zinder reads only wallet schema 3, so it refuses a backup captured under another wallet schema before copying it; [Rebuild a refused wallet store](initial-sync.md#rebuild-a-refused-wallet-store) gives the message and the rebuild steps. Capture a new backup once the rebuilt wallet is READY.
 
 ## Verified edge snapshot bootstrap (`ADR-0024`)
 

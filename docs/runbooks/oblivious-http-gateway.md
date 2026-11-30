@@ -7,7 +7,7 @@ lightwalletd gRPC to one backend. This page makes Zinder's
 lightwalletd-compatible listener that backend. Zinder runs no OHTTP itself.
 [ADR-0025](../adrs/0025-oblivious-http-gateway-boundary.md) records the
 boundary, and [Lightwalletd compatibility](../reference/lightwalletd-compatibility.md#behind-an-oblivious-http-gateway)
-lists how the listener meets it. Zinder is not yet qualified behind a running
+lists how the listener meets it and whether it is qualified behind a running
 gateway.
 
 ## Before you start
@@ -32,11 +32,13 @@ Compose, or the environment file of a native or Kubernetes deployment.
 1. Set `ZINDER_COMPAT__LISTEN_ADDR` to a private address that only the gateway
    reaches. A private bind needs no `security.allow_public_bind`.
 
-   In Compose, the base file sets the listener's address itself and
-   publishes it on host loopback only. Also publish port `9067` on the
-   host's private address with an override file, which keeps the loopback
-   port. `zinder-index` owns the ports, because `zinder-serve` shares its
-   network namespace:
+   In Compose, the `environment` block of `zinder-serve` in the base file
+   sets the listener address and takes precedence over the env file, so leave
+   `ZINDER_COMPAT__LISTEN_ADDR` out of your env file. The base file publishes the
+   listener on host loopback only. Also publish port `9067` on the host's
+   private address with an override file, which keeps the loopback port.
+   `zinder-index` owns the ports, because `zinder-serve` shares its network
+   namespace:
 
    ```yaml
    services:
@@ -103,9 +105,8 @@ honors the `grpc-timeout` the gateway forwards from the wallet.
   with `UNAVAILABLE` inside the unary budget.
 - A block-range request sends its response headers within the 3-second tip
   wait plus the 10-second stream-slot wait, inside the 20-second bound.
-  Whether a dense 10,000-block Mainnet range ends within 80 seconds is
-  unmeasured. Slipstream and the ZODL Swift SDK request at most 2,000 blocks
-  per range over OHTTP.
+  Slipstream and the ZODL Swift SDK request at most 2,000 blocks per range
+  over OHTTP.
 
 ## Classify read-only methods at the gateway
 
@@ -178,17 +179,9 @@ backs the table. It fills 32 and then 128 in-flight slots at once, a quarter
 of them streaming 1,000-block ranges and the rest calling unary wallet
 methods. It runs with one connection per call and with four pooled
 connections, on one reader with four runtime workers, and fails on any
-refusal other than the receive limit's. Across repeated debug and release
-runs on one shared host, which
-[the pull request that added the test](https://github.com/ZcashFoundation/zinder/pull/921)
-records:
-
-- At 32 calls in flight, no call was refused.
-- At 128 calls in flight with one connection per call, no call was refused.
-- At 128 calls in flight over four pooled connections, the receive limit
-  refused between none and 8% of calls with `UNAVAILABLE` and retry
-  pushback, in the opening burst and later.
-- Unary and range p99 stayed below one second in every run.
+refusal other than the receive limit's. Over pooled connections, the receive
+limit can refuse calls with `UNAVAILABLE` and retry pushback once more than 32
+are in flight.
 
 With `lwd_connection_pool = true`, keep the calls in flight from every gateway
 process that pools connections to one reader at 32 or fewer, which the

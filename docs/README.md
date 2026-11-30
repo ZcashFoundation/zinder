@@ -4,8 +4,8 @@ Pick the section that matches what you are doing. Each page states at the top wh
 
 ## Start & Evaluate
 
-- [Features and roadmap](features.md): why choose Zinder, reliability and verification guarantees, deployment profiles, packaging options, and what is supported on `main` versus in flight or planned.
-- [Use cases](use-cases.md): consumer integration patterns for light wallets, browser wallets, native backends, payment trackers, faucets, and explorers.
+- [Features and roadmap](features.md): why choose Zinder, reliability and verification guarantees, deployment profiles, packaging options, and what is supported today versus planned.
+- [Use cases](use-cases.md): consumer integration patterns for light wallets, browser wallets, native backends, payment trackers, faucets, explorers, and wallet SDK tests.
 - [Indexer comparison](reference/indexer-comparison.md): Zinder beside Zebra, Zakura, ztreamer, Zingod, and Go lightwalletd, feature by feature.
 - [How Zinder works](architecture/overview.md): the runtimes, the stores, and how a block becomes a wallet response.
 
@@ -15,7 +15,7 @@ Start with [Deploying Zinder](runbooks/deploying.md) for preset selection, which
 
 - [Deploying on a VM](runbooks/deploying-on-a-vm.md): Compose + systemd, Zakura, node failover, and `zinder` binary verification.
 - [Deploying the single-volume container](runbooks/deploying-single-volume.md): single-volume `zinder serve` deployments on PaaS platforms (e.g., Railway) and Kubernetes `StatefulSet`.
-- [Exposing over TLS](runbooks/exposing-over-tls.md): Caddy TLS proxy, client rate limits, and browser-wallet CORS origins.
+- [Exposing over TLS](runbooks/exposing-over-tls.md): Caddy TLS proxy template (HTTP/2 and HTTP/3), per-client limits, PROXY protocol, and browser origins.
 - [Serve wallets over Tor](runbooks/tor-onion-service.md) with public or private access and see what wallet RPCs disclose.
 - [Serve wallets behind an Oblivious HTTP gateway](runbooks/oblivious-http-gateway.md): the backend profile, trusted-aggregator admission, deadlines, and sizing for a gateway such as `zodl-ohttp`.
 - [Initial sync](runbooks/initial-sync.md): first-sync phases, progress metrics, and recovery.
@@ -25,8 +25,9 @@ Start with [Deploying Zinder](runbooks/deploying.md) for preset selection, which
 
 ## Integrate Clients
 
-Start with [Integration surfaces](reference/integration-surfaces.md) for protocol selection, public Foundation endpoints, client error handling, and the [Rust quickstart](reference/integration-surfaces.md#quickstart).
+Start with [Integration surfaces](reference/integration-surfaces.md) for protocol selection, client error handling, and the [Rust quickstart](reference/integration-surfaces.md#quickstart).
 
+- [Public endpoints](reference/public-endpoints.md): the Zcash Foundation's public hosts, their transports, and the methods they do not serve.
 - [Lightwalletd compatibility](reference/lightwalletd-compatibility.md): `CompactTxStreamer` serving modes, claim boundaries, and method behavior.
 - [Wallet data plane](architecture/wallet-data-plane.md): native `WalletQuery` methods, epoch pinning, and range limits.
 - [Chain events](architecture/chain-events.md): the resumable, reorg-aware event stream.
@@ -36,7 +37,7 @@ Start with [Integration surfaces](reference/integration-surfaces.md) for protoco
 ## Reference
 
 - [Configuration](reference/configuration.md): settings, profiles, environment variables, and public listener limits.
-- [Readiness](reference/readiness.md): `/healthz`, `/readyz`, gRPC health, and every readiness cause.
+- [Readiness](reference/readiness.md): `/healthz`, `/readyz`, the `/status` summary, gRPC health, and every readiness cause.
 - [Metrics and logs](reference/metrics.md): Prometheus metrics, alert signals, and structured log fields.
 - [Capabilities](reference/capabilities.md): `ServerInfo` capability strings and advertisement rules.
 - [Error vocabulary](reference/error-vocabulary.md): `ErrorInfo` reasons, status codes, and retry dispositions.
@@ -53,7 +54,7 @@ Start with [Integration surfaces](reference/integration-surfaces.md) for protoco
 - [Materialized-view plane](architecture/materialized-view-plane.md): rebuildable Explorer views and schema admission.
 - [Public interfaces](architecture/public-interfaces.md): vocabulary spine, naming rules, and wire conventions.
 - [Zcash chain workload eras](architecture/zcash-chain-workload-eras.md): Mainnet density eras for interpreting sync benchmarks.
-- [Architecture decision records](adrs/README.md): why each lasting decision was made (ADR-0001 through ADR-0024).
+- [Architecture decision records](adrs/README.md): why each lasting decision was made, indexed by domain.
 
 ### Contribute and maintainer operations
 

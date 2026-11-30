@@ -74,12 +74,12 @@ A cursor records its family. With `after_cursor`, the cursor's family applies.
 The request's `family` must be left at its default or match the cursor, or the
 request fails with `INVALID_ARGUMENT`.
 
-For Settled subscriptions, use a server advertising `contract_revision` 12 or
-later. It sends `zinder-chain-event-family: settled` in the initial gRPC
-metadata whenever the resolved family is Settled, including on cursor resume.
-Earlier servers can stay silent as blocks settle. Rust SDK consumers also
-need a client that supports revision 12. Earlier clients reject a committed
-range that ends below the visible tip.
+A server that advertises `contract_revision` 12 or later sends
+`zinder-chain-event-family: settled` in the initial gRPC metadata whenever the
+resolved family is Settled, including on cursor resume. A server below revision
+12 can stay silent as blocks settle, so check `ServerInfo` before you subscribe
+to Settled. Rust SDK consumers need a client that supports revision 12, because
+earlier clients reject a committed range that ends below the visible tip.
 
 ## Resume with a cursor
 

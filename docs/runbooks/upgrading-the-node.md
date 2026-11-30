@@ -14,7 +14,7 @@ Ingest admits network-upgrade table changes strictly above the store's tip (assi
   Then stop the node and copy or snapshot its whole state directory. Roll back only from that backup.
   If the upgrade moves the database to a new format path, an older release creates a fresh database at the old path and starts syncing from genesis without an error.
   It can report healthy while serving only the genesis block.
-- Include `static_files` in every backup of the upgraded state. It sits inside the node's database directory and holds finalized transaction bodies that a RocksDB checkpoint no longer contains. Copy the whole state directory with the node stopped or take a filesystem snapshot. Do not hard link static files into a restore.
+- Include `static_files` in every backup of the upgraded state. It sits inside the node's database directory and holds finalized transaction bodies that a RocksDB checkpoint of the upgraded state does not contain. Copy the whole state directory with the node stopped or take a filesystem snapshot. Do not hard link static files into a restore.
 - The state upgrade needs free disk space while it moves transaction bodies. Check the [Zakura release notes](https://github.com/zakura-core/zakura/blob/v1.9.0/CHANGELOG.md#L177-L193) for the amount.
 - If you may roll Zinder back to an older release later, plan a separate store for rollback: an older release can refuse a store whose schedule revision was raised (`unexpected default-column-family key`).
 
@@ -54,11 +54,9 @@ Ingest exits without modifying the store. Match the error in ingest's logs:
 
 | Error contains | Meaning | Action |
 | --- | --- | --- |
-| `does not extend the table this store was built with as an exact prefix` | Store has no admitted revision yet and node altered/reordered leading entries | Align node's leading entries with original table, then restart ingest |
-| `adds an activation at or below canonical tip` | New upgrade activates at or below the store's tip | Rebuild stores into empty paths ([Initial sync](initial-sync.md)) |
-| `differs from admitted schedule revision` | Node altered an activation the store already passed | Restore earlier activations for passed heights, then restart ingest |
+| `differs from admitted schedule revision` | Node added, changed, removed, or reordered an activation at or below the store's tip | Restore the earlier activations for passed heights, then restart ingest. If an upgrade really activated at or below the tip, rebuild stores into empty paths ([Initial sync](initial-sync.md)) |
 
-A reader exiting with `has no writer-admitted network-upgrade schedule yet` opened a store ingest has not yet opened; start `zinder-ingest` first, then restart the reader.
+A reader that reports `canonical reader carries no writer-admitted network-upgrade schedule` opened a store ingest has not yet opened; start `zinder-ingest` first, then restart the reader.
 
 ### Excluded broadcast node
 

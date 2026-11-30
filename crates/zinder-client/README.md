@@ -63,11 +63,15 @@ See the [remote client settings](https://github.com/ZcashFoundation/zinder/blob/
 for trust, proxy, retry, and WebAssembly behavior.
 
 Use [`RemoteChainIndex::sync_compact_blocks`](https://docs.rs/zinder-client/latest/zinder_client/struct.RemoteChainIndex.html#method.sync_compact_blocks)
-to download a wallet's compact-block range. Keep the original start height
-and pass the checkpoint saved with the last applied block. Commit all checkpoint
-fields and their wallet changes in one transaction. If applying changes and saving
-the checkpoint happen separately, restore the durable checkpoint's wallet state
-before resuming. A reorg can give a redelivered height a different hash.
+to download a wallet's compact-block range. Each `SyncedCompactBlock` carries
+the block to apply, the `CompactBlockSyncCheckpoint` to save with it, and the
+opening chain epoch. Pass `None` as the checkpoint on the first call. On later
+calls, keep the original start height and pass the checkpoint saved with the
+last applied block. The SDK does not store checkpoints, so your wallet saves
+them. Commit all checkpoint fields and their wallet changes in one
+transaction. If applying changes and saving the checkpoint happen separately,
+restore the durable checkpoint's wallet state before resuming. A reorg can
+give a redelivered height a different hash.
 
 The SDK refreshes expired pins and retryable interruptions. It verifies the last
 applied hash against the new epoch before continuing. If the block was displaced,
@@ -96,11 +100,54 @@ must share exactly one epoch with the blocks. To inspect the endpoint's per-call
 limit, use `ServerInfo::compact_block_range_limit()`. The SDK also exports
 `BOUNDED_RANGE_MAX_BLOCKS` for endpoints without wide compact-block ranges.
 
+To select pools or scan from the tip downward, pass a `CompactRangeQuery` to
+`scan_compact_blocks`. A start height above the end height scans in descending
+order, and the stream follows that order. `scan_compact_nullifiers` takes the
+same query and streams only the shielded nullifiers, for spend detection. It
+rejects a query that selects the transparent pool.
+
+```no_run
+use tokio_stream::StreamExt as _;
+use zinder_client::{BlockHeight, ChainIndex, CompactPool, CompactRangeQuery, IndexerError};
+
+async fn scan_orchard_downward<T: ChainIndex>(index: &T) -> Result<(), IndexerError> {
+    let snapshot = index.snapshot().await?;
+    let mut query = CompactRangeQuery::new(BlockHeight::new(200), BlockHeight::new(101));
+    query.pools = vec![CompactPool::Orchard];
+    let mut blocks = snapshot.scan_compact_blocks(query).await?;
+    while let Some(block) = blocks.next().await {
+        let block = block?;
+        let _ = block;
+    }
+    Ok(())
+}
+```
+
+A descending or pool-filtered block scan needs a server that advertises
+`wallet.read.compact_block_range_v3`, and a nullifier scan needs
+`wallet.read.compact_nullifier_range_v1`. Without the capability, the remote
+client fails the call with `IndexerError::FailedPrecondition` before it opens
+the scan.
+
 Methods on `ChainIndex` are canonical or wallet-projection reads. Methods on
 `EndpointBackedIndex`, including broadcast, chain events, live mempool reads,
-and server metadata, require a reachable endpoint. `Capability` and
-`ServerInfo::supports` provide exact-match feature discovery before optional
-operations are called.
+the standard fee, and server metadata, require a reachable endpoint. With
+`RemoteChainIndex`, both kinds of call go to the endpoint.
+
+`Capability` and `CapabilityDescriptor::supports` provide exact-match feature
+discovery before optional operations are called. `ServerInfo` implements the
+trait, so import `CapabilityDescriptor` to call `supports` on it:
+
+```no_run
+use zinder_client::{
+    Capability, CapabilityDescriptor, EndpointBackedIndex, IndexerError, RemoteChainIndex,
+};
+
+async fn can_scan_descending(index: &RemoteChainIndex) -> Result<bool, IndexerError> {
+    let server_info = index.server_info().await?;
+    Ok(server_info.supports(Capability::CompactBlockScan))
+}
+```
 
 Zinder keeps account state, trial decryption, keys, signing, proving, and
 wallet recovery policy in the consumer. The SDK supplies chain artifacts,

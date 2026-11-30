@@ -23,16 +23,16 @@ Zinder serves two wallet protocols on separate endpoints. A client speaks one of
 | An explorer or analytics backend | `zinder.v1.explorer.ExplorerQuery`, plus `WalletQuery` | `zinder-explorer` (`--preset explorer`) | 9068 |
 | A Cipherscan frontend | Cipherscan-compatible REST and WebSocket | `zinder-compat-cipherscan` (`--preset explorer`) | 9070 |
 | A server-side wallet | `zinder-client` plus a wallet library such as librustzcash | `zinder-query` | 9102 |
+| A wallet SDK test suite | `DarksideStreamer` plus `CompactTxStreamer` | `zinder dev darkside` | Not in Compose (`127.0.0.1:9067` by default) |
 
-All four client ports (`9067`, `9068`, `9070`, `9102`) are published on host loopback by `deploy/docker-compose.yml` (`zinder-serve` listens on `[::]:9070` with `ZINDER_CIPHERSCAN__LISTEN_ADDR` and `ZINDER_SECURITY__ALLOW_PUBLIC_BIND=true`; set `ZINDER_DEPLOYMENT__PROFILE=explorer` in `zinder.env`, or pass `--preset explorer` on standalone CLI runs, to start Explorer and Cipherscan compat alongside wallet serving). Your operator may publish different ports.
+All four client ports (`9067`, `9068`, `9070`, `9102`) are published on host loopback by `deploy/docker-compose.yml` (`zinder-serve` listens on `[::]:9070` with `ZINDER_CIPHERSCAN__LISTEN_ADDR` and `ZINDER_SECURITY__ALLOW_PUBLIC_BIND=true`; set `ZINDER_DEPLOYMENT__PROFILE=explorer` in `zinder.env`, or pass `--preset explorer` on standalone CLI runs, to start Explorer and Cipherscan compat alongside wallet serving). Your operator may publish different ports. To test a wallet SDK against a scripted in-memory chain with no node, see [Run Darkside in wallet SDK CI](../runbooks/testing.md#run-darkside-in-wallet-sdk-ci).
 
 #### Generate bindings from a pinned release
 
-Pin a Zinder tag whose `zinder-api-docs-<tag>.tar.gz` contains a root
-`buf.yaml`. Record the tag and your generator versions in your build. Download
-the archive and its signed checksum manifest in an empty directory. Replace
-`vX.Y.Z` with your chosen tag. These commands use GitHub CLI, Cosign, and
-`sha256sum`.
+Pin a Zinder tag and record it, with your generator versions, in your build.
+Each release publishes `zinder-api-docs-<tag>.tar.gz`. Download the archive and
+its signed checksum manifest in an empty directory. Replace `vX.Y.Z` with your
+chosen tag. These commands use GitHub CLI, Cosign, and `sha256sum`.
 
 ```bash
 tag=vX.Y.Z
@@ -112,16 +112,7 @@ Regtest is a private chain for local development and exists only on a Zinder you
 
 Use the endpoint that matches both choices. On your own deployment, that is the Compose port from the protocol table. Compose adds 10000 to each port on Testnet and 20000 on Regtest. [Deploying Zinder](../runbooks/deploying.md) starts a deployment beside your own node.
 
-The Zcash Foundation runs these public endpoints, which any client can use:
-
-| Protocol | Mainnet | Testnet |
-| --- | --- | --- |
-| lightwalletd `CompactTxStreamer` | `https://lwd.zfnd.org:443` | `https://testnet.lwd.zfnd.org:443` |
-| Native `WalletQuery`, including `zinder-client` | `https://zinder.zfnd.org:443` | `https://testnet.zinder.zfnd.org:443` |
-
-Give these TLS endpoints to a gRPC client, such as a wallet, `grpcurl`, or `zinder-client`. A browser application needs a gRPC-Web client and an origin enabled by the operator.
-
-On the Foundation's Mainnet endpoints, wallets behind one public IPv4 address share bandwidth, and `GetBlockRangeNullifiers` has burst/rate limits. NGINX admission refusals return trailers-only gRPC `UNAVAILABLE` (14) without a numeric retry delay on current configs. Retry **read** RPCs with exponential backoff (honoring `grpc-retry-pushback-ms` if a response includes it), and **do not automatically retry transaction submission (`SendTransaction` or `BroadcastTransaction`)** without first checking transaction status or idempotency.
+The Zcash Foundation also runs public Mainnet and Testnet endpoints. [Public endpoints](public-endpoints.md) lists the hosts, what each one serves, and how to retry against them.
 
 ## What every client must handle
 
@@ -132,7 +123,7 @@ public `https://` address. WalletQuery can require a trusted TLS client
 certificate. ExplorerQuery can require a shared bearer token, which clients
 send as `authorization: Bearer <token>`. Use an edge proxy for lightwalletd
 client authentication, Explorer client certificates, managed certificate
-issuance, HTTP/3, and per-client limits.
+issuance, HTTP/3, and per-client request-rate limits.
 [Public gRPC TLS](configuration.md#public-grpc-tls), [Exposing over TLS](../runbooks/exposing-over-tls.md).
 
 **Readiness.** A runtime that is not ready rejects new requests with `UNAVAILABLE` and `SERVICE_NOT_READY`. Retry with backoff. A request that fails with `REORG_WINDOW_EXCEEDED` cannot succeed until an operator repairs the indexer; stop creating spends against it. [Readiness](readiness.md) lists the causes.
@@ -140,7 +131,7 @@ issuance, HTTP/3, and per-client limits.
 **Capability discovery.** On connect, call `ServerInfo` and check three things:
 
 1. `network` is exactly `zcash-mainnet`, `zcash-testnet`, or `zcash-regtest`, matching what you expect.
-2. `contract_revision` is at least the revision your client was built for. `zinder-client` requires 8 (v0.26.0 native servers advertise 15).
+2. `contract_revision` is at least the revision your client was built for. `zinder-client` requires 8 or later.
 3. Every capability string your client depends on is present. Strings match exactly. [Capabilities](capabilities.md) lists them.
 
 On `zinder-query`, a method whose capability is absent fails with `FAILED_PRECONDITION` and `ENDPOINT_CAPABILITY_UNAVAILABLE`. On `zinder-explorer`, a method whose backing store or `WalletQuery` endpoint is not configured fails with `FAILED_PRECONDITION` and `DEPENDENCY_NOT_CONFIGURED`. The `node` field describes the node that broadcasts transactions and can change while the server runs, so read it from a fresh `ServerInfo` instead of caching it.
@@ -153,7 +144,7 @@ On `zinder-query`, a method whose capability is absent fails with `FAILED_PRECON
 
 ## Lightwalletd clients
 
-Point the client's server address at the compatibility endpoint. Wallet, light-wallet, and compact-blocks serving support native gRPC reflection v1 and v1alpha. Clients using either version can discover `CompactTxStreamer` and its message types without local proto files. Use `grpcurl` to request server information.
+Point the client's server address at the compatibility endpoint. Wallet, light-wallet, and compact-blocks serving support native gRPC reflection v1 and v1alpha. Clients using either version can discover `CompactTxStreamer` and its message types without local proto files. Behind a proxy that does not forward reflection, `grpcurl` needs local proto files. The Foundation's [public endpoints](public-endpoints.md) do not serve reflection. Use `grpcurl` to request server information.
 
 ```bash
 grpcurl -plaintext -d '{}' 127.0.0.1:9067 \
@@ -206,7 +197,7 @@ grpcurl -plaintext -d '{"start_height": 1, "end_height": 10}' 127.0.0.1:9102 \
   zinder.v1.wallet.WalletQuery/CompactBlocksInRange
 ```
 
-It also serves `grpc.health.v1.Health`, which agrees with `/readyz`; see [gRPC health](readiness.md#grpc-health).
+It also serves `grpc.health.v1.Health`, which agrees with `/readyz`; see [gRPC health](readiness.md#grpc-health). The Foundation's [public endpoints](public-endpoints.md) serve neither reflection nor health.
 
 To generate a client, vendor the `.proto` files from `crates/zinder-proto/proto/` and keep the `zinder/v1/...` layout. The files import nothing outside this set.
 
@@ -228,6 +219,8 @@ Then:
 
 Before a wallet read that requires an advertised extension, the SDK allows up to 10 seconds for capability discovery. A timeout returns `IndexerError::ServiceUnavailable`.
 
+Opening the TCP and TLS connection also has a 10-second limit. The client then sends an HTTP/2 PING every 20 seconds, even when idle, and drops a connection that does not answer within 10 seconds. A half-open connection therefore fails the call instead of hanging, and the next call reconnects. TCP keepalive is set to 60 seconds.
+
 ### Quickstart
 
 This quickstart builds a small program that connects to a native endpoint, confirms the server and its network, and prints the chain tip from one pinned snapshot. You need Rust 1.100 or later and the address of a `zinder-query` endpoint.
@@ -237,7 +230,7 @@ This quickstart builds a small program that connects to a native endpoint, confi
    ```bash
    cargo new zinder-quickstart
    cd zinder-quickstart
-   cargo add 'zinder-client@=0.26.0'
+   cargo add 'zinder-client@=0.32.0'
    cargo add tokio --features macros,rt-multi-thread
    ```
 
@@ -297,13 +290,13 @@ This quickstart builds a small program that connects to a native endpoint, confi
    cargo run -- http://127.0.0.1:19102 testnet
    ```
 
-   The program prints the server identity and three values from one snapshot. This output is from a Mainnet endpoint:
+   The program prints the server identity and three values from one snapshot. The placeholders stand for the server's own values:
 
    ```text
-   zinder-query 0.26.0 on ZcashMainnet, contract revision 15
-   chain epoch 1499
-   visible tip height 3604138
-   settled tip height 3603138
+   zinder-query <version> on ZcashTestnet, contract revision <revision>
+   chain epoch <epoch>
+   visible tip height <visible-tip>
+   settled tip height <settled-tip>
    ```
 
 ### Endpoint and network
@@ -314,7 +307,7 @@ The endpoint and the network are separate arguments, and the client checks that 
 Error: NetworkMismatch { expected: ZcashTestnet, actual: "zcash-mainnet" }
 ```
 
-For a local endpoint, pass the network of your own deployment. For a Foundation endpoint, pass `Network::ZcashMainnet` or `Network::ZcashTestnet` to match the column you took the address from in [Endpoints](#endpoints).
+For a local endpoint, pass the network of your own deployment. For a Foundation endpoint, pass `Network::ZcashMainnet` or `Network::ZcashTestnet` to match the network of the host you took the address from in [Public endpoints](public-endpoints.md).
 
 ### TLS
 
@@ -357,20 +350,65 @@ builds for `wasm32-unknown-unknown` and leaves transport to the caller.
 ### Beyond the quickstart
 
 - `ChainIndex` holds stored reads. `snapshot()` issues a `VisibleTipBlock` RPC to capture one chain epoch and pins every later read through the snapshot to it (`OwnedChainSnapshot` wraps an `Arc` for a cloneable, `'static` view).
-- `compact_blocks_in_range` accepts any range inside retained history. A server that advertises `wallet.read.wide_compact_block_range_v1` streams it in one call and reads settled blocks from later epochs, so a long first sync outlives the roughly 60 seconds a pinned epoch stays readable. Only such a server removes the retention limit. Against an older server, the client sends consecutive calls of at most 1,000 blocks pinned to one epoch, and a sync that runs longer than retention fails when that epoch expires, so a long sync there still needs a snapshot refresh and the resume below. On either server, a range that stops after some blocks because its epoch changed or expired ends with `IndexerError::CompactRangeEpochUnavailable` (`RetryPolicy::RefreshChainEpoch`), which reports the snapshot's settled tip as a settlement cutoff, not as the last block received. A dropped connection ends it with `IndexerError::CompactRangeInterrupted`, which carries the same cutoff; `IndexerError::compact_range_settled_tip` returns it from either error. Keep the received blocks at or below it, discard the ones above it, and read every requested height you did not keep from a new snapshot, as [Resume a range on one branch](../architecture/wallet-data-plane.md#resume-a-range-on-one-branch) describes.
-- Use `RemoteChainIndex::sync_compact_blocks(range, saved_checkpoint)` for a resumable compact-block download. Keep the original start height. The SDK verifies the last applied hash after reopening and provides a checkpoint for any verified rewind. On a broken call, it provides the checkpoint to restore and the failure to surface. Visibility or settlement lag leaves saved progress pending and can be retried with backoff. A displaced applied settlement block returns `CompactBlockSyncBasisChanged`.
+- `compact_blocks_in_range` accepts any range inside retained history.
+  - With `wallet.read.wide_compact_block_range_v1`, the server streams the range in one call and reads settled blocks from later epochs. A long first sync can then outlive the window a pinned epoch stays readable, which is 60 seconds by default and at most 300 ([`query.epoch_pin_retention_seconds`](configuration.md#environment-variables)).
+  - Without that capability, the client sends consecutive calls of at most 1,000 blocks pinned to one epoch. A sync that outlasts the window fails when that epoch expires, so it needs a snapshot refresh and the resume described below.
+  - A range that stops after some blocks because its epoch changed or expired ends with `IndexerError::CompactRangeEpochUnavailable` (`RetryPolicy::RefreshChainEpoch`). A dropped connection ends it with `IndexerError::CompactRangeInterrupted`. Both carry the snapshot's settled tip as a settlement cutoff, not as the last block received, and `IndexerError::compact_range_settled_tip` returns it.
+  - Keep the received blocks at or below the cutoff, discard the ones above it, and read every requested height you did not keep from a new snapshot, as [Resume a range on one branch](../architecture/wallet-data-plane.md#resume-a-range-on-one-branch) describes.
+  - `compact_range_settled_tip` returns `None` when the range ended before its header, so it sent no blocks, and when the server broke the stream contract, including as the cause of a `CompactRangeInterrupted`. After a broken contract, discard the partial range or verify it independently.
+- Use `RemoteChainIndex::sync_compact_blocks(range, saved_checkpoint)` for a resumable compact-block download. Keep the original start height. The SDK verifies the last applied hash after reopening and provides a checkpoint for any verified rewind. On a broken call, it provides the checkpoint to restore and the failure to surface. Visibility or settlement lag leaves saved progress pending and can be retried with backoff. A displaced applied settlement block returns `CompactBlockSyncBasisChanged`. The first call passes `None` as the checkpoint. Each `SyncedCompactBlock` carries the `block`, the `checkpoint` to save, and the opening `chain_epoch`. Save every `CompactBlockSyncCheckpoint` field (`range_start`, `block`, `settled_tip`, `previous_block`, and `range_parent`) in the same wallet transaction that applies the block, because the SDK stores nothing for you.
+- A snapshot also scans and batches at its epoch:
+  - `scan_compact_blocks` and `scan_compact_nullifiers` take a `CompactRangeQuery` with an optional pool filter. A start height above the end height scans in descending order. A descending or pool-filtered block scan needs `wallet.read.compact_block_range_v3`, and a nullifier scan needs `wallet.read.compact_nullifier_range_v1` and shielded pools only. `scan_compact_nullifiers` and `full_blocks_in_range` stay bounded at 1,000 blocks per call.
+  - `transparent_address_balances` and `transparent_addresses_unspent_outputs` take 1 to 256 addresses.
+  - `transparent_outpoint_spend_status` takes any number of outpoints and sends them in requests of at most 1,024, all pinned to the first response's epoch.
 - `ServerInfo::compact_block_range_limit()` returns `BOUNDED_RANGE_MAX_BLOCKS` for bounded endpoints and `None` for wide ranges within retained history and through the visible tip.
-- `EndpointBackedIndex` holds calls that need a live endpoint: `server_info`, broadcast, chain events, and mempool reads. Bound a generic handle as `T: ChainIndex + EndpointBackedIndex` when you need both.
+- Check a capability with `ServerInfo::supports`, a `CapabilityDescriptor` trait method, so import the trait first.
+- `EndpointBackedIndex` holds calls that need a live endpoint: `server_info`, `standard_fee`, broadcast, chain events, and mempool reads. Bound a generic handle as `T: ChainIndex + EndpointBackedIndex` when you need both.
 - Use the [retry policy](error-vocabulary.md#retry-dispositions) on an `IndexerError` to decide how to recover.
 - The client checks the server's streams. A stream that breaks its contract, such as a repeated event cursor or a missing range header, fails with `IndexerError::MalformedResponse`. Reconnect from the last accepted cursor.
 
-To follow the chain, open a `ChainEvents` stream, store the cursor from each event, and resume from it after a disconnect. [Chain events](../architecture/chain-events.md#resume-with-a-cursor) describes the contract. The crate's examples in `crates/zinder-client/examples/`, `observe_transparent_address.rs` and `observe_mempool_to_confirmed.rs`, show the snapshot, subscribe, and reconnect pattern end to end. Run one from a Zinder checkout against a running query endpoint. It takes the endpoint, the network as `zcash-mainnet`, `zcash-testnet`, or `zcash-regtest`, and a transparent address to watch. This command uses the Compose Regtest port. Set `ADDRESS` to your own address first:
+Match on the policy to decide what to do next. `RetryPolicy` is `#[non_exhaustive]`, so keep a fallback arm:
+
+```rust
+use zinder_client::{IndexerError, RetryPolicy};
+
+fn next_step(error: &IndexerError) -> &'static str {
+    match error.retry_policy() {
+        RetryPolicy::RetryWithBackoff => "wait, then retry the read",
+        RetryPolicy::RefreshChainEpoch => "take a new snapshot and restart the operation",
+        RetryPolicy::RefreshMempoolSnapshot => "read a new mempool snapshot, then resubscribe",
+        RetryPolicy::RestartFromEarliestRetained => "rebuild from the earliest retained event",
+        RetryPolicy::RewindLocalState => "roll back wallet state, then resume the sync",
+        RetryPolicy::OperatorActionRequired | RetryPolicy::ClientError => "stop and report",
+        _ => "report an unrecognized policy",
+    }
+}
+```
+
+To follow the chain, open a `ChainEvents` stream, store the cursor from each event, and resume from it after a disconnect. [Chain events](../architecture/chain-events.md#resume-with-a-cursor) describes the contract. Save the cursor bytes with the state the event updated, and pass them back when you reconnect:
+
+```rust
+use zinder_client::{ChainEventCursor, EndpointBackedIndex, EventStreamStart};
+
+// While applying an event, save its cursor with your state:
+let saved: Vec<u8> = event.cursor.as_bytes().to_vec();
+
+// After a restart or disconnect, resume strictly after that event:
+let start = EventStreamStart::AfterCursor(ChainEventCursor::from_bytes(saved));
+let mut events = index.chain_events(start).await?;
+```
+
+To read the mempool, call `mempool_snapshot` with a `MempoolSnapshotRequest` and pass each page's `next_cursor` as `from_cursor` in the next request until it is `None`. Every page of one walk carries the same `events_resume_cursor`. Pass it to `mempool_events` as `EventStreamStart::AfterCursor` to receive `MempoolEvent::Added`, `Invalidated`, and `Mined`. When it is `None`, subscribe from `EventStreamStart::EarliestRetained`. Mempool events can arrive more than once, so apply them idempotently. An expired cursor returns `RetryPolicy::RefreshMempoolSnapshot`: discard partial pages and start again from a new snapshot.
+
+The crate's examples in `crates/zinder-client/examples/`, `observe_transparent_address.rs` and `observe_mempool_to_confirmed.rs`, show the snapshot, subscribe, and reconnect pattern end to end. They reconnect with backoff but keep no cursor, so every reconnect or restart starts again from a new snapshot. Run one from a Zinder checkout against a running query endpoint. It takes the endpoint, the network as `zcash-mainnet`, `zcash-testnet`, or `zcash-regtest`, and a transparent address to watch. This command uses the Compose Regtest port. Set `ADDRESS` to your own address first:
 
 ```bash
 ADDRESS='your-transparent-address'
 cargo run -p zinder-client --example observe_transparent_address -- \
     http://127.0.0.1:29102 zcash-regtest "$ADDRESS"
 ```
+
+Run `observe_mempool_to_confirmed` the same way, with the same three arguments.
 
 ## Explorer and analytics backends
 

@@ -103,7 +103,7 @@ Bearer tokens are read from files. Configuration output, such as `--print-config
 
 ### Runtime image
 
-The unified release image (`ghcr.io/zcashfoundation/zinder`) runs the `zinder` binary as UID and GID 10001 on a digest-pinned `gcr.io/distroless/cc-debian12:nonroot` base (`ENTRYPOINT ["/usr/local/bin/zinder"]`, default `CMD ["serve"]`). The image has no shell, package manager, or HTTP client; health checks invoke `/usr/local/bin/zinder healthcheck`. [ADR-0022](../adrs/0022-release-artifacts.md) records why.
+The unified release image (`ghcr.io/zcashfoundation/zinder`) runs the `zinder` binary as UID and GID 10001 on a digest-pinned `gcr.io/distroless/cc-debian12:nonroot` base (`ENTRYPOINT ["/usr/local/bin/zinder"]`, default `CMD ["serve"]`). The image has no shell, package manager, or HTTP client, so the image `HEALTHCHECK` and orchestrator probes run `/usr/local/bin/zinder healthcheck` ([Container healthcheck](../reference/readiness.md#container-healthcheck)). [ADR-0022](../adrs/0022-release-artifacts.md) records why the image is distroless.
 
 The Zebra and Zakura images also run as UID 10001 and write the node's RPC cookie with mode 0600, so a Zinder container that mounts the cookie reads it directly. The reference Compose file (`deploy/docker-compose.yml`) requires the node to run as UID 10001, and its `state-init` service gives the data volume to UID 10001 on every start. In an orchestrator other than Compose, give mounted volumes to UID 10001 yourself, for example with Kubernetes `fsGroup: 10001` as in `deploy/kubernetes/statefulset.yaml`.
 
@@ -122,7 +122,7 @@ Node failures, ingest outages shorter than the serving staleness ceiling, and or
 
 ### Restore by rebuilding
 
-With no verified backup or snapshot, rebuild from the node on empty storage and cut traffic over once readers report ready; see [Deploying Zinder](../runbooks/deploying.md) for measured Mainnet sync times.
+With no verified backup or snapshot, rebuild from the node on empty storage and cut traffic over once readers report ready; see [Initial sync](../runbooks/initial-sync.md).
 
 ### Restore from a private backup
 

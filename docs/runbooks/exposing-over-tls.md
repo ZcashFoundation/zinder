@@ -2,8 +2,8 @@
 
 Zinder can terminate TLS on its lightwalletd-compatible, `WalletQuery`,
 and `ExplorerQuery` gRPC listeners. Use an edge proxy for managed certificate
-issuance, HTTP/3, and per-client limits. Keep ops, control, and observability
-ports private. [Security boundary](../architecture/service-operations.md#security-boundary).
+issuance, HTTP/3, and per-client request-rate limits. Keep ops, control, and
+observability ports private. [Security boundary](../architecture/service-operations.md#security-boundary).
 
 ## Choose a certificate trusted by wallets
 
@@ -91,14 +91,16 @@ This Caddy example terminates TLS on port `443`, checks `/readyz` for each new
 call, and forwards h2c to a plaintext Zinder listener on host loopback. It
 replaces `X-Zinder-Client-Address` so Zinder can apply its receive limits per
 client connection. Keep built-in TLS disabled for the backends in this example.
-For the hosted NGINX edge design, see
-[#245](https://github.com/ZcashFoundation/zinder/issues/245).
+
+The shipped template covers the lightwalletd `CompactTxStreamer` listener only.
+[Expose the native endpoint too](#expose-the-native-endpoint-too) adds a site
+block for `WalletQuery` or `ExplorerQuery`.
 
 ### Prerequisites
 
 - All `/readyz` endpoints return `200` ([Initial sync](initial-sync.md)) on the host loopback ports in [Processes and canonical ports](deploying.md#what-you-deploy).
 - A public DNS name (`A` and optional `AAAA` records) pointing to the Caddy host, and a [wallet-trusted certificate](#choose-a-certificate-trusted-by-wallets) for that exact name.
-- Caddy on the Zinder host (tested with Caddy 2.11.9) and `grpcurl` on an external host. For QUIC connection migration, use a Caddy build with quic-go 0.50.0 or later. [quic-go server-side path validation](https://github.com/quic-go/quic-go/releases/tag/v0.50.0).
+- Caddy 2 on the Zinder host and `grpcurl` on an external host. For QUIC connection migration, use a Caddy build with quic-go 0.50.0 or later. [quic-go server-side path validation](https://github.com/quic-go/quic-go/releases/tag/v0.50.0).
 - Inbound TCP `443` for HTTP/2 and UDP `443` for HTTP/3 through the host firewall and any network firewall, port forward, or container port mapping in front of Caddy. Keep all other Zinder ports closed externally.
 
 ### Configure Caddy
@@ -131,7 +133,7 @@ replacing it.
 
 The template explicitly sets `protocols h1 h2 h3`. Caddy advertises HTTP/3 on responses over HTTP/2 with an `Alt-Svc` header containing `h3=":443"`. Clients that fall back to HTTP/2 can reach the endpoint over TCP `443` when UDP is blocked. Native gRPC clients that use HTTP/2 continue to negotiate `h2`. [HTTP/3 discovery](https://www.rfc-editor.org/rfc/rfc9114#section-3.1).
 
-An active HTTP/3 stream can survive a network change when the client initiates QUIC connection migration and Caddy can validate and switch to the new path. That path must reach the same Caddy instance. Loopback testing covered a change of client IP and port. Physical handoffs between Wi-Fi and cellular remain unverified. [QUIC connection migration](https://www.rfc-editor.org/rfc/rfc9000#section-9).
+An active HTTP/3 stream can survive a network change when the client initiates QUIC connection migration and Caddy can validate and switch to the new path. That path must reach the same Caddy instance. [QUIC connection migration](https://www.rfc-editor.org/rfc/rfc9000#section-9).
 
 ## Allow client pings through the proxy
 
@@ -180,7 +182,7 @@ Caddy checks `HEAD /readyz` once per new gRPC call (16 pooled connections, leavi
 
 ## Add access control and rate limits
 
-Before announcing a public endpoint, configure client authentication and rate limits on new connections and requests in Caddy or your edge gateway. Allow one new TLS connection per wallet every 10 seconds, with headroom for short retry bursts. If you set a concurrent-connection cap, allow at least 17 connections per syncing wallet during parallel range sync. Treat per-source-IP caps as a backstop sized for many wallets, because Tor exits, NATs, and onion service loopback addresses can carry connections for many wallets. See [ADR-0007, decision 10](../adrs/0007-node-failure-recovery-and-transport-policy.md#decision).
+The shipped Caddyfile sets no client authentication and no rate limits. Before announcing a public endpoint, configure both in Caddy or your edge gateway, covering new connections and requests. Zinder's own [range admission](../reference/configuration.md#wallet-block-range-admission) limits only block-range calls for each client. Allow one new TLS connection per wallet every 10 seconds, with headroom for short retry bursts. If you set a concurrent-connection cap, allow at least 17 connections per syncing wallet during parallel range sync. Treat per-source-IP caps as a backstop sized for many wallets, because Tor exits, NATs, and onion service loopback addresses can carry connections for many wallets. See [ADR-0007, decision 10](../adrs/0007-node-failure-recovery-and-transport-policy.md#decision).
 
 <a id="enable-browser-wallets"></a>
 
@@ -215,11 +217,9 @@ To expose `WalletQuery` or `ExplorerQuery` (with `ZINDER_DEPLOYMENT__PROFILE=exp
 
 ## Verify TLS negotiation
 
-In a loopback TLS 1.3 test with OpenSSL 3.5.5 offering the hybrid group first,
-the built-in listener (rustls 0.23.46 with `ring`) negotiated `X25519`. The
-supplied Caddy template on Caddy 2.11.9 negotiated `X25519MLKEM768`. Both
-negotiated ALPN `h2`. The built-in listener's classical fallback is compatible
-with zingolib. Caddy's selection depends on the deployed TLS stack and settings.
+The built-in listener uses rustls with the `ring` provider and negotiates a
+classical group such as `X25519`, which zingolib accepts. Caddy's selection
+depends on its TLS stack and settings.
 
 Check the group selected by your endpoint:
 
@@ -231,11 +231,6 @@ openssl s_client -connect lightwalletd.example.org:443 \
 
 Read the group in the `Negotiated TLS1.3 group`, `Peer Temp Key`, or
 `Server Temp Key` field, depending on the OpenSSL version and group.
-
-A loopback test with Zinder's tonic 0.14.9 and `assume_http2(true)` completed
-a unary health RPC on the built-in TLS listener. That listener dispatches
-HTTP/2 only when ALPN negotiates `h2`. The test used Zinder's tonic version.
-zcash-devtool resolves tonic 0.14.6 at commit `9311181c2f5f`. [zcash-devtool lockfile](https://github.com/zcash/zcash-devtool/blob/9311181c2f5f/Cargo.lock#L6884-L6885).
 
 ## Verify from outside
 

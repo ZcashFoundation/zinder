@@ -14,8 +14,10 @@ Conventions:
 - Labels are closed sets. A label never carries a path, address, hash,
   transaction ID, error text, or user input.
 - `service` and `network` labels appear only on `zinder_build_info` and the
-  `zinder_readiness_*` and `zinder_materialized_view_identity_info` series.
-  Your scrape configuration supplies the target identity for the rest.
+  `zinder_readiness_*` and `zinder_materialized_view_identity_info` series, and
+  `network` alone also appears on `zinder_supervisor_ready` and
+  `zinder_supervisor_role_ready`. Your scrape configuration supplies the target
+  identity for the rest.
 - A histogram whose name ends in `_duration_seconds` exports Prometheus
   buckets, as do
   `zinder_grpc_request_receive_slots_held_at_admission` and the wallet RPC
@@ -38,7 +40,7 @@ both the reference Compose Prometheus and the local
 | `ZinderTargetDown` | A configured target fails scrapes for 30 seconds. | Check the process, listener, and scrape path. |
 | `ZinderTargetMissing` | An expected target has no current scrape series for 30 seconds. | Check discovery, role, and instance against the topology's inventory. |
 | `ZinderServiceNotReady` | `zinder_readiness_state` reports a refusing cause for 1 minute. | The runtime refuses traffic. Read its `/readyz`. |
-| `ZinderReadinessWarning` | `cursor_at_risk` for 5 minutes. | A chain-event consumer is close to losing its cursor. |
+| `ZinderReadinessWarning` | `cursor_at_risk` for 5 minutes. | A materialized-view cursor has stalled long enough that canonical event retention may expire it. Check the materializer. |
 | `ZinderServingPairStale` | `serving_pair_stale` for 1 minute. | A reader serves an older attested chain view and stops when the staleness ceiling passes. |
 | `ZinderDependencyDegraded` | `zinder_readiness_dependency_state` reports a refusing cause, other than a writer halt, for 2 minutes. | A reader stays ready, but its broadcasts or mempool calls fail. |
 | `ZinderServedChainStale` | `zinder_readiness_served_epoch_age_seconds` is above 1,800 for 5 minutes, outside Regtest. | The served chain stopped advancing. Wallets build transactions that expire. |
@@ -47,8 +49,15 @@ both the reference Compose Prometheus and the local
 | `ZinderWalletQueryP95High` | p95 of `zinder_query_request_duration_seconds` is above 250 ms for 5 minutes. | Wallet reads are slow. |
 | `ZinderRocksDbCompactionPressure` | Pending compaction bytes are above 256 MiB for 5 minutes. | Compaction falls behind writes. |
 | `ZinderRocksDbCompactionRunningTooLong` | More than four compactions run for 15 minutes. | Compaction is saturated. |
+| `ZinderRocksDbWriteStopped` | `rocksdb.is-write-stopped` is above 0 for 1 minute. | A store stopped accepting writes. Check the compaction backlog, the WAL limit, and disk health. |
 | `ZinderStoreWalGrowth` | A store's WAL is above 75% of its limit for 5 minutes. | Flushes stall. See [Bulk catch-up resource tuning](../runbooks/bulk-catchup-resource-tuning.md). |
 | `ZinderStartupOpenStorageSlow` | p95 of the `open_storage` startup phase is above 60 seconds. | Opening storage is slow, usually from WAL replay or disk contention. |
+| `ZinderCanonicalStoreDamaged` | `zinder_ingest_tree_state_verification_mismatches_total` or `zinder_ingest_tree_state_densification_strides_total{outcome="integrity_failure"}` is above 0 for 30 seconds. | The canonical store is damaged. Rebuild it. |
+| `ZinderIngestOnFallbackNode` | `zinder_ingest_node_endpoint_active{position="0"}` is 0 for 5 minutes. | Ingest runs on a fallback node and stays there until that node fails or ingest restarts. |
+| `ZinderIngestMemoryPressureHigh` | `zinder_ingest_memory_pressure_ratio` is above 0.85 for 5 minutes. | Ingest anonymous memory is close to its cgroup memory limit. |
+| `ZinderCompatBlockRangeRefusals` | `zinder_compat_block_range_stream_refusals_total` grows for 2 minutes. | Compatibility refuses block-range streams. Check `compat.max_concurrent_block_range_streams` and your proxy's per-client limits. |
+| `ZinderForwardedReadRefusals` | `zinder_forwarded_read_refusals_total` grows for 2 minutes. | Reads forwarded to the node are refused. Check `forwarded_read_max_concurrent` and the node's JSON-RPC capacity. |
+| `ZinderWalletRpcReadinessRefusals` | `zinder_wallet_rpc_readiness_refusals_total` grows for 2 minutes. | The readiness gate refuses wallet RPCs. The `surface` and `method` labels say which. |
 
 The **Scrape Targets** panel reads `zinder:target_scrape_status`. Each
 expected target has a value of 1 (up), 0 (down), or −1 (missing). A stale series or a last
@@ -68,17 +77,11 @@ outage. Watch the dependency gauge and the served-chain age. See
 
 Other signals that need attention when they keep rising:
 
-- `zinder_ingest_node_endpoint_active{position="0"} == 0`: ingest runs on a
-  fallback node and stays there until that node fails or ingest restarts.
-- `zinder_ingest_tree_state_verification_mismatches_total` or
-  `zinder_ingest_tree_state_densification_strides_total{outcome="integrity_failure"}`
-  above 0: the canonical store is damaged. Rebuild it.
 - `zinder_query_tree_state_replay_refusals_total`: wallets request old tree
   states faster than the host can rebuild them.
 - `zinder_query_broadcast_budget_refusals_total`: clients send many large
   transactions, or a slow node holds broadcasts until they time out.
-- `zinder_compat_block_range_stream_refusals_total`, or
-  `zinder_compat_block_range_slot_wait_duration_seconds{outcome="admitted"}`
+- `zinder_compat_block_range_slot_wait_duration_seconds{outcome="admitted"}`
   samples near 10 seconds: wallets wait for a block-range stream slot. Raise
   `compat.max_concurrent_block_range_streams` if memory allows, or limit
   streams per client at your proxy.
@@ -116,8 +119,8 @@ Other signals that need attention when they keep rising:
 | `zinder_process_rss_anon_bytes` | gauge | | Anonymous resident bytes at scrape time from Linux `RssAnon`. |
 | `zinder_build_info` | gauge | `service`, `version`, `git_commit`, `network` | Always 1. Identifies the build. |
 | `zinder_readiness_state` | gauge | `service`, `network`, `cause` | 1 for the current [readiness cause](readiness.md#readiness-causes), 0 for the others. |
-| `zinder_readiness_dependency_state` | gauge | `service`, `network`, `input`, `cause` | 1 for each dependency's current cause. Includes a writer halt read through a dependency. |
-| `zinder_readiness_node_failure_class` | gauge | `service`, `network`, `class` | 1 for the failure class of a current `node_unavailable` cause. |
+| `zinder_readiness_dependency_state` | gauge | `service`, `network`, `input`, `cause` | 1 for each dependency's current cause. Includes a writer halt read through a dependency. `input` is `node_source`, `ingest_control`, or `materialized_view_catchup`. |
+| `zinder_readiness_node_failure_class` | gauge | `service`, `network`, `class` | 1 for the failure class of a current `node_unavailable` cause. `class` is a [node failure class](../architecture/node-source-boundary.md#errors). |
 | `zinder_readiness_sync_lag_blocks` | gauge | `service`, `network` | `lag_blocks` of a current `syncing` cause, otherwise 0. |
 | `zinder_readiness_replica_lag_chain_epochs` | gauge | `service`, `network` | Lag of a current `replica_lagging` or `serving_pair_stale` cause, otherwise 0. |
 | `zinder_readiness_served_epoch_age_seconds` | gauge | `service`, `network` | Wallet-serving readers: seconds since the writer committed the served chain state. |
@@ -129,11 +132,13 @@ Other signals that need attention when they keep rising:
 Process gauges use scrape target labels. An unavailable kernel field is absent.
 A process that starts and exits between scrapes needs lifecycle event evidence.
 For the single-volume image use the ingest cgroup series once per container.
-Ingest's existing `zinder_ingest_process_rss_*` series also sample its own process.
+Ingest's `zinder_ingest_process_rss_*` series also sample its own process.
 
 Besides these series, the projector exports only its
 [wallet build stages](#zinder-projector). Its wallet store exports no
-`zinder_store_*` metrics.
+`zinder_store_*` metrics. `zinder-compat-cipherscan` exports only the series in
+this table, on its operational endpoint (`127.0.0.1:9108` when it runs
+standalone).
 
 ## zinder-ingest
 
@@ -587,8 +592,10 @@ fence and warn only when recovery switches to a constrained reader.
 
 On Linux, constrained handles request release of the pages that one-pass
 scans consumed: cold verification, admission scans, and multi-block canonical
-replay. Those scans release payload pages and keep segment indexes cached. Served range reads keep their pages. The ratio compares file lengths with the full budget. Use cgroup memory and
-disk I/O metrics to observe actual residency and reclaim. See
+replay. Those scans release payload pages and keep segment indexes cached.
+Served range reads keep their pages. The ratio
+compares file lengths with the full budget. Use cgroup memory and disk I/O
+metrics to observe actual residency and reclaim. See
 [ADR-0005](../adrs/0005-bounded-process-memory.md) for the policy and
 [Size your host](../runbooks/deploying.md#step-3-size-your-host) for serving limits.
 
@@ -702,7 +709,8 @@ Each log event carries an `event` field and a tracing target such as
 bounded values only: heights, epochs, sequence numbers, durations, and labels.
 Events that name a node endpoint use its `position`, and events that carry an
 endpoint URL, such as a node's or another Zinder runtime's, redact its user
-information and query.
+information and query. The table below lists a selection of these events, not
+the full set.
 
 | Event | Runtime | Meaning |
 | --- | --- | --- |
@@ -739,6 +747,7 @@ information and query.
 | `compat_started` | compatibility | Startup, with its stream limits. |
 | `compat_block_range_ended_by_reorg` | compatibility | A block-range stream ended at a reorg. |
 | `compat_block_range_continued_at_newer_epoch` | compatibility | Debug level: a stream continued across a publication. |
+| `block_range_wait_timeout_under_cgroup_memory_pressure` | compatibility | A block-range request timed out waiting for a stream slot while the cgroup used at least 80% of its memory limit. It logs at most once every 30 seconds, with the cgroup's current memory, limit, and file cache. See [Public high-concurrency Mainnet endpoint](../runbooks/deploying.md#public-high-concurrency-mainnet-endpoint). |
 | `compact_serving_refresh_failed` | compatibility | Compact-blocks mode refresh failed. |
 | `ops_endpoint_started` | all | The operational endpoint is listening. |
 

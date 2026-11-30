@@ -26,50 +26,74 @@ When a page needs a reusable chain fact that the native APIs cannot supply, the 
 
 ## How failures reach Cipherscan
 
-`zinder-explorer` serves the canonical-backed explorer methods (`BlockProductionSeries`, `BlockProductionInTimeRange`, `BlockTransactions`, `CommitmentRootSearch`, `DisplacedBlockHistory`, and `DisplacedBlockDetail`), plus `intrinsic_value_balances` and `explorer.transaction.history_v2` once its canonical secondary and view coverage match the canonical tip ([Explorer plane](explorer-plane.md)). `PaidFeeDistribution`, `ValuePoolBalanceHistory`, and `MempoolEventCounts` remain unadvertised. When a route's required capability is unadvertised or the canonical/view coverage is not ready yet, it responds in one of three ways:
+`zinder-explorer` serves the canonical-backed explorer methods (`BlockProductionSeries`, `BlockProductionInTimeRange`, `BlockTransactions`, `CommitmentRootSearch`, `DisplacedBlockHistory`, and `DisplacedBlockDetail`), plus `intrinsic_value_balances` and `explorer.transaction.history_v2` once its canonical secondary and view coverage match the canonical tip ([Explorer plane](explorer-plane.md)). `PaidFeeDistribution`, `ValuePoolBalanceHistory`, and `MempoolEventCounts` are not advertised. Routes that call `ValuePoolSummary` without checking a capability first, such as `/api/supply`, `/api/supply/transparent-breakdown`, `/api/network/stats`, and `/api/migration/overview`, answer 502 `upstream_error` against `zinder-query`, because it does not serve chain value pools ([Explorer capabilities](../reference/capabilities.md#explorer-capabilities)). When a route's required capability is unadvertised or the canonical/view coverage is not ready yet, it responds in one of three ways:
 
 - If the adapter calls the method directly, a native `FAILED_PRECONDITION` becomes HTTP 502 with code `upstream_error`.
 - If the adapter checks the capability first, it returns HTTP 503 with code `upstream_field_unavailable`.
 - If a weaker native source exists, the route answers HTTP 200 with `degraded: true` and an `unavailable` list.
 
+A route whose data belongs to a sidecar answers with `degraded: true` and an `unavailable` list that names the missing source, in one of three shapes:
+
+- HTTP 503 with `success: false`, for labels, cross-chain analytics, name lookup, Crosslink consensus and finalizer data, fork-monitor reports, and uncle reports.
+- HTTP 200 with empty, zero, or null placeholders. This covers mining ranking, hashrate share, miner behavior, and the ZODL leaderboard; peers, nodes, and node history; chain size history; privacy risks, linkage edges, batch risks, clusters, graph, patterns, and recommended swap amounts; uncle nodes; name events; and Crosslink divergence history and bootstrap information.
+- HTTP 404 with `success: false`, for shield batch-pattern lookups (`/api/privacy/shield/:txid/batch`).
+
 ## Coverage matrix
 
-Status is what each route family does against the current Explorer runtime when both the materialized-view store and the canonical secondary are open. Any `/api/*` route not listed returns 404 with a "not implemented" error.
+Status is what each route family does against the current Explorer runtime when both the materialized-view store and the canonical secondary are open. Routes are GET unless marked otherwise. Any `/api/*` route not listed returns 404 with a "not implemented" error.
 
 | Routes | Status | Native source |
 | --- | --- | --- |
 | `/api/info`, `/api/blockchain-info`, `/api/network/health` | Works | `VisibleTipBlock`, `ServerInfo`, readiness |
 | `/api/blocks`, `/api/blocks/list`, `/api/network/blocks/recent`, `/api/block/:heightOrHash` | Works (`BlockDetail` / `BlockTransactions` / `DisplacedBlockDetail` for orphaned hashes) | `BlockProductionSeries`, `BlockTransactions`, `DisplacedBlockDetail` |
-| `/api/tx/:txid`, `/api/tx/:txid/raw`, `/api/tx/raw/batch`, `/api/tx/:txid/verbose` | Works for retained bytes. Verbose decoding is degraded. Output `spent` is `null` while the spend view does not cover the response epoch | `TransactionDetail`, `WalletQuery.Transaction` |
-| `/api/tx/broadcast` | Works | `WalletQuery.BroadcastTransaction` |
-| `/api/transactions/list`, `/api/tx/shielded`, `/api/scan/orchard` | Works once transaction history covers the canonical tip (`explorer.transaction.history_v2`) | `TransactionHistory` |
-| `/api/search/anchor/:root` | Works, including retained displaced matches since archive activation | `CommitmentRootSearch` |
+| `/api/tx/:txid`, `/api/tx/:txid/raw`, `/api/tx/raw/batch` (POST), `/api/tx/:txid/verbose` | Works for retained bytes. Verbose decoding is degraded. Output `spent` is `null` while the spend view does not cover the response epoch | `TransactionDetail`, `WalletQuery.Transaction` |
+| `/api/tx/broadcast` (POST) | Works | `WalletQuery.BroadcastTransaction` |
+| `/api/transactions/list`, `/api/tx/shielded` | Works once transaction history covers the canonical tip (`explorer.transaction.history_v2`) | `TransactionHistory` |
+| `/api/scan/orchard` (POST) | Works under the same condition. Answers 503 with code `candidate_scan_unavailable` when transaction-history coverage does not include the requested range, such as a range above the indexed tip, when the range exceeds the bounded scan, or when a candidate lacks retained raw bytes | `TransactionHistory`, `WalletQuery.Transaction` |
+| `/api/search/anchor/:root` | Works, including retained displaced matches | `CommitmentRootSearch` |
 | `/api/mempool`, `/api/mempool/tx/:txid` | Works | `MempoolSnapshot`, `TransactionDetail` |
-| Root WebSocket | Works (`mempool_tx`, `mempool_removed`, and `new_block` frames) | `WalletQuery.ChainEvents`, `WalletQuery.MempoolEvents`, `BlockProductionSeries` |
-| `/api/address/:address`, `/api/rich-list`, `/api/supply/transparent-breakdown` | Works | `TransparentAddressActivity`, `TransparentAddressRanking` |
-| `/api/labels`, `/api/label/:address` | Degraded: needs a label sidecar | None |
-| `/api/supply` | Requires a wallet endpoint that serves chain value pools | `ValuePoolSummary` |
+| Root WebSocket | Works (`mempool_tx`, `mempool_removed`, `new_block`, and `privacy_stats` frames). See [Realtime WebSocket](#realtime-websocket) | `WalletQuery.ChainEvents`, `WalletQuery.MempoolEvents`, `BlockProductionSeries` |
+| `/api/address/:address`, `/api/rich-list` | Works | `TransparentAddressActivity`, `TransparentAddressRanking` |
+| `/api/labels`, `/api/label/:address` | Unavailable: needs a label sidecar | None |
+| `/api/supply`, `/api/supply/transparent-breakdown` | Requires a wallet endpoint that serves chain value pools. Against `zinder-query` alone it answers 502 `upstream_error` | `ValuePoolSummary`, `TransparentAddressRanking` |
 | `/api/circulating-supply`, `/api/network/halving` | Works | Visible tip height and local consensus rules |
 | `/api/network/emission`, `/api/pools/overview`, `/api/network/pool-history` | 503 while the Explorer omits `explorer.value_pool.balance_history_v1` | `ValuePoolSummary`, `ValuePoolBalanceHistory` |
-| `/api/network/stats` | Works | `BlockProductionSeries` |
+| `/api/network/stats` | Needs chain value pools: 502 `upstream_error` against `zinder-query` | `ValuePoolSummary`, `BlockProductionSeries` |
 | `/api/network/fees` | Works | `FeeSummary` |
 | `/api/network/fee-distribution` | Degraded to conventional fees, because `PaidFeeDistribution` is never advertised | `ConventionalFeeDistribution` |
 | `/api/shielded/list`, `/api/pools/flows` | Works | `ValuePoolFlowHistory`, `ValuePoolFlowSummary` |
 | `/api/mining/rewards`, `/api/network/mining-metrics` | Works | `BlockProductionSeries` |
 | `/api/mining/pool-distribution` | Works once block production time view has coverage | `BlockProductionInTimeRange` |
 | `/api/mining/pool-ranking`, `/api/mining/hashrate-share`, `/api/mining/miner-behavior`, `/api/mining/zodl-leaderboard` | Degraded: needs a sidecar | None |
-| `/api/network/protocol-stats`, `/api/stats/shielded-count`, `/api/stats/shielded-daily`, `/api/analytics/usage-clock`, `/api/privacy-stats`, `/api/analytics/anonymity-set`, `/api/analytics/shielding-distribution` | Works once the underlying views have coverage | `TransactionComponentSummary`, `BlockActivityDistribution`, value-pool methods |
+| `/api/network/protocol-stats`, `/api/stats/shielded-count`, `/api/stats/shielded-daily`, `/api/analytics/usage-clock`, `/api/analytics/anonymity-set`, `/api/analytics/shielding-distribution` | Works once the underlying views have coverage | `TransactionComponentSummary`, `BlockActivityDistribution`, value-pool methods |
 | `/api/blend-check`, `/api/blend-check/split`, `/api/privacy/common-amounts`, `/api/tx/:txid/linkability` | Works once coverage is complete. Results are heuristics, not identity or safety claims | Value-pool flow summaries, `TransactionDetail` |
-| Other `/api/privacy/*` graph, cluster, and risk routes | Degraded: needs a sidecar | None |
+| `/api/privacy-stats` | Needs chain value pools, then works once the underlying views have coverage: 502 `upstream_error` against `zinder-query` | `ValuePoolSummary`, `ValuePoolBalanceHistory`, `TransactionComponentSummary` |
+| Other `/api/privacy/*` routes: risks, linkage edges, batch risks, clusters, graph, patterns, and `/api/privacy/recommended-swap-amounts` | Degraded: needs a sidecar | None |
+| `/api/privacy/shield/:txid/batch` | 404 with `degraded: true`: batch-pattern detection needs a sidecar | None |
 | `/api/pools/turnstile` | 503 "rebuilding" response, as Cipherscan returns | None |
 | `/api/price`, `/api/price/at` | Works through the configured price provider | None |
-| `/api/crosschain/*`, `/api/name/*` | Unavailable: needs a sidecar | None |
+| `/api/crosschain/*`, `/api/name/:name` | Unavailable: needs a sidecar | None |
+| `/api/name/:name/events` | Degraded: empty history | None |
 | `/api/uncles/stats`, `/api/uncles/forks` | Degraded: observed reorgs without explicit external uncle counts | `ChainReorgHistory` |
 | `/api/uncles`, `/api/uncle/:hash` | Works | `DisplacedBlockHistory`, `DisplacedBlockDetail` |
-| `/api/uncle/report`, `/api/uncles/nodes`, `/api/network/peers`, `/api/network/nodes*`, `/api/crosslink/*`, `/api/finalizers*` | Degraded or unavailable: needs crawler, fork-monitor, or Crosslink data | None |
-| `/api/migration/*` | Supply audit works. Migration analytics work once transaction history covers canonical tip with intrinsic value balances | `ValuePoolSummary`, `TransactionHistory` |
+| `/api/crosslink/block-hash/:height` | Works. Answers 404 when the height has no canonical block | `WalletQuery.BlockIdBySelector` |
+| `/api/crosslink/fork-monitor`, `/api/crosslink/fork-monitor/check` (POST) | Degraded: canonical hashes only, with no external comparison | `WalletQuery.BlockIdBySelector` |
+| `/api/crosslink/divergence-history`, `/api/crosslink/bootstrap-info`, `/api/uncles/nodes`, `/api/network/peers`, `/api/network/nodes*`, `/api/network/node-history` | Degraded: needs crawler, fork-monitor, or Crosslink data | None |
+| `/api/uncle/report` (POST), `/api/crosslink/fork-monitor/report` (POST), `/api/crosslink/fork-monitor/report/:node` (DELETE), `/api/crosslink`, other `/api/crosslink/*`, `/api/finalizers*`, `/api/finalizer/:pubkey*` | Unavailable: needs a registry, fork-monitor, or Crosslink consensus sidecar | None |
+| `/api/migration/overview` | Needs chain value pools: 502 `upstream_error` against `zinder-query` | `ValuePoolSummary`, `TransactionHistory` |
+| `/api/migration/cohorts`, `/api/migration/denominations` | Works once transaction history covers the canonical tip with intrinsic value balances | `TransactionHistory` |
 | `/api/lightwalletd/scan` | 404: not implemented. Compact-block scans belong to `zinder-compat-lightwalletd` | None |
 | `/api/network/chain-size-history` | Degraded: needs operational telemetry | None |
+
+## Realtime WebSocket
+
+The root WebSocket is live only. A new connection receives frames from the moment it connects and gets no replay of earlier blocks or mempool events.
+
+- `new_block` follows each committed range. After a reorg, the adapter sends `new_block` for the replacement range only and sends no frame that removes the displaced blocks.
+- `privacy_stats` follows each committed range when the privacy statistics route can answer. Against `zinder-query` alone it is skipped.
+- `mempool_tx` and `mempool_removed` follow the wallet mempool event stream. A removal frame carries the reason, `mined` or `invalidated`.
+
+The adapter closes a connection with code 1013 when the client takes more than 5 seconds to accept a frame or falls behind the event buffer, and when the adapter loses its event source. It closes with code 1001 when the adapter shuts down.
 
 ## Consensus economics
 
@@ -83,6 +107,6 @@ It takes them from the `zebra-chain` release Zinder is built with. Mainnet and T
 ## Rules for changing the adapter
 
 1. Cipherscan route names and presentation stop at the adapter. Native contracts carry only chain facts, freshness, coverage, and absence.
-2. A response that cannot prove its data exposes the capability, coverage, or unavailable state. It never invents rows, zeroes, finality, prices, labels, or risk conclusions.
+2. A response that cannot prove its data exposes the capability, coverage, or unavailable state. It never invents rows, zeroes, finality, prices, labels, or risk conclusions. A sidecar placeholder is not invention: it is empty, zero, or null, and it carries `degraded: true` and an `unavailable` list.
 3. A reusable durable fact belongs in a Zinder view, with reorg and restart semantics. A product-only join stays in the adapter or a sidecar.
 4. Sidecar and unavailable rows are deliberate scope boundaries. A new Cipherscan route does not by itself justify new Zinder storage or a product-specific native API.

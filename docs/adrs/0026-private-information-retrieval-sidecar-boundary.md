@@ -16,7 +16,7 @@ protocol. [#708](https://github.com/ZcashFoundation/zinder/issues/708).
    `zinder-query`, `zinder-compat-lightwalletd`, and `zinder-ingest` carry
    zero PIR serving state, lattice or RLWE cryptography, or GPU runtimes.
    The exporter stays outside `zinder-materialized-views`, whose closed
-   registry contains ingest-owned Explorer views
+   registry contains Explorer views owned by `zinder-materializer`
    ([ADR-0020](0020-materialized-views.md)).
 2. **Consume published sealed segments.** The exporter reads published
    immutable Schema v2 segments through the pool in
@@ -58,7 +58,7 @@ protocol. [#708](https://github.com/ZcashFoundation/zinder/issues/708).
 - **Embed PIR in a Zinder serving role.** It would make every deployment
   carry scheme-specific compute and serving state.
 - **Add PIR shards as an Explorer materialized view.** This would couple
-  sidecar datasets to the canonical writer's replay, recovery, and schema
+  sidecar datasets to the materializer's replay, recovery, and schema
   admission.
 - **Export live-tail or mempool records.** Their changing membership would
   require a different freshness and replacement contract.

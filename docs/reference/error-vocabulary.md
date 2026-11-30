@@ -50,7 +50,7 @@ Each reason has one retry disposition:
 | --- | --- |
 | `RetryAfterBackoff` | A dependency is temporarily unavailable, or the resource may appear after a later commit. Retry with exponential backoff. |
 | `NonRetryable` | The same request fails until the request or the deployment changes. |
-| `Retryable` | Safe to retry without backoff. No reason uses it today. |
+| `Retryable` | Safe to retry without backoff. |
 
 The Rust client maps each error to a `RetryPolicy`, which is more specific
 than the wire disposition:
@@ -139,7 +139,7 @@ with a `type` and `subject`.
 | `CHAIN_EPOCH_PIN_UNAVAILABLE` | The pinned epoch is no longer retained. `ExplorerQuery` methods whose pin the wallet reader resolves return it for the same pins. `BlockTransactions` and the block-production methods return `EXPLORER_PRECONDITION_UNSATISFIED` instead ([Explorer epoch pins](../architecture/explorer-plane.md#epoch-pins)). A `TransparentAddressUnspentOutputs` or `FullBlocksInRange` stream can also end with it after sending items, when its serving pair is released or replaced; discard the partial result and read again at a newer epoch. A `CompactNullifiersInRange` stream ends with it after sending items when its epoch leaves retention; it sent only blocks of its header epoch, so resume it from the header's settled tip. A `CompactBlocksInRange` stream ends with it after sending items only when blocks above its header's settled tip changed, and its metadata then repeats that settled tip as `settled_tip_height` and `settled_tip_hash`. For either range, the settled tip is a settlement cutoff, not the last block sent: keep the sent blocks at or below it, discard the sent blocks above it, and read every requested height you did not keep at a newer epoch, as [Resume a range on one branch](../architecture/wallet-data-plane.md#resume-a-range-on-one-branch) describes. `zinder-client` reports a range that ends this way as `IndexerError::CompactRangeEpochUnavailable`. Client policy: `RefreshChainEpoch`. |
 | `SCHEMA_MISMATCH` | The store's schema does not match the running binary. |
 | `SCHEMA_TOO_NEW` | A newer Zinder wrote the store. Rolling back is unsafe. |
-| `REORG_WINDOW_EXCEEDED` | A reorg went deeper than the reorg window, and the writer is parked until an operator reconciles it. Native query also sends it as the last item of open `ChainEvents` and `MempoolEvents` streams. Metadata: `readiness_cause`, `replacement_depth_blocks`, `reorg_window_blocks`, `covered_depth_blocks`. |
+| `REORG_WINDOW_EXCEEDED` | A reorg went deeper than the reorg window, and the writer is parked until an operator reconciles it. Native query also sends it as the last item of open `ChainEvents` and `MempoolEvents` streams. Metadata: `readiness_cause`, `replacement_depth_blocks`, `reorg_window_blocks`, and `covered_depth_blocks` when known. |
 | `CHAIN_EPOCH_CONFLICT` | The writer and a reader disagree about a chain epoch. |
 | `CHAIN_EPOCH_NETWORK_MISMATCH` | The store belongs to a different network. |
 | `MATERIALIZED_VIEW_UNAVAILABLE` | A required wallet projection or explorer view is not configured. Violation subject: the capability. |
