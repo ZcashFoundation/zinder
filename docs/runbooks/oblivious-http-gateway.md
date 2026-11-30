@@ -91,14 +91,14 @@ Some methods have timers of their own there. `SendTransaction` keeps the
 and transparent-address methods get 80 seconds for their first answer. Zinder
 honors the `grpc-timeout` the gateway forwards from the wallet.
 
-- The profile sets `ZINDER_COMPAT__FORWARDED_READ_WAIT_MS=8000`. A forwarded
-  read that finds every node-call slot taken is refused with `UNAVAILABLE`
-  before the gateway's deadline.
-- A [`GetTransaction`](../reference/lightwalletd-compatibility.md#gettransaction)
-  that misses the canonical chain asks the writer's mempool and can wait 15
-  seconds for it. That wait is not configurable. Behind a gateway, a stalled
-  lookup ends at the gateway's deadline instead of with Zinder's
-  `UNAVAILABLE`.
+- The listener gives each unary method up to 9 seconds to start its
+  response, as [RPC wait budgets](../reference/lightwalletd-compatibility.md#rpc-wait-budgets)
+  describes. A call that runs out of that time, such as a stalled
+  `GetTransaction` mempool lookup, returns `UNAVAILABLE` with retry pushback
+  before the gateway's 10-second deadline.
+- The profile pins `ZINDER_COMPAT__FORWARDED_READ_WAIT_MS` at its 8,000 ms
+  default. A forwarded read that finds every node-call slot taken is refused
+  with `UNAVAILABLE` inside the unary budget.
 - A block-range request sends its response headers within the 3-second tip
   wait plus the 10-second stream-slot wait, inside the 20-second bound.
   Whether a dense 10,000-block Mainnet range ends within 80 seconds is
@@ -138,7 +138,9 @@ the heavy ones among them: a quarter by default, and 4 in the fixture. Heavy
 calls are ranges above 100 blocks, `GetTransaction`, and transparent-address
 and subtree queries. Shorter ranges use the general share. Hedged reads add
 at most twice `LWD_HEDGE_MAX_INFLIGHT` (16 at most) calls. Add the limits of
-every gateway process that reaches one Zinder reader.
+every gateway process that reaches one Zinder reader. To spread a gateway
+over several readers, follow
+[Several readers behind the ZODL OHTTP gateway](../architecture/service-operations.md#several-readers-behind-the-zodl-ohttp-gateway).
 
 | Gateway calls | Zinder limit | Fit with defaults |
 | --- | --- | --- |
