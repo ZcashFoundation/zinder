@@ -7,9 +7,9 @@ use zinder_core::{
 use zinder_proto::compat::lightwalletd::{
     self, compact_tx_streamer_client::CompactTxStreamerClient,
 };
-use zinder_testkit::ChainFixture;
+use zinder_testkit::{CanonicalBaseline, CanonicalWriterFixture, ChainFixture};
 
-use super::fixture::{CompatListener, scanner_activations, serve};
+use super::fixture::{CompatListener, scanner_activations, serve_store};
 use crate::integration::lightwalletd_grpc::tip_wait::published_query::PublishedQuery;
 
 const TIP: u32 = 130;
@@ -50,8 +50,15 @@ async fn hash_addressed_reads_never_describe_a_different_block_after_a_reorg() -
     let common_hash = hash_at(&original, FIRST_DISPLACED_HEIGHT - 1)?;
     assert_eq!(common_hash, hash_at(&reorged, FIRST_DISPLACED_HEIGHT - 1)?);
 
-    let original_served = serve(&original, &activations, TIP, 105)?;
-    let reorged_served = serve(&reorged, &activations, TIP, 105)?;
+    // The reorg is applied to the store that held the displaced block, so a
+    // stale hash index in the store would survive it.
+    let mut writer = CanonicalWriterFixture::publish(
+        &CanonicalBaseline::new(&original).with_settled_tip(BlockHeight::new(105)),
+        &activations,
+    )?;
+    let original_served = serve_store(writer.serving_store_fixture()?)?;
+    writer.replace_live_blocks(&reorged, BlockHeight::new(FIRST_DISPLACED_HEIGHT))?;
+    let reorged_served = serve_store(writer.into_serving_store_fixture()?)?;
     let published = PublishedQuery::new(original_served.query.clone());
     let listener = CompatListener::start(published.clone()).await?;
     let mut client = listener.client().await?;

@@ -208,6 +208,7 @@ fn read_varint(bytes: &mut &[u8]) -> eyre::Result<u64> {
             .split_first()
             .ok_or_else(|| eyre!("varint truncated"))?;
         *bytes = rest;
+        ensure!(shift < 63 || byte <= 1, "varint overflows 64 bits");
         accumulated |= u64::from(byte & 0x7f) << shift;
         if byte & 0x80 == 0 {
             return Ok(accumulated);
@@ -252,11 +253,16 @@ fn skip_fixed(bytes: &mut &[u8], width: usize) -> eyre::Result<()> {
     Ok(())
 }
 
+/// Depth of the Sapling, Orchard, and Ironwood note commitment trees.
+const TREE_DEPTH: u8 = 32;
+
 /// Number of note commitments in a legacy `z_gettreestate` `finalState`.
 ///
 /// This is the serialization librustzcash reads as a `CommitmentTree`: an
 /// optional left leaf, an optional right leaf, and a list of optional parent
-/// hashes where parent `i` stands for `2^(i + 1)` completed leaves.
+/// hashes where parent `i` stands for `2^(i + 1)` completed leaves. The shape
+/// must be one a depth-32 tree produces: a right leaf needs a left leaf,
+/// parents need a left leaf, and there are at most 31.
 pub(super) fn legacy_tree_size(final_state: &[u8]) -> eyre::Result<u64> {
     fn optional_node(bytes: &mut &[u8]) -> eyre::Result<bool> {
         let (&flag, rest) = bytes
@@ -276,12 +282,22 @@ pub(super) fn legacy_tree_size(final_state: &[u8]) -> eyre::Result<u64> {
     }
 
     let mut bytes = final_state;
-    let mut size = u64::from(optional_node(&mut bytes)?);
-    size += u64::from(optional_node(&mut bytes)?);
+    let has_left = optional_node(&mut bytes)?;
+    let has_right = optional_node(&mut bytes)?;
+    ensure!(has_left || !has_right, "a right leaf needs a left leaf");
+    let mut size = u64::from(has_left) + u64::from(has_right);
     let (&parent_count, rest) = bytes
         .split_first()
         .ok_or_else(|| eyre!("tree truncated before its parent list"))?;
-    ensure!(parent_count < 0xfd, "parent list needs a wide compact size");
+    ensure!(
+        parent_count < TREE_DEPTH,
+        "a depth-{TREE_DEPTH} tree has at most {} parents, got {parent_count}",
+        TREE_DEPTH - 1
+    );
+    ensure!(
+        parent_count == 0 || has_left,
+        "parents exist only beside a left leaf"
+    );
     bytes = rest;
     for parent_index in 0..u32::from(parent_count) {
         if optional_node(&mut bytes)? {
@@ -290,4 +306,45 @@ pub(super) fn legacy_tree_size(final_state: &[u8]) -> eyre::Result<u64> {
     }
     ensure!(bytes.is_empty(), "tree has trailing bytes");
     Ok(size)
+}
+
+/// Payloads of every length-delimited field `number` at the top level of a
+/// message, in wire order.
+pub(super) fn length_delimited_fields(mut bytes: &[u8], number: u32) -> eyre::Result<Vec<&[u8]>> {
+    let mut payloads = Vec::new();
+    while !bytes.is_empty() {
+        let (field, wire_type) = read_tag(&mut bytes)?;
+        if field == number {
+            ensure!(wire_type == 2, "field {number} is not length-delimited");
+            payloads.push(read_length_delimited(&mut bytes)?);
+        } else {
+            skip_field(&mut bytes, wire_type)?;
+        }
+    }
+    Ok(payloads)
+}
+
+/// The value of the varint field `number` at the top level of a message, or
+/// zero when absent, as proto3 reads it.
+pub(super) fn varint_field(mut bytes: &[u8], number: u32) -> eyre::Result<u64> {
+    let mut found = 0;
+    while !bytes.is_empty() {
+        let (field, wire_type) = read_tag(&mut bytes)?;
+        if field == number {
+            ensure!(wire_type == 0, "field {number} is not a varint");
+            found = read_varint(&mut bytes)?;
+        } else {
+            skip_field(&mut bytes, wire_type)?;
+        }
+    }
+    Ok(found)
+}
+
+/// The payload of the one length-delimited field `number` of a message.
+pub(super) fn only_field(bytes: &[u8], number: u32) -> eyre::Result<&[u8]> {
+    let mut payloads = length_delimited_fields(bytes, number)?;
+    match (payloads.pop(), payloads.is_empty()) {
+        (Some(payload), true) => Ok(payload),
+        _ => bail!("field {number} must appear exactly once"),
+    }
 }

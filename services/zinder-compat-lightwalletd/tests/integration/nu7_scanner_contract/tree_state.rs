@@ -18,9 +18,12 @@ use super::{
 /// They cover a stored checkpoint (100, 200, and the tip), the blocks on either
 /// side of one (99 and 101, 199 and 201), a height between sparse checkpoints
 /// (150), the last settled block and the first live-tail block (190 and 191),
-/// and each pool's activation boundary.
-const PROBE_HEIGHTS: [u32; 18] = [
-    19, 20, 21, 59, 60, 61, 99, 100, 101, 150, 189, 190, 191, 199, 200, 201, 204, TIP_HEIGHT,
+/// the end of a wallet's first 64-block prefetch chunk (63, 64, and 65, as
+/// `zinder-bench`'s Slipstream model reads them), and each pool's activation
+/// boundary.
+const PROBE_HEIGHTS: [u32; 21] = [
+    19, 20, 21, 59, 60, 61, 63, 64, 65, 99, 100, 101, 150, 189, 190, 191, 199, 200, 201, 204,
+    TIP_HEIGHT,
 ];
 
 /// The serialized empty commitment tree: no left leaf, no right leaf, and no
@@ -214,7 +217,7 @@ async fn tree_state_plus_next_block_commitments_equal_chain_metadata_across_nu6_
     let mut client = listener.client().await?;
 
     let heights = [
-        18, 19, 20, 58, 59, 60, 61, 62, 98, 99, 100, 101, 102, 150, 189, 190, 199, 200, 204,
+        18, 19, 20, 58, 59, 60, 61, 62, 63, 64, 98, 99, 100, 101, 102, 150, 189, 190, 199, 200, 204,
     ];
     let mut crossed_ironwood_notes = false;
     for height in heights {
@@ -233,6 +236,8 @@ async fn tree_state_plus_next_block_commitments_equal_chain_metadata_across_nu6_
         let [next_block] = blocks.as_slice() else {
             return Err(eyre!("expected one block at {next_height}"));
         };
+        assert_eq!(next_block.height, u64::from(next_height));
+        assert_eq!(tree_state.height, u64::from(height));
         let metadata = next_block
             .chain_metadata
             .ok_or_else(|| eyre!("block {next_height} carries no chainMetadata"))?;

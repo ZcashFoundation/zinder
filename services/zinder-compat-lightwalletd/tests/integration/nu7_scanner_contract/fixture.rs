@@ -5,7 +5,7 @@ use tokio::task::JoinHandle;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::{Channel, Server};
 use zinder_compat_lightwalletd::LightwalletdGrpcAdapter;
-use zinder_core::{BlockHeight, Network, NetworkUpgradeActivations};
+use zinder_core::{BlockHeight, CompactBlockArtifact, Network, NetworkUpgradeActivations};
 use zinder_proto::compat::lightwalletd::{
     self, compact_tx_streamer_client::CompactTxStreamerClient,
 };
@@ -53,23 +53,64 @@ pub(super) fn scanner_activations() -> eyre::Result<NetworkUpgradeActivations> {
     )?)
 }
 
+/// Pool tag in [`distinct_nullifier`] for Orchard actions.
+pub(super) const ORCHARD_NULLIFIER_TAG: u8 = 2;
+/// Pool tag in [`distinct_nullifier`] for Ironwood actions.
+pub(super) const IRONWOOD_NULLIFIER_TAG: u8 = 3;
+
+/// The nullifier the fixture gives action `index` of `pool_tag` at `height`,
+/// so a response that moves or zeroes a nullifier differs from it.
+pub(super) fn distinct_nullifier(height: u32, pool_tag: u8, index: u8) -> [u8; 32] {
+    let mut nullifier = [0x5c; 32];
+    nullifier[..4].copy_from_slice(&height.to_le_bytes());
+    nullifier[4] = pool_tag;
+    nullifier[5] = index;
+    nullifier
+}
+
 /// A regtest chain of `tip_height` blocks whose compact blocks carry note
-/// commitments in every active pool.
+/// commitments in every active pool and distinct nullifiers.
 pub(super) fn scanner_chain(
     activations: &NetworkUpgradeActivations,
     tip_height: u32,
 ) -> eyre::Result<ChainFixture> {
-    with_note_commitments(
+    let annotated = with_note_commitments(
         &ChainFixture::new(Network::ZcashRegtest).extend_blocks(tip_height),
         activations,
-    )
+    )?;
+    let mut chain = annotated.clone();
+    for artifact in annotated.compact_block_artifacts() {
+        let mut parts = artifact.into_parts();
+        let height = parts.block_id.height.value();
+        for transaction in &mut parts.transactions {
+            for (tag, actions) in [
+                (ORCHARD_NULLIFIER_TAG, &mut transaction.data.orchard_actions),
+                (
+                    IRONWOOD_NULLIFIER_TAG,
+                    &mut transaction.data.ironwood_actions,
+                ),
+            ] {
+                for (index, action) in (0_u8..).zip(actions.iter_mut()) {
+                    action.nullifier = distinct_nullifier(height, tag, index);
+                }
+            }
+        }
+        chain = chain.with_compact_block_artifact(CompactBlockArtifact::new(
+            parts.block_id,
+            parts.previous_block_hash,
+            parts.time,
+            parts.transactions,
+            parts.chain_metadata,
+        )?);
+    }
+    Ok(chain)
 }
 
 /// A production serving pair over a fixture chain.
 ///
-/// Blocks at or below the settled height are served from settled segments
-/// (the direct-frame path). Blocks above it are served from the live tail (the
-/// artifact path).
+/// Blocks at or below the settled height are served from settled rows, which
+/// seal into a segment only every 4,096 blocks, and blocks above it from the
+/// live tail.
 pub(super) struct ServedChain {
     pub(super) query: WalletServingQuery<()>,
     _store: WalletServingStoreFixture,
@@ -93,8 +134,13 @@ pub(super) fn serve_baseline(
     baseline: &CanonicalBaseline<'_>,
     activations: &NetworkUpgradeActivations,
 ) -> eyre::Result<ServedChain> {
-    let mut store =
-        CanonicalWriterFixture::publish(baseline, activations)?.into_serving_store_fixture()?;
+    serve_store(
+        CanonicalWriterFixture::publish(baseline, activations)?.into_serving_store_fixture()?,
+    )
+}
+
+/// Opens the serving readers of a published store.
+pub(super) fn serve_store(mut store: WalletServingStoreFixture) -> eyre::Result<ServedChain> {
     let (canonical, wallet) = store.take_readers()?;
     let pair = Arc::new(WalletServingReadPair::new(
         Arc::new(RocksDbCanonicalReader::new(canonical)?),
