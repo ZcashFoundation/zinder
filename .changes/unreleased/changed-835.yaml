@@ -1,7 +1,0 @@
-kind: changed
-body: A projector configuration that still sets `storage.canonical_path`, `storage.canonical_secondary_path`, or the matching `ZINDER_STORAGE__CANONICAL_PATH` and `ZINDER_STORAGE__CANONICAL_SECONDARY_PATH` variables now fails with an error that names the replacement, `storage.path` or `storage.secondary_path`. Upgrading from v0.28.x or earlier still requires this rename; see the Renamed keys section of the configuration reference.
-time: 2026-11-30T02:13:46.181697088Z
-custom:
-    Bump: patch
-    PR: "835"
-    Upgrade: compatible

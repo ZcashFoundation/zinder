@@ -1,7 +1,0 @@
-kind: fixed
-body: Wallet-serving GetSubtreeRoots streams continue across appends after their opening epoch retires when the opening tip stays on the best chain.
-time: 2026-11-30T09:31:29.01571987Z
-custom:
-    Bump: patch
-    PR: "916"
-    Upgrade: compatible

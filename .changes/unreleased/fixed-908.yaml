@@ -1,7 +1,0 @@
-kind: fixed
-body: Lightwalletd unary calls have a nine-second response budget and honor shorter client deadlines with retryable UNAVAILABLE responses. Forwarded reads wait for a slot for eight seconds by default, and GetTransaction waits up to eight seconds for a mempool lookup.
-time: 2026-11-30T08:48:09.218122977Z
-custom:
-    Bump: patch
-    PR: "908"
-    Upgrade: compatible

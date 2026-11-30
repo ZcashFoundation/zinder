@@ -1,7 +1,0 @@
-kind: fixed
-body: The lightwalletd listener now admits up to 16 open block-range calls per client by default, including calls waiting to start. This gives wallets room to prefetch on one connection or restore over parallel connections that share an IP-based quota.
-time: 2026-11-30T08:36:37Z
-custom:
-    Bump: patch
-    PR: "906"
-    Upgrade: compatible
