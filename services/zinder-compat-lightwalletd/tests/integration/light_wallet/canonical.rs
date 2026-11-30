@@ -30,12 +30,13 @@ use zinder_query::{
     WalletServingPairSlot, WalletServingQuery, WalletServingReadPair, WalletServingReadiness,
 };
 use zinder_runtime::{Readiness, ReadinessCause, ReadinessInput, ReadinessState};
-use zinder_source::{NodeAuth, ZebraJsonRpcSource};
+use zinder_source::{NodeAuth, ZebraJsonRpcSource, parse_transaction_public_facts};
 use zinder_store::RawBlobRetention;
 use zinder_testkit::{
-    ChainFixture, FixtureTransactionRows, IngestControlFixture, JsonRpcTestServer, RpcReply,
-    WalletServingStoreFixture, commitment_tree_checkpoints, method,
-    sample_regtest_upgrade_activations, with_note_commitments,
+    ChainFixture, FixtureTransactionRows, IngestControlFixture, JsonRpcTestServer, P2pkhSpendArgs,
+    RpcReply, TransparentTestKey, WalletServingStoreFixture, commitment_tree_checkpoints,
+    local_network_from_activations, method, sample_regtest_upgrade_activations,
+    with_note_commitments,
 };
 
 use super::Fixture;
@@ -741,18 +742,22 @@ async fn retained_mined_and_ingest_pending_transactions_survive_a_stopped_node()
 #[tokio::test]
 async fn get_transaction_follows_a_broadcast_and_mining_on_a_lagging_reader() -> Result<()> {
     let schedule = super::one_upgrade_per_height()?;
-    let activation = schedule
-        .activations()
-        .iter()
+    let nu7_height = 110;
+    let mut upgrades = schedule.activations().to_vec();
+    let nu7 = upgrades
+        .iter_mut()
         .find(|upgrade| upgrade.name == "NU7")
         .ok_or_else(|| eyre!("fixture must activate NU7"))?;
-    let nu7_height = activation.activation_height.value();
+    nu7.activation_height = BlockHeight::new(nu7_height);
+    let schedule = zinder_core::NetworkUpgradeActivations::new(Network::ZcashRegtest, upgrades)?;
     let mined_height = BlockHeight::new(nu7_height + 1);
     let chain = ChainFixture::new(Network::ZcashRegtest)
         .extend_blocks(nu7_height + 1)
         .with_raw_blob_retention(RawBlobRetention::All);
-    let id = TransactionId::from_bytes([0x67; 32]);
-    let raw = send().into_inner().data;
+    let raw = nu7_fixture_transaction(&schedule, mined_height)?;
+    let facts = parse_transaction_public_facts(&raw, Some(mined_height), &schedule)?;
+    assert_eq!(facts.version, zinder_core::TransactionVersion::V6);
+    let id = facts.transaction_id;
     let mined_block = chain
         .block_at(mined_height)
         .ok_or_else(|| eyre!("missing mining block"))?;
@@ -787,7 +792,7 @@ async fn get_transaction_follows_a_broadcast_and_mining_on_a_lagging_reader() ->
         id,
     )?;
     readers
-        .send_and_observe_pending(&control, id, pending_epoch, &raw)
+        .send_and_observe_pending(&control, &facts, pending_epoch, &raw)
         .await?;
 
     drop(readers.reader_slot.publish(pending_reader));
@@ -810,10 +815,69 @@ async fn get_transaction_follows_a_broadcast_and_mining_on_a_lagging_reader() ->
         TransactionAbsence::at_epoch(mined_epoch, true).into_status("not in the mempool"),
     ));
 
-    let mined =
-        lookup_after_publication(&readers.receiver, &readers.reader_slot, mined_reader, id).await?;
+    let mined = lookup_after_publication(&readers.receiver, &readers.reader_slot, mined_reader, id)
+        .await??;
     assert_eq!(mined.height, u64::from(mined_height.value()));
     assert_eq!(mined.data, raw);
+    control.shutdown().await
+}
+
+fn nu7_fixture_transaction(
+    schedule: &zinder_core::NetworkUpgradeActivations,
+    mined_height: BlockHeight,
+) -> Result<Vec<u8>> {
+    let key = TransparentTestKey::from_seed_with_local_network(
+        &[0x67; 32],
+        local_network_from_activations(schedule),
+    )?;
+    Ok(key.build_p2pkh_spend(&P2pkhSpendArgs {
+        coinbase_txid_be: [0x12; 32],
+        coinbase_vout: 0,
+        coinbase_value_zats: 500_000,
+        recipient: &key.scratch_recipient_address(1),
+        target_height: mined_height.value(),
+    })?)
+}
+
+#[tokio::test]
+async fn get_transaction_proves_absence_after_the_reader_publishes_the_writer_epoch() -> Result<()>
+{
+    let schedule = super::one_upgrade_per_height()?;
+    let chain = ChainFixture::new(Network::ZcashRegtest)
+        .extend_blocks(2)
+        .with_raw_blob_retention(RawBlobRetention::All);
+    let mut writer = super::CanonicalWriterFixture::publish(
+        &super::CanonicalBaseline::new(&chain).through(BlockHeight::new(1)),
+        &schedule,
+    )?;
+    let (_lagged_store, lagged_reader) = transaction_reader(&mut writer)?;
+    writer.append_live_block(&chain)?;
+    let (_current_store, current_reader) = transaction_reader(&mut writer)?;
+    let control = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
+    let writer_epoch = current_reader.chain_epoch();
+    control.set_mempool_transaction_error(Some(
+        TransactionAbsence::at_epoch(writer_epoch, true).into_status("not in the mempool"),
+    ));
+    let absent_id = TransactionId::from_bytes([0x68; 32]);
+    let readers = transaction_readers(
+        &schedule,
+        current_reader.clone(),
+        lagged_reader,
+        &control,
+        absent_id,
+    )?;
+    let absent = lookup_after_publication(
+        &readers.receiver,
+        &readers.reader_slot,
+        current_reader,
+        absent_id,
+    )
+    .await?;
+    let status = absent
+        .err()
+        .ok_or_else(|| eyre!("an absent transaction must miss"))?;
+    assert_eq!(status.code(), Code::NotFound);
+    assert!(!status.metadata().contains_key("grpc-retry-pushback-ms"));
     control.shutdown().await
 }
 
@@ -837,16 +901,22 @@ impl TransactionReaders {
     async fn send_and_observe_pending(
         &self,
         control: &IngestControlFixture,
-        id: TransactionId,
+        facts: &zinder_core::TransactionPublicFacts,
         epoch: zinder_core::ChainEpoch,
         raw: &[u8],
     ) -> Result<()> {
-        let sent = self.sender.send_transaction(send()).await?.into_inner();
+        let request = Request::new(lightwalletd::RawTransaction {
+            data: raw.to_vec(),
+            height: 0,
+        });
+        let sent = self.sender.send_transaction(request).await?.into_inner();
         assert_eq!(sent.error_code, 0);
-        assert_eq!(self.node.requests_for("sendrawtransaction")?.len(), 1);
+        let requests = self.node.requests_for("sendrawtransaction")?;
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].params[0], json!(hex::encode(raw)));
         let pending = MempoolEntry::new(
-            id,
-            None,
+            facts.transaction_id,
+            facts.auth_digest,
             RawTransactionBytes::new(raw.to_vec()),
             CompactTransactionData::default(),
             MempoolObservation {
@@ -857,7 +927,7 @@ impl TransactionReaders {
         control.set_mempool_entries(&[pending]);
         let pending = self
             .receiver
-            .get_transaction(transaction(id))
+            .get_transaction(transaction(facts.transaction_id))
             .await?
             .into_inner();
         assert_eq!(pending.height, 0);
@@ -918,7 +988,7 @@ async fn lookup_after_publication(
     slot: &super::CanonicalReaderSlot,
     reader: Arc<RocksDbCanonicalReader>,
     id: TransactionId,
-) -> Result<lightwalletd::RawTransaction> {
+) -> Result<std::result::Result<lightwalletd::RawTransaction, Status>> {
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let metrics = recorder.handle();
     let mut lookup = adapter.get_transaction(transaction(id));
@@ -935,13 +1005,13 @@ async fn lookup_after_publication(
         }) => seen?,
     }
     drop(slot.publish(reader));
-    let mined = lookup.await?.into_inner();
+    let reply = lookup.await.map(tonic::Response::into_inner);
     assert!(
         !metrics
             .render()
             .contains("zinder_compat_get_transaction_epoch_miss_total")
     );
-    Ok(mined)
+    Ok(reply)
 }
 
 #[tokio::test]

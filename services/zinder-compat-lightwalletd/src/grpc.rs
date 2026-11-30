@@ -424,7 +424,7 @@ impl<QueryApi: Sync> LightwalletdGrpcAdapter<QueryApi> {
         recover: impl FnOnce(ChainEpochId) -> Recovery,
     ) -> Result<lightwalletd::RawTransaction, Status>
     where
-        Recovery: Future<Output = Result<Option<lightwalletd::RawTransaction>, Status>>,
+        Recovery: Future<Output = Result<Option<CanonicalTransactionRead>, Status>>,
     {
         let Some(mempool_surface) = self.mempool_surface.as_ref() else {
             return Err(canonical_miss.into_status());
@@ -440,35 +440,20 @@ impl<QueryApi: Sync> LightwalletdGrpcAdapter<QueryApi> {
             ))
         })?
         .map_err(status_from_mempool_surface_error)?;
-        match (lookup, canonical_miss) {
-            (MempoolTransactionLookup::Pending(entry), _) => Ok(mempool_raw_transaction(&entry)),
-            (
-                MempoolTransactionLookup::Absent { chain_epoch_id },
-                CanonicalTransactionMiss::NotInChain { at_epoch_id },
-            ) if chain_epoch_id == at_epoch_id => {
-                Err(CanonicalTransactionMiss::NotInChain { at_epoch_id }.into_status())
-            }
-            (
-                MempoolTransactionLookup::Absent { chain_epoch_id },
-                CanonicalTransactionMiss::NotInChain { at_epoch_id },
-            ) => {
-                if chain_epoch_id > at_epoch_id
-                    && let Some(transaction) = recover(chain_epoch_id).await?
-                {
-                    return Ok(transaction);
-                }
-                metrics::counter!("zinder_compat_get_transaction_epoch_miss_total").increment(1);
-                Err(RetryPushback::Backoff.apply(Status::unavailable(format!(
-                    "the live mempool answered at chain epoch {}, and this reader searched at epoch {}. Please retry with a fresh snapshot",
-                    chain_epoch_id.value(),
-                    at_epoch_id.value(),
-                ))))
-            }
-            (
-                MempoolTransactionLookup::Absent { .. },
-                CanonicalTransactionMiss::BelowHistoryFloor(history_floor),
-            ) => Err(history_floor),
+        let writer_epoch = match lookup {
+            MempoolTransactionLookup::Pending(entry) => return Ok(mempool_raw_transaction(&entry)),
+            MempoolTransactionLookup::Absent { chain_epoch_id } => chain_epoch_id,
+        };
+        let mut miss = canonical_miss;
+        if matches!(miss, CanonicalTransactionMiss::NotInChain { at_epoch_id } if writer_epoch > at_epoch_id)
+            && let Some(reread) = recover(writer_epoch).await?
+        {
+            miss = match reread {
+                CanonicalTransactionRead::Found(transaction) => return Ok(transaction),
+                CanonicalTransactionRead::Missing(miss) => miss,
+            };
         }
+        Err(miss.after_mempool_miss(writer_epoch))
     }
 
     async fn recover_transaction<Reads: CompactBlockReads>(
@@ -477,7 +462,7 @@ impl<QueryApi: Sync> LightwalletdGrpcAdapter<QueryApi> {
         writer_epoch: ChainEpochId,
         request_deadline: TokioInstant,
         reread: impl Future<Output = Result<CanonicalTransactionRead, Status>>,
-    ) -> Result<Option<lightwalletd::RawTransaction>, Status> {
+    ) -> Result<Option<CanonicalTransactionRead>, Status> {
         let max_wait = self
             .block_methods
             .tip_wait()
@@ -497,10 +482,7 @@ impl<QueryApi: Sync> LightwalletdGrpcAdapter<QueryApi> {
             {
                 return Ok(None);
             }
-            match reread.await? {
-                CanonicalTransactionRead::Found(transaction) => Ok(Some(transaction)),
-                CanonicalTransactionRead::Missing(_) => Ok(None),
-            }
+            reread.await.map(Some)
         })
         .await
         .unwrap_or(Ok(None))
@@ -3047,6 +3029,20 @@ enum CanonicalTransactionMiss {
 }
 
 impl CanonicalTransactionMiss {
+    fn after_mempool_miss(self, writer_epoch: ChainEpochId) -> Status {
+        if let Self::NotInChain { at_epoch_id } = self
+            && at_epoch_id != writer_epoch
+        {
+            metrics::counter!("zinder_compat_get_transaction_epoch_miss_total").increment(1);
+            return RetryPushback::Backoff.apply(Status::unavailable(format!(
+                "the live mempool answered at chain epoch {}, and this reader searched at epoch {}. Please retry with a fresh snapshot",
+                writer_epoch.value(),
+                at_epoch_id.value(),
+            )));
+        }
+        self.into_status()
+    }
+
     fn into_status(self) -> Status {
         match self {
             Self::NotInChain { .. } => {

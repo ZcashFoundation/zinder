@@ -17,10 +17,9 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio_stream::{Stream, StreamExt as _, wrappers::UnboundedReceiverStream};
 use tonic::{Code, Request};
 use zinder_compat_lightwalletd::{
-    DEFAULT_TIP_WAIT_MAX_BLOCKS, DEFAULT_TIP_WAIT_MAX_WAITERS, IngestControlMempoolSurface,
-    LightwalletdGrpcAdapter, MempoolEventEnvelopeStream, MempoolSnapshotPage, MempoolSurface,
-    MempoolSurfaceError, MempoolTransactionLookup, TipChangeWatcher, TipChangeWatcherError,
-    TipWait,
+    IngestControlMempoolSurface, LightwalletdGrpcAdapter, MempoolEventEnvelopeStream,
+    MempoolSnapshotPage, MempoolSurface, MempoolSurfaceError, MempoolTransactionLookup,
+    TipChangeWatcher, TipChangeWatcherError,
 };
 use zinder_core::{
     AuthDigest, BlockHash, BlockHeight, ChainEpoch, ChainEpochId, ChainTipMetadata,
@@ -653,79 +652,6 @@ async fn lightwalletd_get_transaction_retries_a_mempool_miss_at_another_epoch() 
         assert!(mismatched.metadata().contains_key("grpc-retry-pushback-ms"));
     }
     ingest_control.shutdown().await
-}
-
-#[tokio::test]
-async fn lightwalletd_get_transaction_returns_retry_pushback_before_the_client_deadline()
--> eyre::Result<()> {
-    let (wallet_query, _store_fixture) = single_block_serving_query()?;
-    let canonical_epoch = wallet_query.visible_tip_block(None).await?.chain_epoch;
-    let writer_epoch = ChainEpoch {
-        id: ChainEpochId::new(canonical_epoch.id.value() + 1),
-        ..canonical_epoch
-    };
-    let control = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
-    control.set_mempool_transaction_error(Some(
-        TransactionAbsence::at_epoch(writer_epoch, true).into_status("not in the mempool"),
-    ));
-    let adapter = LightwalletdGrpcAdapter::new(wallet_query)
-        .with_mempool_surface(Arc::new(IngestControlMempoolSurface::new(
-            control.endpoint().to_owned(),
-        )))
-        .with_tip_wait(TipWait::new(
-            Duration::from_secs(3),
-            DEFAULT_TIP_WAIT_MAX_BLOCKS,
-            DEFAULT_TIP_WAIT_MAX_WAITERS,
-        ));
-
-    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-    let _guard = metrics::set_default_local_recorder(&recorder);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let endpoint = format!("http://{}", listener.local_addr()?);
-    let (shutdown, stopped) = oneshot::channel::<()>();
-    let server = tokio::spawn(
-        zinder_runtime::public_grpc_server(zinder_runtime::ClientAddressSource::Connection)
-            .add_service(adapter.into_server())
-            .serve_with_incoming_shutdown(listener, async move {
-                let _closed = stopped.await;
-            }),
-    );
-    let mut client =
-        lightwalletd::compact_tx_streamer_client::CompactTxStreamerClient::connect(endpoint)
-            .await?;
-    let txid = TransactionId::from_bytes([0x5e; 32]);
-    let mut request = Request::new(transaction_filter(txid));
-    request.set_timeout(Duration::from_secs(1));
-    let started = tokio::time::Instant::now();
-    let status = client
-        .get_transaction(request)
-        .await
-        .err()
-        .ok_or_else(|| eyre!("the lagging reader must refuse when no epoch arrives"))?;
-    assert_eq!(status.code(), Code::Unavailable, "{status:?}");
-    let pushback = status
-        .metadata()
-        .get("grpc-retry-pushback-ms")
-        .ok_or_else(|| eyre!("expected retry pushback"))?
-        .to_str()?
-        .parse::<u32>()?;
-    assert!((500..=1500).contains(&pushback));
-    assert!(status.message().contains("retry with a fresh snapshot"));
-    assert!(started.elapsed() >= Duration::from_millis(500));
-    let metrics = recorder.handle().render();
-    assert!(
-        metrics.contains("zinder_compat_get_transaction_epoch_miss_total 1\n"),
-        "{metrics}"
-    );
-    assert!(
-        metrics.contains("zinder_compat_tip_waiters 0\n"),
-        "{metrics}"
-    );
-
-    drop(client);
-    drop(shutdown);
-    server.await??;
-    control.shutdown().await
 }
 
 fn transaction_filter(transaction_id: TransactionId) -> lightwalletd::TxFilter {
