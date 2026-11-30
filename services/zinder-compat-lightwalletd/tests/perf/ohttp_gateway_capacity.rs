@@ -35,7 +35,8 @@ use zinder_query::{
     WalletServingReadPair,
 };
 use zinder_runtime::{
-    ClientAddressSource, GrpcRangeAdmission, WalletRpcMetricsLayer, public_grpc_server,
+    ClientAddressSource, DEFAULT_GRPC_RECEIVE_SLOTS, GrpcRangeAdmission, WalletRpcMetricsLayer,
+    public_grpc_server,
 };
 use zinder_testkit::{ChainFixture, WalletServingStoreFixture, sample_regtest_upgrade_activations};
 
@@ -396,6 +397,12 @@ async fn gateway_shaped_load_stays_inside_the_gateway_deadlines() -> Result<()> 
             }
             receipt.push_str(&summary);
             receipt.push('\n');
+            if in_flight <= DEFAULT_GRPC_RECEIVE_SLOTS.get() {
+                ensure!(
+                    report.refusals() == (0, 0),
+                    "calls in flight within the receive slots were refused: {summary}"
+                );
+            }
             ensure!(
                 report.percentile(CallClass::Light, 0.99) < GATEWAY_UNARY_DEADLINE,
                 "unary p99 passed the gateway's unary deadline: {summary}"

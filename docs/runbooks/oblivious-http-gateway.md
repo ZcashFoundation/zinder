@@ -33,9 +33,10 @@ Compose, or the environment file of a native or Kubernetes deployment.
    reaches. A private bind needs no `security.allow_public_bind`.
 
    In Compose, the base file sets the listener's address itself and
-   publishes it on host loopback only. Publish port `9067` on the host's
-   private address with an override file instead. `zinder-index` owns the
-   ports, because `zinder-serve` shares its network namespace:
+   publishes it on host loopback only. Also publish port `9067` on the
+   host's private address with an override file, which keeps the loopback
+   port. `zinder-index` owns the ports, because `zinder-serve` shares its
+   network namespace:
 
    ```yaml
    services:
@@ -158,8 +159,7 @@ runs on one shared host:
 - At 128 calls in flight over four pooled connections, the receive limit
   refused between none and 8% of calls with `UNAVAILABLE` and retry
   pushback, in the opening burst and later.
-- Unary and range p99 stayed below one second in every run and rose with the
-  host's load.
+- Unary and range p99 stayed below one second in every run.
 
 With `LWD_CONNECTION_POOL=1`, keep the calls in flight from every gateway
 process that pools connections to one reader at 32 or fewer, which the

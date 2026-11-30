@@ -381,7 +381,9 @@ async fn open_range(
 async fn pooled_connection(
     fixture: &GatewayFixture,
 ) -> Result<hyper::client::conn::http2::SendRequest<Full<Bytes>>> {
-    let io = TokioIo::new(tokio::net::TcpStream::connect(fixture.address).await?);
+    let stream = tokio::net::TcpStream::connect(fixture.address).await?;
+    stream.set_nodelay(true)?;
+    let io = TokioIo::new(stream);
     let (sender, connection) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
         .initial_stream_window_size(64)
         .handshake(io)
