@@ -77,6 +77,7 @@ pub fn status_from_query_error(error: &QueryError) -> Status {
         QueryError::BroadcastBudgetExhausted { .. }
             | QueryError::CompactBlockStreamLimitReached { .. }
             | QueryError::ForwardedReadLimitReached { .. }
+            | QueryError::TransactionBodyReadTimedOut
             | QueryError::Node(SourceError::NodeRateLimited { .. })
             | QueryError::TreeStateReplayLimitReached { .. }
     ) {

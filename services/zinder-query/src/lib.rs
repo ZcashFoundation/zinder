@@ -391,6 +391,26 @@ pub trait WalletQueryApi: Send + Sync + 'static {
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<TransactionStatus, QueryError>;
 
+    /// Reads a transaction by the deadline, including any forwarded body.
+    ///
+    /// Returns `None` when the deadline ends the canonical lookup. When the
+    /// location is known and a forwarded body does not arrive by the deadline,
+    /// a serving query returns [`QueryError::TransactionBodyReadTimedOut`].
+    async fn transaction_before(
+        &self,
+        transaction_id: TransactionId,
+        at_epoch_id: ChainEpochId,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<TransactionStatus>, QueryError> {
+        tokio::time::timeout_at(
+            deadline,
+            self.transaction(transaction_id, Some(at_epoch_id)),
+        )
+        .await
+        .ok()
+        .transpose()
+    }
+
     /// Opens an ordered reader for `transaction_ids` at `at_epoch_id`.
     ///
     /// Canonical locations, block headers, and retained bodies are read in
@@ -845,7 +865,9 @@ fn query_error_class(error: Option<&QueryError>) -> &'static str {
             "compact_block_stream_limit_reached"
         }
         Some(QueryError::ForwardedReadLimitReached { .. }) => "forwarded_read_limit_reached",
-        Some(QueryError::TransactionBodyUnavailable { .. }) => "transaction_body_unavailable",
+        Some(
+            QueryError::TransactionBodyUnavailable { .. } | QueryError::TransactionBodyReadTimedOut,
+        ) => "transaction_body_unavailable",
         Some(QueryError::BlockingTaskFailed { .. }) => "blocking_task_failed",
         Some(QueryError::ArtifactCorrupt { .. }) => "artifact_corrupt",
         Some(QueryError::BlockNotInBestChain) => "block_not_in_best_chain",
@@ -1531,6 +1553,10 @@ pub enum QueryError {
         block_height: BlockHeight,
     },
 
+    /// A canonical location was found, but the node body read exceeded the request deadline.
+    #[error("reading the mined transaction body from the node timed out")]
+    TransactionBodyReadTimedOut,
+
     /// A blocking read task failed unexpectedly (panic or runtime shutdown).
     #[error("query read task failed: {reason}")]
     BlockingTaskFailed {
@@ -1678,7 +1704,9 @@ impl zinder_proto::BoundaryError for QueryError {
                 ErrorReason::CompactBlockStreamLimitReached
             }
             Self::ForwardedReadLimitReached { .. } => ErrorReason::ForwardedReadLimitReached,
-            Self::TransactionBodyUnavailable { .. } => ErrorReason::TransactionBodyUnavailable,
+            Self::TransactionBodyUnavailable { .. } | Self::TransactionBodyReadTimedOut => {
+                ErrorReason::TransactionBodyUnavailable
+            }
             Self::BlockingTaskFailed { .. } => ErrorReason::BlockingTaskFailed,
             Self::Node(source_error) if source_error.is_node_capability_missing() => {
                 ErrorReason::NodeCapabilityMissing
