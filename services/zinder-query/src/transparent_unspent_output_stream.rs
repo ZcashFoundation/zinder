@@ -74,6 +74,7 @@ pub struct TransparentAddressUnspentOutputs {
 struct OnDemandPages {
     requests: mpsc::Sender<NonZeroU16>,
     next_page_size: NonZeroU16,
+    page_size_limit: NonZeroU16,
     requested: bool,
 }
 
@@ -202,9 +203,23 @@ impl TransparentAddressUnspentOutputs {
             on_demand: Some(OnDemandPages {
                 requests,
                 next_page_size: first_page_size.min(TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE),
+                page_size_limit: TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE,
                 requested: false,
             }),
         }
+    }
+
+    /// Lowers the row limit of future on-demand storage pages.
+    ///
+    /// Apply before the first poll to bound every page. Eager streams keep
+    /// their configured page size.
+    #[must_use]
+    pub fn with_on_demand_page_limit(mut self, limit: NonZeroU16) -> Self {
+        if let Some(on_demand) = &mut self.on_demand {
+            on_demand.page_size_limit = on_demand.page_size_limit.min(limit);
+            on_demand.next_page_size = on_demand.next_page_size.min(on_demand.page_size_limit);
+        }
+        self
     }
 
     /// Outputs read from storage and not yet returned to the caller.
@@ -258,7 +273,7 @@ impl TransparentAddressUnspentOutputs {
                         on_demand.next_page_size = on_demand
                             .next_page_size
                             .saturating_mul(NonZeroU16::MIN.saturating_add(1))
-                            .min(TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE);
+                            .min(on_demand.page_size_limit);
                     }
                 }
                 Some(Err(error)) => {

@@ -495,8 +495,9 @@ pub trait WalletQueryApi: Send + Sync + 'static {
     /// [`TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE`], and each later page doubles
     /// up to that size as the caller consumes them, so a caller that merges
     /// many of these streams holds at most one page per stream. Use it when
-    /// one request opens many streams at once, and size the first page from
-    /// how many streams the request holds.
+    /// one request opens many streams at once. Set each stream's
+    /// [page limit](TransparentAddressUnspentOutputs::with_on_demand_page_limit)
+    /// before polling it to share a row budget across the request.
     ///
     /// The default opens the eager stream, so an implementation that wraps
     /// another must forward this method to keep its reads on demand.

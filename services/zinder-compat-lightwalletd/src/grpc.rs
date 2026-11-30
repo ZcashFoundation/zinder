@@ -94,9 +94,9 @@ const ADDRESS_UTXO_STREAM_CHANNEL_CAPACITY: usize = 64;
 // The transaction byte limit is the consensus block byte limit. Each output
 // consumes at least eight value bytes and one script length byte of that block.
 const MAX_TRANSPARENT_OUTPUTS_PER_BLOCK: usize = zinder_core::MAX_RAW_TRANSACTION_BYTES / 9;
-/// Outputs the first pages of one UTXO request's address streams share, so
-/// up to eight distinct addresses read full 1,024-output first pages.
-const ADDRESS_UTXO_FIRST_PAGE_BUDGET: usize = 8 * 1_024;
+// A zero-limit stream keeps at most one storage page per address. Its fixed
+// page sizes sum to at most this budget, with a floor of one row per address.
+const ADDRESS_UTXO_STORAGE_PAGE_BUDGET: usize = 8 * 1_024;
 /// Fewest outputs the first page of one address's UTXO stream reads.
 const ADDRESS_UTXO_MIN_FIRST_PAGE_SIZE: NonZeroU16 = NonZeroU16::MIN.saturating_add(15);
 /// Most distinct transactions one `GetMempoolStream` sends between tip changes.
@@ -877,8 +877,16 @@ where
                 .map(|query_request| (address, query_request))
             })
             .collect::<Result<Vec<_>, Status>>()?;
-        let first_page_size =
-            address_utxo_first_page_size(distinct_addresses.len(), merge.page_entry_limit);
+        let address_count = distinct_addresses.len();
+        let (first_page_size, page_size_limit) = if response_limit.is_none() {
+            let share = address_utxo_page_share(address_count);
+            (share, share)
+        } else {
+            (
+                address_utxo_first_page_size(address_count, merge.page_entry_limit),
+                TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE,
+            )
+        };
         for (address, query_request) in distinct_addresses {
             let outputs = self
                 .query_api
@@ -888,7 +896,8 @@ where
                     Some(visible_tip_block.chain_epoch.id),
                 )
                 .await
-                .map_err(|error| status_from_query_error(&error))?;
+                .map_err(|error| status_from_query_error(&error))?
+                .with_on_demand_page_limit(page_size_limit);
             merge.add_address(address, outputs).await?;
         }
         Ok(merge)
@@ -1948,10 +1957,17 @@ where
     }
 }
 
-/// The first page size of every address stream of a UTXO request that lists
+fn address_utxo_page_share(distinct_addresses: usize) -> NonZeroU16 {
+    let share = ADDRESS_UTXO_STORAGE_PAGE_BUDGET / distinct_addresses.max(1);
+    NonZeroU16::new(u16::try_from(share).unwrap_or(u16::MAX))
+        .unwrap_or(NonZeroU16::MIN)
+        .min(TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE)
+}
+
+/// The first page size of every address stream of a bounded UTXO request that lists
 /// `distinct_addresses` distinct addresses and targets `max_entries` rows.
 ///
-/// Each address gets an even share of [`ADDRESS_UTXO_FIRST_PAGE_BUDGET`],
+/// Each address gets an even share of [`ADDRESS_UTXO_STORAGE_PAGE_BUDGET`],
 /// capped at the 1,024-output page and at `max_entries`, but never fewer than
 /// [`ADDRESS_UTXO_MIN_FIRST_PAGE_SIZE`] outputs. A request of up to eight
 /// addresses with at most 1,024 outputs each then reads each address in one
@@ -1960,14 +1976,11 @@ fn address_utxo_first_page_size(
     distinct_addresses: usize,
     max_entries: Option<usize>,
 ) -> NonZeroU16 {
-    let share = ADDRESS_UTXO_FIRST_PAGE_BUDGET / distinct_addresses.max(1);
+    let share = usize::from(address_utxo_page_share(distinct_addresses).get());
     let wanted = max_entries.map_or(share, |max_entries| share.min(max_entries));
     NonZeroU16::new(u16::try_from(wanted).unwrap_or(u16::MAX))
         .unwrap_or(NonZeroU16::MIN)
-        .clamp(
-            ADDRESS_UTXO_MIN_FIRST_PAGE_SIZE,
-            TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE,
-        )
+        .max(ADDRESS_UTXO_MIN_FIRST_PAGE_SIZE)
 }
 
 /// An epoch-bound merge of on-demand address streams.
@@ -3152,10 +3165,22 @@ mod tests {
                 usize::from(address_utxo_first_page_size(distinct_addresses, None).get());
             assert!(
                 distinct_addresses * first_page
-                    <= ADDRESS_UTXO_FIRST_PAGE_BUDGET.max(16 * distinct_addresses),
+                    <= ADDRESS_UTXO_STORAGE_PAGE_BUDGET.max(16 * distinct_addresses),
                 "{distinct_addresses} addresses read first pages of {first_page} outputs"
             );
         }
+    }
+
+    #[test]
+    fn zero_limit_utxo_pages_share_the_budget_up_to_the_address_limit() {
+        for distinct_addresses in 1..=10_000 {
+            let share = usize::from(address_utxo_page_share(distinct_addresses).get());
+            assert!(
+                distinct_addresses * share
+                    <= ADDRESS_UTXO_STORAGE_PAGE_BUDGET.max(distinct_addresses)
+            );
+        }
+        assert_eq!(address_utxo_page_share(10_000), NonZeroU16::MIN);
     }
 
     /// A response source that counts its reads, can stop answering after a

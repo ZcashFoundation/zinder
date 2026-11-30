@@ -416,16 +416,25 @@ including per-output field framing. It applies in the cases below.
   complete reply.
 
 In wallet serving, both methods merge on-demand reads for distinct addresses at
-one chain epoch. Each address starts with an even share of 8,192 outputs,
+one chain epoch. For a zero-limit stream, every storage page uses the address's
+share of an 8,192-row budget. Divide the budget by the number of distinct
+addresses at stream open, round down, and clamp the result to 1 through 1,024
+rows. The share stays fixed as addresses finish. All retained storage pages
+hold at most 8,192 rows, or one row per address for requests with more than
+8,192 distinct addresses.
+
+For capped replies, each address starts with an even share of 8,192 outputs,
 capped at 1,024 and at a positive `maxEntries`, with a minimum of 16. Subsequent
-storage pages double up to 1,024 outputs as the merge consumes them. The merge
-stages one block's matching outputs for transaction ordering and keeps one
-lookahead row per address. For a zero-limit stream it enforces a staging bound
+storage pages double up to 1,024 outputs as the merge consumes them.
+
+The merge stages one block's matching outputs for transaction ordering and
+keeps one lookahead row per address in addition to the storage pages. For a
+zero-limit stream it enforces a staging bound
 of 222,222 rows, from the 2,000,000-byte block limit and the nine-byte minimum
 serialized size of a transparent output. A projection that exceeds this bound
 ends the stream with `DATA_LOSS`. The response channel holds up to 64 additional
-replies. New blocks do not change the set of
-outputs in a stream already reading at its captured epoch. Treat any stream
+replies. New blocks do not change the set of outputs in a stream already
+reading at its captured epoch. Treat any stream
 that ends with an error as incomplete, including one that has already sent
 earlier heights.
 

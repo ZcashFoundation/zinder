@@ -1016,6 +1016,64 @@ async fn zero_limit_utxo_stream_stages_one_block_with_a_full_channel() -> eyre::
 }
 
 #[tokio::test]
+async fn zero_limit_utxo_stream_shares_storage_pages_across_active_addresses() -> eyre::Result<()> {
+    const ADDRESSES: u32 = 2_000;
+    const HEIGHTS: u32 = 12;
+    const PAGE_BUDGET: usize = 8_192;
+    const CHANNEL_CAPACITY: usize = 64;
+    let payees: Vec<_> = (0..ADDRESSES)
+        .map(|index| {
+            let mut hash = [0x59; 20];
+            hash[..4].copy_from_slice(&index.to_be_bytes());
+            ZebraTransparentAddress::from_pub_key_hash(ZebraNetworkKind::Regtest, hash)
+        })
+        .collect();
+    let chain = utxo_chain(HEIGHTS, &payees, ADDRESSES)?;
+    let mut fixture =
+        WalletServingStoreFixture::from_chain(&chain, &sample_regtest_upgrade_activations())?;
+    let (adapter, reads) = counting_utxo_adapter(&mut fixture, None)?;
+    // Each address's live lookahead row comes from its current page. The
+    // merge can also stage one output per address for the block it orders.
+    let buffered_limit = PAGE_BUDGET + payees.len() + CHANNEL_CAPACITY;
+    let request = lightwalletd::GetAddressUtxosArg {
+        addresses: payees.iter().rev().map(ToString::to_string).collect(),
+        start_height: 1,
+        max_entries: 0,
+    };
+    let mut stream = adapter
+        .get_address_utxos_stream(Request::new(request))
+        .await?
+        .into_inner();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while stream.size_hint().0 < CHANNEL_CAPACITY {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    assert_eq!(stream.size_hint().0, CHANNEL_CAPACITY);
+    let stalled_peak = reads.peak_buffered_outputs();
+    assert!(
+        stalled_peak <= buffered_limit,
+        "buffered {stalled_peak} outputs with a stalled client, limit {buffered_limit}"
+    );
+
+    for height in 1..=HEIGHTS {
+        for index in 0..ADDRESSES {
+            assert_utxo_row(&mut stream, height, index).await?;
+            reads.received_output();
+        }
+    }
+    assert!(stream.next().await.is_none());
+    assert_eq!(reads.outputs(), u32_to_usize(HEIGHTS * ADDRESSES));
+    let peak = reads.peak_buffered_outputs();
+    assert!(
+        peak <= buffered_limit,
+        "buffered {peak} outputs, limit {buffered_limit}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn wallet_stream_with_zero_limit_finishes_at_its_epoch_after_publication() -> eyre::Result<()>
 {
     const HEIGHTS: u32 = 10;
@@ -1225,8 +1283,27 @@ fn utxos_at_each_height(
     outputs_per_height: u32,
 ) -> eyre::Result<(ChainFixture, String)> {
     let address = transparent_address(0x59);
-    let script = address.script().as_raw_bytes().to_vec();
-    let script_hash = TransparentAddressScriptHash::of_script_pub_key(&script);
+    Ok((
+        utxo_chain(heights, &[address], outputs_per_height)?,
+        address.to_string(),
+    ))
+}
+
+fn utxo_chain(
+    heights: u32,
+    addresses: &[ZebraTransparentAddress],
+    outputs_per_height: u32,
+) -> eyre::Result<ChainFixture> {
+    let scripts: Vec<_> = addresses
+        .iter()
+        .map(|address| {
+            let script = address.script().as_raw_bytes().to_vec();
+            (
+                TransparentAddressScriptHash::of_script_pub_key(&script),
+                script,
+            )
+        })
+        .collect();
     let mut chain = ChainFixture::new(Network::ZcashRegtest)
         .with_raw_blob_retention(RawBlobRetention::All)
         .extend_blocks(heights);
@@ -1243,9 +1320,9 @@ fn utxos_at_each_height(
             0,
             history_transaction_bytes(height),
         ));
-        for index in 0..outputs_per_height {
+        for (index, (script_hash, script)) in (0..outputs_per_height).zip(scripts.iter().cycle()) {
             chain = chain.with_address_output_index(TransparentUnspentOutput::new(
-                script_hash,
+                *script_hash,
                 script.clone(),
                 TransparentOutPoint::new(txid, index),
                 1,
@@ -1254,7 +1331,7 @@ fn utxos_at_each_height(
             ));
         }
     }
-    Ok((chain, address.to_string()))
+    Ok(chain)
 }
 
 /// Checks the error detail clients use to retry with a larger limit.
