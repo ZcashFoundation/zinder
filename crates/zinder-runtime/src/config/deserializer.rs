@@ -228,7 +228,29 @@ fn format_unknown_field(field: &str, expected: &[&str], parent_path: &str) -> St
     } else {
         format!(" for key `{parent_path}`")
     };
-    format!("unknown field `{field}`, {expected_clause}{suffix}")
+    let rename_hint = removed_key_replacement(parent_path, field).map_or_else(String::new, |key| {
+        format!(
+            ". `{parent_path}.{field}` was renamed to `{parent_path}.{key}`; set `{parent_path}.{key}` \
+             in TOML or `ZINDER_{}__{}` in the environment",
+            parent_path.to_ascii_uppercase(),
+            key.to_ascii_uppercase(),
+        )
+    });
+    format!("unknown field `{field}`, {expected_clause}{suffix}{rename_hint}")
+}
+
+/// Keys that earlier releases accepted and the strict loader now rejects,
+/// as `(section, removed key, replacement key)`.
+const REMOVED_KEYS: &[(&str, &str, &str)] = &[
+    ("storage", "canonical_path", "path"),
+    ("storage", "canonical_secondary_path", "secondary_path"),
+];
+
+fn removed_key_replacement(parent_path: &str, field: &str) -> Option<&'static str> {
+    REMOVED_KEYS
+        .iter()
+        .find(|(section, removed, _)| *section == parent_path && *removed == field)
+        .map(|(_, _, replacement)| *replacement)
 }
 
 fn format_expected_fields(expected: &[&str]) -> String {

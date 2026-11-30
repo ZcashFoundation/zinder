@@ -9,7 +9,7 @@
 use eyre::{Result, eyre};
 use serde::Deserialize;
 use zinder_core::Network;
-use zinder_runtime::{ConfigError, ConfigLoader, ObservabilityConfig};
+use zinder_runtime::{ConfigError, ConfigLoader, ObservabilityConfig, ZinderConfig};
 use zinder_source::{NodeAuth, NodeFallbackSections, NodeSection, NodeTarget};
 
 #[derive(Debug, Default, Deserialize)]
@@ -527,5 +527,80 @@ fn blank_scalar_env_error_does_not_recommend_none() -> Result<()> {
             env_pair.0
         );
     }
+    Ok(())
+}
+
+#[test]
+fn removed_storage_keys_name_their_replacement_in_toml() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    for (removed, replacement, replacement_env) in [
+        ("canonical_path", "storage.path", "ZINDER_STORAGE__PATH"),
+        (
+            "canonical_secondary_path",
+            "storage.secondary_path",
+            "ZINDER_STORAGE__SECONDARY_PATH",
+        ),
+    ] {
+        let path = dir.path().join("removed.toml");
+        std::fs::write(
+            &path,
+            format!("[storage]\n{removed} = \"/var/lib/zinder\"\n"),
+        )?;
+        let Err(error) = ConfigLoader::new()
+            .with_file(Some(path))
+            .load::<ZinderConfig>()
+        else {
+            return Err(eyre!("expected `storage.{removed}` to be rejected"));
+        };
+        let rendered = error.to_string();
+        assert!(
+            rendered.contains(&format!("unknown field `{removed}`")),
+            "strict rejection must stay:\n{rendered}",
+        );
+        assert!(
+            rendered.contains(&format!("renamed to `{replacement}`"))
+                && rendered.contains(replacement_env),
+            "error must name the replacement key and variable:\n{rendered}",
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn removed_storage_env_vars_name_their_replacement() -> Result<()> {
+    let Err(error) = ConfigLoader::new()
+        .with_zinder_env_from_map([(
+            "ZINDER_STORAGE__CANONICAL_PATH".to_owned(),
+            "/var/lib/zinder".to_owned(),
+        )])?
+        .load::<ZinderConfig>()
+    else {
+        return Err(eyre!(
+            "expected the removed environment variable to be rejected"
+        ));
+    };
+    assert!(
+        matches!(error, ConfigError::RejectedEnvVar { .. }),
+        "{error:?}"
+    );
+    let rendered = error.to_string();
+    assert!(
+        rendered.contains("ZINDER_STORAGE__CANONICAL_PATH")
+            && rendered.contains("renamed to `storage.path`")
+            && rendered.contains("`ZINDER_STORAGE__PATH`"),
+        "{rendered}",
+    );
+    Ok(())
+}
+
+#[test]
+fn unrelated_unknown_storage_key_gets_no_rename_hint() -> Result<()> {
+    let Err(error) = ConfigLoader::new()
+        .with_zinder_env_from_map([("ZINDER_STORAGE__PATHH".to_owned(), "/x".to_owned())])?
+        .load::<ZinderConfig>()
+    else {
+        return Err(eyre!("expected the typo to be rejected"));
+    };
+    assert!(!error.to_string().contains("renamed to"), "{error}");
     Ok(())
 }
