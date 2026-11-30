@@ -395,8 +395,10 @@ Compression costs server CPU on every response message. It is most expensive
 on block ranges. An uncompressed `GetBlockRange` stream sends the stored
 blocks without encoding them again. A compressed stream compresses each block,
 and on a 10,000-block Mainnet range gzip took about 40 times the reader CPU of
-the uncompressed stream. Enable compression only when client bandwidth costs
-you more than reader CPU, and size the reader for it.
+the uncompressed stream. Compact blocks are mostly note ciphertext, which
+does not compress. On an 11-block Mainnet range near the tip, the gzip body was
+4.6% larger than the uncompressed one. Before you enable compression, measure
+the bandwidth it saves for your clients against the reader CPU it costs.
 
 Python grpcio advertises `gzip` on every channel by default. A listener that
 enables `gzip` therefore compresses for those clients even when they never
