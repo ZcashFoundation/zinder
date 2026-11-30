@@ -3,13 +3,17 @@
     reason = "Integration test names describe the behavior under test."
 )]
 
-use std::error::Error;
+use std::{error::Error, sync::Arc};
 
+use prost::Message as _;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
+use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
 use zebra_chain::{
     block::Block as ZebraBlock,
     serialization::{ZcashDeserializeInto, ZcashSerialize},
+    transaction::Transaction as ZebraTransaction,
 };
 use zinder_core::{
     BlockHash, BlockHeight, CanonicalBlockFactsDigestVersion,
@@ -21,14 +25,24 @@ use zinder_core::{
 };
 use zinder_ingest::{
     BlockMismatchField, CanonicalBlockConstructionError, CommitmentTreeSizes,
-    PositionedCanonicalBlock, RawBlobPolicy, position_canonical_block, prepare_canonical_block,
+    PositionedCanonicalBlock, RawBlobPolicy, admit_canonical_store, position_canonical_block,
+    prepare_canonical_block,
 };
 use zinder_materialized_views::project_block_summary_record;
+use zinder_proto::compat::lightwalletd;
+use zinder_runtime::{ComposedReadiness, Readiness};
 use zinder_source::SourceBlock;
-use zinder_store::encode_compact_block_artifact;
+use zinder_store::{
+    CompactBlockSpliceSelection, DEFAULT_SETTLED_SEGMENT_BLOCKS, SEGMENTS_MANIFEST_FILE_NAME,
+    encode_compact_block_artifact,
+};
 use zinder_testkit::{
     FixtureTransactionRows, encode_fixture_block_replay_with_raw_block,
     sample_regtest_upgrade_activations,
+};
+
+use crate::common::construction_fixture::{
+    MultiBlockConstructionSource, chained_source_block, multi_block_writer_config,
 };
 
 /// Runs the production two-stage pipeline against an empty offset.
@@ -432,23 +446,25 @@ fn mainnet_sprout_and_sapling_spend_blocks_keep_known_facts_and_compact_block_by
             .filter(|transaction| transaction.public_facts.counts.sprout_joinsplit_count > 0)
             .map(|transaction| transaction.intrinsic_value_balances.sprout_zat)
             .collect();
-        let compact_sapling_spend_count: usize = block
-            .compact_block
-            .transactions()
+        let compact_txs = block.compact_block.transactions();
+        let compact_sapling_spend_count: usize = compact_txs
             .iter()
             .map(|transaction| transaction.data.sapling_spends.len())
             .sum();
+        let compact_fees: Vec<_> = compact_txs
+            .iter()
+            .filter_map(|tx| tx.data.fee_zat)
+            .collect();
+        let facts_digest = block
+            .facts
+            .digest(CanonicalBlockFactsDigestVersion::CURRENT);
         let compact_block_bytes = encode_compact_block_artifact(&block.compact_block);
         observed.push((
             source_block.height.value(),
             sprout_balances_zat,
             compact_sapling_spend_count,
-            hex::encode(
-                block
-                    .facts
-                    .digest(CanonicalBlockFactsDigestVersion::CURRENT)
-                    .as_bytes(),
-            ),
+            compact_fees,
+            hex::encode(facts_digest.as_bytes()),
             compact_block_bytes.len(),
             hex::encode(Sha256::digest(&compact_block_bytes)),
         ));
@@ -461,6 +477,7 @@ fn mainnet_sprout_and_sapling_spend_blocks_keep_known_facts_and_compact_block_by
                 396,
                 vec![-14_250_000],
                 0,
+                vec![],
                 "3ebae4b98f78c45c590e2dfebd290b7a8fbce0e31506ddba04e262d202eea1a5".to_owned(),
                 333,
                 "df6d949c85cd7df946da4d4b0bf4c49ca43e2b531b25593097717d5f276cffa2".to_owned(),
@@ -469,9 +486,10 @@ fn mainnet_sprout_and_sapling_spend_blocks_keep_known_facts_and_compact_block_by
                 419_202,
                 vec![-165_594_882],
                 1,
+                vec![10_000],
                 "68b5228d0295c5c7c940a7e2bb213366f8e404edba10f46b3122177e7d801d3b".to_owned(),
-                2_476,
-                "074710a877e0bfc904cf0199b55fc4048873774537fb8ecbce384db75a03c9c6".to_owned(),
+                2_479,
+                "c4b5d8e8fb8ce495f2a04ead9659fb9708f577a25e7e8b65a8feabf26d8ab61c".to_owned(),
             ),
         ]
     );
@@ -906,6 +924,139 @@ fn regtest_ironwood_block_compact_artifact_carries_ironwood_actions() -> Result<
         assert_eq!(action.ciphertext.len(), 52);
     }
 
+    Ok(())
+}
+
+fn ironwood_fee_vector(
+    keep_transparent_inputs: bool,
+) -> Result<Arc<ZebraTransaction>, Box<dyn Error>> {
+    use zcash_primitives::transaction::{Authorized, Transaction, TxVersion};
+
+    const IRONWOOD_BALANCE_ZAT: i64 = 42_000;
+    let fixture: ZebraBlock = fixture_ironwood_source_block()?
+        .raw_block_bytes
+        .as_slice()
+        .zcash_deserialize_into()?;
+    let shielding = fixture
+        .transactions
+        .iter()
+        .find(|tx| !tx.is_coinbase() && tx.has_ironwood_shielded_data())
+        .ok_or("fixture must contain an Ironwood shielding transaction")?;
+    let bytes = shielding.zcash_serialize_to_vec()?;
+    let transaction = Transaction::read(bytes.as_slice(), shielding.consensus_branch_id())?;
+    assert_eq!(transaction.version(), TxVersion::V6);
+
+    // Reuse the captured action encodings with a fixed positive value balance.
+    // The synthetic transaction exercises ingestion without verifying authorizations.
+    let mut bytes = Vec::new();
+    transaction
+        .into_data()
+        .try_map_bundles::<Authorized, _>(
+            |bundle| {
+                Ok(if keep_transparent_inputs {
+                    bundle
+                } else {
+                    None
+                })
+            },
+            Ok,
+            |bundle| {
+                bundle
+                    .map(|bundle| bundle.try_map_value_balance(|_| IRONWOOD_BALANCE_ZAT.try_into()))
+                    .transpose()
+            },
+        )?
+        .freeze()?
+        .write(&mut bytes)?;
+    Ok(Arc::new(bytes.as_slice().zcash_deserialize_into()?))
+}
+
+#[test]
+fn compact_fee_is_unset_when_a_transparent_input_has_an_unknown_value() -> Result<(), Box<dyn Error>>
+{
+    let height = BlockHeight::new(6);
+    let source = chained_source_block(
+        height,
+        BlockHash::from_bytes([0; 32]),
+        0,
+        vec![ironwood_fee_vector(true)?],
+    )?;
+    let prepared = prepare_canonical_block(
+        &source,
+        &regtest_activations(height.value(), 140)?,
+        RawBlobPolicy::None,
+    )?;
+    let block = position_canonical_block(prepared, &mut CommitmentTreeSizes::default())?;
+    let transaction = block
+        .compact_block
+        .transactions()
+        .get(1)
+        .ok_or("the Ironwood transaction must be indexed")?;
+    assert_eq!(transaction.data.transparent_inputs.len(), 1);
+    assert_eq!(transaction.data.fee_zat, None);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn version_six_ironwood_fee_is_served_from_live_and_settled_storage()
+-> Result<(), Box<dyn Error>> {
+    let ironwood_tx = ironwood_fee_vector(false)?;
+    let height = BlockHeight::new(DEFAULT_SETTLED_SEGMENT_BLOCKS);
+    // The build tip is one reorg window behind the node tip. Sealing an aligned
+    // segment requires another reorg window behind the build tip.
+    let tip_height = height.value() + 2;
+    let activations = Arc::new(regtest_activations(height.value(), tip_height + 100)?);
+    let source =
+        MultiBlockConstructionSource::build_with_transactions(tip_height, &activations, |h| {
+            Ok(if h == height.value() {
+                vec![Arc::clone(&ironwood_tx)]
+            } else {
+                Vec::new()
+            })
+        })?;
+    let mut served_blocks = Vec::new();
+    for reorg_window in [2, 1] {
+        let temporary = TempDir::new()?;
+        let mut config = multi_block_writer_config(
+            temporary.path().join("canonical"),
+            Arc::clone(&activations),
+            false,
+        );
+        config.reorg_window_blocks = reorg_window;
+        config.checkpoint_height = Some(BlockHeight::new(height.value() - 1));
+        let store = admit_canonical_store(
+            &source,
+            Arc::clone(&activations),
+            &config,
+            &ComposedReadiness::new(Readiness::default(), &[]),
+            &CancellationToken::new(),
+        )
+        .await?;
+        let manifest: Value = serde_json::from_slice(&std::fs::read(
+            config.storage_path.join(SEGMENTS_MANIFEST_FILE_NAME),
+        )?)?;
+        assert_eq!(
+            manifest
+                .pointer("/sealed_tip/height")
+                .and_then(Value::as_u64),
+            (reorg_window == 1).then_some(u64::from(height.value()))
+        );
+        let encoded = store
+            .encoded_compact_block_at(height, CompactBlockSpliceSelection::FULL_BLOCK)?
+            .ok_or("the Ironwood block must be served")?;
+        served_blocks.push(lightwalletd::CompactBlock::decode(encoded.payload())?);
+    }
+
+    assert_eq!(served_blocks[0], served_blocks[1]);
+    let served_tx = served_blocks[0]
+        .vtx
+        .iter()
+        .find(|tx| tx.index == 1)
+        .ok_or("the Ironwood transaction must be served")?;
+    assert_eq!(served_tx.ironwood_actions.len(), 2);
+    assert_eq!(served_tx.vin, [] as [lightwalletd::CompactTxIn; 0]);
+    assert_eq!(served_tx.vout, [] as [lightwalletd::TxOut; 0]);
+    assert_eq!(served_tx.fee, 42_000);
     Ok(())
 }
 
