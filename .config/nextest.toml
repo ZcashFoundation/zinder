@@ -200,9 +200,9 @@ filter = "test(accepted_send_transaction_surfaces_in_non_empty_mempool_methods)"
 retries = { count = 0, backoff = "fixed", delay = "0s" }
 
 [[profile.ci-live.overrides]]
-# The NU7 activation test spends regtest coinbase outputs and mines across the
-# activation. A retry would start above NU7 and could not cross it again.
-filter = "test(/^live::nu7_activation::/)"
+# These tests spend regtest coinbase outputs and mine across NU7. A retry
+# would start above NU7 and could not cross it again.
+filter = "test(/^live::nu7_(activation|burst)::/)"
 retries = { count = 0, backoff = "fixed", delay = "0s" }
 
 [[profile.ci-live.overrides]]
@@ -228,7 +228,7 @@ retries = { count = 0, backoff = "fixed", delay = "0s" }
 # destructive container-restart test, so all indexer consumers join here.
 # `source_blocks_reencode_to_node_bytes_across_the_chain` reads every block up
 # to the tip it observed, which a concurrent reorg test could invalidate.
-filter = "test(live::deep_chain) or test(live::cli) or test(/live::broadcast_fallback::/) or test(/live::zebra_indexer_mempool::/) or test(/live::mempool_broadcast_cycle::/) or test(/live::parity_against_lightwalletd::/) or test(/live::zingolib::/) or test(/live::reorg_sweep::/) or test(/live::nu7_activation::/) or test(/live::wallet_handshake::/) or test(source_blocks_reencode_to_node_bytes_across_the_chain)"
+filter = "test(live::deep_chain) or test(live::cli) or test(/live::broadcast_fallback::/) or test(/live::zebra_indexer_mempool::/) or test(/live::mempool_broadcast_cycle::/) or test(/live::parity_against_lightwalletd::/) or test(/live::zingolib::/) or test(/live::reorg_sweep::/) or test(/live::nu7_(activation|burst)::/) or test(/live::wallet_handshake::/) or test(source_blocks_reencode_to_node_bytes_across_the_chain)"
 test-group = "node-mutating"
 
 [[profile.ci-live.overrides]]

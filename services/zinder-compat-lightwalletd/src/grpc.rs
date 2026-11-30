@@ -2618,9 +2618,8 @@ fn send_transaction_status(error: &QueryError) -> Status {
 /// * `-27` already in mempool or chain (duplicate).
 /// * `-1` unclassified node response.
 ///
-/// When the node reports its own `error_code`, that code is forwarded
-/// instead of the default; clients that already track node codes do not
-/// need a Zinder-specific table.
+/// Duplicate outcomes always use `-27`. For other node refusals, the
+/// node's reported code takes precedence over the default.
 ///
 /// `SendResponse` carries only a code and a message, so the typed
 /// `BroadcastRejectionReason` has no legacy field. Every rejection reason,
@@ -2655,13 +2654,12 @@ fn send_response_from_broadcast_outcome(
             error_code: classified_send_error_code(error_code, -26),
             error_message: message,
         },
-        TransactionBroadcastOutcome::Duplicate(BroadcastDuplicate {
-            error_code,
-            message,
-        }) => lightwalletd::SendResponse {
-            error_code: classified_send_error_code(error_code, -27),
-            error_message: message,
-        },
+        TransactionBroadcastOutcome::Duplicate(BroadcastDuplicate { message, .. }) => {
+            lightwalletd::SendResponse {
+                error_code: -27,
+                error_message: message,
+            }
+        }
         TransactionBroadcastOutcome::Queued(BroadcastQueued { message }) => {
             // lightwalletd's SendResponse has no queued concept; surface
             // Zebra's underlying -25 Verify code so legacy wallets see the

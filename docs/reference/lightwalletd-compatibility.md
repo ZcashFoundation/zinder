@@ -333,11 +333,13 @@ Wallet serving uses the native `BroadcastTransaction` path, including endpoint v
 
 Light-wallet serving uses the same byte budget and sends through its one configured node after verification against the current reader. If the served fence or schedule changes during verification, the send fails with `UNAVAILABLE`. When a node outage or timeout prevents a reply, `SendTransaction` returns `UNAVAILABLE` with [retry pushback](error-vocabulary.md#retry-pushback). Zinder has no queue for later submission.
 
-The typed outcome maps to `SendResponse.errorCode`. When the node supplied a code, Zinder forwards it; otherwise it uses these defaults:
+The transaction bytes in `RawTransaction.data` go to the node unchanged. Zinder ignores `RawTransaction.height`, including when a wallet sets it to an expiry height above the tip. The node validates the expiry encoded in the transaction bytes.
+
+Zinder maps the typed outcome to `SendResponse` as shown below. For invalid encoding, rejected, and unknown outcomes, the node's code takes precedence over the default in the table.
 
 | Outcome | `errorCode` | `errorMessage` |
 | --- | --- | --- |
-| Accepted | 0 | Transaction id hex |
+| Accepted | 0 | Display-order transaction id hex |
 | Invalid encoding | -22 | Node message |
 | Rejected | -26 | Node message |
 | Duplicate | -27 | Node message |
@@ -347,6 +349,8 @@ The typed outcome maps to `SendResponse.errorCode`. When the node supplied a cod
 When an earlier endpoint was unreachable, a later duplicate or queued answer returns `errorCode` 0 with the transaction id, because the unreachable endpoint may have accepted the transaction.
 
 Code -27 covers both a duplicate already in the mempool and one already mined, so only `errorMessage` tells them apart. When no node answers, the call fails with `UNAVAILABLE` and returns no `SendResponse`, so a client reads the gRPC status and not `errorCode`. The ZODL OHTTP gateway (`zodl-ohttp` `ecf9134`, `gateway/src/send_outcome.rs:17-40,108-171`) classifies a `SendResponse` from its code and message text, and counts a re-broadcast of a mined or mempool transaction as benign.
+
+On Zebra 7.1.0 Regtest, each serving mode accepted 12 first sends and absorbed up to 128 concurrent replays with zero receive-pool or byte-budget refusals. The test used the production gRPC listener with its default 32 concurrent request-body receive slots and sent 207 to 208 byte transparent v6 spends over loopback. The 128-client result is specific to this workload. Orchard-to-Ironwood migration capacity remains unmeasured. [NU7 broadcast burst](../runbooks/testing.md#nu7-broadcast-burst)
 
 ### `GetStandardFee`
 

@@ -85,7 +85,7 @@ env:
 
 jobs:
   regtest:
-    name: live regtest (${{ matrix.node }})
+    name: live regtest (${{ matrix.node }}${{ matrix.burst && ', NU7 burst' || '' }})
     if: |
       github.event_name == 'pull_request'
         || github.event_name == 'workflow_dispatch' && inputs.network == 'zcash-regtest'
@@ -102,6 +102,13 @@ jobs:
           - node: zakura
             container: zakura-regtest
             indexer_grpc_addr: https://127.0.0.1:39230
+          # Both scenarios mine through NU7, so the burst needs a fresh chain.
+          - node: zebra
+            container: zebra-regtest
+            burst: true
+          - node: zakura
+            container: zakura-regtest
+            burst: true
     # Every leg starts its own node on these loopback ports, so the node
     # address comes from the matrix rather than from repository secrets. Both
     # nodes run with cookie auth disabled and ignore the basic-auth pair.
@@ -125,11 +132,17 @@ jobs:
       # The live tests compile while the node starts and mines. The wait step
       # below fails the job if this build failed.
       - name: Start compiling the live tests
+        env:
+          NU7_BURST: ${{ matrix.burst }}
         run: |
           # The inner shell expands its own variables.
           # shellcheck disable=SC2016
           nohup bash -c '
-            cargo nextest run --locked --workspace --profile=ci-live --no-run
+            if [[ "$NU7_BURST" == true ]]; then
+              cargo nextest run --locked -p zinder-compat-lightwalletd --profile=ci-live --no-run
+            else
+              cargo nextest run --locked --workspace --profile=ci-live --no-run
+            fi
             echo "$?" > "$RUNNER_TEMP/live-build.status"
           ' > "$RUNNER_TEMP/live-build.log" 2>&1 < /dev/null &
 
@@ -262,21 +275,33 @@ jobs:
           fi
           exit "$(cat "$RUNNER_TEMP/live-build.status")"
 
+      - name: Measure the NU7 resubmission burst against regtest
+        if: matrix.burst
+        env:
+          ZINDER_TEST_NU7_BURST: "1"
+          ZINDER_TEST_NU7_BURST_REPORT: ${{ matrix.node == 'zebra' && '1' || '0' }}
+          RUST_LOG: ${{ matrix.node == 'zebra' && 'info' || 'warn' }}
+        run: |
+          cargo nextest run --locked -p zinder-compat-lightwalletd --profile=ci-live \
+            --run-ignored=all --no-capture -E 'test(/^live::nu7_burst::/)'
+
       # The activation test runs first and alone: it broadcasts below NU7,
       # mines across the activation, and broadcasts again after it, so it needs
       # the pre-NU7 tip that the rest of the suite would otherwise mine past.
       - name: Run the NU7 activation test against regtest
+        if: '!matrix.burst'
         run: |
           cargo nextest run --locked --workspace --profile=ci-live --run-ignored=all \
             -E 'test(/^live::nu7_activation::/)'
 
       - name: Replay wallet handshakes across NU7
+        if: '!matrix.burst'
         run: |
           cargo nextest run --locked --workspace --profile=ci-live --run-ignored=all \
             -E 'test(/^live::wallet_handshake::/)'
 
       - name: Smoke-test the native systemd installation
-        if: matrix.node == 'zebra'
+        if: matrix.node == 'zebra' && !matrix.burst
         timeout-minutes: 8
         run: |
           scripts/install-ci-tool.sh grpcurl
@@ -292,6 +317,7 @@ jobs:
           scripts/test-native-systemd-regtest.sh "$scratch/zinder-0.0.0-ci-x86_64-unknown-linux-gnu.tar.gz"
 
       - name: Run T3 live tests against regtest
+        if: '!matrix.burst'
         env:
           ZINDER_NODE__INDEXER_GRPC_ADDR: ${{ matrix.indexer_grpc_addr }}
         # Exclude the hosted-network checkpoint tracer, mainnet-only cases,
@@ -304,9 +330,10 @@ jobs:
             export ZINDER_NODE__INDEXER_TLS__CLIENT_KEY_PATH="${INDEXER_TLS_CLIENT_KEY_PATH}"
           fi
           cargo nextest run --locked --workspace --profile=ci-live --run-ignored=all \
-            -E 'test(/^live::/) and not test(/^live::nu7_activation::/) and not test(/^live::wallet_handshake::/) and not test(mainnet) and not test(canonical_blocks_load_requested_range_from_fixed_checkpoint) and not test(streaming_source_recovers_after_zebra_indexer_restart)'
+            -E 'test(/^live::/) and not test(/^live::nu7_(activation|burst)::/) and not test(/^live::wallet_handshake::/) and not test(mainnet) and not test(canonical_blocks_load_requested_range_from_fixed_checkpoint) and not test(streaming_source_recovers_after_zebra_indexer_restart)'
 
       - name: Run the node restart test against regtest
+        if: '!matrix.burst'
         env:
           ZINDER_NODE__INDEXER_GRPC_ADDR: ${{ matrix.indexer_grpc_addr }}
           ZINDER_TEST_INDEXER_CONTAINER_NAME: ${{ matrix.container }}

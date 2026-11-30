@@ -1,0 +1,7 @@
+kind: fixed
+body: Lightwalletd returns duplicate code -27 when a wallet resubmits a transaction already in the node’s mempool or best chain. The reply preserves the node’s message.
+time: 2026-11-30T10:41:37.376780158Z
+custom:
+    Bump: patch
+    PR: "924"
+    Upgrade: compatible

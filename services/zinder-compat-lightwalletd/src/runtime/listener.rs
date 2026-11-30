@@ -54,15 +54,15 @@ where
 }
 
 /// The settings of the compatibility listener that its transport reads.
-pub(super) struct BrowserListener<'a> {
-    pub(super) browser_origins: &'a BrowserOrigins,
-    pub(super) client_address: ClientAddressSource,
-    pub(super) proxy_protocol: GrpcProxyProtocol,
-    pub(super) tls: Option<&'a PublicGrpcTls>,
-    pub(super) range_admission: RangeAdmissionPolicy,
+pub(crate) struct BrowserListener<'a> {
+    pub(crate) browser_origins: &'a BrowserOrigins,
+    pub(crate) client_address: ClientAddressSource,
+    pub(crate) proxy_protocol: GrpcProxyProtocol,
+    pub(crate) tls: Option<&'a PublicGrpcTls>,
+    pub(crate) range_admission: RangeAdmissionPolicy,
 }
 
-pub(super) fn serve_listener<S>(
+pub(crate) fn serve_listener<S>(
     runtime: &zinder_runtime::SupervisedRuntime,
     wallet_service: S,
     incoming: TcpListener,

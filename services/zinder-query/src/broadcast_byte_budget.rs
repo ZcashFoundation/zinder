@@ -5,12 +5,14 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
+use metrics::Gauge;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::QueryError;
 
 /// Counter of broadcasts refused because the byte budget was spent.
 const BUDGET_REFUSALS_COUNTER: &str = "zinder_query_broadcast_budget_refusals_total";
+const IN_FLIGHT_BYTES_GAUGE: &str = "zinder_query_broadcast_in_flight_bytes";
 
 /// Transaction bytes one process broadcasts at once, the default of
 /// lightwalletd's `--max-concurrent-sendtx-mib`.
@@ -67,9 +69,17 @@ impl BroadcastByteBudget {
     ) -> Result<BroadcastReservation, QueryError> {
         u32::try_from(transaction_bytes)
             .ok()
-            .and_then(|permits| Arc::clone(&self.bytes).try_acquire_many_owned(permits).ok())
-            .map(|permit| BroadcastReservation {
-                _bytes: Arc::new(permit),
+            .and_then(|bytes| {
+                let permit = Arc::clone(&self.bytes).try_acquire_many_owned(bytes).ok()?;
+                let in_flight = metrics::gauge!(IN_FLIGHT_BYTES_GAUGE);
+                in_flight.increment(bytes);
+                Some(BroadcastReservation {
+                    _bytes: Arc::new(ReservedBytes {
+                        _permit: permit,
+                        bytes,
+                        in_flight,
+                    }),
+                })
             })
             .ok_or_else(|| {
                 metrics::counter!(BUDGET_REFUSALS_COUNTER).increment(1);
@@ -88,7 +98,20 @@ impl BroadcastByteBudget {
 /// stay counted until it ends.
 #[derive(Clone, Debug)]
 pub(crate) struct BroadcastReservation {
-    _bytes: Arc<OwnedSemaphorePermit>,
+    _bytes: Arc<ReservedBytes>,
+}
+
+#[derive(Debug)]
+struct ReservedBytes {
+    _permit: OwnedSemaphorePermit,
+    bytes: u32,
+    in_flight: Gauge,
+}
+
+impl Drop for ReservedBytes {
+    fn drop(&mut self) {
+        self.in_flight.decrement(self.bytes);
+    }
 }
 
 tokio::task_local! {
@@ -111,6 +134,11 @@ impl BroadcastReservation {
 
 /// Registers `# HELP` and `# TYPE` text for the broadcast budget metrics.
 pub(crate) fn describe_metrics() {
+    metrics::describe_gauge!(
+        IN_FLIGHT_BYTES_GAUGE,
+        metrics::Unit::Bytes,
+        "Transaction bytes reserved for broadcasts in this process."
+    );
     metrics::describe_counter!(
         BUDGET_REFUSALS_COUNTER,
         metrics::Unit::Count,

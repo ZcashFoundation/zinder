@@ -5052,7 +5052,7 @@ async fn send_transaction_maps_duplicate_and_rejected_codes() -> eyre::Result<()
     let cases = [
         (
             TransactionBroadcastOutcome::Duplicate(BroadcastDuplicate {
-                error_code: None,
+                error_code: Some(-26),
                 message: "transaction already in mempool".to_owned(),
             }),
             -27,
