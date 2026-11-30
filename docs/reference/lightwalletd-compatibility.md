@@ -200,6 +200,12 @@ A `BlockID` with a height reads that height. Zinder also accepts a 32-byte hash 
 
 Like Go lightwalletd v0.6.2, `GetBlockNullifiers` retains every stored transaction after clearing non-nullifier payloads. Transparent-only transactions, including a transparent-only coinbase, retain just `index`, `txid`, and `fee`. `GetBlockRangeNullifiers` selects transactions by shielded pool before clearing non-nullifier payloads. Both methods send a present `chainMetadata` submessage with all three commitment-tree sizes set to zero. Do not feed their output to a note scanner, which needs the real tree sizes from `GetBlock` or `GetBlockRange`. The nullifier methods serve spend detection only.
 
+### `CompactTx.fee`
+
+For each compact transaction in a newly indexed block, Zinder stores the exact fee in zatoshis if the transaction has no transparent inputs and the result fits `uint32`. It adds the Sapling, Orchard, and Ironwood value balances and the net Sprout JoinSplit balance (`sum(vPubNew) - sum(vPubOld)`), then subtracts all transparent output values. The fee follows the transaction in both live and settled compact block responses, even when pool filtering removes its transparent outputs.
+
+The field is omitted for coinbase transactions, transactions with transparent inputs, and fees outside the `uint32` range. The proto3 scalar decodes as zero for both an omitted fee and an exact zero fee. Existing blocks indexed before fee derivation keep their omitted fees until reindexed. Existing stores can continue serving without a rebuild.
+
 ### `GetBlockRange` and `GetBlockRangeNullifiers`
 
 `GetBlockRange` applies the requested `poolTypes` to every transaction and omits any transaction left with no spends, outputs, actions, or transparent inputs and outputs, as lightwalletd does. With no `poolTypes`, it returns the shielded pools, so a transparent-only coinbase is absent unless the request names the transparent pool. Each remaining transaction keeps its block position in `CompactTx.index`, so a gap marks an omitted transaction. A range with start above end is sent in descending order.

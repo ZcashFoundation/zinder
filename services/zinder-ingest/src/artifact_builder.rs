@@ -29,7 +29,7 @@ use zinder_core::{
     CompactShieldedAction, CompactTransaction, CompactTransactionData, CompactTransparentInput,
     CompactTransparentOutput, NetworkUpgradeActivations, SerializedBytesDigest, ShieldedProtocol,
     TransactionBlobArtifact, TransactionId, TransactionLocation, encode_canonical_block_replay,
-    wire::encode_rpc_block_hash_hex,
+    wire::{derive_lightwalletd_compact_fee, encode_rpc_block_hash_hex},
 };
 use zinder_source::{SourceBlock, transaction_public_fact_set_from_parsed};
 use zinder_store::RawBlobRetention;
@@ -839,15 +839,27 @@ fn compact_transactions(
         .zip(canonical_transactions)
         .enumerate()
     {
-        let compact_transaction = compact_transaction_with_transaction_id(
-            u64::try_from(transaction_index).map_err(|_| {
-                CanonicalBlockConstructionError::CountOverflow {
-                    field: "transaction index",
-                }
-            })?,
-            canonical_transaction.public_facts.transaction_id,
-            transaction.as_ref(),
-        )?;
+        let index = u64::try_from(transaction_index).map_err(|_| {
+            CanonicalBlockConstructionError::CountOverflow {
+                field: "transaction index",
+            }
+        })?;
+        let mut scan_data = compact_transaction_data(transaction)?;
+        if !transaction.has_transparent_inputs() {
+            scan_data.fee_zat = derive_lightwalletd_compact_fee(
+                canonical_transaction.intrinsic_value_balances,
+                canonical_transaction
+                    .transparent_outputs
+                    .iter()
+                    .map(|output| output.value_zat),
+            )
+            .map(u64::from);
+        }
+        let compact_transaction = CompactTransaction {
+            index,
+            transaction_id: canonical_transaction.public_facts.transaction_id,
+            data: scan_data,
+        };
         tree_size_additions = tree_size_additions.checked_add(CommitmentTreeSizes {
             sapling: count_to_u32(
                 compact_transaction.data.sapling_outputs.len(),
@@ -883,18 +895,6 @@ pub fn compact_transaction_data(
         ironwood_actions: compact_ironwood_actions(transaction)?,
         transparent_inputs: compact_transparent_inputs(transaction),
         transparent_outputs: compact_transparent_outputs(transaction),
-    })
-}
-
-fn compact_transaction_with_transaction_id(
-    index: u64,
-    transaction_id: TransactionId,
-    transaction: &ZebraTransaction,
-) -> Result<CompactTransaction, CanonicalBlockConstructionError> {
-    Ok(CompactTransaction {
-        index,
-        transaction_id,
-        data: compact_transaction_data(transaction)?,
     })
 }
 
