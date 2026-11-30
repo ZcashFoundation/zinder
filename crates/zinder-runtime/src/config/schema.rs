@@ -631,6 +631,46 @@ mod tests {
     }
 
     #[test]
+    fn range_admission_defaults_follow_the_listener_with_partial_overrides() -> eyre::Result<()> {
+        let omitted = ZinderConfig::default();
+        assert_eq!(
+            omitted.compat.range_admission.max_streams_per_client.get(),
+            16
+        );
+        assert_eq!(
+            omitted.query.range_admission.max_streams_per_client.get(),
+            4
+        );
+
+        let configured: ZinderConfig = ConfigLoader::new()
+            .with_zinder_env_from_map(
+                [
+                    ("ZINDER_COMPAT__RANGE_ADMISSION__CLIENT_KEY", "subnet"),
+                    ("ZINDER_QUERY__RANGE_ADMISSION__CLIENT_KEY", "subnet"),
+                ]
+                .map(|(key, setting)| (key.to_owned(), setting.to_owned())),
+            )?
+            .load()?;
+        for (admission, limit) in [
+            (configured.compat.range_admission, 16),
+            (configured.query.range_admission, 4),
+        ] {
+            assert_eq!(admission.client_key, crate::RangeClientKey::Subnet);
+            assert_eq!(admission.max_streams_per_client.get(), limit);
+        }
+
+        let overridden: CompatSection =
+            toml::from_str("[range_admission]\nmax_streams_per_client = 4")?;
+        assert_eq!(overridden.range_admission.max_streams_per_client.get(), 4);
+        assert!(!overridden.is_empty());
+        assert!(
+            toml::from_str::<CompatSection>("[range_admission]\nmax_streams_per_client = 0")
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn discover_schema_leaf_paths_covers_nested_and_fallback_paths() {
         let paths = discover_schema_leaf_paths();
         assert!(paths.contains("deployment.profile"), "{paths:?}");

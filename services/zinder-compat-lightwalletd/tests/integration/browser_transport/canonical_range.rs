@@ -510,6 +510,7 @@ async fn compact_blocks_browser_listener_streams_canonical_boundary_and_rejects_
         Some(ORIGIN),
         writer,
         RawBlobRetention::None,
+        "",
     )
     .await?;
     let target = WebTarget {
