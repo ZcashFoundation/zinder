@@ -1276,8 +1276,8 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
         self.verify_full_payload_with_raw(&header_bytes, &index_and_trailer)
     }
 
-    fn scan_drop_behind(&self) -> Option<ScanDropBehind<'_, S>> {
-        self.source.scan_drop_behind()
+    fn one_pass_drop_behind(&self) -> Option<ScanDropBehind<'_, S>> {
+        self.source.one_pass_drop_behind()
     }
 
     fn verify_full_payload_with_raw(
@@ -1311,7 +1311,7 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
             &self.index,
             raw_index,
             &mut whole_digest,
-            self.scan_drop_behind(),
+            self.one_pass_drop_behind(),
         )?;
         whole_digest.update(raw_index);
         let computed: [u8; 32] = whole_digest.finalize().into();
@@ -1320,7 +1320,7 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
                 "portable shielded segment length or SHA-256 mismatch".to_owned(),
             ));
         }
-        if let Some(mut scan) = self.scan_drop_behind() {
+        if let Some(mut scan) = self.one_pass_drop_behind() {
             scan.consumed(ByteRange::new(
                 self.index.index_offset,
                 index_and_trailer.len(),
@@ -1446,7 +1446,7 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
             })?;
             hashes.push(hash);
         }
-        if let Some(mut scan) = self.scan_drop_behind() {
+        if let Some(mut scan) = self.one_pass_drop_behind() {
             scan.consumed(ByteRange::new(self.index.index_offset, byte_len));
         }
         Ok(hashes)
@@ -1541,7 +1541,6 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
                 scratch: &mut scratch,
                 sink: &mut sink,
             },
-            plan.block_count() > 1,
         )?;
         flush_packed_blocks(&mut packed_out, &mut out)?;
         Ok(out)
@@ -1581,7 +1580,6 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
                 scratch,
                 sink: &mut sink,
             },
-            true,
         )
     }
 
@@ -1619,7 +1617,6 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
                 scratch,
                 sink: &mut sink,
             },
-            true,
         )?;
         Ok(Some(bounded))
     }
@@ -1653,7 +1650,6 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
                 scratch,
                 sink: &mut sink,
             },
-            true,
         )?;
         flush_packed_blocks(&mut packed_out, &mut out)?;
         Ok(out)
@@ -1684,7 +1680,6 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
                 scratch,
                 sink: &mut sink,
             },
-            true,
         )
     }
 
@@ -1693,7 +1688,6 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
         plan: &ShieldedRangePlan,
         target: RangeEmitTarget<'_>,
         buffers: &mut EmitBuffers<'_, '_>,
-        scan: bool,
     ) -> Result<(), SettledShieldedSegmentError> {
         if target
             .cancel
@@ -1717,26 +1711,20 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
             ),
             _ => None,
         };
-        let mut drop_behind = scan.then(|| self.scan_drop_behind()).flatten();
-        let mut emit_step = |step: &ShieldedReadStep,
-                             step_scratch: &mut ShieldedReadScratch,
-                             step_sink: &mut StepOutputSink<'_>|
+        let emit_step = |step: &ShieldedReadStep,
+                         step_scratch: &mut ShieldedReadScratch,
+                         step_sink: &mut StepOutputSink<'_>|
          -> Result<(), SettledShieldedSegmentError> {
             let slab_bytes = match step.slab_byte_range() {
-                Some(byte_range) => {
-                    let bytes = self
-                        .source
+                Some(byte_range) => Some(
+                    self.source
                         .read_vec_at(byte_range.offset, byte_range.len)
                         .inspect_err(|_| {
                             for row_idx in step.row_range() {
                                 self.index.rows[row_idx].mark_invalid();
                             }
-                        })?;
-                    if let Some(scan) = &mut drop_behind {
-                        scan.consumed(byte_range);
-                    }
-                    Some(bytes)
-                }
+                        })?,
+                ),
                 None => None,
             };
             self.index.verify_and_emit_step(

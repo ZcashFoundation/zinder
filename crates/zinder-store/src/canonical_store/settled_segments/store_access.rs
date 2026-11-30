@@ -1022,11 +1022,10 @@ pub(in crate::canonical_store) fn read_raw_blocks_in_range_split(
         };
         let end = entry.end_block.height;
         let following = std::iter::from_fn(|| heights.next_if(|(_, next)| *next <= end));
-        let mut drop_behind = reader.scan_drop_behind();
         for (idx, height) in std::iter::once((idx, height)).chain(following) {
             out[idx] = Some(
                 reader
-                    .read_raw_block_for_scan(height, &mut drop_behind)
+                    .read_raw_block(height)
                     .map_err(SettledSegmentsError::RawBlock)?,
             );
         }

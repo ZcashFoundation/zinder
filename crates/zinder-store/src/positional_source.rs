@@ -46,37 +46,22 @@ impl ByteRange {
 
 type DiscardScanPages<S> = fn(&S, u64, NonZeroU64);
 
-fn bounded_file_scan(file: &File, constrained: bool) -> Option<DiscardScanPages<File>> {
-    if !constrained {
-        return None;
-    }
-    #[cfg(target_os = "linux")]
+#[cfg(target_os = "linux")]
+fn discard_file_pages(source: &File, offset: u64, len: NonZeroU64) {
+    #[cfg(test)]
     {
-        use rustix::fs::{Advice, fadvise};
-        if let Err(error) = fadvise(file, 0, None, Advice::Random) {
-            tracing::debug!(target: "zinder::store", %error, "could not advise settled segment readahead");
-        }
-        Some(|source, offset, len| {
-            #[cfg(test)]
-            {
-                use std::os::unix::fs::MetadataExt as _;
-                tracing::trace!(
-                    target: "zinder::store",
-                    event = "settled_scan_discard_pages",
-                    inode = source.metadata().map_or(0, |meta| meta.ino()),
-                    offset,
-                    len = len.get()
-                );
-            }
-            if let Err(error) = fadvise(source, offset, Some(len), Advice::DontNeed) {
-                tracing::debug!(target: "zinder::store", %error, "could not discard settled segment scan pages");
-            }
-        })
+        use std::os::unix::fs::MetadataExt as _;
+        tracing::trace!(
+            target: "zinder::store",
+            event = "settled_scan_discard_pages",
+            inode = source.metadata().map_or(0, |meta| meta.ino()),
+            offset,
+            len = len.get()
+        );
     }
-    #[cfg(not(target_os = "linux"))]
+    if let Err(error) = rustix::fs::fadvise(source, offset, Some(len), rustix::fs::Advice::DontNeed)
     {
-        let _ = file;
-        None
+        tracing::debug!(target: "zinder::store", %error, "could not discard settled segment scan pages");
     }
 }
 
@@ -88,20 +73,21 @@ pub(crate) struct TrackedScanPages<S> {
 }
 
 impl TrackedScanPages<File> {
-    pub(crate) fn for_file(file: &File, constrained: bool) -> Option<Box<Self>> {
-        let discard = bounded_file_scan(file, constrained)?;
+    fn for_file(constrained: bool) -> Option<Box<Self>> {
+        if !constrained {
+            return None;
+        }
         #[cfg(target_os = "linux")]
         {
             let page_size = NonZeroU64::new(u64::try_from(rustix::param::page_size()).ok()?)?;
             Some(Box::new(Self {
-                discard,
+                discard: discard_file_pages,
                 page_size,
                 partial: Mutex::new(VecDeque::new()),
             }))
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = discard;
             None
         }
     }
@@ -257,7 +243,7 @@ pub(crate) struct SegmentSource<S> {
 impl SegmentSource<File> {
     pub(crate) fn file(source: File, kind: &'static str, constrained: bool) -> Self {
         Self {
-            scan_pages: TrackedScanPages::for_file(&source, constrained),
+            scan_pages: TrackedScanPages::for_file(constrained),
             source,
             metrics: Some((
                 metrics::counter!("zinder_store_settled_segment_pread_bytes_total", "kind" => kind),
@@ -276,7 +262,11 @@ impl<S> SegmentSource<S> {
         }
     }
 
-    pub(crate) fn scan_drop_behind(&self) -> Option<ScanDropBehind<'_, S>> {
+    /// Releases consumed pages of a one-pass read under the constrained policy.
+    ///
+    /// Served range reads must not use it. Wallets reread their ranges, and
+    /// releasing those pages turns every repeat into a disk read.
+    pub(crate) fn one_pass_drop_behind(&self) -> Option<ScanDropBehind<'_, S>> {
         self.scan_pages
             .as_deref()
             .map(|pages| ScanDropBehind::tracked(&self.source, pages))

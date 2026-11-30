@@ -2648,67 +2648,118 @@ fn assert_raw_file_cap_presplit(modules: SettledSegmentModules) -> TestResult {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-#[test]
-fn canonical_reconstruction_discards_cold_supplement_chunks_only_when_constrained() -> TestResult {
-    use std::os::unix::fs::MetadataExt as _;
+const PAGE_RELEASE_BLOCKS: u32 = 512;
 
-    use super::store_access::{SegmentReplayReaders, reconstruct_segment_compact_range};
-
-    const BLOCKS: u32 = 512;
-    let dir = TempDir::new()?;
+/// Seals one segment with every module and uncompressed 16-block supplement chunks.
+fn seal_page_release_segment(
+    root: &Path,
+) -> Result<SettledSegmentIndexEntry, Box<dyn std::error::Error>> {
     let config = SettledSegmentSealerConfig::new(
         Network::ZcashRegtest,
         TEST_SCHEMA_VERSION,
         SettledSegmentModules {
             supplement: true,
-            raw_bodies: false,
+            raw_bodies: true,
         },
     )
-    .with_segment_blocks(BLOCKS)
+    .with_segment_blocks(PAGE_RELEASE_BLOCKS)
     .with_supplement_options(SettledSupplementSegmentWriteOptions {
         codec: crate::SupplementCompressionCodec::None,
         chunk_blocks: 16,
-    });
-    let mut sealer = SettledSegmentSealer::new(dir.path(), config, None)?;
-    let entry =
-        push_synthetic_range(&mut sealer, 1..=BLOCKS, false)?.ok_or("expected sealed stride")?;
-    let paths = SettledSegmentFilePaths::for_entry(dir.path(), &entry)?;
-    let supplement_path = paths.supplement.ok_or("missing supplement path")?;
-    let inode = fs::metadata(supplement_path)?.ino().to_string();
-    let is_supplement_discard = |event: &zinder_testkit::CapturedEvent| {
-        event.field("event") == Some("settled_scan_discard_pages")
-            && event.field("inode") == Some(inode.as_str())
+    })
+    .with_raw_block_codec(RawBlockCodec::None);
+    let mut sealer = SettledSegmentSealer::new(root, config, None)?;
+    Ok(
+        push_synthetic_range(&mut sealer, 1..=PAGE_RELEASE_BLOCKS, true)?
+            .ok_or("expected sealed stride")?,
+    )
+}
+
+fn released_pages(capture: &zinder_testkit::LogCapture) -> bool {
+    capture.any(|event| event.field("event") == Some("settled_scan_discard_pages"))
+}
+
+#[test]
+fn constrained_readers_keep_the_pages_of_served_reads() -> TestResult {
+    use super::store_access::{
+        SegmentReplayReaders, SegmentStoreContext, read_raw_blocks_in_range_split,
+        reconstruct_segment_compact_range,
     };
+
+    let dir = TempDir::new()?;
+    let entry = seal_page_release_segment(dir.path())?;
+    let entries = std::slice::from_ref(&entry);
     let range = BlockHeightRange::inclusive(entry.start_height, entry.end_block.height);
-    let expected: Vec<_> = (1..=BLOCKS)
+    let expected: Vec<_> = (1..=PAGE_RELEASE_BLOCKS)
         .map(|height| build_block_input(height, false).compact_block)
         .collect();
+    let db = rust_rocksdb::DB::open_default(dir.path().join("empty.rocksdb"))?;
+    let stored =
+        super::super::CanonicalStoredSet::new(crate::RawBlobRetention::All, BlockHeight::new(0));
     for budget in [NonZeroU64::new(1), None] {
-        let cache = SettledSegmentReaderCache::with_corpus_budget(
-            dir.path(),
-            std::slice::from_ref(&entry),
-            budget,
-        )?;
-        let readers = SegmentReplayReaders {
-            shielded: cache.get_or_open_shielded(&entry)?,
-            supplement: cache.get_or_open_supplement(&entry)?,
+        let served = SettledSegmentReaderCache::with_corpus_budget(dir.path(), entries, budget)?;
+        let readers = served.get_or_open(&entry)?;
+        let supplement = readers.supplement.ok_or("missing cached supplement")?;
+        let replay_readers = SegmentReplayReaders {
+            shielded: readers.shielded,
+            supplement: Some(Arc::clone(&supplement)),
         };
-        let cold = zinder_testkit::LogCapture::install_for_target("zinder::store");
-        assert_eq!(
-            reconstruct_segment_compact_range(&readers, range)?,
-            expected
-        );
-        assert_eq!(cold.any(is_supplement_discard), budget.is_some());
-        drop(cold);
+        let ctx = SegmentStoreContext {
+            db: &db,
+            segment_cache: Some(&served),
+            sealed_segments: Some(entries),
+        };
+        let capture = zinder_testkit::LogCapture::install_for_target("zinder::store");
+        for _ in 0..2 {
+            assert_eq!(
+                reconstruct_segment_compact_range(&replay_readers, range)?,
+                expected
+            );
+            assert_eq!(
+                supplement.read_range(range.start, range.end)?.len(),
+                expected.len()
+            );
+            let raw = read_raw_blocks_in_range_split(ctx, stored, range)?;
+            assert!(raw.iter().all(Option::is_some));
+        }
+        assert!(!released_pages(&capture), "served reads released pages");
+    }
+    Ok(())
+}
 
-        let hit = zinder_testkit::LogCapture::install_for_target("zinder::store");
-        let single = BlockHeightRange::inclusive(range.start, range.start);
+#[cfg(target_os = "linux")]
+#[test]
+fn constrained_readers_release_the_pages_of_canonical_replay() -> TestResult {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let dir = TempDir::new()?;
+    let entry = seal_page_release_segment(dir.path())?;
+    let entries = std::slice::from_ref(&entry);
+    let supplement_path = SettledSegmentFilePaths::for_entry(dir.path(), &entry)?.supplement;
+    let supplement_inode = fs::metadata(supplement_path.ok_or("missing supplement path")?)?
+        .ino()
+        .to_string();
+    let headers: Vec<_> = (1..=PAGE_RELEASE_BLOCKS)
+        .map(|height| build_block_fixture(height).canonical_facts.block_header)
+        .collect();
+    for budget in [NonZeroU64::new(1), None] {
+        // A new reader starts with an empty decompressed-chunk cache, so replay reads the file.
+        let replay = SettledSegmentReaderCache::with_corpus_budget(dir.path(), entries, budget)?;
+        let supplement = replay
+            .get_or_open_supplement(&entry)?
+            .ok_or("missing replay supplement")?;
+        let capture = zinder_testkit::LogCapture::install_for_target("zinder::store");
         assert_eq!(
-            reconstruct_segment_compact_range(&readers, single)?,
-            expected[..1]
+            supplement.read_range_for_headers(&headers)?.len(),
+            headers.len()
         );
-        assert!(!hit.any(is_supplement_discard));
+        assert_eq!(
+            capture.any(|event| {
+                event.field("event") == Some("settled_scan_discard_pages")
+                    && event.field("inode") == Some(supplement_inode.as_str())
+            }),
+            budget.is_some()
+        );
     }
     Ok(())
 }
@@ -2957,8 +3008,7 @@ fn settled_corpus_admission_reports_exact_bytes_and_warns_only_below_budget() ->
 }
 
 #[cfg(target_os = "linux")]
-#[path = "../../../tests/common/payload_page_probe.rs"]
-mod payload_page_probe;
+use crate::payload_page_probe;
 
 const SCAN_STREAMS: usize = 4;
 const SCAN_ROUNDS: usize = 3;
@@ -2975,7 +3025,7 @@ type ScanRoundResult = Result<ScanRound, Box<dyn std::error::Error + Send + Sync
 type ScanWorkerResult = Result<Vec<ScanRound>, Box<dyn std::error::Error + Send + Sync>>;
 
 #[test]
-fn constrained_and_unbounded_readers_serve_concurrent_settled_ranges() -> TestResult {
+fn constrained_and_unbounded_readers_keep_concurrently_reread_ranges_resident() -> TestResult {
     let dir = TempDir::new()?;
     let entry = seal_dense_scan_segment(dir.path())?;
     let path = SettledSegmentFilePaths::for_entry(dir.path(), &entry)?.shielded;
@@ -3053,7 +3103,7 @@ fn constrained_and_unbounded_readers_serve_concurrent_settled_ranges() -> TestRe
             }
         }
         #[cfg(target_os = "linux")]
-        assert_concurrent_scan_residency(&probe, calibration, &streams, residency, budget)?;
+        assert_concurrent_scan_residency(calibration, &streams, residency, budget)?;
     }
     Ok(())
 }
@@ -3270,7 +3320,6 @@ fn shielded_scan_hints(
 
 #[cfg(target_os = "linux")]
 fn assert_concurrent_scan_residency(
-    probe: &payload_page_probe::PayloadPageProbe,
     calibration: Option<payload_page_probe::PageResidency>,
     streams: &[Vec<ScanRound>],
     residency: Vec<io::Result<Option<payload_page_probe::PageResidency>>>,
@@ -3283,7 +3332,7 @@ fn assert_concurrent_scan_residency(
             .iter()
             .map(|s| s[round].elapsed.as_micros())
             .collect();
-        let mut hints: Vec<_> = streams
+        let hints: Vec<_> = streams
             .iter()
             .flat_map(|s| s[round].discard_hints.iter())
             .collect();
@@ -3297,34 +3346,16 @@ fn assert_concurrent_scan_residency(
                 hints.len()
             );
         }
-        if budget.is_some() {
-            hints.sort_unstable_by_key(|hint| hint.start);
-            let mut covered = probe.interior.start;
-            for hint in hints {
-                assert!(hint.start >= probe.interior.start && hint.end <= probe.interior.end);
-                assert!(hint.start <= covered, "discard gap before {hint:?}");
-                assert_eq!(hint.start % probe.page_size, 0);
-                assert_eq!(hint.end % probe.page_size, 0);
-                covered = covered.max(hint.end);
-            }
-            assert_eq!(covered, probe.interior.end);
-        } else {
-            assert_eq!(hints, [] as [&std::ops::Range<usize>; 0]);
-        }
+        assert!(
+            hints.is_empty(),
+            "served reads under budget {budget:?} released {hints:?}"
+        );
         if calibrated {
             let measured = sample.ok_or("residency probe stopped working after calibration")?;
-            if let Some(limit) = budget {
-                assert!(
-                    measured.confirms_eviction(),
-                    "constrained scan retained {measured:?}"
-                );
-                assert!(u64::try_from(measured.resident * probe.page_size)? < limit.get());
-            } else {
-                assert!(
-                    measured.mostly_resident(),
-                    "unbounded scan retained {measured:?}"
-                );
-            }
+            assert!(
+                measured.mostly_resident(),
+                "reread range under budget {budget:?} retained {measured:?}"
+            );
         }
     }
     Ok(())

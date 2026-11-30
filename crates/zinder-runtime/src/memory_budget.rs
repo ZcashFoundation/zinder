@@ -6,7 +6,8 @@ use zinder_store::container_memory_budget_bytes;
 ///
 /// Rule: `min(budget / 8, 512 MiB)`, floored at 128 MiB when no cgroup limit is
 /// detectable. The budget bounds the `RocksDB` block cache. Canonical settled
-/// segments use buffered file reads and have a separate readahead policy.
+/// segments use buffered file reads, and ADR-0005 decision 10 sets their
+/// page-cache policy.
 #[must_use]
 pub fn canonical_reader_block_cache_bytes() -> u64 {
     canonical_reader_block_cache_bytes_for(container_memory_budget_bytes())

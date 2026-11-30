@@ -14,7 +14,7 @@ Tests are split into tiers by where they live. Each tier has a
 | T0 unit | `#[cfg(test)]` modules in `src/` | `ci` | Nothing | Every pull request |
 | T1 integration | `tests/integration/` | `ci` | Nothing | Every pull request |
 | T1 PostgreSQL | `services/zinder-bench/tests/integration/postgres_canonical_replay.rs` | `ci-postgres` | A fresh, disposable PostgreSQL database | Every pull request |
-| T2 perf | `tests/perf/` | `ci-perf` | Nothing | Every pull request |
+| T2 perf | `tests/perf/`, or a crate's `#[cfg(test)] mod perf` when the code it measures is private to the crate | `ci-perf` | Nothing | Every pull request |
 | T3 live | `tests/live/` | `ci-live` | A running node, and for some tests more endpoints | Nightly, on node-facing pull requests, and weekly on Testnet |
 | T4 parity | `tests/parity/` in `zinder-client` | `ci-parity` | Nothing; it uses fixtures | Every pull request |
 
@@ -1060,6 +1060,7 @@ after the others finish.
 | Question | Run | Result |
 | --- | --- | --- |
 | Did a read path get slower? | `cargo nextest run --profile=ci-perf` | Fails when `services/zinder-query/tests/perf/perf_smoke.rs` exceeds its budgets: 250 ms for the visible tip, 2 s for a compact block range, and 5 s for a full block range of 1,000 blocks. |
+| Does a reader with less memory than the settled corpus serve repeated ranges from memory? | `cargo nextest run --profile=ci-perf -E 'test(/^perf::constrained/)'` | Fails when `crates/zinder-store/src/perf.rs` fetches more than 5% of its corpus from storage on a reread, when reread pages leave the page cache, or when a one-pass verification leaves them cached. |
 | How fast are reads against a real node? | `read_endpoint_latency_baseline` on Regtest, with `--no-capture` | Prints one `live_latency_baseline` line with microsecond timings. Nothing is asserted; compare the line across changes. |
 | What does each block cost the writer and projector at the tip? | `zinder-bench rocksdb-tip-replay` | Follow [section 4 of the zinder-bench README](../../services/zinder-bench/README.md#4-measure-per-block-cost-at-the-tip). |
 | Does a deep reorg fit the wallet transition limit? | `zinder-bench rocksdb-tip-reorg` | Follow [section 5 of the zinder-bench README](../../services/zinder-bench/README.md#5-measure-a-deep-reorg-at-the-tip). |
