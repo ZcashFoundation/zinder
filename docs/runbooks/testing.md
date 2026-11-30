@@ -923,11 +923,18 @@ ZINDER_TEST_LIVE=1 \
   ZINDER_TEST_PARITY_LIGHTWALLETD_ADDR=http://127.0.0.1:9088 \
   ZINDER_TEST_PARITY_TRANSPARENT_ADDRESS=tmDpFafuBHKGUYmuwLsrxWJrwcnSyzEEtYx \
   cargo nextest run -p zinder-compat-lightwalletd --profile=ci-live --run-ignored=all \
-    -E 'test(/^live::parity_against_lightwalletd::/) and not test(/mempool/)'
+    -E 'test(/^live::parity_against_lightwalletd::/) and not test(/mempool/) and not test(tree_state_matches_reference_before_sapling_activation)'
 ```
 
 CI excludes the mempool parity tests, because this fixed-height setup has no
 live mempool composition.
+
+The `zebra-sapling-boundary` parity job activates Sapling at height 2. It loads
+a checkpointed Overwinter block at height 1 and mines through height 4. On
+the standard schedule, Sapling activates at height 1. The predecessor is
+genesis, which requires a hash selector.
+The boundary job queries height 1 by height and by hash and logs both servers'
+answers for each selector. [Boundary fixture configuration](../../deploy/zebra/regtest-sapling-boundary.toml)
 
 The [parity workflow](../../.github/workflows/parity-compat.yml) builds a
 pinned version of [Compact Block Bench](https://github.com/dismad/cbb) and
