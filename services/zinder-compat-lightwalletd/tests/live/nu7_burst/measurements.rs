@@ -13,7 +13,7 @@ use metrics::{
 use parking_lot::Mutex;
 use zinder_query::BROADCAST_BYTE_BUDGET;
 
-use super::{SendSample, TipProbes};
+use super::SendSample;
 
 #[derive(Clone, Default)]
 pub(super) struct BurstMetrics {
@@ -57,7 +57,7 @@ impl BurstMetrics {
         mode: &str,
         phase: &str,
         results: &[SendSample],
-        probes: &TipProbes,
+        tip_checks: usize,
     ) {
         if !self.report_enabled {
             return;
@@ -93,8 +93,7 @@ impl BurstMetrics {
             send_p99_us = percentile(99),
             ?error_codes,
             ?grpc_codes,
-            tip_checks = probes.successes,
-            tip_receive_refusals = probes.receive_refusals,
+            tip_checks,
         );
     }
 }

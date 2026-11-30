@@ -4,7 +4,7 @@ mod measurements;
 
 use std::{convert::Infallible, pin::pin, sync::Arc, time::Duration};
 
-use eyre::{Result, ensure, eyre};
+use eyre::{Result, WrapErr as _, ensure, eyre};
 
 use futures_util::future::join_all;
 use parking_lot::Mutex;
@@ -519,7 +519,7 @@ impl ServingMode {
             },
         ));
         let sends_done = Notify::new();
-        let (results, probes) = tokio::join!(
+        let (results, tip_checks) = tokio::join!(
             async {
                 let results = sends.await;
                 sends_done.notify_one();
@@ -527,10 +527,16 @@ impl ServingMode {
             },
             self.probe_during_wave(&sends_done)
         );
-        let probes = probes?;
-        metrics.report(self.name, phase, &results, &probes);
+        let tip_checks = tip_checks.wrap_err_with(|| {
+            format!(
+                "GetLatestBlock failed during {phase} in {} mode with {} send clients",
+                self.name,
+                submissions.len()
+            )
+        })?;
+        metrics.report(self.name, phase, &results, tip_checks);
         let mut retries = Vec::new();
-        let mut backoff = probes.retry_after;
+        let mut backoff = Duration::ZERO;
         for (sample, tx) in results.into_iter().zip(submissions) {
             match sample.reply {
                 Ok(reply) => assert_send_reply(&reply, tx, expected_code),
@@ -543,7 +549,7 @@ impl ServingMode {
         assert_eq!(metrics.refusals(), 0, "{phase} {}", self.name);
         assert_eq!(
             metrics.receive_refusals(),
-            retries.len() + probes.receive_refusals,
+            retries.len(),
             "{phase} {}",
             self.name
         );
@@ -553,31 +559,20 @@ impl ServingMode {
                 let reply = send(self.tip_client.clone(), tx.request.clone()).await?;
                 assert_send_reply(&reply, tx, expected_code);
             }
-            assert_tip(&mut self.tip_client.clone(), self.height).await?;
         }
         Ok(())
     }
 
-    async fn probe_during_wave(&self, sends_done: &Notify) -> Result<TipProbes> {
+    async fn probe_during_wave(&self, sends_done: &Notify) -> Result<usize, Status> {
         let mut client = self.tip_client.clone();
-        let mut probes = TipProbes::default();
+        let mut tip_checks = 0;
         loop {
-            let interval = match assert_tip(&mut client, self.height).await {
-                Ok(()) => {
-                    probes.successes += 1;
-                    Duration::from_millis(1)
-                }
-                Err(status) => {
-                    let backoff = receive_backoff(&status)?;
-                    probes.receive_refusals += 1;
-                    probes.retry_after = probes.retry_after.max(backoff);
-                    backoff
-                }
-            };
+            assert_tip(&mut client, self.height).await?;
+            tip_checks += 1;
             tokio::select! {
                 biased;
-                () = sends_done.notified() => return Ok(probes),
-                () = tokio::time::sleep(interval) => {}
+                () = sends_done.notified() => return Ok(tip_checks),
+                () = tokio::time::sleep(Duration::from_millis(1)) => {}
             }
         }
     }
@@ -593,13 +588,6 @@ struct SendSample {
     latency: Duration,
     bytes: usize,
     reply: Result<SendResponse, tonic::Status>,
-}
-
-#[derive(Default)]
-struct TipProbes {
-    successes: usize,
-    receive_refusals: usize,
-    retry_after: Duration,
 }
 
 fn assert_send_reply(reply: &SendResponse, submission: &Submission, expected_code: i32) {

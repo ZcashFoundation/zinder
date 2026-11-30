@@ -694,10 +694,10 @@ and 128 independent clients while the transactions are pending and again
 after mining. Waves above 24 clients repeat signed transactions. Both modes
 talk to the node through a local TCP proxy. Wallet serving also has one
 direct fallback to the same node.
-A separate tip probe in each mode must finish while the proxy holds the
-node's reply to a resubmission. After mining, the test
-stops the proxy and checks that a resubmission through the fallback returns
-the transaction id with code 0.
+A failed tip probe fails the wave. A separate tip probe in each mode must
+finish while the proxy holds the node's reply to a resubmission. After mining,
+the test stops the proxy and checks that a resubmission through the fallback
+returns the transaction id with code 0.
 
 On Zebra, set `ZINDER_TEST_NU7_BURST_REPORT=1` to log the measurements.
 Each `nu7_broadcast_burst` log entry reports the mode, phase, client count,
