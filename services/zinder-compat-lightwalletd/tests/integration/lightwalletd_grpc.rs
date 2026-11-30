@@ -554,8 +554,8 @@ async fn lightd_info_and_latest_block_follow_the_identity_contract() -> eyre::Re
 /// zingolib accepts the reported `lightwalletProtocolVersion`.
 ///
 /// zingolib refuses to sync unless the field parses as
-/// `vMAJOR.MINOR.PATCH` and is at least 0.5.0 (zingolabs/zingolib `f930d80`,
-/// `pepper-sync/src/client.rs:104-143`, checked at `sync.rs:464`). The pinned
+/// `[v]MAJOR.MINOR.PATCH` and is at least 0.5.0 (zingolabs/zingolib `846ae80`,
+/// `crates/pepper-sync/src/client.rs:99-136`). The pinned
 /// reference lightwalletd reports the vendored `lightwallet-protocol` tag here,
 /// so Zinder reports `LIGHTWALLETD_PROTOCOL_VERSION` (`v0.6.0`).
 #[tokio::test]
