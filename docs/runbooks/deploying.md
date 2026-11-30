@@ -8,7 +8,7 @@ Each supported deployment runs against persistent storage on one host (`rocksdb`
 
 ## Step 1: Choose a preset
 
-Select the deployment profile (`ZINDER_DEPLOYMENT__PROFILE=light-wallet|wallet|explorer` in `zinder.env`, or `--preset <light-wallet|wallet|explorer>` on direct CLI invocations) that matches what your clients read. All presets build complete canonical history from genesis unless configured with a checkpoint override.
+Select the deployment profile (`ZINDER_DEPLOYMENT__PROFILE=light-wallet|wallet|explorer` in `zinder.env`, or `--preset <light-wallet|wallet|explorer>` on direct CLI invocations) that matches what your clients read. Every preset builds complete canonical history from block 1 and rejects a checkpoint override. To see which wallets each preset can serve, read [Which wallets an endpoint can serve](#which-wallets-an-endpoint-can-serve) before you pick one.
 
 | Preset (`deployment.profile`) | Roles run | Mainnet disk (approximate, height 3.59M) | Transaction bodies & transparent reads |
 | --- | --- | --- | --- |
@@ -248,6 +248,68 @@ To run an unreleased checkout instead of published images, leave `DEPLOY_VERSION
 docker compose --env-file deploy/profiles/testnet/deploy.env \
   -f deploy/docker-compose.yml up -d --build
 ```
+
+<a id="which-wallets-an-endpoint-can-serve"></a>
+
+## Which wallets an endpoint can serve
+
+A configuration can pass a smoke test and still fail a wallet's restore or first sync. Pick the configuration from the wallets you plan to advertise the endpoint to. `wallet` is the recommended configuration for every wallet below. `compact-blocks` cannot serve most of them, and Zallet has a hard requirement for full blocks. [Lightwalletd compatibility](../reference/lightwalletd-compatibility.md) describes each method.
+
+| Wallet | Configuration to advertise | Wallet behavior behind it |
+| --- | --- | --- |
+| ZODL Android | `wallet`, [complete history](#history-from-block-1), [tree-state coverage](#tree-state-coverage) | Fetches subtree roots before it processes blocks and a tree state for each block batch (`CompactBlockProcessor.kt`). |
+| ZODL iOS | Same as ZODL Android | Requests tree states at chunk boundaries through Slipstream (`scheduler.rs`) and fetches transactions to enhance them (`BlockEnhancer.swift`). |
+| Slipstream | Same as ZODL Android | Reads subtree roots from index 0 on restore (`engine.rs`), and its follow passes refresh transparent UTXOs and history (`transparent.rs`, `enhance.rs`). |
+| Vizor | Same as ZODL Android | Calls the same tree-state and subtree-root methods in its sync engine (`sync_engine/lwd.rs`). |
+| Wallets built on librustzcash | `wallet` with complete history | Ironwood backfill requeues scanning from the NU6.3 activation (librustzcash issue 3176), so the endpoint needs history from block 1. |
+| Zingo (zingolib) | `wallet` with complete history | Calls `GetBlockRangeNullifiers` (`fetch.rs`) and starts a first sync from the block before the wallet birthday (`sync.rs`). Its sync is transparent-heavy. |
+| Edge | `wallet` | Reads UTXOs and `GetTaddressTxids` on its live path (`fetch.rs`). |
+| Zkool | `wallet`, plus `--full-blocks` for Ledger signing | Sends one `GetTaddressTxids` per address during gap-limit discovery and calls `GetTransaction` (`lwd.rs`, `transparent.rs`). |
+| Zallet | `wallet` with `--full-blocks` from the first build (hard requirement) | Scans full blocks through native `WalletQuery` (`steps.rs`), and its backend preflight refuses a store without them (`chain.rs`). |
+
+The file names point into each wallet's repository. Re-check them when you certify a new wallet release.
+
+### Serving mode
+
+`compact-blocks` serving answers only `GetLightdInfo`, `GetLatestBlock`, `GetBlock`, and `GetBlockRange`. It returns `UNIMPLEMENTED` for every other method except `Ping`, so ZODL, Slipstream, Zingo, Edge, and Vizor cannot sync from it. Do not advertise a `compact-blocks` endpoint to them. See [Runtime serving selection](../reference/lightwalletd-compatibility.md#runtime-serving-selection).
+
+<a id="history-from-block-1"></a>
+
+### History from block 1
+
+A wallet-facing endpoint keeps all history from block 1, never a checkpoint start. A transaction at any height can spend an output created earlier, and wallets restore from old birthdays, so a store that starts later cannot answer them. On such a store, a `GetTransaction` mempool miss returns `FAILED_PRECONDITION`, and a request for a subtree root completed before the retained history returns `NOT_FOUND` unless the store was built with the complete root prefix. These errors end restores in Slipstream, ZODL, and Zingo.
+
+Every preset enforces this:
+
+- Ingest rejects `ingest.run_overrides.checkpoint_height` and refuses an existing store whose history starts after block 1.
+- The wallet-facing readers, `zinder-query` and `zinder-compat-lightwalletd`, refuse to serve a store that starts later.
+- Edge-snapshot bootstrap refuses a snapshot whose first retained block is above block 1. Bootstrap only from a snapshot whose history starts at block 1.
+
+Following the chain cannot repair omitted history, so rebuild the store. [ADR-0014](../adrs/0014-consumer-neutral-wallet-data-plane.md) decision 3 records this contract. Only a hand-configured deployment with no preset can open a checkpointed store, and it is not wallet-facing.
+
+<a id="tree-state-coverage"></a>
+
+### Tree-state coverage
+
+Do not advertise the endpoint until `zinder_ingest_tree_state_densification_complete` is `1` and `/readyz` returns `200`. A reader reports ready while tree-state coverage is incomplete. Until the pass confirms coverage, a tree state at a height without a stored checkpoint can be rebuilt by replaying up to 99 blocks, and concurrent restores slow down sharply. [ADR-0016](../adrs/0016-wallet-serving-readiness.md) records the measurement.
+
+- The gauge is `1` when every settled stride satisfies the configured checkpoint selection, which is every block by default. It does not show that a deployment configured for sparse checkpoints is dense.
+- Scrape the gauge from the ingest `/metrics` endpoint, which is `zinder serve` in a single-volume deployment or `zinder index` in a split one.
+- The gauge reads `0` until a confirmation scan finishes. On a dense Mainnet store with no saved watermark, that scan can take about an hour.
+- By default, the `wallet` preset stores a checkpoint at every height during construction, and the `explorer` preset constructs sparse checkpoints and fills them in the background, so expect a longer wait there.
+- The gauge is absent when densification is disabled or when ingest control is not configured. [Metrics](../reference/metrics.md#following-the-chain) describes the series.
+
+### Transparent reads
+
+Zingo, Edge, Zkool, and Slipstream follow passes read transparent history and UTXOs. Use `wallet`, which answers these reads from the local wallet projection. `light-wallet` forwards them to one node, and a forwarded address-history request that runs past 60 seconds ends with `DEADLINE_EXCEEDED`. [ADR-0023](../adrs/0023-deployment-profiles.md) decision 4 records the measured cost on a busy address.
+
+### Retained transaction bodies
+
+Without `--full-blocks`, `wallet` and `light-wallet` fetch mined transaction bodies from the `[node]` for `GetTransaction`. `wallet` also fetches the bodies of address-history rows from it. Zkool Ledger signing and Zingo cover requests call `GetTransaction` often, so their requests wait for those forwarded reads. Add `--full-blocks` to serve these bodies locally. `light-wallet` still forwards its address methods. Retention is fixed when the store is built, so choose it before the first sync. A change needs a rebuild, as [Step 1](#choose-a-profile) explains.
+
+### Node failover
+
+`light-wallet` requires exactly one `[node]` and rejects `[node_fallbacks.N]`. Every forwarded read and every broadcast depends on that node, and each forwarded read first checks that the node's network-upgrade schedule matches the served one. For an endpoint that must stay available through a network upgrade such as NU7 activation, prefer `wallet` with `[node_fallbacks.N]`. It answers transparent reads locally and fails a broadcast over to the fallbacks. See [Deploying on a VM](deploying-on-a-vm.md) for the fallback settings.
 
 <a id="before-you-expose-it"></a>
 

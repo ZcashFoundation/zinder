@@ -11,7 +11,7 @@ Pick the section that matches what you are doing. Each page states at the top wh
 
 ## Deploy & Operate
 
-Start with [Deploying Zinder](runbooks/deploying.md) for preset selection, host sizing, ports, cloud options, and the zero-TOML Docker Compose quickstart (or browse [deploy/README.md](../deploy/README.md)).
+Start with [Deploying Zinder](runbooks/deploying.md) for preset selection, which wallets each configuration can serve, host sizing, ports, cloud options, and the zero-TOML Docker Compose quickstart (or browse [deploy/README.md](../deploy/README.md)).
 
 - [Deploying on a VM](runbooks/deploying-on-a-vm.md): Compose + systemd, Zakura, node failover, and `zinder` binary verification.
 - [Deploying the single-volume container](runbooks/deploying-single-volume.md): single-volume `zinder serve` deployments on PaaS platforms (e.g., Railway) and Kubernetes `StatefulSet`.
