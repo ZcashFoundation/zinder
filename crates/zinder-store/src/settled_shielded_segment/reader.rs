@@ -1320,12 +1320,6 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
                 "portable shielded segment length or SHA-256 mismatch".to_owned(),
             ));
         }
-        if let Some(mut scan) = self.one_pass_drop_behind() {
-            scan.consumed(ByteRange::new(
-                self.index.index_offset,
-                index_and_trailer.len(),
-            ));
-        }
         Ok(())
     }
 
@@ -1445,9 +1439,6 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
                 self.index.rows[row_idx].mark_invalid();
             })?;
             hashes.push(hash);
-        }
-        if let Some(mut scan) = self.one_pass_drop_behind() {
-            scan.consumed(ByteRange::new(self.index.index_offset, byte_len));
         }
         Ok(hashes)
     }

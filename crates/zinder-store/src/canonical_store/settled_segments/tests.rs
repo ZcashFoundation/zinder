@@ -2766,7 +2766,7 @@ fn constrained_readers_release_the_pages_of_canonical_replay() -> TestResult {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn portable_cold_admission_discards_verified_payload_and_indexes_only_when_constrained()
+fn portable_cold_admission_discards_verified_payload_but_keeps_indexes_when_constrained()
 -> TestResult {
     const BLOCKS: u32 = 2_048;
     let dir = TempDir::new()?;
@@ -2874,7 +2874,7 @@ fn assert_cold_discard_ranges(
     }
     assert_eq!(
         (advised_payload, advised_index),
-        (constrained, constrained),
+        (constrained, false),
         "{}",
         path.display()
     );
