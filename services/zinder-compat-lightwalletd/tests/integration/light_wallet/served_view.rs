@@ -986,6 +986,49 @@ async fn utxo_and_balance_expire_tip_wait_and_refuse_without_extra_retry() -> Re
 }
 
 #[tokio::test]
+async fn forwarded_utxo_stream_mismatch_rate_at_25_second_block_spacing() -> Result<()> {
+    const PHASES: u32 = 25;
+    // Replay each one-second phase at its midpoint. Compress the clock 2:1
+    // for a 25-second block interval, a 5-second publication lag, and a
+    // 3-second tip wait. The lag is a fixture input.
+    const PHASE_WIDTH: Duration = Duration::from_millis(500);
+    const LAG_PHASES: u32 = 5;
+    let fixture = CatchUpFixture::new(
+        default_tip_wait(PHASE_WIDTH * 3),
+        ForwardedReadLimit::default(),
+    )?;
+    with_served_view_client(fixture.adapter.clone(), async |mut client| {
+        let mut mismatches = 0;
+        for phase in 0..PHASES {
+            fixture.reset_to_block2();
+            let next_reply = fixture.utxo_reply_count() + 1;
+            let publish = async {
+                if phase < LAG_PHASES {
+                    fixture.await_utxo_replies(next_reply).await?;
+                    let time_to_publish = PHASE_WIDTH * (LAG_PHASES - phase);
+                    tokio::time::sleep(time_to_publish.saturating_sub(PHASE_WIDTH / 2)).await;
+                }
+                fixture.publish_block3();
+                Ok::<(), eyre::Report>(())
+            };
+            let request = call_forwarded_method(&mut client, ForwardedMethod::AddressUtxosStream);
+            let (published, answer) = tokio::join!(biased; publish, request);
+            published?;
+            match answer {
+                Ok(answer) => assert_eq!(answer, ForwardedAnswer::UtxoHeights(vec![1, 3])),
+                Err(status) => {
+                    served_tip_mismatch(Err::<(), _>(status))?;
+                    mismatches += 1;
+                }
+            }
+        }
+        assert_eq!(mismatches, 2, "tip mismatches across {PHASES} phases");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn utxo_tip_wait_releases_forwarded_response_permit_before_waiting() -> Result<()> {
     let one = NonZeroU32::MIN;
     let reads = ForwardedReadLimit::new(ForwardedReadConfig::default().with_response_limit(

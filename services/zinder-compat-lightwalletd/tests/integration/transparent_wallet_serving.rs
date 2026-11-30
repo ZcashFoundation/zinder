@@ -12,6 +12,7 @@ use std::{
     },
 };
 
+use prost::Message as _;
 use tokio::{net::TcpListener, sync::oneshot};
 use tokio_stream::{StreamExt as _, wrappers::TcpListenerStream};
 use tonic::{Code, Request, transport::Server};
@@ -44,8 +45,8 @@ use zinder_store::{
     EventStreamStartPosition, RawBlobRetention, ServedTreeState,
 };
 use zinder_testkit::{
-    ChainFixture, FixtureTransactionRows, WalletServingStoreFixture,
-    sample_regtest_upgrade_activations,
+    CanonicalBaseline, CanonicalWriterFixture, ChainFixture, FixtureTransactionRows,
+    WalletServingStoreFixture, sample_regtest_upgrade_activations,
 };
 
 type WalletServingAdapter = LightwalletdGrpcAdapter<WalletServingQuery<()>>;
@@ -587,7 +588,7 @@ async fn address_utxos_with_zero_max_entries_return_every_utxo_like_lightwalletd
     Ok(())
 }
 
-/// A height that exceeds the response bound fails even with a smaller target.
+/// A height above the response cap fails for unary replies and bounded pages.
 #[tokio::test]
 async fn address_utxos_refuse_a_height_over_the_response_limit() -> eyre::Result<()> {
     let utxo_count = 1_001_u32;
@@ -629,6 +630,11 @@ async fn address_utxos_refuse_a_height_over_the_response_limit() -> eyre::Result
                 .into_inner(),
         )
         .await;
+        if max_entries == 0 {
+            assert!(stream_status.is_none());
+            assert_eq!(streamed.len(), u32_to_usize(utxo_count));
+            continue;
+        }
         assert_eq!(streamed, []);
         assert_eq!(
             stream_status.map(|status| status.code()),
@@ -889,6 +895,160 @@ async fn wallet_utxo_pages_continue_past_the_response_row_limit() -> eyre::Resul
         max_entries: 100_001,
     };
     assert_address_utxo_pages(&adapter, request, &[(1, 50_001), (2, 50_001), (3, 0)]).await
+}
+
+#[tokio::test]
+async fn wallet_stream_with_zero_limit_returns_every_output_above_unary_limits() -> eyre::Result<()>
+{
+    const HEIGHTS: u32 = 200;
+    const OUTPUTS_PER_HEIGHT: u32 = 1_000;
+    let (chain, address) = utxos_at_each_height(HEIGHTS, OUTPUTS_PER_HEIGHT)?;
+    let mut fixture =
+        WalletServingStoreFixture::from_chain(&chain, &sample_regtest_upgrade_activations())?;
+    let adapter = build_wallet_serving_adapter(&mut fixture)?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let server = Server::builder()
+        .add_service(adapter.into_server())
+        .serve_with_incoming(TcpListenerStream::new(listener));
+    let check = async {
+        let mut client = CompactTxStreamerClient::connect(endpoint).await?;
+        let request = all_address_utxos(address);
+        let mut outputs = client
+            .get_address_utxos_stream(request.clone())
+            .await?
+            .into_inner();
+        let mut encoded_bytes = 0;
+        for height in 1..=HEIGHTS {
+            for index in 0..OUTPUTS_PER_HEIGHT {
+                let row = outputs
+                    .message()
+                    .await?
+                    .ok_or_else(|| eyre::eyre!("missing output {index} at height {height}"))?;
+                assert_eq!(row.height, u64::from(height));
+                assert_eq!(row.txid, history_transaction_id(height).as_bytes());
+                assert_eq!(row.index, i32::try_from(index)?);
+                encoded_bytes += row.encoded_len();
+            }
+        }
+        assert!(outputs.message().await?.is_none());
+        assert!(encoded_bytes > 16 * 1024 * 1024, "{encoded_bytes} bytes");
+
+        let refusal = client
+            .get_address_utxos(request)
+            .await
+            .err()
+            .ok_or_else(|| eyre::eyre!("unary returned more than its response limit"))?;
+        assert_eq!(refusal.code(), Code::ResourceExhausted);
+        Ok(())
+    };
+    tokio::select! {
+        stopped = server => Err(eyre::eyre!("UTXO server stopped: {stopped:?}")),
+        outcome = check => outcome,
+    }
+}
+
+#[tokio::test]
+async fn wallet_stream_with_zero_limit_bounds_read_ahead_and_survives_append() -> eyre::Result<()> {
+    const HEIGHTS: u32 = 10;
+    const OUTPUTS_PER_HEIGHT: u32 = 350;
+    const MAX_STORAGE_PAGE: usize = 1_024;
+    const CHANNEL_CAPACITY: usize = 64;
+    let (chain, address) = utxos_at_each_height(HEIGHTS, OUTPUTS_PER_HEIGHT)?;
+    let mut writer = CanonicalWriterFixture::publish(
+        &CanonicalBaseline::new(&chain).through(BlockHeight::new(HEIGHTS - 1)),
+        &sample_regtest_upgrade_activations(),
+    )?;
+    let mut fixture = writer.serving_store_fixture()?;
+    let (adapter, reads) = counting_utxo_adapter(&mut fixture, None)?;
+    let request = all_address_utxos(address);
+    let mut outputs = adapter
+        .get_address_utxos_stream(Request::new(request.clone()))
+        .await?
+        .into_inner();
+    let first = outputs.next().await.transpose()?;
+    assert_eq!(first.map(|row| (row.height, row.index)), Some((1, 0)));
+    let reads_before_append = reads.outputs();
+    assert_eq!(reads_before_append, MAX_STORAGE_PAGE);
+    let committed = writer.append_live_block(&chain)?;
+    assert_eq!(committed.visible_tip().height, BlockHeight::new(HEIGHTS));
+
+    for received in 1..(HEIGHTS - 1) * OUTPUTS_PER_HEIGHT {
+        let row = outputs
+            .next()
+            .await
+            .transpose()?
+            .ok_or_else(|| eyre::eyre!("missing captured output {received}"))?;
+        assert_eq!(row.height, u64::from(received / OUTPUTS_PER_HEIGHT + 1));
+        assert_eq!(row.index, i32::try_from(received % OUTPUTS_PER_HEIGHT)?);
+        let read_ahead = reads.outputs() - u32_to_usize(received);
+        let bound = u32_to_usize(OUTPUTS_PER_HEIGHT) + MAX_STORAGE_PAGE + CHANNEL_CAPACITY + 1;
+        assert!(
+            read_ahead <= bound,
+            "{read_ahead} outputs ahead of the client"
+        );
+    }
+    assert!(outputs.next().await.is_none());
+    assert!(reads.outputs() > reads_before_append);
+
+    let mut current = writer.serving_store_fixture()?;
+    let current_adapter = build_wallet_serving_adapter(&mut current)?;
+    let mut newest = request;
+    newest.start_height = u64::from(HEIGHTS);
+    let current_outputs = current_adapter
+        .get_address_utxos(Request::new(newest))
+        .await?
+        .into_inner();
+    assert_eq!(
+        current_outputs.address_utxos.len(),
+        u32_to_usize(OUTPUTS_PER_HEIGHT)
+    );
+    Ok(())
+}
+
+fn all_address_utxos(address: String) -> lightwalletd::GetAddressUtxosArg {
+    lightwalletd::GetAddressUtxosArg {
+        addresses: vec![address],
+        start_height: 1,
+        max_entries: 0,
+    }
+}
+
+fn utxos_at_each_height(
+    heights: u32,
+    outputs_per_height: u32,
+) -> eyre::Result<(ChainFixture, String)> {
+    let address = transparent_address(0x59);
+    let script = address.script().as_raw_bytes().to_vec();
+    let script_hash = TransparentAddressScriptHash::of_script_pub_key(&script);
+    let mut chain = ChainFixture::new(Network::ZcashRegtest)
+        .with_raw_blob_retention(RawBlobRetention::All)
+        .extend_blocks(heights);
+    for height in 1..=heights {
+        let block = chain
+            .block_at(BlockHeight::new(height))
+            .ok_or_else(|| eyre::eyre!("UTXO fixture must include block {height}"))?;
+        let (block_height, block_hash) = (block.height, block.hash);
+        let txid = history_transaction_id(height);
+        chain = chain.with_transaction_rows(FixtureTransactionRows::from_raw_transaction(
+            txid,
+            block_height,
+            block_hash,
+            0,
+            history_transaction_bytes(height),
+        ));
+        for index in 0..outputs_per_height {
+            chain = chain.with_address_output_index(TransparentUnspentOutput::new(
+                script_hash,
+                script.clone(),
+                TransparentOutPoint::new(txid, index),
+                1,
+                block_height,
+                block_hash,
+            ));
+        }
+    }
+    Ok((chain, address.to_string()))
 }
 
 /// Checks the error detail clients use to retry with a larger limit.

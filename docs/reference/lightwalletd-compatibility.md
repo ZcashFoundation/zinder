@@ -52,7 +52,7 @@ Light-wallet serving supports the methods in the Wallet serving column, with nod
 | `GetTreeState` | Served | `UNIMPLEMENTED` | Retained heights at or after Sapling activation |
 | `GetLatestTreeState` | Served | `UNIMPLEMENTED` | |
 | `GetSubtreeRoots` | Served | `UNIMPLEMENTED` | `maxEntries = 0` streams every remaining root |
-| `GetAddressUtxos`, `GetAddressUtxosStream` | Served | `UNIMPLEMENTED` | Height-complete pages with hard response limits |
+| `GetAddressUtxos`, `GetAddressUtxosStream` | Served | `UNIMPLEMENTED` | Height-complete pages and complete-set streaming |
 | `GetStandardFee` | Served when a configured node implements `getstandardfee` | `UNIMPLEMENTED` | See [`GetStandardFee`](#getstandardfee) |
 | `Ping` | Refused unless enabled | Refused unless enabled | See above |
 
@@ -389,54 +389,66 @@ response limits, both methods fail with `FAILED_PRECONDITION` before sending
 any rows. The message gives the height and count. The `google.rpc.ErrorInfo`
 detail has reason `MAX_ENTRIES_EXCEEDED_AT_HEIGHT`, domain
 `cash.z.wallet.sdk.rpc`, and decimal `height` and `count` metadata. Retry
-with `maxEntries` at least as large as `count`. Zero requests every matching
-output subject to the hard response limits.
+with `maxEntries` at least as large as `count`.
 
-To walk the set, pass the last returned height plus one as `startHeight` for
-the next page. Stop on an empty successful reply. Each request sees the chain
-available when it starts. A reorg or a newly mined spend can change the set
-between pages.
+With a positive `maxEntries`, pass the last returned height plus one as
+`startHeight` for the next page. Stop on an empty successful reply. Each
+request sees the chain available when it starts. A reorg or a newly mined
+spend can change the set between pages.
 
-Each response is limited to 100,000 outputs and 16 MiB (16,777,216 bytes) of
-encoded protobuf reply-list data, including the per-output field framing.
-With a positive `maxEntries`, a page ends before a subsequent height that
-would exceed either response limit. If the first matching height alone exceeds
-either limit, both methods fail with `RESOURCE_EXHAUSTED`. With
-`maxEntries = 0`, a response that exceeds either limit also fails with
-`RESOURCE_EXHAUSTED`. Unary gRPC clients may need to raise their receive
-limit or use the streaming method.
+`GetAddressUtxosStream` with `maxEntries = 0` requests every matching output
+in one stream, without Zinder's total row or byte caps. Light-wallet serving
+is subject to the upstream node limits below.
+
+Unary replies and pages requested with a positive `maxEntries` are limited
+to 100,000 outputs and 16 MiB (16,777,216 bytes) of encoded protobuf reply-list
+data, including the per-output field framing. A page ends before a subsequent
+height that would exceed either limit. If the first matching height alone
+exceeds either limit, the page fails with `RESOURCE_EXHAUSTED` before sending
+any rows. A unary request with `maxEntries = 0` fails with `RESOURCE_EXHAUSTED`
+if its complete reply would exceed either limit. Unary gRPC clients may need
+to raise their receive limit or use the streaming method.
 
 In wallet serving, both methods merge on-demand reads for distinct addresses at
 one chain epoch. Each address starts with an even share of 8,192 outputs,
 capped at 1,024 and at a positive `maxEntries`, with a minimum of 16. Subsequent
 storage pages double up to 1,024 outputs as the merge consumes them. The merge
-stages at most one height within the response budget to order it and checks
-one output ahead per address for the height boundary. The streaming method
-queues up to 64 replies beyond that staging. A refused height sends no rows
-from that height. Treat any stream that ends with an error as incomplete,
-including one that has already sent earlier heights.
+stages at most one block's matching outputs to order them and checks one
+output ahead per address for the height boundary. The streaming method queues
+up to 64 replies beyond that staging. New blocks do not change the set of
+outputs in a stream already reading at its captured epoch. Treat any stream
+that ends with an error as incomplete, including one that has already sent
+earlier heights.
 
 In light-wallet serving, both methods read a bounded node prefix for a
 positive `maxEntries`, clamped to 100,000, and verify the completeness of
-its final height.
-The node's reply is also subject to its own row limit and
-`node.max_response_bytes` (64 MiB by default). The call fails with
-`RESOURCE_EXHAUSTED` if those limits prevent the server from verifying a
-height. For example, if the first matching height holds 100,000 outputs and
-another matching height follows, the node RPC has no upper-height bound.
-Its response cap prevents Zinder from proving that the 100,000th output
-completes the first height. Each node page must name the captured canonical
-tip. A tip mismatch after any configured [tip wait](#waiting-for-a-height-just-past-the-tip)
-and retry, or disagreeing pages at that tip, fails with `UNAVAILABLE`, reason
+its final height. A zero-limit stream converts rows as the transport reads
+them from the node's buffered unary reply. The node's reply is subject to its
+own row limit and `node.max_response_bytes` (64 MiB by default). The call
+fails with `RESOURCE_EXHAUSTED` if those limits prevent a complete lookup or
+preclude verifying a page's final height. For example, the first matching
+height may hold 100,000 outputs with another matching height after it. The
+node RPC has no upper-height bound. Its response cap prevents Zinder from
+proving that the 100,000th output completes the first height. Each node page
+must name the captured canonical tip. If the reported tip still differs after
+the configured [tip wait](#waiting-for-a-height-just-past-the-tip) and retry,
+or if the pages disagree at that tip, the call fails with `UNAVAILABLE`, reason
 `SERVED_TIP_MISMATCH`, and `grpc-retry-pushback-ms: 1000`.
 
-Both forwarded methods check response limits before sending rows. They hold an
-unspent-output response slot from before the first node call until the response
-finishes or is dropped. An empty reply releases its slot before the stream
-opens. Node-call slots are held only while reading each page and are shared
-with the balance methods. The response slot covers the listener's buffered
-reply until the send-stall layer hands it to the transport. See
+Both forwarded methods hold an unspent-output response slot from before the
+first node call until the response finishes or is dropped. An empty reply
+releases its slot before the stream opens. Node-call slots are shared with
+the balance methods and are held only while reading each page. The response
+slot covers the listener's buffered reply until the send-stall layer hands it
+to the transport. See
 [Admission](#admission) for these limits.
+
+A timed Regtest fixture replay measured `SERVED_TIP_MISMATCH` in 2 of 25
+forwarded UTXO streams (8%). It sampled one request at the midpoint of each
+second in a modeled 25-second block interval, with five seconds of publication
+lag and a three-second tip wait on a clock compressed 2:1. The rate reflects
+those fixture inputs. Use wallet serving for public Slipstream endpoints so
+each follow pass can refresh UTXOs at the locally indexed epoch.
 
 ### `GetMempoolTx`
 
