@@ -4662,8 +4662,8 @@ async fn spawn_readyz(
 #[tokio::test]
 async fn compact_blocks_listener_serves_info_and_block_range_over_tls() -> eyre::Result<()> {
     use zinder_runtime::{
-        BrowserOrigins, ClientAddressSource, GrpcProxyProtocol, GrpcRangeAdmission, PublicGrpcTls,
-        QueryTlsSection, RuntimeService, SecretInput, SupervisedRuntime,
+        BrowserOrigins, ClientAddressSource, GrpcProxyProtocol, PublicGrpcTls, QueryTlsSection,
+        RangeAdmissionPolicy, RuntimeService, SecretInput, SupervisedRuntime,
     };
 
     let chain = zinder_testkit::ChainFixture::new(Network::ZcashRegtest).extend_blocks(2);
@@ -4704,7 +4704,7 @@ async fn compact_blocks_listener_serves_info_and_block_range_over_tls() -> eyre:
             client_address,
             tls: Some(&tls),
             proxy_protocol: GrpcProxyProtocol::default(),
-            range_admission: GrpcRangeAdmission::default(),
+            range_admission: RangeAdmissionPolicy::default(),
         },
         &readiness,
     )?;

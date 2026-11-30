@@ -202,7 +202,7 @@ async fn serve_with_response_delay(response_delay: Duration) -> Result<TestServe
         client_address: ClientAddressSource::Connection,
         tls: None,
         proxy_protocol: zinder_runtime::GrpcProxyProtocol::default(),
-        range_admission: zinder_runtime::GrpcRangeAdmission::default(),
+        range_admission: zinder_runtime::RangeAdmissionPolicy::default(),
     };
     tokio::spawn(serve_listener(
         &runtime, streamer, incoming, &listener, &readiness,

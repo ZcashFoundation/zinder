@@ -23,7 +23,7 @@ use zinder_proto::{
 };
 
 use super::{
-    ClientAddressSource, GrpcRangeAdmission, MessageBoundaries,
+    ClientAddressSource, MessageBoundaries, RangeAdmissionPolicy,
     grpc_timeout::GrpcRequestDeadline,
     range_admission::{RangeAdmissions, RangePermit},
 };
@@ -133,7 +133,7 @@ impl WalletRpcMetricsLayer {
     #[must_use]
     pub fn with_range_admission<S>(
         self,
-        policy: GrpcRangeAdmission,
+        policy: RangeAdmissionPolicy,
         source: ClientAddressSource,
     ) -> impl Layer<S, Service = WalletRpcMetrics<S>> + Clone {
         WalletRangeAdmissionLayer {
@@ -273,7 +273,7 @@ impl<S> Layer<S> for WalletRpcMetricsLayer {
 #[derive(Clone)]
 struct WalletRangeAdmissionLayer {
     surface: WalletRpcMetricsLayer,
-    policy: GrpcRangeAdmission,
+    policy: RangeAdmissionPolicy,
     source: ClientAddressSource,
 }
 
@@ -283,7 +283,7 @@ impl<S> Layer<S> for WalletRangeAdmissionLayer {
     fn layer(&self, inner: S) -> Self::Service {
         let mut service = self.surface.layer(inner);
         service.range_admissions = Some(RangeAdmissions::new(
-            self.policy,
+            self.policy.clone(),
             self.source,
             self.surface.label(),
         ));
@@ -773,7 +773,7 @@ mod tests {
         let calls = AtomicUsize::new(0);
         let service = WalletRpcMetricsLayer::WalletQuery
             .with_range_admission(
-                GrpcRangeAdmission::default(),
+                RangeAdmissionPolicy::default(),
                 ClientAddressSource::Connection,
             )
             .layer(service_fn(|_| {

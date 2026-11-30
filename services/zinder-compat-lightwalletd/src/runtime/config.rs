@@ -17,15 +17,15 @@ pub use zinder_runtime::CompatServing;
 use zinder_runtime::{
     BearerToken, BearerTokenError, BrowserOrigins, ClientAddressSource, CompatSection, ConfigError,
     ConfigLoader, DEFAULT_ALLOW_PUBLIC_BIND, DeploymentProfile, DeploymentSection,
-    GrpcProxyProtocol, GrpcRangeAdmission, IngestControlSection, NetworkSection, OpsSection,
-    PublicGrpcTls, RedactedCidrs, ResolvedCanonicalSecondaryStorage, ResolvedIngestControlReader,
-    ResponseCompression, RuntimeService, SecuritySection, StorageSection, WalletSection,
-    ZinderConfig, derive_canonical_path, derive_canonical_secondary_path, derive_wallet_path,
-    derive_wallet_secondary_path, guard_optional_serving_bind, guard_public_grpc_bind,
-    parse_socket_addr, require_field, resolve_allow_public_bind,
-    resolve_canonical_secondary_storage, resolve_ingest_control_reader, resolve_ops_listen_addr,
-    resolve_wallet_projection_reader_rocksdb_budget, section_defaults::DEFAULT_DATA_DIR,
-    validate_optional_data_dir, validate_optional_path,
+    GrpcProxyProtocol, IngestControlSection, NetworkSection, OpsSection, PublicGrpcTls,
+    RangeAdmissionPolicy, RedactedCidrs, ResolvedCanonicalSecondaryStorage,
+    ResolvedIngestControlReader, ResponseCompression, RuntimeService, SecuritySection,
+    StorageSection, WalletSection, ZinderConfig, derive_canonical_path,
+    derive_canonical_secondary_path, derive_wallet_path, derive_wallet_secondary_path,
+    guard_optional_serving_bind, guard_public_grpc_bind, parse_socket_addr, require_field,
+    resolve_allow_public_bind, resolve_canonical_secondary_storage, resolve_ingest_control_reader,
+    resolve_ops_listen_addr, resolve_wallet_projection_reader_rocksdb_budget,
+    section_defaults::DEFAULT_DATA_DIR, validate_optional_data_dir, validate_optional_path,
 };
 use zinder_source::{NodeFallbackSections, NodeSection, NodeTarget};
 use zinder_store::{
@@ -79,8 +79,8 @@ pub struct LightwalletdConfig {
     pub client_address_source: ClientAddressSource,
     /// Trusted TCP proxy peers for a listener requiring PROXY protocol.
     pub proxy_protocol: GrpcProxyProtocol,
-    /// Client quotas and overload policy for block-range RPCs.
-    pub range_admission: GrpcRangeAdmission,
+    /// Client quotas, trusted aggregators, and overload policy for block-range RPCs.
+    pub range_admission: RangeAdmissionPolicy,
     /// Expected canonical replacement-depth policy.
     pub canonical_reorg_policy: CanonicalReorgPolicy,
     /// Maximum convergence attempts for aligning canonical and wallet secondaries.
@@ -385,7 +385,7 @@ fn build_compat_section(config: &LightwalletdConfig) -> CompatSection {
         proxy_protocol_trusted_cidrs: RedactedCidrs::from_resolved(
             config.proxy_protocol.is_enabled(),
         ),
-        range_admission: config.range_admission,
+        range_admission: config.range_admission.section().clone(),
     }
 }
 
@@ -532,6 +532,11 @@ pub fn resolve_lightwalletd_config_from_raw(
         config.compat.proxy_protocol_trusted_cidrs.as_deref(),
         client_address_source,
     )?;
+    let range_admission =
+        config
+            .compat
+            .range_admission
+            .resolve("compat", client_address_source, tls.as_ref())?;
 
     Ok(LightwalletdConfig {
         profile: config.deployment.profile,
@@ -553,7 +558,7 @@ pub fn resolve_lightwalletd_config_from_raw(
         allow_public_bind,
         client_address_source,
         proxy_protocol,
-        range_admission: config.compat.range_admission,
+        range_admission,
         canonical_reorg_policy,
         pair_convergence_attempts,
         max_concurrent_block_range_streams,

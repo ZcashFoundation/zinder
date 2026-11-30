@@ -320,6 +320,16 @@ fn extract_role_secrets(
         "ZINDER_COMPAT__PROXY_PROTOCOL_TRUSTED_CIDRS",
         secret_env,
     );
+    extract_cidrs(
+        &mut non_secret.query.range_admission.trusted_aggregator_cidrs,
+        "ZINDER_QUERY__RANGE_ADMISSION__TRUSTED_AGGREGATOR_CIDRS",
+        secret_env,
+    );
+    extract_cidrs(
+        &mut non_secret.compat.range_admission.trusted_aggregator_cidrs,
+        "ZINDER_COMPAT__RANGE_ADMISSION__TRUSTED_AGGREGATOR_CIDRS",
+        secret_env,
+    );
     extract_secret_input(
         &mut non_secret.explorer.bearer_token,
         "ZINDER_EXPLORER__BEARER_TOKEN",
@@ -546,6 +556,13 @@ mod tests {
         Ok(())
     }
 
+    fn aggregators(cidrs: &str) -> Result<RedactedCidrs, toml::de::Error> {
+        toml::from_str::<crate::GrpcRangeAdmission>(&format!(
+            "trusted_aggregator_cidrs = \"{cidrs}\""
+        ))
+        .map(|admission| admission.trusted_aggregator_cidrs)
+    }
+
     #[test]
     fn extract_secrets_for_launch_scrubs_toml_and_round_trips()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -574,6 +591,8 @@ mod tests {
         cfg.compat.proxy_protocol_trusted_cidrs =
             toml::from_str::<CompatSection>("proxy_protocol_trusted_cidrs = \"192.168.0.0/16\"")?
                 .proxy_protocol_trusted_cidrs;
+        cfg.query.range_admission.trusted_aggregator_cidrs = aggregators("10.0.0.0/8")?;
+        cfg.compat.range_admission.trusted_aggregator_cidrs = aggregators("192.168.0.0/16")?;
         cfg.explorer.bearer_token = Some(SecretInput::new("exp-bearer-secret")?);
         cfg.explorer.wallet_query_endpoint =
             Toggle::Enabled(RedactedUrl::new("https://wq:secret@127.0.0.1:9052")?);

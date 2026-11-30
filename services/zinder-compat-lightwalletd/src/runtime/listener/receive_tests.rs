@@ -23,7 +23,8 @@ use zinder_proto::compat::lightwalletd::{
 use zinder_query::RocksDbCanonicalReader;
 use zinder_runtime::{
     BrowserOrigins, ClientAddressSource, GrpcRangeAdmission, GrpcReceiveLimitLayer,
-    GrpcReceiveLimits, MAX_UNCAPPED_ENUM_LIST_ELEMENTS, RepeatedFieldGuard, WalletRpcMetricsLayer,
+    GrpcReceiveLimits, MAX_UNCAPPED_ENUM_LIST_ELEMENTS, RangeAdmissionPolicy, RepeatedFieldGuard,
+    WalletRpcMetricsLayer,
 };
 use zinder_testkit::{ChainFixture, WalletServingStoreFixture, sample_regtest_upgrade_activations};
 
@@ -65,7 +66,7 @@ fn service(
     let origins: BrowserOrigins = toml::Value::String(WALLET_ORIGIN.to_owned()).try_into()?;
     Ok(origins.transport_layer(SERVICE_NAME).layer(
         wallet_layers(
-            GrpcRangeAdmission::default(),
+            RangeAdmissionPolicy::default(),
             ClientAddressSource::Connection,
         )
         .layer(receive.layer(guard)),
@@ -338,7 +339,12 @@ async fn browser_range_refusals_preserve_status_pushback_and_rpc_counts() -> Res
                     GrpcRangeAdmission {
                         max_streams_per_client: NonZeroU32::MIN,
                         ..GrpcRangeAdmission::default()
-                    },
+                    }
+                    .resolve(
+                        "compat",
+                        ClientAddressSource::Connection,
+                        None,
+                    )?,
                     ClientAddressSource::Connection,
                 )
                 .layer(service_fn(|_| async {
@@ -438,7 +444,7 @@ async fn wallet_rpc_in_wallet_mode_counts_one_lightwalletd_range_across_query_re
         .transport_layer(SERVICE_NAME)
         .layer(
             wallet_layers(
-                GrpcRangeAdmission::default(),
+                RangeAdmissionPolicy::default(),
                 ClientAddressSource::Connection,
             )
             .layer(adapter),

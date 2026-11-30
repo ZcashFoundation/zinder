@@ -1065,6 +1065,20 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
         description: "Scheduling delay in milliseconds that triggers refusal of new block-range calls. Must be greater than zero. Disabled when omitted.",
     },
     EnvVarDoc {
+        name: "ZINDER_QUERY__RANGE_ADMISSION__TRUSTED_AGGREGATOR_CIDRS",
+        toml_path: "query.range_admission.trusted_aggregator_cidrs",
+        used_by: &["zinder-query"],
+        requirement: Requirement::Optional,
+        sensitive: true,
+        description: "Comma-separated CIDRs of trusted aggregators, such as an Oblivious HTTP \
+                      gateway, that carry many wallets over a few connections. Their block-range \
+                      calls skip the per-client limit and count only against process-wide limits. \
+                      Matches the connection's address, or the address in a PROXY preface, never \
+                      a forwarding header. Rejected with `query.tls` or \
+                      `query.trust_proxy_client_address`. Disabled when omitted or set to \
+                      `\"none\"`; empty values are rejected.",
+    },
+    EnvVarDoc {
         name: "ZINDER_QUERY__TRUST_PROXY_CLIENT_ADDRESS",
         toml_path: "query.trust_proxy_client_address",
         used_by: &["zinder-query"],
@@ -1303,6 +1317,20 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Scheduling delay in milliseconds that triggers refusal of new block-range calls. Must be greater than zero. Disabled when omitted.",
+    },
+    EnvVarDoc {
+        name: "ZINDER_COMPAT__RANGE_ADMISSION__TRUSTED_AGGREGATOR_CIDRS",
+        toml_path: "compat.range_admission.trusted_aggregator_cidrs",
+        used_by: &["zinder-compat-lightwalletd"],
+        requirement: Requirement::Optional,
+        sensitive: true,
+        description: "Comma-separated CIDRs of trusted aggregators, such as an Oblivious HTTP \
+                      gateway, that carry many wallets over a few connections. Their block-range \
+                      calls skip the per-client limit and count only against process-wide limits. \
+                      Matches the connection's address, or the address in a PROXY preface, never \
+                      a forwarding header. Rejected with `compat.tls` or \
+                      `compat.trust_proxy_client_address`. Disabled when omitted or set to \
+                      `\"none\"`; empty values are rejected.",
     },
     EnvVarDoc {
         name: "ZINDER_COMPAT__TRUST_PROXY_CLIENT_ADDRESS",
@@ -2272,6 +2300,7 @@ mod tests {
                 "ZINDER_QUERY__RANGE_ADMISSION__MAX_STREAMS_PER_CLIENT",
                 "ZINDER_QUERY__RANGE_ADMISSION__CLIENT_KEY",
                 "ZINDER_QUERY__RANGE_ADMISSION__MAX_SCHEDULING_DELAY_MS",
+                "ZINDER_QUERY__RANGE_ADMISSION__TRUSTED_AGGREGATOR_CIDRS",
                 "ZINDER_QUERY__TRUST_PROXY_CLIENT_ADDRESS",
                 "ZINDER_QUERY__TLS__CERT_PATH",
                 "ZINDER_QUERY__TLS__CERT_PEM",
@@ -2311,6 +2340,7 @@ mod tests {
                 "ZINDER_COMPAT__RANGE_ADMISSION__MAX_STREAMS_PER_CLIENT",
                 "ZINDER_COMPAT__RANGE_ADMISSION__CLIENT_KEY",
                 "ZINDER_COMPAT__RANGE_ADMISSION__MAX_SCHEDULING_DELAY_MS",
+                "ZINDER_COMPAT__RANGE_ADMISSION__TRUSTED_AGGREGATOR_CIDRS",
                 "ZINDER_COMPAT__TRUST_PROXY_CLIENT_ADDRESS",
                 "ZINDER_COMPAT__TLS__CERT_PATH",
                 "ZINDER_COMPAT__TLS__CERT_PEM",

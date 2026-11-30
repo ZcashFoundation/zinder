@@ -170,7 +170,11 @@ fn dummy_value_for(toml_path: &str) -> &'static str {
         path if path.ends_with(".method") => "none",
         path if path.ends_with(".browser_origins") => "https://wallet.example",
         path if path.ends_with(".response_compression") => "zstd",
-        path if path.ends_with("proxy_protocol_trusted_cidrs") => "127.0.0.1/32",
+        path if path.ends_with("proxy_protocol_trusted_cidrs")
+            || path.ends_with("trusted_aggregator_cidrs") =>
+        {
+            "127.0.0.1/32"
+        }
         path if path.ends_with("_bytes")
             || path.ends_with("_ms")
             || path.ends_with("_secs")

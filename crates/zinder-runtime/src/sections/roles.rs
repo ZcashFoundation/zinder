@@ -566,6 +566,7 @@ struct CompatRangeAdmission {
     max_streams_per_client: NonZeroU32,
     client_key: RangeClientKey,
     max_scheduling_delay_ms: Option<NonZeroU32>,
+    trusted_aggregator_cidrs: RedactedCidrs,
 }
 
 impl Default for CompatSection {
