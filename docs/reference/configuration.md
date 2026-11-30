@@ -67,7 +67,7 @@ The loader enforces these rules:
 - `RUST_LOG` sets the log filter and has no TOML field. Unset or blank means `info`. A value that does not parse fails startup.
 - Every binary directly accepts both `*_path` and inline (`*_pem`, `bearer_token`) credentials natively, and derives unset canonical/wallet/explorer storage paths from `storage.data_dir` (defaulting to `/var/lib/zinder` when neither `storage.data_dir` nor explicit storage paths are overridden). See [single-volume deployment](../runbooks/deploying-single-volume.md).
 
-### Removed keys
+### Renamed keys
 
 Every runtime, the projector included, reads its stores from `storage.path` and `storage.secondary_path`. The strict loader rejects `storage.canonical_path` and `storage.canonical_secondary_path`, and their `ZINDER_STORAGE__CANONICAL_PATH` and `ZINDER_STORAGE__CANONICAL_SECONDARY_PATH` variables, with `unknown field`, and the error names the replacement. Rename the key and keep the path. On `zinder-projector`, the matching command-line flags are `--canonical-path` and `--canonical-secondary-path`.
 

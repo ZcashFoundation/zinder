@@ -27,7 +27,7 @@ Start with [Deploying Zinder](runbooks/deploying.md) for preset selection, which
 
 Start with [Integration surfaces](reference/integration-surfaces.md) for protocol selection, client error handling, and the [Rust quickstart](reference/integration-surfaces.md#quickstart).
 
-- [Public endpoints](reference/public-endpoints.md): the Zcash Foundation's public hosts, their transports, and the methods they do not serve.
+- [Public endpoints](reference/public-endpoints.md): the Zcash Foundation's public hosts, their transports, and how clients should use them.
 - [Lightwalletd compatibility](reference/lightwalletd-compatibility.md): `CompactTxStreamer` serving modes, claim boundaries, and method behavior.
 - [Wallet data plane](architecture/wallet-data-plane.md): native `WalletQuery` methods, epoch pinning, and range limits.
 - [Chain events](architecture/chain-events.md): the resumable, reorg-aware event stream.

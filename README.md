@@ -50,7 +50,7 @@ Select `--preset light-wallet`, `--preset wallet` (default), or `--preset explor
 
 ## Try it without deploying
 
-Connect a wallet, `grpcurl`, or `zinder-client` to the Zcash Foundation's public TLS endpoints (not websites; see [Public endpoints](docs/reference/public-endpoints.md) for transports, limits, retries, and the methods they do not serve):
+Connect a wallet, `grpcurl`, or `zinder-client` to the Zcash Foundation's public TLS endpoints (not websites; see [Public endpoints](docs/reference/public-endpoints.md) for transports and client guidance):
 
 | Protocol | Mainnet | Testnet |
 | --- | --- | --- |
