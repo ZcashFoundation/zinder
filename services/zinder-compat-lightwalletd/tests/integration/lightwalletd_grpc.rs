@@ -5,6 +5,7 @@
 
 mod browser_streams;
 mod canonical_range;
+mod connection_affinity;
 mod tip_wait;
 
 use async_trait::async_trait;

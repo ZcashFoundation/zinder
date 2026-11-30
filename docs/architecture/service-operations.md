@@ -144,6 +144,39 @@ A Zinder deployment runs on one host or `ReadWriteOnce` persistent volume. Inges
 
 You can run more than one `zinder-query` or `zinder-compat-lightwalletd` process over the same stores on one host. Each process needs its own `storage.secondary_path`, and its own `wallet.secondary_path` when it reads the wallet store, because a secondary's metadata directory belongs to one process. Each also needs its own listen and ops addresses. The shipped deployments run one of each. Every reader process runs on the host that holds the stores.
 
-Readers publish a new block at slightly different times. Behind a load balancer, a wallet can learn the new tip from one reader and ask another for that block before it has published it. `zinder-compat-lightwalletd` waits briefly for a height just past its tip, so this short skew does not fail the request. [Lightwalletd compatibility](../reference/lightwalletd-compatibility.md#waiting-for-a-height-just-past-the-tip) has the details and settings.
+#### Route each wallet connection to one reader
 
-The wait covers only short skew. It does not make reads consistent across readers. `GetLatestBlock` can still go backwards when two requests reach different readers, and `GetTransaction` can still miss a transaction that was just mined when the request reaches a reader that has not published its block.
+Readers publish each new block at slightly different times, usually within one `storage.secondary_catchup_interval_ms` (1 second by default) of each other. For that moment, two readers serve tips a block apart. One reader's tip only moves forward, unless a reorg replaces blocks. Wallets rely on that order: they compare the answers of separate calls and treat a tip that moves backwards as a fault. Send every call of one client connection to the same reader, and never balance lightwalletd requests one at a time.
+
+- Pick the reader by a hash of the client address, for example NGINX `hash $remote_addr consistent;` in a `stream` or `http` upstream, or an Envoy `ring_hash` policy on the source IP. A client then stays on one reader across connections while the set of readers stays the same. Slipstream opens a new connection for every direct tip probe, so this is what keeps its probes on one reader. An HTTP proxy still picks a reader for every request, so when a reader joins or leaves rotation, the next call of a client the change remaps reaches another reader.
+- Otherwise, use a connection-level (L4) balancer, such as a TCP or TLS passthrough proxy. A gRPC client sends the calls of one channel over one HTTP/2 connection, so they reach one reader for the life of the connection. A client that opens another connection, or reconnects after its reader leaves rotation, can land on a reader that has not published the latest block and see its tip step back once.
+- Do not balance each request on its own, which most HTTP/2 proxies do by default once they terminate TLS or gRPC-Web.
+- Route by connection, not by address, when clients share an address. An onion service's connections all come from the local Tor daemon, so hashing that address sends every Tor wallet to one reader.
+
+When two calls of one wallet reach different readers, wallets report faults:
+
+| What the wallet sees | Wallets |
+| --- | --- |
+| A tip lower than the previous one, without a reorg, marks the server as behind (`ServerBehind`). | Vizor |
+| At a network upgrade's activation block, the branch ID in `GetLightdInfo` differs from the wallet's branch at a separately fetched `GetLatestBlock` height, and the fastest-server check rules the endpoint out. | ZODL Android |
+| The Ironwood probe asks `GetTreeState` for the height `GetLightdInfo` just reported. A reader that has not published that height waits up to `compat.tip_wait_ms` for it and fails if it does not arrive. | ZODL iOS |
+| `GetTreeState(start - 1)` and the first block of `GetBlockRange(start, …)` disagree on tree sizes or on which block they follow. | Zingo, Vizor, and Slipstream |
+| Answers that break block continuity count as a reorg. A scan allows five recoveries in a row and fails on the sixth. | Slipstream |
+| A polled tip steps back, and a sync can end at a tip the next reader does not serve yet. | Zingo |
+
+Routing by connection removes disagreement between readers, not between publications. On one connection, a block can still arrive between two calls, and the later call then reports a newer tip, never an older one. A reorg between two calls can put their answers on different forks, which wallets handle as a reorg. `GetLightdInfo` reports the branch ID of the height it returns in the same answer.
+
+#### Short skew between readers
+
+`zinder-compat-lightwalletd` waits briefly for a height just past its tip, so a request for a block that a client learned from another reader does not fail while its own reader catches up. [Lightwalletd compatibility](../reference/lightwalletd-compatibility.md#waiting-for-a-height-just-past-the-tip) has the details and settings.
+
+The wait covers only that request. It does not make the tip calls agree across readers, and `GetTransaction` can still miss a transaction that was just mined when the request reaches a reader that has not published its block.
+
+#### Several readers behind the ZODL OHTTP gateway
+
+The `zodl-ohttp` gateway is the lightwalletd client for every wallet behind it. It opens a new connection for each call unless `LWD_CONNECTION_POOL` is on, and with `LWD_ENDPOINTS` it picks a reader for each call itself. A balancer between the gateway and Zinder therefore does not keep one wallet's calls on one reader. [ADR-0025](../adrs/0025-oblivious-http-gateway-boundary.md) records the gateway boundary.
+
+- One reader as `LWD_ADDR` gives every wallet behind the gateway one reader's answers, without redundancy.
+- To list several readers, set `LWD_ENDPOINTS` to a `host:port` whose host resolves to one address per reader, such as a headless service name with the readers' compat port, and keep `LWD_ADDR` as the logical name. The gateway resolves the name every 5 seconds, sends each call to one reader at random, skips a reader for 30 seconds after a failed attempt, and sends its one retry to a different reader.
+- The gateway's chain follower keeps its own tip when a reader answers below it on the same chain, and caches `GetLightdInfo` for that tip only from a reader at or above it. It keeps its leader lock through 15 such polls in a row, about 30 seconds, and hands it to another gateway process on the 16th, while readers on one host usually trail each other by about a second. `GetLatestBlock` is not cached, so a wallet's consecutive `GetLatestBlock` answers can still differ by a block for that second after each block.
+- The gateway hedges reads: a read with no response head after `LWD_HEDGE_DELAY_MS` also goes to a different reader, and the first answer wins. Set `LWD_HEDGE_DELAY_MS` below `compat.tip_wait_ms`, which is 3,000 ms by default. The gateway's default delay is half the call's deadline, 5 seconds for a unary call. A read that waits at a reader that has not published the block can then also reach one that has. The gateway does not hedge heavy calls, such as long block ranges, and caps hedges at about one in ten reads, so a hedge is not guaranteed.

@@ -82,14 +82,14 @@ impl Call {
 type Outcome = Result<Vec<Vec<u8>>, (Code, String)>;
 
 /// One block generation of a reader: its canonical and wallet readers.
-struct Generation {
+pub(super) struct Generation {
     canonical: Arc<RocksDbCanonicalReader>,
     wallet: Arc<RocksDbWalletReader>,
     _paths: WalletServingStoreFixture,
 }
 
 impl Generation {
-    fn admit(writer: &mut CanonicalWriterFixture) -> eyre::Result<Self> {
+    pub(super) fn admit(writer: &mut CanonicalWriterFixture) -> eyre::Result<Self> {
         let mut paths = writer.serving_store_fixture()?;
         let (mut canonical, wallet) = paths.take_readers()?;
         canonical.try_catch_up()?;
@@ -100,7 +100,7 @@ impl Generation {
         })
     }
 
-    fn wallet_query(&self) -> eyre::Result<WalletServingQuery<()>> {
+    pub(super) fn wallet_query(&self) -> eyre::Result<WalletServingQuery<()>> {
         let pair = WalletServingReadPair::new(self.canonical.clone(), self.wallet.clone())?;
         Ok(WalletServingQuery::from_serving_pair_slot(
             WalletServingPairSlot::new(Arc::new(pair)),

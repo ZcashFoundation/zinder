@@ -165,7 +165,7 @@ How each engine uses the tip calls:
 
 ### Waiting for a height just past the tip
 
-Readers behind a load balancer publish each block at slightly different times, and the balancer routes every request on its own. A wallet can learn tip H+1 from one reader, or a forwarded node can advance to H+1, while a reader is still at H. Instead of failing at once, Zinder waits briefly for the height to arrive. For how this fits a multi-reader deployment, see [More than one reader on a host](../architecture/service-operations.md#more-than-one-reader-on-a-host).
+Readers behind one hostname publish each block at slightly different times. Wallet traffic reaches readers by connection, but a client that opens a new connection, or a gateway that picks a reader for each call, can still send consecutive requests to different readers. A wallet can learn tip H+1 from one reader, or a forwarded node can advance to H+1, while a reader is still at H. Instead of failing at once, Zinder waits briefly for the height to arrive. For how this fits a multi-reader deployment, see [More than one reader on a host](../architecture/service-operations.md#more-than-one-reader-on-a-host).
 
 These methods wait when they select a height:
 
@@ -459,7 +459,7 @@ ZODL wallets sync through a third-party Oblivious HTTP gateway by default. [ADR-
 | Every unary call answered or refused retryably within 10 seconds | Not met. The `GetTransaction` mempool lookup can wait 15 seconds, and a forwarded read waits up to `compat.forwarded_read_wait_ms` (10,000 ms by default) |
 | A stream's next message within 20 seconds, and the whole stream within 80 seconds | Headers arrive within the tip wait plus the 10-second slot wait. Whether a dense 10,000-block Mainnet range ends within 80 seconds is unmeasured |
 | The gateway admitted as one aggregator peer | Not implemented. The per-connection and `subnet` admission keys both treat a pooling gateway as a few clients |
-| Every reader the gateway reaches gives the same answer at the same tip | Holds on one reader. Behind several readers, `GetLatestBlock` can differ between requests |
+| Every reader the gateway reaches gives the same answer at the same tip | Holds on one reader. The gateway picks a reader for each call, so behind several readers `GetLatestBlock` can differ by a block between requests. [Several readers behind the gateway](../architecture/service-operations.md#several-readers-behind-the-zodl-ohttp-gateway) lists the settings |
 
 The deployed gateway treats blocks 100 or more below its tip as final and caches them, while Zinder can replace blocks up to its 1,000-block reorg window ([GetBlockRange](#getblockrange-and-getblockrangenullifiers)). The deployed OHTTP clients support Mainnet and Testnet only.
 

@@ -412,8 +412,12 @@ when lag becomes a reported warning; there is no hard block-lag readiness
 withdrawal bound. Withdrawing readiness once a reader trails the writer by a
 block count would pull every reader sharing that store out of rotation at once
 when the projector lags briefly, causing cluster-wide `503`/`NOT_SERVING`
-flaps even though `TipWait` already resolves benign inter-reader skew behind
-multi-reader balancers. The staleness ceiling (`storage.serving_pair_staleness_ceiling_ms`)
+flaps. Skew between readers does not affect readiness, because `TipWait`
+answers a request for a height just past a reader's tip. It does affect
+wallets that compare answers across calls, so route wallet traffic to readers
+by connection, as
+[Route each wallet connection to one reader](../architecture/service-operations.md#route-each-wallet-connection-to-one-reader)
+describes. The staleness ceiling (`storage.serving_pair_staleness_ceiling_ms`)
 alone decides when traffic stops. When the reader refuses traffic, new gRPC
 calls fail with `UNAVAILABLE`, `SERVICE_NOT_READY`, and the cause in
 `ErrorInfo.metadata["readiness_cause"]`.
