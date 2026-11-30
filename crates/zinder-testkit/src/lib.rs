@@ -67,6 +67,7 @@ pub mod public_listener_probe;
 pub mod release_image_config;
 pub mod repeated_request_fields;
 pub mod runtime_allocator;
+pub mod standard_fee;
 pub mod transparent_signer;
 pub mod wallet_serving_store_fixture;
 

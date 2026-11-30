@@ -222,7 +222,7 @@ struct SpendableUtxo {
     target_height: u32,
 }
 
-fn zebra_source(env: &LiveTestEnv) -> Result<ZebraJsonRpcSource> {
+pub(super) fn zebra_source(env: &LiveTestEnv) -> Result<ZebraJsonRpcSource> {
     ZebraJsonRpcSource::with_options(
         env.target.network,
         &env.target.json_rpc_addr,
