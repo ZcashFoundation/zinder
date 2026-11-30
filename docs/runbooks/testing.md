@@ -593,6 +593,25 @@ coinbase, every block's tree sizes, tree states at every height, and subtree
 roots. On a chain already past NU7 it logs `nu7_activation_already_reached`
 and passes without checking anything.
 
+#### Wallet handshake gate at NU7
+
+Run this gate immediately after the activation test on Zebra 7.1.0 or
+Zakura 1.9.0, with the same environment:
+
+```bash
+cargo nextest run -p zinder-compat-lightwalletd --profile=ci-live --run-ignored=all \
+  -E 'test(/^live::wallet_handshake::/)'
+```
+
+The gate serves the node's chain at heights 139, 140, and 141 through wallet
+and light-wallet serving. It replays the ZODL Android, ZODL iOS, pepper-sync
+(zingolib and Edge), and librustzcash checks against the gRPC replies. At
+height 141 it also reads the three-block compact range with no pool filter
+and checks that the stream completes successfully. If you run the gate
+without the activation test, it mines any missing blocks through height 141.
+The nodes mine these blocks with timestamps near genesis, so the gate
+evaluates the server's lag estimate two minutes after each sampled block.
+
 **4. Run the rest of the suite**, then the restart test alone. Both nodes run
 with cookie authentication off and ignore the `zebra:zebra` pair. nextest runs
 each test binary from its crate directory, so TLS paths must be absolute.
@@ -610,7 +629,7 @@ export ZINDER_TEST_INDEXER_CONTAINER_NAME=zebra-regtest
 # export ZINDER_TEST_INDEXER_CONTAINER_NAME=zakura-regtest
 
 cargo nextest run --workspace --profile=ci-live --run-ignored=all \
-  -E 'test(/^live::/) and not test(/^live::nu7_activation::/) and not test(mainnet) and not test(canonical_blocks_load_requested_range_from_fixed_checkpoint) and not test(streaming_source_recovers_after_zebra_indexer_restart)'
+  -E 'test(/^live::/) and not test(/^live::nu7_activation::/) and not test(/^live::wallet_handshake::/) and not test(mainnet) and not test(canonical_blocks_load_requested_range_from_fixed_checkpoint) and not test(streaming_source_recovers_after_zebra_indexer_restart)'
 sleep 6
 cargo nextest run --workspace --profile=ci-live --run-ignored=all \
   -E 'test(streaming_source_recovers_after_zebra_indexer_restart)'

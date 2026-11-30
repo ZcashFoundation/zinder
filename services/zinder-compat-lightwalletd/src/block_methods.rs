@@ -443,7 +443,10 @@ impl BlockMethods {
 
     /// Judges tip ages at the Unix time `unix_clock` reports.
     #[cfg(test)]
-    fn with_unix_clock(mut self, unix_clock: impl Fn() -> i64 + Send + Sync + 'static) -> Self {
+    pub(crate) fn with_unix_clock(
+        mut self,
+        unix_clock: impl Fn() -> i64 + Send + Sync + 'static,
+    ) -> Self {
         self.unix_clock = Arc::new(unix_clock);
         self
     }

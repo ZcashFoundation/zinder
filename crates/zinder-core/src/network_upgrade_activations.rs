@@ -389,6 +389,9 @@ fn fingerprint_activation_entries(
 }
 
 #[cfg(test)]
+mod cohort_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -755,7 +758,7 @@ mod tests {
 
     /// `getblockchaininfo.upgrades` as Zebra 6.2.2 advertises it, optionally
     /// followed by the NU7 row Zebra 7.0.0 appends.
-    fn zebra_table(
+    pub(super) fn zebra_table(
         network: Network,
         with_nu7: bool,
     ) -> Result<NetworkUpgradeActivations, NetworkUpgradeActivationsError> {

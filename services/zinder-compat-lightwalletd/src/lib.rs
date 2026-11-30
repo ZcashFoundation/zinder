@@ -15,6 +15,9 @@ mod compact_block_messages;
 mod compact_blocks_grpc;
 mod encoded_range;
 mod grpc;
+#[cfg(test)]
+#[path = "../tests/live/library.rs"]
+mod live;
 mod mempool;
 mod network_tip_estimate;
 mod node_tip_witness;
