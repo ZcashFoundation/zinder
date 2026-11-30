@@ -8,7 +8,6 @@
 //! calling unary wallet methods, and records refusals and latency.
 
 use std::{
-    collections::BTreeMap,
     fmt::Write as _,
     net::SocketAddr,
     sync::Arc,
@@ -76,11 +75,17 @@ enum CallClass {
     Heavy,
 }
 
+/// The receive limit's refusal, the only refusal the profile expects.
+const RECEIVE_LIMIT_REFUSAL: &str =
+    "server is receiving too many requests at once; retry with backoff";
+
 struct CallOutcome {
     class: CallClass,
+    /// Whether this was its slot's first call, sent with every other slot's.
+    first: bool,
     elapsed: Duration,
-    /// `grpc-status` and `grpc-message`, or `None` for a successful call.
-    refusal: Option<String>,
+    /// Whether the receive limit refused the call.
+    refused: bool,
 }
 
 struct LoadReport {
@@ -111,28 +116,25 @@ impl LoadReport {
             .unwrap_or_default()
     }
 
-    fn refusals(&self) -> BTreeMap<&str, usize> {
-        let mut refusals = BTreeMap::new();
-        for refusal in self
-            .outcomes
-            .iter()
-            .filter_map(|outcome| outcome.refusal.as_deref())
-        {
-            *refusals.entry(refusal).or_default() += 1;
-        }
-        refusals
+    /// Receive-limit refusals among the slots' first calls and among later calls.
+    fn refusals(&self) -> (usize, usize) {
+        let refused = |first| {
+            self.outcomes
+                .iter()
+                .filter(|outcome| outcome.refused && outcome.first == first)
+                .count()
+        };
+        (refused(true), refused(false))
     }
 
     fn summary(&self) -> String {
+        let (first, later) = self.refusals();
         let mut line = format!(
-            "ohttp_gateway connections={} in_flight={} calls={} refusals={}",
+            "ohttp_gateway connections={} in_flight={} calls={} receive_refusals_first_call={first} \
+             receive_refusals_later={later}",
             self.connections.label(),
             self.in_flight,
             self.outcomes.len(),
-            self.outcomes
-                .iter()
-                .filter(|outcome| outcome.refusal.is_some())
-                .count(),
         );
         for (class, label) in [(CallClass::Light, "unary"), (CallClass::Heavy, "range")] {
             let _ = write!(
@@ -141,9 +143,6 @@ impl LoadReport {
                 self.percentile(class, 0.5).as_millis(),
                 self.percentile(class, 0.99).as_millis(),
             );
-        }
-        for (refusal, count) in self.refusals() {
-            let _ = write!(line, " refused[{refusal}]={count}");
         }
         line
     }
@@ -282,12 +281,14 @@ fn gateway_call(class: CallClass, call: usize) -> Result<(&'static str, Bytes)> 
     Ok((method, Bytes::from(frame)))
 }
 
+/// Sends one call as the gateway does and reads it to its end. Returns
+/// whether the receive limit refused it, and fails on any other refusal.
 async fn send_call(
     sender: &mut SendRequest<Full<Bytes>>,
     address: SocketAddr,
     class: CallClass,
     call: usize,
-) -> Result<Option<String>> {
+) -> Result<bool> {
     let (method, body) = gateway_call(class, call)?;
     let request = Request::post(format!("http://{address}/{SERVICE}/{method}"))
         .header("content-type", "application/grpc")
@@ -305,18 +306,16 @@ async fn send_call(
             trailers = Some(frame_trailers);
         }
     }
-    let status_headers = trailers.as_ref().unwrap_or(&parts.headers);
-    let status = status_headers
-        .get("grpc-status")
+    let status = tonic::Status::from_header_map(trailers.as_ref().unwrap_or(&parts.headers))
         .ok_or_else(|| eyre!("{method} ended without grpc-status"))?;
-    if status == "0" {
-        return Ok(None);
+    if status.code() == tonic::Code::Ok {
+        return Ok(false);
     }
-    let message = status_headers
-        .get("grpc-message")
-        .and_then(|message| message.to_str().ok())
-        .unwrap_or_default();
-    Ok(Some(format!("{method}:{}:{message}", status.to_str()?)))
+    ensure!(
+        status.code() == tonic::Code::Unavailable && status.message() == RECEIVE_LIMIT_REFUSAL,
+        "{method} was refused: {status:?}"
+    );
+    Ok(true)
 }
 
 async fn run_load(
@@ -346,7 +345,8 @@ async fn run_load(
             CallClass::Light => LIGHT_CALLS_PER_SLOT,
             CallClass::Heavy => HEAVY_CALLS_PER_SLOT,
         };
-        let pooled = pool.get(slot % POOLED_CONNECTIONS.max(1)).cloned();
+        // Each connection carries one heavy slot in every four.
+        let pooled = pool.get(slot / 4 % POOLED_CONNECTIONS).cloned();
         let start = Arc::clone(&start);
         slots.spawn(async move {
             start.wait().await;
@@ -357,11 +357,12 @@ async fn run_load(
                     Some(sender) => sender.clone(),
                     None => connect(address).await?,
                 };
-                let refusal = send_call(&mut sender, address, class, slot + call).await?;
+                let refused = send_call(&mut sender, address, class, slot + call).await?;
                 outcomes.push(CallOutcome {
                     class,
+                    first: call == 0,
                     elapsed: started.elapsed(),
-                    refusal,
+                    refused,
                 });
             }
             Ok::<_, eyre::Report>(outcomes)
@@ -395,15 +396,6 @@ async fn gateway_shaped_load_stays_inside_the_gateway_deadlines() -> Result<()> 
             }
             receipt.push_str(&summary);
             receipt.push('\n');
-            let refused_ranges = report
-                .refusals()
-                .into_iter()
-                .filter(|(refusal, _)| refusal.contains("stream limit reached for this client"))
-                .count();
-            ensure!(
-                refused_ranges == 0,
-                "the trusted gateway met a per-client range quota: {summary}"
-            );
             ensure!(
                 report.percentile(CallClass::Light, 0.99) < GATEWAY_UNARY_DEADLINE,
                 "unary p99 passed the gateway's unary deadline: {summary}"

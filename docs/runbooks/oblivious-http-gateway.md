@@ -30,10 +30,19 @@ serves the compatibility listener: the `DEPLOY_ZINDER_ENV` file for Docker
 Compose, or the environment file of a native or Kubernetes deployment.
 
 1. Set `ZINDER_COMPAT__LISTEN_ADDR` to a private address that only the gateway
-   reaches. A private bind needs no `security.allow_public_bind`. The Compose
-   file sets the listener's address itself and publishes it on host loopback
-   only, so in Compose publish port `9067` on the host's private address with
-   an override file instead.
+   reaches. A private bind needs no `security.allow_public_bind`.
+
+   In Compose, the base file sets the listener's address itself and
+   publishes it on host loopback only. Publish port `9067` on the host's
+   private address with an override file instead. `zinder-index` owns the
+   ports, because `zinder-serve` shares its network namespace:
+
+   ```yaml
+   services:
+     zinder-index:
+       ports:
+         - "10.0.0.10:9067:9067" # the host's private address
+   ```
 2. Set `ZINDER_COMPAT__RANGE_ADMISSION__TRUSTED_AGGREGATOR_CIDRS` to the
    gateway hosts' addresses, one `/32` or `/128` per host. Never include a
    proxy that also carries wallets directly. Every wallet behind that proxy
@@ -43,7 +52,9 @@ Compose, or the environment file of a native or Kubernetes deployment.
    relay and the gateway, and the gateway sends no client address. Zinder
    refuses to start with the trusted-aggregator setting combined with either
    one.
-4. Restart the readers. `zinder config print` then shows
+4. Recreate the services that read the changed files. In Compose, run
+   `docker compose up -d` with the same `--env-file` and `-f` arguments,
+   including the override file. `zinder config print` then shows
    `trusted_aggregator_cidrs = "[REDACTED]"` under `[compat.range_admission]`.
 
 ## Pool gateway connections only with the trusted-aggregator setting
@@ -69,9 +80,15 @@ pooled connection carries.
 
 ## Stay inside the gateway's deadlines
 
-`zodl-ohttp` ends a unary call after 10 seconds, a stream after 20 seconds
-without a message, and any stream after 80 seconds. Zinder honors the
-`grpc-timeout` the gateway forwards from the wallet.
+[ADR-0025](../adrs/0025-oblivious-http-gateway-boundary.md) sets the
+backend's target: answer or refuse a unary call within 10 seconds, send each
+stream message within 20 seconds of the last, and end a stream within 80
+seconds. `zodl-ohttp` enforces those bounds by default, through
+`LWD_UNARY_TIMEOUT_SECS`, `LWD_STREAM_IDLE_SECS`, and `LWD_TIMEOUT_SECS`.
+Some methods have timers of their own there. `SendTransaction` keeps the
+80-second total, `GetMempoolStream` follows the gateway's long-poll settings,
+and transparent-address methods get 80 seconds for their first answer. Zinder
+honors the `grpc-timeout` the gateway forwards from the wallet.
 
 - The profile sets `ZINDER_COMPAT__FORWARDED_READ_WAIT_MS=8000`. A forwarded
   read that finds every node-call slot taken is refused with `UNAVAILABLE`
@@ -118,33 +135,35 @@ The gateway bounds the calls it sends to one backend.
 and 32 in the `zodl-ohttp` deployment fixture. `MAX_INFLIGHT_LWD_HEAVY` caps
 the heavy ones among them: a quarter by default, and 4 in the fixture. Heavy
 calls are ranges above 100 blocks, `GetTransaction`, and transparent-address
-and subtree queries. Hedged reads add at most twice `LWD_HEDGE_MAX_INFLIGHT`
-(16 at most) calls. Add the limits of every gateway process that reaches one
-Zinder reader.
+and subtree queries. Shorter ranges use the general share. Hedged reads add
+at most twice `LWD_HEDGE_MAX_INFLIGHT` (16 at most) calls. Add the limits of
+every gateway process that reaches one Zinder reader.
 
-| Gateway limit | Zinder limit | Fit with defaults |
+| Gateway calls | Zinder limit | Fit with defaults |
 | --- | --- | --- |
-| `MAX_INFLIGHT_LWD_HEAVY` ranges | `compat.max_concurrent_block_range_streams`: 100 streams, 300 waiting | Fits one gateway at 128. Raise the Zinder limit when the gateways' heavy calls together pass 100 |
-| `MAX_INFLIGHT_LWD_HEAVY` forwarded reads | `compat.forwarded_read_max_concurrent`: 32 node calls, refused after the 8-second profile wait | Light-wallet transparent reads and omitted transaction bodies only. Raise it up to the node's capacity when they pass 32 |
-| `MAX_INFLIGHT_LWD` | 32 receive slots per process for requests still arriving | 32 calls in flight never exceed them. At 128 over pooled connections, a burst can |
+| Every `GetBlockRange` and `GetBlockRangeNullifiers`, short or long | `compat.max_concurrent_block_range_streams`: 100 streams, then 300 waiting up to 10 seconds | A gateway at 128 can open more than 100 ranges, and the rest wait for a slot. Raise the limit when waits or `wait_timeout` refusals rise |
+| Reads Zinder forwards to the node: transaction bodies the store omits and, in light-wallet serving, transparent-address lookups | `compat.forwarded_read_max_concurrent`: 32 node calls, at most 24 for transaction bodies, 8 for UTXO and balance lookups, and 16 for history | A read past its kind's cap waits up to the profile's 8 seconds, then gets `UNAVAILABLE`. Raise the limit within the node's capacity when refusals rise |
+| All of `MAX_INFLIGHT_LWD` | 32 receive slots per process for requests whose message is still arriving | 32 calls in flight cannot exceed them. 128 over pooled connections can |
 
 The `perf::ohttp_gateway_capacity` test in `zinder-compat-lightwalletd`
 backs the table. It fills 32 and then 128 in-flight slots at once, a quarter
 of them streaming 1,000-block ranges and the rest calling unary wallet
 methods. It runs with one connection per call and with four pooled
-connections, on one reader with four runtime workers.
+connections, on one reader with four runtime workers, and fails on any
+refusal other than the receive limit's. Across repeated debug and release
+runs on one shared host:
 
-- No call met a per-client range refusal, so the pooled gateway kept its
-  range streams.
-- At 32 calls in flight, no call was refused. Unary p99 stayed below 25 ms.
+- At 32 calls in flight, no call was refused.
 - At 128 calls in flight with one connection per call, no call was refused.
-  Unary p99 stayed below 100 ms.
 - At 128 calls in flight over four pooled connections, the receive limit
-  refused up to 5% of calls in the opening burst with `UNAVAILABLE` and retry
-  pushback. Unary p99 stayed below 55 ms.
+  refused between none and 8% of calls with `UNAVAILABLE` and retry
+  pushback, in the opening burst and later.
+- Unary and range p99 stayed below one second in every run and rose with the
+  host's load.
 
-With `LWD_CONNECTION_POOL=1`, keep `MAX_INFLIGHT_LWD` at 32 per gateway
-process for each reader, or leave pooling off at 128. Run
+With `LWD_CONNECTION_POOL=1`, keep the calls in flight from every gateway
+process that pools connections to one reader at 32 or fewer, which the
+receive limit always admits. Otherwise leave pooling off. Run
 `ZINDER_TEST_BENCH_REPORT_PATH=<file> cargo nextest run --profile=ci-perf -p zinder-compat-lightwalletd -E 'test(/ohttp_gateway_capacity/)'`
 to record the numbers on your own hardware.
 

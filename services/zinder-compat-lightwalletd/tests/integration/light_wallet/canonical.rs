@@ -1910,3 +1910,89 @@ fn lean_history_chain(
 
     Ok(chain)
 }
+
+const OHTTP_GATEWAY_PROFILE: &str =
+    include_str!("../../../../../deploy/profiles/ohttp-gateway.env");
+
+/// The forwarded-read wait the OHTTP gateway profile sets.
+fn ohttp_gateway_forwarded_read_wait_ms() -> Result<u64> {
+    Ok(OHTTP_GATEWAY_PROFILE
+        .lines()
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix("ZINDER_COMPAT__FORWARDED_READ_WAIT_MS=")
+        })
+        .ok_or_else(|| eyre!("the OHTTP gateway profile sets no forwarded-read wait"))?
+        .parse()?)
+}
+
+#[tokio::test]
+async fn the_ohttp_gateway_profile_refuses_saturated_forwarded_reads_before_the_gateway_deadline()
+-> Result<()> {
+    use zinder_query::{ForwardedReadConfig, ForwardedReadKind, ForwardedReadLimit};
+
+    let reads = ForwardedReadLimit::new(ForwardedReadConfig::resolve(
+        Some(3),
+        Some(ohttp_gateway_forwarded_read_wait_ms()?),
+        None,
+        None,
+    )?);
+    let (fixture, _gate) = gated_transactions(0x61..=0x61, reads.clone())?;
+    let occupied = Arc::new(tokio::sync::Barrier::new(4));
+    let mut holders = tokio::task::JoinSet::new();
+    for kind in [
+        ForwardedReadKind::Transaction,
+        ForwardedReadKind::Utxo,
+        ForwardedReadKind::History,
+    ] {
+        let reads = reads.clone();
+        let occupied = Arc::clone(&occupied);
+        holders.spawn(async move {
+            reads
+                .node_call(kind, reads.deadline(), async move {
+                    occupied.wait().await;
+                    std::future::pending::<Result<(), zinder_source::SourceError>>().await
+                })
+                .await
+        });
+    }
+    tokio::time::timeout(Duration::from_secs(2), occupied.wait()).await?;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(
+        zinder_runtime::public_grpc_server(zinder_runtime::ClientAddressSource::Connection)
+            .add_service(fixture.adapter.into_server())
+            .serve_with_incoming(listener),
+    );
+    let mut client =
+        lightwalletd::compact_tx_streamer_client::CompactTxStreamerClient::connect(endpoint)
+            .await?;
+    let (mut balance_client, mut utxo_client) = (client.clone(), client.clone());
+    // The gateway forwards the wallet's deadline and ends unary calls after 10 seconds.
+    let gateway_deadline = Duration::from_secs(10);
+    let mut transaction_lookup = transaction(TransactionId::from_bytes([0x61; 32]));
+    let mut balance = super::balance_request();
+    let mut utxos = super::bounded_utxos(1);
+    transaction_lookup.set_timeout(gateway_deadline);
+    balance.set_timeout(gateway_deadline);
+    utxos.set_timeout(gateway_deadline);
+    let started = tokio::time::Instant::now();
+    let (transaction_lookup, balance, utxos) = tokio::join!(
+        client.get_transaction(transaction_lookup),
+        balance_client.get_taddress_balance(balance),
+        utxo_client.get_address_utxos(utxos),
+    );
+    let elapsed = started.elapsed();
+    server.abort();
+    holders.abort_all();
+    for status in [transaction_lookup.err(), balance.err(), utxos.err()] {
+        let status = status.ok_or_else(|| eyre!("a saturated forwarded read succeeded"))?;
+        super::refused_for_admission(&status);
+    }
+    assert!(
+        elapsed < gateway_deadline,
+        "forwarded reads took {elapsed:?}"
+    );
+    Ok(())
+}
