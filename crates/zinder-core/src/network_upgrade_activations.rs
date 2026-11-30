@@ -390,6 +390,8 @@ fn fingerprint_activation_entries(
 
 #[cfg(test)]
 mod tests {
+    mod cohort;
+
     use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;

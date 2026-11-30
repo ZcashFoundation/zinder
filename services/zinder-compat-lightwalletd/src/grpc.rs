@@ -223,6 +223,15 @@ impl<QueryApi> LightwalletdGrpcAdapter<QueryApi> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_unix_clock(
+        mut self,
+        unix_clock: impl Fn() -> i64 + Send + Sync + 'static,
+    ) -> Self {
+        self.block_methods = self.block_methods.with_unix_clock(unix_clock);
+        self
+    }
+
     /// Limits how many `GetBlockRange` and `GetBlockRangeNullifiers` streams
     /// this adapter and its clones serve at once.
     ///

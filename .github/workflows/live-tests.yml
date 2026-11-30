@@ -270,6 +270,11 @@ jobs:
           cargo nextest run --locked --workspace --profile=ci-live --run-ignored=all \
             -E 'test(/^live::nu7_activation::/)'
 
+      - name: Replay wallet handshakes across NU7
+        run: |
+          cargo nextest run --locked --workspace --profile=ci-live --run-ignored=all \
+            -E 'test(/^live::wallet_handshake::/)'
+
       - name: Smoke-test the native systemd installation
         if: matrix.node == 'zebra'
         timeout-minutes: 8
@@ -290,7 +295,7 @@ jobs:
         env:
           ZINDER_NODE__INDEXER_GRPC_ADDR: ${{ matrix.indexer_grpc_addr }}
         # Exclude the hosted-network checkpoint tracer, mainnet-only cases,
-        # the activation test above, and the node restart test below.
+        # the activation and handshake tests above, and the node restart test below.
         # Regtest runs deep_chain and latency within the CI budget.
         run: |
           if [[ -n "${INDEXER_TLS_CA_CERT_PATH:-}" ]]; then
@@ -299,7 +304,7 @@ jobs:
             export ZINDER_NODE__INDEXER_TLS__CLIENT_KEY_PATH="${INDEXER_TLS_CLIENT_KEY_PATH}"
           fi
           cargo nextest run --locked --workspace --profile=ci-live --run-ignored=all \
-            -E 'test(/^live::/) and not test(/^live::nu7_activation::/) and not test(mainnet) and not test(canonical_blocks_load_requested_range_from_fixed_checkpoint) and not test(streaming_source_recovers_after_zebra_indexer_restart)'
+            -E 'test(/^live::/) and not test(/^live::nu7_activation::/) and not test(/^live::wallet_handshake::/) and not test(mainnet) and not test(canonical_blocks_load_requested_range_from_fixed_checkpoint) and not test(streaming_source_recovers_after_zebra_indexer_restart)'
 
       - name: Run the node restart test against regtest
         env:
