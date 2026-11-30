@@ -1313,7 +1313,10 @@ where
         request: Request<lightwalletd::TxFilter>,
     ) -> Result<Response<lightwalletd::RawTransaction>, Status> {
         let deadline = UnaryResponseDeadline::work_deadline(&request);
-        let at_epoch_id = self.query_api.capture_view().await?.id;
+        let at_epoch_id = timeout_at(deadline, self.query_api.capture_view())
+            .await
+            .map_err(|_| canonical_transaction_timeout())??
+            .id;
         let filter = request.into_inner();
 
         if filter.hash.is_empty() {
@@ -1323,8 +1326,10 @@ where
             .map_err(|error| wire_decode_error_to_status(&error))?;
         let lookup = self
             .query_api
-            .transaction(transaction_id, Some(at_epoch_id))
-            .await;
+            .transaction_before(transaction_id, at_epoch_id, deadline)
+            .await
+            .transpose()
+            .ok_or_else(canonical_transaction_timeout)?;
         let canonical_miss = match wallet_canonical_transaction(lookup, at_epoch_id)? {
             CanonicalTransactionRead::Found(transaction) => {
                 return Ok(Response::new(transaction));
@@ -1335,10 +1340,11 @@ where
         // A store without transaction bodies verifies its forwarding node
         // against the captured tip before the mempool answers or an absence
         // is reported.
-        self.query_api
-            .verify_forwarding_node(Some(at_epoch_id))
-            .await
-            .map_err(|error| forwarded_read_status(&error))?;
+        verify_transaction_miss_before(
+            deadline,
+            self.query_api.verify_forwarding_node(Some(at_epoch_id)),
+        )
+        .await?;
         self.pending_transaction(transaction_id, canonical_miss, deadline, |writer_epoch| {
             self.recover_transaction(
                 &self.query_api,
@@ -2444,12 +2450,12 @@ fn tree_state_status(error: &QueryError) -> Status {
     status_from_query_error(error)
 }
 
-/// Maps a read that may be forwarded to the node to the lightwalletd status.
-///
-/// A read refused for want of a forwarded-read slot is `UNAVAILABLE`, as a
-/// full block-range or tree-state rebuild limit is, so a wallet retries every
-/// admission limit the same way. Native `WalletQuery` keeps
-/// `RESOURCE_EXHAUSTED` with its typed reason.
+fn canonical_transaction_timeout() -> Status {
+    RetryPushback::Backoff.apply(Status::unavailable(
+        "canonical transaction lookup timed out",
+    ))
+}
+
 async fn verify_transaction_miss_before<T>(
     deadline: TokioInstant,
     verify: impl Future<Output = Result<T, QueryError>>,
@@ -2465,6 +2471,12 @@ async fn verify_transaction_miss_before<T>(
         .map_err(|error| forwarded_read_status(&error))
 }
 
+/// Maps a read that may be forwarded to the node to the lightwalletd status.
+///
+/// A read refused for want of a forwarded-read slot is `UNAVAILABLE`, as a
+/// full block-range or tree-state rebuild limit is, so a wallet retries every
+/// admission limit the same way. Native `WalletQuery` keeps
+/// `RESOURCE_EXHAUSTED` with its typed reason.
 fn forwarded_read_status(error: &QueryError) -> Status {
     if matches!(error, QueryError::ForwardedReadLimitReached { .. }) {
         return RetryPushback::Backoff.apply(Status::unavailable(error.to_string()));

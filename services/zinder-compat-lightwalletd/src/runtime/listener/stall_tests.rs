@@ -22,6 +22,7 @@ use http_body_util::{BodyExt as _, Full, StreamBody};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use metrics_exporter_prometheus::PrometheusBuilder;
 use prost::{Message as _, bytes::Bytes};
+use serde_json::json;
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::{TcpListener, TcpSocket, TcpStream},
@@ -29,17 +30,26 @@ use tokio::{
 };
 use tokio_stream::{StreamExt as _, wrappers::ReceiverStream};
 use tonic::{Status, body::Body, server::NamedService};
+use tonic_types::StatusExt as _;
 use tower::Service;
-use zinder_core::{ChainEpochId, Network, TransactionId, wire::encode_internal_transaction_id};
+use zinder_core::{
+    BlockHeight, ChainEpochId, Network, NetworkUpgradeActivation, NetworkUpgradeActivations,
+    TransactionId,
+    wire::{encode_branch_id_hex, encode_internal_transaction_id},
+};
 use zinder_proto::compat::lightwalletd::{
     TxFilter, compact_tx_streamer_client::CompactTxStreamerClient,
 };
 use zinder_query::{
-    RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingQuery,
-    WalletServingReadPair,
+    ForwardedReadLimit, OrderedBroadcaster, RocksDbCanonicalReader, RocksDbWalletReader,
+    WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
 };
-use zinder_store::StreamCursorTokenV1;
-use zinder_testkit::{ChainFixture, WalletServingStoreFixture, sample_regtest_upgrade_activations};
+use zinder_source::{NodeAuth, ZebraJsonRpcSource};
+use zinder_store::{RawBlobRetention, StreamCursorTokenV1};
+use zinder_testkit::{
+    ChainFixture, FixtureTransactionRows, JsonRpcTestServer, RpcReply, WalletServingStoreFixture,
+    method, sample_regtest_upgrade_activations,
+};
 
 use crate::{
     DEFAULT_TIP_WAIT_MAX_BLOCKS, DEFAULT_TIP_WAIT_MAX_WAITERS, LightwalletdGrpcAdapter,
@@ -697,14 +707,18 @@ impl MempoolSurface for DelayedMempoolMiss {
     }
 }
 
+fn transaction_read_pair(store: &mut WalletServingStoreFixture) -> Result<WalletServingReadPair> {
+    let (canonical, wallet) = store.take_readers()?;
+    Ok(WalletServingReadPair::new(
+        Arc::new(RocksDbCanonicalReader::new(canonical)?),
+        Arc::new(RocksDbWalletReader::new(wallet)),
+    )?)
+}
+
 fn lagging_transaction_reader(
     store: &mut WalletServingStoreFixture,
 ) -> Result<LightwalletdGrpcAdapter<WalletServingQuery<()>>> {
-    let (canonical, wallet) = store.take_readers()?;
-    let pair = WalletServingReadPair::new(
-        Arc::new(RocksDbCanonicalReader::new(canonical)?),
-        Arc::new(RocksDbWalletReader::new(wallet)),
-    )?;
+    let pair = transaction_read_pair(store)?;
     let writer_epoch = ChainEpochId::new(pair.chain_epoch().id.value() + 1);
     let query =
         WalletServingQuery::from_serving_pair_slot(WalletServingPairSlot::new(Arc::new(pair)));
@@ -727,24 +741,8 @@ async fn get_transaction_refuses_a_delayed_epoch_miss_before_the_unary_cutoff() 
     let recorder = PrometheusBuilder::new().build_recorder();
     let _guard = metrics::set_default_local_recorder(&recorder);
     let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd);
-    let readiness = Readiness::new(ReadinessState::ready(Some(1)));
-    let incoming = TcpListener::bind("127.0.0.1:0").await?;
-    let endpoint = format!("http://{}", incoming.local_addr()?);
-    let listener = BrowserListener {
-        browser_origins: &BrowserOrigins::default(),
-        client_address: ClientAddressSource::Connection,
-        tls: None,
-        proxy_protocol: zinder_runtime::GrpcProxyProtocol::default(),
-        range_admission: zinder_runtime::GrpcRangeAdmission::default(),
-    };
-    let server = tokio::spawn(serve_listener(
-        &runtime,
-        adapter.into_server(),
-        incoming,
-        &listener,
-        &readiness,
-    )?);
-    let mut client = CompactTxStreamerClient::connect(endpoint).await?;
+    let (address, server) = start_transaction_listener(&runtime, adapter.into_server()).await?;
+    let mut client = CompactTxStreamerClient::connect(format!("http://{address}")).await?;
     let mut request = tonic::Request::new(TxFilter {
         hash: encode_internal_transaction_id(TransactionId::from_bytes([0x5e; 32])).to_vec(),
         ..TxFilter::default()
@@ -782,6 +780,133 @@ async fn get_transaction_refuses_a_delayed_epoch_miss_before_the_unary_cutoff() 
         metrics.contains("zinder_compat_tip_waiters 0\n"),
         "{metrics}"
     );
+
+    drop(client);
+    runtime.stopping().cancel();
+    server.await??;
+    Ok(())
+}
+
+type ListenerTask = tokio::task::JoinHandle<Result<(), std::io::Error>>;
+
+async fn start_transaction_listener<S>(
+    runtime: &SupervisedRuntime,
+    service: S,
+) -> Result<(SocketAddr, ListenerTask)>
+where
+    S: Service<Request<Body>, Response = http::Response<Body>, Error = Infallible>
+        + NamedService
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+    S::Future: Send + 'static,
+{
+    let readiness = Readiness::new(ReadinessState::ready(Some(1)));
+    let incoming = TcpListener::bind("127.0.0.1:0").await?;
+    let address = incoming.local_addr()?;
+    let listener = BrowserListener {
+        browser_origins: &BrowserOrigins::default(),
+        client_address: ClientAddressSource::Connection,
+        tls: None,
+        proxy_protocol: zinder_runtime::GrpcProxyProtocol::default(),
+        range_admission: zinder_runtime::GrpcRangeAdmission::default(),
+    };
+    let task = tokio::spawn(serve_listener(
+        runtime, service, incoming, &listener, &readiness,
+    )?);
+    Ok((address, task))
+}
+
+fn stalled_body_node(schedule: &NetworkUpgradeActivations) -> Result<JsonRpcTestServer> {
+    let upgrades: serde_json::Map<_, _> = schedule
+        .activations()
+        .iter()
+        .map(|upgrade| {
+            (
+                encode_branch_id_hex(upgrade.branch_id),
+                json!({
+                    "name": upgrade.name,
+                    "activationheight": upgrade.activation_height.value(),
+                    "status": "active",
+                }),
+            )
+        })
+        .collect();
+    JsonRpcTestServer::start([
+        method("rpc.discover")
+            .reply_with(|_| RpcReply::result(json!({"methods": [{"name": "sendrawtransaction"}]}))),
+        method("getblockchaininfo")
+            .reply_with(move |_| RpcReply::result(json!({"upgrades": upgrades}))),
+        method("getrawtransaction").reply_with(|_| {
+            RpcReply::delayed(Duration::from_secs(3), RpcReply::error("stalled test body"))
+        }),
+    ])
+}
+
+#[tokio::test]
+async fn get_transaction_reports_a_stalled_initial_body_before_the_unary_cutoff() -> Result<()> {
+    let network = Network::ZcashRegtest;
+    let schedule = NetworkUpgradeActivations::new(
+        network,
+        sample_regtest_upgrade_activations()
+            .activations()
+            .iter()
+            .zip(1..)
+            .map(|(upgrade, height)| NetworkUpgradeActivation {
+                activation_height: BlockHeight::new(height),
+                ..upgrade.clone()
+            })
+            .collect(),
+    )?;
+    let chain = ChainFixture::new(network)
+        .extend_blocks(1)
+        .with_raw_blob_retention(RawBlobRetention::None);
+    let block = chain
+        .block_at(BlockHeight::new(1))
+        .ok_or_else(|| eyre!("missing mining block"))?;
+    let id = TransactionId::from_bytes([0x59; 32]);
+    let rows = FixtureTransactionRows::coinbase(id, block.height, block.hash, vec![0x55]);
+    let mut store =
+        WalletServingStoreFixture::from_chain(&chain.with_transaction_rows(rows), &schedule)?;
+    let node = stalled_body_node(&schedule)?;
+    let source =
+        ZebraJsonRpcSource::new(network, node.url(), NodeAuth::None, Duration::from_secs(3))?;
+    let pair = transaction_read_pair(&mut store)?;
+    let slot = WalletServingPairSlot::new(Arc::new(pair));
+    let query = WalletServingQuery::from_serving_pair_slot(slot)
+        .with_node_broadcast(Some(OrderedBroadcaster::new(source, [])))
+        .with_verified_cold_transactions(ForwardedReadLimit::default());
+    let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd);
+    let (address, server) =
+        start_transaction_listener(&runtime, LightwalletdGrpcAdapter::new(query).into_server())
+            .await?;
+    let mut client = CompactTxStreamerClient::connect(format!("http://{address}")).await?;
+    let mut request = tonic::Request::new(TxFilter {
+        hash: encode_internal_transaction_id(id).to_vec(),
+        ..TxFilter::default()
+    });
+    let budget = Duration::from_secs(2);
+    request.set_timeout(budget);
+    let started = Instant::now();
+
+    let status = client
+        .get_transaction(request)
+        .await
+        .err()
+        .ok_or_else(|| eyre!("expected a body-read timeout"))?;
+    assert!(started.elapsed() < budget);
+    assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+    assert_eq!(
+        status
+            .get_error_details()
+            .error_info()
+            .map(|detail| detail.reason.as_str()),
+        Some("TRANSACTION_BODY_UNAVAILABLE"),
+        "{status:?}",
+    );
+    assert!(status.metadata().contains_key("grpc-retry-pushback-ms"));
+    assert_eq!(node.requests_for("getrawtransaction")?.len(), 1);
 
     drop(client);
     runtime.stopping().cancel();

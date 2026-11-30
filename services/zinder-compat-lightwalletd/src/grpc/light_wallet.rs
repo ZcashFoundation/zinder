@@ -148,11 +148,7 @@ impl LightwalletdGrpcAdapter<NodeBackedLightWallet> {
         {
             Some(CanonicalTransactionRead::Found(transaction)) => return Ok(transaction),
             Some(CanonicalTransactionRead::Missing(miss)) => miss,
-            None => {
-                return Err(RetryPushback::Backoff.apply(Status::unavailable(
-                    "canonical transaction lookup timed out",
-                )));
-            }
+            None => return Err(super::canonical_transaction_timeout()),
         };
         self.pending_transaction(id, miss, deadline, |writer_epoch| {
             self.recover_transaction(&self.query_api.slot, writer_epoch, deadline, |deadline| {
