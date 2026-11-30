@@ -2,16 +2,18 @@
 
 mod measurements;
 
-use std::{sync::Arc, time::Duration};
+use std::{pin::pin, sync::Arc, time::Duration};
 
 use eyre::{Result, ensure, eyre};
 
 use futures_util::future::join_all;
+use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::{TcpListener, TcpStream},
-    sync::Notify,
+    sync::{Notify, oneshot},
     task::{JoinHandle, JoinSet},
     time::Instant,
 };
@@ -54,6 +56,7 @@ const ACTIVATION: u32 = 140;
 const CLIENT_COUNTS: [usize; 3] = [8, 24, 96];
 const TRANSACTIONS: usize = 24;
 const RESPONSE_BUDGET: Duration = Duration::from_secs(9);
+const TIP_OVERLAP_BUDGET: Duration = Duration::from_secs(5);
 
 type Client = CompactTxStreamerClient<Channel>;
 
@@ -71,7 +74,9 @@ async fn resubmission_bursts_across_activation() -> Result<()> {
     if optional_env("ZINDER_TEST_NU7_BURST")?.as_deref() != Some("1") {
         return Ok(());
     }
-    let metrics = BurstMetrics::install()?;
+    let metrics = BurstMetrics::install(
+        optional_env("ZINDER_TEST_NU7_BURST_REPORT")?.as_deref() == Some("1"),
+    )?;
     let rpc = RegtestRpc::new(&env.target)?;
     let node = ZebraJsonRpcSource::from_node_target(&env.target)?;
     let activations = Arc::new(node.fetch_network_upgrade_activations().await?);
@@ -89,13 +94,28 @@ async fn resubmission_bursts_across_activation() -> Result<()> {
     let proxy = NodeProxy::start(&env.target).await?;
     let mut primary = env.target.clone();
     primary.json_rpc_addr = format!("http://{}", proxy.address);
+    let proxied_node = ZebraJsonRpcSource::from_node_target(&primary)?;
     let nodes = OrderedBroadcaster::connect(&primary, std::slice::from_ref(&env.target))?;
-    let before = Serving::start(&env.target, &node, &activations, nodes.clone()).await?;
+    let before = Serving::start(
+        &env.target,
+        &node,
+        &proxied_node,
+        &activations,
+        nodes.clone(),
+    )
+    .await?;
     before.assert_tips(ACTIVATION - 2).await?;
     rpc.mine(2).await?;
     drop(before);
 
-    let mut served = Serving::start(&env.target, &node, &activations, nodes.clone()).await?;
+    let mut served = Serving::start(
+        &env.target,
+        &node,
+        &proxied_node,
+        &activations,
+        nodes.clone(),
+    )
+    .await?;
     assert_eq!(served.wallet.height, ACTIVATION);
     let (wallet_first, light_first) = submissions.split_at(TRANSACTIONS / 2);
     for (mode, first_submissions) in [
@@ -107,6 +127,9 @@ async fn resubmission_bursts_across_activation() -> Result<()> {
     }
 
     rpc.assert_mempool_contains(&submissions).await?;
+    for mode in [&served.wallet, &served.light_wallet] {
+        mode.assert_tip_during_send(&proxy, &submissions[0]).await?;
+    }
     served
         .retry_client_counts("mempool", &submissions, &metrics)
         .await?;
@@ -121,7 +144,7 @@ async fn resubmission_bursts_across_activation() -> Result<()> {
             .await?
             .ok_or_else(|| eyre!("generate returned no block hash"))?;
         height += 1;
-        let block = rpc.result("getblock", json!([block, 1])).await?;
+        let block = rpc.call_for_result("getblock", json!([block, 1])).await?;
         let mined = block["tx"]
             .as_array()
             .ok_or_else(|| eyre!("getblock returned no transactions"))?;
@@ -131,7 +154,14 @@ async fn resubmission_bursts_across_activation() -> Result<()> {
             "{} transactions expired before mining",
             pending.len()
         );
-        served = Serving::start(&env.target, &node, &activations, nodes.clone()).await?;
+        served = Serving::start(
+            &env.target,
+            &node,
+            &proxied_node,
+            &activations,
+            nodes.clone(),
+        )
+        .await?;
         if !pending.is_empty() {
             let pending_transactions = pending.iter().map(|tx| (*tx).clone()).collect::<Vec<_>>();
             served
@@ -177,7 +207,7 @@ async fn fixture_transactions(
     )?;
     let recipient = key.scratch_recipient_address(879);
     let outputs: Vec<Output> = serde_json::from_value(
-        rpc.result(
+        rpc.call_for_result(
             "getaddressutxos",
             json!([{ "addresses": [key.address_base58()] }]),
         )
@@ -237,6 +267,7 @@ impl Serving {
     async fn start(
         target: &NodeTarget,
         node: &ZebraJsonRpcSource,
+        light_wallet_node: &ZebraJsonRpcSource,
         activations: &Arc<NetworkUpgradeActivations>,
         broadcaster: OrderedBroadcaster<ZebraJsonRpcSource>,
     ) -> Result<Self> {
@@ -249,7 +280,7 @@ impl Serving {
         let wallet = LightwalletdGrpcAdapter::new(query);
         let light_wallet = LightwalletdGrpcAdapter::for_light_wallet(
             CanonicalReaderSlot::new(canonical),
-            node.clone(),
+            light_wallet_node.clone(),
             DEFAULT_TREE_STATE_REPLAY_WAIT,
             DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT,
             ForwardedReadLimit::default(),
@@ -297,16 +328,21 @@ impl Serving {
             initial["error"]
         );
         let node_reply = rpc.call("sendrawtransaction", params).await?;
+        let rejection_code = i32::try_from(
+            node_reply["error"]["code"]
+                .as_i64()
+                .ok_or_else(|| eyre!("v4 rejection has no numeric code"))?,
+        )?;
         let rejection = node_reply["error"]["message"]
             .as_str()
             .ok_or_else(|| eyre!("node accepted v4 after NU7"))?;
         ensure!(
-            rejection.contains("not supported by the network upgrade"),
+            rejection_code != 0 && rejection.contains("not supported by the network upgrade"),
             "unexpected v4 rejection: {rejection}"
         );
         for mode in [&self.wallet, &self.light_wallet] {
             let reply = send(mode.tip_client.clone(), transaction.clone()).await?;
-            assert_ne!(reply.error_code, 0);
+            assert_eq!(reply.error_code, rejection_code);
             assert_eq!(reply.error_message, rejection);
         }
         Ok(())
@@ -410,6 +446,33 @@ impl ServingMode {
             tip_client,
             server,
         })
+    }
+
+    async fn assert_tip_during_send(
+        &self,
+        proxy: &NodeProxy,
+        submission: &Submission,
+    ) -> Result<()> {
+        let (node_replied, release_reply) = proxy.hold_next_reply();
+        let mut tip_client = self.tip_client.clone();
+        let mut sending = pin!(send(self.tip_client.clone(), submission.request.clone()));
+        tokio::time::timeout(TIP_OVERLAP_BUDGET, async {
+            tokio::select! {
+                biased;
+                reply = &mut sending => Err(eyre!("{} send completed before the tip probe: {reply:?}", self.name)),
+                probe = async {
+                    node_replied.await?;
+                    assert_tip(&mut tip_client, self.height).await
+                } => probe,
+            }
+        })
+        .await
+        .map_err(|_| eyre!("{} did not serve the tip while the node reply was held", self.name))??;
+        release_reply
+            .send(())
+            .map_err(|()| eyre!("proxy stopped holding the node reply"))?;
+        assert_eq!(sending.await?.error_code, -27);
+        Ok(())
     }
 
     async fn wave(
@@ -533,7 +596,7 @@ impl<'a> RegtestRpc<'a> {
         )?)
     }
 
-    async fn result(&self, method: &str, params: Value) -> Result<Value> {
+    async fn call_for_result(&self, method: &str, params: Value) -> Result<Value> {
         let reply = self.call(method, params).await?;
         ensure!(reply["error"].is_null(), "{method}: {}", reply["error"]);
         Ok(reply["result"].clone())
@@ -541,7 +604,7 @@ impl<'a> RegtestRpc<'a> {
 
     async fn assert_mempool_contains(&self, submissions: &[Submission]) -> Result<()> {
         let mempool: Vec<String> =
-            serde_json::from_value(self.result("getrawmempool", json!([])).await?)?;
+            serde_json::from_value(self.call_for_result("getrawmempool", json!([])).await?)?;
         for tx in submissions {
             assert!(
                 mempool.contains(&tx.txid),
@@ -557,7 +620,7 @@ impl<'a> RegtestRpc<'a> {
             return Ok(None);
         }
         let hashes: Vec<String> =
-            serde_json::from_value(self.result("generate", json!([blocks])).await?)?;
+            serde_json::from_value(self.call_for_result("generate", json!([blocks])).await?)?;
         Ok(hashes.last().cloned())
     }
 }
@@ -565,6 +628,12 @@ impl<'a> RegtestRpc<'a> {
 struct NodeProxy {
     address: std::net::SocketAddr,
     task: JoinHandle<()>,
+    next_reply: Arc<Mutex<Option<HeldReply>>>,
+}
+
+struct HeldReply {
+    node_replied: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
 }
 
 impl NodeProxy {
@@ -574,16 +643,19 @@ impl NodeProxy {
         let upstream = url.socket_addrs(|| None)?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
+        let next_reply = Arc::new(Mutex::new(None));
+        let proxy_reply = Arc::clone(&next_reply);
         let task = tokio::spawn(async move {
             let mut connections = JoinSet::new();
             loop {
                 tokio::select! {
                     accepted = listener.accept() => {
-                        let Ok((mut inbound, _)) = accepted else { break };
+                        let Ok((inbound, _)) = accepted else { break };
                         let upstream = upstream.clone();
+                        let next_reply = Arc::clone(&proxy_reply);
                         connections.spawn(async move {
-                            if let Ok(mut outbound) = TcpStream::connect(upstream.as_slice()).await {
-                                let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                            if let Ok(outbound) = TcpStream::connect(upstream.as_slice()).await {
+                                let _ = Self::forward(inbound, outbound, &next_reply).await;
                             }
                         });
                     }
@@ -591,7 +663,63 @@ impl NodeProxy {
                 }
             }
         });
-        Ok(Self { address, task })
+        Ok(Self {
+            address,
+            task,
+            next_reply,
+        })
+    }
+
+    fn hold_next_reply(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (node_replied, reply_seen) = oneshot::channel();
+        let (release_reply, release) = oneshot::channel();
+        assert!(
+            self.next_reply
+                .lock()
+                .replace(HeldReply {
+                    node_replied,
+                    release
+                })
+                .is_none()
+        );
+        (reply_seen, release_reply)
+    }
+
+    async fn forward(
+        mut client: TcpStream,
+        mut node: TcpStream,
+        next_reply: &Mutex<Option<HeldReply>>,
+    ) -> std::io::Result<()> {
+        client.set_nodelay(true)?;
+        node.set_nodelay(true)?;
+        let (mut client_reads, mut client_writes) = client.split();
+        let (mut node_reads, mut node_writes) = node.split();
+        tokio::try_join!(
+            async {
+                tokio::io::copy(&mut client_reads, &mut node_writes).await?;
+                node_writes.shutdown().await
+            },
+            async {
+                let mut buffer = vec![0; 8192];
+                loop {
+                    let read = node_reads.read(&mut buffer).await?;
+                    if read == 0 {
+                        return client_writes.shutdown().await;
+                    }
+                    let held = next_reply.lock().take();
+                    if let Some(HeldReply {
+                        node_replied,
+                        release,
+                    }) = held
+                    {
+                        let _ = node_replied.send(());
+                        let _ = release.await;
+                    }
+                    client_writes.write_all(&buffer[..read]).await?;
+                }
+            }
+        )?;
+        Ok(())
     }
 
     async fn stop(mut self) {

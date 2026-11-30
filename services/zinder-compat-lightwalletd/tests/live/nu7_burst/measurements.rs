@@ -17,14 +17,18 @@ use super::SendSample;
 
 #[derive(Clone, Default)]
 pub(super) struct BurstMetrics {
+    report_enabled: bool,
     bytes: Arc<InFlightBytes>,
     refusals: Arc<AtomicU64>,
     slot_waits: Arc<AtomicU64>,
 }
 
 impl BurstMetrics {
-    pub(super) fn install() -> Result<Self> {
-        let metrics = Self::default();
+    pub(super) fn install(report_enabled: bool) -> Result<Self> {
+        let metrics = Self {
+            report_enabled,
+            ..Self::default()
+        };
         metrics::set_global_recorder(metrics.clone())?;
         Ok(metrics)
     }
@@ -49,6 +53,9 @@ impl BurstMetrics {
         results: &[SendSample],
         tip_checks: usize,
     ) {
+        if !self.report_enabled {
+            return;
+        }
         let mut error_codes = BTreeMap::new();
         let mut grpc_codes = BTreeMap::new();
         let mut latencies: Vec<_> = results.iter().map(|sample| sample.latency).collect();

@@ -279,6 +279,8 @@ jobs:
         if: matrix.burst
         env:
           ZINDER_TEST_NU7_BURST: "1"
+          ZINDER_TEST_NU7_BURST_REPORT: ${{ matrix.node == 'zebra' && '1' || '0' }}
+          RUST_LOG: ${{ matrix.node == 'zebra' && 'info' || 'warn' }}
         run: |
           cargo nextest run --locked -p zinder-compat-lightwalletd --profile=ci-live \
             --run-ignored=all --no-capture -E 'test(/^live::nu7_burst::/)'
