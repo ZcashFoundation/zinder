@@ -167,11 +167,12 @@ operator upgrade and rollback steps.
 ## Confirm both node runtimes
 
 Zinder certifies Zebra 7.1.0 and Zakura 1.9.0. A failure against either node
-blocks the release. On the release-preparation commit, these four jobs must
+blocks the release. On the release-preparation commit, these five jobs must
 be green:
 
 - `live-tests`: `live regtest (zebra)` and `live regtest (zakura)`
-- `parity-compat`: `parity diff (regtest, zebra)` and
+- `parity-compat`: `parity diff (regtest, zebra-sapling-boundary)`,
+  `parity diff (regtest, zebra)`, and
   `parity diff (regtest, zakura)`
 
 Both workflows run nightly and on node-facing pull requests, so they may not

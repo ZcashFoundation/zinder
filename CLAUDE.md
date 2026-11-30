@@ -194,8 +194,11 @@ both pointed at the same Zebra):
 ZINDER_TEST_PARITY_ZINDER_ADDR=http://127.0.0.1:9087 \
 ZINDER_TEST_PARITY_LIGHTWALLETD_ADDR=http://127.0.0.1:9088 \
   cargo nextest run --profile=ci-live --run-ignored=all \
-    -E 'test(/^live::parity_against_lightwalletd::/)'
+    -E 'test(/^live::parity_against_lightwalletd::/) and not test(tree_state_matches_reference_before_sapling_activation)'
 ```
+
+The [Sapling boundary parity job](docs/runbooks/testing.md#parity-against-a-reference-lightwalletd)
+uses a separate Regtest fixture.
 
 `require_live()` rejects mainnet by default. Tests that target mainnet must opt in via `require_live_for(&[Network::ZcashMainnet])` or `require_live_mainnet()`. Local mainnet runs are supported against an operator-hosted Zebra.
 

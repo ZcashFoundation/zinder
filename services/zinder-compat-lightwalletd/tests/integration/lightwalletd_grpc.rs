@@ -4481,7 +4481,9 @@ async fn tree_state_matches_go_at_the_sapling_activation_boundary() -> eyre::Res
         WalletServingStoreFixture::from_chain(&chain, &activations)?,
         Vec::new(),
     )?;
-    let adapter = acceptance_adapter(&store_fixture);
+    let (endpoint, shutdown, server) =
+        spawn_compat_server(acceptance_adapter(&store_fixture)).await?;
+    let mut client = CompactTxStreamerClient::connect(endpoint).await?;
     for height in [1, 2] {
         let native = store_fixture
             .query()
@@ -4498,7 +4500,7 @@ async fn tree_state_matches_go_at_the_sapling_activation_boundary() -> eyre::Res
                 hash: encode_rpc_block_hash_bytes(native.block_hash).to_vec(),
             },
         ] {
-            let outcome = adapter.get_tree_state(Request::new(request)).await;
+            let outcome = client.get_tree_state(request).await;
             if height == 1 {
                 let status = outcome
                     .err()
@@ -4511,10 +4513,16 @@ async fn tree_state_matches_go_at_the_sapling_activation_boundary() -> eyre::Res
             } else {
                 let response = outcome?.into_inner();
                 assert_eq!(response.height, 2);
+                assert_eq!(response.hash, encode_rpc_block_hash_hex(native.block_hash));
+                assert_eq!(response.time, native.block_time_seconds);
                 assert_ne!(response.sapling_tree, "");
             }
         }
     }
+    shutdown
+        .send(())
+        .map_err(|()| eyre!("compat server stopped"))?;
+    server.await??;
     let before_activation = AcceptanceStore::from_store_fixture(
         WalletServingStoreFixture::from_chain(
             &ChainFixture::new(Network::ZcashRegtest).extend_blocks(1),

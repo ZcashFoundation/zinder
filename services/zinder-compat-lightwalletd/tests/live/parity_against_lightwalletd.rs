@@ -736,6 +736,57 @@ const TREE_STATE_PARITY_HEIGHTS: [u64; 9] = [1, 2, 57, 99, 100, 101, 149, 199, 2
 
 #[tokio::test]
 #[ignore = "live parity test; see CLAUDE.md §Live Node Tests"]
+async fn tree_state_matches_reference_before_sapling_activation() -> Result<()> {
+    let _guard = init();
+    let Some(_env) = require_live_for(&[Network::ZcashRegtest])? else {
+        return Ok(());
+    };
+    let Some((mut zinder, mut reference)) = open_parity_clients().await? else {
+        return Ok(());
+    };
+    let reference_info = reference.get_lightd_info(Empty {}).await?.into_inner();
+    let activation = reference_info.sapling_activation_height;
+    ensure!(
+        activation > 1,
+        "the Sapling boundary fixture needs a positive pre-Sapling height"
+    );
+    let height = activation - 1;
+    let by_height = BlockId {
+        height,
+        hash: Vec::new(),
+    };
+    let block = zinder.get_block(by_height.clone()).await?.into_inner();
+    let by_hash = BlockId {
+        height: 0,
+        hash: block.hash.into_iter().rev().collect(),
+    };
+    let rejection = |status: &Status| (status.code(), status.message().to_owned());
+    for (selector, request) in [("height", by_height), ("hash", by_hash)] {
+        let zinder_result = zinder.get_tree_state(request.clone()).await;
+        let reference_result = reference.get_tree_state(request).await;
+        tracing::info!(
+            selector,
+            height,
+            zinder = ?zinder_result.as_ref().map(tonic::Response::get_ref).map_err(rejection),
+            reference = ?reference_result.as_ref().map(tonic::Response::get_ref).map_err(rejection),
+            "GetTreeState immediately before Sapling activation",
+        );
+        let zinder_status = error_status(zinder_result, "Zinder GetTreeState", selector)?;
+        let reference_status = error_status(reference_result, "reference GetTreeState", selector)?;
+        assert_matching_status_code(
+            &zinder_status,
+            &reference_status,
+            Code::InvalidArgument,
+            "GetTreeState before Sapling activation",
+            selector,
+        );
+        assert_eq!(zinder_status.message(), reference_status.message());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "live parity test; see CLAUDE.md §Live Node Tests"]
 async fn tree_state_matches_reference_between_checkpoints() -> Result<()> {
     let _guard = init();
     let Some(_env) = require_live()? else {
@@ -753,53 +804,15 @@ async fn tree_state_matches_reference_between_checkpoints() -> Result<()> {
         .await?
         .into_inner()
         .sapling_activation_height;
-    let heights = TREE_STATE_PARITY_HEIGHTS
-        .into_iter()
-        .chain([activation.saturating_sub(1), activation]);
+    let heights = TREE_STATE_PARITY_HEIGHTS.into_iter().chain([activation]);
     for height in heights
-        .filter(|height| *height > 0)
+        .filter(|height| *height > 0 && *height >= activation)
         .filter(|height| *height <= shared_tip)
     {
         let request = || BlockId {
             height,
             hash: Vec::new(),
         };
-        if height < activation {
-            let zinder_status = zinder
-                .get_tree_state(request())
-                .await
-                .err()
-                .ok_or_else(|| eyre!("Zinder accepted a pre-Sapling tree state"))?;
-            let reference_status = reference
-                .get_tree_state(request())
-                .await
-                .err()
-                .ok_or_else(|| eyre!("reference accepted a pre-Sapling tree state"))?;
-            assert_eq!(zinder_status.code(), tonic::Code::InvalidArgument);
-            assert_eq!(zinder_status.code(), reference_status.code());
-            let hash = zinder.get_block(request()).await?.into_inner().hash;
-            let by_hash = BlockId {
-                height: 0,
-                hash: hash.into_iter().rev().collect(),
-            };
-            assert_eq!(
-                zinder
-                    .get_tree_state(by_hash.clone())
-                    .await
-                    .err()
-                    .map(|status| status.code()),
-                Some(tonic::Code::InvalidArgument)
-            );
-            assert_eq!(
-                reference
-                    .get_tree_state(by_hash)
-                    .await
-                    .err()
-                    .map(|status| status.code()),
-                Some(tonic::Code::InvalidArgument)
-            );
-            continue;
-        }
         let zinder_tree_state = zinder.get_tree_state(request()).await?.into_inner();
         let reference_tree_state = reference.get_tree_state(request()).await?.into_inner();
         assert_tree_state_identity_matches(&zinder_tree_state, &reference_tree_state);

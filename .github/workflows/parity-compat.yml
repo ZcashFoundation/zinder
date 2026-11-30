@@ -6,6 +6,7 @@ name: parity-compat
 # one against Zakura 1.9.0; both legs must pass on a release commit. Each
 # leg also compares the qualification build with ordinary wallet serving,
 # including a signed spend and a node outage under both retention policies.
+# A separate Zebra fixture checks GetTreeState immediately before Sapling.
 #
 # Test sources: services/zinder-compat-lightwalletd/tests/live/parity_against_lightwalletd.rs
 
@@ -77,7 +78,7 @@ env:
   REGTEST_NODE_RPC_URL: http://127.0.0.1:39232
 
 jobs:
-  # Compiles once for both node legs: the release binaries, the compat
+  # Compiles once for the Regtest legs: the release binaries, the compat
   # acceptance tests as a nextest archive, and the pinned CBB client.
   build-parity:
     name: build parity binaries
@@ -143,12 +144,18 @@ jobs:
         include:
           - node: zebra
             container: zebra-regtest
+            zebra_config: regtest.toml
+          - node: zebra-sapling-boundary
+            container: zebra-regtest
+            zebra_config: regtest-sapling-boundary.toml
+            sapling_boundary: true
           - node: zakura
             container: zakura-regtest
     # The legs install no toolchain. They call `cargo-nextest nextest` on the
     # archive, so rustup never reads rust-toolchain.toml.
     env:
       NEXTEST_ARCHIVE_FILE: ${{ github.workspace }}/target/release/compat-acceptance.tar.zst
+      SAPLING_BOUNDARY: ${{ matrix.sapling_boundary && 'true' || 'false' }}
 
     steps:
       - name: Checkout
@@ -174,15 +181,22 @@ jobs:
       # TOML file (deploy/zebra/regtest.toml), which a service container cannot
       # read before checkout. Coinbase pays to the broadcast-cycle test key so
       # the shim and reference agree on real transaction data.
-      - name: Start Zebra on Regtest through NU7
-        if: matrix.node == 'zebra'
+      - name: Start Zebra on Regtest
+        if: matrix.zebra_config != ''
+        env:
+          ZEBRA_CONFIG: ${{ matrix.zebra_config }}
         run: |
+          set -euo pipefail
+          miner_args=()
+          if [[ "$SAPLING_BOUNDARY" != true ]]; then
+            miner_args=(-e "ZEBRA_MINING__MINER_ADDRESS=${PARITY_TRANSPARENT_ADDRESS}")
+          fi
           docker run -d --name zebra-regtest -p 127.0.0.1:39232:39232 \
-            -v "${GITHUB_WORKSPACE}/deploy/zebra/regtest.toml:/etc/zebrad/zebrad.toml:ro" \
-            -e CONFIG_FILE_PATH=/etc/zebrad/zebrad.toml \
+            -v "${GITHUB_WORKSPACE}/deploy/zebra:/etc/fixtures:ro" \
+            -e "CONFIG_FILE_PATH=/etc/fixtures/${ZEBRA_CONFIG}" \
             -e ZEBRA_RPC__LISTEN_ADDR=0.0.0.0:39232 \
             -e ZEBRA_RPC__ENABLE_COOKIE_AUTH=false \
-            -e ZEBRA_MINING__MINER_ADDRESS="${PARITY_TRANSPARENT_ADDRESS}" \
+            "${miner_args[@]}" \
             docker.io/zfnd/zebra:7.1.0@sha256:4f9536c8061e407f9f2ec81b7e0dd2f1762f81deec316abb1530dca8796a33ba
 
       # Zakura runs on the host network with every listener on loopback
@@ -239,8 +253,29 @@ jobs:
       - name: Advance regtest chain and start reference lightwalletd
         run: |
           set -euo pipefail
-          scripts/mine-live-regtest.sh "${REGTEST_NODE_RPC_URL}" "${PARITY_REGTEST_TIP}"
-          tip="${PARITY_REGTEST_TIP}"
+          if [[ "$SAPLING_BOUNDARY" == true ]]; then
+            rpc() {
+              curl -fsS -H 'content-type: application/json' -d "$1" "${REGTEST_NODE_RPC_URL}"
+            }
+            for _ in $(seq 1 60); do
+              if rpc '{"jsonrpc":"2.0","id":1,"method":"getblockcount","params":[]}' | jq -e '.result == 0' >/dev/null; then
+                break
+              fi
+              sleep 2
+            done
+            # Zebra cannot generate a pre-Heartwood template. Replay height 1
+            # from a checkpoint and mine three blocks starting at activation.
+            submit=$(jq -cn --rawfile block deploy/zebra/regtest-sapling-boundary-block-1.hex \
+              '{jsonrpc:"2.0",id:1,method:"submitblock",params:[($block | rtrimstr("\n"))]}')
+            rpc "$submit" | jq -e 'has("result") and .result == null and .error == null'
+            mine=$(jq -cn --arg address "$PARITY_TRANSPARENT_ADDRESS" \
+              '{jsonrpc:"2.0",id:1,method:"generatetoaddress",params:[3,$address]}')
+            rpc "$mine" | jq -e '.result | length == 3'
+            tip=4
+          else
+            scripts/mine-live-regtest.sh "${REGTEST_NODE_RPC_URL}" "${PARITY_REGTEST_TIP}"
+            tip="${PARITY_REGTEST_TIP}"
+          fi
           # The reference image cannot be configured as a service container, so
           # run it here on the host network to reach the node RPC port.
           docker run -d --name lightwalletd-reference --network host \
@@ -354,6 +389,7 @@ jobs:
           fi
 
       - name: Run CBB interoperability smoke
+        if: '!matrix.sapling_boundary'
         run: |
           set -euo pipefail
           printf '%s\n' "$((PARITY_REGTEST_TIP - 1))" > .tmp/cbb-tree-heights.txt
@@ -386,12 +422,19 @@ jobs:
           ZINDER_TEST_PARITY_TRANSPARENT_ADDRESS: ${{ env.PARITY_TRANSPARENT_ADDRESS }}
         run: |
           mkdir -p "$RUNNER_TEMP/nextest-extracted"
+          boundary='test(tree_state_matches_reference_before_sapling_activation)'
+          filter="test(/^live::parity_against_lightwalletd::/) and not test(/mempool/) and not $boundary"
+          output=()
+          if [[ "$SAPLING_BOUNDARY" == true ]]; then
+            filter="$boundary"
+            output=(--success-output final)
+          fi
           cargo-nextest nextest run --archive-file "$NEXTEST_ARCHIVE_FILE" \
             --extract-to "$RUNNER_TEMP/nextest-extracted" --workspace-remap "$GITHUB_WORKSPACE" \
-            --profile=ci-live --run-ignored=all \
-            -E 'test(/^live::parity_against_lightwalletd::/) and not test(/mempool/)'
+            --profile=ci-live --run-ignored=all "${output[@]}" -E "$filter"
 
       - name: Compare light-wallet qualification with wallet serving
+        if: '!matrix.sapling_boundary'
         env:
           ZINDER_NODE__JSON_RPC_ADDR: ${{ env.REGTEST_NODE_RPC_URL }}
           ZINDER_NODE__AUTH__METHOD: basic

@@ -1,0 +1,18 @@
+# Keep height 1 available to both GetTreeState selectors before Sapling.
+[network]
+network = "Regtest"
+
+[network.testnet_parameters]
+# Zebra verifies pre-Sapling transactions through checkpoints. The height 1
+# fixture contains one Overwinter coinbase paying the miner and founders' reward.
+checkpoints = "/etc/fixtures/regtest-sapling-boundary.checkpoints"
+
+[network.testnet_parameters.activation_heights]
+Overwinter = 1
+Sapling = 2
+Blossom = 2
+Heartwood = 2
+Canopy = 2
+
+[state]
+ephemeral = true
