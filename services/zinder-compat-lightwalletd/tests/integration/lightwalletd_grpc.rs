@@ -7,7 +7,7 @@ mod browser_streams;
 mod canonical_range;
 mod connection_affinity;
 mod subtree_roots;
-mod tip_wait;
+pub(in crate::integration) mod tip_wait;
 
 use async_trait::async_trait;
 use eyre::eyre;
