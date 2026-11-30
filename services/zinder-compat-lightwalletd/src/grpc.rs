@@ -9,6 +9,7 @@ use std::sync::{
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashSet, binary_heap::PeekMut},
+    future::Future,
     num::{NonZeroU16, NonZeroU32},
     pin::Pin,
     time::{Duration, Instant},
@@ -16,6 +17,7 @@ use std::{
 
 use prost::Message as _;
 use thiserror::Error;
+use tokio::time::{Instant as TokioInstant, timeout_at};
 use tokio_stream as stream;
 use tokio_stream::StreamExt as _;
 use tonic::{Request, Response, Status, codec::CompressionEncoding};
@@ -63,6 +65,7 @@ use crate::mempool::{
 use crate::node_tip_witness::NodeTipWitness;
 use crate::ping::LightwalletdPing;
 use crate::request_limits::COMPACT_TX_STREAMER_FIELD_LIMITS;
+use crate::runtime::UnaryResponseDeadline;
 use crate::stale_tip::StaleTipLimit;
 use crate::tip_wait::TipWait;
 
@@ -109,6 +112,8 @@ const MEMPOOL_STREAM_CHANNEL_CAPACITY: usize = 16;
 /// Entries a mempool snapshot walk buffers ahead of its consumer before
 /// backpressuring the next snapshot page read.
 const MEMPOOL_SNAPSHOT_ENTRY_CHANNEL_CAPACITY: usize = 16;
+
+const MAX_TRANSACTION_RECOVERY_WAIT: Duration = Duration::from_secs(3);
 
 /// Response bounds for [`LightwalletdGrpcAdapter`].
 ///
@@ -287,6 +292,7 @@ impl<QueryApi> LightwalletdGrpcAdapter<QueryApi> {
     /// adapter serves it, `GetTreeState`, when they select by height. In
     /// light-wallet serving, it also bounds the wait when forwarded UTXO and
     /// transparent balance reads observe a node tip ahead of the served tip.
+    /// It also bounds the wait for a newer writer epoch in `GetTransaction`.
     /// The adapter defaults to [`TipWait::disabled`]; the
     /// `zinder-compat-lightwalletd` binary sets the configured wait.
     #[must_use]
@@ -405,21 +411,26 @@ impl<QueryApi: Sync> LightwalletdGrpcAdapter<QueryApi> {
     /// A pending transaction is returned at height 0, the protocol's
     /// "in the mempool" sentinel. A deployment without a mempool surface keeps
     /// `canonical_miss`, and so does a mempool miss after a canonical read
-    /// that searched the chain of the same epoch. A mempool miss at another
-    /// epoch is `UNAVAILABLE`, because the transaction may have been mined
-    /// into a block this replica has not applied yet. A mempool failure is
+    /// that searched the chain of the same epoch. On a miss from a newer
+    /// writer epoch, try to read the transaction after the reader catches up.
+    /// A remaining cross-epoch miss is retryable. A mempool failure is
     /// returned instead of `canonical_miss`, because the transaction may be
     /// pending.
-    async fn pending_transaction(
+    async fn pending_transaction<Recovery>(
         &self,
         transaction_id: TransactionId,
         canonical_miss: CanonicalTransactionMiss,
-    ) -> Result<lightwalletd::RawTransaction, Status> {
+        deadline: TokioInstant,
+        recover: impl FnOnce(ChainEpochId) -> Recovery,
+    ) -> Result<lightwalletd::RawTransaction, Status>
+    where
+        Recovery: Future<Output = Result<Option<lightwalletd::RawTransaction>, Status>>,
+    {
         let Some(mempool_surface) = self.mempool_surface.as_ref() else {
             return Err(canonical_miss.into_status());
         };
-        let lookup = tokio::time::timeout(
-            MEMPOOL_TRANSACTION_TIMEOUT,
+        let lookup = timeout_at(
+            (TokioInstant::now() + MEMPOOL_TRANSACTION_TIMEOUT).min(deadline),
             mempool_surface.mempool_transaction(transaction_id),
         )
         .await
@@ -440,16 +451,59 @@ impl<QueryApi: Sync> LightwalletdGrpcAdapter<QueryApi> {
             (
                 MempoolTransactionLookup::Absent { chain_epoch_id },
                 CanonicalTransactionMiss::NotInChain { at_epoch_id },
-            ) => Err(Status::unavailable(format!(
-                "the live mempool answered at chain epoch {} but this replica read chain epoch {}; retry",
-                chain_epoch_id.value(),
-                at_epoch_id.value(),
-            ))),
+            ) => {
+                if chain_epoch_id > at_epoch_id
+                    && let Some(transaction) = recover(chain_epoch_id).await?
+                {
+                    return Ok(transaction);
+                }
+                metrics::counter!("zinder_compat_get_transaction_epoch_miss_total").increment(1);
+                Err(RetryPushback::Backoff.apply(Status::unavailable(format!(
+                    "the live mempool answered at chain epoch {}, and this reader searched at epoch {}. Please retry with a fresh snapshot",
+                    chain_epoch_id.value(),
+                    at_epoch_id.value(),
+                ))))
+            }
             (
                 MempoolTransactionLookup::Absent { .. },
                 CanonicalTransactionMiss::BelowHistoryFloor(history_floor),
             ) => Err(history_floor),
         }
+    }
+
+    async fn recover_transaction<Reads: CompactBlockReads>(
+        &self,
+        reads: &Reads,
+        writer_epoch: ChainEpochId,
+        request_deadline: TokioInstant,
+        reread: impl Future<Output = Result<CanonicalTransactionRead, Status>>,
+    ) -> Result<Option<lightwalletd::RawTransaction>, Status> {
+        let max_wait = self
+            .block_methods
+            .tip_wait()
+            .max_wait()
+            .min(MAX_TRANSACTION_RECOVERY_WAIT);
+        let now = TokioInstant::now();
+        if max_wait.is_zero() || request_deadline <= now {
+            return Ok(None);
+        }
+        let deadline = (now + max_wait).min(request_deadline);
+        timeout_at(deadline, async {
+            if !self
+                .block_methods
+                .tip_wait()
+                .await_epoch(reads, writer_epoch)
+                .await?
+            {
+                return Ok(None);
+            }
+            match reread.await? {
+                CanonicalTransactionRead::Found(transaction) => Ok(Some(transaction)),
+                CanonicalTransactionRead::Missing(_) => Ok(None),
+            }
+        })
+        .await
+        .unwrap_or(Ok(None))
     }
 
     async fn mempool_transactions(
@@ -1275,6 +1329,7 @@ where
         &self,
         request: Request<lightwalletd::TxFilter>,
     ) -> Result<Response<lightwalletd::RawTransaction>, Status> {
+        let deadline = UnaryResponseDeadline::work_deadline(&request);
         let at_epoch_id = self.query_api.capture_view().await?.id;
         let filter = request.into_inner();
 
@@ -1283,29 +1338,14 @@ where
         }
         let transaction_id = decode_internal_transaction_id(&filter.hash)
             .map_err(|error| wire_decode_error_to_status(&error))?;
-        let lookup = self
-            .query_api
-            .transaction(transaction_id, Some(at_epoch_id))
-            .await;
-        #[allow(
-            clippy::wildcard_enum_match_arm,
-            reason = "TxStatus is #[non_exhaustive]; a status added later is not mined, so it falls back to the mempool like NotFound."
-        )]
-        let canonical_miss = match lookup {
-            Ok(response) => match response.status {
-                TxStatus::Mined(mined) => {
-                    return Ok(Response::new(raw_transaction_from_mined(mined)?));
+        let canonical_miss =
+            match wallet_canonical_transaction(&self.query_api, transaction_id, at_epoch_id).await?
+            {
+                CanonicalTransactionRead::Found(transaction) => {
+                    return Ok(Response::new(transaction));
                 }
-                TxStatus::InMempool(entry) => {
-                    return Ok(Response::new(mempool_raw_transaction(&entry)));
-                }
-                _ => CanonicalTransactionMiss::NotInChain { at_epoch_id },
-            },
-            Err(error @ QueryError::CanonicalHistoryUnavailable { .. }) => {
-                CanonicalTransactionMiss::BelowHistoryFloor(status_from_query_error(&error))
-            }
-            Err(error) => return Err(forwarded_read_status(&error)),
-        };
+                CanonicalTransactionRead::Missing(miss) => miss,
+            };
 
         // A store without transaction bodies verifies its forwarding node
         // against the captured tip before the mempool answers or an absence
@@ -1314,9 +1354,14 @@ where
             .verify_forwarding_node(Some(at_epoch_id))
             .await
             .map_err(|error| forwarded_read_status(&error))?;
-        self.pending_transaction(transaction_id, canonical_miss)
-            .await
-            .map(Response::new)
+        self.pending_transaction(transaction_id, canonical_miss, deadline, |writer_epoch| {
+            self.recover_transaction(&self.query_api, writer_epoch, deadline, async {
+                let epoch = self.query_api.capture_view().await?;
+                wallet_canonical_transaction(&self.query_api, transaction_id, epoch.id).await
+            })
+        })
+        .await
+        .map(Response::new)
     }
 
     async fn send_transaction(
@@ -2950,6 +2995,43 @@ fn added_mempool_entry(
         },
         Err(error) => Some(Err(status_from_mempool_surface_error(error))),
     }
+}
+
+enum CanonicalTransactionRead {
+    Found(lightwalletd::RawTransaction),
+    Missing(CanonicalTransactionMiss),
+}
+
+async fn wallet_canonical_transaction(
+    query: &impl WalletQueryApi,
+    transaction_id: TransactionId,
+    at_epoch_id: ChainEpochId,
+) -> Result<CanonicalTransactionRead, Status> {
+    let lookup = query.transaction(transaction_id, Some(at_epoch_id)).await;
+    #[allow(
+        clippy::wildcard_enum_match_arm,
+        reason = "TxStatus is non-exhaustive; future statuses fall back to the mempool like NotFound."
+    )]
+    let miss = match lookup {
+        Ok(response) => match response.status {
+            TxStatus::Mined(mined) => {
+                return Ok(CanonicalTransactionRead::Found(raw_transaction_from_mined(
+                    mined,
+                )?));
+            }
+            TxStatus::InMempool(entry) => {
+                return Ok(CanonicalTransactionRead::Found(mempool_raw_transaction(
+                    &entry,
+                )));
+            }
+            _ => CanonicalTransactionMiss::NotInChain { at_epoch_id },
+        },
+        Err(error @ QueryError::CanonicalHistoryUnavailable { .. }) => {
+            CanonicalTransactionMiss::BelowHistoryFloor(status_from_query_error(&error))
+        }
+        Err(error) => return Err(forwarded_read_status(&error)),
+    };
+    Ok(CanonicalTransactionRead::Missing(miss))
 }
 
 /// A `GetTransaction` canonical read that did not find the transaction.

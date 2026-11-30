@@ -23,7 +23,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use tonic::Status;
-use zinder_core::BlockHeight;
+use zinder_core::{BlockHeight, ChainEpochId};
 use zinder_runtime::RetryPushback;
 
 use crate::block_methods::CompactBlockReads;
@@ -137,6 +137,40 @@ impl TipWait {
     #[must_use]
     pub const fn max_blocks_ahead(&self) -> u32 {
         self.max_blocks_ahead
+    }
+
+    /// Waits for a publication at or beyond the epoch the writer answered at.
+    /// The caller bounds the whole recovery, including its canonical re-read.
+    pub(crate) async fn await_epoch<Reads: CompactBlockReads>(
+        &self,
+        reads: &Reads,
+        requested: ChainEpochId,
+    ) -> Result<bool, Status> {
+        let publications = reads.subscribe_publications();
+        if visible_epoch_id(reads).await? >= requested {
+            return Ok(true);
+        }
+        let Some(mut publications) = publications else {
+            return Ok(false);
+        };
+        let Ok(place) = Arc::clone(&self.waiters).try_acquire_owned() else {
+            return Ok(false);
+        };
+        let _place = WaiterPlace::new(place);
+        loop {
+            tokio::select! {
+                biased;
+                () = self.shutdown.cancelled() => return Ok(false),
+                changed = publications.changed() => {
+                    if changed.is_err() {
+                        return Ok(false);
+                    }
+                }
+            }
+            if visible_epoch_id(reads).await? >= requested {
+                return Ok(true);
+            }
+        }
     }
 
     /// Waits until `reads` publishes a visible tip at or above `requested`,
@@ -271,6 +305,11 @@ async fn visible_tip_height<Reads: CompactBlockReads>(
     reads.peek_visible_tip_height().await
 }
 
+async fn visible_epoch_id<Reads: CompactBlockReads>(reads: &Reads) -> Result<ChainEpochId, Status> {
+    let view = reads.capture_ephemeral_view().await?;
+    Ok(Reads::view_chain_epoch(&view).id)
+}
+
 /// How one wait ended.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WaitOutcome {
@@ -319,10 +358,32 @@ fn record_waiters_full(method: &'static str, blocks_ahead: u32) {
     metrics::histogram!(WAIT_DURATION_HISTOGRAM, "outcome" => "waiters_full").record(0.0);
 }
 
+struct WaiterPlace {
+    _permit: OwnedSemaphorePermit,
+    gauge: metrics::Gauge,
+}
+
+impl WaiterPlace {
+    fn new(permit: OwnedSemaphorePermit) -> Self {
+        let gauge = metrics::gauge!(WAITERS_GAUGE);
+        gauge.increment(1.0);
+        Self {
+            _permit: permit,
+            gauge,
+        }
+    }
+}
+
+impl Drop for WaiterPlace {
+    fn drop(&mut self) {
+        self.gauge.decrement(1.0);
+    }
+}
+
 /// One read's place among the waiters, which records the wait when it ends,
 /// including when the client drops the request mid-wait.
 struct Waiter {
-    _place: OwnedSemaphorePermit,
+    _place: WaiterPlace,
     method: &'static str,
     blocks_ahead: u32,
     started: Instant,
@@ -331,9 +392,8 @@ struct Waiter {
 
 impl Waiter {
     fn start(place: OwnedSemaphorePermit, method: &'static str, blocks_ahead: u32) -> Self {
-        metrics::gauge!(WAITERS_GAUGE).increment(1.0);
         Self {
-            _place: place,
+            _place: WaiterPlace::new(place),
             method,
             blocks_ahead,
             started: Instant::now(),
@@ -351,7 +411,6 @@ impl Waiter {
 impl Drop for Waiter {
     fn drop(&mut self) {
         let outcome = self.outcome.unwrap_or(WaitOutcome::Cancelled).label();
-        metrics::gauge!(WAITERS_GAUGE).decrement(1.0);
         metrics::counter!(
             WAITS_COUNTER,
             "method" => self.method,

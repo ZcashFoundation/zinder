@@ -14,7 +14,7 @@ use zinder_runtime::{
 
 use super::config::{LightwalletdConfig, LightwalletdConfigError};
 
-mod unary_deadline;
+pub(super) mod unary_deadline;
 
 pub(super) fn bind(addr: SocketAddr) -> Result<(TcpListener, SocketAddr), LightwalletdConfigError> {
     let listen_error = |source| LightwalletdConfigError::Listen { addr, source };

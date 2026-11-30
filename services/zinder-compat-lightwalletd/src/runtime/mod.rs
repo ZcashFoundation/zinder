@@ -5,6 +5,8 @@ pub mod config;
 mod listener;
 mod supervision;
 
+pub(crate) use listener::unary_deadline::UnaryResponseDeadline;
+
 use std::{
     ffi::OsString,
     net::SocketAddr,
