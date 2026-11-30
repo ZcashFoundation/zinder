@@ -55,8 +55,10 @@ pub struct GrpcRangeAdmission {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_scheduling_delay_ms: Option<NonZeroU32>,
     /// Peers whose block-range calls count only against process-wide limits,
-    /// as a comma-separated CIDR allowlist (`"none"` to disable). Redacted in
-    /// `Debug` and `Serialize` output.
+    /// as a comma-separated CIDR allowlist (`"none"` to disable). Only the
+    /// lightwalletd-compatible listener's section accepts it, because every
+    /// range it serves takes a process-wide stream slot. Redacted in `Debug`
+    /// and `Serialize` output.
     #[serde(skip_serializing_if = "RedactedCidrs::is_defaulted")]
     pub trusted_aggregator_cidrs: RedactedCidrs,
 }
@@ -389,9 +391,9 @@ mod tests {
 
     fn admissions(section: &GrpcRangeAdmission) -> Result<Arc<RangeAdmissions>> {
         Ok(RangeAdmissions::new(
-            section.resolve("query", ClientAddressSource::Connection, None)?,
+            section.resolve("compat", ClientAddressSource::Connection, None)?,
             ClientAddressSource::Connection,
-            "wallet_query",
+            "lightwalletd",
         ))
     }
 

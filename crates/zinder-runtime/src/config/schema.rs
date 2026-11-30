@@ -321,11 +321,6 @@ fn extract_role_secrets(
         secret_env,
     );
     extract_cidrs(
-        &mut non_secret.query.range_admission.trusted_aggregator_cidrs,
-        "ZINDER_QUERY__RANGE_ADMISSION__TRUSTED_AGGREGATOR_CIDRS",
-        secret_env,
-    );
-    extract_cidrs(
         &mut non_secret.compat.range_admission.trusted_aggregator_cidrs,
         "ZINDER_COMPAT__RANGE_ADMISSION__TRUSTED_AGGREGATOR_CIDRS",
         secret_env,
@@ -591,7 +586,6 @@ mod tests {
         cfg.compat.proxy_protocol_trusted_cidrs =
             toml::from_str::<CompatSection>("proxy_protocol_trusted_cidrs = \"192.168.0.0/16\"")?
                 .proxy_protocol_trusted_cidrs;
-        cfg.query.range_admission.trusted_aggregator_cidrs = aggregators("10.0.0.0/8")?;
         cfg.compat.range_admission.trusted_aggregator_cidrs = aggregators("192.168.0.0/16")?;
         cfg.explorer.bearer_token = Some(SecretInput::new("exp-bearer-secret")?);
         cfg.explorer.wallet_query_endpoint =
@@ -646,6 +640,39 @@ mod tests {
             .with_zinder_env_from_map(env_pairs)?
             .load()?;
         assert_eq!(reloaded, cfg);
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_compat_listener_names_trusted_aggregators() -> eyre::Result<()> {
+        let section = "[range_admission]\ntrusted_aggregator_cidrs = \"10.0.0.0/8\"";
+        let compat: CompatSection = toml::from_str(section)?;
+        assert!(
+            !compat
+                .range_admission
+                .trusted_aggregator_cidrs
+                .is_defaulted()
+        );
+        assert!(!compat.is_empty());
+
+        // `FullBlocksInRange` has no process-wide stream limit to bound an
+        // aggregator exempt from the per-client quota.
+        let refused = toml::from_str::<QuerySection>(section)
+            .err()
+            .ok_or_else(|| eyre::eyre!("the query listener accepted trusted aggregators"))?;
+        assert!(
+            refused
+                .to_string()
+                .contains("unknown field `trusted_aggregator_cidrs`"),
+            "{refused}"
+        );
+        let from_env = ConfigLoader::new()
+            .with_zinder_env_from_map([(
+                "ZINDER_QUERY__RANGE_ADMISSION__TRUSTED_AGGREGATOR_CIDRS".to_owned(),
+                "10.0.0.0/8".to_owned(),
+            )])
+            .and_then(ConfigLoader::load::<ZinderConfig>);
+        assert!(from_env.is_err());
         Ok(())
     }
 
