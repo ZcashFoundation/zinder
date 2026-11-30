@@ -483,6 +483,7 @@ These limits are compiled in. No setting changes them unless the entry names one
 | Time a response may wait for its client to read it | 60 s | Stream reset with `CANCEL`, after the data already sent; most clients report `CANCELLED` |
 | Time a connection has to write 16 KiB once a write blocks | 60 s | Connection closed |
 | HTTP/2 keepalive | Ping after 60 s without a frame; close if unanswered for 20 s | Connection closed |
+| HTTP/2 pings from a client | Answered at any rate, while a stream is open and while the connection is idle; no minimum interval between pings | Every ping acknowledged, never `GOAWAY` |
 | Streams the server resets because of the client's protocol errors, per HTTP/2 connection | 1,024 | Connection closed with `ENHANCE_YOUR_CALM` |
 | Open `grpc.health.v1.Health/Watch` streams, per process (`zinder-query`, `zinder-compat-lightwalletd`, and `zinder-explorer`) | 1,024 | `RESOURCE_EXHAUSTED` |
 

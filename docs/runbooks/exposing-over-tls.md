@@ -133,6 +133,12 @@ The template explicitly sets `protocols h1 h2 h3`. Caddy advertises HTTP/3 on re
 
 An active HTTP/3 stream can survive a network change when the client initiates QUIC connection migration and Caddy can validate and switch to the new path. That path must reach the same Caddy instance. Loopback testing covered a change of client IP and port. Physical handoffs between Wi-Fi and cellular remain unverified. [QUIC connection migration](https://www.rfc-editor.org/rfc/rfc9000#section-9).
 
+## Allow client pings through the proxy
+
+Wallets send HTTP/2 keepalive pings on their own schedule, every 15 seconds, every 30 seconds, or every 5 minutes, some while a long range stream is open and some while the connection is idle. Zinder answers these pings at any rate ([Public gRPC listeners](../reference/configuration.md#public-grpc-listeners)). A proxy that terminates HTTP/2 answers them itself, so Zinder never sees them and the proxy's ping policy decides whether the connection survives.
+
+Configure the proxy to accept a client ping every 15 seconds, while a stream is open and while the connection is idle. A proxy that refuses pings sent that often, as a strict ping-enforcement policy does, closes the connection with `GOAWAY` and `too_many_pings`, which ends every stream on it, including parallel `GetBlockRange` streams. The reference Caddyfile sets no ping policy, so it needs no change.
+
 ## Keep wallets apart in the receive limit
 
 Zinder admits at most 32 requests whose message is still arriving ([Public gRPC listeners](../reference/configuration.md#public-grpc-listeners)). When full, a new request evicts the oldest slot of the client holding the most slots (strictly more than the requester) or fails with `UNAVAILABLE`.

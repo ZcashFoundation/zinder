@@ -15,7 +15,7 @@ use http_body_util::{BodyExt as _, StreamBody};
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use prost::Message as _;
-use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle};
+use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle, time::MissedTickBehavior};
 use tokio_stream::{Stream, StreamExt as _, wrappers::ReceiverStream};
 use tonic::{
     Code, Request, Status,
@@ -41,6 +41,7 @@ use zinder_runtime::{
     PROXY_CLIENT_ADDRESS_HEADER, Readiness, ReadinessState, RuntimeService, SupervisedRuntime,
     public_grpc_reflection, public_grpc_server_with,
 };
+use zinder_testkit::{ServerFrameTally, TappedConnection};
 
 const HEALTH_CHECK_PATH: &str = "/grpc.health.v1.Health/Check";
 const REFLECTION_INFO_PATH: &str = "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo";
@@ -679,6 +680,220 @@ async fn a_client_whose_protocol_errors_keep_resetting_streams_loses_its_connect
 
     let code = within_wait_limit(goaway_error_code(&mut connection)).await??;
     assert_eq!(code, ENHANCE_YOUR_CALM);
+    Ok(())
+}
+
+/// Time between the client pings in the keepalive tests.
+///
+/// Shipped wallets ping every 15 seconds, every 30 seconds, and every 5
+/// minutes, so these pings are 150 times faster than the fastest of them. A
+/// rate-based ping guard that refuses any of those cadences, such as grpc-go's
+/// default enforcement of one ping every 5 minutes, refuses these pings first
+/// and fails the keepalive tests.
+const CLIENT_PING_INTERVAL: Duration = Duration::from_millis(100);
+/// Pings each keepalive test sends, so the run lasts about 30 seconds.
+const CLIENT_PINGS: usize = 300;
+/// The host the open-stream test sends in its second request.
+const SECOND_REQUEST_HOST: &str = "after-the-last-ping";
+/// Receive timeout of the keepalive tests' servers.
+///
+/// Their bidirectional stream holds its request side open for the whole run,
+/// which a shorter receive timeout would end.
+const KEEPALIVE_TEST_RECEIVE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Serves the keepalive tests with the production send stall timeout, so a
+/// healthy call is never reset by the short timeout the other tests use.
+async fn keepalive_test_server() -> Result<TestServer> {
+    serve_with(
+        1,
+        KEEPALIVE_TEST_RECEIVE_TIMEOUT,
+        zinder_runtime::DEFAULT_GRPC_SEND_STALL_TIMEOUT,
+        ClientAddressSource::Connection,
+    )
+    .await
+}
+
+/// An HTTP/2 client that sends its own `PING` frames, over a connection that
+/// tallies the frames the server sends back.
+struct PingingClient {
+    address: SocketAddr,
+    requests: h2::client::SendRequest<Bytes>,
+    pings: h2::PingPong,
+    connection: JoinHandle<Result<(), h2::Error>>,
+    frames: ServerFrameTally,
+}
+
+impl PingingClient {
+    async fn connect(address: SocketAddr) -> Result<Self> {
+        let (tapped, frames) =
+            TappedConnection::new(tokio::net::TcpStream::connect(address).await?);
+        let (requests, mut connection) = h2::client::handshake(tapped).await?;
+        let pings = connection
+            .ping_pong()
+            .ok_or_else(|| eyre!("the HTTP/2 connection offers no ping handle"))?;
+        Ok(Self {
+            address,
+            requests,
+            pings,
+            connection: tokio::spawn(connection),
+            frames,
+        })
+    }
+
+    /// Starts a gRPC call whose first message is `message`. The request body
+    /// stays open unless `finish_request` is set.
+    async fn start_call(
+        &self,
+        path: &str,
+        message: &[u8],
+        finish_request: bool,
+    ) -> Result<(h2::RecvStream, h2::SendStream<Bytes>)> {
+        let request = http::Request::post(format!("http://{}{path}", self.address))
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .body(())?;
+        let mut ready = within_wait_limit(self.requests.clone().ready()).await??;
+        let (response, mut request_body) = ready.send_request(request, false)?;
+        request_body.send_data(grpc_message(message)?, finish_request)?;
+        let response = within_wait_limit(response).await??;
+        if response.headers().contains_key("grpc-status") {
+            bail!("the call ended before it began: {:?}", response.headers());
+        }
+        Ok((response.into_body(), request_body))
+    }
+
+    /// Sends `CLIENT_PINGS` pings, one per `CLIENT_PING_INTERVAL`, each only
+    /// after the server acknowledged the one before.
+    async fn ping_until_done(&mut self) -> Result<()> {
+        let mut ticks = tokio::time::interval(CLIENT_PING_INTERVAL);
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        for number in 1..=CLIENT_PINGS {
+            ticks.tick().await;
+            within_wait_limit(self.pings.ping(h2::Ping::opaque()))
+                .await?
+                .map_err(|error| eyre!("ping {number} was not acknowledged: {error}"))?;
+        }
+        Ok(())
+    }
+
+    /// Asserts the connection is still open and the server never said
+    /// `GOAWAY`, with an `ACK` for each of the `pings` the client sent.
+    fn assert_kept_alive(&self, pings: usize) {
+        assert!(
+            !self.connection.is_finished(),
+            "the connection ended: {:?}",
+            self.connection
+        );
+        assert_eq!(self.frames.goaway_error_codes(), Vec::<u32>::new());
+        assert_eq!(self.frames.ping_acks(), pings);
+    }
+}
+
+/// Frames `message` as a gRPC message: no compression, then its length.
+fn grpc_message(message: &[u8]) -> Result<Bytes> {
+    let mut framed = vec![0];
+    framed.extend_from_slice(&u32::try_from(message.len())?.to_be_bytes());
+    framed.extend_from_slice(message);
+    Ok(Bytes::from(framed))
+}
+
+/// Reads the next piece of a response body and releases its flow-control
+/// window.
+async fn next_response_bytes(response: &mut h2::RecvStream) -> Result<Option<Bytes>> {
+    let Some(piece) = within_wait_limit(response.data()).await? else {
+        return Ok(None);
+    };
+    let piece = piece?;
+    response.flow_control().release_capacity(piece.len())?;
+    Ok(Some(piece))
+}
+
+/// Reads one whole gRPC message of a reflection response, however many
+/// HTTP/2 data frames carry it.
+async fn next_reflection_answer(response: &mut h2::RecvStream) -> Result<ServerReflectionResponse> {
+    let mut received = Vec::new();
+    loop {
+        let piece = next_response_bytes(response)
+            .await?
+            .ok_or_else(|| eyre!("the stream ended before its next answer"))?;
+        received.extend_from_slice(&piece);
+        let Some(length) = received.get(1..5) else {
+            continue;
+        };
+        let length = u32::from_be_bytes(<[u8; 4]>::try_from(length)?);
+        if let Some(message) = received.get(5..5 + usize::try_from(length)?) {
+            return Ok(ServerReflectionResponse::decode(message)?);
+        }
+    }
+}
+
+/// Reads a response to its end and returns the gRPC status in its trailers.
+async fn finish_response(mut response: h2::RecvStream) -> Result<Code> {
+    while next_response_bytes(&mut response).await?.is_some() {}
+    let trailers = within_wait_limit(response.trailers())
+        .await??
+        .ok_or_else(|| eyre!("the response ended without trailers"))?;
+    let status = trailers
+        .get("grpc-status")
+        .ok_or_else(|| eyre!("the trailers carry no grpc-status"))?;
+    Ok(Code::from_bytes(status.as_bytes()))
+}
+
+#[tokio::test]
+async fn client_pings_on_a_stream_that_stays_open_are_all_acknowledged() -> Result<()> {
+    let server = keepalive_test_server().await?;
+    let mut client = PingingClient::connect(server.address).await?;
+    let (mut answers, mut request_body) = client
+        .start_call(
+            REFLECTION_INFO_PATH,
+            &list_services().encode_to_vec(),
+            false,
+        )
+        .await?;
+    next_reflection_answer(&mut answers).await?;
+
+    client.ping_until_done().await?;
+    client.assert_kept_alive(CLIENT_PINGS);
+
+    // The stream is still being served after the last ping: a second request
+    // on it gets its own answer, and only then does the call end.
+    let mut second_request = list_services();
+    second_request.host = SECOND_REQUEST_HOST.to_owned();
+    request_body.send_data(grpc_message(&second_request.encode_to_vec())?, false)?;
+    let answered = next_reflection_answer(&mut answers).await?;
+    assert_eq!(answered.valid_host, SECOND_REQUEST_HOST);
+    request_body.send_data(Bytes::new(), true)?;
+    assert_eq!(finish_response(answers).await?, Code::Ok);
+    client.assert_kept_alive(CLIENT_PINGS);
+    Ok(())
+}
+
+#[tokio::test]
+async fn client_pings_on_a_connection_without_streams_are_all_acknowledged() -> Result<()> {
+    let server = keepalive_test_server().await?;
+    let mut client = PingingClient::connect(server.address).await?;
+    let (answer, _) = client
+        .start_call(
+            HEALTH_CHECK_PATH,
+            &HealthCheckRequest::default().encode_to_vec(),
+            true,
+        )
+        .await?;
+    assert_eq!(finish_response(answer).await?, Code::Ok);
+
+    client.ping_until_done().await?;
+    client.assert_kept_alive(CLIENT_PINGS);
+
+    // The connection that sat idle through every ping still serves calls.
+    let (answer, _) = client
+        .start_call(
+            HEALTH_CHECK_PATH,
+            &HealthCheckRequest::default().encode_to_vec(),
+            true,
+        )
+        .await?;
+    assert_eq!(finish_response(answer).await?, Code::Ok);
+    client.assert_kept_alive(CLIENT_PINGS);
     Ok(())
 }
 

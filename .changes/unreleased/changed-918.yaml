@@ -1,0 +1,7 @@
+kind: changed
+body: The public gRPC listeners now document and test that they answer client HTTP/2 keepalive pings at any rate, while streams are open and while a connection is idle, and set no minimum ping interval. If a reverse proxy terminates HTTP/2 in front of Zinder, its ping policy must allow a client ping every 15 seconds in both states, or it ends the connection with `GOAWAY` and drops every stream on it. Listener behavior is unchanged.
+time: 2026-11-30T09:00:00.000000000Z
+custom:
+    Bump: patch
+    PR: "918"
+    Upgrade: compatible
