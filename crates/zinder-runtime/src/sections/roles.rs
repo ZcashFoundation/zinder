@@ -1,12 +1,13 @@
 //! Role-specific configuration sections belonging to the unified [`crate::ZinderConfig`] schema.
 
-use std::path::PathBuf;
+use std::{num::NonZeroU32, path::PathBuf};
 
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    BrowserOrigins, GrpcRangeAdmission, PublicGrpcTlsSection, QueryTlsSection, ResponseCompression,
+    BrowserOrigins, GrpcRangeAdmission, PublicGrpcTlsSection, QueryTlsSection, RangeClientKey,
+    ResponseCompression,
     config::{RedactedCidrs, RedactedUrl, SecretInput, Toggle},
 };
 
@@ -484,7 +485,7 @@ impl CompatServing {
 }
 
 /// Raw `[compat]` configuration section.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CompatSection {
     /// Socket address on which `CompactTxStreamer` serves gRPC / gRPC-Web.
@@ -550,9 +551,50 @@ pub struct CompatSection {
     /// Trusted PROXY-protocol v1/v2 source CIDR allowlist (`"none"` to disable).
     #[serde(default, skip_serializing_if = "RedactedCidrs::is_defaulted")]
     pub proxy_protocol_trusted_cidrs: RedactedCidrs,
-    /// Block-range admission limits.
-    #[serde(default)]
+    /// Block-range admission limits, with a default of 16 calls per client.
+    #[serde(deserialize_with = "CompatRangeAdmission::deserialize")]
     pub range_admission: GrpcRangeAdmission,
+}
+
+#[derive(Deserialize)]
+#[serde(
+    remote = "GrpcRangeAdmission",
+    default = "GrpcRangeAdmission::compat_default",
+    deny_unknown_fields
+)]
+struct CompatRangeAdmission {
+    max_streams_per_client: NonZeroU32,
+    client_key: RangeClientKey,
+    max_scheduling_delay_ms: Option<NonZeroU32>,
+}
+
+impl Default for CompatSection {
+    fn default() -> Self {
+        Self {
+            listen_addr: None,
+            tls: None,
+            browser_origins: BrowserOrigins::default(),
+            response_compression: ResponseCompression::default(),
+            reorg_window_blocks: None,
+            pair_convergence_attempts: None,
+            max_concurrent_block_range_streams: None,
+            tree_state_replay_wait_ms: None,
+            tree_state_replay_waiters_per_slot: None,
+            forwarded_read_max_concurrent: None,
+            forwarded_read_wait_ms: None,
+            forwarded_read_waiters_per_slot: None,
+            forwarded_transaction_cache_bytes: None,
+            stale_tip_limit_ms: None,
+            tip_wait_ms: None,
+            tip_wait_max_blocks: None,
+            tip_wait_max_waiters: None,
+            ping_very_insecure: None,
+            serving: None,
+            trust_proxy_client_address: None,
+            proxy_protocol_trusted_cidrs: RedactedCidrs::default(),
+            range_admission: GrpcRangeAdmission::compat_default(),
+        }
+    }
 }
 
 impl CompatSection {
@@ -580,7 +622,7 @@ impl CompatSection {
             && self.serving.is_none()
             && self.trust_proxy_client_address.is_none()
             && self.proxy_protocol_trusted_cidrs.is_defaulted()
-            && self.range_admission.is_default()
+            && self.range_admission == GrpcRangeAdmission::compat_default()
     }
 }
 

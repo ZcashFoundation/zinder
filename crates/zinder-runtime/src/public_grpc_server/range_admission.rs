@@ -54,10 +54,17 @@ pub struct GrpcRangeAdmission {
 }
 
 impl GrpcRangeAdmission {
-    /// Returns whether every field equals the section default.
+    /// Returns whether every field equals this type's default.
     #[must_use]
     pub fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+
+    pub(crate) fn compat_default() -> Self {
+        Self {
+            max_streams_per_client: NonZeroU32::MIN.saturating_add(15),
+            ..Self::default()
+        }
     }
 }
 

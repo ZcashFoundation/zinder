@@ -1,4 +1,5 @@
 mod canonical_range;
+mod range_admission;
 
 use std::{fs, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 
@@ -321,6 +322,14 @@ impl Drop for CompatProcess {
 
 impl CompatProcess {
     async fn start(serving: &str, origin: Option<&str>) -> Result<Self> {
+        Self::start_with_settings(serving, origin, "").await
+    }
+
+    async fn start_with_settings(
+        serving: &str,
+        origin: Option<&str>,
+        compat_settings: &str,
+    ) -> Result<Self> {
         let network = Network::ZcashRegtest;
         let retention = if serving == "wallet" {
             RawBlobRetention::All
@@ -334,7 +343,7 @@ impl CompatProcess {
             &CanonicalBaseline::new(&chain),
             &sample_regtest_upgrade_activations(),
         )?;
-        Self::start_with_writer(serving, origin, writer, retention).await
+        Self::start_with_writer(serving, origin, writer, retention, compat_settings).await
     }
 
     async fn start_with_writer(
@@ -342,6 +351,7 @@ impl CompatProcess {
         origin: Option<&str>,
         writer: CanonicalWriterFixture,
         retention: RawBlobRetention,
+        compat_settings: &str,
     ) -> Result<Self> {
         let storage = tempfile::tempdir()?;
         let network = Network::ZcashRegtest;
@@ -382,7 +392,7 @@ impl CompatProcess {
                  secondary_path = \"{}\"\nraw_blob_policy = \"{retention}\"\n{wallet_config}\n\
                  [ops]\nlisten_addr = \"127.0.0.1:0\"\n[ingest_control]\naddr = \"http://{control_addr}\"\n\
                  [compat]\nserving = \"{serving}\"\nlisten_addr = \"127.0.0.1:0\"\n\
-                 reorg_window_blocks = 100\nstale_tip_limit_ms = 0\n{origin_setting}\n",
+                 reorg_window_blocks = 100\nstale_tip_limit_ms = 0\n{origin_setting}\n{compat_settings}\n",
                 reader.display(),
             ),
         )?;
