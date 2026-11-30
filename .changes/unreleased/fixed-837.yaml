@@ -1,0 +1,7 @@
+kind: fixed
+body: Readers whose memory limit is smaller than the settled-segment corpus, including the default Compose readers on Mainnet since v0.29.0, keep the pages of the ranges they serve in the page cache again, so repeated range requests no longer read from disk each time. Only one-pass scans, such as cold verification and canonical replay during construction and catch-up, still release the pages they read.
+time: 2026-11-30T02:52:20.075522939Z
+custom:
+    Bump: patch
+    PR: "837"
+    Upgrade: compatible
