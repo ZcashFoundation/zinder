@@ -97,7 +97,7 @@ and any additional authentication.
 
 Zinder refuses plaintext binds to `0.0.0.0`, `::`, or a public address unless you set `security.allow_public_bind = true`. Loopback, private addresses, and public gRPC listeners configured with built-in TLS are exempt. A public plaintext bind logs a warning and relies on protection from your proxy and network.
 
-Zinder's own listener bounds, listed in [Configuration](../reference/configuration.md#listener-and-request-limits), count all clients together, so enforce per-client limits in your proxy.
+Zinder's own listener bounds, listed in [Configuration](../reference/configuration.md#listener-and-request-limits), count all clients together. Configure proxy connection and request rate limits using [Exposing over TLS](../runbooks/exposing-over-tls.md#add-access-control-and-rate-limits), with shared Tor, NAT, and onion source addresses in mind.
 
 Bearer tokens are read from files. Configuration output, such as `--print-config`, shows redaction markers in place of secrets, and errors name only the field or the path. Log events that carry a node URL replace its user information, query, and fragment with `[REDACTED]`.
 
