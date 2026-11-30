@@ -15,11 +15,26 @@ use std::{
 use async_trait::async_trait;
 use eyre::WrapErr;
 use serde_json::Value;
-use tokio::{net::TcpListener, time::Instant};
+use tokio::{
+    net::TcpListener,
+    sync::{Notify, oneshot, watch},
+    time::Instant,
+};
 use tokio_stream::wrappers::TcpListenerStream;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Server;
-use zinder_compat_lightwalletd::spawn_ingest_control_tip_change_publisher;
+use tracing::{
+    Event, Subscriber,
+    field::{Field, Visit},
+    instrument::WithSubscriber as _,
+};
+use tracing_subscriber::{
+    Layer,
+    layer::{Context, SubscriberExt as _},
+};
+use zinder_compat_lightwalletd::{
+    IngestControlMempoolSurface, LightwalletdGrpcAdapter, spawn_ingest_control_tip_change_publisher,
+};
 use zinder_core::{
     BlockHeight, BlockId, ChainEpochId, CommitmentTreeAccumulator, CommitmentTreeCheckpoint,
     CommitmentTreeFrontiers, Network, NetworkUpgradeActivations, SubtreeRootRange,
@@ -27,7 +42,11 @@ use zinder_core::{
 use zinder_ingest::{
     CanonicalConstructionConfig, CanonicalControlHandle, CanonicalFollowConfig,
     CanonicalIngestControlGrpcAdapter, CanonicalWriterConfig, LiveMempoolOwner,
-    canonical_control_channel, run_canonical_writer_with_control,
+    canonical_control_channel, mempool_ready_channel, run_canonical_writer_with_control,
+    run_live_mempool_owner,
+};
+use zinder_proto::compat::lightwalletd::{
+    Empty, compact_tx_streamer_client::CompactTxStreamerClient,
 };
 use zinder_proto::v1::ingest::{WriterStatusRequest, ingest_control_client::IngestControlClient};
 use zinder_runtime::{ComposedReadiness, Readiness};
@@ -36,18 +55,24 @@ use zinder_source::{
     SourceChainSegmentLimits, SourceError, SourceSubtreeRoots,
 };
 use zinder_store::RocksDbResourceBudget;
-use zinder_testkit::sample_regtest_upgrade_activations;
+use zinder_testkit::{
+    MockMempoolSource, MockMempoolSourceControl, sample_regtest_upgrade_activations,
+};
+
+use super::mempool_compat::single_block_serving_query;
 
 const SERIALIZED_HEADER_PARENT_OFFSET: usize = 4;
 const SERIALIZED_HEADER_PARENT_END: usize = SERIALIZED_HEADER_PARENT_OFFSET + 32;
 const COINBASE_HEIGHT_OPCODE_OFFSET: usize = 1_534;
+const GATED_READ_INTERVAL: Duration = Duration::from_millis(100);
+const MEMPOOL_CLOSE_LIMIT: Duration = Duration::from_secs(2);
 
 /// Bounds the whole scenario below nextest's kill window.
 ///
 /// `.config/nextest.toml` grants this test 120 s, so a hang reports the
 /// condition it was waiting on instead of being killed without one. `cargo test`
 /// has no kill window, so the same bound stops a hang there.
-const SCENARIO_DEADLINE: Duration = Duration::from_secs(90);
+const SCENARIO_DEADLINE: Duration = Duration::from_secs(110);
 
 type WriterHandle = tokio::task::JoinHandle<Result<(), zinder_ingest::CanonicalWriterError>>;
 
@@ -105,6 +130,7 @@ async fn production_tip_change_publisher_observes_a_post_wait_canonical_event() 
     let cancel = CancellationToken::new();
     let writer_readiness = ComposedReadiness::new(Readiness::default(), &[]);
     let (canonical, commands) = canonical_control_channel();
+    let (commit_sender, mut commits) = watch::channel(None);
     let mut writer = tokio::spawn(
         CanonicalWriterTask {
             source: source.clone(),
@@ -114,7 +140,8 @@ async fn production_tip_change_publisher_observes_a_post_wait_canonical_event() 
             cancel: cancel.clone(),
             commands,
         }
-        .run(),
+        .run()
+        .with_subscriber(tracing_subscriber::registry().with(CommitTrace(commit_sender))),
     );
     let deadline = ScenarioDeadline::start();
     let initial_event_sequence = deadline
@@ -146,10 +173,20 @@ async fn production_tip_change_publisher_observes_a_post_wait_canonical_event() 
          {unpublished_poll:?}"
     );
 
+    let owner = LiveMempoolOwner::default();
+    let (mempool_source, feed) = MockMempoolSource::streaming();
+    let (ready_signal, ready_gate) = mempool_ready_channel();
+    let mempool_owner = tokio::spawn(run_live_mempool_owner(
+        Arc::new(mempool_source),
+        canonical.clone(),
+        owner.clone(),
+        ready_signal,
+        cancel.clone(),
+    ));
     let adapter = CanonicalIngestControlGrpcAdapter::new(
         Network::ZcashRegtest,
         canonical.clone(),
-        LiveMempoolOwner::default(),
+        owner,
         Arc::new(source.clone()),
         writer_readiness,
     );
@@ -191,8 +228,46 @@ async fn production_tip_change_publisher_observes_a_post_wait_canonical_event() 
         "the tip-change watcher resolved at the retained baseline before the source advanced: \
          {baseline_poll:?}"
     );
-    let observed_height = 3;
-    source.set_tip_height(BlockHeight::new(observed_height));
+
+    let (wallet_query, _store_fixture) = single_block_serving_query()?;
+    let compat_adapter = LightwalletdGrpcAdapter::new(wallet_query)
+        .with_mempool_surface(Arc::new(IngestControlMempoolSurface::new(endpoint)))
+        .with_tip_change_watcher(watcher.clone());
+    let compat_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let compat_endpoint = format!("http://{}", compat_listener.local_addr()?);
+    let compat_server = tokio::spawn(
+        zinder_runtime::public_grpc_server(zinder_runtime::ClientAddressSource::Connection)
+            .add_service(compat_adapter.into_server())
+            .serve_with_incoming(compat_listener),
+    );
+    let mut client = deadline
+        .wait_for(
+            "the public listener",
+            CompactTxStreamerClient::connect(compat_endpoint),
+        )
+        .await??;
+    let initial_tip = source.block_at(BlockHeight::new(2))?;
+    let initial_tip = BlockId::new(initial_tip.height, initial_tip.hash);
+    deadline
+        .wait_for("the initial empty mempool snapshot", async {
+            certify_mempool_snapshot(&feed, &ready_gate, initial_tip, 1).await
+        })
+        .await??;
+    let mut stream = deadline
+        .wait_for(
+            "the initial mempool stream",
+            client.get_mempool_stream(Empty {}),
+        )
+        .await??
+        .into_inner();
+    let quiet = tokio::time::timeout(Duration::from_secs(40), stream.message()).await;
+    assert!(
+        quiet.is_err(),
+        "quiet stream completed within 40 s: {quiet:?}"
+    );
+
+    let first_advance =
+        close_mempool_on_next_block(&source, &mut commits, stream, 3, &deadline).await?;
     deadline
         .wait_for(
             "the tip-change watcher to observe the advanced tip",
@@ -209,10 +284,45 @@ async fn production_tip_change_publisher_observes_a_post_wait_canonical_event() 
     let writer_fence = status
         .fence
         .ok_or_else(|| eyre::eyre!("writer status omitted its canonical fence"))?;
-    assert_eq!(writer_fence.visible_tip_height, observed_height);
+    assert_eq!(writer_fence.visible_tip_height, 3);
     assert!(writer_fence.event_sequence >= 2);
 
+    let next_tip = source.block_at(BlockHeight::new(3))?;
+    let next_tip = BlockId::new(next_tip.height, next_tip.hash);
+    feed.change_source_tip(initial_tip, next_tip)?;
+    deadline
+        .wait_for("the replacement mempool snapshot", async {
+            certify_mempool_snapshot(&feed, &ready_gate, next_tip, 2).await
+        })
+        .await??;
+    let mut stream = deadline
+        .wait_for(
+            "the replacement mempool stream",
+            client.get_mempool_stream(Empty {}),
+        )
+        .await??
+        .into_inner();
+    let next_advance = first_advance + Duration::from_secs(25);
+    assert!(
+        Instant::now() < next_advance,
+        "replacement stream opened after the next block was due"
+    );
+    let quiet = tokio::time::timeout_at(next_advance, stream.message()).await;
+    assert!(
+        quiet.is_err(),
+        "stream completed before the next block: {quiet:?}"
+    );
+    close_mempool_on_next_block(&source, &mut commits, stream, 4, &deadline).await?;
+    let status = deadline
+        .wait_for("the second committed block", canonical.writer_status())
+        .await??;
+    assert_eq!(status.fence.map(|fence| fence.visible_tip_height), Some(4));
+
+    compat_server.abort();
     cancel.cancel();
+    deadline
+        .wait_for("the mempool owner task to stop", mempool_owner)
+        .await??;
     deadline
         .wait_for("the ingest-control server task to stop", server)
         .await?
@@ -228,6 +338,143 @@ async fn production_tip_change_publisher_observes_a_post_wait_canonical_event() 
         .wrap_err("the canonical writer task did not complete")?
         .wrap_err("the canonical writer task failed")?;
     Ok(())
+}
+
+async fn certify_mempool_snapshot(
+    feed: &MockMempoolSourceControl,
+    ready_gate: &zinder_ingest::MempoolReadyGate,
+    tip: BlockId,
+    generation: u32,
+) -> eyre::Result<()> {
+    while feed.open_count() < generation {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    feed.complete_initial_snapshot(tip)?;
+    while !ready_gate.admits_canonical_tip(tip) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    Ok(())
+}
+
+async fn close_mempool_on_next_block(
+    source: &MutableTipSource,
+    commits: &mut watch::Receiver<Option<ObservedCommit>>,
+    mut stream: tonic::Streaming<zinder_proto::compat::lightwalletd::RawTransaction>,
+    height: u32,
+    deadline: &ScenarioDeadline,
+) -> eyre::Result<Instant> {
+    let (read_ready, read_started) = oneshot::channel();
+    let mut eof = tokio::spawn(async move {
+        let mut read = pin!(stream.message());
+        eyre::ensure!(
+            poll_once(read.as_mut()).await.is_pending(),
+            "mempool read was ready before advancing to block {height}"
+        );
+        read_ready
+            .send(())
+            .map_err(|()| eyre::eyre!("test stopped waiting for the pending mempool read"))?;
+        let next = read.await?;
+        let received_at = Instant::now();
+        eyre::ensure!(next.is_none(), "expected clean end after block {height}");
+        Ok::<_, eyre::Report>(received_at)
+    });
+    deadline
+        .wait_for(
+            "the client to start reading the mempool stream",
+            read_started,
+        )
+        .await??;
+    let advanced_at = Instant::now();
+    source.set_tip_height(BlockHeight::new(height));
+    deadline
+        .wait_for("the writer to request the gated block", async {
+            tokio::select! {
+                biased;
+                outcome = &mut eof => Err(eyre::eyre!(
+                    "mempool read finished before the writer requested block {height}: {outcome:?}"
+                )),
+                () = source.block_requested.notified() => Ok(()),
+            }
+        })
+        .await??;
+    let gated_read = tokio::time::timeout(GATED_READ_INTERVAL, &mut eof).await;
+    assert!(
+        gated_read.is_err(),
+        "mempool read finished while commit of block {height} was gated: {gated_read:?}"
+    );
+    source.release_block.notify_one();
+
+    let committed_at = deadline
+        .wait_for("the matching writer commit", async {
+            commits
+                .wait_for(|commit| commit.is_some_and(|commit| commit.height == u64::from(height)))
+                .await
+                .map(|commit| *commit)
+        })
+        .await??
+        .ok_or_else(|| eyre::eyre!("writer commit observation missing for block {height}"))?
+        .at;
+    let closed_at = tokio::time::timeout_at(committed_at + MEMPOOL_CLOSE_LIMIT, eof)
+        .await
+        .wrap_err_with(|| {
+            format!("mempool stream did not close within 2 s of committing block {height}")
+        })???;
+    let close_delay = closed_at
+        .checked_duration_since(committed_at)
+        .ok_or_else(|| eyre::eyre!("mempool stream closed before the commit of block {height}"))?;
+    assert!(
+        !close_delay.is_zero() && close_delay < MEMPOOL_CLOSE_LIMIT,
+        "mempool stream closed {close_delay:?} after committing block {height}"
+    );
+    Ok(advanced_at)
+}
+
+#[derive(Clone, Copy)]
+struct ObservedCommit {
+    height: u64,
+    at: Instant,
+}
+
+struct CommitTrace(watch::Sender<Option<ObservedCommit>>);
+
+impl<S: Subscriber> Layer<S> for CommitTrace {
+    fn on_event(&self, event: &Event<'_>, _context: Context<'_, S>) {
+        if event.metadata().target() != "zinder::ingest" {
+            return;
+        }
+        let at = Instant::now();
+        let mut fields = CommitFields::default();
+        event.record(&mut fields);
+        if fields.append_committed
+            && let Some(height) = fields.height
+        {
+            // Ingest emits this after the append returns, before it can
+            // answer the event-feed reader from the newly committed store.
+            self.0.send_replace(Some(ObservedCommit { height, at }));
+        }
+    }
+}
+
+#[derive(Default)]
+struct CommitFields {
+    append_committed: bool,
+    height: Option<u64>,
+}
+
+impl Visit for CommitFields {
+    fn record_str(&mut self, field: &Field, field_content: &str) {
+        if field.name() == "event" {
+            self.append_committed = field_content == "canonical_live_append_committed";
+        }
+    }
+
+    fn record_u64(&mut self, field: &Field, field_content: u64) {
+        if field.name() == "visible_tip_height" {
+            self.height = Some(field_content);
+        }
+    }
+
+    fn record_debug(&mut self, _field: &Field, _field_content: &dyn std::fmt::Debug) {}
 }
 
 /// Polls `future` once and reports whether it completed.
@@ -331,6 +578,9 @@ struct MutableTipSource {
     blocks: Arc<BTreeMap<BlockHeight, SourceBlock>>,
     checkpoints: Arc<BTreeMap<BlockHeight, CommitmentTreeCheckpoint>>,
     tip_height: Arc<std::sync::atomic::AtomicU32>,
+    initial_height: BlockHeight,
+    block_requested: Arc<Notify>,
+    release_block: Arc<Notify>,
 }
 
 impl MutableTipSource {
@@ -343,6 +593,9 @@ impl MutableTipSource {
             blocks: Arc::new(blocks),
             checkpoints: Arc::new(checkpoints),
             tip_height: Arc::new(std::sync::atomic::AtomicU32::new(tip_height.value())),
+            initial_height: tip_height,
+            block_requested: Arc::new(Notify::new()),
+            release_block: Arc::new(Notify::new()),
         }
     }
 
@@ -375,6 +628,10 @@ impl NodeSource for MutableTipSource {
     }
 
     async fn fetch_block_at(&self, height: BlockHeight) -> Result<SourceBlock, SourceError> {
+        if height > self.initial_height {
+            self.block_requested.notify_one();
+            self.release_block.notified().await;
+        }
         self.block_at(height)
     }
 

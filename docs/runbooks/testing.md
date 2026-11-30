@@ -735,6 +735,29 @@ The fixture uses transparent inputs and outputs, so its
 transaction bytes and node validation cost differ from an Orchard-to-Ironwood
 migration.
 
+### Mempool send-to-visibility measurement
+
+Use a disposable Regtest node on the [NU7 schedule](#regtest-through-nu7).
+Mine to height 320 with the transparent broadcast test key as the miner after
+the shielded prefix. The probe spends 100 mature coinbase outputs per run.
+Run it with one light-wallet deployment at a time. Set the ingest and test
+environments' `ZINDER_NODE__INDEXER_GRPC_ADDR` for a streaming run. Unset it
+and the associated indexer TLS settings in both environments for a JSON-RPC
+polling run. Set `ZINDER_TEST_MEMPOOL_TIMING_ADDR` to the deployment's
+lightwalletd endpoint and use the corresponding Regtest node settings above.
+
+```bash
+cargo nextest run -p zinder-compat-lightwalletd --profile=ci-live \
+  --run-ignored=all --no-capture \
+  -E 'test(accepted_send_transaction_visibility_timings)'
+```
+
+Keep the tip fixed during the probe. Mine a block to clear the mempool between
+runs. Each sample logs the time from a successful `SendTransaction` response
+to the matching bytes on an already-open stream and to the first successful
+`GetTransaction` reply. Sort each set of durations to compute nearest-rank
+percentiles. See [wallet mempool timing](../reference/lightwalletd-compatibility.md#wallet-mempool-timing).
+
 ### Light-wallet serving
 
 Use the pinned Regtest node and mined chain from [Regtest through NU7](#regtest-through-nu7).

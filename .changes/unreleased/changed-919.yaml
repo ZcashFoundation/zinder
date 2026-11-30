@@ -1,0 +1,7 @@
+kind: changed
+body: Zingo and Edge deployments need indexer gRPC on the primary node and every failover node. Set `node.indexer_grpc_addr` and each `node_fallbacks.N.indexer_grpc_addr` on ingest.
+time: 2026-11-30T10:06:54.281892054Z
+custom:
+    Bump: patch
+    PR: "919"
+    Upgrade: compatible
