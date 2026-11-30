@@ -52,11 +52,12 @@ directory for `HiddenServiceDir`. See the [Tor setup guide](https://community.to
 
 ## Wallet connection patterns over Tor
 
-Use `compat.range_admission.client_key = "connection"` for onion listeners.
+Use `client_key = "connection"` under both `compat.range_admission` and
+`query.range_admission` for onion listeners.
 With `client_key = "subnet"`, every wallet forwarded from the onion service's
 loopback address shares one `max_streams_per_client` quota. The same key also
 groups wallets behind one Tor exit or NAT into one quota. See [range-admission
-configuration](../reference/configuration.md#range-admission).
+configuration](../reference/configuration.md#wallet-block-range-admission).
 
 Wallets can open many short-lived connections. Slipstream opens connections
 for separate purposes, parallel range workers, and individual transaction
