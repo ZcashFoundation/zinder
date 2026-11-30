@@ -14,6 +14,11 @@ mod grpc_status;
 mod kv;
 mod mempool_event;
 mod mempool_event_store;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../tests/common/payload_page_probe.rs"]
+mod payload_page_probe;
+#[cfg(test)]
+mod perf;
 mod positional_source;
 mod proto_codec;
 mod raw_blob_retention;

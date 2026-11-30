@@ -1094,8 +1094,8 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
         self.verify_full_payload_with_raw(&header_bytes, &indexes_and_trailer)
     }
 
-    fn scan_drop_behind(&self) -> Option<ScanDropBehind<'_, S>> {
-        self.source.scan_drop_behind()
+    fn one_pass_drop_behind(&self) -> Option<ScanDropBehind<'_, S>> {
+        self.source.one_pass_drop_behind()
     }
 
     fn verify_full_payload_with_raw(
@@ -1131,7 +1131,7 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
             &self.source,
             &self.index,
             &mut body_hasher,
-            self.scan_drop_behind(),
+            self.one_pass_drop_behind(),
         )?;
         body_hasher.update(raw_chunks);
         body_hasher.update(raw_rows);
@@ -1141,7 +1141,7 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
                 "supplement segment SHA-256 trailer or pinned digest mismatch".to_owned(),
             ));
         }
-        if let Some(mut scan) = self.scan_drop_behind() {
+        if let Some(mut scan) = self.one_pass_drop_behind() {
             scan.consumed(ByteRange::new(
                 self.index.header.chunk_index_offset,
                 indexes_and_trailer.len(),
@@ -1262,7 +1262,7 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
             })?;
             hashes.push(hash);
         }
-        if let Some(mut scan) = self.scan_drop_behind() {
+        if let Some(mut scan) = self.one_pass_drop_behind() {
             scan.consumed(ByteRange::new(self.index.header.row_index_offset, byte_len));
         }
         Ok(hashes)
@@ -1344,10 +1344,13 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
         start_height: BlockHeight,
         end_height: BlockHeight,
     ) -> Result<Vec<BlockSupplementRecord>, SettledSupplementSegmentError> {
-        self.read_range_checked(start_height, end_height, None)
+        self.read_range_checked(start_height, end_height, None, None)
     }
 
     /// Reads supplements whose authenticated envelopes match the given contiguous headers.
+    ///
+    /// Canonical replay reads each settled block once, so a multi-block read
+    /// releases the pages it consumed under the constrained policy.
     pub(crate) fn read_range_for_headers(
         &self,
         headers: &[BlockHeaderArtifact],
@@ -1356,7 +1359,10 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
             return Ok(Vec::new());
         };
         let end_height = self.end_height_for_count(first.height, headers.len())?;
-        self.read_range_checked(first.height, end_height, Some(headers))
+        let drop_behind = (headers.len() > 1)
+            .then(|| self.one_pass_drop_behind())
+            .flatten();
+        self.read_range_checked(first.height, end_height, Some(headers), drop_behind)
     }
 
     fn read_range_checked(
@@ -1364,6 +1370,7 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
         start_height: BlockHeight,
         end_height: BlockHeight,
         headers: Option<&[BlockHeaderArtifact]>,
+        mut drop_behind: Option<ScanDropBehind<'_, S>>,
     ) -> Result<Vec<BlockSupplementRecord>, SettledSupplementSegmentError> {
         let plan = self.index.plan_block_range(start_height, end_height)?;
         let row_range = plan.row_index_range();
@@ -1393,9 +1400,6 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
             }
         }
         let mut records = Vec::with_capacity(plan.last_row() - plan.first_row() + 1);
-        let mut drop_behind = (start_height != end_height)
-            .then(|| self.scan_drop_behind())
-            .flatten();
         for step in plan.chunks() {
             records.extend(self.read_chunk_rows(step, verified_rows, drop_behind.as_mut())?);
         }
@@ -1490,7 +1494,7 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
                     row_range.offset,
                     &raw_row_index,
                 ))?;
-        let mut drop_behind = self.scan_drop_behind();
+        let mut drop_behind = self.one_pass_drop_behind();
         if let Some(scan) = &mut drop_behind {
             scan.consumed(row_range);
         }
@@ -1664,18 +1668,17 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
             scratch: &mut scratch,
             emit,
         };
-        let mut drop_behind = self.scan_drop_behind();
         match request.order {
             HeightOrder::Ascending => {
                 for splice_step in plan.chunks() {
-                    if !self.process_splice_step(splice_step, &mut ctx, &mut drop_behind)? {
+                    if !self.process_splice_step(splice_step, &mut ctx)? {
                         return Ok(false);
                     }
                 }
             }
             HeightOrder::Descending => {
                 for splice_step in plan.chunks().iter().rev() {
-                    if !self.process_splice_step(splice_step, &mut ctx, &mut drop_behind)? {
+                    if !self.process_splice_step(splice_step, &mut ctx)? {
                         return Ok(false);
                     }
                 }
@@ -1688,14 +1691,13 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
         &self,
         splice_step: &SupplementSpliceChunkStep,
         ctx: &mut OrderedSpliceContext<'_, P>,
-        drop_behind: &mut Option<ScanDropBehind<'_, S>>,
     ) -> Result<bool, SettledSupplementSegmentError> {
         if ctx.cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             return Ok(false);
         }
         let decode_step = splice_step.decode_step();
         let decoded_chunk = if splice_step.compressed_range().is_some() {
-            Some(self.read_chunk_rows(decode_step, ctx.verified_rows, drop_behind.as_mut())?)
+            Some(self.read_chunk_rows(decode_step, ctx.verified_rows, None)?)
         } else {
             None
         };
@@ -1767,9 +1769,8 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
                     &raw_row_index,
                 ))?;
         let mut records = Vec::with_capacity(shielded_payloads.len());
-        let mut drop_behind = self.scan_drop_behind();
         for step in plan.chunks() {
-            records.extend(self.read_chunk_rows(step, verified_rows, drop_behind.as_mut())?);
+            records.extend(self.read_chunk_rows(step, verified_rows, None)?);
         }
         let mut artifacts = Vec::with_capacity(shielded_payloads.len());
         let base_row = plan.first_row();

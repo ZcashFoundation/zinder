@@ -1118,6 +1118,10 @@ impl<S: PositionalByteSource> SettledRawBlockSegmentReader<S> {
         self.verify_full_payload_with_raw(&header_bytes, &index_and_trailer)
     }
 
+    fn one_pass_drop_behind(&self) -> Option<ScanDropBehind<'_, S>> {
+        self.source.one_pass_drop_behind()
+    }
+
     fn verify_full_payload_with_raw(
         &self,
         header_bytes: &[u8; HEADER_LEN],
@@ -1151,7 +1155,7 @@ impl<S: PositionalByteSource> SettledRawBlockSegmentReader<S> {
             &self.index,
             raw_row_index,
             &mut whole_digest,
-            self.scan_drop_behind(),
+            self.one_pass_drop_behind(),
         )?;
         whole_digest.update(raw_tx_table);
         whole_digest.update(raw_row_index);
@@ -1161,7 +1165,7 @@ impl<S: PositionalByteSource> SettledRawBlockSegmentReader<S> {
                 "portable raw block segment length or SHA-256 mismatch".to_owned(),
             ));
         }
-        if let Some(mut scan) = self.scan_drop_behind() {
+        if let Some(mut scan) = self.one_pass_drop_behind() {
             scan.consumed(ByteRange::new(
                 self.index.tx_table_offset,
                 index_and_trailer.len(),
@@ -1255,18 +1259,6 @@ impl<S: PositionalByteSource> SettledRawBlockSegmentReader<S> {
         &self,
         height: BlockHeight,
     ) -> Result<Vec<u8>, SettledRawBlockSegmentError> {
-        self.read_raw_block_for_scan(height, &mut None)
-    }
-
-    pub(crate) fn scan_drop_behind(&self) -> Option<ScanDropBehind<'_, S>> {
-        self.source.scan_drop_behind()
-    }
-
-    pub(crate) fn read_raw_block_for_scan(
-        &self,
-        height: BlockHeight,
-        drop_behind: &mut Option<ScanDropBehind<'_, S>>,
-    ) -> Result<Vec<u8>, SettledRawBlockSegmentError> {
         let plan = self.index.plan_block_read(height)?;
         let row = &self.index.rows[plan.row_idx];
         let raw_rows = self
@@ -1287,9 +1279,6 @@ impl<S: PositionalByteSource> SettledRawBlockSegmentReader<S> {
             .source
             .read_vec_at(plan.slab_byte_range.offset, plan.slab_byte_range.len)
             .inspect_err(|_| row.mark_invalid())?;
-        if let Some(scan) = drop_behind {
-            scan.consumed(plan.slab_byte_range);
-        }
         self.index
             .verify_and_decode_block(&plan, verified_rows, &frame)
     }
@@ -1393,6 +1382,9 @@ impl<S: PositionalByteSource> SettledRawBlockSegmentReader<S> {
     /// Iterates each transaction's zero-based index and authenticated SHA-256
     /// digest for the block at `height` via a positioned `tx_table` read without
     /// reading or decompressing `Slab 0`, returning the block's transaction count.
+    ///
+    /// Cold admission calls it once per block, so it releases the pages it
+    /// read under the constrained policy.
     pub(crate) fn visit_indexed_transaction_digests<E, F>(
         &self,
         height: BlockHeight,
@@ -1435,7 +1427,7 @@ impl<S: PositionalByteSource> SettledRawBlockSegmentReader<S> {
                 .inspect_err(|_| row.mark_invalid())?;
             visit(tx_idx, SerializedBytesDigest::from_bytes(tx_entry.sha256))?;
         }
-        if let Some(mut scan) = self.scan_drop_behind() {
+        if let Some(mut scan) = self.one_pass_drop_behind() {
             scan.consumed(tx_range);
         }
         Ok(plan.tx_count)
@@ -1473,7 +1465,7 @@ impl<S: PositionalByteSource> SettledRawBlockSegmentReader<S> {
             let digest = SerializedBytesDigest::from_bytes(entry.uncompressed_sha256);
             rows_meta.push((block_hash, digest));
         }
-        if let Some(mut scan) = self.scan_drop_behind() {
+        if let Some(mut scan) = self.one_pass_drop_behind() {
             scan.consumed(byte_range);
         }
         Ok(rows_meta)

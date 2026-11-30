@@ -65,8 +65,10 @@ The two-container Compose manifest defaults `DEPLOY_SERVE_MEMORY_LIMIT` to
 `8g`. For a native systemd deployment, set the equivalent ceiling with
 `MemoryMax`. Buffered reads of settled segments can charge the Linux page
 cache to that limit even when RocksDB uses direct I/O. If the admitted corpus
-exceeds the budget sampled at open, Zinder logs a warning and requests
-disabled speculative readahead and drop-behind of consumed payload pages.
+exceeds the budget sampled at open, Zinder logs a warning and releases the
+pages that one-pass scans, such as cold verification and canonical replay,
+have read. Served range reads keep their pages, so a limit that holds the
+ranges wallets reread serves them from memory.
 
 Under the `explorer` preset, `zinder index` runs `zinder-materializer` in the
 same container and memory limit as ingest and the projector. At startup the
