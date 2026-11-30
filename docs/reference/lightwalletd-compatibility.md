@@ -271,7 +271,7 @@ Each chunk is read at the current canonical view and joins contiguous chunks by 
 
 ### `GetTreeState` and `GetLatestTreeState`
 
-`GetTreeState` answers retained heights at or after Sapling activation from Zinder's store. For a retained block before activation, it returns `INVALID_ARGUMENT` with `GetTreeState: z_gettreestate did not return treestate` for either selector. The parity suite compares Zinder with Go lightwalletd v0.6.3 for both selectors at Sapling activation minus one on the same Zebra Regtest chain. [Reference handler](https://github.com/zcash/lightwalletd/blob/v0.6.3/frontend/service.go#L407-L486)
+`GetTreeState` answers retained heights at or after Sapling activation from Zinder's store. For a retained block before activation, it returns `INVALID_ARGUMENT` with `GetTreeState: z_gettreestate did not return treestate` for either selector. The parity suite compares Zinder with Go lightwalletd v0.6.3 for both selectors at Sapling activation minus one on the same Zebra Regtest chain. [Reference handler](https://github.com/zcash/lightwalletd/blob/v0.6.3/frontend/service.go#L486-L489)
 
 Native WalletQuery tree-state reads still return pre-activation states with inactive pools absent.
 
