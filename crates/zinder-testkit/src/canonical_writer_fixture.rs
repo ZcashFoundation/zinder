@@ -360,12 +360,23 @@ impl CanonicalWriterFixture {
             &self.network_upgrade_activations,
         )?;
         let block = artifacts.live_block(height, &mut trees)?;
+        let subtree_roots = trees
+            .accumulator
+            .completed_subtree_roots()
+            .iter()
+            .map(|root| CanonicalBuildSubtreeRoot {
+                protocol: root.protocol,
+                subtree_index: root.subtree_index,
+                root_hash: root.root_hash,
+                completing_block_height: root.completing_block_height,
+            })
+            .collect();
         let created_at = fixture_created_at(artifacts.fixture_block(height)?);
         let (canonical_primary, fence) = canonical_primary.commit_live_append(
             CanonicalLiveAppend::new(
                 anchor.event_fence(),
                 block,
-                Vec::new(),
+                subtree_roots,
                 settled_tip,
                 created_at,
             ),

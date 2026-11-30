@@ -11,6 +11,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use parking_lot::Mutex;
 use tokio::sync::{Notify, Semaphore};
 use zinder_core::{
     BlockBlobArtifact, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange,
@@ -37,6 +38,7 @@ pub(crate) struct ObservedCanonicalReader {
     fail_latest_checkpoint: AtomicBool,
     replays: Arc<ReplayGate>,
     encoded_ranges: bool,
+    after_header_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// Holds every tree-state replay of an [`ObservedCanonicalReader`] until
@@ -76,6 +78,7 @@ impl ObservedCanonicalReader {
             fail_latest_checkpoint: AtomicBool::new(false),
             replays: Arc::new(replays),
             encoded_ranges: true,
+            after_header_read: Mutex::new(None),
         }
     }
 
@@ -95,6 +98,7 @@ impl ObservedCanonicalReader {
                 fail_latest_checkpoint: AtomicBool::new(false),
                 replays: Arc::clone(&replays),
                 encoded_ranges: true,
+                after_header_read: Mutex::new(None),
             },
             replays,
         )
@@ -110,6 +114,11 @@ impl ObservedCanonicalReader {
     /// [`StorageReadError::ReaderInvalidated`].
     pub(crate) fn fail_next_latest_checkpoint(&self) {
         self.fail_latest_checkpoint.store(true, Ordering::Release);
+    }
+
+    /// Runs the callback after the next header read finishes.
+    pub(crate) fn after_next_header_read(&self, publish: impl FnOnce() + Send + 'static) {
+        *self.after_header_read.lock() = Some(Box::new(publish));
     }
 
     /// Returns how many storage reads were made through this reader.
@@ -157,7 +166,12 @@ impl CanonicalReader for ObservedCanonicalReader {
         &self,
         height: BlockHeight,
     ) -> Result<Option<BlockHeaderArtifact>, StorageReadError> {
-        self.count().block_header_at(height).await
+        let header = self.count().block_header_at(height).await?;
+        let publish = self.after_header_read.lock().take();
+        if let Some(publish) = publish {
+            publish();
+        }
+        Ok(header)
     }
 
     async fn block_hashes_in_range(

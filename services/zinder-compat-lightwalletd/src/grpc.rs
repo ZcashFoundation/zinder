@@ -1832,12 +1832,11 @@ impl<Query: WalletQueryApi> SubtreeRootReads for Query {
         range: SubtreeRootRange,
         epoch: ChainEpoch,
     ) -> Result<SubtreeRoots, QueryError> {
-        self.subtree_roots(range, Some(epoch.id)).await
+        self.subtree_roots_on_branch(range, epoch).await
     }
 }
 
-/// One protocol's subtree roots at one chain epoch, read one bounded native
-/// page at a time until `max_entries` is reached or the store runs out.
+/// One protocol's subtree roots as of the opening tip, read in bounded pages.
 ///
 /// `start` reads the first page, so argument and retained-history-floor
 /// failures surface before the response stream opens.
@@ -1847,8 +1846,7 @@ struct SubtreeRootsStream<QueryApi> {
     epoch: ChainEpoch,
     /// Index of the next root to read, or `None` once the stream is complete.
     next_index: Option<u32>,
-    /// Roots still to return. `maxEntries = 0` ("all") starts at `u32::MAX`,
-    /// which no store reaches because subtree indexes are `u32`.
+    /// Roots still to return, bounded by the opening tip and the request limit.
     remaining: u32,
     page_limit: NonZeroU32,
     page: std::vec::IntoIter<lightwalletd::SubtreeRoot>,
@@ -1865,15 +1863,19 @@ where
         page_limit: NonZeroU32,
         epoch: ChainEpoch,
     ) -> Result<Self, Status> {
+        let available = epoch
+            .tip_metadata
+            .completed_subtree_count(protocol)
+            .saturating_sub(request.start_index);
         let mut stream = Self {
             query_api,
             protocol,
             epoch,
             next_index: Some(request.start_index),
             remaining: if request.max_entries == 0 {
-                u32::MAX
+                available
             } else {
-                request.max_entries
+                request.max_entries.min(available)
             },
             page_limit: page_limit.min(MAX_SUBTREE_ROOT_PAGE_SIZE),
             page: Vec::new().into_iter(),
@@ -1905,18 +1907,10 @@ where
         let received = u32::try_from(subtree_roots.subtree_roots.len())
             .map_err(|_| Status::internal("native subtree_roots page length exceeds u32"))?;
 
-        let completed_subtree_count = subtree_roots
-            .chain_epoch
-            .tip_metadata
-            .completed_subtree_count(self.protocol);
-
         self.remaining = self.remaining.saturating_sub(received);
-        // The page's own epoch says where the roots end, so a full page that
-        // reaches the last completed root ends the stream without another
-        // read that a retired epoch would turn into `UNAVAILABLE`.
-        self.next_index = start_index.checked_add(received).filter(|next_index| {
-            received >= page_entries.get() && *next_index < completed_subtree_count
-        });
+        self.next_index = start_index
+            .checked_add(received)
+            .filter(|_| received >= page_entries.get() && self.remaining > 0);
         self.page = lightwalletd_subtree_roots(&subtree_roots).into_iter();
         Ok(())
     }
@@ -2405,9 +2399,7 @@ fn forwarded_read_status(error: &QueryError) -> Status {
 
 /// Maps a subtree-root read failure to the lightwalletd status.
 ///
-/// A page read after the entry epoch is retired fails with `UNAVAILABLE`, so a
-/// wallet retries the request rather than treating the cut-off stream as a
-/// permanent precondition failure.
+/// A page whose opening tip can no longer be served fails with `UNAVAILABLE`.
 fn subtree_roots_status(error: &QueryError) -> Status {
     if matches!(error, QueryError::ChainEpochPinUnavailable { .. }) {
         return RetryPushback::Backoff

@@ -49,6 +49,7 @@ pub(in crate::integration::lightwalletd_grpc) struct PublishedQuery {
     publications: Arc<watch::Sender<()>>,
     unpinned_tree_state_steps: Arc<Mutex<Option<UnpinnedTreeStateSteps>>>,
     pinned_tree_state_hex_calls: Arc<std::sync::atomic::AtomicUsize>,
+    retains_first_pin_without_probe: bool,
 }
 
 impl PublishedQuery {
@@ -59,7 +60,15 @@ impl PublishedQuery {
             publications: Arc::new(watch::Sender::new(())),
             unpinned_tree_state_steps: Arc::new(Mutex::new(None)),
             pinned_tree_state_hex_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            retains_first_pin_without_probe: false,
         }
+    }
+
+    pub(in crate::integration::lightwalletd_grpc) const fn retaining_first_pin_without_probe(
+        mut self,
+    ) -> Self {
+        self.retains_first_pin_without_probe = true;
+        self
     }
 
     pub(in crate::integration::lightwalletd_grpc) fn pinned_tree_state_hex_calls(&self) -> usize {
@@ -102,7 +111,11 @@ impl WalletQueryApi for PublishedQuery {
     }
 
     fn current_chain_epoch(&self) -> Option<ChainEpoch> {
-        self.now().current_chain_epoch()
+        if self.retains_first_pin_without_probe {
+            None
+        } else {
+            self.now().current_chain_epoch()
+        }
     }
 
     fn canonical_history_bounds(&self) -> Option<zinder_core::CanonicalHistoryBounds> {
@@ -374,6 +387,15 @@ impl WalletQueryApi for PublishedQuery {
         subtree_root_range: SubtreeRootRange,
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<SubtreeRoots, QueryError> {
+        if self.retains_first_pin_without_probe
+            && let Some(epoch) = self.first.current_chain_epoch()
+            && at_epoch_id == Some(epoch.id)
+        {
+            return self
+                .first
+                .subtree_roots(subtree_root_range, at_epoch_id)
+                .await;
+        }
         self.now()
             .subtree_roots(subtree_root_range, at_epoch_id)
             .await

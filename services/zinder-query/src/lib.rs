@@ -621,6 +621,45 @@ pub trait WalletQueryApi: Send + Sync + 'static {
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<SubtreeRoots, QueryError>;
 
+    /// Reads a bounded page from a current view whose best chain contains the
+    /// opening tip. Returns the epoch that served the page.
+    ///
+    /// A replaced opening tip produces [`QueryError::ChainEpochPinUnavailable`].
+    /// Implementations with immutable serving views can capture one view for
+    /// both the tip check and the read. The default pins the page to the
+    /// verified epoch and retries once if that pin retires before the read.
+    async fn subtree_roots_on_branch(
+        &self,
+        range: SubtreeRootRange,
+        opening_epoch: ChainEpoch,
+    ) -> Result<SubtreeRoots, QueryError> {
+        for _ in 0..2 {
+            let current = match self.current_chain_epoch() {
+                Some(current) => current,
+                None => self.visible_tip_block(None).await?.chain_epoch,
+            };
+            let serving_epoch = if current == opening_epoch {
+                opening_epoch
+            } else {
+                require_subtree_root_opening_tip(
+                    opening_epoch,
+                    self.block_id_by_selector(
+                        BlockSelector::Height(opening_epoch.visible_tip_height),
+                        None,
+                    )
+                    .await,
+                )?
+            };
+            let page = self.subtree_roots(range, Some(serving_epoch.id)).await;
+            if !matches!(page, Err(QueryError::ChainEpochPinUnavailable { .. })) {
+                return page;
+            }
+        }
+        Err(QueryError::ChainEpochPinUnavailable {
+            chain_epoch_id: opening_epoch.id,
+        })
+    }
+
     /// Reads a bounded page of replayable chain events.
     async fn chain_events(
         &self,
@@ -913,6 +952,29 @@ pub struct BlockIdAtEpoch {
     pub chain_epoch: ChainEpoch,
     /// Resolved block identity in the canonical best chain.
     pub block_id: BlockId,
+}
+
+fn require_subtree_root_opening_tip(
+    opening_epoch: ChainEpoch,
+    lookup: Result<BlockIdAtEpoch, QueryError>,
+) -> Result<ChainEpoch, QueryError> {
+    let unavailable = QueryError::ChainEpochPinUnavailable {
+        chain_epoch_id: opening_epoch.id,
+    };
+    let opening_tip = BlockId::new(
+        opening_epoch.visible_tip_height,
+        opening_epoch.visible_tip_hash,
+    );
+    match lookup {
+        Ok(resolved)
+            if resolved.chain_epoch.network == opening_epoch.network
+                && resolved.block_id == opening_tip =>
+        {
+            Ok(resolved.chain_epoch)
+        }
+        Ok(_) | Err(QueryError::BlockNotInBestChain) => Err(unavailable),
+        Err(error) => Err(error),
+    }
 }
 
 /// Block-header read response bound to one chain epoch.

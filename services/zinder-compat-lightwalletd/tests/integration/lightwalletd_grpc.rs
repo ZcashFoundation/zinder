@@ -6,6 +6,7 @@
 mod browser_streams;
 mod canonical_range;
 mod connection_affinity;
+mod subtree_roots;
 mod tip_wait;
 
 use async_trait::async_trait;
@@ -5679,13 +5680,18 @@ fn store_with_sapling_subtree_roots(
 pub(super) fn writer_with_sapling_subtree_roots(
     sapling_root_count: u32,
 ) -> eyre::Result<(CanonicalWriterFixture, ChainFixture)> {
+    writer_with_sapling_tree_size(sapling_root_count.saturating_mul(SUBTREE_LEAF_COUNT))
+}
+
+fn writer_with_sapling_tree_size(
+    sapling_tree_size: u32,
+) -> eyre::Result<(CanonicalWriterFixture, ChainFixture)> {
     let activations = sample_regtest_upgrade_activations();
     let completing_height = activations
         .activation_height_by_name(ShieldedProtocol::Ironwood.activation_upgrade_name())
         .ok_or_else(|| eyre!("regtest activations must activate Ironwood"))?;
     let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(completing_height.value());
     let completing_block = fixture_block(&chain, completing_height)?;
-    let sapling_tree_size = sapling_root_count.saturating_mul(SUBTREE_LEAF_COUNT);
     let chain = chain
         .with_compact_block_artifact(CompactBlockArtifact::empty(
             BlockId::new(completing_block.height, completing_block.hash),
@@ -5710,7 +5716,10 @@ pub(super) fn writer_with_sapling_subtree_roots(
         );
     let mut baseline = CanonicalBaseline::new(&chain);
     for (protocol, root_count) in [
-        (ShieldedProtocol::Sapling, sapling_root_count),
+        (
+            ShieldedProtocol::Sapling,
+            sapling_tree_size / SUBTREE_LEAF_COUNT,
+        ),
         (ShieldedProtocol::Orchard, 1),
         (ShieldedProtocol::Ironwood, 1),
     ] {
@@ -5816,39 +5825,6 @@ async fn get_subtree_roots_streams_every_root_past_the_native_page_limit() -> ey
             "start {start_index}, max {max_entries}"
         );
     }
-    Ok(())
-}
-
-/// A stream that loses its entry epoch after the first page keeps the roots
-/// already sent and ends with a retryable `UNAVAILABLE`, not an `OK`
-/// truncation.
-#[tokio::test]
-async fn get_subtree_roots_ends_with_unavailable_when_the_entry_epoch_is_lost() -> eyre::Result<()>
-{
-    let (store, _) = store_with_sapling_subtree_roots(1_030)?;
-    // A live append publishes a second chain epoch and retires the first.
-    let advanced_store = AcceptanceStore::from_store_fixture(
-        WalletServingStoreFixture::from_chain_after_live_append(
-            &ChainFixture::new(Network::ZcashRegtest).extend_blocks(2),
-            &sample_regtest_upgrade_activations(),
-        )?,
-        Vec::new(),
-    )?;
-    let recorder =
-        EpochPinRecorder::new(store.query()).with_later_views(vec![advanced_store.query()]);
-    let adapter = LightwalletdGrpcAdapter::new(recorder);
-
-    let (roots, status) = drain_subtree_roots(
-        adapter
-            .get_subtree_roots(Request::new(sapling_subtree_roots_request(0, 0)))
-            .await?
-            .into_inner(),
-    )
-    .await;
-
-    assert_eq!(roots.len(), 1_000);
-    let status = status.ok_or_else(|| eyre!("a stream cut off by epoch loss ended with OK"))?;
-    assert_eq!(status.code(), Code::Unavailable);
     Ok(())
 }
 
