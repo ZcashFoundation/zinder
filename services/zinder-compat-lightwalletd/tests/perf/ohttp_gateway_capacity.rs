@@ -1,7 +1,7 @@
 //! Gateway-shaped load on the lightwalletd-compatible listener with the
 //! Oblivious HTTP gateway profile.
 //!
-//! `zodl-ohttp` keeps at most `MAX_INFLIGHT_LWD` calls in flight, a quarter of
+//! `zodl-ohttp` keeps at most `max_inflight_lwd` calls in flight, a quarter of
 //! them heavy, and either opens one connection per call or multiplexes every
 //! call over a few pooled connections. Each run fills that many in-flight
 //! slots at once, with heavy slots streaming block ranges and the rest
@@ -48,7 +48,7 @@ const LIGHT_CALLS_PER_SLOT: usize = 8;
 const HEAVY_CALLS_PER_SLOT: usize = 2;
 const POOLED_CONNECTIONS: usize = 4;
 const SERVER_WORKERS: usize = 4;
-/// `MAX_INFLIGHT_LWD` in the `zodl-ohttp` deployment fixture and by default.
+/// `max_inflight_lwd` in the `zodl-ohttp` characterisation fixture and by default.
 const GATEWAY_IN_FLIGHT: [usize; 2] = [32, 128];
 const GATEWAY_UNARY_DEADLINE: Duration = Duration::from_secs(10);
 const GATEWAY_STREAM_DEADLINE: Duration = Duration::from_secs(80);
@@ -57,7 +57,7 @@ const GATEWAY_STREAM_DEADLINE: Duration = Duration::from_secs(80);
 enum Connections {
     /// The gateway's default: one connection per upstream call.
     PerCall,
-    /// `LWD_CONNECTION_POOL=1`: every call shares a few connections.
+    /// `lwd_connection_pool = true`: every call shares a few connections.
     Pooled,
 }
 

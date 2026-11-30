@@ -60,10 +60,12 @@ Compose, or the environment file of a native or Kubernetes deployment.
 
 ## Pool gateway connections only with the trusted-aggregator setting
 
-Every wallet behind a gateway reaches Zinder from the gateway's address. By
-default the gateway opens a new connection for each call. With
-`LWD_CONNECTION_POOL=1`, it sends every wallet's calls over a few pooled
-connections instead.
+Every wallet behind a gateway reaches Zinder from the gateway's address.
+`zodl-ohttp` reads its settings only from TOML files: a common file passed
+with `--config` and a host file passed with `--host-config`, each with a
+`[settings]` table. By default the gateway opens a new connection for each
+call. With `lwd_connection_pool = true` in the host file, it sends every
+wallet's calls over a few pooled connections instead.
 
 Zinder allows each client connection `compat.range_admission.max_streams_per_client`
 open `GetBlockRange` and `GetBlockRangeNullifiers` calls, as
@@ -75,7 +77,7 @@ together.
 The trusted-aggregator setting lifts that per-client limit for the gateway.
 Its range calls then count only against the process-wide stream limit,
 `compat.max_concurrent_block_range_streams`. The relay in front of the gateway
-owns per-wallet limits. Do not enable `LWD_CONNECTION_POOL=1` unless the
+owns per-wallet limits. Do not set `lwd_connection_pool = true` unless the
 setting names the gateway, or `max_streams_per_client` covers every wallet one
 pooled connection carries.
 
@@ -85,7 +87,7 @@ pooled connection carries.
 backend's target: answer or refuse a unary call within 10 seconds, send each
 stream message within 20 seconds of the last, and end a stream within 80
 seconds. `zodl-ohttp` enforces those bounds by default, through
-`LWD_UNARY_TIMEOUT_SECS`, `LWD_STREAM_IDLE_SECS`, and `LWD_TIMEOUT_SECS`.
+`lwd_unary_timeout_secs`, `lwd_stream_idle_secs`, and `lwd_timeout_secs`.
 Some methods have timers of their own there. `SendTransaction` keeps the
 80-second total, `GetMempoolStream` follows the gateway's long-poll settings,
 and transparent-address methods get 80 seconds for their first answer. Zinder
@@ -107,18 +109,40 @@ honors the `grpc-timeout` the gateway forwards from the wallet.
 
 ## Classify read-only methods at the gateway
 
-The gateway holds any method missing from its `REPLAY_READ_ROUTES` as a write
-until its replay store has replicated the request. Every
-`CompactTxStreamer` method Zinder serves is free of side effects except
-`SendTransaction`, so list every other method. A value replaces the gateway's
-default list, so keep the `lwd=` entry whole:
+The gateway holds any method missing from the `read_routes` of its
+`[hosts.lwd]` table as a write until its replay store has replicated the
+request. Every `CompactTxStreamer` method Zinder serves is free of side
+effects except `SendTransaction`, so list every other method. A list replaces
+the gateway's default, so put the whole list in the common file:
 
-```text
-REPLAY_READ_ROUTES=lwd=POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLatestBlock,POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/GetBlock,POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/GetBlockNullifiers,POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/GetBlockRange,POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/GetBlockRangeNullifiers,POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/GetTransaction,POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/GetTaddressTxids,POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/GetTaddressTransactions,POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/GetTaddressBalance,POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/GetTaddressBalanceStream,POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/GetMempoolTx,POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/GetMempoolStream,POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/GetTreeState,POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLatestTreeState,POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/GetSubtreeRoots,POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/GetAddressUtxos,POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/GetAddressUtxosStream,POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo,POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/GetStandardFee,POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/Ping
+```toml
+[hosts.lwd]
+read_routes = [
+  "POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLatestBlock",
+  "POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/GetBlock",
+  "POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/GetBlockNullifiers",
+  "POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/GetBlockRange",
+  "POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/GetBlockRangeNullifiers",
+  "POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/GetTransaction",
+  "POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/GetTaddressTxids",
+  "POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/GetTaddressTransactions",
+  "POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/GetTaddressBalance",
+  "POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/GetTaddressBalanceStream",
+  "POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/GetMempoolTx",
+  "POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/GetMempoolStream",
+  "POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/GetTreeState",
+  "POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLatestTreeState",
+  "POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/GetSubtreeRoots",
+  "POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/GetAddressUtxos",
+  "POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/GetAddressUtxosStream",
+  "POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo",
+  "POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/GetStandardFee",
+  "POST /cash.z.wallet.sdk.rpc.CompactTxStreamer/Ping",
+]
 ```
 
-Add the gateway's routes for other hosts after a `;`. `Ping` is refused with
-`FAILED_PRECONDITION` unless `compat.ping_very_insecure` is set.
+`Ping` is refused with `FAILED_PRECONDITION` unless `compat.ping_very_insecure`
+is set.
 
 ## Leave response compression off
 
@@ -132,12 +156,13 @@ CPU on it.
 ## Size the listener for the gateway
 
 The gateway bounds the calls it sends to one backend.
-`MAX_INFLIGHT_LWD` caps calls in flight per gateway process: 128 by default,
-and 32 in the `zodl-ohttp` deployment fixture. `MAX_INFLIGHT_LWD_HEAVY` caps
+`max_inflight_lwd` in the host file caps calls in flight per gateway process:
+128 by default, and 32 in the `zodl-ohttp` characterisation fixture.
+`max_inflight_lwd_heavy` caps
 the heavy ones among them: a quarter by default, and 4 in the fixture. Heavy
 calls are ranges above 100 blocks, `GetTransaction`, and transparent-address
 and subtree queries. Shorter ranges use the general share. Hedged reads add
-at most twice `LWD_HEDGE_MAX_INFLIGHT` (16 at most) calls. Add the limits of
+at most twice `lwd_hedge_max_inflight` (16 at most) calls. Add the limits of
 every gateway process that reaches one Zinder reader. To spread a gateway
 over several readers, follow
 [Several readers behind the ZODL OHTTP gateway](../architecture/service-operations.md#several-readers-behind-the-zodl-ohttp-gateway).
@@ -146,7 +171,7 @@ over several readers, follow
 | --- | --- | --- |
 | Every `GetBlockRange` and `GetBlockRangeNullifiers`, short or long | `compat.max_concurrent_block_range_streams`: 100 streams, then 300 waiting up to 10 seconds | A gateway at 128 can open more than 100 ranges, and the rest wait for a slot. Raise the limit when waits or `wait_timeout` refusals rise |
 | Reads Zinder forwards to the node: transaction bodies the store omits and, in light-wallet serving, transparent-address lookups | `compat.forwarded_read_max_concurrent`: 32 node calls, at most 24 for transaction bodies, 8 for UTXO and balance lookups, and 16 for history | A read past its kind's cap waits up to the profile's 8 seconds, then gets `UNAVAILABLE`. Raise the limit within the node's capacity when refusals rise |
-| All of `MAX_INFLIGHT_LWD` | 32 receive slots per process for requests whose message is still arriving | 32 calls in flight cannot exceed them. 128 over pooled connections can |
+| All of `max_inflight_lwd` | 32 receive slots per process for requests whose message is still arriving | 32 calls in flight cannot exceed them. 128 over pooled connections can |
 
 The `perf::ohttp_gateway_capacity` test in `zinder-compat-lightwalletd`
 backs the table. It fills 32 and then 128 in-flight slots at once, a quarter
@@ -165,7 +190,7 @@ records:
   pushback, in the opening burst and later.
 - Unary and range p99 stayed below one second in every run.
 
-With `LWD_CONNECTION_POOL=1`, keep the calls in flight from every gateway
+With `lwd_connection_pool = true`, keep the calls in flight from every gateway
 process that pools connections to one reader at 32 or fewer, which the
 receive limit always admits. Otherwise leave pooling off. Run
 `ZINDER_TEST_BENCH_REPORT_PATH=<file> cargo nextest run --profile=ci-perf -p zinder-compat-lightwalletd -E 'test(/ohttp_gateway_capacity/)'`
