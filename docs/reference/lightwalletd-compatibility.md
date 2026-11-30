@@ -350,7 +350,7 @@ An unreachable endpoint, or one still awaiting verification, takes precedence ov
 | Zebra 7.1.0 | Mainnet: 5,000 before block 3,590,000 and 1,000 from it. Testnet and Regtest: 1,000 at every height. |
 | Zakura 1.9.0 | 1,000 at every height on every network. |
 
-Both runtimes report Revision 2 on a Regtest chain below NU7, where the ZIP 2009 rule for wallets gives 5,000. The live NU7 test records that as a known divergence and requires 1,000 from NU7 on both runtimes. A node that still reports 5,000 after `FEE_REDUCTION_HEIGHT` makes wallets overpay by a factor of five, because they price at the reported fee, but it does not make them fail.
+Both runtimes report Revision 2 on a Regtest chain below NU7, where zingolib's Regtest schedule gives 5,000. The live NU7 test records that as a known divergence, requires 1,000 with estimator version 0 from NU7 on both runtimes, and rejects any other fee below NU7. A node that still reports 5,000 after `FEE_REDUCTION_HEIGHT` makes wallets overpay by a factor of five, because they price at the reported fee, but it does not make them fail.
 
 ### `GetTaddressTxids` and `GetTaddressTransactions`
 

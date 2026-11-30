@@ -1,7 +1,7 @@
 //! Fixed-fence comparisons against the ordinary wallet-serving process.
 //!
 //! The comparison also holds both serving modes to the node's own
-//! `getstandardfee` reply and to the fee ZIP 2009 gives for the next block.
+//! `getstandardfee` reply and to the ZIP 317 Revision 2 fee for the next block.
 
 use std::fmt::Debug;
 
@@ -89,7 +89,7 @@ async fn methods_match_wallet_serving_at_the_same_fence() -> Result<()> {
 }
 
 /// Reads `GetStandardFee` from both serving modes through gRPC and holds each
-/// answer to the node's own `getstandardfee` reply and to ZIP 2009.
+/// answer to the node's own `getstandardfee` reply and to the Revision 2 schedule.
 ///
 /// The qualification chain is mined past NU7, so the next block is priced at
 /// Revision 2 (1,000 zatoshis, estimator version 0) on every certified runtime.

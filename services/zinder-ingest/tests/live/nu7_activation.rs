@@ -21,8 +21,8 @@
 //! after it. Light-wallet serving forwards one node's `getstandardfee`
 //! answer, so the test reads it from the node source; wallet serving forwards
 //! it through a verified broadcaster over a constructed serving pair. Each
-//! answer must equal the node's own reply at the same tip and match the fee
-//! ZIP 2009 gives for the next block, with one recorded divergence (see
+//! answer must equal the node's own reply at the same tip and follow the
+//! Revision 2 schedule for the next block, with one recorded divergence (see
 //! [`zinder_testkit::standard_fee::RegtestStandardFee`]).
 //!
 //! Only the Ironwood tree must hold notes. Zakura's coinbase cannot pay
@@ -113,7 +113,7 @@ async fn funded_spends_cross_nu7_and_version_4_is_rejected_after_it() -> Result<
     let source = zebra_source_for_live_env(&env)?;
     let fee_source = zebra_source_for_live_env(&env)?;
     let below_nu7 = ServedChain::construct(&env, &activations, tip_before).await?;
-    assert_standard_fee(&env, &fee_source, Some(&below_nu7), nu7_height).await?;
+    assert_standard_fee(&env, &fee_source, &below_nu7, nu7_height).await?;
     drop(below_nu7);
     let test_key = TransparentTestKey::from_seed_with_local_network(
         &TRANSPARENT_BROADCAST_TEST_SEED,
@@ -144,7 +144,9 @@ async fn funded_spends_cross_nu7_and_version_4_is_rejected_after_it() -> Result<
         if blocks_to_mine > 0 {
             regtest_generate_blocks(&env, blocks_to_mine).await?;
         }
-        assert_standard_fee(&env, &fee_source, None, nu7_height).await?;
+        let tip = fetch_live_tip_height(&env).await?;
+        let at_boundary = ServedChain::construct(&env, &activations, tip).await?;
+        assert_standard_fee(&env, &fee_source, &at_boundary, nu7_height).await?;
     }
     let tip = fetch_live_tip_height(&env).await?;
     regtest_generate_blocks(&env, nu7_height.value().saturating_sub(tip.value())).await?;
@@ -155,7 +157,7 @@ async fn funded_spends_cross_nu7_and_version_4_is_rejected_after_it() -> Result<
 
     let tip = fetch_live_tip_height(&env).await?;
     let served = ServedChain::construct(&env, &activations, tip).await?;
-    assert_standard_fee(&env, &fee_source, Some(&served), nu7_height).await?;
+    assert_standard_fee(&env, &fee_source, &served, nu7_height).await?;
     served
         .assert_mined_below(pre_nu7, nu7_height, NU6_3_BRANCH_ID)
         .await?;
@@ -171,25 +173,27 @@ async fn funded_spends_cross_nu7_and_version_4_is_rejected_after_it() -> Result<
     Ok(())
 }
 
-/// Reads `GetStandardFee` through both serving modes at the current tip and
-/// checks it against the node and ZIP 2009.
+/// Reads the `GetStandardFee` fee through both serving modes at the current
+/// tip and checks it against the node and the Revision 2 schedule.
 ///
-/// `served` supplies wallet serving. Constructing a serving pair costs a full
-/// canonical build, so the test builds one only below NU7 and after the
-/// crossing, and reads light-wallet serving at every point.
+/// `served` supplies wallet serving, whose query forwards through a verified
+/// broadcaster. Light-wallet serving forwards one node's answer, so the test
+/// reads it from the node source. Neither read crosses the gRPC adapter,
+/// which `light_wallet::methods_match_wallet_serving_at_the_same_fence`
+/// covers on a chain past NU7.
 async fn assert_standard_fee(
     env: &LiveTestEnv,
     fee_source: &ZebraJsonRpcSource,
-    served: Option<&ServedChain>,
+    served: &ServedChain,
     nu7_height: BlockHeight,
 ) -> Result<()> {
     let next_block_height =
         BlockHeight::new(fetch_live_tip_height(env).await?.value().saturating_add(1));
     let node_fee = node_standard_fee(env).await?;
-    let mut surfaces = vec![("light-wallet serving", fee_source.standard_fee().await?)];
-    if let Some(served) = served {
-        surfaces.push(("wallet serving", served.wallet_query.standard_fee().await?));
-    }
+    let surfaces = [
+        ("light-wallet serving", fee_source.standard_fee().await?),
+        ("wallet serving", served.wallet_query.standard_fee().await?),
+    ];
     for (surface, fee) in surfaces {
         assert_eq!(
             fee,
@@ -201,7 +205,7 @@ async fn assert_standard_fee(
         tracing::info!(
             target: "zinder::live",
             event = match classification {
-                RegtestStandardFee::Zip2009 => "standard_fee_matches_zip_2009",
+                RegtestStandardFee::WalletSchedule => "standard_fee_matches_wallet_schedule",
                 RegtestStandardFee::Revision2BeforeNu7 => "standard_fee_known_divergence",
             },
             surface,
@@ -221,10 +225,14 @@ async fn node_standard_fee(env: &LiveTestEnv) -> Result<StandardFee> {
     let fee_zat = reply["standard_fee"]
         .as_u64()
         .ok_or_else(|| eyre!("getstandardfee reply has no integer standard_fee: {reply}"))?;
-    let estimator_version = reply["version"]
-        .as_u64()
-        .map_or(Ok(0), u32::try_from)
-        .map_err(|error| eyre!("getstandardfee version is not a u32: {error}"))?;
+    // An omitted version is 0; a present one must be a u32.
+    let estimator_version = match reply.get("version") {
+        None => 0,
+        Some(version) => version
+            .as_u64()
+            .and_then(|version| u32::try_from(version).ok())
+            .ok_or_else(|| eyre!("getstandardfee version is not a u32: {version}"))?,
+    };
     StandardFee::new(fee_zat, estimator_version)
         .ok_or_else(|| eyre!("getstandardfee reported a zero fee: {reply}"))
 }
