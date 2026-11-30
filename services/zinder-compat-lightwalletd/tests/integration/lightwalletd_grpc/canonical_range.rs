@@ -1,5 +1,6 @@
 mod admission;
 mod high_concurrency;
+mod reorg_contract;
 mod tail_identity;
 mod wire_splice_parity;
 

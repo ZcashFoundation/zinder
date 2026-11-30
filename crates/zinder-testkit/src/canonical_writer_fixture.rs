@@ -37,7 +37,7 @@ use zinder_store::{
 
 use crate::{ChainFixture, FixtureBlock, FixtureTransactionRows, WalletServingStoreFixture};
 
-/// Replacement depth, in blocks, of every store built by these fixtures.
+/// Default replacement depth for the canonical writer fixture.
 const TEST_REORG_DEPTH: u32 = 100;
 
 /// Shape of the first canonical publication built from a [`ChainFixture`].
@@ -50,6 +50,7 @@ pub struct CanonicalBaseline<'chain> {
     tip_height: Option<BlockHeight>,
     history_floor: Option<BlockHeight>,
     settled_tip_height: Option<BlockHeight>,
+    reorg_policy: Option<CanonicalReorgPolicy>,
     subtree_roots: Vec<CanonicalBuildSubtreeRoot>,
     tree_state_checkpoint_selection: Option<TreeStateCheckpointSelection>,
 }
@@ -63,6 +64,7 @@ impl<'chain> CanonicalBaseline<'chain> {
             tip_height: None,
             history_floor: None,
             settled_tip_height: None,
+            reorg_policy: None,
             subtree_roots: Vec::new(),
             tree_state_checkpoint_selection: None,
         }
@@ -92,6 +94,14 @@ impl<'chain> CanonicalBaseline<'chain> {
     #[must_use]
     pub const fn with_settled_tip(mut self, settled_height: BlockHeight) -> Self {
         self.settled_tip_height = Some(settled_height);
+        self
+    }
+
+    /// Builds the fixture with an explicit reorg policy instead of the test
+    /// default of 100 blocks.
+    #[must_use]
+    pub const fn with_reorg_policy(mut self, reorg_policy: CanonicalReorgPolicy) -> Self {
+        self.reorg_policy = Some(reorg_policy);
         self
     }
 
@@ -511,7 +521,10 @@ fn baseline_build_plan(
     trees: &mut FixtureCommitmentTrees<'_>,
 ) -> eyre::Result<(CanonicalStoreBuildPlan, BlockHeight)> {
     let raw_blob_retention = artifacts.chain.raw_blob_retention();
-    let reorg_policy = CanonicalReorgPolicy::new(TEST_REORG_DEPTH)?;
+    let reorg_policy = match baseline.reorg_policy {
+        Some(reorg_policy) => reorg_policy,
+        None => CanonicalReorgPolicy::new(TEST_REORG_DEPTH)?,
+    };
     let Some(floor_height) = baseline.history_floor else {
         let first_block = artifacts.fixture_block(BlockHeight::new(1))?;
         let build_plan = CanonicalStoreBuildPlan::complete(
