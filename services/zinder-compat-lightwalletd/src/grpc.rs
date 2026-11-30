@@ -43,7 +43,7 @@ use zinder_query::{
     TransparentAddressUnspentOutputsRequest, TreeState, WalletQueryApi, WalletServingQuery,
     address_lookup_to_script_hash, status_from_query_error,
 };
-use zinder_runtime::{RepeatedFieldGuard, RetryPushback};
+use zinder_runtime::{RepeatedFieldGuard, ResponseCompression, RetryPushback};
 use zinder_source::{NodeCapability, SourceError};
 use zinder_source::{parse_transparent_address, transparent_address_matches_network};
 use zinder_store::{
@@ -163,6 +163,7 @@ pub struct LightwalletdGrpcAdapter<QueryApi> {
     mempool_surface: Option<SharedMempoolSurface>,
     tip_change_watcher: Option<SharedTipChangeWatcher>,
     ping: LightwalletdPing,
+    response_compression: ResponseCompression,
 }
 
 impl<QueryApi: std::fmt::Debug> std::fmt::Debug for LightwalletdGrpcAdapter<QueryApi> {
@@ -179,6 +180,7 @@ impl<QueryApi: std::fmt::Debug> std::fmt::Debug for LightwalletdGrpcAdapter<Quer
             .field("mempool_surface", &self.mempool_surface.is_some())
             .field("tip_change_watcher", &self.tip_change_watcher.is_some())
             .field("ping_enabled", &self.ping.is_enabled())
+            .field("response_compression", &self.response_compression)
             .finish_non_exhaustive()
     }
 }
@@ -217,6 +219,7 @@ impl<QueryApi> LightwalletdGrpcAdapter<QueryApi> {
             mempool_surface: None,
             tip_change_watcher: None,
             ping: LightwalletdPing::default(),
+            response_compression: ResponseCompression::DISABLED,
         }
     }
 
@@ -306,22 +309,37 @@ impl<QueryApi> LightwalletdGrpcAdapter<QueryApi> {
         self
     }
 
+    /// Lets this adapter's server send `response_compression`'s encodings to
+    /// clients that accept them.
+    ///
+    /// The default, [`ResponseCompression::DISABLED`], sends every response
+    /// uncompressed, so `GetBlockRange` keeps its direct encoded body when a
+    /// client advertises `gzip` or `zstd`. Compression costs server CPU on
+    /// every response message.
+    #[must_use]
+    pub const fn with_response_compression(
+        mut self,
+        response_compression: ResponseCompression,
+    ) -> Self {
+        self.response_compression = response_compression;
+        self
+    }
+
     fn into_field_guarded_server(
         self,
     ) -> RepeatedFieldGuard<compact_tx_streamer_server::CompactTxStreamerServer<Self>>
     where
         Self: compact_tx_streamer_server::CompactTxStreamer,
     {
-        RepeatedFieldGuard::new(
+        let response_compression = self.response_compression;
+        let server = response_compression.encodings().fold(
             compact_tx_streamer_server::CompactTxStreamerServer::new(self)
                 .accept_compressed(CompressionEncoding::Gzip)
                 .accept_compressed(CompressionEncoding::Zstd)
-                .send_compressed(CompressionEncoding::Gzip)
-                .send_compressed(CompressionEncoding::Zstd)
                 .max_decoding_message_size(zinder_runtime::MAX_DECODING_MESSAGE_BYTES),
-            COMPACT_TX_STREAMER_FIELD_LIMITS,
-        )
-        .with_request_compression()
+            compact_tx_streamer_server::CompactTxStreamerServer::send_compressed,
+        );
+        RepeatedFieldGuard::new(server, COMPACT_TX_STREAMER_FIELD_LIMITS).with_request_compression()
     }
 }
 

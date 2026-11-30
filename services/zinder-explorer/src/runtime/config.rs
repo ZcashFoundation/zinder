@@ -10,8 +10,8 @@ use zinder_core::Network;
 use zinder_runtime::{
     BearerToken, BearerTokenError, BrowserOrigins, ClientAddressSource, ConfigError, ConfigLoader,
     DEFAULT_ALLOW_PUBLIC_BIND, ExplorerSection, NetworkSection, OpsSection, OpsServerError,
-    PublicGrpcTls, RedactedUrl, ResolvedSecondaryStorage, RuntimeService, SecretInput,
-    SecuritySection, StorageSection, Toggle, ZinderConfig, derive_canonical_path,
+    PublicGrpcTls, RedactedUrl, ResolvedSecondaryStorage, ResponseCompression, RuntimeService,
+    SecretInput, SecuritySection, StorageSection, Toggle, ZinderConfig, derive_canonical_path,
     derive_explorer_secondary_path, guard_optional_serving_bind, guard_public_grpc_bind,
     parse_socket_addr, resolve_allow_public_bind, resolve_ops_listen_addr,
     resolve_optional_bearer_token, resolve_secondary_storage, section_defaults::DEFAULT_DATA_DIR,
@@ -34,6 +34,8 @@ pub struct ExplorerConfig {
     pub tls: Option<PublicGrpcTls>,
     /// Browser origins permitted to use gRPC-Web. An empty list disables it.
     pub browser_origins: BrowserOrigins,
+    /// Response encodings the gRPC listener may send. Disabled by default.
+    pub response_compression: ResponseCompression,
     /// Operational HTTP endpoint address, or `None` when disabled.
     pub ops_listen_addr: Option<SocketAddr>,
     /// Optional trace export settings.
@@ -180,6 +182,7 @@ pub fn explorer_config_toml(config: &ExplorerConfig) -> Result<String, ExplorerC
             listen_addr: Some(config.listen_addr.to_string()),
             tls: config.tls.as_ref().map(PublicGrpcTls::identity_section),
             browser_origins: config.browser_origins.clone(),
+            response_compression: config.response_compression,
             bearer_token_path: config.bearer_token_path.clone(),
             bearer_token: (config.bearer_token.is_some() && config.bearer_token_path.is_none())
                 .then(SecretInput::redacted_placeholder),
@@ -274,6 +277,7 @@ pub fn resolve_explorer_config_from_raw(
         listen_addr,
         tls,
         browser_origins: raw.explorer.browser_origins,
+        response_compression: raw.explorer.response_compression,
         ops_listen_addr,
         observability: raw.observability,
         allow_public_bind,

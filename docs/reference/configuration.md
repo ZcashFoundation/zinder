@@ -233,6 +233,7 @@ Every `ZINDER_*` variable maps directly into the unified `ZinderConfig` schema (
 | `ZINDER_STORAGE__CANONICAL__ROCKSDB__STATISTICS_LEVEL` | zinder-ingest, zinder-projector, zinder-materializer, zinder-query, zinder-compat-lightwalletd, zinder-explorer | Optional | `storage.canonical.rocksdb.statistics_level` | Canonical-store RocksDB statistics collection gate: `off`, `tickers`, or `full`. Defaults to `tickers`. |
 | `ZINDER_QUERY__LISTEN_ADDR` | zinder-query | Optional | `query.listen_addr` | Listen address for the native WalletQuery gRPC endpoint. Defaults to `127.0.0.1:9102`. |
 | `ZINDER_QUERY__BROWSER_ORIGINS` | zinder-query | Optional | `query.browser_origins` | Enables gRPC-Web on the WalletQuery listener for the configured origins. Use comma-separated HTTP or HTTPS origins in the environment, or an array in TOML. Omit or set to `"none"` (or `[]` in TOML) to disable browser access (the default); empty environment values are rejected. See [Browser origins](#browser-origins). |
+| `ZINDER_QUERY__RESPONSE_COMPRESSION` | zinder-query | Optional | `query.response_compression` | Response encodings the WalletQuery listener may send to clients that accept them: `zstd`, `gzip`, or both. Use a comma-separated list in the environment, or an array in TOML. Omit or set to `"none"` (or `[]` in TOML) to send every response uncompressed (the default); empty environment values are rejected. Compression costs server CPU on every response. See [Response compression](#response-compression). |
 | `ZINDER_QUERY__REORG_WINDOW_BLOCKS` | zinder-query | Optional | `query.reorg_window_blocks` | Exact canonical replacement-depth identity expected by native query. Must be greater than zero and match the canonical writer. Defaults to 1000. |
 | `ZINDER_QUERY__PAIR_CONVERGENCE_ATTEMPTS` | zinder-query | Optional | `query.pair_convergence_attempts` | Maximum bounded attempts to converge and admit native query's canonical and wallet secondary pair. Must be in 1..=64; defaults to 12. |
 | `ZINDER_QUERY__EPOCH_PIN_RETENTION_SECONDS` | zinder-query | Optional | `query.epoch_pin_retention_seconds` | Seconds an exposed epoch can still answer pins after replacement. Must be in 60..=300. Defaults to 60. A longer window can delay publication when all four serving generation slots are occupied. |
@@ -249,6 +250,7 @@ Every `ZINDER_*` variable maps directly into the unified `ZinderConfig` schema (
 | `ZINDER_QUERY__TRUST_PROXY_CLIENT_ADDRESS` | zinder-query | Optional | `query.trust_proxy_client_address` | Counts each WalletQuery request against the client connection that a reverse proxy names in the `x-zinder-client-address` header, instead of the proxy's own connection, when the receive limit picks which client to refuse. Set it only when clients reach the listener solely through a proxy that replaces the header. Defaults to false. |
 | `ZINDER_COMPAT__LISTEN_ADDR` | zinder-compat-lightwalletd | Optional | `compat.listen_addr` | Listen address for the lightwalletd-compatible gRPC endpoint. Defaults to `127.0.0.1:9067`. |
 | `ZINDER_COMPAT__BROWSER_ORIGINS` | zinder-compat-lightwalletd | Optional | `compat.browser_origins` | Enables gRPC-Web for the listed browser origins. Use comma-separated HTTP or HTTPS origins in the environment, or an array in TOML. Omit or set to `"none"` (or `[]` in TOML) to disable browser access (the default); empty environment values are rejected. Use `*` alone to allow every origin. |
+| `ZINDER_COMPAT__RESPONSE_COMPRESSION` | zinder-compat-lightwalletd | Optional | `compat.response_compression` | Response encodings the lightwalletd-compatible listener may send to clients that accept them: `zstd`, `gzip`, or both. Use a comma-separated list in the environment, or an array in TOML. Omit or set to `"none"` (or `[]` in TOML) to send every response uncompressed (the default); empty environment values are rejected. Compression costs server CPU on every response. See [Response compression](#response-compression). |
 | `ZINDER_COMPAT__SERVING` | zinder-compat-lightwalletd | Optional | `compat.serving` | Accepts `wallet`, `compact-blocks`, or `light-wallet`. Defaults to `wallet` without a profile. `compact-blocks` rejects wallet and node settings. Prefer `deployment.profile = "light-wallet"` for a coordinated deployment. |
 | `ZINDER_COMPAT__REORG_WINDOW_BLOCKS` | zinder-compat-lightwalletd | Optional | `compat.reorg_window_blocks` | Exact canonical replacement-depth identity expected by compatibility. Must be greater than zero and match the canonical writer. Defaults to 1000. |
 | `ZINDER_COMPAT__PAIR_CONVERGENCE_ATTEMPTS` | zinder-compat-lightwalletd | Optional | `compat.pair_convergence_attempts` | Maximum bounded attempts to converge and admit compatibility's wallet-serving pair or compact-serving canonical secondary. Must be in 1..=64; defaults to 12. |
@@ -331,6 +333,7 @@ Every `ZINDER_*` variable maps directly into the unified `ZinderConfig` schema (
 | `ZINDER_MATERIALIZER__MIN_FREE_BYTES` | zinder-materializer | Optional | `materializer.min_free_bytes` | Available bytes on the volume holding `storage.path` below which materialized-view replay, the transparent-address ranking build, and historical view backfills pause, so the views cannot fill the volume canonical ingest and wallet serving need. Work resumes once at least a tenth more than this is free. Defaults to 10 GiB; `0` disables the check. |
 | `ZINDER_EXPLORER__LISTEN_ADDR` | zinder-explorer | Optional | `explorer.listen_addr` | Listen address for the ExplorerQuery gRPC endpoint. Defaults to 127.0.0.1:9068. |
 | `ZINDER_EXPLORER__BROWSER_ORIGINS` | zinder-explorer | Optional | `explorer.browser_origins` | Enables gRPC-Web on the ExplorerQuery listener for the configured origins. Use comma-separated HTTP or HTTPS origins in the environment, or an array in TOML. Omit or set to `"none"` (or `[]` in TOML) to disable browser access (the default); empty environment values are rejected. See [Browser origins](#browser-origins). |
+| `ZINDER_EXPLORER__RESPONSE_COMPRESSION` | zinder-explorer | Optional | `explorer.response_compression` | Response encodings the ExplorerQuery listener may send to clients that accept them: `zstd`, `gzip`, or both. Use a comma-separated list in the environment, or an array in TOML. Omit or set to `"none"` (or `[]` in TOML) to send every response uncompressed (the default); empty environment values are rejected. Compression costs server CPU on every response. See [Response compression](#response-compression). |
 | `ZINDER_EXPLORER__TRUST_PROXY_CLIENT_ADDRESS` | zinder-explorer | Optional | `explorer.trust_proxy_client_address` | Counts each ExplorerQuery request against the client connection that a reverse proxy names in the `x-zinder-client-address` header, instead of the proxy's own connection, when the receive limit picks which client to refuse. Set it only when clients reach the listener solely through a proxy that replaces the header. Defaults to false. |
 | `ZINDER_EXPLORER__WALLET_QUERY_ENDPOINT` | zinder-explorer | Optional | `explorer.wallet_query_endpoint` | WalletQuery gRPC endpoint backing the explorer's wallet-composed reads (transaction detail, block views, search, mempool activity). Omit or set to `"none"` to disable the explorer capabilities that compose canonical wallet reads; empty values are rejected. |
 | `ZINDER_CIPHERSCAN__LISTEN_ADDR` | zinder-compat-cipherscan | Optional | `cipherscan.listen_addr` | Listen address for the Cipherscan-compatible REST endpoint. Defaults to 127.0.0.1:9070. A public or unspecified address needs `ZINDER_SECURITY__ALLOW_PUBLIC_BIND=true`. |
@@ -373,6 +376,32 @@ configure an inline or file-backed Explorer bearer token, list specific
 origins to enable gRPC-Web. ExplorerQuery checks the token on each RPC.
 See [Browser clients for the native APIs](integration-surfaces.md#browser-clients-for-the-native-apis)
 for the response headers used by browser clients.
+
+### Response compression
+
+By default, `WalletQuery`, `CompactTxStreamer`, and `ExplorerQuery` send every
+response uncompressed, even when a client lists `gzip` or `zstd` in
+`grpc-accept-encoding`. gRPC always allows an uncompressed response, so these
+clients keep working. Every listener accepts compressed requests either way.
+
+Set `query.response_compression`, `compat.response_compression`, or
+`explorer.response_compression` to let a listener compress responses for
+clients that accept it. Use a TOML array such as `["zstd"]`, or a
+comma-separated list such as `zstd` or `gzip,zstd` in the matching environment
+variable. An omitted setting, `"none"`, or `[]` keeps the default. With both
+encodings enabled, the client's `grpc-accept-encoding` order picks one.
+
+Compression costs server CPU on every response message. It is most expensive
+on block ranges. An uncompressed `GetBlockRange` stream sends the stored
+blocks without encoding them again. A compressed stream compresses each block,
+and on a 10,000-block Mainnet range gzip took about 40 times the reader CPU of
+the uncompressed stream. Enable compression only when client bandwidth costs
+you more than reader CPU, and size the reader for it.
+
+Python grpcio advertises `gzip` on every channel by default. A listener that
+enables `gzip` therefore compresses for those clients even when they never
+asked for compression. To compress only for clients that opt in to `zstd`, set
+the value to `zstd` alone.
 
 ## Public gRPC TLS
 

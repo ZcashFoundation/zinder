@@ -169,6 +169,7 @@ fn dummy_value_for(toml_path: &str) -> &'static str {
         "query.range_admission.client_key" | "compat.range_admission.client_key" => "connection",
         path if path.ends_with(".method") => "none",
         path if path.ends_with(".browser_origins") => "https://wallet.example",
+        path if path.ends_with(".response_compression") => "zstd",
         path if path.ends_with("proxy_protocol_trusted_cidrs") => "127.0.0.1/32",
         path if path.ends_with("_bytes")
             || path.ends_with("_ms")

@@ -211,6 +211,61 @@ fn browser_origins_reject_invalid_or_ambiguous_configuration_without_echoing_cre
     Ok(())
 }
 
+/// Response compression is off unless configured, and the file and
+/// environment forms print the same resolved encodings.
+#[test]
+fn response_compression_defaults_off_and_honors_file_and_environment() -> eyre::Result<()> {
+    let temporary = tempdir()?;
+    let config = compact_blocks_config_toml(
+        &temporary.path().join("store"),
+        &temporary.path().join("secondary"),
+    )?;
+    let default_path = temporary.path().join("compat-default.toml");
+    fs::write(&default_path, &config)?;
+    let zstd_path = temporary.path().join("compat-zstd.toml");
+    fs::write(
+        &zstd_path,
+        format!("{config}response_compression = [\"zstd\"]\n"),
+    )?;
+    for (config_path, environment, expected) in [
+        (&default_path, None, None),
+        (&zstd_path, None, Some(&["zstd"][..])),
+        (
+            &default_path,
+            Some("gzip, zstd"),
+            Some(&["gzip", "zstd"][..]),
+        ),
+        (&zstd_path, Some("none"), None),
+    ] {
+        let mut command = zinder_compat_command();
+        command
+            .args(["--print-config", "--config"])
+            .arg(config_path);
+        if let Some(environment) = environment {
+            command.env("ZINDER_COMPAT__RESPONSE_COMPRESSION", environment);
+        }
+        let output = command.output()?;
+        assert!(output.status.success(), "{output:?}");
+        let printed: toml::Table = toml::from_str(&String::from_utf8(output.stdout)?)?;
+        assert_eq!(
+            printed["compat"].get("response_compression"),
+            expected.map(toml::Value::try_from).transpose()?.as_ref(),
+            "{environment:?}"
+        );
+    }
+    for invalid in ["", "deflate", "gzip,"] {
+        let output = zinder_compat_command()
+            .args(["--print-config", "--config"])
+            .arg(&default_path)
+            .env("ZINDER_COMPAT__RESPONSE_COMPRESSION", invalid)
+            .output()?;
+        assert!(!output.status.success(), "{output:?}");
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(stderr.contains("compat.response_compression"), "{stderr}");
+    }
+    Ok(())
+}
+
 /// Wallet-mode compatibility reads the shared node list, so its fallback
 /// tables print redacted, and a list without `[node]` is refused.
 #[test]

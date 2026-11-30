@@ -615,8 +615,9 @@ fn build_grpc_adapter(
     };
     // The fee capability also needs attached, current views, which the
     // adapter checks per response; the store may attach after startup.
-    let mut grpc_adapter =
-        ExplorerQueryGrpcAdapter::new(server_info).with_prevout_resolution_online(true);
+    let mut grpc_adapter = ExplorerQueryGrpcAdapter::new(server_info)
+        .with_prevout_resolution_online(true)
+        .with_response_compression(explorer_config.response_compression);
     if let Some(canonical_secondary) = canonical_secondary {
         grpc_adapter = grpc_adapter.with_canonical_store(canonical_secondary);
     }

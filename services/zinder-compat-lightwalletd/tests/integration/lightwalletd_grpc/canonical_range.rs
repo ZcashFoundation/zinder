@@ -36,6 +36,7 @@ use zinder_query::{
     RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingQuery,
     WalletServingReadPair,
 };
+use zinder_runtime::ResponseCompression;
 use zinder_store::RawBlobRetention;
 use zinder_testkit::{
     CanonicalBaseline, CanonicalWriterFixture, ChainFixture, FixtureBlock, FixtureTransactionRows,
@@ -786,66 +787,90 @@ fn dense_history() -> eyre::Result<ChainFixture> {
     Ok(chain)
 }
 
+/// Only a listener with response compression compresses a dense range.
+///
+/// Without it, a client that advertises `gzip` or `zstd`, as Python grpcio
+/// does by default, keeps the direct encoded body.
 #[tokio::test]
-async fn dense_canonical_range_negotiates_compression_and_preserves_the_identity_body()
--> eyre::Result<()> {
+async fn dense_canonical_range_compresses_only_when_the_listener_enables_it() -> eyre::Result<()> {
+    const ACCEPTED: [Option<&str>; 5] = [
+        None,
+        Some("identity"),
+        Some("identity,deflate,gzip"),
+        Some("gzip"),
+        Some("zstd"),
+    ];
+
     let chain = dense_history()?;
     let writer = CanonicalWriterFixture::publish(
         &CanonicalBaseline::new(&chain).with_settled_tip(BlockHeight::new(20)),
         &sample_regtest_upgrade_activations(),
     )?;
     let reader = ReaderFixture::new(writer.into_serving_store_fixture()?)?;
-    let mut server = LightwalletdGrpcAdapter::new(reader.query).into_server();
-
     let message = block_range_request(2, 4).encode_to_vec();
     let mut frame = vec![0];
     frame.extend_from_slice(&u32::try_from(message.len())?.to_be_bytes());
     frame.extend(message);
     let frame = Bytes::from(frame);
+
     let mut identity_bytes: Option<Bytes> = None;
-    for accepted in [None, Some("identity"), Some("gzip"), Some("zstd")] {
-        let mut request =
-            http::Request::post("/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetBlockRange")
-                .header("content-type", "application/grpc");
-        if let Some(encoding) = accepted {
-            request = request.header("grpc-accept-encoding", encoding);
-        }
-        let response = server
-            .call(request.body(Body::new(http_body_util::Full::new(frame.clone())))?)
-            .await?;
-        let compressed = matches!(accepted, Some("gzip" | "zstd"));
-        assert_eq!(
-            response
-                .headers()
-                .get("grpc-encoding")
-                .map(http::HeaderValue::to_str)
-                .transpose()?,
-            accepted.filter(|_| compressed),
-        );
-        assert_eq!(
-            response
-                .extensions()
-                .get::<lightwalletd::BoundedChunkRetention>()
-                .is_some(),
-            !compressed,
-        );
-        let body = response.into_body().collect().await?;
-        assert_eq!(
-            body.trailers()
-                .and_then(|trailers| trailers.get("grpc-status")),
-            Some(&http::HeaderValue::from_static("0"))
-        );
-        let bytes = body.to_bytes();
-        assert_eq!(bytes.first().copied(), Some(u8::from(compressed)));
-        if let Some(identity) = &identity_bytes {
-            if compressed {
-                assert!(bytes.len() < identity.len() / 2);
-            } else {
-                assert_eq!(&bytes, identity);
+    for compression in [
+        ResponseCompression::DISABLED,
+        ResponseCompression::DISABLED.with_gzip().with_zstd(),
+    ] {
+        let mut server = LightwalletdGrpcAdapter::new(reader.query.clone())
+            .with_response_compression(compression)
+            .into_server();
+        for accepted in ACCEPTED {
+            let mut request =
+                http::Request::post("/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetBlockRange")
+                    .header("content-type", "application/grpc");
+            if let Some(encoding) = accepted {
+                request = request.header("grpc-accept-encoding", encoding);
             }
-        } else {
-            assert!(bytes.len() > 128 * 1024);
-            identity_bytes = Some(bytes);
+            let response = server
+                .call(request.body(Body::new(http_body_util::Full::new(frame.clone())))?)
+                .await?;
+            let negotiated = accepted
+                .filter(|_| !compression.is_disabled())
+                .and_then(|encoding| encoding.rsplit(',').next())
+                .filter(|encoding| matches!(*encoding, "gzip" | "zstd"));
+            assert_eq!(
+                response
+                    .headers()
+                    .get("grpc-encoding")
+                    .map(http::HeaderValue::to_str)
+                    .transpose()?,
+                negotiated,
+                "{compression:?} {accepted:?}"
+            );
+            let compressed = negotiated.is_some();
+            assert_eq!(
+                response
+                    .extensions()
+                    .get::<lightwalletd::BoundedChunkRetention>()
+                    .is_some(),
+                !compressed,
+                "{compression:?} {accepted:?}"
+            );
+            let body = response.into_body().collect().await?;
+            assert_eq!(
+                body.trailers()
+                    .and_then(|trailers| trailers.get("grpc-status")),
+                Some(&http::HeaderValue::from_static("0"))
+            );
+            let bytes = body.to_bytes();
+            assert_eq!(bytes.first().copied(), Some(u8::from(compressed)));
+            if let Some(identity) = &identity_bytes {
+                if compressed {
+                    assert!(bytes.len() < identity.len() / 2);
+                } else {
+                    assert_eq!(&bytes, identity, "{compression:?} {accepted:?}");
+                }
+            } else {
+                assert!(bytes.len() > 128 * 1024);
+                identity_bytes = Some(bytes);
+            }
         }
     }
     Ok(())

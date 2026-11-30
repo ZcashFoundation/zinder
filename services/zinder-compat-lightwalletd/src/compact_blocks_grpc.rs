@@ -20,7 +20,7 @@ use zinder_query::{
     ArtifactKey, CanonicalReader, EncodedCompactBlockLookup, QueryError, RocksDbCanonicalReader,
     StorageReadError, read_on_blocking_thread, status_from_query_error,
 };
-use zinder_runtime::RepeatedFieldGuard;
+use zinder_runtime::{RepeatedFieldGuard, ResponseCompression};
 use zinder_store::{ArtifactFamily, CompactBlockSpliceSelection, EncodedCompactBlockRangeRequest};
 
 use crate::block_methods::{
@@ -398,6 +398,7 @@ pub struct CompactBlocksGrpcAdapter {
     slot: CanonicalReaderSlot,
     block_methods: BlockMethods,
     ping: LightwalletdPing,
+    response_compression: ResponseCompression,
 }
 
 impl CompactBlocksGrpcAdapter {
@@ -409,6 +410,7 @@ impl CompactBlocksGrpcAdapter {
             slot,
             block_methods: BlockMethods::default(),
             ping: LightwalletdPing::default(),
+            response_compression: ResponseCompression::DISABLED,
         }
     }
 
@@ -478,22 +480,37 @@ impl CompactBlocksGrpcAdapter {
         self
     }
 
+    /// Lets this adapter's server send `response_compression`'s encodings to
+    /// clients that accept them.
+    ///
+    /// The default, [`ResponseCompression::DISABLED`], sends every response
+    /// uncompressed, so `GetBlockRange` keeps its direct encoded body when a
+    /// client advertises `gzip` or `zstd`. Compression costs server CPU on
+    /// every response message.
+    #[must_use]
+    pub const fn with_response_compression(
+        mut self,
+        response_compression: ResponseCompression,
+    ) -> Self {
+        self.response_compression = response_compression;
+        self
+    }
+
     /// Wraps this adapter in the generated tonic server type, behind the
     /// pre-decode bounds of [`COMPACT_TX_STREAMER_FIELD_LIMITS`].
     #[must_use]
     pub fn into_server(
         self,
     ) -> RepeatedFieldGuard<compact_tx_streamer_server::CompactTxStreamerServer<Self>> {
-        RepeatedFieldGuard::new(
+        let response_compression = self.response_compression;
+        let server = response_compression.encodings().fold(
             compact_tx_streamer_server::CompactTxStreamerServer::new(self)
                 .accept_compressed(CompressionEncoding::Gzip)
                 .accept_compressed(CompressionEncoding::Zstd)
-                .send_compressed(CompressionEncoding::Gzip)
-                .send_compressed(CompressionEncoding::Zstd)
                 .max_decoding_message_size(zinder_runtime::MAX_DECODING_MESSAGE_BYTES),
-            COMPACT_TX_STREAMER_FIELD_LIMITS,
-        )
-        .with_request_compression()
+            compact_tx_streamer_server::CompactTxStreamerServer::send_compressed,
+        );
+        RepeatedFieldGuard::new(server, COMPACT_TX_STREAMER_FIELD_LIMITS).with_request_compression()
     }
 }
 

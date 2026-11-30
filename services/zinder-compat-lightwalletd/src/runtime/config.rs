@@ -19,8 +19,8 @@ use zinder_runtime::{
     ConfigLoader, DEFAULT_ALLOW_PUBLIC_BIND, DeploymentProfile, DeploymentSection,
     GrpcProxyProtocol, GrpcRangeAdmission, IngestControlSection, NetworkSection, OpsSection,
     PublicGrpcTls, RedactedCidrs, ResolvedCanonicalSecondaryStorage, ResolvedIngestControlReader,
-    RuntimeService, SecuritySection, StorageSection, WalletSection, ZinderConfig,
-    derive_canonical_path, derive_canonical_secondary_path, derive_wallet_path,
+    ResponseCompression, RuntimeService, SecuritySection, StorageSection, WalletSection,
+    ZinderConfig, derive_canonical_path, derive_canonical_secondary_path, derive_wallet_path,
     derive_wallet_secondary_path, guard_optional_serving_bind, guard_public_grpc_bind,
     parse_socket_addr, require_field, resolve_allow_public_bind,
     resolve_canonical_secondary_storage, resolve_ingest_control_reader, resolve_ops_listen_addr,
@@ -67,6 +67,8 @@ pub struct LightwalletdConfig {
     pub tls: Option<PublicGrpcTls>,
     /// Allowed browser CORS origins for gRPC-Web, or empty to disable HTTP/1.1 browser transport.
     pub browser_origins: BrowserOrigins,
+    /// Response encodings the gRPC listener may send. Disabled by default.
+    pub response_compression: ResponseCompression,
     /// Operational HTTP endpoint address, or `None` when disabled.
     pub ops_listen_addr: Option<SocketAddr>,
     /// Optional trace export settings.
@@ -349,6 +351,7 @@ fn build_compat_section(config: &LightwalletdConfig) -> CompatSection {
         listen_addr: Some(config.listen_addr.to_string()),
         tls: config.tls.as_ref().map(PublicGrpcTls::identity_section),
         browser_origins: config.browser_origins.clone(),
+        response_compression: config.response_compression,
         reorg_window_blocks: Some(config.canonical_reorg_policy.reorg_window_blocks()),
         pair_convergence_attempts: Some(config.pair_convergence_attempts.get()),
         max_concurrent_block_range_streams: Some(config.max_concurrent_block_range_streams.get()),
@@ -544,6 +547,7 @@ pub fn resolve_lightwalletd_config_from_raw(
         listen_addr,
         tls,
         browser_origins,
+        response_compression: config.compat.response_compression,
         ops_listen_addr,
         observability: config.observability,
         allow_public_bind,

@@ -391,7 +391,8 @@ async fn serve_query(
     );
     let grpc_adapter = WalletQueryGrpcAdapter::new(query, endpoint_metadata)
         .with_traffic_readiness(readiness.clone())
-        .with_shutdown(cancel.clone());
+        .with_shutdown(cancel.clone())
+        .with_response_compression(query_config.response_compression);
 
     // Health and serving-pair refresh observe the same ingest control plane, so
     // they intentionally share one configured freshness cadence.

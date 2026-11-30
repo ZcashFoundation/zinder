@@ -248,7 +248,10 @@ async fn read_web_messages<M: Message + Default>(
     bail!("response has no terminal gRPC status frame")
 }
 
-async fn assert_wallet_browser_compression(listener: &NativeListener) -> Result<()> {
+async fn assert_wallet_browser_compression(
+    listener: &NativeListener,
+    expected_encoding: Option<&str>,
+) -> Result<()> {
     let http = Client::builder()
         .http1_only()
         .timeout(WAIT)
@@ -271,7 +274,14 @@ async fn assert_wallet_browser_compression(listener: &NativeListener) -> Result<
             .split(',')
             .any(|name| name.trim() == "grpc-encoding")
     );
-    assert_eq!(response.headers()["grpc-encoding"], "gzip");
+    assert_eq!(
+        response
+            .headers()
+            .get("grpc-encoding")
+            .map(header::HeaderValue::to_str)
+            .transpose()?,
+        expected_encoding
+    );
     let messages = read_web_messages::<wallet::ServerInfoResponse>(response, BINARY).await?;
     assert_eq!(messages.len(), 1);
     assert!(messages[0].info.is_some());
@@ -446,15 +456,23 @@ impl WalletFixture {
     async fn start(
         &self,
         browser_enabled: bool,
+        response_compression: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<(NativeListener, JoinHandle<Result<(), QueryConfigError>>)> {
+        let browser_origins = browser_enabled.then(|| {
+            (
+                "ZINDER_QUERY__BROWSER_ORIGINS".to_owned(),
+                ALLOWED_ORIGIN.to_owned(),
+            )
+        });
+        let response_compression = response_compression.map(|encodings| {
+            (
+                "ZINDER_QUERY__RESPONSE_COMPRESSION".to_owned(),
+                encodings.to_owned(),
+            )
+        });
         self.start_with_env(
-            browser_enabled.then(|| {
-                (
-                    "ZINDER_QUERY__BROWSER_ORIGINS".to_owned(),
-                    ALLOWED_ORIGIN.to_owned(),
-                )
-            }),
+            browser_origins.into_iter().chain(response_compression),
             cancel,
         )
         .await
@@ -516,15 +534,21 @@ impl Drop for WalletFixture {
 async fn wallet_query_serves_browser_unary_and_streaming_when_configured() -> Result<()> {
     let wallet = WalletFixture::new(&ChainFixture::new(NETWORK).extend_blocks(2)).await?;
     let http = Client::builder().http1_only().timeout(WAIT).build()?;
-    for browser_enabled in [false, true] {
+    for (browser_enabled, response_compression, expected_encoding) in [
+        (false, None, None),
+        (true, None, None),
+        (true, Some("gzip,zstd"), Some("gzip")),
+    ] {
         let cancel = CancellationToken::new();
         let _cancel_on_drop = cancel.clone().drop_guard();
-        let (listener, task) = wallet.start(browser_enabled, &cancel).await?;
+        let (listener, task) = wallet
+            .start(browser_enabled, response_compression, &cancel)
+            .await?;
         let mut native = WalletQueryClient::connect(format!("http://{}", listener.addr)).await?;
         native.server_info(wallet::ServerInfoRequest {}).await?;
         if browser_enabled {
             wallet_browser_calls(&listener, &http).await?;
-            assert_wallet_browser_compression(&listener).await?;
+            assert_wallet_browser_compression(&listener, expected_encoding).await?;
         } else {
             assert_native_only(&listener, &http).await?;
         }
@@ -618,7 +642,7 @@ async fn explorer_query_serves_authenticated_browser_calls_when_configured() -> 
     let (_tail_dir, _views) = prepare_materialized_views(canonical_path)?;
     let wallet_cancel = CancellationToken::new();
     let _cancel_wallet_on_drop = wallet_cancel.clone().drop_guard();
-    let (wallet_listener, wallet_task) = wallet.start(false, &wallet_cancel).await?;
+    let (wallet_listener, wallet_task) = wallet.start(false, None, &wallet_cancel).await?;
     let http = Client::builder().http1_only().timeout(WAIT).build()?;
     for browser_enabled in [false, true] {
         std::fs::write(
