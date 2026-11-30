@@ -1,0 +1,7 @@
+kind: added
+body: Lightwalletd compact blocks now include exact transaction fees for newly indexed transactions without transparent inputs when the amount fits the protocol field. Existing stores can keep serving, and reindexing populates eligible historical fees.
+time: 2026-11-30T10:51:47.39864149Z
+custom:
+    Bump: minor
+    PR: "926"
+    Upgrade: compatible
