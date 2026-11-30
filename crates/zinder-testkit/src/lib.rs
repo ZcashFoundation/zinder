@@ -19,6 +19,9 @@
 //!   so a parent test can reopen the store and assert crash recovery.
 //! - [`TransparentTestKey`] signs transparent and shielding spends of a fixed
 //!   test seed's outputs, and [`OrchardTestKey`] receives their shielded notes.
+//! - [`TappedConnection`] wraps a client's byte stream and tallies the `PING`
+//!   acknowledgements and `GOAWAY` frames the server sends, so a test can show
+//!   what a server did with a client's keepalive pings.
 //! - [`PublicListenerProbe`] checks a public wallet listener's gRPC health
 //!   against its runtime's `/readyz` and lists the services reflection
 //!   describes.
@@ -47,6 +50,7 @@ pub mod canonical_writer_fixture;
 pub mod chain_fixture;
 pub mod commitment_tree_fixtures;
 pub mod grpc_web;
+pub mod http2_frame_tap;
 pub mod ingest_control_fixture;
 pub mod json_rpc_test_server;
 pub mod live;
@@ -76,6 +80,7 @@ pub use commitment_tree_fixtures::{
     FIXTURE_NOTE_COMMITMENT, completed_sapling_subtree_frontier, completed_subtree_frontier,
     frontier_from_note_commitments, frontier_of_size, one_leaf_frontier, one_leaf_sapling_frontier,
 };
+pub use http2_frame_tap::{ServerFrameTally, TappedConnection};
 pub use ingest_control_fixture::{IngestControlFixture, IngestControlFixtureService};
 pub use json_rpc_test_server::{
     BatchResponseShape, JsonRpcRequest, JsonRpcStub, JsonRpcStubBuilder, JsonRpcTestServer,

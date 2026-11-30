@@ -46,6 +46,12 @@ test-group = "rocksdb-tip-replay"
 slow-timeout = { period = "30s", terminate-after = 6 }
 
 [[profile.default.overrides]]
+# The client keepalive ping tests send 300 pings 100 ms apart, so each runs for
+# about 30s by design. The 90s kill window leaves room on loaded runners.
+filter = "package(=zinder-runtime) & test(/^integration::public_grpc_server::client_pings_/)"
+slow-timeout = { period = "30s", terminate-after = 3 }
+
+[[profile.default.overrides]]
 # The slot-cap test holds 100 paused range streams, then drains 100 more. Each
 # release wait allows 20s on loaded hosted runners, so the kill window must
 # exceed the two waits together.
