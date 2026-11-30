@@ -65,5 +65,6 @@ Zinder keeps shipped behavior, active engineering work, and decided future archi
 
 ### Decided and planned (not implemented or certified)
 
+- **Serving behind a third-party Oblivious HTTP gateway ([ADR-0025](adrs/0025-oblivious-http-gateway-boundary.md)):** `zinder-compat-lightwalletd` as the backend of a lightwalletd-gRPC OHTTP gateway such as `zodl-ohttp`, which ZODL wallets use by default. The backend profile and its qualification are pending.
 - **`postgres` stateless horizontal topology ([ADR-0004](adrs/0004-storage-and-deployment-topologies.md)):** Stateless, independently replaceable Zinder readers backed by a managed PostgreSQL database for hosted fleets. Build work is gated on passing ADR-0004's Mainnet benchmark thresholds first; the current PostgreSQL bench arm is diagnostic only.
 - **Resumable initial construction:** Checkpointing from-genesis build progress so an interrupted first sync resumes instead of restarting from height 1.
