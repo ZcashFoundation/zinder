@@ -1,7 +1,0 @@
-kind: fixed
-body: Wallet-serving GetAddressUtxosStream requests with maxEntries set to 0 now stream the full transparent UTXO set, including sets larger than the unary reply limits.
-time: 2026-11-30T09:04:07.27218899Z
-custom:
-    Bump: patch
-    PR: "909"
-    Upgrade: compatible

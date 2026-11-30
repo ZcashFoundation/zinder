@@ -1,7 +1,0 @@
-kind: fixed
-body: Lightwalletd GetTransaction waits briefly for a lagging reader to catch up. Wallets receive the mined height or a confirmed absence when the reader catches up, and a retryable UNAVAILABLE when the chain epochs still differ.
-time: 2026-11-30T09:10:01.102681023Z
-custom:
-    Bump: patch
-    PR: "911"
-    Upgrade: compatible

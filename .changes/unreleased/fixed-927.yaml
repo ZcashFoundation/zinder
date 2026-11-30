@@ -1,7 +1,0 @@
-kind: fixed
-body: Readers no longer read each settled segment's index from disk the first time they touch it when the writer's memory limit is smaller than the settled-segment corpus, a slowdown since v0.29.0 that made the first cold GetBlock about three times slower. The writer's startup checks still release segment payload pages but keep the segment indexes, about 0.5 GB on Mainnet, in the page cache.
-time: 2026-11-30T12:35:58.838901289Z
-custom:
-    Bump: patch
-    PR: "927"
-    Upgrade: compatible

@@ -8,6 +8,38 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [0.32.0] - 2026-11-30
+
+**Upgrade class:** `compatible` — Reversible by redeploying the previous release against the same store and schema.
+
+### Added
+
+- The lightwalletd-compatible listener accepts `compat.range_admission.trusted_aggregator_cidrs`, a CIDR allowlist of trusted aggregators such as an Oblivious HTTP gateway. Their block-range calls skip the per-client limit and count only against process-wide limits, so a gateway that pools its connections keeps every wallet's range streams. Zinder matches the connection's address, redacts the allowlist in effective configuration, and refuses it with built-in TLS or `trust_proxy_client_address`. The new Serve wallets behind an Oblivious HTTP gateway runbook and `deploy/profiles/ohttp-gateway.env` describe running Zinder behind `zodl-ohttp`. ([#921](https://github.com/ZcashFoundation/zinder/pull/921))
+- Lightwalletd compact blocks now include exact transaction fees for newly indexed transactions without transparent inputs when the amount fits the protocol field. Existing stores can keep serving, and reindexing populates eligible historical fees. ([#926](https://github.com/ZcashFoundation/zinder/pull/926))
+
+### Changed
+
+- Public endpoint guidance now recommends connection-keyed wallet quotas and proxy connection-rate limits that account for Tor exits, onion loopback forwarding, per-poll TLS handshakes, and parallel range sync. Operators who cap concurrent connections should allow at least 17 per syncing wallet. ([#903](https://github.com/ZcashFoundation/zinder/pull/903))
+- A projector configuration that still sets `storage.canonical_path`, `storage.canonical_secondary_path`, or the matching `ZINDER_STORAGE__CANONICAL_PATH` and `ZINDER_STORAGE__CANONICAL_SECONDARY_PATH` variables now fails with an error that names the replacement, `storage.path` or `storage.secondary_path`. Upgrading from v0.28.x or earlier still requires this rename; see the Renamed keys section of the configuration reference. ([#835](https://github.com/ZcashFoundation/zinder/pull/835))
+- Public gRPC listeners now send uncompressed responses by default, even to clients that advertise `gzip` or `zstd`. Since v0.29.0, a client that advertised `gzip`, as Python grpcio does on every channel, made `zinder-compat-lightwalletd` compress every block of `GetBlockRange`, costing about 40 times the reader CPU of an uncompressed stream. To compress responses, set `query.response_compression`, `compat.response_compression`, or `explorer.response_compression` (`ZINDER_<SECTION>__RESPONSE_COMPRESSION`) to `zstd`, `gzip`, or both; `zstd` alone avoids compressing for clients that only advertise `gzip`. Listeners still accept compressed requests. ([#836](https://github.com/ZcashFoundation/zinder/pull/836))
+- The deployment guide now states which serving mode, history start, retention, and readiness signal each wallet needs before you advertise a public endpoint, including ZODL, Slipstream, Vizor, Zingo, Edge, Zkool, and Zallet. It also corrects Step 1, which said presets accept a checkpoint override; presets reject it. ([#901](https://github.com/ZcashFoundation/zinder/pull/901))
+- The wallet endpoint runbooks now explain certificate trust, the HTTPS port required for zingolib private sends, certificate renewal for pinned names, and wallet-specific Tor transport requirements. ([#904](https://github.com/ZcashFoundation/zinder/pull/904))
+- Deployments that run more than one compatibility reader behind one hostname must now route each wallet connection to one reader, with a connection-level (L4) balancer or a hash of the client address, instead of balancing requests round robin. Per-request balancing let a wallet's tip step back and could fail the ZODL Android branch check at a network upgrade's activation block; see Route each wallet connection to one reader in the service-operations guide, which also covers several readers behind the ZODL OHTTP gateway. ([#907](https://github.com/ZcashFoundation/zinder/pull/907))
+- The public gRPC listeners now document and test that they answer client HTTP/2 keepalive pings at any rate, while streams are open and while a connection is idle, and set no minimum ping interval. If a reverse proxy terminates HTTP/2 in front of Zinder, its ping policy must allow a client ping every 15 seconds in both states, or it ends the connection with `GOAWAY` and drops every stream on it. Listener behavior is unchanged. ([#918](https://github.com/ZcashFoundation/zinder/pull/918))
+- Zingo and Edge deployments need indexer gRPC on the primary node and every failover node. Set `node.indexer_grpc_addr` and each `node_fallbacks.N.indexer_grpc_addr` on ingest. ([#919](https://github.com/ZcashFoundation/zinder/pull/919))
+
+### Fixed
+
+- Readers whose memory limit is smaller than the settled-segment corpus, including the default Compose readers on Mainnet since v0.29.0, keep the pages of the ranges they serve in the page cache again, so repeated range requests no longer read from disk each time. Only one-pass scans, such as cold verification and canonical replay during construction and catch-up, still release the pages they read. ([#837](https://github.com/ZcashFoundation/zinder/pull/837))
+- The lightwalletd listener now admits up to 16 open block-range calls per client by default, including calls waiting to start. This gives wallets room to prefetch on one connection or restore over parallel connections that share an IP-based quota. ([#906](https://github.com/ZcashFoundation/zinder/pull/906))
+- Lightwalletd unary calls have a nine-second response budget and honor shorter client deadlines with retryable UNAVAILABLE responses. Forwarded reads wait for a slot for eight seconds by default, and GetTransaction waits up to eight seconds for a mempool lookup. ([#908](https://github.com/ZcashFoundation/zinder/pull/908))
+- Wallet-serving GetAddressUtxosStream requests with maxEntries set to 0 now stream the full transparent UTXO set, including sets larger than the unary reply limits. ([#909](https://github.com/ZcashFoundation/zinder/pull/909))
+- Lightwalletd GetTransaction waits briefly for a lagging reader to catch up. Wallets receive the mined height or a confirmed absence when the reader catches up, and a retryable UNAVAILABLE when the chain epochs still differ. ([#911](https://github.com/ZcashFoundation/zinder/pull/911))
+- Wallet-serving GetSubtreeRoots streams continue across appends after their opening epoch retires when the opening tip stays on the best chain. ([#916](https://github.com/ZcashFoundation/zinder/pull/916))
+- Lightwalletd returns duplicate code -27 when a wallet resubmits a transaction already in the node’s mempool or best chain. The reply preserves the node’s message. ([#924](https://github.com/ZcashFoundation/zinder/pull/924))
+- Readers no longer read each settled segment's index from disk the first time they touch it when the writer's memory limit is smaller than the settled-segment corpus, a slowdown since v0.29.0 that made the first cold GetBlock about three times slower. The writer's startup checks still release segment payload pages but keep the segment indexes, about 0.5 GB on Mainnet, in the page cache. ([#927](https://github.com/ZcashFoundation/zinder/pull/927))
+
+
 ## [0.31.0] - 2026-11-29
 
 **Upgrade class:** `projection-layout` — Requires a fresh rebuild of the affected projection; see release entries below for affected projections and rollback steps.
