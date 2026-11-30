@@ -40,8 +40,8 @@ use zinder_proto::compat::lightwalletd::{self, EncodedBlock, compact_tx_streamer
 use zinder_proto::v1::wallet::{self as wallet_proto, address_lookup};
 use zinder_query::{
     ArtifactKey, MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES, PendingTransaction, QueryError,
-    StorageReadError, SubtreeRoots, TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE, TransactionsInOrder,
-    TransparentAddressTxIdsInRangeRequest, TransparentAddressUnspentOutputs,
+    StorageReadError, SubtreeRoots, TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE, TransactionStatus,
+    TransactionsInOrder, TransparentAddressTxIdsInRangeRequest, TransparentAddressUnspentOutputs,
     TransparentAddressUnspentOutputsRequest, TreeState, WalletQueryApi, WalletServingQuery,
     address_lookup_to_script_hash, status_from_query_error,
 };
@@ -456,13 +456,16 @@ impl<QueryApi: Sync> LightwalletdGrpcAdapter<QueryApi> {
         Err(miss.after_mempool_miss(writer_epoch))
     }
 
-    async fn recover_transaction<Reads: CompactBlockReads>(
+    async fn recover_transaction<Reads: CompactBlockReads, Reread>(
         &self,
         reads: &Reads,
         writer_epoch: ChainEpochId,
         request_deadline: TokioInstant,
-        reread: impl Future<Output = Result<CanonicalTransactionRead, Status>>,
-    ) -> Result<Option<CanonicalTransactionRead>, Status> {
+        reread: impl FnOnce(TokioInstant) -> Reread,
+    ) -> Result<Option<CanonicalTransactionRead>, Status>
+    where
+        Reread: Future<Output = Result<Option<CanonicalTransactionRead>, Status>>,
+    {
         let max_wait = self
             .block_methods
             .tip_wait()
@@ -473,19 +476,17 @@ impl<QueryApi: Sync> LightwalletdGrpcAdapter<QueryApi> {
             return Ok(None);
         }
         let deadline = (now + max_wait).min(request_deadline);
-        timeout_at(deadline, async {
-            if !self
-                .block_methods
+        let publication = timeout_at(
+            deadline,
+            self.block_methods
                 .tip_wait()
-                .await_epoch(reads, writer_epoch)
-                .await?
-            {
-                return Ok(None);
-            }
-            reread.await.map(Some)
-        })
-        .await
-        .unwrap_or(Ok(None))
+                .await_epoch(reads, writer_epoch),
+        )
+        .await;
+        if !publication.unwrap_or(Ok(false))? {
+            return Ok(None);
+        }
+        reread(deadline).await
     }
 
     async fn mempool_transactions(
@@ -1320,14 +1321,16 @@ where
         }
         let transaction_id = decode_internal_transaction_id(&filter.hash)
             .map_err(|error| wire_decode_error_to_status(&error))?;
-        let canonical_miss =
-            match wallet_canonical_transaction(&self.query_api, transaction_id, at_epoch_id).await?
-            {
-                CanonicalTransactionRead::Found(transaction) => {
-                    return Ok(Response::new(transaction));
-                }
-                CanonicalTransactionRead::Missing(miss) => miss,
-            };
+        let lookup = self
+            .query_api
+            .transaction(transaction_id, Some(at_epoch_id))
+            .await;
+        let canonical_miss = match wallet_canonical_transaction(lookup, at_epoch_id)? {
+            CanonicalTransactionRead::Found(transaction) => {
+                return Ok(Response::new(transaction));
+            }
+            CanonicalTransactionRead::Missing(miss) => miss,
+        };
 
         // A store without transaction bodies verifies its forwarding node
         // against the captured tip before the mempool answers or an absence
@@ -1337,10 +1340,40 @@ where
             .await
             .map_err(|error| forwarded_read_status(&error))?;
         self.pending_transaction(transaction_id, canonical_miss, deadline, |writer_epoch| {
-            self.recover_transaction(&self.query_api, writer_epoch, deadline, async {
-                let epoch = self.query_api.capture_view().await?;
-                wallet_canonical_transaction(&self.query_api, transaction_id, epoch.id).await
-            })
+            self.recover_transaction(
+                &self.query_api,
+                writer_epoch,
+                deadline,
+                |deadline| async move {
+                    let Ok(epoch) = timeout_at(deadline, self.query_api.capture_view()).await
+                    else {
+                        return Ok(None);
+                    };
+                    let at_epoch_id = epoch?.id;
+                    let Some(lookup) = self
+                        .query_api
+                        .transaction_before(transaction_id, at_epoch_id, deadline)
+                        .await
+                        .transpose()
+                    else {
+                        return Ok(None);
+                    };
+                    let read = wallet_canonical_transaction(lookup, at_epoch_id)?;
+                    if matches!(
+                        read,
+                        CanonicalTransactionRead::Missing(
+                            CanonicalTransactionMiss::NotInChain { .. }
+                        )
+                    ) {
+                        verify_transaction_miss_before(
+                            deadline,
+                            self.query_api.verify_forwarding_node(Some(at_epoch_id)),
+                        )
+                        .await?;
+                    }
+                    Ok(Some(read))
+                },
+            )
         })
         .await
         .map(Response::new)
@@ -2417,6 +2450,21 @@ fn tree_state_status(error: &QueryError) -> Status {
 /// full block-range or tree-state rebuild limit is, so a wallet retries every
 /// admission limit the same way. Native `WalletQuery` keeps
 /// `RESOURCE_EXHAUSTED` with its typed reason.
+async fn verify_transaction_miss_before<T>(
+    deadline: TokioInstant,
+    verify: impl Future<Output = Result<T, QueryError>>,
+) -> Result<(), Status> {
+    timeout_at(deadline, verify)
+        .await
+        .map_err(|_| {
+            RetryPushback::Backoff.apply(Status::unavailable(
+                "verifying the forwarding node against the served tip timed out",
+            ))
+        })?
+        .map(|_| ())
+        .map_err(|error| forwarded_read_status(&error))
+}
+
 fn forwarded_read_status(error: &QueryError) -> Status {
     if matches!(error, QueryError::ForwardedReadLimitReached { .. }) {
         return RetryPushback::Backoff.apply(Status::unavailable(error.to_string()));
@@ -2984,12 +3032,10 @@ enum CanonicalTransactionRead {
     Missing(CanonicalTransactionMiss),
 }
 
-async fn wallet_canonical_transaction(
-    query: &impl WalletQueryApi,
-    transaction_id: TransactionId,
+fn wallet_canonical_transaction(
+    lookup: Result<TransactionStatus, QueryError>,
     at_epoch_id: ChainEpochId,
 ) -> Result<CanonicalTransactionRead, Status> {
-    let lookup = query.transaction(transaction_id, Some(at_epoch_id)).await;
     #[allow(
         clippy::wildcard_enum_match_arm,
         reason = "TxStatus is non-exhaustive; future statuses fall back to the mempool like NotFound."

@@ -24,20 +24,29 @@ use prost::Message;
 use tokio::net::TcpListener;
 use tokio_stream::{Stream, StreamExt as _};
 use tonic::{Code, Request, Status, codegen::Bytes};
+use tonic_types::StatusExt as _;
 use zinder_compat_lightwalletd::{
     CanonicalReaderSlot, CompactBlocksGrpcAdapter, DEFAULT_TIP_WAIT_MAX_BLOCKS,
-    DEFAULT_TIP_WAIT_MAX_WAITERS, LightwalletdGrpcAdapter, NodeBackedLightWallet, TipWait,
+    DEFAULT_TIP_WAIT_MAX_WAITERS, IngestControlMempoolSurface, LightwalletdGrpcAdapter,
+    NodeBackedLightWallet, TipWait,
 };
-use zinder_core::{BlockHeight, Network};
+use zinder_core::{
+    BlockHeight, Network, TransactionId,
+    wire::{encode_internal_transaction_id, encode_rpc_block_hash_hex},
+};
 use zinder_proto::compat::lightwalletd::{self, compact_tx_streamer_server::CompactTxStreamer};
+use zinder_proto::wire::TransactionAbsence;
 use zinder_query::{
-    DEFAULT_TREE_STATE_REPLAY_WAIT, DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT,
+    CanonicalReader as _, DEFAULT_TREE_STATE_REPLAY_WAIT,
+    DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT, ForwardedReadLimit, OrderedBroadcaster,
     RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingQuery,
     WalletServingReadPair,
 };
 use zinder_source::{NodeAuth, ZebraJsonRpcSource};
+use zinder_store::RawBlobRetention;
 use zinder_testkit::{
-    CanonicalBaseline, CanonicalWriterFixture, ChainFixture, WalletServingStoreFixture,
+    CanonicalBaseline, CanonicalWriterFixture, ChainFixture, FixtureTransactionRows,
+    IngestControlFixture, RpcReply, WalletServingStoreFixture, method,
     sample_regtest_upgrade_activations,
 };
 
@@ -714,4 +723,198 @@ async fn get_block_with_deadline(
     }
     let trailers = response.into_body().collect().await?.trailers().cloned();
     Ok(trailers.as_ref().and_then(Status::from_header_map))
+}
+
+#[tokio::test]
+async fn a_lean_transaction_recovery_reports_a_body_timeout_after_finding_the_location()
+-> eyre::Result<()> {
+    for status in recover_lean_transaction(true).await? {
+        assert_eq!(status.code(), Code::Unavailable, "{status:?}");
+        assert_eq!(
+            status
+                .get_error_details()
+                .error_info()
+                .map(|detail| detail.reason.as_str()),
+            Some("TRANSACTION_BODY_UNAVAILABLE"),
+        );
+        assert!(
+            status
+                .message()
+                .contains("transaction body from the node timed out"),
+            "{status:?}"
+        );
+        assert!(!status.message().contains("retry with a fresh snapshot"));
+        assert!(status.metadata().contains_key("grpc-retry-pushback-ms"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_lean_transaction_miss_verifies_the_tip_published_during_recovery() -> eyre::Result<()> {
+    for status in recover_lean_transaction(false).await? {
+        assert_eq!(status.code(), Code::Unavailable, "{status:?}");
+        assert!(
+            status
+                .message()
+                .contains("another block at the served tip height"),
+            "{status:?}"
+        );
+    }
+    Ok(())
+}
+
+async fn recover_lean_transaction(mined: bool) -> eyre::Result<[Status; 2]> {
+    let id = TransactionId::from_bytes([0x72; 32]);
+    let schedule = crate::common::verified_node::one_upgrade_per_height()?;
+    let mut chain = ChainFixture::new(Network::ZcashRegtest)
+        .extend_blocks(2)
+        .with_raw_blob_retention(RawBlobRetention::None);
+    let second = chain
+        .block_at(BlockHeight::new(2))
+        .ok_or_else(|| eyre!("missing mining block"))?;
+    if mined {
+        let rows = FixtureTransactionRows::coinbase(id, second.height, second.hash, vec![0x55]);
+        chain = chain.with_transaction_rows(rows);
+    }
+    let mut writer = CanonicalWriterFixture::publish(
+        &CanonicalBaseline::new(&chain).through(BlockHeight::new(1)),
+        &schedule,
+    )?;
+    let lagged = Generation::admit(&mut writer)?;
+    writer.append_live_block(&chain)?;
+    let current = Generation::admit(&mut writer)?;
+    let lagged_tip = lagged.canonical.chain_epoch().visible_tip_hash;
+    let writer_epoch = current.canonical.chain_epoch();
+    let node = lean_recovery_node(&schedule, lagged_tip)?;
+    let source = ZebraJsonRpcSource::new(
+        Network::ZcashRegtest,
+        node.url(),
+        NodeAuth::None,
+        Duration::from_secs(3),
+    )?;
+    let control = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
+    control.set_mempool_transaction_error(Some(
+        TransactionAbsence::at_epoch(writer_epoch, true).into_status("not in the mempool"),
+    ));
+    let mempool = Arc::new(IngestControlMempoolSurface::new(
+        control.endpoint().to_owned(),
+    ));
+    let wallet_query = |generation: &Generation| -> eyre::Result<_> {
+        Ok(generation
+            .wallet_query()?
+            .with_node_broadcast(Some(OrderedBroadcaster::new(source.clone(), [])))
+            .with_verified_cold_transactions(ForwardedReadLimit::default()))
+    };
+    let publisher = PublishedQuery::new(wallet_query(&lagged)?);
+    let current_wallet = wallet_query(&current)?;
+    let wallet = LightwalletdGrpcAdapter::new(publisher.clone())
+        .with_mempool_surface(mempool.clone())
+        .with_tip_wait(transaction_tip_wait());
+    let slot = CanonicalReaderSlot::new(lagged.canonical.clone());
+    let light_wallet = LightwalletdGrpcAdapter::for_light_wallet(
+        slot.clone(),
+        source,
+        DEFAULT_TREE_STATE_REPLAY_WAIT,
+        DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT,
+        ForwardedReadLimit::default(),
+    )
+    .with_mempool_surface(mempool)
+    .with_tip_wait(transaction_tip_wait());
+
+    let statuses = recover_after_lean_publication(&wallet, &light_wallet, id, || {
+        publisher.publish(current_wallet);
+        drop(slot.publish(current.canonical.clone()));
+    })
+    .await?;
+    if mined {
+        assert_eq!(node.requests_for("getrawtransaction")?.len(), 2);
+    } else {
+        let checks = node.requests_for("getblockhash")?;
+        assert_eq!(
+            checks
+                .iter()
+                .filter(|check| check.params == serde_json::json!([2]))
+                .count(),
+            2
+        );
+    }
+    control.shutdown().await?;
+    Ok(statuses)
+}
+
+fn lean_recovery_node(
+    schedule: &zinder_core::NetworkUpgradeActivations,
+    lagged_tip: zinder_core::BlockHash,
+) -> eyre::Result<zinder_testkit::JsonRpcTestServer> {
+    let hash_at_lagged_tip = encode_rpc_block_hash_hex(lagged_tip);
+    crate::common::verified_node::verifiable_node(
+        schedule,
+        lagged_tip,
+        [
+            method("getblockhash").reply_with(move |params| {
+                if params == &serde_json::json!([1]) {
+                    RpcReply::result(serde_json::json!(hash_at_lagged_tip))
+                } else {
+                    RpcReply::result(serde_json::json!("ff".repeat(32)))
+                }
+            }),
+            method("getrawtransaction").reply_with(|_| {
+                RpcReply::delayed(Duration::from_secs(2), RpcReply::error("stalled test body"))
+            }),
+        ],
+    )
+}
+
+fn transaction_tip_wait() -> TipWait {
+    TipWait::new(
+        Duration::from_secs(3),
+        DEFAULT_TIP_WAIT_MAX_BLOCKS,
+        DEFAULT_TIP_WAIT_MAX_WAITERS,
+    )
+}
+
+async fn recover_after_lean_publication(
+    wallet: &impl CompactTxStreamer,
+    light_wallet: &impl CompactTxStreamer,
+    id: TransactionId,
+    publish: impl FnOnce() + Send,
+) -> eyre::Result<[Status; 2]> {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let metrics = recorder.handle();
+    let request = || {
+        let mut request = Request::new(lightwalletd::TxFilter {
+            hash: encode_internal_transaction_id(id).to_vec(),
+            ..lightwalletd::TxFilter::default()
+        });
+        request.set_timeout(Duration::from_secs(1));
+        request
+    };
+    let lookups = async {
+        tokio::join!(
+            wallet.get_transaction(request()),
+            light_wallet.get_transaction(request()),
+        )
+    };
+    tokio::pin!(lookups);
+    let lookups = std::future::poll_fn(|context| {
+        metrics::with_local_recorder(&recorder, || lookups.as_mut().poll(context))
+    });
+    tokio::pin!(lookups);
+    tokio::select! {
+        replies = &mut lookups => return Err(eyre!("lookups completed before publication: {replies:?}")),
+        seen = tokio::time::timeout(Duration::from_secs(2), async {
+            while !metrics.render().contains("zinder_compat_tip_waiters 2\n") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }) => seen?,
+    }
+    publish();
+    let (wallet_reply, light_wallet_reply) = lookups.await;
+    assert!(
+        !metrics
+            .render()
+            .contains("zinder_compat_get_transaction_epoch_miss_total")
+    );
+    let status = |reply: Result<_, Status>| reply.err().ok_or_else(|| eyre!("expected a refusal"));
+    Ok([status(wallet_reply)?, status(light_wallet_reply)?])
 }
