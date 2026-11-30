@@ -810,7 +810,7 @@ where
         client_address: ClientAddressSource::Connection,
         tls: None,
         proxy_protocol: zinder_runtime::GrpcProxyProtocol::default(),
-        range_admission: zinder_runtime::GrpcRangeAdmission::default(),
+        range_admission: zinder_runtime::RangeAdmissionPolicy::default(),
     };
     let task = tokio::spawn(serve_listener(
         runtime, service, incoming, &listener, &readiness,
