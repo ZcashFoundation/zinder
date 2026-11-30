@@ -67,6 +67,17 @@ The loader enforces these rules:
 - `RUST_LOG` sets the log filter and has no TOML field. Unset or blank means `info`. A value that does not parse fails startup.
 - Every binary directly accepts both `*_path` and inline (`*_pem`, `bearer_token`) credentials natively, and derives unset canonical/wallet/explorer storage paths from `storage.data_dir` (defaulting to `/var/lib/zinder` when neither `storage.data_dir` nor explicit storage paths are overridden). See [single-volume deployment](../runbooks/deploying-single-volume.md).
 
+### Renamed keys
+
+Zinder v0.29.0 replaced the projector's `storage.canonical_path` and `storage.canonical_secondary_path` with `storage.path` and `storage.secondary_path`, the keys every other runtime already used. The strict loader rejects the old names with `unknown field`, and the error names the replacement. A projector configuration that still sets them fails at startup until you rename them.
+
+| Removed key | Removed environment variable | Replacement | Replacement environment variable |
+| --- | --- | --- | --- |
+| `storage.canonical_path` | `ZINDER_STORAGE__CANONICAL_PATH` | `storage.path` | `ZINDER_STORAGE__PATH` |
+| `storage.canonical_secondary_path` | `ZINDER_STORAGE__CANONICAL_SECONDARY_PATH` | `storage.secondary_path` | `ZINDER_STORAGE__SECONDARY_PATH` |
+
+The values keep their meaning, so you rename the key and leave the path alone. The `--canonical-path` and `--canonical-secondary-path` flags on `zinder-projector` are unchanged.
+
 [ADR-0021](../adrs/0021-shared-configuration-sections.md) records why sections such as `[node]`, `[ops]`, and `[security]` are shared by every runtime.
 
 ## Sections by runtime
