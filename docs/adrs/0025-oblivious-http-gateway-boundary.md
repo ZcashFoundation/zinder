@@ -162,7 +162,7 @@ The `zodl-ohttp` citations are to
   chunks as it arrives
   ([`gateway/src/chunked_stream.rs`](https://github.com/zodl-inc/zodl-ohttp/blob/ecf9134b2db8178837fa82f246833d2191b82219/gateway/src/chunked_stream.rs#L17-L32),
   [`gateway/src/mempool.rs`](https://github.com/zodl-inc/zodl-ohttp/blob/ecf9134b2db8178837fa82f246833d2191b82219/gateway/src/mempool.rs#L17-L33))
-  and refuses a span above `MAX_BLOCK_RANGE` with grpc-status 3
+  and refuses a span above its `max_block_range` setting with grpc-status 3
   ([`gateway/src/enforcement.rs`](https://github.com/zodl-inc/zodl-ohttp/blob/ecf9134b2db8178837fa82f246833d2191b82219/gateway/src/enforcement.rs#L119-L169)).
   The client refuses sealed responses above 256 MiB
   ([`client/src/outer.rs`](https://github.com/zodl-inc/zodl-ohttp/blob/ecf9134b2db8178837fa82f246833d2191b82219/client/src/outer.rs#L31-L35)).
