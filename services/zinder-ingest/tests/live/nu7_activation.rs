@@ -16,6 +16,15 @@
 //!    branches, the per-block Sapling, Orchard, and Ironwood tree sizes, the
 //!    tree states, and the subtree roots against the node.
 //!
+//! Throughout, the test reads the `GetStandardFee` fee through both serving
+//! modes below NU7, at the last pre-NU7 block, at the first NU7 block, and
+//! after it. Light-wallet serving forwards one node's `getstandardfee`
+//! answer, so the test reads it from the node source; wallet serving forwards
+//! it through a verified broadcaster over a constructed serving pair. Each
+//! answer must equal the node's own reply at the same tip and match the fee
+//! ZIP 2009 gives for the next block, with one recorded divergence (see
+//! [`zinder_testkit::standard_fee::RegtestStandardFee`]).
+//!
 //! Only the Ironwood tree must hold notes. Zakura's coinbase cannot pay
 //! Sapling or Orchard, so those trees stay empty on its chain;
 //! `scripts/mine-live-regtest.sh` checks that a node with
@@ -43,8 +52,8 @@ use zinder_client::{EndpointBackedIndex as _, RemoteChainIndex, RemoteOpenOption
 use zinder_core::{
     BlockHeight, BroadcastAccepted, BroadcastRejected, BroadcastRejectionReason, ConsensusBranchId,
     MinedTransaction, Network, NetworkUpgradeActivations, RawTransactionBytes, ShieldedProtocol,
-    SubtreeRootIndex, SubtreeRootRange, TransactionBroadcastOutcome, TransactionId, TxStatus,
-    UnixTimestampMillis,
+    StandardFee, SubtreeRootIndex, SubtreeRootRange, TransactionBroadcastOutcome, TransactionId,
+    TxStatus, UnixTimestampMillis,
     wire::{
         decode_rpc_transaction_id_hex, encode_rpc_block_hash_hex, encode_rpc_transaction_id_hex,
     },
@@ -52,6 +61,7 @@ use zinder_core::{
 use zinder_query::{OrderedBroadcaster, TransactionStatus, WalletQueryApi, WalletServingQuery};
 use zinder_source::{TransactionBroadcaster as _, ZebraJsonRpcSource};
 use zinder_testkit::live::{LiveTestEnv, init, optional_env, require_live_for};
+use zinder_testkit::standard_fee::{RegtestStandardFee, classify_regtest_standard_fee};
 use zinder_testkit::{
     P2pkhSpendArgs, TRANSPARENT_BROADCAST_TEST_SEED, TransparentAddress, TransparentTestKey,
     WalletServingStoreFixture, ZIP317_FEE_ONE_IN_ONE_OUT_ZATS, local_network_from_activations,
@@ -101,6 +111,10 @@ async fn funded_spends_cross_nu7_and_version_4_is_rejected_after_it() -> Result<
     }
 
     let source = zebra_source_for_live_env(&env)?;
+    let fee_source = zebra_source_for_live_env(&env)?;
+    let below_nu7 = ServedChain::construct(&env, &activations, tip_before).await?;
+    assert_standard_fee(&env, &fee_source, Some(&below_nu7), nu7_height).await?;
+    drop(below_nu7);
     let test_key = TransparentTestKey::from_seed_with_local_network(
         &TRANSPARENT_BROADCAST_TEST_SEED,
         local_network_from_activations(&activations),
@@ -120,6 +134,18 @@ async fn funded_spends_cross_nu7_and_version_4_is_rejected_after_it() -> Result<
     // the signature commits to the NU6.3 branch that admits version 4.
     let version_4_spend = wallet.sign_version_4_spend(nu7_height).await?;
 
+    // The node prices the next block, so the fee changes between the tip
+    // that precedes the last pre-NU7 block and the tip that precedes NU7.
+    for next_block_height in [nu7_height.value().saturating_sub(1), nu7_height.value()] {
+        let tip = fetch_live_tip_height(&env).await?;
+        let blocks_to_mine = next_block_height
+            .saturating_sub(1)
+            .saturating_sub(tip.value());
+        if blocks_to_mine > 0 {
+            regtest_generate_blocks(&env, blocks_to_mine).await?;
+        }
+        assert_standard_fee(&env, &fee_source, None, nu7_height).await?;
+    }
     let tip = fetch_live_tip_height(&env).await?;
     regtest_generate_blocks(&env, nu7_height.value().saturating_sub(tip.value())).await?;
     let post_nu7 = wallet.broadcast_funded_spend().await?;
@@ -129,6 +155,7 @@ async fn funded_spends_cross_nu7_and_version_4_is_rejected_after_it() -> Result<
 
     let tip = fetch_live_tip_height(&env).await?;
     let served = ServedChain::construct(&env, &activations, tip).await?;
+    assert_standard_fee(&env, &fee_source, Some(&served), nu7_height).await?;
     served
         .assert_mined_below(pre_nu7, nu7_height, NU6_3_BRANCH_ID)
         .await?;
@@ -142,6 +169,64 @@ async fn funded_spends_cross_nu7_and_version_4_is_rejected_after_it() -> Result<
     served.assert_tree_states_match_node(&env, tip).await?;
     served.assert_subtree_roots_match_node(&env).await?;
     Ok(())
+}
+
+/// Reads `GetStandardFee` through both serving modes at the current tip and
+/// checks it against the node and ZIP 2009.
+///
+/// `served` supplies wallet serving. Constructing a serving pair costs a full
+/// canonical build, so the test builds one only below NU7 and after the
+/// crossing, and reads light-wallet serving at every point.
+async fn assert_standard_fee(
+    env: &LiveTestEnv,
+    fee_source: &ZebraJsonRpcSource,
+    served: Option<&ServedChain>,
+    nu7_height: BlockHeight,
+) -> Result<()> {
+    let next_block_height =
+        BlockHeight::new(fetch_live_tip_height(env).await?.value().saturating_add(1));
+    let node_fee = node_standard_fee(env).await?;
+    let mut surfaces = vec![("light-wallet serving", fee_source.standard_fee().await?)];
+    if let Some(served) = served {
+        surfaces.push(("wallet serving", served.wallet_query.standard_fee().await?));
+    }
+    for (surface, fee) in surfaces {
+        assert_eq!(
+            fee,
+            node_fee,
+            "{surface} must report the node's getstandardfee reply for a block at height {}",
+            next_block_height.value()
+        );
+        let classification = classify_regtest_standard_fee(fee, next_block_height, nu7_height)?;
+        tracing::info!(
+            target: "zinder::live",
+            event = match classification {
+                RegtestStandardFee::Zip2009 => "standard_fee_matches_zip_2009",
+                RegtestStandardFee::Revision2BeforeNu7 => "standard_fee_known_divergence",
+            },
+            surface,
+            next_block_height = next_block_height.value(),
+            nu7_height = nu7_height.value(),
+            fee_zat = fee.fee_zat(),
+            estimator_version = fee.estimator_version(),
+            "GetStandardFee"
+        );
+    }
+    Ok(())
+}
+
+/// Reads the node's `getstandardfee` reply directly, without Zinder's source.
+async fn node_standard_fee(env: &LiveTestEnv) -> Result<StandardFee> {
+    let reply = regtest_json_rpc_call(env, "getstandardfee", serde_json::json!([])).await?;
+    let fee_zat = reply["standard_fee"]
+        .as_u64()
+        .ok_or_else(|| eyre!("getstandardfee reply has no integer standard_fee: {reply}"))?;
+    let estimator_version = reply["version"]
+        .as_u64()
+        .map_or(Ok(0), u32::try_from)
+        .map_err(|error| eyre!("getstandardfee version is not a u32: {error}"))?;
+    StandardFee::new(fee_zat, estimator_version)
+        .ok_or_else(|| eyre!("getstandardfee reported a zero fee: {reply}"))
 }
 
 /// Where the test submits transactions.

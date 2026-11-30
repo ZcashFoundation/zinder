@@ -1,18 +1,26 @@
 //! Fixed-fence comparisons against the ordinary wallet-serving process.
+//!
+//! The comparison also holds both serving modes to the node's own
+//! `getstandardfee` reply and to the fee ZIP 2009 gives for the next block.
 
 use std::fmt::Debug;
 
 use eyre::{Result, WrapErr as _, eyre};
 use tonic::{Code, Response, Status, Streaming, transport::Channel};
 use tonic_types::StatusExt as _;
-use zinder_core::Network;
+use zinder_core::{BlockHeight, Network, StandardFee};
 use zinder_proto::compat::lightwalletd::{
     self as rpc, BlockId, BlockRange, ChainSpec, Empty,
     compact_tx_streamer_client::CompactTxStreamerClient,
 };
-use zinder_testkit::live::{init, optional_env, require_live_for};
+use zinder_source::{NodeSource as _, TransactionBroadcaster as _};
+use zinder_testkit::live::{LiveTestEnv, init, optional_env, require_live_for};
+use zinder_testkit::standard_fee::{RegtestStandardFee, classify_regtest_standard_fee};
 
-use super::parity_against_lightwalletd::{open_parity_clients, parity_transparent_address};
+use super::{
+    parity_against_lightwalletd::{open_parity_clients, parity_transparent_address},
+    zingolib::zebra_source,
+};
 
 type Client = CompactTxStreamerClient<Channel>;
 
@@ -20,9 +28,9 @@ type Client = CompactTxStreamerClient<Channel>;
 #[ignore = "live test; see CLAUDE.md §Live Node Tests"]
 async fn methods_match_wallet_serving_at_the_same_fence() -> Result<()> {
     let _guard = init();
-    if require_live_for(&[Network::ZcashRegtest])?.is_none() {
+    let Some(env) = require_live_for(&[Network::ZcashRegtest])? else {
         return Ok(());
-    }
+    };
     let Some(policy) = optional_env("ZINDER_TEST_LIGHT_WALLET_RAW_BLOB_POLICY")? else {
         return Ok(());
     };
@@ -75,6 +83,52 @@ async fn methods_match_wallet_serving_at_the_same_fence() -> Result<()> {
             fee?.into_inner(),
             wallet.get_standard_fee(Empty {}).await?.into_inner()
         );
+        compare_standard_fee(&env, &mut candidate, &mut wallet).await?;
+    }
+    Ok(())
+}
+
+/// Reads `GetStandardFee` from both serving modes through gRPC and holds each
+/// answer to the node's own `getstandardfee` reply and to ZIP 2009.
+///
+/// The qualification chain is mined past NU7, so the next block is priced at
+/// Revision 2 (1,000 zatoshis, estimator version 0) on every certified runtime.
+async fn compare_standard_fee(
+    env: &LiveTestEnv,
+    candidate: &mut Client,
+    wallet: &mut Client,
+) -> Result<()> {
+    let source = zebra_source(env)?;
+    let node_fee = source.standard_fee().await?;
+    let tip = source.tip_id().await?.height;
+    let next_block_height = BlockHeight::new(tip.value().saturating_add(1));
+    let nu7_height = source
+        .fetch_network_upgrade_activations()
+        .await?
+        .activation_height_by_name("NU7")
+        .ok_or_else(|| eyre!("the node advertises no NU7 activation height"))?;
+    for (surface, client) in [
+        ("light-wallet serving", candidate),
+        ("wallet serving", wallet),
+    ] {
+        let reply = client.get_standard_fee(Empty {}).await?.into_inner();
+        let served = StandardFee::new(reply.fee_zat, reply.estimator_version)
+            .ok_or_else(|| eyre!("{surface} reported a zero standard fee"))?;
+        assert_eq!(
+            served, node_fee,
+            "{surface} must report the node's getstandardfee reply"
+        );
+        let classification = classify_regtest_standard_fee(served, next_block_height, nu7_height)?;
+        if classification == RegtestStandardFee::Revision2BeforeNu7 {
+            tracing::warn!(
+                target: "zinder::live",
+                event = "standard_fee_known_divergence",
+                surface,
+                next_block_height = next_block_height.value(),
+                nu7_height = nu7_height.value(),
+                "node reports Revision 2 below NU7"
+            );
+        }
     }
     Ok(())
 }

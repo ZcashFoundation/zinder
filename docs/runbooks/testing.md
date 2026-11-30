@@ -590,8 +590,14 @@ version-4 spend after NU7 to be rejected as `UnsupportedTransactionVersion`
 (ZIP 2003). It then builds a canonical store and wallet projection from
 genesis and checks, against the node, the consensus branch of each spend and
 coinbase, every block's tree sizes, tree states at every height, and subtree
-roots. On a chain already past NU7 it logs `nu7_activation_already_reached`
-and passes without checking anything.
+roots. Throughout, it reads `GetStandardFee` through light-wallet serving and
+wallet serving below NU7, at the last pre-NU7 block, at the first NU7 block, and
+after the crossing. Each answer must equal the node's own `getstandardfee`
+reply. From NU7 the fee must be 1,000 zatoshis with estimator version 0, and
+below NU7 it must be 5,000 or the 1,000 that both certified runtimes report
+(see [`GetStandardFee`](../reference/lightwalletd-compatibility.md#getstandardfee)).
+On a chain already past NU7 it logs `nu7_activation_already_reached` and passes
+without checking anything.
 
 #### Wallet handshake gate at NU7
 
@@ -778,7 +784,8 @@ The default client streams all rows, and a client configured with a 16 MiB
 decoding limit also receives the complete unary response.
 
 The parity workflow compares the light-wallet composition with wallet serving on
-both pinned nodes. To repeat it, use the workflow's disposable height-150 chain
+both pinned nodes, and holds the `GetStandardFee` answer of each mode to the
+node's own reply and to the ZIP 2009 fee. To repeat it, use the workflow's disposable height-150 chain
 and its wallet-serving process on port 9087. The harness calls
 `getblockchaininfo` without credentials at the host's loopback endpoint and at
 `127.0.0.1:39232` inside the node container. Both compatibility processes use

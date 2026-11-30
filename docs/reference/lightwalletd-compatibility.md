@@ -343,6 +343,15 @@ Wallet serving uses the same verified endpoints and failover order as `SendTrans
 
 An unreachable endpoint, or one still awaiting verification, takes precedence over one that lacks the method, so an outage is not reported as a permanent absence. A zero fee or a reply of another shape is a node bug, not an outage, so it ends the call with `INTERNAL` without asking the next endpoint, as Go lightwalletd answers it.
 
+[ZIP 2009](https://zips.z.cash/zip-2009) lowers the ZIP 317 marginal fee from 5,000 to 1,000 zatoshis per logical action, as ZIP 317 Revision 2, and requires a node that provides `getstandardfee` to report 1,000 from `FEE_REDUCTION_HEIGHT`. That height is block 3,590,000 on Mainnet and block 4,465,026, the Testnet NU7 activation height, on Testnet. ZIP 2009 does not name Regtest, and wallets such as zingolib apply Revision 2 from NU7 there. A node prices the next block, so the height that counts is the tip plus one. Zinder forwards the node's value and never substitutes its own, so a wallet sees the fee only as current as the node it reads from.
+
+| Certified runtime | Reported fee, with estimator version 0 |
+| --- | --- |
+| Zebra 7.1.0 | Mainnet: 5,000 before block 3,590,000 and 1,000 from it. Testnet and Regtest: 1,000 at every height. |
+| Zakura 1.9.0 | 1,000 at every height on every network. |
+
+Both runtimes report Revision 2 on a Regtest chain below NU7, where the ZIP 2009 rule for wallets gives 5,000. The live NU7 test records that as a known divergence and requires 1,000 from NU7 on both runtimes. A node that still reports 5,000 after `FEE_REDUCTION_HEIGHT` makes wallets overpay by a factor of five, because they price at the reported fee, but it does not make them fail.
+
 ### `GetTaddressTxids` and `GetTaddressTransactions`
 
 Both methods resolve `range` the way lightwalletd does on Zebra:
