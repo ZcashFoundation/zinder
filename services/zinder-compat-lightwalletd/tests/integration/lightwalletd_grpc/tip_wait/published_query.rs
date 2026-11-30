@@ -42,7 +42,7 @@ struct UnpinnedTreeStateSteps {
 }
 
 #[derive(Clone)]
-pub(in crate::integration::lightwalletd_grpc) struct PublishedQuery {
+pub(in crate::integration) struct PublishedQuery {
     /// The first query, whose structural capabilities every later one shares.
     first: WalletServingQuery<()>,
     current: Arc<Mutex<WalletServingQuery<()>>>,
@@ -53,7 +53,7 @@ pub(in crate::integration::lightwalletd_grpc) struct PublishedQuery {
 }
 
 impl PublishedQuery {
-    pub(in crate::integration::lightwalletd_grpc) fn new(first: WalletServingQuery<()>) -> Self {
+    pub(in crate::integration) fn new(first: WalletServingQuery<()>) -> Self {
         Self {
             current: Arc::new(Mutex::new(first.clone())),
             first,
@@ -90,7 +90,7 @@ impl PublishedQuery {
     }
 
     /// Serves `next` from now on and wakes every subscriber.
-    pub(in crate::integration::lightwalletd_grpc) fn publish(&self, next: WalletServingQuery<()>) {
+    pub(in crate::integration) fn publish(&self, next: WalletServingQuery<()>) {
         *self.current.lock() = next;
         self.publications.send_replace(());
     }
