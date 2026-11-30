@@ -9,6 +9,7 @@ In every pattern, Zinder serves public chain data from your configured node. Key
 | Consumer | Zinder surface | Enabled by default | Pattern summary |
 | --- | --- | --- | --- |
 | Light wallet | `CompactTxStreamer` on `zinder-compat-lightwalletd` | Yes | Existing lightwalletd client with no protocol changes |
+| Private light wallet | `CompactTxStreamer` on `zinder-compat-lightwalletd` behind a third-party OHTTP gateway | No (gateway operator) | ZODL wallets over `zodl-ohttp`; not yet qualified |
 | Browser wallet | gRPC-Web on `zinder-compat-lightwalletd` | Optional (CORS origins) | Browser SDK (e.g., WebZjs) over the same HTTPS endpoint |
 | Native wallet or backend | `WalletQuery` on `zinder-query`, or `zinder-client` | Yes | Multi-call epoch-pinned reads, typed retries, capability checks |
 | Mobile wallet wake-up | `zinder-client` companion over `ChainEvents` | Planned | Coalesced public tip wake-ups for the wallet operator's push gateway |
@@ -24,6 +25,7 @@ Point an existing `CompactTxStreamer` wallet or SDK at `zinder-compat-lightwalle
 - Choose the `wallet` preset for local transparent indexes or `light-wallet` for a smaller shielded-focused footprint ([Features and roadmap](features.md#deployment-profiles)).
 - `Ping` stays disabled unless explicitly enabled for load testing, and `GetAddressUtxos` and transparent address history enforce Zinder-specific limits. See [Lightwalletd compatibility](reference/lightwalletd-compatibility.md).
 - A named wallet release is supported once it passes end-to-end certification for the target network.
+- Wallets such as ZODL reach a backend privately through their own Oblivious HTTP gateway. Zinder serves that gateway as its backend and holds no gateway keys ([ADR-0025](adrs/0025-oblivious-http-gateway-boundary.md), [Behind an OHTTP gateway](reference/lightwalletd-compatibility.md#behind-an-oblivious-http-gateway)).
 
 ## Browser wallets
 

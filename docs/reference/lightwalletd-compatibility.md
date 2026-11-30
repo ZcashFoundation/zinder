@@ -444,6 +444,21 @@ A pool list containing only unrecognized numeric values yields an empty stream. 
 - An admitted mempool entry that exceeds the 3.5 MiB unary snapshot response budget fails the stream with `UNAVAILABLE` and `UNSUPPORTED_WALLET_ENCODING` (after any earlier snapshot pages already sent).
 - One stream sends at most 100,000 distinct transactions between tip changes. The next new one ends it with `UNAVAILABLE`, which clients retry.
 
+## Behind an Oblivious HTTP gateway
+
+ZODL wallets sync through a third-party Oblivious HTTP gateway by default. [ADR-0025](../adrs/0025-oblivious-http-gateway-boundary.md) records the route and the backend profile a gateway-fronted listener must meet. This listener is not yet qualified behind one. Measured against that profile:
+
+| Profile requirement | Current behavior |
+| --- | --- |
+| Cleartext HTTP/2 (h2c) from the gateway over a private network | Served on a private bind |
+| `identity` responses, `grpc-status` in trailers, `grpc-timeout` honored | Met. Responses are compressed only when the request lists a compression encoding |
+| Every unary call answered or refused retryably within 10 seconds | Not met. The `GetTransaction` mempool lookup can wait 15 seconds, and a forwarded read waits up to `compat.forwarded_read_wait_ms` (10,000 ms by default) |
+| A stream's next message within 20 seconds, and the whole stream within 80 seconds | Headers arrive within the tip wait plus the 10-second slot wait. Whether a dense 10,000-block Mainnet range ends within 80 seconds is unmeasured |
+| The gateway admitted as one aggregator peer | Not implemented. The per-connection and `subnet` admission keys both treat a pooling gateway as a few clients |
+| Every reader the gateway reaches gives the same answer at the same tip | Holds on one reader. Behind several readers, `GetLatestBlock` can differ between requests |
+
+The deployed gateway treats blocks 100 or more below its tip as final and caches them, while Zinder can replace blocks up to its 1,000-block reorg window ([GetBlockRange](#getblockrange-and-getblockrangenullifiers)). The deployed OHTTP clients support Mainnet and Testnet only.
+
 ## Request limits
 
 Limits shared by every public Zinder gRPC listener are listed in [Configuration](configuration.md#listener-and-request-limits). These are the compatibility runtime's list-field bounds, which follow the counting and refusal rules in [Request list bounds](configuration.md#request-list-bounds):
