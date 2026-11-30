@@ -8,7 +8,7 @@ use tower_http::validate_request::{ValidateRequest, ValidateRequestHeaderLayer};
 use zinder_proto::compat::lightwalletd::compact_tx_streamer_server::SERVICE_NAME;
 
 use zinder_runtime::{
-    BrowserOrigins, ClientAddressSource, GrpcProxyProtocol, GrpcRangeAdmission, PublicGrpcTls,
+    BrowserOrigins, ClientAddressSource, GrpcProxyProtocol, PublicGrpcTls, RangeAdmissionPolicy,
     WalletRpcMetricsLayer, is_grpc_web_request,
 };
 
@@ -48,7 +48,7 @@ where
         client_address: config.client_address_source,
         proxy_protocol: config.proxy_protocol.clone(),
         tls: config.tls.as_ref(),
-        range_admission: config.range_admission,
+        range_admission: config.range_admission.clone(),
     };
     serve_listener(runtime, wallet_service, incoming, &listener, readiness)
 }
@@ -59,7 +59,7 @@ pub(super) struct BrowserListener<'a> {
     pub(super) client_address: ClientAddressSource,
     pub(super) proxy_protocol: GrpcProxyProtocol,
     pub(super) tls: Option<&'a PublicGrpcTls>,
-    pub(super) range_admission: GrpcRangeAdmission,
+    pub(super) range_admission: RangeAdmissionPolicy,
 }
 
 pub(super) fn serve_listener<S>(
@@ -91,7 +91,7 @@ where
                 .with_proxy_protocol(listener.proxy_protocol.clone())
                 .with_browser_transport(listener.browser_origins, SERVICE_NAME)
                 .layer(wallet_layers(
-                    listener.range_admission,
+                    listener.range_admission.clone(),
                     listener.client_address,
                 ))
         },
@@ -103,7 +103,7 @@ where
 }
 
 fn wallet_layers<S>(
-    policy: GrpcRangeAdmission,
+    policy: RangeAdmissionPolicy,
     source: ClientAddressSource,
 ) -> impl Layer<
     S,
@@ -150,6 +150,9 @@ impl ValidateRequest<Body> for UnsupportedBrowserCall {
         }
     }
 }
+
+#[cfg(test)]
+mod gateway_tests;
 
 #[cfg(test)]
 mod receive_tests;

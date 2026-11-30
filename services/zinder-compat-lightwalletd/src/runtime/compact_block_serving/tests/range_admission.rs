@@ -18,8 +18,8 @@ use zinder_proto::compat::lightwalletd::{
 };
 use zinder_query::RocksDbCanonicalReader;
 use zinder_runtime::{
-    BrowserOrigins, ClientAddressSource, GrpcRangeAdmission, Readiness, ReadinessState,
-    WalletRpcMetricsLayer,
+    BrowserOrigins, ClientAddressSource, GrpcRangeAdmission, RangeAdmissionPolicy, Readiness,
+    ReadinessState, WalletRpcMetricsLayer,
 };
 
 use crate::{
@@ -63,10 +63,7 @@ async fn a_wallet_over_its_range_quota_does_not_interrupt_independent_wallets() 
         client_address: ClientAddressSource::Connection,
         tls: None,
         proxy_protocol: GrpcProxyProtocol::default(),
-        range_admission: GrpcRangeAdmission {
-            max_streams_per_client: NonZeroU32::MIN,
-            ..GrpcRangeAdmission::default()
-        },
+        range_admission: one_range_per_client()?,
     };
     let server = tokio::spawn(serve_listener(
         &runtime,
@@ -122,17 +119,19 @@ async fn range_heights(
     Ok(heights)
 }
 
+fn one_range_per_client() -> eyre::Result<RangeAdmissionPolicy> {
+    Ok(GrpcRangeAdmission {
+        max_streams_per_client: NonZeroU32::MIN,
+        ..GrpcRangeAdmission::default()
+    }
+    .resolve("compat", ClientAddressSource::Connection, None)?)
+}
+
 fn quota_limited_range(
     pool: BlockRangeStreamLimit,
-) -> impl Service<Request<Body>, Response = Response<Body>, Error = Status> + Clone {
-    WalletRpcMetricsLayer::Lightwalletd
-        .with_range_admission(
-            GrpcRangeAdmission {
-                max_streams_per_client: NonZeroU32::MIN,
-                ..GrpcRangeAdmission::default()
-            },
-            ClientAddressSource::Connection,
-        )
+) -> eyre::Result<impl Service<Request<Body>, Response = Response<Body>, Error = Status> + Clone> {
+    Ok(WalletRpcMetricsLayer::Lightwalletd
+        .with_range_admission(one_range_per_client()?, ClientAddressSource::Connection)
         .layer(service_fn(move |_| {
             let pool = pool.clone();
             async move {
@@ -143,7 +142,7 @@ fn quota_limited_range(
                 });
                 Ok(Response::new(Body::new(StreamBody::new(frames))))
             }
-        }))
+        })))
 }
 
 fn range_request() -> Result<Request<Body>, http::Error> {
@@ -164,7 +163,7 @@ fn assert_quota_refusal(response: &Response<Body>) {
 async fn cancelling_a_queued_range_immediately_returns_the_clients_quota() -> eyre::Result<()> {
     let pool = BlockRangeStreamLimit::new(NonZeroU32::MIN);
     let shared_slot = pool.open().await?;
-    let ranges = quota_limited_range(pool);
+    let ranges = quota_limited_range(pool)?;
     let mut queued = Box::pin(ranges.clone().oneshot(range_request()?));
     assert!(super::poll_once(&mut queued).is_pending());
     assert_quota_refusal(&ranges.clone().oneshot(range_request()?).await?);
@@ -181,7 +180,7 @@ async fn cancelling_a_queued_range_immediately_returns_the_clients_quota() -> ey
 
 #[tokio::test]
 async fn cancelling_an_open_range_immediately_returns_the_clients_quota() -> eyre::Result<()> {
-    let ranges = quota_limited_range(BlockRangeStreamLimit::new(NonZeroU32::MIN));
+    let ranges = quota_limited_range(BlockRangeStreamLimit::new(NonZeroU32::MIN))?;
     let open = ranges.clone().oneshot(range_request()?).await?;
     assert!(!open.body().is_end_stream());
     assert_quota_refusal(&ranges.clone().oneshot(range_request()?).await?);

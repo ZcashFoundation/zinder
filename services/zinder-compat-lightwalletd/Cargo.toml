@@ -53,7 +53,7 @@ base64.workspace = true
 eyre.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["client", "http1", "http2"] }
-hyper-util.workspace = true
+hyper-util = { workspace = true, features = ["http2"] }
 metrics-exporter-prometheus.workspace = true
 prost-types.workspace = true
 reqwest.workspace = true

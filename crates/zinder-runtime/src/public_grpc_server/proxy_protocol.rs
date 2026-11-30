@@ -3,17 +3,14 @@
 use std::{
     fmt, io,
     net::{IpAddr, SocketAddr},
-    sync::Arc,
     time::Duration,
 };
 
-use ipnet::IpNet;
 use tokio::{io::AsyncReadExt as _, net::TcpStream};
 
-use super::ClientAddressSource;
+use super::{ClientAddressSource, trusted_networks::TrustedNetworks};
 use crate::ConfigError;
 
-const MAX_TRUSTED_CIDRS: usize = 64;
 const MAX_V1_HEADER_BYTES: usize = 107;
 const MAX_V2_PAYLOAD_BYTES: usize = 4096 - 16;
 const V2_SIGNATURE: &[u8; 12] = b"\r\n\r\n\0\r\nQUIT\n";
@@ -24,7 +21,7 @@ const HEADER_TIMEOUT: Duration = Duration::from_secs(1);
 /// The default disables PROXY protocol. An enabled listener requires a preface
 /// from every connection before accepting HTTP.
 #[derive(Clone, Default)]
-pub struct GrpcProxyProtocol(Arc<[IpNet]>);
+pub struct GrpcProxyProtocol(TrustedNetworks);
 
 impl fmt::Debug for GrpcProxyProtocol {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -47,34 +44,18 @@ impl GrpcProxyProtocol {
         trusted_cidrs: Option<&str>,
         client_address: ClientAddressSource,
     ) -> Result<Self, ConfigError> {
-        let Some(trusted_cidrs) = trusted_cidrs else {
-            return Ok(Self::default());
-        };
-        if client_address.trust_proxy_client_address() {
+        if trusted_cidrs.is_some() && client_address.trust_proxy_client_address() {
             return Err(ConfigError::invalid(
                 "proxy_protocol_trusted_cidrs cannot be combined with trust_proxy_client_address",
             ));
         }
-        let invalid = || {
-            ConfigError::invalid(
-                "proxy_protocol_trusted_cidrs requires 1 to 64 comma-separated CIDRs with nonzero prefixes",
-            )
-        };
-        let mut networks = Vec::new();
-        for cidr in trusted_cidrs.split(',') {
-            let network = cidr.trim().parse::<IpNet>().map_err(|_| invalid())?;
-            if networks.len() == MAX_TRUSTED_CIDRS || network.prefix_len() == 0 {
-                return Err(invalid());
-            }
-            networks.push(network);
-        }
-        Ok(Self(networks.into()))
+        TrustedNetworks::parse("proxy_protocol_trusted_cidrs", trusted_cidrs).map(Self)
     }
 
     /// Shows whether an allowlist is configured without exposing proxy networks.
     #[must_use]
     pub fn redacted_cidrs(&self) -> Option<&'static str> {
-        self.is_enabled().then_some("[REDACTED]")
+        self.0.redacted()
     }
 
     /// Whether the listener requires a PROXY preface.
@@ -84,10 +65,7 @@ impl GrpcProxyProtocol {
     }
 
     pub(super) fn trusts(&self, peer: IpAddr) -> bool {
-        let canonical = peer.to_canonical();
-        self.0
-            .iter()
-            .any(|network| network.contains(&peer) || network.contains(&canonical))
+        self.0.contains(peer)
     }
 }
 

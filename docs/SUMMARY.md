@@ -16,6 +16,7 @@
   - [Deploying the single-volume container & Kubernetes](runbooks/deploying-single-volume.md)
   - [Exposing over TLS](runbooks/exposing-over-tls.md)
   - [Serve wallets over Tor](runbooks/tor-onion-service.md)
+  - [Serve wallets behind an Oblivious HTTP gateway](runbooks/oblivious-http-gateway.md)
 - [Initial sync](runbooks/initial-sync.md)
 - [Bulk-catchup resource tuning](runbooks/bulk-catchup-resource-tuning.md)
 - [Upgrading the node](runbooks/upgrading-the-node.md)

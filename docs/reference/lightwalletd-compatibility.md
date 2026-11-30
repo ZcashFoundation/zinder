@@ -482,15 +482,15 @@ The streaming limits in the table bound specific waits. Whether a response meets
 
 ## Behind an Oblivious HTTP gateway
 
-ZODL wallets sync through a third-party Oblivious HTTP gateway by default. [ADR-0025](../adrs/0025-oblivious-http-gateway-boundary.md) records the route and the backend profile a gateway-fronted listener must meet. This listener is not yet qualified behind one. Measured against that profile:
+ZODL wallets sync through a third-party Oblivious HTTP gateway by default. [ADR-0025](../adrs/0025-oblivious-http-gateway-boundary.md) records the route and the backend profile a gateway-fronted listener must meet. [Serve wallets behind an Oblivious HTTP gateway](../runbooks/oblivious-http-gateway.md) applies that profile. This listener is not yet qualified behind a running gateway. Measured against the profile:
 
 | Profile requirement | Current behavior |
 | --- | --- |
 | Cleartext HTTP/2 (h2c) from the gateway over a private network | Served on a private bind |
-| `identity` responses, `grpc-status` in trailers, `grpc-timeout` honored | Met. Responses are compressed only when the request lists a compression encoding |
+| `identity` responses, `grpc-status` in trailers, `grpc-timeout` honored | Met. Responses are compressed only when `compat.response_compression` enables an encoding that the request lists, and the gateway lists only `identity` |
 | Every unary call answered or refused retryably within 10 seconds | The listener starts a response within its [9-second unary budget](#rpc-wait-budgets) or returns `UNAVAILABLE` with retry pushback. Gateway qualification is pending |
 | A stream's next message within 20 seconds, and the whole stream within 80 seconds | Headers arrive within the tip wait plus the 10-second slot wait. Whether a dense 10,000-block Mainnet range ends within 80 seconds is unmeasured |
-| The gateway admitted as one aggregator peer | Not implemented. The per-connection and `subnet` admission keys both treat a pooling gateway as a few clients |
+| The gateway admitted as one aggregator peer | Met when `compat.range_admission.trusted_aggregator_cidrs` names the gateway. Its block ranges then count only against process-wide limits ([Wallet block-range admission](configuration.md#wallet-block-range-admission)) |
 | Every reader the gateway reaches gives the same answer at the same tip | Holds on one reader. The gateway picks a reader for each call, so behind several readers `GetLatestBlock` can differ by a block between requests. [Several readers behind the gateway](../architecture/service-operations.md#several-readers-behind-the-zodl-ohttp-gateway) lists the settings |
 
 The deployed gateway treats blocks 100 or more below its tip as final and caches them, while Zinder can replace blocks up to its 1,000-block reorg window ([GetBlockRange](#getblockrange-and-getblockrangenullifiers)). The deployed OHTTP clients support Mainnet and Testnet only.

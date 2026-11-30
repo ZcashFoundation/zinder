@@ -291,7 +291,7 @@ async fn saturated_forwarded_unary_reads_refuse_before_ten_seconds() -> Result<(
 
     let reads = ForwardedReadLimit::new(ForwardedReadConfig::resolve(
         Some(3),
-        Some(8_000),
+        Some(ohttp_gateway_forwarded_read_wait_ms()?),
         None,
         None,
     )?);
@@ -1909,4 +1909,19 @@ fn lean_history_chain(
     }
 
     Ok(chain)
+}
+
+const OHTTP_GATEWAY_PROFILE: &str =
+    include_str!("../../../../../deploy/profiles/ohttp-gateway.env");
+
+/// The forwarded-read wait the OHTTP gateway profile sets.
+fn ohttp_gateway_forwarded_read_wait_ms() -> Result<u64> {
+    Ok(OHTTP_GATEWAY_PROFILE
+        .lines()
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix("ZINDER_COMPAT__FORWARDED_READ_WAIT_MS=")
+        })
+        .ok_or_else(|| eyre!("the OHTTP gateway profile sets no forwarded-read wait"))?
+        .parse()?)
 }

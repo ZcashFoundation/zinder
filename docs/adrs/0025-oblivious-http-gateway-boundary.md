@@ -162,7 +162,7 @@ The `zodl-ohttp` citations are to
   chunks as it arrives
   ([`gateway/src/chunked_stream.rs`](https://github.com/zodl-inc/zodl-ohttp/blob/ecf9134b2db8178837fa82f246833d2191b82219/gateway/src/chunked_stream.rs#L17-L32),
   [`gateway/src/mempool.rs`](https://github.com/zodl-inc/zodl-ohttp/blob/ecf9134b2db8178837fa82f246833d2191b82219/gateway/src/mempool.rs#L17-L33))
-  and refuses a span above `MAX_BLOCK_RANGE` with grpc-status 3
+  and refuses a span above its `max_block_range` setting with grpc-status 3
   ([`gateway/src/enforcement.rs`](https://github.com/zodl-inc/zodl-ohttp/blob/ecf9134b2db8178837fa82f246833d2191b82219/gateway/src/enforcement.rs#L119-L169)).
   The client refuses sealed responses above 256 MiB
   ([`client/src/outer.rs`](https://github.com/zodl-inc/zodl-ohttp/blob/ecf9134b2db8178837fa82f246833d2191b82219/client/src/outer.rs#L31-L35)).
@@ -222,9 +222,12 @@ The `zodl-ohttp` citations are to
   tokens, and capabilities, do not reach wallets on this route.
 - The compatibility listener's [unary response budget](../reference/lightwalletd-compatibility.md#rpc-wait-budgets)
   leaves time to return retryable refusals before the gateway's unary deadline.
-- The listener needs an admission key for a trusted aggregator peer under
-  [ADR-0007](0007-node-failure-recovery-and-transport-policy.md) decision 10.
-  Neither the per-connection nor the `subnet` key fits a gateway.
+- Operators name the gateway in `compat.range_admission.trusted_aggregator_cidrs`
+  under [ADR-0007](0007-node-failure-recovery-and-transport-policy.md)
+  decision 10, because neither the per-connection nor the `subnet` key fits a
+  pooling gateway.
+  [Serve wallets behind an Oblivious HTTP gateway](../runbooks/oblivious-http-gateway.md)
+  applies the profile.
 - The deployed gateway treats blocks 100 or more below its tip as final and
   keeps them across backend changes, while Zinder serves replacements up to
   its [1,000-block reorg window](0010-reorg-window-and-displaced-blocks.md).
@@ -261,6 +264,8 @@ The `zodl-ohttp` citations are to
 
 ## Revision history
 
+- 2026-11-30. The consequences name the trusted-aggregator setting that
+  admits the gateway under decision 3.
 - 2026-11-29. Decision 1 recognizes third-party lightwalletd-gRPC gateways,
   with `zodl-ohttp` as the deployed example, as the supported route.
   Decisions 2 and 3 define Zinder's role as a qualified backend. Decision 4

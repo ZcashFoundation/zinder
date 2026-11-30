@@ -62,6 +62,7 @@ mod send_stall;
 mod serving;
 mod stream_reset;
 mod tls;
+mod trusted_networks;
 mod wallet_rpc_metrics;
 
 use std::{
@@ -104,7 +105,7 @@ pub use self::call_termination::{
 };
 pub use self::grpc_timeout::{GrpcDeadline, GrpcRequestDeadline};
 pub use self::proxy_protocol::GrpcProxyProtocol;
-pub use self::range_admission::{GrpcRangeAdmission, RangeClientKey};
+pub use self::range_admission::{GrpcRangeAdmission, RangeAdmissionPolicy, RangeClientKey};
 pub use self::response_compression::ResponseCompression;
 use self::send_stall::ResponseCancellation;
 pub use self::send_stall::{GrpcSendStall, GrpcSendStallLayer};

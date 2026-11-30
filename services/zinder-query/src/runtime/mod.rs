@@ -421,7 +421,7 @@ async fn serve_query(
                 )
                 .layer(
                     zinder_runtime::WalletRpcMetricsLayer::WalletQuery.with_range_admission(
-                        query_config.range_admission,
+                        query_config.range_admission.clone(),
                         query_config.client_address_source,
                     ),
                 )

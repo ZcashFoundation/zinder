@@ -431,9 +431,25 @@ pub struct QuerySection {
     /// Trusted PROXY-protocol v1/v2 source CIDR allowlist (`"none"` to disable).
     #[serde(default, skip_serializing_if = "RedactedCidrs::is_defaulted")]
     pub proxy_protocol_trusted_cidrs: RedactedCidrs,
-    /// Block-range admission limits.
-    #[serde(default)]
+    /// Block-range admission limits, without trusted aggregators.
+    #[serde(default, deserialize_with = "QueryRangeAdmission::deserialize")]
     pub range_admission: GrpcRangeAdmission,
+}
+
+/// `WalletQuery` range admission takes no trusted aggregators, because
+/// `FullBlocksInRange` has no process-wide stream limit to bound one.
+#[derive(Deserialize)]
+#[serde(
+    remote = "GrpcRangeAdmission",
+    default = "GrpcRangeAdmission::default",
+    deny_unknown_fields
+)]
+struct QueryRangeAdmission {
+    max_streams_per_client: NonZeroU32,
+    client_key: RangeClientKey,
+    max_scheduling_delay_ms: Option<NonZeroU32>,
+    #[serde(skip)]
+    trusted_aggregator_cidrs: RedactedCidrs,
 }
 
 impl QuerySection {
@@ -566,6 +582,7 @@ struct CompatRangeAdmission {
     max_streams_per_client: NonZeroU32,
     client_key: RangeClientKey,
     max_scheduling_delay_ms: Option<NonZeroU32>,
+    trusted_aggregator_cidrs: RedactedCidrs,
 }
 
 impl Default for CompatSection {

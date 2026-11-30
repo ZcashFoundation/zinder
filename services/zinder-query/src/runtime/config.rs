@@ -12,8 +12,8 @@ use zinder_core::Network;
 use zinder_runtime::{
     BearerToken, BearerTokenError, BrowserOrigins, ClientAddressSource, ConfigError, ConfigLoader,
     DEFAULT_ALLOW_PUBLIC_BIND, DeploymentProfile, DeploymentSection, GrpcProxyProtocol,
-    GrpcRangeAdmission, IngestControlSection, NetworkSection, OpsSection, OpsServerError,
-    PublicGrpcTls, QuerySection, RedactedCidrs, ResolvedCanonicalSecondaryStorage,
+    IngestControlSection, NetworkSection, OpsSection, OpsServerError, PublicGrpcTls, QuerySection,
+    RangeAdmissionPolicy, RedactedCidrs, ResolvedCanonicalSecondaryStorage,
     ResolvedIngestControlReader, ResponseCompression, RuntimeService, SecuritySection,
     StorageSection, WalletSection, ZinderConfig, derive_canonical_path,
     derive_canonical_secondary_path, derive_wallet_path, derive_wallet_secondary_path,
@@ -72,8 +72,8 @@ pub struct QueryConfig {
     pub client_address_source: ClientAddressSource,
     /// Trusted TCP proxy peers for a listener requiring PROXY protocol.
     pub proxy_protocol: GrpcProxyProtocol,
-    /// Client quotas and overload policy for block-range RPCs.
-    pub range_admission: GrpcRangeAdmission,
+    /// Client quotas, trusted aggregators, and overload policy for block-range RPCs.
+    pub range_admission: RangeAdmissionPolicy,
     /// Canonical reorg-window identity enforced on admitted stores.
     pub canonical_reorg_policy: CanonicalReorgPolicy,
     /// Maximum bounded attempts to converge the serving read pair.
@@ -272,7 +272,7 @@ pub fn query_config_toml(config: &QueryConfig) -> Result<String, QueryConfigErro
             proxy_protocol_trusted_cidrs: RedactedCidrs::from_resolved(
                 config.proxy_protocol.is_enabled(),
             ),
-            range_admission: config.range_admission,
+            range_admission: config.range_admission.section().clone(),
         },
         node: config
             .node
@@ -354,6 +354,7 @@ struct QueryListenersAndProxy {
     allow_public_bind: bool,
     client_address_source: ClientAddressSource,
     proxy_protocol: GrpcProxyProtocol,
+    range_admission: RangeAdmissionPolicy,
 }
 
 fn resolve_query_listeners(
@@ -393,6 +394,10 @@ fn resolve_query_listeners(
         query.proxy_protocol_trusted_cidrs.as_deref(),
         client_address_source,
     )?;
+    let range_admission =
+        query
+            .range_admission
+            .resolve("query", client_address_source, tls.as_ref())?;
     Ok(QueryListenersAndProxy {
         listen_addr,
         tls,
@@ -400,6 +405,7 @@ fn resolve_query_listeners(
         allow_public_bind,
         client_address_source,
         proxy_protocol,
+        range_admission,
     })
 }
 
@@ -458,7 +464,7 @@ pub fn resolve_query_config_from_raw(
         allow_public_bind: listeners.allow_public_bind,
         client_address_source: listeners.client_address_source,
         proxy_protocol: listeners.proxy_protocol,
-        range_admission: config.query.range_admission,
+        range_admission: listeners.range_admission,
         canonical_reorg_policy,
         pair_convergence_attempts: require_pair_convergence_attempts(
             config.query.pair_convergence_attempts,

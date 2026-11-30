@@ -231,7 +231,7 @@ fn run_print_config(cli: Cli) -> ExitCode {
 }
 
 async fn run_runtime(cli: Cli) -> ExitCode {
-    match run_lightwalletd(cli).await {
+    match Box::pin(run_lightwalletd(cli)).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => emit_runtime_error(&error),
     }

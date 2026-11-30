@@ -1616,3 +1616,121 @@ fn inline_ingest_control_bearer_token_is_accepted_and_redacted() -> eyre::Result
     assert!(!stdout.contains("compat-inline-secret"), "{stdout}");
     Ok(())
 }
+
+const OHTTP_GATEWAY_PROFILE: &str = include_str!("../../../../deploy/profiles/ohttp-gateway.env");
+
+/// The settings the OHTTP gateway profile assigns, in file order.
+fn ohttp_gateway_profile() -> Vec<(&'static str, &'static str)> {
+    OHTTP_GATEWAY_PROFILE
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter_map(|line| line.split_once('='))
+        .collect()
+}
+
+#[test]
+fn the_ohttp_gateway_profile_resolves_and_redacts_its_trusted_aggregators() -> eyre::Result<()> {
+    let temporary = tempdir()?;
+    let wallet_config = temporary.path().join("wallet.toml");
+    fs::write(
+        &wallet_config,
+        compat_config_toml(
+            &temporary.path().join("store"),
+            &temporary.path().join("secondary"),
+            &temporary.path().join("wallet"),
+        )?,
+    )?;
+    let profile = ohttp_gateway_profile();
+    assert!(profile.len() >= 6, "{profile:?}");
+    let output = zinder_compat_command()
+        .args(["--print-config", "--config"])
+        .arg(&wallet_config)
+        .envs(profile.iter().copied())
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(!stdout.contains("10.0.0.20"), "{stdout}");
+    let printed: toml::Table = toml::from_str(&stdout)?;
+    let compat = &printed["compat"];
+    assert_eq!(compat["listen_addr"].as_str(), Some("10.0.0.10:9067"));
+    assert!(compat.get("tls").is_none(), "{stdout}");
+    assert!(compat.get("response_compression").is_none(), "{stdout}");
+    assert_eq!(compat["trust_proxy_client_address"].as_bool(), Some(false));
+    assert!(
+        compat["forwarded_read_wait_ms"]
+            .as_integer()
+            .is_some_and(|wait| wait < 10_000),
+        "{stdout}"
+    );
+    let range_admission = &compat["range_admission"];
+    assert_eq!(range_admission["client_key"].as_str(), Some("connection"));
+    assert_eq!(
+        range_admission["trusted_aggregator_cidrs"].as_str(),
+        Some("[REDACTED]")
+    );
+
+    let compact_blocks_config = temporary.path().join("compact-blocks.toml");
+    fs::write(
+        &compact_blocks_config,
+        compact_blocks_config_toml(
+            &temporary.path().join("store"),
+            &temporary.path().join("secondary"),
+        )?,
+    )?;
+    let refused = zinder_compat_command()
+        .args(["--print-config", "--config"])
+        .arg(&compact_blocks_config)
+        .envs(profile.iter().copied())
+        .output()?;
+    assert!(!refused.status.success(), "{refused:?}");
+    let stderr = String::from_utf8(refused.stderr)?;
+    assert!(stderr.contains("forwarded_read_wait_ms"), "{stderr}");
+    Ok(())
+}
+
+#[test]
+fn trusted_aggregators_refuse_forwarded_client_addresses_and_built_in_tls() -> eyre::Result<()> {
+    let temporary = tempdir()?;
+    let config_path = temporary.path().join("compat.toml");
+    fs::write(
+        &config_path,
+        compat_config_toml(
+            &temporary.path().join("store"),
+            &temporary.path().join("secondary"),
+            &temporary.path().join("wallet"),
+        )?,
+    )?;
+    let certified = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()])?;
+    let certificate = certified.cert.pem();
+    let key = certified.signing_key.serialize_pem();
+    for (settings, expected) in [
+        (
+            vec![("ZINDER_COMPAT__TRUST_PROXY_CLIENT_ADDRESS", "true")],
+            "compat.range_admission.trusted_aggregator_cidrs cannot be combined with \
+             compat.trust_proxy_client_address",
+        ),
+        (
+            vec![
+                ("ZINDER_COMPAT__TLS__CERT_PEM", certificate.as_str()),
+                ("ZINDER_COMPAT__TLS__KEY_PEM", key.as_str()),
+            ],
+            "compat.range_admission.trusted_aggregator_cidrs cannot be combined with compat.tls",
+        ),
+    ] {
+        let output = zinder_compat_command()
+            .args(["--print-config", "--config"])
+            .arg(&config_path)
+            .env(
+                "ZINDER_COMPAT__RANGE_ADMISSION__TRUSTED_AGGREGATOR_CIDRS",
+                "10.0.0.20/32",
+            )
+            .envs(settings)
+            .output()?;
+        assert!(!output.status.success(), "{output:?}");
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(stderr.contains(expected), "{stderr}");
+        assert!(!stderr.contains("10.0.0.20"), "{stderr}");
+    }
+    Ok(())
+}

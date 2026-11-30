@@ -141,9 +141,9 @@ pub use public_grpc_server::{
     GrpcReceiveLimit, GrpcReceiveLimitLayer, GrpcReceiveLimits, GrpcRequestDeadline, GrpcSendStall,
     GrpcSendStallLayer, HTTP2_MAX_LOCAL_ERROR_RESETS, MAX_CONCURRENT_STREAMS_PER_CONNECTION,
     PROXY_CLIENT_ADDRESS_HEADER, PublicGrpcLayers, PublicGrpcRouter, PublicGrpcServer,
-    PublicGrpcTls, PublicGrpcTlsSection, QueryTlsSection, RangeClientKey, ResponseCompression,
-    RetryPushback, WalletRpcMetrics, WalletRpcMetricsLayer, guard_public_grpc_bind,
-    public_grpc_reflection, public_grpc_server, public_grpc_server_with,
+    PublicGrpcTls, PublicGrpcTlsSection, QueryTlsSection, RangeAdmissionPolicy, RangeClientKey,
+    ResponseCompression, RetryPushback, WalletRpcMetrics, WalletRpcMetricsLayer,
+    guard_public_grpc_bind, public_grpc_reflection, public_grpc_server, public_grpc_server_with,
 };
 pub use readiness::{
     ActiveNodeEndpoint, FollowWaitReason, IngestPhase, NodeUnavailableDetail, Readiness,
