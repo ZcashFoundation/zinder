@@ -15,7 +15,7 @@ use std::{
 
 use prost::Message as _;
 use tokio::{net::TcpListener, sync::oneshot};
-use tokio_stream::{StreamExt as _, wrappers::TcpListenerStream};
+use tokio_stream::{Stream as _, StreamExt as _, wrappers::TcpListenerStream};
 use tokio_util::sync::CancellationToken;
 use tonic::{Code, Request, transport::Server};
 use tonic_types::StatusExt as _;
@@ -41,9 +41,10 @@ use zinder_proto::{
 };
 use zinder_query::{
     CanonicalReader, EpochPinRetention, IndexedTransaction, RocksDbCanonicalReader,
-    RocksDbWalletReader, SpendStatusReadEnd, StorageReadError, WalletProjectionReader,
-    WalletServingPairConfig, WalletServingPairPublisher, WalletServingPairSlot, WalletServingQuery,
-    WalletServingReadPair, WalletServingReadiness,
+    RocksDbWalletReader, SpendStatusReadEnd, StorageReadError,
+    TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE, WalletProjectionReader, WalletServingPairConfig,
+    WalletServingPairPublisher, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
+    WalletServingReadiness,
 };
 use zinder_runtime::{Readiness, ReadinessCause, ReadinessState, TrafficReadinessInterceptor};
 use zinder_store::{
@@ -959,6 +960,59 @@ async fn wallet_stream_with_zero_limit_returns_every_output_above_unary_limits()
         stopped = server => Err(eyre::eyre!("UTXO server stopped: {stopped:?}")),
         outcome = check => outcome,
     }
+}
+
+#[tokio::test]
+async fn zero_limit_utxo_stream_stages_one_block_with_a_full_channel() -> eyre::Result<()> {
+    const HEIGHTS: u32 = 3;
+    const ROWS_PER_HEIGHT: u32 = 8_192;
+    const CHANNEL_CAPACITY: usize = 64;
+    let (chain, address) = utxos_at_each_height(HEIGHTS, ROWS_PER_HEIGHT)?;
+    let mut fixture =
+        WalletServingStoreFixture::from_chain(&chain, &sample_regtest_upgrade_activations())?;
+    let (adapter, reads) = counting_utxo_adapter(&mut fixture, None)?;
+    let block_rows = u32_to_usize(ROWS_PER_HEIGHT);
+    let storage_page = usize::from(TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE.get());
+    // One fixture block of staged rows, one address's lookahead and storage
+    // page, and the outgoing channel can all contribute to the high-water mark.
+    let buffered_limit = block_rows + 1 + storage_page + CHANNEL_CAPACITY;
+
+    for start_height in [HEIGHTS, 1] {
+        reads.take_outputs();
+        let mut request = all_address_utxos(address.clone());
+        request.start_height = u64::from(start_height);
+        let mut stream = adapter
+            .get_address_utxos_stream(Request::new(request))
+            .await?
+            .into_inner();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while stream.size_hint().0 < CHANNEL_CAPACITY {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        assert_eq!(stream.size_hint().0, CHANNEL_CAPACITY);
+        assert_eq!(reads.outputs(), reads.peak_buffered_outputs());
+        if start_height < HEIGHTS {
+            assert!(reads.outputs() >= block_rows + storage_page);
+        }
+        let mut received = 0;
+        while stream.next().await.transpose()?.is_some() {
+            reads.received_output();
+            received += 1;
+        }
+        assert_eq!(
+            received,
+            u32_to_usize((HEIGHTS + 1 - start_height) * ROWS_PER_HEIGHT)
+        );
+        assert_eq!(received, reads.outputs());
+        let peak = reads.peak_buffered_outputs();
+        assert!(
+            peak <= buffered_limit,
+            "buffered {peak} outputs, limit {buffered_limit}"
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -2089,29 +2143,43 @@ struct CountingWalletReader {
 /// The unspent outputs, and the storage pages holding them, that a
 /// [`CountingWalletReader`] has read.
 #[derive(Clone, Default)]
-struct UnspentOutputReads {
-    outputs: Arc<AtomicUsize>,
-    pages: Arc<AtomicUsize>,
+struct UnspentOutputReads(Arc<parking_lot::Mutex<UnspentOutputReadCounts>>);
+
+#[derive(Default)]
+struct UnspentOutputReadCounts {
+    outputs: usize,
+    pages: usize,
+    received: usize,
+    peak_buffered: usize,
 }
 
 impl UnspentOutputReads {
     fn record(&self, page: &zinder_wallet_projection::WalletAddressUnspentOutputsPage) {
-        self.outputs.fetch_add(page.outputs.len(), Ordering::SeqCst);
-        self.pages.fetch_add(1, Ordering::SeqCst);
+        let mut counts = self.0.lock();
+        counts.outputs += page.outputs.len();
+        counts.pages += 1;
+        counts.peak_buffered = counts.peak_buffered.max(counts.outputs - counts.received);
     }
 
     fn outputs(&self) -> usize {
-        self.outputs.load(Ordering::SeqCst)
+        self.0.lock().outputs
     }
 
     fn pages(&self) -> usize {
-        self.pages.load(Ordering::SeqCst)
+        self.0.lock().pages
     }
 
-    /// Returns the outputs read so far and starts both counts again.
+    fn received_output(&self) {
+        self.0.lock().received += 1;
+    }
+
+    fn peak_buffered_outputs(&self) -> usize {
+        self.0.lock().peak_buffered
+    }
+
+    /// Returns the outputs read so far and resets the counters.
     fn take_outputs(&self) -> usize {
-        self.pages.store(0, Ordering::SeqCst);
-        self.outputs.swap(0, Ordering::SeqCst)
+        std::mem::take(&mut *self.0.lock()).outputs
     }
 }
 

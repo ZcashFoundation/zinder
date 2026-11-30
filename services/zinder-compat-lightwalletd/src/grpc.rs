@@ -2,9 +2,6 @@
 
 pub(crate) mod light_wallet;
 
-#[cfg(test)]
-mod utxo_buffer_tests;
-
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},

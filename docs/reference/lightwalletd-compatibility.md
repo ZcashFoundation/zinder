@@ -452,7 +452,7 @@ to the transport. See
 A timed Regtest fixture replay measured `SERVED_TIP_MISMATCH` in 2 of 25
 forwarded UTXO streams (8%). It sampled one request at the midpoint of each
 second in a modeled 25-second block interval, with five seconds of publication
-lag and a three-second tip wait on a clock compressed 2:1. The rate reflects
+lag and a three-second tip wait on a controlled clock. The rate reflects
 those fixture inputs. Use wallet serving for public Slipstream endpoints so
 each follow pass can refresh UTXOs at the locally indexed epoch.
 
