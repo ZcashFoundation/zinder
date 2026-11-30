@@ -306,6 +306,36 @@ mod tests {
     }
 
     #[test]
+    fn loopback_connections_have_separate_quotas_only_with_connection_key() -> Result<()> {
+        let client = |port| {
+            Some(ClientFairnessKey::Connection(SocketAddr::from((
+                Ipv4Addr::LOCALHOST,
+                port,
+            ))))
+        };
+        for (client_key, expected) in [
+            (RangeClientKey::Connection, None),
+            (RangeClientKey::Subnet, Some(Refusal::ClientQuota)),
+        ] {
+            let admissions = RangeAdmissions::new(
+                GrpcRangeAdmission {
+                    max_streams_per_client: NonZeroU32::MIN,
+                    client_key,
+                    ..GrpcRangeAdmission::default()
+                },
+                ClientAddressSource::Connection,
+                "wallet_query",
+            );
+            let first = admissions
+                .claim_client(client(10001))
+                .map_err(|reason| eyre!("{reason:?}"))?;
+            assert_eq!(admissions.claim_client(client(10002)).err(), expected);
+            drop(first);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn refuses_new_clients_at_capacity_and_recovers_after_a_release() -> Result<()> {
         let admissions = RangeAdmissions::new(
             GrpcRangeAdmission::default(),

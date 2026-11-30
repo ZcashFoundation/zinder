@@ -85,8 +85,9 @@ Other signals that need attention when they keep rising:
 - `zinder_grpc_request_receive_refusals_total`,
   `zinder_grpc_request_receive_timeouts_total`, and
   `zinder_grpc_response_send_stalls_total` while traffic is light: clients
-  open streams and send or read slowly. Limit connections per client at your
-  proxy. Behind a proxy, also set the listener's
+  open streams and send or read slowly. Follow the
+  [proxy rate-limit guidance](../runbooks/exposing-over-tls.md#add-access-control-and-rate-limits).
+  Behind a proxy, also set the listener's
   `trust_proxy_client_address`, as
   [Exposing over TLS](../runbooks/exposing-over-tls.md#keep-wallets-apart-in-the-receive-limit)
   describes, so that the receive limit tells the proxy's clients apart.

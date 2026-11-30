@@ -131,7 +131,7 @@ for network in $(docker inspect "$ingest" \
 done
 ```
 
-- Because wallets behind Tor share exit IPs, Zinder keys connections (`ip:port`), not IPs (except bare-IP proxy headers). Enforce per-client connection limits at your proxy as well.
+- Follow [ADR-0007, decision 10](../adrs/0007-node-failure-recovery-and-transport-policy.md#decision) for client identity. Configure proxy-side connection and request rate limits as described in [Add access control and rate limits](#add-access-control-and-rate-limits).
 
 Leave `TRUST_PROXY_CLIENT_ADDRESS` off (`false`) when wallets connect directly without a proxy.
 
@@ -147,7 +147,7 @@ Caddy checks `HEAD /readyz` once per new gRPC call (16 pooled connections, leavi
 
 ## Add access control and rate limits
 
-Before announcing a public endpoint, configure client authentication and per-client limits on connections, requests, and concurrent streams in Caddy or your edge gateway. Leave headroom for normal wallet sync bursts; per-client connection limits at the proxy prevent one client from opening many connections to bypass Zinder's per-connection receive limit.
+Before announcing a public endpoint, configure client authentication and rate limits on new connections and requests in Caddy or your edge gateway. Allow one new TLS connection per wallet every 10 seconds, with headroom for short retry bursts. If you set a concurrent-connection cap, allow at least 17 connections per syncing wallet during parallel range sync. Treat per-source-IP caps as a backstop sized for many wallets, because Tor exits, NATs, and onion service loopback addresses can carry connections for many wallets. See [ADR-0007, decision 10](../adrs/0007-node-failure-recovery-and-transport-policy.md#decision).
 
 <a id="enable-browser-wallets"></a>
 

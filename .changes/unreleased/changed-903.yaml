@@ -1,0 +1,7 @@
+kind: changed
+body: Public endpoint guidance now recommends connection-keyed wallet quotas and proxy connection-rate limits that account for Tor exits, onion loopback forwarding, per-poll TLS handshakes, and parallel range sync. Operators who cap concurrent connections should allow at least 17 per syncing wallet.
+time: 2026-11-30T00:00:00Z
+custom:
+    Bump: patch
+    PR: "903"
+    Upgrade: compatible
