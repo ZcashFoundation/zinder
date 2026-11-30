@@ -143,7 +143,9 @@ Every other crate is internal: `zinder-store`, `zinder-source`,
 
 On a public gRPC listener, register application middleware with
 `PublicGrpcServer::layer`. The client's `grpc-timeout` covers the work
-those layers do after readiness and before the response starts. Register
+those layers do after readiness and before the response starts. A layer that
+needs to reserve response time can look up `GrpcRequestDeadline` in the
+request extensions and call `expires_at()`. Register
 the shared gRPC-Web and CORS policy with
 `PublicGrpcServer::with_browser_transport`. It translates requests before
 the receive limits inspect their frames and formats deadline responses for

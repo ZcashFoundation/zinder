@@ -14,6 +14,8 @@ use zinder_runtime::{
 
 use super::config::{LightwalletdConfig, LightwalletdConfigError};
 
+mod unary_deadline;
+
 pub(super) fn bind(addr: SocketAddr) -> Result<(TcpListener, SocketAddr), LightwalletdConfigError> {
     let listen_error = |source| LightwalletdConfigError::Listen { addr, source };
     let listener = std::net::TcpListener::bind(addr).map_err(listen_error)?;
@@ -117,10 +119,12 @@ fn wallet_layers<S>(
 + use<S>
 where
     S: Service<Request<Body>, Response = Response<Body>> + Clone + Send + 'static,
+    S::Error: 'static,
     S::Future: Send + 'static,
 {
     ServiceBuilder::new()
         .layer(WalletRpcMetricsLayer::Lightwalletd.with_range_admission(policy, source))
+        .layer(tower::layer::layer_fn(unary_deadline::UnaryDeadline))
         .layer(ValidateRequestHeaderLayer::custom(UnsupportedBrowserCall))
         .into_inner()
 }

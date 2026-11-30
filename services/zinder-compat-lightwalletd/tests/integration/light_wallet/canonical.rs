@@ -286,6 +286,72 @@ async fn forwarded_transactions_queue_coalesce_and_refuse_only_past_their_waitin
 }
 
 #[tokio::test]
+async fn saturated_forwarded_unary_reads_refuse_before_ten_seconds() -> Result<()> {
+    use zinder_query::{ForwardedReadConfig, ForwardedReadKind, ForwardedReadLimit};
+
+    let reads = ForwardedReadLimit::new(ForwardedReadConfig::resolve(
+        Some(3),
+        Some(8_000),
+        None,
+        None,
+    )?);
+    let (fixture, _gate) = gated_transactions(0x51..=0x51, reads.clone())?;
+    let occupied = Arc::new(tokio::sync::Barrier::new(4));
+    let mut holders = tokio::task::JoinSet::new();
+    for kind in [
+        ForwardedReadKind::Transaction,
+        ForwardedReadKind::Utxo,
+        ForwardedReadKind::History,
+    ] {
+        let reads = reads.clone();
+        let occupied = Arc::clone(&occupied);
+        holders.spawn(async move {
+            reads
+                .node_call(kind, reads.deadline(), async move {
+                    occupied.wait().await;
+                    std::future::pending::<Result<(), zinder_source::SourceError>>().await
+                })
+                .await
+        });
+    }
+    tokio::time::timeout(Duration::from_secs(2), occupied.wait()).await?;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(
+        zinder_runtime::public_grpc_server(zinder_runtime::ClientAddressSource::Connection)
+            .add_service(fixture.adapter.into_server())
+            .serve_with_incoming(listener),
+    );
+    let mut client =
+        lightwalletd::compact_tx_streamer_client::CompactTxStreamerClient::connect(endpoint)
+            .await?;
+    let (mut balance_client, mut utxo_client) = (client.clone(), client.clone());
+    let mut tx = transaction(TransactionId::from_bytes([0x51; 32]));
+    let mut balance = super::balance_request();
+    let mut utxos = super::bounded_utxos(1);
+    let deadline = Duration::from_secs(10);
+    tx.set_timeout(deadline);
+    balance.set_timeout(deadline);
+    utxos.set_timeout(deadline);
+    let started = tokio::time::Instant::now();
+    let (tx, balance, utxos) = tokio::join!(
+        client.get_transaction(tx),
+        balance_client.get_taddress_balance(balance),
+        utxo_client.get_address_utxos(utxos),
+    );
+    let elapsed = started.elapsed();
+    server.abort();
+    for status in [tx.err(), balance.err(), utxos.err()] {
+        let status = status.ok_or_else(|| eyre!("a saturated forwarded read succeeded"))?;
+        super::refused_for_admission(&status);
+        assert!(status.metadata().get("grpc-retry-pushback-ms").is_some());
+    }
+    assert!(elapsed < deadline, "forwarded reads took {elapsed:?}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn ninety_six_concurrent_forwarded_transactions_all_complete_within_the_wait() -> Result<()> {
     let (fixture, gate) =
         gated_transactions(0x01..=0x60, zinder_query::ForwardedReadLimit::default())?;
@@ -1021,6 +1087,51 @@ async fn assert_unleased_during<T>(
         2,
         "{method_name} leased a generation"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn send_transaction_node_timeout_returns_pushback_before_the_client_deadline() -> Result<()> {
+    let fixture = Fixture::with_node_options(
+        [method("sendrawtransaction").reply(RpcReply::Delay(
+            Duration::from_secs(2),
+            Box::new(RpcReply::Close),
+        ))],
+        zinder_source::ZebraJsonRpcSourceOptions {
+            broadcast_timeout: Some(Duration::from_millis(200)),
+            ..Default::default()
+        },
+    )?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(
+        zinder_runtime::public_grpc_server(zinder_runtime::ClientAddressSource::Connection)
+            .add_service(fixture.adapter.into_server())
+            .serve_with_incoming(listener),
+    );
+    let mut client =
+        lightwalletd::compact_tx_streamer_client::CompactTxStreamerClient::connect(endpoint)
+            .await?;
+    let mut request = send();
+    let deadline = Duration::from_secs(10);
+    request.set_timeout(deadline);
+    let started = tokio::time::Instant::now();
+    let response = client.send_transaction(request).await;
+    server.abort();
+    let status = response
+        .err()
+        .ok_or_else(|| eyre!("stalled broadcast unexpectedly succeeded"))?;
+    assert_eq!(status.code(), Code::Unavailable, "{status}");
+    assert_eq!(
+        status
+            .get_details_error_info()
+            .map(|info| info.reason)
+            .as_deref(),
+        Some("NODE_UNAVAILABLE")
+    );
+    assert!(status.message().contains("sendrawtransaction timed out"));
+    assert!(status.metadata().get("grpc-retry-pushback-ms").is_some());
+    assert!(started.elapsed() < deadline);
     Ok(())
 }
 

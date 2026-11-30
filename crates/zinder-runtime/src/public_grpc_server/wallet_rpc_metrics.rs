@@ -24,7 +24,7 @@ use zinder_proto::{
 
 use super::{
     ClientAddressSource, GrpcRangeAdmission, MessageBoundaries,
-    grpc_timeout::DeadlineExpiry,
+    grpc_timeout::GrpcRequestDeadline,
     range_admission::{RangeAdmissions, RangePermit},
 };
 
@@ -332,7 +332,7 @@ where
         };
         request.extensions_mut().insert(method);
         let mut rpc = ObservedRpc::start(method, shape);
-        rpc.deadline = request.extensions().get::<DeadlineExpiry>().cloned();
+        rpc.deadline = request.extensions().get::<GrpcRequestDeadline>().cloned();
         if let Some(admissions) = self.range_admissions.as_ref().filter(|_| rpc.is_range()) {
             match admissions.claim(&request, self.surface) {
                 Ok(permit) => rpc.range_permit = Some(permit),
@@ -468,7 +468,7 @@ struct ObservedRpc {
     /// Set when the client's `grpc-timeout` bounds the call, so a call the
     /// deadline abandoned records `DEADLINE_EXCEEDED`, the status the client
     /// receives, instead of the default cancellation.
-    deadline: Option<DeadlineExpiry>,
+    deadline: Option<GrpcRequestDeadline>,
 }
 
 impl ObservedRpc {
@@ -524,7 +524,10 @@ impl ObservedRpc {
 impl Drop for ObservedRpc {
     fn drop(&mut self) {
         if self.outcome.code == Code::Cancelled
-            && self.deadline.as_ref().is_some_and(DeadlineExpiry::expired)
+            && self
+                .deadline
+                .as_ref()
+                .is_some_and(GrpcRequestDeadline::expired)
         {
             self.outcome = Outcome::plain(Code::DeadlineExceeded);
         }

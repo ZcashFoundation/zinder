@@ -805,7 +805,7 @@ const FORWARDED_READ_SETTINGS: [(&str, &str, &str, &str, &str); 4] = [
     (
         "FORWARDED_READ_WAIT_MS",
         "forwarded_read_wait_ms",
-        "10000",
+        "8000",
         "0",
         "30001",
     ),

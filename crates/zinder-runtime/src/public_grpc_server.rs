@@ -102,7 +102,7 @@ pub(crate) use self::call_termination::OpenGrpcCalls;
 pub use self::call_termination::{
     GrpcCallTermination, GrpcCallTerminationFuture, GrpcCallTerminationLayer,
 };
-pub use self::grpc_timeout::GrpcDeadline;
+pub use self::grpc_timeout::{GrpcDeadline, GrpcRequestDeadline};
 pub use self::proxy_protocol::GrpcProxyProtocol;
 pub use self::range_admission::{GrpcRangeAdmission, RangeClientKey};
 pub use self::response_compression::ResponseCompression;

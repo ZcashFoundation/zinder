@@ -806,7 +806,7 @@ fn resolve_forwarded_reads(
     }
     ForwardedReadConfig::resolve(
         compat.forwarded_read_max_concurrent,
-        compat.forwarded_read_wait_ms,
+        Some(compat.forwarded_read_wait_ms.unwrap_or(8_000)),
         compat.forwarded_read_waiters_per_slot,
         compat.forwarded_transaction_cache_bytes,
     )

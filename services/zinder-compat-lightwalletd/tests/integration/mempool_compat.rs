@@ -502,6 +502,42 @@ async fn lightwalletd_get_transaction_returns_a_mempool_transaction_at_height_ze
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn stalled_get_transaction_mempool_lookup_refuses_before_ten_seconds() -> eyre::Result<()> {
+    let (wallet_query, _store_fixture) = single_block_serving_query()?;
+    let mut surface = ScriptedMempoolSurface::with_entries(Vec::new());
+    surface.stall_transaction_lookup = true;
+    let adapter =
+        LightwalletdGrpcAdapter::new(wallet_query).with_mempool_surface(Arc::new(surface));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(
+        zinder_runtime::public_grpc_server(zinder_runtime::ClientAddressSource::Connection)
+            .add_service(adapter.into_server())
+            .serve_with_incoming(listener),
+    );
+    let mut client =
+        lightwalletd::compact_tx_streamer_client::CompactTxStreamerClient::connect(endpoint)
+            .await?;
+    let mut request = Request::new(transaction_filter(TransactionId::from_bytes([0x5a; 32])));
+    request.set_timeout(Duration::from_secs(10));
+    let started = tokio::time::Instant::now();
+    let lookup = client.get_transaction(request).await;
+    server.abort();
+    let status = lookup
+        .err()
+        .ok_or_else(|| eyre!("stalled mempool lookup unexpectedly succeeded"))?;
+    assert_eq!(status.code(), Code::Unavailable, "{status}");
+    assert!(
+        status
+            .message()
+            .contains("live mempool transaction lookup timed out")
+    );
+    assert!(status.metadata().get("grpc-retry-pushback-ms").is_some());
+    assert!(started.elapsed() < Duration::from_secs(10));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn lightwalletd_get_transaction_reports_not_found_without_a_mempool_surface()
 -> eyre::Result<()> {
     let (wallet_query, _store_fixture) = single_block_serving_query()?;
@@ -857,6 +893,7 @@ type SharedEventSenderSlot =
 
 struct ScriptedMempoolSurface {
     entries: Mutex<Vec<MempoolEntry>>,
+    stall_transaction_lookup: bool,
     absence_chain_epoch_id: Option<ChainEpochId>,
     snapshot_page_size: Option<usize>,
     retained_events: Arc<Mutex<Vec<MempoolEventEnvelope>>>,
@@ -870,6 +907,7 @@ impl ScriptedMempoolSurface {
     fn with_entries(entries: Vec<MempoolEntry>) -> Self {
         Self {
             entries: Mutex::new(entries),
+            stall_transaction_lookup: false,
             absence_chain_epoch_id: None,
             snapshot_page_size: None,
             retained_events: Arc::new(Mutex::new(Vec::new())),
@@ -1439,6 +1477,9 @@ impl MempoolSurface for ScriptedMempoolSurface {
         &self,
         transaction_id: TransactionId,
     ) -> Result<MempoolTransactionLookup, MempoolSurfaceError> {
+        if self.stall_transaction_lookup {
+            return std::future::pending().await;
+        }
         if let Some(entry) = self
             .entries
             .lock()
