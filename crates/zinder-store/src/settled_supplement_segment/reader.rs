@@ -1141,12 +1141,6 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
                 "supplement segment SHA-256 trailer or pinned digest mismatch".to_owned(),
             ));
         }
-        if let Some(mut scan) = self.one_pass_drop_behind() {
-            scan.consumed(ByteRange::new(
-                self.index.header.chunk_index_offset,
-                indexes_and_trailer.len(),
-            ));
-        }
         Ok(())
     }
 
@@ -1261,9 +1255,6 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
                 self.index.rows[row_idx].mark_invalid();
             })?;
             hashes.push(hash);
-        }
-        if let Some(mut scan) = self.one_pass_drop_behind() {
-            scan.consumed(ByteRange::new(self.index.header.row_index_offset, byte_len));
         }
         Ok(hashes)
     }
@@ -1494,10 +1485,8 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
                     row_range.offset,
                     &raw_row_index,
                 ))?;
+        // The row index stays cached: every reader opening this segment reads it again.
         let mut drop_behind = self.one_pass_drop_behind();
-        if let Some(scan) = &mut drop_behind {
-            scan.consumed(row_range);
-        }
         for step in plan.chunks() {
             let records = self.read_chunk_rows(step, verified_rows, drop_behind.as_mut())?;
             for (row_idx, record) in step.row_range().zip(records.iter()) {

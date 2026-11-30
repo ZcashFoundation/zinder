@@ -1165,12 +1165,6 @@ impl<S: PositionalByteSource> SettledRawBlockSegmentReader<S> {
                 "portable raw block segment length or SHA-256 mismatch".to_owned(),
             ));
         }
-        if let Some(mut scan) = self.one_pass_drop_behind() {
-            scan.consumed(ByteRange::new(
-                self.index.tx_table_offset,
-                index_and_trailer.len(),
-            ));
-        }
         Ok(())
     }
 
@@ -1427,9 +1421,6 @@ impl<S: PositionalByteSource> SettledRawBlockSegmentReader<S> {
                 .inspect_err(|_| row.mark_invalid())?;
             visit(tx_idx, SerializedBytesDigest::from_bytes(tx_entry.sha256))?;
         }
-        if let Some(mut scan) = self.one_pass_drop_behind() {
-            scan.consumed(tx_range);
-        }
         Ok(plan.tx_count)
     }
 
@@ -1464,9 +1455,6 @@ impl<S: PositionalByteSource> SettledRawBlockSegmentReader<S> {
                 .inspect_err(|_| self.index.rows[row_idx].mark_invalid())?;
             let digest = SerializedBytesDigest::from_bytes(entry.uncompressed_sha256);
             rows_meta.push((block_hash, digest));
-        }
-        if let Some(mut scan) = self.one_pass_drop_behind() {
-            scan.consumed(byte_range);
         }
         Ok(rows_meta)
     }

@@ -587,7 +587,7 @@ fence and warn only when recovery switches to a constrained reader.
 
 On Linux, constrained handles request release of the pages that one-pass
 scans consumed: cold verification, admission scans, and multi-block canonical
-replay. Served range reads keep their pages. The ratio compares file lengths with the full budget. Use cgroup memory and
+replay. Those scans release payload pages and keep segment indexes cached. Served range reads keep their pages. The ratio compares file lengths with the full budget. Use cgroup memory and
 disk I/O metrics to observe actual residency and reclaim. See
 [ADR-0005](../adrs/0005-bounded-process-memory.md) for the policy and
 [Size your host](../runbooks/deploying.md#step-3-size-your-host) for serving limits.
