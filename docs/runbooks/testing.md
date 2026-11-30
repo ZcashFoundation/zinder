@@ -215,6 +215,31 @@ Nextest has no rerun-failures flag, so copy the failed name into `-E`.
 `cargo test --workspace --all-features` works as a fallback runner, but it is
 not the gate.
 
+### Check slow lightwalletd range readers
+
+Run the historical h2 client matrix from the repository root:
+
+```bash
+scripts/test-h2-range-clients.sh
+```
+
+The script builds the tonic client in `scripts/h2-range-client/`, which
+sits outside the Cargo workspace with its own lockfile, once each for h2
+0.4.15, 0.4.16, 0.4.18, and 0.4.20. It pins each version in a copy of that
+lockfile and removes the client builds from `.tmp/` on exit. The test starts its own loopback compatibility
+listener over a 10,000-block fixture. Each client checks identity and gzip
+responses for ordered block delivery, `OK` trailers, and a connection
+that remains open. The output reports total HTTP/2 DATA frames, frames
+under 256 bytes, and one-byte frames for each case.
+
+To run only the workspace h2 client with identity, gzip, zstd, and both
+DATA frame budgets:
+
+```bash
+cargo nextest run --profile=ci-perf -p zinder-compat-lightwalletd \
+  -E 'test(sparse_range_completes_for_slow_h2_clients)' --success-output=final
+```
+
 ## Writing tests that CI can run
 
 Tests can run from a `cargo nextest archive` on a machine that did not build

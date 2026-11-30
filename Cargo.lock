@@ -6530,6 +6530,7 @@ dependencies = [
  "clap",
  "eyre",
  "futures-util",
+ "h2",
  "hex",
  "http",
  "http-body",

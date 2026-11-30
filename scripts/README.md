@@ -29,6 +29,7 @@ Every tracked script, harness, fixture helper, and policy asset under `scripts/`
 | [test-install-ci-tool.sh](test-install-ci-tool.sh) | Self-tests `install-ci-tool.sh` checksum verification and download failures |
 | [test-lthash16-backends.sh](test-lthash16-backends.sh) | Verifies `lthash16` backend equivalence across feature flags |
 | [test-personal-compose.sh](test-personal-compose.sh) | Starts the personal-node Compose bundle on a disposable Regtest chain and checks readiness |
+| [test-h2-range-clients.sh](test-h2-range-clients.sh) | Builds the standalone client in [h2-range-client/](h2-range-client/), which keeps its own lockfile, for each historical h2 release and runs slow lightwalletd range reads with it |
 | [test-nextest-selectors.sh](test-nextest-selectors.sh) | Verifies `.config/nextest.toml` profile selectors and test tier filters |
 | [test-base-proto-compatibility.sh](test-base-proto-compatibility.sh) | Tests `check-base-proto-compatibility.sh` on fixture contracts built with Buf, with and without the label |
 | [test-proto-break-approvals.sh](test-proto-break-approvals.sh) | Tests `check-proto-break-approvals.sh` on a fixture Git history with Buf and a fake `gh` |
