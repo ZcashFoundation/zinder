@@ -1,0 +1,7 @@
+kind: changed
+body: Public gRPC listeners now send uncompressed responses by default, even to clients that advertise `gzip` or `zstd`. Since v0.29.0, a client that advertised `gzip`, as Python grpcio does on every channel, made `zinder-compat-lightwalletd` compress every block of `GetBlockRange`, costing about 40 times the reader CPU of an uncompressed stream. To compress responses, set `query.response_compression`, `compat.response_compression`, or `explorer.response_compression` (`ZINDER_<SECTION>__RESPONSE_COMPRESSION`) to `zstd`, `gzip`, or both; `zstd` alone avoids compressing for clients that only advertise `gzip`. Listeners still accept compressed requests.
+time: 2026-11-30T02:31:07.444472369Z
+custom:
+    Bump: minor
+    PR: "836"
+    Upgrade: compatible
