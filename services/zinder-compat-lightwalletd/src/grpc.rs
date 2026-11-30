@@ -22,13 +22,12 @@ use tonic::{Request, Response, Status, codec::CompressionEncoding};
 use tonic_types::{ErrorDetails, StatusExt as _};
 use zinder_core::wire::WireDecodeError;
 use zinder_core::{
-    BlockHeight, BlockId, BlockSelector, BroadcastAccepted, BroadcastDuplicate,
-    BroadcastInvalidEncoding, BroadcastQueued, BroadcastRejected, BroadcastUnknown, ChainEpoch,
-    ChainEpochId, CompactBlockArtifact, CompactTransaction, MAX_SUBTREE_ROOTS_PER_REQUEST,
-    MinedTransaction, Network, NetworkUpgradeActivations, RawTransactionBytes, ShieldedProtocol,
-    SubtreeRootIndex, SubtreeRootRange, TransactionBroadcastOutcome, TransactionId,
-    TransparentAddressScriptHash, TransparentAddressTxIndexArtifact, TransparentUnspentOutput,
-    TxStatus,
+    BlockHeight, BlockSelector, BroadcastAccepted, BroadcastDuplicate, BroadcastInvalidEncoding,
+    BroadcastQueued, BroadcastRejected, BroadcastUnknown, ChainEpoch, ChainEpochId,
+    CompactBlockArtifact, CompactTransaction, MAX_SUBTREE_ROOTS_PER_REQUEST, MinedTransaction,
+    Network, NetworkUpgradeActivations, RawTransactionBytes, ShieldedProtocol, SubtreeRootIndex,
+    SubtreeRootRange, TransactionBroadcastOutcome, TransactionId, TransparentAddressScriptHash,
+    TransparentAddressTxIndexArtifact, TransparentUnspentOutput, TxStatus,
     wire::{
         decode_internal_transaction_id, decode_rpc_block_hash_bytes, encode_bip70_chain_name,
         encode_internal_transaction_id, encode_rpc_block_hash_bytes, encode_rpc_block_hash_hex,
@@ -1833,36 +1832,7 @@ impl<Query: WalletQueryApi> SubtreeRootReads for Query {
         range: SubtreeRootRange,
         epoch: ChainEpoch,
     ) -> Result<SubtreeRoots, QueryError> {
-        if self
-            .current_chain_epoch()
-            .is_none_or(|current| current.id == epoch.id)
-        {
-            let page = self.subtree_roots(range, Some(epoch.id)).await;
-            if !matches!(page, Err(QueryError::ChainEpochPinUnavailable { .. })) {
-                return page;
-            }
-        }
-
-        let opening_tip = BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash);
-        let unavailable = || QueryError::ChainEpochPinUnavailable {
-            chain_epoch_id: epoch.id,
-        };
-        let resolved = self
-            .block_id_by_selector(BlockSelector::Height(opening_tip.height), None)
-            .await
-            .map_err(|error| {
-                if matches!(error, QueryError::BlockNotInBestChain) {
-                    unavailable()
-                } else {
-                    error
-                }
-            })?;
-        if resolved.chain_epoch.network != epoch.network || resolved.block_id != opening_tip {
-            return Err(unavailable());
-        }
-        // Read from the same epoch that proved the opening tip is canonical.
-        self.subtree_roots(range, Some(resolved.chain_epoch.id))
-            .await
+        self.subtree_roots_on_branch(range, epoch).await
     }
 }
 

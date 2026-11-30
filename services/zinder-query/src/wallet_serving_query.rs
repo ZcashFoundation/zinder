@@ -207,6 +207,9 @@ fn validate_transparent_history_cursor_key(
 }
 
 #[cfg(test)]
+mod subtree_root_tests;
+
+#[cfg(test)]
 mod tests {
     use std::error::Error;
 
@@ -1959,6 +1962,33 @@ where
             serving_read::read_at(self.pin(at_epoch_id), move |pair| async move {
                 let chain_epoch = Self::chain_epoch(&pair, at_epoch_id)?;
                 canonical_subtree_roots(pair.canonical(), chain_epoch, subtree_root_range).await
+            })
+            .await
+        })
+        .await
+    }
+
+    async fn subtree_roots_on_branch(
+        &self,
+        range: zinder_core::SubtreeRootRange,
+        opening_epoch: ChainEpoch,
+    ) -> Result<SubtreeRoots, QueryError> {
+        serving_read::record("subtree_roots_in_range", None, async {
+            validate_subtree_root_range(range)?;
+            serving_read::read_at(self.ephemeral_pin(None), move |pair| async move {
+                let chain_epoch = pair.chain_epoch();
+                if chain_epoch != opening_epoch {
+                    crate::require_subtree_root_opening_tip(
+                        opening_epoch,
+                        Self::resolve_block_id_by_selector(
+                            &pair,
+                            BlockSelector::Height(opening_epoch.visible_tip_height),
+                            chain_epoch,
+                        )
+                        .await,
+                    )?;
+                }
+                canonical_subtree_roots(pair.canonical(), chain_epoch, range).await
             })
             .await
         })

@@ -70,6 +70,7 @@ A separate canonical writer can initialize from a publisher checkpoint after pri
 
 ## Revision history
 
+- 2026-11-30. Wallet-serving subtree-root streams keep the opening tip's root limit and verify that tip in the same serving pair that reads each later page.
 - 2026-11-29. Decision 6 renews construction leases while a build step records progress, bounds each renewal to one lease duration past that progress, judges every lease decision on the build's own clock, bounds the projector's wait for each renewal, retries a failed renewal at shrinking intervals until the lease expires, authorizes READY and FENCED publication at a measurement taken after the persisted control record is read and never earlier than the reading before the promotion heartbeat plus the time measured since, and rejects timer-based renewal and lease times taken from the heartbeat.
 - 2026-11-29. Decision 3 names `zinder-materializer` as the owner of the materialized-view primary and scopes the secondary rule to the `rocksdb` topology.
 - 2026-11-29. Decision 8 ships at contract revision 17 for `CompactBlocksInRange`, which is unbounded in width; `CompactNullifiersInRange` keeps its pinned pair. An interrupted range reports the header's settled tip as its settlement cutoff, and a client discards delivered items above it before reading every height it did not keep.
