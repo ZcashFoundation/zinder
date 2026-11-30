@@ -2,7 +2,7 @@
 
 mod measurements;
 
-use std::{pin::pin, sync::Arc, time::Duration};
+use std::{convert::Infallible, pin::pin, sync::Arc, time::Duration};
 
 use eyre::{Result, ensure, eyre};
 
@@ -17,15 +17,16 @@ use tokio::{
     task::{JoinHandle, JoinSet},
     time::Instant,
 };
-use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{
-    Request,
-    transport::{Channel, Endpoint, Server},
+    Code, Request, Status,
+    body::Body,
+    server::NamedService,
+    transport::{Channel, Endpoint},
 };
+use tower::Service;
 use zebra_chain::{
     parameters::NetworkUpgrade, serialization::ZcashDeserializeInto as _, transaction::Transaction,
 };
-use zinder_compat_lightwalletd::{CanonicalReaderSlot, LightwalletdGrpcAdapter};
 use zinder_core::{
     BlockHeight, BlockId, Network, NetworkUpgradeActivations, UnixTimestampMillis,
     wire::decode_rpc_transaction_id_hex,
@@ -39,6 +40,10 @@ use zinder_query::{
     OrderedBroadcaster, RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot,
     WalletServingQuery, WalletServingReadPair,
 };
+use zinder_runtime::{
+    BrowserOrigins, ClientAddressSource, GrpcProxyProtocol, RangeAdmissionPolicy, Readiness,
+    ReadinessState, RuntimeService, SupervisedRuntime,
+};
 use zinder_source::{NodeAuth, NodeSource as _, NodeTarget, ZebraJsonRpcSource};
 use zinder_store::{
     CanonicalBaselinePublication, CanonicalReorgPolicy, CanonicalStoreBuildPlan, RawBlobRetention,
@@ -51,9 +56,13 @@ use zinder_testkit::{
 };
 
 use self::measurements::BurstMetrics;
+use crate::{
+    CanonicalReaderSlot, LightwalletdGrpcAdapter,
+    runtime::listener::{BrowserListener, serve_listener},
+};
 
 const ACTIVATION: u32 = 140;
-const CLIENT_COUNTS: [usize; 3] = [8, 24, 96];
+const CLIENT_COUNTS: [usize; 5] = [8, 24, 32, 96, 128];
 const TRANSACTIONS: usize = 24;
 const RESPONSE_BUDGET: Duration = Duration::from_secs(9);
 const TIP_OVERLAP_BUDGET: Duration = Duration::from_secs(5);
@@ -285,16 +294,11 @@ impl Serving {
             DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT,
             ForwardedReadLimit::default(),
         );
-        let wallet = ServingMode::start(
-            "wallet",
-            tip.height.value(),
-            Server::builder().add_service(wallet.into_server()),
-        )
-        .await?;
+        let wallet = ServingMode::start("wallet", tip.height.value(), wallet.into_server()).await?;
         let light_wallet = ServingMode::start(
             "light-wallet",
             tip.height.value(),
-            Server::builder().add_service(light_wallet.into_server()),
+            light_wallet.into_server(),
         )
         .await?;
         Ok(Self {
@@ -426,18 +430,34 @@ struct ServingMode {
     name: &'static str,
     endpoint: Endpoint,
     tip_client: Client,
-    server: JoinHandle<Result<(), tonic::transport::Error>>,
+    server: JoinHandle<std::io::Result<()>>,
 }
 
 impl ServingMode {
-    async fn start(
-        name: &'static str,
-        height: u32,
-        server: tonic::transport::server::Router,
-    ) -> Result<Self> {
+    async fn start<S>(name: &'static str, height: u32, service: S) -> Result<Self>
+    where
+        S: Service<http::Request<Body>, Response = http::Response<Body>, Error = Infallible>
+            + NamedService
+            + Clone
+            + Send
+            + Sync
+            + 'static,
+        S::Future: Send + 'static,
+    {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let endpoint = Endpoint::from_shared(format!("http://{}", listener.local_addr()?))?;
-        let server = tokio::spawn(server.serve_with_incoming(TcpListenerStream::new(listener)));
+        let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd);
+        let readiness = Readiness::new(ReadinessState::ready(Some(height)));
+        let settings = BrowserListener {
+            browser_origins: &BrowserOrigins::default(),
+            client_address: ClientAddressSource::default(),
+            proxy_protocol: GrpcProxyProtocol::default(),
+            tls: None,
+            range_admission: RangeAdmissionPolicy::default(),
+        };
+        let server = tokio::spawn(serve_listener(
+            &runtime, service, listener, &settings, &readiness,
+        )?);
         let tip_client = Client::new(endpoint.connect().await?);
         Ok(Self {
             height,
@@ -462,7 +482,8 @@ impl ServingMode {
                 reply = &mut sending => Err(eyre!("{} send completed before the tip probe: {reply:?}", self.name)),
                 probe = async {
                     node_replied.await?;
-                    assert_tip(&mut tip_client, self.height).await
+                    assert_tip(&mut tip_client, self.height).await?;
+                    Ok::<_, eyre::Report>(())
                 } => probe,
             }
         })
@@ -497,41 +518,68 @@ impl ServingMode {
                 }
             },
         ));
-        let mut tip_client = self.tip_client.clone();
         let sends_done = Notify::new();
-        let (results, tip_checks) = tokio::join!(
+        let (results, probes) = tokio::join!(
             async {
                 let results = sends.await;
                 sends_done.notify_one();
                 results
             },
-            async {
-                let mut checks = 0;
-                loop {
-                    assert_tip(&mut tip_client, self.height).await?;
-                    checks += 1;
-                    tokio::select! {
-                        biased;
-                        () = sends_done.notified() => return Ok::<_, eyre::Report>(checks),
-                        () = tokio::time::sleep(Duration::from_millis(1)) => {}
-                    }
-                }
-            }
+            self.probe_during_wave(&sends_done)
         );
-        metrics.report(self.name, phase, &results, tip_checks?);
+        let probes = probes?;
+        metrics.report(self.name, phase, &results, &probes);
+        let mut retries = Vec::new();
+        let mut backoff = probes.retry_after;
         for (sample, tx) in results.into_iter().zip(submissions) {
-            let reply = sample.reply?;
-            assert_eq!(
-                reply.error_code, expected_code,
-                "{phase} {}: {}",
-                self.name, reply.error_message
-            );
-            if expected_code == 0 {
-                assert_eq!(reply.error_message, tx.txid);
+            match sample.reply {
+                Ok(reply) => assert_send_reply(&reply, tx, expected_code),
+                Err(status) => {
+                    backoff = backoff.max(receive_backoff(&status)?);
+                    retries.push(tx);
+                }
             }
         }
         assert_eq!(metrics.refusals(), 0, "{phase} {}", self.name);
+        assert_eq!(
+            metrics.receive_refusals(),
+            retries.len() + probes.receive_refusals,
+            "{phase} {}",
+            self.name
+        );
+        if !backoff.is_zero() {
+            tokio::time::sleep(backoff).await;
+            for tx in retries {
+                let reply = send(self.tip_client.clone(), tx.request.clone()).await?;
+                assert_send_reply(&reply, tx, expected_code);
+            }
+            assert_tip(&mut self.tip_client.clone(), self.height).await?;
+        }
         Ok(())
+    }
+
+    async fn probe_during_wave(&self, sends_done: &Notify) -> Result<TipProbes> {
+        let mut client = self.tip_client.clone();
+        let mut probes = TipProbes::default();
+        loop {
+            let interval = match assert_tip(&mut client, self.height).await {
+                Ok(()) => {
+                    probes.successes += 1;
+                    Duration::from_millis(1)
+                }
+                Err(status) => {
+                    let backoff = receive_backoff(&status)?;
+                    probes.receive_refusals += 1;
+                    probes.retry_after = probes.retry_after.max(backoff);
+                    backoff
+                }
+            };
+            tokio::select! {
+                biased;
+                () = sends_done.notified() => return Ok(probes),
+                () = tokio::time::sleep(interval) => {}
+            }
+        }
     }
 }
 
@@ -547,13 +595,47 @@ struct SendSample {
     reply: Result<SendResponse, tonic::Status>,
 }
 
+#[derive(Default)]
+struct TipProbes {
+    successes: usize,
+    receive_refusals: usize,
+    retry_after: Duration,
+}
+
+fn assert_send_reply(reply: &SendResponse, submission: &Submission, expected_code: i32) {
+    assert_eq!(reply.error_code, expected_code, "{}", reply.error_message);
+    if expected_code == 0 {
+        assert_eq!(reply.error_message, submission.txid);
+    }
+}
+
+fn receive_backoff(status: &Status) -> Result<Duration> {
+    ensure!(
+        status.code() == Code::Unavailable
+            && status.message()
+                == "server is receiving too many requests at once; retry with backoff",
+        "unexpected gRPC status: {status}"
+    );
+    let delay: u64 = status
+        .metadata()
+        .get("grpc-retry-pushback-ms")
+        .ok_or_else(|| eyre!("receive refusal has no retry pushback"))?
+        .to_str()?
+        .parse()?;
+    ensure!(
+        (500..=1500).contains(&delay),
+        "unexpected receive pushback: {delay}"
+    );
+    Ok(Duration::from_millis(delay))
+}
+
 async fn send(mut client: Client, tx: RawTransaction) -> Result<SendResponse, tonic::Status> {
     let mut request = Request::new(tx);
     request.set_timeout(RESPONSE_BUDGET);
     Ok(client.send_transaction(request).await?.into_inner())
 }
 
-async fn assert_tip(client: &mut Client, height: u32) -> Result<()> {
+async fn assert_tip(client: &mut Client, height: u32) -> Result<(), Status> {
     let mut request = Request::new(ChainSpec {});
     request.set_timeout(RESPONSE_BUDGET);
     assert_eq!(

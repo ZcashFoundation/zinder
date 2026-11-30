@@ -13,13 +13,14 @@ use metrics::{
 use parking_lot::Mutex;
 use zinder_query::BROADCAST_BYTE_BUDGET;
 
-use super::SendSample;
+use super::{SendSample, TipProbes};
 
 #[derive(Clone, Default)]
 pub(super) struct BurstMetrics {
     report_enabled: bool,
     bytes: Arc<InFlightBytes>,
     refusals: Arc<AtomicU64>,
+    receive_refusals: Arc<AtomicU64>,
     slot_waits: Arc<AtomicU64>,
 }
 
@@ -39,6 +40,7 @@ impl BurstMetrics {
         bytes.peak = 0.0;
         drop(bytes);
         self.refusals.store(0, Ordering::Relaxed);
+        self.receive_refusals.store(0, Ordering::Relaxed);
         self.slot_waits.store(0, Ordering::Relaxed);
     }
 
@@ -46,12 +48,16 @@ impl BurstMetrics {
         self.refusals.load(Ordering::Relaxed)
     }
 
+    pub(super) fn receive_refusals(&self) -> usize {
+        usize::try_from(self.receive_refusals.load(Ordering::Relaxed)).unwrap_or(usize::MAX)
+    }
+
     pub(super) fn report(
         &self,
         mode: &str,
         phase: &str,
         results: &[SendSample],
-        tip_checks: usize,
+        probes: &TipProbes,
     ) {
         if !self.report_enabled {
             return;
@@ -81,12 +87,14 @@ impl BurstMetrics {
             budget_transactions_at_max_size = BROADCAST_BYTE_BUDGET / max_tx_bytes,
             peak_in_flight_bytes,
             budget_refusals = self.refusals(),
+            receive_refusals = self.receive_refusals(),
             node_call_slot_waits = self.slot_waits.load(Ordering::Relaxed),
             send_p50_us = percentile(50),
             send_p99_us = percentile(99),
             ?error_codes,
             ?grpc_codes,
-            tip_checks,
+            tip_checks = probes.successes,
+            tip_receive_refusals = probes.receive_refusals,
         );
     }
 }
@@ -100,6 +108,13 @@ impl Recorder for BurstMetrics {
         match key.name() {
             "zinder_query_broadcast_budget_refusals_total" => {
                 Counter::from_arc(self.refusals.clone())
+            }
+            "zinder_grpc_request_receive_refusals_total"
+                if key
+                    .labels()
+                    .any(|label| label.key() == "pool" && label.value() == "request") =>
+            {
+                Counter::from_arc(self.receive_refusals.clone())
             }
             "zinder_node_request_admission_waits_total"
                 if key.labels().any(|label| {

@@ -2,7 +2,7 @@
 
 mod compact_block_serving;
 pub mod config;
-mod listener;
+pub(crate) mod listener;
 mod supervision;
 
 pub(crate) use listener::unary_deadline::UnaryResponseDeadline;

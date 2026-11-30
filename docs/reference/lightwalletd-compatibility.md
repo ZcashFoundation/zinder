@@ -350,7 +350,7 @@ When an earlier endpoint was unreachable, a later duplicate or queued answer ret
 
 Code -27 covers both a duplicate already in the mempool and one already mined, so only `errorMessage` tells them apart. When no node answers, the call fails with `UNAVAILABLE` and returns no `SendResponse`, so a client reads the gRPC status and not `errorCode`. The ZODL OHTTP gateway (`zodl-ohttp` `ecf9134`, `gateway/src/send_outcome.rs:17-40,108-171`) classifies a `SendResponse` from its code and message text, and counts a re-broadcast of a mined or mempool transaction as benign.
 
-On Zebra 7.1.0, each serving mode absorbed 12 first sends and up to 96 concurrent replays with zero refusals. The fixture used 207 to 208 byte transparent v6 spends. Orchard-to-Ironwood migration capacity remains unmeasured. [NU7 broadcast burst](../runbooks/testing.md#nu7-broadcast-burst)
+On Zebra 7.1.0 Regtest, each serving mode accepted 12 first sends and absorbed up to 128 concurrent replays with zero receive-pool or byte-budget refusals. The test used the production gRPC listener with its default 32 concurrent request-body receive slots and sent 207 to 208 byte transparent v6 spends over loopback. The 128-client result is specific to this workload. Orchard-to-Ironwood migration capacity remains unmeasured. [NU7 broadcast burst](../runbooks/testing.md#nu7-broadcast-burst)
 
 ### `GetStandardFee`
 

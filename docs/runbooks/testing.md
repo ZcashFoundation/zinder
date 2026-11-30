@@ -687,12 +687,13 @@ ZINDER_TEST_NU7_BURST=1 cargo nextest run -p zinder-compat-lightwalletd \
   --profile=ci-live --run-ignored=all --no-capture -E 'test(/^live::nu7_burst::/)'
 ```
 
-The scenario starts both gRPC serving modes below NU7, then mines across the
-activation. Each mode sends 12 distinct spends for the first time. Both modes
-replay the signed transactions with 8, 24, and 96 independent clients while
-the transactions are pending and again after mining. The 96-client wave
-repeats the 24 signed transactions. Both modes talk to the node through a
-local TCP proxy. Wallet serving also has one direct fallback to the same node.
+The scenario starts both gRPC serving modes on the production listener below
+NU7, then mines across the activation. Each mode sends 12 distinct spends for
+the first time. Both modes replay the signed transactions with 8, 24, 32, 96,
+and 128 independent clients while the transactions are pending and again
+after mining. Waves above 24 clients repeat signed transactions. Both modes
+talk to the node through a local TCP proxy. Wallet serving also has one
+direct fallback to the same node.
 A separate tip probe in each mode must finish while the proxy holds the
 node's reply to a resubmission. After mining, the test
 stops the proxy and checks that a resubmission through the fallback returns
@@ -701,9 +702,11 @@ the transaction id with code 0.
 On Zebra, set `ZINDER_TEST_NU7_BURST_REPORT=1` to log the measurements.
 Each `nu7_broadcast_burst` log entry reports the mode, phase, client count,
 transaction sizes, peak reserved broadcast bytes, byte-budget refusals,
-node-call slot waits, send p50 and p99 in microseconds, response-code counts,
-and successful tip probes. The client times the gRPC request after opening
-its connection. The fixture uses transparent inputs and outputs, so its
+request-receive refusals, node-call slot waits, first-attempt send p50 and
+p99 in microseconds, response-code counts, and tip probes. The client times
+the gRPC request after opening its connection. The test retries any
+receive-refused sends serially after the wave and the advertised pushback.
+The fixture uses transparent inputs and outputs, so its
 transaction bytes and node validation cost differ from an Orchard-to-Ironwood
 migration.
 
