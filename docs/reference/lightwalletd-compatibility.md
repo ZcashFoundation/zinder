@@ -177,7 +177,7 @@ These methods wait when they select a height:
 
 In light-wallet serving, forwarded `GetAddressUtxos`, `GetAddressUtxosStream`, `GetTaddressBalance`, and `GetTaddressBalanceStream` calls also wait when the node answers at a tip height above the served tip. A waiting call drops any held forwarded-read permits first, waits up to the shorter of `compat.tip_wait_ms` and the request's remaining forwarded-read wait budget, then recaptures the served view and retries the node lookup at most once. Multi-page UTXO disagreement at the same tip and non-advancing forks fail at once without waiting.
 
-A hash-only selector never waits and keeps its immediate `NOT_FOUND`. `GetLatestBlock`, `GetLightdInfo`, `GetLatestTreeState`, `GetTransaction`, `SendTransaction`, the mempool methods, `GetTaddressTxids`, `GetTaddressTransactions`, wallet-serving transparent-address reads, `GetSubtreeRoots`, and native `WalletQuery` never wait.
+A hash-only selector never waits and keeps its immediate `NOT_FOUND`. `GetLatestBlock`, `GetLightdInfo`, `GetLatestTreeState`, `SendTransaction`, the mempool methods, `GetTaddressTxids`, `GetTaddressTransactions`, wallet-serving transparent-address reads, `GetSubtreeRoots`, and native `WalletQuery` never wait.
 
 A request waits only when its height is above the visible tip by at most `compat.tip_wait_max_blocks` blocks (default 2). It waits up to `compat.tip_wait_ms` milliseconds (default 3000, and 0 turns the wait off). At most `compat.tip_wait_max_waiters` requests (default 256) wait at once, and a request that finds them all taken immediately returns `UNAVAILABLE` with [retry pushback](error-vocabulary.md#retry-pushback). [Configuration](configuration.md) lists the settings and their limits. The default wait is provisional until cross-region skew has been measured, and operators can raise it.
 
@@ -297,13 +297,19 @@ Light-wallet serving requires every completed root from index zero in each pool 
 The request must carry a transaction id; an empty hash is `INVALID_ARGUMENT`. Zinder reads the canonical chain first. On a miss, it asks the writer's live mempool through ingest control, for up to 8 seconds within the [unary response budget](#rpc-wait-budgets).
 
 - A pending transaction is returned at height 0, the protocol's "in the mempool" marker, as lightwalletd returns it from Zebra.
-- A transaction in neither place is `NOT_FOUND`, but only when the writer answered at the same chain epoch as the canonical read. A miss at another epoch is a retryable `UNAVAILABLE`.
+- A transaction in neither place is `NOT_FOUND` only when the writer answered at the same chain epoch as the canonical read.
 - On a store whose history starts at a checkpoint, a mempool miss is `FAILED_PRECONDITION` with `CANONICAL_HISTORY_UNAVAILABLE`, because the transaction may be mined below the checkpoint.
 - A failed mempool read is `UNAVAILABLE` because the transaction may be pending. A timeout also carries retry pushback.
 
+After a search of complete canonical history misses, a mempool miss at a newer writer epoch makes the reader wait for a publication at or beyond that epoch. The reader then re-reads its canonical view once. If it finds the transaction, the reply carries the exact mined height. If it searches the writer's exact epoch and still misses, it returns `NOT_FOUND` from the two matching results. The wait and re-read share a budget of up to `compat.tip_wait_ms` (default 3,000 ms), capped at 3 seconds. It uses the time left in the same [unary response budget](#rpc-wait-budgets) after the initial reads, with up to 50 ms reserved for the handler to return the retry status before the listener's cutoff. A client `grpc-timeout` can shorten the budget. Setting `compat.tip_wait_ms` to 0 disables this recovery. Transaction lookups share the `compat.tip_wait_max_waiters` capacity.
+
+If the epoch mismatch remains unresolved, the reader returns `UNAVAILABLE` with [retry pushback](error-vocabulary.md#retry-pushback) in `grpc-retry-pushback-ms` and the message text `retry with a fresh snapshot`. This includes an expired wait, a full waiter pool, and a miss from an older writer epoch. [Metrics](metrics.md#zinder-compat-lightwalletd) lists the refusal counter.
+
 Wallet SDKs treat height 0 as pending and `NOT_FOUND` as an unknown id, so a just-broadcast transaction reads as pending.
 
-Light-wallet serving uses the admitted store's persisted retention. A missing body in a store that retains transaction bodies returns `NOT_FOUND` with `ARTIFACT_UNAVAILABLE`. If the store omits transaction bodies, Zinder looks up the transaction's canonical location and reads the body as [Verified transaction bytes](#verified-transaction-bytes) describes. A digest mismatch returns `DATA_LOSS`. A transaction absent from the captured canonical view goes through the ingest mempool lookup after a served-tip check when the store omits transaction bodies.
+Light-wallet serving uses the admitted store's persisted retention. A missing body in a store that retains transaction bodies returns `NOT_FOUND` with `ARTIFACT_UNAVAILABLE`. If the store omits transaction bodies, Zinder looks up the transaction's canonical location and reads the body as [Verified transaction bytes](#verified-transaction-bytes) describes. A digest mismatch returns `DATA_LOSS`. A transaction absent from the captured canonical view goes through the ingest mempool lookup after a served-tip check when the store omits transaction bodies. A recovery read verifies the forwarding node against the fresh tip before it reports absence.
+
+In wallet and light-wallet serving, an initial lookup or recovery read that finds the canonical location and then runs out of time reading the forwarded body returns `TRANSACTION_BODY_UNAVAILABLE` with retry pushback.
 
 Forwarded lookups wait for a slot as [Admission](#admission) describes. Reads of retained transaction bodies use the local path.
 
@@ -466,7 +472,7 @@ A timed-out `SendTransaction` may already have reached the node. Check transacti
 | `GetLatestBlock`, `GetLightdInfo`, `GetLatestTreeState` | 9 s unary limit for local reads | 10 s unary in Zingo, Edge, legacy ZODL Android, and the OHTTP gateway. 30 s in Slipstream |
 | `GetBlock`, `GetBlockNullifiers` | Up to 3 s for tip catch-up within the 9 s unary limit | Same unary budgets |
 | `GetTreeState` | Up to 3 s for tip catch-up and 2 s for replay admission within the 9 s unary limit | Same unary budgets |
-| `GetTransaction` | Up to 8 s for forwarded-read admission or 8 s for the mempool lookup, subject to one 9 s unary limit across both | Same unary budgets |
+| `GetTransaction` | Up to 8 s for forwarded-read admission, up to 8 s for the mempool lookup, and up to 3 s for epoch recovery, all within one 9 s unary limit | Same unary budgets |
 | `GetTaddressBalance`, `GetAddressUtxos` | Up to 8 s to wait for forwarded-read slots, with tip catch-up sharing that wait budget, within the 9 s unary limit | Same unary budgets |
 | `SendTransaction`, `GetStandardFee` | 9 s unary limit across endpoint verification and node calls | Same unary budgets |
 | `Ping` | Requested sleep within the 9 s unary limit, when enabled | Same unary budgets |

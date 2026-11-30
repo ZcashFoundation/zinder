@@ -211,11 +211,15 @@ mod subtree_root_tests;
 
 #[cfg(test)]
 mod tests {
-    use std::error::Error;
+    use std::{error::Error, sync::Arc, time::Duration};
 
     use zinder_core::{
         BlockHash, BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest,
-        CanonicalBlockFactsSequenceDigestVersion, ChainEpochId, TransparentAddressScriptHash,
+        CanonicalBlockFactsSequenceDigestVersion, ChainEpochId, Network,
+        TransparentAddressScriptHash,
+    };
+    use zinder_testkit::{
+        ChainFixture, WalletServingStoreFixture, sample_regtest_upgrade_activations,
     };
     use zinder_wallet_projection::{
         WalletAddressTransactionKey, WalletCanonicalSourceIdentity, WalletProjectionSourcePosition,
@@ -225,6 +229,46 @@ mod tests {
         QueryError, TransparentAddressTxIdsInRangeRequest, TransparentHistoryCursor,
         validate_transparent_history_cursor_key,
     };
+
+    use crate::{
+        RocksDbCanonicalReader, RocksDbWalletReader, WalletQueryApi, WalletServingPairSlot,
+        WalletServingQuery, WalletServingReadPair,
+        observed_canonical_reader::ObservedCanonicalReader,
+    };
+
+    #[tokio::test(start_paused = true)]
+    async fn transaction_deadline_includes_waiting_for_a_replacement_reader()
+    -> Result<(), Box<dyn Error>> {
+        let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(1);
+        let mut store =
+            WalletServingStoreFixture::from_chain(&chain, &sample_regtest_upgrade_activations())?;
+        let (canonical, wallet) = store.take_readers()?;
+        let reader = Arc::new(ObservedCanonicalReader::new(RocksDbCanonicalReader::new(
+            canonical,
+        )?));
+        reader.fail_next_mined_transaction();
+        let pair = Arc::new(WalletServingReadPair::new(
+            reader,
+            Arc::new(RocksDbWalletReader::new(wallet)),
+        )?);
+        let epoch = pair.chain_epoch().id;
+        let slot = WalletServingPairSlot::new(Arc::clone(&pair));
+        let query = WalletServingQuery::from_serving_pair_slot(slot);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+
+        let lookup = query
+            .transaction_before(
+                zinder_core::TransactionId::from_bytes([0x89; 32]),
+                epoch,
+                deadline,
+            )
+            .await?;
+
+        assert!(lookup.is_none());
+        assert_eq!(tokio::time::Instant::now(), deadline);
+        assert!(pair.has_missing_table_file());
+        Ok(())
+    }
 
     #[test]
     fn transparent_history_continuation_rejects_pair_replacement_and_preserves_current_paging()
@@ -730,6 +774,64 @@ async fn refresh_byte_evidence(
 }
 
 impl<Broadcaster, NativeIngest> WalletServingQuery<Broadcaster, NativeIngest> {
+    async fn canonical_transaction(
+        pair: &WalletServingReadPair,
+        id: TransactionId,
+        at_epoch_id: Option<ChainEpochId>,
+    ) -> Result<TransactionStatus, QueryError> {
+        let chain_epoch = Self::chain_epoch(pair, at_epoch_id)?;
+        let Some(transaction) = pair
+            .canonical()
+            .mined_transaction(id)
+            .await
+            .map_err(QueryError::canonical_read)?
+        else {
+            return Ok(TransactionStatus {
+                chain_epoch,
+                status: TxStatus::NotFound,
+            });
+        };
+        let location = transaction.location;
+        let header = transaction
+            .block_header
+            .ok_or(QueryError::BlockNotInBestChain)?;
+        let chain_context = MinedTransactionChainContext::from_response_epoch(
+            &chain_epoch,
+            location.block_height,
+            pair.network_upgrade_activations()
+                .consensus_branch_id_at(location.block_height),
+            header.block_time,
+        );
+        Ok(TransactionStatus {
+            chain_epoch,
+            status: TxStatus::Mined(MinedTransaction::new(
+                location,
+                chain_context,
+                transaction
+                    .transaction_blob
+                    .map(|blob| blob.raw_transaction_bytes),
+            )),
+        })
+    }
+
+    async fn fill_transaction_body(
+        pair: &WalletServingReadPair,
+        lookup: &mut TransactionStatus,
+        source: Option<&crate::cold_transaction::ColdTransactionSource>,
+    ) -> Result<(), QueryError> {
+        if let (TxStatus::Mined(mined), Some(source)) = (&mut lookup.status, source)
+            && mined.raw_transaction_bytes.is_none()
+        {
+            let bytes = tokio::select! {
+                biased;
+                () = pair.reads_revoked() => return Err(pair.revoked_read_error()),
+                bytes = source.fetch(pair.canonical(), mined.location) => bytes?,
+            };
+            mined.raw_transaction_bytes = Some(bytes);
+        }
+        Ok(())
+    }
+
     /// Returns whether this query can verify mined bytes fetched from its configured node.
     #[must_use]
     pub const fn has_verified_cold_tx_source(&self) -> bool {
@@ -1495,52 +1597,40 @@ where
             "transaction_by_id",
             self.pin(at_epoch_id),
             move |pair| async move {
-                let chain_epoch = Self::chain_epoch(&pair, at_epoch_id)?;
-                // The location, the header of its block, and the transaction's
-                // retained bytes come back from one read, and a miss is a proven
-                // absence over the reader's complete history.
-                let Some(transaction) = pair
-                    .canonical()
-                    .mined_transaction(transaction_id)
-                    .await
-                    .map_err(QueryError::canonical_read)?
-                else {
-                    return Ok(TransactionStatus {
-                        chain_epoch,
-                        status: TxStatus::NotFound,
-                    });
-                };
-                let location = transaction.location;
-                let header = transaction
-                    .block_header
-                    .ok_or(QueryError::BlockNotInBestChain)?;
-                let raw_transaction_bytes =
-                    match (transaction.transaction_blob, &self.cold_transactions) {
-                        (Some(blob), _) => Some(blob.raw_transaction_bytes),
-                        (None, Some(source)) => tokio::select! {
-                            biased;
-                            () = pair.reads_revoked() => return Err(pair.revoked_read_error()),
-                            bytes = source.fetch(pair.canonical(), location) => Some(bytes?),
-                        },
-                        (None, None) => None,
-                    };
-                let chain_context = MinedTransactionChainContext::from_response_epoch(
-                    &chain_epoch,
-                    location.block_height,
-                    pair.network_upgrade_activations()
-                        .consensus_branch_id_at(location.block_height),
-                    header.block_time,
-                );
-                Ok(TransactionStatus {
-                    chain_epoch,
-                    status: TxStatus::Mined(MinedTransaction::new(
-                        location,
-                        chain_context,
-                        raw_transaction_bytes,
-                    )),
-                })
+                let mut lookup =
+                    Self::canonical_transaction(&pair, transaction_id, at_epoch_id).await?;
+                Self::fill_transaction_body(&pair, &mut lookup, self.cold_transactions.as_deref())
+                    .await?;
+                Ok(lookup)
             },
         )
+        .await
+    }
+
+    async fn transaction_before(
+        &self,
+        transaction_id: TransactionId,
+        at_epoch_id: ChainEpochId,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<TransactionStatus>, QueryError> {
+        let pin = Some(at_epoch_id);
+        serving_read::record("transaction_by_id", None, async {
+            let canonical = serving_read::read_at(self.pin(pin), move |pair| async move {
+                let lookup = Self::canonical_transaction(&pair, transaction_id, pin).await?;
+                Ok((pair, lookup))
+            });
+            let Ok(lookup) = tokio::time::timeout_at(deadline, canonical).await else {
+                return Ok(None);
+            };
+            let (pair, mut lookup) = lookup?;
+            tokio::time::timeout_at(
+                deadline,
+                Self::fill_transaction_body(&pair, &mut lookup, self.cold_transactions.as_deref()),
+            )
+            .await
+            .map_err(|_| QueryError::TransactionBodyReadTimedOut)??;
+            Ok(Some(lookup))
+        })
         .await
     }
 

@@ -648,6 +648,8 @@ async fn lightwalletd_get_transaction_retries_a_mempool_miss_at_another_epoch() 
             .err()
             .ok_or_else(|| eyre!("a mempool miss at another epoch must fail the lookup"))?;
         assert_eq!(mismatched.code(), Code::Unavailable, "{mismatched:?}");
+        assert!(mismatched.message().contains("retry with a fresh snapshot"));
+        assert!(mismatched.metadata().contains_key("grpc-retry-pushback-ms"));
     }
     ingest_control.shutdown().await
 }

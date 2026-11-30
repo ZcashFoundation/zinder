@@ -36,6 +36,7 @@ pub(crate) struct ObservedCanonicalReader {
     inner: RocksDbCanonicalReader,
     reads: AtomicUsize,
     fail_latest_checkpoint: AtomicBool,
+    fail_mined_transaction: AtomicBool,
     replays: Arc<ReplayGate>,
     encoded_ranges: bool,
     after_header_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -76,6 +77,7 @@ impl ObservedCanonicalReader {
             inner,
             reads: AtomicUsize::new(0),
             fail_latest_checkpoint: AtomicBool::new(false),
+            fail_mined_transaction: AtomicBool::new(false),
             replays: Arc::new(replays),
             encoded_ranges: true,
             after_header_read: Mutex::new(None),
@@ -96,6 +98,7 @@ impl ObservedCanonicalReader {
                 inner,
                 reads: AtomicUsize::new(0),
                 fail_latest_checkpoint: AtomicBool::new(false),
+                fail_mined_transaction: AtomicBool::new(false),
                 replays: Arc::clone(&replays),
                 encoded_ranges: true,
                 after_header_read: Mutex::new(None),
@@ -114,6 +117,11 @@ impl ObservedCanonicalReader {
     /// [`StorageReadError::ReaderInvalidated`].
     pub(crate) fn fail_next_latest_checkpoint(&self) {
         self.fail_latest_checkpoint.store(true, Ordering::Release);
+    }
+
+    /// Forces the next mined-transaction read to report an invalidated reader.
+    pub(crate) fn fail_next_mined_transaction(&self) {
+        self.fail_mined_transaction.store(true, Ordering::Release);
     }
 
     /// Runs the callback after the next header read finishes.
@@ -279,7 +287,15 @@ impl CanonicalReader for ObservedCanonicalReader {
         &self,
         transaction_id: TransactionId,
     ) -> Result<Option<IndexedTransaction>, StorageReadError> {
-        self.count().mined_transaction(transaction_id).await
+        let reader = self.count();
+        if self.fail_mined_transaction.swap(false, Ordering::AcqRel) {
+            return Err(StorageReadError::ReaderInvalidated {
+                source: Box::new(std::io::Error::other(
+                    "simulated missing transaction table file",
+                )),
+            });
+        }
+        reader.mined_transaction(transaction_id).await
     }
 
     async fn mined_transactions(

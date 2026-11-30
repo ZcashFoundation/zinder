@@ -50,13 +50,14 @@ use zinder_source::{
 use zinder_store::{ArtifactFamily, BlockHashLookup};
 
 use super::{
-    AddressUtxoResponseBudget, CanonicalTransactionMiss, GrpcStream, LightwalletdGrpcAdapter,
-    SUBTREE_ROOT_STREAM_CHANNEL_CAPACITY, SubtreeRootReads, SubtreeRootsStream,
-    address_utxo_height_limit_exceeded, lightwalletd_tree_state, lightwalletd_tree_state_from_hex,
-    reject_future_tree_state_height, reject_genesis_tree_state, require_sapling_tree_state,
-    send_response_from_broadcast_outcome, shielded_protocol_from_request, spawn_response_stream,
-    standard_fee_response, transparent_address_tx_history_request, tree_state_block_lookup_status,
-    tree_state_status, u32_to_usize, wire_decode_error_to_status,
+    AddressUtxoResponseBudget, CanonicalTransactionMiss, CanonicalTransactionRead, GrpcStream,
+    LightwalletdGrpcAdapter, SUBTREE_ROOT_STREAM_CHANNEL_CAPACITY, SubtreeRootReads,
+    SubtreeRootsStream, address_utxo_height_limit_exceeded, lightwalletd_tree_state,
+    lightwalletd_tree_state_from_hex, reject_future_tree_state_height, reject_genesis_tree_state,
+    require_sapling_tree_state, send_response_from_broadcast_outcome,
+    shielded_protocol_from_request, spawn_response_stream, standard_fee_response,
+    transparent_address_tx_history_request, tree_state_block_lookup_status, tree_state_status,
+    u32_to_usize, wire_decode_error_to_status,
 };
 use crate::CanonicalReaderSlot;
 use crate::block_methods::{RequestedBlock, requested_block};
@@ -132,18 +133,44 @@ impl LightwalletdGrpcAdapter<NodeBackedLightWallet> {
 
     async fn light_wallet_transaction(
         &self,
-        filter: lightwalletd::TxFilter,
+        request: Request<lightwalletd::TxFilter>,
     ) -> Result<lightwalletd::RawTransaction, Status> {
+        let deadline = super::UnaryResponseDeadline::work_deadline(&request);
+        let filter = request.into_inner();
         if filter.hash.is_empty() {
             return Err(Status::invalid_argument("GetTransaction: specify a txid"));
         }
         let id = decode_internal_transaction_id(&filter.hash)
             .map_err(|e| wire_decode_error_to_status(&e))?;
+        let miss = match self
+            .light_wallet_canonical_transaction(id, deadline)
+            .await?
+        {
+            Some(CanonicalTransactionRead::Found(transaction)) => return Ok(transaction),
+            Some(CanonicalTransactionRead::Missing(miss)) => miss,
+            None => return Err(super::canonical_transaction_timeout()),
+        };
+        self.pending_transaction(id, miss, deadline, |writer_epoch| {
+            self.recover_transaction(&self.query_api.slot, writer_epoch, deadline, |deadline| {
+                self.light_wallet_canonical_transaction(id, deadline)
+            })
+        })
+        .await
+    }
+
+    async fn light_wallet_canonical_transaction(
+        &self,
+        id: TransactionId,
+        deadline: Instant,
+    ) -> Result<Option<CanonicalTransactionRead>, Status> {
         let reader = self.query_api.slot.capture();
         if !reader.raw_blob_retention().retains_transaction_blobs() {
-            return self.forwarded_transaction(reader, id).await;
+            return self.forwarded_transaction(reader, id, deadline).await;
         }
-        let miss = match reader.mined_transaction(id).await {
+        let Ok(lookup) = timeout_at(deadline, reader.mined_transaction(id)).await else {
+            return Ok(None);
+        };
+        let miss = match lookup {
             Ok(Some(mined)) => {
                 let blob = mined.transaction_blob.ok_or_else(|| {
                     status_from_query_error(&QueryError::ArtifactUnavailable {
@@ -151,10 +178,12 @@ impl LightwalletdGrpcAdapter<NodeBackedLightWallet> {
                         key: ArtifactKey::TransactionId(id),
                     })
                 })?;
-                return Ok(lightwalletd::RawTransaction {
-                    height: u64::from(mined.location.block_height.value()),
-                    data: blob.raw_transaction_bytes,
-                });
+                return Ok(Some(CanonicalTransactionRead::Found(
+                    lightwalletd::RawTransaction {
+                        height: u64::from(mined.location.block_height.value()),
+                        data: blob.raw_transaction_bytes,
+                    },
+                )));
             }
             Ok(None) => CanonicalTransactionMiss::NotInChain {
                 at_epoch_id: reader.chain_epoch().id,
@@ -164,73 +193,70 @@ impl LightwalletdGrpcAdapter<NodeBackedLightWallet> {
             }
             Err(error) => return Err(storage_status(error)),
         };
-        drop(reader);
-        self.pending_transaction(id, miss).await
+        Ok(Some(CanonicalTransactionRead::Missing(miss)))
     }
 
-    /// Answers `GetTransaction` from the served chain's location and recorded
-    /// digest, with only the bytes read from the node.
-    ///
-    /// The node reports the block that mines the transaction and its bytes
-    /// must match the recorded digest, so a mined transaction needs no
-    /// separate served-tip check. A canonical miss checks the tip before the
-    /// mempool answers.
+    /// Resolves the canonical location before starting any bounded node read.
     async fn forwarded_transaction(
         &self,
         reader: Arc<RocksDbCanonicalReader>,
         id: TransactionId,
-    ) -> Result<lightwalletd::RawTransaction, Status> {
+        deadline: Instant,
+    ) -> Result<Option<CanonicalTransactionRead>, Status> {
         let view = served_view(&reader)?;
         let span = tracing::Span::current();
         let evidence = tokio::task::spawn_blocking(move || {
             span.in_scope(|| read_on_blocking_thread(forwarded_transaction_evidence(&reader, id)))
-        })
-        .await
-        .map_err(|error| {
+        });
+        let Ok(evidence) = timeout_at(deadline, evidence).await else {
+            return Ok(None);
+        };
+        let evidence = evidence.map_err(|error| {
             Status::unavailable(format!("transaction evidence read failed: {error}"))
         })??;
-        match evidence {
+        let reads = &self.query_api.reads;
+        let resolved = match evidence {
             ForwardedTransactionEvidence::Mined(mined) => {
-                let reads = &self.query_api.reads;
                 let height = u64::from(mined.location.block_height.value());
-                let bytes = if let Some(bytes) = reads.cached_transaction(&mined) {
-                    bytes
-                } else {
-                    let deadline = reads.deadline();
+                let bytes = timeout_at(deadline, async {
+                    if let Some(bytes) = reads.cached_transaction(&mined) {
+                        return Ok(bytes);
+                    }
                     let node = self.query_api.schedule_node(&view).await?;
                     reads
                         .mined_transaction_bytes(
                             node,
                             mined,
                             ForwardedReadKind::Transaction,
-                            deadline,
+                            reads.deadline().min(deadline),
                         )
                         .await
-                        .map_err(forwarded_transaction_status)?
-                };
-                Ok(lightwalletd::RawTransaction {
+                        .map_err(forwarded_transaction_status)
+                })
+                .await
+                .map_err(|_| {
+                    super::forwarded_read_status(&QueryError::TransactionBodyReadTimedOut)
+                })??;
+                CanonicalTransactionRead::Found(lightwalletd::RawTransaction {
                     data: bytes.to_vec(),
                     height,
                 })
             }
-            // A forwarded lookup reports an unverified node the same way for
-            // every transaction, including ones the served view does not mine.
             ForwardedTransactionEvidence::Missing(miss) => {
-                let reads = &self.query_api.reads;
-                let deadline = reads.deadline();
-                self.query_api
-                    .query
-                    .verify_admitted_node(
+                super::verify_transaction_miss_before(
+                    deadline,
+                    self.query_api.query.verify_admitted_node(
                         &view.target,
                         reads,
                         ForwardedReadKind::Transaction,
-                        deadline,
-                    )
-                    .await
-                    .map_err(|error| super::forwarded_read_status(&error))?;
-                self.pending_transaction(id, miss).await
+                        reads.deadline().min(deadline),
+                    ),
+                )
+                .await?;
+                CanonicalTransactionRead::Missing(miss)
             }
-        }
+        };
+        Ok(Some(resolved))
     }
 }
 
@@ -1320,7 +1346,7 @@ impl compact_tx_streamer_server::CompactTxStreamer
         &self,
         request: Request<lightwalletd::TxFilter>,
     ) -> Result<Response<lightwalletd::RawTransaction>, Status> {
-        self.light_wallet_transaction(request.into_inner())
+        self.light_wallet_transaction(request)
             .await
             .map(Response::new)
     }

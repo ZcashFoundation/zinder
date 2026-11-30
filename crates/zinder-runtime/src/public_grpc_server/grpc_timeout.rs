@@ -20,7 +20,7 @@ use std::{
 use bytes::Bytes;
 use futures_util::future::{BoxFuture, Either, FutureExt as _, Map};
 use tokio::time::Instant;
-use tonic::{Status, body::Body};
+use tonic::{Request, Status, body::Body};
 use tower::Service;
 
 const GRPC_TIMEOUT_HEADER: &str = "grpc-timeout";
@@ -33,6 +33,10 @@ const MAX_TIMEOUT_DIGITS: usize = 8;
 /// `grpc-timeout`. An invalid value is ignored.
 fn client_deadline(headers: &http::HeaderMap) -> Option<Duration> {
     let field = headers.get(GRPC_TIMEOUT_HEADER)?.to_str().ok()?;
+    parse_timeout(field)
+}
+
+fn parse_timeout(field: &str) -> Option<Duration> {
     let (amount, unit) = field.split_at_checked(field.len().checked_sub(1)?)?;
     if amount.len() > MAX_TIMEOUT_DIGITS {
         return None;
@@ -65,6 +69,19 @@ impl GrpcRequestDeadline {
             expires_at: Instant::now() + timeout,
             expired: Arc::default(),
         }
+    }
+
+    /// Returns the client's response-start deadline, when supplied.
+    ///
+    /// Outside the public gRPC server, this measures the timeout from the
+    /// time of this call.
+    #[must_use]
+    pub fn for_request<T>(request: &Request<T>) -> Option<Instant> {
+        if let Some(deadline) = request.extensions().get::<Self>() {
+            return Some(deadline.expires_at());
+        }
+        let field = request.metadata().get(GRPC_TIMEOUT_HEADER)?.to_str().ok()?;
+        Instant::now().checked_add(parse_timeout(field)?)
     }
 
     /// Returns the time when the listener will end a call whose response has
@@ -176,6 +193,7 @@ mod tests {
     use std::{future, time::Duration};
 
     use http::{HeaderMap, HeaderValue};
+    use tokio::time::Instant;
     use tonic::body::Body;
 
     use super::{GRPC_TIMEOUT_HEADER, client_deadline, respond_within, transport_response};
@@ -207,6 +225,28 @@ mod tests {
         for value in ["", "S", "10", "10x", "123456789S", "1.5S", "-1S"] {
             assert_eq!(deadline_of(value), None, "{value:?}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_recorded_deadline_keeps_elapsed_time() {
+        let timeout = Duration::from_secs(2);
+        let mut request = tonic::Request::new(());
+        request.set_timeout(timeout);
+        let deadline = super::GrpcRequestDeadline::new(timeout);
+        request.extensions_mut().insert(deadline.clone());
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(
+            super::GrpcRequestDeadline::for_request(&request),
+            Some(deadline.expires_at()),
+        );
+        request
+            .extensions_mut()
+            .remove::<super::GrpcRequestDeadline>();
+        assert_eq!(
+            super::GrpcRequestDeadline::for_request(&request),
+            Some(Instant::now() + timeout),
+        );
     }
 
     #[tokio::test(start_paused = true)]

@@ -42,18 +42,18 @@ struct UnpinnedTreeStateSteps {
 }
 
 #[derive(Clone)]
-pub(in crate::integration) struct PublishedQuery {
+pub(in crate::integration) struct PublishedQuery<Broadcaster = ()> {
     /// The first query, whose structural capabilities every later one shares.
-    first: WalletServingQuery<()>,
-    current: Arc<Mutex<WalletServingQuery<()>>>,
+    first: WalletServingQuery<Broadcaster>,
+    current: Arc<Mutex<WalletServingQuery<Broadcaster>>>,
     publications: Arc<watch::Sender<()>>,
     unpinned_tree_state_steps: Arc<Mutex<Option<UnpinnedTreeStateSteps>>>,
     pinned_tree_state_hex_calls: Arc<std::sync::atomic::AtomicUsize>,
     retains_first_pin_without_probe: bool,
 }
 
-impl PublishedQuery {
-    pub(in crate::integration) fn new(first: WalletServingQuery<()>) -> Self {
+impl<Broadcaster: Clone> PublishedQuery<Broadcaster> {
+    pub(in crate::integration) fn new(first: WalletServingQuery<Broadcaster>) -> Self {
         Self {
             current: Arc::new(Mutex::new(first.clone())),
             first,
@@ -90,18 +90,21 @@ impl PublishedQuery {
     }
 
     /// Serves `next` from now on and wakes every subscriber.
-    pub(in crate::integration) fn publish(&self, next: WalletServingQuery<()>) {
+    pub(in crate::integration) fn publish(&self, next: WalletServingQuery<Broadcaster>) {
         *self.current.lock() = next;
         self.publications.send_replace(());
     }
 
-    fn now(&self) -> WalletServingQuery<()> {
+    fn now(&self) -> WalletServingQuery<Broadcaster> {
         self.current.lock().clone()
     }
 }
 
 #[async_trait]
-impl WalletQueryApi for PublishedQuery {
+impl<Broadcaster> WalletQueryApi for PublishedQuery<Broadcaster>
+where
+    Broadcaster: zinder_source::TransactionBroadcaster + Clone,
+{
     fn subscribe_publications(&self) -> Option<watch::Receiver<()>> {
         Some(self.publications.subscribe())
     }
@@ -249,6 +252,24 @@ impl WalletQueryApi for PublishedQuery {
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<TransactionStatus, QueryError> {
         self.now().transaction(transaction_id, at_epoch_id).await
+    }
+
+    async fn transaction_before(
+        &self,
+        transaction_id: TransactionId,
+        at_epoch_id: ChainEpochId,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<TransactionStatus>, QueryError> {
+        self.now()
+            .transaction_before(transaction_id, at_epoch_id, deadline)
+            .await
+    }
+
+    async fn verify_forwarding_node(
+        &self,
+        at_epoch_id: Option<ChainEpochId>,
+    ) -> Result<(), QueryError> {
+        self.now().verify_forwarding_node(at_epoch_id).await
     }
 
     async fn transactions_in_order(
