@@ -19,6 +19,8 @@ Select the deployment profile (`ZINDER_DEPLOYMENT__PROFILE=light-wallet|wallet|e
 
 The canonical figures assume a cold-certified store with every-block tree-state checkpoints. Raw block retention dominates the footprint, so plan storage for the `--full-blocks` setting before the first sync: changing retention on an existing canonical store requires a rebuild. `storage.raw_blob_policy` accepts `none` or `all`; enable `--full-blocks` (`storage.full_blocks = true`, which sets `raw_blob_policy = "all"`) to retain local raw transaction and block bytes. See [Deployment profiles](../reference/configuration.md#deployment-profiles) for setting conflicts and [ADR-0023](../adrs/0023-deployment-profiles.md) for the design contract.
 
+Use the `wallet` preset for public Slipstream endpoints. See [UTXO streaming and tip consistency](../reference/lightwalletd-compatibility.md#getaddressutxos-and-getaddressutxosstream).
+
 First sync time depends on writer cores, node throughput, and disk speed; see [Initial sync](initial-sync.md) and [Bulk catch-up resource tuning](bulk-catchup-resource-tuning.md).
 
 <a id="choose-a-deployment"></a>

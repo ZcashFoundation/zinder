@@ -78,7 +78,7 @@ pub const DEFAULT_MAX_LIGHTWALLETD_SUBTREE_ROOTS: NonZeroU32 = NonZeroU32::MIN.s
 /// Default maximum transparent UTXOs in one compatibility response.
 pub const DEFAULT_MAX_LIGHTWALLETD_ADDRESS_UTXOS: NonZeroU32 =
     NonZeroU32::MIN.saturating_add(99_999);
-/// Maximum encoded reply-list size, applied to both UTXO methods.
+/// Maximum encoded reply-list size for unary UTXO replies and bounded pages.
 const ADDRESS_UTXO_RESPONSE_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Native per-request subtree-root cap expressed as a `NonZeroU32`.
 const MAX_SUBTREE_ROOT_PAGE_SIZE: NonZeroU32 =
@@ -94,9 +94,12 @@ const TRANSPARENT_HISTORY_STREAM_CHANNEL_CAPACITY: usize = 8;
 const SUBTREE_ROOT_STREAM_CHANNEL_CAPACITY: usize = 64;
 /// Rows a `GetAddressUtxosStream` response merges ahead of its client.
 const ADDRESS_UTXO_STREAM_CHANNEL_CAPACITY: usize = 64;
-/// Outputs the first pages of one UTXO request's address streams share, so
-/// up to eight distinct addresses read full 1,024-output first pages.
-const ADDRESS_UTXO_FIRST_PAGE_BUDGET: usize = 8 * 1_024;
+// The transaction byte limit is the consensus block byte limit. Each output
+// consumes at least eight value bytes and one script length byte of that block.
+const MAX_TRANSPARENT_OUTPUTS_PER_BLOCK: usize = zinder_core::MAX_RAW_TRANSACTION_BYTES / 9;
+// A zero-limit stream keeps at most one storage page per address. Its fixed
+// page sizes sum to at most this budget, with a floor of one row per address.
+const ADDRESS_UTXO_STORAGE_PAGE_BUDGET: usize = 8 * 1_024;
 /// Fewest outputs the first page of one address's UTXO stream reads.
 const ADDRESS_UTXO_MIN_FIRST_PAGE_SIZE: NonZeroU16 = NonZeroU16::MIN.saturating_add(15);
 /// Most distinct transactions one `GetMempoolStream` sends between tip changes.
@@ -129,12 +132,14 @@ pub struct LightwalletdResponseLimits {
     /// through every requested root, and `maxEntries = 0` means every
     /// remaining root, as in upstream lightwalletd.
     pub max_subtree_roots: NonZeroU32,
-    /// Most UTXOs one `GetAddressUtxos` or `GetAddressUtxosStream` response
-    /// returns.
+    /// Most UTXOs one unary `GetAddressUtxos` reply or height-complete page
+    /// returns. In wallet serving, `GetAddressUtxosStream` with zero
+    /// `maxEntries` streams the complete set without this cap.
     ///
     /// With a positive `maxEntries`, a page omits a subsequent height that
-    /// would exceed the bound. If the first height or an unpaginated response
-    /// exceeds the bound, the call fails with `RESOURCE_EXHAUSTED`.
+    /// would exceed the bound. If the first height or an unpaginated unary
+    /// reply exceeds the bound, the call fails with `RESOURCE_EXHAUSTED`.
+    /// The bound also applies to complete forwarded streams.
     pub max_address_utxos: NonZeroU32,
 }
 
@@ -878,8 +883,9 @@ where
     async fn address_utxo_merge(
         &self,
         request: lightwalletd::GetAddressUtxosArg,
+        response_limit: Option<NonZeroU32>,
     ) -> Result<AddressUtxoMerge, Status> {
-        let response_limit = u32_to_usize(self.response_limits.max_address_utxos.get());
+        let response_limit = response_limit.map(|limit| u32_to_usize(limit.get()));
         let max_entries =
             NonZeroU32::new(request.max_entries).map(|max_entries| u32_to_usize(max_entries.get()));
         let mut merge = AddressUtxoMerge::new(max_entries, response_limit);
@@ -908,10 +914,16 @@ where
                 .map(|query_request| (address, query_request))
             })
             .collect::<Result<Vec<_>, Status>>()?;
-        let first_page_size = address_utxo_first_page_size(
-            distinct_addresses.len(),
-            max_entries.map(|target| target.min(response_limit)),
-        );
+        let address_count = distinct_addresses.len();
+        let (first_page_size, page_size_limit) = if response_limit.is_none() {
+            let share = address_utxo_page_share(address_count);
+            (share, share)
+        } else {
+            (
+                address_utxo_first_page_size(address_count, merge.page_entry_limit),
+                TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE,
+            )
+        };
         for (address, query_request) in distinct_addresses {
             let outputs = self
                 .query_api
@@ -921,7 +933,8 @@ where
                     Some(visible_tip_block.chain_epoch.id),
                 )
                 .await
-                .map_err(|error| status_from_query_error(&error))?;
+                .map_err(|error| status_from_query_error(&error))?
+                .with_on_demand_page_limit(page_size_limit);
             merge.add_address(address, outputs).await?;
         }
         Ok(merge)
@@ -1533,7 +1546,12 @@ where
         &self,
         request: Request<lightwalletd::GetAddressUtxosArg>,
     ) -> Result<Response<lightwalletd::GetAddressUtxosReplyList>, Status> {
-        let mut merge = self.address_utxo_merge(request.into_inner()).await?;
+        let mut merge = self
+            .address_utxo_merge(
+                request.into_inner(),
+                Some(self.response_limits.max_address_utxos),
+            )
+            .await?;
         let mut replies = Vec::new();
         while let Some(reply) = merge.next().await {
             replies.push(reply?);
@@ -1549,7 +1567,10 @@ where
         &self,
         request: Request<lightwalletd::GetAddressUtxosArg>,
     ) -> Result<Response<Self::GetAddressUtxosStreamStream>, Status> {
-        let merge = self.address_utxo_merge(request.into_inner()).await?;
+        let request = request.into_inner();
+        let response_limit =
+            (request.max_entries != 0).then_some(self.response_limits.max_address_utxos);
+        let merge = self.address_utxo_merge(request, response_limit).await?;
         Ok(Response::new(spawn_response_stream(
             merge,
             ADDRESS_UTXO_STREAM_CHANNEL_CAPACITY,
@@ -2002,10 +2023,17 @@ where
     }
 }
 
-/// The first page size of every address stream of a UTXO request that lists
+fn address_utxo_page_share(distinct_addresses: usize) -> NonZeroU16 {
+    let share = ADDRESS_UTXO_STORAGE_PAGE_BUDGET / distinct_addresses.max(1);
+    NonZeroU16::new(u16::try_from(share).unwrap_or(u16::MAX))
+        .unwrap_or(NonZeroU16::MIN)
+        .min(TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE)
+}
+
+/// The first page size of every address stream of a bounded UTXO request that lists
 /// `distinct_addresses` distinct addresses and targets `max_entries` rows.
 ///
-/// Each address gets an even share of [`ADDRESS_UTXO_FIRST_PAGE_BUDGET`],
+/// Each address gets an even share of [`ADDRESS_UTXO_STORAGE_PAGE_BUDGET`],
 /// capped at the 1,024-output page and at `max_entries`, but never fewer than
 /// [`ADDRESS_UTXO_MIN_FIRST_PAGE_SIZE`] outputs. A request of up to eight
 /// addresses with at most 1,024 outputs each then reads each address in one
@@ -2014,26 +2042,23 @@ fn address_utxo_first_page_size(
     distinct_addresses: usize,
     max_entries: Option<usize>,
 ) -> NonZeroU16 {
-    let share = ADDRESS_UTXO_FIRST_PAGE_BUDGET / distinct_addresses.max(1);
+    let share = usize::from(address_utxo_page_share(distinct_addresses).get());
     let wanted = max_entries.map_or(share, |max_entries| share.min(max_entries));
     NonZeroU16::new(u16::try_from(wanted).unwrap_or(u16::MAX))
         .unwrap_or(NonZeroU16::MIN)
-        .clamp(
-            ADDRESS_UTXO_MIN_FIRST_PAGE_SIZE,
-            TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE,
-        )
+        .max(ADDRESS_UTXO_MIN_FIRST_PAGE_SIZE)
 }
 
 /// An epoch-bound merge of on-demand address streams.
 ///
 /// The storage index orders by height and outpoint. The merge stages one
-/// height within the response budget and sorts it by transaction position.
+/// height at a time and sorts it by transaction position.
 struct AddressUtxoMerge {
     addresses: Vec<MergedAddress>,
     next_outputs: BinaryHeap<Reverse<NextAddressUtxo>>,
     current_height: std::vec::IntoIter<NextAddressUtxo>,
     page_entry_limit: Option<usize>,
-    budget: AddressUtxoResponseBudget,
+    budget: Option<AddressUtxoResponseBudget>,
     ended: bool,
 }
 
@@ -2081,13 +2106,15 @@ impl Ord for NextAddressUtxo {
 }
 
 impl AddressUtxoMerge {
-    fn new(max_entries: Option<usize>, response_limit: usize) -> Self {
+    fn new(max_entries: Option<usize>, response_limit: Option<usize>) -> Self {
         Self {
             addresses: Vec::new(),
             next_outputs: BinaryHeap::new(),
             current_height: Vec::new().into_iter(),
-            page_entry_limit: max_entries.map(|limit| limit.min(response_limit)),
-            budget: AddressUtxoResponseBudget::new(response_limit),
+            page_entry_limit: max_entries
+                .zip(response_limit)
+                .map(|(requested, hard_limit)| requested.min(hard_limit)),
+            budget: response_limit.map(AddressUtxoResponseBudget::new),
             ended: false,
         }
     }
@@ -2126,7 +2153,10 @@ impl AddressUtxoMerge {
             return Ok(Vec::new());
         };
         let height = first.reply.height;
-        let first_height = self.budget.entries == 0;
+        let first_height = self
+            .budget
+            .as_ref()
+            .is_some_and(|budget| budget.entries == 0);
         let mut outputs = Vec::new();
         while let Some(Reverse(next_output)) = self
             .next_outputs
@@ -2134,16 +2164,22 @@ impl AddressUtxoMerge {
             .filter(|next_output| next_output.0.reply.height == height)
             .map(PeekMut::pop)
         {
-            if !first_height && self.page_entry_limit == Some(self.budget.entries) {
-                self.ended = true;
-                return Ok(Vec::new());
-            }
-            if let Err(status) = self.budget.record(&next_output.reply) {
-                if first_height || self.page_entry_limit.is_none() {
-                    return Err(status);
+            if let Some(budget) = &mut self.budget {
+                if !first_height && self.page_entry_limit == Some(budget.entries) {
+                    self.ended = true;
+                    return Ok(Vec::new());
                 }
-                self.ended = true;
-                return Ok(Vec::new());
+                if let Err(status) = budget.record(&next_output.reply) {
+                    if first_height || self.page_entry_limit.is_none() {
+                        return Err(status);
+                    }
+                    self.ended = true;
+                    return Ok(Vec::new());
+                }
+            } else if outputs.len() == MAX_TRANSPARENT_OUTPUTS_PER_BLOCK {
+                return Err(Status::data_loss(
+                    "wallet projection exceeds the transparent output limit for one block",
+                ));
             }
             self.read_next_output(next_output.address_position).await?;
             outputs.push(next_output);
@@ -2168,10 +2204,13 @@ impl ResponseSource for AddressUtxoMerge {
         if let Some(output) = self.current_height.next() {
             return Some(Ok(output.reply));
         }
+        self.current_height = std::vec::IntoIter::default();
         if self.ended
             || self
-                .page_entry_limit
-                .is_some_and(|target| self.budget.entries >= target)
+                .budget
+                .as_ref()
+                .zip(self.page_entry_limit)
+                .is_some_and(|(budget, target)| budget.entries >= target)
         {
             return None;
         }
@@ -2210,7 +2249,7 @@ pub fn address_utxo_height_limit_exceeded(height: u64, count: usize) -> Status {
 }
 
 /// Counts each row as a field of the unary reply, including its protobuf
-/// tag and length prefix, so the same byte bound applies to both RPCs.
+/// tag and length prefix.
 struct AddressUtxoResponseBudget {
     entry_limit: usize,
     entries: usize,
@@ -3180,9 +3219,12 @@ mod tests {
         }
         .encoded_len();
         for max_entries in [Some(3), None] {
-            let mut merge = AddressUtxoMerge::new(max_entries, 100_000);
-            merge.budget.entries = 1;
-            merge.budget.bytes = ADDRESS_UTXO_RESPONSE_MAX_BYTES - encoded_bytes;
+            let mut merge = AddressUtxoMerge::new(max_entries, Some(100_000));
+            merge.budget = Some(AddressUtxoResponseBudget {
+                entry_limit: 100_000,
+                entries: 1,
+                bytes: ADDRESS_UTXO_RESPONSE_MAX_BYTES - encoded_bytes,
+            });
             for address_position in [0, 1] {
                 merge.next_outputs.push(Reverse(NextAddressUtxo {
                     reply: reply.clone(),
@@ -3259,10 +3301,22 @@ mod tests {
                 usize::from(address_utxo_first_page_size(distinct_addresses, None).get());
             assert!(
                 distinct_addresses * first_page
-                    <= ADDRESS_UTXO_FIRST_PAGE_BUDGET.max(16 * distinct_addresses),
+                    <= ADDRESS_UTXO_STORAGE_PAGE_BUDGET.max(16 * distinct_addresses),
                 "{distinct_addresses} addresses read first pages of {first_page} outputs"
             );
         }
+    }
+
+    #[test]
+    fn zero_limit_utxo_pages_share_the_budget_up_to_the_address_limit() {
+        for distinct_addresses in 1..=10_000 {
+            let share = usize::from(address_utxo_page_share(distinct_addresses).get());
+            assert!(
+                distinct_addresses * share
+                    <= ADDRESS_UTXO_STORAGE_PAGE_BUDGET.max(distinct_addresses)
+            );
+        }
+        assert_eq!(address_utxo_page_share(10_000), NonZeroU16::MIN);
     }
 
     /// A response source that counts its reads, can stop answering after a

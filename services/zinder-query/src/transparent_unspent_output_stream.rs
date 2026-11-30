@@ -64,7 +64,7 @@ pub struct TransparentAddressUnspentOutputs {
     /// Chain epoch every output is read at.
     pub chain_epoch: ChainEpoch,
     pages: mpsc::Receiver<Result<UnspentOutputPage, QueryError>>,
-    page: std::vec::IntoIter<WalletUnspentOutput>,
+    page: Option<std::vec::IntoIter<WalletUnspentOutput>>,
     finished: bool,
     on_demand: Option<OnDemandPages>,
 }
@@ -74,6 +74,7 @@ pub struct TransparentAddressUnspentOutputs {
 struct OnDemandPages {
     requests: mpsc::Sender<NonZeroU16>,
     next_page_size: NonZeroU16,
+    page_size_limit: NonZeroU16,
     requested: bool,
 }
 
@@ -162,7 +163,7 @@ impl TransparentAddressUnspentOutputs {
         Self {
             chain_epoch,
             pages: receiver,
-            page: Vec::new().into_iter(),
+            page: None,
             finished: false,
             on_demand: None,
         }
@@ -197,20 +198,34 @@ impl TransparentAddressUnspentOutputs {
         Self {
             chain_epoch,
             pages: receiver,
-            page: Vec::new().into_iter(),
+            page: None,
             finished: false,
             on_demand: Some(OnDemandPages {
                 requests,
                 next_page_size: first_page_size.min(TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE),
+                page_size_limit: TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE,
                 requested: false,
             }),
         }
     }
 
+    /// Lowers the row limit of future on-demand storage pages.
+    ///
+    /// Apply before the first poll to bound every page. Eager streams keep
+    /// their configured page size.
+    #[must_use]
+    pub fn with_on_demand_page_limit(mut self, limit: NonZeroU16) -> Self {
+        if let Some(on_demand) = &mut self.on_demand {
+            on_demand.page_size_limit = on_demand.page_size_limit.min(limit);
+            on_demand.next_page_size = on_demand.next_page_size.min(on_demand.page_size_limit);
+        }
+        self
+    }
+
     /// Outputs read from storage and not yet returned to the caller.
     #[cfg(test)]
     fn buffered_outputs(&self) -> usize {
-        self.page.len()
+        self.page.as_ref().map_or(0, ExactSizeIterator::len)
     }
 
     /// Reads the next unspent output and its transaction index within the block.
@@ -236,9 +251,10 @@ impl TransparentAddressUnspentOutputs {
         context: &mut Context<'_>,
     ) -> Poll<Option<Result<WalletUnspentOutput, QueryError>>> {
         loop {
-            if let Some(output) = self.page.next() {
+            if let Some(output) = self.page.as_mut().and_then(Iterator::next) {
                 return Poll::Ready(Some(Ok(output)));
             }
+            self.page = None;
             if self.finished {
                 return Poll::Ready(None);
             }
@@ -251,13 +267,13 @@ impl TransparentAddressUnspentOutputs {
             match ready!(self.pages.poll_recv(context)) {
                 Some(Ok(page)) => {
                     self.finished = page.last;
-                    self.page = page.outputs.into_iter();
+                    self.page = Some(page.outputs.into_iter());
                     if let Some(on_demand) = self.on_demand.as_mut() {
                         on_demand.requested = false;
                         on_demand.next_page_size = on_demand
                             .next_page_size
                             .saturating_mul(NonZeroU16::MIN.saturating_add(1))
-                            .min(TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE);
+                            .min(on_demand.page_size_limit);
                     }
                 }
                 Some(Err(error)) => {
@@ -681,6 +697,78 @@ mod tests {
         assert_eq!(stream.buffered_outputs(), 31);
         drop(stream);
         fixture.wait_until_released().await
+    }
+
+    #[tokio::test]
+    async fn exhausted_address_streams_release_pages_while_other_addresses_are_active()
+    -> Result<(), Box<dyn Error>> {
+        let addresses = [SCRIPT_PUB_KEY, OTHER_SCRIPT_PUB_KEY, FINAL_SCRIPT_PUB_KEY];
+        let mut chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(3);
+        for (height, script) in (1_u8..).zip(addresses) {
+            let block = chain
+                .block_at(BlockHeight::new(u32::from(height)))
+                .cloned()
+                .ok_or("fixture must contain each address's block")?;
+            let address = TransparentAddressScriptHash::of_script_pub_key(script);
+            let creator = TransactionId::from_bytes([height; 32]);
+            for output_index in 0..2 {
+                chain = chain.with_address_output_index(TransparentUnspentOutput::new(
+                    address,
+                    script.to_vec(),
+                    TransparentOutPoint::new(creator, output_index),
+                    1_000,
+                    block.height,
+                    block.hash,
+                ));
+            }
+        }
+        let fixture = CountedPair::with_chain(&chain, None)?;
+        let mut streams = Vec::new();
+        for (height, script) in (1_u32..).zip(addresses) {
+            let mut stream = fixture
+                .query
+                .transparent_address_unspent_outputs_on_demand(
+                    TransparentAddressUnspentOutputsRequest {
+                        address_script_hash: TransparentAddressScriptHash::of_script_pub_key(
+                            script,
+                        ),
+                        start_height: BlockHeight::new(0),
+                    },
+                    SMALL_FIRST_PAGE_SIZE,
+                    None,
+                )
+                .await?;
+            let (_, first) = stream
+                .next_with_tx_index()
+                .await
+                .ok_or("expected the lookahead output")??;
+            assert_eq!(first.block_height, BlockHeight::new(height));
+            assert_eq!(stream.buffered_outputs(), 1);
+            streams.push(stream);
+        }
+
+        for position in 0..streams.len() {
+            let stream = &mut streams[position];
+            let (_, last) = stream
+                .next_with_tx_index()
+                .await
+                .ok_or("expected the final output")??;
+            assert_eq!(last.outpoint.output_index, 1);
+            assert!(stream.next_with_tx_index().await.is_none());
+            assert!(
+                streams[..=position]
+                    .iter()
+                    .all(|stream| stream.page.is_none()),
+                "finished addresses still own page allocations"
+            );
+            assert!(
+                streams[position + 1..]
+                    .iter()
+                    .all(|stream| stream.buffered_outputs() == 1)
+            );
+        }
+        assert_eq!(fixture.page_reads(), addresses.len());
+        Ok(())
     }
 
     /// Opening an on-demand stream needs no blocking thread, and a pin the

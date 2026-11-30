@@ -52,7 +52,7 @@ Light-wallet serving supports the methods in the Wallet serving column, with nod
 | `GetTreeState` | Served | `UNIMPLEMENTED` | Retained heights at or after Sapling activation |
 | `GetLatestTreeState` | Served | `UNIMPLEMENTED` | |
 | `GetSubtreeRoots` | Served | `UNIMPLEMENTED` | `maxEntries = 0` streams every remaining root |
-| `GetAddressUtxos`, `GetAddressUtxosStream` | Served | `UNIMPLEMENTED` | Height-complete pages with hard response limits |
+| `GetAddressUtxos`, `GetAddressUtxosStream` | Served | `UNIMPLEMENTED` | Height-complete pages and complete-set streaming from the wallet projection |
 | `GetStandardFee` | Served when a configured node implements `getstandardfee` | `UNIMPLEMENTED` | See [`GetStandardFee`](#getstandardfee) |
 | `Ping` | Refused unless enabled | Refused unless enabled | See above |
 
@@ -395,54 +395,81 @@ response limits, both methods fail with `FAILED_PRECONDITION` before sending
 any rows. The message gives the height and count. The `google.rpc.ErrorInfo`
 detail has reason `MAX_ENTRIES_EXCEEDED_AT_HEIGHT`, domain
 `cash.z.wallet.sdk.rpc`, and decimal `height` and `count` metadata. Retry
-with `maxEntries` at least as large as `count`. Zero requests every matching
-output subject to the hard response limits.
+with `maxEntries` at least as large as `count`.
 
-To walk the set, pass the last returned height plus one as `startHeight` for
-the next page. Stop on an empty successful reply. Each request sees the chain
-available when it starts. A reorg or a newly mined spend can change the set
-between pages.
+With a positive `maxEntries`, pass the last returned height plus one as
+`startHeight` for the next page. Stop on an empty successful reply. Each
+request sees the chain available when it starts. A reorg or a newly mined
+spend can change the set between pages.
 
-Each response is limited to 100,000 outputs and 16 MiB (16,777,216 bytes) of
-encoded protobuf reply-list data, including the per-output field framing.
-With a positive `maxEntries`, a page ends before a subsequent height that
-would exceed either response limit. If the first matching height alone exceeds
-either limit, both methods fail with `RESOURCE_EXHAUSTED`. With
-`maxEntries = 0`, a response that exceeds either limit also fails with
-`RESOURCE_EXHAUSTED`. Unary gRPC clients may need to raise their receive
-limit or use the streaming method.
+The 16 MiB limit counts 16,777,216 bytes of encoded protobuf reply-list data,
+including per-output field framing. It applies in the cases below.
+
+- **Wallet-serving streams with `maxEntries = 0`** send every matching
+  output. The total result has no row or byte cap.
+- **Unary `GetAddressUtxos` replies** are capped at 100,000 outputs and 16 MiB.
+  With `maxEntries = 0`, exceeding either cap fails with `RESOURCE_EXHAUSTED`.
+  Unary gRPC clients may need to raise their receive limit.
+- **Pages with positive `maxEntries`**, unary or streaming, also observe the
+  100,000-output and 16 MiB caps. A page ends before a subsequent height that
+  would exceed either cap. If the first matching height alone exceeds either
+  cap, the request fails with `RESOURCE_EXHAUSTED` before sending rows.
+- **Complete forwarded lookups with `maxEntries = 0`**, unary or streaming,
+  enforce the same preflight reply caps. Zinder's source decoder refuses more
+  than 100,000 matching rows even if the node supplies them. The lookup also
+  observes the node's row limit and `node.max_response_bytes` (64 MiB by
+  default). The stream opens only after Zinder validates and converts the
+  complete reply.
 
 In wallet serving, both methods merge on-demand reads for distinct addresses at
-one chain epoch. Each address starts with an even share of 8,192 outputs,
+one chain epoch. For a zero-limit stream, every storage page uses the address's
+share of an 8,192-row budget. Divide the budget by the number of distinct
+addresses at stream open, round down, and clamp the result to 1 through 1,024
+rows. The share stays fixed as addresses finish. All retained storage pages
+hold at most 8,192 rows, or one row per address for requests with more than
+8,192 distinct addresses.
+
+For capped replies, each address starts with an even share of 8,192 outputs,
 capped at 1,024 and at a positive `maxEntries`, with a minimum of 16. Subsequent
-storage pages double up to 1,024 outputs as the merge consumes them. The merge
-stages at most one height within the response budget to order it and checks
-one output ahead per address for the height boundary. The streaming method
-queues up to 64 replies beyond that staging. A refused height sends no rows
-from that height. Treat any stream that ends with an error as incomplete,
-including one that has already sent earlier heights.
+storage pages double up to 1,024 outputs as the merge consumes them.
+
+The merge stages one block's matching outputs for transaction ordering and
+keeps one lookahead row per address in addition to the storage pages. For a
+zero-limit stream it enforces a staging bound
+of 222,222 rows, from the 2,000,000-byte block limit and the nine-byte minimum
+serialized size of a transparent output. A projection that exceeds this bound
+ends the stream with `DATA_LOSS`. The response channel holds up to 64 additional
+replies. New blocks do not change the set of outputs in a stream already
+reading at its captured epoch. Treat any stream
+that ends with an error as incomplete, including one that has already sent
+earlier heights.
 
 In light-wallet serving, both methods read a bounded node prefix for a
 positive `maxEntries`, clamped to 100,000, and verify the completeness of
-its final height.
-The node's reply is also subject to its own row limit and
-`node.max_response_bytes` (64 MiB by default). The call fails with
-`RESOURCE_EXHAUSTED` if those limits prevent the server from verifying a
-height. For example, if the first matching height holds 100,000 outputs and
-another matching height follows, the node RPC has no upper-height bound.
-Its response cap prevents Zinder from proving that the 100,000th output
-completes the first height. Each node page must name the captured canonical
-tip. A tip mismatch after any configured [tip wait](#waiting-for-a-height-just-past-the-tip)
-and retry, or disagreeing pages at that tip, fails with `UNAVAILABLE`, reason
+its final height. The call fails with `RESOURCE_EXHAUSTED` if the node's row
+or byte limits preclude verifying a page's final height. For example, the first matching
+height may hold 100,000 outputs with another matching height after it. The
+node RPC has no upper-height bound. Its response cap prevents Zinder from
+proving that the 100,000th output completes the first height. Each node page
+must name the captured canonical tip. If the reported tip still differs after
+the configured [tip wait](#waiting-for-a-height-just-past-the-tip) and retry,
+or if the pages disagree at that tip, the call fails with `UNAVAILABLE`, reason
 `SERVED_TIP_MISMATCH`, and `grpc-retry-pushback-ms: 1000`.
 
-Both forwarded methods check response limits before sending rows. They hold an
-unspent-output response slot from before the first node call until the response
-finishes or is dropped. An empty reply releases its slot before the stream
-opens. Node-call slots are held only while reading each page and are shared
-with the balance methods. The response slot covers the listener's buffered
-reply until the send-stall layer hands it to the transport. See
+Both forwarded methods hold an unspent-output response slot from before the
+first node call until the response finishes or is dropped. An empty reply
+releases its slot before the stream opens. Node-call slots are shared with
+the balance methods and are held only while reading each page. The response
+slot covers the listener's buffered reply until the send-stall layer hands it
+to the transport. See
 [Admission](#admission) for these limits.
+
+A timed Regtest fixture replay measured `SERVED_TIP_MISMATCH` in 2 of 25
+forwarded UTXO streams (8%). It sampled one request at the midpoint of each
+second in a modeled 25-second block interval, with five seconds of publication
+lag and a three-second tip wait on a controlled clock. The rate reflects
+those fixture inputs. Use wallet serving for public Slipstream endpoints so
+each follow pass can refresh UTXOs at the locally indexed epoch.
 
 ### `GetMempoolTx`
 

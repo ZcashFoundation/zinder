@@ -11,6 +11,7 @@ use std::{
 };
 
 use eyre::{Result, eyre};
+use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use serde_json::json;
 use tokio::{net::TcpListener, sync::Notify};
 use tokio_stream::{StreamExt as _, wrappers::TcpListenerStream};
@@ -982,6 +983,89 @@ async fn utxo_and_balance_expire_tip_wait_and_refuse_without_extra_retry() -> Re
     })
     .await?;
     assert_eq!(fixture.utxo_calls()?, ALL_FORWARDED_METHODS.len());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn forwarded_utxo_stream_mismatch_rate_at_25_second_block_spacing() -> Result<()> {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    // Keep Tokio from auto-advancing timers while the fixture node responds
+    // on another thread. Only the phase driver advances the clock.
+    let clock_guard = tokio::spawn(async {
+        loop {
+            tokio::task::yield_now().await;
+        }
+    });
+    let measured = measure_forwarded_utxo_mismatches(&recorder.handle()).await;
+    clock_guard.abort();
+    assert!(clock_guard.await.is_err());
+    assert_eq!(measured?, 2);
+    Ok(())
+}
+
+async fn measure_forwarded_utxo_mismatches(metrics: &PrometheusHandle) -> Result<u32> {
+    const PHASES: u32 = 25;
+    const PHASE_WIDTH: Duration = Duration::from_secs(1);
+    const LAG_PHASES: u32 = 5;
+    const TIP_WAIT: Duration = Duration::from_secs(3);
+    let fixture = CatchUpFixture::new(default_tip_wait(TIP_WAIT), ForwardedReadLimit::default())?;
+    let mut mismatches = 0;
+    for phase in 0..PHASES {
+        fixture.reset_to_block2();
+        let publish = async {
+            if phase < LAG_PHASES {
+                wait_for_tip_waiters(metrics, 1).await?;
+                let time_to_publish =
+                    (PHASE_WIDTH * (LAG_PHASES - phase)).saturating_sub(PHASE_WIDTH / 2);
+                let just_after_expiry = TIP_WAIT + Duration::from_millis(1);
+                if time_to_publish > just_after_expiry {
+                    tokio::time::advance(just_after_expiry).await;
+                    // Process the timeout before applying the later publication.
+                    wait_for_tip_waiters(metrics, 0).await?;
+                    tokio::time::advance(time_to_publish.saturating_sub(just_after_expiry)).await;
+                } else {
+                    tokio::time::advance(time_to_publish).await;
+                }
+            }
+            fixture.publish_block3();
+            Ok::<(), eyre::Report>(())
+        };
+        let request = async {
+            let mut stream = fixture
+                .adapter
+                .get_address_utxos_stream(utxo_request())
+                .await?
+                .into_inner();
+            let mut heights = Vec::new();
+            while let Some(row) = stream.next().await.transpose()? {
+                heights.push(row.height);
+            }
+            Ok::<_, Status>(heights)
+        };
+        let (published, answer) = tokio::join!(biased; publish, request);
+        published?;
+        match answer {
+            Ok(heights) => assert_eq!(heights, [1, 3]),
+            Err(status) => {
+                served_tip_mismatch(Err::<(), _>(status))?;
+                mismatches += 1;
+            }
+        }
+    }
+    Ok(mismatches)
+}
+
+async fn wait_for_tip_waiters(metrics: &PrometheusHandle, count: u32) -> Result<()> {
+    let expected = format!("zinder_compat_tip_waiters {count}");
+    let started = Instant::now();
+    while !metrics.render().lines().any(|line| line == expected) {
+        eyre::ensure!(
+            started.elapsed() < Duration::from_secs(5),
+            "expected {expected}"
+        );
+        tokio::task::yield_now().await;
+    }
     Ok(())
 }
 
