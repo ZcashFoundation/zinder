@@ -1,9 +1,10 @@
 use zcash_protocol::consensus::{MAIN_NETWORK, NetworkUpgrade, Parameters, TEST_NETWORK};
 
-use super::{BlockHeight, Network, TestResult, zebra_table};
+use super::{BlockHeight, Network, tests::zebra_table};
 
 #[test]
-fn zebra_fixture_heights_match_the_pinned_consensus_cohort() -> TestResult {
+fn zebra_fixture_heights_match_the_pinned_consensus_cohort()
+-> Result<(), Box<dyn std::error::Error>> {
     let mainnet = zebra_table(Network::ZcashMainnet, true)?;
     let testnet = zebra_table(Network::ZcashTestnet, true)?;
     for (name, upgrade) in [
