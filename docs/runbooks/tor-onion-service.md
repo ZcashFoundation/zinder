@@ -50,6 +50,22 @@ and control on loopback. Leave `security.allow_public_bind` and
 `trust_proxy_client_address` off. Use the Tor account's private, writable data
 directory for `HiddenServiceDir`. See the [Tor setup guide](https://community.torproject.org/onion-services/setup/).
 
+## Wallet connection patterns over Tor
+
+Use `compat.range_admission.client_key = "connection"` for onion listeners.
+With `client_key = "subnet"`, every wallet forwarded from the onion service's
+loopback address shares one `max_streams_per_client` quota. The same key also
+groups wallets behind one Tor exit or NAT into one quota. See [range-admission
+configuration](../reference/configuration.md#range-admission).
+
+Wallets can open many short-lived connections. Slipstream opens connections
+for separate purposes, parallel range workers, and individual transaction
+lookups. ZODL Android's `UniqueTor` and `Group` modes also use separate Tor
+circuits across requests. Vizor retries failed sync operations with increasing
+delays, which can create short bursts of reconnects. At the onion service,
+these appear as loopback connections. Configure connection-rate limits and
+any concurrent cap using [the public endpoint guidance](exposing-over-tls.md#add-access-control-and-rate-limits).
+
 ## Choose public or private access
 
 - **Public operator.** Anyone who learns the onion address can connect.

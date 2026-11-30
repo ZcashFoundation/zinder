@@ -43,7 +43,7 @@ Public listeners accept clients Zinder does not control. Slow or oversized reque
 - With fallback nodes, ingest keeps committing through an outage of its active node. Each switch costs one mempool rebuild, during which ingest readiness is withdrawn.
 - A new source error must choose a failure class, and a new node adapter or internal channel adds one factory in the owning transport module.
 - Operators rotate indexer client material by replacing the files.
-- Operators limit clients at their proxy by connection key and by request rate, not by connection count per address, because a client spread over many connections can keep the receive slots full ([Service operations](../architecture/service-operations.md#security-boundary)). A per-address connection cap would refuse legitimate wallets: Tor clients share exit addresses, Zkool opens at least 17 connections per wallet, and some wallets open a new TLS connection for every tip poll.
+- Operators prefer connection keys and rate limits at their proxy. If they impose a concurrent-connection cap, its sizing floor is at least 17 connections per syncing wallet. Avoid restrictive per-address caps because Tor clients share exit addresses and some wallets open a new TLS connection for every tip poll ([Service operations](../architecture/service-operations.md#security-boundary)).
 - Zinder maintains the public listeners' connection loop, including the per-request connection address and `grpc-timeout` handling that tonic's server provided.
 - An HTTP/2 response that ends after data, or pauses after data for longer than one scheduler turn, sends its last byte of data in a DATA frame of its own. Empty and trailers-only responses, responses over HTTP/1.1, and data that is a single byte add no frame. Over a 90 ms path it added no latency.
 - The listener waits one task wake for h2 to encode the probe before it queues END_STREAM, so when the window is exhausted END_STREAM leaves in a TCP segment of its own. Over a 90 ms path that segment followed the probe within 0.06 ms and never waited on an acknowledgement.
@@ -76,7 +76,7 @@ Public listeners accept clients Zinder does not control. Slow or oversized reque
 
 ## Revision history
 
-- 2026-11-30. Decision 10 adds the trusted-aggregator case for OHTTP gateways under ADR-0025, and the consequences replace per-address connection caps with connection keys and rate limits.
+- 2026-11-30. Decision 10 adds the trusted-aggregator case for OHTTP gateways under ADR-0025, prefers connection keys and rate limits over per-address caps, and sets a 17-connection sizing floor when operators impose a concurrent cap.
 - 2026-11-29. Decision 11 replaces the park until restart with a hold that resumes only on current passing evidence, and samples before every commit with no reused verdict.
 - 2026-11-29. Decision 11 describes the implemented continuous admission: checks at startup against the window the writer opens with, at every switch, after every failed read, once per health poll interval, and before every commit; and a park on a shortfall while readers keep serving. Decision 5 admits pruned live-follow candidates that pass it.
 - 2026-11-29. Implemented Decision 5 for fresh construction under [#302](https://github.com/ZcashFoundation/zinder/issues/302).

@@ -131,7 +131,7 @@ for network in $(docker inspect "$ingest" \
 done
 ```
 
-- Follow [ADR-0007, decision 10](../adrs/0007-node-failure-recovery-and-transport-policy.md#decision-10-public-listener-client-identity) for client identity. Size proxy-side limits for wallet connection rates and shared source addresses; avoid restrictive per-IP connection caps because many wallets can share a Tor exit, NAT, or onion service address.
+- Follow [ADR-0007, decision 10](../adrs/0007-node-failure-recovery-and-transport-policy.md#decision) for client identity. Configure proxy-side connection and request rate limits as described in [Add access control and rate limits](#add-access-control-and-rate-limits).
 
 Leave `TRUST_PROXY_CLIENT_ADDRESS` off (`false`) when wallets connect directly without a proxy.
 
@@ -147,7 +147,7 @@ Caddy checks `HEAD /readyz` once per new gRPC call (16 pooled connections, leavi
 
 ## Add access control and rate limits
 
-Before announcing a public endpoint, configure client authentication and rate limits on new connections and requests in Caddy or your edge gateway. Size connection-rate limits for one TLS handshake per wallet poll and short retry bursts. If you set a concurrent-connection cap, allow at least 17 connections per wallet during parallel range sync. Treat per-source-IP caps as a backstop sized for many wallets, because Tor exits, NATs, and onion service loopback addresses can carry connections for many wallets. Keep capacity for normal sync bursts; Zinder's listener receive limit applies per connection. See [ADR-0007, decision 10](../adrs/0007-node-failure-recovery-and-transport-policy.md#decision-10-public-listener-client-identity).
+Before announcing a public endpoint, configure client authentication and rate limits on new connections and requests in Caddy or your edge gateway. Allow one new TLS connection per wallet every 10 seconds, with headroom for short retry bursts. If you set a concurrent-connection cap, allow at least 17 connections per syncing wallet during parallel range sync. Treat per-source-IP caps as a backstop sized for many wallets, because Tor exits, NATs, and onion service loopback addresses can carry connections for many wallets. See [ADR-0007, decision 10](../adrs/0007-node-failure-recovery-and-transport-policy.md#decision).
 
 <a id="enable-browser-wallets"></a>
 
