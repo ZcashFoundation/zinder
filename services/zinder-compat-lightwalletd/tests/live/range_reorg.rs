@@ -3,148 +3,84 @@ use std::{num::NonZeroU32, path::Path, sync::Arc, time::Duration};
 use eyre::{Result, ensure, eyre};
 use secrecy::ExposeSecret as _;
 use serde_json::{Value, json};
-use tokio::{net::TcpListener, task::JoinHandle};
-use tokio_stream::wrappers::TcpListenerStream;
 use tokio_util::sync::CancellationToken;
-use tonic::transport::{Channel, Server};
-use zebra_chain::{parameters::NetworkKind, transparent::Address};
-use zinder_compat_lightwalletd::{CanonicalReaderSlot, LightwalletdGrpcAdapter};
 use zinder_core::{
-    BlockHeight, BlockId, Network, NetworkUpgradeActivations,
-    wire::{encode_internal_block_hash, encode_rpc_block_hash_bytes, encode_rpc_block_hash_hex},
+    BlockHeight, BlockId, Network, NetworkUpgradeActivations, SUBTREE_LEAF_COUNT, ShieldedProtocol,
+    SubtreeRootIndex,
+    wire::{encode_internal_block_hash, encode_rpc_block_hash_hex},
 };
 use zinder_ingest::{
     CanonicalConstructionConfig, CanonicalFollowConfig, CanonicalPipelineLimits,
     CanonicalWriterConfig, DEFAULT_MAX_REPLACEMENT_BYTES, admit_canonical_store,
     follow_admitted_canonical_store,
 };
-use zinder_proto::compat::lightwalletd::{
-    self, compact_tx_streamer_client::CompactTxStreamerClient,
+use zinder_proto::compat::lightwalletd;
+use zinder_query::{
+    RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot, WalletServingQuery,
+    WalletServingReadPair,
 };
-use zinder_query::{ForwardedReadLimit, RocksDbCanonicalReader};
 use zinder_runtime::{ComposedReadiness, Readiness};
-use zinder_source::{NodeAuth, NodeSource as _, ZebraJsonRpcSource};
+use zinder_source::{NodeAuth, NodeSource as _, SourceSubtreeRoot, ZebraJsonRpcSource};
 use zinder_store::{
     CanonicalReorgPolicy, CanonicalStoreRequirements, DEFAULT_REORG_WINDOW_BLOCKS,
-    RawBlobRetention, RocksDbCanonicalSecondary, RocksDbResourceBudget,
+    RawBlobRetention, RocksDbCanonicalSecondary, RocksDbCanonicalStore, RocksDbResourceBudget,
 };
-use zinder_testkit::live::{LiveTestEnv, optional_env, require_live_for};
+use zinder_testkit::{
+    OrchardTestKey, TransparentTestKey,
+    live::{LiveTestEnv, optional_env, require_live_for},
+    regtest_unified_address,
+};
+use zinder_wallet_rocksdb::{
+    RocksDbWalletBuildOptions, RocksDbWalletSecondary, build_wallet_from_canonical,
+};
+
+use crate::integration::lightwalletd_grpc::canonical_range::reorg_contract::{
+    HeldRange, ReorgEndpoint,
+};
 
 const SEGMENT_END: u32 = 4_096;
 const FIRST_SHIELDED_SEGMENT: &str = "segments/shielded/0000000001-0000004096.zshrng02";
 const NETWORK: Network = Network::ZcashRegtest;
 
-struct Endpoint {
-    client: CompactTxStreamerClient<Channel>,
-    task: JoinHandle<Result<(), tonic::transport::Error>>,
-}
+const SHIELDED_MINER: &str = "uregtest1efxggx6lduhm2fx5lnrhxv7h7kpztlpa3ahf3n4w0q0zj5epj4av9xjq6ljsja3xk8z7rzd067kc7mgpy9448rdfzpfjz5gq389zdmpgnk6rp4ykk0xk6cmqw6zqcrnmsuaxv3yzsvcwsd4gagtalh0uzrdvy03nhmltjz2eu0232qlcs0zvxuqyut73yucd9gy5jaudnyt7yqhgpqv";
 
-impl Drop for Endpoint {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-impl Endpoint {
-    async fn start(slot: CanonicalReaderSlot, source: ZebraJsonRpcSource) -> Result<Self> {
-        let adapter = LightwalletdGrpcAdapter::for_light_wallet(
-            slot,
-            source,
-            Duration::from_secs(2),
-            NonZeroU32::MIN,
-            ForwardedReadLimit::default(),
-        );
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-        let address = listener.local_addr()?;
-        let task = tokio::spawn(
-            Server::builder()
-                .add_service(adapter.into_server())
-                .serve_with_incoming(TcpListenerStream::new(listener)),
-        );
-        let client = CompactTxStreamerClient::connect(format!("http://{address}")).await?;
-        Ok(Self { client, task })
-    }
-
-    async fn tree(&mut self, height: BlockHeight) -> Result<lightwalletd::TreeState> {
-        Ok(self
-            .client
-            .get_tree_state(selector(height))
-            .await?
-            .into_inner())
-    }
-
-    async fn check_range(&mut self, anchor: &lightwalletd::TreeState, tip: BlockId) -> Result<()> {
-        let first = u32::try_from(anchor.height)? + 1;
-        let mut range = self
-            .client
-            .get_block_range(lightwalletd::BlockRange {
-                start: Some(selector(BlockHeight::new(first))),
-                end: Some(selector(tip.height)),
-                pool_types: Vec::new(),
-            })
-            .await?
-            .into_inner();
-        let mut parent = hex::decode(&anchor.hash)?;
-        parent.reverse();
-        for height in first..=tip.height.value() {
-            let block = range
-                .message()
-                .await?
-                .ok_or_else(|| eyre!("range ended before {height}"))?;
-            assert_eq!(block.height, u64::from(height));
-            assert_eq!(block.prev_hash, parent);
-            parent = block.hash;
-        }
-        assert!(range.message().await?.is_none());
-        assert_eq!(parent, encode_internal_block_hash(tip.hash));
-        Ok(())
-    }
-
-    async fn check_subtrees(&mut self, source: &ZebraJsonRpcSource, tip: BlockId) -> Result<()> {
-        for pool in [
-            lightwalletd::ShieldedProtocol::Sapling,
-            lightwalletd::ShieldedProtocol::Orchard,
-            lightwalletd::ShieldedProtocol::Ironwood,
-        ] {
-            let mut roots = self
-                .client
-                .get_subtree_roots(lightwalletd::GetSubtreeRootsArg {
-                    shielded_protocol: pool.into(),
-                    start_index: 0,
-                    max_entries: 0,
-                })
-                .await?
-                .into_inner();
-            while let Some(root) = roots.message().await? {
-                let height = BlockHeight::new(u32::try_from(root.completing_block_height)?);
-                assert!(height <= tip.height);
-                assert_eq!(
-                    root.completing_block_hash,
-                    encode_rpc_block_hash_bytes(source.fetch_block_hash(height).await?),
-                );
-            }
-        }
-        Ok(())
-    }
-}
-
-fn selector(height: BlockHeight) -> lightwalletd::BlockId {
-    lightwalletd::BlockId {
-        height: u64::from(height.value()),
-        hash: Vec::new(),
-    }
-}
-
-fn open_reader(config: &CanonicalWriterConfig, path: &Path) -> Result<Arc<RocksDbCanonicalReader>> {
-    let reader = RocksDbCanonicalSecondary::open_ready_adopting_writer_schedule(
+fn publication(
+    config: &CanonicalWriterConfig,
+    store: &RocksDbCanonicalStore,
+    path: &Path,
+) -> Result<WalletServingQuery<()>> {
+    std::fs::create_dir(path)?;
+    let resource_budget = RocksDbResourceBudget::for_local_tests();
+    let wallet_path = path.join("wallet");
+    drop(build_wallet_from_canonical(
+        store,
+        &wallet_path,
+        RocksDbWalletBuildOptions {
+            supported_reorg_depth: config.reorg_window_blocks,
+            ..RocksDbWalletBuildOptions::for_local_tests()
+        },
+    )?);
+    let wallet = RocksDbWalletSecondary::open_ready(
+        wallet_path,
+        path.join("wallet-reader"),
+        NETWORK,
+        resource_budget,
+    )?;
+    let canonical = RocksDbCanonicalSecondary::open_ready_adopting_writer_schedule(
         &config.storage_path,
-        path,
+        path.join("canonical-reader"),
         NETWORK,
         CanonicalStoreRequirements::for_blob_retention(config.raw_blob_retention),
         CanonicalReorgPolicy::new(config.reorg_window_blocks)?,
-        RocksDbResourceBudget::for_local_tests(),
+        resource_budget,
     )?;
-    Ok(Arc::new(RocksDbCanonicalReader::new(reader)?))
+    let pair = WalletServingReadPair::new(
+        Arc::new(RocksDbCanonicalReader::new(canonical)?),
+        Arc::new(RocksDbWalletReader::new(wallet)),
+    )?;
+    Ok(WalletServingQuery::from_serving_pair_slot(
+        WalletServingPairSlot::new(Arc::new(pair)),
+    ))
 }
 
 fn writer_config(
@@ -226,8 +162,11 @@ async fn replace_tip(
         json!([encode_rpc_block_hash_hex(original.hash)]),
     )
     .await?;
-    let miner = Address::from_pub_key_hash(NetworkKind::Regtest, [89; 20]);
-    mutate_node(env, "generatetoaddress", json!([2, miner.to_string()])).await?;
+    let miner = regtest_unified_address(
+        &TransparentTestKey::from_seed(&[89; 32])?,
+        &OrchardTestKey::from_seed(&[89; 32])?,
+    )?;
+    mutate_node(env, "generatetoaddress", json!([2, miner])).await?;
     let replacement = source.tip_id().await?;
     assert_eq!(replacement.height.value(), original.height.value() + 1);
     assert_ne!(
@@ -237,7 +176,120 @@ async fn replace_tip(
     Ok(replacement)
 }
 
-/// Set `ZINDER_TEST_RANGE_REORG=1` on a disposable node mined past height 5,096.
+async fn completing_root(
+    source: &ZebraJsonRpcSource,
+    block: BlockId,
+    index: SubtreeRootIndex,
+) -> Result<SourceSubtreeRoot> {
+    let roots = source
+        .fetch_subtree_roots(ShieldedProtocol::Ironwood, index, NonZeroU32::MIN)
+        .await?;
+    let root = roots
+        .subtree_roots
+        .into_iter()
+        .next()
+        .ok_or_else(|| eyre!("node did not complete Ironwood subtree {}", index.value()))?;
+    assert_eq!(root.completing_block_height, block.height);
+    Ok(root)
+}
+
+async fn exercise_replacement(
+    env: &LiveTestEnv,
+    source: &ZebraJsonRpcSource,
+    mut config: CanonicalWriterConfig,
+    original: BlockId,
+    old_root: &SourceSubtreeRoot,
+) -> Result<()> {
+    let readiness = ComposedReadiness::new(Readiness::default(), &[]);
+    let cancel = CancellationToken::new();
+    let activations = Arc::clone(&config.construction.network_upgrade_activations);
+    let store = admit_canonical_store(source, activations, &config, &readiness, &cancel).await?;
+    config.follow.target_height = Some(original.height);
+    let store = follow_admitted_canonical_store(
+        store,
+        source,
+        config.follow.clone(),
+        &readiness,
+        &cancel,
+        None,
+    )
+    .await?;
+    assert_eq!(store.event_fence().visible_tip(), original);
+    assert!(config.storage_path.join(FIRST_SHIELDED_SEGMENT).is_file());
+
+    let paths = tempfile::tempdir()?;
+    let mut endpoint =
+        ReorgEndpoint::start(publication(&config, &store, &paths.path().join("before"))?).await?;
+    let index = old_root.subtree_index;
+    let pool = lightwalletd::ShieldedProtocol::Ironwood;
+    let old_tree = endpoint
+        .tree_and_subtree(original, pool, index, old_root.root_hash)
+        .await?;
+    let last = original.height.value();
+    let mut streams = Vec::new();
+    for first in [SEGMENT_END - 999, last - 1_000] {
+        let held = endpoint.hold_range(first, last).await?;
+        let prefix_tip = BlockHeight::new(first + 999);
+        let expected = source.fetch_block_hash(prefix_tip).await?;
+        assert_eq!(
+            held.prefix.last().map(|block| block.hash.as_slice()),
+            Some(encode_internal_block_hash(expected).as_slice())
+        );
+        streams.push((first, held));
+    }
+
+    let replacement = replace_tip(env, source, original).await?;
+    let replacement_block = BlockId::new(
+        original.height,
+        source.fetch_block_hash(original.height).await?,
+    );
+    let new_root = completing_root(source, replacement_block, index).await?;
+    assert_ne!(new_root.root_hash, old_root.root_hash);
+    config.follow.target_height = Some(replacement.height);
+    let store = follow_admitted_canonical_store(
+        store,
+        source,
+        config.follow.clone(),
+        &readiness,
+        &cancel,
+        None,
+    )
+    .await?;
+    assert_eq!(store.event_fence().visible_tip(), replacement);
+    endpoint.publish(publication(&config, &store, &paths.path().join("after"))?);
+    let new_tree = endpoint
+        .tree_and_subtree(replacement_block, pool, index, new_root.root_hash)
+        .await?;
+    assert_ne!(new_tree.ironwood_tree, old_tree.ironwood_tree);
+
+    finish_ranges(&endpoint, streams, replacement_block).await
+}
+
+async fn finish_ranges(
+    endpoint: &ReorgEndpoint,
+    streams: Vec<(u32, HeldRange)>,
+    replacement_block: BlockId,
+) -> Result<()> {
+    let last = replacement_block.height.value();
+    for (first, held) in streams {
+        let blocks = endpoint.finish(held).await?;
+        assert_eq!(blocks.len(), usize::try_from(last - first + 1)?);
+        for (height, block) in (first..=last).zip(&blocks) {
+            assert_eq!(block.height, u64::from(height));
+        }
+        for pair in blocks.windows(2) {
+            assert_eq!(pair[0].hash, pair[1].prev_hash);
+        }
+        assert_eq!(
+            blocks.last().map(|block| block.hash.as_slice()),
+            Some(encode_internal_block_hash(replacement_block.hash).as_slice())
+        );
+    }
+    Ok(())
+}
+
+/// Set `ZINDER_TEST_RANGE_REORG=1` on a disposable node past height 5,096
+/// whose Ironwood tree is one leaf short of a subtree boundary.
 #[tokio::test]
 #[ignore = "live test; see CLAUDE.md §Live Node Tests"]
 async fn tree_range_and_subtree_answers_follow_a_node_replacement() -> Result<()> {
@@ -248,78 +300,25 @@ async fn tree_range_and_subtree_answers_follow_a_node_replacement() -> Result<()
         return Ok(());
     }
     let source = ZebraJsonRpcSource::from_node_target(&env.target)?;
-    let original = source.tip_id().await?;
+    let seed_tip = source.tip_id().await?;
     ensure!(
-        original.height.value() > SEGMENT_END + DEFAULT_REORG_WINDOW_BLOCKS,
+        seed_tip.height.value() > SEGMENT_END + DEFAULT_REORG_WINDOW_BLOCKS,
         "mine past height 5,096"
     );
-    let paths = tempfile::tempdir()?;
     let activations = Arc::new(source.fetch_network_upgrade_activations().await?);
-    let mut config = writer_config(
-        &env,
-        &paths.path().join("canonical"),
-        Arc::clone(&activations),
+    let seed = source
+        .fetch_chain_checkpoint_for_block(seed_tip, &activations)
+        .await?;
+    let leaves = seed.frontiers.tip_metadata().ironwood_commitment_tree_size;
+    ensure!(
+        leaves % SUBTREE_LEAF_COUNT == SUBTREE_LEAF_COUNT - 1,
+        "prepare the disposable node with an Ironwood tree one leaf short of completion"
     );
-    let readiness = ComposedReadiness::new(Readiness::default(), &[]);
-    let cancel = CancellationToken::new();
-    let store = admit_canonical_store(&source, activations, &config, &readiness, &cancel).await?;
-    config.follow.target_height = Some(original.height);
-    let store = follow_admitted_canonical_store(
-        store,
-        &source,
-        config.follow.clone(),
-        &readiness,
-        &cancel,
-        None,
-    )
-    .await?;
-    assert_eq!(store.event_fence().visible_tip(), original);
-    assert!(config.storage_path.join(FIRST_SHIELDED_SEGMENT).is_file());
-
-    let slot = CanonicalReaderSlot::new(open_reader(&config, &paths.path().join("before"))?);
-    let mut endpoint = Endpoint::start(slot.clone(), source.clone()).await?;
-    let mut anchors = Vec::new();
-    for height in [
-        BlockHeight::new(SEGMENT_END - 1),
-        BlockHeight::new(original.height.value() - 2),
-    ] {
-        let tree = endpoint.tree(height).await?;
-        assert_eq!(
-            tree.hash,
-            encode_rpc_block_hash_hex(source.fetch_block_hash(height).await?)
-        );
-        endpoint.check_range(&tree, original).await?;
-        anchors.push(tree);
-    }
-    endpoint.check_subtrees(&source, original).await?;
-
-    let replacement = replace_tip(&env, &source, original).await?;
-    config.follow.target_height = Some(replacement.height);
-    let store = follow_admitted_canonical_store(
-        store,
-        &source,
-        config.follow.clone(),
-        &readiness,
-        &cancel,
-        None,
-    )
-    .await?;
-    assert_eq!(store.event_fence().visible_tip(), replacement);
-    drop(slot.publish(open_reader(&config, &paths.path().join("after"))?));
-
-    endpoint.check_subtrees(&source, replacement).await?;
-    for anchor in anchors {
-        assert_eq!(
-            endpoint
-                .tree(BlockHeight::new(u32::try_from(anchor.height)?))
-                .await?,
-            anchor
-        );
-        endpoint.check_range(&anchor, replacement).await?;
-    }
-    assert_eq!(
-        endpoint.tree(replacement.height).await?.hash,
-        encode_rpc_block_hash_hex(replacement.hash)
-    );
-    Ok(())
+    let index = SubtreeRootIndex::new(leaves / SUBTREE_LEAF_COUNT);
+    mutate_node(&env, "generatetoaddress", json!([1, SHIELDED_MINER])).await?;
+    let original = source.tip_id().await?;
+    let old_root = completing_root(&source, original, index).await?;
+    let paths = tempfile::tempdir()?;
+    let config = writer_config(&env, &paths.path().join("canonical"), activations);
+    exercise_replacement(&env, &source, config, original, &old_root).await
 }

@@ -7,18 +7,20 @@ use tokio::sync::Semaphore;
 use tonic::{Code, transport::Server};
 use zinder_compat_lightwalletd::{LightwalletdGrpcAdapter, StaleTipLimit};
 use zinder_core::{
-    BlockHeight, BlockId, CommitmentTreeFrontier, CommitmentTreeFrontiers, CompactBlockArtifact,
-    CompactChainMetadata, SUBTREE_LEAF_COUNT, ShieldedProtocol, SubtreeRootHash, SubtreeRootIndex,
-    TransactionId,
-    wire::{encode_internal_block_hash, encode_rpc_block_hash_hex},
+    BlockHeight, BlockHeightRange, BlockId, CommitmentTreeAccumulator, CommitmentTreeFrontier,
+    CommitmentTreeFrontiers, CompactBlockArtifact, CompactChainMetadata, CompactSaplingOutput,
+    CompactTransaction, CompactTransactionData, SUBTREE_LEAF_COUNT, ShieldedProtocol,
+    SubtreeRootHash, SubtreeRootIndex, TransactionId,
+    wire::{encode_internal_block_hash, encode_rpc_block_hash_bytes, encode_rpc_block_hash_hex},
 };
 use zinder_proto::compat::lightwalletd;
+use zinder_query::WalletServingQuery;
 use zinder_store::{
     CanonicalBuildSubtreeRoot, CanonicalReorgPolicy, RawBlobRetention, TreeStateCheckpointSelection,
 };
 use zinder_testkit::{
-    CanonicalBaseline, CanonicalWriterFixture, ChainFixture, FixtureTransactionRows,
-    completed_subtree_frontier, sample_regtest_upgrade_activations,
+    CanonicalBaseline, CanonicalWriterFixture, ChainFixture, FIXTURE_NOTE_COMMITMENT,
+    FixtureTransactionRows, frontier_of_size, sample_regtest_upgrade_activations,
 };
 
 use super::{
@@ -26,7 +28,7 @@ use super::{
     assert_stream_ended_with, block_range_request, damage_compact_block_row, direct_recorder,
     drain_slowly, fixture_block,
 };
-use crate::integration::lightwalletd_grpc::{sapling_subtree_roots_request, unix_now};
+use crate::integration::lightwalletd_grpc::{later_chunk_read_at_gate, unix_now};
 
 const CHUNK_END: u32 = 1_000;
 const TIP: u32 = 1_008;
@@ -192,150 +194,289 @@ async fn old_unconfirmed_tip_calls_return_the_stale_tip_cause() -> Result<()> {
     assert_branch(&blocks, &chain, 1, 2)
 }
 
-fn subtree_reorg_fixture(settled: u32) -> Result<(CanonicalWriterFixture, ChainFixture)> {
-    let chain = chain_with_coinbases(settled + 1, settled + INTERLEAVED_REORG_DEPTH)?;
-    let completing_block = fixture_block(&chain, BlockHeight::new(settled))?;
-    let root = CanonicalBuildSubtreeRoot {
-        protocol: ShieldedProtocol::Sapling,
-        subtree_index: SubtreeRootIndex::new(0),
-        root_hash: SubtreeRootHash::from_bytes([9; 32]),
-        completing_block_height: completing_block.height,
-    };
-    let mut chain = chain.with_commitment_tree_frontiers_at(
-        BlockHeight::new(settled),
-        CommitmentTreeFrontiers::from_validated_parts(
-            Some(completed_subtree_frontier(ShieldedProtocol::Sapling)?),
-            Some(CommitmentTreeFrontier::empty(ShieldedProtocol::Orchard)),
-            Some(CommitmentTreeFrontier::empty(ShieldedProtocol::Ironwood)),
-        )?,
-    );
-    for height in settled..=settled + INTERLEAVED_REORG_DEPTH {
-        chain = with_completed_sapling_tree(chain, height)?;
+pub(crate) struct ReorgEndpoint {
+    endpoint: Endpoint,
+    recorder: EpochPinRecorder<WalletServingQuery<()>>,
+    gate: Arc<Semaphore>,
+}
+
+pub(crate) struct HeldRange {
+    pub(crate) prefix: Vec<lightwalletd::CompactBlock>,
+    stream: tonic::Streaming<lightwalletd::CompactBlock>,
+}
+
+impl ReorgEndpoint {
+    pub(crate) async fn start(query: WalletServingQuery<()>) -> Result<Self> {
+        let gate = Arc::new(Semaphore::new(0));
+        let recorder = direct_recorder(query).with_later_chunk_gate(Arc::clone(&gate));
+        let endpoint = Endpoint::start(
+            Server::builder()
+                .add_service(LightwalletdGrpcAdapter::new(recorder.clone()).into_server()),
+        )
+        .await?;
+        Ok(Self {
+            endpoint,
+            recorder,
+            gate,
+        })
     }
-    let writer = CanonicalWriterFixture::publish(
-        &CanonicalBaseline::new(&chain)
+
+    pub(crate) async fn hold_range(&mut self, first: u32, last: u32) -> Result<HeldRange> {
+        let mut stream = self
+            .endpoint
+            .client
+            .get_block_range(block_range_request(u64::from(first), u64::from(last)))
+            .await?
+            .into_inner();
+        later_chunk_read_at_gate(&self.recorder).await?;
+        let covered = BlockHeightRange::inclusive(
+            BlockHeight::new(first),
+            BlockHeight::new(first + CHUNK_END - 1),
+        );
+        assert_eq!(
+            self.recorder.recorded_encoded_ranges.lock().last(),
+            Some(&covered)
+        );
+        let mut prefix = Vec::new();
+        for height in first..first + CHUNK_END {
+            let block = stream
+                .message()
+                .await?
+                .ok_or_else(|| eyre!("range ended before height {height}"))?;
+            prefix.push(block);
+        }
+        assert_one_linked_chain(&prefix, u64::from(first), u64::from(first + CHUNK_END - 1));
+        Ok(HeldRange { prefix, stream })
+    }
+
+    pub(crate) fn publish(&self, query: WalletServingQuery<()>) {
+        *self.recorder.published_view.lock() = Some(query);
+    }
+
+    pub(crate) async fn tree_and_subtree(
+        &mut self,
+        block: BlockId,
+        pool: lightwalletd::ShieldedProtocol,
+        index: SubtreeRootIndex,
+        expected_root: SubtreeRootHash,
+    ) -> Result<lightwalletd::TreeState> {
+        let height = u64::from(block.height.value());
+        let tree = self
+            .endpoint
+            .client
+            .get_tree_state(lightwalletd::BlockId {
+                height,
+                hash: Vec::new(),
+            })
+            .await?
+            .into_inner();
+        assert_eq!(tree.height, height);
+        assert_eq!(tree.hash, encode_rpc_block_hash_hex(block.hash));
+
+        let mut roots = self
+            .endpoint
+            .client
+            .get_subtree_roots(lightwalletd::GetSubtreeRootsArg {
+                shielded_protocol: pool.into(),
+                start_index: index.value(),
+                max_entries: 1,
+            })
+            .await?
+            .into_inner();
+        let root = roots
+            .message()
+            .await?
+            .ok_or_else(|| eyre!("missing root at index {}", index.value()))?;
+        assert_eq!(root.root_hash, expected_root.as_bytes());
+        assert_eq!(root.completing_block_height, height);
+        assert_eq!(
+            root.completing_block_hash,
+            encode_rpc_block_hash_bytes(block.hash)
+        );
+        assert!(roots.message().await?.is_none());
+        Ok(tree)
+    }
+
+    pub(crate) async fn finish(
+        &self,
+        mut held: HeldRange,
+    ) -> Result<Vec<lightwalletd::CompactBlock>> {
+        self.gate.add_permits(1);
+        let tail = drain_slowly(held.stream).await;
+        if let Some(status) = tail.ending {
+            return Err(status.into());
+        }
+        held.prefix.extend(tail.blocks);
+        Ok(held.prefix)
+    }
+}
+
+fn sapling_seed() -> Result<CommitmentTreeFrontiers> {
+    Ok(CommitmentTreeFrontiers::from_validated_parts(
+        Some(frontier_of_size(
+            ShieldedProtocol::Sapling,
+            SUBTREE_LEAF_COUNT - 1,
+        )?),
+        Some(CommitmentTreeFrontier::empty(ShieldedProtocol::Orchard)),
+        Some(CommitmentTreeFrontier::empty(ShieldedProtocol::Ironwood)),
+    )?)
+}
+
+fn subtree_branch(
+    mut chain: ChainFixture,
+    settled: u32,
+    commitment: [u8; 32],
+) -> Result<(ChainFixture, CanonicalBuildSubtreeRoot, String)> {
+    let fork = settled + 1;
+    let activations = sample_regtest_upgrade_activations();
+    let seed = sapling_seed()?;
+    let mut trees = CommitmentTreeAccumulator::from_validated_frontiers(
+        BlockHeight::new(settled),
+        &seed,
+        &activations,
+    )?;
+    trees.append_block_commitments(BlockHeight::new(fork), &[commitment], &[], &[])?;
+    let completed = trees
+        .completed_subtree_roots()
+        .first()
+        .ok_or_else(|| eyre!("fixture did not complete a subtree"))?;
+    let root = CanonicalBuildSubtreeRoot {
+        protocol: completed.protocol,
+        subtree_index: completed.subtree_index,
+        root_hash: completed.root_hash,
+        completing_block_height: completed.completing_block_height,
+    };
+    let frontiers = trees.validated_frontiers()?;
+    let tree = frontiers
+        .sapling()
+        .ok_or_else(|| eyre!("fixture has no Sapling frontier"))?;
+    let tree = hex::encode(tree.final_state_bytes());
+    chain = chain.with_commitment_tree_frontiers_at(BlockHeight::new(settled), seed);
+    for height in settled..=settled + INTERLEAVED_REORG_DEPTH {
+        chain = subtree_block(chain, height, settled, commitment)?;
+    }
+    Ok((chain, root, tree))
+}
+
+fn subtree_block(
+    chain: ChainFixture,
+    height: u32,
+    settled: u32,
+    commitment: [u8; 32],
+) -> Result<ChainFixture> {
+    let block = fixture_block(&chain, BlockHeight::new(height))?;
+    let mut transactions = Vec::new();
+    let mut coinbase = None;
+    if height == settled + 1 {
+        let txid = coinbase_id(height);
+        let mut rows =
+            FixtureTransactionRows::coinbase(txid, block.height, block.hash, height.to_le_bytes());
+        rows.facts.public_facts.counts.sapling_output_count = 1;
+        coinbase = Some(rows);
+        transactions.push(CompactTransaction {
+            index: 0,
+            transaction_id: txid,
+            data: CompactTransactionData {
+                sapling_outputs: vec![CompactSaplingOutput {
+                    commitment,
+                    ephemeral_key: [3; 32],
+                    ciphertext: [4; 52],
+                }],
+                ..Default::default()
+            },
+        });
+    }
+    let compact = CompactBlockArtifact::new(
+        BlockId::new(block.height, block.hash),
+        block.parent_hash,
+        block.block_time_seconds,
+        transactions,
+        CompactChainMetadata {
+            sapling_commitment_tree_size: SUBTREE_LEAF_COUNT - u32::from(height == settled),
+            orchard_commitment_tree_size: 0,
+            ironwood_commitment_tree_size: 0,
+        },
+    )?;
+    let chain = chain.with_compact_block_artifact(compact);
+    Ok(match coinbase {
+        Some(rows) => chain.with_transaction_rows(rows),
+        None => chain,
+    })
+}
+
+async fn assert_interleaved_reorg(settled: u32) -> Result<()> {
+    let fork = settled + 1;
+    let tip = settled + INTERLEAVED_REORG_DEPTH;
+    let start = fork - CHUNK_END;
+    let (original, old_root, old_tree) = subtree_branch(
+        chain_with_coinbases(fork + 1, tip)?,
+        settled,
+        FIXTURE_NOTE_COMMITMENT,
+    )?;
+    let mut writer = CanonicalWriterFixture::publish(
+        &CanonicalBaseline::new(&original)
             .with_settled_tip(BlockHeight::new(settled))
             .with_reorg_policy(CanonicalReorgPolicy::new(INTERLEAVED_REORG_DEPTH)?)
-            .with_subtree_root(root)
+            .with_subtree_root(old_root)
             .with_tree_state_checkpoint_selection(TreeStateCheckpointSelection::CommitmentBudget(
                 NonZeroU32::MIN,
             )),
         &sample_regtest_upgrade_activations(),
     )?;
-    Ok((writer, chain))
-}
-
-fn with_completed_sapling_tree(chain: ChainFixture, height: u32) -> Result<ChainFixture> {
-    let block = fixture_block(&chain, BlockHeight::new(height))?;
-    let compact = CompactBlockArtifact::empty(
-        BlockId::new(block.height, block.hash),
-        block.parent_hash,
-        block.block_time_seconds,
-        CompactChainMetadata {
-            sapling_commitment_tree_size: SUBTREE_LEAF_COUNT,
-            orchard_commitment_tree_size: 0,
-            ironwood_commitment_tree_size: 0,
-        },
-    );
-    Ok(chain.with_compact_block_artifact(compact))
-}
-
-async fn assert_tree(endpoint: &mut Endpoint, chain: &ChainFixture, height: u32) -> Result<()> {
-    let block = fixture_block(chain, BlockHeight::new(height))?;
-    let selector = lightwalletd::BlockId {
-        height: u64::from(height),
-        hash: Vec::new(),
-    };
-    let state = endpoint.client.get_tree_state(selector).await?.into_inner();
-    assert_eq!(state.height, u64::from(height));
-    assert_eq!(state.hash, encode_rpc_block_hash_hex(block.hash));
-    assert_eq!(
-        state.sapling_tree,
-        hex::encode(completed_subtree_frontier(ShieldedProtocol::Sapling)?.final_state_bytes())
-    );
-    Ok(())
-}
-
-async fn assert_subtree_root(
-    endpoint: &mut Endpoint,
-    chain: &ChainFixture,
-    height: u32,
-) -> Result<()> {
-    let block = fixture_block(chain, BlockHeight::new(height))?;
-    let mut roots = endpoint
-        .client
-        .get_subtree_roots(sapling_subtree_roots_request(0, 0))
-        .await?
-        .into_inner();
-    let root = roots
-        .message()
-        .await?
-        .ok_or_else(|| eyre!("missing subtree root"))?;
-    assert_eq!(root.root_hash, [9; 32]);
-    assert_eq!(root.completing_block_height, u64::from(height));
-    assert_eq!(
-        root.completing_block_hash,
-        zinder_core::wire::encode_rpc_block_hash_bytes(block.hash)
-    );
-    assert!(roots.message().await?.is_none());
-    Ok(())
-}
-
-async fn assert_interleaved_reorg(settled: u32) -> Result<()> {
-    let (mut writer, chain) = subtree_reorg_fixture(settled)?;
     let segment = writer
         .canonical_primary_path()
         .join("segments/shielded/0000000001-0000004096.zshrng02");
     assert_eq!(segment.is_file(), settled == 4_096);
     let before = ReaderFixture::new(writer.serving_store_fixture()?)?;
-    let tip = settled + INTERLEAVED_REORG_DEPTH;
-    let start = settled + 1 - CHUNK_END;
-    let mut replacement = chain
-        .fork_at(BlockHeight::new(settled + 1))?
-        .extend_blocks(INTERLEAVED_REORG_DEPTH);
-    for height in settled + 1..=tip {
-        replacement = with_completed_sapling_tree(replacement, height)?;
-    }
-    writer.replace_live_blocks(&replacement, BlockHeight::new(settled + 1))?;
-    let after = ReaderFixture::new(writer.into_serving_store_fixture()?)?;
+    let mut endpoint = ReorgEndpoint::start(before.query.clone()).await?;
+    let old_block = BlockId::new(
+        BlockHeight::new(fork),
+        fixture_block(&original, BlockHeight::new(fork))?.hash,
+    );
+    let pool = lightwalletd::ShieldedProtocol::Sapling;
+    assert_eq!(
+        endpoint
+            .tree_and_subtree(old_block, pool, old_root.subtree_index, old_root.root_hash)
+            .await?
+            .sapling_tree,
+        old_tree
+    );
+    let held = endpoint.hold_range(start, tip).await?;
+    assert_branch(&held.prefix, &original, start, settled)?;
 
-    let gate = Arc::new(Semaphore::new(0));
-    let recorder = direct_recorder(before.query)
-        .with_later_views(vec![after.query.clone()])
-        .with_later_chunk_gate(Arc::clone(&gate));
-    let mut established = Endpoint::start(
-        Server::builder().add_service(LightwalletdGrpcAdapter::new(recorder.clone()).into_server()),
-    )
-    .await?;
-    assert_tree(&mut established, &chain, settled).await?;
-    let mut range = established
-        .client
-        .get_block_range(block_range_request(u64::from(start), u64::from(tip)))
-        .await?
-        .into_inner();
-    let mut blocks = Vec::new();
-    for _ in 0..CHUNK_END {
-        blocks.push(
-            range
-                .message()
-                .await?
-                .ok_or_else(|| eyre!("range ended before the fork"))?,
-        );
-    }
-    assert_branch(&blocks, &chain, start, settled)?;
-    crate::integration::lightwalletd_grpc::later_chunk_read_at_gate(&recorder).await?;
-    let mut refreshed = Endpoint::start(
-        Server::builder().add_service(LightwalletdGrpcAdapter::new(after.query).into_server()),
-    )
-    .await?;
-    assert_subtree_root(&mut refreshed, &replacement, settled).await?;
-    assert_tree(&mut refreshed, &replacement, tip).await?;
-    gate.add_permits(1);
-    let drained = drain_slowly(range).await;
-    assert!(drained.ending.is_none(), "{:?}", drained.ending);
-    blocks.extend(drained.blocks);
+    let mut replacement_commitment = FIXTURE_NOTE_COMMITMENT;
+    replacement_commitment[0] += 1;
+    let (replacement, new_root, new_tree) = subtree_branch(
+        original
+            .fork_at(BlockHeight::new(fork))?
+            .extend_blocks(INTERLEAVED_REORG_DEPTH),
+        settled,
+        replacement_commitment,
+    )?;
+    assert_ne!(new_root.root_hash, old_root.root_hash);
+    writer.replace_live_blocks(&replacement, BlockHeight::new(fork))?;
+    let after = ReaderFixture::new(writer.into_serving_store_fixture()?)?;
+    endpoint.publish(after.query.clone());
+    let replacement_block = BlockId::new(
+        BlockHeight::new(fork),
+        fixture_block(&replacement, BlockHeight::new(fork))?.hash,
+    );
+    assert_ne!(replacement_block.hash, old_block.hash);
+    assert_eq!(
+        endpoint
+            .tree_and_subtree(
+                replacement_block,
+                pool,
+                new_root.subtree_index,
+                new_root.root_hash
+            )
+            .await?
+            .sapling_tree,
+        new_tree
+    );
+    let blocks = endpoint.finish(held).await?;
     assert_branch(&blocks, &replacement, start, tip)?;
-    assert_eq!(recorder.recorded_encoded_ranges.lock().len(), 2);
+    assert_eq!(endpoint.recorder.recorded_encoded_ranges.lock().len(), 2);
     Ok(())
 }
 

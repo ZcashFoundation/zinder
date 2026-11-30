@@ -5,7 +5,7 @@ mod env_var_contract;
 mod health;
 mod ingest_control_tip_change;
 mod light_wallet;
-mod lightwalletd_grpc;
+pub(crate) mod lightwalletd_grpc;
 mod lightwalletd_scan_contract;
 mod mempool_compat;
 mod mempool_snapshot_budget;

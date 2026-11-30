@@ -426,10 +426,19 @@ impl CanonicalWriterFixture {
             .ok_or_else(|| eyre!("the replacement chain has no block to replace with"))?;
         let mut blocks = Vec::new();
         for height in first_replaced_height.value()..=tip_height.value() {
-            blocks.push(CanonicalReplacementBlock::new(
-                artifacts.live_block(BlockHeight::new(height), &mut trees)?,
-                Vec::new(),
-            ));
+            let block = artifacts.live_block(BlockHeight::new(height), &mut trees)?;
+            let roots = trees
+                .accumulator
+                .completed_subtree_roots()
+                .iter()
+                .map(|root| CanonicalBuildSubtreeRoot {
+                    protocol: root.protocol,
+                    subtree_index: root.subtree_index,
+                    root_hash: root.root_hash,
+                    completing_block_height: root.completing_block_height,
+                })
+                .collect();
+            blocks.push(CanonicalReplacementBlock::new(block, roots));
         }
         let created_at = fixture_created_at(artifacts.fixture_block(tip_height)?);
         let (canonical_primary, fence) = canonical_primary.commit_live_replacement(

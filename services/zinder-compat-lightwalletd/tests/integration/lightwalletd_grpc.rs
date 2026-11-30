@@ -4,7 +4,7 @@
 )]
 
 mod browser_streams;
-mod canonical_range;
+pub(crate) mod canonical_range;
 mod connection_affinity;
 mod tip_wait;
 
@@ -3435,6 +3435,7 @@ struct EpochPinRecorder<Inner> {
     synthetic_views: Option<Arc<[SyntheticView]>>,
     /// Real queries that replace `inner` as the served view, in order.
     later_views: Arc<[Inner]>,
+    published_view: Arc<Mutex<Option<Inner>>>,
     current_view_index: Arc<AtomicUsize>,
     replace_before_header: Option<(usize, BlockHeight)>,
     refuse_block_header_reads: bool,
@@ -3495,6 +3496,7 @@ impl<Inner> EpochPinRecorder<Inner> {
             transparent_address_balance: None,
             synthetic_views: None,
             later_views: Arc::from(Vec::new()),
+            published_view: Arc::default(),
             current_view_index: Arc::new(AtomicUsize::new(0)),
             replace_before_header: None,
             refuse_block_header_reads: false,
@@ -3597,6 +3599,16 @@ impl<Inner> EpochPinRecorder<Inner> {
     fn synthetic_view(&self, view_index: usize) -> Option<SyntheticView> {
         let views = self.synthetic_views.as_deref()?;
         views.get(view_index).or_else(|| views.last()).copied()
+    }
+
+    fn capture_view(&self, view_index: usize) -> Inner
+    where
+        Inner: Clone,
+    {
+        self.published_view
+            .lock()
+            .clone()
+            .unwrap_or_else(|| self.served_inner(view_index).clone())
     }
 
     fn served_inner(&self, view_index: usize) -> &Inner {
@@ -3833,7 +3845,7 @@ impl<Inner: WalletQueryApi + Clone> WalletQueryApi for EpochPinRecorder<Inner> {
         let view_index = self.view_index();
         let Some(view) = self.synthetic_view(view_index) else {
             return self
-                .served_inner(view_index)
+                .capture_view(view_index)
                 .visible_tip_block(at_epoch_id)
                 .await;
         };
@@ -3861,7 +3873,9 @@ impl<Inner: WalletQueryApi + Clone> WalletQueryApi for EpochPinRecorder<Inner> {
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<BlockIdAtEpoch, QueryError> {
         self.record(at_epoch_id);
-        self.inner.block_id_by_selector(selector, at_epoch_id).await
+        self.capture_view(0)
+            .block_id_by_selector(selector, at_epoch_id)
+            .await
     }
 
     async fn block_header_by_selector(
@@ -3879,7 +3893,7 @@ impl<Inner: WalletQueryApi + Clone> WalletQueryApi for EpochPinRecorder<Inner> {
             self.advance_view();
         }
         let mut header = self
-            .served_inner(self.view_index())
+            .capture_view(self.view_index())
             .block_header_by_selector(selector, at_epoch_id)
             .await?;
         let block_time_override = *self.block_time_override.lock();
@@ -3986,7 +4000,7 @@ impl<Inner: WalletQueryApi + Clone> WalletQueryApi for EpochPinRecorder<Inner> {
             }
         } else {
             let served = self
-                .served_inner(view_index)
+                .capture_view(view_index)
                 .compact_blocks_in_range_up_to(block_range, order, max_bytes, at_epoch_id)
                 .await;
             self.advance_view();
@@ -4054,7 +4068,7 @@ impl<Inner: WalletQueryApi + Clone> WalletQueryApi for EpochPinRecorder<Inner> {
         self.offered_compact_block_ranges.lock().push(request.range);
         let view_index = self.view_index();
         let served = self
-            .served_inner(view_index)
+            .capture_view(view_index)
             .encoded_compact_block_range_up_to(request, at_epoch_id, cancel)
             .await;
         self.advance_view();
@@ -4203,7 +4217,9 @@ impl<Inner: WalletQueryApi + Clone> WalletQueryApi for EpochPinRecorder<Inner> {
                 max_concurrent_replays: NonZeroU32::MIN,
             });
         }
-        self.inner.tree_state_at(height, at_epoch_id).await
+        self.capture_view(0)
+            .tree_state_at(height, at_epoch_id)
+            .await
     }
 
     async fn latest_tree_state_checkpoint(
@@ -4221,7 +4237,7 @@ impl<Inner: WalletQueryApi + Clone> WalletQueryApi for EpochPinRecorder<Inner> {
     ) -> Result<SubtreeRoots, QueryError> {
         self.record(at_epoch_id);
         let read_index = self.completed_subtree_reads.fetch_add(1, Ordering::SeqCst);
-        self.served_inner(read_index)
+        self.capture_view(read_index)
             .subtree_roots(subtree_root_range, at_epoch_id)
             .await
     }
