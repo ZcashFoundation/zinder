@@ -28,7 +28,7 @@ use zinder_proto::{
         standard_fee_message,
     },
 };
-use zinder_runtime::{AuthenticatedChannel, Readiness, RepeatedFieldGuard};
+use zinder_runtime::{AuthenticatedChannel, Readiness, RepeatedFieldGuard, ResponseCompression};
 
 use crate::record_proxy_outcome;
 use zinder_store::{
@@ -178,6 +178,7 @@ pub struct WalletQueryGrpcAdapter<QueryApi> {
     traffic_readiness: Option<Readiness>,
     shutdown: Option<CancellationToken>,
     compact_block_streams: CompactBlockStreamLimit,
+    response_compression: ResponseCompression,
 }
 
 impl<QueryApi: WalletQueryApi> WalletQueryGrpcAdapter<QueryApi> {
@@ -198,6 +199,7 @@ impl<QueryApi: WalletQueryApi> WalletQueryGrpcAdapter<QueryApi> {
             compact_block_streams: CompactBlockStreamLimit::new(
                 DEFAULT_MAX_CONCURRENT_COMPACT_BLOCK_STREAMS,
             ),
+            response_compression: ResponseCompression::DISABLED,
         }
     }
 
@@ -209,6 +211,20 @@ impl<QueryApi: WalletQueryApi> WalletQueryGrpcAdapter<QueryApi> {
     #[must_use]
     pub fn with_max_concurrent_compact_block_streams(mut self, max_streams: NonZeroU32) -> Self {
         self.compact_block_streams = CompactBlockStreamLimit::new(max_streams);
+        self
+    }
+
+    /// Lets this adapter's server send `response_compression`'s encodings to
+    /// clients that accept them.
+    ///
+    /// The default, [`ResponseCompression::DISABLED`], sends every response
+    /// uncompressed. Compression costs server CPU on every response message.
+    #[must_use]
+    pub const fn with_response_compression(
+        mut self,
+        response_compression: ResponseCompression,
+    ) -> Self {
+        self.response_compression = response_compression;
         self
     }
 
@@ -251,16 +267,15 @@ impl<QueryApi: WalletQueryApi> WalletQueryGrpcAdapter<QueryApi> {
     where
         Self: wallet_query_server::WalletQuery,
     {
-        RepeatedFieldGuard::new(
+        let response_compression = self.response_compression;
+        let server = response_compression.encodings().fold(
             wallet_query_server::WalletQueryServer::new(self)
                 .accept_compressed(CompressionEncoding::Gzip)
                 .accept_compressed(CompressionEncoding::Zstd)
-                .send_compressed(CompressionEncoding::Gzip)
-                .send_compressed(CompressionEncoding::Zstd)
                 .max_decoding_message_size(zinder_runtime::MAX_DECODING_MESSAGE_BYTES),
-            super::WALLET_QUERY_FIELD_LIMITS,
-        )
-        .with_request_compression()
+            wallet_query_server::WalletQueryServer::send_compressed,
+        );
+        RepeatedFieldGuard::new(server, super::WALLET_QUERY_FIELD_LIMITS).with_request_compression()
     }
 
     fn decode_address_batch(

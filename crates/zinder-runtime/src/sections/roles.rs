@@ -6,7 +6,7 @@ use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    BrowserOrigins, GrpcRangeAdmission, PublicGrpcTlsSection, QueryTlsSection,
+    BrowserOrigins, GrpcRangeAdmission, PublicGrpcTlsSection, QueryTlsSection, ResponseCompression,
     config::{RedactedCidrs, RedactedUrl, SecretInput, Toggle},
 };
 
@@ -394,6 +394,9 @@ pub struct QuerySection {
     /// CORS origin allowlist for browser gRPC-Web clients (`"none"` or `[]` disables).
     #[serde(default)]
     pub browser_origins: BrowserOrigins,
+    /// Response encodings the listener may send (`"none"`, the default, sends identity).
+    #[serde(default, skip_serializing_if = "ResponseCompression::is_disabled")]
+    pub response_compression: ResponseCompression,
     /// Expected canonical store reorg window in blocks.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reorg_window_blocks: Option<u32>,
@@ -439,6 +442,7 @@ impl QuerySection {
         self.listen_addr.is_none()
             && self.tls.is_none()
             && self.browser_origins.is_empty()
+            && self.response_compression.is_disabled()
             && self.reorg_window_blocks.is_none()
             && self.pair_convergence_attempts.is_none()
             && self.epoch_pin_retention_seconds.is_none()
@@ -492,6 +496,9 @@ pub struct CompatSection {
     /// CORS origin allowlist for browser gRPC-Web clients (`"none"` or `[]` disables).
     #[serde(default)]
     pub browser_origins: BrowserOrigins,
+    /// Response encodings the listener may send (`"none"`, the default, sends identity).
+    #[serde(default, skip_serializing_if = "ResponseCompression::is_disabled")]
+    pub response_compression: ResponseCompression,
     /// Expected canonical store reorg window in blocks.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reorg_window_blocks: Option<u32>,
@@ -555,6 +562,7 @@ impl CompatSection {
         self.listen_addr.is_none()
             && self.tls.is_none()
             && self.browser_origins.is_empty()
+            && self.response_compression.is_disabled()
             && self.reorg_window_blocks.is_none()
             && self.pair_convergence_attempts.is_none()
             && self.max_concurrent_block_range_streams.is_none()
@@ -589,6 +597,9 @@ pub struct ExplorerSection {
     /// CORS origin allowlist for browser gRPC-Web clients (`"none"` or `[]` disables).
     #[serde(default)]
     pub browser_origins: BrowserOrigins,
+    /// Response encodings the listener may send (`"none"`, the default, sends identity).
+    #[serde(default, skip_serializing_if = "ResponseCompression::is_disabled")]
+    pub response_compression: ResponseCompression,
     /// File path containing the bearer token sent on `WalletQuery` calls.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bearer_token_path: Option<PathBuf>,
@@ -610,6 +621,7 @@ impl ExplorerSection {
         self.listen_addr.is_none()
             && self.tls.is_none()
             && self.browser_origins.is_empty()
+            && self.response_compression.is_disabled()
             && self.bearer_token_path.is_none()
             && self.bearer_token.is_none()
             && self.wallet_query_endpoint.is_defaulted()

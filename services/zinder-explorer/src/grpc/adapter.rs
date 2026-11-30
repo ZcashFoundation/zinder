@@ -72,7 +72,8 @@ use zinder_proto::v1::{
 };
 use zinder_runtime::{
     AuthenticatedChannel, BearerToken, BearerTokenServerInterceptor, LazyZinderGrpcChannel,
-    RepeatedFieldGuard, RpcMetricNames, RpcOutcome, describe_rpc_metrics, record_rpc_request,
+    RepeatedFieldGuard, ResponseCompression, RpcMetricNames, RpcOutcome, describe_rpc_metrics,
+    record_rpc_request,
 };
 use zinder_source::NodeSource;
 
@@ -176,6 +177,7 @@ pub struct ExplorerQueryGrpcAdapter {
     wallet_capabilities: WalletCapabilityDiscovery,
     prevout_resolution_online: bool,
     upstream_observation_cache: UpstreamObservationCache,
+    response_compression: ResponseCompression,
 }
 
 /// The admitted view store and the reader built over it, attached together.
@@ -211,7 +213,22 @@ impl ExplorerQueryGrpcAdapter {
             wallet_capabilities: WalletCapabilityDiscovery::default(),
             prevout_resolution_online: false,
             upstream_observation_cache: UpstreamObservationCache::empty(),
+            response_compression: ResponseCompression::DISABLED,
         }
+    }
+
+    /// Lets this adapter's server send `response_compression`'s encodings to
+    /// clients that accept them.
+    ///
+    /// The default, [`ResponseCompression::DISABLED`], sends every response
+    /// uncompressed. Compression costs server CPU on every response message.
+    #[must_use]
+    pub const fn with_response_compression(
+        mut self,
+        response_compression: ResponseCompression,
+    ) -> Self {
+        self.response_compression = response_compression;
+        self
     }
 
     /// Attaches an admitted canonical secondary store for canonical explorer reads.
@@ -344,12 +361,14 @@ impl ExplorerQueryGrpcAdapter {
         BearerTokenServerInterceptor,
     > {
         let interceptor = BearerTokenServerInterceptor::new(self.bearer_token.clone());
-        let server = ExplorerQueryServer::new(self)
-            .accept_compressed(CompressionEncoding::Gzip)
-            .accept_compressed(CompressionEncoding::Zstd)
-            .send_compressed(CompressionEncoding::Gzip)
-            .send_compressed(CompressionEncoding::Zstd)
-            .max_decoding_message_size(zinder_runtime::MAX_DECODING_MESSAGE_BYTES);
+        let response_compression = self.response_compression;
+        let server = response_compression.encodings().fold(
+            ExplorerQueryServer::new(self)
+                .accept_compressed(CompressionEncoding::Gzip)
+                .accept_compressed(CompressionEncoding::Zstd)
+                .max_decoding_message_size(zinder_runtime::MAX_DECODING_MESSAGE_BYTES),
+            ExplorerQueryServer::send_compressed,
+        );
         InterceptedService::new(
             RepeatedFieldGuard::new(server, super::EXPLORER_QUERY_FIELD_LIMITS)
                 .with_request_compression(),

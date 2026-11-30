@@ -259,7 +259,7 @@ A stalled stream keeps its range-stream slot until the server ends it at the sen
 
 #### Canonical settled segments and live-tail wire streaming
 
-[Message compression](integration-surfaces.md#what-every-client-must-handle) is optional. Identity clients use the direct range path described below. A full block-range admission queue or an expired admission wait returns `UNAVAILABLE` with [retry pushback](error-vocabulary.md#retry-pushback).
+[Message compression](integration-surfaces.md#what-every-client-must-handle) is optional. Range responses use the direct path described below unless the operator enables [response compression](configuration.md#response-compression) and the client accepts an enabled encoding. A client that merely advertises `gzip` keeps the direct path on a default listener. A full block-range admission queue or an expired admission wait returns `UNAVAILABLE` with [retry pushback](error-vocabulary.md#retry-pushback).
 
 All three serving modes answer every non-transparent `GetBlockRange` pool selection, and wallet and light-wallet serving answer every `GetBlockRangeNullifiers` pool selection, directly from `zinder-store`'s canonical `ZSHRNG02` settled segments and `live_tail_block` (`ZSLVTL01`) column family via `encoded_compact_block_range_up_to`.
 

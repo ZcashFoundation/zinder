@@ -902,21 +902,23 @@ fn dense_compact_block_chain() -> eyre::Result<ChainFixture> {
         .with_compact_block_artifact(compact))
 }
 
+/// A default listener answers a client that accepts `gzip` or `zstd`
+/// uncompressed. Enabling response compression shrinks the same dense range.
 #[tokio::test]
-async fn native_dense_range_compression_reduces_wire_bytes() -> eyre::Result<()> {
+async fn native_dense_range_compresses_only_when_the_listener_enables_it() -> eyre::Result<()> {
     use http_body_util::{BodyExt as _, Full};
     use tonic::{
         body::Body,
         codegen::{Bytes, Service as _, http},
     };
+    use zinder_runtime::ResponseCompression;
 
     let (query, _store, _ingest) =
         crate::common::native_serving_query_over(&dense_compact_block_chain()?).await?;
-    let mut server = zinder_query::WalletQueryGrpcAdapter::new(
+    let adapter = zinder_query::WalletQueryGrpcAdapter::new(
         query,
         zinder_query::WalletEndpointMetadata::default(),
-    )
-    .into_server();
+    );
     let message = wallet::CompactBlocksInRangeRequest {
         start_height: 2,
         end_height: 2,
@@ -929,41 +931,53 @@ async fn native_dense_range_compression_reduces_wire_bytes() -> eyre::Result<()>
     frame.extend(message);
     let frame = Bytes::from(frame);
     let mut identity_bytes = None;
-    for accepted in [None, Some("identity"), Some("gzip"), Some("zstd")] {
-        let mut request = http::Request::post("/zinder.v1.wallet.WalletQuery/CompactBlocksInRange")
-            .header("content-type", "application/grpc");
-        if let Some(encoding) = accepted {
-            request = request.header("grpc-accept-encoding", encoding);
-        }
-        let response = server
-            .call(request.body(Body::new(Full::new(frame.clone())))?)
-            .await?;
-        let compressed = matches!(accepted, Some("gzip" | "zstd"));
-        assert_eq!(
-            response
-                .headers()
-                .get("grpc-encoding")
-                .map(http::HeaderValue::to_str)
-                .transpose()?,
-            accepted.filter(|_| compressed),
-        );
-        let body = response.into_body().collect().await?;
-        assert_eq!(
-            body.trailers()
-                .and_then(|trailers| trailers.get("grpc-status")),
-            Some(&http::HeaderValue::from_static("0")),
-        );
-        let bytes = body.to_bytes();
-        assert_eq!(bytes.first().copied(), Some(u8::from(compressed)));
-        if let Some(identity) = identity_bytes {
-            if compressed {
-                assert!(bytes.len() < identity / 2);
-            } else {
-                assert_eq!(bytes.len(), identity);
+    for compression in [
+        ResponseCompression::DISABLED,
+        ResponseCompression::DISABLED.with_gzip().with_zstd(),
+    ] {
+        let mut server = adapter
+            .clone()
+            .with_response_compression(compression)
+            .into_server();
+        for accepted in [None, Some("identity"), Some("gzip"), Some("zstd")] {
+            let mut request =
+                http::Request::post("/zinder.v1.wallet.WalletQuery/CompactBlocksInRange")
+                    .header("content-type", "application/grpc");
+            if let Some(encoding) = accepted {
+                request = request.header("grpc-accept-encoding", encoding);
             }
-        } else {
-            assert!(bytes.len() > 64 * 1024);
-            identity_bytes = Some(bytes.len());
+            let response = server
+                .call(request.body(Body::new(Full::new(frame.clone())))?)
+                .await?;
+            let compressed =
+                !compression.is_disabled() && matches!(accepted, Some("gzip" | "zstd"));
+            assert_eq!(
+                response
+                    .headers()
+                    .get("grpc-encoding")
+                    .map(http::HeaderValue::to_str)
+                    .transpose()?,
+                accepted.filter(|_| compressed),
+                "{compression:?} {accepted:?}"
+            );
+            let body = response.into_body().collect().await?;
+            assert_eq!(
+                body.trailers()
+                    .and_then(|trailers| trailers.get("grpc-status")),
+                Some(&http::HeaderValue::from_static("0")),
+            );
+            let bytes = body.to_bytes();
+            assert_eq!(bytes.first().copied(), Some(u8::from(compressed)));
+            if let Some(identity) = identity_bytes {
+                if compressed {
+                    assert!(bytes.len() < identity / 2);
+                } else {
+                    assert_eq!(bytes.len(), identity, "{compression:?} {accepted:?}");
+                }
+            } else {
+                assert!(bytes.len() > 64 * 1024);
+                identity_bytes = Some(bytes.len());
+            }
         }
     }
     Ok(())
@@ -976,6 +990,7 @@ async fn native_wallet_clients_round_trip_compressed_calls_with_bounded_decoding
     use tokio_stream::wrappers::TcpListenerStream;
     use tonic::{Code, codec::CompressionEncoding, transport::Server};
     use wallet::wallet_query_client::WalletQueryClient;
+    use zinder_runtime::ResponseCompression;
 
     let (query, _store, _ingest) =
         crate::common::native_serving_query_over(&dense_compact_block_chain()?).await?;
@@ -983,6 +998,7 @@ async fn native_wallet_clients_round_trip_compressed_calls_with_bounded_decoding
         query,
         zinder_query::WalletEndpointMetadata::default(),
     )
+    .with_response_compression(ResponseCompression::DISABLED.with_gzip().with_zstd())
     .into_server();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;

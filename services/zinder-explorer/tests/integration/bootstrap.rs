@@ -56,7 +56,9 @@ use zinder_query::{
     AdmittedIngestControl, RocksDbCanonicalReader, RocksDbWalletReader, WalletEndpointMetadata,
     WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
 };
-use zinder_runtime::{BearerToken, BearerTokenClientInterceptor, MAX_DECODING_MESSAGE_BYTES};
+use zinder_runtime::{
+    BearerToken, BearerTokenClientInterceptor, MAX_DECODING_MESSAGE_BYTES, ResponseCompression,
+};
 use zinder_source::{
     NodeCapabilities, NodeSource, SourceBlock, SourceError,
     UPSTREAM_HEALTH_SOURCE_ZEBRA_READY_ENDPOINT, UpstreamHealthSnapshot,
@@ -1203,7 +1205,8 @@ fn assert_overview_wallet_fields_from_production_endpoint(
 async fn explorer_query_bearer_token_rejects_unauthenticated_clients() -> Result<()> {
     use std::str::FromStr as _;
 
-    let (server_addr, server_token, server_handle) = spawn_authenticated_explorer().await?;
+    let (server_addr, server_token, server_handle) =
+        spawn_authenticated_explorer(ResponseCompression::DISABLED).await?;
     let unauthenticated_channel = await_with_retry(server_addr).await?;
     let mut unauthenticated_client = ExplorerQueryClient::new(unauthenticated_channel);
     let unauthenticated_outcome = unauthenticated_client
@@ -1256,7 +1259,8 @@ async fn explorer_query_bearer_token_rejects_unauthenticated_clients() -> Result
 #[tokio::test]
 async fn authenticated_explorer_round_trips_compression_and_bounds_decompressed_requests()
 -> Result<()> {
-    let (server_addr, server_token, server_handle) = spawn_authenticated_explorer().await?;
+    let (server_addr, server_token, server_handle) =
+        spawn_authenticated_explorer(ResponseCompression::DISABLED.with_gzip().with_zstd()).await?;
     let channel = await_with_retry(server_addr).await?;
     let interceptor = BearerTokenClientInterceptor::new(Some(&server_token))?;
     let identity = ExplorerQueryClient::with_interceptor(channel, interceptor);
@@ -1296,10 +1300,25 @@ async fn authenticated_explorer_round_trips_compression_and_bounds_decompressed_
 
     server_handle.abort();
     let _ = server_handle.await;
+
+    let (server_addr, server_token, server_handle) =
+        spawn_authenticated_explorer(ResponseCompression::DISABLED).await?;
+    let channel = await_with_retry(server_addr).await?;
+    let interceptor = BearerTokenClientInterceptor::new(Some(&server_token))?;
+    let response = ExplorerQueryClient::with_interceptor(channel, interceptor)
+        .send_compressed(CompressionEncoding::Gzip)
+        .accept_compressed(CompressionEncoding::Gzip)
+        .server_info(ServerInfoRequest {})
+        .await?;
+    assert!(response.metadata().get("grpc-encoding").is_none());
+    server_handle.abort();
+    let _ = server_handle.await;
     Ok(())
 }
 
-async fn spawn_authenticated_explorer() -> Result<(SocketAddr, BearerToken, ServerHandle)> {
+async fn spawn_authenticated_explorer(
+    response_compression: ResponseCompression,
+) -> Result<(SocketAddr, BearerToken, ServerHandle)> {
     use std::str::FromStr as _;
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -1309,7 +1328,8 @@ async fn spawn_authenticated_explorer() -> Result<(SocketAddr, BearerToken, Serv
     let adapter = ExplorerQueryGrpcAdapter::new(ExplorerServerInfoSettings {
         network: Network::ZcashRegtest,
     })
-    .with_bearer_token(server_token.clone());
+    .with_bearer_token(server_token.clone())
+    .with_response_compression(response_compression);
     let server_handle = tokio::spawn(async move {
         tonic::transport::Server::builder()
             .add_service(adapter.into_server())

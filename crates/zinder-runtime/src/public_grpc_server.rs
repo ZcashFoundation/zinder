@@ -57,6 +57,7 @@ mod proxy_protocol;
 mod range_admission;
 mod receive_slots;
 mod release_gate;
+mod response_compression;
 mod send_stall;
 mod serving;
 mod stream_reset;
@@ -104,6 +105,7 @@ pub use self::call_termination::{
 pub use self::grpc_timeout::GrpcDeadline;
 pub use self::proxy_protocol::GrpcProxyProtocol;
 pub use self::range_admission::{GrpcRangeAdmission, RangeClientKey};
+pub use self::response_compression::ResponseCompression;
 use self::send_stall::ResponseCancellation;
 pub use self::send_stall::{GrpcSendStall, GrpcSendStallLayer};
 pub use self::serving::{PublicGrpcRouter, PublicGrpcServer};

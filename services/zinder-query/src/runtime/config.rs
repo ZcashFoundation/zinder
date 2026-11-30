@@ -14,13 +14,13 @@ use zinder_runtime::{
     DEFAULT_ALLOW_PUBLIC_BIND, DeploymentProfile, DeploymentSection, GrpcProxyProtocol,
     GrpcRangeAdmission, IngestControlSection, NetworkSection, OpsSection, OpsServerError,
     PublicGrpcTls, QuerySection, RedactedCidrs, ResolvedCanonicalSecondaryStorage,
-    ResolvedIngestControlReader, RuntimeService, SecuritySection, StorageSection, WalletSection,
-    ZinderConfig, derive_canonical_path, derive_canonical_secondary_path, derive_wallet_path,
-    derive_wallet_secondary_path, guard_optional_serving_bind, guard_public_grpc_bind,
-    parse_socket_addr, require_field, resolve_allow_public_bind,
-    resolve_canonical_secondary_storage, resolve_ingest_control_reader, resolve_ops_listen_addr,
-    resolve_wallet_projection_reader_rocksdb_budget, section_defaults::DEFAULT_DATA_DIR,
-    validate_optional_data_dir, validate_optional_path,
+    ResolvedIngestControlReader, ResponseCompression, RuntimeService, SecuritySection,
+    StorageSection, WalletSection, ZinderConfig, derive_canonical_path,
+    derive_canonical_secondary_path, derive_wallet_path, derive_wallet_secondary_path,
+    guard_optional_serving_bind, guard_public_grpc_bind, parse_socket_addr, require_field,
+    resolve_allow_public_bind, resolve_canonical_secondary_storage, resolve_ingest_control_reader,
+    resolve_ops_listen_addr, resolve_wallet_projection_reader_rocksdb_budget,
+    section_defaults::DEFAULT_DATA_DIR, validate_optional_data_dir, validate_optional_path,
 };
 use zinder_source::{NodeFallbackSections, NodeSection, NodeTarget};
 use zinder_store::{
@@ -60,6 +60,8 @@ pub struct QueryConfig {
     pub tls: Option<PublicGrpcTls>,
     /// Browser origins permitted to use gRPC-Web. An empty list disables it.
     pub browser_origins: BrowserOrigins,
+    /// Response encodings the gRPC listener may send. Disabled by default.
+    pub response_compression: ResponseCompression,
     /// Operational HTTP endpoint listen address, or `None` when disabled.
     pub ops_listen_addr: Option<SocketAddr>,
     /// Optional trace export settings.
@@ -246,6 +248,7 @@ pub fn query_config_toml(config: &QueryConfig) -> Result<String, QueryConfigErro
             listen_addr: Some(config.listen_addr.to_string()),
             tls: config.tls.as_ref().map(PublicGrpcTls::query_section),
             browser_origins: config.browser_origins.clone(),
+            response_compression: config.response_compression,
             reorg_window_blocks: Some(config.canonical_reorg_policy.reorg_window_blocks()),
             pair_convergence_attempts: Some(config.pair_convergence_attempts.get()),
             epoch_pin_retention_seconds: Some(config.epoch_pin_retention.seconds()),
@@ -449,6 +452,7 @@ pub fn resolve_query_config_from_raw(
         listen_addr: listeners.listen_addr,
         tls: listeners.tls,
         browser_origins: config.query.browser_origins,
+        response_compression: config.query.response_compression,
         ops_listen_addr: listeners.ops_listen_addr,
         observability: config.observability,
         allow_public_bind: listeners.allow_public_bind,

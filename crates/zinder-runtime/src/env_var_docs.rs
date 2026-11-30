@@ -931,6 +931,19 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
                       (the default); empty environment values are rejected. See [Browser origins](#browser-origins).",
     },
     EnvVarDoc {
+        name: "ZINDER_QUERY__RESPONSE_COMPRESSION",
+        toml_path: "query.response_compression",
+        used_by: &["zinder-query"],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "Response encodings the WalletQuery listener may send to clients that accept \
+                      them: `zstd`, `gzip`, or both. Use a comma-separated list in the \
+                      environment, or an array in TOML. Omit or set to `\"none\"` (or `[]` in \
+                      TOML) to send every response uncompressed (the default); empty environment \
+                      values are rejected. Compression costs server CPU on every response. See \
+                      [Response compression](#response-compression).",
+    },
+    EnvVarDoc {
         name: "ZINDER_QUERY__REORG_WINDOW_BLOCKS",
         toml_path: "query.reorg_window_blocks",
         used_by: &["zinder-query"],
@@ -1082,6 +1095,19 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
                       or HTTPS origins in the environment, or an array in TOML. Omit or set to \
                       `\"none\"` (or `[]` in TOML) to disable browser access (the default); empty \
                       environment values are rejected. Use `*` alone to allow every origin.",
+    },
+    EnvVarDoc {
+        name: "ZINDER_COMPAT__RESPONSE_COMPRESSION",
+        toml_path: "compat.response_compression",
+        used_by: &["zinder-compat-lightwalletd"],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "Response encodings the lightwalletd-compatible listener may send to clients that accept \
+                      them: `zstd`, `gzip`, or both. Use a comma-separated list in the \
+                      environment, or an array in TOML. Omit or set to `\"none\"` (or `[]` in \
+                      TOML) to send every response uncompressed (the default); empty environment \
+                      values are rejected. Compression costs server CPU on every response. See \
+                      [Response compression](#response-compression).",
     },
     EnvVarDoc {
         name: "ZINDER_COMPAT__SERVING",
@@ -1924,6 +1950,19 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
                       (the default); empty environment values are rejected. See [Browser origins](#browser-origins).",
     },
     EnvVarDoc {
+        name: "ZINDER_EXPLORER__RESPONSE_COMPRESSION",
+        toml_path: "explorer.response_compression",
+        used_by: &["zinder-explorer"],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "Response encodings the ExplorerQuery listener may send to clients that accept \
+                      them: `zstd`, `gzip`, or both. Use a comma-separated list in the \
+                      environment, or an array in TOML. Omit or set to `\"none\"` (or `[]` in \
+                      TOML) to send every response uncompressed (the default); empty environment \
+                      values are rejected. Compression costs server CPU on every response. See \
+                      [Response compression](#response-compression).",
+    },
+    EnvVarDoc {
         name: "ZINDER_EXPLORER__TRUST_PROXY_CLIENT_ADDRESS",
         toml_path: "explorer.trust_proxy_client_address",
         used_by: &["zinder-explorer"],
@@ -2219,6 +2258,7 @@ mod tests {
             [
                 "ZINDER_QUERY__LISTEN_ADDR",
                 "ZINDER_QUERY__BROWSER_ORIGINS",
+                "ZINDER_QUERY__RESPONSE_COMPRESSION",
                 "ZINDER_QUERY__REORG_WINDOW_BLOCKS",
                 "ZINDER_QUERY__PAIR_CONVERGENCE_ATTEMPTS",
                 "ZINDER_QUERY__EPOCH_PIN_RETENTION_SECONDS",
@@ -2251,6 +2291,7 @@ mod tests {
             [
                 "ZINDER_COMPAT__LISTEN_ADDR",
                 "ZINDER_COMPAT__BROWSER_ORIGINS",
+                "ZINDER_COMPAT__RESPONSE_COMPRESSION",
                 "ZINDER_COMPAT__SERVING",
                 "ZINDER_COMPAT__REORG_WINDOW_BLOCKS",
                 "ZINDER_COMPAT__PAIR_CONVERGENCE_ATTEMPTS",

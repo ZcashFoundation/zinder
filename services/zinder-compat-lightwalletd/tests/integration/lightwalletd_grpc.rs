@@ -2657,8 +2657,14 @@ async fn compressed_wallet_requests_preserve_the_decode_and_repeated_field_limit
     use tonic::codec::CompressionEncoding;
 
     let store_fixture = acceptance_store_fixture()?;
-    let (endpoint, shutdown, task) =
-        spawn_compat_server(acceptance_adapter(&store_fixture)).await?;
+    let (endpoint, shutdown, task) = spawn_compat_server(
+        acceptance_adapter(&store_fixture).with_response_compression(
+            zinder_runtime::ResponseCompression::DISABLED
+                .with_gzip()
+                .with_zstd(),
+        ),
+    )
+    .await?;
     let client = CompactTxStreamerClient::connect(endpoint).await?;
     let mut identity = client.clone();
     let requested_block = lightwalletd::BlockId {
@@ -2725,6 +2731,65 @@ async fn compressed_wallet_requests_preserve_the_decode_and_repeated_field_limit
         );
     }
     drop(identity);
+    drop(client);
+    shutdown
+        .send(())
+        .map_err(|()| eyre!("compat server stopped"))?;
+    task.await??;
+    Ok(())
+}
+
+/// A default listener answers clients that accept `gzip` or `zstd` with
+/// uncompressed responses, which every gRPC client must accept.
+#[tokio::test]
+async fn default_listener_sends_uncompressed_responses_to_compressing_clients() -> eyre::Result<()>
+{
+    use tonic::codec::CompressionEncoding;
+
+    let store_fixture = acceptance_store_fixture()?;
+    let (endpoint, shutdown, task) =
+        spawn_compat_server(acceptance_adapter(&store_fixture)).await?;
+    let client = CompactTxStreamerClient::connect(endpoint).await?;
+    let requested_block = lightwalletd::BlockId {
+        height: 1,
+        hash: Vec::new(),
+    };
+    let expected = client
+        .clone()
+        .get_block(requested_block.clone())
+        .await?
+        .into_inner();
+    let expected_blocks = collect_grpc_stream(
+        client
+            .clone()
+            .get_block_range(block_range_request(1, 1))
+            .await?
+            .into_inner(),
+    )
+    .await?;
+    for encoding in [CompressionEncoding::Gzip, CompressionEncoding::Zstd] {
+        let mut compressing = client
+            .clone()
+            .send_compressed(encoding)
+            .accept_compressed(encoding);
+        let block = compressing.get_block(requested_block.clone()).await?;
+        assert!(
+            block.metadata().get("grpc-encoding").is_none(),
+            "{encoding}"
+        );
+        assert_eq!(block.into_inner(), expected);
+        let blocks = compressing
+            .get_block_range(block_range_request(1, 1))
+            .await?;
+        assert!(
+            blocks.metadata().get("grpc-encoding").is_none(),
+            "{encoding}"
+        );
+        assert_eq!(
+            collect_grpc_stream(blocks.into_inner()).await?,
+            expected_blocks
+        );
+    }
     drop(client);
     shutdown
         .send(())

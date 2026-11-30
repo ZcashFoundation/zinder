@@ -410,7 +410,8 @@ async fn execute_wallet(
         .with_stale_tip_limit(lightwalletd_config.stale_tip_limit)
         .with_tip_wait(configured_tip_wait(&lightwalletd_config, &cancel))
         .with_node_tip_witness(node_tip_witness)
-        .with_ping(configured_ping(&lightwalletd_config, &cancel));
+        .with_ping(configured_ping(&lightwalletd_config, &cancel))
+        .with_response_compression(lightwalletd_config.response_compression);
     let ops_handle = spawn_ops_endpoint_for(
         RuntimeService::CompatLightwalletd,
         lightwalletd_config.ops_listen_addr,
@@ -655,7 +656,8 @@ async fn run_canonical(
             .with_stale_tip_limit(lightwalletd_config.stale_tip_limit)
             .with_tip_wait(configured_tip_wait(&lightwalletd_config, &cancel))
             .with_node_tip_witness(node_tip_witness)
-            .with_ping(configured_ping(&lightwalletd_config, &cancel));
+            .with_ping(configured_ping(&lightwalletd_config, &cancel))
+            .with_response_compression(lightwalletd_config.response_compression);
             let (adapter, tip_publisher) =
                 with_ingest_mempool(adapter, &lightwalletd_config, &cancel);
             let node_probe = adapter.spawn_node_readiness_probe(
@@ -691,7 +693,8 @@ async fn run_canonical(
                 .with_stale_tip_limit(lightwalletd_config.stale_tip_limit)
                 .with_tip_wait(configured_tip_wait(&lightwalletd_config, &cancel))
                 .with_node_tip_witness(node_tip_witness)
-                .with_ping(configured_ping(&lightwalletd_config, &cancel));
+                .with_ping(configured_ping(&lightwalletd_config, &cancel))
+                .with_response_compression(lightwalletd_config.response_compression);
             (
                 listener::serve(
                     &runtime,
