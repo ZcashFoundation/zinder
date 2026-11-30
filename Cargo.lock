@@ -6563,6 +6563,7 @@ dependencies = [
  "tower",
  "tower-http 0.7.1",
  "tracing",
+ "tracing-subscriber",
  "zcash_address",
  "zcash_protocol",
  "zebra-chain",

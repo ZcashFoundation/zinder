@@ -529,6 +529,19 @@ lag and a three-second tip wait on a controlled clock. The rate reflects
 those fixture inputs. Use wallet serving for public Slipstream endpoints so
 each follow pass can refresh UTXOs at the locally indexed epoch.
 
+### Wallet mempool timing
+
+Set [`node.indexer_grpc_addr`](configuration.md#environment-variables) on ingest for deployments that support zingolib-based clients, including Zingo and Edge. Set the corresponding address on any failover node used for those deployments. Indexer gRPC pushes mempool changes. The five-second JSON-RPC polling interval can exceed the clients' 750 ms settle window and 1.5-second drain ceiling.
+
+The [Regtest probe](../runbooks/testing.md#mempool-send-to-visibility-measurement) measures from a successful `SendTransaction` reply to matching pending bytes on an already-open `GetMempoolStream` and to the first successful `GetTransaction` reply. The client probes `GetTransaction` every 10 ms. Both certified node runtimes were exercised with 100 sends per mempool source on Zinder 0.31.0 in light-wallet mode. The table gives the Zebra 7.1.0 results on loopback.
+
+| Mempool source | `GetMempoolStream` p50 | `GetMempoolStream` p99 | `GetTransaction` p50 | `GetTransaction` p99 |
+| --- | ---: | ---: | ---: | ---: |
+| Indexer gRPC | 2.9 ms | 120.5 ms | 4.9 ms | 120.0 ms |
+| JSON-RPC polling | 2,470.8 ms | 4,763.0 ms | 2,471.0 ms | 4,763.1 ms |
+
+The compatibility integration test holds a quiet stream open for 40 seconds. It then introduces two blocks 25 seconds apart and checks that each stream stays open while the writer is gated and closes cleanly within two seconds of the commit. It uses the public gRPC listener and ingest's committed event feed while the reader stays on its starting view.
+
 ### `GetMempoolTx`
 
 `GetMempoolTx` returns the compact form of every current mempool transaction, filtered by `poolTypes` as `GetBlockRange` filters blocks. Zinder and Go lightwalletd v0.6.2 accept up to 20,000 entries in `exclude_txid_suffixes`, each up to 32 bytes long. A suffix excludes a transaction only if it matches exactly one ID in the entire snapshot, including transactions outside the requested pools. Send suffixes in internal byte order.
@@ -541,7 +554,7 @@ A pool list containing only unrecognized numeric values yields an empty stream. 
 
 `GetMempoolStream` sends every current mempool transaction, then each new one, at height 0, and each transaction id at most once per stream, as lightwalletd does.
 
-- The stream ends with `OK` when the chain tip changes, including a change already observed while the stream was starting. Clients reconnect, as with lightwalletd.
+- The stream ends with `OK` when ingest publishes the committed tip change, including a change already observed while the stream was starting. This notification is independent of the reader's one-second secondary catch-up poll. Clients reconnect, as with lightwalletd.
 - If the tip-change signal itself closes, for example during shutdown, the stream ends with `UNAVAILABLE`, so a client does not mistake it for a new block.
 - An admitted mempool entry that exceeds the 3.5 MiB unary snapshot response budget fails the stream with `UNAVAILABLE` and `UNSUPPORTED_WALLET_ENCODING` (after any earlier snapshot pages already sent).
 - One stream sends at most 100,000 distinct transactions between tip changes. The next new one ends it with `UNAVAILABLE`.

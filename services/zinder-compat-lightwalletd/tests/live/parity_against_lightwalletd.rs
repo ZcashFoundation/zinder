@@ -56,7 +56,9 @@ use zinder_proto::compat::lightwalletd::{
     self, BlockId, BlockRange, ChainSpec, Empty, TxFilter,
     compact_tx_streamer_client::CompactTxStreamerClient,
 };
-use zinder_source::{NodeSource as _, ZebraJsonRpcSource, ZebraJsonRpcSourceOptions};
+use zinder_source::{
+    DEFAULT_MEMPOOL_POLL_INTERVAL, NodeSource as _, ZebraJsonRpcSource, ZebraJsonRpcSourceOptions,
+};
 use zinder_testkit::live::{LiveTestEnv, init, optional_env, require_live, require_live_for};
 use zinder_testkit::{
     P2pkhSpendArgs, TRANSPARENT_BROADCAST_TEST_SEED, TransparentTestKey,
@@ -71,6 +73,134 @@ use crate::common::nullifier_parity::{
 const FIRST_TRANSPARENT_MINER_HEIGHT: u64 = 11;
 const DEFAULT_PARITY_TRANSPARENT_ADDRESS: &str = "tmDpFafuBHKGUYmuwLsrxWJrwcnSyzEEtYx";
 const MEMPOOL_OBSERVE_TIMEOUT: Duration = Duration::from_secs(20);
+const MEMPOOL_TIMING_SAMPLES: u32 = 100;
+const MEMPOOL_LOOKUP_PROBE_INTERVAL: Duration = Duration::from_millis(10);
+
+#[tokio::test]
+#[ignore = "live test; see CLAUDE.md §Live Node Tests"]
+async fn accepted_send_transaction_visibility_timings() -> Result<()> {
+    let _guard = init();
+    let Some(env) = require_live_for(&[Network::ZcashRegtest])? else {
+        return Ok(());
+    };
+    let Some(endpoint) = optional_env("ZINDER_TEST_MEMPOOL_TIMING_ADDR")? else {
+        return Ok(());
+    };
+    let mut client = CompactTxStreamerClient::new(Endpoint::new(endpoint)?.connect().await?);
+    let test_key = transparent_broadcast_test_key(&env).await?;
+    let funded_address = test_key.address_base58();
+    let target_height = client
+        .get_latest_block(ChainSpec {})
+        .await?
+        .into_inner()
+        .height
+        .saturating_add(1);
+    let mut spent = pending_transparent_spend_outpoints(&mut client).await?;
+    for sample in 1..=MEMPOOL_TIMING_SAMPLES {
+        let utxo =
+            select_spendable_lightwalletd_utxo(&mut client, &funded_address, target_height, &spent)
+                .await?;
+        let recipient = test_key.scratch_recipient_address(UnixTimestampMillis::now().value());
+        let raw_transaction = test_key.build_p2pkh_spend(&P2pkhSpendArgs {
+            coinbase_txid_be: utxo.txid,
+            coinbase_vout: utxo.vout,
+            coinbase_value_zats: utxo.value_zats,
+            recipient: &recipient,
+            target_height: utxo.target_height,
+        })?;
+
+        if env.target.indexer_grpc_addr.is_none() {
+            // A send immediately after the previous observation samples
+            // only one phase of the poll interval.
+            let phase = sample % MEMPOOL_TIMING_SAMPLES;
+            let delay = (DEFAULT_MEMPOOL_POLL_INTERVAL / MEMPOOL_TIMING_SAMPLES) * phase;
+            tokio::time::sleep(delay).await;
+        }
+        let mut stream = client.get_mempool_stream(Empty {}).await?.into_inner();
+        let (received_at, (accepted_at, lookup_delay)) =
+            tokio::time::timeout(MEMPOOL_OBSERVE_TIMEOUT, async {
+                tokio::try_join!(
+                    pending_stream_delivery(&mut stream, &raw_transaction),
+                    async {
+                        let response = client
+                            .send_transaction(lightwalletd::RawTransaction {
+                                data: raw_transaction.clone(),
+                                height: 0,
+                            })
+                            .await?
+                            .into_inner();
+                        let accepted_at = Instant::now();
+                        ensure!(response.error_code == 0, "send failed: {response:?}");
+                        let txid = decode_rpc_transaction_id_hex(&response.error_message)?;
+                        let delay = pending_transaction_visibility(
+                            &mut client,
+                            txid,
+                            &raw_transaction,
+                            accepted_at,
+                        )
+                        .await?;
+                        Ok((accepted_at, delay))
+                    }
+                )
+            })
+            .await??;
+        let stream_delay = received_at.saturating_duration_since(accepted_at);
+        spent.insert((utxo.txid, utxo.vout));
+        tracing::info!(
+            sample,
+            stream_us = stream_delay.as_micros(),
+            lookup_us = lookup_delay.as_micros(),
+            "mempool visibility timing"
+        );
+    }
+    Ok(())
+}
+
+async fn pending_stream_delivery(
+    stream: &mut tonic::Streaming<lightwalletd::RawTransaction>,
+    raw_transaction: &[u8],
+) -> Result<Instant> {
+    while let Some(transaction) = stream.message().await? {
+        if transaction.data == raw_transaction {
+            ensure!(transaction.height == 0, "stream emitted a mined height");
+            return Ok(Instant::now());
+        }
+    }
+    Err(eyre!(
+        "stream closed before emitting the accepted transaction"
+    ))
+}
+
+async fn pending_transaction_visibility(
+    client: &mut CompactTxStreamerClient<tonic::transport::Channel>,
+    txid: TransactionId,
+    raw_transaction: &[u8],
+    accepted_at: Instant,
+) -> Result<Duration> {
+    loop {
+        match client
+            .get_transaction(TxFilter {
+                hash: encode_internal_transaction_id(txid).to_vec(),
+                ..TxFilter::default()
+            })
+            .await
+        {
+            Ok(reply) => {
+                let delay = accepted_at.elapsed();
+                let pending = reply.into_inner();
+                ensure!(pending.height == 0, "lookup returned a mined height");
+                ensure!(
+                    pending.data == raw_transaction,
+                    "lookup returned different bytes"
+                );
+                return Ok(delay);
+            }
+            Err(status) if status.code() == Code::NotFound => {}
+            Err(status) => return Err(status.into()),
+        }
+        tokio::time::sleep(MEMPOOL_LOOKUP_PROBE_INTERVAL).await;
+    }
+}
 
 #[tokio::test]
 #[ignore = "live parity test; see CLAUDE.md §Live Node Tests"]

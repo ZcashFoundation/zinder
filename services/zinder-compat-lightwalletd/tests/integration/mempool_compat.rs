@@ -44,8 +44,8 @@ use zinder_testkit::{
 
 /// Builds the release serving query over one published block. The mempool
 /// surface under test is injected separately, so the chain content is fixed.
-fn single_block_serving_query() -> eyre::Result<(WalletServingQuery<()>, WalletServingStoreFixture)>
-{
+pub(super) fn single_block_serving_query()
+-> eyre::Result<(WalletServingQuery<()>, WalletServingStoreFixture)> {
     let activations = Arc::new(sample_regtest_upgrade_activations());
     let mut store_fixture = WalletServingStoreFixture::from_chain(
         &ChainFixture::new(Network::ZcashRegtest).extend_blocks(1),
