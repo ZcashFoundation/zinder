@@ -333,11 +333,13 @@ Wallet serving uses the native `BroadcastTransaction` path, including endpoint v
 
 Light-wallet serving uses the same byte budget and sends through its one configured node after verification against the current reader. If the served fence or schedule changes during verification, the send fails with `UNAVAILABLE`. When a node outage or timeout prevents a reply, `SendTransaction` returns `UNAVAILABLE` with [retry pushback](error-vocabulary.md#retry-pushback). Zinder has no queue for later submission.
 
-The typed outcome maps to `SendResponse.errorCode`. When the node supplied a code, Zinder forwards it; otherwise it uses these defaults:
+The transaction bytes in `RawTransaction.data` go to the node unchanged. Zinder ignores `RawTransaction.height`, including when a wallet sets it to an expiry height above the tip. The node validates the expiry encoded in the transaction bytes.
+
+Zinder maps the typed outcome to `SendResponse` as shown below. For invalid encoding, rejected, and unknown outcomes, the node's code takes precedence over the default in the table.
 
 | Outcome | `errorCode` | `errorMessage` |
 | --- | --- | --- |
-| Accepted | 0 | Transaction id hex |
+| Accepted | 0 | Display-order transaction id hex |
 | Invalid encoding | -22 | Node message |
 | Rejected | -26 | Node message |
 | Duplicate | -27 | Node message |
@@ -347,6 +349,29 @@ The typed outcome maps to `SendResponse.errorCode`. When the node supplied a cod
 When an earlier endpoint was unreachable, a later duplicate or queued answer returns `errorCode` 0 with the transaction id, because the unreachable endpoint may have accepted the transaction.
 
 Code -27 covers both a duplicate already in the mempool and one already mined, so only `errorMessage` tells them apart. When no node answers, the call fails with `UNAVAILABLE` and returns no `SendResponse`, so a client reads the gRPC status and not `errorCode`. The ZODL OHTTP gateway (`zodl-ohttp` `ecf9134`, `gateway/src/send_outcome.rs:17-40,108-171`) classifies a `SendResponse` from its code and message text, and counts a re-broadcast of a mined or mempool transaction as benign.
+
+The Regtest [NU7 broadcast burst](../runbooks/testing.md#nu7-broadcast-burst) exercises the first submits, mempool resubmissions, and mined resubmissions through both serving modes. It uses signed version-6 transparent spends with the NU7 branch ID and an expiry 120 blocks after activation.
+
+Both pinned Regtest runtimes were measured. On Zebra 7.1.0, each mode handled 12 first submissions and up to 96 concurrent resubmissions without a refusal. Each first submission returned 0. All 256 resubmissions per mode returned `-27`, and a separate wallet-serving resubmission after the primary went unreachable returned 0 through the fallback. Tip reads succeeded during every wave.
+
+The transactions were 207 to 208 bytes. A 16 MiB budget holds 80,659 transactions of 208 bytes. The Zebra runs below used the default 64 shared JSON-RPC call slots per endpoint and recorded zero byte-budget refusals in every wave. Latencies start after the client connects. The counts and latencies describe this transparent fixture. Capacity for Orchard-to-Ironwood migrations remains unmeasured.
+
+| Wave | Clients | Mode | Peak reserved bytes | Node-call slot waits | Send p50 / p99 (µs) |
+| --- | ---: | --- | ---: | ---: | ---: |
+| First submit | 12 | Wallet | 2,489 | 0 | 63,675 / 104,382 |
+| First submit | 12 | Light-wallet | 2,489 | 0 | 36,456 / 73,623 |
+| Mempool replay | 8 | Wallet | 1,659 | 0 | 45,489 / 50,289 |
+| Mempool replay | 8 | Light-wallet | 1,659 | 0 | 20,160 / 23,768 |
+| Mempool replay | 24 | Wallet | 4,771 | 0 | 37,726 / 58,498 |
+| Mempool replay | 24 | Light-wallet | 4,978 | 0 | 57,096 / 70,719 |
+| Mempool replay | 96 | Wallet | 19,497 | 32 | 117,905 / 159,141 |
+| Mempool replay | 96 | Light-wallet | 18,668 | 23 | 162,381 / 212,202 |
+| Mined replay | 8 | Wallet | 1,452 | 0 | 54,127 / 54,291 |
+| Mined replay | 8 | Light-wallet | 1,659 | 0 | 178,032 / 186,080 |
+| Mined replay | 24 | Wallet | 4,562 | 0 | 96,480 / 117,410 |
+| Mined replay | 24 | Light-wallet | 4,564 | 0 | 52,023 / 91,829 |
+| Mined replay | 96 | Wallet | 19,497 | 32 | 57,667 / 98,848 |
+| Mined replay | 96 | Light-wallet | 19,290 | 23 | 174,029 / 176,654 |
 
 ### `GetStandardFee`
 

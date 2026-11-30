@@ -1,0 +1,607 @@
+//! Activation-shaped broadcast traffic through both lightwalletd serving modes.
+
+mod measurements;
+
+use std::{sync::Arc, time::Duration};
+
+use eyre::{Result, ensure, eyre};
+
+use futures_util::future::join_all;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::Notify,
+    task::{JoinHandle, JoinSet},
+    time::Instant,
+};
+use tokio_stream::wrappers::TcpListenerStream;
+use tonic::{
+    Request,
+    transport::{Channel, Endpoint, Server},
+};
+use zebra_chain::{
+    parameters::NetworkUpgrade, serialization::ZcashDeserializeInto as _, transaction::Transaction,
+};
+use zinder_compat_lightwalletd::{CanonicalReaderSlot, LightwalletdGrpcAdapter};
+use zinder_core::{
+    BlockHeight, BlockId, Network, NetworkUpgradeActivations, UnixTimestampMillis,
+    wire::decode_rpc_transaction_id_hex,
+};
+use zinder_ingest::{CanonicalConstructionConfig, load_fresh_canonical};
+use zinder_proto::compat::lightwalletd::{
+    ChainSpec, RawTransaction, SendResponse, compact_tx_streamer_client::CompactTxStreamerClient,
+};
+use zinder_query::{
+    DEFAULT_TREE_STATE_REPLAY_WAIT, DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT, ForwardedReadLimit,
+    OrderedBroadcaster, RocksDbCanonicalReader, RocksDbWalletReader, WalletServingPairSlot,
+    WalletServingQuery, WalletServingReadPair,
+};
+use zinder_source::{NodeAuth, NodeSource as _, NodeTarget, ZebraJsonRpcSource};
+use zinder_store::{
+    CanonicalBaselinePublication, CanonicalReorgPolicy, CanonicalStoreBuildPlan, RawBlobRetention,
+    RocksDbCanonicalBuilder, RocksDbResourceBudget,
+};
+use zinder_testkit::{
+    P2pkhSpendArgs, TRANSPARENT_BROADCAST_TEST_SEED, TransparentTestKey, WalletServingStoreFixture,
+    live::{init, optional_env, require_live_for},
+    local_network_from_activations,
+};
+
+use self::measurements::BurstMetrics;
+
+const ACTIVATION: u32 = 140;
+const CLIENT_COUNTS: [usize; 3] = [8, 24, 96];
+const TRANSACTIONS: usize = 24;
+const RESPONSE_BUDGET: Duration = Duration::from_secs(9);
+
+type Client = CompactTxStreamerClient<Channel>;
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "live test; see CLAUDE.md §Live Node Tests"]
+#[allow(
+    clippy::too_many_lines,
+    reason = "The scenario keeps activation, mining, and fallback in one chain sequence."
+)]
+async fn resubmission_bursts_across_activation() -> Result<()> {
+    let _guard = init();
+    let Some(env) = require_live_for(&[Network::ZcashRegtest])? else {
+        return Ok(());
+    };
+    if optional_env("ZINDER_TEST_NU7_BURST")?.as_deref() != Some("1") {
+        return Ok(());
+    }
+    let metrics = BurstMetrics::install()?;
+    let rpc = RegtestRpc::new(&env.target)?;
+    let node = ZebraJsonRpcSource::from_node_target(&env.target)?;
+    let activations = Arc::new(node.fetch_network_upgrade_activations().await?);
+    assert_eq!(
+        activations.activation_height_by_name("NU7"),
+        Some(BlockHeight::new(ACTIVATION))
+    );
+    let tip = node.tip_id().await?;
+    ensure!(
+        tip.height.value() < ACTIVATION - 1,
+        "start with a fresh premine below height 139"
+    );
+    rpc.mine(ACTIVATION - 2 - tip.height.value()).await?;
+    let (submissions, v4) = fixture_transactions(&rpc, &activations).await?;
+    let proxy = NodeProxy::start(&env.target).await?;
+    let mut primary = env.target.clone();
+    primary.json_rpc_addr = format!("http://{}", proxy.address);
+    let nodes = OrderedBroadcaster::connect(&primary, std::slice::from_ref(&env.target))?;
+    let before = Serving::start(&env.target, &node, &activations, nodes.clone()).await?;
+    before.assert_tips(ACTIVATION - 2).await?;
+    rpc.mine(2).await?;
+    drop(before);
+
+    let mut served = Serving::start(&env.target, &node, &activations, nodes.clone()).await?;
+    assert_eq!(served.wallet.height, ACTIVATION);
+    let (wallet_first, light_first) = submissions.split_at(TRANSACTIONS / 2);
+    for (mode, first_submissions) in [
+        (&served.wallet, wallet_first),
+        (&served.light_wallet, light_first),
+    ] {
+        mode.wave("activation", first_submissions, 0, &metrics)
+            .await?;
+    }
+
+    rpc.assert_mempool_contains(&submissions).await?;
+    served
+        .retry_client_counts("mempool", &submissions, &metrics)
+        .await?;
+
+    served.assert_v4_rejection(&rpc, &v4).await?;
+
+    let mut pending = submissions.iter().collect::<Vec<_>>();
+    let mut height = ACTIVATION;
+    while !pending.is_empty() {
+        let block = rpc
+            .mine(1)
+            .await?
+            .ok_or_else(|| eyre!("generate returned no block hash"))?;
+        height += 1;
+        let block = rpc.result("getblock", json!([block, 1])).await?;
+        let mined = block["tx"]
+            .as_array()
+            .ok_or_else(|| eyre!("getblock returned no transactions"))?;
+        pending.retain(|tx| !mined.iter().any(|id| id.as_str() == Some(&tx.txid)));
+        ensure!(
+            height < ACTIVATION + 120,
+            "{} transactions expired before mining",
+            pending.len()
+        );
+        served = Serving::start(&env.target, &node, &activations, nodes.clone()).await?;
+        if !pending.is_empty() {
+            let pending_transactions = pending.iter().map(|tx| (*tx).clone()).collect::<Vec<_>>();
+            served
+                .retry("pending", &pending_transactions, &metrics)
+                .await?;
+        }
+    }
+    served
+        .retry_client_counts("mined", &submissions, &metrics)
+        .await?;
+
+    proxy.stop().await;
+    let tx = &submissions[0];
+    let accepted = send(served.wallet.tip_client.clone(), tx.request.clone()).await?;
+    assert_eq!(nodes.preferred_position(), 1);
+    assert_eq!(accepted.error_code, 0);
+    assert_eq!(accepted.error_message, tx.txid);
+    Ok(())
+}
+
+#[derive(Clone)]
+struct Submission {
+    request: RawTransaction,
+    txid: String,
+}
+
+#[derive(Deserialize)]
+struct Output {
+    txid: String,
+    #[serde(rename = "outputIndex")]
+    vout: u32,
+    satoshis: u64,
+    height: u32,
+}
+
+async fn fixture_transactions(
+    rpc: &RegtestRpc<'_>,
+    activations: &NetworkUpgradeActivations,
+) -> Result<(Vec<Submission>, RawTransaction)> {
+    let key = TransparentTestKey::from_seed_with_local_network(
+        &TRANSPARENT_BROADCAST_TEST_SEED,
+        local_network_from_activations(activations),
+    )?;
+    let recipient = key.scratch_recipient_address(879);
+    let outputs: Vec<Output> = serde_json::from_value(
+        rpc.result(
+            "getaddressutxos",
+            json!([{ "addresses": [key.address_base58()] }]),
+        )
+        .await?,
+    )?;
+    // Each request spends a separate mature output. The same signed bytes are
+    // replayed through both modes, with the expiry copied into half the envelopes.
+    let mut outputs = outputs
+        .into_iter()
+        .filter(|output| output.height <= ACTIVATION - 1 - 100);
+    let mut spend_args = |target_height| -> Result<_> {
+        let output = outputs
+            .next()
+            .ok_or_else(|| eyre!("need {} mature fixture outputs", TRANSACTIONS + 1))?;
+        Ok(P2pkhSpendArgs {
+            coinbase_txid_be: decode_rpc_transaction_id_hex(&output.txid)?.as_bytes(),
+            coinbase_vout: output.vout,
+            coinbase_value_zats: output.satoshis,
+            recipient: &recipient,
+            target_height,
+        })
+    };
+    let expiry = ACTIVATION + 120;
+    let v4 = key.build_p2pkh_spend_v4(&spend_args(ACTIVATION - 1)?, expiry)?;
+    let submissions = (0..TRANSACTIONS)
+        .map(|index| {
+            let raw_tx = key.build_p2pkh_spend(&spend_args(ACTIVATION)?)?;
+            let tx: Transaction = raw_tx.as_slice().zcash_deserialize_into()?;
+            assert_eq!(tx.version(), 6);
+            assert_eq!(tx.network_upgrade(), Some(NetworkUpgrade::Nu7));
+            assert_eq!(tx.expiry_height().map(|height| height.0), Some(expiry));
+            Ok(Submission {
+                request: RawTransaction {
+                    data: raw_tx,
+                    height: if index % 2 == 0 { u64::from(expiry) } else { 0 },
+                },
+                txid: tx.hash().to_string(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((
+        submissions,
+        RawTransaction {
+            data: v4,
+            height: 0,
+        },
+    ))
+}
+
+struct Serving {
+    _store: WalletServingStoreFixture,
+    wallet: ServingMode,
+    light_wallet: ServingMode,
+}
+
+impl Serving {
+    async fn start(
+        target: &NodeTarget,
+        node: &ZebraJsonRpcSource,
+        activations: &Arc<NetworkUpgradeActivations>,
+        broadcaster: OrderedBroadcaster<ZebraJsonRpcSource>,
+    ) -> Result<Self> {
+        let tip = node.tip_id().await?;
+        let (store, canonical, pair) = build_readers(target, node, activations, tip).await?;
+        let slot = WalletServingPairSlot::new(Arc::new(pair));
+        broadcaster.verify(&slot).await?;
+        let query =
+            WalletServingQuery::from_serving_pair_slot(slot).with_node_broadcast(Some(broadcaster));
+        let wallet = LightwalletdGrpcAdapter::new(query);
+        let light_wallet = LightwalletdGrpcAdapter::for_light_wallet(
+            CanonicalReaderSlot::new(canonical),
+            node.clone(),
+            DEFAULT_TREE_STATE_REPLAY_WAIT,
+            DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT,
+            ForwardedReadLimit::default(),
+        );
+        let wallet = ServingMode::start(
+            "wallet",
+            tip.height.value(),
+            Server::builder().add_service(wallet.into_server()),
+        )
+        .await?;
+        let light_wallet = ServingMode::start(
+            "light-wallet",
+            tip.height.value(),
+            Server::builder().add_service(light_wallet.into_server()),
+        )
+        .await?;
+        Ok(Self {
+            _store: store,
+            wallet,
+            light_wallet,
+        })
+    }
+
+    async fn assert_tips(&self, height: u32) -> Result<()> {
+        for mode in [&self.wallet, &self.light_wallet] {
+            assert_tip(&mut mode.tip_client.clone(), height).await?;
+        }
+        Ok(())
+    }
+
+    async fn assert_v4_rejection(
+        &self,
+        rpc: &RegtestRpc<'_>,
+        transaction: &RawTransaction,
+    ) -> Result<()> {
+        let params = json!([hex::encode(&transaction.data)]);
+        // The node can wrap subsequent replies in a cached rejection. Compare
+        // the compatibility replies with the node's verdict after a replay.
+        let initial = rpc.call("sendrawtransaction", params.clone()).await?;
+        ensure!(
+            initial["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("not supported by the network upgrade")),
+            "unexpected initial v4 verdict: {}",
+            initial["error"]
+        );
+        let node_reply = rpc.call("sendrawtransaction", params).await?;
+        let rejection = node_reply["error"]["message"]
+            .as_str()
+            .ok_or_else(|| eyre!("node accepted v4 after NU7"))?;
+        ensure!(
+            rejection.contains("not supported by the network upgrade"),
+            "unexpected v4 rejection: {rejection}"
+        );
+        for mode in [&self.wallet, &self.light_wallet] {
+            let reply = send(mode.tip_client.clone(), transaction.clone()).await?;
+            assert_ne!(reply.error_code, 0);
+            assert_eq!(reply.error_message, rejection);
+        }
+        Ok(())
+    }
+
+    async fn retry_client_counts(
+        &self,
+        phase: &str,
+        submissions: &[Submission],
+        metrics: &BurstMetrics,
+    ) -> Result<()> {
+        for count in CLIENT_COUNTS {
+            let wave: Vec<_> = submissions.iter().cycle().take(count).cloned().collect();
+            self.retry(phase, &wave, metrics).await?;
+        }
+        Ok(())
+    }
+
+    async fn retry(
+        &self,
+        phase: &str,
+        submissions: &[Submission],
+        metrics: &BurstMetrics,
+    ) -> Result<()> {
+        for mode in [&self.wallet, &self.light_wallet] {
+            mode.wave(phase, submissions, -27, metrics).await?;
+        }
+        Ok(())
+    }
+}
+
+async fn build_readers(
+    target: &NodeTarget,
+    node: &ZebraJsonRpcSource,
+    activations: &Arc<NetworkUpgradeActivations>,
+    tip: BlockId,
+) -> Result<(
+    WalletServingStoreFixture,
+    Arc<RocksDbCanonicalReader>,
+    WalletServingReadPair,
+)> {
+    let genesis = node.fetch_block_at(BlockHeight::new(0)).await?;
+    let plan = CanonicalStoreBuildPlan::complete(
+        activations,
+        genesis.block_time_seconds,
+        tip,
+        RawBlobRetention::All,
+        CanonicalReorgPolicy::new(100)?,
+    )?;
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("canonical-primary");
+    let builder = RocksDbCanonicalBuilder::create_fresh(
+        &path,
+        plan,
+        RocksDbResourceBudget::for_local_tests(),
+    )?;
+    let config = CanonicalConstructionConfig::for_local_tests(
+        target.request_timeout,
+        Arc::clone(activations),
+    );
+    let loaded = load_fresh_canonical(builder, node, &config).await?;
+    let validated = loaded.builder.prepare_cold_certified_publication()?;
+    let publication = validated.prepare_baseline(CanonicalBaselinePublication::new(
+        tip,
+        UnixTimestampMillis::now(),
+    ))?;
+    let canonical = validated.publish_baseline(publication)?;
+    let mut fixture =
+        WalletServingStoreFixture::from_published_canonical(temp, &path, canonical, activations)?;
+    let (canonical, wallet) = fixture.take_readers()?;
+    let canonical = Arc::new(RocksDbCanonicalReader::new(canonical)?);
+    let pair = WalletServingReadPair::new(
+        canonical.clone(),
+        Arc::new(RocksDbWalletReader::new(wallet)),
+    )?;
+    Ok((fixture, canonical, pair))
+}
+
+struct ServingMode {
+    height: u32,
+    name: &'static str,
+    endpoint: Endpoint,
+    tip_client: Client,
+    server: JoinHandle<Result<(), tonic::transport::Error>>,
+}
+
+impl ServingMode {
+    async fn start(
+        name: &'static str,
+        height: u32,
+        server: tonic::transport::server::Router,
+    ) -> Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = Endpoint::from_shared(format!("http://{}", listener.local_addr()?))?;
+        let server = tokio::spawn(server.serve_with_incoming(TcpListenerStream::new(listener)));
+        let tip_client = Client::new(endpoint.connect().await?);
+        Ok(Self {
+            height,
+            name,
+            endpoint,
+            tip_client,
+            server,
+        })
+    }
+
+    async fn wave(
+        &self,
+        phase: &str,
+        submissions: &[Submission],
+        expected_code: i32,
+        metrics: &BurstMetrics,
+    ) -> Result<()> {
+        let clients =
+            futures_util::future::try_join_all(submissions.iter().map(|_| self.endpoint.connect()))
+                .await?;
+        metrics.start();
+        let sends = join_all(clients.into_iter().zip(submissions).map(
+            |(channel, submission)| async move {
+                let started = Instant::now();
+                let reply = send(Client::new(channel), submission.request.clone()).await;
+                SendSample {
+                    latency: started.elapsed(),
+                    bytes: submission.request.data.len(),
+                    reply,
+                }
+            },
+        ));
+        let mut tip_client = self.tip_client.clone();
+        let sends_done = Notify::new();
+        let (results, tip_checks) = tokio::join!(
+            async {
+                let results = sends.await;
+                sends_done.notify_one();
+                results
+            },
+            async {
+                let mut checks = 0;
+                loop {
+                    assert_tip(&mut tip_client, self.height).await?;
+                    checks += 1;
+                    tokio::select! {
+                        biased;
+                        () = sends_done.notified() => return Ok::<_, eyre::Report>(checks),
+                        () = tokio::time::sleep(Duration::from_millis(1)) => {}
+                    }
+                }
+            }
+        );
+        metrics.report(self.name, phase, &results, tip_checks?);
+        for (sample, tx) in results.into_iter().zip(submissions) {
+            let reply = sample.reply?;
+            assert_eq!(
+                reply.error_code, expected_code,
+                "{phase} {}: {}",
+                self.name, reply.error_message
+            );
+            if expected_code == 0 {
+                assert_eq!(reply.error_message, tx.txid);
+            }
+        }
+        assert_eq!(metrics.refusals(), 0, "{phase} {}", self.name);
+        Ok(())
+    }
+}
+
+impl Drop for ServingMode {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+struct SendSample {
+    latency: Duration,
+    bytes: usize,
+    reply: Result<SendResponse, tonic::Status>,
+}
+
+async fn send(mut client: Client, tx: RawTransaction) -> Result<SendResponse, tonic::Status> {
+    let mut request = Request::new(tx);
+    request.set_timeout(RESPONSE_BUDGET);
+    Ok(client.send_transaction(request).await?.into_inner())
+}
+
+async fn assert_tip(client: &mut Client, height: u32) -> Result<()> {
+    let mut request = Request::new(ChainSpec {});
+    request.set_timeout(RESPONSE_BUDGET);
+    assert_eq!(
+        client.get_latest_block(request).await?.into_inner().height,
+        u64::from(height)
+    );
+    Ok(())
+}
+
+struct RegtestRpc<'a> {
+    client: reqwest::Client,
+    target: &'a NodeTarget,
+}
+
+impl<'a> RegtestRpc<'a> {
+    fn new(target: &'a NodeTarget) -> Result<Self> {
+        Ok(Self {
+            client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(60))
+                .build()?,
+            target,
+        })
+    }
+
+    async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        use secrecy::ExposeSecret as _;
+        let mut request = self
+            .client
+            .post(&self.target.json_rpc_addr)
+            .header("content-type", "application/json")
+            .body(
+                json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params })
+                    .to_string(),
+            );
+        if let NodeAuth::Basic { username, password } = &self.target.node_auth {
+            request = request.basic_auth(username, Some(password.expose_secret()));
+        }
+        Ok(serde_json::from_slice(
+            &request.send().await?.bytes().await?,
+        )?)
+    }
+
+    async fn result(&self, method: &str, params: Value) -> Result<Value> {
+        let reply = self.call(method, params).await?;
+        ensure!(reply["error"].is_null(), "{method}: {}", reply["error"]);
+        Ok(reply["result"].clone())
+    }
+
+    async fn assert_mempool_contains(&self, submissions: &[Submission]) -> Result<()> {
+        let mempool: Vec<String> =
+            serde_json::from_value(self.result("getrawmempool", json!([])).await?)?;
+        for tx in submissions {
+            assert!(
+                mempool.contains(&tx.txid),
+                "{} missing from mempool",
+                tx.txid
+            );
+        }
+        Ok(())
+    }
+
+    async fn mine(&self, blocks: u32) -> Result<Option<String>> {
+        if blocks == 0 {
+            return Ok(None);
+        }
+        let hashes: Vec<String> =
+            serde_json::from_value(self.result("generate", json!([blocks])).await?)?;
+        Ok(hashes.last().cloned())
+    }
+}
+
+struct NodeProxy {
+    address: std::net::SocketAddr,
+    task: JoinHandle<()>,
+}
+
+impl NodeProxy {
+    async fn start(target: &NodeTarget) -> Result<Self> {
+        let url = reqwest::Url::parse(&target.json_rpc_addr)?;
+        ensure!(url.scheme() == "http", "the Regtest proxy requires HTTP");
+        let upstream = url.socket_addrs(|| None)?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let task = tokio::spawn(async move {
+            let mut connections = JoinSet::new();
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        let Ok((mut inbound, _)) = accepted else { break };
+                        let upstream = upstream.clone();
+                        connections.spawn(async move {
+                            if let Ok(mut outbound) = TcpStream::connect(upstream.as_slice()).await {
+                                let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                            }
+                        });
+                    }
+                    _ = connections.join_next(), if !connections.is_empty() => {}
+                }
+            }
+        });
+        Ok(Self { address, task })
+    }
+
+    async fn stop(mut self) {
+        self.task.abort();
+        let _ = (&mut self.task).await;
+    }
+}
+
+impl Drop for NodeProxy {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}

@@ -439,6 +439,7 @@ are set:
 | `ZINDER_NODE__INDEXER_GRPC_ADDR` | The indexer mempool tests, including the node restart test. Add `ZINDER_NODE__INDEXER_TLS__CA_CERT_PATH`, `ZINDER_NODE__INDEXER_TLS__CLIENT_CERT_PATH`, and `ZINDER_NODE__INDEXER_TLS__CLIENT_KEY_PATH` for a mutual-TLS indexer, and `ZINDER_NODE__INDEXER_TLS__SERVER_NAME` when the certificate does not name the URL host. |
 | `ZINDER_TEST_INDEXER_CONTAINER_NAME` | The container the restart test restarts. It defaults to `z3_regtest_sidecar_zebra` and needs a Docker health check. |
 | `ZINDER_TEST_QUERY_GRPC_ADDR` | The standalone native `WalletQuery` smoke test against a running `zinder-query`. `live::nu7_activation` also broadcasts through it when set. |
+| `ZINDER_TEST_NU7_BURST` | Set to `1` to run the lightwalletd NU7 broadcast burst on a fresh Regtest chain. |
 | `ZINDER_TEST_PARITY_ZINDER_ADDR`, `ZINDER_TEST_PARITY_LIGHTWALLETD_ADDR` | The `live::parity_against_lightwalletd` tests |
 | `ZINDER_TEST_ZINGOLIB_BIN`, `ZINDER_TEST_ZINGOLIB_SERVER` | The Zingolib real-client flow |
 | `ZINDER_TEST_COMPACT_*` | The two `live::compact_blocks_process` tests |
@@ -638,7 +639,7 @@ export ZINDER_TEST_INDEXER_CONTAINER_NAME=zebra-regtest
 # export ZINDER_TEST_INDEXER_CONTAINER_NAME=zakura-regtest
 
 cargo nextest run --workspace --profile=ci-live --run-ignored=all \
-  -E 'test(/^live::/) and not test(/^live::nu7_activation::/) and not test(/^live::wallet_handshake::/) and not test(mainnet) and not test(canonical_blocks_load_requested_range_from_fixed_checkpoint) and not test(streaming_source_recovers_after_zebra_indexer_restart)'
+  -E 'test(/^live::/) and not test(/^live::nu7_(activation|burst)::/) and not test(/^live::wallet_handshake::/) and not test(mainnet) and not test(canonical_blocks_load_requested_range_from_fixed_checkpoint) and not test(streaming_source_recovers_after_zebra_indexer_restart)'
 sleep 6
 cargo nextest run --workspace --profile=ci-live --run-ignored=all \
   -E 'test(streaming_source_recovers_after_zebra_indexer_restart)'
@@ -647,6 +648,34 @@ cargo nextest run --workspace --profile=ci-live --run-ignored=all \
 Every Regtest test should pass. The `sleep` lets the node back up its whole
 chain before the restart. Tests limited to Testnet or Mainnet pass without
 running.
+
+#### NU7 broadcast burst
+
+Start a separate disposable Regtest node with the same activation schedule and
+transparent miner address. Mine to height 120 with `scripts/mine-live-regtest.sh`.
+Use the live environment from step 3 with the separate node's JSON-RPC address.
+
+```bash
+ZINDER_TEST_NU7_BURST=1 cargo nextest run -p zinder-compat-lightwalletd \
+  --profile=ci-live --run-ignored=all --no-capture -E 'test(/^live::nu7_burst::/)'
+```
+
+The scenario starts both gRPC serving modes below NU7, then mines across the
+activation. Each mode sends 12 distinct spends for the first time. Both modes
+replay the signed transactions with 8, 24, and 96 independent clients while
+the transactions are pending and again after mining. The 96-client wave
+repeats the 24 signed transactions. Wallet serving uses a primary behind a
+local TCP proxy and one fallback to the same node. After mining, the test
+stops the proxy and checks that a resubmission through the fallback returns
+the transaction id with code 0.
+
+Each `nu7_broadcast_burst` log entry reports the mode, phase, client count,
+transaction sizes, peak reserved broadcast bytes, byte-budget refusals,
+node-call slot waits, send p50 and p99 in microseconds, response-code counts,
+and successful tip probes. The client times the gRPC request after opening
+its connection. The fixture uses transparent inputs and outputs, so its
+transaction bytes and node validation cost differ from an Orchard-to-Ironwood
+migration.
 
 This run covers parsing, canonical construction, wallet projection, and
 serving reads for version-5 and version-6 blocks before, at, and after NU7.

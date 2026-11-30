@@ -398,7 +398,8 @@ at a wallet, collect the client's outcome as well.
 | `zinder_query_tree_state_replay_wait_duration_seconds` | histogram | | Time each admitted or refused rebuild waited for a rebuild slot. |
 | `zinder_query_tree_state_replay_duration_seconds` | histogram | `height_band` | Time each completed rebuild took, from the start of its storage read until it answered: reading and replaying compact blocks, and any wait for a blocking thread. |
 | `zinder_query_compact_block_range_stream_refusals_total` | counter | | Native compact-block and nullifier range streams refused because 100 were already open. |
-| `zinder_query_broadcast_budget_refusals_total` | counter | | Broadcasts refused because 16 MiB of transactions were already in flight. |
+| `zinder_query_broadcast_budget_refusals_total` | counter | | Broadcasts whose bytes could not fit in the remaining 16 MiB process budget. |
+| `zinder_query_broadcast_in_flight_bytes` | gauge | | Transaction bytes reserved against the process-wide broadcast budget. |
 
 `height_band` is the first height of the read's 250,000-block band, such as
 `1750000`. Rebuild time can follow note commitments more than blocks, so
@@ -529,6 +530,7 @@ Any runtime that calls a node exports these series. `source` is
 | `zinder_node_request_total` | counter | `source`, `method`, `status`, `error_class` | Node requests. |
 | `zinder_node_request_duration_seconds` | histogram | `source`, `method`, `status`, `error_class` | Duration of node requests. |
 | `zinder_node_request_admission_wait_seconds` | histogram | `source`, `method` | Time a request waited for a request slot: an indexer block request, or a JSON-RPC call under `node.max_concurrent_requests`. |
+| `zinder_node_request_admission_waits_total` | counter | `source`, `method` | JSON-RPC calls that found every eligible node-call slot taken and began waiting. |
 | `zinder_node_request_admission_timeouts_total` | counter | `source`, `method` | JSON-RPC calls that found no free slot under `node.max_concurrent_requests` within their timeout. They fail with `NodeUnavailable` without reaching the node. |
 | `zinder_node_rate_limited_total` | counter | `source`, `method` | JSON-RPC calls the node refused with HTTP 429. Each refusal also counts in `zinder_node_request_total` with `error_class="node_rate_limited"`. Registered and starts at zero for `source="zebra_json_rpc"` and each known JSON-RPC `method` when the process starts its JSON-RPC node client. |
 | `zinder_node_active_requests` | gauge | `source`, `method` | Indexer requests in flight. |

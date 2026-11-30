@@ -12,7 +12,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::{Semaphore, SemaphorePermit, TryAcquireError};
 
 use crate::SourceError;
 
@@ -76,7 +76,21 @@ impl NodeCallBudget {
             &self.shared
         };
         let wait_started_at = Instant::now();
-        match tokio::time::timeout(wait_limit, slots.acquire()).await {
+        let admission = match slots.try_acquire() {
+            Ok(permit) => Ok(Ok(permit)),
+            Err(error) => {
+                if error == TryAcquireError::NoPermits {
+                    metrics::counter!(
+                        "zinder_node_request_admission_waits_total",
+                        "source" => "zebra_json_rpc",
+                        "method" => operation
+                    )
+                    .increment(1);
+                }
+                tokio::time::timeout(wait_limit, slots.acquire()).await
+            }
+        };
+        match admission {
             Ok(Ok(permit)) => {
                 metrics::histogram!(
                     "zinder_node_request_admission_wait_seconds",

@@ -1054,26 +1054,28 @@ async fn broadcast_transaction_classifies_mempool_duplicate_message() -> eyre::R
 
 #[tokio::test]
 async fn broadcast_transaction_classifies_state_duplicate_message() -> eyre::Result<()> {
-    let server =
-        JsonRpcTestServer::start([
-            method("sendrawtransaction").reply(RpcReply::error_with_code(
-                -25,
-                "failed to validate tx: WtxId(\"private\"), error: transaction is already in state",
-            )),
+    for (code, message) in [
+        (
+            -25,
+            "failed to validate tx: WtxId(\"private\"), error: transaction is already in state",
+        ),
+        (
+            -1,
+            "any transaction with the same effects will be rejected from the mempool until a chain reset: transaction was committed to the best chain",
+        ),
+    ] {
+        let server = JsonRpcTestServer::start([
+            method("sendrawtransaction").reply(RpcReply::error_with_code(code, message))
         ])?;
-    let source = regtest_source(&server)?;
-
-    let broadcast_outcome = source
-        .broadcast_transaction(RawTransactionBytes::new([0x01]))
-        .await?;
-
-    assert!(matches!(
-        broadcast_outcome,
-        TransactionBroadcastOutcome::Duplicate(duplicate)
-            if duplicate.error_code == Some(-25)
-                && duplicate.message.ends_with("transaction is already in state")
-    ));
-
+        let outcome = regtest_source(&server)?
+            .broadcast_transaction(RawTransactionBytes::new([0x01]))
+            .await?;
+        assert!(matches!(
+            outcome,
+            TransactionBroadcastOutcome::Duplicate(duplicate)
+                if duplicate.error_code == Some(code) && duplicate.message == message
+        ));
+    }
     Ok(())
 }
 

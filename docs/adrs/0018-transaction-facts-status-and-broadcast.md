@@ -58,8 +58,9 @@ matched substrings of node messages broke whenever the wording changed.
    Zakura wording to the typed reasons in one place. Unmatched text becomes
    `UNKNOWN`, and the node message is still forwarded.
 7. **Lightwalletd clients keep lightwalletd's shape.** The compatibility
-   runtime forwards the node's error code and message for every rejection and
-   reports queued as code `-25`. It invents no Zinder-specific codes.
+   runtime forwards the node's error code and message for every rejection.
+   It reports a duplicate as `-27` with the node's message and a queued
+   outcome as `-25`. It uses lightwalletd's existing codes.
 
 8. **Mined locations carry the byte commitment.** The canonical transaction
    index stores the SHA-256 commitment to the exact serialized transaction
@@ -155,6 +156,8 @@ with their retry rules are in
   [#709](https://github.com/ZcashFoundation/zinder/issues/709).
 
 ## Revision history
+
+- 2026-11-30. Decision 7 specifies `-27` for typed duplicate outcomes.
 
 - 2026-11-29. Decision 9 names the `TRANSACTION_BODY_UNAVAILABLE` reason both surfaces return for a located body the validator does not return. `MinedTransaction.raw_transaction_bytes` changes meaning in place, since it can be present without the capability that describes it, so it shares `contract_revision` 17 with the other changes of this release window. `wallet.read.transaction_bytes_v2`, which a node-backed endpoint can withdraw, joins `wallet.read.transaction_bytes_v1`, which keeps its lifetime promise on stores that retain every body. Native `Transaction` keeps whole-lookup unavailability; a mined status without bytes is tracked in [#810](https://github.com/ZcashFoundation/zinder/issues/810).
 

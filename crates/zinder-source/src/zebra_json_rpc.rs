@@ -3264,7 +3264,7 @@ fn classify_broadcast_error(error: JsonRpcCallError) -> TransactionBroadcastOutc
     }
 }
 
-/// Returns whether the upstream node reported a transaction already in its mempool.
+/// Returns whether the upstream node already holds the transaction in its mempool or chain.
 ///
 /// Zebra versions do not consistently use the legacy `-27` code for this state.
 /// Current nodes can return general code `-1` with this message, so the source
@@ -3274,6 +3274,7 @@ fn is_duplicate_transaction_message(message: &str) -> bool {
     lowercased_message.contains("already exists in mempool")
         || lowercased_message.contains("already in mempool")
         || lowercased_message.contains("transaction is already in state")
+        || lowercased_message.contains("transaction was committed to the best chain")
 }
 
 /// Returns whether the upstream node reported the broadcast as queued.
