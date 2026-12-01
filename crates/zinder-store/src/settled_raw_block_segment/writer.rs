@@ -13,16 +13,17 @@ use zinder_core::{BlockHash, BlockHeight, BlockId, wire::encode_internal_block_h
 
 use crate::segment_verity;
 
+use zinder_segments::raw_block::format::{
+    DecodedRowIndexEntry, FRAME_PREFIX_LEN, HEADER_LEN, MAX_SEGMENT_TX_ENTRIES, MAX_SLAB_BYTES,
+    MAX_TX_ENTRIES_PER_BLOCK, ROW_INDEX_ENTRY_LEN, RawBlockSegmentHeaderFields, STAGING_CHUNK,
+    TX_SLICE_ENTRY_LEN, TxSliceEntry, ZSTD_COMPRESSION_LEVEL, check_contiguous_block,
+    encode_frame_prefix,
+};
+
 use super::{
     RawBlockCodec, RawBlockSegmentHeader, RawBlockSegmentIdentity, RawBlockTransactionSlice,
     SETTLED_RAW_BLOCK_SEGMENT_MAX_BLOCK_BYTES, SettledRawBlockSegmentError,
-    SettledRawBlockSegmentOpenOptions, SettledRawBlockSegmentReader,
-    format::{
-        DecodedRowIndexEntry, FRAME_PREFIX_LEN, HEADER_LEN, MAX_SEGMENT_TX_ENTRIES, MAX_SLAB_BYTES,
-        MAX_TX_ENTRIES_PER_BLOCK, ROW_INDEX_ENTRY_LEN, STAGING_CHUNK, TX_SLICE_ENTRY_LEN,
-        TxSliceEntry, ZSTD_COMPRESSION_LEVEL, check_contiguous_block, encode_frame_prefix,
-    },
-    parent_directory,
+    SettledRawBlockSegmentOpenOptions, SettledRawBlockSegmentReader, parent_directory,
 };
 
 enum StagedTarget {
@@ -257,7 +258,7 @@ impl SettledRawBlockSegmentWriter {
         let header_bytes = header.encode();
         write_all_at(staged_file.as_file(), &header_bytes, 0)?;
         let index_bytes = u64::from(block_count) * ROW_INDEX_ENTRY_LEN as u64;
-        let trailer_offset = header.row_index_offset + index_bytes;
+        let trailer_offset = header.row_index_offset() + index_bytes;
         let (trailer, verity_digest) = hash_staged(staged_file.as_file(), trailer_offset)?;
         write_all_at(staged_file.as_file(), &trailer, trailer_offset)?;
         staged_file.as_file().sync_all()?;
@@ -304,7 +305,7 @@ impl SettledRawBlockSegmentWriter {
         let row_index_offset = tx_table_offset.checked_add(tx_table_bytes).ok_or_else(|| {
             SettledRawBlockSegmentError::InvalidFormat("row index offset overflow".to_owned())
         })?;
-        Ok(RawBlockSegmentHeader {
+        RawBlockSegmentHeader::new(RawBlockSegmentHeaderFields {
             network_tag: self.identity.network.id(),
             segment_flags: 0,
             codec_id: self.identity.codec.id(),
@@ -358,7 +359,7 @@ fn validate_push_linkage(
     prior: Option<BlockId>,
     first_prev_hash: &mut Option<BlockHash>,
 ) -> Result<(), SettledRawBlockSegmentError> {
-    check_contiguous_block(identity, block_id, prior)?;
+    check_contiguous_block(&identity.as_portable(), block_id, prior)?;
     if let Some(prev) = prior {
         if previous_block_hash != prev.hash {
             return Err(SettledRawBlockSegmentError::ChainLinkage(format!(
@@ -468,6 +469,10 @@ fn encode_block_tx_slices(
     Ok(encoded)
 }
 
+#[allow(
+    clippy::wildcard_enum_match_arm,
+    reason = "RawBlockCodec is #[non_exhaustive] across crate boundaries."
+)]
 fn encode_block_payload(
     raw_block_bytes: &[u8],
     codec: RawBlockCodec,
@@ -478,6 +483,10 @@ fn encode_block_payload(
             let compressed = zstd::bulk::compress(raw_block_bytes, ZSTD_COMPRESSION_LEVEL)?;
             Ok(Cow::Owned(compressed))
         }
+        other => Err(SettledRawBlockSegmentError::InvalidFormat(format!(
+            "unsupported raw block codec id {}",
+            other.id()
+        ))),
     }
 }
 

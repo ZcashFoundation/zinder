@@ -1856,6 +1856,7 @@ where
     MessageType::decode(encoded_message.as_slice())
 }
 
+#[cfg(feature = "grpc")]
 #[test]
 fn tree_state_replay_refusal_is_resource_exhausted_and_retryable() -> eyre::Result<()> {
     let reason = ops::ErrorReason::TreeStateReplayLimitReached;
@@ -1874,6 +1875,7 @@ fn tree_state_replay_refusal_is_resource_exhausted_and_retryable() -> eyre::Resu
     Ok(())
 }
 
+#[cfg(feature = "grpc")]
 #[test]
 fn broadcast_budget_refusal_is_unavailable_and_retryable() -> eyre::Result<()> {
     let reason = ops::ErrorReason::BroadcastBudgetExhausted;
@@ -1892,6 +1894,7 @@ fn broadcast_budget_refusal_is_unavailable_and_retryable() -> eyre::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "grpc")]
 #[test]
 fn compact_block_stream_limit_refusal_is_resource_exhausted_and_retryable() -> eyre::Result<()> {
     let reason = ops::ErrorReason::CompactBlockStreamLimitReached;
@@ -1910,6 +1913,7 @@ fn compact_block_stream_limit_refusal_is_resource_exhausted_and_retryable() -> e
     Ok(())
 }
 
+#[cfg(feature = "grpc")]
 #[test]
 fn compact_block_stream_limit_status_carries_error_info_through_detail_bytes() -> eyre::Result<()> {
     use tonic_types::StatusExt as _;
@@ -1936,6 +1940,7 @@ fn compact_block_stream_limit_status_carries_error_info_through_detail_bytes() -
     Ok(())
 }
 
+#[cfg(feature = "grpc")]
 #[test]
 fn node_rate_limited_refusal_is_unavailable_and_retryable() -> eyre::Result<()> {
     use tonic_types::StatusExt as _;
@@ -1969,6 +1974,7 @@ fn node_rate_limited_refusal_is_unavailable_and_retryable() -> eyre::Result<()> 
     Ok(())
 }
 
+#[cfg(feature = "grpc")]
 #[test]
 fn served_tip_mismatch_refusal_is_unavailable_and_retryable() -> eyre::Result<()> {
     use tonic_types::StatusExt as _;
@@ -2031,6 +2037,7 @@ fn transaction_lookup_reasons_round_trip_by_name_and_scalar() -> eyre::Result<()
     Ok(())
 }
 
+#[cfg(feature = "grpc")]
 #[test]
 fn transaction_absence_survives_status_detail_bytes() -> eyre::Result<()> {
     use zinder_core::{BlockHeight, ChainEpochId};

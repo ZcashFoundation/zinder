@@ -47,12 +47,16 @@ fn generate(repository_root: &Path, output_dir: &Path) -> Result<(), Box<dyn Err
         .out_dir(output_dir)
         .build_server(true)
         .build_client(true)
+        .client_mod_attribute(".", "#[cfg(feature = \"grpc\")]")
+        .server_mod_attribute(".", "#[cfg(feature = \"grpc\")]")
         .file_descriptor_set_path(output_dir.join("lightwalletd_compat_descriptor.bin"))
         .compile_protos(&compat_files, std::slice::from_ref(&compat_root))?;
     tonic_prost_build::configure()
         .out_dir(output_dir)
         .build_server(true)
         .build_client(true)
+        .client_mod_attribute(".", "#[cfg(feature = \"grpc\")]")
+        .server_mod_attribute(".", "#[cfg(feature = \"grpc\")]")
         .file_descriptor_set_path(output_dir.join("darkside_descriptor.bin"))
         .compile_protos(
             &[darkside_root.join("darkside.proto")],
@@ -63,12 +67,16 @@ fn generate(repository_root: &Path, output_dir: &Path) -> Result<(), Box<dyn Err
         .out_dir(output_dir)
         .build_server(true)
         .build_client(true)
+        .client_mod_attribute(".", "#[cfg(feature = \"grpc\")]")
+        .server_mod_attribute(".", "#[cfg(feature = \"grpc\")]")
         .file_descriptor_set_path(output_dir.join("zinder_v1_descriptor.bin"))
         .compile_protos(&native_files, std::slice::from_ref(&proto_root))?;
     tonic_prost_build::configure()
         .out_dir(output_dir)
         .build_server(true)
         .build_client(true)
+        .client_mod_attribute(".", "#[cfg(feature = \"grpc\")]")
+        .server_mod_attribute(".", "#[cfg(feature = \"grpc\")]")
         .compile_protos(&zebra_files, std::slice::from_ref(&zebra_root))?;
     write_trimmed_commit(
         &compat_root.join("COMMIT"),

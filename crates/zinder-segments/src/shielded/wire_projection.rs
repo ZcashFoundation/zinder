@@ -52,15 +52,26 @@ const CHAIN_METADATA_TAG_IRONWOOD_TREE_SIZE: u32 = 3;
 const EMPTY_CHAIN_METADATA_WIRE: [u8; 2] = [0x42, 0x00];
 
 /// Encoded `DEFAULT_RANGE` protobuf payload and row-flag metadata for one block.
-pub(super) struct EncodedShieldedBlock {
-    pub(super) payload: Vec<u8>,
-    pub(super) pool_presence: PoolPresenceMask,
-    pub(super) has_unrepresentable_wire_fee: bool,
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EncodedShieldedBlock {
+    /// Raw unframed `CompactBlock` protobuf payload.
+    pub payload: Vec<u8>,
+    /// Shielded pool components present inside `payload`.
+    pub pool_presence: PoolPresenceMask,
+    /// Whether any transaction in the block carried a fee exceeding `u32::MAX`.
+    pub has_unrepresentable_wire_fee: bool,
 }
 
 /// Encodes one canonical [`CompactBlockArtifact`] into the `Slab 0`
 /// `DEFAULT_RANGE` protobuf payload, tracking wide fees when supplement-backed.
-pub(super) fn encode_default_shielded_block_with_options(
+///
+/// # Errors
+///
+/// Returns [`SettledShieldedSegmentError::PayloadIntegrity`] when an unbacked
+/// fee exceeds `u32::MAX`, or
+/// [`SettledShieldedSegmentError::PayloadLimitExceeded`] if the encoded block
+/// exceeds [`SETTLED_SHIELDED_SEGMENT_MAX_PAYLOAD_BYTES`].
+pub fn encode_default_shielded_block_with_options(
     block: &CompactBlockArtifact,
     allow_wide_fee_in_supplement: bool,
 ) -> Result<EncodedShieldedBlock, SettledShieldedSegmentError> {
@@ -89,11 +100,10 @@ pub(super) fn encode_default_shielded_block_with_options(
         if tx_mask.is_empty() {
             continue;
         }
-        let fee = wire_fee.unwrap_or(0);
         vtx.push(lightwalletd::CompactTx {
             index: tx.index,
             txid: encode_internal_transaction_id(tx.transaction_id).to_vec(),
-            fee,
+            fee: wire_fee.unwrap_or(0),
             spends: encode_sapling_spends(&scan.sapling_spends),
             outputs: encode_sapling_outputs(&scan.sapling_outputs),
             actions: encode_shielded_actions(&scan.orchard_actions),
@@ -133,7 +143,7 @@ pub(super) fn encode_default_shielded_block_with_options(
 
 /// Appends one empty nullifier-only protobuf `CompactBlock` payload (without
 /// gRPC framing) straight from row metadata without reading `Slab 0`.
-pub(crate) fn synthesize_empty_nullifier_payload(
+pub fn synthesize_empty_nullifier_payload(
     height: BlockHeight,
     block_hash_wire: &[u8; 32],
     prev_hash_wire: &[u8; 32],
@@ -157,7 +167,13 @@ pub(crate) fn synthesize_empty_nullifier_payload(
 
 /// Appends one empty nullifier-only gRPC-framed `CompactBlock` straight from
 /// row metadata without reading `Slab 0`.
-pub(super) fn synthesize_empty_nullifier_block(
+/// Synthesizes a length-prefixed gRPC frame for a shielded-empty block header.
+///
+/// # Errors
+///
+/// Returns [`SettledShieldedSegmentError::InvalidFormat`] if the encoded frame
+/// exceeds `u32::MAX` payload length.
+pub fn synthesize_empty_nullifier_block(
     height: BlockHeight,
     block_hash_wire: &[u8; 32],
     prev_hash_wire: &[u8; 32],
@@ -219,9 +235,7 @@ pub fn is_passthrough_shielded_block_wire(
     raw_payload: &[u8],
     selection: ShieldedProjectionSelection,
 ) -> Result<bool, SettledShieldedSegmentError> {
-    if raw_payload.is_empty()
-        || raw_payload.len() > super::SETTLED_SHIELDED_SEGMENT_MAX_PAYLOAD_BYTES
-    {
+    if raw_payload.is_empty() || raw_payload.len() > SETTLED_SHIELDED_SEGMENT_MAX_PAYLOAD_BYTES {
         return Ok(false);
     }
     let mut cursor = raw_payload;
@@ -262,7 +276,7 @@ pub fn is_passthrough_shielded_block_wire(
 }
 
 /// Appends one gRPC-framed projected `CompactBlock` into `out`, reusing `tx_scratch`.
-pub(super) fn project_shielded_block_wire_into(
+pub(crate) fn project_shielded_block_wire_into(
     raw_payload: &[u8],
     selection: ShieldedProjectionSelection,
     out: &mut Vec<u8>,
@@ -311,13 +325,19 @@ pub(super) fn project_shielded_block_wire_into(
     patch_frame_prefix(out, frame_start)
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct ExpectedShieldedBlock<'a> {
-    pub(crate) height: BlockHeight,
-    pub(crate) block_hash_wire: &'a [u8; 32],
-    pub(crate) prev_hash_wire: &'a [u8; 32],
-    pub(crate) block_time: u32,
-    pub(crate) pool_presence: PoolPresenceMask,
+/// Expected block header and pool-presence metadata checked against a `Slab 0` `CompactBlock` payload.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExpectedShieldedBlock<'a> {
+    /// Expected consensus block height.
+    pub height: BlockHeight,
+    /// Expected internal wire-order block hash.
+    pub block_hash_wire: &'a [u8; 32],
+    /// Expected internal wire-order previous block hash.
+    pub prev_hash_wire: &'a [u8; 32],
+    /// Expected block header timestamp in seconds.
+    pub block_time: u32,
+    /// Expected shielded pool presence bitmap.
+    pub pool_presence: PoolPresenceMask,
 }
 
 const OBSERVED_HASH: u8 = 1 << 0;
@@ -342,7 +362,12 @@ impl ObservedShieldedBlock {
 }
 
 /// Validates a `Slab 0` `CompactBlock` protobuf payload without heap allocation.
-pub(super) fn validate_shielded_block_wire(
+///
+/// # Errors
+///
+/// Returns [`SettledShieldedSegmentError::PayloadIntegrity`] if the payload
+/// disagrees with `expected`, contains transparent fields, or has malformed wire encoding.
+pub fn validate_shielded_block_wire(
     raw_payload: &[u8],
     expected: ExpectedShieldedBlock<'_>,
 ) -> Result<(), SettledShieldedSegmentError> {

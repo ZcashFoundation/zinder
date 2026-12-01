@@ -113,6 +113,7 @@ pub mod mempool_change_message {
     }
 }
 /// Generated client implementations.
+#[cfg(feature = "grpc")]
 pub mod indexer_client {
     #![allow(
         unused_variables,
@@ -315,6 +316,7 @@ pub mod indexer_client {
     }
 }
 /// Generated server implementations.
+#[cfg(feature = "grpc")]
 pub mod indexer_server {
     #![allow(
         unused_variables,

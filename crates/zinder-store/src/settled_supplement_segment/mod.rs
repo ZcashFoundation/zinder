@@ -1,120 +1,171 @@
-//! Store-owned settled supplement history segment (`ZSTSUP01`).
+//! Store-owned settled supplement history segment adapter (`ZSTSUP01`).
 //!
-//! Each immutable segment covers one contiguous settled height interval with
-//! `16`-block Zstd level-3 (or uncompressed) compressed chunks of per-block
-//! tagged sections:
-//! - Tag `1`: compact transparent supplement per block (`tx.index`, `txid`,
-//!   `fee_zat`, `vin`, `vout` covering transparent-only transactions and
-//!   transparent components of mixed transactions).
-//! - Tag `2`: extensible canonical block and transaction supplement metadata
-//!   (ZIP 229/258/248/226/270/272 fields, explicit anchors, `zip317_logical_actions`,
-//!   `paid_fee` / `burn_zat`).
-//!
-//! Cold admission validates `index_sha256 = SHA-256(header || raw_chunk_index ||
-//! raw_row_index || trailer)` in a single positioned read (`O(index)`),
-//! retaining compact `4.5 B/block` in-memory tables (`3.5 B/block` chunks +
-//! `1 B/block` rows; `+ 0.5 B/block` 64-row page digests when not backed by
-//! kernel `fs-verity`). Sans-I/O planning
-//! (`SettledSupplementSegmentIndex::plan_block_range` / `plan_splice_range`)
-//! decouples byte-range planning from [`PositionalByteSource`] I/O so local
-//! files (`File` `pread`), `PostgreSQL` `BYTEA STORAGE EXTERNAL` `substring()`,
-//! and HTTP `Range` fetches share the same verification and splicing core.
-//!
-//! Together with `ZSHRNG02` `Slab 0`, [`splice_compact_block_wire`] produces
-//! byte-identical `CompactBlock` gRPC frames and
-//! [`reconstruct_compact_block_artifact`] recovers lossless
-//! [`zinder_core::CompactBlockArtifact`] records.
+//! Portable codecs, chunk/row index verification, wire splicing, and
+//! [`CompactBlockArtifact`](zinder_core::CompactBlockArtifact) reconstruction
+//! live in [`zinder_segments::supplement`]; this module binds local regular
+//! files, Linux `fs-verity` measurements, scan drop-behind advice, thread-local
+//! Zstd decompression/chunk caching, and [`PositionalByteSource`] streaming I/O.
 
-mod format;
 mod reader;
-mod section;
 #[cfg(test)]
 mod tests;
-mod wire_splice;
 mod writer;
 
-use std::{io, path::Path};
+use std::{io, ops::Deref, path::Path};
 
 use thiserror::Error;
 use zinder_core::{BlockHeight, BlockId, Network};
 
-pub(crate) use format::{
-    CHUNK_INDEX_ENTRY_LEN as SUPPLEMENT_CHUNK_INDEX_ENTRY_LEN, HEADER_LEN as SUPPLEMENT_HEADER_LEN,
-    ROW_INDEX_ENTRY_LEN as SUPPLEMENT_ROW_INDEX_ENTRY_LEN, TRAILER_LEN as SUPPLEMENT_TRAILER_LEN,
+pub(crate) use zinder_segments::supplement::{
+    BlockEnvelopeIdentity, encode_block_record, exact_zip317_logical_actions_from_outputs,
+    format::{
+        CHUNK_INDEX_ENTRY_LEN as SUPPLEMENT_CHUNK_INDEX_ENTRY_LEN,
+        HEADER_LEN as SUPPLEMENT_HEADER_LEN, ROW_INDEX_ENTRY_LEN as SUPPLEMENT_ROW_INDEX_ENTRY_LEN,
+        TRAILER_LEN as SUPPLEMENT_TRAILER_LEN,
+    },
+    reconstruct_compact_block_from_proto, transparent_supplement_from_compact,
+    validate_and_inspect_shielded_block_wire, validate_shielded_block_wire,
 };
-pub use format::{
-    DEFAULT_MAX_BYTES as DEFAULT_SETTLED_SUPPLEMENT_SEGMENT_MAX_BYTES, SupplementSegmentHeader,
+pub use zinder_segments::supplement::{
+    BlockSupplementRecord, CanonicalBlockSupplement, CanonicalTransactionSupplement,
+    CompactBlockSpliceSelection, CompactTransparentSupplementTx,
+    DEFAULT_SETTLED_SUPPLEMENT_SEGMENT_MAX_BYTES, ExplicitTransparentFacts,
+    SETTLED_SUPPLEMENT_DEFAULT_CHUNK_BLOCKS, SETTLED_SUPPLEMENT_MAX_CHUNK_BLOCKS,
+    SETTLED_SUPPLEMENT_SEGMENT_MAGIC, SETTLED_SUPPLEMENT_SEGMENT_MAX_BLOCK_BYTES,
+    SupplementChunkReadStep, SupplementCompressionCodec, SupplementRangePlan,
+    SupplementRowIndexSlice, SupplementShieldedAnchors, SupplementSpliceChunkStep,
+    SupplementSplicePlan, SupplementTxFeeAndBurn, VerifiedSupplementRowIndexSlice,
 };
+
+/// Reconstructs [`zinder_core::CanonicalBlockFacts`] from a block header artifact and a
+/// decoded Tag-2 supplement record.
+///
+/// # Errors
+///
+/// Returns [`SettledSupplementSegmentError`] when Tag-2 metadata is missing or malformed.
+pub fn reconstruct_canonical_block_facts(
+    block_header: zinder_core::BlockHeaderArtifact,
+    record: &BlockSupplementRecord,
+) -> Result<zinder_core::CanonicalBlockFacts, SettledSupplementSegmentError> {
+    zinder_segments::supplement::reconstruct_canonical_block_facts(block_header, record)
+        .map_err(Into::into)
+}
+
+/// Reconstructs a full [`zinder_core::CompactBlockArtifact`] by combining shielded segment wire
+/// bytes with a decoded block supplement record.
+///
+/// # Errors
+///
+/// Returns [`SettledSupplementSegmentError`] if wire validation or decoding fails.
+pub fn reconstruct_compact_block_artifact(
+    shielded_payload: &[u8],
+    supplement: &BlockSupplementRecord,
+) -> Result<zinder_core::CompactBlockArtifact, SettledSupplementSegmentError> {
+    zinder_segments::supplement::reconstruct_compact_block_artifact(shielded_payload, supplement)
+        .map_err(Into::into)
+}
+
+/// Splices optional transparent inputs/outputs or wide transaction fees onto a settled shielded
+/// `CompactBlock` payload and returns a length-prefixed gRPC frame.
+///
+/// # Errors
+///
+/// Returns [`SettledSupplementSegmentError`] when transparent supplement invariants or wire
+/// framing fail.
+pub fn splice_compact_block_wire(
+    shielded_payload: &[u8],
+    transparent_supplement: &[CompactTransparentSupplementTx],
+    selection: CompactBlockSpliceSelection,
+) -> Result<zinder_proto::compat::lightwalletd::EncodedBlock, SettledSupplementSegmentError> {
+    zinder_segments::supplement::splice_compact_block_wire(
+        shielded_payload,
+        transparent_supplement,
+        selection,
+    )
+    .map_err(Into::into)
+}
+#[cfg(test)]
+pub(crate) use zinder_segments::supplement::{
+    format::{self, SupplementSegmentHeaderFields},
+    section, wire_splice,
+};
+
 pub(crate) use reader::SupplementSpliceRequest;
 pub use reader::{
     SettledSupplementSegmentIndex, SettledSupplementSegmentOpenOptions,
-    SettledSupplementSegmentReader, SupplementChunkReadStep, SupplementRangePlan,
-    SupplementRowIndexSlice, SupplementSpliceChunkStep, SupplementSplicePlan,
-    VerifiedSupplementRowIndexSlice,
-};
-pub(crate) use section::{
-    BlockEnvelopeIdentity, encode_block_record, exact_zip317_logical_actions_from_outputs,
-    transparent_supplement_from_compact,
-};
-pub use section::{
-    BlockSupplementRecord, CanonicalBlockSupplement, CanonicalTransactionSupplement,
-    CompactTransparentSupplementTx, ExplicitTransparentFacts, SupplementShieldedAnchors,
-    SupplementTxFeeAndBurn, reconstruct_canonical_block_facts,
-};
-pub use wire_splice::{
-    CompactBlockSpliceSelection, reconstruct_compact_block_artifact, splice_compact_block_wire,
-};
-pub(crate) use wire_splice::{
-    reconstruct_compact_block_from_proto, validate_and_inspect_shielded_block_wire,
-    validate_shielded_block_wire,
+    SettledSupplementSegmentReader,
 };
 pub use writer::{SettledSupplementSegmentWriteOptions, SettledSupplementSegmentWriter};
 
-/// Magic header identifying the `ZSTSUP01` settled supplement segment format.
-pub const SETTLED_SUPPLEMENT_SEGMENT_MAGIC: &[u8; 8] = b"ZSTSUP01";
-
-/// Maximum uncompressed payload length accepted for a single block (`16 MiB`).
-pub const SETTLED_SUPPLEMENT_SEGMENT_MAX_BLOCK_BYTES: usize = 16 * 1024 * 1024;
-
-/// Default number of contiguous blocks grouped into one compressed chunk.
-pub const SETTLED_SUPPLEMENT_DEFAULT_CHUNK_BLOCKS: u16 = 16;
-
-/// Maximum supported number of blocks per chunk (`255 * 16 MiB <= u32::MAX`).
-pub const SETTLED_SUPPLEMENT_MAX_CHUNK_BLOCKS: u16 = 255;
-
-/// Compression codec identifier stored in the `ZSTSUP01` header.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-#[non_exhaustive]
-pub enum SupplementCompressionCodec {
-    /// Uncompressed chunk payloads (`codec_id = 0`).
-    None,
-    /// Zstd level-3 compressed chunk payloads (`codec_id = 1`).
-    #[default]
-    Zstd,
+#[cfg(test)]
+pub(crate) fn validate_indices(
+    header: &SupplementSegmentHeader,
+    codec: SupplementCompressionCodec,
+    chunks: &[format::IndexedChunk],
+    rows: &[format::DecodedRowIndexEntry],
+    streamed: Option<&[[u8; 32]]>,
+) -> Result<(), SettledSupplementSegmentError> {
+    zinder_segments::supplement::validate_indices(header, codec, chunks, rows, streamed)
+        .map_err(Into::into)
 }
 
-impl SupplementCompressionCodec {
-    /// Decodes a `ZSTSUP01` header `codec_id`, failing closed on unknown IDs.
+/// Fixed `128`-byte header of one `ZSTSUP01` settled supplement segment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(transparent)]
+pub struct SupplementSegmentHeader(pub(crate) zinder_segments::SupplementSegmentHeader);
+
+impl SupplementSegmentHeader {
+    /// Builds and validates a [`SupplementSegmentHeader`] from explicit field values.
     ///
     /// # Errors
     ///
-    /// Returns [`SettledSupplementSegmentError::InvalidCodecId`] if `codec_id`
-    /// is unknown.
-    pub const fn from_id(codec_id: u16) -> Result<Self, SettledSupplementSegmentError> {
-        match codec_id {
-            0 => Ok(Self::None),
-            1 => Ok(Self::Zstd),
-            _ => Err(SettledSupplementSegmentError::InvalidCodecId(codec_id)),
-        }
+    /// Returns [`SettledSupplementSegmentError`] if network, flags, codec, chunk
+    /// bounds, or offsets violate `ZSTSUP01` invariants.
+    pub fn new(
+        fields: zinder_segments::supplement::format::SupplementSegmentHeaderFields,
+    ) -> Result<Self, SettledSupplementSegmentError> {
+        zinder_segments::SupplementSegmentHeader::new(fields)
+            .map(Self)
+            .map_err(Into::into)
     }
 
-    /// Returns the numeric `codec_id` written to the `ZSTSUP01` header.
-    #[must_use]
-    pub const fn id(self) -> u16 {
-        match self {
-            Self::None => 0,
-            Self::Zstd => 1,
-        }
+    /// Decodes a `128`-byte `ZSTSUP01` header and verifies it against `expected`
+    /// and `total_len`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettledSupplementSegmentError`] if magic, reserved bytes,
+    /// codec, bounds, identity pins, or total byte length fail validation.
+    pub fn decode(
+        bytes: &[u8; SUPPLEMENT_HEADER_LEN],
+        expected: &SupplementSegmentIdentity,
+        total_len: u64,
+    ) -> Result<Self, SettledSupplementSegmentError> {
+        zinder_segments::SupplementSegmentHeader::decode(bytes, &expected.as_portable(), total_len)
+            .map(Self)
+            .map_err(Into::into)
+    }
+
+    /// Decodes a `128`-byte `ZSTSUP01` header without checking an external identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettledSupplementSegmentError`] if magic, reserved bytes,
+    /// codec, bounds, or offsets fail structural validation.
+    pub fn decode_unchecked(
+        bytes: &[u8; SUPPLEMENT_HEADER_LEN],
+    ) -> Result<Self, SettledSupplementSegmentError> {
+        zinder_segments::SupplementSegmentHeader::decode_unchecked(bytes)
+            .map(Self)
+            .map_err(Into::into)
+    }
+}
+
+impl Deref for SupplementSegmentHeader {
+    type Target = zinder_segments::SupplementSegmentHeader;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
 }
 
@@ -170,6 +221,44 @@ pub enum SettledSupplementSegmentError {
     },
 }
 
+impl From<zinder_segments::SettledSupplementSegmentError> for SettledSupplementSegmentError {
+    #[allow(
+        clippy::wildcard_enum_match_arm,
+        reason = "Portable SettledSupplementSegmentError in zinder-segments is #[non_exhaustive]."
+    )]
+    fn from(error: zinder_segments::SettledSupplementSegmentError) -> Self {
+        match error {
+            zinder_segments::SettledSupplementSegmentError::InvalidFormat(reason) => {
+                Self::InvalidFormat(reason)
+            }
+            zinder_segments::SettledSupplementSegmentError::InvalidCodecId(codec_id) => {
+                Self::InvalidCodecId(codec_id)
+            }
+            zinder_segments::SettledSupplementSegmentError::ChainLinkage(reason) => {
+                Self::ChainLinkage(reason)
+            }
+            zinder_segments::SettledSupplementSegmentError::PayloadIntegrity(reason) => {
+                Self::PayloadIntegrity(reason)
+            }
+            zinder_segments::SettledSupplementSegmentError::PayloadLimitExceeded {
+                block_height,
+                payload_bytes,
+                max_bytes,
+            } => Self::PayloadLimitExceeded {
+                block_height,
+                payload_bytes,
+                max_bytes,
+            },
+            zinder_segments::SettledSupplementSegmentError::HeightOutOfRange {
+                height,
+                start,
+                end,
+            } => Self::HeightOutOfRange { height, start, end },
+            other => Self::InvalidFormat(other.to_string()),
+        }
+    }
+}
+
 impl From<crate::segment_verity::SegmentVerityError> for SettledSupplementSegmentError {
     fn from(error: crate::segment_verity::SegmentVerityError) -> Self {
         match error {
@@ -220,6 +309,36 @@ impl SupplementSegmentIdentity {
         }
     }
 
+    /// Returns the portable [`zinder_segments::SupplementSegmentIdentity`] projection.
+    #[must_use]
+    pub const fn as_portable(self) -> zinder_segments::SupplementSegmentIdentity {
+        zinder_segments::SupplementSegmentIdentity {
+            network: self.network,
+            artifact_schema_version: self.artifact_schema_version,
+            start_height: self.start_height,
+            end_block: self.end_block,
+            sha256: self.sha256,
+            index_sha256: self.index_sha256,
+        }
+    }
+
+    /// Reattaches host `fs_verity_sha256` metadata to a portable identity.
+    #[must_use]
+    pub const fn from_portable(
+        portable: zinder_segments::SupplementSegmentIdentity,
+        fs_verity_sha256: Option<[u8; 32]>,
+    ) -> Self {
+        Self {
+            network: portable.network,
+            artifact_schema_version: portable.artifact_schema_version,
+            start_height: portable.start_height,
+            end_block: portable.end_block,
+            sha256: portable.sha256,
+            index_sha256: portable.index_sha256,
+            fs_verity_sha256,
+        }
+    }
+
     /// Computes the number of contiguous blocks covered by this segment interval.
     ///
     /// # Errors
@@ -227,21 +346,7 @@ impl SupplementSegmentIdentity {
     /// Returns [`SettledSupplementSegmentError::ChainLinkage`] if the interval
     /// is reversed or exceeds `u32::MAX` blocks.
     pub fn block_count(&self) -> Result<u32, SettledSupplementSegmentError> {
-        let span = self
-            .end_block
-            .height
-            .value()
-            .checked_sub(self.start_height.value())
-            .ok_or_else(|| {
-                SettledSupplementSegmentError::ChainLinkage(
-                    "reversed supplement segment interval".to_owned(),
-                )
-            })?;
-        span.checked_add(1).ok_or_else(|| {
-            SettledSupplementSegmentError::ChainLinkage(
-                "supplement segment interval exceeds u32 height span".to_owned(),
-            )
-        })
+        self.as_portable().block_count().map_err(Into::into)
     }
 }
 

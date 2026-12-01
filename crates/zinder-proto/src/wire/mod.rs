@@ -50,8 +50,12 @@ pub use reorg_window_exceeded::{
 pub use transaction_lookup::{
     CANONICAL_HISTORY_FIRST_AVAILABLE_HEIGHT_KEY, TRANSACTION_ABSENCE_CHAIN_EPOCH_ID_KEY,
     TRANSACTION_ABSENCE_COVERS_MEMPOOL_KEY, TRANSACTION_ABSENCE_FIRST_COVERED_HEIGHT_KEY,
-    TRANSACTION_ABSENCE_VISIBLE_TIP_HEIGHT_KEY, TransactionAbsence, TransactionLookupMetadataError,
-    canonical_history_first_available_height, canonical_history_unavailable_status,
+    TRANSACTION_ABSENCE_VISIBLE_TIP_HEIGHT_KEY, TransactionAbsence,
+};
+#[cfg(feature = "grpc")]
+pub use transaction_lookup::{
+    TransactionLookupMetadataError, canonical_history_first_available_height,
+    canonical_history_unavailable_status,
 };
 pub use transparent_delta_kind::{
     TRANSPARENT_DELTA_KIND_RECEIVED_BYTE, TRANSPARENT_DELTA_KIND_SPENT_BYTE,

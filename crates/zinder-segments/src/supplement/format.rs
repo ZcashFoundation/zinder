@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use zinder_core::{BlockHeight, BlockId, Network, wire::encode_internal_block_hash};
 
-use crate::positional_source::ByteRange;
+use crate::ByteRange;
 
 use super::{
     SETTLED_SUPPLEMENT_MAX_CHUNK_BLOCKS, SETTLED_SUPPLEMENT_SEGMENT_MAGIC,
@@ -12,26 +12,36 @@ use super::{
     SupplementCompressionCodec, SupplementSegmentIdentity,
 };
 
-pub(crate) const HEADER_LEN: usize = 128;
-pub(crate) const CHUNK_INDEX_ENTRY_LEN: usize = 48;
-pub(crate) const ROW_INDEX_ENTRY_LEN: usize = 80;
-pub(crate) const TRAILER_LEN: usize = 32;
-pub(super) const STAGING_CHUNK: usize = 256 * 1024;
-pub(super) const ZSTD_COMPRESSION_LEVEL: i32 = 3;
-pub(super) const INDEX_PAGE_ROWS: usize = 64;
+/// Fixed byte length of the `ZSTSUP01` segment header (`128` bytes).
+pub const HEADER_LEN: usize = 128;
+/// Fixed byte length of one on-disk chunk index record (`48` bytes).
+pub const CHUNK_INDEX_ENTRY_LEN: usize = 48;
+/// Fixed byte length of one on-disk row index record (`80` bytes).
+pub const ROW_INDEX_ENTRY_LEN: usize = 80;
+/// Fixed byte length of the trailing whole-segment SHA-256 digest (`32` bytes).
+pub const TRAILER_LEN: usize = 32;
+/// Staging/verification chunk read size (`256 KiB`).
+pub const STAGING_CHUNK: usize = 256 * 1024;
+/// Default `Zstd` compression level applied to `ZSTSUP01` chunk payloads.
+pub const ZSTD_COMPRESSION_LEVEL: i32 = 3;
+/// Number of `80`-byte row index entries covered by each portable SHA-256 page digest.
+pub const INDEX_PAGE_ROWS: usize = 64;
 
 /// Default sealed supplement segment byte cap (`256 MiB`) matching `PostgreSQL` `BYTEA` bounds.
 pub const DEFAULT_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
-pub(super) const ROW_FLAG_HAS_TRANSPARENT: u8 = 0x01;
-pub(super) const ROW_FLAG_HAS_CANONICAL_METADATA: u8 = 0x02;
-pub(super) const ROW_FLAG_HAS_WIDE_FEE: u8 = 0x04;
-pub(super) const ROW_KNOWN_FLAGS: u8 =
+pub(crate) const ROW_FLAG_HAS_TRANSPARENT: u8 = 0x01;
+pub(crate) const ROW_FLAG_HAS_CANONICAL_METADATA: u8 = 0x02;
+pub(crate) const ROW_FLAG_HAS_WIDE_FEE: u8 = 0x04;
+pub(crate) const ROW_KNOWN_FLAGS: u8 =
     ROW_FLAG_HAS_TRANSPARENT | ROW_FLAG_HAS_CANONICAL_METADATA | ROW_FLAG_HAS_WIDE_FEE;
 
-pub(super) const VALIDATION_UNVALIDATED: u8 = 0;
-pub(super) const VALIDATION_VALID: u8 = 1;
-pub(super) const VALIDATION_INVALID: u8 = 2;
+/// Sticky chunk/row validation state: unvalidated on read (`0`).
+pub const VALIDATION_UNVALIDATED: u8 = 0;
+/// Sticky chunk/row validation state: verified on read (`1`).
+pub const VALIDATION_VALID: u8 = 1;
+/// Sticky chunk/row validation state: integrity failure latched (`2`).
+pub const VALIDATION_INVALID: u8 = 2;
 
 const VALIDATION_SHIFT: u8 = 6;
 const VALIDATION_MASK: u8 = 0b11 << VALIDATION_SHIFT;
@@ -50,27 +60,103 @@ const _: () = assert!(std::mem::size_of::<CompactSupplementRow>() == 1);
 const _: () = assert!(std::mem::size_of::<IndexedChunk>() <= 56);
 const _: () = assert!((ROW_KNOWN_FLAGS & VALIDATION_MASK) == 0);
 
+/// Parameters for constructing a [`SupplementSegmentHeader`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SupplementSegmentHeaderFields {
+    /// Numeric network identifier (`Network::id()`).
+    pub network_tag: u32,
+    /// Schema revision of paired `CompactBlock` artifacts.
+    pub artifact_schema_version: u16,
+    /// Header segment flags (must be `0`).
+    pub segment_flags: u16,
+    /// Numeric compression codec identifier.
+    pub codec_id: u16,
+    /// Number of contiguous blocks per chunk (`1..=255`).
+    pub chunk_blocks: u16,
+    /// First block height covered by the segment.
+    pub start_height: u32,
+    /// Contiguous block count covered by the segment.
+    pub block_count: u32,
+    /// Wire-order parent hash before `start_height`.
+    pub first_prev_hash_wire: [u8; 32],
+    /// Wire-order hash of the last covered block.
+    pub last_block_hash_wire: [u8; 32],
+    /// Starting byte offset of the compressed chunk payload region (`128`).
+    pub data_offset: u64,
+    /// Starting byte offset of the `48`-byte chunk index table.
+    pub chunk_index_offset: u64,
+    /// Starting byte offset of the `80`-byte per-block row index table.
+    pub row_index_offset: u64,
+}
+
+impl SupplementSegmentHeaderFields {
+    /// Encodes raw header fields into the `128`-byte `ZSTSUP01` layout without
+    /// enforcing semantic invariants.
+    #[must_use]
+    pub fn encode(self) -> [u8; HEADER_LEN] {
+        let mut header = [0_u8; HEADER_LEN];
+        header[..8].copy_from_slice(SETTLED_SUPPLEMENT_SEGMENT_MAGIC);
+        header[8..12].copy_from_slice(&self.network_tag.to_be_bytes());
+        header[12..14].copy_from_slice(&self.artifact_schema_version.to_be_bytes());
+        header[14..16].copy_from_slice(&self.segment_flags.to_be_bytes());
+        header[16..18].copy_from_slice(&self.codec_id.to_be_bytes());
+        header[18..20].copy_from_slice(&self.chunk_blocks.to_be_bytes());
+        header[20..24].copy_from_slice(&self.start_height.to_be_bytes());
+        header[24..28].copy_from_slice(&self.block_count.to_be_bytes());
+        header[28..60].copy_from_slice(&self.first_prev_hash_wire);
+        header[60..92].copy_from_slice(&self.last_block_hash_wire);
+        header[92..100].copy_from_slice(&self.data_offset.to_be_bytes());
+        header[100..108].copy_from_slice(&self.chunk_index_offset.to_be_bytes());
+        header[108..116].copy_from_slice(&self.row_index_offset.to_be_bytes());
+        header
+    }
+}
+
 /// Fixed `128`-byte header of one `ZSTSUP01` segment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SupplementSegmentHeader {
-    pub(super) network_tag: u32,
-    pub(super) artifact_schema_version: u16,
-    pub(super) segment_flags: u16,
-    pub(super) codec_id: u16,
-    pub(super) chunk_blocks: u16,
-    pub(super) start_height: u32,
-    pub(super) block_count: u32,
-    pub(super) first_prev_hash_wire: [u8; 32],
-    pub(super) last_block_hash_wire: [u8; 32],
-    pub(super) data_offset: u64,
-    pub(super) chunk_index_offset: u64,
-    pub(super) row_index_offset: u64,
+    pub(crate) network_tag: u32,
+    pub(crate) artifact_schema_version: u16,
+    pub(crate) segment_flags: u16,
+    pub(crate) codec_id: u16,
+    pub(crate) chunk_blocks: u16,
+    pub(crate) start_height: u32,
+    pub(crate) block_count: u32,
+    pub(crate) first_prev_hash_wire: [u8; 32],
+    pub(crate) last_block_hash_wire: [u8; 32],
+    pub(crate) data_offset: u64,
+    pub(crate) chunk_index_offset: u64,
+    pub(crate) row_index_offset: u64,
 }
 
-#[cfg(test)]
-pub(super) type SegmentHeader = SupplementSegmentHeader;
-
 impl SupplementSegmentHeader {
+    /// Builds and validates a [`SupplementSegmentHeader`] from explicit fields.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettledSupplementSegmentError`] if network, flags, codec, chunk
+    /// bounds, or offsets fail structural validation.
+    pub fn new(
+        fields: SupplementSegmentHeaderFields,
+    ) -> Result<Self, SettledSupplementSegmentError> {
+        let header = Self {
+            network_tag: fields.network_tag,
+            artifact_schema_version: fields.artifact_schema_version,
+            segment_flags: fields.segment_flags,
+            codec_id: fields.codec_id,
+            chunk_blocks: fields.chunk_blocks,
+            start_height: fields.start_height,
+            block_count: fields.block_count,
+            first_prev_hash_wire: fields.first_prev_hash_wire,
+            last_block_hash_wire: fields.last_block_hash_wire,
+            data_offset: fields.data_offset,
+            chunk_index_offset: fields.chunk_index_offset,
+            row_index_offset: fields.row_index_offset,
+        };
+        validate_header_fields(&header)?;
+        Ok(header)
+    }
+
     /// Decodes a `128`-byte `ZSTSUP01` header and verifies it against `expected`
     /// and `total_len`.
     ///
@@ -88,25 +174,34 @@ impl SupplementSegmentHeader {
         Ok(header)
     }
 
-    pub(super) fn encode(self) -> [u8; HEADER_LEN] {
-        let mut header = [0_u8; HEADER_LEN];
-        header[..8].copy_from_slice(SETTLED_SUPPLEMENT_SEGMENT_MAGIC);
-        header[8..12].copy_from_slice(&self.network_tag.to_be_bytes());
-        header[12..14].copy_from_slice(&self.artifact_schema_version.to_be_bytes());
-        header[14..16].copy_from_slice(&self.segment_flags.to_be_bytes());
-        header[16..18].copy_from_slice(&self.codec_id.to_be_bytes());
-        header[18..20].copy_from_slice(&self.chunk_blocks.to_be_bytes());
-        header[20..24].copy_from_slice(&self.start_height.to_be_bytes());
-        header[24..28].copy_from_slice(&self.block_count.to_be_bytes());
-        header[28..60].copy_from_slice(&self.first_prev_hash_wire);
-        header[60..92].copy_from_slice(&self.last_block_hash_wire);
-        header[92..100].copy_from_slice(&self.data_offset.to_be_bytes());
-        header[100..108].copy_from_slice(&self.chunk_index_offset.to_be_bytes());
-        header[108..116].copy_from_slice(&self.row_index_offset.to_be_bytes());
-        header
+    /// Encodes this header into its canonical big-endian `128`-byte layout.
+    #[must_use]
+    pub fn encode(self) -> [u8; HEADER_LEN] {
+        SupplementSegmentHeaderFields {
+            network_tag: self.network_tag,
+            artifact_schema_version: self.artifact_schema_version,
+            segment_flags: self.segment_flags,
+            codec_id: self.codec_id,
+            chunk_blocks: self.chunk_blocks,
+            start_height: self.start_height,
+            block_count: self.block_count,
+            first_prev_hash_wire: self.first_prev_hash_wire,
+            last_block_hash_wire: self.last_block_hash_wire,
+            data_offset: self.data_offset,
+            chunk_index_offset: self.chunk_index_offset,
+            row_index_offset: self.row_index_offset,
+        }
+        .encode()
     }
 
-    pub(super) fn decode_unchecked(
+    /// Decodes a `128`-byte `ZSTSUP01` header and validates structural invariants
+    /// without comparing against an external identity pin.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettledSupplementSegmentError`] if magic, reserved bytes,
+    /// codec, bounds, or offsets are invalid.
+    pub fn decode_unchecked(
         bytes: &[u8; HEADER_LEN],
     ) -> Result<Self, SettledSupplementSegmentError> {
         if &bytes[..8] != SETTLED_SUPPLEMENT_SEGMENT_MAGIC {
@@ -160,6 +255,24 @@ impl SupplementSegmentHeader {
         Ok(self.block_count.div_ceil(u32::from(self.chunk_blocks)))
     }
 
+    /// Returns the numeric network tag recorded in this header.
+    #[must_use]
+    pub const fn network_tag(self) -> u32 {
+        self.network_tag
+    }
+
+    /// Returns the compact artifact schema revision recorded in this header.
+    #[must_use]
+    pub const fn artifact_schema_version(self) -> u16 {
+        self.artifact_schema_version
+    }
+
+    /// Returns the raw segment flag bits recorded in this header.
+    #[must_use]
+    pub const fn segment_flags(self) -> u16 {
+        self.segment_flags
+    }
+
     /// Returns the first block height covered by the segment.
     #[must_use]
     pub const fn start_height(self) -> BlockHeight {
@@ -176,6 +289,45 @@ impl SupplementSegmentHeader {
     #[must_use]
     pub const fn chunk_blocks(self) -> u16 {
         self.chunk_blocks
+    }
+
+    /// Returns the wire-order parent block hash before the first covered block.
+    #[must_use]
+    pub const fn first_prev_hash_wire(self) -> [u8; 32] {
+        self.first_prev_hash_wire
+    }
+
+    /// Returns the wire-order block hash of the final block in this segment.
+    #[must_use]
+    pub const fn last_block_hash_wire(self) -> [u8; 32] {
+        self.last_block_hash_wire
+    }
+
+    /// Returns the starting byte offset of the compressed chunk payload region.
+    #[must_use]
+    pub const fn data_offset(self) -> u64 {
+        self.data_offset
+    }
+
+    /// Returns the starting byte offset of the `48`-byte chunk index table.
+    #[must_use]
+    pub const fn chunk_index_offset(self) -> u64 {
+        self.chunk_index_offset
+    }
+
+    /// Returns the starting byte offset of the `80`-byte per-block row index table.
+    #[must_use]
+    pub const fn row_index_offset(self) -> u64 {
+        self.row_index_offset
+    }
+
+    /// Returns the total segment byte length implied by `row_index_offset` and `block_count`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettledSupplementSegmentError::InvalidFormat`] on arithmetic overflow.
+    pub fn total_len(self) -> Result<u64, SettledSupplementSegmentError> {
+        expected_total_file_len(self.row_index_offset, self.block_count)
     }
 
     /// Returns the byte length of the compressed chunk payload region.
@@ -223,7 +375,22 @@ impl SupplementSegmentHeader {
         Ok(ByteRange::new(self.chunk_index_offset, total_bytes))
     }
 
-    pub(super) fn matches_identity(
+    /// Returns the exact [`ByteRange`] covering the trailing `32`-byte SHA-256 digest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettledSupplementSegmentError::InvalidFormat`] on arithmetic overflow.
+    pub fn trailer_range(self) -> Result<ByteRange, SettledSupplementSegmentError> {
+        let total = self.total_len()?;
+        let offset = total.checked_sub(TRAILER_LEN as u64).ok_or_else(|| {
+            SettledSupplementSegmentError::InvalidFormat(
+                "supplement segment total length precedes trailer".to_owned(),
+            )
+        })?;
+        Ok(ByteRange::new(offset, TRAILER_LEN))
+    }
+
+    pub(crate) fn matches_identity(
         self,
         expected: &SupplementSegmentIdentity,
         file_len: u64,
@@ -303,7 +470,7 @@ fn validate_header_fields(
     Ok(())
 }
 
-pub(super) fn expected_total_file_len(
+pub(crate) fn expected_total_file_len(
     row_index_offset: u64,
     block_count: u32,
 ) -> Result<u64, SettledSupplementSegmentError> {
@@ -322,7 +489,12 @@ pub(super) fn expected_total_file_len(
         })
 }
 
-pub(super) fn max_chunk_bytes(chunk_blocks: u16) -> Result<u32, SettledSupplementSegmentError> {
+/// Returns the hard uncompressed byte ceiling for one `ZSTSUP01` chunk of `chunk_blocks` blocks.
+///
+/// # Errors
+///
+/// Returns [`SettledSupplementSegmentError::InvalidFormat`] if `chunk_blocks` is invalid.
+pub fn max_chunk_bytes(chunk_blocks: u16) -> Result<u32, SettledSupplementSegmentError> {
     if chunk_blocks == 0 || chunk_blocks > SETTLED_SUPPLEMENT_MAX_CHUNK_BLOCKS {
         return Err(SettledSupplementSegmentError::InvalidFormat(format!(
             "unsupported supplement chunk_blocks {chunk_blocks}"
@@ -335,7 +507,12 @@ pub(super) fn max_chunk_bytes(chunk_blocks: u16) -> Result<u32, SettledSupplemen
         })
 }
 
-pub(super) fn max_compressed_chunk_bytes(
+/// Returns the hard compressed byte ceiling for one `ZSTSUP01` chunk under `codec`.
+///
+/// # Errors
+///
+/// Returns [`SettledSupplementSegmentError::InvalidFormat`] on invalid bounds or overflow.
+pub fn max_compressed_chunk_bytes(
     chunk_blocks: u16,
     codec: SupplementCompressionCodec,
 ) -> Result<u32, SettledSupplementSegmentError> {
@@ -355,15 +532,21 @@ pub(super) fn max_compressed_chunk_bytes(
 
 /// Decoded `48`-byte on-disk chunk index record.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct DecodedChunkIndexEntry {
-    pub(super) data_rel_offset: u64,
-    pub(super) compressed_len: u32,
-    pub(super) uncompressed_len: u32,
-    pub(super) chunk_sha256: [u8; 32],
+pub struct DecodedChunkIndexEntry {
+    /// Starting byte offset relative to `data_offset`.
+    pub data_rel_offset: u64,
+    /// Stored chunk payload byte length.
+    pub compressed_len: u32,
+    /// Uncompressed chunk byte length.
+    pub uncompressed_len: u32,
+    /// SHA-256 digest of the stored chunk payload.
+    pub chunk_sha256: [u8; 32],
 }
 
 impl DecodedChunkIndexEntry {
-    pub(super) fn encode(self) -> [u8; CHUNK_INDEX_ENTRY_LEN] {
+    /// Encodes this record into its canonical `48`-byte big-endian layout.
+    #[must_use]
+    pub fn encode(self) -> [u8; CHUNK_INDEX_ENTRY_LEN] {
         let mut encoded = [0_u8; CHUNK_INDEX_ENTRY_LEN];
         encoded[..8].copy_from_slice(&self.data_rel_offset.to_be_bytes());
         encoded[8..12].copy_from_slice(&self.compressed_len.to_be_bytes());
@@ -372,7 +555,12 @@ impl DecodedChunkIndexEntry {
         encoded
     }
 
-    pub(super) fn decode(
+    /// Decodes a `48`-byte big-endian chunk index record.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettledSupplementSegmentError::InvalidFormat`] on truncated input.
+    pub fn decode(
         raw: &[u8; CHUNK_INDEX_ENTRY_LEN],
     ) -> Result<Self, SettledSupplementSegmentError> {
         Ok(Self {
@@ -386,17 +574,25 @@ impl DecodedChunkIndexEntry {
 
 /// Decoded `80`-byte on-disk per-block row index record.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct DecodedRowIndexEntry {
-    pub(super) block_hash_wire: [u8; 32],
-    pub(super) payload_sha256: [u8; 32],
-    pub(super) chunk_rel_offset: u32,
-    pub(super) uncompressed_len: u32,
-    pub(super) block_time: u32,
-    pub(super) row_flags: u8,
+pub struct DecodedRowIndexEntry {
+    /// Wire-order block hash.
+    pub block_hash_wire: [u8; 32],
+    /// SHA-256 digest of the uncompressed tagged block record.
+    pub payload_sha256: [u8; 32],
+    /// Byte offset of this block record inside its decompressed chunk.
+    pub chunk_rel_offset: u32,
+    /// Exact uncompressed tagged block record byte length.
+    pub uncompressed_len: u32,
+    /// Consensus block header timestamp (seconds).
+    pub block_time: u32,
+    /// Row feature/wide-fee flags (`ROW_FLAG_*`).
+    pub row_flags: u8,
 }
 
 impl DecodedRowIndexEntry {
-    pub(super) fn encode(self) -> [u8; ROW_INDEX_ENTRY_LEN] {
+    /// Encodes this record into its canonical `80`-byte big-endian layout.
+    #[must_use]
+    pub fn encode(self) -> [u8; ROW_INDEX_ENTRY_LEN] {
         let mut encoded = [0_u8; ROW_INDEX_ENTRY_LEN];
         encoded[..32].copy_from_slice(&self.block_hash_wire);
         encoded[32..64].copy_from_slice(&self.payload_sha256);
@@ -407,9 +603,13 @@ impl DecodedRowIndexEntry {
         encoded
     }
 
-    pub(super) fn decode(
-        raw: &[u8; ROW_INDEX_ENTRY_LEN],
-    ) -> Result<Self, SettledSupplementSegmentError> {
+    /// Decodes and validates an `80`-byte big-endian row index record.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettledSupplementSegmentError::InvalidFormat`] on reserved non-zero
+    /// bytes or unsupported flag bits.
+    pub fn decode(raw: &[u8; ROW_INDEX_ENTRY_LEN]) -> Result<Self, SettledSupplementSegmentError> {
         if raw[77..80] != [0_u8; 3] {
             return Err(SettledSupplementSegmentError::InvalidFormat(
                 "supplement row index entry reserved bytes are non-zero".to_owned(),
@@ -433,16 +633,23 @@ impl DecodedRowIndexEntry {
 }
 
 /// Compact chunk metadata (`56 B/chunk` = `3.5 B/block` at `chunk_blocks = 16`).
-pub(super) struct IndexedChunk {
-    pub(super) data_rel_offset: u64,
-    pub(super) compressed_len: u32,
-    pub(super) uncompressed_len: u32,
-    pub(super) chunk_sha256: [u8; 32],
-    pub(super) validation_state: AtomicU8,
+pub struct IndexedChunk {
+    /// Starting byte offset relative to `data_offset`.
+    pub data_rel_offset: u64,
+    /// Stored chunk payload byte length.
+    pub compressed_len: u32,
+    /// Uncompressed chunk byte length.
+    pub uncompressed_len: u32,
+    /// SHA-256 digest of the stored chunk payload.
+    pub chunk_sha256: [u8; 32],
+    /// Sticky atomic validation state (`VALIDATION_*`).
+    pub validation_state: AtomicU8,
 }
 
 impl IndexedChunk {
-    pub(super) fn from_entry(entry: &DecodedChunkIndexEntry) -> Self {
+    /// Constructs an unvalidated [`IndexedChunk`] from a decoded chunk index entry.
+    #[must_use]
+    pub fn from_entry(entry: &DecodedChunkIndexEntry) -> Self {
         Self {
             data_rel_offset: entry.data_rel_offset,
             compressed_len: entry.compressed_len,
@@ -452,7 +659,8 @@ impl IndexedChunk {
         }
     }
 
-    pub(super) fn mark_valid(&self) {
+    /// Transitions validation state from `UNVALIDATED` to `VALID` (preserving `INVALID`).
+    pub fn mark_valid(&self) {
         let _ = self.validation_state.compare_exchange(
             VALIDATION_UNVALIDATED,
             VALIDATION_VALID,
@@ -461,38 +669,56 @@ impl IndexedChunk {
         );
     }
 
-    pub(super) fn mark_invalid(&self) {
+    /// Latches `VALIDATION_INVALID` onto this chunk permanently.
+    pub fn mark_invalid(&self) {
         self.validation_state
             .store(VALIDATION_INVALID, Ordering::Release);
+    }
+
+    /// Reads the current atomic validation state (`VALIDATION_*`).
+    #[must_use]
+    pub fn validation_state(&self) -> u8 {
+        self.validation_state.load(Ordering::Acquire)
     }
 }
 
 /// Compact `1`-byte in-memory per-block row descriptor (`row_flags` + sticky
 /// atomic validation bits).
-pub(super) struct CompactSupplementRow(AtomicU8);
+pub struct CompactSupplementRow(AtomicU8);
 
 impl CompactSupplementRow {
-    pub(super) const fn from_entry(entry: &DecodedRowIndexEntry) -> Self {
+    /// Constructs an unvalidated [`CompactSupplementRow`] from a decoded row index entry.
+    #[must_use]
+    pub const fn from_entry(entry: &DecodedRowIndexEntry) -> Self {
         Self(AtomicU8::new(entry.row_flags & ROW_KNOWN_FLAGS))
     }
 
-    pub(super) fn row_flags(&self) -> u8 {
+    /// Returns the `ROW_FLAG_*` bits stored for this block.
+    #[must_use]
+    pub fn row_flags(&self) -> u8 {
         self.0.load(Ordering::Acquire) & ROW_KNOWN_FLAGS
     }
 
-    pub(super) fn validation_state(&self) -> u8 {
+    /// Reads the current sticky validation state (`VALIDATION_*`).
+    #[must_use]
+    pub fn validation_state(&self) -> u8 {
         (self.0.load(Ordering::Acquire) & VALIDATION_MASK) >> VALIDATION_SHIFT
     }
 
-    pub(super) fn has_transparent(&self) -> bool {
+    /// Returns `true` when Tag 1 recorded transparent data or fee metadata for this block.
+    #[must_use]
+    pub fn has_transparent(&self) -> bool {
         (self.row_flags() & ROW_FLAG_HAS_TRANSPARENT) != 0
     }
 
-    pub(super) fn has_wide_fee(&self) -> bool {
+    /// Returns `true` when any transaction fee in this block exceeded `u32::MAX`.
+    #[must_use]
+    pub fn has_wide_fee(&self) -> bool {
         (self.row_flags() & ROW_FLAG_HAS_WIDE_FEE) != 0
     }
 
-    pub(super) fn mark_valid(&self) {
+    /// Transitions validation state from `UNVALIDATED` to `VALID` (preserving `INVALID`).
+    pub fn mark_valid(&self) {
         let mut current = self.0.load(Ordering::Acquire);
         loop {
             if ((current & VALIDATION_MASK) >> VALIDATION_SHIFT) != VALIDATION_UNVALIDATED {
@@ -509,7 +735,8 @@ impl CompactSupplementRow {
         }
     }
 
-    pub(super) fn mark_invalid(&self) {
+    /// Latches `VALIDATION_INVALID` onto this row permanently.
+    pub fn mark_invalid(&self) {
         let mut current = self.0.load(Ordering::Acquire);
         loop {
             let next = (current & !VALIDATION_MASK) | (VALIDATION_INVALID << VALIDATION_SHIFT);
@@ -527,7 +754,13 @@ impl CompactSupplementRow {
     }
 }
 
-pub(super) fn check_contiguous_block(
+/// Validates that `block` contiguously extends `prior` inside `expected`.
+///
+/// # Errors
+///
+/// Returns [`SettledSupplementSegmentError::ChainLinkage`] on non-contiguous
+/// heights or mismatched terminal block hash.
+pub fn check_contiguous_block(
     expected: &SupplementSegmentIdentity,
     block: BlockId,
     prior: Option<BlockId>,
@@ -548,7 +781,13 @@ pub(super) fn check_contiguous_block(
     Ok(())
 }
 
-pub(super) fn validate_block_payload_limit(
+/// Validates that one uncompressed block supplement record fits inside
+/// [`SETTLED_SUPPLEMENT_SEGMENT_MAX_BLOCK_BYTES`].
+///
+/// # Errors
+///
+/// Returns [`SettledSupplementSegmentError::PayloadLimitExceeded`] if `payload_len` exceeds the bound.
+pub fn validate_block_payload_limit(
     height: BlockHeight,
     payload_len: usize,
 ) -> Result<(), SettledSupplementSegmentError> {
@@ -562,28 +801,28 @@ pub(super) fn validate_block_payload_limit(
     Ok(())
 }
 
-pub(super) fn read_u16_be(slice: &[u8]) -> Result<u16, SettledSupplementSegmentError> {
+pub(crate) fn read_u16_be(slice: &[u8]) -> Result<u16, SettledSupplementSegmentError> {
     let bytes: [u8; 2] = slice.try_into().map_err(|_| {
         SettledSupplementSegmentError::InvalidFormat("truncated u16 field".to_owned())
     })?;
     Ok(u16::from_be_bytes(bytes))
 }
 
-pub(super) fn read_u32_be(slice: &[u8]) -> Result<u32, SettledSupplementSegmentError> {
+pub(crate) fn read_u32_be(slice: &[u8]) -> Result<u32, SettledSupplementSegmentError> {
     let bytes: [u8; 4] = slice.try_into().map_err(|_| {
         SettledSupplementSegmentError::InvalidFormat("truncated u32 field".to_owned())
     })?;
     Ok(u32::from_be_bytes(bytes))
 }
 
-pub(super) fn read_u64_be(slice: &[u8]) -> Result<u64, SettledSupplementSegmentError> {
+pub(crate) fn read_u64_be(slice: &[u8]) -> Result<u64, SettledSupplementSegmentError> {
     let bytes: [u8; 8] = slice.try_into().map_err(|_| {
         SettledSupplementSegmentError::InvalidFormat("truncated u64 field".to_owned())
     })?;
     Ok(u64::from_be_bytes(bytes))
 }
 
-pub(super) fn read_hash32(slice: &[u8]) -> Result<[u8; 32], SettledSupplementSegmentError> {
+pub(crate) fn read_hash32(slice: &[u8]) -> Result<[u8; 32], SettledSupplementSegmentError> {
     slice.try_into().map_err(|_| {
         SettledSupplementSegmentError::InvalidFormat("truncated 32-byte hash field".to_owned())
     })

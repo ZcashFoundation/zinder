@@ -1067,6 +1067,10 @@ fn predicted_shielded_segment_bytes(block_count: u64, slab_bytes: u64) -> u64 {
     fixed.saturating_add(slab_bytes).saturating_add(row_bytes)
 }
 
+#[allow(
+    clippy::wildcard_enum_match_arm,
+    reason = "SupplementCompressionCodec is #[non_exhaustive] across crate boundaries."
+)]
 fn predicted_supplement_segment_bytes(
     block_count: u64,
     uncompressed_bytes: u64,
@@ -1075,7 +1079,7 @@ fn predicted_supplement_segment_bytes(
     let chunks = block_count.div_ceil(u64::from(options.chunk_blocks));
     let payload_bound = match options.codec {
         SupplementCompressionCodec::None => uncompressed_bytes,
-        SupplementCompressionCodec::Zstd => uncompressed_bytes
+        SupplementCompressionCodec::Zstd | _ => uncompressed_bytes
             .saturating_add(uncompressed_bytes >> 8)
             .saturating_add(
                 chunks.saturating_mul(u64::try_from(ZSTD_BOUND_PER_FRAME_HEADROOM).unwrap_or(64)),
@@ -1478,9 +1482,13 @@ fn encode_spool_record(
     let (encoded_raw_block, raw_frame_bytes, raw_tx_entries) = match &block.raw_block {
         Some(raw) if config.modules.raw_bodies => {
             let raw_len = raw.raw_block_bytes.len();
+            #[allow(
+                clippy::wildcard_enum_match_arm,
+                reason = "RawBlockCodec is #[non_exhaustive] across crate boundaries."
+            )]
             let stored_bound = match config.raw_block_codec {
                 RawBlockCodec::None => raw_len,
-                RawBlockCodec::Zstd => raw_len
+                RawBlockCodec::Zstd | _ => raw_len
                     .saturating_add(raw_len >> 8)
                     .saturating_add(ZSTD_BOUND_PER_FRAME_HEADROOM)
                     .min(MAX_RAW_COMPRESSED_PAYLOAD_BYTES),

@@ -108,6 +108,12 @@ jobs:
       - name: Check hermetic protobuf consumer build
         run: cargo check --locked -p zinder-proto
 
+      - name: Check portable wasm32-unknown-unknown crates
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo check --locked -p zinder-proto -p zinder-segments --no-default-features --target wasm32-unknown-unknown
+          cargo test --locked -p zinder-proto -p zinder-segments --no-default-features
+
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
@@ -797,7 +803,7 @@ jobs:
             --file crates/zinder-source/src/source_block.rs \
             --file crates/zinder-source/src/source_transaction.rs \
             --file crates/zinder-store/src/canonical_store/encoded_compact_range.rs \
-            --file crates/zinder-store/src/settled_shielded_segment/wire_projection.rs \
+            --file crates/zinder-segments/src/shielded/wire_projection.rs \
             --file services/zinder-ingest/src/artifact_builder.rs \
             --file crates/zinder-rocksdb-bulk-load/src/bulk_load/variable_value_sort.rs \
             --file crates/zinder-wallet-rocksdb/src/accumulator_hashing.rs \

@@ -2,34 +2,49 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use zinder_core::{BlockHeight, BlockId, wire::encode_internal_block_hash};
+use zinder_core::{BlockHeight, BlockId, Network, wire::encode_internal_block_hash};
 
-use crate::positional_source::ByteRange;
+use crate::ByteRange;
 
 use super::{
     RawBlockCodec, RawBlockSegmentIdentity, SETTLED_RAW_BLOCK_SEGMENT_MAGIC,
     SETTLED_RAW_BLOCK_SEGMENT_MAX_BLOCK_BYTES, SettledRawBlockSegmentError,
 };
 
-pub(crate) const HEADER_LEN: usize = 128;
-pub(crate) const FRAME_PREFIX_LEN: usize = 4;
-pub(super) const FRAME_PREFIX_U32: u32 = 4;
-pub(crate) const TX_SLICE_ENTRY_LEN: usize = 40;
-pub(crate) const ROW_INDEX_ENTRY_LEN: usize = 128;
-pub(crate) const TRAILER_LEN: usize = 32;
-pub(crate) const MAX_SLAB_BYTES: u64 = u32::MAX as u64;
+/// Fixed byte length of the `ZSBLKB01` segment header (`128` bytes).
+pub const HEADER_LEN: usize = 128;
+/// Fixed byte length of each `Slab 0` length prefix (`4` bytes).
+pub const FRAME_PREFIX_LEN: usize = 4;
+/// `u32` form of [`FRAME_PREFIX_LEN`].
+pub const FRAME_PREFIX_U32: u32 = 4;
+/// Fixed byte length of one transaction slice record (`40` bytes).
+pub const TX_SLICE_ENTRY_LEN: usize = 40;
+/// Fixed byte length of one on-disk block row index record (`128` bytes).
+pub const ROW_INDEX_ENTRY_LEN: usize = 128;
+/// Fixed byte length of the trailing whole-segment SHA-256 digest (`32` bytes).
+pub const TRAILER_LEN: usize = 32;
+/// Maximum `Slab 0` span supported by `u32` slab offsets (`u32::MAX`).
+pub const MAX_SLAB_BYTES: u64 = u32::MAX as u64;
 /// Default sealed raw-block segment `Slab 0` byte cap (`256 MiB`) matching `PostgreSQL` `BYTEA` bounds.
 pub const DEFAULT_MAX_SLAB_BYTES: u64 = 256 * 1024 * 1024;
-pub(super) const MAX_SEGMENT_BLOCKS: u32 = 1_048_576;
-pub(super) const MIN_FRAME_BYTES: u64 = FRAME_PREFIX_LEN as u64 + 1;
-pub(super) const MAX_TX_ENTRIES_PER_BLOCK: u64 = 262_144;
-pub(crate) const MAX_SEGMENT_TX_ENTRIES: usize = 8_388_608;
-pub(super) const ROW_INDEX_PAGE_ROWS: usize = 64;
-pub(super) const TX_TABLE_PAGE_ENTRIES: usize = 256;
-pub(super) const STAGING_CHUNK: usize = 256 * 1024;
-pub(super) const ZSTD_COMPRESSION_LEVEL: i32 = 3;
+/// Maximum contiguous blocks stored in one `ZSBLKB01` segment.
+pub const MAX_SEGMENT_BLOCKS: u32 = 1_048_576;
+/// Minimum possible `Slab 0` frame length (prefix + 1 payload byte).
+pub const MIN_FRAME_BYTES: u64 = FRAME_PREFIX_LEN as u64 + 1;
+/// Hard per-block transaction slice entry bound.
+pub const MAX_TX_ENTRIES_PER_BLOCK: u64 = 262_144;
+/// Hard per-segment transaction slice entry bound.
+pub const MAX_SEGMENT_TX_ENTRIES: usize = 8_388_608;
+/// Number of `128`-byte row index entries covered per portable SHA-256 page digest.
+pub const ROW_INDEX_PAGE_ROWS: usize = 64;
+/// Number of `40`-byte tx-table entries covered per portable SHA-256 page digest.
+pub const TX_TABLE_PAGE_ENTRIES: usize = 256;
+/// Staging/verification read batch size (`256 KiB`).
+pub const STAGING_CHUNK: usize = 256 * 1024;
+/// Default `Zstd` compression level applied to `ZSBLKB01` block frames.
+pub const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 /// Worst-case `Zstd` compressed frame payload upper bound for one `16 MiB` block.
-pub(crate) const MAX_COMPRESSED_PAYLOAD_BYTES: usize =
+pub const MAX_COMPRESSED_PAYLOAD_BYTES: usize =
     SETTLED_RAW_BLOCK_SEGMENT_MAX_BLOCK_BYTES + 128 * 1024;
 
 const _: () = assert!(FRAME_PREFIX_LEN == FRAME_PREFIX_U32 as usize);
@@ -37,26 +52,98 @@ const _: () = assert!(TX_SLICE_ENTRY_LEN == 40);
 const _: () = assert!(ROW_INDEX_ENTRY_LEN == 128);
 const _: () = assert!(std::mem::size_of::<CompactRawBlockRow>() == 20);
 
-pub(super) const VALIDATION_UNVALIDATED: u8 = 0;
-pub(super) const VALIDATION_VALID: u8 = 1;
-pub(super) const VALIDATION_INVALID: u8 = 2;
+/// Sticky row validation state: unvalidated on read (`0`).
+pub const VALIDATION_UNVALIDATED: u8 = 0;
+/// Sticky row validation state: verified on read (`1`).
+pub const VALIDATION_VALID: u8 = 1;
+/// Sticky row validation state: integrity failure latched (`2`).
+pub const VALIDATION_INVALID: u8 = 2;
+
+/// Parameters for constructing a [`RawBlockSegmentHeader`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RawBlockSegmentHeaderFields {
+    /// Numeric network identifier (`Network::id()`).
+    pub network_tag: u32,
+    /// Header segment flags (must be `0`).
+    pub segment_flags: u16,
+    /// Numeric compression codec identifier (`RawBlockCodec::id()`).
+    pub codec_id: u16,
+    /// First block height covered by the segment.
+    pub start_height: u32,
+    /// Contiguous block count covered by the segment.
+    pub block_count: u32,
+    /// Wire-order parent block hash before `start_height`.
+    pub first_prev_hash_wire: [u8; 32],
+    /// Wire-order hash of the last covered block.
+    pub last_block_hash_wire: [u8; 32],
+    /// Starting byte offset of `Slab 0` (`128`).
+    pub slab_offset: u64,
+    /// Starting byte offset of the flat `40`-byte transaction slice table.
+    pub tx_table_offset: u64,
+    /// Starting byte offset of the `128`-byte per-block row index table.
+    pub row_index_offset: u64,
+}
+
+impl RawBlockSegmentHeaderFields {
+    /// Encodes raw header fields into the `128`-byte `ZSBLKB01` layout without
+    /// enforcing semantic invariants (useful for building forged-header test fixtures).
+    #[must_use]
+    pub fn encode(self) -> [u8; HEADER_LEN] {
+        let mut header = [0_u8; HEADER_LEN];
+        header[..8].copy_from_slice(SETTLED_RAW_BLOCK_SEGMENT_MAGIC);
+        header[8..12].copy_from_slice(&self.network_tag.to_be_bytes());
+        header[12..14].copy_from_slice(&self.segment_flags.to_be_bytes());
+        header[14..16].copy_from_slice(&self.codec_id.to_be_bytes());
+        header[16..20].copy_from_slice(&self.start_height.to_be_bytes());
+        header[20..24].copy_from_slice(&self.block_count.to_be_bytes());
+        header[24..56].copy_from_slice(&self.first_prev_hash_wire);
+        header[56..88].copy_from_slice(&self.last_block_hash_wire);
+        header[88..96].copy_from_slice(&self.slab_offset.to_be_bytes());
+        header[96..104].copy_from_slice(&self.tx_table_offset.to_be_bytes());
+        header[104..112].copy_from_slice(&self.row_index_offset.to_be_bytes());
+        header
+    }
+}
 
 /// Fixed 128-byte header of one `ZSBLKB01` segment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RawBlockSegmentHeader {
-    pub(super) network_tag: u32,
-    pub(super) segment_flags: u16,
-    pub(super) codec_id: u16,
-    pub(super) start_height: u32,
-    pub(super) block_count: u32,
-    pub(super) first_prev_hash_wire: [u8; 32],
-    pub(super) last_block_hash_wire: [u8; 32],
-    pub(super) slab_offset: u64,
-    pub(super) tx_table_offset: u64,
-    pub(super) row_index_offset: u64,
+    pub(crate) network_tag: u32,
+    pub(crate) segment_flags: u16,
+    pub(crate) codec_id: u16,
+    pub(crate) start_height: u32,
+    pub(crate) block_count: u32,
+    pub(crate) first_prev_hash_wire: [u8; 32],
+    pub(crate) last_block_hash_wire: [u8; 32],
+    pub(crate) slab_offset: u64,
+    pub(crate) tx_table_offset: u64,
+    pub(crate) row_index_offset: u64,
 }
 
 impl RawBlockSegmentHeader {
+    /// Builds and validates a [`RawBlockSegmentHeader`] from explicit fields.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettledRawBlockSegmentError::InvalidFormat`] on unknown network,
+    /// flags, codec, or inconsistent bounds/offsets.
+    pub fn new(fields: RawBlockSegmentHeaderFields) -> Result<Self, SettledRawBlockSegmentError> {
+        let header = Self {
+            network_tag: fields.network_tag,
+            segment_flags: fields.segment_flags,
+            codec_id: fields.codec_id,
+            start_height: fields.start_height,
+            block_count: fields.block_count,
+            first_prev_hash_wire: fields.first_prev_hash_wire,
+            last_block_hash_wire: fields.last_block_hash_wire,
+            slab_offset: fields.slab_offset,
+            tx_table_offset: fields.tx_table_offset,
+            row_index_offset: fields.row_index_offset,
+        };
+        validate_header_fields(&header)?;
+        Ok(header)
+    }
+
     /// Decodes a `128`-byte `ZSBLKB01` header and validates it against
     /// `expected` and `total_len`.
     ///
@@ -74,25 +161,32 @@ impl RawBlockSegmentHeader {
         Ok(header)
     }
 
-    pub(super) fn encode(self) -> [u8; HEADER_LEN] {
-        let mut header = [0_u8; HEADER_LEN];
-        header[..8].copy_from_slice(SETTLED_RAW_BLOCK_SEGMENT_MAGIC);
-        header[8..12].copy_from_slice(&self.network_tag.to_be_bytes());
-        header[12..14].copy_from_slice(&self.segment_flags.to_be_bytes());
-        header[14..16].copy_from_slice(&self.codec_id.to_be_bytes());
-        header[16..20].copy_from_slice(&self.start_height.to_be_bytes());
-        header[20..24].copy_from_slice(&self.block_count.to_be_bytes());
-        header[24..56].copy_from_slice(&self.first_prev_hash_wire);
-        header[56..88].copy_from_slice(&self.last_block_hash_wire);
-        header[88..96].copy_from_slice(&self.slab_offset.to_be_bytes());
-        header[96..104].copy_from_slice(&self.tx_table_offset.to_be_bytes());
-        header[104..112].copy_from_slice(&self.row_index_offset.to_be_bytes());
-        header
+    /// Encodes this header into its canonical big-endian `128`-byte layout.
+    #[must_use]
+    pub fn encode(self) -> [u8; HEADER_LEN] {
+        RawBlockSegmentHeaderFields {
+            network_tag: self.network_tag,
+            segment_flags: self.segment_flags,
+            codec_id: self.codec_id,
+            start_height: self.start_height,
+            block_count: self.block_count,
+            first_prev_hash_wire: self.first_prev_hash_wire,
+            last_block_hash_wire: self.last_block_hash_wire,
+            slab_offset: self.slab_offset,
+            tx_table_offset: self.tx_table_offset,
+            row_index_offset: self.row_index_offset,
+        }
+        .encode()
     }
 
-    pub(super) fn decode_unchecked(
-        bytes: &[u8; HEADER_LEN],
-    ) -> Result<Self, SettledRawBlockSegmentError> {
+    /// Decodes a `128`-byte `ZSBLKB01` header and validates structural invariants
+    /// without checking against an external identity pin.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettledRawBlockSegmentError::InvalidFormat`] on magic, flags,
+    /// reserved bytes, codec, bounds, or layout violations.
+    pub fn decode_unchecked(bytes: &[u8; HEADER_LEN]) -> Result<Self, SettledRawBlockSegmentError> {
         if &bytes[..8] != SETTLED_RAW_BLOCK_SEGMENT_MAGIC {
             return Err(SettledRawBlockSegmentError::InvalidFormat(
                 "raw block segment magic mismatch".to_owned(),
@@ -133,6 +227,18 @@ impl RawBlockSegmentHeader {
         })
     }
 
+    /// Returns the numeric network tag recorded in this header.
+    #[must_use]
+    pub const fn network_tag(self) -> u32 {
+        self.network_tag
+    }
+
+    /// Returns the raw segment flag bits recorded in this header.
+    #[must_use]
+    pub const fn segment_flags(self) -> u16 {
+        self.segment_flags
+    }
+
     /// Returns the first block height covered by this segment.
     #[must_use]
     pub const fn start_height(self) -> BlockHeight {
@@ -143,6 +249,18 @@ impl RawBlockSegmentHeader {
     #[must_use]
     pub const fn block_count(self) -> u32 {
         self.block_count
+    }
+
+    /// Returns the wire-order parent block hash before the first covered block.
+    #[must_use]
+    pub const fn first_prev_hash_wire(self) -> [u8; 32] {
+        self.first_prev_hash_wire
+    }
+
+    /// Returns the wire-order block hash of the final block in this segment.
+    #[must_use]
+    pub const fn last_block_hash_wire(self) -> [u8; 32] {
+        self.last_block_hash_wire
     }
 
     /// Returns the starting byte offset of `Slab 0`.
@@ -161,6 +279,15 @@ impl RawBlockSegmentHeader {
     #[must_use]
     pub const fn row_index_offset(self) -> u64 {
         self.row_index_offset
+    }
+
+    /// Returns the total segment byte length implied by `row_index_offset` and `block_count`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettledRawBlockSegmentError::InvalidFormat`] on arithmetic overflow.
+    pub fn total_len(self) -> Result<u64, SettledRawBlockSegmentError> {
+        expected_total_file_len(self.row_index_offset, self.block_count)
     }
 
     /// Returns the byte length of `Slab 0`.
@@ -252,7 +379,7 @@ impl RawBlockSegmentHeader {
     /// # Errors
     ///
     /// Returns [`SettledRawBlockSegmentError::InvalidFormat`] on size overflow.
-    pub(super) fn trailer_range(self) -> Result<ByteRange, SettledRawBlockSegmentError> {
+    pub fn trailer_range(self) -> Result<ByteRange, SettledRawBlockSegmentError> {
         let total_len = expected_total_file_len(self.row_index_offset, self.block_count)?;
         let trailer_offset = total_len.checked_sub(TRAILER_LEN as u64).ok_or_else(|| {
             SettledRawBlockSegmentError::InvalidFormat(
@@ -262,7 +389,7 @@ impl RawBlockSegmentHeader {
         Ok(ByteRange::new(trailer_offset, TRAILER_LEN))
     }
 
-    pub(super) fn matches_identity(
+    pub(crate) fn matches_identity(
         self,
         expected: &RawBlockSegmentIdentity,
         file_len: u64,
@@ -291,6 +418,12 @@ impl RawBlockSegmentHeader {
 fn validate_header_fields(
     header: &RawBlockSegmentHeader,
 ) -> Result<(), SettledRawBlockSegmentError> {
+    if Network::from_id(header.network_tag).is_none() {
+        return Err(SettledRawBlockSegmentError::InvalidFormat(format!(
+            "unknown network tag {}",
+            header.network_tag
+        )));
+    }
     if header.segment_flags != 0 {
         return Err(SettledRawBlockSegmentError::InvalidFormat(format!(
             "unsupported raw block segment flags {:#06x}",
@@ -318,10 +451,11 @@ fn validate_header_fields(
         )));
     }
     header.tx_entry_count()?;
+    expected_total_file_len(header.row_index_offset, header.block_count)?;
     Ok(())
 }
 
-pub(super) fn expected_total_file_len(
+pub(crate) fn expected_total_file_len(
     row_index_offset: u64,
     block_count: u32,
 ) -> Result<u64, SettledRawBlockSegmentError> {
@@ -338,7 +472,9 @@ pub(super) fn expected_total_file_len(
         })
 }
 
-pub(super) fn max_tx_entries_for_blocks(block_count: u32) -> usize {
+/// Computes the capped per-segment transaction slice table entry limit for `block_count`.
+#[must_use]
+pub fn max_tx_entries_for_blocks(block_count: u32) -> usize {
     let block_count_u64 = u64::from(block_count);
     let scaled = block_count_u64.saturating_mul(MAX_TX_ENTRIES_PER_BLOCK);
     let bounded = scaled.min(MAX_SEGMENT_TX_ENTRIES as u64);
@@ -347,14 +483,19 @@ pub(super) fn max_tx_entries_for_blocks(block_count: u32) -> usize {
 
 /// Decoded 40-byte transaction slice record in the flat transaction table.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct TxSliceEntry {
-    pub(super) offset: u32,
-    pub(super) len: u32,
-    pub(super) sha256: [u8; 32],
+pub struct TxSliceEntry {
+    /// Zero-based byte offset inside the uncompressed block.
+    pub offset: u32,
+    /// Serialized transaction byte length.
+    pub len: u32,
+    /// SHA-256 digest of the serialized transaction bytes.
+    pub sha256: [u8; 32],
 }
 
 impl TxSliceEntry {
-    pub(super) fn encode(self) -> [u8; TX_SLICE_ENTRY_LEN] {
+    /// Encodes this record into its canonical `40`-byte big-endian layout.
+    #[must_use]
+    pub fn encode(self) -> [u8; TX_SLICE_ENTRY_LEN] {
         let mut encoded = [0_u8; TX_SLICE_ENTRY_LEN];
         encoded[..4].copy_from_slice(&self.offset.to_be_bytes());
         encoded[4..8].copy_from_slice(&self.len.to_be_bytes());
@@ -362,9 +503,12 @@ impl TxSliceEntry {
         encoded
     }
 
-    pub(super) fn decode(
-        raw: &[u8; TX_SLICE_ENTRY_LEN],
-    ) -> Result<Self, SettledRawBlockSegmentError> {
+    /// Decodes a `40`-byte big-endian transaction slice entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettledRawBlockSegmentError::InvalidFormat`] on truncated input.
+    pub fn decode(raw: &[u8; TX_SLICE_ENTRY_LEN]) -> Result<Self, SettledRawBlockSegmentError> {
         Ok(Self {
             offset: read_u32_be(&raw[..4])?,
             len: read_u32_be(&raw[4..8])?,
@@ -375,18 +519,27 @@ impl TxSliceEntry {
 
 /// Decoded 128-byte on-disk row index record for one block.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct DecodedRowIndexEntry {
-    pub(super) block_hash_wire: [u8; 32],
-    pub(super) payload_sha256: [u8; 32],
-    pub(super) uncompressed_sha256: [u8; 32],
-    pub(super) slab_rel_offset: u32,
-    pub(super) uncompressed_len: u32,
-    pub(super) tx_start_index: u32,
-    pub(super) tx_count: u32,
+pub struct DecodedRowIndexEntry {
+    /// Wire-order block hash.
+    pub block_hash_wire: [u8; 32],
+    /// SHA-256 digest of the stored `Slab 0` payload (excluding 4-byte length prefix).
+    pub payload_sha256: [u8; 32],
+    /// SHA-256 digest of the uncompressed consensus block bytes.
+    pub uncompressed_sha256: [u8; 32],
+    /// Byte offset of the block's `Slab 0` frame relative to `slab_offset`.
+    pub slab_rel_offset: u32,
+    /// Uncompressed consensus block byte length.
+    pub uncompressed_len: u32,
+    /// Starting index inside the flat transaction slice table.
+    pub tx_start_index: u32,
+    /// Number of transactions inside this block.
+    pub tx_count: u32,
 }
 
 impl DecodedRowIndexEntry {
-    pub(super) fn encode(self) -> [u8; ROW_INDEX_ENTRY_LEN] {
+    /// Encodes this record into its canonical `128`-byte big-endian layout.
+    #[must_use]
+    pub fn encode(self) -> [u8; ROW_INDEX_ENTRY_LEN] {
         let mut encoded = [0_u8; ROW_INDEX_ENTRY_LEN];
         encoded[..32].copy_from_slice(&self.block_hash_wire);
         encoded[32..64].copy_from_slice(&self.payload_sha256);
@@ -398,9 +551,12 @@ impl DecodedRowIndexEntry {
         encoded
     }
 
-    pub(super) fn decode(
-        raw: &[u8; ROW_INDEX_ENTRY_LEN],
-    ) -> Result<Self, SettledRawBlockSegmentError> {
+    /// Decodes a `128`-byte big-endian row index entry and checks reserved zero padding.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettledRawBlockSegmentError::InvalidFormat`] on non-zero reserved bytes.
+    pub fn decode(raw: &[u8; ROW_INDEX_ENTRY_LEN]) -> Result<Self, SettledRawBlockSegmentError> {
         if raw[112..ROW_INDEX_ENTRY_LEN] != [0_u8; 16] {
             return Err(SettledRawBlockSegmentError::InvalidFormat(
                 "row index entry reserved bytes are non-zero".to_owned(),
@@ -419,18 +575,25 @@ impl DecodedRowIndexEntry {
 }
 
 /// Compact `20`-byte in-memory per-block descriptor retained by
-/// [`super::SettledRawBlockSegmentIndex`], avoiding full digest and `Vec<TxSliceEntry>` RAM residency.
+/// [`super::SettledRawBlockSegmentIndex`].
 #[derive(Debug)]
-pub(super) struct CompactRawBlockRow {
-    pub(super) slab_rel_offset: u32,
-    pub(super) uncompressed_len: u32,
-    pub(super) tx_start_index: u32,
-    pub(super) tx_count: u32,
-    pub(super) validation_state: AtomicU8,
+pub struct CompactRawBlockRow {
+    /// Byte offset of the block's `Slab 0` frame relative to `slab_offset`.
+    pub slab_rel_offset: u32,
+    /// Uncompressed consensus block byte length.
+    pub uncompressed_len: u32,
+    /// Starting index inside the flat transaction slice table.
+    pub tx_start_index: u32,
+    /// Number of transactions inside this block.
+    pub tx_count: u32,
+    /// Sticky atomic validation state (`VALIDATION_*`).
+    pub validation_state: AtomicU8,
 }
 
 impl CompactRawBlockRow {
-    pub(super) const fn from_entry(entry: &DecodedRowIndexEntry) -> Self {
+    /// Constructs an unvalidated [`CompactRawBlockRow`] from a decoded row index entry.
+    #[must_use]
+    pub const fn from_entry(entry: &DecodedRowIndexEntry) -> Self {
         Self {
             slab_rel_offset: entry.slab_rel_offset,
             uncompressed_len: entry.uncompressed_len,
@@ -440,11 +603,14 @@ impl CompactRawBlockRow {
         }
     }
 
-    pub(super) fn validation_state(&self) -> u8 {
+    /// Reads the current sticky validation state (`VALIDATION_*`).
+    #[must_use]
+    pub fn validation_state(&self) -> u8 {
         self.validation_state.load(Ordering::Acquire)
     }
 
-    pub(super) fn mark_valid(&self) {
+    /// Transitions validation state from `UNVALIDATED` to `VALID` (preserving `INVALID`).
+    pub fn mark_valid(&self) {
         let _ = self.validation_state.compare_exchange(
             VALIDATION_UNVALIDATED,
             VALIDATION_VALID,
@@ -453,20 +619,29 @@ impl CompactRawBlockRow {
         );
     }
 
-    pub(super) fn mark_invalid(&self) {
+    /// Latches `VALIDATION_INVALID` onto this row permanently.
+    pub fn mark_invalid(&self) {
         self.validation_state
             .store(VALIDATION_INVALID, Ordering::Release);
     }
 }
 
-pub(super) const fn max_stored_payload_bytes(codec: RawBlockCodec) -> usize {
+/// Returns the maximum stored `Slab 0` payload length permitted for `codec`.
+#[must_use]
+pub const fn max_stored_payload_bytes(codec: RawBlockCodec) -> usize {
     match codec {
         RawBlockCodec::None => SETTLED_RAW_BLOCK_SEGMENT_MAX_BLOCK_BYTES,
         RawBlockCodec::Zstd => MAX_COMPRESSED_PAYLOAD_BYTES,
     }
 }
 
-pub(super) fn encode_frame_prefix(
+/// Encodes a `4`-byte big-endian `Slab 0` frame length prefix for `codec`.
+///
+/// # Errors
+///
+/// Returns [`SettledRawBlockSegmentError::InvalidFormat`] if `payload_len` is `0`
+/// or exceeds [`max_stored_payload_bytes`].
+pub fn encode_frame_prefix(
     payload_len: usize,
     codec: RawBlockCodec,
 ) -> Result<[u8; FRAME_PREFIX_LEN], SettledRawBlockSegmentError> {
@@ -482,7 +657,13 @@ pub(super) fn encode_frame_prefix(
     Ok(len_u32.to_be_bytes())
 }
 
-pub(super) fn decode_frame_prefix(
+/// Decodes and validates a `4`-byte big-endian `Slab 0` frame length prefix for `codec`.
+///
+/// # Errors
+///
+/// Returns [`SettledRawBlockSegmentError::InvalidFormat`] on truncated prefix or
+/// out-of-bounds payload length.
+pub fn decode_frame_prefix(
     raw: &[u8],
     codec: RawBlockCodec,
 ) -> Result<usize, SettledRawBlockSegmentError> {
@@ -508,7 +689,13 @@ pub(super) fn decode_frame_prefix(
     Ok(payload_len)
 }
 
-pub(super) fn check_contiguous_block(
+/// Validates that `block` contiguously extends `prior` inside `expected`.
+///
+/// # Errors
+///
+/// Returns [`SettledRawBlockSegmentError::ChainLinkage`] on non-contiguous heights
+/// or mismatched terminal block hash.
+pub fn check_contiguous_block(
     expected: &RawBlockSegmentIdentity,
     block: BlockId,
     prior: Option<BlockId>,
@@ -529,7 +716,13 @@ pub(super) fn check_contiguous_block(
     Ok(())
 }
 
-pub(super) fn compact_frame_span(
+/// Returns `(slab_rel_offset, frame_len)` for segment-local `row_idx`.
+///
+/// # Errors
+///
+/// Returns [`SettledRawBlockSegmentError::InvalidFormat`] on out-of-bounds
+/// `row_idx`, non-ascending slab offsets, or a frame shorter than the 4-byte prefix.
+pub fn compact_frame_span(
     rows: &[CompactRawBlockRow],
     slab_len: u32,
     row_idx: usize,
@@ -554,28 +747,28 @@ pub(super) fn compact_frame_span(
     Ok((start, len))
 }
 
-pub(super) fn read_u16_be(slice: &[u8]) -> Result<u16, SettledRawBlockSegmentError> {
+pub(crate) fn read_u16_be(slice: &[u8]) -> Result<u16, SettledRawBlockSegmentError> {
     let bytes: [u8; 2] = slice.try_into().map_err(|_| {
         SettledRawBlockSegmentError::InvalidFormat("truncated u16 field".to_owned())
     })?;
     Ok(u16::from_be_bytes(bytes))
 }
 
-pub(super) fn read_u32_be(slice: &[u8]) -> Result<u32, SettledRawBlockSegmentError> {
+pub(crate) fn read_u32_be(slice: &[u8]) -> Result<u32, SettledRawBlockSegmentError> {
     let bytes: [u8; 4] = slice.try_into().map_err(|_| {
         SettledRawBlockSegmentError::InvalidFormat("truncated u32 field".to_owned())
     })?;
     Ok(u32::from_be_bytes(bytes))
 }
 
-pub(super) fn read_u64_be(slice: &[u8]) -> Result<u64, SettledRawBlockSegmentError> {
+pub(crate) fn read_u64_be(slice: &[u8]) -> Result<u64, SettledRawBlockSegmentError> {
     let bytes: [u8; 8] = slice.try_into().map_err(|_| {
         SettledRawBlockSegmentError::InvalidFormat("truncated u64 field".to_owned())
     })?;
     Ok(u64::from_be_bytes(bytes))
 }
 
-pub(super) fn read_hash32(slice: &[u8]) -> Result<[u8; 32], SettledRawBlockSegmentError> {
+pub(crate) fn read_hash32(slice: &[u8]) -> Result<[u8; 32], SettledRawBlockSegmentError> {
     slice.try_into().map_err(|_| {
         SettledRawBlockSegmentError::InvalidFormat("truncated 32-byte hash field".to_owned())
     })

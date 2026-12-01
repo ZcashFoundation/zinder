@@ -3,7 +3,7 @@
 //! Every Zinder gRPC failure carries a stable [`ErrorReason`] as
 //! `google.rpc.ErrorInfo{domain = "zinder.dev", reason = NAME}`. This module
 //! owns the one table that maps each [`ErrorReason`] to its canonical gRPC
-//! [`Code`] and retry disposition, and the one [`status_with_reason`]
+//! `Code` and retry disposition, and the one `status_with_reason`
 //! constructor every surface calls to build a `Status`. Boundary error enums
 //! (`QueryError`, `StoreError`, `ExplorerError`) keep a `fn error_reason(&self)
 //! -> ErrorReason` next to their own definition and route their `Status`
@@ -17,7 +17,9 @@
 //!
 //! See [`docs/reference/error-vocabulary.md`](../../docs/reference/error-vocabulary.md).
 
+#[cfg(feature = "grpc")]
 use tonic::{Code, Status};
+#[cfg(feature = "grpc")]
 use tonic_types::{ErrorDetails, StatusExt as _};
 
 use crate::v1::ops::ErrorReason;
@@ -44,6 +46,7 @@ pub enum RetryDisposition {
 }
 
 /// Canonical gRPC code and retry disposition for one [`ErrorReason`].
+#[cfg(feature = "grpc")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ReasonPolicy {
     /// gRPC status code carried as the outer retry signal.
@@ -52,6 +55,7 @@ pub struct ReasonPolicy {
     pub retry: RetryDisposition,
 }
 
+#[cfg(feature = "grpc")]
 impl ReasonPolicy {
     const fn new(code: Code, retry: RetryDisposition) -> Self {
         Self { code, retry }
@@ -64,6 +68,7 @@ impl ReasonPolicy {
 /// new reason cannot be added without a policy entry. `ERROR_REASON_UNSPECIFIED`
 /// is never produced by a boundary error and is mapped here only so the match
 /// stays total; a client that observes it has hit a server bug.
+#[cfg(feature = "grpc")]
 #[must_use]
 pub const fn reason_policy(reason: ErrorReason) -> ReasonPolicy {
     use RetryDisposition::{NonRetryable, RetryAfterBackoff};
@@ -155,6 +160,7 @@ pub const fn reason_policy(reason: ErrorReason) -> ReasonPolicy {
 /// `google.rpc.ErrorInfo{domain = "zinder.dev", reason = NAME}`. Surfaces that
 /// attach typed `BadRequest`/`PreconditionFailure`/`ResourceInfo` detail pass
 /// it in `details`; the rest pass [`ErrorDetails::new`].
+#[cfg(feature = "grpc")]
 #[must_use]
 pub fn status_with_reason(
     reason: ErrorReason,
@@ -169,6 +175,7 @@ pub fn status_with_reason(
 ///
 /// Use this only when a reason has a documented metadata contract. Free-form
 /// diagnostics belong in the status message or a typed detail message.
+#[cfg(feature = "grpc")]
 #[must_use]
 pub fn status_with_reason_and_metadata(
     reason: ErrorReason,
@@ -191,6 +198,7 @@ pub fn status_with_reason_and_metadata(
 /// The detail-free companion of [`status_with_reason`] for surfaces whose
 /// failures carry only the typed reason. The code still comes from
 /// [`reason_policy`].
+#[cfg(feature = "grpc")]
 #[must_use]
 pub fn status_for_reason(reason: ErrorReason, message: impl Into<String>) -> Status {
     status_with_reason(reason, message, ErrorDetails::new())
@@ -200,7 +208,7 @@ pub fn status_for_reason(reason: ErrorReason, message: impl Into<String>) -> Sta
 ///
 /// Each library boundary (`QueryError`, `StoreError`, `ExplorerError`)
 /// implements this next to its definition so the reason lives with the variant
-/// it describes, while code and retry stay centralized in [`reason_policy`].
+/// it describes, while code and retry stay centralized in `reason_policy`.
 pub trait BoundaryError {
     /// Returns the stable reason for this failure.
     fn error_reason(&self) -> ErrorReason;

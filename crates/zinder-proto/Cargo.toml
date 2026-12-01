@@ -18,12 +18,16 @@ include = [
     "/README.md",
 ]
 
+[features]
+default = ["grpc"]
+grpc = ["dep:http-body", "dep:tonic", "dep:tonic-prost", "dep:tonic-types"]
+
 [dependencies]
-http-body.workspace = true
+http-body = { workspace = true, optional = true }
 prost.workspace = true
-tonic.workspace = true
-tonic-prost.workspace = true
-tonic-types.workspace = true
+tonic = { workspace = true, optional = true }
+tonic-prost = { workspace = true, optional = true }
+tonic-types = { workspace = true, optional = true }
 thiserror.workspace = true
 zinder-core = { version = "0.32.0", path = "../zinder-core", default-features = false }
 

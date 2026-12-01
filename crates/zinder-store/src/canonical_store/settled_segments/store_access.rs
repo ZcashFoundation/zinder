@@ -441,8 +441,9 @@ pub(in crate::canonical_store) fn open_supplement_segment_reader(
 }
 
 pub(in crate::canonical_store) fn map_supplement_read_error(
-    error: SettledSupplementSegmentError,
+    error: impl Into<SettledSupplementSegmentError>,
 ) -> CanonicalStoreError {
+    let error = error.into();
     match error {
         SettledSupplementSegmentError::Io(ref io_err)
             if rustix::io::Errno::from_io_error(io_err) == Some(rustix::io::Errno::IO) =>
@@ -471,8 +472,9 @@ pub(in crate::canonical_store) fn map_supplement_read_error(
 }
 
 pub(in crate::canonical_store) fn map_shielded_read_error(
-    error: SettledShieldedSegmentError,
+    error: impl Into<SettledShieldedSegmentError>,
 ) -> CanonicalStoreError {
+    let error = error.into();
     match error {
         SettledShieldedSegmentError::Cancelled => CanonicalStoreError::ReplayCancelled,
         SettledShieldedSegmentError::Io(ref io_err)
@@ -915,7 +917,7 @@ pub(in crate::canonical_store) fn reconstruct_segment_compact_range(
     for encoded_block in encoded_blocks {
         artifacts.push(
             reconstruct_compact_block_artifact(&encoded_block.payload(), &empty_sup)
-                .map_err(SettledSegmentsError::Supplement)?,
+                .map_err(SettledSegmentsError::from)?,
         );
     }
     Ok(artifacts)
@@ -937,7 +939,7 @@ fn reconstruct_range_with_optional_supplement(
         if !needs[idx] {
             artifacts.push(
                 reconstruct_compact_block_artifact(&encoded_blocks[idx].payload(), empty_sup)
-                    .map_err(SettledSegmentsError::Supplement)?,
+                    .map_err(SettledSegmentsError::from)?,
             );
             idx += 1;
             continue;

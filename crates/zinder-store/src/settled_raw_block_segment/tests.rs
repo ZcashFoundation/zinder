@@ -17,10 +17,10 @@ use crate::positional_source::PositionalByteSource;
 
 use super::{
     DEFAULT_SETTLED_RAW_BLOCK_SEGMENT_MAX_SLAB_BYTES, RawBlockCodec, RawBlockRowIndexSlice,
-    RawBlockSegmentHeader, RawBlockSegmentIdentity, RawBlockTransactionSlice, RawBlockTxTableSlice,
-    SETTLED_RAW_BLOCK_SEGMENT_MAX_BLOCK_BYTES, SettledRawBlockSegmentError,
-    SettledRawBlockSegmentIndex, SettledRawBlockSegmentOpenOptions, SettledRawBlockSegmentReader,
-    SettledRawBlockSegmentWriter,
+    RawBlockSegmentHeader, RawBlockSegmentHeaderFields, RawBlockSegmentIdentity,
+    RawBlockTransactionSlice, RawBlockTxTableSlice, SETTLED_RAW_BLOCK_SEGMENT_MAX_BLOCK_BYTES,
+    SettledRawBlockSegmentError, SettledRawBlockSegmentIndex, SettledRawBlockSegmentOpenOptions,
+    SettledRawBlockSegmentReader, SettledRawBlockSegmentWriter,
     format::{
         CompactRawBlockRow, DecodedRowIndexEntry, FRAME_PREFIX_LEN, FRAME_PREFIX_U32, HEADER_LEN,
         MAX_TX_ENTRIES_PER_BLOCK, ROW_INDEX_ENTRY_LEN, TRAILER_LEN, TX_SLICE_ENTRY_LEN,
@@ -375,14 +375,14 @@ fn synthetic_index_identity(
     index_and_trailer.extend_from_slice(raw_tx_table);
     index_and_trailer.extend_from_slice(raw_row_index);
     index_and_trailer.extend_from_slice(&trailer);
-    let total_len = header.tx_table_offset + u64::try_from(index_and_trailer.len()).unwrap_or(0);
+    let total_len = header.tx_table_offset() + u64::try_from(index_and_trailer.len()).unwrap_or(0);
     let identity = RawBlockSegmentIdentity {
         network: TEST_NETWORK,
-        codec: RawBlockCodec::from_id(header.codec_id).unwrap_or(RawBlockCodec::None),
-        start_height: BlockHeight::new(header.start_height),
+        codec: header.codec().unwrap_or(RawBlockCodec::None),
+        start_height: header.start_height(),
         end_block: BlockId::new(
-            BlockHeight::new(header.start_height + header.block_count - 1),
-            block_hash(header.start_height + header.block_count - 1),
+            BlockHeight::new(header.start_height().value() + header.block_count() - 1),
+            block_hash(header.start_height().value() + header.block_count() - 1),
         ),
         sha256: trailer,
         index_sha256: index_hasher.finalize().into(),
@@ -395,7 +395,7 @@ fn synthetic_index_identity(
 fn protected_index_admission_refuses_oversized_block_and_frame_without_allocating() -> TestOutcome {
     let max_u32 = u32::try_from(SETTLED_RAW_BLOCK_SEGMENT_MAX_BLOCK_BYTES)?;
     let slab_len = 100_u64;
-    let header = RawBlockSegmentHeader {
+    let base_fields = RawBlockSegmentHeaderFields {
         network_tag: TEST_NETWORK.id(),
         segment_flags: 0,
         codec_id: RawBlockCodec::Zstd.id(),
@@ -407,6 +407,7 @@ fn protected_index_admission_refuses_oversized_block_and_frame_without_allocatin
         tx_table_offset: HEADER_LEN as u64 + slab_len,
         row_index_offset: HEADER_LEN as u64 + slab_len,
     };
+    let header = RawBlockSegmentHeader::new(base_fields)?;
     let oversized_uncompressed = DecodedRowIndexEntry {
         block_hash_wire: encode_internal_block_hash(block_hash(1)),
         payload_sha256: [0xaa; 32],
@@ -434,11 +435,11 @@ fn protected_index_admission_refuses_oversized_block_and_frame_without_allocatin
         ..oversized_uncompressed
     };
     let near_4gib_slab_len = u64::from(u32::MAX - 1024);
-    let oversized_header = RawBlockSegmentHeader {
+    let oversized_header = RawBlockSegmentHeader::new(RawBlockSegmentHeaderFields {
         tx_table_offset: HEADER_LEN as u64 + near_4gib_slab_len,
         row_index_offset: HEADER_LEN as u64 + near_4gib_slab_len,
-        ..header
-    };
+        ..base_fields
+    })?;
     let (raw_idx_big, expected_big, total_big) =
         synthetic_index_identity(&oversized_header, &[], &valid_uncompressed.encode());
     assert!(matches!(
@@ -750,7 +751,7 @@ fn tx_slice_entry_round_trips_and_overflow_slice_fails_admission() -> TestOutcom
     };
     assert_eq!(TxSliceEntry::decode(&entry.encode())?, entry);
 
-    let header = RawBlockSegmentHeader {
+    let header = RawBlockSegmentHeader::new(RawBlockSegmentHeaderFields {
         network_tag: TEST_NETWORK.id(),
         segment_flags: 0,
         codec_id: RawBlockCodec::Zstd.id(),
@@ -761,7 +762,7 @@ fn tx_slice_entry_round_trips_and_overflow_slice_fails_admission() -> TestOutcom
         slab_offset: HEADER_LEN as u64,
         tx_table_offset: HEADER_LEN as u64 + 64,
         row_index_offset: HEADER_LEN as u64 + 64 + TX_SLICE_ENTRY_LEN as u64,
-    };
+    })?;
     let row = DecodedRowIndexEntry {
         block_hash_wire: encode_internal_block_hash(block_hash(1)),
         payload_sha256: [0x11; 32],
@@ -913,7 +914,7 @@ fn write_forged_sparse_segment(
         BlockHeight::new(spec.block_count),
         block_hash(spec.block_count),
     );
-    let header = RawBlockSegmentHeader {
+    let header = RawBlockSegmentHeaderFields {
         network_tag: TEST_NETWORK.id(),
         segment_flags: 0,
         codec_id: RawBlockCodec::None.id(),
@@ -1154,7 +1155,7 @@ fn decode_index_rejects_single_block_exceeding_per_block_tx_limit() -> TestOutco
     let tx_table_offset = HEADER_LEN as u64 + slab_len;
     let tx_table_bytes = u64::from(per_block_overflow) * TX_SLICE_ENTRY_LEN as u64;
     let row_index_offset = tx_table_offset + tx_table_bytes;
-    let header = RawBlockSegmentHeader {
+    let header = RawBlockSegmentHeader::new(RawBlockSegmentHeaderFields {
         network_tag: TEST_NETWORK.id(),
         segment_flags: 0,
         codec_id: RawBlockCodec::None.id(),
@@ -1165,7 +1166,7 @@ fn decode_index_rejects_single_block_exceeding_per_block_tx_limit() -> TestOutco
         slab_offset: HEADER_LEN as u64,
         tx_table_offset,
         row_index_offset,
-    };
+    })?;
     let mut raw_rows = Vec::with_capacity(2 * ROW_INDEX_ENTRY_LEN);
     raw_rows.extend_from_slice(
         &DecodedRowIndexEntry {

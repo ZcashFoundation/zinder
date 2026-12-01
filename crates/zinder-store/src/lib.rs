@@ -154,3 +154,8 @@ pub use settled_supplement_segment::{
     reconstruct_compact_block_artifact, splice_compact_block_wire,
 };
 pub use store_error::{ArtifactFamily, StorageKey, StoreError};
+pub use zinder_segments::{
+    CatalogSequenceCheckpoint, SegmentByteSpan, SegmentCatalog, SegmentCatalogEntry,
+    SegmentCatalogError, SegmentCodec, SegmentFileDescriptor, SegmentFormatMetadata, SegmentKind,
+    SegmentOffsets,
+};

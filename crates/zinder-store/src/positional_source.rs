@@ -12,37 +12,7 @@ use std::{
 
 use bytes::Bytes;
 use parking_lot::Mutex;
-
-/// Half-open byte interval `[offset, offset + len)` within a segment artifact.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ByteRange {
-    /// Starting byte offset relative to the beginning of the segment.
-    pub offset: u64,
-    /// Number of contiguous bytes covered by the range.
-    pub len: usize,
-}
-
-impl ByteRange {
-    /// Creates a byte range starting at `offset` spanning `len` bytes.
-    #[must_use]
-    pub const fn new(offset: u64, len: usize) -> Self {
-        Self { offset, len }
-    }
-
-    /// Returns the exclusive end offset, or `None` on `u64` overflow.
-    #[must_use]
-    pub fn end(&self) -> Option<u64> {
-        u64::try_from(self.len)
-            .ok()
-            .and_then(|span| self.offset.checked_add(span))
-    }
-
-    /// Returns whether this range covers zero bytes.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-}
+pub use zinder_segments::ByteRange;
 
 type DiscardScanPages<S> = fn(&S, u64, NonZeroU64);
 

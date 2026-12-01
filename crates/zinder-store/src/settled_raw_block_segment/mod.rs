@@ -1,65 +1,99 @@
-//! Store-owned settled raw block body segment (`ZSBLKB01`).
+//! Store-owned settled raw block body segment adapter (`ZSBLKB01`).
 //!
-//! Each immutable segment (default slab cap `256 MiB` for single-object SQL
-//! `BYTEA STORAGE EXTERNAL` and object-storage compatibility) covers one
-//! contiguous settled height interval with:
-//!
-//! - `[0..128)`: Fixed big-endian [`RawBlockSegmentHeader`] (`ZSBLKB01`,
-//!   network tag, flags, codec, `start_height`, `block_count`,
-//!   `first_prev_hash_wire`, `last_block_hash_wire`, `slab_offset`,
-//!   `tx_table_offset`, `row_index_offset`).
-//! - `[slab_offset..tx_table_offset)`: `Slab 0` storing each consensus raw
-//!   block once (uncompressed or `Zstd`-3 compressed).
-//! - `[tx_table_offset..row_index_offset)`: Flat `40`-byte per-transaction
-//!   slice table `(tx_offset, tx_len, tx_sha256)`, read on demand via
-//!   positioned reads without retaining a full `Vec<TxSliceEntry>` in memory.
-//! - `[row_index_offset..trailer_offset)`: `128`-byte per-block row index
-//!   entries carrying block hash, payload/uncompressed SHA-256 integrity
-//!   digests, slab offset, uncompressed length, and transaction slice bounds.
-//! - `[trailer_offset..trailer_offset + 32)`: Whole-body SHA-256 trailer
-//!   compatible with Linux `fs-verity`.
-//!
-//! Cold admission validates `index_sha256 = SHA-256(header || raw_tx_table ||
-//! raw_row_index || trailer)` in a single positioned read (`O(index)`),
-//! retaining compact `20 B/block` in-memory rows (plus optional `64`-row and
-//! `256`-tx portable page digests when not backed by kernel `fs-verity`).
-//! [`SettledRawBlockSegmentIndex`] exposes pure sans-I/O [`ByteRange`] planning
-//! decoupled from [`PositionalByteSource`] I/O.
+//! Portable codecs, transaction slice verification, and sans-I/O read planning
+//! live in [`zinder_segments::raw_block`]; this module binds local regular
+//! files, Linux `fs-verity` measurements, scan drop-behind advice, and
+//! [`PositionalByteSource`] streaming I/O.
 
-mod format;
 mod reader;
 #[cfg(test)]
 mod tests;
 mod writer;
 
-use std::{io, path::Path};
+use std::{io, ops::Deref, path::Path};
 
 use thiserror::Error;
 use zinder_core::{BlockHeight, BlockId, Network};
 
-pub use format::{
-    DEFAULT_MAX_SLAB_BYTES as DEFAULT_SETTLED_RAW_BLOCK_SEGMENT_MAX_SLAB_BYTES,
-    RawBlockSegmentHeader,
+#[cfg(test)]
+pub(crate) use zinder_segments::raw_block::format::{self, RawBlockSegmentHeaderFields};
+pub use zinder_segments::raw_block::{
+    DEFAULT_SETTLED_RAW_BLOCK_SEGMENT_MAX_SLAB_BYTES, RawBlockCodec, RawBlockReadPlan,
+    RawBlockRowIndexSlice, RawBlockTransactionSlice, RawBlockTxDigestsPlan, RawBlockTxTableSlice,
+    RawTransactionReadPlan, SETTLED_RAW_BLOCK_SEGMENT_MAGIC,
+    SETTLED_RAW_BLOCK_SEGMENT_MAX_BLOCK_BYTES, VerifiedRawBlockRowIndexSlice,
+    VerifiedRawBlockTxTableSlice,
 };
-pub(crate) use format::{
-    FRAME_PREFIX_LEN as RAW_FRAME_PREFIX_LEN, HEADER_LEN as RAW_HEADER_LEN,
-    MAX_COMPRESSED_PAYLOAD_BYTES as MAX_RAW_COMPRESSED_PAYLOAD_BYTES,
-    MAX_SEGMENT_TX_ENTRIES as MAX_RAW_SEGMENT_TX_ENTRIES, MAX_SLAB_BYTES as MAX_RAW_SLAB_BYTES,
-    ROW_INDEX_ENTRY_LEN as RAW_ROW_INDEX_ENTRY_LEN, TRAILER_LEN as RAW_TRAILER_LEN,
-    TX_SLICE_ENTRY_LEN as RAW_TX_SLICE_ENTRY_LEN,
+pub(crate) use zinder_segments::raw_block::{
+    MAX_RAW_COMPRESSED_PAYLOAD_BYTES, MAX_RAW_SEGMENT_TX_ENTRIES, MAX_RAW_SLAB_BYTES,
+    RAW_FRAME_PREFIX_LEN, RAW_HEADER_LEN, RAW_ROW_INDEX_ENTRY_LEN, RAW_TRAILER_LEN,
+    RAW_TX_SLICE_ENTRY_LEN,
 };
+
 pub use reader::{
-    RawBlockReadPlan, RawBlockRowIndexSlice, RawBlockTxDigestsPlan, RawBlockTxTableSlice,
-    RawTransactionReadPlan, SettledRawBlockSegmentIndex, SettledRawBlockSegmentOpenOptions,
-    SettledRawBlockSegmentReader, VerifiedRawBlockRowIndexSlice, VerifiedRawBlockTxTableSlice,
+    SettledRawBlockSegmentIndex, SettledRawBlockSegmentOpenOptions, SettledRawBlockSegmentReader,
 };
 pub use writer::SettledRawBlockSegmentWriter;
 
-/// Magic header identifying the `ZSBLKB01` settled raw block segment format.
-pub const SETTLED_RAW_BLOCK_SEGMENT_MAGIC: &[u8; 8] = b"ZSBLKB01";
+/// Fixed `128`-byte header of one `ZSBLKB01` settled raw block segment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(transparent)]
+pub struct RawBlockSegmentHeader(pub(crate) zinder_segments::RawBlockSegmentHeader);
 
-/// Maximum uncompressed consensus raw block length accepted for one block (`16 MiB`).
-pub const SETTLED_RAW_BLOCK_SEGMENT_MAX_BLOCK_BYTES: usize = 16 * 1024 * 1024;
+impl RawBlockSegmentHeader {
+    /// Builds and validates a [`RawBlockSegmentHeader`] from explicit fields.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettledRawBlockSegmentError::InvalidFormat`] on unknown network,
+    /// flags, codec, or inconsistent bounds/offsets.
+    pub fn new(
+        fields: zinder_segments::raw_block::format::RawBlockSegmentHeaderFields,
+    ) -> Result<Self, SettledRawBlockSegmentError> {
+        zinder_segments::RawBlockSegmentHeader::new(fields)
+            .map(Self)
+            .map_err(Into::into)
+    }
+
+    /// Decodes a `128`-byte `ZSBLKB01` header and validates it against
+    /// `expected` and `total_len`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettledRawBlockSegmentError`] if magic, flags, reserved bytes,
+    /// codec, bounds, identity pins, or total length disagree.
+    pub fn decode(
+        bytes: &[u8; RAW_HEADER_LEN],
+        expected: &RawBlockSegmentIdentity,
+        total_len: u64,
+    ) -> Result<Self, SettledRawBlockSegmentError> {
+        zinder_segments::RawBlockSegmentHeader::decode(bytes, &expected.as_portable(), total_len)
+            .map(Self)
+            .map_err(Into::into)
+    }
+
+    /// Decodes a `128`-byte `ZSBLKB01` header without checking an external identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettledRawBlockSegmentError::InvalidFormat`] on magic, flags,
+    /// reserved bytes, codec, bounds, or layout violations.
+    pub fn decode_unchecked(
+        bytes: &[u8; RAW_HEADER_LEN],
+    ) -> Result<Self, SettledRawBlockSegmentError> {
+        zinder_segments::RawBlockSegmentHeader::decode_unchecked(bytes)
+            .map(Self)
+            .map_err(Into::into)
+    }
+}
+
+impl Deref for RawBlockSegmentHeader {
+    type Target = zinder_segments::RawBlockSegmentHeader;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
 
 /// Errors returned while writing, admitting, or reading a `ZSBLKB01` segment.
 #[derive(Debug, Error)]
@@ -124,6 +158,50 @@ pub enum SettledRawBlockSegmentError {
     },
 }
 
+impl From<zinder_segments::SettledRawBlockSegmentError> for SettledRawBlockSegmentError {
+    #[allow(
+        clippy::wildcard_enum_match_arm,
+        reason = "Portable SettledRawBlockSegmentError in zinder-segments is #[non_exhaustive]."
+    )]
+    fn from(error: zinder_segments::SettledRawBlockSegmentError) -> Self {
+        match error {
+            zinder_segments::SettledRawBlockSegmentError::InvalidFormat(reason) => {
+                Self::InvalidFormat(reason)
+            }
+            zinder_segments::SettledRawBlockSegmentError::ChainLinkage(reason) => {
+                Self::ChainLinkage(reason)
+            }
+            zinder_segments::SettledRawBlockSegmentError::PayloadIntegrity(reason) => {
+                Self::PayloadIntegrity(reason)
+            }
+            zinder_segments::SettledRawBlockSegmentError::PayloadLimitExceeded {
+                block_height,
+                payload_bytes,
+                max_bytes,
+            } => Self::PayloadLimitExceeded {
+                block_height,
+                payload_bytes,
+                max_bytes,
+            },
+            zinder_segments::SettledRawBlockSegmentError::HeightOutOfRange {
+                height,
+                start,
+                end,
+            } => Self::HeightOutOfRange { height, start, end },
+            zinder_segments::SettledRawBlockSegmentError::TransactionIndexOutOfRange {
+                height,
+                tx_index,
+                tx_count,
+            } => Self::TransactionIndexOutOfRange {
+                height,
+                tx_index,
+                tx_count,
+            },
+            other => Self::InvalidFormat(other.to_string()),
+        }
+    }
+}
+
 impl From<crate::segment_verity::SegmentVerityError> for SettledRawBlockSegmentError {
     fn from(error: crate::segment_verity::SegmentVerityError) -> Self {
         match error {
@@ -131,38 +209,6 @@ impl From<crate::segment_verity::SegmentVerityError> for SettledRawBlockSegmentE
             crate::segment_verity::SegmentVerityError::DigestMismatch(reason) => {
                 Self::PayloadIntegrity(reason)
             }
-        }
-    }
-}
-
-/// Payload compression codec applied to each block stored in `Slab 0`.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-#[non_exhaustive]
-pub enum RawBlockCodec {
-    /// Store consensus raw block bytes uncompressed (`codec_id = 0`).
-    None,
-    /// Compress each consensus raw block independently with `Zstd` level 3 (`codec_id = 1`).
-    #[default]
-    Zstd,
-}
-
-impl RawBlockCodec {
-    /// Returns the numeric codec identifier written to the segment header.
-    #[must_use]
-    pub const fn id(self) -> u16 {
-        match self {
-            Self::None => 0,
-            Self::Zstd => 1,
-        }
-    }
-
-    /// Decodes a header codec identifier, returning `None` if unsupported.
-    #[must_use]
-    pub const fn from_id(codec_id: u16) -> Option<Self> {
-        match codec_id {
-            0 => Some(Self::None),
-            1 => Some(Self::Zstd),
-            _ => None,
         }
     }
 }
@@ -207,6 +253,36 @@ impl RawBlockSegmentIdentity {
         }
     }
 
+    /// Returns the portable [`zinder_segments::RawBlockSegmentIdentity`] projection.
+    #[must_use]
+    pub const fn as_portable(self) -> zinder_segments::RawBlockSegmentIdentity {
+        zinder_segments::RawBlockSegmentIdentity {
+            network: self.network,
+            codec: self.codec,
+            start_height: self.start_height,
+            end_block: self.end_block,
+            sha256: self.sha256,
+            index_sha256: self.index_sha256,
+        }
+    }
+
+    /// Reattaches host `fs_verity_sha256` metadata to a portable identity.
+    #[must_use]
+    pub const fn from_portable(
+        portable: zinder_segments::RawBlockSegmentIdentity,
+        fs_verity_sha256: Option<[u8; 32]>,
+    ) -> Self {
+        Self {
+            network: portable.network,
+            codec: portable.codec,
+            start_height: portable.start_height,
+            end_block: portable.end_block,
+            sha256: portable.sha256,
+            index_sha256: portable.index_sha256,
+            fs_verity_sha256,
+        }
+    }
+
     /// Computes the number of contiguous blocks covered by this segment interval.
     ///
     /// # Errors
@@ -215,45 +291,7 @@ impl RawBlockSegmentIdentity {
     /// or [`SettledRawBlockSegmentError::InvalidFormat`] when exceeding the maximum
     /// segment block bound.
     pub fn block_count(&self) -> Result<u32, SettledRawBlockSegmentError> {
-        let span = self
-            .end_block
-            .height
-            .value()
-            .checked_sub(self.start_height.value())
-            .ok_or_else(|| {
-                SettledRawBlockSegmentError::ChainLinkage(
-                    "reversed raw block segment interval".to_owned(),
-                )
-            })?;
-        let count = span.checked_add(1).ok_or_else(|| {
-            SettledRawBlockSegmentError::ChainLinkage(
-                "raw block segment interval exceeds u32 height span".to_owned(),
-            )
-        })?;
-        if count > format::MAX_SEGMENT_BLOCKS {
-            return Err(SettledRawBlockSegmentError::InvalidFormat(format!(
-                "raw block segment block count {count} exceeds maximum {}",
-                format::MAX_SEGMENT_BLOCKS
-            )));
-        }
-        Ok(count)
-    }
-}
-
-/// Byte slice bounds of one consensus transaction within its uncompressed block.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RawBlockTransactionSlice {
-    /// Zero-based byte offset of the serialized transaction inside the block.
-    pub offset: u32,
-    /// Serialized transaction byte length.
-    pub len: u32,
-}
-
-impl RawBlockTransactionSlice {
-    /// Creates a transaction slice descriptor from block-relative offset and length.
-    #[must_use]
-    pub const fn new(offset: u32, len: u32) -> Self {
-        Self { offset, len }
+        self.as_portable().block_count().map_err(Into::into)
     }
 }
 

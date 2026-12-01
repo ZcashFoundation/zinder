@@ -42,8 +42,8 @@ use super::{
     SettledShieldedSegmentIndex, SettledShieldedSegmentOpenOptions, SettledShieldedSegmentReader,
     SettledShieldedSegmentWriter, ShieldedBatchReadRequest, ShieldedBoundedBatchReadRequest,
     ShieldedFetchedSlab, ShieldedIndexSlice, ShieldedProjectionSelection, ShieldedRangeByteBudget,
-    ShieldedReadScratch, ShieldedSegmentHeader, ShieldedSegmentIdentity, ShieldedSlabDecodeRequest,
-    VerifiedShieldedIndexSlice,
+    ShieldedReadScratch, ShieldedSegmentHeader, ShieldedSegmentHeaderFields,
+    ShieldedSegmentIdentity, ShieldedSlabDecodeRequest, VerifiedShieldedIndexSlice,
     format::{
         CompactShieldedRow, DecodedRowIndexEntry, FRAME_PREFIX_LEN, FRAME_PREFIX_U32, HEADER_LEN,
         INDEX_PAGE_ROWS, LARGE_ROW_ISOLATION_MIN_BYTES, REPACKED_SHORT_BATCH_BYTES,
@@ -51,8 +51,7 @@ use super::{
         VALIDATION_UNVALIDATED, VALIDATION_VALID, encode_frame_prefix,
     },
     is_passthrough_shielded_block_wire, project_shielded_block_wire,
-    project_shielded_block_wire_with_scratch,
-    reader::validate_entries,
+    project_shielded_block_wire_with_scratch, validate_entries,
     wire_projection::synthesize_empty_nullifier_block,
 };
 
@@ -1004,7 +1003,7 @@ fn validate_entries_rejects_oversized_frame_on_protected_path() -> TestOutcome {
     let max_frame = FRAME_PREFIX_U32 + max_payload;
     let last_hash_wire = encode_internal_block_hash(block_hash(1));
     let header_len_u64 = u64::try_from(HEADER_LEN)?;
-    let header = ShieldedSegmentHeader {
+    let header = ShieldedSegmentHeader::new(ShieldedSegmentHeaderFields {
         network_tag: TEST_NETWORK.id(),
         artifact_schema_version: TEST_SCHEMA,
         segment_flags: 0,
@@ -1014,7 +1013,7 @@ fn validate_entries_rejects_oversized_frame_on_protected_path() -> TestOutcome {
         last_block_hash_wire: last_hash_wire,
         slab_offset: header_len_u64,
         index_offset: header_len_u64 + u64::from(max_frame),
-    };
+    })?;
     let entry = DecodedRowIndexEntry {
         block_hash_wire: last_hash_wire,
         payload_sha256: [0x11; 32],
@@ -1104,7 +1103,7 @@ fn open_raw_portable_segment_with_presence(
     let first_prev_hash_wire = encode_internal_block_hash(block_hash(0));
     let end_id = BlockId::new(BlockHeight::new(1), block_hash(1));
     let last_block_hash_wire = encode_internal_block_hash(end_id.hash);
-    let header = ShieldedSegmentHeader {
+    let header = ShieldedSegmentHeader::new(ShieldedSegmentHeaderFields {
         network_tag: TEST_NETWORK.id(),
         artifact_schema_version: TEST_SCHEMA,
         segment_flags: 0,
@@ -1114,7 +1113,7 @@ fn open_raw_portable_segment_with_presence(
         last_block_hash_wire,
         slab_offset: header_len_u64,
         index_offset,
-    };
+    })?;
     let entry = DecodedRowIndexEntry {
         block_hash_wire: last_block_hash_wire,
         payload_sha256: Sha256::digest(payload).into(),
@@ -1705,7 +1704,7 @@ fn passthrough_wire_check_matches_full_projection_and_rejects_corrupt_tags() -> 
     assert!(!is_passthrough_shielded_block_wire(&[], orchard_nf)?);
     assert!(matches!(
         is_passthrough_shielded_block_wire(&[0x10, 0x80], orchard_nf),
-        Err(SettledShieldedSegmentError::PayloadIntegrity(_))
+        Err(zinder_segments::SettledShieldedSegmentError::PayloadIntegrity(_))
     ));
     Ok(())
 }
@@ -2928,5 +2927,36 @@ fn portable_post_admission_index_page_tamper_fails_closed_and_latches_invalid() 
         reader.read_default_range(range_1, HeightOrder::Ascending),
         Err(SettledShieldedSegmentError::PayloadIntegrity(_))
     ));
+    Ok(())
+}
+
+#[test]
+fn store_projection_wrappers_preserve_store_error_type_via_question_mark()
+-> Result<(), SettledShieldedSegmentError> {
+    let mut out = Vec::new();
+    let outcome = crate::project_shielded_block_wire(
+        &[0xff],
+        ShieldedProjectionSelection::DEFAULT_SHIELDED,
+        &mut out,
+    );
+    assert!(matches!(
+        outcome,
+        Err(SettledShieldedSegmentError::InvalidFormat(_)
+            | SettledShieldedSegmentError::PayloadIntegrity(_))
+    ));
+    if false {
+        crate::project_shielded_block_wire(
+            &[],
+            ShieldedProjectionSelection::DEFAULT_SHIELDED,
+            &mut out,
+        )?;
+        let mut scratch = Vec::new();
+        crate::project_shielded_block_wire_with_scratch(
+            &[],
+            ShieldedProjectionSelection::DEFAULT_SHIELDED,
+            &mut out,
+            &mut scratch,
+        )?;
+    }
     Ok(())
 }
