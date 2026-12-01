@@ -1,0 +1,7 @@
+kind: fixed
+body: 'Cipherscan `/api/analytics/usage-clock` now sizes its period from the target block spacing at each height. When the 20,000-block sampling cap shortens the period, the response says so: it sets `periodCapped`, reports the block time it covers in `coveredSeconds`, and names the cap in `unavailable`.'
+time: 2026-12-01T22:49:48Z
+custom:
+    Bump: patch
+    PR: "951"
+    Upgrade: compatible
