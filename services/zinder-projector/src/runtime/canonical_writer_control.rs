@@ -1,5 +1,6 @@
 //! Authenticated client for canonical event, fence, lease, and checkpoint admission.
 
+use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 use zinder_core::UnixTimestampMillis;
@@ -17,8 +18,56 @@ use zinder_runtime::{
     connect_zinder_grpc_at_startup,
 };
 
-/// Stable canonical lease identity held while wallet following is parked on a transition limit.
-pub(crate) const PARKED_FOLLOWING_LEASE_ID: [u8; 16] = *b"zinder-parked-fl";
+/// Computes a restart-stable canonical retention lease identity unique to this wallet store.
+pub(crate) fn parked_following_lease_id(
+    wallet_database_identity: &[u8],
+    wallet_path: &std::path::Path,
+) -> [u8; 16] {
+    let resolved_path =
+        std::fs::canonicalize(wallet_path).unwrap_or_else(|_| wallet_path.to_path_buf());
+    #[cfg(unix)]
+    let path_bytes = std::os::unix::ffi::OsStrExt::as_bytes(resolved_path.as_os_str());
+    #[cfg(not(unix))]
+    let owned_path_bytes = resolved_path.to_string_lossy().into_owned();
+    #[cfg(not(unix))]
+    let path_bytes = owned_path_bytes.as_bytes();
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"zinder-parked-following-lease-v1");
+    hasher.update(
+        u64::try_from(wallet_database_identity.len())
+            .unwrap_or(u64::MAX)
+            .to_le_bytes(),
+    );
+    hasher.update(wallet_database_identity);
+    hasher.update(
+        u64::try_from(path_bytes.len())
+            .unwrap_or(u64::MAX)
+            .to_le_bytes(),
+    );
+    hasher.update(path_bytes);
+    let digest = hasher.finalize();
+    let mut lease_id = [0_u8; 16];
+    lease_id.copy_from_slice(&digest[..16]);
+    lease_id
+}
+
+/// Per-wallet canonical retention lease state tracked across parked following and resume.
+pub(crate) struct ParkedRetentionLeaseState {
+    pub(crate) lease_id: [u8; 16],
+    pub(crate) held: Option<CanonicalRetentionLease>,
+    pub(crate) clear_persisted_on_advance: bool,
+}
+
+impl ParkedRetentionLeaseState {
+    pub(crate) const fn new(lease_id: [u8; 16]) -> Self {
+        Self {
+            lease_id,
+            held: None,
+            clear_persisted_on_advance: true,
+        }
+    }
+}
 
 /// Exact lease identity and anchor held while a parked follower prevents cursor expiry.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -376,10 +425,36 @@ pub enum CanonicalWriterControlError {
 mod tests {
     use super::{
         CanonicalProjectionBuildLease, CanonicalProjectionBuildLeaseResponse,
-        CanonicalRetentionLease, CanonicalWriterControlError, require_acquired_lease_response,
-        require_exact_lease_response,
+        CanonicalRetentionLease, CanonicalWriterControlError, parked_following_lease_id,
+        require_acquired_lease_response, require_exact_lease_response,
     };
+    use tempfile::TempDir;
     use zinder_core::UnixTimestampMillis;
+
+    #[test]
+    fn parked_following_lease_id_is_stable_across_path_spellings_and_isolated_per_wallet()
+    -> Result<(), std::io::Error> {
+        let directory = TempDir::new()?;
+        let wallet_a = directory.path().join("wallet-a");
+        let wallet_b = directory.path().join("wallet-b");
+        std::fs::create_dir_all(&wallet_a)?;
+        std::fs::create_dir_all(&wallet_b)?;
+        let dotted_wallet_a = wallet_a.join(".").join("..").join("wallet-a");
+
+        assert_eq!(
+            parked_following_lease_id(b"db-identity-a", &wallet_a),
+            parked_following_lease_id(b"db-identity-a", &dotted_wallet_a)
+        );
+        assert_ne!(
+            parked_following_lease_id(b"db-identity-a", &wallet_a),
+            parked_following_lease_id(b"db-identity-b", &wallet_a)
+        );
+        assert_ne!(
+            parked_following_lease_id(b"db-identity-a", &wallet_a),
+            parked_following_lease_id(b"db-identity-a", &wallet_b)
+        );
+        Ok(())
+    }
 
     #[test]
     fn acquisition_accepts_only_the_writer_assigned_generation_change()

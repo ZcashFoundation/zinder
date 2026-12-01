@@ -56,7 +56,8 @@ use crate::state_bundle::{
 
 pub use canonical_writer_control::CanonicalWriterControlError;
 use canonical_writer_control::{
-    CanonicalRetentionLease, CanonicalWriterControlClient, PARKED_FOLLOWING_LEASE_ID,
+    CanonicalRetentionLease, CanonicalWriterControlClient, ParkedRetentionLeaseState,
+    parked_following_lease_id,
 };
 use following_readiness::FollowingReadiness;
 use parked_following::{ParkedFollowing, RefusedTransition, park_on_refused_transition};
@@ -532,8 +533,10 @@ async fn run_continuous_wallet_following(
     mut control: ProjectorControlTasks,
 ) -> Result<(), ProjectorError> {
     let mut canonical = CanonicalSecondarySlot(Some(canonical));
-    let mut parked_lease: Option<CanonicalRetentionLease> = None;
-    let mut clear_persisted_parked_lease = true;
+    let mut parked_lease = ParkedRetentionLeaseState::new(parked_following_lease_id(
+        &wallet.database_identity()?,
+        &config.wallet_path,
+    ));
     wallet.record_resource_gauges();
     let mut following_readiness = FollowingReadiness::for_wallet(
         readiness,
@@ -636,7 +639,6 @@ async fn run_continuous_wallet_following(
                 clear_parked_retention_lease_after_advance(
                     &mut canonical_control,
                     &mut parked_lease,
-                    &mut clear_persisted_parked_lease,
                     source,
                     config.follow.parked_retention_lease_duration,
                 )
@@ -681,13 +683,12 @@ fn lease_expiry(now: UnixTimestampMillis, duration: Duration) -> UnixTimestampMi
 
 async fn clear_parked_retention_lease_after_advance(
     canonical_control: &mut CanonicalWriterControlClient,
-    parked_lease: &mut Option<CanonicalRetentionLease>,
-    clear_persisted_parked_lease: &mut bool,
+    parked_lease: &mut ParkedRetentionLeaseState,
     reconciled_source: WalletCanonicalSourceIdentity,
     lease_duration: Duration,
 ) {
-    if let Some(held_lease) = parked_lease.take() {
-        *clear_persisted_parked_lease = false;
+    if let Some(held_lease) = parked_lease.held.take() {
+        parked_lease.clear_persisted_on_advance = false;
         if let Err(error) = canonical_control.release_retention_lease(&held_lease).await {
             tracing::warn!(
                 target: "zinder::projector",
@@ -697,13 +698,13 @@ async fn clear_parked_retention_lease_after_advance(
         }
         return;
     }
-    if !*clear_persisted_parked_lease {
+    if !parked_lease.clear_persisted_on_advance {
         return;
     }
-    *clear_persisted_parked_lease = false;
+    parked_lease.clear_persisted_on_advance = false;
     let position = reconciled_source.source_position();
     let ephemeral_lease = CanonicalRetentionLease::new(
-        PARKED_FOLLOWING_LEASE_ID,
+        parked_lease.lease_id,
         position.chain_epoch_id.value(),
         position.event_cursor.as_bytes().to_vec(),
         lease_expiry(UnixTimestampMillis::now(), lease_duration),

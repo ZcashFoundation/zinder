@@ -21,7 +21,7 @@ use super::{
     RetainedEventPageValidation,
     canonical_writer_control::{
         CanonicalRetentionLease, CanonicalWriterControlClient, CanonicalWriterControlError,
-        PARKED_FOLLOWING_LEASE_ID,
+        ParkedRetentionLeaseState,
     },
     config::{ProjectorConfig, ProjectorError},
     converge_on_writer_fence, fetch_retained_event_page_to_target,
@@ -115,7 +115,7 @@ pub(super) async fn park_on_refused_transition(
     canonical: &mut CanonicalSecondarySlot,
     canonical_control: &mut CanonicalWriterControlClient,
     control: &mut ProjectorControlTasks,
-    parked_lease: &mut Option<CanonicalRetentionLease>,
+    parked_lease: &mut ParkedRetentionLeaseState,
     wallet_source: WalletCanonicalSourceIdentity,
     refused: &RefusedTransition,
     target_height: u32,
@@ -224,14 +224,14 @@ async fn replan_parked_transition(
 
 async fn ensure_parked_retention_lease(
     canonical_control: &mut CanonicalWriterControlClient,
-    parked_lease: &mut Option<CanonicalRetentionLease>,
+    parked_lease: &mut ParkedRetentionLeaseState,
     anchor_event: CanonicalRetainedEvent,
     lease_duration: Duration,
 ) -> Result<(), ProjectorError> {
     let anchor_epoch_id = anchor_event.resulting_epoch_id().value();
     let anchor_cursor = anchor_event.cursor().as_bytes();
     let now = UnixTimestampMillis::now();
-    if let Some(held) = parked_lease.as_mut()
+    if let Some(held) = parked_lease.held.as_mut()
         && held.matches_anchor(anchor_epoch_id, &anchor_cursor)
     {
         if !parked_lease_renewal_due(now, held.expires_at(), lease_duration) {
@@ -252,14 +252,14 @@ async fn ensure_parked_retention_lease(
         }
     }
     let requested = CanonicalRetentionLease::new(
-        PARKED_FOLLOWING_LEASE_ID,
+        parked_lease.lease_id,
         anchor_epoch_id,
         anchor_cursor.to_vec(),
         lease_expiry(now, lease_duration),
     );
     match canonical_control.acquire_retention_lease(requested).await {
         Ok(acquired) => {
-            *parked_lease = Some(acquired);
+            parked_lease.held = Some(acquired);
             Ok(())
         }
         Err(CanonicalWriterControlError::Status(status))

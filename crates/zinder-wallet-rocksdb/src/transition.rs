@@ -291,7 +291,7 @@ impl RocksDbWalletStore {
             event_cursor,
         )?;
         self.publish_planned_transition(
-            planner.into_publication(source_position),
+            planner.into_publication(source_position)?,
             cancelled_before_write,
         )
     }
@@ -428,7 +428,7 @@ impl RocksDbWalletStore {
             event_cursor,
         )?;
         self.publish_planned_transition(
-            planner.into_publication(source_position),
+            planner.into_publication(source_position)?,
             cancelled_before_write,
         )
     }
@@ -592,6 +592,7 @@ where
     planner.apply_replay_range(replay_range, replay_rows)?;
     planner.advance_settled_tip(resulting_settled_tip)?;
     planner.require_publishable_undo_suffix(UndoSuffixCheck::Full)?;
+    planner.flush_balance_accumulator()?;
     let (projection_accumulator, projection_digest) = planner.accumulator.finish_with_accumulator();
     Ok(PlannedProjectionAdvance {
         rows: planner.overlay,
@@ -1460,6 +1461,7 @@ struct WalletTransitionPlanner<'store> {
     peak_undo_bytes: u64,
     accumulator: WalletProjectionDigestBuilder,
     accumulator_row_counts: zinder_wallet_projection::WalletProjectionFamilyRowCounts,
+    initial_balances: BTreeMap<[u8; 32], u64>,
     utxo_summary: WalletUtxoSetSummary,
     current_tip: BlockId,
     settled_tip: BlockId,
@@ -1522,6 +1524,7 @@ impl<'store> WalletTransitionPlanner<'store> {
                 base.projected_row_counts(),
             ),
             accumulator_row_counts: base.projected_row_counts(),
+            initial_balances: BTreeMap::new(),
             utxo_summary: base.projected_utxo_summary().clone(),
             current_tip: base.projected_tip(),
             settled_tip: base.projected_settled_tip(),
@@ -1640,12 +1643,13 @@ impl<'store> WalletTransitionPlanner<'store> {
     /// Ends the plan with its planned rows, the READY evidence they publish,
     /// and their accounting, dropping the remembered durable reads.
     fn into_publication(
-        self,
+        mut self,
         source_position: WalletProjectionSourcePosition,
-    ) -> PlannedPublication {
+    ) -> Result<PlannedPublication, RocksDbWalletError> {
+        self.flush_balance_accumulator()?;
         let (projection_accumulator, projection_digest) =
             self.accumulator.finish_with_accumulator();
-        PlannedPublication {
+        Ok(PlannedPublication {
             rows: self.overlay,
             ready_evidence: WalletProjectionReadyEvidence {
                 source_position,
@@ -1658,7 +1662,7 @@ impl<'store> WalletTransitionPlanner<'store> {
             },
             logical_bytes: self.logical_bytes,
             durable_point_reads: self.durable_point_reads,
-        }
+        })
     }
 
     fn apply_replay(
@@ -1802,12 +1806,6 @@ impl<'store> WalletTransitionPlanner<'store> {
                 }
                 let outpoint = TransparentOutPoint::new(transaction_id, output.output_index);
                 let key = WalletOutpointKey::new(outpoint);
-                if self.read_unspent(key)?.is_some() || self.read_spent(key)?.is_some() {
-                    return Err(
-                        zinder_wallet_projection::WalletProjectionContractError::DuplicateOutput
-                            .into(),
-                    );
-                }
                 let unspent = StoredWalletUnspentOutput::new(
                     outpoint,
                     output.address_script_hash,
@@ -2494,25 +2492,82 @@ impl<'store> WalletTransitionPlanner<'store> {
                 address_script_hash: address,
                 balance_zat: current,
             };
-            self.remove_row(
-                WalletProjectionRowFamily::TransparentAddressBalance,
-                TRANSPARENT_ADDRESS_BALANCE_COLUMN_FAMILY,
-                &key,
-                &previous.encode_value(),
-            )?;
+            let observed = self
+                .raw(TRANSPARENT_ADDRESS_BALANCE_COLUMN_FAMILY, &key)?
+                .ok_or(RocksDbWalletError::ProjectionTransitionRejected {
+                    reason: "wallet transition attempts to remove an absent logical row",
+                })?;
+            if observed != previous.encode_value() {
+                return Err(RocksDbWalletError::ProjectionTransitionRejected {
+                    reason: "wallet transition logical row differs from its expected durable bytes",
+                });
+            }
+        } else if self
+            .raw(TRANSPARENT_ADDRESS_BALANCE_COLUMN_FAMILY, &key)?
+            .is_some()
+        {
+            return Err(RocksDbWalletError::ProjectionTransitionRejected {
+                reason: "wallet transition attempts to overwrite an existing logical row",
+            });
         }
+        self.initial_balances.entry(key).or_insert(current);
         if next > 0 {
             let replacement = WalletAddressBalance {
                 address_script_hash: address,
                 balance_zat: next,
             };
-            self.insert_row(
-                WalletProjectionRowFamily::TransparentAddressBalance,
+            self.put_raw(
                 TRANSPARENT_ADDRESS_BALANCE_COLUMN_FAMILY,
                 &key,
                 replacement.encode_value().to_vec(),
             )?;
+        } else if current > 0 {
+            self.delete_raw(TRANSPARENT_ADDRESS_BALANCE_COLUMN_FAMILY, &key)?;
         }
+        Ok(())
+    }
+
+    fn flush_balance_accumulator(&mut self) -> Result<(), RocksDbWalletError> {
+        let initial_balances = std::mem::take(&mut self.initial_balances);
+        for (key, initial) in initial_balances {
+            let address = TransparentAddressScriptHash::from_bytes(key);
+            let overlay_value = self
+                .overlay
+                .get(&(TRANSPARENT_ADDRESS_BALANCE_COLUMN_FAMILY, key.to_vec()))
+                .ok_or(RocksDbWalletError::ProjectionTransitionRejected {
+                    reason: "planned wallet balance change missing from transition overlay",
+                })?;
+            let final_balance = match overlay_value.as_deref() {
+                Some(encoded) => WalletAddressBalance::decode(&key, encoded)?.balance_zat,
+                None => 0,
+            };
+            if initial == final_balance {
+                continue;
+            }
+            if initial > 0 {
+                let previous = WalletAddressBalance {
+                    address_script_hash: address,
+                    balance_zat: initial,
+                };
+                self.accumulator.remove_row(
+                    WalletProjectionRowFamily::TransparentAddressBalance,
+                    &key,
+                    &previous.encode_value(),
+                )?;
+            }
+            if final_balance > 0 {
+                let replacement = WalletAddressBalance {
+                    address_script_hash: address,
+                    balance_zat: final_balance,
+                };
+                self.accumulator.append_row(
+                    WalletProjectionRowFamily::TransparentAddressBalance,
+                    &key,
+                    &replacement.encode_value(),
+                )?;
+            }
+        }
+        self.accumulator_row_counts = self.accumulator.row_counts();
         Ok(())
     }
 
@@ -2541,26 +2596,6 @@ impl<'store> WalletTransitionPlanner<'store> {
         self.accumulator.append_row(family, key, &encoded_value)?;
         self.accumulator_row_counts = self.accumulator.row_counts();
         self.put_raw(column_family_name, key, encoded_value)
-    }
-
-    fn remove_row(
-        &mut self,
-        family: WalletProjectionRowFamily,
-        column_family_name: &'static str,
-        key: &[u8],
-        expected_value: &[u8],
-    ) -> Result<(), RocksDbWalletError> {
-        let observed = self.raw(column_family_name, key)?.ok_or(
-            RocksDbWalletError::ProjectionTransitionRejected {
-                reason: "wallet transition attempts to remove an absent logical row",
-            },
-        )?;
-        if observed != expected_value {
-            return Err(RocksDbWalletError::ProjectionTransitionRejected {
-                reason: "wallet transition logical row differs from its expected durable bytes",
-            });
-        }
-        self.remove_row_after_value_observed(family, column_family_name, key, expected_value)
     }
 
     fn remove_row_after_value_observed(
@@ -3927,16 +3962,15 @@ mod tests {
     /// remove it, reads its address-index row, reads its balance once to
     /// check the new total, once to compute it, and once to remove the old
     /// row, and proves its spent row absent: 7 reads. A created output proves
-    /// its unspent and spent rows absent, proves them absent again before it
-    /// inserts the output, proves its address-index row absent, and proves its
-    /// balance absent to check, compute, and insert the new total: 8 reads.
+    /// its unspent, spent, and address-index rows absent, and proves its
+    /// balance absent to check, compute, and insert the new total: 6 reads.
     /// The same-block spend proves its spent row absent again. Address
     /// transactions, block hashes, and undo rows cost what they cost with the memo.
     const fn unremembered_read_gate_keys_read() -> u64 {
         let spends = READ_GATE_SPENDS as u64;
         let created_outputs = READ_GATE_CREATED_OUTPUTS as u64;
         let touched_addresses = spends + created_outputs + 1;
-        7 * spends + 8 * created_outputs + 1 + touched_addresses + 3
+        7 * spends + 6 * created_outputs + 1 + touched_addresses + 3
     }
 
     #[test]
@@ -5086,7 +5120,7 @@ mod tests {
         )?;
         planner.delete_raw(TRANSPARENT_ADDRESS_BALANCE_COLUMN_FAMILY, &address_key)?;
         let planned_rows = planner
-            .into_publication(wallet.ready_evidence().source_position)
+            .into_publication(wallet.ready_evidence().source_position)?
             .rows;
         assert_eq!(planned_rows.len(), 3);
 

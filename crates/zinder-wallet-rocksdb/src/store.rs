@@ -1605,6 +1605,15 @@ impl RocksDbWalletFollowingStore {
         self.store.ready_evidence()
     }
 
+    /// Returns the physical `RocksDB` database identity of this wallet store.
+    pub fn database_identity(&self) -> Result<Vec<u8>, RocksDbWalletError> {
+        self.store
+            .bounded_open
+            .db
+            .get_db_identity()
+            .map_err(|source| RocksDbWalletError::rocksdb("read database identity", source))
+    }
+
     /// Returns the size of the last transition this handle published, or
     /// `None` before its first.
     #[must_use]

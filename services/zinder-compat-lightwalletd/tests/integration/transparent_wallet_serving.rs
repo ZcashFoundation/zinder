@@ -1313,23 +1313,25 @@ fn utxo_chain(
             .ok_or_else(|| eyre::eyre!("UTXO fixture must include block {height}"))?;
         let (block_height, block_hash) = (block.height, block.hash);
         let txid = history_transaction_id(height);
-        chain = chain.with_transaction_rows(FixtureTransactionRows::from_raw_transaction(
+        let mut transaction = FixtureTransactionRows::from_raw_transaction(
             txid,
             block_height,
             block_hash,
             0,
             history_transaction_bytes(height),
-        ));
-        for (index, (script_hash, script)) in (0..outputs_per_height).zip(scripts.iter().cycle()) {
-            chain = chain.with_address_output_index(TransparentUnspentOutput::new(
-                *script_hash,
-                script.clone(),
-                TransparentOutPoint::new(txid, index),
-                1,
-                block_height,
-                block_hash,
-            ));
-        }
+        );
+        transaction.facts.transparent_outputs = (0..outputs_per_height)
+            .zip(scripts.iter().cycle())
+            .map(|(index, (script_hash, script))| {
+                TransparentOutputFact::new(index, 1, script.clone(), *script_hash)
+            })
+            .collect();
+        transaction
+            .facts
+            .public_facts
+            .counts
+            .transparent_output_count = outputs_per_height;
+        chain = chain.with_transaction_rows(transaction);
     }
     Ok(chain)
 }

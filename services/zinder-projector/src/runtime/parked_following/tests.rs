@@ -1240,13 +1240,202 @@ async fn parked_follower_preserves_retention_across_writer_pruning_and_resumes_a
     assert_eq!(control.calls.snapshot().releases, 0);
     assert_eq!(control.prune_all_before_tip()?, 2);
 
-    Box::pin(resume_after_limit_increase(
-        temporary.path(),
-        config,
-        &control,
-    ))
-    .await?;
+    Box::pin(resume_after_limit_increase(config, &control)).await?;
     server_cancel.cancel();
+    Ok(())
+}
+
+struct SideBySideFollower {
+    config: ProjectorConfig,
+    secondary: RocksDbCanonicalSecondary,
+    wallet: zinder_wallet_rocksdb::RocksDbWalletFollowingStore,
+}
+
+fn build_side_by_side_wallet(
+    root: &Path,
+    writer: &RocksDbCanonicalStore,
+    suffix: &str,
+) -> TestResult<(PathBuf, zinder_wallet_rocksdb::RocksDbWalletFollowingStore)> {
+    let wallet_path = root.join(format!("wallet-{suffix}"));
+    let options = RocksDbWalletBuildOptions {
+        supported_reorg_depth: REORG_WINDOW_BLOCKS,
+        ..RocksDbWalletBuildOptions::for_local_tests()
+    };
+    drop(build_wallet_from_canonical(writer, &wallet_path, options)?);
+    let wallet = RocksDbWalletStore::open_ready_for_following(
+        &wallet_path,
+        Network::ZcashRegtest,
+        RocksDbResourceBudget::for_local_tests(),
+    )?;
+    Ok((wallet_path, wallet))
+}
+
+fn open_side_by_side_follower(
+    root: &Path,
+    endpoint: &str,
+    suffix: &str,
+    wallet: zinder_wallet_rocksdb::RocksDbWalletFollowingStore,
+    max_transition_logical_bytes: u64,
+) -> TestResult<SideBySideFollower> {
+    let reorg_policy = CanonicalReorgPolicy::new(REORG_WINDOW_BLOCKS)?;
+    let secondary_path = root.join(format!("canonical-secondary-{suffix}"));
+    let secondary = RocksDbCanonicalSecondary::open_ready(
+        root.join("canonical"),
+        &secondary_path,
+        &zinder_testkit::sample_regtest_upgrade_activations(),
+        zinder_store::CanonicalStoreRequirements::for_blob_retention(RawBlobRetention::None),
+        reorg_policy,
+        RocksDbResourceBudget::for_local_tests(),
+    )?;
+    let mut config = park_config(root, endpoint, "127.0.0.1:0".parse()?)?;
+    config.projector_control.listen_addr = None;
+    config.wallet_path = root.join(format!("wallet-{suffix}"));
+    config.canonical_secondary_path = secondary_path;
+    config.follow.parked_retention_lease_duration = Duration::from_millis(400);
+    config.follow.max_transition_logical_bytes =
+        NonZeroU64::new(max_transition_logical_bytes).ok_or("limit must be nonzero")?;
+    Ok(SideBySideFollower {
+        config,
+        secondary,
+        wallet,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn side_by_side_follower_advance_preserves_another_parked_wallets_retention_lease()
+-> TestResult {
+    let Some(canonical_control_listener) = bind_loopback().await? else {
+        return Ok(());
+    };
+    let temporary = TempDir::new()?;
+    let canonical_path = temporary.path().join("canonical");
+    let reorg_policy = CanonicalReorgPolicy::new(REORG_WINDOW_BLOCKS)?;
+    let (writer, block_one_id) = baseline_writer(&canonical_path, reorg_policy)?;
+    let (_, wallet_a) = build_side_by_side_wallet(temporary.path(), &writer, "a")?;
+    let (_, wallet_b) = build_side_by_side_wallet(temporary.path(), &writer, "b")?;
+    let fence = writer.event_fence();
+    let (writer, _) = writer.commit_live_append(
+        CanonicalLiveAppend::new(
+            fence,
+            dense_canonical_block(2, [0x11; 32], [0x22; 32])?,
+            Vec::new(),
+            block_one_id,
+            UnixTimestampMillis::new(2),
+        ),
+        &zinder_testkit::sample_regtest_upgrade_activations(),
+    )?;
+
+    let control = RecordingCanonicalControl::new(writer);
+    let server_cancel = CancellationToken::new();
+    let endpoint = spawn_canonical_control(
+        canonical_control_listener,
+        control.clone(),
+        server_cancel.clone(),
+    )?;
+
+    let follower_a = open_side_by_side_follower(
+        temporary.path(),
+        &endpoint,
+        "a",
+        wallet_a,
+        TRANSITION_LIMIT_BYTES,
+    )?;
+    let follower_b =
+        open_side_by_side_follower(temporary.path(), &endpoint, "b", wallet_b, 16 * 1024 * 1024)?;
+    let config_a = follower_a.config.clone();
+
+    {
+        let readiness_a = Readiness::default();
+        let cancel_a = CancellationToken::new();
+        let canonical_control_a =
+            CanonicalWriterControlClient::connect(&config_a.ingest_control_addr, None, None)
+                .await?;
+        let owner_control_a =
+            ProjectorControlTasks::start(&config_a.projector_control, &cancel_a).await?;
+        let following_a = run_continuous_wallet_following(
+            &config_a,
+            &readiness_a,
+            cancel_a.clone(),
+            follower_a.secondary,
+            canonical_control_a,
+            follower_a.wallet,
+            owner_control_a,
+        );
+        tokio::pin!(following_a);
+        let drive_both =
+            drive_side_by_side_park_and_advance(&control, &readiness_a, &cancel_a, follower_b);
+        tokio::pin!(drive_both);
+        tokio::select! {
+            outcome = &mut following_a => {
+                return Err(format!("parked follower A exited unexpectedly: {outcome:?}").into());
+            }
+            outcome = &mut drive_both => outcome?,
+        }
+        following_a.await?;
+    }
+    assert_eq!(control.prune_all_before_tip()?, 2);
+
+    Box::pin(resume_after_limit_increase(config_a, &control)).await?;
+    server_cancel.cancel();
+    Ok(())
+}
+
+async fn drive_side_by_side_park_and_advance(
+    control: &RecordingCanonicalControl,
+    readiness_a: &Readiness,
+    cancel_a: &CancellationToken,
+    follower_b: SideBySideFollower,
+) -> TestResult {
+    let parked = wait_for_report(readiness_a, "follower A initial park", |report| {
+        matches!(
+            report.cause,
+            ReadinessCause::WalletTransitionLimitExceeded { .. }
+        )
+    })
+    .await?;
+    assert_eq!(parked.current_height, Some(1));
+    assert_eq!(control.calls.snapshot().acquires, 1);
+
+    control.append(empty_canonical_block(3, [0x22; 32], [0x23; 32])?)?;
+    control.append(empty_canonical_block(4, [0x23; 32], [0x24; 32])?)?;
+    wait_for_report(readiness_a, "follower A target height 4", |report| {
+        report.target_height == Some(4)
+    })
+    .await?;
+
+    let readiness_b = Readiness::default();
+    let cancel_b = CancellationToken::new();
+    let canonical_control_b =
+        CanonicalWriterControlClient::connect(&follower_b.config.ingest_control_addr, None, None)
+            .await?;
+    let owner_control_b =
+        ProjectorControlTasks::start(&follower_b.config.projector_control, &cancel_b).await?;
+    let following_b = run_continuous_wallet_following(
+        &follower_b.config,
+        &readiness_b,
+        cancel_b.clone(),
+        follower_b.secondary,
+        canonical_control_b,
+        follower_b.wallet,
+        owner_control_b,
+    );
+    tokio::pin!(following_b);
+    let wait_b_ready = wait_for_report(&readiness_b, "follower B catches up to 4", |report| {
+        report.is_ready && report.current_height == Some(4)
+    });
+    tokio::pin!(wait_b_ready);
+    tokio::select! {
+        outcome = &mut following_b => {
+            return Err(format!("follower B exited unexpectedly: {outcome:?}").into());
+        }
+        outcome = &mut wait_b_ready => { outcome?; }
+    }
+    cancel_b.cancel();
+    following_b.await?;
+    // Follower B's advance (and startup cleanup attempt) used B's lease identity
+    // and therefore left follower A's parked retention anchor intact at sequence 2.
+    assert_eq!(control.prune_all_before_tip()?, 2);
+    cancel_a.cancel();
     Ok(())
 }
 
@@ -1330,7 +1519,6 @@ async fn drive_parked_pruning_and_renewal(
 }
 
 async fn resume_after_limit_increase(
-    root: &Path,
     mut config: ProjectorConfig,
     control: &RecordingCanonicalControl,
 ) -> TestResult {
@@ -1339,7 +1527,7 @@ async fn resume_after_limit_increase(
     let reorg_policy = CanonicalReorgPolicy::new(REORG_WINDOW_BLOCKS)?;
     let secondary = RocksDbCanonicalSecondary::open_ready(
         &config.canonical_path,
-        root.join("canonical-secondary"),
+        &config.canonical_secondary_path,
         &zinder_testkit::sample_regtest_upgrade_activations(),
         zinder_store::CanonicalStoreRequirements::for_blob_retention(RawBlobRetention::None),
         reorg_policy,
