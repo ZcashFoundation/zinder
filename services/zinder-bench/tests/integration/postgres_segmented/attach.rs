@@ -983,6 +983,7 @@ async fn replay_and_validate_attached_rollback(
     let reader_conn = connect_postgres(database_url, "fresh attach rollback reader").await?;
     validate_persisted_state_read_only(&reader_conn.client, &expectations, blob_store).await?;
     close_postgres(reader_conn).await?;
+    assert_persisted_frontiers_match(fixtures, database_url, schema).await?;
     Ok(())
 }
 

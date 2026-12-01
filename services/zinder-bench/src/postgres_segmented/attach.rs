@@ -832,7 +832,7 @@ fn attached_prepare_state(
     }
     verify_attached_prepare_state(&prepare_state, build, predecessor, state)?;
     let policy = CheckpointPolicy {
-        build_tip: None,
+        build_tip: Some(build.tip.height),
         every_block_from: build.tip.height.next(),
     };
     let run_start_height = build
