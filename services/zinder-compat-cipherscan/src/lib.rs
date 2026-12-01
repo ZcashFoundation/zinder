@@ -22454,7 +22454,14 @@ mod tests {
         assert_eq!(json!(usage_clock_peak_to_low_ratio(10, 5)), json!(2.0));
     }
 
-    const MAINNET_NU7_HEIGHT: u32 = 3_543_405;
+    /// NU7 activation height from the pinned `zebra-chain` cohort, so a
+    /// cohort bump that moves it moves these tests with it.
+    fn mainnet_nu7_height() -> Result<u32, CipherscanRestError> {
+        NetworkUpgrade::Nu7
+            .activation_height(&zebra_network_for(Network::ZcashMainnet)?)
+            .map(|height| height.0)
+            .ok_or_else(|| chain_economics_unavailable("Mainnet NU7 activation height"))
+    }
     const THIRTY_DAYS_SECONDS: i64 = 30 * 86_400;
 
     /// Builds the usage-clock response for `period` over a synthetic Mainnet
@@ -22537,13 +22544,15 @@ mod tests {
     #[test]
     fn usage_clock_period_before_nu7_counts_75_second_blocks() -> Result<(), CipherscanRestError> {
         // 30 days at 75 seconds is 34,560 blocks.
-        assert_usage_clock_covers_thirty_days(3_000_000, 3_000_000 - 34_559)
+        // The last block before NU7 ends a window of 75-second blocks.
+        let tip_height = mainnet_nu7_height()? - 1;
+        assert_usage_clock_covers_thirty_days(tip_height, tip_height - 34_559)
     }
 
     #[test]
     fn usage_clock_period_after_nu7_counts_25_second_blocks() -> Result<(), CipherscanRestError> {
         // 30 days at 25 seconds is 103,680 blocks.
-        let tip_height = MAINNET_NU7_HEIGHT + 200_000;
+        let tip_height = mainnet_nu7_height()? + 200_000;
         assert_usage_clock_covers_thirty_days(tip_height, tip_height - 103_679)
     }
 
@@ -22552,8 +22561,9 @@ mod tests {
     -> Result<(), CipherscanRestError> {
         // 10 days after activation at 25 seconds is 34,560 blocks, and the
         // other 20 days before it at 75 seconds is 23,040 blocks.
-        let tip_height = MAINNET_NU7_HEIGHT + 34_560 - 1;
-        assert_usage_clock_covers_thirty_days(tip_height, MAINNET_NU7_HEIGHT - 23_040)
+        let nu7_height = mainnet_nu7_height()?;
+        let tip_height = nu7_height + 34_560 - 1;
+        assert_usage_clock_covers_thirty_days(tip_height, nu7_height - 23_040)
     }
 
     #[test]
@@ -22565,10 +22575,10 @@ mod tests {
         assert_eq!(clock["periodCapped"], json!(false));
 
         let (all_window, all_clock) =
-            synthetic_usage_clock(MAINNET_NU7_HEIGHT, "all", MAX_USAGE_CLOCK_BLOCKS)?;
+            synthetic_usage_clock(mainnet_nu7_height()?, "all", MAX_USAGE_CLOCK_BLOCKS)?;
         assert_eq!(
             all_window.start_height,
-            MAINNET_NU7_HEIGHT - (MAX_USAGE_CLOCK_BLOCKS - 1)
+            mainnet_nu7_height()? - (MAX_USAGE_CLOCK_BLOCKS - 1)
         );
         assert_eq!(all_clock["periodCapped"], json!(true));
         Ok(())
