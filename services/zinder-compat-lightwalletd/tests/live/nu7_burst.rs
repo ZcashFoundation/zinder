@@ -41,7 +41,7 @@ use zinder_query::{
     WalletServingQuery, WalletServingReadPair,
 };
 use zinder_runtime::{
-    BrowserOrigins, ClientAddressSource, GrpcProxyProtocol, RangeAdmissionPolicy, Readiness,
+    ClientAddressSource, CorsOrigins, GrpcProxyProtocol, RangeAdmissionPolicy, Readiness,
     ReadinessState, RuntimeService, SupervisedRuntime,
 };
 use zinder_source::{NodeAuth, NodeSource as _, NodeTarget, ZebraJsonRpcSource};
@@ -449,7 +449,8 @@ impl ServingMode {
         let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd);
         let readiness = Readiness::new(ReadinessState::ready(Some(height)));
         let settings = BrowserListener {
-            browser_origins: &BrowserOrigins::default(),
+            grpc_web: false,
+            cors_origins: &CorsOrigins::default(),
             client_address: ClientAddressSource::default(),
             proxy_protocol: GrpcProxyProtocol::default(),
             tls: None,

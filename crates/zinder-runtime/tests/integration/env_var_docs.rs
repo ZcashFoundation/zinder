@@ -168,7 +168,8 @@ fn dummy_value_for(toml_path: &str) -> &'static str {
         "deployment.profile" | "compat.serving" => "wallet",
         "query.range_admission.client_key" | "compat.range_admission.client_key" => "connection",
         path if path.ends_with(".method") => "none",
-        path if path.ends_with(".browser_origins") => "https://wallet.example",
+        path if path.ends_with(".cors_origins") => "https://wallet.example",
+        path if path.ends_with(".grpc_web") => "false",
         path if path.ends_with(".response_compression") => "zstd",
         path if path.ends_with("proxy_protocol_trusted_cidrs")
             || path.ends_with("trusted_aggregator_cidrs") =>

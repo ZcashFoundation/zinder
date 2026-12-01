@@ -35,8 +35,8 @@ use zinder_query::{
     WalletServingReadPair,
 };
 use zinder_runtime::{
-    BrowserOrigins, ClientAddressSource, GrpcProxyProtocol, GrpcRangeAdmission,
-    RangeAdmissionPolicy, Readiness, ReadinessState, RuntimeService, SupervisedRuntime,
+    ClientAddressSource, CorsOrigins, GrpcProxyProtocol, GrpcRangeAdmission, RangeAdmissionPolicy,
+    Readiness, ReadinessState, RuntimeService, SupervisedRuntime,
 };
 use zinder_store::{CURRENT_ARTIFACT_SCHEMA_VERSION, MempoolEventEnvelope};
 use zinder_testkit::{ChainFixture, WalletServingStoreFixture, sample_regtest_upgrade_activations};
@@ -108,7 +108,8 @@ impl GatewayFixture {
         let incoming = TcpListener::bind("127.0.0.1:0").await?;
         let address = incoming.local_addr()?;
         let listener = BrowserListener {
-            browser_origins: &BrowserOrigins::default(),
+            grpc_web: false,
+            cors_origins: &CorsOrigins::default(),
             client_address: ClientAddressSource::Connection,
             proxy_protocol: GrpcProxyProtocol::default(),
             tls: None,

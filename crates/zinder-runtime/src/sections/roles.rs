@@ -6,7 +6,7 @@ use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    BrowserOrigins, GrpcRangeAdmission, PublicGrpcTlsSection, QueryTlsSection, RangeClientKey,
+    CorsOrigins, GrpcRangeAdmission, PublicGrpcTlsSection, QueryTlsSection, RangeClientKey,
     ResponseCompression,
     config::{RedactedCidrs, RedactedUrl, SecretInput, Toggle},
 };
@@ -392,9 +392,12 @@ pub struct QuerySection {
     /// Opt-in PEM TLS for the public gRPC listener.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tls: Option<QueryTlsSection>,
-    /// CORS origin allowlist for browser gRPC-Web clients (`"none"` or `[]` disables).
+    /// Whether the listener accepts gRPC-Web framing (default `true`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grpc_web: Option<bool>,
+    /// CORS origins granted browser gRPC-Web access (`"none"` or `[]` grants none).
     #[serde(default)]
-    pub browser_origins: BrowserOrigins,
+    pub cors_origins: CorsOrigins,
     /// Response encodings the listener may send (`"none"`, the default, sends identity).
     #[serde(default, skip_serializing_if = "ResponseCompression::is_disabled")]
     pub response_compression: ResponseCompression,
@@ -458,7 +461,8 @@ impl QuerySection {
     pub fn is_empty(&self) -> bool {
         self.listen_addr.is_none()
             && self.tls.is_none()
-            && self.browser_origins.is_empty()
+            && self.grpc_web.is_none()
+            && self.cors_origins.is_empty()
             && self.response_compression.is_disabled()
             && self.reorg_window_blocks.is_none()
             && self.pair_convergence_attempts.is_none()
@@ -510,9 +514,12 @@ pub struct CompatSection {
     /// Opt-in PEM TLS for the public gRPC listener.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tls: Option<PublicGrpcTlsSection>,
-    /// CORS origin allowlist for browser gRPC-Web clients (`"none"` or `[]` disables).
+    /// Whether the listener accepts gRPC-Web framing (default `true`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grpc_web: Option<bool>,
+    /// CORS origins granted browser gRPC-Web access (`"none"` or `[]` grants none).
     #[serde(default)]
-    pub browser_origins: BrowserOrigins,
+    pub cors_origins: CorsOrigins,
     /// Response encodings the listener may send (`"none"`, the default, sends identity).
     #[serde(default, skip_serializing_if = "ResponseCompression::is_disabled")]
     pub response_compression: ResponseCompression,
@@ -590,7 +597,8 @@ impl Default for CompatSection {
         Self {
             listen_addr: None,
             tls: None,
-            browser_origins: BrowserOrigins::default(),
+            grpc_web: None,
+            cors_origins: CorsOrigins::default(),
             response_compression: ResponseCompression::default(),
             reorg_window_blocks: None,
             pair_convergence_attempts: None,
@@ -620,7 +628,8 @@ impl CompatSection {
     pub fn is_empty(&self) -> bool {
         self.listen_addr.is_none()
             && self.tls.is_none()
-            && self.browser_origins.is_empty()
+            && self.grpc_web.is_none()
+            && self.cors_origins.is_empty()
             && self.response_compression.is_disabled()
             && self.reorg_window_blocks.is_none()
             && self.pair_convergence_attempts.is_none()
@@ -653,9 +662,12 @@ pub struct ExplorerSection {
     /// Opt-in PEM TLS for the public gRPC listener.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tls: Option<PublicGrpcTlsSection>,
-    /// CORS origin allowlist for browser gRPC-Web clients (`"none"` or `[]` disables).
+    /// Whether the listener accepts gRPC-Web framing (default `true`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grpc_web: Option<bool>,
+    /// CORS origins granted browser gRPC-Web access (`"none"` or `[]` grants none).
     #[serde(default)]
-    pub browser_origins: BrowserOrigins,
+    pub cors_origins: CorsOrigins,
     /// Response encodings the listener may send (`"none"`, the default, sends identity).
     #[serde(default, skip_serializing_if = "ResponseCompression::is_disabled")]
     pub response_compression: ResponseCompression,
@@ -679,7 +691,8 @@ impl ExplorerSection {
     pub fn is_empty(&self) -> bool {
         self.listen_addr.is_none()
             && self.tls.is_none()
-            && self.browser_origins.is_empty()
+            && self.grpc_web.is_none()
+            && self.cors_origins.is_empty()
             && self.response_compression.is_disabled()
             && self.bearer_token_path.is_none()
             && self.bearer_token.is_none()

@@ -8,7 +8,7 @@ use tower_http::validate_request::{ValidateRequest, ValidateRequestHeaderLayer};
 use zinder_proto::compat::lightwalletd::compact_tx_streamer_server::SERVICE_NAME;
 
 use zinder_runtime::{
-    BrowserOrigins, ClientAddressSource, GrpcProxyProtocol, PublicGrpcTls, RangeAdmissionPolicy,
+    ClientAddressSource, CorsOrigins, GrpcProxyProtocol, PublicGrpcTls, RangeAdmissionPolicy,
     WalletRpcMetricsLayer, is_grpc_web_request,
 };
 
@@ -44,7 +44,8 @@ where
     S::Future: Send + 'static,
 {
     let listener = BrowserListener {
-        browser_origins: &config.browser_origins,
+        grpc_web: config.grpc_web,
+        cors_origins: &config.cors_origins,
         client_address: config.client_address_source,
         proxy_protocol: config.proxy_protocol.clone(),
         tls: config.tls.as_ref(),
@@ -55,7 +56,8 @@ where
 
 /// The settings of the compatibility listener that its transport reads.
 pub(crate) struct BrowserListener<'a> {
-    pub(crate) browser_origins: &'a BrowserOrigins,
+    pub(crate) grpc_web: bool,
+    pub(crate) cors_origins: &'a CorsOrigins,
     pub(crate) client_address: ClientAddressSource,
     pub(crate) proxy_protocol: GrpcProxyProtocol,
     pub(crate) tls: Option<&'a PublicGrpcTls>,
@@ -89,7 +91,7 @@ where
             server
                 .with_tls(listener.tls.cloned())
                 .with_proxy_protocol(listener.proxy_protocol.clone())
-                .with_browser_transport(listener.browser_origins, SERVICE_NAME)
+                .with_grpc_web_transport(listener.grpc_web, listener.cors_origins, SERVICE_NAME)
                 .layer(wallet_layers(
                     listener.range_admission.clone(),
                     listener.client_address,

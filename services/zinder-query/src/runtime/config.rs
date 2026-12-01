@@ -10,7 +10,7 @@ use std::{
 use thiserror::Error;
 use zinder_core::Network;
 use zinder_runtime::{
-    BearerToken, BearerTokenError, BrowserOrigins, ClientAddressSource, ConfigError, ConfigLoader,
+    BearerToken, BearerTokenError, ClientAddressSource, ConfigError, ConfigLoader, CorsOrigins,
     DEFAULT_ALLOW_PUBLIC_BIND, DeploymentProfile, DeploymentSection, GrpcProxyProtocol,
     IngestControlSection, NetworkSection, OpsSection, OpsServerError, PublicGrpcTls, QuerySection,
     RangeAdmissionPolicy, RedactedCidrs, ResolvedCanonicalSecondaryStorage,
@@ -58,8 +58,10 @@ pub struct QueryConfig {
     pub listen_addr: SocketAddr,
     /// Validated TLS identity for the public gRPC listener.
     pub tls: Option<PublicGrpcTls>,
-    /// Browser origins permitted to use gRPC-Web. An empty list disables it.
-    pub browser_origins: BrowserOrigins,
+    /// Whether the listener accepts gRPC-Web framing.
+    pub grpc_web: bool,
+    /// Browser origins granted CORS access to gRPC-Web.
+    pub cors_origins: CorsOrigins,
     /// Response encodings the gRPC listener may send. Disabled by default.
     pub response_compression: ResponseCompression,
     /// Operational HTTP endpoint listen address, or `None` when disabled.
@@ -247,7 +249,8 @@ pub fn query_config_toml(config: &QueryConfig) -> Result<String, QueryConfigErro
         query: QuerySection {
             listen_addr: Some(config.listen_addr.to_string()),
             tls: config.tls.as_ref().map(PublicGrpcTls::query_section),
-            browser_origins: config.browser_origins.clone(),
+            grpc_web: Some(config.grpc_web),
+            cors_origins: config.cors_origins.clone(),
             response_compression: config.response_compression,
             reorg_window_blocks: Some(config.canonical_reorg_policy.reorg_window_blocks()),
             pair_convergence_attempts: Some(config.pair_convergence_attempts.get()),
@@ -457,7 +460,11 @@ pub fn resolve_query_config_from_raw(
         ingest_control_bearer_token: ingest_control.bearer_token,
         listen_addr: listeners.listen_addr,
         tls: listeners.tls,
-        browser_origins: config.query.browser_origins,
+        grpc_web: config
+            .query
+            .grpc_web
+            .unwrap_or(zinder_runtime::section_defaults::DEFAULT_GRPC_WEB),
+        cors_origins: config.query.cors_origins,
         response_compression: config.query.response_compression,
         ops_listen_addr: listeners.ops_listen_addr,
         observability: config.observability,

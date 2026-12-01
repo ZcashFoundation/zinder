@@ -228,29 +228,52 @@ fn format_unknown_field(field: &str, expected: &[&str], parent_path: &str) -> St
     } else {
         format!(" for key `{parent_path}`")
     };
-    let rename_hint = removed_key_replacement(parent_path, field).map_or_else(String::new, |key| {
-        format!(
-            ". `{parent_path}.{field}` was renamed to `{parent_path}.{key}`; set `{parent_path}.{key}` \
-             in TOML or `ZINDER_{}__{}` in the environment",
-            parent_path.to_ascii_uppercase(),
-            key.to_ascii_uppercase(),
-        )
-    });
+    let rename_hint = removed_key_replacement(parent_path, field)
+        .map_or_else(String::new, |keys| {
+            removed_key_hint(parent_path, field, keys)
+        });
     format!("unknown field `{field}`, {expected_clause}{suffix}{rename_hint}")
 }
 
+fn removed_key_hint(parent_path: &str, field: &str, replacements: &[&str]) -> String {
+    let section = parent_path.to_ascii_uppercase();
+    let keys: Vec<String> = replacements
+        .iter()
+        .map(|key| format!("`{parent_path}.{key}`"))
+        .collect();
+    let variables: Vec<String> = replacements
+        .iter()
+        .map(|key| format!("`ZINDER_{section}__{}`", key.to_ascii_uppercase()))
+        .collect();
+    match (keys.as_slice(), variables.as_slice()) {
+        ([key], [variable]) => format!(
+            ". `{parent_path}.{field}` was renamed to {key}; set {key} in TOML or {variable} \
+             in the environment"
+        ),
+        _ => format!(
+            ". `{parent_path}.{field}` was replaced by {}; set them in TOML or {} in the \
+             environment",
+            keys.join(" and "),
+            variables.join(" and "),
+        ),
+    }
+}
+
 /// Keys that earlier releases accepted and the strict loader now rejects,
-/// as `(section, removed key, replacement key)`.
-const REMOVED_KEYS: &[(&str, &str, &str)] = &[
-    ("storage", "canonical_path", "path"),
-    ("storage", "canonical_secondary_path", "secondary_path"),
+/// as `(section, removed key, replacement keys)`.
+const REMOVED_KEYS: &[(&str, &str, &[&str])] = &[
+    ("storage", "canonical_path", &["path"]),
+    ("storage", "canonical_secondary_path", &["secondary_path"]),
+    ("query", "browser_origins", &["grpc_web", "cors_origins"]),
+    ("compat", "browser_origins", &["grpc_web", "cors_origins"]),
+    ("explorer", "browser_origins", &["grpc_web", "cors_origins"]),
 ];
 
-fn removed_key_replacement(parent_path: &str, field: &str) -> Option<&'static str> {
+fn removed_key_replacement(parent_path: &str, field: &str) -> Option<&'static [&'static str]> {
     REMOVED_KEYS
         .iter()
         .find(|(section, removed, _)| *section == parent_path && *removed == field)
-        .map(|(_, _, replacement)| *replacement)
+        .map(|(_, _, replacements)| *replacements)
 }
 
 fn format_expected_fields(expected: &[&str]) -> String {

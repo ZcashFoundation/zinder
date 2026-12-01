@@ -18,7 +18,7 @@ use zinder_proto::compat::lightwalletd::{
 };
 use zinder_query::RocksDbCanonicalReader;
 use zinder_runtime::{
-    BrowserOrigins, ClientAddressSource, GrpcRangeAdmission, RangeAdmissionPolicy, Readiness,
+    ClientAddressSource, CorsOrigins, GrpcRangeAdmission, RangeAdmissionPolicy, Readiness,
     ReadinessState, WalletRpcMetricsLayer,
 };
 
@@ -59,7 +59,8 @@ async fn a_wallet_over_its_range_quota_does_not_interrupt_independent_wallets() 
     let endpoint = Endpoint::from_shared(format!("http://{}", listener.local_addr()?))?
         .timeout(Duration::from_secs(5));
     let config = BrowserListener {
-        browser_origins: &BrowserOrigins::default(),
+        grpc_web: false,
+        cors_origins: &CorsOrigins::default(),
         client_address: ClientAddressSource::Connection,
         tls: None,
         proxy_protocol: GrpcProxyProtocol::default(),

@@ -231,7 +231,7 @@ ZINDER_NETWORK__NAME=zcash-testnet
 ZINDER_NODE__JSON_RPC_ADDR=http://zakura:18232
 ZINDER_NODE__AUTH__METHOD=cookie
 ZINDER_NODE__AUTH__PATH=/var/run/auth/.cookie
-ZINDER_COMPAT__BROWSER_ORIGINS=https://wallet.example
+ZINDER_COMPAT__CORS_ORIGINS=https://wallet.example
 ZINDER_QUERY__TRUST_PROXY_CLIENT_ADDRESS=true
 ZINDER_COMPAT__TRUST_PROXY_CLIENT_ADDRESS=true
 ZINDER_EXPLORER__TRUST_PROXY_CLIENT_ADDRESS=true
@@ -261,8 +261,8 @@ jq -e '
   and $services["zinder-serve"].command == ["serve", "--readers-only"]
   and $services["zinder-index"].environment.ZINDER_DEPLOYMENT__PROFILE == "explorer"
   and $services["zinder-serve"].environment.ZINDER_DEPLOYMENT__PROFILE == "explorer"
-  and $services["zinder-index"].environment.ZINDER_COMPAT__BROWSER_ORIGINS == "https://wallet.example"
-  and $services["zinder-serve"].environment.ZINDER_COMPAT__BROWSER_ORIGINS == "https://wallet.example"
+  and $services["zinder-index"].environment.ZINDER_COMPAT__CORS_ORIGINS == "https://wallet.example"
+  and $services["zinder-serve"].environment.ZINDER_COMPAT__CORS_ORIGINS == "https://wallet.example"
   and $services["zinder-serve"].environment.ZINDER_QUERY__TRUST_PROXY_CLIENT_ADDRESS == "true"
   and $services["zinder-serve"].environment.ZINDER_COMPAT__TRUST_PROXY_CLIENT_ADDRESS == "true"
   and $services["zinder-serve"].environment.ZINDER_EXPLORER__TRUST_PROXY_CLIENT_ADDRESS == "true"

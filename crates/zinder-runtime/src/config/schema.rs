@@ -582,7 +582,7 @@ mod tests {
         cfg.query.proxy_protocol_trusted_cidrs =
             toml::from_str::<QuerySection>("proxy_protocol_trusted_cidrs = \"10.0.0.0/8\"")?
                 .proxy_protocol_trusted_cidrs;
-        cfg.compat.browser_origins = crate::BrowserOrigins::default();
+        cfg.compat.cors_origins = crate::CorsOrigins::default();
         cfg.compat.proxy_protocol_trusted_cidrs =
             toml::from_str::<CompatSection>("proxy_protocol_trusted_cidrs = \"192.168.0.0/16\"")?
                 .proxy_protocol_trusted_cidrs;

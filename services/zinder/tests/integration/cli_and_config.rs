@@ -332,7 +332,7 @@ fn invalid_sections_and_the_removed_explorer_views_setting_are_rejected() -> eyr
 }
 
 #[test]
-fn explorer_print_config_preserves_browser_origins_and_redacts_urls() -> eyre::Result<()> {
+fn explorer_print_config_preserves_cors_origins_and_redacts_urls() -> eyre::Result<()> {
     let sandbox = TempDir::new()?;
     let storage_root = sandbox.path().join("explorer-root");
     let config_body = format!(
@@ -341,7 +341,7 @@ fn explorer_print_config_preserves_browser_origins_and_redacts_urls() -> eyre::R
             "[storage]\ndata_dir = \"{}\"\n\n",
             "[node]\njson_rpc_addr = \"http://127.0.0.1:18232\"\n\n",
             "[explorer]\nwallet_query_endpoint = \"http://exp-user:exp-secret@127.0.0.1:9102/?tok=wq-secret#frag\"\n",
-            "browser_origins = [\"https://explorer.example\"]\n\n",
+            "cors_origins = [\"https://explorer.example\"]\n\n",
             "[cipherscan]\n",
             "explorer_query_endpoint = \"http://cs-exp:cs-exp-secret@127.0.0.1:9068/?k=1\"\n",
             "wallet_query_endpoint = \"http://cs-wal:cs-wal-secret@127.0.0.1:9102/?k=2\"\n",
@@ -367,7 +367,7 @@ fn explorer_print_config_preserves_browser_origins_and_redacts_urls() -> eyre::R
         ],
     ] {
         let output = zinder_command(&args)
-            .env("ZINDER_QUERY__BROWSER_ORIGINS", "https://wallet.example")
+            .env("ZINDER_QUERY__CORS_ORIGINS", "https://wallet.example")
             .output()?;
         assert!(
             output.status.success(),
@@ -399,7 +399,7 @@ fn explorer_print_config_preserves_browser_origins_and_redacts_urls() -> eyre::R
             ("explorer", "https://explorer.example"),
         ] {
             assert_eq!(
-                printed[role]["browser_origins"],
+                printed[role]["cors_origins"],
                 toml::Value::try_from([origin])?
             );
         }

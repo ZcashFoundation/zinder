@@ -84,7 +84,7 @@ pub use auth::{
 pub use bind_guard::{
     BindAddressClass, classify_bind_address, guard_optional_serving_bind, guard_serving_bind,
 };
-pub use browser_transport::{BrowserOrigins, is_grpc_web_request};
+pub use browser_transport::{CorsOrigins, grpc_web_transport_layer, is_grpc_web_request};
 pub use canonical_fence_attestation::{
     CanonicalFenceConvergence, CanonicalFenceConvergenceError, CanonicalFenceConvergencePolicy,
     CanonicalFenceDivergence, CanonicalFenceLag, CanonicalFenceProbe, CanonicalFenceRelation,

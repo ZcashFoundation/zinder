@@ -57,7 +57,7 @@ hyper = { workspace = true, features = ["client", "http1", "http2"] }
 hyper-util = { workspace = true, features = ["http2"] }
 metrics-exporter-prometheus.workspace = true
 prost-types.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["http2"] }
 rust-rocksdb.workspace = true
 secrecy.workspace = true
 tempfile.workspace = true

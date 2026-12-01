@@ -4662,7 +4662,7 @@ async fn spawn_readyz(
 #[tokio::test]
 async fn compact_blocks_listener_serves_info_and_block_range_over_tls() -> eyre::Result<()> {
     use zinder_runtime::{
-        BrowserOrigins, ClientAddressSource, GrpcProxyProtocol, PublicGrpcTls, QueryTlsSection,
+        ClientAddressSource, CorsOrigins, GrpcProxyProtocol, PublicGrpcTls, QueryTlsSection,
         RangeAdmissionPolicy, RuntimeService, SecretInput, SupervisedRuntime,
     };
 
@@ -4700,7 +4700,8 @@ async fn compact_blocks_listener_serves_info_and_block_range_over_tls() -> eyre:
         adapter.into_server(),
         incoming,
         &super::super::listener::BrowserListener {
-            browser_origins: &BrowserOrigins::default(),
+            grpc_web: false,
+            cors_origins: &CorsOrigins::default(),
             client_address,
             tls: Some(&tls),
             proxy_protocol: GrpcProxyProtocol::default(),

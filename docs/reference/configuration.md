@@ -71,6 +71,8 @@ The loader enforces these rules:
 
 Every runtime, the projector included, reads its stores from `storage.path` and `storage.secondary_path`. The strict loader rejects `storage.canonical_path` and `storage.canonical_secondary_path`, and their `ZINDER_STORAGE__CANONICAL_PATH` and `ZINDER_STORAGE__CANONICAL_SECONDARY_PATH` variables, with `unknown field`, and the error names the replacement. Rename the key and keep the path. On `zinder-projector`, the matching command-line flags are `--canonical-path` and `--canonical-secondary-path`.
 
+The loader also rejects `query.browser_origins`, `compat.browser_origins`, and `explorer.browser_origins`, and their `ZINDER_QUERY__BROWSER_ORIGINS`, `ZINDER_COMPAT__BROWSER_ORIGINS`, and `ZINDER_EXPLORER__BROWSER_ORIGINS` variables, and the error names `grpc_web` and `cors_origins` in the same section. Move the origin list to `cors_origins`. gRPC-Web framing is controlled by `grpc_web`, which defaults to `true`; set it to `false` to keep a listener on native HTTP/2 gRPC. See [Browser access](#browser-access).
+
 [ADR-0021](../adrs/0021-shared-configuration-sections.md) records why sections such as `[node]`, `[ops]`, and `[security]` are shared by every runtime.
 
 ## Sections by runtime
@@ -236,7 +238,8 @@ Every `ZINDER_*` variable maps directly into the unified `ZinderConfig` schema (
 | `ZINDER_STORAGE__CANONICAL__ROCKSDB__MEMTABLE_BUDGET_BYTES` | zinder-ingest, zinder-projector, zinder-materializer, zinder-query, zinder-compat-lightwalletd, zinder-explorer | Optional | `storage.canonical.rocksdb.memtable_budget_bytes` | Canonical-store total RocksDB memtable budget across column families. Defaults to 268435456 for writers and 16777216 for readers. |
 | `ZINDER_STORAGE__CANONICAL__ROCKSDB__STATISTICS_LEVEL` | zinder-ingest, zinder-projector, zinder-materializer, zinder-query, zinder-compat-lightwalletd, zinder-explorer | Optional | `storage.canonical.rocksdb.statistics_level` | Canonical-store RocksDB statistics collection gate: `off`, `tickers`, or `full`. Defaults to `tickers`. |
 | `ZINDER_QUERY__LISTEN_ADDR` | zinder-query | Optional | `query.listen_addr` | Listen address for the native WalletQuery gRPC endpoint. Defaults to `127.0.0.1:9102`. |
-| `ZINDER_QUERY__BROWSER_ORIGINS` | zinder-query | Optional | `query.browser_origins` | Enables gRPC-Web on the WalletQuery listener for the configured origins. Use comma-separated HTTP or HTTPS origins in the environment, or an array in TOML. Omit or set to `"none"` (or `[]` in TOML) to disable browser access (the default); empty environment values are rejected. See [Browser origins](#browser-origins). |
+| `ZINDER_QUERY__GRPC_WEB` | zinder-query | Optional | `query.grpc_web` | Whether the WalletQuery listener accepts gRPC-Web over HTTP/1.1 and HTTP/2 for its own service and `grpc.health.v1.Health`. Defaults to `true`; set `false` to serve native HTTP/2 gRPC only. See [Browser access](#browser-access). |
+| `ZINDER_QUERY__CORS_ORIGINS` | zinder-query | Optional | `query.cors_origins` | Browser origins granted CORS access to gRPC-Web on the WalletQuery listener. Use comma-separated HTTP or HTTPS origins in the environment, or an array in TOML, or `*` alone for every origin. Omit or set to `"none"` (or `[]` in TOML) to grant no origin (the default); empty environment values are rejected. See [Browser access](#browser-access). |
 | `ZINDER_QUERY__RESPONSE_COMPRESSION` | zinder-query | Optional | `query.response_compression` | Response encodings the WalletQuery listener may send to clients that accept them: `zstd`, `gzip`, or both. Use a comma-separated list in the environment, or an array in TOML. Omit or set to `"none"` (or `[]` in TOML) to send every response uncompressed (the default); empty environment values are rejected. Compression costs server CPU on every response. See [Response compression](#response-compression). |
 | `ZINDER_QUERY__REORG_WINDOW_BLOCKS` | zinder-query | Optional | `query.reorg_window_blocks` | Exact canonical replacement-depth identity expected by native query. Must be greater than zero and match the canonical writer. Defaults to 1000. |
 | `ZINDER_QUERY__PAIR_CONVERGENCE_ATTEMPTS` | zinder-query | Optional | `query.pair_convergence_attempts` | Maximum bounded attempts to converge and admit native query's canonical and wallet secondary pair. Must be in 1..=64; defaults to 12. |
@@ -253,7 +256,8 @@ Every `ZINDER_*` variable maps directly into the unified `ZinderConfig` schema (
 | `ZINDER_QUERY__RANGE_ADMISSION__MAX_SCHEDULING_DELAY_MS` | zinder-query | Optional | `query.range_admission.max_scheduling_delay_ms` | Scheduling delay in milliseconds that triggers refusal of new block-range calls. Must be greater than zero. Disabled when omitted. |
 | `ZINDER_QUERY__TRUST_PROXY_CLIENT_ADDRESS` | zinder-query | Optional | `query.trust_proxy_client_address` | Counts each WalletQuery request against the client connection that a reverse proxy names in the `x-zinder-client-address` header, instead of the proxy's own connection, when the receive limit picks which client to refuse. Set it only when clients reach the listener solely through a proxy that replaces the header. Defaults to false. |
 | `ZINDER_COMPAT__LISTEN_ADDR` | zinder-compat-lightwalletd | Optional | `compat.listen_addr` | Listen address for the lightwalletd-compatible gRPC endpoint. Defaults to `127.0.0.1:9067`. |
-| `ZINDER_COMPAT__BROWSER_ORIGINS` | zinder-compat-lightwalletd | Optional | `compat.browser_origins` | Enables gRPC-Web for the listed browser origins. Use comma-separated HTTP or HTTPS origins in the environment, or an array in TOML. Omit or set to `"none"` (or `[]` in TOML) to disable browser access (the default); empty environment values are rejected. Use `*` alone to allow every origin. |
+| `ZINDER_COMPAT__GRPC_WEB` | zinder-compat-lightwalletd | Optional | `compat.grpc_web` | Whether the CompactTxStreamer listener accepts gRPC-Web over HTTP/1.1 and HTTP/2 for its own service and `grpc.health.v1.Health`. Defaults to `true`; set `false` to serve native HTTP/2 gRPC only. See [Browser access](#browser-access). |
+| `ZINDER_COMPAT__CORS_ORIGINS` | zinder-compat-lightwalletd | Optional | `compat.cors_origins` | Browser origins granted CORS access to gRPC-Web on the CompactTxStreamer listener. Use comma-separated HTTP or HTTPS origins in the environment, or an array in TOML, or `*` alone for every origin. Omit or set to `"none"` (or `[]` in TOML) to grant no origin (the default); empty environment values are rejected. See [Browser access](#browser-access). |
 | `ZINDER_COMPAT__RESPONSE_COMPRESSION` | zinder-compat-lightwalletd | Optional | `compat.response_compression` | Response encodings the lightwalletd-compatible listener may send to clients that accept them: `zstd`, `gzip`, or both. Use a comma-separated list in the environment, or an array in TOML. Omit or set to `"none"` (or `[]` in TOML) to send every response uncompressed (the default); empty environment values are rejected. Compression costs server CPU on every response. See [Response compression](#response-compression). |
 | `ZINDER_COMPAT__SERVING` | zinder-compat-lightwalletd | Optional | `compat.serving` | Accepts `wallet`, `compact-blocks`, or `light-wallet`. Defaults to `wallet` without a profile. `compact-blocks` rejects wallet and node settings. Prefer `deployment.profile = "light-wallet"` for a coordinated deployment. |
 | `ZINDER_COMPAT__REORG_WINDOW_BLOCKS` | zinder-compat-lightwalletd | Optional | `compat.reorg_window_blocks` | Exact canonical replacement-depth identity expected by compatibility. Must be greater than zero and match the canonical writer. Defaults to 1000. |
@@ -337,7 +341,8 @@ Every `ZINDER_*` variable maps directly into the unified `ZinderConfig` schema (
 | `ZINDER_EXPLORER__BEARER_TOKEN` | zinder-explorer | Optional | `explorer.bearer_token` | Inline shared-secret bearer token the ExplorerQuery endpoint enforces on cross-service explorer-plane reads (ADR-0011). Mutually exclusive with `ZINDER_EXPLORER__BEARER_TOKEN_PATH`. Redacted in `--print-config` and structured logs. (sensitive; redacted) |
 | `ZINDER_MATERIALIZER__MIN_FREE_BYTES` | zinder-materializer | Optional | `materializer.min_free_bytes` | Available bytes on the volume holding `storage.path` below which materialized-view replay, the transparent-address ranking build, and historical view backfills pause, so the views cannot fill the volume canonical ingest and wallet serving need. Work resumes once at least a tenth more than this is free. Defaults to 10 GiB; `0` disables the check. |
 | `ZINDER_EXPLORER__LISTEN_ADDR` | zinder-explorer | Optional | `explorer.listen_addr` | Listen address for the ExplorerQuery gRPC endpoint. Defaults to 127.0.0.1:9068. |
-| `ZINDER_EXPLORER__BROWSER_ORIGINS` | zinder-explorer | Optional | `explorer.browser_origins` | Enables gRPC-Web on the ExplorerQuery listener for the configured origins. Use comma-separated HTTP or HTTPS origins in the environment, or an array in TOML. Omit or set to `"none"` (or `[]` in TOML) to disable browser access (the default); empty environment values are rejected. See [Browser origins](#browser-origins). |
+| `ZINDER_EXPLORER__GRPC_WEB` | zinder-explorer | Optional | `explorer.grpc_web` | Whether the ExplorerQuery listener accepts gRPC-Web over HTTP/1.1 and HTTP/2 for its own service and `grpc.health.v1.Health`. Defaults to `true`; set `false` to serve native HTTP/2 gRPC only. See [Browser access](#browser-access). |
+| `ZINDER_EXPLORER__CORS_ORIGINS` | zinder-explorer | Optional | `explorer.cors_origins` | Browser origins granted CORS access to gRPC-Web on the ExplorerQuery listener. Use comma-separated HTTP or HTTPS origins in the environment, or an array in TOML, or `*` alone for every origin. Omit or set to `"none"` (or `[]` in TOML) to grant no origin (the default); empty environment values are rejected. See [Browser access](#browser-access). |
 | `ZINDER_EXPLORER__RESPONSE_COMPRESSION` | zinder-explorer | Optional | `explorer.response_compression` | Response encodings the ExplorerQuery listener may send to clients that accept them: `zstd`, `gzip`, or both. Use a comma-separated list in the environment, or an array in TOML. Omit or set to `"none"` (or `[]` in TOML) to send every response uncompressed (the default); empty environment values are rejected. Compression costs server CPU on every response. See [Response compression](#response-compression). |
 | `ZINDER_EXPLORER__TRUST_PROXY_CLIENT_ADDRESS` | zinder-explorer | Optional | `explorer.trust_proxy_client_address` | Counts each ExplorerQuery request against the client connection that a reverse proxy names in the `x-zinder-client-address` header, instead of the proxy's own connection, when the receive limit picks which client to refuse. Set it only when clients reach the listener solely through a proxy that replaces the header. Defaults to false. |
 | `ZINDER_EXPLORER__WALLET_QUERY_ENDPOINT` | zinder-explorer | Optional | `explorer.wallet_query_endpoint` | WalletQuery gRPC endpoint backing the explorer's wallet-composed reads (transaction detail, block views, search, mempool activity). Omit or set to `"none"` to disable the explorer capabilities that compose canonical wallet reads; empty values are rejected. |
@@ -364,21 +369,41 @@ Every `ZINDER_*` variable maps directly into the unified `ZinderConfig` schema (
 | `ZINDER_EXPLORER__TLS__KEY_PEM` | zinder-explorer | Optional | `explorer.tls.key_pem` | Inline server PEM private key. Mutually exclusive with the key path. (sensitive; redacted) |
 <!-- env-var-table:public-interfaces:end -->
 
-### Browser origins
+### Browser access
 
-Set `query.browser_origins`, `explorer.browser_origins`, or
-`compat.browser_origins` on each listener that needs gRPC-Web. Use a TOML array
-such as `["https://wallet.example.org", "http://localhost:5173"]` or a
-comma-separated list in the matching environment variable. Origins include the
-scheme, host, and any nondefault port.
+Each public gRPC listener has two independent browser settings: whether it
+accepts gRPC-Web framing, and which browser origins it grants CORS access.
 
-An omitted setting, `"none"`, or a TOML empty array (`[]`) keeps the listener on
-native HTTP/2 gRPC (empty environment values are rejected). A nonempty list also
-enables HTTP/1.1 and accepts gRPC-Web over either HTTP version. A gRPC-Web
-request with an unlisted `Origin` receives HTTP 403. Use `*` alone to allow
-every origin on a listener without Explorer bearer authentication. When you
-configure an inline or file-backed Explorer bearer token, list specific
-origins to enable gRPC-Web. ExplorerQuery checks the token on each RPC.
+`query.grpc_web`, `compat.grpc_web`, and `explorer.grpc_web` default to
+`true`. An enabled listener accepts `application/grpc-web` and
+`application/grpc-web-text` requests over HTTP/1.1 and HTTP/2 for its own
+service (`WalletQuery`, `CompactTxStreamer`, or `ExplorerQuery`) and for
+`grpc.health.v1.Health`. Reflection stays on native HTTP/2 gRPC, and a
+gRPC-Web request for reflection or any other service receives HTTP 404. Set
+`grpc_web = false` to serve native HTTP/2 gRPC only: the listener refuses
+HTTP/1.1 connections (and omits `http/1.1` from TLS ALPN), and answers
+gRPC-Web requests over HTTP/2 with HTTP 415 even when `cors_origins` is set.
+
+`query.cors_origins`, `compat.cors_origins`, and `explorer.cors_origins` list
+the browser origins granted CORS access. Use a TOML array such as
+`["https://wallet.example.org", "http://localhost:5173"]` or a comma-separated
+list in the matching environment variable. Origins include the scheme, host,
+and any nondefault port. Use `*` alone to allow every origin. An omitted
+setting, `"none"`, or a TOML empty array (`[]`) grants no origin (empty
+environment values are rejected).
+
+When `grpc_web` is enabled, the listener applies `cors_origins` to non-native
+requests for its service and `grpc.health.v1.Health`, including `OPTIONS`
+preflights and gRPC-Web `POST` calls that carry `Origin` (native HTTP/2
+`application/grpc` requests bypass the browser layer). On those routes, a
+request from an unlisted origin, a preflight without an `Origin`, and a
+request with more than one `Origin` header receive HTTP 403 with
+`Vary: origin`. A gRPC-Web `POST` without an `Origin`, such as one from a
+server-side client or a load balancer health check, needs no CORS entry.
+
+When you configure an inline or file-backed Explorer bearer token,
+`explorer.cors_origins` must list specific origins, and `*` fails startup.
+ExplorerQuery checks the token on each RPC.
 See [Browser clients for the native APIs](integration-surfaces.md#browser-clients-for-the-native-apis)
 for the response headers used by browser clients.
 
@@ -429,7 +454,7 @@ established streams continue. To change inline PEM values, restart the listener.
 
 Listeners prefer TLS 1.3 and also accept TLS 1.2 with ECDHE and AEAD suites.
 TLS early data is disabled. Clients must offer ALPN `h2`. Listeners with
-[browser origins](#browser-origins) configured also accept `http/1.1` for
+[`grpc_web`](#browser-access) enabled, the default, also accept `http/1.1` for
 gRPC-Web. Each listener allows up to 128 pending handshakes and gives each
 handshake five seconds to complete. A configured PROXY preface has its own
 deadline and must finish before the listener admits the handshake.

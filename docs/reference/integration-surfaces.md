@@ -175,6 +175,10 @@ Use binary or text gRPC-Web for unary RPCs. For server streams such as
 WalletQuery's `CompactBlocksInRange` and `ChainEvents` or ExplorerQuery's
 `RecentTransactions`, choose an encoding your client supports for streaming.
 Read through the terminal gRPC status before treating a stream as complete.
+A gRPC-Web client that sends no `Origin` header, such as a server-side client,
+needs no origin entry. The same listener also answers
+`grpc.health.v1.Health/Check` over gRPC-Web. Reflection answers only native
+HTTP/2 gRPC. See [Browser access](configuration.md#browser-access).
 
 If your gRPC-Web client supports message compression, it can advertise
 `gzip` or `zstd` in `grpc-accept-encoding`. The listener compresses only the

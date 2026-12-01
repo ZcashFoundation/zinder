@@ -22,9 +22,9 @@ use zinder_proto::compat::lightwalletd::{
 };
 use zinder_query::RocksDbCanonicalReader;
 use zinder_runtime::{
-    BrowserOrigins, ClientAddressSource, GrpcRangeAdmission, GrpcReceiveLimitLayer,
-    GrpcReceiveLimits, MAX_UNCAPPED_ENUM_LIST_ELEMENTS, RangeAdmissionPolicy, RepeatedFieldGuard,
-    WalletRpcMetricsLayer,
+    ClientAddressSource, CorsOrigins, GrpcRangeAdmission, GrpcReceiveLimitLayer, GrpcReceiveLimits,
+    MAX_UNCAPPED_ENUM_LIST_ELEMENTS, RangeAdmissionPolicy, RepeatedFieldGuard,
+    WalletRpcMetricsLayer, grpc_web_transport_layer,
 };
 use zinder_testkit::{ChainFixture, WalletServingStoreFixture, sample_regtest_upgrade_activations};
 
@@ -63,14 +63,16 @@ fn service(
         GrpcReceiveLimits::new(NonZeroUsize::MIN, RECEIVE_TIMEOUT),
         ClientAddressSource::Connection,
     );
-    let origins: BrowserOrigins = toml::Value::String(WALLET_ORIGIN.to_owned()).try_into()?;
-    Ok(origins.transport_layer(SERVICE_NAME).layer(
-        wallet_layers(
-            RangeAdmissionPolicy::default(),
-            ClientAddressSource::Connection,
-        )
-        .layer(receive.layer(guard)),
-    ))
+    let origins: CorsOrigins = toml::Value::String(WALLET_ORIGIN.to_owned()).try_into()?;
+    Ok(
+        grpc_web_transport_layer(true, &origins, SERVICE_NAME).layer(
+            wallet_layers(
+                RangeAdmissionPolicy::default(),
+                ClientAddressSource::Connection,
+            )
+            .layer(receive.layer(guard)),
+        ),
+    )
 }
 
 fn request(method: &str, encoding: &'static str, body: Body) -> Result<Request<Body>> {
@@ -352,15 +354,14 @@ async fn browser_range_refusals_preserve_status_pushback_and_rpc_counts() -> Res
                         StreamBody::new(tokio_stream::pending::<Result<Frame<Bytes>, Status>>());
                     Ok::<_, Infallible>(Response::new(Body::new(body)))
                 }));
-            let origins: BrowserOrigins =
-                toml::Value::String(WALLET_ORIGIN.to_owned()).try_into()?;
+            let origins: CorsOrigins = toml::Value::String(WALLET_ORIGIN.to_owned()).try_into()?;
             let service_name = match surface {
                 WalletRpcMetricsLayer::Lightwalletd => SERVICE_NAME,
                 WalletRpcMetricsLayer::WalletQuery => {
                     zinder_proto::v1::wallet::wallet_query_server::SERVICE_NAME
                 }
             };
-            let web = origins.transport_layer(service_name).layer(admission);
+            let web = grpc_web_transport_layer(true, &origins, service_name).layer(admission);
             let request = || browser_request(path, encoding, Body::empty());
             let held = web.clone().oneshot(request()?).await?;
             assert!(!held.body().is_end_stream());
@@ -440,15 +441,13 @@ async fn wallet_rpc_in_wallet_mode_counts_one_lightwalletd_range_across_query_re
     let query =
         WalletServingQuery::from_serving_pair_slot(WalletServingPairSlot::new(Arc::new(pair)));
     let adapter = LightwalletdGrpcAdapter::from_admitted_compatibility_query(query)?.into_server();
-    let native = BrowserOrigins::default()
-        .transport_layer(SERVICE_NAME)
-        .layer(
-            wallet_layers(
-                RangeAdmissionPolicy::default(),
-                ClientAddressSource::Connection,
-            )
-            .layer(adapter),
-        );
+    let native = grpc_web_transport_layer(false, &CorsOrigins::default(), SERVICE_NAME).layer(
+        wallet_layers(
+            RangeAdmissionPolicy::default(),
+            ClientAddressSource::Connection,
+        )
+        .layer(adapter),
+    );
     let id = lightwalletd::BlockId {
         height: 1,
         hash: vec![],
