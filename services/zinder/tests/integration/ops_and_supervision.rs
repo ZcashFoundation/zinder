@@ -24,8 +24,7 @@ use zinder_testkit::{
 };
 use zinder_wallet_projection::WalletCanonicalSourceIdentity;
 use zinder_wallet_rocksdb::{
-    RocksDbWalletBuildOptions, RocksDbWalletBuildStore, build_wallet_at_settled_fence,
-    build_wallet_from_canonical,
+    RocksDbWalletBuildOptions, RocksDbWalletBuildStore, build_wallet_from_canonical,
 };
 
 fn allocate_free_port() -> eyre::Result<SocketAddr> {
@@ -338,55 +337,6 @@ async fn readers_only_waits_for_wallet_publication() -> eyre::Result<()> {
         let _ = child.kill();
     }
     outcome
-}
-
-#[tokio::test]
-async fn readers_only_refuses_a_fenced_wallet_store_with_operator_advice() -> eyre::Result<()> {
-    let sandbox = TempDir::new()?;
-    let canonical = publish_canonical_fixture()?;
-    let primary = canonical.canonical_primary()?;
-    let fence_height = primary.sequence_checkpoint().through().height;
-    drop(build_wallet_at_settled_fence(
-        primary,
-        sandbox.path().join("wallet"),
-        RocksDbWalletBuildOptions {
-            supported_reorg_depth: primary.reorg_policy().reorg_window_blocks(),
-            ..RocksDbWalletBuildOptions::for_local_tests()
-        },
-        fence_height,
-    )?);
-
-    let ops_addr = allocate_free_port()?;
-    let mut child = start_readers_only(
-        sandbox.path(),
-        canonical.canonical_primary_path(),
-        "wallet",
-        ops_addr,
-    )?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            eyre::bail!("readers-only supervisor kept waiting on a FENCED wallet store");
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
-    let mut stderr = String::new();
-    if let Some(mut pipe) = child.stderr.take() {
-        pipe.read_to_string(&mut stderr)?;
-    }
-    eyre::ensure!(!status.success(), "supervisor exited cleanly: {stderr}");
-    eyre::ensure!(
-        stderr.contains(&format!(
-            "is FENCED at settled height {}",
-            fence_height.value()
-        )) && stderr.contains("move the wallet.path directory aside or remove it"),
-        "supervisor did not report the FENCED wallet store: {stderr}"
-    );
-    Ok(())
 }
 
 #[tokio::test]

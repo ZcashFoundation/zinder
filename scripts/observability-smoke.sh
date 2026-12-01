@@ -557,8 +557,6 @@ path = "${wallet_path}"
 
 [projector]
 reorg_window_blocks = 100
-build_owner_hex = "${PROJECTOR_BUILD_OWNER_HEX}"
-lease_duration_seconds = 14400
 
 [ingest_control]
 addr = "http://${INGEST_CONTROL_ADDR}"

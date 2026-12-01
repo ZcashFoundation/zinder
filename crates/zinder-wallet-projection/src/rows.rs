@@ -325,11 +325,9 @@ impl StoredWalletUnspentOutput {
     }
 }
 
-/// Full historical transparent output paired with its consuming input.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// Canonical position of the input that spent a transparent outpoint.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WalletSpentOutput {
-    /// Original output and creator location.
-    pub output: WalletUnspentOutput,
     /// Transaction and block that spent the output.
     pub spent_at: WalletTransactionPosition,
     /// Transparent input index inside the spending transaction.
@@ -337,53 +335,25 @@ pub struct WalletSpentOutput {
 }
 
 impl WalletSpentOutput {
-    /// Creates a historical spent output.
+    /// Creates a spend position from its canonical transaction and input index.
     #[must_use]
-    pub const fn new(
-        output: WalletUnspentOutput,
-        spent_at: WalletTransactionPosition,
-        input_index: u32,
-    ) -> Self {
+    pub const fn new(spent_at: WalletTransactionPosition, input_index: u32) -> Self {
         Self {
-            output,
             spent_at,
             input_index,
         }
     }
 
-    /// Encodes the exact version-2 `transparent_spent_output` value.
-    pub fn encode_value(&self) -> Result<Vec<u8>, WalletProjectionContractError> {
-        encode_spent_parts(
-            &UnspentOutputParts {
-                address_script_hash: self.output.address_script_hash,
-                value_zat: self.output.value_zat,
-                block_height: self.output.created_at.block.height,
-                tx_index_in_block: self.output.created_at.tx_index_in_block,
-                script_pub_key: &self.output.script_pub_key,
-            },
-            WalletStoredTransactionPosition::from_position(self.spent_at),
-            self.input_index,
-        )
-    }
-
-    /// Decodes one version-2 `transparent_spent_output` row and hydrates its
-    /// creation and spend block hashes.
-    pub fn decode_value_with_block_hash(
-        key: WalletOutpointKey,
-        encoded: &[u8],
-        created_block_hash: BlockHash,
-        spent_block_hash: BlockHash,
-    ) -> Result<Self, WalletProjectionContractError> {
-        Ok(StoredWalletSpentOutput::decode_value(key, encoded)?
-            .into_spent(created_block_hash, spent_block_hash))
+    /// Encodes the spend position without its block hash.
+    #[must_use]
+    pub fn encode_value(&self) -> Vec<u8> {
+        StoredWalletSpentOutput::from_spent(self).encode_value()
     }
 }
 
-/// Compact version-2 historical spent output without block hashes.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// Durable spend position keyed by the original transparent outpoint.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StoredWalletSpentOutput {
-    /// Original output and creation height.
-    pub output: StoredWalletUnspentOutput,
     /// Transaction and height that spent the output.
     pub spent_at: WalletStoredTransactionPosition,
     /// Transparent input index inside the spending transaction.
@@ -391,71 +361,49 @@ pub struct StoredWalletSpentOutput {
 }
 
 impl StoredWalletSpentOutput {
-    /// Creates a compact stored spent output.
+    /// Creates a compact stored spend position.
     #[must_use]
-    pub const fn new(
-        output: StoredWalletUnspentOutput,
-        spent_at: WalletStoredTransactionPosition,
-        input_index: u32,
-    ) -> Self {
+    pub const fn new(spent_at: WalletStoredTransactionPosition, input_index: u32) -> Self {
         Self {
-            output,
             spent_at,
             input_index,
         }
     }
 
-    /// Converts a full spent output into its compact stored representation.
+    /// Drops the block hash from a canonical spend position.
     #[must_use]
-    pub fn from_spent(spent: &WalletSpentOutput) -> Self {
-        Self {
-            output: StoredWalletUnspentOutput::from_unspent(&spent.output),
-            spent_at: WalletStoredTransactionPosition::from_position(spent.spent_at),
-            input_index: spent.input_index,
-        }
+    pub const fn from_spent(spent: &WalletSpentOutput) -> Self {
+        Self::new(
+            WalletStoredTransactionPosition::from_position(spent.spent_at),
+            spent.input_index,
+        )
     }
 
-    /// Hydrates a compact spent output with its canonical creation and spend block hashes.
+    /// Hydrates a stored spend position with the canonical spend block hash.
     #[must_use]
-    pub fn into_spent(
-        self,
-        created_block_hash: BlockHash,
-        spent_block_hash: BlockHash,
-    ) -> WalletSpentOutput {
-        WalletSpentOutput {
-            output: self.output.into_unspent(created_block_hash),
-            spent_at: self.spent_at.with_block_hash(spent_block_hash),
-            input_index: self.input_index,
-        }
-    }
-
-    /// Encodes the exact version-2 `transparent_spent_output` value.
-    pub fn encode_value(&self) -> Result<Vec<u8>, WalletProjectionContractError> {
-        encode_spent_parts(
-            &UnspentOutputParts {
-                address_script_hash: self.output.address_script_hash,
-                value_zat: self.output.value_zat,
-                block_height: self.output.created_at.block_height,
-                tx_index_in_block: self.output.created_at.tx_index_in_block,
-                script_pub_key: &self.output.script_pub_key,
-            },
-            self.spent_at,
+    pub const fn into_spent(self, spent_block_hash: BlockHash) -> WalletSpentOutput {
+        WalletSpentOutput::new(
+            self.spent_at.with_block_hash(spent_block_hash),
             self.input_index,
         )
     }
 
-    /// Decodes one exact version-2 `transparent_spent_output` row.
-    pub fn decode_value(
-        key: WalletOutpointKey,
-        encoded: &[u8],
-    ) -> Result<Self, WalletProjectionContractError> {
+    /// Encodes the spending transaction id, height, transaction index, and input index.
+    #[must_use]
+    pub fn encode_value(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(40);
+        bytes.extend_from_slice(&self.spent_at.transaction_id.as_bytes());
+        encode_varint_u32(self.spent_at.block_height.value(), &mut bytes);
+        encode_varint_u32(self.spent_at.tx_index_in_block, &mut bytes);
+        encode_varint_u32(self.input_index, &mut bytes);
+        bytes
+    }
+
+    /// Decodes one exact version-3 `transparent_spent_output` value.
+    pub fn decode_value(encoded: &[u8]) -> Result<Self, WalletProjectionContractError> {
         let field = "transparent_spent_output value";
-        let mut offset = 0;
-        let output = decode_stored_unspent_prefix(key, encoded, &mut offset, field)?;
-        let spent_txid_bytes = array_at::<32>(encoded, offset, "transparent_spent_output txid")?;
-        offset = offset
-            .checked_add(32)
-            .ok_or(WalletProjectionContractError::DurableLengthPrefixMismatch { field })?;
+        let spent_txid_bytes = array_at::<32>(encoded, 0, "transparent_spent_output txid")?;
+        let mut offset = 32;
         let spent_height = BlockHeight::new(decode_varint_u32(
             encoded,
             &mut offset,
@@ -472,7 +420,6 @@ impl StoredWalletSpentOutput {
             return Err(WalletProjectionContractError::DurableTrailingBytes { field });
         }
         Ok(Self::new(
-            output,
             WalletStoredTransactionPosition::new(
                 TransactionId::from_bytes(spent_txid_bytes),
                 spent_tx_index,
@@ -819,8 +766,8 @@ pub struct WalletReorgUndo {
     pub source_sequence_digest_after: CanonicalBlockFactsSequenceDigest,
     /// Outputs created by this block.
     pub created_outpoints: Vec<WalletOutpointKey>,
-    /// Prior outputs spent by this block.
-    pub spent_outpoints: Vec<WalletOutpointKey>,
+    /// Prior outputs spent by this block, ordered by outpoint key.
+    pub displaced_outputs: Vec<StoredWalletUnspentOutput>,
     /// Exact address-transaction rows inserted by this block.
     pub address_transaction_keys: Vec<WalletAddressTransactionKey>,
 }
@@ -832,17 +779,21 @@ impl WalletReorgUndo {
         self.block.height.value().to_be_bytes()
     }
 
-    /// Encodes the exact version-2 undo value.
+    /// Encodes the exact version-3 undo value.
     pub fn encode_value(&self) -> Result<Vec<u8>, WalletProjectionContractError> {
         self.validate_source_sequence_bounds()?;
         validate_strict_key_order(&self.created_outpoints, "reorg_undo created outpoint list")?;
-        validate_strict_key_order(&self.spent_outpoints, "reorg_undo spent outpoint list")?;
+        validate_displaced_outputs(
+            &self.displaced_outputs,
+            &self.created_outpoints,
+            self.block.height,
+        )?;
         validate_strict_key_order(
             &self.address_transaction_keys,
             "reorg_undo address transaction list",
         )?;
         let created_count = encoded_len(self.created_outpoints.len(), "created outpoint list")?;
-        let spent_count = encoded_len(self.spent_outpoints.len(), "spent outpoint list")?;
+        let spent_count = encoded_len(self.displaced_outputs.len(), "displaced output list")?;
         let address_transaction_count = encoded_len(
             self.address_transaction_keys.len(),
             "address transaction key list",
@@ -857,8 +808,13 @@ impl WalletReorgUndo {
             bytes.extend_from_slice(key.as_bytes());
         }
         bytes.extend_from_slice(&spent_count.to_be_bytes());
-        for key in &self.spent_outpoints {
-            bytes.extend_from_slice(key.as_bytes());
+        for output in &self.displaced_outputs {
+            let encoded = output.encode_value()?;
+            bytes.extend_from_slice(WalletOutpointKey::new(output.outpoint).as_bytes());
+            bytes.extend_from_slice(
+                &encoded_len(encoded.len(), "displaced output length")?.to_be_bytes(),
+            );
+            bytes.extend_from_slice(&encoded);
         }
         bytes.extend_from_slice(&address_transaction_count.to_be_bytes());
         for key in &self.address_transaction_keys {
@@ -867,7 +823,7 @@ impl WalletReorgUndo {
         Ok(bytes)
     }
 
-    /// Decodes one exact version-2 reorg-undo row.
+    /// Decodes one exact version-3 reorg-undo row.
     pub fn decode(key: &[u8], encoded: &[u8]) -> Result<Self, WalletProjectionContractError> {
         let height = BlockHeight::new(u32::from_be_bytes(fixed_array::<4>(key, "reorg_undo key")?));
         if encoded.len() < REORG_UNDO_FIXED_VALUE_LEN {
@@ -888,8 +844,7 @@ impl WalletReorgUndo {
             decode_source_sequence_digest(encoded, &mut offset, "reorg_undo source digest after")?;
         let created_outpoints =
             decode_outpoint_list(encoded, &mut offset, "reorg_undo created outpoint list")?;
-        let spent_outpoints =
-            decode_outpoint_list(encoded, &mut offset, "reorg_undo spent outpoint list")?;
+        let displaced_outputs = decode_displaced_outputs(encoded, &mut offset)?;
         let address_transaction_keys = decode_address_transaction_list(
             encoded,
             &mut offset,
@@ -906,10 +861,11 @@ impl WalletReorgUndo {
             source_sequence_digest_before,
             source_sequence_digest_after,
             created_outpoints,
-            spent_outpoints,
+            displaced_outputs,
             address_transaction_keys,
         };
         undo.validate_source_sequence_bounds()?;
+        validate_displaced_outputs(&undo.displaced_outputs, &undo.created_outpoints, height)?;
         Ok(undo)
     }
 
@@ -1034,6 +990,55 @@ fn decode_outpoint_list(
     Ok(keys)
 }
 
+fn validate_displaced_outputs(
+    outputs: &[StoredWalletUnspentOutput],
+    created_outpoints: &[WalletOutpointKey],
+    undo_height: BlockHeight,
+) -> Result<(), WalletProjectionContractError> {
+    let field = "reorg_undo displaced output list";
+    if outputs.windows(2).any(|pair| {
+        WalletOutpointKey::new(pair[0].outpoint) >= WalletOutpointKey::new(pair[1].outpoint)
+    }) {
+        return Err(WalletProjectionContractError::DurableKeyOrder { field });
+    }
+    if outputs.iter().any(|output| {
+        output.created_at.block_height >= undo_height
+            || created_outpoints
+                .binary_search(&WalletOutpointKey::new(output.outpoint))
+                .is_ok()
+    }) {
+        return Err(WalletProjectionContractError::DurableNonCanonicalEncoding { field });
+    }
+    Ok(())
+}
+
+fn decode_displaced_outputs(
+    encoded: &[u8],
+    offset: &mut usize,
+) -> Result<Vec<StoredWalletUnspentOutput>, WalletProjectionContractError> {
+    let field = "reorg_undo displaced output list";
+    let count = decode_count(encoded, offset, field)?;
+    if count > encoded.len().saturating_sub(*offset) / (OUTPOINT_KEY_LEN + 4) {
+        return Err(WalletProjectionContractError::DurableLengthPrefixMismatch { field });
+    }
+    let mut outputs = Vec::with_capacity(count);
+    for _ in 0..count {
+        let key =
+            WalletOutpointKey::decode(&array_at::<OUTPOINT_KEY_LEN>(encoded, *offset, field)?)?;
+        *offset += OUTPOINT_KEY_LEN;
+        let len = decode_count(encoded, offset, field)?;
+        let end = offset
+            .checked_add(len)
+            .ok_or(WalletProjectionContractError::DurableLengthPrefixMismatch { field })?;
+        let bytes = encoded
+            .get(*offset..end)
+            .ok_or(WalletProjectionContractError::DurableLengthPrefixMismatch { field })?;
+        outputs.push(StoredWalletUnspentOutput::decode_value(key, bytes)?);
+        *offset = end;
+    }
+    Ok(outputs)
+}
+
 fn decode_address_transaction_list(
     encoded: &[u8],
     offset: &mut usize,
@@ -1084,20 +1089,6 @@ fn encode_unspent_parts(
 ) -> Result<Vec<u8>, WalletProjectionContractError> {
     let mut bytes = Vec::with_capacity(64);
     append_unspent_parts(parts, &mut bytes)?;
-    Ok(bytes)
-}
-
-fn encode_spent_parts(
-    unspent: &UnspentOutputParts<'_>,
-    spent_at: WalletStoredTransactionPosition,
-    input_index: u32,
-) -> Result<Vec<u8>, WalletProjectionContractError> {
-    let mut bytes = Vec::with_capacity(112);
-    append_unspent_parts(unspent, &mut bytes)?;
-    bytes.extend_from_slice(&spent_at.transaction_id.as_bytes());
-    encode_varint_u32(spent_at.block_height.value(), &mut bytes);
-    encode_varint_u32(spent_at.tx_index_in_block, &mut bytes);
-    encode_varint_u32(input_index, &mut bytes);
     Ok(bytes)
 }
 
@@ -1408,7 +1399,7 @@ mod tests {
     fn undo_for(
         block: BlockId,
         created_outpoints: Vec<WalletOutpointKey>,
-        spent_outpoints: Vec<WalletOutpointKey>,
+        displaced_outputs: Vec<StoredWalletUnspentOutput>,
         address_transaction_keys: Vec<WalletAddressTransactionKey>,
     ) -> WalletReorgUndo {
         let before_count = u64::from(block.height.value().saturating_sub(1));
@@ -1428,13 +1419,13 @@ mod tests {
                     [0x66; 32],
                 ),
             created_outpoints,
-            spent_outpoints,
+            displaced_outputs,
             address_transaction_keys,
         }
     }
 
     #[test]
-    fn outpoint_and_address_keys_have_exact_version_two_bytes() {
+    fn outpoint_and_address_keys_have_exact_version_three_bytes() {
         let output = sample_unspent_output();
         let expected_address_hex = hex::encode(output.address_script_hash.as_bytes());
         assert_eq!(
@@ -1455,7 +1446,7 @@ mod tests {
     }
 
     #[test]
-    fn unspent_and_spent_values_have_exact_version_two_bytes() {
+    fn unspent_and_spent_values_have_exact_bytes() {
         let output = sample_unspent_output();
         // P2PKH (0x01) + derived hash omitted + value(100_000_000 = 80c2d72f)
         // + height(2_500_000 = a0cb9801) + tx_index(7 = 07) + 20-byte hash160.
@@ -1475,7 +1466,6 @@ mod tests {
         );
 
         let spent = WalletSpentOutput::new(
-            output,
             WalletTransactionPosition::new(
                 TransactionId::from_bytes([0x44; 32]),
                 3,
@@ -1487,17 +1477,8 @@ mod tests {
             1,
         );
         assert_eq!(
-            hex::encode(
-                spent
-                    .encode_value()
-                    .unwrap_or_else(|error| unreachable!("valid sample spend: {error}"))
-            ),
+            hex::encode(spent.encode_value()),
             concat!(
-                "01",
-                "80c2d72f",
-                "a0cb9801",
-                "07",
-                "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
                 "4444444444444444444444444444444444444444444444444444444444444444",
                 "aacb9801",
                 "03",
@@ -1507,7 +1488,7 @@ mod tests {
     }
 
     #[test]
-    fn address_transaction_balance_block_hash_and_undo_have_exact_version_two_bytes() {
+    fn address_transaction_balance_block_hash_and_undo_have_exact_version_three_bytes() {
         let address = TransparentAddressScriptHash::from_bytes([0x22; 32]);
         let address_transaction_key =
             WalletAddressTransactionKey::new(address, BlockHeight::new(0x0a0b_0c0d), 0x1112_1314);
@@ -1552,8 +1533,10 @@ mod tests {
                 BlockHeight::new(0x0a0b_0c0d),
                 BlockHash::from_bytes([0x33; 32]),
             ),
-            vec![WalletOutpointKey::new(sample_outpoint())],
-            vec![WalletOutpointKey::new(sample_outpoint())],
+            Vec::new(),
+            vec![StoredWalletUnspentOutput::from_unspent(
+                &sample_unspent_output(),
+            )],
             vec![address_transaction_key],
         );
         assert_eq!(hex::encode(undo.encode_key()), "0a0b0c0d");
@@ -1587,7 +1570,7 @@ mod tests {
                     [0x74; 32],
                 ),
             created_outpoints: Vec::new(),
-            spent_outpoints: Vec::new(),
+            displaced_outputs: Vec::new(),
             address_transaction_keys: Vec::new(),
         };
 
@@ -1599,8 +1582,7 @@ mod tests {
     }
 
     #[test]
-    fn every_wallet_row_round_trips_exact_version_two_bytes()
-    -> Result<(), WalletProjectionContractError> {
+    fn output_rows_round_trip_their_exact_bytes() -> Result<(), WalletProjectionContractError> {
         let unspent_output = sample_unspent_output();
         let outpoint_key = WalletOutpointKey::new(unspent_output.outpoint);
         assert_eq!(
@@ -1621,7 +1603,6 @@ mod tests {
         );
 
         let spent_output = WalletSpentOutput::new(
-            unspent_output,
             WalletTransactionPosition::new(
                 TransactionId::from_bytes([0x44; 32]),
                 3,
@@ -1633,23 +1614,21 @@ mod tests {
             2,
         );
         assert_eq!(
-            StoredWalletSpentOutput::decode_value(outpoint_key, &spent_output.encode_value()?)?,
+            StoredWalletSpentOutput::decode_value(&spent_output.encode_value())?,
             StoredWalletSpentOutput::from_spent(&spent_output)
         );
+        let encoded = spent_output.encode_value();
+        assert_eq!(encoded.len(), 38);
         assert_eq!(
-            WalletSpentOutput::decode_value_with_block_hash(
-                outpoint_key,
-                &spent_output.encode_value()?,
-                spent_output.output.created_at.block.hash,
-                spent_output.spent_at.block.hash,
-            )?,
+            StoredWalletSpentOutput::decode_value(&encoded)?
+                .into_spent(spent_output.spent_at.block.hash),
             spent_output
         );
         Ok(())
     }
 
     #[test]
-    fn address_and_undo_rows_round_trip_exact_version_two_bytes()
+    fn address_and_undo_rows_round_trip_exact_version_three_bytes()
     -> Result<(), WalletProjectionContractError> {
         let unspent_output = sample_unspent_output();
         let outpoint_key = WalletOutpointKey::new(unspent_output.outpoint);
@@ -1702,7 +1681,7 @@ mod tests {
     }
 
     #[test]
-    fn v2_output_round_trips_p2sh_raw_empty_and_explicit_address_variants()
+    fn v3_output_round_trips_p2sh_raw_empty_and_explicit_address_variants()
     -> Result<(), WalletProjectionContractError> {
         let p2sh = p2sh_script(0x7c);
         let variants = [
@@ -1758,7 +1737,7 @@ mod tests {
     }
 
     #[test]
-    fn v2_decoders_reject_noncanonical_encodings_and_trailing_bytes()
+    fn v3_decoders_reject_noncanonical_encodings_and_trailing_bytes()
     -> Result<(), WalletProjectionContractError> {
         let output = sample_unspent_output();
         let outpoint_key = WalletOutpointKey::new(output.outpoint);
@@ -1868,5 +1847,75 @@ mod tests {
             undo.encode_value(),
             Err(WalletProjectionContractError::DurableKeyOrder { .. })
         ));
+    }
+
+    #[test]
+    fn v3_reorg_undo_round_trips_multiple_displaced_output_variants_and_rejects_invalid_entries()
+    -> Result<(), WalletProjectionContractError> {
+        let displaced_block = BlockId::new(
+            BlockHeight::new(2_499_999),
+            BlockHash::from_bytes([0x41; 32]),
+        );
+        let undo_block = BlockId::new(
+            BlockHeight::new(2_500_010),
+            BlockHash::from_bytes([0x42; 32]),
+        );
+        let p2pkh = p2pkh_script(0x5a);
+        let p2sh = p2sh_script(0x7c);
+        let raw_script = vec![0x51, 0xac];
+        let mut displaced = vec![
+            StoredWalletUnspentOutput::from_unspent(&WalletUnspentOutput::new(
+                TransparentOutPoint::new(TransactionId::from_bytes([0x11; 32]), 0),
+                TransparentAddressScriptHash::of_script_pub_key(&p2pkh),
+                1_000,
+                p2pkh,
+                WalletTransactionPosition::new(
+                    TransactionId::from_bytes([0x11; 32]),
+                    0,
+                    displaced_block,
+                ),
+            )?),
+            StoredWalletUnspentOutput::from_unspent(&WalletUnspentOutput::new(
+                TransparentOutPoint::new(TransactionId::from_bytes([0x12; 32]), 1),
+                TransparentAddressScriptHash::of_script_pub_key(&p2sh),
+                2_000,
+                p2sh,
+                WalletTransactionPosition::new(
+                    TransactionId::from_bytes([0x12; 32]),
+                    1,
+                    displaced_block,
+                ),
+            )?),
+            StoredWalletUnspentOutput::from_unspent(&WalletUnspentOutput::new(
+                TransparentOutPoint::new(TransactionId::from_bytes([0x13; 32]), 2),
+                TransparentAddressScriptHash::from_bytes([0x99; 32]),
+                3_000,
+                raw_script,
+                WalletTransactionPosition::new(
+                    TransactionId::from_bytes([0x13; 32]),
+                    2,
+                    displaced_block,
+                ),
+            )?),
+        ];
+        let undo = undo_for(undo_block, Vec::new(), displaced.clone(), Vec::new());
+        let mut encoded = undo.encode_value()?;
+        assert_eq!(WalletReorgUndo::decode(&undo.encode_key(), &encoded)?, undo);
+
+        encoded.push(0);
+        assert!(matches!(
+            WalletReorgUndo::decode(&undo.encode_key(), &encoded),
+            Err(WalletProjectionContractError::DurableLengthPrefixMismatch {
+                field: "reorg_undo value",
+            })
+        ));
+
+        displaced.reverse();
+        let reversed = undo_for(undo_block, Vec::new(), displaced, Vec::new());
+        assert!(matches!(
+            reversed.encode_value(),
+            Err(WalletProjectionContractError::DurableKeyOrder { .. })
+        ));
+        Ok(())
     }
 }

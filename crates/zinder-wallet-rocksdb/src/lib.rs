@@ -11,34 +11,22 @@ const _: () = assert!(
 mod accumulator_hashing;
 mod build;
 mod build_lock;
+mod build_progress;
 mod error;
-mod fenced;
-mod lease_renewal;
 mod projection_load;
-mod ready_handoff;
 mod secondary;
 mod store;
 mod transition;
 
 pub use build::{
     MAX_ACCUMULATOR_HASHING_WORKERS, RocksDbWalletBuildOptions, RocksDbWalletBuildOutcome,
-    RocksDbWalletBuildReport, RocksDbWalletFencedBuildOutcome, RocksDbWalletFencedBuildReport,
-    WalletBuildLeaseHeartbeat, WalletBuildLeaseHeartbeatRequest, WalletBuildLeasePhase,
-    WalletBuildPhaseDurations, WalletBuildStageDuration, WalletColdReopenPhaseDurations,
-    WalletColdValidationPhaseDurations, WalletProjectionReplaySource,
-    WalletSecondaryRowDerivationPhaseDurations, WalletSstWriteDurations,
-    authenticate_settled_fence, build_wallet_at_settled_fence,
-    build_wallet_at_settled_fence_with_lease_and_heartbeat, build_wallet_from_canonical,
-    build_wallet_from_canonical_with_lease, build_wallet_from_canonical_with_lease_and_heartbeat,
-    validate_wallet_projection_pre_promotion_fence, validate_wallet_settled_fence,
+    RocksDbWalletBuildReport, WalletBuildPhaseDurations, WalletBuildStageDuration,
+    WalletColdReopenPhaseDurations, WalletColdValidationPhaseDurations,
+    WalletProjectionReplaySource, WalletSecondaryRowDerivationPhaseDurations,
+    WalletSstWriteDurations, build_wallet_from_canonical, build_wallet_from_canonical_secondary,
 };
 pub use error::RocksDbWalletError;
-pub use fenced::{RocksDbWalletFencedStore, WalletFenceAdvanceOptions};
 pub use projection_load::address_transaction_sort_memory_bytes;
-pub use ready_handoff::{
-    READY_HANDOFF_RETENTION_MARGIN, RocksDbCanonicalHandoffAuthority, WalletReadyHandoffAuthority,
-    WalletRetentionRenewal,
-};
 pub use secondary::{RocksDbWalletSecondary, WalletPrimaryState, WalletSecondaryCatchupOutcome};
 pub use store::{
     RocksDbWalletBuildStore, RocksDbWalletFollowingStore, RocksDbWalletStore,

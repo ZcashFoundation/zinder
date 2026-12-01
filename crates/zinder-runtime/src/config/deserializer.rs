@@ -246,6 +246,11 @@ fn removed_key_hint(parent_path: &str, field: &str, replacements: &[&str]) -> St
         .map(|key| format!("`ZINDER_{section}__{}`", key.to_ascii_uppercase()))
         .collect();
     match (keys.as_slice(), variables.as_slice()) {
+        ([], []) => format!(
+            ". `{parent_path}.{field}` was removed; remove `{parent_path}.{field}` from TOML \
+             and `ZINDER_{section}__{}` from the environment",
+            field.to_ascii_uppercase()
+        ),
         ([key], [variable]) => format!(
             ". `{parent_path}.{field}` was renamed to {key}; set {key} in TOML or {variable} \
              in the environment"
@@ -264,6 +269,8 @@ fn removed_key_hint(parent_path: &str, field: &str, replacements: &[&str]) -> St
 const REMOVED_KEYS: &[(&str, &str, &[&str])] = &[
     ("storage", "canonical_path", &["path"]),
     ("storage", "canonical_secondary_path", &["secondary_path"]),
+    ("projector", "build_owner_hex", &[]),
+    ("projector", "lease_duration_seconds", &[]),
     ("query", "browser_origins", &["grpc_web", "cors_origins"]),
     ("compat", "browser_origins", &["grpc_web", "cors_origins"]),
     ("explorer", "browser_origins", &["grpc_web", "cors_origins"]),

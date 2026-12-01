@@ -15,12 +15,9 @@ mod serial_oracle;
 
 pub use contract_error::WalletProjectionContractError;
 pub use control::{
-    WalletCanonicalSourceIdentity, WalletProjectionBuildAnchor, WalletProjectionBuildLease,
-    WalletProjectionBuildLeaseRequest, WalletProjectionBuildOwner, WalletProjectionBuildPlan,
-    WalletProjectionBuildState, WalletProjectionBuildTarget, WalletProjectionDigest,
-    WalletProjectionEventCursor, WalletProjectionFamilyRowCounts, WalletProjectionFencedEvidence,
-    WalletProjectionReadyEvidence, WalletProjectionRetainedEventAnchor,
-    WalletProjectionSourcePosition, WalletSettledFence, WalletStoreControlRecord,
+    WalletCanonicalSourceIdentity, WalletProjectionBuildPlan, WalletProjectionBuildState,
+    WalletProjectionDigest, WalletProjectionEventCursor, WalletProjectionFamilyRowCounts,
+    WalletProjectionReadyEvidence, WalletProjectionSourcePosition, WalletStoreControlRecord,
     WalletUtxoSetSummary,
 };
 pub use digest::{
@@ -38,17 +35,11 @@ pub use serial_oracle::WalletProjectionSerialOracle;
 
 /// Physical wallet schema version under the clean `wallet` identity.
 ///
-/// Version 3 adds the FENCED control state and settled-prefix build targets.
-pub const WALLET_PROJECTION_SCHEMA_VERSION: u16 = 3;
+/// Version 4 stores spend positions and keeps displaced UTXOs in reorg undo.
+pub const WALLET_PROJECTION_SCHEMA_VERSION: u16 = 4;
 
-/// Wallet projection row-value encoding version with source-bound reorg undo and
-/// compact height-deduplicated rows.
-pub const WALLET_PROJECTION_VALUE_ENCODING_VERSION: u16 = 2;
-
-/// Version of the durable projection-build lease embedded in store control.
-///
-/// Version 2 tags the pinned anchor as a canonical source or a settled fence.
-pub const WALLET_PROJECTION_BUILD_LEASE_VERSION: u16 = 2;
+/// Wallet row-value encoding version with compact spends and self-contained undo.
+pub const WALLET_PROJECTION_VALUE_ENCODING_VERSION: u16 = 3;
 
 /// Canonical store schema admitted by this projection schema.
 pub const REQUIRED_CANONICAL_STORE_SCHEMA_VERSION: u16 = 2;

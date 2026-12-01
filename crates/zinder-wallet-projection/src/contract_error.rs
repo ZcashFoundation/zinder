@@ -190,33 +190,6 @@ pub enum WalletProjectionContractError {
     /// Readiness requires the `LtHash16` UTXO commitment with `ChaCha12` expansion.
     #[error("wallet readiness requires UTXO commitment scheme 1 (LtHash16, ChaCha12 expansion)")]
     ReadyUtxoCommitmentSchemeMismatch,
-    /// A persisted build lease uses an unsupported lease encoding version.
-    #[error("wallet projection build lease has unsupported version {encoded}")]
-    UnsupportedWalletProjectionBuildLeaseVersion {
-        /// Unsupported durable lease version.
-        encoded: u64,
-    },
-    /// A persisted lease does not name the wallet projection schema that contains it.
-    #[error("wallet projection build lease schema does not match store schema")]
-    WalletProjectionBuildLeaseSchemaMismatch,
-    /// A persisted lease belongs to a different network than its store control.
-    #[error("wallet projection build lease network does not match store control")]
-    WalletProjectionBuildLeaseNetworkMismatch,
-    /// A persisted lease and singleton control record disagree about writer generation.
-    #[error("wallet projection build lease generation does not match store control")]
-    WalletProjectionBuildLeaseGenerationMismatch,
-    /// A persisted lease is not anchored at the BUILDING plan's canonical target.
-    #[error("wallet projection build lease canonical anchor does not match the BUILDING plan")]
-    WalletProjectionBuildLeaseCanonicalAnchorMismatch,
-    /// A retained event anchor follows the canonical anchor it is meant to resume from.
-    #[error("wallet projection retained event anchor follows its canonical anchor")]
-    WalletProjectionBuildLeaseRetainedEventAnchorMismatch,
-    /// READY or FENCED state must not retain a build lease after atomic promotion.
-    #[error("published wallet projection control must not retain a build lease")]
-    ReadyControlRetainsBuildLease,
-    /// A FENCED projection covers only settled blocks, so it holds no undo rows.
-    #[error("fenced wallet projection evidence must not count reorg-undo rows")]
-    FencedReorgUndoPresent,
 }
 
 pub(crate) fn encoded_len(

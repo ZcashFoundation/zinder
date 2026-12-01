@@ -1,6 +1,6 @@
 # Deploying the single-volume container & Kubernetes
 
-Use this runbook when your platform attaches one persistent volume to one container or pod, such as Railway or a single-replica Kubernetes `StatefulSet`. The unified distroless image `ghcr.io/zcashfoundation/zinder` (`zinder serve`) supervises the role processes for the selected `--preset` (`light-wallet`, `wallet` default, or `explorer`), binds its operational HTTP endpoint at **T=0** on `:9108`, derives storage paths beneath `/var/lib/zinder`, auto-generates private loopback control tokens, and persists `projector.build_owner_hex` automatically when unset. Read [Deploying Zinder](deploying.md) first for host sizing and preset tradeoffs.
+Use this runbook when your platform attaches one persistent volume to one container or pod, such as Railway or a single-replica Kubernetes `StatefulSet`. The unified distroless image `ghcr.io/zcashfoundation/zinder` (`zinder serve`) supervises the role processes for the selected `--preset` (`light-wallet`, `wallet` default, or `explorer`), binds its operational HTTP endpoint at **T=0** on `:9108`, derives storage paths beneath `/var/lib/zinder`, and auto-generates private loopback control tokens. Read [Deploying Zinder](deploying.md) first for host sizing and preset tradeoffs.
 
 > [!NOTE]
 > **Key tradeoffs vs. the two-container VM Compose topology:**

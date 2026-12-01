@@ -242,10 +242,6 @@ fn print_config_renders_the_complete_fail_closed_contract() -> eyre::Result<()> 
             path_str(&wallet_path)?,
             "--reorg-window-blocks",
             "100",
-            "--build-owner-hex",
-            "00112233445566778899aabbccddeeff",
-            "--lease-duration-seconds",
-            "14400",
         ])
         .output()?;
 
@@ -278,10 +274,6 @@ fn print_config_renders_the_complete_fail_closed_contract() -> eyre::Result<()> 
     );
     assert!(stdout.contains("[wallet.rocksdb]"), "{stdout}");
     assert!(stdout.contains("reorg_window_blocks = 100"), "{stdout}");
-    assert!(
-        stdout.contains("lease_duration_seconds = 14400"),
-        "{stdout}"
-    );
     assert!(
         stdout.contains("fence_convergence_timeout_seconds = 30"),
         "{stdout}"
@@ -316,8 +308,6 @@ fn print_config_rejects_paths_that_cannot_have_independent_owners() -> eyre::Res
             path_str(&same_path)?,
             "--wallet-path",
             path_str(&same_path)?,
-            "--build-owner-hex",
-            "00112233445566778899aabbccddeeff",
         ])
         .output()?;
 
@@ -342,10 +332,6 @@ fn print_config_rejects_nested_storage_roots() -> eyre::Result<()> {
             path_str(&canonical_path.join("secondary"))?,
             "--wallet-path",
             path_str(&tempdir.path().join("wallet"))?,
-            "--build-owner-hex",
-            "00112233445566778899aabbccddeeff",
-            "--lease-duration-seconds",
-            "14400",
         ])
         .output()?;
 
@@ -371,10 +357,6 @@ fn print_config_rejects_lexically_aliased_storage_roots() -> eyre::Result<()> {
             path_str(&tempdir.path().join("canonical-secondary"))?,
             "--wallet-path",
             path_str(&wallet_alias)?,
-            "--build-owner-hex",
-            "00112233445566778899aabbccddeeff",
-            "--lease-duration-seconds",
-            "14400",
         ])
         .output()?;
 
@@ -385,57 +367,41 @@ fn print_config_rejects_lexically_aliased_storage_roots() -> eyre::Result<()> {
 }
 
 #[test]
-fn print_config_requires_an_explicit_lease_that_exceeds_the_build_hard_gate() -> eyre::Result<()> {
+fn print_config_rejects_removed_build_lease_keys() -> eyre::Result<()> {
     let tempdir = tempdir()?;
-    let output = projector_command()
-        .args([
-            "--print-config",
-            "--network",
-            "zcash-regtest",
-            "--canonical-path",
-            path_str(&tempdir.path().join("canonical"))?,
-            "--canonical-secondary-path",
-            path_str(&tempdir.path().join("secondary"))?,
-            "--wallet-path",
-            path_str(&tempdir.path().join("wallet"))?,
-            "--build-owner-hex",
-            "00112233445566778899aabbccddeeff",
-            "--lease-duration-seconds",
-            "7200",
-        ])
+    let config_path = tempdir.path().join("legacy-projector.toml");
+    fs::write(
+        &config_path,
+        r#"[network]
+name = "zcash-regtest"
+
+[projector]
+build_owner_hex = "00112233445566778899aabbccddeeff"
+lease_duration_seconds = 14400
+"#,
+    )?;
+
+    let toml_output = projector_command()
+        .env_clear()
+        .args(["--print-config", "--config", path_str(&config_path)?])
         .output()?;
+    assert!(!toml_output.status.success(), "{toml_output:?}");
+    let toml_stderr = String::from_utf8(toml_output.stderr)?;
+    assert!(toml_stderr.contains("build_owner_hex"), "{toml_stderr}");
 
-    assert!(!output.status.success(), "{output:?}");
-    let stderr = String::from_utf8(output.stderr)?;
-    assert!(stderr.contains("at least 14400 seconds"), "{stderr}");
-    Ok(())
-}
-
-#[test]
-fn print_config_rejects_an_implicit_construction_lease() -> eyre::Result<()> {
-    let tempdir = tempdir()?;
-    let output = projector_command()
-        .args([
-            "--print-config",
-            "--network",
-            "zcash-regtest",
-            "--canonical-path",
-            path_str(&tempdir.path().join("canonical"))?,
-            "--canonical-secondary-path",
-            path_str(&tempdir.path().join("secondary"))?,
-            "--wallet-path",
-            path_str(&tempdir.path().join("wallet"))?,
-            "--build-owner-hex",
-            "00112233445566778899aabbccddeeff",
-        ])
-        .output()?;
-
-    assert!(!output.status.success(), "{output:?}");
-    let stderr = String::from_utf8(output.stderr)?;
-    assert!(
-        stderr.contains("projector.lease_duration_seconds"),
-        "{stderr}"
-    );
+    for env_key in [
+        "ZINDER_PROJECTOR__BUILD_OWNER_HEX",
+        "ZINDER_PROJECTOR__LEASE_DURATION_SECONDS",
+    ] {
+        let env_output = projector_command()
+            .env_clear()
+            .args(["--print-config", "--network", "zcash-regtest"])
+            .env(env_key, "14400")
+            .output()?;
+        assert!(!env_output.status.success(), "{env_output:?}");
+        let env_stderr = String::from_utf8(env_output.stderr)?;
+        assert!(env_stderr.contains(env_key), "{env_stderr}");
+    }
     Ok(())
 }
 
@@ -455,10 +421,6 @@ fn print_config_rejects_a_zero_fence_convergence_timeout() -> eyre::Result<()> {
             path_str(&tempdir.path().join("secondary"))?,
             "--wallet-path",
             path_str(&tempdir.path().join("wallet"))?,
-            "--build-owner-hex",
-            "00112233445566778899aabbccddeeff",
-            "--lease-duration-seconds",
-            "14400",
         ])
         .output()?;
 
@@ -488,8 +450,6 @@ unsupported_path = "{}"
 
 [projector]
 reorg_window_blocks = 100
-build_owner_hex = "00112233445566778899aabbccddeeff"
-lease_duration_seconds = 14400
 "#,
             path_str(&tempdir.path().join("canonical"))?,
             path_str(&tempdir.path().join("canonical-secondary"))?,
@@ -531,13 +491,7 @@ fn node_cli_flag_and_unknown_sections_are_rejected_while_sibling_node_is_tolerat
 
     let sibling = projector_command()
         .env_clear()
-        .args([
-            "--print-config",
-            "--network",
-            "zcash-regtest",
-            "--lease-duration-seconds",
-            "14400",
-        ])
+        .args(["--print-config", "--network", "zcash-regtest"])
         .env("ZINDER_NODE__JSON_RPC_ADDR", "http://127.0.0.1:18232")
         .env(
             "ZINDER_NODE_FALLBACKS__1__JSON_RPC_ADDR",
@@ -548,13 +502,7 @@ fn node_cli_flag_and_unknown_sections_are_rejected_while_sibling_node_is_tolerat
 
     let typo = projector_command()
         .env_clear()
-        .args([
-            "--print-config",
-            "--network",
-            "zcash-regtest",
-            "--lease-duration-seconds",
-            "14400",
-        ])
+        .args(["--print-config", "--network", "zcash-regtest"])
         .env("ZINDER_UNKNOWN_SECTION__VALUE", "x")
         .output()?;
     assert!(!typo.status.success(), "{typo:?}");
@@ -588,15 +536,7 @@ fn wallet_profiles_supply_omitted_retention_and_round_trip_printed_config() -> e
             let mut command = projector_command();
             command
                 .env_clear()
-                .args([
-                    "--print-config",
-                    "--network",
-                    "zcash-regtest",
-                    "--build-owner-hex",
-                    "00112233445566778899aabbccddeeff",
-                    "--lease-duration-seconds",
-                    "14400",
-                ])
+                .args(["--print-config", "--network", "zcash-regtest"])
                 .env("ZINDER_DEPLOYMENT__PROFILE", profile);
             if let Some(full_blocks) = full_blocks {
                 command.env("ZINDER_STORAGE__FULL_BLOCKS", full_blocks);
@@ -665,10 +605,6 @@ fn startup_creates_nested_secondary_and_reports_missing_paths() -> eyre::Result<
             path_str(&nested_secondary)?,
             "--wallet-path",
             path_str(&wallet_path)?,
-            "--build-owner-hex",
-            "00112233445566778899aabbccddeeff",
-            "--lease-duration-seconds",
-            "14400",
         ])
         .output()?;
     assert!(!created.status.success(), "{created:?}");
@@ -694,10 +630,6 @@ fn startup_creates_nested_secondary_and_reports_missing_paths() -> eyre::Result<
             path_str(&uncreatable_secondary)?,
             "--wallet-path",
             path_str(&wallet_path)?,
-            "--build-owner-hex",
-            "00112233445566778899aabbccddeeff",
-            "--lease-duration-seconds",
-            "14400",
         ])
         .output()?;
     assert!(!failure_output.status.success(), "{failure_output:?}");
@@ -710,21 +642,14 @@ fn startup_creates_nested_secondary_and_reports_missing_paths() -> eyre::Result<
 }
 
 #[test]
-fn data_dir_optional_build_owner_and_inline_bearer_tokens_work() -> eyre::Result<()> {
+fn data_dir_and_inline_bearer_tokens_work() -> eyre::Result<()> {
     let scratch = tempdir()?;
     let custom_dir = scratch.path().join("projector-root");
-    let expected_owner_file = custom_dir.join("wallet.build-owner");
     let staging = scratch.path().join("staging");
 
     let output = projector_command()
         .env_clear()
-        .args([
-            "--print-config",
-            "--network",
-            "zcash-regtest",
-            "--lease-duration-seconds",
-            "14400",
-        ])
+        .args(["--print-config", "--network", "zcash-regtest"])
         .env("ZINDER_STORAGE__DATA_DIR", &custom_dir)
         .env("ZINDER_INGEST_CONTROL__BEARER_TOKEN", "proj-ingest-secret")
         .env("ZINDER_PROJECTOR_CONTROL__LISTEN_ADDR", "127.0.0.1:9109")
@@ -738,10 +663,6 @@ fn data_dir_optional_build_owner_and_inline_bearer_tokens_work() -> eyre::Result
         )
         .output()?;
     assert!(output.status.success(), "{output:?}");
-    assert!(
-        !expected_owner_file.exists(),
-        "--print-config must not create build-owner state on disk"
-    );
     let stdout = String::from_utf8(output.stdout)?;
     assert!(
         stdout.contains(&format!(
@@ -765,29 +686,10 @@ fn data_dir_optional_build_owner_and_inline_bearer_tokens_work() -> eyre::Result
         "{stdout}"
     );
     assert!(!stdout.contains("build_owner_hex"), "{stdout}");
+    assert!(!stdout.contains("lease_duration_seconds"), "{stdout}");
     assert!(stdout.contains("bearer_token = \"[REDACTED]\""), "{stdout}");
     assert!(!stdout.contains("proj-ingest-secret"), "{stdout}");
     assert!(!stdout.contains("proj-control-secret"), "{stdout}");
-
-    fs::create_dir_all(&custom_dir)?;
-    fs::write(&expected_owner_file, "00112233445566778899aabbccddeeff")?;
-    let with_persisted = projector_command()
-        .env_clear()
-        .args([
-            "--print-config",
-            "--network",
-            "zcash-regtest",
-            "--lease-duration-seconds",
-            "14400",
-        ])
-        .env("ZINDER_STORAGE__DATA_DIR", &custom_dir)
-        .output()?;
-    assert!(with_persisted.status.success(), "{with_persisted:?}");
-    let persisted_stdout = String::from_utf8(with_persisted.stdout)?;
-    assert!(
-        persisted_stdout.contains("build_owner_hex = \"00112233445566778899aabbccddeeff\""),
-        "{persisted_stdout}"
-    );
     Ok(())
 }
 
@@ -797,13 +699,7 @@ fn projector_tolerates_shared_storage_and_wallet_archive_profile() -> eyre::Resu
     let custom_dir = scratch.path().join("projector-root");
     let shared_toleration = projector_command()
         .env_clear()
-        .args([
-            "--print-config",
-            "--network",
-            "zcash-regtest",
-            "--lease-duration-seconds",
-            "14400",
-        ])
+        .args(["--print-config", "--network", "zcash-regtest"])
         .env("ZINDER_STORAGE__DATA_DIR", &custom_dir)
         .env("ZINDER_STORAGE__PATH", custom_dir.join("canonical"))
         .env("ZINDER_WALLET__SECONDARY_PATH", custom_dir.join("wsec"))
@@ -832,15 +728,7 @@ fn run_print_config_with_env(extra_env: &[(&str, &str)]) -> eyre::Result<String>
         command.env(env_name, env_value);
     }
     let output = command
-        .args([
-            "--print-config",
-            "--network",
-            "zcash-regtest",
-            "--build-owner-hex",
-            "00112233445566778899aabbccddeeff",
-            "--lease-duration-seconds",
-            "14400",
-        ])
+        .args(["--print-config", "--network", "zcash-regtest"])
         .output()?;
     assert!(
         output.status.success(),

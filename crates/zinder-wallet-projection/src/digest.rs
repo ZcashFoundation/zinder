@@ -35,7 +35,7 @@ pub enum WalletProjectionRowFamily {
     TransparentUnspentOutput = 1,
     /// Address-ordered secondary keys for unspent outputs.
     TransparentUnspentOutputByAddress = 2,
-    /// Historical outputs paired with their consuming inputs.
+    /// Spending input positions keyed by the outpoints they consumed.
     TransparentSpentOutput = 3,
     /// Address-ordered transactions touching transparent state.
     TransparentAddressTransaction = 4,
@@ -744,7 +744,7 @@ mod tests {
         builder.append_row(
             TransparentSpentOutput,
             &spent_outpoint,
-            &patterned_bytes(185, 0x14),
+            &patterned_bytes(38, 0x14),
         )?;
         builder.append_row(
             TransparentAddressTransaction,
@@ -795,10 +795,10 @@ mod tests {
                 hex::encode(builder.finish().as_bytes()),
             ),
             (
-                "f3762fa7a33e5d8859a6cc7518af3509".to_owned(),
-                "02ae3cd786d9204e1dd8ce7118e43a10".to_owned(),
-                "d7e62c1f579f93caa0d34f0c1af6b320".to_owned(),
-                "f1451ee10d215c92a121ff7d352faed8e1bfd7c4936c352a2773d4d80886ee0a".to_owned(),
+                "b7a1b0fb1af497bd4e42255a2db02ba8".to_owned(),
+                "4a91dfcd27d501dcd796572c0ac957d4".to_owned(),
+                "8088d616ba3ba9179ae8b5745b86a0d6".to_owned(),
+                "121b4a8090b823d9fe91753ac170e679e430e84a8813bb56128edafe68b95e5f".to_owned(),
             )
         );
         Ok(())

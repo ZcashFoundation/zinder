@@ -1633,7 +1633,7 @@ impl WalletRowCountsManifest {
     fn validate(&self) -> Result<(), StateBundleError> {
         require_manifest_value(
             self.block_hash_by_height.is_some(),
-            "wallet checkpoint row_counts must include block_hash_by_height for schema version 2",
+            "wallet checkpoint row_counts must include block_hash_by_height",
         )?;
         require_manifest_value(
             self.transparent_unspent_output == self.transparent_unspent_output_by_address,
@@ -2289,13 +2289,13 @@ pub(crate) mod tests {
         for (pointer, unsupported, observed) in [
             (
                 "/wallet_checkpoint/schema_version",
-                2_u16,
-                "wallet schema version 2",
+                3_u16,
+                "wallet schema version 3",
             ),
             (
                 "/wallet_checkpoint/schema_version",
-                4_u16,
-                "wallet schema version 4",
+                5_u16,
+                "wallet schema version 5",
             ),
             (
                 "/wallet_checkpoint/utxo_commitment_scheme",
@@ -2396,7 +2396,7 @@ pub(crate) mod tests {
     fn checkpoint_evidence_names_the_unsupported_wallet_schema_and_the_rebuild()
     -> Result<(), Box<dyn std::error::Error>> {
         let admitted = sample_wallet_admission(7)?;
-        for unsupported_schema in [2_u16, 4_u16] {
+        for unsupported_schema in [3_u16, 5_u16] {
             let message = WalletAdmission::from_ready(
                 Network::ZcashRegtest,
                 &admitted.ready,
@@ -2479,8 +2479,8 @@ pub(crate) mod tests {
                 "/canonical_checkpoint/build_plan/history_predecessor/block_id/hash",
                 Value::String(hex::encode([0x99; 32])),
             ),
-            ("/wallet_checkpoint/schema_version", Value::from(2)),
-            ("/wallet_checkpoint/schema_version", Value::from(4)),
+            ("/wallet_checkpoint/schema_version", Value::from(3)),
+            ("/wallet_checkpoint/schema_version", Value::from(5)),
             ("/wallet_checkpoint/utxo_commitment_scheme", Value::from(2)),
             (
                 "/wallet_checkpoint/database_identity_sha256",

@@ -10,11 +10,11 @@ use zinder_core::{
 };
 
 use crate::{
-    WalletAddressTransaction, WalletAddressTransactionKey, WalletAddressUnspentOutputKey,
-    WalletBlockHash, WalletOutpointKey, WalletProjectionAccumulator, WalletProjectionContractError,
-    WalletProjectionDigest, WalletProjectionDigestBuilder, WalletProjectionFamilyRowCounts,
-    WalletProjectionRowFamily, WalletReorgUndo, WalletSpentOutput, WalletTransactionPosition,
-    WalletUnspentOutput, WalletUtxoSetSummary,
+    StoredWalletUnspentOutput, WalletAddressTransaction, WalletAddressTransactionKey,
+    WalletAddressUnspentOutputKey, WalletBlockHash, WalletOutpointKey, WalletProjectionAccumulator,
+    WalletProjectionContractError, WalletProjectionDigest, WalletProjectionDigestBuilder,
+    WalletProjectionFamilyRowCounts, WalletProjectionRowFamily, WalletReorgUndo, WalletSpentOutput,
+    WalletTransactionPosition, WalletUnspentOutput, WalletUtxoSetSummary,
 };
 
 /// Small deterministic reference model for complete-history wallet projection.
@@ -201,7 +201,7 @@ impl WalletProjectionSerialOracle {
             digest.append_row(
                 WalletProjectionRowFamily::TransparentSpentOutput,
                 key.as_bytes(),
-                &output.encode_value()?,
+                &output.encode_value(),
             )?;
         }
 
@@ -259,7 +259,7 @@ impl WalletProjectionSerialOracle {
         let source_sequence_digest_after = source_sequence_digest.finish();
         let mut created_outpoints = Vec::new();
         let mut created_outpoint_keys = BTreeSet::new();
-        let mut spent_outpoints = Vec::new();
+        let mut displaced_outputs = Vec::new();
         let mut address_transaction_keys = Vec::new();
 
         for (transaction_index, transaction) in facts.transactions.iter().enumerate() {
@@ -291,10 +291,10 @@ impl WalletProjectionSerialOracle {
                 touched_addresses.insert(output.address_script_hash.as_bytes());
                 self.spent_outputs.insert(
                     key,
-                    WalletSpentOutput::new(output, transaction_position, input.input_index),
+                    WalletSpentOutput::new(transaction_position, input.input_index),
                 );
                 if !created_outpoint_keys.contains(&key) {
-                    spent_outpoints.push(key);
+                    displaced_outputs.push(StoredWalletUnspentOutput::from_unspent(&output));
                 }
             }
 
@@ -343,7 +343,7 @@ impl WalletProjectionSerialOracle {
         self.block_hashes.insert(block.height, block.hash);
         self.source_sequence_digest = source_sequence_digest_after;
         created_outpoints.sort_unstable();
-        spent_outpoints.sort_unstable();
+        displaced_outputs.sort_unstable_by_key(|output| WalletOutpointKey::new(output.outpoint));
         address_transaction_keys.sort_unstable();
         let undo = WalletReorgUndo {
             block,
@@ -351,7 +351,7 @@ impl WalletProjectionSerialOracle {
             source_sequence_digest_before,
             source_sequence_digest_after,
             created_outpoints,
-            spent_outpoints,
+            displaced_outputs,
             address_transaction_keys,
         };
         if self.supported_reorg_depth > 0 {
@@ -494,7 +494,7 @@ mod tests {
 
         assert_eq!(first_undo.created_outpoints.len(), 1);
         assert_eq!(second_undo.created_outpoints.len(), 1);
-        assert_eq!(second_undo.spent_outpoints.len(), 1);
+        assert_eq!(second_undo.displaced_outputs.len(), 1);
         assert_eq!(second_undo.address_transaction_keys.len(), 2);
         assert!(oracle.find_unspent_output(outpoint_one).is_none());
         assert!(oracle.find_spent_output(outpoint_one).is_some());
@@ -699,7 +699,7 @@ mod tests {
             undo.created_outpoints,
             vec![WalletOutpointKey::new(same_block_outpoint)]
         );
-        assert_eq!(undo.spent_outpoints, []);
+        assert_eq!(undo.displaced_outputs, [] as [StoredWalletUnspentOutput; 0]);
         assert!(oracle.find_unspent_output(same_block_outpoint).is_none());
         assert!(oracle.find_spent_output(same_block_outpoint).is_some());
     }
@@ -759,7 +759,7 @@ mod tests {
                     .unwrap_or_else(|error| unreachable!("valid ordering digest: {error}"))
                     .as_bytes()
             ),
-            "b5600032eb51ad99a3d24a44901a48ae0b2a57255a21a763dc1b9c9f6c7b6be7"
+            "eb3d6ff31dae348093067a8ab913239ba4f1ea10c23e5cb1e58d5d49a2e5deb4"
         );
     }
 

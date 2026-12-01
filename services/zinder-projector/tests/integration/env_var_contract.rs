@@ -5,9 +5,7 @@ use std::process::Command;
 fn print_config_with_env(pairs: &[(&str, &str)]) -> eyre::Result<std::process::Output> {
     let mut command = Command::new(zinder_testkit::bin_exe!("zinder-projector"));
     command.env_clear().arg("--print-config");
-    command
-        .env("ZINDER_NETWORK__NAME", "zcash-regtest")
-        .env("ZINDER_PROJECTOR__LEASE_DURATION_SECONDS", "14400");
+    command.env("ZINDER_NETWORK__NAME", "zcash-regtest");
     for (name, env_val) in pairs {
         command.env(name, env_val);
     }

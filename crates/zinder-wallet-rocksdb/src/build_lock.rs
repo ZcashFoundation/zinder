@@ -10,13 +10,9 @@ use crate::RocksDbWalletError;
 
 /// Advisory lock on a wallet path, held while one process builds or discards it.
 ///
-/// The durable build lease lets the owner of a crashed build reclaim it, so it
-/// cannot tell a restarted owner from a second live process configured with the
-/// same owner. This lock does: the operating system releases it when its
-/// process exits, including on a kill, so a restart always acquires it while a
-/// live builder always excludes a concurrent build or discard of its path. The
-/// lock file is never removed, because removing it would let two processes lock
-/// different files for the same path.
+/// The operating system releases the lock when its process exits, allowing a
+/// restarted projector to discard an interrupted build. Keep the lock file in
+/// place so all processes locking the same wallet path share one file.
 pub(crate) struct WalletBuildLock {
     _file: File,
 }

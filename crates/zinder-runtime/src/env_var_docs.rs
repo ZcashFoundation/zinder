@@ -1486,30 +1486,6 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
                       match the canonical writer. Defaults to 1000.",
     },
     EnvVarDoc {
-        name: "ZINDER_PROJECTOR__BUILD_OWNER_HEX",
-        toml_path: "projector.build_owner_hex",
-        used_by: &["zinder-projector"],
-        requirement: Requirement::Optional,
-        sensitive: false,
-        description: "Stable 16-byte wallet-build lease owner encoded as 32 hexadecimal characters. When unset, `zinder-projector` reads a persisted `<wallet_path>.build-owner` file if present, or generates a cryptographic random 16-byte owner once at startup (never during `--print-config`) and persists it atomically beside `wallet.path`.",
-    },
-    EnvVarDoc {
-        name: "ZINDER_PROJECTOR__LEASE_DURATION_SECONDS",
-        toml_path: "projector.lease_duration_seconds",
-        used_by: &["zinder-projector"],
-        requirement: Requirement::Required,
-        sensitive: false,
-        description: "Wallet-build and canonical-retention lease duration in seconds. Must be at \
-                      least 14400. While canonical replay, sorting, SST ingestion, and cold row \
-                      validation record progress, the projector renews both leases, so those steps \
-                      can run longer than the duration. A build that stops making progress loses \
-                      both leases no later than one duration after it last recorded progress or \
-                      finished a phase. The flush and cold reopen before validation, the last \
-                      drain of each SST writer, and the final fence check before publication \
-                      record no progress, and each must finish within about three quarters of a \
-                      duration.",
-    },
-    EnvVarDoc {
         name: "ZINDER_PROJECTOR__FENCE_CONVERGENCE_TIMEOUT_SECONDS",
         toml_path: "projector.fence_convergence_timeout_seconds",
         used_by: &["zinder-projector"],
