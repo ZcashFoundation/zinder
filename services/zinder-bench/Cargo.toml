@@ -16,7 +16,6 @@ async-trait.workspace = true
 clap = { workspace = true, features = ["derive"] }
 futures-util.workspace = true
 hex.workspace = true
-jsonrpsee.workspace = true
 metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
 parking_lot.workspace = true

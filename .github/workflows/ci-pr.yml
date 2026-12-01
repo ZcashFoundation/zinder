@@ -539,9 +539,6 @@ jobs:
             docker compose \
               --env-file deploy/.env.storage-benchmark.example \
               -f deploy/bench/docker-compose.storage-benchmark.yml \
-              --profile comparison \
-              --profile postgres \
-              --profile rocksdb \
               --profile postgres-segmented \
               config >/dev/null
 
@@ -587,13 +584,13 @@ jobs:
           ZINDER_BENCH_POSTGRES_DATABASE_CPUS: "2.0"
         run: |
           set -euo pipefail
-          evidence_path="benchmark-results/postgres-canonical-replay-storage-database-ci-compose-ci-compose.resources.json"
+          evidence_path="benchmark-results/postgres-database-ci-compose-ci-compose.resources.json"
           mkdir -p benchmark-results
           cleanup() {
             docker compose \
               --env-file deploy/.env.storage-benchmark.example \
               -f deploy/bench/docker-compose.storage-benchmark.yml \
-              --profile postgres \
+              --profile postgres-segmented \
               down --volumes --remove-orphans
           }
           trap cleanup EXIT
@@ -601,7 +598,7 @@ jobs:
           docker compose \
             --env-file deploy/.env.storage-benchmark.example \
             -f deploy/bench/docker-compose.storage-benchmark.yml \
-            --profile postgres \
+            --profile postgres-segmented \
             up -d --wait postgres-database
           docker compose \
             --env-file deploy/.env.storage-benchmark.example \
@@ -619,12 +616,12 @@ jobs:
           docker compose \
             --env-file deploy/.env.storage-benchmark.example \
             -f deploy/bench/docker-compose.storage-benchmark.yml \
-            --profile postgres \
+            --profile postgres-segmented \
             stop postgres-database
 
           jq -e '
             .evidence_format_version == 1
-            and .component_id == "postgres-canonical-replay-storage-database"
+            and .component_id == "postgres-database"
             and .trial_id == "ci-compose"
             and .child_exit_status == 0
             and .sources.cgroup_namespace.support == "verified-private"

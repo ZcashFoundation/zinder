@@ -92,7 +92,6 @@ Every tracked script, harness, fixture helper, and policy asset under `scripts/`
 
 | File | Purpose |
 | --- | --- |
-| [bench-checkpoint-policy-mainnet.py](bench-checkpoint-policy-mainnet.py) | Replays the hash-pinned Mainnet archive for the four-arm checkpoint policy comparison |
 | [compact-range-campaign.example.json](compact-range-campaign.example.json) | Example campaign manifest for compact-range benchmark runs |
 | [compare-benchmark-campaign.py](compare-benchmark-campaign.py) | Compares candidate and baseline benchmark campaigns against regression thresholds |
 | [compare-wallet-readers.py](compare-wallet-readers.py) | Runs paired reader performance comparisons against frozen Testnet oracle endpoints |
@@ -106,11 +105,11 @@ Every tracked script, harness, fixture helper, and policy asset under `scripts/`
 | [test-light-wallet-qualification.sh](test-light-wallet-qualification.sh) | Tests light-wallet qualification report checks |
 | [test-mainnet-fixture.py](test-mainnet-fixture.py) | Unit-tests `scripts/mainnet-fixture/` manifest schema and helpers |
 | [test-regtest-fixture.py](test-regtest-fixture.py) | Unit-tests `regtest-fixture.py` |
-| [test-storage-benchmark-campaign-validator.sh](test-storage-benchmark-campaign-validator.sh) | Unit-tests `validate-storage-benchmark-campaign.sh` |
+| [test-storage-benchmark-campaign-validator.sh](test-storage-benchmark-campaign-validator.sh) | Unit-tests `validate-storage-benchmark-campaign.sh` and the RocksDB lifecycle report validator |
 | [test-wallet-reader-comparison.py](test-wallet-reader-comparison.py) | Unit-tests `compare-wallet-readers.py` |
 | [validate-cbb-interop-report.sh](validate-cbb-interop-report.sh) | Validates CBB interop benchmark report schema and invariants |
 | [validate-rocksdb-storage-lifecycle-report.sh](validate-rocksdb-storage-lifecycle-report.sh) | Validates RocksDB storage lifecycle qualification reports |
-| [validate-storage-benchmark-campaign.sh](validate-storage-benchmark-campaign.sh) | Validates benchmark campaign reports before admission decisions |
+| [validate-storage-benchmark-campaign.sh](validate-storage-benchmark-campaign.sh) | Validates segmented PostgreSQL campaign reports and ledgers before admission decisions |
 
 ### Wallet reader benchmark presets & oracles (`scripts/benchmarks/wallet-reader/`)
 

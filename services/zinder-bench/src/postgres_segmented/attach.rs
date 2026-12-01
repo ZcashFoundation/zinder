@@ -26,14 +26,14 @@ use zinder_ingest::CommitmentTreeSizes;
 use zinder_store::decode_compact_block_artifact;
 
 use crate::canonical_fixture_replay::CanonicalFixtureReplayPlan;
-use crate::canonical_replay_storage::postgres::PostgresServerSettings;
 use crate::error::BenchError;
 use crate::fixture::FixtureManifest;
 
 use super::database::{
-    PostgresConnection, WalLsn, candidate_error, connect_postgres, i64_to_u32, i64_to_u64,
-    measure_wal_lsn, postgres_error, read_build_recorded_at_unix_micros, read_server_settings,
-    slice_to_32_bytes, u32_to_i64, validate_required_posture, wait_for_cluster_vacuums,
+    PostgresConnection, PostgresServerSettings, WalLsn, candidate_error, connect_postgres,
+    i64_to_u32, i64_to_u64, measure_wal_lsn, postgres_error, read_build_recorded_at_unix_micros,
+    read_server_settings, slice_to_32_bytes, u32_to_i64, validate_required_posture,
+    wait_for_cluster_vacuums,
 };
 use super::loader::{BulkLoadTimings, BulkStreamOutcome, acquire_post_finalize_writer_term};
 use super::preparation::{

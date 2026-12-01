@@ -1,7 +1,14 @@
 //! Sequential shielded range probes across published wallet reader generations.
 
+mod chain_fixture;
+mod mempool;
+mod pipelines;
+mod raw_range;
+mod serving;
+
 use std::{
     future::Future,
+    net::SocketAddr,
     num::NonZeroU32,
     path::PathBuf,
     sync::Arc,
@@ -18,7 +25,9 @@ use zinder_ingest::{
     CanonicalFollower, CommitmentTreeSizes, RawBlobPolicy, follow_canonical_tip,
     position_canonical_block, prepare_canonical_block,
 };
-use zinder_runtime::{AuthenticatedChannel, ComposedReadiness, Readiness};
+use zinder_runtime::{
+    AuthenticatedChannel, ComposedReadiness, Readiness, connect_zinder_grpc_with_timeout,
+};
 use zinder_store::{
     CanonicalBuildBlock, CanonicalBuildSubtreeRoot, CanonicalEventFence,
     CanonicalEventHistoryRequest, CanonicalLiveReplacement, CanonicalReorgPolicy,
@@ -28,16 +37,14 @@ use zinder_store::{
 use zinder_wallet_projection::WalletCanonicalSourceIdentity;
 use zinder_wallet_rocksdb::{RocksDbWalletFollowingStore, RocksDbWalletStore};
 
-use super::{
-    ActiveWriterPublicationConfig,
+use self::{
     chain_fixture::{
-        AdvancingChainSource, ChainSpecConfig, GeneratedChain, TemplateStores, reader_budget,
+        ChainSpecConfig, GeneratedChain, TemplateStores, TipBoundChainSource, reader_budget,
         writer_budget,
     },
-    mempool::{BenchmarkMempoolSurface, as_mempool_surface, create_tip_watcher},
-    parity::open_raw_block_range,
+    mempool::{EmptyMempoolSurface, create_tip_watcher},
     pipelines::{ModePaths, apply_projector_event, follow_config_for},
-    runner::connect_channel,
+    raw_range::open_raw_block_range,
     serving::{SupervisedGrpcServer, TwoGenWalletPairPublisher, WalletPairOpenConfig},
 };
 use crate::BenchError;
@@ -47,6 +54,30 @@ const APPENDS: u32 = 3;
 const REORG_WINDOW: u32 = 48;
 const HISTORICAL_START: u32 = 2;
 const HISTORICAL_END: u32 = 9;
+
+#[derive(Clone, Copy)]
+struct TrialGeometry {
+    base_height: u32,
+    appends: u32,
+    reorg_window: u32,
+    dense_block_cadence: u32,
+    straddle_boundary_range: Option<(u32, u32)>,
+}
+
+const DEFAULT_TRIAL_GEOMETRY: TrialGeometry = TrialGeometry {
+    base_height: BASE_HEIGHT,
+    appends: APPENDS,
+    reorg_window: REORG_WINDOW,
+    dense_block_cadence: 1,
+    straddle_boundary_range: None,
+};
+
+async fn connect_channel(addr: SocketAddr) -> Result<AuthenticatedChannel, BenchError> {
+    let url = format!("http://{addr}");
+    connect_zinder_grpc_with_timeout(&url, None, Duration::from_secs(2))
+        .await
+        .map_err(|err| BenchError::canonical_read(err.to_string()))
+}
 
 /// The first versioned JSON layout for the live-tail reuse report.
 pub const LIVE_TAIL_REUSE_FORMAT_VERSION: u32 = 1;
@@ -132,24 +163,29 @@ struct RangeReader<'a> {
 pub async fn run_live_tail_reuse(
     config: &LiveTailReuseConfig,
 ) -> Result<LiveTailReuseReport, BenchError> {
-    let (chain, replacement) = build_fixture(config)?;
+    let (report, _) = Box::pin(run_live_tail_reuse_trial(config, DEFAULT_TRIAL_GEOMETRY)).await?;
+    Ok(report)
+}
+
+struct MeasureRun<'a> {
+    config: &'a LiveTailReuseConfig,
+    geometry: TrialGeometry,
+}
+
+async fn run_live_tail_reuse_trial(
+    config: &LiveTailReuseConfig,
+    geometry: TrialGeometry,
+) -> Result<(LiveTailReuseReport, Vec<RangeSample>), BenchError> {
+    let (chain, replacement) = build_fixture(config, geometry)?;
     let io = RocksDbIoMode::Buffered;
-    let template = TemplateStores::build(
-        &chain,
-        &ActiveWriterPublicationConfig {
-            scratch_dir: config.scratch_dir.clone(),
-            io_mode: io,
-            ..ActiveWriterPublicationConfig::default()
-        },
-    )
-    .await?;
+    let template = TemplateStores::build(&chain, config.scratch_dir.as_deref(), io).await?;
     let paths = ModePaths::prepare(&template, config.scratch_dir.as_deref(), "tail-reuse")?;
-    let (writer, mut stores, publisher) = TrialStores::open(&paths, &chain, io)?;
+    let (writer, mut stores, publisher) = TrialStores::open(&paths, &chain, geometry, io)?;
     let initial_epoch = publisher.query().capture_pair().chain_epoch();
     let (_tip_watcher_tx, tip_watcher) = create_tip_watcher(initial_epoch.id);
     let server = SupervisedGrpcServer::spawn_wallet_serving(
         publisher.query(),
-        as_mempool_surface(BenchmarkMempoolSurface::new(initial_epoch)),
+        EmptyMempoolSurface::shared(initial_epoch.id),
         tip_watcher,
     )
     .await?;
@@ -161,21 +197,26 @@ pub async fn run_live_tail_reuse(
             request_timeout: config.request_timeout,
         };
         stores
-            .measure(config, writer, (&chain, &replacement), &mut reader)
+            .measure(
+                &MeasureRun { config, geometry },
+                writer,
+                (&chain, &replacement),
+                &mut reader,
+            )
             .await
     }
     .await;
-    let generations = match observed {
-        Ok(generations) => {
+    let (generations, boundary_samples) = match observed {
+        Ok(outcome) => {
             server.shutdown().await?;
-            generations
+            outcome
         }
         Err(error) => {
             server.abort().await;
             return Err(error);
         }
     };
-    Ok(LiveTailReuseReport {
+    let report = LiveTailReuseReport {
         report_format_version: LIVE_TAIL_REUSE_FORMAT_VERSION,
         window_blocks: config.window_blocks,
         rounds: config.rounds,
@@ -184,16 +225,19 @@ pub async fn run_live_tail_reuse(
         request_timeout_secs: config.request_timeout.as_secs_f64(),
         post_publication_idle_ns: nanoseconds(config.post_publication_idle),
         generations,
-    })
+    };
+    Ok((report, boundary_samples))
 }
 
 fn build_fixture(
     config: &LiveTailReuseConfig,
+    geometry: TrialGeometry,
 ) -> Result<(GeneratedChain, GeneratedChain), BenchError> {
-    if !(2..=REORG_WINDOW).contains(&config.window_blocks) {
-        return Err(BenchError::invalid_argument(
-            "window-blocks must be between 2 and 48",
-        ));
+    if !(2..=geometry.reorg_window).contains(&config.window_blocks) {
+        return Err(BenchError::invalid_argument(format!(
+            "window-blocks must be between 2 and {}",
+            geometry.reorg_window
+        )));
     }
     let actions = config.orchard_actions.get();
     if config.request_timeout.is_zero() {
@@ -202,10 +246,10 @@ fn build_fixture(
         ));
     }
     let spec = ChainSpecConfig {
-        base_blocks: BASE_HEIGHT,
-        live_blocks: APPENDS,
-        reorg_window_blocks: REORG_WINDOW,
-        dense_block_cadence: 1,
+        base_blocks: geometry.base_height,
+        live_blocks: geometry.appends,
+        reorg_window_blocks: geometry.reorg_window,
+        dense_block_cadence: geometry.dense_block_cadence,
         dense_txs_per_block: 1,
         dense_orchard_actions_per_tx: actions,
     };
@@ -221,9 +265,10 @@ impl TrialStores {
     fn open(
         paths: &ModePaths,
         chain: &GeneratedChain,
+        geometry: TrialGeometry,
         io: RocksDbIoMode,
     ) -> Result<(RocksDbCanonicalStore, Self, Arc<TwoGenWalletPairPublisher>), BenchError> {
-        let reorg = CanonicalReorgPolicy::new(REORG_WINDOW)?;
+        let reorg = CanonicalReorgPolicy::new(geometry.reorg_window)?;
         let writer = RocksDbCanonicalStore::open_ready_with_network_upgrade_schedule(
             &paths.canonical_dir,
             &chain.activations,
@@ -249,7 +294,7 @@ impl TrialStores {
             wallet_dir: &paths.wallet_dir,
             secondary_dirs: &paths.canonical_sec_dirs,
             wallet_secondary_dirs: &paths.wallet_sec_dirs,
-            reorg_window_blocks: REORG_WINDOW,
+            reorg_window_blocks: geometry.reorg_window,
             budget: reader_budget(io),
         })?;
         Ok((writer, Self { projector, wallet }, publisher))
@@ -257,24 +302,31 @@ impl TrialStores {
 
     async fn measure(
         &mut self,
-        config: &LiveTailReuseConfig,
+        run: &MeasureRun<'_>,
         mut writer: RocksDbCanonicalStore,
         (chain, replacement): (&GeneratedChain, &GeneratedChain),
         reader: &mut RangeReader<'_>,
-    ) -> Result<Vec<Generation>, BenchError> {
+    ) -> Result<(Vec<Generation>, Vec<RangeSample>), BenchError> {
+        let config = run.config;
+        let geometry = run.geometry;
         let historical = oracle(&writer, HISTORICAL_START, HISTORICAL_END)?;
         // Establish a populated prior generation before measuring invalidation.
         reader
             .sample(
-                BASE_HEIGHT,
-                BASE_HEIGHT - config.window_blocks + 1,
-                &oracle(&writer, BASE_HEIGHT - config.window_blocks + 1, BASE_HEIGHT)?,
+                geometry.base_height,
+                geometry.base_height - config.window_blocks + 1,
+                &oracle(
+                    &writer,
+                    geometry.base_height - config.window_blocks + 1,
+                    geometry.base_height,
+                )?,
             )
             .await?;
         let mut generations = Vec::new();
-        for offset in 1..=APPENDS + 1 {
-            let replacing = offset > APPENDS;
-            let tip = BlockHeight::new(BASE_HEIGHT + offset.min(APPENDS));
+        let mut boundary_samples = Vec::new();
+        for offset in 1..=geometry.appends + 1 {
+            let replacing = offset > geometry.appends;
+            let tip = BlockHeight::new(geometry.base_height + offset.min(geometry.appends));
             let top = tip.value();
             let floor = top - config.window_blocks + 1;
             let clock = Instant::now();
@@ -296,6 +348,13 @@ impl TrialStores {
             let historical = reader
                 .sample(HISTORICAL_END, HISTORICAL_START, &historical)
                 .await?;
+            if let Some((b_start, b_end)) = geometry.straddle_boundary_range
+                && top >= b_end
+            {
+                let boundary_expected = oracle(&writer, b_start, b_end)?;
+                boundary_samples.push(reader.sample(b_end, b_start, &boundary_expected).await?);
+                boundary_samples.push(reader.sample(b_start, b_end, &boundary_expected).await?);
+            }
             let (cached_frames, cached_framed_bytes) =
                 reader.cached_frames(floor, &expected).await?;
             generations.push(Generation {
@@ -314,7 +373,7 @@ impl TrialStores {
                 cached_framed_bytes,
             });
         }
-        Ok(generations)
+        Ok((generations, boundary_samples))
     }
 
     async fn publish(
@@ -367,7 +426,7 @@ async fn commit(
     }
     let readiness = ComposedReadiness::new(Readiness::default(), &[]);
     let cancel = CancellationToken::new();
-    let source = AdvancingChainSource::new(chain, tip);
+    let source = TipBoundChainSource::new(chain, tip);
     let follower = CanonicalFollower::new(
         &source,
         Arc::clone(&chain.activations),
@@ -631,11 +690,11 @@ mod tests {
     #[test]
     fn replacement_changes_existing_ciphertexts_and_preserves_its_parent() -> Result<(), BenchError>
     {
-        let (chain, replacement) = build_fixture(&fixture_config())?;
+        let (chain, replacement) = build_fixture(&fixture_config(), DEFAULT_TRIAL_GEOMETRY)?;
         let compact_ciphertexts = |branch: &GeneratedChain| -> Result<Vec<_>, BenchError> {
-            let source = branch
+            let (_, source) = branch
                 .blocks
-                .get(&branch.final_tip_height)
+                .last_key_value()
                 .ok_or_else(|| BenchError::fixture_format("missing fixture tip"))?;
             let block = prepare_canonical_block(source, &branch.activations, RawBlobPolicy::All)?;
             Ok(block
@@ -646,7 +705,11 @@ mod tests {
                 .map(|action| action.ciphertext)
                 .collect())
         };
-        let parent = BlockHeight::new(chain.final_tip_height.value() - 1);
+        let (&tip_height, _) = chain
+            .blocks
+            .last_key_value()
+            .ok_or_else(|| BenchError::fixture_format("missing fixture tip"))?;
+        let parent = BlockHeight::new(tip_height.value() - 1);
         assert_eq!(chain.block_id(parent)?, replacement.block_id(parent)?);
         let before = compact_ciphertexts(&chain)?;
         let after = compact_ciphertexts(&replacement)?;
@@ -698,6 +761,43 @@ mod tests {
         assert_eq!(replacement.height, append.height);
         assert_ne!(replacement.hash, append.hash);
         assert_eq!(replacement.event_sequence, append.event_sequence + 1);
+        assert!(replacement.requests[0].payload_bytes > append.requests[0].payload_bytes);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn crosses_4096_settled_segment_boundary_with_matched_wallet_range_frames()
+    -> Result<(), BenchError> {
+        let geometry = TrialGeometry {
+            base_height: 4_101,
+            appends: 3,
+            reorg_window: 7,
+            dense_block_cadence: 8,
+            straddle_boundary_range: Some((4_094, 4_099)),
+        };
+        let config = LiveTailReuseConfig {
+            window_blocks: 7,
+            orchard_actions: NonZeroU32::MIN,
+            ..fixture_config()
+        };
+        let (report, boundary_samples) =
+            Box::pin(run_live_tail_reuse_trial(&config, geometry)).await?;
+        assert_eq!(report.generations.len(), 4);
+        assert_eq!(boundary_samples.len(), 8);
+        assert!(report.generations[0].historical.canonical_multiget_keys > 0);
+        for (index, generation) in report.generations.iter().enumerate() {
+            assert_eq!(generation.replacement, index == 3);
+            if index >= 1 {
+                assert_eq!(generation.historical.canonical_multiget_keys, 0);
+            }
+        }
+        let [.., append, replacement] = report.generations.as_slice() else {
+            return Err(BenchError::canonical_read(
+                "expected append and replacement",
+            ));
+        };
+        assert_eq!(replacement.height, append.height);
+        assert_ne!(replacement.hash, append.hash);
         assert!(replacement.requests[0].payload_bytes > append.requests[0].payload_bytes);
         Ok(())
     }

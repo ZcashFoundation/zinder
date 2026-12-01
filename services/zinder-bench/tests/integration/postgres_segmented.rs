@@ -3,8 +3,9 @@
     reason = "Integration test names describe the behavior under test."
 )]
 
-use std::{collections::BTreeMap, num::NonZeroU32, path::Path, sync::Arc};
+use std::{collections::BTreeMap, num::NonZeroU32, path::Path, sync::Arc, time::Duration};
 
+use async_trait::async_trait;
 use eyre::{Result, eyre};
 use serde_json::Value;
 use tempfile::{TempDir, tempdir};
@@ -14,14 +15,11 @@ use zebra_chain::{
     transaction::{self, Transaction},
 };
 use zinder_bench::{
-    canonical_replay_storage::rocksdb::{
-        RocksDbCanonicalReplayConfig, run_rocksdb_canonical_replay_storage,
-    },
     capture::measure_fixture_blocks,
     compact_block_range_output::{CompactBlockRangeOutputEvidence, compact_block_range_output},
     fixture::{
         FIXTURE_CONTRACT_IDENTITY, FIXTURE_FORMAT_VERSION, FixtureManifest, FixtureNodeSource,
-        SubtreeRootSet, write_segment,
+        SubtreeRootSet, read_segment_blocks, write_segment,
     },
     postgres_segmented::{
         PostgresSegmentedConfig, RangeStreamingConfig,
@@ -53,11 +51,22 @@ use zinder_bench::{
     rss::peak_rss,
 };
 use zinder_core::{
-    BlockHeight, BlockHeightRange, Network, NetworkUpgradeActivations, UnixTimestampMillis,
-    wire::encode_zinder_native_chain_name,
+    BlockHeight, BlockHeightRange, BlockId, CommitmentTreeAccumulator, CommitmentTreeCheckpoint,
+    CommitmentTreeFrontiers, Network, NetworkUpgradeActivations, ShieldedProtocol,
+    SubtreeRootIndex, SubtreeRootRange, UnixTimestampMillis, wire::encode_zinder_native_chain_name,
 };
-use zinder_source::SourceBlock;
-use zinder_store::RocksDbResourceBudget;
+use zinder_ingest::{
+    CanonicalConstructionConfig, CommitmentTreeSizes, RawBlobPolicy, load_fresh_canonical,
+    position_canonical_block, prepare_canonical_block,
+};
+use zinder_source::{
+    NodeCapabilities, NodeSource, NodeStorageMode, SourceBlock, SourceChainSegment,
+    SourceChainSegmentLimits, SourceError, SourceSubtreeRoots,
+};
+use zinder_store::{
+    CanonicalBaselinePublication, CanonicalReorgPolicy, CanonicalStoreBuildPlan, RawBlobRetention,
+    RocksDbCanonicalBuilder, RocksDbCanonicalStore, RocksDbResourceBudget,
+};
 use zinder_testkit::{
     P2pkhSpendArgs, TRANSPARENT_BROADCAST_TEST_SEED, TransparentTestKey,
     ZIP317_FEE_ONE_IN_ONE_OUT_ZATS, sample_regtest_upgrade_activations,
@@ -257,6 +266,182 @@ pub(super) fn write_fixture_dir_with_subtree_roots(
     Ok(())
 }
 
+#[derive(Clone)]
+struct CompleteFixtureRocksDbSource {
+    fixture_source: FixtureNodeSource,
+    tip_checkpoint: CommitmentTreeCheckpoint,
+}
+
+#[async_trait]
+impl NodeSource for CompleteFixtureRocksDbSource {
+    async fn fetch_storage_mode(&self) -> Result<NodeStorageMode, SourceError> {
+        self.fixture_source.fetch_storage_mode().await
+    }
+
+    fn capabilities(&self) -> NodeCapabilities {
+        self.fixture_source.capabilities()
+    }
+
+    async fn fetch_block_at(&self, height: BlockHeight) -> Result<SourceBlock, SourceError> {
+        self.fixture_source.fetch_block_at(height).await
+    }
+
+    async fn fetch_chain_segment(
+        &self,
+        limits: SourceChainSegmentLimits,
+    ) -> Result<SourceChainSegment, SourceError> {
+        self.fixture_source.fetch_chain_segment(limits).await
+    }
+
+    async fn fetch_chain_checkpoint(
+        &self,
+        height: BlockHeight,
+        _network_upgrade_activations: &NetworkUpgradeActivations,
+    ) -> Result<CommitmentTreeCheckpoint, SourceError> {
+        if height == self.tip_checkpoint.block_id.height {
+            return Ok(self.tip_checkpoint.clone());
+        }
+        Err(SourceError::BlockUnavailable {
+            height,
+            reason: "complete fixture source only provides the build-tip checkpoint".to_owned(),
+        })
+    }
+
+    async fn tip_id(&self) -> Result<BlockId, SourceError> {
+        self.fixture_source.tip_id().await
+    }
+
+    async fn fetch_subtree_roots(
+        &self,
+        protocol: ShieldedProtocol,
+        start_index: SubtreeRootIndex,
+        max_entries: NonZeroU32,
+    ) -> Result<SourceSubtreeRoots, SourceError> {
+        self.fixture_source
+            .fetch_subtree_roots(protocol, start_index, max_entries)
+            .await
+    }
+
+    async fn fetch_subtree_root_range(
+        &self,
+        range: SubtreeRootRange,
+    ) -> Result<SourceSubtreeRoots, SourceError> {
+        self.fixture_source.fetch_subtree_root_range(range).await
+    }
+}
+
+fn load_fixture_blocks_and_tip_checkpoint(
+    fixture_path: &Path,
+    manifest: &FixtureManifest,
+    activations: &NetworkUpgradeActivations,
+) -> Result<(Vec<SourceBlock>, CommitmentTreeCheckpoint)> {
+    let network = manifest.network_typed()?;
+    let mut accumulator = CommitmentTreeAccumulator::from_validated_frontiers(
+        BlockHeight::new(0),
+        &CommitmentTreeFrontiers::default(),
+        activations,
+    )?;
+    let mut running_sizes = CommitmentTreeSizes::default();
+    let mut all_blocks = Vec::with_capacity(manifest.block_count as usize);
+    for descriptor in &manifest.segments {
+        for block in read_segment_blocks(fixture_path, descriptor, network)? {
+            let prepared = prepare_canonical_block(&block, activations, RawBlobPolicy::None)?;
+            let positioned = position_canonical_block(prepared, &mut running_sizes)?;
+            let mut sapling = Vec::new();
+            let mut orchard = Vec::new();
+            let mut ironwood = Vec::new();
+            for tx in positioned.compact_block.transactions() {
+                sapling.extend(
+                    tx.data
+                        .sapling_outputs
+                        .iter()
+                        .map(|output| output.commitment),
+                );
+                orchard.extend(
+                    tx.data
+                        .orchard_actions
+                        .iter()
+                        .map(|action| action.commitment),
+                );
+                ironwood.extend(
+                    tx.data
+                        .ironwood_actions
+                        .iter()
+                        .map(|action| action.commitment),
+                );
+            }
+            accumulator.append_block_commitments(block.height, &sapling, &orchard, &ironwood)?;
+            all_blocks.push(block);
+        }
+    }
+    let last_block = all_blocks.last().ok_or_else(|| eyre!("empty fixture"))?;
+    let tip_checkpoint = CommitmentTreeCheckpoint::new(
+        BlockId::new(last_block.height, last_block.hash),
+        last_block.block_time_seconds,
+        accumulator.validated_frontiers()?,
+    );
+    Ok((all_blocks, tip_checkpoint))
+}
+
+async fn build_and_reopen_rocksdb_fixture_digest(fixture_path: &Path) -> Result<String> {
+    const REORG_DEPTH: u32 = 4;
+
+    let manifest = FixtureManifest::read(fixture_path)?;
+    let activations = manifest.activations_typed()?;
+    let (all_blocks, tip_checkpoint) =
+        load_fixture_blocks_and_tip_checkpoint(fixture_path, &manifest, &activations)?;
+    let first_block = all_blocks.first().ok_or_else(|| eyre!("empty fixture"))?;
+    let last_block = all_blocks.last().ok_or_else(|| eyre!("empty fixture"))?;
+    let settled_height = last_block.height.value().saturating_sub(REORG_DEPTH);
+    let settled_block = all_blocks
+        .iter()
+        .find(|block| block.height.value() == settled_height)
+        .ok_or_else(|| eyre!("missing settled block at height {settled_height}"))?;
+    let source = CompleteFixtureRocksDbSource {
+        fixture_source: FixtureNodeSource::open(fixture_path, &manifest)?,
+        tip_checkpoint,
+    };
+
+    let rocksdb_store_parent = tempdir()?;
+    let rocksdb_path = rocksdb_store_parent.path().join("rocksdb-oracle");
+    let reorg_policy = CanonicalReorgPolicy::new(REORG_DEPTH)?;
+    let build_plan = CanonicalStoreBuildPlan::complete(
+        &activations,
+        first_block.block_time_seconds.saturating_sub(1),
+        manifest.tip_id()?,
+        RawBlobRetention::None,
+        reorg_policy,
+    )?;
+    let builder = RocksDbCanonicalBuilder::create_fresh(
+        &rocksdb_path,
+        build_plan,
+        RocksDbResourceBudget::for_local_tests(),
+    )?;
+    let construction = CanonicalConstructionConfig::for_local_tests(
+        Duration::from_secs(10),
+        Arc::new(activations.clone()),
+    );
+    let built = load_fresh_canonical(builder, &source, &construction).await?;
+    let validated = built.builder.prepare_cold_certified_publication()?;
+    let publication = validated.prepare_baseline(CanonicalBaselinePublication::new(
+        BlockId::new(settled_block.height, settled_block.hash),
+        UnixTimestampMillis::now(),
+    ))?;
+    let canonical = validated.publish_baseline(publication)?;
+    drop(canonical);
+
+    let reopened = RocksDbCanonicalStore::open_ready(
+        &rocksdb_path,
+        &activations,
+        RawBlobRetention::None,
+        reorg_policy,
+        RocksDbResourceBudget::for_local_tests(),
+    )?;
+    Ok(hex::encode(
+        reopened.ready_evidence().visible_sequence_digest,
+    ))
+}
+
 #[tokio::test]
 #[ignore = "requires a fresh disposable PostgreSQL database"]
 async fn postgres_segmented_matches_rocksdb_digest_and_rejects_schema_reuse() -> Result<()> {
@@ -270,18 +455,11 @@ async fn postgres_segmented_matches_rocksdb_digest_and_rejects_schema_reuse() ->
     };
 
     let fixture_dir = write_segmented_regtest_fixture(12)?;
-    let rocksdb_store_parent = tempdir()?;
-    let rocksdb_candidate = rocksdb_store_parent.path().join("rocksdb-oracle");
-    let concurrency = NonZeroU32::new(2).ok_or_else(|| eyre!("2 must be non-zero"))?;
-
-    let rocksdb_run = run_rocksdb_canonical_replay_storage(RocksDbCanonicalReplayConfig {
-        fixture_directory: fixture_dir.path().to_path_buf(),
-        candidate_path: rocksdb_candidate,
-        block_prepare_concurrency: concurrency,
-        rocksdb_resource_budget: RocksDbResourceBudget::canonical_writer_defaults(),
-    })
-    .await?;
-    let rocksdb_digest_hex = hex::encode(rocksdb_run.validation.sequence_digest.as_bytes());
+    let fixture_digest_hex = FixtureManifest::read(fixture_dir.path())?
+        .canonical_block_facts_digest_evidence
+        .sequence_digest_sha256;
+    let rocksdb_digest_hex = build_and_reopen_rocksdb_fixture_digest(fixture_dir.path()).await?;
+    assert_eq!(rocksdb_digest_hex, fixture_digest_hex);
 
     let schema_name = "zinder_bench_seg_compact".to_owned();
     let config = PostgresSegmentedConfig {

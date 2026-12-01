@@ -4,7 +4,7 @@
 use std::{
     collections::VecDeque,
     net::SocketAddr,
-    num::{NonZeroU16, NonZeroU32},
+    num::NonZeroU16,
     path::{Path, PathBuf},
     sync::{
         Arc, Weak,
@@ -21,11 +21,9 @@ use tokio::{
     task::JoinHandle,
 };
 use tokio_stream::wrappers::TcpListenerStream;
-use tokio_util::sync::CancellationToken;
 use tonic::transport::Server;
 use zinder_compat_lightwalletd::{
-    CanonicalReaderSlot, LightwalletdGrpcAdapter, SharedMempoolSurface, SharedTipChangeWatcher,
-    TipWait,
+    LightwalletdGrpcAdapter, SharedMempoolSurface, SharedTipChangeWatcher, TipWait,
 };
 use zinder_core::{
     BlockHeight, BlockHeightRange, BlockSelector, CanonicalHistoryBounds, ChainEpoch, ChainEpochId,
@@ -34,17 +32,15 @@ use zinder_core::{
     TransparentAddressScriptHash, TransparentOutPoint,
 };
 use zinder_query::{
-    BlockHeaderAtEpoch, BlockIdAtEpoch, CanonicalReader as _, ChainEvents, CompactBlock,
-    CompactBlockRange, CompactBlockStream, ForwardedReadLimit, FullBlock, FullBlockStream,
-    NativeWalletEndpointCapabilities, QueryError, RawTransaction, RocksDbCanonicalReader,
-    RocksDbWalletReader, ServedTipSnapshot, ServedTreeStateHex, SettledTipBlock, StorageReadError,
-    SubtreeRoots, Transaction, TransactionStatus, TransparentAddressTxIds,
-    TransparentAddressTxIdsInRangeRequest, TransparentAddressUnspentOutputs,
-    TransparentAddressUnspentOutputsRequest, TransparentOutpointSpendStatuses, TreeState,
-    UpstreamNodeCapabilities, VisibleTipBlock, WalletQueryApi, WalletServingPairSlot,
-    WalletServingQuery, WalletServingReadPair,
+    BlockHeaderAtEpoch, BlockIdAtEpoch, ChainEvents, CompactBlock, CompactBlockRange,
+    CompactBlockStream, FullBlock, FullBlockStream, NativeWalletEndpointCapabilities, QueryError,
+    RawTransaction, RocksDbCanonicalReader, RocksDbWalletReader, ServedTipSnapshot,
+    ServedTreeStateHex, SettledTipBlock, StorageReadError, SubtreeRoots, Transaction,
+    TransactionStatus, TransparentAddressTxIds, TransparentAddressTxIdsInRangeRequest,
+    TransparentAddressUnspentOutputs, TransparentAddressUnspentOutputsRequest,
+    TransparentOutpointSpendStatuses, TreeState, UpstreamNodeCapabilities, VisibleTipBlock,
+    WalletQueryApi, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
 };
-use zinder_source::{NodeAuth, ZebraJsonRpcSource};
 use zinder_store::{
     CanonicalReorgPolicy, CanonicalStoreError, CanonicalStoreRequirements, ChainEventStreamFamily,
     ChainEventStreamResume, EncodedCompactBlockRange, EncodedCompactBlockRangeRequest,
@@ -53,11 +49,9 @@ use zinder_store::{
 };
 use zinder_wallet_rocksdb::{RocksDbWalletError, RocksDbWalletSecondary};
 
-use super::report::{StoreTickerDelta, TickerCounterSnapshot};
 use crate::BenchError;
 use rust_rocksdb::statistics::Ticker;
 
-const TWO_GENERATION_SLOTS: usize = 2;
 const WALLET_GENERATION_SLOTS: usize = 4;
 const MAX_RETAINED_WALLET_GENERATIONS: usize = 2;
 const MAX_MISSING_TABLE_RETRIES: usize = 8;
@@ -150,11 +144,6 @@ impl SwappableWalletQuery {
         drop(prev_pair);
         drop(evicted);
         self.publications.send_replace(());
-    }
-
-    pub(crate) fn clear_retained(&self) {
-        let drained: Vec<_> = self.views.lock().retained.drain(..).collect();
-        drop(drained);
     }
 
     pub(crate) fn capture_pair(&self) -> Arc<WalletServingReadPair> {
@@ -552,272 +541,6 @@ impl WalletQueryApi for SwappableWalletQuery {
     }
 }
 
-/// Strictly 2-generation canonical secondary publisher for `ingest_active`
-/// (serving at most 1 active generation and holding at most 1 retired generation).
-pub(crate) struct TwoGenCanonicalPublisher {
-    slot: CanonicalReaderSlot,
-    _resources: SharedSecondaryResources,
-    state: Mutex<TwoGenCanonicalState>,
-    invalidation_requested: AtomicBool,
-    pub(crate) io_modes: Vec<String>,
-}
-
-struct TwoGenCanonicalState {
-    standby: Option<RocksDbCanonicalSecondary>,
-    retired: Option<Arc<RocksDbCanonicalReader>>,
-    baseline: TickerCounterSnapshot,
-    generation_seq: u64,
-}
-
-impl TwoGenCanonicalPublisher {
-    /// Opens 2 canonical secondary instances on a shared bounded cache.
-    pub(crate) fn open(
-        canonical_dir: &Path,
-        secondary_dirs: &[PathBuf],
-        reorg_window_blocks: u32,
-        budget: RocksDbResourceBudget,
-    ) -> Result<Arc<Self>, BenchError> {
-        if secondary_dirs.len() < TWO_GENERATION_SLOTS {
-            return Err(BenchError::invalid_argument(
-                "two-generation canonical publisher requires 2 secondary directories",
-            ));
-        }
-        let resources = SharedSecondaryResources::new(budget);
-        let reorg_policy = CanonicalReorgPolicy::new(reorg_window_blocks)?;
-        let requirements = CanonicalStoreRequirements::for_blob_retention(RawBlobRetention::All);
-
-        let mut secondaries = Vec::with_capacity(TWO_GENERATION_SLOTS);
-        let mut io_modes = Vec::with_capacity(TWO_GENERATION_SLOTS);
-        for dir in &secondary_dirs[..TWO_GENERATION_SLOTS] {
-            let sec = RocksDbCanonicalSecondary::open_ready_adopting_writer_schedule(
-                canonical_dir,
-                dir,
-                Network::ZcashRegtest,
-                requirements.clone(),
-                reorg_policy,
-                &resources,
-            )?;
-            io_modes.push(sec.io_mode().as_str().to_owned());
-            secondaries.push(sec);
-        }
-
-        let active_sec = secondaries.remove(0);
-        let standby = secondaries.remove(0);
-        let reader = RocksDbCanonicalReader::new(active_sec)
-            .map_err(|err| BenchError::canonical_read(err.to_string()))?;
-        let baseline = capture_canonical_sec_tickers(reader.secondary());
-        let slot = CanonicalReaderSlot::new(Arc::new(reader));
-
-        Ok(Arc::new(Self {
-            slot,
-            _resources: resources,
-            state: Mutex::new(TwoGenCanonicalState {
-                standby: Some(standby),
-                retired: None,
-                baseline,
-                generation_seq: 1,
-            }),
-            invalidation_requested: AtomicBool::new(false),
-            io_modes,
-        }))
-    }
-
-    pub(crate) fn capture_slot(&self) -> CanonicalReaderSlot {
-        self.slot.clone()
-    }
-
-    pub(crate) fn request_rotation(&self) {
-        self.invalidation_requested.store(true, Ordering::Release);
-    }
-
-    pub(crate) fn has_rotation_request(&self) -> bool {
-        self.invalidation_requested.load(Ordering::Acquire)
-    }
-
-    /// Rotates a fresh generation cleanly to the current canonical tip.
-    pub(crate) async fn force_rotate_to_latest(self: &Arc<Self>) -> Result<(), BenchError> {
-        let this = Arc::clone(self);
-        tokio::task::spawn_blocking(move || this.catch_up_blocking(true).map(|_| ()))
-            .await
-            .map_err(|err| BenchError::tip_replay(err.to_string()))?
-    }
-
-    /// Catches up the standby secondary and swaps it into `CanonicalReaderSlot`
-    /// once any previous retired generation has drained.
-    pub(crate) async fn try_catch_up_and_publish(
-        self: &Arc<Self>,
-    ) -> Result<(u32, ChainEpoch, u64), BenchError> {
-        let this = Arc::clone(self);
-        tokio::task::spawn_blocking(move || this.catch_up_blocking(false))
-            .await
-            .map_err(|err| BenchError::tip_replay(err.to_string()))?
-    }
-
-    /// Swaps to a standby generation even at an unchanged epoch (used by
-    /// `canonical_quiescent_control` so cold tail refills start on a fresh
-    /// `CompactBlockSource`).
-    pub(crate) async fn rotate_generation_for_cold_tail(
-        self: &Arc<Self>,
-        cancel: &CancellationToken,
-    ) -> Result<(u32, ChainEpoch, u64), BenchError> {
-        let this = Arc::clone(self);
-        let stop = cancel.clone();
-        tokio::task::spawn_blocking(move || {
-            let start_seq = this.state.lock().generation_seq;
-            let mut last = {
-                let epoch = this.slot.capture().chain_epoch();
-                (epoch.visible_tip_height.value(), epoch, 0)
-            };
-            while !stop.is_cancelled() {
-                let res = this.catch_up_blocking(true)?;
-                if res.2 > start_seq {
-                    return Ok(res);
-                }
-                last = (res.0, res.1, 0);
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            Ok(last)
-        })
-        .await
-        .map_err(|err| BenchError::tip_replay(err.to_string()))?
-    }
-
-    /// Captures the cumulative `RocksDB` ticker delta on the shared canonical
-    /// pool statistics and resets the baseline to the current instant.
-    pub(crate) fn snapshot_and_reset_tickers(&self) -> StoreTickerDelta {
-        let mut guard = self.state.lock();
-        reclaim_canonical_retired(&mut guard);
-        let active_reader = self.slot.capture();
-        let now = capture_canonical_sec_tickers(active_reader.secondary());
-        let delta = now.delta_since(&guard.baseline);
-        guard.baseline = now;
-        drop(guard);
-        delta
-    }
-
-    pub(crate) async fn wait_reclaim_all(self: &Arc<Self>) {
-        let this = Arc::clone(self);
-        let _ = tokio::task::spawn_blocking(move || {
-            for _ in 0..200 {
-                let mut guard = this.state.lock();
-                reclaim_canonical_retired(&mut guard);
-                if guard.retired.is_none() {
-                    return;
-                }
-                drop(guard);
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        })
-        .await;
-    }
-
-    fn catch_up_blocking(&self, force_rotate: bool) -> Result<(u32, ChainEpoch, u64), BenchError> {
-        let should_force = force_rotate || self.invalidation_requested.load(Ordering::Acquire);
-        let (mut standby, current_epoch, current_seq) = {
-            let mut guard = self.state.lock();
-            reclaim_canonical_retired(&mut guard);
-            let active = self.slot.capture();
-            let current_epoch = active.chain_epoch();
-            if guard.retired.is_some() {
-                return Ok((
-                    current_epoch.visible_tip_height.value(),
-                    current_epoch,
-                    guard.generation_seq,
-                ));
-            }
-            let Some(standby) = guard.standby.take() else {
-                return Ok((
-                    current_epoch.visible_tip_height.value(),
-                    current_epoch,
-                    guard.generation_seq,
-                ));
-            };
-            (standby, current_epoch, guard.generation_seq)
-        };
-
-        let caught_up_epoch = match catch_up_canonical_secondary(&mut standby) {
-            Ok(epoch) => epoch,
-            Err(err) => {
-                let missing_table = err.is_missing_table_file();
-                self.state.lock().standby = Some(standby);
-                if missing_table {
-                    return Ok((
-                        current_epoch.visible_tip_height.value(),
-                        current_epoch,
-                        current_seq,
-                    ));
-                }
-                return Err(err.into());
-            }
-        };
-        if !should_force && caught_up_epoch.id == current_epoch.id {
-            self.state.lock().standby = Some(standby);
-            return Ok((
-                current_epoch.visible_tip_height.value(),
-                current_epoch,
-                current_seq,
-            ));
-        }
-
-        self.publish_canonical_standby(standby, current_epoch, caught_up_epoch, current_seq)
-    }
-
-    fn publish_canonical_standby(
-        &self,
-        standby: RocksDbCanonicalSecondary,
-        current_epoch: ChainEpoch,
-        caught_up_epoch: ChainEpoch,
-        current_seq: u64,
-    ) -> Result<(u32, ChainEpoch, u64), BenchError> {
-        let sec_arc = Arc::new(standby);
-        let new_reader = match RocksDbCanonicalReader::new(Arc::clone(&sec_arc)) {
-            Ok(reader) => {
-                drop(sec_arc);
-                Arc::new(reader)
-            }
-            Err(err) => {
-                let invalidated = is_storage_read_invalidated(&err);
-                if let Ok(sec) = Arc::try_unwrap(sec_arc) {
-                    self.state.lock().standby = Some(sec);
-                }
-                if invalidated {
-                    return Ok((
-                        current_epoch.visible_tip_height.value(),
-                        current_epoch,
-                        current_seq,
-                    ));
-                }
-                return Err(BenchError::canonical_read(err.to_string()));
-            }
-        };
-        let old_reader = self.slot.publish(new_reader);
-        self.invalidation_requested.store(false, Ordering::Release);
-        let new_seq = {
-            let mut guard = self.state.lock();
-            guard.retired = Some(old_reader);
-            reclaim_canonical_retired(&mut guard);
-            guard.generation_seq = guard.generation_seq.saturating_add(1);
-            guard.generation_seq
-        };
-        Ok((
-            caught_up_epoch.visible_tip_height.value(),
-            caught_up_epoch,
-            new_seq,
-        ))
-    }
-}
-
-fn reclaim_canonical_retired(guard: &mut TwoGenCanonicalState) {
-    let Some(retired) = guard.retired.take() else {
-        return;
-    };
-    match Arc::try_unwrap(retired).map(RocksDbCanonicalReader::into_secondary) {
-        Ok(Ok(sec)) => guard.standby = Some(sec),
-        Ok(Err(reader)) => guard.retired = Some(Arc::new(reader)),
-        Err(shared) => guard.retired = Some(shared),
-    }
-}
-
 /// Bounded 4-generation `(canonical, wallet)` pair publisher matching production
 /// `WalletServingPairPublisher` (`SECONDARY_GENERATION_COUNT = 4`), backing
 /// `SwappableWalletQuery` with retained epoch-pin lookup.
@@ -827,8 +550,6 @@ pub(crate) struct TwoGenWalletPairPublisher {
     _wal_resources: SharedSecondaryResources,
     state: Mutex<TwoGenWalletPairState>,
     invalidation_requested: AtomicBool,
-    pub(crate) canonical_io_modes: Vec<String>,
-    pub(crate) wallet_io_modes: Vec<String>,
 }
 
 struct StandbyPairHandles {
@@ -846,8 +567,6 @@ struct TwoGenWalletPairState {
     active: Option<ActiveOrRetiredWalletHandles>,
     standby: VecDeque<StandbyPairHandles>,
     retired: VecDeque<ActiveOrRetiredWalletHandles>,
-    can_baseline: TickerCounterSnapshot,
-    wal_baseline: TickerCounterSnapshot,
     generation_seq: u64,
 }
 
@@ -879,8 +598,6 @@ impl TwoGenWalletPairPublisher {
         let active_slot = opened.slots.remove(0);
         let active_can = Arc::new(active_slot.canonical);
         let active_wal = Arc::new(active_slot.wallet);
-        let can_baseline = capture_canonical_sec_tickers(&active_can);
-        let wal_baseline = capture_wallet_sec_tickers(&active_wal);
         let initial_pair = build_wallet_serving_pair(&active_can, &active_wal)?;
         let pair_weak = Arc::downgrade(&initial_pair);
         let initial_query = WalletServingQuery::from_serving_pair_slot(WalletServingPairSlot::new(
@@ -899,13 +616,9 @@ impl TwoGenWalletPairPublisher {
                 }),
                 standby: VecDeque::from(opened.slots),
                 retired: VecDeque::new(),
-                can_baseline,
-                wal_baseline,
                 generation_seq: 1,
             }),
             invalidation_requested: AtomicBool::new(false),
-            canonical_io_modes: opened.canonical_io_modes,
-            wallet_io_modes: opened.wallet_io_modes,
         }))
     }
 
@@ -925,22 +638,6 @@ impl TwoGenWalletPairPublisher {
         Ok(keys)
     }
 
-    pub(crate) fn request_rotation(&self) {
-        self.invalidation_requested.store(true, Ordering::Release);
-    }
-
-    pub(crate) fn has_rotation_request(&self) -> bool {
-        self.invalidation_requested.load(Ordering::Acquire)
-    }
-
-    /// Rotates a fresh aligned `(canonical, wallet)` pair cleanly to the latest tip.
-    pub(crate) async fn force_rotate_to_latest(self: &Arc<Self>) -> Result<(), BenchError> {
-        let this = Arc::clone(self);
-        tokio::task::spawn_blocking(move || this.catch_up_blocking(true).map(|_| ()))
-            .await
-            .map_err(|err| BenchError::tip_replay(err.to_string()))?
-    }
-
     /// Catches up a standby canonical + wallet secondary pair to an aligned
     /// fence and swaps a new `WalletServingQuery` into [`SwappableWalletQuery`].
     pub(crate) async fn try_catch_up_and_publish(
@@ -950,74 +647,6 @@ impl TwoGenWalletPairPublisher {
         tokio::task::spawn_blocking(move || this.catch_up_blocking(false))
             .await
             .map_err(|err| BenchError::tip_replay(err.to_string()))?
-    }
-
-    /// Swaps to a standby generation even at an unchanged epoch (used by
-    /// quiescent controls so cold tail refills start on a fresh `CompactBlockSource`).
-    pub(crate) async fn rotate_generation_for_cold_tail(
-        self: &Arc<Self>,
-        cancel: &CancellationToken,
-    ) -> Result<(u32, ChainEpoch, u64), BenchError> {
-        let this = Arc::clone(self);
-        let stop = cancel.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut last = {
-                let epoch = this.query.capture_pair().chain_epoch();
-                (epoch.visible_tip_height.value(), epoch, 0)
-            };
-            while !stop.is_cancelled() {
-                let res = this.catch_up_blocking(true)?;
-                if res.2 > 0 {
-                    return Ok(res);
-                }
-                last = res;
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            Ok(last)
-        })
-        .await
-        .map_err(|err| BenchError::tip_replay(err.to_string()))?
-    }
-
-    /// Captures and resets cumulative ticker deltas once per shared canonical
-    /// and wallet secondary resource pool.
-    pub(crate) fn snapshot_and_reset_tickers(&self) -> (StoreTickerDelta, StoreTickerDelta) {
-        let mut guard = self.state.lock();
-        reclaim_wallet_retired(&mut guard);
-        let (can_delta, wal_delta) = if let Some((can_now, wal_now)) =
-            guard.active.as_ref().map(|active| {
-                (
-                    capture_canonical_sec_tickers(&active.canonical),
-                    capture_wallet_sec_tickers(&active.wallet),
-                )
-            }) {
-            let cd = can_now.delta_since(&guard.can_baseline);
-            let wd = wal_now.delta_since(&guard.wal_baseline);
-            guard.can_baseline = can_now;
-            guard.wal_baseline = wal_now;
-            (cd, wd)
-        } else {
-            (StoreTickerDelta::default(), StoreTickerDelta::default())
-        };
-        drop(guard);
-        (can_delta, wal_delta)
-    }
-
-    pub(crate) async fn wait_reclaim_all(self: &Arc<Self>) {
-        self.query.clear_retained();
-        let this = Arc::clone(self);
-        let _ = tokio::task::spawn_blocking(move || {
-            for _ in 0..200 {
-                let mut guard = this.state.lock();
-                reclaim_wallet_retired(&mut guard);
-                if guard.retired.is_empty() {
-                    return;
-                }
-                drop(guard);
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        })
-        .await;
     }
 
     fn catch_up_blocking(&self, force_rotate: bool) -> Result<(u32, ChainEpoch, u64), BenchError> {
@@ -1150,8 +779,6 @@ struct WalletPublishMeta {
 
 struct OpenedWalletSlots {
     slots: Vec<StandbyPairHandles>,
-    canonical_io_modes: Vec<String>,
-    wallet_io_modes: Vec<String>,
 }
 
 fn open_wallet_slots(
@@ -1162,8 +789,6 @@ fn open_wallet_slots(
     let reorg_policy = CanonicalReorgPolicy::new(cfg.reorg_window_blocks)?;
     let requirements = CanonicalStoreRequirements::for_blob_retention(RawBlobRetention::All);
     let mut slots = Vec::with_capacity(WALLET_GENERATION_SLOTS);
-    let mut canonical_io_modes = Vec::with_capacity(WALLET_GENERATION_SLOTS);
-    let mut wallet_io_modes = Vec::with_capacity(WALLET_GENERATION_SLOTS);
     for slot_idx in 0..WALLET_GENERATION_SLOTS {
         let can = RocksDbCanonicalSecondary::open_ready_adopting_writer_schedule(
             cfg.canonical_dir,
@@ -1179,18 +804,12 @@ fn open_wallet_slots(
             Network::ZcashRegtest,
             wal_resources,
         )?;
-        canonical_io_modes.push(can.io_mode().as_str().to_owned());
-        wallet_io_modes.push(wal.io_mode().as_str().to_owned());
         slots.push(StandbyPairHandles {
             canonical: can,
             wallet: wal,
         });
     }
-    Ok(OpenedWalletSlots {
-        slots,
-        canonical_io_modes,
-        wallet_io_modes,
-    })
+    Ok(OpenedWalletSlots { slots })
 }
 
 fn converge_aligned_standby(
@@ -1322,46 +941,6 @@ pub(crate) struct SupervisedGrpcServer {
 }
 
 impl SupervisedGrpcServer {
-    /// Spawns one canonical-only compatibility listener (`ingest_active`).
-    pub(crate) async fn spawn_canonical_only(
-        slot: CanonicalReaderSlot,
-        mempool: SharedMempoolSurface,
-        tip_watcher: SharedTipChangeWatcher,
-    ) -> Result<Self, BenchError> {
-        let dummy_node = ZebraJsonRpcSource::new(
-            Network::ZcashRegtest,
-            "http://127.0.0.1:1",
-            NodeAuth::None,
-            Duration::from_secs(5),
-        )?;
-        let adapter = LightwalletdGrpcAdapter::for_light_wallet(
-            slot,
-            dummy_node,
-            Duration::from_secs(2),
-            NonZeroU32::new(4).unwrap_or(NonZeroU32::MIN),
-            ForwardedReadLimit::default(),
-        )
-        .with_mempool_surface(mempool)
-        .with_tip_change_watcher(tip_watcher)
-        .with_tip_wait(TipWait::default());
-        let (addr, incoming, shutdown_tx, shutdown_rx) = bind_listener().await?;
-        let service = adapter.into_server();
-        let handle = tokio::spawn(async move {
-            Server::builder()
-                .add_service(service)
-                .serve_with_incoming_shutdown(incoming, async move {
-                    let _ = shutdown_rx.await;
-                })
-                .await
-                .map_err(|err| BenchError::canonical_read(format!("grpc server exited: {err}")))
-        });
-        Ok(Self {
-            addr,
-            shutdown_tx: Some(shutdown_tx),
-            handle,
-        })
-    }
-
     /// Spawns one full wallet-projection compatibility listener.
     pub(crate) async fn spawn_wallet_serving(
         query: SwappableWalletQuery,
@@ -1430,320 +1009,4 @@ async fn bind_listener() -> Result<
     });
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     Ok((addr, incoming, shutdown_tx, shutdown_rx))
-}
-
-pub(crate) fn capture_canonical_sec_tickers(
-    sec: &RocksDbCanonicalSecondary,
-) -> TickerCounterSnapshot {
-    TickerCounterSnapshot::capture(|ticker| sec.rocksdb_ticker_count(ticker))
-}
-
-pub(crate) fn capture_wallet_sec_tickers(sec: &RocksDbWalletSecondary) -> TickerCounterSnapshot {
-    TickerCounterSnapshot::capture(|ticker| sec.rocksdb_ticker_count(ticker))
-}
-
-/// Ensures cancellation aborts clean-up safely when dropped early.
-pub(crate) struct CancelGuard(pub(crate) CancellationToken);
-
-impl Drop for CancelGuard {
-    fn drop(&mut self) {
-        self.0.cancel();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::{fs, num::NonZeroU32, path::PathBuf, time::Duration};
-
-    use tokio_util::sync::CancellationToken;
-    use zinder_core::{BlockHeight, BlockHeightRange, ChainEpoch, TransparentAddressScriptHash};
-    use zinder_query::{CanonicalReader as _, WalletQueryApi as _};
-    use zinder_store::{
-        EncodedCompactBlockOutput, EncodedCompactBlockRangeRequest, HeightOrder, RocksDbIoMode,
-        RocksDbResourceBudget, ShieldedProjectionSelection,
-    };
-
-    use super::{
-        TwoGenCanonicalPublisher, TwoGenWalletPairPublisher, WalletPairOpenConfig,
-        capture_canonical_sec_tickers, capture_wallet_sec_tickers,
-    };
-    use crate::{
-        BenchError,
-        active_writer_publication::{
-            ActiveWriterPublicationConfig,
-            chain_fixture::{
-                ChainSpecConfig, GeneratedChain, TemplateStores, create_scratch_tempdir,
-            },
-        },
-    };
-
-    struct TestPublisherLayout {
-        _root: tempfile::TempDir,
-        config: ActiveWriterPublicationConfig,
-        can_dir: PathBuf,
-        wal_dir: PathBuf,
-        sec_dirs: Vec<PathBuf>,
-        wal_sec_dirs: Vec<PathBuf>,
-    }
-
-    async fn setup_test_publishers() -> Result<TestPublisherLayout, Box<dyn std::error::Error>> {
-        let config = ActiveWriterPublicationConfig {
-            base_blocks: 16,
-            live_blocks: 4,
-            reorg_window_blocks: 2,
-            segment_blocks: NonZeroU32::new(16).unwrap_or(NonZeroU32::MIN),
-            dense_block_cadence: 4,
-            dense_txs_per_block: 1,
-            io_mode: RocksDbIoMode::Buffered,
-            ..ActiveWriterPublicationConfig::default()
-        };
-        let chain = GeneratedChain::build(ChainSpecConfig {
-            base_blocks: config.base_blocks,
-            live_blocks: config.live_blocks,
-            reorg_window_blocks: config.reorg_window_blocks,
-            dense_block_cadence: config.dense_block_cadence,
-            dense_txs_per_block: config.dense_txs_per_block,
-            dense_orchard_actions_per_tx: 2,
-        })?;
-        let template = TemplateStores::build(&chain, &config).await?;
-        let root = create_scratch_tempdir(None, "two-gen-test")?;
-        let can_dir = root.path().join("canonical");
-        let wal_dir = root.path().join("wallet");
-        template.clone_to(&can_dir, &wal_dir)?;
-        let sec_dirs: Vec<_> = (0..4)
-            .map(|i| root.path().join(format!("can-sec-{i}")))
-            .collect();
-        let wal_sec_dirs: Vec<_> = (0..4)
-            .map(|i| root.path().join(format!("wal-sec-{i}")))
-            .collect();
-        for dir in sec_dirs.iter().chain(wal_sec_dirs.iter()) {
-            fs::create_dir_all(dir)?;
-        }
-        Ok(TestPublisherLayout {
-            _root: root,
-            config,
-            can_dir,
-            wal_dir,
-            sec_dirs,
-            wal_sec_dirs,
-        })
-    }
-
-    #[tokio::test]
-    async fn two_gen_wallet_publisher_rotates_and_reclaims_retired_pair_when_released()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let layout = setup_test_publishers().await?;
-        let publisher = TwoGenWalletPairPublisher::open(WalletPairOpenConfig {
-            canonical_dir: &layout.can_dir,
-            wallet_dir: &layout.wal_dir,
-            secondary_dirs: &layout.sec_dirs,
-            wallet_secondary_dirs: &layout.wal_sec_dirs,
-            reorg_window_blocks: layout.config.reorg_window_blocks,
-            budget: RocksDbResourceBudget::for_local_tests(),
-        })?;
-        let cancel = CancellationToken::new();
-        let mut held_pairs = Vec::new();
-        let mut last_seq = 1;
-        for _ in 0..3 {
-            held_pairs.push(publisher.query().capture_pair());
-            let (_, _, seq) = publisher.rotate_generation_for_cold_tail(&cancel).await?;
-            assert!(seq > last_seq);
-            last_seq = seq;
-        }
-        // All 3 standby slots were rotated and remain pinned by `held_pairs`.
-        let (_, _, blocked) = tokio::time::timeout(
-            Duration::from_millis(250),
-            publisher.try_catch_up_and_publish(),
-        )
-        .await
-        .map_err(|err| BenchError::tip_replay(err.to_string()))??;
-        assert_eq!(blocked, last_seq);
-
-        drop(held_pairs);
-        let (_, _, seq_after) = publisher.rotate_generation_for_cold_tail(&cancel).await?;
-        assert!(seq_after > last_seq);
-        publisher.wait_reclaim_all().await;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn two_gen_canonical_publisher_rotates_at_unchanged_epoch_on_request()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let layout = setup_test_publishers().await?;
-        let publisher = TwoGenCanonicalPublisher::open(
-            &layout.can_dir,
-            &layout.sec_dirs,
-            layout.config.reorg_window_blocks,
-            RocksDbResourceBudget::for_local_tests(),
-        )?;
-        assert!(!publisher.has_rotation_request());
-        let (_, _, unchanged_seq) = publisher.try_catch_up_and_publish().await?;
-        assert_eq!(unchanged_seq, 1);
-
-        publisher.request_rotation();
-        assert!(publisher.has_rotation_request());
-        let (_, _, rotated_seq) = publisher.try_catch_up_and_publish().await?;
-        assert!(rotated_seq > unchanged_seq);
-        assert!(!publisher.has_rotation_request());
-        publisher.wait_reclaim_all().await;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn two_gen_wallet_publisher_rotates_at_unchanged_epoch_keeping_retained_pins()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let layout = setup_test_publishers().await?;
-        let publisher = TwoGenWalletPairPublisher::open(WalletPairOpenConfig {
-            canonical_dir: &layout.can_dir,
-            wallet_dir: &layout.wal_dir,
-            secondary_dirs: &layout.sec_dirs,
-            wallet_secondary_dirs: &layout.wal_sec_dirs,
-            reorg_window_blocks: layout.config.reorg_window_blocks,
-            budget: RocksDbResourceBudget::for_local_tests(),
-        })?;
-        let query = publisher.query();
-        let initial_epoch: ChainEpoch = query.capture_pair().chain_epoch();
-        publisher.request_rotation();
-        assert!(publisher.has_rotation_request());
-
-        let (_, _, rotated_seq) = publisher.try_catch_up_and_publish().await?;
-        assert!(rotated_seq > 1);
-        assert!(!publisher.has_rotation_request());
-        let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(16));
-        assert!(
-            query
-                .encoded_compact_block_range_up_to(
-                    EncodedCompactBlockRangeRequest {
-                        range,
-                        order: HeightOrder::Ascending,
-                        selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
-                        include_transparent: false,
-                        output: EncodedCompactBlockOutput::Blocks,
-                        max_bytes: 1024 * 1024,
-                        enforce_wire_fee_limit: true,
-                    },
-                    Some(initial_epoch.id),
-                    None,
-                )
-                .await?
-                .is_some()
-        );
-        publisher.wait_reclaim_all().await;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn canonical_shared_secondary_tickers_counted_once_across_rotation()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let layout = setup_test_publishers().await?;
-        let publisher = TwoGenCanonicalPublisher::open(
-            &layout.can_dir,
-            &layout.sec_dirs,
-            layout.config.reorg_window_blocks,
-            RocksDbResourceBudget::for_local_tests(),
-        )?;
-        let _ = publisher.snapshot_and_reset_tickers();
-        let before = capture_canonical_sec_tickers(publisher.capture_slot().capture().secondary());
-
-        let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(16));
-        let _ = publisher
-            .capture_slot()
-            .capture()
-            .compact_blocks_in_range(range)
-            .await?;
-        let cancel = CancellationToken::new();
-        let (_, _, seq) = publisher.rotate_generation_for_cold_tail(&cancel).await?;
-        assert!(seq > 1);
-        let rotated = publisher.capture_slot().capture();
-        let _ = rotated.compact_blocks_in_range(range).await?;
-
-        let after = capture_canonical_sec_tickers(rotated.secondary());
-        let expected = after.delta_since(&before);
-        let observed = publisher.snapshot_and_reset_tickers();
-        assert_eq!(observed, expected);
-        assert!(observed.bytes_read > 0);
-        publisher.wait_reclaim_all().await;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn wallet_shared_secondary_tickers_counted_once_across_rotation()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let layout = setup_test_publishers().await?;
-        let publisher = TwoGenWalletPairPublisher::open(WalletPairOpenConfig {
-            canonical_dir: &layout.can_dir,
-            wallet_dir: &layout.wal_dir,
-            secondary_dirs: &layout.sec_dirs,
-            wallet_secondary_dirs: &layout.wal_sec_dirs,
-            reorg_window_blocks: layout.config.reorg_window_blocks,
-            budget: RocksDbResourceBudget::for_local_tests(),
-        })?;
-        let _ = publisher.snapshot_and_reset_tickers();
-        let (before_can, before_wal) = wallet_publisher_raw_tickers(&publisher)?;
-
-        let mut spk = vec![0x76_u8, 0xa9, 0x14];
-        spk.extend_from_slice(&[0x42_u8; 19]);
-        spk.push(1);
-        spk.extend_from_slice(&[0x88_u8, 0xac]);
-        let script_hash = TransparentAddressScriptHash::of_script_pub_key(&spk);
-        let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(16));
-        let _ = publisher
-            .query()
-            .compact_blocks_in_range(range, None)
-            .await?;
-        let _ = publisher
-            .query()
-            .transparent_address_balance(vec![script_hash], None)
-            .await?;
-
-        let cancel = CancellationToken::new();
-        let (_, _, seq) = publisher.rotate_generation_for_cold_tail(&cancel).await?;
-        assert!(seq > 1);
-        let _ = publisher
-            .query()
-            .compact_blocks_in_range(range, None)
-            .await?;
-        let _ = publisher
-            .query()
-            .transparent_address_balance(vec![script_hash], None)
-            .await?;
-
-        let (after_can, after_wal) = wallet_publisher_raw_tickers(&publisher)?;
-        let expected = (
-            after_can.delta_since(&before_can),
-            after_wal.delta_since(&before_wal),
-        );
-        let observed = publisher.snapshot_and_reset_tickers();
-        assert_eq!(observed, expected);
-        assert!(observed.0.bytes_read > 0);
-        assert!(
-            observed.1.bytes_read > 0
-                || observed.1.block_cache_data_hit > 0
-                || observed.1.block_cache_data_miss > 0
-        );
-        publisher.wait_reclaim_all().await;
-        Ok(())
-    }
-
-    fn wallet_publisher_raw_tickers(
-        publisher: &TwoGenWalletPairPublisher,
-    ) -> Result<
-        (
-            super::super::report::TickerCounterSnapshot,
-            super::super::report::TickerCounterSnapshot,
-        ),
-        BenchError,
-    > {
-        let guard = publisher.state.lock();
-        let active = guard
-            .active
-            .as_ref()
-            .ok_or_else(|| BenchError::tip_replay("active wallet pair missing"))?;
-        let snapshots = (
-            capture_canonical_sec_tickers(&active.canonical),
-            capture_wallet_sec_tickers(&active.wallet),
-        );
-        drop(guard);
-        Ok(snapshots)
-    }
 }

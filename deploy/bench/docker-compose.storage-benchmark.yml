@@ -1,4 +1,4 @@
-# Resource-bounded storage environment for canonical-replay-storage measurements.
+# Resource-bounded storage environment for segmented PostgreSQL measurements.
 #
 # This file stays separate from deploy/docker-compose.yml. The application
 # deployment owns long-running Zinder services; this topology owns disposable
@@ -6,149 +6,9 @@
 name: ${ZINDER_BENCH_PROJECT_NAME:-zinder-storage-benchmark}
 
 services:
-  rocksdb-canonical-replay-storage:
-    image: ${ZINDER_BENCH_IMAGE:?set ZINDER_BENCH_IMAGE to an immutable image ID or digest-pinned reference}
-    profiles: [rocksdb, comparison]
-    restart: "no"
-    init: true
-    cgroup: private
-    cpus: ${ZINDER_BENCH_ROCKSDB_REPLAY_CPUS:-8.0}
-    mem_limit: ${ZINDER_BENCH_ROCKSDB_REPLAY_MEMORY_LIMIT_BYTES:-17179869184}
-    networks: [storage-benchmark]
-    environment:
-      ZINDER_BENCH_RESOURCE_EVIDENCE_PATH: /benchmark/results/rocksdb-canonical-replay-storage-${ZINDER_BENCH_SOFTWARE_REVISION}-${ZINDER_BENCH_TRIAL_ID:?set ZINDER_BENCH_TRIAL_ID to the unique campaign trial label}.resources.json
-      ZINDER_BENCH_RESOURCE_COMPONENT_ID: rocksdb-canonical-replay-storage-client
-      ZINDER_BENCH_RESOURCE_TRIAL_ID: ${ZINDER_BENCH_TRIAL_ID}
-      # Includes the sibling benchmark-store.external-sst staging directory.
-      ZINDER_BENCH_RESOURCE_STORAGE_PATH: /var/lib/zinder
-      ZINDER_BENCH_RESOURCE_SAMPLE_INTERVAL_SECONDS: ${ZINDER_BENCH_RESOURCE_SAMPLE_INTERVAL_SECONDS:-1}
-      ZINDER_BENCH_RESOURCE_REQUIRE_EXACT_MEMORY: "true"
-      ZINDER_BENCH_RESOURCE_REQUIRE_SAMPLED_STORAGE: "true"
-      ZINDER_BENCH_RESOURCE_REQUIRE_PRIVATE_CGROUP_NAMESPACE: "true"
-    ulimits:
-      nofile:
-        soft: 1048576
-        hard: 1048576
-    volumes:
-      - type: bind
-        source: ${ZINDER_BENCH_FIXTURE_PATH:-../../fixtures/mainnet-150k-200k}
-        target: /benchmark/fixture
-        read_only: true
-        bind:
-          create_host_path: false
-      - type: bind
-        source: ${ZINDER_BENCH_RESULTS_PATH:-../../benchmark-results}
-        target: /benchmark/results
-        bind:
-          create_host_path: false
-      - type: volume
-        # A fresh named-volume root is initialized for UID 10001 by the
-        # runbook before the measured command starts.
-        source: rocksdb-canonical-replay-storage-store
-        target: /var/lib/zinder
-        volume:
-          nocopy: true
-    command:
-      - canonical-replay-storage
-      - rocksdb
-      - --fixture
-      - /benchmark/fixture
-      - --store
-      - /var/lib/zinder/benchmark-store
-      - --block-prepare-concurrency
-      - ${ZINDER_BENCH_BLOCK_PREPARE_CONCURRENCY:-16}
-      - --software-revision
-      - ${ZINDER_BENCH_SOFTWARE_REVISION:?set ZINDER_BENCH_SOFTWARE_REVISION to the exact tested revision}
-      - --trial-id
-      - ${ZINDER_BENCH_TRIAL_ID:?set ZINDER_BENCH_TRIAL_ID to the unique campaign trial label}
-      - --fixture-cache-policy
-      - ${ZINDER_BENCH_FIXTURE_CACHE_POLICY:?set ZINDER_BENCH_FIXTURE_CACHE_POLICY to warm or cold}
-      - --runner-id
-      - ${ZINDER_BENCH_RUNNER_ID:?set ZINDER_BENCH_RUNNER_ID to the immutable hardware, storage, and resource profile identity}
-      - --cpu-limit-cores
-      - ${ZINDER_BENCH_ROCKSDB_REPLAY_CPUS:-8.0}
-      - --memory-limit-bytes
-      - ${ZINDER_BENCH_ROCKSDB_REPLAY_MEMORY_LIMIT_BYTES:-17179869184}
-      - --storage-class
-      - ${ZINDER_BENCH_STORAGE_CLASS:?set ZINDER_BENCH_STORAGE_CLASS to the measured volume and host storage class}
-      - --image-reference
-      - ${ZINDER_BENCH_IMAGE}
-      - --report
-      - /benchmark/results/rocksdb-canonical-replay-storage-${ZINDER_BENCH_SOFTWARE_REVISION}-${ZINDER_BENCH_TRIAL_ID:?set ZINDER_BENCH_TRIAL_ID to the unique campaign trial label}.json
-
-  postgres-canonical-replay-storage:
-    image: ${ZINDER_BENCH_IMAGE:?set ZINDER_BENCH_IMAGE to an immutable image ID or digest-pinned reference}
-    profiles: [postgres, comparison]
-    restart: "no"
-    init: true
-    cgroup: private
-    cpus: ${ZINDER_BENCH_POSTGRES_CLIENT_CPUS:-2.0}
-    mem_limit: ${ZINDER_BENCH_POSTGRES_CLIENT_MEMORY_LIMIT_BYTES:-8589934592}
-    networks: [storage-benchmark]
-    depends_on:
-      postgres-database:
-        condition: service_healthy
-    environment:
-      ZINDER_BENCH_POSTGRES_DATABASE_URL: "postgresql://${ZINDER_BENCH_POSTGRES_USER:-zinder_bench}:${ZINDER_BENCH_POSTGRES_PASSWORD:-zinder_bench_local_only}@postgres-database:5432/${ZINDER_BENCH_POSTGRES_DATABASE:-zinder_bench}"
-      ZINDER_BENCH_RESOURCE_EVIDENCE_PATH: /benchmark/results/postgres-canonical-replay-storage-client-${ZINDER_BENCH_SOFTWARE_REVISION}-${ZINDER_BENCH_TRIAL_ID:?set ZINDER_BENCH_TRIAL_ID to the unique campaign trial label}.resources.json
-      ZINDER_BENCH_RESOURCE_COMPONENT_ID: postgres-canonical-replay-storage-client
-      ZINDER_BENCH_RESOURCE_TRIAL_ID: ${ZINDER_BENCH_TRIAL_ID}
-      ZINDER_BENCH_RESOURCE_SAMPLE_INTERVAL_SECONDS: ${ZINDER_BENCH_RESOURCE_SAMPLE_INTERVAL_SECONDS:-1}
-      ZINDER_BENCH_RESOURCE_REQUIRE_EXACT_MEMORY: "true"
-      ZINDER_BENCH_RESOURCE_REQUIRE_PRIVATE_CGROUP_NAMESPACE: "true"
-    volumes:
-      - type: bind
-        source: ${ZINDER_BENCH_FIXTURE_PATH:-../../fixtures/mainnet-150k-200k}
-        target: /benchmark/fixture
-        read_only: true
-        bind:
-          create_host_path: false
-      - type: bind
-        source: ${ZINDER_BENCH_RESULTS_PATH:-../../benchmark-results}
-        target: /benchmark/results
-        bind:
-          create_host_path: false
-    command:
-      - canonical-replay-storage
-      - postgres
-      - --fixture
-      - /benchmark/fixture
-      - --database-url-env
-      - ZINDER_BENCH_POSTGRES_DATABASE_URL
-      - --block-prepare-concurrency
-      - ${ZINDER_BENCH_BLOCK_PREPARE_CONCURRENCY:-16}
-      - --software-revision
-      - ${ZINDER_BENCH_SOFTWARE_REVISION:?set ZINDER_BENCH_SOFTWARE_REVISION to the exact tested revision}
-      - --trial-id
-      - ${ZINDER_BENCH_TRIAL_ID:?set ZINDER_BENCH_TRIAL_ID to the unique campaign trial label}
-      - --fixture-cache-policy
-      - ${ZINDER_BENCH_FIXTURE_CACHE_POLICY:?set ZINDER_BENCH_FIXTURE_CACHE_POLICY to warm or cold}
-      - --runner-id
-      - ${ZINDER_BENCH_RUNNER_ID:?set ZINDER_BENCH_RUNNER_ID to the immutable hardware, storage, and resource profile identity}
-      - --cpu-limit-cores
-      - ${ZINDER_BENCH_POSTGRES_TOTAL_CPUS:-8.0}
-      - --memory-limit-bytes
-      - ${ZINDER_BENCH_POSTGRES_TOTAL_MEMORY_LIMIT_BYTES:-17179869184}
-      - --client-cpu-limit-cores
-      - ${ZINDER_BENCH_POSTGRES_CLIENT_CPUS:-2.0}
-      - --client-memory-limit-bytes
-      - ${ZINDER_BENCH_POSTGRES_CLIENT_MEMORY_LIMIT_BYTES:-8589934592}
-      - --database-cpu-limit-cores
-      - ${ZINDER_BENCH_POSTGRES_DATABASE_CPUS:-6.0}
-      - --database-memory-limit-bytes
-      - ${ZINDER_BENCH_POSTGRES_DATABASE_MEMORY_LIMIT_BYTES:-8589934592}
-      - --database-image-reference
-      - ${ZINDER_BENCH_POSTGRES_IMAGE:-postgres:18.7-bookworm@sha256:e742a2668255221388004f3a42b6150a2103f5054ab3a4a93ae9e4f01e551c35}
-      - --storage-class
-      - ${ZINDER_BENCH_STORAGE_CLASS:?set ZINDER_BENCH_STORAGE_CLASS to the measured volume and host storage class}
-      - --image-reference
-      - ${ZINDER_BENCH_IMAGE}
-      - --report
-      - /benchmark/results/postgres-canonical-replay-storage-${ZINDER_BENCH_SOFTWARE_REVISION}-${ZINDER_BENCH_TRIAL_ID:?set ZINDER_BENCH_TRIAL_ID to the unique campaign trial label}.json
-
   postgres-database:
     image: ${ZINDER_BENCH_POSTGRES_IMAGE:-postgres:18.7-bookworm@sha256:e742a2668255221388004f3a42b6150a2103f5054ab3a4a93ae9e4f01e551c35}
-    profiles: [postgres, comparison, postgres-segmented]
+    profiles: [postgres-segmented]
     restart: "no"
     cgroup: private
     cpus: ${ZINDER_BENCH_POSTGRES_DATABASE_CPUS:-6.0}
@@ -173,8 +33,8 @@ services:
       PGDATA: /var/lib/postgresql/18/docker
       # A segmented campaign names the component per PostgreSQL version, so
       # each version's database writes its own evidence file in a trial.
-      ZINDER_BENCH_RESOURCE_EVIDENCE_PATH: /benchmark/results/${ZINDER_BENCH_POSTGRES_DATABASE_COMPONENT:-postgres-canonical-replay-storage-database}-${ZINDER_BENCH_SOFTWARE_REVISION}-${ZINDER_BENCH_TRIAL_ID:?set ZINDER_BENCH_TRIAL_ID to the unique campaign trial label}.resources.json
-      ZINDER_BENCH_RESOURCE_COMPONENT_ID: ${ZINDER_BENCH_POSTGRES_DATABASE_COMPONENT:-postgres-canonical-replay-storage-database}
+      ZINDER_BENCH_RESOURCE_EVIDENCE_PATH: /benchmark/results/${ZINDER_BENCH_POSTGRES_DATABASE_COMPONENT:-postgres-database}-${ZINDER_BENCH_SOFTWARE_REVISION}-${ZINDER_BENCH_TRIAL_ID:?set ZINDER_BENCH_TRIAL_ID to the unique campaign trial label}.resources.json
+      ZINDER_BENCH_RESOURCE_COMPONENT_ID: ${ZINDER_BENCH_POSTGRES_DATABASE_COMPONENT:-postgres-database}
       ZINDER_BENCH_RESOURCE_TRIAL_ID: ${ZINDER_BENCH_TRIAL_ID}
       ZINDER_BENCH_RESOURCE_STORAGE_PATH: /var/lib/postgresql
       ZINDER_BENCH_RESOURCE_SAMPLE_INTERVAL_SECONDS: ${ZINDER_BENCH_RESOURCE_SAMPLE_INTERVAL_SECONDS:-1}
@@ -725,7 +585,6 @@ networks:
   postgres-host-access:
 
 volumes:
-  rocksdb-canonical-replay-storage-store:
   rocksdb-segmented-baseline-store:
   postgres-data:
   postgres-segmented-blobs:

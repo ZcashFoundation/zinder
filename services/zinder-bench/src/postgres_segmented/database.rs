@@ -3,10 +3,10 @@
 
 use std::time::Duration;
 
+use serde::Serialize;
 use tokio::task::JoinHandle;
 use tokio_postgres::{Client, NoTls};
 
-use crate::canonical_replay_storage::postgres::PostgresServerSettings;
 use crate::error::BenchError;
 
 use super::schema::POSTGRES_SEGMENTED_CANDIDATE_ID;
@@ -103,6 +103,64 @@ pub async fn reject_existing_schema(client: &Client, schema_name: &str) -> Resul
         )));
     }
     Ok(())
+}
+
+/// Effective server settings that define this measured durability posture.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "the evidence mirrors independent PostgreSQL boolean settings without collapsing their meaning"
+)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PostgresServerSettings {
+    /// Server version string.
+    pub server_version: String,
+    /// Numeric server version.
+    pub server_version_number: u32,
+    /// Maximum concurrent database connections.
+    pub max_connections: u32,
+    /// Shared buffer pool size.
+    pub shared_buffers_bytes: u64,
+    /// Planner estimate of the effective filesystem cache.
+    pub effective_cache_size_bytes: u64,
+    /// Memory available to maintenance operations.
+    pub maintenance_work_mem_bytes: u64,
+    /// Memory available to each query work operation.
+    pub work_mem_bytes: u64,
+    /// Maximum WAL retained between checkpoints.
+    pub max_wal_size_bytes: u64,
+    /// Minimum WAL retained between checkpoints.
+    pub min_wal_size_bytes: u64,
+    /// Maximum time between automatic checkpoints.
+    pub checkpoint_timeout_seconds: u64,
+    /// Target fraction of a checkpoint interval used to flush pages.
+    pub checkpoint_completion_target: f64,
+    /// Effective WAL compression mode.
+    pub wal_compression: String,
+    /// Server default used when future role passwords are created or changed.
+    ///
+    /// The controlled test topology separately proves its host authentication
+    /// rule; this setting alone does not identify the current session's method.
+    pub password_encryption_default: String,
+    /// Maximum worker processes.
+    pub max_worker_processes: u32,
+    /// Maximum parallel workers.
+    pub max_parallel_workers: u32,
+    /// Maximum parallel maintenance workers.
+    pub max_parallel_maintenance_workers: u32,
+    /// Whether server I/O timing is collected.
+    pub track_io_timing: bool,
+    /// Effective huge-page allocation mode.
+    pub huge_pages: String,
+    /// Whether server fsync is enabled.
+    pub fsync: bool,
+    /// Whether full-page writes are enabled.
+    pub full_page_writes: bool,
+    /// Effective synchronous-commit mode.
+    pub synchronous_commit: String,
+    /// Effective WAL level.
+    pub wal_level: String,
+    /// Whether the database cluster uses data checksums.
+    pub data_checksums: bool,
 }
 
 /// Reads PostgreSQL configuration parameters that govern durability and I/O behavior.

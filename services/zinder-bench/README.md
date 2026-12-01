@@ -2,17 +2,16 @@
 
 Fixed-range capture and storage benchmark harness for measuring Zinder against
 identical source bytes. It replays captured fixtures into a fresh production
-canonical `RocksDB` store and drives two backend-neutral canonical-replay round
-trips: one sorted external SST ingestion for `RocksDB` and binary `COPY` with
-deferred index construction for PostgreSQL. It also replays captured tip blocks
+canonical `RocksDB` store and compares that store with a segmented PostgreSQL
+build on the same captured corpus. It also replays captured tip blocks
 through the production canonical follower and wallet transition to measure
 per-block cost, and replays a deep reorg at the tip to measure one wallet
 transition against its logical-byte ceiling. Separately, it drives
 wallet-shaped sync load at a running lightwalletd-compatible endpoint.
 
 The captured fixture is the common input for every fixture-driven command.
-Canonical storage arms create fresh candidate storage and compare every
-persisted semantic replay envelope against the fixture's ordered digest oracle.
+Storage arms create fresh candidate storage and compare their persisted
+sequence against the fixture's ordered digest oracle.
 
 `zinder-bench` is a standalone binary. It links `zinder-ingest` and drives its
 real canonical construction pipeline; it never ships inside a production image.
@@ -47,7 +46,7 @@ and each shielded protocol's complete subtree-root prefix through the fixed
 tip. Fixture format version 1 records the exact completing block identity for
 every root, including roots completed before the captured block range, plus
 the versioned `CanonicalBlockFacts` block and ordered-sequence digest evidence
-used by both canonical-replay-storage arms. Workload totals and per-block
+used by every storage arm. Workload totals and per-block
 maxima let reviewers detect burst-dominated ranges.
 
 ### Capture canonical fixture checkpoints
@@ -90,6 +89,12 @@ are derived from the established 10 CPU, 10 GiB, 64 MiB-response profile, use
 the canonical writer resource budget, and persist checkpoints at the predecessor,
 every 100 blocks, and at the build tip. This matches fresh ingest with `explicit` coverage.
 Pass `--tree-state-checkpoint-coverage every-block` to measure dense construction.
+`rocksdb-canonical-fixture-replay` and `rocksdb-storage-lifecycle` also accept
+`--tree-state-checkpoint-coverage commitment-budget`. Set
+`--tree-state-commitment-budget N` to override the ingest default of
+1,024 commitments. The report includes the resolved threshold alongside the
+coverage. Zero is invalid, and the threshold flag applies only to
+`commitment-budget`.
 The report records the constructed coverage in
 `resource_limits.tree_state_checkpoint_coverage` and verifies
 `source_load.tree_state_checkpoint_count` against it. Every
@@ -109,44 +114,6 @@ per-family cold publication scan attribution. It does not contact live Zebra
 and is not live-source, advancing-tip, restart, reorg, canary, or production
 certification. Physical read I/O and Linux peak RSS still require a runner that
 can expose them.
-
-### Compare raw-blob retention costs
-
-Replay the same authenticated fixture first with transaction blobs and then
-with both transaction and block blobs:
-
-```bash
-zinder-bench rocksdb-raw-blob-retention-comparison \
-  --fixture ./fixtures/mainnet-1730000-1734999 \
-  --transactions-canonical-store ./stores/transactions-canonical \
-  --transactions-secondary-root ./stores/transactions-secondary \
-  --all-canonical-store ./stores/all-canonical \
-  --all-secondary-root ./stores/all-secondary \
-  --report ./reports/raw-blob-retention.json
-```
-
-All four store paths must be absent, have existing parents, and be pairwise
-disjoint from each other and the fixture. The command uses the same fixture,
-pipeline limits, tree-state checkpoint coverage (`cadence-and-tip` by default),
-reorg policy, wallet
-workload, writer budget, and reader budget for both arms. It fails instead of
-reporting if their authenticated fixture, replay plan, logical replay,
-subtree-root load coverage and digest, fence, or effective-limit identities
-differ. Report format version 1 records each retention
-contract, `effective_limits.tree_state_checkpoint_coverage`, raw-blob counts,
-physical canonical bytes, replay throughput, and a
-fresh secondary READY-admission timing. `authenticated_replay_lifecycle_seconds`
-and its throughput field cover the complete authenticated replay lifecycle:
-load, publication, cold reopen, and full-scan certification. They are not
-isolated ingest timings, and the report records the fixed arm execution order
-so cache effects remain visible.
-
-When the harness runs inside Docker Desktop, place RocksDB stores on named
-Linux volumes rather than host bind mounts. The macOS virtiofs path can report
-direct-I/O support while producing padded SST file sizes that fail RocksDB
-manifest validation on reopen. Bind mounts remain appropriate for immutable
-fixture inputs and JSON reports; the writable canonical and materialized-view stores
-must use the container VM's ext4-backed named volumes.
 
 ## 2. Measure a complete RocksDB storage lifecycle
 
@@ -258,64 +225,7 @@ non-overlapping stages in order, the same stages the projector records in
 add up to at most the build's total. It certifies storage readiness only; it does not
 claim query compatibility, service startup, live following, or reorg execution.
 
-## 3. Compare canonical-replay storage engines
-
-The canonical-replay-storage commands parse the same fixture into the same complete
-`CanonicalBlockFacts` values. Each engine writes the same independently
-versioned semantic replay format, reads every row back, reconstructs the full
-aggregate, rejects non-canonical encodings, recomputes the independent
-per-block and ordered sequence digests, and publishes a completion fence only
-after validation.
-
-The `RocksDB` arm requires a path that does not exist:
-
-```bash
-zinder-bench canonical-replay-storage rocksdb \
-  --fixture ./fixtures/mainnet-150k-200k \
-  --store ./candidates/rocksdb-canonical-replay-storage \
-  --block-prepare-concurrency 16 \
-  --software-revision "$(git rev-parse HEAD)" \
-  --trial-id trial-01 \
-  --fixture-cache-policy warm \
-  --runner-id linux-amd64-c8-m16-nvme-01 \
-  --cpu-limit-cores 8 \
-  --memory-limit-bytes 17179869184 \
-  --storage-class local-nvme \
-  --image-reference "zinder-bench@sha256:<64-hex-digest>" \
-  --report ./rocksdb-canonical-replay-storage-trial-01.json
-```
-
-The PostgreSQL arm reads its URL from an environment variable so credentials
-never appear in command arguments or reports. It rejects a database where its
-candidate schema already exists. The endpoint must be operator controlled; the
-benchmark client does not treat a malicious PostgreSQL server as an input:
-
-```bash
-export ZINDER_BENCH_POSTGRES_DATABASE_URL='postgresql://...'
-zinder-bench canonical-replay-storage postgres \
-  --fixture ./fixtures/mainnet-150k-200k \
-  --database-url-env ZINDER_BENCH_POSTGRES_DATABASE_URL \
-  --block-prepare-concurrency 16 \
-  --software-revision "$(git rev-parse HEAD)" \
-  --trial-id trial-01 \
-  --fixture-cache-policy warm \
-  --runner-id linux-amd64-c8-m16-nvme-01 \
-  --cpu-limit-cores 8 \
-  --memory-limit-bytes 17179869184 \
-  --client-cpu-limit-cores 2 \
-  --client-memory-limit-bytes 8589934592 \
-  --database-cpu-limit-cores 6 \
-  --database-memory-limit-bytes 8589934592 \
-  --database-image-reference "postgres@sha256:<64-hex-digest>" \
-  --storage-class local-nvme \
-  --image-reference "zinder-bench@sha256:<64-hex-digest>" \
-  --report ./postgres-canonical-replay-storage-trial-01.json
-```
-
-The CPU and memory values in a storage report describe the complete benchmark
-arm. PostgreSQL requires the client and database limits together, and their
-exact sum must equal the aggregate arm limits. Its report also identifies the
-database image independently from the benchmark-client image.
+## 3. Run the PostgreSQL driver gate
 
 The concrete driver gate creates its own small fixture and requires only a
 fresh disposable database URL:
@@ -325,35 +235,9 @@ ZINDER_TEST_POSTGRES_DATABASE_URL='postgresql://zinder_bench:zinder_bench_local_
   cargo nextest run -p zinder-bench --profile=ci-postgres --run-ignored=all
 ```
 
-Selection runs require a repeated, alternating-order campaign and an explicit
-fixture page-cache policy. Fresh candidate volumes do not clear the host cache
-for the bind-mounted fixture. The deployment runbook defines the minimum trial
-count, unique trial IDs, warm/cold policy, and 5-artifact campaign ledger. Each
-trial retains the RocksDB report and resource observation plus the PostgreSQL
-report, client observation, and database observation. Run
-`scripts/validate-storage-benchmark-campaign.sh` to reject inconsistent evidence
-and compute candidate medians/minimums/maximums; a single report pair is
-diagnostic only. The PostgreSQL database observation is complete only after the
-server stops.
-
-These commands prove a persisted canonical replay encoding round trip only. They
-do not persist compact blocks, tree state, subtree roots, `ChainEpoch`, or
-`ChainEvent`; exercise reorgs; build wallet projection or explorer materialized views; serve
-queries; measure fresh canonical construction; or certify either deployment
-topology.
-
-End-to-end throughput compares the complete deployment arms under their stated
-resource allocations; it is not an isolated database-engine score. The
-PostgreSQL client and server have a fixed resource partition, while the RocksDB
-process owns its whole arm budget. Use phase timings to explain work within each
-arm, not as interchangeable engine microbenchmarks; cross-arm conclusions need
-end-to-end time, storage bytes, digest equality, and resource evidence together.
-The campaign summary's comparable high-water metrics are
-`sampled_whole_arm_memory_peak_bytes` and
-`sampled_whole_arm_storage_peak_bytes`. PostgreSQL memory is the maximum of
-time-aligned client-plus-database `memory.current` samples, never the sum of
-independent component peaks. The exact cgroup `memory.peak` values remain
-component diagnostics in the external resource artifacts.
+[Section 8](#8-compare-the-segmented-postgresql-arm-with-rocksdb) describes the
+segmented PostgreSQL arm that this gate exercises, and the campaign that
+compares it with `RocksDB`.
 
 ## 4. Measure per-block cost at the tip
 
@@ -708,155 +592,7 @@ An admitted run ends with the wallet at the branch tip. Check it against a
 cold rebuild as you would a tip replay: run with `--keep-scratch`, then
 rebuild a wallet from the kept canonical store with `rocksdb-wallet-rebuild`.
 
-## 6. Measure tree-state reconstruction at wallet anchors
-
-### Compare fresh checkpoint policies
-
-From the repository root, run the four-arm comparison on the checked-in
-Regtest fixture:
-
-```bash
-mkdir -p .tmp && CARGO_TARGET_DIR="$PWD/.tmp/target" cargo run -p zinder-bench -- \
-  rocksdb-checkpoint-policy-comparison \
-  --fixture services/zinder-bench/fixtures/checkpoint-policy \
-  --scratch-directory .tmp
-```
-
-The command builds four fresh stores with `cadence-and-tip`, commitment
-budgets of 1 and 3, and `every-block`. The fixture uses block 603 from
-`z3-regtest-ironwood-block-603.json` followed by three linked synthetic
-coinbase-only blocks. It exercises a checkpoint off cadence and replay
-between stored rows. The command removes its temporary stores and writes
-JSON to stdout. Pass `--report PATH` to write to a new file.
-
-Each arm reports time from builder open to READY and time to reopen and
-authenticate the append anchor. The checkpoint row count and logical bytes
-include the history predecessor. The SST byte count measures staged
-checkpoint files before ingest. Maximum replay blocks and commitments cover
-every retained height. The command warms a loopback lightwalletd gRPC
-connection at the stored tip and times one request per sampled height.
-It classifies each sample using the store's lookup at that height, and
-reports nearest-rank miss p50, p90, and p99 with the miss sample count.
-An arm with no misses reports `null` percentiles. The run fails if any arm
-returns different protobuf response bytes or a different canonical sequence.
-
-`rocksdb-canonical-fixture-replay`, `rocksdb-raw-blob-retention-comparison`,
-and `rocksdb-storage-lifecycle` accept
-`--tree-state-checkpoint-coverage commitment-budget`. Set
-`--tree-state-commitment-budget N` to override the ingest default of
-1,024 commitments. The report includes the resolved threshold alongside the
-coverage. Zero is invalid, and the threshold flag applies only to
-`commitment-budget`.
-
-#### Re-run the recorded Mainnet window
-
-Mainnet re-verification requires the external `z470-window-1730000.tar.zst`
-archive and is deferred when it is unavailable. With Python 3.11, GNU tar,
-and zstd installed, run:
-
-```bash
-python3 scripts/bench-checkpoint-policy-mainnet.py \
-  --archive /path/to/z470-window-1730000.tar.zst \
-  --report .tmp/checkpoint-policy-mainnet.json
-```
-
-The script verifies the archive's SHA-256
-`da252aaa5ca976f98060a512db0345a3564a53a9328d3acb97fd2717f5b6d655`
-before extraction, then serves its blocks, boundary checkpoints, and
-subtree roots over loopback. The release build measures heights
-1,730,000–1,731,999 at budgets 256 and 4,096. It uses the current default
-raw-blob retention (`none`). The original campaign retained transactions,
-a mode since retired. It samples every 17th block
-and the tip for 119 requests per arm.
-
-The original campaign observed the following results with four pinned CPU
-cores on a Ryzen 9 9950X.
-The two READY values show the run-to-run spread observed when the campaign
-reversed arm order. Miss latencies were measured once per policy. Compare
-latencies on a matching host and build profile, and use repeated runs to
-establish local timing variance. [Recorded #479 campaign](https://github.com/ZcashFoundation/zinder/pull/479)
-
-| Policy | READY (s) | Checkpoint rows | Staged checkpoint SST (bytes) | Max replayed commitments | Misses | Miss p50 / p99 (ms) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Cadence and tip | 72.97 / 77.29 | 22 | 15,769 | 100,420 | 116 | 1,363.52 / 4,461.67 |
-| Budget 256 | 78.76 / 81.07 | 1,256 | 722,331 | 255 | 51 | 3.82 / 8.67 |
-| Budget 4,096 | 64.84 / 71.15 | 332 | 195,316 | 4,092 | 104 | 52.74 / 108.04 |
-| Every block | 64.25 / 66.45 | 2,001 | 1,061,433 | 0 | 0 | — |
-
-The recorded canonical sequence SHA-256 is
-`dfaa03a4f76b80bedb6ad613ff655ffbdd2180219f2139208779042e644526f1`.
-The recorded response SHA-256 is
-`4e322b8aa771d818b3a3f5c4b76d033de174e193c294b163638cd499995bc627`.
-The digest frames each protobuf response with an eight-byte little-endian
-length in request order.
-
-### Measure replay at wallet anchors
-
-`TreeStateAtHeight` and lightwalletd `GetTreeState` answer a height without a
-stored checkpoint by replaying stored compact blocks from the checkpoint below
-it. Sparse construction (`--tree-state-checkpoint-coverage cadence-and-tip`)
-checkpoints every 100 blocks, and a wallet that scans in 100-block rounds
-anchors one block below each boundary, at `k * 100 - 1`, so every such request
-replays the full 99-block stride. Measure that case on a READY canonical store,
-such as one built with
-`rocksdb-canonical-fixture-replay --tree-state-checkpoint-coverage cadence-and-tip`:
-
-```bash
-zinder-bench rocksdb-tree-state-replay \
-  --fixture ./fixtures/mainnet-1710k-1850k \
-  --canonical-store ./candidate/canonical \
-  --secondary-root ./candidate/tree-state-secondary \
-  --software-revision "$(git rev-parse --short HEAD)" \
-  --from-height 1710000 \
-  --to-height 1850000 \
-  --max-anchors 128 \
-  --report ./reports/tree-state-replay.json
-```
-
-The command opens the store through an admitted secondary, reconstructs the
-tree state at up to `--max-anchors` anchors spread evenly over the window, and
-writes a `rocksdb-tree-state-replay` report. Each anchor is reconstructed twice
-in a row before the next one: first cold, then warm from the block cache the
-first replay filled. Measuring the warm replay at once keeps later anchors from
-evicting an earlier anchor's blocks when the sampled ranges exceed the
-secondary's 128 MiB block cache. `--from-height` and `--to-height` default to
-the retained range; the example window covers the 2022 Sapling output spam,
-the densest history a reconstruction replays. Anchors that hold a stored
-checkpoint, as every live-followed block does, need no reconstruction and are
-counted in `stored_checkpoint_anchors_skipped`. Each anchor records its seed
-checkpoint, the replayed blocks and note commitments, and its cold and warm
-seconds. `cold_seconds` and `warm_seconds` summarize the anchors as
-nearest-rank p50, p90, and p99 and the maximum.
-
-To compare the same historical reads across sparse and dense stores, replace
-`--from-height`, `--to-height`, and `--max-anchors` with
-`--heights-file ./frontiers.txt`. The file contains one decimal u32 height per
-line. Every listed height is measured in order, including duplicates and stored
-checkpoints; no sampling limit applies. The explicit window includes the build
-plan's history-predecessor checkpoint through the visible tip. For a full-history
-store whose first retained block is 1, height 0 is a valid stored read. Empty
-files, blank or malformed lines, and heights outside that served window fail
-the command. This option conflicts
-with the three sampling options; omitting it preserves the default sampling and
-stored-checkpoint skipping behavior.
-
-To record the construction threshold for a previously built store, pass
-`--tree-state-checkpoint-coverage commitment-budget` and its
-`--tree-state-commitment-budget` override, if any. The report records the
-resolved value under `declared_checkpoint_policy` and checks it against
-sampled replays. The store lookup supplies the source and replay depth for
-each request.
-
-Report format version 4 uses `wallet-query-store` for both sampling modes.
-Each timing covers `tree_state_lookup` and any required `replay_tree_state`,
-the WalletQuery storage path. Default sampling looks up candidates first
-to skip stored anchors. A height file measures every listed request without
-that preselection. Stored outcomes record zero replayed blocks and
-commitments. Cold and warm label the first read and its immediate repeat in
-the same secondary. The report measures storage calls and their RocksDB
-counters. Use identical height files and binary digests for paired runs.
-
-### Attribute compact-block and subtree-root reads
+## 6. Attribute compact-block reads
 
 Use the following release build to match the x86-64 CPU flags used in Zinder's
 release images. Keep the executable and inputs fixed when comparing read paths.
@@ -873,13 +609,9 @@ mkdir -p .tmp/reads
 "$bench" rocksdb-compact-block-range "${store[@]}" \
   --secondary-root .tmp/reads/ranges --rocksdb-statistics-level full \
   --report .tmp/reads/ranges.json
-"$bench" rocksdb-subtree-roots "${store[@]}" --protocol orchard --max-entries 1024 \
-  --secondary-root .tmp/reads/roots --report .tmp/reads/roots.json
-"$bench" rocksdb-store-properties "${store[@]}" \
-  --secondary-root .tmp/reads/properties --report .tmp/reads/properties.json
 ```
 
-These commands and `rocksdb-tree-state-replay` admit the READY primary
+The command admits the READY primary
 read-only. Give each invocation an absent `--secondary-root` under an
 existing directory outside the primary. `--report` writes a new JSON file
 outside the primary. Omit it to print JSON to stdout. Set `--workload`
@@ -915,19 +647,11 @@ evidence every reader returned identically. This is the `RocksDB` streaming
 baseline that [section 8](#8-compare-the-segmented-postgresql-arm-with-rocksdb)
 consumes.
 
-The subtree command measures one page in `--protocol` (`sapling` by default,
-`orchard`, or `ironwood`). Its default start is the first root completed in
-retained history. Use `--start-index` to select another page.
-`--max-entries` accepts 1 through 1,024 and defaults to 1,024. The visible
-tree bounds the page. The command requires at least one available root and
-checks the returned indices, root hashes, and completing blocks across reads.
-
-Each range and subtree case opens a fresh secondary for the direct read and
+Each range case opens a fresh secondary for the direct read and
 another at the same READY fence for the query reader. **Cold** is the first
 measured read after admission. **Warm** repeats it on the same handle. Admission
 may already have populated the block cache, and the host page cache persists
-across opens. Tree replay uses one secondary for the window. Its checkpoint
-discovery and earlier anchors can warm later reads.
+across opens.
 
 `--rocksdb-statistics-level` defaults to `tickers`. At `off`, ticker and
 histogram deltas are null. At `tickers`, each read records DB-wide counter
@@ -937,32 +661,14 @@ six read histograms also reports the change in sample count and sum in
 microseconds. **Full and Tickers runs are not directly comparable** because
 collecting the histograms adds work.
 
-All three read benchmarks measure thread-local PerfContext at every statistics
+The range benchmark measures thread-local PerfContext at every statistics
 level. Times are nanoseconds. Block read bytes include separate data, index, and
 filter counters. A cache hit can serve bytes without a file read. Query-reader
 latency includes dispatch to and return from the blocking pool, with counters
 sampled on the thread that performs the read. Timers exclude taking snapshots
-and hashing the output. Tree replay report version 2 adds `cold_counters` and
-`warm_counters` to each anchor. Each report records the cache budget, statistics
+and hashing the output. The report records the cache budget, statistics
 level, host CPU model when available, Cargo profile, compiler, target, Rust
 flags, explicit target CPU, and compiled target features.
-
-### Inspect column-family properties
-
-`rocksdb-store-properties` reports the default family and every canonical
-data family from one admitted secondary. The report includes
-`construction_tree_state_checkpoint_policy` from the authenticated manifest.
-The policy has a `selection` and, for `commitment-budget`, a numeric
-`commitment_budget`. A null policy means the manifest predates the record.
-Each family includes total SST bytes,
-estimated live bytes, and the file count and estimated compression ratio at
-each level from 0 to 6. A null ratio means RocksDB has no estimate. The
-parsed aggregate table properties include index, filter, and data bytes,
-raw key and value bytes, and entry and block counts. RocksDB omits format
-versions from this aggregate, so `sst_files_by_format_version` counts the
-version in each live block-based SST's read-only footer. Compression ratios
-describe the existing files. Measuring savings from another codec requires a
-separate recompression run on copies.
 
 ## 7. Drive wallet-shaped load at an endpoint
 
@@ -2100,23 +1806,21 @@ runs the same steps in Compose with pinned PostgreSQL 17 and 18 images.
 - `contract_identity`: exact benchmark report contract identity. The current identity is
   `benchmark-report`; missing or earlier identities are rejected.
 - `report_format_version`: machine-readable report contract version.
-  `canonical-replay-storage` and `rocksdb-canonical-fixture-replay` reports
-  use version 1, `rocksdb-storage-lifecycle` reports use version 2, and
+  `rocksdb-canonical-fixture-replay` reports use version 1,
+  `rocksdb-storage-lifecycle` reports use version 2, and
   `postgres-segmented-storage` reports use version 6.
 - `measurement_kind`: `rocksdb-canonical-fixture-replay`,
-  `canonical-replay-storage`, or `rocksdb-storage-lifecycle`. The tagged shape
-  prevents block-local replay evidence from acquiring placeholder lifecycle or
-  canonical-construction fields.
+  `rocksdb-storage-lifecycle`, or `postgres-segmented-storage`. The tagged shape
+  prevents one measurement from acquiring another's placeholder fields.
 - `provenance`: benchmark version, software revision, immutable image identity,
   build target OS/architecture, structured runner identity and resources
   (with `runner.host_id` when `--runner-host` names the machine), plus
   `run.trial_id`, `run.fixture_cache_policy`, and binary-generated start and
   completion Unix-millisecond timestamps.
 - `storage_candidate`: identifies `rocksdb-canonical-fixture-replay`,
-  `rocksdb-storage-lifecycle`, `rocksdb-canonical-replay-storage`, or
-  `postgres-canonical-replay-storage`, including the logical model and the
-  `rocksdb` or `postgres-diagnostic` topology represented by that
-  arm. This is candidate identity, not topology certification.
+  `rocksdb-storage-lifecycle`, or `postgres-segmented-storage`, including the
+  logical model and the `rocksdb` or `postgres-segmented` topology represented
+  by that arm. This is candidate identity, not topology certification.
 - `fixture.contract_identity`, `fixture.fixture_format_version`,
   `fixture.canonical_artifact_schema_version`,
   `fixture.canonical_block_facts_digest_evidence`, `fixture.tip_hash_hex`, and
@@ -2198,89 +1902,12 @@ roots, and complete report-window coverage for every component.
   captured from index zero. Every root carries the exact block identity that
   completed it; identities inside the fixture range are checked against the
   captured block bytes before replay.
-- Canonical replay storage runs use the production block parser and complete
-  `CanonicalBlockFacts` semantic replay format, but their physical schemas are
-  diagnostic vertical slices rather than production canonical stores.
-- The PostgreSQL slice uses the exact production-intended `tokio-postgres`
+- The PostgreSQL arm uses the production block parser and the exact production-intended `tokio-postgres`
   driver. The prescribed Compose and CI clusters require SCRAM-SHA-256 host
   authentication; an arbitrary operator-supplied database URL does not itself
   prove the session's authentication method. `NoTls` is limited to the isolated
   benchmark network; production remote transport still requires a
   certificate-validated TLS connector.
-
-## Active-writer publication benchmark (`active-writer-publication`)
-
-`zinder-bench active-writer-publication` drives three matched writer/serving
-arms against an identical synthetic Regtest chain while concurrent
-lightwalletd compatibility readers measure live canonical `ZSHRNG02` and
-`live_tail_block` serving visibility and throughput. Canonical settled-segment
-qualification requires crossing the fixed 4,096-block canonical `ZSHRNG02`
-stride (`coverage_scope: "settled_segment_crossing"`,
-`canonical_segment_blocks: 4096`, `crossed_segment_boundary_height: 4096`,
-`probe_anchor_height: 4096`):
-
-```bash
-zinder-bench active-writer-publication \
-  --base-blocks 4092 \
-  --live-blocks 16 \
-  --reorg-window-blocks 4 \
-  --io-mode direct \
-  --tail-probe-blocks 24 \
-  --dense-orchard-actions-per-tx 2 \
-  --report ./reports/active-writer-publication.json
-```
-
-Smaller workloads whose final settled height remains below 4,096 run as
-`live_tail_only` coverage (`coverage_scope: "live_tail_only"`,
-`canonical_segment_blocks: 4096`, `crossed_segment_boundary_height: null`,
-probes anchored around `base_settled`). To exercise sustained multi-hundred-MiB
-`live_tail_only` payloads and RocksDB memtable flushes across descending tail
-reads on real NVMe or scratch storage (not settled-segment coverage):
-
-```bash
-zinder-bench active-writer-publication \
-  --scratch-dir ./.tmp/active-writer-scratch \
-  --io-mode direct \
-  --base-blocks 258 \
-  --live-blocks 210 \
-  --reorg-window-blocks 4 \
-  --dense-block-cadence 1 \
-  --dense-txs-per-block 2 \
-  --dense-orchard-actions-per-tx 900 \
-  --tail-probe-blocks 210 \
-  --commit-interval-millis 5 \
-  --slow-reader-frame-delay-millis 0 \
-  --quiescent-rounds 2 \
-  --mempool-churn-size 10,50 \
-  --report ./.tmp/active-writer-sustained.json
-```
-
-Key command flags:
-
-- `--scratch-dir <PATH>`: optional parent directory for per-arm RocksDB stores (defaults to the system temporary directory).
-- `--io-mode <direct|buffered>`: requests `RocksDbIoMode::Direct` (with buffered fallback if the filesystem rejects direct I/O) or forces `Buffered` (default `direct`).
-- `--tail-probe-blocks <N>`: width in blocks (`>= 2`) of descending live-tail `GetBlockRange(tip, floor)` probes (default `24`).
-- `--dense-orchard-actions-per-tx <N>`: Orchard actions synthesized per dense shielded transaction (1 through 2,250, default `2`). All transactions in a generated block must fit within the 2,000,000-byte block limit.
-- `--segment-blocks <N>`, `--publish-workers <N>`, `--require-tail-eviction`: retained CLI compatibility flags after retiring `history-publisher` and `EncodedTail`; `--segment-blocks` no longer configures canonical sealing (always 4,096 blocks) or qualification boundary claims, and `--require-tail-eviction` fails validation because `EncodedTail` is retired.
-
-The three matched modes are `quiescent_control`, `ingest_active`, and
-`ingest_and_projector`, paired with `canonical_quiescent_control` (2 canonical
-secondary generations, canonical-only adapter, no wallet RPC reader — matched
-baseline for `ingest_active`). Wallet serving arms drive 4 bounded
-canonical/wallet secondary generations with retained epoch-pin lookup
-(`SwappableWalletQuery`, matching `WalletServingPairPublisher`), and
-canonical-only `canonical_quiescent_control` and `ingest_active` drive 2
-canonical secondary generations. All arms share a deterministic `WorkloadTrace`
-(`request_trace_digest`) alongside unary `GetLatestBlock`, transparent wallet
-RPCs (`GetTaddressBalance`, `GetAddressUtxos`, `GetTransaction` via real
-coinbase spends), `GetTreeState`, slow boundary-crossing streams, descending
-live-tail cold/warm probes, mempool churn (`writer_overlap_verified`), ingest
-prepare/commit histograms, writer WAL fsyncs, `NodeSource` RPC counts, single
-shared-pool deduplicated RocksDB tickers (`canonical_writer`,
-`reader_canonical_secondaries`, `reader_wallet_secondaries`, `wallet_writer`,
-`projector_secondary`), stage differentials (`ModeDifferential`), and final-tip
-raw wire-byte SHA-256 parity validated by
-`ActiveWriterPublicationReport::validate(&config)`.
 
 ## Measure shielded live-tail reuse across generations
 

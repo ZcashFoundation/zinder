@@ -26,7 +26,6 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use zinder_core::{BlockHash, BlockHeight, Network};
 
-use crate::canonical_replay_storage::postgres::PostgresServerSettings;
 use crate::error::BenchError;
 use crate::fixture::{FixtureManifest, FixtureNodeSource};
 use crate::latency::P99_DISTINCT_FROM_MAX_MIN_SAMPLES;
@@ -37,10 +36,11 @@ use phase_log::PhaseLog;
 use pooler::{PooledReaderClients, PooledReaderSet};
 
 use database::{
-    PostgresConnection, WalLsn, candidate_error, close_postgres, connect_postgres,
-    measure_pg_wal_directory_bytes, measure_wal_lsn, read_build_recorded_at_unix_micros,
-    read_server_settings, reject_existing_schema, require_checkpoint_privilege,
-    run_durable_checkpoint, vacuum_built_schema, validate_required_posture, wal_bytes_delta,
+    PostgresConnection, PostgresServerSettings, WalLsn, candidate_error, close_postgres,
+    connect_postgres, measure_pg_wal_directory_bytes, measure_wal_lsn,
+    read_build_recorded_at_unix_micros, read_server_settings, reject_existing_schema,
+    require_checkpoint_privilege, run_durable_checkpoint, vacuum_built_schema,
+    validate_required_posture, wal_bytes_delta,
 };
 use loader::{
     BulkStreamConfig, BulkStreamOutcome, WriterFenceHandle, acquire_post_finalize_writer_term,

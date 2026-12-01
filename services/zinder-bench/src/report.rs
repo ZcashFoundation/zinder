@@ -12,7 +12,6 @@ use zinder_store::{
 use crate::latency::P99_DISTINCT_FROM_MAX_MIN_SAMPLES;
 use crate::postgres_segmented::pooler::{PgBouncerSettings, PooledReaderClients};
 use crate::{
-    canonical_replay_storage::postgres::PostgresServerSettings,
     error::BenchError,
     fixture::{
         CanonicalBlockFactsDigestEvidence, FIXTURE_CONTRACT_IDENTITY, FIXTURE_FORMAT_VERSION,
@@ -21,6 +20,7 @@ use crate::{
     metrics_scrape::{MetricSample, parse_prometheus_samples, sum_by_name},
     postgres_segmented::{
         PostgresSegmentedRunReport,
+        database::PostgresServerSettings,
         schema::MAX_SETTLED_SEGMENT_BYTES,
         tip_follow::{LatencyPercentilesMillis, SLOWEST_COMMITS_REPORTED, TipCommitTiming},
     },
@@ -48,8 +48,6 @@ pub const BUILD_TIME_MAX_RATIO: f64 = 4.0;
 /// Size ratio a `PostgreSQL` build must stay under (`under 2x`).
 pub const STORAGE_SIZE_MAX_RATIO: f64 = 2.0;
 
-/// Machine-readable report schema version for `canonical-replay-storage` reports.
-pub const REPORT_FORMAT_VERSION: u32 = 1;
 /// Machine-readable report schema version for `rocksdb-canonical-fixture-replay` reports.
 pub const ROCKSDB_CANONICAL_FIXTURE_REPLAY_REPORT_FORMAT_VERSION: u32 = 1;
 /// Machine-readable report schema version for `rocksdb-storage-lifecycle` reports.
@@ -208,28 +206,6 @@ pub struct StorageCandidateIdentity {
 }
 
 impl StorageCandidateIdentity {
-    /// Identifies the diagnostic canonical-replay `RocksDB` round-trip arm.
-    #[must_use]
-    pub const fn rocksdb_canonical_replay_storage() -> Self {
-        Self {
-            id: "rocksdb-canonical-replay-storage",
-            canonical_engine: "rocksdb",
-            canonical_model: "block-granular-canonical-replays",
-            topology: "rocksdb",
-        }
-    }
-
-    /// Identifies the diagnostic canonical-replay Postgres round-trip arm.
-    #[must_use]
-    pub const fn postgres_canonical_replay_storage() -> Self {
-        Self {
-            id: "postgres-canonical-replay-storage",
-            canonical_engine: "postgres",
-            canonical_model: "block-granular-canonical-replays",
-            topology: "postgres-diagnostic",
-        }
-    }
-
     /// Identifies the segmented canonical + wallet `PostgreSQL` benchmark arm.
     #[must_use]
     pub const fn postgres_segmented_storage() -> Self {
@@ -711,209 +687,6 @@ pub struct PostgresSegmentedRuntimeEvidence {
     pub pooler_cpu_limit_cores: Option<f64>,
     /// Memory limit applied to the connection pooler container (`PgBouncer`), when configured.
     pub pooler_memory_limit_bytes: Option<u64>,
-}
-
-/// Engine-specific settings and physical write evidence for one canonical-replay round-trip arm.
-#[derive(Clone, Debug, Serialize)]
-#[serde(tag = "engine", rename_all = "kebab-case")]
-pub enum CanonicalReplayStorageEvidence {
-    /// `RocksDB` external-SST construction settings.
-    #[serde(rename = "rocksdb")]
-    RocksDb {
-        /// Candidate-owned physical schema version.
-        storage_schema_version: u16,
-        /// Stable construction mechanism label.
-        ingestion_mode: &'static str,
-        /// Stable durability description for ingestion and publication.
-        durability_mode: &'static str,
-        /// Resolved direct or buffered filesystem I/O mode for database access.
-        database_io_mode: String,
-        /// Filesystem I/O mode used while constructing the external SST.
-        external_sst_io_mode: &'static str,
-        /// Explicit block-compression algorithm used by both SST construction and the column family.
-        compression: &'static str,
-        /// Bytes written into the external SST before ingestion.
-        external_sst_bytes: u64,
-        /// Effective bounded `RocksDB` resources.
-        rocksdb_resource_budget: RocksDbResourceBudgetSummary,
-    },
-    /// Postgres binary-COPY construction settings.
-    Postgres {
-        /// Candidate-owned physical schema version.
-        storage_schema_version: u16,
-        /// Stable construction mechanism label.
-        ingestion_mode: &'static str,
-        /// Whether the candidate replay table is durable and WAL logged.
-        tables_logged: bool,
-        /// Explicit TOAST compression used for canonical replay encodings.
-        replay_envelope_compression: &'static str,
-        /// Queried performance and durability settings for the measured database arm.
-        server_settings: Box<PostgresServerSettings>,
-        /// Bytes owned by the canonical-replay heap and its auxiliary forks.
-        replay_table_bytes: u64,
-        /// Bytes owned by indexes created after replay loading.
-        index_bytes: u64,
-        /// WAL bytes advanced during construction and publication.
-        wal_bytes: u64,
-        /// Client/database images and component resource limits.
-        benchmark_runtime: PostgresBenchmarkRuntimeEvidence,
-    },
-}
-
-/// Direct measurements from a persisted canonical-replay-storage round trip.
-#[derive(Clone, Debug)]
-pub struct CanonicalReplayStorageMeasurements {
-    /// Prepare concurrency used while parsing fixture blocks.
-    pub block_prepare_concurrency: u32,
-    /// Total measured round-trip seconds, including validation and publication.
-    pub wall_clock_seconds: f64,
-    /// Fixture metadata validation plus fresh backend and physical-schema initialization.
-    pub storage_initialization_wall_clock_seconds: f64,
-    /// Fixture read, parse, and semantic replay encoding seconds.
-    pub replay_preparation_wall_clock_seconds: f64,
-    /// Primary table or external-SST construction and ingestion seconds.
-    pub replay_persistence_wall_clock_seconds: f64,
-    /// Index construction performed after primary replay loading.
-    pub index_construction_wall_clock_seconds: f64,
-    /// Post-load storage optimization, such as `PostgreSQL` `ANALYZE`.
-    pub storage_optimization_wall_clock_seconds: f64,
-    /// Persisted read-back and digest-validation seconds.
-    pub validation_wall_clock_seconds: f64,
-    /// Completion-fence publication seconds.
-    pub publication_wall_clock_seconds: f64,
-    /// Validation through a new reader: a database reopen or server reconnection.
-    pub fresh_reader_validation_wall_clock_seconds: f64,
-    /// Final physical storage and write-amplification measurement seconds.
-    pub storage_measurement_wall_clock_seconds: f64,
-    /// First persisted block height.
-    pub first_height: u32,
-    /// First persisted block hash in internal byte order.
-    pub first_hash_hex: String,
-    /// Last persisted block height.
-    pub tip_height: u32,
-    /// Last persisted block hash in internal byte order.
-    pub tip_hash_hex: String,
-    /// Logical semantic replay encoding bytes submitted to storage.
-    pub logical_replay_bytes: u64,
-    /// Final physical bytes owned by the candidate tables/store.
-    pub physical_storage_bytes: u64,
-    /// Ordered digest recomputed from persisted rows.
-    pub persisted_sequence_digest: CanonicalBlockFactsSequenceDigestSummary,
-    /// Semantic replay format version decoded from every persisted row.
-    pub replay_format_version: u32,
-    /// Whether every persisted replay envelope decoded into complete canonical replay records.
-    pub semantic_replay_validated: bool,
-    /// Engine-specific settings and physical write evidence.
-    pub storage: CanonicalReplayStorageEvidence,
-    /// Peak resident-set-size reading for the benchmark client process.
-    ///
-    /// This includes the embedded database in the `RocksDB` arm and excludes
-    /// the separate database server in the `PostgreSQL` arm.
-    pub benchmark_client_peak_rss: PeakRss,
-    /// Storage implementation measured by this run.
-    pub storage_candidate: StorageCandidateIdentity,
-    /// Source revision of the measured binary, when supplied.
-    pub software_revision: Option<String>,
-    /// Campaign trial identity supplied by the operator, when available.
-    pub trial_id: Option<String>,
-    /// Declared fixture-cache treatment for this run, when available.
-    pub fixture_cache_policy: Option<FixtureCachePolicy>,
-    /// Wall-clock Unix timestamp captured before benchmark setup begins.
-    pub run_started_at_unix_millis: u64,
-    /// Wall-clock Unix timestamp captured after measured work completes.
-    pub run_completed_at_unix_millis: u64,
-    /// Stable operator label for the complete benchmark arm.
-    pub runner_id: Option<String>,
-    /// Aggregate CPU limit for the complete benchmark arm.
-    pub cpu_limit_cores: Option<f64>,
-    /// Aggregate memory limit for the complete benchmark arm.
-    pub memory_limit_bytes: Option<u64>,
-    /// Stable operator-defined storage performance class.
-    pub storage_class: Option<String>,
-    /// Immutable container image reference, when supplied.
-    pub image_reference: Option<String>,
-}
-
-/// Persisted canonical-replay-storage scalars.
-///
-/// This is storage evidence for block-local replay records, not a chain epoch,
-/// query-readiness, reorg, or materialized-view lifecycle.
-#[derive(Clone, Debug, Serialize)]
-pub struct CanonicalReplayStorageSummary {
-    /// Exact diagnostic boundary this report drove.
-    pub scope: &'static str,
-    /// Prepare concurrency used while parsing fixture blocks.
-    pub block_prepare_concurrency: u32,
-    /// Total measured round-trip seconds.
-    pub wall_clock_seconds: f64,
-    /// Fixture metadata validation plus fresh backend and physical-schema initialization.
-    pub storage_initialization_wall_clock_seconds: f64,
-    /// Fixture read, parse, and semantic replay encoding seconds.
-    pub replay_preparation_wall_clock_seconds: f64,
-    /// Primary table or external-SST construction and ingestion seconds.
-    pub replay_persistence_wall_clock_seconds: f64,
-    /// Index construction performed after primary replay loading.
-    pub index_construction_wall_clock_seconds: f64,
-    /// Post-load storage optimization seconds.
-    pub storage_optimization_wall_clock_seconds: f64,
-    /// Persisted read-back and digest-validation seconds.
-    pub validation_wall_clock_seconds: f64,
-    /// Completion-fence publication seconds.
-    pub publication_wall_clock_seconds: f64,
-    /// Validation through a new reader: a database reopen or server reconnection.
-    pub fresh_reader_validation_wall_clock_seconds: f64,
-    /// Final physical storage and write-amplification measurement seconds.
-    pub storage_measurement_wall_clock_seconds: f64,
-    /// Wall-clock time not attributed to an explicitly measured stage.
-    pub unattributed_wall_clock_seconds: f64,
-    /// First persisted block height.
-    pub first_height: u32,
-    /// First persisted block hash in internal byte order.
-    pub first_hash_hex: String,
-    /// Last persisted block height.
-    pub tip_height: u32,
-    /// Last persisted block hash in internal byte order.
-    pub tip_hash_hex: String,
-    /// Persisted block count.
-    pub block_count: u64,
-    /// End-to-end persisted blocks per second.
-    pub blocks_per_second: f64,
-    /// Logical semantic replay encoding bytes submitted to storage.
-    pub logical_replay_bytes: u64,
-    /// Final physical bytes owned by the candidate tables/store.
-    pub physical_storage_bytes: u64,
-    /// Ordered digest recomputed from persisted rows.
-    pub persisted_sequence_digest: CanonicalBlockFactsSequenceDigestSummary,
-    /// Whether the persisted sequence equals the fixture capture oracle.
-    pub fixture_sequence_digest_match: bool,
-    /// Semantic replay format version decoded from every persisted row.
-    pub replay_format_version: u32,
-    /// Whether every persisted replay envelope decoded into complete canonical replay records.
-    pub semantic_replay_validated: bool,
-    /// Engine-specific settings and physical write evidence.
-    pub storage: CanonicalReplayStorageEvidence,
-    /// Peak resident-set-size reading for the benchmark client process.
-    ///
-    /// This includes the embedded database in the `RocksDB` arm and excludes
-    /// the separate database server in the `PostgreSQL` arm.
-    pub benchmark_client_peak_rss: PeakRss,
-}
-
-/// Full report for one canonical-replay-storage persisted round trip.
-#[derive(Clone, Debug, Serialize)]
-pub struct CanonicalReplayStorageReport {
-    /// Stable report contract identity.
-    pub contract_identity: String,
-    /// Machine-readable report schema version.
-    pub report_format_version: u32,
-    /// Build and source provenance.
-    pub provenance: ReportProvenance,
-    /// Fixture identity.
-    pub fixture: FixtureSummary,
-    /// Storage candidate measured by this invocation.
-    pub storage_candidate: StorageCandidateIdentity,
-    /// Canonical replay storage evidence.
-    pub round_trip: CanonicalReplayStorageSummary,
 }
 
 /// Exact resource profile and effective limits used by one canonical fixture replay.
@@ -2118,8 +1891,6 @@ pub struct PostgresSegmentedReportInputs {
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "measurement_kind", rename_all = "kebab-case")]
 pub enum BenchmarkReport {
-    /// Persisted round trip of block-local canonical replay records only.
-    CanonicalReplayStorage(Box<CanonicalReplayStorageReport>),
     /// Authenticated checkpointed fixture replay into canonical `RocksDB`.
     #[serde(rename = "rocksdb-canonical-fixture-replay")]
     RocksDbCanonicalFixtureReplay(Box<RocksDbCanonicalFixtureReplayReport>),
@@ -2129,12 +1900,6 @@ pub enum BenchmarkReport {
     /// Segmented `PostgreSQL` build, tip-follow, mempool churn, and pooled-reader run.
     #[serde(rename = "postgres-segmented-storage")]
     PostgresSegmentedStorage(Box<PostgresSegmentedStorageReport>),
-}
-
-impl From<CanonicalReplayStorageReport> for BenchmarkReport {
-    fn from(report: CanonicalReplayStorageReport) -> Self {
-        Self::CanonicalReplayStorage(Box::new(report))
-    }
 }
 
 impl From<RocksDbStorageLifecycleReport> for BenchmarkReport {
@@ -2160,41 +1925,6 @@ impl BenchmarkReport {
     pub fn validate(&self) -> Result<(), BenchError> {
         self.validate_contract_identity()?;
         match self {
-            Self::CanonicalReplayStorage(report) => {
-                if report.round_trip.replay_format_version
-                    != CanonicalBlockReplayFormatVersion::CURRENT.value()
-                    || !report.round_trip.semantic_replay_validated
-                {
-                    return Err(BenchError::canonical_replay_storage_sequence_mismatch(
-                        "persisted canonical replay records lack complete semantic replay validation",
-                    ));
-                }
-                if !report.round_trip.fixture_sequence_digest_match {
-                    return Err(BenchError::canonical_replay_storage_sequence_mismatch(
-                        "persisted sequence digest does not match the fixture capture oracle",
-                    ));
-                }
-                if report.round_trip.block_count != u64::from(report.fixture.block_count)
-                    || report.round_trip.first_height != report.fixture.from_height
-                    || report.round_trip.tip_height != report.fixture.to_height
-                    || report.round_trip.tip_hash_hex != report.fixture.tip_hash_hex
-                {
-                    return Err(BenchError::canonical_replay_storage_sequence_mismatch(
-                        format!(
-                            "expected {} blocks over heights {}..={} ending at hash {}, observed {} blocks over heights {}..={} ending at hash {}",
-                            report.fixture.block_count,
-                            report.fixture.from_height,
-                            report.fixture.to_height,
-                            report.fixture.tip_hash_hex,
-                            report.round_trip.block_count,
-                            report.round_trip.first_height,
-                            report.round_trip.tip_height,
-                            report.round_trip.tip_hash_hex
-                        ),
-                    ));
-                }
-                Ok(())
-            }
             Self::RocksDbCanonicalFixtureReplay(report) => report.validate_evidence(),
             Self::RocksDbStorageLifecycle(report) => report.validate_acceptance(),
             Self::PostgresSegmentedStorage(report) => report.validate_segmented(),
@@ -2204,11 +1934,6 @@ impl BenchmarkReport {
     fn validate_contract_identity(&self) -> Result<(), BenchError> {
         let (contract_identity, report_format_version, expected_report_format_version) = match self
         {
-            Self::CanonicalReplayStorage(report) => (
-                report.contract_identity.as_str(),
-                report.report_format_version,
-                REPORT_FORMAT_VERSION,
-            ),
             Self::RocksDbCanonicalFixtureReplay(report) => (
                 report.contract_identity.as_str(),
                 report.report_format_version,
@@ -2236,7 +1961,6 @@ impl BenchmarkReport {
             )));
         }
         let fixture = match self {
-            Self::CanonicalReplayStorage(report) => Some(&report.fixture),
             Self::RocksDbCanonicalFixtureReplay(report) => Some(&report.fixture),
             Self::PostgresSegmentedStorage(report) => Some(&report.fixture),
             Self::RocksDbStorageLifecycle(_) => None,
@@ -2258,25 +1982,12 @@ impl BenchmarkReport {
         Ok(())
     }
 
-    /// Returns the canonical replay storage measurement when present.
-    #[must_use]
-    pub const fn canonical_replay_storage(&self) -> Option<&CanonicalReplayStorageReport> {
-        match self {
-            Self::CanonicalReplayStorage(report) => Some(report),
-            Self::RocksDbCanonicalFixtureReplay(_)
-            | Self::RocksDbStorageLifecycle(_)
-            | Self::PostgresSegmentedStorage(_) => None,
-        }
-    }
-
     /// Returns the `RocksDB` storage lifecycle measurement when present.
     #[must_use]
     pub const fn rocksdb_storage_lifecycle(&self) -> Option<&RocksDbStorageLifecycleReport> {
         match self {
             Self::RocksDbStorageLifecycle(report) => Some(report),
-            Self::CanonicalReplayStorage(_)
-            | Self::RocksDbCanonicalFixtureReplay(_)
-            | Self::PostgresSegmentedStorage(_) => None,
+            Self::RocksDbCanonicalFixtureReplay(_) | Self::PostgresSegmentedStorage(_) => None,
         }
     }
 
@@ -2285,9 +1996,7 @@ impl BenchmarkReport {
     pub const fn postgres_segmented_storage(&self) -> Option<&PostgresSegmentedStorageReport> {
         match self {
             Self::PostgresSegmentedStorage(report) => Some(report),
-            Self::CanonicalReplayStorage(_)
-            | Self::RocksDbCanonicalFixtureReplay(_)
-            | Self::RocksDbStorageLifecycle(_) => None,
+            Self::RocksDbCanonicalFixtureReplay(_) | Self::RocksDbStorageLifecycle(_) => None,
         }
     }
 }
@@ -4491,112 +4200,6 @@ pub fn build_rocksdb_storage_lifecycle_report(
     .into()
 }
 
-/// Builds a block-local replay persisted round-trip report.
-#[must_use]
-#[allow(
-    clippy::too_many_lines,
-    reason = "the report builder keeps the versioned measurement-to-contract mapping explicit"
-)]
-pub fn build_canonical_replay_storage_report(
-    fixture: FixtureSummary,
-    measurements: CanonicalReplayStorageMeasurements,
-) -> BenchmarkReport {
-    let block_count = measurements.persisted_sequence_digest.block_count;
-    let blocks_per_second = if measurements.wall_clock_seconds > 0.0 {
-        u64_to_f64(block_count) / measurements.wall_clock_seconds
-    } else {
-        0.0
-    };
-    let fixture_sequence_digest_match = block_count == u64::from(fixture.block_count)
-        && measurements.persisted_sequence_digest.block_digest_version
-            == fixture
-                .canonical_block_facts_digest_evidence
-                .block_digest_version
-        && measurements
-            .persisted_sequence_digest
-            .sequence_digest_version
-            == fixture
-                .canonical_block_facts_digest_evidence
-                .sequence_digest_version
-        && measurements.persisted_sequence_digest.sha256.as_str()
-            == fixture
-                .canonical_block_facts_digest_evidence
-                .sequence_digest_sha256
-                .as_str();
-    let provenance = ReportProvenance {
-        benchmark_version: env!("CARGO_PKG_VERSION"),
-        software_revision: measurements.software_revision,
-        run: BenchmarkRunProvenance {
-            trial_id: measurements.trial_id,
-            fixture_cache_policy: measurements.fixture_cache_policy,
-            started_at_unix_millis: measurements.run_started_at_unix_millis,
-            completed_at_unix_millis: measurements.run_completed_at_unix_millis,
-        },
-        runner: RunnerProvenance {
-            id: measurements.runner_id,
-            host_id: None,
-            cpu_limit_cores: measurements.cpu_limit_cores,
-            memory_limit_bytes: measurements.memory_limit_bytes,
-            storage_class: measurements.storage_class,
-        },
-        image_reference: measurements.image_reference,
-        target_os: std::env::consts::OS,
-        target_arch: std::env::consts::ARCH,
-    };
-    let attributed_wall_clock_seconds = measurements.storage_initialization_wall_clock_seconds
-        + measurements.replay_preparation_wall_clock_seconds
-        + measurements.replay_persistence_wall_clock_seconds
-        + measurements.index_construction_wall_clock_seconds
-        + measurements.storage_optimization_wall_clock_seconds
-        + measurements.validation_wall_clock_seconds
-        + measurements.publication_wall_clock_seconds
-        + measurements.fresh_reader_validation_wall_clock_seconds
-        + measurements.storage_measurement_wall_clock_seconds;
-    let round_trip = CanonicalReplayStorageSummary {
-        scope: "block-local-canonical-replay",
-        block_prepare_concurrency: measurements.block_prepare_concurrency,
-        wall_clock_seconds: measurements.wall_clock_seconds,
-        storage_initialization_wall_clock_seconds: measurements
-            .storage_initialization_wall_clock_seconds,
-        replay_preparation_wall_clock_seconds: measurements.replay_preparation_wall_clock_seconds,
-        replay_persistence_wall_clock_seconds: measurements.replay_persistence_wall_clock_seconds,
-        index_construction_wall_clock_seconds: measurements.index_construction_wall_clock_seconds,
-        storage_optimization_wall_clock_seconds: measurements
-            .storage_optimization_wall_clock_seconds,
-        validation_wall_clock_seconds: measurements.validation_wall_clock_seconds,
-        publication_wall_clock_seconds: measurements.publication_wall_clock_seconds,
-        fresh_reader_validation_wall_clock_seconds: measurements
-            .fresh_reader_validation_wall_clock_seconds,
-        storage_measurement_wall_clock_seconds: measurements.storage_measurement_wall_clock_seconds,
-        unattributed_wall_clock_seconds: (measurements.wall_clock_seconds
-            - attributed_wall_clock_seconds)
-            .max(0.0),
-        first_height: measurements.first_height,
-        first_hash_hex: measurements.first_hash_hex,
-        tip_height: measurements.tip_height,
-        tip_hash_hex: measurements.tip_hash_hex,
-        block_count,
-        blocks_per_second,
-        logical_replay_bytes: measurements.logical_replay_bytes,
-        physical_storage_bytes: measurements.physical_storage_bytes,
-        persisted_sequence_digest: measurements.persisted_sequence_digest,
-        fixture_sequence_digest_match,
-        replay_format_version: measurements.replay_format_version,
-        semantic_replay_validated: measurements.semantic_replay_validated,
-        storage: measurements.storage,
-        benchmark_client_peak_rss: measurements.benchmark_client_peak_rss,
-    };
-    CanonicalReplayStorageReport {
-        contract_identity: REPORT_CONTRACT_IDENTITY.to_owned(),
-        report_format_version: REPORT_FORMAT_VERSION,
-        provenance,
-        fixture,
-        storage_candidate: measurements.storage_candidate,
-        round_trip,
-    }
-    .into()
-}
-
 fn aggregate_source_fetch_attribution(
     samples: &[MetricSample],
     replay_wall_clock_seconds: f64,
@@ -4963,13 +4566,11 @@ mod tests {
 
     use super::{
         AcceptanceThresholds, CanonicalBlockFactsSequenceDigestSummary,
-        CanonicalPublicationFamilyScanStat, CanonicalReplayStorageEvidence,
-        CanonicalReplayStorageMeasurements, FixtureCachePolicy, FixtureSummary,
+        CanonicalPublicationFamilyScanStat, FixtureSummary,
         RocksDbCanonicalFixtureEventFenceSummary, RocksDbCanonicalFixtureReadySummary,
         RocksDbCanonicalFixtureReplayMeasurements, RocksDbCanonicalFixtureReplayResourceLimits,
         RocksDbCanonicalFixtureSourceLoadSummary, RocksDbResourceBudgetSummary,
-        StorageCandidateIdentity, StorageLifecycleBlockId, aggregate_source_fetch_attribution,
-        aggregate_stage_durations, build_canonical_replay_storage_report,
+        StorageLifecycleBlockId, aggregate_source_fetch_attribution, aggregate_stage_durations,
         build_rocksdb_canonical_fixture_replay_report, is_valid_benchmark_trial_id,
         parse_prometheus_samples, summarize_rocksdb_storage_lifecycle_acceptance,
     };
@@ -5505,100 +5106,6 @@ zinder_ingest_source_segment_response_payload_bytes_sum 1000\n",
         assert!(AcceptanceThresholds::try_from_seconds(1.0, f64::INFINITY).is_err());
     }
 
-    fn sample_canonical_replay_storage_report() -> super::BenchmarkReport {
-        build_canonical_replay_storage_report(
-            fixture_summary(),
-            CanonicalReplayStorageMeasurements {
-                block_prepare_concurrency: 8,
-                wall_clock_seconds: 2.3,
-                storage_initialization_wall_clock_seconds: 0.1,
-                replay_preparation_wall_clock_seconds: 0.8,
-                replay_persistence_wall_clock_seconds: 0.7,
-                index_construction_wall_clock_seconds: 0.0,
-                storage_optimization_wall_clock_seconds: 0.0,
-                validation_wall_clock_seconds: 0.4,
-                publication_wall_clock_seconds: 0.1,
-                fresh_reader_validation_wall_clock_seconds: 0.1,
-                storage_measurement_wall_clock_seconds: 0.1,
-                first_height: 11,
-                first_hash_hex: "first-hash".to_owned(),
-                tip_height: 20,
-                tip_hash_hex: "abcd".to_owned(),
-                logical_replay_bytes: 4_096,
-                physical_storage_bytes: 8_192,
-                persisted_sequence_digest: CanonicalBlockFactsSequenceDigestSummary {
-                    block_digest_version: 1,
-                    sequence_digest_version: 1,
-                    block_count: 10,
-                    sha256: "persisted-digest".to_owned(),
-                },
-                replay_format_version: 1,
-                semantic_replay_validated: true,
-                storage: CanonicalReplayStorageEvidence::RocksDb {
-                    storage_schema_version: 1,
-                    ingestion_mode: "external-sst",
-                    durability_mode: "external-sst-ingest-with-synchronous-completion-marker",
-                    database_io_mode: "buffered".to_owned(),
-                    external_sst_io_mode: "buffered",
-                    compression: "snappy",
-                    external_sst_bytes: 7_000,
-                    rocksdb_resource_budget: RocksDbResourceBudgetSummary::from(
-                        zinder_store::RocksDbResourceBudget::for_local_tests(),
-                    ),
-                },
-                benchmark_client_peak_rss: crate::rss::PeakRss {
-                    bytes: None,
-                    source: PEAK_RSS_SOURCE_UNAVAILABLE,
-                },
-                storage_candidate: StorageCandidateIdentity::rocksdb_canonical_replay_storage(),
-                software_revision: None,
-                trial_id: Some("trial-01".to_owned()),
-                fixture_cache_policy: Some(FixtureCachePolicy::Warm),
-                run_started_at_unix_millis: 1_000,
-                run_completed_at_unix_millis: 4_000,
-                runner_id: None,
-                cpu_limit_cores: Some(8.0),
-                memory_limit_bytes: Some(16 * 1024 * 1024 * 1024),
-                storage_class: None,
-                image_reference: None,
-            },
-        )
-    }
-
-    #[test]
-    fn canonical_replay_storage_reports_semantic_replay_and_omits_unmeasured_contracts()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let mut report = sample_canonical_replay_storage_report();
-        report.validate()?;
-        let json = serde_json::to_value(&report)?;
-
-        assert_eq!(json["measurement_kind"], "canonical-replay-storage");
-        assert_eq!(json["contract_identity"], "benchmark-report");
-        assert_eq!(json["report_format_version"], 1);
-        assert_eq!(json["fixture"]["contract_identity"], "canonical-fixture");
-        assert_eq!(
-            json["storage_candidate"]["id"],
-            "rocksdb-canonical-replay-storage"
-        );
-        assert_eq!(json["round_trip"]["replay_format_version"], 1);
-        assert_eq!(json["round_trip"]["semantic_replay_validated"], true);
-        assert_eq!(json["provenance"]["run"]["trial_id"], "trial-01");
-        assert_eq!(json["provenance"]["run"]["fixture_cache_policy"], "warm");
-        for omitted_field in ["acceptance", "replay", "lifecycle", "store_reads"] {
-            assert!(json.get(omitted_field).is_none(), "{omitted_field}");
-        }
-        let mut wrong_version = report.clone();
-        if let super::BenchmarkReport::CanonicalReplayStorage(inner) = &mut wrong_version {
-            inner.report_format_version = 5;
-        }
-        assert!(wrong_version.validate().is_err());
-        if let super::BenchmarkReport::CanonicalReplayStorage(inner) = &mut report {
-            inner.round_trip.replay_format_version = 99;
-        }
-        assert!(report.validate().is_err());
-        Ok(())
-    }
-
     #[test]
     fn report_v3_rejects_unrecognized_contract_identities() -> Result<(), crate::BenchError> {
         let fixture_replay_report = || {
@@ -6049,8 +5556,7 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
 
         let Some(seg_mut) = (match &mut report {
             super::BenchmarkReport::PostgresSegmentedStorage(inner) => Some(inner),
-            super::BenchmarkReport::CanonicalReplayStorage(_)
-            | super::BenchmarkReport::RocksDbCanonicalFixtureReplay(_)
+            super::BenchmarkReport::RocksDbCanonicalFixtureReplay(_)
             | super::BenchmarkReport::RocksDbStorageLifecycle(_) => None,
         }) else {
             return Err(crate::BenchError::report_format(

@@ -829,18 +829,6 @@ fn read_rocksdb_baseline_report(
                 "rocksdb-canonical-fixture-replay is canonical-only and lacks wallet projection; supply a matching rocksdb-storage-lifecycle baseline",
             ))
         }
-        "canonical-replay-storage" => {
-            let candidate_engine = json_req_str(&json_doc, "/storage_candidate/canonical_engine")?;
-            let storage_engine = json_req_str(&json_doc, "/round_trip/storage/engine")?;
-            if candidate_engine != "rocksdb" || storage_engine != "rocksdb" {
-                return Err(BenchError::report_format(format!(
-                    "canonical-replay-storage baseline uses engine `{candidate_engine}/{storage_engine}`, not rocksdb"
-                )));
-            }
-            Err(BenchError::report_format(
-                "canonical-replay-storage is a block-local canonical-only report without wallet projection; supply a matching rocksdb-storage-lifecycle baseline",
-            ))
-        }
         other => Err(BenchError::report_format(format!(
             "unsupported baseline report measurement_kind `{other}`"
         ))),
@@ -1373,30 +1361,28 @@ mod tests {
     }
 
     #[test]
-    fn baseline_rejects_postgres_diagnostic_and_canonical_only_reports()
-    -> Result<(), crate::BenchError> {
+    fn baseline_rejects_retired_and_canonical_only_reports() -> Result<(), crate::BenchError> {
         let fixture = test_fixture_summary();
         let expected = lifecycle_expectation(&fixture, false);
 
-        let pg_diag = write_json_temp(&serde_json::json!({
+        let retired_kind = write_json_temp(&serde_json::json!({
             "contract_identity": "benchmark-report",
             "report_format_version": 1,
             "measurement_kind": "canonical-replay-storage",
             "storage_candidate": {
-                "id": "postgres-canonical-replay-storage",
-                "canonical_engine": "postgres",
-                "topology": "postgres-diagnostic"
-            },
-            "round_trip": {
-                "wall_clock_seconds": 4.25,
-                "physical_storage_bytes": 123_456_u64,
-                "storage": { "engine": "postgres" }
+                "id": "rocksdb-canonical-replay-storage",
+                "canonical_engine": "rocksdb",
+                "topology": "rocksdb"
             }
         }))?;
-        let pg_err = read_rocksdb_baseline_report(pg_diag.path(), &expected)
+        let retired_err = read_rocksdb_baseline_report(retired_kind.path(), &expected)
             .err()
-            .ok_or_else(|| crate::BenchError::report_format("pg diagnostic must fail"))?;
-        assert!(pg_err.to_string().contains("not rocksdb"));
+            .ok_or_else(|| crate::BenchError::report_format("retired kind must fail"))?;
+        assert!(
+            retired_err
+                .to_string()
+                .contains("unsupported baseline report measurement_kind")
+        );
 
         let rocks_replay = write_json_temp(&serde_json::json!({
             "contract_identity": "benchmark-report",

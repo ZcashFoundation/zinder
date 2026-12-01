@@ -9,10 +9,7 @@ use std::{
     fs::{self, File},
     num::NonZeroU32,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicU32, AtomicU64, Ordering},
-    },
+    sync::Arc,
     time::Duration,
 };
 
@@ -21,10 +18,8 @@ use serde_json::Value as JsonValue;
 use sha2::{Digest as _, Sha256};
 use zebra_chain::{
     block::{Block, MAX_BLOCK_BYTES, merkle::Root as MerkleRoot},
-    parameters::NetworkKind,
     serialization::{CompactSize64, ZcashDeserialize, ZcashSerialize},
     transaction::Transaction,
-    transparent::Address as ZebraTransparentAddress,
 };
 use zinder_core::{
     BlockHeight, BlockId, CommitmentTreeAccumulator, CommitmentTreeCheckpoint,
@@ -46,7 +41,6 @@ use zinder_store::{
 };
 use zinder_wallet_rocksdb::{RocksDbWalletBuildOptions, build_wallet_from_canonical};
 
-use super::{ActiveWriterPublicationConfig, report::NodeRpcCounts};
 use crate::BenchError;
 
 const REGTEST_BLOCK_1_JSON: &str =
@@ -77,15 +71,7 @@ pub(crate) struct GeneratedChain {
     pub(crate) checkpoints: Arc<BTreeMap<BlockHeight, CommitmentTreeCheckpoint>>,
     pub(crate) subtrees: Arc<Vec<SubtreeRootArtifact>>,
     pub(crate) base_tip_height: BlockHeight,
-    pub(crate) final_tip_height: BlockHeight,
     pub(crate) reorg_window_blocks: u32,
-    pub(crate) sparse_block_count: u32,
-    pub(crate) dense_block_count: u32,
-    pub(crate) transparent_spend_txs: u32,
-    pub(crate) sample_v5_tx: Arc<Vec<u8>>,
-    pub(crate) tracked_taddresses: Vec<String>,
-    pub(crate) settled_txids: Vec<[u8; 32]>,
-    pub(crate) live_txids: Vec<(u32, [u8; 32])>,
 }
 
 /// Geometry controlling generated chain length, Orchard density, and spends.
@@ -143,7 +129,6 @@ impl GeneratedChain {
         let (template_header_and_sol, template_coinbase) = split_coinbase_block(&base_raw)?;
         let activations = Arc::new(regtest_activations()?);
         let recipient_pkhs = deterministic_recipient_pkhs();
-        let tracked_taddresses = encode_regtest_p2pkh_addresses(&recipient_pkhs);
         let total_blocks = spec
             .base_blocks
             .checked_add(spec.live_blocks)
@@ -182,15 +167,7 @@ impl GeneratedChain {
             checkpoints: Arc::new(checkpoints),
             subtrees: Arc::new(subtrees),
             base_tip_height: BlockHeight::new(spec.base_blocks),
-            final_tip_height: BlockHeight::new(total_blocks),
             reorg_window_blocks: spec.reorg_window_blocks,
-            sparse_block_count: build_state.sparse_block_count,
-            dense_block_count: build_state.dense_block_count,
-            transparent_spend_txs: build_state.transparent_spend_txs,
-            sample_v5_tx: Arc::new(sample_v5_tx),
-            tracked_taddresses,
-            settled_txids: build_state.settled_txids,
-            live_txids: build_state.live_txids,
         })
     }
 
@@ -218,36 +195,25 @@ struct BlockTemplateInputs<'a> {
 
 struct ChainBuildAccumulator {
     spec: ChainSpecConfig,
-    base_settled_end: u32,
     spend_maturity_blocks: u32,
     total_blocks: u32,
     parent_hash: zinder_core::BlockHash,
     blocks: BTreeMap<BlockHeight, SourceBlock>,
     coinbase_txids: BTreeMap<u32, [u8; 32]>,
-    sparse_block_count: u32,
-    dense_block_count: u32,
     transparent_spend_txs: u32,
-    settled_txids: Vec<[u8; 32]>,
-    live_txids: Vec<(u32, [u8; 32])>,
 }
 
 impl ChainBuildAccumulator {
     fn new(spec: ChainSpecConfig, total_blocks: u32) -> Self {
-        let base_settled_end = spec.base_blocks.saturating_sub(spec.reorg_window_blocks);
         let spend_maturity_blocks = if spec.base_blocks > 110 { 100 } else { 1 };
         Self {
             spec,
-            base_settled_end,
             spend_maturity_blocks,
             total_blocks,
             parent_hash: Network::ZcashRegtest.genesis_hash(),
             blocks: BTreeMap::new(),
             coinbase_txids: BTreeMap::new(),
-            sparse_block_count: 0,
-            dense_block_count: 0,
             transparent_spend_txs: 0,
-            settled_txids: Vec::new(),
-            live_txids: Vec::new(),
         }
     }
 
@@ -264,11 +230,6 @@ impl ChainBuildAccumulator {
         } else {
             0
         };
-        if is_dense && tx_copies > 0 {
-            self.dense_block_count = self.dense_block_count.saturating_add(1);
-        } else {
-            self.sparse_block_count = self.sparse_block_count.saturating_add(1);
-        }
 
         let transparent_spend = self.build_transparent_spend_for_height(
             raw_height,
@@ -286,7 +247,6 @@ impl ChainBuildAccumulator {
         })?;
         self.coinbase_txids
             .insert(raw_height, assembled.coinbase_txid);
-        self.record_txids(raw_height, &assembled);
 
         let height = BlockHeight::new(raw_height);
         let source_block = SourceBlock::from_raw_block_bytes(
@@ -333,26 +293,6 @@ impl ChainBuildAccumulator {
         self.transparent_spend_txs = self.transparent_spend_txs.saturating_add(1);
         Ok(Some(raw_tx))
     }
-
-    fn record_txids(&mut self, raw_height: u32, assembled: &AssembledBlock) {
-        if let Some(txid) = assembled.transparent_spend_txid {
-            self.push_txid(raw_height, txid);
-        }
-        if let Some(&first_shielded) = assembled.shielded_txids.first() {
-            self.push_txid(raw_height, first_shielded);
-        }
-        if raw_height == 1 || raw_height == self.spec.base_blocks {
-            self.push_txid(raw_height, assembled.coinbase_txid);
-        }
-    }
-
-    fn push_txid(&mut self, raw_height: u32, txid: [u8; 32]) {
-        if raw_height <= self.base_settled_end {
-            self.settled_txids.push(txid);
-        } else if raw_height > self.spec.base_blocks {
-            self.live_txids.push((raw_height, txid));
-        }
-    }
 }
 
 /// Pre-built canonical and wallet stores positioned at `base_tip_height` so all
@@ -367,13 +307,14 @@ impl TemplateStores {
     /// Builds fresh READY canonical and wallet stores at `chain.base_tip_height`.
     pub(crate) async fn build(
         chain: &GeneratedChain,
-        config: &ActiveWriterPublicationConfig,
+        scratch_dir: Option<&Path>,
+        io_mode: RocksDbIoMode,
     ) -> Result<Self, BenchError> {
-        let root = create_scratch_tempdir(config.scratch_dir.as_deref(), "template")?;
+        let root = create_scratch_tempdir(scratch_dir, "template")?;
         let canonical_path = root.path().join("canonical-base");
         let wallet_path = root.path().join("wallet-base");
 
-        let source = AdvancingChainSource::new(chain, chain.base_tip_height);
+        let source = TipBoundChainSource::new(chain, chain.base_tip_height);
         let first_block = chain
             .blocks
             .get(&BlockHeight::new(1))
@@ -387,7 +328,7 @@ impl TemplateStores {
         )?;
         let mut canonical_budget = RocksDbResourceBudget::for_local_tests();
         canonical_budget.statistics_level = RocksDbStatisticsLevel::Tickers;
-        canonical_budget.preferred_io_mode = config.io_mode;
+        canonical_budget.preferred_io_mode = io_mode;
 
         let builder =
             RocksDbCanonicalBuilder::create_fresh(&canonical_path, build_plan, canonical_budget)?;
@@ -480,87 +421,29 @@ pub(crate) fn reader_budget(io_mode: RocksDbIoMode) -> RocksDbResourceBudget {
     budget
 }
 
-/// [`NodeSource`] over [`GeneratedChain`] whose visible tip advances atomically
-/// during live-writer benchmark modes while counting every upstream RPC.
+/// [`NodeSource`] over [`GeneratedChain`] that exposes blocks through a fixed tip.
 #[derive(Clone)]
-pub(crate) struct AdvancingChainSource {
+pub(crate) struct TipBoundChainSource {
     chain: GeneratedChain,
-    visible_tip: Arc<AtomicU32>,
-    tip_id_calls: Arc<AtomicU64>,
-    fetch_block_at_calls: Arc<AtomicU64>,
-    fetch_chain_segment_calls: Arc<AtomicU64>,
-    fetch_chain_checkpoint_calls: Arc<AtomicU64>,
-    fetch_subtree_roots_calls: Arc<AtomicU64>,
-    #[cfg(test)]
-    fail_at_height: Arc<AtomicU32>,
+    tip: BlockHeight,
 }
 
-impl AdvancingChainSource {
-    /// Creates an advancing chain source initially exposing `initial_tip`.
+impl TipBoundChainSource {
+    /// Creates a chain source exposing blocks through `initial_tip`.
     pub(crate) fn new(chain: &GeneratedChain, initial_tip: BlockHeight) -> Self {
         Self {
             chain: chain.clone(),
-            visible_tip: Arc::new(AtomicU32::new(initial_tip.value())),
-            tip_id_calls: Arc::new(AtomicU64::new(0)),
-            fetch_block_at_calls: Arc::new(AtomicU64::new(0)),
-            fetch_chain_segment_calls: Arc::new(AtomicU64::new(0)),
-            fetch_chain_checkpoint_calls: Arc::new(AtomicU64::new(0)),
-            fetch_subtree_roots_calls: Arc::new(AtomicU64::new(0)),
-            #[cfg(test)]
-            fail_at_height: Arc::new(AtomicU32::new(0)),
+            tip: initial_tip,
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn fail_at_height(self, height: u32) -> Self {
-        self.fail_at_height.store(height, Ordering::Release);
-        self
-    }
-
-    #[cfg(test)]
-    pub(crate) fn check_injected_failure(&self, height: u32) -> Result<(), BenchError> {
-        let target = self.fail_at_height.load(Ordering::Acquire);
-        if target > 0 && height >= target {
-            return Err(BenchError::tip_replay(format!(
-                "injected test writer failure at height {height}"
-            )));
-        }
-        Ok(())
-    }
-
-    /// Reveals block `height` as the node's current tip.
-    pub(crate) fn advance_tip_to(&self, height: BlockHeight) {
-        self.visible_tip.store(height.value(), Ordering::Release);
-    }
-
-    /// Returns snapshot of upstream `NodeSource` RPC call counts.
-    pub(crate) fn rpc_counts(&self) -> NodeRpcCounts {
-        let tip_id = self.tip_id_calls.load(Ordering::Relaxed);
-        let fetch_block_at = self.fetch_block_at_calls.load(Ordering::Relaxed);
-        let fetch_chain_segment = self.fetch_chain_segment_calls.load(Ordering::Relaxed);
-        let fetch_chain_checkpoint = self.fetch_chain_checkpoint_calls.load(Ordering::Relaxed);
-        let fetch_subtree_roots = self.fetch_subtree_roots_calls.load(Ordering::Relaxed);
-        NodeRpcCounts {
-            tip_id,
-            fetch_block_at,
-            fetch_chain_segment,
-            fetch_chain_checkpoint,
-            fetch_subtree_roots,
-            total: tip_id
-                .saturating_add(fetch_block_at)
-                .saturating_add(fetch_chain_segment)
-                .saturating_add(fetch_chain_checkpoint)
-                .saturating_add(fetch_subtree_roots),
-        }
-    }
-
-    fn current_tip_height(&self) -> BlockHeight {
-        BlockHeight::new(self.visible_tip.load(Ordering::Acquire))
+    const fn current_tip_height(&self) -> BlockHeight {
+        self.tip
     }
 }
 
 #[async_trait]
-impl NodeSource for AdvancingChainSource {
+impl NodeSource for TipBoundChainSource {
     async fn fetch_storage_mode(
         &self,
     ) -> Result<zinder_source::NodeStorageMode, zinder_source::SourceError> {
@@ -578,7 +461,6 @@ impl NodeSource for AdvancingChainSource {
     }
 
     async fn fetch_block_at(&self, height: BlockHeight) -> Result<SourceBlock, SourceError> {
-        self.fetch_block_at_calls.fetch_add(1, Ordering::Relaxed);
         if height > self.current_tip_height() {
             return Err(SourceError::BlockUnavailable {
                 height,
@@ -599,8 +481,6 @@ impl NodeSource for AdvancingChainSource {
         &self,
         limits: SourceChainSegmentLimits,
     ) -> Result<SourceChainSegment, SourceError> {
-        self.fetch_chain_segment_calls
-            .fetch_add(1, Ordering::Relaxed);
         let Some(start) = limits.cursor.next_connected_height() else {
             return Ok(SourceChainSegment::default());
         };
@@ -631,8 +511,6 @@ impl NodeSource for AdvancingChainSource {
         height: BlockHeight,
         _network_upgrade_activations: &NetworkUpgradeActivations,
     ) -> Result<CommitmentTreeCheckpoint, SourceError> {
-        self.fetch_chain_checkpoint_calls
-            .fetch_add(1, Ordering::Relaxed);
         if height > self.current_tip_height() {
             return Err(SourceError::BlockUnavailable {
                 height,
@@ -650,7 +528,6 @@ impl NodeSource for AdvancingChainSource {
     }
 
     async fn tip_id(&self) -> Result<BlockId, SourceError> {
-        self.tip_id_calls.fetch_add(1, Ordering::Relaxed);
         let tip_height = self.current_tip_height();
         let block =
             self.chain
@@ -669,8 +546,6 @@ impl NodeSource for AdvancingChainSource {
         start_index: SubtreeRootIndex,
         max_entries: NonZeroU32,
     ) -> Result<SourceSubtreeRoots, SourceError> {
-        self.fetch_subtree_roots_calls
-            .fetch_add(1, Ordering::Relaxed);
         let tip = self.current_tip_height();
         let roots: Vec<SourceSubtreeRoot> = self
             .chain
@@ -772,14 +647,6 @@ fn deterministic_recipient_pkhs() -> Vec<[u8; 20]> {
             let mut pkh = [0x42_u8; 20];
             pkh[19] = slot.saturating_add(1);
             pkh
-        })
-        .collect()
-}
-
-fn encode_regtest_p2pkh_addresses(pkhs: &[[u8; 20]]) -> Vec<String> {
-    pkhs.iter()
-        .map(|&pkh| {
-            ZebraTransparentAddress::from_pub_key_hash(NetworkKind::Regtest, pkh).to_string()
         })
         .collect()
 }
@@ -1090,8 +957,6 @@ struct BlockAssemblySpec<'a> {
 struct AssembledBlock {
     block_bytes: Vec<u8>,
     coinbase_txid: [u8; 32],
-    transparent_spend_txid: Option<[u8; 32]>,
-    shielded_txids: Vec<[u8; 32]>,
 }
 
 fn fixture_size_error() -> BenchError {
@@ -1141,16 +1006,13 @@ fn assemble_block_bytes(spec: &BlockAssemblySpec<'_>) -> Result<AssembledBlock, 
     let mut tx_hashes = Vec::with_capacity(tx_count);
     tx_hashes.push(coinbase.hash());
     let mut extra_tx_bytes = Vec::new();
-    let mut transparent_spend_txid = None;
     if let Some(spend_raw) = spec.transparent_spend_tx {
         let parsed = Transaction::zcash_deserialize(spend_raw)
             .map_err(|source| BenchError::tip_replay(source.to_string()))?;
-        transparent_spend_txid = Some(parsed.hash().0);
         tx_hashes.push(parsed.hash());
         extra_tx_bytes.extend_from_slice(spend_raw);
     }
 
-    let mut shielded_txids = Vec::with_capacity(v5_tx_copies);
     for copy_idx in 0..spec.v5_tx_copies {
         let mut tweaked = spec.dense_v5_tx.to_vec();
         if tweaked.len() >= 16 {
@@ -1162,7 +1024,6 @@ fn assemble_block_bytes(spec: &BlockAssemblySpec<'_>) -> Result<AssembledBlock, 
         }
         let parsed = Transaction::zcash_deserialize(tweaked.as_slice())
             .map_err(|source| BenchError::tip_replay(source.to_string()))?;
-        shielded_txids.push(parsed.hash().0);
         tx_hashes.push(parsed.hash());
         extra_tx_bytes.extend_from_slice(&tweaked);
     }
@@ -1178,8 +1039,6 @@ fn assemble_block_bytes(spec: &BlockAssemblySpec<'_>) -> Result<AssembledBlock, 
     Ok(AssembledBlock {
         block_bytes: out,
         coinbase_txid,
-        transparent_spend_txid,
-        shielded_txids,
     })
 }
 
@@ -1376,13 +1235,12 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), BenchError> {
 mod tests {
     use std::num::NonZeroU32;
 
-    use zebra_chain::{serialization::ZcashDeserialize as _, transaction::Transaction};
     use zinder_core::BlockHeight;
     use zinder_ingest::{RawBlobPolicy, prepare_canonical_block};
     use zinder_source::{NodeSource as _, SourceChainCursor, SourceChainSegmentLimits};
 
     use super::{
-        AdvancingChainSource, ChainSpecConfig, GeneratedChain, MAX_DENSE_ORCHARD_ACTIONS_PER_TX,
+        ChainSpecConfig, GeneratedChain, MAX_DENSE_ORCHARD_ACTIONS_PER_TX, TipBoundChainSource,
         bip34_height_push,
     };
     use crate::BenchError;
@@ -1432,9 +1290,9 @@ mod tests {
             (&base, MAX_DENSE_ORCHARD_ACTIONS_PER_TX - 1),
             (&replacement, MAX_DENSE_ORCHARD_ACTIONS_PER_TX),
         ] {
-            let tip = chain
+            let (_, tip) = chain
                 .blocks
-                .get(&chain.final_tip_height)
+                .last_key_value()
                 .ok_or_else(|| BenchError::fixture_format("missing fixture tip"))?;
             let prepared = prepare_canonical_block(tip, &chain.activations, RawBlobPolicy::All)?;
             assert_eq!(prepared.tree_size_additions.orchard, actions);
@@ -1453,48 +1311,8 @@ mod tests {
         assert_eq!(bip34_height_push(4_100), vec![0x02, 0x04, 0x10]);
     }
 
-    #[test]
-    fn generated_chain_scales_orchard_actions_and_emits_transparent_spends()
-    -> Result<(), crate::BenchError> {
-        let chain = GeneratedChain::build(ChainSpecConfig {
-            base_blocks: 20,
-            live_blocks: 6,
-            reorg_window_blocks: 2,
-            dense_block_cadence: 5,
-            dense_txs_per_block: 1,
-            dense_orchard_actions_per_tx: 8,
-        })?;
-
-        let sample_tx = Transaction::zcash_deserialize(chain.sample_v5_tx.as_slice())
-            .map_err(|source| crate::BenchError::fixture_format(source.to_string()))?;
-        assert!(sample_tx.has_orchard_shielded_data());
-        assert!(chain.sparse_block_count > 0);
-        assert!(chain.dense_block_count > 0);
-        assert!(chain.transparent_spend_txs > 0);
-        assert_ne!(chain.tracked_taddresses, [] as [String; 0]);
-        assert_ne!(chain.settled_txids, [] as [[u8; 32]; 0]);
-        assert_ne!(chain.live_txids, [] as [(u32, [u8; 32]); 0]);
-
-        let mut total_transparent_inputs = 0_u32;
-        let mut total_orchard_additions = 0_u32;
-        for (height, block) in chain.blocks.iter() {
-            let prepared = prepare_canonical_block(block, &chain.activations, RawBlobPolicy::All)?;
-            if height.value().is_multiple_of(5) {
-                assert_eq!(prepared.tree_size_additions.orchard, 8);
-                total_orchard_additions = total_orchard_additions.saturating_add(8);
-            }
-            for tx in &prepared.facts.transactions {
-                total_transparent_inputs = total_transparent_inputs
-                    .saturating_add(tx.public_facts.counts.transparent_input_count);
-            }
-        }
-        assert!(total_orchard_additions >= 32);
-        assert!(total_transparent_inputs >= 2);
-        Ok(())
-    }
-
     #[tokio::test]
-    async fn advancing_source_handles_cursor_past_tip_and_enforces_raw_byte_limit()
+    async fn tip_bound_source_handles_cursor_past_tip_and_enforces_raw_byte_limit()
     -> Result<(), Box<dyn std::error::Error>> {
         let chain = GeneratedChain::build(ChainSpecConfig {
             base_blocks: 12,
@@ -1504,7 +1322,7 @@ mod tests {
             dense_txs_per_block: 1,
             dense_orchard_actions_per_tx: 4,
         })?;
-        let source = AdvancingChainSource::new(&chain, BlockHeight::new(6));
+        let source = TipBoundChainSource::new(&chain, BlockHeight::new(6));
         let empty = source
             .fetch_chain_segment(SourceChainSegmentLimits::new(
                 SourceChainCursor::at_block(chain.block_id(BlockHeight::new(6))?),
@@ -1515,7 +1333,7 @@ mod tests {
             .await?;
         assert_eq!(empty.updates(), []);
 
-        source.advance_tip_to(BlockHeight::new(10));
+        let source = TipBoundChainSource::new(&chain, BlockHeight::new(10));
         let tiny_budget = source
             .fetch_chain_segment(SourceChainSegmentLimits::new(
                 SourceChainCursor::at_block(chain.block_id(BlockHeight::new(6))?),

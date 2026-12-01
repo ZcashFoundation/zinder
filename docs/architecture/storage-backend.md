@@ -620,7 +620,9 @@ A private recovery archive binds every payload file to that bundle.
 
 ## PostgreSQL benchmark arm
 
-`zinder-bench` includes a PostgreSQL implementation of the canonical replay
-storage benchmark, to compare it with RocksDB on the same captured corpus. It
-is benchmark code; Zinder stores its data in RocksDB. The
-[storage benchmark environment](../../deploy/storage-benchmark.md) and `deploy/bench/docker-compose.storage-benchmark.yml` run it.
+`zinder-bench` includes a segmented PostgreSQL benchmark arm
+(`postgres-segmented`). It builds the canonical and wallet data on PostgreSQL,
+follows the tip, and serves pooled readers, to compare it with RocksDB on the
+same captured corpus. It is benchmark code; Zinder stores its data in RocksDB.
+The [storage benchmark environment](../../deploy/storage-benchmark.md) and
+`deploy/bench/docker-compose.storage-benchmark.yml` run it.
