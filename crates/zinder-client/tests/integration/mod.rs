@@ -6,5 +6,6 @@ mod public_vocabulary;
 mod remote_chain_index;
 mod remote_transport;
 mod rustdoc_coverage;
+mod transaction_bytes_preflight;
 mod transaction_lookup;
 mod wallet_scan;

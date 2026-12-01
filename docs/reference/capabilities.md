@@ -40,7 +40,9 @@ For example, `wallet.read.compact_block_range_v2` gates
   from `ServerInfo`, which reports it per request, rather than caching it.
   `wallet.read.transaction_bytes_v1` is advertised only by a store that
   retains every body, together with `_v2`.
-  A client that needs bytes requires `_v2`, or either version.
+  A client that needs bytes requires `_v2` and reads it per request, or
+  requires `_v1` when it checks once and caches the answer for its process
+  lifetime.
 - Capability names describe meaning, not implementation. They never name a
   storage engine, a transport, or a consumer product.
 
