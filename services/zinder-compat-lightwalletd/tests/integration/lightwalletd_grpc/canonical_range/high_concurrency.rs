@@ -7,9 +7,7 @@ use tonic::{
     Code,
     transport::{Channel, Endpoint as TonicEndpoint, Server},
 };
-use zinder_compat_lightwalletd::{
-    CanonicalReaderSlot, CompactBlocksGrpcAdapter, LightwalletdGrpcAdapter,
-};
+use zinder_compat_lightwalletd::{CanonicalReaderSlot, LightwalletdGrpcAdapter};
 use zinder_core::{
     BlockHeight, BlockId, CompactBlockArtifact, CompactChainMetadata, CompactSaplingSpend,
     CompactTransaction, CompactTransactionData, TransactionId,
@@ -146,9 +144,12 @@ async fn tonic_client_decodes_2000_plus_mixed_blocks_identically_across_segments
             .add_service(LightwalletdGrpcAdapter::new(store.query.clone()).into_server()),
     )
     .await?;
-    let mut blocks_only = Endpoint::start(Server::builder().add_service(
-        CompactBlocksGrpcAdapter::new(CanonicalReaderSlot::new(store.reader.clone())).into_server(),
-    ))
+    let mut light_wallet = Endpoint::start(
+        Server::builder().add_service(
+            crate::common::light_wallet_adapter(CanonicalReaderSlot::new(store.reader.clone()))?
+                .into_server(),
+        ),
+    )
     .await?;
     let fallback_recorder = EpochPinRecorder::new(store.query.clone());
     let mut stock = Endpoint::start(
@@ -163,7 +164,7 @@ async fn tonic_client_decodes_2000_plus_mixed_blocks_identically_across_segments
         let expected = stock.blocks(req.clone()).await?;
         assert_eq!(expected.len(), usize::try_from(TOTAL_MIXED_BLOCKS)?);
         assert_eq!(wallet.blocks(req.clone()).await?, expected);
-        assert_eq!(blocks_only.blocks(req).await?, expected);
+        assert_eq!(light_wallet.blocks(req).await?, expected);
         assert_nullifier_parity(&mut wallet, &mut stock, (first, last)).await?;
     }
     Ok(())

@@ -9,9 +9,7 @@ use serde_json::json;
 use tonic::{Code, Status, body::Body, transport::Server};
 use tonic_web::GrpcWebLayer;
 use tower::{ServiceBuilder, ServiceExt as _};
-use zinder_compat_lightwalletd::{
-    CanonicalReaderSlot, CompactBlocksGrpcAdapter, LightwalletdGrpcAdapter,
-};
+use zinder_compat_lightwalletd::{CanonicalReaderSlot, LightwalletdGrpcAdapter};
 use zinder_core::{
     BlockHeight, BlockHeightRange, BlockId, CompactBlockArtifact, CompactChainMetadata,
     CompactSaplingOutput, CompactSaplingSpend, CompactShieldedAction, CompactTransaction,
@@ -45,7 +43,6 @@ use crate::common::verified_node::verifiable_node;
 struct ParityEndpoints {
     wallet: Endpoint,
     light_wallet: Endpoint,
-    blocks_only: Endpoint,
     stock: Endpoint,
     _node: JsonRpcTestServer,
 }
@@ -229,16 +226,8 @@ async fn assert_unary_parity(
                 .await?
                 .into_inner()
                 .encode_to_vec();
-            let blocks_only_block = endpoints
-                .blocks_only
-                .client
-                .get_block(req.clone())
-                .await?
-                .into_inner()
-                .encode_to_vec();
             assert_eq!(wallet_block, expected_block);
             assert_eq!(light_wallet_block, expected_block);
-            assert_eq!(blocks_only_block, expected_block);
 
             let expected_nullifiers = endpoints
                 .stock
@@ -257,20 +246,12 @@ async fn assert_unary_parity(
             let light_wallet_nullifiers = endpoints
                 .light_wallet
                 .client
-                .get_block_nullifiers(req.clone())
+                .get_block_nullifiers(req)
                 .await?
                 .into_inner()
                 .encode_to_vec();
             assert_eq!(wallet_nullifiers, expected_nullifiers);
             assert_eq!(light_wallet_nullifiers, expected_nullifiers);
-            let compact_only_err = endpoints
-                .blocks_only
-                .client
-                .get_block_nullifiers(req)
-                .await
-                .err()
-                .map(|status| status.code());
-            assert_eq!(compact_only_err, Some(Code::Unimplemented));
         }
         assert_mismatched_unary_not_found(endpoints, h).await;
     }
@@ -289,7 +270,6 @@ async fn assert_mismatched_unary_not_found(endpoints: &mut ParityEndpoints, heig
     for client in [
         &mut endpoints.wallet.client,
         &mut endpoints.light_wallet.client,
-        &mut endpoints.blocks_only.client,
     ] {
         let err = client
             .get_block(mismatched.clone())
@@ -331,7 +311,7 @@ async fn start_parity_endpoints(
     )?;
     let slot = CanonicalReaderSlot::new(Arc::clone(&store.reader));
     let light_wallet_adapter = LightwalletdGrpcAdapter::for_light_wallet(
-        slot.clone(),
+        slot,
         source,
         DEFAULT_TREE_STATE_REPLAY_WAIT,
         DEFAULT_TREE_STATE_REPLAY_WAITERS_PER_SLOT,
@@ -346,10 +326,6 @@ async fn start_parity_endpoints(
         .await?,
         light_wallet: Endpoint::start(
             Server::builder().add_service(light_wallet_adapter.into_server()),
-        )
-        .await?,
-        blocks_only: Endpoint::start(
-            Server::builder().add_service(CompactBlocksGrpcAdapter::new(slot).into_server()),
         )
         .await?,
         stock: Endpoint::start(Server::builder().add_service(
@@ -395,11 +371,7 @@ async fn grpc_unary_and_transparent_range_presets_match_stock_wire_bytes() -> ey
                 expected
             );
             assert_eq!(
-                encode_all(endpoints.light_wallet.blocks(req.clone()).await?),
-                expected
-            );
-            assert_eq!(
-                encode_all(endpoints.blocks_only.blocks(req).await?),
+                encode_all(endpoints.light_wallet.blocks(req).await?),
                 expected
             );
         }

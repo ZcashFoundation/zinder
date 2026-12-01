@@ -43,7 +43,7 @@ A local build reports `git_commit` as `unknown`.
 | `cause` | The runtime's own readiness cause, a string or an object with detail. |
 | `phase` | Ingest only: `bulk_catchup` or `following_tip`. |
 | `current_height`, `target_height` | The height the runtime serves or has written, and the height it is moving toward. |
-| `served_epoch_age_seconds` | Readers only (wallet-serving readers and compact-blocks compatibility): seconds since the writer committed the chain state this reader serves. |
+| `served_epoch_age_seconds` | Readers only (wallet-serving readers and light-wallet compatibility): seconds since the writer committed the chain state this reader serves. |
 | `degraded` | Dependencies the runtime serves without, whose cause refuses traffic. Each entry has `input` and `dependency_cause`. |
 | `active_node` | Ingest only, with fallback nodes configured: `{ "position": N }`, where 0 is `[node]`. |
 | `materialized_view_identities` | The Explorer view stores the runtime admitted. |
@@ -439,11 +439,10 @@ for endpoint verification.
 
 ### Canonical-only compatibility readers
 
-Compact-blocks and light-wallet readiness follow the published canonical
-generation and its writer attestation. At admission, both check the writer's
-canonical fence. Light-wallet also checks the writer's admitted upgrade
-schedule and reports the `node_source` and `ingest_control` dependencies under
-`degraded`. Compact-blocks declares neither dependency. See
+Light-wallet readiness follows the published canonical generation and its
+writer attestation. At admission, it checks both the writer's canonical fence
+and the writer's admitted upgrade schedule, and reports the `node_source` and
+`ingest_control` dependencies under `degraded`. See
 [During a node outage](#during-a-node-outage) for how degradation affects calls.
 
 ### Canonical store replacement
@@ -452,10 +451,9 @@ Readers pin the canonical stored set they admit at startup. A replacement
 with a different workload, raw-blob retention, first retained block height,
 subtree-root coverage mode, or first retained subtree-root index for any
 shielded pool (Sapling, Orchard, or Ironwood) cannot take over while the
-reader is running. Compact-blocks and
-light-wallet compatibility report `schema_mismatch` when a replacement
-passes normal admission and then fails the pin. Native query and wallet-mode
-compatibility report `storage_unavailable` for that refusal.
+reader is running. Light-wallet compatibility reports `schema_mismatch` when a
+replacement passes normal admission and then fails the pin. Native query and
+wallet-mode compatibility report `storage_unavailable` for that refusal.
 
 After a stored-set refusal, the reader keeps checking writer status on its
 normal cadence and waits at least 30 seconds before trying another cold open.
@@ -514,7 +512,6 @@ unreachable.
 | `zinder-projector` | `ready` | Its last wallet state. | Nothing new to apply. |
 | `zinder-query`, wallet-mode compatibility | `ready` while writer attestation holds, with configured `node_source` under `degraded` | Stored blocks, retained transactions, transparent address queries, tree states, and subtree roots. Native query also serves chain events and server info. | Broadcasts and wallet-mode `GetStandardFee` fail with `UNAVAILABLE` and `NODE_UNAVAILABLE`. |
 | Light-wallet compatibility | `ready` while writer attestation holds, with `node_source` under `degraded` after the node probe fails | Local block ranges, tree states, subtree roots, retained transaction bodies, and cached verified transaction bodies. | Calls that need the forwarding node fail with `UNAVAILABLE`, including broadcast. A history stream can fail after delivering rows. See the [method contracts](lightwalletd-compatibility.md#method-behavior). |
-| Compact-blocks compatibility | `ready` while writer attestation holds | Canonical block and range reads. | The tip calls follow the stale-tip rule below. |
 | `zinder-explorer` | `ready` | Canonical methods and stored views. | Observing the node's tip for `ExplorerFreshness`. |
 
 An all-in-one `zinder serve` without `--readers-only` supervises ingest as a
@@ -527,7 +524,7 @@ When ingest loses its live mempool because its node is unavailable, wallet
 and light-wallet compatibility refuse new mempool calls through ingest
 control. Losing only the forwarding node does not withdraw ingest's mempool.
 
-In all three compatibility modes, `GetLatestBlock` and `GetLightdInfo`
+In both compatibility modes, `GetLatestBlock` and `GetLightdInfo`
 can fail with `UNAVAILABLE` while `/readyz` returns 200. The
 [stale-tip rule](lightwalletd-compatibility.md#stale-tip) applies when the tip
 is too old and the writer's node cannot vouch for it. Watch

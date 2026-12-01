@@ -2,17 +2,14 @@
 //!
 //! This crate owns compatibility translation for the vendored lightwalletd
 //! `CompactTxStreamer` protocol. [`LightwalletdGrpcAdapter`] serves every
-//! method from [`zinder_query::WalletQueryApi`].
-//! [`CompactBlocksGrpcAdapter`] serves the block methods from the
-//! [`zinder_query::RocksDbCanonicalReader`] of each compact-blocks
-//! generation alone, and both answer those methods through one
-//! implementation. Neither opens storage, calls upstream nodes, or builds
-//! artifacts.
+//! method from [`zinder_query::WalletQueryApi`] in `wallet` mode, or from a
+//! [`CanonicalReaderSlot`] paired with a node source in `light-wallet` mode.
+//! It does not open storage or build artifacts.
 
 mod block_methods;
 mod block_range;
+mod canonical_reader_slot;
 mod compact_block_messages;
-mod compact_blocks_grpc;
 mod encoded_range;
 mod grpc;
 #[cfg(test)]
@@ -31,7 +28,7 @@ pub use block_range::{
     BLOCK_RANGE_CHUNK_MAX_BYTES, BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES,
     DEFAULT_BLOCK_RANGE_ADMISSION_WAIT, DEFAULT_MAX_CONCURRENT_BLOCK_RANGE_STREAMS,
 };
-pub use compact_blocks_grpc::{CanonicalReaderSlot, CompactBlocksGrpcAdapter};
+pub use canonical_reader_slot::CanonicalReaderSlot;
 pub use grpc::light_wallet::NodeBackedLightWallet;
 pub use grpc::{
     DEFAULT_MAX_LIGHTWALLETD_ADDRESS_UTXOS, DEFAULT_MAX_LIGHTWALLETD_SUBTREE_ROOTS,

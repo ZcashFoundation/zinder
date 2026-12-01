@@ -65,7 +65,6 @@ struct TestChain {
     retire_after: Option<u32>,
     tail_error_at_start: Option<u32>,
     disconnect_at_start: Option<u32>,
-    server_error_at_start: Option<(u32, zinder_proto::v1::ops::ErrorReason)>,
     fork_start: Option<u32>,
     after: TestTips,
     omit_trailers: bool,
@@ -153,16 +152,16 @@ struct RangeEndpoint {
 /// How the endpoint fails the call that starts at a chosen height.
 #[derive(Clone, Copy, Debug)]
 enum CallFailure {
-    /// Refuses the call because the pinned epoch left retention.
-    RefusesOpen,
-    /// Refuses the first opening at the selected height with a raw status.
-    RejectsOpen(tonic::Code, Option<&'static str>),
+    /// Sends the header and first block on the opening epoch, then ends the
+    /// stream with a raw status and optional pushback header.
+    FailsAfterFirstBlock(tonic::Code, Option<&'static str>),
+    /// Sends the header and first block on the opening epoch, then ends the
+    /// stream with a typed Zinder reason.
+    FailsAfterFirstBlockReason(zinder_proto::v1::ops::ErrorReason),
     /// Opens the call, then drops it before its header.
     DropsBeforeHeader,
     /// Drops the call after its header, before the first block.
     DropsAfterHeader,
-    /// Sends a header for another epoch.
-    OtherEpoch,
     /// Sends a header for the pinned epoch with another settled tip.
     OtherSettledTip,
     /// Sends a matching header, a block from another fork at the call's
@@ -216,7 +215,7 @@ impl RangeEndpoint {
             )
         } else {
             WalletRevision::WithCapabilities(
-                16,
+                zinder_proto::CONTRACT_REVISION,
                 &[
                     WALLET_READ_COMPACT_BLOCK_RANGE_V2,
                     WALLET_READ_COMPACT_BLOCK_RANGE_V3,
@@ -456,16 +455,6 @@ impl ServerStreamingService<wallet::CompactBlocksInRangeRequest> for RangeEndpoi
             self.chain.publish();
             return ready(Ok(Response::new(futures_util::stream::iter(Vec::new()))));
         }
-        if epoch == EPOCH_ID
-            && let Some((failed_start, reason)) = self.chain.server_error_at_start
-            && failed_start == start
-        {
-            self.chain.publish();
-            return ready(Err(zinder_proto::status_for_reason(
-                reason,
-                "bounded request failed",
-            )));
-        }
         if epoch == EPOCH_ID && self.chain.tail_error_at_start == Some(start) {
             self.chain.publish();
             return ready(Err(self.chain.tail_changed(epoch)));
@@ -474,16 +463,32 @@ impl ServerStreamingService<wallet::CompactBlocksInRangeRequest> for RangeEndpoi
             .failure
             .and_then(|(height, failure)| (height == start).then_some(failure));
         let header_view = match failure {
-            Some(CallFailure::RefusesOpen) => return ready(Err(expired_pin())),
-            Some(CallFailure::RejectsOpen(code, pushback)) if epoch == EPOCH_ID => {
+            Some(CallFailure::FailsAfterFirstBlock(code, pushback)) if epoch == EPOCH_ID => {
                 self.chain.publish();
-                return ready(Err(opening_status(code, pushback)));
+                let first = block_chunk(&self.chain, epoch, start);
+                return ready(Ok(Response::new(self.special_call(
+                    epoch,
+                    [Ok(first), Err(opening_status(code, pushback))],
+                ))));
+            }
+            Some(CallFailure::FailsAfterFirstBlockReason(reason)) if epoch == EPOCH_ID => {
+                self.chain.publish();
+                let first = block_chunk(&self.chain, epoch, start);
+                return ready(Ok(Response::new(self.special_call(
+                    epoch,
+                    [
+                        Ok(first),
+                        Err(zinder_proto::status_for_reason(
+                            reason,
+                            "range stream failed",
+                        )),
+                    ],
+                ))));
             }
             Some(CallFailure::DropsBeforeHeader) => {
                 let dropped = vec![Err(Status::unavailable("connection reset by peer"))];
                 return ready(Ok(Response::new(futures_util::stream::iter(dropped))));
             }
-            Some(CallFailure::OtherEpoch) => chain_view(&self.chain, epoch + 1),
             Some(CallFailure::OtherSettledTip) => chain_view_reporting(
                 &self.chain,
                 epoch,
@@ -504,7 +509,10 @@ impl ServerStreamingService<wallet::CompactBlocksInRangeRequest> for RangeEndpoi
                     [Err(Status::unavailable("connection reset after header"))],
                 ))));
             }
-            None | Some(CallFailure::RejectsOpen(..)) => chain_view(&self.chain, epoch),
+            None
+            | Some(
+                CallFailure::FailsAfterFirstBlock(..) | CallFailure::FailsAfterFirstBlockReason(_),
+            ) => chain_view(&self.chain, epoch),
         };
         ready(Ok(Response::new(self.chunks(
             (start, end),
@@ -615,109 +623,34 @@ async fn a_wide_range_is_one_call_on_an_endpoint_that_serves_wide_ranges() -> Re
     Ok(())
 }
 
-/// An endpoint without wide ranges receives bounded requests at one epoch.
-///
-/// The requests are consecutive, at most the bounded width, and in the
-/// scan's order. Each is pinned to the scan's epoch, or for an unpinned scan
-/// to the current epoch.
+/// An endpoint without wide ranges fails closed on ranges wider than the
+/// bounded width rather than splitting them into multiple calls.
 #[tokio::test]
-async fn a_bounded_endpoint_receives_bounded_requests_at_one_epoch() -> Result<()> {
+async fn a_wide_range_fails_closed_when_endpoint_lacks_wide_capability() -> Result<()> {
     let (index, mut requests) = RangeEndpoint::spawn(false, None).await?;
-
-    let ascending: Vec<_> = index
-        .compact_blocks_in_range(
-            BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(RANGE_END)),
-            None,
-        )
-        .await?
-        .try_collect()
-        .await?;
-    assert_eq!(heights(&ascending), (1..=RANGE_END).collect::<Vec<_>>());
     assert_eq!(
-        recorded(&mut requests),
-        [
-            (1, 1_000, Some(EPOCH_ID)),
-            (1_001, 2_000, Some(EPOCH_ID)),
-            (2_001, RANGE_END, Some(EPOCH_ID)),
-        ]
+        index.server_info().await?.compact_block_range_limit(),
+        Some(BOUNDED_RANGE_MAX_BLOCKS)
     );
 
-    let mut descending = CompactRangeQuery::new(BlockHeight::new(RANGE_END), BlockHeight::new(1));
-    descending.at_epoch_id = Some(ChainEpochId::new(EPOCH_ID));
-    let descending: Vec<_> = index
-        .scan_compact_blocks(descending)
-        .await?
-        .try_collect()
-        .await?;
-    assert_eq!(
-        heights(&descending),
-        (1..=RANGE_END).rev().collect::<Vec<_>>()
-    );
-    assert_eq!(
-        recorded(&mut requests),
-        [
-            (RANGE_END, 1_501, Some(EPOCH_ID)),
-            (1_500, 501, Some(EPOCH_ID)),
-            (500, 1, Some(EPOCH_ID)),
-        ]
-    );
-    Ok(())
-}
+    let wide = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(RANGE_END));
+    assert!(matches!(
+        index.compact_blocks_in_range(wide, None).await,
+        Err(IndexerError::FailedPrecondition { .. })
+    ));
 
-/// A bounded request that fails ends the stream once, after the blocks of
-/// the requests before it, and no later request is made.
-///
-/// A later request refused because the pinned epoch left retention reports
-/// that epoch's settled tip. The tip is a settlement cutoff, not the last
-/// block sent: here it lies above every sent block, so a caller keeps all
-/// of them and still reads the requested heights it did not receive.
-#[tokio::test]
-async fn a_failed_bounded_request_ends_the_range_once() -> Result<()> {
-    let (index, mut requests) =
-        RangeEndpoint::spawn(false, Some((1_001, CallFailure::RefusesOpen))).await?;
-    let mut blocks = index
-        .compact_blocks_in_range(
-            BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(RANGE_END)),
-            Some(ChainEpochId::new(EPOCH_ID)),
-        )
-        .await?;
+    let descending = CompactRangeQuery::new(BlockHeight::new(RANGE_END), BlockHeight::new(1));
+    assert!(matches!(
+        index.scan_compact_blocks(descending).await,
+        Err(IndexerError::FailedPrecondition { .. })
+    ));
 
-    let mut delivered = Vec::new();
-    let failure = loop {
-        match futures_util::StreamExt::next(&mut blocks)
-            .await
-            .ok_or_eyre("the range ended without its failure")?
-        {
-            Ok(block) => delivered.push(block.height().value()),
-            Err(error) => break error,
-        }
-    };
-    assert!(futures_util::StreamExt::next(&mut blocks).await.is_none());
-    assert_eq!(delivered, (1..=1_000).collect::<Vec<_>>());
-    let expected = zinder_client::BlockId::new(
-        BlockHeight::new(VISIBLE_TIP - 10),
-        zinder_core::wire::decode_rpc_block_hash_hex(
-            &TestChain::default().hash(SETTLED_TIP, EPOCH_ID),
-        )?,
-    );
-    let zinder_client::IndexerError::CompactRangeEpochUnavailable { settled_tip } = failure else {
-        return Err(eyre::eyre!("unexpected failure {failure:?}"));
-    };
-    assert_eq!(settled_tip, expected);
-    let retained: Vec<_> = delivered
-        .iter()
-        .copied()
-        .filter(|height| *height <= settled_tip.height.value())
-        .collect();
-    let unread: Vec<_> = (1..=RANGE_END)
-        .filter(|height| !retained.contains(height))
-        .collect();
-    assert_eq!(retained, delivered);
-    assert_eq!(unread, (1_001..=RANGE_END).collect::<Vec<_>>());
-    assert_eq!(
-        recorded(&mut requests),
-        [(1, 1_000, Some(EPOCH_ID)), (1_001, 2_000, Some(EPOCH_ID))]
-    );
+    assert!(matches!(
+        index.sync_compact_blocks(wide, None).next().await,
+        Some(Err(IndexerError::FailedPrecondition { .. }))
+    ));
+
+    assert_eq!(recorded(&mut requests), Vec::<RecordedRange>::new());
     Ok(())
 }
 
@@ -754,42 +687,6 @@ async fn compact_block_sync_resumes_after_the_last_applied_block() -> Result<()>
         ]
     );
     assert_eq!(index.server_info().await?.compact_block_range_limit(), None);
-    Ok(())
-}
-
-#[tokio::test]
-async fn compact_block_sync_refreshes_an_expired_pin_below_the_cutoff() -> Result<()> {
-    let chain = TestChain {
-        retire_after: Some(1_337),
-        fork_start: Some(SETTLED_TIP + 2),
-        ..TestChain::default()
-    };
-    let (index, mut requests) = RangeEndpoint::spawn_with_chain(false, None, chain.clone()).await?;
-    let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(VISIBLE_TIP));
-    let applied: Vec<_> = index.sync_compact_blocks(range, None).try_collect().await?;
-
-    assert!(
-        applied
-            .iter()
-            .map(|block| block.block.height().value())
-            .eq(1..=VISIBLE_TIP)
-    );
-    assert_chain(&chain, &applied, 1)?;
-    assert_eq!(applied[1_336].chain_epoch.id.value(), EPOCH_ID);
-    assert_eq!(applied[1_337].chain_epoch.id.value(), EPOCH_ID + 1);
-    assert_eq!(
-        recorded(&mut requests),
-        [
-            (1, 1_000, Some(EPOCH_ID)),
-            (1_001, 2_000, Some(EPOCH_ID)),
-            (1_338, 2_337, Some(EPOCH_ID + 1)),
-            (2_338, VISIBLE_TIP, Some(EPOCH_ID + 1))
-        ],
-    );
-    assert_eq!(
-        index.server_info().await?.compact_block_range_limit(),
-        Some(BOUNDED_RANGE_MAX_BLOCKS)
-    );
     Ok(())
 }
 
@@ -923,41 +820,6 @@ async fn compact_block_sync_skips_empty_and_already_applied_ranges() -> Result<(
             .is_none()
     );
     assert_eq!(recorded(&mut requests), Vec::<RecordedRange>::new());
-    Ok(())
-}
-
-#[tokio::test]
-async fn compact_block_sync_resumes_below_a_cutoff_reported_between_chunks() -> Result<()> {
-    let chain = TestChain {
-        retire_after: Some(1_000),
-        ..TestChain::default()
-    };
-    let (index, mut requests) = RangeEndpoint::spawn_with_chain(false, None, chain).await?;
-    let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(RANGE_END));
-
-    let blocks: Vec<_> = index.sync_compact_blocks(range, None).try_collect().await?;
-
-    let last_old = blocks
-        .get(999)
-        .ok_or_eyre("first chunk missing")?
-        .checkpoint;
-    assert_eq!(last_old.block.height.value(), 1_000);
-    assert_eq!(last_old.settled_tip.height.value(), SETTLED_TIP);
-    assert!(
-        blocks
-            .iter()
-            .map(|block| block.block.height().value())
-            .eq(1..=RANGE_END)
-    );
-    assert_eq!(
-        recorded(&mut requests),
-        [
-            (1, 1_000, Some(EPOCH_ID)),
-            (1_001, 2_000, Some(EPOCH_ID)),
-            (1_001, 2_000, Some(EPOCH_ID + 1)),
-            (2_001, RANGE_END, Some(EPOCH_ID + 1)),
-        ]
-    );
     Ok(())
 }
 
@@ -1575,37 +1437,29 @@ async fn compact_block_sync_keeps_verified_progress_when_the_next_wide_call_is_i
 
 #[tokio::test]
 async fn compact_block_sync_rejects_a_cutoff_that_differs_from_the_opening_epoch() -> Result<()> {
-    for before_header in [true, false] {
-        let chain = TestChain {
-            tail_error_at_start: before_header.then_some(1),
-            retire_after: (!before_header).then_some(1),
-            wrong_cutoff: true,
-            ..TestChain::default()
-        };
-        let (index, mut requests) =
-            RangeEndpoint::spawn_with_chain(!before_header, None, chain).await?;
-        let end = if before_header { RANGE_END } else { 2 };
-        let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(end));
-        let mut sync = index.sync_compact_blocks(range, None);
-        if !before_header {
-            assert_eq!(
-                sync.try_next()
-                    .await?
-                    .ok_or_eyre("missing first block")?
-                    .block
-                    .height()
-                    .value(),
-                1
-            );
-        }
-        assert!(matches!(
-            sync.next().await,
-            Some(Err(IndexerError::CompactBlockSyncRangeInvalid { rewind_to: None, cause }))
-                if matches!(*cause, IndexerError::MalformedResponse { .. })
-        ));
-        let first_end = if before_header { 1_000 } else { 2 };
-        assert_eq!(recorded(&mut requests), [(1, first_end, Some(EPOCH_ID))]);
-    }
+    let chain = TestChain {
+        retire_after: Some(1),
+        wrong_cutoff: true,
+        ..TestChain::default()
+    };
+    let (index, mut requests) = RangeEndpoint::spawn_with_chain(true, None, chain).await?;
+    let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(2));
+    let mut sync = index.sync_compact_blocks(range, None);
+    assert_eq!(
+        sync.try_next()
+            .await?
+            .ok_or_eyre("missing first block")?
+            .block
+            .height()
+            .value(),
+        1
+    );
+    assert!(matches!(
+        sync.next().await,
+        Some(Err(IndexerError::CompactBlockSyncRangeInvalid { rewind_to: None, cause }))
+            if matches!(*cause, IndexerError::MalformedResponse { .. })
+    ));
+    assert_eq!(recorded(&mut requests), [(1, 2, Some(EPOCH_ID))]);
     Ok(())
 }
 
@@ -1759,44 +1613,7 @@ async fn compact_block_sync_can_reopen_after_a_disconnect_before_the_header() ->
 }
 
 #[tokio::test]
-async fn compact_block_sync_refreshes_after_a_later_bounded_call_fails() -> Result<()> {
-    let chain = TestChain {
-        server_error_at_start: Some((
-            1_001,
-            zinder_proto::v1::ops::ErrorReason::StorageUnavailable,
-        )),
-        after: TestTips {
-            settled: SETTLED_TIP + 6,
-            ..TestTips::default()
-        },
-        ..TestChain::default()
-    };
-    let (index, mut requests) = RangeEndpoint::spawn_with_chain(false, None, chain.clone()).await?;
-    let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(RANGE_END));
-
-    let blocks: Vec<_> = index.sync_compact_blocks(range, None).try_collect().await?;
-
-    let old = blocks
-        .get(999)
-        .ok_or_eyre("missing checkpoint before interruption")?
-        .checkpoint;
-    assert_eq!(old.settled_tip, chain.block_id(SETTLED_TIP, EPOCH_ID)?);
-    assert_eq!(blocks.len(), usize::try_from(RANGE_END)?);
-    assert_chain(&chain, &blocks, 1)?;
-    assert_eq!(
-        recorded(&mut requests),
-        [
-            (1, 1_000, Some(EPOCH_ID)),
-            (1_001, 2_000, Some(EPOCH_ID)),
-            (1_001, 2_000, Some(EPOCH_ID + 1)),
-            (2_001, RANGE_END, Some(EPOCH_ID + 1)),
-        ]
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn compact_block_sync_obeys_retry_refusal_after_a_completed_call() -> Result<()> {
+async fn compact_block_sync_obeys_retry_refusal_after_a_block() -> Result<()> {
     assert_compact_block_sync_does_not_reopen(tonic::Code::Unavailable, Some("-1")).await
 }
 
@@ -1810,19 +1627,14 @@ async fn assert_compact_block_sync_does_not_reopen(
     pushback: Option<&'static str>,
 ) -> Result<()> {
     let (index, mut requests) = RangeEndpoint::spawn(
-        false,
-        Some((1_001, CallFailure::RejectsOpen(code, pushback))),
+        true,
+        Some((1, CallFailure::FailsAfterFirstBlock(code, pushback))),
     )
     .await?;
     let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(RANGE_END));
     let mut sync = index.sync_compact_blocks(range, None);
-    for height in 1..=1_000 {
-        let block = sync
-            .try_next()
-            .await?
-            .ok_or_eyre("first call ended early")?;
-        assert_eq!(block.block.height().value(), height);
-    }
+    let block = sync.try_next().await?.ok_or_eyre("first block missing")?;
+    assert_eq!(block.block.height().value(), 1);
     assert!(
         matches!(
             sync.next().await,
@@ -1833,40 +1645,33 @@ async fn assert_compact_block_sync_does_not_reopen(
         "{code:?} should stop the sync"
     );
     assert!(sync.next().await.is_none());
-    assert_eq!(
-        recorded(&mut requests),
-        [(1, 1_000, Some(EPOCH_ID)), (1_001, 2_000, Some(EPOCH_ID))]
-    );
+    assert_eq!(recorded(&mut requests), [(1, RANGE_END, Some(EPOCH_ID))]);
     Ok(())
 }
 
 #[tokio::test]
 async fn compact_block_sync_honors_positive_pushback_before_reopening() -> Result<()> {
     let (index, mut requests) = RangeEndpoint::spawn(
-        false,
+        true,
         Some((
-            1_001,
-            CallFailure::RejectsOpen(tonic::Code::Unavailable, Some("350")),
+            1,
+            CallFailure::FailsAfterFirstBlock(tonic::Code::Unavailable, Some("350")),
         )),
     )
     .await?;
     let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(RANGE_END));
     let mut sync = index.sync_compact_blocks(range, None);
-    for _ in 1..=1_000 {
-        sync.try_next()
-            .await?
-            .ok_or_eyre("first call ended early")?;
-    }
+    let first = sync.try_next().await?.ok_or_eyre("first block missing")?;
+    assert_eq!(first.block.height().value(), 1);
     let received_before_pushback = tokio::time::Instant::now();
     let block = sync.try_next().await?.ok_or_eyre("sync did not reopen")?;
-    assert_eq!(block.block.height().value(), 1_001);
+    assert_eq!(block.block.height().value(), 2);
     assert!(received_before_pushback.elapsed() >= std::time::Duration::from_millis(350));
     assert_eq!(
         recorded(&mut requests),
         [
-            (1, 1_000, Some(EPOCH_ID)),
-            (1_001, 2_000, Some(EPOCH_ID)),
-            (1_001, 2_000, Some(EPOCH_ID + 1))
+            (1, RANGE_END, Some(EPOCH_ID)),
+            (2, RANGE_END, Some(EPOCH_ID + 1)),
         ]
     );
     Ok(())
@@ -1874,30 +1679,29 @@ async fn compact_block_sync_honors_positive_pushback_before_reopening() -> Resul
 
 #[tokio::test]
 async fn compact_block_sync_preserves_the_cutoff_on_a_nonretryable_interruption() -> Result<()> {
-    let chain = TestChain {
-        server_error_at_start: Some((
-            1_001,
-            zinder_proto::v1::ops::ErrorReason::BlockRangeTooLarge,
+    let chain = TestChain::default();
+    let (index, mut requests) = RangeEndpoint::spawn_with_chain(
+        true,
+        Some((
+            1,
+            CallFailure::FailsAfterFirstBlockReason(
+                zinder_proto::v1::ops::ErrorReason::BlockRangeTooLarge,
+            ),
         )),
-        ..TestChain::default()
-    };
-    let (index, mut requests) = RangeEndpoint::spawn_with_chain(false, None, chain.clone()).await?;
+        chain.clone(),
+    )
+    .await?;
     let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(RANGE_END));
     let mut sync = index.sync_compact_blocks(range, None);
 
-    for height in 1..=1_000 {
-        let block = sync
-            .try_next()
-            .await?
-            .ok_or_eyre("first chunk ended early")?;
-        assert_eq!(block.block.height().value(), height);
-    }
+    let first = sync.try_next().await?.ok_or_eyre("first block missing")?;
+    assert_eq!(first.block.height().value(), 1);
     let error = sync
         .next()
         .await
-        .ok_or_eyre("expected a bounded call to fail")?
+        .ok_or_eyre("expected the stream to fail")?
         .err()
-        .ok_or_eyre("unexpected block from failed bounded call")?;
+        .ok_or_eyre("unexpected block from failed stream")?;
     assert!(matches!(
         &error,
         IndexerError::CompactRangeInterrupted { .. }
@@ -1914,73 +1718,15 @@ async fn compact_block_sync_preserves_the_cutoff_on_a_nonretryable_interruption(
         error.compact_range_settled_tip(),
         Some(chain.block_id(SETTLED_TIP, EPOCH_ID)?)
     );
-    assert_eq!(
-        recorded(&mut requests),
-        [(1, 1_000, Some(EPOCH_ID)), (1_001, 2_000, Some(EPOCH_ID))]
-    );
+    assert_eq!(recorded(&mut requests), [(1, RANGE_END, Some(EPOCH_ID))]);
     Ok(())
 }
 
-/// A later bounded call that fails before or at its header still reports the
-/// range's settled tip, while the same failure on the first call, before any
-/// block was sent, stays bare.
+/// A call that fails before its header stays bare with no settlement cutoff.
 #[tokio::test]
-async fn every_later_bounded_call_failure_reports_the_settled_tip() -> Result<()> {
-    let expected = TestChain::default().block_id(SETTLED_TIP, EPOCH_ID)?;
-    for (failure, cause_field) in [
-        (CallFailure::DropsBeforeHeader, None),
-        (
-            CallFailure::OtherEpoch,
-            Some("chain_view.chain_epoch.chain_epoch_id"),
-        ),
-        (
-            CallFailure::OtherSettledTip,
-            Some("chain_view.chain_epoch.settled_tip"),
-        ),
-    ] {
-        let (index, mut requests) = RangeEndpoint::spawn(false, Some((1_001, failure))).await?;
-        let (delivered, error) = read_pinned_range(&index).await?;
-        assert_eq!(delivered, (1..=1_000).collect::<Vec<_>>(), "{failure:?}");
-        let zinder_client::IndexerError::CompactRangeInterrupted { settled_tip, cause } = &error
-        else {
-            return Err(eyre::eyre!("{failure:?} ended with {error:?}"));
-        };
-        assert_eq!(*settled_tip, expected, "{failure:?}");
-        assert_eq!(
-            error.retry_policy(),
-            if cause_field.is_some() {
-                zinder_client::RetryPolicy::ClientError
-            } else {
-                zinder_client::RetryPolicy::RefreshChainEpoch
-            },
-        );
-        assert_eq!(
-            error.compact_range_settled_tip(),
-            cause_field.is_none().then_some(expected),
-            "only a cause that kept the stream contract leaves a cutoff to keep by: {failure:?}"
-        );
-        match cause_field {
-            None => assert!(
-                matches!(
-                    **cause,
-                    zinder_client::IndexerError::ServiceUnavailable { .. }
-                ),
-                "{failure:?} cause {cause:?}"
-            ),
-            Some(field) => assert!(
-                matches!(**cause, zinder_client::IndexerError::MalformedResponse { field: reported, .. } if reported == field),
-                "{failure:?} cause {cause:?}"
-            ),
-        }
-        assert_eq!(
-            recorded(&mut requests),
-            [(1, 1_000, Some(EPOCH_ID)), (1_001, 2_000, Some(EPOCH_ID))],
-            "{failure:?}"
-        );
-    }
-
+async fn a_failure_before_the_header_carries_no_settled_tip() -> Result<()> {
     let (index, _requests) =
-        RangeEndpoint::spawn(false, Some((1, CallFailure::DropsBeforeHeader))).await?;
+        RangeEndpoint::spawn(true, Some((1, CallFailure::DropsBeforeHeader))).await?;
     let (delivered, error) = read_pinned_range(&index).await?;
     assert_eq!(delivered, Vec::<u32>::new());
     assert!(
@@ -1988,7 +1734,7 @@ async fn every_later_bounded_call_failure_reports_the_settled_tip() -> Result<()
             error,
             zinder_client::IndexerError::ServiceUnavailable { .. }
         ),
-        "the first call's failure before any block stays bare: {error:?}"
+        "a failure before any block stays bare: {error:?}"
     );
     assert_eq!(error.compact_range_settled_tip(), None);
     Ok(())
@@ -2020,69 +1766,25 @@ async fn read_pinned_range(
     }
 }
 
-/// A later bounded call that breaks the stream contract after sending a
-/// block yields no cutoff to keep blocks by.
-///
-/// The second call sends a matching header and a block from another fork at
-/// height 1,001, below the range's settled tip, then repeats that height.
-/// The repeat is a contract error carrying the range's settled tip for
-/// diagnostics, but keeping sent blocks through that tip would keep the
-/// wrong-fork block, so `compact_range_settled_tip` returns `None`.
-#[tokio::test]
-async fn a_contract_error_from_a_later_call_yields_no_cutoff_to_keep_by() -> Result<()> {
-    let (index, _requests) =
-        RangeEndpoint::spawn(false, Some((1_001, CallFailure::RepeatsWrongForkBlock))).await?;
-    let mut blocks = index
-        .compact_blocks_in_range(
-            BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(RANGE_END)),
-            Some(ChainEpochId::new(EPOCH_ID)),
-        )
-        .await?;
-    let mut sent = Vec::new();
-    let error = loop {
-        match futures_util::StreamExt::next(&mut blocks)
-            .await
-            .ok_or_eyre("the range ended without an error")?
-        {
-            Ok(block) => sent.push(block),
-            Err(error) => break error,
-        }
-    };
-    let wrong_fork = zinder_core::wire::decode_rpc_block_hash_hex(&wrong_fork_hash(1_001))?;
-    assert_eq!(sent.len(), 1_001);
-    assert!(
-        sent.iter()
-            .any(|block| block.height().value() == 1_001 && block.block_hash() == wrong_fork),
-        "the offending call sent a wrong-fork block below the settled tip"
-    );
-
-    let zinder_client::IndexerError::CompactRangeInterrupted { settled_tip, cause } = &error else {
-        return Err(eyre::eyre!("unexpected range end {error:?}"));
-    };
-    assert_eq!(settled_tip.height, BlockHeight::new(SETTLED_TIP));
-    assert!(
-        matches!(**cause, zinder_client::IndexerError::MalformedResponse { field, .. } if field == "compact_block.height"),
-        "unexpected cause {cause:?}"
-    );
-    assert_eq!(error.compact_range_settled_tip(), None);
-    assert_eq!(
-        error.retry_policy(),
-        zinder_client::RetryPolicy::ClientError
-    );
-    Ok(())
-}
-
 #[tokio::test]
 async fn compact_block_sync_discards_a_wrong_fork_block_below_settlement() -> Result<()> {
     let wrong_height = 1_001;
+    let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(RANGE_END));
+    let (healthy, _) = RangeEndpoint::spawn(true, None).await?;
+    let initial: Vec<SyncedCompactBlock> = healthy
+        .sync_compact_blocks(range, None)
+        .take(usize::try_from(wrong_height - 1)?)
+        .try_collect()
+        .await?;
+    let saved = initial.last().ok_or_eyre("missing saved block")?.checkpoint;
+
     let (index, mut requests) = RangeEndpoint::spawn(
-        false,
+        true,
         Some((wrong_height, CallFailure::RepeatsWrongForkBlock)),
     )
     .await?;
-    let range = BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(RANGE_END));
-    let mut applied = Vec::new();
-    let mut sync = index.sync_compact_blocks(range, None);
+    let mut applied: Vec<_> = initial.into_iter().map(|synced| synced.block).collect();
+    let mut sync = index.sync_compact_blocks(range, Some(saved));
     let error = loop {
         match sync.next().await.ok_or_eyre("missing contract error")? {
             Ok(synced) => applied.push(synced.block),
@@ -2105,11 +1807,6 @@ async fn compact_block_sync_discards_a_wrong_fork_block_below_settlement() -> Re
         eyre::bail!("unexpected sync error {error:?}");
     };
     assert_eq!(cause.compact_range_settled_tip(), None);
-    let IndexerError::CompactRangeInterrupted { settled_tip, cause } = *cause else {
-        eyre::bail!("missing nested interruption");
-    };
-    assert_eq!(settled_tip.height, BlockHeight::new(SETTLED_TIP));
-    assert!(wrong.height() < settled_tip.height);
     assert!(matches!(
         *cause,
         IndexerError::MalformedResponse {
@@ -2117,23 +1814,16 @@ async fn compact_block_sync_discards_a_wrong_fork_block_below_settlement() -> Re
             ..
         }
     ));
-    let last_good = wrong_height - 1;
-    assert_eq!(
-        rewind_to.block,
-        TestChain::default().block_id(last_good, EPOCH_ID)?
-    );
+    assert_eq!(*rewind_to, saved);
     applied.retain(|block| block.height() <= rewind_to.block.height);
-    assert_eq!(heights(&applied), (1..=last_good).collect::<Vec<_>>());
+    assert_eq!(heights(&applied), (1..wrong_height).collect::<Vec<_>>());
     assert!(sync.next().await.is_none());
     assert_eq!(
         recorded(&mut requests),
-        [
-            (1, 1_000, Some(EPOCH_ID)),
-            (wrong_height, 2_000, Some(EPOCH_ID))
-        ]
+        [(wrong_height, RANGE_END, Some(EPOCH_ID))]
     );
 
-    let (healthy, mut requests) = RangeEndpoint::spawn(false, None).await?;
+    let (healthy, mut requests) = RangeEndpoint::spawn(true, None).await?;
     let resumed: Vec<_> = healthy
         .sync_compact_blocks(range, Some(*rewind_to))
         .try_collect()
@@ -2149,10 +1839,7 @@ async fn compact_block_sync_discards_a_wrong_fork_block_below_settlement() -> Re
     );
     assert_eq!(
         recorded(&mut requests),
-        [
-            (wrong_height, 2_000, Some(EPOCH_ID)),
-            (2_001, RANGE_END, Some(EPOCH_ID))
-        ]
+        [(wrong_height, RANGE_END, Some(EPOCH_ID))]
     );
     Ok(())
 }

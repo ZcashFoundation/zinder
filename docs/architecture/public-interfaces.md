@@ -176,7 +176,7 @@ listener's address source.
   `WalletProjectionReader`. Their signatures name no storage engine, they fail
   with `StorageReadError`, and each implementation keeps blocking storage work
   off the async runtime. A method answers one serving question, so a request
-  that needs several lookups makes one read. The compact-blocks mode, whose
+  that needs several lookups makes one read. Light-wallet mode, whose
   generation lifecycle is `RocksDB` code, reads its range chunks through
   `CanonicalReader`, driving each read with `read_on_blocking_thread` on the
   blocking thread that holds the generation.

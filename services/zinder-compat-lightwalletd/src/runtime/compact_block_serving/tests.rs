@@ -39,20 +39,17 @@ use zinder_store::{
     RocksDbCanonicalBuilder, RocksDbCanonicalStore, RocksDbResourceBudget,
 };
 
-use crate::{CanonicalReaderSlot, CompactBlocksGrpcAdapter};
+use crate::{
+    CanonicalReaderSlot, LightwalletdGrpcAdapter, NodeBackedLightWallet,
+    canonical_reader_slot::light_wallet_adapter_for_test,
+};
 
 use super::{
     CompactBlockPublisher, CompactBlockServingConfig, CompactBlockServingError,
     CompactServingReadiness, transport_failure_cause,
 };
 
-fn assert_unimplemented<T>(result: Result<T, tonic::Status>) {
-    assert!(result.is_err());
-    let Some(status) = result.err() else {
-        return;
-    };
-    assert_eq!(status.code(), Code::Unimplemented);
-}
+type TestLightWalletAdapter = LightwalletdGrpcAdapter<NodeBackedLightWallet>;
 
 impl CompactBlockPublisher {
     async fn refresh(&mut self) {
@@ -349,51 +346,15 @@ fn lifecycle_store(
 #[test]
 fn readiness_follows_the_published_generation_and_shutdown_is_irreversible() {
     let runtime = Readiness::default();
-    let readiness = CompactServingReadiness::new(runtime.clone());
+    let readiness = CompactServingReadiness::for_light_wallet(runtime.clone());
     assert!(!runtime.report().is_ready);
     readiness.publish_storage(ReadinessState::ready(Some(10)));
     let report = runtime.report();
     assert!(report.is_ready);
-    assert_eq!(
-        report.degraded,
-        [] as [zinder_runtime::ReadinessDependency; 0]
-    );
     readiness.publish_shutting_down();
     assert_eq!(runtime.report().cause, ReadinessCause::ShuttingDown);
     readiness.publish_storage(ReadinessState::ready(Some(11)));
     assert_eq!(runtime.report().cause, ReadinessCause::ShuttingDown);
-}
-
-#[tokio::test]
-async fn compact_blocks_admit_a_matching_fence_without_light_wallet_schedule_attestation()
--> Result<(), Box<dyn std::error::Error>> {
-    let temporary = tempfile::tempdir()?;
-    let config =
-        compact_serving_config(&temporary, Duration::from_millis(1), Duration::from_secs(5))?;
-    let (primary, _) = lifecycle_store(&config.canonical_primary_path, &lifecycle_activations())?;
-    let control = MutableCanonicalControl::new(CanonicalWriterStatusResponse {
-        network_upgrade_schedule: None,
-        ..lifecycle_writer_status(&primary)
-    });
-    let (endpoint, shutdown, server) = serve_control(&control).await?;
-    let readiness = CompactServingReadiness::new(Readiness::default());
-    let (mut publisher, slot) =
-        CompactBlockPublisher::bootstrap(config, readiness.clone(), &endpoint, None).await?;
-    assert!(readiness.runtime().report().is_ready);
-    let active = slot.capture();
-    let mut status = lifecycle_writer_status(&primary);
-    status
-        .network_upgrade_schedule
-        .as_mut()
-        .ok_or("missing writer schedule")?
-        .revision += 1;
-    control.set_writer_status(status);
-    publisher.refresh().await;
-    assert!(readiness.runtime().report().is_ready);
-    assert!(Arc::ptr_eq(&active, &slot.capture()));
-    let _ = shutdown.send(());
-    server.await??;
-    Ok(())
 }
 
 #[tokio::test]
@@ -469,7 +430,7 @@ async fn bootstrap_rejects_a_writer_fence_with_a_different_visible_block_count()
 
     let outcome = CompactBlockPublisher::bootstrap(
         config,
-        CompactServingReadiness::new(Readiness::default()),
+        CompactServingReadiness::for_light_wallet(Readiness::default()),
         &endpoint,
         None,
     )
@@ -526,7 +487,7 @@ async fn bootstrap_adopts_the_schedule_from_ready_publication()
     let bootstrap = tokio::spawn(async move {
         CompactBlockPublisher::bootstrap(
             config,
-            CompactServingReadiness::new(Readiness::default()),
+            CompactServingReadiness::for_light_wallet(Readiness::default()),
             &endpoint,
             None,
         )
@@ -540,7 +501,7 @@ async fn bootstrap_adopts_the_schedule_from_ready_publication()
         reader.secondary().network_upgrade_activations(),
         Some(&activations)
     );
-    let lightd_info_response = CompactBlocksGrpcAdapter::new(slot.clone())
+    let lightd_info_response = light_wallet_adapter_for_test(slot.clone())?
         .get_lightd_info(Request::new(lightwalletd::Empty {}))
         .await?
         .into_inner();
@@ -593,7 +554,7 @@ async fn a_writer_that_never_answers_its_status_reaches_the_staleness_ceiling()
     };
     let (mut publisher, _slot) = CompactBlockPublisher::bootstrap(
         config,
-        CompactServingReadiness::new(readiness.clone()),
+        CompactServingReadiness::for_light_wallet(readiness.clone()),
         &endpoint,
         None,
     )
@@ -659,7 +620,7 @@ async fn generations_open_on_one_block_cache() -> Result<(), Box<dyn std::error:
                 .await
         }
     });
-    let serving_readiness = CompactServingReadiness::new(Readiness::default());
+    let serving_readiness = CompactServingReadiness::for_light_wallet(Readiness::default());
     let budget = RocksDbResourceBudget::for_local_tests();
     let config = CompactBlockServingConfig {
         canonical_primary_path: temporary.path().join("canonical-primary"),
@@ -804,7 +765,7 @@ async fn publisher_exports_live_sst_size_for_active_generation_without_per_file_
                 .await
         }
     });
-    let serving_readiness = CompactServingReadiness::new(Readiness::default());
+    let serving_readiness = CompactServingReadiness::for_light_wallet(Readiness::default());
     let budget = RocksDbResourceBudget::for_local_tests();
     let config = CompactBlockServingConfig {
         canonical_primary_path: primary_path.clone(),
@@ -947,7 +908,7 @@ async fn publisher_lifecycle_replaces_and_preserves_readiness_while_leased()
 
     let staleness_ceiling = Duration::from_mins(1);
     let readiness = Readiness::default();
-    let serving_readiness = CompactServingReadiness::new(readiness.clone());
+    let serving_readiness = CompactServingReadiness::for_light_wallet(readiness.clone());
     let config = CompactBlockServingConfig {
         canonical_primary_path: temporary.path().join("canonical-primary"),
         canonical_secondary_root: temporary.path().join("canonical-secondaries"),
@@ -1120,7 +1081,7 @@ async fn publisher_refuses_at_once_while_the_writer_reports_store_damage()
     let readiness = Readiness::default();
     let (mut publisher, slot) = CompactBlockPublisher::bootstrap(
         compact_serving_config(&temporary, Duration::from_millis(1), Duration::from_mins(1))?,
-        CompactServingReadiness::new(readiness.clone()),
+        CompactServingReadiness::for_light_wallet(readiness.clone()),
         &endpoint,
         None,
     )
@@ -1176,7 +1137,7 @@ async fn damage_reported_while_a_candidate_trails_survives_a_later_outage()
     let readiness = Readiness::default();
     let (mut publisher, slot) = CompactBlockPublisher::bootstrap(
         compact_serving_config(&temporary, Duration::from_millis(1), Duration::from_mins(1))?,
-        CompactServingReadiness::new(readiness.clone()),
+        CompactServingReadiness::for_light_wallet(readiness.clone()),
         &endpoint,
         None,
     )
@@ -1237,7 +1198,7 @@ async fn the_staleness_ceiling_holds_with_a_longer_catch_up_interval()
     let readiness = Readiness::default();
     let (publisher, slot) = CompactBlockPublisher::bootstrap(
         compact_serving_config(&temporary, Duration::from_hours(1), staleness_ceiling)?,
-        CompactServingReadiness::new(readiness.clone()),
+        CompactServingReadiness::for_light_wallet(readiness.clone()),
         &endpoint,
         None,
     )
@@ -1385,7 +1346,7 @@ async fn assert_stalled_read_expires_at(
     let config = compact_serving_config(&temporary, Duration::from_secs(1), staleness_ceiling)?;
     let (publisher, slot) = CompactBlockPublisher::bootstrap(
         config,
-        CompactServingReadiness::new(readiness.clone()),
+        CompactServingReadiness::for_light_wallet(readiness.clone()),
         &endpoint,
         None,
     )
@@ -1435,7 +1396,7 @@ async fn a_publisher_that_starts_after_the_staleness_ceiling_ends_admission_at_o
     let readiness = Readiness::default();
     let (publisher, slot) = CompactBlockPublisher::bootstrap(
         compact_serving_config(&temporary, Duration::from_hours(1), staleness_ceiling)?,
-        CompactServingReadiness::new(readiness.clone()),
+        CompactServingReadiness::for_light_wallet(readiness.clone()),
         &endpoint,
         None,
     )
@@ -1488,7 +1449,7 @@ async fn an_answering_writer_keeps_admission_past_the_staleness_ceiling()
     let readiness = Readiness::default();
     let (publisher, slot) = CompactBlockPublisher::bootstrap(
         compact_serving_config(&temporary, Duration::from_hours(1), staleness_ceiling)?,
-        CompactServingReadiness::new(readiness.clone()),
+        CompactServingReadiness::for_light_wallet(readiness.clone()),
         &endpoint,
         None,
     )
@@ -1609,7 +1570,7 @@ async fn publisher_refuses_a_writer_with_an_unconfirmed_tip()
         }
     });
     let readiness = Readiness::default();
-    let serving_readiness = CompactServingReadiness::new(readiness.clone());
+    let serving_readiness = CompactServingReadiness::for_light_wallet(readiness.clone());
     let config = CompactBlockServingConfig {
         canonical_primary_path: temporary.path().join("canonical-primary"),
         canonical_secondary_root: temporary.path().join("canonical-secondaries"),
@@ -1715,7 +1676,7 @@ async fn publisher_refuses_a_parked_writer_with_the_typed_halt()
     });
 
     let readiness = Readiness::default();
-    let serving_readiness = CompactServingReadiness::new(readiness.clone());
+    let serving_readiness = CompactServingReadiness::for_light_wallet(readiness.clone());
     let config = CompactBlockServingConfig {
         canonical_primary_path: temporary.path().join("canonical-primary"),
         canonical_secondary_root: temporary.path().join("canonical-secondaries"),
@@ -1795,7 +1756,7 @@ async fn rotation_attested_by_a_parked_writer_refuses_with_the_halt()
         }
     });
     let readiness = Readiness::default();
-    let serving_readiness = CompactServingReadiness::new(readiness.clone());
+    let serving_readiness = CompactServingReadiness::for_light_wallet(readiness.clone());
     let config = CompactBlockServingConfig {
         canonical_primary_path: temporary.path().join("canonical-primary"),
         canonical_secondary_root: temporary.path().join("canonical-secondaries"),
@@ -1928,7 +1889,7 @@ async fn publisher_keeps_refreshing_after_the_chain_crosses_a_later_admitted_act
                 .await
         }
     });
-    let serving_readiness = CompactServingReadiness::new(Readiness::default());
+    let serving_readiness = CompactServingReadiness::for_light_wallet(Readiness::default());
     let config = CompactBlockServingConfig {
         canonical_primary_path: temporary.path().join("canonical-primary"),
         canonical_secondary_root: temporary.path().join("canonical-secondaries"),
@@ -1944,7 +1905,7 @@ async fn publisher_keeps_refreshing_after_the_chain_crosses_a_later_admitted_act
     };
     let (mut publisher, slot) =
         CompactBlockPublisher::bootstrap(config, serving_readiness, &endpoint, None).await?;
-    let adapter = CompactBlocksGrpcAdapter::new(slot.clone());
+    let adapter = light_wallet_adapter_for_test(slot.clone())?;
     let startup = adapter
         .get_lightd_info(Request::new(lightwalletd::Empty::default()))
         .await?
@@ -2030,14 +1991,14 @@ fn transport_outage_uses_stale_grace_then_fails_closed() {
 }
 
 /// A canonical writer with more than one chunk of blocks, served through
-/// the compact-blocks publisher and adapter.
+/// the light-wallet publisher and adapter.
 struct LongRangeHarness {
     writer: zinder_testkit::CanonicalWriterFixture,
     control: MutableCanonicalControl,
     readiness: Readiness,
     publisher: CompactBlockPublisher,
     slot: CanonicalReaderSlot,
-    adapter: CompactBlocksGrpcAdapter,
+    adapter: TestLightWalletAdapter,
     shutdown: oneshot::Sender<()>,
     server: tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
     _secondaries: tempfile::TempDir,
@@ -2047,8 +2008,11 @@ impl LongRangeHarness {
     async fn start(
         baseline: &zinder_testkit::CanonicalBaseline<'_>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::start_with_readiness(baseline, CompactServingReadiness::new(Readiness::default()))
-            .await
+        Self::start_with_readiness(
+            baseline,
+            CompactServingReadiness::for_light_wallet(Readiness::default()),
+        )
+        .await
     }
 
     async fn start_with_readiness(
@@ -2090,7 +2054,7 @@ impl LongRangeHarness {
         };
         let (publisher, slot) =
             CompactBlockPublisher::bootstrap(config, serving_readiness, &endpoint, None).await?;
-        let adapter = CompactBlocksGrpcAdapter::new(slot.clone());
+        let adapter = light_wallet_adapter_for_test(slot.clone())?;
         Ok(Self {
             writer,
             control,
@@ -2739,7 +2703,7 @@ async fn block_range_streams_past_the_limit_are_refused_until_a_slot_returns()
 
 /// Returns a clone of `adapter` that shares its block-range slots but
 /// waits only briefly for one, so a test can observe a refusal quickly.
-fn impatient_clone(adapter: &CompactBlocksGrpcAdapter) -> CompactBlocksGrpcAdapter {
+fn impatient_clone(adapter: &TestLightWalletAdapter) -> TestLightWalletAdapter {
     adapter
         .clone()
         .with_block_range_admission_wait(Duration::from_millis(50))
@@ -2850,7 +2814,7 @@ async fn call_unary_block_methods_while_the_blocking_pool_is_held()
     let tip_hash =
         zinder_core::wire::encode_internal_block_hash(reader.chain_epoch().visible_tip_hash)
             .to_vec();
-    let adapter = adapter_serving(&reader);
+    let adapter = adapter_serving(&reader)?;
 
     let (gate_held, gate_held_receiver) = oneshot::channel();
     let (release_gate, gate) = oneshot::channel::<()>();
@@ -2936,9 +2900,9 @@ async fn get_block_range_outside_retained_history_keeps_lightwalletd_codes()
         zinder_testkit::WalletServingStoreFixture::from_chain(&chain, activations.as_ref())?;
     let (canonical, wallet) = fixture.take_readers()?;
     drop(wallet);
-    let adapter = CompactBlocksGrpcAdapter::new(CanonicalReaderSlot::new(Arc::new(
+    let adapter = light_wallet_adapter_for_test(CanonicalReaderSlot::new(Arc::new(
         RocksDbCanonicalReader::new(canonical)?,
-    )));
+    )))?;
 
     let cases = [
         ("start above visible tip", 4_u64, 5_u64, Code::OutOfRange),
@@ -3001,7 +2965,7 @@ async fn a_failed_first_read_records_no_convert_stage() -> Result<(), Box<dyn st
     let metrics_handle = metrics_recorder.handle();
     let _recorder_guard = metrics::set_default_local_recorder(&metrics_recorder);
     let (reader, _fixture) = large_block_reader(&large_block_chain(None)?)?;
-    let adapter = adapter_serving(&reader);
+    let adapter = adapter_serving(&reader)?;
 
     let outcome = range_parity_blocks(&adapter, 0, 1, Vec::new()).await;
     assert!(outcome.is_err(), "unretained height 0 must fail the read");
@@ -3054,7 +3018,7 @@ fn range_parity_sapling(height: u32, index: u64) -> zinder_core::CompactTransact
 /// The default shielded selection empties the transparent-only ones, so
 /// the served range exercises transaction omission and position
 /// preservation.
-fn range_parity_adapter() -> Result<CompactBlocksGrpcAdapter, Box<dyn std::error::Error>> {
+fn range_parity_adapter() -> Result<TestLightWalletAdapter, Box<dyn std::error::Error>> {
     let mut chain =
         zinder_testkit::ChainFixture::new(Network::ZcashRegtest).extend_blocks(RANGE_PARITY_TIP);
     let transactions_by_height = [
@@ -3117,13 +3081,13 @@ fn range_parity_adapter() -> Result<CompactBlocksGrpcAdapter, Box<dyn std::error
         zinder_testkit::WalletServingStoreFixture::from_chain(&chain, activations.as_ref())?;
     let (canonical, wallet) = fixture.take_readers()?;
     drop(wallet);
-    Ok(CompactBlocksGrpcAdapter::new(CanonicalReaderSlot::new(
+    Ok(light_wallet_adapter_for_test(CanonicalReaderSlot::new(
         Arc::new(RocksDbCanonicalReader::new(canonical)?),
-    )))
+    ))?)
 }
 
 async fn range_parity_blocks(
-    adapter: &CompactBlocksGrpcAdapter,
+    adapter: &TestLightWalletAdapter,
     start_height: u64,
     end_height: u64,
     pool_types: Vec<i32>,
@@ -3268,8 +3232,10 @@ fn large_block_reader(
     Ok((Arc::new(RocksDbCanonicalReader::new(canonical)?), fixture))
 }
 
-fn adapter_serving(reader: &Arc<RocksDbCanonicalReader>) -> CompactBlocksGrpcAdapter {
-    CompactBlocksGrpcAdapter::new(CanonicalReaderSlot::new(Arc::clone(reader)))
+fn adapter_serving(
+    reader: &Arc<RocksDbCanonicalReader>,
+) -> Result<TestLightWalletAdapter, zinder_source::SourceError> {
+    light_wallet_adapter_for_test(CanonicalReaderSlot::new(Arc::clone(reader)))
 }
 
 /// Returns how many blocks of `1..=LARGE_BLOCK_TIP` one chunk read of
@@ -3317,7 +3283,7 @@ async fn get_block_range_sends_large_blocks_in_byte_capped_chunks()
         stored_bytes > 2 * crate::BLOCK_RANGE_CHUNK_MAX_BYTES,
         "the range must span more than two chunks: {stored_bytes} bytes"
     );
-    let adapter = adapter_serving(&reader);
+    let adapter = adapter_serving(&reader)?;
 
     let mut one_block_reads = Vec::new();
     for height in 1..=u64::from(LARGE_BLOCK_TIP) {
@@ -3382,7 +3348,7 @@ async fn a_stalled_stream_of_one_block_chunks_holds_two_chunks()
         crate::BLOCK_RANGE_FIRST_CHUNK_MAX_BYTES,
     )?;
     assert_eq!(first_chunk.len(), 1, "each chunk must keep one block");
-    let adapter = adapter_serving(&reader);
+    let adapter = adapter_serving(&reader)?;
     let chunk_reads = || block_range_stage_samples(&metrics_handle.render(), "read").unwrap_or(0);
 
     let mut stream = adapter
@@ -3416,7 +3382,7 @@ async fn a_stalled_stream_of_one_block_chunks_holds_two_chunks()
     Ok(())
 }
 
-/// A compact-blocks adapter served on a local listener, and a generated
+/// A light-wallet adapter served on a local listener, and a generated
 /// client connected to it.
 struct ServedAdapter {
     client: CompactTxStreamerClient<tonic::transport::Channel>,
@@ -3425,7 +3391,7 @@ struct ServedAdapter {
 }
 
 impl ServedAdapter {
-    async fn start(adapter: CompactBlocksGrpcAdapter) -> Result<Self, Box<dyn std::error::Error>> {
+    async fn start(adapter: TestLightWalletAdapter) -> Result<Self, Box<dyn std::error::Error>> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let endpoint = format!("http://{}", listener.local_addr()?);
         let (shutdown, shutdown_receiver) = oneshot::channel();
@@ -3474,7 +3440,7 @@ async fn serve_a_chain_with_an_unconvertible_block(
     )?;
     let (reader, fixture) = large_block_reader(&chain)?;
     Ok((
-        ServedAdapter::start(adapter_serving(&reader)).await?,
+        ServedAdapter::start(adapter_serving(&reader)?).await?,
         fixture,
     ))
 }
@@ -3610,9 +3576,9 @@ async fn request_a_block_by_hash_ahead_of_a_gate() -> Result<(), Box<dyn std::er
     let mut fixture = zinder_testkit::WalletServingStoreFixture::from_chain(&chain, &activations)?;
     let (canonical, wallet) = fixture.take_readers()?;
     drop(wallet);
-    let adapter = CompactBlocksGrpcAdapter::new(CanonicalReaderSlot::new(Arc::new(
+    let adapter = light_wallet_adapter_for_test(CanonicalReaderSlot::new(Arc::new(
         RocksDbCanonicalReader::new(canonical)?,
-    )));
+    )))?;
     let by_height = adapter
         .get_block(Request::new(lightwalletd::BlockId {
             height: 2,
@@ -3798,7 +3764,7 @@ async fn get_block_range_times_each_chunk_stage() -> Result<(), Box<dyn std::err
     let (reader, _fixture) = large_block_reader(&large_block_chain(None)?)?;
     let first_chunk_end = first_chunk_blocks(&reader)?;
     let later_chunk_blocks = chunk_blocks(&reader, crate::BLOCK_RANGE_CHUNK_MAX_BYTES)?;
-    let adapter = adapter_serving(&reader);
+    let adapter = adapter_serving(&reader)?;
 
     let blocks = range_parity_blocks(&adapter, 1, u64::from(LARGE_BLOCK_TIP), Vec::new()).await?;
     assert_linked_from_genesis(&blocks, LARGE_BLOCK_TIP);
@@ -3836,7 +3802,7 @@ async fn the_byte_capped_first_chunk_edge_keeps_the_hash_link()
         "the first chunk must stop well inside the range"
     );
     let original_tip = range_parity_blocks(
-        &adapter_serving(&reader),
+        &adapter_serving(&reader)?,
         u64::from(LARGE_BLOCK_TIP),
         u64::from(LARGE_BLOCK_TIP),
         Vec::new(),
@@ -3850,7 +3816,7 @@ async fn the_byte_capped_first_chunk_edge_keeps_the_hash_link()
         let (replacement, _replacement_fixture) =
             large_block_reader(&large_block_chain(Some(fork_height))?)?;
         let slot = CanonicalReaderSlot::new(Arc::clone(&reader));
-        let adapter = CompactBlocksGrpcAdapter::new(slot.clone());
+        let adapter = light_wallet_adapter_for_test(slot.clone())?;
         let mut stream = adapter
             .get_block_range(Request::new(block_range(1, LARGE_BLOCK_TIP)))
             .await?
@@ -3906,7 +3872,7 @@ async fn a_descending_range_below_retained_history_sends_every_retained_height_f
         "the first chunk must keep the tip alone"
     );
 
-    let mut stream = adapter_serving(&reader)
+    let mut stream = adapter_serving(&reader)?
         .get_block_range(Request::new(block_range(TIP_HEIGHT, 0)))
         .await?
         .into_inner();
@@ -3949,7 +3915,7 @@ async fn get_block_range_checks_the_first_1000_heights_before_the_stream()
 -> Result<(), Box<dyn std::error::Error>> {
     const TIP_HEIGHT: u32 = 20;
     let (reader, _fixture) = large_block_reader(&chain_with_a_large_tip(TIP_HEIGHT)?)?;
-    match adapter_serving(&reader)
+    match adapter_serving(&reader)?
         .get_block_range(Request::new(block_range(TIP_HEIGHT, 0)))
         .await
     {
@@ -4122,9 +4088,9 @@ async fn identity_responses_follow_the_documented_contract()
         .block_header_at(tip.height)?
         .ok_or("the fixture tip must have a header")?
         .block_time;
-    let adapter = CompactBlocksGrpcAdapter::new(CanonicalReaderSlot::new(Arc::new(
+    let adapter = light_wallet_adapter_for_test(CanonicalReaderSlot::new(Arc::new(
         RocksDbCanonicalReader::new(canonical)?,
-    )));
+    )))?;
 
     let info = adapter
         .get_lightd_info(Request::new(lightwalletd::Empty::default()))
@@ -4138,7 +4104,7 @@ async fn identity_responses_follow_the_documented_contract()
     let expected = lightwalletd::LightdInfo {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         vendor: "Zinder".to_owned(),
-        taddr_support: false,
+        taddr_support: true,
         chain_name: "test".to_owned(),
         sapling_activation_height: 1,
         consensus_branch_id: nu6_2_branch_id,
@@ -4199,7 +4165,7 @@ async fn tip_calls_refuse_a_stale_tip_unless_the_limit_is_disabled()
         zinder_testkit::ChainFixture::new(zinder_core::Network::ZcashRegtest).extend_blocks(4);
     let (reader, _fixture) = large_block_reader(&chain)?;
     // The fixture's blocks are months old.
-    let limited = adapter_serving(&reader)
+    let limited = adapter_serving(&reader)?
         .with_stale_tip_limit(crate::StaleTipLimit::after(Duration::from_mins(25)));
     let latest = limited
         .get_latest_block(Request::new(lightwalletd::ChainSpec::default()))
@@ -4218,7 +4184,7 @@ async fn tip_calls_refuse_a_stale_tip_unless_the_limit_is_disabled()
 
     // The writer's node reports the served tip: the chain is only quiet.
     let node_tip_witness = crate::NodeTipWitness::default();
-    let vouched = adapter_serving(&reader)
+    let vouched = adapter_serving(&reader)?
         .with_stale_tip_limit(crate::StaleTipLimit::after(Duration::from_mins(25)))
         .with_node_tip_witness(node_tip_witness.clone());
     node_tip_witness.observe(Some(BlockHeight::new(4)));
@@ -4230,7 +4196,7 @@ async fn tip_calls_refuse_a_stale_tip_unless_the_limit_is_disabled()
         .await?;
     // The writer is behind a node that has a newer block.
     let behind_witness = crate::NodeTipWitness::default();
-    let behind = adapter_serving(&reader)
+    let behind = adapter_serving(&reader)?
         .with_stale_tip_limit(crate::StaleTipLimit::after(Duration::from_mins(25)))
         .with_node_tip_witness(behind_witness.clone());
     behind_witness.observe(Some(BlockHeight::new(9)));
@@ -4244,7 +4210,7 @@ async fn tip_calls_refuse_a_stale_tip_unless_the_limit_is_disabled()
     );
     // The node has been unreachable since the witness started.
     let unreachable_witness = crate::NodeTipWitness::default();
-    let unreachable = adapter_serving(&reader)
+    let unreachable = adapter_serving(&reader)?
         .with_stale_tip_limit(crate::StaleTipLimit::after(Duration::from_mins(25)))
         .with_node_tip_witness(unreachable_witness.clone());
     unreachable_witness.observe(None);
@@ -4257,232 +4223,13 @@ async fn tip_calls_refuse_a_stale_tip_unless_the_limit_is_disabled()
         Some(Code::Unavailable)
     );
 
-    let unlimited = adapter_serving(&reader).with_stale_tip_limit(crate::StaleTipLimit::DISABLED);
+    let unlimited = adapter_serving(&reader)?.with_stale_tip_limit(crate::StaleTipLimit::DISABLED);
     unlimited
         .get_latest_block(Request::new(lightwalletd::ChainSpec::default()))
         .await?;
     unlimited
         .get_lightd_info(Request::new(lightwalletd::Empty::default()))
         .await?;
-    Ok(())
-}
-
-#[tokio::test]
-#[allow(
-    clippy::too_many_lines,
-    reason = "The fixture contract test keeps the supported and explicitly rejected RPC surface auditable together."
-)]
-async fn fixture_adapter_serves_four_methods_and_rejects_the_rest()
--> Result<(), Box<dyn std::error::Error>> {
-    let chain =
-        zinder_testkit::ChainFixture::new(zinder_core::Network::ZcashRegtest).extend_blocks(4);
-    let activations = Arc::new(zinder_testkit::sample_regtest_upgrade_activations());
-    let mut fixture =
-        zinder_testkit::WalletServingStoreFixture::from_chain(&chain, activations.as_ref())?;
-    let (canonical, wallet) = fixture.take_readers()?;
-    drop(wallet);
-    let expected_tip = canonical.event_fence().visible_tip();
-    let expected_block = canonical
-        .compact_block_at(BlockHeight::new(2))?
-        .ok_or("fixture block missing")?;
-    let adapter = CompactBlocksGrpcAdapter::new(CanonicalReaderSlot::new(Arc::new(
-        RocksDbCanonicalReader::new(canonical)?,
-    )));
-
-    let info = adapter
-        .get_lightd_info(Request::new(lightwalletd::Empty::default()))
-        .await?
-        .into_inner();
-    assert!(!info.taddr_support);
-    assert_eq!(info.block_height, u64::from(expected_tip.height.value()));
-
-    let latest = adapter
-        .get_latest_block(Request::new(lightwalletd::ChainSpec::default()))
-        .await?
-        .into_inner();
-    assert_eq!(latest.height, u64::from(expected_tip.height.value()));
-
-    let block = adapter
-        .get_block(Request::new(lightwalletd::BlockId {
-            height: 2,
-            hash: Vec::new(),
-        }))
-        .await?
-        .into_inner();
-    assert_eq!(block.height, u64::from(expected_block.height().value()));
-    assert_eq!(
-        block.hash,
-        zinder_core::wire::encode_internal_block_hash(expected_block.block_hash()).to_vec()
-    );
-    assert_eq!(
-        block.prev_hash,
-        zinder_core::wire::encode_internal_block_hash(expected_block.previous_block_hash())
-            .to_vec()
-    );
-    assert_eq!(block.vtx.len(), expected_block.transactions().len());
-
-    let transparent = adapter
-        .get_block_range(Request::new(lightwalletd::BlockRange {
-            start: Some(lightwalletd::BlockId {
-                height: 2,
-                hash: Vec::new(),
-            }),
-            end: Some(lightwalletd::BlockId {
-                height: 2,
-                hash: Vec::new(),
-            }),
-            pool_types: vec![lightwalletd::PoolType::Transparent as i32],
-        }))
-        .await?
-        .into_inner()
-        .next()
-        .await
-        .ok_or("transparent range returned no block")??;
-    assert!(transparent.vtx.iter().all(|transaction| {
-        transaction.spends.is_empty()
-            && transaction.outputs.is_empty()
-            && transaction.actions.is_empty()
-            && transaction.ironwood_actions.is_empty()
-    }));
-
-    let mut stream = adapter
-        .get_block_range(Request::new(lightwalletd::BlockRange {
-            start: Some(lightwalletd::BlockId {
-                height: 4,
-                hash: Vec::new(),
-            }),
-            end: Some(lightwalletd::BlockId {
-                height: 1,
-                hash: Vec::new(),
-            }),
-            pool_types: Vec::new(),
-        }))
-        .await?
-        .into_inner();
-    let mut heights = Vec::new();
-    while let Some(block) = stream.next().await {
-        heights.push(block?.height);
-    }
-    assert_eq!(heights, vec![4, 3, 2, 1]);
-
-    assert_unimplemented(
-        adapter
-            .get_block_nullifiers(Request::new(lightwalletd::BlockId::default()))
-            .await,
-    );
-    assert_unimplemented(
-        adapter
-            .get_block_range_nullifiers(Request::new(lightwalletd::BlockRange::default()))
-            .await,
-    );
-    assert_unimplemented(
-        adapter
-            .get_transaction(Request::new(lightwalletd::TxFilter::default()))
-            .await,
-    );
-    assert_unimplemented(
-        adapter
-            .send_transaction(Request::new(lightwalletd::RawTransaction::default()))
-            .await,
-    );
-    assert_unimplemented(
-        adapter
-            .get_taddress_balance(Request::new(lightwalletd::AddressList::default()))
-            .await,
-    );
-    assert_unimplemented(
-        adapter
-            .get_taddress_txids(Request::new(
-                lightwalletd::TransparentAddressBlockFilter::default(),
-            ))
-            .await,
-    );
-    assert_unimplemented(
-        adapter
-            .get_taddress_transactions(Request::new(
-                lightwalletd::TransparentAddressBlockFilter::default(),
-            ))
-            .await,
-    );
-    assert_unimplemented(
-        adapter
-            .get_mempool_tx(Request::new(lightwalletd::GetMempoolTxRequest::default()))
-            .await,
-    );
-    assert_unimplemented(
-        adapter
-            .get_mempool_stream(Request::new(lightwalletd::Empty::default()))
-            .await,
-    );
-    assert_unimplemented(
-        adapter
-            .get_latest_tree_state(Request::new(lightwalletd::Empty::default()))
-            .await,
-    );
-    assert_unimplemented(
-        adapter
-            .get_tree_state(Request::new(lightwalletd::BlockId::default()))
-            .await,
-    );
-    assert_unimplemented(
-        adapter
-            .get_subtree_roots(Request::new(lightwalletd::GetSubtreeRootsArg::default()))
-            .await,
-    );
-    assert_unimplemented(
-        adapter
-            .get_address_utxos(Request::new(lightwalletd::GetAddressUtxosArg::default()))
-            .await,
-    );
-    assert_unimplemented(
-        adapter
-            .get_address_utxos_stream(Request::new(lightwalletd::GetAddressUtxosArg::default()))
-            .await,
-    );
-    let ping_status = adapter
-        .ping(Request::new(lightwalletd::Duration::default()))
-        .await
-        .err()
-        .map(|status| status.code());
-    assert_eq!(ping_status, Some(Code::FailedPrecondition));
-    Ok(())
-}
-
-#[tokio::test]
-async fn generated_client_rejects_client_streaming_rpc() -> Result<(), Box<dyn std::error::Error>> {
-    let chain =
-        zinder_testkit::ChainFixture::new(zinder_core::Network::ZcashRegtest).extend_blocks(4);
-    let activations = Arc::new(zinder_testkit::sample_regtest_upgrade_activations());
-    let mut fixture =
-        zinder_testkit::WalletServingStoreFixture::from_chain(&chain, activations.as_ref())?;
-    let (canonical, wallet) = fixture.take_readers()?;
-    drop(wallet);
-    let adapter = CompactBlocksGrpcAdapter::new(CanonicalReaderSlot::new(Arc::new(
-        RocksDbCanonicalReader::new(canonical)?,
-    )));
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let endpoint = format!("http://{}", listener.local_addr()?);
-    let (shutdown_sender, shutdown_receiver) = oneshot::channel();
-    let server = tokio::spawn(async move {
-        Server::builder()
-            .add_service(compact_tx_streamer_server::CompactTxStreamerServer::new(
-                adapter,
-            ))
-            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
-                let _ = shutdown_receiver.await;
-            })
-            .await
-    });
-
-    let mut client = CompactTxStreamerClient::connect(endpoint).await?;
-    let error = client
-        .get_taddress_balance_stream(tokio_stream::iter(vec![lightwalletd::Address::default()]))
-        .await
-        .err()
-        .ok_or("client-streaming RPC unexpectedly succeeded")?;
-    assert_eq!(error.code(), Code::Unimplemented);
-    let _ = shutdown_sender.send(());
-    server.await??;
     Ok(())
 }
 
@@ -4496,9 +4243,9 @@ async fn served_block_ranges_refuse_a_pool_type_flood_before_decoding()
         zinder_testkit::WalletServingStoreFixture::from_chain(&chain, activations.as_ref())?;
     let (canonical, wallet) = fixture.take_readers()?;
     drop(wallet);
-    let adapter = CompactBlocksGrpcAdapter::new(CanonicalReaderSlot::new(Arc::new(
+    let adapter = light_wallet_adapter_for_test(CanonicalReaderSlot::new(Arc::new(
         RocksDbCanonicalReader::new(canonical)?,
-    )));
+    )))?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = format!("http://{}", listener.local_addr()?);
     let (shutdown_sender, shutdown_receiver) = oneshot::channel();
@@ -4573,13 +4320,13 @@ async fn compact_blocks_listener_health_follows_readyz_through_readiness_and_shu
     let (canonical, wallet) = fixture.take_readers()?;
     drop(wallet);
     let readiness = Readiness::default();
-    let serving_readiness = CompactServingReadiness::new(readiness.clone());
+    let serving_readiness = CompactServingReadiness::for_light_wallet(readiness.clone());
     let runtime =
         zinder_runtime::SupervisedRuntime::new(zinder_runtime::RuntimeService::CompatLightwalletd);
     let router = runtime.public_grpc_router(
-        CompactBlocksGrpcAdapter::new(CanonicalReaderSlot::new(Arc::new(
+        light_wallet_adapter_for_test(CanonicalReaderSlot::new(Arc::new(
             RocksDbCanonicalReader::new(canonical)?,
-        )))
+        )))?
         .into_server(),
         zinder_proto::LIGHTWALLETD_COMPAT_FILE_DESCRIPTOR_SET,
         zinder_runtime::ClientAddressSource::Connection,
@@ -4671,9 +4418,9 @@ async fn compact_blocks_listener_serves_info_and_block_range_over_tls() -> eyre:
     let mut fixture = zinder_testkit::WalletServingStoreFixture::from_chain(&chain, &activations)?;
     let (canonical, wallet) = fixture.take_readers()?;
     drop(wallet);
-    let adapter = CompactBlocksGrpcAdapter::new(CanonicalReaderSlot::new(Arc::new(
+    let adapter = light_wallet_adapter_for_test(CanonicalReaderSlot::new(Arc::new(
         RocksDbCanonicalReader::new(canonical)?,
-    )));
+    )))?;
     let identity = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()])?;
     let client_address = ClientAddressSource::Connection;
     let tls = PublicGrpcTls::resolve(

@@ -26,35 +26,34 @@ Select the [light-wallet profile](configuration.md#light-wallet-profile) to conf
 For which serving mode, history, and retention each named wallet needs, see [Which wallets an endpoint can serve](../runbooks/deploying.md#which-wallets-an-endpoint-can-serve).
 
 - `wallet` serves every method in the table below. It reads the canonical store and the wallet store as one consistent pair. It requires retained transaction blobs or a verified primary node byte source. Balance, UTXOs, and transparent history selection use the local wallet projection. In lean wallet mode, `GetTransaction` and the raw bodies in compatibility history responses use digest-verified mined bytes from the node or its in-memory cache. Mempool methods use ingest control.
-- `compact-blocks` serves `GetLightdInfo`, `GetLatestBlock`, `GetBlock`, and `GetBlockRange` from the canonical store and answers them as wallet serving does, except that `taddrSupport` is `false`. Every other method except `Ping` returns `UNIMPLEMENTED`. It never contacts a node, so it refuses to start with a `[wallet]` section, a `[node]` or `[node_fallbacks.N]` section, `--node-json-rpc-addr`, or any `ZINDER_NODE__*` or `ZINDER_NODE_FALLBACKS__*` variable.
 - `light-wallet` serves the wallet methods from the canonical store, ingest control, and one configured node. The node handles transparent address reads, supplies omitted transaction bodies, accepts broadcasts, and provides the recommended fee. See [During a node outage](readiness.md#during-a-node-outage) for the behavior of the listener and its dependencies.
 
 By default, `Ping` is refused with `FAILED_PRECONDITION`, as reference lightwalletd refuses it. Enable it only on a server under load test. Set `compat.ping_very_insecure = true` (`ZINDER_COMPAT__PING_VERY_INSECURE`, or `--ping-very-insecure`). The response's `entry` and `exit` report the calls in flight, and the call sleeps `interval_us` microseconds, wrapping on overflow as Go's `time.Duration` does. If the sleep is still in progress when the [unary response budget](#rpc-wait-budgets) expires, the listener returns `UNAVAILABLE` with retry pushback. A call still sleeping at shutdown ends with `UNAVAILABLE`.
 
 ## Methods
 
-Light-wallet serving supports the methods in the Wallet serving column, with node-backed reads as described above.
+Both `wallet` and `light-wallet` serving support every method in the table below, with node-backed reads in `light-wallet` mode as described above.
 
-| Method | Wallet serving | Compact-blocks serving | Notes |
-| --- | --- | --- | --- |
-| `GetLightdInfo` | Served | Served | `taddrSupport` is `true` in wallet and light-wallet serving |
-| `GetLatestBlock` | Served | Served | Hash in internal byte order |
-| `GetBlock` | Served | Served | Height 0 with an empty hash is `INVALID_ARGUMENT` |
-| `GetBlockNullifiers` | Served | `UNIMPLEMENTED` | Shielded pools, nullifiers only |
-| `GetBlockRange` | Served | Served | Ascending or descending; see below |
-| `GetBlockRangeNullifiers` | Served | `UNIMPLEMENTED` | Returns nullifiers for the requested shielded pools |
-| `GetTransaction` | Served | `UNIMPLEMENTED` | Pending transactions at height 0 |
-| `SendTransaction` | Served when `[node]` is set | `UNIMPLEMENTED` | |
-| `GetTaddressTxids`, `GetTaddressTransactions` | Served | `UNIMPLEMENTED` | Same behavior for both |
-| `GetTaddressBalance`, `GetTaddressBalanceStream` | Served | `UNIMPLEMENTED` | At most 256 distinct addresses. [Browser wallets](integration-surfaces.md#browser-wallets) use the unary `GetTaddressBalance`. |
-| `GetMempoolTx` | Served | `UNIMPLEMENTED` | |
-| `GetMempoolStream` | Served | `UNIMPLEMENTED` | |
-| `GetTreeState` | Served | `UNIMPLEMENTED` | Retained heights at or after Sapling activation |
-| `GetLatestTreeState` | Served | `UNIMPLEMENTED` | |
-| `GetSubtreeRoots` | Served | `UNIMPLEMENTED` | `maxEntries = 0` streams every remaining root |
-| `GetAddressUtxos`, `GetAddressUtxosStream` | Served | `UNIMPLEMENTED` | Height-complete pages and complete-set streaming from the wallet projection |
-| `GetStandardFee` | Served when a configured node implements `getstandardfee` | `UNIMPLEMENTED` | See [`GetStandardFee`](#getstandardfee) |
-| `Ping` | Refused unless enabled | Refused unless enabled | See above |
+| Method | Status | Notes |
+| --- | --- | --- |
+| `GetLightdInfo` | Served | `taddrSupport` is `true` |
+| `GetLatestBlock` | Served | Hash in internal byte order |
+| `GetBlock` | Served | Height 0 with an empty hash is `INVALID_ARGUMENT` |
+| `GetBlockNullifiers` | Served | Shielded pools, nullifiers only |
+| `GetBlockRange` | Served | Ascending or descending; see below |
+| `GetBlockRangeNullifiers` | Served | Returns nullifiers for the requested shielded pools |
+| `GetTransaction` | Served | Pending transactions at height 0 |
+| `SendTransaction` | Served when `[node]` is set | |
+| `GetTaddressTxids`, `GetTaddressTransactions` | Served | Same behavior for both |
+| `GetTaddressBalance`, `GetTaddressBalanceStream` | Served | At most 256 distinct addresses. [Browser wallets](integration-surfaces.md#browser-wallets) use the unary `GetTaddressBalance`. |
+| `GetMempoolTx` | Served | |
+| `GetMempoolStream` | Served | |
+| `GetTreeState` | Served | Retained heights at or after Sapling activation |
+| `GetLatestTreeState` | Served | |
+| `GetSubtreeRoots` | Served | `maxEntries = 0` streams every remaining root |
+| `GetAddressUtxos`, `GetAddressUtxosStream` | Served | Height-complete pages and complete-set streaming from the wallet projection or forwarding node |
+| `GetStandardFee` | Served when a configured node implements `getstandardfee` | See [`GetStandardFee`](#getstandardfee) |
+| `Ping` | Refused unless enabled | See above |
 
 Local wallet reads that span several lookups use the chain epoch captured by the handler. Block-range streams follow the chain under the continuity rules below. Light-wallet's forwarded reads follow the method-specific checks below and the admission rules in [Node-forwarded reads](#node-forwarded-reads). A runtime that is not ready rejects new requests with `UNAVAILABLE` and `SERVICE_NOT_READY`, as [Readiness](readiness.md) describes.
 
@@ -91,7 +90,7 @@ The second layer bounds what a forwarded response holds while the client reads i
 
 A request that finds its kind's slots taken waits in arrival order for up to `compat.forwarded_read_wait_ms` (8,000 ms by default). Each kind has `compat.forwarded_read_waiters_per_slot` waiting places per slot of its cap (64 by default). When the wait ends, or when every waiting place is taken, the request fails with `UNAVAILABLE`. Whether a wallet retries it depends on the wallet. [Stale tip](#stale-tip) lists each named wallet's handling of tip-call failures, and the block-range notes below list its retry paths. No named wallet's handling of a forwarded-read `UNAVAILABLE` has been verified. This is the same code a full block-range or tree-state rebuild limit returns. `RESOURCE_EXHAUSTED` stays reserved for size and row limits that a retry cannot pass. The [unary response budget](#rpc-wait-budgets) can end a unary wait sooner. A request whose client leaves gives up its place at once. Native `WalletQuery` refuses the same reads with `RESOURCE_EXHAUSTED` and `FORWARDED_READ_LIMIT_REACHED`.
 
-`compact-blocks` serving forwards nothing and refuses these settings. The admission metrics are listed in [Metrics](metrics.md#forwarded-reads).
+The admission metrics are listed in [Metrics](metrics.md#forwarded-reads).
 
 ### Verified transaction bytes
 
@@ -129,7 +128,7 @@ Both methods describe the serving process and its current tip. Whole messages re
 | `vendor`, `version`, `gitCommit` | `Zinder`, the crate version, and the build commit. Never compare. |
 | `branch`, `buildDate`, `buildUser`, `zcashdBuild`, `zcashdSubversion`, `donationAddress` | Always empty. Never compare. |
 | `estimatedHeight` | The network height estimated from the served tip, as [Stale tip](#stale-tip) describes. Never below `blockHeight`, and at most a few blocks above it while the tip advances. Never compare. |
-| `taddrSupport` | `true` in wallet and light-wallet serving, `false` in compact-blocks serving. Fixed when the process starts. |
+| `taddrSupport` | `true` in wallet and light-wallet serving. Fixed when the process starts. |
 
 The upgrade fields come from the network-upgrade schedule that ingest admitted, never from a node. A newly admitted upgrade shows as pending until the tip reaches it. A store without an admitted schedule is not served: the process retries until `storage.initial_catchup_timeout_ms` passes, then exits.
 
@@ -196,7 +195,7 @@ A waiting request holds no reader generation, serving pair, forwarded-read slot,
 
 A `BlockID` with a height reads that height. Zinder also accepts a 32-byte hash in internal byte order for these two methods. Height 0 with a hash selects the block by hash. Height 0 with an empty hash is an unspecified identifier and returns `INVALID_ARGUMENT`. A height above the visible tip returns `OUT_OF_RANGE` once the [tip wait](#waiting-for-a-height-just-past-the-tip) ends. A hash that is not in the best chain, or a hash that does not match the block at the given height, returns `NOT_FOUND`. A best-chain block whose compact block the store does not hold also returns `NOT_FOUND`, but with the [reason](error-vocabulary.md) `ARTIFACT_UNAVAILABLE`, where a hash that is not in the best chain carries `BLOCK_NOT_IN_BEST_CHAIN`.
 
-`GetBlock` supports these lookups in every serving mode. In compact-blocks serving it returns the stored block without pool filtering. `GetBlockNullifiers` is available in wallet and light-wallet serving and returns `UNIMPLEMENTED` in compact-blocks serving.
+`GetBlock` and `GetBlockNullifiers` support these lookups in both wallet and light-wallet serving.
 
 Like Go lightwalletd v0.6.3, `GetBlockNullifiers` retains every stored transaction after clearing non-nullifier payloads. Transparent-only transactions, including a transparent-only coinbase, retain just `index`, `txid`, and `fee`. `GetBlockRangeNullifiers` selects transactions by shielded pool before clearing non-nullifier payloads. Both methods send a present `chainMetadata` submessage with all three commitment-tree sizes set to zero. Do not feed their output to a note scanner, which needs the real tree sizes from `GetBlock` or `GetBlockRange`. The nullifier methods serve spend detection only.
 
@@ -212,7 +211,7 @@ The field is omitted for coinbase transactions, transactions with transparent in
 
 `GetBlockRangeNullifiers` returns nullifiers for the shielded pools listed in `poolTypes`. It removes `TRANSPARENT` first. If the list is then empty, it selects all shielded pools.
 
-All three serving modes serve `GetBlockRange` pool selections that omit `TRANSPARENT`, and wallet and light-wallet serving serve every `GetBlockRangeNullifiers` pool selection, directly from [canonical settled segments and live-tail wire streaming](#canonical-settled-segments-and-live-tail-wire-streaming) in both directions. Default shielded and nullifier selections, and `SAPLING`-and-`ORCHARD` selections whose highest requested height is proven below Ironwood activation on the admitted schedule, serve the stored frames directly without protobuf decoding or re-encoding; all other non-transparent pool subsets project protobuf wire fields from the authenticated stored frame (`Slab 1` for Sapling-omitting nullifier subsets, `Slab 0` otherwise) while sharing the same 16-read encoded-range concurrency limit, chunk sizing, 512 KiB slab allocation cap, and uncompressed 8 KiB / 32 KiB gRPC batching. Only `GetBlockRange` requests that include `TRANSPARENT` fall back to reconstructing canonical `CompactBlockArtifact` rows under the normal chunk budget.
+Both serving modes serve `GetBlockRange` pool selections that omit `TRANSPARENT` and every `GetBlockRangeNullifiers` pool selection directly from [canonical settled segments and live-tail wire streaming](#canonical-settled-segments-and-live-tail-wire-streaming) in both directions. Default shielded and nullifier selections, and `SAPLING`-and-`ORCHARD` selections whose highest requested height is proven below Ironwood activation on the admitted schedule, serve the stored frames directly without protobuf decoding or re-encoding; all other non-transparent pool subsets project protobuf wire fields from the authenticated stored frame (`Slab 1` for Sapling-omitting nullifier subsets, `Slab 0` otherwise) while sharing the same 16-read encoded-range concurrency limit, chunk sizing, 512 KiB slab allocation cap, and uncompressed 8 KiB / 32 KiB gRPC batching. Only `GetBlockRange` requests that include `TRANSPARENT` fall back to reconstructing canonical `CompactBlockArtifact` rows under the normal chunk budget.
 
 For both range methods, repeated pool values select a pool once, and unrecognized numeric values select no transactions. A list containing only unrecognized values still returns every requested block with an empty `vtx`. A mixed list selects the recognized pools.
 

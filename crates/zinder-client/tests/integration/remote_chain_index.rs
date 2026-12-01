@@ -650,75 +650,53 @@ async fn an_unmarked_stream_rejects_settled_subscriptions_and_enforces_visible_r
 }
 
 #[tokio::test]
-async fn legacy_pruned_reorg_requires_rebuild_before_delivering_its_cursor() -> eyre::Result<()> {
-    for revision in [8, 9] {
-        let cursor = zinder_client::ChainEventCursor::from_bytes([1]);
-        let mut stream = chain_events_at_revision(
+async fn chain_events_rejects_pre_revision_17_or_missing_server_info_before_opening_stream()
+-> eyre::Result<()> {
+    let cursor = zinder_client::ChainEventCursor::from_bytes([1]);
+    for revision in [8, 9, 16] {
+        let stream_calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let endpoint = spawn_counting_chain_event_service(
+            vec![reorg_event(2, 1, 4)?],
             WalletRevision::Reported(revision),
-            EventStreamStart::AfterCursor(cursor),
-            vec![reorg_event(2, 1, 4)?, reorg_event(3, 2, 3)?],
+            Arc::clone(&stream_calls),
         )
         .await?;
-        assert!(futures_util::poll!(std::pin::pin!(stream.next())).is_pending());
+        let index = RemoteChainIndex::connect(RemoteOpenOptions {
+            endpoint,
+            network: Network::ZcashRegtest,
+        })?;
         assert!(matches!(
-            stream.next().await,
-            Some(Err(IndexerError::ChainEventCursorExpired {
-                recovery: zinder_client::ChainEventCursorRecovery::EarliestRetained,
-            }))
+            index
+                .chain_events(EventStreamStart::AfterCursor(cursor.clone()))
+                .await,
+            Err(IndexerError::FailedPrecondition { .. })
         ));
-        assert!(stream.next().await.is_none());
+        assert_eq!(stream_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
-    Ok(())
-}
 
-#[tokio::test]
-async fn retained_reorgs_resume_and_a_later_legacy_recovery_ends_the_stream() -> eyre::Result<()> {
-    let mut stream = chain_events_at_revision(
-        WalletRevision::Reported(9),
-        EventStreamStart::AfterCursor(zinder_client::ChainEventCursor::from_bytes([1])),
-        vec![
-            reorg_event(2, 1, 2)?,
-            reorg_event(3, 2, 5)?,
-            reorg_event(4, 3, 4)?,
-        ],
-    )
-    .await?;
-    assert_eq!(
-        stream
-            .next()
-            .await
-            .transpose()?
-            .ok_or_else(|| eyre!("missing retained reorg"))?
-            .event_sequence,
-        2
-    );
-    assert!(matches!(
-        stream.next().await,
-        Some(Err(IndexerError::ChainEventCursorExpired { .. }))
-    ));
-    assert!(stream.next().await.is_none());
-    Ok(())
-}
-
-#[tokio::test]
-async fn reorg_revision_probe_is_lazy_and_failures_end_the_stream() -> eyre::Result<()> {
-    let mut stream = chain_events_at_revision(
+    let stream_calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let endpoint = spawn_counting_chain_event_service(
+        vec![reorg_event(2, 1, 4)?],
         WalletRevision::Unavailable,
-        EventStreamStart::LiveTail,
-        vec![
-            reorg_event(2, 1, 2)?,
-            reorg_event(3, 2, 5)?,
-            reorg_event(4, 3, 4)?,
-        ],
+        Arc::clone(&stream_calls),
     )
     .await?;
-    assert!(matches!(stream.next().await, Some(Ok(_))));
+    let index = RemoteChainIndex::connect(RemoteOpenOptions {
+        endpoint,
+        network: Network::ZcashRegtest,
+    })?;
     assert!(matches!(
-        stream.next().await,
-        Some(Err(IndexerError::ServiceUnavailable { .. }))
+        index
+            .chain_events(EventStreamStart::AfterCursor(cursor))
+            .await,
+        Err(IndexerError::ServiceUnavailable { .. })
     ));
-    assert!(stream.next().await.is_none());
+    assert_eq!(stream_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    Ok(())
+}
 
+#[tokio::test]
+async fn reorg_stream_rejects_non_increasing_epoch() -> eyre::Result<()> {
     let mut modern = chain_events_at_revision(
         WalletRevision::Reported(zinder_proto::CONTRACT_REVISION),
         EventStreamStart::EarliestRetained,
@@ -738,59 +716,32 @@ async fn reorg_revision_probe_is_lazy_and_failures_end_the_stream() -> eyre::Res
 }
 
 #[tokio::test]
-async fn legacy_locator_below_settlement_requires_rebuild_and_modern_streams_reject_it()
--> eyre::Result<()> {
-    for revision in [8, 9, 10] {
-        let mut stream = chain_events_at_revision(
-            WalletRevision::Reported(revision),
-            EventStreamStart::AfterCursor(zinder_client::ChainEventCursor::from_bytes([1])),
-            vec![reorg_event_at(2, 1, 4, 3)?, reorg_event(3, 2, 3)?],
-        )
-        .await?;
-        let error = stream
-            .next()
-            .await
-            .ok_or_else(|| eyre!("missing cursor error"))?
-            .err()
-            .ok_or_else(|| eyre!("delivered an unsafe reorg"))?;
-        if revision < 10 {
-            assert!(matches!(
-                error,
-                IndexerError::ChainEventCursorExpired { .. }
-            ));
-        } else {
-            assert!(matches!(
-                error,
-                IndexerError::MalformedResponse {
-                    field: "chain_reorged.reverted.block_range.start",
-                    ..
-                }
-            ));
-        }
-        assert!(stream.next().await.is_none());
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn stalled_revision_probe_ends_before_delivering_the_reorg() -> eyre::Result<()> {
+async fn reorg_locator_below_settlement_is_rejected_as_malformed() -> eyre::Result<()> {
     let mut stream = chain_events_at_revision(
-        WalletRevision::Stalled,
-        EventStreamStart::LiveTail,
-        vec![reorg_event(2, 1, 4)?, reorg_event(3, 2, 3)?],
+        WalletRevision::Reported(zinder_proto::CONTRACT_REVISION),
+        EventStreamStart::AfterCursor(zinder_client::ChainEventCursor::from_bytes([1])),
+        vec![reorg_event_at(2, 1, 4, 3)?, reorg_event(3, 2, 3)?],
     )
     .await?;
-    let event = tokio::time::timeout(Duration::from_secs(15), stream.next()).await?;
+    let error = stream
+        .next()
+        .await
+        .ok_or_else(|| eyre!("missing cursor error"))?
+        .err()
+        .ok_or_else(|| eyre!("delivered an unsafe reorg"))?;
     assert!(matches!(
-        event,
-        Some(Err(IndexerError::ServiceUnavailable { .. }))
+        error,
+        IndexerError::MalformedResponse {
+            field: "chain_reorged.reverted.block_range.start",
+            ..
+        }
     ));
     assert!(stream.next().await.is_none());
     Ok(())
 }
 
 #[tokio::test]
-async fn a_wrong_network_legacy_reorg_preserves_the_network_error() -> eyre::Result<()> {
+async fn a_wrong_network_reorg_preserves_the_network_error() -> eyre::Result<()> {
     let mut event = reorg_event(2, 1, 4)?;
     let epoch = event
         .chain_view
@@ -800,7 +751,7 @@ async fn a_wrong_network_legacy_reorg_preserves_the_network_error() -> eyre::Res
     epoch.network_name =
         zinder_core::wire::encode_zinder_native_chain_name(Network::ZcashTestnet).to_owned();
     let mut stream = chain_events_at_revision(
-        WalletRevision::Reported(9),
+        WalletRevision::Reported(zinder_proto::CONTRACT_REVISION),
         EventStreamStart::LiveTail,
         vec![event],
     )
@@ -1000,6 +951,7 @@ struct ScriptedWalletStream<Request, Event> {
     method_path: &'static str,
     chunks: Arc<Vec<Result<Event, Status>>>,
     revision: WalletRevision,
+    stream_calls: Option<Arc<std::sync::atomic::AtomicU64>>,
     request: PhantomData<fn() -> Request>,
 }
 
@@ -1009,6 +961,7 @@ impl<Request, Event> Clone for ScriptedWalletStream<Request, Event> {
             method_path: self.method_path,
             revision: self.revision,
             chunks: Arc::clone(&self.chunks),
+            stream_calls: self.stream_calls.as_ref().map(Arc::clone),
             request: PhantomData,
         }
     }
@@ -1119,6 +1072,9 @@ where
             });
         }
 
+        if let Some(counter) = &self.stream_calls {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         let chunks = Arc::clone(&self.chunks);
         Box::pin(async move {
             let codec = tonic_prost::ProstCodec::<Event, Req>::default();
@@ -1156,6 +1112,34 @@ where
     Request: tonic_prost::prost::Message + Default + Send + 'static,
     Event: tonic_prost::prost::Message + Clone + Send + Sync + 'static,
 {
+    spawn_scripted_wallet_stream_with_counter::<Request, Event>(method_path, chunks, revision, None)
+        .await
+}
+
+async fn spawn_counting_chain_event_service(
+    events: Vec<wallet::ChainEventEnvelope>,
+    revision: WalletRevision,
+    stream_calls: Arc<std::sync::atomic::AtomicU64>,
+) -> eyre::Result<String> {
+    spawn_scripted_wallet_stream_with_counter::<wallet::ChainEventsRequest, _>(
+        "/zinder.v1.wallet.WalletQuery/ChainEvents",
+        events.into_iter().map(Ok).collect(),
+        revision,
+        Some(stream_calls),
+    )
+    .await
+}
+
+async fn spawn_scripted_wallet_stream_with_counter<Request, Event>(
+    method_path: &'static str,
+    chunks: Vec<Result<Event, Status>>,
+    revision: WalletRevision,
+    stream_calls: Option<Arc<std::sync::atomic::AtomicU64>>,
+) -> eyre::Result<String>
+where
+    Request: tonic_prost::prost::Message + Default + Send + 'static,
+    Event: tonic_prost::prost::Message + Clone + Send + Sync + 'static,
+{
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let incoming = TcpListenerStream::new(listener);
@@ -1163,6 +1147,7 @@ where
         method_path,
         revision,
         chunks: Arc::new(chunks),
+        stream_calls,
         request: PhantomData,
     };
     tokio::spawn(async move {
@@ -1183,6 +1168,7 @@ pub(super) fn spawn_transport_wallet_query(
         method_path: "/zinder.v1.wallet.WalletQuery/ChainEvents",
         revision: WalletRevision::Reported(zinder_proto::CONTRACT_REVISION),
         chunks: Arc::new(Vec::new()),
+        stream_calls: None,
         request: PhantomData,
     };
     let mut server = Server::builder();
@@ -1203,7 +1189,7 @@ async fn spawn_malformed_chain_event_service(
     spawn_malformed_event_service::<wallet::ChainEventsRequest, _>(
         "/zinder.v1.wallet.WalletQuery/ChainEvents",
         events,
-        WalletRevision::Unavailable,
+        WalletRevision::Reported(zinder_proto::CONTRACT_REVISION),
     )
     .await
 }
@@ -1288,13 +1274,12 @@ async fn stalled_capability_probe_bounds_standard_fee_call() -> eyre::Result<()>
 }
 
 #[tokio::test]
-async fn wallet_scan_extensions_require_exact_capabilities_on_older_endpoints() -> eyre::Result<()>
-{
+async fn wallet_scan_extensions_require_exact_capabilities() -> eyre::Result<()> {
     let endpoint =
         spawn_malformed_event_service::<wallet::ChainEventsRequest, wallet::ChainEventEnvelope>(
             "/zinder.v1.wallet.WalletQuery/ChainEvents",
             Vec::new(),
-            WalletRevision::Reported(15),
+            WalletRevision::Reported(zinder_proto::CONTRACT_REVISION),
         )
         .await?;
     let index = RemoteChainIndex::connect(RemoteOpenOptions {
@@ -1303,11 +1288,19 @@ async fn wallet_scan_extensions_require_exact_capabilities_on_older_endpoints() 
     })?;
     let descending =
         zinder_client::CompactRangeQuery::new(BlockHeight::new(2), BlockHeight::new(1));
+    let wide = zinder_client::CompactRangeQuery::new(
+        BlockHeight::new(1),
+        BlockHeight::new(zinder_proto::BOUNDED_RANGE_MAX_BLOCKS.get() + 1),
+    );
     let address = TransparentAddressScriptHash::from_bytes([0x51; 32]);
     let failures = [
         (
             index.scan_compact_blocks(descending.clone()).await.err(),
             Capability::CompactBlockScan,
+        ),
+        (
+            index.scan_compact_blocks(wide).await.err(),
+            Capability::WideCompactBlockRange,
         ),
         (
             index.scan_compact_nullifiers(descending).await.err(),
@@ -1334,6 +1327,842 @@ async fn wallet_scan_extensions_require_exact_capabilities_on_older_endpoints() 
             matches!(failure, Some(IndexerError::FailedPrecondition { reason })
             if reason.ends_with(capability.as_str()))
         );
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+struct CountingServerInfo {
+    calls: Arc<std::sync::atomic::AtomicU64>,
+    advertise_standard_fee: Arc<std::sync::atomic::AtomicBool>,
+    fail_next_standard_fee_unavailable: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl CountingServerInfo {
+    fn new() -> Self {
+        Self {
+            calls: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            advertise_standard_fee: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fail_next_standard_fee_unavailable: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+}
+
+impl NamedService for CountingServerInfo {
+    const NAME: &'static str = "zinder.v1.wallet.WalletQuery";
+}
+
+impl UnaryService<wallet::ServerInfoRequest> for CountingServerInfo {
+    type Response = wallet::ServerInfoResponse;
+    type Future = BoxFuture<Response<Self::Response>, Status>;
+
+    fn call(&mut self, _: tonic::Request<wallet::ServerInfoRequest>) -> Self::Future {
+        let call_number = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let mut capabilities =
+            vec![zinder_proto::capabilities::WALLET_READ_NETWORK_UPGRADE_ACTIVATIONS_V1.to_owned()];
+        if self
+            .advertise_standard_fee
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            capabilities.push(zinder_proto::capabilities::WALLET_READ_STANDARD_FEE_V1.to_owned());
+        }
+        Box::pin(async move {
+            Ok(Response::new(wallet::ServerInfoResponse {
+                info: Some(wallet::WalletServerInfo {
+                    common: Some(zinder_proto::v1::ops::ServerInfo {
+                        network: zinder_core::wire::encode_zinder_native_chain_name(
+                            Network::ZcashRegtest,
+                        )
+                        .to_owned(),
+                        contract_revision: zinder_proto::CONTRACT_REVISION,
+                        capabilities,
+                        ..Default::default()
+                    }),
+                    node: Some(wallet::NodeCapabilitiesDescriptor {
+                        version: Some(format!("zebra-call-{call_number}")),
+                        capabilities: Vec::new(),
+                    }),
+                    ..Default::default()
+                }),
+            }))
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StubActivationsRpc;
+
+impl UnaryService<wallet::NetworkUpgradeActivationsRequest> for StubActivationsRpc {
+    type Response = wallet::NetworkUpgradeActivationsResponse;
+    type Future = BoxFuture<Response<Self::Response>, Status>;
+
+    fn call(
+        &mut self,
+        _: tonic::Request<wallet::NetworkUpgradeActivationsRequest>,
+    ) -> Self::Future {
+        Box::pin(async move {
+            Ok(Response::new(wallet::NetworkUpgradeActivationsResponse {
+                activations: vec![wallet::NetworkUpgradeActivation {
+                    consensus_branch_id: 0x5ba8_1b19,
+                    name: "Overwinter".to_owned(),
+                    activation_height: 1,
+                }],
+            }))
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StubStandardFeeRpc {
+    fail_unavailable: bool,
+}
+
+impl UnaryService<wallet::StandardFeeRequest> for StubStandardFeeRpc {
+    type Response = wallet::StandardFeeResponse;
+    type Future = BoxFuture<Response<Self::Response>, Status>;
+
+    fn call(&mut self, _: tonic::Request<wallet::StandardFeeRequest>) -> Self::Future {
+        let fail_unavailable = self.fail_unavailable;
+        Box::pin(async move {
+            if fail_unavailable {
+                return Err(Status::unavailable("simulated backend restart"));
+            }
+            Ok(Response::new(wallet::StandardFeeResponse {
+                fee_zat: 1_000,
+                estimator_version: 0,
+            }))
+        })
+    }
+}
+
+impl<B> Service<http::Request<B>> for CountingServerInfo
+where
+    B: Body + Send + 'static,
+    B::Error: Into<StdError> + Send + 'static,
+{
+    type Response = http::Response<TonicBody>;
+    type Error = Infallible;
+    type Future = BoxFuture<Self::Response, Self::Error>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: http::Request<B>) -> Self::Future {
+        let handler = self.clone();
+        match request.uri().path() {
+            "/zinder.v1.wallet.WalletQuery/ServerInfo" => Box::pin(async move {
+                Ok(tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
+                    .unary(handler, request)
+                    .await)
+            }),
+            "/zinder.v1.wallet.WalletQuery/NetworkUpgradeActivations" => Box::pin(async move {
+                Ok(tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
+                    .unary(StubActivationsRpc, request)
+                    .await)
+            }),
+            "/zinder.v1.wallet.WalletQuery/StandardFee" => {
+                let fail_unavailable = self
+                    .fail_next_standard_fee_unavailable
+                    .swap(false, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async move {
+                    Ok(tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
+                        .unary(StubStandardFeeRpc { fail_unavailable }, request)
+                        .await)
+                })
+            }
+            _ => Box::pin(async move {
+                let mut response = http::Response::new(TonicBody::default());
+                response.headers_mut().insert(
+                    Status::GRPC_STATUS,
+                    (tonic::Code::Unimplemented as i32).into(),
+                );
+                response.headers_mut().insert(
+                    http::header::CONTENT_TYPE,
+                    tonic::metadata::GRPC_CONTENT_TYPE,
+                );
+                Ok(response)
+            }),
+        }
+    }
+}
+
+#[tokio::test]
+async fn capability_checks_cache_server_info_while_explicit_server_info_stays_live()
+-> eyre::Result<()> {
+    let service = CountingServerInfo::new();
+    let calls = Arc::clone(&service.calls);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        let _server = Server::builder()
+            .add_service(service)
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await;
+    });
+
+    let index = RemoteChainIndex::connect(RemoteOpenOptions {
+        endpoint: format!("http://{addr}"),
+        network: Network::ZcashRegtest,
+    })?;
+    let clone = index.clone();
+
+    // Multiple advertised capability checks across clones share one ServerInfo RPC.
+    let activations_one = index.network_upgrade_activations().await?;
+    let activations_two = clone.network_upgrade_activations().await?;
+    assert_eq!(activations_one, activations_two);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Explicit EndpointBackedIndex::server_info always issues a live RPC and
+    // updates the cached descriptor.
+    let live_one = index.server_info().await?;
+    let live_two = index.server_info().await?;
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    assert_eq!(
+        live_one
+            .node
+            .as_ref()
+            .and_then(|node| node.version.as_deref()),
+        Some("zebra-call-2")
+    );
+    assert_eq!(
+        live_two
+            .node
+            .as_ref()
+            .and_then(|node| node.version.as_deref()),
+        Some("zebra-call-3")
+    );
+
+    // Calling server_info first populates the cache for positive capability checks.
+    let fresh = RemoteChainIndex::connect(RemoteOpenOptions {
+        endpoint: format!("http://{addr}"),
+        network: Network::ZcashRegtest,
+    })?;
+    let seeded = fresh.server_info().await?;
+    assert_eq!(
+        seeded
+            .node
+            .as_ref()
+            .and_then(|node| node.version.as_deref()),
+        Some("zebra-call-4")
+    );
+    let fresh_activations = fresh.network_upgrade_activations().await?;
+    assert_eq!(fresh_activations, activations_one);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn capability_cache_refreshes_across_absent_to_present_and_channel_replacement()
+-> eyre::Result<()> {
+    let service = CountingServerInfo::new();
+    let calls = Arc::clone(&service.calls);
+    let advertise_standard_fee = Arc::clone(&service.advertise_standard_fee);
+    let fail_next_standard_fee_unavailable =
+        Arc::clone(&service.fail_next_standard_fee_unavailable);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+        let _server = Server::builder()
+            .add_service(service)
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await;
+    });
+
+    let index = RemoteChainIndex::connect(RemoteOpenOptions {
+        endpoint: format!("http://{addr}"),
+        network: Network::ZcashRegtest,
+    })?;
+    let clone = index.clone();
+
+    // Initially StandardFee is absent.
+    assert!(matches!(
+        index.standard_fee().await,
+        Err(IndexerError::FailedPrecondition { .. })
+    ));
+    let calls_before_upgrade = calls.load(std::sync::atomic::Ordering::SeqCst);
+
+    // Backend enables StandardFee without dropping the connection; the same
+    // handle (and its clone) discovers it immediately and caches it thereafter.
+    advertise_standard_fee.store(true, std::sync::atomic::Ordering::SeqCst);
+    let discovered_fee = clone.standard_fee().await?;
+    assert_eq!(discovered_fee.fee_zat(), 1_000);
+    let calls_after_upgrade = calls.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(calls_after_upgrade, calls_before_upgrade + 1);
+    assert_eq!(index.standard_fee().await?.fee_zat(), 1_000);
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        calls_after_upgrade
+    );
+
+    // A transport-level Unavailable without zinder.dev ErrorInfo rebuilds the
+    // channel and invalidates cached ServerInfo so the replacement peer is probed.
+    advertise_standard_fee.store(false, std::sync::atomic::Ordering::SeqCst);
+    fail_next_standard_fee_unavailable.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(
+        index.standard_fee().await,
+        Err(IndexerError::ServiceUnavailable { .. })
+    ));
+    let calls_before_reprobe = calls.load(std::sync::atomic::Ordering::SeqCst);
+    let _ = index.network_upgrade_activations().await?;
+    let calls_after_reprobe = calls.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(calls_after_reprobe, calls_before_reprobe + 1);
+    assert!(matches!(
+        clone.standard_fee().await,
+        Err(IndexerError::FailedPrecondition { .. })
+    ));
+    Ok(())
+}
+
+#[derive(Clone)]
+struct MutableRevisionWalletService {
+    contract_revision: Arc<std::sync::atomic::AtomicU32>,
+    server_info_unavailable: Arc<std::sync::atomic::AtomicBool>,
+    advertise_standard_fee: Arc<std::sync::atomic::AtomicBool>,
+    stream_calls: Arc<std::sync::atomic::AtomicU64>,
+    stream_events: Arc<Vec<Result<wallet::ChainEventEnvelope, Status>>>,
+}
+
+impl MutableRevisionWalletService {
+    fn new(stream_events: Vec<wallet::ChainEventEnvelope>) -> Self {
+        Self {
+            contract_revision: Arc::new(std::sync::atomic::AtomicU32::new(
+                zinder_proto::CONTRACT_REVISION,
+            )),
+            server_info_unavailable: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            advertise_standard_fee: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            stream_calls: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            stream_events: Arc::new(stream_events.into_iter().map(Ok).collect()),
+        }
+    }
+}
+
+impl NamedService for MutableRevisionWalletService {
+    const NAME: &'static str = "zinder.v1.wallet.WalletQuery";
+}
+
+impl UnaryService<wallet::ServerInfoRequest> for MutableRevisionWalletService {
+    type Response = wallet::ServerInfoResponse;
+    type Future = BoxFuture<Response<Self::Response>, Status>;
+
+    fn call(&mut self, _: tonic::Request<wallet::ServerInfoRequest>) -> Self::Future {
+        if self
+            .server_info_unavailable
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Box::pin(async { Err(Status::unimplemented("no ServerInfo")) });
+        }
+        let revision = self
+            .contract_revision
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let capabilities = if self
+            .advertise_standard_fee
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            vec![zinder_proto::capabilities::WALLET_READ_STANDARD_FEE_V1.to_owned()]
+        } else {
+            Vec::new()
+        };
+        Box::pin(async move {
+            Ok(Response::new(wallet::ServerInfoResponse {
+                info: Some(wallet::WalletServerInfo {
+                    common: Some(zinder_proto::v1::ops::ServerInfo {
+                        network: zinder_core::wire::encode_zinder_native_chain_name(
+                            Network::ZcashRegtest,
+                        )
+                        .to_owned(),
+                        contract_revision: revision,
+                        capabilities,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            }))
+        })
+    }
+}
+
+impl<B> Service<http::Request<B>> for MutableRevisionWalletService
+where
+    B: Body + Send + 'static,
+    B::Error: Into<StdError> + Send + 'static,
+{
+    type Response = http::Response<TonicBody>;
+    type Error = Infallible;
+    type Future = BoxFuture<Self::Response, Self::Error>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: http::Request<B>) -> Self::Future {
+        let handler = self.clone();
+        match request.uri().path() {
+            "/zinder.v1.wallet.WalletQuery/ServerInfo" => Box::pin(async move {
+                Ok(tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
+                    .unary(handler, request)
+                    .await)
+            }),
+            "/zinder.v1.wallet.WalletQuery/ChainEvents" => {
+                self.stream_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let chunks = Arc::clone(&self.stream_events);
+                Box::pin(async move {
+                    let codec = tonic_prost::ProstCodec::<
+                        wallet::ChainEventEnvelope,
+                        wallet::ChainEventsRequest,
+                    >::default();
+                    let mut grpc = tonic::server::Grpc::new(codec);
+                    Ok(grpc
+                        .server_streaming(ReplayWalletChunks(chunks), request)
+                        .await)
+                })
+            }
+            _ => Box::pin(async move {
+                let mut response = http::Response::new(TonicBody::default());
+                response.headers_mut().insert(
+                    Status::GRPC_STATUS,
+                    (tonic::Code::Unimplemented as i32).into(),
+                );
+                response.headers_mut().insert(
+                    http::header::CONTENT_TYPE,
+                    tonic::metadata::GRPC_CONTENT_TYPE,
+                );
+                Ok(response)
+            }),
+        }
+    }
+}
+
+#[tokio::test]
+async fn rejected_live_server_info_invalidates_cached_chain_event_admission() -> eyre::Result<()> {
+    let service = MutableRevisionWalletService::new(vec![reorg_event(2, 1, 4)?]);
+    let contract_revision = Arc::clone(&service.contract_revision);
+    let server_info_unavailable = Arc::clone(&service.server_info_unavailable);
+    let stream_calls = Arc::clone(&service.stream_calls);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        let _server = Server::builder()
+            .add_service(service)
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await;
+    });
+
+    let index = RemoteChainIndex::connect(RemoteOpenOptions {
+        endpoint: format!("http://{addr}"),
+        network: Network::ZcashRegtest,
+    })?;
+
+    // Explicit rev 17 -> live rev 16 -> chain_events must fail closed without opening the stream.
+    let seeded = index.server_info().await?;
+    assert_eq!(seeded.contract_revision, zinder_proto::CONTRACT_REVISION);
+    contract_revision.store(16, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(
+        index.server_info().await,
+        Err(IndexerError::FailedPrecondition { .. })
+    ));
+    assert!(matches!(
+        index.chain_events(EventStreamStart::EarliestRetained).await,
+        Err(IndexerError::FailedPrecondition { .. })
+    ));
+    assert_eq!(stream_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // Live refresh triggered by an unadvertised capability also invalidates prior rev 17 admission.
+    contract_revision.store(
+        zinder_proto::CONTRACT_REVISION,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    let _ = index.server_info().await?;
+    contract_revision.store(16, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(
+        index.standard_fee().await,
+        Err(IndexerError::FailedPrecondition { .. })
+    ));
+    assert!(matches!(
+        index.chain_events(EventStreamStart::EarliestRetained).await,
+        Err(IndexerError::FailedPrecondition { .. })
+    ));
+    assert_eq!(stream_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // Live RPC failure (Unimplemented) also clears cached rev 17 admission.
+    contract_revision.store(
+        zinder_proto::CONTRACT_REVISION,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    let _ = index.server_info().await?;
+    server_info_unavailable.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(
+        index.server_info().await,
+        Err(IndexerError::ServiceUnavailable { .. })
+    ));
+    assert!(matches!(
+        index.chain_events(EventStreamStart::EarliestRetained).await,
+        Err(IndexerError::ServiceUnavailable { .. })
+    ));
+    assert_eq!(stream_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // Recovery back to rev 17 admits and opens ChainEvents once.
+    server_info_unavailable.store(false, std::sync::atomic::Ordering::SeqCst);
+    let mut stream = index
+        .chain_events(EventStreamStart::EarliestRetained)
+        .await?;
+    assert!(matches!(stream.next().await, Some(Ok(_))));
+    assert_eq!(stream_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    server.abort();
+    Ok(())
+}
+
+#[derive(Clone)]
+struct ReplacementHoldPeer {
+    revision: u32,
+    hold_first_server_info: Arc<std::sync::atomic::AtomicBool>,
+    server_info_arrived: Arc<tokio::sync::watch::Sender<bool>>,
+    release_server_info: tokio::sync::watch::Receiver<bool>,
+    server_info_calls: Arc<std::sync::atomic::AtomicU64>,
+    chain_events_calls: Arc<std::sync::atomic::AtomicU64>,
+    fail_visible_tip_poisoned: bool,
+}
+
+impl ReplacementHoldPeer {
+    fn unheld(
+        revision: u32,
+    ) -> (
+        Self,
+        Arc<std::sync::atomic::AtomicU64>,
+        Arc<std::sync::atomic::AtomicU64>,
+    ) {
+        let server_info_calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let chain_events_calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (arrived_tx, _) = tokio::sync::watch::channel(false);
+        let (_release_tx, release_rx) = tokio::sync::watch::channel(true);
+        (
+            Self {
+                revision,
+                hold_first_server_info: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                server_info_arrived: Arc::new(arrived_tx),
+                release_server_info: release_rx,
+                server_info_calls: Arc::clone(&server_info_calls),
+                chain_events_calls: Arc::clone(&chain_events_calls),
+                fail_visible_tip_poisoned: false,
+            },
+            server_info_calls,
+            chain_events_calls,
+        )
+    }
+
+    fn held_poison_peer(
+        revision: u32,
+    ) -> (
+        Self,
+        tokio::sync::watch::Receiver<bool>,
+        tokio::sync::watch::Sender<bool>,
+        Arc<std::sync::atomic::AtomicU64>,
+    ) {
+        let chain_events_calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (arrived_tx, arrived_rx) = tokio::sync::watch::channel(false);
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        (
+            Self {
+                revision,
+                hold_first_server_info: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                server_info_arrived: Arc::new(arrived_tx),
+                release_server_info: release_rx,
+                server_info_calls: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                chain_events_calls: Arc::clone(&chain_events_calls),
+                fail_visible_tip_poisoned: true,
+            },
+            arrived_rx,
+            release_tx,
+            chain_events_calls,
+        )
+    }
+}
+
+impl NamedService for ReplacementHoldPeer {
+    const NAME: &'static str = "zinder.v1.wallet.WalletQuery";
+}
+
+impl UnaryService<wallet::ServerInfoRequest> for ReplacementHoldPeer {
+    type Response = wallet::ServerInfoResponse;
+    type Future = BoxFuture<Response<Self::Response>, Status>;
+
+    fn call(&mut self, _: tonic::Request<wallet::ServerInfoRequest>) -> Self::Future {
+        self.server_info_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let should_hold = self
+            .hold_first_server_info
+            .swap(false, std::sync::atomic::Ordering::SeqCst);
+        let revision = self.revision;
+        let arrived = Arc::clone(&self.server_info_arrived);
+        let mut release = self.release_server_info.clone();
+        Box::pin(async move {
+            if should_hold {
+                let _ = arrived.send(true);
+                let _ = release.wait_for(|released| *released).await;
+            }
+            Ok(Response::new(wallet::ServerInfoResponse {
+                info: Some(wallet::WalletServerInfo {
+                    common: Some(zinder_proto::v1::ops::ServerInfo {
+                        network: zinder_core::wire::encode_zinder_native_chain_name(
+                            Network::ZcashRegtest,
+                        )
+                        .to_owned(),
+                        contract_revision: revision,
+                        capabilities: Vec::new(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            }))
+        })
+    }
+}
+
+impl UnaryService<wallet::VisibleTipBlockRequest> for ReplacementHoldPeer {
+    type Response = wallet::BlockIdResponse;
+    type Future = BoxFuture<Response<Self::Response>, Status>;
+
+    fn call(&mut self, _: tonic::Request<wallet::VisibleTipBlockRequest>) -> Self::Future {
+        let fail_poisoned = self.fail_visible_tip_poisoned;
+        Box::pin(async move {
+            if fail_poisoned {
+                return Err(Status::unavailable("simulated peer transport poison"));
+            }
+            Err(Status::unimplemented("not configured"))
+        })
+    }
+}
+
+impl<B> Service<http::Request<B>> for ReplacementHoldPeer
+where
+    B: Body + Send + 'static,
+    B::Error: Into<StdError> + Send + 'static,
+{
+    type Response = http::Response<TonicBody>;
+    type Error = Infallible;
+    type Future = BoxFuture<Self::Response, Self::Error>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: http::Request<B>) -> Self::Future {
+        let handler = self.clone();
+        match request.uri().path() {
+            "/zinder.v1.wallet.WalletQuery/ServerInfo" => Box::pin(async move {
+                let codec = tonic_prost::ProstCodec::<
+                    wallet::ServerInfoResponse,
+                    wallet::ServerInfoRequest,
+                >::default();
+                Ok(tonic::server::Grpc::new(codec)
+                    .unary(handler, request)
+                    .await)
+            }),
+            "/zinder.v1.wallet.WalletQuery/VisibleTipBlock" => Box::pin(async move {
+                let codec = tonic_prost::ProstCodec::<
+                    wallet::BlockIdResponse,
+                    wallet::VisibleTipBlockRequest,
+                >::default();
+                Ok(tonic::server::Grpc::new(codec)
+                    .unary(handler, request)
+                    .await)
+            }),
+            "/zinder.v1.wallet.WalletQuery/ChainEvents" => {
+                self.chain_events_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let chunks: Arc<Vec<Result<wallet::ChainEventEnvelope, Status>>> =
+                    Arc::new(Vec::new());
+                Box::pin(async move {
+                    let codec = tonic_prost::ProstCodec::<
+                        wallet::ChainEventEnvelope,
+                        wallet::ChainEventsRequest,
+                    >::default();
+                    let mut grpc = tonic::server::Grpc::new(codec);
+                    Ok(grpc
+                        .server_streaming(ReplayWalletChunks(chunks), request)
+                        .await)
+                })
+            }
+            _ => Box::pin(async move {
+                let mut response = http::Response::new(TonicBody::default());
+                response.headers_mut().insert(
+                    Status::GRPC_STATUS,
+                    (tonic::Code::Unimplemented as i32).into(),
+                );
+                response.headers_mut().insert(
+                    http::header::CONTENT_TYPE,
+                    tonic::metadata::GRPC_CONTENT_TYPE,
+                );
+                Ok(response)
+            }),
+        }
+    }
+}
+
+async fn spawn_per_connection_replacement_server(
+    peer_one: ReplacementHoldPeer,
+    peer_two: ReplacementHoldPeer,
+) -> eyre::Result<(String, tokio::sync::watch::Sender<bool>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        let mut connection_index = 0_usize;
+        let mut accept_shutdown = shutdown_rx.clone();
+        loop {
+            let accepted = tokio::select! {
+                biased;
+                _ = accept_shutdown.wait_for(|stop| *stop) => break,
+                res = listener.accept() => res,
+            };
+            let Ok((stream, _)) = accepted else {
+                break;
+            };
+            let peer = if connection_index == 0 {
+                peer_one.clone()
+            } else {
+                peer_two.clone()
+            };
+            connection_index += 1;
+            let mut conn_shutdown = shutdown_rx.clone();
+            let incoming = futures_util::StreamExt::chain(
+                tokio_stream::once(Ok::<_, std::io::Error>(stream)),
+                tokio_stream::pending(),
+            );
+            tokio::spawn(async move {
+                let _server = Server::builder()
+                    .add_service(peer)
+                    .serve_with_incoming_shutdown(incoming, async move {
+                        let _ = conn_shutdown.wait_for(|stop| *stop).await;
+                    })
+                    .await;
+            });
+        }
+    });
+    Ok((format!("http://{addr}"), shutdown_tx))
+}
+
+async fn setup_replacement_test_client(
+    hold_first_server_info: bool,
+) -> eyre::Result<(
+    RemoteChainIndex,
+    tokio::sync::watch::Receiver<bool>,
+    tokio::sync::watch::Sender<bool>,
+    Arc<std::sync::atomic::AtomicU64>,
+    Arc<std::sync::atomic::AtomicU64>,
+    Arc<std::sync::atomic::AtomicU64>,
+    tokio::sync::watch::Sender<bool>,
+)> {
+    let (peer_one, arrived_rx, release_tx, peer1_stream_calls) =
+        ReplacementHoldPeer::held_poison_peer(zinder_proto::CONTRACT_REVISION);
+    peer_one
+        .hold_first_server_info
+        .store(hold_first_server_info, std::sync::atomic::Ordering::SeqCst);
+    let (peer_two, peer2_info_calls, peer2_stream_calls) = ReplacementHoldPeer::unheld(16);
+    let (endpoint, shutdown) = spawn_per_connection_replacement_server(peer_one, peer_two).await?;
+    let index = RemoteChainIndex::connect(RemoteOpenOptions {
+        endpoint,
+        network: Network::ZcashRegtest,
+    })?;
+    Ok((
+        index,
+        arrived_rx,
+        release_tx,
+        peer1_stream_calls,
+        peer2_info_calls,
+        peer2_stream_calls,
+        shutdown,
+    ))
+}
+
+#[tokio::test]
+async fn channel_replacement_holds_old_metadata_without_admitting_unsupported_replacement()
+-> eyre::Result<()> {
+    // Subcase A: An in-flight explicit server_info() response on Peer 1 (rev 17)
+    // held across channel replacement to Peer 2 (rev 16) cannot populate the
+    // replacement cache or admit ChainEvents on Peer 2.
+    {
+        let (index, mut arrived_rx, release_tx, peer1_streams, peer2_infos, peer2_streams, stop) =
+            setup_replacement_test_client(true).await?;
+        let clone = index.clone();
+        let held_probe = tokio::spawn({
+            let clone = clone.clone();
+            async move { clone.server_info().await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), arrived_rx.wait_for(|ready| *ready)).await??;
+        assert!(matches!(
+            index.current_epoch().await,
+            Err(IndexerError::ServiceUnavailable { .. })
+        ));
+        let _ = release_tx.send(true);
+        let held_info = tokio::time::timeout(Duration::from_secs(5), held_probe).await???;
+        assert_eq!(held_info.contract_revision, zinder_proto::CONTRACT_REVISION);
+        for handle in [&index, &clone] {
+            assert!(matches!(
+                handle
+                    .chain_events(EventStreamStart::EarliestRetained)
+                    .await,
+                Err(IndexerError::FailedPrecondition { .. })
+            ));
+        }
+        assert_eq!(peer1_streams.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(peer2_infos.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+        assert_eq!(peer2_streams.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let _ = stop.send(true);
+    }
+
+    // Subcase B: An in-flight chain_events() preflight whose Peer 1 (rev 17)
+    // response finishes after a concurrent clone rebuilds onto Peer 2 (rev 16)
+    // must re-probe Peer 2 and open zero streams on either peer.
+    {
+        let (index, mut arrived_rx, release_tx, peer1_streams, peer2_infos, peer2_streams, stop) =
+            setup_replacement_test_client(true).await?;
+        let clone = index.clone();
+        let inflight_events =
+            tokio::spawn(
+                async move { index.chain_events(EventStreamStart::EarliestRetained).await },
+            );
+        tokio::time::timeout(Duration::from_secs(5), arrived_rx.wait_for(|ready| *ready)).await??;
+        assert!(matches!(
+            clone.current_epoch().await,
+            Err(IndexerError::ServiceUnavailable { .. })
+        ));
+        let _ = release_tx.send(true);
+        let inflight_result =
+            tokio::time::timeout(Duration::from_secs(5), inflight_events).await??;
+        assert!(matches!(
+            inflight_result,
+            Err(IndexerError::FailedPrecondition { .. })
+        ));
+        assert_eq!(peer1_streams.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(peer2_infos.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+        assert_eq!(peer2_streams.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let _ = stop.send(true);
+    }
+
+    // Subcase C: Warm-cached rev 17 on Peer 1 is cleared when current_epoch()
+    // rebuilds onto Peer 2 (rev 16), so subsequent chain_events() fails closed
+    // without opening a stream on Peer 2.
+    {
+        let (index, _, _, peer1_streams, peer2_infos, peer2_streams, stop) =
+            setup_replacement_test_client(false).await?;
+        let clone = index.clone();
+        let warm_info = index.server_info().await?;
+        assert_eq!(warm_info.contract_revision, zinder_proto::CONTRACT_REVISION);
+        assert!(matches!(
+            clone.current_epoch().await,
+            Err(IndexerError::ServiceUnavailable { .. })
+        ));
+        assert!(matches!(
+            index.chain_events(EventStreamStart::EarliestRetained).await,
+            Err(IndexerError::FailedPrecondition { .. })
+        ));
+        assert_eq!(peer1_streams.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(peer2_infos.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+        assert_eq!(peer2_streams.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let _ = stop.send(true);
     }
     Ok(())
 }

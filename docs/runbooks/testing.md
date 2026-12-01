@@ -443,7 +443,6 @@ are set:
 | `ZINDER_TEST_NU7_BURST_REPORT` | Set to `1` to log the NU7 broadcast measurements when running against Zebra. |
 | `ZINDER_TEST_PARITY_ZINDER_ADDR`, `ZINDER_TEST_PARITY_LIGHTWALLETD_ADDR` | The `live::parity_against_lightwalletd` tests |
 | `ZINDER_TEST_ZINGOLIB_BIN`, `ZINDER_TEST_ZINGOLIB_SERVER` | The Zingolib real-client flow |
-| `ZINDER_TEST_COMPACT_*` | The two `live::compact_blocks_process` tests |
 | `ZINDER_TEST_CANONICAL_BLOCK_COUNT` | The block count of the Testnet or Mainnet checkpoint tracer (default 1,000) |
 
 When you record evidence, count only the tests that exercised the node.
@@ -737,9 +736,8 @@ percentiles. See [wallet mempool timing](../reference/lightwalletd-compatibility
 
 Use the pinned Regtest node and mined chain from [Regtest through NU7](#regtest-through-nu7).
 The [light-wallet profile](../reference/configuration.md#light-wallet-profile) serves wallet RPCs with one canonical store and ingest
-control. Both `compact-blocks` and `light-wallet` check the
-writer's canonical fence when admitting a reader. Light-wallet serving also requires
-the writer to attest the reader's upgrade schedule. It uses the node for
+control. Light-wallet serving checks the writer's canonical fence when admitting
+a reader and also requires the writer to attest the reader's upgrade schedule. It uses the node for
 transparent balances, UTXOs, address history, transaction submission, and the
 recommended fee. Each forwarded read checks that the node holds, on its best
 chain, the tip of the reader the request captured. A broadcast checks the

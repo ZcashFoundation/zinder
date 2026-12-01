@@ -255,7 +255,7 @@ docker compose --env-file deploy/profiles/testnet/deploy.env \
 
 ## Which wallets an endpoint can serve
 
-A configuration can pass a smoke test and still fail a wallet's restore or first sync. Pick the configuration from the wallets you plan to advertise the endpoint to. `wallet` is the recommended configuration for every wallet below. `compact-blocks` cannot serve most of them, and Zallet has a hard requirement for full blocks. [Lightwalletd compatibility](../reference/lightwalletd-compatibility.md) describes each method.
+A configuration can pass a smoke test and still fail a wallet's restore or first sync. Pick the configuration from the wallets you plan to advertise the endpoint to. `wallet` is the recommended configuration for every wallet below, and Zallet has a hard requirement for full blocks. [Lightwalletd compatibility](../reference/lightwalletd-compatibility.md) describes each method.
 
 | Wallet | Configuration to advertise | Wallet behavior behind it |
 | --- | --- | --- |
@@ -273,7 +273,7 @@ The file names point into each wallet's repository.
 
 ### Serving mode
 
-`compact-blocks` serving answers only `GetLightdInfo`, `GetLatestBlock`, `GetBlock`, and `GetBlockRange`. It returns `UNIMPLEMENTED` for every other method except `Ping`, so ZODL, Slipstream, Zingo, Edge, and Vizor cannot sync from it. Do not advertise a `compact-blocks` endpoint to them. See [Runtime serving selection](../reference/lightwalletd-compatibility.md#runtime-serving-selection).
+`wallet` serves every lightwalletd method from the local canonical and wallet stores. `light-wallet` serves block reads, tree states, and subtree roots locally and forwards transparent address reads, omitted transaction bodies, broadcasts, and fee reads to `[node]`. See [Runtime serving selection](../reference/lightwalletd-compatibility.md#runtime-serving-selection).
 
 <a id="history-from-block-1"></a>
 

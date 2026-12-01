@@ -129,11 +129,11 @@ pub enum IndexerError {
     /// this range sent them.
     ///
     /// When `cause` breaks the stream contract, such as a nested
-    /// [`Self::MalformedResponse`] from a later call of a bounded range, that
-    /// call may already have sent blocks that are wrong even below the
-    /// cutoff, so [`Self::compact_range_settled_tip`] returns `None`. Handle
-    /// a nested contract error exactly as a bare one: discard the partial
-    /// range or verify it independently. `settled_tip` stays for diagnostics.
+    /// [`Self::MalformedResponse`], the stream may already have sent blocks
+    /// that are wrong even below the cutoff, so
+    /// [`Self::compact_range_settled_tip`] returns `None`. Handle a nested
+    /// contract error exactly as a bare one: discard the partial range or
+    /// verify it independently. `settled_tip` stays for diagnostics.
     ///
     /// [`Self::retry_policy`] is [`RetryPolicy::RefreshChainEpoch`] when
     /// `cause` can be retried, because retrying the same pinned request can
@@ -262,13 +262,12 @@ pub enum IndexerError {
         first_available_height: BlockHeight,
     },
 
-    /// The server answered a transaction lookup with `NOT_FOUND` but without
-    /// the typed absence signal, so the answer may be a storage or history
-    /// failure rather than an absence.
+    /// The server answered a transaction lookup with `NOT_FOUND` without typed
+    /// transaction-absence or history-floor metadata, so the answer may be a
+    /// storage, mempool, or history failure rather than a proven absence.
     ///
-    /// Servers below native contract revision 6 answer this way for every
-    /// miss. Treat the transaction's status as unknown until the indexer is
-    /// upgraded.
+    /// Treat the transaction's status as unknown and inspect the indexer or
+    /// upstream store before assuming the transaction is absent.
     #[error("transaction absence is unverified: {message}")]
     TransactionAbsenceUnverified {
         /// Human-readable gRPC status message.
@@ -586,19 +585,6 @@ impl IndexerError {
             | Self::MalformedResponse { .. }
             | Self::NetworkMismatch { .. }
             | Self::RemoteFailure { .. } => None,
-        }
-    }
-
-    /// Returns the settled tip a compact-range error carries, whatever its
-    /// cause, for the client's own consistency checks.
-    #[cfg(feature = "remote")]
-    pub(crate) const fn reported_compact_range_settled_tip(&self) -> Option<BlockId> {
-        if let Self::CompactRangeEpochUnavailable { settled_tip }
-        | Self::CompactRangeInterrupted { settled_tip, .. } = self
-        {
-            Some(*settled_tip)
-        } else {
-            None
         }
     }
 

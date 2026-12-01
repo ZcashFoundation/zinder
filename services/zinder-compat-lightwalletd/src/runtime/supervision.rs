@@ -32,7 +32,7 @@ impl WalletServingTasks {
     }
 }
 
-/// The background tasks of compact-blocks serving.
+/// The background tasks of light-wallet canonical serving.
 pub(crate) struct CompactBlocksServingTasks {
     pub(crate) compact_block_publisher: JoinHandle<Result<(), CompactBlockServingError>>,
     pub(crate) node_tip_witness: JoinHandle<()>,
@@ -184,7 +184,7 @@ mod tests {
     #[tokio::test]
     async fn every_compact_blocks_serving_task_is_supervised_by_name() {
         for ended_task in ["compact-block publisher", "node-tip witness"] {
-            let serving_readiness = CompactServingReadiness::new(Readiness::default());
+            let serving_readiness = CompactServingReadiness::for_light_wallet(Readiness::default());
             let readiness = serving_readiness.runtime();
             run_with_ended_task(
                 ended_task,

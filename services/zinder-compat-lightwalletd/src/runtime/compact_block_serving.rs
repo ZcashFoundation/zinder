@@ -1,8 +1,8 @@
-//! Private compact-blocks compatibility composition.
+//! Private canonical-secondary publisher for light-wallet compatibility serving.
 //!
 //! This module owns the canonical-secondary lifecycle that publishes the
-//! reader [`crate::CompactBlocksGrpcAdapter`] serves. No compact-only
-//! topology type crosses the binary boundary.
+//! reader [`crate::CanonicalReaderSlot`] serves for light-wallet mode. No
+//! canonical-only topology type crosses the binary boundary.
 //!
 //! Both generations open on one block cache that the publisher owns, so the
 //! configured cache size bounds the process, and a generation opened on a
@@ -103,25 +103,16 @@ enum ConvergenceFailure {
     Storage(CompactBlockServingError),
 }
 
-/// Readiness inputs and reader admission policy for the selected canonical serving mode.
+/// Readiness inputs and reader admission policy for light-wallet canonical serving.
 #[derive(Clone)]
 pub(crate) struct CompactServingReadiness {
     inputs: zinder_query::WalletServingReadiness,
-    requires_writer_schedule: bool,
 }
 
 impl CompactServingReadiness {
-    pub(crate) fn new(runtime: Readiness) -> Self {
-        Self {
-            inputs: zinder_query::WalletServingReadiness::pair_only(runtime),
-            requires_writer_schedule: false,
-        }
-    }
-
     pub(crate) fn for_light_wallet(runtime: Readiness) -> Self {
         Self {
             inputs: zinder_query::WalletServingReadiness::with_node_and_ingest_control(runtime),
-            requires_writer_schedule: true,
         }
     }
 
@@ -138,26 +129,21 @@ impl CompactServingReadiness {
     }
 
     fn begin_refresh(&self, attestation: &mut WriterAttestation, reader: &RocksDbCanonicalReader) {
-        if self.requires_writer_schedule {
-            self.inputs.begin_canonical_refresh(
-                attestation,
-                reader.event_fence().visible_tip().height.value(),
-            );
-        }
+        self.inputs.begin_canonical_refresh(
+            attestation,
+            reader.event_fence().visible_tip().height.value(),
+        );
     }
 
     fn confirm_attestation(&self) {
-        if self.requires_writer_schedule {
-            self.inputs.confirm_canonical_attestation();
-        }
+        self.inputs.confirm_canonical_attestation();
     }
 
     fn accepts_reader_schedule(
-        &self,
         status: &CanonicalWriterStatusResponse,
         schedule: Option<&CanonicalActivationSchedule>,
     ) -> bool {
-        !self.requires_writer_schedule || writer_attests_network_upgrade_schedule(status, schedule)
+        writer_attests_network_upgrade_schedule(status, schedule)
     }
 
     fn observe_reader_schedule(
@@ -166,7 +152,7 @@ impl CompactServingReadiness {
         status: &CanonicalWriterStatusResponse,
         reader: &RocksDbCanonicalReader,
     ) -> bool {
-        if self.accepts_reader_schedule(status, reader.network_upgrade_schedule()) {
+        if Self::accepts_reader_schedule(status, reader.network_upgrade_schedule()) {
             return true;
         }
         attestation.withdraw_allowance();
@@ -784,9 +770,10 @@ impl CanonicalFenceProbe for CandidateFenceProbe<'_> {
 
     fn attests_writer_schedule(&self, status: &CanonicalWriterStatusResponse) -> bool {
         self.candidate.as_ref().is_some_and(|candidate| {
-            self.served
-                .readiness
-                .accepts_reader_schedule(status, candidate.network_upgrade_schedule())
+            CompactServingReadiness::accepts_reader_schedule(
+                status,
+                candidate.network_upgrade_schedule(),
+            )
         })
     }
 

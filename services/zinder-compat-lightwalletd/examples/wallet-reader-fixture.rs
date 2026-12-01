@@ -24,11 +24,16 @@ use zinder_core::{
     wire::{encode_internal_block_hash, encode_internal_transaction_id},
 };
 use zinder_proto::{
-    compat::lightwalletd as lwd, v1::ingest::canonical_control_server::CanonicalControlServer,
+    compat::lightwalletd as lwd,
+    v1::ingest::{
+        canonical_control_server::CanonicalControlServer,
+        ingest_control_server::IngestControlServer,
+    },
 };
 use zinder_store::CanonicalEventFence;
 use zinder_testkit::{
     CanonicalBaseline, CanonicalWriterFixture, ChainFixture, FixtureTransactionRows,
+    IngestControlFixtureService,
 };
 
 #[path = "../tests/common/canonical_control.rs"]
@@ -233,6 +238,9 @@ async fn main() -> eyre::Result<()> {
     };
     let server = tokio::spawn(async move {
         Server::builder()
+            .add_service(IngestControlServer::new(IngestControlFixtureService::new(
+                network,
+            )))
             .add_service(CanonicalControlServer::new(service))
             .serve_with_incoming_shutdown(
                 TcpListenerStream::new(listener),

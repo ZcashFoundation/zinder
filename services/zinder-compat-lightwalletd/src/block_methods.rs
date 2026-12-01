@@ -1,10 +1,10 @@
 //! The block methods of `CompactTxStreamer` that both serving modes answer:
-//! `GetLightdInfo`, `GetLatestBlock`, `GetBlock`, and `GetBlockRange`, and the
-//! nullifier variants that wallet serving adds.
+//! `GetLightdInfo`, `GetLatestBlock`, `GetBlock`, `GetBlockRange`, and their
+//! nullifier variants.
 //!
 //! Each mode supplies only its canonical reads, through
 //! [`CompactBlockReads`]: wallet serving reads through `WalletQueryApi` at its
-//! serving pair, and compact-blocks serving through the
+//! serving pair, and light-wallet serving through the
 //! `RocksDbCanonicalReader` of its published generation. A request captures
 //! one chain view and makes every read at it, so one response never mixes two
 //! chain epochs. A block-range stream reads its first chunk at that view and

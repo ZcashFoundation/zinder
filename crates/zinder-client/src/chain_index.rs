@@ -1150,12 +1150,11 @@ pub trait ChainIndex: Send + Sync + 'static {
     /// its first error.
     ///
     /// The range can be any width inside the endpoint's retained history.
-    /// For a range wider than 1,000 blocks, [`crate::RemoteChainIndex`] first
-    /// reads `ServerInfo`. When the endpoint advertises
-    /// `Capability::WideCompactBlockRange`, it asks for the range in one call.
-    /// Otherwise it makes consecutive calls of at most 1,000 blocks, pinned
-    /// to `at_epoch_id` or, when that is absent, to the current epoch it reads
-    /// first.
+    /// For a range wider than 1,000 blocks, [`crate::RemoteChainIndex`]
+    /// checks the endpoint's advertised capabilities and requires
+    /// `Capability::WideCompactBlockRange`, failing closed with
+    /// [`IndexerError::FailedPrecondition`] if the endpoint does not
+    /// advertise it.
     ///
     /// A wide stream reads blocks at or below its epoch's settled tip from
     /// later epochs, because they never change, and checks every block above
@@ -1348,8 +1347,9 @@ pub trait ChainIndex: Send + Sync + 'static {
     ///   pin, the indexer still reports a pending transaction as
     ///   [`TxStatus::InMempool`] and returns this error only when the mempool
     ///   missed too.
-    /// - [`IndexerError::TransactionAbsenceUnverified`]: the server predates
-    ///   the typed absence signal and its `NOT_FOUND` is ambiguous.
+    /// - [`IndexerError::TransactionAbsenceUnverified`]: the server answered
+    ///   `NOT_FOUND` without the typed absence signal or history floor metadata,
+    ///   so the lookup result is ambiguous.
     /// - [`IndexerError::ChainEpochPinUnavailable`]: the pinned epoch is not
     ///   served or, without a pin, the writer's mempool view has not yet caught
     ///   up with the writer's chain epoch. Retry the lookup.
@@ -1681,9 +1681,8 @@ pub trait EndpointBackedIndex: ChainIndex {
 
     /// Opens a visible chain-event stream, or resumes the family of a supplied cursor.
     ///
-    /// On server revisions 8 and 9, a synthesized reorg after pruning ends
-    /// the stream with [`IndexerError::ChainEventCursorExpired`]. Rebuild from
-    /// the earliest retained event. Retained events can resume normally.
+    /// [`crate::RemoteChainIndex`] verifies native wallet contract revision `17`
+    /// or later via `ServerInfo` before opening the stream.
     ///
     /// The stream fails with [`IndexerError::MalformedResponse`] instead of
     /// yielding an event whose `event_sequence` does not strictly increase or
@@ -1710,8 +1709,8 @@ pub trait EndpointBackedIndex: ChainIndex {
     /// Streams chain events for the requested family.
     ///
     /// A [Settled](ChainEventStreamFamily::Settled) subscription delivers each
-    /// newly settled range as a commit and requires wallet contract revision 12
-    /// or later. When resuming from a cursor, the default
+    /// newly settled range as a commit on endpoints supporting the current
+    /// contract revision. When resuming from a cursor, the default
     /// [Visible](ChainEventStreamFamily::Visible) selection accepts either
     /// family. Selecting Settled requires a Settled cursor.
     ///

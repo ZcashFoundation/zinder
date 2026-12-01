@@ -31,7 +31,7 @@ fn block_range() -> lightwalletd::BlockRange {
 
 #[tokio::test]
 async fn one_connection_admits_a_head_range_and_four_prefetches() -> Result<()> {
-    let runtime = CompatProcess::start("compact-blocks", None).await?;
+    let runtime = CompatProcess::start("light-wallet", None).await?;
     let endpoint = range_endpoint(&runtime)?;
     let range = block_range();
     let mut wallet = CompactTxStreamerClient::new(endpoint.connect().await?);
@@ -51,7 +51,7 @@ async fn shared_ip_quota_admits_parallel_ranges_and_reopened_heads() -> Result<(
         let settings = format!(
             "trust_proxy_client_address = true\n[compat.range_admission]\nclient_key = \"{client_key}\""
         );
-        let runtime = CompatProcess::start_with_settings("compact-blocks", None, &settings).await?;
+        let runtime = CompatProcess::start_with_settings("light-wallet", None, &settings).await?;
         let endpoint = range_endpoint(&runtime)?;
         let mut connections = Vec::new();
         let mut heads = Vec::new();

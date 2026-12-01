@@ -6,11 +6,11 @@ use zinder_core::{
 };
 
 use crate::{
-    ChainIndex, CompactBlockSyncCheckpoint, CompactRangeQuery, IndexStream, IndexerError,
-    RemoteChainIndex, RetryPolicy,
+    Capability, ChainIndex, CompactBlockSyncCheckpoint, CompactRangeQuery, IndexStream,
+    IndexerError, RemoteChainIndex, RetryPolicy,
     remote::{
-        BoundedRangeRequests, CompactRangeFailure, CompactRangeStream, compact_range_needs_wide,
-        later_call_error, settled_tip_error,
+        AdmittedChannel, CompactRangeFailure, CompactRangeStream, compact_range_needs_wide,
+        settled_tip_error,
     },
     retry::ReadBackoff,
 };
@@ -145,8 +145,7 @@ struct CompactBlockSync {
 
 struct PinnedCompactRange {
     epoch: ChainEpoch,
-    bounded: bool,
-    completed_call: bool,
+    wide_admission: Option<AdmittedChannel>,
 }
 
 struct ActiveCompactCall {
@@ -237,7 +236,6 @@ impl CompactBlockSync {
             })?
             else {
                 self.active = None;
-                pin.completed_call = true;
                 continue;
             };
             let checkpoint =
@@ -294,18 +292,21 @@ impl CompactBlockSync {
             Self::verify_checkpoint(index, checkpoint, epoch).await?;
         }
         let end = range.end.min(epoch.visible_tip_height);
-        let bounded = match next_height(range.start, checkpoint) {
-            Some(start) if start <= end && compact_range_needs_wide(start, end) => index
-                .capability_descriptor()
-                .await?
-                .compact_block_range_limit()
-                .is_some(),
-            _ => false,
+        let wide_admission = if let Some(start) = next_height(range.start, checkpoint)
+            && start <= end
+            && compact_range_needs_wide(start, end)
+        {
+            Some(
+                index
+                    .require_capabilities_channel(&[Capability::WideCompactBlockRange])
+                    .await?,
+            )
+        } else {
+            None
         };
         Ok(PinnedCompactRange {
             epoch,
-            bounded,
-            completed_call: false,
+            wide_admission,
         })
     }
 
@@ -315,16 +316,27 @@ impl CompactBlockSync {
         checkpoint: Option<CompactBlockSyncCheckpoint>,
         pin: &PinnedCompactRange,
     ) -> Result<Option<ActiveCompactCall>, CompactRangeFailure> {
+        const WIDE_CAPABILITY: &[Capability] = &[Capability::WideCompactBlockRange];
         let end = range.end.min(pin.epoch.visible_tip_height);
         let Some(start) = next_height(range.start, checkpoint).filter(|start| *start <= end) else {
             return Ok(None);
         };
-        let end = if pin.bounded {
-            BoundedRangeRequests::new(start, end)
-                .next()
-                .map_or(end, |(_, last)| last)
+        let wide_admission = if compact_range_needs_wide(start, end) {
+            let admitted = match &pin.wide_admission {
+                Some(admitted) if index.slot_matches_active(admitted) => admitted.clone(),
+                Some(_) | None => index
+                    .require_capabilities_channel(WIDE_CAPABILITY)
+                    .await
+                    .map_err(CompactRangeFailure::from)?,
+            };
+            Some(admitted)
         } else {
-            end
+            None
+        };
+        let required = if wide_admission.is_some() {
+            WIDE_CAPABILITY
+        } else {
+            &[]
         };
         let blocks = index
             .compact_block_range_call_with_retry_hint(
@@ -333,7 +345,8 @@ impl CompactBlockSync {
                     ..CompactRangeQuery::new(start, end)
                 },
                 Some(settled_tip(pin.epoch)),
-                pin.bounded,
+                wide_admission.as_ref(),
+                required,
             )
             .await
             .map_err(|failure| failure.map_error(|error| call_error(error, pin, checkpoint)))?;
@@ -458,9 +471,7 @@ fn call_error(
     opened_from: Option<CompactBlockSyncCheckpoint>,
 ) -> IndexerError {
     let cutoff = settled_tip(pin.epoch);
-    let error = if pin.completed_call {
-        later_call_error(error, cutoff)
-    } else if error.compact_range_settled_tip().is_some() {
+    let error = if error.compact_range_settled_tip().is_some() {
         settled_tip_error(error, cutoff)
     } else {
         error
