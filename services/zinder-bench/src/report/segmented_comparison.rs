@@ -40,11 +40,11 @@ pub const SIZE_WITH_PG_WAL_DIRECTORY_STATISTIC: &str =
 /// re-read of the stored rows.
 pub const MATCHED_CANONICAL_PUBLICATION_MODE: &str = "trusted-fresh";
 /// Provisional wallet tables the `PostgreSQL` arm builds.
-pub const POSTGRES_WALLET_TABLES: [&str; 2] = ["wallet_utxo", "wallet_address_tx"];
+pub const POSTGRES_WALLET_TABLES: [&str; 5] =
+    crate::postgres_segmented::schema::WALLET_PROJECTION_TABLES;
 /// `RocksDB` wallet families with no `PostgreSQL` counterpart in the provisional schema.
-pub const ROCKSDB_WALLET_FAMILIES_ABSENT_IN_POSTGRES: [&str; 5] = [
+pub const ROCKSDB_WALLET_FAMILIES_ABSENT_IN_POSTGRES: [&str; 4] = [
     "transparent_address_balance",
-    "reorg_undo",
     "block_hash_by_height",
     "utxo_set_commitment",
     "wallet_projection_digest",

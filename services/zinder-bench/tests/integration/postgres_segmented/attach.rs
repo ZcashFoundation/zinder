@@ -1,7 +1,7 @@
 //! Attach runs that continue a completed segmented `PostgreSQL` build, and the
 //! phase log a run keeps when it fails after the build.
 
-use std::{num::NonZeroU32, path::Path};
+use std::{num::NonZeroU32, path::Path, sync::Arc};
 
 use async_trait::async_trait;
 use eyre::{Result, eyre};
@@ -9,16 +9,24 @@ use tempfile::{TempDir, tempdir};
 use zebra_chain::{block::Block, serialization::ZcashDeserializeInto};
 use zinder_bench::{
     canonical_fixture_replay::capture_canonical_fixture_replay_plan,
-    fixture::{CapturedBlockId, CapturedSubtreeRoot, FixtureManifest, SubtreeRootSet},
+    fixture::{
+        CapturedBlockId, CapturedSubtreeRoot, FixtureManifest, FixtureNodeSource, SubtreeRootSet,
+    },
     postgres_segmented::{
         PostgresSegmentedConfig, PostgresSegmentedRunReport, RangeStreamingConfig, TipPhaseLayout,
-        attach::AttachConfig,
+        attach::{AttachConfig, attach_writer_session},
         database::{close_postgres, connect_postgres},
+        loader::{WriterFenceHandle, mark_schema_completed},
         mark_build_report_validated,
         pooler::read_pgbouncer_settings,
-        reader::ReaderConnectionMode,
+        reader::{
+            ReaderConnectionMode, ValidationExpectations, validate_persisted_state_read_only,
+        },
         run_postgres_segmented_benchmark,
-        schema::MAX_SETTLED_SEGMENT_BYTES,
+        schema::{BENCHMARK_LEASE_DURATION_MS, MAX_SETTLED_SEGMENT_BYTES},
+        segment_blob_store::LocalSegmentBlobStore,
+        tip_follow::{TipAdvanceTarget, TipFollowParameters, TipFollowState},
+        wallet_tables::decode_output_spends,
     },
     report::{FixtureSummary, build_postgres_segmented_storage_report},
 };
@@ -209,6 +217,9 @@ fn segmented_config(
         reader_database_url: None,
         pooler_admin_database_url: None,
         schema_name: schema_name.to_owned(),
+        // Every run of one test shares its log directory, so an attach run
+        // reads the blobs its build sealed.
+        segment_blob_directory: phase_log.with_file_name("segment-blobs"),
         reader_mode: ReaderConnectionMode::Direct,
         full_blocks: false,
         max_segment_bytes: MAX_SETTLED_SEGMENT_BYTES,
@@ -747,18 +758,25 @@ async fn assert_persisted_frontiers_match(
 
 async fn assert_reloaded_output_was_spent(database_url: &str, schema: &str) -> Result<()> {
     let conn = connect_postgres(database_url, "reading attached wallet rows").await?;
-    let spent_from_build: i64 = conn
+    let creators_from_build = conn
         .client
-        .query_one(
+        .query(
             &format!(
-                "SELECT COUNT(*) FROM {schema}.wallet_utxo
-                 WHERE spent_at_height = 7 AND block_height <= {BUILD_BLOCKS}"
+                "SELECT s.spends FROM {schema}.wallet_tx_spends AS s
+                 JOIN {schema}.transaction_location AS t ON t.txid = s.creating_txid
+                 WHERE t.block_height <= {BUILD_BLOCKS}"
             ),
             &[],
         )
-        .await?
-        .get(0);
+        .await?;
     close_postgres(conn).await?;
+    let mut spent_from_build = 0_usize;
+    for row in creators_from_build {
+        spent_from_build += decode_output_spends(row.get(0))?
+            .iter()
+            .filter(|spend| spend.spending_height == 7)
+            .count();
+    }
     assert!(
         spent_from_build >= 1,
         "a tip block must spend an output the build created"
@@ -775,7 +793,7 @@ async fn assert_pooler_settings_read() -> Result<()> {
     })?;
     let settings = read_pgbouncer_settings(&admin_url, &reader_url).await?;
     assert_eq!(settings.pool_mode, "transaction");
-    assert!(settings.max_prepared_statements > 0);
+    assert!(settings.default_pool_size > 0);
     Ok(())
 }
 
@@ -807,5 +825,149 @@ async fn a_run_that_fails_after_the_build_keeps_its_completed_phases() -> Result
         logged_phases(&phase_log)?,
         ["build", "footprint", "fresh_validation"]
     );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh disposable PostgreSQL database"]
+async fn attach_rolls_back_inherited_live_tail_and_replays_cleanly() -> Result<()> {
+    let database_url = std::env::var(DATABASE_URL_ENV)
+        .map_err(|_| eyre!("set {DATABASE_URL_ENV} to a fresh disposable database"))?;
+    let fixtures = write_attach_fixtures().await?;
+    let logs = tempdir()?;
+    let schema = "zinder_bench_seg_attach_rollback";
+
+    let mut build_cfg = segmented_config(
+        fixtures.build.path(),
+        &database_url,
+        schema,
+        &logs.path().join("build.phases.jsonl"),
+    );
+    build_cfg.settled_segment_blocks = 4;
+    build_cfg.live_tail_max_blocks = 4;
+    let _ = run_postgres_segmented_benchmark(build_cfg).await?;
+    mark_build_report_validated(&database_url, schema).await?;
+
+    let mut attach_cfg = attach_config(
+        &fixtures,
+        &database_url,
+        schema,
+        &logs.path().join("attach.phases.jsonl"),
+    );
+    attach_cfg.settled_segment_blocks = 4;
+    attach_cfg.live_tail_max_blocks = 4;
+    attach_cfg.range_streaming = None;
+    let mut attached = attach_writer_session(&attach_cfg).await?;
+    assert_eq!(attached.initial_tail.len(), 4);
+    assert!(
+        attached
+            .initial_tail
+            .iter()
+            .all(|block| block.pre_block_checkpoint.is_some()),
+        "replayed attached live tail must carry pre-block checkpoints"
+    );
+
+    let blob_store = LocalSegmentBlobStore::open_shared(&attach_cfg.segment_blob_directory)?;
+    let mut tip_state = TipFollowState::new(
+        TipFollowParameters {
+            network: Network::ZcashRegtest,
+            schema_name: schema.to_owned(),
+            fence: WriterFenceHandle {
+                writer_epoch: attached.writer_epoch,
+                lease_duration_ms: BENCHMARK_LEASE_DURATION_MS,
+            },
+            full_blocks: false,
+            max_segment_bytes: MAX_SETTLED_SEGMENT_BYTES,
+            settled_segment_blocks: 4,
+            live_tail_max_blocks: 4,
+            mempool_churn_txs_per_block: 0,
+            segment_blob_store: Arc::clone(&blob_store),
+        },
+        attached.initial_tail.clone(),
+        attached.initial_max_segment_bytes,
+    );
+    let (removed, rollback) = tip_state
+        .rollback_live_tail(
+            &mut attached.writer_conn.client,
+            &mut attached.prepare_state,
+            &mut attached.wallet_projection,
+            BlockHeight::new(2),
+        )
+        .await?;
+    assert_eq!(removed.len(), 4);
+    assert_eq!(rollback.removed_blocks, 4);
+    replay_and_validate_attached_rollback(
+        &database_url,
+        schema,
+        fixtures.chain.path(),
+        &mut tip_state,
+        (attached, blob_store.as_ref()),
+    )
+    .await
+}
+
+async fn replay_and_validate_attached_rollback(
+    database_url: &str,
+    schema: &str,
+    chain_fixture: &Path,
+    tip_state: &mut TipFollowState,
+    (mut attached, blob_store): (
+        zinder_bench::postgres_segmented::attach::AttachedTipSession,
+        &dyn zinder_bench::postgres_segmented::segment_blob_store::SegmentBlobStore,
+    ),
+) -> Result<()> {
+    let chain_manifest = FixtureManifest::read(chain_fixture)?;
+    let chain_source = FixtureNodeSource::open(chain_fixture, &chain_manifest)?;
+    let mut target = TipAdvanceTarget {
+        source: &chain_source,
+        prepare_state: &mut attached.prepare_state,
+        wallet_projection: &mut attached.wallet_projection,
+    };
+    tip_state
+        .advance_height_range(&mut attached.writer_conn.client, &mut target, Some((3, 12)))
+        .await?;
+    let expected_seq = chain_manifest
+        .canonical_block_facts_digest_evidence
+        .sequence_digest_sha256;
+    assert_eq!(
+        hex::encode(
+            attached
+                .prepare_state
+                .sequence_builder
+                .clone()
+                .finish()
+                .as_bytes()
+        ),
+        expected_seq
+    );
+    mark_schema_completed(&attached.writer_conn.client, schema, &expected_seq).await?;
+    close_postgres(attached.writer_conn).await?;
+
+    let (tip_height, tip_hash, _) = attached
+        .prepare_state
+        .last_block_meta
+        .ok_or_else(|| eyre!("missing tip meta after attach replay"))?;
+    let expectations = ValidationExpectations {
+        schema_name: schema.to_owned(),
+        network: Network::ZcashRegtest,
+        full_blocks: false,
+        max_segment_bytes: MAX_SETTLED_SEGMENT_BYTES,
+        live_tail_max_blocks: 4,
+        expected_first_height: attached.evidence.build_first_height,
+        expected_tip_height: tip_height,
+        expected_tip_hash: tip_hash,
+        expected_sequence_digest_hex: expected_seq,
+        expected_transaction_location_rows: attached.prepare_state.total_tx_count,
+        expected_block_header_rows: 12,
+        expected_tree_state_checkpoint_rows: attached.prepare_state.total_checkpoint_count,
+        expected_subtree_root_rows: attached.prepare_state.total_subtree_root_count,
+        expected_unspent_outputs: attached.wallet_projection.live_utxo_count(),
+        expected_spent_outputs: attached.wallet_projection.utxo_count()
+            - attached.wallet_projection.live_utxo_count(),
+        expected_address_tx_entries: attached.wallet_projection.address_tx_count(),
+    };
+    let reader_conn = connect_postgres(database_url, "fresh attach rollback reader").await?;
+    validate_persisted_state_read_only(&reader_conn.client, &expectations, blob_store).await?;
+    close_postgres(reader_conn).await?;
     Ok(())
 }

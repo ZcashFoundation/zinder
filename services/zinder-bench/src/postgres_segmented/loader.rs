@@ -1,31 +1,41 @@
 //! Streaming bulk fixture ingestion, binary `COPY`, finalized index creation,
 //! fenced lease management, and atomic incremental tip+settlement commits.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio_postgres::binary_copy::BinaryCopyInWriter;
 use tokio_postgres::types::Type;
 use tokio_postgres::{Client, Transaction};
 use zinder_core::wire::{
-    encode_address_script_hash, encode_internal_block_hash, encode_internal_transaction_id,
+    decode_internal_block_hash, encode_internal_block_hash, encode_internal_transaction_id,
     encode_zinder_native_chain_name,
 };
-use zinder_core::{BlockHash, BlockHeight, Network, ShieldedProtocol, SubtreeRootArtifact};
+use zinder_core::{
+    BlockHash, BlockHeight, Network, ShieldedProtocol, SubtreeRootArtifact, TransparentOutPoint,
+};
 
 use crate::error::BenchError;
 use crate::fixture::{FixtureManifest, FixtureNodeSource};
 
-use super::database::{candidate_error, postgres_error, u32_to_i64, u64_to_i64, usize_to_i64};
+use super::database::{
+    candidate_error, i64_to_u32, postgres_error, u32_to_i64, u64_to_i64, usize_to_i64,
+};
 use super::schema::{
     BENCHMARK_WRITER_ID, POSTGRES_SEGMENTED_CONTRACT_IDENTITY, POSTGRES_SEGMENTED_SCHEMA_VERSION,
     build_analyze_sql, build_create_schema_sql, build_finalize_schema_sql,
     build_wallet_analyze_sql, build_wallet_finalize_schema_sql,
 };
+use super::segment_blob_store::{SegmentBlobStore, persist_sealed_bundle_blobs};
 use super::segment_builder::{
     PreparedSegmentedBlock, SealedSegmentBundle, SealedSegmentBytes, seal_settled_segments,
 };
 use super::wallet_projection::{
-    LiveUtxoEntry, ProvisionalWalletProjection, WalletAddressTxRow, WalletBlockDelta, WalletUtxoRow,
+    LiveUtxoEntry, ProvisionalWalletProjection, WalletBlockDelta, WalletRollback,
+};
+use super::wallet_tables::{
+    copy_address_tx_staging, copy_spend_staging, copy_unspent_outputs, persist_tip_wallet_delta,
+    rollback_wallet_live_tail, seal_wallet_live_tail,
 };
 
 pub use super::preparation::{StreamingPrepareState, prepare_block_range_from_source};
@@ -46,6 +56,9 @@ pub struct WriterFenceHandle {
 }
 
 /// Pre-sealed settled-segment bundle trio applied atomically inside a fenced commit.
+///
+/// Its blobs are already durable in the segment blob store, so committing
+/// it only inserts their catalog rows and retires the sealed live-tail rows.
 #[derive(Clone, Debug)]
 pub struct PendingSealTransition {
     /// Sealed `ZSHRNG02`, `ZSTSUP01`, and optional `ZSBLKB01` segments.
@@ -62,6 +75,71 @@ pub struct PendingSealTransition {
     pub seal_count: usize,
     /// Largest single settled segment payload across `bundles`.
     pub max_segment_bytes_observed: u64,
+    /// Post-seal live-tail base anchor written to `schema_meta` when present.
+    pub post_seal_live_tail_base_anchor_json: Option<String>,
+}
+
+/// Settled segment layout a seal follows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SealLayout {
+    /// Active network.
+    pub network: Network,
+    /// Maximum blocks grouped into each settled segment.
+    pub settled_segment_blocks: u32,
+    /// Whether `ZSBLKB01` raw block segments are sealed.
+    pub full_blocks: bool,
+    /// Settled segment byte upper bound.
+    pub max_segment_bytes: u64,
+}
+
+impl PendingSealTransition {
+    /// Seals `blocks`, the oldest live-tail blocks, and persists every sealed
+    /// segment durably in `store`: the first step of a seal. The returned
+    /// transition is the second step, committed by a fenced tip or
+    /// settlement transaction.
+    pub async fn seal_and_persist(
+        layout: SealLayout,
+        blocks: Vec<PreparedSegmentedBlock>,
+        store: Arc<dyn SegmentBlobStore>,
+    ) -> Result<Self, BenchError> {
+        let seal_count = blocks.len();
+        let first_sealed_height = blocks
+            .first()
+            .map(|block| block.height)
+            .ok_or_else(|| candidate_error("empty tail seal slice"))?;
+        let last = blocks
+            .last()
+            .ok_or_else(|| candidate_error("empty tail seal slice"))?;
+        let (settled_height, settled_hash, settled_prev) =
+            (last.height, last.block_hash, last.previous_block_hash);
+        let sealed = seal_settled_segments(
+            layout.network,
+            blocks,
+            layout.settled_segment_blocks,
+            layout.full_blocks,
+            layout.max_segment_bytes,
+        )
+        .await?;
+        let bundles = persist_sealed_bundle_blobs(store, sealed.bundles).await?;
+        Ok(Self {
+            bundles,
+            first_sealed_height,
+            settled_height,
+            settled_hash,
+            settled_prev,
+            seal_count,
+            max_segment_bytes_observed: sealed.max_segment_bytes_observed,
+            post_seal_live_tail_base_anchor_json: None,
+        })
+    }
+
+    /// Attaches the post-seal live-tail preparation anchor stored alongside
+    /// `settled_tip_height` when this seal commits.
+    #[must_use]
+    pub fn with_post_seal_live_tail_base_anchor_json(mut self, anchor_json: String) -> Self {
+        self.post_seal_live_tail_base_anchor_json = Some(anchor_json);
+        self
+    }
 }
 
 /// Breakdown of bulk-load build durations before steady-state tip-following.
@@ -73,7 +151,8 @@ pub struct BulkLoadTimings {
     pub schema_create_duration: Duration,
     /// Provisional wallet projection construction and final UTXO sort duration.
     pub wallet_projection_duration: Duration,
-    /// Blocking `ZSHRNG02`, `ZSTSUP01`, and optional `ZSBLKB01` segment sealing duration.
+    /// Blocking `ZSHRNG02`, `ZSTSUP01`, and optional `ZSBLKB01` segment sealing
+    /// and durable blob persistence duration.
     pub seal_duration: Duration,
     /// Binary `COPY` stream time into unindexed bulk tables, canonical and wallet.
     pub copy_duration: Duration,
@@ -110,6 +189,8 @@ pub struct BulkStreamConfig<'a> {
     pub seed_lease_duration_ms: i64,
     /// Fresh lease duration granted when acquiring the post-finalize writer term.
     pub post_finalize_lease_duration_ms: i64,
+    /// Durable store that receives every sealed settled segment.
+    pub segment_blob_store: Arc<dyn SegmentBlobStore>,
 }
 
 /// Outputs produced by [`execute_streaming_bulk_load`] to initialize tip-following.
@@ -148,6 +229,8 @@ pub struct SchemaSeedMetadata<'a> {
     pub fixture_manifest_sha256: &'a str,
     /// Expected full-run canonical sequence digest hex.
     pub expected_sequence_digest_hex: &'a str,
+    /// Serialized preparation anchor right before the persisted live tail.
+    pub live_tail_base_anchor_json: &'a str,
 }
 
 /// All atomic updates applied during a single incremental tip-follow block commit.
@@ -164,6 +247,25 @@ pub struct TipCommitPayload<'a> {
     pub evicted_mempool_txids: &'a [[u8; 32]],
     /// Optional pre-sealed settled transition committed atomically with the tip append.
     pub pending_seal: Option<&'a PendingSealTransition>,
+}
+
+fn seed_manifest_subtree_roots(
+    mut prepare_state: StreamingPrepareState,
+    from_height: u32,
+    subtree_roots: &[SubtreeRootArtifact],
+) -> StreamingPrepareState {
+    if !prepare_state.has_manifest_subtree_roots() {
+        prepare_state = prepare_state.with_manifest_subtree_roots(subtree_roots.to_vec());
+    }
+    if prepare_state.total_subtree_root_count == 0 {
+        let preexisting = subtree_roots
+            .iter()
+            .filter(|root| root.completing_block_height.value() < from_height)
+            .count();
+        prepare_state = prepare_state
+            .with_preexisting_subtree_root_count(u64::try_from(preexisting).unwrap_or(0));
+    }
+    prepare_state
 }
 
 fn estimated_prepared_block_bytes(block: &PreparedSegmentedBlock) -> u64 {
@@ -183,7 +285,7 @@ pub async fn execute_streaming_bulk_load(
     client: &mut Client,
     source: &FixtureNodeSource,
     cfg: &BulkStreamConfig<'_>,
-    mut prepare_state: StreamingPrepareState,
+    prepare_state: StreamingPrepareState,
     wallet_projection: &mut ProvisionalWalletProjection,
 ) -> Result<BulkStreamOutcome, BenchError> {
     if cfg.bulk_block_count == 0 {
@@ -193,6 +295,8 @@ pub async fn execute_streaming_bulk_load(
     }
     let network = cfg.manifest.network_typed()?;
     let subtree_roots = cfg.manifest.subtree_root_artifacts()?;
+    let mut prepare_state =
+        seed_manifest_subtree_roots(prepare_state, cfg.manifest.from_height, &subtree_roots);
     let mut timings = BulkLoadTimings::default();
 
     let schema_started = Instant::now();
@@ -234,6 +338,7 @@ pub async fn execute_streaming_bulk_load(
     if let Some(settled_end) = settled_end_h {
         stream_and_copy_settled_prefix(&mut ctx, cfg.manifest.from_height, settled_end).await?;
     }
+    let live_tail_base_anchor_json = ctx.prepare_state.to_live_tail_base_anchor_json()?;
     let (initial_tail, first_tail_bounds) =
         stream_and_copy_tail_and_finalize_bulk(&mut ctx, tail_start_h, bulk_end_h, &subtree_roots)
             .await?;
@@ -246,13 +351,16 @@ pub async fn execute_streaming_bulk_load(
             cfg,
             network,
             settled_tip,
+            live_tail_base_anchor_json: &live_tail_base_anchor_json,
             first_tail_bounds,
             timings: &mut timings,
         },
     )
     .await?;
 
-    let writer_epoch = finalize_schema_and_acquire_term(client, cfg, &mut timings).await?;
+    let writer_epoch =
+        finalize_schema_and_acquire_term(client, cfg, settled_tip, &mut timings).await?;
+    let subtree_root_count = prepare_state.total_subtree_root_count;
 
     Ok(BulkStreamOutcome {
         timings,
@@ -260,7 +368,7 @@ pub async fn execute_streaming_bulk_load(
         initial_max_segment_bytes: max_segment_bytes_observed,
         writer_epoch,
         prepare_state,
-        subtree_root_count: u64::try_from(subtree_roots.len()).unwrap_or(0),
+        subtree_root_count,
     })
 }
 
@@ -268,6 +376,7 @@ struct SeedAndCommitBulkArgs<'a> {
     cfg: &'a BulkStreamConfig<'a>,
     network: Network,
     settled_tip: Option<BlockHeight>,
+    live_tail_base_anchor_json: &'a str,
     first_tail_bounds: (BlockHeight, BlockHash, BlockHash, BlockHeight, BlockHash),
     timings: &'a mut BulkLoadTimings,
 }
@@ -291,6 +400,7 @@ async fn seed_and_commit_bulk_txn(
             .manifest
             .canonical_block_facts_digest_evidence
             .sequence_digest_sha256,
+        live_tail_base_anchor_json: args.live_tail_base_anchor_json,
     };
     seed_control_tables(
         &txn,
@@ -388,8 +498,8 @@ async fn flush_pending_wallet_batches(
 
     let copy_started = Instant::now();
     let schema = ctx.cfg.schema_name;
-    copy_wallet_utxos(ctx.txn, schema, &spent_utxos).await?;
-    copy_wallet_address_txs(ctx.txn, schema, &addr_rows).await?;
+    copy_spend_staging(ctx.txn, schema, &spent_utxos).await?;
+    copy_address_tx_staging(ctx.txn, schema, &addr_rows).await?;
     let copy_elapsed = copy_started.elapsed();
     ctx.timings.copy_duration += copy_elapsed;
     ctx.timings.wallet_copy_duration += copy_elapsed;
@@ -423,13 +533,16 @@ async fn flush_settled_batch(
         ctx.cfg.max_segment_bytes,
     )
     .await?;
+    let bundles =
+        persist_sealed_bundle_blobs(Arc::clone(&ctx.cfg.segment_blob_store), sealed.bundles)
+            .await?;
     ctx.timings.seal_duration += seal_started.elapsed();
     ctx.max_segment_bytes_observed = ctx
         .max_segment_bytes_observed
         .max(sealed.max_segment_bytes_observed);
 
     let copy_seg_started = Instant::now();
-    copy_settled_bundles(ctx.txn, schema, ctx.cfg.full_blocks, &sealed.bundles).await?;
+    copy_settled_bundles(ctx.txn, schema, ctx.cfg.full_blocks, &bundles).await?;
     ctx.timings.copy_duration += copy_seg_started.elapsed();
     Ok(())
 }
@@ -446,6 +559,7 @@ async fn stream_and_copy_tail_and_finalize_bulk(
     ),
     BenchError,
 > {
+    ctx.prepare_state.set_capture_pre_block_checkpoints(true);
     let prep_started = Instant::now();
     let initial_tail =
         prepare_block_range_from_source(ctx.source, ctx.prepare_state, tail_start_h, bulk_end_h)
@@ -476,9 +590,14 @@ async fn stream_and_copy_tail_and_finalize_bulk(
         TRANSACTION_LOCATION_KIND_LIVE,
     )
     .await?;
-    copy_subtree_roots(ctx.txn, schema, subtree_roots).await?;
+    let bulk_subtree_roots: Vec<SubtreeRootArtifact> = subtree_roots
+        .iter()
+        .filter(|root| root.completing_block_height.value() <= bulk_end_h)
+        .cloned()
+        .collect();
+    copy_subtree_roots(ctx.txn, schema, &bulk_subtree_roots).await?;
     let wallet_copy_started = Instant::now();
-    copy_live_wallet_utxos(ctx.txn, schema, &live_utxos).await?;
+    copy_unspent_outputs(ctx.txn, schema, &live_utxos).await?;
     ctx.timings.wallet_copy_duration += wallet_copy_started.elapsed();
     ctx.timings.copy_duration += copy_started.elapsed();
 
@@ -500,6 +619,7 @@ async fn stream_and_copy_tail_and_finalize_bulk(
 async fn finalize_schema_and_acquire_term(
     client: &Client,
     cfg: &BulkStreamConfig<'_>,
+    settled_tip: Option<BlockHeight>,
     timings: &mut BulkLoadTimings,
 ) -> Result<i64, BenchError> {
     let finalize_started = Instant::now();
@@ -513,7 +633,10 @@ async fn finalize_schema_and_acquire_term(
         .map_err(|err| postgres_error("analyzing segmented schema tables", &err))?;
     let wallet_finalize_started = Instant::now();
     client
-        .batch_execute(&build_wallet_finalize_schema_sql(cfg.schema_name)?)
+        .batch_execute(&build_wallet_finalize_schema_sql(
+            cfg.schema_name,
+            settled_tip,
+        )?)
         .await
         .map_err(|err| postgres_error("finalizing segmented wallet indexes", &err))?;
     client
@@ -624,9 +747,9 @@ async fn insert_schema_meta_row(
 INSERT INTO {schema}.schema_meta (
     singleton, contract_identity, schema_version, network, artifact_schema_version,
     full_blocks, max_segment_bytes, settled_segment_blocks, live_tail_max_blocks,
-    completed, first_height, settled_tip_height, canonical_tip_height,
+    completed, first_height, settled_tip_height, live_tail_base_anchor_json, canonical_tip_height,
     canonical_tip_hash, expected_sequence_digest, fixture_format_version, fixture_manifest_sha256
-) VALUES (TRUE, $1, $2, $3, $4, $5, $6, $7, $8, FALSE, $9, $10, $11, $12, $13, $14, $15)
+) VALUES (TRUE, $1, $2, $3, $4, $5, $6, $7, $8, FALSE, $9, $10, $11, $12, $13, $14, $15, $16)
 "
         ),
         &[
@@ -640,6 +763,7 @@ INSERT INTO {schema}.schema_meta (
             &u32_to_i64(meta.live_tail_max_blocks),
             &u32_to_i64(first_height.value()),
             &settled_tip_pg,
+            &meta.live_tail_base_anchor_json,
             &u32_to_i64(canonical_tip_height.value()),
             &tip_hash_wire.as_slice(),
             &meta.expected_sequence_digest_hex,
@@ -705,7 +829,8 @@ INSERT INTO {schema}.canonical_writer_fence (
     Ok(())
 }
 
-/// Inserts settled bundles (`ZSHRNG02`, `ZSTSUP01`, optional `ZSBLKB01`) into
+/// Inserts the catalog rows of settled bundles (`ZSHRNG02`, `ZSTSUP01`,
+/// optional `ZSBLKB01`), whose blobs are already durable, into
 /// `{schema}.canonical_settled_segment` via binary `COPY`.
 pub async fn copy_settled_bundles(
     txn: &Transaction<'_>,
@@ -718,7 +843,7 @@ pub async fn copy_settled_bundles(
     }
     let sink = txn
         .copy_in(&format!(
-            "COPY {schema}.canonical_settled_segment (segment_kind, start_height, end_height, artifact_schema_version, compression_codec, chunk_blocks, per_block_framing, segment_sha256, index_sha256, segment_byte_len, segment_bytes) FROM STDIN BINARY"
+            "COPY {schema}.canonical_settled_segment (segment_kind, start_height, end_height, artifact_schema_version, compression_codec, chunk_blocks, per_block_framing, segment_sha256, index_sha256, content_sha256, segment_byte_len) FROM STDIN BINARY"
         ))
         .await
         .map_err(|err| postgres_error("starting canonical_settled_segment COPY", &err))?;
@@ -734,8 +859,8 @@ pub async fn copy_settled_bundles(
             Type::BOOL,
             Type::BYTEA,
             Type::BYTEA,
-            Type::INT8,
             Type::BYTEA,
+            Type::INT8,
         ],
     );
     futures_util::pin_mut!(writer);
@@ -802,7 +927,7 @@ async fn write_settled_row(
     spec: SettledSegmentSpec,
     seg: &SealedSegmentBytes,
 ) -> Result<(), BenchError> {
-    let len_pg = usize_to_i64(seg.bytes.len(), "segment_bytes")?;
+    let len_pg = usize_to_i64(seg.bytes.len(), "segment_byte_len")?;
     writer
         .write(&[
             &spec.kind,
@@ -814,8 +939,8 @@ async fn write_settled_row(
             &spec.per_block_framing,
             &seg.segment_sha256.as_slice(),
             &seg.index_sha256.as_slice(),
+            &seg.content_sha256.as_bytes().as_slice(),
             &len_pg,
-            &seg.bytes.as_slice(),
         ])
         .await
         .map_err(|err| postgres_error("writing canonical_settled_segment COPY row", &err))
@@ -886,7 +1011,6 @@ async fn copy_canonical_indexes(
         return Ok(());
     }
     copy_block_headers(txn, schema, blocks).await?;
-    copy_block_hash_index(txn, schema, blocks).await?;
     copy_tree_state_checkpoints(txn, schema, blocks).await?;
     copy_transaction_locations(txn, schema, blocks, tx_segment_kind).await
 }
@@ -953,36 +1077,6 @@ async fn copy_block_headers(
         .finish()
         .await
         .map_err(|err| postgres_error("finishing block_header COPY", &err))?;
-    Ok(())
-}
-
-async fn copy_block_hash_index(
-    txn: &Transaction<'_>,
-    schema: &str,
-    blocks: &[PreparedSegmentedBlock],
-) -> Result<(), BenchError> {
-    let sink = txn
-        .copy_in(&format!(
-            "COPY {schema}.block_hash_index (block_hash, height) FROM STDIN BINARY"
-        ))
-        .await
-        .map_err(|err| postgres_error("starting block_hash_index COPY", &err))?;
-    let writer = BinaryCopyInWriter::new(sink, &[Type::BYTEA, Type::INT8]);
-    futures_util::pin_mut!(writer);
-    for block in blocks {
-        writer
-            .as_mut()
-            .write(&[
-                &encode_internal_block_hash(block.block_hash).as_slice(),
-                &u32_to_i64(block.height.value()),
-            ])
-            .await
-            .map_err(|err| postgres_error("writing block_hash_index COPY row", &err))?;
-    }
-    writer
-        .finish()
-        .await
-        .map_err(|err| postgres_error("finishing block_hash_index COPY", &err))?;
     Ok(())
 }
 
@@ -1084,20 +1178,16 @@ async fn copy_transaction_locations(
     Ok(())
 }
 
-/// Inserts the subtree roots a fixture recorded, in one transaction.
-pub async fn insert_subtree_roots(
-    client: &mut Client,
-    schema: &str,
-    subtree_roots: &[SubtreeRootArtifact],
-) -> Result<(), BenchError> {
-    let txn = client
-        .transaction()
-        .await
-        .map_err(|err| postgres_error("starting subtree_root insert", &err))?;
-    copy_subtree_roots(&txn, schema, subtree_roots).await?;
-    txn.commit()
-        .await
-        .map_err(|err| postgres_error("committing subtree_root insert", &err))
+fn subtree_pool_pg(root: &SubtreeRootArtifact) -> Result<i16, BenchError> {
+    match root.protocol {
+        ShieldedProtocol::Sapling => Ok(1),
+        ShieldedProtocol::Orchard => Ok(2),
+        ShieldedProtocol::Ironwood => Ok(3),
+        _ => Err(candidate_error(format!(
+            "unsupported shielded protocol variant for subtree root {}",
+            root.subtree_index.value()
+        ))),
+    }
 }
 
 async fn copy_subtree_roots(
@@ -1120,17 +1210,7 @@ async fn copy_subtree_roots(
     );
     futures_util::pin_mut!(writer);
     for root in subtree_roots {
-        let pool_pg: i16 = match root.protocol {
-            ShieldedProtocol::Sapling => 1,
-            ShieldedProtocol::Orchard => 2,
-            ShieldedProtocol::Ironwood => 3,
-            _ => {
-                return Err(candidate_error(format!(
-                    "unsupported shielded protocol variant for subtree root {}",
-                    root.subtree_index.value()
-                )));
-            }
-        };
+        let pool_pg = subtree_pool_pg(root)?;
         let completing_hash_wire = encode_internal_block_hash(root.completing_block_hash);
         let root_hash_bytes = root.root_hash.as_bytes();
         writer
@@ -1152,154 +1232,30 @@ async fn copy_subtree_roots(
     Ok(())
 }
 
-struct WalletUtxoCopyFields {
-    script_hash: zinder_core::TransparentAddressScriptHash,
-    txid: zinder_core::TransactionId,
-    output_index: u32,
-    block_height: BlockHeight,
-    zatoshis: i64,
-    spent_by_txid: Option<zinder_core::TransactionId>,
-    spent_at_height: Option<BlockHeight>,
-}
-
-async fn copy_wallet_utxos(
+async fn insert_tip_subtree_roots(
     txn: &Transaction<'_>,
     schema: &str,
-    utxos: &[WalletUtxoRow],
+    subtree_roots: &[SubtreeRootArtifact],
 ) -> Result<(), BenchError> {
-    copy_wallet_utxo_rows(
-        txn,
-        schema,
-        utxos.iter().map(|utxo| WalletUtxoCopyFields {
-            script_hash: utxo.script_hash,
-            txid: utxo.txid,
-            output_index: utxo.output_index,
-            block_height: utxo.block_height,
-            zatoshis: utxo.zatoshis,
-            spent_by_txid: utxo.spent_by_txid,
-            spent_at_height: utxo.spent_at_height,
-        }),
-    )
-    .await
-}
-
-async fn copy_live_wallet_utxos(
-    txn: &Transaction<'_>,
-    schema: &str,
-    utxos: &[(&zinder_core::TransparentOutPoint, &LiveUtxoEntry)],
-) -> Result<(), BenchError> {
-    copy_wallet_utxo_rows(
-        txn,
-        schema,
-        utxos.iter().map(|(outpoint, entry)| WalletUtxoCopyFields {
-            script_hash: entry.script_hash,
-            txid: outpoint.transaction_id,
-            output_index: outpoint.output_index,
-            block_height: entry.block_height,
-            zatoshis: entry.zatoshis,
-            spent_by_txid: None,
-            spent_at_height: None,
-        }),
-    )
-    .await
-}
-
-async fn copy_wallet_utxo_rows<I>(
-    txn: &Transaction<'_>,
-    schema: &str,
-    rows: I,
-) -> Result<(), BenchError>
-where
-    I: IntoIterator<Item = WalletUtxoCopyFields>,
-    I::IntoIter: ExactSizeIterator,
-{
-    let iter = rows.into_iter();
-    if iter.len() == 0 {
-        return Ok(());
-    }
-    let sink = txn
-        .copy_in(&format!(
-            "COPY {schema}.wallet_utxo (script_hash, txid, output_index, block_height, value_zatoshis, spent_by_txid, spent_at_height) FROM STDIN BINARY"
-        ))
+    for root in subtree_roots {
+        let pool_pg = subtree_pool_pg(root)?;
+        let root_hash_bytes = root.root_hash.as_bytes();
+        let completing_hash_wire = encode_internal_block_hash(root.completing_block_hash);
+        txn.execute(
+            &format!(
+                "INSERT INTO {schema}.subtree_root (pool, subtree_index, root_hash, completing_block_height, completing_block_hash) VALUES ($1, $2, $3, $4, $5)"
+            ),
+            &[
+                &pool_pg,
+                &u32_to_i64(root.subtree_index.value()),
+                &root_hash_bytes.as_slice(),
+                &u32_to_i64(root.completing_block_height.value()),
+                &completing_hash_wire.as_slice(),
+            ],
+        )
         .await
-        .map_err(|err| postgres_error("starting wallet_utxo COPY", &err))?;
-    let writer = BinaryCopyInWriter::new(
-        sink,
-        &[
-            Type::BYTEA,
-            Type::BYTEA,
-            Type::INT8,
-            Type::INT8,
-            Type::INT8,
-            Type::BYTEA,
-            Type::INT8,
-        ],
-    );
-    futures_util::pin_mut!(writer);
-    for utxo in iter {
-        let script_wire = encode_address_script_hash(utxo.script_hash);
-        let txid_wire = encode_internal_transaction_id(utxo.txid);
-        let spent_txid_wire = utxo.spent_by_txid.map(encode_internal_transaction_id);
-        let spent_height_pg = utxo.spent_at_height.map(|h| u32_to_i64(h.value()));
-        writer
-            .as_mut()
-            .write(&[
-                &script_wire.as_slice(),
-                &txid_wire.as_slice(),
-                &u32_to_i64(utxo.output_index),
-                &u32_to_i64(utxo.block_height.value()),
-                &utxo.zatoshis,
-                &spent_txid_wire.as_ref().map(<[u8; 32]>::as_slice),
-                &spent_height_pg,
-            ])
-            .await
-            .map_err(|err| postgres_error("writing wallet_utxo COPY row", &err))?;
+        .map_err(|err| postgres_error("inserting tip subtree_root", &err))?;
     }
-    writer
-        .finish()
-        .await
-        .map_err(|err| postgres_error("finishing wallet_utxo COPY", &err))?;
-    Ok(())
-}
-
-async fn copy_wallet_address_txs(
-    txn: &Transaction<'_>,
-    schema: &str,
-    address_txs: &[WalletAddressTxRow],
-) -> Result<(), BenchError> {
-    if address_txs.is_empty() {
-        return Ok(());
-    }
-    let sink = txn
-        .copy_in(&format!(
-            "COPY {schema}.wallet_address_tx (script_hash, block_height, tx_index, txid, net_delta_zatoshis) FROM STDIN BINARY"
-        ))
-        .await
-        .map_err(|err| postgres_error("starting wallet_address_tx COPY", &err))?;
-    let writer = BinaryCopyInWriter::new(
-        sink,
-        &[Type::BYTEA, Type::INT8, Type::INT8, Type::BYTEA, Type::INT8],
-    );
-    futures_util::pin_mut!(writer);
-    for row in address_txs {
-        let script_wire = encode_address_script_hash(row.script_hash);
-        let txid_wire = encode_internal_transaction_id(row.txid);
-        writer
-            .as_mut()
-            .write(&[
-                &script_wire.as_slice(),
-                &u32_to_i64(row.block_height.value()),
-                &u32_to_i64(row.tx_index),
-                &txid_wire.as_slice(),
-                &row.net_delta_zatoshis,
-            ])
-            .await
-            .map_err(|err| postgres_error("writing wallet_address_tx COPY row", &err))?;
-    }
-    writer
-        .finish()
-        .await
-        .map_err(|err| postgres_error("finishing wallet_address_tx COPY", &err))?;
     Ok(())
 }
 
@@ -1317,7 +1273,7 @@ pub async fn persist_tip_block_in_txn(
     renew_writer_fence(txn, schema, payload.fence).await?;
     let block = payload.block;
     insert_single_header_and_indexes(txn, schema, block).await?;
-    insert_single_wallet_delta(txn, schema, payload.wallet_delta).await?;
+    persist_tip_wallet_delta(txn, schema, payload.wallet_delta).await?;
     evict_mined_mempool_in_txn(txn, schema, block.height, payload.evicted_mempool_txids).await?;
     insert_live_tail_and_advance_tip(txn, schema, payload.full_blocks, block).await?;
     let Some(seal) = payload.pending_seal else {
@@ -1406,13 +1362,6 @@ INSERT INTO {schema}.block_header (
     .await
     .map_err(|err| postgres_error("inserting tip block_header", &err))?;
 
-    txn.execute(
-        &format!("INSERT INTO {schema}.block_hash_index (block_hash, height) VALUES ($1, $2)"),
-        &[&block_hash_wire.as_slice(), &height_pg],
-    )
-    .await
-    .map_err(|err| postgres_error("inserting tip block_hash_index", &err))?;
-
     if let Some(frontiers) = block.tree_state_checkpoint.as_ref() {
         txn.execute(
             &format!(
@@ -1433,6 +1382,7 @@ INSERT INTO {schema}.block_header (
         .await
         .map_err(|err| postgres_error("inserting tip tree_state_checkpoint", &err))?;
     }
+    insert_tip_subtree_roots(txn, schema, &block.completed_subtree_roots).await?;
     insert_tip_transaction_locations(txn, schema, block, height_pg, &block_hash_wire).await
 }
 
@@ -1561,129 +1511,6 @@ async fn insert_live_tail_and_advance_tip(
     Ok(())
 }
 
-async fn insert_single_wallet_delta(
-    txn: &Transaction<'_>,
-    schema: &str,
-    delta: &WalletBlockDelta,
-) -> Result<(), BenchError> {
-    // Outputs are inserted before spends are marked, so an output created and
-    // spent in the same block is updated by the second statement.
-    let created = &delta.created_utxos;
-    if !created.is_empty() {
-        let script_hashes: Vec<[u8; 32]> = created
-            .iter()
-            .map(|utxo| encode_address_script_hash(utxo.script_hash))
-            .collect();
-        let txids: Vec<[u8; 32]> = created
-            .iter()
-            .map(|utxo| encode_internal_transaction_id(utxo.txid))
-            .collect();
-        let output_indexes: Vec<i64> = created
-            .iter()
-            .map(|utxo| u32_to_i64(utxo.output_index))
-            .collect();
-        let heights: Vec<i64> = created
-            .iter()
-            .map(|utxo| u32_to_i64(utxo.block_height.value()))
-            .collect();
-        let values: Vec<i64> = created.iter().map(|utxo| utxo.zatoshis).collect();
-        txn.execute(
-            &format!(
-                "INSERT INTO {schema}.wallet_utxo (script_hash, txid, output_index, block_height, value_zatoshis, spent_by_txid, spent_at_height)
-                 SELECT script_hash, txid, output_index, block_height, value_zatoshis, NULL, NULL
-                 FROM UNNEST($1::BYTEA[], $2::BYTEA[], $3::BIGINT[], $4::BIGINT[], $5::BIGINT[])
-                     AS u(script_hash, txid, output_index, block_height, value_zatoshis)"
-            ),
-            &[
-                &byte_slices(&script_hashes),
-                &byte_slices(&txids),
-                &output_indexes,
-                &heights,
-                &values,
-            ],
-        )
-        .await
-        .map_err(|err| postgres_error("inserting tip wallet_utxo", &err))?;
-    }
-    let spent = &delta.spent_utxos;
-    if !spent.is_empty() {
-        let spent_by: Vec<[u8; 32]> = spent
-            .iter()
-            .map(|spend| encode_internal_transaction_id(spend.spent_by_txid))
-            .collect();
-        let spent_at: Vec<i64> = spent
-            .iter()
-            .map(|spend| u32_to_i64(spend.spent_at_height.value()))
-            .collect();
-        let txids: Vec<[u8; 32]> = spent
-            .iter()
-            .map(|spend| encode_internal_transaction_id(spend.outpoint.transaction_id))
-            .collect();
-        let output_indexes: Vec<i64> = spent
-            .iter()
-            .map(|spend| u32_to_i64(spend.outpoint.output_index))
-            .collect();
-        txn.execute(
-            &format!(
-                "UPDATE {schema}.wallet_utxo AS u
-                 SET spent_by_txid = s.spent_by_txid, spent_at_height = s.spent_at_height
-                 FROM UNNEST($1::BYTEA[], $2::BIGINT[], $3::BYTEA[], $4::BIGINT[])
-                     AS s(spent_by_txid, spent_at_height, txid, output_index)
-                 WHERE u.txid = s.txid AND u.output_index = s.output_index AND u.spent_at_height IS NULL"
-            ),
-            &[
-                &byte_slices(&spent_by),
-                &spent_at,
-                &byte_slices(&txids),
-                &output_indexes,
-            ],
-        )
-        .await
-        .map_err(|err| postgres_error("marking spent wallet_utxo", &err))?;
-    }
-    insert_tip_address_tx_rows(txn, schema, &delta.address_tx_rows).await
-}
-
-async fn insert_tip_address_tx_rows(
-    txn: &Transaction<'_>,
-    schema: &str,
-    rows: &[WalletAddressTxRow],
-) -> Result<(), BenchError> {
-    if rows.is_empty() {
-        return Ok(());
-    }
-    let script_hashes: Vec<[u8; 32]> = rows
-        .iter()
-        .map(|row| encode_address_script_hash(row.script_hash))
-        .collect();
-    let heights: Vec<i64> = rows
-        .iter()
-        .map(|row| u32_to_i64(row.block_height.value()))
-        .collect();
-    let tx_indexes: Vec<i64> = rows.iter().map(|row| u32_to_i64(row.tx_index)).collect();
-    let txids: Vec<[u8; 32]> = rows
-        .iter()
-        .map(|row| encode_internal_transaction_id(row.txid))
-        .collect();
-    let deltas: Vec<i64> = rows.iter().map(|row| row.net_delta_zatoshis).collect();
-    txn.execute(
-        &format!(
-            "INSERT INTO {schema}.wallet_address_tx (script_hash, block_height, tx_index, txid, net_delta_zatoshis)
-             SELECT * FROM UNNEST($1::BYTEA[], $2::BIGINT[], $3::BIGINT[], $4::BYTEA[], $5::BIGINT[])"
-        ),
-        &[
-            &byte_slices(&script_hashes),
-            &heights,
-            &tx_indexes,
-            &byte_slices(&txids),
-            &deltas,
-        ],
-    )
-    .await
-    .map_err(|err| postgres_error("inserting tip wallet_address_tx", &err))?;
-    Ok(())
-}
-
 /// Marks `schema_meta.completed = TRUE` once all bulk, tip-follow, and sealing
 /// phases finish, recording `expected_sequence_digest_hex` as the digest of
 /// the whole persisted chain.
@@ -1760,6 +1587,7 @@ async fn apply_sealed_tail_transition_in_txn(
     seal: &PendingSealTransition,
 ) -> Result<(), BenchError> {
     copy_settled_bundles(txn, schema, full_blocks, &seal.bundles).await?;
+    seal_wallet_live_tail(txn, schema, seal.first_sealed_height, seal.settled_height).await?;
 
     // Both statements touch only the sealed blocks. Every row below them was
     // promoted by an earlier seal, so an open lower bound would scan the whole
@@ -1804,11 +1632,147 @@ async fn apply_sealed_tail_transition_in_txn(
     .await
     .map_err(|err| postgres_error("inserting segment_seal chain_event", &err))?;
 
+    if let Some(anchor_json) = &seal.post_seal_live_tail_base_anchor_json {
+        txn.execute(
+            &format!(
+                "UPDATE {schema}.schema_meta SET settled_tip_height = $1, live_tail_base_anchor_json = $2 WHERE singleton"
+            ),
+            &[&settled_h_pg, anchor_json],
+        )
+        .await
+    } else {
+        txn.execute(
+            &format!("UPDATE {schema}.schema_meta SET settled_tip_height = $1 WHERE singleton"),
+            &[&settled_h_pg],
+        )
+        .await
+    }
+    .map_err(|err| postgres_error("updating settled_tip_height", &err))?;
+    Ok(())
+}
+
+/// What a live-tail rollback removed and restored.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LiveTailRollback {
+    /// Canonical blocks removed above the fork.
+    pub removed_blocks: u64,
+    /// Wallet rows the rollback removed and restored.
+    pub wallet: WalletRollback,
+}
+
+/// Fences and rolls the live tail back to `fork_height` inside `txn`, the
+/// canonical blocks and the wallet together.
+///
+/// The fork must be at or above the settled tip and below the canonical tip:
+/// settled segments are immutable, and a reorg only replaces live blocks.
+/// `unspent_created_above` lists the unspent outputs created above the fork.
+pub async fn rollback_live_tail_in_txn(
+    txn: &Transaction<'_>,
+    schema: &str,
+    fence: WriterFenceHandle,
+    fork_height: BlockHeight,
+    unspent_created_above: &[(TransparentOutPoint, LiveUtxoEntry)],
+) -> Result<LiveTailRollback, BenchError> {
+    renew_writer_fence(txn, schema, fence).await?;
+    let removed_blocks = rollback_canonical_live_tail(txn, schema, fork_height).await?;
+    let wallet = rollback_wallet_live_tail(txn, schema, fork_height, unspent_created_above).await?;
+    Ok(LiveTailRollback {
+        removed_blocks,
+        wallet,
+    })
+}
+
+async fn rollback_canonical_live_tail(
+    txn: &Transaction<'_>,
+    schema: &str,
+    fork_height: BlockHeight,
+) -> Result<u64, BenchError> {
+    let meta = txn
+        .query_one(
+            &format!(
+                "SELECT settled_tip_height, canonical_tip_height FROM {schema}.schema_meta WHERE singleton FOR UPDATE"
+            ),
+            &[],
+        )
+        .await
+        .map_err(|err| postgres_error("reading tips for a live-tail rollback", &err))?;
+    let settled_tip = meta
+        .get::<_, Option<i64>>(0)
+        .map(|height| i64_to_u32(height, "settled_tip_height"))
+        .transpose()?;
+    let canonical_tip = i64_to_u32(meta.get(1), "canonical_tip_height")?;
+    if settled_tip.is_some_and(|settled| fork_height.value() < settled)
+        || fork_height.value() >= canonical_tip
+    {
+        return Err(candidate_error(format!(
+            "a live-tail rollback to {} needs a fork at or above the settled tip {settled_tip:?} and below the canonical tip {canonical_tip}",
+            fork_height.value()
+        )));
+    }
+    let fork_pg = u32_to_i64(fork_height.value());
+    let fork_row = txn
+        .query_one(
+            &format!(
+                "SELECT block_hash, previous_hash FROM {schema}.block_header WHERE height = $1"
+            ),
+            &[&fork_pg],
+        )
+        .await
+        .map_err(|err| postgres_error("reading the fork block header", &err))?;
+    let fork_hash = decode_internal_block_hash(fork_row.get::<_, &[u8]>(0))
+        .map_err(|err| candidate_error(format!("invalid fork block hash: {err}")))?;
+    let removed = txn
+        .execute(
+            &format!("DELETE FROM {schema}.canonical_live_tail WHERE height > $1"),
+            &[&fork_pg],
+        )
+        .await
+        .map_err(|err| postgres_error("rolling back canonical_live_tail rows", &err))?;
+    if removed != u64::from(canonical_tip - fork_height.value()) {
+        return Err(candidate_error(format!(
+            "rolling back to {} removed {removed} live-tail blocks below tip {canonical_tip}",
+            fork_height.value()
+        )));
+    }
+    for (table, height_column) in [
+        ("block_header", "height"),
+        ("tree_state_checkpoint", "height"),
+        ("transaction_location", "block_height"),
+        ("subtree_root", "completing_block_height"),
+    ] {
+        txn.execute(
+            &format!("DELETE FROM {schema}.{table} WHERE {height_column} > $1"),
+            &[&fork_pg],
+        )
+        .await
+        .map_err(|err| postgres_error("rolling back canonical index rows", &err))?;
+    }
+    record_rollback_tip(txn, schema, fork_pg, (&fork_hash, fork_row.get(1))).await?;
+    Ok(removed)
+}
+
+async fn record_rollback_tip(
+    txn: &Transaction<'_>,
+    schema: &str,
+    fork_pg: i64,
+    (fork_hash, fork_previous_hash): (&BlockHash, &[u8]),
+) -> Result<(), BenchError> {
+    let fork_hash_wire = encode_internal_block_hash(*fork_hash);
     txn.execute(
-        &format!("UPDATE {schema}.schema_meta SET settled_tip_height = $1 WHERE singleton"),
-        &[&settled_h_pg],
+        &format!(
+            "INSERT INTO {schema}.chain_event (epoch, event_kind, height, block_hash, previous_hash) VALUES (1, 'reorg_rollback', $1, $2, $3)"
+        ),
+        &[&fork_pg, &fork_hash_wire.as_slice(), &fork_previous_hash],
     )
     .await
-    .map_err(|err| postgres_error("updating settled_tip_height", &err))?;
+    .map_err(|err| postgres_error("inserting reorg_rollback chain_event", &err))?;
+    txn.execute(
+        &format!(
+            "UPDATE {schema}.schema_meta SET canonical_tip_height = $1, canonical_tip_hash = $2 WHERE singleton"
+        ),
+        &[&fork_pg, &fork_hash_wire.as_slice()],
+    )
+    .await
+    .map_err(|err| postgres_error("rewinding canonical tip metadata", &err))?;
     Ok(())
 }

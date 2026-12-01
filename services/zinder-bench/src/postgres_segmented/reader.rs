@@ -1,5 +1,5 @@
 //! Pooler-safe concurrent PostgreSQL readers and fresh-connection end-to-end
-//! oracle validation using positioned `substring()` reads and Zinder segment codecs.
+//! oracle validation using positioned segment blob reads and Zinder segment codecs.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -10,6 +10,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
+use tokio_postgres::types::Type;
 use tokio_postgres::{Client, IsolationLevel, Transaction};
 use zinder_core::wire::{decode_internal_block_hash, decode_zinder_native_chain_name};
 use zinder_core::{
@@ -32,13 +33,18 @@ use crate::error::BenchError;
 
 use super::database::{
     candidate_error, close_postgres, connect_postgres, i32_to_u32, i64_to_u32, i64_to_u64,
-    postgres_error, slice_to_32_bytes, substring_bounds, u32_to_i64,
+    postgres_error, slice_to_32_bytes, u32_to_i32, u32_to_i64,
 };
 use super::schema::{
-    POSTGRES_SEGMENTED_CONTRACT_IDENTITY, POSTGRES_SEGMENTED_SCHEMA_VERSION, validate_schema_name,
+    POSTGRES_SEGMENTED_CONTRACT_IDENTITY, POSTGRES_SEGMENTED_SCHEMA_VERSION,
+    WALLET_ADDRESS_TX_CHUNK_ENTRIES, WALLET_PACKED_ENTRY_BYTES, validate_schema_name,
 };
+use super::segment_blob_store::{SegmentBlobKey, SegmentBlobStore};
+use super::wallet_tables::decode_address_history;
 
 pub(super) const SEGMENT_HEADER_LEN: usize = 128;
+/// Catalog columns [`parse_segment_descriptor`] reads, in order.
+pub(super) const SEGMENT_DESCRIPTOR_COLUMNS: &str = "start_height, end_height, artifact_schema_version, segment_sha256, index_sha256, segment_byte_len, content_sha256";
 const READER_RANGE_WINDOW_BLOCKS: u32 = 16;
 
 /// Pooler topology declared for concurrent reader connections.
@@ -78,6 +84,8 @@ pub struct ConcurrentReaderPoolConfig {
     pub connection_mode: ReaderConnectionMode,
     /// Maximum allowed rows in `{schema}.canonical_live_tail` checked on each snapshot.
     pub live_tail_max_blocks: u32,
+    /// Store holding the settled segment blobs the catalog pins.
+    pub segment_blob_store: Arc<dyn SegmentBlobStore>,
 }
 
 #[derive(Clone)]
@@ -86,6 +94,7 @@ struct ReaderLoopParams {
     network: Network,
     worker_index: u32,
     live_tail_max_blocks: u32,
+    segment_blob_store: Arc<dyn SegmentBlobStore>,
 }
 
 /// Streaming throughput and activity metrics observed by one reader worker.
@@ -99,7 +108,7 @@ pub struct ReaderWorkerThroughput {
     pub settled_range_reads: u64,
     /// Total compact blocks decoded across settled segments and live tail.
     pub blocks_decoded: u64,
-    /// Total payload bytes read over `substring()` and live-tail reads.
+    /// Total payload bytes read from segment blobs and the live tail.
     pub bytes_fetched: u64,
     /// Active wall-clock time spent reading by this worker.
     pub elapsed_seconds: f64,
@@ -120,11 +129,11 @@ pub struct ConcurrentReaderSummary {
     pub overlapping_workers: u32,
     /// Total read-only transactions completed cleanly during the active writer phase.
     pub completed_transactions: u64,
-    /// Settled shielded range decodes served via positioned `substring()`.
+    /// Settled shielded range decodes served by positioned segment blob reads.
     pub settled_range_reads: u64,
     /// Individual compact blocks decoded across settled and live-tail reads.
     pub blocks_decoded: u64,
-    /// Exact payload bytes pulled over `substring()` and live-tail queries.
+    /// Exact payload bytes read from segment blobs and live-tail queries.
     pub bytes_fetched: u64,
     /// Per-reader mean streaming throughput in blocks/sec.
     pub per_reader_blocks_per_second_mean: f64,
@@ -162,16 +171,18 @@ pub struct ValidationExpectations {
     pub expected_sequence_digest_hex: String,
     /// Expected row count in `{schema}.transaction_location`.
     pub expected_transaction_location_rows: u64,
-    /// Expected row count in `{schema}.block_hash_index`.
-    pub expected_block_hash_index_rows: u64,
+    /// Expected row count in `{schema}.block_header`, which also serves hash lookups.
+    pub expected_block_header_rows: u64,
     /// Expected row count in `{schema}.tree_state_checkpoint`.
     pub expected_tree_state_checkpoint_rows: u64,
     /// Expected row count in `{schema}.subtree_root`.
     pub expected_subtree_root_rows: u64,
-    /// Expected UTXO row count in `{schema}.wallet_utxo`.
-    pub expected_wallet_utxo_rows: u64,
-    /// Expected address-activity row count in `{schema}.wallet_address_tx`.
-    pub expected_wallet_address_tx_rows: u64,
+    /// Expected row count in `{schema}.wallet_unspent_output`.
+    pub expected_unspent_outputs: u64,
+    /// Expected spend entries packed in `{schema}.wallet_tx_spends`.
+    pub expected_spent_outputs: u64,
+    /// Expected address-history entries across chunks and the live tail.
+    pub expected_address_tx_entries: u64,
 }
 
 /// Validated metadata and block counts observed on a fresh connection.
@@ -193,6 +204,7 @@ pub(super) struct SegmentRowDescriptor {
     pub(super) artifact_schema_version: u16,
     pub(super) segment_sha256: [u8; 32],
     pub(super) index_sha256: [u8; 32],
+    pub(super) content_sha256: SegmentBlobKey,
     pub(super) segment_byte_len: u64,
     pub(super) header_bytes: [u8; SEGMENT_HEADER_LEN],
 }
@@ -450,7 +462,8 @@ fn nanos_span_seconds(start_ns: u64, end_ns: u64) -> f64 {
 ///
 /// Readers use transaction-local `REPEATABLE READ READ ONLY` blocks, execute zero
 /// session-pinned SQL commands (`SET`, advisory locks, temp tables, `LISTEN`),
-/// and stream/decode blocks from `canonical_settled_segment` + `canonical_live_tail`.
+/// and stream/decode blocks from the segment blobs `canonical_settled_segment`
+/// pins and from `canonical_live_tail`.
 pub async fn spawn_concurrent_readers(
     config: ConcurrentReaderPoolConfig,
 ) -> Result<RunningReaderPool, BenchError> {
@@ -484,6 +497,7 @@ pub async fn spawn_concurrent_readers(
             network: config.network,
             worker_index,
             live_tail_max_blocks: config.live_tail_max_blocks,
+            segment_blob_store: Arc::clone(&config.segment_blob_store),
         };
         let handle = tokio::spawn(async move {
             let outcome = run_handshake_worker_loop(
@@ -664,7 +678,7 @@ async fn execute_reader_iteration(
         .map_err(|err| postgres_error("starting read-only reader transaction", &err))?;
 
     let meta_row = txn
-        .query_one(
+        .query_typed_one(
             &format!(
                 "SELECT settled_tip_height, canonical_tip_height FROM {schema}.schema_meta WHERE singleton"
             ),
@@ -689,7 +703,7 @@ async fn execute_reader_iteration(
     };
 
     let seg_count: i64 = txn
-        .query_one(
+        .query_typed_one(
             &format!(
                 "SELECT COUNT(*)::BIGINT FROM {schema}.canonical_settled_segment WHERE segment_kind = 'shielded'"
             ),
@@ -702,14 +716,14 @@ async fn execute_reader_iteration(
         let modulo = u64::try_from(seg_count).unwrap_or(1).max(1);
         let row_offset =
             i64::try_from((iteration + u64::from(params.worker_index)) % modulo).unwrap_or(0);
-        let (blocks, fetched) =
-            read_one_shielded_range_slice(&txn, schema, params.network, row_offset).await?;
+        let (blocks, fetched) = read_one_shielded_range_slice(&txn, params, row_offset).await?;
         stats.settled_reads = 1;
         stats.blocks_decoded = stats.blocks_decoded.saturating_add(blocks);
         stats.bytes_fetched = stats.bytes_fetched.saturating_add(fetched);
     }
 
     read_live_tail_and_index_probes(&txn, schema, params.live_tail_max_blocks, &mut stats).await?;
+    probe_wallet_tables(&txn, schema).await?;
 
     txn.commit()
         .await
@@ -724,7 +738,7 @@ async fn read_live_tail_and_index_probes(
     stats: &mut IterationStats,
 ) -> Result<(), BenchError> {
     let tail_count = i64_to_u64(
-        txn.query_one(
+        txn.query_typed_one(
             &format!("SELECT COUNT(*)::BIGINT FROM {schema}.canonical_live_tail"),
             &[],
         )
@@ -740,7 +754,7 @@ async fn read_live_tail_and_index_probes(
     }
 
     let tail_rows = txn
-        .query(
+        .query_typed(
             &format!(
                 "SELECT compact_block_bytes FROM {schema}.canonical_live_tail ORDER BY height DESC LIMIT 8"
             ),
@@ -758,42 +772,80 @@ async fn read_live_tail_and_index_probes(
             .saturating_add(u64::try_from(cb_bytes.len()).unwrap_or(0));
     }
 
+    // A block-hash lookup goes through `block_header`'s unique hash index.
     let _hash_probe = txn
-        .query_opt(
-            &format!("SELECT height FROM {schema}.block_hash_index LIMIT 1"),
+        .query_typed_opt(
+            &format!(
+                "SELECT height FROM {schema}.block_header
+                 WHERE block_hash = (SELECT block_hash FROM {schema}.block_header ORDER BY height DESC LIMIT 1)"
+            ),
             &[],
         )
         .await
-        .map_err(|err| postgres_error("probing block_hash_index in reader", &err))?;
+        .map_err(|err| postgres_error("probing block_header by hash in reader", &err))?;
     let _tx_probe = txn
-        .query_opt(
+        .query_typed_opt(
             &format!("SELECT block_height FROM {schema}.transaction_location LIMIT 1"),
             &[],
         )
         .await
         .map_err(|err| postgres_error("probing transaction_location in reader", &err))?;
-    let _wallet_probe = txn
-        .query_opt(
+    Ok(())
+}
+
+/// Reads one address's balance, its newest settled history chunk, and its
+/// live history, the shape of an address query.
+async fn probe_wallet_tables(txn: &Transaction<'_>, schema: &str) -> Result<(), BenchError> {
+    let Some(balance) = txn
+        .query_typed_opt(
             &format!(
-                "SELECT script_hash, SUM(value_zatoshis)::BIGINT FROM {schema}.wallet_utxo WHERE spent_at_height IS NULL GROUP BY script_hash LIMIT 1"
+                "SELECT address_key, SUM(value_zat)::BIGINT FROM {schema}.wallet_unspent_output GROUP BY address_key LIMIT 1"
             ),
             &[],
         )
         .await
-        .map_err(|err| postgres_error("probing wallet_utxo in reader", &err))?;
+        .map_err(|err| postgres_error("probing wallet_unspent_output in reader", &err))?
+    else {
+        return Ok(());
+    };
+    let address_key: &[u8] = balance.get(0);
+    let newest_chunk = txn
+        .query_typed_opt(
+            &format!(
+                "SELECT entries FROM {schema}.wallet_address_tx_chunk WHERE address_key = $1
+                 ORDER BY first_height DESC, first_tx_index DESC LIMIT 1"
+            ),
+            &[(&address_key, Type::BYTEA)],
+        )
+        .await
+        .map_err(|err| postgres_error("probing wallet_address_tx_chunk in reader", &err))?;
+    if let Some(chunk) = newest_chunk {
+        let _history = decode_address_history(chunk.get(0))?;
+    }
+    let _live_history = txn
+        .query_typed(
+            &format!(
+                "SELECT height, tx_index, txid FROM {schema}.wallet_live_address_tx
+                 WHERE address_key = $1 ORDER BY height, tx_index"
+            ),
+            &[(&address_key, Type::BYTEA)],
+        )
+        .await
+        .map_err(|err| postgres_error("probing wallet_live_address_tx in reader", &err))?;
     Ok(())
 }
 
 async fn read_one_shielded_range_slice(
     txn: &Transaction<'_>,
-    schema: &str,
-    network: Network,
+    params: &ReaderLoopParams,
     row_offset: i64,
 ) -> Result<(u64, u64), BenchError> {
-    let desc = fetch_shielded_descriptor_by_offset(txn, schema, row_offset).await?;
+    let schema = params.schema_name.as_str();
+    let store = params.segment_blob_store.as_ref();
+    let desc = fetch_shielded_descriptor_by_offset(txn, schema, store, row_offset).await?;
     let end_hash = fetch_block_hash_by_height_txn(txn, schema, desc.end_height).await?;
     let expected = ShieldedSegmentIdentity {
-        network,
+        network: params.network,
         artifact_schema_version: desc.artifact_schema_version,
         start_height: desc.start_height,
         end_block: BlockId::new(desc.end_height, end_hash),
@@ -808,7 +860,7 @@ async fn read_one_shielded_range_slice(
     let idx_range = header
         .index_and_trailer_range()
         .map_err(|err| candidate_error(format!("shielded index range: {err}")))?;
-    let idx_bytes = fetch_settled_slice_txn(txn, schema, "shielded", &desc, idx_range).await?;
+    let idx_bytes = read_segment_slice(store, &desc, idx_range)?;
     let fetched_bytes = u64::try_from(desc.header_bytes.len() + idx_bytes.len()).unwrap_or(0);
 
     let index = SettledShieldedSegmentIndex::decode_index(
@@ -832,22 +884,23 @@ async fn read_one_shielded_range_slice(
         )
         .map_err(|err| candidate_error(format!("shielded range plan: {err}")))?;
 
-    let (decoded, extra_bytes) =
-        decode_shielded_plan_steps_txn(txn, schema, &desc, &index, &plan).await?;
+    let (payloads, extra_bytes) = decode_shielded_plan_steps(store, &desc, &index, &plan)?;
+    let decoded = u64::try_from(payloads.len()).unwrap_or(0);
     Ok((decoded, fetched_bytes.saturating_add(extra_bytes)))
 }
 
-async fn decode_shielded_plan_steps_txn(
-    txn: &Transaction<'_>,
-    schema: &str,
+/// Verifies and decodes every slab of `plan` from the segment blob, and
+/// returns the block payloads with the bytes read for them.
+fn decode_shielded_plan_steps(
+    store: &dyn SegmentBlobStore,
     desc: &SegmentRowDescriptor,
     index: &SettledShieldedSegmentIndex,
     plan: &zinder_store::ShieldedRangePlan,
-) -> Result<(u64, u64), BenchError> {
+) -> Result<(Vec<Vec<u8>>, u64), BenchError> {
     let mut fetched_bytes = 0_u64;
     let verified_buf = match plan.needed_index_byte_range() {
         Some(range) => {
-            let slice = fetch_settled_slice_txn(txn, schema, "shielded", desc, range).await?;
+            let slice = read_segment_slice(store, desc, range)?;
             fetched_bytes = fetched_bytes.saturating_add(u64::try_from(slice.len()).unwrap_or(0));
             Some((range.offset, slice))
         }
@@ -862,12 +915,11 @@ async fn decode_shielded_plan_steps_txn(
         None => None,
     };
 
-    let mut decoded_blocks = 0_u64;
+    let mut payloads = Vec::with_capacity(plan.block_count());
     for step in plan.steps() {
         let slab_bytes = match step.slab_byte_range() {
             Some(slab_range) => {
-                let slab =
-                    fetch_settled_slice_txn(txn, schema, "shielded", desc, slab_range).await?;
+                let slab = read_segment_slice(store, desc, slab_range)?;
                 fetched_bytes =
                     fetched_bytes.saturating_add(u64::try_from(slab.len()).unwrap_or(0));
                 Some(slab)
@@ -882,36 +934,33 @@ async fn decode_shielded_plan_steps_txn(
                 HeightOrder::Ascending,
             )
             .map_err(|err| candidate_error(format!("shielded slab decode: {err}")))?;
-        decoded_blocks = decoded_blocks.saturating_add(u64::try_from(decoded.len()).unwrap_or(0));
+        payloads.extend(decoded.iter().map(|block| block.payload().to_vec()));
     }
-    Ok((decoded_blocks, fetched_bytes))
+    Ok((payloads, fetched_bytes))
 }
 
 async fn fetch_shielded_descriptor_by_offset(
     txn: &Transaction<'_>,
     schema: &str,
+    store: &dyn SegmentBlobStore,
     row_offset: i64,
 ) -> Result<SegmentRowDescriptor, BenchError> {
-    let header_len_pg = i32::try_from(SEGMENT_HEADER_LEN).unwrap_or(128);
     let desc_row = txn
-        .query_one(
+        .query_typed_one(
             &format!(
                 r"
-SELECT
-    start_height, end_height, artifact_schema_version,
-    segment_sha256, index_sha256, segment_byte_len,
-    substring(segment_bytes FROM 1 FOR $1)
+SELECT {SEGMENT_DESCRIPTOR_COLUMNS}
 FROM {schema}.canonical_settled_segment
 WHERE segment_kind = 'shielded'
 ORDER BY start_height ASC
-OFFSET $2 LIMIT 1
+OFFSET $1 LIMIT 1
 "
             ),
-            &[&header_len_pg, &row_offset],
+            &[(&row_offset, Type::INT8)],
         )
         .await
-        .map_err(|err| postgres_error("reading shielded segment header", &err))?;
-    parse_segment_descriptor(&desc_row)
+        .map_err(|err| postgres_error("reading shielded segment descriptor", &err))?;
+    parse_segment_descriptor(&desc_row, store)
 }
 
 async fn fetch_block_hash_by_height_txn(
@@ -919,10 +968,11 @@ async fn fetch_block_hash_by_height_txn(
     schema: &str,
     height: BlockHeight,
 ) -> Result<BlockHash, BenchError> {
+    let height_pg = u32_to_i64(height.value());
     let row = txn
-        .query_one(
+        .query_typed_one(
             &format!("SELECT block_hash FROM {schema}.block_header WHERE height = $1"),
-            &[&u32_to_i64(height.value())],
+            &[(&height_pg, Type::INT8)],
         )
         .await
         .map_err(|err| postgres_error("reading segment end block hash", &err))?;
@@ -930,54 +980,25 @@ async fn fetch_block_hash_by_height_txn(
         .map_err(|err| candidate_error(format!("invalid segment end block hash: {err}")))
 }
 
-pub(super) async fn fetch_settled_slice_txn(
-    txn: &Transaction<'_>,
-    schema: &str,
-    segment_kind: &str,
+/// Reads `range` of the segment `desc` pins from the blob store.
+pub(super) fn read_segment_slice(
+    store: &dyn SegmentBlobStore,
     desc: &SegmentRowDescriptor,
     range: ByteRange,
 ) -> Result<Vec<u8>, BenchError> {
-    let (pg_off, pg_len) = substring_bounds(range.offset, range.len)?;
-    let start_pg = u32_to_i64(desc.start_height.value());
-    let end_pg = u32_to_i64(desc.end_height.value());
-    let slice: Vec<u8> = txn
-        .query_one(
-            &format!(
-                "SELECT substring(segment_bytes FROM $1 FOR $2) FROM {schema}.canonical_settled_segment WHERE segment_kind = $3 AND start_height = $4 AND end_height = $5"
-            ),
-            &[&pg_off, &pg_len, &segment_kind, &start_pg, &end_pg],
-        )
-        .await
-        .map_err(|err| postgres_error("fetching settled segment slice in reader", &err))?
-        .get(0);
-    Ok(slice)
+    store.read_range(
+        desc.content_sha256,
+        desc.segment_byte_len,
+        range.offset,
+        range.len,
+    )
 }
 
-async fn fetch_settled_slice_client(
-    client: &Client,
-    schema: &str,
-    segment_kind: &str,
-    bounds: (BlockHeight, BlockHeight),
-    range: ByteRange,
-) -> Result<Vec<u8>, BenchError> {
-    let (pg_off, pg_len) = substring_bounds(range.offset, range.len)?;
-    let start_pg = u32_to_i64(bounds.0.value());
-    let end_pg = u32_to_i64(bounds.1.value());
-    let slice: Vec<u8> = client
-        .query_one(
-            &format!(
-                "SELECT substring(segment_bytes FROM $1 FOR $2) FROM {schema}.canonical_settled_segment WHERE segment_kind = $3 AND start_height = $4 AND end_height = $5"
-            ),
-            &[&pg_off, &pg_len, &segment_kind, &start_pg, &end_pg],
-        )
-        .await
-        .map_err(|err| postgres_error("fetching settled segment slice for validation", &err))?
-        .get(0);
-    Ok(slice)
-}
-
+/// Parses a [`SEGMENT_DESCRIPTOR_COLUMNS`] row and reads the segment header
+/// from the blob the row pins.
 pub(super) fn parse_segment_descriptor(
     row: &tokio_postgres::Row,
+    store: &dyn SegmentBlobStore,
 ) -> Result<SegmentRowDescriptor, BenchError> {
     let start_h = BlockHeight::new(i64_to_u32(row.get(0), "start_height")?);
     let end_h = BlockHeight::new(i64_to_u32(row.get(1), "end_height")?);
@@ -986,19 +1007,23 @@ pub(super) fn parse_segment_descriptor(
     let segment_sha256 = slice_to_32_bytes(row.get(3), "segment_sha256")?;
     let index_sha256 = slice_to_32_bytes(row.get(4), "index_sha256")?;
     let segment_byte_len = i64_to_u64(row.get(5), "segment_byte_len")?;
-    let header_slice: &[u8] = row.get(6);
-    let header_bytes: [u8; SEGMENT_HEADER_LEN] = header_slice.try_into().map_err(|_| {
-        candidate_error(format!(
-            "segment header must be {SEGMENT_HEADER_LEN} bytes, found {}",
-            header_slice.len()
-        ))
-    })?;
+    let content_sha256 =
+        SegmentBlobKey::from_sha256(slice_to_32_bytes(row.get(6), "content_sha256")?);
+    let header_slice = store.read_range(content_sha256, segment_byte_len, 0, SEGMENT_HEADER_LEN)?;
+    let header_bytes: [u8; SEGMENT_HEADER_LEN] =
+        header_slice.as_slice().try_into().map_err(|_| {
+            candidate_error(format!(
+                "segment header must be {SEGMENT_HEADER_LEN} bytes, found {}",
+                header_slice.len()
+            ))
+        })?;
     Ok(SegmentRowDescriptor {
         start_height: start_h,
         end_height: end_h,
         artifact_schema_version: schema_ver,
         segment_sha256,
         index_sha256,
+        content_sha256,
         segment_byte_len,
         header_bytes,
     })
@@ -1007,14 +1032,19 @@ pub(super) fn parse_segment_descriptor(
 /// Validates persisted metadata, bounded live tail, settled segments (`ZSHRNG02`,
 /// `ZSTSUP01`, optional `ZSBLKB01`), and the full `CanonicalBlockFactsSequenceDigest`
 /// oracle over a fresh read-only connection.
+///
+/// Every settled segment blob is read whole from `store` and must hash to the
+/// content digest its catalog row pins.
 pub async fn validate_persisted_state_read_only(
     client: &Client,
     expected: &ValidationExpectations,
+    store: &dyn SegmentBlobStore,
 ) -> Result<PersistedValidationSummary, BenchError> {
     let schema = validate_schema_name(&expected.schema_name)?;
     let (settled_tip, canonical_tip) = validate_schema_metadata(client, schema, expected).await?;
     validate_secondary_table_counts(client, schema, expected).await?;
     validate_transaction_location_segments(client, schema, settled_tip).await?;
+    validate_wallet_layout(client, schema, settled_tip).await?;
 
     let mut cursor = ValidationCursor {
         sequence_builder: CanonicalBlockFactsSequenceDigestBuilder::new(
@@ -1023,8 +1053,17 @@ pub async fn validate_persisted_state_read_only(
         prior_hash: None,
     };
 
-    let (settled_blocks_verified, raw_blocks_verified) =
-        verify_all_settled_segments(client, schema, expected, settled_tip, &mut cursor).await?;
+    let (settled_blocks_verified, raw_blocks_verified) = verify_all_settled_segments(
+        &SettledVerifier {
+            client,
+            schema,
+            expected,
+            store,
+        },
+        settled_tip,
+        &mut cursor,
+    )
+    .await?;
     let live_tail_blocks_verified = verify_live_tail_sequence(
         client,
         schema,
@@ -1058,7 +1097,7 @@ async fn validate_schema_metadata(
     expected: &ValidationExpectations,
 ) -> Result<(Option<BlockHeight>, BlockHeight), BenchError> {
     let meta = client
-        .query_one(
+        .query_typed_one(
             &format!(
                 r"
 SELECT
@@ -1161,16 +1200,19 @@ async fn validate_secondary_table_counts(
     expected: &ValidationExpectations,
 ) -> Result<(), BenchError> {
     let counts = client
-        .query_one(
+        .query_typed_one(
             &format!(
                 r"
 SELECT
     (SELECT COUNT(*)::BIGINT FROM {schema}.transaction_location),
-    (SELECT COUNT(*)::BIGINT FROM {schema}.block_hash_index),
+    (SELECT COUNT(*)::BIGINT FROM {schema}.block_header),
     (SELECT COUNT(*)::BIGINT FROM {schema}.tree_state_checkpoint),
     (SELECT COUNT(*)::BIGINT FROM {schema}.subtree_root),
-    (SELECT COUNT(*)::BIGINT FROM {schema}.wallet_utxo),
-    (SELECT COUNT(*)::BIGINT FROM {schema}.wallet_address_tx),
+    (SELECT COUNT(*)::BIGINT FROM {schema}.wallet_unspent_output),
+    (SELECT COALESCE(SUM(octet_length(spends) / {WALLET_PACKED_ENTRY_BYTES}), 0)::BIGINT
+     FROM {schema}.wallet_tx_spends),
+    (SELECT COALESCE(SUM(entry_count), 0)::BIGINT FROM {schema}.wallet_address_tx_chunk)
+      + (SELECT COUNT(*)::BIGINT FROM {schema}.wallet_live_address_tx),
     (SELECT COUNT(*)::BIGINT FROM {schema}.canonical_live_tail)
 "
             ),
@@ -1182,48 +1224,92 @@ SELECT
     let checks = [
         (
             "transaction_location",
-            i64_to_u64(counts.get(0), "transaction_location")?,
             expected.expected_transaction_location_rows,
         ),
-        (
-            "block_hash_index",
-            i64_to_u64(counts.get(1), "block_hash_index")?,
-            expected.expected_block_hash_index_rows,
-        ),
+        ("block_header", expected.expected_block_header_rows),
         (
             "tree_state_checkpoint",
-            i64_to_u64(counts.get(2), "tree_state_checkpoint")?,
             expected.expected_tree_state_checkpoint_rows,
         ),
+        ("subtree_root", expected.expected_subtree_root_rows),
+        ("wallet_unspent_output", expected.expected_unspent_outputs),
+        ("wallet_tx_spends entries", expected.expected_spent_outputs),
         (
-            "subtree_root",
-            i64_to_u64(counts.get(3), "subtree_root")?,
-            expected.expected_subtree_root_rows,
-        ),
-        (
-            "wallet_utxo",
-            i64_to_u64(counts.get(4), "wallet_utxo")?,
-            expected.expected_wallet_utxo_rows,
-        ),
-        (
-            "wallet_address_tx",
-            i64_to_u64(counts.get(5), "wallet_address_tx")?,
-            expected.expected_wallet_address_tx_rows,
+            "address-history entries",
+            expected.expected_address_tx_entries,
         ),
     ];
-    for (table, observed, wanted) in checks {
+    for (column, (table, wanted)) in checks.into_iter().enumerate() {
+        let observed = i64_to_u64(counts.get(column), "validated row count")?;
         if observed != wanted {
             return Err(candidate_error(format!(
                 "validated row count mismatch for `{table}`: expected {wanted}, observed {observed}"
             )));
         }
     }
-    let live_tail_count = i64_to_u64(counts.get(6), "canonical_live_tail")?;
+    let live_tail_count = i64_to_u64(counts.get(7), "canonical_live_tail")?;
     if live_tail_count > u64::from(expected.live_tail_max_blocks) {
         return Err(candidate_error(format!(
             "canonical_live_tail ({live_tail_count} rows) exceeds live_tail_max_blocks ({})",
             expected.live_tail_max_blocks
         )));
+    }
+    Ok(())
+}
+
+/// Checks the wallet's split between settled chunks and the live tail.
+///
+/// Every address chunk but the last is full and its bounds match its first
+/// and last entries, settled chunks end at or below the settled tip, and
+/// live history and spend undo lie above it.
+async fn validate_wallet_layout(
+    client: &Client,
+    schema: &str,
+    settled_tip: Option<BlockHeight>,
+) -> Result<(), BenchError> {
+    let settled_pg = settled_tip
+        .map(|height| u32_to_i32(height.value(), "settled_tip_height"))
+        .transpose()?;
+    let violations = client
+        .query_typed_one(
+            &format!(
+                r"
+SELECT
+    (SELECT COUNT(*)::BIGINT FROM (
+        SELECT entry_count, lead(first_height) OVER (
+            PARTITION BY address_key ORDER BY first_height, first_tx_index
+        ) AS next_first_height
+        FROM {schema}.wallet_address_tx_chunk
+     ) AS ordered
+     WHERE next_first_height IS NOT NULL AND entry_count <> {WALLET_ADDRESS_TX_CHUNK_ENTRIES}),
+    (SELECT COUNT(*)::BIGINT FROM {schema}.wallet_address_tx_chunk
+     WHERE substring(entries FROM 1 FOR 8) <> int4send(first_height) || int4send(first_tx_index)
+        OR substring(entries FROM octet_length(entries) - {WALLET_PACKED_ENTRY_BYTES} + 1 FOR 4)
+           <> int4send(last_height)),
+    (SELECT COUNT(*)::BIGINT FROM {schema}.wallet_address_tx_chunk
+     WHERE $1::INTEGER IS NULL OR last_height > $1),
+    (SELECT COUNT(*)::BIGINT FROM {schema}.wallet_live_address_tx WHERE height <= $1),
+    (SELECT COUNT(*)::BIGINT FROM {schema}.wallet_live_spent_output WHERE spending_height <= $1)
+"
+            ),
+            &[(&settled_pg, Type::INT4)],
+        )
+        .await
+        .map_err(|err| postgres_error("validating the wallet table layout", &err))?;
+    let labels = [
+        "short inner address-history chunks",
+        "address-history chunks whose bounds differ from their entries",
+        "address-history chunks above the settled tip",
+        "live address-history rows at or below the settled tip",
+        "live spend undo rows at or below the settled tip",
+    ];
+    for (column, label) in labels.into_iter().enumerate() {
+        let found = i64_to_u64(violations.get(column), "wallet layout violation count")?;
+        if found != 0 {
+            return Err(candidate_error(format!(
+                "wallet layout invalid: {found} {label}"
+            )));
+        }
     }
     Ok(())
 }
@@ -1235,7 +1321,7 @@ async fn validate_transaction_location_segments(
 ) -> Result<(), BenchError> {
     let settled_tip_pg = settled_tip.map(|h| u32_to_i64(h.value()));
     let mismatch = client
-        .query_one(
+        .query_typed_one(
             &format!(
                 r"
 SELECT
@@ -1256,7 +1342,7 @@ SELECT
      WHERE segment_kind NOT IN (0, 1)) AS invalid_kind
 "
             ),
-            &[&settled_tip_pg],
+            &[(&settled_tip_pg, Type::INT8)],
         )
         .await
         .map_err(|err| postgres_error("validating transaction_location segment_kind", &err))?;
@@ -1272,28 +1358,32 @@ SELECT
     Ok(())
 }
 
+/// Catalog, blob store, and expectations a settled-segment validation reads.
+struct SettledVerifier<'a> {
+    client: &'a Client,
+    schema: &'a str,
+    expected: &'a ValidationExpectations,
+    store: &'a dyn SegmentBlobStore,
+}
+
 async fn verify_all_settled_segments(
-    client: &Client,
-    schema: &str,
-    expected: &ValidationExpectations,
+    verifier: &SettledVerifier<'_>,
     settled_tip: Option<BlockHeight>,
     cursor: &mut ValidationCursor,
 ) -> Result<(u64, u64), BenchError> {
-    let header_len_pg = i32::try_from(SEGMENT_HEADER_LEN).unwrap_or(128);
+    let (client, schema, expected) = (verifier.client, verifier.schema, verifier.expected);
+    verify_catalog_kind_counts(verifier).await?;
     let shielded_rows = client
-        .query(
+        .query_typed(
             &format!(
                 r"
-SELECT
-    start_height, end_height, artifact_schema_version,
-    segment_sha256, index_sha256, segment_byte_len,
-    substring(segment_bytes FROM 1 FOR $1)
+SELECT {SEGMENT_DESCRIPTOR_COLUMNS}
 FROM {schema}.canonical_settled_segment
 WHERE segment_kind = 'shielded'
 ORDER BY start_height ASC
 "
             ),
-            &[&header_len_pg],
+            &[],
         )
         .await
         .map_err(|err| postgres_error("listing settled shielded segments", &err))?;
@@ -1303,7 +1393,7 @@ ORDER BY start_height ASC
     let mut next_expected_height = expected.expected_first_height.value();
 
     for shielded_row in &shielded_rows {
-        let desc = parse_segment_descriptor(shielded_row)?;
+        let desc = parse_segment_descriptor(shielded_row, verifier.store)?;
         if desc.start_height.value() != next_expected_height
             || desc.segment_byte_len > expected.max_segment_bytes
         {
@@ -1312,8 +1402,7 @@ ORDER BY start_height ASC
                 desc.start_height.value()
             )));
         }
-        let verified_count =
-            verify_one_settled_span(client, schema, expected, &desc, cursor).await?;
+        let verified_count = verify_one_settled_span(verifier, &desc, cursor).await?;
         settled_blocks_verified = settled_blocks_verified.saturating_add(verified_count);
         if expected.full_blocks {
             raw_blocks_verified = raw_blocks_verified.saturating_add(verified_count);
@@ -1343,48 +1432,62 @@ ORDER BY start_height ASC
     Ok((settled_blocks_verified, raw_blocks_verified))
 }
 
+/// Every shielded segment has exactly one supplement and, with full blocks,
+/// one raw block segment, and no raw block segment exists without them.
+async fn verify_catalog_kind_counts(verifier: &SettledVerifier<'_>) -> Result<(), BenchError> {
+    let schema = verifier.schema;
+    let counts = verifier
+        .client
+        .query_typed_one(
+            &format!(
+                "SELECT
+                    COUNT(*) FILTER (WHERE segment_kind = 'shielded')::BIGINT,
+                    COUNT(*) FILTER (WHERE segment_kind = 'supplement')::BIGINT,
+                    COUNT(*) FILTER (WHERE segment_kind = 'raw_block')::BIGINT
+                 FROM {schema}.canonical_settled_segment"
+            ),
+            &[],
+        )
+        .await
+        .map_err(|err| postgres_error("counting settled segment catalog rows", &err))?;
+    let shielded: i64 = counts.get(0);
+    let raw_expected = if verifier.expected.full_blocks {
+        shielded
+    } else {
+        0
+    };
+    if counts.get::<_, i64>(1) != shielded || counts.get::<_, i64>(2) != raw_expected {
+        return Err(candidate_error(
+            "settled segment catalog kinds do not pair one supplement (and raw block) per shielded segment",
+        ));
+    }
+    Ok(())
+}
+
 async fn verify_one_settled_span(
-    client: &Client,
-    schema: &str,
-    expected: &ValidationExpectations,
+    verifier: &SettledVerifier<'_>,
     shielded_desc: &SegmentRowDescriptor,
     cursor: &mut ValidationCursor,
 ) -> Result<u64, BenchError> {
+    let (client, schema, expected) = (verifier.client, verifier.schema, verifier.expected);
     let start_h_pg = u32_to_i64(shielded_desc.start_height.value());
     let end_h_pg = u32_to_i64(shielded_desc.end_height.value());
     let end_hash = fetch_block_hash_client(client, schema, end_h_pg).await?;
     let end_block = BlockId::new(shielded_desc.end_height, end_hash);
 
-    let compact_blocks = decode_shielded_segment_via_substring(
-        client,
-        schema,
-        expected.network,
-        shielded_desc,
-        end_block,
-    )
-    .await?;
+    verify_segment_blob(verifier.store, shielded_desc)?;
+    let compact_blocks =
+        decode_shielded_segment(verifier.store, expected.network, shielded_desc, end_block)?;
 
-    let sup_desc = fetch_segment_descriptor_client(
-        client,
-        schema,
-        "supplement",
-        shielded_desc.start_height,
-        shielded_desc.end_height,
-    )
-    .await?;
+    let sup_desc = fetch_segment_descriptor_client(verifier, "supplement", shielded_desc).await?;
     if sup_desc.segment_byte_len > expected.max_segment_bytes {
         return Err(candidate_error(
             "supplement segment exceeds max_segment_bytes",
         ));
     }
-    let supplement_records = decode_supplement_segment_via_substring(
-        client,
-        schema,
-        expected.network,
-        &sup_desc,
-        end_block,
-    )
-    .await?;
+    verify_segment_blob(verifier.store, &sup_desc)?;
+    let supplement_records =
+        decode_supplement_segment(verifier.store, expected.network, &sup_desc, end_block)?;
     if compact_blocks.len() != supplement_records.len() {
         return Err(candidate_error(
             "shielded and supplement block counts differ",
@@ -1392,16 +1495,7 @@ async fn verify_one_settled_span(
     }
 
     let raw_digests = if expected.full_blocks {
-        Some(
-            verify_raw_block_segment_via_substring(
-                client,
-                schema,
-                expected,
-                shielded_desc.start_height,
-                end_block,
-            )
-            .await?,
-        )
+        Some(verify_raw_block_segment(verifier, shielded_desc, end_block).await?)
     } else {
         None
     };
@@ -1421,6 +1515,14 @@ async fn verify_one_settled_span(
         cursor,
     )?;
     Ok(u64::try_from(compact_blocks.len()).unwrap_or(0))
+}
+
+/// Hashes the whole blob `desc` pins and fails closed on any difference.
+fn verify_segment_blob(
+    store: &dyn SegmentBlobStore,
+    desc: &SegmentRowDescriptor,
+) -> Result<(), BenchError> {
+    store.verify(desc.content_sha256, desc.segment_byte_len)
 }
 
 fn verify_settled_span_blocks(
@@ -1468,9 +1570,9 @@ async fn fetch_block_hash_client(
     height_pg: i64,
 ) -> Result<BlockHash, BenchError> {
     let row = client
-        .query_one(
+        .query_typed_one(
             &format!("SELECT block_hash FROM {schema}.block_header WHERE height = $1"),
-            &[&height_pg],
+            &[(&height_pg, Type::INT8)],
         )
         .await
         .map_err(|err| postgres_error("reading block_header hash", &err))?;
@@ -1478,41 +1580,38 @@ async fn fetch_block_hash_client(
         .map_err(|err| candidate_error(format!("invalid block_header hash: {err}")))
 }
 
+/// The `kind` segment that spans the same heights as `shielded_desc`.
 async fn fetch_segment_descriptor_client(
-    client: &Client,
-    schema: &str,
+    verifier: &SettledVerifier<'_>,
     kind: &str,
-    start_height: BlockHeight,
-    end_height: BlockHeight,
+    shielded_desc: &SegmentRowDescriptor,
 ) -> Result<SegmentRowDescriptor, BenchError> {
-    let header_len_pg = i32::try_from(SEGMENT_HEADER_LEN).unwrap_or(128);
-    let row = client
-        .query_one(
+    let schema = verifier.schema;
+    let start_h_pg = u32_to_i64(shielded_desc.start_height.value());
+    let end_h_pg = u32_to_i64(shielded_desc.end_height.value());
+    let row = verifier
+        .client
+        .query_typed_one(
             &format!(
                 r"
-SELECT
-    start_height, end_height, artifact_schema_version,
-    segment_sha256, index_sha256, segment_byte_len,
-    substring(segment_bytes FROM 1 FOR $1)
+SELECT {SEGMENT_DESCRIPTOR_COLUMNS}
 FROM {schema}.canonical_settled_segment
-WHERE segment_kind = $2 AND start_height = $3 AND end_height = $4
+WHERE segment_kind = $1 AND start_height = $2 AND end_height = $3
 "
             ),
             &[
-                &header_len_pg,
-                &kind,
-                &u32_to_i64(start_height.value()),
-                &u32_to_i64(end_height.value()),
+                (&kind, Type::TEXT),
+                (&start_h_pg, Type::INT8),
+                (&end_h_pg, Type::INT8),
             ],
         )
         .await
         .map_err(|err| postgres_error("reading canonical_settled_segment descriptor", &err))?;
-    parse_segment_descriptor(&row)
+    parse_segment_descriptor(&row, verifier.store)
 }
 
-async fn decode_shielded_segment_via_substring(
-    client: &Client,
-    schema: &str,
+fn decode_shielded_segment(
+    store: &dyn SegmentBlobStore,
     network: Network,
     desc: &SegmentRowDescriptor,
     end_block: BlockId,
@@ -1532,14 +1631,7 @@ async fn decode_shielded_segment_via_substring(
     let idx_range = header
         .index_and_trailer_range()
         .map_err(|err| candidate_error(format!("shielded index range: {err}")))?;
-    let idx_bytes = fetch_settled_slice_client(
-        client,
-        schema,
-        "shielded",
-        (desc.start_height, desc.end_height),
-        idx_range,
-    )
-    .await?;
+    let idx_bytes = read_segment_slice(store, desc, idx_range)?;
     let index = SettledShieldedSegmentIndex::decode_index(
         &desc.header_bytes,
         &idx_bytes,
@@ -1558,72 +1650,12 @@ async fn decode_shielded_segment_via_substring(
             false,
         )
         .map_err(|err| candidate_error(format!("shielded full plan: {err}")))?;
-    decode_shielded_plan_steps_client(client, schema, desc, &index, &plan).await
-}
-
-async fn decode_shielded_plan_steps_client(
-    client: &Client,
-    schema: &str,
-    desc: &SegmentRowDescriptor,
-    index: &SettledShieldedSegmentIndex,
-    plan: &zinder_store::ShieldedRangePlan,
-) -> Result<Vec<Vec<u8>>, BenchError> {
-    let auth_buf = match plan.needed_index_byte_range() {
-        Some(range) => Some((
-            range.offset,
-            fetch_settled_slice_client(
-                client,
-                schema,
-                "shielded",
-                (desc.start_height, desc.end_height),
-                range,
-            )
-            .await?,
-        )),
-        None => None,
-    };
-    let verified_idx = match auth_buf.as_ref() {
-        Some((off, bytes)) => Some(
-            index
-                .authenticate_index_slice(ShieldedIndexSlice::new(*off, bytes))
-                .map_err(|err| candidate_error(format!("shielded auth slice: {err}")))?,
-        ),
-        None => None,
-    };
-
-    let mut payloads = Vec::with_capacity(plan.block_count());
-    for step in plan.steps() {
-        let slab_bytes = match step.slab_byte_range() {
-            Some(range) => Some(
-                fetch_settled_slice_client(
-                    client,
-                    schema,
-                    "shielded",
-                    (desc.start_height, desc.end_height),
-                    range,
-                )
-                .await?,
-            ),
-            None => None,
-        };
-        let blocks = index
-            .verify_and_decode_slab(
-                step,
-                ShieldedFetchedSlab::new(slab_bytes, verified_idx),
-                ShieldedProjectionSelection::DEFAULT_SHIELDED,
-                HeightOrder::Ascending,
-            )
-            .map_err(|err| candidate_error(format!("shielded slab validation: {err}")))?;
-        for encoded_block in blocks {
-            payloads.push(encoded_block.payload().to_vec());
-        }
-    }
+    let (payloads, _fetched) = decode_shielded_plan_steps(store, desc, &index, &plan)?;
     Ok(payloads)
 }
 
-async fn decode_supplement_segment_via_substring(
-    client: &Client,
-    schema: &str,
+fn decode_supplement_segment(
+    store: &dyn SegmentBlobStore,
     network: Network,
     desc: &SegmentRowDescriptor,
     end_block: BlockId,
@@ -1643,14 +1675,7 @@ async fn decode_supplement_segment_via_substring(
     let idx_range = header
         .indexes_and_trailer_range()
         .map_err(|err| candidate_error(format!("supplement index range: {err}")))?;
-    let idx_bytes = fetch_settled_slice_client(
-        client,
-        schema,
-        "supplement",
-        (desc.start_height, desc.end_height),
-        idx_range,
-    )
-    .await?;
+    let idx_bytes = read_segment_slice(store, desc, idx_range)?;
     let index = SettledSupplementSegmentIndex::decode_index(
         &desc.header_bytes,
         &idx_bytes,
@@ -1664,28 +1689,14 @@ async fn decode_supplement_segment_via_substring(
         .plan_block_range(desc.start_height, desc.end_height)
         .map_err(|err| candidate_error(format!("supplement plan: {err}")))?;
     let rows_range = plan.row_index_range();
-    let rows_bytes = fetch_settled_slice_client(
-        client,
-        schema,
-        "supplement",
-        (desc.start_height, desc.end_height),
-        rows_range,
-    )
-    .await?;
+    let rows_bytes = read_segment_slice(store, desc, rows_range)?;
     let verified_rows = index
         .authenticate_row_index_slice(SupplementRowIndexSlice::new(rows_range.offset, &rows_bytes))
         .map_err(|err| candidate_error(format!("supplement auth row slice: {err}")))?;
 
     let mut records = Vec::new();
     for step in plan.chunks() {
-        let chunk_bytes = fetch_settled_slice_client(
-            client,
-            schema,
-            "supplement",
-            (desc.start_height, desc.end_height),
-            step.compressed_range(),
-        )
-        .await?;
+        let chunk_bytes = read_segment_slice(store, desc, step.compressed_range())?;
         let decoded = index
             .verify_and_decode_chunk(step, &chunk_bytes, verified_rows)
             .map_err(|err| candidate_error(format!("supplement chunk verify: {err}")))?;
@@ -1694,28 +1705,21 @@ async fn decode_supplement_segment_via_substring(
     Ok(records)
 }
 
-async fn decode_raw_block_index_client(
-    client: &Client,
-    schema: &str,
-    expected: &ValidationExpectations,
-    start_height: BlockHeight,
+async fn verify_raw_block_segment(
+    verifier: &SettledVerifier<'_>,
+    shielded_desc: &SegmentRowDescriptor,
     end_block: BlockId,
-) -> Result<SettledRawBlockSegmentIndex, BenchError> {
-    let desc = fetch_segment_descriptor_client(
-        client,
-        schema,
-        "raw_block",
-        start_height,
-        end_block.height,
-    )
-    .await?;
-    if desc.segment_byte_len > expected.max_segment_bytes {
+) -> Result<Vec<[u8; 32]>, BenchError> {
+    let desc = fetch_segment_descriptor_client(verifier, "raw_block", shielded_desc).await?;
+    if desc.segment_byte_len > verifier.expected.max_segment_bytes {
         return Err(candidate_error(
             "raw block segment exceeds max_segment_bytes",
         ));
     }
+    verify_segment_blob(verifier.store, &desc)?;
+    let start_height = desc.start_height;
     let raw_identity = RawBlockSegmentIdentity {
-        network: expected.network,
+        network: verifier.expected.network,
         codec: RawBlockCodec::Zstd,
         start_height,
         end_block,
@@ -1729,45 +1733,28 @@ async fn decode_raw_block_index_client(
     let idx_range = header
         .index_and_trailer_range()
         .map_err(|err| candidate_error(format!("raw index range: {err}")))?;
-    let idx_bytes = fetch_settled_slice_client(
-        client,
-        schema,
-        "raw_block",
-        (start_height, end_block.height),
-        idx_range,
-    )
-    .await?;
-    SettledRawBlockSegmentIndex::decode_index(
+    let idx_bytes = read_segment_slice(verifier.store, &desc, idx_range)?;
+    let index = SettledRawBlockSegmentIndex::decode_index(
         &desc.header_bytes,
         &idx_bytes,
         &raw_identity,
         desc.segment_byte_len,
         false,
     )
-    .map_err(|err| candidate_error(format!("raw block index decode: {err}")))
+    .map_err(|err| candidate_error(format!("raw block index decode: {err}")))?;
+    raw_block_digests(verifier.store, &desc, &index, end_block)
 }
 
-async fn verify_raw_block_segment_via_substring(
-    client: &Client,
-    schema: &str,
-    expected: &ValidationExpectations,
-    start_height: BlockHeight,
+fn raw_block_digests(
+    store: &dyn SegmentBlobStore,
+    desc: &SegmentRowDescriptor,
+    index: &SettledRawBlockSegmentIndex,
     end_block: BlockId,
 ) -> Result<Vec<[u8; 32]>, BenchError> {
-    let index =
-        decode_raw_block_index_client(client, schema, expected, start_height, end_block).await?;
-
     let row_idx_range = index
-        .plan_row_index_range(start_height, end_block.height)
+        .plan_row_index_range(desc.start_height, end_block.height)
         .map_err(|err| candidate_error(format!("raw block row index plan: {err}")))?;
-    let rows_bytes = fetch_settled_slice_client(
-        client,
-        schema,
-        "raw_block",
-        (start_height, end_block.height),
-        row_idx_range,
-    )
-    .await?;
+    let rows_bytes = read_segment_slice(store, desc, row_idx_range)?;
     let verified_rows = index
         .authenticate_row_index_slice(RawBlockRowIndexSlice::new(
             row_idx_range.offset,
@@ -1776,18 +1763,11 @@ async fn verify_raw_block_segment_via_substring(
         .map_err(|err| candidate_error(format!("raw block auth row slice: {err}")))?;
 
     let mut digests = Vec::new();
-    for height_val in start_height.value()..=end_block.height.value() {
+    for height_val in desc.start_height.value()..=end_block.height.value() {
         let plan = index
             .plan_block_read(BlockHeight::new(height_val))
             .map_err(|err| candidate_error(format!("raw block read plan: {err}")))?;
-        let frame = fetch_settled_slice_client(
-            client,
-            schema,
-            "raw_block",
-            (start_height, end_block.height),
-            plan.slab_byte_range(),
-        )
-        .await?;
+        let frame = read_segment_slice(store, desc, plan.slab_byte_range())?;
         let raw_block = index
             .verify_and_decode_block(&plan, verified_rows, &frame)
             .map_err(|err| candidate_error(format!("raw block frame verify: {err}")))?;
@@ -1803,7 +1783,7 @@ async fn load_block_headers_in_range(
     end_height: i64,
 ) -> Result<Vec<BlockHeaderArtifact>, BenchError> {
     let rows = client
-        .query(
+        .query_typed(
             &format!(
                 r"
 SELECT
@@ -1814,7 +1794,7 @@ WHERE height BETWEEN $1 AND $2
 ORDER BY height ASC
 "
             ),
-            &[&start_height, &end_height],
+            &[(&start_height, Type::INT8), (&end_height, Type::INT8)],
         )
         .await
         .map_err(|err| postgres_error("loading block_header range", &err))?;
@@ -1848,7 +1828,7 @@ async fn verify_live_tail_sequence(
 ) -> Result<u64, BenchError> {
     let (settled_tip, canonical_tip) = tip_bounds;
     let rows = client
-        .query(
+        .query_typed(
             &format!(
                 r"
 SELECT

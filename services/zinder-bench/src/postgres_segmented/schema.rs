@@ -1,19 +1,43 @@
 //! Schema constants, DDL builders, and schema-name validation for the
 //! segmented `PostgreSQL` benchmark arm.
 
+use zinder_core::BlockHeight;
+
 use crate::error::BenchError;
 
-/// Persisted schema contract revision for `postgres-segmented-storage`.
+/// Schema contract revision for `postgres-segmented-storage` reports.
 ///
-/// Version 3 stores commitment-tree frontiers with every tree-state checkpoint.
-pub const POSTGRES_SEGMENTED_SCHEMA_VERSION: u16 = 3;
+/// Version 4 externalizes settled segment blobs into [`super::segment_blob_store::SegmentBlobStore`] and
+/// compacts wallet history into `wallet_address_tx_chunk` (`K = 128`),
+/// `wallet_tx_spends`, `wallet_unspent_output`, and bounded live-tail tables.
+pub const POSTGRES_SEGMENTED_SCHEMA_VERSION: u16 = 4;
+
+/// Address-history entries packed into one full `wallet_address_tx_chunk` row.
+pub const WALLET_ADDRESS_TX_CHUNK_ENTRIES: usize = 128;
+
+/// Bytes of one packed address-history or spend entry: two `u32` and a txid.
+pub const WALLET_PACKED_ENTRY_BYTES: usize = 40;
+
+/// Wallet tables the footprint charges to the wallet rather than the canonical store.
+pub const WALLET_PROJECTION_TABLES: [&str; 5] = [
+    "wallet_unspent_output",
+    "wallet_tx_spends",
+    "wallet_address_tx_chunk",
+    "wallet_live_address_tx",
+    "wallet_live_spent_output",
+];
 
 /// Default schema name isolated from application and `v1` diagnostic tables.
 pub const DEFAULT_POSTGRES_SEGMENTED_SCHEMA: &str = "zinder_bench_segmented";
 
 /// Stable contract identity stamped into `{schema}.schema_meta`.
+///
+/// This layout keeps settled segment bytes in the segment blob store, serves
+/// block-hash lookups from `block_header`, and stores the wallet as unspent
+/// outputs, packed spends, and chunked address history with live-tail undo;
+/// attach and validation refuse a schema with any other identity.
 pub const POSTGRES_SEGMENTED_CONTRACT_IDENTITY: &str =
-    "postgres-segmented-canonical-wallet-benchmark";
+    "postgres-segmented-blob-store-chunked-wallet-benchmark";
 
 /// Candidate identifier stamped into benchmark reports and errors.
 pub const POSTGRES_SEGMENTED_CANDIDATE_ID: &str = "postgres-segmented-storage";
@@ -68,7 +92,8 @@ pub fn validate_schema_name(schema_name: &str) -> Result<&str, BenchError> {
 }
 
 /// Builds DDL statements that create an isolated schema and unindexed bulk-load
-/// tables with `BYTEA STORAGE EXTERNAL` enabled on settled segments and live tail blobs.
+/// tables. Settled segment bytes live in the segment blob store, so the
+/// segment catalog holds only their identities.
 ///
 /// Autovacuum stays off for every table until the post-build `VACUUM (FREEZE)`
 /// resets it. The bulk `COPY` commits before the indexes are built, so
@@ -80,7 +105,8 @@ pub fn build_create_schema_sql(schema_name: &str) -> Result<String, BenchError> 
         create_core_control_tables_sql(schema),
         create_settled_segment_table_sql(schema),
         create_canonical_tail_and_index_tables_sql(schema),
-        create_mempool_and_wallet_tables_sql(schema),
+        create_mempool_tables_sql(schema),
+        create_wallet_tables_sql(schema),
         disable_build_autovacuum_sql(schema),
     ]
     .join("\n"))
@@ -124,6 +150,7 @@ CREATE TABLE {schema}.schema_meta (
     build_report_validated BOOLEAN NOT NULL DEFAULT FALSE,
     first_height BIGINT NOT NULL,
     settled_tip_height BIGINT,
+    live_tail_base_anchor_json TEXT NOT NULL,
     canonical_tip_height BIGINT NOT NULL,
     canonical_tip_hash BYTEA NOT NULL,
     expected_sequence_digest TEXT NOT NULL,
@@ -177,15 +204,13 @@ CREATE TABLE {schema}.canonical_settled_segment (
         (segment_kind = 'raw_block' AND per_block_framing)
         OR (segment_kind <> 'raw_block' AND NOT per_block_framing)
     ),
-    segment_sha256 BYTEA NOT NULL,
-    index_sha256 BYTEA NOT NULL,
+    segment_sha256 BYTEA NOT NULL CHECK (octet_length(segment_sha256) = 32),
+    index_sha256 BYTEA NOT NULL CHECK (octet_length(index_sha256) = 32),
+    content_sha256 BYTEA NOT NULL CHECK (octet_length(content_sha256) = 32),
     segment_byte_len BIGINT NOT NULL CHECK (segment_byte_len > 0 AND segment_byte_len <= {MAX_SETTLED_SEGMENT_BYTES}),
-    segment_bytes BYTEA NOT NULL,
     PRIMARY KEY (segment_kind, start_height, end_height),
-    CHECK (start_height >= 0 AND end_height >= start_height),
-    CHECK (octet_length(segment_bytes) = segment_byte_len)
+    CHECK (start_height >= 0 AND end_height >= start_height)
 );
-ALTER TABLE {schema}.canonical_settled_segment ALTER COLUMN segment_bytes SET STORAGE EXTERNAL;
 "
     )
 }
@@ -222,11 +247,6 @@ CREATE TABLE {schema}.block_header (
     transaction_count BIGINT NOT NULL
 );
 
-CREATE TABLE {schema}.block_hash_index (
-    block_hash BYTEA NOT NULL,
-    height BIGINT NOT NULL
-);
-
 CREATE TABLE {schema}.tree_state_checkpoint (
     height BIGINT PRIMARY KEY,
     block_hash BYTEA NOT NULL UNIQUE,
@@ -259,7 +279,7 @@ CREATE TABLE {schema}.subtree_root (
     )
 }
 
-fn create_mempool_and_wallet_tables_sql(schema: &str) -> String {
+fn create_mempool_tables_sql(schema: &str) -> String {
     format!(
         r"
 CREATE TABLE {schema}.mempool_active_entry (
@@ -276,23 +296,89 @@ CREATE TABLE {schema}.mempool_event (
     block_height BIGINT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
 );
+"
+    )
+}
 
-CREATE TABLE {schema}.wallet_utxo (
-    script_hash BYTEA NOT NULL,
-    txid BYTEA NOT NULL,
-    output_index BIGINT NOT NULL,
-    block_height BIGINT NOT NULL,
-    value_zatoshis BIGINT NOT NULL CHECK (value_zatoshis >= 0),
-    spent_by_txid BYTEA,
-    spent_at_height BIGINT
+/// Wallet tables.
+///
+/// - `wallet_unspent_output` holds only the outputs unspent at the tip.
+/// - `wallet_tx_spends` packs, per creating transaction, one
+///   `[output_index: u32 BE][spending_height: u32 BE][spending_txid: 32]`
+///   entry per spent output in `(spending_height, output_index)` order.
+/// - `wallet_address_tx_chunk` packs up to `K` settled address-history
+///   entries `[height: u32 BE][tx_index: u32 BE][txid: 32]`; every chunk of
+///   an address except its last holds exactly `K`.
+/// - `wallet_live_address_tx` and `wallet_live_spent_output` hold the
+///   history and the displaced outputs of blocks above the settled tip, so a
+///   reorg above it restores the exact prior state.
+fn create_wallet_tables_sql(schema: &str) -> String {
+    let entry_bytes = WALLET_PACKED_ENTRY_BYTES;
+    let chunk_entries = WALLET_ADDRESS_TX_CHUNK_ENTRIES;
+    format!(
+        r"
+CREATE TABLE {schema}.wallet_unspent_output (
+    address_key BYTEA NOT NULL,
+    creating_txid BYTEA NOT NULL,
+    output_index INTEGER NOT NULL CHECK (output_index >= 0),
+    creating_height INTEGER NOT NULL CHECK (creating_height >= 0),
+    value_zat BIGINT NOT NULL CHECK (value_zat >= 0)
 );
 
-CREATE TABLE {schema}.wallet_address_tx (
-    script_hash BYTEA NOT NULL,
-    block_height BIGINT NOT NULL,
-    tx_index BIGINT NOT NULL,
+CREATE TABLE {schema}.wallet_tx_spends (
+    creating_txid BYTEA NOT NULL,
+    spends BYTEA NOT NULL CHECK (
+        octet_length(spends) > 0 AND octet_length(spends) % {entry_bytes} = 0
+    )
+);
+
+CREATE TABLE {schema}.wallet_address_tx_chunk (
+    address_key BYTEA NOT NULL,
+    first_height INTEGER NOT NULL,
+    first_tx_index INTEGER NOT NULL,
+    last_height INTEGER NOT NULL,
+    entry_count SMALLINT NOT NULL CHECK (entry_count BETWEEN 1 AND {chunk_entries}),
+    entries BYTEA NOT NULL,
+    CHECK (octet_length(entries) = {entry_bytes} * entry_count),
+    CHECK (last_height >= first_height)
+);
+ALTER TABLE {schema}.wallet_address_tx_chunk ALTER COLUMN entries SET STORAGE EXTERNAL;
+
+CREATE TABLE {schema}.wallet_live_address_tx (
+    height INTEGER NOT NULL,
+    tx_index INTEGER NOT NULL,
+    address_key BYTEA NOT NULL,
     txid BYTEA NOT NULL,
-    net_delta_zatoshis BIGINT NOT NULL
+    PRIMARY KEY (height, tx_index, address_key)
+);
+CREATE INDEX wallet_live_address_tx_address_idx
+    ON {schema}.wallet_live_address_tx (address_key, height, tx_index);
+
+CREATE TABLE {schema}.wallet_live_spent_output (
+    spending_height INTEGER NOT NULL,
+    creating_txid BYTEA NOT NULL,
+    output_index INTEGER NOT NULL,
+    address_key BYTEA NOT NULL,
+    creating_height INTEGER NOT NULL,
+    value_zat BIGINT NOT NULL,
+    PRIMARY KEY (spending_height, creating_txid, output_index)
+);
+
+CREATE UNLOGGED TABLE {schema}.wallet_address_tx_staging (
+    address_key BYTEA NOT NULL,
+    height INTEGER NOT NULL,
+    tx_index INTEGER NOT NULL,
+    txid BYTEA NOT NULL
+);
+
+CREATE UNLOGGED TABLE {schema}.wallet_spend_staging (
+    creating_txid BYTEA NOT NULL,
+    output_index INTEGER NOT NULL,
+    spending_height INTEGER NOT NULL,
+    spending_txid BYTEA NOT NULL,
+    address_key BYTEA NOT NULL,
+    creating_height INTEGER NOT NULL,
+    value_zat BIGINT NOT NULL
 );
 "
     )
@@ -300,6 +386,9 @@ CREATE TABLE {schema}.wallet_address_tx (
 
 /// Builds finalization DDL that adds canonical primary keys and secondary
 /// lookup indexes after bulk `COPY` ingest completes.
+///
+/// Block-hash lookups use the `block_header_hash_key` unique index; no
+/// second hash-keyed copy of the headers exists.
 pub fn build_finalize_schema_sql(schema_name: &str) -> Result<String, BenchError> {
     let schema = validate_schema_name(schema_name)?;
     Ok(format!(
@@ -307,10 +396,6 @@ pub fn build_finalize_schema_sql(schema_name: &str) -> Result<String, BenchError
 ALTER TABLE {schema}.block_header
     ADD CONSTRAINT block_header_pkey PRIMARY KEY (height),
     ADD CONSTRAINT block_header_hash_key UNIQUE (block_hash);
-
-ALTER TABLE {schema}.block_hash_index
-    ADD CONSTRAINT block_hash_index_pkey PRIMARY KEY (block_hash),
-    ADD CONSTRAINT block_hash_index_height_key UNIQUE (height);
 
 CREATE UNIQUE INDEX canonical_settled_segment_end_height_idx
     ON {schema}.canonical_settled_segment (segment_kind, end_height DESC, start_height ASC);
@@ -324,21 +409,73 @@ CREATE INDEX transaction_location_height_idx
     ))
 }
 
-/// Builds finalization DDL for the provisional wallet tables, timed apart
-/// from the canonical tables so wallet and canonical build costs separate.
-pub fn build_wallet_finalize_schema_sql(schema_name: &str) -> Result<String, BenchError> {
+/// Builds the wallet finalization, timed apart from the canonical tables so
+/// wallet and canonical build costs separate.
+///
+/// It folds the staged settled history into `K`-entry chunks per address,
+/// moves the history above `settled_tip` to the live table, packs every
+/// staged spend per creating transaction, keeps the displaced outputs of the
+/// spends above `settled_tip` as live undo, drops the staging tables, and
+/// adds the primary keys.
+pub fn build_wallet_finalize_schema_sql(
+    schema_name: &str,
+    settled_tip: Option<BlockHeight>,
+) -> Result<String, BenchError> {
     let schema = validate_schema_name(schema_name)?;
+    let settled = settled_tip.map_or(-1, |height| i64::from(height.value()));
+    let chunk_entries = WALLET_ADDRESS_TX_CHUNK_ENTRIES;
     Ok(format!(
         r"
-ALTER TABLE {schema}.wallet_utxo
-    ADD CONSTRAINT wallet_utxo_pkey PRIMARY KEY (txid, output_index);
+INSERT INTO {schema}.wallet_address_tx_chunk
+    (address_key, first_height, first_tx_index, last_height, entry_count, entries)
+SELECT
+    address_key,
+    (MIN(first_key) >> 32)::INTEGER,
+    (MIN(first_key) & 4294967295)::INTEGER,
+    MAX(height),
+    COUNT(*)::SMALLINT,
+    string_agg(int4send(height) || int4send(tx_index) || txid, ''::BYTEA ORDER BY height, tx_index)
+FROM (
+    SELECT
+        address_key, height, tx_index, txid,
+        ((height::BIGINT << 32) | tx_index::BIGINT) AS first_key,
+        (row_number() OVER (PARTITION BY address_key ORDER BY height, tx_index) - 1)
+            / {chunk_entries} AS chunk_ordinal
+    FROM {schema}.wallet_address_tx_staging
+    WHERE height <= {settled}
+) AS staged
+GROUP BY address_key, chunk_ordinal;
 
-CREATE INDEX wallet_utxo_script_unspent_idx
-    ON {schema}.wallet_utxo (script_hash, block_height, txid, output_index)
-    WHERE spent_at_height IS NULL;
+INSERT INTO {schema}.wallet_live_address_tx (height, tx_index, address_key, txid)
+SELECT height, tx_index, address_key, txid
+FROM {schema}.wallet_address_tx_staging
+WHERE height > {settled};
 
-ALTER TABLE {schema}.wallet_address_tx
-    ADD CONSTRAINT wallet_address_tx_pkey PRIMARY KEY (script_hash, block_height, tx_index, txid);
+INSERT INTO {schema}.wallet_tx_spends (creating_txid, spends)
+SELECT
+    creating_txid,
+    string_agg(
+        int4send(output_index) || int4send(spending_height) || spending_txid,
+        ''::BYTEA ORDER BY spending_height, output_index
+    )
+FROM {schema}.wallet_spend_staging
+GROUP BY creating_txid;
+
+INSERT INTO {schema}.wallet_live_spent_output
+    (spending_height, creating_txid, output_index, address_key, creating_height, value_zat)
+SELECT spending_height, creating_txid, output_index, address_key, creating_height, value_zat
+FROM {schema}.wallet_spend_staging
+WHERE spending_height > {settled};
+
+DROP TABLE {schema}.wallet_address_tx_staging;
+DROP TABLE {schema}.wallet_spend_staging;
+
+ALTER TABLE {schema}.wallet_unspent_output
+    ADD CONSTRAINT wallet_unspent_output_pkey PRIMARY KEY (address_key, creating_txid, output_index);
+ALTER TABLE {schema}.wallet_tx_spends
+    ADD CONSTRAINT wallet_tx_spends_pkey PRIMARY KEY (creating_txid);
+ALTER TABLE {schema}.wallet_address_tx_chunk
+    ADD CONSTRAINT wallet_address_tx_chunk_pkey PRIMARY KEY (address_key, first_height, first_tx_index);
 "
     ))
 }
@@ -356,7 +493,6 @@ ANALYZE {schema}.chain_event;
 ANALYZE {schema}.canonical_settled_segment;
 ANALYZE {schema}.canonical_live_tail;
 ANALYZE {schema}.block_header;
-ANALYZE {schema}.block_hash_index;
 ANALYZE {schema}.tree_state_checkpoint;
 ANALYZE {schema}.transaction_location;
 ANALYZE {schema}.subtree_root;
@@ -366,15 +502,12 @@ ANALYZE {schema}.mempool_event;
     ))
 }
 
-/// Builds `ANALYZE` statements for the provisional wallet tables.
+/// Builds `ANALYZE` statements for the wallet tables.
 pub fn build_wallet_analyze_sql(schema_name: &str) -> Result<String, BenchError> {
     let schema = validate_schema_name(schema_name)?;
-    Ok(format!(
-        r"
-ANALYZE {schema}.wallet_utxo;
-ANALYZE {schema}.wallet_address_tx;
-"
-    ))
+    Ok(WALLET_PROJECTION_TABLES
+        .map(|table| format!("ANALYZE {schema}.{table};"))
+        .join("\n"))
 }
 
 #[cfg(test)]
@@ -404,7 +537,10 @@ mod tests {
     -> Result<(), BenchError> {
         let create_sql = build_create_schema_sql(DEFAULT_POSTGRES_SEGMENTED_SCHEMA)?;
         let finalize_sql = build_finalize_schema_sql(DEFAULT_POSTGRES_SEGMENTED_SCHEMA)?
-            + &build_wallet_finalize_schema_sql(DEFAULT_POSTGRES_SEGMENTED_SCHEMA)?;
+            + &build_wallet_finalize_schema_sql(
+                DEFAULT_POSTGRES_SEGMENTED_SCHEMA,
+                Some(BlockHeight::new(9)),
+            )?;
         let analyze_sql = build_analyze_sql(DEFAULT_POSTGRES_SEGMENTED_SCHEMA)?
             + &build_wallet_analyze_sql(DEFAULT_POSTGRES_SEGMENTED_SCHEMA)?;
 
@@ -416,8 +552,9 @@ mod tests {
             "268435456",
             "zinder_bench_segmented.canonical_settled_segment",
             "zinder_bench_segmented.canonical_live_tail",
-            "zinder_bench_segmented.block_hash_index",
             "zinder_bench_segmented.tree_state_checkpoint",
+            "zinder_bench_segmented.wallet_address_tx_chunk",
+            "zinder_bench_segmented.wallet_live_spent_output",
             "zinder_bench_segmented.transaction_location",
         ] {
             assert!(
@@ -433,10 +570,16 @@ mod tests {
             assert!(!analyze_sql.contains(forbidden_session_feature));
         }
 
+        assert!(!create_sql.contains("segment_bytes BYTEA"));
+        assert!(!create_sql.contains("block_hash_index"));
         assert!(finalize_sql.contains("canonical_settled_segment_end_height_idx"));
         assert!(finalize_sql.contains("transaction_location_height_idx"));
-        assert!(finalize_sql.contains("wallet_utxo_script_unspent_idx"));
-        assert!(analyze_sql.contains("ANALYZE zinder_bench_segmented.wallet_address_tx"));
+        assert!(finalize_sql.contains("WHERE height <= 9"));
+        assert!(finalize_sql.contains("/ 128 AS chunk_ordinal"));
+        assert!(finalize_sql.contains("DROP TABLE zinder_bench_segmented.wallet_spend_staging"));
+        for table in WALLET_PROJECTION_TABLES {
+            assert!(analyze_sql.contains(&format!("ANALYZE zinder_bench_segmented.{table};")));
+        }
         Ok(())
     }
 

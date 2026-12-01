@@ -501,6 +501,12 @@ pub fn usize_to_i64(input: usize, field: &'static str) -> Result<i64, BenchError
         .map_err(|_| candidate_error(format!("{field} ({input}) exceeds SQL BIGINT range")))
 }
 
+/// Converts `u32` into non-negative SQL `INTEGER` (`i32`).
+pub fn u32_to_i32(input: u32, field: &'static str) -> Result<i32, BenchError> {
+    i32::try_from(input)
+        .map_err(|_| candidate_error(format!("{field} ({input}) exceeds SQL INTEGER range")))
+}
+
 /// Converts non-negative SQL `INTEGER` (`i32`) into `u32`.
 pub fn i32_to_u32(input: i32, field: &'static str) -> Result<u32, BenchError> {
     u32::try_from(input)

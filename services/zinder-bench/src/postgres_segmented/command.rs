@@ -121,6 +121,10 @@ pub(super) struct PostgresSegmentedArgs {
     /// Target PostgreSQL schema isolated for this benchmark run.
     #[arg(long, default_value = DEFAULT_POSTGRES_SEGMENTED_SCHEMA)]
     schema: String,
+    /// Directory of the content-addressed segment blob store that holds the
+    /// sealed settled segments; an attach run passes the build's directory.
+    #[arg(long)]
+    segment_blob_dir: PathBuf,
     /// Also persist and verify `ZSBLKB01` raw consensus block segments.
     #[arg(long, default_value_t = false)]
     full_blocks: bool,
@@ -269,6 +273,7 @@ pub(super) async fn run_postgres_segmented_cli(
         reader_database_url: reader_url,
         pooler_admin_database_url: pooler_admin_url,
         schema_name: args.schema.clone(),
+        segment_blob_directory: args.segment_blob_dir.clone(),
         reader_mode: args.reader_mode.into(),
         full_blocks: args.full_blocks,
         max_segment_bytes: args.max_segment_bytes,
@@ -1595,6 +1600,8 @@ mod tests {
             "test",
             "--fixture",
             "/tmp/fx",
+            "--segment-blob-dir",
+            "/tmp/fx-segment-blobs",
             "--reader-mode",
             "pgbouncer-transaction",
             "--cpu-limit-cores",

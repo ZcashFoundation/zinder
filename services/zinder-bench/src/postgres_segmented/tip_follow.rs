@@ -2,6 +2,7 @@
 //! atomic live-tail settlement, and nearest-rank latency statistics.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -15,10 +16,12 @@ use crate::fixture::FixtureNodeSource;
 
 use super::database::{candidate_error, postgres_error, u32_to_i64, usize_to_i64};
 use super::loader::{
-    PendingSealTransition, StreamingPrepareState, TipCommitPayload, WriterFenceHandle, byte_slices,
-    persist_tip_block_in_txn,
+    LiveTailRollback, PendingSealTransition, SealLayout, StreamingPrepareState, TipCommitPayload,
+    WriterFenceHandle, byte_slices, persist_tip_block_in_txn, rollback_live_tail_in_txn,
 };
-use super::segment_builder::{PreparedSegmentedBlock, seal_settled_segments};
+use super::preparation::PrepareStateCheckpoint;
+use super::segment_blob_store::SegmentBlobStore;
+use super::segment_builder::PreparedSegmentedBlock;
 use super::wallet_projection::ProvisionalWalletProjection;
 
 pub use crate::latency::LatencyPercentilesMillis;
@@ -41,6 +44,8 @@ pub struct TipFollowParameters {
     pub live_tail_max_blocks: u32,
     /// Number of synthetic mempool transactions admitted+evicted per tip block.
     pub mempool_churn_txs_per_block: u32,
+    /// Durable store that receives the segments each seal produces.
+    pub segment_blob_store: Arc<dyn SegmentBlobStore>,
 }
 
 /// Shared source + preparation + wallet accumulator advanced across tip blocks.
@@ -72,7 +77,8 @@ pub struct TipCommitTiming {
     pub mempool_admission_ms: f64,
     /// Wallet delta staging and mined-eviction planning, in the client.
     pub wallet_staging_ms: f64,
-    /// Building the settled segments of a seal, in the client; zero without a seal.
+    /// Building the settled segments of a seal and persisting their blobs
+    /// durably, in the client; zero without a seal.
     pub seal_preparation_ms: f64,
     /// The block transaction, from `BEGIN` through `COMMIT`.
     pub block_transaction_ms: f64,
@@ -147,6 +153,7 @@ pub struct TipFollowState {
     mempool_admits: u64,
     mempool_evictions: u64,
     extra_prepare_duration: Duration,
+    segment_blob_store: Arc<dyn SegmentBlobStore>,
 }
 
 impl TipFollowState {
@@ -174,6 +181,7 @@ impl TipFollowState {
             mempool_admits: 0,
             mempool_evictions: 0,
             extra_prepare_duration: Duration::ZERO,
+            segment_blob_store: params.segment_blob_store,
         }
     }
 
@@ -209,12 +217,90 @@ impl TipFollowState {
             self.extra_prepare_duration += prep_started.elapsed();
 
             let commit = self
-                .commit_prepared_tip_block(client, &block, target.wallet_projection)
+                .follow_prepared_block(client, block, target.wallet_projection)
                 .await?;
-            self.tail_buffer.push(block);
             commits.push(commit);
         }
         Ok(TipPhaseCommits::from_commits(commits))
+    }
+
+    /// Commits one already-prepared block as the new tip, sealing the oldest
+    /// live-tail blocks first when the tail is full, and keeps it in the tail.
+    pub async fn follow_prepared_block(
+        &mut self,
+        client: &mut Client,
+        block: PreparedSegmentedBlock,
+        wallet_projection: &mut ProvisionalWalletProjection,
+    ) -> Result<TipCommitTiming, BenchError> {
+        let commit = self
+            .commit_prepared_tip_block(client, &block, wallet_projection)
+            .await?;
+        self.tail_buffer.push(block);
+        Ok(commit)
+    }
+
+    /// Rolls the live tail back to `fork_height` in one fenced transaction,
+    /// then drops the removed blocks from the tail, restores `prepare_state`
+    /// and the projection, and restores the outputs their spends displaced.
+    ///
+    /// Returns the removed blocks, oldest first, with what the rollback removed.
+    pub async fn rollback_live_tail(
+        &mut self,
+        client: &mut Client,
+        prepare_state: &mut StreamingPrepareState,
+        wallet_projection: &mut ProvisionalWalletProjection,
+        fork_height: BlockHeight,
+    ) -> Result<(Vec<PreparedSegmentedBlock>, LiveTailRollback), BenchError> {
+        let kept = self
+            .tail_buffer
+            .iter()
+            .take_while(|block| block.height <= fork_height)
+            .count();
+        let pre_fork_checkpoint = self
+            .tail_buffer
+            .get(kept)
+            .map(|block| {
+                block.pre_block_checkpoint.clone().ok_or_else(|| {
+                    candidate_error(format!(
+                        "live-tail block {} has no pre-block preparation checkpoint for rollback",
+                        block.height.value()
+                    ))
+                })
+            })
+            .transpose()?;
+        let unspent_created_above = wallet_projection.unspent_created_above(fork_height);
+        let txn = client
+            .transaction()
+            .await
+            .map_err(|err| postgres_error("starting live-tail rollback transaction", &err))?;
+        let rollback = rollback_live_tail_in_txn(
+            &txn,
+            &self.schema_name,
+            self.fence,
+            fork_height,
+            &unspent_created_above,
+        )
+        .await?;
+        txn.commit()
+            .await
+            .map_err(|err| postgres_error("committing live-tail rollback", &err))?;
+        wallet_projection.apply_rollback(fork_height, &rollback.wallet);
+        let removed = self.tail_buffer.split_off(kept);
+        if u64::try_from(removed.len()).ok() != Some(rollback.removed_blocks) {
+            return Err(candidate_error(format!(
+                "the rollback removed {} persisted blocks but {} tail blocks",
+                rollback.removed_blocks,
+                removed.len()
+            )));
+        }
+        let checkpoint = pre_fork_checkpoint.ok_or_else(|| {
+            candidate_error(format!(
+                "missing pre-block preparation checkpoint for rollback to {}",
+                fork_height.value()
+            ))
+        })?;
+        prepare_state.restore(checkpoint);
+        Ok((removed, rollback))
     }
 
     async fn commit_prepared_tip_block(
@@ -236,7 +322,7 @@ impl TipFollowState {
             .copied()
             .collect();
         let staged = Instant::now();
-        let pending_seal = self.prepare_precommit_seal_transition().await?;
+        let pending_seal = self.prepare_precommit_seal_transition(block).await?;
         let seal_prepared = Instant::now();
 
         let txn = client
@@ -289,6 +375,7 @@ impl TipFollowState {
 
     async fn prepare_precommit_seal_transition(
         &self,
+        next_block: &PreparedSegmentedBlock,
     ) -> Result<Option<PendingSealTransition>, BenchError> {
         let max_tail = usize::try_from(self.live_tail_max_blocks)
             .unwrap_or(128)
@@ -305,35 +392,31 @@ impl TipFollowState {
         );
         let seal_count = preferred_batch.min(self.tail_buffer.len());
         let candidate_slice = self.tail_buffer[..seal_count].to_vec();
-        let first_sealed_height = candidate_slice
-            .first()
-            .map(|block| block.height)
-            .ok_or_else(|| candidate_error("empty tail seal slice"))?;
-        let last = candidate_slice
-            .last()
-            .ok_or_else(|| candidate_error("empty tail seal slice"))?;
-        let settled_height = last.height;
-        let settled_hash = last.block_hash;
-        let settled_prev = last.previous_block_hash;
-
-        let sealed = seal_settled_segments(
-            self.network,
+        let post_seal_anchor_json = self
+            .tail_buffer
+            .get(seal_count)
+            .unwrap_or(next_block)
+            .pre_block_checkpoint
+            .as_ref()
+            .map(PrepareStateCheckpoint::to_live_tail_base_anchor_json)
+            .transpose()?;
+        let layout = SealLayout {
+            network: self.network,
+            settled_segment_blocks: self.settled_segment_blocks,
+            full_blocks: self.full_blocks,
+            max_segment_bytes: self.max_segment_bytes,
+        };
+        // The blobs are durable before the block transaction that catalogs them begins.
+        let mut pending = PendingSealTransition::seal_and_persist(
+            layout,
             candidate_slice,
-            self.settled_segment_blocks,
-            self.full_blocks,
-            self.max_segment_bytes,
+            Arc::clone(&self.segment_blob_store),
         )
         .await?;
-
-        Ok(Some(PendingSealTransition {
-            bundles: sealed.bundles,
-            first_sealed_height,
-            settled_height,
-            settled_hash,
-            settled_prev,
-            seal_count,
-            max_segment_bytes_observed: sealed.max_segment_bytes_observed,
-        }))
+        if let Some(anchor_json) = post_seal_anchor_json {
+            pending = pending.with_post_seal_live_tail_base_anchor_json(anchor_json);
+        }
+        Ok(Some(pending))
     }
 
     /// Returns extra source-prepare duration accumulated while streaming tip blocks.

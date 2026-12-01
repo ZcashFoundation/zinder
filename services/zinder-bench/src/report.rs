@@ -1822,7 +1822,7 @@ pub struct PostgresSegmentedRelationFootprint {
 /// Schema-wide storage, TOAST, index, segment, and WAL footprint summary.
 #[derive(Clone, Debug, Serialize)]
 pub struct PostgresSegmentedFootprintSummary {
-    /// Sum of `pg_total_relation_size` across canonical and operational tables.
+    /// Sum of `pg_total_relation_size` across canonical and operational tables plus `segment_blob_store` bytes.
     pub canonical_storage_bytes: u64,
     /// Sum of `pg_total_relation_size` across wallet projection tables.
     pub wallet_storage_bytes: u64,
@@ -7319,6 +7319,8 @@ zinder_ingest_canonical_cross_block_wallet_reads_total 0\n"
     -> crate::postgres_segmented::storage_footprint::StorageFootprintSummary {
         crate::postgres_segmented::storage_footprint::StorageFootprintSummary {
             canonical_storage_bytes: 80_000,
+            segment_blob_store_bytes: 30_000,
+            segment_blob_objects: 4,
             wallet_storage_bytes: 16_000,
             total_storage_bytes: 96_000,
             recovery_wal_bytes: Some(4_000),

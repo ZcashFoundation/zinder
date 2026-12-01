@@ -1,5 +1,5 @@
-//! Non-double-counted PostgreSQL table, index, TOAST, segment, and WAL footprint
-//! measurement for the segmented schema.
+//! Non-double-counted PostgreSQL table, index, TOAST, segment blob, and WAL
+//! footprint measurement for the segmented schema.
 
 use tokio_postgres::Client;
 
@@ -8,7 +8,12 @@ use crate::error::BenchError;
 use super::database::{
     i64_to_u64, measure_pg_wal_directory_bytes, measure_recovery_wal_bytes, postgres_error,
 };
-use super::schema::validate_schema_name;
+use super::schema::{WALLET_PROJECTION_TABLES, validate_schema_name};
+use super::segment_blob_store::SegmentBlobStore;
+
+/// Footprint row that carries the segment blob store, whose sealed settled
+/// segments count toward canonical storage beside the relations.
+pub const SEGMENT_BLOB_STORE_FOOTPRINT_NAME: &str = "segment_blob_store";
 
 /// Per-table PostgreSQL relation footprint broken down without TOAST double-counting.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -32,8 +37,13 @@ pub struct RelationFootprint {
 /// Complete schema storage and WAL accounting summary.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StorageFootprintSummary {
-    /// Non-double-counted canonical relation total bytes (`pg_total_relation_size` sum).
+    /// Canonical bytes: the `pg_total_relation_size` sum of the canonical
+    /// relations plus every byte of the segment blob store.
     pub canonical_storage_bytes: u64,
+    /// Bytes of the segment blob store, orphaned blobs included.
+    pub segment_blob_store_bytes: u64,
+    /// Blobs the segment blob store holds.
+    pub segment_blob_objects: u64,
     /// Non-double-counted provisional wallet projection total bytes (`pg_total_relation_size` sum).
     pub wallet_storage_bytes: u64,
     /// Sum of `canonical_storage_bytes + wallet_storage_bytes`.
@@ -67,7 +77,8 @@ pub struct StorageFootprintSummary {
     pub max_segment_byte_len: u64,
     /// Exact remaining rows in `canonical_live_tail`.
     pub live_tail_rows: u64,
-    /// Individual table footprints in deterministic table-name order.
+    /// Individual table footprints in deterministic table-name order, then a
+    /// [`SEGMENT_BLOB_STORE_FOOTPRINT_NAME`] row whose total is the blob bytes.
     pub relations: Vec<RelationFootprint>,
 }
 
@@ -96,16 +107,30 @@ WHERE n.nspname = $1
 ORDER BY c.relname ASC
 ";
 
-/// Queries exact PostgreSQL relation sizes (main/TOAST/index/total) and row counts
-/// across every table in `schema_name`, preserving non-double-counted `pg_total_relation_size`.
+/// Measures every relation of `schema_name` and the segment blob store.
+///
+/// Relation sizes (main/TOAST/index/total) and row counts come from
+/// non-double-counted `pg_total_relation_size`; the blob store's bytes join
+/// the canonical total.
 pub async fn measure_storage_footprint(
     client: &Client,
     schema_name: &str,
     bulk_wal_bytes: u64,
     tip_follow_wal_bytes: u64,
+    segment_blob_store: &dyn SegmentBlobStore,
 ) -> Result<StorageFootprintSummary, BenchError> {
     let schema = validate_schema_name(schema_name)?;
-    let relations = measure_relation_footprints(client, schema).await?;
+    let mut relations = measure_relation_footprints(client, schema).await?;
+    let blob_usage = segment_blob_store.usage()?;
+    relations.push(RelationFootprint {
+        table_name: SEGMENT_BLOB_STORE_FOOTPRINT_NAME.to_owned(),
+        row_count: blob_usage.object_count,
+        heap_bytes: 0,
+        toast_bytes: 0,
+        index_bytes: 0,
+        total_relation_bytes: blob_usage.stored_bytes,
+        is_wallet_table: false,
+    });
     let counts = measure_segment_counts(client, schema).await?;
     let recovery_wal_bytes = measure_recovery_wal_bytes(client).await?;
     let pg_wal_directory_bytes = Some(measure_pg_wal_directory_bytes(client).await?);
@@ -131,6 +156,8 @@ pub async fn measure_storage_footprint(
     let total_storage_bytes = canonical_storage_bytes.saturating_add(wallet_storage_bytes);
     Ok(StorageFootprintSummary {
         canonical_storage_bytes,
+        segment_blob_store_bytes: blob_usage.stored_bytes,
+        segment_blob_objects: blob_usage.object_count,
         wallet_storage_bytes,
         total_storage_bytes,
         recovery_wal_bytes,
@@ -214,17 +241,23 @@ FROM {schema}.canonical_settled_segment
 }
 
 fn is_wallet_projection_table(table_name: &str) -> bool {
-    matches!(table_name, "wallet_utxo" | "wallet_address_tx")
+    WALLET_PROJECTION_TABLES.contains(&table_name)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::is_wallet_projection_table;
+    use super::{
+        SEGMENT_BLOB_STORE_FOOTPRINT_NAME, WALLET_PROJECTION_TABLES, is_wallet_projection_table,
+    };
 
     #[test]
     fn wallet_table_classification_matches_schema_contract() {
-        assert!(is_wallet_projection_table("wallet_utxo"));
-        assert!(is_wallet_projection_table("wallet_address_tx"));
+        for table in WALLET_PROJECTION_TABLES {
+            assert!(is_wallet_projection_table(table));
+        }
+        assert!(!is_wallet_projection_table(
+            SEGMENT_BLOB_STORE_FOOTPRINT_NAME
+        ));
         assert!(!is_wallet_projection_table("canonical_settled_segment"));
         assert!(!is_wallet_projection_table("canonical_live_tail"));
     }

@@ -27,9 +27,9 @@ use zinder_bench::{
         PostgresSegmentedConfig, RangeStreamingConfig,
         database::{close_postgres, connect_postgres},
         loader::{
-            BulkStreamConfig, PendingSealTransition, StreamingPrepareState, TipCommitPayload,
-            WriterFenceHandle, acquire_post_finalize_writer_term, execute_streaming_bulk_load,
-            persist_sealed_tail_transition, persist_tip_block_in_txn,
+            BulkStreamConfig, PendingSealTransition, SealLayout, StreamingPrepareState,
+            TipCommitPayload, WriterFenceHandle, acquire_post_finalize_writer_term,
+            execute_streaming_bulk_load, persist_sealed_tail_transition, persist_tip_block_in_txn,
             prepare_block_range_from_source,
         },
         reader::{
@@ -37,10 +37,12 @@ use zinder_bench::{
         },
         run_postgres_segmented_benchmark,
         schema::{BENCHMARK_LEASE_DURATION_MS, MAX_SETTLED_SEGMENT_BYTES},
-        segment_builder::seal_settled_segments,
+        segment_blob_store::{LocalSegmentBlobStore, SegmentBlobKey, SegmentBlobStore},
+        segment_builder::PreparedSegmentedBlock,
         tip_follow::{TipAdvanceTarget, TipFollowParameters, TipFollowState},
         vacuum_build_and_renew_writer_term,
         wallet_projection::ProvisionalWalletProjection,
+        wallet_tables::decode_output_spends,
     },
     range_streaming::{RANGE_STREAMING_WARM_CACHE_TREATMENT, RangeStreamingSummary},
     report::{
@@ -64,6 +66,7 @@ use zinder_testkit::{
 use crate::common::regtest_activation_records;
 
 mod attach;
+mod seal_and_reorg;
 
 const DATABASE_URL_ENV: &str = "ZINDER_TEST_POSTGRES_DATABASE_URL";
 /// Default PostgreSQL WAL segment size, which the CI servers keep.
@@ -287,6 +290,7 @@ async fn postgres_segmented_matches_rocksdb_digest_and_rejects_schema_reuse() ->
         pooler_admin_database_url: pooler_admin_url(reader_url.as_ref()),
         reader_database_url: reader_url.clone(),
         schema_name: schema_name.clone(),
+        segment_blob_directory: fixture_dir.path().join("segment-blobs"),
         reader_mode,
         full_blocks: false,
         max_segment_bytes: MAX_SETTLED_SEGMENT_BYTES,
@@ -435,8 +439,14 @@ async fn verify_compact_report_and_schema_reuse(ctx: CompactVerificationContext<
 
     let database_url = ctx.config.database_url.clone();
     let reader_url = ctx.config.reader_database_url.clone();
-    verify_tampered_live_segment_kind_rejected(&database_url, &ctx.config.schema_name, seg_report)
-        .await?;
+    let blob_store = LocalSegmentBlobStore::open(&ctx.config.segment_blob_directory)?;
+    verify_corrupt_segment_blob_rejected(&ctx.config, seg_report, &blob_store).await?;
+    verify_tampered_live_segment_kind_rejected(
+        (&database_url, &ctx.config.schema_name),
+        seg_report,
+        &blob_store,
+    )
+    .await?;
 
     let Some(reuse_err) = run_postgres_segmented_benchmark(ctx.config).await.err() else {
         return Err(eyre!("existing schema must reject rerun"));
@@ -450,31 +460,115 @@ async fn verify_compact_report_and_schema_reuse(ctx: CompactVerificationContext<
     Ok(())
 }
 
-async fn verify_tampered_live_segment_kind_rejected(
-    database_url: &str,
+/// Expectations that pass validation of the schema as it stands, built from
+/// its persisted row counts and the report.
+async fn persisted_expectations(
+    client: &tokio_postgres::Client,
     schema_name: &str,
     seg_report: &zinder_bench::report::PostgresSegmentedStorageReport,
+) -> Result<ValidationExpectations> {
+    let counts = client
+        .query_one(
+            &format!(
+                "SELECT
+                    (SELECT COUNT(*)::BIGINT FROM {schema_name}.transaction_location),
+                    (SELECT COUNT(*)::BIGINT FROM {schema_name}.block_header),
+                    (SELECT COUNT(*)::BIGINT FROM {schema_name}.tree_state_checkpoint),
+                    (SELECT COUNT(*)::BIGINT FROM {schema_name}.subtree_root),
+                    (SELECT COUNT(*)::BIGINT FROM {schema_name}.wallet_unspent_output),
+                    (SELECT COALESCE(SUM(octet_length(spends) / 40), 0)::BIGINT
+                     FROM {schema_name}.wallet_tx_spends),
+                    (SELECT COALESCE(SUM(entry_count), 0)::BIGINT
+                     FROM {schema_name}.wallet_address_tx_chunk)
+                      + (SELECT COUNT(*)::BIGINT FROM {schema_name}.wallet_live_address_tx)"
+            ),
+            &[],
+        )
+        .await?;
+    let count = |column: usize| u64::try_from(counts.get::<_, i64>(column));
+    let tip_hash = zinder_core::wire::decode_internal_block_hash(
+        hex::decode(&seg_report.validation.tip_hash_hex)?.as_slice(),
+    )?;
+    Ok(ValidationExpectations {
+        schema_name: schema_name.to_owned(),
+        network: zinder_core::Network::ZcashRegtest,
+        full_blocks: seg_report.configuration.full_blocks,
+        max_segment_bytes: seg_report.configuration.max_segment_bytes,
+        live_tail_max_blocks: seg_report.configuration.live_tail_max_blocks,
+        expected_first_height: BlockHeight::new(seg_report.validation.first_height),
+        expected_tip_height: BlockHeight::new(seg_report.validation.tip_height),
+        expected_tip_hash: tip_hash,
+        expected_sequence_digest_hex: seg_report.validation.persisted_sequence_digest_hex.clone(),
+        expected_transaction_location_rows: count(0)?,
+        expected_block_header_rows: count(1)?,
+        expected_tree_state_checkpoint_rows: count(2)?,
+        expected_subtree_root_rows: count(3)?,
+        expected_unspent_outputs: count(4)?,
+        expected_spent_outputs: count(5)?,
+        expected_address_tx_entries: count(6)?,
+    })
+}
+
+/// A settled segment blob that is damaged in place or missing fails
+/// validation, and the restored blob validates again.
+async fn verify_corrupt_segment_blob_rejected(
+    config: &PostgresSegmentedConfig,
+    seg_report: &zinder_bench::report::PostgresSegmentedStorageReport,
+    blob_store: &LocalSegmentBlobStore,
+) -> Result<()> {
+    let schema_name = config.schema_name.as_str();
+    let conn = connect_postgres(&config.database_url, "corrupting a segment blob").await?;
+    let expectations = persisted_expectations(&conn.client, schema_name, seg_report).await?;
+    let pinned = conn
+        .client
+        .query_one(
+            &format!(
+                "SELECT content_sha256 FROM {schema_name}.canonical_settled_segment
+                 WHERE segment_kind = 'supplement' ORDER BY start_height LIMIT 1"
+            ),
+            &[],
+        )
+        .await?;
+    let key = SegmentBlobKey::from_sha256(pinned.get::<_, &[u8]>(0).try_into()?);
+    let blob_path = blob_store.blob_path(key);
+    let original = std::fs::read(&blob_path)?;
+    validate_persisted_state_read_only(&conn.client, &expectations, blob_store).await?;
+
+    let mut damaged = original.clone();
+    let middle = damaged.len() / 2;
+    damaged[middle] ^= 0x01;
+    std::fs::write(&blob_path, &damaged)?;
+    let corrupt = validate_persisted_state_read_only(&conn.client, &expectations, blob_store)
+        .await
+        .err();
+    std::fs::remove_file(&blob_path)?;
+    let missing = validate_persisted_state_read_only(&conn.client, &expectations, blob_store)
+        .await
+        .err();
+    std::fs::write(&blob_path, &original)?;
+    let restored =
+        validate_persisted_state_read_only(&conn.client, &expectations, blob_store).await;
+    close_postgres(conn).await?;
+
+    let corrupt = corrupt.ok_or_else(|| eyre!("a corrupt segment blob must fail validation"))?;
+    assert!(corrupt.to_string().contains("corrupt"), "{corrupt}");
+    let missing = missing.ok_or_else(|| eyre!("a missing segment blob must fail validation"))?;
+    assert!(missing.to_string().contains("is missing"), "{missing}");
+    restored?;
+    Ok(())
+}
+
+async fn verify_tampered_live_segment_kind_rejected(
+    (database_url, schema_name): (&str, &str),
+    seg_report: &zinder_bench::report::PostgresSegmentedStorageReport,
+    blob_store: &dyn SegmentBlobStore,
 ) -> Result<()> {
     let conn = connect_postgres(
         database_url,
         "tampering live transaction_location segment_kind",
     )
     .await?;
-    let counts = conn
-        .client
-        .query_one(
-            &format!(
-                "SELECT
-                    (SELECT COUNT(*)::BIGINT FROM {schema_name}.transaction_location),
-                    (SELECT COUNT(*)::BIGINT FROM {schema_name}.block_hash_index),
-                    (SELECT COUNT(*)::BIGINT FROM {schema_name}.tree_state_checkpoint),
-                    (SELECT COUNT(*)::BIGINT FROM {schema_name}.subtree_root),
-                    (SELECT COUNT(*)::BIGINT FROM {schema_name}.wallet_utxo),
-                    (SELECT COUNT(*)::BIGINT FROM {schema_name}.wallet_address_tx)"
-            ),
-            &[],
-        )
-        .await?;
+    let expectations = persisted_expectations(&conn.client, schema_name, seg_report).await?;
     let updated = conn
         .client
         .execute(
@@ -487,27 +581,7 @@ async fn verify_tampered_live_segment_kind_rejected(
     assert!(updated > 0, "expected live tail transaction_location rows");
     assert_wallet_utxo_spent_and_live_counts(&conn.client, schema_name).await?;
     assert_checkpoints_carry_frontiers(&conn.client, schema_name).await?;
-    let tip_hash = zinder_core::wire::decode_internal_block_hash(
-        hex::decode(&seg_report.validation.tip_hash_hex)?.as_slice(),
-    )?;
-    let expectations = ValidationExpectations {
-        schema_name: schema_name.to_owned(),
-        network: zinder_core::Network::ZcashRegtest,
-        full_blocks: seg_report.configuration.full_blocks,
-        max_segment_bytes: seg_report.configuration.max_segment_bytes,
-        live_tail_max_blocks: seg_report.configuration.live_tail_max_blocks,
-        expected_first_height: BlockHeight::new(seg_report.validation.first_height),
-        expected_tip_height: BlockHeight::new(seg_report.validation.tip_height),
-        expected_tip_hash: tip_hash,
-        expected_sequence_digest_hex: seg_report.validation.persisted_sequence_digest_hex.clone(),
-        expected_transaction_location_rows: u64::try_from(counts.get::<_, i64>(0))?,
-        expected_block_hash_index_rows: u64::try_from(counts.get::<_, i64>(1))?,
-        expected_tree_state_checkpoint_rows: u64::try_from(counts.get::<_, i64>(2))?,
-        expected_subtree_root_rows: u64::try_from(counts.get::<_, i64>(3))?,
-        expected_wallet_utxo_rows: u64::try_from(counts.get::<_, i64>(4))?,
-        expected_wallet_address_tx_rows: u64::try_from(counts.get::<_, i64>(5))?,
-    };
-    let err = validate_persisted_state_read_only(&conn.client, &expectations)
+    let err = validate_persisted_state_read_only(&conn.client, &expectations, blob_store)
         .await
         .err();
     close_postgres(conn).await?;
@@ -553,30 +627,34 @@ async fn assert_wallet_utxo_spent_and_live_counts(
     client: &tokio_postgres::Client,
     schema_name: &str,
 ) -> Result<()> {
-    let wallet_counts = client
-        .query_one(
-            &format!(
-                "SELECT
-                    COUNT(*) FILTER (WHERE spent_at_height = 4)::BIGINT,
-                    COUNT(*) FILTER (WHERE spent_at_height = 9)::BIGINT,
-                    COUNT(*) FILTER (WHERE spent_at_height IS NULL)::BIGINT
-                 FROM {schema_name}.wallet_utxo"
-            ),
+    let spend_rows = client
+        .query(
+            &format!("SELECT spends FROM {schema_name}.wallet_tx_spends"),
             &[],
         )
         .await?;
+    let mut spends_at = BTreeMap::<u32, usize>::new();
+    for row in spend_rows {
+        for spend in decode_output_spends(row.get(0))? {
+            *spends_at.entry(spend.spending_height).or_default() += 1;
+        }
+    }
     assert!(
-        wallet_counts.get::<_, i64>(0) >= 2,
-        "expected bulk-spilled spent UTXO rows at height 4"
+        spends_at.get(&4).copied().unwrap_or(0) >= 2,
+        "expected bulk-staged spends at height 4: {spends_at:?}"
     );
     assert!(
-        wallet_counts.get::<_, i64>(1) >= 2,
-        "expected tip-follow spent UTXO rows at height 9"
+        spends_at.get(&9).copied().unwrap_or(0) >= 2,
+        "expected tip-follow spends at height 9: {spends_at:?}"
     );
-    assert!(
-        wallet_counts.get::<_, i64>(2) > 0,
-        "expected live unspent UTXO rows"
-    );
+    let unspent: i64 = client
+        .query_one(
+            &format!("SELECT COUNT(*)::BIGINT FROM {schema_name}.wallet_unspent_output"),
+            &[],
+        )
+        .await?
+        .get(0);
+    assert!(unspent > 0, "expected live unspent outputs");
     Ok(())
 }
 
@@ -714,6 +792,7 @@ async fn postgres_segmented_streams_a_contiguous_range_matching_the_fixture_orac
         pooler_admin_database_url: pooler_admin_url(reader_url.as_ref()),
         reader_database_url: reader_url,
         schema_name: "zinder_bench_seg_stream".to_owned(),
+        segment_blob_directory: fixture_dir.path().join("segment-blobs"),
         reader_mode,
         full_blocks: false,
         max_segment_bytes: MAX_SETTLED_SEGMENT_BYTES,
@@ -789,6 +868,7 @@ async fn postgres_segmented_refuses_a_direct_reader_url_labelled_pooled() -> Res
         database_url,
         pooler_admin_database_url: Some(admin_url),
         schema_name: "zinder_bench_seg_mislabelled".to_owned(),
+        segment_blob_directory: fixture_dir.path().join("segment-blobs"),
         reader_mode: ReaderConnectionMode::PgbouncerTransaction,
         full_blocks: false,
         max_segment_bytes: MAX_SETTLED_SEGMENT_BYTES,
@@ -829,6 +909,7 @@ async fn postgres_segmented_full_blocks_verifies_raw_block_segments() -> Result<
         reader_database_url: None,
         pooler_admin_database_url: None,
         schema_name: "zinder_bench_seg_full".to_owned(),
+        segment_blob_directory: fixture_dir.path().join("segment-blobs"),
         reader_mode: ReaderConnectionMode::Direct,
         full_blocks: true,
         max_segment_bytes: MAX_SETTLED_SEGMENT_BYTES,
@@ -898,6 +979,7 @@ async fn postgres_segmented_renews_lease_after_long_build_and_fences_settlement(
     let manifest_sha256 = manifest.digest_sha256()?;
     let source = FixtureNodeSource::open(fixture_dir.path(), &manifest)?;
     let schema = "zinder_bench_seg_fence";
+    let blob_store = LocalSegmentBlobStore::open_shared(&fixture_dir.path().join("segment-blobs"))?;
 
     let mut conn = connect_postgres(&database_url, "connect fence regression test").await?;
     let mut wallet_projection = ProvisionalWalletProjection::new();
@@ -915,6 +997,7 @@ async fn postgres_segmented_renews_lease_after_long_build_and_fences_settlement(
             bulk_block_count: 6,
             seed_lease_duration_ms: 1,
             post_finalize_lease_duration_ms: BENCHMARK_LEASE_DURATION_MS,
+            segment_blob_store: Arc::clone(&blob_store),
         },
         StreamingPrepareState::new(
             manifest.activations_typed()?,
@@ -933,23 +1016,13 @@ async fn postgres_segmented_renews_lease_after_long_build_and_fences_settlement(
     assert_eq!(wallet_projection.pending_address_tx_count(), 0);
 
     assert_initial_segment_kind_classification(&conn.client, schema).await?;
-
     let fence = WriterFenceHandle {
         writer_epoch: bulk.writer_epoch,
         lease_duration_ms: BENCHMARK_LEASE_DURATION_MS,
     };
     let tail_for_seal_test = bulk.initial_tail[..2].to_vec();
     let mut tip_state = TipFollowState::new(
-        TipFollowParameters {
-            network: Network::ZcashRegtest,
-            schema_name: schema.to_owned(),
-            fence,
-            full_blocks: false,
-            max_segment_bytes: MAX_SETTLED_SEGMENT_BYTES,
-            settled_segment_blocks: 3,
-            live_tail_max_blocks: 3,
-            mempool_churn_txs_per_block: 1,
-        },
+        regtest_tip_follow_parameters(schema, fence, &blob_store),
         std::mem::take(&mut bulk.initial_tail),
         bulk.initial_max_segment_bytes,
     );
@@ -964,10 +1037,45 @@ async fn postgres_segmented_renews_lease_after_long_build_and_fences_settlement(
     assert_commits_timed_by_height(&phase, &[7, 8]);
 
     verify_expired_tip_rejection(&mut conn.client, schema, fence, &mut target).await?;
-    verify_settlement_fence_rejections(&mut conn.client, schema, fence, &tail_for_seal_test)
-        .await?;
+    verify_settlement_fence_rejections(
+        &mut conn.client,
+        schema,
+        fence,
+        (&tail_for_seal_test, &blob_store),
+    )
+    .await?;
     close_postgres(conn).await?;
     Ok(())
+}
+
+/// Tip following with the layout of [`regtest_seal_layout`] and one
+/// synthetic mempool transaction per block.
+fn regtest_tip_follow_parameters(
+    schema: &str,
+    fence: WriterFenceHandle,
+    blob_store: &Arc<dyn SegmentBlobStore>,
+) -> TipFollowParameters {
+    TipFollowParameters {
+        network: Network::ZcashRegtest,
+        schema_name: schema.to_owned(),
+        fence,
+        full_blocks: false,
+        max_segment_bytes: MAX_SETTLED_SEGMENT_BYTES,
+        settled_segment_blocks: 3,
+        live_tail_max_blocks: 3,
+        mempool_churn_txs_per_block: 1,
+        segment_blob_store: Arc::clone(blob_store),
+    }
+}
+
+/// The settled segment layout the Regtest fence and seal tests use.
+const fn regtest_seal_layout(full_blocks: bool) -> SealLayout {
+    SealLayout {
+        network: Network::ZcashRegtest,
+        settled_segment_blocks: 3,
+        full_blocks,
+        max_segment_bytes: MAX_SETTLED_SEGMENT_BYTES,
+    }
 }
 
 /// A direct build run of `fixture` that follows no tip blocks.
@@ -982,6 +1090,7 @@ fn direct_build_config(
         reader_database_url: None,
         pooler_admin_database_url: None,
         schema_name: schema.to_owned(),
+        segment_blob_directory: fixture.join("segment-blobs"),
         reader_mode: ReaderConnectionMode::Direct,
         full_blocks: false,
         max_segment_bytes: MAX_SETTLED_SEGMENT_BYTES,
@@ -1089,6 +1198,7 @@ async fn postgres_segmented_renews_the_writer_term_after_post_build_maintenance(
     let manifest_sha256 = manifest.digest_sha256()?;
     let source = FixtureNodeSource::open(fixture_dir.path(), &manifest)?;
     let schema = "zinder_bench_seg_maintenance_lease";
+    let blob_store = LocalSegmentBlobStore::open_shared(&fixture_dir.path().join("segment-blobs"))?;
 
     let mut conn = connect_postgres(&database_url, "connect maintenance lease test").await?;
     let mut wallet_projection = ProvisionalWalletProjection::new();
@@ -1108,6 +1218,7 @@ async fn postgres_segmented_renews_the_writer_term_after_post_build_maintenance(
             bulk_block_count: 6,
             seed_lease_duration_ms: 1,
             post_finalize_lease_duration_ms: 1,
+            segment_blob_store: Arc::clone(&blob_store),
         },
         StreamingPrepareState::new(
             manifest.activations_typed()?,
@@ -1134,19 +1245,14 @@ async fn postgres_segmented_renews_the_writer_term_after_post_build_maintenance(
     assert_eq!(renewed_epoch, bulk.writer_epoch + 1);
 
     let mut tip_state = TipFollowState::new(
-        TipFollowParameters {
-            network: Network::ZcashRegtest,
-            schema_name: schema.to_owned(),
-            fence: WriterFenceHandle {
+        regtest_tip_follow_parameters(
+            schema,
+            WriterFenceHandle {
                 writer_epoch: renewed_epoch,
                 lease_duration_ms: BENCHMARK_LEASE_DURATION_MS,
             },
-            full_blocks: false,
-            max_segment_bytes: MAX_SETTLED_SEGMENT_BYTES,
-            settled_segment_blocks: 3,
-            live_tail_max_blocks: 3,
-            mempool_churn_txs_per_block: 1,
-        },
+            &blob_store,
+        ),
         std::mem::take(&mut bulk.initial_tail),
         bulk.initial_max_segment_bytes,
     );
@@ -1269,31 +1375,14 @@ async fn verify_settlement_fence_rejections(
     client: &mut tokio_postgres::Client,
     schema: &str,
     fence: WriterFenceHandle,
-    tail_slice: &[zinder_bench::postgres_segmented::segment_builder::PreparedSegmentedBlock],
+    (tail_slice, blob_store): (&[PreparedSegmentedBlock], &Arc<dyn SegmentBlobStore>),
 ) -> Result<()> {
-    let sealed_out = seal_settled_segments(
-        Network::ZcashRegtest,
+    let pending_seal = PendingSealTransition::seal_and_persist(
+        regtest_seal_layout(false),
         tail_slice.to_vec(),
-        3,
-        false,
-        MAX_SETTLED_SEGMENT_BYTES,
+        Arc::clone(blob_store),
     )
     .await?;
-    let last_sealed = tail_slice
-        .last()
-        .ok_or_else(|| eyre!("missing tail slice"))?;
-    let first_sealed = tail_slice
-        .first()
-        .ok_or_else(|| eyre!("missing tail slice"))?;
-    let pending_seal = PendingSealTransition {
-        bundles: sealed_out.bundles,
-        first_sealed_height: first_sealed.height,
-        settled_height: last_sealed.height,
-        settled_hash: last_sealed.block_hash,
-        settled_prev: last_sealed.previous_block_hash,
-        seal_count: tail_slice.len(),
-        max_segment_bytes_observed: sealed_out.max_segment_bytes_observed,
-    };
 
     let expired_seal = persist_sealed_tail_transition(client, schema, fence, false, &pending_seal)
         .await

@@ -346,6 +346,10 @@ run_postgres_version() {
   export ZINDER_BENCH_PROJECT_NAME="zinder-segmented-pg${major}"
   export ZINDER_BENCH_POSTGRES_DATABASE_COMPONENT="postgres-segmented-pg${major}-database"
   compose down --volumes --remove-orphans
+  compose run --rm --no-deps --user 0:0 --entrypoint /bin/sh postgres-segmented-build -ceu '
+    test -z "$(ls -A /var/lib/zinder/segment-blobs)"
+    chown 10001:10001 /var/lib/zinder/segment-blobs
+  '
   compose up -d --wait postgres-database postgres-pgbouncer
   ZINDER_BENCH_SEGMENTED_BLOCK_PREPARE_CONCURRENCY="$concurrency" \
   ZINDER_BENCH_SEGMENTED_RUN_LABEL="pg${major}-build" \
