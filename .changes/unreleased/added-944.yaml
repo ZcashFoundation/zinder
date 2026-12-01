@@ -1,0 +1,7 @@
+kind: added
+body: 'Extract sans-I/O settled segment codecs and unified `SegmentCatalog` into `zinder-segments` and gate tonic transport in `zinder-proto` behind a default `grpc` feature so `zinder-proto` and `zinder-segments` build for `wasm32-unknown-unknown` with `--no-default-features`.'
+time: 2026-12-01T18:20:00Z
+custom:
+    Bump: minor
+    PR: "944"
+    Upgrade: compatible
