@@ -7,6 +7,7 @@ Usage:
   validate-deployment-admission.sh --deployment-class CLASS --target TARGET
   validate-deployment-admission.sh --release-workflow PATH [--release-images-catalog PATH] [--dockerfile PATH] [--image-packager PATH]
   validate-deployment-admission.sh --build-images-workflow PATH [--release-images-catalog PATH] [--dockerfile PATH]
+  validate-deployment-admission.sh --edge-images-workflow PATH [--release-images-catalog PATH]
   validate-deployment-admission.sh --prometheus-config PATH
   validate-deployment-admission.sh --kubernetes-manifest PATH
   validate-deployment-admission.sh --compose-contract RESOLVED_COMPOSE_JSON
@@ -21,6 +22,7 @@ deployment_class=""
 target=""
 release_workflow=""
 build_images_workflow=""
+edge_images_workflow=""
 release_images_catalog="$repository_root/deploy/release-images.json"
 dockerfile="$repository_root/deploy/Dockerfile"
 image_packager="$repository_root/scripts/package-release-images.sh"
@@ -49,6 +51,11 @@ while [[ $# -gt 0 ]]; do
     --build-images-workflow)
       [[ $# -ge 2 ]] || usage
       build_images_workflow="$2"
+      shift 2
+      ;;
+    --edge-images-workflow)
+      [[ $# -ge 2 ]] || usage
+      edge_images_workflow="$2"
       shift 2
       ;;
     --release-images-catalog)
@@ -130,7 +137,7 @@ validate_compose_open_file_limits() {
 }
 
 if [[ -n "$compose_contract" ]]; then
-  [[ -z "$deployment_class" && -z "$target" && -z "$release_workflow" && -z "$build_images_workflow" && "$release_inputs_explicit" = false && -z "$prometheus_config" && -z "$kubernetes_manifest" ]] || usage
+  [[ -z "$deployment_class" && -z "$target" && -z "$release_workflow" && -z "$build_images_workflow" && -z "$edge_images_workflow" && "$release_inputs_explicit" = false && -z "$prometheus_config" && -z "$kubernetes_manifest" ]] || usage
   [[ -r "$compose_contract" ]] || {
     echo "release admission rejected: cannot read resolved Compose contract $compose_contract" >&2
     exit 1
@@ -277,7 +284,7 @@ EOF
 fi
 
 if [[ -n "$build_images_workflow" ]]; then
-  [[ -z "$deployment_class" && -z "$target" && -z "$release_workflow" && -z "$prometheus_config" && -z "$kubernetes_manifest" && -z "$compose_contract" ]] || usage
+  [[ -z "$deployment_class" && -z "$target" && -z "$release_workflow" && -z "$edge_images_workflow" && -z "$prometheus_config" && -z "$kubernetes_manifest" && -z "$compose_contract" ]] || usage
   [[ -r "$build_images_workflow" ]] || {
     echo "release admission rejected: cannot read build image workflow $build_images_workflow" >&2
     exit 1
@@ -331,7 +338,7 @@ EOF
 fi
 
 if [[ -n "$prometheus_config" ]]; then
-  [[ -z "$deployment_class" && -z "$target" && -z "$release_workflow" && -z "$build_images_workflow" && "$release_inputs_explicit" = false && -z "$kubernetes_manifest" && -z "$compose_contract" ]] || usage
+  [[ -z "$deployment_class" && -z "$target" && -z "$release_workflow" && -z "$build_images_workflow" && -z "$edge_images_workflow" && "$release_inputs_explicit" = false && -z "$kubernetes_manifest" && -z "$compose_contract" ]] || usage
   [[ -r "$prometheus_config" ]] || {
     echo "release admission rejected: cannot read Prometheus config $prometheus_config" >&2
     exit 1
@@ -367,7 +374,7 @@ EOF
 fi
 
 if [[ -n "$kubernetes_manifest" ]]; then
-  [[ -z "$deployment_class" && -z "$target" && -z "$release_workflow" && -z "$build_images_workflow" && "$release_inputs_explicit" = false && -z "$prometheus_config" && -z "$compose_contract" ]] || usage
+  [[ -z "$deployment_class" && -z "$target" && -z "$release_workflow" && -z "$build_images_workflow" && -z "$edge_images_workflow" && "$release_inputs_explicit" = false && -z "$prometheus_config" && -z "$compose_contract" ]] || usage
   [[ -r "$kubernetes_manifest" ]] || {
     echo "release admission rejected: cannot read Kubernetes manifest $kubernetes_manifest" >&2
     exit 1
@@ -398,7 +405,7 @@ EOF
 fi
 
 if [[ -n "$release_workflow" ]]; then
-  [[ -z "$deployment_class" && -z "$target" && -z "$build_images_workflow" && -z "$prometheus_config" && -z "$kubernetes_manifest" && -z "$compose_contract" ]] || usage
+  [[ -z "$deployment_class" && -z "$target" && -z "$build_images_workflow" && -z "$edge_images_workflow" && -z "$prometheus_config" && -z "$kubernetes_manifest" && -z "$compose_contract" ]] || usage
   [[ -r "$release_workflow" ]] || {
     echo "release admission rejected: cannot read release workflow $release_workflow" >&2
     exit 1
@@ -1253,6 +1260,362 @@ digest re-verification must complete before stable latest tags move.
 EOF
     exit 1
   fi
+
+  exit 0
+fi
+
+if [[ -n "$edge_images_workflow" ]]; then
+  [[ -z "$deployment_class" && -z "$target" && -z "$release_workflow" && -z "$build_images_workflow" && -z "$prometheus_config" && -z "$kubernetes_manifest" && -z "$compose_contract" ]] || usage
+  [[ -r "$edge_images_workflow" ]] || {
+    echo "release admission rejected: cannot read edge-images workflow $edge_images_workflow" >&2
+    exit 1
+  }
+
+  validate_release_images_catalog
+
+  trigger_block="$(sed -n '/^on:/,/^permissions:/p' "$edge_images_workflow")"
+  if ! grep -Fq 'workflow_dispatch:' <<< "$trigger_block" \
+    || grep -Eq '^[[:space:]]*(push|pull_request|schedule|workflow_call|branches|tags):' <<< "$trigger_block"; then
+    cat >&2 <<'EOF'
+release admission rejected: edge-images.yml must trigger only via manual
+workflow_dispatch without automatic push, pull_request, schedule, or branch
+triggers.
+EOF
+    exit 1
+  fi
+
+  required_edge_platforms="$({
+    printf '%s\n' linux/amd64 linux/arm64
+  } | sort)"
+  configured_edge_platforms="$(
+    sed -n 's/^[[:space:]]*ref: \(linux\/[a-z0-9]*\)$/\1/p' \
+      "$edge_images_workflow" | sort -u
+  )"
+
+  if ! awk '
+    {
+      raw = $0
+      sub(/\r$/, "", raw)
+      match(raw, /^[ ]*/)
+      indent = RLENGTH
+      trimmed = substr(raw, indent + 1)
+      if (in_run) {
+        if (trimmed == "" || indent > run_indent) {
+          if (index(raw, "${{") > 0) {
+            bad = 1
+          }
+          next
+        }
+        in_run = 0
+      }
+      if (trimmed ~ /^(-[ ]+)?run:[ ]*[|>][-+]?([ ]*(#.*)?)?$/) {
+        in_run = 1
+        run_indent = indent
+        next
+      }
+      if (trimmed ~ /^(-[ ]+)?run:[ ]*/ && index(trimmed, "${{") > 0) {
+        bad = 1
+      }
+    }
+    END { exit bad }
+  ' "$edge_images_workflow"; then
+    cat >&2 <<'EOF'
+release admission rejected: edge-images.yml must pass all GitHub expressions
+through env: rather than interpolating ${{ ... }} inside run scripts.
+EOF
+    exit 1
+  fi
+
+  # These literals are workflow expressions and shell variables being inspected.
+  # shellcheck disable=SC2016
+  if [[ "$configured_edge_platforms" != "$required_edge_platforms" ]] \
+    || ! grep -Fq 'runner: ubuntu-24.04-arm' "$edge_images_workflow" \
+    || ! grep -Fq 'uses: ./.github/actions/buildkit-cargo-cache' "$edge_images_workflow" \
+    || ! grep -Fq 'mode: restore' "$edge_images_workflow" \
+    || ! grep -Fq 'cache-from: type=gha,scope=zinder-build-base-${{ matrix.platform.name }}' "$edge_images_workflow" \
+    || grep -Eq 'mode:[[:space:]]*save|--cache-to|cache-to:' "$edge_images_workflow" \
+    || ! grep -Fq '10001:10001' "$edge_images_workflow" \
+    || ! grep -Fq 'find deploy/profiles -mindepth 2 -maxdepth 2 -name zinder.env -type f | LC_ALL=C sort' "$edge_images_workflow" \
+    || ! grep -Eq '^[[:space:]]*docker run --rm --env-file "\$profile_env" "\$image_ref" config validate$' "$edge_images_workflow" \
+    || ! grep -Fq 'ZINDER_UNKNOWN__SMOKE_KEY=1' "$edge_images_workflow" \
+    || ! grep -Fq '[[ "$unknown_key_status" -ne 1 ]]' "$edge_images_workflow" \
+    || ! grep -Fq 'flavor: latest=false' "$edge_images_workflow" \
+    || ! grep -Fq 'uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2' "$edge_images_workflow" \
+    || ! grep -Fq 'create-storage-record: false' "$edge_images_workflow" \
+    || grep -Eq 'latest=true|type=semver|--target[[:space:]]+zinder-single-container|release-single-volume-images\.json|deploy/config/' "$edge_images_workflow"; then
+    cat >&2 <<'EOF'
+release admission rejected: edge-images.yml must keep native amd64 and arm64
+builds, read-only BuildKit/GHA caches, UID 10001 runtime smokes including
+unknown ZINDER_* config rejection, latest=false tagging, and registry
+provenance attestation.
+EOF
+    exit 1
+  fi
+
+  # shellcheck disable=SC2016
+  if ! grep -Fq 'printf -v escaped_ref '\''%q'\'' "$DISPATCH_REF"' "$edge_images_workflow" \
+    || [[ "$(grep -Fc -- '--source-ref ${escaped_ref}' "$edge_images_workflow")" -ne 2 ]] \
+    || ! grep -Fq "echo '~~~~bash'" "$edge_images_workflow" \
+    || grep -Eq -- '--source-ref[[:space:]]+("\$\{?DISPATCH_REF\}?"|\$\{?DISPATCH_REF\}?)' "$edge_images_workflow"; then
+    cat >&2 <<'EOF'
+release admission rejected: edge-images.yml must shell-escape DISPATCH_REF in
+all generated verification commands and render them inside fenced bash blocks.
+EOF
+    exit 1
+  fi
+
+  extract_edge_step_run_block() {
+    local workflow_file="$1"
+    local step_marker_regex="$2"
+    awk -v marker="$step_marker_regex" '
+      {
+        raw = $0
+        sub(/\r$/, "", raw)
+        match(raw, /^[ ]*/)
+        indent = RLENGTH
+        trimmed = substr(raw, indent + 1)
+
+        if (in_run) {
+          if (trimmed == "") {
+            if (block_indent >= 0) print ""
+            next
+          }
+          if (indent > run_indent) {
+            if (block_indent < 0) block_indent = indent
+            print substr(raw, block_indent + 1)
+            next
+          }
+          exit 0
+        }
+
+        if (raw ~ /^  [a-zA-Z0-9_-]+:[[:space:]]*$/ || raw ~ /^[[:space:]]+-[[:space:]]/) {
+          step_matched = 0
+        }
+        if (raw ~ marker) {
+          step_matched = 1
+        }
+        if (step_matched && trimmed ~ /^run:[ ]*\|([-+]?([ ]*(#.*)?)?)?$/) {
+          in_run = 1
+          run_indent = indent
+          block_indent = -1
+        }
+      }
+    ' "$workflow_file"
+  }
+
+  edge_tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/zinder-edge-admission.XXXXXX")"
+  trap 'rm -rf -- "$edge_tmp_dir"' EXIT
+
+  edge_commit="48aaba67dfffee051352644ef7602fbb2d6ffd13"
+  mkdir -p "$edge_tmp_dir/bin" "$edge_tmp_dir/gh-stub"
+  cat > "$edge_tmp_dir/bin/git" <<EOF
+#!/usr/bin/env bash
+case "\${1:-}" in
+  rev-parse) printf '%s\\n' "$edge_commit" ;;
+  show) printf '1700000000\\n' ;;
+  *) exit 1 ;;
+esac
+EOF
+  chmod 0755 "$edge_tmp_dir/bin/git"
+
+  resolve_script="$edge_tmp_dir/resolve.sh"
+  extract_edge_step_run_block "$edge_images_workflow" '^[[:space:]]*id:[[:space:]]*commit[[:space:]]*$' > "$resolve_script"
+  if [[ ! -s "$resolve_script" ]] || ! bash -n "$resolve_script"; then
+    echo "release admission rejected: edge-images.yml resolver step is missing or fails bash -n" >&2
+    exit 1
+  fi
+
+  run_edge_resolver() {
+    local ref="$1"
+    local bench="$2"
+    local out_file="$3"
+    : > "$out_file"
+    env -i \
+      PATH="$edge_tmp_dir/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+      DISPATCH_REF="$ref" \
+      OWNER_RAW="ZcashFoundation" \
+      INCLUDE_BENCH_RAW="$bench" \
+      GITHUB_OUTPUT="$out_file" \
+      bash "$resolve_script"
+  }
+
+  edge_out="$edge_tmp_dir/out.txt"
+  read_edge_output() {
+    local file="$1"
+    local key="$2"
+    sed -n "s/^${key}=//p" "$file" | tail -n 1
+  }
+
+  # 1. main default succeeds with edge and edge-<commit>.
+  if ! run_edge_resolver "refs/heads/main" "false" "$edge_out" >/dev/null 2>&1; then
+    echo "release admission rejected: edge-images resolver rejected refs/heads/main" >&2
+    exit 1
+  fi
+  if [[ "$(read_edge_output "$edge_out" channel)" != "edge" ]] \
+    || [[ "$(read_edge_output "$edge_out" primary_tag)" != "edge" ]] \
+    || [[ "$(read_edge_output "$edge_out" commit_tag)" != "edge-${edge_commit}" ]] \
+    || [[ "$(read_edge_output "$edge_out" include_bench)" != "false" ]] \
+    || [[ "$(read_edge_output "$edge_out" image)" != "ghcr.io/zcashfoundation/zinder" ]] \
+    || [[ "$(read_edge_output "$edge_out" bench_image)" != "ghcr.io/zcashfoundation/zinder-bench" ]]; then
+    echo "release admission rejected: edge-images resolver changed main outputs unexpectedly" >&2
+    exit 1
+  fi
+
+  # 2. main rejects include_bench=true.
+  if run_edge_resolver "refs/heads/main" "true" "$edge_out" >/dev/null 2>&1; then
+    echo "release admission rejected: edge-images resolver allowed include_bench=true on main" >&2
+    exit 1
+  fi
+
+  # 3. Non-branch refs (tags and PR refs) must fail closed.
+  if run_edge_resolver "refs/tags/v0.32.0" "false" "$edge_out" >/dev/null 2>&1 \
+    || run_edge_resolver "refs/pull/938/merge" "false" "$edge_out" >/dev/null 2>&1; then
+    echo "release admission rejected: edge-images resolver admitted a non-branch ref" >&2
+    exit 1
+  fi
+
+  # 4. Branches with identical sanitized slugs (feature/a vs feature-a) must get distinct primary tags.
+  edge_out_a="$edge_tmp_dir/out-feature-slash.txt"
+  edge_out_b="$edge_tmp_dir/out-feature-dash.txt"
+  if ! run_edge_resolver "refs/heads/feature/a" "true" "$edge_out_a" >/dev/null 2>&1 \
+    || ! run_edge_resolver "refs/heads/feature-a" "false" "$edge_out_b" >/dev/null 2>&1; then
+    echo "release admission rejected: edge-images resolver failed on feature/a or feature-a" >&2
+    exit 1
+  fi
+  tag_a="$(read_edge_output "$edge_out_a" primary_tag)"
+  tag_b="$(read_edge_output "$edge_out_b" primary_tag)"
+  expected_hash_a="$(printf '%s' "refs/heads/feature/a" | sha256sum | awk '{print substr($1, 1, 8)}')"
+  if [[ "$tag_a" != "exp-branch-feature-a-${expected_hash_a}" ]] \
+    || [[ ! "$tag_b" =~ ^exp-branch-feature-a-[0-9a-f]{8}$ ]] \
+    || [[ "$tag_a" == "$tag_b" ]] \
+    || [[ "$(read_edge_output "$edge_out_a" commit_tag)" != "exp-sha-${edge_commit}" ]] \
+    || [[ "$(read_edge_output "$edge_out_a" include_bench)" != "true" ]] \
+    || [[ "$(read_edge_output "$edge_out_b" include_bench)" != "false" ]]; then
+    echo "release admission rejected: branch tags for distinct refs collided or violated exp-branch-/exp-sha- namespaces" >&2
+    exit 1
+  fi
+
+  # 5. Branches named after any commit SHA (current or foreign) remain valid and never collide with exp-sha-<sha>.
+  foreign_sha="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  for sha_branch in "$foreign_sha" "$edge_commit"; do
+    if ! run_edge_resolver "refs/heads/${sha_branch}" "false" "$edge_out" >/dev/null 2>&1; then
+      echo "release admission rejected: SHA-shaped branch '${sha_branch}' failed resolution" >&2
+      exit 1
+    fi
+    sha_primary="$(read_edge_output "$edge_out" primary_tag)"
+    if [[ ! "$sha_primary" =~ ^exp-branch-${sha_branch}-[0-9a-f]{8}$ ]] \
+      || [[ "$(read_edge_output "$edge_out" commit_tag)" != "exp-sha-${edge_commit}" ]]; then
+      echo "release admission rejected: SHA-shaped branch '${sha_branch}' did not stay isolated in exp-branch-*" >&2
+      exit 1
+    fi
+  done
+
+  # 6. Punctuation-only branch falls back to exp-branch-branch-<hash>.
+  if ! run_edge_resolver "refs/heads/---..__" "false" "$edge_out" >/dev/null 2>&1 \
+    || [[ ! "$(read_edge_output "$edge_out" primary_tag)" =~ ^exp-branch-branch-[0-9a-f]{8}$ ]]; then
+    echo "release admission rejected: punctuation-only branch fallback failed" >&2
+    exit 1
+  fi
+
+  # 7. Long >140-char branches sharing an 80-char prefix stay <= 128 chars and never collide.
+  edge_prefix="$(printf 'a%.0s' {1..71})"
+  edge_tail_b="$(printf 'b%.0s' {1..60})"
+  edge_tail_c="$(printf 'c%.0s' {1..60})"
+  long_out_1="$edge_tmp_dir/long-1.txt"
+  long_out_2="$edge_tmp_dir/long-2.txt"
+  if ! run_edge_resolver "refs/heads/${edge_prefix}-${edge_tail_b}" "false" "$long_out_1" >/dev/null 2>&1 \
+    || ! run_edge_resolver "refs/heads/${edge_prefix}-${edge_tail_c}" "false" "$long_out_2" >/dev/null 2>&1; then
+    echo "release admission rejected: long branch names failed resolution" >&2
+    exit 1
+  fi
+  long_tag_1="$(read_edge_output "$long_out_1" primary_tag)"
+  long_tag_2="$(read_edge_output "$long_out_2" primary_tag)"
+  if [[ "${#long_tag_1}" -gt 128 || "${#long_tag_2}" -gt 128 ]] \
+    || [[ ! "$long_tag_1" =~ ^exp-branch-${edge_prefix}-[0-9a-f]{8}$ ]] \
+    || [[ ! "$long_tag_2" =~ ^exp-branch-${edge_prefix}-[0-9a-f]{8}$ ]] \
+    || [[ "$long_tag_1" == "$long_tag_2" ]]; then
+    echo "release admission rejected: truncated long branch tags collided or exceeded OCI limits" >&2
+    exit 1
+  fi
+
+  # 8. Summary verification commands safely shell-escape arbitrary branch refs inside fenced bash blocks.
+  summarize_script="$edge_tmp_dir/summarize.sh"
+  extract_edge_step_run_block "$edge_images_workflow" '^[[:space:]]*-[[:space:]]*name:[[:space:]]*Summarize the published images[[:space:]]*$' > "$summarize_script"
+  if [[ ! -s "$summarize_script" ]] || ! bash -n "$summarize_script"; then
+    echo "release admission rejected: edge-images.yml summary step is missing or fails bash -n" >&2
+    exit 1
+  fi
+
+  # shellcheck disable=SC2016
+  malicious_ref='refs/heads/feature/$(id)`uname`|pwn'
+  summary_md="$edge_tmp_dir/summary.md"
+  env -i \
+    PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+    CHANNEL="exp" \
+    DISPATCH_REF="$malicious_ref" \
+    COMMIT="$edge_commit" \
+    IMAGE="ghcr.io/zcashfoundation/zinder" \
+    BENCH_IMAGE="ghcr.io/zcashfoundation/zinder-bench" \
+    PRIMARY_TAG="exp-branch-feature-id-uname-pwn-12345678" \
+    COMMIT_TAG="exp-sha-${edge_commit}" \
+    DIGEST="sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
+    BENCH_DIGEST="sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" \
+    GITHUB_REPOSITORY="ZcashFoundation/zinder" \
+    GITHUB_STEP_SUMMARY="$summary_md" \
+    bash "$summarize_script"
+
+  if ! grep -Fq '&#124;' "$summary_md"; then
+    echo "release admission rejected: edge-images summary did not escape pipe characters in Source ref table cell" >&2
+    exit 1
+  fi
+
+  awk -v out_dir="$edge_tmp_dir" '
+    $0 == "~~~~bash" { in_block = 1; idx++; file = sprintf("%s/verify-%d.sh", out_dir, idx); next }
+    $0 == "~~~~" && in_block { close(file); in_block = 0; next }
+    in_block { print > file }
+    END { if (idx != 2 || in_block) exit 1 }
+  ' "$summary_md" || {
+    echo "release admission rejected: edge-images summary did not emit two fenced bash verification blocks" >&2
+    exit 1
+  }
+
+  cat > "$edge_tmp_dir/gh-stub/gh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\0' "$@" > "$GH_ARGS_FILE"
+EOF
+  for decoy_cmd in id uname pwn; do
+    cat > "$edge_tmp_dir/gh-stub/${decoy_cmd}" <<'EOF'
+#!/usr/bin/env bash
+: > "$SENTINEL_FILE"
+exit 99
+EOF
+    chmod 0755 "$edge_tmp_dir/gh-stub/${decoy_cmd}"
+  done
+  chmod 0755 "$edge_tmp_dir/gh-stub/gh"
+
+  for verify_idx in 1 2; do
+    args_file="$edge_tmp_dir/gh-args-${verify_idx}.bin"
+    env -i \
+      PATH="$edge_tmp_dir/gh-stub:/usr/local/bin:/usr/bin:/bin" \
+      GH_ARGS_FILE="$args_file" \
+      SENTINEL_FILE="$edge_tmp_dir/executed" \
+      bash -euo pipefail "$edge_tmp_dir/verify-${verify_idx}.sh"
+    if [[ -e "$edge_tmp_dir/executed" ]]; then
+      echo "release admission rejected: generated summary verification command executed shell metacharacters" >&2
+      exit 1
+    fi
+    mapfile -d '' captured_args < "$args_file"
+    found_ref=""
+    for ((i = 0; i < ${#captured_args[@]} - 1; i++)); do
+      if [[ "${captured_args[$i]}" == "--source-ref" ]]; then
+        found_ref="${captured_args[$((i + 1))]}"
+      fi
+    done
+    if [[ "$found_ref" != "$malicious_ref" ]]; then
+      echo "release admission rejected: generated verify block #${verify_idx} altered --source-ref (${found_ref})" >&2
+      exit 1
+    fi
+  done
 
   exit 0
 fi

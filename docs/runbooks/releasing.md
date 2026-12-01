@@ -102,9 +102,11 @@ tag or `latest`, as [ADR-0022](../adrs/0022-release-artifacts.md) decision
 To deploy and validate an unmerged branch without affecting `main` or the
 moving `edge` tag, dispatch `edge-images.yml` from that branch. Non-`main`
 dispatches restore cached third-party layers read-only, never save caches, and
-publish under isolated `exp-<branch>` (sanitized lowercase OCI slug) and
-`exp-<commit>` tags. Set `-f include_bench=true` when the validation campaign
-also needs `ghcr.io/zcashfoundation/zinder-bench` at the same `exp-*` tags.
+publish under isolated `exp-branch-<slug>-<ref-hash>` (sanitized lowercase OCI
+slug plus an 8-hex SHA-256 suffix of `refs/heads/<branch>`) and
+`exp-sha-<commit>` tags. Set `-f include_bench=true` when the validation
+campaign also needs `ghcr.io/zcashfoundation/zinder-bench` at the same `exp-*`
+tags.
 
 1. Dispatch the workflow from your branch, noting the time first:
 
@@ -135,7 +137,7 @@ also needs `ghcr.io/zcashfoundation/zinder-bench` at the same `exp-*` tags.
 
    ```bash
    image=ghcr.io/zcashfoundation/zinder
-   digest="$(docker buildx imagetools inspect "${image}:exp-${commit}" --format '{{json .Manifest}}' | jq -er '.digest')"
+   digest="$(docker buildx imagetools inspect "${image}:exp-sha-${commit}" --format '{{json .Manifest}}' | jq -er '.digest')"
    gh attestation verify "oci://${image}@${digest}" \
      --repo ZcashFoundation/zinder \
      --signer-workflow ZcashFoundation/zinder/.github/workflows/edge-images.yml \
@@ -146,9 +148,9 @@ also needs `ghcr.io/zcashfoundation/zinder-bench` at the same `exp-*` tags.
    ```
 
    If `include_bench=true` was set, inspect and verify
-   `ghcr.io/zcashfoundation/zinder-bench:exp-${commit}` the same way. Pin the
+   `ghcr.io/zcashfoundation/zinder-bench:exp-sha-${commit}` the same way. Pin the
    verified `@sha256:...` digest in experimental deployments rather than the
-   mutable `exp-<branch>` tag.
+   mutable `exp-branch-<slug>-<ref-hash>` tag.
 
 ## Prepare the release
 
