@@ -1,4 +1,4 @@
-//! Canonical block preparation stages shared by the `RocksDB` and segmented
+//! Canonical block preparation stages shared by the `RocksDB` and
 //! `PostgreSQL` build reports.
 //!
 //! Both arms name a stage the same way when they run the same code or the same

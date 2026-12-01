@@ -2,7 +2,7 @@
 
 Fixed-range capture and storage benchmark harness for measuring Zinder against
 identical source bytes. It replays captured fixtures into a fresh production
-canonical `RocksDB` store and compares that store with a segmented PostgreSQL
+canonical `RocksDB` store and compares that store with a PostgreSQL
 build on the same captured corpus. It also replays captured tip blocks
 through the production canonical follower and wallet transition to measure
 per-block cost, and replays a deep reorg at the tip to measure one wallet
@@ -190,12 +190,12 @@ source tip names the fixture tip. `--fixture-cache-policy` (`warm` or `cold`,
 only with `--fixture`) records how the operator treated the fixture files'
 page cache in `provenance.run.fixture_cache_policy`. Add
 `--raw-blob-retention all` to also store raw blocks, the stored set that
-`postgres-segmented --full-blocks` builds.
+`postgres --full-blocks` builds.
 `scripts/validate-rocksdb-storage-lifecycle-report.sh` checks the Testnet node
 contract with its expected values and resource evidence. With
 `--fixture-fed REPORT` it checks a fixture-fed report's own fields and
-arithmetic instead, as the segmented campaign validator does for every
-`rocksdb-build` row; `postgres-segmented` also checks a fixture-fed report
+arithmetic instead, as the campaign validator does for every
+`rocksdb-build` row; `postgres` also checks a fixture-fed report
 when it reads it as a baseline. The node contract requires raw-blob
 retention `none`; a fixture-fed report may record `none` or `all`.
 
@@ -235,8 +235,8 @@ ZINDER_TEST_POSTGRES_DATABASE_URL='postgresql://zinder_bench:zinder_bench_local_
   cargo nextest run -p zinder-bench --profile=ci-postgres --run-ignored=all
 ```
 
-[Section 8](#8-compare-the-segmented-postgresql-arm-with-rocksdb) describes the
-segmented PostgreSQL arm that this gate exercises, and the campaign that
+[Section 8](#8-compare-the-postgresql-arm-with-rocksdb) describes the
+PostgreSQL arm that this gate exercises, and the campaign that
 compares it with `RocksDB`.
 
 ## 4. Measure per-block cost at the tip
@@ -644,7 +644,7 @@ requests do, in `--streaming-chunk-blocks` chunks (default 1,000, the largest
 range `zinder-query` serves). `range_streaming` reports per-reader and
 aggregate blocks/s and output bytes/s, per-chunk latency, and the output
 evidence every reader returned identically. This is the `RocksDB` streaming
-baseline that [section 8](#8-compare-the-segmented-postgresql-arm-with-rocksdb)
+baseline that [section 8](#8-compare-the-postgresql-arm-with-rocksdb)
 consumes.
 
 Each range case opens a fresh secondary for the direct read and
@@ -1173,9 +1173,9 @@ requests. For the first oracle job, the pointer is
 `/by_job/0/max_frame_gap_ms/p95`. Add `/config/record_frame_arrivals` to the
 campaign case's `match` list when comparing reports that expose this flag.
 
-## 8. Compare the segmented PostgreSQL arm with RocksDB
+## 8. Compare the PostgreSQL arm with RocksDB
 
-`postgres-segmented` builds the version 3 settled-segment PostgreSQL schema from a
+`postgres` builds the version 3 settled-segment PostgreSQL schema from a
 captured fixture, follows the tip under mempool churn and concurrent readers,
 and measures the four ADR-0004 Decision 7 thresholds against `RocksDB`
 reports from the same fixture and host. A campaign builds each database once
@@ -1224,7 +1224,7 @@ zinder-bench rocksdb-compact-block-range \
   --cpu-limit-cores 13.5 --memory-limit-bytes 25232932864 \
   --report "$results/rocksdb-streaming-16.json"
 
-zinder-bench postgres-segmented --fixture "$fixture" ... \
+zinder-bench postgres --fixture "$fixture" ... \
   --client-cpu-limit-cores 7.5 --client-memory-limit-bytes 16642998272 \
   --database-cpu-limit-cores 6 --database-memory-limit-bytes 8589934592 \
   --cpu-limit-cores 13.5 --memory-limit-bytes 25232932864 \
@@ -1309,7 +1309,7 @@ The build and size thresholds compare a full bulk build
 report over the same fixture, passed as `--rocksdb-baseline-report`:
 
 ```bash
-zinder-bench postgres-segmented --fixture "$fixture" ... \
+zinder-bench postgres --fixture "$fixture" ... \
   --tip-follow-blocks 0 \
   --block-prepare-concurrency 16 \
   --client-cpu-limit-cores 16 --client-memory-limit-bytes 68719476736 \
@@ -1573,7 +1573,7 @@ several identical hosts at the same time. Every run names its host with
 `--runner-host`, and every host uses the same `--runner-id`, the label of the
 hardware, storage, and resource profile. The validator checks overlap on each
 host's own timeline.
-[Storage benchmark environment](../../deploy/storage-benchmark.md#run-a-segmented-postgresql-campaign)
+[Storage benchmark environment](../../deploy/storage-benchmark.md#run-a-postgresql-campaign)
 runs the same steps in Compose with pinned PostgreSQL 17 and 18 images.
 
 1. Capture the build fixture from height 1 and a tip fixture that starts
@@ -1595,7 +1595,7 @@ runs the same steps in Compose with pinned PostgreSQL 17 and 18 images.
 2. Build the RocksDB stores from the build fixture, then stream the range once
    per reader count. These commands measure the stored set without raw
    blocks. To compare the full-block set, add `--raw-blob-retention all` to
-   the lifecycle build and `--full-blocks` to every `postgres-segmented` run;
+   the lifecycle build and `--full-blocks` to every `postgres` run;
    one campaign must use one stored set:
 
    ```bash
@@ -1630,8 +1630,8 @@ runs the same steps in Compose with pinned PostgreSQL 17 and 18 images.
    postgres_envelope=(--client-cpu-limit-cores 7.5 --client-memory-limit-bytes 16642998272
      --database-cpu-limit-cores 6 --database-memory-limit-bytes 8589934592
      --cpu-limit-cores 13.5 --memory-limit-bytes 25232932864)
-   zinder-bench postgres-segmented --fixture "$fixture" \
-     --database-url-env BUILD_DATABASE_URL --schema zinder_bench_segmented \
+   zinder-bench postgres --fixture "$fixture" \
+     --database-url-env BUILD_DATABASE_URL --schema zinder_bench_postgres \
      --segment-blob-dir "$segment_blobs" \
      --tip-follow-blocks 0 --concurrent-readers 0 \
      --block-prepare-concurrency "$concurrency" \
@@ -1653,7 +1653,7 @@ runs the same steps in Compose with pinned PostgreSQL 17 and 18 images.
      psql "$admin_url" --command \
        "CREATE DATABASE $copy TEMPLATE zinder_bench STRATEGY FILE_COPY"
    done
-   zinder-bench postgres-segmented --fixture "$tip_fixture" \
+   zinder-bench postgres --fixture "$tip_fixture" \
      --attach-build-fixture "$fixture" \
      --database-url-env ATTACH_DATABASE_URL \
      --tip-phase-layout replayed-on-copies \
@@ -1661,7 +1661,7 @@ runs the same steps in Compose with pinned PostgreSQL 17 and 18 images.
      --reader-database-url-env ATTACH_POOLED_READER_URL \
      --reader-mode pgbouncer-transaction \
      --pooler-admin-database-url-env PGBOUNCER_ADMIN_URL \
-     --schema zinder_bench_segmented --segment-blob-dir "$segment_blobs" \
+     --schema zinder_bench_postgres --segment-blob-dir "$segment_blobs" \
      --concurrent-readers 16 \
      --mempool-churn-txs-per-block 8 --min-commit-samples-per-phase 200 \
      --streaming-start-height 419200 --streaming-readers 16 --streaming-warm-up \
@@ -1714,9 +1714,9 @@ runs the same steps in Compose with pinned PostgreSQL 17 and 18 images.
 
    ```bash
    scripts/validate-storage-benchmark-campaign.sh \
-     --segmented-campaign "$results/segmented-ledger.tsv" \
-     --matrix "$results/segmented-matrix.json" \
-     > "$results/segmented-campaign-summary.json"
+     --campaign "$results/postgres-ledger.tsv" \
+     --matrix "$results/postgres-matrix.json" \
+     > "$results/postgres-campaign-summary.json"
    ```
 
    The validator first checks each report alone: each PostgreSQL report
@@ -1808,9 +1808,9 @@ runs the same steps in Compose with pinned PostgreSQL 17 and 18 images.
 - `report_format_version`: machine-readable report contract version.
   `rocksdb-canonical-fixture-replay` reports use version 1,
   `rocksdb-storage-lifecycle` reports use version 2, and
-  `postgres-segmented-storage` reports use version 6.
+  `postgres-storage` reports use version 6.
 - `measurement_kind`: `rocksdb-canonical-fixture-replay`,
-  `rocksdb-storage-lifecycle`, or `postgres-segmented-storage`. The tagged shape
+  `rocksdb-storage-lifecycle`, or `postgres-storage`. The tagged shape
   prevents one measurement from acquiring another's placeholder fields.
 - `provenance`: benchmark version, software revision, immutable image identity,
   build target OS/architecture, structured runner identity and resources
@@ -1818,8 +1818,8 @@ runs the same steps in Compose with pinned PostgreSQL 17 and 18 images.
   `run.trial_id`, `run.fixture_cache_policy`, and binary-generated start and
   completion Unix-millisecond timestamps.
 - `storage_candidate`: identifies `rocksdb-canonical-fixture-replay`,
-  `rocksdb-storage-lifecycle`, or `postgres-segmented-storage`, including the
-  logical model and the `rocksdb` or `postgres-segmented` topology represented
+  `rocksdb-storage-lifecycle`, or `postgres-storage`, including the
+  logical model and the `rocksdb` or `postgres` topology represented
   by that arm. This is candidate identity, not topology certification.
 - `fixture.contract_identity`, `fixture.fixture_format_version`,
   `fixture.canonical_artifact_schema_version`,
@@ -1862,26 +1862,6 @@ runs the same steps in Compose with pinned PostgreSQL 17 and 18 images.
 - `stage_durations`: cumulative task seconds and call counts for
   canonical-construction stages (`block_parse`, `identity_validation`, `compact_artifacts`,
   `transaction_facts`, `block_header_artifact`, `block_blob`, and `block_replay`).
-- `round_trip`: block-local replay wall time plus shared initialization, preparation,
-  persistence, index-construction, storage-optimization, validation,
-  publication, fresh-reader-validation, and storage-measurement phase times. Any
-  framework overhead between those timers is explicit as
-  `unattributed_wall_clock_seconds`. The report also records range identity,
-  block rate, logical and physical bytes, persisted sequence digest,
-  digest-match result, `replay_format_version`, full semantic-replay validation,
-  and process peak RSS. These names provide a common diagnostic vocabulary,
-  not interchangeable engine microbenchmarks. In the fresh-reader phase
-  RocksDB closes and reopens its files, while PostgreSQL closes the client
-  connection and reconnects to the running server; neither result certifies a
-  database-server restart.
-- `round_trip.storage`: engine-specific evidence. The `RocksDB` variant records
-  its schema, external-SST bytes, explicit compression, bounded resource budget,
-  durability mode, the resolved database I/O mode, and the separately recorded
-  buffered external-SST construction mode. The PostgreSQL variant records
-  schema, explicit `lz4` replay-encoding compression, the queried comparison
-  and durability server settings, table/index/WAL bytes, both component resource
-  shares, and the immutable database image identity. Retain the rendered Compose
-  model for initdb, shared-memory, and temporary-filesystem evidence.
 
 Container resource observations are separate, versioned evidence artifacts
 rather than fields inside the process-generated report. This keeps the report
@@ -1913,7 +1893,7 @@ roots, and complete report-window coverage for every component.
 
 `zinder-bench live-tail-reuse` measures sequential requests from one loopback
 lightwalletd client after three Regtest appends and a same-height tip
-replacement. The `TwoGenWalletPairPublisher` benchmark replica publishes the
+replacement. The `WalletPairPublisher` benchmark replica publishes the
 canonical and wallet reader pair. The replacement tip changes the first 32
 of the 52 compact ciphertext bytes at existing Orchard action positions and
 adds one action. Each directional RPC is compared byte-for-byte with the

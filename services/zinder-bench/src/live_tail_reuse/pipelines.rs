@@ -23,7 +23,7 @@ use super::chain_fixture::{TemplateStores, create_scratch_tempdir};
 use crate::BenchError;
 
 /// On-disk scratch directories for one trial.
-pub(super) struct ModePaths {
+pub(super) struct TrialPaths {
     pub(super) _root: TempDir,
     pub(super) canonical_dir: PathBuf,
     pub(super) wallet_dir: PathBuf,
@@ -32,7 +32,7 @@ pub(super) struct ModePaths {
     pub(super) projector_sec_dir: PathBuf,
 }
 
-impl ModePaths {
+impl TrialPaths {
     pub(super) fn prepare(
         template: &TemplateStores,
         scratch_dir: Option<&Path>,

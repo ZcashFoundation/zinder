@@ -22,11 +22,10 @@ use zinder_core::{BlockHeight, Network, wire::decode_zinder_native_chain_name};
 use zinder_source::{CookieSource, NodeAuth, ZebraJsonRpcSource, ZebraJsonRpcSourceOptions};
 
 mod build_provenance;
-#[path = "postgres_segmented/command.rs"]
-mod postgres_segmented_command;
+#[path = "postgres/command.rs"]
+mod postgres_command;
 mod rocksdb_canonical_fixture_replay;
 mod rocksdb_compact_block_range;
-mod rocksdb_read_bench;
 mod rocksdb_storage_lifecycle;
 mod rocksdb_tip_replay;
 mod rocksdb_wallet_rebuild;
@@ -106,9 +105,9 @@ enum Command {
     RawRangeProbe(RawRangeProbeArgs),
     /// Measure cold and repeated shielded ranges across Regtest wallet reader generations.
     LiveTailReuse(LiveTailReuseArgs),
-    /// Run the segmented PostgreSQL canonical + wallet build, tip-follow, mempool churn, and pooled-reader benchmark arm.
-    #[command(name = "postgres-segmented")]
-    PostgresSegmented(Box<postgres_segmented_command::PostgresSegmentedArgs>),
+    /// Run the PostgreSQL canonical + wallet build, tip-follow, mempool churn, and pooled-reader benchmark arm.
+    #[command(name = "postgres")]
+    Postgres(Box<postgres_command::PostgresArgs>),
 }
 
 #[derive(Args)]
@@ -293,11 +292,8 @@ async fn run(cli: Cli) -> Result<(), BenchError> {
         Command::LightwalletdWalletLoad(args) => run_wallet_load_command(args).await,
         Command::RawRangeProbe(args) => run_raw_range_probe_command(args).await,
         Command::LiveTailReuse(args) => run_live_tail_reuse_command(args).await,
-        Command::PostgresSegmented(args) => {
-            let output = Box::pin(postgres_segmented_command::run_postgres_segmented_cli(
-                *args,
-            ))
-            .await?;
+        Command::Postgres(args) => {
+            let output = Box::pin(postgres_command::run_postgres_cli(*args)).await?;
             emit_report(&output.report, output.report_path.as_deref())
         }
     }
@@ -921,13 +917,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn postgres_segmented_parses_and_rejects_existing_report() -> Result<(), Box<dyn Error>> {
+    async fn postgres_parses_and_rejects_existing_report() -> Result<(), Box<dyn Error>> {
         let dir = tempfile::tempdir()?;
-        let existing_report = dir.path().join("existing-segmented.json");
+        let existing_report = dir.path().join("existing-postgres.json");
         create_report_file(&existing_report, b"preexisting")?;
         let parsed = Cli::try_parse_from([
             "zinder-bench",
-            "postgres-segmented",
+            "postgres",
             "--fixture",
             "/tmp/nonexistent-fixture",
             "--segment-blob-dir",
@@ -940,13 +936,13 @@ mod tests {
                 .to_str()
                 .ok_or("temp report path must be utf8")?,
         ])?;
-        let Command::PostgresSegmented(args) = parsed.command else {
+        let Command::Postgres(args) = parsed.command else {
             return Err("unexpected subcommand parsed".into());
         };
-        let err = Box::pin(super::postgres_segmented_command::run_postgres_segmented_cli(*args))
+        let err = Box::pin(super::postgres_command::run_postgres_cli(*args))
             .await
             .err()
-            .ok_or("existing report path must reject before running postgres-segmented")?;
+            .ok_or("existing report path must reject before running postgres")?;
         assert!(err.to_string().contains("already exists"));
         Ok(())
     }

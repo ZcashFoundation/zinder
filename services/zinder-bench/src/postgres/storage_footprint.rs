@@ -1,5 +1,5 @@
 //! Non-double-counted PostgreSQL table, index, TOAST, segment blob, and WAL
-//! footprint measurement for the segmented schema.
+//! footprint measurement for the canonical and wallet benchmark schema.
 
 use tokio_postgres::Client;
 
@@ -18,7 +18,7 @@ pub const SEGMENT_BLOB_STORE_FOOTPRINT_NAME: &str = "segment_blob_store";
 /// Per-table PostgreSQL relation footprint broken down without TOAST double-counting.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RelationFootprint {
-    /// Table name inside the segmented schema.
+    /// Table name inside the benchmark schema.
     pub table_name: String,
     /// Exact row count queried from the table.
     pub row_count: u64,
@@ -185,7 +185,7 @@ async fn measure_relation_footprints(
     let rows = client
         .query(RELATION_FOOTPRINT_SQL, &[&schema])
         .await
-        .map_err(|err| postgres_error("measuring postgres-segmented relation footprint", &err))?;
+        .map_err(|err| postgres_error("measuring postgres relation footprint", &err))?;
 
     let mut relations = Vec::with_capacity(rows.len());
     for row in rows {

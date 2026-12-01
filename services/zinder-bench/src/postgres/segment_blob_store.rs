@@ -1,6 +1,6 @@
 //! Content-addressed, immutable storage for sealed settled segment blobs.
 //!
-//! The segmented `PostgreSQL` arm keeps only segment catalog metadata in SQL.
+//! The `PostgreSQL` arm keeps only segment catalog metadata in SQL.
 //! Each sealed `ZSHRNG02`, `ZSTSUP01`, or `ZSBLKB01` segment lives in a
 //! [`SegmentBlobStore`] under the SHA-256 of its exact bytes, so a blob that a
 //! crashed seal left behind is overwritten by the identical bytes of the retry
@@ -183,11 +183,11 @@ impl LocalSegmentBlobStore {
         Ok(file)
     }
 
-    fn ensure_shard_directory(&self, key: SegmentBlobKey, shard: &Path) -> Result<(), BenchError> {
-        self.ensure_shard_directory_with_sync(key, shard, sync_directory)
+    fn prepare_shard_directory(&self, key: SegmentBlobKey, shard: &Path) -> Result<(), BenchError> {
+        self.prepare_shard_directory_with_sync(key, shard, sync_directory)
     }
 
-    fn ensure_shard_directory_with_sync<F>(
+    fn prepare_shard_directory_with_sync<F>(
         &self,
         key: SegmentBlobKey,
         shard: &Path,
@@ -254,7 +254,7 @@ impl SegmentBlobStore for LocalSegmentBlobStore {
             .parent()
             .ok_or_else(|| candidate_error("segment blob path has no parent directory"))?
             .to_path_buf();
-        self.ensure_shard_directory(key, &shard)?;
+        self.prepare_shard_directory(key, &shard)?;
         let (file, staging_path) = self.create_unique_staging_file(&shard, key)?;
         if let Err(err) = write_sync_and_rename(file, &staging_path, &final_path, content) {
             let _ = fs::remove_file(&staging_path);
@@ -603,7 +603,7 @@ mod tests {
             .to_path_buf();
         assert!(
             store
-                .ensure_shard_directory_with_sync(key, &shard, |path| {
+                .prepare_shard_directory_with_sync(key, &shard, |path| {
                     if path == root {
                         Err(BenchError::io(
                             path,
@@ -618,14 +618,14 @@ mod tests {
         assert!(shard.is_dir());
 
         let mut shard_retry_synced = Vec::new();
-        store.ensure_shard_directory_with_sync(key, &shard, |path| {
+        store.prepare_shard_directory_with_sync(key, &shard, |path| {
             shard_retry_synced.push(path.to_path_buf());
             sync_directory(path)
         })?;
         assert_eq!(shard_retry_synced, vec![shard.clone(), root.clone()]);
 
         let mut third_call_synced = Vec::new();
-        store.ensure_shard_directory_with_sync(key, &shard, |path| {
+        store.prepare_shard_directory_with_sync(key, &shard, |path| {
             third_call_synced.push(path.to_path_buf());
             sync_directory(path)
         })?;
@@ -633,7 +633,7 @@ mod tests {
 
         let reopened = LocalSegmentBlobStore::open(&root)?;
         let mut reopened_synced = Vec::new();
-        reopened.ensure_shard_directory_with_sync(key, &shard, |path| {
+        reopened.prepare_shard_directory_with_sync(key, &shard, |path| {
             reopened_synced.push(path.to_path_buf());
             sync_directory(path)
         })?;
@@ -674,7 +674,7 @@ mod tests {
     #[test]
     fn retrying_relative_root_creation_syncs_current_directory() -> Result<(), BenchError> {
         const RELATIVE_ROOT_RETRY_CHILD_ENV: &str = "ZINDER_TEST_RELATIVE_BLOB_ROOT_CHILD";
-        const TEST_PATH: &str = "postgres_segmented::segment_blob_store::tests::retrying_relative_root_creation_syncs_current_directory";
+        const TEST_PATH: &str = "postgres::segment_blob_store::tests::retrying_relative_root_creation_syncs_current_directory";
 
         if std::env::var_os(RELATIVE_ROOT_RETRY_CHILD_ENV).is_none() {
             let directory = tempfile::tempdir().map_err(|err| BenchError::io("tempdir", err))?;

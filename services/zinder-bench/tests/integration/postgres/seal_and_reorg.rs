@@ -13,7 +13,7 @@ use zinder_bench::{
     fixture::{
         CapturedBlockId, CapturedSubtreeRoot, FixtureManifest, FixtureNodeSource, SubtreeRootSet,
     },
-    postgres_segmented::{
+    postgres::{
         database::{close_postgres, connect_postgres},
         loader::{
             BulkStreamConfig, BulkStreamOutcome, PendingSealTransition, StreamingPrepareState,
@@ -28,7 +28,7 @@ use zinder_bench::{
         segment_blob_store::{
             LocalSegmentBlobStore, SegmentBlobKey, SegmentBlobStore, bundle_segments,
         },
-        segment_builder::PreparedSegmentedBlock,
+        segment_builder::PreparedSettledBlock,
         tip_follow::{TipAdvanceTarget, TipFollowState},
         wallet_projection::ProvisionalWalletProjection,
         wallet_tables::{decode_address_history, decode_output_spends, seal_wallet_live_tail},
@@ -42,7 +42,7 @@ use zinder_testkit::sample_regtest_upgrade_activations;
 
 use super::{
     DATABASE_URL_ENV, regtest_chain_blocks, regtest_seal_layout, regtest_tip_follow_parameters,
-    write_fixture_dir_with_subtree_roots, write_segmented_regtest_fixture,
+    write_fixture_dir_with_subtree_roots, write_postgres_regtest_fixture,
 };
 
 const WALLET_TABLES: [&str; 5] = [
@@ -185,7 +185,7 @@ fn sealed_blob_keys(seal: &PendingSealTransition) -> Result<Vec<(SegmentBlobKey,
 async fn orphan_a_seal(
     client: &mut Client,
     (schema, fence): (&str, WriterFenceHandle),
-    tail_slice: &[PreparedSegmentedBlock],
+    tail_slice: &[PreparedSettledBlock],
     (blob_store, local_store): (&Arc<dyn SegmentBlobStore>, &LocalSegmentBlobStore),
 ) -> Result<Vec<(SegmentBlobKey, u64)>> {
     let orphaned = PendingSealTransition::seal_and_persist(
@@ -233,7 +233,7 @@ fn damage_blob(
 async fn a_seal_retried_after_a_crash_before_its_sql_commit_reuses_its_blobs() -> Result<()> {
     let database_url = std::env::var(DATABASE_URL_ENV)
         .map_err(|_| eyre!("set {DATABASE_URL_ENV} to a fresh disposable database"))?;
-    let fixture_dir = write_segmented_regtest_fixture(10)?;
+    let fixture_dir = write_postgres_regtest_fixture(10)?;
     let blob_dir = fixture_dir.path().join("segment-blobs");
     let blob_store = LocalSegmentBlobStore::open_shared(&blob_dir)?;
     let local_store = LocalSegmentBlobStore::open(&blob_dir)?;
@@ -319,7 +319,7 @@ struct WalletOracle {
     history: Vec<HistoryEntryRow>,
 }
 
-fn wallet_oracle(blocks: &[PreparedSegmentedBlock], fork_height: u32) -> Result<WalletOracle> {
+fn wallet_oracle(blocks: &[PreparedSettledBlock], fork_height: u32) -> Result<WalletOracle> {
     let mut projection = ProvisionalWalletProjection::new();
     let mut oracle = WalletOracle::default();
     for block in blocks
@@ -476,7 +476,7 @@ async fn persisted_subtree_root_count(client: &Client, schema: &str) -> Result<i
 async fn reorg_and_refollow(
     client: &mut Client,
     (tip_state, target): (&mut TipFollowState, &mut TipAdvanceTarget<'_>),
-    oracle_blocks: &[PreparedSegmentedBlock],
+    oracle_blocks: &[PreparedSettledBlock],
     (schema, fork_height): (&str, u32),
 ) -> Result<usize> {
     let (_removed, rollback) = tip_state
@@ -527,7 +527,7 @@ async fn reorg_build(
     fixture: &Path,
     schema: &str,
     blob_store: &Arc<dyn SegmentBlobStore>,
-) -> Result<(BulkBuild, Vec<PreparedSegmentedBlock>)> {
+) -> Result<(BulkBuild, Vec<PreparedSettledBlock>)> {
     let build = bulk_build(client, fixture, schema, (8, blob_store)).await?;
     let mut oracle_state = StreamingPrepareState::new(
         build.manifest.activations_typed()?,

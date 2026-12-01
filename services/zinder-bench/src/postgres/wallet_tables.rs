@@ -1,4 +1,4 @@
-//! Wallet table encoding and SQL for the segmented `PostgreSQL` arm.
+//! Wallet table encoding and SQL for the `PostgreSQL` benchmark arm.
 //!
 //! Settled address history is packed into `wallet_address_tx_chunk` rows of
 //! [`WALLET_ADDRESS_TX_CHUNK_ENTRIES`] entries; blocks above the settled tip

@@ -21,7 +21,7 @@ use super::loader::{
 };
 use super::preparation::PrepareStateCheckpoint;
 use super::segment_blob_store::SegmentBlobStore;
-use super::segment_builder::PreparedSegmentedBlock;
+use super::segment_builder::PreparedSettledBlock;
 use super::wallet_projection::ProvisionalWalletProjection;
 
 pub use crate::latency::LatencyPercentilesMillis;
@@ -145,7 +145,7 @@ pub struct TipFollowState {
     settled_segment_blocks: u32,
     live_tail_max_blocks: u32,
     mempool_churn_txs_per_block: u32,
-    tail_buffer: Vec<PreparedSegmentedBlock>,
+    tail_buffer: Vec<PreparedSettledBlock>,
     active_mempool_txids: VecDeque<[u8; 32]>,
     mempool_seq_counter: u64,
     max_segment_bytes_observed: u64,
@@ -161,7 +161,7 @@ impl TipFollowState {
     #[must_use]
     pub fn new(
         params: TipFollowParameters,
-        initial_tail_blocks: Vec<PreparedSegmentedBlock>,
+        initial_tail_blocks: Vec<PreparedSettledBlock>,
         initial_max_segment_bytes: u64,
     ) -> Self {
         Self {
@@ -229,7 +229,7 @@ impl TipFollowState {
     pub async fn follow_prepared_block(
         &mut self,
         client: &mut Client,
-        block: PreparedSegmentedBlock,
+        block: PreparedSettledBlock,
         wallet_projection: &mut ProvisionalWalletProjection,
     ) -> Result<TipCommitTiming, BenchError> {
         let commit = self
@@ -250,7 +250,7 @@ impl TipFollowState {
         prepare_state: &mut StreamingPrepareState,
         wallet_projection: &mut ProvisionalWalletProjection,
         fork_height: BlockHeight,
-    ) -> Result<(Vec<PreparedSegmentedBlock>, LiveTailRollback), BenchError> {
+    ) -> Result<(Vec<PreparedSettledBlock>, LiveTailRollback), BenchError> {
         let kept = self
             .tail_buffer
             .iter()
@@ -306,7 +306,7 @@ impl TipFollowState {
     async fn commit_prepared_tip_block(
         &mut self,
         client: &mut Client,
-        block: &PreparedSegmentedBlock,
+        block: &PreparedSettledBlock,
         wallet_projection: &mut ProvisionalWalletProjection,
     ) -> Result<TipCommitTiming, BenchError> {
         let started = Instant::now();
@@ -375,7 +375,7 @@ impl TipFollowState {
 
     async fn prepare_precommit_seal_transition(
         &self,
-        next_block: &PreparedSegmentedBlock,
+        next_block: &PreparedSettledBlock,
     ) -> Result<Option<PendingSealTransition>, BenchError> {
         let max_tail = usize::try_from(self.live_tail_max_blocks)
             .unwrap_or(128)

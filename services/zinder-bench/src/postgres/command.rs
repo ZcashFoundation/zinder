@@ -1,4 +1,4 @@
-//! CLI adapter for `zinder-bench postgres-segmented`.
+//! CLI adapter for `zinder-bench postgres`.
 
 use std::{
     env, fs,
@@ -11,16 +11,16 @@ use sha2::{Digest, Sha256};
 use zinder_bench::{
     BenchError,
     fixture::FixtureManifest,
-    postgres_segmented::{
-        DEFAULT_MIN_COMMIT_SAMPLES_PER_PHASE, PostgresSegmentedConfig, RangeStreamingConfig,
+    postgres::{
+        DEFAULT_MIN_COMMIT_SAMPLES_PER_PHASE, PostgresConfig, RangeStreamingConfig,
         attach::AttachConfig,
         mark_build_report_validated,
         pooler::{PgBouncerSettings, read_pgbouncer_settings},
         reader::ReaderConnectionMode,
-        run_postgres_segmented_benchmark,
+        run_postgres_benchmark,
         schema::{
-            DEFAULT_LIVE_TAIL_MAX_BLOCKS, DEFAULT_POSTGRES_SEGMENTED_SCHEMA,
-            DEFAULT_SETTLED_SEGMENT_BLOCKS, MAX_SETTLED_SEGMENT_BYTES,
+            DEFAULT_LIVE_TAIL_MAX_BLOCKS, DEFAULT_POSTGRES_SCHEMA, DEFAULT_SETTLED_SEGMENT_BLOCKS,
+            MAX_SETTLED_SEGMENT_BYTES,
         },
     },
     preparation_stages::{PreparationStageSeconds, preparation_stages_from_prometheus},
@@ -31,9 +31,8 @@ use zinder_bench::{
     recorder::install_recorder,
     report::{
         BenchmarkReport, FixtureCachePolicy, FixtureSummary, MATCHED_CANONICAL_PUBLICATION_MODE,
-        PostgresSegmentedBaselineInput, PostgresSegmentedReportInputs,
-        PostgresSegmentedRuntimeEvidence, PostgresSegmentedStreamingBaselineInput,
-        RocksDbBuildBaseline, build_postgres_segmented_storage_report,
+        PostgresBaselineInput, PostgresReportInputs, PostgresRuntimeEvidence,
+        PostgresStreamingBaselineInput, RocksDbBuildBaseline, build_postgres_storage_report,
         is_immutable_image_reference, is_valid_benchmark_trial_id,
     },
     rss::peak_rss,
@@ -79,9 +78,9 @@ pub(super) enum CliTipPhaseLayout {
     ReplayedOnCopies,
 }
 
-/// CLI options for `zinder-bench postgres-segmented`.
+/// CLI options for `zinder-bench postgres`.
 #[derive(Args)]
-pub(super) struct PostgresSegmentedArgs {
+pub(super) struct PostgresArgs {
     /// Captured fixture directory containing `manifest.json` and `.seg` files;
     /// with `--attach-build-fixture`, the tip fixture that starts after the build tip.
     #[arg(long)]
@@ -119,7 +118,7 @@ pub(super) struct PostgresSegmentedArgs {
     #[arg(long, value_enum, default_value_t = CliReaderMode::Direct)]
     reader_mode: CliReaderMode,
     /// Target PostgreSQL schema isolated for this benchmark run.
-    #[arg(long, default_value = DEFAULT_POSTGRES_SEGMENTED_SCHEMA)]
+    #[arg(long, default_value = DEFAULT_POSTGRES_SCHEMA)]
     schema: String,
     /// Directory of the content-addressed segment blob store that holds the
     /// sealed settled segments; an attach run passes the build's directory.
@@ -229,14 +228,14 @@ pub(super) struct PostgresSegmentedArgs {
     image_reference: Option<String>,
 }
 
-pub(super) struct PostgresSegmentedCommandOutput {
+pub(super) struct PostgresCommandOutput {
     pub report: BenchmarkReport,
     pub report_path: Option<PathBuf>,
 }
 
-pub(super) async fn run_postgres_segmented_cli(
-    args: PostgresSegmentedArgs,
-) -> Result<PostgresSegmentedCommandOutput, BenchError> {
+pub(super) async fn run_postgres_cli(
+    args: PostgresArgs,
+) -> Result<PostgresCommandOutput, BenchError> {
     let run_started_at_unix_millis = UnixTimestampMillis::now().value();
     if let Some(ref report_path) = args.report
         && report_path.exists()
@@ -267,7 +266,7 @@ pub(super) async fn run_postgres_segmented_cli(
     let pooler_settings =
         read_pooler_settings(&args, reader_url.as_deref(), pooler_admin_url.as_deref()).await?;
 
-    let run_report = run_postgres_segmented_benchmark(PostgresSegmentedConfig {
+    let run_report = run_postgres_benchmark(PostgresConfig {
         fixture_directory: args.fixture.clone(),
         database_url: writer_url.clone(),
         reader_database_url: reader_url,
@@ -306,12 +305,12 @@ pub(super) async fn run_postgres_segmented_cli(
     let mut inputs = report_inputs(args, run_report, baselines, run_started_at_unix_millis);
     inputs.construction_stage_metrics = construction_stage_metrics;
     inputs.pooler_settings = pooler_settings;
-    let report = build_postgres_segmented_storage_report(fixture_summary, inputs);
+    let report = build_postgres_storage_report(fixture_summary, inputs);
     report.validate()?;
     if let Some(schema_name) = validated_build_schema {
         mark_build_report_validated(&writer_url, &schema_name).await?;
     }
-    Ok(PostgresSegmentedCommandOutput {
+    Ok(PostgresCommandOutput {
         report,
         report_path,
     })
@@ -319,7 +318,7 @@ pub(super) async fn run_postgres_segmented_cli(
 
 /// The writer, reader, and pooler admin URLs named by their `--*-env` flags.
 fn read_connection_urls(
-    args: &PostgresSegmentedArgs,
+    args: &PostgresArgs,
 ) -> Result<(String, Option<String>, Option<String>), BenchError> {
     let optional = |var_name: Option<&str>, flag: &str| {
         var_name
@@ -341,7 +340,7 @@ fn read_connection_urls(
 
 /// The uncontended copy's writer URL, which `--tip-phase-layout` must agree
 /// with: present for `replayed-on-copies`, absent or empty for `split`.
-fn read_uncontended_url(args: &PostgresSegmentedArgs) -> Result<Option<String>, BenchError> {
+fn read_uncontended_url(args: &PostgresArgs) -> Result<Option<String>, BenchError> {
     let url = args
         .uncontended_database_url_env
         .as_deref()
@@ -360,7 +359,7 @@ fn read_uncontended_url(args: &PostgresSegmentedArgs) -> Result<Option<String>, 
 }
 
 /// The phase log path: `--phase-log`, or `<report>.phases.jsonl` beside `--report`.
-fn phase_log_path(args: &PostgresSegmentedArgs) -> Option<PathBuf> {
+fn phase_log_path(args: &PostgresArgs) -> Option<PathBuf> {
     args.phase_log.clone().or_else(|| {
         args.report.as_ref().map(|report| {
             let mut file_name = report.file_name().unwrap_or_default().to_os_string();
@@ -372,7 +371,7 @@ fn phase_log_path(args: &PostgresSegmentedArgs) -> Option<PathBuf> {
 
 /// Reads the `PgBouncer` settings of a pooled run before any database work.
 async fn read_pooler_settings(
-    args: &PostgresSegmentedArgs,
+    args: &PostgresArgs,
     reader_url: Option<&str>,
     admin_url: Option<&str>,
 ) -> Result<Option<PgBouncerSettings>, BenchError> {
@@ -410,15 +409,15 @@ fn file_sha256(raw: &[u8]) -> String {
 
 /// Baselines and streaming configuration validated before any database work.
 struct ValidatedBaselines {
-    baseline: Option<PostgresSegmentedBaselineInput>,
-    streaming_baseline: Option<PostgresSegmentedStreamingBaselineInput>,
+    baseline: Option<PostgresBaselineInput>,
+    streaming_baseline: Option<PostgresStreamingBaselineInput>,
     range_streaming: Option<RangeStreamingConfig>,
 }
 
 /// Reads the baselines before any database work. A streaming baseline covers
 /// the build fixture, which is `--attach-build-fixture` for an attach run.
 fn read_baselines(
-    args: &PostgresSegmentedArgs,
+    args: &PostgresArgs,
     fixture_summary: &FixtureSummary,
     build_fixture_summary: &FixtureSummary,
 ) -> Result<ValidatedBaselines, BenchError> {
@@ -460,18 +459,18 @@ fn read_baselines(
 }
 
 fn report_inputs(
-    args: PostgresSegmentedArgs,
-    run: zinder_bench::postgres_segmented::PostgresSegmentedRunReport,
+    args: PostgresArgs,
+    run: zinder_bench::postgres::PostgresRunReport,
     baselines: ValidatedBaselines,
     run_started_at_unix_millis: u64,
-) -> PostgresSegmentedReportInputs {
-    PostgresSegmentedReportInputs {
+) -> PostgresReportInputs {
+    PostgresReportInputs {
         run,
         baseline: baselines.baseline,
         streaming_baseline: baselines.streaming_baseline,
         construction_stage_metrics: Vec::new(),
         pooler_settings: None,
-        runtime_evidence: PostgresSegmentedRuntimeEvidence {
+        runtime_evidence: PostgresRuntimeEvidence {
             database_image_reference: args.database_image_reference,
             pooler_image_reference: args.pooler_image_reference,
             client_cpu_limit_cores: args.client_cpu_limit_cores,
@@ -496,9 +495,7 @@ fn report_inputs(
     }
 }
 
-fn streaming_config(
-    args: &PostgresSegmentedArgs,
-) -> Result<Option<RangeStreamingConfig>, BenchError> {
+fn streaming_config(args: &PostgresArgs) -> Result<Option<RangeStreamingConfig>, BenchError> {
     let Some(start_height) = args.streaming_start_height else {
         return Ok(None);
     };
@@ -519,8 +516,8 @@ fn streaming_config(
 /// Fails the run when both engines streamed the same range but returned
 /// different blocks: the throughput ratio would then compare unequal work.
 fn require_streaming_digest_parity(
-    run: &zinder_bench::postgres_segmented::PostgresSegmentedRunReport,
-    baseline: Option<&PostgresSegmentedStreamingBaselineInput>,
+    run: &zinder_bench::postgres::PostgresRunReport,
+    baseline: Option<&PostgresStreamingBaselineInput>,
 ) -> Result<(), BenchError> {
     let (Some(streamed), Some(base)) = (run.range_streaming.as_ref(), baseline) else {
         return Ok(());
@@ -535,7 +532,7 @@ fn require_streaming_digest_parity(
 }
 
 fn validate_cli_provenance_and_partitions(
-    args: &PostgresSegmentedArgs,
+    args: &PostgresArgs,
     _started: u64,
 ) -> Result<(), BenchError> {
     validate_positive_f64(args.cpu_limit_cores, "--cpu-limit-cores")?;
@@ -601,7 +598,7 @@ fn validate_cli_provenance_and_partitions(
     validate_resource_partition_totals(args)
 }
 
-fn validate_resource_partition_totals(args: &PostgresSegmentedArgs) -> Result<(), BenchError> {
+fn validate_resource_partition_totals(args: &PostgresArgs) -> Result<(), BenchError> {
     if args.reader_mode == CliReaderMode::Direct
         && (args.pooler_cpu_limit_cores.is_some()
             || args.pooler_memory_limit_bytes.is_some()
@@ -616,7 +613,7 @@ fn validate_resource_partition_totals(args: &PostgresSegmentedArgs) -> Result<()
     validate_memory_budget_partition(args)
 }
 
-fn validate_cpu_budget_partition(args: &PostgresSegmentedArgs) -> Result<(), BenchError> {
+fn validate_cpu_budget_partition(args: &PostgresArgs) -> Result<(), BenchError> {
     let any_cpu = args.cpu_limit_cores.is_some()
         || args.client_cpu_limit_cores.is_some()
         || args.database_cpu_limit_cores.is_some()
@@ -666,7 +663,7 @@ fn validate_cpu_budget_partition(args: &PostgresSegmentedArgs) -> Result<(), Ben
     Ok(())
 }
 
-fn validate_memory_budget_partition(args: &PostgresSegmentedArgs) -> Result<(), BenchError> {
+fn validate_memory_budget_partition(args: &PostgresArgs) -> Result<(), BenchError> {
     let any_mem = args.memory_limit_bytes.is_some()
         || args.client_memory_limit_bytes.is_some()
         || args.database_memory_limit_bytes.is_some()
@@ -801,7 +798,7 @@ fn is_lowercase_sha256_hex(digest: &str) -> bool {
 fn read_rocksdb_baseline_report(
     path: &Path,
     expected: &BaselineExpectation<'_>,
-) -> Result<PostgresSegmentedBaselineInput, BenchError> {
+) -> Result<PostgresBaselineInput, BenchError> {
     let raw = fs::read(path).map_err(|err| BenchError::io(path, err))?;
     let json_doc: serde_json::Value = serde_json::from_slice(&raw)
         .map_err(|err| BenchError::report_format(format!("invalid baseline report JSON: {err}")))?;
@@ -813,7 +810,7 @@ fn read_rocksdb_baseline_report(
     match json_req_str(&json_doc, "/measurement_kind")? {
         "rocksdb-storage-lifecycle" => {
             parse_rocksdb_lifecycle_baseline(&json_doc, expected).map(|baseline| {
-                PostgresSegmentedBaselineInput {
+                PostgresBaselineInput {
                     report_sha256: file_sha256(&raw),
                     ..baseline
                 }
@@ -838,7 +835,7 @@ fn read_rocksdb_baseline_report(
 fn parse_rocksdb_lifecycle_baseline(
     json_doc: &serde_json::Value,
     expected: &BaselineExpectation<'_>,
-) -> Result<PostgresSegmentedBaselineInput, BenchError> {
+) -> Result<PostgresBaselineInput, BenchError> {
     if json_req_u64(json_doc, "/report_format_version")?
         != ROCKSDB_STORAGE_LIFECYCLE_BASELINE_FORMAT_VERSION
         || json_req_str(json_doc, "/storage_candidate/id")? != "rocksdb-storage-lifecycle"
@@ -851,7 +848,7 @@ fn parse_rocksdb_lifecycle_baseline(
     }
     validate_lifecycle_baseline_work(json_doc, expected)?;
     validate_lifecycle_baseline_dataset(json_doc, expected.fixture)?;
-    Ok(PostgresSegmentedBaselineInput {
+    Ok(PostgresBaselineInput {
         build: parse_lifecycle_build_baseline(json_doc)?,
         fixture_manifest_sha256: expected.fixture.digest_sha256.clone(),
         network: expected.fixture.network.clone(),
@@ -1019,7 +1016,7 @@ fn json_req_non_negative_f64(doc: &serde_json::Value, ptr: &str) -> Result<f64, 
 fn read_rocksdb_streaming_baseline_report(
     path: &Path,
     expected: &StreamingBaselineExpectation<'_>,
-) -> Result<PostgresSegmentedStreamingBaselineInput, BenchError> {
+) -> Result<PostgresStreamingBaselineInput, BenchError> {
     let raw = fs::read(path).map_err(|err| BenchError::io(path, err))?;
     let json_doc: serde_json::Value = serde_json::from_slice(&raw).map_err(|err| {
         BenchError::report_format(format!("invalid streaming baseline report JSON: {err}"))
@@ -1068,7 +1065,7 @@ fn read_rocksdb_streaming_baseline_report(
             "streaming baseline page-cache eviction `{page_cache_eviction}` differs from `{RANGE_STREAMING_NO_EVICTION}`: the PostgreSQL client cannot evict its server's caches, so stream RocksDB without --evict-page-cache"
         )));
     }
-    Ok(PostgresSegmentedStreamingBaselineInput {
+    Ok(PostgresStreamingBaselineInput {
         report_sha256: file_sha256(&raw),
         fixture_manifest_sha256: expected.fixture.digest_sha256.clone(),
         full_blocks: expected.full_blocks,
@@ -1182,7 +1179,7 @@ fn validate_lifecycle_baseline_dataset(
 #[cfg(test)]
 mod tests {
     use super::{
-        BaselineExpectation, CliReaderMode, PostgresSegmentedArgs, StreamingBaselineExpectation,
+        BaselineExpectation, CliReaderMode, PostgresArgs, StreamingBaselineExpectation,
         read_rocksdb_baseline_report, read_rocksdb_streaming_baseline_report,
         validate_cli_provenance_and_partitions,
     };
@@ -1198,7 +1195,7 @@ mod tests {
     #[derive(Parser)]
     struct TestCli {
         #[command(flatten)]
-        args: PostgresSegmentedArgs,
+        args: PostgresArgs,
     }
 
     fn test_fixture_summary() -> FixtureSummary {
@@ -1368,9 +1365,9 @@ mod tests {
         let retired_kind = write_json_temp(&serde_json::json!({
             "contract_identity": "benchmark-report",
             "report_format_version": 1,
-            "measurement_kind": "canonical-replay-storage",
+            "measurement_kind": "retired-storage",
             "storage_candidate": {
-                "id": "rocksdb-canonical-replay-storage",
+                "id": "retired-storage-candidate",
                 "canonical_engine": "rocksdb",
                 "topology": "rocksdb"
             }
@@ -1512,7 +1509,7 @@ mod tests {
         Ok(StreamingBaselineExpectation {
             fixture,
             full_blocks,
-            streaming: zinder_bench::postgres_segmented::RangeStreamingConfig {
+            streaming: zinder_bench::postgres::RangeStreamingConfig {
                 start_height: zinder_core::BlockHeight::new(4),
                 reader_count: nonzero(2)?,
                 chunk_blocks: nonzero(3)?,

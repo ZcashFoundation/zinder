@@ -4,7 +4,7 @@
 //! The default mode times fixed ranges ending at the READY tip. The
 //! range-streaming mode instead streams one contiguous ascending range from a
 //! start height to the tip with concurrent readers, the `RocksDB` baseline for
-//! the segmented `PostgreSQL` streaming gate.
+//! the `PostgreSQL` streaming gate.
 
 use std::{num::NonZeroU32, sync::Arc};
 
@@ -33,7 +33,9 @@ use zinder_store::{
     CanonicalStoreReadyEvidence, HeightOrder, RawBlobRetention, RocksDbStatisticsLevel,
 };
 
-use crate::rocksdb_read_bench::{
+mod read_store;
+
+use read_store::{
     ReadCounters, ReadEnvironment, ReadStore, ReadStoreArgs, ReadyFenceSummary, TimedRead, measure,
     measure_reader,
 };
@@ -59,8 +61,8 @@ pub(crate) struct CompactBlockRangeArgs {
     #[arg(long, default_value_t = DEFAULT_RANGE_STREAMING_CHUNK_BLOCKS, requires = "streaming_start_height")]
     streaming_chunk_blocks: u32,
     /// Stream the range once with one reader before the measured pass, so the
-    /// readers start from caches warmed by a full read, as the segmented
-    /// `PostgreSQL` arm's readers do after its fresh validation.
+    /// readers start from caches warmed by a full read, as the `PostgreSQL`
+    /// arm's readers do after its fresh validation.
     #[arg(long, requires = "streaming_start_height")]
     streaming_warm_up: bool,
 }

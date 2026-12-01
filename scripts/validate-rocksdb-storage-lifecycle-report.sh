@@ -14,7 +14,7 @@ usage() {
 }
 
 # --fixture-fed checks a lifecycle built from a captured fixture, as the
-# segmented campaign validator does for its rocksdb-build rows. That
+# campaign validator does for its rocksdb-build rows. That
 # validator compares provenance, envelopes, and the corpus across the whole
 # campaign, so this mode checks the report's own contract and arithmetic
 # without expected values or resource evidence. A fixture-fed build may also
@@ -370,7 +370,7 @@ jq -e \
         ])
       and .id == "rocksdb-storage-lifecycle"
       and .canonical_engine == "rocksdb"
-      and .canonical_model == "canonical-replay-storage"
+      and .canonical_model == "settled-segments-with-bounded-live-tail"
       and .topology == "rocksdb")
     and (.provenance
       | exact_keys([

@@ -109,7 +109,7 @@ Every tracked script, harness, fixture helper, and policy asset under `scripts/`
 | [test-wallet-reader-comparison.py](test-wallet-reader-comparison.py) | Unit-tests `compare-wallet-readers.py` |
 | [validate-cbb-interop-report.sh](validate-cbb-interop-report.sh) | Validates CBB interop benchmark report schema and invariants |
 | [validate-rocksdb-storage-lifecycle-report.sh](validate-rocksdb-storage-lifecycle-report.sh) | Validates RocksDB storage lifecycle qualification reports |
-| [validate-storage-benchmark-campaign.sh](validate-storage-benchmark-campaign.sh) | Validates segmented PostgreSQL campaign reports and ledgers before admission decisions |
+| [validate-storage-benchmark-campaign.sh](validate-storage-benchmark-campaign.sh) | Validates PostgreSQL and RocksDB storage benchmark campaign reports and ledgers before admission decisions |
 
 ### Wallet reader benchmark presets & oracles (`scripts/benchmarks/wallet-reader/`)
 

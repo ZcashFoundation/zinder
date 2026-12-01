@@ -1,4 +1,4 @@
-//! Attach runs that continue a completed segmented `PostgreSQL` build, and the
+//! Attach runs that continue a completed `PostgreSQL` build, and the
 //! phase log a run keeps when it fails after the build.
 
 use std::{num::NonZeroU32, path::Path, sync::Arc};
@@ -12,8 +12,8 @@ use zinder_bench::{
     fixture::{
         CapturedBlockId, CapturedSubtreeRoot, FixtureManifest, FixtureNodeSource, SubtreeRootSet,
     },
-    postgres_segmented::{
-        PostgresSegmentedConfig, PostgresSegmentedRunReport, RangeStreamingConfig, TipPhaseLayout,
+    postgres::{
+        PostgresConfig, PostgresRunReport, RangeStreamingConfig, TipPhaseLayout,
         attach::{AttachConfig, attach_writer_session},
         database::{close_postgres, connect_postgres},
         loader::{WriterFenceHandle, mark_schema_completed},
@@ -22,13 +22,13 @@ use zinder_bench::{
         reader::{
             ReaderConnectionMode, ValidationExpectations, validate_persisted_state_read_only,
         },
-        run_postgres_segmented_benchmark,
+        run_postgres_benchmark,
         schema::{BENCHMARK_LEASE_DURATION_MS, MAX_SETTLED_SEGMENT_BYTES},
         segment_blob_store::LocalSegmentBlobStore,
         tip_follow::{TipAdvanceTarget, TipFollowParameters, TipFollowState},
         wallet_tables::decode_output_spends,
     },
-    report::{FixtureSummary, build_postgres_segmented_storage_report},
+    report::{FixtureSummary, build_postgres_storage_report},
 };
 use zinder_core::{
     BlockHeight, BlockHeightRange, BlockId, CommitmentTreeCheckpoint, CommitmentTreeFrontier,
@@ -205,13 +205,13 @@ impl AttachFixtures {
     }
 }
 
-fn segmented_config(
+fn postgres_config(
     fixture: &Path,
     database_url: &str,
     schema_name: &str,
     phase_log: &Path,
-) -> PostgresSegmentedConfig {
-    PostgresSegmentedConfig {
+) -> PostgresConfig {
+    PostgresConfig {
         fixture_directory: fixture.to_path_buf(),
         database_url: database_url.to_owned(),
         reader_database_url: None,
@@ -242,9 +242,9 @@ fn attach_config(
     database_url: &str,
     schema_name: &str,
     phase_log: &Path,
-) -> PostgresSegmentedConfig {
+) -> PostgresConfig {
     let reader_url = std::env::var(READER_DATABASE_URL_ENV).ok();
-    PostgresSegmentedConfig {
+    PostgresConfig {
         reader_mode: if reader_url.is_some() {
             ReaderConnectionMode::PgbouncerTransaction
         } else {
@@ -266,7 +266,7 @@ fn attach_config(
         attach: Some(AttachConfig {
             build_fixture_directory: fixtures.build.path().to_path_buf(),
         }),
-        ..segmented_config(fixtures.tip.path(), database_url, schema_name, phase_log)
+        ..postgres_config(fixtures.tip.path(), database_url, schema_name, phase_log)
     }
 }
 
@@ -294,7 +294,7 @@ async fn attach_continues_a_completed_build_without_rebuilding() -> Result<()> {
     let schema = "zinder_bench_seg_attach";
 
     let build_log = logs.path().join("build.phases.jsonl");
-    let build = run_postgres_segmented_benchmark(segmented_config(
+    let build = run_postgres_benchmark(postgres_config(
         fixtures.build.path(),
         &database_url,
         schema,
@@ -309,7 +309,7 @@ async fn attach_continues_a_completed_build_without_rebuilding() -> Result<()> {
 
     // The CLI marks a build validated only once its report validates; until
     // then no attach run may continue it.
-    let unfinished = run_postgres_segmented_benchmark(attach_config(
+    let unfinished = run_postgres_benchmark(attach_config(
         &fixtures,
         &database_url,
         schema,
@@ -327,13 +327,9 @@ async fn attach_continues_a_completed_build_without_rebuilding() -> Result<()> {
     refuse_attach_to_a_different_build(&fixtures, &database_url, schema, logs.path()).await?;
 
     let attach_log = logs.path().join("attach.phases.jsonl");
-    let attached = run_postgres_segmented_benchmark(attach_config(
-        &fixtures,
-        &database_url,
-        schema,
-        &attach_log,
-    ))
-    .await?;
+    let attached =
+        run_postgres_benchmark(attach_config(&fixtures, &database_url, schema, &attach_log))
+            .await?;
     assert_attached_run(&attached, &fixtures, &attach_log)?;
     assert!(build.build_recorded_at_unix_micros > 0);
     assert_eq!(
@@ -355,7 +351,7 @@ async fn attach_continues_a_completed_build_without_rebuilding() -> Result<()> {
     assert_reloaded_output_was_spent(&database_url, schema).await?;
     assert_persisted_frontiers_match(&fixtures, &database_url, schema).await?;
 
-    let reused = run_postgres_segmented_benchmark(attach_config(
+    let reused = run_postgres_benchmark(attach_config(
         &fixtures,
         &database_url,
         schema,
@@ -435,7 +431,7 @@ async fn attach_replays_the_tip_on_two_copies_of_one_build() -> Result<()> {
     let logs = tempdir()?;
     let schema = "zinder_bench_seg_replay";
     let source_url = with_database(&database_url, &source)?;
-    run_postgres_segmented_benchmark(segmented_config(
+    run_postgres_benchmark(postgres_config(
         fixtures.build.path(),
         &source_url,
         schema,
@@ -454,7 +450,7 @@ async fn attach_replays_the_tip_on_two_copies_of_one_build() -> Result<()> {
         .map(|reader_url| with_database(reader_url, &contended))
         .transpose()?;
     config.uncontended_database_url = Some(with_database(&database_url, &uncontended)?);
-    let replayed = run_postgres_segmented_benchmark(config).await?;
+    let replayed = run_postgres_benchmark(config).await?;
 
     assert_eq!(replayed.tip_phase_layout, TipPhaseLayout::ReplayedOnCopies);
     assert_eq!(replayed.tip_phase_heights, (Some((7, 12)), Some((7, 12))));
@@ -478,7 +474,7 @@ async fn attach_replays_the_tip_on_two_copies_of_one_build() -> Result<()> {
         ]
     );
     let tip = FixtureManifest::read(fixtures.tip.path())?;
-    let report = build_postgres_segmented_storage_report(
+    let report = build_postgres_storage_report(
         FixtureSummary::try_from(&tip)?,
         bare_report_inputs(replayed),
     );
@@ -499,7 +495,7 @@ async fn attach_replays_the_tip_on_two_copies_of_one_build() -> Result<()> {
 /// The attach run continued the 6-block build with the 6 tip blocks and
 /// persisted exactly the chain a single 12-block fixture describes.
 fn assert_attached_run(
-    attached: &PostgresSegmentedRunReport,
+    attached: &PostgresRunReport,
     fixtures: &AttachFixtures,
     attach_log: &Path,
 ) -> Result<()> {
@@ -543,7 +539,7 @@ fn assert_attached_run(
             "range_streaming"
         ]
     );
-    let attach_report = build_postgres_segmented_storage_report(
+    let attach_report = build_postgres_storage_report(
         FixtureSummary::try_from(&tip)?,
         bare_report_inputs(attached.clone()),
     );
@@ -566,7 +562,7 @@ async fn refuse_attach_to_a_different_build(
         &logs.join("full-blocks.phases.jsonl"),
     );
     full_blocks.full_blocks = true;
-    let module_set = run_postgres_segmented_benchmark(full_blocks)
+    let module_set = run_postgres_benchmark(full_blocks)
         .await
         .err()
         .ok_or_else(|| eyre!("an attach run must refuse another stored module set"))?;
@@ -588,7 +584,7 @@ async fn refuse_attach_to_a_different_build(
     conn.client
         .execute(&set_digest, &[&"ab".repeat(32)])
         .await?;
-    let other_fixture = run_postgres_segmented_benchmark(attach_config(
+    let other_fixture = run_postgres_benchmark(attach_config(
         fixtures,
         database_url,
         schema,
@@ -621,7 +617,7 @@ async fn refuse_attach_to_different_subtree_roots(
     conn.client
         .execute(&set_root, &[&[0xa5_u8; 32].as_slice()])
         .await?;
-    let other_roots = run_postgres_segmented_benchmark(attach_config(
+    let other_roots = run_postgres_benchmark(attach_config(
         fixtures,
         database_url,
         schema,
@@ -647,7 +643,7 @@ async fn refuse_attach_to_different_subtree_roots(
 /// so insert-triggered autovacuum has nothing left to do while attach runs
 /// measure.
 async fn assert_build_tables_frozen(
-    build: &PostgresSegmentedRunReport,
+    build: &PostgresRunReport,
     database_url: &str,
     schema: &str,
 ) -> Result<()> {
@@ -806,7 +802,7 @@ async fn a_run_that_fails_after_the_build_keeps_its_completed_phases() -> Result
     let logs = tempdir()?;
     let phase_log = logs.path().join("failed.phases.jsonl");
     let reader_count = NonZeroU32::new(2).ok_or_else(|| eyre!("2 must be non-zero"))?;
-    let mut config = segmented_config(
+    let mut config = postgres_config(
         fixtures.build.path(),
         &database_url,
         "zinder_bench_seg_interrupted",
@@ -820,7 +816,7 @@ async fn a_run_that_fails_after_the_build_keeps_its_completed_phases() -> Result
         chunk_blocks: reader_count,
         pre_read: false,
     });
-    assert!(run_postgres_segmented_benchmark(config).await.is_err());
+    assert!(run_postgres_benchmark(config).await.is_err());
     assert_eq!(
         logged_phases(&phase_log)?,
         ["build", "footprint", "fresh_validation"]
@@ -837,7 +833,7 @@ async fn attach_rolls_back_inherited_live_tail_and_replays_cleanly() -> Result<(
     let logs = tempdir()?;
     let schema = "zinder_bench_seg_attach_rollback";
 
-    let mut build_cfg = segmented_config(
+    let mut build_cfg = postgres_config(
         fixtures.build.path(),
         &database_url,
         schema,
@@ -845,7 +841,7 @@ async fn attach_rolls_back_inherited_live_tail_and_replays_cleanly() -> Result<(
     );
     build_cfg.settled_segment_blocks = 4;
     build_cfg.live_tail_max_blocks = 4;
-    let _ = run_postgres_segmented_benchmark(build_cfg).await?;
+    let _ = run_postgres_benchmark(build_cfg).await?;
     mark_build_report_validated(&database_url, schema).await?;
 
     let mut attach_cfg = attach_config(
@@ -912,8 +908,8 @@ async fn replay_and_validate_attached_rollback(
     fixtures: &AttachFixtures,
     tip_state: &mut TipFollowState,
     (mut attached, blob_store): (
-        zinder_bench::postgres_segmented::attach::AttachedTipSession,
-        &dyn zinder_bench::postgres_segmented::segment_blob_store::SegmentBlobStore,
+        zinder_bench::postgres::attach::AttachedTipSession,
+        &dyn zinder_bench::postgres::segment_blob_store::SegmentBlobStore,
     ),
 ) -> Result<()> {
     let chain_manifest = FixtureManifest::read(fixtures.chain.path())?;
@@ -996,13 +992,13 @@ async fn attach_failure_before_claim_preserves_completed_build_for_retry() -> Re
     let logs = tempdir()?;
     let schema = "zinder_bench_seg_attach_claim_retry";
 
-    let build_cfg = segmented_config(
+    let build_cfg = postgres_config(
         fixtures.build.path(),
         &database_url,
         schema,
         &logs.path().join("build.phases.jsonl"),
     );
-    let _ = run_postgres_segmented_benchmark(build_cfg).await?;
+    let _ = run_postgres_benchmark(build_cfg).await?;
     mark_build_report_validated(&database_url, schema).await?;
 
     let conn = connect_postgres(&database_url, "corrupt and restore attach anchor").await?;

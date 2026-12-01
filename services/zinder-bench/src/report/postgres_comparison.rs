@@ -1,5 +1,5 @@
-//! Matched build-time, size, and streaming comparison between the segmented
-//! `PostgreSQL` arm and fixture-fed `RocksDB` baselines.
+//! Matched build-time, size, and streaming comparison between the `PostgreSQL`
+//! arm and fixture-fed `RocksDB` baselines.
 //!
 //! Both build arms split into a canonical and a wallet part. The canonical
 //! parts do the same preparation work within the same aggregate resources:
@@ -14,8 +14,8 @@
 
 use serde::Serialize;
 
-use super::PostgresSegmentedRuntimeEvidence;
-use crate::postgres_segmented::PostgresSegmentedRunReport;
+use super::PostgresRuntimeEvidence;
+use crate::postgres::PostgresRunReport;
 use crate::preparation_stages::{
     PreparationStageSeconds, REQUIRED_MATCHED_PREPARATION_STAGES, missing_required_stages,
 };
@@ -40,8 +40,7 @@ pub const SIZE_WITH_PG_WAL_DIRECTORY_STATISTIC: &str =
 /// re-read of the stored rows.
 pub const MATCHED_CANONICAL_PUBLICATION_MODE: &str = "trusted-fresh";
 /// Provisional wallet tables the `PostgreSQL` arm builds.
-pub const POSTGRES_WALLET_TABLES: [&str; 5] =
-    crate::postgres_segmented::schema::WALLET_PROJECTION_TABLES;
+pub const POSTGRES_WALLET_TABLES: [&str; 5] = crate::postgres::schema::WALLET_PROJECTION_TABLES;
 /// `RocksDB` wallet families with no `PostgreSQL` counterpart in the provisional schema.
 pub const ROCKSDB_WALLET_FAMILIES_ABSENT_IN_POSTGRES: [&str; 4] = [
     "transparent_address_balance",
@@ -85,7 +84,7 @@ pub struct RocksDbBuildBaseline {
 
 /// Block preparation settings and stages the `PostgreSQL` arm ran.
 #[derive(Clone, Debug, Serialize)]
-pub struct PostgresSegmentedPreparationSummary {
+pub struct PostgresPreparationSummary {
     /// Blocks parsed concurrently.
     pub block_prepare_concurrency: u32,
     /// Threads hashing commitment trees.
@@ -133,7 +132,7 @@ pub struct PreparationComparison {
 /// Canonical, wallet, and combined build times for both arms, at the
 /// ADR-0004 boundary and at the #246 boundary that adds validation.
 #[derive(Clone, Debug, Serialize)]
-pub struct PostgresSegmentedBuildComparison {
+pub struct PostgresBuildComparison {
     /// `PostgreSQL` canonical build seconds through the durable checkpoint.
     pub canonical_seconds: f64,
     /// `PostgreSQL` provisional wallet build seconds.
@@ -189,7 +188,7 @@ pub struct PostgresSegmentedBuildComparison {
 
 /// Canonical, wallet, and combined sizes for both arms, with and without WAL.
 #[derive(Clone, Debug, Serialize)]
-pub struct PostgresSegmentedSizeComparison {
+pub struct PostgresSizeComparison {
     /// `PostgreSQL` canonical and operational relation bytes.
     pub canonical_bytes: u64,
     /// `PostgreSQL` provisional wallet relation bytes.
@@ -235,7 +234,7 @@ pub struct PostgresSegmentedSizeComparison {
 
 /// Cache state, preparation, and client resources each arm streamed with.
 #[derive(Clone, Debug, Serialize)]
-pub struct PostgresSegmentedStreamingComparison {
+pub struct PostgresStreamingComparison {
     /// Cache state the `PostgreSQL` readers started from: `warm-after-full-read`
     /// after an untimed pre-read of the exact range with one reader, or
     /// `after-fresh-validation` without it.
@@ -292,7 +291,7 @@ impl PostgresEnvelopes {
     /// Reads the client and aggregate limits from the runtime evidence. The
     /// aggregate is unlimited when either container is.
     #[must_use]
-    pub(super) fn of(evidence: &PostgresSegmentedRuntimeEvidence) -> Self {
+    pub(super) fn of(evidence: &PostgresRuntimeEvidence) -> Self {
         Self {
             client: ResourceEnvelope {
                 cpu_limit_cores: evidence.client_cpu_limit_cores,
@@ -337,7 +336,7 @@ pub(super) fn cpu_limits_equal(left: f64, right: f64) -> bool {
 /// excluded: the matched `trusted-fresh` baseline publishes READY without
 /// re-reading its rows.
 #[must_use]
-pub(super) fn postgres_build_parts(run: &PostgresSegmentedRunReport) -> (f64, f64) {
+pub(super) fn postgres_build_parts(run: &PostgresRunReport) -> (f64, f64) {
     let timings = &run.timings;
     let canonical = timings.prepare_seconds
         + timings.schema_create_seconds
@@ -353,7 +352,7 @@ pub(super) fn postgres_build_parts(run: &PostgresSegmentedRunReport) -> (f64, f6
 
 /// Seconds after the durable checkpoint until the schema is marked complete.
 #[must_use]
-pub(super) fn postgres_publication_seconds(run: &PostgresSegmentedRunReport) -> f64 {
+pub(super) fn postgres_publication_seconds(run: &PostgresRunReport) -> f64 {
     run.timings.post_build_vacuum_seconds + run.timings.completion_seconds
 }
 
@@ -361,9 +360,9 @@ pub(super) fn postgres_publication_seconds(run: &PostgresSegmentedRunReport) -> 
 /// stage timers with the ingest block-local stage metrics.
 #[must_use]
 pub(super) fn postgres_preparation_summary(
-    run: &PostgresSegmentedRunReport,
+    run: &PostgresRunReport,
     construction_stage_metrics: &[PreparationStageSeconds],
-) -> PostgresSegmentedPreparationSummary {
+) -> PostgresPreparationSummary {
     let mut stages = run
         .preparation
         .timers
@@ -374,7 +373,7 @@ pub(super) fn postgres_preparation_summary(
         .cloned()
         .collect();
     stages.extend(extra);
-    PostgresSegmentedPreparationSummary {
+    PostgresPreparationSummary {
         block_prepare_concurrency: run.preparation.block_prepare_concurrency.get(),
         tree_hashing_workers: 1,
         commitment_tree_hashing: run.preparation.commitment_tree_hashing,
@@ -383,7 +382,7 @@ pub(super) fn postgres_preparation_summary(
 }
 
 fn compare_preparation(
-    postgres: &PostgresSegmentedPreparationSummary,
+    postgres: &PostgresPreparationSummary,
     envelopes: PostgresEnvelopes,
     baseline: Option<&RocksDbBuildBaseline>,
 ) -> PreparationComparison {
@@ -421,7 +420,7 @@ fn compare_preparation(
 
 /// Whether the run built the whole fixture in the bulk phase, the only work a
 /// `RocksDB` lifecycle baseline matches.
-fn full_fixture_bulk_run(run: &PostgresSegmentedRunReport) -> bool {
+fn full_fixture_bulk_run(run: &PostgresRunReport) -> bool {
     run.attached_build.is_none()
         && run.tip_follow_block_count == 0
         && run.bulk_block_count == run.total_block_count
@@ -431,11 +430,11 @@ fn full_fixture_bulk_run(run: &PostgresSegmentedRunReport) -> bool {
 /// against a matched baseline.
 #[must_use]
 pub(super) fn compare_build(
-    run: &PostgresSegmentedRunReport,
-    postgres_preparation: &PostgresSegmentedPreparationSummary,
+    run: &PostgresRunReport,
+    postgres_preparation: &PostgresPreparationSummary,
     envelopes: PostgresEnvelopes,
     baseline: Option<&RocksDbBuildBaseline>,
-) -> PostgresSegmentedBuildComparison {
+) -> PostgresBuildComparison {
     let (canonical_seconds, wallet_seconds) = postgres_build_parts(run);
     let publication_seconds = postgres_publication_seconds(run);
     let combined_seconds = canonical_seconds + wallet_seconds + publication_seconds;
@@ -444,7 +443,7 @@ pub(super) fn compare_build(
     let ratio = |numerator: f64, denominator: f64| {
         (denominator.is_finite() && denominator > 0.0).then(|| numerator / denominator)
     };
-    PostgresSegmentedBuildComparison {
+    PostgresBuildComparison {
         canonical_seconds,
         wallet_seconds,
         publication_seconds,
@@ -483,9 +482,9 @@ pub(super) fn compare_build(
 /// full-fixture bulk build, whose stored set the lifecycle baseline matches.
 #[must_use]
 pub(super) fn compare_size(
-    run: &PostgresSegmentedRunReport,
+    run: &PostgresRunReport,
     baseline: Option<&RocksDbBuildBaseline>,
-) -> PostgresSegmentedSizeComparison {
+) -> PostgresSizeComparison {
     let footprint = &run.footprint;
     let baseline = baseline.filter(|_| full_fixture_bulk_run(run));
     let rocksdb_total_with_wal = baseline.map(|base| {
@@ -512,7 +511,7 @@ pub(super) fn compare_size(
             .filter(|bytes| *bytes > 0)
             .map(|bytes| u64_to_f64(numerator) / u64_to_f64(bytes))
     };
-    PostgresSegmentedSizeComparison {
+    PostgresSizeComparison {
         canonical_bytes: footprint.canonical_storage_bytes,
         wallet_bytes: footprint.wallet_storage_bytes,
         total_bytes_without_wal: footprint.total_storage_bytes,
@@ -554,8 +553,8 @@ pub(super) fn compare_size(
 pub(super) fn compare_streaming(
     envelopes: PostgresEnvelopes,
     (pre_read, writer_state_released): (bool, bool),
-    baseline: Option<&super::PostgresSegmentedStreamingBaselineInput>,
-) -> PostgresSegmentedStreamingComparison {
+    baseline: Option<&super::PostgresStreamingBaselineInput>,
+) -> PostgresStreamingComparison {
     let postgres_cache_treatment = if pre_read {
         RANGE_STREAMING_WARM_CACHE_TREATMENT
     } else {
@@ -565,7 +564,7 @@ pub(super) fn compare_streaming(
         cpu_limit_cores: base.cpu_limit_cores,
         memory_limit_bytes: base.memory_limit_bytes,
     });
-    PostgresSegmentedStreamingComparison {
+    PostgresStreamingComparison {
         postgres_cache_treatment,
         rocksdb_cache_treatment: baseline.map(|base| base.cache_treatment.clone()),
         postgres_page_cache_eviction: RANGE_STREAMING_NO_EVICTION,

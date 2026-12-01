@@ -28,7 +28,7 @@ use super::segment_blob_store::SegmentBlobKey;
 
 /// Fully prepared block inputs ready for segment sealing or `canonical_live_tail` insertion.
 #[derive(Clone, Debug)]
-pub struct PreparedSegmentedBlock {
+pub struct PreparedSettledBlock {
     /// Block height on the linear benchmark chain.
     pub height: BlockHeight,
     /// Block hash.
@@ -154,7 +154,7 @@ pub fn encode_compact_block_for_tail(compact_block: &CompactBlockArtifact) -> Ve
 /// whose sealed bytes exceed `max_segment_bytes`.
 pub async fn seal_settled_segments(
     network: Network,
-    blocks: Vec<PreparedSegmentedBlock>,
+    blocks: Vec<PreparedSettledBlock>,
     settled_segment_blocks: u32,
     full_blocks: bool,
     max_segment_bytes: u64,
@@ -175,7 +175,7 @@ pub async fn seal_settled_segments(
 /// Synchronously seals one or more settled spans, enforcing `max_segment_bytes`.
 pub fn seal_settled_segments_sync(
     network: Network,
-    blocks: &[PreparedSegmentedBlock],
+    blocks: &[PreparedSettledBlock],
     settled_segment_blocks: u32,
     full_blocks: bool,
     max_segment_bytes: u64,
@@ -220,7 +220,7 @@ pub fn seal_settled_segments_sync(
 
 fn seal_recursive_with_cap(
     ctx: &SealContext<'_>,
-    slice: &[PreparedSegmentedBlock],
+    slice: &[PreparedSettledBlock],
     bundles: &mut Vec<SealedSegmentBundle>,
     max_observed: &mut u64,
 ) -> Result<(), BenchError> {
@@ -259,7 +259,7 @@ fn bundle_max_byte_len(bundle: &SealedSegmentBundle) -> u64 {
 fn seal_single_batch(
     scratch_root: &Path,
     network: Network,
-    slice: &[PreparedSegmentedBlock],
+    slice: &[PreparedSettledBlock],
     full_blocks: bool,
 ) -> Result<SealedSegmentBundle, BenchError> {
     let first = slice
@@ -297,7 +297,7 @@ fn seal_shielded(
     network: Network,
     start_height: BlockHeight,
     end_block: BlockId,
-    slice: &[PreparedSegmentedBlock],
+    slice: &[PreparedSettledBlock],
 ) -> Result<SealedSegmentBytes, BenchError> {
     let target_path = scratch_root.join(format!(
         "shielded-{}-{}.bin",
@@ -339,7 +339,7 @@ fn seal_supplement(
     network: Network,
     start_height: BlockHeight,
     end_block: BlockId,
-    slice: &[PreparedSegmentedBlock],
+    slice: &[PreparedSettledBlock],
 ) -> Result<SealedSegmentBytes, BenchError> {
     let target_path = scratch_root.join(format!(
         "supplement-{}-{}.bin",
@@ -383,7 +383,7 @@ fn seal_raw_block(
     network: Network,
     start_height: BlockHeight,
     end_block: BlockId,
-    slice: &[PreparedSegmentedBlock],
+    slice: &[PreparedSettledBlock],
 ) -> Result<SealedSegmentBytes, BenchError> {
     let target_path = scratch_root.join(format!(
         "raw-block-{}-{}.bin",
@@ -435,7 +435,7 @@ mod tests {
         CompactChainMetadata, SerializedBytesDigest, encode_canonical_block_replay,
     };
 
-    fn make_synthetic_prepared_block(height: u32, prev_hash: BlockHash) -> PreparedSegmentedBlock {
+    fn make_synthetic_prepared_block(height: u32, prev_hash: BlockHash) -> PreparedSettledBlock {
         let byte_seed = u8::try_from((height % 250) + 1).unwrap_or(1);
         let hash = BlockHash::from_bytes([byte_seed; 32]);
         let block_id = BlockId::new(BlockHeight::new(height), hash);
@@ -476,7 +476,7 @@ mod tests {
             CanonicalBlockReplayFormatVersion::CURRENT,
             CanonicalBlockFactsDigestVersion::CURRENT,
         );
-        PreparedSegmentedBlock {
+        PreparedSettledBlock {
             height: BlockHeight::new(height),
             block_hash: hash,
             previous_block_hash: prev_hash,

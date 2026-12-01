@@ -1,4 +1,4 @@
-//! Canonical block preparation for the segmented `PostgreSQL` arm.
+//! Canonical block preparation for the `PostgreSQL` benchmark arm.
 //!
 //! The arm prepares blocks the way the `RocksDB` canonical writer does, so a
 //! build-time ratio compares the same work: block-local parsing runs on up to
@@ -42,7 +42,7 @@ use crate::preparation_stages::PreparationStageSeconds;
 
 use super::database::candidate_error;
 use super::segment_builder::{
-    PreparedSegmentedBlock, encode_compact_block_for_tail, extract_consensus_tx_slices,
+    PreparedSettledBlock, encode_compact_block_for_tail, extract_consensus_tx_slices,
 };
 
 const STREAM_FETCH_WINDOW_BLOCKS: u32 = 64;
@@ -202,7 +202,7 @@ struct PersistedLiveTailBaseAnchor {
 }
 
 struct PositionedOutcome {
-    prepared: PreparedSegmentedBlock,
+    prepared: PreparedSettledBlock,
     facts_digest: CanonicalBlockFactsDigest,
     completed_roots: Vec<CompletedSubtreeRoot>,
     pre_block_positioning: Option<PositioningState>,
@@ -475,7 +475,7 @@ impl StreamingPrepareState {
     /// altering `run_sequence_builder`, `first_block_meta`, or `derived_subtree_roots`.
     pub fn replay_persisted_live_tail_block(
         &mut self,
-        block: &mut PreparedSegmentedBlock,
+        block: &mut PreparedSettledBlock,
         has_persisted_checkpoint: bool,
         persisted_completed_roots: Vec<SubtreeRootArtifact>,
     ) -> Result<(), BenchError> {
@@ -571,13 +571,6 @@ impl StreamingPrepareState {
         self
     }
 
-    /// Positions every later block after `tree_sizes` without hashing.
-    #[must_use]
-    pub const fn with_tree_sizes(mut self, tree_sizes: CommitmentTreeSizes) -> Self {
-        self.positioning.tree_sizes = tree_sizes;
-        self
-    }
-
     /// Parses up to `concurrency` blocks at once.
     #[must_use]
     pub const fn with_block_prepare_concurrency(mut self, concurrency: NonZeroU32) -> Self {
@@ -622,7 +615,7 @@ impl StreamingPrepareState {
     pub fn prepare_source_block(
         &mut self,
         source_block: &SourceBlock,
-    ) -> Result<PreparedSegmentedBlock, BenchError> {
+    ) -> Result<PreparedSettledBlock, BenchError> {
         let parsed = parse_one(source_block, &self.activations, self.full_blocks)?;
         let context = self.position_context(true);
         let mut timers = PreparationTimers::default();
@@ -636,7 +629,7 @@ impl StreamingPrepareState {
     pub async fn prepare_source_block_blocking(
         &mut self,
         source_block: SourceBlock,
-    ) -> Result<PreparedSegmentedBlock, BenchError> {
+    ) -> Result<PreparedSettledBlock, BenchError> {
         let mut outcomes = self.prepare_window_inner(vec![source_block], true).await?;
         outcomes
             .pop()
@@ -647,7 +640,7 @@ impl StreamingPrepareState {
     pub async fn prepare_window(
         &mut self,
         blocks: Vec<SourceBlock>,
-    ) -> Result<Vec<PreparedSegmentedBlock>, BenchError> {
+    ) -> Result<Vec<PreparedSettledBlock>, BenchError> {
         self.prepare_window_inner(blocks, self.capture_pre_block_checkpoints)
             .await
     }
@@ -656,7 +649,7 @@ impl StreamingPrepareState {
         &mut self,
         blocks: Vec<SourceBlock>,
         capture_checkpoints: bool,
-    ) -> Result<Vec<PreparedSegmentedBlock>, BenchError> {
+    ) -> Result<Vec<PreparedSettledBlock>, BenchError> {
         let parse_started = Instant::now();
         let parsed = parse_window(
             blocks,
@@ -685,7 +678,7 @@ impl StreamingPrepareState {
     fn apply_outcome(
         &mut self,
         mut outcome: PositionedOutcome,
-    ) -> Result<PreparedSegmentedBlock, BenchError> {
+    ) -> Result<PreparedSettledBlock, BenchError> {
         let pre_block_checkpoint =
             outcome
                 .pre_block_positioning
@@ -727,7 +720,6 @@ impl StreamingPrepareState {
         let added_roots = u64::try_from(completed_subtree_roots.len()).unwrap_or(0);
         outcome.prepared.completed_subtree_roots = completed_subtree_roots;
         outcome.prepared.pre_block_checkpoint = pre_block_checkpoint;
-
         self.sequence_builder
             .try_append(outcome.facts_digest)
             .map_err(|err| candidate_error(format!("sequence builder append: {err}")))?;
@@ -848,7 +840,7 @@ fn decode_anchor_commitment_trees(
 fn verify_live_tail_replay_contiguity(
     first_height: BlockHeight,
     last_block_meta: Option<(BlockHeight, BlockHash, BlockHash)>,
-    block: &PreparedSegmentedBlock,
+    block: &PreparedSettledBlock,
 ) -> Result<(), BenchError> {
     if block.height != block.facts.block_header.height
         || block.block_hash != block.facts.block_header.block_hash
@@ -1035,7 +1027,7 @@ fn position_one(
         };
     timers.blocks = timers.blocks.saturating_add(1);
     let encode_started = Instant::now();
-    let prepared = finish_segmented_block(positioned, tree_state_checkpoint, context.full_blocks)?;
+    let prepared = finish_prepared_block(positioned, tree_state_checkpoint, context.full_blocks)?;
     timers.compact_block_encode += encode_started.elapsed();
     let facts_digest = prepared.facts.digest(CanonicalBlockFactsDigestVersion::V1);
     Ok(PositionedOutcome {
@@ -1080,11 +1072,11 @@ fn hash_block(
     ))
 }
 
-fn finish_segmented_block(
+fn finish_prepared_block(
     positioned: PositionedCanonicalBlock,
     tree_state_checkpoint: Option<CheckpointFrontierBytes>,
     full_blocks: bool,
-) -> Result<PreparedSegmentedBlock, BenchError> {
+) -> Result<PreparedSettledBlock, BenchError> {
     let (raw_block_bytes, raw_tx_slices) = if full_blocks {
         let block_blob = positioned.retained_raw_blobs.block_blob.ok_or_else(|| {
             candidate_error("expected retained block_blob when RawBlobPolicy::All")
@@ -1098,7 +1090,7 @@ fn finish_segmented_block(
         (None, Vec::new())
     };
     let compact_block_bytes = encode_compact_block_for_tail(&positioned.compact_block);
-    Ok(PreparedSegmentedBlock {
+    Ok(PreparedSettledBlock {
         height: positioned.facts.block_header.height,
         block_hash: positioned.facts.block_header.block_hash,
         previous_block_hash: positioned.facts.block_header.parent_hash,
@@ -1121,7 +1113,7 @@ pub async fn prepare_block_range_from_source(
     prepare_state: &mut StreamingPrepareState,
     start_height: u32,
     end_height: u32,
-) -> Result<Vec<PreparedSegmentedBlock>, BenchError> {
+) -> Result<Vec<PreparedSettledBlock>, BenchError> {
     let mut prepared_blocks = Vec::new();
     let mut cursor_height = start_height;
     while cursor_height <= end_height {

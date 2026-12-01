@@ -384,7 +384,7 @@ pub(crate) fn create_scratch_tempdir(
     label: &str,
 ) -> Result<tempfile::TempDir, BenchError> {
     let mut builder = tempfile::Builder::new();
-    let prefix = format!("zinder-awp-{label}-");
+    let prefix = format!("zinder-live-tail-reuse-{label}-");
     builder.prefix(&prefix);
     match parent_opt {
         Some(parent) => {

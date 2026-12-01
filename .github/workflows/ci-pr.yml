@@ -539,7 +539,6 @@ jobs:
             docker compose \
               --env-file deploy/.env.storage-benchmark.example \
               -f deploy/bench/docker-compose.storage-benchmark.yml \
-              --profile postgres-segmented \
               config >/dev/null
 
       - name: Test the CBB interoperability report contract
@@ -590,7 +589,6 @@ jobs:
             docker compose \
               --env-file deploy/.env.storage-benchmark.example \
               -f deploy/bench/docker-compose.storage-benchmark.yml \
-              --profile postgres-segmented \
               down --volumes --remove-orphans
           }
           trap cleanup EXIT
@@ -598,7 +596,6 @@ jobs:
           docker compose \
             --env-file deploy/.env.storage-benchmark.example \
             -f deploy/bench/docker-compose.storage-benchmark.yml \
-            --profile postgres-segmented \
             up -d --wait postgres-database
           docker compose \
             --env-file deploy/.env.storage-benchmark.example \
@@ -616,7 +613,6 @@ jobs:
           docker compose \
             --env-file deploy/.env.storage-benchmark.example \
             -f deploy/bench/docker-compose.storage-benchmark.yml \
-            --profile postgres-segmented \
             stop postgres-database
 
           jq -e '

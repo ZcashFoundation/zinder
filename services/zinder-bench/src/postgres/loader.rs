@@ -22,13 +22,13 @@ use super::database::{
     candidate_error, i64_to_u32, postgres_error, u32_to_i64, u64_to_i64, usize_to_i64,
 };
 use super::schema::{
-    BENCHMARK_WRITER_ID, POSTGRES_SEGMENTED_CONTRACT_IDENTITY, POSTGRES_SEGMENTED_SCHEMA_VERSION,
-    build_analyze_sql, build_create_schema_sql, build_finalize_schema_sql,
-    build_wallet_analyze_sql, build_wallet_finalize_schema_sql,
+    BENCHMARK_WRITER_ID, POSTGRES_CONTRACT_IDENTITY, POSTGRES_SCHEMA_VERSION, build_analyze_sql,
+    build_create_schema_sql, build_finalize_schema_sql, build_wallet_analyze_sql,
+    build_wallet_finalize_schema_sql,
 };
 use super::segment_blob_store::{SegmentBlobStore, persist_sealed_bundle_blobs};
 use super::segment_builder::{
-    PreparedSegmentedBlock, SealedSegmentBundle, SealedSegmentBytes, seal_settled_segments,
+    PreparedSettledBlock, SealedSegmentBundle, SealedSegmentBytes, seal_settled_segments,
 };
 use super::wallet_projection::{
     LiveUtxoEntry, ProvisionalWalletProjection, WalletBlockDelta, WalletRollback,
@@ -99,7 +99,7 @@ impl PendingSealTransition {
     /// settlement transaction.
     pub async fn seal_and_persist(
         layout: SealLayout,
-        blocks: Vec<PreparedSegmentedBlock>,
+        blocks: Vec<PreparedSettledBlock>,
         store: Arc<dyn SegmentBlobStore>,
     ) -> Result<Self, BenchError> {
         let seal_count = blocks.len();
@@ -198,7 +198,7 @@ pub struct BulkStreamOutcome {
     /// Phased build durations measured across streaming preparation, DDL, wallet, seal, COPY, finalize.
     pub timings: BulkLoadTimings,
     /// Unsealed live-tail blocks remaining at the end of bulk ingest (`<= live_tail_max_blocks`).
-    pub initial_tail: Vec<PreparedSegmentedBlock>,
+    pub initial_tail: Vec<PreparedSettledBlock>,
     /// Largest single settled segment byte length produced during bulk sealing.
     pub initial_max_segment_bytes: u64,
     /// Active fenced `writer_epoch` acquired after `FINALIZE` + `ANALYZE`.
@@ -240,7 +240,7 @@ pub struct TipCommitPayload<'a> {
     /// Whether raw block retention is active.
     pub full_blocks: bool,
     /// Prepared block being appended to the tip.
-    pub block: &'a PreparedSegmentedBlock,
+    pub block: &'a PreparedSettledBlock,
     /// Pre-validated wallet UTXO/address changes.
     pub wallet_delta: &'a WalletBlockDelta,
     /// Mempool transaction IDs evicted atomically as mined in this block.
@@ -268,7 +268,7 @@ fn seed_manifest_subtree_roots(
     prepare_state
 }
 
-fn estimated_prepared_block_bytes(block: &PreparedSegmentedBlock) -> u64 {
+fn estimated_prepared_block_bytes(block: &PreparedSettledBlock) -> u64 {
     let raw_len = block.raw_block_bytes.as_ref().map_or(0, Vec::len);
     u64::try_from(
         block.compact_block_bytes.len()
@@ -303,7 +303,7 @@ pub async fn execute_streaming_bulk_load(
     client
         .batch_execute(&build_create_schema_sql(cfg.schema_name)?)
         .await
-        .map_err(|err| postgres_error("creating postgres-segmented schema", &err))?;
+        .map_err(|err| postgres_error("creating postgres schema", &err))?;
     timings.schema_create_duration = schema_started.elapsed();
 
     let txn = client
@@ -508,7 +508,7 @@ async fn flush_pending_wallet_batches(
 
 async fn flush_settled_batch(
     ctx: &mut StreamingTxnContext<'_, '_>,
-    batch: Vec<PreparedSegmentedBlock>,
+    batch: Vec<PreparedSettledBlock>,
 ) -> Result<(), BenchError> {
     if batch.is_empty() {
         return Ok(());
@@ -554,7 +554,7 @@ async fn stream_and_copy_tail_and_finalize_bulk(
     subtree_roots: &[SubtreeRootArtifact],
 ) -> Result<
     (
-        Vec<PreparedSegmentedBlock>,
+        Vec<PreparedSettledBlock>,
         (BlockHeight, BlockHash, BlockHash, BlockHeight, BlockHash),
     ),
     BenchError,
@@ -626,11 +626,11 @@ async fn finalize_schema_and_acquire_term(
     client
         .batch_execute(&build_finalize_schema_sql(cfg.schema_name)?)
         .await
-        .map_err(|err| postgres_error("finalizing segmented schema indexes", &err))?;
+        .map_err(|err| postgres_error("finalizing canonical schema indexes", &err))?;
     client
         .batch_execute(&build_analyze_sql(cfg.schema_name)?)
         .await
-        .map_err(|err| postgres_error("analyzing segmented schema tables", &err))?;
+        .map_err(|err| postgres_error("analyzing canonical schema tables", &err))?;
     let wallet_finalize_started = Instant::now();
     client
         .batch_execute(&build_wallet_finalize_schema_sql(
@@ -638,11 +638,11 @@ async fn finalize_schema_and_acquire_term(
             settled_tip,
         )?)
         .await
-        .map_err(|err| postgres_error("finalizing segmented wallet indexes", &err))?;
+        .map_err(|err| postgres_error("finalizing wallet indexes", &err))?;
     client
         .batch_execute(&build_wallet_analyze_sql(cfg.schema_name)?)
         .await
-        .map_err(|err| postgres_error("analyzing segmented wallet tables", &err))?;
+        .map_err(|err| postgres_error("analyzing wallet tables", &err))?;
     timings.wallet_finalize_duration = wallet_finalize_started.elapsed();
     let writer_epoch = acquire_post_finalize_writer_term(
         client,
@@ -753,8 +753,8 @@ INSERT INTO {schema}.schema_meta (
 "
         ),
         &[
-            &POSTGRES_SEGMENTED_CONTRACT_IDENTITY,
-            &i32::from(POSTGRES_SEGMENTED_SCHEMA_VERSION),
+            &POSTGRES_CONTRACT_IDENTITY,
+            &i32::from(POSTGRES_SCHEMA_VERSION),
             &network_name,
             &i32::from(zinder_store::CURRENT_ARTIFACT_SCHEMA_VERSION.value()),
             &meta.full_blocks,
@@ -950,7 +950,7 @@ async fn copy_canonical_live_tail(
     txn: &Transaction<'_>,
     schema: &str,
     full_blocks: bool,
-    tail_blocks: &[PreparedSegmentedBlock],
+    tail_blocks: &[PreparedSettledBlock],
 ) -> Result<(), BenchError> {
     if tail_blocks.is_empty() {
         return Ok(());
@@ -1004,7 +1004,7 @@ async fn copy_canonical_live_tail(
 async fn copy_canonical_indexes(
     txn: &Transaction<'_>,
     schema: &str,
-    blocks: &[PreparedSegmentedBlock],
+    blocks: &[PreparedSettledBlock],
     tx_segment_kind: i16,
 ) -> Result<(), BenchError> {
     if blocks.is_empty() {
@@ -1018,7 +1018,7 @@ async fn copy_canonical_indexes(
 async fn copy_block_headers(
     txn: &Transaction<'_>,
     schema: &str,
-    blocks: &[PreparedSegmentedBlock],
+    blocks: &[PreparedSettledBlock],
 ) -> Result<(), BenchError> {
     let sink = txn
         .copy_in(&format!(
@@ -1083,7 +1083,7 @@ async fn copy_block_headers(
 async fn copy_tree_state_checkpoints(
     txn: &Transaction<'_>,
     schema: &str,
-    blocks: &[PreparedSegmentedBlock],
+    blocks: &[PreparedSettledBlock],
 ) -> Result<(), BenchError> {
     let sink = txn
         .copy_in(&format!(
@@ -1138,7 +1138,7 @@ async fn copy_tree_state_checkpoints(
 async fn copy_transaction_locations(
     txn: &Transaction<'_>,
     schema: &str,
-    blocks: &[PreparedSegmentedBlock],
+    blocks: &[PreparedSettledBlock],
     tx_segment_kind: i16,
 ) -> Result<(), BenchError> {
     let sink = txn
@@ -1323,7 +1323,7 @@ RETURNING writer_epoch
 async fn insert_single_header_and_indexes(
     txn: &Transaction<'_>,
     schema: &str,
-    block: &PreparedSegmentedBlock,
+    block: &PreparedSettledBlock,
 ) -> Result<(), BenchError> {
     let hdr = &block.facts.block_header;
     let meta = block.compact_block.chain_metadata();
@@ -1389,7 +1389,7 @@ INSERT INTO {schema}.block_header (
 async fn insert_tip_transaction_locations(
     txn: &Transaction<'_>,
     schema: &str,
-    block: &PreparedSegmentedBlock,
+    block: &PreparedSettledBlock,
     height_pg: i64,
     block_hash_wire: &[u8; 32],
 ) -> Result<(), BenchError> {
@@ -1460,7 +1460,7 @@ async fn insert_live_tail_and_advance_tip(
     txn: &Transaction<'_>,
     schema: &str,
     full_blocks: bool,
-    block: &PreparedSegmentedBlock,
+    block: &PreparedSettledBlock,
 ) -> Result<(), BenchError> {
     let raw_opt = if full_blocks {
         block.raw_block_bytes.as_deref()

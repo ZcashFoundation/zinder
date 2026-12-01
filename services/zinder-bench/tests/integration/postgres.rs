@@ -21,8 +21,8 @@ use zinder_bench::{
         FIXTURE_CONTRACT_IDENTITY, FIXTURE_FORMAT_VERSION, FixtureManifest, FixtureNodeSource,
         SubtreeRootSet, read_segment_blocks, write_segment,
     },
-    postgres_segmented::{
-        PostgresSegmentedConfig, RangeStreamingConfig,
+    postgres::{
+        PostgresConfig, RangeStreamingConfig,
         database::{close_postgres, connect_postgres},
         loader::{
             BulkStreamConfig, PendingSealTransition, SealLayout, StreamingPrepareState,
@@ -33,10 +33,10 @@ use zinder_bench::{
         reader::{
             ReaderConnectionMode, ValidationExpectations, validate_persisted_state_read_only,
         },
-        run_postgres_segmented_benchmark,
+        run_postgres_benchmark,
         schema::{BENCHMARK_LEASE_DURATION_MS, MAX_SETTLED_SEGMENT_BYTES},
         segment_blob_store::{LocalSegmentBlobStore, SegmentBlobKey, SegmentBlobStore},
-        segment_builder::PreparedSegmentedBlock,
+        segment_builder::PreparedSettledBlock,
         tip_follow::{TipAdvanceTarget, TipFollowParameters, TipFollowState},
         vacuum_build_and_renew_writer_term,
         wallet_projection::ProvisionalWalletProjection,
@@ -44,9 +44,8 @@ use zinder_bench::{
     },
     range_streaming::{RANGE_STREAMING_WARM_CACHE_TREATMENT, RangeStreamingSummary},
     report::{
-        BenchmarkReport, FixtureSummary, PostgresSegmentedReportInputs,
-        PostgresSegmentedRuntimeEvidence, PostgresSegmentedStreamingBaselineInput,
-        build_postgres_segmented_storage_report,
+        BenchmarkReport, FixtureSummary, PostgresReportInputs, PostgresRuntimeEvidence,
+        PostgresStreamingBaselineInput, build_postgres_storage_report,
     },
     rss::peak_rss,
 };
@@ -109,7 +108,7 @@ const COINBASE_HEIGHT_OPCODE_OFFSET: usize = 1_534;
 const SPEND_OUTPUT_VALUE_ZATS: u64 = 12_345;
 const SPEND_TARGET_HEIGHT: u32 = 120;
 
-fn write_segmented_regtest_fixture(block_count: u32) -> Result<TempDir> {
+fn write_postgres_regtest_fixture(block_count: u32) -> Result<TempDir> {
     let ordered_blocks = regtest_chain_blocks(block_count, &[4, 9])?;
     let fixture_dir = tempdir()?;
     let activations = sample_regtest_upgrade_activations();
@@ -444,7 +443,7 @@ async fn build_and_reopen_rocksdb_fixture_digest(fixture_path: &Path) -> Result<
 
 #[tokio::test]
 #[ignore = "requires a fresh disposable PostgreSQL database"]
-async fn postgres_segmented_matches_rocksdb_digest_and_rejects_schema_reuse() -> Result<()> {
+async fn postgres_matches_rocksdb_digest_and_rejects_schema_reuse() -> Result<()> {
     let database_url = std::env::var(DATABASE_URL_ENV)
         .map_err(|_| eyre!("set {DATABASE_URL_ENV} to a fresh disposable database"))?;
     let reader_url = std::env::var(READER_DATABASE_URL_ENV).ok();
@@ -454,7 +453,7 @@ async fn postgres_segmented_matches_rocksdb_digest_and_rejects_schema_reuse() ->
         ReaderConnectionMode::Direct
     };
 
-    let fixture_dir = write_segmented_regtest_fixture(12)?;
+    let fixture_dir = write_postgres_regtest_fixture(12)?;
     let fixture_digest_hex = FixtureManifest::read(fixture_dir.path())?
         .canonical_block_facts_digest_evidence
         .sequence_digest_sha256;
@@ -462,7 +461,7 @@ async fn postgres_segmented_matches_rocksdb_digest_and_rejects_schema_reuse() ->
     assert_eq!(rocksdb_digest_hex, fixture_digest_hex);
 
     let schema_name = "zinder_bench_seg_compact".to_owned();
-    let config = PostgresSegmentedConfig {
+    let config = PostgresConfig {
         fixture_directory: fixture_dir.path().to_path_buf(),
         database_url: database_url.clone(),
         pooler_admin_database_url: pooler_admin_url(reader_url.as_ref()),
@@ -486,10 +485,10 @@ async fn postgres_segmented_matches_rocksdb_digest_and_rejects_schema_reuse() ->
     };
 
     let run_started = UnixTimestampMillis::now().value();
-    let seg_run = run_postgres_segmented_benchmark(config.clone()).await?;
+    let seg_run = run_postgres_benchmark(config.clone()).await?;
     let run_completed = UnixTimestampMillis::now().value();
 
-    assert_compact_segmented_run(&seg_run, &rocksdb_digest_hex);
+    assert_compact_postgres_run(&seg_run, &rocksdb_digest_hex);
     verify_compact_report_and_schema_reuse(CompactVerificationContext {
         fixture_path: fixture_dir.path(),
         config,
@@ -502,14 +501,14 @@ async fn postgres_segmented_matches_rocksdb_digest_and_rejects_schema_reuse() ->
 
 struct CompactVerificationContext<'a> {
     fixture_path: &'a Path,
-    config: PostgresSegmentedConfig,
-    seg_run: zinder_bench::postgres_segmented::PostgresSegmentedRunReport,
+    config: PostgresConfig,
+    seg_run: zinder_bench::postgres::PostgresRunReport,
     run_started: u64,
     run_completed: u64,
 }
 
-fn assert_compact_segmented_run(
-    seg_run: &zinder_bench::postgres_segmented::PostgresSegmentedRunReport,
+fn assert_compact_postgres_run(
+    seg_run: &zinder_bench::postgres::PostgresRunReport,
     rocksdb_digest_hex: &str,
 ) {
     assert_eq!(seg_run.persisted_sequence_digest_hex, rocksdb_digest_hex);
@@ -565,15 +564,15 @@ fn assert_compact_segmented_run(
 async fn verify_compact_report_and_schema_reuse(ctx: CompactVerificationContext<'_>) -> Result<()> {
     let manifest = FixtureManifest::read(ctx.fixture_path)?;
     let fixture_summary = FixtureSummary::try_from(&manifest)?;
-    let report = build_postgres_segmented_storage_report(
+    let report = build_postgres_storage_report(
         fixture_summary,
-        PostgresSegmentedReportInputs {
+        PostgresReportInputs {
             run: ctx.seg_run,
             baseline: None,
             streaming_baseline: None,
             construction_stage_metrics: Vec::new(),
             pooler_settings: None,
-            runtime_evidence: PostgresSegmentedRuntimeEvidence {
+            runtime_evidence: PostgresRuntimeEvidence {
                 database_image_reference: None,
                 pooler_image_reference: None,
                 client_cpu_limit_cores: None,
@@ -600,8 +599,8 @@ async fn verify_compact_report_and_schema_reuse(ctx: CompactVerificationContext<
     report.validate()?;
     assert_report_validator_accepts(&report)?;
     let seg_report = report
-        .postgres_segmented_storage()
-        .ok_or_else(|| eyre!("expected segmented report variant"))?;
+        .postgres_storage()
+        .ok_or_else(|| eyre!("expected postgres report variant"))?;
     assert_eq!(
         seg_report
             .adr0004_gate_evaluation
@@ -626,7 +625,7 @@ async fn verify_compact_report_and_schema_reuse(ctx: CompactVerificationContext<
     )
     .await?;
 
-    let Some(reuse_err) = run_postgres_segmented_benchmark(ctx.config).await.err() else {
+    let Some(reuse_err) = run_postgres_benchmark(ctx.config).await.err() else {
         return Err(eyre!("existing schema must reject rerun"));
     };
     let reuse_msg = reuse_err.to_string();
@@ -643,7 +642,7 @@ async fn verify_compact_report_and_schema_reuse(ctx: CompactVerificationContext<
 async fn persisted_expectations(
     client: &tokio_postgres::Client,
     schema_name: &str,
-    seg_report: &zinder_bench::report::PostgresSegmentedStorageReport,
+    seg_report: &zinder_bench::report::PostgresStorageReport,
 ) -> Result<ValidationExpectations> {
     let counts = client
         .query_one(
@@ -690,8 +689,8 @@ async fn persisted_expectations(
 /// A settled segment blob that is damaged in place or missing fails
 /// validation, and the restored blob validates again.
 async fn verify_corrupt_segment_blob_rejected(
-    config: &PostgresSegmentedConfig,
-    seg_report: &zinder_bench::report::PostgresSegmentedStorageReport,
+    config: &PostgresConfig,
+    seg_report: &zinder_bench::report::PostgresStorageReport,
     blob_store: &LocalSegmentBlobStore,
 ) -> Result<()> {
     let schema_name = config.schema_name.as_str();
@@ -738,7 +737,7 @@ async fn verify_corrupt_segment_blob_rejected(
 
 async fn verify_tampered_live_segment_kind_rejected(
     (database_url, schema_name): (&str, &str),
-    seg_report: &zinder_bench::report::PostgresSegmentedStorageReport,
+    seg_report: &zinder_bench::report::PostgresStorageReport,
     blob_store: &dyn SegmentBlobStore,
 ) -> Result<()> {
     let conn = connect_postgres(
@@ -866,7 +865,7 @@ async fn fixture_compact_block_oracle(
 }
 
 /// Passes a report the Rust code produced through the campaign script's
-/// `--segmented-report` contract, so the Rust and `jq` contracts cannot drift.
+/// `--report` contract, so the Rust and `jq` contracts cannot drift.
 pub(super) fn assert_report_validator_accepts(report: &BenchmarkReport) -> Result<()> {
     let report_file = tempfile::NamedTempFile::new()?;
     serde_json::to_writer(report_file.as_file(), report)?;
@@ -874,12 +873,12 @@ pub(super) fn assert_report_validator_accepts(report: &BenchmarkReport) -> Resul
         .join("../../scripts/validate-storage-benchmark-campaign.sh");
     let output = std::process::Command::new("bash")
         .arg(validator)
-        .arg("--segmented-report")
+        .arg("--report")
         .arg(report_file.path())
         .output()?;
     if !output.status.success() {
         return Err(eyre!(
-            "the segmented report validator rejected a produced report: {}",
+            "the report validator rejected a produced report: {}",
             String::from_utf8_lossy(&output.stderr)
         ));
     }
@@ -888,15 +887,15 @@ pub(super) fn assert_report_validator_accepts(report: &BenchmarkReport) -> Resul
 
 /// Report inputs carrying no provenance, resource partition, or baseline.
 pub(super) fn bare_report_inputs(
-    run: zinder_bench::postgres_segmented::PostgresSegmentedRunReport,
-) -> PostgresSegmentedReportInputs {
-    PostgresSegmentedReportInputs {
+    run: zinder_bench::postgres::PostgresRunReport,
+) -> PostgresReportInputs {
+    PostgresReportInputs {
         run,
         baseline: None,
         streaming_baseline: None,
         construction_stage_metrics: Vec::new(),
         pooler_settings: None,
-        runtime_evidence: PostgresSegmentedRuntimeEvidence {
+        runtime_evidence: PostgresRuntimeEvidence {
             database_image_reference: None,
             pooler_image_reference: None,
             client_cpu_limit_cores: None,
@@ -926,8 +925,8 @@ fn half_rate_streaming_baseline(
     fixture_summary: &FixtureSummary,
     streamed: &RangeStreamingSummary,
     oracle: CompactBlockRangeOutputEvidence,
-) -> PostgresSegmentedStreamingBaselineInput {
-    PostgresSegmentedStreamingBaselineInput {
+) -> PostgresStreamingBaselineInput {
+    PostgresStreamingBaselineInput {
         fixture_manifest_sha256: fixture_summary.digest_sha256.clone(),
         full_blocks: false,
         start_height: streamed.start_height,
@@ -948,7 +947,7 @@ fn half_rate_streaming_baseline(
 
 #[tokio::test]
 #[ignore = "requires a fresh disposable PostgreSQL database"]
-async fn postgres_segmented_streams_a_contiguous_range_matching_the_fixture_oracle() -> Result<()> {
+async fn postgres_streams_a_contiguous_range_matching_the_fixture_oracle() -> Result<()> {
     let database_url = std::env::var(DATABASE_URL_ENV)
         .map_err(|_| eyre!("set {DATABASE_URL_ENV} to a fresh disposable database"))?;
     let reader_url = std::env::var(READER_DATABASE_URL_ENV).ok();
@@ -957,14 +956,14 @@ async fn postgres_segmented_streams_a_contiguous_range_matching_the_fixture_orac
     } else {
         ReaderConnectionMode::Direct
     };
-    let fixture_dir = write_segmented_regtest_fixture(12)?;
+    let fixture_dir = write_postgres_regtest_fixture(12)?;
     let streaming = RangeStreamingConfig {
         start_height: BlockHeight::new(2),
         reader_count: NonZeroU32::new(3).ok_or_else(|| eyre!("three readers"))?,
         chunk_blocks: NonZeroU32::new(4).ok_or_else(|| eyre!("four-block chunks"))?,
         pre_read: true,
     };
-    let run = run_postgres_segmented_benchmark(PostgresSegmentedConfig {
+    let run = run_postgres_benchmark(PostgresConfig {
         fixture_directory: fixture_dir.path().to_path_buf(),
         database_url,
         pooler_admin_database_url: pooler_admin_url(reader_url.as_ref()),
@@ -1015,12 +1014,12 @@ async fn postgres_segmented_streams_a_contiguous_range_matching_the_fixture_orac
         &streamed,
         oracle,
     ));
-    let report = build_postgres_segmented_storage_report(fixture_summary, inputs);
+    let report = build_postgres_storage_report(fixture_summary, inputs);
     report.validate()?;
     assert_report_validator_accepts(&report)?;
     let gate = &report
-        .postgres_segmented_storage()
-        .ok_or_else(|| eyre!("expected segmented report variant"))?
+        .postgres_storage()
+        .ok_or_else(|| eyre!("expected postgres report variant"))?
         .adr0004_gate_evaluation;
     assert_eq!(gate.streaming_output_digest_matches_rocksdb, Some(true));
     assert_eq!(gate.streaming_throughput_gate_passed, Some(true));
@@ -1033,14 +1032,14 @@ async fn postgres_segmented_streams_a_contiguous_range_matching_the_fixture_orac
 
 #[tokio::test]
 #[ignore = "requires a fresh disposable PostgreSQL database"]
-async fn postgres_segmented_refuses_a_direct_reader_url_labelled_pooled() -> Result<()> {
+async fn postgres_refuses_a_direct_reader_url_labelled_pooled() -> Result<()> {
     let database_url = std::env::var(DATABASE_URL_ENV)
         .map_err(|_| eyre!("set {DATABASE_URL_ENV} to a fresh disposable database"))?;
     let Ok(admin_url) = std::env::var(POOLER_ADMIN_DATABASE_URL_ENV) else {
         return Ok(());
     };
-    let fixture_dir = write_segmented_regtest_fixture(8)?;
-    let refused = run_postgres_segmented_benchmark(PostgresSegmentedConfig {
+    let fixture_dir = write_postgres_regtest_fixture(8)?;
+    let refused = run_postgres_benchmark(PostgresConfig {
         fixture_directory: fixture_dir.path().to_path_buf(),
         reader_database_url: Some(database_url.clone()),
         database_url,
@@ -1076,12 +1075,12 @@ async fn postgres_segmented_refuses_a_direct_reader_url_labelled_pooled() -> Res
 
 #[tokio::test]
 #[ignore = "requires a fresh disposable PostgreSQL database"]
-async fn postgres_segmented_full_blocks_verifies_raw_block_segments() -> Result<()> {
+async fn postgres_full_blocks_verifies_raw_block_segments() -> Result<()> {
     let database_url = std::env::var(DATABASE_URL_ENV)
         .map_err(|_| eyre!("set {DATABASE_URL_ENV} to a fresh disposable database"))?;
-    let fixture_dir = write_segmented_regtest_fixture(10)?;
+    let fixture_dir = write_postgres_regtest_fixture(10)?;
 
-    let run_report = run_postgres_segmented_benchmark(PostgresSegmentedConfig {
+    let run_report = run_postgres_benchmark(PostgresConfig {
         fixture_directory: fixture_dir.path().to_path_buf(),
         database_url,
         reader_database_url: None,
@@ -1111,15 +1110,15 @@ async fn postgres_segmented_full_blocks_verifies_raw_block_segments() -> Result<
     assert!(run_report.footprint.max_segment_byte_len <= MAX_SETTLED_SEGMENT_BYTES);
 
     let manifest = FixtureManifest::read(fixture_dir.path())?;
-    let report = build_postgres_segmented_storage_report(
+    let report = build_postgres_storage_report(
         FixtureSummary::try_from(&manifest)?,
-        PostgresSegmentedReportInputs {
+        PostgresReportInputs {
             run: run_report,
             baseline: None,
             streaming_baseline: None,
             construction_stage_metrics: Vec::new(),
             pooler_settings: None,
-            runtime_evidence: PostgresSegmentedRuntimeEvidence {
+            runtime_evidence: PostgresRuntimeEvidence {
                 database_image_reference: None,
                 pooler_image_reference: None,
                 client_cpu_limit_cores: None,
@@ -1149,10 +1148,10 @@ async fn postgres_segmented_full_blocks_verifies_raw_block_segments() -> Result<
 
 #[tokio::test]
 #[ignore = "requires a fresh disposable PostgreSQL database"]
-async fn postgres_segmented_renews_lease_after_long_build_and_fences_settlement() -> Result<()> {
+async fn postgres_renews_lease_after_long_build_and_fences_settlement() -> Result<()> {
     let database_url = std::env::var(DATABASE_URL_ENV)
         .map_err(|_| eyre!("set {DATABASE_URL_ENV} to a fresh disposable database"))?;
-    let fixture_dir = write_segmented_regtest_fixture(10)?;
+    let fixture_dir = write_postgres_regtest_fixture(10)?;
     let manifest = FixtureManifest::read(fixture_dir.path())?;
     let manifest_sha256 = manifest.digest_sha256()?;
     let source = FixtureNodeSource::open(fixture_dir.path(), &manifest)?;
@@ -1257,12 +1256,8 @@ const fn regtest_seal_layout(full_blocks: bool) -> SealLayout {
 }
 
 /// A direct build run of `fixture` that follows no tip blocks.
-fn direct_build_config(
-    fixture: &Path,
-    database_url: String,
-    schema: &str,
-) -> PostgresSegmentedConfig {
-    PostgresSegmentedConfig {
+fn direct_build_config(fixture: &Path, database_url: String, schema: &str) -> PostgresConfig {
+    PostgresConfig {
         fixture_directory: fixture.to_path_buf(),
         database_url,
         reader_database_url: None,
@@ -1299,7 +1294,7 @@ fn with_role(url: &str, user: &str, password: &str) -> Option<String> {
 
 #[tokio::test]
 #[ignore = "requires a fresh disposable PostgreSQL database"]
-async fn postgres_segmented_refuses_a_role_without_the_measuring_privileges() -> Result<()> {
+async fn postgres_refuses_a_role_without_the_measuring_privileges() -> Result<()> {
     let database_url = std::env::var(DATABASE_URL_ENV)
         .map_err(|_| eyre!("set {DATABASE_URL_ENV} to a fresh disposable database"))?;
     let database: tokio_postgres::Config = database_url.parse()?;
@@ -1319,23 +1314,23 @@ async fn postgres_segmented_refuses_a_role_without_the_measuring_privileges() ->
         ))
         .await?;
     let schema = "zinder_bench_seg_unprivileged";
-    let fixture_dir = write_segmented_regtest_fixture(10)?;
+    let fixture_dir = write_postgres_regtest_fixture(10)?;
     let config = direct_build_config(fixture_dir.path(), role_url.clone(), schema);
-    let unmonitored = run_postgres_segmented_benchmark(config.clone()).await.err();
+    let unmonitored = run_postgres_benchmark(config.clone()).await.err();
 
     admin
         .client
         .batch_execute(&format!("GRANT pg_monitor TO {role}"))
         .await?;
-    let replayed = PostgresSegmentedConfig {
-        attach: Some(zinder_bench::postgres_segmented::attach::AttachConfig {
+    let replayed = PostgresConfig {
+        attach: Some(zinder_bench::postgres::attach::AttachConfig {
             build_fixture_directory: fixture_dir.path().to_path_buf(),
         }),
         tip_follow_blocks: None,
         uncontended_database_url: Some(role_url),
         ..config
     };
-    let uncheckpointed = run_postgres_segmented_benchmark(replayed).await.err();
+    let uncheckpointed = run_postgres_benchmark(replayed).await.err();
     let schema_created: bool = admin
         .client
         .query_one(
@@ -1368,10 +1363,10 @@ async fn postgres_segmented_refuses_a_role_without_the_measuring_privileges() ->
 
 #[tokio::test]
 #[ignore = "requires a fresh disposable PostgreSQL database"]
-async fn postgres_segmented_renews_the_writer_term_after_post_build_maintenance() -> Result<()> {
+async fn postgres_renews_the_writer_term_after_post_build_maintenance() -> Result<()> {
     let database_url = std::env::var(DATABASE_URL_ENV)
         .map_err(|_| eyre!("set {DATABASE_URL_ENV} to a fresh disposable database"))?;
-    let fixture_dir = write_segmented_regtest_fixture(10)?;
+    let fixture_dir = write_postgres_regtest_fixture(10)?;
     let manifest = FixtureManifest::read(fixture_dir.path())?;
     let manifest_sha256 = manifest.digest_sha256()?;
     let source = FixtureNodeSource::open(fixture_dir.path(), &manifest)?;
@@ -1450,7 +1445,7 @@ async fn postgres_segmented_renews_the_writer_term_after_post_build_maintenance(
 /// Every commit of the phase appears once, in height order, with operation
 /// times that fit inside its total.
 fn assert_commits_timed_by_height(
-    phase: &zinder_bench::postgres_segmented::tip_follow::TipPhaseCommits,
+    phase: &zinder_bench::postgres::tip_follow::TipPhaseCommits,
     heights: &[u32],
 ) {
     assert_eq!(
@@ -1553,7 +1548,7 @@ async fn verify_settlement_fence_rejections(
     client: &mut tokio_postgres::Client,
     schema: &str,
     fence: WriterFenceHandle,
-    (tail_slice, blob_store): (&[PreparedSegmentedBlock], &Arc<dyn SegmentBlobStore>),
+    (tail_slice, blob_store): (&[PreparedSettledBlock], &Arc<dyn SegmentBlobStore>),
 ) -> Result<()> {
     let pending_seal = PendingSealTransition::seal_and_persist(
         regtest_seal_layout(false),

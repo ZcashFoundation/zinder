@@ -1,4 +1,4 @@
-//! Segmented `PostgreSQL` build, tip-following, mempool churn, and pooled
+//! `PostgreSQL` build, tip-following, mempool churn, and pooled
 //! concurrent reader benchmark arm (ADR-0004 Decision 7 diagnostic harness).
 
 pub mod attach;
@@ -65,11 +65,11 @@ use tip_follow::{
 };
 use wallet_projection::ProvisionalWalletProjection;
 
-/// Inputs configuring one segmented `PostgreSQL` benchmark run.
+/// Inputs configuring one `PostgreSQL` benchmark run.
 ///
 /// Connection strings remain redacted in [`fmt::Debug`].
 #[derive(Clone)]
-pub struct PostgresSegmentedConfig {
+pub struct PostgresConfig {
     /// Captured fixture directory containing `manifest.json` and `.seg` files.
     pub fixture_directory: PathBuf,
     /// Writer `PostgreSQL` connection URL (direct primary connection).
@@ -168,10 +168,10 @@ pub struct RangeStreamingConfig {
     pub pre_read: bool,
 }
 
-impl fmt::Debug for PostgresSegmentedConfig {
+impl fmt::Debug for PostgresConfig {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("PostgresSegmentedConfig")
+            .debug_struct("PostgresConfig")
             .field("fixture_directory", &self.fixture_directory)
             .field("database_url", &"<redacted>")
             .field(
@@ -216,7 +216,7 @@ impl fmt::Debug for PostgresSegmentedConfig {
 
 /// Phase-level wall-clock timings captured across build, tip-following, validation, and measurement.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct PostgresSegmentedBuildTimings {
+pub struct PostgresBuildTimings {
     /// End-to-end duration across all phases.
     pub wall_clock_seconds: f64,
     /// Bulk-prefix fixture parse, canonical construction, and replay encoding duration.
@@ -257,9 +257,9 @@ pub struct PostgresSegmentedBuildTimings {
     pub range_streaming_seconds: f64,
 }
 
-/// Complete domain output produced by [`run_postgres_segmented_benchmark`].
+/// Complete domain output produced by [`run_postgres_benchmark`].
 #[derive(Clone, Debug)]
-pub struct PostgresSegmentedRunReport {
+pub struct PostgresRunReport {
     /// Isolated `PostgreSQL` schema written and validated.
     pub schema_name: String,
     /// Schema format version.
@@ -307,7 +307,7 @@ pub struct PostgresSegmentedRunReport {
     /// Observed `PostgreSQL` configuration and durability posture.
     pub server_settings: PostgresServerSettings,
     /// Phase timings.
-    pub timings: PostgresSegmentedBuildTimings,
+    pub timings: PostgresBuildTimings,
     /// Uncontended/contended tip-follow latencies and mempool/sealing totals.
     pub tip_follow: TipFollowRunMetrics,
     /// Concurrent pooled reader workload and streaming throughput metrics.
@@ -426,18 +426,18 @@ struct TipAndFootprintOutcome {
 }
 
 struct ContendedPhaseContext<'a> {
-    config: &'a PostgresSegmentedConfig,
+    config: &'a PostgresConfig,
     network: Network,
     segment_blob_store: &'a Arc<dyn SegmentBlobStore>,
     tip_state: &'a mut TipFollowState,
     advance_target: &'a mut TipAdvanceTarget<'a>,
 }
 
-/// Runs the segmented `PostgreSQL` build, tip-following, mempool churn, pooled reader
+/// Runs the `PostgreSQL` build, tip-following, mempool churn, pooled reader
 /// workload, footprint measurement, and fresh-connection validation end-to-end.
-pub async fn run_postgres_segmented_benchmark(
-    config: PostgresSegmentedConfig,
-) -> Result<PostgresSegmentedRunReport, BenchError> {
+pub async fn run_postgres_benchmark(
+    config: PostgresConfig,
+) -> Result<PostgresRunReport, BenchError> {
     let run_started = Instant::now();
     validate_run_config(&config)?;
     require_run_privileges(&config).await?;
@@ -553,7 +553,7 @@ async fn release_writer_state(
 /// Fails before any work when the role cannot measure what the report needs:
 /// the `pg_wal` directory on the measured database, and `CHECKPOINT` on both
 /// copies of a replayed layout.
-async fn require_run_privileges(config: &PostgresSegmentedConfig) -> Result<(), BenchError> {
+async fn require_run_privileges(config: &PostgresConfig) -> Result<(), BenchError> {
     let replayed = config.uncontended_database_url.is_some();
     for database_url in std::iter::once(config.database_url.as_str())
         .chain(config.uncontended_database_url.as_deref())
@@ -577,7 +577,7 @@ async fn require_run_privileges(config: &PostgresSegmentedConfig) -> Result<(), 
 
 /// Validates the persisted chain on a fresh reader connection and logs it.
 async fn validate_on_a_fresh_connection(
-    config: &PostgresSegmentedConfig,
+    config: &PostgresConfig,
     expectations: &ValidationExpectations,
     segment_blob_store: &dyn SegmentBlobStore,
     phase_log: &mut PhaseLog,
@@ -602,9 +602,9 @@ async fn validate_on_a_fresh_connection(
 
 /// Streams the configured range up to `streamed_tip` and records it in `report`.
 async fn stream_into_report(
-    config: &PostgresSegmentedConfig,
+    config: &PostgresConfig,
     (network, streamed_tip, segment_blob_store): (Network, BlockHeight, Arc<dyn SegmentBlobStore>),
-    report: &mut PostgresSegmentedRunReport,
+    report: &mut PostgresRunReport,
     phase_log: &mut PhaseLog,
 ) -> Result<(), BenchError> {
     let streaming_started = Instant::now();
@@ -625,7 +625,7 @@ async fn stream_into_report(
 
 /// Builds the schema, or attaches to a completed build, and logs that phase.
 async fn open_writer_session(
-    config: &PostgresSegmentedConfig,
+    config: &PostgresConfig,
     prepared: &PreparedSourceInputs,
     phase_log: &mut PhaseLog,
 ) -> Result<(BulkSessionOutcome, Option<AttachedBuildEvidence>), BenchError> {
@@ -703,7 +703,7 @@ fn tip_phase_details(
 /// Streams the configured range through `config.range_streaming.reader_count`
 /// fresh reader connections, or returns `None` when streaming is not configured.
 async fn run_configured_range_streaming(
-    config: &PostgresSegmentedConfig,
+    config: &PostgresConfig,
     (network, tip_height): (Network, BlockHeight),
     segment_blob_store: &Arc<dyn SegmentBlobStore>,
 ) -> Result<Option<(RangeStreamingSummary, Option<u64>)>, BenchError> {
@@ -774,7 +774,7 @@ async fn run_configured_range_streaming(
 }
 
 async fn open_streaming_source(
-    config: &PostgresSegmentedConfig,
+    config: &PostgresConfig,
 ) -> Result<PreparedSourceInputs, BenchError> {
     let manifest = FixtureManifest::read(&config.fixture_directory)?;
     let network = manifest.network_typed()?;
@@ -849,7 +849,7 @@ async fn open_streaming_source(
 }
 
 async fn execute_writer_bulk_phase(
-    config: &PostgresSegmentedConfig,
+    config: &PostgresConfig,
     prepared: &PreparedSourceInputs,
 ) -> Result<BulkSessionOutcome, BenchError> {
     let mut writer_conn =
@@ -937,7 +937,7 @@ pub async fn vacuum_build_and_renew_writer_term(
 /// seeded, the configured concurrency, and checkpoints at the cadence, the
 /// bulk tip, and every tip-followed block.
 fn build_prepare_state(
-    config: &PostgresSegmentedConfig,
+    config: &PostgresConfig,
     prepared: &PreparedSourceInputs,
 ) -> Result<StreamingPrepareState, BenchError> {
     let first_height = BlockHeight::new(prepared.manifest.from_height);
@@ -988,7 +988,7 @@ struct UncontendedReplay {
 /// them during the contended phase, and the copy's writer state is released
 /// before the contended copy is attached.
 async fn replay_uncontended_on_copy(
-    config: &PostgresSegmentedConfig,
+    config: &PostgresConfig,
     prepared: &PreparedSourceInputs,
     phase_log: &mut PhaseLog,
 ) -> Result<Option<UncontendedReplay>, BenchError> {
@@ -998,7 +998,7 @@ async fn replay_uncontended_on_copy(
     ) else {
         return Ok(None);
     };
-    let copy_config = PostgresSegmentedConfig {
+    let copy_config = PostgresConfig {
         database_url: url.to_owned(),
         ..config.clone()
     };
@@ -1067,7 +1067,7 @@ async fn checkpoint_between_copies(
 }
 
 async fn execute_tip_and_footprint_phase(
-    config: &PostgresSegmentedConfig,
+    config: &PostgresConfig,
     prepared: &PreparedSourceInputs,
     bulk: &mut BulkSessionOutcome,
     phase_log: &mut PhaseLog,
@@ -1180,7 +1180,7 @@ async fn timed(
 }
 
 /// The layout the run follows: replayed when it has an uncontended copy.
-const fn tip_phase_layout(config: &PostgresSegmentedConfig) -> TipPhaseLayout {
+const fn tip_phase_layout(config: &PostgresConfig) -> TipPhaseLayout {
     if config.uncontended_database_url.is_some() {
         TipPhaseLayout::ReplayedOnCopies
     } else {
@@ -1191,7 +1191,7 @@ const fn tip_phase_layout(config: &PostgresSegmentedConfig) -> TipPhaseLayout {
 /// Heights each phase follows: halves of the tip blocks when split, every
 /// tip block for both phases when replayed on copies.
 fn tip_phase_heights(
-    config: &PostgresSegmentedConfig,
+    config: &PostgresConfig,
     prepared: &PreparedSourceInputs,
 ) -> Result<TipPhaseHeightRanges, BenchError> {
     match tip_phase_layout(config) {
@@ -1221,7 +1221,7 @@ fn full_tip_follow_heights(
 }
 
 fn tip_follow_parameters(
-    config: &PostgresSegmentedConfig,
+    config: &PostgresConfig,
     prepared: &PreparedSourceInputs,
     writer_epoch: i64,
 ) -> TipFollowParameters {
@@ -1245,7 +1245,7 @@ fn tip_follow_parameters(
 /// the whole persisted chain's digest as the completed schema's oracle, which
 /// the fresh-reader validation then checks.
 async fn complete_persisted_chain(
-    config: &PostgresSegmentedConfig,
+    config: &PostgresConfig,
     prepared: &PreparedSourceInputs,
     bulk: &BulkSessionOutcome,
 ) -> Result<(), BenchError> {
@@ -1293,7 +1293,7 @@ pub type TipPhaseHeightRanges = (Option<(u32, u32)>, Option<(u32, u32)>);
     reason = "packages finished tip-follow metrics and queries final WAL/relation footprint"
 )]
 async fn measure_final_tip_and_footprint(
-    config: &PostgresSegmentedConfig,
+    config: &PostgresConfig,
     segment_blob_store: &dyn SegmentBlobStore,
     bulk: &BulkSessionOutcome,
     durations: (Duration, Duration),
@@ -1389,7 +1389,7 @@ fn split_tip_follow_heights(
 }
 
 fn build_validation_expectations(
-    config: &PostgresSegmentedConfig,
+    config: &PostgresConfig,
     prepared: &PreparedSourceInputs,
     tip_outcome: &TipAndFootprintOutcome,
 ) -> ValidationExpectations {
@@ -1413,7 +1413,7 @@ fn build_validation_expectations(
     }
 }
 
-fn validate_run_config(config: &PostgresSegmentedConfig) -> Result<(), BenchError> {
+fn validate_run_config(config: &PostgresConfig) -> Result<(), BenchError> {
     validate_schema_name(&config.schema_name)?;
     if config.segment_blob_directory.as_os_str().is_empty() {
         return Err(BenchError::invalid_argument(
@@ -1467,7 +1467,7 @@ fn resolve_tip_follow_block_count(
 ) -> Result<usize, BenchError> {
     if total_blocks < 2 {
         return Err(BenchError::invalid_argument(
-            "postgres-segmented requires a fixture with at least 2 blocks",
+            "postgres requires a fixture with at least 2 blocks",
         ));
     }
     let Some(count) = explicit else {
@@ -1603,19 +1603,19 @@ async fn run_fresh_reader_validation(
     reason = "final assembly helper packages immutable completed stage outputs into report struct"
 )]
 fn assemble_run_report(
-    config: &PostgresSegmentedConfig,
+    config: &PostgresConfig,
     prepared: &PreparedSourceInputs,
     bulk: &BulkSessionOutcome,
     wall_clock_duration: Duration,
     fresh_val_duration: Duration,
     tip_outcome: TipAndFootprintOutcome,
     validation: PersistedValidationSummary,
-) -> PostgresSegmentedRunReport {
+) -> PostgresRunReport {
     let bulk_stream = &bulk.bulk_stream;
     let bulk_prepare =
         (prepared.source_open_duration + bulk_stream.timings.prepare_duration).as_secs_f64();
     let tip_prepare = tip_outcome.extra_prepare_duration.as_secs_f64();
-    let timings = PostgresSegmentedBuildTimings {
+    let timings = PostgresBuildTimings {
         wall_clock_seconds: wall_clock_duration.as_secs_f64(),
         prepare_seconds: bulk_prepare,
         tip_prepare_seconds: tip_prepare,
@@ -1635,9 +1635,9 @@ fn assemble_run_report(
         completion_seconds: tip_outcome.completion_duration.as_secs_f64(),
         range_streaming_seconds: 0.0,
     };
-    PostgresSegmentedRunReport {
+    PostgresRunReport {
         schema_name: config.schema_name.clone(),
-        schema_version: schema::POSTGRES_SEGMENTED_SCHEMA_VERSION,
+        schema_version: schema::POSTGRES_SCHEMA_VERSION,
         network: prepared.network,
         full_blocks: config.full_blocks,
         max_segment_bytes: config.max_segment_bytes,

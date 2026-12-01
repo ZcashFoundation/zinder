@@ -43,9 +43,9 @@ use self::{
         writer_budget,
     },
     mempool::{EmptyMempoolSurface, create_tip_watcher},
-    pipelines::{ModePaths, apply_projector_event, follow_config_for},
+    pipelines::{TrialPaths, apply_projector_event, follow_config_for},
     raw_range::open_raw_block_range,
-    serving::{SupervisedGrpcServer, TwoGenWalletPairPublisher, WalletPairOpenConfig},
+    serving::{SupervisedGrpcServer, WalletPairOpenConfig, WalletPairPublisher},
 };
 use crate::BenchError;
 
@@ -150,7 +150,7 @@ struct RangeSample {
 
 struct RangeReader<'a> {
     grpc: Grpc<AuthenticatedChannel>,
-    publisher: &'a Arc<TwoGenWalletPairPublisher>,
+    publisher: &'a Arc<WalletPairPublisher>,
     request_timeout: Duration,
 }
 
@@ -179,7 +179,7 @@ async fn run_live_tail_reuse_trial(
     let (chain, replacement) = build_fixture(config, geometry)?;
     let io = RocksDbIoMode::Buffered;
     let template = TemplateStores::build(&chain, config.scratch_dir.as_deref(), io).await?;
-    let paths = ModePaths::prepare(&template, config.scratch_dir.as_deref(), "tail-reuse")?;
+    let paths = TrialPaths::prepare(&template, config.scratch_dir.as_deref(), "tail-reuse")?;
     let (writer, mut stores, publisher) = TrialStores::open(&paths, &chain, geometry, io)?;
     let initial_epoch = publisher.query().capture_pair().chain_epoch();
     let (_tip_watcher_tx, tip_watcher) = create_tip_watcher(initial_epoch.id);
@@ -263,11 +263,11 @@ struct TrialStores {
 
 impl TrialStores {
     fn open(
-        paths: &ModePaths,
+        paths: &TrialPaths,
         chain: &GeneratedChain,
         geometry: TrialGeometry,
         io: RocksDbIoMode,
-    ) -> Result<(RocksDbCanonicalStore, Self, Arc<TwoGenWalletPairPublisher>), BenchError> {
+    ) -> Result<(RocksDbCanonicalStore, Self, Arc<WalletPairPublisher>), BenchError> {
         let reorg = CanonicalReorgPolicy::new(geometry.reorg_window)?;
         let writer = RocksDbCanonicalStore::open_ready_with_network_upgrade_schedule(
             &paths.canonical_dir,
@@ -289,7 +289,7 @@ impl TrialStores {
             chain.network,
             writer_budget(io),
         )?;
-        let publisher = TwoGenWalletPairPublisher::open(WalletPairOpenConfig {
+        let publisher = WalletPairPublisher::open(WalletPairOpenConfig {
             canonical_dir: &paths.canonical_dir,
             wallet_dir: &paths.wallet_dir,
             secondary_dirs: &paths.canonical_sec_dirs,
@@ -378,7 +378,7 @@ impl TrialStores {
 
     async fn publish(
         &mut self,
-        publisher: &Arc<TwoGenWalletPairPublisher>,
+        publisher: &Arc<WalletPairPublisher>,
         fence: CanonicalEventFence,
     ) -> Result<(u64, u64), BenchError> {
         let project = Instant::now();

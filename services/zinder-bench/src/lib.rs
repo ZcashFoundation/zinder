@@ -17,7 +17,7 @@ pub mod fixture;
 pub mod latency;
 pub mod live_tail_reuse;
 pub mod metrics_scrape;
-pub mod postgres_segmented;
+pub mod postgres;
 pub mod preparation_stages;
 pub mod range_streaming;
 pub mod recorder;

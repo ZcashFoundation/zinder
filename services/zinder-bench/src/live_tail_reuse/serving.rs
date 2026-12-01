@@ -6,10 +6,7 @@ use std::{
     net::SocketAddr,
     num::NonZeroU16,
     path::{Path, PathBuf},
-    sync::{
-        Arc, Weak,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Weak, atomic::AtomicBool},
     time::Duration,
 };
 
@@ -544,12 +541,11 @@ impl WalletQueryApi for SwappableWalletQuery {
 /// Bounded 4-generation `(canonical, wallet)` pair publisher matching production
 /// `WalletServingPairPublisher` (`SECONDARY_GENERATION_COUNT = 4`), backing
 /// `SwappableWalletQuery` with retained epoch-pin lookup.
-pub(crate) struct TwoGenWalletPairPublisher {
+pub(crate) struct WalletPairPublisher {
     query: SwappableWalletQuery,
     _can_resources: SharedSecondaryResources,
     _wal_resources: SharedSecondaryResources,
-    state: Mutex<TwoGenWalletPairState>,
-    invalidation_requested: AtomicBool,
+    state: Mutex<WalletPairState>,
 }
 
 struct StandbyPairHandles {
@@ -563,14 +559,14 @@ struct ActiveOrRetiredWalletHandles {
     pair_weak: Weak<WalletServingReadPair>,
 }
 
-struct TwoGenWalletPairState {
+struct WalletPairState {
     active: Option<ActiveOrRetiredWalletHandles>,
     standby: VecDeque<StandbyPairHandles>,
     retired: VecDeque<ActiveOrRetiredWalletHandles>,
     generation_seq: u64,
 }
 
-/// Directories and storage policy needed to open [`TwoGenWalletPairPublisher`].
+/// Directories and storage policy needed to open [`WalletPairPublisher`].
 #[derive(Clone, Copy)]
 pub(crate) struct WalletPairOpenConfig<'a> {
     pub(crate) canonical_dir: &'a Path,
@@ -581,7 +577,7 @@ pub(crate) struct WalletPairOpenConfig<'a> {
     pub(crate) budget: RocksDbResourceBudget,
 }
 
-impl TwoGenWalletPairPublisher {
+impl WalletPairPublisher {
     /// Opens 4 canonical and 4 wallet secondary generations on shared bounded caches.
     pub(crate) fn open(cfg: WalletPairOpenConfig<'_>) -> Result<Arc<Self>, BenchError> {
         if cfg.secondary_dirs.len() < WALLET_GENERATION_SLOTS
@@ -608,7 +604,7 @@ impl TwoGenWalletPairPublisher {
             query: SwappableWalletQuery::new(initial_query, initial_pair),
             _can_resources: can_resources,
             _wal_resources: wal_resources,
-            state: Mutex::new(TwoGenWalletPairState {
+            state: Mutex::new(WalletPairState {
                 active: Some(ActiveOrRetiredWalletHandles {
                     canonical: active_can,
                     wallet: active_wal,
@@ -618,7 +614,6 @@ impl TwoGenWalletPairPublisher {
                 retired: VecDeque::new(),
                 generation_seq: 1,
             }),
-            invalidation_requested: AtomicBool::new(false),
         }))
     }
 
@@ -644,13 +639,12 @@ impl TwoGenWalletPairPublisher {
         self: &Arc<Self>,
     ) -> Result<(u32, ChainEpoch, u64), BenchError> {
         let this = Arc::clone(self);
-        tokio::task::spawn_blocking(move || this.catch_up_blocking(false))
+        tokio::task::spawn_blocking(move || this.catch_up_blocking())
             .await
             .map_err(|err| BenchError::tip_replay(err.to_string()))?
     }
 
-    fn catch_up_blocking(&self, force_rotate: bool) -> Result<(u32, ChainEpoch, u64), BenchError> {
-        let should_force = force_rotate || self.invalidation_requested.load(Ordering::Acquire);
+    fn catch_up_blocking(&self) -> Result<(u32, ChainEpoch, u64), BenchError> {
         let mut standby = {
             let mut guard = self.state.lock();
             reclaim_wallet_retired(&mut guard);
@@ -659,11 +653,7 @@ impl TwoGenWalletPairPublisher {
             let Some(standby) = guard.standby.pop_front() else {
                 let seq = guard.generation_seq;
                 drop(guard);
-                return Ok((
-                    current_epoch.visible_tip_height.value(),
-                    current_epoch,
-                    if force_rotate { 0 } else { seq },
-                ));
+                return Ok((current_epoch.visible_tip_height.value(), current_epoch, seq));
             };
             drop(guard);
             standby
@@ -684,10 +674,10 @@ impl TwoGenWalletPairPublisher {
             return Ok((
                 current_epoch.visible_tip_height.value(),
                 current_epoch,
-                if force_rotate { 0 } else { current_seq },
+                current_seq,
             ));
         };
-        if !should_force && new_epoch.id == current_epoch.id {
+        if new_epoch.id == current_epoch.id {
             self.state.lock().standby.push_back(standby);
             return Ok((
                 current_epoch.visible_tip_height.value(),
@@ -702,7 +692,6 @@ impl TwoGenWalletPairPublisher {
                 current_epoch,
                 new_epoch,
                 current_seq,
-                force_rotate,
             },
         )
     }
@@ -728,11 +717,7 @@ impl TwoGenWalletPairPublisher {
                 return Ok((
                     meta.current_epoch.visible_tip_height.value(),
                     meta.current_epoch,
-                    if meta.force_rotate {
-                        0
-                    } else {
-                        meta.current_seq
-                    },
+                    meta.current_seq,
                 ));
             }
         };
@@ -740,13 +725,8 @@ impl TwoGenWalletPairPublisher {
         let next_query = WalletServingQuery::from_serving_pair_slot(WalletServingPairSlot::new(
             Arc::clone(&new_pair),
         ));
-        let max_retained = if meta.force_rotate {
-            0
-        } else {
-            MAX_RETAINED_WALLET_GENERATIONS
-        };
-        self.query.publish(next_query, new_pair, max_retained);
-        self.invalidation_requested.store(false, Ordering::Release);
+        self.query
+            .publish(next_query, new_pair, MAX_RETAINED_WALLET_GENERATIONS);
 
         let new_seq = {
             let mut guard = self.state.lock();
@@ -774,7 +754,6 @@ struct WalletPublishMeta {
     current_epoch: ChainEpoch,
     new_epoch: ChainEpoch,
     current_seq: u64,
-    force_rotate: bool,
 }
 
 struct OpenedWalletSlots {
@@ -866,7 +845,7 @@ fn converge_aligned_standby(
     Ok(None)
 }
 
-fn reclaim_wallet_retired(guard: &mut TwoGenWalletPairState) {
+fn reclaim_wallet_retired(guard: &mut WalletPairState) {
     let pending = guard.retired.len();
     for _ in 0..pending {
         let Some(retired) = guard.retired.pop_front() else {

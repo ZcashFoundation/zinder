@@ -60,9 +60,9 @@ range_streaming_definitions='
     );
 '
 
-validate_segmented_report() {
+validate_postgres_report() {
   local report_path="$1"
-  [[ -f "$report_path" ]] || fail "segmented report does not exist: $report_path"
+  [[ -f "$report_path" ]] || fail "report does not exist: $report_path"
   jq -e "$range_streaming_definitions"'
     def sum_or_null($left; $right):
       if $left == null or $right == null then null else $left + $right end;
@@ -135,11 +135,11 @@ validate_segmented_report() {
       if $readers == null then $observed == null
       else ($observed | type == "number") and $observed >= $readers end;
     .contract_identity == "benchmark-report"
-    and .measurement_kind == "postgres-segmented-storage"
+    and .measurement_kind == "postgres-storage"
     and .report_format_version == 6
-    and .storage_candidate.id == "postgres-segmented-storage"
+    and .storage_candidate.id == "postgres-storage"
     and .storage_candidate.canonical_engine == "postgres"
-    and .storage_candidate.topology == "postgres-segmented"
+    and .storage_candidate.topology == "postgres"
     and .fixture.contract_identity == "canonical-fixture"
     and .fixture.fixture_format_version == 1
     and (.fixture.canonical_block_facts_digest_evidence.sequence_digest_sha256 | lowercase_sha256)
@@ -503,11 +503,11 @@ validate_segmented_report() {
     and .adr0004_gate_evaluation.max_segment_bytes_respected == true
     and .adr0004_gate_evaluation.live_tail_bounded == true
     and .adr0004_gate_evaluation.concurrent_readers_zero_errors == true
-  ' "$report_path" >/dev/null || fail "postgres-segmented-storage report contract validation failed: $report_path"
+  ' "$report_path" >/dev/null || fail "postgres-storage report contract validation failed: $report_path"
   cat "$report_path"
 }
 
-# Checks one segmented campaign as a whole: every trial ran the same RocksDB
+# Checks one campaign as a whole: every trial ran the same RocksDB
 # baselines, PostgreSQL builds, and attach configurations from the same
 # fixtures, binary, images, settings, and resource envelopes, without
 # overlapping runs. The PostgreSQL client and database containers together
@@ -518,7 +518,7 @@ validate_segmented_report() {
 # between trials. Every attach run streams its build's range at its reader
 # count, and every reader count runs both directly and through the pooler.
 # Prints each ADR-0004 Decision 7 gate's values and verdict.
-segmented_campaign_program='
+campaign_program='
   def immutable_image:
     type == "string"
     and test("(^sha256:|@sha256:)[0-9A-Fa-f]{64}$")
@@ -913,11 +913,11 @@ segmented_campaign_program='
     } end
 '
 
-# The matrix a segmented campaign declares before it runs: the PostgreSQL
+# The matrix a campaign declares before it runs: the PostgreSQL
 # major versions, the reader counts every version runs directly and pooled,
 # the build corpus, the streaming start height, the commits each tip phase
 # needs, the mempool churn, the tip phase layout, and the minimum trials.
-segmented_matrix_program='
+matrix_program='
   def count: type == "number" and . == floor;
   def unique_counts: type == "array" and length > 0 and all(.[]; count and . >= 1) and (unique | length) == length;
   (keys | sort) == ([
@@ -937,29 +937,29 @@ segmented_matrix_program='
   and (.minimum_trials | count and . >= 3)
 '
 
-validate_segmented_campaign() {
+validate_campaign() {
   local ledger_input="$1" matrix_input="$2"
-  [[ -f "$ledger_input" ]] || fail "segmented ledger does not exist: $ledger_input"
-  [[ -f "$matrix_input" ]] || fail "segmented campaign matrix does not exist: $matrix_input"
-  jq -e "$segmented_matrix_program" "$matrix_input" >/dev/null 2>&1 \
-    || fail "segmented campaign matrix must declare postgres_majors, reader_counts, build_first_height, build_tip_height, streaming_start_height, commit_samples_per_phase (at least 100), mempool_churn_txs_per_block (at least 1), tip_phase_layout, and minimum_trials (at least 3): $matrix_input"
+  [[ -f "$ledger_input" ]] || fail "campaign ledger does not exist: $ledger_input"
+  [[ -f "$matrix_input" ]] || fail "campaign matrix does not exist: $matrix_input"
+  jq -e "$matrix_program" "$matrix_input" >/dev/null 2>&1 \
+    || fail "campaign matrix must declare postgres_majors, reader_counts, build_first_height, build_tip_height, streaming_start_height, commit_samples_per_phase (at least 100), mempool_churn_txs_per_block (at least 1), tip_phase_layout, and minimum_trials (at least 3): $matrix_input"
   local ledger_directory
   ledger_directory="$(CDPATH='' cd -- "$(dirname -- "$ledger_input")" && pwd)"
   local expected_header=$'trial_id\trole\treport'
   [[ "$(sed -n '1p' "$ledger_input")" == "$expected_header" ]] \
-    || fail "segmented ledger header must be: $expected_header"
+    || fail "campaign ledger header must be: $expected_header"
   local entries
   entries="$(mktemp)"
   local line_number=1 trial_id role report extra report_path
   while IFS=$'\t' read -r trial_id role report extra; do
     line_number=$((line_number + 1))
     [[ -z "$extra" && -n "$trial_id" && -n "$role" && -n "$report" ]] \
-      || fail "segmented ledger line $line_number must have exactly three nonempty columns"
+      || fail "campaign ledger line $line_number must have exactly three nonempty columns"
     [[ "$trial_id" =~ ^[[:alnum:]][[:alnum:]._-]*$ ]] \
-      || fail "segmented ledger line $line_number has an invalid trial ID"
+      || fail "campaign ledger line $line_number has an invalid trial ID"
     case "$role" in
       rocksdb-build | rocksdb-streaming | postgres-build | postgres-attach) ;;
-      *) fail "segmented ledger line $line_number has unknown role $role" ;;
+      *) fail "campaign ledger line $line_number has unknown role $role" ;;
     esac
     case "$report" in
       /*) report_path="$report" ;;
@@ -968,7 +968,7 @@ validate_segmented_campaign() {
     [[ -f "$report_path" ]] || fail "report does not exist: $report_path"
     report_path="$(realpath "$report_path")"
     case "$role" in
-      postgres-*) validate_segmented_report "$report_path" >/dev/null ;;
+      postgres-*) validate_postgres_report "$report_path" >/dev/null ;;
       rocksdb-build)
         "$lifecycle_validator" --fixture-fed "$report_path" >/dev/null \
           || fail "rocksdb-build report does not satisfy the fixture-fed lifecycle contract: $report_path"
@@ -983,15 +983,15 @@ validate_segmented_campaign() {
       '{trial_id: $trial_id, role: $role, path: $path, sha256: $sha256, report: .}' \
       "$report_path" >>"$entries" || fail "report is not JSON: $report_path"
   done < <(tail -n +2 "$ledger_input")
-  [[ -s "$entries" ]] || fail "segmented ledger has no reports"
+  [[ -s "$entries" ]] || fail "campaign ledger has no reports"
   local outcome
   outcome="$(jq -s --slurpfile matrix_file "$matrix_input" \
-    "$range_streaming_definitions \$matrix_file[0] as \$matrix | $segmented_campaign_program" "$entries")" \
-    || fail "could not evaluate the segmented ledger"
+    "$range_streaming_definitions \$matrix_file[0] as \$matrix | $campaign_program" "$entries")" \
+    || fail "could not evaluate the campaign ledger"
   rm -f "$entries"
   if jq -e 'has("errors")' <<<"$outcome" >/dev/null; then
     jq -r '.errors[]' <<<"$outcome" >&2
-    fail "segmented campaign ledger rejected: $ledger_input"
+    fail "campaign ledger rejected: $ledger_input"
   fi
   printf '%s\n' "$outcome"
 }
@@ -1004,20 +1004,20 @@ artifact_sha256() {
   fi
 }
 
-if [[ "$#" -eq 2 && "$1" == "--segmented-report" ]]; then
+if [[ "$#" -eq 2 && "$1" == "--report" ]]; then
   command -v jq >/dev/null 2>&1 || fail "jq is required"
-  validate_segmented_report "$2"
+  validate_postgres_report "$2"
   exit 0
 fi
 
-if [[ "$#" -ge 1 && "$1" == "--segmented-campaign" ]]; then
+if [[ "$#" -ge 1 && "$1" == "--campaign" ]]; then
   [[ "$#" -eq 4 && "$3" == "--matrix" ]] \
-    || fail "usage: $0 --segmented-campaign SEGMENTED_LEDGER.tsv --matrix SEGMENTED_MATRIX.json"
+    || fail "usage: $0 --campaign LEDGER.tsv --matrix MATRIX.json"
   command -v jq >/dev/null 2>&1 || fail "jq is required"
   command -v realpath >/dev/null 2>&1 || fail "realpath is required"
-  validate_segmented_campaign "$2" "$4"
+  validate_campaign "$2" "$4"
   exit 0
 fi
 
-echo >&2 "usage: $0 --segmented-report SEGMENTED_REPORT.json | $0 --segmented-campaign SEGMENTED_LEDGER.tsv --matrix SEGMENTED_MATRIX.json"
+echo >&2 "usage: $0 --report REPORT.json | $0 --campaign LEDGER.tsv --matrix MATRIX.json"
 exit 2

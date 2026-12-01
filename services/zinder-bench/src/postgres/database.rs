@@ -9,7 +9,7 @@ use tokio_postgres::{Client, NoTls};
 
 use crate::error::BenchError;
 
-use super::schema::POSTGRES_SEGMENTED_CANDIDATE_ID;
+use super::schema::POSTGRES_CANDIDATE_ID;
 
 const SERVER_SETTINGS_SQL: &str = r"
 SELECT
@@ -517,10 +517,10 @@ pub fn postgres_error(operation: &'static str, error: &tokio_postgres::Error) ->
     ))
 }
 
-/// Wraps an error string under [`POSTGRES_SEGMENTED_CANDIDATE_ID`].
+/// Wraps an error string under [`POSTGRES_CANDIDATE_ID`].
 #[must_use]
 pub fn candidate_error(reason: impl Into<String>) -> BenchError {
-    BenchError::canonical_replay_storage_candidate(POSTGRES_SEGMENTED_CANDIDATE_ID, reason)
+    BenchError::storage_candidate(POSTGRES_CANDIDATE_ID, reason)
 }
 
 /// Converts a 0-based byte range `(offset, len)` into PostgreSQL 1-based `INT4`
