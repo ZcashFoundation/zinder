@@ -375,6 +375,9 @@ where
         missing.push(dir.to_path_buf());
         cursor = dir.parent();
     }
+    let first_existing = cursor
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(Path::to_path_buf);
     missing.reverse();
     for dir in &missing {
         match fs::create_dir(dir) {
@@ -387,10 +390,14 @@ where
             sync_dir(parent)?;
         }
     }
-    if missing.is_empty() {
-        sync_dir(target)?;
-        if let Some(parent) = existing_sync_parent(target) {
-            sync_dir(parent)?;
+    if let Some(existing) = first_existing.as_deref() {
+        let mut ancestor = Some(existing);
+        while let Some(dir) = ancestor {
+            if dir.as_os_str().is_empty() || dir.parent().is_none() {
+                break;
+            }
+            sync_dir(dir)?;
+            ancestor = dir.parent();
         }
     }
     Ok(())
@@ -623,6 +630,34 @@ mod tests {
             sync_directory(path)
         })?;
         assert_eq!(reopened_synced, vec![shard, root]);
+        Ok(())
+    }
+
+    #[test]
+    fn retrying_nested_root_creation_syncs_preexisting_base_ancestor() -> Result<(), BenchError> {
+        let directory = tempfile::tempdir().map_err(|err| BenchError::io("tempdir", err))?;
+        let nested_root = directory.path().join("a/b/blobs");
+        let first_attempt = create_dir_all_durable_with_sync(&nested_root, |path| {
+            if path == directory.path() {
+                Err(BenchError::io(
+                    path,
+                    std::io::Error::other("injected base ancestor sync failure"),
+                ))
+            } else {
+                sync_directory(path)
+            }
+        });
+        assert!(first_attempt.is_err());
+        assert!(directory.path().join("a").is_dir());
+
+        let mut retry_synced = Vec::new();
+        create_dir_all_durable_with_sync(&nested_root, |path| {
+            retry_synced.push(path.to_path_buf());
+            sync_directory(path)
+        })?;
+        assert!(retry_synced.contains(&nested_root));
+        assert!(retry_synced.contains(&directory.path().join("a")));
+        assert!(retry_synced.contains(&directory.path().to_path_buf()));
         Ok(())
     }
 }

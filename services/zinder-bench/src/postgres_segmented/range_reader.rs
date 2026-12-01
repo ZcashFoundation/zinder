@@ -12,7 +12,9 @@ use std::sync::Arc;
 use tokio_postgres::types::Type;
 use tokio_postgres::{Client, IsolationLevel, Transaction};
 use zinder_core::wire::decode_internal_block_hash;
-use zinder_core::{BlockHash, BlockHeight, BlockHeightRange, BlockId, Network};
+use zinder_core::{
+    BlockHash, BlockHeight, BlockHeightRange, BlockId, CompactBlockArtifact, Network,
+};
 use zinder_store::{
     BlockSupplementRecord, ByteRange, HeightOrder, SettledShieldedSegmentIndex,
     SettledSupplementSegmentIndex, ShieldedFetchedSlab, ShieldedIndexSlice,
@@ -28,8 +30,8 @@ use super::database::{
     PostgresConnection, candidate_error, connect_postgres, i64_to_u32, postgres_error, u32_to_i64,
 };
 use super::reader::{
-    SEGMENT_DESCRIPTOR_COLUMNS, SEGMENT_HEADER_LEN, SegmentRowDescriptor, parse_segment_descriptor,
-    read_segment_slice,
+    SEGMENT_DESCRIPTOR_COLUMNS, SEGMENT_HEADER_LEN, SegmentCatalogRow, SegmentRowDescriptor,
+    parse_segment_catalog_row, read_segment_slice,
 };
 use super::schema::validate_schema_name;
 use super::segment_blob_store::SegmentBlobStore;
@@ -48,7 +50,14 @@ struct ChunkReadContext<'a> {
     schema: &'a str,
     network: Network,
     segment_span_blocks: u32,
-    store: &'a dyn SegmentBlobStore,
+    store: &'a Arc<dyn SegmentBlobStore>,
+}
+
+struct SettledSectionWork {
+    shielded_desc: SegmentRowDescriptor,
+    supplement_desc: SegmentRowDescriptor,
+    end_block: BlockId,
+    section: BlockHeightRange,
 }
 
 struct CoalescedSlice {
@@ -93,7 +102,7 @@ impl RangeChunkReader for PostgresRangeChunkReader {
             schema: &self.schema_name,
             network: self.network,
             segment_span_blocks: self.segment_span_blocks,
-            store: self.segment_blob_store.as_ref(),
+            store: &self.segment_blob_store,
         };
         read_chunk_in_snapshot(&mut self.connection.client, context, range).await
     }
@@ -160,9 +169,8 @@ async fn read_settled_range(
         ));
     }
     let end_hashes = segment_end_hashes(txn, context.schema, &shielded).await?;
-    let header_bytes = u64::try_from(SEGMENT_HEADER_LEN.saturating_mul(2)).unwrap_or(u64::MAX);
-    for (shielded_desc, supplement_desc) in shielded.iter().zip(&supplements) {
-        chunk.fetched_bytes = chunk.fetched_bytes.saturating_add(header_bytes);
+    let mut work = Vec::with_capacity(shielded.len());
+    for (shielded_desc, supplement_desc) in shielded.into_iter().zip(supplements) {
         if (shielded_desc.start_height, shielded_desc.end_height)
             != (supplement_desc.start_height, supplement_desc.end_height)
         {
@@ -179,9 +187,48 @@ async fn read_settled_range(
             range.start.max(shielded_desc.start_height),
             range.end.min(shielded_desc.end_height),
         );
-        let payloads = read_shielded_payloads(context, (shielded_desc, end_block), section, chunk)?;
-        let records =
-            read_supplement_records(context, (supplement_desc, end_block), section, chunk)?;
+        work.push(SettledSectionWork {
+            shielded_desc,
+            supplement_desc,
+            end_block,
+            section,
+        });
+    }
+    let store = Arc::clone(context.store);
+    let network = context.network;
+    let (blocks, fetched_bytes) =
+        tokio::task::spawn_blocking(move || decode_settled_sections(store.as_ref(), network, work))
+            .await
+            .map_err(|err| candidate_error(format!("settled blob reader task failed: {err}")))??;
+    chunk.fetched_bytes = chunk.fetched_bytes.saturating_add(fetched_bytes);
+    chunk.blocks.extend(blocks);
+    Ok(())
+}
+
+fn decode_settled_sections(
+    store: &dyn SegmentBlobStore,
+    network: Network,
+    sections: Vec<SettledSectionWork>,
+) -> Result<(Vec<CompactBlockArtifact>, u64), BenchError> {
+    let header_bytes = u64::try_from(SEGMENT_HEADER_LEN.saturating_mul(2)).unwrap_or(u64::MAX);
+    let mut fetched_bytes = 0_u64;
+    let mut blocks = Vec::new();
+    for entry in sections {
+        fetched_bytes = fetched_bytes.saturating_add(header_bytes);
+        let payloads = read_shielded_payloads(
+            store,
+            network,
+            (&entry.shielded_desc, entry.end_block),
+            entry.section,
+            &mut fetched_bytes,
+        )?;
+        let records = read_supplement_records(
+            store,
+            network,
+            (&entry.supplement_desc, entry.end_block),
+            entry.section,
+            &mut fetched_bytes,
+        )?;
         if payloads.len() != records.len() {
             return Err(candidate_error(
                 "shielded and supplement block counts differ for a streamed section",
@@ -191,10 +238,10 @@ async fn read_settled_range(
             let block = reconstruct_compact_block_artifact(payload, record).map_err(|err| {
                 candidate_error(format!("streamed compact block reconstruction: {err}"))
             })?;
-            chunk.blocks.push(block);
+            blocks.push(block);
         }
     }
-    Ok(())
+    Ok((blocks, fetched_bytes))
 }
 
 async fn segment_descriptors(
@@ -234,9 +281,19 @@ ORDER BY start_height ASC
         )
         .await
         .map_err(|err| postgres_error("listing settled segments for a streamed chunk", &err))?;
-    rows.iter()
-        .map(|row| parse_segment_descriptor(row, context.store))
-        .collect()
+    let catalog_rows = rows
+        .iter()
+        .map(parse_segment_catalog_row)
+        .collect::<Result<Vec<SegmentCatalogRow>, BenchError>>()?;
+    let store = Arc::clone(context.store);
+    tokio::task::spawn_blocking(move || {
+        catalog_rows
+            .into_iter()
+            .map(|row| row.load_descriptor(store.as_ref()))
+            .collect()
+    })
+    .await
+    .map_err(|err| candidate_error(format!("segment descriptor reader task failed: {err}")))?
 }
 
 async fn segment_end_hashes(
@@ -266,13 +323,14 @@ async fn segment_end_hashes(
 }
 
 fn read_shielded_payloads(
-    context: ChunkReadContext<'_>,
+    store: &dyn SegmentBlobStore,
+    network: Network,
     (desc, end_block): (&SegmentRowDescriptor, BlockId),
     section: BlockHeightRange,
-    chunk: &mut RangeChunk,
+    fetched_bytes: &mut u64,
 ) -> Result<Vec<Vec<u8>>, BenchError> {
     let expected = ShieldedSegmentIdentity {
-        network: context.network,
+        network,
         artifact_schema_version: desc.artifact_schema_version,
         start_height: desc.start_height,
         end_block,
@@ -286,7 +344,7 @@ fn read_shielded_payloads(
     let index_range = header
         .index_and_trailer_range()
         .map_err(|err| candidate_error(format!("streamed shielded index range: {err}")))?;
-    let index_bytes = fetch_counted(context.store, desc, index_range, chunk)?;
+    let index_bytes = fetch_counted(store, desc, index_range, fetched_bytes)?;
     let index = SettledShieldedSegmentIndex::decode_index(
         &desc.header_bytes,
         &index_bytes,
@@ -307,7 +365,7 @@ fn read_shielded_payloads(
     let verified_index_bytes = match plan.needed_index_byte_range() {
         Some(range) => Some((
             range.offset,
-            fetch_counted(context.store, desc, range, chunk)?,
+            fetch_counted(store, desc, range, fetched_bytes)?,
         )),
         None => None,
     };
@@ -323,7 +381,7 @@ fn read_shielded_payloads(
         .iter()
         .filter_map(zinder_store::ShieldedReadStep::slab_byte_range)
         .collect();
-    let slabs = fetch_coalesced(context.store, desc, &slab_ranges, chunk)?;
+    let slabs = fetch_coalesced(store, desc, &slab_ranges, fetched_bytes)?;
     let mut payloads = Vec::with_capacity(plan.block_count());
     for step in plan.steps() {
         let slab = step
@@ -344,13 +402,14 @@ fn read_shielded_payloads(
 }
 
 fn read_supplement_records(
-    context: ChunkReadContext<'_>,
+    store: &dyn SegmentBlobStore,
+    network: Network,
     (desc, end_block): (&SegmentRowDescriptor, BlockId),
     section: BlockHeightRange,
-    chunk: &mut RangeChunk,
+    fetched_bytes: &mut u64,
 ) -> Result<Vec<BlockSupplementRecord>, BenchError> {
     let expected = SupplementSegmentIdentity {
-        network: context.network,
+        network,
         artifact_schema_version: desc.artifact_schema_version,
         start_height: desc.start_height,
         end_block,
@@ -364,7 +423,7 @@ fn read_supplement_records(
     let index_range = header
         .indexes_and_trailer_range()
         .map_err(|err| candidate_error(format!("streamed supplement index range: {err}")))?;
-    let index_bytes = fetch_counted(context.store, desc, index_range, chunk)?;
+    let index_bytes = fetch_counted(store, desc, index_range, fetched_bytes)?;
     let index = SettledSupplementSegmentIndex::decode_index(
         &desc.header_bytes,
         &index_bytes,
@@ -377,7 +436,7 @@ fn read_supplement_records(
         .plan_block_range(section.start, section.end)
         .map_err(|err| candidate_error(format!("streamed supplement plan: {err}")))?;
     let rows_range = plan.row_index_range();
-    let rows_bytes = fetch_counted(context.store, desc, rows_range, chunk)?;
+    let rows_bytes = fetch_counted(store, desc, rows_range, fetched_bytes)?;
     let verified_rows = index
         .authenticate_row_index_slice(SupplementRowIndexSlice::new(rows_range.offset, &rows_bytes))
         .map_err(|err| candidate_error(format!("streamed supplement rows: {err}")))?;
@@ -386,7 +445,7 @@ fn read_supplement_records(
         .iter()
         .map(zinder_store::SupplementChunkReadStep::compressed_range)
         .collect();
-    let compressed = fetch_coalesced(context.store, desc, &chunk_ranges, chunk)?;
+    let compressed = fetch_coalesced(store, desc, &chunk_ranges, fetched_bytes)?;
     let mut records = Vec::new();
     for step in plan.chunks() {
         let bytes = compressed.slice(step.compressed_range())?;
@@ -432,12 +491,10 @@ fn fetch_counted(
     store: &dyn SegmentBlobStore,
     desc: &SegmentRowDescriptor,
     range: ByteRange,
-    chunk: &mut RangeChunk,
+    fetched_bytes: &mut u64,
 ) -> Result<Vec<u8>, BenchError> {
     let bytes = read_segment_slice(store, desc, range)?;
-    chunk.fetched_bytes = chunk
-        .fetched_bytes
-        .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+    *fetched_bytes = fetched_bytes.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
     Ok(bytes)
 }
 
@@ -445,7 +502,7 @@ fn fetch_coalesced(
     store: &dyn SegmentBlobStore,
     desc: &SegmentRowDescriptor,
     ranges: &[ByteRange],
-    chunk: &mut RangeChunk,
+    fetched_bytes: &mut u64,
 ) -> Result<CoalescedSlice, BenchError> {
     let Some(first_offset) = ranges.iter().map(|range| range.offset).min() else {
         return Ok(CoalescedSlice {
@@ -468,7 +525,12 @@ fn fetch_coalesced(
             bytes: Vec::new(),
         });
     }
-    let bytes = fetch_counted(store, desc, ByteRange::new(first_offset, span), chunk)?;
+    let bytes = fetch_counted(
+        store,
+        desc,
+        ByteRange::new(first_offset, span),
+        fetched_bytes,
+    )?;
     Ok(CoalescedSlice {
         offset: first_offset,
         bytes,

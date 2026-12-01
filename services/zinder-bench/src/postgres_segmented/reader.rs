@@ -198,6 +198,47 @@ pub struct PersistedValidationSummary {
     pub raw_blocks_verified: u64,
 }
 
+pub(super) struct SegmentCatalogRow {
+    pub(super) start_height: BlockHeight,
+    pub(super) end_height: BlockHeight,
+    pub(super) artifact_schema_version: u16,
+    pub(super) segment_sha256: [u8; 32],
+    pub(super) index_sha256: [u8; 32],
+    pub(super) content_sha256: SegmentBlobKey,
+    pub(super) segment_byte_len: u64,
+}
+
+impl SegmentCatalogRow {
+    pub(super) fn load_descriptor(
+        self,
+        store: &dyn SegmentBlobStore,
+    ) -> Result<SegmentRowDescriptor, BenchError> {
+        let header_slice = store.read_range(
+            self.content_sha256,
+            self.segment_byte_len,
+            0,
+            SEGMENT_HEADER_LEN,
+        )?;
+        let header_bytes: [u8; SEGMENT_HEADER_LEN] =
+            header_slice.as_slice().try_into().map_err(|_| {
+                candidate_error(format!(
+                    "segment header must be {SEGMENT_HEADER_LEN} bytes, found {}",
+                    header_slice.len()
+                ))
+            })?;
+        Ok(SegmentRowDescriptor {
+            start_height: self.start_height,
+            end_height: self.end_height,
+            artifact_schema_version: self.artifact_schema_version,
+            segment_sha256: self.segment_sha256,
+            index_sha256: self.index_sha256,
+            content_sha256: self.content_sha256,
+            segment_byte_len: self.segment_byte_len,
+            header_bytes,
+        })
+    }
+}
+
 pub(super) struct SegmentRowDescriptor {
     pub(super) start_height: BlockHeight,
     pub(super) end_height: BlockHeight,
@@ -994,12 +1035,11 @@ pub(super) fn read_segment_slice(
     )
 }
 
-/// Parses a [`SEGMENT_DESCRIPTOR_COLUMNS`] row and reads the segment header
-/// from the blob the row pins.
-pub(super) fn parse_segment_descriptor(
+/// Parses the SQL metadata columns of [`SEGMENT_DESCRIPTOR_COLUMNS`] without
+/// performing filesystem I/O.
+pub(super) fn parse_segment_catalog_row(
     row: &tokio_postgres::Row,
-    store: &dyn SegmentBlobStore,
-) -> Result<SegmentRowDescriptor, BenchError> {
+) -> Result<SegmentCatalogRow, BenchError> {
     let start_h = BlockHeight::new(i64_to_u32(row.get(0), "start_height")?);
     let end_h = BlockHeight::new(i64_to_u32(row.get(1), "end_height")?);
     let schema_ver = u16::try_from(i32_to_u32(row.get(2), "artifact_schema_version")?)
@@ -1009,15 +1049,7 @@ pub(super) fn parse_segment_descriptor(
     let segment_byte_len = i64_to_u64(row.get(5), "segment_byte_len")?;
     let content_sha256 =
         SegmentBlobKey::from_sha256(slice_to_32_bytes(row.get(6), "content_sha256")?);
-    let header_slice = store.read_range(content_sha256, segment_byte_len, 0, SEGMENT_HEADER_LEN)?;
-    let header_bytes: [u8; SEGMENT_HEADER_LEN] =
-        header_slice.as_slice().try_into().map_err(|_| {
-            candidate_error(format!(
-                "segment header must be {SEGMENT_HEADER_LEN} bytes, found {}",
-                header_slice.len()
-            ))
-        })?;
-    Ok(SegmentRowDescriptor {
+    Ok(SegmentCatalogRow {
         start_height: start_h,
         end_height: end_h,
         artifact_schema_version: schema_ver,
@@ -1025,8 +1057,16 @@ pub(super) fn parse_segment_descriptor(
         index_sha256,
         content_sha256,
         segment_byte_len,
-        header_bytes,
     })
+}
+
+/// Parses a [`SEGMENT_DESCRIPTOR_COLUMNS`] row and reads the segment header
+/// from the blob the row pins.
+pub(super) fn parse_segment_descriptor(
+    row: &tokio_postgres::Row,
+    store: &dyn SegmentBlobStore,
+) -> Result<SegmentRowDescriptor, BenchError> {
+    parse_segment_catalog_row(row)?.load_descriptor(store)
 }
 
 /// Validates persisted metadata, bounded live tail, settled segments (`ZSHRNG02`,

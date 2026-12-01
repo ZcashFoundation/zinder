@@ -243,10 +243,6 @@ async fn attach_session_components(
         build.tip.height,
     )?;
 
-    let vacuum_wait_duration =
-        wait_for_cluster_vacuums(&writer_conn.client, VACUUM_WAIT_LIMIT).await?;
-    claim_build(&writer_conn.client, schema, &build).await?;
-    let writer_epoch = acquire_next_writer_term(&writer_conn.client, schema).await?;
     let prepare_state = attached_prepare_state(
         config,
         activations,
@@ -255,6 +251,11 @@ async fn attach_session_components(
         (&state, &persisted_subtree_roots, &mut initial_tail),
     )?
     .with_manifest_subtree_roots(new_subtree_roots);
+
+    let vacuum_wait_duration =
+        wait_for_cluster_vacuums(&writer_conn.client, VACUUM_WAIT_LIMIT).await?;
+    claim_build(&writer_conn.client, schema, &build).await?;
+    let writer_epoch = acquire_next_writer_term(&writer_conn.client, schema).await?;
     let wal_after_attach = measure_wal_lsn(&writer_conn.client).await?;
 
     let evidence = AttachedBuildEvidence {
@@ -834,7 +835,14 @@ fn attached_prepare_state(
         build_tip: None,
         every_block_from: build.tip.height.next(),
     };
-    Ok(prepare_state.with_checkpoint_policy(policy))
+    let run_start_height = build
+        .tip
+        .height
+        .next()
+        .unwrap_or(BlockHeight::new(u32::MAX));
+    Ok(prepare_state
+        .with_checkpoint_policy(policy)
+        .with_run_start_height(run_start_height))
 }
 
 fn verify_live_tail_span_bounds(

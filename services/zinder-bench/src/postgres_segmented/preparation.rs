@@ -255,6 +255,7 @@ pub struct StreamingPrepareState {
     pub full_blocks: bool,
     /// First chain height of the build.
     pub first_height: BlockHeight,
+    run_start_height: BlockHeight,
     /// Streaming sequence digest builder updated per connected block.
     pub sequence_builder: CanonicalBlockFactsSequenceDigestBuilder,
     /// Sequence digest over only the blocks this state prepared; it differs
@@ -294,6 +295,7 @@ impl StreamingPrepareState {
             activations,
             full_blocks,
             first_height,
+            run_start_height: first_height,
             sequence_builder: CanonicalBlockFactsSequenceDigestBuilder::new(
                 CanonicalBlockFactsSequenceDigestVersion::CURRENT,
             ),
@@ -331,6 +333,15 @@ impl StreamingPrepareState {
     #[must_use]
     pub const fn with_preexisting_subtree_root_count(mut self, count: u64) -> Self {
         self.total_subtree_root_count = count;
+        self
+    }
+
+    /// Sets the first height belonging to this run's `run_sequence_builder`
+    /// and `derived_subtree_roots`, so replayed rolled-back build blocks below
+    /// it only update full-chain state.
+    #[must_use]
+    pub const fn with_run_start_height(mut self, run_start_height: BlockHeight) -> Self {
+        self.run_start_height = run_start_height;
         self
     }
 
@@ -435,6 +446,7 @@ impl StreamingPrepareState {
             activations,
             full_blocks,
             first_height,
+            run_start_height: first_height,
             sequence_builder: CanonicalBlockFactsSequenceDigestBuilder::resume_from_prefix(prefix),
             run_sequence_builder: CanonicalBlockFactsSequenceDigestBuilder::new(
                 CanonicalBlockFactsSequenceDigestVersion::CURRENT,
@@ -718,9 +730,6 @@ impl StreamingPrepareState {
         self.sequence_builder
             .try_append(outcome.facts_digest)
             .map_err(|err| candidate_error(format!("sequence builder append: {err}")))?;
-        self.run_sequence_builder
-            .try_append(outcome.facts_digest)
-            .map_err(|err| candidate_error(format!("run sequence builder append: {err}")))?;
         self.total_tx_count = self
             .total_tx_count
             .saturating_add(u64::try_from(outcome.prepared.facts.transactions.len()).unwrap_or(0));
@@ -728,14 +737,19 @@ impl StreamingPrepareState {
             self.total_checkpoint_count = self.total_checkpoint_count.saturating_add(1);
         }
         self.total_subtree_root_count = self.total_subtree_root_count.saturating_add(added_roots);
-        self.derived_subtree_roots.extend(outcome.completed_roots);
         let meta = (
             outcome.prepared.height,
             outcome.prepared.block_hash,
             outcome.prepared.previous_block_hash,
         );
-        if self.first_block_meta.is_none() {
-            self.first_block_meta = Some(meta);
+        if outcome.prepared.height >= self.run_start_height {
+            self.run_sequence_builder
+                .try_append(outcome.facts_digest)
+                .map_err(|err| candidate_error(format!("run sequence builder append: {err}")))?;
+            self.derived_subtree_roots.extend(outcome.completed_roots);
+            if self.first_block_meta.is_none() {
+                self.first_block_meta = Some(meta);
+            }
         }
         self.last_block_meta = Some(meta);
         Ok(outcome.prepared)

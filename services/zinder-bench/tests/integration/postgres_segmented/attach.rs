@@ -899,7 +899,7 @@ async fn attach_rolls_back_inherited_live_tail_and_replays_cleanly() -> Result<(
     replay_and_validate_attached_rollback(
         &database_url,
         schema,
-        fixtures.chain.path(),
+        &fixtures,
         &mut tip_state,
         (attached, blob_store.as_ref()),
     )
@@ -909,15 +909,16 @@ async fn attach_rolls_back_inherited_live_tail_and_replays_cleanly() -> Result<(
 async fn replay_and_validate_attached_rollback(
     database_url: &str,
     schema: &str,
-    chain_fixture: &Path,
+    fixtures: &AttachFixtures,
     tip_state: &mut TipFollowState,
     (mut attached, blob_store): (
         zinder_bench::postgres_segmented::attach::AttachedTipSession,
         &dyn zinder_bench::postgres_segmented::segment_blob_store::SegmentBlobStore,
     ),
 ) -> Result<()> {
-    let chain_manifest = FixtureManifest::read(chain_fixture)?;
-    let chain_source = FixtureNodeSource::open(chain_fixture, &chain_manifest)?;
+    let chain_manifest = FixtureManifest::read(fixtures.chain.path())?;
+    let tip_manifest = FixtureManifest::read(fixtures.tip.path())?;
+    let chain_source = FixtureNodeSource::open(fixtures.chain.path(), &chain_manifest)?;
     let mut target = TipAdvanceTarget {
         source: &chain_source,
         prepare_state: &mut attached.prepare_state,
@@ -939,6 +940,19 @@ async fn replay_and_validate_attached_rollback(
                 .as_bytes()
         ),
         expected_seq
+    );
+    assert_eq!(
+        hex::encode(
+            attached
+                .prepare_state
+                .run_sequence_builder
+                .clone()
+                .finish()
+                .as_bytes()
+        ),
+        tip_manifest
+            .canonical_block_facts_digest_evidence
+            .sequence_digest_sha256
     );
     mark_schema_completed(&attached.writer_conn.client, schema, &expected_seq).await?;
     close_postgres(attached.writer_conn).await?;
@@ -969,5 +983,77 @@ async fn replay_and_validate_attached_rollback(
     let reader_conn = connect_postgres(database_url, "fresh attach rollback reader").await?;
     validate_persisted_state_read_only(&reader_conn.client, &expectations, blob_store).await?;
     close_postgres(reader_conn).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh disposable PostgreSQL database"]
+async fn attach_failure_before_claim_preserves_completed_build_for_retry() -> Result<()> {
+    let database_url = std::env::var(DATABASE_URL_ENV)
+        .map_err(|_| eyre!("set {DATABASE_URL_ENV} to a fresh disposable database"))?;
+    let fixtures = write_attach_fixtures().await?;
+    let logs = tempdir()?;
+    let schema = "zinder_bench_seg_attach_claim_retry";
+
+    let build_cfg = segmented_config(
+        fixtures.build.path(),
+        &database_url,
+        schema,
+        &logs.path().join("build.phases.jsonl"),
+    );
+    let _ = run_postgres_segmented_benchmark(build_cfg).await?;
+    mark_build_report_validated(&database_url, schema).await?;
+
+    let conn = connect_postgres(&database_url, "corrupt and restore attach anchor").await?;
+    let original_anchor: String = conn
+        .client
+        .query_one(
+            &format!("SELECT live_tail_base_anchor_json FROM {schema}.schema_meta WHERE singleton"),
+            &[],
+        )
+        .await?
+        .get(0);
+    conn.client
+        .execute(
+            &format!(
+                "UPDATE {schema}.schema_meta SET live_tail_base_anchor_json = '{{invalid' WHERE singleton"
+            ),
+            &[],
+        )
+        .await?;
+
+    let mut attach_cfg = attach_config(
+        &fixtures,
+        &database_url,
+        schema,
+        &logs.path().join("attach.phases.jsonl"),
+    );
+    attach_cfg.range_streaming = None;
+    assert!(attach_writer_session(&attach_cfg).await.is_err());
+
+    let row = conn
+        .client
+        .query_one(
+            &format!(
+                "SELECT completed, build_report_validated FROM {schema}.schema_meta WHERE singleton"
+            ),
+            &[],
+        )
+        .await?;
+    assert!(row.get::<_, bool>(0));
+    assert!(row.get::<_, bool>(1));
+
+    conn.client
+        .execute(
+            &format!(
+                "UPDATE {schema}.schema_meta SET live_tail_base_anchor_json = $1 WHERE singleton"
+            ),
+            &[&original_anchor],
+        )
+        .await?;
+    close_postgres(conn).await?;
+
+    let attached = attach_writer_session(&attach_cfg).await?;
+    close_postgres(attached.writer_conn).await?;
     Ok(())
 }
