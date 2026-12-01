@@ -375,7 +375,11 @@ async fn serve_explorer(
         |server| {
             server
                 .with_tls(explorer_config.tls.clone())
-                .with_browser_transport(&explorer_config.browser_origins, SERVICE_NAME)
+                .with_grpc_web_transport(
+                    explorer_config.grpc_web,
+                    &explorer_config.cors_origins,
+                    SERVICE_NAME,
+                )
         },
     )?;
     let ops_handle = spawn_ops_endpoint_for(

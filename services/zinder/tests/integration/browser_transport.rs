@@ -489,23 +489,20 @@ impl WalletFixture {
         response_compression: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<(NativeListener, JoinHandle<Result<(), QueryConfigError>>)> {
-        let browser_origins = browser_enabled.then(|| {
-            (
-                "ZINDER_QUERY__BROWSER_ORIGINS".to_owned(),
-                ALLOWED_ORIGIN.to_owned(),
-            )
-        });
+        let (name, setting) = if browser_enabled {
+            ("ZINDER_QUERY__CORS_ORIGINS", ALLOWED_ORIGIN)
+        } else {
+            ("ZINDER_QUERY__GRPC_WEB", "false")
+        };
+        let browser_transport = std::iter::once((name.to_owned(), setting.to_owned()));
         let response_compression = response_compression.map(|encodings| {
             (
                 "ZINDER_QUERY__RESPONSE_COMPRESSION".to_owned(),
                 encodings.to_owned(),
             )
         });
-        self.start_with_env(
-            browser_origins.into_iter().chain(response_compression),
-            cancel,
-        )
-        .await
+        self.start_with_env(browser_transport.chain(response_compression), cancel)
+            .await
     }
 
     async fn start_with_env(
@@ -678,9 +675,9 @@ async fn explorer_query_serves_authenticated_browser_calls_when_configured() -> 
         std::fs::write(
             &config_file,
             if browser_enabled {
-                format!("[explorer]\nbrowser_origins = [\"{ALLOWED_ORIGIN}\"]\n")
+                format!("[explorer]\ncors_origins = [\"{ALLOWED_ORIGIN}\"]\n")
             } else {
-                String::new()
+                "[explorer]\ngrpc_web = false\n".to_owned()
             },
         )?;
         let incoming = TcpListener::bind("127.0.0.1:0").await?;

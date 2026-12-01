@@ -9,6 +9,10 @@ pub const DEFAULT_DATA_DIR: &str = "/var/lib/zinder";
 /// Default canonical store directory for ingest, Explorer, and the projector.
 pub const DEFAULT_CANONICAL_PATH: &str = "/var/lib/zinder/canonical";
 
+/// Default for `query.grpc_web`, `compat.grpc_web`, and `explorer.grpc_web`:
+/// public gRPC listeners accept gRPC-Web framing unless an operator opts out.
+pub const DEFAULT_GRPC_WEB: bool = true;
+
 /// Default operational endpoint listen address per service.
 ///
 /// Binds to `127.0.0.1` so the safe default works on bare metal without

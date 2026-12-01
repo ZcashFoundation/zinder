@@ -57,7 +57,8 @@ fn print_config_renders_resolved_toml_to_stdout() -> eyre::Result<()> {
     assert!(stdout.contains("name = \"zcash-regtest\""), "{stdout}");
     assert!(stdout.contains("[compat]"), "{stdout}");
     assert!(stdout.contains("serving = \"wallet\""), "{stdout}");
-    assert!(stdout.contains("browser_origins = []"), "{stdout}");
+    assert!(stdout.contains("grpc_web = true"), "{stdout}");
+    assert!(stdout.contains("cors_origins = []"), "{stdout}");
     assert!(stdout.contains("reorg_window_blocks = 100"), "{stdout}");
     assert!(
         stdout.contains("pair_convergence_attempts = 12"),
@@ -127,7 +128,7 @@ fn compact_blocks_print_config_omits_wallet_configuration() -> eyre::Result<()> 
 }
 
 #[test]
-fn browser_origins_read_the_file_and_honor_environment_overrides() -> eyre::Result<()> {
+fn cors_origins_read_the_file_and_honor_environment_overrides() -> eyre::Result<()> {
     let temporary = tempdir()?;
     let config_path = temporary.path().join("compat.toml");
     let config = compact_blocks_config_toml(
@@ -136,9 +137,7 @@ fn browser_origins_read_the_file_and_honor_environment_overrides() -> eyre::Resu
     )?;
     fs::write(
         &config_path,
-        format!(
-            "{config}browser_origins = [\"https://wallet.example\", \"http://localhost:5173\"]\n"
-        ),
+        format!("{config}cors_origins = [\"https://wallet.example\", \"http://localhost:5173\"]\n"),
     )?;
     let expected_file: &[&str] = &["https://wallet.example", "http://localhost:5173"];
     for (environment, expected) in [
@@ -159,13 +158,13 @@ fn browser_origins_read_the_file_and_honor_environment_overrides() -> eyre::Resu
             .args(["--print-config", "--config"])
             .arg(&config_path);
         if let Some(environment) = environment {
-            command.env("ZINDER_COMPAT__BROWSER_ORIGINS", environment);
+            command.env("ZINDER_COMPAT__CORS_ORIGINS", environment);
         }
         let output = command.output()?;
         assert!(output.status.success(), "{output:?}");
         let printed: toml::Table = toml::from_str(&String::from_utf8(output.stdout)?)?;
         assert_eq!(
-            printed["compat"]["browser_origins"],
+            printed["compat"]["cors_origins"],
             toml::Value::try_from(expected)?
         );
     }
@@ -173,7 +172,7 @@ fn browser_origins_read_the_file_and_honor_environment_overrides() -> eyre::Resu
 }
 
 #[test]
-fn browser_origins_reject_invalid_or_ambiguous_configuration_without_echoing_credentials()
+fn cors_origins_reject_invalid_or_ambiguous_configuration_without_echoing_credentials()
 -> eyre::Result<()> {
     let temporary = tempdir()?;
     let config_path = temporary.path().join("compat.toml");
@@ -201,11 +200,11 @@ fn browser_origins_reject_invalid_or_ambiguous_configuration_without_echoing_cre
         let output = zinder_compat_command()
             .args(["--print-config", "--config"])
             .arg(&config_path)
-            .env("ZINDER_COMPAT__BROWSER_ORIGINS", invalid)
+            .env("ZINDER_COMPAT__CORS_ORIGINS", invalid)
             .output()?;
         assert!(!output.status.success(), "{output:?}");
         let stderr = String::from_utf8(output.stderr)?;
-        assert!(stderr.contains("compat.browser_origins"), "{stderr}");
+        assert!(stderr.contains("compat.cors_origins"), "{stderr}");
         assert!(!stderr.contains("private-password"), "{stderr}");
     }
     Ok(())

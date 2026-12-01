@@ -33,7 +33,8 @@ The Explorer reads these settings. [Configuration](../reference/configuration.md
 | `explorer.listen_addr` | The `ExplorerQuery` listener. Default `127.0.0.1:9068`. A public address needs `security.allow_public_bind = true`. |
 | `explorer.wallet_query_endpoint` | The `zinder-query` gRPC endpoint. Without it, every method that composes wallet reads is unadvertised and fails with `DEPENDENCY_NOT_CONFIGURED`. |
 | `explorer.bearer_token_path` | Optional. When set, every request must carry `authorization: Bearer <token>`. `explorer.bearer_token` sets the token inline instead. |
-| `explorer.tls`, `explorer.browser_origins`, `explorer.response_compression`, `explorer.trust_proxy_client_address` | Optional. TLS on the listener, gRPC-Web for browser origins, response compression, and the proxy client-address header. Each is off by default and described in [Configuration](../reference/configuration.md). |
+| `explorer.grpc_web`, `explorer.cors_origins` | Optional. gRPC-Web framing, on by default, and the browser origins granted CORS access, none by default. See [Browser access](../reference/configuration.md#browser-access). |
+| `explorer.tls`, `explorer.response_compression`, `explorer.trust_proxy_client_address` | Optional. TLS on the listener, response compression, and the proxy client-address header. Each is off by default and described in [Configuration](../reference/configuration.md). |
 | `[node]` | Optional. Used only to report the node's tip in freshness. The Explorer ignores `[node_fallbacks.N]`. |
 
 ## What it needs

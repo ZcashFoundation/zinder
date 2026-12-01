@@ -8,13 +8,14 @@ use std::{
 use thiserror::Error;
 use zinder_core::Network;
 use zinder_runtime::{
-    BearerToken, BearerTokenError, BrowserOrigins, ClientAddressSource, ConfigError, ConfigLoader,
+    BearerToken, BearerTokenError, ClientAddressSource, ConfigError, ConfigLoader, CorsOrigins,
     DEFAULT_ALLOW_PUBLIC_BIND, ExplorerSection, NetworkSection, OpsSection, OpsServerError,
     PublicGrpcTls, RedactedUrl, ResolvedSecondaryStorage, ResponseCompression, RuntimeService,
     SecretInput, SecuritySection, StorageSection, Toggle, ZinderConfig, derive_canonical_path,
     derive_explorer_secondary_path, guard_optional_serving_bind, guard_public_grpc_bind,
     parse_socket_addr, resolve_allow_public_bind, resolve_ops_listen_addr,
-    resolve_optional_bearer_token, resolve_secondary_storage, section_defaults::DEFAULT_DATA_DIR,
+    resolve_optional_bearer_token, resolve_secondary_storage,
+    section_defaults::{DEFAULT_DATA_DIR, DEFAULT_GRPC_WEB},
     validate_optional_data_dir, validate_optional_path,
 };
 use zinder_source::NodeTarget;
@@ -32,8 +33,10 @@ pub struct ExplorerConfig {
     pub listen_addr: SocketAddr,
     /// Validated TLS identity for the public gRPC listener.
     pub tls: Option<PublicGrpcTls>,
-    /// Browser origins permitted to use gRPC-Web. An empty list disables it.
-    pub browser_origins: BrowserOrigins,
+    /// Whether the listener accepts gRPC-Web framing.
+    pub grpc_web: bool,
+    /// Browser origins granted CORS access to gRPC-Web.
+    pub cors_origins: CorsOrigins,
     /// Response encodings the gRPC listener may send. Disabled by default.
     pub response_compression: ResponseCompression,
     /// Operational HTTP endpoint address, or `None` when disabled.
@@ -181,7 +184,8 @@ pub fn explorer_config_toml(config: &ExplorerConfig) -> Result<String, ExplorerC
         explorer: ExplorerSection {
             listen_addr: Some(config.listen_addr.to_string()),
             tls: config.tls.as_ref().map(PublicGrpcTls::identity_section),
-            browser_origins: config.browser_origins.clone(),
+            grpc_web: Some(config.grpc_web),
+            cors_origins: config.cors_origins.clone(),
             response_compression: config.response_compression,
             bearer_token_path: config.bearer_token_path.clone(),
             bearer_token: (config.bearer_token.is_some() && config.bearer_token_path.is_none())
@@ -231,14 +235,7 @@ pub fn resolve_explorer_config_from_raw(
         raw.explorer.bearer_token_path.take(),
         "explorer.bearer_token_path",
     )?;
-    if raw.explorer.browser_origins.allows_any_origin()
-        && (bearer_token_path.is_some() || raw.explorer.bearer_token.is_some())
-    {
-        return Err(ConfigError::invalid(
-            "explorer.browser_origins requires specific origins when an Explorer bearer token is configured",
-        )
-        .into());
-    }
+    reject_wildcard_cors_with_bearer_token(&raw.explorer, bearer_token_path.as_deref())?;
     let bearer_token = resolve_optional_bearer_token(
         bearer_token_path.as_deref(),
         raw.explorer
@@ -276,7 +273,8 @@ pub fn resolve_explorer_config_from_raw(
         storage,
         listen_addr,
         tls,
-        browser_origins: raw.explorer.browser_origins,
+        grpc_web: raw.explorer.grpc_web.unwrap_or(DEFAULT_GRPC_WEB),
+        cors_origins: raw.explorer.cors_origins,
         response_compression: raw.explorer.response_compression,
         ops_listen_addr,
         observability: raw.observability,
@@ -287,6 +285,20 @@ pub fn resolve_explorer_config_from_raw(
         wallet_query_endpoint,
         node,
     })
+}
+
+fn reject_wildcard_cors_with_bearer_token(
+    explorer: &ExplorerSection,
+    bearer_token_path: Option<&Path>,
+) -> Result<(), ConfigError> {
+    if explorer.cors_origins.allows_any_origin()
+        && (bearer_token_path.is_some() || explorer.bearer_token.is_some())
+    {
+        return Err(ConfigError::invalid(
+            "explorer.cors_origins requires specific origins when an Explorer bearer token is configured",
+        ));
+    }
+    Ok(())
 }
 
 fn resolve_listener_tls(

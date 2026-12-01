@@ -84,7 +84,7 @@ fn print_config_accepts_explorer_bearer_token_path() -> eyre::Result<()> {
 }
 
 #[test]
-fn browser_transport_rejects_wildcard_with_inline_or_file_bearer_auth() -> eyre::Result<()> {
+fn cors_origins_reject_wildcard_with_inline_or_file_bearer_auth() -> eyre::Result<()> {
     let storage = tempdir()?;
     let config_path = storage.path().join("explorer.toml");
     let token_path = storage.path().join("explorer.token");
@@ -93,7 +93,7 @@ fn browser_transport_rejects_wildcard_with_inline_or_file_bearer_auth() -> eyre:
     for origin in ["*", "https://explorer.example"] {
         fs::write(
             &config_path,
-            format!("[explorer]\nbrowser_origins = [\"{origin}\"]\n"),
+            format!("[explorer]\ncors_origins = [\"{origin}\"]\n"),
         )?;
         for (name, configured_token) in [
             ("ZINDER_EXPLORER__BEARER_TOKEN", token),
@@ -112,7 +112,7 @@ fn browser_transport_rejects_wildcard_with_inline_or_file_bearer_auth() -> eyre:
             if origin == "*" {
                 assert!(!output.status.success(), "{stdout}");
                 assert!(
-                    stderr.contains("explorer.browser_origins requires specific origins"),
+                    stderr.contains("explorer.cors_origins requires specific origins"),
                     "{stderr}"
                 );
             } else {

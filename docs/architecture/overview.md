@@ -41,7 +41,7 @@ Inside those presets, Zinder separates storage writes from reads cleanly. A depl
 | `zinder-explorer` | Serves `ExplorerQuery` for block explorers | Nothing | Canonical secondary store, optional materialized-view store, optional `WalletQuery`, optional `[node]` for tip observation | `explorer` (or standalone) |
 | `zinder-compat-cipherscan` | Serves Cipherscan-compatible REST and WebSocket endpoints | Nothing | `ExplorerQuery` and `WalletQuery` | `explorer` (or standalone) |
 
-`zinder-query`, `zinder-compat-lightwalletd`, and `zinder-explorer` also serve gRPC-Web for configured [browser origins](../reference/configuration.md#browser-origins).
+`zinder-query`, `zinder-compat-lightwalletd`, and `zinder-explorer` also serve gRPC-Web on the same listener, with CORS for configured [browser origins](../reference/configuration.md#browser-access).
 
 The three stores hold different things:
 

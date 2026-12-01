@@ -16,20 +16,23 @@ use zinder_proto::wire::CHAIN_EVENT_FAMILY_HEADER;
 
 use crate::PublicGrpcServer;
 
-/// Validated browser origins for one public listener.
+/// The health service a load balancer or browser can call over gRPC-Web.
+const HEALTH_SERVICE_NAME: &str = tonic_health::pb::health_server::SERVICE_NAME;
+
+/// Validated CORS origins for one public listener's gRPC-Web transport.
 ///
 /// Accepts a TOML array or a comma-separated environment variable. An empty
-/// list disables gRPC-Web. A lone wildcard permits any origin without
-/// credentialed CORS.
+/// list grants no browser origin, so only originless gRPC-Web clients reach
+/// the listener. A lone wildcard permits any origin without credentialed CORS.
 #[derive(Clone, Debug, Default)]
-pub struct BrowserOrigins(Arc<[HeaderValue]>);
+pub struct CorsOrigins(Arc<[HeaderValue]>);
 
-impl<'de> Deserialize<'de> for BrowserOrigins {
+impl<'de> Deserialize<'de> for CorsOrigins {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         #[serde(
             untagged,
-            expecting = "an array of browser origins or a comma-separated list"
+            expecting = "an array of CORS origins or a comma-separated list"
         )]
         enum Origins {
             List(Vec<String>),
@@ -43,7 +46,7 @@ impl<'de> Deserialize<'de> for BrowserOrigins {
                     let candidate = origin.trim();
                     if candidate.is_empty() {
                         return Err(D::Error::custom(
-                            "browser_origins must not contain empty elements",
+                            "cors_origins must not contain empty elements",
                         ));
                     }
                     trimmed.push(candidate.to_owned());
@@ -54,7 +57,7 @@ impl<'de> Deserialize<'de> for BrowserOrigins {
                 let trimmed = raw.trim();
                 if trimmed.is_empty() {
                     return Err(D::Error::custom(
-                        "empty value is not allowed; omit the setting, use \"none\", or use [] to disable",
+                        "empty value is not allowed; omit the setting, use \"none\", or use [] to grant no origin",
                     ));
                 }
                 if trimmed == crate::DISABLED_SENTINEL {
@@ -66,7 +69,7 @@ impl<'de> Deserialize<'de> for BrowserOrigins {
                         .collect();
                     if parts.iter().any(String::is_empty) {
                         return Err(D::Error::custom(
-                            "browser_origins must not contain empty elements",
+                            "cors_origins must not contain empty elements",
                         ));
                     }
                     parts
@@ -109,7 +112,7 @@ impl<'de> Deserialize<'de> for BrowserOrigins {
     }
 }
 
-impl Serialize for BrowserOrigins {
+impl Serialize for CorsOrigins {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_seq(
             self.0
@@ -119,16 +122,16 @@ impl Serialize for BrowserOrigins {
     }
 }
 
-impl PartialEq for BrowserOrigins {
+impl PartialEq for CorsOrigins {
     fn eq(&self, other: &Self) -> bool {
         self.0.as_ref() == other.0.as_ref()
     }
 }
 
-impl Eq for BrowserOrigins {}
+impl Eq for CorsOrigins {}
 
-impl BrowserOrigins {
-    /// Returns whether browser gRPC-Web transport is disabled (no permitted origins).
+impl CorsOrigins {
+    /// Returns whether the list grants no browser origin.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
@@ -139,55 +142,61 @@ impl BrowserOrigins {
     pub fn allows_any_origin(&self) -> bool {
         matches!(self.0.as_ref(), [origin] if origin == "*")
     }
+}
 
-    /// Builds the HTTP adapter for the named application RPC service.
-    ///
-    /// Add this outside middleware that consumes native gRPC bodies.
-    /// Use [`PublicGrpcServer::with_browser_transport`] to configure a listener.
-    #[must_use]
-    pub fn transport_layer<S>(
-        &self,
-        service_name: &'static str,
-    ) -> impl Layer<
-        S,
-        Service: Service<
-            Request<Body>,
-            Response = Response<Body>,
-            Error = S::Error,
-            Future: Send + 'static,
-        > + Clone
-                     + Send
-                     + 'static,
+/// Builds the HTTP adapter that admits gRPC-Web for `service_name` and
+/// `grpc.health.v1.Health` when `grpc_web` is set, and applies `cors_origins`
+/// to browser requests.
+///
+/// Add this outside middleware that consumes native gRPC bodies.
+/// Use [`PublicGrpcServer::with_grpc_web_transport`] to configure a listener.
+#[must_use]
+pub fn grpc_web_transport_layer<S>(
+    grpc_web: bool,
+    cors_origins: &CorsOrigins,
+    service_name: &'static str,
+) -> impl Layer<
+    S,
+    Service: Service<
+        Request<Body>,
+        Response = Response<Body>,
+        Error = S::Error,
+        Future: Send + 'static,
     > + Clone
-    + use<S>
-    where
-        S: Service<Request<Body>, Response = Response<Body>> + Clone + Send + 'static,
-        S::Future: Send + 'static,
-    {
-        let enabled = !self.0.is_empty();
-        ServiceBuilder::new()
-            .layer(ValidateRequestHeaderLayer::custom(BrowserRequestPolicy {
-                service_name,
-                origins: self.clone(),
-            }))
-            .option_layer(enabled.then(|| browser_cors(&self.0)))
-            .option_layer(enabled.then(GrpcWebLayer::new))
-            .into_inner()
-    }
+                 + Send
+                 + 'static,
+> + Clone
++ use<S>
+where
+    S: Service<Request<Body>, Response = Response<Body>> + Clone + Send + 'static,
+    S::Future: Send + 'static,
+{
+    let cors = grpc_web && !cors_origins.is_empty();
+    ServiceBuilder::new()
+        .layer(ValidateRequestHeaderLayer::custom(GrpcWebRequestPolicy {
+            grpc_web,
+            service_name,
+            cors_origins: cors_origins.clone(),
+        }))
+        .option_layer(cors.then(|| browser_cors(&cors_origins.0)))
+        .option_layer(grpc_web.then(GrpcWebLayer::new))
+        .into_inner()
 }
 
 impl<L, T> PublicGrpcServer<L, T> {
-    /// Enables gRPC-Web on `service_name` when browser origins are configured.
+    /// Accepts gRPC-Web for `service_name` and `grpc.health.v1.Health` when
+    /// `grpc_web` is set, and grants browser access to `cors_origins`.
     ///
     /// Native gRPC, health, and reflection remain available over HTTP/2.
     #[must_use]
     #[allow(
         clippy::type_complexity,
-        reason = "the return type preserves the existing Tower layers while adding the browser adapter"
+        reason = "the return type preserves the existing Tower layers while adding the gRPC-Web adapter"
     )]
-    pub fn with_browser_transport<S>(
+    pub fn with_grpc_web_transport<S>(
         self,
-        origins: &BrowserOrigins,
+        grpc_web: bool,
+        cors_origins: &CorsOrigins,
         service_name: &'static str,
     ) -> PublicGrpcServer<
         L,
@@ -211,12 +220,16 @@ impl<L, T> PublicGrpcServer<L, T> {
         S: Service<Request<Body>, Response = Response<Body>> + Clone + Send + 'static,
         S::Future: Send + 'static,
     {
-        self.accept_http1(!origins.0.is_empty())
-            .transport_layer(origins.transport_layer(service_name))
+        self.accept_http1(grpc_web)
+            .transport_layer(grpc_web_transport_layer(
+                grpc_web,
+                cors_origins,
+                service_name,
+            ))
     }
 }
 
-/// Reports whether the browser transport admitted this request as gRPC-Web,
+/// Reports whether the gRPC-Web transport admitted this request,
 /// including after the translator rewrites its content type.
 #[must_use]
 pub fn is_grpc_web_request(request: &Request<Body>) -> bool {
@@ -256,12 +269,13 @@ fn browser_cors(origins: &[HeaderValue]) -> CorsLayer {
 }
 
 #[derive(Clone)]
-struct BrowserRequestPolicy {
+struct GrpcWebRequestPolicy {
+    grpc_web: bool,
     service_name: &'static str,
-    origins: BrowserOrigins,
+    cors_origins: CorsOrigins,
 }
 
-impl ValidateRequest<Body> for BrowserRequestPolicy {
+impl ValidateRequest<Body> for GrpcWebRequestPolicy {
     type ResponseBody = Body;
 
     fn validate(&mut self, request: &mut Request<Body>) -> Result<(), Response<Body>> {
@@ -277,7 +291,7 @@ impl ValidateRequest<Body> for BrowserRequestPolicy {
         {
             return Ok(());
         }
-        if self.origins.0.is_empty() {
+        if !self.grpc_web {
             return Err(rejection(StatusCode::UNSUPPORTED_MEDIA_TYPE));
         }
         if request
@@ -285,7 +299,9 @@ impl ValidateRequest<Body> for BrowserRequestPolicy {
             .path()
             .strip_prefix('/')
             .and_then(|path| path.split_once('/'))
-            .is_none_or(|(service_name, _)| service_name != self.service_name)
+            .is_none_or(|(service_name, _)| {
+                service_name != self.service_name && service_name != HEALTH_SERVICE_NAME
+            })
         {
             return Err(rejection(StatusCode::NOT_FOUND));
         }
@@ -295,7 +311,7 @@ impl ValidateRequest<Body> for BrowserRequestPolicy {
         let allowed = origins.next().map_or_else(
             || request.method() != Method::OPTIONS,
             |origin| {
-                self.origins
+                self.cors_origins
                     .0
                     .iter()
                     .any(|allowed| allowed == "*" || allowed == origin)
@@ -344,19 +360,38 @@ mod tests {
 
     use super::*;
 
+    const ALLOWED_ORIGIN: &str = "https://wallet.example";
+    const GRPC_WEB_PROTO: &str = "application/grpc-web+proto";
+
+    fn cors_origins(origins: &[&str]) -> eyre::Result<CorsOrigins> {
+        let list = origins
+            .iter()
+            .map(|origin| toml::Value::String((*origin).to_owned()))
+            .collect();
+        Ok(toml::Value::Array(list).try_into()?)
+    }
+
+    fn transport(
+        grpc_web: bool,
+        origins: &CorsOrigins,
+    ) -> impl Service<Request<Body>, Response = Response<Body>, Error = Infallible> + Clone + use<>
+    {
+        grpc_web_transport_layer(grpc_web, origins, "wallet.Query").layer(service_fn(
+            |_: Request<Body>| async { Ok::<_, Infallible>(Response::new(Body::empty())) },
+        ))
+    }
+
+    fn grpc_web_post(path: &str) -> http::request::Builder {
+        Request::post(path).header(header::CONTENT_TYPE, GRPC_WEB_PROTO)
+    }
+
     #[tokio::test]
     async fn wildcard_grants_cors_without_credentials() -> eyre::Result<()> {
-        let origins: BrowserOrigins = toml::Value::String("*".to_owned()).try_into()?;
-        let service =
-            origins
-                .transport_layer("wallet.Query")
-                .layer(service_fn(|_: Request<Body>| async {
-                    Ok::<_, Infallible>(Response::new(Body::empty()))
-                }));
+        let service = transport(true, &cors_origins(&["*"])?);
         let preflight = Request::builder()
             .method(Method::OPTIONS)
             .uri("/wallet.Query/ServerInfo")
-            .header(header::ORIGIN, "https://wallet.example")
+            .header(header::ORIGIN, ALLOWED_ORIGIN)
             .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
             .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "authorization")
             .body(Body::empty())?;
@@ -365,9 +400,8 @@ mod tests {
         let headers = response.headers();
         assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
         assert!(!headers.contains_key(header::ACCESS_CONTROL_ALLOW_CREDENTIALS));
-        let post = Request::post("/wallet.Query/ServerInfo")
-            .header(header::ORIGIN, "https://wallet.example")
-            .header(header::CONTENT_TYPE, "application/grpc-web+proto")
+        let post = grpc_web_post("/wallet.Query/ServerInfo")
+            .header(header::ORIGIN, ALLOWED_ORIGIN)
             .body(Body::empty())?;
         let response = service.oneshot(post).await?;
         assert_eq!(response.status(), StatusCode::OK);
@@ -380,16 +414,125 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn default_listener_admits_originless_grpc_web_and_health() -> eyre::Result<()> {
+        let service = transport(
+            crate::section_defaults::DEFAULT_GRPC_WEB,
+            &CorsOrigins::default(),
+        );
+        for path in ["/wallet.Query/ServerInfo", "/grpc.health.v1.Health/Check"] {
+            let response = service
+                .clone()
+                .oneshot(grpc_web_post(path).body(Body::empty())?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert!(
+                !response
+                    .headers()
+                    .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+                "{path}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reflection_and_other_services_are_not_found_over_grpc_web() -> eyre::Result<()> {
+        let service = transport(true, &cors_origins(&["*"])?);
+        for path in [
+            "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo",
+            "/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo",
+            "/wallet.Other/ServerInfo",
+        ] {
+            let response = service
+                .clone()
+                .oneshot(grpc_web_post(path).body(Body::empty())?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unpermitted_browser_requests_are_forbidden_and_vary_by_origin() -> eyre::Result<()> {
+        let path = "/wallet.Query/ServerInfo";
+        for origins in [cors_origins(&[])?, cors_origins(&[ALLOWED_ORIGIN])?] {
+            let service = transport(true, &origins);
+            let requests = [
+                grpc_web_post(path)
+                    .header(header::ORIGIN, "https://attacker.example")
+                    .body(Body::empty())?,
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri(path)
+                    .header(header::ORIGIN, "https://attacker.example")
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                    .body(Body::empty())?,
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri(path)
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                    .body(Body::empty())?,
+                grpc_web_post(path)
+                    .header(header::ORIGIN, ALLOWED_ORIGIN)
+                    .header(header::ORIGIN, ALLOWED_ORIGIN)
+                    .body(Body::empty())?,
+            ];
+            for request in requests {
+                let summary = format!("{} {:?}", request.method(), request.headers());
+                let response = service.clone().oneshot(request).await?;
+                assert_eq!(response.status(), StatusCode::FORBIDDEN, "{summary}");
+                assert_eq!(response.headers()[header::VARY], "origin", "{summary}");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn permitted_origin_is_granted_cors() -> eyre::Result<()> {
+        let service = transport(true, &cors_origins(&[ALLOWED_ORIGIN])?);
+        let request = grpc_web_post("/wallet.Query/ServerInfo")
+            .header(header::ORIGIN, ALLOWED_ORIGIN)
+            .body(Body::empty())?;
+        let response = service.oneshot(request).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            ALLOWED_ORIGIN
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn disabled_grpc_web_rejects_grpc_web_framing() -> eyre::Result<()> {
+        for origins in [CorsOrigins::default(), cors_origins(&[ALLOWED_ORIGIN])?] {
+            let service = transport(false, &origins);
+            for path in ["/wallet.Query/ServerInfo", "/grpc.health.v1.Health/Check"] {
+                let request = grpc_web_post(path)
+                    .header(header::ORIGIN, ALLOWED_ORIGIN)
+                    .body(Body::empty())?;
+                let response = service.clone().oneshot(request).await?;
+                assert_eq!(
+                    response.status(),
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "{path}"
+                );
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn only_native_http2_requests_reach_reflection() -> eyre::Result<()> {
-        let mut policy = BrowserRequestPolicy {
+        let mut policy = GrpcWebRequestPolicy {
+            grpc_web: true,
             service_name: "wallet.Query",
-            origins: toml::Value::String("*".to_owned()).try_into()?,
+            cors_origins: cors_origins(&["*"])?,
         };
         for (version, content_type, admitted) in [
             (Version::HTTP_2, "application/grpc", true),
             (Version::HTTP_11, "application/grpc", false),
-            (Version::HTTP_2, "application/grpc-web+proto", false),
+            (Version::HTTP_2, GRPC_WEB_PROTO, false),
         ] {
             for reflection_version in ["v1", "v1alpha"] {
                 let mut request = Request::post(format!(

@@ -920,15 +920,26 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
                       `127.0.0.1:9102`.",
     },
     EnvVarDoc {
-        name: "ZINDER_QUERY__BROWSER_ORIGINS",
-        toml_path: "query.browser_origins",
+        name: "ZINDER_QUERY__GRPC_WEB",
+        toml_path: "query.grpc_web",
         used_by: &["zinder-query"],
         requirement: Requirement::Optional,
         sensitive: false,
-        description: "Enables gRPC-Web on the WalletQuery listener for the configured origins. Use \
-                      comma-separated HTTP or HTTPS origins in the environment, or an array in \
-                      TOML. Omit or set to `\"none\"` (or `[]` in TOML) to disable browser access \
-                      (the default); empty environment values are rejected. See [Browser origins](#browser-origins).",
+        description: "Whether the WalletQuery listener accepts gRPC-Web over HTTP/1.1 and HTTP/2 for \
+                      its own service and `grpc.health.v1.Health`. Defaults to `true`; set \
+                      `false` to serve native HTTP/2 gRPC only. See [Browser access](#browser-access).",
+    },
+    EnvVarDoc {
+        name: "ZINDER_QUERY__CORS_ORIGINS",
+        toml_path: "query.cors_origins",
+        used_by: &["zinder-query"],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "Browser origins granted CORS access to gRPC-Web on the WalletQuery listener. \
+                      Use comma-separated HTTP or HTTPS origins in the environment, or an array in \
+                      TOML, or `*` alone for every origin. Omit or set to `\"none\"` (or `[]` in \
+                      TOML) to grant no origin (the default); empty environment values are \
+                      rejected. See [Browser access](#browser-access).",
     },
     EnvVarDoc {
         name: "ZINDER_QUERY__RESPONSE_COMPRESSION",
@@ -1086,15 +1097,26 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
                       `127.0.0.1:9067`.",
     },
     EnvVarDoc {
-        name: "ZINDER_COMPAT__BROWSER_ORIGINS",
-        toml_path: "compat.browser_origins",
+        name: "ZINDER_COMPAT__GRPC_WEB",
+        toml_path: "compat.grpc_web",
         used_by: &["zinder-compat-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
-        description: "Enables gRPC-Web for the listed browser origins. Use comma-separated HTTP \
-                      or HTTPS origins in the environment, or an array in TOML. Omit or set to \
-                      `\"none\"` (or `[]` in TOML) to disable browser access (the default); empty \
-                      environment values are rejected. Use `*` alone to allow every origin.",
+        description: "Whether the CompactTxStreamer listener accepts gRPC-Web over HTTP/1.1 and HTTP/2 for \
+                      its own service and `grpc.health.v1.Health`. Defaults to `true`; set \
+                      `false` to serve native HTTP/2 gRPC only. See [Browser access](#browser-access).",
+    },
+    EnvVarDoc {
+        name: "ZINDER_COMPAT__CORS_ORIGINS",
+        toml_path: "compat.cors_origins",
+        used_by: &["zinder-compat-lightwalletd"],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "Browser origins granted CORS access to gRPC-Web on the CompactTxStreamer listener. \
+                      Use comma-separated HTTP or HTTPS origins in the environment, or an array in \
+                      TOML, or `*` alone for every origin. Omit or set to `\"none\"` (or `[]` in \
+                      TOML) to grant no origin (the default); empty environment values are \
+                      rejected. See [Browser access](#browser-access).",
     },
     EnvVarDoc {
         name: "ZINDER_COMPAT__RESPONSE_COMPRESSION",
@@ -1953,15 +1975,26 @@ const TAIL_DOCS: &[EnvVarDoc] = &[
         description: "Listen address for the ExplorerQuery gRPC endpoint. Defaults to 127.0.0.1:9068.",
     },
     EnvVarDoc {
-        name: "ZINDER_EXPLORER__BROWSER_ORIGINS",
-        toml_path: "explorer.browser_origins",
+        name: "ZINDER_EXPLORER__GRPC_WEB",
+        toml_path: "explorer.grpc_web",
         used_by: &["zinder-explorer"],
         requirement: Requirement::Optional,
         sensitive: false,
-        description: "Enables gRPC-Web on the ExplorerQuery listener for the configured origins. \
+        description: "Whether the ExplorerQuery listener accepts gRPC-Web over HTTP/1.1 and HTTP/2 for \
+                      its own service and `grpc.health.v1.Health`. Defaults to `true`; set \
+                      `false` to serve native HTTP/2 gRPC only. See [Browser access](#browser-access).",
+    },
+    EnvVarDoc {
+        name: "ZINDER_EXPLORER__CORS_ORIGINS",
+        toml_path: "explorer.cors_origins",
+        used_by: &["zinder-explorer"],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "Browser origins granted CORS access to gRPC-Web on the ExplorerQuery listener. \
                       Use comma-separated HTTP or HTTPS origins in the environment, or an array in \
-                      TOML. Omit or set to `\"none\"` (or `[]` in TOML) to disable browser access \
-                      (the default); empty environment values are rejected. See [Browser origins](#browser-origins).",
+                      TOML, or `*` alone for every origin. Omit or set to `\"none\"` (or `[]` in \
+                      TOML) to grant no origin (the default); empty environment values are \
+                      rejected. See [Browser access](#browser-access).",
     },
     EnvVarDoc {
         name: "ZINDER_EXPLORER__RESPONSE_COMPRESSION",
@@ -2271,7 +2304,8 @@ mod tests {
             query_specific,
             [
                 "ZINDER_QUERY__LISTEN_ADDR",
-                "ZINDER_QUERY__BROWSER_ORIGINS",
+                "ZINDER_QUERY__GRPC_WEB",
+                "ZINDER_QUERY__CORS_ORIGINS",
                 "ZINDER_QUERY__RESPONSE_COMPRESSION",
                 "ZINDER_QUERY__REORG_WINDOW_BLOCKS",
                 "ZINDER_QUERY__PAIR_CONVERGENCE_ATTEMPTS",
@@ -2304,7 +2338,8 @@ mod tests {
             compat_specific,
             [
                 "ZINDER_COMPAT__LISTEN_ADDR",
-                "ZINDER_COMPAT__BROWSER_ORIGINS",
+                "ZINDER_COMPAT__GRPC_WEB",
+                "ZINDER_COMPAT__CORS_ORIGINS",
                 "ZINDER_COMPAT__RESPONSE_COMPRESSION",
                 "ZINDER_COMPAT__SERVING",
                 "ZINDER_COMPAT__REORG_WINDOW_BLOCKS",

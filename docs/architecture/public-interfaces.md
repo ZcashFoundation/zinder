@@ -147,10 +147,12 @@ those layers do after readiness and before the response starts. A layer that
 needs to reserve response time can look up `GrpcRequestDeadline` in the
 request extensions and call `expires_at()`. Register
 the shared gRPC-Web and CORS policy with
-`PublicGrpcServer::with_browser_transport`. It translates requests before
+`PublicGrpcServer::with_grpc_web_transport`, passing the listener's
+`grpc_web` flag and `CorsOrigins`. It translates requests before
 the receive limits inspect their frames and formats deadline responses for
-browser clients. The configured application RPC service can accept gRPC-Web.
-Health and reflection use native HTTP/2 gRPC.
+browser clients. When `grpc_web` is set, the configured application RPC
+service and `grpc.health.v1.Health` accept gRPC-Web. Reflection uses native
+HTTP/2 gRPC only.
 
 On a listener reserved for an allowlisted TCP proxy, pass the resolved
 `GrpcProxyProtocol` to `PublicGrpcServer::with_proxy_protocol` and use

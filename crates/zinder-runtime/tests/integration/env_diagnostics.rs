@@ -604,3 +604,46 @@ fn unrelated_unknown_storage_key_gets_no_rename_hint() -> Result<()> {
     assert!(!error.to_string().contains("renamed to"), "{error}");
     Ok(())
 }
+
+#[test]
+fn removed_browser_origins_name_grpc_web_and_cors_origins() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    for section in ["query", "compat", "explorer"] {
+        let upper = section.to_ascii_uppercase();
+        let path = dir.path().join("removed.toml");
+        std::fs::write(
+            &path,
+            format!("[{section}]\nbrowser_origins = [\"https://wallet.example\"]\n"),
+        )?;
+        let toml_error = ConfigLoader::new()
+            .with_file(Some(path))
+            .load::<ZinderConfig>();
+        let env_error = ConfigLoader::new()
+            .with_zinder_env_from_map([(
+                format!("ZINDER_{upper}__BROWSER_ORIGINS"),
+                "https://wallet.example".to_owned(),
+            )])?
+            .load::<ZinderConfig>();
+        let (Err(toml_error), Err(env_error)) = (toml_error, env_error) else {
+            return Err(eyre!("expected `{section}.browser_origins` to be rejected"));
+        };
+        assert!(
+            matches!(env_error, ConfigError::RejectedEnvVar { .. }),
+            "{env_error:?}"
+        );
+        for rendered in [toml_error.to_string(), env_error.to_string()] {
+            assert!(
+                rendered.contains("unknown field `browser_origins`"),
+                "strict rejection must stay:\n{rendered}",
+            );
+            assert!(
+                rendered.contains(&format!(
+                    "replaced by `{section}.grpc_web` and `{section}.cors_origins`"
+                )) && rendered.contains(&format!("`ZINDER_{upper}__GRPC_WEB`"))
+                    && rendered.contains(&format!("`ZINDER_{upper}__CORS_ORIGINS`")),
+                "error must name both replacement keys and variables:\n{rendered}",
+            );
+        }
+    }
+    Ok(())
+}

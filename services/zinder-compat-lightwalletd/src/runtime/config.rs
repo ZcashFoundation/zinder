@@ -15,8 +15,8 @@ use zinder_query::{
 };
 pub use zinder_runtime::CompatServing;
 use zinder_runtime::{
-    BearerToken, BearerTokenError, BrowserOrigins, ClientAddressSource, CompatSection, ConfigError,
-    ConfigLoader, DEFAULT_ALLOW_PUBLIC_BIND, DeploymentProfile, DeploymentSection,
+    BearerToken, BearerTokenError, ClientAddressSource, CompatSection, ConfigError, ConfigLoader,
+    CorsOrigins, DEFAULT_ALLOW_PUBLIC_BIND, DeploymentProfile, DeploymentSection,
     GrpcProxyProtocol, IngestControlSection, NetworkSection, OpsSection, PublicGrpcTls,
     RangeAdmissionPolicy, RedactedCidrs, ResolvedCanonicalSecondaryStorage,
     ResolvedIngestControlReader, ResponseCompression, RuntimeService, SecuritySection,
@@ -65,8 +65,10 @@ pub struct LightwalletdConfig {
     pub listen_addr: SocketAddr,
     /// Validated TLS identity for the public gRPC listener.
     pub tls: Option<PublicGrpcTls>,
-    /// Allowed browser CORS origins for gRPC-Web, or empty to disable HTTP/1.1 browser transport.
-    pub browser_origins: BrowserOrigins,
+    /// Whether the listener accepts gRPC-Web framing.
+    pub grpc_web: bool,
+    /// Browser origins granted CORS access to gRPC-Web.
+    pub cors_origins: CorsOrigins,
     /// Response encodings the gRPC listener may send. Disabled by default.
     pub response_compression: ResponseCompression,
     /// Operational HTTP endpoint address, or `None` when disabled.
@@ -350,7 +352,8 @@ fn build_compat_section(config: &LightwalletdConfig) -> CompatSection {
     CompatSection {
         listen_addr: Some(config.listen_addr.to_string()),
         tls: config.tls.as_ref().map(PublicGrpcTls::identity_section),
-        browser_origins: config.browser_origins.clone(),
+        grpc_web: Some(config.grpc_web),
+        cors_origins: config.cors_origins.clone(),
         response_compression: config.response_compression,
         reorg_window_blocks: Some(config.canonical_reorg_policy.reorg_window_blocks()),
         pair_convergence_attempts: Some(config.pair_convergence_attempts.get()),
@@ -513,7 +516,11 @@ pub fn resolve_lightwalletd_config_from_raw(
         .into());
     }
 
-    let browser_origins = config.compat.browser_origins;
+    let grpc_web = config
+        .compat
+        .grpc_web
+        .unwrap_or(zinder_runtime::section_defaults::DEFAULT_GRPC_WEB);
+    let cors_origins = config.compat.cors_origins;
     let client_address_source = ClientAddressSource::from_trust_proxy_client_address(
         config.compat.trust_proxy_client_address.unwrap_or(false),
     );
@@ -551,7 +558,8 @@ pub fn resolve_lightwalletd_config_from_raw(
         ingest_control_bearer_token,
         listen_addr,
         tls,
-        browser_origins,
+        grpc_web,
+        cors_origins,
         response_compression: config.compat.response_compression,
         ops_listen_addr,
         observability: config.observability,

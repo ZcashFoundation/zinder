@@ -188,7 +188,7 @@ The shipped Caddyfile sets no client authentication and no rate limits. Before a
 
 ## Enable browser clients
 
-Set the target listener's [browser origins](../reference/configuration.md#browser-origins)
+Set the target listener's [`cors_origins`](../reference/configuration.md#browser-access)
 to the browser application's `location.origin` and restart that runtime.
 Forward both OPTIONS preflights and gRPC-Web POST requests through the same
 Caddy site as native gRPC. Keep edge rate limits in the proxy. For lightwalletd

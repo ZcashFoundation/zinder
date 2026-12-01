@@ -118,7 +118,7 @@ async fn browser_wallet_reads_unary_and_streaming_rpcs_on_the_native_listener() 
 }
 
 #[tokio::test]
-async fn browser_enabled_listener_serves_health_over_native_grpc() -> Result<()> {
+async fn listener_serves_health_over_native_grpc_and_grpc_web() -> Result<()> {
     let runtime = CompatProcess::start("wallet", Some(ORIGIN)).await?;
     let http = Client::builder().http1_only().build()?;
     let channel = Channel::from_shared(format!("http://{}", runtime.addr))?
@@ -141,12 +141,32 @@ async fn browser_enabled_listener_serves_health_over_native_grpc() -> Result<()>
         .body(vec![0; 5])
         .send()
         .await?;
-    assert_eq!(browser_health.status(), reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(
+        browser_health.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+        ORIGIN
+    );
+    let replies = read_web_response(browser_health, CONTENT_TYPE, 0).await?;
+    assert_eq!(replies.len(), 1);
+    assert_eq!(
+        tonic_health::pb::HealthCheckResponse::decode(replies[0].as_slice())?.status(),
+        ServingStatus::Serving
+    );
+    let browser_reflection = http
+        .post(format!(
+            "http://{}/grpc.reflection.v1.ServerReflection/ServerReflectionInfo",
+            runtime.addr
+        ))
+        .header(header::CONTENT_TYPE, CONTENT_TYPE)
+        .header(header::ORIGIN, ORIGIN)
+        .body(vec![0; 5])
+        .send()
+        .await?;
+    assert_eq!(browser_reflection.status(), reqwest::StatusCode::NOT_FOUND);
     Ok(())
 }
 
 #[tokio::test]
-async fn compact_blocks_listener_limits_browser_origins_and_available_rpcs() -> Result<()> {
+async fn compact_blocks_listener_limits_cors_origins_and_available_rpcs() -> Result<()> {
     let runtime = CompatProcess::start("compact-blocks", Some(ORIGIN)).await?;
     let http = Client::builder().http1_only().build()?;
     let preflight = |origin| {
@@ -204,8 +224,37 @@ async fn compact_blocks_listener_limits_browser_origins_and_available_rpcs() -> 
 }
 
 #[tokio::test]
-async fn native_only_listener_refuses_browser_requests_by_default() -> Result<()> {
+async fn default_listener_serves_originless_grpc_web_and_forbids_browser_origins() -> Result<()> {
     let runtime = CompatProcess::start("wallet", None).await?;
+    let http = Client::builder().http1_only().build()?;
+    let originless = http
+        .post(runtime.method_url("GetLatestBlock"))
+        .header(header::CONTENT_TYPE, CONTENT_TYPE)
+        .body(vec![0; 5])
+        .send()
+        .await?;
+    assert!(
+        !originless
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+    );
+    let replies = read_web_response(originless, CONTENT_TYPE, 0).await?;
+    assert_eq!(
+        lightwalletd::BlockId::decode(replies[0].as_slice())?.height,
+        3
+    );
+    let browser = runtime
+        .post(&http, "GetLatestBlock", lightwalletd::ChainSpec {})
+        .await?;
+    assert_eq!(browser.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(browser.headers()[header::VARY], "origin");
+    Ok(())
+}
+
+#[tokio::test]
+async fn disabled_grpc_web_refuses_browser_requests() -> Result<()> {
+    let runtime =
+        CompatProcess::start_with_settings("wallet", Some(ORIGIN), "grpc_web = false").await?;
     let mut native = runtime.native_client().await?;
     assert_eq!(
         native
@@ -215,19 +264,37 @@ async fn native_only_listener_refuses_browser_requests_by_default() -> Result<()
             .height,
         3
     );
-    let http = Client::builder().http1_only().build()?;
-    if let Ok(response) = runtime
-        .post(&http, "GetLatestBlock", lightwalletd::ChainSpec {})
-        .await
-    {
-        assert!(
-            !response.status().is_success()
-                || response
-                    .headers()
-                    .get(header::CONTENT_TYPE)
-                    .is_none_or(|kind| kind != CONTENT_TYPE)
-        );
-    }
+    let http2 = Client::builder().http2_prior_knowledge().build()?;
+    let with_origin = runtime
+        .post(&http2, "GetLatestBlock", lightwalletd::ChainSpec {})
+        .await?;
+    assert_eq!(
+        with_origin.status(),
+        reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+    assert!(
+        !with_origin
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+    );
+    let originless = http2
+        .post(runtime.method_url("GetLatestBlock"))
+        .header(header::CONTENT_TYPE, CONTENT_TYPE)
+        .body(vec![0; 5])
+        .send()
+        .await?;
+    assert_eq!(
+        originless.status(),
+        reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+    let http1 = Client::builder().http1_only().build()?;
+    let http1_attempt = runtime
+        .post(&http1, "GetLatestBlock", lightwalletd::ChainSpec {})
+        .await;
+    assert!(
+        http1_attempt.is_err(),
+        "HTTP/1.1 connected to a native-only listener: {http1_attempt:?}"
+    );
     Ok(())
 }
 
@@ -382,7 +449,7 @@ impl CompatProcess {
         });
         let config = storage.path().join("compat.toml");
         let origin_setting =
-            origin.map_or_else(String::new, |o| format!("browser_origins = [\"{o}\"]"));
+            origin.map_or_else(String::new, |o| format!("cors_origins = [\"{o}\"]"));
         let canonical = writer.canonical_primary_path().display();
         let reader = storage.path().join("canonical-reader");
         fs::write(
