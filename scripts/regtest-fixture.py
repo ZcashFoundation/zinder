@@ -405,7 +405,6 @@ def provision(args, directory):
                         'target': '/usr/local/bin/zinder', 'read_only': True}
     else:
         binary_mount = None
-    model['services']['zinder-index']['environment']['ZINDER_PROJECTOR__BUILD_OWNER_HEX'] = secrets.token_hex(16)
     for name in SERVICES:
         service = model['services']['zinder-' + name]
         service.pop('build', None)

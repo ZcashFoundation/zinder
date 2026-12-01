@@ -4,14 +4,11 @@ use std::{io, path::PathBuf};
 
 use thiserror::Error;
 use zinder_core::{
-    CanonicalBlockFactsSequenceLengthOverflow, Network, UnixTimestampMillis,
-    UtxoSetCommitmentSchemeMismatch,
+    CanonicalBlockFactsSequenceLengthOverflow, Network, UtxoSetCommitmentSchemeMismatch,
 };
 use zinder_rocksdb_bulk_load::BulkLoadError;
 use zinder_store::CanonicalStoreError;
-use zinder_wallet_projection::{
-    WalletCanonicalSourceIdentity, WalletProjectionBuildOwner, WalletProjectionContractError,
-};
+use zinder_wallet_projection::{WalletCanonicalSourceIdentity, WalletProjectionContractError};
 
 /// Failure to create, publish, admit, or query a wallet store.
 #[derive(Debug, Error)]
@@ -133,30 +130,6 @@ pub enum RocksDbWalletError {
         /// Rejected store path.
         path: PathBuf,
     },
-    /// A READY, following, query, or recovery open encountered a store that
-    /// covers only a settled prefix and records no canonical epoch or event.
-    #[error(
-        "wallet RocksDB store {path} is FENCED at settled height {fence_height}: it records no canonical epoch or chain event, so it cannot be served, followed, or backed up; advance it to READY with RocksDbWalletFencedStore::advance_to_ready, or build a READY wallet in a fresh path"
-    )]
-    StoreFenced {
-        /// Rejected store path.
-        path: PathBuf,
-        /// Last canonical height the store projects.
-        fence_height: u32,
-    },
-    /// The canonical view has not settled through a wallet's recorded fence yet.
-    ///
-    /// The wallet is unchanged. A lagging canonical secondary can catch up and
-    /// pass; a canonical store that was rebuilt to a shorter history cannot.
-    #[error(
-        "canonical store has settled only through height {canonical_settled_height}, below the wallet's settled fence at height {fence_height}; wait for the canonical store to settle through the fence"
-    )]
-    SettledFenceNotYetSettled {
-        /// Height of the wallet's recorded fence.
-        fence_height: u32,
-        /// Settled tip height of the canonical view that was checked.
-        canonical_settled_height: u32,
-    },
     /// A synchronous wallet publication may have reached disk without confirmation.
     ///
     /// The write itself failed or its control readback did not confirm it, so
@@ -171,80 +144,6 @@ pub enum RocksDbWalletError {
         /// Write or readback failure that left the outcome unknown.
         #[source]
         source: Box<Self>,
-    },
-    /// A FENCED handle saw an unconfirmed publication and no longer matches disk.
-    #[error(
-        "this FENCED wallet handle saw an unconfirmed publication and may lag the durable store; drop it and reopen the wallet store"
-    )]
-    FencedHandleStale,
-    /// The READY write landed, but the writer's retention of its event may
-    /// have lapsed across the write.
-    ///
-    /// The store is READY on disk. Following resumes from its event when the
-    /// writer still retains it; otherwise the projector stops with
-    /// `WalletRebuildRequired`, and the operator rebuilds the wallet.
-    #[error(
-        "the wallet store is now READY, but the canonical writer's retention of its event is not proven across the READY write: {reason}; the writer may have pruned history the wallet follows from, so reopen the store for following, and rebuild it if following reports an expired event cursor"
-    )]
-    ReadyHandoffRetentionLapsed {
-        /// Why continuity across the write is not proven.
-        reason: &'static str,
-        /// Renewal failure observed after the READY write, if one occurred.
-        #[source]
-        source: Option<Box<Self>>,
-    },
-    /// The current canonical writer did not admit a READY handoff.
-    #[error("the current canonical writer does not admit the READY handoff: {reason}")]
-    ReadyHandoffNotAdmitted {
-        /// Exact admission failure.
-        reason: &'static str,
-    },
-    /// The current canonical writer refused to retain or renew the handoff's event.
-    #[error("the current canonical writer refused to retain or renew the READY handoff's event")]
-    ReadyHandoffRetention {
-        /// Canonical retention failure.
-        #[source]
-        source: CanonicalStoreError,
-    },
-    /// A fenced advance named a target above the canonical settled tip.
-    #[error(
-        "fenced wallet advance target height {target_height} lies above the canonical settled tip at height {canonical_settled_height}; no step was written"
-    )]
-    AdvanceTargetNotSettled {
-        /// Requested settled fence height.
-        target_height: u32,
-        /// Settled tip height of the canonical view that was checked.
-        canonical_settled_height: u32,
-    },
-    /// The canonical unsettled suffix exceeds the caller's per-transition block limit.
-    #[error(
-        "the READY handoff must apply {unsettled_blocks} unsettled blocks in one transition, more than max_transition_blocks ({max_transition_blocks}); raise the limit, and the wallet stays FENCED meanwhile"
-    )]
-    ReadyHandoffExceedsTransitionBlocks {
-        /// Blocks between the canonical settled and visible tips.
-        unsettled_blocks: u32,
-        /// The caller's per-transition block limit.
-        max_transition_blocks: u32,
-    },
-    /// The canonical unsettled suffix exceeds the undo depth a READY handoff
-    /// would record.
-    #[error(
-        "the READY handoff needs undo rows for {unsettled_blocks} unsettled blocks, more than the undo depth it would record ({supported_reorg_depth}), the deeper of the writer's reorg window and the wallet's depth; raise the wallet's depth with RocksDbWalletFencedStore::raise_supported_reorg_depth, and the wallet stays FENCED meanwhile"
-    )]
-    ReadyHandoffExceedsUndoDepth {
-        /// Blocks between the canonical settled and visible tips.
-        unsettled_blocks: u32,
-        /// The deeper of the writer's reorg window and the wallet's recorded
-        /// undo depth.
-        supported_reorg_depth: u32,
-    },
-    /// The canonical store does not attest a wallet's recorded settled fence.
-    #[error(
-        "the canonical store does not attest the wallet's settled fence at height {fence_height}: its settled prefix through that height differs from the one the wallet recorded; use the canonical store the wallet was built from, or build a new wallet in a fresh path"
-    )]
-    SettledFenceMismatch {
-        /// Height of the wallet's recorded fence.
-        fence_height: u32,
     },
     /// The admitted store belongs to a different network.
     #[error("wallet RocksDB network mismatch; expected {expected:?}, observed {observed:?}")]
@@ -270,65 +169,6 @@ pub enum RocksDbWalletError {
         /// Wallet path whose build lock another process holds.
         path: PathBuf,
     },
-    /// A different owner holds an unexpired durable projection-build lease.
-    #[error("wallet projection build lease is held by owner {holder} until {expires_at:?}")]
-    WalletProjectionBuildLeaseHeld {
-        /// Owner identity persisted by the live lease.
-        holder: WalletProjectionBuildOwner,
-        /// The first instant at which a different owner may take over.
-        expires_at: UnixTimestampMillis,
-    },
-    /// The supplied lease is no longer live at the caller's explicit clock.
-    #[error("wallet projection build lease expired at {expires_at:?}")]
-    WalletProjectionBuildLeaseExpired {
-        /// Durable expiry bound that was reached.
-        expires_at: UnixTimestampMillis,
-    },
-    /// The build's own lease expired while a build phase was running.
-    ///
-    /// The phase made no progress for a full lease duration, or a single step
-    /// that reports no progress outlasted the lease.
-    #[error("wallet projection build lease expired at {expires_at:?} during {phase}")]
-    WalletProjectionBuildLeaseExpiredDuringPhase {
-        /// Build phase that was running when the lease expired.
-        phase: &'static str,
-        /// Durable expiry bound that was reached.
-        expires_at: UnixTimestampMillis,
-    },
-    /// The caller supplied a non-future expiry for an acquire or renewal.
-    #[error("wallet projection build lease expiry must be after the supplied clock")]
-    WalletProjectionBuildLeaseExpiryNotFuture,
-    /// A lease renewal did not extend the existing durable expiry.
-    #[error("wallet projection build lease renewal must extend the durable expiry")]
-    WalletProjectionBuildLeaseRenewalNotExtended,
-    /// The supplied capability is owned by a different process identity.
-    #[error("wallet projection build lease owner does not match the durable owner")]
-    WalletProjectionBuildLeaseOwnerMismatch {
-        /// Owner identity persisted by the active lease.
-        expected: WalletProjectionBuildOwner,
-        /// Owner identity supplied by the caller.
-        observed: WalletProjectionBuildOwner,
-    },
-    /// The supplied capability belongs to an obsolete ownership generation.
-    #[error("wallet projection build lease generation does not match the durable generation")]
-    WalletProjectionBuildLeaseGenerationMismatch {
-        /// Monotonic generation persisted by the active lease.
-        expected: u64,
-        /// Generation supplied by the caller.
-        observed: u64,
-    },
-    /// A requested or promoted source differs from the durable lease anchor.
-    #[error("wallet projection build lease canonical anchor mismatch: {reason}")]
-    WalletProjectionBuildLeaseCanonicalAnchorMismatch {
-        /// Stable source-anchor mismatch reason.
-        reason: &'static str,
-    },
-    /// A control record has no active build lease to authorize the mutation.
-    #[error("wallet projection build lease is absent")]
-    WalletProjectionBuildLeaseMissing,
-    /// The monotonic lease-generation domain is exhausted.
-    #[error("wallet projection build lease generation exceeds u64::MAX")]
-    WalletProjectionBuildLeaseGenerationOverflow,
     /// The build options ask for more accumulator hashing threads than a build
     /// may use.
     #[error(
@@ -351,12 +191,6 @@ pub enum RocksDbWalletError {
     /// Partial UTXO set commitments of different schemes could not be combined.
     #[error(transparent)]
     UtxoSetCommitmentScheme(#[from] UtxoSetCommitmentSchemeMismatch),
-    /// A supervised build phase could not start its worker thread.
-    #[error("could not start a wallet build phase thread: {reason}")]
-    BuildPhaseThreadUnavailable {
-        /// Thread-start failure reported by the operating system.
-        reason: String,
-    },
     /// Cold validation could not start one of its scan threads.
     #[error("could not start a wallet cold-validation thread: {reason}")]
     ColdValidationThreadUnavailable {
@@ -387,16 +221,6 @@ pub enum RocksDbWalletError {
     /// A caller stopped a projection build before READY promotion.
     #[error("wallet projection build was cancelled")]
     ProjectionBuildCancelled,
-    /// A failed pre-promotion build could not clear its own exact durable lease.
-    #[error(
-        "wallet projection build failed ({build_error}) and exact lease cleanup failed ({cleanup_error})"
-    )]
-    BuildLeaseCleanup {
-        /// The original build failure that triggered cleanup.
-        build_error: Box<Self>,
-        /// The failure while releasing only the acquired lease capability.
-        cleanup_error: Box<Self>,
-    },
     /// A caller stopped an incremental wallet transition before its atomic write.
     #[error("wallet projection transition was cancelled before its atomic write")]
     ProjectionTransitionCancelled,

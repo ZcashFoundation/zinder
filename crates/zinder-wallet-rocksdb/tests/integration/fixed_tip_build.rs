@@ -1,6 +1,7 @@
 use std::{
     fs,
     num::{NonZeroU16, NonZeroU32, NonZeroU64},
+    path::Path,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -21,28 +22,25 @@ use zinder_core::{
 };
 use zinder_store::{
     CANONICAL_STORE_IDENTITY, CANONICAL_STORE_SCHEMA_VERSION, CanonicalBaselinePublication,
-    CanonicalBuildBlock, CanonicalEventCursor, CanonicalEventFence, CanonicalEventHistoryRequest,
-    CanonicalLiveAppend, CanonicalLiveReplacement, CanonicalReorgPolicy, CanonicalReplacementBlock,
-    CanonicalReplayScan, CanonicalStoreBuildPlan, CanonicalStoreError, CanonicalStoreReadyEvidence,
-    ProjectionBuildAnchor, ProjectionBuildLease, ProjectionBuildLeaseId, RawBlobRetention,
-    RocksDbCanonicalBuilder, RocksDbCanonicalSecondary, RocksDbCanonicalStore,
-    RocksDbResourceBudget,
+    CanonicalBuildBlock, CanonicalEventFence, CanonicalEventHistoryRequest, CanonicalLiveAppend,
+    CanonicalLiveReplacement, CanonicalReorgPolicy, CanonicalReplacementBlock, CanonicalReplayScan,
+    CanonicalReplaySliceSource, CanonicalSequenceCheckpoint, CanonicalStoreBuildPlan,
+    CanonicalStoreError, CanonicalStoreReadyEvidence, RawBlobRetention, RocksDbCanonicalBuilder,
+    RocksDbCanonicalSecondary, RocksDbCanonicalStore, RocksDbResourceBudget,
 };
+#[cfg(unix)]
 use zinder_testkit::process_crash;
 use zinder_wallet_projection::{
     REQUIRED_CANONICAL_STORE_SCHEMA_VERSION, WALLET_PROJECTION_STORE_IDENTITY,
     WalletAddressTransactionKey, WalletAddressUnspentOutputKey, WalletCanonicalSourceIdentity,
-    WalletOutpointKey, WalletProjectionBuildLease, WalletProjectionBuildLeaseRequest,
-    WalletProjectionBuildOwner, WalletProjectionContractError, WalletProjectionFamilyRowCounts,
-    WalletProjectionRetainedEventAnchor, WalletProjectionSourcePosition,
+    WalletProjectionContractError, WalletProjectionFamilyRowCounts,
 };
 use zinder_wallet_rocksdb::{
     RocksDbWalletBuildOptions, RocksDbWalletBuildOutcome, RocksDbWalletBuildReport,
-    RocksDbWalletBuildStore, RocksDbWalletError, RocksDbWalletFollowingStore, RocksDbWalletStore,
-    WALLET_ROCKSDB_SCHEMA_VERSION, WalletBuildLeaseHeartbeat, WalletBuildLeaseHeartbeatRequest,
-    WalletBuildLeasePhase, WalletProjectionReplaySource, WalletRecoveryAdmissionConfig,
-    build_wallet_from_canonical, build_wallet_from_canonical_with_lease_and_heartbeat,
-    validate_wallet_projection_pre_promotion_fence,
+    RocksDbWalletBuildStore, RocksDbWalletError, RocksDbWalletFollowingStore,
+    RocksDbWalletSecondary, RocksDbWalletStore, WALLET_ROCKSDB_SCHEMA_VERSION,
+    WalletProjectionReplaySource, WalletRecoveryAdmissionConfig, build_wallet_from_canonical,
+    build_wallet_from_canonical_secondary,
 };
 
 #[test]
@@ -549,8 +547,8 @@ fn bulk_built_hash_keyed_families_carry_partitioned_filters_and_the_rest_do_not(
     let fixture = wallet_baseline_fixture();
     let activations = inactive_upgrade_activations()?;
     let canonical_store = build_ready_canonical_store(&temporary, &fixture)?;
-    // One unsettled block above the baseline gives the build a reorg-undo row,
-    // so every data family is written as an ingested SST.
+    // The settled prefix supplies the SST rows. The tail writes its undo
+    // through the normal live write path.
     let initial_fence = canonical_store.event_fence();
     let unsettled_block = block_facts(
         4,
@@ -602,7 +600,6 @@ fn bulk_built_hash_keyed_families_carry_partitioned_filters_and_the_rest_do_not(
         ("transparent_spent_output", true),
         ("transparent_address_transaction", true),
         ("transparent_address_balance", false),
-        ("reorg_undo", false),
         ("block_hash_by_height", false),
     ] {
         let property = |field| aggregated_table_property(&wallet, name, field);
@@ -712,7 +709,7 @@ fn closed_canonical_primary_secondary_build_matches_primary_oracle()
     drop(primary_outcome.store);
     drop(canonical_store);
 
-    let secondary = RocksDbCanonicalSecondary::open_ready(
+    let mut secondary = RocksDbCanonicalSecondary::open_ready(
         temporary.path().join("canonical"),
         temporary.path().join("canonical-secondary"),
         &inactive_upgrade_activations()?,
@@ -720,19 +717,11 @@ fn closed_canonical_primary_secondary_build_matches_primary_oracle()
         CanonicalReorgPolicy::new(100)?,
         RocksDbResourceBudget::for_local_tests(),
     )?;
-    let lease_request = WalletProjectionBuildLeaseRequest::new(
-        WalletProjectionBuildOwner::from_bytes([0x77; 16]),
-        primary_report.canonical_source_identity(),
-        WalletProjectionRetainedEventAnchor::new(1),
-        UnixTimestampMillis::new(u64::MAX),
-    );
-    let mut heartbeat = |_| Ok(WalletBuildLeaseHeartbeat::without_renewal());
-    let secondary_outcome = build_wallet_from_canonical_with_lease_and_heartbeat(
-        &secondary,
+    let secondary_outcome = build_wallet_from_canonical_secondary(
+        &mut secondary,
         temporary.path().join("wallet-secondary"),
         options,
-        lease_request,
-        &mut heartbeat,
+        || false,
     )?;
 
     assert_eq!(
@@ -760,191 +749,156 @@ fn closed_canonical_primary_secondary_build_matches_primary_oracle()
 }
 
 #[test]
-fn cancelled_build_releases_its_exact_lease_for_immediate_discard_and_retry()
+fn cold_build_applies_blocks_committed_after_the_settled_scan_starts()
 -> Result<(), Box<dyn std::error::Error>> {
     let temporary = TempDir::new()?;
     let fixture = wallet_baseline_fixture();
-    let canonical_store = build_ready_canonical_store(&temporary, &fixture)?;
-    let wallet_path = temporary.path().join("wallet-cancelled");
-    let options = RocksDbWalletBuildOptions::for_local_tests();
-    let mut heartbeat = |request: WalletBuildLeaseHeartbeatRequest| {
-        if request.phase() == WalletBuildLeasePhase::Initialized {
-            return Err(RocksDbWalletError::ProjectionBuildCancelled);
-        }
-        Ok(WalletBuildLeaseHeartbeat::without_renewal())
-    };
-
-    assert!(matches!(
-        build_wallet_from_canonical_with_lease_and_heartbeat(
-            &canonical_store,
-            &wallet_path,
-            options,
-            build_lease_request(&canonical_store),
-            &mut heartbeat,
-        ),
-        Err(RocksDbWalletError::ProjectionBuildCancelled)
-    ));
-
-    RocksDbWalletBuildStore::open(
-        &wallet_path,
-        Network::ZcashRegtest,
-        RocksDbResourceBudget::for_local_tests(),
-    )?
-    .discard_unpublished(
-        WalletProjectionBuildOwner::from_bytes([0x22; 16]),
-        UnixTimestampMillis::new(1),
+    let canonical = build_ready_canonical_store(&temporary, &fixture)?;
+    let activations = inactive_upgrade_activations()?;
+    let mut secondary =
+        open_incremental_secondary(&temporary, "canonical-secondary-during-build", &activations)?;
+    let initial_fence = canonical.event_fence();
+    let appended = canonical_build_block(block_facts(4, [0xc3; 32], [0xc4; 32], Vec::new()), true);
+    let pending = parking_lot::Mutex::new(Some((canonical, appended)));
+    let committed = parking_lot::Mutex::new(None);
+    let wallet = temporary.path().join("wallet");
+    let outcome = build_wallet_from_canonical_secondary(
+        &mut secondary,
+        &wallet,
+        RocksDbWalletBuildOptions::for_local_tests(),
+        || {
+            if wallet.exists()
+                && let Some((writer, block)) = pending.lock().take()
+            {
+                *committed.lock() = Some(writer.commit_live_append(
+                    CanonicalLiveAppend::new(
+                        initial_fence,
+                        block,
+                        Vec::new(),
+                        initial_fence.visible_tip(),
+                        UnixTimestampMillis::new(1_750_000_000_001),
+                    ),
+                    &activations,
+                ));
+            }
+            false
+        },
     )?;
-    assert!(!wallet_path.exists());
-    let retry = build_wallet_from_canonical(&canonical_store, &wallet_path, options)?;
-    assert_store(&retry, &fixture)?;
+    let (_writer, visible_fence) = committed
+        .into_inner()
+        .ok_or("the chain did not advance during the build")??;
+    assert_eq!(outcome.report.scanned_block_count, 3);
+    assert_eq!(
+        outcome.report.source_position.tip,
+        visible_fence.visible_tip()
+    );
+    assert_eq!(
+        outcome.report.source_sequence_digest,
+        visible_fence.sequence_digest()
+    );
+    assert_eq!(outcome.report.row_counts.reorg_undo_count, 1);
+    assert_eq!(outcome.store.find_reorg_undo(BlockHeight::new(3))?, None);
+    assert_eq!(
+        outcome
+            .store
+            .find_reorg_undo(BlockHeight::new(4))?
+            .map(|undo| undo.block),
+        Some(visible_fence.visible_tip())
+    );
     Ok(())
 }
 
-#[cfg(unix)]
-const KILLED_BUILD_CHILD: &str = "integration::fixed_tip_build::killed_wallet_build_child";
-const KILLED_BUILD_OWNER: [u8; 16] = [0x5a; 16];
-const KILLED_BUILD_LEASE_DURATION_MILLIS: u64 = 4 * 60 * 60 * 1_000;
-
-/// Runs one projector-shaped construction and aborts at the armed build phase.
-///
-/// Like `zinder-projector`, it leases the canonical anchor under the build
-/// owner's identity before it builds the wallet under the same owner.
 #[test]
-fn killed_wallet_build_child() -> Result<(), Box<dyn std::error::Error>> {
+fn cancelled_cold_build_can_be_restarted() -> Result<(), Box<dyn std::error::Error>> {
+    let temporary = TempDir::new()?;
+    let fixture = wallet_baseline_fixture();
+    let canonical = build_ready_canonical_store(&temporary, &fixture)?;
+    let mut secondary = open_incremental_secondary(
+        &temporary,
+        "canonical-secondary-cancelled",
+        &inactive_upgrade_activations()?,
+    )?;
+    let wallet = temporary.path().join("wallet");
+    let checks = std::sync::atomic::AtomicU32::new(0);
+    let options = RocksDbWalletBuildOptions::for_local_tests();
+    assert!(matches!(
+        build_wallet_from_canonical_secondary(&mut secondary, &wallet, options, || checks
+            .fetch_add(1, Ordering::Relaxed)
+            == 1),
+        Err(RocksDbWalletError::ProjectionBuildCancelled)
+    ));
+    assert!(!RocksDbWalletSecondary::primary_is_ready(
+        &wallet,
+        Network::ZcashRegtest
+    )?);
+    RocksDbWalletBuildStore::open(&wallet, Network::ZcashRegtest, options.resource_budget)?
+        .discard_unpublished()?;
+    let rebuilt = build_wallet_from_canonical(&canonical, wallet, options)?;
+    assert_store(&rebuilt, &fixture)
+}
+
+#[cfg(unix)]
+const COLD_BUILD_CRASH_POINT: &str = "wallet_cold_build.before_live_tail";
+
+#[cfg(unix)]
+#[test]
+fn cold_build_crash_child() -> Result<(), Box<dyn std::error::Error>> {
     let Some(child) = process_crash::crash_child() else {
         return Ok(());
     };
-    let canonical_store = reopen_canonical_primary(child.store_path())?;
-    let now = UnixTimestampMillis::now();
-    let _canonical_lease =
-        acquire_owner_canonical_lease(&canonical_store, killed_build_lease_expiry(now), now)?;
-    let mut heartbeat = |request: WalletBuildLeaseHeartbeatRequest| {
-        process_crash::crash_point(&killed_build_crash_point(request.phase()));
-        Ok(WalletBuildLeaseHeartbeat::without_renewal())
-    };
-    build_wallet_from_canonical_with_lease_and_heartbeat(
-        &canonical_store,
-        child.store_path().join("wallet"),
-        RocksDbWalletBuildOptions::for_local_tests(),
-        owned_build_lease_request(
-            &canonical_store,
-            WalletProjectionBuildOwner::from_bytes(KILLED_BUILD_OWNER),
-            killed_build_lease_expiry(now),
-        ),
-        &mut heartbeat,
+    let root = child.store_path();
+    let mut canonical = open_incremental_secondary(
+        root,
+        "canonical-crash-secondary",
+        &inactive_upgrade_activations()?,
     )?;
-    Err("wallet build returned without reaching its crash point".into())
+    let wallet = root.join("wallet");
+    let staging = root.join("wallet.projection-load-staging");
+    build_wallet_from_canonical_secondary(
+        &mut canonical,
+        &wallet,
+        RocksDbWalletBuildOptions::for_local_tests(),
+        || {
+            if wallet.is_dir() && !staging.exists() {
+                process_crash::crash_point(COLD_BUILD_CRASH_POINT);
+            }
+            false
+        },
+    )?;
+    Err("cold build returned before reaching the crash point".into())
 }
 
 #[cfg(unix)]
 #[test]
-fn killed_wallet_build_restarts_under_the_same_owner_without_waiting_for_lease_expiry()
+fn interrupted_cold_build_can_be_restarted_across_process_abort()
 -> Result<(), Box<dyn std::error::Error>> {
-    let owner = WalletProjectionBuildOwner::from_bytes(KILLED_BUILD_OWNER);
-    let other_owner = WalletProjectionBuildOwner::from_bytes([0xa5; 16]);
-    for phase in [
-        WalletBuildLeasePhase::CanonicalReplayComplete,
-        WalletBuildLeasePhase::ProjectionRowsLoaded,
-    ] {
-        let temporary = TempDir::new()?;
-        let fixture = wallet_baseline_fixture();
-        drop(build_ready_canonical_store(&temporary, &fixture)?);
-        process_crash::run_crash_child(
-            KILLED_BUILD_CHILD,
-            temporary.path(),
-            &killed_build_crash_point(phase),
-        )?;
+    let temporary = TempDir::new()?;
+    let fixture = wallet_baseline_fixture();
+    drop(build_ready_canonical_store(&temporary, &fixture)?);
+    process_crash::run_crash_child(
+        "integration::fixed_tip_build::cold_build_crash_child",
+        temporary.path(),
+        COLD_BUILD_CRASH_POINT,
+    )?;
 
-        let canonical_store = reopen_canonical_primary(temporary.path())?;
-        let now = UnixTimestampMillis::now();
-        let crashed_canonical_lease = canonical_store
-            .active_projection_build_lease(
-                ProjectionBuildLeaseId::from_bytes(KILLED_BUILD_OWNER),
-                now,
-            )?
-            .ok_or("killed build left no live canonical retention lease")?;
-        let wallet_path = temporary.path().join("wallet");
-        let open_build = || {
-            RocksDbWalletBuildStore::open(
-                &wallet_path,
-                Network::ZcashRegtest,
-                RocksDbResourceBudget::for_local_tests(),
-            )
-        };
-        assert!(matches!(
-            open_build()?.discard_unpublished(other_owner, now),
-            Err(RocksDbWalletError::WalletProjectionBuildLeaseHeld { holder, expires_at })
-                if holder == owner && expires_at > now
-        ));
-
-        let reclaimed_canonical_lease =
-            acquire_owner_canonical_lease(&canonical_store, killed_build_lease_expiry(now), now)?;
-        assert!(reclaimed_canonical_lease.generation() > crashed_canonical_lease.generation());
-        open_build()?.discard_unpublished(owner, now)?;
-        assert!(!wallet_path.exists());
-        assert!(
-            !temporary
-                .path()
-                .join("wallet.projection-load-staging")
-                .exists()
-        );
-        let mut heartbeat = |_| Ok(WalletBuildLeaseHeartbeat::without_renewal());
-        let rebuilt = build_wallet_from_canonical_with_lease_and_heartbeat(
-            &canonical_store,
-            &wallet_path,
-            RocksDbWalletBuildOptions::for_local_tests(),
-            owned_build_lease_request(&canonical_store, owner, killed_build_lease_expiry(now)),
-            &mut heartbeat,
-        )?;
-        assert_store(&rebuilt, &fixture)?;
-        canonical_store.release_projection_build_lease(reclaimed_canonical_lease)?;
-    }
-    Ok(())
-}
-
-fn killed_build_crash_point(phase: WalletBuildLeasePhase) -> String {
-    format!("wallet_projection.build.{phase:?}")
-}
-
-fn killed_build_lease_expiry(now: UnixTimestampMillis) -> UnixTimestampMillis {
-    UnixTimestampMillis::new(
-        now.value()
-            .saturating_add(KILLED_BUILD_LEASE_DURATION_MILLIS),
-    )
-}
-
-fn reopen_canonical_primary(
-    root: &std::path::Path,
-) -> Result<RocksDbCanonicalStore, Box<dyn std::error::Error>> {
-    Ok(RocksDbCanonicalStore::open_ready(
-        root.join("canonical"),
+    let wallet = temporary.path().join("wallet");
+    assert!(wallet.is_dir());
+    assert!(!RocksDbWalletSecondary::primary_is_ready(
+        &wallet,
+        Network::ZcashRegtest
+    )?);
+    let options = RocksDbWalletBuildOptions::for_local_tests();
+    RocksDbWalletBuildStore::open(&wallet, Network::ZcashRegtest, options.resource_budget)?
+        .discard_unpublished()?;
+    assert!(!wallet.exists());
+    let mut canonical = open_incremental_secondary(
+        &temporary,
+        "canonical-crash-secondary",
         &inactive_upgrade_activations()?,
-        RawBlobRetention::All,
-        CanonicalReorgPolicy::new(100)?,
-        RocksDbResourceBudget::for_local_tests(),
-    )?)
-}
-
-/// Leases the visible canonical event under the build owner's identity, as
-/// the projector's construction retention lease does.
-fn acquire_owner_canonical_lease(
-    canonical_store: &RocksDbCanonicalStore,
-    expires_at: UnixTimestampMillis,
-    now: UnixTimestampMillis,
-) -> Result<ProjectionBuildLease, Box<dyn std::error::Error>> {
-    let ready = canonical_store.ready_evidence();
-    let anchor = ProjectionBuildAnchor::new(
-        ready.visible_epoch,
-        CanonicalEventCursor::at(ready.visible_event_sequence)?,
-    );
-    Ok(canonical_store.acquire_projection_build_lease(
-        ProjectionBuildLease::new(
-            ProjectionBuildLeaseId::from_bytes(KILLED_BUILD_OWNER),
-            anchor,
-            expires_at,
-        ),
-        now,
-    )?)
+    )?;
+    let rebuilt =
+        build_wallet_from_canonical_secondary(&mut canonical, &wallet, options, || false)?;
+    assert_store(&rebuilt, &fixture)
 }
 
 #[test]
@@ -1042,91 +996,6 @@ fn canonical_schema_mismatch_is_rejected_at_build_startup_before_scanning_or_cre
     assert!(!wallet_path.exists());
     assert!(!staging_path.exists());
     assert!(!initialization_path.exists());
-    Ok(())
-}
-
-#[test]
-fn pre_promotion_fence_rejects_a_canonical_schema_mismatch()
--> Result<(), Box<dyn std::error::Error>> {
-    let temporary = TempDir::new()?;
-    let fixture = wallet_baseline_fixture();
-    let canonical_store = build_ready_canonical_store(&temporary, &fixture)?;
-    let scan_invocations = AtomicU64::new(0);
-    let source = schema_version_mismatch_source(&canonical_store, &scan_invocations);
-    let ready = source.wallet_projection_ready_evidence();
-    let pinned_anchor = WalletCanonicalSourceIdentity::new(
-        WalletProjectionSourcePosition::new(
-            ready.visible_epoch,
-            ready.visible_tip,
-            ready.visible_event_sequence,
-        ),
-        CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
-            ready.sequence_digest_version,
-            ready.visible_block_count,
-            ready.visible_sequence_digest,
-        ),
-        ready.sequence_checkpoint.through(),
-    );
-    let lease = WalletProjectionBuildLease::from_request(
-        WalletProjectionBuildLeaseRequest::new(
-            WalletProjectionBuildOwner::from_bytes([0x91; 16]),
-            pinned_anchor,
-            WalletProjectionRetainedEventAnchor::new(ready.visible_event_sequence),
-            UnixTimestampMillis::new(1),
-        ),
-        0,
-        source.wallet_projection_network(),
-    );
-
-    assert!(matches!(
-        validate_wallet_projection_pre_promotion_fence(&source, lease),
-        Err(RocksDbWalletError::CanonicalSourceFenceMismatch { .. })
-    ));
-    assert_eq!(scan_invocations.load(Ordering::Relaxed), 0);
-    Ok(())
-}
-
-#[test]
-fn pre_promotion_error_releases_its_exact_lease_for_immediate_discard_and_retry()
--> Result<(), Box<dyn std::error::Error>> {
-    let temporary = TempDir::new()?;
-    let fixture = wallet_baseline_fixture();
-    let canonical_store = build_ready_canonical_store(&temporary, &fixture)?;
-    let wallet_path = temporary.path().join("wallet-pre-promotion-error");
-    let options = RocksDbWalletBuildOptions::for_local_tests();
-    let mut heartbeat = |request: WalletBuildLeaseHeartbeatRequest| {
-        if request.phase() == WalletBuildLeasePhase::BeforePromotion {
-            validate_wallet_projection_pre_promotion_fence(&canonical_store, request.lease())?;
-            return Err(RocksDbWalletError::CanonicalSourceFenceMismatch {
-                reason: "test pre-promotion rejection",
-            });
-        }
-        Ok(WalletBuildLeaseHeartbeat::without_renewal())
-    };
-
-    assert!(matches!(
-        build_wallet_from_canonical_with_lease_and_heartbeat(
-            &canonical_store,
-            &wallet_path,
-            options,
-            build_lease_request(&canonical_store),
-            &mut heartbeat,
-        ),
-        Err(RocksDbWalletError::CanonicalSourceFenceMismatch { .. })
-    ));
-
-    RocksDbWalletBuildStore::open(
-        &wallet_path,
-        Network::ZcashRegtest,
-        RocksDbResourceBudget::for_local_tests(),
-    )?
-    .discard_unpublished(
-        WalletProjectionBuildOwner::from_bytes([0x22; 16]),
-        UnixTimestampMillis::new(1),
-    )?;
-    assert!(!wallet_path.exists());
-    let retry = build_wallet_from_canonical(&canonical_store, &wallet_path, options)?;
-    assert_store(&retry, &fixture)?;
     Ok(())
 }
 
@@ -1325,8 +1194,9 @@ fn incremental_cancellation_and_collapsed_reconciliation_match_a_cold_wallet_pro
         .ok_or("replacement undo must exist before the second reorg")?;
     assert!(
         replacement_undo
-            .spent_outpoints
-            .contains(&WalletOutpointKey::new(fixture.final_primary_unspent))
+            .displaced_outputs
+            .iter()
+            .any(|output| output.outpoint == fixture.final_primary_unspent)
     );
     wallet.reconcile_canonical_event_sequence(
         source_after_collapsed_reconciliation,
@@ -1348,6 +1218,9 @@ fn incremental_cancellation_and_collapsed_reconciliation_match_a_cold_wallet_pro
         temporary.path().join("wallet-cold-reorg"),
         options,
     )?;
+    assert_eq!(cold.report.scanned_block_count, 3);
+    assert_eq!(cold.report.source_position.tip.height, BlockHeight::new(4));
+    assert_eq!(cold.report.row_counts.reorg_undo_count, 1);
     let wallet = wallet.into_ready_store(cold.report.canonical_source_identity())?;
     assert_eq!(wallet.ready_evidence(), cold.store.ready_evidence());
     assert!(
@@ -1358,6 +1231,12 @@ fn incremental_cancellation_and_collapsed_reconciliation_match_a_cold_wallet_pro
     let restored_primary = wallet
         .find_unspent_output(fixture.final_primary_unspent)?
         .ok_or("second reorg must restore the prior unspent output")?;
+    assert_eq!(restored_primary.value_zat, 1);
+    assert_eq!(restored_primary.script_pub_key, [0x55]);
+    assert_eq!(
+        restored_primary.created_at.block.height,
+        BlockHeight::new(3)
+    );
     assert!(
         wallet
             .find_spent_output(fixture.final_primary_unspent)?
@@ -1719,13 +1598,14 @@ fn build_ready_checkpointed_canonical_store(
 }
 
 fn open_incremental_secondary(
-    temporary: &TempDir,
+    root: impl AsRef<Path>,
     secondary_name: &str,
     activations: &NetworkUpgradeActivations,
 ) -> Result<RocksDbCanonicalSecondary, Box<dyn std::error::Error>> {
+    let root = root.as_ref();
     Ok(RocksDbCanonicalSecondary::open_ready(
-        temporary.path().join("canonical"),
-        temporary.path().join(secondary_name),
+        root.join("canonical"),
+        root.join(secondary_name),
         activations,
         zinder_store::CanonicalStoreRequirements::for_blob_retention(RawBlobRetention::All),
         CanonicalReorgPolicy::new(100)?,
@@ -1783,43 +1663,6 @@ fn transition_logical_byte_limit() -> NonZeroU64 {
     NonZeroU64::new(512 * 1024 * 1024).unwrap_or(NonZeroU64::MIN)
 }
 
-fn build_lease_request(
-    canonical_store: &RocksDbCanonicalStore,
-) -> WalletProjectionBuildLeaseRequest {
-    owned_build_lease_request(
-        canonical_store,
-        WalletProjectionBuildOwner::from_bytes([0x91; 16]),
-        UnixTimestampMillis::new(u64::MAX),
-    )
-}
-
-fn owned_build_lease_request(
-    canonical_store: &RocksDbCanonicalStore,
-    owner: WalletProjectionBuildOwner,
-    expires_at: UnixTimestampMillis,
-) -> WalletProjectionBuildLeaseRequest {
-    let ready = canonical_store.ready_evidence();
-    let source = WalletCanonicalSourceIdentity::new(
-        WalletProjectionSourcePosition::new(
-            ready.visible_epoch,
-            ready.visible_tip,
-            ready.visible_event_sequence,
-        ),
-        CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
-            ready.sequence_digest_version,
-            ready.visible_block_count,
-            ready.visible_sequence_digest,
-        ),
-        ready.sequence_checkpoint.through(),
-    );
-    WalletProjectionBuildLeaseRequest::new(
-        owner,
-        source,
-        WalletProjectionRetainedEventAnchor::new(ready.visible_event_sequence),
-        expires_at,
-    )
-}
-
 fn assert_report(outcome: &RocksDbWalletBuildOutcome) {
     assert_eq!(
         outcome.report.row_counts,
@@ -1842,9 +1685,9 @@ fn assert_report(outcome: &RocksDbWalletBuildOutcome) {
     assert_eq!(
         outcome.report.projection_digest.as_bytes(),
         [
-            0x25, 0xfd, 0xcb, 0x0b, 0x49, 0x39, 0x64, 0x7d, 0xc8, 0x30, 0x29, 0xe9, 0xd5, 0xa1,
-            0x1e, 0x8f, 0xf7, 0x41, 0xf5, 0x42, 0x75, 0xb9, 0x99, 0xb1, 0xd3, 0x67, 0x4e, 0xde,
-            0xcb, 0x6a, 0x93, 0x8a,
+            0xb7, 0x97, 0x8f, 0xf2, 0xbe, 0x67, 0xcf, 0x16, 0x58, 0x47, 0x25, 0xa1, 0x2a, 0x1b,
+            0x1c, 0x9c, 0xb2, 0x94, 0xaa, 0xa1, 0x64, 0xd2, 0x50, 0x91, 0x2a, 0x9e, 0x13, 0xf2,
+            0xe1, 0xa3, 0x1d, 0xef,
         ]
     );
     assert_eq!(outcome.report.scanned_block_count, 3);
@@ -2409,5 +2252,140 @@ fn parallel_multi_shard_wallet_build_from_canonical_store_matches_serial_and_pas
     );
     assert_report(&parallel);
     assert_store(&parallel, &fixture)?;
+    Ok(())
+}
+
+struct SettledPrefixChangedSource<'a> {
+    canonical: &'a RocksDbCanonicalStore,
+    diverged_checkpoint: CanonicalSequenceCheckpoint,
+}
+
+impl WalletProjectionReplaySource for SettledPrefixChangedSource<'_> {
+    fn wallet_projection_network(&self) -> Network {
+        self.canonical.network()
+    }
+
+    fn wallet_projection_ready_evidence(&self) -> CanonicalStoreReadyEvidence {
+        self.canonical.ready_evidence()
+    }
+
+    fn wallet_projection_scan(&self) -> Result<CanonicalReplayScan<'_>, CanonicalStoreError> {
+        self.canonical.scan_canonical_replay()
+    }
+
+    fn wallet_projection_slice_source(&self) -> Option<CanonicalReplaySliceSource<'_>> {
+        Some(self.canonical.canonical_replay_slice_source())
+    }
+
+    fn wallet_projection_settled_prefix(
+        &self,
+        _height: BlockHeight,
+    ) -> Result<CanonicalSequenceCheckpoint, CanonicalStoreError> {
+        Ok(self.diverged_checkpoint)
+    }
+}
+
+struct TargetFenceChangedAtPublishSource<'a> {
+    canonical: &'a RocksDbCanonicalStore,
+    ready_calls: AtomicU64,
+    diverged_hash: [u8; 32],
+}
+
+impl WalletProjectionReplaySource for TargetFenceChangedAtPublishSource<'_> {
+    fn wallet_projection_network(&self) -> Network {
+        self.canonical.network()
+    }
+
+    fn wallet_projection_ready_evidence(&self) -> CanonicalStoreReadyEvidence {
+        let mut ready = self.canonical.ready_evidence();
+        if self.ready_calls.fetch_add(1, Ordering::Relaxed) >= 1 {
+            ready.visible_tip = BlockId::new(
+                ready.visible_tip.height,
+                BlockHash::from_bytes(self.diverged_hash),
+            );
+        }
+        ready
+    }
+
+    fn wallet_projection_scan(&self) -> Result<CanonicalReplayScan<'_>, CanonicalStoreError> {
+        self.canonical.scan_canonical_replay()
+    }
+
+    fn wallet_projection_slice_source(&self) -> Option<CanonicalReplaySliceSource<'_>> {
+        Some(self.canonical.canonical_replay_slice_source())
+    }
+
+    fn wallet_projection_settled_prefix(
+        &self,
+        height: BlockHeight,
+    ) -> Result<CanonicalSequenceCheckpoint, CanonicalStoreError> {
+        self.canonical.settled_prefix_checkpoint(height)
+    }
+}
+
+#[test]
+fn publish_refuses_when_settled_prefix_or_target_fence_diverges()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temporary = TempDir::new()?;
+    let fixture = wallet_baseline_fixture();
+    let activations = inactive_upgrade_activations()?;
+    let canonical = build_ready_canonical_store(&temporary, &fixture)?;
+    let initial_fence = canonical.event_fence();
+    let unsettled_block = block_facts(
+        4,
+        [0xc3; 32],
+        [0xc4; 32],
+        vec![transaction_facts(
+            TransactionId::from_bytes([0x70; 32]),
+            true,
+            vec![TransparentInputFact::new(
+                0,
+                TransparentOutPoint::COINBASE_SENTINEL,
+            )],
+            vec![TransparentOutputFact::new(0, 4, [0x70], fixture.address_a)],
+        )],
+    );
+    let (canonical, _) = canonical.commit_live_append(
+        CanonicalLiveAppend::new(
+            initial_fence,
+            canonical_build_block(unsettled_block, true),
+            Vec::new(),
+            initial_fence.visible_tip(),
+            UnixTimestampMillis::new(1_750_000_000_010),
+        ),
+        &activations,
+    )?;
+
+    let diverged_checkpoint = canonical.settled_prefix_checkpoint(BlockHeight::new(2))?;
+    let settled_changed = SettledPrefixChangedSource {
+        canonical: &canonical,
+        diverged_checkpoint,
+    };
+    let settled_err = build_wallet_from_canonical(
+        &settled_changed,
+        temporary.path().join("wallet-settled-changed"),
+        RocksDbWalletBuildOptions::for_local_tests(),
+    );
+    assert!(matches!(
+        settled_err,
+        Err(RocksDbWalletError::CanonicalSourceFenceMismatch { reason })
+            if reason.contains("settled history changed")
+    ));
+
+    let tail_changed = TargetFenceChangedAtPublishSource {
+        canonical: &canonical,
+        ready_calls: AtomicU64::new(0),
+        diverged_hash: [0xee; 32],
+    };
+    let tail_err = build_wallet_from_canonical(
+        &tail_changed,
+        temporary.path().join("wallet-tail-changed"),
+        RocksDbWalletBuildOptions::for_local_tests(),
+    );
+    assert!(matches!(
+        tail_err,
+        Err(RocksDbWalletError::CanonicalSourceFenceMismatch { reason })
+            if reason.contains("cold-build tail differs")
+    ));
     Ok(())
 }

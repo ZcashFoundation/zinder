@@ -1162,4 +1162,46 @@ mod tests {
         assert!(load_bearer_token(None)?.is_none());
         Ok(())
     }
+
+    #[test]
+    fn removed_projector_build_lease_keys_are_rejected_in_toml_and_env() -> Result<(), ConfigError>
+    {
+        let dir = tempfile::tempdir().map_err(|err| ConfigError::invalid(err.to_string()))?;
+        for body in [
+            "[network]\nname = \"zcash-regtest\"\n\n[projector]\nbuild_owner_hex = \"00112233445566778899aabbccddeeff\"\n",
+            "[network]\nname = \"zcash-regtest\"\n\n[projector]\nlease_duration_seconds = 14400\n",
+        ] {
+            let toml_path = dir.path().join("removed-projector.toml");
+            std::fs::write(&toml_path, body)
+                .map_err(|err| ConfigError::invalid(err.to_string()))?;
+            let toml_outcome = ConfigLoader::new()
+                .with_file(Some(toml_path))
+                .load::<ZinderConfig>();
+            assert!(matches!(
+                toml_outcome,
+                Err(ConfigError::Deserialize { ref reason, .. }) if reason.contains("unknown field")
+            ));
+        }
+
+        for (name, env_value) in [
+            (
+                "ZINDER_PROJECTOR__BUILD_OWNER_HEX",
+                "00112233445566778899aabbccddeeff",
+            ),
+            ("ZINDER_PROJECTOR__LEASE_DURATION_SECONDS", "14400"),
+        ] {
+            let env_outcome = ConfigLoader::new()
+                .with_zinder_env_from_map([(name.to_owned(), env_value.to_owned())])
+                .and_then(ConfigLoader::load::<ZinderConfig>);
+            assert!(matches!(
+                env_outcome,
+                Err(ConfigError::RejectedEnvVar {
+                    ref original_name,
+                    suggested_name: None,
+                    ..
+                }) if original_name == name
+            ));
+        }
+        Ok(())
+    }
 }

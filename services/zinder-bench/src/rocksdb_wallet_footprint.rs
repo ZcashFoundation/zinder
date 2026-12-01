@@ -38,7 +38,7 @@ use zinder_wallet_rocksdb::{
 };
 
 const FIXTURE_VERSION: u16 = 1;
-const REPORT_FORMAT_VERSION: u16 = 1;
+const REPORT_FORMAT_VERSION: u16 = 2;
 const BASE_TIMESTAMP_MILLIS: u64 = 1_780_000_000_000;
 const COINBASE_VALUE_ZAT: u64 = 312_500_000;
 const QUERY_PAGE_SIZE: u16 = 256;
@@ -107,7 +107,9 @@ pub(crate) struct WalletFootprintReport {
 pub(crate) struct WalletBuildSummary {
     pub(crate) tip_height: u32,
     pub(crate) settled_height: u32,
-    pub(crate) logical_row_bytes: u64,
+    pub(crate) settled_bulk_logical_row_bytes: u64,
+    pub(crate) settled_bulk_scanned_blocks: u64,
+    pub(crate) retained_undo_rows: u64,
     pub(crate) sst_file_bytes: u64,
     pub(crate) sst_file_count: u64,
     pub(crate) total_build_seconds: f64,
@@ -246,6 +248,7 @@ fn measure_footprint(
     };
     let build_outcome = build_wallet_from_canonical(&canonical_store, &wallet_path, build_options)?;
     drop(canonical_store);
+    build_outcome.store.flush()?;
     drop(build_outcome.store);
 
     let secondary = RocksDbWalletSecondary::open_ready(
@@ -1160,6 +1163,30 @@ struct ReportInputs<'a> {
     physical_wallet_dir_bytes: u64,
 }
 
+impl From<&RocksDbWalletBuildReport> for WalletBuildSummary {
+    fn from(build: &RocksDbWalletBuildReport) -> Self {
+        let durations = build.phase_durations;
+        Self {
+            tip_height: build.source_position.tip.height.value(),
+            settled_height: build.settled_tip.height.value(),
+            settled_bulk_logical_row_bytes: build.logical_row_bytes,
+            settled_bulk_scanned_blocks: build.scanned_block_count,
+            retained_undo_rows: build.row_counts.reorg_undo_count,
+            sst_file_bytes: build.sst_file_bytes,
+            sst_file_count: build.sst_file_count,
+            total_build_seconds: durations.total.as_secs_f64(),
+            canonical_scan_seconds: durations.canonical_scan.as_secs_f64(),
+            outpoint_sort_seconds: durations.outpoint_sort.as_secs_f64(),
+            outpoint_merge_seconds: durations.outpoint_merge.as_secs_f64(),
+            secondary_row_derivation_seconds: durations.secondary_row_derivation.as_secs_f64(),
+            row_load_seconds: durations.row_load.as_secs_f64(),
+            flush_and_cold_reopen_seconds: durations.flush_and_cold_reopen.as_secs_f64(),
+            cold_validation_seconds: durations.cold_validation.as_secs_f64(),
+            cold_validation_random_read_count: build.cold_validation_random_read_count,
+        }
+    }
+}
+
 fn assemble_report(inputs: ReportInputs<'_>) -> WalletFootprintReport {
     let ReportInputs {
         args,
@@ -1195,24 +1222,6 @@ fn assemble_report(inputs: ReportInputs<'_>) -> WalletFootprintReport {
         .map(|family| family.filter_bytes)
         .sum();
 
-    let durations = build.phase_durations;
-    let wallet_build = WalletBuildSummary {
-        tip_height: build.source_position.tip.height.value(),
-        settled_height: build.settled_tip.height.value(),
-        logical_row_bytes: build.logical_row_bytes,
-        sst_file_bytes: build.sst_file_bytes,
-        sst_file_count: build.sst_file_count,
-        total_build_seconds: durations.total.as_secs_f64(),
-        canonical_scan_seconds: durations.canonical_scan.as_secs_f64(),
-        outpoint_sort_seconds: durations.outpoint_sort.as_secs_f64(),
-        outpoint_merge_seconds: durations.outpoint_merge.as_secs_f64(),
-        secondary_row_derivation_seconds: durations.secondary_row_derivation.as_secs_f64(),
-        row_load_seconds: durations.row_load.as_secs_f64(),
-        flush_and_cold_reopen_seconds: durations.flush_and_cold_reopen.as_secs_f64(),
-        cold_validation_seconds: durations.cold_validation.as_secs_f64(),
-        cold_validation_random_read_count: build.cold_validation_random_read_count,
-    };
-
     WalletFootprintReport {
         contract_identity: "rocksdb-wallet-footprint",
         report_format_version: REPORT_FORMAT_VERSION,
@@ -1226,7 +1235,7 @@ fn assemble_report(inputs: ReportInputs<'_>) -> WalletFootprintReport {
         total_unspent_outputs: chain.total_unspent_outputs,
         sampled_address_count: chain.sampled_addresses.len(),
         warm_iterations: args.warm_iterations,
-        wallet_build,
+        wallet_build: WalletBuildSummary::from(build),
         total_sst_bytes,
         total_logical_bytes,
         total_data_compressed_bytes,
@@ -1273,17 +1282,23 @@ mod tests {
 
         assert!(first.total_sst_bytes > 0);
         assert!(first.total_logical_bytes > 0);
-        assert!(
-            first
-                .column_families
-                .contains_key("transparent_spent_output")
-        );
+        let spent = first
+            .column_families
+            .get("transparent_spent_output")
+            .ok_or("the wallet report omitted the spent-output family")?;
+        assert_eq!(spent.num_entries, first.total_spent_outputs);
+        assert_eq!(spent.raw_value_bytes, first.total_spent_outputs * 35);
+        let undo = first
+            .column_families
+            .get("reorg_undo")
+            .ok_or("the wallet report omitted the reorg-undo family")?;
+        assert_eq!(undo.num_entries, first.wallet_build.retained_undo_rows);
+        assert!(undo.num_entries > 0);
         assert!(
             first
                 .column_families
                 .contains_key("transparent_address_transaction")
         );
-        assert!(first.column_families.contains_key("reorg_undo"));
         assert!(first.column_families.contains_key("block_hash_by_height"));
         assert_eq!(first.parity_digests, second.parity_digests);
         assert_eq!(

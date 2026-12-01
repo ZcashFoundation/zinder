@@ -298,12 +298,6 @@ pub struct ProjectorSection {
     /// Expected canonical store reorg window in blocks.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reorg_window_blocks: Option<u32>,
-    /// Fixed 16-byte lowercase hex build-owner identifier.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub build_owner_hex: Option<String>,
-    /// Lease duration in seconds for canonical build pinning.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub lease_duration_seconds: Option<u64>,
     /// Convergence timeout in seconds when acquiring a canonical fence.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fence_convergence_timeout_seconds: Option<u64>,
@@ -320,8 +314,6 @@ impl ProjectorSection {
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.reorg_window_blocks.is_none()
-            && self.build_owner_hex.is_none()
-            && self.lease_duration_seconds.is_none()
             && self.fence_convergence_timeout_seconds.is_none()
             && self.build.is_empty()
             && self.follow.is_empty()

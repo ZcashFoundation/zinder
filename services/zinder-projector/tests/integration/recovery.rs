@@ -195,8 +195,6 @@ fn write_projector_config(
         "wallet": { "path": root.join("wallet") },
         "projector": {
             "reorg_window_blocks": reorg_window,
-            "build_owner_hex": "00112233445566778899aabbccddeeff",
-            "lease_duration_seconds": 14400,
         },
         "ingest_control": { "addr": format!("http://{ingest}"), "bearer_token_path": token },
         "projector_control": {

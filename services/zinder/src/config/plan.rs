@@ -30,7 +30,6 @@ const DEFAULT_INDEX_OPS_LISTEN_ADDR: &str = "127.0.0.1:9105";
 const DEFAULT_INGEST_CONTROL_ADDR: &str = "127.0.0.1:9100";
 const DEFAULT_QUERY_ADDR: &str = "127.0.0.1:9102";
 const DEFAULT_EXPLORER_ADDR: &str = "127.0.0.1:9068";
-const DEFAULT_CO_SUPERVISED_LEASE_DURATION_SECONDS: u64 = 14_400;
 
 struct DerivedWiring {
     profile: DeploymentProfile,
@@ -606,12 +605,6 @@ fn apply_role_overrides(
             | ServiceRole::CompatLightwalletd
     ) {
         role_cfg.deployment.profile = Some(wiring.profile);
-    }
-    if role == ServiceRole::Projector {
-        role_cfg
-            .projector
-            .lease_duration_seconds
-            .get_or_insert(DEFAULT_CO_SUPERVISED_LEASE_DURATION_SECONDS);
     }
     apply_storage_overrides(role, role_cfg, wiring);
     apply_control_and_endpoint_overrides(role, role_cfg, wiring)?;

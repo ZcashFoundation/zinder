@@ -30,6 +30,12 @@ A retained epoch still answers after a reorg replaces its blocks, because a pin 
 
 A reader keeps at most three replaced epochs open. While retained epochs and slow streams hold all of them, it postpones publishing new blocks. After the last retained epoch expires, streams have up to 30 seconds to release their read views. All generations share the configured block cache for each store. The [storage backend](storage-backend.md#how-readers-pin-a-consistent-view) describes the per-generation memory. A burst of blocks that no workflow reads by epoch does not wait on retention.
 
+## Wallet projection construction
+
+The projector bulk-loads the retained canonical block facts through the settled tip and validates the loaded rows after a cold reopen. It refreshes its canonical secondary and applies the remaining replay tail with the wallet transition planner. The tail rows and the READY control record commit together. Following starts at the authenticated canonical cursor in that record.
+
+A spent-output row stores the spending transaction ID, block height, transaction index, and input index. The outpoint is the row key. The reader resolves the spending block hash from the wallet's height index. Above the settled tip, undo records carry the unspent output displaced by each spend of a prior block's output. A rollback restores that output and its address indexes directly from the undo record. Settlement prunes the undo records at and below the new settled tip.
+
 ## Methods
 
 The service advertises a method's capability string only when this deployment can answer it. Call `ServerInfo` and check the capability before you rely on a method. A method that is not advertised fails with `FAILED_PRECONDITION` and `ENDPOINT_CAPABILITY_UNAVAILABLE` before it reads anything.

@@ -1,0 +1,7 @@
+kind: changed
+body: 'Wallet projection stores now use wallet projection store schema v4 with v3 compact spend and reorg-undo row-value encodings, build settled history through the canonical settled tip without build or retention leases while gating publication on settled-prefix and target-fence verification, and reject removed keys `projector.build_owner_hex` and `projector.lease_duration_seconds` (`ZINDER_PROJECTOR__BUILD_OWNER_HEX`, `ZINDER_PROJECTOR__LEASE_DURATION_SECONDS`). On upgrade, stop all processes opening the wallet projection, remove any `projector.build_owner_hex` and `projector.lease_duration_seconds` settings, move aside or delete only the pre-upgrade `<wallet>` directory while keeping `<wallet>.build-lock` in place, and restart `zinder-projector` or `zinder index` to rebuild the v4 wallet projection from the preserved canonical store; roll back by stopping wallet processes, restoring a preserved pre-upgrade `<wallet>` directory (retaining `<wallet>.build-lock`) or rebuilding under the previous release from the preserved canonical store.'
+time: 2026-12-01T18:48:00Z
+custom:
+    Bump: minor
+    PR: "946"
+    Upgrade: projection-layout

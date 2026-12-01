@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rust_rocksdb::{WriteBatch, WriteOptions};
+use rust_rocksdb::{IteratorMode, WriteBatch, WriteOptions};
 use zinder_core::{
     BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
     CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestBuilder,
@@ -253,7 +253,7 @@ impl RocksDbWalletStore {
             CanonicalEventKind::Committed | CanonicalEventKind::Reorged => UndoSuffixCheck::Full,
         };
 
-        let mut planner = WalletTransitionPlanner::new(self, max_logical_bytes);
+        let mut planner = WalletTransitionPlanner::new(self, max_logical_bytes)?;
         match event.kind() {
             CanonicalEventKind::Committed => {
                 validate_committed_event_shape(&planner, event, resulting_fence)?;
@@ -291,7 +291,7 @@ impl RocksDbWalletStore {
             event_cursor,
         )?;
         self.publish_planned_transition(
-            planner.into_publication(source_position),
+            planner.into_publication(source_position)?,
             cancelled_before_write,
         )
     }
@@ -386,7 +386,7 @@ impl RocksDbWalletStore {
             target_fence.visible_tip(),
         )?;
 
-        let mut planner = WalletTransitionPlanner::new(self, max_logical_bytes);
+        let mut planner = WalletTransitionPlanner::new(self, max_logical_bytes)?;
         if let Some(rollback_range) = rollback_range {
             validate_reconciliation_rollback_range(&planner, rollback_range)?;
             planner.rollback_range(rollback_range)?;
@@ -428,7 +428,7 @@ impl RocksDbWalletStore {
             event_cursor,
         )?;
         self.publish_planned_transition(
-            planner.into_publication(source_position),
+            planner.into_publication(source_position)?,
             cancelled_before_write,
         )
     }
@@ -456,7 +456,6 @@ impl RocksDbWalletStore {
             network: self.control.network,
             supported_reorg_depth: self.control.supported_reorg_depth,
             writer_generation,
-            build_lease: None,
             build_state: WalletProjectionBuildState::Ready(ready_evidence.clone()),
         };
         let encoded_control = next_control.encode()?;
@@ -541,6 +540,8 @@ impl RocksDbWalletStore {
 pub(crate) struct PlannedProjectionAdvance {
     rows: PlannedRows,
     logical_bytes: TransitionLogicalByteAccounting,
+    /// Peak logical reorg-undo footprint reached before settled pruning.
+    pub(crate) peak_undo_bytes: u64,
     /// Last block the planned rows project.
     pub(crate) tip: BlockId,
     /// Settled boundary above which the planned undo rows remain.
@@ -557,6 +558,13 @@ pub(crate) struct PlannedProjectionAdvance {
     pub(crate) utxo_summary: WalletUtxoSetSummary,
 }
 
+/// Logical-byte and retained-undo budgets enforced while planning a replay advance.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ProjectionAdvanceBudgets {
+    pub(crate) max_logical_bytes: NonZeroU64,
+    pub(crate) max_undo_bytes: u64,
+}
+
 /// Plans one bounded canonical replay on top of `base` without writing.
 ///
 /// The replay must start immediately above the base tip. Undo rows at or
@@ -565,7 +573,7 @@ pub(crate) struct PlannedProjectionAdvance {
 pub(crate) fn plan_projection_advance<Base, I>(
     (bounded_open, control): (&BoundedRocksDbOpen, &WalletStoreControlRecord),
     base: &Base,
-    max_logical_bytes: NonZeroU64,
+    budgets: ProjectionAdvanceBudgets,
     (replay_range, replay_rows): (BlockHeightRange, I),
     resulting_settled_tip: BlockId,
 ) -> Result<PlannedProjectionAdvance, RocksDbWalletError>
@@ -573,16 +581,23 @@ where
     Base: ProjectedRowsEvidence + ?Sized,
     I: IntoIterator<Item = Result<ValidatedCanonicalBlockReplay, CanonicalStoreError>>,
 {
-    let max_logical_bytes = validate_transition_logical_byte_limit(max_logical_bytes)?;
-    let mut planner =
-        WalletTransitionPlanner::from_base(bounded_open, control, base, max_logical_bytes);
+    let max_logical_bytes = validate_transition_logical_byte_limit(budgets.max_logical_bytes)?;
+    let mut planner = WalletTransitionPlanner::from_base(
+        bounded_open,
+        control,
+        base,
+        max_logical_bytes,
+        Some(budgets.max_undo_bytes),
+    )?;
     planner.apply_replay_range(replay_range, replay_rows)?;
     planner.advance_settled_tip(resulting_settled_tip)?;
     planner.require_publishable_undo_suffix(UndoSuffixCheck::Full)?;
+    planner.flush_balance_accumulator()?;
     let (projection_accumulator, projection_digest) = planner.accumulator.finish_with_accumulator();
     Ok(PlannedProjectionAdvance {
         rows: planner.overlay,
         logical_bytes: planner.logical_bytes,
+        peak_undo_bytes: planner.peak_undo_bytes,
         tip: planner.current_tip,
         settled_tip: planner.settled_tip,
         source_sequence_digest: planner.source_sequence_digest,
@@ -593,33 +608,33 @@ where
     })
 }
 
-/// One fenced publication, assembled and checked against the persisted
+/// One build publication, assembled and checked against the persisted
 /// control record, that waits only for its synchronous write.
 ///
 /// Preparation does every fallible or slow step before the write: encoding,
 /// logical-byte accounting, batch assembly, and the control read. A caller
-/// that must authorize the write, such as a READY handoff, does so between
+/// that must authorize the write, such as a source fence check, does so between
 /// preparation and [`Self::write`].
-pub(crate) struct PreparedFencedPublication<'publication> {
+pub(crate) struct PreparedBuildPublication<'publication> {
     bounded_open: &'publication BoundedRocksDbOpen,
     next_control: &'publication WalletStoreControlRecord,
     batch: WriteBatch,
     operation: &'static str,
 }
 
-impl PreparedFencedPublication<'_> {
+impl PreparedBuildPublication<'_> {
     /// Writes the batch synchronously and confirms it by reading the control
     /// record back.
     pub(crate) fn write(self) -> Result<(), RocksDbWalletError> {
         let mut write_options = WriteOptions::default();
         write_options.set_sync(true);
-        crash_point("wallet_projection.fenced_advance.before_atomic_write");
+        crash_point("wallet_projection.build_publication.before_atomic_write");
         let written = self
             .bounded_open
             .db
             .write_opt(&self.batch, &write_options)
             .map_err(|source| RocksDbWalletError::rocksdb(self.operation, source));
-        crash_point("wallet_projection.fenced_advance.after_atomic_write");
+        crash_point("wallet_projection.build_publication.after_atomic_write");
         confirm_publication(
             self.bounded_open,
             self.next_control,
@@ -639,7 +654,7 @@ pub(crate) fn prepare_projection_advance<'publication>(
     expected_control: &WalletStoreControlRecord,
     planned: PlannedProjectionAdvance,
     next_control: &'publication WalletStoreControlRecord,
-) -> Result<PreparedFencedPublication<'publication>, RocksDbWalletError> {
+) -> Result<PreparedBuildPublication<'publication>, RocksDbWalletError> {
     let PlannedProjectionAdvance {
         rows,
         mut logical_bytes,
@@ -657,11 +672,11 @@ pub(crate) fn prepare_projection_advance<'publication>(
         &encoded_control,
     )?;
     require_unchanged_control(bounded_open, expected_control)?;
-    Ok(PreparedFencedPublication {
+    Ok(PreparedBuildPublication {
         bounded_open,
         next_control,
         batch,
-        operation: "fenced advance",
+        operation: "cold build tail publication",
     })
 }
 
@@ -669,12 +684,13 @@ pub(crate) fn prepare_projection_advance<'publication>(
 /// writes no rows.
 ///
 /// The control record is held to `max_logical_bytes` like any transition.
+#[cfg(test)]
 pub(crate) fn prepare_control_only<'publication>(
     bounded_open: &'publication BoundedRocksDbOpen,
     expected_control: &WalletStoreControlRecord,
     next_control: &'publication WalletStoreControlRecord,
     max_logical_bytes: NonZeroU64,
-) -> Result<PreparedFencedPublication<'publication>, RocksDbWalletError> {
+) -> Result<PreparedBuildPublication<'publication>, RocksDbWalletError> {
     let mut logical_bytes = TransitionLogicalByteAccounting::new(
         validate_transition_logical_byte_limit(max_logical_bytes)?,
     );
@@ -689,11 +705,11 @@ pub(crate) fn prepare_control_only<'publication>(
         &encoded_control,
     );
     require_unchanged_control(bounded_open, expected_control)?;
-    Ok(PreparedFencedPublication {
+    Ok(PreparedBuildPublication {
         bounded_open,
         next_control,
         batch,
-        operation: "fenced control publication",
+        operation: "cold build control publication",
     })
 }
 
@@ -703,7 +719,7 @@ fn require_unchanged_control(
 ) -> Result<(), RocksDbWalletError> {
     if decode_only_control(bounded_open)? != *expected_control {
         return Err(RocksDbWalletError::AdmissionChanged {
-            reason: "wallet control changed before the fenced advance",
+            reason: "wallet control changed before cold build publication",
         });
     }
     Ok(())
@@ -747,7 +763,7 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
-/// Makes the next fenced publication on this thread report an unconfirmed
+/// Makes the next build publication on this thread report an unconfirmed
 /// write after its synchronous write succeeds.
 #[cfg(test)]
 pub(crate) fn fail_next_publication_confirmation() {
@@ -1126,16 +1142,28 @@ pub(crate) fn validate_transition_logical_byte_limit(
     Ok(requested_bytes)
 }
 
+/// Fixed logical byte sizes of reorg-undo framing and key fields in `rows.rs`.
+const BLOCK_HEIGHT_KEY_BYTES: u64 = 4;
+const OUTPOINT_KEY_BYTES: u64 = 36;
+const ADDRESS_TRANSACTION_KEY_BYTES: u64 = 40;
+const DISPLACED_OUTPUT_PREFIX_BYTES: u64 = OUTPOINT_KEY_BYTES + 4;
+const REORG_UNDO_FIXED_VALUE_BYTES: u64 = 32 + 32 + (2 + 8 + 32) * 2 + 12;
+
 /// Logical bytes that one transition holds against its limit before its write.
 ///
 /// The plan keeps one final entry per distinct row it touches, and the write
 /// batch that publishes it copies exactly those entries, so each entry counts
-/// twice. The control record joins the batch last and counts once.
+/// twice. In-progress block undo header and displaced-output entries reserve
+/// their overlay and batch share while the block is planned before entering the
+/// `reorg_undo` overlay entry. The control record joins the batch last and
+/// counts once.
 #[derive(Debug)]
 struct TransitionLogicalByteAccounting {
     limit: u64,
     /// Key and final value bytes of every distinct row the plan touches.
     overlay: u64,
+    /// Staged key/value bytes for the in-progress block's `reorg_undo` entry.
+    staged_undo: u64,
     control: u64,
 }
 
@@ -1144,6 +1172,7 @@ impl TransitionLogicalByteAccounting {
         Self {
             limit,
             overlay: 0,
+            staged_undo: 0,
             control: 0,
         }
     }
@@ -1165,13 +1194,24 @@ impl TransitionLogicalByteAccounting {
         self.replace_overlay_entry(key, previous_overlay, None)
     }
 
+    fn reserve_staged_undo(&mut self, additional_bytes: u64) -> Result<(), RocksDbWalletError> {
+        let next_staged = checked_transition_bytes(self.staged_undo, additional_bytes)?;
+        self.ensure_within_limit(self.overlay, next_staged, self.control)?;
+        self.staged_undo = next_staged;
+        Ok(())
+    }
+
+    const fn clear_staged_undo(&mut self) {
+        self.staged_undo = 0;
+    }
+
     fn reserve_control(
         &mut self,
         key: &[u8],
         encoded_control: &[u8],
     ) -> Result<(), RocksDbWalletError> {
         let control_bytes = logical_entry_bytes(key, Some(encoded_control))?;
-        self.ensure_within_limit(self.overlay, control_bytes)?;
+        self.ensure_within_limit(self.overlay, self.staged_undo, control_bytes)?;
         self.control = control_bytes;
         Ok(())
     }
@@ -1193,7 +1233,7 @@ impl TransitionLogicalByteAccounting {
             .ok_or(RocksDbWalletError::TransitionLogicalByteAccountingOverflow)?;
         let next_overlay_bytes =
             checked_transition_bytes(next_overlay_bytes, next_overlay_entry_bytes)?;
-        self.ensure_within_limit(next_overlay_bytes, self.control)?;
+        self.ensure_within_limit(next_overlay_bytes, self.staged_undo, self.control)?;
         self.overlay = next_overlay_bytes;
         Ok(())
     }
@@ -1201,9 +1241,11 @@ impl TransitionLogicalByteAccounting {
     fn ensure_within_limit(
         &self,
         overlay_bytes: u64,
+        staged_undo_bytes: u64,
         control_bytes: u64,
     ) -> Result<(), RocksDbWalletError> {
-        let planned_and_batched_bytes = overlay_bytes
+        let combined_overlay = checked_transition_bytes(overlay_bytes, staged_undo_bytes)?;
+        let planned_and_batched_bytes = combined_overlay
             .checked_mul(2)
             .ok_or(RocksDbWalletError::TransitionLogicalByteAccountingOverflow)?;
         let required_bytes = checked_transition_bytes(planned_and_batched_bytes, control_bytes)?;
@@ -1218,7 +1260,10 @@ impl TransitionLogicalByteAccounting {
 
     /// Bytes the planned rows and their write batch hold against the limit.
     const fn accounted_bytes(&self) -> u64 {
-        self.overlay.saturating_mul(2).saturating_add(self.control)
+        self.overlay
+            .saturating_add(self.staged_undo)
+            .saturating_mul(2)
+            .saturating_add(self.control)
     }
 
     /// Bytes of the limit that the planned rows and their write batch leave
@@ -1377,11 +1422,32 @@ impl DurableReadMemo {
                 .checked_sub(entry_bytes)
                 .ok_or(RocksDbWalletError::TransitionLogicalByteAccountingOverflow)?;
         }
+        self.trim_to_available(available_bytes);
+        Ok(())
+    }
+
+    fn trim_to_available(&mut self, available_bytes: u64) {
         if self.logical_bytes > available_bytes {
             *self = Self::default();
         }
-        Ok(())
     }
+}
+
+fn durable_undo_logical_bytes(
+    bounded_open: &BoundedRocksDbOpen,
+) -> Result<u64, RocksDbWalletError> {
+    let column_family = column_family(bounded_open, REORG_UNDO_COLUMN_FAMILY)?;
+    let mut total = 0_u64;
+    for row in bounded_open
+        .db
+        .iterator_cf(&column_family, IteratorMode::Start)
+    {
+        let (key, encoded) = row.map_err(|source| {
+            RocksDbWalletError::rocksdb("wallet transition durable undo scan", source)
+        })?;
+        total = checked_transition_bytes(total, logical_entry_bytes(&key, Some(&encoded))?)?;
+    }
+    Ok(total)
 }
 
 struct WalletTransitionPlanner<'store> {
@@ -1390,8 +1456,12 @@ struct WalletTransitionPlanner<'store> {
     durable_reads: DurableReadMemo,
     durable_point_reads: u64,
     logical_bytes: TransitionLogicalByteAccounting,
+    max_undo_bytes: Option<u64>,
+    current_undo_bytes: u64,
+    peak_undo_bytes: u64,
     accumulator: WalletProjectionDigestBuilder,
     accumulator_row_counts: zinder_wallet_projection::WalletProjectionFamilyRowCounts,
+    initial_balances: BTreeMap<[u8; 32], u64>,
     utxo_summary: WalletUtxoSetSummary,
     current_tip: BlockId,
     settled_tip: BlockId,
@@ -1401,12 +1471,16 @@ struct WalletTransitionPlanner<'store> {
 }
 
 impl<'store> WalletTransitionPlanner<'store> {
-    fn new(store: &'store RocksDbWalletStore, max_logical_bytes: u64) -> Self {
+    fn new(
+        store: &'store RocksDbWalletStore,
+        max_logical_bytes: u64,
+    ) -> Result<Self, RocksDbWalletError> {
         Self::from_base(
             &store.bounded_open,
             &store.control,
             &store.ready_evidence,
             max_logical_bytes,
+            None,
         )
     }
 
@@ -1415,28 +1489,123 @@ impl<'store> WalletTransitionPlanner<'store> {
         control: &WalletStoreControlRecord,
         base: &Base,
         max_logical_bytes: u64,
-    ) -> Self
+        max_undo_bytes: Option<u64>,
+    ) -> Result<Self, RocksDbWalletError>
     where
         Base: ProjectedRowsEvidence + ?Sized,
     {
-        Self {
+        let (current_undo_bytes, peak_undo_bytes) = if let Some(limit_bytes) = max_undo_bytes {
+            let initial_undo_bytes = if base.projected_row_counts().reorg_undo_count > 0 {
+                durable_undo_logical_bytes(bounded_open)?
+            } else {
+                0
+            };
+            if initial_undo_bytes > limit_bytes {
+                return Err(RocksDbWalletError::AccountedReorgUndoMemoryLimit {
+                    limit_bytes,
+                    required_bytes: initial_undo_bytes,
+                });
+            }
+            (initial_undo_bytes, initial_undo_bytes)
+        } else {
+            (0, 0)
+        };
+        Ok(Self {
             bounded_open,
             overlay: BTreeMap::new(),
             durable_reads: DurableReadMemo::default(),
             durable_point_reads: 0,
             logical_bytes: TransitionLogicalByteAccounting::new(max_logical_bytes),
+            max_undo_bytes,
+            current_undo_bytes,
+            peak_undo_bytes,
             accumulator: WalletProjectionDigestBuilder::from_parts(
                 base.projected_accumulator().clone(),
                 base.projected_row_counts(),
             ),
             accumulator_row_counts: base.projected_row_counts(),
+            initial_balances: BTreeMap::new(),
             utxo_summary: base.projected_utxo_summary().clone(),
             current_tip: base.projected_tip(),
             settled_tip: base.projected_settled_tip(),
             source_sequence_digest: base.projected_sequence_digest(),
             supported_reorg_depth: control.supported_reorg_depth,
             network: control.network,
+        })
+    }
+
+    const fn ensure_undo_budget(&self, total_undo_bytes: u64) -> Result<(), RocksDbWalletError> {
+        if let Some(limit_bytes) = self.max_undo_bytes
+            && total_undo_bytes > limit_bytes
+        {
+            return Err(RocksDbWalletError::AccountedReorgUndoMemoryLimit {
+                limit_bytes,
+                required_bytes: total_undo_bytes,
+            });
         }
+        Ok(())
+    }
+
+    fn stage_undo_bytes(
+        &mut self,
+        block_undo_bytes: &mut u64,
+        overlay_delta_bytes: u64,
+        undo_entry_delta_bytes: u64,
+    ) -> Result<(), RocksDbWalletError> {
+        let next_block_undo_bytes =
+            checked_transition_bytes(*block_undo_bytes, undo_entry_delta_bytes)?;
+        let next_total_undo_bytes =
+            checked_transition_bytes(self.current_undo_bytes, next_block_undo_bytes)?;
+        self.ensure_undo_budget(next_total_undo_bytes)?;
+        self.logical_bytes
+            .reserve_staged_undo(overlay_delta_bytes)?;
+        self.durable_reads
+            .trim_to_available(self.logical_bytes.unused_bytes());
+        *block_undo_bytes = next_block_undo_bytes;
+        self.peak_undo_bytes = self.peak_undo_bytes.max(next_total_undo_bytes);
+        Ok(())
+    }
+
+    fn begin_block_undo_staging(
+        &mut self,
+        block_height: BlockHeight,
+        block_undo_bytes: &mut u64,
+    ) -> Result<(), RocksDbWalletError> {
+        let height_key = block_height.value().to_be_bytes();
+        let overlay_header_bytes = if self
+            .overlay
+            .contains_key(&(REORG_UNDO_COLUMN_FAMILY, height_key.to_vec()))
+        {
+            REORG_UNDO_FIXED_VALUE_BYTES
+        } else {
+            checked_transition_bytes(BLOCK_HEIGHT_KEY_BYTES, REORG_UNDO_FIXED_VALUE_BYTES)?
+        };
+        let undo_header_bytes =
+            checked_transition_bytes(BLOCK_HEIGHT_KEY_BYTES, REORG_UNDO_FIXED_VALUE_BYTES)?;
+        self.stage_undo_bytes(block_undo_bytes, overlay_header_bytes, undo_header_bytes)
+    }
+
+    fn decrement_undo_bytes(&mut self, removed_bytes: u64) -> Result<(), RocksDbWalletError> {
+        if self.max_undo_bytes.is_some() {
+            self.current_undo_bytes = self
+                .current_undo_bytes
+                .checked_sub(removed_bytes)
+                .ok_or(RocksDbWalletError::TransitionLogicalByteAccountingOverflow)?;
+        } else {
+            self.current_undo_bytes = self.current_undo_bytes.saturating_sub(removed_bytes);
+        }
+        Ok(())
+    }
+
+    fn remove_undo_row(&mut self, key: &[u8], encoded: &[u8]) -> Result<(), RocksDbWalletError> {
+        let removed_bytes = logical_entry_bytes(key, Some(encoded))?;
+        self.remove_row_after_value_observed(
+            WalletProjectionRowFamily::ReorgUndo,
+            REORG_UNDO_COLUMN_FAMILY,
+            key,
+            encoded,
+        )?;
+        self.decrement_undo_bytes(removed_bytes)
     }
 
     fn apply_replay_range<I>(
@@ -1474,12 +1643,13 @@ impl<'store> WalletTransitionPlanner<'store> {
     /// Ends the plan with its planned rows, the READY evidence they publish,
     /// and their accounting, dropping the remembered durable reads.
     fn into_publication(
-        self,
+        mut self,
         source_position: WalletProjectionSourcePosition,
-    ) -> PlannedPublication {
+    ) -> Result<PlannedPublication, RocksDbWalletError> {
+        self.flush_balance_accumulator()?;
         let (projection_accumulator, projection_digest) =
             self.accumulator.finish_with_accumulator();
-        PlannedPublication {
+        Ok(PlannedPublication {
             rows: self.overlay,
             ready_evidence: WalletProjectionReadyEvidence {
                 source_position,
@@ -1492,7 +1662,7 @@ impl<'store> WalletTransitionPlanner<'store> {
             },
             logical_bytes: self.logical_bytes,
             durable_point_reads: self.durable_point_reads,
-        }
+        })
     }
 
     fn apply_replay(
@@ -1555,9 +1725,14 @@ impl<'store> WalletTransitionPlanner<'store> {
             &block_hash_row.encode_key(),
             block_hash_row.encode_value().to_vec(),
         )?;
+        let retains_undo = block.height > self.settled_tip.height;
+        let mut staged_block_undo_bytes = 0_u64;
+        if retains_undo {
+            self.begin_block_undo_staging(block.height, &mut staged_block_undo_bytes)?;
+        }
         let mut created_outpoints = Vec::new();
         let mut created_outpoint_keys = BTreeSet::new();
-        let mut spent_outpoints = Vec::new();
+        let mut displaced_outputs = Vec::new();
         let mut address_transaction_keys = Vec::new();
 
         for (transaction_index, transaction) in facts.transactions.iter().enumerate() {
@@ -1598,15 +1773,24 @@ impl<'store> WalletTransitionPlanner<'store> {
                         return Err(zinder_wallet_projection::WalletProjectionContractError::MissingTransparentPredecessor.into());
                     }
                 };
-                self.remove_unspent(&output)?;
+                let encoded_output_len = self.remove_unspent(&output)?;
                 touched_addresses.insert(output.address_script_hash.as_bytes());
-                self.insert_spent(&StoredWalletSpentOutput::new(
-                    output,
-                    transaction_position,
-                    input.input_index,
-                ))?;
-                if !created_outpoint_keys.contains(&key) {
-                    spent_outpoints.push(key);
+                self.insert_spent(
+                    key,
+                    StoredWalletSpentOutput::new(transaction_position, input.input_index),
+                )?;
+                if retains_undo && !created_outpoint_keys.contains(&key) {
+                    let displaced_entry_bytes = DISPLACED_OUTPUT_PREFIX_BYTES
+                        .checked_add(u64::try_from(encoded_output_len).map_err(|_| {
+                            RocksDbWalletError::TransitionLogicalByteAccountingOverflow
+                        })?)
+                        .ok_or(RocksDbWalletError::TransitionLogicalByteAccountingOverflow)?;
+                    self.stage_undo_bytes(
+                        &mut staged_block_undo_bytes,
+                        displaced_entry_bytes,
+                        displaced_entry_bytes,
+                    )?;
+                    displaced_outputs.push(output);
                 }
             }
 
@@ -1622,12 +1806,6 @@ impl<'store> WalletTransitionPlanner<'store> {
                 }
                 let outpoint = TransparentOutPoint::new(transaction_id, output.output_index);
                 let key = WalletOutpointKey::new(outpoint);
-                if self.read_unspent(key)?.is_some() || self.read_spent(key)?.is_some() {
-                    return Err(
-                        zinder_wallet_projection::WalletProjectionContractError::DuplicateOutput
-                            .into(),
-                    );
-                }
                 let unspent = StoredWalletUnspentOutput::new(
                     outpoint,
                     output.address_script_hash,
@@ -1637,8 +1815,15 @@ impl<'store> WalletTransitionPlanner<'store> {
                 )?;
                 self.insert_unspent(&unspent)?;
                 touched_addresses.insert(output.address_script_hash.as_bytes());
-                created_outpoints.push(key);
-                created_outpoint_keys.insert(key);
+                if retains_undo {
+                    self.stage_undo_bytes(
+                        &mut staged_block_undo_bytes,
+                        OUTPOINT_KEY_BYTES,
+                        OUTPOINT_KEY_BYTES,
+                    )?;
+                    created_outpoints.push(key);
+                    created_outpoint_keys.insert(key);
+                }
             }
 
             for address_bytes in touched_addresses {
@@ -1650,12 +1835,19 @@ impl<'store> WalletTransitionPlanner<'store> {
                     transaction_id,
                     block.hash,
                 ))?;
-                address_transaction_keys.push(key);
+                if retains_undo {
+                    self.stage_undo_bytes(
+                        &mut staged_block_undo_bytes,
+                        ADDRESS_TRANSACTION_KEY_BYTES,
+                        ADDRESS_TRANSACTION_KEY_BYTES,
+                    )?;
+                    address_transaction_keys.push(key);
+                }
             }
         }
 
         created_outpoints.sort_unstable();
-        spent_outpoints.sort_unstable();
+        displaced_outputs.sort_unstable_by_key(|output| WalletOutpointKey::new(output.outpoint));
         address_transaction_keys.sort_unstable();
         let undo = WalletReorgUndo {
             block,
@@ -1663,7 +1855,7 @@ impl<'store> WalletTransitionPlanner<'store> {
             source_sequence_digest_before,
             source_sequence_digest_after,
             created_outpoints,
-            spent_outpoints,
+            displaced_outputs,
             address_transaction_keys,
         };
         self.retain_undo(&undo)
@@ -1675,12 +1867,18 @@ impl<'store> WalletTransitionPlanner<'store> {
         }
         let key = undo.encode_key();
         let encoded = undo.encode_value()?;
+        let entry_bytes = logical_entry_bytes(&key, Some(&encoded))?;
+        let next_undo_bytes = checked_transition_bytes(self.current_undo_bytes, entry_bytes)?;
+        self.ensure_undo_budget(next_undo_bytes)?;
+        self.logical_bytes.clear_staged_undo();
         self.insert_row(
             WalletProjectionRowFamily::ReorgUndo,
             REORG_UNDO_COLUMN_FAMILY,
             &key,
             encoded,
         )?;
+        self.current_undo_bytes = next_undo_bytes;
+        self.peak_undo_bytes = self.peak_undo_bytes.max(next_undo_bytes);
         Ok(())
     }
 
@@ -1790,12 +1988,7 @@ impl<'store> WalletTransitionPlanner<'store> {
                 });
             }
             previous_digest_after = Some(undo.source_sequence_digest_after);
-            self.remove_row_after_value_observed(
-                WalletProjectionRowFamily::ReorgUndo,
-                REORG_UNDO_COLUMN_FAMILY,
-                &height.value().to_be_bytes(),
-                &encoded,
-            )?;
+            self.remove_undo_row(&height.value().to_be_bytes(), &encoded)?;
             if is_last_pruned {
                 break;
             }
@@ -1888,22 +2081,17 @@ impl<'store> WalletTransitionPlanner<'store> {
         for key in &undo.created_outpoints {
             self.remove_created_outpoint(*key, undo.block)?;
         }
-        for key in &undo.spent_outpoints {
-            let spent = self.remove_spent(*key)?;
+        for output in &undo.displaced_outputs {
+            let spent = self.remove_spent(WalletOutpointKey::new(output.outpoint))?;
             if spent.spent_at.block_height != undo.block.height {
                 return Err(RocksDbWalletError::ProjectionTransitionRejected {
                     reason: "wallet undo restores a spend from a different block",
                 });
             }
-            self.insert_unspent(&spent.output)?;
+            self.insert_unspent(output)?;
         }
         self.remove_block_hash(undo.block)?;
-        self.remove_row_after_value_observed(
-            WalletProjectionRowFamily::ReorgUndo,
-            REORG_UNDO_COLUMN_FAMILY,
-            &undo.encode_key(),
-            encoded_undo,
-        )
+        self.remove_undo_row(&undo.encode_key(), encoded_undo)
     }
 
     fn remove_block_hash(&mut self, block: BlockId) -> Result<(), RocksDbWalletError> {
@@ -1936,12 +2124,9 @@ impl<'store> WalletTransitionPlanner<'store> {
         let spent = self.read_spent(key)?;
         match (unspent, spent) {
             (Some(output), None) if output.created_at.block_height == block.height => {
-                self.remove_unspent(&output)
+                self.remove_unspent(&output).map(|_| ())
             }
-            (None, Some(output))
-                if output.output.created_at.block_height == block.height
-                    && output.spent_at.block_height == block.height =>
-            {
+            (None, Some(output)) if output.spent_at.block_height == block.height => {
                 self.remove_spent(key).map(|_| ())
             }
             (Some(_), Some(_)) => Err(RocksDbWalletError::ProjectionTransitionRejected {
@@ -1974,7 +2159,7 @@ impl<'store> WalletTransitionPlanner<'store> {
         key: WalletOutpointKey,
     ) -> Result<Option<StoredWalletSpentOutput>, RocksDbWalletError> {
         self.raw(TRANSPARENT_SPENT_OUTPUT_COLUMN_FAMILY, key.as_bytes())?
-            .map(|encoded| StoredWalletSpentOutput::decode_value(key, &encoded).map_err(Into::into))
+            .map(|encoded| StoredWalletSpentOutput::decode_value(&encoded).map_err(Into::into))
             .transpose()
     }
 
@@ -2015,7 +2200,7 @@ impl<'store> WalletTransitionPlanner<'store> {
     fn remove_unspent(
         &mut self,
         output: &StoredWalletUnspentOutput,
-    ) -> Result<(), RocksDbWalletError> {
+    ) -> Result<usize, RocksDbWalletError> {
         let key = WalletOutpointKey::new(output.outpoint);
         let encoded = output.encode_value()?;
         let observed = self
@@ -2028,6 +2213,7 @@ impl<'store> WalletTransitionPlanner<'store> {
                 reason: "wallet unspent output bytes differ from its decoded row",
             });
         }
+        let encoded_len = observed.len();
         let address_key = WalletAddressUnspentOutputKey::from_parts(
             output.address_script_hash,
             output.created_at.block_height,
@@ -2061,17 +2247,20 @@ impl<'store> WalletTransitionPlanner<'store> {
         )?;
         self.subtract_balance(output.address_script_hash, output.value_zat)?;
         self.commit_remove_unspent(output);
-        Ok(())
+        Ok(encoded_len)
     }
 
-    fn insert_spent(&mut self, spent: &StoredWalletSpentOutput) -> Result<(), RocksDbWalletError> {
-        let key = WalletOutpointKey::new(spent.output.outpoint);
+    fn insert_spent(
+        &mut self,
+        key: WalletOutpointKey,
+        spent: StoredWalletSpentOutput,
+    ) -> Result<(), RocksDbWalletError> {
         if self.read_spent(key)?.is_some() {
             return Err(
                 zinder_wallet_projection::WalletProjectionContractError::DuplicateSpend.into(),
             );
         }
-        let encoded = spent.encode_value()?;
+        let encoded = spent.encode_value();
         self.insert_row_after_absence_observed(
             WalletProjectionRowFamily::TransparentSpentOutput,
             TRANSPARENT_SPENT_OUTPUT_COLUMN_FAMILY,
@@ -2089,7 +2278,7 @@ impl<'store> WalletTransitionPlanner<'store> {
             .ok_or(RocksDbWalletError::ProjectionTransitionRejected {
                 reason: "wallet spent output is absent while reversing a reorg",
             })?;
-        let spent = StoredWalletSpentOutput::decode_value(key, &encoded)?;
+        let spent = StoredWalletSpentOutput::decode_value(&encoded)?;
         self.remove_row_after_value_observed(
             WalletProjectionRowFamily::TransparentSpentOutput,
             TRANSPARENT_SPENT_OUTPUT_COLUMN_FAMILY,
@@ -2303,25 +2492,82 @@ impl<'store> WalletTransitionPlanner<'store> {
                 address_script_hash: address,
                 balance_zat: current,
             };
-            self.remove_row(
-                WalletProjectionRowFamily::TransparentAddressBalance,
-                TRANSPARENT_ADDRESS_BALANCE_COLUMN_FAMILY,
-                &key,
-                &previous.encode_value(),
-            )?;
+            let observed = self
+                .raw(TRANSPARENT_ADDRESS_BALANCE_COLUMN_FAMILY, &key)?
+                .ok_or(RocksDbWalletError::ProjectionTransitionRejected {
+                    reason: "wallet transition attempts to remove an absent logical row",
+                })?;
+            if observed != previous.encode_value() {
+                return Err(RocksDbWalletError::ProjectionTransitionRejected {
+                    reason: "wallet transition logical row differs from its expected durable bytes",
+                });
+            }
+        } else if self
+            .raw(TRANSPARENT_ADDRESS_BALANCE_COLUMN_FAMILY, &key)?
+            .is_some()
+        {
+            return Err(RocksDbWalletError::ProjectionTransitionRejected {
+                reason: "wallet transition attempts to overwrite an existing logical row",
+            });
         }
+        self.initial_balances.entry(key).or_insert(current);
         if next > 0 {
             let replacement = WalletAddressBalance {
                 address_script_hash: address,
                 balance_zat: next,
             };
-            self.insert_row(
-                WalletProjectionRowFamily::TransparentAddressBalance,
+            self.put_raw(
                 TRANSPARENT_ADDRESS_BALANCE_COLUMN_FAMILY,
                 &key,
                 replacement.encode_value().to_vec(),
             )?;
+        } else if current > 0 {
+            self.delete_raw(TRANSPARENT_ADDRESS_BALANCE_COLUMN_FAMILY, &key)?;
         }
+        Ok(())
+    }
+
+    fn flush_balance_accumulator(&mut self) -> Result<(), RocksDbWalletError> {
+        let initial_balances = std::mem::take(&mut self.initial_balances);
+        for (key, initial) in initial_balances {
+            let address = TransparentAddressScriptHash::from_bytes(key);
+            let overlay_value = self
+                .overlay
+                .get(&(TRANSPARENT_ADDRESS_BALANCE_COLUMN_FAMILY, key.to_vec()))
+                .ok_or(RocksDbWalletError::ProjectionTransitionRejected {
+                    reason: "planned wallet balance change missing from transition overlay",
+                })?;
+            let final_balance = match overlay_value.as_deref() {
+                Some(encoded) => WalletAddressBalance::decode(&key, encoded)?.balance_zat,
+                None => 0,
+            };
+            if initial == final_balance {
+                continue;
+            }
+            if initial > 0 {
+                let previous = WalletAddressBalance {
+                    address_script_hash: address,
+                    balance_zat: initial,
+                };
+                self.accumulator.remove_row(
+                    WalletProjectionRowFamily::TransparentAddressBalance,
+                    &key,
+                    &previous.encode_value(),
+                )?;
+            }
+            if final_balance > 0 {
+                let replacement = WalletAddressBalance {
+                    address_script_hash: address,
+                    balance_zat: final_balance,
+                };
+                self.accumulator.append_row(
+                    WalletProjectionRowFamily::TransparentAddressBalance,
+                    &key,
+                    &replacement.encode_value(),
+                )?;
+            }
+        }
+        self.accumulator_row_counts = self.accumulator.row_counts();
         Ok(())
     }
 
@@ -2350,26 +2596,6 @@ impl<'store> WalletTransitionPlanner<'store> {
         self.accumulator.append_row(family, key, &encoded_value)?;
         self.accumulator_row_counts = self.accumulator.row_counts();
         self.put_raw(column_family_name, key, encoded_value)
-    }
-
-    fn remove_row(
-        &mut self,
-        family: WalletProjectionRowFamily,
-        column_family_name: &'static str,
-        key: &[u8],
-        expected_value: &[u8],
-    ) -> Result<(), RocksDbWalletError> {
-        let observed = self.raw(column_family_name, key)?.ok_or(
-            RocksDbWalletError::ProjectionTransitionRejected {
-                reason: "wallet transition attempts to remove an absent logical row",
-            },
-        )?;
-        if observed != expected_value {
-            return Err(RocksDbWalletError::ProjectionTransitionRejected {
-                reason: "wallet transition logical row differs from its expected durable bytes",
-            });
-        }
-        self.remove_row_after_value_observed(family, column_family_name, key, expected_value)
     }
 
     fn remove_row_after_value_observed(
@@ -2492,11 +2718,10 @@ mod tests {
     };
     use zinder_testkit::process_crash;
     use zinder_wallet_projection::{
-        StoredWalletSpentOutput, WALLET_STORE_CONTROL_KEY, WalletAddressUnspentOutputKey,
-        WalletBlockHash, WalletCanonicalSourceIdentity, WalletOutpointKey,
-        WalletProjectionBuildLeaseRequest, WalletProjectionBuildOwner, WalletProjectionBuildState,
-        WalletProjectionContractError, WalletProjectionDigestBuilder,
-        WalletProjectionReadyEvidence, WalletProjectionRetainedEventAnchor,
+        StoredWalletSpentOutput, StoredWalletUnspentOutput, WALLET_STORE_CONTROL_KEY,
+        WalletAddressUnspentOutputKey, WalletBlockHash, WalletCanonicalSourceIdentity,
+        WalletOutpointKey, WalletProjectionBuildState, WalletProjectionContractError,
+        WalletProjectionDigestBuilder, WalletProjectionReadyEvidence,
         WalletProjectionSourcePosition, WalletReorgUndo, WalletStoreControlRecord,
         WalletUtxoSetSummary,
     };
@@ -2519,6 +2744,37 @@ mod tests {
             WalletColdValidationConfig, column_family, decode_only_control,
         },
     };
+
+    #[test]
+    fn cold_build_reopens_ready_after_unconfirmed_publication()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let sandbox = TempDir::new()?;
+        let PublishedCheckpointedWallet {
+            canonical_store,
+            initial_fence,
+            ..
+        } = publish_checkpointed_wallet(sandbox.path())?;
+        let path = sandbox.path().join("built-wallet");
+        super::fail_next_publication_confirmation();
+        assert!(matches!(
+            build_wallet_from_canonical(
+                &canonical_store,
+                &path,
+                RocksDbWalletBuildOptions::for_local_tests()
+            ),
+            Err(RocksDbWalletError::PublicationUnconfirmed { .. })
+        ));
+        let reopened = RocksDbWalletStore::open_ready_for_following(
+            &path,
+            Network::ZcashRegtest,
+            RocksDbResourceBudget::for_local_tests(),
+        )?;
+        assert_eq!(
+            reopened.ready_evidence().source_position.tip,
+            initial_fence.visible_tip()
+        );
+        Ok(())
+    }
 
     #[test]
     fn checkpointed_source_digest_advances_without_a_height_derived_count()
@@ -2913,6 +3169,140 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    const BUILD_PUBLICATION_CRASH_CHILD: &str = "transition::tests::build_publication_crash_child";
+
+    #[cfg(unix)]
+    #[test]
+    fn build_publication_crash_child() -> Result<(), Box<dyn std::error::Error>> {
+        let Some(child) = process_crash::crash_child() else {
+            return Ok(());
+        };
+        let mut secondary =
+            open_checkpointed_secondary(child.store_path(), "build-publication-crash-secondary")?;
+        crate::build_wallet_from_canonical_secondary(
+            &mut secondary,
+            child.store_path().join("crash-wallet"),
+            crate::RocksDbWalletBuildOptions::for_local_tests(),
+            || false,
+        )?;
+        Err("build publication completed without hitting crash point".into())
+    }
+
+    #[cfg(unix)]
+    fn seed_canonical_with_crash_append(
+        root: &Path,
+        address: TransparentAddressScriptHash,
+        crash_transaction_id: TransactionId,
+    ) -> Result<CanonicalEventFence, Box<dyn std::error::Error>> {
+        let published = publish_checkpointed_wallet(root)?;
+        let initial_fence = published.initial_fence;
+        let mut accumulator = checkpoint_accumulator(&published.activations, initial_fence)?;
+        let append_block = checkpointed_append_block(
+            &mut accumulator,
+            101,
+            [0xa0; 32],
+            [0xa1; 32],
+            vec![coinbase_output_transaction(
+                crash_transaction_id,
+                vec![TransparentOutputFact::new(
+                    0,
+                    CRASH_OUTPUT_VALUE_ZAT,
+                    [0xc9],
+                    address,
+                )],
+            )],
+        )?;
+        let (_canonical_store, append_fence) = published.canonical_store.commit_live_append(
+            CanonicalLiveAppend::new(
+                initial_fence,
+                append_block,
+                Vec::new(),
+                initial_fence.visible_tip(),
+                UnixTimestampMillis::new(1_750_000_100_001),
+            ),
+            &published.activations,
+        )?;
+        Ok(append_fence)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_publication_crashes_preserve_atomic_publish_across_process_abort()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let address = TransparentAddressScriptHash::from_bytes([0xc7; 32]);
+        let crash_transaction_id = TransactionId::from_bytes([0xc8; 32]);
+        let created_outpoint = TransparentOutPoint::new(crash_transaction_id, 0);
+        let options = crate::RocksDbWalletBuildOptions::for_local_tests();
+
+        let before_dir = TempDir::new()?;
+        let before_fence =
+            seed_canonical_with_crash_append(before_dir.path(), address, crash_transaction_id)?;
+        process_crash::run_crash_child(
+            BUILD_PUBLICATION_CRASH_CHILD,
+            before_dir.path(),
+            "wallet_projection.build_publication.before_atomic_write",
+        )?;
+        let before_wallet = before_dir.path().join("crash-wallet");
+        assert!(before_wallet.is_dir());
+        assert!(!crate::RocksDbWalletSecondary::primary_is_ready(
+            &before_wallet,
+            Network::ZcashRegtest
+        )?);
+        crate::RocksDbWalletBuildStore::open(
+            &before_wallet,
+            Network::ZcashRegtest,
+            options.resource_budget,
+        )?
+        .discard_unpublished()?;
+        assert!(!before_wallet.exists());
+        let mut secondary =
+            open_checkpointed_secondary(before_dir.path(), "build-publication-rebuild-secondary")?;
+        let rebuilt = crate::build_wallet_from_canonical_secondary(
+            &mut secondary,
+            &before_wallet,
+            options,
+            || false,
+        )?;
+        assert_eq!(
+            rebuilt.store.ready_evidence().source_position.tip,
+            before_fence.visible_tip()
+        );
+        assert_eq!(
+            rebuilt.store.address_balance(address)?,
+            CRASH_OUTPUT_VALUE_ZAT
+        );
+        drop(rebuilt);
+
+        let after_dir = TempDir::new()?;
+        let after_fence =
+            seed_canonical_with_crash_append(after_dir.path(), address, crash_transaction_id)?;
+        process_crash::run_crash_child(
+            BUILD_PUBLICATION_CRASH_CHILD,
+            after_dir.path(),
+            "wallet_projection.build_publication.after_atomic_write",
+        )?;
+        let after_wallet = after_dir.path().join("crash-wallet");
+        assert!(crate::RocksDbWalletSecondary::primary_is_ready(
+            &after_wallet,
+            Network::ZcashRegtest
+        )?);
+        let following = RocksDbWalletStore::open_ready_for_following(
+            &after_wallet,
+            Network::ZcashRegtest,
+            options.resource_budget,
+        )?;
+        let source = WalletCanonicalSourceIdentity::from_ready_evidence(following.ready_evidence());
+        let reopened = following.into_ready_store(source)?;
+        assert_eq!(
+            reopened.ready_evidence().source_position.tip,
+            after_fence.visible_tip()
+        );
+        assert_eq!(reopened.address_balance(address)?, CRASH_OUTPUT_VALUE_ZAT);
+        assert!(reopened.find_unspent_output(created_outpoint)?.is_some());
+        Ok(())
+    }
+
     /// Reopens the wallet at `expected_fence` and asserts that every row family
     /// the crash transition writes holds its rows exactly when `committed`.
     #[cfg(unix)]
@@ -2965,10 +3355,7 @@ mod tests {
                 undo.created_outpoints,
                 vec![WalletOutpointKey::new(created_outpoint)]
             );
-            assert_eq!(
-                undo.spent_outpoints,
-                [] as [zinder_wallet_projection::WalletOutpointKey; 0]
-            );
+            assert_eq!(undo.displaced_outputs, [] as [StoredWalletUnspentOutput; 0]);
             assert_eq!(undo.address_transaction_keys.len(), 1);
             assert_eq!(
                 undo.source_sequence_digest_after,
@@ -3082,17 +3469,7 @@ mod tests {
             1,
             RocksDbResourceBudget::for_local_tests(),
         )?;
-        let lease_request = WalletProjectionBuildLeaseRequest::new(
-            WalletProjectionBuildOwner::from_bytes([0x42; 16]),
-            initial_source,
-            WalletProjectionRetainedEventAnchor::new(initial_fence.chain_event_sequence()),
-            UnixTimestampMillis::new(u64::MAX),
-        );
-        let wallet_builder = RocksDbWalletBuilder::create_fresh(
-            wallet_build_store,
-            lease_request,
-            UnixTimestampMillis::new(0),
-        )?;
+        let wallet_builder = RocksDbWalletBuilder::create_fresh(wallet_build_store)?;
         let checkpoint_block_hash = WalletBlockHash::new(initial_fence.visible_tip());
         let encoded_key = checkpoint_block_hash.encode_key();
         let encoded_value = checkpoint_block_hash.encode_value();
@@ -3145,7 +3522,7 @@ mod tests {
                     progress: None,
                 },
             )?
-            .publish_ready(|| UnixTimestampMillis::new(0))?;
+            .publish_ready()?;
         Ok(())
     }
 
@@ -3585,16 +3962,15 @@ mod tests {
     /// remove it, reads its address-index row, reads its balance once to
     /// check the new total, once to compute it, and once to remove the old
     /// row, and proves its spent row absent: 7 reads. A created output proves
-    /// its unspent and spent rows absent, proves them absent again before it
-    /// inserts the output, proves its address-index row absent, and proves its
-    /// balance absent to check, compute, and insert the new total: 8 reads.
+    /// its unspent, spent, and address-index rows absent, and proves its
+    /// balance absent to check, compute, and insert the new total: 6 reads.
     /// The same-block spend proves its spent row absent again. Address
     /// transactions, block hashes, and undo rows cost what they cost with the memo.
     const fn unremembered_read_gate_keys_read() -> u64 {
         let spends = READ_GATE_SPENDS as u64;
         let created_outputs = READ_GATE_CREATED_OUTPUTS as u64;
         let touched_addresses = spends + created_outputs + 1;
-        7 * spends + 8 * created_outputs + 1 + touched_addresses + 3
+        7 * spends + 6 * created_outputs + 1 + touched_addresses + 3
     }
 
     #[test]
@@ -4725,7 +5101,7 @@ mod tests {
         let outpoint_key = [0x31; 36];
         let address_key = [0x32; 32];
         let mut planner =
-            WalletTransitionPlanner::new(&wallet, MAX_WALLET_PROJECTION_TRANSITION_LOGICAL_BYTES);
+            WalletTransitionPlanner::new(&wallet, MAX_WALLET_PROJECTION_TRANSITION_LOGICAL_BYTES)?;
         planner.put_raw(
             TRANSPARENT_UNSPENT_OUTPUT_COLUMN_FAMILY,
             &outpoint_key,
@@ -4744,7 +5120,7 @@ mod tests {
         )?;
         planner.delete_raw(TRANSPARENT_ADDRESS_BALANCE_COLUMN_FAMILY, &address_key)?;
         let planned_rows = planner
-            .into_publication(wallet.ready_evidence().source_position)
+            .into_publication(wallet.ready_evidence().source_position)?
             .rows;
         assert_eq!(planned_rows.len(), 3);
 
@@ -5117,30 +5493,49 @@ mod tests {
             })
             .cloned()
             .collect();
-        let spent_rows = before
-            .iter()
-            .map(|row| (row, false))
-            .chain(after.iter().map(|row| (row, true)));
-        for (((family_name, key), encoded), replayed) in spent_rows {
-            if *family_name != TRANSPARENT_SPENT_OUTPUT_COLUMN_FAMILY {
+        for ((family_name, key), encoded) in before.iter().chain(after) {
+            if *family_name != REORG_UNDO_COLUMN_FAMILY {
                 continue;
             }
-            let spent =
-                StoredWalletSpentOutput::decode_value(WalletOutpointKey::decode(key)?, encoded)?;
-            if !replayed && spent.spent_at.block_height == spent.output.created_at.block_height {
+            for output in WalletReorgUndo::decode(key, encoded)?.displaced_outputs {
+                keys.insert((
+                    TRANSPARENT_UNSPENT_OUTPUT_COLUMN_FAMILY,
+                    WalletOutpointKey::new(output.outpoint).as_bytes().to_vec(),
+                ));
+                keys.insert((
+                    TRANSPARENT_UNSPENT_OUTPUT_BY_ADDRESS_COLUMN_FAMILY,
+                    output.address_unspent_output_key().as_bytes().to_vec(),
+                ));
+            }
+        }
+        for ((family_name, key), encoded) in after {
+            if *family_name != REORG_UNDO_COLUMN_FAMILY {
                 continue;
             }
-            keys.insert((TRANSPARENT_UNSPENT_OUTPUT_COLUMN_FAMILY, key.clone()));
-            keys.insert((
-                TRANSPARENT_UNSPENT_OUTPUT_BY_ADDRESS_COLUMN_FAMILY,
-                WalletAddressUnspentOutputKey::from_parts(
-                    spent.output.address_script_hash,
-                    spent.output.created_at.block_height,
-                    spent.output.outpoint,
-                )
-                .as_bytes()
-                .to_vec(),
-            ));
+            let undo = WalletReorgUndo::decode(key, encoded)?;
+            for outpoint in undo.created_outpoints {
+                let spent_key = (
+                    TRANSPARENT_SPENT_OUTPUT_COLUMN_FAMILY,
+                    outpoint.as_bytes().to_vec(),
+                );
+                if let Some(spent) = after.get(&spent_key)
+                    && StoredWalletSpentOutput::decode_value(spent)?
+                        .spent_at
+                        .block_height
+                        == undo.block.height
+                {
+                    keys.insert((TRANSPARENT_UNSPENT_OUTPUT_COLUMN_FAMILY, spent_key.1));
+                    let index_key = WalletAddressUnspentOutputKey::from_parts(
+                        TransparentAddressScriptHash::from_bytes([0xd7; 32]),
+                        undo.block.height,
+                        outpoint.outpoint(),
+                    );
+                    keys.insert((
+                        TRANSPARENT_UNSPENT_OUTPUT_BY_ADDRESS_COLUMN_FAMILY,
+                        index_key.as_bytes().to_vec(),
+                    ));
+                }
+            }
         }
         Ok(keys)
     }
@@ -5219,6 +5614,214 @@ mod tests {
         assert_eq!(
             wallet_secondary.address_unspent_outputs_page(hot_address, None, page_size)?,
             expected_utxos
+        );
+        Ok(())
+    }
+
+    fn sum_planned_undo_bytes(rows: &super::PlannedRows) -> Result<u64, RocksDbWalletError> {
+        rows.iter()
+            .try_fold(0_u64, |total, ((family, key), encoded)| {
+                if *family != REORG_UNDO_COLUMN_FAMILY {
+                    return Ok(total);
+                }
+                encoded.as_ref().map_or(Ok(total), |row| {
+                    super::checked_transition_bytes(
+                        total,
+                        super::logical_entry_bytes(key, Some(row))?,
+                    )
+                })
+            })
+    }
+
+    #[test]
+    fn plan_projection_advance_enforces_undo_budget_before_settled_pruning_and_tracks_peak()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temporary = TempDir::new()?;
+        let _chain = CoinbaseOnlyChain::publish_at_depth(temporary.path(), 2, 104)?;
+        let secondary = open_checkpointed_secondary(temporary.path(), "canonical-secondary")?;
+        let wallet = open_wallet_at_depth(temporary.path(), 4)?;
+        let replay_range =
+            BlockHeightRange::inclusive(BlockHeight::new(101), BlockHeight::new(104));
+        let settled_at_100 = coinbase_only_settled_tip_at_depth(BlockHeight::new(100), 2);
+        let settled_at_102 = coinbase_only_settled_tip_at_depth(BlockHeight::new(104), 2);
+
+        let unpruned = super::plan_projection_advance(
+            (&wallet.bounded_open, &wallet.control),
+            wallet.ready_evidence(),
+            super::ProjectionAdvanceBudgets {
+                max_logical_bytes: test_transition_logical_byte_limit(),
+                max_undo_bytes: 1024 * 1024,
+            },
+            (
+                replay_range,
+                secondary.scan_canonical_replay_range(replay_range)?,
+            ),
+            settled_at_100,
+        )?;
+        let expected_peak_undo_bytes = sum_planned_undo_bytes(&unpruned.rows)?;
+        assert_eq!(unpruned.peak_undo_bytes, expected_peak_undo_bytes);
+
+        let pruned = super::plan_projection_advance(
+            (&wallet.bounded_open, &wallet.control),
+            wallet.ready_evidence(),
+            super::ProjectionAdvanceBudgets {
+                max_logical_bytes: test_transition_logical_byte_limit(),
+                max_undo_bytes: 1024 * 1024,
+            },
+            (
+                replay_range,
+                secondary.scan_canonical_replay_range(replay_range)?,
+            ),
+            settled_at_102,
+        )?;
+        let post_pruning_undo_bytes = sum_planned_undo_bytes(&pruned.rows)?;
+        assert!(post_pruning_undo_bytes < expected_peak_undo_bytes);
+        assert_eq!(pruned.peak_undo_bytes, expected_peak_undo_bytes);
+
+        let tight_limit = expected_peak_undo_bytes - 1;
+        assert!(tight_limit > post_pruning_undo_bytes);
+        let refused = super::plan_projection_advance(
+            (&wallet.bounded_open, &wallet.control),
+            wallet.ready_evidence(),
+            super::ProjectionAdvanceBudgets {
+                max_logical_bytes: test_transition_logical_byte_limit(),
+                max_undo_bytes: tight_limit,
+            },
+            (
+                replay_range,
+                secondary.scan_canonical_replay_range(replay_range)?,
+            ),
+            settled_at_102,
+        );
+        assert!(matches!(
+            refused,
+            Err(RocksDbWalletError::AccountedReorgUndoMemoryLimit {
+                limit_bytes,
+                required_bytes,
+            }) if limit_bytes == tight_limit
+                && required_bytes > tight_limit
+                && required_bytes <= expected_peak_undo_bytes
+        ));
+        Ok(())
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the regression constructs large-script outputs, persists them to READY, spends them under a tight logical-byte budget, and verifies clean refusal"
+    )]
+    fn displaced_large_scripts_enforce_transition_logical_byte_limit_before_undo_encoding()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const SCRIPT_LEN: usize = 8 * 1024;
+        const OUTPUT_COUNT: u32 = 4;
+        const TIGHT_LOGICAL_LIMIT_BYTES: u64 = 30 * 1024;
+
+        let temporary = TempDir::new()?;
+        let published = publish_checkpointed_wallet(temporary.path())?;
+        let settled_tip = published.initial_fence.visible_tip();
+        let mut accumulator =
+            checkpoint_accumulator(&published.activations, published.initial_fence)?;
+        let script = vec![0x75_u8; SCRIPT_LEN];
+        let address = TransparentAddressScriptHash::of_script_pub_key(&script);
+        let coinbase_txid = TransactionId::from_bytes([0xd1; 32]);
+        let block_101 = checkpointed_append_block(
+            &mut accumulator,
+            101,
+            [0xa0; 32],
+            [0xd1; 32],
+            vec![coinbase_output_transaction(
+                coinbase_txid,
+                (0..OUTPUT_COUNT)
+                    .map(|index| TransparentOutputFact::new(index, 100, script.clone(), address))
+                    .collect(),
+            )],
+        )?;
+        let (canonical_store, fence_101) = published.canonical_store.commit_live_append(
+            CanonicalLiveAppend::new(
+                published.initial_fence,
+                block_101,
+                Vec::new(),
+                settled_tip,
+                UnixTimestampMillis::new(1_750_000_500_101),
+            ),
+            &published.activations,
+        )?;
+        let mut secondary = open_checkpointed_secondary(temporary.path(), "canonical-secondary")?;
+        let mut wallet = open_wallet_at_depth(temporary.path(), 4)?;
+        apply_next_event_settling_at(&mut wallet, &secondary, settled_tip)?;
+
+        let spend_tx = transparent_spend_transaction(
+            TransactionId::from_bytes([0xd3; 32]),
+            (0..OUTPUT_COUNT)
+                .map(|input_index| {
+                    TransparentInputFact::new(
+                        input_index,
+                        TransparentOutPoint::new(coinbase_txid, input_index),
+                    )
+                })
+                .collect(),
+            Vec::new(),
+        );
+        let block_102 = checkpointed_append_block(
+            &mut accumulator,
+            102,
+            [0xd1; 32],
+            [0xd2; 32],
+            vec![coinbase_without_transparent_outputs([0xc2; 32]), spend_tx],
+        )?;
+        let (_canonical_store, _fence_102) = canonical_store.commit_live_append(
+            CanonicalLiveAppend::new(
+                fence_101,
+                block_102,
+                Vec::new(),
+                settled_tip,
+                UnixTimestampMillis::new(1_750_000_500_102),
+            ),
+            &published.activations,
+        )?;
+        secondary.try_catch_up()?;
+
+        let event = next_retained_event(&secondary, &wallet)?;
+        let source = WalletCanonicalSourceIdentity::from_ready_evidence(wallet.ready_evidence());
+        let evidence_before = wallet.ready_evidence().clone();
+        let rows_before = wallet_rows(&wallet)?;
+        let tight_limit =
+            NonZeroU64::new(TIGHT_LOGICAL_LIMIT_BYTES).ok_or("tight limit must be nonzero")?;
+
+        let refused = wallet.apply_canonical_event_range(
+            source,
+            event,
+            event.resulting_fence(),
+            settled_tip,
+            tight_limit,
+            secondary.scan_canonical_replay_range(event.committed_range())?,
+        );
+        assert!(
+            matches!(
+                refused,
+                Err(RocksDbWalletError::TransitionLogicalByteLimit {
+                    limit_bytes,
+                    required_bytes,
+                }) if limit_bytes == TIGHT_LOGICAL_LIMIT_BYTES
+                    && required_bytes > TIGHT_LOGICAL_LIMIT_BYTES
+                    && required_bytes < 48 * 1024
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(wallet.ready_evidence(), &evidence_before);
+        assert_eq!(wallet_rows(&wallet)?, rows_before);
+
+        wallet.apply_canonical_event_range(
+            source,
+            event,
+            event.resulting_fence(),
+            settled_tip,
+            test_transition_logical_byte_limit(),
+            secondary.scan_canonical_replay_range(event.committed_range())?,
+        )?;
+        assert_eq!(
+            wallet.ready_evidence().source_position.tip,
+            event.resulting_fence().visible_tip()
         );
         Ok(())
     }

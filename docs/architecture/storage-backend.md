@@ -256,13 +256,11 @@ or differs in height, block hash, index, or digest.
 
 The wallet store holds transparent address data. Shielded data, such as
 compact blocks and tree states, stays in the canonical store. The wallet store
-is versioned by `WALLET_ROCKSDB_SCHEMA_VERSION` (`WALLET_PROJECTION_SCHEMA_VERSION = 3`) for its layout and
-`WALLET_PROJECTION_VALUE_ENCODING_VERSION` (`2`) for its row values; older schemas fail closed on open and require a fresh wallet rebuild. Its control
-record holds one of three states. BUILDING names the canonical target of an
-unpublished build. READY binds the store to one canonical source identity and
-records the chain event it has reached and a digest of its rows. FENCED records
-a digest of rows that cover only an authenticated settled canonical prefix, as
-settled-prefix construction below describes.
+is versioned by `WALLET_ROCKSDB_SCHEMA_VERSION` (`WALLET_PROJECTION_SCHEMA_VERSION = 4`) for its layout and
+`WALLET_PROJECTION_VALUE_ENCODING_VERSION` (`3`) for its row values; older schemas fail closed on open and require a fresh wallet rebuild. Its control
+record holds one of two states. `BUILDING` names the canonical target of an
+unpublished build. `READY` binds the store to one canonical source identity and
+records the chain event it has reached and a digest of its rows.
 
 | Column family | Key | Block size | Upper levels / bottommost & bulk SSTs | Filter |
 | --- | --- | --- | --- | --- |
@@ -274,7 +272,7 @@ settled-prefix construction below describes.
 | `reorg_undo` | `height_be` (4 bytes) | 4 KiB | LZ4 / Zstandard level 3 | None |
 | `block_hash_by_height` | `height_be` (4 bytes) | 4 KiB | None / None | None |
 
-Schema v2 normalizes canonical block hashes out of per-output and per-address-transaction rows into `block_hash_by_height` (`4`-byte big-endian height to `32`-byte block hash). `transparent_address_transaction` stores only the `32`-byte `txid` (`WalletAddressTransaction`), while `transparent_unspent_output` (`StoredWalletUnspentOutput`) and `transparent_spent_output` (`StoredWalletSpentOutput`) store a `1`-byte flag header (script kind plus an explicit-address-hash bit), omit derived `address_script_hash` unless overridden, encode `value_zat`, heights, `tx_index_in_block`, and `input_index` as canonical LEB128 varints, and collapse standard P2PKH and P2SH scripts to `20`-byte `hash160` tags. Compressible wallet column families use LZ4 in upper levels and Zstandard level 3 (`window_bits = -14`) for bottommost compaction and bulk-loaded SSTs, while `block_hash_by_height` stays uncompressed (`None`). `RocksDbWalletStore` pairs `block_hash_by_height` with a bounded FIFO `BlockHashChunkCache` of `128`-block chunks protected by `parking_lot::RwLock` (budgeted at `clamp(block_cache_capacity / 4, 1 MiB, 128 MiB)`): warm page reads resolve cached block hashes under one shared read lock, while misses are sorted and grouped by `128`-block chunk (`resolve_missing_block_hashes`) and populated via forward ordered `iterator_cf` range scans over `block_hash_by_height` (`load_block_hash_chunk`, bounded to each chunk's `[start_height, end_height]` span; missing heights fail closed as `AdmissionChanged`). Transitions and secondary catch-up call `invalidate_from` at the previous settled tip height, evicting chunks from that chunk ID upward.
+Schema v4 with `WALLET_PROJECTION_VALUE_ENCODING_VERSION = 3` keeps canonical block hashes in `block_hash_by_height` (`4`-byte big-endian height to `32`-byte block hash) and compacts spend and undo rows. `transparent_address_transaction` stores only the `32`-byte `txid` (`WalletAddressTransaction`), `transparent_unspent_output` (`StoredWalletUnspentOutput`) stores a `1`-byte flag header (script kind plus an explicit-address-hash bit), omits derived `address_script_hash` unless overridden, encodes `value_zat`, heights, and `tx_index_in_block` as canonical LEB128 varints, and collapses standard P2PKH and P2SH scripts to `20`-byte `hash160` tags, `transparent_spent_output` (`StoredWalletSpentOutput`) stores only spending coordinates (`spent_at` and `input_index`, stripping redundant creator fields), and `reorg_undo` (`WalletReorgUndo`) embeds displaced `StoredWalletUnspentOutput` rows inline. Compressible wallet column families use LZ4 in upper levels and Zstandard level 3 (`window_bits = -14`) for bottommost compaction and bulk-loaded SSTs, while `block_hash_by_height` stays uncompressed (`None`). `RocksDbWalletStore` pairs `block_hash_by_height` with a bounded FIFO `BlockHashChunkCache` of `128`-block chunks protected by `parking_lot::RwLock` (budgeted at `clamp(block_cache_capacity / 4, 1 MiB, 128 MiB)`): warm page reads resolve cached block hashes under one shared read lock, while misses are sorted and grouped by `128`-block chunk (`resolve_missing_block_hashes`) and populated via forward ordered `iterator_cf` range scans over `block_hash_by_height` (`load_block_hash_chunk`, bounded to each chunk's `[start_height, end_height]` span; missing heights fail closed as `AdmissionChanged`). Transitions and secondary catch-up call `invalidate_from` at the previous settled tip height, evicting chunks from that chunk ID upward.
 
 The filters let the projector prove quickly that a new output, spend, or
 history row does not exist yet. They use about 10 bits per key, for roughly a
@@ -285,101 +283,19 @@ and filter blocks; filters share the store's block cache. Materialized-view
 stores and canonical families other than `block_hash_index`,
 `transaction_location`, `chain_epoch`, and `chain_event` use no filters.
 
-**Construction.** The projector builds a new wallet store in an inactive path
-from a pinned canonical event. Before it publishes the store, it reopens it
-cold and reads every row back. The row digest and per-family row counts must
-match what construction produced, and the balances must sum to the unspent
-total. Otherwise the build is refused.
-
-**Settled-prefix construction.** A build can instead pin a settled fence: one
-height at or below the canonical settled tip, with the block at that height and
-the ordered sequence digest of every retained block through it. The canonical store attests a fence from its
-persisted sequence checkpoints, which sit at the end of each sealed settled
-segment and at the settled tip. For a height between two of them, it replays
-the rows from the checkpoint below and accepts the result only when the same
-replay reaches the checkpoint above unchanged, reading at most 8,192 rows. The
-build replays the blocks through the fence, holds no undo rows, and publishes
-the store as FENCED, with the fence in its control record.
-
-Settlement is monotonic, so a fence never moves after it is attested. A
-canonical tip that advances while the build runs leaves the fence unchanged,
-and the check before publication passes. A canonical store whose prefix at the
-fence differs, such as a rebuilt one, fails that check with
-`SettledFenceMismatch`, and the build publishes nothing. A canonical view that
-has not settled through the fence yet fails with `SettledFenceNotYetSettled`
-instead, because it may still catch up. The build checks the canonical view
-the caller passes, so a caller that builds from a pinned secondary checks the
-current writer itself. Every later open of a FENCED store repeats the check
-against the canonical store it is given.
-
-A FENCED store records no canonical epoch or chain event, so no reader can pair
-it with a canonical view. It stays FENCED even when its fence equals the
-canonical visible tip, as it can right after canonical publication, when the
-settled and visible tips are the same block. READY, following, query, and
-recovery opens refuse it with `StoreFenced`, and the readiness probe reports it
-as fenced rather than ready.
-
-**Advancing a FENCED store.** A FENCED store advances in atomic steps of at
-most 4,096 blocks, or fewer when the caller sets a lower limit. Each step checks
-that the canonical store still attests the current fence, replays the next
-settled blocks, and writes their rows with the new fence in one synchronous
-batch, so a crash leaves the store FENCED at the last completed step. A target
-above the canonical settled tip is refused before any step. A step that would
-exceed its logical-byte limit is retried with half as many blocks.
-
-To become READY, the store replays from the canonical view it is given, which
-can be a secondary pinned at an older fence, and the current canonical writer
-admits the result. Before any step, the writer reports its reorg window and
-retains the view's chain event; the READY write records the deeper of that
-window and the store's undo depth, so the next append after READY fits the undo
-rows, and nothing records the new depth earlier. The store then advances to the
-view's settled tip, renewing that retention after each step. One more
-transition applies the unsettled blocks through the view's visible tip with
-their undo rows and records the view's epoch, tip, and chain event.
-
-When it retains the event, and again at final admission, the writer must record
-the same epoch, visible tip, settled tip, and sequence digest at that event.
-Following chains every later event from that tip and digest, so replacement
-history at the same position is refused while the store is still FENCED. Final
-admission also requires the writer to still retain the event and report the
-same reorg window. It runs after the READY batch is assembled and the control
-record is read, so only the synchronous write follows it, and its renewal must
-retain the event for at least `READY_HANDOFF_RETENTION_MARGIN` (five minutes).
-Every renewal reads the lease clock again after the writer returns, measures
-the margin from that reading, and fails when it has reached the previous or the
-renewed expiry, because the writer judged the lease live only at the reading
-taken before it renewed. After the write, the retention is renewed once more.
-That renewal must succeed, and its lease-clock reading must precede the expiry
-that admission returned, which proves the writer retained the event across the
-write. The READY store
-then follows canonical events, and its evidence (projection digest and
-accumulator, row counts, UTXO summary, undo rows, and source position) equals a
-READY build at the same canonical fence. The RocksDB files themselves can
-differ.
-
-A handoff ends in one of four outcomes:
-
-- **READY.** The store follows from the view's event, which the writer still
-  retains.
-- **Refused before the READY write.** The store is FENCED at the last completed
-  step, with the undo depth it had before the handoff. This covers every error
-  except the two below, including an unsettled suffix longer than the block
-  limit or deeper than the undo depth the READY write would record, both
-  refused before any step.
-- **`PublicationUnconfirmed`.** A write or its readback failed, so the store
-  may already hold the new state. The caller reopens it and inspects its
-  control record before retrying, and a FENCED handle that saw such a failure
-  refuses further use.
-- **`ReadyHandoffRetentionLapsed`.** The store is READY on disk, but retention
-  across the write is not proven. Following resumes from the event while the
-  writer still retains it; otherwise the projector stops with
-  `WalletRebuildRequired`, and the operator rebuilds the wallet. A process
-  paused between final admission and the write for longer than the retention
-  margin ends here, because no check before the write can observe that pause.
-
-The caller's block and logical-byte limits bind every transition, including
-the READY write and a READY publication that writes only the control record,
-and an invalid limit is refused before any write.
+**Construction.** `WalletBuildLock` acquires an operating-system file lock
+beside `wallet.path` and removes any unpublished `BUILDING` staging directory
+left by a crashed build. Construction pins the canonical `settled_tip`
+sequence checkpoint (`1..=settled_tip`), bulk-loads the settled rows into
+external SSTs with zero `reorg_undo` rows, reopens the store cold, and reads
+every row back to verify the `LtHash16` row digest, per-family row counts, and
+that address balances sum to the unspent total. When building from a canonical
+secondary, it then refreshes the secondary (`try_catch_up_following`),
+verifies that the canonical store still attests the identical settled-prefix
+checkpoint (`CanonicalSourceFenceMismatch` refuses any rewritten prefix), and
+applies the unsettled live tail (`(settled_tip + 1)..=visible_tip`) with its
+self-contained `reorg_undo` rows and the `READY` control record in one
+synchronous batch bounded by the transition logical-byte limit.
 
 **Row digest.** The row accumulator is a 2,048-byte `LtHash16` accumulator
 over every row of the seven families (`WalletProjectionRowFamily` tags `1..=7`,
@@ -388,7 +304,7 @@ modulo 2^16. The row digest is the 32-byte BLAKE2b-256 hash of it. Each row
 contributes 2,048 bytes derived from its preimage. The preimage is the
 domain `zinder:wallet-projection:row:v1\0`, the accumulator version
 `WALLET_PROJECTION_ACCUMULATOR_VERSION` (1), the value encoding version
-`WALLET_PROJECTION_VALUE_ENCODING_VERSION` (2), the
+`WALLET_PROJECTION_VALUE_ENCODING_VERSION` (3), the
 family tag, and the key and value, each prefixed with its 32-bit big-endian
 length. An unkeyed 44-byte BLAKE2b hash of the preimage with the
 personalization `ZinderWProjRoot1` supplies a ChaCha12 key (32 bytes) and

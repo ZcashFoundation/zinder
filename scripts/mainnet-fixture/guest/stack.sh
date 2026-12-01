@@ -68,8 +68,6 @@ raw_blob_policy = "none"
 path = "$wallet"
 [projector]
 reorg_window_blocks = $reorg
-lease_duration_seconds = 14400
-build_owner_hex = "$owner"
 [ingest_control]
 addr = "http://127.0.0.1:$(p 9100)"
 bearer_token_path = "$sec/ingest.token"

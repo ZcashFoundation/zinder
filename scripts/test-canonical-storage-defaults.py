@@ -39,11 +39,7 @@ class CanonicalStorageDefaults(unittest.TestCase):
             "--json-rpc-addr", "http://127.0.0.1:18232",
         )
         explorer = run_role_storage_config("explorer")
-        projector = run_role_storage_config(
-            "projector",
-            "--build-owner-hex", "00112233445566778899aabbccddeeff",
-            "--lease-duration-seconds", "14400",
-        )
+        projector = run_role_storage_config("projector")
 
         canonical = projector["path"]
         self.assertEqual(canonical, "/var/lib/zinder/canonical")

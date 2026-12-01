@@ -1,8 +1,6 @@
 //! Configuration loading for the `zinder-projector` runtime.
 
 use std::{
-    fs::{File, OpenOptions},
-    io::{ErrorKind, Write as _},
     net::SocketAddr,
     num::{NonZeroU32, NonZeroU64},
     path::{Component, Path, PathBuf},
@@ -10,7 +8,7 @@ use std::{
 };
 
 use thiserror::Error;
-use zinder_core::{Network, UnixTimestampMillis};
+use zinder_core::Network;
 use zinder_runtime::{
     BearerToken, ConfigError, ConfigLoader, DEFAULT_ALLOW_PUBLIC_BIND, DeploymentProfile,
     DeploymentSection, IngestControlSection, NetworkSection, OpsSection, OpsServerError,
@@ -30,12 +28,6 @@ const DEFAULT_CANONICAL_SECONDARY_PATH: &str = "/var/lib/zinder/projector/canoni
 const DEFAULT_RAW_BLOB_RETENTION: RawBlobRetention = RawBlobRetention::None;
 const DEFAULT_REORG_WINDOW_BLOCKS: u32 = zinder_store::DEFAULT_REORG_WINDOW_BLOCKS;
 const DEFAULT_FENCE_CONVERGENCE_TIMEOUT_SECONDS: u64 = 30;
-/// ADR-0004 permits at most two hours for wallet construction after canonical.
-///
-/// The builder can heartbeat only at durable phase boundaries, so its lease
-/// must cover two complete hard-gate windows rather than relying on a periodic
-/// renewal that does not exist.
-const MINIMUM_LEASE_DURATION_SECONDS: u64 = 4 * 60 * 60;
 const DEFAULT_TEMPORARY_FILE_BYTES_PER_SORTER: u64 = 192 * 1024 * 1024 * 1024;
 const DEFAULT_SST_TARGET_LOGICAL_BYTES: u64 = 128 * 1024 * 1024;
 /// One following transition may account for at most this many logical bytes.
@@ -48,6 +40,9 @@ const DEFAULT_FOLLOW_MAX_TRANSITION_LOGICAL_BYTES: u64 = 512 * 1024 * 1024;
 /// for canonical/wallet `RocksDB`, replay rows, and builder spill files.
 const MAX_FOLLOW_MAX_TRANSITION_LOGICAL_BYTES: u64 =
     zinder_wallet_rocksdb::MAX_WALLET_PROJECTION_TRANSITION_LOGICAL_BYTES;
+
+/// Default retention-lease TTL held while a follower is parked on a transition limit.
+pub(crate) const DEFAULT_PARKED_RETENTION_LEASE_DURATION: Duration = Duration::from_hours(4);
 
 /// Resolved release projector configuration.
 #[derive(Clone, Debug)]
@@ -74,10 +69,6 @@ pub struct ProjectorConfig {
     pub wallet_rocksdb_budget: RocksDbResourceBudget,
     /// Expected canonical and wallet reorg window in blocks.
     pub reorg_window_blocks: u32,
-    /// Explicit or persisted 16-byte projection build owner identifier.
-    pub build_owner: Option<[u8; 16]>,
-    /// Durable retention-lease window used during build and following.
-    pub lease_duration: Duration,
     /// Maximum wait per fence convergence attempt before logging lag and retrying.
     pub fence_convergence_timeout: Duration,
     /// Bounded resources for fixed-tip wallet construction.
@@ -134,6 +125,8 @@ pub struct ProjectorBuildConfig {
 pub struct ProjectorFollowConfig {
     /// Logical planner and write-batch bytes permitted per transition.
     pub max_transition_logical_bytes: NonZeroU64,
+    /// Internal retention-lease TTL kept while following is parked on a refused transition.
+    pub(crate) parked_retention_lease_duration: Duration,
 }
 
 /// CLI overrides layered above file and environment configuration.
@@ -149,10 +142,6 @@ pub struct ProjectorConfigOverrides {
     pub wallet_path: Option<PathBuf>,
     /// Override for `projector.reorg_window_blocks`.
     pub reorg_window_blocks: Option<u32>,
-    /// Override for `projector.build_owner_hex`.
-    pub build_owner_hex: Option<String>,
-    /// Override for `projector.lease_duration_seconds`.
-    pub lease_duration_seconds: Option<u64>,
     /// Override for `ingest_control.addr`.
     pub ingest_control_addr: Option<String>,
     /// Override for `ingest_control.bearer_token_path`.
@@ -259,23 +248,9 @@ pub enum ProjectorError {
         required_bytes: u64,
     },
 
-    /// Canonical control RPC or lease operation failed.
+    /// Canonical control RPC failed.
     #[error(transparent)]
     CanonicalControl(#[from] super::canonical_writer_control::CanonicalWriterControlError),
-
-    /// The writer refused to renew the canonical retention lease of a wallet build.
-    #[error(
-        "canonical retention lease renewal failed during {phase}; the build leases expire at {expires_at:?}: {source}"
-    )]
-    CanonicalRetentionLeaseRenewal {
-        /// Build phase that was running when the renewal failed.
-        phase: &'static str,
-        /// Expiry the retention lease and the build lease held before the renewal.
-        expires_at: UnixTimestampMillis,
-        /// Writer or transport failure that refused the renewal.
-        #[source]
-        source: super::canonical_writer_control::CanonicalWriterControlError,
-    },
 
     /// Blocking wallet-build task panicked or failed to join.
     #[error("projector build task failed: {0}")]
@@ -306,10 +281,6 @@ pub enum ProjectorError {
     /// Canonical secondary diverged from the writer fence.
     #[error(transparent)]
     CanonicalFenceDiverged(zinder_runtime::CanonicalFenceDivergence),
-
-    /// Newly built wallet's source identity differed from its construction fence.
-    #[error("constructed wallet source differs from its fixed canonical construction fence")]
-    WalletConstructionFenceMismatch,
 
     /// Canonical writer returned an invalid retained-event page.
     #[error("canonical retained-event page is invalid: {reason}")]
@@ -365,10 +336,6 @@ pub enum ProjectorError {
         "wallet and current canonical history have no verified common ancestor in the retained undo suffix"
     )]
     CanonicalCommonAncestorUnavailable,
-
-    /// Generating a random lease identifier failed.
-    #[error("could not generate a unique canonical retention lease identity: {0}")]
-    RetentionLeaseEntropy(#[from] getrandom::Error),
 }
 
 impl From<zinder_wallet_rocksdb::RocksDbWalletError> for ProjectorError {
@@ -477,11 +444,6 @@ fn load_raw_projector_config(
             "projector.reorg_window_blocks",
             overrides.reorg_window_blocks,
         )?
-        .with_override_if("projector.build_owner_hex", overrides.build_owner_hex)?
-        .with_override_if(
-            "projector.lease_duration_seconds",
-            overrides.lease_duration_seconds,
-        )?
         .with_override_if("ingest_control.addr", overrides.ingest_control_addr)?
         .with_override_path_if(
             "ingest_control.bearer_token_path",
@@ -537,8 +499,6 @@ pub fn projector_config_toml(config: &ProjectorConfig) -> Result<String, Project
         ),
         projector: ProjectorSection {
             reorg_window_blocks: Some(config.reorg_window_blocks),
-            build_owner_hex: config.build_owner.map(encode_hex),
-            lease_duration_seconds: Some(config.lease_duration.as_secs()),
             fence_convergence_timeout_seconds: Some(config.fence_convergence_timeout.as_secs()),
             build: ProjectorBuildSection {
                 max_outpoint_sort_memory_bytes: Some(config.build.max_outpoint_sort_memory_bytes),
@@ -623,16 +583,6 @@ pub fn resolve_projector_config_from_raw(
             .or(Some(DEFAULT_REORG_WINDOW_BLOCKS)),
         "projector.reorg_window_blocks",
     )?;
-    let owner_path = persisted_build_owner_path(&wallet_path)?;
-    let build_owner = match raw.projector.build_owner_hex {
-        Some(encoded) => Some(parse_build_owner(&encoded)?),
-        None => read_persisted_build_owner(&owner_path)?,
-    };
-    let lease_duration_seconds = require_minimum_u64(
-        raw.projector.lease_duration_seconds,
-        "projector.lease_duration_seconds",
-        MINIMUM_LEASE_DURATION_SECONDS,
-    )?;
     let fence_convergence_timeout_seconds = require_nonzero_u64(
         raw.projector
             .fence_convergence_timeout_seconds
@@ -668,8 +618,6 @@ pub fn resolve_projector_config_from_raw(
         canonical_rocksdb_budget,
         wallet_rocksdb_budget,
         reorg_window_blocks,
-        build_owner,
-        lease_duration: Duration::from_secs(lease_duration_seconds),
         fence_convergence_timeout: Duration::from_secs(fence_convergence_timeout_seconds),
         build,
         follow,
@@ -762,6 +710,7 @@ fn resolve_follow_config(
     };
     Ok(ProjectorFollowConfig {
         max_transition_logical_bytes,
+        parked_retention_lease_duration: DEFAULT_PARKED_RETENTION_LEASE_DURATION,
     })
 }
 
@@ -823,192 +772,6 @@ fn normalized_storage_path_identity(path: &Path) -> Result<PathBuf, ConfigError>
     Ok(normalized)
 }
 
-pub(crate) fn ensure_build_owner(config: &mut ProjectorConfig) -> Result<[u8; 16], ProjectorError> {
-    if let Some(owner) = config.build_owner {
-        return Ok(owner);
-    }
-    let owner_path = persisted_build_owner_path(&config.wallet_path)?;
-    if let Some(existing) = read_persisted_build_owner(&owner_path)? {
-        config.build_owner = Some(existing);
-        return Ok(existing);
-    }
-    if let Some(parent) = owner_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        create_dir_all_and_sync(parent)?;
-    }
-    let mut generated = [0_u8; 16];
-    getrandom::fill(&mut generated)?;
-    let persisted = persist_new_build_owner(&owner_path, generated)?;
-    config.build_owner = Some(persisted);
-    Ok(persisted)
-}
-
-fn sync_directory(directory: &Path) -> Result<(), ConfigError> {
-    File::open(directory)
-        .and_then(|dir| dir.sync_all())
-        .map_err(|error| {
-            ConfigError::invalid(format!(
-                "could not sync directory {}: {error}",
-                directory.display()
-            ))
-        })
-}
-
-fn create_dir_all_and_sync(directory: &Path) -> Result<(), ConfigError> {
-    let mut missing = Vec::new();
-    let mut cursor = Some(directory);
-    while let Some(path) = cursor {
-        if path.as_os_str().is_empty() || path.exists() {
-            break;
-        }
-        missing.push(path.to_path_buf());
-        cursor = path.parent();
-    }
-    missing.reverse();
-    for dir in missing {
-        let created = match std::fs::create_dir(&dir) {
-            Ok(()) => true,
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => false,
-            Err(error) => {
-                return Err(ConfigError::invalid(format!(
-                    "could not create persisted build-owner directory {}: {error}",
-                    dir.display()
-                )));
-            }
-        };
-        if created
-            && let Some(parent) = dir.parent().filter(|parent| !parent.as_os_str().is_empty())
-        {
-            sync_directory(parent)?;
-        }
-        sync_directory(&dir)?;
-    }
-    Ok(())
-}
-
-fn persisted_build_owner_path(wallet_path: &Path) -> Result<PathBuf, ConfigError> {
-    let Some(wallet_name) = wallet_path.file_name().and_then(|name| name.to_str()) else {
-        return Err(ConfigError::invalid(format!(
-            "wallet.path {} must end in a directory name so projector can store its build-owner file beside it",
-            wallet_path.display()
-        )));
-    };
-    let parent = wallet_path.parent().unwrap_or_else(|| Path::new(""));
-    Ok(parent.join(format!("{wallet_name}.build-owner")))
-}
-
-fn read_persisted_build_owner(owner_path: &Path) -> Result<Option<[u8; 16]>, ConfigError> {
-    match std::fs::read_to_string(owner_path) {
-        Ok(contents) => parse_build_owner(contents.trim())
-            .map(Some)
-            .map_err(|_| {
-                ConfigError::invalid(format!(
-                    "persisted projector build-owner file {} must contain exactly 32 hexadecimal characters",
-                    owner_path.display()
-                ))
-            }),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(ConfigError::invalid(format!(
-            "could not read persisted projector build-owner file {}: {error}",
-            owner_path.display()
-        ))),
-    }
-}
-
-fn persist_new_build_owner(
-    owner_path: &Path,
-    generated: [u8; 16],
-) -> Result<[u8; 16], ConfigError> {
-    let encoded = encode_hex(generated);
-    let temp_name = format!(
-        ".{}.{encoded}.tmp",
-        owner_path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("build-owner")
-    );
-    let temp_path = owner_path
-        .parent()
-        .unwrap_or_else(|| Path::new(""))
-        .join(temp_name);
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let mut temp_file = options.open(&temp_path).map_err(|error| {
-        ConfigError::invalid(format!(
-            "could not create temporary build-owner file {}: {error}",
-            temp_path.display()
-        ))
-    })?;
-    if let Err(error) = temp_file
-        .write_all(encoded.as_bytes())
-        .and_then(|()| temp_file.sync_all())
-    {
-        drop(temp_file);
-        let _ = std::fs::remove_file(&temp_path);
-        return Err(ConfigError::invalid(format!(
-            "could not write temporary build-owner file {}: {error}",
-            temp_path.display()
-        )));
-    }
-    drop(temp_file);
-    let parent = owner_path
-        .parent()
-        .filter(|directory| !directory.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let link_outcome = std::fs::hard_link(&temp_path, owner_path);
-    if link_outcome.is_ok() {
-        sync_directory(parent)?;
-    }
-    let _ = std::fs::remove_file(&temp_path);
-    match link_outcome {
-        Ok(()) => {
-            sync_directory(parent)?;
-            Ok(generated)
-        }
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-            sync_directory(parent)?;
-            read_persisted_build_owner(owner_path)?.ok_or_else(|| {
-                ConfigError::invalid(format!(
-                    "persisted projector build-owner file {} disappeared during creation race",
-                    owner_path.display()
-                ))
-            })
-        }
-        Err(error) => Err(ConfigError::invalid(format!(
-            "could not persist projector build-owner file {}: {error}",
-            owner_path.display()
-        ))),
-    }
-}
-
-fn parse_build_owner(encoded: &str) -> Result<[u8; 16], ConfigError> {
-    if encoded.len() != 32 || !encoded.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(ConfigError::invalid(
-            "projector.build_owner_hex must be exactly 32 hexadecimal characters",
-        ));
-    }
-    let mut owner = [0_u8; 16];
-    for (index, chunk) in encoded.as_bytes().as_chunks::<2>().0.iter().enumerate() {
-        let text = std::str::from_utf8(chunk).map_err(|_| {
-            ConfigError::invalid(
-                "projector.build_owner_hex must be exactly 32 hexadecimal characters",
-            )
-        })?;
-        owner[index] = u8::from_str_radix(text, 16).map_err(|_| {
-            ConfigError::invalid(
-                "projector.build_owner_hex must be exactly 32 hexadecimal characters",
-            )
-        })?;
-    }
-    Ok(owner)
-}
-
 fn require_nonzero_u32(configured: Option<u32>, field: &'static str) -> Result<u32, ConfigError> {
     let configured = require_field(configured, field)?;
     if configured == 0 {
@@ -1027,29 +790,6 @@ fn require_nonzero_u64(configured: Option<u64>, field: &'static str) -> Result<u
         )));
     }
     Ok(configured)
-}
-
-fn require_minimum_u64(
-    configured: Option<u64>,
-    field: &'static str,
-    minimum: u64,
-) -> Result<u64, ConfigError> {
-    let configured = require_field(configured, field)?;
-    if configured < minimum {
-        return Err(ConfigError::invalid(format!(
-            "{field} must be at least {minimum} seconds to cover the construction hard gate"
-        )));
-    }
-    Ok(configured)
-}
-
-fn encode_hex(bytes: [u8; 16]) -> String {
-    use std::fmt::Write as _;
-    let mut encoded = String::with_capacity(32);
-    for byte in bytes {
-        let _ = write!(encoded, "{byte:02x}");
-    }
-    encoded
 }
 
 #[cfg(test)]
@@ -1273,72 +1013,6 @@ mod tests {
             .and_then(std::error::Error::source)
             .ok_or("canonical secondary open failure should preserve nested RocksDB source")?;
         assert_eq!(nested_source.to_string(), rocks_message);
-        Ok(())
-    }
-
-    #[test]
-    fn optional_build_owner_persists_once_and_does_not_write_before_ensure()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let root = tempfile::tempdir()?;
-        let wallet_path = root.path().join("nested/state/wallet");
-        let owner_path = super::persisted_build_owner_path(&wallet_path)?;
-        assert!(!owner_path.exists());
-        assert_eq!(super::read_persisted_build_owner(&owner_path)?, None);
-
-        let mut config = super::ProjectorConfig {
-            profile: None,
-            network: zinder_core::Network::ZcashRegtest,
-            storage_data_dir: Some(root.path().to_path_buf()),
-            canonical_path: root.path().join("canonical"),
-            canonical_secondary_path: root.path().join("canonical-secondary/projector"),
-            storage_full_blocks: None,
-            expected_canonical_raw_blob_retention: zinder_store::RawBlobRetention::None,
-            wallet_path,
-            canonical_rocksdb_budget:
-                zinder_store::RocksDbResourceBudget::canonical_reader_defaults(),
-            wallet_rocksdb_budget:
-                zinder_store::RocksDbResourceBudget::wallet_projection_writer_defaults(),
-            reorg_window_blocks: 100,
-            build_owner: None,
-            lease_duration: std::time::Duration::from_secs(14_400),
-            fence_convergence_timeout: std::time::Duration::from_secs(30),
-            build: super::ProjectorBuildConfig {
-                max_outpoint_sort_memory_bytes: 1024,
-                max_secondary_sort_memory_bytes_per_sorter: 1024,
-                max_temporary_file_bytes_per_sorter: 1024,
-                sst_target_logical_bytes: 1024,
-                max_accounted_reorg_undo_bytes: 1024,
-                accumulator_hashing_workers: std::num::NonZeroU32::MIN,
-            },
-            follow: super::ProjectorFollowConfig {
-                max_transition_logical_bytes: std::num::NonZeroU64::MIN,
-            },
-            ingest_control_addr: "http://127.0.0.1:9100".to_owned(),
-            ingest_control_bearer_token_path: None,
-            ingest_control_bearer_token: None,
-            projector_control: zinder_runtime::ResolvedProjectorControl {
-                listen_addr: None,
-                bearer_token_path: None,
-                bearer_token: None,
-                checkpoint_staging_root: root.path().join("staging"),
-            },
-            ops_listen_addr: None,
-            observability: zinder_runtime::ObservabilityConfig::default(),
-            allow_public_bind: false,
-        };
-        let first_owner = super::ensure_build_owner(&mut config)?;
-        assert!(owner_path.exists());
-        assert_eq!(config.build_owner, Some(first_owner));
-
-        let mut restarted = super::ProjectorConfig {
-            build_owner: super::read_persisted_build_owner(&owner_path)?,
-            ..config
-        };
-        let second_owner = super::ensure_build_owner(&mut restarted)?;
-        assert_eq!(first_owner, second_owner);
-
-        std::fs::write(&owner_path, "not-hex")?;
-        assert!(super::read_persisted_build_owner(&owner_path).is_err());
         Ok(())
     }
 }

@@ -1,6 +1,5 @@
 //! Reusable runtime entrypoints and CLI parsing for `zinder-projector`.
 
-mod build_heartbeat;
 mod canonical_writer_control;
 pub mod config;
 mod following_readiness;
@@ -43,14 +42,10 @@ use zinder_store::{
     CanonicalStoreError, CanonicalStoreReadyEvidence, RocksDbCanonicalSecondary,
     SharedSecondaryResources,
 };
-use zinder_wallet_projection::{
-    WalletCanonicalSourceIdentity, WalletProjectionBuildLeaseRequest, WalletProjectionBuildOwner,
-    WalletProjectionRetainedEventAnchor, WalletProjectionSourcePosition,
-};
+use zinder_wallet_projection::{WalletCanonicalSourceIdentity, WalletProjectionSourcePosition};
 use zinder_wallet_rocksdb::{
     RocksDbWalletBuildOptions, RocksDbWalletBuildStore, RocksDbWalletError,
-    RocksDbWalletFollowingStore, RocksDbWalletStore,
-    build_wallet_from_canonical_with_lease_and_heartbeat,
+    RocksDbWalletFollowingStore, RocksDbWalletStore, build_wallet_from_canonical_secondary,
 };
 
 use crate::PROJECTOR_SERVICE_NAME;
@@ -59,13 +54,13 @@ use crate::state_bundle::{
     prepare_state_bundle_capture,
 };
 
-use build_heartbeat::{BuildHeartbeat, BuildLeaseTerms, answer_before_expiry, build_failure};
 pub use canonical_writer_control::CanonicalWriterControlError;
-use canonical_writer_control::{CanonicalRetentionLease, CanonicalWriterControlClient};
-use following_readiness::FollowingReadiness;
-use parked_following::{
-    ParkedFollowing, ParkedLease, RefusedTransition, park_on_refused_transition,
+use canonical_writer_control::{
+    CanonicalRetentionLease, CanonicalWriterControlClient, ParkedRetentionLeaseState,
+    parked_following_lease_id,
 };
+use following_readiness::FollowingReadiness;
+use parked_following::{ParkedFollowing, RefusedTransition, park_on_refused_transition};
 use projector_control::{
     ProjectorControlCommand, ProjectorControlGrpcAdapter, projector_control_channel,
 };
@@ -79,8 +74,6 @@ pub use config::{
 const CANONICAL_FENCE_CONVERGENCE_INITIAL_DELAY: Duration = Duration::from_millis(50);
 const CANONICAL_FENCE_CONVERGENCE_SYNCING_AFTER: Duration = Duration::from_secs(1);
 const CANONICAL_FENCE_CONVERGENCE_MAX_DELAY: Duration = Duration::from_secs(1);
-/// Renew before a transient control-plane delay can let a live cursor expire.
-const FOLLOW_RETENTION_LEASE_RENEWAL_HEADROOM: Duration = Duration::from_mins(1);
 /// The writer deliberately limits each control RPC; the projector composes at
 /// one authenticated page at a time and commits durable progress before it
 /// asks for the next page.
@@ -116,13 +109,7 @@ pub struct Cli {
     /// Canonical and wallet replacement window.
     #[arg(long = "reorg-window-blocks")]
     pub reorg_window_blocks: Option<u32>,
-    /// Stable 16-byte projection builder identity encoded as 32 hex characters.
-    #[arg(long = "build-owner-hex")]
-    pub build_owner_hex: Option<String>,
-    /// Explicit duration of each durable projection-build lease (at least four hours).
-    #[arg(long = "lease-duration-seconds")]
-    pub lease_duration_seconds: Option<u64>,
-    /// Private ingest-control endpoint used for retained-event lease ownership.
+    /// Private ingest-control endpoint for writer status and retained events.
     #[arg(long = "ingest-control-addr")]
     pub ingest_control_addr: Option<String>,
     /// File containing the ingest-control bearer token.
@@ -164,8 +151,6 @@ impl From<Cli> for ProjectorConfigOverrides {
             canonical_secondary_path: cli.canonical_secondary_path,
             wallet_path: cli.wallet_path,
             reorg_window_blocks: cli.reorg_window_blocks,
-            build_owner_hex: cli.build_owner_hex,
-            lease_duration_seconds: cli.lease_duration_seconds,
             ingest_control_addr: cli.ingest_control_addr,
             ingest_control_bearer_token_path: cli.ingest_control_bearer_token_path,
             projector_control_listen_addr: cli.projector_control_listen_addr,
@@ -294,17 +279,13 @@ async fn run_projector(cli: Cli) -> Result<(), ProjectorError> {
     );
     let load_config = StartupPhase::LoadConfig.start();
     let config_path = cli.config_path.clone();
-    let mut config = match config::load_projector_config(config_path, cli.into()) {
+    let config = match config::load_projector_config(config_path, cli.into()) {
         Ok(config) => config,
         Err(error) => {
             load_config.fail(&error);
             return Err(error);
         }
     };
-    if let Err(error) = config::ensure_build_owner(&mut config) {
-        load_config.fail(&error);
-        return Err(error);
-    }
     let ops_server = OpsServer {
         service_name: PROJECTOR_SERVICE_NAME,
         service_version: env!("CARGO_PKG_VERSION"),
@@ -386,10 +367,6 @@ async fn run_owned_projector(
     outcome
 }
 
-#[allow(
-    clippy::too_many_lines,
-    reason = "the projector ownership sequence is intentionally visible in one fail-closed order"
-)]
 async fn project_wallet(
     config: &config::ProjectorConfig,
     readiness: &Readiness,
@@ -442,7 +419,6 @@ async fn project_wallet(
         &mut canonical_control,
         &mut startup_readiness,
         resumable_source.map(|wallet_source| wallet_source.source_position().event_sequence),
-        None,
         &cancel,
         config.fence_convergence_timeout,
     )
@@ -454,89 +430,39 @@ async fn project_wallet(
     let canonical = canonical.take()?;
     complete_pending_phase(active_phase);
     *active_phase = recovery;
-    if let Some(wallet) = resumable_wallet {
-        let wallet_source =
-            WalletCanonicalSourceIdentity::from_ready_evidence(wallet.ready_evidence());
-        match admit_resumed_following(&mut canonical_control, wallet_source, config.lease_duration)
-            .await?
-        {
-            ResumedFollowingAdmission::Anchored(canonical_lease) => {
-                complete_pending_phase(active_phase);
-                tracing::info!(
-                    target: "zinder::projector",
-                    event = "wallet_projection_following_resumed",
-                    height = wallet_source.source_position().tip.height.value(),
-                    event_sequence = wallet_source.source_position().event_sequence,
-                    "resuming wallet projection from its persisted authenticated cursor"
-                );
-                let control =
-                    ProjectorControlTasks::start(&config.projector_control, &cancel).await?;
-                return run_continuous_wallet_following(
-                    config,
-                    readiness,
-                    cancel,
-                    canonical,
-                    canonical_control,
-                    wallet,
-                    canonical_lease,
-                    control,
-                )
-                .await;
-            }
-            ResumedFollowingAdmission::BootstrapFirstRetainedEvent {
-                first_retained_event_sequence,
-            } => {
-                tracing::info!(
-                    target: "zinder::projector",
-                    event = "wallet_projection_following_bootstrap",
-                    height = wallet_source.source_position().tip.height.value(),
-                    event_sequence = wallet_source.source_position().event_sequence,
-                    first_retained_event_sequence,
-                    "bootstrapping following from the one retained event after the persisted wallet cursor"
-                );
-                return Box::pin(bootstrap_resumed_wallet_following(
-                    config,
-                    readiness,
-                    cancel,
-                    canonical,
-                    canonical_control,
-                    wallet,
-                    first_retained_event_sequence,
-                    active_phase,
-                ))
-                .await;
-            }
-        }
-    }
-    let canonical_ready = *writer_fence.secondary();
-    let expected_wallet_source = canonical_source_identity(&canonical_ready);
+    let (canonical, wallet) = if let Some(wallet) = resumable_wallet {
+        (canonical, wallet)
+    } else {
+        let canonical_ready = writer_fence.secondary();
+        readiness.set(ReadinessState::syncing(
+            Some(canonical_ready.visible_block_count),
+            None,
+            Some(canonical_ready.visible_tip.height.value()),
+        ));
+        let Some(built) = construct_wallet(config, canonical, &cancel).await? else {
+            return Ok(());
+        };
+        built
+    };
+    complete_pending_phase(active_phase);
+    let control = ProjectorControlTasks::start(&config.projector_control, &cancel).await?;
+    run_continuous_wallet_following(
+        config,
+        readiness,
+        cancel,
+        canonical,
+        canonical_control,
+        wallet,
+        control,
+    )
+    .await
+}
 
-    readiness.set(ReadinessState::syncing(
-        Some(canonical_ready.visible_block_count),
-        None,
-        Some(canonical_ready.visible_tip.height.value()),
-    ));
-    let initial_now = UnixTimestampMillis::now();
-    let initial_expiry = lease_expiry(initial_now, config.lease_duration);
-    let canonical_cursor = CanonicalEventCursor::at(canonical_ready.visible_event_sequence)?;
-    let build_owner = config.build_owner.ok_or_else(|| {
-        zinder_runtime::ConfigError::invalid("projector build owner must be resolved before build")
-    })?;
-    let canonical_lease = CanonicalRetentionLease::new(
-        build_owner,
-        canonical_ready.visible_epoch.value(),
-        canonical_cursor.as_bytes().to_vec(),
-        initial_expiry,
-    );
-    let canonical_lease =
-        answer_before_expiry(initial_expiry, canonical_control.acquire(canonical_lease)).await?;
-    let canonical_lease_for_recovery = canonical_lease.clone();
-    let wallet_lease_request = WalletProjectionBuildLeaseRequest::new(
-        WalletProjectionBuildOwner::from_bytes(build_owner),
-        expected_wallet_source,
-        WalletProjectionRetainedEventAnchor::new(canonical_ready.visible_event_sequence),
-        initial_expiry,
-    );
+async fn construct_wallet(
+    config: &ProjectorConfig,
+    mut canonical: RocksDbCanonicalSecondary,
+    cancel: &CancellationToken,
+) -> Result<Option<(RocksDbCanonicalSecondary, RocksDbWalletFollowingStore)>, ProjectorError> {
     let build_options = RocksDbWalletBuildOptions {
         resource_budget: config.wallet_rocksdb_budget,
         max_outpoint_sort_memory_bytes: config.build.max_outpoint_sort_memory_bytes,
@@ -549,142 +475,35 @@ async fn project_wallet(
         supported_reorg_depth: config.reorg_window_blocks,
         accumulator_hashing_workers: config.build.accumulator_hashing_workers,
     };
-    let mut heartbeat = BuildHeartbeat::new(
-        tokio::runtime::Handle::current(),
-        canonical_control,
-        canonical_lease,
-        BuildLeaseTerms {
-            lease_duration: config.lease_duration,
-            expected_wallet_source,
-            network: config.network,
-        },
-        cancel.clone(),
-    );
     let wallet_path = config.wallet_path.clone();
-    let joined_build = tokio::task::spawn_blocking(move || {
-        let build_outcome = build_wallet_from_canonical_with_lease_and_heartbeat(
-            &canonical,
+    let build_cancel = cancel.clone();
+    let (canonical, built) = tokio::task::spawn_blocking(move || {
+        let built = build_wallet_from_canonical_secondary(
+            &mut canonical,
             wallet_path,
             build_options,
-            wallet_lease_request,
-            &mut |request| heartbeat.heartbeat(request),
-        )
-        .inspect(|outcome| {
-            let position = outcome.report.source_position;
-            tracing::info!(
-                target: "zinder::projector",
-                event = "wallet_projection_ready_published",
-                height = position.tip.height.value(),
-                event_sequence = position.event_sequence,
-                "published the wallet projection as READY"
-            );
-        });
-        let heartbeat = heartbeat.finish();
-        let build_outcome = match build_outcome {
-            Err(RocksDbWalletError::ProjectionBuildCancelled) if heartbeat.shutdown_requested => {
-                Ok(None)
-            }
-            outcome => outcome.map(Some),
-        };
-        (
-            build_outcome,
-            heartbeat.renewal_failure,
-            canonical,
-            heartbeat.control,
-            heartbeat.lease,
-        )
+            || build_cancel.is_cancelled(),
+        );
+        (canonical, built)
     })
-    .await;
-
-    let (
-        build_result,
-        canonical_renewal_failure,
-        canonical,
-        mut canonical_control,
-        canonical_lease,
-    ) = match joined_build {
-        Ok(build_completion) => build_completion,
-        Err(error) => {
-            best_effort_release_canonical_lease(config, &canonical_lease_for_recovery).await;
-            return Err(error.into());
+    .await?;
+    let outcome = match built {
+        Err(RocksDbWalletError::ProjectionBuildCancelled) if cancel.is_cancelled() => {
+            return Ok(None);
         }
-    };
-
-    let outcome = match build_result {
-        Ok(Some(outcome)) => outcome,
-        Ok(None) => {
-            match release_retention_lease(&mut canonical_control, &canonical_lease).await {
-                Err(CanonicalWriterControlError::Status(status))
-                    if status.code() == tonic::Code::Unavailable =>
-                {
-                    tracing::warn!(
-                        target: "zinder::projector",
-                        code = ?status.code(),
-                        expires_at_unix_millis = canonical_lease.expires_at().value(),
-                        "writer unavailable during shutdown, leaving any remaining retention lease to expire"
-                    );
-                }
-                Err(error @ CanonicalWriterControlError::TimedOut { .. }) => {
-                    tracing::warn!(
-                        target: "zinder::projector",
-                        %error,
-                        expires_at_unix_millis = canonical_lease.expires_at().value(),
-                        "writer did not answer the release during shutdown, leaving any remaining retention lease to expire"
-                    );
-                }
-                release => release?,
-            }
-            return Ok(());
-        }
-        Err(build_error) => {
-            if let Err(release_error) =
-                release_retention_lease(&mut canonical_control, &canonical_lease).await
-            {
-                tracing::error!(
-                    target: "zinder::projector",
-                    %release_error,
-                    "best-effort canonical retention lease release failed after wallet construction failed"
-                );
-            }
-            return Err(build_failure(build_error, canonical_renewal_failure));
-        }
+        outcome => outcome?,
     };
     let report = outcome.report;
     drop(outcome.store);
-    let wallet = match RocksDbWalletStore::open_ready_for_following(
+    let wallet = RocksDbWalletStore::open_ready_for_following(
         &config.wallet_path,
         config.network,
         config.wallet_rocksdb_budget,
-    ) {
-        Ok(wallet) => wallet,
-        Err(error) => {
-            if let Err(release_error) =
-                release_retention_lease(&mut canonical_control, &canonical_lease).await
-            {
-                tracing::error!(
-                    target: "zinder::projector",
-                    %release_error,
-                    "best-effort canonical retention lease release failed after wallet following admission failed"
-                );
-            }
-            return Err(error.into());
-        }
-    };
-    let wallet_source = WalletCanonicalSourceIdentity::from_ready_evidence(wallet.ready_evidence());
-    require_built_wallet_source(expected_wallet_source, wallet_source)?;
-    let canonical_lease = advance_retention_lease_anchor(
-        &mut canonical_control,
-        canonical_lease,
-        wallet_source,
-        config.lease_duration,
-    )
-    .await?;
-    complete_pending_phase(active_phase);
-    let ready_height = report.source_position.tip.height.value();
+    )?;
     tracing::info!(
         target: "zinder::projector",
         event = "wallet_projection_construction_complete",
-        height = ready_height,
+        height = report.source_position.tip.height.value(),
         chain_epoch = report.source_position.chain_epoch_id.value(),
         event_sequence = report.source_position.event_sequence,
         row_count = wallet_row_count(report.row_counts),
@@ -692,18 +511,7 @@ async fn project_wallet(
         build_seconds = report.phase_durations.total.as_secs_f64(),
         "wallet projection constructed, cold-validated, and entering continuous following"
     );
-    let control = ProjectorControlTasks::start(&config.projector_control, &cancel).await?;
-    run_continuous_wallet_following(
-        config,
-        readiness,
-        cancel,
-        canonical,
-        canonical_control,
-        wallet,
-        canonical_lease,
-        control,
-    )
-    .await
+    Ok(Some((canonical, wallet)))
 }
 
 /// Owns one wallet primary while it continuously reconciles to the canonical writer.
@@ -713,7 +521,7 @@ async fn project_wallet(
 #[allow(
     clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "the live projector keeps its fence, retention, replay, and READY ordering visible in one ownership loop"
+    reason = "the live projector keeps its fence, replay, and READY ordering visible in one ownership loop"
 )]
 async fn run_continuous_wallet_following(
     config: &config::ProjectorConfig,
@@ -722,10 +530,13 @@ async fn run_continuous_wallet_following(
     canonical: RocksDbCanonicalSecondary,
     mut canonical_control: CanonicalWriterControlClient,
     mut wallet: RocksDbWalletFollowingStore,
-    mut canonical_lease: CanonicalRetentionLease,
     mut control: ProjectorControlTasks,
 ) -> Result<(), ProjectorError> {
     let mut canonical = CanonicalSecondarySlot(Some(canonical));
+    let mut parked_lease = ParkedRetentionLeaseState::new(parked_following_lease_id(
+        &wallet.database_identity()?,
+        &config.wallet_path,
+    ));
     wallet.record_resource_gauges();
     let mut following_readiness = FollowingReadiness::for_wallet(
         readiness,
@@ -741,7 +552,7 @@ async fn run_continuous_wallet_following(
             tracing::info!(
                 target: "zinder::projector",
                 event = "wallet_projection_following_cancelled",
-                "stopping wallet following without releasing the bounded retention lease"
+                "stopping wallet following"
             );
             return Ok(());
         }
@@ -754,10 +565,6 @@ async fn run_continuous_wallet_following(
             &mut canonical_control,
             &mut following_readiness,
             Some(wallet_event_sequence),
-            Some(ConvergenceLease {
-                lease: &mut canonical_lease,
-                duration: config.lease_duration,
-            }),
             &cancel,
             config.fence_convergence_timeout,
         )
@@ -770,34 +577,6 @@ async fn run_continuous_wallet_following(
         // A trailing secondary always holds events past the wallet, so only
         // an attested fence can equal the wallet's.
         if wallet_source == target_source {
-            let renewed = renew_following_retention_lease_if_due(
-                &mut canonical_control,
-                &mut canonical_lease,
-                wallet_source,
-                config.lease_duration,
-            )
-            .await?;
-            if renewed {
-                let Some(post_renewal_fence) = converge_on_writer_fence(
-                    &mut canonical,
-                    &mut canonical_control,
-                    &mut following_readiness,
-                    Some(wallet_event_sequence),
-                    Some(ConvergenceLease {
-                        lease: &mut canonical_lease,
-                        duration: config.lease_duration,
-                    }),
-                    &cancel,
-                    config.fence_convergence_timeout,
-                )
-                .await?
-                else {
-                    return Ok(());
-                };
-                if wallet_source != canonical_source_identity(post_renewal_fence.secondary()) {
-                    continue;
-                }
-            }
             wallet.record_resource_gauges();
             following_readiness.caught_up(wallet_source.source_position().tip.height.value());
             if let Some(command) = control.next_command_or_poll(&cancel).await? {
@@ -807,7 +586,6 @@ async fn run_continuous_wallet_following(
                     target_fence,
                     &mut canonical_control,
                     &mut wallet,
-                    &mut canonical_lease,
                     command,
                 )
                 .await;
@@ -828,14 +606,6 @@ async fn run_continuous_wallet_following(
             wallet_source.source_position().tip.height.value(),
             writer_fence.writer_tip_height(),
         );
-        let _renewed = renew_following_retention_lease_if_due(
-            &mut canonical_control,
-            &mut canonical_lease,
-            wallet_source,
-            config.lease_duration,
-        )
-        .await?;
-
         let retained_events = match fetch_retained_event_page_to_target(
             &mut canonical_control,
             canonical.get()?,
@@ -854,29 +624,27 @@ async fn run_continuous_wallet_following(
             Err(error) => return Err(rebuild_required_for_expired_cursor(error)),
         };
         let transition = plan_next_wallet_transition(canonical.get()?, &retained_events)?;
-        renew_following_retention_lease_for_transition(
-            &mut canonical_control,
-            &mut canonical_lease,
-            wallet_source,
-            config.lease_duration,
-        )
-        .await?;
         let reconciled_source = match apply_wallet_transition_with_recovery(
             &mut wallet,
             &mut canonical,
             &mut canonical_control,
             wallet_source,
             transition,
-            TransitionLease {
-                lease: &mut canonical_lease,
-                first_retained_event_sequence: None,
-            },
             config,
             &cancel,
         )
         .await?
         {
-            WalletTransitionOutcome::Applied(source) => source,
+            WalletTransitionOutcome::Applied(source) => {
+                clear_parked_retention_lease_after_advance(
+                    &mut canonical_control,
+                    &mut parked_lease,
+                    source,
+                    config.follow.parked_retention_lease_duration,
+                )
+                .await;
+                source
+            }
             WalletTransitionOutcome::Cancelled => return Ok(()),
             WalletTransitionOutcome::Reconverge => {
                 if wait_for_follow_poll(&cancel).await {
@@ -892,12 +660,9 @@ async fn run_continuous_wallet_following(
                     &mut canonical,
                     &mut canonical_control,
                     &mut control,
-                    ParkedLease {
-                        lease: &mut canonical_lease,
-                        anchor: wallet_source,
-                    },
+                    &mut parked_lease,
                     wallet_source,
-                    refused,
+                    &refused,
                     writer_fence.writer_tip_height(),
                 ))
                 .await?
@@ -908,13 +673,64 @@ async fn run_continuous_wallet_following(
             }
         };
         following_readiness.wallet_advanced(reconciled_source.source_position().tip.height.value());
-        canonical_lease = advance_retention_lease_anchor(
-            &mut canonical_control,
-            canonical_lease,
-            reconciled_source,
-            config.lease_duration,
-        )
-        .await?;
+    }
+}
+
+fn lease_expiry(now: UnixTimestampMillis, duration: Duration) -> UnixTimestampMillis {
+    let duration_millis = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+    UnixTimestampMillis::new(now.value().saturating_add(duration_millis))
+}
+
+async fn clear_parked_retention_lease_after_advance(
+    canonical_control: &mut CanonicalWriterControlClient,
+    parked_lease: &mut ParkedRetentionLeaseState,
+    reconciled_source: WalletCanonicalSourceIdentity,
+    lease_duration: Duration,
+) {
+    if let Some(held_lease) = parked_lease.held.take() {
+        parked_lease.clear_persisted_on_advance = false;
+        if let Err(error) = canonical_control.release_retention_lease(&held_lease).await {
+            tracing::warn!(
+                target: "zinder::projector",
+                %error,
+                "best-effort release of parked retention lease failed after wallet advanced"
+            );
+        }
+        return;
+    }
+    if !parked_lease.clear_persisted_on_advance {
+        return;
+    }
+    parked_lease.clear_persisted_on_advance = false;
+    let position = reconciled_source.source_position();
+    let ephemeral_lease = CanonicalRetentionLease::new(
+        parked_lease.lease_id,
+        position.chain_epoch_id.value(),
+        position.event_cursor.as_bytes().to_vec(),
+        lease_expiry(UnixTimestampMillis::now(), lease_duration),
+    );
+    match canonical_control
+        .acquire_retention_lease(ephemeral_lease)
+        .await
+    {
+        Ok(reclaimed) => {
+            if let Err(error) = canonical_control.release_retention_lease(&reclaimed).await {
+                tracing::warn!(
+                    target: "zinder::projector",
+                    %error,
+                    "best-effort release of reclaimed parked retention lease failed after wallet advanced"
+                );
+            }
+        }
+        Err(CanonicalWriterControlError::Status(status))
+            if status.code() == tonic::Code::Unimplemented => {}
+        Err(error) => {
+            tracing::warn!(
+                target: "zinder::projector",
+                %error,
+                "best-effort cleanup of any persisted parked retention lease failed after wallet advanced"
+            );
+        }
     }
 }
 
@@ -1028,7 +844,6 @@ async fn apply_projector_control_command(
     expected_fence: CanonicalEventFence,
     canonical_control: &mut CanonicalWriterControlClient,
     wallet: &mut RocksDbWalletFollowingStore,
-    canonical_lease: &mut CanonicalRetentionLease,
     command: ProjectorControlCommand,
 ) {
     match command {
@@ -1038,38 +853,21 @@ async fn apply_projector_control_command(
                 None,
                 Some(wallet.ready_evidence().source_position.tip.height.value()),
             ));
-            let capture_outcome = capture_state_bundle(
-                config,
-                canonical_control,
-                wallet,
-                canonical_lease,
-                request,
-                expected_fence,
-            )
-            .await;
+            let capture_outcome =
+                capture_state_bundle(config, canonical_control, wallet, request, expected_fence)
+                    .await;
             let _reply_sent = reply.send(capture_outcome);
         }
     }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "coherent capture explicitly carries both storage owners, the protected lease, and the fixed fence"
-)]
 async fn capture_state_bundle(
     config: &config::ProjectorConfig,
     canonical_control: &mut CanonicalWriterControlClient,
     wallet: &mut RocksDbWalletFollowingStore,
-    canonical_lease: &mut CanonicalRetentionLease,
     request: CreateStateBundleCaptureRequest,
     expected_fence: CanonicalEventFence,
 ) -> Result<CreateStateBundleCaptureResponse, tonic::Status> {
-    let renewed_until = lease_expiry(UnixTimestampMillis::now(), config.lease_duration);
-    let renewal = canonical_lease.renewed(renewed_until);
-    *canonical_lease = canonical_control
-        .renew(renewal)
-        .await
-        .map_err(|error| tonic::Status::failed_precondition(error.to_string()))?;
     let paths = match prepare_state_bundle_capture(
         &config.projector_control.checkpoint_staging_root,
         &request.candidate_id,
@@ -1097,11 +895,6 @@ async fn capture_state_bundle(
         .map_err(|error| tonic::Status::failed_precondition(error.to_string()))?;
     let evidence = CanonicalCheckpointAdmissionEvidence::try_from(response)
         .map_err(|error| state_bundle_status(&error))?;
-    let renewed_until = lease_expiry(UnixTimestampMillis::now(), config.lease_duration);
-    *canonical_lease = canonical_control
-        .renew(canonical_lease.renewed(renewed_until))
-        .await
-        .map_err(|error| tonic::Status::failed_precondition(error.to_string()))?;
     let re_admitted_response = canonical_control
         .readmit_owner_checkpoint(
             evidence.candidate_id().to_owned(),
@@ -1138,255 +931,6 @@ fn state_bundle_status(error: &StateBundleError) -> tonic::Status {
     tonic::Status::failed_precondition(error.to_string())
 }
 
-/// Bridges a persisted wallet whose cursor event was pruned.
-///
-/// Its immediate successor remains retained. The successor lease is acquired
-/// before any wallet mutation, then the page is fetched again under that lease
-/// so a prune or writer-advance race cannot create an unprotected gap.
-#[allow(
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "the bootstrap keeps the retained-page, lease, transition, and readiness ordering explicit"
-)]
-async fn bootstrap_resumed_wallet_following(
-    config: &config::ProjectorConfig,
-    readiness: &Readiness,
-    cancel: CancellationToken,
-    canonical: RocksDbCanonicalSecondary,
-    mut canonical_control: CanonicalWriterControlClient,
-    mut wallet: RocksDbWalletFollowingStore,
-    first_retained_event_sequence: u64,
-    recover_state: &mut Option<StartupPhaseGuard>,
-) -> Result<(), ProjectorError> {
-    let mut canonical = CanonicalSecondarySlot(Some(canonical));
-    let wallet_source = WalletCanonicalSourceIdentity::from_ready_evidence(wallet.ready_evidence());
-    let mut following_readiness = FollowingReadiness::for_wallet(
-        readiness,
-        wallet_source.source_position().tip.height.value(),
-    );
-    let mut bootstrap_lease = loop {
-        if cancel.is_cancelled() {
-            return Ok(());
-        }
-        let Some(writer_fence) = converge_on_writer_fence(
-            &mut canonical,
-            &mut canonical_control,
-            &mut following_readiness,
-            Some(wallet_source.source_position().event_sequence),
-            None,
-            &cancel,
-            config.fence_convergence_timeout,
-        )
-        .await?
-        else {
-            return Ok(());
-        };
-        set_following_syncing(readiness, wallet_source, writer_fence.writer_tip_height());
-        let retained_events = match fetch_retained_event_page_to_target(
-            &mut canonical_control,
-            canonical.get()?,
-            wallet_source,
-            canonical.get()?.event_fence(),
-        )
-        .await
-        {
-            Ok(RetainedEventPageValidation::Reconverge) => {
-                if wait_for_follow_poll(&cancel).await {
-                    return Ok(());
-                }
-                continue;
-            }
-            Ok(RetainedEventPageValidation::Events(events)) => events,
-            Err(error) => return Err(rebuild_required_for_expired_cursor(error)),
-        };
-        let bootstrap_source = bootstrap_first_retained_event_source(
-            canonical.get()?,
-            &retained_events,
-            first_retained_event_sequence,
-        )?;
-        match acquire_following_retention_lease(
-            &mut canonical_control,
-            bootstrap_source,
-            config.lease_duration,
-        )
-        .await
-        {
-            Ok(lease) => break lease,
-            Err(error) => return Err(error),
-        }
-    };
-
-    // Bound before the bootstrap can park, so a parked bootstrap refuses
-    // captures; continuous following inherits this listener.
-    let recovery = recover_state.take();
-    let mut control = ProjectorControlTasks::start(&config.projector_control, &cancel).await?;
-    *recover_state = recovery;
-    loop {
-        if cancel.is_cancelled() {
-            return Ok(());
-        }
-        let Some(writer_fence) = converge_on_writer_fence(
-            &mut canonical,
-            &mut canonical_control,
-            &mut following_readiness,
-            Some(wallet_source.source_position().event_sequence),
-            Some(ConvergenceLease {
-                lease: &mut bootstrap_lease,
-                duration: config.lease_duration,
-            }),
-            &cancel,
-            config.fence_convergence_timeout,
-        )
-        .await?
-        else {
-            return Ok(());
-        };
-        set_following_syncing(readiness, wallet_source, writer_fence.writer_tip_height());
-        let retained_events = match fetch_retained_event_page_to_target(
-            &mut canonical_control,
-            canonical.get()?,
-            wallet_source,
-            canonical.get()?.event_fence(),
-        )
-        .await
-        {
-            Ok(RetainedEventPageValidation::Reconverge) => {
-                if wait_for_follow_poll(&cancel).await {
-                    return Ok(());
-                }
-                continue;
-            }
-            Ok(RetainedEventPageValidation::Events(events)) => events,
-            Err(error) => return Err(rebuild_required_for_expired_cursor(error)),
-        };
-        let bootstrap_source = bootstrap_first_retained_event_source(
-            canonical.get()?,
-            &retained_events,
-            first_retained_event_sequence,
-        )?;
-        require_retention_lease_anchor(&bootstrap_lease, bootstrap_source)?;
-
-        let transition = plan_next_wallet_transition(canonical.get()?, &retained_events)?;
-        renew_following_retention_lease_for_transition(
-            &mut canonical_control,
-            &mut bootstrap_lease,
-            bootstrap_source,
-            config.lease_duration,
-        )
-        .await?;
-        let reconciled_source = match apply_wallet_transition_with_recovery(
-            &mut wallet,
-            &mut canonical,
-            &mut canonical_control,
-            wallet_source,
-            transition,
-            TransitionLease {
-                lease: &mut bootstrap_lease,
-                first_retained_event_sequence: Some(first_retained_event_sequence),
-            },
-            config,
-            &cancel,
-        )
-        .await?
-        {
-            WalletTransitionOutcome::Applied(source) => source,
-            WalletTransitionOutcome::Cancelled => return Ok(()),
-            WalletTransitionOutcome::Reconverge => {
-                if wait_for_follow_poll(&cancel).await {
-                    return Ok(());
-                }
-                continue;
-            }
-            WalletTransitionOutcome::Refused(refused) => {
-                match Box::pin(park_on_refused_transition(
-                    config,
-                    readiness,
-                    &cancel,
-                    &mut canonical,
-                    &mut canonical_control,
-                    &mut control,
-                    ParkedLease {
-                        lease: &mut bootstrap_lease,
-                        anchor: bootstrap_source,
-                    },
-                    wallet_source,
-                    refused,
-                    writer_fence.writer_tip_height(),
-                ))
-                .await?
-                {
-                    ParkedFollowing::Cancelled => return Ok(()),
-                    ParkedFollowing::TransitionChanged => continue,
-                }
-            }
-        };
-        let canonical_lease = advance_retention_lease_anchor(
-            &mut canonical_control,
-            bootstrap_lease,
-            reconciled_source,
-            config.lease_duration,
-        )
-        .await?;
-        complete_pending_phase(recover_state);
-        return run_continuous_wallet_following(
-            config,
-            readiness,
-            cancel,
-            canonical.take()?,
-            canonical_control,
-            wallet,
-            canonical_lease,
-            control,
-        )
-        .await;
-    }
-}
-
-/// Returns a source fence lease for the first retained event after a pruned cursor.
-///
-/// This gate reads the exact historical canonical epoch, so its retained
-/// successor lease includes the same settlement boundary the transition must
-/// persist before a wallet write.
-fn bootstrap_first_retained_event_source(
-    canonical: &RocksDbCanonicalSecondary,
-    retained_events: &[CanonicalRetainedEvent],
-    first_retained_event_sequence: u64,
-) -> Result<WalletCanonicalSourceIdentity, ProjectorError> {
-    let Some(first_event) = retained_events.first().copied() else {
-        return Err(ProjectorError::CanonicalEventPageInvalid {
-            reason: "bootstrap retained-event page is empty",
-        });
-    };
-    let resulting_fence = first_event.resulting_fence();
-    if first_event.cursor().event_sequence() != first_retained_event_sequence
-        || resulting_fence.chain_event_sequence() != first_retained_event_sequence
-        || first_event.resulting_epoch_id() != resulting_fence.chain_epoch_id()
-    {
-        return Err(ProjectorError::CanonicalEventPageInvalid {
-            reason: "bootstrap retained-event page no longer starts at the leased successor",
-        });
-    }
-    Ok(wallet_source_identity_from_fence(
-        resulting_fence,
-        settled_tip_for_event(canonical, first_event)?,
-    ))
-}
-
-fn set_following_syncing(
-    readiness: &Readiness,
-    wallet_source: WalletCanonicalSourceIdentity,
-    target_height: u32,
-) {
-    let wallet_height = wallet_source.source_position().tip.height.value();
-    readiness.set(ReadinessState::syncing(
-        target_height.checked_sub(wallet_height).map(u64::from),
-        Some(wallet_height),
-        Some(target_height),
-    ));
-}
-
-/// Opens the published wallet the projector resumes following, or returns
-/// `None` when the projector must construct one.
 fn open_resumable_wallet(
     config: &config::ProjectorConfig,
     canonical_reorg_policy: CanonicalReorgPolicy,
@@ -1404,23 +948,12 @@ fn open_resumable_wallet(
             Ok(Some(wallet))
         }
         Err(zinder_wallet_rocksdb::RocksDbWalletError::StoreNotReady { .. }) => {
-            let build_owner = config.build_owner.ok_or_else(|| {
-                zinder_runtime::ConfigError::invalid(
-                    "projector build owner must be resolved before discarding unpublished wallet build",
-                )
-            })?;
-            // A crashed build still holds its lease under this owner, which
-            // may discard it at once; another owner must wait for the lease
-            // to expire.
             RocksDbWalletBuildStore::open(
                 &config.wallet_path,
                 config.network,
                 config.wallet_rocksdb_budget,
             )?
-            .discard_unpublished(
-                WalletProjectionBuildOwner::from_bytes(build_owner),
-                UnixTimestampMillis::now(),
-            )?;
+            .discard_unpublished()?;
             tracing::info!(
                 target: "zinder::projector",
                 event = "wallet_projection_unpublished_build_discarded",
@@ -1455,17 +988,12 @@ fn raise_wallet_reorg_depth(
     Ok(())
 }
 
-struct TransitionLease<'a> {
-    lease: &'a mut CanonicalRetentionLease,
-    first_retained_event_sequence: Option<u64>,
-}
-
 #[derive(Debug)]
 enum WalletTransitionOutcome {
     Applied(WalletCanonicalSourceIdentity),
     Cancelled,
     Reconverge,
-    Refused(RefusedTransition),
+    Refused(Box<RefusedTransition>),
 }
 
 fn wallet_transition_outcome(
@@ -1478,18 +1006,21 @@ fn wallet_transition_outcome(
         Err(ProjectorError::WalletTransitionLogicalByteLimit {
             limit_bytes,
             required_bytes,
-        }) => Ok(WalletTransitionOutcome::Refused(RefusedTransition {
-            resulting_fence: transition.resulting_fence(),
-            limit_bytes,
-            required_bytes,
-        })),
+        }) => Ok(WalletTransitionOutcome::Refused(Box::new(
+            RefusedTransition {
+                resulting_fence: transition.resulting_fence(),
+                first_event: transition.first_event()?,
+                limit_bytes,
+                required_bytes,
+            },
+        ))),
         Err(error) => Err(error),
     }
 }
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "the retry reuses the wallet cursor, retention lease, and writer control client"
+    reason = "the retry reuses the wallet cursor and writer control client"
 )]
 async fn apply_wallet_transition_with_recovery(
     wallet: &mut RocksDbWalletFollowingStore,
@@ -1497,7 +1028,6 @@ async fn apply_wallet_transition_with_recovery(
     control: &mut CanonicalWriterControlClient,
     wallet_source: WalletCanonicalSourceIdentity,
     transition: NextWalletTransition,
-    lease: TransitionLease<'_>,
     config: &config::ProjectorConfig,
     cancel: &CancellationToken,
 ) -> Result<WalletTransitionOutcome, ProjectorError> {
@@ -1529,7 +1059,6 @@ async fn apply_wallet_transition_with_recovery(
         canonical,
         control,
         wallet_source,
-        lease,
         config,
         cancel,
         *height,
@@ -1540,13 +1069,12 @@ async fn apply_wallet_transition_with_recovery(
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "recovery needs the unchanged wallet cursor, its lease, and the single retry"
+    reason = "recovery needs the unchanged wallet cursor and the single retry"
 )]
 async fn recover_wallet_transition(
     canonical: &mut CanonicalSecondarySlot,
     control: &mut CanonicalWriterControlClient,
     wallet_source: WalletCanonicalSourceIdentity,
-    lease: TransitionLease<'_>,
     config: &config::ProjectorConfig,
     cancel: &CancellationToken,
     height: BlockHeight,
@@ -1568,7 +1096,7 @@ async fn recover_wallet_transition(
         biased;
         () = cancel.cancelled() => return Ok(WalletTransitionOutcome::Cancelled),
         () = tokio::time::sleep_until(deadline) => return Err(secondary_recovery_timed_out(config)),
-        prepared = prepare_reopened_transition(control, canonical, wallet_source, lease, config.lease_duration) => prepared?,
+        prepared = prepare_reopened_transition(control, canonical, wallet_source) => prepared?,
     };
     let Some(transition) = transition else {
         return Ok(WalletTransitionOutcome::Reconverge);
@@ -1580,8 +1108,6 @@ async fn prepare_reopened_transition(
     control: &mut CanonicalWriterControlClient,
     canonical: &RocksDbCanonicalSecondary,
     wallet_source: WalletCanonicalSourceIdentity,
-    lease: TransitionLease<'_>,
-    lease_duration: Duration,
 ) -> Result<Option<NextWalletTransition>, ProjectorError> {
     attest_reopened_secondary(control, canonical).await?;
     let page = fetch_retained_event_page_to_target(
@@ -1595,14 +1121,7 @@ async fn prepare_reopened_transition(
     let RetainedEventPageValidation::Events(events) = page else {
         return Ok(None);
     };
-    let anchor = match lease.first_retained_event_sequence {
-        Some(sequence) => bootstrap_first_retained_event_source(canonical, &events, sequence)?,
-        None => wallet_source,
-    };
-    let transition = plan_next_wallet_transition(canonical, &events)?;
-    renew_following_retention_lease_for_transition(control, lease.lease, anchor, lease_duration)
-        .await?;
-    Ok(Some(transition))
+    plan_next_wallet_transition(canonical, &events).map(Some)
 }
 
 fn secondary_slot_empty() -> ProjectorError {
@@ -1854,303 +1373,6 @@ async fn wait_for_follow_poll(cancel: &CancellationToken) -> bool {
     }
 }
 
-async fn acquire_following_retention_lease(
-    control: &mut CanonicalWriterControlClient,
-    source: WalletCanonicalSourceIdentity,
-    lease_duration: Duration,
-) -> Result<CanonicalRetentionLease, ProjectorError> {
-    let now = UnixTimestampMillis::now();
-    let position = source.source_position();
-    let lease = CanonicalRetentionLease::new(
-        fresh_retention_lease_id()?,
-        position.chain_epoch_id.value(),
-        position.event_cursor.as_bytes().to_vec(),
-        lease_expiry(now, lease_duration),
-    );
-    let expires_at = lease.expires_at();
-    answer_before_expiry(expires_at, control.acquire(lease))
-        .await
-        .map_err(Into::into)
-}
-
-/// Resume path selected from the current writer retention floor.
-enum ResumedFollowingAdmission {
-    /// The persisted wallet event is still retained and can be leased directly.
-    Anchored(CanonicalRetentionLease),
-    /// Retention begins at the immediate successor; lease it before the first write.
-    BootstrapFirstRetainedEvent { first_retained_event_sequence: u64 },
-}
-
-/// Classifies whether the persisted cursor still has a direct retention
-/// anchor, can safely bootstrap through its one retained successor, or needs
-/// a side-by-side rebuild.
-fn classify_resumed_following_retention(
-    wallet_source: WalletCanonicalSourceIdentity,
-    oldest_retained_event_sequence: u64,
-) -> Result<ResumedFollowingRetentionPlan, ProjectorError> {
-    let wallet_event_sequence = wallet_source.source_position().event_sequence;
-    if oldest_retained_event_sequence == 0 {
-        return Err(ProjectorError::CanonicalEventPageInvalid {
-            reason: "writer omitted a nonzero retained-event floor while resuming following",
-        });
-    }
-    let next_wallet_event_sequence =
-        wallet_event_sequence
-            .checked_add(1)
-            .ok_or(ProjectorError::CanonicalEventPageInvalid {
-                reason: "wallet event sequence cannot advance while resuming following",
-            })?;
-    if oldest_retained_event_sequence <= wallet_event_sequence {
-        return Ok(ResumedFollowingRetentionPlan::AnchorPersistedCursor);
-    }
-    if oldest_retained_event_sequence == next_wallet_event_sequence {
-        return Ok(ResumedFollowingRetentionPlan::BootstrapFirstRetainedEvent {
-            first_retained_event_sequence: oldest_retained_event_sequence,
-        });
-    }
-    Err(ProjectorError::WalletRebuildRequired {
-        wallet_event_sequence,
-        oldest_retained_event_sequence,
-    })
-}
-
-/// Internal classification before the async lease acquisition makes it
-/// generation-bearing.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ResumedFollowingRetentionPlan {
-    AnchorPersistedCursor,
-    BootstrapFirstRetainedEvent { first_retained_event_sequence: u64 },
-}
-
-/// Admits a READY wallet without silently treating a lost cursor as restartable.
-///
-/// A lease-acquire race is classified from a fresh writer status so the
-/// immediate-successor bootstrap remains available.
-async fn admit_resumed_following(
-    control: &mut CanonicalWriterControlClient,
-    source: WalletCanonicalSourceIdentity,
-    lease_duration: Duration,
-) -> Result<ResumedFollowingAdmission, ProjectorError> {
-    let initial_status = control.writer_status().await?;
-    match classify_resumed_following_retention(
-        source,
-        initial_status.oldest_retained_event_sequence,
-    )? {
-        ResumedFollowingRetentionPlan::BootstrapFirstRetainedEvent {
-            first_retained_event_sequence,
-        } => Ok(ResumedFollowingAdmission::BootstrapFirstRetainedEvent {
-            first_retained_event_sequence,
-        }),
-        ResumedFollowingRetentionPlan::AnchorPersistedCursor => {
-            let acquisition_error =
-                match acquire_following_retention_lease(control, source, lease_duration).await {
-                    Ok(lease) => return Ok(ResumedFollowingAdmission::Anchored(lease)),
-                    Err(error) => error,
-                };
-            let refreshed_status = control.writer_status().await?;
-            match classify_resumed_following_retention(
-                source,
-                refreshed_status.oldest_retained_event_sequence,
-            )? {
-                ResumedFollowingRetentionPlan::BootstrapFirstRetainedEvent {
-                    first_retained_event_sequence,
-                } => Ok(ResumedFollowingAdmission::BootstrapFirstRetainedEvent {
-                    first_retained_event_sequence,
-                }),
-                ResumedFollowingRetentionPlan::AnchorPersistedCursor => Err(acquisition_error),
-            }
-        }
-    }
-}
-
-/// Moves pruning protection forward without leaving the persisted cursor unprotected.
-///
-/// If deletion of the old lease fails, the new lease is still retained and the
-/// old bounded lease simply expires naturally.
-async fn advance_retention_lease_anchor(
-    control: &mut CanonicalWriterControlClient,
-    previous: CanonicalRetentionLease,
-    source: WalletCanonicalSourceIdentity,
-    lease_duration: Duration,
-) -> Result<CanonicalRetentionLease, ProjectorError> {
-    let successor = acquire_following_retention_lease(control, source, lease_duration).await?;
-    if let Err(error) = release_retention_lease(control, &previous).await {
-        tracing::error!(
-            target: "zinder::projector",
-            %error,
-            "successor canonical retention lease acquired but predecessor release failed; retaining both until the predecessor expires"
-        );
-    }
-    Ok(successor)
-}
-
-async fn renew_following_retention_lease_if_due(
-    control: &mut CanonicalWriterControlClient,
-    lease: &mut CanonicalRetentionLease,
-    source: WalletCanonicalSourceIdentity,
-    lease_duration: Duration,
-) -> Result<bool, ProjectorError> {
-    require_retention_lease_anchor(lease, source)?;
-    let now = UnixTimestampMillis::now();
-    let Some(renewed_expiry) =
-        following_retention_lease_renewal_expiry(now, lease.expires_at(), lease_duration)
-    else {
-        return Ok(false);
-    };
-    *lease = control.renew(lease.renewed(renewed_expiry)).await?;
-    Ok(true)
-}
-
-/// Returns the configured full-duration extension when a following lease is
-/// inside its renewal headroom. The caller performs the authenticated renewal.
-fn following_retention_lease_renewal_expiry(
-    now: UnixTimestampMillis,
-    current_expiry: UnixTimestampMillis,
-    lease_duration: Duration,
-) -> Option<UnixTimestampMillis> {
-    if lease_expiry(now, FOLLOW_RETENTION_LEASE_RENEWAL_HEADROOM) < current_expiry {
-        return None;
-    }
-    let renewed_expiry = lease_expiry(now, lease_duration);
-    is_strict_lease_extension(renewed_expiry, current_expiry).then_some(renewed_expiry)
-}
-
-/// Returns the full-duration extension required before a wallet mutation.
-///
-/// Unlike idle polling, this does not wait for renewal headroom: a transition
-/// must begin with a complete lease window.
-fn following_retention_lease_transition_expiry(
-    now: UnixTimestampMillis,
-    current_expiry: UnixTimestampMillis,
-    lease_duration: Duration,
-) -> Option<UnixTimestampMillis> {
-    let renewed_expiry = lease_expiry(now, lease_duration);
-    is_strict_lease_extension(renewed_expiry, current_expiry).then_some(renewed_expiry)
-}
-
-/// Renews the live cursor immediately before a wallet transition when it does
-/// not already have at least one full configured lease duration remaining.
-async fn renew_following_retention_lease_for_transition(
-    control: &mut CanonicalWriterControlClient,
-    lease: &mut CanonicalRetentionLease,
-    source: WalletCanonicalSourceIdentity,
-    lease_duration: Duration,
-) -> Result<(), ProjectorError> {
-    require_retention_lease_anchor(lease, source)?;
-    let now = UnixTimestampMillis::now();
-    let Some(renewed_expiry) =
-        following_retention_lease_transition_expiry(now, lease.expires_at(), lease_duration)
-    else {
-        return Ok(());
-    };
-    *lease = control.renew(lease.renewed(renewed_expiry)).await?;
-    Ok(())
-}
-
-fn require_retention_lease_anchor(
-    lease: &CanonicalRetentionLease,
-    source: WalletCanonicalSourceIdentity,
-) -> Result<(), ProjectorError> {
-    let position = source.source_position();
-    if lease.anchor_chain_epoch_id() != position.chain_epoch_id.value()
-        || lease.anchor_event_cursor() != position.event_cursor.as_bytes().as_slice()
-    {
-        return Err(ProjectorError::CanonicalEventPageInvalid {
-            reason: "active canonical retention lease is not anchored at the expected following cursor",
-        });
-    }
-    Ok(())
-}
-
-fn fresh_retention_lease_id() -> Result<[u8; 16], getrandom::Error> {
-    let mut lease_id = [0; 16];
-    getrandom::fill(&mut lease_id)?;
-    Ok(lease_id)
-}
-
-async fn best_effort_release_canonical_lease(
-    config: &config::ProjectorConfig,
-    lease: &CanonicalRetentionLease,
-) {
-    match CanonicalWriterControlClient::connect(
-        &config.ingest_control_addr,
-        config.ingest_control_bearer_token.as_ref(),
-        config.projector_control.bearer_token.as_ref(),
-    )
-    .await
-    {
-        Ok(mut control) => {
-            if let Err(error) = release_retention_lease(&mut control, lease).await {
-                tracing::error!(
-                    target: "zinder::projector",
-                    %error,
-                    "best-effort canonical retention lease release failed after projector task failure"
-                );
-            }
-        }
-        Err(error) => tracing::error!(
-            target: "zinder::projector",
-            %error,
-            "could not reconnect for best-effort canonical retention lease release after projector task failure"
-        ),
-    }
-}
-
-/// Releases one retention lease, waiting no longer than its time left allows
-/// within the writer-wait bounds.
-///
-/// Every caller treats the release as best effort: a writer that does not
-/// answer leaves the lease to expire, and the caller keeps its own outcome.
-async fn release_retention_lease(
-    control: &mut CanonicalWriterControlClient,
-    lease: &CanonicalRetentionLease,
-) -> Result<(), CanonicalWriterControlError> {
-    answer_before_expiry(lease.expires_at(), control.release(lease)).await
-}
-
-/// Confirms that a promoted wallet still represents its fixed secondary fence.
-///
-/// This is distinct from the current writer fence: the continuous follower
-/// handles any retained events that arrived during construction.
-fn require_built_wallet_source(
-    expected: WalletCanonicalSourceIdentity,
-    observed: WalletCanonicalSourceIdentity,
-) -> Result<(), ProjectorError> {
-    if expected != observed {
-        return Err(ProjectorError::WalletConstructionFenceMismatch);
-    }
-    Ok(())
-}
-
-/// Admits a fixed-tip wallet promotion into continuous following.
-///
-/// The canonical writer need not still be at the fixed build fence: a build
-/// may take hours while ingest continues. The just-renewed lease proves that
-/// the exact initial event remains retained, and the writer must be on the
-/// configured network at that event or a later event so the follower has a
-/// contiguous authenticated route forward.
-fn require_pre_promotion_follower_admission(
-    status: zinder_proto::v1::ingest::CanonicalWriterStatusResponse,
-    lease: &CanonicalRetentionLease,
-    expected: WalletCanonicalSourceIdentity,
-    network: zinder_core::Network,
-) -> Result<(), zinder_wallet_rocksdb::RocksDbWalletError> {
-    let expected_position = expected.source_position();
-    let expected_cursor = expected_position.event_cursor.as_bytes();
-    let Some(fence) = status.fence else {
-        return Err(zinder_wallet_rocksdb::RocksDbWalletError::ProjectionBuildCancelled);
-    };
-    if lease.anchor_chain_epoch_id() != expected_position.chain_epoch_id.value()
-        || lease.anchor_event_cursor() != expected_cursor.as_slice()
-        || status.network_name != encode_zinder_native_chain_name(network)
-        || fence.event_sequence < expected_position.event_sequence
-        || status.oldest_retained_event_sequence > expected_position.event_sequence
-    {
-        return Err(zinder_wallet_rocksdb::RocksDbWalletError::ProjectionBuildCancelled);
-    }
-    Ok(())
-}
-
 /// Where the canonical secondary stands against the writer after
 /// convergence.
 #[derive(Clone, Copy, Debug)]
@@ -2222,18 +1444,16 @@ fn open_canonical_secondary(
 /// events past the wallet ends convergence even while the writer is ahead,
 /// so a burst of blocks cannot keep the wallet from advancing. Without it the
 /// writer must attest the secondary's exact fence. A deadline that passes
-/// first reports the secondary as stale, renews `lease`, and
-/// starts another attempt.
+/// reports the secondary as stale and starts another attempt.
 #[allow(
     clippy::too_many_arguments,
-    reason = "convergence keeps the secondary, writer client, readiness owner, wallet position, retention lease, cancellation, and deadline explicit"
+    reason = "convergence keeps the secondary, writer client, readiness owner, wallet position, cancellation, and deadline explicit"
 )]
 async fn converge_on_writer_fence(
     canonical: &mut CanonicalSecondarySlot,
     control: &mut CanonicalWriterControlClient,
     readiness: &mut FollowingReadiness<'_>,
     wallet_event_sequence: Option<u64>,
-    lease: Option<ConvergenceLease<'_>>,
     cancel: &CancellationToken,
     timeout: Duration,
 ) -> Result<Option<WriterFence>, ProjectorError> {
@@ -2243,7 +1463,6 @@ async fn converge_on_writer_fence(
         control,
         readiness,
         wallet_event_sequence,
-        lease,
         timeout,
         last_lag: None,
     };
@@ -2304,7 +1523,7 @@ where
                 return Ok(Some(FollowingConvergence::Trailing(lag)));
             }
             Ok(CanonicalFenceConvergence::Cancelled) => return Ok(None),
-            Err(CanonicalFenceConvergenceError::DidNotConverge) => probe.deadline_passed().await?,
+            Err(CanonicalFenceConvergenceError::DidNotConverge) => probe.deadline_passed()?,
             Err(CanonicalFenceConvergenceError::Probe(error)) => return Err(error),
             Err(CanonicalFenceConvergenceError::Diverged(divergence)) => {
                 return Err(ProjectorError::CanonicalFenceDiverged(divergence));
@@ -2317,14 +1536,7 @@ where
 trait FollowingFenceProbe: CanonicalFenceProbe<Error = ProjectorError> {
     /// Handles an attempt whose deadline passed before the secondary reached
     /// the writer, before the next attempt starts.
-    fn deadline_passed(&mut self) -> impl Future<Output = Result<(), ProjectorError>> + Send;
-}
-
-/// The retention lease that protects a wallet's backlog while convergence
-/// waits, renewed to a full `duration` whenever a deadline passes.
-struct ConvergenceLease<'a> {
-    lease: &'a mut CanonicalRetentionLease,
-    duration: Duration,
+    fn deadline_passed(&mut self) -> Result<(), ProjectorError>;
 }
 
 struct LiveWriterFenceProbe<'a, 'readiness> {
@@ -2334,7 +1546,6 @@ struct LiveWriterFenceProbe<'a, 'readiness> {
     /// Event sequence of the wallet the secondary feeds, when convergence may
     /// end on a secondary that trails the writer.
     wallet_event_sequence: Option<u64>,
-    lease: Option<ConvergenceLease<'a>>,
     timeout: Duration,
     /// Lag of the last round in this attempt whose secondary trailed the
     /// writer.
@@ -2342,23 +1553,8 @@ struct LiveWriterFenceProbe<'a, 'readiness> {
 }
 
 impl FollowingFenceProbe for LiveWriterFenceProbe<'_, '_> {
-    async fn deadline_passed(&mut self) -> Result<(), ProjectorError> {
-        self.report_unreached_writer()?;
-        // A deadline may be longer than the idle renewal headroom, so each
-        // passed attempt renews to a full lease duration.
-        if let Some(lease) = self.lease.as_mut()
-            && let Some(renewed_expiry) = following_retention_lease_transition_expiry(
-                UnixTimestampMillis::now(),
-                lease.lease.expires_at(),
-                lease.duration,
-            )
-        {
-            *lease.lease = self
-                .control
-                .renew(lease.lease.renewed(renewed_expiry))
-                .await?;
-        }
-        Ok(())
+    fn deadline_passed(&mut self) -> Result<(), ProjectorError> {
+        self.report_unreached_writer()
     }
 }
 
@@ -2524,13 +1720,43 @@ async fn fetch_retained_event_page_to_target(
         },
     )?;
     let cursor = wallet_source.source_position().event_cursor.as_bytes();
-    let page = control
-        .event_page(cursor.as_slice(), page_limit.get())
-        .await?;
-    let local_events = canonical.canonical_event_history(CanonicalEventHistoryRequest::new(
+    let local_events = match canonical.canonical_event_history(CanonicalEventHistoryRequest::new(
         Some(cursor.as_slice()),
         page_limit,
-    ))?;
+    )) {
+        Err(CanonicalStoreError::CanonicalEventCursorExpired {
+            event_sequence,
+            oldest_retained_sequence,
+        }) => {
+            return Err(ProjectorError::CanonicalEventCursorExpired {
+                wallet_event_sequence: event_sequence,
+                oldest_retained_event_sequence: oldest_retained_sequence,
+            });
+        }
+        outcome => outcome?,
+    };
+    let page = match control
+        .event_page(cursor.as_slice(), page_limit.get())
+        .await
+    {
+        Err(CanonicalWriterControlError::Status(status))
+            if status.code() == tonic::Code::FailedPrecondition =>
+        {
+            let floor = control
+                .writer_status()
+                .await?
+                .oldest_retained_event_sequence;
+            let wallet_event_sequence = wallet_source.source_position().event_sequence;
+            if floor > wallet_event_sequence.saturating_add(1) {
+                return Err(ProjectorError::CanonicalEventCursorExpired {
+                    wallet_event_sequence,
+                    oldest_retained_event_sequence: floor,
+                });
+            }
+            return Err(CanonicalWriterControlError::Status(status).into());
+        }
+        outcome => outcome?,
+    };
     validate_one_retained_event_page(&page, local_events, wallet_source, target_fence)
 }
 
@@ -2647,6 +1873,20 @@ impl NextWalletTransition {
             Self::ReconcileOverwritten {
                 resulting_fence, ..
             } => *resulting_fence,
+        }
+    }
+
+    fn first_event(&self) -> Result<CanonicalRetainedEvent, ProjectorError> {
+        match self {
+            Self::ApplyOne(event) => Ok(*event),
+            Self::ReconcileOverwritten { events, .. } => {
+                events
+                    .first()
+                    .copied()
+                    .ok_or(ProjectorError::CanonicalEventPageInvalid {
+                        reason: "reconciliation transition contains no retained events",
+                    })
+            }
         }
     }
 }
@@ -2884,15 +2124,6 @@ fn require_bounded_reconciliation_replay(
     Ok(())
 }
 
-fn lease_expiry(now: UnixTimestampMillis, duration: Duration) -> UnixTimestampMillis {
-    let duration_millis = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
-    UnixTimestampMillis::new(now.value().saturating_add(duration_millis))
-}
-
-fn is_strict_lease_extension(candidate: UnixTimestampMillis, current: UnixTimestampMillis) -> bool {
-    candidate > current
-}
-
 fn display_digest(bytes: &[u8; 32]) -> String {
     use std::fmt::Write as _;
     let mut encoded = String::with_capacity(64);
@@ -2986,17 +2217,14 @@ mod tests {
     use super::{
         CANONICAL_CONTROL_EVENT_PAGE_EVENTS, CanonicalBlockFactsSequenceDigest,
         CanonicalFenceConvergencePolicy, CanonicalFenceLag, CanonicalFenceProbe,
-        CanonicalRetentionLease, FollowingConvergence, FollowingFenceProbe, FollowingReadiness,
-        NextWalletTransition, ProjectorControlTasks, ProjectorError, ResumedFollowingRetentionPlan,
-        RetainedEventPageValidation, WalletCanonicalSourceIdentity, WalletProjectionSourcePosition,
-        classify_resumed_following_retention, converge_without_deadline_exit,
-        encode_zinder_native_chain_name, expected_writer_fence,
-        following_retention_lease_renewal_expiry, following_retention_lease_transition_expiry,
-        lease_expiry, plan_next_wallet_transition, reconciliation_ranges, report_writer_fence_lag,
-        require_bounded_reconciliation_replay, require_built_wallet_source,
-        require_pre_promotion_follower_admission, require_retention_lease_anchor,
-        secondary_holds_unapplied_events, settled_tip_for_transition,
-        validate_one_retained_event_page, wallet_source_identity_from_fence,
+        FollowingConvergence, FollowingFenceProbe, FollowingReadiness, NextWalletTransition,
+        ProjectorControlTasks, ProjectorError, RetainedEventPageValidation,
+        WalletCanonicalSourceIdentity, WalletProjectionSourcePosition,
+        converge_without_deadline_exit, encode_zinder_native_chain_name, expected_writer_fence,
+        plan_next_wallet_transition, reconciliation_ranges, report_writer_fence_lag,
+        require_bounded_reconciliation_replay, secondary_holds_unapplied_events,
+        settled_tip_for_transition, validate_one_retained_event_page,
+        wallet_source_identity_from_fence,
     };
     use zinder_proto::v1::ingest::{
         CanonicalEventBlockRange, CanonicalEventPageResponse, CanonicalRetainedEventKind,
@@ -3185,86 +2413,6 @@ mod tests {
                 && event.field("reason") == Some(reason.as_str()))
         );
         Ok(())
-    }
-
-    #[test]
-    fn built_wallet_source_accepts_the_exact_fixed_construction_identity() {
-        let identity = source_identity(1, 1);
-
-        assert!(require_built_wallet_source(identity, identity).is_ok());
-    }
-
-    #[test]
-    fn built_wallet_source_refuses_a_different_construction_identity() {
-        assert!(matches!(
-            require_built_wallet_source(source_identity(1, 1), source_identity(1, 2)),
-            Err(ProjectorError::WalletConstructionFenceMismatch)
-        ));
-    }
-
-    #[test]
-    fn pre_promotion_admission_accepts_the_exact_writer_status() {
-        let expected = source_identity(1, 1);
-
-        assert!(
-            require_pre_promotion_follower_admission(
-                writer_status(expected),
-                &retention_lease(expected),
-                expected,
-                test_network(),
-            )
-            .is_ok()
-        );
-    }
-
-    #[test]
-    fn pre_promotion_admission_accepts_a_writer_that_advanced_during_build() {
-        let expected = source_identity(1, 1);
-        let mut advanced = writer_status(source_identity(2, 2));
-        if let Some(fence) = advanced.fence.as_mut() {
-            fence.chain_epoch_id = 2;
-            fence.visible_tip_height = 2;
-            fence.visible_tip_hash = vec![0x44; 32];
-        }
-
-        assert!(
-            require_pre_promotion_follower_admission(
-                advanced,
-                &retention_lease(expected),
-                expected,
-                test_network(),
-            )
-            .is_ok()
-        );
-    }
-
-    #[test]
-    fn pre_promotion_admission_refuses_a_writer_before_the_pinned_event() {
-        let expected = source_identity(2, 2);
-        assert!(matches!(
-            require_pre_promotion_follower_admission(
-                writer_status(source_identity(1, 1)),
-                &retention_lease(expected),
-                expected,
-                test_network(),
-            ),
-            Err(zinder_wallet_rocksdb::RocksDbWalletError::ProjectionBuildCancelled)
-        ));
-    }
-
-    #[test]
-    fn pre_promotion_admission_refuses_a_lease_with_a_different_anchor() {
-        let expected = source_identity(1, 1);
-
-        assert!(matches!(
-            require_pre_promotion_follower_admission(
-                writer_status(expected),
-                &retention_lease(source_identity(2, 2)),
-                expected,
-                test_network(),
-            ),
-            Err(zinder_wallet_rocksdb::RocksDbWalletError::ProjectionBuildCancelled)
-        ));
     }
 
     #[test]
@@ -3566,55 +2714,6 @@ mod tests {
     }
 
     #[test]
-    fn resumed_following_keeps_a_direct_anchor_when_the_wallet_cursor_is_retained()
-    -> Result<(), ProjectorError> {
-        let source = source_identity(4, 4);
-
-        assert_eq!(
-            classify_resumed_following_retention(source, 4)?,
-            ResumedFollowingRetentionPlan::AnchorPersistedCursor
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn resumed_following_bootstraps_only_the_immediate_retained_successor()
-    -> Result<(), ProjectorError> {
-        let source = source_identity(4, 4);
-
-        assert_eq!(
-            classify_resumed_following_retention(source, 5)?,
-            ResumedFollowingRetentionPlan::BootstrapFirstRetainedEvent {
-                first_retained_event_sequence: 5,
-            }
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn resumed_following_requires_a_side_by_side_rebuild_after_a_larger_gap() {
-        assert!(matches!(
-            classify_resumed_following_retention(source_identity(4, 4), 6),
-            Err(ProjectorError::WalletRebuildRequired {
-                wallet_event_sequence: 4,
-                oldest_retained_event_sequence: 6,
-            })
-        ));
-    }
-
-    #[test]
-    fn bootstrap_reauthentication_refuses_a_changed_successor_before_transition() {
-        let lease = retention_lease(source_identity(5, 5));
-
-        assert!(matches!(
-            require_retention_lease_anchor(&lease, source_identity(6, 6)),
-            Err(ProjectorError::CanonicalEventPageInvalid {
-                reason: "active canonical retention lease is not anchored at the expected following cursor",
-            })
-        ));
-    }
-
-    #[test]
     fn reconciliation_ranges_replay_only_the_append_suffix() -> Result<(), ProjectorError> {
         let common_ancestor = block_id(100, 0x10);
         let target_tip = block_id(102, 0x12);
@@ -3673,42 +2772,6 @@ mod tests {
             }) if requested_blocks == limit.saturating_add(1) && maximum_blocks == limit
         ));
         Ok(())
-    }
-
-    #[test]
-    fn lease_renewal_requires_a_strict_expiry_extension() {
-        assert!(!super::is_strict_lease_extension(
-            zinder_core::UnixTimestampMillis::new(10),
-            zinder_core::UnixTimestampMillis::new(10),
-        ));
-        assert!(super::is_strict_lease_extension(
-            zinder_core::UnixTimestampMillis::new(11),
-            zinder_core::UnixTimestampMillis::new(10),
-        ));
-    }
-
-    #[test]
-    fn following_lease_renewal_uses_the_configured_full_duration() {
-        let now = UnixTimestampMillis::new(1_000_000);
-        let configured_duration = Duration::from_hours(4);
-        let current_expiry = lease_expiry(now, super::FOLLOW_RETENTION_LEASE_RENEWAL_HEADROOM);
-
-        assert_eq!(
-            following_retention_lease_renewal_expiry(now, current_expiry, configured_duration),
-            Some(lease_expiry(now, configured_duration))
-        );
-    }
-
-    #[test]
-    fn following_transition_renews_to_the_full_configured_window_before_mutation() {
-        let now = UnixTimestampMillis::new(1_000_000);
-        let configured_duration = Duration::from_hours(4);
-        let current_expiry = lease_expiry(now, Duration::from_mins(2));
-
-        assert_eq!(
-            following_retention_lease_transition_expiry(now, current_expiry, configured_duration),
-            Some(lease_expiry(now, configured_duration))
-        );
     }
 
     fn short_convergence_policy() -> CanonicalFenceConvergencePolicy {
@@ -3803,11 +2866,9 @@ mod tests {
     }
 
     impl FollowingFenceProbe for BurstProbe {
-        fn deadline_passed(
-            &mut self,
-        ) -> impl std::future::Future<Output = Result<(), ProjectorError>> + Send {
+        fn deadline_passed(&mut self) -> Result<(), ProjectorError> {
             self.deadlines += 1;
-            std::future::ready(Ok(()))
+            Ok(())
         }
     }
 
@@ -4171,16 +3232,6 @@ mod tests {
         Ok(())
     }
 
-    fn retention_lease(source: WalletCanonicalSourceIdentity) -> CanonicalRetentionLease {
-        let position = source.source_position();
-        CanonicalRetentionLease::new(
-            [0x55; 16],
-            position.chain_epoch_id.value(),
-            position.event_cursor.as_bytes().to_vec(),
-            UnixTimestampMillis::new(1_000),
-        )
-    }
-
     fn test_network() -> Network {
         Network::ZcashRegtest
     }
@@ -4262,8 +3313,6 @@ mod tests {
                 canonical_secondary_path: Some(canonical_secondary_path),
                 wallet_path: Some(wallet_path),
                 reorg_window_blocks: Some(3),
-                build_owner_hex: Some("00112233445566778899aabbccddeeff".to_owned()),
-                lease_duration_seconds: Some(14_400),
                 ..Default::default()
             },
             std::iter::empty(),
@@ -4367,8 +3416,6 @@ mod tests {
                     canonical_secondary_path: Some(secondary_path),
                     wallet_path: Some(wallet_path),
                     reorg_window_blocks: Some(3),
-                    build_owner_hex: Some("00112233445566778899aabbccddeeff".to_owned()),
-                    lease_duration_seconds: Some(14_400),
                     ..Default::default()
                 },
                 [

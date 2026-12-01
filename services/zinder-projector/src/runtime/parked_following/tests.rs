@@ -1,4 +1,4 @@
-//! Following and bootstrap that park on a refused transition and resume once
+//! Following that parks on a refused transition and resumes once
 //! a reorg changes it, against a real canonical writer, secondary, and wallet
 //! store.
 
@@ -9,7 +9,7 @@ use std::{
     str::FromStr as _,
     sync::{
         Arc,
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicU32, Ordering},
     },
     time::Duration,
 };
@@ -28,12 +28,12 @@ use zinder_core::{
 };
 use zinder_proto::v1::ingest::{
     AcquireCanonicalProjectionBuildLeaseRequest, CanonicalEventPageRequest,
-    CanonicalEventPageResponse, CanonicalProjectionBuildLeaseResponse,
-    CanonicalWriterStatusRequest, CanonicalWriterStatusResponse,
-    CreateCanonicalOwnerCheckpointRequest, CreateCanonicalOwnerCheckpointResponse,
-    CreateStateBundleCaptureRequest, ReadmitCanonicalOwnerCheckpointRequest,
-    ReleaseCanonicalProjectionBuildLeaseRequest, ReleaseCanonicalProjectionBuildLeaseResponse,
-    RenewCanonicalProjectionBuildLeaseRequest,
+    CanonicalEventPageResponse, CanonicalProjectionBuildLease,
+    CanonicalProjectionBuildLeaseResponse, CanonicalWriterStatusRequest,
+    CanonicalWriterStatusResponse, CreateCanonicalOwnerCheckpointRequest,
+    CreateCanonicalOwnerCheckpointResponse, CreateStateBundleCaptureRequest,
+    ReadmitCanonicalOwnerCheckpointRequest, ReleaseCanonicalProjectionBuildLeaseRequest,
+    ReleaseCanonicalProjectionBuildLeaseResponse, RenewCanonicalProjectionBuildLeaseRequest,
     canonical_control_server::{CanonicalControl, CanonicalControlServer},
     projector_control_client::ProjectorControlClient,
 };
@@ -42,23 +42,24 @@ use zinder_runtime::{
     ResolvedProjectorControl, connect_zinder_grpc, expected_writer_fence,
 };
 use zinder_store::{
-    CanonicalBuildBlock, CanonicalEventFence, CanonicalEventHistoryRequest, CanonicalLiveAppend,
-    CanonicalLiveReplacement, CanonicalReorgPolicy, CanonicalReplacementBlock, RawBlobRetention,
-    RocksDbCanonicalSecondary, RocksDbCanonicalStore, RocksDbResourceBudget,
+    CanonicalBuildBlock, CanonicalEventCursor, CanonicalEventFence, CanonicalEventHistoryRequest,
+    CanonicalLiveAppend, CanonicalLiveReplacement, CanonicalReorgPolicy, CanonicalReplacementBlock,
+    CanonicalStoreError, ProjectionBuildAnchor, ProjectionBuildLease, ProjectionBuildLeaseId,
+    RawBlobRetention, RocksDbCanonicalSecondary, RocksDbCanonicalStore, RocksDbResourceBudget,
 };
-use zinder_wallet_projection::{WalletCanonicalSourceIdentity, WalletProjectionBuildOwner};
+use zinder_wallet_projection::WalletCanonicalSourceIdentity;
 use zinder_wallet_rocksdb::{
-    RocksDbWalletBuildOptions, RocksDbWalletBuildStore, RocksDbWalletStore,
-    build_wallet_from_canonical,
+    RocksDbWalletBuildOptions, RocksDbWalletStore, build_wallet_from_canonical,
 };
 
 use super::super::{
     CanonicalSecondarySlot, NextWalletTransition, ProjectorControlTasks,
-    RetainedEventPageValidation, TransitionLease, WalletTransitionOutcome,
-    acquire_following_retention_lease, apply_next_wallet_transition,
-    bootstrap_first_retained_event_source, bootstrap_resumed_wallet_following,
+    RetainedEventPageValidation, WalletTransitionOutcome, apply_next_wallet_transition,
     canonical_writer_control::{CanonicalWriterControlClient, CanonicalWriterControlError},
-    config::{ProjectorBuildConfig, ProjectorConfig, ProjectorError, ProjectorFollowConfig},
+    config::{
+        DEFAULT_PARKED_RETENTION_LEASE_DURATION, ProjectorBuildConfig, ProjectorConfig,
+        ProjectorError, ProjectorFollowConfig,
+    },
     fetch_retained_event_page_to_target, plan_next_wallet_transition, recover_wallet_transition,
     reopen_secondary_until, run_continuous_wallet_following,
     tests::{baseline_writer, empty_canonical_block, writer_retained_event},
@@ -72,12 +73,9 @@ const REORG_WINDOW_BLOCKS: u32 = 16;
 /// [`DENSE_BLOCK_OUTPUTS`] transparent outputs.
 const TRANSITION_LIMIT_BYTES: u64 = 64 * 1024;
 const DENSE_BLOCK_OUTPUTS: u32 = 1_024;
-/// Short enough that every parked poll is due to renew the lease.
-const LEASE_DURATION: Duration = Duration::from_mins(1);
 const WAIT_TIMEOUT: Duration = Duration::from_mins(1);
 const PROJECTOR_CONTROL_TOKEN: &str = "parked-following-test-token";
 const CAPTURE_RETRIES: u32 = 8;
-/// Long enough that each renewal extends the lease by a whole millisecond.
 const CAPTURE_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 
 #[tokio::test]
@@ -103,16 +101,6 @@ async fn recovery_times_out_while_the_event_page_is_stalled() -> TestResult {
 #[tokio::test]
 async fn recovery_cancels_while_the_event_page_is_stalled() -> TestResult {
     interrupted_recovery_rpc(StalledRecoveryRpc::EventPage, true).await
-}
-
-#[tokio::test]
-async fn recovery_times_out_while_the_lease_renewal_is_stalled() -> TestResult {
-    interrupted_recovery_rpc(StalledRecoveryRpc::RenewLease, false).await
-}
-
-#[tokio::test]
-async fn recovery_cancels_while_the_lease_renewal_is_stalled() -> TestResult {
-    interrupted_recovery_rpc(StalledRecoveryRpc::RenewLease, true).await
 }
 
 async fn interrupted_recovery_rpc(rpc: StalledRecoveryRpc, cancelled: bool) -> TestResult {
@@ -141,19 +129,11 @@ async fn interrupted_recovery_rpc(rpc: StalledRecoveryRpc, cancelled: bool) -> T
     } else {
         Duration::from_secs(2)
     };
-    let mut lease =
-        acquire_following_retention_lease(&mut control, wallet_source, Duration::from_secs(1))
-            .await?;
-    let expiry = lease.expires_at();
     let cancel = CancellationToken::new();
     let mut pending = Box::pin(recover_wallet_transition(
         &mut slot,
         &mut control,
         wallet_source,
-        TransitionLease {
-            lease: &mut lease,
-            first_retained_event_sequence: None,
-        },
         &config,
         &cancel,
         fence.visible_tip().height,
@@ -183,12 +163,8 @@ async fn interrupted_recovery_rpc(rpc: StalledRecoveryRpc, cancelled: bool) -> T
     let calls = writer.calls.snapshot();
     assert_eq!(calls.writer_statuses, 1);
     assert_eq!(calls.event_pages, 1);
-    assert_eq!(
-        calls.renews,
-        u32::from(rpc == StalledRecoveryRpc::RenewLease)
-    );
+    assert_eq!(calls.renews, 0);
     assert_eq!(slot.get()?.event_fence(), fence);
-    assert_eq!(lease.expires_at(), expiry);
     Ok(())
 }
 
@@ -255,15 +231,6 @@ async fn recover_after_reorg(initial_reconciliation: bool, retry_missing: bool) 
         matches!(initial, NextWalletTransition::ReconcileOverwritten { .. }),
         initial_reconciliation,
     );
-    let first_retained_event_sequence =
-        initial_reconciliation.then_some(events[0].cursor().event_sequence());
-    let anchor = match first_retained_event_sequence {
-        Some(sequence) => bootstrap_first_retained_event_source(&secondary, &events, sequence)?,
-        None => wallet_source,
-    };
-    let mut lease =
-        acquire_following_retention_lease(&mut control, anchor, config.lease_duration).await?;
-
     writer.replace_from_height_two(vec![
         empty_canonical_block(2, [0x11; 32], [0x52; 32])?,
         empty_canonical_block(3, [0x52; 32], [0x53; 32])?,
@@ -275,10 +242,6 @@ async fn recover_after_reorg(initial_reconciliation: bool, retry_missing: bool) 
         &mut canonical,
         &mut control,
         wallet_source,
-        TransitionLease {
-            lease: &mut lease,
-            first_retained_event_sequence,
-        },
         &config,
         &cancel,
         height,
@@ -408,8 +371,7 @@ async fn fresh_and_resumed_wallets_complete_startup_at_the_writer_fence() -> Tes
         RecordingCanonicalControl::new(writer),
         server_cancel.clone(),
     )?;
-    let mut config = park_config(root.path(), &endpoint, "127.0.0.1:0".parse()?)?;
-    config.lease_duration = Duration::from_hours(4);
+    let config = park_config(root.path(), &endpoint, "127.0.0.1:0".parse()?)?;
 
     for resume in [false, true] {
         assert_eq!(config.wallet_path.exists(), resume);
@@ -467,7 +429,7 @@ async fn startup_attributes_wallet_open_and_writer_fence_errors_to_their_own_pha
     let config = park_config(root.path(), &endpoint, "127.0.0.1:0".parse()?)?;
     std::fs::write(&config.wallet_path, b"not a wallet directory")?;
 
-    let error = startup_failure(&config, "recover_state", "admit_ingest_control").await?;
+    let error = startup_failure(&config, "recover_state", Some("admit_ingest_control")).await?;
     assert!(matches!(error, ProjectorError::WalletStore(_)));
     assert_eq!(control.calls.snapshot().writer_statuses, 0);
 
@@ -477,7 +439,7 @@ async fn startup_attributes_wallet_open_and_writer_fence_errors_to_their_own_pha
         .lock()
         .take()
         .ok_or("missing fixture writer")?;
-    let error = startup_failure(&config, "admit_ingest_control", "recover_state").await?;
+    let error = startup_failure(&config, "admit_ingest_control", Some("recover_state")).await?;
     assert!(matches!(error, ProjectorError::CanonicalControl(
         CanonicalWriterControlError::Status(status)
     ) if status.code() == Code::Unavailable));
@@ -487,7 +449,7 @@ async fn startup_attributes_wallet_open_and_writer_fence_errors_to_their_own_pha
 }
 
 #[tokio::test]
-async fn owner_control_bind_failure_aborts_resumed_wallet_recovery() -> TestResult {
+async fn owner_control_bind_failure_prevents_resumed_wallet_readiness() -> TestResult {
     let Some(listener) = bind_loopback().await? else {
         return Ok(());
     };
@@ -510,7 +472,7 @@ async fn owner_control_bind_failure_aborts_resumed_wallet_recovery() -> TestResu
         server_cancel.clone(),
     )?;
     let config = park_config(root.path(), &endpoint, control_addr)?;
-    let error = startup_failure(&config, "start_api", "recover_state").await?;
+    let error = startup_failure(&config, "start_api", None).await?;
     assert!(
         matches!(error, ProjectorError::ProjectorControlBind { source, .. }
         if source.kind() == std::io::ErrorKind::AddrInUse)
@@ -522,7 +484,7 @@ async fn owner_control_bind_failure_aborts_resumed_wallet_recovery() -> TestResu
 async fn startup_failure(
     config: &ProjectorConfig,
     failed: &str,
-    aborted: &str,
+    aborted: Option<&str>,
 ) -> TestResult<ProjectorError> {
     let capture = zinder_testkit::LogCapture::install_for_target("zinder::startup");
     let readiness = Readiness::default();
@@ -545,203 +507,13 @@ async fn startup_failure(
         .map(|event| (event.field("phase"), event.field("reason")))
         .collect();
     assert_eq!(failures, [(Some(failed), Some(reason.as_str()))]);
-    assert!(capture.any(|event| event.field("phase") == Some(aborted)
-        && event.field("outcome") == Some("aborted")
-        && event.field("reason").is_none()));
+    if let Some(aborted) = aborted {
+        assert!(capture.any(|event| event.field("phase") == Some(aborted)
+            && event.field("outcome") == Some("aborted")
+            && event.field("reason").is_none()));
+    }
     assert!(!readiness.report().is_ready);
     Ok(error)
-}
-
-#[tokio::test]
-async fn wallet_build_shutdown_distinguishes_cancellation_from_a_refused_renewal() -> TestResult {
-    for (refuse_renewal, release_error) in [
-        (false, None),
-        (false, Some(Code::Unavailable)),
-        (false, Some(Code::InvalidArgument)),
-        (true, Some(Code::Unavailable)),
-    ] {
-        let Some(listener) = bind_loopback().await? else {
-            return Ok(());
-        };
-        let root = TempDir::new()?;
-        let policy = CanonicalReorgPolicy::new(REORG_WINDOW_BLOCKS)?;
-        let (mut writer, _) = baseline_writer(&root.path().join("canonical"), policy)?;
-        writer
-            .admit_network_upgrade_schedule(&zinder_testkit::sample_regtest_upgrade_activations())?;
-        let cancel = CancellationToken::new();
-        let mut control = RecordingCanonicalControl::new(writer);
-        control.release_error = release_error;
-        if refuse_renewal {
-            control.refuse_renewal_during_shutdown = Some(cancel.clone());
-        } else {
-            control.shutdown_on_acquire = Some(cancel.clone());
-        }
-        let calls = control.calls.clone();
-        let server_cancel = CancellationToken::new();
-        let endpoint = spawn_canonical_control(listener, control, server_cancel.clone())?;
-        let config = park_config(root.path(), &endpoint, "127.0.0.1:0".parse()?)?;
-        let capture = zinder_testkit::LogCapture::install();
-        let readiness = Readiness::default();
-        let outcome = tokio::time::timeout(
-            WAIT_TIMEOUT,
-            Box::pin(super::super::run_owned_projector(
-                &config, &readiness, cancel,
-            )),
-        )
-        .await?;
-        server_cancel.cancel();
-
-        let counts = calls.snapshot();
-        assert_eq!(counts.acquires, 1);
-        assert_eq!(counts.releases, 1);
-        RocksDbWalletBuildStore::open(
-            &config.wallet_path,
-            config.network,
-            config.wallet_rocksdb_budget,
-        )?
-        .discard_unpublished(
-            WalletProjectionBuildOwner::from_bytes([0x99; 16]),
-            UnixTimestampMillis::now(),
-        )?;
-        assert!(!readiness.report().is_ready);
-        assert_eq!(counts.renews, u32::from(refuse_renewal));
-        assert_build_shutdown(&capture, outcome, refuse_renewal, release_error)?;
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_stopped_wallet_build_does_not_wait_for_an_unanswered_release() -> TestResult {
-    wallet_build_without_an_answered_release(false).await
-}
-
-#[tokio::test]
-async fn a_failed_wallet_build_does_not_wait_for_an_unanswered_release() -> TestResult {
-    wallet_build_without_an_answered_release(true).await
-}
-
-/// Runs a build that stops for shutdown, or fails on a refused renewal, while
-/// the writer leaves its release unanswered.
-async fn wallet_build_without_an_answered_release(refuse_renewal: bool) -> TestResult {
-    /// Short enough that the release waits only seconds for a writer that
-    /// does not answer, as it waits the time left on the retention lease.
-    const SHORT_LEASE: Duration = Duration::from_secs(6);
-
-    let Some(listener) = bind_loopback().await? else {
-        return Ok(());
-    };
-    let root = TempDir::new()?;
-    let policy = CanonicalReorgPolicy::new(REORG_WINDOW_BLOCKS)?;
-    let (mut writer, _) = baseline_writer(&root.path().join("canonical"), policy)?;
-    writer.admit_network_upgrade_schedule(&zinder_testkit::sample_regtest_upgrade_activations())?;
-    let cancel = CancellationToken::new();
-    let mut control = RecordingCanonicalControl::new(writer);
-    control.hang_releases = true;
-    if refuse_renewal {
-        control.refuse_renewal_during_shutdown = Some(cancel.clone());
-    } else {
-        control.shutdown_on_acquire = Some(cancel.clone());
-    }
-    let calls = control.calls.clone();
-    let server_cancel = CancellationToken::new();
-    let endpoint = spawn_canonical_control(listener, control, server_cancel.clone())?;
-    let mut config = park_config(root.path(), &endpoint, "127.0.0.1:0".parse()?)?;
-    config.lease_duration = SHORT_LEASE;
-    let capture = zinder_testkit::LogCapture::install();
-    let readiness = Readiness::default();
-
-    // The writer keeps the connection open and never answers the release.
-    // The projector still finishes within the lease's time left.
-    let outcome = tokio::time::timeout(
-        WAIT_TIMEOUT,
-        Box::pin(super::super::run_owned_projector(
-            &config, &readiness, cancel,
-        )),
-    )
-    .await?;
-    server_cancel.cancel();
-
-    assert_eq!(calls.snapshot().releases, 1);
-    if refuse_renewal {
-        // The refused renewal is the error the operator sees.
-        let error = outcome
-            .err()
-            .ok_or("a refused renewal must fail the build")?;
-        assert!(
-            matches!(
-                &error,
-                ProjectorError::CanonicalRetentionLeaseRenewal {
-                    source: CanonicalWriterControlError::Status(status),
-                    ..
-                } if status.code() == Code::FailedPrecondition
-            ),
-            "{error:?}"
-        );
-        assert!(capture.any(|event| {
-            event.level == tracing::Level::ERROR
-                && event
-                    .field("release_error")
-                    .is_some_and(|release_error| release_error.contains("did not answer"))
-        }));
-    } else {
-        outcome?;
-        assert!(capture.any(|event| {
-            event.level == tracing::Level::WARN
-                && event
-                    .field("error")
-                    .is_some_and(|error| error.contains("did not answer"))
-        }));
-    }
-    Ok(())
-}
-
-fn assert_build_shutdown(
-    capture: &zinder_testkit::LogCapture,
-    outcome: Result<(), ProjectorError>,
-    refuse_renewal: bool,
-    release_error: Option<Code>,
-) -> TestResult {
-    let events = capture.events();
-    let recovery_exits: Vec<_> = events
-        .iter()
-        .filter(|event| {
-            event.field("phase") == Some("recover_state")
-                && event.field("phase_state") == Some("exit")
-        })
-        .collect();
-    let [exit] = recovery_exits.as_slice() else {
-        return Err(format!("expected one recovery exit, got {recovery_exits:?}").into());
-    };
-    if refuse_renewal || release_error == Some(Code::InvalidArgument) {
-        let error = outcome.err().ok_or("a refused lease operation must fail")?;
-        assert_eq!(exit.field("outcome"), Some("failed"));
-        assert_eq!(exit.field("reason"), Some(error.to_string().as_str()));
-        if refuse_renewal {
-            assert!(matches!(
-                error,
-                ProjectorError::CanonicalRetentionLeaseRenewal {
-                    source: CanonicalWriterControlError::Status(ref status),
-                    ..
-                } if status.code() == Code::FailedPrecondition
-            ));
-        } else {
-            assert!(
-                matches!(error, ProjectorError::CanonicalControl(CanonicalWriterControlError::Status(status))
-                    if status.code() == Code::InvalidArgument)
-            );
-        }
-    } else {
-        outcome?;
-        assert_eq!(exit.field("outcome"), Some("aborted"));
-        assert_eq!(exit.field("reason"), None);
-    }
-    assert_eq!(
-        capture.any(|event| event.target == "zinder::projector"
-            && event.level == tracing::Level::WARN
-            && event.field("expires_at_unix_millis").is_some()),
-        !refuse_renewal && release_error == Some(Code::Unavailable)
-    );
-    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -754,8 +526,10 @@ async fn a_refused_transition_parks_following_until_a_reorg_changes_it() -> Test
     };
     let temporary = TempDir::new()?;
     let chain = ParkFixture::build(temporary.path())?;
-    let wallet_source =
-        WalletCanonicalSourceIdentity::from_ready_evidence(chain.wallet.ready_evidence());
+    let successor = chain.writer.event_fence().chain_event_sequence();
+    chain
+        .writer
+        .prune_canonical_events_before(successor, UnixTimestampMillis::now())?;
     let control = RecordingCanonicalControl::new(chain.writer);
     let server_cancel = CancellationToken::new();
     let endpoint = spawn_canonical_control(
@@ -764,11 +538,7 @@ async fn a_refused_transition_parks_following_until_a_reorg_changes_it() -> Test
         server_cancel.clone(),
     )?;
 
-    let mut canonical_control =
-        CanonicalWriterControlClient::connect(&endpoint, None, None).await?;
-    let lease =
-        acquire_following_retention_lease(&mut canonical_control, wallet_source, LEASE_DURATION)
-            .await?;
+    let canonical_control = CanonicalWriterControlClient::connect(&endpoint, None, None).await?;
     let config = park_config(temporary.path(), &endpoint, projector_control_addr)?;
     let readiness = Readiness::default();
     let cancel = CancellationToken::new();
@@ -781,7 +551,6 @@ async fn a_refused_transition_parks_following_until_a_reorg_changes_it() -> Test
         chain.secondary,
         canonical_control,
         chain.wallet,
-        lease,
         owner_control,
     );
     tokio::pin!(following);
@@ -824,6 +593,7 @@ async fn drive_park_and_resume(
     assert!(required_bytes > TRANSITION_LIMIT_BYTES);
     assert_eq!(parked.current_height, Some(1));
     assert_eq!(parked.target_height, Some(2));
+    assert_eq!(control.calls.snapshot().acquires, 1);
 
     let mut owner_control = connect_projector_control(projector_control_addr).await?;
     let refused_capture = capture_state_bundle(&mut owner_control).await?;
@@ -831,7 +601,7 @@ async fn drive_park_and_resume(
     assert!(refused_capture.message().contains("parked"));
 
     // Captures retried far more often than the poll interval still let the
-    // follower renew its lease and poll the writer after each refusal.
+    // follower poll the writer after each refusal.
     let before_retries = control.calls.snapshot();
     for _ in 0..CAPTURE_RETRIES {
         tokio::time::sleep(CAPTURE_RETRY_INTERVAL).await;
@@ -839,21 +609,20 @@ async fn drive_park_and_resume(
         assert_eq!(refused_retry.code(), tonic::Code::FailedPrecondition);
     }
     let after_retries = control.calls.snapshot();
-    assert!(after_retries.renews >= before_retries.renews + CAPTURE_RETRIES - 1);
+    assert_eq!(after_retries.renews, 0);
     assert!(after_retries.writer_statuses >= before_retries.writer_statuses + CAPTURE_RETRIES - 1);
     assert_eq!(after_retries.event_pages, before_retries.event_pages);
 
-    // Nothing changes on the writer, so the parked follower keeps polling and
-    // renewing its one lease without planning again.
+    // The parked follower polls the unchanged writer without planning again.
     let before_idle = control.calls.snapshot();
     for _ in 0..8 {
         tokio::time::sleep(Duration::from_millis(125)).await;
         assert_eq!(readiness.report().cause, parked.cause);
     }
     let after_idle = control.calls.snapshot();
-    assert_eq!(after_idle.acquires, 1);
+    assert_eq!(after_idle.acquires, before_idle.acquires);
     assert_eq!(after_idle.releases, 0);
-    assert!(after_idle.renews > before_idle.renews);
+    assert_eq!(after_idle.renews, 0);
     assert!(after_idle.writer_statuses > before_idle.writer_statuses);
     assert_eq!(after_idle.event_pages, before_idle.event_pages);
 
@@ -869,11 +638,11 @@ async fn drive_park_and_resume(
     assert_eq!(still_parked.current_height, Some(1));
     let after_append = control.calls.snapshot();
     assert_eq!(after_append.event_pages, after_idle.event_pages + 1);
-    assert_eq!(after_append.acquires, 1);
+    assert_eq!(after_append.acquires, after_idle.acquires);
     assert_eq!(after_append.releases, 0);
 
     // A reorg that replaces the dense block changes the next transition, so
-    // following resumes, applies it, and moves its lease as usual.
+    // following resumes, applies it, and releases the parked lease.
     control.replace_from_height_two(vec![
         empty_canonical_block(2, [0x11; 32], [0x32; 32])?,
         empty_canonical_block(3, [0x32; 32], [0x33; 32])?,
@@ -886,120 +655,8 @@ async fn drive_park_and_resume(
     .await?;
     assert_eq!(resumed.cause, ReadinessCause::Ready);
     let after_resume = control.calls.snapshot();
-    assert_eq!(after_resume.acquires, 2);
+    assert_eq!(after_resume.acquires, after_append.acquires);
     assert_eq!(after_resume.releases, 1);
-
-    cancel.cancel();
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_refused_bootstrap_transition_parks_behind_the_owner_control_endpoint() -> TestResult {
-    let Some(canonical_control_listener) = bind_loopback().await? else {
-        return Ok(());
-    };
-    let Some(projector_control_addr) = free_loopback_addr().await? else {
-        return Ok(());
-    };
-    let temporary = TempDir::new()?;
-    let chain = ParkFixture::build(temporary.path())?;
-    // Admission bootstraps when the writer retains only the wallet cursor's
-    // successor, which here is the dense block the limit refuses.
-    let first_retained_event_sequence =
-        WalletCanonicalSourceIdentity::from_ready_evidence(chain.wallet.ready_evidence())
-            .source_position()
-            .event_sequence
-            .checked_add(1)
-            .ok_or("the wallet event sequence must advance")?;
-    let control = RecordingCanonicalControl::new(chain.writer);
-    let server_cancel = CancellationToken::new();
-    let endpoint = spawn_canonical_control(
-        canonical_control_listener,
-        control.clone(),
-        server_cancel.clone(),
-    )?;
-
-    let canonical_control = CanonicalWriterControlClient::connect(&endpoint, None, None).await?;
-    let config = park_config(temporary.path(), &endpoint, projector_control_addr)?;
-    let readiness = Readiness::default();
-    let cancel = CancellationToken::new();
-
-    let mut recovery_phase = Some(zinder_runtime::StartupPhase::RecoverState.start());
-    let mut following = Box::pin(bootstrap_resumed_wallet_following(
-        &config,
-        &readiness,
-        cancel.clone(),
-        chain.secondary,
-        canonical_control,
-        chain.wallet,
-        first_retained_event_sequence,
-        &mut recovery_phase,
-    ));
-    let script =
-        drive_bootstrap_park_and_resume(&control, &readiness, projector_control_addr, &cancel);
-    tokio::pin!(script);
-    tokio::select! {
-        outcome = &mut following => {
-            return Err(format!("the bootstrap ended before the scenario cancelled it: {outcome:?}").into());
-        }
-        outcome = &mut script => outcome?,
-    }
-    following.await?;
-    server_cancel.cancel();
-    Ok(())
-}
-
-/// Drives a parked bootstrap through a refused capture and a resuming reorg.
-///
-/// Continuous following must then answer captures on the same owner-control
-/// connection.
-async fn drive_bootstrap_park_and_resume(
-    control: &RecordingCanonicalControl,
-    readiness: &Readiness,
-    projector_control_addr: SocketAddr,
-    cancel: &CancellationToken,
-) -> TestResult {
-    let parked = wait_for_report(readiness, "the bootstrap park", |report| {
-        matches!(
-            report.cause,
-            ReadinessCause::WalletTransitionLimitExceeded { .. }
-        )
-    })
-    .await?;
-    assert!(!parked.is_ready);
-    assert_eq!(parked.current_height, Some(1));
-    assert_eq!(parked.target_height, Some(2));
-
-    let mut owner_control = connect_projector_control(projector_control_addr).await?;
-    let refused_capture = capture_state_bundle(&mut owner_control).await?;
-    assert_eq!(refused_capture.code(), tonic::Code::FailedPrecondition);
-    assert!(refused_capture.message().contains("parked"));
-
-    control.append(empty_canonical_block(3, [0x22; 32], [0x23; 32])?)?;
-    let still_parked = wait_for_report(
-        readiness,
-        "the bootstrap park at the new target",
-        |report| report.target_height == Some(3),
-    )
-    .await?;
-    assert_eq!(still_parked.cause, parked.cause);
-    control.replace_from_height_two(vec![
-        empty_canonical_block(2, [0x11; 32], [0x32; 32])?,
-        empty_canonical_block(3, [0x32; 32], [0x33; 32])?,
-    ])?;
-    let resumed = wait_for_report(
-        readiness,
-        "following to catch up after the reorg",
-        |report| report.is_ready && report.current_height == Some(3),
-    )
-    .await?;
-    assert_eq!(resumed.cause, ReadinessCause::Ready);
-    let after_resume = control.calls.snapshot();
-    assert_eq!(after_resume.acquires, 2);
-    assert_eq!(after_resume.releases, 1);
-
-    // Continuous following now owns the capture; the fixture has no staging
-    // root, so the capture itself fails, but not as a parked refusal.
     let following_capture = capture_state_bundle(&mut owner_control).await?;
     assert_eq!(following_capture.code(), tonic::Code::FailedPrecondition);
     assert!(!following_capture.message().contains("parked"));
@@ -1166,8 +823,6 @@ fn park_config(
         canonical_rocksdb_budget: RocksDbResourceBudget::for_local_tests(),
         wallet_rocksdb_budget: RocksDbResourceBudget::for_local_tests(),
         reorg_window_blocks: REORG_WINDOW_BLOCKS,
-        build_owner: Some([0x42; 16]),
-        lease_duration: LEASE_DURATION,
         fence_convergence_timeout: Duration::from_secs(5),
         build: ProjectorBuildConfig {
             max_outpoint_sort_memory_bytes: 16 * 1024 * 1024,
@@ -1181,6 +836,7 @@ fn park_config(
         follow: ProjectorFollowConfig {
             max_transition_logical_bytes: NonZeroU64::new(TRANSITION_LIMIT_BYTES)
                 .ok_or("the test transition limit must be nonzero")?,
+            parked_retention_lease_duration: DEFAULT_PARKED_RETENTION_LEASE_DURATION,
         },
         ingest_control_addr: canonical_control_endpoint.to_owned(),
         ingest_control_bearer_token_path: None,
@@ -1266,7 +922,6 @@ struct RecordedCalls {
     releases: AtomicU32,
     event_pages: AtomicU32,
     writer_statuses: AtomicU32,
-    last_generation: AtomicU64,
 }
 
 impl RecordedCalls {
@@ -1287,18 +942,12 @@ impl RecordedCalls {
 struct RecordingCanonicalControl {
     writer: Arc<Mutex<Option<RocksDbCanonicalStore>>>,
     calls: Arc<RecordedCalls>,
-    shutdown_on_acquire: Option<CancellationToken>,
-    refuse_renewal_during_shutdown: Option<CancellationToken>,
-    release_error: Option<Code>,
-    /// Leaves every release unanswered on an open connection.
-    hang_releases: bool,
     stalled_recovery_rpc: Option<(StalledRecoveryRpc, Arc<Notify>)>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum StalledRecoveryRpc {
     EventPage,
-    RenewLease,
 }
 
 impl RecordingCanonicalControl {
@@ -1306,10 +955,6 @@ impl RecordingCanonicalControl {
         Self {
             writer: Arc::new(Mutex::new(Some(writer))),
             calls: Arc::new(RecordedCalls::default()),
-            shutdown_on_acquire: None,
-            refuse_renewal_during_shutdown: None,
-            release_error: None,
-            hang_releases: false,
             stalled_recovery_rpc: None,
         }
     }
@@ -1373,15 +1018,78 @@ impl RecordingCanonicalControl {
 
     fn with_writer<T>(
         &self,
-        read: impl FnOnce(&RocksDbCanonicalStore) -> Result<T, zinder_store::CanonicalStoreError>,
+        read: impl FnOnce(&RocksDbCanonicalStore) -> Result<T, CanonicalStoreError>,
     ) -> Result<T, Status> {
         let writer = self.writer.lock();
         let outcome = writer
             .as_ref()
             .ok_or_else(|| Status::unavailable("the fixture writer is committing"))
-            .and_then(|writer| read(writer).map_err(|error| Status::internal(error.to_string())));
+            .and_then(|writer| read(writer).map_err(|error| canonical_store_status(&error)));
         drop(writer);
         outcome
+    }
+
+    fn prune_all_before_tip(&self) -> TestResult<u64> {
+        self.with_writer(|writer| {
+            let latest = writer.event_fence().chain_event_sequence();
+            writer.prune_canonical_events_before(latest, UnixTimestampMillis::now())?;
+            writer.canonical_event_retention_floor()
+        })
+        .map_err(Into::into)
+    }
+}
+
+#[allow(
+    clippy::wildcard_enum_match_arm,
+    reason = "test fixture maps only lease and cursor validation errors"
+)]
+fn canonical_store_status(error: &CanonicalStoreError) -> Status {
+    match error {
+        CanonicalStoreError::CanonicalEventCursorExpired { .. } => {
+            Status::failed_precondition("canonical event cursor has expired")
+        }
+        CanonicalStoreError::ProjectionBuildLeaseInvalid {
+            reason: "lease identity is not held",
+        } => Status::failed_precondition("projection build lease is not held"),
+        CanonicalStoreError::ProjectionBuildLeaseExpired => {
+            Status::failed_precondition("projection build lease has expired")
+        }
+        CanonicalStoreError::CanonicalEventCursorMalformed { .. }
+        | CanonicalStoreError::CanonicalEventCursorUnknownVersion { .. }
+        | CanonicalStoreError::ProjectionBuildLeaseInvalid { .. } => {
+            Status::invalid_argument("canonical control request is invalid")
+        }
+        _ => Status::internal(error.to_string()),
+    }
+}
+
+fn proto_to_projection_lease(
+    lease: Option<CanonicalProjectionBuildLease>,
+) -> Result<ProjectionBuildLease, Status> {
+    let lease = lease.ok_or_else(|| Status::invalid_argument("lease is required"))?;
+    let lease_id = <[u8; 16]>::try_from(lease.lease_id)
+        .map(ProjectionBuildLeaseId::from_bytes)
+        .map_err(|_| Status::invalid_argument("lease_id must be 16 bytes"))?;
+    let cursor = CanonicalEventCursor::from_persisted(&lease.anchor_event_cursor)
+        .map_err(|error| canonical_store_status(&error))?;
+    Ok(ProjectionBuildLease::new(
+        lease_id,
+        ProjectionBuildAnchor::new(
+            zinder_core::ChainEpochId::new(lease.anchor_chain_epoch_id),
+            cursor,
+        ),
+        UnixTimestampMillis::new(lease.expires_at_unix_millis),
+    )
+    .with_generation(lease.generation))
+}
+
+fn projection_lease_to_proto(lease: ProjectionBuildLease) -> CanonicalProjectionBuildLease {
+    CanonicalProjectionBuildLease {
+        lease_id: lease.id().as_bytes().to_vec(),
+        anchor_chain_epoch_id: lease.anchor().chain_epoch_id().value(),
+        anchor_event_cursor: lease.anchor().event_cursor().as_bytes().to_vec(),
+        expires_at_unix_millis: lease.expires_at().value(),
+        generation: lease.generation(),
     }
 }
 
@@ -1466,16 +1174,12 @@ impl CanonicalControl for RecordingCanonicalControl {
         request: Request<AcquireCanonicalProjectionBuildLeaseRequest>,
     ) -> Result<Response<CanonicalProjectionBuildLeaseResponse>, Status> {
         self.calls.acquires.fetch_add(1, Ordering::SeqCst);
-        if let Some(cancel) = &self.shutdown_on_acquire {
-            cancel.cancel();
-        }
-        let mut lease = request
-            .into_inner()
-            .lease
-            .ok_or_else(|| Status::invalid_argument("the acquire request omitted its lease"))?;
-        lease.generation = self.calls.last_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let requested = proto_to_projection_lease(request.into_inner().lease)?;
+        let acquired = self.with_writer(|writer| {
+            writer.acquire_projection_build_lease(requested, UnixTimestampMillis::now())
+        })?;
         Ok(Response::new(CanonicalProjectionBuildLeaseResponse {
-            lease: Some(lease),
+            lease: Some(projection_lease_to_proto(acquired)),
         }))
     }
 
@@ -1484,30 +1188,384 @@ impl CanonicalControl for RecordingCanonicalControl {
         request: Request<RenewCanonicalProjectionBuildLeaseRequest>,
     ) -> Result<Response<CanonicalProjectionBuildLeaseResponse>, Status> {
         self.calls.renews.fetch_add(1, Ordering::SeqCst);
-        self.stall_recovery_rpc(StalledRecoveryRpc::RenewLease)
-            .await;
-        if let Some(cancel) = &self.refuse_renewal_during_shutdown {
-            cancel.cancel();
-            return Err(Status::failed_precondition("build lease renewal refused"));
-        }
+        let requested = proto_to_projection_lease(request.into_inner().lease)?;
+        let renewed = self.with_writer(|writer| {
+            writer.renew_projection_build_lease(requested, UnixTimestampMillis::now())
+        })?;
         Ok(Response::new(CanonicalProjectionBuildLeaseResponse {
-            lease: request.into_inner().lease,
+            lease: Some(projection_lease_to_proto(renewed)),
         }))
     }
 
     async fn release_projection_build_lease(
         &self,
-        _request: Request<ReleaseCanonicalProjectionBuildLeaseRequest>,
+        request: Request<ReleaseCanonicalProjectionBuildLeaseRequest>,
     ) -> Result<Response<ReleaseCanonicalProjectionBuildLeaseResponse>, Status> {
         self.calls.releases.fetch_add(1, Ordering::SeqCst);
-        if self.hang_releases {
-            std::future::pending::<()>().await;
-        }
-        if let Some(code) = self.release_error {
-            return Err(Status::new(code, "canonical lease release failed"));
-        }
+        let requested = proto_to_projection_lease(request.into_inner().lease)?;
+        self.with_writer(|writer| writer.release_projection_build_lease(requested))?;
         Ok(Response::new(
-            ReleaseCanonicalProjectionBuildLeaseResponse::default(),
+            ReleaseCanonicalProjectionBuildLeaseResponse {},
         ))
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parked_follower_preserves_retention_across_writer_pruning_and_resumes_after_limit_increase()
+-> TestResult {
+    let Some(canonical_control_listener) = bind_loopback().await? else {
+        return Ok(());
+    };
+    let temporary = TempDir::new()?;
+    let chain = ParkFixture::build(temporary.path())?;
+    let control = RecordingCanonicalControl::new(chain.writer);
+    let server_cancel = CancellationToken::new();
+    let endpoint = spawn_canonical_control(
+        canonical_control_listener,
+        control.clone(),
+        server_cancel.clone(),
+    )?;
+
+    let mut config = park_config(temporary.path(), &endpoint, "127.0.0.1:0".parse()?)?;
+    config.projector_control.listen_addr = None;
+    config.follow.parked_retention_lease_duration = Duration::from_millis(400);
+
+    Box::pin(run_parked_phase(
+        &config,
+        &control,
+        chain.secondary,
+        chain.wallet,
+    ))
+    .await?;
+    assert_eq!(control.calls.snapshot().releases, 0);
+    assert_eq!(control.prune_all_before_tip()?, 2);
+
+    Box::pin(resume_after_limit_increase(config, &control)).await?;
+    server_cancel.cancel();
+    Ok(())
+}
+
+struct SideBySideFollower {
+    config: ProjectorConfig,
+    secondary: RocksDbCanonicalSecondary,
+    wallet: zinder_wallet_rocksdb::RocksDbWalletFollowingStore,
+}
+
+fn build_side_by_side_wallet(
+    root: &Path,
+    writer: &RocksDbCanonicalStore,
+    suffix: &str,
+) -> TestResult<(PathBuf, zinder_wallet_rocksdb::RocksDbWalletFollowingStore)> {
+    let wallet_path = root.join(format!("wallet-{suffix}"));
+    let options = RocksDbWalletBuildOptions {
+        supported_reorg_depth: REORG_WINDOW_BLOCKS,
+        ..RocksDbWalletBuildOptions::for_local_tests()
+    };
+    drop(build_wallet_from_canonical(writer, &wallet_path, options)?);
+    let wallet = RocksDbWalletStore::open_ready_for_following(
+        &wallet_path,
+        Network::ZcashRegtest,
+        RocksDbResourceBudget::for_local_tests(),
+    )?;
+    Ok((wallet_path, wallet))
+}
+
+fn open_side_by_side_follower(
+    root: &Path,
+    endpoint: &str,
+    suffix: &str,
+    wallet: zinder_wallet_rocksdb::RocksDbWalletFollowingStore,
+    max_transition_logical_bytes: u64,
+) -> TestResult<SideBySideFollower> {
+    let reorg_policy = CanonicalReorgPolicy::new(REORG_WINDOW_BLOCKS)?;
+    let secondary_path = root.join(format!("canonical-secondary-{suffix}"));
+    let secondary = RocksDbCanonicalSecondary::open_ready(
+        root.join("canonical"),
+        &secondary_path,
+        &zinder_testkit::sample_regtest_upgrade_activations(),
+        zinder_store::CanonicalStoreRequirements::for_blob_retention(RawBlobRetention::None),
+        reorg_policy,
+        RocksDbResourceBudget::for_local_tests(),
+    )?;
+    let mut config = park_config(root, endpoint, "127.0.0.1:0".parse()?)?;
+    config.projector_control.listen_addr = None;
+    config.wallet_path = root.join(format!("wallet-{suffix}"));
+    config.canonical_secondary_path = secondary_path;
+    config.follow.parked_retention_lease_duration = Duration::from_millis(400);
+    config.follow.max_transition_logical_bytes =
+        NonZeroU64::new(max_transition_logical_bytes).ok_or("limit must be nonzero")?;
+    Ok(SideBySideFollower {
+        config,
+        secondary,
+        wallet,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn side_by_side_follower_advance_preserves_another_parked_wallets_retention_lease()
+-> TestResult {
+    let Some(canonical_control_listener) = bind_loopback().await? else {
+        return Ok(());
+    };
+    let temporary = TempDir::new()?;
+    let canonical_path = temporary.path().join("canonical");
+    let reorg_policy = CanonicalReorgPolicy::new(REORG_WINDOW_BLOCKS)?;
+    let (writer, block_one_id) = baseline_writer(&canonical_path, reorg_policy)?;
+    let (_, wallet_a) = build_side_by_side_wallet(temporary.path(), &writer, "a")?;
+    let (_, wallet_b) = build_side_by_side_wallet(temporary.path(), &writer, "b")?;
+    let fence = writer.event_fence();
+    let (writer, _) = writer.commit_live_append(
+        CanonicalLiveAppend::new(
+            fence,
+            dense_canonical_block(2, [0x11; 32], [0x22; 32])?,
+            Vec::new(),
+            block_one_id,
+            UnixTimestampMillis::new(2),
+        ),
+        &zinder_testkit::sample_regtest_upgrade_activations(),
+    )?;
+
+    let control = RecordingCanonicalControl::new(writer);
+    let server_cancel = CancellationToken::new();
+    let endpoint = spawn_canonical_control(
+        canonical_control_listener,
+        control.clone(),
+        server_cancel.clone(),
+    )?;
+
+    let follower_a = open_side_by_side_follower(
+        temporary.path(),
+        &endpoint,
+        "a",
+        wallet_a,
+        TRANSITION_LIMIT_BYTES,
+    )?;
+    let follower_b =
+        open_side_by_side_follower(temporary.path(), &endpoint, "b", wallet_b, 16 * 1024 * 1024)?;
+    let config_a = follower_a.config.clone();
+
+    {
+        let readiness_a = Readiness::default();
+        let cancel_a = CancellationToken::new();
+        let canonical_control_a =
+            CanonicalWriterControlClient::connect(&config_a.ingest_control_addr, None, None)
+                .await?;
+        let owner_control_a =
+            ProjectorControlTasks::start(&config_a.projector_control, &cancel_a).await?;
+        let following_a = run_continuous_wallet_following(
+            &config_a,
+            &readiness_a,
+            cancel_a.clone(),
+            follower_a.secondary,
+            canonical_control_a,
+            follower_a.wallet,
+            owner_control_a,
+        );
+        tokio::pin!(following_a);
+        let drive_both =
+            drive_side_by_side_park_and_advance(&control, &readiness_a, &cancel_a, follower_b);
+        tokio::pin!(drive_both);
+        tokio::select! {
+            outcome = &mut following_a => {
+                return Err(format!("parked follower A exited unexpectedly: {outcome:?}").into());
+            }
+            outcome = &mut drive_both => outcome?,
+        }
+        following_a.await?;
+    }
+    assert_eq!(control.prune_all_before_tip()?, 2);
+
+    Box::pin(resume_after_limit_increase(config_a, &control)).await?;
+    server_cancel.cancel();
+    Ok(())
+}
+
+async fn drive_side_by_side_park_and_advance(
+    control: &RecordingCanonicalControl,
+    readiness_a: &Readiness,
+    cancel_a: &CancellationToken,
+    follower_b: SideBySideFollower,
+) -> TestResult {
+    let parked = wait_for_report(readiness_a, "follower A initial park", |report| {
+        matches!(
+            report.cause,
+            ReadinessCause::WalletTransitionLimitExceeded { .. }
+        )
+    })
+    .await?;
+    assert_eq!(parked.current_height, Some(1));
+    assert_eq!(control.calls.snapshot().acquires, 1);
+
+    control.append(empty_canonical_block(3, [0x22; 32], [0x23; 32])?)?;
+    control.append(empty_canonical_block(4, [0x23; 32], [0x24; 32])?)?;
+    wait_for_report(readiness_a, "follower A target height 4", |report| {
+        report.target_height == Some(4)
+    })
+    .await?;
+
+    let readiness_b = Readiness::default();
+    let cancel_b = CancellationToken::new();
+    let canonical_control_b =
+        CanonicalWriterControlClient::connect(&follower_b.config.ingest_control_addr, None, None)
+            .await?;
+    let owner_control_b =
+        ProjectorControlTasks::start(&follower_b.config.projector_control, &cancel_b).await?;
+    let following_b = run_continuous_wallet_following(
+        &follower_b.config,
+        &readiness_b,
+        cancel_b.clone(),
+        follower_b.secondary,
+        canonical_control_b,
+        follower_b.wallet,
+        owner_control_b,
+    );
+    tokio::pin!(following_b);
+    let wait_b_ready = wait_for_report(&readiness_b, "follower B catches up to 4", |report| {
+        report.is_ready && report.current_height == Some(4)
+    });
+    tokio::pin!(wait_b_ready);
+    tokio::select! {
+        outcome = &mut following_b => {
+            return Err(format!("follower B exited unexpectedly: {outcome:?}").into());
+        }
+        outcome = &mut wait_b_ready => { outcome?; }
+    }
+    cancel_b.cancel();
+    following_b.await?;
+    // Follower B's advance (and startup cleanup attempt) used B's lease identity
+    // and therefore left follower A's parked retention anchor intact at sequence 2.
+    assert_eq!(control.prune_all_before_tip()?, 2);
+    cancel_a.cancel();
+    Ok(())
+}
+
+async fn run_parked_phase(
+    config: &ProjectorConfig,
+    control: &RecordingCanonicalControl,
+    secondary: RocksDbCanonicalSecondary,
+    wallet: zinder_wallet_rocksdb::RocksDbWalletFollowingStore,
+) -> TestResult {
+    let readiness = Readiness::default();
+    let cancel = CancellationToken::new();
+    let canonical_control =
+        CanonicalWriterControlClient::connect(&config.ingest_control_addr, None, None).await?;
+    let owner_control = ProjectorControlTasks::start(&config.projector_control, &cancel).await?;
+    let following = run_continuous_wallet_following(
+        config,
+        &readiness,
+        cancel.clone(),
+        secondary,
+        canonical_control,
+        wallet,
+        owner_control,
+    );
+    tokio::pin!(following);
+    let drive = drive_parked_pruning_and_renewal(control, &readiness, &cancel);
+    tokio::pin!(drive);
+    tokio::select! {
+        outcome = &mut following => {
+            return Err(format!("parked follower exited unexpectedly: {outcome:?}").into());
+        }
+        outcome = &mut drive => outcome?,
+    }
+    following.await?;
+    Ok(())
+}
+
+async fn drive_parked_pruning_and_renewal(
+    control: &RecordingCanonicalControl,
+    readiness: &Readiness,
+    cancel: &CancellationToken,
+) -> TestResult {
+    let parked = wait_for_report(readiness, "initial park on dense block", |report| {
+        matches!(
+            report.cause,
+            ReadinessCause::WalletTransitionLimitExceeded { .. }
+        )
+    })
+    .await?;
+    assert_eq!(parked.current_height, Some(1));
+    assert_eq!(control.calls.snapshot().acquires, 1);
+
+    control.append(empty_canonical_block(3, [0x22; 32], [0x23; 32])?)?;
+    control.append(empty_canonical_block(4, [0x23; 32], [0x24; 32])?)?;
+    let still_parked = wait_for_report(readiness, "park target height 4", |report| {
+        report.target_height == Some(4)
+    })
+    .await?;
+    assert!(matches!(
+        still_parked.cause,
+        ReadinessCause::WalletTransitionLimitExceeded { .. }
+    ));
+    assert_eq!(control.prune_all_before_tip()?, 2);
+
+    let deadline = tokio::time::Instant::now() + WAIT_TIMEOUT;
+    loop {
+        if control.calls.snapshot().renews >= 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for parked retention lease renewal"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(matches!(
+        readiness.report().cause,
+        ReadinessCause::WalletTransitionLimitExceeded { .. }
+    ));
+    cancel.cancel();
+    Ok(())
+}
+
+async fn resume_after_limit_increase(
+    mut config: ProjectorConfig,
+    control: &RecordingCanonicalControl,
+) -> TestResult {
+    config.follow.max_transition_logical_bytes =
+        NonZeroU64::new(16 * 1024 * 1024).ok_or("raised limit must be nonzero")?;
+    let reorg_policy = CanonicalReorgPolicy::new(REORG_WINDOW_BLOCKS)?;
+    let secondary = RocksDbCanonicalSecondary::open_ready(
+        &config.canonical_path,
+        &config.canonical_secondary_path,
+        &zinder_testkit::sample_regtest_upgrade_activations(),
+        zinder_store::CanonicalStoreRequirements::for_blob_retention(RawBlobRetention::None),
+        reorg_policy,
+        RocksDbResourceBudget::for_local_tests(),
+    )?;
+    let wallet = RocksDbWalletStore::open_ready_for_following(
+        &config.wallet_path,
+        Network::ZcashRegtest,
+        RocksDbResourceBudget::for_local_tests(),
+    )?;
+    let readiness = Readiness::default();
+    let cancel = CancellationToken::new();
+    let canonical_control =
+        CanonicalWriterControlClient::connect(&config.ingest_control_addr, None, None).await?;
+    let owner_control = ProjectorControlTasks::start(&config.projector_control, &cancel).await?;
+    let following = run_continuous_wallet_following(
+        &config,
+        &readiness,
+        cancel.clone(),
+        secondary,
+        canonical_control,
+        wallet,
+        owner_control,
+    );
+    tokio::pin!(following);
+    let wait_ready = wait_for_report(&readiness, "resumed catch up to height 4", |report| {
+        report.is_ready && report.current_height == Some(4)
+    });
+    tokio::pin!(wait_ready);
+    tokio::select! {
+        outcome = &mut following => {
+            return Err(format!("resumed follower exited before catching up: {outcome:?}").into());
+        }
+        outcome = &mut wait_ready => { outcome?; }
+    }
+    cancel.cancel();
+    following.await?;
+    assert!(control.calls.snapshot().releases >= 1);
+    assert_eq!(control.prune_all_before_tip()?, 4);
+    Ok(())
 }

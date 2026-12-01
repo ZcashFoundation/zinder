@@ -1,5 +1,6 @@
-//! Authenticated client for canonical retained-event lease ownership.
+//! Authenticated client for canonical event, fence, lease, and checkpoint admission.
 
+use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 use zinder_core::UnixTimestampMillis;
@@ -14,10 +15,61 @@ use zinder_proto::v1::ingest::{
 };
 use zinder_runtime::{
     AuthenticatedChannel, BearerToken, BearerTokenConnectError, bearer_metadata,
-    connect_zinder_grpc, connect_zinder_grpc_at_startup,
+    connect_zinder_grpc_at_startup,
 };
 
-/// Exact lease identity and anchor owned by one projector process.
+/// Computes a restart-stable canonical retention lease identity unique to this wallet store.
+pub(crate) fn parked_following_lease_id(
+    wallet_database_identity: &[u8],
+    wallet_path: &std::path::Path,
+) -> [u8; 16] {
+    let resolved_path =
+        std::fs::canonicalize(wallet_path).unwrap_or_else(|_| wallet_path.to_path_buf());
+    #[cfg(unix)]
+    let path_bytes = std::os::unix::ffi::OsStrExt::as_bytes(resolved_path.as_os_str());
+    #[cfg(not(unix))]
+    let owned_path_bytes = resolved_path.to_string_lossy().into_owned();
+    #[cfg(not(unix))]
+    let path_bytes = owned_path_bytes.as_bytes();
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"zinder-parked-following-lease-v1");
+    hasher.update(
+        u64::try_from(wallet_database_identity.len())
+            .unwrap_or(u64::MAX)
+            .to_le_bytes(),
+    );
+    hasher.update(wallet_database_identity);
+    hasher.update(
+        u64::try_from(path_bytes.len())
+            .unwrap_or(u64::MAX)
+            .to_le_bytes(),
+    );
+    hasher.update(path_bytes);
+    let digest = hasher.finalize();
+    let mut lease_id = [0_u8; 16];
+    lease_id.copy_from_slice(&digest[..16]);
+    lease_id
+}
+
+/// Per-wallet canonical retention lease state tracked across parked following and resume.
+pub(crate) struct ParkedRetentionLeaseState {
+    pub(crate) lease_id: [u8; 16],
+    pub(crate) held: Option<CanonicalRetentionLease>,
+    pub(crate) clear_persisted_on_advance: bool,
+}
+
+impl ParkedRetentionLeaseState {
+    pub(crate) const fn new(lease_id: [u8; 16]) -> Self {
+        Self {
+            lease_id,
+            held: None,
+            clear_persisted_on_advance: true,
+        }
+    }
+}
+
+/// Exact lease identity and anchor held while a parked follower prevents cursor expiry.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct CanonicalRetentionLease {
     lease_id: [u8; 16],
@@ -28,8 +80,8 @@ pub(crate) struct CanonicalRetentionLease {
 }
 
 impl CanonicalRetentionLease {
-    /// Creates a lease around one authenticated canonical event fence.
-    pub(crate) fn new(
+    /// Creates a retention lease anchored at an admitted canonical event fence.
+    pub(crate) const fn new(
         lease_id: [u8; 16],
         anchor_chain_epoch_id: u64,
         anchor_event_cursor: Vec<u8>,
@@ -44,7 +96,7 @@ impl CanonicalRetentionLease {
         }
     }
 
-    /// Returns a renewal preserving the lease identity and canonical anchor.
+    /// Returns a renewal preserving the lease identity, generation, and canonical anchor.
     pub(crate) fn renewed(&self, expires_at: UnixTimestampMillis) -> Self {
         Self {
             expires_at,
@@ -52,19 +104,14 @@ impl CanonicalRetentionLease {
         }
     }
 
-    /// Returns the current exclusive expiry bound.
+    /// Returns the current exclusive expiry timestamp.
     pub(crate) const fn expires_at(&self) -> UnixTimestampMillis {
         self.expires_at
     }
 
-    /// Returns the exact canonical epoch protected against event pruning.
-    pub(crate) const fn anchor_chain_epoch_id(&self) -> u64 {
-        self.anchor_chain_epoch_id
-    }
-
-    /// Returns the exact retained-event cursor protected against pruning.
-    pub(crate) fn anchor_event_cursor(&self) -> &[u8] {
-        &self.anchor_event_cursor
+    /// Returns whether this lease protects the exact canonical epoch and event cursor.
+    pub(crate) fn matches_anchor(&self, chain_epoch_id: u64, event_cursor: &[u8]) -> bool {
+        self.anchor_chain_epoch_id == chain_epoch_id && self.anchor_event_cursor == event_cursor
     }
 
     fn into_proto(self) -> CanonicalProjectionBuildLease {
@@ -106,7 +153,6 @@ impl CanonicalRetentionLease {
     }
 }
 
-/// Narrow client that is the projector's only canonical-primary mutation path.
 #[derive(Clone)]
 pub(crate) struct CanonicalWriterControlClient {
     client: CanonicalControlClient<AuthenticatedChannel>,
@@ -115,12 +161,13 @@ pub(crate) struct CanonicalWriterControlClient {
 
 impl CanonicalWriterControlClient {
     /// Connects through the common authenticated Zinder transport.
+    #[cfg(test)]
     pub(crate) async fn connect(
         endpoint: &str,
         bearer_token: Option<&BearerToken>,
         checkpoint_bearer_token: Option<&BearerToken>,
     ) -> Result<Self, CanonicalWriterControlError> {
-        let channel = connect_zinder_grpc(endpoint, bearer_token).await?;
+        let channel = zinder_runtime::connect_zinder_grpc(endpoint, bearer_token).await?;
         Ok(Self::from_channel(channel, checkpoint_bearer_token))
     }
 
@@ -263,8 +310,8 @@ impl CanonicalWriterControlClient {
             .map_err(CanonicalWriterControlError::Status)
     }
 
-    /// Acquires pruning protection for the pinned construction anchor.
-    pub(crate) async fn acquire(
+    /// Acquires pruning protection on `zinder-ingest` for an anchored event cursor.
+    pub(crate) async fn acquire_retention_lease(
         &mut self,
         lease: CanonicalRetentionLease,
     ) -> Result<CanonicalRetentionLease, CanonicalWriterControlError> {
@@ -280,8 +327,8 @@ impl CanonicalWriterControlClient {
         require_acquired_lease_response(response, &expected)
     }
 
-    /// Renews pruning protection without changing its identity or anchor.
-    pub(crate) async fn renew(
+    /// Renews pruning protection without changing its identity, generation, or anchor.
+    pub(crate) async fn renew_retention_lease(
         &mut self,
         lease: CanonicalRetentionLease,
     ) -> Result<CanonicalRetentionLease, CanonicalWriterControlError> {
@@ -297,8 +344,8 @@ impl CanonicalWriterControlClient {
         require_exact_lease_response(response, &expected)
     }
 
-    /// Releases the exact lease identity after promotion or abandoned work.
-    pub(crate) async fn release(
+    /// Releases the exact generation-bearing lease identity on `zinder-ingest`.
+    pub(crate) async fn release_retention_lease(
         &mut self,
         lease: &CanonicalRetentionLease,
     ) -> Result<(), CanonicalWriterControlError> {
@@ -318,7 +365,7 @@ fn require_exact_lease_response(
 ) -> Result<CanonicalRetentionLease, CanonicalWriterControlError> {
     let observed = response.lease.ok_or_else(|| {
         CanonicalWriterControlError::InvalidResponse(
-            "canonical lease response omitted the acquired lease".to_owned(),
+            "canonical lease response omitted the lease".to_owned(),
         )
     })?;
     let observed = CanonicalRetentionLease::from_proto(observed)?;
@@ -365,13 +412,6 @@ pub enum CanonicalWriterControlError {
     #[error("canonical control RPC failed: {0}")]
     Status(tonic::Status),
 
-    /// Canonical control did not answer within the wait the caller allowed.
-    #[error("canonical control did not answer within {waited:?}")]
-    TimedOut {
-        /// How long the caller waited.
-        waited: std::time::Duration,
-    },
-
     /// Canonical control response contained invalid evidence or lease fields.
     #[error("canonical control returned invalid evidence: {0}")]
     InvalidResponse(String),
@@ -385,10 +425,36 @@ pub enum CanonicalWriterControlError {
 mod tests {
     use super::{
         CanonicalProjectionBuildLease, CanonicalProjectionBuildLeaseResponse,
-        CanonicalRetentionLease, CanonicalWriterControlError, require_acquired_lease_response,
-        require_exact_lease_response,
+        CanonicalRetentionLease, CanonicalWriterControlError, parked_following_lease_id,
+        require_acquired_lease_response, require_exact_lease_response,
     };
+    use tempfile::TempDir;
     use zinder_core::UnixTimestampMillis;
+
+    #[test]
+    fn parked_following_lease_id_is_stable_across_path_spellings_and_isolated_per_wallet()
+    -> Result<(), std::io::Error> {
+        let directory = TempDir::new()?;
+        let wallet_a = directory.path().join("wallet-a");
+        let wallet_b = directory.path().join("wallet-b");
+        std::fs::create_dir_all(&wallet_a)?;
+        std::fs::create_dir_all(&wallet_b)?;
+        let dotted_wallet_a = wallet_a.join(".").join("..").join("wallet-a");
+
+        assert_eq!(
+            parked_following_lease_id(b"db-identity-a", &wallet_a),
+            parked_following_lease_id(b"db-identity-a", &dotted_wallet_a)
+        );
+        assert_ne!(
+            parked_following_lease_id(b"db-identity-a", &wallet_a),
+            parked_following_lease_id(b"db-identity-b", &wallet_a)
+        );
+        assert_ne!(
+            parked_following_lease_id(b"db-identity-a", &wallet_a),
+            parked_following_lease_id(b"db-identity-a", &wallet_b)
+        );
+        Ok(())
+    }
 
     #[test]
     fn acquisition_accepts_only_the_writer_assigned_generation_change()

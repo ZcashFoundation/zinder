@@ -9,43 +9,35 @@ use std::{
 };
 
 use zinder_core::{
-    BlockHeight, BlockId, CanonicalBlockFactsSequenceDigest,
-    CanonicalBlockFactsSequenceDigestVersion, Network, UnixTimestampMillis,
+    BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFactsSequenceDigest,
+    CanonicalBlockFactsSequenceDigestVersion,
 };
 use zinder_rocksdb_bulk_load::{VariableValueSortDurations, VariableValueSortEvidence};
 use zinder_store::{
     CanonicalReplayScan, CanonicalReplaySliceSource, CanonicalSequenceCheckpoint,
-    CanonicalStoreError, CanonicalStoreReadyEvidence, ObservedCanonicalReplaySequence,
-    RocksDbCanonicalSecondary, RocksDbCanonicalStore, RocksDbResourceBudget,
+    CanonicalStoreError, CanonicalStoreReadyEvidence, RocksDbCanonicalSecondary,
+    RocksDbCanonicalStore, RocksDbResourceBudget,
 };
 use zinder_wallet_projection::{
-    WalletCanonicalSourceIdentity, WalletProjectionAccumulator, WalletProjectionBuildAnchor,
-    WalletProjectionBuildLease, WalletProjectionBuildLeaseRequest, WalletProjectionBuildOwner,
-    WalletProjectionBuildPlan, WalletProjectionDigest, WalletProjectionFamilyRowCounts,
-    WalletProjectionFencedEvidence, WalletProjectionReadyEvidence,
-    WalletProjectionRetainedEventAnchor, WalletProjectionSourcePosition, WalletSettledFence,
-    WalletUtxoSetSummary,
+    WalletCanonicalSourceIdentity, WalletProjectionAccumulator, WalletProjectionBuildPlan,
+    WalletProjectionDigest, WalletProjectionFamilyRowCounts, WalletProjectionReadyEvidence,
+    WalletProjectionSourcePosition, WalletUtxoSetSummary,
 };
 
 use crate::{
-    RocksDbWalletBuildStore, RocksDbWalletError, RocksDbWalletFencedStore, RocksDbWalletStore,
+    RocksDbWalletBuildStore, RocksDbWalletError, RocksDbWalletStore,
     build_lock::WalletBuildLock,
-    lease_renewal::{
-        AppliedHeartbeat, BuildProgress, BuildSupervision, LeaseClock, LeaseRenewal,
-        SystemLeaseClock, name_expired_phase,
-    },
+    build_progress::BuildProgress,
     projection_load::{
         DEFAULT_CANONICAL_SCAN_CHUNK_BLOCKS, PreparedWalletProjectionLoad, ReplayFence,
-        WalletProjectionLoadConfig, verify_settled_prefix_replay,
-        write_projection_ssts_from_source,
+        WalletProjectionLoadConfig, write_projection_ssts_from_source,
     },
     store::{
-        MIN_ROWS_PER_SCAN_RANGE, PublishedWalletBuild, RocksDbWalletBuilder,
-        WalletBuildPublication, WalletColdValidationConfig,
+        ColdRocksDbWalletBuild, MIN_ROWS_PER_SCAN_RANGE, RocksDbWalletBuilder,
+        ValidatedRocksDbWalletBuild, WalletColdValidationConfig, WalletColdValidationEvidence,
     },
 };
 
-const DEFAULT_BUILD_LEASE_DURATION_MILLIS: u64 = 60 * 60 * 1000;
 const AUTOMATIC_ACCUMULATOR_HASHING_WORKERS_CEILING: u32 = 4;
 
 /// Most accumulator hashing threads a wallet build uses.
@@ -75,7 +67,7 @@ pub trait WalletProjectionReplaySource: Sync {
     /// Returns a `Sync` slice source for concurrent height-chunk canonical
     /// replay scanning, or `None` to fall back to [`Self::wallet_projection_scan`].
     ///
-    /// Settled-fence builds require a slice source and fail without one.
+    /// Production builds require a slice source for settled replay and the live tail.
     fn wallet_projection_slice_source(&self) -> Option<CanonicalReplaySliceSource<'_>> {
         None
     }
@@ -83,233 +75,11 @@ pub trait WalletProjectionReplaySource: Sync {
     /// Returns the authenticated sequence checkpoint through one settled height.
     ///
     /// Implementations derive it from the canonical store's persisted settled
-    /// checkpoints, never from rows the wallet has already read. This method
-    /// has no default, so every implementor must provide it, including one
-    /// that serves only READY builds; such an implementor may return
-    /// [`CanonicalStoreError::SettledPrefixUnavailable`] for every height,
-    /// which refuses settled-fence builds against it.
+    /// checkpoints, never from rows the wallet has already read. It is used to confirm that the prefix remains part of the refreshed source.
     fn wallet_projection_settled_prefix(
         &self,
         height: BlockHeight,
     ) -> Result<CanonicalSequenceCheckpoint, CanonicalStoreError>;
-}
-
-/// Observable point at which a long-running fixed-tip build may renew its lease.
-///
-/// Most points are phase boundaries. The `InProgress` points repeat while a
-/// long step runs, and only while that step records progress, so a healthy
-/// step never outlasts its lease and a stalled one still does.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum WalletBuildLeasePhase {
-    /// The empty BUILDING store and initial lease are durable.
-    Initialized,
-    /// Canonical replay, sorting, and projection staging are running and
-    /// making progress.
-    CanonicalReplayInProgress,
-    /// The authenticated canonical replay scan and staged rows are complete.
-    CanonicalReplayComplete,
-    /// Staged SST files are being ingested into the BUILDING store.
-    ProjectionRowIngestionInProgress,
-    /// Generated projection SSTs are durably ingested into the BUILDING store.
-    ProjectionRowsLoaded,
-    /// Cold row validation is running and making progress.
-    ColdValidationInProgress,
-    /// Independent cold validation has bound publishable READY or FENCED
-    /// evidence.
-    ColdValidationComplete,
-    /// Last caller hook before the lease-guarded READY or FENCED publication.
-    ///
-    /// Callers that own the canonical writer should use
-    /// [`validate_wallet_projection_pre_promotion_fence`] from this phase to
-    /// reject a build whose pinned writer fence has advanced. The build also
-    /// repeats that check after the heartbeat is durably applied.
-    BeforePromotion,
-}
-
-impl WalletBuildLeasePhase {
-    /// Names the build work that runs up to this point, for operator-facing errors.
-    #[must_use]
-    pub const fn running_phase(self) -> &'static str {
-        match self {
-            Self::Initialized => "store initialization",
-            Self::CanonicalReplayInProgress | Self::CanonicalReplayComplete => {
-                "canonical replay and projection staging"
-            }
-            Self::ProjectionRowIngestionInProgress | Self::ProjectionRowsLoaded => {
-                "projection row ingestion"
-            }
-            Self::ColdValidationInProgress | Self::ColdValidationComplete => {
-                "flush, cold reopen, and row validation"
-            }
-            Self::BeforePromotion => "publication",
-        }
-    }
-
-    /// Returns whether this point repeats while a step runs, rather than
-    /// marking the end of a phase.
-    #[must_use]
-    pub const fn is_in_progress(self) -> bool {
-        matches!(
-            self,
-            Self::CanonicalReplayInProgress
-                | Self::ProjectionRowIngestionInProgress
-                | Self::ColdValidationInProgress
-        )
-    }
-}
-
-/// What a build asks its caller's heartbeat for at one lease point.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct WalletBuildLeaseHeartbeatRequest {
-    phase: WalletBuildLeasePhase,
-    lease: WalletProjectionBuildLease,
-    renewal_limit: Option<UnixTimestampMillis>,
-}
-
-impl WalletBuildLeaseHeartbeatRequest {
-    /// Creates the request a build makes at a phase boundary, with no renewal
-    /// limit.
-    ///
-    /// The build makes its own requests; a caller creates one to exercise its
-    /// heartbeat callback directly, for example in a test.
-    #[must_use]
-    pub const fn at_boundary(
-        phase: WalletBuildLeasePhase,
-        lease: WalletProjectionBuildLease,
-    ) -> Self {
-        Self {
-            phase,
-            lease,
-            renewal_limit: None,
-        }
-    }
-
-    /// Creates the request a build makes while a step runs, limited to
-    /// `renewal_limit`.
-    ///
-    /// The build makes its own requests; a caller creates one to exercise its
-    /// heartbeat callback directly, for example in a test.
-    #[must_use]
-    pub const fn during_step(
-        phase: WalletBuildLeasePhase,
-        lease: WalletProjectionBuildLease,
-        renewal_limit: UnixTimestampMillis,
-    ) -> Self {
-        Self {
-            phase,
-            lease,
-            renewal_limit: Some(renewal_limit),
-        }
-    }
-
-    /// Returns the build point that asks.
-    #[must_use]
-    pub const fn phase(self) -> WalletBuildLeasePhase {
-        self.phase
-    }
-
-    /// Returns the build lease as the build holds it now.
-    #[must_use]
-    pub const fn lease(self) -> WalletProjectionBuildLease {
-        self.lease
-    }
-
-    /// Returns the latest expiry the build accepts from this heartbeat.
-    ///
-    /// While a step runs, the build asks only when it owes a renewal, and the
-    /// limit is one lease duration past a build clock reading taken before the
-    /// step's latest recorded progress. The build cuts a longer renewal back to
-    /// the limit; a caller that renews leases of its own beside the build
-    /// lease cuts them back the same way, with [`Self::bounded_expiry`]. A
-    /// phase boundary has no limit.
-    #[must_use]
-    pub const fn renewal_limit(self) -> Option<UnixTimestampMillis> {
-        self.renewal_limit
-    }
-
-    /// Returns `desired`, cut back to [`Self::renewal_limit`] when there is one.
-    #[must_use]
-    pub fn bounded_expiry(self, desired: UnixTimestampMillis) -> UnixTimestampMillis {
-        self.renewal_limit
-            .map_or(desired, |limit| desired.min(limit))
-    }
-}
-
-/// A heartbeat's answer: keep the durable expiry, or extend it.
-///
-/// Lease expiries are wall-clock Unix times. The build judges each one against
-/// its own reading of the wall clock, taken when it applies the answer, the
-/// same clock that schedules its progress checks and renewal retries.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct WalletBuildLeaseHeartbeat {
-    renew_until: Option<UnixTimestampMillis>,
-}
-
-impl WalletBuildLeaseHeartbeat {
-    /// Keeps the durable expiry.
-    ///
-    /// The build still refuses a lease that has expired. While a step runs,
-    /// this answer declines the renewal the build asked for, and the build
-    /// asks again.
-    #[must_use]
-    pub const fn without_renewal() -> Self {
-        Self { renew_until: None }
-    }
-
-    /// Extends the durable expiry to `renew_until`, persisted atomically.
-    ///
-    /// `renew_until` must be later than both the build's clock reading and
-    /// the current expiry.
-    #[must_use]
-    pub const fn renew(renew_until: UnixTimestampMillis) -> Self {
-        Self {
-            renew_until: Some(renew_until),
-        }
-    }
-
-    /// Returns the requested durable expiry, if this heartbeat extends it.
-    #[must_use]
-    pub const fn renew_until(self) -> Option<UnixTimestampMillis> {
-        self.renew_until
-    }
-
-    /// Cuts the requested extension back to `limit`.
-    pub(crate) fn bounded_to(self, limit: UnixTimestampMillis) -> Self {
-        Self {
-            renew_until: self.renew_until.map(|renew_until| renew_until.min(limit)),
-        }
-    }
-}
-
-/// Returns how long a lease that expires at `expires_at` lasts from `now`.
-///
-/// A build takes this as its lease duration when it starts. While a step runs,
-/// it checks for progress four times per duration and renews the lease to at
-/// most one duration past its last check before the progress it saw.
-const fn lease_duration_from(
-    now: UnixTimestampMillis,
-    expires_at: UnixTimestampMillis,
-) -> Duration {
-    Duration::from_millis(expires_at.value().saturating_sub(now.value()))
-}
-
-/// Renews a lease to `lease_duration` past `now`, the duration it was acquired for.
-fn default_build_lease_heartbeat(
-    now: UnixTimestampMillis,
-    current_expires_at: UnixTimestampMillis,
-    lease_duration: Duration,
-) -> WalletBuildLeaseHeartbeat {
-    let desired_expires_at = now
-        .value()
-        .saturating_add(u64::try_from(lease_duration.as_millis()).unwrap_or(u64::MAX));
-    let renew_until = UnixTimestampMillis::new(
-        desired_expires_at.max(current_expires_at.value().saturating_add(1)),
-    );
-    if renew_until <= current_expires_at {
-        WalletBuildLeaseHeartbeat::without_renewal()
-    } else {
-        WalletBuildLeaseHeartbeat::renew(renew_until)
-    }
 }
 
 impl WalletProjectionReplaySource for RocksDbCanonicalStore {
@@ -359,51 +129,6 @@ impl WalletProjectionReplaySource for RocksDbCanonicalSecondary {
         height: BlockHeight,
     ) -> Result<CanonicalSequenceCheckpoint, CanonicalStoreError> {
         self.settled_prefix_checkpoint(height)
-    }
-}
-
-/// Verifies that a canonical source still matches a build lease immediately before publication.
-///
-/// Invoke this from the [`WalletBuildLeasePhase::BeforePromotion`] heartbeat
-/// when the caller can query the canonical writer's current fence. A lease
-/// pinned to a canonical source requires the source's exact READY fence. A
-/// lease pinned to a settled fence requires only that the source still
-/// attests that settled prefix, so a canonical tip that advanced during the
-/// build passes. A mismatch rejects publication before the wallet control
-/// record changes.
-///
-/// The check reads only `canonical_store`. When that is a pinned secondary,
-/// it proves the fence against the pinned view, not the current writer.
-pub fn validate_wallet_projection_pre_promotion_fence<Source>(
-    canonical_store: &Source,
-    lease: WalletProjectionBuildLease,
-) -> Result<(), RocksDbWalletError>
-where
-    Source: WalletProjectionReplaySource + ?Sized,
-{
-    if canonical_store.wallet_projection_network() != lease.network() {
-        return Err(RocksDbWalletError::NetworkMismatch {
-            expected: lease.network(),
-            observed: canonical_store.wallet_projection_network(),
-        });
-    }
-    let ready = canonical_store.wallet_projection_ready_evidence();
-    validate_canonical_schema(&ready)?;
-    match lease.pinned_anchor() {
-        WalletProjectionBuildAnchor::CanonicalSource { source, .. } => {
-            if canonical_source_identity(&ready) != source {
-                return Err(RocksDbWalletError::CanonicalSourceFenceMismatch {
-                    reason: "canonical source changed before wallet READY promotion",
-                });
-            }
-            Ok(())
-        }
-        WalletProjectionBuildAnchor::SettledFence(fence) => {
-            validate_wallet_settled_fence(canonical_store, lease.network(), fence)
-        }
-        _ => Err(RocksDbWalletError::CanonicalSourceFenceMismatch {
-            reason: "unsupported projection build anchor",
-        }),
     }
 }
 
@@ -588,7 +313,7 @@ pub struct WalletBuildPhaseDurations {
     pub cold_validation: Duration,
     /// Breakdown of `cold_validation` by scanned row family.
     pub cold_validation_phases: WalletColdValidationPhaseDurations,
-    /// Synchronous READY control publication and readback.
+    /// Live-tail replay, synchronous READY publication, and control readback.
     pub ready_publication: Duration,
     /// Complete call duration.
     pub total: Duration,
@@ -603,7 +328,7 @@ pub struct RocksDbWalletBuildReport {
     pub source_sequence_digest: CanonicalBlockFactsSequenceDigest,
     /// Canonical settled tip that bounds the retained undo suffix.
     pub settled_tip: BlockId,
-    /// Digest of all six logical wallet row families.
+    /// Digest of all seven logical wallet row families.
     pub projection_digest: WalletProjectionDigest,
     /// Full durable row accumulator from which `projection_digest` is derived.
     pub projection_accumulator: WalletProjectionAccumulator,
@@ -611,7 +336,7 @@ pub struct RocksDbWalletBuildReport {
     pub row_counts: WalletProjectionFamilyRowCounts,
     /// Exact current transparent UTXO aggregate.
     pub utxo_summary: WalletUtxoSetSummary,
-    /// Canonical blocks consumed by the single replay scan.
+    /// Canonical blocks consumed by the bulk replay through the settled tip.
     pub scanned_block_count: u64,
     /// Canonical transactions inspected by the replay scan.
     pub scanned_transaction_count: u64,
@@ -641,7 +366,7 @@ pub struct RocksDbWalletBuildReport {
     pub cold_validation_peak_accounted_reorg_undo_bytes: u64,
     /// Caller-supplied cold-validation reorg-undo suffix ceiling.
     pub cold_validation_max_accounted_reorg_undo_bytes: u64,
-    /// Logical durable key and value bytes emitted across all six families.
+    /// Logical key and value bytes emitted to the settled-prefix SST files.
     pub logical_row_bytes: u64,
     /// Physical bytes occupied by all generated SST files before ingestion.
     pub sst_file_bytes: u64,
@@ -761,995 +486,312 @@ pub struct RocksDbWalletBuildOutcome {
     pub report: RocksDbWalletBuildReport,
 }
 
-/// Measured evidence from one completed settled-fence wallet build.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RocksDbWalletFencedBuildReport {
-    /// Authenticated settled prefix the published store projects.
-    pub fence: WalletSettledFence,
-    /// Digest of all wallet row families.
-    pub projection_digest: WalletProjectionDigest,
-    /// Exact row counts published by FENCED.
-    pub row_counts: WalletProjectionFamilyRowCounts,
-    /// Exact current transparent UTXO aggregate.
-    pub utxo_summary: WalletUtxoSetSummary,
-    /// Canonical blocks consumed by the replay scan.
-    pub scanned_block_count: u64,
-    /// Logical durable key and value bytes emitted across all families.
-    pub logical_row_bytes: u64,
-    /// Phase-level wall-clock timings. `ready_publication` times the FENCED
-    /// publication.
-    pub phase_durations: WalletBuildPhaseDurations,
-}
-
-/// FENCED store and its measured fresh-build evidence.
-pub struct RocksDbWalletFencedBuildOutcome {
-    /// Published FENCED wallet store, owned by the caller for advancing.
-    pub store: RocksDbWalletFencedStore,
-    /// Exact logical and timing evidence from construction.
-    pub report: RocksDbWalletFencedBuildReport,
-}
-
-/// Exact durable capability that must be cleared when an unpublished build fails.
-///
-/// The cleanup intentionally reopens through [`RocksDbWalletBuildStore`] and
-/// delegates authorization to its compare-exact lease boundary. A stale owner,
-/// generation, or expiry therefore cannot clear a lease acquired by another
-/// build after a recovery race.
-pub(crate) struct FailedWalletBuildLeaseCleanup {
-    wallet_path: PathBuf,
-    network: Network,
-    resource_budget: RocksDbResourceBudget,
-    lease: Option<WalletProjectionBuildLease>,
-    now: UnixTimestampMillis,
-}
-
-impl FailedWalletBuildLeaseCleanup {
-    pub(crate) fn new(
-        wallet_path: &Path,
-        network: Network,
-        resource_budget: RocksDbResourceBudget,
-        now: UnixTimestampMillis,
-    ) -> Self {
-        Self {
-            wallet_path: wallet_path.to_path_buf(),
-            network,
-            resource_budget,
-            lease: None,
-            now,
-        }
-    }
-
-    pub(crate) fn arm(&mut self, lease: WalletProjectionBuildLease, now: UnixTimestampMillis) {
-        self.lease = Some(lease);
-        self.now = now;
-    }
-
-    fn disarm(&mut self) {
-        self.lease = None;
-    }
-
-    fn release_after_error(&mut self) -> Result<(), RocksDbWalletError> {
-        let Some(lease) = self.lease.take() else {
-            return Ok(());
-        };
-        let build_store = match RocksDbWalletBuildStore::open(
-            &self.wallet_path,
-            self.network,
-            self.resource_budget,
-        ) {
-            Ok(build_store) => build_store,
-            // A concurrent successful publication has already consumed the
-            // lease. Never attempt a recovery mutation against READY state.
-            Err(RocksDbWalletError::StoreNotReady { .. }) => return Ok(()),
-            Err(error) => return Err(error),
-        };
-        match build_store.release_lease(lease, self.now) {
-            // An expired lease no longer blocks discard/retry. The remaining
-            // variants prove that a different owner or generation now owns
-            // the control record, so this failed build must not clear it.
-            Ok(())
-            | Err(
-                RocksDbWalletError::WalletProjectionBuildLeaseExpired { .. }
-                | RocksDbWalletError::WalletProjectionBuildLeaseMissing
-                | RocksDbWalletError::WalletProjectionBuildLeaseOwnerMismatch { .. }
-                | RocksDbWalletError::WalletProjectionBuildLeaseGenerationMismatch { .. }
-                | RocksDbWalletError::WalletProjectionBuildLeaseCanonicalAnchorMismatch { .. },
-            ) => Ok(()),
-            Err(error) => Err(error),
-        }
-    }
-}
-
-pub(crate) fn finish_failed_wallet_build<T>(
-    cleanup: &mut FailedWalletBuildLeaseCleanup,
-    build_error: RocksDbWalletError,
-) -> Result<T, RocksDbWalletError> {
-    match cleanup.release_after_error() {
-        Ok(()) => Err(build_error),
-        Err(cleanup_error) => Err(RocksDbWalletError::BuildLeaseCleanup {
-            build_error: Box::new(build_error),
-            cleanup_error: Box::new(cleanup_error),
-        }),
-    }
-}
-
-/// Builds and publishes a fresh wallet store at one canonical fence.
-///
-/// The target path must not exist. Staging and initialization siblings that a
-/// crashed build left beside an absent target are removed first, under a
-/// process-lifetime lock that refuses a concurrent build or discard of the same
-/// path. Any failure leaves only a non-queryable BUILDING target; staging
-/// artifacts owned by this invocation are removed on every return path.
-#[allow(
-    clippy::too_many_lines,
-    reason = "the public orchestrator keeps phase timing and publication evidence in one order"
-)]
+/// Bulk-loads the settled history, then atomically applies the live tail and
+/// publishes READY at the source's authenticated canonical position.
 pub fn build_wallet_from_canonical<Source>(
-    canonical_store: &Source,
+    canonical: &Source,
     wallet_path: impl AsRef<Path>,
     options: RocksDbWalletBuildOptions,
 ) -> Result<RocksDbWalletBuildOutcome, RocksDbWalletError>
 where
     Source: WalletProjectionReplaySource + ?Sized,
 {
-    let canonical_ready = canonical_store.wallet_projection_ready_evidence();
-    let source_identity = canonical_source_identity(&canonical_ready);
-    let now = UnixTimestampMillis::now();
-    let lease_request = WalletProjectionBuildLeaseRequest::new(
-        default_build_owner(now),
-        source_identity,
-        WalletProjectionRetainedEventAnchor::new(canonical_ready.visible_event_sequence),
-        UnixTimestampMillis::new(
-            now.value()
-                .saturating_add(DEFAULT_BUILD_LEASE_DURATION_MILLIS),
-        ),
-    );
-    build_wallet_from_canonical_with_lease(canonical_store, wallet_path, options, lease_request)
+    prepare_settled_build(canonical, wallet_path.as_ref(), options, &|| false)?
+        .publish(canonical, &|| false)
 }
 
-/// Builds and publishes a fresh wallet store under an explicit durable lease.
+/// Builds from a pinned secondary, refreshing it before replaying the live tail.
 ///
-/// The request pins the exact canonical fence the finished projection must
-/// reproduce. The build refuses a stale request before any projection rows are
-/// admitted, and READY publication consumes the same active lease atomically.
-/// At every lease point the build renews the lease to the duration it had when
-/// the build started, past the wall clock.
-pub fn build_wallet_from_canonical_with_lease<Source>(
-    canonical_store: &Source,
+/// Cancellation leaves the wallet unpublished. A subsequent projector can
+/// discard the BUILDING directory once the operating-system build lock is free.
+pub fn build_wallet_from_canonical_secondary(
+    canonical: &mut RocksDbCanonicalSecondary,
     wallet_path: impl AsRef<Path>,
     options: RocksDbWalletBuildOptions,
-    lease_request: WalletProjectionBuildLeaseRequest,
-) -> Result<RocksDbWalletBuildOutcome, RocksDbWalletError>
-where
-    Source: WalletProjectionReplaySource + ?Sized,
-{
-    let mut default_heartbeat = default_heartbeat_for(lease_request);
-    build_wallet_from_canonical_with_lease_and_heartbeat(
-        canonical_store,
-        wallet_path,
-        options,
-        lease_request,
-        &mut default_heartbeat,
-    )
-}
-
-/// Returns the heartbeat the convenience builds use: at every lease point it
-/// renews to the duration `lease_request` has left now, past the wall clock.
-fn default_heartbeat_for(
-    lease_request: WalletProjectionBuildLeaseRequest,
-) -> impl FnMut(WalletBuildLeaseHeartbeatRequest) -> Result<WalletBuildLeaseHeartbeat, RocksDbWalletError>
-{
-    let lease_duration =
-        lease_duration_from(UnixTimestampMillis::now(), lease_request.expires_at());
-    move |request: WalletBuildLeaseHeartbeatRequest| {
-        Ok(default_build_lease_heartbeat(
-            UnixTimestampMillis::now(),
-            request.lease().expires_at(),
-            lease_duration,
-        ))
-    }
-}
-
-/// Builds and publishes a fresh wallet store with caller-controlled lease heartbeats.
-///
-/// The build reads the wall clock for every lease decision: it acquires the
-/// lease, applies each heartbeat, schedules its progress checks and renewal
-/// retries, and authorizes publication against that one clock. Its lease
-/// duration is the time the requested expiry is ahead of the clock when the
-/// build starts.
-///
-/// The callback runs at every [`WalletBuildLeasePhase`] boundary, and the build
-/// applies the renewal it returns there without a limit. While canonical
-/// replay, SST ingestion, or cold validation runs, the build checks for
-/// recorded progress four times per lease duration. A check that owes a
-/// renewal calls the callback, and the build renews to at most one lease
-/// duration past its previous check, a time before the progress it saw. When
-/// the callback renews each boundary to one lease duration past the wall clock,
-/// as [`build_wallet_from_canonical_with_lease`] does, a build that stops
-/// making progress loses its lease no later than one lease duration after the
-/// later of its last recorded progress and its last phase boundary. A step
-/// that records nothing, such as the flush and cold reopen before validation,
-/// the last drain of each SST writer, or the final canonical fence check, must
-/// finish within about three quarters of a duration.
-///
-/// While a step runs, a callback that returns
-/// [`WalletBuildLeaseHeartbeat::without_renewal`] declines the renewal for
-/// now, and the build asks again for as long as the current lease lasts. Each
-/// next attempt waits half the time left on the lease after the previous one
-/// ends, at least five seconds and at most a quarter of the lease duration, so
-/// attempts continue until the expiry. Recovery just before the expiry is not
-/// guaranteed: the attempts stay at least five seconds apart, so a callback
-/// that becomes able to renew within five seconds of the expiry, or while a
-/// slow attempt is still running, may not be asked again before it. A callback
-/// error stops renewals and fails the build once the running step finishes its
-/// current work, because a step cannot be interrupted. At a phase boundary,
-/// any callback error fails the build at once.
-///
-/// The callback may extend the lease without reopening the wallet primary
-/// while the build owns it. It always runs on the calling thread.
-///
-/// Publication reads the clock after the [`WalletBuildLeasePhase::BeforePromotion`]
-/// heartbeat and the final fence check, once it has read the persisted control
-/// record, immediately before it authorizes the write, and publishes only if
-/// the persisted lease is still active then. That reading is never earlier
-/// than the one taken before the promotion heartbeat plus the time the build
-/// measured since. A pause between that reading and the write itself cannot be
-/// detected by a clock check, so the write can land after the expiry by the
-/// length of such a pause.
-pub fn build_wallet_from_canonical_with_lease_and_heartbeat<Source, Heartbeat>(
-    canonical_store: &Source,
-    wallet_path: impl AsRef<Path>,
-    options: RocksDbWalletBuildOptions,
-    lease_request: WalletProjectionBuildLeaseRequest,
-    heartbeat: &mut Heartbeat,
-) -> Result<RocksDbWalletBuildOutcome, RocksDbWalletError>
-where
-    Source: WalletProjectionReplaySource + ?Sized,
-    Heartbeat: FnMut(
-        WalletBuildLeaseHeartbeatRequest,
-    ) -> Result<WalletBuildLeaseHeartbeat, RocksDbWalletError>,
-{
-    build_wallet_observing_progress(
-        canonical_store,
-        wallet_path,
-        options,
-        lease_request,
-        (
-            heartbeat,
-            &BuildProgress::new(),
-            &SystemLeaseClock::default(),
-        ),
-    )
-}
-
-/// Runs [`build_wallet_from_canonical_with_lease_and_heartbeat`] with the
-/// build's progress counter and lease clock supplied by the caller.
-pub(crate) fn build_wallet_observing_progress<Source, Heartbeat>(
-    canonical_store: &Source,
-    wallet_path: impl AsRef<Path>,
-    options: RocksDbWalletBuildOptions,
-    lease_request: WalletProjectionBuildLeaseRequest,
-    observers: (&mut Heartbeat, &BuildProgress, &dyn LeaseClock),
-) -> Result<RocksDbWalletBuildOutcome, RocksDbWalletError>
-where
-    Source: WalletProjectionReplaySource + ?Sized,
-    Heartbeat: FnMut(
-        WalletBuildLeaseHeartbeatRequest,
-    ) -> Result<WalletBuildLeaseHeartbeat, RocksDbWalletError>,
-{
-    if !matches!(
-        lease_request.pinned_anchor(),
-        WalletProjectionBuildAnchor::CanonicalSource { .. }
-    ) {
-        return Err(
-            RocksDbWalletError::WalletProjectionBuildLeaseCanonicalAnchorMismatch {
-                reason: "a READY build requires a lease pinned to the canonical source",
-            },
-        );
-    }
-    match build_fresh_wallet(
-        canonical_store,
-        wallet_path.as_ref(),
-        options,
-        lease_request,
-        observers,
-    )? {
-        FreshBuildOutcome::Ready(outcome) => Ok(outcome),
-        FreshBuildOutcome::Fenced(_) => Err(RocksDbWalletError::AdmissionChanged {
-            reason: "a canonical-source build published FENCED state",
-        }),
-    }
-}
-
-/// Builds a fresh wallet store that projects one settled canonical prefix.
-///
-/// `fence_height` must be at or below the canonical settled tip. The canonical
-/// store authenticates the prefix through that height from its persisted
-/// settled checkpoints, and the build publishes a FENCED store: complete
-/// through the fence but with no canonical epoch or chain event, so READY,
-/// following, query, and recovery opens refuse it until
-/// [`RocksDbWalletFencedStore::advance_to_ready`] records them. The target
-/// path must not exist.
-///
-/// The build attests the fence against `canonical_store` alone, both before
-/// it starts and before it publishes. A caller that passes a pinned canonical
-/// secondary gets a fence attested by that pinned view, even if the
-/// configured canonical store is replaced while the build runs. Admission
-/// against the current canonical writer belongs to the caller, from the
-/// [`WalletBuildLeasePhase::BeforePromotion`] heartbeat of
-/// [`build_wallet_at_settled_fence_with_lease_and_heartbeat`]. Every later
-/// [`RocksDbWalletFencedStore::open`] attests the fence again against the
-/// canonical store it is given, so a fence the current store does not attest
-/// is refused there.
-pub fn build_wallet_at_settled_fence<Source>(
-    canonical_store: &Source,
-    wallet_path: impl AsRef<Path>,
-    options: RocksDbWalletBuildOptions,
-    fence_height: BlockHeight,
-) -> Result<RocksDbWalletFencedBuildOutcome, RocksDbWalletError>
-where
-    Source: WalletProjectionReplaySource + ?Sized,
-{
-    let fence = authenticate_settled_fence(canonical_store, fence_height)?;
-    let now = UnixTimestampMillis::now();
-    let lease_request = WalletProjectionBuildLeaseRequest::for_settled_fence(
-        default_build_owner(now),
-        fence,
-        UnixTimestampMillis::new(
-            now.value()
-                .saturating_add(DEFAULT_BUILD_LEASE_DURATION_MILLIS),
-        ),
-    );
-    let mut default_heartbeat = default_heartbeat_for(lease_request);
-    build_wallet_at_settled_fence_with_lease_and_heartbeat(
-        canonical_store,
-        wallet_path,
-        options,
-        lease_request,
-        &mut default_heartbeat,
-    )
-}
-
-/// Builds a FENCED wallet store under an explicit lease pinned to a settled fence.
-///
-/// The lease request must come from
-/// [`WalletProjectionBuildLeaseRequest::for_settled_fence`] with a fence that
-/// [`authenticate_settled_fence`] returned for this canonical store. The
-/// build reads the same clock, the heartbeat runs at the same lease points,
-/// renews under the same progress limits, and fails the build the same way as
-/// for [`build_wallet_from_canonical_with_lease_and_heartbeat`]. Before
-/// publication the build checks that the canonical store still attests the
-/// fence, so a canonical tip that advances while the build runs does not stop
-/// it, and a changed settled prefix does. That attestation replays at most two
-/// 4,096-block strides of canonical rows. It records no progress, so no
-/// renewal runs during it, and the publication expiry check is what refuses a
-/// write once the lease has expired during it.
-///
-/// The build and that check attest only the canonical view passed in.
-/// Admission by the current writer belongs to the
-/// [`WalletBuildLeasePhase::BeforePromotion`] heartbeat.
-pub fn build_wallet_at_settled_fence_with_lease_and_heartbeat<Source, Heartbeat>(
-    canonical_store: &Source,
-    wallet_path: impl AsRef<Path>,
-    options: RocksDbWalletBuildOptions,
-    lease_request: WalletProjectionBuildLeaseRequest,
-    heartbeat: &mut Heartbeat,
-) -> Result<RocksDbWalletFencedBuildOutcome, RocksDbWalletError>
-where
-    Source: WalletProjectionReplaySource + ?Sized,
-    Heartbeat: FnMut(
-        WalletBuildLeaseHeartbeatRequest,
-    ) -> Result<WalletBuildLeaseHeartbeat, RocksDbWalletError>,
-{
-    build_wallet_at_settled_fence_observing_progress(
-        canonical_store,
-        wallet_path,
-        options,
-        lease_request,
-        (
-            heartbeat,
-            &BuildProgress::new(),
-            &SystemLeaseClock::default(),
-        ),
-    )
-}
-
-/// Runs [`build_wallet_at_settled_fence_with_lease_and_heartbeat`] with the
-/// build's progress counter and lease clock supplied by the caller.
-pub(crate) fn build_wallet_at_settled_fence_observing_progress<Source, Heartbeat>(
-    canonical_store: &Source,
-    wallet_path: impl AsRef<Path>,
-    options: RocksDbWalletBuildOptions,
-    lease_request: WalletProjectionBuildLeaseRequest,
-    observers: (&mut Heartbeat, &BuildProgress, &dyn LeaseClock),
-) -> Result<RocksDbWalletFencedBuildOutcome, RocksDbWalletError>
-where
-    Source: WalletProjectionReplaySource + ?Sized,
-    Heartbeat: FnMut(
-        WalletBuildLeaseHeartbeatRequest,
-    ) -> Result<WalletBuildLeaseHeartbeat, RocksDbWalletError>,
-{
-    if !matches!(
-        lease_request.pinned_anchor(),
-        WalletProjectionBuildAnchor::SettledFence(_)
-    ) {
-        return Err(
-            RocksDbWalletError::WalletProjectionBuildLeaseCanonicalAnchorMismatch {
-                reason: "a settled-fence build requires a lease pinned to a settled fence",
-            },
-        );
-    }
-    match build_fresh_wallet(
-        canonical_store,
-        wallet_path.as_ref(),
-        options,
-        lease_request,
-        observers,
-    )? {
-        FreshBuildOutcome::Fenced(outcome) => Ok(outcome),
-        FreshBuildOutcome::Ready(_) => Err(RocksDbWalletError::AdmissionChanged {
-            reason: "a settled-fence build published READY state",
-        }),
-    }
-}
-
-/// Returns the canonical store's authenticated settled prefix through `height`.
-///
-/// The fence names the block at `height` and the ordered digest of every
-/// retained block through it. `height` must be at or below the canonical
-/// settled tip.
-pub fn authenticate_settled_fence<Source>(
-    canonical_store: &Source,
-    height: BlockHeight,
-) -> Result<WalletSettledFence, RocksDbWalletError>
-where
-    Source: WalletProjectionReplaySource + ?Sized,
-{
-    validate_canonical_schema(&canonical_store.wallet_projection_ready_evidence())?;
-    let checkpoint = canonical_store
-        .wallet_projection_settled_prefix(height)
+    cancelled: impl Fn() -> bool + Sync,
+) -> Result<RocksDbWalletBuildOutcome, RocksDbWalletError> {
+    let build = prepare_settled_build(canonical, wallet_path.as_ref(), options, &cancelled)?;
+    check_cancelled(&cancelled)?;
+    canonical
+        .try_catch_up_following()
         .map_err(|source| RocksDbWalletError::CanonicalReplay { source })?;
-    Ok(settled_fence_from_checkpoint(checkpoint))
+    build.publish(canonical, &cancelled)
 }
 
-/// Verifies that a canonical store still attests one wallet settled fence.
-///
-/// The canonical store must be on `network`, have settled at least through
-/// the fence, and derive the same block and sequence digest at the fence
-/// height from its persisted settled checkpoints. A canonical tip that
-/// advanced since the fence was recorded passes. A rebuilt or replaced
-/// canonical history fails with [`RocksDbWalletError::SettledFenceMismatch`].
-/// A canonical view that has not settled through the fence yet fails with
-/// [`RocksDbWalletError::SettledFenceNotYetSettled`] and may pass after it
-/// catches up.
-pub fn validate_wallet_settled_fence<Source>(
-    canonical_store: &Source,
-    network: Network,
-    fence: WalletSettledFence,
-) -> Result<(), RocksDbWalletError>
-where
-    Source: WalletProjectionReplaySource + ?Sized,
-{
-    authenticated_settled_checkpoint(canonical_store, network, fence).map(|_| ())
+struct SettledBuild {
+    _lock: WalletBuildLock,
+    validated: ValidatedRocksDbWalletBuild,
+    report: RocksDbWalletBuildReport,
+    checkpoint: CanonicalSequenceCheckpoint,
+    started: Instant,
 }
 
-/// Returns the canonical checkpoint that attests `fence`, or refuses it.
-pub(crate) fn authenticated_settled_checkpoint<Source>(
-    canonical_store: &Source,
-    network: Network,
-    fence: WalletSettledFence,
-) -> Result<CanonicalSequenceCheckpoint, RocksDbWalletError>
-where
-    Source: WalletProjectionReplaySource + ?Sized,
-{
-    if canonical_store.wallet_projection_network() != network {
-        return Err(RocksDbWalletError::NetworkMismatch {
-            expected: network,
-            observed: canonical_store.wallet_projection_network(),
-        });
-    }
-    validate_canonical_schema(&canonical_store.wallet_projection_ready_evidence())?;
-    let checkpoint = match canonical_store.wallet_projection_settled_prefix(fence.through().height)
-    {
-        Ok(checkpoint) => checkpoint,
-        Err(CanonicalStoreError::SettledPrefixUnavailable {
-            first_retained_height,
-            settled_tip_height,
-            ..
-        }) => {
-            // Only a fence below the retained history proves a different
-            // canonical store; a view that has not settled through it may
-            // still catch up.
-            return Err(if fence.through().height < first_retained_height {
-                RocksDbWalletError::SettledFenceMismatch {
-                    fence_height: fence.through().height.value(),
-                }
-            } else {
-                RocksDbWalletError::SettledFenceNotYetSettled {
-                    fence_height: fence.through().height.value(),
-                    canonical_settled_height: settled_tip_height.value(),
-                }
+impl SettledBuild {
+    fn publish(
+        self,
+        canonical: &(impl WalletProjectionReplaySource + ?Sized),
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<RocksDbWalletBuildOutcome, RocksDbWalletError> {
+        check_cancelled(cancelled)?;
+        let started = Instant::now();
+        let ready = canonical.wallet_projection_ready_evidence();
+        let through = self.checkpoint.through();
+        let checkpoint = canonical
+            .wallet_projection_settled_prefix(through.height)
+            .map_err(|source| RocksDbWalletError::CanonicalReplay { source })?;
+        if checkpoint != self.checkpoint {
+            return Err(RocksDbWalletError::CanonicalSourceFenceMismatch {
+                reason: "settled history changed during wallet construction",
             });
         }
-        Err(source) => return Err(RocksDbWalletError::CanonicalReplay { source }),
-    };
-    if settled_fence_from_checkpoint(checkpoint) != fence {
-        return Err(RocksDbWalletError::SettledFenceMismatch {
-            fence_height: fence.through().height.value(),
-        });
-    }
-    Ok(checkpoint)
-}
-
-pub(crate) const fn settled_fence_from_checkpoint(
-    checkpoint: CanonicalSequenceCheckpoint,
-) -> WalletSettledFence {
-    WalletSettledFence::new(checkpoint.through(), checkpoint.sequence_digest())
-}
-
-/// Ready or fenced store published by one fresh build.
-#[allow(
-    clippy::large_enum_variant,
-    reason = "the outcome is moved once from the build to its public wrapper"
-)]
-enum FreshBuildOutcome {
-    Ready(RocksDbWalletBuildOutcome),
-    Fenced(RocksDbWalletFencedBuildOutcome),
-}
-
-/// Canonical fence one fresh build replays through, derived from its lease anchor.
-#[derive(Clone, Copy)]
-enum FreshBuildTarget {
-    /// The source's READY visible fence, published as READY.
-    CanonicalFence(WalletCanonicalSourceIdentity),
-    /// One authenticated settled prefix, published as FENCED.
-    SettledFence(CanonicalSequenceCheckpoint),
-}
-
-impl FreshBuildTarget {
-    fn admit<Source>(
-        canonical_store: &Source,
-        canonical_ready: &CanonicalStoreReadyEvidence,
-        anchor: WalletProjectionBuildAnchor,
-    ) -> Result<Self, RocksDbWalletError>
-    where
-        Source: WalletProjectionReplaySource + ?Sized,
-    {
-        match anchor {
-            WalletProjectionBuildAnchor::CanonicalSource { source, .. } => {
-                if source != canonical_source_identity(canonical_ready) {
-                    return Err(
-                        RocksDbWalletError::WalletProjectionBuildLeaseCanonicalAnchorMismatch {
-                            reason: "requested canonical anchor differs from the source READY fence",
-                        },
-                    );
-                }
-                Ok(Self::CanonicalFence(source))
-            }
-            WalletProjectionBuildAnchor::SettledFence(fence) => authenticated_settled_checkpoint(
-                canonical_store,
-                canonical_store.wallet_projection_network(),
-                fence,
+        let target = canonical_source_identity(&ready);
+        let range =
+            if through == ready.visible_tip {
+                BlockHeightRange::empty_at(through.height)
+            } else {
+                let start = through.height.next().ok_or(
+                    RocksDbWalletError::CanonicalSourceFenceMismatch {
+                        reason: "cold-build tail starts beyond the height domain",
+                    },
+                )?;
+                BlockHeightRange::inclusive(start, ready.visible_tip.height)
+            };
+        let slice = canonical.wallet_projection_slice_source();
+        let tail = if range.start <= range.end {
+            let source =
+                slice
+                    .as_ref()
+                    .ok_or(RocksDbWalletError::CanonicalSourceFenceMismatch {
+                        reason: "cold-build tail requires range replay",
+                    })?;
+            Some(
+                source
+                    .scan_slice(range)
+                    .map_err(|source| RocksDbWalletError::CanonicalReplay { source })?,
             )
-            .map(Self::SettledFence),
-            _ => Err(
-                RocksDbWalletError::WalletProjectionBuildLeaseCanonicalAnchorMismatch {
-                    reason: "unsupported projection build anchor",
-                },
-            ),
-        }
-    }
-
-    fn plan(self) -> WalletProjectionBuildPlan {
-        match self {
-            Self::CanonicalFence(source) => {
-                WalletProjectionBuildPlan::complete_history(source.source_position())
-            }
-            Self::SettledFence(checkpoint) => {
-                WalletProjectionBuildPlan::settled_prefix(settled_fence_from_checkpoint(checkpoint))
-            }
-        }
-    }
-
-    /// Height at and below which the build retains no reorg undo.
-    fn settled_tip(self) -> BlockId {
-        match self {
-            Self::CanonicalFence(source) => source.settled_tip(),
-            Self::SettledFence(checkpoint) => checkpoint.through(),
-        }
-    }
-
-    const fn replay_fence(self) -> ReplayFence {
-        match self {
-            Self::CanonicalFence(_) => ReplayFence::CanonicalReady,
-            Self::SettledFence(checkpoint) => ReplayFence::SettledPrefix(checkpoint),
-        }
-    }
-
-    fn validate_replay(
-        self,
-        prepared: &PreparedWalletProjectionLoad,
-        canonical_ready: &CanonicalStoreReadyEvidence,
-    ) -> Result<(), RocksDbWalletError> {
-        match self {
-            Self::CanonicalFence(_) => validate_canonical_fence(prepared, canonical_ready),
-            Self::SettledFence(checkpoint) => verify_settled_prefix_replay(
-                checkpoint,
-                canonical_ready.first_retained_block,
-                ObservedCanonicalReplaySequence {
-                    first_block: prepared.first_block,
-                    tip: prepared.tip,
-                    block_count: prepared.counters.scanned_block_count,
-                    sequence_digest: prepared.source_sequence_digest,
-                },
-            ),
-        }
-    }
-
-    fn publication(self, prepared: &PreparedWalletProjectionLoad) -> WalletBuildPublication {
-        match self {
-            Self::CanonicalFence(source) => {
-                WalletBuildPublication::Ready(WalletProjectionReadyEvidence {
-                    source_position: source.source_position(),
-                    source_sequence_digest: prepared.source_sequence_digest,
-                    settled_tip: source.settled_tip(),
-                    projection_digest: prepared.projection_digest,
-                    projection_accumulator: prepared.projection_accumulator.clone(),
-                    row_counts: prepared.row_counts,
-                    utxo_summary: prepared.utxo_summary.clone(),
-                })
-            }
-            Self::SettledFence(checkpoint) => {
-                WalletBuildPublication::Fenced(WalletProjectionFencedEvidence {
-                    fence: settled_fence_from_checkpoint(checkpoint),
-                    projection_digest: prepared.projection_digest,
-                    projection_accumulator: prepared.projection_accumulator.clone(),
-                    row_counts: prepared.row_counts,
-                    utxo_summary: prepared.utxo_summary.clone(),
-                })
-            }
-        }
+        } else {
+            None
+        };
+        let mut report = self.report;
+        let (store, undo_bytes) = self.validated.publish_tail(
+            target,
+            (range, tail.into_iter().flatten()),
+            report.max_accounted_reorg_undo_bytes,
+            cancelled,
+        )?;
+        let evidence = store.ready_evidence();
+        report.source_position = evidence.source_position;
+        report.source_sequence_digest = evidence.source_sequence_digest;
+        report.settled_tip = evidence.settled_tip;
+        report.projection_digest = evidence.projection_digest;
+        report.projection_accumulator = evidence.projection_accumulator.clone();
+        report.row_counts = evidence.row_counts;
+        report.utxo_summary = evidence.utxo_summary.clone();
+        report.peak_accounted_reorg_undo_bytes = undo_bytes;
+        report.phase_durations.ready_publication = started.elapsed();
+        report.phase_durations.total = self.started.elapsed();
+        record_build_stage_durations(&report.stage_durations());
+        Ok(RocksDbWalletBuildOutcome { store, report })
     }
 }
 
-#[allow(
-    clippy::too_many_lines,
-    reason = "the build orchestrator keeps phase timing and publication evidence in one order"
-)]
-fn build_fresh_wallet<Source, Heartbeat>(
-    canonical_store: &Source,
+fn prepare_settled_build(
+    canonical: &(impl WalletProjectionReplaySource + ?Sized),
     wallet_path: &Path,
     options: RocksDbWalletBuildOptions,
-    lease_request: WalletProjectionBuildLeaseRequest,
-    (heartbeat, progress, clock): (&mut Heartbeat, &BuildProgress, &dyn LeaseClock),
-) -> Result<FreshBuildOutcome, RocksDbWalletError>
-where
-    Source: WalletProjectionReplaySource + ?Sized,
-    Heartbeat: FnMut(
-        WalletBuildLeaseHeartbeatRequest,
-    ) -> Result<WalletBuildLeaseHeartbeat, RocksDbWalletError>,
-{
-    let now = clock.now();
-    let supervision = BuildSupervision {
-        progress,
-        clock,
-        lease_duration: lease_duration_from(now, lease_request.expires_at()),
-    };
-    let total_started = Instant::now();
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<SettledBuild, RocksDbWalletError> {
+    let started = Instant::now();
     if options.accumulator_hashing_workers.get() > MAX_ACCUMULATOR_HASHING_WORKERS {
         return Err(RocksDbWalletError::AccumulatorHashingWorkersOutOfRange {
             workers: options.accumulator_hashing_workers.get(),
             maximum: MAX_ACCUMULATOR_HASHING_WORKERS,
         });
     }
-    let canonical_ready = canonical_store.wallet_projection_ready_evidence();
-    validate_canonical_schema(&canonical_ready)?;
-    let build_lock = WalletBuildLock::acquire(wallet_path)?;
-    remove_abandoned_build_paths(wallet_path, &build_lock)?;
+    let ready = canonical.wallet_projection_ready_evidence();
+    validate_canonical_schema(&ready)?;
+    check_cancelled(cancelled)?;
+    let checkpoint = ready.sequence_checkpoint;
+    let network = canonical.wallet_projection_network();
+    let lock = WalletBuildLock::acquire(wallet_path)?;
+    remove_abandoned_build_paths(wallet_path, &lock)?;
     let staging = FreshWalletProjectionStaging::create(projection_staging_path(wallet_path))?;
-    let target = FreshBuildTarget::admit(
-        canonical_store,
-        &canonical_ready,
-        lease_request.pinned_anchor(),
-    )?;
-
-    let network = canonical_store.wallet_projection_network();
     let phase_started = Instant::now();
     let build_store = RocksDbWalletBuildStore::create_fresh_with_plan(
         wallet_path,
         network,
-        target.plan(),
+        WalletProjectionBuildPlan::new(checkpoint.through()),
         options.supported_reorg_depth,
         options.resource_budget,
     )?;
-    let mut builder = RocksDbWalletBuilder::create_fresh(build_store, lease_request, now)?;
+    let builder = RocksDbWalletBuilder::create_fresh(build_store)?;
     let store_initialization = phase_started.elapsed();
-    let mut lease_cleanup =
-        FailedWalletBuildLeaseCleanup::new(wallet_path, network, options.resource_budget, now);
-    lease_cleanup.arm(builder.lease(), now);
+    let progress = BuildProgress::new(cancelled);
+    let mut prepared = load_settled_ssts(
+        canonical,
+        &ready,
+        staging.path(),
+        &builder,
+        (options, &progress),
+    )?;
+    if prepared.first_block != ready.first_retained_block {
+        return Err(RocksDbWalletError::CanonicalSourceFenceMismatch {
+            reason: "settled load starts at a different retained block",
+        });
+    }
+    check_cancelled(cancelled)?;
+    let phase_started = Instant::now();
+    builder.ingest_projection_ssts(&mut prepared, &progress)?;
+    let row_load = phase_started.elapsed();
 
-    let build_result = (|| -> Result<FreshBuildOutcome, RocksDbWalletError> {
-        let initialized_heartbeat = heartbeat(WalletBuildLeaseHeartbeatRequest::at_boundary(
-            WalletBuildLeasePhase::Initialized,
-            builder.lease(),
-        ))?;
-        let applied_at = clock.now();
-        let applied = builder.heartbeat(initialized_heartbeat, applied_at);
-        lease_cleanup.arm(builder.lease(), applied_at);
-        applied.map_err(|error| name_expired_phase(error, WalletBuildLeasePhase::Initialized))?;
+    check_cancelled(cancelled)?;
+    let phase_started = Instant::now();
+    let (cold_build, flush_and_cold_reopen_phases) = builder.reopen_for_validation()?;
+    let flush_and_cold_reopen = phase_started.elapsed();
 
-        let column_family_options = builder.column_family_options();
-        let replay_fence = target.replay_fence();
-        let mut prepared = LeaseRenewal::new(
-            supervision,
-            WalletBuildLeasePhase::CanonicalReplayInProgress,
-            &mut *heartbeat,
-            &mut lease_cleanup,
-        )
-        .supervise(
-            builder.lease(),
-            || {
-                write_projection_ssts_from_source(
-                    WalletProjectionLoadConfig {
-                        staging_path: staging.path(),
-                        options: &column_family_options,
-                        network,
-                        first_retained_block: canonical_ready.first_retained_block,
-                        settled_tip: target.settled_tip(),
-                        supported_reorg_depth: options.supported_reorg_depth,
-                        max_outpoint_sort_memory_bytes: options.max_outpoint_sort_memory_bytes,
-                        max_secondary_sort_memory_bytes_per_sorter: options
-                            .max_secondary_sort_memory_bytes_per_sorter,
-                        max_temporary_file_bytes_per_sorter: options
-                            .max_temporary_file_bytes_per_sorter,
-                        sst_target_logical_bytes: options.sst_target_logical_bytes,
-                        max_accounted_reorg_undo_bytes: options.max_accounted_reorg_undo_bytes,
-                        accumulator_hashing_workers: options.accumulator_hashing_workers,
-                        scan_chunk_blocks: DEFAULT_CANONICAL_SCAN_CHUNK_BLOCKS,
-                        progress: Some(progress),
-                        replay_fence: &replay_fence,
-                    },
-                    canonical_store,
-                )
-            },
-            |requested, applied_at| {
-                let outcome = builder.heartbeat(requested, applied_at);
-                AppliedHeartbeat {
-                    lease: builder.lease(),
-                    outcome,
-                }
-            },
-        )?;
-        let replay_heartbeat = heartbeat(WalletBuildLeaseHeartbeatRequest::at_boundary(
-            WalletBuildLeasePhase::CanonicalReplayComplete,
-            builder.lease(),
-        ))?;
-        let applied_at = clock.now();
-        let applied = builder.heartbeat(replay_heartbeat, applied_at);
-        lease_cleanup.arm(builder.lease(), applied_at);
-        applied.map_err(|error| {
-            name_expired_phase(error, WalletBuildLeasePhase::CanonicalReplayComplete)
-        })?;
-        target.validate_replay(&prepared, &canonical_ready)?;
-
-        let publication = target.publication(&prepared);
-        let counters = prepared.counters;
-        let load_durations = prepared.phase_durations;
-        let outpoint_sort = prepared.outpoint_sort_evidence;
-        let address_index_sort = prepared.address_index_sort_evidence;
-        let address_transaction_sort = prepared.address_transaction_sort_evidence;
-        let outpoint_sort_durations = prepared.outpoint_sort_durations;
-        let address_index_sort_durations = prepared.address_index_sort_durations;
-        let address_transaction_sort_durations = prepared.address_transaction_sort_durations;
-        let logical_row_bytes = prepared.logical_row_bytes;
-        let sst_file_bytes = prepared.sst_file_bytes;
-        let sst_file_count = prepared.sst_file_count;
-
-        let phase_started = Instant::now();
-        builder.ingest_projection_ssts_renewing_lease(
-            &mut prepared,
-            Some(progress),
-            LeaseRenewal::new(
-                supervision,
-                WalletBuildLeasePhase::ProjectionRowIngestionInProgress,
-                &mut *heartbeat,
-                &mut lease_cleanup,
-            ),
-        )?;
-        let row_load = phase_started.elapsed();
-        let loaded_heartbeat = heartbeat(WalletBuildLeaseHeartbeatRequest::at_boundary(
-            WalletBuildLeasePhase::ProjectionRowsLoaded,
-            builder.lease(),
-        ))?;
-        let applied_at = clock.now();
-        let applied = builder.heartbeat(loaded_heartbeat, applied_at);
-        lease_cleanup.arm(builder.lease(), applied_at);
-        applied.map_err(|error| {
-            name_expired_phase(error, WalletBuildLeasePhase::ProjectionRowsLoaded)
-        })?;
-
-        let phase_started = Instant::now();
-        let (cold_build, flush_and_cold_reopen_phases) = builder.reopen_for_validation()?;
-        let flush_and_cold_reopen = phase_started.elapsed();
-
-        let phase_started = Instant::now();
-        let mut validated = cold_build.validate_rows_renewing_lease(
-            publication,
-            WalletColdValidationConfig {
-                max_accounted_reorg_undo_bytes: options.max_accounted_reorg_undo_bytes,
-                family_scan_ranges: options.accumulator_hashing_workers,
-                min_rows_per_scan_range: MIN_ROWS_PER_SCAN_RANGE,
-                progress: Some(progress),
-            },
-            LeaseRenewal::new(
-                supervision,
-                WalletBuildLeasePhase::ColdValidationInProgress,
-                &mut *heartbeat,
-                &mut lease_cleanup,
-            ),
-        )?;
-        let cold_validation = phase_started.elapsed();
-        let validation_evidence = validated.validation_evidence();
-        let validated_heartbeat = heartbeat(WalletBuildLeaseHeartbeatRequest::at_boundary(
-            WalletBuildLeasePhase::ColdValidationComplete,
-            validated.lease(),
-        ))?;
-        let applied_at = clock.now();
-        let applied = validated.heartbeat(validated_heartbeat, applied_at);
-        lease_cleanup.arm(validated.lease(), applied_at);
-        applied.map_err(|error| {
-            name_expired_phase(error, WalletBuildLeasePhase::ColdValidationComplete)
-        })?;
-        staging.remove()?;
-
-        let phase_started = Instant::now();
-        let promotion = PublicationClock::start(clock);
-        let promotion_heartbeat = heartbeat(WalletBuildLeaseHeartbeatRequest::at_boundary(
-            WalletBuildLeasePhase::BeforePromotion,
-            validated.lease(),
-        ))?;
-        let applied_at = clock.now();
-        let applied = validated.heartbeat(promotion_heartbeat, applied_at);
-        lease_cleanup.arm(validated.lease(), applied_at);
-        applied
-            .map_err(|error| name_expired_phase(error, WalletBuildLeasePhase::BeforePromotion))?;
-        validate_wallet_projection_pre_promotion_fence(canonical_store, validated.lease())?;
-        let published = validated
-            .publish(|| promotion.now(clock))
-            .map_err(|error| name_expired_phase(error, WalletBuildLeasePhase::BeforePromotion))?;
-        let ready_publication = phase_started.elapsed();
-        let total = total_started.elapsed();
-        let phase_durations = WalletBuildPhaseDurations {
+    let phase_started = Instant::now();
+    let source_position = canonical_source_identity(&ready).source_position();
+    let validated =
+        validate_settled_rows(cold_build, &prepared, source_position, options, &progress)?;
+    let cold_validation = phase_started.elapsed();
+    let report = settled_report(
+        &prepared,
+        validated.validation_evidence(),
+        &WalletBuildPhaseDurations {
             store_initialization,
-            canonical_scan: load_durations.canonical_scan,
-            outpoint_sort: load_durations.outpoint_sort,
-            outpoint_merge: load_durations.outpoint_merge,
-            secondary_row_derivation: load_durations.secondary_row_derivation,
-            secondary_row_derivation_phases: load_durations.secondary_row_derivation_phases,
-            sst_write: load_durations.sst_write,
-            logical_evidence: load_durations.logical_evidence,
             row_load,
             flush_and_cold_reopen,
             flush_and_cold_reopen_phases,
             cold_validation,
-            cold_validation_phases: validation_evidence.phase_durations,
-            ready_publication,
-            total,
-        };
-        record_build_stage_durations(&build_stage_durations(
-            &phase_durations,
-            outpoint_sort_durations.initial_run_spill,
-            address_index_sort_durations.initial_run_spill,
-            address_transaction_sort_durations.initial_run_spill,
-        ));
-        Ok(match published {
-            PublishedWalletBuild::Ready(store) => {
-                FreshBuildOutcome::Ready(RocksDbWalletBuildOutcome {
-                    report: RocksDbWalletBuildReport {
-                        source_position: store.ready_evidence().source_position,
-                        source_sequence_digest: prepared.source_sequence_digest,
-                        settled_tip: store.ready_evidence().settled_tip,
-                        projection_digest: prepared.projection_digest,
-                        projection_accumulator: prepared.projection_accumulator,
-                        row_counts: prepared.row_counts,
-                        utxo_summary: prepared.utxo_summary,
-                        scanned_block_count: counters.scanned_block_count,
-                        scanned_transaction_count: counters.scanned_transaction_count,
-                        staged_output_count: counters.staged_output_count,
-                        staged_spend_count: counters.staged_spend_count,
-                        historical_prevout_read_count: counters.historical_prevout_read_count,
-                        outpoint_sort,
-                        address_index_sort,
-                        address_transaction_sort,
-                        outpoint_sort_durations,
-                        address_index_sort_durations,
-                        address_transaction_sort_durations,
-                        peak_accounted_reorg_undo_bytes: counters.peak_accounted_reorg_undo_bytes,
-                        max_accounted_reorg_undo_bytes: counters.max_accounted_reorg_undo_bytes,
-                        cold_validation_peak_accounted_reorg_undo_bytes: validation_evidence
-                            .peak_accounted_reorg_undo_bytes,
-                        cold_validation_max_accounted_reorg_undo_bytes: validation_evidence
-                            .max_accounted_reorg_undo_bytes,
-                        logical_row_bytes,
-                        sst_file_bytes,
-                        sst_file_count,
-                        cold_validation_random_read_count: validation_evidence.random_read_count,
-                        phase_durations,
-                    },
-                    store,
-                })
-            }
-            PublishedWalletBuild::Fenced(store) => {
-                FreshBuildOutcome::Fenced(RocksDbWalletFencedBuildOutcome {
-                    report: RocksDbWalletFencedBuildReport {
-                        fence: store.fence(),
-                        projection_digest: prepared.projection_digest,
-                        row_counts: prepared.row_counts,
-                        utxo_summary: prepared.utxo_summary,
-                        scanned_block_count: counters.scanned_block_count,
-                        logical_row_bytes,
-                        phase_durations,
-                    },
-                    store,
-                })
-            }
-        })
-    })();
+            ..WalletBuildPhaseDurations::default()
+        },
+        source_position,
+    );
+    staging.remove()?;
+    Ok(SettledBuild {
+        _lock: lock,
+        validated,
+        report,
+        checkpoint,
+        started,
+    })
+}
 
-    match build_result {
-        Ok(outcome) => {
-            lease_cleanup.disarm();
-            Ok(outcome)
-        }
-        Err(build_error) => finish_failed_wallet_build(&mut lease_cleanup, build_error),
+fn validate_settled_rows(
+    cold_build: ColdRocksDbWalletBuild,
+    prepared: &PreparedWalletProjectionLoad,
+    position: WalletProjectionSourcePosition,
+    options: RocksDbWalletBuildOptions,
+    progress: &BuildProgress<'_>,
+) -> Result<ValidatedRocksDbWalletBuild, RocksDbWalletError> {
+    let prefix = WalletProjectionReadyEvidence {
+        source_position: WalletProjectionSourcePosition::new(
+            position.chain_epoch_id,
+            prepared.tip,
+            position.event_sequence,
+        ),
+        source_sequence_digest: prepared.source_sequence_digest,
+        settled_tip: prepared.tip,
+        projection_digest: prepared.projection_digest,
+        projection_accumulator: prepared.projection_accumulator.clone(),
+        row_counts: prepared.row_counts,
+        utxo_summary: prepared.utxo_summary.clone(),
+    };
+    let config = WalletColdValidationConfig {
+        max_accounted_reorg_undo_bytes: options.max_accounted_reorg_undo_bytes,
+        family_scan_ranges: options.accumulator_hashing_workers,
+        min_rows_per_scan_range: MIN_ROWS_PER_SCAN_RANGE,
+        progress: Some(progress),
+    };
+    cold_build.validate_rows(prefix, config)
+}
+
+fn load_settled_ssts(
+    canonical: &(impl WalletProjectionReplaySource + ?Sized),
+    ready: &CanonicalStoreReadyEvidence,
+    staging: &Path,
+    builder: &RocksDbWalletBuilder,
+    (options, progress): (RocksDbWalletBuildOptions, &BuildProgress<'_>),
+) -> Result<PreparedWalletProjectionLoad, RocksDbWalletError> {
+    let checkpoint = ready.sequence_checkpoint;
+    let network = canonical.wallet_projection_network();
+    write_projection_ssts_from_source(
+        WalletProjectionLoadConfig {
+            staging_path: staging,
+            options: &builder.column_family_options(),
+            network,
+            first_retained_block: ready.first_retained_block,
+            settled_tip: checkpoint.through(),
+            supported_reorg_depth: options.supported_reorg_depth,
+            max_outpoint_sort_memory_bytes: options.max_outpoint_sort_memory_bytes,
+            max_secondary_sort_memory_bytes_per_sorter: options
+                .max_secondary_sort_memory_bytes_per_sorter,
+            max_temporary_file_bytes_per_sorter: options.max_temporary_file_bytes_per_sorter,
+            sst_target_logical_bytes: options.sst_target_logical_bytes,
+            max_accounted_reorg_undo_bytes: options.max_accounted_reorg_undo_bytes,
+            accumulator_hashing_workers: options.accumulator_hashing_workers,
+            scan_chunk_blocks: DEFAULT_CANONICAL_SCAN_CHUNK_BLOCKS,
+            progress: Some(progress),
+            replay_fence: &ReplayFence::SettledPrefix(checkpoint),
+        },
+        canonical,
+    )
+}
+
+fn settled_report(
+    prepared: &PreparedWalletProjectionLoad,
+    validation: WalletColdValidationEvidence,
+    phases: &WalletBuildPhaseDurations,
+    source_position: WalletProjectionSourcePosition,
+) -> RocksDbWalletBuildReport {
+    let counters = prepared.counters;
+    let load = prepared.phase_durations;
+    RocksDbWalletBuildReport {
+        source_position,
+        source_sequence_digest: prepared.source_sequence_digest,
+        settled_tip: prepared.tip,
+        projection_digest: prepared.projection_digest,
+        projection_accumulator: prepared.projection_accumulator.clone(),
+        row_counts: prepared.row_counts,
+        utxo_summary: prepared.utxo_summary.clone(),
+        scanned_block_count: counters.scanned_block_count,
+        scanned_transaction_count: counters.scanned_transaction_count,
+        staged_output_count: counters.staged_output_count,
+        staged_spend_count: counters.staged_spend_count,
+        historical_prevout_read_count: counters.historical_prevout_read_count,
+        outpoint_sort: prepared.outpoint_sort_evidence,
+        address_index_sort: prepared.address_index_sort_evidence,
+        address_transaction_sort: prepared.address_transaction_sort_evidence,
+        outpoint_sort_durations: prepared.outpoint_sort_durations,
+        address_index_sort_durations: prepared.address_index_sort_durations,
+        address_transaction_sort_durations: prepared.address_transaction_sort_durations,
+        peak_accounted_reorg_undo_bytes: 0,
+        max_accounted_reorg_undo_bytes: counters.max_accounted_reorg_undo_bytes,
+        cold_validation_peak_accounted_reorg_undo_bytes: validation.peak_accounted_reorg_undo_bytes,
+        cold_validation_max_accounted_reorg_undo_bytes: validation.max_accounted_reorg_undo_bytes,
+        cold_validation_random_read_count: validation.random_read_count,
+        logical_row_bytes: prepared.logical_row_bytes,
+        sst_file_bytes: prepared.sst_file_bytes,
+        sst_file_count: prepared.sst_file_count,
+        phase_durations: WalletBuildPhaseDurations {
+            canonical_scan: load.canonical_scan,
+            outpoint_sort: load.outpoint_sort,
+            outpoint_merge: load.outpoint_merge,
+            secondary_row_derivation: load.secondary_row_derivation,
+            secondary_row_derivation_phases: load.secondary_row_derivation_phases,
+            sst_write: load.sst_write,
+            logical_evidence: load.logical_evidence,
+            cold_validation_phases: validation.phase_durations,
+            ..*phases
+        },
     }
 }
 
-/// Time at which the build authorizes its publication write.
-///
-/// The build takes a reading just before it calls the
-/// [`WalletBuildLeasePhase::BeforePromotion`] heartbeat. The callback can
-/// stall, and the final fence check after it replays canonical rows for a
-/// settled fence, so the publication time is that reading plus everything the
-/// build measured since. The store takes it only after it has read the
-/// persisted control record, so a pause before that read is counted as well.
-///
-/// The elapsed time is the longer of the lease clock's monotonic and wall
-/// measurements. A backward wall-clock step leaves the monotonic measurement
-/// whole, and a host suspend that the monotonic source does not count still
-/// moves the wall clock forward. A wall measurement that went backward counts
-/// as zero, so the publication time is never earlier than the reading before
-/// the promotion heartbeat. Both readings come from the [`LeaseClock`], so the
-/// controlled clocks the tests drive decide the elapsed time.
-struct PublicationClock {
-    wall_at_start: UnixTimestampMillis,
-    monotonic_at_start: Duration,
-}
-
-impl PublicationClock {
-    fn start(clock: &dyn LeaseClock) -> Self {
-        // Monotonic first: a pause between the two readings is then inside
-        // the monotonic measurement even if the wall clock also steps back.
-        let monotonic_at_start = clock.monotonic_reading();
-        Self {
-            wall_at_start: clock.now(),
-            monotonic_at_start,
-        }
+fn check_cancelled(cancelled: &dyn Fn() -> bool) -> Result<(), RocksDbWalletError> {
+    if cancelled() {
+        return Err(RocksDbWalletError::ProjectionBuildCancelled);
     }
-
-    /// Reads `clock` again and returns the publication time it stands for.
-    fn now(&self, clock: &dyn LeaseClock) -> UnixTimestampMillis {
-        let wall_elapsed = clock
-            .now()
-            .value()
-            .saturating_sub(self.wall_at_start.value());
-        let monotonic_elapsed = clock
-            .monotonic_reading()
-            .saturating_sub(self.monotonic_at_start)
-            .as_millis();
-        let elapsed = wall_elapsed.max(u64::try_from(monotonic_elapsed).unwrap_or(u64::MAX));
-        UnixTimestampMillis::new(self.wall_at_start.value().saturating_add(elapsed))
-    }
+    Ok(())
 }
 
 pub(crate) fn canonical_source_identity(
@@ -1770,52 +812,12 @@ pub(crate) fn canonical_source_identity(
     )
 }
 
-fn default_build_owner(now: UnixTimestampMillis) -> WalletProjectionBuildOwner {
-    let mut owner = [0_u8; 16];
-    owner[..8].copy_from_slice(&now.value().to_be_bytes());
-    owner[8..12].copy_from_slice(&std::process::id().to_be_bytes());
-    WalletProjectionBuildOwner::from_bytes(owner)
-}
-
 fn validate_canonical_schema(
     ready: &CanonicalStoreReadyEvidence,
 ) -> Result<(), RocksDbWalletError> {
     if ready.schema_version != zinder_wallet_projection::REQUIRED_CANONICAL_STORE_SCHEMA_VERSION {
         return Err(RocksDbWalletError::CanonicalSourceFenceMismatch {
             reason: "canonical store schema version differs from the wallet projection contract",
-        });
-    }
-    Ok(())
-}
-
-fn validate_canonical_fence(
-    prepared: &PreparedWalletProjectionLoad,
-    ready: &zinder_store::CanonicalStoreReadyEvidence,
-) -> Result<(), RocksDbWalletError> {
-    let expected_sequence_digest =
-        CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
-            ready.sequence_digest_version,
-            ready.visible_block_count,
-            ready.visible_sequence_digest,
-        );
-    if prepared.first_block != ready.first_retained_block {
-        return Err(RocksDbWalletError::CanonicalSourceFenceMismatch {
-            reason: "prepared first block differs from canonical READY",
-        });
-    }
-    if prepared.tip != ready.visible_tip {
-        return Err(RocksDbWalletError::CanonicalSourceFenceMismatch {
-            reason: "prepared tip differs from canonical READY",
-        });
-    }
-    if prepared.counters.scanned_block_count != ready.visible_block_count {
-        return Err(RocksDbWalletError::CanonicalSourceFenceMismatch {
-            reason: "prepared block count differs from canonical READY",
-        });
-    }
-    if prepared.source_sequence_digest != expected_sequence_digest {
-        return Err(RocksDbWalletError::CanonicalSourceFenceMismatch {
-            reason: "prepared sequence digest differs from canonical READY",
         });
     }
     Ok(())
@@ -1844,7 +846,7 @@ fn wallet_sibling_path(wallet_path: &Path, suffix: &str) -> PathBuf {
 ///
 /// The caller holds the path's [`WalletBuildLock`], so no live build owns them.
 /// Once the wallet path exists, its siblings are left to
-/// [`RocksDbWalletBuildStore::discard_unpublished`], which enforces the lease.
+/// [`RocksDbWalletBuildStore::discard_unpublished`], which checks the build lock.
 pub(crate) fn remove_abandoned_build_paths(
     wallet_path: &Path,
     _build_lock: &WalletBuildLock,
@@ -1912,176 +914,6 @@ impl Drop for FreshWalletProjectionStaging {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn default_heartbeat_strictly_extends_an_equal_expiry() {
-        let now = UnixTimestampMillis::new(10);
-        let current_expires_at = UnixTimestampMillis::new(
-            now.value()
-                .saturating_add(DEFAULT_BUILD_LEASE_DURATION_MILLIS),
-        );
-        let expected_expires_at = UnixTimestampMillis::new(current_expires_at.value() + 1);
-
-        assert_eq!(
-            default_build_lease_heartbeat(
-                now,
-                current_expires_at,
-                Duration::from_millis(DEFAULT_BUILD_LEASE_DURATION_MILLIS)
-            ),
-            WalletBuildLeaseHeartbeat::renew(expected_expires_at)
-        );
-    }
-
-    #[test]
-    fn default_heartbeat_renews_to_the_lease_duration_the_build_requested() {
-        let now = UnixTimestampMillis::new(1_000);
-        let current_expires_at = UnixTimestampMillis::new(1_200);
-
-        assert_eq!(
-            default_build_lease_heartbeat(now, current_expires_at, Duration::from_millis(500)),
-            WalletBuildLeaseHeartbeat::renew(UnixTimestampMillis::new(1_500))
-        );
-    }
-
-    #[test]
-    fn the_lease_duration_is_the_time_the_expiry_is_ahead_of_the_build_clock() {
-        let expires_at = UnixTimestampMillis::new(4_000);
-
-        assert_eq!(
-            lease_duration_from(UnixTimestampMillis::new(1_000), expires_at),
-            Duration::from_secs(3)
-        );
-        assert_eq!(
-            lease_duration_from(UnixTimestampMillis::new(9_000), expires_at),
-            Duration::ZERO
-        );
-    }
-
-    #[test]
-    fn expiry_error_names_the_work_that_runs_up_to_each_lease_point() {
-        let phases = [
-            WalletBuildLeasePhase::Initialized,
-            WalletBuildLeasePhase::CanonicalReplayInProgress,
-            WalletBuildLeasePhase::CanonicalReplayComplete,
-            WalletBuildLeasePhase::ProjectionRowIngestionInProgress,
-            WalletBuildLeasePhase::ProjectionRowsLoaded,
-            WalletBuildLeasePhase::ColdValidationInProgress,
-            WalletBuildLeasePhase::ColdValidationComplete,
-            WalletBuildLeasePhase::BeforePromotion,
-        ];
-
-        assert_eq!(
-            phases.map(WalletBuildLeasePhase::running_phase),
-            [
-                "store initialization",
-                "canonical replay and projection staging",
-                "canonical replay and projection staging",
-                "projection row ingestion",
-                "projection row ingestion",
-                "flush, cold reopen, and row validation",
-                "flush, cold reopen, and row validation",
-                "publication",
-            ]
-        );
-        assert_eq!(
-            phases.map(WalletBuildLeasePhase::is_in_progress),
-            [false, true, false, true, false, true, false, false]
-        );
-    }
-
-    /// Clock whose wall and monotonic readings a test sets apart.
-    struct SplitClock {
-        readings: parking_lot::Mutex<(UnixTimestampMillis, Duration)>,
-    }
-
-    impl SplitClock {
-        fn set(&self, wall: u64, monotonic: Duration) {
-            *self.readings.lock() = (UnixTimestampMillis::new(wall), monotonic);
-        }
-    }
-
-    impl LeaseClock for SplitClock {
-        fn now(&self) -> UnixTimestampMillis {
-            self.readings.lock().0
-        }
-
-        fn monotonic_reading(&self) -> Duration {
-            self.readings.lock().1
-        }
-
-        fn begin_step(&self) {}
-
-        fn end_step(&self) {}
-
-        fn wait_for_check(&self, _interval: Duration) -> bool {
-            false
-        }
-    }
-
-    #[test]
-    fn publication_time_adds_the_longer_of_the_wall_and_monotonic_elapsed_time() {
-        let clock = SplitClock {
-            readings: parking_lot::Mutex::new((
-                UnixTimestampMillis::new(10_000),
-                Duration::from_secs(100),
-            )),
-        };
-        let publication = PublicationClock::start(&clock);
-
-        // The wall clock steps back nine seconds while five pass.
-        clock.set(1_000, Duration::from_secs(105));
-        assert_eq!(publication.now(&clock), UnixTimestampMillis::new(15_000));
-
-        // A host suspend moves the wall clock a minute past the start while
-        // the monotonic source counts only six seconds.
-        clock.set(70_000, Duration::from_secs(106));
-        assert_eq!(publication.now(&clock), UnixTimestampMillis::new(70_000));
-    }
-
-    /// Clock that pauses for seventy seconds after its first reading while
-    /// the wall clock steps back by the same amount.
-    struct PausesAfterFirstReading {
-        read_once: parking_lot::Mutex<bool>,
-    }
-
-    impl PausesAfterFirstReading {
-        fn paused(&self) -> bool {
-            std::mem::replace(&mut *self.read_once.lock(), true)
-        }
-    }
-
-    impl LeaseClock for PausesAfterFirstReading {
-        fn now(&self) -> UnixTimestampMillis {
-            self.paused();
-            UnixTimestampMillis::new(10_000)
-        }
-
-        fn monotonic_reading(&self) -> Duration {
-            if self.paused() {
-                Duration::from_secs(170)
-            } else {
-                Duration::from_secs(100)
-            }
-        }
-
-        fn begin_step(&self) {}
-
-        fn end_step(&self) {}
-
-        fn wait_for_check(&self, _interval: Duration) -> bool {
-            false
-        }
-    }
-
-    #[test]
-    fn publication_time_counts_a_pause_between_the_two_starting_readings() {
-        let clock = PausesAfterFirstReading {
-            read_once: parking_lot::Mutex::new(false),
-        };
-        let publication = PublicationClock::start(&clock);
-
-        assert_eq!(publication.now(&clock), UnixTimestampMillis::new(80_000));
-    }
 
     #[test]
     fn automatic_accumulator_hashing_follows_the_cpu_count_up_to_four() {
