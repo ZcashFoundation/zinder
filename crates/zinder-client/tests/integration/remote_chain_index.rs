@@ -2206,6 +2206,7 @@ impl UnspentStreamFailure {
                         output_index: 0,
                     }),
                     script_pub_key: vec![0x51],
+                    tx_index_in_block: None,
                 })),
             }
         };

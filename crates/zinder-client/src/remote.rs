@@ -2576,14 +2576,17 @@ fn transparent_unspent_output_stream_item(
                 "transparent_unspent_output.block_hash",
                 &output_message.block_hash,
             )?;
-            let output = TransparentUnspentOutput::new(
-                TransparentAddressScriptHash::from_bytes(address_script_hash_bytes),
-                output_message.script_pub_key,
-                TransparentOutPoint::new(transaction_id, outpoint_message.output_index),
-                output_message.value_zat,
-                BlockHeight::new(output_message.block_height),
-                block_hash,
-            );
+            let output = TransparentUnspentOutput {
+                tx_index_in_block: output_message.tx_index_in_block,
+                ..TransparentUnspentOutput::new(
+                    TransparentAddressScriptHash::from_bytes(address_script_hash_bytes),
+                    output_message.script_pub_key,
+                    TransparentOutPoint::new(transaction_id, outpoint_message.output_index),
+                    output_message.value_zat,
+                    BlockHeight::new(output_message.block_height),
+                    block_hash,
+                )
+            };
             Ok(Some(TransparentUnspentOutputChunk {
                 chain_epoch,
                 output,

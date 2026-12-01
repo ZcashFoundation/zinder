@@ -133,6 +133,7 @@ fn attach_transparent_output(
         value_zat: zatoshis,
         block_height: block.height,
         block_hash: block.hash,
+        tx_index_in_block: None,
     };
     chain
         .with_transaction_rows(rows)

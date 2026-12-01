@@ -1578,6 +1578,12 @@ pub struct TransparentUnspentOutput {
     /// Reference: Zcash protocol spec term `\rpcByteOrder`.
     #[prost(string, tag = "6")]
     pub block_hash: ::prost::alloc::string::String,
+    /// Position of the creating transaction inside its block. A coinbase
+    /// output has position 0. Set by servers that advertise
+    /// `wallet.address.transparent_unspent_output_tx_index_v1`, from contract
+    /// revision 18; absent from earlier servers, so absence is not position 0.
+    #[prost(uint32, optional, tag = "7")]
+    pub tx_index_in_block: ::core::option::Option<u32>,
 }
 /// One message in the \[`TransparentAddressUnspentOutputs`\] server stream.
 ///

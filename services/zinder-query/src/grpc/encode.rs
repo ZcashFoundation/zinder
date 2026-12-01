@@ -289,6 +289,7 @@ pub(super) fn build_transparent_unspent_output_message(
                 value_zat: output.value_zat,
                 block_height: output.block_height.value(),
                 block_hash: encode_rpc_block_hash_hex(output.block_hash),
+                tx_index_in_block: output.tx_index_in_block,
             },
         )),
     }

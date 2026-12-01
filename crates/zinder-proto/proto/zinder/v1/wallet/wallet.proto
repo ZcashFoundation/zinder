@@ -1401,6 +1401,12 @@ message TransparentUnspentOutput {
   // of the block that mined the creating transaction.
   // Reference: Zcash protocol spec term `\rpcByteOrder`.
   string block_hash = 6;
+
+  // Position of the creating transaction inside its block. A coinbase
+  // output has position 0. Set by servers that advertise
+  // `wallet.address.transparent_unspent_output_tx_index_v1`, from contract
+  // revision 18; absent from earlier servers, so absence is not position 0.
+  optional uint32 tx_index_in_block = 7;
 }
 
 // One message in the [`TransparentAddressUnspentOutputs`] server stream.
