@@ -19,15 +19,16 @@ use zinder_core::{
     CanonicalBlockFactsSequenceDigestVersion, CompactBlockArtifact, Network,
     decode_canonical_block_replay,
 };
-use zinder_store::{
-    ByteRange, CURRENT_ARTIFACT_SCHEMA_VERSION, HeightOrder, RawBlockCodec, RawBlockRowIndexSlice,
+use zinder_segments::{
+    BlockSupplementRecord, ByteRange, HeightOrder, RawBlockCodec, RawBlockRowIndexSlice,
     RawBlockSegmentHeader, RawBlockSegmentIdentity, SettledRawBlockSegmentIndex,
     SettledShieldedSegmentIndex, SettledSupplementSegmentIndex, ShieldedFetchedSlab,
-    ShieldedIndexSlice, ShieldedProjectionSelection, ShieldedSegmentHeader,
+    ShieldedIndexSlice, ShieldedProjectionSelection, ShieldedRangePlan, ShieldedSegmentHeader,
     ShieldedSegmentIdentity, SupplementRowIndexSlice, SupplementSegmentHeader,
-    SupplementSegmentIdentity, decode_compact_block_artifact, reconstruct_canonical_block_facts,
+    SupplementSegmentIdentity, reconstruct_canonical_block_facts,
     reconstruct_compact_block_artifact,
 };
+use zinder_store::{CURRENT_ARTIFACT_SCHEMA_VERSION, decode_compact_block_artifact};
 
 use crate::error::BenchError;
 
@@ -892,7 +893,6 @@ async fn read_one_shielded_range_slice(
         end_block: BlockId::new(desc.end_height, end_hash),
         sha256: desc.segment_sha256,
         index_sha256: desc.index_sha256,
-        fs_verity_sha256: None,
     };
 
     let header =
@@ -909,7 +909,6 @@ async fn read_one_shielded_range_slice(
         &idx_bytes,
         &expected,
         desc.segment_byte_len,
-        false,
     )
     .map_err(|err| candidate_error(format!("shielded index decode: {err}")))?;
 
@@ -936,7 +935,7 @@ fn decode_shielded_plan_steps(
     store: &dyn SegmentBlobStore,
     desc: &SegmentRowDescriptor,
     index: &SettledShieldedSegmentIndex,
-    plan: &zinder_store::ShieldedRangePlan,
+    plan: &ShieldedRangePlan,
 ) -> Result<(Vec<Vec<u8>>, u64), BenchError> {
     let mut fetched_bytes = 0_u64;
     let verified_buf = match plan.needed_index_byte_range() {
@@ -1567,7 +1566,7 @@ fn verify_segment_blob(
 
 fn verify_settled_span_blocks(
     compact_blocks: &[Vec<u8>],
-    supplement_records: &[zinder_store::BlockSupplementRecord],
+    supplement_records: &[BlockSupplementRecord],
     headers: &[BlockHeaderArtifact],
     raw_digests: Option<&[[u8; 32]]>,
     cursor: &mut ValidationCursor,
@@ -1663,7 +1662,6 @@ fn decode_shielded_segment(
         end_block,
         sha256: desc.segment_sha256,
         index_sha256: desc.index_sha256,
-        fs_verity_sha256: None,
     };
     let header =
         ShieldedSegmentHeader::decode(&desc.header_bytes, &expected, desc.segment_byte_len)
@@ -1677,7 +1675,6 @@ fn decode_shielded_segment(
         &idx_bytes,
         &expected,
         desc.segment_byte_len,
-        false,
     )
     .map_err(|err| candidate_error(format!("shielded index validation: {err}")))?;
 
@@ -1699,7 +1696,7 @@ fn decode_supplement_segment(
     network: Network,
     desc: &SegmentRowDescriptor,
     end_block: BlockId,
-) -> Result<Vec<zinder_store::BlockSupplementRecord>, BenchError> {
+) -> Result<Vec<BlockSupplementRecord>, BenchError> {
     let expected = SupplementSegmentIdentity {
         network,
         artifact_schema_version: desc.artifact_schema_version,
@@ -1707,7 +1704,6 @@ fn decode_supplement_segment(
         end_block,
         sha256: desc.segment_sha256,
         index_sha256: desc.index_sha256,
-        fs_verity_sha256: None,
     };
     let header =
         SupplementSegmentHeader::decode(&desc.header_bytes, &expected, desc.segment_byte_len)
@@ -1721,7 +1717,6 @@ fn decode_supplement_segment(
         &idx_bytes,
         &expected,
         desc.segment_byte_len,
-        false,
     )
     .map_err(|err| candidate_error(format!("supplement index validation: {err}")))?;
 
@@ -1765,7 +1760,6 @@ async fn verify_raw_block_segment(
         end_block,
         sha256: desc.segment_sha256,
         index_sha256: desc.index_sha256,
-        fs_verity_sha256: None,
     };
     let header =
         RawBlockSegmentHeader::decode(&desc.header_bytes, &raw_identity, desc.segment_byte_len)
@@ -1779,7 +1773,6 @@ async fn verify_raw_block_segment(
         &idx_bytes,
         &raw_identity,
         desc.segment_byte_len,
-        false,
     )
     .map_err(|err| candidate_error(format!("raw block index decode: {err}")))?;
     raw_block_digests(verifier.store, &desc, &index, end_block)

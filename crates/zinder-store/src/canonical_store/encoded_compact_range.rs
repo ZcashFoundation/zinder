@@ -10,8 +10,8 @@ use zinder_proto::compat::lightwalletd::{EncodedBlock, EncodedBlockBatcher, Enco
 use crate::{
     ArtifactFamily, HeightOrder,
     settled_shielded_segment::{
-        ShieldedPlanExecution, ShieldedProjectionSelection, ShieldedRangeByteBudget,
-        ShieldedReadScratch, project_shielded_block_wire_with_scratch,
+        BoundedShieldedRangePlan, ShieldedPlanExecution, ShieldedProjectionSelection,
+        ShieldedRangeByteBudget, ShieldedReadScratch, project_shielded_block_wire_with_scratch,
         synthesize_empty_nullifier_payload,
     },
     settled_supplement_segment::{
@@ -428,7 +428,7 @@ fn read_settled_segment_step(
 fn open_needed_supplement_for_span(
     ctx: SegmentStoreContext<'_>,
     entry: &SettledSegmentIndexEntry,
-    bounded: &crate::BoundedShieldedRangePlan,
+    bounded: &BoundedShieldedRangePlan,
 ) -> Result<Option<std::sync::Arc<crate::SettledSupplementSegmentReader>>, CanonicalStoreError> {
     let Some(sup) = open_supplement_segment_reader(ctx, entry)? else {
         return Ok(None);
@@ -446,7 +446,7 @@ fn open_needed_supplement_for_span(
 
 fn emit_settled_shielded_step(
     reader: &crate::SettledShieldedSegmentReader,
-    bounded: &crate::BoundedShieldedRangePlan,
+    bounded: &BoundedShieldedRangePlan,
     params: SegmentStepParams<'_>,
     acc: &mut RangeAccumulator<'_>,
 ) -> Result<(), CanonicalStoreError> {
@@ -479,7 +479,7 @@ fn emit_settled_shielded_step(
 fn emit_settled_spliced_step(
     reader: &crate::SettledShieldedSegmentReader,
     sup: &crate::SettledSupplementSegmentReader,
-    bounded: &crate::BoundedShieldedRangePlan,
+    bounded: &BoundedShieldedRangePlan,
     params: SegmentStepParams<'_>,
     acc: &mut RangeAccumulator<'_>,
 ) -> Result<(), CanonicalStoreError> {
@@ -514,7 +514,7 @@ fn emit_settled_spliced_step(
 
 fn read_segment_boundary_links(
     reader: &crate::SettledShieldedSegmentReader,
-    bounded: &crate::BoundedShieldedRangePlan,
+    bounded: &BoundedShieldedRangePlan,
     order: HeightOrder,
 ) -> Result<(EncodedCompactBlockLink, EncodedCompactBlockLink), CanonicalStoreError> {
     let low_link = link_from_pair(

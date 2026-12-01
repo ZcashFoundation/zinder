@@ -29,8 +29,7 @@ use zinder_source::SourceError;
 use zinder_store::{
     ArtifactFamily, ChainEventEnvelope, ChainEventStreamFamily, ChainEventStreamResume,
     CompactBlockSpliceSelection, DEFAULT_MAX_CHAIN_EVENT_HISTORY_EVENTS, EncodedCompactBlockRange,
-    EncodedCompactBlockRangeRequest, EventStreamStartPosition, HeightOrder, StoreError,
-    StreamCursorTokenV1,
+    EncodedCompactBlockRangeRequest, EventStreamStartPosition, HeightOrder, StreamCursorTokenV1,
 };
 
 mod broadcast_byte_budget;
@@ -872,7 +871,6 @@ fn query_error_class(error: Option<&QueryError>) -> &'static str {
         Some(QueryError::BlockingTaskFailed { .. }) => "blocking_task_failed",
         Some(QueryError::ArtifactCorrupt { .. }) => "artifact_corrupt",
         Some(QueryError::BlockNotInBestChain) => "block_not_in_best_chain",
-        Some(QueryError::Store(_)) => "store",
         Some(QueryError::WalletProjectionRead { .. }) => "wallet_projection_read",
         Some(QueryError::CanonicalStore(_)) => "canonical_store",
         Some(QueryError::WalletStore(_)) => "wallet_store",
@@ -1565,10 +1563,6 @@ pub enum QueryError {
         reason: String,
     },
 
-    /// Canonical read API returned a storage error.
-    #[error(transparent)]
-    Store(#[from] StoreError),
-
     /// Typed wallet-projection backend returned a storage failure.
     #[error("wallet projection read failed: {source}")]
     WalletProjectionRead {
@@ -1659,10 +1653,6 @@ impl QueryError {
 impl zinder_proto::BoundaryError for QueryError {
     /// Maps each [`QueryError`] variant to its stable
     /// [`ErrorReason`](zinder_proto::v1::ops::ErrorReason).
-    ///
-    /// `Store` failures route through `StoreError::error_reason` at the gRPC
-    /// adapter and never reach this match in practice; the arm keeps the match
-    /// total and fails closed as storage-unavailable.
     fn error_reason(&self) -> zinder_proto::v1::ops::ErrorReason {
         use zinder_proto::v1::ops::ErrorReason;
         match self {
@@ -1714,10 +1704,9 @@ impl zinder_proto::BoundaryError for QueryError {
             }
             Self::Node(SourceError::NodeRateLimited { .. }) => ErrorReason::NodeRateLimited,
             Self::Node(_) => ErrorReason::NodeUnavailable,
-            Self::Store(_)
-            | Self::WalletProjectionRead { .. }
-            | Self::CanonicalStore(_)
-            | Self::WalletStore(_) => ErrorReason::StorageUnavailable,
+            Self::WalletProjectionRead { .. } | Self::CanonicalStore(_) | Self::WalletStore(_) => {
+                ErrorReason::StorageUnavailable
+            }
         }
     }
 }
@@ -1864,7 +1853,6 @@ mod error_reason_tests {
             QueryError::BlockingTaskFailed {
                 reason: "probe".to_owned(),
             },
-            QueryError::Store(StoreError::InvalidChainEpochArtifacts { reason: "probe" }),
             QueryError::WalletProjectionRead {
                 source: Box::new(std::io::Error::other("probe")),
             },

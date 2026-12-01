@@ -53,15 +53,7 @@ impl ArtifactFamily {
 
 /// Opaque storage-key bytes included in diagnostic storage errors.
 #[derive(Clone, Eq, Hash, PartialEq)]
-pub struct StorageKey(Vec<u8>);
-
-impl StorageKey {
-    /// Returns the encoded storage-key bytes.
-    #[must_use]
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.0
-    }
-}
+pub(crate) struct StorageKey(Vec<u8>);
 
 impl fmt::Debug for StorageKey {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -81,10 +73,12 @@ impl From<StoreKey> for StorageKey {
     }
 }
 
-/// Error returned by the storage-envelope codecs.
+/// Error returned by the crate-internal storage-envelope codecs.
+///
+/// Callers convert it into a [`crate::CanonicalStoreError`] before it leaves
+/// the crate.
 #[derive(Debug, Error)]
-#[non_exhaustive]
-pub enum StoreError {
+pub(crate) enum StoreError {
     /// Commit value failed domain validation before a durable write.
     #[error("invalid chain epoch artifacts: {reason}")]
     InvalidChainEpochArtifacts {

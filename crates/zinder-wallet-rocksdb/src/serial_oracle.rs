@@ -1,4 +1,5 @@
-//! Deterministic serial correctness oracle for wallet projection builders.
+//! Deterministic serial correctness oracle that wallet projection builder
+//! tests compare their rows, balances, and digests against.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -6,10 +7,10 @@ use zinder_core::{
     BlockHash, BlockHeight, BlockId, CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
     CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestBuilder,
     CanonicalBlockFactsSequenceDigestVersion, Network, TransparentAddressScriptHash,
-    TransparentOutPoint, TransparentUtxoSetCommitment,
+    TransparentOutPoint, TransparentUtxoSetCommitment, wire::UtxoSetCommitmentElement,
 };
 
-use crate::{
+use zinder_wallet_projection::{
     StoredWalletUnspentOutput, WalletAddressTransaction, WalletAddressTransactionKey,
     WalletAddressUnspentOutputKey, WalletBlockHash, WalletOutpointKey, WalletProjectionAccumulator,
     WalletProjectionContractError, WalletProjectionDigest, WalletProjectionDigestBuilder,
@@ -23,7 +24,7 @@ use crate::{
 /// Bulk `RocksDB` and Postgres builders can compare their logical rows, balances,
 /// UTXO aggregate, and projection digest against this model on bounded fixtures.
 #[derive(Clone, Debug)]
-pub struct WalletProjectionSerialOracle {
+pub(crate) struct WalletProjectionSerialOracle {
     network: Network,
     last_projected_block: Option<BlockId>,
     source_sequence_digest: CanonicalBlockFactsSequenceDigest,
@@ -42,13 +43,13 @@ pub struct WalletProjectionSerialOracle {
 impl WalletProjectionSerialOracle {
     /// Starts an empty complete-history oracle for `network`.
     #[must_use]
-    pub fn new(network: Network) -> Self {
+    pub(crate) fn new(network: Network) -> Self {
         Self::with_supported_reorg_depth(network, 0)
     }
 
     /// Starts an oracle that retains exact inverse deltas for a bounded tip window.
     #[must_use]
-    pub fn with_supported_reorg_depth(network: Network, supported_reorg_depth: u32) -> Self {
+    pub(crate) fn with_supported_reorg_depth(network: Network, supported_reorg_depth: u32) -> Self {
         Self {
             network,
             last_projected_block: None,
@@ -70,7 +71,7 @@ impl WalletProjectionSerialOracle {
     }
 
     /// Applies one contiguous canonical block atomically and returns its undo record.
-    pub fn apply_block(
+    pub(crate) fn apply_block(
         &mut self,
         facts: &CanonicalBlockFacts,
     ) -> Result<WalletReorgUndo, WalletProjectionContractError> {
@@ -82,19 +83,13 @@ impl WalletProjectionSerialOracle {
 
     /// Returns the last projected block, or `None` before height one is applied.
     #[must_use]
-    pub const fn last_projected_block(&self) -> Option<BlockId> {
+    pub(crate) const fn last_projected_block(&self) -> Option<BlockId> {
         self.last_projected_block
-    }
-
-    /// Returns the exact ordered source digest through the current tip.
-    #[must_use]
-    pub const fn source_sequence_digest(&self) -> CanonicalBlockFactsSequenceDigest {
-        self.source_sequence_digest
     }
 
     /// Finds one currently unspent output.
     #[must_use]
-    pub fn find_unspent_output(
+    pub(crate) fn find_unspent_output(
         &self,
         outpoint: TransparentOutPoint,
     ) -> Option<&WalletUnspentOutput> {
@@ -103,13 +98,16 @@ impl WalletProjectionSerialOracle {
 
     /// Finds one historical spent output.
     #[must_use]
-    pub fn find_spent_output(&self, outpoint: TransparentOutPoint) -> Option<&WalletSpentOutput> {
+    pub(crate) fn find_spent_output(
+        &self,
+        outpoint: TransparentOutPoint,
+    ) -> Option<&WalletSpentOutput> {
         self.spent_outputs.get(&WalletOutpointKey::new(outpoint))
     }
 
     /// Returns one address's current balance, with absent rows represented as zero.
     #[must_use]
-    pub fn address_balance(&self, address_script_hash: TransparentAddressScriptHash) -> u64 {
+    pub(crate) fn address_balance(&self, address_script_hash: TransparentAddressScriptHash) -> u64 {
         self.balance_by_address
             .get(&address_script_hash.as_bytes())
             .copied()
@@ -118,23 +116,25 @@ impl WalletProjectionSerialOracle {
 
     /// Returns one projected canonical block hash by height.
     #[must_use]
-    pub fn find_block_hash(&self, height: BlockHeight) -> Option<BlockHash> {
+    pub(crate) fn find_block_hash(&self, height: BlockHeight) -> Option<BlockHash> {
         self.block_hashes.get(&height).copied()
     }
 
     /// Iterates address transactions in exact durable key order.
-    pub fn address_transactions(&self) -> impl ExactSizeIterator<Item = &WalletAddressTransaction> {
+    pub(crate) fn address_transactions(
+        &self,
+    ) -> impl ExactSizeIterator<Item = &WalletAddressTransaction> {
         self.address_transactions.values()
     }
 
     /// Iterates retained undo rows in ascending block-height order.
-    pub fn reorg_undo(&self) -> impl ExactSizeIterator<Item = &WalletReorgUndo> {
+    pub(crate) fn reorg_undo(&self) -> impl ExactSizeIterator<Item = &WalletReorgUndo> {
         self.reorg_undo.values()
     }
 
     /// Returns the logical row counts represented by this reference model.
     #[must_use]
-    pub fn row_counts(&self) -> WalletProjectionFamilyRowCounts {
+    pub(crate) fn row_counts(&self) -> WalletProjectionFamilyRowCounts {
         WalletProjectionFamilyRowCounts {
             transparent_unspent_output_count: count_rows(self.unspent_outputs.len()),
             transparent_unspent_output_by_address_count: count_rows(self.unspent_outputs.len()),
@@ -148,7 +148,7 @@ impl WalletProjectionSerialOracle {
 
     /// Returns the complete current UTXO aggregate.
     #[must_use]
-    pub fn utxo_summary(&self) -> WalletUtxoSetSummary {
+    pub(crate) fn utxo_summary(&self) -> WalletUtxoSetSummary {
         WalletUtxoSetSummary {
             utxo_count: self.utxo_count,
             total_value_zat: self.total_utxo_value_zat,
@@ -157,7 +157,7 @@ impl WalletProjectionSerialOracle {
     }
 
     /// Rebuilds the full row accumulator from every logical wallet row.
-    pub fn projection_accumulator(
+    pub(crate) fn projection_accumulator(
         &self,
     ) -> Result<WalletProjectionAccumulator, WalletProjectionContractError> {
         let (accumulator, _digest) = self.projection_builder()?.finish_with_accumulator();
@@ -165,7 +165,7 @@ impl WalletProjectionSerialOracle {
     }
 
     /// Derives the display digest from the same full accumulator contract.
-    pub fn projection_digest(
+    pub(crate) fn projection_digest(
         &self,
     ) -> Result<WalletProjectionDigest, WalletProjectionContractError> {
         Ok(self.projection_builder()?.finish())
@@ -402,7 +402,7 @@ impl WalletProjectionSerialOracle {
             .checked_add(output.value_zat)
             .ok_or(WalletProjectionContractError::UtxoValueOverflow)?;
         self.utxo_commitment
-            .insert(&output.commitment_element(self.network));
+            .insert(&commitment_element(output, self.network));
         Ok(())
     }
 
@@ -432,8 +432,21 @@ impl WalletProjectionSerialOracle {
             .checked_sub(output.value_zat)
             .ok_or(WalletProjectionContractError::UtxoValueUnderflow)?;
         self.utxo_commitment
-            .subtract(&output.commitment_element(self.network));
+            .subtract(&commitment_element(output, self.network));
         Ok(())
+    }
+}
+
+fn commitment_element(
+    output: &WalletUnspentOutput,
+    network: Network,
+) -> UtxoSetCommitmentElement<'_> {
+    UtxoSetCommitmentElement {
+        network_id: network.id(),
+        outpoint: output.outpoint,
+        value_zat: output.value_zat,
+        script_pub_key: &output.script_pub_key,
+        block_height: output.created_at.block.height,
     }
 }
 

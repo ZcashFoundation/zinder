@@ -2664,7 +2664,7 @@ fn seal_page_release_segment(
     )
     .with_segment_blocks(PAGE_RELEASE_BLOCKS)
     .with_supplement_options(SettledSupplementSegmentWriteOptions {
-        codec: crate::SupplementCompressionCodec::None,
+        codec: crate::settled_supplement_segment::SupplementCompressionCodec::None,
         chunk_blocks: 16,
     })
     .with_raw_block_codec(RawBlockCodec::None);
@@ -2780,7 +2780,7 @@ fn portable_cold_admission_discards_verified_payload_but_keeps_indexes_when_cons
     )
     .with_segment_blocks(BLOCKS)
     .with_supplement_options(SettledSupplementSegmentWriteOptions {
-        codec: crate::SupplementCompressionCodec::None,
+        codec: crate::settled_supplement_segment::SupplementCompressionCodec::None,
         ..SettledSupplementSegmentWriteOptions::default()
     })
     .with_raw_block_codec(RawBlockCodec::None);

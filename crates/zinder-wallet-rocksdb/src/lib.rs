@@ -15,6 +15,8 @@ mod build_progress;
 mod error;
 mod projection_load;
 mod secondary;
+#[cfg(test)]
+mod serial_oracle;
 mod store;
 mod transition;
 

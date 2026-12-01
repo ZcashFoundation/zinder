@@ -16,8 +16,19 @@ use std::{io, ops::Deref, path::Path};
 use thiserror::Error;
 use zinder_core::{BlockHeight, BlockId, Network};
 
+#[cfg(test)]
+pub(crate) use zinder_segments::supplement::SETTLED_SUPPLEMENT_SEGMENT_MAGIC;
+pub use zinder_segments::supplement::CompactBlockSpliceSelection;
 pub(crate) use zinder_segments::supplement::{
-    BlockEnvelopeIdentity, encode_block_record, exact_zip317_logical_actions_from_outputs,
+    BlockEnvelopeIdentity, BlockSupplementRecord, CanonicalBlockSupplement,
+    CanonicalTransactionSupplement, CompactTransparentSupplementTx,
+    DEFAULT_SETTLED_SUPPLEMENT_SEGMENT_MAX_BYTES, ExplicitTransparentFacts,
+    SETTLED_SUPPLEMENT_DEFAULT_CHUNK_BLOCKS, SETTLED_SUPPLEMENT_MAX_CHUNK_BLOCKS,
+    SETTLED_SUPPLEMENT_SEGMENT_MAX_BLOCK_BYTES, SupplementChunkReadStep,
+    SupplementCompressionCodec, SupplementRangePlan, SupplementRowIndexSlice,
+    SupplementShieldedAnchors, SupplementSpliceChunkStep, SupplementSplicePlan,
+    SupplementTxFeeAndBurn, VerifiedSupplementRowIndexSlice, encode_block_record,
+    exact_zip317_logical_actions_from_outputs,
     format::{
         CHUNK_INDEX_ENTRY_LEN as SUPPLEMENT_CHUNK_INDEX_ENTRY_LEN,
         HEADER_LEN as SUPPLEMENT_HEADER_LEN, ROW_INDEX_ENTRY_LEN as SUPPLEMENT_ROW_INDEX_ENTRY_LEN,
@@ -26,24 +37,8 @@ pub(crate) use zinder_segments::supplement::{
     reconstruct_compact_block_from_proto, transparent_supplement_from_compact,
     validate_and_inspect_shielded_block_wire, validate_shielded_block_wire,
 };
-pub use zinder_segments::supplement::{
-    BlockSupplementRecord, CanonicalBlockSupplement, CanonicalTransactionSupplement,
-    CompactBlockSpliceSelection, CompactTransparentSupplementTx,
-    DEFAULT_SETTLED_SUPPLEMENT_SEGMENT_MAX_BYTES, ExplicitTransparentFacts,
-    SETTLED_SUPPLEMENT_DEFAULT_CHUNK_BLOCKS, SETTLED_SUPPLEMENT_MAX_CHUNK_BLOCKS,
-    SETTLED_SUPPLEMENT_SEGMENT_MAGIC, SETTLED_SUPPLEMENT_SEGMENT_MAX_BLOCK_BYTES,
-    SupplementChunkReadStep, SupplementCompressionCodec, SupplementRangePlan,
-    SupplementRowIndexSlice, SupplementShieldedAnchors, SupplementSpliceChunkStep,
-    SupplementSplicePlan, SupplementTxFeeAndBurn, VerifiedSupplementRowIndexSlice,
-};
 
-/// Reconstructs [`zinder_core::CanonicalBlockFacts`] from a block header artifact and a
-/// decoded Tag-2 supplement record.
-///
-/// # Errors
-///
-/// Returns [`SettledSupplementSegmentError`] when Tag-2 metadata is missing or malformed.
-pub fn reconstruct_canonical_block_facts(
+pub(crate) fn reconstruct_canonical_block_facts(
     block_header: zinder_core::BlockHeaderArtifact,
     record: &BlockSupplementRecord,
 ) -> Result<zinder_core::CanonicalBlockFacts, SettledSupplementSegmentError> {
@@ -51,13 +46,7 @@ pub fn reconstruct_canonical_block_facts(
         .map_err(Into::into)
 }
 
-/// Reconstructs a full [`zinder_core::CompactBlockArtifact`] by combining shielded segment wire
-/// bytes with a decoded block supplement record.
-///
-/// # Errors
-///
-/// Returns [`SettledSupplementSegmentError`] if wire validation or decoding fails.
-pub fn reconstruct_compact_block_artifact(
+pub(crate) fn reconstruct_compact_block_artifact(
     shielded_payload: &[u8],
     supplement: &BlockSupplementRecord,
 ) -> Result<zinder_core::CompactBlockArtifact, SettledSupplementSegmentError> {
@@ -65,14 +54,7 @@ pub fn reconstruct_compact_block_artifact(
         .map_err(Into::into)
 }
 
-/// Splices optional transparent inputs/outputs or wide transaction fees onto a settled shielded
-/// `CompactBlock` payload and returns a length-prefixed gRPC frame.
-///
-/// # Errors
-///
-/// Returns [`SettledSupplementSegmentError`] when transparent supplement invariants or wire
-/// framing fail.
-pub fn splice_compact_block_wire(
+pub(crate) fn splice_compact_block_wire(
     shielded_payload: &[u8],
     transparent_supplement: &[CompactTransparentSupplementTx],
     selection: CompactBlockSpliceSelection,
@@ -112,16 +94,10 @@ pub(crate) fn validate_indices(
 /// Fixed `128`-byte header of one `ZSTSUP01` settled supplement segment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(transparent)]
-pub struct SupplementSegmentHeader(pub(crate) zinder_segments::SupplementSegmentHeader);
+pub(crate) struct SupplementSegmentHeader(pub(crate) zinder_segments::SupplementSegmentHeader);
 
 impl SupplementSegmentHeader {
-    /// Builds and validates a [`SupplementSegmentHeader`] from explicit field values.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SettledSupplementSegmentError`] if network, flags, codec, chunk
-    /// bounds, or offsets violate `ZSTSUP01` invariants.
-    pub fn new(
+    pub(crate) fn new(
         fields: zinder_segments::supplement::format::SupplementSegmentHeaderFields,
     ) -> Result<Self, SettledSupplementSegmentError> {
         zinder_segments::SupplementSegmentHeader::new(fields)
@@ -129,14 +105,7 @@ impl SupplementSegmentHeader {
             .map_err(Into::into)
     }
 
-    /// Decodes a `128`-byte `ZSTSUP01` header and verifies it against `expected`
-    /// and `total_len`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SettledSupplementSegmentError`] if magic, reserved bytes,
-    /// codec, bounds, identity pins, or total byte length fail validation.
-    pub fn decode(
+    pub(crate) fn decode(
         bytes: &[u8; SUPPLEMENT_HEADER_LEN],
         expected: &SupplementSegmentIdentity,
         total_len: u64,
@@ -146,13 +115,8 @@ impl SupplementSegmentHeader {
             .map_err(Into::into)
     }
 
-    /// Decodes a `128`-byte `ZSTSUP01` header without checking an external identity.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SettledSupplementSegmentError`] if magic, reserved bytes,
-    /// codec, bounds, or offsets fail structural validation.
-    pub fn decode_unchecked(
+    #[cfg(test)]
+    pub(crate) fn decode_unchecked(
         bytes: &[u8; SUPPLEMENT_HEADER_LEN],
     ) -> Result<Self, SettledSupplementSegmentError> {
         zinder_segments::SupplementSegmentHeader::decode_unchecked(bytes)

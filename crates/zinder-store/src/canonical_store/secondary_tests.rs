@@ -17,10 +17,7 @@ use super::{
         encode_tree_state_checkpoint,
     },
     control::encode_ready_store_control_with_revisions,
-    displaced_archive::{
-        backfill_test_root_index_with_batch_limit, reindex_test_archive_with_roots,
-        stage_partial_test_root_backfill_first_block,
-    },
+    displaced_archive::reindex_test_archive_with_roots,
     live_replacement_tests::{
         canonical_block, open_store, open_store_with_retention, published_store,
         published_store_with_retention, replacement_block, replacement_block_with_retention,
@@ -2483,17 +2480,16 @@ fn warm_secondary_reopen_caches_permanent_reorg_archive_admission_reads()
 fn assert_empty_displaced_archive_root_search(
     secondary: &RocksDbCanonicalSecondary,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let empty_root_search = secondary.search_displaced_final_note_commitment_roots(
+    let empty_root_search = secondary.search_displaced_final_note_commitment_roots_page(
         zinder_core::FinalNoteCommitmentRoot::from_bytes([0; 32]),
-        16,
+        None,
+        NonZeroU32::new(16).ok_or("nonzero limit")?,
     )?;
     assert_eq!(empty_root_search.matches, []);
     assert_eq!(empty_root_search.coverage, None);
-    assert!(
-        empty_root_search.scan_complete
-            && !empty_root_search.has_more
-            && empty_root_search.next_cursor.is_none()
-    );
+    assert!(!empty_root_search.has_more && empty_root_search.next_cursor.is_none());
+    assert!(!empty_root_search.scan_complete);
+    assert_eq!(empty_root_search.scanned_work, 0);
     Ok(())
 }
 
@@ -2547,24 +2543,22 @@ fn canonical_secondary_reads_and_catches_up_displaced_archive_rows()
         catchup.after().chain_event_sequence()
     );
     let page = secondary
-        .displaced_block_page(None, std::num::NonZeroU32::new(10).ok_or("nonzero limit")?)?;
+        .displaced_block_summary_page(None, NonZeroU32::new(10).ok_or("nonzero limit")?)?;
     assert!(!page.has_more);
     assert_eq!(page.blocks.len(), 1);
     assert_eq!(page.blocks[0].block_hash, displaced_block_hash);
     assert_eq!(
-        secondary.displaced_block_by_hash(displaced_block_hash)?,
-        Some(page.blocks[0].clone())
+        page.blocks[0].displacement_event_sequence,
+        coverage.activation_event_sequence
     );
-    assert_eq!(
-        secondary.displaced_blocks_for_event(
-            coverage.activation_event_sequence,
-            std::num::NonZeroU32::new(10).ok_or("nonzero limit")?,
-        )?,
-        page.blocks
-    );
-    let root_search = secondary.search_displaced_final_note_commitment_roots(
+    let full = secondary
+        .displaced_block_by_hash(displaced_block_hash)?
+        .ok_or("displaced block absent on secondary")?;
+    assert_eq!(full.header, page.blocks[0].header);
+    let root_search = secondary.search_displaced_final_note_commitment_roots_page(
         zinder_core::FinalNoteCommitmentRoot::from_bytes([0; 32]),
-        16,
+        None,
+        NonZeroU32::new(16).ok_or("nonzero limit")?,
     )?;
     assert!(
         root_search.scan_complete && !root_search.has_more && root_search.next_cursor.is_none()
@@ -2651,22 +2645,28 @@ fn assert_displaced_summaries_match(
     secondary: &RocksDbCanonicalSecondary,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let ten = NonZeroU32::new(10).ok_or("nonzero limit")?;
-    let full_page = secondary.displaced_block_page(None, ten)?;
     let summary_page = secondary.displaced_block_summary_page(None, ten)?;
-    assert_eq!(full_page.blocks.len(), 3);
+    let full_blocks = summary_page
+        .blocks
+        .iter()
+        .map(|summary| {
+            secondary
+                .displaced_block_by_hash(summary.block_hash)?
+                .ok_or_else(|| "summarized block has no full archive row".into())
+        })
+        .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
+    assert_eq!(full_blocks.len(), 3);
     assert!(
-        full_page
-            .blocks
+        full_blocks
             .iter()
             .all(|block| block.raw_block_bytes.is_some())
     );
-    assert_eq!(summary_page.blocks.len(), full_page.blocks.len());
-    assert_eq!(summary_page.has_more, full_page.has_more);
+    assert!(!summary_page.has_more);
     assert_eq!(
         summary_page.blocks[0].block_hash,
         BlockHash::from_bytes([0x44; 32])
     );
-    for (summary, full) in summary_page.blocks.iter().zip(full_page.blocks.iter()) {
+    for (summary, full) in summary_page.blocks.iter().zip(full_blocks.iter()) {
         assert_eq!(summary.block_hash, full.block_hash);
         assert_eq!(summary.header, full.header);
         assert_eq!(summary.transaction_ids, full.transaction_ids);
@@ -2864,60 +2864,11 @@ fn strip_displaced_root_index_rows(
     Ok(())
 }
 
-fn assert_bounded_legacy_root_search(
-    secondary: &RocksDbCanonicalSecondary,
-    matched_root: zinder_core::FinalNoteCommitmentRoot,
-    ten: NonZeroU32,
-) -> Result<(), Box<dyn std::error::Error>> {
-    use zinder_core::FinalNoteCommitmentRoot;
-
-    let bounded_search = secondary.search_displaced_final_note_commitment_roots(matched_root, 1)?;
-    assert_eq!(bounded_search.matches.len(), 1);
-    assert!(bounded_search.has_more && !bounded_search.scan_complete);
-    let bounded_cursor = bounded_search
-        .next_cursor
-        .as_ref()
-        .ok_or("expected continuation cursor when legacy search stops early")?;
-    let search_tail = secondary.search_displaced_final_note_commitment_roots_page(
-        matched_root,
-        Some(bounded_cursor),
-        ten,
-    )?;
-    assert_eq!(search_tail.matches.len(), 1);
-    assert!(!search_tail.has_more);
-
-    let absent_root = FinalNoteCommitmentRoot::from_bytes([0x9C; 32]);
-    let truncated_absent = super::displaced_archive::search_displaced_test_roots_fallback_with_cap(
-        secondary,
-        absent_root,
-        16,
-        1,
-    )?;
-    assert_eq!(truncated_absent.matches, []);
-    assert!(truncated_absent.has_more && !truncated_absent.scan_complete);
-    let resume_cursor = truncated_absent
-        .next_cursor
-        .as_ref()
-        .ok_or("expected continuation cursor on scan-capped empty fallback")?;
-    let resumed_absent = secondary.search_displaced_final_note_commitment_roots_page(
-        absent_root,
-        Some(resume_cursor),
-        ten,
-    )?;
-    assert_eq!(resumed_absent.matches, []);
-    assert!(!resumed_absent.has_more);
-    Ok(())
-}
-
 #[test]
-fn canonical_secondary_fallback_bounds_work_and_primary_reopen_backfills()
--> Result<(), Box<dyn std::error::Error>> {
-    use zinder_core::{BlockFinalNoteCommitmentRoots, FinalNoteCommitmentRoot};
-
+fn admission_refuses_an_archive_without_its_root_index() -> Result<(), Box<dyn std::error::Error>> {
     let temporary = TempDir::new()?;
     let store_path = temporary.path().join("canonical");
     let activations = super::test_network_upgrade_activations(Network::ZcashTestnet)?;
-    let matched_root = FinalNoteCommitmentRoot::from_bytes([0x7E; 32]);
     let store = published_store(
         &store_path,
         REORG_WINDOW,
@@ -2930,64 +2881,19 @@ fn canonical_secondary_fallback_bounds_work_and_primary_reopen_backfills()
         RawBlobRetention::All,
         1_750_000_000_010,
     )?;
-    let b4 = BlockId::new(BlockHeight::new(4), BlockHash::from_bytes([4; 32]));
-    reindex_test_archive_with_roots(
-        &store,
-        &[(
-            b4,
-            BlockFinalNoteCommitmentRoots::new(
-                b4.height,
-                b4.hash,
-                Some(matched_root),
-                Some(matched_root),
-                None,
-            ),
-        )],
-    )?;
     strip_displaced_root_index_rows(&store)?;
     drop(store);
 
-    let secondary = open_secondary(
-        &store_path,
-        temporary.path().join("secondary-legacy"),
-        &activations,
-        RawBlobRetention::All,
-    )??;
-    let one = NonZeroU32::new(1).ok_or("nonzero limit")?;
-    let page =
-        secondary.search_displaced_final_note_commitment_roots_page(matched_root, None, one)?;
-    assert_eq!(page.matches.len(), 1);
-    assert_eq!(page.scanned_work, 1);
-    assert!(page.has_more && !page.scan_complete);
-
-    let ten = NonZeroU32::new(10).ok_or("nonzero limit")?;
-    assert_bounded_legacy_root_search(&secondary, matched_root, ten)?;
-
-    let full_legacy =
-        secondary.search_displaced_final_note_commitment_roots_page(matched_root, None, ten)?;
-    assert_eq!(full_legacy.matches.len(), 2);
-    assert_eq!(full_legacy.scanned_work, 2);
-    assert!(!full_legacy.has_more && full_legacy.scan_complete);
-    let full_cov = full_legacy.coverage.ok_or("missing full legacy coverage")?;
-    assert_eq!(full_cov.captured_block_count, 2);
-    assert_eq!(full_cov.root_artifact_unavailable_count, 1);
-
-    drop(secondary);
-    let _primary = open_store(&store_path, &activations, REORG_WINDOW)?;
-    let upgraded_sec = open_secondary(
-        &store_path,
-        temporary.path().join("secondary-upgraded"),
-        &activations,
-        RawBlobRetention::All,
-    )??;
-    let two = NonZeroU32::new(2).ok_or("nonzero limit")?;
-    let indexed =
-        upgraded_sec.search_displaced_final_note_commitment_roots_page(matched_root, None, two)?;
-    assert_eq!(indexed.matches.len(), 2);
-    assert!(!indexed.has_more && indexed.scan_complete);
-    let indexed_cov = indexed.coverage.ok_or("missing backfilled coverage")?;
-    assert_eq!(indexed_cov.captured_block_count, 2);
-    assert_eq!(indexed_cov.root_artifact_unavailable_count, 1);
+    assert!(
+        open_secondary(
+            &store_path,
+            temporary.path().join("secondary-unindexed"),
+            &activations,
+            RawBlobRetention::All,
+        )?
+        .is_err()
+    );
+    assert!(open_store(&store_path, &activations, REORG_WINDOW).is_err());
     Ok(())
 }
 
@@ -3104,82 +3010,28 @@ fn cold_admission_rejects_missing_extra_or_mismatched_displaced_root_index_rows(
 }
 
 #[test]
-fn interrupted_batched_root_index_backfill_resumes_and_publishes_marker_last()
--> Result<(), Box<dyn std::error::Error>> {
-    use zinder_core::{BlockFinalNoteCommitmentRoots, FinalNoteCommitmentRoot};
-
+fn admission_refuses_a_pre_schema_v2_root_backfill_marker() -> Result<(), Box<dyn std::error::Error>>
+{
     let temporary = TempDir::new()?;
     let store_path = temporary.path().join("canonical");
-    let activations = super::test_network_upgrade_activations(Network::ZcashTestnet)?;
-    let root_a = FinalNoteCommitmentRoot::from_bytes([0x88; 32]);
-    let b4 = BlockId::new(BlockHeight::new(4), BlockHash::from_bytes([4; 32]));
-    let store = published_store(
-        &store_path,
-        REORG_WINDOW,
-        BlockHeight::new(4),
-        BlockHeight::new(2),
-    )?;
-    let store = replace_heights_3_and_4(
-        store,
-        &activations,
-        RawBlobRetention::All,
-        1_750_000_000_010,
-    )?;
-    let b4_roots =
-        BlockFinalNoteCommitmentRoots::new(b4.height, b4.hash, Some(root_a), Some(root_a), None);
-    reindex_test_archive_with_roots(&store, &[(b4, b4_roots)])?;
-    strip_displaced_root_index_rows(&store)?;
-
-    // Run 1-block batched backfill on an unindexed store and simulate crash after block 1.
-    stage_partial_test_root_backfill_first_block(&store)?;
-    drop(store);
-
-    let secondary_mid = open_secondary(
-        &store_path,
-        temporary.path().join("secondary-mid"),
-        &activations,
-        RawBlobRetention::All,
-    )??;
-    let one = NonZeroU32::new(1).ok_or("nonzero limit")?;
-    let fallback_page =
-        secondary_mid.search_displaced_final_note_commitment_roots_page(root_a, None, one)?;
-    assert_eq!(fallback_page.matches.len(), 1);
-    assert!(fallback_page.has_more && !fallback_page.scan_complete);
-    drop(secondary_mid);
-
-    let resumed_primary = open_store(&store_path, &activations, REORG_WINDOW)?;
+    let fixture = open_reindexed_archive_for_mutation(&store_path)?;
     let archive_cf = column_family(
-        &resumed_primary.bounded_open.db,
+        &fixture.store.bounded_open.db,
         DISPLACED_BLOCK_FACTS_COLUMN_FAMILY,
     )?;
-    let has_progress = resumed_primary
+    fixture
+        .store
         .bounded_open
         .db
-        .get_cf(&archive_cf, [0x06])?
-        .is_some();
-    let has_marker = resumed_primary
-        .bounded_open
-        .db
-        .get_cf(&archive_cf, [0x05])?
-        .is_some();
-    assert!(!has_progress && has_marker);
+        .put_cf(&archive_cf, [0x06], [0x01])?;
+    fixture.store.bounded_open.db.flush_wal(true)?;
     drop(archive_cf);
-    drop(resumed_primary);
-
-    // Also verify direct 1-block batched backfill finishes cleanly after stripping again.
-    let reopen_for_batch = open_store(&store_path, &activations, REORG_WINDOW)?;
-    strip_displaced_root_index_rows(&reopen_for_batch)?;
-    backfill_test_root_index_with_batch_limit(&reopen_for_batch, 1)?;
-    let cov = reopen_for_batch
-        .search_displaced_final_note_commitment_roots_page(
-            FinalNoteCommitmentRoot::from_bytes([0x99; 32]),
-            None,
-            one,
-        )?
-        .coverage
-        .ok_or("missing coverage after batched backfill")?;
-    assert_eq!(cov.captured_block_count, 2);
-    assert_eq!(cov.root_artifact_unavailable_count, 1);
+    let activations = fixture.activations;
+    drop(fixture.store);
+    let refused = open_store(&store_path, &activations, REORG_WINDOW)
+        .err()
+        .ok_or("a pre-Schema-v2 backfill marker was admitted")?;
+    assert!(refused.to_string().contains("root-backfill progress key"));
     Ok(())
 }
 

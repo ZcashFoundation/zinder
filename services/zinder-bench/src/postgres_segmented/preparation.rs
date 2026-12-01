@@ -26,10 +26,11 @@ use zinder_ingest::{
     CommitmentTreeSizes, PositionedCanonicalBlock, PreparedCanonicalBlock, RawBlobPolicy,
     position_canonical_block, prepare_canonical_block,
 };
+use zinder_segments::RawBlockTransactionSlice;
 use zinder_source::{
     NodeSource, SourceBlock, SourceChainCursor, SourceChainSegmentLimits, SourceChainUpdate,
 };
-use zinder_store::{RawBlockTransactionSlice, TREE_STATE_CHECKPOINT_STRIDE};
+use zinder_store::TREE_STATE_CHECKPOINT_STRIDE;
 
 use crate::canonical_fixture_replay::{
     CANONICAL_FIXTURE_REPLAY_PLAN_FILE_NAME, CanonicalFixtureReplayFrontierSet,

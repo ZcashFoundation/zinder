@@ -1,6 +1,6 @@
 //! End-to-end roundtrip of `ErrorReason` across the gRPC boundary.
 //!
-//! Confirms a server-emitted `QueryError`/`StoreError` round-trips through
+//! Confirms a server-emitted `QueryError` round-trips through
 //! `tonic::Status` carrying `google.rpc.ErrorInfo`, and that
 //! `IndexerError::from_status` recovers the typed reason on the client.
 

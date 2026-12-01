@@ -29,27 +29,24 @@ pub(crate) fn validate_entries(
     zinder_segments::shielded::index::validate_entries(entries, slab_len, header)
         .map_err(Into::into)
 }
-pub use zinder_segments::shielded::{
+#[cfg(test)]
+pub(crate) use zinder_segments::shielded::{
+    SEGMENT_FLAG_RESERVED_SHIFTED_EPK, is_passthrough_shielded_block_wire,
+};
+pub use zinder_segments::shielded::ShieldedProjectionSelection;
+pub(crate) use zinder_segments::shielded::{
     BoundedShieldedRangePlan, DEFAULT_SETTLED_SHIELDED_SEGMENT_MAX_SLAB_BYTES,
-    MAX_SHIELDED_SLAB_BYTES, PoolPresenceMask, SEGMENT_FLAG_RESERVED_SHIFTED_EPK,
-    SETTLED_SHIELDED_SEGMENT_MAGIC, SETTLED_SHIELDED_SEGMENT_MAX_PAYLOAD_BYTES,
+    MAX_SHIELDED_SLAB_BYTES, PoolPresenceMask, SETTLED_SHIELDED_SEGMENT_MAX_PAYLOAD_BYTES,
     SHIELDED_FRAME_PREFIX_LEN, SHIELDED_HEADER_LEN, SHIELDED_ROW_INDEX_ENTRY_LEN,
     SHIELDED_TRAILER_LEN, ShieldedBatchReadRequest, ShieldedBoundedBatchReadRequest,
-    ShieldedFetchedSlab, ShieldedIndexSlice, ShieldedPlanExecution, ShieldedProjectionSelection,
-    ShieldedRangeByteBudget, ShieldedRangePlan, ShieldedReadScratch, ShieldedReadStep,
-    ShieldedSlabDecodeRequest, VerifiedShieldedIndexSlice, is_passthrough_shielded_block_wire,
-};
-pub(crate) use zinder_segments::shielded::{
-    format::HEADER_LEN, wire_projection::synthesize_empty_nullifier_payload,
+    ShieldedFetchedSlab, ShieldedIndexSlice, ShieldedPlanExecution, ShieldedRangeByteBudget,
+    ShieldedRangePlan, ShieldedReadScratch, ShieldedReadStep, ShieldedSlabDecodeRequest,
+    VerifiedShieldedIndexSlice, format::HEADER_LEN,
+    wire_projection::synthesize_empty_nullifier_payload,
 };
 
-/// Re-encodes one settled `CompactBlock` wire payload using a `SettledShieldedSegmentError`
-/// domain result for `zinder-store` consumers.
-///
-/// # Errors
-///
-/// Returns [`SettledShieldedSegmentError`] when decoding or re-encoding the block wire fails.
-pub fn project_shielded_block_wire(
+#[cfg(test)]
+pub(crate) fn project_shielded_block_wire(
     raw_payload: &[u8],
     selection: ShieldedProjectionSelection,
     out: &mut Vec<u8>,
@@ -58,12 +55,7 @@ pub fn project_shielded_block_wire(
         .map_err(Into::into)
 }
 
-/// Re-encodes one settled `CompactBlock` wire payload using reusable caller scratch storage.
-///
-/// # Errors
-///
-/// Returns [`SettledShieldedSegmentError`] when decoding or re-encoding the block wire fails.
-pub fn project_shielded_block_wire_with_scratch(
+pub(crate) fn project_shielded_block_wire_with_scratch(
     raw_payload: &[u8],
     selection: ShieldedProjectionSelection,
     out: &mut Vec<u8>,
@@ -86,16 +78,10 @@ pub use writer::SettledShieldedSegmentWriter;
 /// Fixed 128-byte header of one `ZSHRNG02` settled shielded segment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(transparent)]
-pub struct ShieldedSegmentHeader(pub(crate) zinder_segments::ShieldedSegmentHeader);
+pub(crate) struct ShieldedSegmentHeader(pub(crate) zinder_segments::ShieldedSegmentHeader);
 
 impl ShieldedSegmentHeader {
-    /// Builds and validates a [`ShieldedSegmentHeader`] from explicit field values.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SettledShieldedSegmentError::InvalidFormat`] if flags, counts,
-    /// or offsets violate `ZSHRNG02` invariants.
-    pub fn new(
+    pub(crate) fn new(
         fields: zinder_segments::shielded::format::ShieldedSegmentHeaderFields,
     ) -> Result<Self, SettledShieldedSegmentError> {
         zinder_segments::ShieldedSegmentHeader::new(fields)
@@ -103,15 +89,7 @@ impl ShieldedSegmentHeader {
             .map_err(Into::into)
     }
 
-    /// Decodes a `128`-byte `ZSHRNG02` header and verifies its structural fields,
-    /// `expected` identity, and total byte length.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SettledShieldedSegmentError::InvalidFormat`] or
-    /// [`SettledShieldedSegmentError::ChainLinkage`] if magic, flags, offsets,
-    /// identity pins, or total length disagree.
-    pub fn decode(
+    pub(crate) fn decode(
         bytes: &[u8; HEADER_LEN],
         expected: &ShieldedSegmentIdentity,
         total_len: u64,
@@ -121,13 +99,10 @@ impl ShieldedSegmentHeader {
             .map_err(Into::into)
     }
 
-    /// Decodes a `128`-byte `ZSHRNG02` header without checking an external identity.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SettledShieldedSegmentError::InvalidFormat`] on bad magic,
-    /// reserved bytes, zero block count, or invalid offsets.
-    pub fn decode_unchecked(bytes: &[u8; HEADER_LEN]) -> Result<Self, SettledShieldedSegmentError> {
+    #[cfg(test)]
+    pub(crate) fn decode_unchecked(
+        bytes: &[u8; HEADER_LEN],
+    ) -> Result<Self, SettledShieldedSegmentError> {
         zinder_segments::ShieldedSegmentHeader::decode_unchecked(bytes)
             .map(Self)
             .map_err(Into::into)
@@ -158,7 +133,7 @@ pub enum SettledShieldedSegmentError {
     /// Trailer, index digest, payload digest, `fs-verity`, or wire payload check failed.
     #[error("settled shielded segment payload integrity error: {0}")]
     PayloadIntegrity(String),
-    /// Single block payload exceeded [`SETTLED_SHIELDED_SEGMENT_MAX_PAYLOAD_BYTES`].
+    /// Single block payload exceeded `SETTLED_SHIELDED_SEGMENT_MAX_PAYLOAD_BYTES`.
     #[error(
         "block {} shielded payload ({payload_bytes} bytes) exceeds limit ({max_bytes} bytes)",
         block_height.value()

@@ -6412,6 +6412,7 @@ dependencies = [
  "zinder-query",
  "zinder-rocksdb-bulk-load",
  "zinder-runtime",
+ "zinder-segments",
  "zinder-source",
  "zinder-store",
  "zinder-testkit",
@@ -6978,7 +6979,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tonic",
- "tonic-types",
  "tracing",
  "zcash_primitives",
  "zinder-core",
@@ -7042,6 +7042,7 @@ dependencies = [
 name = "zinder-wallet-rocksdb"
 version = "0.32.0"
 dependencies = [
+ "hex",
  "metrics",
  "parking_lot 0.13.0",
  "prost",

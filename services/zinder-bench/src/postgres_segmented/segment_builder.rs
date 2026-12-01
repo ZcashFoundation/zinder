@@ -9,11 +9,15 @@ use zinder_core::{
     BlockHash, BlockHeight, BlockId, CanonicalBlockFacts, CompactBlockArtifact, Network,
     SubtreeRootArtifact, TransactionBlobArtifact,
 };
+use zinder_segments::{
+    RawBlockCodec, RawBlockTransactionSlice, SETTLED_SUPPLEMENT_DEFAULT_CHUNK_BLOCKS,
+    SupplementCompressionCodec,
+};
 use zinder_store::{
-    CURRENT_ARTIFACT_SCHEMA_VERSION, RawBlockCodec, RawBlockSegmentIdentity,
-    RawBlockTransactionSlice, SettledRawBlockSegmentWriter, SettledShieldedSegmentWriter,
-    SettledSupplementSegmentWriteOptions, SettledSupplementSegmentWriter, ShieldedSegmentIdentity,
-    SupplementCompressionCodec, SupplementSegmentIdentity, encode_compact_block_artifact,
+    CURRENT_ARTIFACT_SCHEMA_VERSION, RawBlockSegmentIdentity, SettledRawBlockSegmentWriter,
+    SettledShieldedSegmentWriter, SettledSupplementSegmentWriteOptions,
+    SettledSupplementSegmentWriter, ShieldedSegmentIdentity, SupplementSegmentIdentity,
+    encode_compact_block_artifact,
 };
 
 use crate::error::BenchError;
@@ -350,7 +354,7 @@ fn seal_supplement(
     );
     let write_options = SettledSupplementSegmentWriteOptions {
         codec: SupplementCompressionCodec::Zstd,
-        chunk_blocks: zinder_store::SETTLED_SUPPLEMENT_DEFAULT_CHUNK_BLOCKS,
+        chunk_blocks: SETTLED_SUPPLEMENT_DEFAULT_CHUNK_BLOCKS,
     };
     let mut writer = SettledSupplementSegmentWriter::create(&target_path, expected, write_options)
         .map_err(|err| candidate_error(format!("supplement segment writer create: {err}")))?;

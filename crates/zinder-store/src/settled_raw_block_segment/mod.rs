@@ -17,17 +17,13 @@ use zinder_core::{BlockHeight, BlockId, Network};
 
 #[cfg(test)]
 pub(crate) use zinder_segments::raw_block::format::{self, RawBlockSegmentHeaderFields};
-pub use zinder_segments::raw_block::{
-    DEFAULT_SETTLED_RAW_BLOCK_SEGMENT_MAX_SLAB_BYTES, RawBlockCodec, RawBlockReadPlan,
-    RawBlockRowIndexSlice, RawBlockTransactionSlice, RawBlockTxDigestsPlan, RawBlockTxTableSlice,
-    RawTransactionReadPlan, SETTLED_RAW_BLOCK_SEGMENT_MAGIC,
-    SETTLED_RAW_BLOCK_SEGMENT_MAX_BLOCK_BYTES, VerifiedRawBlockRowIndexSlice,
-    VerifiedRawBlockTxTableSlice,
-};
 pub(crate) use zinder_segments::raw_block::{
-    MAX_RAW_COMPRESSED_PAYLOAD_BYTES, MAX_RAW_SEGMENT_TX_ENTRIES, MAX_RAW_SLAB_BYTES,
-    RAW_FRAME_PREFIX_LEN, RAW_HEADER_LEN, RAW_ROW_INDEX_ENTRY_LEN, RAW_TRAILER_LEN,
-    RAW_TX_SLICE_ENTRY_LEN,
+    DEFAULT_SETTLED_RAW_BLOCK_SEGMENT_MAX_SLAB_BYTES, MAX_RAW_COMPRESSED_PAYLOAD_BYTES,
+    MAX_RAW_SEGMENT_TX_ENTRIES, MAX_RAW_SLAB_BYTES, RAW_FRAME_PREFIX_LEN, RAW_HEADER_LEN,
+    RAW_ROW_INDEX_ENTRY_LEN, RAW_TRAILER_LEN, RAW_TX_SLICE_ENTRY_LEN, RawBlockCodec,
+    RawBlockReadPlan, RawBlockRowIndexSlice, RawBlockTransactionSlice, RawBlockTxDigestsPlan,
+    RawBlockTxTableSlice, RawTransactionReadPlan, SETTLED_RAW_BLOCK_SEGMENT_MAX_BLOCK_BYTES,
+    VerifiedRawBlockRowIndexSlice, VerifiedRawBlockTxTableSlice,
 };
 
 pub use reader::{
@@ -38,16 +34,10 @@ pub use writer::SettledRawBlockSegmentWriter;
 /// Fixed `128`-byte header of one `ZSBLKB01` settled raw block segment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(transparent)]
-pub struct RawBlockSegmentHeader(pub(crate) zinder_segments::RawBlockSegmentHeader);
+pub(crate) struct RawBlockSegmentHeader(pub(crate) zinder_segments::RawBlockSegmentHeader);
 
 impl RawBlockSegmentHeader {
-    /// Builds and validates a [`RawBlockSegmentHeader`] from explicit fields.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SettledRawBlockSegmentError::InvalidFormat`] on unknown network,
-    /// flags, codec, or inconsistent bounds/offsets.
-    pub fn new(
+    pub(crate) fn new(
         fields: zinder_segments::raw_block::format::RawBlockSegmentHeaderFields,
     ) -> Result<Self, SettledRawBlockSegmentError> {
         zinder_segments::RawBlockSegmentHeader::new(fields)
@@ -55,33 +45,12 @@ impl RawBlockSegmentHeader {
             .map_err(Into::into)
     }
 
-    /// Decodes a `128`-byte `ZSBLKB01` header and validates it against
-    /// `expected` and `total_len`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SettledRawBlockSegmentError`] if magic, flags, reserved bytes,
-    /// codec, bounds, identity pins, or total length disagree.
-    pub fn decode(
+    pub(crate) fn decode(
         bytes: &[u8; RAW_HEADER_LEN],
         expected: &RawBlockSegmentIdentity,
         total_len: u64,
     ) -> Result<Self, SettledRawBlockSegmentError> {
         zinder_segments::RawBlockSegmentHeader::decode(bytes, &expected.as_portable(), total_len)
-            .map(Self)
-            .map_err(Into::into)
-    }
-
-    /// Decodes a `128`-byte `ZSBLKB01` header without checking an external identity.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SettledRawBlockSegmentError::InvalidFormat`] on magic, flags,
-    /// reserved bytes, codec, bounds, or layout violations.
-    pub fn decode_unchecked(
-        bytes: &[u8; RAW_HEADER_LEN],
-    ) -> Result<Self, SettledRawBlockSegmentError> {
-        zinder_segments::RawBlockSegmentHeader::decode_unchecked(bytes)
             .map(Self)
             .map_err(Into::into)
     }
@@ -112,7 +81,7 @@ pub enum SettledRawBlockSegmentError {
     /// digest, codec decode, or `fs-verity` measurement failed.
     #[error("settled raw block segment payload integrity error: {0}")]
     PayloadIntegrity(String),
-    /// Single block raw payload exceeded [`SETTLED_RAW_BLOCK_SEGMENT_MAX_BLOCK_BYTES`].
+    /// Single block raw payload exceeded `SETTLED_RAW_BLOCK_SEGMENT_MAX_BLOCK_BYTES`.
     #[error(
         "block {} raw payload ({payload_bytes} bytes) exceeds limit ({max_bytes} bytes)",
         block_height.value()

@@ -1895,10 +1895,13 @@ mod tests {
         assert_eq!(store.displaced_block_count()?, 2);
         assert_eq!(store.displaced_block_archive_coverage()?, Some(coverage));
 
-        let page = store.displaced_block_page(None, NonZeroU32::new(1).ok_or("zero limit")?)?;
+        let page =
+            store.displaced_block_summary_page(None, NonZeroU32::new(1).ok_or("zero limit")?)?;
         assert_eq!(page.blocks.len(), 1);
         assert!(page.has_more);
-        let newest = &page.blocks[0];
+        let newest = &store
+            .displaced_block_by_hash(page.blocks[0].block_hash)?
+            .ok_or("newest displaced block absent")?;
         assert_eq!(newest.header.height, BlockHeight::new(2));
         assert_eq!(newest.block_hash, BlockHash::from_bytes([22; 32]));
         assert_eq!(
@@ -1919,8 +1922,8 @@ mod tests {
         );
 
         let cursor = page.next_cursor.ok_or("lookahead page cursor absent")?;
-        let older =
-            store.displaced_block_page(Some(&cursor), NonZeroU32::new(1).ok_or("zero limit")?)?;
+        let older = store
+            .displaced_block_summary_page(Some(&cursor), NonZeroU32::new(1).ok_or("zero limit")?)?;
         assert_eq!(older.blocks.len(), 1);
         assert_eq!(older.blocks[0].header.height, BlockHeight::new(1));
         assert!(!older.has_more);
@@ -1934,12 +1937,12 @@ mod tests {
                 .height,
             BlockHeight::new(1)
         );
-        let event = store.displaced_blocks_for_event(2, NonZeroU32::new(1).ok_or("zero limit")?)?;
-        assert_eq!(event.len(), 1);
-        assert_eq!(event[0].header.height, BlockHeight::new(2));
         assert!(
             store
-                .newest_displaced_blocks(NonZeroU32::new(4_097).ok_or("zero oversized limit")?)
+                .displaced_block_summary_page(
+                    None,
+                    NonZeroU32::new(4_097).ok_or("zero oversized limit")?
+                )
                 .is_err()
         );
         Ok(())
@@ -2043,54 +2046,6 @@ mod tests {
             .db
             .put_cf(&archive_family, [0x00], original_state)?;
 
-        let first_key =
-            encode_test_order_key(2, BlockHeight::new(1), BlockHash::from_bytes([11; 32]));
-        store
-            .bounded_open
-            .db
-            .delete_cf(&archive_family, &first_key)?;
-        let range_error = store
-            .displaced_blocks_for_event(2, NonZeroU32::new(2).ok_or("zero limit")?)
-            .err()
-            .ok_or("missing exact event row must fail")?;
-        assert!(range_error.to_string().contains("exactly cover"));
-        store.bounded_open.db.put_cf(
-            &archive_family,
-            first_key,
-            encode_test_archive_record(
-                displaced_archive_block_one()?,
-                ChainEpochId::new(2),
-                UnixTimestampMillis::new(1_750_000_000_002),
-                None,
-                None,
-            )?,
-        )?;
-
-        let extra_replay =
-            displaced_archive_coinbase_replay(BlockHeight::new(3), [33; 32], [22; 32])?;
-        let extra_key =
-            encode_test_order_key(2, BlockHeight::new(3), BlockHash::from_bytes([33; 32]));
-        store.bounded_open.db.put_cf(
-            &archive_family,
-            &extra_key,
-            encode_test_archive_record(
-                extra_replay,
-                ChainEpochId::new(2),
-                UnixTimestampMillis::new(1_750_000_000_002),
-                None,
-                None,
-            )?,
-        )?;
-        let extra_error = store
-            .displaced_blocks_for_event(2, NonZeroU32::new(2).ok_or("zero limit")?)
-            .err()
-            .ok_or("extra event row above the reverted range must fail")?;
-        assert!(extra_error.to_string().contains("canonical reorg event"));
-        store
-            .bounded_open
-            .db
-            .delete_cf(&archive_family, extra_key)?;
-
         let (raw_mismatch_replay, _) = displaced_archive_block_two()?;
         let roots = displaced_archive_roots();
         let second_key =
@@ -2107,7 +2062,7 @@ mod tests {
             )?,
         )?;
         let raw_error = store
-            .newest_displaced_blocks(NonZeroU32::new(2).ok_or("zero limit")?)
+            .displaced_block_by_hash(BlockHash::from_bytes([22; 32]))
             .err()
             .ok_or("raw digest mismatch must fail")?;
         assert!(raw_error.to_string().contains("raw block bytes"));
@@ -2129,7 +2084,7 @@ mod tests {
             replay(BlockHeight::new(2), [22; 32], [11; 32]).into_bytes(),
         )?;
         let zero_coinbase_error = store
-            .newest_displaced_blocks(NonZeroU32::new(1).ok_or("zero limit")?)
+            .displaced_block_by_hash(BlockHash::from_bytes([22; 32]))
             .err()
             .ok_or("archive replay without coinbase must fail")?;
         assert!(
@@ -2140,7 +2095,7 @@ mod tests {
 
         overwrite_second_archive_replay(&store, displaced_archive_late_coinbase_replay()?)?;
         let late_coinbase_error = store
-            .newest_displaced_blocks(NonZeroU32::new(1).ok_or("zero limit")?)
+            .displaced_block_by_hash(BlockHash::from_bytes([22; 32]))
             .err()
             .ok_or("archive replay with a late coinbase must fail")?;
         assert!(late_coinbase_error.to_string().contains("tx[0]"));

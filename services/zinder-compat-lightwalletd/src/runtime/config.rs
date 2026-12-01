@@ -30,7 +30,7 @@ use zinder_runtime::{
 use zinder_source::{NodeFallbackSections, NodeSection, NodeTarget};
 use zinder_store::{
     CanonicalReorgPolicy, CanonicalStoreBuildPlanError, CanonicalStoreRequirements,
-    RocksDbResourceBudget, StoreError,
+    RocksDbResourceBudget,
 };
 
 use crate::{
@@ -156,10 +156,6 @@ pub enum LightwalletdConfigError {
     /// Layered configuration loading or validation failed.
     #[error(transparent)]
     Config(#[from] ConfigError),
-
-    /// Shared store error.
-    #[error(transparent)]
-    Store(#[from] StoreError),
 
     /// Canonical store error.
     #[error(transparent)]

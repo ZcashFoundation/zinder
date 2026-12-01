@@ -184,7 +184,7 @@ listener's address source.
   their error vocabulary.
 - Library crates expose per-boundary `thiserror` enums. Public domain crates
   never expose `tonic::Status`, `rocksdb` types, or transport client errors.
-  Each server boundary error (`QueryError`, `StoreError`, `ExplorerError`)
+  Each server boundary error (`QueryError`, `ExplorerError`)
   implements `zinder_proto::BoundaryError` to name its `ErrorReason`.
 
 ### Client SDK rules

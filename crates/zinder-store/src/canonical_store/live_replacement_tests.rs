@@ -117,8 +117,12 @@ fn assert_maximum_depth_replacement_lifecycle(
         BlockId::new(BlockHeight::new(2), BlockHash::from_bytes([2; 32]))
     );
     assert_eq!(store.displaced_block_count()?, 2);
-    let event_blocks =
-        store.displaced_blocks_for_event(2, NonZeroU32::new(2).ok_or("zero limit")?)?;
+    let event_blocks = store
+        .displaced_block_summary_page(None, NonZeroU32::new(16).ok_or("zero limit")?)?
+        .blocks
+        .into_iter()
+        .filter(|block| block.displacement_event_sequence == 2)
+        .collect::<Vec<_>>();
     assert_eq!(
         event_blocks
             .iter()
@@ -559,8 +563,10 @@ fn repeatedly_displaced_block_hash_reopens_and_resolves_its_newest_occurrence()
     );
     assert_eq!(
         store
-            .displaced_blocks_for_event(2, NonZeroU32::new(2).ok_or("zero limit")?)?
-            .last()
+            .displaced_block_summary_page(None, NonZeroU32::new(16).ok_or("zero limit")?)?
+            .blocks
+            .iter()
+            .rfind(|block| block.displacement_event_sequence == 2)
             .ok_or("original displacement is absent")?
             .block_hash,
         BlockHash::from_bytes([3; 32])

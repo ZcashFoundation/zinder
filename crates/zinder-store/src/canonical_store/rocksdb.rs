@@ -703,7 +703,6 @@ impl RocksDbCanonicalStore {
         };
         let replay_tail =
             validate_ready_publication(ctx, &build_plan, reorg_policy, &opened_ready_evidence)?;
-        super::displaced_archive::backfill_displaced_root_index_if_absent(&bounded_open.db)?;
         let initial_mempool_event_sequence = read_initial_mempool_event_sequence(&bounded_open.db)?;
         Ok(Self {
             bounded_open,

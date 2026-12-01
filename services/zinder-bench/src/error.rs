@@ -70,13 +70,6 @@ pub enum BenchError {
         /// Engine-specific failure description without credentials.
         reason: String,
     },
-    /// A canonical-store operation failed.
-    #[error("store error: {source}")]
-    Store {
-        /// Underlying store failure.
-        #[source]
-        source: zinder_store::StoreError,
-    },
     /// Fresh canonical construction failed.
     #[error("canonical storage lifecycle construction error: {source}")]
     CanonicalConstruction {
@@ -200,12 +193,6 @@ impl From<zinder_ingest::CanonicalBlockConstructionError> for BenchError {
         Self::CanonicalBlockConstruction {
             source: Box::new(source),
         }
-    }
-}
-
-impl From<zinder_store::StoreError> for BenchError {
-    fn from(source: zinder_store::StoreError) -> Self {
-        Self::Store { source }
     }
 }
 

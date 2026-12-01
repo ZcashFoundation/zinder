@@ -15,10 +15,10 @@ use zinder_store::{
     RocksDbResourceBudget, open_bounded_rocksdb,
 };
 use zinder_wallet_projection::{
-    WalletAddressTransaction, WalletAddressTransactionHistoryPage, WalletAddressTransactionKey,
+    WalletAddressTransactionHistoryPage, WalletAddressTransactionKey,
     WalletAddressUnspentOutputKey, WalletAddressUnspentOutputsPage, WalletCanonicalSourceIdentity,
-    WalletProjectionBuildState, WalletProjectionReadyEvidence, WalletReorgUndo, WalletSpentOutput,
-    WalletUnspentOutput, WalletUtxoSetSummary,
+    WalletProjectionBuildState, WalletProjectionReadyEvidence, WalletSpentOutput,
+    WalletUnspentOutput,
 };
 
 use crate::{
@@ -244,14 +244,6 @@ impl RocksDbWalletSecondary {
         self.store.find_spent_output(outpoint)
     }
 
-    /// Resolves one exact address-ordered unspent-output index key.
-    pub fn find_unspent_output_by_address_key(
-        &self,
-        key: WalletAddressUnspentOutputKey,
-    ) -> Result<Option<WalletUnspentOutput>, RocksDbWalletError> {
-        self.store.find_unspent_output_by_address_key(key)
-    }
-
     /// Returns one bounded page of current outputs for an address.
     pub fn address_unspent_outputs_page(
         &self,
@@ -278,14 +270,6 @@ impl RocksDbWalletSecondary {
             after,
             page_size,
         )
-    }
-
-    /// Returns one exact address-transaction row.
-    pub fn find_address_transaction(
-        &self,
-        key: WalletAddressTransactionKey,
-    ) -> Result<Option<WalletAddressTransaction>, RocksDbWalletError> {
-        self.store.find_address_transaction(key)
     }
 
     /// Returns one bounded page of transaction history for an address.
@@ -316,26 +300,12 @@ impl RocksDbWalletSecondary {
         )
     }
 
-    /// Returns one retained reorg-undo record by block height.
-    pub fn find_reorg_undo(
-        &self,
-        block_height: BlockHeight,
-    ) -> Result<Option<WalletReorgUndo>, RocksDbWalletError> {
-        self.store.find_reorg_undo(block_height)
-    }
-
     /// Returns one address's current balance, with an absent row represented as zero.
     pub fn address_balance(
         &self,
         address_script_hash: TransparentAddressScriptHash,
     ) -> Result<u64, RocksDbWalletError> {
         self.store.address_balance(address_script_hash)
-    }
-
-    /// Returns the complete current UTXO aggregate committed by READY.
-    #[must_use]
-    pub const fn utxo_summary(&self) -> &WalletUtxoSetSummary {
-        self.store.utxo_summary()
     }
 
     /// Returns the filesystem I/O mode selected for this secondary.

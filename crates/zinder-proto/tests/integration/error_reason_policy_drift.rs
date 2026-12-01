@@ -4,7 +4,7 @@
 //! `FileDescriptorSet`: every `ErrorReason` value defined in the proto enum
 //! has a policy entry, and only the `ERROR_REASON_UNSPECIFIED` sentinel maps
 //! to the unspecified placeholder. The boundary enums (`QueryError`,
-//! `StoreError`, `ExplorerError`) each carry their own per-variant guard in
+//! `ExplorerError`) each carry their own per-variant guard in
 //! their owning crate asserting they never produce the sentinel.
 
 #![allow(

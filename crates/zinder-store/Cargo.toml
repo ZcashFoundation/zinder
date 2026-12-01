@@ -30,7 +30,6 @@ tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }
 tonic.workspace = true
-tonic-types.workspace = true
 tracing.workspace = true
 zinder-core = { workspace = true, features = ["commitment-tree-codec"] }
 zinder-proto.workspace = true
