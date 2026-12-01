@@ -104,18 +104,29 @@ the release claiming precision it does not have for native libraries.
     `rustc`. Reconsider a lower SDK MSRV only when a concrete Rust-source
     consumer needs it and CI covers the split dependency graph.
 
-12. **Edge images validate `main` without releasing it.** A maintainer
-    dispatches the `edge-images` workflow from `main`. It does not run on
-    every push. It compiles the `zinder` image target in `deploy/Dockerfile`
-    once per platform, using the restored BuildKit Cargo cache, and does not
-    reproduce the build or wait for the `release` environment. It publishes
-    the optimized amd64 image and the arm64 image under the tags `edge` and
-    `edge-<commit>` of `ghcr.io/zcashfoundation/zinder`. The index carries a
-    GitHub provenance attestation from `edge-images.yml`, and has no Cosign
-    signature or SBOM attestation. A dispatch from another branch can run a
-    modified copy of the workflow, so verification binds an edge image to
-    `main` by its attested source ref and commit. Edge tags never become a version tag or
-    `latest`. They are not a supported deployment artifact.
+12. **Edge and experimental branch images validate pre-release commits without releasing them.** A maintainer
+    dispatches the `edge-images` workflow manually on a branch ref
+    (`refs/heads/*`). It does not run on every push. It restores (and never
+    writes) the BuildKit Cargo cache and `zinder-build-base` layer cache,
+    compiles the `zinder` image target in `deploy/Dockerfile` once per
+    platform without reproducing the build or waiting for the `release`
+    environment, smoke-tests each platform, and publishes the optimized amd64
+    and arm64 multi-platform index:
+    - From `main`: publishes `edge` and `edge-<commit>` on
+      `ghcr.io/zcashfoundation/zinder`.
+    - From any non-`main` branch: publishes `exp-<branch>` (sanitized lowercase
+      OCI slug) and `exp-<commit>` on `ghcr.io/zcashfoundation/zinder`. Setting
+      `include_bench=true` on a non-`main` branch also publishes
+      `ghcr.io/zcashfoundation/zinder-bench` under the same `exp-*` tags so
+      benchmark campaigns can validate unmerged branch changes.
+
+    Every published index carries a GitHub provenance attestation from
+    `edge-images.yml` without a Cosign signature or SBOM attestation. A
+    non-`main` branch can modify its own copy of a workflow, so verification
+    binds each image to its expected `refs/heads/*` source ref and commit.
+    Neither `edge` nor `exp-*` tags ever become a version tag or `latest`,
+    a non-`main` dispatch never writes `edge`, and neither is a supported
+    deployment artifact.
 
 The release procedure and how operators verify a download are in
 [Releasing](../runbooks/releasing.md) and
@@ -127,11 +138,12 @@ The release procedure and how operators verify a download are in
   compatibility baseline. Waiting for `sync_compact_blocks` gives them a
   common recovery contract. Reopen if a committed consumer demonstrates a
   distribution requirement the pinned contract cannot meet.
-- Decision 12: Judgment. Pre-release validation needs a `main` image in
-  well under the time of two reproduced builds and an approval. The release
-  verification binds signatures to `release.yml` and a tag, so an edge index
-  can never pass as a release. Reopen if edge images become a supported
-  channel for operators.
+- Decision 12: Judgment. Pre-release validation needs a `main` or branch
+  validation image in well under the time of two reproduced builds and an
+  approval, while isolating unmerged branches from `edge`. The release
+  verification binds signatures to `release.yml` and a tag, so neither an
+  `edge` nor an `exp-*` index can ever pass as a release. Reopen if edge or
+  experimental branch images become a supported channel for operators.
 - Decision 11: Judgment. One MSRV keeps one supported Rust dependency graph. A
   concrete Rust-source consumer that needs a lower version and CI coverage of
   the split graph would reopen it.
@@ -195,6 +207,7 @@ The release procedure and how operators verify a download are in
 
 ## Revision history
 
+- 2026-12-01. Extended decision 12 so `edge-images` also supports manual dispatches from non-`main` branches under isolated `exp-<branch>` and `exp-<commit>` tags (plus optional `zinder-bench` when `include_bench=true`).
 - 2026-11-29. Decision 12 adds on-demand `edge` images from `main` for pre-release validation, and decision 6 scopes the approval gate to release publication.
 - 2026-11-28. Added portable image tags and a digest-pinned personal-node Compose manifest for baseline x86-64 hosts.
 - 2026-11-28. Decisions 10 and 11 record the implemented contract packaging, remaining SDK rollout gate, and workspace MSRV policy.

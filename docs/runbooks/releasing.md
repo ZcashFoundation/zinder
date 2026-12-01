@@ -97,6 +97,59 @@ reproduced or signed with Cosign, and they are never promoted to a version
 tag or `latest`, as [ADR-0022](../adrs/0022-release-artifacts.md) decision
 12 records.
 
+### Validate an unmerged branch with an experimental image
+
+To deploy and validate an unmerged branch without affecting `main` or the
+moving `edge` tag, dispatch `edge-images.yml` from that branch. Non-`main`
+dispatches restore cached third-party layers read-only, never save caches, and
+publish under isolated `exp-<branch>` (sanitized lowercase OCI slug) and
+`exp-<commit>` tags. Set `-f include_bench=true` when the validation campaign
+also needs `ghcr.io/zcashfoundation/zinder-bench` at the same `exp-*` tags.
+
+1. Dispatch the workflow from your branch, noting the time first:
+
+   ```bash
+   branch="$(git rev-parse --abbrev-ref HEAD)"
+   since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+   gh workflow run edge-images.yml --ref "$branch"
+   # Or also build zinder-bench for experimental benchmark campaigns:
+   # gh workflow run edge-images.yml --ref "$branch" -f include_bench=true
+   ```
+
+2. Wait for the dispatched run to appear and pass:
+
+   ```bash
+   run_id=""
+   until [[ -n "$run_id" ]]; do
+     sleep 5
+     run_id="$(gh run list --workflow edge-images.yml --event workflow_dispatch \
+       --branch "$branch" --user "$(gh api user --jq .login)" --created ">=${since}" \
+       --limit 1 --json databaseId --jq '.[0].databaseId // empty')"
+   done
+   commit="$(gh run view "$run_id" --json headSha --jq .headSha)"
+   gh run watch "$run_id" --exit-status
+   ```
+
+3. Resolve the experimental index digest and verify that `edge-images.yml`
+   built it from that branch ref and commit:
+
+   ```bash
+   image=ghcr.io/zcashfoundation/zinder
+   digest="$(docker buildx imagetools inspect "${image}:exp-${commit}" --format '{{json .Manifest}}' | jq -er '.digest')"
+   gh attestation verify "oci://${image}@${digest}" \
+     --repo ZcashFoundation/zinder \
+     --signer-workflow ZcashFoundation/zinder/.github/workflows/edge-images.yml \
+     --source-ref "refs/heads/${branch}" \
+     --source-digest "$commit" \
+     --deny-self-hosted-runners
+   printf '%s@%s\n' "$image" "$digest"
+   ```
+
+   If `include_bench=true` was set, inspect and verify
+   `ghcr.io/zcashfoundation/zinder-bench:exp-${commit}` the same way. Pin the
+   verified `@sha256:...` digest in experimental deployments rather than the
+   mutable `exp-<branch>` tag.
+
 ## Prepare the release
 
 1. Ask Changie for the version that the pending fragments imply:
