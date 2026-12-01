@@ -6636,7 +6636,11 @@ async fn forward_realtime_events(
                 break;
             },
             client_message = websocket.recv() => match client_message {
-                Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                Some(Ok(Message::Close(_))) => {
+                    acknowledge_peer_close(&mut websocket).await;
+                    break;
+                }
+                Some(Err(_)) | None => break,
                 Some(Ok(_)) => {}
             },
             dispatch = realtime_events.recv() => match dispatch {
@@ -6674,6 +6678,17 @@ async fn forward_realtime_events(
             }
         }
     }
+}
+
+/// Sends the close reply that answers a client's close frame.
+///
+/// Tungstenite queues that reply when the client's close frame arrives but
+/// writes it only on the next read, write, or flush. Dropping the socket right
+/// after `Message::Close` ends the TCP connection without it, and the client
+/// sees code 1006. The next read flushes the echoed code and reason, then
+/// reports the connection closed.
+async fn acknowledge_peer_close(websocket: &mut WebSocket) {
+    let _ = tokio::time::timeout(REALTIME_SEND_TIMEOUT, websocket.recv()).await;
 }
 
 async fn close_realtime_websocket(websocket: &mut WebSocket, code: u16, reason: &'static str) {

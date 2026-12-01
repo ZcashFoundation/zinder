@@ -162,7 +162,7 @@ The root WebSocket is live only. A new connection receives frames from the momen
 - `privacy_stats` follows each committed range when the privacy statistics route can answer. Against `zinder-query` alone it is skipped.
 - `mempool_tx` and `mempool_removed` follow the wallet mempool event stream. A removal frame carries the reason, `mined` or `invalidated`. An [opaque mempool entry](wallet-data-plane.md#opaque-mempool-entries) sends no `mempool_tx` frame, but its removal still sends `mempool_removed`.
 
-The adapter closes a connection with code 1013 when the client takes more than 5 seconds to accept a frame or falls behind the event buffer, and when the adapter loses its event source. It closes with code 1001 when the adapter shuts down.
+The adapter closes a connection with code 1013 when the client takes more than 5 seconds to accept a frame or falls behind the event buffer, and when the adapter loses its event source. It closes with code 1001 when the adapter shuts down. When the client closes first, the adapter echoes the client's close code and reason before it ends the connection.
 
 ## Consensus economics
 
