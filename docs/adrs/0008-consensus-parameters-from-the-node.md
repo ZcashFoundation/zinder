@@ -12,7 +12,7 @@ The table also changes over time. A node release can announce a future upgrade, 
 
 ## Decision
 
-1. **The running node is the source of truth on every network**, Mainnet and Testnet included. Zinder reads the table from the node's `getblockchaininfo.upgrades` and carries upgrade names verbatim, so a new upgrade needs no Zinder code change. Production code never consults library-default activation constants.
+1. **The running node is the source of truth for activations on every network**, Mainnet and Testnet included. Zinder reads the table from the node's `getblockchaininfo.upgrades` and carries upgrade names verbatim, so a new upgrade needs no Zinder code change. Activation names, heights, and consensus branch ids come only from the node, and production code never consults library-default activation constants for them. Per-upgrade consensus parameters that the node's table does not carry, such as target block spacing, the default expiry delta, and the block size limit, come from the pinned `zebra-chain` cohort and change only with a cohort bump. Code looks them up for the upgrade active at a height and never writes a duration as a fixed block count, so a spacing change such as NU7's needs only the cohort bump that brings it.
 2. **Only the canonical writer admits the table.** At startup, ingest fetches the table and verifies that the node's genesis block matches the configured network before it admits the endpoint. Only the writer admits schedule revisions. A reader that verifies a node endpoint for broadcast or node-backed reads also reads that node's table, only to compare it with the admitted schedule.
 3. **Consumers receive the table when they are built.** No component falls back to the pre-Overwinter branch id when the table is missing. A misconfigured component refuses to start instead of reporting branch id 0 forever.
 4. **The writer admits each new table as a revision.** The table fingerprinted at construction stays immutable. The first READY publication includes schedule revision 1 from that table. When ingest opens a READY store, it compares the node's table with the store:
@@ -48,6 +48,7 @@ The table also changes over time. A node release can announce a future upgrade, 
 
 ## Revision history
 
+- 2026-12-02. Decision 1 separates the parameters the node supplies from those the pinned `zebra-chain` cohort supplies, and forbids durations written as fixed block counts.
 - 2026-11-24. Decisions 4 and 6 bind schedule revision 1 to the READY publication.
 
 - 2026-11-23. Decision 2 says readers read a node's table only to verify an endpoint.
