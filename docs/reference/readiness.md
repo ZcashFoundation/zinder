@@ -93,7 +93,7 @@ private ops listener. Keep the remaining ops routes on the private network.
 | `served_epoch_age_seconds` | Seconds since the writer committed the served epoch. Omitted when unknown. |
 
 The supervisor reports the chain epoch of its native wallet query role when
-available, followed by its compact-block compatibility role. The last
+available, followed by its lightwalletd compatibility role. The last
 published epoch can still appear while a role is degraded. Status includes
 only the fields listed above.
 
@@ -156,7 +156,7 @@ See [Deploying the single-volume container](../runbooks/deploying-single-volume.
 
 ## gRPC health
 
-`zinder-query`, `zinder-explorer`, and all three serving modes of
+`zinder-query`, `zinder-explorer`, and both serving modes of
 `zinder-compat-lightwalletd` serve [`grpc.health.v1.Health`](https://github.com/grpc/grpc/blob/master/doc/health-checking.md)
 (`Check` and `Watch`) on their public gRPC listeners. gRPC-aware load
 balancers, Envoy, and Kubernetes `grpc` probes can then ask the serving port
@@ -437,7 +437,7 @@ The readiness report lists reader dependency failures under `degraded`.
 See [Node source boundary](../architecture/node-source-boundary.md#capabilities)
 for endpoint verification.
 
-### Canonical-only compatibility readers
+### Light-wallet compatibility readers
 
 Light-wallet readiness follows the published canonical generation and its
 writer attestation. At admission, it checks both the writer's canonical fence

@@ -610,14 +610,10 @@ impl IngestControlInput {
 
 impl WalletServingReadiness {
     /// Starts the composition native query and lightwalletd compatibility
-    /// wallet serving share: the serving pair unadmitted, and the node source
+    /// serve paths use: the storage admission unadmitted, and the node source
     /// and ingest control as dependencies not yet observed.
-    ///
-    /// Both runtimes call the node to broadcast, and compatibility also to
-    /// read the standard fee. Both call ingest control for mempool reads and
-    /// unmined transaction lookups, so each runs both dependency probes.
     #[must_use]
-    pub fn with_node_and_ingest_control(runtime: Readiness) -> Self {
+    pub fn new(runtime: Readiness) -> Self {
         Self::with_dependencies(
             runtime,
             &[ReadinessInput::NodeSource, ReadinessInput::IngestControl],
@@ -625,6 +621,7 @@ impl WalletServingReadiness {
     }
 
     /// Starts a composition whose readiness is the serving pair alone.
+    #[doc(hidden)]
     #[must_use]
     pub fn pair_only(runtime: Readiness) -> Self {
         Self::with_dependencies(runtime, &[])
@@ -3000,7 +2997,7 @@ mod tests {
         use zinder_runtime::ReadinessInput::{IngestControl, NodeSource};
 
         let runtime = zinder_runtime::Readiness::default();
-        let readiness = WalletServingReadiness::with_node_and_ingest_control(runtime.clone());
+        let readiness = WalletServingReadiness::new(runtime.clone());
         let visible_height = Some(42);
         let node_failure = zinder_runtime::ReadinessCause::NodeUnavailable(
             zinder_runtime::NodeUnavailableDetail::first_iteration(
@@ -3075,7 +3072,7 @@ mod tests {
         const ITERATIONS: usize = 2_048;
 
         let runtime = zinder_runtime::Readiness::default();
-        let readiness = WalletServingReadiness::with_node_and_ingest_control(runtime.clone());
+        let readiness = WalletServingReadiness::new(runtime.clone());
         readiness.publish_pair_state(zinder_runtime::ReadinessState::ready(Some(42)));
         let iteration_start = Arc::new(Barrier::new(3));
         let iteration_complete = Arc::new(Barrier::new(3));
@@ -3137,7 +3134,7 @@ mod tests {
             .clone();
         let admitted_capabilities = capabilities.clone();
         let runtime = zinder_runtime::Readiness::default();
-        let readiness = WalletServingReadiness::with_node_and_ingest_control(runtime.clone());
+        let readiness = WalletServingReadiness::new(runtime.clone());
         readiness.publish_pair_state(zinder_runtime::ReadinessState::ready(Some(1)));
         readiness.publish_ingest_control_cause(zinder_runtime::ReadinessCause::Ready);
         let cancel = CancellationToken::new();
@@ -3206,7 +3203,7 @@ mod tests {
         let query = WalletServingQuery::from_serving_pair_slot(slot.clone())
             .with_node_broadcast(Some(nodes.clone()));
         let runtime = zinder_runtime::Readiness::default();
-        let readiness = WalletServingReadiness::with_node_and_ingest_control(runtime.clone());
+        let readiness = WalletServingReadiness::new(runtime.clone());
         readiness.publish_pair_state(zinder_runtime::ReadinessState::ready(Some(1)));
         readiness.publish_ingest_control_cause(zinder_runtime::ReadinessCause::Ready);
         let cancel = CancellationToken::new();
@@ -3244,7 +3241,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let (slot, _store) = regtest_serving_pair_slot()?;
         let runtime = zinder_runtime::Readiness::default();
-        let readiness = WalletServingReadiness::with_node_and_ingest_control(runtime.clone());
+        let readiness = WalletServingReadiness::new(runtime.clone());
         readiness.publish_pair_state(zinder_runtime::ReadinessState::ready(Some(1)));
         readiness.publish_ingest_control_cause(zinder_runtime::ReadinessCause::Ready);
         let cancel = CancellationToken::new();
@@ -3292,7 +3289,7 @@ mod tests {
             "a configured node advertises broadcast before its first contact"
         );
         let runtime = zinder_runtime::Readiness::default();
-        let readiness = WalletServingReadiness::with_node_and_ingest_control(runtime.clone());
+        let readiness = WalletServingReadiness::new(runtime.clone());
         readiness.publish_pair_state(zinder_runtime::ReadinessState::ready(Some(1)));
         readiness.publish_ingest_control_cause(zinder_runtime::ReadinessCause::Ready);
         let cancel = CancellationToken::new();
@@ -3348,7 +3345,7 @@ mod tests {
         let query = WalletServingQuery::from_serving_pair_slot(slot.clone())
             .with_node_broadcast(Some(nodes.clone()));
         let runtime = zinder_runtime::Readiness::default();
-        let readiness = WalletServingReadiness::with_node_and_ingest_control(runtime.clone());
+        let readiness = WalletServingReadiness::new(runtime.clone());
         readiness.publish_pair_state(zinder_runtime::ReadinessState::ready(Some(1)));
         readiness.publish_ingest_control_cause(zinder_runtime::ReadinessCause::Ready);
         let cancel = CancellationToken::new();
@@ -3393,7 +3390,7 @@ mod tests {
         let query = WalletServingQuery::from_serving_pair_slot(slot.clone())
             .with_node_broadcast(Some(nodes.clone()));
         let runtime = zinder_runtime::Readiness::default();
-        let readiness = WalletServingReadiness::with_node_and_ingest_control(runtime.clone());
+        let readiness = WalletServingReadiness::new(runtime.clone());
         readiness.publish_pair_state(zinder_runtime::ReadinessState::ready(Some(1)));
         readiness.publish_ingest_control_cause(zinder_runtime::ReadinessCause::Ready);
         let cancel = CancellationToken::new();
@@ -3441,7 +3438,7 @@ mod tests {
         let nodes =
             crate::OrderedBroadcaster::new(primary.clone(), [standby.clone(), fallback.clone()]);
         let runtime = zinder_runtime::Readiness::default();
-        let readiness = WalletServingReadiness::with_node_and_ingest_control(runtime.clone());
+        let readiness = WalletServingReadiness::new(runtime.clone());
         readiness.publish_pair_state(zinder_runtime::ReadinessState::ready(Some(1)));
         readiness.publish_ingest_control_cause(zinder_runtime::ReadinessCause::Ready);
         let cancel = CancellationToken::new();
@@ -3485,9 +3482,7 @@ mod tests {
         let nodes = crate::OrderedBroadcaster::new(primary.clone(), [standby.clone()]);
         let query = WalletServingQuery::from_serving_pair_slot(slot.clone())
             .with_node_broadcast(Some(nodes.clone()));
-        let readiness = WalletServingReadiness::with_node_and_ingest_control(
-            zinder_runtime::Readiness::default(),
-        );
+        let readiness = WalletServingReadiness::new(zinder_runtime::Readiness::default());
         let cancel = CancellationToken::new();
         let handle = spawn_wallet_node_readiness_probe(
             Some(nodes.clone()),
@@ -3553,7 +3548,7 @@ mod tests {
         let query = WalletServingQuery::from_serving_pair_slot(slot.clone())
             .with_node_broadcast(Some(nodes.clone()));
         let runtime = zinder_runtime::Readiness::default();
-        let readiness = WalletServingReadiness::with_node_and_ingest_control(runtime.clone());
+        let readiness = WalletServingReadiness::new(runtime.clone());
         readiness.publish_pair_state(zinder_runtime::ReadinessState::ready(Some(1)));
         readiness.publish_ingest_control_cause(zinder_runtime::ReadinessCause::Ready);
         let cancel = CancellationToken::new();
@@ -3610,9 +3605,7 @@ mod tests {
             .await?;
         let mut source = MutableHealthSource::new()?;
         source.node_activations = primaries.activations.clone();
-        let readiness = WalletServingReadiness::with_node_and_ingest_control(
-            zinder_runtime::Readiness::default(),
-        );
+        let readiness = WalletServingReadiness::new(zinder_runtime::Readiness::default());
         let cancel = CancellationToken::new();
         let handle = spawn_wallet_node_readiness_probe(
             Some(crate::OrderedBroadcaster::new(source.clone(), [])),
@@ -3663,7 +3656,7 @@ mod tests {
         let query = WalletServingQuery::from_serving_pair_slot(slot.clone())
             .with_node_broadcast(Some(node.clone()));
         let runtime = zinder_runtime::Readiness::default();
-        let readiness = WalletServingReadiness::with_node_and_ingest_control(runtime.clone());
+        let readiness = WalletServingReadiness::new(runtime.clone());
         readiness.publish_pair_state(zinder_runtime::ReadinessState::ready(Some(1)));
         readiness.publish_ingest_control_cause(zinder_runtime::ReadinessCause::Ready);
         let cancel = CancellationToken::new();
@@ -3707,7 +3700,7 @@ mod tests {
         source.stalled.store(true, Ordering::SeqCst);
         let (slot, _store) = regtest_serving_pair_slot()?;
         let runtime = zinder_runtime::Readiness::default();
-        let readiness = WalletServingReadiness::with_node_and_ingest_control(runtime);
+        let readiness = WalletServingReadiness::new(runtime);
         let cancel = CancellationToken::new();
         let handle = spawn_wallet_node_readiness_probe(
             Some(crate::OrderedBroadcaster::new(source.clone(), [])),
@@ -3737,7 +3730,7 @@ mod tests {
                 .await?;
         let direct_ingest_control = admitted_ingest_control.clone();
         let runtime = zinder_runtime::Readiness::default();
-        let readiness = WalletServingReadiness::with_node_and_ingest_control(runtime.clone());
+        let readiness = WalletServingReadiness::new(runtime.clone());
         readiness.publish_pair_state(zinder_runtime::ReadinessState::ready(Some(1)));
         readiness.publish_node_source_cause(zinder_runtime::ReadinessCause::Ready);
         let cancel = CancellationToken::new();
@@ -3796,7 +3789,7 @@ mod tests {
             AdmittedIngestControl::connect(&writer_control.endpoint, None, Network::ZcashRegtest)
                 .await?;
         let runtime = zinder_runtime::Readiness::default();
-        let readiness = WalletServingReadiness::with_node_and_ingest_control(runtime.clone());
+        let readiness = WalletServingReadiness::new(runtime.clone());
         readiness.publish_pair_state(zinder_runtime::ReadinessState::ready(Some(1)));
         readiness.publish_node_source_cause(zinder_runtime::ReadinessCause::Ready);
         let cancel = CancellationToken::new();
@@ -3893,7 +3886,7 @@ mod tests {
             AdmittedIngestControl::connect(&writer_control.endpoint, None, Network::ZcashRegtest)
                 .await?;
         let runtime = zinder_runtime::Readiness::default();
-        let readiness = WalletServingReadiness::with_node_and_ingest_control(runtime.clone());
+        let readiness = WalletServingReadiness::new(runtime.clone());
         readiness.publish_pair_state(zinder_runtime::ReadinessState::serving_pair_stale(
             0,
             1,
@@ -3962,7 +3955,7 @@ mod tests {
             AdmittedIngestControl::connect(ingest_fixture.endpoint(), None, Network::ZcashRegtest)
                 .await?;
         let runtime = zinder_runtime::Readiness::default();
-        let readiness = WalletServingReadiness::with_node_and_ingest_control(runtime.clone());
+        let readiness = WalletServingReadiness::new(runtime.clone());
         readiness.publish_pair_state(zinder_runtime::ReadinessState::ready(Some(1)));
         readiness.publish_node_source_cause(zinder_runtime::ReadinessCause::Ready);
         let cancel = CancellationToken::new();
@@ -4039,7 +4032,7 @@ mod tests {
             AdmittedIngestControl::connect(ingest_fixture.endpoint(), None, Network::ZcashRegtest)
                 .await?;
         let runtime = zinder_runtime::Readiness::default();
-        let readiness = WalletServingReadiness::with_node_and_ingest_control(runtime.clone());
+        let readiness = WalletServingReadiness::new(runtime.clone());
         readiness.publish_pair_state(zinder_runtime::ReadinessState::ready(Some(1)));
         readiness.publish_node_source_cause(zinder_runtime::ReadinessCause::Ready);
         let cancel = CancellationToken::new();
@@ -4101,7 +4094,7 @@ mod tests {
         );
         let admitted_capabilities = capabilities.clone();
         let runtime = zinder_runtime::Readiness::default();
-        let readiness = WalletServingReadiness::with_node_and_ingest_control(runtime.clone());
+        let readiness = WalletServingReadiness::new(runtime.clone());
         readiness.publish_pair_state(zinder_runtime::ReadinessState::ready(Some(1)));
         readiness.publish_node_source_cause(zinder_runtime::ReadinessCause::Ready);
         let cancel = CancellationToken::new();
@@ -4261,7 +4254,7 @@ mod tests {
         );
 
         let runtime = zinder_runtime::Readiness::default();
-        let readiness = WalletServingReadiness::with_node_and_ingest_control(runtime.clone());
+        let readiness = WalletServingReadiness::new(runtime.clone());
         readiness.publish_pair_state(zinder_runtime::ReadinessState::ready(Some(visible_height)));
         let cancel = CancellationToken::new();
         let node_probe = spawn_wallet_node_readiness_probe(
@@ -5585,8 +5578,7 @@ mod tests {
             }
         });
         let readiness = zinder_runtime::Readiness::default();
-        let serving_readiness =
-            WalletServingReadiness::with_node_and_ingest_control(readiness.clone());
+        let serving_readiness = WalletServingReadiness::new(readiness.clone());
         serving_readiness.publish_node_source_cause(zinder_runtime::ReadinessCause::Ready);
         let (mut publisher, _slot) =
             WalletServingPairPublisher::bootstrap_from_writer_status_endpoint(
@@ -6131,8 +6123,7 @@ mod tests {
         });
 
         let readiness = zinder_runtime::Readiness::default();
-        let serving_readiness =
-            WalletServingReadiness::with_node_and_ingest_control(readiness.clone());
+        let serving_readiness = WalletServingReadiness::new(readiness.clone());
         serving_readiness.publish_node_source_cause(zinder_runtime::ReadinessCause::Ready);
         let (mut publisher, _slot) =
             WalletServingPairPublisher::bootstrap_from_writer_status_endpoint(
@@ -6313,8 +6304,7 @@ mod tests {
             }
         });
         let readiness = zinder_runtime::Readiness::default();
-        let serving_readiness =
-            WalletServingReadiness::with_node_and_ingest_control(readiness.clone());
+        let serving_readiness = WalletServingReadiness::new(readiness.clone());
         let (mut publisher, slot) =
             WalletServingPairPublisher::bootstrap_from_writer_status_endpoint(
                 wallet_serving_pair_config(
@@ -6516,8 +6506,7 @@ mod tests {
                 .exists()
         );
         let readiness = zinder_runtime::Readiness::default();
-        let serving_readiness =
-            WalletServingReadiness::with_node_and_ingest_control(readiness.clone());
+        let serving_readiness = WalletServingReadiness::new(readiness.clone());
         let (mut publisher, slot) =
             WalletServingPairPublisher::bootstrap_with_admitted_ingest_control(
                 wallet_serving_pair_config(

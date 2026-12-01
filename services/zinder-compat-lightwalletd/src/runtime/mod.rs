@@ -1,7 +1,7 @@
 //! Reusable runtime entrypoints and CLI parsing for `zinder-compat-lightwalletd`.
 
-mod compact_block_serving;
-pub mod config;
+mod config;
+mod light_wallet_serving;
 pub(crate) mod listener;
 mod supervision;
 
@@ -36,13 +36,13 @@ use crate::{
     TipWait, spawn_ingest_control_tip_change_publisher, spawn_node_tip_witness,
 };
 
-pub use compact_block_serving::CompactBlockServingError;
 pub use config::{
     CompatServing, LightwalletdConfig, LightwalletdConfigError, LightwalletdConfigOverrides,
     lightwalletd_config_toml, load_lightwalletd_config, load_lightwalletd_config_with_env,
     resolve_lightwalletd_config_from_raw,
 };
-use supervision::{CompactBlocksServingTasks, WalletServingTasks};
+pub use light_wallet_serving::LightWalletServingError;
+use supervision::{LightWalletServingTasks, WalletServingTasks};
 
 /// Command-line interface for the `zinder-compat-lightwalletd` gRPC server.
 #[derive(Parser)]
@@ -321,7 +321,7 @@ async fn execute_wallet(
             zinder_runtime::ConfigError::invalid("wallet serving requires wallet.rocksdb"),
         ));
     };
-    let serving_readiness = WalletServingReadiness::with_node_and_ingest_control(readiness.clone());
+    let serving_readiness = WalletServingReadiness::new(readiness.clone());
     let admit_ingest_control_phase = StartupPhase::AdmitIngestControl.start();
     let ingest_control = match AdmittedIngestControl::connect(
         &lightwalletd_config.ingest_control_addr,
@@ -555,11 +555,11 @@ async fn execute_light_wallet(
         |health| health.poll_interval,
     );
     let serving_readiness =
-        compact_block_serving::CompactServingReadiness::for_light_wallet(readiness.clone());
+        light_wallet_serving::LightWalletServingReadiness::new(readiness.clone());
     let start_api_phase = StartupPhase::StartApi.start();
     let open_storage_phase = StartupPhase::OpenStorage.start();
-    let (publisher, slot) = compact_block_serving::CompactBlockPublisher::bootstrap(
-        compact_block_serving::CompactBlockServingConfig {
+    let (publisher, slot) = light_wallet_serving::LightWalletPublisher::bootstrap(
+        light_wallet_serving::LightWalletServingConfig {
             canonical_primary_path: lightwalletd_config.storage.path.clone(),
             canonical_secondary_root: lightwalletd_config.storage.secondary_path.clone(),
             network: lightwalletd_config.network,
@@ -579,7 +579,7 @@ async fn execute_light_wallet(
         lightwalletd_config.ingest_control_bearer_token.as_ref(),
     )
     .await
-    .map_err(LightwalletdConfigError::CompactServing)?;
+    .map_err(LightwalletdConfigError::LightWalletServing)?;
     let visible_height = Some(slot.capture().event_fence().visible_tip().height.value());
     open_storage_phase.complete();
     let (incoming, listen_addr) = listener::bind(lightwalletd_config.listen_addr)?;
@@ -628,15 +628,15 @@ async fn execute_light_wallet(
         &lightwalletd_config,
         &readiness,
     )?;
-    let tasks = CompactBlocksServingTasks {
-        compact_block_publisher: publisher.spawn(cancel.clone(), runtime.serving_drained()),
+    let tasks = LightWalletServingTasks {
+        canonical_publisher: publisher.spawn(cancel.clone(), runtime.serving_drained()),
+        node_readiness_probe: node_probe,
+        ingest_control_readiness_probe: ingest_probe,
+        tip_change_publisher: tip_publisher,
         node_tip_witness: node_tip_witness_handle,
         operations: ops_handle,
     }
-    .supervised()
-    .with("light-wallet node probe", node_probe)
-    .with("light-wallet ingest probe", ingest_probe)
-    .with("tip-change publisher", tip_publisher);
+    .supervised();
     metrics::gauge!("zinder_compat_serving_info", "serving" => lightwalletd_config.serving.as_str()).set(1.0);
     tracing::info!(
         target: "zinder::compat_lightwalletd",

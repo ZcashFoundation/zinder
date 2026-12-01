@@ -14,7 +14,7 @@
 //!
 //! Each chunk after the first is read at the chain view current when the
 //! server reads it, so a stream never holds a serving pair or a
-//! compact-blocks generation while it waits for its client. The stream's
+//! canonical generation while it waits for its client. The stream's
 //! reader reads the next chunk while the response sends the one before it,
 //! and the stream holds at most those two chunks. A later chunk continues
 //! the stream only when it links by hash to the last block the stream sent.

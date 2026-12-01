@@ -5,7 +5,7 @@ use tokio::task::JoinHandle;
 use zinder_query::WalletServingPairTeardownError;
 use zinder_runtime::{OpsEndpointHandle, SupervisedTasks};
 
-use super::compact_block_serving::CompactBlockServingError;
+use super::light_wallet_serving::LightWalletServingError;
 
 /// The background tasks of wallet serving.
 pub(crate) struct WalletServingTasks {
@@ -33,16 +33,25 @@ impl WalletServingTasks {
 }
 
 /// The background tasks of light-wallet canonical serving.
-pub(crate) struct CompactBlocksServingTasks {
-    pub(crate) compact_block_publisher: JoinHandle<Result<(), CompactBlockServingError>>,
+pub(crate) struct LightWalletServingTasks {
+    pub(crate) canonical_publisher: JoinHandle<Result<(), LightWalletServingError>>,
+    pub(crate) node_readiness_probe: JoinHandle<()>,
+    pub(crate) ingest_control_readiness_probe: JoinHandle<()>,
+    pub(crate) tip_change_publisher: JoinHandle<()>,
     pub(crate) node_tip_witness: JoinHandle<()>,
     pub(crate) operations: Option<OpsEndpointHandle>,
 }
 
-impl CompactBlocksServingTasks {
+impl LightWalletServingTasks {
     pub(crate) fn supervised(self) -> SupervisedTasks {
         SupervisedTasks::new()
-            .with_fallible("compact-block publisher", self.compact_block_publisher)
+            .with_fallible("canonical publisher", self.canonical_publisher)
+            .with("light-wallet node probe", self.node_readiness_probe)
+            .with(
+                "light-wallet ingest probe",
+                self.ingest_control_readiness_probe,
+            )
+            .with("tip-change publisher", self.tip_change_publisher)
             .with("node-tip witness", self.node_tip_witness)
             .with_operations_endpoint(self.operations)
     }
@@ -59,7 +68,7 @@ mod tests {
         spawn_ops_endpoint_for,
     };
 
-    use super::super::compact_block_serving::CompactServingReadiness;
+    use super::super::light_wallet_serving::LightWalletServingReadiness;
     use super::*;
 
     /// Spawns `task_name` as a task that has already ended when it is
@@ -151,8 +160,7 @@ mod tests {
             "node-tip witness",
         ] {
             let readiness = Readiness::default();
-            let serving_readiness =
-                WalletServingReadiness::with_node_and_ingest_control(readiness.clone());
+            let serving_readiness = WalletServingReadiness::new(readiness.clone());
             run_with_ended_task(
                 ended_task,
                 &readiness,
@@ -182,21 +190,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn every_compact_blocks_serving_task_is_supervised_by_name() {
-        for ended_task in ["compact-block publisher", "node-tip witness"] {
-            let serving_readiness = CompactServingReadiness::for_light_wallet(Readiness::default());
+    async fn every_light_wallet_serving_task_is_supervised_by_name() {
+        for ended_task in [
+            "canonical publisher",
+            "light-wallet node probe",
+            "light-wallet ingest probe",
+            "tip-change publisher",
+            "node-tip witness",
+        ] {
+            let serving_readiness = LightWalletServingReadiness::new(Readiness::default());
             let readiness = serving_readiness.runtime();
             run_with_ended_task(
                 ended_task,
                 &readiness,
                 || serving_readiness.publish_shutting_down(),
                 |runtime| {
-                    CompactBlocksServingTasks {
-                        compact_block_publisher: publisher_for(
-                            "compact-block publisher",
+                    LightWalletServingTasks {
+                        canonical_publisher: publisher_for(
+                            "canonical publisher",
                             ended_task,
                             runtime,
                         ),
+                        node_readiness_probe: task_for(
+                            "light-wallet node probe",
+                            ended_task,
+                            runtime,
+                        ),
+                        ingest_control_readiness_probe: task_for(
+                            "light-wallet ingest probe",
+                            ended_task,
+                            runtime,
+                        ),
+                        tip_change_publisher: task_for("tip-change publisher", ended_task, runtime),
                         node_tip_witness: task_for("node-tip witness", ended_task, runtime),
                         operations: None,
                     }
@@ -233,14 +258,17 @@ mod tests {
             operations: operations_endpoint().await?,
         }
         .supervised();
-        let compact_blocks_tasks = CompactBlocksServingTasks {
-            compact_block_publisher: tokio::spawn(async { Ok(()) }),
+        let light_wallet_tasks = LightWalletServingTasks {
+            canonical_publisher: tokio::spawn(async { Ok(()) }),
+            node_readiness_probe: tokio::spawn(async {}),
+            ingest_control_readiness_probe: tokio::spawn(async {}),
+            tip_change_publisher: tokio::spawn(async {}),
             node_tip_witness: tokio::spawn(async {}),
             operations: operations_endpoint().await?,
         }
         .supervised();
 
-        for tasks in [wallet_tasks, compact_blocks_tasks] {
+        for tasks in [wallet_tasks, light_wallet_tasks] {
             let names = format!("{tasks:?}");
             assert!(
                 names.contains("\"operations endpoint\""),

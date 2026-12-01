@@ -3,7 +3,7 @@
     reason = "Integration test names describe the behavior under test."
 )]
 
-mod bounded_ranges;
+mod compact_block_ranges;
 mod range_admission;
 mod range_rewind;
 
@@ -697,21 +697,21 @@ async fn chain_events_rejects_pre_revision_17_or_missing_server_info_before_open
 
 #[tokio::test]
 async fn reorg_stream_rejects_non_increasing_epoch() -> eyre::Result<()> {
-    let mut modern = chain_events_at_revision(
+    let mut stream = chain_events_at_revision(
         WalletRevision::Reported(zinder_proto::CONTRACT_REVISION),
         EventStreamStart::EarliestRetained,
         vec![reorg_event(2, 1, 4)?, reorg_event(3, 2, 3)?],
     )
     .await?;
-    assert!(matches!(modern.next().await, Some(Ok(_))));
+    assert!(matches!(stream.next().await, Some(Ok(_))));
     assert!(matches!(
-        modern.next().await,
+        stream.next().await,
         Some(Err(IndexerError::MalformedResponse {
             field: "chain_view.chain_epoch.chain_epoch_id",
             ..
         }))
     ));
-    assert!(modern.next().await.is_none());
+    assert!(stream.next().await.is_none());
     Ok(())
 }
 

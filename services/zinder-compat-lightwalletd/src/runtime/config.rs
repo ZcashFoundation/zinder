@@ -181,9 +181,9 @@ pub enum LightwalletdConfigError {
     #[error(transparent)]
     CompatibilityAdmission(#[from] LightwalletdAdmissionError),
 
-    /// Compact-block secondary lifecycle failure.
+    /// Light-wallet canonical secondary lifecycle failure.
     #[error(transparent)]
-    CompactServing(#[from] super::compact_block_serving::CompactBlockServingError),
+    LightWalletServing(#[from] super::light_wallet_serving::LightWalletServingError),
 
     /// Upstream node source initialization failed.
     #[error("node source initialization failed: {0}")]

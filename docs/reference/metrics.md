@@ -357,13 +357,13 @@ missing when the host does not expose its source.
 ## zinder-query and zinder-compat-lightwalletd
 
 Native query and wallet-mode compatibility share the wallet query engine
-and its serving-pair metrics. Canonical-only compatibility modes serve from
-one canonical generation. Light-wallet also records broadcast attempts
+and its serving-pair metrics. Light-wallet compatibility serves from
+one canonical generation and records broadcast attempts
 for its single endpoint at `position="0"`.
 
 ### Wallet RPCs at the listener
 
-Native WalletQuery and all three lightwalletd serving modes count each recognized
+Native WalletQuery and both lightwalletd serving modes count each recognized
 wallet method once. Use `surface` (`wallet_query` or `lightwalletd`) and the
 protobuf `method` for caller traffic. A terminal `grpc_code` is the gRPC code
 in snake case. `error_class` is the typed Zinder wire reason when present and
@@ -515,7 +515,7 @@ bidirectional calls.
 | `zinder_compat_get_transaction_epoch_miss_total` | counter | | [`GetTransaction`](lightwalletd-compatibility.md#gettransaction) lookups refused with `UNAVAILABLE`, retry pushback, and `retry with a fresh snapshot` after a cross-epoch miss. |
 | `zinder_compat_stale_tip_refusals_total` | counter | `method` | `GetLatestBlock` (`get_latest_block`) and `GetLightdInfo` (`get_lightd_info`) calls refused with `UNAVAILABLE` because the served tip was older than `compat.stale_tip_limit_ms` and the writer's node did not vouch for it. |
 | `zinder_compat_block_range_reorg_endings_total` | counter | `cause` | Streams ended early by a reorg: `chain_replaced` or `tip_lowered`. Clients retry. |
-| `zinder_compat_compact_refresh_failures_total` | counter | `cause` | Light-wallet mode: failed canonical-secondary refreshes, by readiness cause. |
+| `zinder_compat_light_wallet_refresh_failures_total` | counter | `cause` | Light-wallet mode: failed canonical-secondary refreshes, by readiness cause. |
 
 ## zinder-explorer
 
@@ -627,7 +627,7 @@ memory.
 Serving publishers report the cache footprint, cache entries, tickers,
 per-column-family `zinder_store_rocksdb_property` gauges (including
 `rocksdb.live-sst-files-size` and level file counts), and summed instance
-memory. Compact-block mode serves only the canonical store. Cache usage
+memory. Light-wallet mode serves only the canonical store. Cache usage
 includes pinned bytes. Each store shares one cache and one set of tickers
 across generations. Recycling a generation preserves its reads in the
 cumulative totals. Serving publishers sample cache composition and
@@ -747,7 +747,7 @@ the full set.
 | `compat_block_range_ended_by_reorg` | compatibility | A block-range stream ended at a reorg. |
 | `compat_block_range_continued_at_newer_epoch` | compatibility | Debug level: a stream continued across a publication. |
 | `block_range_wait_timeout_under_cgroup_memory_pressure` | compatibility | A block-range request timed out waiting for a stream slot while the cgroup used at least 80% of its memory limit. It logs at most once every 30 seconds, with the cgroup's current memory, limit, and file cache. See [Public high-concurrency Mainnet endpoint](../runbooks/deploying.md#public-high-concurrency-mainnet-endpoint). |
-| `compact_serving_refresh_failed` | compatibility | Light-wallet canonical-secondary refresh failed. |
+| `light_wallet_serving_refresh_failed` | compatibility | Light-wallet canonical-secondary refresh failed. |
 | `ops_endpoint_started` | all | The operational endpoint is listening. |
 
 Startup phases log under the `zinder::startup` target, as

@@ -1,4 +1,4 @@
-use super::{CompactBlockServingError, close_unpublished_generation, tear_down_on_blocking_thread};
+use super::{LightWalletServingError, close_unpublished_generation, tear_down_on_blocking_thread};
 use std::sync::Arc;
 use tokio::sync::{Notify, mpsc};
 
@@ -48,12 +48,12 @@ async fn a_teardown_that_panics_is_an_error() {
     let teardown = tear_down_on_blocking_thread(PanicsWhenDropped).await;
 
     assert!(
-        matches!(teardown, Err(CompactBlockServingError::Teardown(_))),
+        matches!(teardown, Err(LightWalletServingError::Teardown(_))),
         "a panicking teardown must fail the publisher task, got {teardown:?}"
     );
 }
 
 #[tokio::test]
-async fn a_clean_teardown_succeeds() -> Result<(), CompactBlockServingError> {
+async fn a_clean_teardown_succeeds() -> Result<(), LightWalletServingError> {
     tear_down_on_blocking_thread(()).await
 }
