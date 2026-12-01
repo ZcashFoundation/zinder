@@ -1,4 +1,5 @@
-//! Provisional PostgreSQL wallet UTXO and address-activity projection builder.
+//! Provisional PostgreSQL wallet projection builder: unspent outputs, spends,
+//! and address activity.
 //!
 //! Splits block validation (`stage_block`) from in-memory mutation
 //! (`commit_staged_for_bulk` / `commit_staged_persisted`) so rejected blocks or
@@ -23,9 +24,10 @@ use zinder_core::{
 
 use crate::error::BenchError;
 
-use super::database::{candidate_error, i64_to_u32, i64_to_u64, postgres_error};
+use super::database::{candidate_error, i32_to_u32, i64_to_u64, postgres_error};
+use super::schema::WALLET_PACKED_ENTRY_BYTES;
 
-/// Persisted row representation for `{schema}.wallet_utxo`.
+/// A transparent output a block created, and its spend once spent.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WalletUtxoRow {
     /// Transparent script-hash owning the output.
@@ -44,7 +46,7 @@ pub struct WalletUtxoRow {
     pub spent_at_height: Option<BlockHeight>,
 }
 
-/// Persisted row representation for `{schema}.wallet_address_tx`.
+/// One address-history entry: a transaction that changed an address's balance.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WalletAddressTxRow {
     /// Transparent script-hash affected by this transaction.
@@ -64,6 +66,8 @@ pub struct WalletAddressTxRow {
 pub struct WalletOutpointSpend {
     /// Outpoint consumed by the tip transaction.
     pub outpoint: TransparentOutPoint,
+    /// The unspent output the spend displaces, kept as live-tail undo.
+    pub spent_output: LiveUtxoEntry,
     /// Spending transaction identifier.
     pub spent_by_txid: TransactionId,
     /// Height of the spending block.
@@ -73,11 +77,11 @@ pub struct WalletOutpointSpend {
 /// Atomic SQL delta produced for a single newly mined tip block.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct WalletBlockDelta {
-    /// Newly created UTXO rows to insert into `{schema}.wallet_utxo`.
+    /// Newly created outputs inserted into `{schema}.wallet_unspent_output`.
     pub created_utxos: Vec<WalletUtxoRow>,
-    /// Existing UTXOs marked spent at this tip height.
+    /// Outputs this block spends, removed from the unspent set.
     pub spent_utxos: Vec<WalletOutpointSpend>,
-    /// Address-activity rows to insert into `{schema}.wallet_address_tx`.
+    /// Address-history entries appended to `{schema}.wallet_live_address_tx`.
     pub address_tx_rows: Vec<WalletAddressTxRow>,
 }
 
@@ -125,9 +129,9 @@ impl ProvisionalWalletProjection {
         Self::default()
     }
 
-    /// Loads the projection a completed build persisted: every unspent
-    /// `wallet_utxo` row becomes a live output, and the row totals continue
-    /// from the persisted counts.
+    /// Loads the projection a completed build persisted: every
+    /// `wallet_unspent_output` row becomes a live output, and the totals
+    /// continue from the persisted spends and address history.
     ///
     /// Rows stream into a map sized from a count taken first, so the load
     /// holds one copy of the unspent set and never rehashes it.
@@ -135,21 +139,24 @@ impl ProvisionalWalletProjection {
         let totals = client
             .query_one(
                 &format!(
-                    "SELECT (SELECT COUNT(*) FROM {schema}.wallet_utxo),
-                            (SELECT COUNT(*) FROM {schema}.wallet_address_tx),
-                            (SELECT COUNT(*) FROM {schema}.wallet_utxo
-                             WHERE spent_at_height IS NULL)"
+                    "SELECT (SELECT COUNT(*) FROM {schema}.wallet_unspent_output),
+                            (SELECT COALESCE(SUM(octet_length(spends) / {WALLET_PACKED_ENTRY_BYTES}), 0)::BIGINT
+                             FROM {schema}.wallet_tx_spends),
+                            (SELECT COALESCE(SUM(entry_count), 0)::BIGINT
+                             FROM {schema}.wallet_address_tx_chunk)
+                              + (SELECT COUNT(*) FROM {schema}.wallet_live_address_tx)"
                 ),
                 &[],
             )
             .await
             .map_err(|err| postgres_error("counting persisted wallet rows", &err))?;
-        let unspent_count = i64_to_u64(totals.get(2), "unspent wallet_utxo count")?;
+        let unspent_count = i64_to_u64(totals.get(0), "wallet_unspent_output count")?;
+        let spent_count = i64_to_u64(totals.get(1), "wallet_tx_spends entries")?;
         let rows = client
             .query_raw(
                 &format!(
-                    "SELECT script_hash, txid, output_index, block_height, value_zatoshis
-                     FROM {schema}.wallet_utxo WHERE spent_at_height IS NULL"
+                    "SELECT address_key, creating_txid, output_index, creating_height, value_zat
+                     FROM {schema}.wallet_unspent_output"
                 ),
                 std::iter::empty::<&(dyn ToSql + Sync)>(),
             )
@@ -162,48 +169,61 @@ impl ProvisionalWalletProjection {
             .await
             .map_err(|err| postgres_error("loading persisted unspent wallet outputs", &err))?
         {
-            let script_hash = decode_address_script_hash(row.get(0)).map_err(|err| {
-                candidate_error(format!("invalid wallet_utxo.script_hash: {err}"))
-            })?;
-            let txid = decode_internal_transaction_id(row.get(1))
-                .map_err(|err| candidate_error(format!("invalid wallet_utxo.txid: {err}")))?;
-            let outpoint =
-                TransparentOutPoint::new(txid, i64_to_u32(row.get(2), "wallet_utxo.output_index")?);
-            live_utxos.insert(
-                outpoint,
-                LiveUtxoEntry {
-                    script_hash,
-                    block_height: BlockHeight::new(i64_to_u32(
-                        row.get(3),
-                        "wallet_utxo.block_height",
-                    )?),
-                    zatoshis: row.get(4),
-                },
-            );
+            let (outpoint, entry) = decode_unspent_output_row(&row)?;
+            live_utxos.insert(outpoint, entry);
         }
         let peak_live_utxo_count = u64::try_from(live_utxos.len()).unwrap_or(u64::MAX);
         Ok(Self {
             live_utxos,
             pending_spent_utxos: Vec::new(),
             pending_address_txs: Vec::new(),
-            total_utxo_count: i64_to_u64(totals.get(0), "wallet_utxo count")?,
-            address_tx_count: i64_to_u64(totals.get(1), "wallet_address_tx count")?,
+            total_utxo_count: unspent_count.saturating_add(spent_count),
+            address_tx_count: i64_to_u64(totals.get(2), "wallet address-history entries")?,
             peak_live_utxo_count,
         })
     }
 
-    /// Returns references to currently unspent outputs in deterministic creation order.
+    /// Unspent outputs created above `fork_height`, which a rollback to it removes.
+    #[must_use]
+    pub fn unspent_created_above(
+        &self,
+        fork_height: BlockHeight,
+    ) -> Vec<(TransparentOutPoint, LiveUtxoEntry)> {
+        let mut created: Vec<(TransparentOutPoint, LiveUtxoEntry)> = self
+            .live_utxos
+            .iter()
+            .filter(|(_, entry)| entry.block_height > fork_height)
+            .map(|(outpoint, entry)| (*outpoint, *entry))
+            .collect();
+        created.sort_by_key(|(outpoint, entry)| unspent_output_sort_key(outpoint, entry));
+        created
+    }
+
+    /// Applies a persisted rollback to `fork_height`: drops the outputs
+    /// created above it, restores the outputs its removed spends displaced,
+    /// and takes the removed rows out of the totals.
+    pub fn apply_rollback(&mut self, fork_height: BlockHeight, rollback: &WalletRollback) {
+        self.live_utxos
+            .retain(|_, entry| entry.block_height <= fork_height);
+        for (outpoint, entry) in &rollback.restored_outputs {
+            self.live_utxos.insert(*outpoint, *entry);
+        }
+        self.total_utxo_count = self
+            .total_utxo_count
+            .saturating_sub(rollback.removed_created_outputs);
+        self.address_tx_count = self
+            .address_tx_count
+            .saturating_sub(rollback.removed_address_tx_rows);
+    }
+
+    /// Returns references to currently unspent outputs in
+    /// `wallet_unspent_output` primary-key order: address, creating
+    /// transaction, then output index.
     #[must_use]
     pub fn sorted_live_utxo_refs(&self) -> Vec<(&TransparentOutPoint, &LiveUtxoEntry)> {
         let mut refs: Vec<(&TransparentOutPoint, &LiveUtxoEntry)> =
             self.live_utxos.iter().collect();
-        refs.sort_by_key(|(outpoint, entry)| {
-            (
-                entry.block_height,
-                encode_internal_transaction_id(outpoint.transaction_id),
-                outpoint.output_index,
-            )
-        });
+        refs.sort_by_key(|(outpoint, entry)| unspent_output_sort_key(outpoint, entry));
         refs
     }
 
@@ -391,6 +411,7 @@ impl ProvisionalWalletProjection {
                 *delta -= i128::from(prev.zatoshis);
                 buffers.spent_utxos.push(WalletOutpointSpend {
                     outpoint,
+                    spent_output: *prev,
                     spent_by_txid: txid,
                     spent_at_height: block_height,
                 });
@@ -444,6 +465,49 @@ impl ProvisionalWalletProjection {
         }
         Ok(())
     }
+}
+
+/// What a persisted live-tail rollback removed and restored in the wallet.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct WalletRollback {
+    /// Outputs that removed spends had displaced and that exist at the fork.
+    pub restored_outputs: Vec<(TransparentOutPoint, LiveUtxoEntry)>,
+    /// Outputs created above the fork, spent or not.
+    pub removed_created_outputs: u64,
+    /// Address-history entries above the fork.
+    pub removed_address_tx_rows: u64,
+}
+
+/// `wallet_unspent_output` primary-key order of one unspent output.
+fn unspent_output_sort_key(
+    outpoint: &TransparentOutPoint,
+    entry: &LiveUtxoEntry,
+) -> ([u8; 32], [u8; 32], u32) {
+    (
+        encode_address_script_hash(entry.script_hash),
+        encode_internal_transaction_id(outpoint.transaction_id),
+        outpoint.output_index,
+    )
+}
+
+/// Decodes one `(address_key, creating_txid, output_index, creating_height,
+/// value_zat)` row into its outpoint and live entry.
+pub(super) fn decode_unspent_output_row(
+    row: &tokio_postgres::Row,
+) -> Result<(TransparentOutPoint, LiveUtxoEntry), BenchError> {
+    let script_hash = decode_address_script_hash(row.get(0))
+        .map_err(|err| candidate_error(format!("invalid wallet address_key: {err}")))?;
+    let txid = decode_internal_transaction_id(row.get(1))
+        .map_err(|err| candidate_error(format!("invalid wallet creating_txid: {err}")))?;
+    let outpoint = TransparentOutPoint::new(txid, i32_to_u32(row.get(2), "wallet output_index")?);
+    Ok((
+        outpoint,
+        LiveUtxoEntry {
+            script_hash,
+            block_height: BlockHeight::new(i32_to_u32(row.get(3), "wallet creating_height")?),
+            zatoshis: row.get(4),
+        },
+    ))
 }
 
 fn append_address_tx_rows(
@@ -638,6 +702,10 @@ mod tests {
         assert_eq!(live_refs.len(), 2);
         assert_eq!(live_refs[0].0, &out_b);
         assert_eq!(live_refs[1].1.block_height, BlockHeight::new(2));
+        assert!(
+            encode_address_script_hash(live_refs[0].1.script_hash)
+                < encode_address_script_hash(live_refs[1].1.script_hash)
+        );
 
         // Tip persistence evicts spent outputs without re-queuing bulk buffers.
         let _ = projection.drain_address_tx_rows();

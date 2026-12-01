@@ -14,12 +14,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::stream::{self, StreamExt, TryStreamExt};
+use serde::{Deserialize, Serialize};
 use zinder_core::{
     BlockHash, BlockHeight, CanonicalBlockFactsDigest, CanonicalBlockFactsDigestVersion,
     CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestBuilder,
-    CanonicalBlockFactsSequenceDigestVersion, CommitmentTreeAccumulator, CommitmentTreeFrontiers,
-    CompactBlockArtifact, CompletedSubtreeRoot, Network, NetworkUpgradeActivations,
-    ShieldedProtocol, SubtreeRootArtifact,
+    CanonicalBlockFactsSequenceDigestVersion, ChainTipMetadata, CommitmentTreeAccumulator,
+    CommitmentTreeFrontiers, CompactBlockArtifact, CompletedSubtreeRoot, Network,
+    NetworkUpgradeActivations, ShieldedProtocol, SubtreeRootArtifact,
 };
 use zinder_ingest::{
     CommitmentTreeSizes, PositionedCanonicalBlock, PreparedCanonicalBlock, RawBlobPolicy,
@@ -31,7 +32,8 @@ use zinder_source::{
 use zinder_store::{RawBlockTransactionSlice, TREE_STATE_CHECKPOINT_STRIDE};
 
 use crate::canonical_fixture_replay::{
-    CANONICAL_FIXTURE_REPLAY_PLAN_FILE_NAME, CanonicalFixtureReplayPlan,
+    CANONICAL_FIXTURE_REPLAY_PLAN_FILE_NAME, CanonicalFixtureReplayFrontierSet,
+    CanonicalFixtureReplayPlan, decode_lowercase_32_byte_hex,
 };
 use crate::error::BenchError;
 use crate::fixture::{FixtureManifest, FixtureNodeSource};
@@ -69,13 +71,15 @@ impl From<&CommitmentTreeFrontiers> for CheckpointFrontierBytes {
     }
 }
 
-/// Transaction and tree-state checkpoint rows a persisted chain already holds.
+/// Transaction, checkpoint, and subtree-root rows a persisted chain already holds.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PersistedChainTotals {
     /// `transaction_location` rows.
     pub transactions: u64,
     /// `tree_state_checkpoint` rows.
     pub tree_state_checkpoints: u64,
+    /// `subtree_root` rows.
+    pub subtree_roots: u64,
 }
 
 /// Heights at which a tree-state checkpoint row is written.
@@ -173,16 +177,74 @@ struct PositioningState {
     commitment_trees: Option<CommitmentTreeAccumulator>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedTreeAccumulatorAnchor {
+    tip_height: u32,
+    frontiers: CanonicalFixtureReplayFrontierSet,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedLiveTailBaseAnchor {
+    sequence_version: u32,
+    sequence_block_count: u64,
+    sequence_digest_hex: String,
+    total_tx_count: u64,
+    total_checkpoint_count: u64,
+    total_subtree_root_count: u64,
+    last_block_meta: Option<(u32, String, String)>,
+    sapling_tree_size: u32,
+    orchard_tree_size: u32,
+    ironwood_tree_size: u32,
+    commitment_trees: Option<PersistedTreeAccumulatorAnchor>,
+}
+
 struct PositionedOutcome {
     prepared: PreparedSegmentedBlock,
     facts_digest: CanonicalBlockFactsDigest,
     completed_roots: Vec<CompletedSubtreeRoot>,
+    pre_block_positioning: Option<PositioningState>,
 }
 
 #[derive(Clone, Copy)]
 struct PositionContext {
     full_blocks: bool,
     checkpoint_policy: CheckpointPolicy,
+    capture_pre_block_checkpoints: bool,
+}
+
+/// Point-in-time [`StreamingPrepareState`] snapshot captured before a live-tail
+/// block is prepared, so a rollback restores digests, counts, subtree roots,
+/// and tree state to the fork.
+#[derive(Clone, Debug)]
+pub struct PrepareStateCheckpoint {
+    sequence_builder: CanonicalBlockFactsSequenceDigestBuilder,
+    run_sequence_builder: CanonicalBlockFactsSequenceDigestBuilder,
+    total_tx_count: u64,
+    total_checkpoint_count: u64,
+    total_subtree_root_count: u64,
+    first_block_meta: Option<(BlockHeight, BlockHash, BlockHash)>,
+    last_block_meta: Option<(BlockHeight, BlockHash, BlockHash)>,
+    derived_subtree_roots_len: usize,
+    positioning: PositioningState,
+}
+
+impl PrepareStateCheckpoint {
+    /// Serializes this checkpoint as the durable base anchor of a live tail
+    /// after all blocks prior to it are settled.
+    pub fn to_live_tail_base_anchor_json(&self) -> Result<String, BenchError> {
+        serialize_live_tail_base_anchor(
+            &self.sequence_builder,
+            (
+                self.total_tx_count,
+                self.total_checkpoint_count,
+                self.total_subtree_root_count,
+            ),
+            self.last_block_meta,
+            &self.positioning,
+        )
+    }
 }
 
 /// Incremental block-preparation accumulator shared across bulk streaming and tip-follow.
@@ -193,6 +255,7 @@ pub struct StreamingPrepareState {
     pub full_blocks: bool,
     /// First chain height of the build.
     pub first_height: BlockHeight,
+    run_start_height: BlockHeight,
     /// Streaming sequence digest builder updated per connected block.
     pub sequence_builder: CanonicalBlockFactsSequenceDigestBuilder,
     /// Sequence digest over only the blocks this state prepared; it differs
@@ -202,6 +265,8 @@ pub struct StreamingPrepareState {
     pub total_tx_count: u64,
     /// Total tree-state checkpoint rows produced so far.
     pub total_checkpoint_count: u64,
+    /// Total subtree roots committed through the last prepared block.
+    pub total_subtree_root_count: u64,
     /// First block identity (`height`, `hash`, `previous_hash`).
     pub first_block_meta: Option<(BlockHeight, BlockHash, BlockHash)>,
     /// Most recent block identity (`height`, `hash`, `previous_hash`).
@@ -210,6 +275,8 @@ pub struct StreamingPrepareState {
     pub derived_subtree_roots: Vec<CompletedSubtreeRoot>,
     /// Summed stage timings.
     pub timers: PreparationTimers,
+    manifest_subtree_roots: Vec<SubtreeRootArtifact>,
+    capture_pre_block_checkpoints: bool,
     block_prepare_concurrency: NonZeroU32,
     checkpoint_policy: CheckpointPolicy,
     positioning: PositioningState,
@@ -228,6 +295,7 @@ impl StreamingPrepareState {
             activations,
             full_blocks,
             first_height,
+            run_start_height: first_height,
             sequence_builder: CanonicalBlockFactsSequenceDigestBuilder::new(
                 CanonicalBlockFactsSequenceDigestVersion::CURRENT,
             ),
@@ -236,10 +304,13 @@ impl StreamingPrepareState {
             ),
             total_tx_count: 0,
             total_checkpoint_count: 0,
+            total_subtree_root_count: 0,
             first_block_meta: None,
             last_block_meta: None,
             derived_subtree_roots: Vec::new(),
             timers: PreparationTimers::default(),
+            manifest_subtree_roots: Vec::new(),
+            capture_pre_block_checkpoints: false,
             block_prepare_concurrency: NonZeroU32::MIN,
             checkpoint_policy: CheckpointPolicy::default(),
             positioning: PositioningState {
@@ -247,6 +318,223 @@ impl StreamingPrepareState {
                 commitment_trees: None,
             },
         }
+    }
+
+    /// Supplies the manifest's subtree roots so non-hashing builds attach each
+    /// completing block's roots onto its prepared block.
+    #[must_use]
+    pub fn with_manifest_subtree_roots(mut self, roots: Vec<SubtreeRootArtifact>) -> Self {
+        self.manifest_subtree_roots = roots;
+        self
+    }
+
+    /// Initializes the running `total_subtree_root_count` from roots already
+    /// persisted before the first prepared block.
+    #[must_use]
+    pub const fn with_preexisting_subtree_root_count(mut self, count: u64) -> Self {
+        self.total_subtree_root_count = count;
+        self
+    }
+
+    /// Sets the first height belonging to this run's `run_sequence_builder`
+    /// and `derived_subtree_roots`, so replayed rolled-back build blocks below
+    /// it only update full-chain state.
+    #[must_use]
+    pub const fn with_run_start_height(mut self, run_start_height: BlockHeight) -> Self {
+        self.run_start_height = run_start_height;
+        self
+    }
+
+    /// Controls whether `prepare_window` retains a [`PrepareStateCheckpoint`]
+    /// snapshot on each prepared block for live-tail rollback.
+    pub const fn set_capture_pre_block_checkpoints(&mut self, capture: bool) {
+        self.capture_pre_block_checkpoints = capture;
+    }
+
+    /// Returns whether `with_manifest_subtree_roots` was already configured.
+    #[must_use]
+    pub const fn has_manifest_subtree_roots(&self) -> bool {
+        !self.manifest_subtree_roots.is_empty()
+    }
+
+    /// Captures the current preparation state for a future rollback.
+    #[must_use]
+    pub fn checkpoint(&self) -> PrepareStateCheckpoint {
+        PrepareStateCheckpoint {
+            sequence_builder: self.sequence_builder.clone(),
+            run_sequence_builder: self.run_sequence_builder.clone(),
+            total_tx_count: self.total_tx_count,
+            total_checkpoint_count: self.total_checkpoint_count,
+            total_subtree_root_count: self.total_subtree_root_count,
+            first_block_meta: self.first_block_meta,
+            last_block_meta: self.last_block_meta,
+            derived_subtree_roots_len: self.derived_subtree_roots.len(),
+            positioning: self.positioning.clone(),
+        }
+    }
+
+    /// Restores preparation state to `checkpoint` captured before a discarded fork.
+    pub fn restore(&mut self, checkpoint: PrepareStateCheckpoint) {
+        self.sequence_builder = checkpoint.sequence_builder;
+        self.run_sequence_builder = checkpoint.run_sequence_builder;
+        self.total_tx_count = checkpoint.total_tx_count;
+        self.total_checkpoint_count = checkpoint.total_checkpoint_count;
+        self.total_subtree_root_count = checkpoint.total_subtree_root_count;
+        self.first_block_meta = checkpoint.first_block_meta;
+        self.last_block_meta = checkpoint.last_block_meta;
+        self.derived_subtree_roots
+            .truncate(checkpoint.derived_subtree_roots_len);
+        self.positioning = checkpoint.positioning;
+    }
+
+    /// Serializes the current preparation state as the base anchor right before
+    /// the unsealed live tail.
+    pub fn to_live_tail_base_anchor_json(&self) -> Result<String, BenchError> {
+        serialize_live_tail_base_anchor(
+            &self.sequence_builder,
+            (
+                self.total_tx_count,
+                self.total_checkpoint_count,
+                self.total_subtree_root_count,
+            ),
+            self.last_block_meta,
+            &self.positioning,
+        )
+    }
+
+    /// Reconstructs preparation state at the persisted live-tail base anchor,
+    /// ready to replay the persisted live-tail blocks and capture pre-block
+    /// rollback checkpoints on each of them.
+    pub fn from_live_tail_base_anchor_json(
+        anchor_json: &str,
+        activations: NetworkUpgradeActivations,
+        full_blocks: bool,
+        first_height: BlockHeight,
+        concurrency: NonZeroU32,
+    ) -> Result<Self, BenchError> {
+        let anchor: PersistedLiveTailBaseAnchor = serde_json::from_str(anchor_json)
+            .map_err(|err| candidate_error(format!("decode live-tail base anchor: {err}")))?;
+        if anchor.sequence_version
+            != u32::from(CanonicalBlockFactsSequenceDigestVersion::V1.value())
+        {
+            return Err(candidate_error(format!(
+                "unsupported live-tail base anchor sequence_version {}",
+                anchor.sequence_version
+            )));
+        }
+        let digest_bytes = decode_lowercase_32_byte_hex(
+            &anchor.sequence_digest_hex,
+            "live_tail_base_anchor_json.sequence_digest_hex",
+        )?;
+        let prefix = CanonicalBlockFactsSequenceDigest::from_admitted_checkpoint_parts(
+            CanonicalBlockFactsSequenceDigestVersion::V1,
+            anchor.sequence_block_count,
+            digest_bytes,
+        );
+        let last_block_meta = decode_anchor_last_block_meta(anchor.last_block_meta)?;
+        let expected_tip_metadata = ChainTipMetadata::new(
+            anchor.sapling_tree_size,
+            anchor.orchard_tree_size,
+            anchor.ironwood_tree_size,
+        );
+        let commitment_trees = decode_anchor_commitment_trees(
+            anchor.commitment_trees,
+            expected_tip_metadata,
+            &activations,
+        )?;
+        Ok(Self {
+            activations,
+            full_blocks,
+            first_height,
+            run_start_height: first_height,
+            sequence_builder: CanonicalBlockFactsSequenceDigestBuilder::resume_from_prefix(prefix),
+            run_sequence_builder: CanonicalBlockFactsSequenceDigestBuilder::new(
+                CanonicalBlockFactsSequenceDigestVersion::CURRENT,
+            ),
+            total_tx_count: anchor.total_tx_count,
+            total_checkpoint_count: anchor.total_checkpoint_count,
+            total_subtree_root_count: anchor.total_subtree_root_count,
+            first_block_meta: None,
+            last_block_meta,
+            derived_subtree_roots: Vec::new(),
+            timers: PreparationTimers::default(),
+            manifest_subtree_roots: Vec::new(),
+            capture_pre_block_checkpoints: true,
+            block_prepare_concurrency: concurrency,
+            checkpoint_policy: CheckpointPolicy::default(),
+            positioning: PositioningState {
+                tree_sizes: CommitmentTreeSizes::from_tip_metadata(expected_tip_metadata),
+                commitment_trees,
+            },
+        })
+    }
+
+    /// Replays one persisted live-tail block onto an attached base state,
+    /// capturing its `pre_block_checkpoint` for future rollbacks without
+    /// altering `run_sequence_builder`, `first_block_meta`, or `derived_subtree_roots`.
+    pub fn replay_persisted_live_tail_block(
+        &mut self,
+        block: &mut PreparedSegmentedBlock,
+        has_persisted_checkpoint: bool,
+        persisted_completed_roots: Vec<SubtreeRootArtifact>,
+    ) -> Result<(), BenchError> {
+        verify_live_tail_replay_contiguity(self.first_height, self.last_block_meta, block)?;
+        let pre_block_checkpoint = self.checkpoint();
+        let meta = block.compact_block.chain_metadata();
+        let tip_metadata = ChainTipMetadata::new(
+            meta.sapling_commitment_tree_size,
+            meta.orchard_commitment_tree_size,
+            meta.ironwood_commitment_tree_size,
+        );
+        if let Some(trees) = self.positioning.commitment_trees.as_mut() {
+            let commitments = block_commitments(&block.compact_block);
+            trees
+                .append_block_commitments(
+                    block.height,
+                    &commitments.sapling,
+                    &commitments.orchard,
+                    &commitments.ironwood,
+                )
+                .map_err(|err| candidate_error(format!("replay live-tail commitments: {err}")))?;
+            if trees.tip_metadata() != tip_metadata {
+                return Err(candidate_error(format!(
+                    "replayed live-tail tree sizes diverged at height {}",
+                    block.height.value()
+                )));
+            }
+        }
+        self.positioning.tree_sizes = CommitmentTreeSizes::from_tip_metadata(tip_metadata);
+        let facts_digest = block.facts.digest(CanonicalBlockFactsDigestVersion::V1);
+        self.sequence_builder
+            .try_append(facts_digest)
+            .map_err(|err| candidate_error(format!("replay live-tail sequence digest: {err}")))?;
+        self.total_tx_count = self
+            .total_tx_count
+            .saturating_add(u64::try_from(block.facts.transactions.len()).unwrap_or(0));
+        if has_persisted_checkpoint {
+            self.total_checkpoint_count = self.total_checkpoint_count.saturating_add(1);
+        }
+        let added_roots = u64::try_from(persisted_completed_roots.len()).unwrap_or(0);
+        self.total_subtree_root_count = self.total_subtree_root_count.saturating_add(added_roots);
+        self.last_block_meta = Some((block.height, block.block_hash, block.previous_block_hash));
+        block.completed_subtree_roots = persisted_completed_roots;
+        block.pre_block_checkpoint = Some(pre_block_checkpoint);
+        Ok(())
+    }
+
+    /// Returns the cross-checked frontiers of the commitment-tree accumulator
+    /// when commitment-tree hashing is enabled.
+    pub fn cross_checked_frontiers(&self) -> Result<Option<CommitmentTreeFrontiers>, BenchError> {
+        self.positioning
+            .commitment_trees
+            .as_ref()
+            .map(|trees| {
+                let mut cloned = trees.clone();
+                cloned
+                    .cross_checked_frontiers()
+                    .map_err(|err| candidate_error(format!("cross-check tree frontiers: {err}")))
+            })
+            .transpose()
     }
 
     /// Hashes every later block into `trees`, positioned after `tree_sizes`.
@@ -277,6 +565,7 @@ impl StreamingPrepareState {
             CanonicalBlockFactsSequenceDigestBuilder::resume_from_prefix(prefix);
         self.total_tx_count = persisted.transactions;
         self.total_checkpoint_count = persisted.tree_state_checkpoints;
+        self.total_subtree_root_count = persisted.subtree_roots;
         self.last_block_meta = Some(last_block);
         self
     }
@@ -320,10 +609,11 @@ impl StreamingPrepareState {
         self.positioning.tree_sizes
     }
 
-    const fn position_context(&self) -> PositionContext {
+    const fn position_context(&self, capture_pre_block_checkpoints: bool) -> PositionContext {
         PositionContext {
             full_blocks: self.full_blocks,
             checkpoint_policy: self.checkpoint_policy,
+            capture_pre_block_checkpoints,
         }
     }
 
@@ -333,7 +623,7 @@ impl StreamingPrepareState {
         source_block: &SourceBlock,
     ) -> Result<PreparedSegmentedBlock, BenchError> {
         let parsed = parse_one(source_block, &self.activations, self.full_blocks)?;
-        let context = self.position_context();
+        let context = self.position_context(true);
         let mut timers = PreparationTimers::default();
         let outcome = position_one(&mut self.positioning, parsed, context, &mut timers)?;
         self.timers.merge(timers);
@@ -346,7 +636,7 @@ impl StreamingPrepareState {
         &mut self,
         source_block: SourceBlock,
     ) -> Result<PreparedSegmentedBlock, BenchError> {
-        let mut outcomes = self.prepare_window(vec![source_block]).await?;
+        let mut outcomes = self.prepare_window_inner(vec![source_block], true).await?;
         outcomes
             .pop()
             .ok_or_else(|| candidate_error("tip block preparation returned no block"))
@@ -356,6 +646,15 @@ impl StreamingPrepareState {
     pub async fn prepare_window(
         &mut self,
         blocks: Vec<SourceBlock>,
+    ) -> Result<Vec<PreparedSegmentedBlock>, BenchError> {
+        self.prepare_window_inner(blocks, self.capture_pre_block_checkpoints)
+            .await
+    }
+
+    async fn prepare_window_inner(
+        &mut self,
+        blocks: Vec<SourceBlock>,
+        capture_checkpoints: bool,
     ) -> Result<Vec<PreparedSegmentedBlock>, BenchError> {
         let parse_started = Instant::now();
         let parsed = parse_window(
@@ -367,7 +666,7 @@ impl StreamingPrepareState {
         .await?;
         self.timers.block_parse_wall += parse_started.elapsed();
         let positioning = self.positioning.clone();
-        let context = self.position_context();
+        let context = self.position_context(capture_checkpoints);
         let (positioning, timers, outcomes) =
             tokio::task::spawn_blocking(move || position_window(positioning, parsed, context))
                 .await
@@ -384,32 +683,202 @@ impl StreamingPrepareState {
 
     fn apply_outcome(
         &mut self,
-        outcome: PositionedOutcome,
+        mut outcome: PositionedOutcome,
     ) -> Result<PreparedSegmentedBlock, BenchError> {
+        let pre_block_checkpoint =
+            outcome
+                .pre_block_positioning
+                .map(|pre_positioning| PrepareStateCheckpoint {
+                    sequence_builder: self.sequence_builder.clone(),
+                    run_sequence_builder: self.run_sequence_builder.clone(),
+                    total_tx_count: self.total_tx_count,
+                    total_checkpoint_count: self.total_checkpoint_count,
+                    total_subtree_root_count: self.total_subtree_root_count,
+                    first_block_meta: self.first_block_meta,
+                    last_block_meta: self.last_block_meta,
+                    derived_subtree_roots_len: self.derived_subtree_roots.len(),
+                    positioning: pre_positioning,
+                });
+        let completed_subtree_roots: Vec<SubtreeRootArtifact> = if self.hashes_commitment_trees() {
+            outcome
+                .completed_roots
+                .iter()
+                .map(|root| {
+                    SubtreeRootArtifact::new(
+                        root.protocol,
+                        root.subtree_index,
+                        root.root_hash,
+                        root.completing_block_height,
+                        outcome.prepared.block_hash,
+                    )
+                })
+                .collect()
+        } else {
+            self.manifest_subtree_roots
+                .iter()
+                .filter(|root| {
+                    root.completing_block_height == outcome.prepared.height
+                        && root.completing_block_hash == outcome.prepared.block_hash
+                })
+                .cloned()
+                .collect()
+        };
+        let added_roots = u64::try_from(completed_subtree_roots.len()).unwrap_or(0);
+        outcome.prepared.completed_subtree_roots = completed_subtree_roots;
+        outcome.prepared.pre_block_checkpoint = pre_block_checkpoint;
+
         self.sequence_builder
             .try_append(outcome.facts_digest)
             .map_err(|err| candidate_error(format!("sequence builder append: {err}")))?;
-        self.run_sequence_builder
-            .try_append(outcome.facts_digest)
-            .map_err(|err| candidate_error(format!("run sequence builder append: {err}")))?;
         self.total_tx_count = self
             .total_tx_count
             .saturating_add(u64::try_from(outcome.prepared.facts.transactions.len()).unwrap_or(0));
         if outcome.prepared.tree_state_checkpoint.is_some() {
             self.total_checkpoint_count = self.total_checkpoint_count.saturating_add(1);
         }
-        self.derived_subtree_roots.extend(outcome.completed_roots);
+        self.total_subtree_root_count = self.total_subtree_root_count.saturating_add(added_roots);
         let meta = (
             outcome.prepared.height,
             outcome.prepared.block_hash,
             outcome.prepared.previous_block_hash,
         );
-        if self.first_block_meta.is_none() {
-            self.first_block_meta = Some(meta);
+        if outcome.prepared.height >= self.run_start_height {
+            self.run_sequence_builder
+                .try_append(outcome.facts_digest)
+                .map_err(|err| candidate_error(format!("run sequence builder append: {err}")))?;
+            self.derived_subtree_roots.extend(outcome.completed_roots);
+            if self.first_block_meta.is_none() {
+                self.first_block_meta = Some(meta);
+            }
         }
         self.last_block_meta = Some(meta);
         Ok(outcome.prepared)
     }
+}
+
+fn serialize_live_tail_base_anchor(
+    sequence_builder: &CanonicalBlockFactsSequenceDigestBuilder,
+    counts: (u64, u64, u64),
+    last_block_meta: Option<(BlockHeight, BlockHash, BlockHash)>,
+    positioning: &PositioningState,
+) -> Result<String, BenchError> {
+    let sequence_digest = sequence_builder.clone().finish();
+    let commitment_trees = positioning
+        .commitment_trees
+        .as_ref()
+        .map(|trees| {
+            let mut cloned = trees.clone();
+            let frontiers = cloned.cross_checked_frontiers().map_err(|err| {
+                candidate_error(format!("snapshot live-tail base frontiers: {err}"))
+            })?;
+            Ok::<_, BenchError>(PersistedTreeAccumulatorAnchor {
+                tip_height: cloned.tip_height().value(),
+                frontiers: CanonicalFixtureReplayFrontierSet::from_frontiers(&frontiers),
+            })
+        })
+        .transpose()?;
+    let encoded_last_meta = last_block_meta.map(|(height, block_hash, prev_hash)| {
+        (
+            height.value(),
+            hex::encode(block_hash.as_bytes()),
+            hex::encode(prev_hash.as_bytes()),
+        )
+    });
+    let anchor = PersistedLiveTailBaseAnchor {
+        sequence_version: u32::from(CanonicalBlockFactsSequenceDigestVersion::V1.value()),
+        sequence_block_count: sequence_digest.block_count(),
+        sequence_digest_hex: hex::encode(sequence_digest.as_bytes()),
+        total_tx_count: counts.0,
+        total_checkpoint_count: counts.1,
+        total_subtree_root_count: counts.2,
+        last_block_meta: encoded_last_meta,
+        sapling_tree_size: positioning.tree_sizes.sapling,
+        orchard_tree_size: positioning.tree_sizes.orchard,
+        ironwood_tree_size: positioning.tree_sizes.ironwood,
+        commitment_trees,
+    };
+    serde_json::to_string(&anchor)
+        .map_err(|err| candidate_error(format!("encode live-tail base anchor: {err}")))
+}
+
+fn decode_anchor_last_block_meta(
+    encoded: Option<(u32, String, String)>,
+) -> Result<Option<(BlockHeight, BlockHash, BlockHash)>, BenchError> {
+    encoded
+        .map(|(height, hash_hex, prev_hex)| {
+            let block_hash = BlockHash::from_bytes(decode_lowercase_32_byte_hex(
+                &hash_hex,
+                "live_tail_base_anchor_json.last_block_meta.hash",
+            )?);
+            let prev_hash = BlockHash::from_bytes(decode_lowercase_32_byte_hex(
+                &prev_hex,
+                "live_tail_base_anchor_json.last_block_meta.previous_hash",
+            )?);
+            Ok((BlockHeight::new(height), block_hash, prev_hash))
+        })
+        .transpose()
+}
+
+fn decode_anchor_commitment_trees(
+    anchor: Option<PersistedTreeAccumulatorAnchor>,
+    expected_tip_metadata: ChainTipMetadata,
+    activations: &NetworkUpgradeActivations,
+) -> Result<Option<CommitmentTreeAccumulator>, BenchError> {
+    let Some(tree_anchor) = anchor else {
+        return Ok(None);
+    };
+    let frontiers = tree_anchor
+        .frontiers
+        .decode_frontiers("live_tail_base_anchor_json.commitment_trees")?;
+    let trees = CommitmentTreeAccumulator::from_validated_frontiers(
+        BlockHeight::new(tree_anchor.tip_height),
+        &frontiers,
+        activations,
+    )
+    .map_err(|err| candidate_error(format!("seed anchored commitment trees: {err}")))?;
+    if trees.tip_metadata() != expected_tip_metadata {
+        return Err(candidate_error(
+            "live_tail_base_anchor_json tree sizes disagree with anchored frontiers",
+        ));
+    }
+    Ok(Some(trees))
+}
+
+fn verify_live_tail_replay_contiguity(
+    first_height: BlockHeight,
+    last_block_meta: Option<(BlockHeight, BlockHash, BlockHash)>,
+    block: &PreparedSegmentedBlock,
+) -> Result<(), BenchError> {
+    if block.height != block.facts.block_header.height
+        || block.block_hash != block.facts.block_header.block_hash
+        || block.previous_block_hash != block.facts.block_header.parent_hash
+    {
+        return Err(candidate_error(format!(
+            "live-tail block {} facts header disagrees with live-tail columns",
+            block.height.value()
+        )));
+    }
+    match last_block_meta {
+        Some((prev_h, prev_hash, _)) => {
+            if prev_h.next() != Some(block.height) || block.previous_block_hash != prev_hash {
+                return Err(candidate_error(format!(
+                    "live-tail block {} does not continue {} ({})",
+                    block.height.value(),
+                    prev_h.value(),
+                    hex::encode(prev_hash.as_bytes()),
+                )));
+            }
+        }
+        None if block.height != first_height => {
+            return Err(candidate_error(format!(
+                "unsettled live-tail starts at {} instead of {}",
+                block.height.value(),
+                first_height.value(),
+            )));
+        }
+        None => {}
+    }
+    Ok(())
 }
 
 fn raw_blob_policy(full_blocks: bool) -> RawBlobPolicy {
@@ -531,6 +1000,9 @@ fn position_one(
     context: PositionContext,
     timers: &mut PreparationTimers,
 ) -> Result<PositionedOutcome, BenchError> {
+    let pre_block_positioning = context
+        .capture_pre_block_checkpoints
+        .then(|| positioning.clone());
     let height = prepared.facts.block_header.height;
     let extract_started = Instant::now();
     let commitments = positioning
@@ -569,6 +1041,7 @@ fn position_one(
         prepared,
         facts_digest,
         completed_roots,
+        pre_block_positioning,
     })
 }
 
@@ -636,6 +1109,8 @@ fn finish_segmented_block(
         raw_block_bytes,
         raw_tx_slices,
         tree_state_checkpoint,
+        completed_subtree_roots: Vec::new(),
+        pre_block_checkpoint: None,
     })
 }
 
@@ -949,6 +1424,83 @@ mod tests {
         assert!(
             verify_derived_subtree_roots(&[root(0, 7, 5), root(1, 2, 9)], &fixture, range).is_err()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restore_pre_block_checkpoint_rewinds_digests_counts_and_trees()
+    -> Result<(), BenchError> {
+        let blocks = build_regtest_blocks(6)?;
+        let mut reference = hashing_state(1)?;
+        let reference_prepared = reference.prepare_window(blocks.clone()).await?;
+
+        let mut rewound = hashing_state(2)?;
+        let initial_settled = rewound.prepare_window(blocks[..2].to_vec()).await?;
+        assert!(initial_settled[0].pre_block_checkpoint.is_none());
+
+        rewound.set_capture_pre_block_checkpoints(true);
+        let tail = rewound.prepare_window(blocks[2..4].to_vec()).await?;
+        let mut tip_five = rewound
+            .prepare_source_block_blocking(blocks[4].clone())
+            .await?;
+        let tip_six = rewound
+            .prepare_source_block_blocking(blocks[5].clone())
+            .await?;
+        assert_eq!(
+            rewound.sequence_builder.clone().finish(),
+            reference.sequence_builder.clone().finish()
+        );
+        assert_eq!(rewound.total_tx_count, reference.total_tx_count);
+        assert_eq!(
+            rewound.total_checkpoint_count,
+            reference.total_checkpoint_count
+        );
+        assert_eq!(rewound.tree_sizes(), reference.tree_sizes());
+
+        // Rewind back to height 3 (the fork point after block 3, so block 4 is the first removed block).
+        let fork_checkpoint = tail[1]
+            .pre_block_checkpoint
+            .clone()
+            .ok_or_else(|| candidate_error("missing pre-block checkpoint at height 4"))?;
+        rewound.restore(fork_checkpoint);
+        let replayed_four = rewound
+            .prepare_source_block_blocking(blocks[3].clone())
+            .await?;
+        let replayed_five = rewound
+            .prepare_source_block_blocking(blocks[4].clone())
+            .await?;
+        let replayed_six = rewound
+            .prepare_source_block_blocking(blocks[5].clone())
+            .await?;
+
+        assert_eq!(
+            replayed_four.tree_state_checkpoint,
+            reference_prepared[3].tree_state_checkpoint
+        );
+        assert_eq!(
+            replayed_five.compact_block_bytes,
+            tip_five.compact_block_bytes
+        );
+        assert_eq!(
+            replayed_six.canonical_facts_bytes,
+            tip_six.canonical_facts_bytes
+        );
+        assert_eq!(
+            rewound.sequence_builder.clone().finish(),
+            reference.sequence_builder.clone().finish()
+        );
+        assert_eq!(
+            rewound.run_sequence_builder.clone().finish(),
+            reference.run_sequence_builder.clone().finish()
+        );
+        assert_eq!(rewound.total_tx_count, reference.total_tx_count);
+        assert_eq!(
+            rewound.total_checkpoint_count,
+            reference.total_checkpoint_count
+        );
+        assert_eq!(rewound.tree_sizes(), reference.tree_sizes());
+        tip_five.pre_block_checkpoint = None;
+        assert!(tip_five.pre_block_checkpoint.is_none());
         Ok(())
     }
 }

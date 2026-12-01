@@ -7,7 +7,7 @@ use std::path::Path;
 use tempfile::{NamedTempFile, TempDir};
 use zinder_core::{
     BlockHash, BlockHeight, BlockId, CanonicalBlockFacts, CompactBlockArtifact, Network,
-    TransactionBlobArtifact,
+    SubtreeRootArtifact, TransactionBlobArtifact,
 };
 use zinder_store::{
     CURRENT_ARTIFACT_SCHEMA_VERSION, RawBlockCodec, RawBlockSegmentIdentity,
@@ -20,6 +20,7 @@ use crate::error::BenchError;
 
 use super::database::candidate_error;
 use super::schema::MAX_SETTLED_SEGMENT_BYTES;
+use super::segment_blob_store::SegmentBlobKey;
 
 /// Fully prepared block inputs ready for segment sealing or `canonical_live_tail` insertion.
 #[derive(Clone, Debug)]
@@ -46,6 +47,10 @@ pub struct PreparedSegmentedBlock {
     pub raw_tx_slices: Vec<RawBlockTransactionSlice>,
     /// Frontiers persisted with this block's tree-state checkpoint row, when it carries one.
     pub tree_state_checkpoint: Option<super::preparation::CheckpointFrontierBytes>,
+    /// Subtree roots completed at this block, persisted atomically when this block commits to the tip.
+    pub completed_subtree_roots: Vec<SubtreeRootArtifact>,
+    /// Preparation snapshot immediately before this block was applied, enabling live-tail rollback.
+    pub pre_block_checkpoint: Option<super::preparation::PrepareStateCheckpoint>,
 }
 
 /// Complete sealed artifact trio produced for one contiguous settled span.
@@ -70,7 +75,9 @@ pub struct SealedSegmentBytes {
     pub segment_sha256: [u8; 32],
     /// Cold-admission `index_sha256` digest.
     pub index_sha256: [u8; 32],
-    /// Exact framed segment bytes ready for `BYTEA STORAGE EXTERNAL`.
+    /// SHA-256 of `bytes`, the blob's key in the segment blob store.
+    pub content_sha256: SegmentBlobKey,
+    /// Exact framed segment bytes persisted as one immutable blob.
     pub bytes: Vec<u8>,
 }
 
@@ -318,6 +325,7 @@ fn seal_shielded(
         end_height: end_block.height,
         segment_sha256: identity.sha256,
         index_sha256: identity.index_sha256,
+        content_sha256: SegmentBlobKey::of_content(&bytes),
         bytes,
     })
 }
@@ -361,6 +369,7 @@ fn seal_supplement(
         end_height: end_block.height,
         segment_sha256: identity.sha256,
         index_sha256: identity.index_sha256,
+        content_sha256: SegmentBlobKey::of_content(&bytes),
         bytes,
     })
 }
@@ -409,6 +418,7 @@ fn seal_raw_block(
         end_height: end_block.height,
         segment_sha256: identity.sha256,
         index_sha256: identity.index_sha256,
+        content_sha256: SegmentBlobKey::of_content(&bytes),
         bytes,
     })
 }
@@ -474,6 +484,8 @@ mod tests {
             raw_block_bytes: Some(vec![0xaa; 140]),
             raw_tx_slices: Vec::new(),
             tree_state_checkpoint: None,
+            completed_subtree_roots: Vec::new(),
+            pre_block_checkpoint: None,
         }
     }
 

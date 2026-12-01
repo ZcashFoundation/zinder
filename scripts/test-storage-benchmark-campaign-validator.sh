@@ -1456,7 +1456,7 @@ cat >"$segmented_valid_report" <<'JSON'
   },
   "configuration": {
     "run_kind": "build",
-    "schema_version": 3,
+    "schema_version": 4,
     "full_blocks": false,
     "build_recorded_at_unix_micros": 1700000000000000,
     "reader_mode": "pgbouncer-transaction",
@@ -1530,7 +1530,36 @@ cat >"$segmented_valid_report" <<'JSON'
     "total_storage_bytes_with_recovery_wal": 104000,
     "pg_wal_directory_bytes": 64000,
     "max_segment_byte_len": 4096,
-    "live_tail_rows": 2
+    "live_tail_rows": 2,
+    "relations": [
+      {
+        "table_name": "block_header",
+        "row_count": 10,
+        "heap_bytes": 8192,
+        "toast_bytes": 0,
+        "index_bytes": 16384,
+        "total_relation_bytes": 50000,
+        "is_wallet_table": false
+      },
+      {
+        "table_name": "wallet_unspent_output",
+        "row_count": 20,
+        "heap_bytes": 8192,
+        "toast_bytes": 0,
+        "index_bytes": 8192,
+        "total_relation_bytes": 20000,
+        "is_wallet_table": true
+      },
+      {
+        "table_name": "segment_blob_store",
+        "row_count": 2,
+        "heap_bytes": 0,
+        "toast_bytes": 0,
+        "index_bytes": 0,
+        "total_relation_bytes": 30000,
+        "is_wallet_table": false
+      }
+    ]
   },
   "range_streaming": null,
   "durable_checkpoint_performed": true,
@@ -1583,8 +1612,8 @@ cat >"$segmented_valid_report" <<'JSON'
     "gate_statistic": "combined-canonical-plus-wallet-seconds",
     "validated_gate_statistic": "combined-seconds-with-validation",
     "wallet_comparison_provisional": true,
-    "postgres_wallet_tables": ["wallet_utxo", "wallet_address_tx"],
-    "rocksdb_wallet_families_absent_in_postgres": ["transparent_address_balance", "reorg_undo"],
+    "postgres_wallet_tables": ["wallet_unspent_output", "wallet_tx_spends", "wallet_address_tx_chunk", "wallet_live_address_tx", "wallet_live_spent_output"],
+    "rocksdb_wallet_families_absent_in_postgres": ["transparent_address_balance"],
     "preparation": {
       "required_stages": [
         "block_parse",
@@ -1713,7 +1742,7 @@ expect_segmented_rejected pooler-memory-budget-mismatch '.runtime_evidence.poole
 expect_segmented_rejected missing-wallet-projection-timing 'del(.timings.wallet_projection_seconds)'
 expect_segmented_rejected streaming-time-without-measurement '.timings.range_streaming_seconds = 1.0'
 expect_segmented_rejected streaming-gate-without-measurement '.adr0004_gate_evaluation.streaming_throughput_ratio_vs_rocksdb = 0.8 | .adr0004_gate_evaluation.streaming_throughput_gate_passed = true'
-expect_segmented_rejected wrong-schema-version '.configuration.schema_version = 2'
+expect_segmented_rejected wrong-schema-version '.configuration.schema_version = 3'
 expect_segmented_rejected missing-full-blocks 'del(.configuration.full_blocks)'
 expect_segmented_rejected wallet-copy-exceeds-bulk-copy '.timings.wallet_copy_seconds = 0.4'
 expect_segmented_rejected recovery-wal-total-mismatch '.footprint.total_storage_bytes_with_recovery_wal = 100000'
@@ -1758,6 +1787,14 @@ expect_segmented_rejected zero-churn-claiming-pass '.configuration.mempool_churn
 expect_segmented_rejected churn-without-admissions '.tip_follow.mempool_admits = 0'
 expect_segmented_rejected too-few-samples-claiming-pass '.configuration.min_commit_samples_per_phase = 3'
 expect_segmented_rejected missing-sample-requirement 'del(.configuration.min_commit_samples_per_phase)'
+expect_segmented_rejected missing-footprint-relations 'del(.footprint.relations)'
+expect_segmented_rejected missing-segment-blob-store-relation '.footprint.relations |= map(select(.table_name != "segment_blob_store")) | .footprint.canonical_storage_bytes = 50000 | .footprint.total_storage_bytes = 70000 | .footprint.total_storage_bytes_with_recovery_wal = 74000 | .size_comparison.total_bytes_without_wal = 70000 | .size_comparison.total_bytes_with_recovery_wal = 74000 | .size_comparison.total_bytes_with_pg_wal_directory = 134000'
+expect_segmented_rejected duplicate-segment-blob-store-relation '.footprint.relations += [{ table_name: "segment_blob_store", row_count: 1, heap_bytes: 0, toast_bytes: 0, index_bytes: 0, total_relation_bytes: 0, is_wallet_table: false }]'
+expect_segmented_rejected zero-byte-segment-blob-store-with-sealed-segments '(.footprint.relations[] | select(.table_name == "segment_blob_store")).total_relation_bytes = 0 | .footprint.canonical_storage_bytes = 50000 | .footprint.total_storage_bytes = 70000 | .footprint.total_storage_bytes_with_recovery_wal = 74000 | .size_comparison.total_bytes_without_wal = 70000 | .size_comparison.total_bytes_with_recovery_wal = 74000 | .size_comparison.total_bytes_with_pg_wal_directory = 134000'
+expect_segmented_rejected zero-object-segment-blob-store-with-sealed-segments '(.footprint.relations[] | select(.table_name == "segment_blob_store")).row_count = 0'
+expect_segmented_rejected segment-blob-store-smaller-than-max-segment '(.footprint.relations[] | select(.table_name == "segment_blob_store")).total_relation_bytes = 4095 | .footprint.canonical_storage_bytes = 54095 | .footprint.total_storage_bytes = 74095 | .footprint.total_storage_bytes_with_recovery_wal = 78095 | .size_comparison.total_bytes_without_wal = 74095 | .size_comparison.total_bytes_with_recovery_wal = 78095 | .size_comparison.total_bytes_with_pg_wal_directory = 138095'
+expect_segmented_rejected canonical-relations-sum-mismatch '.footprint.relations[2].total_relation_bytes = 29999'
+expect_segmented_rejected wallet-relations-sum-mismatch '.footprint.relations[1].total_relation_bytes = 19999'
 expect_segmented_rejected phase-verdict-dropped '.adr0004_gate_evaluation.contended_tip_commit_under_2s = null'
 expect_segmented_rejected overall-verdict-disagrees '.adr0004_gate_evaluation.tip_commit_latency_under_2s = null'
 expect_segmented_rejected uncontended-miss-hidden '.tip_follow.uncontended_commit_latencies_ms.max_ms = 2500.0 | .tip_follow.uncontended_slowest_commits[0] |= (.total_ms = 2500.0 | .block_transaction_ms = 2490.0)'

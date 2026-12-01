@@ -104,6 +104,37 @@ pub struct CanonicalFixtureReplayFrontierSet {
     pub ironwood: Option<CanonicalFixtureReplayFrontierRecord>,
 }
 
+impl CanonicalFixtureReplayFrontierSet {
+    /// Encodes `frontiers` as serializable JSON frontier records.
+    #[must_use]
+    pub(crate) fn from_frontiers(frontiers: &CommitmentTreeFrontiers) -> Self {
+        Self {
+            sapling: frontiers
+                .sapling()
+                .map(CanonicalFixtureReplayFrontierRecord::from),
+            orchard: frontiers
+                .orchard()
+                .map(CanonicalFixtureReplayFrontierRecord::from),
+            ironwood: frontiers
+                .ironwood()
+                .map(CanonicalFixtureReplayFrontierRecord::from),
+        }
+    }
+
+    /// Decodes and validates this frontier set from JSON records.
+    pub(crate) fn decode_frontiers(
+        &self,
+        field: &str,
+    ) -> Result<CommitmentTreeFrontiers, BenchError> {
+        let sapling = decode_frontier(ShieldedProtocol::Sapling, self.sapling.as_ref(), field)?;
+        let orchard = decode_frontier(ShieldedProtocol::Orchard, self.orchard.as_ref(), field)?;
+        let ironwood = decode_frontier(ShieldedProtocol::Ironwood, self.ironwood.as_ref(), field)?;
+        CommitmentTreeFrontiers::from_validated_parts(sapling, orchard, ironwood).map_err(
+            |source| BenchError::fixture_format(format!("invalid {field} frontiers: {source}")),
+        )
+    }
+}
+
 /// One Zebra-compatible commitment-tree frontier.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1119,25 +1150,7 @@ impl CanonicalFixtureReplayPlan {
 impl CanonicalFixtureReplayCheckpointRecord {
     pub(crate) fn decode(&self, field: &str) -> Result<CommitmentTreeCheckpoint, BenchError> {
         let block_hash = decode_lowercase_32_byte_hex(&self.block_id.hash_hex, field)?;
-        let sapling = decode_frontier(
-            ShieldedProtocol::Sapling,
-            self.frontiers.sapling.as_ref(),
-            field,
-        )?;
-        let orchard = decode_frontier(
-            ShieldedProtocol::Orchard,
-            self.frontiers.orchard.as_ref(),
-            field,
-        )?;
-        let ironwood = decode_frontier(
-            ShieldedProtocol::Ironwood,
-            self.frontiers.ironwood.as_ref(),
-            field,
-        )?;
-        let frontiers = CommitmentTreeFrontiers::from_validated_parts(sapling, orchard, ironwood)
-            .map_err(|source| {
-            BenchError::fixture_format(format!("invalid {field} frontiers: {source}"))
-        })?;
+        let frontiers = self.frontiers.decode_frontiers(field)?;
         Ok(CommitmentTreeCheckpoint::new(
             BlockId::new(
                 BlockHeight::new(self.block_id.height),
@@ -1157,20 +1170,7 @@ impl From<&CommitmentTreeCheckpoint> for CanonicalFixtureReplayCheckpointRecord 
                 hash_hex: hex::encode(checkpoint.block_id.hash.as_bytes()),
             },
             block_time_seconds: checkpoint.block_time_seconds,
-            frontiers: CanonicalFixtureReplayFrontierSet {
-                sapling: checkpoint
-                    .frontiers
-                    .sapling()
-                    .map(CanonicalFixtureReplayFrontierRecord::from),
-                orchard: checkpoint
-                    .frontiers
-                    .orchard()
-                    .map(CanonicalFixtureReplayFrontierRecord::from),
-                ironwood: checkpoint
-                    .frontiers
-                    .ironwood()
-                    .map(CanonicalFixtureReplayFrontierRecord::from),
-            },
+            frontiers: CanonicalFixtureReplayFrontierSet::from_frontiers(&checkpoint.frontiers),
         }
     }
 }
@@ -1317,7 +1317,10 @@ pub(crate) fn validate_digest_hex(encoded: &str, field: &str) -> Result<(), Benc
     Ok(())
 }
 
-fn decode_lowercase_32_byte_hex(encoded: &str, field: &str) -> Result<[u8; 32], BenchError> {
+pub(crate) fn decode_lowercase_32_byte_hex(
+    encoded: &str,
+    field: &str,
+) -> Result<[u8; 32], BenchError> {
     let bytes = decode_lowercase_hex(encoded, field)?;
     bytes
         .try_into()

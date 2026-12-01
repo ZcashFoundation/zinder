@@ -147,7 +147,7 @@ validate_segmented_report() {
     and .server_settings.full_page_writes == true
     and .server_settings.synchronous_commit == "on"
     and (.server_settings.wal_level == "replica" or .server_settings.wal_level == "logical")
-    and .configuration.schema_version == 3
+    and .configuration.schema_version == 4
     and (.configuration.full_blocks | type == "boolean")
     and (.configuration.run_kind == "build" or .configuration.run_kind == "attach")
     and (.configuration.build_recorded_at_unix_micros | type == "number" and . > 0)
@@ -192,6 +192,27 @@ validate_segmented_report() {
     and (.footprint.max_segment_byte_len <= .configuration.max_segment_bytes)
     and (.footprint.live_tail_rows <= .configuration.live_tail_max_blocks)
     and (.footprint.canonical_storage_bytes + .footprint.wallet_storage_bytes) == .footprint.total_storage_bytes
+    and (.footprint.relations | type == "array" and length > 0)
+    and (.footprint.max_segment_byte_len | type == "number" and . >= 0)
+    and (.footprint.max_segment_byte_len as $max_segment_byte_len
+      | (([.footprint.relations[] | select(.table_name == "segment_blob_store")] | length) == 1)
+      and ((.footprint.relations[] | select(.table_name == "segment_blob_store"))
+        | .is_wallet_table == false
+          and .heap_bytes == 0
+          and .toast_bytes == 0
+          and .index_bytes == 0
+          and (.row_count | type == "number" and . >= 0)
+          and (.total_relation_bytes | type == "number" and . >= 0)
+          and (.total_relation_bytes >= $max_segment_byte_len)
+          and (if $max_segment_byte_len > 0 then
+            .row_count > 0 and .total_relation_bytes >= .row_count
+          else
+            .row_count == 0 and .total_relation_bytes == 0
+          end)))
+    and (([.footprint.relations[] | select(.is_wallet_table == false) | .total_relation_bytes] | add // 0)
+      == .footprint.canonical_storage_bytes)
+    and (([.footprint.relations[] | select(.is_wallet_table == true) | .total_relation_bytes] | add // 0)
+      == .footprint.wallet_storage_bytes)
     and (.timings.wall_clock_seconds | type == "number" and . >= 0)
     and (.timings.prepare_seconds | type == "number" and . >= 0)
     and (.timings.tip_prepare_seconds | type == "number" and . >= 0)

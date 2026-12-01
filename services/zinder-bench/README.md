@@ -1476,6 +1476,18 @@ reports from the same fixture and host. A campaign builds each database once
 and attaches every tip-following run to a copy of it; the last subsection gives
 the whole procedure. The report is format 6.
 
+Sealed settled segments (`ZSHRNG02`, `ZSTSUP01`, and with `--full-blocks`
+`ZSBLKB01`) live outside PostgreSQL, in the content-addressed segment blob
+store at `--segment-blob-dir`, which every run requires. Each blob is stored
+once under the SHA-256 of its bytes. A seal writes and syncs its blobs first,
+then inserts their catalog rows in `canonical_settled_segment` and retires
+the sealed live-tail rows in one fenced transaction. A seal that fails
+before that transaction commits leaves uncatalogued blobs, and its retry
+rewrites the same blobs. Readers read each blob at the content digest and
+length its catalog row pins and fail on a missing or resized blob; the fresh
+validation also hashes every blob whole. An attach run passes the build's
+directory, and copies of one build share it.
+
 The run checks its PostgreSQL role before it reads the fixture. The role
 needs superuser or `pg_monitor` to list `pg_wal`, which the size comparison
 needs, and the `replayed-on-copies` layout also needs superuser or
@@ -1559,9 +1571,9 @@ RocksDB limits.
 Each PostgreSQL reader opens its own connection, to `--reader-database-url-env`
 when set (the `PgBouncer` endpoint) and otherwise to the writer URL, and reads
 each chunk in one short `REPEATABLE READ READ ONLY` transaction. Settled
-heights are rebuilt from the `ZSHRNG02` and `ZSTSUP01` segments with
-positioned `substring()` reads, one per segment section; heights above the
-settled tip come from `canonical_live_tail`. Both engines return structured
+heights are rebuilt from the `ZSHRNG02` and `ZSTSUP01` segment blobs with
+positioned reads, one per segment section; heights above the settled tip
+come from `canonical_live_tail`. Both engines return structured
 compact blocks, not the wire-splice fast path.
 
 The run rejects a streaming baseline before any database work unless it is a
@@ -1677,7 +1689,9 @@ records it, and `timings.completion_seconds` records the subtree-root
 verification and the completing transaction.
 
 `size_comparison` reports canonical, wallet, and combined bytes with and
-without WAL, for a full-fixture bulk build only. RocksDB WAL is the stores'
+without WAL, for a full-fixture bulk build only. Canonical bytes include every
+file in the segment blob store, which the footprint lists as the
+`segment_blob_store` row. RocksDB WAL is the stores'
 `*.log` files. The report gives two PostgreSQL WAL measures, each with its
 ratio against both RocksDB stores, WAL files included, and its verdict:
 
@@ -1704,8 +1718,18 @@ and size ratios unset. The
 recovery WAL belongs to the whole cluster, so keep the cluster idle apart from
 the benchmark while it measures.
 
-The PostgreSQL wallet schema is a provisional subset with 2 tables,
-`wallet_utxo` and `wallet_address_tx`. Every wallet ratio is therefore marked
+The PostgreSQL wallet schema is a provisional subset with 5 tables:
+
+- `wallet_unspent_output` holds only the unspent transparent outputs.
+- `wallet_tx_spends` packs, per creating transaction, each spent output's
+  index, spending height, and spending transaction.
+- `wallet_address_tx_chunk` packs settled address history into chunks of 128
+  entries per address.
+- `wallet_live_address_tx` and `wallet_live_spent_output` hold the history
+  and the displaced outputs of blocks above the settled tip, so a reorg above
+  it restores the prior wallet; each seal folds them into the settled tables.
+
+Every wallet ratio is therefore marked
 `wallet_comparison_provisional`, and
 `rocksdb_wallet_families_absent_in_postgres` names the RocksDB wallet families
 the PostgreSQL arm does not build. The combined ratios carry the same
@@ -1891,7 +1915,8 @@ runs the same steps in Compose with pinned PostgreSQL 17 and 18 images.
 
 3. Build each PostgreSQL major version once, on a cluster that serves only the
    benchmark, with the RocksDB concurrency and client and database limits that
-   sum to the RocksDB container's:
+   sum to the RocksDB container's. Give each build its own segment blob
+   directory, `$segment_blobs`, on the same volume as the database data:
 
    ```bash
    concurrency="$(jq '.resource_limits.block_prepare_concurrency' \
@@ -1901,6 +1926,7 @@ runs the same steps in Compose with pinned PostgreSQL 17 and 18 images.
      --cpu-limit-cores 13.5 --memory-limit-bytes 25232932864)
    zinder-bench postgres-segmented --fixture "$fixture" \
      --database-url-env BUILD_DATABASE_URL --schema zinder_bench_segmented \
+     --segment-blob-dir "$segment_blobs" \
      --tip-follow-blocks 0 --concurrent-readers 0 \
      --block-prepare-concurrency "$concurrency" \
      --rocksdb-baseline-report "$results/$trial-rocksdb-build.json" \
@@ -1929,7 +1955,8 @@ runs the same steps in Compose with pinned PostgreSQL 17 and 18 images.
      --reader-database-url-env ATTACH_POOLED_READER_URL \
      --reader-mode pgbouncer-transaction \
      --pooler-admin-database-url-env PGBOUNCER_ADMIN_URL \
-     --schema zinder_bench_segmented --concurrent-readers 16 \
+     --schema zinder_bench_segmented --segment-blob-dir "$segment_blobs" \
+     --concurrent-readers 16 \
      --mempool-churn-txs-per-block 8 --min-commit-samples-per-phase 200 \
      --streaming-start-height 419200 --streaming-readers 16 --streaming-warm-up \
      --rocksdb-streaming-baseline-report "$results/$trial-rocksdb-streaming-16.json" \

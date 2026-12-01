@@ -10,14 +10,17 @@ pub mod preparation;
 pub mod range_reader;
 pub mod reader;
 pub mod schema;
+pub mod segment_blob_store;
 pub mod segment_builder;
 pub mod storage_footprint;
 pub mod tip_follow;
 pub mod wallet_projection;
+pub mod wallet_tables;
 
 use std::fmt;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -54,6 +57,7 @@ use reader::{
     validate_persisted_state_read_only,
 };
 use schema::{BENCHMARK_LEASE_DURATION_MS, MAX_SETTLED_SEGMENT_BYTES, validate_schema_name};
+use segment_blob_store::{LocalSegmentBlobStore, SegmentBlobStore};
 use storage_footprint::{StorageFootprintSummary, measure_storage_footprint};
 use tip_follow::{
     LatencyPercentilesMillis, TipAdvanceTarget, TipFollowParameters, TipFollowRunMetrics,
@@ -77,6 +81,9 @@ pub struct PostgresSegmentedConfig {
     pub pooler_admin_database_url: Option<String>,
     /// Target `PostgreSQL` schema isolated for this benchmark run.
     pub schema_name: String,
+    /// Directory of the content-addressed segment blob store that holds every
+    /// sealed settled segment; an attach run passes the build's directory.
+    pub segment_blob_directory: PathBuf,
     /// Declared reader pooling mode.
     pub reader_mode: ReaderConnectionMode,
     /// Retain raw consensus block blobs (`ZSBLKB01` + `canonical_live_tail.raw_block_bytes`).
@@ -179,6 +186,7 @@ impl fmt::Debug for PostgresSegmentedConfig {
                     .map(|_| "<redacted>"),
             )
             .field("schema_name", &self.schema_name)
+            .field("segment_blob_directory", &self.segment_blob_directory)
             .field("reader_mode", &self.reader_mode)
             .field("full_blocks", &self.full_blocks)
             .field("max_segment_bytes", &self.max_segment_bytes)
@@ -254,7 +262,7 @@ pub struct PostgresSegmentedBuildTimings {
 pub struct PostgresSegmentedRunReport {
     /// Isolated `PostgreSQL` schema written and validated.
     pub schema_name: String,
-    /// Schema format version (`2`).
+    /// Schema format version.
     pub schema_version: u16,
     /// Target chain network.
     pub network: Network,
@@ -378,6 +386,7 @@ struct PreparedSourceInputs {
     build_manifest: Option<FixtureManifest>,
     chain_first_height: BlockHeight,
     chain_block_count: u64,
+    segment_blob_store: Arc<dyn SegmentBlobStore>,
 }
 
 struct BulkSessionOutcome {
@@ -409,8 +418,9 @@ struct TipAndFootprintOutcome {
     total_tx_count: u64,
     total_checkpoint_count: u64,
     subtree_root_count: u64,
-    wallet_utxo_rows: u64,
-    wallet_address_tx_rows: u64,
+    wallet_unspent_outputs: u64,
+    wallet_spent_outputs: u64,
+    wallet_address_tx_entries: u64,
     pooled_contended_clients: Option<u64>,
     phase_heights: TipPhaseHeightRanges,
 }
@@ -418,6 +428,7 @@ struct TipAndFootprintOutcome {
 struct ContendedPhaseContext<'a> {
     config: &'a PostgresSegmentedConfig,
     network: Network,
+    segment_blob_store: &'a Arc<dyn SegmentBlobStore>,
     tip_state: &'a mut TipFollowState,
     advance_target: &'a mut TipAdvanceTarget<'a>,
 }
@@ -462,8 +473,10 @@ pub async fn run_postgres_segmented_benchmark(
     phase_log.record("footprint", footprint_details(&tip_outcome.footprint))?;
 
     let expectations = build_validation_expectations(&config, &prepared, &tip_outcome);
+    let blob_store = Arc::clone(&prepared.segment_blob_store);
     let (validation, fresh_val_duration) =
-        validate_on_a_fresh_connection(&config, &expectations, &mut phase_log).await?;
+        validate_on_a_fresh_connection(&config, &expectations, &*blob_store, &mut phase_log)
+            .await?;
     // An attach run streams its build's range, the range the RocksDB store
     // built from the same build fixture holds.
     let streamed_tip = attached_build
@@ -501,7 +514,7 @@ pub async fn run_postgres_segmented_benchmark(
     report.writer_state_released = Some(release_writer_state(bulk).await?);
     stream_into_report(
         &config,
-        (network, streamed_tip),
+        (network, streamed_tip, blob_store),
         &mut report,
         &mut phase_log,
     )
@@ -566,13 +579,15 @@ async fn require_run_privileges(config: &PostgresSegmentedConfig) -> Result<(), 
 async fn validate_on_a_fresh_connection(
     config: &PostgresSegmentedConfig,
     expectations: &ValidationExpectations,
+    segment_blob_store: &dyn SegmentBlobStore,
     phase_log: &mut PhaseLog,
 ) -> Result<(PersistedValidationSummary, Duration), BenchError> {
     let validation_url = config
         .reader_database_url
         .as_deref()
         .unwrap_or(&config.database_url);
-    let (validation, duration) = run_fresh_reader_validation(validation_url, expectations).await?;
+    let (validation, duration) =
+        run_fresh_reader_validation(validation_url, expectations, segment_blob_store).await?;
     phase_log.record(
         "fresh_validation",
         json!({
@@ -588,12 +603,14 @@ async fn validate_on_a_fresh_connection(
 /// Streams the configured range up to `streamed_tip` and records it in `report`.
 async fn stream_into_report(
     config: &PostgresSegmentedConfig,
-    (network, streamed_tip): (Network, BlockHeight),
+    (network, streamed_tip, segment_blob_store): (Network, BlockHeight, Arc<dyn SegmentBlobStore>),
     report: &mut PostgresSegmentedRunReport,
     phase_log: &mut PhaseLog,
 ) -> Result<(), BenchError> {
     let streaming_started = Instant::now();
-    let streamed = run_configured_range_streaming(config, network, streamed_tip).await?;
+    let streamed =
+        run_configured_range_streaming(config, (network, streamed_tip), &segment_blob_store)
+            .await?;
     let range_streaming_duration = streaming_started.elapsed();
     if let Some((summary, pooled_streaming_clients)) = streamed {
         phase_log.record("range_streaming", serde_json::to_value(&summary)?)?;
@@ -687,8 +704,8 @@ fn tip_phase_details(
 /// fresh reader connections, or returns `None` when streaming is not configured.
 async fn run_configured_range_streaming(
     config: &PostgresSegmentedConfig,
-    network: Network,
-    tip_height: BlockHeight,
+    (network, tip_height): (Network, BlockHeight),
+    segment_blob_store: &Arc<dyn SegmentBlobStore>,
 ) -> Result<Option<(RangeStreamingSummary, Option<u64>)>, BenchError> {
     let Some(streaming) = config.range_streaming else {
         return Ok(None);
@@ -713,7 +730,13 @@ async fn run_configured_range_streaming(
     let mut readers = Vec::with_capacity(usize::try_from(plan.reader_count.get()).unwrap_or(1));
     for _ in 0..plan.reader_count.get() {
         readers.push(
-            PostgresRangeChunkReader::connect(reader_url, &config.schema_name, network).await?,
+            PostgresRangeChunkReader::connect(
+                reader_url,
+                &config.schema_name,
+                network,
+                Arc::clone(segment_blob_store),
+            )
+            .await?,
         );
     }
     let pooled_reader_clients = match admin_and_readers.as_ref() {
@@ -730,8 +753,13 @@ async fn run_configured_range_streaming(
             reader_count: NonZeroU32::MIN,
             ..plan
         };
-        let reader =
-            PostgresRangeChunkReader::connect(reader_url, &config.schema_name, network).await?;
+        let reader = PostgresRangeChunkReader::connect(
+            reader_url,
+            &config.schema_name,
+            network,
+            Arc::clone(segment_blob_store),
+        )
+        .await?;
         Some(run_range_streaming(one_reader, vec![reader]).await?)
     } else {
         None
@@ -803,6 +831,7 @@ async fn open_streaming_source(
                 database::candidate_error(format!("opening streaming fixture source: {err}"))
             })??;
     let source_open_duration = started.elapsed();
+    let segment_blob_store = LocalSegmentBlobStore::open_shared(&config.segment_blob_directory)?;
 
     Ok(PreparedSourceInputs {
         network,
@@ -815,6 +844,7 @@ async fn open_streaming_source(
         build_manifest,
         chain_first_height,
         chain_block_count,
+        segment_blob_store,
     })
 }
 
@@ -842,6 +872,7 @@ async fn execute_writer_bulk_phase(
         bulk_block_count: prepared.bulk_count,
         seed_lease_duration_ms: BENCHMARK_LEASE_DURATION_MS,
         post_finalize_lease_duration_ms: BENCHMARK_LEASE_DURATION_MS,
+        segment_blob_store: Arc::clone(&prepared.segment_blob_store),
     };
     let mut bulk_stream = execute_streaming_bulk_load(
         &mut writer_conn.client,
@@ -984,11 +1015,7 @@ async fn replay_uncontended_on_copy(
     )?;
     let range = full_tip_follow_heights(prepared)?;
     let mut tip_state = TipFollowState::new(
-        tip_follow_parameters(
-            &copy_config,
-            prepared.network,
-            session.bulk_stream.writer_epoch,
-        ),
+        tip_follow_parameters(&copy_config, prepared, session.bulk_stream.writer_epoch),
         std::mem::take(&mut session.bulk_stream.initial_tail),
         session.bulk_stream.initial_max_segment_bytes,
     );
@@ -1046,10 +1073,9 @@ async fn execute_tip_and_footprint_phase(
     phase_log: &mut PhaseLog,
     replay: Option<UncontendedReplay>,
 ) -> Result<TipAndFootprintOutcome, BenchError> {
-    let initial_tail = std::mem::take(&mut bulk.bulk_stream.initial_tail);
     let mut tip_state = TipFollowState::new(
-        tip_follow_parameters(config, prepared.network, bulk.bulk_stream.writer_epoch),
-        initial_tail,
+        tip_follow_parameters(config, prepared, bulk.bulk_stream.writer_epoch),
+        std::mem::take(&mut bulk.bulk_stream.initial_tail),
         bulk.bulk_stream.initial_max_segment_bytes,
     );
     let (uncontended_range, contended_range) = tip_phase_heights(config, prepared)?;
@@ -1089,6 +1115,7 @@ async fn execute_tip_and_footprint_phase(
         ContendedPhaseContext {
             config,
             network: prepared.network,
+            segment_blob_store: &prepared.segment_blob_store,
             tip_state: &mut tip_state,
             advance_target: &mut advance_target,
         },
@@ -1111,6 +1138,7 @@ async fn execute_tip_and_footprint_phase(
     let completion_duration = timed(complete_persisted_chain(config, prepared, bulk)).await?;
     let mut outcome = measure_final_tip_and_footprint(
         config,
+        prepared.segment_blob_store.as_ref(),
         bulk,
         (uncontended_duration, contended.duration),
         tip_state,
@@ -1194,11 +1222,11 @@ fn full_tip_follow_heights(
 
 fn tip_follow_parameters(
     config: &PostgresSegmentedConfig,
-    network: Network,
+    prepared: &PreparedSourceInputs,
     writer_epoch: i64,
 ) -> TipFollowParameters {
     TipFollowParameters {
-        network,
+        network: prepared.network,
         schema_name: config.schema_name.clone(),
         fence: WriterFenceHandle {
             writer_epoch,
@@ -1209,6 +1237,7 @@ fn tip_follow_parameters(
         settled_segment_blocks: config.settled_segment_blocks,
         live_tail_max_blocks: config.live_tail_max_blocks,
         mempool_churn_txs_per_block: config.mempool_churn_txs_per_block,
+        segment_blob_store: Arc::clone(&prepared.segment_blob_store),
     }
 }
 
@@ -1265,6 +1294,7 @@ pub type TipPhaseHeightRanges = (Option<(u32, u32)>, Option<(u32, u32)>);
 )]
 async fn measure_final_tip_and_footprint(
     config: &PostgresSegmentedConfig,
+    segment_blob_store: &dyn SegmentBlobStore,
     bulk: &BulkSessionOutcome,
     durations: (Duration, Duration),
     tip_state: TipFollowState,
@@ -1282,6 +1312,7 @@ async fn measure_final_tip_and_footprint(
         &config.schema_name,
         bulk.bulk_wal_bytes,
         tip_follow_wal_bytes,
+        segment_blob_store,
     )
     .await?;
     let footprint_duration = fp_started.elapsed();
@@ -1322,9 +1353,13 @@ async fn measure_final_tip_and_footprint(
         oracle_sequence_digest_hex,
         total_tx_count: bulk.bulk_stream.prepare_state.total_tx_count,
         total_checkpoint_count: bulk.bulk_stream.prepare_state.total_checkpoint_count,
-        subtree_root_count: bulk.bulk_stream.subtree_root_count,
-        wallet_utxo_rows: bulk.wallet_projection.utxo_count(),
-        wallet_address_tx_rows: bulk.wallet_projection.address_tx_count(),
+        subtree_root_count: bulk.bulk_stream.prepare_state.total_subtree_root_count,
+        wallet_unspent_outputs: bulk.wallet_projection.live_utxo_count(),
+        wallet_spent_outputs: bulk
+            .wallet_projection
+            .utxo_count()
+            .saturating_sub(bulk.wallet_projection.live_utxo_count()),
+        wallet_address_tx_entries: bulk.wallet_projection.address_tx_count(),
         pooled_contended_clients: None,
         phase_heights: (None, None),
     })
@@ -1369,16 +1404,22 @@ fn build_validation_expectations(
         expected_tip_hash: tip_outcome.tip_hash,
         expected_sequence_digest_hex: tip_outcome.oracle_sequence_digest_hex.clone(),
         expected_transaction_location_rows: tip_outcome.total_tx_count,
-        expected_block_hash_index_rows: prepared.chain_block_count,
+        expected_block_header_rows: prepared.chain_block_count,
         expected_tree_state_checkpoint_rows: tip_outcome.total_checkpoint_count,
         expected_subtree_root_rows: tip_outcome.subtree_root_count,
-        expected_wallet_utxo_rows: tip_outcome.wallet_utxo_rows,
-        expected_wallet_address_tx_rows: tip_outcome.wallet_address_tx_rows,
+        expected_unspent_outputs: tip_outcome.wallet_unspent_outputs,
+        expected_spent_outputs: tip_outcome.wallet_spent_outputs,
+        expected_address_tx_entries: tip_outcome.wallet_address_tx_entries,
     }
 }
 
 fn validate_run_config(config: &PostgresSegmentedConfig) -> Result<(), BenchError> {
     validate_schema_name(&config.schema_name)?;
+    if config.segment_blob_directory.as_os_str().is_empty() {
+        return Err(BenchError::invalid_argument(
+            "--segment-blob-dir must name the segment blob store directory",
+        ));
+    }
     if config.max_segment_bytes == 0 || config.max_segment_bytes > MAX_SETTLED_SEGMENT_BYTES {
         return Err(BenchError::invalid_argument(format!(
             "--max-segment-bytes must be within 1..={MAX_SETTLED_SEGMENT_BYTES}"
@@ -1487,6 +1528,7 @@ async fn run_contended_phase(
                 network: ctx.network,
                 connection_mode: ctx.config.reader_mode,
                 live_tail_max_blocks: ctx.config.live_tail_max_blocks,
+                segment_blob_store: Arc::clone(ctx.segment_blob_store),
             })
             .await?,
         )
@@ -1544,10 +1586,12 @@ async fn run_contended_phase(
 async fn run_fresh_reader_validation(
     database_url: &str,
     expectations: &ValidationExpectations,
+    segment_blob_store: &dyn SegmentBlobStore,
 ) -> Result<(PersistedValidationSummary, Duration), BenchError> {
     let started = Instant::now();
     let conn = connect_postgres(database_url, "connecting fresh validation reader").await?;
-    let validation = validate_persisted_state_read_only(&conn.client, expectations).await;
+    let validation =
+        validate_persisted_state_read_only(&conn.client, expectations, segment_blob_store).await;
     let close_res = close_postgres(conn).await;
     let summary = validation?;
     close_res?;

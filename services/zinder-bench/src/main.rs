@@ -1351,6 +1351,8 @@ mod tests {
             "postgres-segmented",
             "--fixture",
             "/tmp/nonexistent-fixture",
+            "--segment-blob-dir",
+            "/tmp/nonexistent-segment-blobs",
             "--reader-mode",
             "pgbouncer-transaction",
             "--full-blocks",

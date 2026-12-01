@@ -446,10 +446,17 @@ services:
         target: /benchmark/results
         bind:
           create_host_path: false
+      - type: volume
+        source: postgres-segmented-blobs
+        target: /var/lib/zinder/segment-blobs
+        volume:
+          nocopy: true
     command:
       - postgres-segmented
       - --fixture
       - /benchmark/fixture
+      - --segment-blob-dir
+      - /var/lib/zinder/segment-blobs
       - --database-url-env
       - ZINDER_BENCH_POSTGRES_DATABASE_URL
       - --reader-mode
@@ -534,12 +541,19 @@ services:
         target: /benchmark/results
         bind:
           create_host_path: false
+      - type: volume
+        source: postgres-segmented-blobs
+        target: /var/lib/zinder/segment-blobs
+        volume:
+          nocopy: true
     command:
       - postgres-segmented
       - --fixture
       - /benchmark/tip-fixture
       - --attach-build-fixture
       - /benchmark/fixture
+      - --segment-blob-dir
+      - /var/lib/zinder/segment-blobs
       - --database-url-env
       - ZINDER_BENCH_POSTGRES_DATABASE_URL
       - --tip-phase-layout
@@ -628,6 +642,8 @@ services:
       - /benchmark/tip-fixture
       - --attach-build-fixture
       - /benchmark/fixture
+      - --segment-blob-dir
+      - /var/lib/zinder/segment-blobs
       - --database-url-env
       - ZINDER_BENCH_POSTGRES_DATABASE_URL
       - --tip-phase-layout
@@ -712,3 +728,4 @@ volumes:
   rocksdb-canonical-replay-storage-store:
   rocksdb-segmented-baseline-store:
   postgres-data:
+  postgres-segmented-blobs:
