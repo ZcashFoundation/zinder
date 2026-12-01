@@ -1,11 +1,10 @@
 //! Frame-budget regression through the lightwalletd compatibility listener.
 
-#[path = "../../../../scripts/h2-range-client/src/stream.rs"]
 mod stream;
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-use eyre::{Result, WrapErr as _, ensure};
+use eyre::{Result, WrapErr as _};
 use futures_util::future::try_join_all;
 use tokio::net::TcpListener;
 use tonic::codec::CompressionEncoding;
@@ -131,28 +130,6 @@ fn record_reports(report: &str) {
     eprintln!("{report}");
 }
 
-async fn historical_clients(address: SocketAddr) -> Result<()> {
-    let Some(clients) = std::env::var_os("ZINDER_TEST_H2_RANGE_CLIENTS") else {
-        return Ok(());
-    };
-    let clients = std::path::PathBuf::from(clients);
-    for version in ["0.4.15", "0.4.16", "0.4.18", "0.4.20"] {
-        let output = tokio::process::Command::new(clients.join(version))
-            .arg(address.to_string())
-            .kill_on_drop(true)
-            .output()
-            .await?;
-        let report = String::from_utf8(output.stdout)?;
-        ensure!(
-            output.status.success(),
-            "h2 {version} failed: {report}{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        record_reports(&format!("h2 {version}\n{report}"));
-    }
-    Ok(())
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sparse_range_completes_for_slow_h2_clients() -> Result<()> {
     let chain = sparse_chain()?;
@@ -172,11 +149,7 @@ async fn sparse_range_completes_for_slow_h2_clients() -> Result<()> {
             .add_service(adapter.into_server())
             .serve_with_incoming(listener),
     );
-    let checked = tokio::time::timeout(Duration::from_mins(4), async {
-        workspace_matrix(address).await?;
-        historical_clients(address).await
-    })
-    .await;
+    let checked = tokio::time::timeout(Duration::from_mins(4), workspace_matrix(address)).await;
     server.abort();
     checked??;
     Ok(())

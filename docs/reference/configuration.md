@@ -37,8 +37,6 @@ Set `deployment.profile` on each participating runtime, or pass `--preset` to `z
 
 All profiles build complete canonical history, and changing retention requires a new store. `light-wallet` and `wallet` forward mined transaction body reads (plus address history in `light-wallet`) to `[node]` through a bounded call budget, wait queue, and verified byte cache (`forwarded_read_*` and `forwarded_transaction_cache_bytes` under `[query]` or `[compat]`; see [Node-forwarded reads](lightwalletd-compatibility.md#node-forwarded-reads)). When your node is remote, pruning, or shared, or under heavy public traffic, add `storage.full_blocks = true` (`--full-blocks`, resolving `storage.raw_blob_policy = "all"`), which stores single-copy full consensus blocks in `ZSBLKB01` / `live_tail_raw_block` without duplicate transaction copies. `storage.raw_blob_policy = "transactions"` is not a valid value and fails startup.
 
-`deployment.profile = "wallet-archive"` (or `ZINDER_DEPLOYMENT__PROFILE=wallet-archive`) is an alias for `wallet` with `storage.full_blocks = true`. It resolves `storage.raw_blob_policy = "all"`, runs the `wallet` roles, and conflicts with `storage.full_blocks = false`. `--preset` does not accept it; use `--preset wallet --full-blocks` instead.
-
 ## Light-wallet profile
 
 Set `deployment.profile = "light-wallet"` (or `ZINDER_DEPLOYMENT__PROFILE=light-wallet` / `--preset light-wallet`) on `zinder serve`, `zinder index`, or standalone `zinder-ingest` and `zinder-compat-lightwalletd`. Give both the same network, canonical primary path, and reorg window, plus a unique secondary path, `ingest_control.addr`, and one archive node with transparent address indexes.

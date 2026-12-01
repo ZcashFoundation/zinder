@@ -312,10 +312,10 @@ with `OK`, deliver every block in order, and leave the connection open for
 another call. On identity responses, a case also fails if more than 100 DATA
 frames are under 256 bytes.
 
-| h2 client | Identity | Gzip | Zstd |
-|---|---|---|---|
-| 0.4.15, 0.4.16, 0.4.18, and 0.4.20 | Completes | Completes | Not tested |
-| 0.4.21, with the default budget and a 25,600-byte budget | Completes | Completes | Completes |
+| h2 client | Identity | Gzip | Zstd | Evidence status |
+|---|---|---|---|---|
+| 0.4.15, 0.4.16, 0.4.18, and 0.4.20 | Completes | Completes | Not tested | Historical certification across earlier `h2` small-frame-guard releases |
+| 0.4.21, with the default budget and a 25,600-byte budget | Completes | Completes | Completes | Continuous workspace regression (`sparse_range_completes_for_slow_h2_clients`) |
 
 `PublicGrpcServer` sizes each stream's HTTP/2 send buffer to `1 MiB` and feeds response chunks in pieces of at most `64 KiB` bounded by the send-stall deadline and cooperative cancellation (`CancelBridge`). A disconnect propagates `AtomicBool` cancellation into blocking `zinder-store` segment and live-tail reads, halting queued work immediately. Every `ZSHRNG02` segment read validates frame lengths and payload SHA-256 digests (and kernel `fs-verity` measurements when enabled); a corrupt frame or digest mismatch terminates the affected stream with `DATA_LOSS`.
 

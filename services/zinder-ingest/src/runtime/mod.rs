@@ -203,20 +203,6 @@ async fn dispatch_cli(
     }
 }
 
-/// Supervises canonical ingest inside a parent runtime such as `zinder serve`.
-///
-/// The caller owns the operational HTTP endpoint, metrics recorder, CPU checks,
-/// and terminating-signal handling. `readiness` receives canonical writer
-/// readiness transitions and `termination` triggers bounded shutdown.
-pub async fn run_supervised(
-    mut command_config: IngestCommandConfig,
-    readiness: Readiness,
-    termination: CancellationToken,
-) -> Result<(), IngestConfigError> {
-    command_config.ops_listen_addr = None;
-    Box::pin(execute_ingest(command_config, readiness, termination, None)).await
-}
-
 async fn run_with_process_tracing(binary_name: &str, cli: Cli) -> ExitCode {
     if cli.print_config || cli.command.is_some() {
         if let Err(error) = install_tracing_subscriber() {

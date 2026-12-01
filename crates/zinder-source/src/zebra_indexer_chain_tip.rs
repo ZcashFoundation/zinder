@@ -23,7 +23,6 @@
 
 use std::time::Duration;
 
-use async_trait::async_trait;
 use futures_util::stream::BoxStream;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -50,17 +49,6 @@ pub struct ChainTipNotification {
 /// polling path on the next iteration; their poll-interval safety net covers
 /// that case.
 pub type ChainTipNotificationStream = BoxStream<'static, Result<ChainTipNotification, SourceError>>;
-
-/// Source that opens Zebra chain-tip notification streams.
-///
-/// Consumers use this as a wake-up source, not as canonical chain data. A
-/// subscription can end at any time; callers keep JSON-RPC polling as the
-/// authoritative catch-up path and re-subscribe when the stream ends.
-#[async_trait]
-pub trait ChainTipNotificationSource: Send + Sync + 'static {
-    /// Opens a fresh chain-tip notification stream.
-    async fn subscribe(&self) -> Result<ChainTipNotificationStream, SourceError>;
-}
 
 /// Runtime options for [`ZebraIndexerChainTipSource`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -161,13 +149,6 @@ impl ZebraIndexerChainTipSource {
             reason: error.to_string(),
         })?;
         Ok(IndexerClient::new(channel))
-    }
-}
-
-#[async_trait]
-impl ChainTipNotificationSource for ZebraIndexerChainTipSource {
-    async fn subscribe(&self) -> Result<ChainTipNotificationStream, SourceError> {
-        Self::subscribe(self).await
     }
 }
 
