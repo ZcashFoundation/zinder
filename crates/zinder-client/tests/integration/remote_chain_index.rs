@@ -2206,6 +2206,7 @@ impl UnspentStreamFailure {
                 lock: Some(wallet::transparent_unspent_output::Lock::ScriptPubKey(
                     script_pub_key,
                 )),
+                tx_index_in_block: None,
             })),
         };
         let good_output = || Ok(output(script_pub_key.to_vec(), 2));
