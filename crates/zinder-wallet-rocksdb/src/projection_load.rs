@@ -837,7 +837,7 @@ impl RetainedUndoCollector {
     }
 }
 
-    // Direct key-prefix streaming keeps all three staged event families ordered on a single path.
+// Direct key-prefix streaming keeps all three staged event families ordered on a single path.
 
 struct BlockHashStageSink<'options> {
     writer: TimedSstWriter<'options>,
@@ -3817,8 +3817,8 @@ mod tests {
     use zinder_rocksdb_bulk_load::BulkLoadError;
     use zinder_store::RocksDbResourceBudget;
 
-    use crate::serial_oracle::WalletProjectionSerialOracle;
     use super::*;
+    use crate::serial_oracle::WalletProjectionSerialOracle;
 
     const TEST_SORT_MEMORY_BYTES: u64 = 1024 * 1024;
     const TEST_TEMPORARY_FILE_BYTES: u64 = 16 * 1024 * 1024;

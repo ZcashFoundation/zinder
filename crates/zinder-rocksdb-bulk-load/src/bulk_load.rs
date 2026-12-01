@@ -2051,7 +2051,7 @@ mod tests {
         assert!(active_fan_in < MAX_MERGE_FAN_IN);
 
         assert_fixed_record_sort_handles_256_runs()?;
-        assert_serial_variable_sort_handles_256_runs()?;
+        assert_variable_value_sort_handles_256_runs()?;
         Ok(())
     }
 
@@ -2076,12 +2076,12 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn assert_serial_variable_sort_handles_256_runs() -> Result<(), Box<dyn std::error::Error>> {
+    fn assert_variable_value_sort_handles_256_runs() -> Result<(), Box<dyn std::error::Error>> {
         let staging_dir = TempDir::new()?;
         let memory_limit = variable_value_sort::one_record_memory_limit_bytes::<2>(1);
         let mut sorter = VariableValueSorter::<2>::new(
             staging_dir.path(),
-            "serial-low-nofile",
+            "variable-low-nofile",
             memory_limit,
             1024 * 1024,
         )?;

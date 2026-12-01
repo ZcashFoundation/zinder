@@ -3541,15 +3541,15 @@ mod tests {
             Network::ZcashTestnet.genesis_hash().as_bytes(),
         );
         add_tree_state_checkpoint(&mut block)?;
-        let expected_split = crate::canonical_store::settled_segments::store_access::encode_split_live_tail_from_build_block(
+        let expected_tail = crate::canonical_store::settled_segments::store_access::encode_live_tail_from_build_block(
             &block,
             stored_set,
         )?;
         let expected_live_tail_block_logical_bytes =
-            4_u64 + u64::try_from(expected_split.block_bytes.len())?;
+            4_u64 + u64::try_from(expected_tail.block_bytes.len())?;
         let expected_live_tail_raw_block_logical_bytes = 4_u64
             + u64::try_from(
-                expected_split
+                expected_tail
                     .raw_block_bytes
                     .as_ref()
                     .ok_or("raw tail must be present under All")?
@@ -3602,14 +3602,14 @@ mod tests {
         use crate::canonical_store::{
             block_load::{encode_block_position, encode_tree_state_checkpoint},
             rocksdb::TREE_STATE_CHECKPOINT_COLUMN_FAMILY,
-            settled_segments::store_access::encode_split_live_tail_from_build_block,
+            settled_segments::store_access::encode_live_tail_from_build_block,
         };
 
         let temporary = TempDir::new()?;
         let mut store = explorer_all_blobs_builder(&temporary.path().join("canonical"))?;
         let stored_set = store.build_plan.stored_set();
         let reference = explorer_block_with_every_family()?;
-        let expected_split = encode_split_live_tail_from_build_block(&reference, stored_set)?;
+        let expected_tail = encode_live_tail_from_build_block(&reference, stored_set)?;
         let checkpoint = reference
             .tree_state_checkpoint
             .as_ref()
@@ -3635,16 +3635,13 @@ mod tests {
         };
         let stored_live_tail =
             stored(LIVE_TAIL_BLOCK_COLUMN_FAMILY)?.ok_or("live_tail_block row must exist")?;
-        assert_eq!(stored_live_tail, expected_split.block_bytes);
+        assert_eq!(stored_live_tail, expected_tail.block_bytes);
         let (decoded_compact, _) =
             LiveTailBlockRecord::decode_compact_block_v1(&stored_live_tail, BlockHeight::new(1))?;
         assert_eq!(decoded_compact, reference.compact_block);
         let stored_live_raw = stored(LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY)?
             .ok_or("live_tail_raw_block row must exist")?;
-        assert_eq!(
-            Some(stored_live_raw.clone()),
-            expected_split.raw_block_bytes
-        );
+        assert_eq!(Some(stored_live_raw.clone()), expected_tail.raw_block_bytes);
         let decoded_raw = LiveTailRawBlock::decode_v1(&stored_live_raw)?;
         assert_eq!(
             decoded_raw.raw_block_bytes,
@@ -3659,7 +3656,7 @@ mod tests {
         );
         assert_eq!(
             evidence.live_tail_block_logical_bytes,
-            4 + u64::try_from(expected_split.block_bytes.len())?
+            4 + u64::try_from(expected_tail.block_bytes.len())?
         );
         assert_eq!(
             evidence.live_tail_raw_block_logical_bytes,

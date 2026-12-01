@@ -2366,7 +2366,7 @@ mod tests {
     }
 
     #[test]
-    fn existing_v1_store_without_filters_opens_and_reads_under_ribbon_options()
+    fn existing_store_without_filters_opens_and_reads_under_ribbon_options()
     -> Result<(), Box<dyn std::error::Error>> {
         let temporary = TempDir::new()?;
         let store_path = temporary.path().join("canonical");
@@ -2392,8 +2392,8 @@ mod tests {
             RocksDbResourceBudget::for_local_tests(),
         )?;
 
-        assert_v1_point_lookups(&store, BlockHeight::new(3), [3; 32], 103)?;
-        assert_v1_point_lookups(&secondary, BlockHeight::new(3), [3; 32], 103)?;
+        assert_point_lookups(&store, BlockHeight::new(3), [3; 32], 103)?;
+        assert_point_lookups(&secondary, BlockHeight::new(3), [3; 32], 103)?;
         assert_eq!(
             store.block_hash_lookup(BlockHash::from_bytes([0xee; 32]))?,
             BlockHashLookup::NotIndexed
@@ -2428,15 +2428,15 @@ mod tests {
                 "{family_name}"
             );
         }
-        assert_v1_point_lookups(&store, BlockHeight::new(5), [5; 32], 105)?;
+        assert_point_lookups(&store, BlockHeight::new(5), [5; 32], 105)?;
         secondary.try_catch_up()?;
-        assert_v1_point_lookups(&secondary, BlockHeight::new(3), [3; 32], 103)?;
-        assert_v1_point_lookups(&secondary, BlockHeight::new(5), [5; 32], 105)?;
+        assert_point_lookups(&secondary, BlockHeight::new(3), [3; 32], 103)?;
+        assert_point_lookups(&secondary, BlockHeight::new(5), [5; 32], 105)?;
         Ok(())
     }
 
     #[test]
-    fn existing_v1_store_without_epoch_or_event_filters_opens_and_flushes_bloom_filters()
+    fn existing_store_without_epoch_or_event_filters_opens_and_flushes_bloom_filters()
     -> Result<(), Box<dyn std::error::Error>> {
         let temporary = TempDir::new()?;
         let store_path = temporary.path().join("canonical");
@@ -2552,7 +2552,7 @@ mod tests {
         }
     }
 
-    fn assert_v1_point_lookups(
+    fn assert_point_lookups(
         reader: &impl PointLookupReader,
         height: BlockHeight,
         block_hash_bytes: [u8; 32],
@@ -2585,34 +2585,34 @@ mod tests {
         store_path: &Path,
         family_names: &[&str],
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let legacy_open = open_bounded_rocksdb(
+        let reopened = open_bounded_rocksdb(
             RocksDbOpenRole::ExistingPrimary { path: store_path },
             RocksDbResourceBudget::for_local_tests(),
             unfiltered_canonical_descriptors,
         )?;
         for &family_name in family_names {
-            let handle = legacy_open
+            let handle = reopened
                 .db
                 .cf_handle(family_name)
                 .ok_or("canonical family absent")?;
-            let rows = legacy_open
+            let rows = reopened
                 .db
                 .iterator_cf(&handle, IteratorMode::Start)
                 .collect::<Result<Vec<_>, _>>()?;
             for (key_bytes, row_bytes) in rows {
-                legacy_open.db.put_cf(&handle, key_bytes, row_bytes)?;
+                reopened.db.put_cf(&handle, key_bytes, row_bytes)?;
             }
-            legacy_open.db.flush_cf(&handle)?;
-            legacy_open
+            reopened.db.flush_cf(&handle)?;
+            reopened
                 .db
                 .compact_range_cf(&handle, None::<&[u8]>, None::<&[u8]>);
             assert_eq!(
-                aggregated_table_property(&legacy_open, family_name, "filter block size")?,
+                aggregated_table_property(&reopened, family_name, "filter block size")?,
                 Some(0),
                 "{family_name}"
             );
             assert_eq!(
-                aggregated_table_property(&legacy_open, family_name, "# index partitions")?,
+                aggregated_table_property(&reopened, family_name, "# index partitions")?,
                 None,
                 "{family_name}"
             );

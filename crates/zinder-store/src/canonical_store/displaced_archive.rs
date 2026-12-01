@@ -727,10 +727,10 @@ fn search_displaced_roots_page(
             "archive has no root-unavailable state; Canonical Schema v2 writes the root index with the archive",
         )
     })?;
-    search_displaced_roots_indexed(store, state, unavailable_count, query)
+    search_displaced_roots(store, state, unavailable_count, query)
 }
 
-fn search_displaced_roots_indexed(
+fn search_displaced_roots(
     store: &impl DisplacedArchiveRead,
     state: ArchiveState,
     unavailable_count: u64,
@@ -740,7 +740,7 @@ fn search_displaced_roots_indexed(
     let mut options = ReadOptions::default();
     options.fill_cache(false);
     let mut rows = store.archive_db().raw_iterator_cf_opt(&family, options);
-    seek_indexed_root_start(&mut rows, query.root, query.after);
+    seek_root_index_start(&mut rows, query.root, query.after);
 
     let lookahead = query.limit.saturating_add(1);
     let mut matches = Vec::with_capacity(lookahead.min(64));
@@ -761,7 +761,7 @@ fn search_displaced_roots_indexed(
     }
     rows.status()
         .map_err(|source| CanonicalStoreError::RocksDbOperation {
-            operation: "displaced archive indexed root search",
+            operation: "displaced archive root search",
             source,
         })?;
     let has_more = matches.len() > query.limit;
@@ -785,7 +785,7 @@ fn search_displaced_roots_indexed(
     })
 }
 
-fn seek_indexed_root_start(
+fn seek_root_index_start(
     rows: &mut rust_rocksdb::DBRawIteratorWithThreadMode<'_, rust_rocksdb::DB>,
     root: FinalNoteCommitmentRoot,
     after: Option<&DisplacedRootCursor>,

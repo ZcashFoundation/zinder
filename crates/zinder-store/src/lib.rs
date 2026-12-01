@@ -9,8 +9,8 @@ pub use canonical_store::edge_snapshot;
 mod cgroup_memory;
 mod chain_event;
 mod event_stream;
+mod event_stream_wire;
 mod format;
-mod grpc_status;
 mod kv;
 mod mempool_event;
 mod mempool_event_store;
@@ -81,12 +81,14 @@ pub use chain_event::{
 pub use event_stream::{
     ChainEventStreamResume, EventEnvelope, EventStreamStartPosition, run_event_stream,
 };
+pub use event_stream_wire::{
+    chain_event_stream_family_from_request, event_stream_start_from_request,
+};
 pub use format::{
     AddressOutputCursorPayload, ChainEventStreamFamily, MempoolEventCursorPayload,
     SNAPSHOT_PAGE_CURSOR_LEN, STREAM_CURSOR_TOKEN_V1_LEN, SnapshotPageCursorAnchor,
     SnapshotPageCursorPayload, StreamCursorError, StreamCursorTokenV1,
 };
-pub use grpc_status::{chain_event_stream_family_from_request, event_stream_start_from_request};
 pub use kv::{
     BoundedRocksDbOpen, ResourceGaugeThrottle, RocksDbInstanceMemory, RocksDbIoMode,
     RocksDbOpenResources, RocksDbOpenRole, RocksDbResourceGaugeInputs, SharedBlockCache,

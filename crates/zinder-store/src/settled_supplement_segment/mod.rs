@@ -16,9 +16,9 @@ use std::{io, ops::Deref, path::Path};
 use thiserror::Error;
 use zinder_core::{BlockHeight, BlockId, Network};
 
+pub use zinder_segments::supplement::CompactBlockSpliceSelection;
 #[cfg(test)]
 pub(crate) use zinder_segments::supplement::SETTLED_SUPPLEMENT_SEGMENT_MAGIC;
-pub use zinder_segments::supplement::CompactBlockSpliceSelection;
 pub(crate) use zinder_segments::supplement::{
     BlockEnvelopeIdentity, BlockSupplementRecord, CanonicalBlockSupplement,
     CanonicalTransactionSupplement, CompactTransparentSupplementTx,

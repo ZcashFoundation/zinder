@@ -69,39 +69,19 @@ pub struct RocksDbWalletSecondary {
     expected_network: Network,
 }
 
-/// Publication state of a wallet primary as a reader observes it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[non_exhaustive]
-pub enum WalletPrimaryState {
-    /// Nothing published yet: the store is absent, initializing, or BUILDING.
-    Unpublished,
-    /// READY evidence that [`RocksDbWalletSecondary::open_ready`] may admit.
-    Ready,
-}
-
 impl RocksDbWalletSecondary {
     /// Checks whether the primary has published a READY control record for
     /// the expected network, without opening a secondary or taking a writer lock.
     ///
-    /// Returns `false` while the store is absent or still building.
-    /// [`Self::primary_state`] tells those apart. Full reader admission still
-    /// requires [`Self::open_ready`].
+    /// Returns `false` while the store is absent or still building. Full reader
+    /// admission still requires [`Self::open_ready`].
     pub fn primary_is_ready(
         primary_path: impl AsRef<Path>,
         expected_network: Network,
     ) -> Result<bool, RocksDbWalletError> {
-        Ok(Self::primary_state(primary_path, expected_network)? == WalletPrimaryState::Ready)
-    }
-
-    /// Reports the primary's publication state for the expected network,
-    /// without opening a secondary or taking a writer lock.
-    pub fn primary_state(
-        primary_path: impl AsRef<Path>,
-        expected_network: Network,
-    ) -> Result<WalletPrimaryState, RocksDbWalletError> {
         let path = primary_path.as_ref();
         if !primary_current_exists(path)? {
-            return Ok(WalletPrimaryState::Unpublished);
+            return Ok(false);
         }
         probe_published_primary(path, expected_network)
     }
@@ -370,10 +350,7 @@ fn primary_current_exists(path: &Path) -> Result<bool, RocksDbWalletError> {
         })
 }
 
-fn probe_published_primary(
-    path: &Path,
-    network: Network,
-) -> Result<WalletPrimaryState, RocksDbWalletError> {
+fn probe_published_primary(path: &Path, network: Network) -> Result<bool, RocksDbWalletError> {
     let probe = || {
         require_exact_primary_column_family_metadata(path)?;
         let opened = open_bounded_rocksdb(
@@ -390,13 +367,13 @@ fn probe_published_primary(
             if matches!(source.kind(), ErrorKind::NotFound | ErrorKind::IOError)
                 && !primary_current_exists(path)? =>
         {
-            return Ok(WalletPrimaryState::Unpublished);
+            return Ok(false);
         }
         outcome => outcome?,
     };
     match ready_evidence_from_control(&control, path, network) {
-        Ok(_) => Ok(WalletPrimaryState::Ready),
-        Err(RocksDbWalletError::StoreNotReady { .. }) => Ok(WalletPrimaryState::Unpublished),
+        Ok(_) => Ok(true),
+        Err(RocksDbWalletError::StoreNotReady { .. }) => Ok(false),
         Err(error) => Err(error),
     }
 }
@@ -455,10 +432,7 @@ mod tests {
         assert!(primary_current_exists(&path)?);
         assert!(probe_published_primary(&path, Network::ZcashRegtest).is_err());
         directory.close()?;
-        assert_eq!(
-            probe_published_primary(&path, Network::ZcashRegtest)?,
-            super::WalletPrimaryState::Unpublished
-        );
+        assert!(!probe_published_primary(&path, Network::ZcashRegtest)?);
         Ok(())
     }
 }

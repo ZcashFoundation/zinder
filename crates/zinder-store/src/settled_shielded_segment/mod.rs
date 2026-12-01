@@ -29,10 +29,6 @@ pub(crate) fn validate_entries(
     zinder_segments::shielded::index::validate_entries(entries, slab_len, header)
         .map_err(Into::into)
 }
-#[cfg(test)]
-pub(crate) use zinder_segments::shielded::{
-    SEGMENT_FLAG_RESERVED_SHIFTED_EPK, is_passthrough_shielded_block_wire,
-};
 pub use zinder_segments::shielded::ShieldedProjectionSelection;
 pub(crate) use zinder_segments::shielded::{
     BoundedShieldedRangePlan, DEFAULT_SETTLED_SHIELDED_SEGMENT_MAX_SLAB_BYTES,
@@ -43,6 +39,10 @@ pub(crate) use zinder_segments::shielded::{
     ShieldedRangePlan, ShieldedReadScratch, ShieldedReadStep, ShieldedSlabDecodeRequest,
     VerifiedShieldedIndexSlice, format::HEADER_LEN,
     wire_projection::synthesize_empty_nullifier_payload,
+};
+#[cfg(test)]
+pub(crate) use zinder_segments::shielded::{
+    SEGMENT_FLAG_RESERVED_SHIFTED_EPK, is_passthrough_shielded_block_wire,
 };
 
 #[cfg(test)]

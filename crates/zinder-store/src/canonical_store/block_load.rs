@@ -49,7 +49,7 @@ use super::{
             SettledSegmentSealerConfig,
         },
         store_access::{
-            EncodedSplitLiveTail, SegmentStoreContext, encode_split_live_tail_from_build_block,
+            EncodedLiveTail, SegmentStoreContext, encode_live_tail_from_build_block,
             live_tail_raw_block_from_blobs, read_compact_block_split,
             read_persisted_tip_metadata as read_persisted_tip_metadata_v2,
             segment_modules_for_stored_set, sync_segments_manifest_from_db,
@@ -720,7 +720,7 @@ fn prepare_canonical_block_load(
 }
 
 enum TailOrSeal {
-    LiveTail(EncodedSplitLiveTail),
+    LiveTail(EncodedLiveTail),
     Seal(usize),
 }
 
@@ -742,7 +742,7 @@ impl EncodedBlockValues {
                 crate::proto_codec::encoded_compact_block_artifact_len(&block.compact_block);
             TailOrSeal::Seal(native_bytes)
         } else {
-            TailOrSeal::LiveTail(encode_split_live_tail_from_build_block(block, stored_set)?)
+            TailOrSeal::LiveTail(encode_live_tail_from_build_block(block, stored_set)?)
         };
         Ok(Self {
             tail_or_seal,

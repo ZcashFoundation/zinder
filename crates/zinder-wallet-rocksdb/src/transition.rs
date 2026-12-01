@@ -34,7 +34,7 @@ use zinder_wallet_projection::{
 };
 
 use crate::store::{
-    BLOCK_HASH_BY_HEIGHT_COLUMN_FAMILY, ProjectedRowsEvidence, REORG_UNDO_COLUMN_FAMILY,
+    BLOCK_HASH_BY_HEIGHT_COLUMN_FAMILY, REORG_UNDO_COLUMN_FAMILY,
     TRANSPARENT_ADDRESS_BALANCE_COLUMN_FAMILY, TRANSPARENT_ADDRESS_TRANSACTION_COLUMN_FAMILY,
     TRANSPARENT_SPENT_OUTPUT_COLUMN_FAMILY, TRANSPARENT_UNSPENT_OUTPUT_BY_ADDRESS_COLUMN_FAMILY,
     TRANSPARENT_UNSPENT_OUTPUT_COLUMN_FAMILY, column_family, decode_only_control,
@@ -570,15 +570,14 @@ pub(crate) struct ProjectionAdvanceBudgets {
 /// The replay must start immediately above the base tip. Undo rows at or
 /// below `resulting_settled_tip` are pruned in the same plan, and the undo
 /// rows that remain must cover exactly the blocks above it.
-pub(crate) fn plan_projection_advance<Base, I>(
+pub(crate) fn plan_projection_advance<I>(
     (bounded_open, control): (&BoundedRocksDbOpen, &WalletStoreControlRecord),
-    base: &Base,
+    base: &WalletProjectionReadyEvidence,
     budgets: ProjectionAdvanceBudgets,
     (replay_range, replay_rows): (BlockHeightRange, I),
     resulting_settled_tip: BlockId,
 ) -> Result<PlannedProjectionAdvance, RocksDbWalletError>
 where
-    Base: ProjectedRowsEvidence + ?Sized,
     I: IntoIterator<Item = Result<ValidatedCanonicalBlockReplay, CanonicalStoreError>>,
 {
     let max_logical_bytes = validate_transition_logical_byte_limit(budgets.max_logical_bytes)?;
@@ -1484,18 +1483,15 @@ impl<'store> WalletTransitionPlanner<'store> {
         )
     }
 
-    fn from_base<Base>(
+    fn from_base(
         bounded_open: &'store BoundedRocksDbOpen,
         control: &WalletStoreControlRecord,
-        base: &Base,
+        base: &WalletProjectionReadyEvidence,
         max_logical_bytes: u64,
         max_undo_bytes: Option<u64>,
-    ) -> Result<Self, RocksDbWalletError>
-    where
-        Base: ProjectedRowsEvidence + ?Sized,
-    {
+    ) -> Result<Self, RocksDbWalletError> {
         let (current_undo_bytes, peak_undo_bytes) = if let Some(limit_bytes) = max_undo_bytes {
-            let initial_undo_bytes = if base.projected_row_counts().reorg_undo_count > 0 {
+            let initial_undo_bytes = if base.row_counts.reorg_undo_count > 0 {
                 durable_undo_logical_bytes(bounded_open)?
             } else {
                 0
@@ -1520,15 +1516,15 @@ impl<'store> WalletTransitionPlanner<'store> {
             current_undo_bytes,
             peak_undo_bytes,
             accumulator: WalletProjectionDigestBuilder::from_parts(
-                base.projected_accumulator().clone(),
-                base.projected_row_counts(),
+                base.projection_accumulator.clone(),
+                base.row_counts,
             ),
-            accumulator_row_counts: base.projected_row_counts(),
+            accumulator_row_counts: base.row_counts,
             initial_balances: BTreeMap::new(),
-            utxo_summary: base.projected_utxo_summary().clone(),
-            current_tip: base.projected_tip(),
-            settled_tip: base.projected_settled_tip(),
-            source_sequence_digest: base.projected_sequence_digest(),
+            utxo_summary: base.utxo_summary.clone(),
+            current_tip: base.source_position.tip,
+            settled_tip: base.settled_tip,
+            source_sequence_digest: base.source_sequence_digest,
             supported_reorg_depth: control.supported_reorg_depth,
             network: control.network,
         })
@@ -3465,7 +3461,7 @@ mod tests {
         let wallet_build_store = RocksDbWalletBuildStore::create_fresh(
             root.join("wallet"),
             Network::ZcashRegtest,
-            initial_source,
+            zinder_wallet_projection::WalletProjectionBuildPlan::new(initial_source.settled_tip()),
             1,
             RocksDbResourceBudget::for_local_tests(),
         )?;

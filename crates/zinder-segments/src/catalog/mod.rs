@@ -50,8 +50,8 @@ pub const RAW_BLOCK_SEGMENT_EXT: &str = "zsblkb01";
 
 /// Schema revision emitted in portable [`SegmentCatalog`] manifests.
 pub const SEGMENT_CATALOG_SCHEMA_VERSION: u32 = 1;
-/// Binary encoding format tag for [`SegmentCatalog::encode_v1`].
-pub const SEGMENT_CATALOG_BINARY_FORMAT_V1: u16 = 1;
+/// Binary encoding format tag for [`SegmentCatalog::to_binary_vec`].
+pub const SEGMENT_CATALOG_BINARY_FORMAT_VERSION: u16 = 1;
 
 const SEGMENT_HEIGHT_DIGITS: usize = 10;
 const CATALOG_HASH_DOMAIN: &[u8] = b"zinder.segments.catalog.v1";
@@ -1059,18 +1059,18 @@ impl SegmentCatalog {
     /// # Errors
     ///
     /// Returns [`SegmentCatalogError`] if validation fails or capacities overflow.
-    pub fn encode_v1(&self) -> Result<Vec<u8>, SegmentCatalogError> {
+    pub fn to_binary_vec(&self) -> Result<Vec<u8>, SegmentCatalogError> {
         self.validate()?;
-        codec::encode_catalog_v1(self)
+        codec::encode_catalog_binary(self)
     }
 
-    /// Decodes and validates a deterministic `V1` binary catalog payload.
+    /// Decodes and validates a deterministic binary catalog payload.
     ///
     /// # Errors
     ///
     /// Returns [`SegmentCatalogError`] on truncated, trailing, or invalid bytes.
-    pub fn decode_v1(bytes: &[u8]) -> Result<Self, SegmentCatalogError> {
-        let catalog = codec::decode_catalog_v1(bytes)?;
+    pub fn from_binary_slice(bytes: &[u8]) -> Result<Self, SegmentCatalogError> {
+        let catalog = codec::decode_catalog_binary(bytes)?;
         catalog.validate()?;
         Ok(catalog)
     }
@@ -1096,20 +1096,20 @@ impl SegmentCatalog {
         Ok(catalog)
     }
 
-    /// Computes the domain-separated SHA-256 commitment over [`Self::encode_v1`].
+    /// Computes the domain-separated SHA-256 commitment over [`Self::to_binary_vec`].
     ///
     /// # Errors
     ///
     /// Returns [`SegmentCatalogError`] if the catalog fails validation.
     pub fn catalog_sha256(&self) -> Result<[u8; 32], SegmentCatalogError> {
-        let encoded = self.encode_v1()?;
+        let encoded = self.to_binary_vec()?;
         let mut hasher = Sha256::new();
         hasher.update(CATALOG_HASH_DOMAIN);
         hasher.update(encoded);
         Ok(hasher.finalize().into())
     }
 
-    /// Computes a domain-separated `HMAC-SHA256` authentication tag over [`Self::encode_v1`].
+    /// Computes a domain-separated `HMAC-SHA256` authentication tag over [`Self::to_binary_vec`].
     ///
     /// # Errors
     ///
@@ -1121,7 +1121,7 @@ impl SegmentCatalog {
                 "segment catalog HMAC key must not be empty".to_owned(),
             ));
         }
-        let encoded = self.encode_v1()?;
+        let encoded = self.to_binary_vec()?;
         let mut mac = <HmacSha256 as KeyInit>::new_from_slice(key).map_err(|_| {
             SegmentCatalogError::Authentication("invalid segment catalog HMAC key".to_owned())
         })?;
