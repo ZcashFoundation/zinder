@@ -1,0 +1,7 @@
+kind: added
+body: '`zinder-client` adds `Capability::TransactionBytes` (`wallet.read.transaction_bytes_v2`) and `Capability::TransactionBytesForProcessLifetime` (`wallet.read.transaction_bytes_v1`), so a client can require raw transaction bytes in a typed `ServerInfo` preflight instead of matching `Capability::Unknown`.'
+time: 2026-12-01T22:35:23Z
+custom:
+    Bump: minor
+    PR: "950"
+    Upgrade: compatible
