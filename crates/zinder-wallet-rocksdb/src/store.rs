@@ -721,7 +721,10 @@ impl ValidatedRocksDbWalletBuild {
         let planned = crate::transition::plan_projection_advance(
             (&self.bounded_open, &self.control),
             &self.prefix,
-            limit,
+            crate::transition::ProjectionAdvanceBudgets {
+                max_logical_bytes: limit,
+                max_undo_bytes,
+            },
             replay,
             target.settled_tip(),
         )?;
@@ -732,7 +735,7 @@ impl ValidatedRocksDbWalletBuild {
                 reason: "cold-build tail differs from the target canonical fence",
             });
         }
-        let undo_bytes = planned.require_undo_budget(max_undo_bytes)?;
+        let undo_bytes = planned.peak_undo_bytes;
         let ready = WalletProjectionReadyEvidence {
             source_position: target.source_position(),
             settled_tip: planned.settled_tip,

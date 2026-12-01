@@ -22,7 +22,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::TcpListenerStream;
 use tokio_util::sync::CancellationToken;
 use zinder_core::{
-    BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFactsSequenceDigest,
+    BlockHeight, BlockHeightRange, BlockId, CanonicalBlockFactsSequenceDigest, UnixTimestampMillis,
     wire::encode_zinder_native_chain_name,
 };
 use zinder_proto::v1::ingest::{CreateStateBundleCaptureRequest, CreateStateBundleCaptureResponse};
@@ -54,8 +54,10 @@ use crate::state_bundle::{
     prepare_state_bundle_capture,
 };
 
-use canonical_writer_control::CanonicalWriterControlClient;
 pub use canonical_writer_control::CanonicalWriterControlError;
+use canonical_writer_control::{
+    CanonicalRetentionLease, CanonicalWriterControlClient, PARKED_FOLLOWING_LEASE_ID,
+};
 use following_readiness::FollowingReadiness;
 use parked_following::{ParkedFollowing, RefusedTransition, park_on_refused_transition};
 use projector_control::{
@@ -530,6 +532,8 @@ async fn run_continuous_wallet_following(
     mut control: ProjectorControlTasks,
 ) -> Result<(), ProjectorError> {
     let mut canonical = CanonicalSecondarySlot(Some(canonical));
+    let mut parked_lease: Option<CanonicalRetentionLease> = None;
+    let mut clear_persisted_parked_lease = true;
     wallet.record_resource_gauges();
     let mut following_readiness = FollowingReadiness::for_wallet(
         readiness,
@@ -628,7 +632,17 @@ async fn run_continuous_wallet_following(
         )
         .await?
         {
-            WalletTransitionOutcome::Applied(source) => source,
+            WalletTransitionOutcome::Applied(source) => {
+                clear_parked_retention_lease_after_advance(
+                    &mut canonical_control,
+                    &mut parked_lease,
+                    &mut clear_persisted_parked_lease,
+                    source,
+                    config.follow.parked_retention_lease_duration,
+                )
+                .await;
+                source
+            }
             WalletTransitionOutcome::Cancelled => return Ok(()),
             WalletTransitionOutcome::Reconverge => {
                 if wait_for_follow_poll(&cancel).await {
@@ -644,8 +658,9 @@ async fn run_continuous_wallet_following(
                     &mut canonical,
                     &mut canonical_control,
                     &mut control,
+                    &mut parked_lease,
                     wallet_source,
-                    refused,
+                    &refused,
                     writer_fence.writer_tip_height(),
                 ))
                 .await?
@@ -656,6 +671,65 @@ async fn run_continuous_wallet_following(
             }
         };
         following_readiness.wallet_advanced(reconciled_source.source_position().tip.height.value());
+    }
+}
+
+fn lease_expiry(now: UnixTimestampMillis, duration: Duration) -> UnixTimestampMillis {
+    let duration_millis = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+    UnixTimestampMillis::new(now.value().saturating_add(duration_millis))
+}
+
+async fn clear_parked_retention_lease_after_advance(
+    canonical_control: &mut CanonicalWriterControlClient,
+    parked_lease: &mut Option<CanonicalRetentionLease>,
+    clear_persisted_parked_lease: &mut bool,
+    reconciled_source: WalletCanonicalSourceIdentity,
+    lease_duration: Duration,
+) {
+    if let Some(held_lease) = parked_lease.take() {
+        *clear_persisted_parked_lease = false;
+        if let Err(error) = canonical_control.release_retention_lease(&held_lease).await {
+            tracing::warn!(
+                target: "zinder::projector",
+                %error,
+                "best-effort release of parked retention lease failed after wallet advanced"
+            );
+        }
+        return;
+    }
+    if !*clear_persisted_parked_lease {
+        return;
+    }
+    *clear_persisted_parked_lease = false;
+    let position = reconciled_source.source_position();
+    let ephemeral_lease = CanonicalRetentionLease::new(
+        PARKED_FOLLOWING_LEASE_ID,
+        position.chain_epoch_id.value(),
+        position.event_cursor.as_bytes().to_vec(),
+        lease_expiry(UnixTimestampMillis::now(), lease_duration),
+    );
+    match canonical_control
+        .acquire_retention_lease(ephemeral_lease)
+        .await
+    {
+        Ok(reclaimed) => {
+            if let Err(error) = canonical_control.release_retention_lease(&reclaimed).await {
+                tracing::warn!(
+                    target: "zinder::projector",
+                    %error,
+                    "best-effort release of reclaimed parked retention lease failed after wallet advanced"
+                );
+            }
+        }
+        Err(CanonicalWriterControlError::Status(status))
+            if status.code() == tonic::Code::Unimplemented => {}
+        Err(error) => {
+            tracing::warn!(
+                target: "zinder::projector",
+                %error,
+                "best-effort cleanup of any persisted parked retention lease failed after wallet advanced"
+            );
+        }
     }
 }
 
@@ -918,7 +992,7 @@ enum WalletTransitionOutcome {
     Applied(WalletCanonicalSourceIdentity),
     Cancelled,
     Reconverge,
-    Refused(RefusedTransition),
+    Refused(Box<RefusedTransition>),
 }
 
 fn wallet_transition_outcome(
@@ -931,11 +1005,14 @@ fn wallet_transition_outcome(
         Err(ProjectorError::WalletTransitionLogicalByteLimit {
             limit_bytes,
             required_bytes,
-        }) => Ok(WalletTransitionOutcome::Refused(RefusedTransition {
-            resulting_fence: transition.resulting_fence(),
-            limit_bytes,
-            required_bytes,
-        })),
+        }) => Ok(WalletTransitionOutcome::Refused(Box::new(
+            RefusedTransition {
+                resulting_fence: transition.resulting_fence(),
+                first_event: transition.first_event()?,
+                limit_bytes,
+                required_bytes,
+            },
+        ))),
         Err(error) => Err(error),
     }
 }
@@ -1795,6 +1872,20 @@ impl NextWalletTransition {
             Self::ReconcileOverwritten {
                 resulting_fence, ..
             } => *resulting_fence,
+        }
+    }
+
+    fn first_event(&self) -> Result<CanonicalRetainedEvent, ProjectorError> {
+        match self {
+            Self::ApplyOne(event) => Ok(*event),
+            Self::ReconcileOverwritten { events, .. } => {
+                events
+                    .first()
+                    .copied()
+                    .ok_or(ProjectorError::CanonicalEventPageInvalid {
+                        reason: "reconciliation transition contains no retained events",
+                    })
+            }
         }
     }
 }

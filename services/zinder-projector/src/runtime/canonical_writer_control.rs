@@ -1,17 +1,108 @@
-//! Authenticated client for canonical event, fence, and checkpoint admission.
+//! Authenticated client for canonical event, fence, lease, and checkpoint admission.
 
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
+use zinder_core::UnixTimestampMillis;
 use zinder_proto::v1::ingest::{
-    CanonicalEventPageRequest, CanonicalEventPageResponse, CanonicalWriterStatusRequest,
+    AcquireCanonicalProjectionBuildLeaseRequest, CanonicalEventPageRequest,
+    CanonicalEventPageResponse, CanonicalProjectionBuildLease,
+    CanonicalProjectionBuildLeaseResponse, CanonicalWriterStatusRequest,
     CanonicalWriterStatusResponse, CreateCanonicalOwnerCheckpointRequest,
     CreateCanonicalOwnerCheckpointResponse, ReadmitCanonicalOwnerCheckpointRequest,
+    ReleaseCanonicalProjectionBuildLeaseRequest, RenewCanonicalProjectionBuildLeaseRequest,
     canonical_control_client::CanonicalControlClient,
 };
 use zinder_runtime::{
     AuthenticatedChannel, BearerToken, BearerTokenConnectError, bearer_metadata,
     connect_zinder_grpc_at_startup,
 };
+
+/// Stable canonical lease identity held while wallet following is parked on a transition limit.
+pub(crate) const PARKED_FOLLOWING_LEASE_ID: [u8; 16] = *b"zinder-parked-fl";
+
+/// Exact lease identity and anchor held while a parked follower prevents cursor expiry.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct CanonicalRetentionLease {
+    lease_id: [u8; 16],
+    generation: u64,
+    anchor_chain_epoch_id: u64,
+    anchor_event_cursor: Vec<u8>,
+    expires_at: UnixTimestampMillis,
+}
+
+impl CanonicalRetentionLease {
+    /// Creates a retention lease anchored at an admitted canonical event fence.
+    pub(crate) const fn new(
+        lease_id: [u8; 16],
+        anchor_chain_epoch_id: u64,
+        anchor_event_cursor: Vec<u8>,
+        expires_at: UnixTimestampMillis,
+    ) -> Self {
+        Self {
+            lease_id,
+            generation: 0,
+            anchor_chain_epoch_id,
+            anchor_event_cursor,
+            expires_at,
+        }
+    }
+
+    /// Returns a renewal preserving the lease identity, generation, and canonical anchor.
+    pub(crate) fn renewed(&self, expires_at: UnixTimestampMillis) -> Self {
+        Self {
+            expires_at,
+            ..self.clone()
+        }
+    }
+
+    /// Returns the current exclusive expiry timestamp.
+    pub(crate) const fn expires_at(&self) -> UnixTimestampMillis {
+        self.expires_at
+    }
+
+    /// Returns whether this lease protects the exact canonical epoch and event cursor.
+    pub(crate) fn matches_anchor(&self, chain_epoch_id: u64, event_cursor: &[u8]) -> bool {
+        self.anchor_chain_epoch_id == chain_epoch_id && self.anchor_event_cursor == event_cursor
+    }
+
+    fn into_proto(self) -> CanonicalProjectionBuildLease {
+        CanonicalProjectionBuildLease {
+            lease_id: self.lease_id.to_vec(),
+            generation: self.generation,
+            anchor_chain_epoch_id: self.anchor_chain_epoch_id,
+            anchor_event_cursor: self.anchor_event_cursor,
+            expires_at_unix_millis: self.expires_at.value(),
+        }
+    }
+
+    fn from_proto(
+        proto: CanonicalProjectionBuildLease,
+    ) -> Result<Self, CanonicalWriterControlError> {
+        let lease_id = <[u8; 16]>::try_from(proto.lease_id).map_err(|bytes| {
+            CanonicalWriterControlError::InvalidResponse(format!(
+                "canonical lease id has {} bytes, expected 16",
+                bytes.len()
+            ))
+        })?;
+        if proto.anchor_event_cursor.is_empty() {
+            return Err(CanonicalWriterControlError::InvalidResponse(
+                "canonical lease response omitted its event cursor".to_owned(),
+            ));
+        }
+        if proto.generation == 0 {
+            return Err(CanonicalWriterControlError::InvalidResponse(
+                "canonical lease response omitted its generation".to_owned(),
+            ));
+        }
+        Ok(Self {
+            lease_id,
+            generation: proto.generation,
+            anchor_chain_epoch_id: proto.anchor_chain_epoch_id,
+            anchor_event_cursor: proto.anchor_event_cursor,
+            expires_at: UnixTimestampMillis::new(proto.expires_at_unix_millis),
+        })
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct CanonicalWriterControlClient {
@@ -169,6 +260,96 @@ impl CanonicalWriterControlClient {
             .map(tonic::Response::into_inner)
             .map_err(CanonicalWriterControlError::Status)
     }
+
+    /// Acquires pruning protection on `zinder-ingest` for an anchored event cursor.
+    pub(crate) async fn acquire_retention_lease(
+        &mut self,
+        lease: CanonicalRetentionLease,
+    ) -> Result<CanonicalRetentionLease, CanonicalWriterControlError> {
+        let expected = lease.clone();
+        let response = self
+            .client
+            .acquire_projection_build_lease(AcquireCanonicalProjectionBuildLeaseRequest {
+                lease: Some(lease.into_proto()),
+            })
+            .await
+            .map(tonic::Response::into_inner)
+            .map_err(CanonicalWriterControlError::Status)?;
+        require_acquired_lease_response(response, &expected)
+    }
+
+    /// Renews pruning protection without changing its identity, generation, or anchor.
+    pub(crate) async fn renew_retention_lease(
+        &mut self,
+        lease: CanonicalRetentionLease,
+    ) -> Result<CanonicalRetentionLease, CanonicalWriterControlError> {
+        let expected = lease.clone();
+        let response = self
+            .client
+            .renew_projection_build_lease(RenewCanonicalProjectionBuildLeaseRequest {
+                lease: Some(lease.into_proto()),
+            })
+            .await
+            .map(tonic::Response::into_inner)
+            .map_err(CanonicalWriterControlError::Status)?;
+        require_exact_lease_response(response, &expected)
+    }
+
+    /// Releases the exact generation-bearing lease identity on `zinder-ingest`.
+    pub(crate) async fn release_retention_lease(
+        &mut self,
+        lease: &CanonicalRetentionLease,
+    ) -> Result<(), CanonicalWriterControlError> {
+        self.client
+            .release_projection_build_lease(ReleaseCanonicalProjectionBuildLeaseRequest {
+                lease: Some(lease.clone().into_proto()),
+            })
+            .await
+            .map(|_| ())
+            .map_err(CanonicalWriterControlError::Status)
+    }
+}
+
+fn require_exact_lease_response(
+    response: CanonicalProjectionBuildLeaseResponse,
+    expected: &CanonicalRetentionLease,
+) -> Result<CanonicalRetentionLease, CanonicalWriterControlError> {
+    let observed = response.lease.ok_or_else(|| {
+        CanonicalWriterControlError::InvalidResponse(
+            "canonical lease response omitted the lease".to_owned(),
+        )
+    })?;
+    let observed = CanonicalRetentionLease::from_proto(observed)?;
+    if &observed != expected {
+        return Err(CanonicalWriterControlError::InvalidResponse(
+            "canonical lease response differs from the requested identity, anchor, or expiry"
+                .to_owned(),
+        ));
+    }
+    Ok(observed)
+}
+
+fn require_acquired_lease_response(
+    response: CanonicalProjectionBuildLeaseResponse,
+    expected: &CanonicalRetentionLease,
+) -> Result<CanonicalRetentionLease, CanonicalWriterControlError> {
+    let observed = response.lease.ok_or_else(|| {
+        CanonicalWriterControlError::InvalidResponse(
+            "canonical lease response omitted the acquired lease".to_owned(),
+        )
+    })?;
+    let observed = CanonicalRetentionLease::from_proto(observed)?;
+    if observed.lease_id != expected.lease_id
+        || observed.anchor_chain_epoch_id != expected.anchor_chain_epoch_id
+        || observed.anchor_event_cursor != expected.anchor_event_cursor
+        || observed.expires_at != expected.expires_at
+    {
+        return Err(CanonicalWriterControlError::InvalidResponse(
+            "canonical acquired lease response differs from the requested identity, anchor, or expiry"
+                .to_owned(),
+        ));
+    }
+    Ok(observed)
 }
 
 /// Authenticated canonical-control failure.
@@ -182,11 +363,88 @@ pub enum CanonicalWriterControlError {
     #[error("canonical control RPC failed: {0}")]
     Status(tonic::Status),
 
-    /// Canonical control response contained invalid evidence.
+    /// Canonical control response contained invalid evidence or lease fields.
     #[error("canonical control returned invalid evidence: {0}")]
     InvalidResponse(String),
 
     /// Caller constructed an invalid canonical-control request.
     #[error("canonical control request is invalid: {0}")]
     InvalidRequest(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CanonicalProjectionBuildLease, CanonicalProjectionBuildLeaseResponse,
+        CanonicalRetentionLease, CanonicalWriterControlError, require_acquired_lease_response,
+        require_exact_lease_response,
+    };
+    use zinder_core::UnixTimestampMillis;
+
+    #[test]
+    fn acquisition_accepts_only_the_writer_assigned_generation_change()
+    -> Result<(), CanonicalWriterControlError> {
+        let requested = requested_lease();
+        let acquired = require_acquired_lease_response(
+            lease_response(7, UnixTimestampMillis::new(20)),
+            &requested,
+        )?;
+
+        assert_eq!(acquired.generation, 7);
+        assert!(matches!(
+            require_acquired_lease_response(
+                lease_response(7, UnixTimestampMillis::new(21)),
+                &requested,
+            ),
+            Err(CanonicalWriterControlError::InvalidResponse(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn renewal_requires_the_exact_generation_bearing_lease() {
+        let expected = CanonicalRetentionLease {
+            generation: 7,
+            ..requested_lease()
+        };
+
+        assert!(
+            require_exact_lease_response(
+                lease_response(7, UnixTimestampMillis::new(20)),
+                &expected,
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            require_exact_lease_response(
+                lease_response(8, UnixTimestampMillis::new(20)),
+                &expected,
+            ),
+            Err(CanonicalWriterControlError::InvalidResponse(_))
+        ));
+    }
+
+    fn requested_lease() -> CanonicalRetentionLease {
+        CanonicalRetentionLease::new(
+            [0x11; 16],
+            3,
+            vec![1, 0, 0, 0, 0, 0, 0, 0, 4],
+            UnixTimestampMillis::new(20),
+        )
+    }
+
+    fn lease_response(
+        generation: u64,
+        expires_at: UnixTimestampMillis,
+    ) -> CanonicalProjectionBuildLeaseResponse {
+        CanonicalProjectionBuildLeaseResponse {
+            lease: Some(CanonicalProjectionBuildLease {
+                lease_id: vec![0x11; 16],
+                anchor_chain_epoch_id: 3,
+                anchor_event_cursor: vec![1, 0, 0, 0, 0, 0, 0, 0, 4],
+                expires_at_unix_millis: expires_at.value(),
+                generation,
+            }),
+        }
+    }
 }

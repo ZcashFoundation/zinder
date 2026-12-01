@@ -37,16 +37,16 @@ def balance(total, transactions=(), height=30, spendable=0):
 
 class FixtureConfiguration(unittest.TestCase):
     def test_fresh_fixtures_compare_equal_and_effective_settings_change_the_digest(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as scratch_dir:
             def fixture(name, subnet, owner):
-                path = Path(tmp) / name
+                path = Path(scratch_dir) / name
                 path.mkdir()
                 (path / "query.toml").write_text("setting = 1")
                 (path / "zebra.toml").write_text("test network")
                 model = {"name": name, "networks": {"node": {"internal": True,
                          "ipam": {"config": [{"subnet": subnet}]}}}, "volumes": {},
                          "services": {"node": {"volumes": [f"{path}/zebra.toml:/etc/zebrad/zebrad.toml:ro"]},
-                         "zinder-projector": {"environment": {"ZINDER_PROJECTOR__BUILD_OWNER_HEX": owner}},
+                         "zinder-projector": {"environment": {"ZINDER_NETWORK__NAME": "regtest"}},
                          "zinder-query": {"image": "stable", "environment": {"ZINDER_NETWORK__NAME": "regtest"},
                                           "volumes": [{"type": "bind", "source": str(path / "query.toml"),
                                                        "target": "/etc/zinder/config.toml"}]}}}
@@ -60,18 +60,102 @@ class FixtureConfiguration(unittest.TestCase):
             second, model = fixture("second", "172.23.0.0/24", "owner-two")
             expected = M["fixture_configuration"](first)
             self.assertEqual(M["fixture_configuration"](second), expected)
-            for target, key, value in ((model["services"]["zinder-query"], "image", "other-image"),
-                                       (model["services"]["zinder-query"]["environment"], "ZINDER_NETWORK__NAME", "other"),
-                                       (model["networks"]["node"]["ipam"]["config"][0], "subnet", "172.23.0.0/25")):
+            for target, key, setting in ((model["services"]["zinder-query"], "image", "other-image"),
+                                         (model["services"]["zinder-query"]["environment"], "ZINDER_NETWORK__NAME", "other"),
+                                         (model["networks"]["node"]["ipam"]["config"][0], "subnet", "172.23.0.0/25")):
                 with self.subTest(key=key):
                     initial = target[key]
-                    target[key] = value
+                    target[key] = setting
                     (second / "compose.json").write_text(json.dumps(model))
                     self.assertNotEqual(M["fixture_configuration"](second), expected)
                     target[key] = initial
             (second / "compose.json").write_text(json.dumps(model))
             (second / "query.toml").write_text("setting = 2")
             self.assertNotEqual(M["fixture_configuration"](second), expected)
+
+    def test_regtest_fixture_omits_retired_projector_lease_environment(self):
+        fixture_mod = runpy.run_path(str(M["SCRIPTS"] / "regtest-fixture.py"))
+        provision = fixture_mod["provision"]
+        retired_keys = (
+            "ZINDER_PROJECTOR__BUILD_OWNER_HEX",
+            "ZINDER_PROJECTOR__LEASE_DURATION_SECONDS",
+        )
+        with tempfile.TemporaryDirectory() as scratch_dir:
+            root = Path(scratch_dir)
+            node_config = root / "zebra-regtest.toml"
+            node_config.write_text(
+                '[network]\nnetwork = "Regtest"\n'
+                '[network.testnet_parameters.activation_heights]\nNU6 = 1\n',
+                encoding="utf-8",
+            )
+            images = root / "images.json"
+            images.write_text(json.dumps({"zinder": "zinder:test"}), encoding="utf-8")
+            compose_template = json.dumps({
+                "services": {
+                    "state-init": {},
+                    "zinder-index": {"environment": {}, "healthcheck": {}, "volumes": []},
+                    "zinder-serve": {"environment": {}, "healthcheck": {}, "volumes": []},
+                }
+            })
+
+            def fake_run(*args, **kwargs):
+                if "config" in args and "--format" in args:
+                    return compose_template
+                return ""
+
+            def free_port_base(offsets):
+                for base in range(25100, 32000, 100):
+                    sockets = []
+                    try:
+                        for offset in offsets:
+                            sock = fixture_mod["socket"].socket()
+                            sockets.append(sock)
+                            sock.bind(("127.0.0.1", base + offset))
+                        return base
+                    except OSError:
+                        continue
+                    finally:
+                        for sock in sockets:
+                            sock.close()
+                raise RuntimeError("no free port_base in test range")
+
+            port_base = free_port_base(fixture_mod["OFFSETS"])
+            for policy in ("none", "all"):
+                with self.subTest(raw_blob_policy=policy):
+                    fixture_dir = root / f"fixture-{policy}"
+                    args = argparse.Namespace(
+                        node_config=node_config,
+                        port_base=port_base,
+                        images=images,
+                        subnet_pool="10.253.0.0/16",
+                        raw_blob_policy=policy,
+                        bin_dir=None,
+                        revision="a" * 40,
+                        project=f"zinder-fixture-test-{policy}",
+                        timeout=30,
+                        tip=10,
+                    )
+                    with patch.dict(
+                        provision.__globals__,
+                        run=fake_run,
+                        compose=lambda *_a, **_kw: "node-cid",
+                        image_id=lambda ref: "sha256:test",
+                        direct_bridge_access=lambda: False,
+                        fixture_subnets=lambda _pool, _direct: ["10.253.0.0/28", "10.253.0.16/28"],
+                        start_relay=lambda *_a, **_kw: None,
+                        wait=lambda *_a, **_kw: None,
+                        rpc=lambda _state, _method, _params: 10,
+                        snapshot=lambda target_dir, state, _t: (
+                            (target_dir / "ready.json").write_text("{}"), state
+                        )[1],
+                    ):
+                        provision(args, fixture_dir)
+                    env_text = (fixture_dir / "zinder.env").read_text(encoding="utf-8")
+                    model = json.loads((fixture_dir / "compose.json").read_text(encoding="utf-8"))
+                    for retired in retired_keys:
+                        self.assertNotIn(retired, env_text)
+                        for service in model["services"].values():
+                            self.assertNotIn(retired, service.get("environment", {}))
 
 
 class Fingerprints(unittest.TestCase):

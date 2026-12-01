@@ -28,12 +28,12 @@ use zinder_core::{
 };
 use zinder_proto::v1::ingest::{
     AcquireCanonicalProjectionBuildLeaseRequest, CanonicalEventPageRequest,
-    CanonicalEventPageResponse, CanonicalProjectionBuildLeaseResponse,
-    CanonicalWriterStatusRequest, CanonicalWriterStatusResponse,
-    CreateCanonicalOwnerCheckpointRequest, CreateCanonicalOwnerCheckpointResponse,
-    CreateStateBundleCaptureRequest, ReadmitCanonicalOwnerCheckpointRequest,
-    ReleaseCanonicalProjectionBuildLeaseRequest, ReleaseCanonicalProjectionBuildLeaseResponse,
-    RenewCanonicalProjectionBuildLeaseRequest,
+    CanonicalEventPageResponse, CanonicalProjectionBuildLease,
+    CanonicalProjectionBuildLeaseResponse, CanonicalWriterStatusRequest,
+    CanonicalWriterStatusResponse, CreateCanonicalOwnerCheckpointRequest,
+    CreateCanonicalOwnerCheckpointResponse, CreateStateBundleCaptureRequest,
+    ReadmitCanonicalOwnerCheckpointRequest, ReleaseCanonicalProjectionBuildLeaseRequest,
+    ReleaseCanonicalProjectionBuildLeaseResponse, RenewCanonicalProjectionBuildLeaseRequest,
     canonical_control_server::{CanonicalControl, CanonicalControlServer},
     projector_control_client::ProjectorControlClient,
 };
@@ -42,9 +42,10 @@ use zinder_runtime::{
     ResolvedProjectorControl, connect_zinder_grpc, expected_writer_fence,
 };
 use zinder_store::{
-    CanonicalBuildBlock, CanonicalEventFence, CanonicalEventHistoryRequest, CanonicalLiveAppend,
-    CanonicalLiveReplacement, CanonicalReorgPolicy, CanonicalReplacementBlock, RawBlobRetention,
-    RocksDbCanonicalSecondary, RocksDbCanonicalStore, RocksDbResourceBudget,
+    CanonicalBuildBlock, CanonicalEventCursor, CanonicalEventFence, CanonicalEventHistoryRequest,
+    CanonicalLiveAppend, CanonicalLiveReplacement, CanonicalReorgPolicy, CanonicalReplacementBlock,
+    CanonicalStoreError, ProjectionBuildAnchor, ProjectionBuildLease, ProjectionBuildLeaseId,
+    RawBlobRetention, RocksDbCanonicalSecondary, RocksDbCanonicalStore, RocksDbResourceBudget,
 };
 use zinder_wallet_projection::WalletCanonicalSourceIdentity;
 use zinder_wallet_rocksdb::{
@@ -55,7 +56,10 @@ use super::super::{
     CanonicalSecondarySlot, NextWalletTransition, ProjectorControlTasks,
     RetainedEventPageValidation, WalletTransitionOutcome, apply_next_wallet_transition,
     canonical_writer_control::{CanonicalWriterControlClient, CanonicalWriterControlError},
-    config::{ProjectorBuildConfig, ProjectorConfig, ProjectorError, ProjectorFollowConfig},
+    config::{
+        DEFAULT_PARKED_RETENTION_LEASE_DURATION, ProjectorBuildConfig, ProjectorConfig,
+        ProjectorError, ProjectorFollowConfig,
+    },
     fetch_retained_event_page_to_target, plan_next_wallet_transition, recover_wallet_transition,
     reopen_secondary_until, run_continuous_wallet_following,
     tests::{baseline_writer, empty_canonical_block, writer_retained_event},
@@ -589,6 +593,7 @@ async fn drive_park_and_resume(
     assert!(required_bytes > TRANSITION_LIMIT_BYTES);
     assert_eq!(parked.current_height, Some(1));
     assert_eq!(parked.target_height, Some(2));
+    assert_eq!(control.calls.snapshot().acquires, 1);
 
     let mut owner_control = connect_projector_control(projector_control_addr).await?;
     let refused_capture = capture_state_bundle(&mut owner_control).await?;
@@ -615,7 +620,7 @@ async fn drive_park_and_resume(
         assert_eq!(readiness.report().cause, parked.cause);
     }
     let after_idle = control.calls.snapshot();
-    assert_eq!(after_idle.acquires, 0);
+    assert_eq!(after_idle.acquires, before_idle.acquires);
     assert_eq!(after_idle.releases, 0);
     assert_eq!(after_idle.renews, 0);
     assert!(after_idle.writer_statuses > before_idle.writer_statuses);
@@ -633,11 +638,11 @@ async fn drive_park_and_resume(
     assert_eq!(still_parked.current_height, Some(1));
     let after_append = control.calls.snapshot();
     assert_eq!(after_append.event_pages, after_idle.event_pages + 1);
-    assert_eq!(after_append.acquires, 0);
+    assert_eq!(after_append.acquires, after_idle.acquires);
     assert_eq!(after_append.releases, 0);
 
     // A reorg that replaces the dense block changes the next transition, so
-    // following resumes and applies it.
+    // following resumes, applies it, and releases the parked lease.
     control.replace_from_height_two(vec![
         empty_canonical_block(2, [0x11; 32], [0x32; 32])?,
         empty_canonical_block(3, [0x32; 32], [0x33; 32])?,
@@ -650,8 +655,8 @@ async fn drive_park_and_resume(
     .await?;
     assert_eq!(resumed.cause, ReadinessCause::Ready);
     let after_resume = control.calls.snapshot();
-    assert_eq!(after_resume.acquires, 0);
-    assert_eq!(after_resume.releases, 0);
+    assert_eq!(after_resume.acquires, after_append.acquires);
+    assert_eq!(after_resume.releases, 1);
     let following_capture = capture_state_bundle(&mut owner_control).await?;
     assert_eq!(following_capture.code(), tonic::Code::FailedPrecondition);
     assert!(!following_capture.message().contains("parked"));
@@ -831,6 +836,7 @@ fn park_config(
         follow: ProjectorFollowConfig {
             max_transition_logical_bytes: NonZeroU64::new(TRANSITION_LIMIT_BYTES)
                 .ok_or("the test transition limit must be nonzero")?,
+            parked_retention_lease_duration: DEFAULT_PARKED_RETENTION_LEASE_DURATION,
         },
         ingest_control_addr: canonical_control_endpoint.to_owned(),
         ingest_control_bearer_token_path: None,
@@ -1012,15 +1018,78 @@ impl RecordingCanonicalControl {
 
     fn with_writer<T>(
         &self,
-        read: impl FnOnce(&RocksDbCanonicalStore) -> Result<T, zinder_store::CanonicalStoreError>,
+        read: impl FnOnce(&RocksDbCanonicalStore) -> Result<T, CanonicalStoreError>,
     ) -> Result<T, Status> {
         let writer = self.writer.lock();
         let outcome = writer
             .as_ref()
             .ok_or_else(|| Status::unavailable("the fixture writer is committing"))
-            .and_then(|writer| read(writer).map_err(|error| Status::internal(error.to_string())));
+            .and_then(|writer| read(writer).map_err(|error| canonical_store_status(&error)));
         drop(writer);
         outcome
+    }
+
+    fn prune_all_before_tip(&self) -> TestResult<u64> {
+        self.with_writer(|writer| {
+            let latest = writer.event_fence().chain_event_sequence();
+            writer.prune_canonical_events_before(latest, UnixTimestampMillis::now())?;
+            writer.canonical_event_retention_floor()
+        })
+        .map_err(Into::into)
+    }
+}
+
+#[allow(
+    clippy::wildcard_enum_match_arm,
+    reason = "test fixture maps only lease and cursor validation errors"
+)]
+fn canonical_store_status(error: &CanonicalStoreError) -> Status {
+    match error {
+        CanonicalStoreError::CanonicalEventCursorExpired { .. } => {
+            Status::failed_precondition("canonical event cursor has expired")
+        }
+        CanonicalStoreError::ProjectionBuildLeaseInvalid {
+            reason: "lease identity is not held",
+        } => Status::failed_precondition("projection build lease is not held"),
+        CanonicalStoreError::ProjectionBuildLeaseExpired => {
+            Status::failed_precondition("projection build lease has expired")
+        }
+        CanonicalStoreError::CanonicalEventCursorMalformed { .. }
+        | CanonicalStoreError::CanonicalEventCursorUnknownVersion { .. }
+        | CanonicalStoreError::ProjectionBuildLeaseInvalid { .. } => {
+            Status::invalid_argument("canonical control request is invalid")
+        }
+        _ => Status::internal(error.to_string()),
+    }
+}
+
+fn proto_to_projection_lease(
+    lease: Option<CanonicalProjectionBuildLease>,
+) -> Result<ProjectionBuildLease, Status> {
+    let lease = lease.ok_or_else(|| Status::invalid_argument("lease is required"))?;
+    let lease_id = <[u8; 16]>::try_from(lease.lease_id)
+        .map(ProjectionBuildLeaseId::from_bytes)
+        .map_err(|_| Status::invalid_argument("lease_id must be 16 bytes"))?;
+    let cursor = CanonicalEventCursor::from_persisted(&lease.anchor_event_cursor)
+        .map_err(|error| canonical_store_status(&error))?;
+    Ok(ProjectionBuildLease::new(
+        lease_id,
+        ProjectionBuildAnchor::new(
+            zinder_core::ChainEpochId::new(lease.anchor_chain_epoch_id),
+            cursor,
+        ),
+        UnixTimestampMillis::new(lease.expires_at_unix_millis),
+    )
+    .with_generation(lease.generation))
+}
+
+fn projection_lease_to_proto(lease: ProjectionBuildLease) -> CanonicalProjectionBuildLease {
+    CanonicalProjectionBuildLease {
+        lease_id: lease.id().as_bytes().to_vec(),
+        anchor_chain_epoch_id: lease.anchor().chain_epoch_id().value(),
+        anchor_event_cursor: lease.anchor().event_cursor().as_bytes().to_vec(),
+        expires_at_unix_millis: lease.expires_at().value(),
+        generation: lease.generation(),
     }
 }
 
@@ -1102,25 +1171,213 @@ impl CanonicalControl for RecordingCanonicalControl {
 
     async fn acquire_projection_build_lease(
         &self,
-        _request: Request<AcquireCanonicalProjectionBuildLeaseRequest>,
+        request: Request<AcquireCanonicalProjectionBuildLeaseRequest>,
     ) -> Result<Response<CanonicalProjectionBuildLeaseResponse>, Status> {
         self.calls.acquires.fetch_add(1, Ordering::SeqCst);
-        Err(Status::unimplemented("projector build leases are retired"))
+        let requested = proto_to_projection_lease(request.into_inner().lease)?;
+        let acquired = self.with_writer(|writer| {
+            writer.acquire_projection_build_lease(requested, UnixTimestampMillis::now())
+        })?;
+        Ok(Response::new(CanonicalProjectionBuildLeaseResponse {
+            lease: Some(projection_lease_to_proto(acquired)),
+        }))
     }
 
     async fn renew_projection_build_lease(
         &self,
-        _request: Request<RenewCanonicalProjectionBuildLeaseRequest>,
+        request: Request<RenewCanonicalProjectionBuildLeaseRequest>,
     ) -> Result<Response<CanonicalProjectionBuildLeaseResponse>, Status> {
         self.calls.renews.fetch_add(1, Ordering::SeqCst);
-        Err(Status::unimplemented("projector build leases are retired"))
+        let requested = proto_to_projection_lease(request.into_inner().lease)?;
+        let renewed = self.with_writer(|writer| {
+            writer.renew_projection_build_lease(requested, UnixTimestampMillis::now())
+        })?;
+        Ok(Response::new(CanonicalProjectionBuildLeaseResponse {
+            lease: Some(projection_lease_to_proto(renewed)),
+        }))
     }
 
     async fn release_projection_build_lease(
         &self,
-        _request: Request<ReleaseCanonicalProjectionBuildLeaseRequest>,
+        request: Request<ReleaseCanonicalProjectionBuildLeaseRequest>,
     ) -> Result<Response<ReleaseCanonicalProjectionBuildLeaseResponse>, Status> {
         self.calls.releases.fetch_add(1, Ordering::SeqCst);
-        Err(Status::unimplemented("projector build leases are retired"))
+        let requested = proto_to_projection_lease(request.into_inner().lease)?;
+        self.with_writer(|writer| writer.release_projection_build_lease(requested))?;
+        Ok(Response::new(
+            ReleaseCanonicalProjectionBuildLeaseResponse {},
+        ))
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parked_follower_preserves_retention_across_writer_pruning_and_resumes_after_limit_increase()
+-> TestResult {
+    let Some(canonical_control_listener) = bind_loopback().await? else {
+        return Ok(());
+    };
+    let temporary = TempDir::new()?;
+    let chain = ParkFixture::build(temporary.path())?;
+    let control = RecordingCanonicalControl::new(chain.writer);
+    let server_cancel = CancellationToken::new();
+    let endpoint = spawn_canonical_control(
+        canonical_control_listener,
+        control.clone(),
+        server_cancel.clone(),
+    )?;
+
+    let mut config = park_config(temporary.path(), &endpoint, "127.0.0.1:0".parse()?)?;
+    config.projector_control.listen_addr = None;
+    config.follow.parked_retention_lease_duration = Duration::from_millis(400);
+
+    Box::pin(run_parked_phase(
+        &config,
+        &control,
+        chain.secondary,
+        chain.wallet,
+    ))
+    .await?;
+    assert_eq!(control.calls.snapshot().releases, 0);
+    assert_eq!(control.prune_all_before_tip()?, 2);
+
+    Box::pin(resume_after_limit_increase(
+        temporary.path(),
+        config,
+        &control,
+    ))
+    .await?;
+    server_cancel.cancel();
+    Ok(())
+}
+
+async fn run_parked_phase(
+    config: &ProjectorConfig,
+    control: &RecordingCanonicalControl,
+    secondary: RocksDbCanonicalSecondary,
+    wallet: zinder_wallet_rocksdb::RocksDbWalletFollowingStore,
+) -> TestResult {
+    let readiness = Readiness::default();
+    let cancel = CancellationToken::new();
+    let canonical_control =
+        CanonicalWriterControlClient::connect(&config.ingest_control_addr, None, None).await?;
+    let owner_control = ProjectorControlTasks::start(&config.projector_control, &cancel).await?;
+    let following = run_continuous_wallet_following(
+        config,
+        &readiness,
+        cancel.clone(),
+        secondary,
+        canonical_control,
+        wallet,
+        owner_control,
+    );
+    tokio::pin!(following);
+    let drive = drive_parked_pruning_and_renewal(control, &readiness, &cancel);
+    tokio::pin!(drive);
+    tokio::select! {
+        outcome = &mut following => {
+            return Err(format!("parked follower exited unexpectedly: {outcome:?}").into());
+        }
+        outcome = &mut drive => outcome?,
+    }
+    following.await?;
+    Ok(())
+}
+
+async fn drive_parked_pruning_and_renewal(
+    control: &RecordingCanonicalControl,
+    readiness: &Readiness,
+    cancel: &CancellationToken,
+) -> TestResult {
+    let parked = wait_for_report(readiness, "initial park on dense block", |report| {
+        matches!(
+            report.cause,
+            ReadinessCause::WalletTransitionLimitExceeded { .. }
+        )
+    })
+    .await?;
+    assert_eq!(parked.current_height, Some(1));
+    assert_eq!(control.calls.snapshot().acquires, 1);
+
+    control.append(empty_canonical_block(3, [0x22; 32], [0x23; 32])?)?;
+    control.append(empty_canonical_block(4, [0x23; 32], [0x24; 32])?)?;
+    let still_parked = wait_for_report(readiness, "park target height 4", |report| {
+        report.target_height == Some(4)
+    })
+    .await?;
+    assert!(matches!(
+        still_parked.cause,
+        ReadinessCause::WalletTransitionLimitExceeded { .. }
+    ));
+    assert_eq!(control.prune_all_before_tip()?, 2);
+
+    let deadline = tokio::time::Instant::now() + WAIT_TIMEOUT;
+    loop {
+        if control.calls.snapshot().renews >= 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for parked retention lease renewal"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(matches!(
+        readiness.report().cause,
+        ReadinessCause::WalletTransitionLimitExceeded { .. }
+    ));
+    cancel.cancel();
+    Ok(())
+}
+
+async fn resume_after_limit_increase(
+    root: &Path,
+    mut config: ProjectorConfig,
+    control: &RecordingCanonicalControl,
+) -> TestResult {
+    config.follow.max_transition_logical_bytes =
+        NonZeroU64::new(16 * 1024 * 1024).ok_or("raised limit must be nonzero")?;
+    let reorg_policy = CanonicalReorgPolicy::new(REORG_WINDOW_BLOCKS)?;
+    let secondary = RocksDbCanonicalSecondary::open_ready(
+        &config.canonical_path,
+        root.join("canonical-secondary"),
+        &zinder_testkit::sample_regtest_upgrade_activations(),
+        zinder_store::CanonicalStoreRequirements::for_blob_retention(RawBlobRetention::None),
+        reorg_policy,
+        RocksDbResourceBudget::for_local_tests(),
+    )?;
+    let wallet = RocksDbWalletStore::open_ready_for_following(
+        &config.wallet_path,
+        Network::ZcashRegtest,
+        RocksDbResourceBudget::for_local_tests(),
+    )?;
+    let readiness = Readiness::default();
+    let cancel = CancellationToken::new();
+    let canonical_control =
+        CanonicalWriterControlClient::connect(&config.ingest_control_addr, None, None).await?;
+    let owner_control = ProjectorControlTasks::start(&config.projector_control, &cancel).await?;
+    let following = run_continuous_wallet_following(
+        &config,
+        &readiness,
+        cancel.clone(),
+        secondary,
+        canonical_control,
+        wallet,
+        owner_control,
+    );
+    tokio::pin!(following);
+    let wait_ready = wait_for_report(&readiness, "resumed catch up to height 4", |report| {
+        report.is_ready && report.current_height == Some(4)
+    });
+    tokio::pin!(wait_ready);
+    tokio::select! {
+        outcome = &mut following => {
+            return Err(format!("resumed follower exited before catching up: {outcome:?}").into());
+        }
+        outcome = &mut wait_ready => { outcome?; }
+    }
+    cancel.cancel();
+    following.await?;
+    assert!(control.calls.snapshot().releases >= 1);
+    assert_eq!(control.prune_all_before_tip()?, 4);
+    Ok(())
 }

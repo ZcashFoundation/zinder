@@ -50,7 +50,6 @@ Set `ZINDER_OPS__LISTEN_ADDR=[::]:9108`, `ZINDER_QUERY__LISTEN_ADDR=[::]:9102`, 
 | `ZINDER_DEPLOYMENT__PROFILE` | Preset (`light-wallet`, `wallet` default, or `explorer`; also selectable via `--preset`). |
 | `ZINDER_STORAGE__FULL_BLOCKS` | Set `true` (or pass `--full-blocks`) to retain all raw blocks and transactions locally (`raw_blob_policy = "all"`). |
 | `ZINDER_STORAGE__DATA_DIR` | Root persistent storage directory (defaults to `/var/lib/zinder`), from which canonical, wallet, secondary, checkpoint, and explorer paths derive. |
-| `ZINDER_PROJECTOR__BUILD_OWNER_HEX` | Optional fixed 32-character hex projector owner; auto-generated and persisted at `<wallet_path>.build-owner` on first run when unset. |
 | `ZINDER_NODE__INDEXER_GRPC_ADDR` | Optional node indexer gRPC URL (`http://...` or `https://...` for mTLS); falls back to JSON-RPC mempool polling when unset. |
 | `ZINDER_INGEST__SOURCE` | `zebra-json-rpc` (default) or `zebra-indexer-grpc`. |
 | `RUST_LOG` | Log filter (default `info`; unparseable values stop startup). |

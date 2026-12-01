@@ -41,6 +41,9 @@ const DEFAULT_FOLLOW_MAX_TRANSITION_LOGICAL_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_FOLLOW_MAX_TRANSITION_LOGICAL_BYTES: u64 =
     zinder_wallet_rocksdb::MAX_WALLET_PROJECTION_TRANSITION_LOGICAL_BYTES;
 
+/// Default retention-lease TTL held while a follower is parked on a transition limit.
+pub(crate) const DEFAULT_PARKED_RETENTION_LEASE_DURATION: Duration = Duration::from_hours(4);
+
 /// Resolved release projector configuration.
 #[derive(Clone, Debug)]
 pub struct ProjectorConfig {
@@ -122,6 +125,8 @@ pub struct ProjectorBuildConfig {
 pub struct ProjectorFollowConfig {
     /// Logical planner and write-batch bytes permitted per transition.
     pub max_transition_logical_bytes: NonZeroU64,
+    /// Internal retention-lease TTL kept while following is parked on a refused transition.
+    pub(crate) parked_retention_lease_duration: Duration,
 }
 
 /// CLI overrides layered above file and environment configuration.
@@ -705,6 +710,7 @@ fn resolve_follow_config(
     };
     Ok(ProjectorFollowConfig {
         max_transition_logical_bytes,
+        parked_retention_lease_duration: DEFAULT_PARKED_RETENTION_LEASE_DURATION,
     })
 }
 
