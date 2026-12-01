@@ -1,0 +1,7 @@
+kind: changed
+body: 'Wallet projection stores now use projection schema v3 compact spend and reorg-undo row encodings, build settled history through the canonical settled tip without build or retention leases while gating publication on settled-prefix and target-fence verification, and reject removed keys `projector.build_owner_hex` and `projector.lease_duration_seconds` (`ZINDER_PROJECTOR__BUILD_OWNER_HEX`, `ZINDER_PROJECTOR__LEASE_DURATION_SECONDS`).'
+time: 2026-12-01T18:48:00Z
+custom:
+    Bump: minor
+    PR: "946"
+    Upgrade: projection-layout
