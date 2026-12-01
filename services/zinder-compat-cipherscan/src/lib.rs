@@ -52,7 +52,7 @@ use zebra_chain::{
     amount::{Amount, NonNegative},
     block::Height as ZebraHeight,
     parameters::{
-        Network as ZebraNetwork, NetworkUpgrade, POST_BLOSSOM_POW_TARGET_SPACING,
+        Network as ZebraNetwork, NetworkUpgrade,
         subsidy::{self, block_subsidy, funding_stream_values, height_for_halving, miner_subsidy},
         testnet::RegtestParameters,
     },
@@ -134,8 +134,11 @@ const MAX_NON_CANONICAL_BLOCK_LIMIT: u32 = 200;
 const BLOCK_SUMMARY_PAGE_SIZE: u32 = 1_024;
 const MAX_RAW_TRANSACTION_BATCH_SIZE: usize = 1_000;
 const MAX_SCAN_RANGE_BLOCKS: u64 = 1_000_000;
-const POST_BLOSSOM_BLOCKS_PER_DAY: u32 = 86_400 / POST_BLOSSOM_POW_TARGET_SPACING;
-const MAX_ORCHARD_CANDIDATE_SCAN_BLOCKS: u32 = 8_064;
+// Cost bound, not a duration: the widest height range one `/api/scan/orchard`
+// request may span, because the scan reads transaction history per block. Its
+// error text names the same number.
+const ORCHARD_CANDIDATE_SCAN_BLOCK_BUDGET: u32 = 8_064;
+const ORCHARD_CANDIDATE_SCAN_RANGE_TOO_LARGE: &str = "Range too large (max 8064 blocks)";
 const ORCHARD_CANDIDATE_SCAN_VIEWING_KEY_FIELDS: [&str; 6] = [
     "viewingKey",
     "viewing_key",
@@ -170,6 +173,9 @@ const MAX_VALID_MINING_BLOCK_INTERVAL_SECONDS: u32 = 600;
 const COMPONENT_SUMMARY_FUTURE_TIME_MARGIN_SECONDS: i64 = 7_200;
 const PRIVACY_STATS_TREND_DAYS: i64 = 30;
 const PRIVACY_STATS_TREND_POINT_LIMIT: usize = 30;
+// Cost bound, not a duration: the most blocks one usage-clock request
+// aggregates, equal to the Explorer's `BlockActivityDistribution` range limit.
+// The period itself is converted to blocks per height from target spacing.
 const MAX_USAGE_CLOCK_BLOCKS: u32 = 20_000;
 const TRANSACTION_HISTORY_PAGE_SIZE: u32 = 256;
 const MAX_TRANSACTION_HISTORY_OFFSET: u32 = 100_000;
@@ -1710,15 +1716,13 @@ impl CipherscanRestAdapter {
 
     async fn fetch_block_activity_distribution(
         &self,
-        block_limit: u32,
+        window: UsageClockWindow,
     ) -> Result<explorer::BlockActivityDistributionResponse, CipherscanRestError> {
-        let tip = self.fetch_visible_tip_block().await?;
-        let start_height = tip.height.saturating_sub(block_limit.saturating_sub(1));
         Ok(self
             .explorer_client()
             .block_activity_distribution(BlockActivityDistributionRequest {
-                start_height,
-                end_height: tip.height,
+                start_height: window.start_height,
+                end_height: window.end_height,
             })
             .await?
             .into_inner())
@@ -6577,14 +6581,18 @@ async fn usage_clock(
     Query(query): Query<UsageClockQuery>,
 ) -> Result<Response, CipherscanRestError> {
     let period = query.period.unwrap_or_else(|| String::from("1y"));
-    let block_limit = usage_clock_block_limit(&period);
-    let distribution = adapter
-        .fetch_block_activity_distribution(block_limit)
-        .await?;
+    let tip = adapter.fetch_visible_tip_block().await?;
+    let window = usage_clock_window(
+        &zebra_network_for(adapter.network)?,
+        tip.height,
+        usage_clock_period_seconds(&period),
+        MAX_USAGE_CLOCK_BLOCKS,
+    )?;
+    let distribution = adapter.fetch_block_activity_distribution(window).await?;
 
     Ok(json_response(
         StatusCode::OK,
-        usage_clock_json(&period, &distribution),
+        usage_clock_json(&period, window, &distribution),
     ))
 }
 
@@ -10234,6 +10242,7 @@ struct UsageClockBucket {
 
 fn usage_clock_json(
     period: &str,
+    window: UsageClockWindow,
     distribution: &explorer::BlockActivityDistributionResponse,
 ) -> Value {
     let mut buckets = vec![UsageClockBucket::default(); 7 * 24];
@@ -10276,6 +10285,16 @@ fn usage_clock_json(
             distribution.missing_block_count
         ));
     }
+    let covered_seconds = distribution
+        .first_block_time_unix_seconds
+        .zip(distribution.last_block_time_unix_seconds)
+        .map(|(first, last)| last.saturating_sub(first));
+    if window.block_cap_reached {
+        unavailable.push(format!(
+            "The {period} period is cut short by the {MAX_USAGE_CLOCK_BLOCKS}-block sampling cap. The sampled blocks cover {} seconds of block time, shown in dateRange and coveredSeconds.",
+            covered_seconds.map_or_else(|| String::from("an unknown number of"), |seconds| seconds.to_string()),
+        ));
+    }
 
     json!({
         "period": period,
@@ -10300,6 +10319,8 @@ fn usage_clock_json(
         "endHeight": distribution.end_height,
         "materializedBlockCount": distribution.materialized_block_count,
         "missingBlockCount": distribution.missing_block_count,
+        "coveredSeconds": covered_seconds,
+        "periodCapped": window.block_cap_reached,
         "degraded": true,
         "unavailable": unavailable,
     })
@@ -10364,11 +10385,64 @@ fn usage_clock_peak_to_low_ratio(peak_transactions: u32, low_transactions: u32) 
     ((f64::from(peak_transactions) / f64::from(low_transactions)) * 100.0).round() / 100.0
 }
 
-fn usage_clock_block_limit(period: &str) -> u32 {
-    usage_clock_period_days(period).map_or(MAX_USAGE_CLOCK_BLOCKS, |days| {
-        days.saturating_mul(POST_BLOSSOM_BLOCKS_PER_DAY)
-            .clamp(1, MAX_USAGE_CLOCK_BLOCKS)
-    })
+/// Height window `/api/analytics/usage-clock` samples, ending at the tip.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct UsageClockWindow {
+    start_height: u32,
+    end_height: u32,
+    /// The block cap ended the window before it covered the period.
+    block_cap_reached: bool,
+}
+
+/// Sizes the usage-clock window that ends at `tip_height`.
+///
+/// The window grows back from the tip until the target spacing of its blocks
+/// adds up to `period_seconds`, it reaches genesis, or it holds `block_cap`
+/// blocks. `None` asks for as much history as the cap allows.
+///
+/// Spacing comes from the pinned `zebra-chain` cohort at each height, so a
+/// window that crosses NU7 counts 75-second blocks before activation and
+/// 25-second blocks after it.
+fn usage_clock_window(
+    zebra_network: &ZebraNetwork,
+    tip_height: u32,
+    period_seconds: Option<u64>,
+    block_cap: u32,
+) -> Result<UsageClockWindow, CipherscanRestError> {
+    let mut remaining_seconds = period_seconds.unwrap_or(u64::MAX).max(1);
+    let mut remaining_blocks = block_cap.max(1);
+    let mut next_height = tip_height;
+    loop {
+        // Target spacing is constant from the activation of the upgrade
+        // active at `next_height` up to `next_height`.
+        let spacing_seconds =
+            u64::from(target_block_spacing_seconds(zebra_network, next_height)?).max(1);
+        let era_start_height = NetworkUpgrade::current(zebra_network, zebra_height(next_height)?)
+            .activation_height(zebra_network)
+            .map_or(0, |activation| activation.0.min(next_height));
+        let era_block_count = next_height - era_start_height + 1;
+        let included_blocks = u32::try_from(remaining_seconds.div_ceil(spacing_seconds))
+            .unwrap_or(u32::MAX)
+            .min(era_block_count)
+            .min(remaining_blocks);
+        remaining_seconds =
+            remaining_seconds.saturating_sub(u64::from(included_blocks) * spacing_seconds);
+        remaining_blocks -= included_blocks;
+        let start_height = next_height + 1 - included_blocks;
+        if remaining_seconds == 0 || start_height == 0 || remaining_blocks == 0 {
+            return Ok(UsageClockWindow {
+                start_height,
+                end_height: tip_height,
+                block_cap_reached: remaining_seconds > 0 && start_height > 0,
+            });
+        }
+        next_height = start_height - 1;
+    }
+}
+
+fn usage_clock_period_seconds(period: &str) -> Option<u64> {
+    usage_clock_period_days(period)
+        .map(|days| u64::from(days) * UNIX_SECONDS_PER_DAY.unsigned_abs())
 }
 
 fn usage_clock_period_days(period: &str) -> Option<u32> {
@@ -14231,9 +14305,9 @@ fn parse_orchard_candidate_scan_range(
     }
     let range = parse_scan_range(body, true)?;
     if range.end_height.saturating_sub(range.start_height)
-        > u64::from(MAX_ORCHARD_CANDIDATE_SCAN_BLOCKS)
+        > u64::from(ORCHARD_CANDIDATE_SCAN_BLOCK_BUDGET)
     {
-        return Err("Range too large (max 8064 blocks)");
+        return Err(ORCHARD_CANDIDATE_SCAN_RANGE_TOO_LARGE);
     }
     Ok(OrchardCandidateScanRange {
         start_height: u32::try_from(range.start_height).map_err(|_| "Invalid block heights")?,
@@ -17780,7 +17854,7 @@ mod tests {
         assert_eq!(
             parse_orchard_candidate_scan_range(&json!({
                 "startHeight": 1,
-                "endHeight": MAX_ORCHARD_CANDIDATE_SCAN_BLOCKS + 1,
+                "endHeight": ORCHARD_CANDIDATE_SCAN_BLOCK_BUDGET + 1,
             }))
             .ok(),
             Some(OrchardCandidateScanRange {
@@ -17791,10 +17865,14 @@ mod tests {
         assert_eq!(
             parse_orchard_candidate_scan_range(&json!({
                 "startHeight": 1,
-                "endHeight": MAX_ORCHARD_CANDIDATE_SCAN_BLOCKS + 2,
+                "endHeight": ORCHARD_CANDIDATE_SCAN_BLOCK_BUDGET + 2,
             }))
             .err(),
-            Some("Range too large (max 8064 blocks)")
+            Some(ORCHARD_CANDIDATE_SCAN_RANGE_TOO_LARGE)
+        );
+        assert_eq!(
+            ORCHARD_CANDIDATE_SCAN_RANGE_TOO_LARGE,
+            format!("Range too large (max {ORCHARD_CANDIDATE_SCAN_BLOCK_BUDGET} blocks)")
         );
         assert_eq!(
             parse_orchard_candidate_scan_range(&json!({
@@ -22334,7 +22412,12 @@ mod tests {
             ],
             ..Default::default()
         };
-        let clock = usage_clock_json("90d", &distribution);
+        let window = UsageClockWindow {
+            start_height: 100,
+            end_height: 103,
+            block_cap_reached: false,
+        };
+        let clock = usage_clock_json("90d", window, &distribution);
 
         assert_eq!(clock["period"], json!("90d"));
         assert_eq!(clock["dateRange"]["from"], json!("2025-01-05"));
@@ -22369,8 +22452,126 @@ mod tests {
         assert_eq!(usage_clock_peak_hour(&hourly), 3);
         assert_eq!(usage_clock_low_hour(&hourly), 0);
         assert_eq!(json!(usage_clock_peak_to_low_ratio(10, 5)), json!(2.0));
-        assert_eq!(usage_clock_block_limit("all"), MAX_USAGE_CLOCK_BLOCKS);
-        assert_eq!(usage_clock_block_limit("30d"), MAX_USAGE_CLOCK_BLOCKS);
+    }
+
+    const MAINNET_NU7_HEIGHT: u32 = 3_543_405;
+    const THIRTY_DAYS_SECONDS: i64 = 30 * 86_400;
+
+    /// Builds the usage-clock response for `period` over a synthetic Mainnet
+    /// chain whose blocks arrive exactly at target spacing, ending at
+    /// `tip_height`.
+    fn synthetic_usage_clock(
+        tip_height: u32,
+        period: &str,
+        block_cap: u32,
+    ) -> Result<(UsageClockWindow, Value), CipherscanRestError> {
+        let mainnet = zebra_network_for(Network::ZcashMainnet)?;
+        let window = usage_clock_window(
+            &mainnet,
+            tip_height,
+            usage_clock_period_seconds(period),
+            block_cap,
+        )?;
+        let tip_time_unix_seconds = 1_900_000_000_i64;
+        let mut first_block_time_unix_seconds = tip_time_unix_seconds;
+        for height in (window.start_height + 1)..=window.end_height {
+            first_block_time_unix_seconds -=
+                i64::from(target_block_spacing_seconds(&mainnet, height)?);
+        }
+        let block_count = window.end_height - window.start_height + 1;
+        let distribution = explorer::BlockActivityDistributionResponse {
+            start_height: window.start_height,
+            end_height: window.end_height,
+            materialized_block_count: block_count,
+            first_block_time_unix_seconds: Some(first_block_time_unix_seconds),
+            last_block_time_unix_seconds: Some(tip_time_unix_seconds),
+            ..Default::default()
+        };
+        Ok((window, usage_clock_json(period, window, &distribution)))
+    }
+
+    fn assert_usage_clock_covers_thirty_days(
+        tip_height: u32,
+        expected_start_height: u32,
+    ) -> Result<(), CipherscanRestError> {
+        let mainnet = zebra_network_for(Network::ZcashMainnet)?;
+        let (window, clock) = synthetic_usage_clock(tip_height, "30d", u32::MAX)?;
+
+        assert_eq!(window.start_height, expected_start_height);
+        assert!(!window.block_cap_reached);
+        // The first sampled block stands for its own spacing before its time,
+        // so the window covers exactly the 30 days the label names.
+        let first_block_spacing =
+            i64::from(target_block_spacing_seconds(&mainnet, window.start_height)?);
+        assert_eq!(
+            clock["coveredSeconds"]
+                .as_i64()
+                .map(|covered| covered + first_block_spacing),
+            Some(THIRTY_DAYS_SECONDS)
+        );
+        assert_eq!(clock["periodCapped"], json!(false));
+        assert_eq!(clock["unavailable"].as_array().map(Vec::len), Some(1));
+
+        let (capped_window, capped_clock) =
+            synthetic_usage_clock(tip_height, "30d", MAX_USAGE_CLOCK_BLOCKS)?;
+        assert_eq!(
+            capped_window.start_height,
+            tip_height - (MAX_USAGE_CLOCK_BLOCKS - 1)
+        );
+        assert!(capped_window.block_cap_reached);
+        assert_eq!(capped_clock["periodCapped"], json!(true));
+        let covered_seconds = capped_clock["coveredSeconds"].as_i64();
+        assert!(covered_seconds.is_some_and(|covered| covered < THIRTY_DAYS_SECONDS));
+        let cap_reason = format!(
+            "The 30d period is cut short by the {MAX_USAGE_CLOCK_BLOCKS}-block sampling cap. The sampled blocks cover {} seconds of block time, shown in dateRange and coveredSeconds.",
+            covered_seconds.unwrap_or_default()
+        );
+        assert!(
+            capped_clock["unavailable"]
+                .as_array()
+                .is_some_and(|reasons| reasons.iter().any(|reason| reason == &json!(cap_reason)))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn usage_clock_period_before_nu7_counts_75_second_blocks() -> Result<(), CipherscanRestError> {
+        // 30 days at 75 seconds is 34,560 blocks.
+        assert_usage_clock_covers_thirty_days(3_000_000, 3_000_000 - 34_559)
+    }
+
+    #[test]
+    fn usage_clock_period_after_nu7_counts_25_second_blocks() -> Result<(), CipherscanRestError> {
+        // 30 days at 25 seconds is 103,680 blocks.
+        let tip_height = MAINNET_NU7_HEIGHT + 200_000;
+        assert_usage_clock_covers_thirty_days(tip_height, tip_height - 103_679)
+    }
+
+    #[test]
+    fn usage_clock_period_spanning_nu7_counts_each_side_at_its_spacing()
+    -> Result<(), CipherscanRestError> {
+        // 10 days after activation at 25 seconds is 34,560 blocks, and the
+        // other 20 days before it at 75 seconds is 23,040 blocks.
+        let tip_height = MAINNET_NU7_HEIGHT + 34_560 - 1;
+        assert_usage_clock_covers_thirty_days(tip_height, MAINNET_NU7_HEIGHT - 23_040)
+    }
+
+    #[test]
+    fn usage_clock_window_stops_at_genesis_without_a_cap_reason() -> Result<(), CipherscanRestError>
+    {
+        let (window, clock) = synthetic_usage_clock(500, "30d", MAX_USAGE_CLOCK_BLOCKS)?;
+        assert_eq!(window.start_height, 0);
+        assert!(!window.block_cap_reached);
+        assert_eq!(clock["periodCapped"], json!(false));
+
+        let (all_window, all_clock) =
+            synthetic_usage_clock(MAINNET_NU7_HEIGHT, "all", MAX_USAGE_CLOCK_BLOCKS)?;
+        assert_eq!(
+            all_window.start_height,
+            MAINNET_NU7_HEIGHT - (MAX_USAGE_CLOCK_BLOCKS - 1)
+        );
+        assert_eq!(all_clock["periodCapped"], json!(true));
+        Ok(())
     }
 
     #[test]
@@ -22392,7 +22593,12 @@ mod tests {
             ..Default::default()
         };
 
-        let clock = usage_clock_json("90d", &distribution);
+        let window = UsageClockWindow {
+            start_height: 100,
+            end_height: 103,
+            block_cap_reached: false,
+        };
+        let clock = usage_clock_json("90d", window, &distribution);
 
         assert_eq!(clock["missingBlockCount"], json!(1));
         assert_eq!(clock["degraded"], json!(true));

@@ -168,10 +168,12 @@ The adapter closes a connection with code 1013 when the client takes more than 5
 
 The adapter computes consensus economics itself instead of reading them from the node: block subsidy, funding-stream and lockbox amounts, halving height, emission, target spacing, and difficulty. These appear on `/api/network/stats`, `/api/network/halving`, `/api/network/emission`, and `/api/circulating-supply`.
 
-It takes them from the `zebra-chain` release Zinder is built with. Mainnet and Testnet use that release's built-in parameters. Regtest uses its default Regtest parameters, not the activation heights the node reports. The values can therefore differ from what the node pays when:
+It takes them from the `zebra-chain` release Zinder is built with, as [ADR-0008 decision 1](../adrs/0008-consensus-parameters-from-the-node.md#decision) assigns per-upgrade parameters such as target spacing to the pinned cohort. Mainnet and Testnet use that release's built-in parameters. Regtest uses its default Regtest parameters, not the activation heights the node reports. The values can therefore differ from what the node pays when:
 
 - the node runs Regtest or a test network with its own activation heights, funding streams, or lockbox disbursements; or
 - the node release, such as a Zakura release, applies consensus or fee rules that this `zebra-chain` release does not.
+
+Routes that cover a duration never assume a fixed block time. `/api/analytics/usage-clock` converts its period to a height window with the target spacing of the upgrade active at each height, so a period that crosses NU7 counts 75-second blocks before activation and 25-second blocks after it. The window holds at most 20,000 blocks, the Explorer's `BlockActivityDistribution` limit. When that cap cuts the period short, the response sets `periodCapped`, reports the covered block time in `coveredSeconds` and `dateRange`, and names the cap in `unavailable`. The 8,064-block limit on `/api/scan/orchard` is a cost bound on the scanned height range, not a duration.
 
 ## Rules for changing the adapter
 
