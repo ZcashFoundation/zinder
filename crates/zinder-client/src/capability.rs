@@ -11,7 +11,8 @@ use zinder_proto::capabilities::{
     WALLET_READ_NETWORK_UPGRADE_ACTIVATIONS_V1, WALLET_READ_SERVER_INFO_V2,
     WALLET_READ_SETTLED_TIP_BLOCK_V1, WALLET_READ_STANDARD_FEE_V1,
     WALLET_READ_SUBTREE_ROOTS_IN_RANGE_V1, WALLET_READ_SUBTREE_ROOTS_IRONWOOD_V1,
-    WALLET_READ_TRANSACTION_BY_ID_V2, WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V1,
+    WALLET_READ_TRANSACTION_BY_ID_V2, WALLET_READ_TRANSACTION_BYTES_V1,
+    WALLET_READ_TRANSACTION_BYTES_V2, WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V1,
     WALLET_READ_TREE_STATE_AT_HEIGHT_V2, WALLET_READ_VISIBLE_TIP_BLOCK_V1,
     WALLET_READ_WIDE_COMPACT_BLOCK_RANGE_V1, WALLET_SNAPSHOT_MEMPOOL_V3,
 };
@@ -46,6 +47,24 @@ pub enum Capability {
     SubtreeRootsIronwood,
     /// Canonical-or-mempool transaction lookup by transaction identifier.
     Transaction,
+    /// Raw bytes for every mined transaction on [`Self::Transaction`] at the
+    /// time of the `ServerInfo` call.
+    ///
+    /// A store without transaction bodies advertises this only while its
+    /// node is a verified archive, so it can appear or disappear while the
+    /// server runs. Require it when you read it from `ServerInfo` per
+    /// request. To check once and rely on bytes for the rest of the process,
+    /// require [`Self::TransactionBytesForProcessLifetime`] instead.
+    TransactionBytes,
+    /// Raw bytes for every mined transaction on [`Self::Transaction`] for the
+    /// life of the server process.
+    ///
+    /// Only a store that retains every transaction body advertises this, and
+    /// always together with [`Self::TransactionBytes`]. Require it when the
+    /// client checks capabilities once and caches the answer for its process
+    /// lifetime, such as a wallet backend that preflights an archive store at
+    /// startup.
+    TransactionBytesForProcessLifetime,
     /// Transparent unspent outputs for one address.
     TransparentAddressUnspentOutputs,
     /// Ascending transparent-address transaction history.
@@ -98,6 +117,8 @@ impl Capability {
             Self::SubtreeRoots => WALLET_READ_SUBTREE_ROOTS_IN_RANGE_V1,
             Self::SubtreeRootsIronwood => WALLET_READ_SUBTREE_ROOTS_IRONWOOD_V1,
             Self::Transaction => WALLET_READ_TRANSACTION_BY_ID_V2,
+            Self::TransactionBytes => WALLET_READ_TRANSACTION_BYTES_V2,
+            Self::TransactionBytesForProcessLifetime => WALLET_READ_TRANSACTION_BYTES_V1,
             Self::TransparentAddressUnspentOutputs => WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V1,
             Self::TransparentAddressHistory => WALLET_ADDRESS_TRANSPARENT_HISTORY_V1,
             Self::TransparentOutpointSpendStatus => {
@@ -136,6 +157,8 @@ impl Capability {
             WALLET_READ_SUBTREE_ROOTS_IN_RANGE_V1 => Self::SubtreeRoots,
             WALLET_READ_SUBTREE_ROOTS_IRONWOOD_V1 => Self::SubtreeRootsIronwood,
             WALLET_READ_TRANSACTION_BY_ID_V2 => Self::Transaction,
+            WALLET_READ_TRANSACTION_BYTES_V2 => Self::TransactionBytes,
+            WALLET_READ_TRANSACTION_BYTES_V1 => Self::TransactionBytesForProcessLifetime,
             WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V1 => Self::TransparentAddressUnspentOutputs,
             WALLET_ADDRESS_TRANSPARENT_HISTORY_V1 => Self::TransparentAddressHistory,
             WALLET_READ_TRANSPARENT_OUTPOINT_SPEND_STATUS_V1 => {
@@ -169,5 +192,28 @@ pub trait CapabilityDescriptor {
     /// Returns true when the descriptor advertises the typed capability.
     fn supports(&self, capability: Capability) -> bool {
         self.has(capability.as_str())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transaction_bytes_strings_parse_to_typed_variants_and_back() {
+        for (wire_name, expected) in [
+            (
+                WALLET_READ_TRANSACTION_BYTES_V2,
+                Capability::TransactionBytes,
+            ),
+            (
+                WALLET_READ_TRANSACTION_BYTES_V1,
+                Capability::TransactionBytesForProcessLifetime,
+            ),
+        ] {
+            let parsed = Capability::from_wire_name(wire_name.to_owned());
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.as_str(), wire_name);
+        }
     }
 }

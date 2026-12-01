@@ -378,7 +378,7 @@ async fn standard_fee_uses_a_verified_fallback_and_requires_the_capability() -> 
     Ok(())
 }
 
-async fn serving_fixture(
+pub(super) async fn serving_fixture(
     store: &mut WalletServingStoreFixture,
 ) -> Result<(
     WalletServingPairSlot,
