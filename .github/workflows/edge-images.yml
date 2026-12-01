@@ -1,63 +1,162 @@
 name: edge-images
 
-# Publish an `edge` runtime image from a `main` commit on demand, for
-# validation before the next release. A maintainer dispatches it from `main`;
-# nothing triggers it automatically. It compiles in deploy/Dockerfile with the
-# restored BuildKit Cargo cache instead of reproducing release archives, and
-# needs no release environment approval. It writes only `edge` and
-# `edge-<commit>` tags, never a version or `latest` tag. See ADR-0022.
+# Publish unreleased validation images on demand via workflow_dispatch.
+# Dispatched from `main`, it compiles the `zinder` target in deploy/Dockerfile
+# with the restored BuildKit Cargo cache and publishes `edge` and
+# `edge-<commit>` on ghcr.io/<owner>/zinder. Dispatched from another branch
+# (`refs/heads/<branch>`), it publishes isolated `exp-branch-<slug>-<ref-hash>`
+# and `exp-sha-<ref-hash>-<commit>` tags on ghcr.io/<owner>/zinder (plus optional
+# ghcr.io/<owner>/zinder-bench when `include_bench` is enabled) so branch work
+# can be deployed and tested without affecting `main` or `edge`. Neither path
+# needs release environment approval or writes version or `latest` tags. See
+# ADR-0022.
 
 on:
   workflow_dispatch:
+    inputs:
+      include_bench:
+        description: Also publish ghcr.io/<owner>/zinder-bench under exp-* tags (non-main branches only)
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
 
 concurrency:
-  # A dispatch never cancels a running build. GitHub keeps one pending run
-  # per group, so a newer main dispatch replaces a pending one, and `edge`
-  # ends on the commit of the last dispatch. A dispatch from another ref
-  # fails in its own group without displacing a main run.
+  # A dispatch never cancels a running build. GitHub keeps one pending run per
+  # ref group, so a newer dispatch on a branch replaces a pending one, and the
+  # branch's channel tag (`edge` on `main`, `exp-branch-<slug>-<ref-hash>` on
+  # other branches) ends on the commit of the last dispatch.
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   resolve:
-    name: resolve the main commit
+    name: resolve the dispatch target
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      channel: ${{ steps.commit.outputs.channel }}
       commit: ${{ steps.commit.outputs.commit }}
+      primary_tag: ${{ steps.commit.outputs.primary_tag }}
+      commit_tag: ${{ steps.commit.outputs.commit_tag }}
       image: ${{ steps.commit.outputs.image }}
+      bench_image: ${{ steps.commit.outputs.bench_image }}
+      include_bench: ${{ steps.commit.outputs.include_bench }}
+      description: ${{ steps.commit.outputs.description }}
       source_date_epoch: ${{ steps.commit.outputs.source_date_epoch }}
     steps:
-      - name: Require a dispatch from main
-        if: github.ref != 'refs/heads/main'
+      - name: Require a branch ref
+        if: "!startsWith(github.ref, 'refs/heads/')"
         env:
           DISPATCH_REF: ${{ github.ref }}
         run: |
-          echo "::error::Dispatch edge-images from main, not ${DISPATCH_REF}."
+          echo "::error::Dispatch edge-images from a branch ref (refs/heads/*), not ${DISPATCH_REF}."
           exit 1
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Resolve the commit and image name
+      - name: Resolve the commit, channel, and image tags
         id: commit
         env:
+          DISPATCH_REF: ${{ github.ref }}
           OWNER_RAW: ${{ github.repository_owner }}
+          INCLUDE_BENCH_RAW: ${{ inputs.include_bench }}
         run: |
           set -euo pipefail
+          if [[ "$DISPATCH_REF" != refs/heads/* ]]; then
+            echo "::error::Dispatch edge-images from a branch ref (refs/heads/*), not ${DISPATCH_REF}."
+            exit 1
+          fi
+
+          if [[ "${INCLUDE_BENCH_RAW:-false}" == "true" ]]; then
+            include_bench="true"
+          else
+            include_bench="false"
+          fi
+
           owner_lc="$(printf '%s' "$OWNER_RAW" | tr '[:upper:]' '[:lower:]')"
+          commit="$(git rev-parse HEAD)"
+          source_date_epoch="$(git show -s --format=%ct HEAD)"
+
+          if [[ "$DISPATCH_REF" == "refs/heads/main" ]]; then
+            if [[ "$include_bench" == "true" ]]; then
+              echo "::error::include_bench is supported only on non-main experimental branch dispatches."
+              exit 1
+            fi
+            channel="edge"
+            primary_tag="edge"
+            commit_tag="edge-${commit}"
+            description="Unreleased Zinder runtime built from main for validation"
+          else
+            ref_hash="$(printf '%s' "$DISPATCH_REF" | sha256sum | awk '{print substr($1, 1, 8)}')"
+            if [[ ! "$ref_hash" =~ ^[0-9a-f]{8}$ ]]; then
+              echo "::error::Derived invalid ref hash '${ref_hash}'."
+              exit 1
+            fi
+            branch_raw="${DISPATCH_REF#refs/heads/}"
+            branch_slug="$(
+              printf '%s' "$branch_raw" \
+                | tr '[:upper:]' '[:lower:]' \
+                | sed -E 's/[^a-z0-9._-]+/-/g; s/-{2,}/-/g; s/^[._-]+//; s/[._-]+$//' \
+                | cut -c1-72 \
+                | sed -E 's/[._-]+$//'
+            )"
+            if [[ -z "$branch_slug" ]]; then
+              branch_slug="branch"
+            fi
+            channel="exp"
+            primary_tag="exp-branch-${branch_slug}-${ref_hash}"
+            commit_tag="exp-sha-${ref_hash}-${commit}"
+            description="Experimental Zinder runtime built from branch ${branch_slug} (${ref_hash}) for validation"
+          fi
+
+          oci_tag_pattern='^[a-z0-9][a-z0-9._-]{0,127}$'
+          reserved_pattern='^(latest($|-)|v[0-9]|sha-)'
+          for tag in "$primary_tag" "$commit_tag"; do
+            if [[ ! "$tag" =~ $oci_tag_pattern ]]; then
+              echo "::error::Derived invalid OCI tag '${tag}'."
+              exit 1
+            fi
+            if [[ "$tag" =~ $reserved_pattern ]]; then
+              echo "::error::Derived tag '${tag}' collides with a reserved release tag namespace."
+              exit 1
+            fi
+          done
+          if [[ "$primary_tag" == "$commit_tag" ]]; then
+            echo "::error::Primary tag and commit tag collided on '${primary_tag}'."
+            exit 1
+          fi
+          if [[ "$channel" == "exp" ]]; then
+            branch_tag_pattern='^exp-branch-[a-z0-9._-]+-[0-9a-f]{8}$'
+            exp_reserved_pattern='^(edge($|-)|latest($|-)|v[0-9]|sha-)'
+            if [[ "$primary_tag" =~ $exp_reserved_pattern ]] || [[ "$commit_tag" =~ $exp_reserved_pattern ]]; then
+              echo "::error::Experimental tag collides with reserved namespace ('${primary_tag}', '${commit_tag}')."
+              exit 1
+            fi
+            if [[ ! "$primary_tag" =~ $branch_tag_pattern ]] || [[ "$commit_tag" != "exp-sha-${ref_hash}-${commit}" ]]; then
+              echo "::error::Experimental channel must publish exp-branch-<slug>-<ref-hash> and exp-sha-<ref-hash>-<commit> tags only (got '${primary_tag}' and '${commit_tag}')."
+              exit 1
+            fi
+          fi
+
           {
-            printf 'commit=%s\n' "$(git rev-parse HEAD)"
+            printf 'channel=%s\n' "$channel"
+            printf 'commit=%s\n' "$commit"
+            printf 'primary_tag=%s\n' "$primary_tag"
+            printf 'commit_tag=%s\n' "$commit_tag"
             printf 'image=ghcr.io/%s/zinder\n' "$owner_lc"
-            printf 'source_date_epoch=%s\n' "$(git show -s --format=%ct HEAD)"
+            printf 'bench_image=ghcr.io/%s/zinder-bench\n' "$owner_lc"
+            printf 'include_bench=%s\n' "$include_bench"
+            printf 'description=%s\n' "$description"
+            printf 'source_date_epoch=%s\n' "$source_date_epoch"
           } >> "$GITHUB_OUTPUT"
 
   build:
-    name: build and push the edge image (${{ matrix.platform.name }})
+    name: build and push platform images (${{ matrix.platform.name }})
     needs: resolve
     permissions:
       contents: read
@@ -77,6 +176,7 @@ jobs:
     env:
       COMMIT: ${{ needs.resolve.outputs.commit }}
       IMAGE: ${{ needs.resolve.outputs.image }}
+      BENCH_IMAGE: ${{ needs.resolve.outputs.bench_image }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -99,23 +199,25 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Describe the image
+      - name: Describe the runtime image
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ needs.resolve.outputs.image }}
           flavor: latest=false
-          tags: type=edge,branch=main
+          tags: |
+            type=raw,value=${{ needs.resolve.outputs.primary_tag }}
+            type=raw,value=${{ needs.resolve.outputs.commit_tag }}
           labels: |
             org.opencontainers.image.revision=${{ needs.resolve.outputs.commit }}
             org.opencontainers.image.title=zinder
-            org.opencontainers.image.description=Unreleased Zinder runtime built from main for validation
+            org.opencontainers.image.description=${{ needs.resolve.outputs.description }}
             org.opencontainers.image.vendor=Zcash Foundation
             org.opencontainers.image.licenses=MIT
 
       # The digest is pushed without a tag. The merge job tags the
       # multi-platform index only after every platform passes its smoke test.
-      - name: Build and push the platform image by digest
+      - name: Build and push the runtime image by digest
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -131,7 +233,7 @@ jobs:
           provenance: false
           outputs: type=image,name=${{ needs.resolve.outputs.image }},push-by-digest=true,name-canonical=true,push=true
 
-      - name: Smoke test the pushed image
+      - name: Smoke test the pushed runtime image
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
           PLATFORM_REF: ${{ matrix.platform.ref }}
@@ -142,7 +244,7 @@ jobs:
           docker run --rm "$image_ref" --version
           image_user="$(docker image inspect "$image_ref" --format '{{.Config.User}}')"
           if [[ "$image_user" != "10001:10001" ]]; then
-            echo "::error::the edge image runs as ${image_user}, not 10001:10001"
+            echo "::error::the runtime image runs as ${image_user}, not 10001:10001"
             exit 1
           fi
           mapfile -t profile_envs < <(
@@ -152,15 +254,24 @@ jobs:
           for profile_env in "${profile_envs[@]}"; do
             docker run --rm --env-file "$profile_env" "$image_ref" config validate
           done
+          unknown_key_status=0
+          docker run --rm --env-file deploy/profiles/mainnet/zinder.env \
+            --env ZINDER_UNKNOWN__SMOKE_KEY=1 \
+            "$image_ref" config validate \
+            >/dev/null 2>&1 || unknown_key_status=$?
+          if [[ "$unknown_key_status" -ne 1 ]]; then
+            echo "::error::${image_ref} config validate with ZINDER_UNKNOWN__SMOKE_KEY exited ${unknown_key_status}, expected 1"
+            exit 1
+          fi
 
-      - name: Record the platform digest
+      - name: Record the runtime platform digest
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
         run: |
           mkdir -p "${RUNNER_TEMP}/digests"
           touch "${RUNNER_TEMP}/digests/${DIGEST#sha256:}"
 
-      - name: Upload the platform digest
+      - name: Upload the runtime platform digest
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: edge-digest-${{ matrix.platform.name }}
@@ -168,8 +279,75 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      - name: Describe the benchmark image
+        if: needs.resolve.outputs.include_bench == 'true'
+        id: bench_meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ needs.resolve.outputs.bench_image }}
+          flavor: latest=false
+          tags: |
+            type=raw,value=${{ needs.resolve.outputs.primary_tag }}
+            type=raw,value=${{ needs.resolve.outputs.commit_tag }}
+          labels: |
+            org.opencontainers.image.revision=${{ needs.resolve.outputs.commit }}
+            org.opencontainers.image.title=zinder-bench
+            org.opencontainers.image.description=Experimental Zinder storage benchmark harness built for branch validation
+            org.opencontainers.image.vendor=Zcash Foundation
+            org.opencontainers.image.licenses=MIT
+
+      - name: Build and push the benchmark image by digest
+        if: needs.resolve.outputs.include_bench == 'true'
+        id: build_bench
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: deploy/Dockerfile
+          target: zinder-bench
+          platforms: ${{ matrix.platform.ref }}
+          build-args: |
+            ZINDER_BUILD_GIT_COMMIT=${{ needs.resolve.outputs.commit }}
+            SOURCE_DATE_EPOCH=${{ needs.resolve.outputs.source_date_epoch }}
+          labels: ${{ steps.bench_meta.outputs.labels }}
+          cache-from: type=gha,scope=zinder-build-base-${{ matrix.platform.name }}
+          provenance: false
+          outputs: type=image,name=${{ needs.resolve.outputs.bench_image }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Smoke test the pushed benchmark image
+        if: needs.resolve.outputs.include_bench == 'true'
+        env:
+          BENCH_DIGEST: ${{ steps.build_bench.outputs.digest }}
+          PLATFORM_REF: ${{ matrix.platform.ref }}
+        run: |
+          set -euo pipefail
+          bench_ref="${BENCH_IMAGE}@${BENCH_DIGEST}"
+          docker pull --platform "$PLATFORM_REF" "$bench_ref"
+          docker run --rm "$bench_ref" --help >/dev/null
+          bench_uid_gid="$(docker run --rm --entrypoint id "$bench_ref" -u):$(docker run --rm --entrypoint id "$bench_ref" -g)"
+          if [[ "$bench_uid_gid" != "10001:10001" ]]; then
+            echo "::error::the benchmark image runs as ${bench_uid_gid}, not 10001:10001"
+            exit 1
+          fi
+
+      - name: Record the benchmark platform digest
+        if: needs.resolve.outputs.include_bench == 'true'
+        env:
+          BENCH_DIGEST: ${{ steps.build_bench.outputs.digest }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/bench-digests"
+          touch "${RUNNER_TEMP}/bench-digests/${BENCH_DIGEST#sha256:}"
+
+      - name: Upload the benchmark platform digest
+        if: needs.resolve.outputs.include_bench == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-digest-${{ matrix.platform.name }}
+          path: ${{ runner.temp }}/bench-digests/*
+          if-no-files-found: error
+          retention-days: 1
+
   merge:
-    name: tag and attest the edge index
+    name: tag and attest the image index
     needs:
       - resolve
       - build
@@ -181,14 +359,27 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
+      CHANNEL: ${{ needs.resolve.outputs.channel }}
       COMMIT: ${{ needs.resolve.outputs.commit }}
+      PRIMARY_TAG: ${{ needs.resolve.outputs.primary_tag }}
+      COMMIT_TAG: ${{ needs.resolve.outputs.commit_tag }}
       IMAGE: ${{ needs.resolve.outputs.image }}
+      BENCH_IMAGE: ${{ needs.resolve.outputs.bench_image }}
+      DISPATCH_REF: ${{ github.ref }}
     steps:
-      - name: Download the platform digests
+      - name: Download the runtime platform digests
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: ${{ runner.temp }}/digests
           pattern: edge-digest-*
+          merge-multiple: true
+
+      - name: Download the benchmark platform digests
+        if: needs.resolve.outputs.include_bench == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/bench-digests
+          pattern: bench-digest-*
           merge-multiple: true
 
       - name: Set up Docker Buildx
@@ -201,22 +392,35 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Describe the tags
+      - name: Describe the runtime tags
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ needs.resolve.outputs.image }}
           flavor: latest=false
           tags: |
-            type=edge,branch=main
-            type=raw,value=edge-${{ needs.resolve.outputs.commit }}
+            type=raw,value=${{ needs.resolve.outputs.primary_tag }}
+            type=raw,value=${{ needs.resolve.outputs.commit_tag }}
 
-      - name: Create and inspect the multi-platform index
+      - name: Create and inspect the runtime multi-platform index
         id: index
         env:
           METADATA_JSON: ${{ steps.meta.outputs.json }}
         run: |
           set -euo pipefail
+          if [[ "$CHANNEL" == "edge" ]]; then
+            [[ "$DISPATCH_REF" == "refs/heads/main" && "$PRIMARY_TAG" == "edge" && "$COMMIT_TAG" == "edge-${COMMIT}" ]]
+          elif [[ "$CHANNEL" == "exp" ]]; then
+            expected_ref_hash="$(printf '%s' "$DISPATCH_REF" | sha256sum | awk '{print substr($1, 1, 8)}')"
+            [[ "$expected_ref_hash" =~ ^[0-9a-f]{8}$ ]]
+            branch_tag_pattern="^exp-branch-[a-z0-9._-]+-${expected_ref_hash}$"
+            [[ "$DISPATCH_REF" == refs/heads/* && "$DISPATCH_REF" != "refs/heads/main" ]]
+            [[ "$PRIMARY_TAG" =~ $branch_tag_pattern && "$COMMIT_TAG" == "exp-sha-${expected_ref_hash}-${COMMIT}" ]]
+          else
+            echo "::error::Unexpected channel '${CHANNEL}'."
+            exit 1
+          fi
+
           mapfile -t tag_args < <(jq -r '.tags[] | "--tag", .' <<< "$METADATA_JSON")
           [[ "${#tag_args[@]}" -eq 4 ]]
           mapfile -t sources < <(
@@ -225,12 +429,12 @@ jobs:
           [[ "${#sources[@]}" -eq 2 ]]
           docker buildx imagetools create "${tag_args[@]}" "${sources[@]}"
 
-          digest="$(docker buildx imagetools inspect "${IMAGE}:edge-${COMMIT}" --format '{{json .Manifest}}' | jq -er '.digest')"
-          edge_digest="$(docker buildx imagetools inspect "${IMAGE}:edge" --format '{{json .Manifest}}' | jq -er '.digest')"
-          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ && "$digest" == "$edge_digest" ]]
+          digest="$(docker buildx imagetools inspect "${IMAGE}:${COMMIT_TAG}" --format '{{json .Manifest}}' | jq -er '.digest')"
+          primary_digest="$(docker buildx imagetools inspect "${IMAGE}:${PRIMARY_TAG}" --format '{{json .Manifest}}' | jq -er '.digest')"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ && "$digest" == "$primary_digest" ]]
           printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
 
-      - name: Attest the index provenance
+      - name: Attest the runtime index provenance
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-name: ${{ needs.resolve.outputs.image }}
@@ -238,16 +442,105 @@ jobs:
           push-to-registry: true
           create-storage-record: false
 
-      - name: Summarize the edge image
+      - name: Describe the benchmark tags
+        if: needs.resolve.outputs.include_bench == 'true'
+        id: bench_meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ needs.resolve.outputs.bench_image }}
+          flavor: latest=false
+          tags: |
+            type=raw,value=${{ needs.resolve.outputs.primary_tag }}
+            type=raw,value=${{ needs.resolve.outputs.commit_tag }}
+
+      - name: Create and inspect the benchmark multi-platform index
+        if: needs.resolve.outputs.include_bench == 'true'
+        id: bench_index
+        env:
+          BENCH_METADATA_JSON: ${{ steps.bench_meta.outputs.json }}
+        run: |
+          set -euo pipefail
+          expected_ref_hash="$(printf '%s' "$DISPATCH_REF" | sha256sum | awk '{print substr($1, 1, 8)}')"
+          [[ "$expected_ref_hash" =~ ^[0-9a-f]{8}$ ]]
+          branch_tag_pattern="^exp-branch-[a-z0-9._-]+-${expected_ref_hash}$"
+          [[ "$CHANNEL" == "exp" && "$DISPATCH_REF" == refs/heads/* && "$DISPATCH_REF" != "refs/heads/main" ]]
+          [[ "$PRIMARY_TAG" =~ $branch_tag_pattern && "$COMMIT_TAG" == "exp-sha-${expected_ref_hash}-${COMMIT}" ]]
+
+          mapfile -t tag_args < <(jq -r '.tags[] | "--tag", .' <<< "$BENCH_METADATA_JSON")
+          [[ "${#tag_args[@]}" -eq 4 ]]
+          mapfile -t sources < <(
+            find "${RUNNER_TEMP}/bench-digests" -type f -printf "${BENCH_IMAGE}@sha256:%f\n" | LC_ALL=C sort
+          )
+          [[ "${#sources[@]}" -eq 2 ]]
+          docker buildx imagetools create "${tag_args[@]}" "${sources[@]}"
+
+          digest="$(docker buildx imagetools inspect "${BENCH_IMAGE}:${COMMIT_TAG}" --format '{{json .Manifest}}' | jq -er '.digest')"
+          primary_digest="$(docker buildx imagetools inspect "${BENCH_IMAGE}:${PRIMARY_TAG}" --format '{{json .Manifest}}' | jq -er '.digest')"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ && "$digest" == "$primary_digest" ]]
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Attest the benchmark index provenance
+        if: needs.resolve.outputs.include_bench == 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ needs.resolve.outputs.bench_image }}
+          subject-digest: ${{ steps.bench_index.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Summarize the published images
         env:
           DIGEST: ${{ steps.index.outputs.digest }}
+          BENCH_DIGEST: ${{ steps.bench_index.outputs.digest }}
         run: |
+          set -euo pipefail
+          repo_slug="${GITHUB_REPOSITORY:-ZcashFoundation/zinder}"
+          printf -v escaped_ref '%q' "$DISPATCH_REF"
+          printf -v escaped_repo '%q' "$repo_slug"
+          printf -v escaped_signer '%q' "${repo_slug}/.github/workflows/edge-images.yml"
+          safe_ref_html="$(
+            printf '%s' "$DISPATCH_REF" \
+              | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/|/\&#124;/g' -e 's/`/\&#96;/g'
+          )"
+          if [[ "$CHANNEL" == "edge" ]]; then
+            heading="### Edge image"
+          else
+            heading="### Experimental branch image"
+          fi
           {
-            echo "### Edge image"
+            echo "$heading"
             echo
             echo "| Reference | Value |"
             echo "| --- | --- |"
+            echo "| Source ref | <code>${safe_ref_html}</code> |"
             echo "| Commit | \`${COMMIT}\` |"
-            echo "| Tags | \`${IMAGE}:edge\`, \`${IMAGE}:edge-${COMMIT}\` |"
+            echo "| Tags | \`${IMAGE}:${PRIMARY_TAG}\`, \`${IMAGE}:${COMMIT_TAG}\` |"
             echo "| Pinned reference | \`${IMAGE}@${DIGEST}\` |"
+            echo
+            echo '~~~~bash'
+            echo "gh attestation verify oci://${IMAGE}@${DIGEST} \\"
+            echo "  --repo ${escaped_repo} \\"
+            echo "  --signer-workflow ${escaped_signer} \\"
+            echo "  --source-ref ${escaped_ref} \\"
+            echo "  --source-digest ${COMMIT} \\"
+            echo "  --deny-self-hosted-runners"
+            echo '~~~~'
+            if [[ -n "${BENCH_DIGEST:-}" ]]; then
+              echo
+              echo "### Experimental benchmark image"
+              echo
+              echo "| Reference | Value |"
+              echo "| --- | --- |"
+              echo "| Tags | \`${BENCH_IMAGE}:${PRIMARY_TAG}\`, \`${BENCH_IMAGE}:${COMMIT_TAG}\` |"
+              echo "| Pinned reference | \`${BENCH_IMAGE}@${BENCH_DIGEST}\` |"
+              echo
+              echo '~~~~bash'
+              echo "gh attestation verify oci://${BENCH_IMAGE}@${BENCH_DIGEST} \\"
+              echo "  --repo ${escaped_repo} \\"
+              echo "  --signer-workflow ${escaped_signer} \\"
+              echo "  --source-ref ${escaped_ref} \\"
+              echo "  --source-digest ${COMMIT} \\"
+              echo "  --deny-self-hosted-runners"
+              echo '~~~~'
+            fi
           } >> "$GITHUB_STEP_SUMMARY"

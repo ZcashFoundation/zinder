@@ -71,6 +71,9 @@ bash "$validator" \
   --build-images-workflow "$repository_root/.github/workflows/build-images.yml" \
   --release-images-catalog "$release_images_catalog"
 bash "$validator" \
+  --edge-images-workflow "$repository_root/.github/workflows/edge-images.yml" \
+  --release-images-catalog "$release_images_catalog"
+bash "$validator" \
   --prometheus-config "$repository_root/deploy/observability/prometheus.yml"
 bash "$validator" \
   --kubernetes-manifest "$repository_root/deploy/kubernetes/statefulset.yaml"
@@ -1646,5 +1649,73 @@ sed 's/kind: ConfigMap/kind: RemovedConfigMap/' \
 expect_rejected \
   "a Kubernetes manifest missing the zinder-config ConfigMap" \
   --kubernetes-manifest "$configmapless_kube_manifest"
+
+push_edge_workflow="$temporary_directory/push-edge-images.yml"
+sed '/^on:/a\  push:' \
+  "$repository_root/.github/workflows/edge-images.yml" \
+  > "$push_edge_workflow"
+expect_rejected \
+  "an edge-images workflow with an automatic push trigger" \
+  --edge-images-workflow "$push_edge_workflow"
+
+cache_save_edge_workflow="$temporary_directory/cache-save-edge-images.yml"
+sed 's/mode: restore/mode: save/' \
+  "$repository_root/.github/workflows/edge-images.yml" \
+  > "$cache_save_edge_workflow"
+expect_rejected \
+  "an edge-images workflow that saves BuildKit caches" \
+  --edge-images-workflow "$cache_save_edge_workflow"
+
+main_bench_edge_workflow="$temporary_directory/main-bench-edge-images.yml"
+# shellcheck disable=SC2016
+sed 's/if \[\[ "\$include_bench" == "true" \]\]; then/if false; then/' \
+  "$repository_root/.github/workflows/edge-images.yml" \
+  > "$main_bench_edge_workflow"
+expect_rejected \
+  "an edge-images workflow that permits include_bench on main" \
+  --edge-images-workflow "$main_bench_edge_workflow"
+
+unhashed_slug_edge_workflow="$temporary_directory/unhashed-slug-edge-images.yml"
+# shellcheck disable=SC2016
+sed 's/primary_tag="exp-branch-\${branch_slug}-\${ref_hash}"/primary_tag="exp-branch-${branch_slug}-00000000"/' \
+  "$repository_root/.github/workflows/edge-images.yml" \
+  > "$unhashed_slug_edge_workflow"
+expect_rejected \
+  "an edge-images workflow whose branch tag omits the ref hash suffix" \
+  --edge-images-workflow "$unhashed_slug_edge_workflow"
+
+shared_commit_tag_edge_workflow="$temporary_directory/shared-commit-tag-edge-images.yml"
+# shellcheck disable=SC2016
+sed 's/commit_tag="exp-sha-\${ref_hash}-\${commit}"/commit_tag="exp-sha-00000000-${commit}"/' \
+  "$repository_root/.github/workflows/edge-images.yml" \
+  > "$shared_commit_tag_edge_workflow"
+expect_rejected \
+  "an edge-images workflow whose experimental commit tag omits the ref hash" \
+  --edge-images-workflow "$shared_commit_tag_edge_workflow"
+
+no_unknown_key_edge_workflow="$temporary_directory/no-unknown-key-edge-images.yml"
+sed 's/ZINDER_UNKNOWN__SMOKE_KEY=1/ZINDER_NOOP=1/g' \
+  "$repository_root/.github/workflows/edge-images.yml" \
+  > "$no_unknown_key_edge_workflow"
+expect_rejected \
+  "an edge-images workflow without unknown-key fail-closed smoke" \
+  --edge-images-workflow "$no_unknown_key_edge_workflow"
+
+unescaped_summary_edge_workflow="$temporary_directory/unescaped-summary-edge-images.yml"
+# shellcheck disable=SC2016
+sed 's/--source-ref \${escaped_ref}/--source-ref ${DISPATCH_REF}/g' \
+  "$repository_root/.github/workflows/edge-images.yml" \
+  > "$unescaped_summary_edge_workflow"
+expect_rejected \
+  "an edge-images workflow interpolating raw DISPATCH_REF into summary commands" \
+  --edge-images-workflow "$unescaped_summary_edge_workflow"
+
+template_injected_edge_workflow="$temporary_directory/template-injected-edge-images.yml"
+sed 's/echo "::error::Unexpected channel.*/echo "::error::Unexpected ${{ github.ref }}."/' \
+  "$repository_root/.github/workflows/edge-images.yml" \
+  > "$template_injected_edge_workflow"
+expect_rejected \
+  "an edge-images workflow interpolating a GitHub template expression inside a run script" \
+  --edge-images-workflow "$template_injected_edge_workflow"
 
 echo "deployment admission tests passed"
