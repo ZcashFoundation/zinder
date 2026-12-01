@@ -1,0 +1,7 @@
+kind: changed
+body: 'Public gRPC listeners (`query`, `compat`, and `explorer`) now accept gRPC-Web framing (including `grpc.health.v1.Health/Check`) by default (`<section>.grpc_web = true`), while browser CORS access is configured separately in `<section>.cors_origins` (default `[]`). Replace `<section>.browser_origins` and `ZINDER_<SECTION>__BROWSER_ORIGINS` with `<section>.cors_origins` (`ZINDER_<SECTION>__CORS_ORIGINS`), and set `<section>.grpc_web = false` (`ZINDER_<SECTION>__GRPC_WEB=false`) to serve native HTTP/2 gRPC only.'
+time: 2026-12-01T15:56:00Z
+custom:
+    Bump: minor
+    PR: "939"
+    Upgrade: compatible
