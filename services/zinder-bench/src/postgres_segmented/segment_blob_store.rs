@@ -392,11 +392,19 @@ where
     }
     if let Some(existing) = first_existing.as_deref() {
         let mut ancestor = Some(existing);
+        let mut synced_current_dir = false;
         while let Some(dir) = ancestor {
-            if dir.as_os_str().is_empty() || dir.parent().is_none() {
-                break;
+            let sync_target = if dir.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                dir
+            };
+            if sync_target != Path::new(".") || !synced_current_dir {
+                sync_dir(sync_target)?;
+                if sync_target == Path::new(".") {
+                    synced_current_dir = true;
+                }
             }
-            sync_dir(dir)?;
             ancestor = dir.parent();
         }
     }
@@ -658,6 +666,82 @@ mod tests {
         assert!(retry_synced.contains(&nested_root));
         assert!(retry_synced.contains(&directory.path().join("a")));
         assert!(retry_synced.contains(&directory.path().to_path_buf()));
+        #[cfg(unix)]
+        assert!(retry_synced.contains(&PathBuf::from("/")));
+        Ok(())
+    }
+
+    #[test]
+    fn retrying_relative_root_creation_syncs_current_directory() -> Result<(), BenchError> {
+        const RELATIVE_ROOT_RETRY_CHILD_ENV: &str = "ZINDER_TEST_RELATIVE_BLOB_ROOT_CHILD";
+        const TEST_PATH: &str = "postgres_segmented::segment_blob_store::tests::retrying_relative_root_creation_syncs_current_directory";
+
+        if std::env::var_os(RELATIVE_ROOT_RETRY_CHILD_ENV).is_none() {
+            let directory = tempfile::tempdir().map_err(|err| BenchError::io("tempdir", err))?;
+            let current_exe =
+                std::env::current_exe().map_err(|err| BenchError::io("current_exe", err))?;
+            let output = std::process::Command::new(current_exe)
+                .current_dir(directory.path())
+                .env(RELATIVE_ROOT_RETRY_CHILD_ENV, "1")
+                .args([TEST_PATH, "--exact", "--nocapture"])
+                .output()
+                .map_err(|err| BenchError::io("spawn child test", err))?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if !output.status.success() || !stdout.contains("1 passed") {
+                return Err(candidate_error(format!(
+                    "relative root child test failed (status={}): stdout={stdout}; stderr={stderr}",
+                    output.status
+                )));
+            }
+            return Ok(());
+        }
+
+        let target = Path::new("blobs");
+        let first_attempt = create_dir_all_durable_with_sync(target, |path| {
+            if path == Path::new(".") {
+                Err(BenchError::io(
+                    path,
+                    std::io::Error::other("injected relative parent sync failure"),
+                ))
+            } else {
+                sync_directory(path)
+            }
+        });
+        assert!(first_attempt.is_err());
+        assert!(target.is_dir());
+
+        let second_attempt = create_dir_all_durable_with_sync(target, |path| {
+            if path == Path::new(".") {
+                Err(BenchError::io(
+                    path,
+                    std::io::Error::other("injected relative parent sync failure on retry"),
+                ))
+            } else {
+                sync_directory(path)
+            }
+        });
+        assert!(second_attempt.is_err());
+
+        let mut retry_synced = Vec::new();
+        create_dir_all_durable_with_sync(target, |path| {
+            retry_synced.push(path.to_path_buf());
+            sync_directory(path)
+        })?;
+        assert_eq!(
+            retry_synced,
+            vec![PathBuf::from("blobs"), PathBuf::from(".")]
+        );
+
+        let mut dot_slash_synced = Vec::new();
+        create_dir_all_durable_with_sync(Path::new("./blobs"), |path| {
+            dot_slash_synced.push(path.to_path_buf());
+            sync_directory(path)
+        })?;
+        assert_eq!(
+            dot_slash_synced,
+            vec![PathBuf::from("./blobs"), PathBuf::from(".")]
+        );
         Ok(())
     }
 }
