@@ -1,0 +1,7 @@
+kind: removed
+body: 'The deprecated `deployment.profile = "wallet-archive"` (`ZINDER_DEPLOYMENT__PROFILE=wallet-archive`) configuration alias has been removed; configurations that still set it fail closed with an error naming `deployment.profile = "wallet"` with `storage.full_blocks = true` (`--full-blocks`) as the replacement.'
+time: 2026-12-01T18:06:30Z
+custom:
+    Bump: minor
+    PR: "940"
+    Upgrade: compatible
