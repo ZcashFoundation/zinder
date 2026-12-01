@@ -2070,6 +2070,7 @@ impl MempoolEvictionReason {
     }
 }
 /// Generated client implementations.
+#[cfg(feature = "grpc")]
 pub mod wallet_query_client {
     #![allow(
         unused_variables,
@@ -2944,6 +2945,7 @@ pub mod wallet_query_client {
     }
 }
 /// Generated server implementations.
+#[cfg(feature = "grpc")]
 pub mod wallet_query_server {
     #![allow(
         unused_variables,

@@ -6,14 +6,20 @@
 //! encode/decode pair, so the query plane, the ingest control plane, and the
 //! Rust client agree on one shape.
 
+#[cfg(feature = "grpc")]
 use std::collections::HashMap;
 
+#[cfg(feature = "grpc")]
 use thiserror::Error;
+#[cfg(feature = "grpc")]
 use tonic::{Code, Status};
+#[cfg(feature = "grpc")]
 use tonic_types::{ErrorDetails, StatusExt as _};
 use zinder_core::{BlockHeight, ChainEpoch, ChainEpochId};
 
+#[cfg(feature = "grpc")]
 use crate::error_policy::{ZINDER_ERROR_DOMAIN, status_with_reason_and_metadata};
+#[cfg(feature = "grpc")]
 use crate::v1::ops::ErrorReason;
 
 /// `TRANSACTION_NOT_FOUND` metadata key naming the answering chain epoch.
@@ -61,6 +67,7 @@ impl TransactionAbsence {
 
     /// Encodes this verdict as a `NOT_FOUND` status with reason
     /// `TRANSACTION_NOT_FOUND`.
+    #[cfg(feature = "grpc")]
     #[must_use]
     pub fn into_status(self, message: impl Into<String>) -> Status {
         status_with_reason_and_metadata(
@@ -93,6 +100,7 @@ impl TransactionAbsence {
     /// Returns `Ok(None)` when `status` is not a Zinder `TRANSACTION_NOT_FOUND`
     /// status, including every other `NOT_FOUND`. Returns an error when the
     /// status claims the reason but its metadata is missing or malformed.
+    #[cfg(feature = "grpc")]
     pub fn from_status(status: &Status) -> Result<Option<Self>, TransactionLookupMetadataError> {
         Self::from_error_details(status.code(), &status.get_error_details())
     }
@@ -101,6 +109,7 @@ impl TransactionAbsence {
     /// `code` and `details`, for callers that also inspect the details.
     ///
     /// Behaves as [`Self::from_status`].
+    #[cfg(feature = "grpc")]
     pub fn from_error_details(
         code: Code,
         details: &ErrorDetails,
@@ -128,6 +137,7 @@ impl TransactionAbsence {
 
 /// Builds the `CANONICAL_HISTORY_UNAVAILABLE` status for a store whose
 /// retained history starts at `first_available_height`.
+#[cfg(feature = "grpc")]
 #[must_use]
 pub fn canonical_history_unavailable_status(
     first_available_height: BlockHeight,
@@ -149,6 +159,7 @@ pub fn canonical_history_unavailable_status(
 /// status.
 ///
 /// Returns `Ok(None)` when `status` carries a different reason.
+#[cfg(feature = "grpc")]
 pub fn canonical_history_first_available_height(
     status: &Status,
 ) -> Result<Option<BlockHeight>, TransactionLookupMetadataError> {
@@ -163,6 +174,7 @@ pub fn canonical_history_first_available_height(
 }
 
 /// A transaction-lookup status claimed a reason but carried unusable metadata.
+#[cfg(feature = "grpc")]
 #[derive(Clone, Debug, Eq, PartialEq, Error)]
 #[non_exhaustive]
 pub enum TransactionLookupMetadataError {
@@ -186,6 +198,7 @@ pub enum TransactionLookupMetadataError {
     },
 }
 
+#[cfg(feature = "grpc")]
 fn zinder_metadata_for(
     details: &ErrorDetails,
     reason: ErrorReason,
@@ -198,6 +211,7 @@ fn zinder_metadata_for(
         .map(|error_info| error_info.metadata.clone())
 }
 
+#[cfg(feature = "grpc")]
 fn parse_metadata<T: std::str::FromStr>(
     metadata: &HashMap<String, String>,
     key: &'static str,
@@ -209,7 +223,7 @@ fn parse_metadata<T: std::str::FromStr>(
         .map_err(|_| TransactionLookupMetadataError::MalformedValue { key })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "grpc"))]
 mod tests {
     use zinder_core::{
         ArtifactSchemaVersion, BlockHash, ChainTipMetadata, Network, UnixTimestampMillis,

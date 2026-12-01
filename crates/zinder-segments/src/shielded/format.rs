@@ -5,52 +5,112 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use zinder_core::{BlockHeight, BlockId, wire::encode_internal_block_hash};
 use zinder_proto::compat::lightwalletd::{BoundedChunkRetention, EncodedBlock};
 
-use crate::positional_source::ByteRange;
+use crate::ByteRange;
 
 use super::{
     PoolPresenceMask, SETTLED_SHIELDED_SEGMENT_MAGIC, SETTLED_SHIELDED_SEGMENT_MAX_PAYLOAD_BYTES,
     SettledShieldedSegmentError, ShieldedSegmentIdentity,
 };
 
-pub(crate) const HEADER_LEN: usize = 128;
-pub(crate) const FRAME_PREFIX_LEN: usize = EncodedBlock::PREFIX_LEN;
-pub(super) const FRAME_PREFIX_U32: u32 = 5;
-pub(crate) const ROW_INDEX_ENTRY_LEN: usize = 80;
-pub(crate) const TRAILER_LEN: usize = 32;
-pub(crate) const MAX_SLAB_BYTES: u64 = u32::MAX as u64;
+/// Fixed byte length of the `ZSHRNG02` segment header (`128` bytes).
+pub const HEADER_LEN: usize = 128;
+/// Fixed gRPC frame prefix byte length preceding each `Slab 0` `CompactBlock` (`5` bytes).
+pub const FRAME_PREFIX_LEN: usize = EncodedBlock::PREFIX_LEN;
+/// Fixed gRPC frame prefix byte length (`u32` form of [`FRAME_PREFIX_LEN`]).
+pub const FRAME_PREFIX_U32: u32 = 5;
+/// Fixed byte length of one on-disk `ZSHRNG02` row index record (`80` bytes).
+pub const ROW_INDEX_ENTRY_LEN: usize = 80;
+/// Fixed byte length of the trailing whole-segment SHA-256 digest (`32` bytes).
+pub const TRAILER_LEN: usize = 32;
+/// Hard `u32::MAX` upper bound on `Slab 0` bytes inside one segment.
+pub const MAX_SLAB_BYTES: u64 = u32::MAX as u64;
 /// Default sealed shielded segment `Slab 0` byte cap (`256 MiB`) matching `PostgreSQL` `BYTEA` bounds.
 pub const DEFAULT_MAX_SLAB_BYTES: u64 = 256 * 1024 * 1024;
-pub(super) const SLAB_TARGET_BYTES: usize = BoundedChunkRetention::MAX_ALLOCATION_BYTES;
-pub(super) const LARGE_ROW_ISOLATION_MIN_BYTES: usize = EncodedBlock::LARGE_MESSAGE_MIN_BYTES;
-pub(super) const REPACKED_SHORT_BATCH_BYTES: usize = EncodedBlock::LARGE_MESSAGE_MIN_BYTES;
-pub(super) const STAGING_CHUNK: usize = 256 * 1024;
-pub(super) const INDEX_PAGE_ROWS: usize = 64;
+/// Target byte budget per short-row slab read step (`512 KiB`).
+pub const SLAB_TARGET_BYTES: usize = BoundedChunkRetention::MAX_ALLOCATION_BYTES;
+/// Byte threshold at which individual rows are isolated into dedicated read steps.
+pub const LARGE_ROW_ISOLATION_MIN_BYTES: usize = EncodedBlock::LARGE_MESSAGE_MIN_BYTES;
+/// Target byte cap for repacked short-row response batches.
+pub const REPACKED_SHORT_BATCH_BYTES: usize = EncodedBlock::LARGE_MESSAGE_MIN_BYTES;
+/// Staging/verification buffer stride (`256 KiB`).
+pub const STAGING_CHUNK: usize = 256 * 1024;
+/// Number of `80`-byte row index entries covered per portable SHA-256 page digest.
+pub const INDEX_PAGE_ROWS: usize = 64;
 
 const _: () = assert!(FRAME_PREFIX_LEN == FRAME_PREFIX_U32 as usize);
 const _: () = assert!(std::mem::size_of::<CompactShieldedRow>() == 12);
 
-pub(super) const VALIDATION_UNVALIDATED: u8 = 0;
-pub(super) const VALIDATION_VALID: u8 = 1;
-pub(super) const VALIDATION_INVALID: u8 = 2;
+/// Sticky row validation state: unvalidated on read (`0`).
+pub const VALIDATION_UNVALIDATED: u8 = 0;
+/// Sticky row validation state: verified on read (`1`).
+pub const VALIDATION_VALID: u8 = 1;
+/// Sticky row validation state: integrity failure latched (`2`).
+pub const VALIDATION_INVALID: u8 = 2;
 
-pub(super) const ROW_FLAG_UNREPRESENTABLE_WIRE_FEE: u8 = 0x01;
-pub(super) const ROW_KNOWN_FLAGS: u8 = ROW_FLAG_UNREPRESENTABLE_WIRE_FEE;
+/// Row flag indicating omitted wide transaction fee (`> u32::MAX`) on `Slab 0`.
+pub const ROW_FLAG_UNREPRESENTABLE_WIRE_FEE: u8 = 0x01;
+pub(crate) const ROW_KNOWN_FLAGS: u8 = ROW_FLAG_UNREPRESENTABLE_WIRE_FEE;
 
 /// Fixed 128-byte header of one `ZSHRNG02` settled shielded segment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ShieldedSegmentHeader {
-    pub(super) network_tag: u32,
-    pub(super) artifact_schema_version: u16,
-    pub(super) segment_flags: u16,
-    pub(super) start_height: u32,
-    pub(super) block_count: u32,
-    pub(super) first_prev_hash_wire: [u8; 32],
-    pub(super) last_block_hash_wire: [u8; 32],
-    pub(super) slab_offset: u64,
-    pub(super) index_offset: u64,
+    pub(crate) network_tag: u32,
+    pub(crate) artifact_schema_version: u16,
+    pub(crate) segment_flags: u16,
+    pub(crate) start_height: u32,
+    pub(crate) block_count: u32,
+    pub(crate) first_prev_hash_wire: [u8; 32],
+    pub(crate) last_block_hash_wire: [u8; 32],
+    pub(crate) slab_offset: u64,
+    pub(crate) index_offset: u64,
+}
+
+/// Parameters for constructing a [`ShieldedSegmentHeader`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ShieldedSegmentHeaderFields {
+    /// Numeric network identifier (`Network::id()`).
+    pub network_tag: u32,
+    /// Schema revision of encoded `CompactBlock` artifacts.
+    pub artifact_schema_version: u16,
+    /// Header segment flags (must be `0` in version 2).
+    pub segment_flags: u16,
+    /// First block height covered by the segment.
+    pub start_height: u32,
+    /// Contiguous block count covered by the segment.
+    pub block_count: u32,
+    /// Wire-order hash of the parent before `start_height`.
+    pub first_prev_hash_wire: [u8; 32],
+    /// Wire-order hash of the final block in the segment.
+    pub last_block_hash_wire: [u8; 32],
+    /// Starting byte offset of `Slab 0` (`128`).
+    pub slab_offset: u64,
+    /// Starting byte offset of the `80`-byte row index.
+    pub index_offset: u64,
 }
 
 impl ShieldedSegmentHeader {
+    /// Builds and validates a [`ShieldedSegmentHeader`] from explicit field values.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettledShieldedSegmentError::InvalidFormat`] if flags, counts,
+    /// or offsets violate `ZSHRNG02` invariants.
+    pub fn new(fields: ShieldedSegmentHeaderFields) -> Result<Self, SettledShieldedSegmentError> {
+        let header = Self {
+            network_tag: fields.network_tag,
+            artifact_schema_version: fields.artifact_schema_version,
+            segment_flags: fields.segment_flags,
+            start_height: fields.start_height,
+            block_count: fields.block_count,
+            first_prev_hash_wire: fields.first_prev_hash_wire,
+            last_block_hash_wire: fields.last_block_hash_wire,
+            slab_offset: fields.slab_offset,
+            index_offset: fields.index_offset,
+        };
+        validate_header_fields(&header)?;
+        Ok(header)
+    }
+
     /// Decodes a `128`-byte `ZSHRNG02` header and verifies its structural fields,
     /// segment `expected` identity, and total byte length.
     ///
@@ -69,7 +129,9 @@ impl ShieldedSegmentHeader {
         Ok(header)
     }
 
-    pub(super) fn encode(self) -> [u8; HEADER_LEN] {
+    /// Encodes this header into its canonical big-endian `128`-byte layout.
+    #[must_use]
+    pub fn encode(self) -> [u8; HEADER_LEN] {
         let mut header = [0_u8; HEADER_LEN];
         header[..8].copy_from_slice(SETTLED_SHIELDED_SEGMENT_MAGIC);
         header[8..12].copy_from_slice(&self.network_tag.to_be_bytes());
@@ -84,9 +146,14 @@ impl ShieldedSegmentHeader {
         header
     }
 
-    pub(super) fn decode_unchecked(
-        bytes: &[u8; HEADER_LEN],
-    ) -> Result<Self, SettledShieldedSegmentError> {
+    /// Decodes a `128`-byte `ZSHRNG02` header and checks structural invariants
+    /// without checking an external [`ShieldedSegmentIdentity`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettledShieldedSegmentError::InvalidFormat`] on bad magic,
+    /// non-zero reserved bytes, zero block count, or invalid offsets.
+    pub fn decode_unchecked(bytes: &[u8; HEADER_LEN]) -> Result<Self, SettledShieldedSegmentError> {
         if &bytes[..8] != SETTLED_SHIELDED_SEGMENT_MAGIC {
             return Err(SettledShieldedSegmentError::InvalidFormat(
                 "shielded segment magic mismatch".to_owned(),
@@ -112,6 +179,24 @@ impl ShieldedSegmentHeader {
         Ok(header)
     }
 
+    /// Returns the numeric network tag encoded in the header.
+    #[must_use]
+    pub const fn network_tag(self) -> u32 {
+        self.network_tag
+    }
+
+    /// Returns the compact artifact schema revision encoded in the header.
+    #[must_use]
+    pub const fn artifact_schema_version(self) -> u16 {
+        self.artifact_schema_version
+    }
+
+    /// Returns the raw segment flag bits encoded in the header.
+    #[must_use]
+    pub const fn segment_flags(self) -> u16 {
+        self.segment_flags
+    }
+
     /// Returns the first covered height encoded in the header.
     #[must_use]
     pub const fn start_height(self) -> BlockHeight {
@@ -124,6 +209,18 @@ impl ShieldedSegmentHeader {
         self.block_count
     }
 
+    /// Returns the wire-order parent block hash before the first covered block.
+    #[must_use]
+    pub const fn first_prev_hash_wire(self) -> [u8; 32] {
+        self.first_prev_hash_wire
+    }
+
+    /// Returns the wire-order block hash of the final block in this segment.
+    #[must_use]
+    pub const fn last_block_hash_wire(self) -> [u8; 32] {
+        self.last_block_hash_wire
+    }
+
     /// Returns the byte offset of `Slab 0`.
     #[must_use]
     pub const fn slab_offset(self) -> u64 {
@@ -134,6 +231,15 @@ impl ShieldedSegmentHeader {
     #[must_use]
     pub const fn index_offset(self) -> u64 {
         self.index_offset
+    }
+
+    /// Returns the total segment byte length implied by `index_offset` and `block_count`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettledShieldedSegmentError::InvalidFormat`] on size overflow.
+    pub fn total_len(self) -> Result<u64, SettledShieldedSegmentError> {
+        expected_total_file_len(self.index_offset, self.block_count)
     }
 
     /// Returns the byte length of `Slab 0`.
@@ -158,6 +264,21 @@ impl ShieldedSegmentHeader {
         })
     }
 
+    /// Returns the exact [`ByteRange`] spanning the on-disk row index (`[index_offset .. trailer_offset)`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettledShieldedSegmentError::InvalidFormat`] if the range size overflows `usize`.
+    pub fn row_index_range(self) -> Result<ByteRange, SettledShieldedSegmentError> {
+        let index_bytes = usize::try_from(self.block_count)
+            .ok()
+            .and_then(|count| count.checked_mul(ROW_INDEX_ENTRY_LEN))
+            .ok_or_else(|| {
+                SettledShieldedSegmentError::InvalidFormat("segment index size overflow".to_owned())
+            })?;
+        Ok(ByteRange::new(self.index_offset, index_bytes))
+    }
+
     /// Returns the exact [`ByteRange`] spanning the on-disk row index and trailing
     /// `32`-byte SHA-256 trailer (`[index_offset .. total_len)`).
     ///
@@ -176,7 +297,22 @@ impl ShieldedSegmentHeader {
         Ok(ByteRange::new(self.index_offset, index_bytes))
     }
 
-    pub(super) fn matches_identity(
+    /// Returns the exact [`ByteRange`] spanning the trailing `32`-byte SHA-256 digest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettledShieldedSegmentError::InvalidFormat`] on size overflow.
+    pub fn trailer_range(self) -> Result<ByteRange, SettledShieldedSegmentError> {
+        let total = self.total_len()?;
+        let offset = total.checked_sub(TRAILER_LEN as u64).ok_or_else(|| {
+            SettledShieldedSegmentError::InvalidFormat(
+                "shielded segment total length precedes trailer".to_owned(),
+            )
+        })?;
+        Ok(ByteRange::new(offset, TRAILER_LEN))
+    }
+
+    pub(crate) fn matches_identity(
         self,
         expected: &ShieldedSegmentIdentity,
         file_len: u64,
@@ -226,7 +362,7 @@ fn validate_header_fields(
     Ok(())
 }
 
-pub(super) fn expected_total_file_len(
+pub(crate) fn expected_total_file_len(
     index_offset: u64,
     block_count: u32,
 ) -> Result<u64, SettledShieldedSegmentError> {
@@ -245,18 +381,27 @@ pub(super) fn expected_total_file_len(
 
 /// Decoded `80`-byte on-disk index record for one block.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct DecodedRowIndexEntry {
-    pub(super) block_hash_wire: [u8; 32],
-    pub(super) payload_sha256: [u8; 32],
-    pub(super) block_time: u32,
-    pub(super) slab_rel_offset: u32,
-    pub(super) native_bytes: u32,
-    pub(super) pool_presence: PoolPresenceMask,
-    pub(super) row_flags: u8,
+pub struct DecodedRowIndexEntry {
+    /// Wire-order block hash.
+    pub block_hash_wire: [u8; 32],
+    /// SHA-256 of the block's unframed `Slab 0` `CompactBlock` protobuf payload.
+    pub payload_sha256: [u8; 32],
+    /// Consensus block header timestamp (seconds).
+    pub block_time: u32,
+    /// Relative starting byte offset inside `Slab 0`.
+    pub slab_rel_offset: u32,
+    /// Native uncompressed compact block artifact byte budget.
+    pub native_bytes: u32,
+    /// Shielded pool components present inside the block.
+    pub pool_presence: PoolPresenceMask,
+    /// Per-row flag bits (`SHIELDED_ROW_FLAG_*`).
+    pub row_flags: u8,
 }
 
 impl DecodedRowIndexEntry {
-    pub(super) fn encode(self) -> [u8; ROW_INDEX_ENTRY_LEN] {
+    /// Encodes this record into its fixed big-endian `80`-byte representation.
+    #[must_use]
+    pub fn encode(self) -> [u8; ROW_INDEX_ENTRY_LEN] {
         let mut encoded = [0_u8; ROW_INDEX_ENTRY_LEN];
         encoded[..32].copy_from_slice(&self.block_hash_wire);
         encoded[32..64].copy_from_slice(&self.payload_sha256);
@@ -268,9 +413,13 @@ impl DecodedRowIndexEntry {
         encoded
     }
 
-    pub(super) fn decode(
-        raw: &[u8; ROW_INDEX_ENTRY_LEN],
-    ) -> Result<Self, SettledShieldedSegmentError> {
+    /// Decodes and validates one `80`-byte on-disk row index entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettledShieldedSegmentError::InvalidFormat`] on reserved non-zero
+    /// bytes, unsupported row flags, or unknown pool presence bits.
+    pub fn decode(raw: &[u8; ROW_INDEX_ENTRY_LEN]) -> Result<Self, SettledShieldedSegmentError> {
         if raw[78..80] != [0_u8; 2] {
             return Err(SettledShieldedSegmentError::InvalidFormat(
                 "row index entry reserved bytes are non-zero".to_owned(),
@@ -302,16 +451,19 @@ impl DecodedRowIndexEntry {
 
 /// Compact `12`-byte in-memory per-block row descriptor retained by
 /// [`super::SettledShieldedSegmentIndex`].
-pub(super) struct CompactShieldedRow {
-    pub(super) slab_rel_offset: u32,
-    pub(super) native_bytes: u32,
-    pub(super) pool_presence: PoolPresenceMask,
-    pub(super) row_flags: u8,
-    pub(super) validation_state: AtomicU8,
+#[derive(Debug)]
+pub struct CompactShieldedRow {
+    pub(crate) slab_rel_offset: u32,
+    pub(crate) native_bytes: u32,
+    pub(crate) pool_presence: PoolPresenceMask,
+    pub(crate) row_flags: u8,
+    pub(crate) validation_state: AtomicU8,
 }
 
 impl CompactShieldedRow {
-    pub(super) fn from_entry(entry: &DecodedRowIndexEntry) -> Self {
+    /// Constructs an unvalidated [`CompactShieldedRow`] from a decoded row index entry.
+    #[must_use]
+    pub const fn from_entry(entry: &DecodedRowIndexEntry) -> Self {
         Self {
             slab_rel_offset: entry.slab_rel_offset,
             native_bytes: entry.native_bytes,
@@ -321,15 +473,20 @@ impl CompactShieldedRow {
         }
     }
 
-    pub(super) const fn has_unrepresentable_wire_fee(&self) -> bool {
+    /// Returns whether this block omitted a wide transaction fee (`> u32::MAX`) on wire.
+    #[must_use]
+    pub const fn has_unrepresentable_wire_fee(&self) -> bool {
         (self.row_flags & ROW_FLAG_UNREPRESENTABLE_WIRE_FEE) != 0
     }
 
-    pub(super) fn validation_state(&self) -> u8 {
+    /// Reads the current sticky validation state (`VALIDATION_*`).
+    #[must_use]
+    pub fn validation_state(&self) -> u8 {
         self.validation_state.load(Ordering::Acquire)
     }
 
-    pub(super) fn mark_valid(&self) {
+    /// Transitions validation state from `UNVALIDATED` to `VALID` (preserving `INVALID`).
+    pub fn mark_valid(&self) {
         let _ = self.validation_state.compare_exchange(
             VALIDATION_UNVALIDATED,
             VALIDATION_VALID,
@@ -338,13 +495,20 @@ impl CompactShieldedRow {
         );
     }
 
-    pub(super) fn mark_invalid(&self) {
+    /// Latches `VALIDATION_INVALID` onto this row permanently.
+    pub fn mark_invalid(&self) {
         self.validation_state
             .store(VALIDATION_INVALID, Ordering::Release);
     }
 }
 
-pub(super) fn encode_frame_prefix(
+/// Encodes a 5-byte uncompressed gRPC frame prefix for `payload_len`.
+///
+/// # Errors
+///
+/// Returns [`SettledShieldedSegmentError::InvalidFormat`] when `payload_len`
+/// is zero or exceeds [`SETTLED_SHIELDED_SEGMENT_MAX_PAYLOAD_BYTES`].
+pub fn encode_frame_prefix(
     payload_len: usize,
 ) -> Result<[u8; FRAME_PREFIX_LEN], SettledShieldedSegmentError> {
     if payload_len == 0 || payload_len > SETTLED_SHIELDED_SEGMENT_MAX_PAYLOAD_BYTES {
@@ -361,7 +525,13 @@ pub(super) fn encode_frame_prefix(
     Ok(prefix)
 }
 
-pub(super) fn decode_frame_prefix(raw: &[u8]) -> Result<usize, SettledShieldedSegmentError> {
+/// Decodes and validates a 5-byte uncompressed gRPC frame prefix, returning payload length.
+///
+/// # Errors
+///
+/// Returns [`SettledShieldedSegmentError::InvalidFormat`] on short slices, non-zero
+/// compression flag, zero length, or oversized frames.
+pub fn decode_frame_prefix(raw: &[u8]) -> Result<usize, SettledShieldedSegmentError> {
     if raw.len() < FRAME_PREFIX_LEN {
         return Err(SettledShieldedSegmentError::InvalidFormat(
             "short shielded segment frame prefix".to_owned(),
@@ -389,7 +559,13 @@ pub(super) fn decode_frame_prefix(raw: &[u8]) -> Result<usize, SettledShieldedSe
     Ok(payload_len)
 }
 
-pub(super) fn check_contiguous_block(
+/// Checks that `block` extends `prior` contiguously inside `expected`.
+///
+/// # Errors
+///
+/// Returns [`SettledShieldedSegmentError::ChainLinkage`] on non-contiguous
+/// heights or mismatched `end_block`.
+pub fn check_contiguous_block(
     expected: &ShieldedSegmentIdentity,
     block: BlockId,
     prior: Option<BlockId>,
@@ -410,7 +586,7 @@ pub(super) fn check_contiguous_block(
     Ok(())
 }
 
-pub(super) fn frame_span(
+pub(crate) fn frame_span(
     rows: &[CompactShieldedRow],
     slab_len: u32,
     row_idx: usize,
@@ -435,7 +611,12 @@ pub(super) fn frame_span(
     Ok((start, len))
 }
 
-pub(super) fn validate_payload_limit(
+/// Validates that a single block's protobuf payload fits inside [`SETTLED_SHIELDED_SEGMENT_MAX_PAYLOAD_BYTES`].
+///
+/// # Errors
+///
+/// Returns [`SettledShieldedSegmentError::PayloadLimitExceeded`] if `payload_len` exceeds the limit.
+pub fn validate_payload_limit(
     height: BlockHeight,
     payload_len: usize,
 ) -> Result<(), SettledShieldedSegmentError> {
@@ -449,28 +630,38 @@ pub(super) fn validate_payload_limit(
     Ok(())
 }
 
-pub(super) fn read_u16_be(slice: &[u8]) -> Result<u16, SettledShieldedSegmentError> {
+pub(crate) fn read_u16_be(slice: &[u8]) -> Result<u16, SettledShieldedSegmentError> {
     let bytes: [u8; 2] = slice.try_into().map_err(|_| {
         SettledShieldedSegmentError::InvalidFormat("truncated u16 field".to_owned())
     })?;
     Ok(u16::from_be_bytes(bytes))
 }
 
-pub(super) fn read_u32_be(slice: &[u8]) -> Result<u32, SettledShieldedSegmentError> {
+/// Decodes a big-endian `u32` from `slice`.
+///
+/// # Errors
+///
+/// Returns [`SettledShieldedSegmentError::InvalidFormat`] if `slice.len() != 4`.
+pub fn read_u32_be(slice: &[u8]) -> Result<u32, SettledShieldedSegmentError> {
     let bytes: [u8; 4] = slice.try_into().map_err(|_| {
         SettledShieldedSegmentError::InvalidFormat("truncated u32 field".to_owned())
     })?;
     Ok(u32::from_be_bytes(bytes))
 }
 
-pub(super) fn read_u64_be(slice: &[u8]) -> Result<u64, SettledShieldedSegmentError> {
+pub(crate) fn read_u64_be(slice: &[u8]) -> Result<u64, SettledShieldedSegmentError> {
     let bytes: [u8; 8] = slice.try_into().map_err(|_| {
         SettledShieldedSegmentError::InvalidFormat("truncated u64 field".to_owned())
     })?;
     Ok(u64::from_be_bytes(bytes))
 }
 
-pub(super) fn read_hash32(slice: &[u8]) -> Result<[u8; 32], SettledShieldedSegmentError> {
+/// Copies a 32-byte slice into an array.
+///
+/// # Errors
+///
+/// Returns [`SettledShieldedSegmentError::InvalidFormat`] if `slice.len() != 32`.
+pub fn read_hash32(slice: &[u8]) -> Result<[u8; 32], SettledShieldedSegmentError> {
     slice.try_into().map_err(|_| {
         SettledShieldedSegmentError::InvalidFormat("truncated 32-byte hash field".to_owned())
     })

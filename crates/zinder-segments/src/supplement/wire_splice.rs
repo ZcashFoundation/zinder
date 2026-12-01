@@ -1,5 +1,7 @@
 //! Byte-level wire splice and lossless [`CompactBlockArtifact`] reconstruction.
 
+use std::ops::Range;
+
 use bytes::Bytes;
 use prost::{
     Message,
@@ -14,10 +16,11 @@ use zinder_core::{
 };
 use zinder_proto::compat::lightwalletd::{self, EncodedBlock};
 
-use crate::settled_shielded_segment::PoolPresenceMask;
+use crate::{HeightOrder, shielded::PoolPresenceMask};
 
 use super::{
-    SettledSupplementSegmentError,
+    SettledSupplementSegmentError, SupplementSegmentHeader,
+    index::{VerifiedSupplementRowIndexSlice, expected_envelope_from_slice},
     section::{
         BlockEnvelopeIdentity, BlockSupplementRecord, CanonicalBlockSupplement,
         CanonicalTransactionSupplement, CompactTransparentSupplementTx,
@@ -132,17 +135,43 @@ impl CompactBlockSpliceSelection {
     }
 }
 
+/// Reusable scratch buffers for allocation-free multi-block wire splicing.
 #[derive(Default)]
-pub(super) struct SpliceScratch {
+pub struct SpliceScratch {
     tx_buf: Vec<u8>,
     sub_buf: Vec<u8>,
 }
 
+/// Target inputs for [`splice_compact_block_wire_into`].
 #[derive(Clone, Copy)]
-pub(super) struct SpliceTarget<'a> {
-    pub(super) transparent: &'a [CompactTransparentSupplementTx],
-    pub(super) selection: CompactBlockSpliceSelection,
-    pub(super) expected_envelope: Option<BlockEnvelopeIdentity>,
+pub struct SpliceTarget<'a> {
+    /// Ordered Tag-1 transparent supplement entries for this block.
+    pub transparent: &'a [CompactTransparentSupplementTx],
+    /// Selection flags controlling transparent/nullifier projection.
+    pub selection: CompactBlockSpliceSelection,
+    /// Optional row-index envelope pin checked against the shielded protobuf payload.
+    pub expected_envelope: Option<BlockEnvelopeIdentity>,
+}
+
+/// Inputs for splicing all requested blocks within one `ZSTSUP01` chunk in order.
+pub struct SpliceChunkRowsParams<'a, P> {
+    /// Decoded `ZSTSUP01` segment header.
+    pub header: &'a SupplementSegmentHeader,
+    /// Authenticated row-index slice covering `row_range`.
+    pub verified_rows: VerifiedSupplementRowIndexSlice<'a>,
+    /// Contiguous segment-local row indices covered by this chunk step.
+    pub row_range: Range<usize>,
+    /// First row index of the overall range request (offset into `shielded_payloads`).
+    pub first_row: usize,
+    /// Raw `Slab 0` shielded `CompactBlock` protobuf payloads aligned with the request.
+    pub shielded_payloads: &'a [P],
+    /// Decoded `ZSTSUP01` chunk block records aligned with the chunk (`None` when
+    /// no rows in the chunk require Tag-1 data).
+    pub decoded_chunk: Option<&'a [BlockSupplementRecord]>,
+    /// Selection flags controlling transparent/nullifier projection.
+    pub selection: CompactBlockSpliceSelection,
+    /// Emission order across `row_range`.
+    pub order: HeightOrder,
 }
 
 struct WireTxMeta<'a> {
@@ -188,11 +217,114 @@ impl BlockHeaderPresence {
     }
 }
 
+/// Finalizes a length-prefixed gRPC frame buffer into an [`EncodedBlock`].
+///
+/// # Errors
+///
+/// Returns [`SettledSupplementSegmentError::PayloadIntegrity`] if the `5`-byte
+/// prefix does not match the trailing protobuf payload length.
+pub fn finish_encoded_frame(frame: Vec<u8>) -> Result<EncodedBlock, SettledSupplementSegmentError> {
+    let alloc_len = frame.capacity();
+    EncodedBlock::from_length_prefixed_in(Bytes::from(frame), alloc_len).map_err(|_| {
+        SettledSupplementSegmentError::PayloadIntegrity(
+            "spliced CompactBlock failed gRPC framing".to_owned(),
+        )
+    })
+}
+
+/// Splices all rows in `params.row_range` in `params.order` and emits each
+/// gRPC-framed [`EncodedBlock`].
+///
+/// # Errors
+///
+/// Returns [`SettledSupplementSegmentError`] on envelope mismatches, payload
+/// corruption, or emission errors.
+pub fn splice_chunk_rows_ordered<P: AsRef<[u8]>>(
+    params: SpliceChunkRowsParams<'_, P>,
+    scratch: &mut SpliceScratch,
+    emit: &mut dyn FnMut(EncodedBlock) -> Result<(), SettledSupplementSegmentError>,
+) -> Result<(), SettledSupplementSegmentError> {
+    if params.row_range.start > params.row_range.end {
+        return Err(SettledSupplementSegmentError::InvalidFormat(
+            "supplement splice row range is inverted".to_owned(),
+        ));
+    }
+    if !params.row_range.is_empty() {
+        let end_offset = params
+            .row_range
+            .end
+            .checked_sub(params.first_row)
+            .ok_or_else(|| {
+                SettledSupplementSegmentError::InvalidFormat(
+                    "supplement splice row range precedes first_row".to_owned(),
+                )
+            })?;
+        if params.row_range.start < params.first_row || end_offset > params.shielded_payloads.len()
+        {
+            return Err(SettledSupplementSegmentError::InvalidFormat(
+                "supplement splice shielded_payloads slice does not cover row_range".to_owned(),
+            ));
+        }
+        if let Some(records) = params.decoded_chunk
+            && records.len() < params.row_range.len()
+        {
+            return Err(SettledSupplementSegmentError::InvalidFormat(
+                "supplement splice decoded_chunk length is shorter than row_range".to_owned(),
+            ));
+        }
+    }
+    let chunk_start_row = params.row_range.start;
+    let mut emit_row = |row_idx: usize| -> Result<(), SettledSupplementSegmentError> {
+        let local_idx = row_idx - chunk_start_row;
+        let slice_idx = row_idx - params.first_row;
+        let shielded_payload = params.shielded_payloads[slice_idx].as_ref();
+        let expected_envelope = Some(expected_envelope_from_slice(
+            params.header,
+            row_idx,
+            params.verified_rows,
+        )?);
+        let transparent = params
+            .decoded_chunk
+            .and_then(|records| records.get(local_idx))
+            .map_or(&[][..], |record| record.transparent_transactions.as_slice());
+        let mut frame = Vec::with_capacity(FRAME_PREFIX_LEN + shielded_payload.len() + 64);
+        splice_compact_block_wire_into(
+            shielded_payload,
+            SpliceTarget {
+                transparent,
+                selection: params.selection,
+                expected_envelope,
+            },
+            &mut frame,
+            scratch,
+        )?;
+        emit(finish_encoded_frame(frame)?)
+    };
+    match params.order {
+        HeightOrder::Ascending => {
+            for row_idx in params.row_range {
+                emit_row(row_idx)?;
+            }
+        }
+        HeightOrder::Descending => {
+            for row_idx in params.row_range.rev() {
+                emit_row(row_idx)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Merges one `ZSHRNG02` `Slab 0` projected `CompactBlock` protobuf payload with
 /// its `ZSTSUP01` Tag-1 transparent supplement into one gRPC-framed [`EncodedBlock`].
 ///
 /// The emitted `vtx` entries are strictly ordered by ascending `CompactTx.index`
 /// and are byte-identical to `prost` encoding of [`CompactBlockArtifact`].
+///
+/// # Errors
+///
+/// Returns [`SettledSupplementSegmentError`] if inputs are malformed, unsorted,
+/// or fail gRPC framing.
 pub fn splice_compact_block_wire(
     shielded_payload: &[u8],
     transparent_supplement: &[CompactTransparentSupplementTx],
@@ -210,15 +342,16 @@ pub fn splice_compact_block_wire(
         &mut out,
         &mut scratch,
     )?;
-    let alloc_len = out.capacity();
-    EncodedBlock::from_length_prefixed_in(Bytes::from(out), alloc_len).map_err(|_| {
-        SettledSupplementSegmentError::PayloadIntegrity(
-            "spliced CompactBlock failed gRPC framing".to_owned(),
-        )
-    })
+    finish_encoded_frame(out)
 }
 
-pub(super) fn splice_compact_block_wire_into(
+/// Merges `shielded_payload` and `target` into `out` as one gRPC-framed `CompactBlock`.
+///
+/// # Errors
+///
+/// Returns [`SettledSupplementSegmentError`] on unsorted supplements, mismatched
+/// envelope pins, or invalid wire encoding.
+pub fn splice_compact_block_wire_into(
     shielded_payload: &[u8],
     target: SpliceTarget<'_>,
     out: &mut Vec<u8>,
@@ -829,6 +962,11 @@ fn validate_transparent_supplement_wire_fees(
 
 /// Losslessly reconstructs a [`CompactBlockArtifact`] from a `ZSHRNG02` `Slab 0`
 /// `CompactBlock` protobuf payload and its decoded `ZSTSUP01` [`BlockSupplementRecord`].
+///
+/// # Errors
+///
+/// Returns [`SettledSupplementSegmentError`] on malformed protobuf payloads or
+/// conflicting Tag-1 / Tag-2 supplement records.
 pub fn reconstruct_compact_block_artifact(
     shielded_payload: &[u8],
     supplement: &BlockSupplementRecord,
@@ -844,7 +982,12 @@ pub fn reconstruct_compact_block_artifact(
 
 /// Losslessly reconstructs a [`CompactBlockArtifact`] from an already-validated and
 /// decoded `CompactBlock` protobuf message paired with its [`BlockSupplementRecord`].
-pub(crate) fn reconstruct_compact_block_from_proto(
+///
+/// # Errors
+///
+/// Returns [`SettledSupplementSegmentError`] if transaction order or fees
+/// conflict across shielded, Tag-1, and Tag-2 payloads.
+pub fn reconstruct_compact_block_from_proto(
     proto_block: &lightwalletd::CompactBlock,
     supplement: &BlockSupplementRecord,
 ) -> Result<CompactBlockArtifact, SettledSupplementSegmentError> {
@@ -1179,25 +1322,46 @@ fn check_unique_presence_mask(
     Ok(())
 }
 
-pub(crate) fn validate_shielded_block_wire(
+/// Validates wire-order tags, uniqueness, and field encodings of a `Slab 0`
+/// `CompactBlock` protobuf payload.
+///
+/// # Errors
+///
+/// Returns [`SettledSupplementSegmentError::PayloadIntegrity`] on malformed fields.
+pub fn validate_shielded_block_wire(
     raw_payload: &[u8],
 ) -> Result<(), SettledSupplementSegmentError> {
     validate_and_inspect_shielded_block_wire(raw_payload).map(|_| ())
 }
 
+/// Wire-level metadata inspected from one `Slab 0` `CompactBlock` protobuf payload.
 #[derive(Default)]
-pub(crate) struct ShieldedWireBlock<'a> {
-    pub(crate) height: u64,
-    pub(crate) time: u64,
-    pub(crate) hash: &'a [u8],
-    pub(crate) prev_hash: &'a [u8],
-    pub(crate) header: &'a [u8],
-    pub(crate) pool_presence: PoolPresenceMask,
-    pub(crate) has_chain_metadata: bool,
-    pub(crate) has_empty_tx: bool,
+pub struct ShieldedWireBlock<'a> {
+    /// Block height from the wire payload.
+    pub height: u64,
+    /// Block timestamp from the wire payload.
+    pub time: u64,
+    /// Wire-order block hash slice.
+    pub hash: &'a [u8],
+    /// Wire-order previous block hash slice.
+    pub prev_hash: &'a [u8],
+    /// Raw block header slice, when present.
+    pub header: &'a [u8],
+    /// Union of shielded pool presence masks across `vtx`.
+    pub pool_presence: PoolPresenceMask,
+    /// Whether `chain_metadata` was present.
+    pub has_chain_metadata: bool,
+    /// Whether any `vtx` entry carried zero shielded components.
+    pub has_empty_tx: bool,
 }
 
-pub(crate) fn validate_and_inspect_shielded_block_wire(
+/// Validates and inspects a `Slab 0` `CompactBlock` protobuf payload in one pass.
+///
+/// # Errors
+///
+/// Returns [`SettledSupplementSegmentError::PayloadIntegrity`] on malformed fields
+/// or unexpected transparent fields.
+pub fn validate_and_inspect_shielded_block_wire(
     raw_payload: &[u8],
 ) -> Result<ShieldedWireBlock<'_>, SettledSupplementSegmentError> {
     let mut cursor = raw_payload;

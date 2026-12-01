@@ -169,7 +169,7 @@ cargo mutants --workspace --all-features --cap-lints true \
   --file crates/zinder-source/src/source_block.rs \
   --file crates/zinder-source/src/source_transaction.rs \
   --file crates/zinder-store/src/canonical_store/encoded_compact_range.rs \
-  --file crates/zinder-store/src/settled_shielded_segment/wire_projection.rs \
+  --file crates/zinder-segments/src/shielded/wire_projection.rs \
   --file services/zinder-ingest/src/artifact_builder.rs \
   --file crates/zinder-rocksdb-bulk-load/src/bulk_load/variable_value_sort.rs \
   --file crates/zinder-wallet-rocksdb/src/accumulator_hashing.rs \

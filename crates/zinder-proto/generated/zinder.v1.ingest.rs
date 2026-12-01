@@ -564,6 +564,7 @@ impl CanonicalRetainedEventKind {
     }
 }
 /// Generated client implementations.
+#[cfg(feature = "grpc")]
 pub mod canonical_control_client {
     #![allow(
         unused_variables,
@@ -867,6 +868,7 @@ pub mod canonical_control_client {
     }
 }
 /// Generated server implementations.
+#[cfg(feature = "grpc")]
 pub mod canonical_control_server {
     #![allow(
         unused_variables,
@@ -1404,6 +1406,7 @@ pub mod canonical_control_server {
     }
 }
 /// Generated client implementations.
+#[cfg(feature = "grpc")]
 pub mod projector_control_client {
     #![allow(
         unused_variables,
@@ -1529,6 +1532,7 @@ pub mod projector_control_client {
     }
 }
 /// Generated server implementations.
+#[cfg(feature = "grpc")]
 pub mod projector_control_server {
     #![allow(
         unused_variables,
@@ -1720,6 +1724,7 @@ pub mod projector_control_server {
     }
 }
 /// Generated client implementations.
+#[cfg(feature = "grpc")]
 pub mod ingest_control_client {
     #![allow(
         unused_variables,
@@ -2036,6 +2041,7 @@ pub mod ingest_control_client {
     }
 }
 /// Generated server implementations.
+#[cfg(feature = "grpc")]
 pub mod ingest_control_server {
     #![allow(
         unused_variables,

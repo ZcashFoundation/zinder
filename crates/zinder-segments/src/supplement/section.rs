@@ -107,13 +107,6 @@ pub struct CanonicalTransactionSupplement {
     pub shielded_anchors: SupplementShieldedAnchors,
     /// Exact [ZIP-317](https://zips.z.cash/zip-0317) logical action count when
     /// all serialized transparent and shielded inputs to the formula are known.
-    ///
-    /// [`CanonicalBlockSupplement::from_canonical_facts`] populates `Some` when
-    /// the transaction has no transparent inputs and matching transparent output
-    /// facts supply exact `script_pub_key` byte lengths, and stores `None` when
-    /// transparent inputs are present (since [`CanonicalBlockFacts`] omits
-    /// `script_sig` byte lengths) or output facts are incomplete. Callers with
-    /// full raw transaction bytes may populate `Some(exact_actions)` directly.
     pub zip317_logical_actions: Option<u32>,
     /// Transaction-derived fee and burn amounts.
     pub fee_and_burn: SupplementTxFeeAndBurn,
@@ -133,6 +126,12 @@ pub struct CanonicalBlockSupplement {
 impl CanonicalBlockSupplement {
     /// Builds a [`CanonicalBlockSupplement`] from [`CanonicalBlockFacts`] and an
     /// optional matching [`CompactBlockArtifact`] for `fee_zat` and Tag-1 matching.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettledSupplementSegmentError::ChainLinkage`] if `compact_block`
+    /// disagrees with `facts`, or [`SettledSupplementSegmentError::InvalidFormat`]
+    /// on index conversion overflow.
     pub fn from_canonical_facts(
         facts: &CanonicalBlockFacts,
         compact_block: Option<&CompactBlockArtifact>,
@@ -200,9 +199,10 @@ pub struct BlockSupplementRecord {
 /// Reconstructs exact [`CanonicalBlockFacts`] from a [`BlockHeaderArtifact`] and
 /// a decoded [`BlockSupplementRecord`].
 ///
-/// Transactions carrying [`ExplicitTransparentFacts`] in Tag-2 TLV `0x0001` use
-/// those explicit inputs and outputs verbatim; all remaining transactions derive
-/// their transparent facts from matching Tag-1 entries by `tx_index`.
+/// # Errors
+///
+/// Returns [`SettledSupplementSegmentError::PayloadIntegrity`] when Tag 2 is
+/// missing, transaction positions disagree, or Tag 1 and Tag 2 conflict.
 pub fn reconstruct_canonical_block_facts(
     block_header: BlockHeaderArtifact,
     record: &BlockSupplementRecord,
@@ -322,12 +322,17 @@ fn reconstruct_tx_facts(
     })
 }
 
+/// Authenticated block envelope identity pinned inside each `ZSTSUP01` block record.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct BlockEnvelopeIdentity {
-    pub(crate) height: BlockHeight,
-    pub(crate) block_hash_wire: [u8; 32],
-    pub(crate) prev_hash_wire: [u8; 32],
-    pub(crate) block_time: u32,
+pub struct BlockEnvelopeIdentity {
+    /// Block height in canonical consensus order.
+    pub height: BlockHeight,
+    /// Wire-order block hash.
+    pub block_hash_wire: [u8; 32],
+    /// Wire-order previous block hash.
+    pub prev_hash_wire: [u8; 32],
+    /// Block header timestamp in seconds.
+    pub block_time: u32,
 }
 
 fn advance_compact_tx_lookup<'a>(
@@ -359,7 +364,10 @@ const fn compact_size_len(len: u64) -> u64 {
     }
 }
 
-pub(crate) fn exact_zip317_logical_actions_from_outputs(
+/// Computes exact ZIP-317 logical action count when no transparent inputs are
+/// present and all transparent output script lengths match `counts`.
+#[must_use]
+pub fn exact_zip317_logical_actions_from_outputs(
     counts: TransactionComponentCounts,
     output_scripts: impl IntoIterator<Item = usize>,
 ) -> Option<u32> {
@@ -544,7 +552,9 @@ fn derive_transparent_output_facts(
     Ok(derived)
 }
 
-pub(crate) fn transparent_supplement_from_compact(
+/// Extracts Tag-1 compact transparent supplement entries from a [`CompactBlockArtifact`].
+#[must_use]
+pub fn transparent_supplement_from_compact(
     block: &CompactBlockArtifact,
 ) -> Vec<CompactTransparentSupplementTx> {
     block
@@ -569,7 +579,14 @@ pub(crate) fn transparent_supplement_from_compact(
         .collect()
 }
 
-pub(crate) fn encode_block_record(
+/// Encodes one [`BlockSupplementRecord`] with its envelope identity into raw
+/// bytes and `ZSTSUP01` row flags.
+///
+/// # Errors
+///
+/// Returns [`SettledSupplementSegmentError`] on unsorted transactions,
+/// Tag-1/Tag-2 disagreements, or size overflow.
+pub fn encode_block_record(
     identity: BlockEnvelopeIdentity,
     record: &BlockSupplementRecord,
 ) -> Result<(Vec<u8>, u8), SettledSupplementSegmentError> {
@@ -622,7 +639,14 @@ fn append_section(
     Ok(())
 }
 
-pub(super) fn decode_block_record(
+/// Decodes and validates one decompressed `ZSTSUP01` block record against
+/// `expected` envelope identity and `expected_row_flags`.
+///
+/// # Errors
+///
+/// Returns [`SettledSupplementSegmentError`] on unknown flags, envelope
+/// identity mismatch, corrupt sections, or Tag-1/Tag-2 conflict.
+pub fn decode_block_record(
     raw: &[u8],
     expected: BlockEnvelopeIdentity,
     expected_row_flags: u8,
@@ -1603,7 +1627,13 @@ fn skip_ext_tlvs(cursor: &mut &[u8], label: &str) -> Result<(), SettledSupplemen
     Ok(())
 }
 
-pub(super) fn block_hash_wire_to_domain(
+/// Decodes a wire-order `32`-byte block hash into [`zinder_core::BlockHash`].
+///
+/// # Errors
+///
+/// Returns [`SettledSupplementSegmentError::PayloadIntegrity`] if the hash bytes
+/// fail domain validation.
+pub fn block_hash_wire_to_domain(
     wire: &[u8; 32],
 ) -> Result<zinder_core::BlockHash, SettledSupplementSegmentError> {
     decode_internal_block_hash(wire).map_err(|err| {

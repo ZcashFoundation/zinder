@@ -15,21 +15,24 @@ use zstd::bulk::Compressor;
 
 use crate::segment_verity;
 
-use super::{
-    SETTLED_SUPPLEMENT_DEFAULT_CHUNK_BLOCKS, SETTLED_SUPPLEMENT_MAX_CHUNK_BLOCKS,
-    SettledSupplementSegmentError, SettledSupplementSegmentOpenOptions,
-    SettledSupplementSegmentReader, SupplementCompressionCodec, SupplementSegmentHeader,
-    SupplementSegmentIdentity,
+use zinder_segments::supplement::{
     format::{
         CHUNK_INDEX_ENTRY_LEN, DecodedChunkIndexEntry, DecodedRowIndexEntry, HEADER_LEN,
-        ROW_INDEX_ENTRY_LEN, STAGING_CHUNK, ZSTD_COMPRESSION_LEVEL, check_contiguous_block,
-        max_chunk_bytes, max_compressed_chunk_bytes, validate_block_payload_limit,
+        ROW_INDEX_ENTRY_LEN, STAGING_CHUNK, SupplementSegmentHeaderFields, ZSTD_COMPRESSION_LEVEL,
+        check_contiguous_block, max_chunk_bytes, max_compressed_chunk_bytes,
+        validate_block_payload_limit,
     },
-    parent_directory,
     section::{
         BlockEnvelopeIdentity, BlockSupplementRecord, CanonicalBlockSupplement,
         encode_block_record, transparent_supplement_from_compact,
     },
+};
+
+use super::{
+    SETTLED_SUPPLEMENT_DEFAULT_CHUNK_BLOCKS, SETTLED_SUPPLEMENT_MAX_CHUNK_BLOCKS,
+    SettledSupplementSegmentError, SettledSupplementSegmentOpenOptions,
+    SettledSupplementSegmentReader, SupplementCompressionCodec, SupplementSegmentHeader,
+    SupplementSegmentIdentity, parent_directory,
 };
 
 /// Tuning options controlling how a new `ZSTSUP01` segment is encoded.
@@ -142,9 +145,14 @@ impl SettledSupplementSegmentWriter {
         }
         staged_file.as_file_mut().write_all(&[0_u8; HEADER_LEN])?;
 
+        #[allow(
+            clippy::wildcard_enum_match_arm,
+            reason = "SupplementCompressionCodec is #[non_exhaustive] across crate boundaries."
+        )]
         let compressor = match options.codec {
             SupplementCompressionCodec::None => None,
             SupplementCompressionCodec::Zstd => Some(Compressor::new(ZSTD_COMPRESSION_LEVEL)?),
+            other => return Err(SettledSupplementSegmentError::InvalidCodecId(other.id())),
         };
         let chunk_count = usize::try_from(block_count.div_ceil(u32::from(options.chunk_blocks)))
             .map_err(|_| {
@@ -193,12 +201,16 @@ impl SettledSupplementSegmentWriter {
         block: &CompactBlockArtifact,
         canonical_facts: Option<&CanonicalBlockFacts>,
     ) -> Result<(), SettledSupplementSegmentError> {
-        let canonical_metadata = canonical_facts
-            .map(|facts| {
+        let canonical_metadata = match canonical_facts {
+            Some(facts) => {
                 check_canonical_facts_header(block, facts)?;
-                CanonicalBlockSupplement::from_canonical_facts(facts, Some(block))
-            })
-            .transpose()?;
+                Some(CanonicalBlockSupplement::from_canonical_facts(
+                    facts,
+                    Some(block),
+                )?)
+            }
+            None => None,
+        };
         let record = BlockSupplementRecord {
             transparent_transactions: transparent_supplement_from_compact(block),
             canonical_metadata,
@@ -228,7 +240,7 @@ impl SettledSupplementSegmentWriter {
         if self.staged_file.is_none() {
             return Err(writer_poisoned());
         }
-        check_contiguous_block(&self.identity, block_id, self.last_block)?;
+        check_contiguous_block(&self.identity.as_portable(), block_id, self.last_block)?;
         if let Some(prior) = self.last_block
             && prev_hash != prior.hash
         {
@@ -498,7 +510,7 @@ impl SettledSupplementSegmentWriter {
             file.write_all(&entry.encode())?;
         }
 
-        let header_bytes = SupplementSegmentHeader {
+        let header_bytes = SupplementSegmentHeader::new(SupplementSegmentHeaderFields {
             network_tag: self.identity.network.id(),
             artifact_schema_version: self.identity.artifact_schema_version,
             segment_flags: 0,
@@ -511,7 +523,7 @@ impl SettledSupplementSegmentWriter {
             data_offset,
             chunk_index_offset,
             row_index_offset,
-        }
+        })?
         .encode();
         file.flush()?;
         write_all_at(file, &header_bytes, 0)?;

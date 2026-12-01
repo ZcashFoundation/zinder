@@ -1,11 +1,11 @@
-//! Positional sans-I/O range planner and reader for `ZSTSUP01` segments.
+//! Host `fs-verity` admission, chunk caching, and streaming reader for `ZSTSUP01`.
 
 use std::{
     cell::RefCell,
     collections::VecDeque,
     fs::File,
     io,
-    ops::Range,
+    ops::Deref,
     path::Path,
     sync::{
         Arc,
@@ -17,6 +17,18 @@ use parking_lot::Mutex;
 use sha2::{Digest as _, Sha256};
 use zinder_core::{BlockHash, BlockHeaderArtifact, BlockHeight, CompactBlockArtifact};
 use zinder_proto::compat::lightwalletd::EncodedBlock;
+#[cfg(test)]
+use zinder_segments::supplement::SUPPLEMENT_VALIDATION_UNVALIDATED;
+use zinder_segments::{
+    IndexPageIntegrity,
+    supplement::{
+        SUPPLEMENT_CHUNK_INDEX_ENTRY_LEN, SUPPLEMENT_HEADER_LEN, SUPPLEMENT_ROW_INDEX_ENTRY_LEN,
+        SUPPLEMENT_STAGING_CHUNK, SUPPLEMENT_TRAILER_LEN, SpliceChunkRowsParams, SpliceScratch,
+        block_hash_wire_to_domain, index::verify_header_identity,
+        index::verify_reconstructed_identity, reconstruct_compact_block_artifact,
+        splice_chunk_rows_ordered, verify_index_digest,
+    },
+};
 use zstd::bulk::Decompressor;
 
 use crate::{
@@ -26,22 +38,11 @@ use crate::{
 };
 
 use super::{
-    SettledSupplementSegmentError, SupplementCompressionCodec, SupplementSegmentHeader,
-    SupplementSegmentIdentity,
-    format::{
-        CHUNK_INDEX_ENTRY_LEN, CompactSupplementRow, DecodedChunkIndexEntry, DecodedRowIndexEntry,
-        HEADER_LEN, INDEX_PAGE_ROWS, IndexedChunk, ROW_INDEX_ENTRY_LEN, STAGING_CHUNK, TRAILER_LEN,
-        VALIDATION_INVALID, max_chunk_bytes, max_compressed_chunk_bytes,
-        validate_block_payload_limit,
-    },
-    section::{
-        BlockEnvelopeIdentity, BlockSupplementRecord, CanonicalBlockSupplement,
-        CompactTransparentSupplementTx, block_hash_wire_to_domain, decode_block_record,
-    },
-    wire_splice::{
-        CompactBlockSpliceSelection, SpliceScratch, SpliceTarget,
-        reconstruct_compact_block_artifact, splice_compact_block_wire_into,
-    },
+    BlockSupplementRecord, CanonicalBlockSupplement, CompactBlockSpliceSelection,
+    CompactTransparentSupplementTx, SettledSupplementSegmentError, SupplementChunkReadStep,
+    SupplementCompressionCodec, SupplementRangePlan, SupplementRowIndexSlice,
+    SupplementSegmentHeader, SupplementSegmentIdentity, SupplementSpliceChunkStep,
+    SupplementSplicePlan, VerifiedSupplementRowIndexSlice,
 };
 
 /// Options governing admission when opening a `ZSTSUP01` segment.
@@ -53,217 +54,20 @@ pub struct SettledSupplementSegmentOpenOptions {
     pub verify_full_payload: bool,
 }
 
-/// On-disk slice of raw `80`-byte `ZSTSUP01` row index entries paired with its
-/// byte offset inside the segment.
-#[derive(Clone, Copy, Debug)]
-pub struct SupplementRowIndexSlice<'a> {
-    /// Segment byte offset at which `bytes[0]` begins.
-    pub base_offset: u64,
-    /// Raw on-disk row index bytes covering at least the requested rows.
-    pub bytes: &'a [u8],
-}
-
-impl<'a> SupplementRowIndexSlice<'a> {
-    /// Creates a positioned slice over raw `80`-byte `ZSTSUP01` row index entries.
-    #[must_use]
-    pub const fn new(base_offset: u64, bytes: &'a [u8]) -> Self {
-        Self { base_offset, bytes }
-    }
-}
-
-/// Authenticated view over raw on-disk `ZSTSUP01` row index entries.
-#[derive(Clone, Copy, Debug)]
-pub struct VerifiedSupplementRowIndexSlice<'a> {
-    base_row: usize,
-    bytes: &'a [u8],
-}
-
-impl VerifiedSupplementRowIndexSlice<'_> {
-    fn entry(&self, row_idx: usize) -> Result<DecodedRowIndexEntry, SettledSupplementSegmentError> {
-        let local_idx = row_idx.checked_sub(self.base_row).ok_or_else(|| {
-            SettledSupplementSegmentError::InvalidFormat(
-                "supplement row index slice precedes requested row".to_owned(),
-            )
-        })?;
-        let byte_start = local_idx.checked_mul(ROW_INDEX_ENTRY_LEN).ok_or_else(|| {
-            SettledSupplementSegmentError::InvalidFormat(
-                "supplement row index offset overflow".to_owned(),
-            )
-        })?;
-        let byte_end = byte_start.checked_add(ROW_INDEX_ENTRY_LEN).ok_or_else(|| {
-            SettledSupplementSegmentError::InvalidFormat(
-                "supplement row index offset overflow".to_owned(),
-            )
-        })?;
-        let slice = self.bytes.get(byte_start..byte_end).ok_or_else(|| {
-            SettledSupplementSegmentError::InvalidFormat(
-                "supplement row index slice does not cover requested row".to_owned(),
-            )
-        })?;
-        let fixed: &[u8; ROW_INDEX_ENTRY_LEN] = slice.try_into().map_err(|_| {
-            SettledSupplementSegmentError::InvalidFormat(
-                "short supplement row index entry".to_owned(),
-            )
-        })?;
-        DecodedRowIndexEntry::decode(fixed)
-    }
-
-    fn block_hash_wire(&self, row_idx: usize) -> Result<[u8; 32], SettledSupplementSegmentError> {
-        Ok(self.entry(row_idx)?.block_hash_wire)
-    }
-}
-
-/// One compressed chunk fetch and decode step emitted by
-/// [`SettledSupplementSegmentIndex::plan_block_range`].
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SupplementChunkReadStep {
-    chunk_idx: usize,
-    row_range: Range<usize>,
-    compressed_range: ByteRange,
-    uncompressed_len: usize,
-}
-
-impl SupplementChunkReadStep {
-    /// Zero-based index of the touched compressed chunk.
-    #[must_use]
-    pub const fn chunk_idx(&self) -> usize {
-        self.chunk_idx
-    }
-
-    /// Segment-relative block row indices within this chunk requested by the caller.
-    #[must_use]
-    pub const fn row_range(&self) -> Range<usize> {
-        self.row_range.start..self.row_range.end
-    }
-
-    /// Positional byte range of the compressed chunk payload in the segment.
-    #[must_use]
-    pub const fn compressed_range(&self) -> ByteRange {
-        self.compressed_range
-    }
-
-    /// Exact expected decompressed byte length of this chunk.
-    #[must_use]
-    pub const fn uncompressed_len(&self) -> usize {
-        self.uncompressed_len
-    }
-}
-
-/// Sans-I/O range plan returned by [`SettledSupplementSegmentIndex::plan_block_range`].
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SupplementRangePlan {
-    row_index_range: ByteRange,
-    first_row: usize,
-    last_row: usize,
-    chunks: Vec<SupplementChunkReadStep>,
-}
-
-impl SupplementRangePlan {
-    /// Positional [`ByteRange`] of raw `80`-byte row index entries to fetch once
-    /// for all chunks in this plan (page-aligned when `!kernel_verified`).
-    #[must_use]
-    pub const fn row_index_range(&self) -> ByteRange {
-        self.row_index_range
-    }
-
-    /// First segment-relative block row covered by the plan.
-    #[must_use]
-    pub const fn first_row(&self) -> usize {
-        self.first_row
-    }
-
-    /// Last inclusive segment-relative block row covered by the plan.
-    #[must_use]
-    pub const fn last_row(&self) -> usize {
-        self.last_row
-    }
-
-    /// Ordered compressed chunk read steps covering `[first_row..=last_row]`.
-    #[must_use]
-    pub fn chunks(&self) -> &[SupplementChunkReadStep] {
-        &self.chunks
-    }
-}
-
-/// One chunk step in [`SupplementSplicePlan`] where `compressed_range` is `None`
-/// if Tag-1 data is not needed for any block in `step.row_range()`.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SupplementSpliceChunkStep {
-    decode_step: SupplementChunkReadStep,
-    needs_chunk: bool,
-}
-
-impl SupplementSpliceChunkStep {
-    /// Underlying decode step for chunk index and row bounds.
-    #[must_use]
-    pub const fn decode_step(&self) -> &SupplementChunkReadStep {
-        &self.decode_step
-    }
-
-    /// Segment byte range for the compressed chunk if Tag-1 splicing needs it.
-    #[must_use]
-    pub const fn compressed_range(&self) -> Option<ByteRange> {
-        if self.needs_chunk {
-            Some(self.decode_step.compressed_range)
-        } else {
-            None
-        }
-    }
-}
-
-/// Sans-I/O splice plan returned by [`SettledSupplementSegmentIndex::plan_splice_range`].
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SupplementSplicePlan {
-    row_index_range: ByteRange,
-    first_row: usize,
-    last_row: usize,
-    chunks: Vec<SupplementSpliceChunkStep>,
-}
-
-impl SupplementSplicePlan {
-    /// Positional [`ByteRange`] of raw `80`-byte row index entries needed for
-    /// envelope checks and row decoding.
-    #[must_use]
-    pub const fn row_index_range(&self) -> ByteRange {
-        self.row_index_range
-    }
-
-    /// First inclusive segment-relative row covered by this splice plan.
-    #[must_use]
-    pub const fn first_row(&self) -> usize {
-        self.first_row
-    }
-
-    /// Last inclusive segment-relative row covered by this splice plan.
-    #[must_use]
-    pub const fn last_row(&self) -> usize {
-        self.last_row
-    }
-
-    /// Ordered splice steps across chunks.
-    #[must_use]
-    pub fn chunks(&self) -> &[SupplementSpliceChunkStep] {
-        &self.chunks
-    }
-
-    /// Returns `true` when at least one chunk in this plan carries Tag-1 entries
-    /// required by the splice selection.
-    #[must_use]
-    pub fn needs_any_chunk(&self) -> bool {
-        self.chunks.iter().any(|step| step.needs_chunk)
-    }
-}
-
-/// Compact `ZSTSUP01` in-memory index (`4.5 B/block` under `fs-verity`,
-/// `5.0 B/block` portable) with sans-I/O range planning and verification.
+/// Host-bound settled supplement segment index retaining `fs-verity` metadata
+/// around the portable [`zinder_segments::SettledSupplementSegmentIndex`].
 pub struct SettledSupplementSegmentIndex {
+    inner: zinder_segments::SettledSupplementSegmentIndex,
     identity: SupplementSegmentIdentity,
-    header: SupplementSegmentHeader,
-    codec: SupplementCompressionCodec,
-    chunks: Box<[IndexedChunk]>,
-    rows: Box<[CompactSupplementRow]>,
-    row_index_page_digests: Option<Box<[[u8; 32]]>>,
     kernel_verified: bool,
+}
+
+impl Deref for SettledSupplementSegmentIndex {
+    type Target = zinder_segments::SettledSupplementSegmentIndex;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
 }
 
 impl SettledSupplementSegmentIndex {
@@ -276,53 +80,35 @@ impl SettledSupplementSegmentIndex {
     /// Returns [`SettledSupplementSegmentError`] on malformed fields, `sha256`
     /// or `index_sha256` pin mismatch, or invalid chunk/row bounds.
     pub fn decode_index(
-        header_bytes: &[u8; HEADER_LEN],
+        header_bytes: &[u8; SUPPLEMENT_HEADER_LEN],
         indexes_and_trailer: &[u8],
         expected: &SupplementSegmentIdentity,
         total_len: u64,
         kernel_verified: bool,
     ) -> Result<Self, SettledSupplementSegmentError> {
-        let header = SupplementSegmentHeader::decode(header_bytes, expected, total_len)?;
-        let codec = header.codec()?;
-        let expected_range = header.indexes_and_trailer_range()?;
-        if indexes_and_trailer.len() != expected_range.len {
-            return Err(SettledSupplementSegmentError::InvalidFormat(
-                "supplement indexes and trailer length disagrees with header".to_owned(),
-            ));
-        }
-        let chunk_count = usize::try_from(header.chunk_count()?).map_err(|_| {
-            SettledSupplementSegmentError::InvalidFormat("chunk count exceeds usize".to_owned())
-        })?;
-        let row_count = usize::try_from(header.block_count).map_err(|_| {
-            SettledSupplementSegmentError::InvalidFormat("block count exceeds usize".to_owned())
-        })?;
-        let chunk_bytes_len = chunk_count * CHUNK_INDEX_ENTRY_LEN;
-        let row_bytes_len = row_count * ROW_INDEX_ENTRY_LEN;
-        let (raw_chunks, rest) = indexes_and_trailer.split_at(chunk_bytes_len);
-        let (raw_rows, trailer) = rest.split_at(row_bytes_len);
-        if trailer != expected.sha256 {
-            return Err(SettledSupplementSegmentError::PayloadIntegrity(
-                "supplement segment SHA-256 trailer disagrees with pinned identity".to_owned(),
-            ));
-        }
-        verify_index_digest(
+        let integrity = if kernel_verified {
+            IndexPageIntegrity::ExternallyAuthenticated
+        } else {
+            IndexPageIntegrity::PortablePageDigests
+        };
+        let inner = zinder_segments::SettledSupplementSegmentIndex::decode_index_with_integrity(
             header_bytes,
-            raw_chunks,
-            raw_rows,
-            trailer,
-            &expected.index_sha256,
+            indexes_and_trailer,
+            &expected.as_portable(),
+            total_len,
+            integrity,
         )?;
-        let (chunks, rows) = decode_and_validate_tables(&header, codec, raw_chunks, raw_rows)?;
-        let row_index_page_digests = (!kernel_verified).then(|| compute_row_page_digests(raw_rows));
         Ok(Self {
+            inner,
             identity: *expected,
-            header,
-            codec,
-            chunks,
-            rows,
-            row_index_page_digests,
             kernel_verified,
         })
+    }
+
+    /// Returns the underlying portable [`zinder_segments::SettledSupplementSegmentIndex`].
+    #[must_use]
+    pub const fn as_portable(&self) -> &zinder_segments::SettledSupplementSegmentIndex {
+        &self.inner
     }
 
     /// Returns the authenticated identity metadata for this segment.
@@ -334,207 +120,57 @@ impl SettledSupplementSegmentIndex {
     /// Returns the decoded `128`-byte header.
     #[must_use]
     pub const fn header(&self) -> SupplementSegmentHeader {
-        self.header
+        SupplementSegmentHeader(self.inner.header())
     }
 
-    /// Returns the compression codec declared in the admitted segment header.
-    #[must_use]
-    pub const fn codec(&self) -> SupplementCompressionCodec {
-        self.codec
-    }
-
-    /// Returns the number of contiguous blocks grouped per chunk frame.
-    #[must_use]
-    pub const fn chunk_blocks(&self) -> u16 {
-        self.header.chunk_blocks
-    }
-
-    /// Returns the number of contiguous blocks covered by this segment.
-    #[must_use]
-    pub const fn block_count(&self) -> usize {
-        self.rows.len()
-    }
-
-    /// Returns `true` when kernel `fs-verity` verified a pinned measurement on open.
+    /// Returns `true` when admission verified a pinned Linux `fs-verity` measurement.
     #[must_use]
     pub const fn kernel_verified(&self) -> bool {
         self.kernel_verified
     }
 
-    /// Returns the heap bytes retained by compact chunk metadata (`56 B/chunk`),
-    /// compact `1`-byte row states, and optional portable page digests.
-    #[must_use]
-    pub fn heap_metadata_bytes(&self) -> usize {
-        let chunk_bytes = self.chunks.len() * std::mem::size_of::<IndexedChunk>();
-        let row_bytes = self.rows.len() * std::mem::size_of::<CompactSupplementRow>();
-        let page_bytes = self
-            .row_index_page_digests
-            .as_ref()
-            .map_or(0, |pages| pages.len() * 32);
-        chunk_bytes + row_bytes + page_bytes
-    }
-
-    /// Returns the positional [`ByteRange`] needed to read `height`'s block hash
-    /// (verified `64`-row page when `!kernel_verified`, or `32` bytes when `kernel_verified`).
+    /// Returns the positional [`ByteRange`] needed to read `height`'s block hash.
     ///
     /// # Errors
     ///
-    /// Returns [`SettledSupplementSegmentError`] if `height` is outside the segment
-    /// or its chunk/row failed prior verification.
+    /// Returns [`SettledSupplementSegmentError`] if out of range or invalid.
     pub fn block_hash_byte_range(
         &self,
         height: BlockHeight,
     ) -> Result<ByteRange, SettledSupplementSegmentError> {
-        let row_idx = self.row_index_for(height)?;
-        self.ensure_row_not_invalid(row_idx)?;
-        if !self.kernel_verified {
-            let (_start_row, range) = self.aligned_page_range_for_rows(row_idx, row_idx + 1)?;
-            return Ok(range);
-        }
-        let offset = self
-            .header
-            .row_index_offset
-            .checked_add((row_idx as u64) * ROW_INDEX_ENTRY_LEN as u64)
-            .ok_or_else(|| {
-                SettledSupplementSegmentError::InvalidFormat("row index offset overflow".to_owned())
-            })?;
-        Ok(ByteRange::new(offset, 32))
+        self.inner.block_hash_byte_range(height).map_err(Into::into)
     }
 
-    /// Decodes `height`'s authenticated [`BlockHash`] from a fetched row-index slice.
+    /// Decodes `height`'s authenticated [`BlockHash`] from a row-index slice.
     ///
     /// # Errors
     ///
-    /// Returns [`SettledSupplementSegmentError`] if `height` is invalid, `slice`
-    /// fails bounds or page-digest verification, or the hash is non-canonical.
+    /// Returns [`SettledSupplementSegmentError`] on slice bounds or digest errors.
     pub fn decode_block_hash_from_slice(
         &self,
         height: BlockHeight,
         slice: SupplementRowIndexSlice<'_>,
     ) -> Result<BlockHash, SettledSupplementSegmentError> {
-        let row_idx = self.row_index_for(height)?;
-        self.ensure_row_not_invalid(row_idx)?;
-        if !self.kernel_verified {
-            let verified = self.authenticate_row_index_slice(slice)?;
-            return block_hash_wire_to_domain(&verified.block_hash_wire(row_idx)?);
-        }
-        let expected_offset = self
-            .header
-            .row_index_offset
-            .checked_add((row_idx as u64) * ROW_INDEX_ENTRY_LEN as u64)
-            .ok_or_else(|| {
-                SettledSupplementSegmentError::InvalidFormat("row index offset overflow".to_owned())
-            })?;
-        let local_start = expected_offset
-            .checked_sub(slice.base_offset)
-            .and_then(|delta| usize::try_from(delta).ok())
-            .ok_or_else(|| {
-                SettledSupplementSegmentError::InvalidFormat(
-                    "supplement row slice does not cover block hash".to_owned(),
-                )
-            })?;
-        let bytes = slice
-            .bytes
-            .get(local_start..local_start + 32)
-            .ok_or_else(|| {
-                SettledSupplementSegmentError::InvalidFormat(
-                    "short supplement block hash slice".to_owned(),
-                )
-            })?;
-        let wire: &[u8; 32] = bytes.try_into().map_err(|_| {
-            SettledSupplementSegmentError::InvalidFormat("short supplement hash bytes".to_owned())
-        })?;
-        block_hash_wire_to_domain(wire)
+        self.inner
+            .decode_block_hash_from_slice(height, slice)
+            .map_err(Into::into)
     }
 
-    /// Authenticates raw `80`-byte row index bytes against full `64`-row page
-    /// digests when `!kernel_verified`.
+    /// Authenticates raw `80`-byte row index bytes against `64`-row page digests.
     ///
     /// # Errors
     ///
-    /// Returns [`SettledSupplementSegmentError::InvalidFormat`] on misaligned
-    /// slices or [`SettledSupplementSegmentError::PayloadIntegrity`] on page
-    /// digest mismatch, latching sticky invalid state on that page's rows.
+    /// Returns [`SettledSupplementSegmentError`] on alignment or digest failure.
     pub fn authenticate_row_index_slice<'a>(
         &self,
         slice: SupplementRowIndexSlice<'a>,
     ) -> Result<VerifiedSupplementRowIndexSlice<'a>, SettledSupplementSegmentError> {
-        let rel = slice
-            .base_offset
-            .checked_sub(self.header.row_index_offset)
-            .ok_or_else(|| {
-                SettledSupplementSegmentError::InvalidFormat(
-                    "supplement row index slice begins before row_index_offset".to_owned(),
-                )
-            })?;
-        if !rel.is_multiple_of(ROW_INDEX_ENTRY_LEN as u64)
-            || !slice.bytes.len().is_multiple_of(ROW_INDEX_ENTRY_LEN)
-        {
-            return Err(SettledSupplementSegmentError::InvalidFormat(
-                "supplement row index slice is not aligned to 80-byte entries".to_owned(),
-            ));
-        }
-        let start_row = usize::try_from(rel / ROW_INDEX_ENTRY_LEN as u64).map_err(|_| {
-            SettledSupplementSegmentError::InvalidFormat("row offset exceeds usize".to_owned())
-        })?;
-        let row_count = slice.bytes.len() / ROW_INDEX_ENTRY_LEN;
-        let end_row = start_row.checked_add(row_count).ok_or_else(|| {
-            SettledSupplementSegmentError::InvalidFormat("row end index exceeds usize".to_owned())
-        })?;
-        if end_row > self.rows.len() {
-            return Err(SettledSupplementSegmentError::InvalidFormat(
-                "supplement row index slice extends past block_count".to_owned(),
-            ));
-        }
-        if let Some(digests) = &self.row_index_page_digests {
-            self.verify_portable_row_pages(start_row, end_row, slice.bytes, digests)?;
-        }
-        Ok(VerifiedSupplementRowIndexSlice {
-            base_row: start_row,
-            bytes: slice.bytes,
-        })
+        self.inner
+            .authenticate_row_index_slice(slice)
+            .map_err(Into::into)
     }
 
-    fn verify_portable_row_pages(
-        &self,
-        start_row: usize,
-        end_row: usize,
-        raw_slice: &[u8],
-        digests: &[[u8; 32]],
-    ) -> Result<(), SettledSupplementSegmentError> {
-        if start_row == end_row {
-            return Ok(());
-        }
-        if !start_row.is_multiple_of(INDEX_PAGE_ROWS)
-            || (end_row != self.rows.len() && !end_row.is_multiple_of(INDEX_PAGE_ROWS))
-        {
-            return Err(SettledSupplementSegmentError::InvalidFormat(
-                "portable supplement row index slice must cover full 64-row pages".to_owned(),
-            ));
-        }
-        let first_page = start_row / INDEX_PAGE_ROWS;
-        for (page_offset, page_bytes) in raw_slice
-            .chunks(INDEX_PAGE_ROWS * ROW_INDEX_ENTRY_LEN)
-            .enumerate()
-        {
-            let page_idx = first_page + page_offset;
-            let computed: [u8; 32] = Sha256::digest(page_bytes).into();
-            if computed != digests[page_idx] {
-                let bad_start = page_idx * INDEX_PAGE_ROWS;
-                let bad_end = (bad_start + INDEX_PAGE_ROWS).min(self.rows.len());
-                for idx in bad_start..bad_end {
-                    self.rows[idx].mark_invalid();
-                }
-                return Err(SettledSupplementSegmentError::PayloadIntegrity(format!(
-                    "portable supplement row index page {page_idx} SHA-256 mismatch"
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    /// Plans sans-I/O fetches (one coalesced `row_index_range` plus touched
-    /// `16`-block compressed chunks) across `[start_height, end_height]`.
+    /// Plans sans-I/O chunk and row reads across `[start_height, end_height]`.
     ///
     /// # Errors
     ///
@@ -545,344 +181,43 @@ impl SettledSupplementSegmentIndex {
         start_height: BlockHeight,
         end_height: BlockHeight,
     ) -> Result<SupplementRangePlan, SettledSupplementSegmentError> {
-        let (first_row, last_row) = self.row_range_for(start_height, end_height)?;
-        let chunks = self.build_chunk_steps(first_row, last_row)?;
-        let row_index_range = self.row_index_range_for(first_row, last_row)?;
-        Ok(SupplementRangePlan {
-            row_index_range,
-            first_row,
-            last_row,
-            chunks,
-        })
+        self.inner
+            .plan_block_range(start_height, end_height)
+            .map_err(Into::into)
     }
 
-    /// Plans sans-I/O fetches for wire splicing across `[start_height, end_height]`,
-    /// omitting chunk fetches where no block carries needed Tag-1 entries.
+    /// Plans sans-I/O fetches for wire splicing across `[start_height, end_height]`.
     ///
     /// # Errors
     ///
-    /// Returns [`SettledSupplementSegmentError`] on out-of-range heights, sticky
-    /// invalid state, or wide fees unrepresentable on `CompactTx` wire frames.
+    /// Returns [`SettledSupplementSegmentError`] on height bounds, invalid
+    /// state, or wide fees.
     pub fn plan_splice_range(
         &self,
         start_height: BlockHeight,
         end_height: BlockHeight,
         selection: CompactBlockSpliceSelection,
     ) -> Result<SupplementSplicePlan, SettledSupplementSegmentError> {
-        let (first_row, last_row) = self.row_range_for(start_height, end_height)?;
-        for row_idx in first_row..=last_row {
-            self.ensure_row_not_invalid(row_idx)?;
-            if self.rows[row_idx].has_wide_fee() {
-                return Err(SettledSupplementSegmentError::PayloadIntegrity(
-                    "supplement compact transaction fee exceeds u32".to_owned(),
-                ));
-            }
-        }
-        let raw_steps = self.build_chunk_steps(first_row, last_row)?;
-        let chunks = raw_steps
-            .into_iter()
-            .map(|decode_step| {
-                let needs_chunk = decode_step
-                    .row_range
-                    .clone()
-                    .any(|idx| splice_needs_tag1(selection, &self.rows[idx]));
-                SupplementSpliceChunkStep {
-                    decode_step,
-                    needs_chunk,
-                }
-            })
-            .collect();
-        let row_index_range = self.row_index_range_for(first_row, last_row)?;
-        Ok(SupplementSplicePlan {
-            row_index_range,
-            first_row,
-            last_row,
-            chunks,
-        })
+        self.inner
+            .plan_splice_range(start_height, end_height, selection)
+            .map_err(Into::into)
     }
 
-    /// Verifies and decodes one sans-I/O [`SupplementChunkReadStep`] from a
-    /// fetched compressed chunk buffer and authenticated `verified_rows` slice.
+    /// Verifies and decodes one [`SupplementChunkReadStep`] from compressed bytes.
     ///
     /// # Errors
     ///
-    /// Returns [`SettledSupplementSegmentError`] on buffer size mismatch,
-    /// index/chunk/payload SHA-256 mismatch, Zstd decompression error, or
-    /// malformed tagged sections, latching sticky `VALIDATION_INVALID`.
+    /// Returns [`SettledSupplementSegmentError`] on digest, compression, or
+    /// decoding failure.
     pub fn verify_and_decode_chunk(
         &self,
         step: &SupplementChunkReadStep,
         compressed_chunk_bytes: &[u8],
         verified_rows: VerifiedSupplementRowIndexSlice<'_>,
     ) -> Result<Vec<BlockSupplementRecord>, SettledSupplementSegmentError> {
-        let chunk_bytes =
-            self.verify_and_decompress_chunk(step.chunk_idx, compressed_chunk_bytes)?;
-        self.decode_chunk_rows(step, &chunk_bytes, verified_rows)
-    }
-
-    fn decode_chunk_rows(
-        &self,
-        step: &SupplementChunkReadStep,
-        chunk_bytes: &[u8],
-        verified_rows: VerifiedSupplementRowIndexSlice<'_>,
-    ) -> Result<Vec<BlockSupplementRecord>, SettledSupplementSegmentError> {
-        for row_idx in step.row_range() {
-            self.ensure_row_not_invalid(row_idx)?;
-        }
-        let mut out = Vec::with_capacity(step.row_range.len());
-        for row_idx in step.row_range() {
-            out.push(self.decode_verified_row_from_chunk(row_idx, chunk_bytes, verified_rows)?);
-        }
-        Ok(out)
-    }
-
-    fn verify_and_decompress_chunk(
-        &self,
-        chunk_idx: usize,
-        compressed_chunk_bytes: &[u8],
-    ) -> Result<Vec<u8>, SettledSupplementSegmentError> {
-        let chunk = self.chunks.get(chunk_idx).ok_or_else(|| {
-            SettledSupplementSegmentError::InvalidFormat("chunk index out of bounds".to_owned())
-        })?;
-        if chunk.validation_state.load(Ordering::Acquire) == VALIDATION_INVALID {
-            return Err(SettledSupplementSegmentError::PayloadIntegrity(
-                "supplement chunk failed prior verification".to_owned(),
-            ));
-        }
-        let expected_len = usize::try_from(chunk.compressed_len).map_err(|_| {
-            chunk.mark_invalid();
-            SettledSupplementSegmentError::InvalidFormat(
-                "compressed chunk exceeds usize".to_owned(),
-            )
-        })?;
-        if compressed_chunk_bytes.len() != expected_len {
-            chunk.mark_invalid();
-            return Err(SettledSupplementSegmentError::InvalidFormat(
-                "fetched compressed chunk length disagrees with index".to_owned(),
-            ));
-        }
-        let actual_sha: [u8; 32] = Sha256::digest(compressed_chunk_bytes).into();
-        if actual_sha != chunk.chunk_sha256 {
-            chunk.mark_invalid();
-            return Err(SettledSupplementSegmentError::PayloadIntegrity(format!(
-                "supplement chunk {chunk_idx} SHA-256 digest mismatch"
-            )));
-        }
-        let uncompressed_len = usize::try_from(chunk.uncompressed_len).map_err(|_| {
-            chunk.mark_invalid();
-            SettledSupplementSegmentError::InvalidFormat(
-                "uncompressed chunk exceeds usize".to_owned(),
-            )
-        })?;
-        let decoded = match self.codec {
-            SupplementCompressionCodec::None => compressed_chunk_bytes.to_vec(),
-            SupplementCompressionCodec::Zstd => {
-                decompress_exact_chunk(chunk_idx, chunk, compressed_chunk_bytes, uncompressed_len)?
-            }
-        };
-        chunk.mark_valid();
-        Ok(decoded)
-    }
-
-    fn decode_verified_row_from_chunk(
-        &self,
-        row_idx: usize,
-        chunk_bytes: &[u8],
-        verified_rows: VerifiedSupplementRowIndexSlice<'_>,
-    ) -> Result<BlockSupplementRecord, SettledSupplementSegmentError> {
-        let row = &self.rows[row_idx];
-        let entry = verified_rows
-            .entry(row_idx)
-            .inspect_err(|_| row.mark_invalid())?;
-        let start = usize::try_from(entry.chunk_rel_offset).map_err(|_| {
-            row.mark_invalid();
-            SettledSupplementSegmentError::InvalidFormat("row offset exceeds usize".to_owned())
-        })?;
-        let len = usize::try_from(entry.uncompressed_len).map_err(|_| {
-            row.mark_invalid();
-            SettledSupplementSegmentError::InvalidFormat("row length exceeds usize".to_owned())
-        })?;
-        let end = start.checked_add(len).ok_or_else(|| {
-            row.mark_invalid();
-            SettledSupplementSegmentError::InvalidFormat("row span overflow".to_owned())
-        })?;
-        let raw_row = chunk_bytes.get(start..end).ok_or_else(|| {
-            row.mark_invalid();
-            SettledSupplementSegmentError::PayloadIntegrity(
-                "row span extends past decompressed chunk bounds".to_owned(),
-            )
-        })?;
-        let actual_sha: [u8; 32] = Sha256::digest(raw_row).into();
-        if actual_sha != entry.payload_sha256 {
-            row.mark_invalid();
-            return Err(SettledSupplementSegmentError::PayloadIntegrity(format!(
-                "supplement block row {row_idx} payload SHA-256 mismatch"
-            )));
-        }
-        let envelope = expected_envelope_from_slice(&self.header, row_idx, &entry, verified_rows)
-            .inspect_err(|_| row.mark_invalid())?;
-        match decode_block_record(raw_row, envelope, row.row_flags()) {
-            Ok(record) => {
-                row.mark_valid();
-                Ok(record)
-            }
-            Err(err) => {
-                row.mark_invalid();
-                Err(err)
-            }
-        }
-    }
-
-    fn build_chunk_steps(
-        &self,
-        first_row: usize,
-        last_row: usize,
-    ) -> Result<Vec<SupplementChunkReadStep>, SettledSupplementSegmentError> {
-        let chunk_span = usize::from(self.header.chunk_blocks);
-        let first_chunk = first_row / chunk_span;
-        let last_chunk = last_row / chunk_span;
-        let mut steps = Vec::with_capacity(last_chunk - first_chunk + 1);
-        for chunk_idx in first_chunk..=last_chunk {
-            let chunk_row_start = (chunk_idx * chunk_span).max(first_row);
-            let chunk_row_end = ((chunk_idx + 1) * chunk_span - 1).min(last_row);
-            for row_idx in chunk_row_start..=chunk_row_end {
-                self.ensure_row_not_invalid(row_idx)?;
-            }
-            let chunk = &self.chunks[chunk_idx];
-            let abs_offset = self
-                .header
-                .data_offset
-                .checked_add(chunk.data_rel_offset)
-                .ok_or_else(|| {
-                    SettledSupplementSegmentError::InvalidFormat(
-                        "chunk file offset overflow".to_owned(),
-                    )
-                })?;
-            let compressed_len = usize::try_from(chunk.compressed_len).map_err(|_| {
-                SettledSupplementSegmentError::InvalidFormat(
-                    "compressed chunk exceeds usize".to_owned(),
-                )
-            })?;
-            let uncompressed_len = usize::try_from(chunk.uncompressed_len).map_err(|_| {
-                SettledSupplementSegmentError::InvalidFormat(
-                    "uncompressed chunk exceeds usize".to_owned(),
-                )
-            })?;
-            steps.push(SupplementChunkReadStep {
-                chunk_idx,
-                row_range: chunk_row_start..chunk_row_end + 1,
-                compressed_range: ByteRange::new(abs_offset, compressed_len),
-                uncompressed_len,
-            });
-        }
-        Ok(steps)
-    }
-
-    fn row_index_range_for(
-        &self,
-        first_row: usize,
-        last_row: usize,
-    ) -> Result<ByteRange, SettledSupplementSegmentError> {
-        let needed_start = first_row.saturating_sub(1);
-        let needed_end = last_row + 1;
-        if !self.kernel_verified {
-            let (_start, range) = self.aligned_page_range_for_rows(needed_start, needed_end)?;
-            return Ok(range);
-        }
-        self.exact_row_index_range(needed_start, needed_end)
-    }
-
-    fn aligned_page_range_for_rows(
-        &self,
-        start_row: usize,
-        end_row_excl: usize,
-    ) -> Result<(usize, ByteRange), SettledSupplementSegmentError> {
-        let aligned_start = (start_row / INDEX_PAGE_ROWS) * INDEX_PAGE_ROWS;
-        let aligned_end = end_row_excl
-            .div_ceil(INDEX_PAGE_ROWS)
-            .saturating_mul(INDEX_PAGE_ROWS)
-            .min(self.rows.len());
-        let range = self.exact_row_index_range(aligned_start, aligned_end)?;
-        Ok((aligned_start, range))
-    }
-
-    fn exact_row_index_range(
-        &self,
-        start_row: usize,
-        end_row_excl: usize,
-    ) -> Result<ByteRange, SettledSupplementSegmentError> {
-        let offset = self
-            .header
-            .row_index_offset
-            .checked_add((start_row as u64) * ROW_INDEX_ENTRY_LEN as u64)
-            .ok_or_else(|| {
-                SettledSupplementSegmentError::InvalidFormat("row index offset overflow".to_owned())
-            })?;
-        let byte_len = end_row_excl
-            .checked_sub(start_row)
-            .and_then(|rows| rows.checked_mul(ROW_INDEX_ENTRY_LEN))
-            .ok_or_else(|| {
-                SettledSupplementSegmentError::InvalidFormat(
-                    "row index slice length overflow".to_owned(),
-                )
-            })?;
-        Ok(ByteRange::new(offset, byte_len))
-    }
-
-    fn row_index_for(&self, height: BlockHeight) -> Result<usize, SettledSupplementSegmentError> {
-        if height < self.identity.start_height || height > self.identity.end_block.height {
-            return Err(SettledSupplementSegmentError::HeightOutOfRange {
-                height,
-                start: self.identity.start_height,
-                end: self.identity.end_block.height,
-            });
-        }
-        usize::try_from(height.value() - self.identity.start_height.value()).map_err(|_| {
-            SettledSupplementSegmentError::InvalidFormat("row index exceeds usize".to_owned())
-        })
-    }
-
-    fn row_range_for(
-        &self,
-        start_height: BlockHeight,
-        end_height: BlockHeight,
-    ) -> Result<(usize, usize), SettledSupplementSegmentError> {
-        if end_height < start_height {
-            return Err(SettledSupplementSegmentError::HeightOutOfRange {
-                height: end_height,
-                start: start_height,
-                end: self.identity.end_block.height,
-            });
-        }
-        Ok((
-            self.row_index_for(start_height)?,
-            self.row_index_for(end_height)?,
-        ))
-    }
-
-    fn chunk_index_for_row(&self, row_idx: usize) -> Result<usize, SettledSupplementSegmentError> {
-        let chunk_idx = row_idx / usize::from(self.header.chunk_blocks);
-        if chunk_idx >= self.chunks.len() {
-            return Err(SettledSupplementSegmentError::InvalidFormat(
-                "row maps past chunk index end".to_owned(),
-            ));
-        }
-        Ok(chunk_idx)
-    }
-
-    fn ensure_row_not_invalid(&self, row_idx: usize) -> Result<(), SettledSupplementSegmentError> {
-        let chunk_idx = self.chunk_index_for_row(row_idx)?;
-        if self.chunks[chunk_idx]
-            .validation_state
-            .load(Ordering::Acquire)
-            == VALIDATION_INVALID
-            || self.rows[row_idx].validation_state() == VALIDATION_INVALID
-        {
-            return Err(SettledSupplementSegmentError::PayloadIntegrity(
-                "supplement block chunk or row failed prior verification".to_owned(),
-            ));
-        }
-        Ok(())
+        self.inner
+            .verify_and_decode_chunk(step, compressed_chunk_bytes, verified_rows)
+            .map_err(Into::into)
     }
 }
 
@@ -899,7 +234,6 @@ static CHUNK_CACHE: Mutex<ChunkCache> = Mutex::new(ChunkCache {
 });
 
 struct CachedChunk {
-    // Separate opens must authenticate their own source even if their pins match.
     reader_id: Arc<()>,
     chunk_idx: usize,
     bytes: Arc<Vec<u8>>,
@@ -1028,13 +362,7 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
     }
 
     pub(crate) fn index_heap_bytes(&self) -> usize {
-        std::mem::size_of_val(self.index.rows.as_ref())
-            + std::mem::size_of_val(self.index.chunks.as_ref())
-            + self
-                .index
-                .row_index_page_digests
-                .as_deref()
-                .map_or(0, std::mem::size_of_val)
+        self.index.heap_metadata_bytes()
     }
 
     fn admit_with_verity(
@@ -1044,15 +372,16 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
         kernel_verified: bool,
     ) -> Result<Self, SettledSupplementSegmentError> {
         let total_len = source.total_len()?;
-        let min_len = u64::try_from(HEADER_LEN + TRAILER_LEN).map_err(|_| {
-            SettledSupplementSegmentError::InvalidFormat("header size overflow".to_owned())
-        })?;
+        let min_len =
+            u64::try_from(SUPPLEMENT_HEADER_LEN + SUPPLEMENT_TRAILER_LEN).map_err(|_| {
+                SettledSupplementSegmentError::InvalidFormat("header size overflow".to_owned())
+            })?;
         if total_len < min_len {
             return Err(SettledSupplementSegmentError::InvalidFormat(
                 "supplement segment file truncated before header/trailer".to_owned(),
             ));
         }
-        let mut header_bytes = [0_u8; HEADER_LEN];
+        let mut header_bytes = [0_u8; SUPPLEMENT_HEADER_LEN];
         source.read_exact_at(0, &mut header_bytes)?;
         let header = SupplementSegmentHeader::decode(&header_bytes, expected, total_len)?;
         let idx_range = header.indexes_and_trailer_range()?;
@@ -1085,10 +414,10 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
     /// digest mismatch, latching sticky `VALIDATION_INVALID` on affected chunks.
     pub fn verify_full_payload(&self) -> Result<(), SettledSupplementSegmentError> {
         let total_len = self.source.total_len()?;
-        let mut header_bytes = [0_u8; HEADER_LEN];
+        let mut header_bytes = [0_u8; SUPPLEMENT_HEADER_LEN];
         self.source.read_exact_at(0, &mut header_bytes)?;
         let header =
-            SupplementSegmentHeader::decode(&header_bytes, &self.index.identity, total_len)?;
+            SupplementSegmentHeader::decode(&header_bytes, self.index.identity(), total_len)?;
         let idx_range = header.indexes_and_trailer_range()?;
         let indexes_and_trailer = self.source.read_vec_at(idx_range.offset, idx_range.len)?;
         self.verify_full_payload_with_raw(&header_bytes, &indexes_and_trailer)
@@ -1100,19 +429,20 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
 
     fn verify_full_payload_with_raw(
         &self,
-        header_bytes: &[u8; HEADER_LEN],
+        header_bytes: &[u8; SUPPLEMENT_HEADER_LEN],
         indexes_and_trailer: &[u8],
     ) -> Result<(), SettledSupplementSegmentError> {
-        let chunk_bytes_len = self.index.chunks.len() * CHUNK_INDEX_ENTRY_LEN;
-        let row_bytes_len = self.index.rows.len() * ROW_INDEX_ENTRY_LEN;
-        if indexes_and_trailer.len() != chunk_bytes_len + row_bytes_len + TRAILER_LEN {
+        let chunk_bytes_len = self.index.chunk_count() * SUPPLEMENT_CHUNK_INDEX_ENTRY_LEN;
+        let row_bytes_len = self.index.block_count() * SUPPLEMENT_ROW_INDEX_ENTRY_LEN;
+        if indexes_and_trailer.len() != chunk_bytes_len + row_bytes_len + SUPPLEMENT_TRAILER_LEN {
             return Err(SettledSupplementSegmentError::InvalidFormat(
                 "supplement indexes and trailer length disagrees with header".to_owned(),
             ));
         }
         let (raw_chunks, rest) = indexes_and_trailer.split_at(chunk_bytes_len);
         let (raw_rows, trailer) = rest.split_at(row_bytes_len);
-        if trailer != self.index.identity.sha256 {
+        let expected_id = self.index.identity();
+        if trailer != expected_id.sha256 {
             return Err(SettledSupplementSegmentError::PayloadIntegrity(
                 "supplement segment SHA-256 trailer disagrees with pinned identity".to_owned(),
             ));
@@ -1122,21 +452,21 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
             raw_chunks,
             raw_rows,
             trailer,
-            &self.index.identity.index_sha256,
+            &expected_id.index_sha256,
         )?;
 
         let mut body_hasher = Sha256::new();
         body_hasher.update(*header_bytes);
         verify_all_compressed_chunks(
             &self.source,
-            &self.index,
+            self.index.as_portable(),
             &mut body_hasher,
             self.one_pass_drop_behind(),
         )?;
         body_hasher.update(raw_chunks);
         body_hasher.update(raw_rows);
         let computed: [u8; 32] = body_hasher.finalize().into();
-        if computed != trailer || computed != self.index.identity.sha256 {
+        if computed != trailer || computed != expected_id.sha256 {
             return Err(SettledSupplementSegmentError::PayloadIntegrity(
                 "supplement segment SHA-256 trailer or pinned digest mismatch".to_owned(),
             ));
@@ -1159,19 +489,19 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
     /// Returns the compression codec declared in the admitted segment header.
     #[must_use]
     pub const fn codec(&self) -> SupplementCompressionCodec {
-        self.index.codec()
+        self.index.inner.codec()
     }
 
     /// Returns the number of contiguous blocks grouped per chunk frame.
     #[must_use]
     pub const fn chunk_blocks(&self) -> u16 {
-        self.index.chunk_blocks()
+        self.index.inner.chunk_blocks()
     }
 
     /// Returns the number of contiguous blocks covered by this segment.
     #[must_use]
     pub const fn block_count(&self) -> usize {
-        self.index.block_count()
+        self.index.inner.block_count()
     }
 
     /// Returns `true` when kernel `fs-verity` verified a pinned measurement on open.
@@ -1193,7 +523,7 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
     /// Returns [`SettledSupplementSegmentError::PayloadIntegrity`] if the header
     /// hash is not a valid internal block hash.
     pub fn first_previous_block_hash(&self) -> Result<BlockHash, SettledSupplementSegmentError> {
-        block_hash_wire_to_domain(&self.index.header.first_prev_hash_wire)
+        self.index.first_previous_block_hash().map_err(Into::into)
     }
 
     /// Returns the authenticated block hash recorded in the row index for `height`.
@@ -1207,14 +537,16 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
         height: BlockHeight,
     ) -> Result<BlockHash, SettledSupplementSegmentError> {
         let row_idx = self.index.row_index_for(height)?;
-        let range = self.index.block_hash_byte_range(height)?;
+        let byte_range = self.index.block_hash_byte_range(height)?;
         let bytes = self
             .source
-            .read_vec_at(range.offset, range.len)
-            .inspect_err(|_| self.index.rows[row_idx].mark_invalid())?;
+            .read_vec_at(byte_range.offset, byte_range.len)
+            .inspect_err(|_| {
+                self.index.mark_row_range_invalid(row_idx..row_idx + 1);
+            })?;
         self.index.decode_block_hash_from_slice(
             height,
-            SupplementRowIndexSlice::new(range.offset, &bytes),
+            SupplementRowIndexSlice::new(byte_range.offset, &bytes),
         )
     }
 
@@ -1223,47 +555,40 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
     pub(crate) fn read_all_block_hashes(
         &self,
     ) -> Result<Vec<BlockHash>, SettledSupplementSegmentError> {
-        let row_count = self.index.rows.len();
+        let row_count = self.index.block_count();
         for row_idx in 0..row_count {
             self.index.ensure_row_not_invalid(row_idx)?;
         }
-        let byte_len = row_count.checked_mul(ROW_INDEX_ENTRY_LEN).ok_or_else(|| {
-            SettledSupplementSegmentError::InvalidFormat(
-                "supplement row index size overflow".to_owned(),
-            )
-        })?;
+        let byte_len = row_count
+            .checked_mul(SUPPLEMENT_ROW_INDEX_ENTRY_LEN)
+            .ok_or_else(|| {
+                SettledSupplementSegmentError::InvalidFormat(
+                    "supplement row index size overflow".to_owned(),
+                )
+            })?;
         let raw_rows = self
             .source
-            .read_vec_at(self.index.header.row_index_offset, byte_len)
+            .read_vec_at(self.index.header().row_index_offset(), byte_len)
             .inspect_err(|_| {
-                if let Some(last_row) = row_count.checked_sub(1) {
-                    mark_row_range_invalid(&self.index, 0, last_row);
-                }
+                self.index.mark_row_range_invalid(0..row_count);
             })?;
         let verified = self
             .index
             .authenticate_row_index_slice(SupplementRowIndexSlice::new(
-                self.index.header.row_index_offset,
+                self.index.header().row_index_offset(),
                 &raw_rows,
             ))?;
         let mut hashes = Vec::with_capacity(row_count);
         for row_idx in 0..row_count {
             let wire = verified.block_hash_wire(row_idx).inspect_err(|_| {
-                self.index.rows[row_idx].mark_invalid();
+                self.index.mark_row_range_invalid(row_idx..row_idx + 1);
             })?;
             let hash = block_hash_wire_to_domain(&wire).inspect_err(|_| {
-                self.index.rows[row_idx].mark_invalid();
+                self.index.mark_row_range_invalid(row_idx..row_idx + 1);
             })?;
             hashes.push(hash);
         }
         Ok(hashes)
-    }
-
-    #[cfg(test)]
-    pub(super) fn chunk_validation_state(&self, chunk_idx: usize) -> u8 {
-        self.index.chunks[chunk_idx]
-            .validation_state
-            .load(Ordering::Acquire)
     }
 
     #[cfg(test)]
@@ -1273,7 +598,18 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
     ) -> Result<bool, SettledSupplementSegmentError> {
         let row_idx = self.index.row_index_for(height)?;
         let chunk_idx = self.index.chunk_index_for_row(row_idx)?;
-        Ok(self.chunk_validation_state(chunk_idx) == super::format::VALIDATION_UNVALIDATED)
+        let state = self
+            .index
+            .chunk(chunk_idx)
+            .map(|descriptor| descriptor.validation_state);
+        Ok(state == Some(SUPPLEMENT_VALIDATION_UNVALIDATED))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn chunk_validation_state(&self, chunk_idx: usize) -> u8 {
+        self.index
+            .chunk(chunk_idx)
+            .map_or(u8::MAX, |descriptor| descriptor.validation_state)
     }
 
     /// Returns `true` if `height` carries Tag-1 transparent supplement transactions.
@@ -1288,7 +624,7 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
     ) -> Result<bool, SettledSupplementSegmentError> {
         let row_idx = self.index.row_index_for(height)?;
         self.index.ensure_row_not_invalid(row_idx)?;
-        Ok(self.index.rows[row_idx].has_transparent())
+        Ok(self.index.as_portable().has_transparent_at(row_idx))
     }
 
     /// Returns `true` if `height` records any transaction fee exceeding `u32::MAX`.
@@ -1303,7 +639,7 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
     ) -> Result<bool, SettledSupplementSegmentError> {
         let row_idx = self.index.row_index_for(height)?;
         self.index.ensure_row_not_invalid(row_idx)?;
-        Ok(self.index.rows[row_idx].has_wide_fee())
+        Ok(self.index.as_portable().has_wide_fee_at(row_idx))
     }
 
     /// Reads and verifies the full decoded supplement record for `height`.
@@ -1338,10 +674,6 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
         self.read_range_checked(start_height, end_height, None, None)
     }
 
-    /// Reads supplements whose authenticated envelopes match the given contiguous headers.
-    ///
-    /// Canonical replay reads each settled block once, so a multi-block read
-    /// releases the pages it consumed under the constrained policy.
     pub(crate) fn read_range_for_headers(
         &self,
         headers: &[BlockHeaderArtifact],
@@ -1369,7 +701,7 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
             .source
             .read_vec_at(row_range.offset, row_range.len)
             .inspect_err(|_| {
-                mark_row_range_invalid(&self.index, plan.first_row(), plan.last_row());
+                mark_row_and_chunk_range_invalid(&self.index, plan.first_row(), plan.last_row());
             })?;
         let verified_rows =
             self.index
@@ -1380,13 +712,9 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
         if let Some(headers) = headers {
             for (offset, header) in headers.iter().enumerate() {
                 let row_idx = plan.first_row() + offset;
-                let entry = verified_rows.entry(row_idx)?;
-                let envelope = expected_envelope_from_slice(
-                    &self.index.header,
-                    row_idx,
-                    &entry,
-                    verified_rows,
-                )?;
+                let envelope = self
+                    .index
+                    .expected_envelope_from_slice(row_idx, verified_rows)?;
                 verify_header_identity(envelope, header)?;
             }
         }
@@ -1406,16 +734,32 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
         let chunk_idx = step.chunk_idx();
         let cached = CHUNK_CACHE.lock().get(&self.cache_id, chunk_idx);
         if let Some(bytes) = cached {
-            return self.index.decode_chunk_rows(step, &bytes, verified_rows);
+            return self
+                .index
+                .decode_chunk_rows(step, &bytes, verified_rows)
+                .map_err(Into::into);
         }
         let range = step.compressed_range();
         let compressed = self
             .source
             .read_vec_at(range.offset, range.len)
-            .inspect_err(|_| self.index.chunks[chunk_idx].mark_invalid())?;
-        let bytes = self
-            .index
-            .verify_and_decompress_chunk(chunk_idx, &compressed)?;
+            .inspect_err(|_| self.index.mark_chunk_invalid(chunk_idx))?;
+        let uncompressed_len = self.index.verify_compressed_chunk(chunk_idx, &compressed)?;
+        #[allow(
+            clippy::wildcard_enum_match_arm,
+            reason = "SupplementCompressionCodec is #[non_exhaustive] across crate boundaries."
+        )]
+        let bytes = match self.index.codec() {
+            SupplementCompressionCodec::None => compressed,
+            SupplementCompressionCodec::Zstd => decompress_exact_chunk_with_tl(
+                chunk_idx,
+                self.index.as_portable(),
+                &compressed,
+                uncompressed_len,
+            )?,
+            other => return Err(SettledSupplementSegmentError::InvalidCodecId(other.id())),
+        };
+        self.index.mark_chunk_valid(chunk_idx);
         let records = self.index.decode_chunk_rows(step, &bytes, verified_rows)?;
         CHUNK_CACHE.lock().insert(CachedChunk {
             reader_id: Arc::clone(&self.cache_id),
@@ -1476,7 +820,7 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
             .source
             .read_vec_at(row_range.offset, row_range.len)
             .inspect_err(|_| {
-                mark_row_range_invalid(&self.index, plan.first_row(), plan.last_row());
+                mark_row_and_chunk_range_invalid(&self.index, plan.first_row(), plan.last_row());
             })
             .map_err(SettledSupplementSegmentError::Io)?;
         let verified_rows =
@@ -1485,7 +829,6 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
                     row_range.offset,
                     &raw_row_index,
                 ))?;
-        // The row index stays cached: every reader opening this segment reads it again.
         let mut drop_behind = self.one_pass_drop_behind();
         for step in plan.chunks() {
             let records = self.read_chunk_rows(step, verified_rows, drop_behind.as_mut())?;
@@ -1598,10 +941,6 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
         Ok(encoded_blocks)
     }
 
-    /// Splices a contiguous slice of `ZSHRNG02` [`EncodedBlock`] entries in `request.order`,
-    /// reading `row_index_range` once and decompressing only chunks with needed Tag-1 entries.
-    ///
-    /// Returns `Ok(false)` if cooperative cancellation triggered before completion.
     pub(crate) fn splice_encoded_range_into(
         &self,
         request: SupplementSpliceRequest<'_>,
@@ -1638,7 +977,7 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
             .source
             .read_vec_at(row_range.offset, row_range.len)
             .inspect_err(|_| {
-                mark_row_range_invalid(&self.index, plan.first_row(), plan.last_row());
+                mark_row_and_chunk_range_invalid(&self.index, plan.first_row(), plan.last_row());
             })?;
         let verified_rows =
             self.index
@@ -1690,20 +1029,37 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
         } else {
             None
         };
-        splice_chunk_rows_ordered(
-            &self.index.header,
-            ctx.verified_rows,
-            decode_step.row_range(),
-            ctx.plan.first_row(),
-            &OrderedChunkInputs {
+        let header = self.index.as_portable().header();
+        let mut emit_failure: Option<SettledSupplementSegmentError> = None;
+        let mut mapped_emit = |block: EncodedBlock| {
+            if let Err(err) = (ctx.emit)(block) {
+                emit_failure = Some(err);
+                return Err(
+                    zinder_segments::SettledSupplementSegmentError::InvalidFormat(
+                        "supplement wire splice emission failed".to_owned(),
+                    ),
+                );
+            }
+            Ok(())
+        };
+        let splice_outcome = splice_chunk_rows_ordered(
+            SpliceChunkRowsParams {
+                header: &header,
+                verified_rows: ctx.verified_rows,
+                row_range: decode_step.row_range(),
+                first_row: ctx.plan.first_row(),
                 shielded_payloads: ctx.shielded_payloads,
                 decoded_chunk: decoded_chunk.as_deref(),
                 selection: ctx.selection,
                 order: ctx.order,
             },
             ctx.scratch,
-            ctx.emit,
-        )?;
+            &mut mapped_emit,
+        );
+        if let Some(err) = emit_failure {
+            return Err(err);
+        }
+        splice_outcome?;
         Ok(true)
     }
 
@@ -1749,7 +1105,7 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
             .source
             .read_vec_at(row_range.offset, row_range.len)
             .inspect_err(|_| {
-                mark_row_range_invalid(&self.index, plan.first_row(), plan.last_row());
+                mark_row_and_chunk_range_invalid(&self.index, plan.first_row(), plan.last_row());
             })?;
         let verified_rows =
             self.index
@@ -1773,9 +1129,9 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
                     || SettledSupplementSegmentError::InvalidFormat("height overflow".to_owned()),
                 )?);
             let row_idx = base_row + offset;
-            let entry = verified_rows.entry(row_idx)?;
-            let expected_envelope =
-                expected_envelope_from_slice(&self.index.header, row_idx, &entry, verified_rows)?;
+            let expected_envelope = self
+                .index
+                .expected_envelope_from_slice(row_idx, verified_rows)?;
             let reconstructed = reconstruct_compact_block_artifact(payload.as_ref(), record)?;
             verify_reconstructed_identity(expected_envelope, height, &reconstructed)?;
             artifacts.push(reconstructed);
@@ -1797,21 +1153,9 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
             .map(BlockHeight::new)
             .ok_or_else(|| SettledSupplementSegmentError::HeightOutOfRange {
                 height: BlockHeight::new(u32::MAX),
-                start: self.index.identity.start_height,
-                end: self.index.identity.end_block.height,
+                start: self.index.identity().start_height,
+                end: self.index.identity().end_block.height,
             })
-    }
-}
-
-fn mark_row_range_invalid(
-    index: &SettledSupplementSegmentIndex,
-    first_row: usize,
-    last_row: usize,
-) {
-    let chunk_span = usize::from(index.header.chunk_blocks);
-    for row_idx in first_row..=last_row {
-        index.rows[row_idx].mark_invalid();
-        index.chunks[row_idx / chunk_span].mark_invalid();
     }
 }
 
@@ -1835,256 +1179,21 @@ struct OrderedSpliceContext<'a, P> {
     emit: &'a mut dyn FnMut(EncodedBlock) -> Result<(), SettledSupplementSegmentError>,
 }
 
-struct OrderedChunkInputs<'a, P> {
-    shielded_payloads: &'a [P],
-    decoded_chunk: Option<&'a [BlockSupplementRecord]>,
-    selection: CompactBlockSpliceSelection,
-    order: HeightOrder,
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Internal chunk splice loops over header, authenticated row view, payloads, and optional chunk records."
-)]
-fn splice_chunk_rows_ordered<P: AsRef<[u8]>>(
-    header: &SupplementSegmentHeader,
-    verified_rows: VerifiedSupplementRowIndexSlice<'_>,
-    row_range: Range<usize>,
-    first_row: usize,
-    inputs: &OrderedChunkInputs<'_, P>,
-    scratch: &mut SpliceScratch,
-    emit: &mut dyn FnMut(EncodedBlock) -> Result<(), SettledSupplementSegmentError>,
-) -> Result<(), SettledSupplementSegmentError> {
-    let chunk_start_row = row_range.start;
-    let mut emit_row = |row_idx: usize| -> Result<(), SettledSupplementSegmentError> {
-        let local_idx = row_idx - chunk_start_row;
-        let slice_idx = row_idx - first_row;
-        let shielded_payload = inputs.shielded_payloads[slice_idx].as_ref();
-        let entry = verified_rows.entry(row_idx)?;
-        let expected_envelope = Some(expected_envelope_from_slice(
-            header,
-            row_idx,
-            &entry,
-            verified_rows,
-        )?);
-        let transparent = inputs
-            .decoded_chunk
-            .and_then(|records| records.get(local_idx))
-            .map_or(&[][..], |record| record.transparent_transactions.as_slice());
-        let mut frame = Vec::with_capacity(EncodedBlock::PREFIX_LEN + shielded_payload.len() + 64);
-        splice_compact_block_wire_into(
-            shielded_payload,
-            SpliceTarget {
-                transparent,
-                selection: inputs.selection,
-                expected_envelope,
-            },
-            &mut frame,
-            scratch,
-        )?;
-        emit(finish_encoded_frame(frame)?)
-    };
-    match inputs.order {
-        HeightOrder::Ascending => {
-            for row_idx in row_range {
-                emit_row(row_idx)?;
-            }
-        }
-        HeightOrder::Descending => {
-            for row_idx in row_range.rev() {
-                emit_row(row_idx)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn verify_index_digest(
-    header_bytes: &[u8; HEADER_LEN],
-    raw_chunks: &[u8],
-    raw_rows: &[u8],
-    trailer: &[u8],
-    expected_index_sha256: &[u8; 32],
-) -> Result<(), SettledSupplementSegmentError> {
-    let mut digest = Sha256::new();
-    digest.update(header_bytes);
-    digest.update(raw_chunks);
-    digest.update(raw_rows);
-    digest.update(trailer);
-    let computed: [u8; 32] = digest.finalize().into();
-    if &computed != expected_index_sha256 {
-        return Err(SettledSupplementSegmentError::PayloadIntegrity(
-            "supplement segment index SHA-256 disagrees with pinned identity".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
-fn compute_row_page_digests(raw_rows: &[u8]) -> Box<[[u8; 32]]> {
-    raw_rows
-        .chunks(INDEX_PAGE_ROWS * ROW_INDEX_ENTRY_LEN)
-        .map(|page| Sha256::digest(page).into())
-        .collect::<Vec<[u8; 32]>>()
-        .into_boxed_slice()
-}
-
-type DecodedTables = (Box<[IndexedChunk]>, Box<[CompactSupplementRow]>);
-
-fn decode_and_validate_tables(
-    header: &SupplementSegmentHeader,
-    codec: SupplementCompressionCodec,
-    raw_chunks: &[u8],
-    raw_rows: &[u8],
-) -> Result<DecodedTables, SettledSupplementSegmentError> {
-    let (chunk_entries, chunk_rem) = raw_chunks.as_chunks::<CHUNK_INDEX_ENTRY_LEN>();
-    let (row_entries, row_rem) = raw_rows.as_chunks::<ROW_INDEX_ENTRY_LEN>();
-    if !chunk_rem.is_empty() || !row_rem.is_empty() {
-        return Err(SettledSupplementSegmentError::InvalidFormat(
-            "supplement index alignment error".to_owned(),
-        ));
-    }
-    let mut chunks = Vec::with_capacity(chunk_entries.len());
-    for fixed in chunk_entries {
-        chunks.push(IndexedChunk::from_entry(&DecodedChunkIndexEntry::decode(
-            fixed,
-        )?));
-    }
-    let mut decoded_rows = Vec::with_capacity(row_entries.len());
-    let mut compact_rows = Vec::with_capacity(row_entries.len());
-    for fixed in row_entries {
-        let entry = DecodedRowIndexEntry::decode(fixed)?;
-        compact_rows.push(CompactSupplementRow::from_entry(&entry));
-        decoded_rows.push(entry);
-    }
-    validate_indices(header, codec, &chunks, &decoded_rows, None)?;
-    Ok((chunks.into_boxed_slice(), compact_rows.into_boxed_slice()))
-}
-
-fn verify_all_compressed_chunks<S: PositionalByteSource>(
-    source: &SegmentSource<S>,
+fn mark_row_and_chunk_range_invalid(
     index: &SettledSupplementSegmentIndex,
-    body_hasher: &mut Sha256,
-    mut drop_behind: Option<ScanDropBehind<'_, S>>,
-) -> Result<(), SettledSupplementSegmentError> {
-    let mut scratch = vec![0_u8; STAGING_CHUNK];
-    for (idx, chunk) in index.chunks.iter().enumerate() {
-        let abs_offset = index
-            .header
-            .data_offset
-            .checked_add(chunk.data_rel_offset)
-            .ok_or_else(|| {
-                chunk.mark_invalid();
-                SettledSupplementSegmentError::InvalidFormat(
-                    "chunk data offset overflow".to_owned(),
-                )
-            })?;
-        let mut chunk_hasher = Sha256::new();
-        hash_source_span_into(
-            source,
-            abs_offset,
-            u64::from(chunk.compressed_len),
-            &mut scratch,
-            &mut [body_hasher, &mut chunk_hasher],
-        )
-        .inspect_err(|_| chunk.mark_invalid())?;
-        let computed: [u8; 32] = chunk_hasher.finalize().into();
-        if computed != chunk.chunk_sha256 {
-            chunk.mark_invalid();
-            return Err(SettledSupplementSegmentError::PayloadIntegrity(format!(
-                "supplement chunk {idx} SHA-256 digest mismatch during admission"
-            )));
-        }
-        chunk.mark_valid();
-        if let Some(scan) = &mut drop_behind {
-            scan.consumed(ByteRange::new(abs_offset, chunk.compressed_len as usize));
-        }
+    first_row: usize,
+    last_row: usize,
+) {
+    let chunk_span = usize::from(index.chunk_blocks());
+    index.mark_row_range_invalid(first_row..last_row + 1);
+    for row_idx in first_row..=last_row {
+        index.mark_chunk_invalid(row_idx / chunk_span);
     }
-    Ok(())
 }
 
-fn expected_envelope_from_slice(
-    header: &SupplementSegmentHeader,
-    row_idx: usize,
-    entry: &DecodedRowIndexEntry,
-    verified_rows: VerifiedSupplementRowIndexSlice<'_>,
-) -> Result<BlockEnvelopeIdentity, SettledSupplementSegmentError> {
-    let offset_u32 = u32::try_from(row_idx).map_err(|_| {
-        SettledSupplementSegmentError::InvalidFormat("row index exceeds u32".to_owned())
-    })?;
-    let height_u32 = header.start_height.checked_add(offset_u32).ok_or_else(|| {
-        SettledSupplementSegmentError::InvalidFormat("row height overflow".to_owned())
-    })?;
-    let prev_hash_wire = if row_idx == 0 {
-        header.first_prev_hash_wire
-    } else {
-        verified_rows.block_hash_wire(row_idx - 1)?
-    };
-    Ok(BlockEnvelopeIdentity {
-        height: BlockHeight::new(height_u32),
-        block_hash_wire: entry.block_hash_wire,
-        prev_hash_wire,
-        block_time: entry.block_time,
-    })
-}
-
-fn verify_header_identity(
-    envelope: BlockEnvelopeIdentity,
-    header: &BlockHeaderArtifact,
-) -> Result<(), SettledSupplementSegmentError> {
-    if header.height != envelope.height
-        || header.block_hash != block_hash_wire_to_domain(&envelope.block_hash_wire)?
-        || header.parent_hash != block_hash_wire_to_domain(&envelope.prev_hash_wire)?
-        || header.block_time != i64::from(envelope.block_time)
-    {
-        return Err(SettledSupplementSegmentError::PayloadIntegrity(format!(
-            "block_header at height {} disagrees with ZSTSUP01 envelope",
-            header.height.value()
-        )));
-    }
-    Ok(())
-}
-
-fn verify_reconstructed_identity(
-    expected: BlockEnvelopeIdentity,
-    expected_height: BlockHeight,
-    reconstructed: &CompactBlockArtifact,
-) -> Result<(), SettledSupplementSegmentError> {
-    let expected_hash = block_hash_wire_to_domain(&expected.block_hash_wire)?;
-    let expected_prev_hash = block_hash_wire_to_domain(&expected.prev_hash_wire)?;
-    if expected.height != expected_height
-        || reconstructed.height() != expected.height
-        || reconstructed.block_hash() != expected_hash
-        || reconstructed.previous_block_hash() != expected_prev_hash
-        || reconstructed.time() != expected.block_time
-    {
-        return Err(SettledSupplementSegmentError::PayloadIntegrity(format!(
-            "shielded CompactBlock identity at height {} disagrees with ZSTSUP01 row index",
-            expected_height.value()
-        )));
-    }
-    Ok(())
-}
-
-fn splice_needs_tag1(
-    selection: CompactBlockSpliceSelection,
-    row_has_transparent: &CompactSupplementRow,
-) -> bool {
-    row_has_transparent.has_transparent()
-        && (selection.include_transparent || selection.retain_all_transactions)
-}
-
-fn finish_encoded_frame(frame: Vec<u8>) -> Result<EncodedBlock, SettledSupplementSegmentError> {
-    let alloc_len = frame.capacity();
-    EncodedBlock::from_length_prefixed_in(bytes::Bytes::from(frame), alloc_len).map_err(|_| {
-        SettledSupplementSegmentError::PayloadIntegrity(
-            "spliced CompactBlock failed gRPC framing".to_owned(),
-        )
-    })
-}
-
-fn decompress_exact_chunk(
+fn decompress_exact_chunk_with_tl(
     chunk_idx: usize,
-    chunk: &IndexedChunk,
+    index: &zinder_segments::SettledSupplementSegmentIndex,
     compressed: &[u8],
     uncompressed_len: usize,
 ) -> Result<Vec<u8>, SettledSupplementSegmentError> {
@@ -2101,13 +1210,13 @@ fn decompress_exact_chunk(
             decompressor.decompress_to_buffer(compressed, &mut decompressed)
         })
         .map_err(|err| {
-            chunk.mark_invalid();
+            index.mark_chunk_invalid(chunk_idx);
             SettledSupplementSegmentError::PayloadIntegrity(format!(
                 "supplement chunk {chunk_idx} zstd decompression failed: {err}"
             ))
         })?;
     if written != uncompressed_len {
-        chunk.mark_invalid();
+        index.mark_chunk_invalid(chunk_idx);
         return Err(SettledSupplementSegmentError::PayloadIntegrity(format!(
             "supplement chunk {chunk_idx} decompressed to {written} bytes instead of {uncompressed_len}"
         )));
@@ -2115,154 +1224,48 @@ fn decompress_exact_chunk(
     Ok(decompressed)
 }
 
-pub(super) fn validate_indices(
-    header: &SupplementSegmentHeader,
-    codec: SupplementCompressionCodec,
-    chunks: &[IndexedChunk],
-    rows: &[DecodedRowIndexEntry],
-    streamed: Option<&[[u8; 32]]>,
+fn verify_all_compressed_chunks<S: PositionalByteSource>(
+    source: &SegmentSource<S>,
+    index: &zinder_segments::SettledSupplementSegmentIndex,
+    body_hasher: &mut Sha256,
+    mut drop_behind: Option<ScanDropBehind<'_, S>>,
 ) -> Result<(), SettledSupplementSegmentError> {
-    let chunk_count = usize::try_from(header.chunk_count()?).map_err(|_| {
-        SettledSupplementSegmentError::InvalidFormat("chunk count exceeds usize".to_owned())
-    })?;
-    let row_count = usize::try_from(header.block_count).map_err(|_| {
-        SettledSupplementSegmentError::InvalidFormat("block count exceeds usize".to_owned())
-    })?;
-    if chunks.len() != chunk_count || rows.len() != row_count {
-        return Err(SettledSupplementSegmentError::InvalidFormat(
-            "supplement segment index cardinality disagrees with header".to_owned(),
-        ));
-    }
-    validate_chunk_entries(header, codec, chunks)?;
-    validate_row_entries(header, chunks, rows)?;
-    if let Some(digests) = streamed {
-        if digests.len() != chunks.len() {
-            return Err(SettledSupplementSegmentError::PayloadIntegrity(
-                "streamed chunk digest count disagrees with chunk index".to_owned(),
-            ));
-        }
-        for (idx, (chunk, computed)) in chunks.iter().zip(digests.iter()).enumerate() {
-            if *computed != chunk.chunk_sha256 {
-                chunk.mark_invalid();
-                return Err(SettledSupplementSegmentError::PayloadIntegrity(format!(
-                    "supplement chunk {idx} SHA-256 digest mismatch during admission"
-                )));
-            }
-            chunk.mark_valid();
-        }
-    }
-    Ok(())
-}
-
-fn validate_chunk_entries(
-    header: &SupplementSegmentHeader,
-    codec: SupplementCompressionCodec,
-    chunks: &[IndexedChunk],
-) -> Result<(), SettledSupplementSegmentError> {
-    let uncompressed_limit = max_chunk_bytes(header.chunk_blocks)?;
-    let compressed_limit = max_compressed_chunk_bytes(header.chunk_blocks, codec)?;
-    let total_data_len = header.data_len()?;
-    let mut expected_rel = 0_u64;
-    for (idx, chunk) in chunks.iter().enumerate() {
-        if chunk.compressed_len == 0 || chunk.compressed_len > compressed_limit {
-            return Err(SettledSupplementSegmentError::InvalidFormat(format!(
-                "supplement chunk {idx} compressed length {} violates bounds [1, {compressed_limit}]",
-                chunk.compressed_len
-            )));
-        }
-        if chunk.uncompressed_len == 0 || chunk.uncompressed_len > uncompressed_limit {
-            return Err(SettledSupplementSegmentError::InvalidFormat(format!(
-                "supplement chunk {idx} uncompressed length {} violates bounds [1, {uncompressed_limit}]",
-                chunk.uncompressed_len
-            )));
-        }
-        if codec == SupplementCompressionCodec::None
-            && chunk.compressed_len != chunk.uncompressed_len
-        {
-            return Err(SettledSupplementSegmentError::InvalidFormat(format!(
-                "uncompressed supplement chunk {idx} has mismatched lengths ({} vs {})",
-                chunk.compressed_len, chunk.uncompressed_len
-            )));
-        }
-        if chunk.data_rel_offset != expected_rel {
-            return Err(SettledSupplementSegmentError::InvalidFormat(format!(
-                "supplement chunk {idx} offset {} does not tile expected {expected_rel}",
-                chunk.data_rel_offset
-            )));
-        }
-        expected_rel = expected_rel
-            .checked_add(u64::from(chunk.compressed_len))
-            .ok_or_else(|| {
-                SettledSupplementSegmentError::InvalidFormat("chunk tiling overflow".to_owned())
-            })?;
-    }
-    if expected_rel != total_data_len {
-        return Err(SettledSupplementSegmentError::InvalidFormat(
-            "supplement chunk index does not cover entire data region".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
-fn validate_row_entries(
-    header: &SupplementSegmentHeader,
-    chunks: &[IndexedChunk],
-    rows: &[DecodedRowIndexEntry],
-) -> Result<(), SettledSupplementSegmentError> {
-    let chunk_span = usize::from(header.chunk_blocks);
-    for (chunk_idx, chunk) in chunks.iter().enumerate() {
-        let start = chunk_idx * chunk_span;
-        let end = (start + chunk_span).min(rows.len());
-        if start >= end {
+    let mut scratch = vec![0_u8; SUPPLEMENT_STAGING_CHUNK];
+    let data_offset = index.header().data_offset();
+    for idx in 0..index.chunk_count() {
+        let Some(chunk) = index.chunk(idx) else {
             return Err(SettledSupplementSegmentError::InvalidFormat(
-                "supplement chunk index covers zero blocks".to_owned(),
+                "missing supplement chunk descriptor".to_owned(),
             ));
-        }
-        let mut expected_chunk_rel = 0_u32;
-        for (offset, row) in rows[start..end].iter().enumerate() {
-            let offset_u32 = u32::try_from(start + offset).map_err(|_| {
-                SettledSupplementSegmentError::InvalidFormat("row index exceeds u32".to_owned())
+        };
+        let abs_offset = data_offset
+            .checked_add(chunk.data_rel_offset)
+            .ok_or_else(|| {
+                index.mark_chunk_invalid(idx);
+                SettledSupplementSegmentError::InvalidFormat(
+                    "chunk data offset overflow".to_owned(),
+                )
             })?;
-            let height_u32 = header.start_height.checked_add(offset_u32).ok_or_else(|| {
-                SettledSupplementSegmentError::InvalidFormat("row height overflow".to_owned())
-            })?;
-            let row_height = BlockHeight::new(height_u32);
-            let row_len = usize::try_from(row.uncompressed_len).map_err(|_| {
-                SettledSupplementSegmentError::InvalidFormat("row length exceeds usize".to_owned())
-            })?;
-            validate_block_payload_limit(row_height, row_len)?;
-            if row.uncompressed_len == 0 {
-                return Err(SettledSupplementSegmentError::InvalidFormat(format!(
-                    "supplement row at height {} is empty",
-                    row_height.value()
-                )));
-            }
-            if row.chunk_rel_offset != expected_chunk_rel {
-                return Err(SettledSupplementSegmentError::InvalidFormat(format!(
-                    "supplement row at height {} offset {} disagrees with {expected_chunk_rel}",
-                    row_height.value(),
-                    row.chunk_rel_offset
-                )));
-            }
-            expected_chunk_rel = expected_chunk_rel
-                .checked_add(row.uncompressed_len)
-                .ok_or_else(|| {
-                    SettledSupplementSegmentError::InvalidFormat(
-                        "chunk row tiling overflow".to_owned(),
-                    )
-                })?;
-        }
-        if expected_chunk_rel != chunk.uncompressed_len {
-            return Err(SettledSupplementSegmentError::InvalidFormat(format!(
-                "supplement chunk {chunk_idx} rows sum to {expected_chunk_rel} instead of {}",
-                chunk.uncompressed_len
+        let mut chunk_hasher = Sha256::new();
+        hash_source_span_into(
+            source,
+            abs_offset,
+            u64::from(chunk.compressed_len),
+            &mut scratch,
+            &mut [body_hasher, &mut chunk_hasher],
+        )
+        .inspect_err(|_| index.mark_chunk_invalid(idx))?;
+        let computed: [u8; 32] = chunk_hasher.finalize().into();
+        if computed != chunk.chunk_sha256 {
+            index.mark_chunk_invalid(idx);
+            return Err(SettledSupplementSegmentError::PayloadIntegrity(format!(
+                "supplement chunk {idx} SHA-256 digest mismatch during admission"
             )));
         }
-    }
-    if rows.last().map(|row| row.block_hash_wire) != Some(header.last_block_hash_wire) {
-        return Err(SettledSupplementSegmentError::InvalidFormat(
-            "last row block hash disagrees with header".to_owned(),
-        ));
+        index.mark_chunk_valid(idx);
+        if let Some(scan) = &mut drop_behind {
+            scan.consumed(ByteRange::new(abs_offset, chunk.compressed_len as usize));
+        }
     }
     Ok(())
 }

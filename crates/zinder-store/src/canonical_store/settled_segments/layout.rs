@@ -13,6 +13,8 @@ use zinder_core::{
     },
 };
 
+use zinder_segments::catalog::{self as segment_catalog, SegmentCatalogError, SegmentKind};
+
 use crate::{
     settled_raw_block_segment::{RawBlockCodec, RawBlockSegmentIdentity},
     settled_shielded_segment::ShieldedSegmentIdentity,
@@ -20,29 +22,16 @@ use crate::{
 };
 
 use super::super::CanonicalSequenceCheckpoint;
-use super::{ByteReader, SettledSegmentsError, VerifiedDir, reject_unsafe_component};
+use super::{ByteReader, SettledSegmentsError, VerifiedDir};
 
-/// Top-level directory name under `<store_root>` storing external settled segments.
-pub const SEGMENTS_DIR_NAME: &str = "segments";
+pub use zinder_segments::catalog::{
+    RAW_BLOCK_SEGMENT_DIR, RAW_BLOCK_SEGMENT_EXT, SEGMENTS_DIR_NAME, SEGMENTS_MANIFEST_FILE_NAME,
+    SHIELDED_SEGMENT_DIR, SHIELDED_SEGMENT_EXT, SUPPLEMENT_SEGMENT_DIR, SUPPLEMENT_SEGMENT_EXT,
+    validate_settled_segment_filename,
+};
 /// Staging directory name under `<store_root>/segments` holding in-flight files.
 pub const SEGMENTS_STAGING_DIR_NAME: &str = ".staging";
-/// Directory name storing `ZSHRNG02` shielded segment files.
-pub const SHIELDED_SEGMENT_DIR: &str = "shielded";
-/// Directory name storing `ZSTSUP01` supplement segment files.
-pub const SUPPLEMENT_SEGMENT_DIR: &str = "supplement";
-/// Directory name storing `ZSBLKB01` raw-block segment files.
-pub const RAW_BLOCK_SEGMENT_DIR: &str = "raw_block";
-
-/// Canonical filename extension for `ZSHRNG02` segments.
-pub const SHIELDED_SEGMENT_EXT: &str = "zshrng02";
-/// Canonical filename extension for `ZSTSUP01` segments.
-pub const SUPPLEMENT_SEGMENT_EXT: &str = "zstsup01";
-/// Canonical filename extension for `ZSBLKB01` segments.
-pub const RAW_BLOCK_SEGMENT_EXT: &str = "zsblkb01";
-
-/// Filename of the atomic JSON manifest enumerating pinned settled segments.
-pub const SEGMENTS_MANIFEST_FILE_NAME: &str = "segments-manifest.json";
-/// Schema version recorded in [`CanonicalSegmentsManifest`].
+/// Schema revision recorded in [`CanonicalSegmentsManifest`].
 pub(crate) const CANONICAL_SEGMENTS_MANIFEST_SCHEMA_VERSION: u32 = 2;
 /// Binary format version of encoded [`SettledSegmentIndexEntry`] records.
 pub(crate) const SETTLED_SEGMENT_INDEX_FORMAT_V1: u16 = 1;
@@ -51,7 +40,6 @@ const INDEX_FLAG_SUPPLEMENT: u8 = 1 << 0;
 const INDEX_FLAG_RAW_BODIES: u8 = 1 << 1;
 const INDEX_KNOWN_FLAGS: u8 = INDEX_FLAG_SUPPLEMENT | INDEX_FLAG_RAW_BODIES;
 const MAX_SEGMENTS_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
-const SEGMENT_HEIGHT_DIGITS: usize = 10;
 
 /// Kind of external settled segment file within `<store_root>/segments/`.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -65,6 +53,14 @@ pub(crate) enum SettledSegmentKind {
 }
 
 impl SettledSegmentKind {
+    const fn as_segment_kind(self) -> SegmentKind {
+        match self {
+            Self::Shielded => SegmentKind::Shielded,
+            Self::Supplement => SegmentKind::Supplement,
+            Self::RawBlock => SegmentKind::RawBlock,
+        }
+    }
+
     pub(super) const fn metric_label(self) -> &'static str {
         match self {
             Self::Shielded => "shielded",
@@ -76,20 +72,20 @@ impl SettledSegmentKind {
     /// Returns the subdirectory name under `segments/`.
     #[must_use]
     pub(crate) const fn subdir_name(self) -> &'static str {
-        match self {
-            Self::Shielded => SHIELDED_SEGMENT_DIR,
-            Self::Supplement => SUPPLEMENT_SEGMENT_DIR,
-            Self::RawBlock => RAW_BLOCK_SEGMENT_DIR,
-        }
+        self.as_segment_kind().subdir_name()
     }
+}
 
-    /// Returns the lowercase extension for this segment kind.
-    #[must_use]
-    pub(crate) const fn extension(self) -> &'static str {
-        match self {
-            Self::Shielded => SHIELDED_SEGMENT_EXT,
-            Self::Supplement => SUPPLEMENT_SEGMENT_EXT,
-            Self::RawBlock => RAW_BLOCK_SEGMENT_EXT,
+fn map_catalog_error(error: SegmentCatalogError) -> SettledSegmentsError {
+    match error {
+        SegmentCatalogError::InvalidLayout(reason) => SettledSegmentsError::InvalidLayout(reason),
+        SegmentCatalogError::ChainLinkage(reason) => SettledSegmentsError::ChainLinkage(reason),
+        SegmentCatalogError::Shielded(err) => err.into(),
+        SegmentCatalogError::Supplement(err) => err.into(),
+        SegmentCatalogError::RawBlock(err) => err.into(),
+        SegmentCatalogError::InvalidFormat(reason)
+        | SegmentCatalogError::Authentication(reason) => {
+            SettledSegmentsError::InvalidFormat(reason)
         }
     }
 }
@@ -156,21 +152,8 @@ pub(crate) fn aligned_segment_end_height(
     start_height: BlockHeight,
     segment_blocks: u32,
 ) -> Result<BlockHeight, SettledSegmentsError> {
-    if segment_blocks == 0 {
-        return Err(SettledSegmentsError::InvalidLayout(
-            "segment_blocks stride must be positive".to_owned(),
-        ));
-    }
-    let start_val = start_height.value();
-    if start_val == 0 {
-        return Ok(BlockHeight::new(0));
-    }
-    let offset_in_stride = (start_val - 1) % segment_blocks;
-    let remaining = segment_blocks - 1 - offset_in_stride;
-    let end_val = start_val.checked_add(remaining).ok_or_else(|| {
-        SettledSegmentsError::InvalidLayout("aligned segment end height exceeds u32".to_owned())
-    })?;
-    Ok(BlockHeight::new(end_val))
+    segment_catalog::aligned_segment_end_height(start_height, segment_blocks)
+        .map_err(map_catalog_error)
 }
 
 /// Returns `true` when `height` is an aligned settled segment boundary for `segment_blocks`.
@@ -180,7 +163,7 @@ pub(crate) const fn is_aligned_segment_end_height(
     height: BlockHeight,
     segment_blocks: u32,
 ) -> bool {
-    segment_blocks > 0 && height.value().is_multiple_of(segment_blocks)
+    segment_catalog::is_aligned_segment_end_height(height, segment_blocks)
 }
 
 /// Formats `<start:010>-<end:010>.<ext>` after validating height ordering.
@@ -189,86 +172,18 @@ pub(crate) fn format_segment_filename(
     start_height: BlockHeight,
     end_height: BlockHeight,
 ) -> Result<String, SettledSegmentsError> {
-    if start_height > end_height {
-        return Err(SettledSegmentsError::InvalidLayout(format!(
-            "reversed segment range {}..={}",
-            start_height.value(),
-            end_height.value()
-        )));
-    }
-    Ok(format!(
-        "{:0width$}-{:0width$}.{}",
-        start_height.value(),
-        end_height.value(),
-        kind.extension(),
-        width = SEGMENT_HEIGHT_DIGITS,
-    ))
+    segment_catalog::format_segment_filename(kind.as_segment_kind(), start_height, end_height)
+        .map_err(map_catalog_error)
 }
 
 /// Strictly parses `<start:010>-<end:010>.<ext>` for `kind`.
+#[cfg(test)]
 pub(crate) fn parse_segment_filename(
     kind: SettledSegmentKind,
     file_name: &str,
 ) -> Result<(BlockHeight, BlockHeight), SettledSegmentsError> {
-    reject_unsafe_component(file_name)?;
-    if !file_name.is_ascii() {
-        return Err(SettledSegmentsError::InvalidLayout(format!(
-            "non-ASCII segment filename {file_name:?}"
-        )));
-    }
-    let ext = kind.extension();
-    let expected_len = SEGMENT_HEIGHT_DIGITS + 1 + SEGMENT_HEIGHT_DIGITS + 1 + ext.len();
-    if file_name.len() != expected_len {
-        return Err(SettledSegmentsError::InvalidLayout(format!(
-            "invalid segment filename {file_name:?}"
-        )));
-    }
-    let bytes = file_name.as_bytes();
-    let start_str = &file_name[..SEGMENT_HEIGHT_DIGITS];
-    let sep = bytes[SEGMENT_HEIGHT_DIGITS];
-    let end_offset = SEGMENT_HEIGHT_DIGITS + 1;
-    let end_str = &file_name[end_offset..end_offset + SEGMENT_HEIGHT_DIGITS];
-    let dot = bytes[end_offset + SEGMENT_HEIGHT_DIGITS];
-    let found_ext = &file_name[end_offset + SEGMENT_HEIGHT_DIGITS + 1..];
-    if sep != b'-'
-        || dot != b'.'
-        || found_ext != ext
-        || !start_str.bytes().all(|byte| byte.is_ascii_digit())
-        || !end_str.bytes().all(|byte| byte.is_ascii_digit())
-    {
-        return Err(SettledSegmentsError::InvalidLayout(format!(
-            "invalid segment filename syntax {file_name:?}"
-        )));
-    }
-    let start_val = start_str.parse::<u32>().map_err(|_| {
-        SettledSegmentsError::InvalidLayout(format!(
-            "invalid start height in filename {file_name:?}"
-        ))
-    })?;
-    let end_val = end_str.parse::<u32>().map_err(|_| {
-        SettledSegmentsError::InvalidLayout(format!("invalid end height in filename {file_name:?}"))
-    })?;
-    if start_val > end_val {
-        return Err(SettledSegmentsError::InvalidLayout(format!(
-            "reversed segment heights in filename {file_name:?}"
-        )));
-    }
-    Ok((BlockHeight::new(start_val), BlockHeight::new(end_val)))
-}
-
-/// Returns `true` when `file_name` is a canonical settled segment filename for `subdir`.
-#[must_use]
-pub fn validate_settled_segment_filename(subdir: &str, file_name: &str) -> bool {
-    let kind = if subdir == SettledSegmentKind::Shielded.subdir_name() {
-        SettledSegmentKind::Shielded
-    } else if subdir == SettledSegmentKind::Supplement.subdir_name() {
-        SettledSegmentKind::Supplement
-    } else if subdir == SettledSegmentKind::RawBlock.subdir_name() {
-        SettledSegmentKind::RawBlock
-    } else {
-        return false;
-    };
-    parse_segment_filename(kind, file_name).is_ok()
+    segment_catalog::parse_segment_filename(kind.as_segment_kind(), file_name)
+        .map_err(map_catalog_error)
 }
 
 /// Builds the full path `<store_root>/segments/<dir>/<start:010>-<end:010>.<ext>`.
@@ -416,36 +331,15 @@ impl SettledSegmentIndexEntry {
     }
 
     fn validate_checkpoint(&self, span_blocks: u64) -> Result<(), SettledSegmentsError> {
-        let checkpoint = self.end_sequence_checkpoint;
-        if checkpoint.through() != self.end_block {
-            return Err(SettledSegmentsError::ChainLinkage(
-                "end_sequence_checkpoint block id does not match segment end_block".to_owned(),
-            ));
-        }
-        if checkpoint.retained_block_count() < span_blocks {
-            return Err(SettledSegmentsError::ChainLinkage(
-                "end_sequence_checkpoint retained_block_count is smaller than segment span"
-                    .to_owned(),
-            ));
-        }
-        let digest = checkpoint.sequence_digest();
-        if digest.version() != CanonicalBlockFactsSequenceDigestVersion::V1 {
-            return Err(SettledSegmentsError::InvalidFormat(
-                "unsupported end_sequence_checkpoint sequence digest version".to_owned(),
-            ));
-        }
-        if digest.block_count() != checkpoint.retained_block_count() {
-            return Err(SettledSegmentsError::ChainLinkage(
-                "end_sequence_checkpoint sequence digest count disagrees with retained count"
-                    .to_owned(),
-            ));
-        }
-        if checkpoint.logical_replay_bytes() == 0 {
-            return Err(SettledSegmentsError::ChainLinkage(
-                "end_sequence_checkpoint logical_replay_bytes must be positive".to_owned(),
-            ));
-        }
-        Ok(())
+        let checkpoint = segment_catalog::CatalogSequenceCheckpoint {
+            through: self.end_sequence_checkpoint.through(),
+            retained_block_count: self.end_sequence_checkpoint.retained_block_count(),
+            sequence_digest: self.end_sequence_checkpoint.sequence_digest(),
+            logical_replay_bytes: self.end_sequence_checkpoint.logical_replay_bytes(),
+        };
+        checkpoint
+            .validate(self.end_block, span_blocks)
+            .map_err(map_catalog_error)
     }
 
     /// Encodes `self` into the strict `V1` big-endian binary representation.
@@ -1197,10 +1091,7 @@ fn decode_rpc_hash(hex_str: &str, field: &str) -> Result<BlockHash, SettledSegme
 }
 
 const fn encode_raw_codec_name(codec: RawBlockCodec) -> &'static str {
-    match codec {
-        RawBlockCodec::None => "none",
-        RawBlockCodec::Zstd => "zstd",
-    }
+    codec.name()
 }
 
 fn decode_raw_codec_name(raw: &str) -> Result<RawBlockCodec, SettledSegmentsError> {

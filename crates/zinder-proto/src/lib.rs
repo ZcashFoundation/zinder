@@ -13,9 +13,11 @@ pub use capabilities::{
     AdvertisePolicy, CAPABILITIES, Capability, CapabilityDescriptor, CapabilitySpec,
     CapabilitySurface, ExplorerReadiness, always_on_capability_strings, capabilities_for_surface,
 };
+pub use error_policy::{BoundaryError, RetryDisposition, ZINDER_ERROR_DOMAIN};
+#[cfg(feature = "grpc")]
 pub use error_policy::{
-    BoundaryError, ReasonPolicy, RetryDisposition, ZINDER_ERROR_DOMAIN, reason_policy,
-    status_for_reason, status_with_reason, status_with_reason_and_metadata,
+    ReasonPolicy, reason_policy, status_for_reason, status_with_reason,
+    status_with_reason_and_metadata,
 };
 
 /// Wire-contract revision advertised in every `ops.ServerInfo` response.
@@ -173,8 +175,12 @@ pub mod compat {
 
         pub use crate::encoded_block_range::{
             BoundedChunkRetention, EncodedBlock, EncodedBlockBatcher, EncodedBlockFrame,
+            InvalidEncodedBlock,
+        };
+        #[cfg(feature = "grpc")]
+        pub use crate::encoded_block_range::{
             EncodedBlockFrameStream, EncodedBlockRange, EncodedBlockRangeNullifiers,
-            EncodedBlockRangeStream, EncodedUnaryBlocks, InvalidEncodedBlock,
+            EncodedBlockRangeStream, EncodedUnaryBlocks,
         };
 
         /// Upstream `lightwallet-protocol` commit served by this compatibility pin.

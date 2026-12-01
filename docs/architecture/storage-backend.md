@@ -34,8 +34,10 @@ changes its default.
 `RocksDbCanonicalStore` is the writer's handle, and
 `RocksDbCanonicalSecondary` is a reader's handle. The store's identity is
 `canonical`, and `CANONICAL_STORE_SCHEMA_VERSION = 2` versions its layout
-(`Canonical Schema v2`). Callers use domain operations; column family names,
-keys, and external segment formats are internal to `zinder-store`.
+(`Canonical Schema v2`). Callers use domain operations; column family names and
+keys stay internal to `zinder-store`, while the pure sans-I/O segment codecs
+(`ZSHRNG02`, `ZSTSUP01`, `ZSBLKB01`), byte-interval planners, SHA-256
+authenticators, and portable `SegmentCatalog` live in `zinder-segments`.
 
 Schema v2 separates compact hot indexes and unsealed recent blocks (in RocksDB)
 from immutable settled block payloads stored in external aligned segment files
@@ -113,6 +115,14 @@ unreferenced segment files, then resynchronizes `segments-manifest.json` from
 construction and following.
 
 ### External settled segments and cache
+
+Pure sans-I/O segment codecs, `ByteRange` interval planners, page-level
+SHA-256 authenticators, and the portable `SegmentCatalog` reside in
+`zinder-segments` (with `zstd` gated behind a host feature so `ZSHRNG02`,
+`ZSBLKB01`, `SegmentCatalog`, and `ZSTSUP01` index planning compile on
+`wasm32-unknown-unknown` without C dependencies or `fs-verity`). `zinder-store`
+owns the RocksDB `settled_segment_index`, file descriptor management, `pread`
+I/O, Linux `fs-verity`, and `SettledSegmentReaderCache`.
 
 Settled blocks (`height <= sealed_tip` aligned to `DEFAULT_SETTLED_SEGMENT_BLOCKS = 4,096`)
 reside outside RocksDB as immutable, `fs-verity`-compatible files under

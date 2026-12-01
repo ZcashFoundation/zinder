@@ -568,6 +568,7 @@ impl ShieldedProtocol {
     }
 }
 /// Generated client implementations.
+#[cfg(feature = "grpc")]
 pub mod compact_tx_streamer_client {
     #![allow(
         unused_variables,
@@ -1304,6 +1305,7 @@ pub mod compact_tx_streamer_client {
     }
 }
 /// Generated server implementations.
+#[cfg(feature = "grpc")]
 pub mod compact_tx_streamer_server {
     #![allow(
         unused_variables,
@@ -2802,6 +2804,7 @@ pub struct DarksideAddressTransaction {
     pub height: u64,
 }
 /// Generated client implementations.
+#[cfg(feature = "grpc")]
 pub mod darkside_streamer_client {
     #![allow(
         unused_variables,
@@ -3424,6 +3427,7 @@ pub mod darkside_streamer_client {
     }
 }
 /// Generated server implementations.
+#[cfg(feature = "grpc")]
 pub mod darkside_streamer_server {
     #![allow(
         unused_variables,

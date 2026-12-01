@@ -3925,6 +3925,7 @@ impl ShieldedProtocol {
     }
 }
 /// Generated client implementations.
+#[cfg(feature = "grpc")]
 pub mod explorer_query_client {
     #![allow(
         unused_variables,
@@ -5231,6 +5232,7 @@ pub mod explorer_query_client {
     }
 }
 /// Generated server implementations.
+#[cfg(feature = "grpc")]
 pub mod explorer_query_server {
     #![allow(
         unused_variables,

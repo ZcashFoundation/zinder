@@ -36,23 +36,22 @@ use super::{
     SettledSupplementSegmentError, SettledSupplementSegmentIndex,
     SettledSupplementSegmentOpenOptions, SettledSupplementSegmentReader,
     SettledSupplementSegmentWriteOptions, SettledSupplementSegmentWriter,
-    SupplementCompressionCodec, SupplementRowIndexSlice, SupplementSegmentIdentity,
+    SupplementCompressionCodec, SupplementRowIndexSlice, SupplementSegmentHeader as SegmentHeader,
+    SupplementSegmentHeaderFields, SupplementSegmentIdentity,
     format::{
         CHUNK_INDEX_ENTRY_LEN, CompactSupplementRow, DecodedChunkIndexEntry, DecodedRowIndexEntry,
-        HEADER_LEN, INDEX_PAGE_ROWS, IndexedChunk, ROW_INDEX_ENTRY_LEN, SegmentHeader, TRAILER_LEN,
+        HEADER_LEN, INDEX_PAGE_ROWS, IndexedChunk, ROW_INDEX_ENTRY_LEN, TRAILER_LEN,
         VALIDATION_INVALID, max_chunk_bytes, max_compressed_chunk_bytes,
     },
-    reader::validate_indices,
-    reconstruct_canonical_block_facts,
+    reconstruct_canonical_block_facts, reconstruct_compact_block_artifact,
     section::{
         BlockEnvelopeIdentity, BlockSupplementRecord, CanonicalBlockSupplement,
         CanonicalTransactionSupplement, CompactTransparentSupplementTx, SupplementShieldedAnchors,
         SupplementTxFeeAndBurn, decode_block_record, encode_block_record,
         transparent_supplement_from_compact,
     },
-    wire_splice::{
-        CompactBlockSpliceSelection, reconstruct_compact_block_artifact, splice_compact_block_wire,
-    },
+    splice_compact_block_wire, validate_indices,
+    wire_splice::CompactBlockSpliceSelection,
 };
 use crate::{
     HeightOrder, PositionalByteSource, SettledShieldedSegmentOpenOptions,
@@ -755,9 +754,18 @@ fn build_synthetic_segment_bytes(
             });
         }
         let chunk_uncompressed_len = u32::try_from(raw_chunk.len())?;
+        #[allow(
+            clippy::wildcard_enum_match_arm,
+            reason = "SupplementCompressionCodec is #[non_exhaustive] across crate boundaries."
+        )]
         let frame = match codec {
             SupplementCompressionCodec::None => raw_chunk,
             SupplementCompressionCodec::Zstd => zstd::bulk::compress(&raw_chunk, 3)?,
+            other => {
+                return Err(Box::new(SettledSupplementSegmentError::InvalidCodecId(
+                    other.id(),
+                )));
+            }
         };
         let chunk_sha256: [u8; 32] = Sha256::digest(&frame).into();
         let data_rel_offset = u64::try_from(body_bytes.len())?;
@@ -790,7 +798,7 @@ fn assemble_segment_file(
     let chunk_index_offset = data_offset + u64::try_from(body_bytes.len())?;
     let chunk_bytes = u64::try_from(chunks.len() * CHUNK_INDEX_ENTRY_LEN)?;
     let row_index_offset = chunk_index_offset + chunk_bytes;
-    let header = SegmentHeader {
+    let header = SegmentHeader::new(SupplementSegmentHeaderFields {
         network_tag: Network::ZcashMainnet.id(),
         artifact_schema_version: 1,
         segment_flags: 0,
@@ -803,7 +811,7 @@ fn assemble_segment_file(
         data_offset,
         chunk_index_offset,
         row_index_offset,
-    };
+    })?;
     let mut file_bytes = Vec::new();
     file_bytes.extend_from_slice(&header.encode());
     file_bytes.extend_from_slice(body_bytes);
@@ -1061,8 +1069,8 @@ fn supports_over_2mib_block_and_enforces_16mib_cap() -> TestOutcome {
     Ok(())
 }
 
-const fn synthetic_header(chunk_blocks: u16, data_len: u64) -> SegmentHeader {
-    SegmentHeader {
+fn synthetic_header(chunk_blocks: u16, data_len: u64) -> TestOutcome<SegmentHeader> {
+    Ok(SegmentHeader::new(SupplementSegmentHeaderFields {
         network_tag: Network::ZcashMainnet.id(),
         artifact_schema_version: 1,
         segment_flags: 0,
@@ -1075,7 +1083,7 @@ const fn synthetic_header(chunk_blocks: u16, data_len: u64) -> SegmentHeader {
         data_offset: HEADER_LEN as u64,
         chunk_index_offset: HEADER_LEN as u64 + data_len,
         row_index_offset: HEADER_LEN as u64 + data_len + CHUNK_INDEX_ENTRY_LEN as u64,
-    }
+    })?)
 }
 
 const fn synthetic_row(uncompressed_len: u32) -> DecodedRowIndexEntry {
@@ -1102,7 +1110,7 @@ fn synthetic_chunk(compressed_len: u32, uncompressed_len: u32) -> IndexedChunk {
 fn validate_indices_rejects_oversized_bounds_before_allocation_on_both_paths() -> TestOutcome {
     let chunk_limit = max_chunk_bytes(16)?;
     let max_block_u32 = u32::try_from(SETTLED_SUPPLEMENT_SEGMENT_MAX_BLOCK_BYTES)?;
-    let ok_header = synthetic_header(16, 128);
+    let ok_header = synthetic_header(16, 128)?;
     validate_indices(
         &ok_header,
         SupplementCompressionCodec::Zstd,
@@ -1113,7 +1121,7 @@ fn validate_indices_rejects_oversized_bounds_before_allocation_on_both_paths() -
 
     assert!(matches!(
         validate_indices(
-            &synthetic_header(16, u64::from(u32::MAX)),
+            &synthetic_header(16, u64::from(u32::MAX))?,
             SupplementCompressionCodec::Zstd,
             &[synthetic_chunk(u32::MAX, 1_024)],
             &[synthetic_row(1_024)],
@@ -1125,7 +1133,7 @@ fn validate_indices_rejects_oversized_bounds_before_allocation_on_both_paths() -
     let digest = [0x44; 32];
     assert!(matches!(
         validate_indices(
-            &synthetic_header(16, 128),
+            &synthetic_header(16, 128)?,
             SupplementCompressionCodec::Zstd,
             &[synthetic_chunk(128, chunk_limit + 1)],
             &[synthetic_row(128)],
@@ -1147,7 +1155,7 @@ fn validate_indices_rejects_oversized_bounds_before_allocation_on_both_paths() -
 
     assert!(matches!(
         validate_indices(
-            &synthetic_header(16, 100),
+            &synthetic_header(16, 100)?,
             SupplementCompressionCodec::None,
             &[synthetic_chunk(100, 200)],
             &[synthetic_row(200)],
@@ -1168,7 +1176,7 @@ fn validate_indices_enforces_codec_specific_compressed_bounds() -> TestOutcome {
     let zstd_single = max_compressed_chunk_bytes(1, SupplementCompressionCodec::Zstd)?;
     assert!(zstd_single > uncompressed_single);
     validate_indices(
-        &synthetic_header(1, u64::from(zstd_single)),
+        &synthetic_header(1, u64::from(zstd_single))?,
         SupplementCompressionCodec::Zstd,
         &[synthetic_chunk(zstd_single, uncompressed_single)],
         &[synthetic_row(uncompressed_single)],
@@ -1176,7 +1184,7 @@ fn validate_indices_enforces_codec_specific_compressed_bounds() -> TestOutcome {
     )?;
     assert!(matches!(
         validate_indices(
-            &synthetic_header(1, u64::from(zstd_single) + 1),
+            &synthetic_header(1, u64::from(zstd_single) + 1)?,
             SupplementCompressionCodec::Zstd,
             &[synthetic_chunk(zstd_single + 1, uncompressed_single)],
             &[synthetic_row(uncompressed_single)],
@@ -1186,7 +1194,7 @@ fn validate_indices_enforces_codec_specific_compressed_bounds() -> TestOutcome {
     ));
     assert!(matches!(
         validate_indices(
-            &synthetic_header(1, u64::from(uncompressed_single) + 1),
+            &synthetic_header(1, u64::from(uncompressed_single) + 1)?,
             SupplementCompressionCodec::None,
             &[synthetic_chunk(
                 uncompressed_single + 1,
@@ -1202,7 +1210,7 @@ fn validate_indices_enforces_codec_specific_compressed_bounds() -> TestOutcome {
 
 #[test]
 fn header_flags_codec_reserved_bytes_and_writer_linkage_fail_closed() -> TestOutcome {
-    let base = synthetic_header(16, 64).encode();
+    let base = synthetic_header(16, 64)?.encode();
     assert_eq!(&base[..8], SETTLED_SUPPLEMENT_SEGMENT_MAGIC);
     assert!(SegmentHeader::decode_unchecked(&base).is_ok());
 
@@ -1306,7 +1314,7 @@ fn envelope_and_section_tags_fail_closed_on_mandatory_and_skip_optional() -> Tes
 
     let optional_payload = [0xAA, 0xBB];
     let header = SegmentHeader::decode_unchecked(bytes[..HEADER_LEN].try_into()?)?;
-    let base_row = &bytes[HEADER_LEN..usize::try_from(header.chunk_index_offset)?];
+    let base_row = &bytes[HEADER_LEN..usize::try_from(header.chunk_index_offset())?];
 
     let mut opt_row = base_row.to_vec();
     opt_row.extend_from_slice(&build_section_bytes(0x8003, 1, 0, &optional_payload));
@@ -1339,7 +1347,7 @@ fn envelope_and_section_tags_fail_closed_on_mandatory_and_skip_optional() -> Tes
     ));
 
     bytes[HEADER_LEN] = 2;
-    let bad_ver_row = &bytes[HEADER_LEN..usize::try_from(header.chunk_index_offset)?];
+    let bad_ver_row = &bytes[HEADER_LEN..usize::try_from(header.chunk_index_offset())?];
     let bad_ver = rebuild_single_row_segment(&block, bad_ver_row)?;
     let ver_path = dir.path().join("bad_env_ver.zstsup01");
     fs::write(&ver_path, &bad_ver.0)?;
@@ -1374,7 +1382,7 @@ fn tag2_extension_tlvs_fail_closed_on_mandatory_and_skip_optional() -> TestOutco
         16,
     )?;
     let header = SegmentHeader::decode_unchecked(bytes[..HEADER_LEN].try_into()?)?;
-    let row_bytes = bytes[HEADER_LEN..usize::try_from(header.chunk_index_offset)?].to_vec();
+    let row_bytes = bytes[HEADER_LEN..usize::try_from(header.chunk_index_offset())?].to_vec();
 
     let opt_tlv = append_block_tlv(&row_bytes, 0x8001, &[0xDE, 0xAD])?;
     let opt_seg = rebuild_single_row_segment(&block, &opt_tlv)?;
@@ -1589,8 +1597,8 @@ fn tamper_header_indexes_chunk_trailer_and_post_admission_sticky_invalid() -> Te
     let raw_header = SegmentHeader::decode_unchecked(raw_bytes[..HEADER_LEN].try_into()?)?;
     for offset in [
         0_u64,
-        raw_header.chunk_index_offset,
-        raw_header.row_index_offset,
+        raw_header.chunk_index_offset(),
+        raw_header.row_index_offset(),
         u64::try_from(raw_bytes.len() - 1)?,
     ] {
         let tampered_path = dir.path().join(format!("tamper_idx_{offset}.zstsup01"));
@@ -1667,7 +1675,7 @@ fn build_forged_interior_segment(
     )?;
 
     let header = SegmentHeader::decode_unchecked(bytes[..HEADER_LEN].try_into()?)?;
-    let row_off = usize::try_from(header.row_index_offset)?;
+    let row_off = usize::try_from(header.row_index_offset())?;
     let row0_raw =
         DecodedRowIndexEntry::decode(bytes[row_off..row_off + ROW_INDEX_ENTRY_LEN].try_into()?)?;
     let row1_idx_off = row_off + ROW_INDEX_ENTRY_LEN;
@@ -1680,7 +1688,7 @@ fn build_forged_interior_segment(
     row1_raw.payload_sha256 = Sha256::digest(&bytes[row1_data_off..row1_data_end]).into();
     bytes[row1_idx_off..row1_idx_off + ROW_INDEX_ENTRY_LEN].copy_from_slice(&row1_raw.encode());
 
-    let chunk_off = usize::try_from(header.chunk_index_offset)?;
+    let chunk_off = usize::try_from(header.chunk_index_offset())?;
     let new_chunk_sha: [u8; 32] = Sha256::digest(&bytes[HEADER_LEN..chunk_off]).into();
     bytes[chunk_off + 16..chunk_off + 48].copy_from_slice(&new_chunk_sha);
 
@@ -1902,7 +1910,7 @@ fn admit_protected_rejects_mismatched_trailer_pin() -> TestOutcome {
     )?;
     let header_bytes: &[u8; HEADER_LEN] = bytes[..HEADER_LEN].try_into()?;
     let header = SegmentHeader::decode_unchecked(header_bytes)?;
-    let idx_start = usize::try_from(header.chunk_index_offset)?;
+    let idx_start = usize::try_from(header.chunk_index_offset())?;
     let idx_and_trailer = &bytes[idx_start..];
     let total_len = u64::try_from(bytes.len())?;
 
@@ -2124,8 +2132,9 @@ fn admit_portable_rejects_interleaved_row_flag_mutation_before_hash() -> TestOut
     let clean_bytes = fs::read(&seg_path)?;
     let header_bytes: &[u8; HEADER_LEN] = clean_bytes[..HEADER_LEN].try_into()?;
     let header = SegmentHeader::decode_unchecked(header_bytes)?;
-    let chunk_off = usize::try_from(header.chunk_index_offset)?;
-    let row0_flag_rel = usize::try_from(header.row_index_offset - header.chunk_index_offset)? + 76;
+    let chunk_off = usize::try_from(header.chunk_index_offset())?;
+    let row0_flag_rel =
+        usize::try_from(header.row_index_offset() - header.chunk_index_offset())? + 76;
     let mut mutated_idx = clean_bytes[chunk_off..].to_vec();
     mutated_idx[row0_flag_rel] ^= 0x01;
     let outcome = SettledSupplementSegmentIndex::decode_index(
@@ -2931,7 +2940,7 @@ fn decoded_record_rejects_conflicting_tag1_and_tag2_fees() -> TestOutcome {
     tampered[positions[1]..positions[1] + 8].copy_from_slice(&conflicting_fee.to_be_bytes());
     assert!(matches!(
         decode_block_record(&tampered, env, row_flags),
-        Err(SettledSupplementSegmentError::PayloadIntegrity(_))
+        Err(zinder_segments::SettledSupplementSegmentError::PayloadIntegrity(_))
     ));
     Ok(())
 }
@@ -3757,7 +3766,7 @@ fn compact_4096_block_heap_metadata_budget() -> TestOutcome {
     let header_bytes: &[u8; HEADER_LEN] = raw[..HEADER_LEN].try_into()?;
     let total_len = u64::try_from(raw.len())?;
     let header = SegmentHeader::decode(header_bytes, &identity, total_len)?;
-    let idx_start = usize::try_from(header.chunk_index_offset)?;
+    let idx_start = usize::try_from(header.chunk_index_offset())?;
 
     let kernel_index = SettledSupplementSegmentIndex::decode_index(
         header_bytes,
@@ -3806,7 +3815,7 @@ fn portable_post_admission_row_index_page_tamper_fails_closed_and_latches_invali
         &portable_id,
         SettledSupplementSegmentOpenOptions::default(),
     )?;
-    let tamper_pos = usize::try_from(reader.index().header().row_index_offset)? + 10;
+    let tamper_pos = usize::try_from(reader.index().header().row_index_offset())? + 10;
     let mut flip_file = OpenOptions::new().write(true).open(&copy_path)?;
     flip_file.seek(SeekFrom::Start(u64::try_from(tamper_pos)?))?;
     flip_file.write_all(&[original[tamper_pos] ^ 0x55])?;
@@ -4346,7 +4355,7 @@ fn tag2_explicit_transparent_tlv_rejects_malformed_truncated_trailing_and_duplic
         16,
     )?;
     let header = SegmentHeader::decode_unchecked(seg_bytes[..HEADER_LEN].try_into()?)?;
-    let base_row = seg_bytes[HEADER_LEN..usize::try_from(header.chunk_index_offset)?].to_vec();
+    let base_row = seg_bytes[HEADER_LEN..usize::try_from(header.chunk_index_offset())?].to_vec();
 
     let custom_hash = TransparentAddressScriptHash::from_bytes([0xAB; 32]);
     let valid_tlv = build_valid_explicit_tlv_payload(custom_hash);
@@ -4553,5 +4562,33 @@ fn reconstruct_preserves_transparent_only_fee_above_u32_while_wire_splice_reject
         ),
         Err(SettledSupplementSegmentError::PayloadIntegrity(_))
     ));
+    Ok(())
+}
+
+#[test]
+fn store_supplement_wrappers_preserve_store_error_type_via_question_mark()
+-> Result<(), SettledSupplementSegmentError> {
+    let outcome = reconstruct_compact_block_artifact(
+        &[0xff],
+        &BlockSupplementRecord {
+            transparent_transactions: Vec::new(),
+            canonical_metadata: None,
+        },
+    );
+    assert!(matches!(
+        outcome,
+        Err(SettledSupplementSegmentError::InvalidFormat(_)
+            | SettledSupplementSegmentError::PayloadIntegrity(_))
+    ));
+    if false {
+        let _ = splice_compact_block_wire(&[], &[], CompactBlockSpliceSelection::DEFAULT_SHIELDED)?;
+        let _ = reconstruct_compact_block_artifact(
+            &[],
+            &BlockSupplementRecord {
+                transparent_transactions: Vec::new(),
+                canonical_metadata: None,
+            },
+        )?;
+    }
     Ok(())
 }

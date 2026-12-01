@@ -134,10 +134,10 @@ above, and brevity.
 
 Three crates are published: `zinder-core` (domain values), `zinder-proto`
 (generated protocol modules), and `zinder-client` (the typed Rust client).
-Every other crate is internal: `zinder-store`, `zinder-source`,
-`zinder-runtime`, `zinder-wallet-projection`, `zinder-wallet-rocksdb`,
-`zinder-materialized-views`, `zinder-rocksdb-bulk-load`, and
-`zinder-testkit`.
+Every other crate is internal: `zinder-segments`, `zinder-store`,
+`zinder-source`, `zinder-runtime`, `zinder-wallet-projection`,
+`zinder-wallet-rocksdb`, `zinder-materialized-views`, `zinder-rocksdb-bulk-load`,
+and `zinder-testkit`.
 
 ## Rust API shape
 
@@ -265,7 +265,10 @@ crates use their own types and convert at the service adapter.
 
 Generated Rust modules and descriptor sets are checked in under
 `crates/zinder-proto/generated/`, so building Zinder or a crate that depends on
-it needs neither `protoc` nor a build script. Only the private
+it needs neither `protoc` nor a build script. `zinder-proto` gates `tonic`
+client and server bindings behind the default `grpc` feature, so transport-free
+`prost` message structs and `wire` helpers compile under
+`--no-default-features` (including `wasm32-unknown-unknown`). Only the private
 `zinder-proto-codegen` tool regenerates them. Service crates never hand-write
 `prost::Message` types or generate private copies of a shared protocol. Domain
 crates never expose generated types in their public APIs.

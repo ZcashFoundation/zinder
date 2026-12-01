@@ -1,15 +1,17 @@
+use std::mem;
+#[cfg(feature = "grpc")]
 use std::{
     future::Future,
-    mem,
     pin::Pin,
     task::{Context, Poll},
 };
 
+#[cfg(feature = "grpc")]
 use http_body::Frame;
-use prost::{
-    Message,
-    bytes::{Buf as _, BufMut, Bytes},
-};
+#[cfg(feature = "grpc")]
+use prost::bytes::{Buf as _, BufMut};
+use prost::{Message, bytes::Bytes};
+#[cfg(feature = "grpc")]
 use tonic::{
     Request, Response, Status,
     body::Body,
@@ -17,9 +19,12 @@ use tonic::{
     codegen::{BoxStream, StdError, http, tokio_stream},
     server::{Grpc, ServerStreamingService, UnaryService},
 };
+#[cfg(feature = "grpc")]
 use tonic_prost::ProstDecoder;
 
-use crate::compat::lightwalletd::{BlockId, BlockRange, CompactBlock};
+use crate::compat::lightwalletd::CompactBlock;
+#[cfg(feature = "grpc")]
+use crate::compat::lightwalletd::{BlockId, BlockRange};
 
 /// Serves unary lightwalletd block calls from canonical encoded protobuf messages.
 ///
@@ -27,6 +32,7 @@ use crate::compat::lightwalletd::{BlockId, BlockRange, CompactBlock};
 /// must return the same protobuf payload and statuses as their typed methods.
 ///
 /// [`CompactTxStreamer::encoded_unary_blocks`]: crate::compat::lightwalletd::compact_tx_streamer_server::CompactTxStreamer::encoded_unary_blocks
+#[cfg(feature = "grpc")]
 #[tonic::async_trait]
 pub trait EncodedUnaryBlocks: Send + Sync {
     /// Returns the requested block with all pools.
@@ -42,16 +48,19 @@ pub trait EncodedUnaryBlocks: Send + Sync {
     ) -> Result<Response<EncodedBlock>, Status>;
 }
 
+#[cfg(feature = "grpc")]
 pub(crate) enum UnaryBlockMethod {
     Full,
     Nullifiers,
 }
 
+#[cfg(feature = "grpc")]
 pub(crate) struct EncodedUnaryBlock<'a>(
     pub(crate) &'a dyn EncodedUnaryBlocks,
     pub(crate) UnaryBlockMethod,
 );
 
+#[cfg(feature = "grpc")]
 impl<'a> UnaryService<BlockId> for EncodedUnaryBlock<'a> {
     type Response = EncodedBlock;
     type Future = Pin<Box<dyn Future<Output = Result<Response<EncodedBlock>, Status>> + Send + 'a>>;
@@ -66,13 +75,16 @@ impl<'a> UnaryService<BlockId> for EncodedUnaryBlock<'a> {
 
 /// A stream of complete lightwalletd `CompactBlock` messages, each already
 /// framed for gRPC.
+#[cfg(feature = "grpc")]
 pub type EncodedBlockRangeStream = BoxStream<EncodedBlock>;
 
 /// A stream of pre-batched lightwalletd `CompactBlock` wire pieces for an
 /// uncompressed `GetBlockRange` or `GetBlockRangeNullifiers` response.
+#[cfg(feature = "grpc")]
 pub type EncodedBlockFrameStream = BoxStream<EncodedBlockFrame>;
 
 /// Streamed payload returned by [`TakeMessages`] or [`TakeNullifierMessages`].
+#[cfg(feature = "grpc")]
 enum TakenRangeStream {
     Blocks(EncodedBlockRangeStream),
     Frames(EncodedBlockFrameStream),
@@ -84,6 +96,7 @@ enum TakenRangeStream {
 /// use this implementation for range requests on the generated server.
 ///
 /// [`CompactTxStreamer::encoded_block_range`]: crate::compat::lightwalletd::compact_tx_streamer_server::CompactTxStreamer::encoded_block_range
+#[cfg(feature = "grpc")]
 #[tonic::async_trait]
 pub trait EncodedBlockRange: Send + Sync {
     /// Opens a stream of encoded compact blocks for the requested heights and pools.
@@ -109,6 +122,7 @@ pub trait EncodedBlockRange: Send + Sync {
     }
 }
 
+#[cfg(feature = "grpc")]
 impl<'a> ServerStreamingService<BlockRange> for &'a (dyn EncodedBlockRange + '_) {
     type Response = EncodedBlock;
     type ResponseStream = EncodedBlockRangeStream;
@@ -128,6 +142,7 @@ impl<'a> ServerStreamingService<BlockRange> for &'a (dyn EncodedBlockRange + '_)
 /// server.
 ///
 /// [`CompactTxStreamer::encoded_block_range_nullifiers`]: crate::compat::lightwalletd::compact_tx_streamer_server::CompactTxStreamer::encoded_block_range_nullifiers
+#[cfg(feature = "grpc")]
 #[tonic::async_trait]
 pub trait EncodedBlockRangeNullifiers: Send + Sync {
     /// Opens a stream of encoded nullifier-only compact blocks for the
@@ -155,6 +170,7 @@ pub trait EncodedBlockRangeNullifiers: Send + Sync {
     }
 }
 
+#[cfg(feature = "grpc")]
 impl<'a> ServerStreamingService<BlockRange> for &'a (dyn EncodedBlockRangeNullifiers + '_) {
     type Response = EncodedBlock;
     type ResponseStream = EncodedBlockRangeStream;
@@ -179,6 +195,13 @@ impl<'a> ServerStreamingService<BlockRange> for &'a (dyn EncodedBlockRangeNullif
 pub struct EncodedBlock {
     message: Bytes,
     /// Bytes of the allocation `message` keeps alive, when known.
+    #[cfg_attr(
+        not(feature = "grpc"),
+        allow(
+            dead_code,
+            reason = "Allocation length is inspected when streaming zero-copy gRPC chunks."
+        )
+    )]
     allocation_len: Option<usize>,
 }
 
@@ -302,6 +325,7 @@ impl EncodedBlock {
     /// transport may retain without copying: at most
     /// [`BoundedChunkRetention::MAX_ALLOCATION_BYTES`], and at most twice the
     /// message, so a slice never pins much more than it carries.
+    #[cfg(feature = "grpc")]
     fn may_be_sliced(&self) -> bool {
         self.allocation_len.is_some_and(|len| {
             len <= BoundedChunkRetention::MAX_ALLOCATION_BYTES
@@ -337,8 +361,10 @@ fn message_prefix(
     Ok(prefix)
 }
 
+#[cfg(feature = "grpc")]
 pub(crate) struct EncodedBlockCodec;
 
+#[cfg(feature = "grpc")]
 impl Codec for EncodedBlockCodec {
     type Encode = EncodedBlock;
     type Decode = BlockRange;
@@ -354,8 +380,10 @@ impl Codec for EncodedBlockCodec {
     }
 }
 
+#[cfg(feature = "grpc")]
 pub(crate) struct EncodedUnaryBlockCodec;
 
+#[cfg(feature = "grpc")]
 impl Codec for EncodedUnaryBlockCodec {
     type Encode = EncodedBlock;
     type Decode = BlockId;
@@ -371,6 +399,7 @@ impl Codec for EncodedUnaryBlockCodec {
     }
 }
 
+#[cfg(feature = "grpc")]
 impl Encoder for EncodedBlockCodec {
     type Item = EncodedBlock;
     type Error = Status;
@@ -390,6 +419,7 @@ impl Encoder for EncodedBlockCodec {
 /// tonic decodes the request and builds the response head. Unless the client
 /// negotiates compression, the messages are then sent by [`EncodedBlockBody`]
 /// instead of tonic's encoder, which would copy each one into its buffer.
+#[cfg(feature = "grpc")]
 pub(crate) async fn server_streaming<B>(
     grpc: &mut Grpc<EncodedBlockCodec>,
     service: &dyn EncodedBlockRange,
@@ -419,6 +449,7 @@ where
 
 /// Handles one `GetBlockRangeNullifiers` call for the generated server, as
 /// [`server_streaming`] handles `GetBlockRange`.
+#[cfg(feature = "grpc")]
 pub(crate) async fn server_streaming_nullifiers<B>(
     grpc: &mut Grpc<EncodedBlockCodec>,
     service: &dyn EncodedBlockRangeNullifiers,
@@ -447,6 +478,7 @@ where
 }
 
 // Keep the fast-path check aligned with tonic's grpc-accept-encoding parser.
+#[cfg(feature = "grpc")]
 fn negotiates_compression(
     headers: &http::HeaderMap,
     mut enabled: EnabledCompressionEncodings,
@@ -471,6 +503,7 @@ fn negotiates_compression(
 
 /// Marks a response that keeps bounded allocations behind its data chunks and
 /// hands its messages to [`EncodedBlockBody`].
+#[cfg(feature = "grpc")]
 fn finish_encoded_body(
     response: http::Response<Body>,
     taken: Option<TakenRangeStream>,
@@ -494,6 +527,7 @@ fn finish_encoded_body(
 }
 
 /// Moves `response`'s stream into `taken` and returns an empty stream for tonic.
+#[cfg(feature = "grpc")]
 fn hand_off_stream<S>(
     slot: Option<&mut Option<TakenRangeStream>>,
     response: Response<S>,
@@ -507,11 +541,13 @@ fn hand_off_stream<S>(
 }
 
 /// Opens the range for tonic and keeps its messages for [`EncodedBlockBody`].
+#[cfg(feature = "grpc")]
 struct TakeMessages<'a> {
     service: &'a dyn EncodedBlockRange,
     taken: Option<&'a mut Option<TakenRangeStream>>,
 }
 
+#[cfg(feature = "grpc")]
 impl<'a> ServerStreamingService<BlockRange> for TakeMessages<'a> {
     type Response = EncodedBlock;
     type ResponseStream = EncodedBlockRangeStream;
@@ -534,11 +570,13 @@ impl<'a> ServerStreamingService<BlockRange> for TakeMessages<'a> {
 }
 
 /// Opens the nullifier range for tonic, as [`TakeMessages`] opens the range.
+#[cfg(feature = "grpc")]
 struct TakeNullifierMessages<'a> {
     service: &'a dyn EncodedBlockRangeNullifiers,
     taken: Option<&'a mut Option<TakenRangeStream>>,
 }
 
+#[cfg(feature = "grpc")]
 impl<'a> ServerStreamingService<BlockRange> for TakeNullifierMessages<'a> {
     type Response = EncodedBlock;
     type ResponseStream = EncodedBlockRangeStream;
@@ -574,6 +612,7 @@ impl<'a> ServerStreamingService<BlockRange> for TakeNullifierMessages<'a> {
 const BATCH_BYTES: usize = 32 * 1024;
 
 /// The largest piece a message over the retention bound is copied into.
+#[cfg(feature = "grpc")]
 const COPIED_PIECE_BYTES: usize = 64 * 1024;
 
 /// The first batch is sent once it holds at least this many bytes.
@@ -607,6 +646,7 @@ const FIRST_BATCH_BYTES: usize = 8 * 1024;
 /// So when a message over the size limit follows in tonic's first batch, the
 /// messages of the capped first frame have already been sent, where tonic
 /// would drop them with the rest of its unsent batch.
+#[cfg(feature = "grpc")]
 struct EncodedBlockBody {
     messages: EncodedBlockRangeStream,
     max_message_size: Option<usize>,
@@ -625,6 +665,7 @@ struct EncodedBlockBody {
     is_end_stream: bool,
 }
 
+#[cfg(feature = "grpc")]
 impl EncodedBlockBody {
     fn new(messages: EncodedBlockRangeStream, max_message_size: Option<usize>) -> Self {
         Self {
@@ -711,6 +752,7 @@ impl EncodedBlockBody {
     }
 }
 
+#[cfg(feature = "grpc")]
 impl http_body::Body for EncodedBlockBody {
     type Data = Bytes;
     type Error = Status;
@@ -787,11 +829,41 @@ pub struct EncodedBlockFrame {
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum FrameKind {
     Batch {
+        #[cfg_attr(
+            not(feature = "grpc"),
+            allow(
+                dead_code,
+                reason = "Pre-batched frame bytes are read by the gRPC response body."
+            )
+        )]
         bytes: Bytes,
+        #[cfg_attr(
+            not(feature = "grpc"),
+            allow(
+                dead_code,
+                reason = "Maximum payload length is checked by the gRPC response body."
+            )
+        )]
         max_payload_len: usize,
+        #[cfg_attr(
+            not(feature = "grpc"),
+            allow(
+                dead_code,
+                reason = "Open-batch flag is checked by the gRPC response body."
+            )
+        )]
         open_batch: bool,
     },
-    Large(EncodedBlock),
+    Large(
+        #[cfg_attr(
+            not(feature = "grpc"),
+            allow(
+                dead_code,
+                reason = "Large frame payloads are yielded by the gRPC response body."
+            )
+        )]
+        EncodedBlock,
+    ),
 }
 
 /// Groups `CompactBlock` payloads or [`EncodedBlock`] messages into
@@ -938,12 +1010,14 @@ impl EncodedBlockBatcher {
     }
 }
 
+#[cfg(feature = "grpc")]
 fn oversized_message_status(found: usize, limit: usize) -> Status {
     Status::out_of_range(format!(
         "Error, encoded message length too large: found {found} bytes, the limit is: {limit} bytes"
     ))
 }
 
+#[cfg(feature = "grpc")]
 fn first_oversized_payload(mut batch: &[u8], limit: usize) -> usize {
     while let Some((prefix, rest)) = batch.split_at_checked(EncodedBlock::PREFIX_LEN) {
         let len_bytes: [u8; 4] = prefix[1..].try_into().unwrap_or([0; 4]);
@@ -960,6 +1034,7 @@ fn first_oversized_payload(mut batch: &[u8], limit: usize) -> usize {
 }
 
 /// Uncompressed gRPC response body over pre-batched [`EncodedBlockFrame`] items.
+#[cfg(feature = "grpc")]
 struct EncodedFrameBody {
     frames: EncodedBlockFrameStream,
     max_message_size: Option<usize>,
@@ -970,6 +1045,7 @@ struct EncodedFrameBody {
     is_end_stream: bool,
 }
 
+#[cfg(feature = "grpc")]
 impl EncodedFrameBody {
     fn new(frames: EncodedBlockFrameStream, max_message_size: Option<usize>) -> Self {
         Self {
@@ -1043,6 +1119,7 @@ impl EncodedFrameBody {
     }
 }
 
+#[cfg(feature = "grpc")]
 impl http_body::Body for EncodedFrameBody {
     type Data = Bytes;
     type Error = Status;
@@ -1098,5 +1175,5 @@ impl http_body::Body for EncodedFrameBody {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "grpc"))]
 mod tests;

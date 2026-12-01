@@ -147,10 +147,11 @@ the wallet's.
 | Crate | Purpose |
 | --- | --- |
 | `zinder-core` | Chain vocabulary shared by every crate, such as `ChainEpoch`, `BlockHeight`, and `Network`. Published. |
-| `zinder-proto` | Protocol schemas and checked-in generated gRPC code, including the vendored lightwalletd schemas. Published. |
+| `zinder-proto` | Protocol schemas and checked-in generated code, including the vendored lightwalletd schemas (`grpc` feature enabled by default; pure `prost` types and `wire` helpers compile under `--no-default-features`). Published. |
 | `zinder-client` | Remote-first Rust SDK for `zinder-query`. Published. |
 | `zinder-source` | Node adapters (`NodeSource`), node auth, and broadcast. The only path for node data. |
-| `zinder-store` | Canonical RocksDB store, epoch-bound readers, chain events, and resource budgets. |
+| `zinder-segments` | Sans-I/O settled segment codecs (`ZSHRNG02`, `ZSTSUP01`, `ZSBLKB01`), byte-interval planners, SHA-256 authenticators, and portable `SegmentCatalog` (`wasm32`-compatible under `--no-default-features`). |
+| `zinder-store` | Canonical RocksDB store, epoch-bound readers, chain events, segment file and `fs-verity` I/O, and resource budgets. |
 | `zinder-wallet-projection` | Wallet store keys, values, and projection rules, independent of the storage engine. |
 | `zinder-wallet-rocksdb` | Wallet store construction, following, and secondaries on RocksDB. |
 | `zinder-materialized-views` | Materialized-view store and the explorer view consumers. |

@@ -14,13 +14,15 @@ use crate::segment_verity;
 
 use super::{
     SettledShieldedSegmentError, SettledShieldedSegmentOpenOptions, SettledShieldedSegmentReader,
-    ShieldedSegmentHeader, ShieldedSegmentIdentity,
+    ShieldedSegmentHeader, ShieldedSegmentIdentity, parent_directory,
+};
+use zinder_segments::shielded::{
     format::{
         DecodedRowIndexEntry, FRAME_PREFIX_LEN, HEADER_LEN, MAX_SLAB_BYTES,
         ROW_FLAG_UNREPRESENTABLE_WIRE_FEE, ROW_INDEX_ENTRY_LEN, STAGING_CHUNK,
-        check_contiguous_block, encode_frame_prefix, validate_payload_limit,
+        ShieldedSegmentHeaderFields, check_contiguous_block, encode_frame_prefix,
+        validate_payload_limit,
     },
-    parent_directory,
     wire_projection::encode_default_shielded_block_with_options,
 };
 
@@ -165,7 +167,7 @@ impl SettledShieldedSegmentWriter {
                 prev.hash
             )));
         }
-        check_contiguous_block(&self.identity, block_id, self.prior)?;
+        check_contiguous_block(&self.identity.as_portable(), block_id, self.prior)?;
         let encoded =
             encode_default_shielded_block_with_options(block, allow_wide_fee_in_supplement)?;
         validate_payload_limit(block.height(), encoded.payload.len())?;
@@ -309,7 +311,7 @@ impl SettledShieldedSegmentWriter {
             .into_inner()
             .map_err(io::IntoInnerError::into_error)?;
         let index_offset = HEADER_LEN as u64 + u64::from(self.slab_len);
-        let header_bytes = ShieldedSegmentHeader {
+        let header_bytes = ShieldedSegmentHeader::new(ShieldedSegmentHeaderFields {
             network_tag: self.identity.network.id(),
             artifact_schema_version: self.identity.artifact_schema_version,
             segment_flags: 0,
@@ -319,7 +321,7 @@ impl SettledShieldedSegmentWriter {
             last_block_hash_wire: encode_internal_block_hash(self.identity.end_block.hash),
             slab_offset: HEADER_LEN as u64,
             index_offset,
-        }
+        })?
         .encode();
         write_all_at(staged_file.as_file(), &header_bytes, 0)?;
         let index_bytes = u64::from(block_count) * ROW_INDEX_ENTRY_LEN as u64;

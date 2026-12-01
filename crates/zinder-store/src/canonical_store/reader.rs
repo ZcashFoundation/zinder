@@ -758,18 +758,7 @@ fn read_compact_blocks_in_range(
     Ok(blocks)
 }
 
-/// Height order of a byte-bounded compact-block read.
-///
-/// The read starts at the end of its range this order visits first, so the
-/// blocks it keeps under its byte budget are the ones a stream in this order
-/// sends next.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum HeightOrder {
-    /// From the lowest height up.
-    Ascending,
-    /// From the highest height down.
-    Descending,
-}
+pub use zinder_segments::HeightOrder;
 
 /// Most rows one batch of a byte-bounded compact-block read fetches.
 const BOUNDED_COMPACT_BLOCK_BATCH_SIZE: usize = 16;
