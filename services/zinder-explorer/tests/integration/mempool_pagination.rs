@@ -1860,6 +1860,8 @@ fn seed_view_block(
             summary: Some(BlockSummary {
                 block_height: height,
                 block_hash: hash.to_owned(),
+                // The block summary consumer always records the parent hash.
+                previous_block_hash: "00".repeat(32),
                 transaction_count: 1,
                 confirmations: 1,
                 is_canonical: true,

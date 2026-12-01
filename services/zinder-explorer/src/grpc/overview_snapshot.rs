@@ -19,7 +19,7 @@ use prost::Message as _;
 use tonic::{Code, Request, Response, Status};
 use tonic_types::StatusExt as _;
 use zinder_core::{
-    BlockHeight,
+    BlockHeight, BlockId,
     explorer_reasons::{MEMPOOL_EVENT_COUNTS_NOT_INDEXED, WALLET_QUERY_CAPABILITY_NOT_SUPPORTED},
     wire::encode_height_key_ascending,
 };
@@ -46,6 +46,7 @@ use zinder_proto::wire::{
 };
 use zinder_runtime::AuthenticatedChannel;
 
+use super::block_view::{EpochBlocks, WalletEpochBlocks, annotate_summaries, epoch_tip_block};
 use super::chain_epoch::resolve_visible_tip;
 use super::chain_epoch::within_wallet_query_deadline;
 use super::error::ExplorerError;
@@ -88,12 +89,15 @@ pub(crate) async fn query_overview_snapshot(
     let anchor = anchor_to_wallet_tip(wallet_client).await?;
     let block_records =
         read_block_summary_records(materialized_view_store, anchor.tip_height, &limits)?;
-    let recent_blocks =
-        collect_recent_blocks(&block_records, limits.recent_blocks, anchor.tip_height);
+    let recent_blocks = recent_blocks_at_epoch(
+        &block_records,
+        limits.recent_blocks,
+        epoch_tip_block(&anchor.chain_epoch)?,
+        &mut WalletEpochBlocks::new(wallet_client, &anchor.chain_epoch),
+    )
+    .await?;
     let fee_summary = aggregate_fee_summary(&block_records, limits.fee_summary_blocks);
-    let tip_block_time_unix_seconds = recent_blocks
-        .first()
-        .map_or(0, |summary| summary.block_time_unix_seconds);
+    let tip_block_time_unix_seconds = tip_block_time(&recent_blocks);
     let recent_transactions = read_recent_transactions(
         materialized_view_store,
         anchor.tip_height,
@@ -225,25 +229,40 @@ fn read_block_summary_records(
     Ok(records)
 }
 
-fn collect_recent_blocks(
+/// Returns the newest `limit` of the height-ascending `records`, newest first.
+///
+/// The view keeps one row per height rather than per epoch, so a row counts
+/// as part of the epoch ending at `epoch_tip` only when its block is the
+/// epoch's block at that height. Such a row has `is_canonical` set and
+/// confirmations counted from `epoch_tip`; any other row has neither.
+async fn recent_blocks_at_epoch(
     records: &[BlockSummaryRecord],
     limit: u32,
-    canonical_tip_height: u32,
-) -> Vec<BlockSummary> {
+    epoch_tip: BlockId,
+    epoch_blocks: &mut impl EpochBlocks,
+) -> Result<Vec<BlockSummary>, Status> {
     let cap = usize::try_from(limit).unwrap_or(MAX_RECENT_BLOCKS_LIMIT as usize);
+    let present = records
+        .iter()
+        .filter(|record| record.summary.is_some())
+        .count();
     let mut summaries: Vec<BlockSummary> = records
         .iter()
-        .rev()
         .filter_map(|record| record.summary.clone())
-        .take(cap)
+        .skip(present.saturating_sub(cap))
         .collect();
-    for summary in &mut summaries {
-        summary.confirmations = canonical_tip_height
-            .saturating_sub(summary.block_height)
-            .saturating_add(1);
-        summary.is_canonical = true;
-    }
-    summaries
+    annotate_summaries(&mut summaries, epoch_tip, epoch_blocks).await?;
+    summaries.reverse();
+    Ok(summaries)
+}
+
+/// Returns the header time of the newest canonical block in the newest-first
+/// `recent_blocks`, so a replaced block's time never stands for the tip's.
+fn tip_block_time(recent_blocks: &[BlockSummary]) -> i64 {
+    recent_blocks
+        .iter()
+        .find(|summary| summary.is_canonical)
+        .map_or(0, |summary| summary.block_time_unix_seconds)
 }
 
 fn aggregate_fee_summary(records: &[BlockSummaryRecord], limit: u32) -> OverviewFeeSummary {
@@ -452,8 +471,152 @@ mod tests {
     use std::collections::HashMap;
 
     use tonic_types::ErrorDetails;
+    use zinder_core::BlockHash;
+    use zinder_core::wire::encode_rpc_block_hash_hex;
 
     use super::*;
+
+    fn block(height: u32, branch: u8) -> BlockId {
+        let mut bytes = [0; 32];
+        bytes[0] = branch;
+        bytes[1..5].copy_from_slice(&height.to_le_bytes());
+        BlockId::new(BlockHeight::new(height), BlockHash::from_bytes(bytes))
+    }
+
+    /// A view row for `block` whose header names `parent`.
+    fn record(block: BlockId, parent: BlockId) -> BlockSummaryRecord {
+        BlockSummaryRecord {
+            summary: Some(BlockSummary {
+                block_height: block.height.value(),
+                block_hash: encode_rpc_block_hash_hex(block.hash),
+                previous_block_hash: encode_rpc_block_hash_hex(parent.hash),
+                block_time_unix_seconds: i64::from(block.height.value()) * 75
+                    + i64::from(block.hash.as_bytes()[0]),
+                ..BlockSummary::default()
+            }),
+            ..BlockSummaryRecord::default()
+        }
+    }
+
+    /// The epoch's chain: branch 0 at every height up to `tip_height`.
+    struct EpochChain {
+        tip_height: u32,
+    }
+
+    impl EpochBlocks for EpochChain {
+        fn at_height(&mut self, height: u32) -> impl Future<Output = Result<BlockId, Status>> {
+            std::future::ready(if height <= self.tip_height {
+                Ok(block(height, 0))
+            } else {
+                Err(Status::internal(format!(
+                    "lookup above the tip at {height}"
+                )))
+            })
+        }
+    }
+
+    /// Height, `is_canonical`, and confirmations of each recent block.
+    fn annotations(recent_blocks: &[BlockSummary]) -> Vec<(u32, bool, u32)> {
+        recent_blocks
+            .iter()
+            .map(|summary| {
+                (
+                    summary.block_height,
+                    summary.is_canonical,
+                    summary.confirmations,
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn recent_block_replaced_on_the_epoch_is_not_canonical() -> Result<(), Status> {
+        // The epoch replaced block 2; the views still hold the old one there.
+        let records = [
+            record(block(1, 0), block(0, 0)),
+            record(block(2, 1), block(1, 0)),
+            record(block(3, 0), block(2, 0)),
+        ];
+
+        let recent_blocks = recent_blocks_at_epoch(
+            &records,
+            DEFAULT_RECENT_BLOCKS_LIMIT,
+            block(3, 0),
+            &mut EpochChain { tip_height: 3 },
+        )
+        .await?;
+
+        assert_eq!(
+            annotations(&recent_blocks),
+            [(3, true, 1), (2, false, 0), (1, true, 3)]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tip_time_comes_from_the_newest_canonical_block() -> Result<(), Status> {
+        // The epoch replaced block 3, the views' newest row, with another block.
+        let records = [
+            record(block(1, 0), block(0, 0)),
+            record(block(2, 0), block(1, 0)),
+            record(block(3, 1), block(2, 0)),
+        ];
+
+        let recent_blocks = recent_blocks_at_epoch(
+            &records,
+            DEFAULT_RECENT_BLOCKS_LIMIT,
+            block(3, 0),
+            &mut EpochChain { tip_height: 3 },
+        )
+        .await?;
+
+        assert_eq!(
+            annotations(&recent_blocks),
+            [(3, false, 0), (2, true, 2), (1, true, 3)]
+        );
+        assert_eq!(
+            tip_block_time(&recent_blocks),
+            recent_blocks[1].block_time_unix_seconds
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recent_block_above_the_epoch_tip_has_no_confirmations() -> Result<(), Status> {
+        let records = [
+            record(block(1, 0), block(0, 0)),
+            record(block(2, 0), block(1, 0)),
+            record(block(3, 0), block(2, 0)),
+        ];
+
+        let recent_blocks = recent_blocks_at_epoch(
+            &records,
+            DEFAULT_RECENT_BLOCKS_LIMIT,
+            block(2, 0),
+            &mut EpochChain { tip_height: 2 },
+        )
+        .await?;
+
+        assert_eq!(
+            annotations(&recent_blocks),
+            [(3, false, 0), (2, true, 1), (1, true, 2)]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recent_blocks_keep_only_the_newest_rows() -> Result<(), Status> {
+        let records: Vec<_> = (1..=5)
+            .map(|height| record(block(height, 0), block(height - 1, 0)))
+            .collect();
+
+        let recent_blocks =
+            recent_blocks_at_epoch(&records, 2, block(5, 0), &mut EpochChain { tip_height: 5 })
+                .await?;
+
+        assert_eq!(annotations(&recent_blocks), [(5, true, 1), (4, true, 2)]);
+        Ok(())
+    }
 
     fn status_with_capability_detail(
         code: Code,
