@@ -281,7 +281,7 @@ exercises it.
 | `parity-compat` | Node-facing pull requests and nightly | Live parity against a reference lightwalletd and a pinned CBB light client, on both nodes, from binaries that `build parity binaries` compiles once |
 | `binary-archives` | Pull requests and `main` pushes that touch build inputs | Release binary archives for both platforms |
 | `build-images` | Pull requests and `main` pushes that touch images or deployment files | Deployment admission and runtime image smoke builds |
-| `edge-images` | Manual dispatch from a branch (`main` or feature branch) | Builds, smoke tests, and pushes `edge` / `edge-<commit>` from `main`, or isolated `exp-branch-<slug>-<ref-hash>` / `exp-sha-<commit>` images (and optional `zinder-bench`) from another branch, as [Releasing](releasing.md#validate-main-with-an-edge-image) describes |
+| `edge-images` | Manual dispatch from a branch (`main` or feature branch) | Builds, smoke tests, and pushes `edge` / `edge-<commit>` from `main`, or isolated `exp-branch-<slug>-<ref-hash>` / `exp-sha-<ref-hash>-<commit>` images (and optional `zinder-bench`) from another branch, as [Releasing](releasing.md#validate-main-with-an-edge-image) describes |
 
 The `ci-pr` Rust jobs run in parallel:
 

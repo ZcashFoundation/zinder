@@ -5,7 +5,7 @@ name: edge-images
 # with the restored BuildKit Cargo cache and publishes `edge` and
 # `edge-<commit>` on ghcr.io/<owner>/zinder. Dispatched from another branch
 # (`refs/heads/<branch>`), it publishes isolated `exp-branch-<slug>-<ref-hash>`
-# and `exp-sha-<commit>` tags on ghcr.io/<owner>/zinder (plus optional
+# and `exp-sha-<ref-hash>-<commit>` tags on ghcr.io/<owner>/zinder (plus optional
 # ghcr.io/<owner>/zinder-bench when `include_bench` is enabled) so branch work
 # can be deployed and tested without affecting `main` or `edge`. Neither path
 # needs release environment approval or writes version or `latest` tags. See
@@ -110,7 +110,7 @@ jobs:
             fi
             channel="exp"
             primary_tag="exp-branch-${branch_slug}-${ref_hash}"
-            commit_tag="exp-sha-${commit}"
+            commit_tag="exp-sha-${ref_hash}-${commit}"
             description="Experimental Zinder runtime built from branch ${branch_slug} (${ref_hash}) for validation"
           fi
 
@@ -137,8 +137,8 @@ jobs:
               echo "::error::Experimental tag collides with reserved namespace ('${primary_tag}', '${commit_tag}')."
               exit 1
             fi
-            if [[ ! "$primary_tag" =~ $branch_tag_pattern ]] || [[ "$commit_tag" != "exp-sha-${commit}" ]]; then
-              echo "::error::Experimental channel must publish exp-branch-<slug>-<ref-hash> and exp-sha-<commit> tags only (got '${primary_tag}' and '${commit_tag}')."
+            if [[ ! "$primary_tag" =~ $branch_tag_pattern ]] || [[ "$commit_tag" != "exp-sha-${ref_hash}-${commit}" ]]; then
+              echo "::error::Experimental channel must publish exp-branch-<slug>-<ref-hash> and exp-sha-<ref-hash>-<commit> tags only (got '${primary_tag}' and '${commit_tag}')."
               exit 1
             fi
           fi
@@ -411,9 +411,11 @@ jobs:
           if [[ "$CHANNEL" == "edge" ]]; then
             [[ "$DISPATCH_REF" == "refs/heads/main" && "$PRIMARY_TAG" == "edge" && "$COMMIT_TAG" == "edge-${COMMIT}" ]]
           elif [[ "$CHANNEL" == "exp" ]]; then
-            branch_tag_pattern='^exp-branch-[a-z0-9._-]+-[0-9a-f]{8}$'
+            expected_ref_hash="$(printf '%s' "$DISPATCH_REF" | sha256sum | awk '{print substr($1, 1, 8)}')"
+            [[ "$expected_ref_hash" =~ ^[0-9a-f]{8}$ ]]
+            branch_tag_pattern="^exp-branch-[a-z0-9._-]+-${expected_ref_hash}$"
             [[ "$DISPATCH_REF" == refs/heads/* && "$DISPATCH_REF" != "refs/heads/main" ]]
-            [[ "$PRIMARY_TAG" =~ $branch_tag_pattern && "$COMMIT_TAG" == "exp-sha-${COMMIT}" ]]
+            [[ "$PRIMARY_TAG" =~ $branch_tag_pattern && "$COMMIT_TAG" == "exp-sha-${expected_ref_hash}-${COMMIT}" ]]
           else
             echo "::error::Unexpected channel '${CHANNEL}'."
             exit 1
@@ -458,9 +460,11 @@ jobs:
           BENCH_METADATA_JSON: ${{ steps.bench_meta.outputs.json }}
         run: |
           set -euo pipefail
-          branch_tag_pattern='^exp-branch-[a-z0-9._-]+-[0-9a-f]{8}$'
+          expected_ref_hash="$(printf '%s' "$DISPATCH_REF" | sha256sum | awk '{print substr($1, 1, 8)}')"
+          [[ "$expected_ref_hash" =~ ^[0-9a-f]{8}$ ]]
+          branch_tag_pattern="^exp-branch-[a-z0-9._-]+-${expected_ref_hash}$"
           [[ "$CHANNEL" == "exp" && "$DISPATCH_REF" == refs/heads/* && "$DISPATCH_REF" != "refs/heads/main" ]]
-          [[ "$PRIMARY_TAG" =~ $branch_tag_pattern && "$COMMIT_TAG" == "exp-sha-${COMMIT}" ]]
+          [[ "$PRIMARY_TAG" =~ $branch_tag_pattern && "$COMMIT_TAG" == "exp-sha-${expected_ref_hash}-${COMMIT}" ]]
 
           mapfile -t tag_args < <(jq -r '.tags[] | "--tag", .' <<< "$BENCH_METADATA_JSON")
           [[ "${#tag_args[@]}" -eq 4 ]]

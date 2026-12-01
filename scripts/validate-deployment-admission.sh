@@ -1354,12 +1354,14 @@ EOF
 
   # shellcheck disable=SC2016
   if ! grep -Fq 'printf -v escaped_ref '\''%q'\'' "$DISPATCH_REF"' "$edge_images_workflow" \
+    || [[ "$(grep -Fc 'exp-sha-${expected_ref_hash}-${COMMIT}' "$edge_images_workflow")" -ne 2 ]] \
     || [[ "$(grep -Fc -- '--source-ref ${escaped_ref}' "$edge_images_workflow")" -ne 2 ]] \
     || ! grep -Fq "echo '~~~~bash'" "$edge_images_workflow" \
     || grep -Eq -- '--source-ref[[:space:]]+("\$\{?DISPATCH_REF\}?"|\$\{?DISPATCH_REF\}?)' "$edge_images_workflow"; then
     cat >&2 <<'EOF'
-release admission rejected: edge-images.yml must shell-escape DISPATCH_REF in
-all generated verification commands and render them inside fenced bash blocks.
+release admission rejected: edge-images.yml must enforce ref-hashed experimental
+commit tags in both merge jobs, shell-escape DISPATCH_REF in all generated
+verification commands, and render them inside fenced bash blocks.
 EOF
     exit 1
   fi
@@ -1484,28 +1486,35 @@ EOF
   fi
   tag_a="$(read_edge_output "$edge_out_a" primary_tag)"
   tag_b="$(read_edge_output "$edge_out_b" primary_tag)"
+  commit_tag_a="$(read_edge_output "$edge_out_a" commit_tag)"
+  commit_tag_b="$(read_edge_output "$edge_out_b" commit_tag)"
   expected_hash_a="$(printf '%s' "refs/heads/feature/a" | sha256sum | awk '{print substr($1, 1, 8)}')"
   if [[ "$tag_a" != "exp-branch-feature-a-${expected_hash_a}" ]] \
     || [[ ! "$tag_b" =~ ^exp-branch-feature-a-[0-9a-f]{8}$ ]] \
     || [[ "$tag_a" == "$tag_b" ]] \
-    || [[ "$(read_edge_output "$edge_out_a" commit_tag)" != "exp-sha-${edge_commit}" ]] \
+    || [[ "$commit_tag_a" != "exp-sha-${expected_hash_a}-${edge_commit}" ]] \
+    || [[ ! "$commit_tag_b" =~ ^exp-sha-[0-9a-f]{8}-${edge_commit}$ ]] \
+    || [[ "$commit_tag_a" == "$commit_tag_b" ]] \
     || [[ "$(read_edge_output "$edge_out_a" include_bench)" != "true" ]] \
     || [[ "$(read_edge_output "$edge_out_b" include_bench)" != "false" ]]; then
-    echo "release admission rejected: branch tags for distinct refs collided or violated exp-branch-/exp-sha- namespaces" >&2
+    echo "release admission rejected: branch tags or commit tags for distinct refs at the same commit collided or violated exp-branch-/exp-sha- namespaces" >&2
     exit 1
   fi
 
-  # 5. Branches named after any commit SHA (current or foreign) remain valid and never collide with exp-sha-<sha>.
+  # 5. Branches named after any commit SHA (current or foreign) remain valid and never collide with exp-sha-<ref-hash>-<sha>.
   foreign_sha="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
   for sha_branch in "$foreign_sha" "$edge_commit"; do
     if ! run_edge_resolver "refs/heads/${sha_branch}" "false" "$edge_out" >/dev/null 2>&1; then
       echo "release admission rejected: SHA-shaped branch '${sha_branch}' failed resolution" >&2
       exit 1
     fi
+    expected_sha_ref_hash="$(printf '%s' "refs/heads/${sha_branch}" | sha256sum | awk '{print substr($1, 1, 8)}')"
     sha_primary="$(read_edge_output "$edge_out" primary_tag)"
-    if [[ ! "$sha_primary" =~ ^exp-branch-${sha_branch}-[0-9a-f]{8}$ ]] \
-      || [[ "$(read_edge_output "$edge_out" commit_tag)" != "exp-sha-${edge_commit}" ]]; then
-      echo "release admission rejected: SHA-shaped branch '${sha_branch}' did not stay isolated in exp-branch-*" >&2
+    sha_commit="$(read_edge_output "$edge_out" commit_tag)"
+    if [[ ! "$sha_primary" =~ ^exp-branch-${sha_branch}-${expected_sha_ref_hash}$ ]] \
+      || [[ "$sha_commit" != "exp-sha-${expected_sha_ref_hash}-${edge_commit}" ]] \
+      || [[ "$sha_primary" == "$sha_commit" ]]; then
+      echo "release admission rejected: SHA-shaped branch '${sha_branch}' did not stay isolated in exp-branch-*/exp-sha-*" >&2
       exit 1
     fi
   done
@@ -1557,7 +1566,7 @@ EOF
     IMAGE="ghcr.io/zcashfoundation/zinder" \
     BENCH_IMAGE="ghcr.io/zcashfoundation/zinder-bench" \
     PRIMARY_TAG="exp-branch-feature-id-uname-pwn-12345678" \
-    COMMIT_TAG="exp-sha-${edge_commit}" \
+    COMMIT_TAG="exp-sha-12345678-${edge_commit}" \
     DIGEST="sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
     BENCH_DIGEST="sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" \
     GITHUB_REPOSITORY="ZcashFoundation/zinder" \

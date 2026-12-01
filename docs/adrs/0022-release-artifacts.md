@@ -117,8 +117,10 @@ the release claiming precision it does not have for native libraries.
     - From any non-`main` branch: publishes `exp-branch-<slug>-<ref-hash>`
       (sanitized lowercase OCI slug with an 8-hex SHA-256 suffix derived from
       `refs/heads/<branch>` so distinct branches never collide) and
-      `exp-sha-<commit>` on `ghcr.io/zcashfoundation/zinder`. Setting
-      `include_bench=true` on a non-`main` branch also publishes
+      `exp-sha-<ref-hash>-<commit>` on `ghcr.io/zcashfoundation/zinder` (so
+      concurrent or sequential dispatches from distinct branches sharing the
+      same commit never overwrite each other's image or provenance binding).
+      Setting `include_bench=true` on a non-`main` branch also publishes
       `ghcr.io/zcashfoundation/zinder-bench` under the same `exp-*` tags so
       benchmark campaigns can validate unmerged branch changes.
 
@@ -209,7 +211,7 @@ The release procedure and how operators verify a download are in
 
 ## Revision history
 
-- 2026-12-01. Extended decision 12 so `edge-images` also supports manual dispatches from non-`main` branches under isolated `exp-branch-<slug>-<ref-hash>` and `exp-sha-<commit>` tags (plus optional `zinder-bench` when `include_bench=true`).
+- 2026-12-01. Extended decision 12 so `edge-images` also supports manual dispatches from non-`main` branches under isolated `exp-branch-<slug>-<ref-hash>` and `exp-sha-<ref-hash>-<commit>` tags (plus optional `zinder-bench` when `include_bench=true`).
 - 2026-11-29. Decision 12 adds on-demand `edge` images from `main` for pre-release validation, and decision 6 scopes the approval gate to release publication.
 - 2026-11-28. Added portable image tags and a digest-pinned personal-node Compose manifest for baseline x86-64 hosts.
 - 2026-11-28. Decisions 10 and 11 record the implemented contract packaging, remaining SDK rollout gate, and workspace MSRV policy.

@@ -1684,6 +1684,15 @@ expect_rejected \
   "an edge-images workflow whose branch tag omits the ref hash suffix" \
   --edge-images-workflow "$unhashed_slug_edge_workflow"
 
+shared_commit_tag_edge_workflow="$temporary_directory/shared-commit-tag-edge-images.yml"
+# shellcheck disable=SC2016
+sed 's/commit_tag="exp-sha-\${ref_hash}-\${commit}"/commit_tag="exp-sha-00000000-${commit}"/' \
+  "$repository_root/.github/workflows/edge-images.yml" \
+  > "$shared_commit_tag_edge_workflow"
+expect_rejected \
+  "an edge-images workflow whose experimental commit tag omits the ref hash" \
+  --edge-images-workflow "$shared_commit_tag_edge_workflow"
+
 no_unknown_key_edge_workflow="$temporary_directory/no-unknown-key-edge-images.yml"
 sed 's/ZINDER_UNKNOWN__SMOKE_KEY=1/ZINDER_NOOP=1/g' \
   "$repository_root/.github/workflows/edge-images.yml" \

@@ -104,9 +104,9 @@ moving `edge` tag, dispatch `edge-images.yml` from that branch. Non-`main`
 dispatches restore cached third-party layers read-only, never save caches, and
 publish under isolated `exp-branch-<slug>-<ref-hash>` (sanitized lowercase OCI
 slug plus an 8-hex SHA-256 suffix of `refs/heads/<branch>`) and
-`exp-sha-<commit>` tags. Set `-f include_bench=true` when the validation
-campaign also needs `ghcr.io/zcashfoundation/zinder-bench` at the same `exp-*`
-tags.
+`exp-sha-<ref-hash>-<commit>` tags. Set `-f include_bench=true` when the
+validation campaign also needs `ghcr.io/zcashfoundation/zinder-bench` at the
+same `exp-*` tags.
 
 1. Dispatch the workflow from your branch, noting the time first:
 
@@ -137,7 +137,8 @@ tags.
 
    ```bash
    image=ghcr.io/zcashfoundation/zinder
-   digest="$(docker buildx imagetools inspect "${image}:exp-sha-${commit}" --format '{{json .Manifest}}' | jq -er '.digest')"
+   ref_hash="$(printf '%s' "refs/heads/${branch}" | sha256sum | awk '{print substr($1, 1, 8)}')"
+   digest="$(docker buildx imagetools inspect "${image}:exp-sha-${ref_hash}-${commit}" --format '{{json .Manifest}}' | jq -er '.digest')"
    gh attestation verify "oci://${image}@${digest}" \
      --repo ZcashFoundation/zinder \
      --signer-workflow ZcashFoundation/zinder/.github/workflows/edge-images.yml \
@@ -148,9 +149,9 @@ tags.
    ```
 
    If `include_bench=true` was set, inspect and verify
-   `ghcr.io/zcashfoundation/zinder-bench:exp-sha-${commit}` the same way. Pin the
-   verified `@sha256:...` digest in experimental deployments rather than the
-   mutable `exp-branch-<slug>-<ref-hash>` tag.
+   `ghcr.io/zcashfoundation/zinder-bench:exp-sha-${ref_hash}-${commit}` the same
+   way. Pin the verified `@sha256:...` digest in experimental deployments rather
+   than the mutable `exp-branch-<slug>-<ref-hash>` tag.
 
 ## Prepare the release
 
