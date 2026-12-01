@@ -10,13 +10,13 @@ Most settings have working defaults. A wallet-serving deployment of `zinder-inge
 | --- | --- | --- |
 | `deployment.profile` | ingest, projector, query, compat | `wallet` (recommended production default: complete history without raw blobs; requires a verified primary `[node]`), `explorer` (adds Explorer views, `ExplorerQuery`, and `zinder-compat-cipherscan`), or `light-wallet` (ingest and compat only). Combine any preset with `storage.full_blocks = true` (`--full-blocks`) to retain full serialized blocks and transaction slices locally (`storage.raw_blob_policy = "all"`). |
 | `network.name` | all | `zcash-mainnet`, `zcash-testnet`, or `zcash-regtest` |
-| `node.json_rpc_addr` | ingest; query and compat to broadcast and serve lean-mode transaction bytes | JSON-RPC URL of an archive Zebra or Zakura node |
+| `node.json_rpc_addr` | ingest; query and compat to broadcast and serve lean-mode transaction bytes | JSON-RPC URL of a Zebra or Zakura node. Building a store needs an archive node; a pruned node can follow an existing store. See [The node sections](#the-node-sections). |
 | `node.auth.method` | wherever `[node]` is set | `cookie`, with a cookie file in `node.auth.path`; or `basic`, with `node.auth.username` and `node.auth.password` |
 | `ingest.source` | ingest | `"zebra-json-rpc"` (default) or `"zebra-indexer-grpc"` (binary block fetch; requires `node.indexer_grpc_addr`) |
 | `storage.path` | ingest, projector, query, compat, explorer | Canonical store directory |
 | `wallet.path` | projector, query, compat | Wallet store directory |
 | `storage.secondary_path`, `wallet.secondary_path` | projector, query, compat, explorer | A directory for each process, never shared (`wallet.secondary_path` applies to `query` and `compat`) |
-| `projector.build_owner_hex` | projector | A stable value of 32 hexadecimal characters |
+| `projector.build_owner_hex` | projector | Optional: 32 hexadecimal characters, fixed across restarts and different for each live projector. When unset, the projector keeps a generated owner in `<wallet_path>.build-owner`. |
 | `projector.lease_duration_seconds` | projector | At least `14400` |
 | `ingest_control.bearer_token_path` | ingest, projector, query, compat | File holding a shared secret. Ingest requires it when `ingest_control.listen_addr` is not a loopback address. |
 | `security.allow_public_bind` | plaintext listeners bound to `0.0.0.0`, `::`, or a public address | `true` on a network that restricts access to your proxy |
@@ -29,7 +29,7 @@ The unified `ghcr.io/zcashfoundation/zinder` OCI image runs `zinder serve` (or `
 
 ## Deployment profiles
 
-Set `deployment.profile` on each participating runtime, or pass `--preset` to `zinder serve` / `zinder index` (`light-wallet`, `wallet` default, or `explorer`; add `--full-blocks` or `storage.full_blocks = true` on any preset to retain full raw blocks). Matching explicit settings are accepted; conflicting settings fail configuration resolution. `--print-config` prints the profile and omits the settings it supplies.
+Set `deployment.profile` on each participating runtime, or pass `--preset` to `zinder serve` / `zinder index` (`light-wallet`, `wallet` default, or `explorer`; add `--full-blocks` or `storage.full_blocks = true` on any preset to retain full raw blocks). Matching explicit settings are accepted; conflicting settings fail configuration resolution. `--print-config` prints the profile and omits the settings it supplies. `--preset lightwalletd` is an alias for `--preset light-wallet`.
 
 | Profile | Canonical modules | Raw blobs | Serving |
 | --- | --- | --- | --- |
@@ -60,7 +60,7 @@ An environment variable name is `ZINDER_` followed by the TOML path in uppercase
 
 The loader enforces these rules:
 
-- Every runtime and the unified `zinder` supervisor deserialize into one strict typed `ZinderConfig` schema covering all 18 sections (`deployment`, `observability`, `network`, `ops`, `security`, `storage`, `wallet`, `node`, `node_fallbacks`, `retention`, `ingest_control`, `projector_control`, `ingest`, `projector`, `query`, `compat`, `explorer`, `cipherscan`). Unknown sections, unknown fields, and typos fail startup even in inactive roles' sections. Empty or whitespace-only environment values and literal `[REDACTED]` placeholders fail closed; use `"none"` to opt out of a default-enabled toggle such as `ops.listen_addr`. For a rejected variable, the error names it and suggests a correction.
+- Every runtime and the unified `zinder` supervisor deserialize into one strict typed `ZinderConfig` schema covering these sections (`deployment`, `observability`, `network`, `ops`, `security`, `storage`, `wallet`, `node`, `node_fallbacks`, `retention`, `ingest_control`, `projector_control`, `ingest`, `projector`, `query`, `compat`, `explorer`, `materializer`, `cipherscan`). Unknown sections, unknown fields, and typos fail startup even in inactive roles' sections. Empty or whitespace-only environment values and literal `[REDACTED]` placeholders fail closed; use `"none"` to opt out of a default-enabled toggle such as `ops.listen_addr`. For a rejected variable, the error names it and suggests a correction.
 - Cross-field rules are checked before storage opens or a listener binds.
 - `--print-config` prints the merged configuration as TOML without opening storage, creating persisted state on disk, or binding. Passwords, inline cookies, inline TLS PEMs (`*_pem`), and inline bearer tokens (`bearer_token`, `checkpoint_bearer_token`) are redacted.
 - `ZINDER_TEST_*` variables never reach the loader. They are test-only knobs.
@@ -69,14 +69,7 @@ The loader enforces these rules:
 
 ### Renamed keys
 
-Zinder v0.29.0 replaced the projector's `storage.canonical_path` and `storage.canonical_secondary_path` with `storage.path` and `storage.secondary_path`, the keys every other runtime already used. The strict loader rejects the old names with `unknown field`, and the error names the replacement. A projector configuration that still sets them fails at startup until you rename them.
-
-| Removed key | Removed environment variable | Replacement | Replacement environment variable |
-| --- | --- | --- | --- |
-| `storage.canonical_path` | `ZINDER_STORAGE__CANONICAL_PATH` | `storage.path` | `ZINDER_STORAGE__PATH` |
-| `storage.canonical_secondary_path` | `ZINDER_STORAGE__CANONICAL_SECONDARY_PATH` | `storage.secondary_path` | `ZINDER_STORAGE__SECONDARY_PATH` |
-
-The values keep their meaning, so you rename the key and leave the path alone. The `--canonical-path` and `--canonical-secondary-path` flags on `zinder-projector` are unchanged.
+Every runtime, the projector included, reads its stores from `storage.path` and `storage.secondary_path`. The strict loader rejects `storage.canonical_path` and `storage.canonical_secondary_path`, and their `ZINDER_STORAGE__CANONICAL_PATH` and `ZINDER_STORAGE__CANONICAL_SECONDARY_PATH` variables, with `unknown field`, and the error names the replacement. Rename the key and keep the path. On `zinder-projector`, the matching command-line flags are `--canonical-path` and `--canonical-secondary-path`.
 
 [ADR-0021](../adrs/0021-shared-configuration-sections.md) records why sections such as `[node]`, `[ops]`, and `[security]` are shared by every runtime.
 
@@ -218,8 +211,8 @@ Every `ZINDER_*` variable maps directly into the unified `ZinderConfig` schema (
 | `ZINDER_PROJECTOR_CONTROL__BEARER_TOKEN_PATH` | zinder-projector | When `projector control is enabled` | `projector_control.bearer_token_path` | Path to the token required by ProjectorControl and presented as the canonical checkpoint capability. Mutually exclusive with `ZINDER_PROJECTOR_CONTROL__BEARER_TOKEN`. |
 | `ZINDER_PROJECTOR_CONTROL__BEARER_TOKEN` | zinder-projector | When `projector control is enabled` | `projector_control.bearer_token` | Inline token required by ProjectorControl and presented as the canonical checkpoint capability. Mutually exclusive with `ZINDER_PROJECTOR_CONTROL__BEARER_TOKEN_PATH`. Redacted in `--print-config` and structured logs. (sensitive; redacted) |
 | `ZINDER_PROJECTOR_CONTROL__CHECKPOINT_STAGING_ROOT` | zinder-projector | Optional | `projector_control.checkpoint_staging_root` | Shared candidate root whose realpath must match ingest_control.checkpoint_staging_root (defaults to `<storage.data_dir>/checkpoints` when `storage.data_dir` is set, or `/var/lib/zinder/checkpoints`). The projector sends only a SHA-256 root binding to canonical control, never a path. |
-| `ZINDER_STORAGE__PATH` | zinder-ingest, zinder-projector, zinder-materializer, zinder-query, zinder-compat-lightwalletd, zinder-explorer | Optional | `storage.path` | Canonical RocksDB store directory. Defaults to `<storage.data_dir>/canonical` or `/var/lib/zinder/canonical` unless explicit secondary paths omit it. Ingest writes the primary store here; the materializer writes and Explorer reads the materialized-view store beneath this directory; projector, query, and lightwalletd open the canonical store as a secondary. |
-| `ZINDER_STORAGE__SECONDARY_PATH` | zinder-projector, zinder-materializer, zinder-query, zinder-compat-lightwalletd, zinder-explorer | Optional | `storage.secondary_path` | Process-unique RocksDB secondary metadata directory. Defaults under `storage.data_dir` (`<data_dir>/canonical-secondary/<service>` or `<data_dir>/explorer`) or `/var/lib/zinder` when all storage paths are omitted; required when explicit storage paths omit it. Never share this path across reader processes. |
+| `ZINDER_STORAGE__PATH` | zinder-ingest, zinder-projector, zinder-materializer, zinder-query, zinder-compat-lightwalletd, zinder-explorer | Optional | `storage.path` | Canonical RocksDB store directory. Defaults to `<storage.data_dir>/canonical` or `/var/lib/zinder/canonical`; query and lightwalletd require it when explicit storage paths omit it. Ingest writes the primary store here; the materializer writes and Explorer reads the materialized-view store in the `materialized-views` subdirectory of this directory; projector, the materializer, query, lightwalletd, and Explorer open the canonical store as a secondary. |
+| `ZINDER_STORAGE__SECONDARY_PATH` | zinder-projector, zinder-materializer, zinder-query, zinder-compat-lightwalletd, zinder-explorer | Optional | `storage.secondary_path` | Process-unique RocksDB secondary metadata directory. With `storage.data_dir` set, defaults to `<data_dir>/canonical-secondary/<service>` (`<service>` is `projector`, `materializer`, `query`, or `compat-lightwalletd`), or `<data_dir>/explorer` for Explorer. Without it, query and lightwalletd default to `/var/lib/zinder/canonical-secondary/<service>` when all storage paths are omitted and require it when explicit storage paths omit it; projector defaults to `/var/lib/zinder/projector/canonical-secondary`, the materializer to `/var/lib/zinder/canonical-secondary/materializer`, and Explorer to `/var/lib/zinder/explorer/secondary`. Explorer creates the directory, including missing parents, once a canonical store exists. Under `zinder serve` and `zinder index`, a set value is a base directory and each role uses its own subdirectory of it. With `storage.path` set and this unset, the roles use subdirectories of `.secondaries` beside `storage.path`. Never share this path across reader processes. |
 | `ZINDER_STORAGE__INITIAL_CATCHUP_TIMEOUT_MS` | zinder-query, zinder-compat-lightwalletd | Optional | `storage.initial_catchup_timeout_ms` | Maximum startup RocksDB secondary catchup duration before a reader starts with the opened secondary and lets /readyz report replica lag. Defaults to 30000. |
 | `ZINDER_STORAGE__SECONDARY_CATCHUP_INTERVAL_MS` | zinder-query, zinder-compat-lightwalletd | Optional | `storage.secondary_catchup_interval_ms` | Cadence of RocksDB secondary catchup ticks in milliseconds. Defaults to 1000. Must be greater than zero. |
 | `ZINDER_STORAGE__SECONDARY_REPLICA_LAG_THRESHOLD_CHAIN_EPOCHS` | zinder-query, zinder-compat-lightwalletd | Optional | `storage.secondary_replica_lag_threshold_chain_epochs` | Chain epochs the secondary may trail the primary before `/readyz` reports replica lag. Defaults to 4. |
@@ -405,12 +398,11 @@ encodings enabled, the client's `grpc-accept-encoding` order picks one.
 
 Compression costs server CPU on every response message. It is most expensive
 on block ranges. An uncompressed `GetBlockRange` stream sends the stored
-blocks without encoding them again. A compressed stream compresses each block,
-and on a 10,000-block Mainnet range gzip took about 40 times the reader CPU of
-the uncompressed stream. Compact blocks are mostly note ciphertext, which
-does not compress. On an 11-block Mainnet range near the tip, the gzip body was
-4.6% larger than the uncompressed one. Before you enable compression, measure
-the bandwidth it saves for your clients against the reader CPU it costs.
+blocks without encoding them again. A compressed stream compresses each block.
+Compact blocks are mostly note ciphertext, which does not compress, so a
+compressed range can be slightly larger than the uncompressed one. Before you
+enable compression, measure the bandwidth it saves for your clients against the
+reader CPU it costs.
 
 Python grpcio advertises `gzip` on every channel by default. A listener that
 enables `gzip` therefore compresses for those clients even when they never

@@ -24,19 +24,24 @@ Operators run the unified `zinder` binary (`services/zinder`):
 - `zinder serve [--preset <light-wallet|wallet|explorer>]`: supervises the selected role processes in one container or host process, exposing T=0 `/healthz`, `/readyz`, and aggregated `/metrics` on `:9108`. Adding `--readers-only` runs only serving readers against an existing writer.
 - `zinder index [--preset <light-wallet|wallet|explorer>]`: runs the canonical writer (and the projector for `wallet` and `explorer`, plus the materializer for `explorer`) cleanly separated from reader processes, as in the two-container [Docker Compose deployment](../../deploy/docker-compose.yml).
 - `zinder run <role>`: invokes an individual role process directly (`ingest`, `projector`, `materializer`, `query`, `compat-lightwalletd`, `explorer`, or `compat-cipherscan`). Thin per-crate binaries also remain in the workspace.
+- `zinder snapshot` and `zinder backup`: export and restore edge snapshots and private backups ([Backups and edge snapshots](../runbooks/private-backups.md)).
+- `zinder config <print|validate>`: prints or validates the effective configuration across the active roles.
+- `zinder healthcheck`: probes the `/healthz` or `/readyz` endpoint for container health checks ([Container healthcheck](../reference/readiness.md#container-healthcheck)).
+- `zinder dev darkside`: runs a scriptable in-memory test server for wallet SDKs ([Run Darkside in wallet SDK CI](../runbooks/testing.md#run-darkside-in-wallet-sdk-ci)).
 
 Inside those presets, Zinder separates storage writes from reads cleanly. A deployment keeps the RocksDB stores its runtimes need on one host filesystem. Each store has exactly one writer, and every other runtime opens it read-only as a RocksDB secondary.
 
 | Role | What it does | Writes | Reads | Presets |
 | --- | --- | --- | --- | --- |
-| `zinder-ingest` | Follows the node, builds the canonical index, handles reorgs, tracks the mempool, and serves a private control API | Canonical store | Node JSON-RPC and indexer gRPC (for mempool when configured) | All |
+| `zinder-ingest` | Follows the node, builds the canonical index, handles reorgs, tracks the mempool, and serves a private control API | Canonical store | Node JSON-RPC, and optionally Indexer gRPC ([node source boundary](node-source-boundary.md)) | All |
 | `zinder-projector` | Builds and follows the wallet store from canonical chain events | Wallet store | Canonical store, ingest control | `wallet`, `explorer` |
 | `zinder-materializer` | Builds and follows the Explorer views from canonical blocks and chain events | Materialized-view store | Canonical store, ingest control for the writer's phase | `explorer` |
 | `zinder-query` | Serves the native `WalletQuery` gRPC protocol and broadcasts transactions | Nothing | Canonical and wallet stores, ingest control, node for broadcast | `wallet`, `explorer` |
-| `zinder-compat-lightwalletd` | Serves the lightwalletd `CompactTxStreamer` protocol (plus gRPC-Web) | Nothing | Canonical store and ingest control (plus wallet store and optional node in `wallet`/`explorer`; node forwarding in `light-wallet`) | All |
+| `zinder-compat-lightwalletd` | Serves the lightwalletd `CompactTxStreamer` protocol | Nothing | Canonical store and ingest control (plus wallet store and optional node in `wallet`/`explorer`; node forwarding in `light-wallet`) | All |
 | `zinder-explorer` | Serves `ExplorerQuery` for block explorers | Nothing | Canonical secondary store, optional materialized-view store, optional `WalletQuery`, optional `[node]` for tip observation | `explorer` (or standalone) |
 | `zinder-compat-cipherscan` | Serves Cipherscan-compatible REST and WebSocket endpoints | Nothing | `ExplorerQuery` and `WalletQuery` | `explorer` (or standalone) |
-| `zinder-compat-lightwalletd` | Translates `CompactTxStreamer` gRPC queries and streams canonical `ZSHRNG02` settled segments and `live_tail_block` wire payloads directly | gRPC endpoint | Canonical/wallet secondaries + `IngestControl` (and node for `light-wallet`) | Optional (`light-wallet` / `wallet`) |
+
+`zinder-query`, `zinder-compat-lightwalletd`, and `zinder-explorer` also serve gRPC-Web for configured [browser origins](../reference/configuration.md#browser-origins).
 
 The three stores hold different things:
 
@@ -46,8 +51,8 @@ The three stores hold different things:
 - The **wallet store** holds transparent address indexes: unspent outputs,
   spent outputs, address history, and balances. It is derived entirely from the
   canonical store and can be rebuilt from it.
-- The **materialized-view store** holds optional explorer aggregates. It is
-  rebuildable, isolated from wallet storage, and never blocks wallet data reads when run separately; under `zinder serve --preset explorer`, Explorer and Cipherscan share the supervisor's `/readyz` and fail-fast exit boundary.
+- The **materialized-view store** holds optional explorer aggregates, built by
+  `zinder-materializer`. It is rebuildable and isolated from wallet storage, so it never blocks wallet data reads when run separately. Under `zinder serve --preset explorer`, Explorer and Cipherscan share the supervisor's `/readyz` and fail-fast exit boundary.
 
 ### Logical architecture & presets
 

@@ -767,7 +767,7 @@ const OPS_CONTROL_STORAGE_DOCS: &[EnvVarDoc] = &[
         ],
         requirement: Requirement::Optional,
         sensitive: false,
-        description: "Canonical RocksDB store directory. Defaults to `<storage.data_dir>/canonical` or `/var/lib/zinder/canonical` unless explicit secondary paths omit it. Ingest writes the primary store here; the materializer writes and Explorer reads the materialized-view store beneath this directory; projector, query, and lightwalletd open the canonical store as a secondary.",
+        description: "Canonical RocksDB store directory. Defaults to `<storage.data_dir>/canonical` or `/var/lib/zinder/canonical`; query and lightwalletd require it when explicit storage paths omit it. Ingest writes the primary store here; the materializer writes and Explorer reads the materialized-view store in the `materialized-views` subdirectory of this directory; projector, the materializer, query, lightwalletd, and Explorer open the canonical store as a secondary.",
     },
     EnvVarDoc {
         name: "ZINDER_STORAGE__SECONDARY_PATH",
@@ -781,7 +781,7 @@ const OPS_CONTROL_STORAGE_DOCS: &[EnvVarDoc] = &[
         ],
         requirement: Requirement::Optional,
         sensitive: false,
-        description: "Process-unique RocksDB secondary metadata directory. Defaults under `storage.data_dir` (`<data_dir>/canonical-secondary/<service>` or `<data_dir>/explorer`) or `/var/lib/zinder` when all storage paths are omitted; required when explicit storage paths omit it. Never share this path across reader processes.",
+        description: "Process-unique RocksDB secondary metadata directory. With `storage.data_dir` set, defaults to `<data_dir>/canonical-secondary/<service>` (`<service>` is `projector`, `materializer`, `query`, or `compat-lightwalletd`), or `<data_dir>/explorer` for Explorer. Without it, query and lightwalletd default to `/var/lib/zinder/canonical-secondary/<service>` when all storage paths are omitted and require it when explicit storage paths omit it; projector defaults to `/var/lib/zinder/projector/canonical-secondary`, the materializer to `/var/lib/zinder/canonical-secondary/materializer`, and Explorer to `/var/lib/zinder/explorer/secondary`. Explorer creates the directory, including missing parents, once a canonical store exists. Under `zinder serve` and `zinder index`, a set value is a base directory and each role uses its own subdirectory of it. With `storage.path` set and this unset, the roles use subdirectories of `.secondaries` beside `storage.path`. Never share this path across reader processes.",
     },
     EnvVarDoc {
         name: "ZINDER_STORAGE__INITIAL_CATCHUP_TIMEOUT_MS",

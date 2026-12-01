@@ -38,8 +38,8 @@ For example, `wallet.read.compact_block_range_v2` gates
   `TRANSACTION_BODY_UNAVAILABLE` for one it does not. That capability is
   also the only one that can change while `zinder-query` runs, so read it
   from `ServerInfo`, which reports it per request, rather than caching it.
-  `wallet.read.transaction_bytes_v1` keeps its original promise and is
-  advertised only by a store that retains every body, together with `_v2`.
+  `wallet.read.transaction_bytes_v1` is advertised only by a store that
+  retains every body, together with `_v2`.
   A client that needs bytes requires `_v2`, or either version.
 - Capability names describe meaning, not implementation. They never name a
   storage engine, a transport, or a consumer product.
@@ -56,7 +56,10 @@ For example, `wallet.read.compact_block_range_v2` gates
 
 The same `ServerInfo` also carries `contract_revision`, which increases when
 the meaning of an existing wire surface changes. A client can require a
-minimum revision as well as specific capabilities.
+minimum revision as well as specific capabilities. `zinder-query` and
+`zinder-compat-lightwalletd` admit ingest control only at their own contract
+revision, so the runtimes of one deployment must share a revision; see
+[Upgrading the node](../runbooks/upgrading-the-node.md#before-you-start).
 
 In Rust, check the typed `Capability` instead of copying a string. A string
 the client does not know arrives as `Capability::Unknown`, so a newer server
@@ -70,6 +73,13 @@ if info.supports(Capability::Broadcast) {
     // The server can broadcast transactions.
 }
 ```
+
+These wallet strings have no typed variant and arrive as
+`Capability::Unknown`: `wallet.read.block_header_by_selector_v1`,
+`wallet.read.compact_block_at_v2`, `wallet.read.latest_tree_state_checkpoint_v2`,
+`wallet.read.transaction_bytes_v1`, and `wallet.read.transaction_bytes_v2`.
+To check one, call `info.has("wallet.read.transaction_bytes_v2")` with the exact
+string.
 
 `WalletServerInfo.node` is a different list. It holds the capabilities that
 the first verified broadcast node reported, and it stays empty until a node
@@ -174,6 +184,9 @@ primary may retain additional blobs, and capabilities reflect the primary's
 persisted retention.
 
 "Always" below means every `zinder-query` that starts advertises it.
+A `CompactBlocksInRange` request that asks for a descending range or a
+pool filter fails with `ENDPOINT_CAPABILITY_UNAVAILABLE` on a server that
+does not advertise `wallet.read.compact_block_range_v3`.
 
 | Capability | Gates | Advertised when |
 | --- | --- | --- |
@@ -183,12 +196,12 @@ persisted retention.
 | `wallet.read.block_header_by_selector_v1` | `BlockHeaderBySelector` | Always |
 | `wallet.read.compact_block_at_v2` | `CompactBlock` | Always |
 | `wallet.read.compact_block_range_v2` | `CompactBlocksInRange` | Always |
-| `wallet.read.compact_block_range_v3` | `CompactBlocksInRange` | With canonical range projection |
+| `wallet.read.compact_block_range_v3` | Descending ranges and pool filters on `CompactBlocksInRange` | Always |
 | `wallet.read.wide_compact_block_range_v1` | Ranges wider than 1,000 blocks on `CompactBlocksInRange` | Always |
-| `wallet.read.compact_nullifier_range_v1` | `CompactNullifiersInRange` | With canonical nullifier projection |
+| `wallet.read.compact_nullifier_range_v1` | `CompactNullifiersInRange` | Always |
 | `wallet.read.standard_fee_v1` | `StandardFee` | With a configured upstream node; reads require verification |
-| `wallet.address.transparent_balances_v1` | `TransparentAddressBalances` | With the wallet projection |
-| `wallet.address.transparent_batch_unspent_outputs_v1` | `TransparentAddressesUnspentOutputs` | With the wallet projection |
+| `wallet.address.transparent_balances_v1` | `TransparentAddressBalances` | Always |
+| `wallet.address.transparent_batch_unspent_outputs_v1` | `TransparentAddressesUnspentOutputs` | Always |
 | `wallet.read.compact_block_ironwood_v2` | Ironwood fields on compact blocks | Always |
 | `wallet.read.full_block_at_v1` | `FullBlock` | The admitted canonical store retains all raw blobs |
 | `wallet.read.full_block_range_v1` | `FullBlocksInRange` | The admitted canonical store retains all raw blobs |
@@ -210,7 +223,7 @@ persisted retention.
 | `wallet.address.transparent_history_v1` | `TransparentAddressTxIdsInRange` | Always |
 | `wallet.read.transparent_outpoint_spend_status_v1` | `TransparentOutpointSpendStatus` | Always |
 
-A current `zinder-ingest` serves every mempool lookup, so the three
+`zinder-ingest` serves every mempool lookup, so the three
 ingest-control conditions hold in a normal deployment.
 
 Broadcast is advertised as soon as a node endpoint is configured, before any
@@ -244,7 +257,7 @@ for `storage.path` is open.
 | `explorer.mempool.summary_v1` | `MempoolSummary` | Wallet query |
 | `explorer.mempool.snapshot_v1` | `MempoolSnapshot` | Wallet query |
 | `explorer.mempool.activity_v1` | `MempoolActivity` | Wallet query |
-| `explorer.value_pool.summary_v1` | `ValuePoolSummary` | Wallet query advertises `wallet.read.chain_value_pools_at_tip_v1` |
+| `explorer.value_pool.summary_v1` | `ValuePoolSummary` | Unadvertised. Requires the wallet query to advertise `wallet.read.chain_value_pools_at_tip_v1`, which `zinder-query` never does |
 | `explorer.network_upgrade.status_v1` | `NetworkUpgradeStatus` | Wallet query |
 | `explorer.chain.reorg_history_v1` | `ChainReorgHistory` | Views |
 | `explorer.chain.displaced_block_history_v1` | `DisplacedBlockHistory` | Canonical store |
@@ -277,17 +290,45 @@ for `storage.path` is open.
 | `explorer.value_pool.flow_amount_threshold_summary_v1` | `ValuePoolFlowAmountThresholdSummary` | Views and wallet query |
 | `explorer.value_pool.flow_rounded_amount_summary_v1` | `ValuePoolFlowRoundedAmountSummary` | Views and wallet query |
 | `explorer.value_pool.balance_history_v1` | `ValuePoolBalanceHistory` | Unadvertised. No runtime writes balance history |
-| `explorer.mempool.event_counts_v1` | `MempoolEventCounts` | Unadvertised. No runtime indexes mempool events |
+| `explorer.mempool.event_counts_v1` | `MempoolEventCounts` | Unadvertised. No runtime indexes mempool event counts |
 | `explorer.overview.snapshot_v1` | `OverviewSnapshot` | Views and wallet query |
 | `explorer.migration.overview_v1` | `MigrationOverview` | Views and wallet query |
 | `explorer.migration.cohorts_v1` | `MigrationCohorts` | Views and wallet query |
 | `explorer.migration.denominations_v1` | `MigrationDenominations` | Views and wallet query |
 
-These explorer capabilities are defined on the wire but never advertised by `zinder-explorer` in this release:
+These explorer capabilities are defined on the wire but a Zinder deployment never advertises them:
 
 - `explorer.fee.paid_distribution_v1`
 - `explorer.value_pool.balance_history_v1`
 - `explorer.mempool.event_counts_v1`
+- `explorer.value_pool.summary_v1`
 
 [Explorer plane](../architecture/explorer-plane.md) describes what each
 explorer method returns.
+
+## Capabilities by preset
+
+The deployment preset decides which runtimes start, so it decides which
+capability strings a server can advertise.
+See [Features](../features.md#deployment-profiles) for what each preset stores.
+
+| Preset | Advertised strings |
+| --- | --- |
+| `light-wallet` | None. It runs no `zinder-query` and no `zinder-explorer`, and `CompactTxStreamer` has no capability strings. |
+| `wallet` | The wallet strings in [Wallet capabilities](#wallet-capabilities), under the conditions in that table. |
+| `explorer` | The wallet strings, plus the explorer strings whose conditions in [Explorer capabilities](#explorer-capabilities) hold. |
+
+On `wallet` and `explorer`, a default store retains no raw blobs, and these
+presets then require a `[node]`. As a result:
+
+- `wallet.read.standard_fee_v1` and `wallet.broadcast.transaction_v1` are
+  advertised.
+- `wallet.read.transaction_bytes_v2` needs that `[node]` to pass verification
+  and report archive storage.
+- `wallet.read.full_block_at_v1`, `wallet.read.full_block_range_v1`, and
+  `wallet.read.transaction_bytes_v1` are absent. `--full-blocks` sets
+  `storage.raw_blob_policy = "all"`, which advertises them.
+
+Several explorer conditions need the materialized views to cover the chain, so
+a freshly started `explorer` preset advertises fewer strings until the views
+catch up. Read `ServerInfo` for the live set instead of copying a list.

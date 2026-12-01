@@ -136,10 +136,9 @@ tag or `latest`, as [ADR-0022](../adrs/0022-release-artifacts.md) decision
 
 ### Upgrade class and rollback contract
 
-Starting at `v0.28.0`, every release section carries one `**Upgrade class:**`
-line derived from its fragments in strict precedence order
-(`compatible < additive-schema < projection-layout < canonical-layout`). This
-declaration replaces ad-hoc per-release store layout notices, and
+Every release section carries one `**Upgrade class:**` line derived from its
+fragments in strict precedence order
+(`compatible < additive-schema < projection-layout < canonical-layout`).
 `scripts/extract-release-notes.sh` copies it unchanged into the GitHub Release
 notes:
 
@@ -150,7 +149,7 @@ notes:
 | `projection-layout` | Requires a fresh rebuild of the affected projection; release entries below name the affected projection (`wallet`, `explorer`, or `materialized-view`) and rollback steps. |
 | `canonical-layout` | Requires a fresh rebuild of the canonical store and dependent projections; release entries below state the layout changes and rollback steps. |
 
-Single-volume `rocksdb` deployments still restart every runtime on each release,
+Single-volume `rocksdb` deployments restart every runtime on each release,
 regardless of class. Keeping old and new store paths side by side during a
 layout change on `rocksdb` is optional (~2x disk until the old path is removed);
 otherwise, rollback requires restoring a matching backup or snapshot or
@@ -216,8 +215,8 @@ approve the release only after all four jobs pass on the tag's commit.
 
    - `validate release identity` checks that the tag matches Cargo metadata
      and is reachable from `main`, that `CHANGELOG.md` has a non-empty section
-     for it, and that no published GitHub Release has the tag. Starting at
-     `v0.28.0`, `scripts/validate-changelog.sh release` also requires exactly
+     for it, and that no published GitHub Release has the tag.
+     `scripts/validate-changelog.sh release` also requires exactly
      one valid `**Upgrade class:**` line immediately under the version heading.
      A stable tag must have no pending fragments. A prerelease tag must keep
      them and match their derived upgrade class in both `CHANGELOG.md` and

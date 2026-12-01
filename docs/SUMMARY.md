@@ -25,6 +25,7 @@
 # Integrate Clients
 
 - [Integration surfaces](reference/integration-surfaces.md)
+- [Public endpoints](reference/public-endpoints.md)
 - [Lightwalletd compatibility](reference/lightwalletd-compatibility.md)
 - [Wallet data plane](architecture/wallet-data-plane.md)
 - [Chain events](architecture/chain-events.md)
@@ -74,6 +75,8 @@
   - [ADR-0022: Release artifacts](adrs/0022-release-artifacts.md)
   - [ADR-0023: Deployment profiles](adrs/0023-deployment-profiles.md)
   - [ADR-0024: Verified edge snapshot bootstrap](adrs/0024-verified-edge-snapshot-bootstrap.md)
+  - [ADR-0025: Terminate Oblivious HTTP at an external gateway](adrs/0025-oblivious-http-gateway-boundary.md)
+  - [ADR-0026: Serve single-server PIR from an external sidecar](adrs/0026-private-information-retrieval-sidecar-boundary.md)
 - [Testing](runbooks/testing.md)
   - [Measure a wallet-serving deployment](runbooks/serving-census.md)
   - [Compare wallet reader performance](runbooks/wallet-performance-qualification.md)

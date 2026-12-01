@@ -3,15 +3,16 @@
 > [!WARNING]
 > **Zinder is alpha.** APIs, storage layouts, and deployment topology will change, and a tagged release is not a stability promise. Pin exact versions and expect breaking upgrades.
 
-Zinder is a self-hosted Zcash indexer. It reads an archive [Zebra](https://github.com/ZcashFoundation/zebra) or [Zakura](https://github.com/zakura-core/zakura) node, stores one canonical index, and serves wallets, backends, and optional explorers from that consistent view. Keys, note scanning, and shielded balances stay in the wallet.
+Zinder is a self-hosted Zcash indexer. It builds its index from an archive [Zebra](https://github.com/ZcashFoundation/zebra) or [Zakura](https://github.com/zakura-core/zakura) node, stores one canonical index, and serves wallets, backends, and optional explorers from that consistent view. Keys, note scanning, and shielded balances stay in the wallet. After the first build, Zinder can follow a pruned node, but only a store built with `--full-blocks` can serve transaction bodies that node pruned ([Size your host](docs/runbooks/deploying.md#step-3-size-your-host)).
 
 ## Why choose Zinder
 
-- **One index, multiple protocols.** Serve [lightwalletd](https://github.com/zcash/lightwalletd) `CompactTxStreamer` (with native gRPC-Web for browsers), native `WalletQuery` / `zinder-client`, and optional `ExplorerQuery` + Cipherscan REST compatibility from one store.
+- **One index, multiple protocols.** Serve [lightwalletd](https://github.com/zcash/lightwalletd) `CompactTxStreamer`, native `WalletQuery` / `zinder-client`, and optional `ExplorerQuery` + Cipherscan REST compatibility from one store. Each gRPC API can serve gRPC-Web to browsers once you set its browser origins.
 - **One binary, zero required config files.** Run `zinder serve --preset <light-wallet|wallet|explorer>` (or Compose `zinder-index` + `zinder-serve`) configured strictly via `ZINDER_*` environment variables, with optional TOML when needed.
 - **Reorg-safe snapshots and resumable events.** Pin multiple native calls to one chain epoch so syncs never mix competing tips, and follow blocks and reorgs through durable `ChainEvents` cursors.
-- **Serving through node outages.** Keep answering stored block, tree-state, and transparent queries while the node is down, with ingest and broadcast failover across certified Zebra 7.1.0 and Zakura 1.9.0 nodes.
+- **Serving through node outages.** Keep answering stored block, tree-state, and local transparent queries while the node is down, with ingest and broadcast failover across certified Zebra 7.1.0 and Zakura 1.9.0 nodes.
 - **Verified data path.** Serve SHA-256 and optional `fs-verity`-verified canonical `ZSHRNG02` settled segments, SHA-256 verified transaction bodies, and verified edge-snapshot bootstraps.
+- **Client and test tooling.** Use the `zinder-client` Rust SDK, the protobuf contract archive published with each release ([Generate bindings from a pinned release](docs/reference/integration-surfaces.md#generate-bindings-from-a-pinned-release)), and `zinder dev darkside` for [wallet SDK tests](docs/runbooks/testing.md#run-darkside-in-wallet-sdk-ci).
 
 See [Features and roadmap](docs/features.md) for the full breakdown and [Indexer comparison](docs/reference/indexer-comparison.md) for a side-by-side matrix against Zebra, Zakura, ztreamer, Zingod, and Go lightwalletd.
 
@@ -49,28 +50,29 @@ Select `--preset light-wallet`, `--preset wallet` (default), or `--preset explor
 
 ## Try it without deploying
 
-Connect a wallet, `grpcurl`, or `zinder-client` to the Zcash Foundation's public gRPC-over-TLS endpoints (not websites; see [Endpoints](docs/reference/integration-surfaces.md#endpoints) for limits and retries):
+Connect a wallet, `grpcurl`, or `zinder-client` to the Zcash Foundation's public TLS endpoints (not websites; see [Public endpoints](docs/reference/public-endpoints.md) for transports and client guidance):
 
 | Protocol | Mainnet | Testnet |
 | --- | --- | --- |
 | lightwalletd `CompactTxStreamer` | `https://lwd.zfnd.org:443` | `https://testnet.lwd.zfnd.org:443` |
 | Native `WalletQuery` (`zinder-client`) | `https://zinder.zfnd.org:443` | `https://testnet.zinder.zfnd.org:443` |
+| `ExplorerQuery` and Cipherscan REST | `https://explorer.zinder.zfnd.org:443` | Not available |
 
-## Mainnet footprint (`v0.26.0`)
+## Presets
 
-Measured on Mainnet against Zebra 7.1.0 on 8 writer cores:
+- **`light-wallet`:** `CompactTxStreamer`, with transparent reads and transaction bodies forwarded to the node.
+- **`wallet` (recommended default):** adds `WalletQuery` and local transparent indexes.
+- **`explorer`:** adds `ExplorerQuery` and Cipherscan REST compatibility.
 
-- **`light-wallet`:** ~72 GB disk, ~49–60 min first sync (`CompactTxStreamer`, node-forwarded transparent reads).
-- **`wallet` (recommended default):** ~123 GB disk, ~76 min first sync (local transparent indexes, verified node-forwarded transaction bodies).
-- **`explorer`:** adds canonical explorer indexes, optional aggregate views, `ExplorerQuery` gRPC, and Cipherscan REST compatibility.
+Without `--full-blocks`, both wallet presets fetch mined transaction bodies from the node and check each against its stored digest.
 
-Add `--full-blocks` (`storage.full_blocks = true`) on any preset to retain full raw blocks and transactions locally.
+Add `--full-blocks` (`storage.full_blocks = true`) on any preset to retain full raw blocks and transactions locally. [Size your host](docs/runbooks/deploying.md#step-3-size-your-host) gives disk, memory, and CPU for each preset.
 
 ## Cloud & host deployment options
 
 | Target | Supported | Packaging | Notes |
 | --- | --- | --- | --- |
-| **Linux VM (Docker Compose / systemd)** | Yes *(Recommended)* | [deploy/docker-compose.yml](deploy/docker-compose.yml), [deploy/systemd/zinder.service](deploy/systemd/zinder.service) | `zinder-index` writer + `zinder-serve --readers-only`, cgroup isolation, Prometheus/Grafana profile |
+| **Linux VM (Docker Compose / systemd)** | Yes *(Recommended)* | [deploy/docker-compose.yml](deploy/docker-compose.yml), [deploy/systemd/zinder.service](deploy/systemd/zinder.service) (Compose), [deploy/systemd/native/](deploy/systemd/native/) (release binary) | Compose: `zinder-index` writer + `zinder-serve --readers-only` with per-container memory limits and a Prometheus/Grafana profile; native: one `zinder run <role>` unit per role |
 | **Single-volume PaaS (e.g., Railway)** | Yes | `ghcr.io/zcashfoundation/zinder` (`zinder serve`) | Supervised all-in-one container with `:9108` `/healthz` + `/readyz` on one persistent volume |
 | **Kubernetes** | Yes *(Single-host RWO)* | [deploy/kubernetes/statefulset.yaml](deploy/kubernetes/statefulset.yaml) | Single-replica `StatefulSet` (`replicas: 1`, `ReadWriteOnce` PVC, `fsGroup: 10001`) |
 | **Stateless serverless (Cloud Run, AWS Lambda)** | No *(Planned M3)* | Requires PostgreSQL backend ([ADR-0004](docs/adrs/0004-storage-and-deployment-topologies.md)) | Shared RocksDB secondaries and long-lived sync streams require persistent stateful hosts |

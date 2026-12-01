@@ -10,9 +10,9 @@ Pass `--preset <preset>` (`light-wallet`, `wallet` default, or `explorer`) or se
 | --- | --- | --- |
 | `light-wallet` | `ingest`, `compat-lightwalletd` | `9067` (compat), `9105`/`9108` (ops) |
 | `wallet` | `ingest`, `projector`, `query`, `compat-lightwalletd` | `9067` (compat), `9102` (query), `9105`/`9108` (ops) |
-| `explorer` | `wallet` roles + `explorer`, `compat-cipherscan` | `9067`, `9068` (explorer), `9070` (cipherscan), `9102`, `9105`/`9108` |
+| `explorer` | `wallet` roles + `materializer`, `explorer`, `compat-cipherscan` | `9067`, `9068` (explorer), `9070` (cipherscan), `9102`, `9105`/`9108` |
 
-Single-container deployments run `zinder serve --preset <preset>` (writer + readers supervised together). Two-container Compose deployments split writer lock ownership (`zinder index`) from readers (`zinder serve --readers-only`) over one shared `data` volume.
+Single-container deployments run `zinder serve --preset <preset>` (writer + readers supervised together). Two-container Compose deployments split writer lock ownership (`zinder index`) from readers (`zinder serve --readers-only`) over one shared `data` volume. `--readers-only` skips the writer roles: `ingest`, `projector`, and, under `explorer`, `materializer`.
 
 ## Personal-node Compose
 
@@ -42,7 +42,11 @@ docker compose --env-file deploy/profiles/mainnet/deploy.env -f deploy/docker-co
 
 Optional profiles:
 
-- Observability (`zinder-prometheus` and `zinder-grafana`): add `--profile observability`.
+- Observability (`zinder-prometheus` and `zinder-grafana`): add `--profile observability`. Compose mounts [observability/prometheus.yml](observability/prometheus.yml) and provisions the Grafana dashboard [zinder-overview.json](../observability/grafana/dashboards/zinder-overview.json) as the home dashboard.
+
+Compose loads the env file that `DEPLOY_INDEX_ENV` names into `zinder-index` only, for writer-only settings. It defaults to the empty [profiles/empty-index.env](profiles/empty-index.env).
+
+To check the configuration of `zinder-serve`, run `zinder config print --readers-only` or `zinder config validate --readers-only` in that container. For the `zinder-index` writer, run `zinder index --print-config`. See [Inspect a runtime container](../docs/runbooks/deploying-on-a-vm.md#inspect-a-runtime-container).
 
 Stop or restart the stack with the same `--env-file` and `-f` arguments. Check readiness via `curl -sf http://127.0.0.1:9108/readyz` (or `:19108` on testnet, `:29108` on regtest).
 
@@ -56,7 +60,7 @@ The [Tor overlay](docker-compose.tor.yml) adds a Tor v3 sidecar on the shared Zi
 
 ## Kubernetes
 
-[kubernetes/statefulset.yaml](kubernetes/statefulset.yaml) includes a `zinder-config` `ConfigMap` (`ZINDER_DEPLOYMENT__PROFILE=wallet`) and runs `zinder serve` in a single non-root `StatefulSet` (`UID 10001`, `fsGroup: 10001`, read-only root filesystem, ReadWriteOnce PVC at `/var/lib/zinder`, `startupProbe` and `livenessProbe` on `/healthz`, `readinessProbe` on `/readyz`).
+Create the `zinder-node-cookie` `Secret` before you apply [kubernetes/statefulset.yaml](kubernetes/statefulset.yaml) ([Deploy on Kubernetes](../docs/runbooks/deploying-single-volume.md#deploy-on-kubernetes-statefulset)). The manifest includes a `zinder-config` `ConfigMap` (`ZINDER_DEPLOYMENT__PROFILE=wallet`) and runs `zinder serve` in a single non-root `StatefulSet` (`UID 10001`, `fsGroup: 10001`, read-only root filesystem, ReadWriteOnce PVC at `/var/lib/zinder`, `startupProbe` and `livenessProbe` on `/healthz`, `readinessProbe` on `/readyz`).
 
 ## Systemd
 
@@ -76,6 +80,8 @@ Prometheus and Grafana.
 ## TLS reverse proxy
 
 See [compat-lightwalletd.Caddyfile](compat-lightwalletd.Caddyfile) and [Exposing over TLS](../docs/runbooks/exposing-over-tls.md) for terminating TLS with Caddy in front of loopback gRPC listeners.
+
+Zinder can also terminate TLS itself; see [Public gRPC TLS](../docs/reference/configuration.md#public-grpc-tls). Responses are uncompressed unless you opt in; see [Response compression](../docs/reference/configuration.md#response-compression).
 
 ## Benchmark and test harnesses
 

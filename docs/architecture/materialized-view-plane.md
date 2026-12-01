@@ -29,7 +29,7 @@ Views are optional and rebuildable. A view failure never changes canonical or wa
 The materializer works in this order:
 
 1. It waits until the canonical store is published, then opens its own canonical secondary and the view store as a primary. It refuses a canonical store whose history does not start at height 1.
-2. It admits the view store only if the recorded consumers match this release's bundled set exactly (see [Schema versions](#schema-versions)), and reports ready once the store is admitted.
+2. It admits the view store only if the recorded consumers match the bundled set exactly (see [Schema versions](#schema-versions)), and reports ready once the store is admitted.
 3. It asks the canonical writer for its phase through `IngestControl.WriterStatus` every second. View work runs only while the writer reports `FOLLOWING_TIP`, memory permits, and the volume holds `materializer.min_free_bytes`, and pauses while the writer constructs, catches up, or cannot be reached. Cursor seeding, block replay, the reorg-incident replay, the backfills, and the ranking build all obey this gate. Replay checks it between event pages, after it reads a batch's blocks, and again under the view write lock before every write; the ranking build checks it under the same lock before each step's write, and cursor seeding runs once at startup, after the gate first admits view work. Undo-index pruning is exempt, because it only deletes undo below the reorg window.
 4. It replays committed blocks into every view and then follows new blocks.
 5. Once the newest block the views applied is the canonical tip, by height and hash, it runs the historical backfills for the conventional-fee distribution and the transaction-component summary.
@@ -40,7 +40,7 @@ The view store is a separate RocksDB instance at `<storage.path>/materialized-vi
 
 ## Consumer contract
 
-Most views implement `BlockKeyedConsumer`. It applies and reverts one `BlockCommitContext`, which carries the block's identity, time, parsed transaction facts, and resolved spends. The host builds each context once and shares it across consumers. `MaterializedViewConsumer` is the event-level interface for views that need only the chain event, and `MaterializedViewMempoolConsumer` receives mempool events.
+Most views implement `BlockKeyedConsumer`. It applies and reverts one `BlockCommitContext`, which carries the block's identity, time, parsed transaction facts, and resolved spends. The host builds each context once and shares it across consumers. `MaterializedViewConsumer` is the event-level interface for views that need only the chain event, and `MaterializedViewMempoolConsumer` is the interface for views fed by mempool events.
 
 Each consumer declares a `MaterializedViewConsumerSchema`:
 
@@ -60,7 +60,7 @@ These rules keep every view rebuildable and reorg-safe:
 
 `bundled_materialized_view_consumer_definitions()` is the closed list of views a release ships. The store's manifest, its cursor lists, and the materializer's dispatch all derive from it, so a registered consumer cannot be left out of replay.
 
-The dispatch column says how a consumer receives data. "Replay" consumers follow the shared replay cursor. "Backfill join" consumers follow the same cursor but track their own historical coverage. "Snapshot" means the consumer joins after its own build publishes a snapshot.
+The dispatch column says how a consumer receives data. "Replay" consumers follow the shared replay cursor. "Backfill join" consumers follow the same cursor but track their own historical coverage. "Snapshot" means the consumer joins after its own build publishes a snapshot. [Capabilities](../reference/capabilities.md) says when each method is advertised.
 
 | Consumer | Dispatch | Read by |
 | --- | --- | --- |
@@ -76,14 +76,14 @@ The dispatch column says how a consumer receives data. "Replay" consumers follow
 | `conventional_fee_distribution` | Backfill join, with a historical backfill | `ConventionalFeeDistribution` |
 | `transaction_component_summary` | Backfill join, with a historical backfill | `TransactionComponentSummary` |
 | `value_pool_flow_history` | Backfill join | The `ValuePoolFlow*` methods |
-| `block_production_time` | Backfill join | `BlockProductionInTimeRange`, which the Explorer does not advertise |
-| `commitment_root_search` | Backfill join | `CommitmentRootSearch`, which the Explorer does not advertise |
+| `block_production_time` | Backfill join | `BlockProductionInTimeRange` |
+| `commitment_root_search` | Backfill join | `CommitmentRootSearch` |
 | `paid_fee_distribution` | Backfill join | `PaidFeeDistribution`, which the Explorer does not advertise |
 | `reorg_incidents` | Chain-event envelope only | `ChainReorgHistory` |
 | `value_pool_balance_history` | Backfill only | `ValuePoolBalanceHistory` |
 | `mempool_event_counts` | Mempool events | `MempoolEventCounts`, `OverviewSnapshot` |
 
-Two registered views receive no rows in this release. No runtime writes mempool events, so `mempool_event_counts` stays empty. No backfill exists for `value_pool_balance_history`, so it stays empty too.
+Two registered views receive no rows. `zinder-ingest` stores mempool events in the canonical store, but the materializer never dispatches them to a consumer, so `mempool_event_counts` stays empty. No backfill exists for `value_pool_balance_history`, so it stays empty too.
 
 `reorg_incidents` reads chain-event envelopes directly. When first created, it backfills from the oldest retained chain event and then keeps incidents after chain-event retention drops them. It cannot recover incidents pruned before it existed.
 
@@ -98,13 +98,13 @@ A transition wider than one replay batch writes whole heights in several batches
 A replay-stop marker ends each pass before replay reads the record. Otherwise each pass resolves the record before it chooses any block work. Replay continues at the recorded next height without reverting again: toward the recorded target when that transition is next, or toward a new target at its admitted fence when the transition's event has expired. Replay stops, and writes nothing more, when:
 
 - the surviving block, or the recorded target when that transition is next, is no longer canonical (`InterruptedTransitionReplaced`);
-- the record is in the rollback phase, which this release never writes (`InterruptedRollbackUnsupported`), or cannot be decoded; or
+- the record is in the rollback phase, which replay never writes (`InterruptedRollbackUnsupported`), or cannot be decoded;
 - the record does not match the transition replay reaches next (`TransitionRecordMismatch`); or
 - a view refuses a write in a way no retry can heal, such as a revert whose undo entry is missing or a row it cannot decode (`ViewWriteRefused`). A failure that `RocksDB` or the canonical secondary raised is not a refusal: replay retries it each pass, as it retries a block it cannot read.
 
 A stopped replay writes a replay-stop marker into the view store and sets `zinder_materialized_view_replay_stopped`. The marker is terminal: no later write clears it, and every later pass stops on it, even when the stopped branch becomes canonical again, until an operator rebuilds the views ([Recover views stopped on a transition](../runbooks/deploying-on-a-vm.md#recover-views-stopped-on-a-transition)). Replay also stops at the first transition it cannot finish in a pass and starts no later one until that one completes.
 
-Readers see each view as its last batch left it, as they did when ingest wrote the views. During a multi-batch transition a view trails the canonical tip on the target branch, and it never holds rows of both branches above their common ancestor. While the replay-stop marker is present or cannot be read, or the latest secondary catch-up failed, the Explorer serves no view as current: view-backed methods fail with `UNAVAILABLE`, optional view-backed fields are left empty and named unavailable, and view capabilities are unadvertised. A response that reads views from one snapshot checks the marker in that snapshot. Every other view-backed response records the views' state generation when it starts and is refused with `UNAVAILABLE` if a catch-up during the request brought in a replay write, a marker, or a catch-up failure, so its rows and freshness come from one view state.
+Readers see each view as its last batch left it. During a multi-batch transition a view trails the canonical tip on the target branch, and it never holds rows of both branches above their common ancestor. While the replay-stop marker is present or cannot be read, or the latest secondary catch-up failed, the Explorer serves no view as current: view-backed methods fail with `UNAVAILABLE`, optional view-backed fields are left empty and named unavailable, and view capabilities are unadvertised. A response that reads views from one snapshot checks the marker in that snapshot. Every other view-backed response records the views' state generation when it starts and is refused with `UNAVAILABLE` if a catch-up during the request brought in a replay write, a marker, or a catch-up failure, so its rows and freshness come from one view state.
 
 The reader guarantee does not depend on the marker. Every commit to the view store except the once-a-second status refresh stamps a new view-data revision in the same batch, so a response whose reads span any view write, a backfill page included, is refused. A method whose payload is canonical drops its optional view-derived parts instead of failing. Heights alone cannot tell a lagging view from a displaced one, so every method that serves view rows as data of the chain it reports admits the views against that chain, as `WalletQuery` answers for the reported epoch: they must end on it, or hold its block at the height the method reads through, and the method serves nothing above that height. A method that cannot fence its reads at a height refuses views ahead of the reported tip. [Explorer plane](explorer-plane.md#epoch-pins) lists the methods it covers and the ones exempt because they join on canonical identity or mark displaced rows. The materializer reports its views `LIVE` only while their newest block is the canonical tip by height and hash and replay is not stopped, and no Explorer response reports `LIVE` for views it has not admitted, or a status older than 30 seconds.
 
@@ -116,19 +116,19 @@ A cursor position is progress, not proof of completeness. Views that make comple
 
 ## Schema versions
 
-`MATERIALIZED_VIEW_STORE_FORMAT_VERSION` versions the shared container: manifest layout, cursor encoding, the transition record, the replay-stop marker, and metadata families. Each consumer versions its own rows. Format 2 adds the transition record and the replay-stop marker, so a format 1 store fails admission and must be rebuilt on a fresh path. The transition record also carries its own version, and a release stops replay on a record version it does not implement.
+`MATERIALIZED_VIEW_STORE_FORMAT_VERSION` versions the shared container: manifest layout, cursor encoding, the transition record, the replay-stop marker, and metadata families. Each consumer versions its own rows. A store in any other container format fails admission and must be rebuilt on a fresh path. The transition record also carries its own version, and replay stops on a record version it does not implement.
 
 A primary decides that a path is fresh only while it holds the RocksDB lock, so a store another writer created after an unlocked probe is validated, never relabelled. A path whose column families cannot be listed fails to open; it is never treated as fresh.
 
 A fresh store records its complete manifest at creation. Every later open, primary or secondary, requires the exact consumer names, versions, column families, and physical column-family set. Any difference fails without changing the store:
 
-- A recorded consumer this release does not ship fails with `ConsumerNotDeclared`.
+- A recorded consumer outside the bundled set fails with `ConsumerNotDeclared`.
 - A store that records only part of the bundled set fails with `ExplorerViewManifestRequiresFreshStore`.
 - A container or consumer version difference fails with a schema mismatch.
 
 No service deletes or migrates a view store. After a release that adds, removes, or changes a view, rebuild the views on a fresh path; [Add the Explorer](../runbooks/deploying-on-a-vm.md#add-the-explorer) gives the procedure.
 
-Any change to a consumer's keys or payloads, including an added field, raises that consumer's version, so the views rebuild on a fresh path and no release reads rows it would misread. A change to shared metadata, the cursor encoding, or the transition record raises the container format.
+Any change to a consumer's keys or payloads, including an added field, raises that consumer's version, so the views rebuild on a fresh path and neither the materializer nor the Explorer reads rows it would misread. A change to shared metadata, the cursor encoding, or the transition record raises the container format.
 
 ## Adding a consumer
 

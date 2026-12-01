@@ -2,7 +2,7 @@
 
 This runbook covers starting Zinder on empty storage: what each runtime builds, how to track construction progress on `/readyz` and `/metrics`, and how to recover if a build stops.
 
-On an empty store, `zinder-ingest` builds the canonical store from genesis (or an edge snapshot; see [Backups and Edge Snapshots](private-backups.md)), `zinder-projector` derives the wallet store from it, and `zinder-query` and `zinder-compat-lightwalletd` start serving once both stores are published. Measured Mainnet sync times and disk budgets are in [Size your host](deploying.md#what-you-need).
+On an empty store, `zinder-ingest` builds the canonical store from genesis (or an edge snapshot; see [Backups and Edge Snapshots](private-backups.md)), `zinder-projector` derives the wallet store from it, and `zinder-query` and `zinder-compat-lightwalletd` start serving once both stores are published. Mainnet disk budgets are in [Size your host](deploying.md#what-you-need).
 
 ## Before you start
 
@@ -16,7 +16,7 @@ On an empty store, `zinder-ingest` builds the canonical store from genesis (or a
 1. Run the start command from [Deploying Zinder](deploying.md#quickstart-with-docker-compose) or [Deploying on a VM](deploying-on-a-vm.md).
 2. In Compose, poll the writer's `/readyz` on port `9105` for Mainnet while stores are building. Once the readers start, poll their `/readyz` on port `9108` and run the smoke calls in the [quickstart](deploying.md#quickstart-with-docker-compose). In a single `zinder serve` process, follow the whole startup on port `9108`. See [Readiness](../reference/readiness.md#readiness-causes) for every `/readyz` cause.
 
-When `zinder serve` supervises writers, ingest publishes the canonical store and opens its control listener before the next writer starts. On the `explorer` preset, the materializer starts next, but nothing waits for it to become ready: the projector starts right after it. On the `wallet`, `wallet-archive`, and `explorer` presets, readers start when the projector first reports ready, after it opens a READY wallet store and catches up; the wallet readers never wait for the materializer. The Explorer does not wait on view work either: it starts serving its canonical methods and attaches the view store once the materializer has recorded its manifest. The supervisor's `/readyz` never requires the materializer. This order also applies to warm restarts. In split deployments, `zinder serve --readers-only` waits for the canonical store and, when the preset uses one, the wallet store to publish READY state before starting any reader. A FENCED wallet store at `wallet.path` stops it with `the wallet store at ... is FENCED at settled height ...`, because no Zinder runtime advances a FENCED store; recover as in [Rebuild a refused wallet store](#rebuild-a-refused-wallet-store).
+When `zinder serve` supervises writers, ingest publishes the canonical store and opens its control listener before the next writer starts. On the `explorer` preset, the materializer starts next and the projector right after it; nothing waits for the materializer to become ready. On the `wallet` and `explorer` presets, readers start when the projector first reports ready, after it opens a READY wallet store and catches up. The Explorer serves its canonical methods at once and attaches the view store once the materializer has recorded its manifest. The supervisor's `/readyz` never requires the materializer. This order also applies to warm restarts. In split deployments, `zinder serve --readers-only` waits for the canonical store and, when the preset uses one, the wallet store to publish READY state before starting any reader. A FENCED wallet store at `wallet.path` stops it with `the wallet store at ... is FENCED at settled height ...`, because no Zinder runtime advances a FENCED store; recover as in [Rebuild a refused wallet store](#rebuild-a-refused-wallet-store).
 
 A startup log line with `phase=ready` means startup wiring finished, not that `/readyz` is `200`.
 
@@ -69,12 +69,12 @@ directories under the writer's control while processes may be running. See
 
 ## Rebuild a refused wallet store
 
-Releases after v0.30.0 read only wallet schema 3. They refuse a wallet store or wallet backup written under schema 2, and they refuse a FENCED wallet store, which records no canonical epoch or chain event. Nothing deletes the refused store. The refusals name their cause:
+Zinder reads only wallet schema 3. It refuses a wallet store or wallet backup written under another schema, and it refuses a FENCED wallet store, which records no canonical epoch or chain event. Nothing deletes the refused store. The refusals name their cause:
 
 | Opened by | Message |
 | --- | --- |
-| Projector or reader opening a schema-2 `wallet.path` | `wallet store uses projection schema version 2, and this release reads only version 3; rebuild the wallet store from the canonical store` |
-| `zinder backup verify` or `restore` of a schema-2 backup | `wallet checkpoint uses wallet schema version 2, and this release reads only version 3; rebuild the wallet store from the canonical store and capture a new state bundle` |
+| Projector or reader opening a `wallet.path` written under another schema, such as schema 2 | `wallet store uses projection schema version 2, and this release reads only version 3; rebuild the wallet store from the canonical store` |
+| `zinder backup verify` or `restore` of a backup written under another schema, such as schema 2 | `wallet checkpoint uses wallet schema version 2, and this release reads only version 3; rebuild the wallet store from the canonical store and capture a new state bundle` |
 | Projector opening a FENCED `wallet.path` | `wallet RocksDB store ... is FENCED at settled height ...` |
 | `zinder serve --readers-only` probing a FENCED `wallet.path` | `the wallet store at ... is FENCED at settled height ...` |
 
@@ -83,9 +83,9 @@ To rebuild:
 1. Stop every process that opens the wallet store: `zinder serve` or `zinder index`, or the standalone `zinder-projector`, `zinder-query`, and `zinder-compat-lightwalletd`.
 2. Move the `wallet.path` directory aside, or remove it; with `--data-dir`, that is its `wallet` directory. Do not leave an empty directory in its place: the projector opens any existing `wallet.path` as a wallet store and fails. Keep the canonical store and `<wallet>.build-owner`.
 3. Start the writers. The projector builds a schema-3 wallet from the canonical store, as in the wallet construction phase above, and readers start once it is READY.
-4. Capture a new backup ([Backups and Edge Snapshots](private-backups.md)). A schema-2 backup restores only with a release that reads schema 2.
+4. Capture a new backup ([Backups and Edge Snapshots](private-backups.md)). A backup restores only with a release that reads its schema.
 
-Rolling back works the same way: a release that reads schema 2 refuses a schema-3 wallet store with the same message, naming version 3. Stop it, move the `wallet.path` directory aside or remove it, and start the earlier release to rebuild, or restore a schema-2 backup with that release. Moving the directory aside keeps the schema-3 store for a later upgrade.
+Rolling back works the same way: a release that reads another schema refuses a schema-3 wallet store with the same message, naming version 3. Stop it, move the `wallet.path` directory aside or remove it, and start the earlier release to rebuild, or restore a backup of its own schema with that release. Moving the directory aside keeps the schema-3 store for a later upgrade.
 
 ## Problems
 

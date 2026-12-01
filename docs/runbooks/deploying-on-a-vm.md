@@ -192,12 +192,18 @@ docker compose --env-file /etc/zinder/deploy.env \
 `zinder-index` adds `zinder-materializer`, which builds the views, and `zinder-serve` adds `zinder-explorer` (`:9068`) and `zinder-compat-cipherscan` (`:9070`). Wallet roles never wait for the materializer, and `zinder-index` reports ready without it. The Explorer starts on its canonical methods and attaches the views within seconds of the materializer recording the view store's manifest. A view fault never makes it unready: it withdraws the view-backed methods and lists `materialized_view_catchup` under `degraded` on `/readyz`. Views live under `<data_dir>/canonical/materialized-views` and pause automatically on low free space ([Explorer plane](../architecture/explorer-plane.md#what-it-needs)). Canonical-only displaced-block RPCs (`DisplacedBlockHistory`, `DisplacedBlockDetail`) begin serving once `zinder-index` reaches canonical READY (restart `zinder-serve` if `zinder-explorer` started before canonical primary became READY); `BlockDetail`, block production, `BlockTransactions`, `CommitmentRootSearch`, and aggregate/search methods additionally depend on the materializer's catch-up/backfill coverage and `WalletQuery` readiness. If an upgrade changes the view store format or view schemas, the materializer exits with `materializer_run_failed` and a schema mismatch, the supervisor drops it, and the Explorer logs `materialized_view_store_refused`, serves only its canonical methods, and attaches the rebuilt views once they exist. Rebuild the views on a fresh path:
 
 1. Record capabilities from `ExplorerQuery.ServerInfo`.
-2. Stop `zinder-serve` and `zinder-index` (or restart cleanly after moving views).
+2. Stop `zinder-serve` and `zinder-index` (or restart cleanly after moving views). The moved views stay on the same volume until step 5. Keep free space on it above `materializer.min_free_bytes` (10 GiB by default), because the materializer pauses the rebuild below that floor.
 3. Move `/var/lib/zinder/canonical/materialized-views` out of the canonical path on the same volume.
 4. Start `zinder-index` and `zinder-serve` (the materializer rebuilds the views while wallet serving continues).
-5. Delete the moved directory once `ServerInfo` reports `lag_blocks: 0` and all expected capabilities.
+5. Delete the moved directory once `ServerInfo` reports `lag_blocks: 0` and all expected capabilities, and the checks below pass.
 
-To roll back before step 5, stop both services, restore the moved directory, restore the previous release's configuration, and redeploy that release.
+`/readyz` stays ready while the views are withdrawn ([Explorer plane](../architecture/explorer-plane.md)), so check the Explorer itself before you delete anything:
+
+- `ExplorerQuery.ServerInfo` advertises every view capability you recorded in step 1.
+- `BlockProductionSeries` over a recent range returns populated rows.
+- `BlockDetail` at an early height returns the block.
+
+To roll back before step 5, stop both services, restore the moved directory and your earlier configuration, and redeploy the release you ran before.
 
 ### Recover views stopped on a transition
 
@@ -214,15 +220,13 @@ You see `zinder_materialized_view_replay_stopped{reason}` at 1 on the materializ
 
 ## Upgrade, restart, and roll back
 
-Starting at `v0.28.0`, every release declares an `**Upgrade class:**` line at the top of its release notes, replacing ad-hoc per-release store layout declarations. Each release's class describes compatibility against the immediately preceding release. When upgrading across skipped releases, inspect every intervening release between your running version and the target version, apply the most disruptive class (`compatible < additive-schema < projection-layout < canonical-layout`), and rebuild the union of all affected projections (`wallet`, `explorer`, or `materialized-view`) named across those releases (or follow the highest canonical rebuild contract if any intervening release is `canonical-layout`):
+Every release declares an `**Upgrade class:**` line at the top of its release notes. A release's class describes compatibility against the release before it. When you skip releases, read the class of every release up to and including the target. Apply the most disruptive class (`compatible < additive-schema < projection-layout < canonical-layout`). Rebuild every projection (`wallet`, `explorer`, or `materialized-view`) that any of those releases names. If any of them is `canonical-layout`, follow its canonical rebuild steps instead. The classes mean:
 
 - **`compatible` and `additive-schema`:** Upgrade in place against existing stores and schemas (provided no skipped intervening release has a higher class). Roll back by redeploying the previous release against the same store and schema.
 - **`projection-layout`:** Rebuild the affected projection(s) named across the release (and any skipped intervening releases) in fresh empty paths ([Schema admission](../architecture/storage-backend.md#schema-admission)).
-- **`canonical-layout`:** Rebuild the canonical store and dependent projections from scratch in fresh empty store paths ([Schema admission](../architecture/storage-backend.md#schema-admission)).
+- **`canonical-layout`:** Rebuild the canonical store and dependent projections in fresh empty paths ([Schema admission](../architecture/storage-backend.md#schema-admission)). If the release notes say an existing store opens in place, back it up first: the new release can write data the earlier release refuses, so rolling back needs that backup or a rebuild.
 
-Single-volume `rocksdb` hosts still restart every runtime at each release, whatever the class. For layout changes on `rocksdb`, keeping old and new store paths side by side for rollback is optional (~2x disk until you delete the old path); fallback rollback otherwise requires restoring a matching backup or snapshot ([Backups and Edge Snapshots](private-backups.md)) or rebuilding from empty in a clean path with the previous release. Seven-day superseded-schema retention applies strictly to future hosted `postgres` (planned M3, not yet implemented).
-
-> Hosts installed with the legacy single `/etc/zinder/env` file must complete the one-time [Migrate from legacy `/etc/zinder/env`](#migrate-from-legacy-etczinderenv) procedure before using the steady-state `/etc/zinder/deploy.env` upgrade steps below.
+Single-volume `rocksdb` hosts restart every runtime at each release, whatever the class. For layout changes on `rocksdb`, keeping old and new store paths side by side for rollback is optional (~2x disk until you delete the old path); fallback rollback otherwise requires restoring a matching backup or snapshot ([Backups and Edge Snapshots](private-backups.md)) or rebuilding from empty in a clean path with the previous release. Seven-day superseded-schema retention applies strictly to future hosted `postgres` (planned M3, not yet implemented).
 
 1. Fetch tags, check out the release, and update `DEPLOY_VERSION` in `/etc/zinder/deploy.env`:
 
@@ -241,80 +245,7 @@ Single-volume `rocksdb` hosts still restart every runtime at each release, whate
 
 3. If the checked-out unit changed, reinstall `/opt/zinder/deploy/systemd/zinder.service` and reload systemd (`sudo cp /opt/zinder/deploy/systemd/zinder.service /etc/systemd/system/zinder.service && sudo systemctl daemon-reload`), keeping any `/etc/systemd/system/zinder.service.d/` drop-in aligned with your `/etc/zinder/docker-compose.override.yml`. Then restart `sudo systemctl restart zinder` (or restart `zinder-index` then `zinder-serve` cleanly; readers stop serving 5 minutes after `zinder-index` stops).
 
-To roll back across releases on `rocksdb`, apply the same multi-release rule across every version stepped back over: if all intervening releases are `compatible` or `additive-schema`, redeploy the earlier release against the existing store; if any intervening release between the running version and the rollback target is `projection-layout` or `canonical-layout`, start the earlier release against an optionally retained separate store path, restore a matching backup or snapshot, or rebuild the affected stores from empty in clean paths. If you are rolling back across the env-file split to a pre-split `/etc/zinder/env` release, follow [Roll back to a pre-split `/etc/zinder/env` release](#roll-back-to-a-pre-split-etczinderenv-release).
-
-### Migrate from legacy `/etc/zinder/env`
-
-Perform this one-time migration when upgrading a host whose installed systemd unit and configuration still use `/etc/zinder/env` (`ZINDER_DEPLOY_NETWORK` / `ZINDER_SOURCE_*`):
-
-1. Stop the legacy unit **before** updating `/opt/zinder`, while the running unit and `ExecStop` still match `/etc/zinder/env`, and leave `/etc/zinder/env` intact (plus backups of any `/etc/zinder/docker-compose.override.yml` and `/etc/systemd/system/zinder.service.d/` drop-ins) for rollback:
-
-   ```bash
-   sudo systemctl stop zinder
-   sudo cp -a /etc/zinder /etc/zinder.pre-split.bak
-   if [[ -d /etc/systemd/system/zinder.service.d ]]; then
-     sudo cp -a /etc/systemd/system/zinder.service.d /etc/zinder.pre-split.bak/zinder.service.d
-   fi
-   ```
-
-2. Fetch tags and check out the target release in `/opt/zinder`, then seed `/etc/zinder/deploy.env` and `/etc/zinder/zinder.env` from the matching `deploy/profiles/<name>/` pair (`mainnet`, `testnet`, `regtest`, `zakura-mainnet`, or `zakura-testnet`):
-
-   ```bash
-   sudo git -C /opt/zinder fetch --tags
-   sudo git -C /opt/zinder checkout vX.Y.Z
-   sudo cp /opt/zinder/deploy/profiles/mainnet/deploy.env /etc/zinder/deploy.env
-   sudo cp /opt/zinder/deploy/profiles/mainnet/zinder.env /etc/zinder/zinder.env
-   sudo sed -i 's|^DEPLOY_ZINDER_ENV=.*|DEPLOY_ZINDER_ENV=/etc/zinder/zinder.env|' /etc/zinder/deploy.env
-   echo 'DEPLOY_VERSION=vX.Y.Z' | sudo tee -a /etc/zinder/deploy.env >/dev/null
-   ```
-
-3. Split your custom overrides from legacy `/etc/zinder/env` into `/etc/zinder/deploy.env`, `/etc/zinder/zinder.env`, and optional writer-only `/etc/zinder/index.env` (preserving the Compose project and Docker volume names):
-
-   | Legacy `/etc/zinder/env` key | New destination and key |
-   | --- | --- |
-   | `ZINDER_DEPLOY_NETWORK` | `/etc/zinder/deploy.env`: `DEPLOY_NETWORK` |
-   | `ZINDER_SOURCE_NETWORK_NAME` | `/etc/zinder/deploy.env`: `DEPLOY_NODE_NETWORK` |
-   | `ZINDER_SOURCE_COOKIE_VOLUME_NAME` | `/etc/zinder/deploy.env`: `DEPLOY_NODE_COOKIE_VOLUME` |
-   | `ZINDER_OBSERVABILITY_NETWORK_NAME` | `/etc/zinder/deploy.env`: `DEPLOY_OBSERVABILITY_NETWORK` |
-   | `ZINDER_SINGLE_HOST_DATA_VOLUME_NAME`, `ZINDER_CHECKPOINT_STAGING_VOLUME_NAME`, `ZINDER_PROMETHEUS_VOLUME_NAME`, `ZINDER_GRAFANA_VOLUME_NAME` | `/etc/zinder/deploy.env`: `DEPLOY_DATA_VOLUME`, `DEPLOY_CHECKPOINT_STAGING_VOLUME`, `DEPLOY_PROMETHEUS_VOLUME`, `DEPLOY_GRAFANA_VOLUME` |
-   | `ZINDER_VERSION`, `ZINDER_IMAGE`, `ZINDER_PASTA_ASM`, `ZINDER_CONTROL_SECRETS_DIR` | `/etc/zinder/deploy.env`: `DEPLOY_VERSION`, `DEPLOY_IMAGE`, `DEPLOY_PASTA_ASM` (pair with `DEPLOY_X86_64_CPU_BASELINE=x86-64` on pre-Haswell source builds), `DEPLOY_CONTROL_SECRETS_DIR` |
-   | `ZINDER_INGEST_OPS_HOST_PORT` (legacy), `ZINDER_COMPAT_OPS_HOST_PORT` (legacy), other `ZINDER_*_HOST_PORT` | `/etc/zinder/deploy.env`: `DEPLOY_INDEX_OPS_HOST_PORT`, `DEPLOY_SERVE_OPS_HOST_PORT`, `DEPLOY_*_HOST_PORT` |
-   | `ZINDER_*_MEMORY_LIMIT`, `ZINDER_NOFILE_{SOFT,HARD}_LIMIT`, `ZINDER_PROMETHEUS_RETENTION`, `ZINDER_GRAFANA_ADMIN_PASSWORD` | `/etc/zinder/deploy.env`: `DEPLOY_*_MEMORY_LIMIT`, `DEPLOY_NOFILE_{SOFT,HARD}_LIMIT`, `DEPLOY_PROMETHEUS_RETENTION`, `DEPLOY_GRAFANA_ADMIN_PASSWORD` |
-   | `COMPOSE_PROFILES`, `COMPOSE_FILE` | Keep in `/etc/zinder/deploy.env` as-is |
-   | `ZINDER_PRESET` | `/etc/zinder/zinder.env`: `ZINDER_DEPLOYMENT__PROFILE` |
-   | Non-writer `ZINDER_*__*` (`ZINDER_NETWORK__NAME`, `ZINDER_NODE__JSON_RPC_ADDR`, `ZINDER_NODE__AUTH__*`, non-empty `ZINDER_NODE__INDEXER_GRPC_ADDR`, non-TLS `ZINDER_NODE_FALLBACKS__*`, `ZINDER_STORAGE__FULL_BLOCKS`, `ZINDER_COMPAT__*`, `ZINDER_QUERY__*`, `ZINDER_EXPLORER__*`, `ZINDER_PROJECTOR__*`) | `/etc/zinder/zinder.env` (delete empty `ZINDER_*=` placeholders such as `ZINDER_NODE__INDEXER_GRPC_ADDR=`; omit unset optional keys or set `ZINDER_NODE__INDEXER_GRPC_ADDR=none`) |
-   | Writer-only `ZINDER_INGEST__*`, `ZINDER_NODE__INDEXER_TLS__*`, `ZINDER_NODE_FALLBACKS__*__INDEXER_TLS__*` | Writer-only `/etc/zinder/index.env` (`root:root`, mode `0640` or `0600`), with `DEPLOY_INDEX_ENV=/etc/zinder/index.env` set in `/etc/zinder/deploy.env` |
-
-   - If you use `/etc/zinder/docker-compose.override.yml`, update any `${ZINDER_*}` Compose interpolations (or legacy `zinder-ingest` / `zinder-query` service names if targeting single-host services) to the current Compose names and `DEPLOY_*` variables.
-   - If you use a drop-in under `/etc/systemd/system/zinder.service.d/` overriding `ExecStart=` / `ExecStop=`, update `--env-file /etc/zinder/env` to `--env-file /etc/zinder/deploy.env`.
-
-4. Validate the rendered Compose project name and Docker volume names against `docker volume ls` before starting (add `-f /etc/zinder/docker-compose.override.yml` if present), pull the release image, reinstall `deploy/systemd/zinder.service`, reload systemd, and start `zinder`:
-
-   ```bash
-   docker volume ls
-   cd /opt/zinder
-   docker compose --env-file /etc/zinder/deploy.env -f deploy/docker-compose.yml config -q
-   docker compose --env-file /etc/zinder/deploy.env -f deploy/docker-compose.yml config \
-     | awk '/^name:/ {print; next} /^volumes:/ {in_vol=1} in_vol && /^[^ ]/ && !/^volumes:/ {in_vol=0} in_vol {print}'
-   docker compose --env-file /etc/zinder/deploy.env -f deploy/docker-compose.yml pull
-   sudo cp /opt/zinder/deploy/systemd/zinder.service /etc/systemd/system/zinder.service
-   sudo systemctl daemon-reload
-   sudo systemctl start zinder
-   ```
-
-### Roll back to a pre-split `/etc/zinder/env` release
-
-First satisfy the multi-release store compatibility rules above for every release stepped back over. Then stop `zinder`, restore the pre-split release checkout and any backed-up `/etc/zinder/docker-compose.override.yml` or `/etc/systemd/system/zinder.service.d/` drop-ins, reinstall the pre-split `deploy/systemd/zinder.service` pointing at the preserved `/etc/zinder/env`, reload systemd, pull with `--env-file /etc/zinder/env` (adding `-f /etc/zinder/docker-compose.override.yml` if used), and start `zinder`:
-
-```bash
-sudo systemctl stop zinder
-sudo git -C /opt/zinder checkout vPREV.Y.Z
-sudo cp /opt/zinder/deploy/systemd/zinder.service /etc/systemd/system/zinder.service
-sudo systemctl daemon-reload
-cd /opt/zinder
-docker compose --env-file /etc/zinder/env -f deploy/docker-compose.yml pull
-sudo systemctl start zinder
-```
+To roll back across releases on `rocksdb`, check every release you step back over. If all of them are `compatible` or `additive-schema`, redeploy the earlier release against the existing store. If any is `projection-layout` or `canonical-layout`, start the earlier release against a store path you kept, restore a matching backup or snapshot, or rebuild the affected stores from empty in clean paths.
 
 ## Inspect a runtime container
 
@@ -323,7 +254,9 @@ The unified release image (`ghcr.io/zcashfoundation/zinder`) is distroless (no s
 ```bash
 cd /opt/zinder
 docker compose --env-file /etc/zinder/deploy.env -f deploy/docker-compose.yml \
-  exec zinder-serve zinder config print
+  exec zinder-serve zinder config print --readers-only
+docker compose --env-file /etc/zinder/deploy.env -f deploy/docker-compose.yml \
+  exec zinder-serve zinder config validate --readers-only
 docker compose --env-file /etc/zinder/deploy.env -f deploy/docker-compose.yml \
   exec zinder-serve zinder healthcheck --ready
 ```
@@ -431,6 +364,16 @@ Use a host reverse proxy for external wallet traffic, as described in
 
 ### Start and verify the wallet services
 
+Validate the configuration first. `zinder config validate` checks every active role's configuration without opening stores. Run it as the `zinder` user with the same env file the units read:
+
+```bash
+sudo systemd-run --pipe --wait --quiet -p User=zinder \
+  -p EnvironmentFile=/etc/zinder/native/zinder.env \
+  /usr/local/bin/zinder config validate
+```
+
+Then start the target:
+
 ```bash
 sudo systemctl daemon-reload
 sudo systemctl enable zinder-native.target
@@ -466,8 +409,16 @@ sudo systemctl start --no-block zinder-native.target
 ```
 
 `zinder-native-materializer.service` builds the views (ops on `127.0.0.1:9111`), ExplorerQuery listens on `127.0.0.1:9068`, and Cipherscan on `127.0.0.1:9070`.
-Check their `/readyz` endpoints on `9069` and `9108`, respectively. Check
-Explorer's `ServerInfo` for available capabilities while views backfill.
+Check the `/readyz` endpoints of the Explorer (`9069`), Cipherscan (`9108`),
+and materializer (`9111`):
+
+```bash
+for port in 9069 9108 9111; do
+  /usr/local/bin/zinder healthcheck --ready --addr "127.0.0.1:$port"
+done
+```
+
+Check Explorer's `ServerInfo` for available capabilities while views backfill.
 See [Explorer plane](../architecture/explorer-plane.md#what-it-needs) for
 storage and coverage requirements.
 
@@ -489,9 +440,9 @@ MemoryMax=4G
 The materializer's memory governor takes `MemoryHigh` as its budget and pauses
 replay before the limit. Size both from what the host can spare: the spend
 caches use up to about 375 MB each for replay and for a ranking build, and the
-view store's RocksDB caches come on top; Mainnet materializer memory is not
-yet measured, so watch `zinder_materialized_view_replay_memory_budget_bytes`
-and the unit's memory use after the first build and adjust.
+view store's RocksDB caches come on top. After the first build, watch
+`zinder_materialized_view_replay_memory_budget_bytes` and the unit's memory use
+and adjust.
 
 ### Restart, stop, and upgrade the native services
 

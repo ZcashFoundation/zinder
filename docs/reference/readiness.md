@@ -101,8 +101,10 @@ only the fields listed above.
 
 When running under the unified `zinder serve` (default `:9108`) or `zinder index` (default `:9105`) supervisor, the parent process binds its operational HTTP endpoint at **T=0** before child stores finish constructing:
 
-- `/healthz`: returns HTTP 200 immediately with `{"status":"alive","service":"zinder","version":...,"git_commit":...,"network":...}` so container liveness and startup probes succeed while initial sync runs.
-- `/readyz`: aggregates every supervised role into `{"status":"ready"|"not_ready","mode":...,"preset":...,"network":...,"phase":"bootstrapping_canonical"|"catching_up_wallet_projection"|"waiting_for_serving_listeners"|"ready"|"shutting_down"|"failed","roles":[...]}` and returns HTTP 200 only once every required role reports ready.
+- `/healthz`: returns HTTP 200 immediately with `{"status":"alive","service":"zinder","mode":...,"preset":...,"version":...,"git_commit":...,"network":...,"capabilities":[...]}` so container liveness and startup probes succeed while initial sync runs. `capabilities` is the sorted union of the strings the supervised roles advertise, and is empty until a role answers.
+- `/readyz`: aggregates every supervised role into `{"status":"ready"|"not_ready","mode":...,"preset":...,"network":...,"phase":"bootstrapping_canonical"|"catching_up_wallet_projection"|"waiting_for_serving_listeners"|"ready"|"shutting_down"|"failed","roles":[...]}` and returns HTTP 200 only once every required role reports ready. When a required role reports heights, `current_height` is the lowest of them and `target_height` the highest.
+
+  Each `roles` entry has `role`, `required`, `state` (`starting`, `ready`, `not_ready`, `exited`, or `stopped`), and `ready`. It adds `cause`, `phase`, `current_height`, and `target_height` when the role reports them, and `detail` with the exit status once the role has exited.
 - `/metrics`: exports `zinder_supervisor_ready` and `zinder_supervisor_role_ready` alongside scraped child role metrics.
 
 ## Container healthcheck
@@ -256,7 +258,7 @@ protobuf message, and in the `cause` label of `zinder_readiness_state`. Only
 | `writer_status_unavailable` | Refused | A reader cannot reach the writer's private status RPC. | Check that ingest runs and its control endpoint is reachable. |
 | `ingest_control_unavailable` | Degraded only | The private ingest-control channel or one of its health calls failed. Appears only under `degraded`. | Check ingest and its control token. |
 | `canonical_tip_unconfirmed` | Refused | Ingest reopened its store and has not yet confirmed the store's tip against a node. | Get ingest's node reachable. |
-| `cursor_at_risk` | Admitted | Retained chain events are nearing the age at which a consumer's cursor expires. Detail: `oldest_retained_age_hours`, `retention_hours`. | Check slow event consumers. |
+| `cursor_at_risk` | Admitted | A materialized-view cursor has not advanced for `retention.cursor_at_risk_warning_hours`, so canonical event retention may expire it. Detail: `oldest_retained_age_hours` (hours the cursor has stalled), `retention_hours`. | Check the materializer. |
 | `shutting_down` | Refused | The runtime is stopping. | Nothing. |
 
 The refusing causes of a wallet-serving reader's node or ingest-control
@@ -302,7 +304,6 @@ snapshot for up to 30 seconds while it loads the next one.
 | `node_retained_history_insufficient` | At startup, the only configured node prunes past the store's recovery floor or reports no verifiable horizon, and ingest exits. While following, the active node's horizon passes the floor, becomes unverifiable, or stops being reported. Ingest checks it once `[node.health].poll_interval` (30 seconds by default) has passed and work in flight finishes, after every endpoint switch and failed read, and right before every commit. During the hold it commits no chain updates, keeps applying control-plane commands, mempool and maintenance writes included, and resumes when a sample finds the floor covered, as [ADR-0007](../adrs/0007-node-failure-recovery-and-transport-policy.md) decision 11 records. Its readers keep serving the frozen view; after a restart they refuse traffic with `canonical_tip_unconfirmed` until the follower confirms the fence on a qualifying node. |
 | `reorg_window_exceeded` | A reorg was deeper than the window. Only shutdown replaces it. |
 | `canonical_store_damaged` | The tree-state verification pass found a damaged checkpoint row, logged as `tree_state_verification_mismatch`. Ingest keeps following but stays not ready until it stops. Every `CanonicalControl.WriterStatus` answer reports the damage, so readers refuse traffic on their next refresh. After a restart, writer status reports the recorded damage from its first answer, and ingest reports this cause again once the verification pass confirms it, which it checks as soon as the store is published. A verification record ingest cannot read is damage without a height until a full verification cycle passes. Rebuild the canonical store. See [Chain ingestion](../architecture/chain-ingestion.md#tree-state-verification). |
-| `cursor_at_risk` | Explorer view replay falls near the event-retention limit. |
 
 During fresh construction, `/readyz` stays `not_ready` (`503`) with
 `phase: "bulk_catchup"` and `cause: { "syncing": { "lag_blocks": ... } }`:
@@ -474,9 +475,11 @@ its canonical copy succeeded. It catches up once per second.
 | `schema_mismatch` | The canonical store refuses this reader's admission. |
 | `storage_unavailable` | Any other canonical catch-up failure. |
 
-On a canonical catch-up failure, `/readyz` returns 503, gRPC health reports
-`NOT_SERVING`, and new `ExplorerQuery` calls fail with `UNAVAILABLE` and the
-readiness cause. The next successful catch-up reopens the gate.
+With a canonical store, the canonical catch-up is the Explorer's one required
+readiness input, named `canonical_catchup`. On a canonical catch-up failure,
+`/readyz` returns 503, gRPC health reports `NOT_SERVING`, and new
+`ExplorerQuery` calls fail with `UNAVAILABLE` and the readiness cause. The next
+successful catch-up reopens the gate.
 
 The views never make the Explorer unready. It never waits for view work to
 serve, and without an admitted store it serves its canonical methods and tries
@@ -513,6 +516,12 @@ unreachable.
 | Light-wallet compatibility | `ready` while writer attestation holds, with `node_source` under `degraded` after the node probe fails | Local block ranges, tree states, subtree roots, retained transaction bodies, and cached verified transaction bodies. | Calls that need the forwarding node fail with `UNAVAILABLE`, including broadcast. A history stream can fail after delivering rows. See the [method contracts](lightwalletd-compatibility.md#method-behavior). |
 | Compact-blocks compatibility | `ready` while writer attestation holds | Canonical block and range reads. | The tip calls follow the stale-tip rule below. |
 | `zinder-explorer` | `ready` | Canonical methods and stored views. | Observing the node's tip for `ExplorerFreshness`. |
+
+An all-in-one `zinder serve` without `--readers-only` supervises ingest as a
+required role. While ingest reports `node_unavailable`, the supervisor's
+[`/readyz`](#supervisor-endpoint-zinder-serve--zinder-index) returns 503 with
+`phase: "bootstrapping_canonical"`, although the reader roles it supervises
+keep serving.
 
 When ingest loses its live mempool because its node is unavailable, wallet
 and light-wallet compatibility refuse new mempool calls through ingest

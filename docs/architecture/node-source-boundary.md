@@ -194,11 +194,7 @@ unverifiable when `pruneheight` is missing, null, not an unsigned 32-bit
 integer, or above the `blocks` tip of the same response. An archive report
 carries no horizon, so `pruned: false` beside a non-null `pruneheight`
 contradicts itself and is classified as an unverifiable horizon, not as
-archive storage. On a pruned Zakura 1.8.6 Regtest node, `pruneheight` was `0`
-right after an archive enabled pruning. Below the horizon that node failed
-`getblock` at every verbosity but still answered `getblockheader` and
-`z_gettreestate`, and `getrawtransaction` returned the same `-5` error as for
-an unknown transaction.
+archive storage.
 
 Ingest requires `json_rpc`, `best_chain_blocks`, `tip_id`, `tree_state`,
 `subtree_roots`, and `historical_block_bodies`. Without one, ingest does not

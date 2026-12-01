@@ -110,7 +110,7 @@ Clients reach `<service>.railway.internal:9067` and `:9102` over Railway private
 
 ## Deploy on Kubernetes (`StatefulSet`)
 
-[deploy/kubernetes/statefulset.yaml](../../deploy/kubernetes/statefulset.yaml) packages the single-volume `zinder serve` pattern as a single-replica Kubernetes `StatefulSet` (`replicas: 1`) alongside headless and cluster `Service` manifests:
+[deploy/kubernetes/statefulset.yaml](../../deploy/kubernetes/statefulset.yaml) packages the single-volume `zinder serve` pattern as a single-replica Kubernetes `StatefulSet` (`replicas: 1`) with a `zinder-config` `ConfigMap` and one headless `Service`. Create the `zinder-node-cookie` `Secret` before you apply it. The pod mounts it at `/var/run/auth`, so it needs a `.cookie` key that holds your node's cookie. The manifest also sets:
 
 - **Storage & permissions:** `volumeClaimTemplates` requests a `ReadWriteOnce` `PersistentVolumeClaim` mounted at `/var/lib/zinder`, with pod `securityContext.fsGroup: 10001`, `runAsNonRoot: true`, `runAsUser: 10001`, and `runAsGroup: 10001` so the distroless non-root container owns its RocksDB stores cleanly.
 - **T=0 probes:** `startupProbe` (`periodSeconds: 5`, `failureThreshold: 12`, up to 60 s to bind) and `livenessProbe` (`initialDelaySeconds: 10`, `periodSeconds: 30`, `failureThreshold: 3`) run `zinder healthcheck` against `/healthz` on `:9108`, while `readinessProbe` runs `zinder healthcheck --ready` against `/readyz` on `:9108` so Kubernetes `Service` endpoints admit wallet traffic only after `ingest`, `projector`, and serving listeners reach `ready`.

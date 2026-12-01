@@ -16,19 +16,22 @@ The "Stored in" column names where the data lives. `zinder-ingest` writes the ca
 | Transaction location and status | Canonical | `WalletQuery.Transaction`; lightwalletd `GetTransaction`; `ExplorerQuery.TransactionDetail` | Absence is reported only when proven |
 | Raw transaction bytes | Canonical (`ZSBLKB01` / `live_tail_raw_block` slice) or node-verified | `WalletQuery.Transaction`; lightwalletd `GetTransaction`, `GetTaddressTransactions` | Stored locally only when `storage.raw_blob_policy = "all"` (`storage.full_blocks = true`); under `none`, fetched from a verified node and checked against `transaction_location`'s 32-byte SHA-256 digest |
 | Transaction facts: components, value balances, transparent inputs and outputs | Canonical and materialized views | `ExplorerQuery.TransactionDetail`, `BlockTransactions` | `BlockTransactions` requires materialized views alongside `RocksDbCanonicalSecondary` (and optional `WalletQuery` fallback for network-upgrade activations); missing optional facts mean unknown, not zero |
-| Chain events (commits and reorgs) | Canonical | `WalletQuery.ChainEvents`; `ExplorerQuery.ChainReorgHistory` | Cursor-resumable, retention-bounded |
+| Chain events (commits and reorgs) | Canonical | `WalletQuery.ChainEvents` | Cursor-resumable, retention-bounded |
+| Reorg incident history | Materialized views, derived from canonical chain events | `ExplorerQuery.ChainReorgHistory` | Requires the materialized-view store |
 | Displaced blocks | Canonical | `ExplorerQuery.DisplacedBlockHistory`, `DisplacedBlockDetail` | Archive of blocks a reorg replaced; served from `RocksDbCanonicalSecondary` without materialized views or `WalletQuery` |
-| Live mempool and mempool events | Ingest's mempool view and event log | `WalletQuery.MempoolSnapshot`, `MempoolEvents`; lightwalletd `GetMempoolTx`, `GetMempoolStream`, `GetTransaction`; `ExplorerQuery` mempool methods | Events kept 60 minutes after mining, 24 hours after invalidation, by default |
-| Transparent unspent outputs by address | Wallet | `WalletQuery.TransparentAddressUnspentOutputs`; lightwalletd `GetAddressUtxos`, `GetAddressUtxosStream` | |
+| Live mempool and mempool events | Ingest's mempool view and event log | `WalletQuery.MempoolSnapshot`, `MempoolEvents`; lightwalletd `GetMempoolTx`, `GetMempoolStream`, `GetTransaction`; `ExplorerQuery.MempoolSummary`, `MempoolSnapshot`, `MempoolActivity` | Events kept 60 minutes after mining, 24 hours after invalidation, by default |
+| Mempool event counts | Materialized views | `ExplorerQuery.MempoolEventCounts` | Not advertised; no runtime indexes mempool event counts |
+| Transparent unspent outputs by address | Wallet | `WalletQuery.TransparentAddressUnspentOutputs`, `TransparentAddressesUnspentOutputs` (batched); lightwalletd `GetAddressUtxos`, `GetAddressUtxosStream` | |
 | Transparent spent outputs | Wallet | `WalletQuery.TransparentOutpointSpendStatus` | |
 | Transparent address transaction history | Wallet | `WalletQuery.TransparentAddressTxIdsInRange`; lightwalletd `GetTaddressTxids`, `GetTaddressTransactions` | Ascending only |
-| Transparent address balance | Wallet | lightwalletd `GetTaddressBalance`, `GetTaddressBalanceStream` | No native balance method |
+| Transparent address balance | Wallet | `WalletQuery.TransparentAddressBalances`; lightwalletd `GetTaddressBalance`, `GetTaddressBalanceStream` | The native method sums up to 256 addresses at one epoch |
 | Address activity, deltas, and ranking | Materialized views | `ExplorerQuery.TransparentAddressActivity`, `TransparentAddressDeltas`, `TransparentAddressRanking` | Ranking is advertised only after its view is built |
 | Block summaries, production, and activity distribution | Canonical and materialized views | `ExplorerQuery.BlockSummariesInRange`, `BlockProductionSeries`, `BlockProductionInTimeRange`, `BlockActivityDistribution` | `BlockProduction*` require both materialized views (catch-up/backfill coverage) and `RocksDbCanonicalSecondary`; `BlockSummariesInRange` and `BlockActivityDistribution` require views and `WalletQuery` |
 | Transaction history and recent transactions | Materialized views | `ExplorerQuery.TransactionHistory`, `RecentTransactions`, `TransactionComponentSummary` | |
 | Fees | Materialized views | `ExplorerQuery.FeeSummary`, `ConventionalFeeDistribution` | ZIP-317 conventional fees; `PaidFeeDistribution` is not advertised |
-| Value-pool balances and flows | Materialized views | `ExplorerQuery.ValuePoolBalanceHistory` and `ValuePoolFlow*` methods | |
+| Value-pool balances and flows | Materialized views | `ExplorerQuery.ValuePoolFlowHistory`, `ValuePoolFlowEventsInRange`, `ValuePoolFlowSummary`, `ValuePoolFlowAmountThresholdSummary`, `ValuePoolFlowRoundedAmountSummary`, and `ValuePoolBalanceHistory` | `ValuePoolBalanceHistory` is not advertised |
 | Value-pool totals at the node's tip | Not stored | None | `WalletQuery.ChainValuePoolsAtTip` is not advertised. `ExplorerQuery.ValuePoolSummary` reads it, so both fail with `ENDPOINT_CAPABILITY_UNAVAILABLE` |
+| Dashboard overview | Materialized views, canonical, and ingest's mempool view | `ExplorerQuery.OverviewSnapshot` | One response anchored on one tip. Its value pools are absent; see the value-pool totals row |
 | Orchard-to-Ironwood migration | Materialized views | `ExplorerQuery.MigrationOverview`, `MigrationCohorts`, `MigrationDenominations` | |
 | Broadcast outcomes | Not stored | `WalletQuery.BroadcastTransaction`; lightwalletd `SendTransaction` | Forwarded to the node |
 

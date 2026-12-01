@@ -145,8 +145,8 @@ evidence when changing methods or scrape cadence.
 | Which memory grew? | Graph per-process RSS and anonymous RSS alongside ingest cgroup current/max/anon/file. Compare 6/12/24-hour slopes and minima over multiple release cycles at comparable process ages. Correlate per-role cache, pinned cache, table readers, and memtable usage/budget with generations, traffic, primary flush/WAL activity, and block volume. The reported serving-role memtable budget already sums open generations. |
 | Were upstream nodes healthy and supported? | Use node-native metrics, independent read-only probes, platform lifecycle/memory, and the node's named stall/eviction events. Compare the installed version to its upstream support condition. Keep the separate list of releases under compatibility qualification. |
 
-For a release with listener accounting, this query estimates daily refusals
-at the readiness gate, grouped by the affected method. Each method's counter
+This query estimates daily refusals at the readiness gate, grouped by the
+affected method. Each method's counter
 starts at zero when the listener is assembled. Check for a baseline scrape
 and coverage through the end of the window.
 
@@ -175,9 +175,7 @@ Counter increases are extrapolated. Classic bucket quantiles are interpolated.
 A summary's published quantiles cannot be subtracted across scrapes. A lazy
 counter's first event can precede its first sample. Record unknown coverage
 when a process reset, missing baseline, or scrape gap prevents a count.
-Check the release's metric definitions. Releases with failure-only publisher
-refresh counts have no completed-attempt denominator. Scraping can also
-affect older releases that drain histogram observations only on render.
+[Metrics](../reference/metrics.md) defines what each counter and histogram counts.
 
 ## Measure publication delay
 
@@ -188,16 +186,13 @@ commit interval so late publications can resolve pending observations.
 
 1. Collect committed append and replacement events from the writer, and
    publication events from each reader. Index by epoch **and** event sequence.
-   Compare visible tip identity and sequence digest when the release supplies
-   them. Attach process lifetime and reader role before combining logs. When
-   two publishers share a log with no way to tell them apart, per-reader
-   coverage is unknown.
+   Compare visible tip identity and sequence digest. Attach process lifetime
+   and reader role before combining logs. When two publishers share a log with
+   no way to tell them apart, per-reader coverage is unknown.
 2. For an **exact** observation, match the published fence to the committed
    fence. For **first covering**, find the earliest publication on a proven
    descendant whose visible height reaches the commit. Follow every intervening
-   replacement. A block above its common parent has been superseded. Match a
-   discovery event to the actual committed replacement when dealing with an
-   older release that omits the common parent on commit. A prepared fork can
+   replacement. A block above its common parent has been superseded. A prepared fork can
    fail to commit. Equal heights on different branches are distinct states.
 3. Sort by source event time within each lineage, deduplicate replay, and
    checkpoint by source identity. Retain a watermark for out-of-order delivery.
@@ -254,10 +249,7 @@ show how many commits had resolved at each end. Inspect `missing_writer_ranges`,
 Split input at known collection gaps and process boundaries. Set
 `ends_at_restart` to `true` for an interval closed by restart, and retain
 a separate scope for the next lifetime. A report cannot reconstruct
-publications lost in a reader log gap. For v0.17.0 archives use
-`event_schema: "v0.17.0"`, omit PIDs and projector, and independently verify
-that only one publisher contributed to the reader stream. That release
-requires an unambiguous matching fork discovery to establish replacement ancestry.
+publications lost in a reader log gap.
 
 `exact_fence_stage_seconds` measures exact commits with matching stage records.
 A projector event marks the verified wallet write. A selection marks the
