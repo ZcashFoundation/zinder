@@ -18,8 +18,6 @@ pub enum NodeCapability {
     TreeState,
     /// Source can provide shielded subtree roots.
     SubtreeRoots,
-    /// Source can report or infer settled tip height.
-    SettledTipHeight,
     /// Source has an explicit readiness probe.
     ReadinessProbe,
     /// Source can broadcast transactions.
@@ -56,7 +54,6 @@ impl NodeCapability {
             Self::TipId => "tip_id",
             Self::TreeState => "tree_state",
             Self::SubtreeRoots => "subtree_roots",
-            Self::SettledTipHeight => "settled_tip_height",
             Self::ReadinessProbe => "readiness_probe",
             Self::TransactionBroadcast => "transaction_broadcast",
             Self::JsonRpc => "json_rpc",
@@ -75,7 +72,6 @@ const ORDERED_CAPABILITIES: &[NodeCapability] = &[
     NodeCapability::TipId,
     NodeCapability::TreeState,
     NodeCapability::SubtreeRoots,
-    NodeCapability::SettledTipHeight,
     NodeCapability::ReadinessProbe,
     NodeCapability::TransactionBroadcast,
     NodeCapability::JsonRpc,
@@ -93,15 +89,14 @@ const fn capability_bit(capability: NodeCapability) -> u16 {
         NodeCapability::TipId => 1 << 2,
         NodeCapability::TreeState => 1 << 3,
         NodeCapability::SubtreeRoots => 1 << 4,
-        NodeCapability::SettledTipHeight => 1 << 5,
-        NodeCapability::ReadinessProbe => 1 << 6,
-        NodeCapability::TransactionBroadcast => 1 << 7,
-        NodeCapability::JsonRpc => 1 << 8,
-        NodeCapability::OpenRpcDiscovery => 1 << 9,
-        NodeCapability::ChainValuePools => 1 << 10,
-        NodeCapability::BlockValuePoolBalances => 1 << 11,
-        NodeCapability::HistoricalBlockBodies => 1 << 12,
-        NodeCapability::StandardFee => 1 << 13,
+        NodeCapability::ReadinessProbe => 1 << 5,
+        NodeCapability::TransactionBroadcast => 1 << 6,
+        NodeCapability::JsonRpc => 1 << 7,
+        NodeCapability::OpenRpcDiscovery => 1 << 8,
+        NodeCapability::ChainValuePools => 1 << 9,
+        NodeCapability::BlockValuePoolBalances => 1 << 10,
+        NodeCapability::HistoricalBlockBodies => 1 << 11,
+        NodeCapability::StandardFee => 1 << 12,
     }
 }
 

@@ -226,7 +226,7 @@ Every release declares an `**Upgrade class:**` line at the top of its release no
 - **`projection-layout`:** Rebuild the affected projection(s) named across the release (and any skipped intervening releases) in fresh empty paths ([Schema admission](../architecture/storage-backend.md#schema-admission)).
 - **`canonical-layout`:** Rebuild the canonical store and dependent projections in fresh empty paths ([Schema admission](../architecture/storage-backend.md#schema-admission)). If the release notes say an existing store opens in place, back it up first: the new release can write data the earlier release refuses, so rolling back needs that backup or a rebuild.
 
-Single-volume `rocksdb` hosts restart every runtime at each release, whatever the class. For layout changes on `rocksdb`, keeping old and new store paths side by side for rollback is optional (~2x disk until you delete the old path); fallback rollback otherwise requires restoring a matching backup or snapshot ([Backups and Edge Snapshots](private-backups.md)) or rebuilding from empty in a clean path with the previous release. Seven-day superseded-schema retention applies strictly to future hosted `postgres` (planned M3, not yet implemented).
+Single-volume `rocksdb` hosts restart every runtime at each release, whatever the class. For layout changes on `rocksdb`, keeping old and new store paths side by side for rollback is optional (~2x disk until you delete the old path); fallback rollback otherwise requires restoring a matching backup or snapshot ([Backups and Edge Snapshots](private-backups.md)) or rebuilding from empty in a clean path with the previous release.
 
 1. Fetch tags, check out the release, and update `DEPLOY_VERSION` in `/etc/zinder/deploy.env`:
 

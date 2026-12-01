@@ -203,7 +203,7 @@ fn connected_block_ids(segment: &SourceChainSegment) -> eyre::Result<Vec<BlockId
             SourceChainUpdate::ConnectedBlock { block, .. } => {
                 Ok(BlockId::new(block.height, block.hash))
             }
-            SourceChainUpdate::RevertedBlock { .. } | SourceChainUpdate::SettledTip { .. } => {
+            SourceChainUpdate::RevertedBlock { .. } => {
                 Err(eyre!("expected only connected blocks, got {update:?}"))
             }
         })

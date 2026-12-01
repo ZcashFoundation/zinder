@@ -43,9 +43,7 @@ Authoring and policy rules:
 - On single-volume `rocksdb` deployments, keeping the previous store path side by
   side with the new store path is optional (requiring roughly double disk space
   until the old path is removed); fallback rollback otherwise restores a
-  matching backup or snapshot or rebuilds from empty in a clean path. Any
-  7-day superseded-schema retention guidance applies strictly to future hosted
-  `postgres` (planned M3, not yet implemented).
+  matching backup or snapshot or rebuilds from empty in a clean path.
 - **Waiver rule:** Checking `- [x] No release note required` on a pull request
   counts as `compatible`. Never use the waiver for a change to any persisted
   layout (canonical store, wallet projection, or Explorer materialized views) or

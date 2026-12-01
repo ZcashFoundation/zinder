@@ -200,14 +200,6 @@ pub enum SourceChainUpdate {
         /// Block identity that should no longer be treated as connected.
         block_id: BlockId,
     },
-    /// Source-observed settled tip advanced (the upstream node reports a new
-    /// height past its reorg window).
-    SettledTip {
-        /// Cursor after this update is applied.
-        cursor: SourceChainCursor,
-        /// Highest block the source reports as past its reorg window.
-        tip_id: BlockId,
-    },
 }
 
 /// Bounded ordered source-chain updates fetched in one adapter call.
@@ -382,19 +374,11 @@ impl SourceChainUpdate {
         }
     }
 
-    /// Builds a settled-tip source update.
-    #[must_use]
-    pub const fn settled_tip(cursor: SourceChainCursor, tip_id: BlockId) -> Self {
-        Self::SettledTip { cursor, tip_id }
-    }
-
     /// Returns the feed cursor after this update is applied.
     #[must_use]
     pub const fn cursor(&self) -> SourceChainCursor {
         match self {
-            Self::ConnectedBlock { cursor, .. }
-            | Self::RevertedBlock { cursor, .. }
-            | Self::SettledTip { cursor, .. } => *cursor,
+            Self::ConnectedBlock { cursor, .. } | Self::RevertedBlock { cursor, .. } => *cursor,
         }
     }
 }

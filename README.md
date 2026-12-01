@@ -7,7 +7,7 @@ Zinder is a self-hosted Zcash indexer. It builds its index from an archive [Zebr
 
 ## Why choose Zinder
 
-- **One index, multiple protocols.** Serve [lightwalletd](https://github.com/zcash/lightwalletd) `CompactTxStreamer`, native `WalletQuery` / `zinder-client`, and optional `ExplorerQuery` + Cipherscan REST compatibility from one store. Each gRPC API can serve gRPC-Web to browsers once you set its browser origins.
+- **One index, multiple protocols.** Serve [lightwalletd](https://github.com/zcash/lightwalletd) `CompactTxStreamer`, native `WalletQuery` / `zinder-client`, and optional `ExplorerQuery` + Cipherscan REST compatibility from one store. Each gRPC API accepts gRPC-Web by default, and serves browsers once you set its `cors_origins`.
 - **One binary, zero required config files.** Run `zinder serve --preset <light-wallet|wallet|explorer>` (or Compose `zinder-index` + `zinder-serve`) configured strictly via `ZINDER_*` environment variables, with optional TOML when needed.
 - **Reorg-safe snapshots and resumable events.** Pin multiple native calls to one chain epoch so syncs never mix competing tips, and follow blocks and reorgs through durable `ChainEvents` cursors.
 - **Serving through node outages.** Keep answering stored block, tree-state, and local transparent queries while the node is down, with ingest and broadcast failover across certified Zebra 7.1.0 and Zakura 1.9.0 nodes.
