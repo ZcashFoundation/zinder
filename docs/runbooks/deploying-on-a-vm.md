@@ -68,7 +68,7 @@ Check these core variables in `/etc/zinder/zinder.env` (never put `DEPLOY_*` var
 | `ZINDER_NODE__INDEXER_GRPC_ADDR` | Optional node indexer gRPC URL (omit or set `none` to poll mempool over JSON-RPC; empty `ZINDER_NODE__INDEXER_GRPC_ADDR=` is rejected). |
 
 - **Profiles and raw-blob retention:** `deploy/profiles/*/zinder.env` sets `ZINDER_DEPLOYMENT__PROFILE=wallet` (`raw_blob_policy = "none"`), and `deploy/docker-compose.yml` passes `ZINDER_*` settings via `env_file:`. Set `ZINDER_DEPLOYMENT__PROFILE=light-wallet` for minimal shielded-only serving, `ZINDER_DEPLOYMENT__PROFILE=explorer` to add `zinder-materializer`, `ExplorerQuery`, and `zinder-compat-cipherscan`, and add `ZINDER_STORAGE__FULL_BLOCKS=true` (`raw_blob_policy = "all"`) to retain full raw block and transaction blobs. Changing persisted retention requires rebuilding on fresh volumes.
-- **Streaming mempool & binary block fetch:** Set `ZEBRA_RPC__INDEXER_LISTEN_ADDR=0.0.0.0:8155` in Z3's `.env`, restart Z3, set `ZINDER_NODE__INDEXER_GRPC_ADDR=http://zebra:8155` in `/etc/zinder/zinder.env`, and put `ZINDER_INGEST__SOURCE=zebra-indexer-grpc` in writer-only `/etc/zinder/index.env` referenced by `DEPLOY_INDEX_ENV=/etc/zinder/index.env` in `/etc/zinder/deploy.env` (`zinder-serve` rejects writer-only ingest settings; for standalone binaries, export `ZINDER_INGEST__SOURCE=zebra-indexer-grpc` for `zinder index` / `zinder-ingest`).
+- **Streaming mempool:** Set `ZEBRA_RPC__INDEXER_LISTEN_ADDR=0.0.0.0:8155` in Z3's `.env`, restart Z3, and set `ZINDER_NODE__INDEXER_GRPC_ADDR=http://zebra:8155` in `/etc/zinder/zinder.env`. Keep the default `ZINDER_INGEST__SOURCE=zebra-json-rpc` on stock Zebra, which builds the store far faster than binary block fetch over indexer gRPC ([Construction transport](../reference/configuration.md#construction-transport)). If you do select `zebra-indexer-grpc`, put it in writer-only `/etc/zinder/index.env` referenced by `DEPLOY_INDEX_ENV=/etc/zinder/index.env` in `/etc/zinder/deploy.env` (`zinder-serve` rejects writer-only ingest settings; for standalone binaries, export it for `zinder index` / `zinder-ingest`).
 - **High-concurrency Mainnet endpoints:** On 64+ GiB hosts, size `zinder-serve`'s memory ceiling above 32 GiB (`DEPLOY_SERVE_MEMORY_LIMIT`). See the [settled-segment sizing guidance](deploying.md#step-3-size-your-host).
 - Leave `DEPLOY_VERSION` unset to build `:local` from the checkout instead of pulling the release image, or pin `ghcr.io/zcashfoundation/zinder@sha256:...` via `DEPLOY_IMAGE`.
 
@@ -151,10 +151,9 @@ Ingest `/readyz` reports `active_node.position`, and failovers log `node_endpoin
 
 When a node requires mutual TLS on its indexer gRPC port (such as Zakura off loopback), configure the node with `ZAKURA_RPC__INDEXER_LISTEN_ADDR=0.0.0.0:8230`, `ZAKURA_RPC__INDEXER_TLS__CERT_FILE`, `ZAKURA_RPC__INDEXER_TLS__KEY_FILE`, and `ZAKURA_RPC__INDEXER_TLS__CLIENT_CA_FILE` (with the server cert naming `zakura`).
 
-Put `ZINDER_INGEST__SOURCE=zebra-indexer-grpc` and inline `ZINDER_NODE__INDEXER_TLS__*` PEM/SNI settings in a dedicated writer-only `/etc/zinder/index.env` (never in shared `/etc/zinder/zinder.env`, because `zinder serve --readers-only` rejects writer-only TLS secrets) and point `DEPLOY_INDEX_ENV=/etc/zinder/index.env` in `/etc/zinder/deploy.env` so Compose loads it only into `zinder-index`:
+Put the inline `ZINDER_NODE__INDEXER_TLS__*` PEM/SNI settings in a dedicated writer-only `/etc/zinder/index.env` (never in shared `/etc/zinder/zinder.env`, because `zinder serve --readers-only` rejects writer-only TLS secrets) and point `DEPLOY_INDEX_ENV=/etc/zinder/index.env` in `/etc/zinder/deploy.env` so Compose loads it only into `zinder-index`:
 
 ```env
-ZINDER_INGEST__SOURCE=zebra-indexer-grpc
 ZINDER_NODE__INDEXER_GRPC_ADDR=https://zakura:8230
 ZINDER_NODE__INDEXER_TLS__SERVER_NAME=zakura.internal
 ZINDER_NODE__INDEXER_TLS__CA_CERT_PEM=...
@@ -168,7 +167,6 @@ If you prefer file-backed PEM paths (`*_PATH` readable by UID `10001`, reread on
 services:
   zinder-index:
     environment:
-      ZINDER_INGEST__SOURCE: zebra-indexer-grpc
       ZINDER_NODE__INDEXER_GRPC_ADDR: https://zakura:8230
       ZINDER_NODE__INDEXER_TLS__CA_CERT_PATH: /run/zinder-tls/ca.pem
       ZINDER_NODE__INDEXER_TLS__CLIENT_CERT_PATH: /run/zinder-tls/client.pem
