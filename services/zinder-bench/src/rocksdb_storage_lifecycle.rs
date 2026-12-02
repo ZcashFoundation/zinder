@@ -79,7 +79,9 @@ fn lifecycle_canonical_resource_budget() -> RocksDbResourceBudget {
     RocksDbResourceBudget::canonical_writer_defaults()
 }
 
-fn lifecycle_wallet_build_options(supported_reorg_depth: u32) -> RocksDbWalletBuildOptions {
+pub(crate) fn lifecycle_wallet_build_options(
+    supported_reorg_depth: u32,
+) -> RocksDbWalletBuildOptions {
     RocksDbWalletBuildOptions {
         resource_budget: RocksDbResourceBudget::wallet_projection_writer_defaults(),
         max_outpoint_sort_memory_bytes: WALLET_OUTPOINT_SORT_MEMORY_BYTES,

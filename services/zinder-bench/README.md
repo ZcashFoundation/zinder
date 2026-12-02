@@ -72,49 +72,6 @@ and refuses to replace existing evidence. Optional source flags match
 `capture`: `--node-auth-cookie`, `--request-timeout-secs`, and
 `--max-response-bytes`.
 
-### Replay a fixture into canonical RocksDB
-
-Drive the production canonical construction, READY publication, independent
-cold reopen, and full replay scan against an authenticated fixture:
-
-```bash
-zinder-bench rocksdb-canonical-fixture-replay \
-  --fixture ./fixtures/mainnet-1730000-1734999 \
-  --canonical-store ./stores/mainnet-1730000-1734999 \
-  --report ./reports/mainnet-1730000-1734999.json
-```
-
-The canonical store path must be fresh and disjoint from the fixture. Defaults
-are derived from the established 10 CPU, 10 GiB, 64 MiB-response profile, use
-the canonical writer resource budget, and persist checkpoints at the predecessor,
-every 100 blocks, and at the build tip. This matches fresh ingest with `explicit` coverage.
-Pass `--tree-state-checkpoint-coverage every-block` to measure dense construction.
-`rocksdb-canonical-fixture-replay` and `rocksdb-storage-lifecycle` also accept
-`--tree-state-checkpoint-coverage commitment-budget`. Set
-`--tree-state-commitment-budget N` to override the ingest default of
-1,024 commitments. The report includes the resolved threshold alongside the
-coverage. Zero is invalid, and the threshold flag applies only to
-`commitment-budget`.
-The report records the constructed coverage in
-`resource_limits.tree_state_checkpoint_coverage` and verifies
-`source_load.tree_state_checkpoint_count` against it. Every
-`CanonicalPipelineLimits` field has an explicit positive override for controlled
-source-admission experiments, including `--tree-hashing-workers` for the
-loader's commitment-tree hashing threads, and `--source-segment-delay-millis`
-injects a fixed delay into each outer fixture segment response. The report's
-`stage_durations` include the ordered loader's stages
-(`canonical_block_load`) and the store's per-block stages
-(`canonical_block_store_load`), and the replay requires every subtree root the
-loaded blocks complete to equal the fixture's node-observed root.
-
-This command certifies the exact captured bytes, the complete index-zero
-subtree-root prefixes through the fixed tip, replay-plan checkpoints, canonical
-READY fence, cold reopen, full scan, explicit zero prohibited reads, and
-per-family cold publication scan attribution. It does not contact live Zebra
-and is not live-source, advancing-tip, restart, reorg, canary, or production
-certification. Physical read I/O and Linux peak RSS still require a runner that
-can expose them.
-
 ## 2. Measure a complete RocksDB storage lifecycle
 
 `rocksdb-storage-lifecycle` builds fresh canonical and wallet stores from an existing
@@ -160,7 +117,6 @@ summed seconds and sample count of every canonical preparation stage the ingest
 writer recorded. The validator recomputes
 the limits and checkpoint counts and requires wallet schema 1 and the
 `lthash16-chacha12` UTXO commitment scheme.
-Diagnostic parameter sweeps belong to `rocksdb-canonical-fixture-replay`.
 
 ### Build from a captured fixture
 
@@ -592,10 +548,13 @@ An admitted run ends with the wallet at the branch tip. Check it against a
 cold rebuild as you would a tip replay: run with `--keep-scratch`, then
 rebuild a wallet from the kept canonical store with `rocksdb-wallet-rebuild`.
 
-## 6. Attribute compact-block reads
+## 6. Stream compact-block ranges
 
-Use the following release build to match the x86-64 CPU flags used in Zinder's
-release images. Keep the executable and inputs fixed when comparing read paths.
+`rocksdb-compact-block-range` streams one contiguous ascending range from
+`--streaming-start-height` to the READY tip through one shared
+`RocksDbCanonicalReader`, as concurrent `zinder-query` requests do. Use the
+following release build to match the x86-64 CPU flags used in Zinder's release
+images. Keep the executable and inputs fixed when comparing read paths.
 
 ```bash
 CARGO_TARGET_DIR=.tmp/target-v3 \
@@ -603,12 +562,12 @@ CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-cpu=x86-64-v3 -C targ
   cargo build --release --locked -p zinder-bench
 
 bench=.tmp/target-v3/release/zinder-bench
-store=(--fixture ./fixtures/testnet --canonical-store ./candidate/canonical
-       --software-revision "$(git rev-parse HEAD)")
 mkdir -p .tmp/reads
-"$bench" rocksdb-compact-block-range "${store[@]}" \
-  --secondary-root .tmp/reads/ranges --rocksdb-statistics-level full \
-  --report .tmp/reads/ranges.json
+"$bench" rocksdb-compact-block-range \
+  --fixture ./fixtures/testnet --canonical-store ./candidate/canonical \
+  --software-revision "$(git rev-parse HEAD)" \
+  --streaming-start-height 419200 --streaming-readers 16 \
+  --secondary-root .tmp/reads/ranges --report .tmp/reads/ranges.json
 ```
 
 The command admits the READY primary
@@ -619,56 +578,23 @@ outside the primary. Omit it to print JSON to stdout. Set `--workload`
 `all`), and `--supported-reorg-depth` to the values persisted in the store.
 The defaults are `wallet`, `transactions`, and 1,000 blocks. Pass
 `--canonical-io-mode direct|buffered` (default `direct`) to compare direct
-and buffered canonical reads, and `--evict-page-cache` on Linux to sync each
-file in `--canonical-store` and drop its cached pages with
-`posix_fadvise(POSIX_FADV_DONTNEED)` before each cold secondary open.
-Reproducible cold measurements require a quiescent store because concurrent
-reads or writes can repopulate the OS page cache.
+and buffered canonical reads. The run never evicts the host page cache, so the
+report's `page_cache_eviction` is always `not-requested`.
 
-The compact-block report (version 5) states its `mode`, the store's
-`raw_blob_retention`, and the READY fence. In the default `fixed-cases` mode it
-retains the 128-, 512-, and 1,024-block unbounded calls in `cases`. Each entry in `bounded_cases` measures one
-`compact_blocks_in_range_up_to` call over the same final 1,000 heights. The
-256 KiB opening budget and the 2 MiB steady budget each run independently in
-both directions. Descending reads select the high end of the range and return
-their rows in height order. A single oversized block occupies a whole chunk.
-Use `output.block_count`, `first_height`, `last_height`, and `stored_bytes` to
-see what fit. Throughput uses the returned block count. The structured digest
-checks that all four reads of a case agree.
+The compact-block report (version 5) states `mode: "range-streaming"`, the
+store's `raw_blob_retention`, and the READY fence. Every one of
+`--streaming-readers` (default 1) concurrent readers streams the whole range in
+`--streaming-chunk-blocks` chunks (default 1,000, the largest range
+`zinder-query` serves). `range_streaming` reports per-reader and aggregate
+blocks/s and output bytes/s, per-chunk latency, and the output evidence every
+reader returned identically. This is the `RocksDB` streaming baseline that
+[section 8](#8-compare-the-postgresql-arm-with-rocksdb) consumes.
 
-Pass `--streaming-start-height H` to stream one contiguous ascending range from
-`H` to the READY tip instead (`mode: "range-streaming"`, empty `cases`). Every
-one of `--streaming-readers` (default 1) concurrent readers streams the whole
-range through one shared `RocksDbCanonicalReader`, as concurrent `zinder-query`
-requests do, in `--streaming-chunk-blocks` chunks (default 1,000, the largest
-range `zinder-query` serves). `range_streaming` reports per-reader and
-aggregate blocks/s and output bytes/s, per-chunk latency, and the output
-evidence every reader returned identically. This is the `RocksDB` streaming
-baseline that [section 8](#8-compare-the-postgresql-arm-with-rocksdb)
-consumes.
-
-Each range case opens a fresh secondary for the direct read and
-another at the same READY fence for the query reader. **Cold** is the first
-measured read after admission. **Warm** repeats it on the same handle. Admission
-may already have populated the block cache, and the host page cache persists
-across opens.
-
-`--rocksdb-statistics-level` defaults to `tickers`. At `off`, ticker and
-histogram deltas are null. At `tickers`, each read records DB-wide counter
-deltas for Gets, MultiGets, seeks, iterator steps, bytes, data and index cache
-hits and misses, file opens and errors, and prefetch. At `full`, each of the
-six read histograms also reports the change in sample count and sum in
-microseconds. **Full and Tickers runs are not directly comparable** because
-collecting the histograms adds work.
-
-The range benchmark measures thread-local PerfContext at every statistics
-level. Times are nanoseconds. Block read bytes include separate data, index, and
-filter counters. A cache hit can serve bytes without a file read. Query-reader
-latency includes dispatch to and return from the blocking pool, with counters
-sampled on the thread that performs the read. Timers exclude taking snapshots
-and hashing the output. The report records the cache budget, statistics
-level, host CPU model when available, Cargo profile, compiler, target, Rust
-flags, explicit target CPU, and compiled target features.
+`--streaming-warm-up` streams the range once with one reader before the
+measured pass, and `range_streaming_cache_treatment` records whether the
+readers started from that warmed cache or as opened. The report records the
+cache budget, statistics level, host CPU model when available, Cargo profile,
+compiler, target, Rust flags, explicit target CPU, and compiled target features.
 
 ## 7. Drive wallet-shaped load at an endpoint
 
@@ -1235,8 +1161,8 @@ zinder-bench postgres --fixture "$fixture" ... \
 Both engines prepare the same way before the timed stream:
 
 - Neither evicts pages first. The PostgreSQL client cannot evict its server's
-  caches, so the run refuses a streaming baseline that RocksDB streamed with
-  `--evict-page-cache`.
+  caches, so the run refuses a streaming baseline whose `page_cache_eviction`
+  is not `not-requested`.
 - With `--streaming-warm-up`, each engine streams the exact range once with
   one reader, untimed, right before the measured pass.
 - The PostgreSQL client first drops the fixture source and the whole writer
@@ -1806,19 +1732,17 @@ runs the same steps in Compose with pinned PostgreSQL 17 and 18 images.
 - `contract_identity`: exact benchmark report contract identity. The current identity is
   `benchmark-report`; missing or earlier identities are rejected.
 - `report_format_version`: machine-readable report contract version.
-  `rocksdb-canonical-fixture-replay` reports use version 1,
-  `rocksdb-storage-lifecycle` reports use version 2, and
+  `rocksdb-storage-lifecycle` reports use version 2 and
   `postgres-storage` reports use version 6.
-- `measurement_kind`: `rocksdb-canonical-fixture-replay`,
-  `rocksdb-storage-lifecycle`, or `postgres-storage`. The tagged shape
+- `measurement_kind`: `rocksdb-storage-lifecycle` or `postgres-storage`. The tagged shape
   prevents one measurement from acquiring another's placeholder fields.
 - `provenance`: benchmark version, software revision, immutable image identity,
   build target OS/architecture, structured runner identity and resources
   (with `runner.host_id` when `--runner-host` names the machine), plus
   `run.trial_id`, `run.fixture_cache_policy`, and binary-generated start and
   completion Unix-millisecond timestamps.
-- `storage_candidate`: identifies `rocksdb-canonical-fixture-replay`,
-  `rocksdb-storage-lifecycle`, or `postgres-storage`, including the
+- `storage_candidate`: identifies `rocksdb-storage-lifecycle` or
+  `postgres-storage`, including the
   logical model and the `rocksdb` or `postgres` topology represented
   by that arm. This is candidate identity, not topology certification.
 - `fixture.contract_identity`, `fixture.fixture_format_version`,
@@ -1830,38 +1754,14 @@ runs the same steps in Compose with pinned PostgreSQL 17 and 18 images.
   exact identity `canonical-fixture`; earlier numeric versions are refused.
 - `fixture.workload_density`: the immutable workload totals and per-block
   maxima copied from the captured fixture manifest.
-- Canonical-fixture `total_seconds` and `blocks_per_second`: the complete
-  measured lifecycle and its end-to-end loaded-block rate.
-- Canonical-fixture `resource_limits`: the CPU and memory envelope, the exact
-  source-planner, admission, preparation, deterministic delay, and
-  `tree_state_checkpoint_coverage` and resolved
-  `tree_state_commitment_budget` settings, and the canonical `RocksDB`
-  budget used by the run.
 - Storage-lifecycle `resource_limits.tree_state_checkpoint_coverage`,
   `resource_limits.canonical_publication_mode`, and
   `canonical_storage_ready.tree_state_checkpoint_count` (version 1): the actual
   construction checkpoint coverage, its resolved commitment budget in
   `resource_limits.tree_state_commitment_budget`, the canonical publication mode (`trusted-fresh` or `cold-certified`), and the
   persisted checkpoint row count (including the predecessor checkpoint).
-- Canonical-fixture `source_fetch_attribution` reports completed segment
-  requests, request and payload rates over replay wall time, cumulative
-  request-task seconds, density adjustments, and retained and discarded
-  prefetch work. The planner applies size changes to future requests and keeps
-  disjoint prefetched ranges. Both restart counts are zero. Discarded bytes
-  count only completed responses. The object is `null` when no metrics
-  recorder covered completed segment requests.
-- Canonical-fixture `prohibited_reads`: explicit counters for historical
-  prevout and cross-block wallet reads. Both metric series must be present and
-  zero; missing telemetry fails report validation.
-- Canonical-fixture `publication_proof_provenance` records either
-  `trusted-fresh-writer` or `cold-certification`. `publication_family_scans`
-  must be empty for the trusted fresh-writer path and must contain successful
-  cache-bypassing scans grouped by column family for cold certification.
 - `benchmark_client_peak_rss`: peak resident bytes (Linux
   `/proc/self/status` `VmHWM`; reported as unavailable off Linux).
-- `stage_durations`: cumulative task seconds and call counts for
-  canonical-construction stages (`block_parse`, `identity_validation`, `compact_artifacts`,
-  `transaction_facts`, `block_header_artifact`, `block_blob`, and `block_replay`).
 
 Container resource observations are separate, versioned evidence artifacts
 rather than fields inside the process-generated report. This keeps the report
@@ -1872,9 +1772,8 @@ roots, and complete report-window coverage for every component.
 ## Scope and faithfulness
 
 - Source transport differs from production (fixture files instead of JSON-RPC),
-  so zero-delay source-fetch timing is not representative. The optional fixed
-  delay supports controlled latency comparisons, but it does not reproduce
-  Zebra response generation, network jitter, or JSON and hexadecimal decoding.
+  so source-fetch timing is not representative. It does not reproduce Zebra
+  response generation, network jitter, or JSON and hexadecimal decoding.
   Fixture replay parses only the block header before handing the payload to
   canonical preparation, matching the production batch-source boundary.
   Everything downstream runs the production canonical construction pipeline.
@@ -1888,52 +1787,3 @@ roots, and complete report-window coverage for every component.
   prove the session's authentication method. `NoTls` is limited to the isolated
   benchmark network; production remote transport still requires a
   certificate-validated TLS connector.
-
-## Measure shielded live-tail reuse across generations
-
-`zinder-bench live-tail-reuse` measures sequential requests from one loopback
-lightwalletd client after three Regtest appends and a same-height tip
-replacement. The `WalletPairPublisher` benchmark replica publishes the
-canonical and wallet reader pair. The replacement tip changes the first 32
-of the 52 compact ciphertext bytes at existing Orchard action positions and
-adds one action. Each directional RPC is compared byte-for-byte with the
-canonical writer's shielded frames.
-
-```bash
-zinder-bench live-tail-reuse \
-  --window-blocks 24 \
-  --rounds 32 \
-  --scratch-dir ./.tmp/live-tail-reuse \
-  --report ./.tmp/live-tail-reuse.json
-```
-
-Use `--window-blocks 48` with the default 900 Orchard actions per dense block to
-exceed the live-tail cache budget. Use `--descending-first` to change which end
-of the range gets the first opportunity to fill the cache. Each generation
-runs the first directional request on the newly published reader, the reverse
-leg, and any subsequent bidirectional repeats. Eight earlier blocks provide a
-disjoint control. `--request-timeout-secs` bounds opening and consuming each
-range RPC, with a default of 30 seconds.
-
-`--orchard-actions` accepts 1 through 2,249 actions in each dense fixture
-block. The replacement tip adds one action within the shared fixture limit
-of 2,250 actions per transaction.
-
-The JSON includes `report_format_version: 1` and records the preparation and
-commit, canonical oracle read, wallet projection, and reader publication
-intervals separately from the RPC. Per-RPC samples include first-frame time,
-completion time, process CPU time, payload bytes, and canonical RocksDB
-MultiGet key deltas. With one client reading sequentially, the delta shows
-whether a request issued any MultiGet keys. A positive delta cannot distinguish
-a fill from cap fallback and may include speculative keys beyond the current
-chunk. Dedicated
-`LiveTailShieldedCache` counters are a follow-up for #472. Single-height
-cache-witness probes after the measured requests count retained frames by
-zero MultiGet keys. Reported framed bytes exclude cache bookkeeping.
-
-Process CPU includes the listener, client, and background work such as RocksDB
-flushes and compaction. The default probes immediately after publication. Set
-`--post-publication-idle-millis` to record elapsed wall time and process CPU
-with no range RPC before each generation's first request. This sample can
-show background activity during the interval. Measuring break-even requires
-a matched cache-disabled arm.

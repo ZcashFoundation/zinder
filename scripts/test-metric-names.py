@@ -16,7 +16,7 @@ REGISTER = re.compile(r"\b(counter|gauge|histogram)!\s*\(\s*")
 NAME_ARG = re.compile(r'("[^"]+"|[\w:]+|metric_names\.\w+\(\))\s*(?=[,)])')
 RPC_PAIR = re.compile(rf"RpcMetricNames::for_service\(\s*{QUOTED_NAME},\s*{QUOTED_NAME}")
 BUCKET_MATCHER = re.compile(r"set_buckets_for_metric\(\s*Matcher::(\w+)\(([^.]+)\.to_owned\(\)")
-BENCH = ROOT / "services/zinder-bench/src/report.rs"
+BENCH = ROOT / "services/zinder-bench/src"
 SMOKE = ROOT / "scripts/observability-smoke.sh"
 RECORDER = ROOT / "crates/zinder-runtime/src/metrics.rs"
 
@@ -161,7 +161,17 @@ class MetricNameTests(unittest.TestCase):
         smoke = SMOKE.read_text()
         shell_functions = set(re.findall(r"^(\w+)\(\) \{", smoke, re.MULTILINE))
         consumers[SMOKE] = metric_names(smoke) - shell_functions
-        consumers[BENCH] = set(re.findall(QUOTED_NAME, production_source(BENCH)))
+        # Bench modules that scrape Prometheus expositions name the series they read.
+        # A histogram stage metric is read through its `_sum` and `_count` series.
+        bench_names = set()
+        for path in BENCH.glob("**/*.rs"):
+            source = production_source(path)
+            if "parse_prometheus_samples" not in source:
+                continue
+            for name in re.findall(QUOTED_NAME, source):
+                derived = {name + "_sum", name + "_count"}
+                bench_names |= derived if derived <= self.series else {name}
+        consumers[BENCH] = bench_names
         for path, names in consumers.items():
             with self.subTest(consumer=str(path.relative_to(ROOT))):
                 self.assertTrue(names)

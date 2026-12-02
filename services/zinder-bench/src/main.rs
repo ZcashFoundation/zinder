@@ -15,7 +15,6 @@ use zinder_bench::{
     canonical_fixture_replay::capture_canonical_fixture_replay_plan,
     capture::{CaptureConfig, capture_fixed_range},
     fixture::FixtureManifest,
-    live_tail_reuse::{LiveTailReuseConfig, run_live_tail_reuse},
     tip_replay_checkpoints::capture_tip_replay_checkpoints,
 };
 use zinder_core::{BlockHeight, Network, wire::decode_zinder_native_chain_name};
@@ -24,16 +23,12 @@ use zinder_source::{CookieSource, NodeAuth, ZebraJsonRpcSource, ZebraJsonRpcSour
 mod build_provenance;
 #[path = "postgres/command.rs"]
 mod postgres_command;
-mod rocksdb_canonical_fixture_replay;
 mod rocksdb_compact_block_range;
 mod rocksdb_storage_lifecycle;
 mod rocksdb_tip_replay;
 mod rocksdb_wallet_rebuild;
 mod wallet_load;
 
-use rocksdb_canonical_fixture_replay::{
-    RocksDbCanonicalFixtureReplayArgs, run_rocksdb_canonical_fixture_replay,
-};
 use rocksdb_compact_block_range::{CompactBlockRangeArgs, run_rocksdb_compact_block_range};
 use rocksdb_storage_lifecycle::{RocksDbStorageLifecycleArgs, run_rocksdb_storage_lifecycle};
 use rocksdb_tip_replay::{
@@ -73,9 +68,6 @@ enum Command {
     /// Capture predecessor and fixed-tip checkpoints for canonical fixture replay.
     #[command(name = "capture-canonical-fixture-checkpoints")]
     CaptureCanonicalFixtureCheckpoints(CaptureCanonicalFixtureCheckpointsArgs),
-    /// Replay an authenticated fixture into a fresh canonical `RocksDB` store.
-    #[command(name = "rocksdb-canonical-fixture-replay")]
-    RocksDbCanonicalFixtureReplay(RocksDbCanonicalFixtureReplayArgs),
     /// Build and cold-admit complete canonical and wallet stores.
     #[command(name = "rocksdb-storage-lifecycle")]
     RocksDbStorageLifecycle(RocksDbStorageLifecycleArgs),
@@ -103,39 +95,9 @@ enum Command {
     /// Verify raw `GetBlockRange` frames against an oracle and time them.
     #[command(name = "raw-range-probe")]
     RawRangeProbe(RawRangeProbeArgs),
-    /// Measure cold and repeated shielded ranges across Regtest wallet reader generations.
-    LiveTailReuse(LiveTailReuseArgs),
     /// Run the PostgreSQL canonical + wallet build, tip-follow, mempool churn, and pooled-reader benchmark arm.
     #[command(name = "postgres")]
     Postgres(Box<postgres_command::PostgresArgs>),
-}
-
-#[derive(Args)]
-struct LiveTailReuseArgs {
-    /// Tip range width in blocks (2 through 48).
-    #[arg(long, default_value_t = 24, value_parser = clap::value_parser!(u32).range(2..=48))]
-    window_blocks: u32,
-    /// Bidirectional rounds per generation.
-    #[arg(long, default_value = "32")]
-    rounds: NonZeroU32,
-    /// Start each round with a descending range.
-    #[arg(long)]
-    descending_first: bool,
-    /// Orchard actions per dense fixture block (1 through 2,249).
-    #[arg(long, default_value = "900")]
-    orchard_actions: NonZeroU32,
-    /// Deadline in seconds for opening and consuming a range RPC.
-    #[arg(long, default_value = "30")]
-    request_timeout_secs: NonZeroU64,
-    /// Idle observation after each publication in milliseconds (0 probes immediately).
-    #[arg(long, default_value_t = 0)]
-    post_publication_idle_millis: u64,
-    /// Optional parent directory for disposable stores.
-    #[arg(long)]
-    scratch_dir: Option<PathBuf>,
-    /// Write the JSON report to a new file.
-    #[arg(long)]
-    report: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -263,11 +225,6 @@ async fn run(cli: Cli) -> Result<(), BenchError> {
         Command::CaptureCanonicalFixtureCheckpoints(args) => {
             run_capture_canonical_fixture_checkpoints(args).await
         }
-        Command::RocksDbCanonicalFixtureReplay(args) => {
-            let output = run_rocksdb_canonical_fixture_replay(args).await?;
-            emit_report(&output.report, output.report_path.as_deref())?;
-            output.report.validate()
-        }
         Command::RocksDbStorageLifecycle(args) => {
             let output = run_rocksdb_storage_lifecycle(args).await?;
             output.report.validate()?;
@@ -291,26 +248,11 @@ async fn run(cli: Cli) -> Result<(), BenchError> {
         Command::RocksDbTipReorg(args) => run_rocksdb_tip_reorg(args).await,
         Command::LightwalletdWalletLoad(args) => run_wallet_load_command(args).await,
         Command::RawRangeProbe(args) => run_raw_range_probe_command(args).await,
-        Command::LiveTailReuse(args) => run_live_tail_reuse_command(args).await,
         Command::Postgres(args) => {
             let output = Box::pin(postgres_command::run_postgres_cli(*args)).await?;
             emit_report(&output.report, output.report_path.as_deref())
         }
     }
-}
-
-async fn run_live_tail_reuse_command(args: LiveTailReuseArgs) -> Result<(), BenchError> {
-    let config = LiveTailReuseConfig {
-        window_blocks: args.window_blocks,
-        rounds: args.rounds,
-        descending_first: args.descending_first,
-        orchard_actions: args.orchard_actions,
-        request_timeout: Duration::from_secs(args.request_timeout_secs.get()),
-        post_publication_idle: Duration::from_millis(args.post_publication_idle_millis),
-        scratch_dir: args.scratch_dir,
-    };
-    let report = Box::pin(run_live_tail_reuse(&config)).await?;
-    emit_report(&report, args.report.as_deref())
 }
 
 async fn run_wallet_load_command(args: LightwalletdWalletLoadArgs) -> Result<(), BenchError> {
@@ -545,40 +487,6 @@ mod tests {
     }
 
     #[test]
-    fn rocksdb_canonical_fixture_replay_command_spelling_is_stable() -> Result<(), Box<dyn Error>> {
-        let cli = Cli::try_parse_from([
-            "zinder-bench",
-            "rocksdb-canonical-fixture-replay",
-            "--fixture",
-            "fixture",
-            "--canonical-store",
-            "canonical",
-        ])?;
-
-        assert!(matches!(
-            cli.command,
-            Command::RocksDbCanonicalFixtureReplay(_)
-        ));
-        for coverage in ["every-block", "cadence-and-tip"] {
-            assert!(matches!(
-                Cli::try_parse_from([
-                    "zinder-bench",
-                    "rocksdb-canonical-fixture-replay",
-                    "--fixture",
-                    "fixture",
-                    "--canonical-store",
-                    "canonical",
-                    "--tree-state-checkpoint-coverage",
-                    coverage,
-                ])?
-                .command,
-                Command::RocksDbCanonicalFixtureReplay(_)
-            ));
-        }
-        Ok(())
-    }
-
-    #[test]
     fn capture_canonical_fixture_checkpoints_command_spelling_is_stable()
     -> Result<(), Box<dyn Error>> {
         let cli = Cli::try_parse_from([
@@ -633,33 +541,27 @@ mod tests {
             "secondary",
             "--software-revision",
             "5079515",
+            "--streaming-start-height",
+            "419200",
         ];
         let cli = Cli::try_parse_from(base)?;
         assert!(matches!(cli.command, Command::RocksDbCompactBlockRange(_)));
-        assert!(
-            Cli::try_parse_from(base.into_iter().chain([
-                "--canonical-io-mode",
-                "direct",
-                "--evict-page-cache"
-            ]))
-            .is_ok()
-        );
-        assert!(
-            Cli::try_parse_from(base.into_iter().chain([
-                "--canonical-io-mode",
-                "buffered",
-                "--evict-page-cache"
-            ]))
-            .is_ok()
-        );
+        for io_mode in ["direct", "buffered"] {
+            assert!(
+                Cli::try_parse_from(base.into_iter().chain(["--canonical-io-mode", io_mode]))
+                    .is_ok()
+            );
+        }
         assert!(
             Cli::try_parse_from(base.into_iter().chain(["--canonical-io-mode", "invalid"]))
                 .is_err()
         );
         assert!(
+            Cli::try_parse_from(base.into_iter().chain(["--evict-page-cache"])).is_err(),
+            "page-cache eviction is not a supported flag"
+        );
+        assert!(
             Cli::try_parse_from(base.into_iter().chain([
-                "--streaming-start-height",
-                "419200",
                 "--streaming-readers",
                 "16",
                 "--streaming-chunk-blocks",
@@ -668,13 +570,7 @@ mod tests {
             .is_ok()
         );
         assert!(
-            Cli::try_parse_from(base.into_iter().chain(["--streaming-readers", "4"])).is_err(),
-            "--streaming-readers requires --streaming-start-height"
-        );
-        assert!(
             Cli::try_parse_from(base.into_iter().chain([
-                "--streaming-start-height",
-                "419200",
                 "--streaming-warm-up",
                 "--trial-id",
                 "trial-01",
@@ -692,8 +588,20 @@ mod tests {
             .is_ok()
         );
         assert!(
-            Cli::try_parse_from(base.into_iter().chain(["--streaming-warm-up"])).is_err(),
-            "--streaming-warm-up requires --streaming-start-height"
+            Cli::try_parse_from([
+                "zinder-bench",
+                "rocksdb-compact-block-range",
+                "--fixture",
+                "fixture",
+                "--canonical-store",
+                "canonical",
+                "--secondary-root",
+                "secondary",
+                "--software-revision",
+                "5079515",
+            ])
+            .is_err(),
+            "--streaming-start-height is required"
         );
         Ok(())
     }

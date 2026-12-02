@@ -15,7 +15,6 @@ pub mod compact_block_range_output;
 pub mod error;
 pub mod fixture;
 pub mod latency;
-pub mod live_tail_reuse;
 pub mod metrics_scrape;
 pub mod postgres;
 pub mod preparation_stages;

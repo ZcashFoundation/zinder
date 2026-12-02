@@ -67,11 +67,14 @@ another:
 | `2175692` | Load back to pre-NU5 levels |
 | `2726400`, `3146400` | NU6 and NU6.1 activations |
 
-`zinder-bench rocksdb-canonical-fixture-replay` replays a captured range
-through the production construction pipeline into a fresh store and reports
-`blocks_per_second`, `stage_durations`, `source_fetch_attribution`, byte
-counts, and peak memory. Compare two runs only when they use the same fixture
-digest, raw-blob retention, resource limits, and preparation concurrency.
+To measure an isolated window around one of these heights, run
+`zinder-bench rocksdb-tip-replay --fixture` against closed stores positioned at
+the block before the fixture. `zinder-bench rocksdb-storage-lifecycle --fixture`
+measures full construction into fresh canonical and wallet stores and requires a
+complete-history fixture captured from height `1`. It reports phase durations,
+`canonical_preparation_stages`, byte counts, and peak memory. Compare two runs
+only when they use the same fixture digest, raw-blob retention, and resource
+limits.
 
 ## Reading a slow range
 
