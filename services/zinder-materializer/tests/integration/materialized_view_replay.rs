@@ -7,8 +7,7 @@ use std::{
     collections::BTreeMap, error::Error, num::NonZeroU32, path::Path, sync::Arc, time::Duration,
 };
 
-use async_trait::async_trait;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 use prost::Message as _;
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
@@ -16,7 +15,7 @@ use zinder_core::wire::decode_height_key_ascending;
 use zinder_core::{
     BlockHash, BlockHeight, BlockHeightRange, BlockId, CommitmentTreeAccumulator,
     CommitmentTreeCheckpoint, CommitmentTreeFrontiers, Network, NetworkUpgradeActivations,
-    SubtreeRootRange, UnixTimestampMillis,
+    UnixTimestampMillis,
 };
 use zinder_ingest::{
     CanonicalConstructionConfig, CanonicalFollowConfig, CanonicalFollower, follow_canonical_tip,
@@ -43,17 +42,14 @@ use zinder_materializer::{
 };
 use zinder_proto::v1::wallet::{MaterializedViewHealth, MaterializedViewStatus};
 use zinder_runtime::{ComposedReadiness, IngestPhase, Readiness};
-use zinder_source::{
-    NodeCapabilities, NodeCapability, NodeSource, SourceBlock, SourceChainSegment,
-    SourceChainSegmentLimits, SourceError, SourceSubtreeRoots,
-};
+use zinder_source::SourceBlock;
 use zinder_store::{
     CanonicalBaselinePublication, CanonicalEventHistoryRequest, CanonicalReorgPolicy,
     CanonicalStoreBuildPlan, ChainEpochCommitted, ChainEvent, ChainRangeReverted,
     RocksDbCanonicalBuilder, RocksDbCanonicalSecondary, RocksDbCanonicalStore,
     RocksDbResourceBudget,
 };
-use zinder_testkit::{LogCapture, sample_regtest_upgrade_activations};
+use zinder_testkit::{LogCapture, MockNodeSource, sample_regtest_upgrade_activations};
 
 use super::fixture_block::fixture_source_block;
 
@@ -1553,7 +1549,7 @@ fn materialized_view_status(
 /// A published canonical store the driver tests extend, reorg, and prune.
 struct CanonicalHarness {
     blocks: BTreeMap<BlockHeight, SourceBlock>,
-    source: StaticChainSource,
+    source: MockNodeSource,
     store: Option<RocksDbCanonicalStore>,
     canonical: Arc<RwLock<RocksDbCanonicalSecondary>>,
     activations: Arc<NetworkUpgradeActivations>,
@@ -1571,7 +1567,7 @@ impl CanonicalHarness {
     async fn with_reorg_window(reorg_window: u32) -> Result<Self, Box<dyn Error>> {
         let activations = Arc::new(sample_regtest_upgrade_activations());
         let blocks = chained_blocks(CHAIN_TIP_HEIGHT, 0)?;
-        let source = StaticChainSource::new(blocks.clone(), &activations)?;
+        let source = static_chain_source(blocks.clone(), &activations)?;
         source.set_tip_height(BlockHeight::new(BASELINE_TIP_HEIGHT));
         let temporary = TempDir::new()?;
         let store_path = temporary.path().join("canonical");
@@ -1632,8 +1628,7 @@ impl CanonicalHarness {
 
     async fn replace_tip(&mut self) -> Result<(), Box<dyn Error>> {
         self.blocks = chained_blocks(REPLACEMENT_TIP_HEIGHT, 1)?;
-        self.source
-            .replace_chain(self.blocks.clone(), &self.activations)?;
+        replace_chain(&self.source, self.blocks.clone(), &self.activations)?;
         self.source
             .set_tip_height(BlockHeight::new(REPLACEMENT_TIP_HEIGHT));
         self.follow(BlockHeight::new(REPLACEMENT_TIP_HEIGHT)).await
@@ -1647,8 +1642,7 @@ impl CanonicalHarness {
         nonce: u8,
     ) -> Result<(), Box<dyn Error>> {
         self.blocks = forked_blocks(tip, fork_after, nonce)?;
-        self.source
-            .replace_chain(self.blocks.clone(), &self.activations)?;
+        replace_chain(&self.source, self.blocks.clone(), &self.activations)?;
         self.source.set_tip_height(BlockHeight::new(tip));
         self.follow(BlockHeight::new(tip)).await
     }
@@ -1966,115 +1960,27 @@ fn open_secondary(
     )?)
 }
 
-/// Deterministic replay of one prepared chain, without a node.
-#[derive(Clone)]
-struct StaticChainSource {
-    blocks: Arc<Mutex<BTreeMap<BlockHeight, SourceBlock>>>,
-    checkpoints: Arc<Mutex<BTreeMap<BlockHeight, CommitmentTreeCheckpoint>>>,
-    tip_height: Arc<Mutex<BlockHeight>>,
+/// Serves one prepared chain and its checkpoints, without a node.
+fn static_chain_source(
+    blocks: BTreeMap<BlockHeight, SourceBlock>,
+    activations: &NetworkUpgradeActivations,
+) -> Result<MockNodeSource, Box<dyn Error>> {
+    let checkpoints = chain_checkpoints(&blocks, activations)?;
+    let source = MockNodeSource::from_blocks(blocks.into_values())
+        .with_checkpoints(checkpoints.into_values());
+    source.set_tip_height(BlockHeight::new(CHAIN_TIP_HEIGHT));
+    Ok(source)
 }
 
-impl StaticChainSource {
-    fn new(
-        blocks: BTreeMap<BlockHeight, SourceBlock>,
-        activations: &NetworkUpgradeActivations,
-    ) -> Result<Self, Box<dyn Error>> {
-        let checkpoints = chain_checkpoints(&blocks, activations)?;
-        Ok(Self {
-            blocks: Arc::new(Mutex::new(blocks)),
-            checkpoints: Arc::new(Mutex::new(checkpoints)),
-            tip_height: Arc::new(Mutex::new(BlockHeight::new(CHAIN_TIP_HEIGHT))),
-        })
-    }
-
-    fn set_tip_height(&self, height: BlockHeight) {
-        *self.tip_height.lock() = height;
-    }
-
-    fn replace_chain(
-        &self,
-        blocks: BTreeMap<BlockHeight, SourceBlock>,
-        activations: &NetworkUpgradeActivations,
-    ) -> Result<(), Box<dyn Error>> {
-        *self.checkpoints.lock() = chain_checkpoints(&blocks, activations)?;
-        *self.blocks.lock() = blocks;
-        Ok(())
-    }
-
-    fn block_at(&self, height: BlockHeight) -> Result<SourceBlock, SourceError> {
-        self.blocks
-            .lock()
-            .get(&height)
-            .cloned()
-            .ok_or_else(|| SourceError::BlockUnavailable {
-                height,
-                reason: "static chain has no block at the requested height".to_owned(),
-            })
-    }
-}
-
-#[async_trait]
-impl NodeSource for StaticChainSource {
-    async fn fetch_storage_mode(
-        &self,
-    ) -> Result<zinder_source::NodeStorageMode, zinder_source::SourceError> {
-        Ok(zinder_source::NodeStorageMode::Archive)
-    }
-
-    fn capabilities(&self) -> NodeCapabilities {
-        NodeCapabilities::default()
-    }
-
-    async fn fetch_block_at(&self, height: BlockHeight) -> Result<SourceBlock, SourceError> {
-        self.block_at(height)
-    }
-
-    async fn fetch_chain_segment(
-        &self,
-        limits: SourceChainSegmentLimits,
-    ) -> Result<SourceChainSegment, SourceError> {
-        let Some(start_height) = limits.cursor.next_connected_height() else {
-            return Ok(SourceChainSegment::default());
-        };
-        let tip_height = *self.tip_height.lock();
-        let blocks = self
-            .blocks
-            .lock()
-            .range(start_height..=tip_height)
-            .take(usize::try_from(limits.max_connected_blocks.get()).unwrap_or(usize::MAX))
-            .map(|(_, block)| block.clone())
-            .collect::<Vec<_>>();
-        Ok(SourceChainSegment::connected_blocks(blocks))
-    }
-
-    async fn fetch_chain_checkpoint(
-        &self,
-        height: BlockHeight,
-        _network_upgrade_activations: &NetworkUpgradeActivations,
-    ) -> Result<CommitmentTreeCheckpoint, SourceError> {
-        self.checkpoints
-            .lock()
-            .get(&height)
-            .cloned()
-            .ok_or_else(|| SourceError::BlockUnavailable {
-                height,
-                reason: "static chain has no checkpoint at the requested height".to_owned(),
-            })
-    }
-
-    async fn tip_id(&self) -> Result<BlockId, SourceError> {
-        let height = *self.tip_height.lock();
-        Ok(BlockId::new(height, self.block_at(height)?.hash))
-    }
-
-    async fn fetch_subtree_root_range(
-        &self,
-        _range: SubtreeRootRange,
-    ) -> Result<SourceSubtreeRoots, SourceError> {
-        Err(SourceError::NodeCapabilityMissing {
-            capability: NodeCapability::SubtreeRoots,
-        })
-    }
+/// Replaces the chain `source` serves, as a node reorganizing would.
+fn replace_chain(
+    source: &MockNodeSource,
+    blocks: BTreeMap<BlockHeight, SourceBlock>,
+    activations: &NetworkUpgradeActivations,
+) -> Result<(), Box<dyn Error>> {
+    source.replace_checkpoints(chain_checkpoints(&blocks, activations)?.into_values());
+    source.replace_blocks(blocks.into_values());
+    Ok(())
 }
 
 fn chain_checkpoints(

@@ -12,7 +12,6 @@ use std::{
     time::Duration,
 };
 
-use async_trait::async_trait;
 use eyre::WrapErr;
 use serde_json::Value;
 use tokio::{
@@ -37,7 +36,7 @@ use zinder_compat_lightwalletd::{
 };
 use zinder_core::{
     BlockHeight, BlockId, ChainEpochId, CommitmentTreeAccumulator, CommitmentTreeCheckpoint,
-    CommitmentTreeFrontiers, Network, NetworkUpgradeActivations, SubtreeRootRange,
+    CommitmentTreeFrontiers, Network, NetworkUpgradeActivations,
 };
 use zinder_ingest::{
     CanonicalConstructionConfig, CanonicalControlHandle, CanonicalFollowConfig,
@@ -50,13 +49,10 @@ use zinder_proto::compat::lightwalletd::{
 };
 use zinder_proto::v1::ingest::{WriterStatusRequest, ingest_control_client::IngestControlClient};
 use zinder_runtime::{ComposedReadiness, Readiness};
-use zinder_source::{
-    NodeCapabilities, NodeCapability, NodeSource, SourceBlock, SourceChainSegment,
-    SourceChainSegmentLimits, SourceError, SourceSubtreeRoots,
-};
+use zinder_source::SourceBlock;
 use zinder_store::RocksDbResourceBudget;
 use zinder_testkit::{
-    MockMempoolSource, MockMempoolSourceControl, sample_regtest_upgrade_activations,
+    MockMempoolSource, MockMempoolSourceControl, MockNodeSource, sample_regtest_upgrade_activations,
 };
 
 use super::mempool_compat::single_block_serving_query;
@@ -125,7 +121,7 @@ async fn production_tip_change_publisher_observes_a_post_wait_canonical_event() 
     let activations = Arc::new(sample_regtest_upgrade_activations());
     let blocks = build_parseable_chain(10)?;
     let checkpoints = build_commitment_tree_checkpoints(&blocks, activations.as_ref())?;
-    let source = MutableTipSource::new(blocks, checkpoints, BlockHeight::new(2));
+    let source = GatedTipNode::new(&blocks, checkpoints, BlockHeight::new(2));
     let temporary = tempfile::tempdir()?;
     let cancel = CancellationToken::new();
     let writer_readiness = ComposedReadiness::new(Readiness::default(), &[]);
@@ -133,7 +129,7 @@ async fn production_tip_change_publisher_observes_a_post_wait_canonical_event() 
     let (commit_sender, mut commits) = watch::channel(None);
     let mut writer = tokio::spawn(
         CanonicalWriterTask {
-            source: source.clone(),
+            source: source.node.clone(),
             activations: activations.clone(),
             storage_path: temporary.path().join("canonical"),
             readiness: writer_readiness.clone(),
@@ -187,7 +183,7 @@ async fn production_tip_change_publisher_observes_a_post_wait_canonical_event() 
         Network::ZcashRegtest,
         canonical.clone(),
         owner,
-        Arc::new(source.clone()),
+        Arc::new(source.node.clone()),
         writer_readiness,
     );
     let server_cancel = cancel.clone();
@@ -246,8 +242,7 @@ async fn production_tip_change_publisher_observes_a_post_wait_canonical_event() 
             CompactTxStreamerClient::connect(compat_endpoint),
         )
         .await??;
-    let initial_tip = source.block_at(BlockHeight::new(2))?;
-    let initial_tip = BlockId::new(initial_tip.height, initial_tip.hash);
+    let initial_tip = tip_at(&blocks, 2)?;
     deadline
         .wait_for("the initial empty mempool snapshot", async {
             certify_mempool_snapshot(&feed, &ready_gate, initial_tip, 1).await
@@ -287,8 +282,7 @@ async fn production_tip_change_publisher_observes_a_post_wait_canonical_event() 
     assert_eq!(writer_fence.visible_tip_height, 3);
     assert!(writer_fence.event_sequence >= 2);
 
-    let next_tip = source.block_at(BlockHeight::new(3))?;
-    let next_tip = BlockId::new(next_tip.height, next_tip.hash);
+    let next_tip = tip_at(&blocks, 3)?;
     feed.change_source_tip(initial_tip, next_tip)?;
     deadline
         .wait_for("the replacement mempool snapshot", async {
@@ -357,7 +351,7 @@ async fn certify_mempool_snapshot(
 }
 
 async fn close_mempool_on_next_block(
-    source: &MutableTipSource,
+    source: &GatedTipNode,
     commits: &mut watch::Receiver<Option<ObservedCommit>>,
     mut stream: tonic::Streaming<zinder_proto::compat::lightwalletd::RawTransaction>,
     height: u32,
@@ -502,7 +496,7 @@ async fn startup_event_sequence(canonical: &CanonicalControlHandle) -> eyre::Res
 }
 
 struct CanonicalWriterTask {
-    source: MutableTipSource,
+    source: MockNodeSource,
     activations: Arc<NetworkUpgradeActivations>,
     storage_path: std::path::PathBuf,
     readiness: ComposedReadiness,
@@ -573,113 +567,51 @@ async fn wait_for_ingest_control(
     }
 }
 
+/// A node whose blocks above the initial tip wait for the test to release them.
 #[derive(Clone)]
-struct MutableTipSource {
-    blocks: Arc<BTreeMap<BlockHeight, SourceBlock>>,
-    checkpoints: Arc<BTreeMap<BlockHeight, CommitmentTreeCheckpoint>>,
-    tip_height: Arc<std::sync::atomic::AtomicU32>,
-    initial_height: BlockHeight,
+struct GatedTipNode {
+    node: MockNodeSource,
     block_requested: Arc<Notify>,
     release_block: Arc<Notify>,
 }
 
-impl MutableTipSource {
+impl GatedTipNode {
     fn new(
-        blocks: BTreeMap<BlockHeight, SourceBlock>,
+        blocks: &BTreeMap<BlockHeight, SourceBlock>,
         checkpoints: BTreeMap<BlockHeight, CommitmentTreeCheckpoint>,
         tip_height: BlockHeight,
     ) -> Self {
+        let block_requested = Arc::new(Notify::new());
+        let release_block = Arc::new(Notify::new());
+        let node = MockNodeSource::from_blocks(blocks.values().cloned())
+            .with_checkpoints(checkpoints.into_values())
+            .with_block_fetch_gate(
+                tip_height,
+                Arc::clone(&block_requested),
+                Arc::clone(&release_block),
+            );
+        node.set_tip_height(tip_height);
         Self {
-            blocks: Arc::new(blocks),
-            checkpoints: Arc::new(checkpoints),
-            tip_height: Arc::new(std::sync::atomic::AtomicU32::new(tip_height.value())),
-            initial_height: tip_height,
-            block_requested: Arc::new(Notify::new()),
-            release_block: Arc::new(Notify::new()),
+            node,
+            block_requested,
+            release_block,
         }
     }
 
     fn set_tip_height(&self, height: BlockHeight) {
-        self.tip_height
-            .store(height.value(), std::sync::atomic::Ordering::SeqCst);
-    }
-
-    fn block_at(&self, height: BlockHeight) -> Result<SourceBlock, SourceError> {
-        self.blocks
-            .get(&height)
-            .cloned()
-            .ok_or_else(|| SourceError::BlockUnavailable {
-                height,
-                reason: "tip-change fixture has no block at that height".to_owned(),
-            })
+        self.node.set_tip_height(height);
     }
 }
 
-#[async_trait]
-impl NodeSource for MutableTipSource {
-    async fn fetch_storage_mode(
-        &self,
-    ) -> Result<zinder_source::NodeStorageMode, zinder_source::SourceError> {
-        Ok(zinder_source::NodeStorageMode::Archive)
-    }
-
-    fn capabilities(&self) -> NodeCapabilities {
-        NodeCapabilities::default()
-    }
-
-    async fn fetch_block_at(&self, height: BlockHeight) -> Result<SourceBlock, SourceError> {
-        if height > self.initial_height {
-            self.block_requested.notify_one();
-            self.release_block.notified().await;
-        }
-        self.block_at(height)
-    }
-
-    async fn fetch_chain_segment(
-        &self,
-        limits: SourceChainSegmentLimits,
-    ) -> Result<SourceChainSegment, SourceError> {
-        let Some(start_height) = limits.cursor.next_connected_height() else {
-            return Ok(SourceChainSegment::default());
-        };
-        let tip_height =
-            BlockHeight::new(self.tip_height.load(std::sync::atomic::Ordering::SeqCst));
-        Ok(SourceChainSegment::connected_blocks(
-            self.blocks
-                .range(start_height..=tip_height)
-                .take(usize::try_from(limits.max_connected_blocks.get()).unwrap_or(usize::MAX))
-                .map(|(_, block)| block.clone()),
-        ))
-    }
-
-    async fn fetch_chain_checkpoint(
-        &self,
-        height: BlockHeight,
-        _network_upgrade_activations: &NetworkUpgradeActivations,
-    ) -> Result<CommitmentTreeCheckpoint, SourceError> {
-        self.checkpoints
-            .get(&height)
-            .cloned()
-            .ok_or_else(|| SourceError::BlockUnavailable {
-                height,
-                reason: "tip-change fixture has no checkpoint at that height".to_owned(),
-            })
-    }
-
-    async fn tip_id(&self) -> Result<BlockId, SourceError> {
-        let height = BlockHeight::new(self.tip_height.load(std::sync::atomic::Ordering::SeqCst));
-        let block = self.block_at(height)?;
-        Ok(BlockId::new(height, block.hash))
-    }
-
-    async fn fetch_subtree_root_range(
-        &self,
-        _range: SubtreeRootRange,
-    ) -> Result<SourceSubtreeRoots, SourceError> {
-        Err(SourceError::NodeCapabilityMissing {
-            capability: NodeCapability::SubtreeRoots,
-        })
-    }
+fn tip_at(blocks: &BTreeMap<BlockHeight, SourceBlock>, height: u32) -> eyre::Result<BlockId> {
+    let height = BlockHeight::new(height);
+    let block = blocks.get(&height).ok_or_else(|| {
+        eyre::eyre!(
+            "tip-change fixture has no block at height {}",
+            height.value()
+        )
+    })?;
+    Ok(BlockId::new(height, block.hash))
 }
 
 fn build_parseable_chain(block_count: u32) -> eyre::Result<BTreeMap<BlockHeight, SourceBlock>> {

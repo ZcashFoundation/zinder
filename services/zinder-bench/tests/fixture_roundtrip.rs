@@ -7,9 +7,7 @@ use std::{
     fs::OpenOptions, io::Write, num::NonZeroU32, process::Command, sync::Arc, time::Duration,
 };
 
-use async_trait::async_trait;
 use eyre::{Result, eyre};
-use parking_lot::Mutex;
 use serde_json::Value;
 use tempfile::tempdir;
 use zebra_chain::{
@@ -38,14 +36,16 @@ use zinder_core::{
 };
 use zinder_ingest::{CanonicalConstructionConfig, RawBlobPolicy, prepare_canonical_block};
 use zinder_source::{
-    NodeCapabilities, NodeCapability, NodeSource, SourceBlock, SourceChainCursor,
-    SourceChainSegmentLimits, SourceError,
+    NodeCapability, NodeSource, SourceBlock, SourceChainCursor, SourceChainSegmentLimits,
+    SourceError,
 };
 use zinder_store::{
     CanonicalReorgPolicy, CanonicalStoreError, CanonicalSubtreeRootLoadCoverage, RawBlobRetention,
     RocksDbCanonicalSecondary, RocksDbCanonicalStore, RocksDbResourceBudget, TreeStateLookup,
 };
-use zinder_testkit::{completed_sapling_subtree_frontier, sample_regtest_upgrade_activations};
+use zinder_testkit::{
+    MockNodeSource, completed_sapling_subtree_frontier, sample_regtest_upgrade_activations,
+};
 
 const REGTEST_BLOCK_1: &str =
     include_str!("../../zinder-ingest/tests/fixtures/z3-regtest-block-1.json");
@@ -99,58 +99,14 @@ struct RegtestFixtureCase {
     manifest: FixtureManifest,
 }
 
-#[derive(Clone)]
-struct CheckpointSource {
-    checkpoints: Arc<[CommitmentTreeCheckpoint]>,
-    requested_heights: Arc<Mutex<Vec<BlockHeight>>>,
-}
-
-impl CheckpointSource {
-    fn new(checkpoints: impl Into<Arc<[CommitmentTreeCheckpoint]>>) -> Self {
-        Self {
-            checkpoints: checkpoints.into(),
-            requested_heights: Arc::new(Mutex::new(Vec::new())),
-        }
-    }
-}
-
-#[async_trait]
-impl NodeSource for CheckpointSource {
-    fn capabilities(&self) -> NodeCapabilities {
-        NodeCapabilities::default()
-    }
-
-    async fn fetch_block_at(&self, height: BlockHeight) -> Result<SourceBlock, SourceError> {
-        Err(SourceError::BlockUnavailable {
-            height,
-            reason: "checkpoint source serves only tree state".to_owned(),
-        })
-    }
-
-    async fn fetch_chain_checkpoint(
-        &self,
-        height: BlockHeight,
-        _network_upgrade_activations: &NetworkUpgradeActivations,
-    ) -> Result<CommitmentTreeCheckpoint, SourceError> {
-        self.requested_heights.lock().push(height);
-        self.checkpoints
-            .iter()
-            .find(|checkpoint| checkpoint.block_id.height == height)
-            .cloned()
-            .ok_or_else(|| SourceError::BlockUnavailable {
-                height,
-                reason: "checkpoint source has no tree state at this height".to_owned(),
-            })
-    }
-
-    async fn tip_id(&self) -> Result<BlockId, SourceError> {
-        self.checkpoints
-            .last()
-            .map(|checkpoint| checkpoint.block_id)
-            .ok_or_else(|| SourceError::NodeUnavailable {
-                reason: "checkpoint source is empty".to_owned(),
-            })
-    }
+/// Serves the given tree-state checkpoints and reports the last as its tip.
+fn checkpoint_source(checkpoints: Vec<CommitmentTreeCheckpoint>) -> MockNodeSource {
+    let source = checkpoints
+        .last()
+        .map_or_else(MockNodeSource::empty, |last| {
+            MockNodeSource::at_tip(last.block_id)
+        });
+    source.with_checkpoints(checkpoints)
 }
 
 fn write_regtest_fixture() -> Result<RegtestFixtureCase> {
@@ -240,7 +196,7 @@ fn checkpoint_frontiers_at(height: BlockHeight) -> Result<CommitmentTreeFrontier
 fn fixture_checkpoint_source(
     fixture: &RegtestFixtureCase,
 ) -> Result<(
-    CheckpointSource,
+    MockNodeSource,
     CommitmentTreeCheckpoint,
     CommitmentTreeCheckpoint,
 )> {
@@ -255,14 +211,14 @@ fn fixture_checkpoint_source(
         fixture.block.block_time_seconds,
         checkpoint_frontiers_at(fixture.block.height)?,
     );
-    let source = CheckpointSource::new(vec![predecessor.clone(), fixed_tip.clone()]);
+    let source = checkpoint_source(vec![predecessor.clone(), fixed_tip.clone()]);
     Ok((source, predecessor, fixed_tip))
 }
 
 fn fixture_construction_checkpoint_source(
     fixture: &RegtestFixtureCase,
 ) -> Result<(
-    CheckpointSource,
+    MockNodeSource,
     CommitmentTreeCheckpoint,
     CommitmentTreeCheckpoint,
 )> {
@@ -273,7 +229,7 @@ fn fixture_construction_checkpoint_source(
 fn fixture_construction_checkpoint_source_with_completed_sapling(
     fixture: &RegtestFixtureCase,
 ) -> Result<(
-    CheckpointSource,
+    MockNodeSource,
     CommitmentTreeCheckpoint,
     CommitmentTreeCheckpoint,
 )> {
@@ -294,7 +250,7 @@ fn fixture_construction_checkpoint_source_from_predecessor(
     fixture: &RegtestFixtureCase,
     predecessor: CommitmentTreeCheckpoint,
 ) -> Result<(
-    CheckpointSource,
+    MockNodeSource,
     CommitmentTreeCheckpoint,
     CommitmentTreeCheckpoint,
 )> {
@@ -330,7 +286,7 @@ fn fixture_construction_checkpoint_source_from_predecessor(
         fixture.block.block_time_seconds,
         accumulator.validated_frontiers()?,
     );
-    let source = CheckpointSource::new(vec![predecessor.clone(), fixed_tip.clone()]);
+    let source = checkpoint_source(vec![predecessor.clone(), fixed_tip.clone()]);
     Ok((source, predecessor, fixed_tip))
 }
 
@@ -519,7 +475,7 @@ async fn canonical_replay_plan_captures_digest_bound_predecessor_and_tip_checkpo
     )?;
 
     assert_eq!(
-        source.requested_heights.lock().as_slice(),
+        source.requested_checkpoint_heights().as_slice(),
         [predecessor_height, fixture.block.height]
     );
     assert_eq!(captured, admitted);
@@ -923,7 +879,7 @@ fn write_multi_block_regtest_fixture() -> Result<(tempfile::TempDir, Vec<SourceB
     Ok((directory, blocks))
 }
 
-fn multi_block_checkpoint_source(blocks: &[SourceBlock]) -> Result<CheckpointSource> {
+fn multi_block_checkpoint_source(blocks: &[SourceBlock]) -> Result<MockNodeSource> {
     let activations = sample_regtest_upgrade_activations();
     let first = blocks
         .first()
@@ -977,7 +933,7 @@ fn multi_block_checkpoint_source(blocks: &[SourceBlock]) -> Result<CheckpointSou
         tip.block_time_seconds,
         accumulator.validated_frontiers()?,
     );
-    Ok(CheckpointSource::new(vec![predecessor, fixed_tip]))
+    Ok(checkpoint_source(vec![predecessor, fixed_tip]))
 }
 
 fn run_canonical_fixture_replay_cli(
@@ -1120,7 +1076,7 @@ async fn canonical_fixture_rocksdb_replay_leaves_a_mismatched_tip_checkpoint_unp
     let activations = sample_regtest_upgrade_activations();
     let (_, predecessor, mut fixed_tip) = fixture_construction_checkpoint_source(&fixture)?;
     fixed_tip.block_time_seconds = fixed_tip.block_time_seconds.saturating_add(1);
-    let checkpoint_source = CheckpointSource::new(vec![predecessor, fixed_tip]);
+    let checkpoint_source = checkpoint_source(vec![predecessor, fixed_tip]);
     capture_canonical_fixture_replay_plan(
         fixture.directory.path(),
         &checkpoint_source,
@@ -1261,7 +1217,7 @@ async fn canonical_fixture_checkpoint_capture_preserves_existing_sidecar_bytes()
     })?;
     assert!(error.to_string().contains("already exists"));
     assert_eq!(std::fs::read(sidecar_path)?, captured_bytes);
-    assert_eq!(second_source.requested_heights.lock().len(), 2);
+    assert_eq!(second_source.requested_checkpoint_heights().len(), 2);
     Ok(())
 }
 
@@ -1302,7 +1258,7 @@ async fn canonical_fixture_checkpoint_capture_rejects_a_different_activation_fin
     .ok_or_else(|| eyre!("checkpoint capture must reject a different activation table"))?;
 
     assert!(error.to_string().contains("activation fingerprint"));
-    assert!(source.requested_heights.lock().is_empty());
+    assert_eq!(source.requested_checkpoint_heights(), []);
     assert!(
         !fixture
             .directory
@@ -1347,7 +1303,7 @@ async fn canonical_fixture_checkpoint_capture_rejects_a_disconnected_predecessor
         predecessor.block_id.height,
         BlockHash::from_bytes([0x42; 32]),
     );
-    let source = CheckpointSource::new(vec![predecessor, fixed_tip]);
+    let source = checkpoint_source(vec![predecessor, fixed_tip]);
 
     let error =
         capture_canonical_fixture_replay_plan(fixture.directory.path(), &source, &activations)
@@ -1378,7 +1334,7 @@ async fn canonical_fixture_checkpoint_capture_rejects_a_wrong_source_tip() -> Re
     let activations = sample_regtest_upgrade_activations();
     let (_, predecessor, mut fixed_tip) = fixture_checkpoint_source(&fixture)?;
     fixed_tip.block_id = BlockId::new(fixed_tip.block_id.height, BlockHash::from_bytes([0x24; 32]));
-    let source = CheckpointSource::new(vec![predecessor, fixed_tip]);
+    let source = checkpoint_source(vec![predecessor, fixed_tip]);
 
     let error =
         capture_canonical_fixture_replay_plan(fixture.directory.path(), &source, &activations)
@@ -1434,7 +1390,7 @@ async fn canonical_fixture_checkpoint_capture_rejects_disconnected_segment_bound
         subtree_roots: SubtreeRootSet::default(),
     };
     manifest.write(directory.path())?;
-    let source = CheckpointSource::new(Vec::<CommitmentTreeCheckpoint>::new());
+    let source = checkpoint_source(Vec::<CommitmentTreeCheckpoint>::new());
 
     let error = capture_canonical_fixture_replay_plan(
         directory.path(),
@@ -1446,7 +1402,7 @@ async fn canonical_fixture_checkpoint_capture_rejects_disconnected_segment_bound
     .ok_or_else(|| eyre!("disconnected fixture segments must fail admission"))?;
 
     assert!(error.to_string().contains("not an ordered connected pair"));
-    assert!(source.requested_heights.lock().is_empty());
+    assert_eq!(source.requested_checkpoint_heights(), []);
     assert!(!directory.path().join("canonical-replay-plan.json").exists());
     Ok(())
 }

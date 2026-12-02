@@ -16,7 +16,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use async_trait::async_trait;
 use eyre::{Result, eyre};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -40,17 +39,14 @@ use zinder_core::{
     TransparentOutPoint, UnixTimestampMillis, wire::encode_zinder_native_chain_name,
 };
 use zinder_ingest::{CanonicalConstructionConfig, load_fresh_canonical};
-use zinder_source::{
-    NodeCapabilities, NodeSource, SourceBlock, SourceChainSegment, SourceChainSegmentLimits,
-    SourceError,
-};
+use zinder_source::{NodeStorageMode, SourceBlock};
 use zinder_store::{
     CanonicalBaselinePublication, CanonicalReorgPolicy, CanonicalStoreBuildPlan, RawBlobRetention,
     RocksDbCanonicalBuilder, RocksDbCanonicalSecondary, RocksDbCanonicalStore,
     RocksDbResourceBudget,
 };
 use zinder_testkit::{
-    P2pkhSpendArgs, TRANSPARENT_BROADCAST_TEST_SEED, TransparentTestKey,
+    MockNodeSource, P2pkhSpendArgs, TRANSPARENT_BROADCAST_TEST_SEED, TransparentTestKey,
     ZIP317_FEE_ONE_IN_ONE_OUT_ZATS, sample_regtest_upgrade_activations,
 };
 use zinder_wallet_rocksdb::{RocksDbWalletBuildOptions, build_wallet_from_canonical};
@@ -75,63 +71,23 @@ const SPEND_OUTPUT_VALUE_ZATS: u64 = 12_345;
 /// Height the test spends sign for, past Regtest coinbase maturity.
 const SPEND_TARGET_HEIGHT: u32 = 120;
 
-/// Test-local source serving a parseable Regtest chain and its checkpoints.
-#[derive(Clone)]
-struct ParseableChainSource {
-    blocks: Arc<BTreeMap<BlockHeight, SourceBlock>>,
-    checkpoints: Arc<BTreeMap<BlockHeight, CommitmentTreeCheckpoint>>,
-    tip_height: BlockHeight,
+/// A parseable Regtest chain and the node that serves it and its checkpoints.
+struct ParseableChain {
+    blocks: BTreeMap<BlockHeight, SourceBlock>,
+    node: MockNodeSource,
 }
 
-#[async_trait]
-impl NodeSource for ParseableChainSource {
-    fn capabilities(&self) -> NodeCapabilities {
-        NodeCapabilities::default()
-    }
-
-    async fn fetch_block_at(&self, height: BlockHeight) -> Result<SourceBlock, SourceError> {
-        self.blocks
-            .get(&height)
-            .cloned()
-            .ok_or_else(|| SourceError::BlockUnavailable {
-                height,
-                reason: "parseable chain has no block at this height".to_owned(),
-            })
-    }
-
-    async fn fetch_chain_segment(
-        &self,
-        limits: SourceChainSegmentLimits,
-    ) -> Result<SourceChainSegment, SourceError> {
-        let Some(start_height) = limits.cursor.next_connected_height() else {
-            return Ok(SourceChainSegment::default());
-        };
-        let blocks = self
-            .blocks
-            .range(start_height..=self.tip_height)
-            .take(usize::try_from(limits.max_connected_blocks.get()).unwrap_or(usize::MAX))
-            .map(|(_, block)| block.clone())
-            .collect::<Vec<_>>();
-        Ok(SourceChainSegment::connected_blocks(blocks))
-    }
-
-    async fn fetch_chain_checkpoint(
-        &self,
-        height: BlockHeight,
-        _network_upgrade_activations: &NetworkUpgradeActivations,
-    ) -> Result<CommitmentTreeCheckpoint, SourceError> {
-        self.checkpoints
-            .get(&height)
-            .cloned()
-            .ok_or_else(|| SourceError::BlockUnavailable {
-                height,
-                reason: "parseable chain has no checkpoint at this height".to_owned(),
-            })
-    }
-
-    async fn tip_id(&self) -> Result<BlockId, SourceError> {
-        let block = self.fetch_block_at(self.tip_height).await?;
-        Ok(BlockId::new(self.tip_height, block.hash))
+impl ParseableChain {
+    fn new(
+        blocks: BTreeMap<BlockHeight, SourceBlock>,
+        activations: &NetworkUpgradeActivations,
+        tip_height: BlockHeight,
+    ) -> Result<Self> {
+        let node = MockNodeSource::from_blocks(blocks.values().cloned())
+            .with_storage_mode(NodeStorageMode::Unreported)
+            .with_checkpoints(checkpoints_for(&blocks, activations)?.into_values());
+        node.set_tip_height(tip_height);
+        Ok(Self { blocks, node })
     }
 }
 
@@ -164,11 +120,7 @@ async fn prepare_inputs() -> Result<TipReplayInputs> {
 async fn prepare_inputs_for(blocks: BTreeMap<BlockHeight, SourceBlock>) -> Result<TipReplayInputs> {
     let directory = tempdir()?;
     let activations = sample_regtest_upgrade_activations();
-    let source = ParseableChainSource {
-        checkpoints: Arc::new(checkpoints_for(&blocks, &activations)?),
-        blocks: Arc::new(blocks),
-        tip_height: BlockHeight::new(START_HEIGHT),
-    };
+    let source = ParseableChain::new(blocks, &activations, BlockHeight::new(START_HEIGHT))?;
     let inputs = TipReplayInputs {
         directory,
         activations,
@@ -193,7 +145,7 @@ async fn prepare_inputs_for(blocks: BTreeMap<BlockHeight, SourceBlock>) -> Resul
     write_fixture(&inputs.fixture(), &fixture_blocks, &inputs.activations)?;
     capture_tip_replay_checkpoints(
         &inputs.fixture(),
-        &source,
+        &source.node,
         &inputs.activations,
         NonZeroU32::MIN,
     )
@@ -202,7 +154,7 @@ async fn prepare_inputs_for(blocks: BTreeMap<BlockHeight, SourceBlock>) -> Resul
 }
 
 async fn publish_canonical(
-    source: &ParseableChainSource,
+    source: &ParseableChain,
     inputs: &TipReplayInputs,
 ) -> Result<RocksDbCanonicalStore> {
     let first_block = source
@@ -226,7 +178,7 @@ async fn publish_canonical(
         Duration::from_secs(5),
         Arc::new(inputs.activations.clone()),
     );
-    let built = load_fresh_canonical(builder, source, &construction).await?;
+    let built = load_fresh_canonical(builder, &source.node, &construction).await?;
     let validated = built.builder.prepare_cold_certified_publication()?;
     let publication = validated.prepare_baseline(CanonicalBaselinePublication::new(
         block_id(source, START_HEIGHT - REORG_WINDOW_BLOCKS)?,
@@ -363,7 +315,7 @@ fn write_fixture(
     Ok(())
 }
 
-fn block_id(source: &ParseableChainSource, height: u32) -> Result<BlockId> {
+fn block_id(source: &ParseableChain, height: u32) -> Result<BlockId> {
     let height = BlockHeight::new(height);
     let block = source
         .blocks
@@ -1041,14 +993,14 @@ async fn tip_replay_refuses_a_fixture_that_does_not_extend_the_canonical_tip() -
         .collect();
     let gapped_fixture = inputs.directory.path().join("gapped-fixture");
     write_fixture(&gapped_fixture, &gapped, &inputs.activations)?;
-    let source = ParseableChainSource {
-        checkpoints: Arc::new(checkpoints_for(&blocks, &inputs.activations)?),
-        blocks: Arc::new(blocks),
-        tip_height: BlockHeight::new(CHAIN_TIP_HEIGHT),
-    };
+    let source = ParseableChain::new(
+        blocks,
+        &inputs.activations,
+        BlockHeight::new(CHAIN_TIP_HEIGHT),
+    )?;
     capture_tip_replay_checkpoints(
         &gapped_fixture,
-        &source,
+        &source.node,
         &inputs.activations,
         NonZeroU32::MIN,
     )
@@ -1106,21 +1058,18 @@ async fn tip_replay_checkpoints_refuse_replacement_and_a_different_manifest() ->
     let directory = tempdir()?;
     let activations = sample_regtest_upgrade_activations();
     let blocks = parseable_chain(CHAIN_TIP_HEIGHT)?;
-    let source = ParseableChainSource {
-        checkpoints: Arc::new(checkpoints_for(&blocks, &activations)?),
-        blocks: Arc::new(blocks),
-        tip_height: BlockHeight::new(CHAIN_TIP_HEIGHT),
-    };
+    let source = ParseableChain::new(blocks, &activations, BlockHeight::new(CHAIN_TIP_HEIGHT))?;
     let fixture = directory.path().join("fixture");
     let fixture_blocks: Vec<SourceBlock> = source.blocks.values().cloned().collect();
     write_fixture(&fixture, &fixture_blocks, &activations)?;
     let captured =
-        capture_tip_replay_checkpoints(&fixture, &source, &activations, NonZeroU32::MIN).await?;
+        capture_tip_replay_checkpoints(&fixture, &source.node, &activations, NonZeroU32::MIN)
+            .await?;
     assert_eq!(captured.checkpoints.len(), fixture_blocks.len());
     let sidecar = std::fs::read(fixture.join("tip-replay-checkpoints.json"))?;
 
     let Err(replacement) =
-        capture_tip_replay_checkpoints(&fixture, &source, &activations, NonZeroU32::MIN).await
+        capture_tip_replay_checkpoints(&fixture, &source.node, &activations, NonZeroU32::MIN).await
     else {
         return Err(eyre!("an existing sidecar must not be replaced"));
     };

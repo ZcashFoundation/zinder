@@ -3,7 +3,6 @@
 
 use std::{num::NonZeroU32, path::Path, sync::Arc};
 
-use async_trait::async_trait;
 use eyre::{Result, eyre};
 use tempfile::{TempDir, tempdir};
 use zebra_chain::{block::Block, serialization::ZcashDeserializeInto};
@@ -32,10 +31,12 @@ use zinder_bench::{
 };
 use zinder_core::{
     BlockHeight, BlockHeightRange, BlockId, CommitmentTreeCheckpoint, CommitmentTreeFrontier,
-    CommitmentTreeFrontiers, Network, NetworkUpgradeActivations, ShieldedProtocol,
+    CommitmentTreeFrontiers, Network, ShieldedProtocol,
 };
-use zinder_source::{NodeCapabilities, NodeSource, SourceBlock, SourceError};
-use zinder_testkit::{frontier_from_note_commitments, sample_regtest_upgrade_activations};
+use zinder_source::SourceBlock;
+use zinder_testkit::{
+    MockNodeSource, frontier_from_note_commitments, sample_regtest_upgrade_activations,
+};
 
 use super::{
     assert_report_validator_accepts, bare_report_inputs, fixture_compact_block_oracle,
@@ -53,46 +54,13 @@ const SAPLING_TRANSFER_HEIGHTS: [u32; 2] = [5, 8];
 const ATTACH_STREAMING_START: BlockHeight = BlockHeight::new(2);
 
 /// Serves the tree-state checkpoints a replay plan captures.
-struct CheckpointSource {
-    checkpoints: Vec<CommitmentTreeCheckpoint>,
-}
-
-#[async_trait]
-impl NodeSource for CheckpointSource {
-    fn capabilities(&self) -> NodeCapabilities {
-        NodeCapabilities::default()
-    }
-
-    async fn fetch_block_at(&self, height: BlockHeight) -> Result<SourceBlock, SourceError> {
-        Err(SourceError::BlockUnavailable {
-            height,
-            reason: "checkpoint source serves only tree state".to_owned(),
-        })
-    }
-
-    async fn fetch_chain_checkpoint(
-        &self,
-        height: BlockHeight,
-        _network_upgrade_activations: &NetworkUpgradeActivations,
-    ) -> Result<CommitmentTreeCheckpoint, SourceError> {
-        self.checkpoints
-            .iter()
-            .find(|checkpoint| checkpoint.block_id.height == height)
-            .cloned()
-            .ok_or_else(|| SourceError::BlockUnavailable {
-                height,
-                reason: "checkpoint source has no tree state at this height".to_owned(),
-            })
-    }
-
-    async fn tip_id(&self) -> Result<BlockId, SourceError> {
-        self.checkpoints
-            .last()
-            .map(|checkpoint| checkpoint.block_id)
-            .ok_or_else(|| SourceError::NodeUnavailable {
-                reason: "checkpoint source is empty".to_owned(),
-            })
-    }
+fn checkpoint_source(checkpoints: Vec<CommitmentTreeCheckpoint>) -> MockNodeSource {
+    let source = checkpoints
+        .last()
+        .map_or_else(MockNodeSource::empty, |last| {
+            MockNodeSource::at_tip(last.block_id)
+        });
+    source.with_checkpoints(checkpoints)
 }
 
 /// The fixtures and expected trees one attach test runs against.
@@ -132,14 +100,14 @@ async fn write_attach_fixtures() -> Result<AttachFixtures> {
             subtree_roots_before_the_chain(),
         )?;
     }
-    let source = CheckpointSource {
-        checkpoints: [build_blocks.last(), tip_blocks.last()]
+    let source = checkpoint_source(
+        [build_blocks.last(), tip_blocks.last()]
             .into_iter()
             .flatten()
             .filter_map(|block| fixtures.checkpoint_at(block.height))
             .cloned()
             .collect(),
-    };
+    );
     capture_canonical_fixture_replay_plan(fixtures.tip.path(), &source, &activations).await?;
     Ok(fixtures)
 }

@@ -3,7 +3,7 @@
 //! `zinder-testkit` is the single source of truth for synthetic chain shapes,
 //! tempdir-backed production store pairs, and trait fakes used across the
 //! workspace. Tests should reach for these helpers instead of duplicating
-//! `synthetic_store()`, `FakeBroadcaster`, or `TestNodeSource` patterns.
+//! `synthetic_store()`, `FakeBroadcaster`, or bespoke `impl NodeSource` stubs.
 //!
 //! # Vocabulary
 //!
@@ -25,6 +25,10 @@
 //! - [`PublicListenerProbe`] checks a public wallet listener's gRPC health
 //!   against its runtime's `/readyz` and lists the services reflection
 //!   describes.
+//! - [`MockNodeSource`] implements [`zinder_source::NodeSource`] over an
+//!   in-memory chain, with settable tip, checkpoints, subtree roots, value
+//!   pools, upstream health, injected faults, and recorded requests. Reach for
+//!   it before writing a one-off node stub.
 //! - [`MockTransactionBroadcaster`] implements
 //!   [`zinder_source::TransactionBroadcaster`] with configurable per-call
 //!   outcomes and a recording mode that captures calls for later inspection.
@@ -57,6 +61,7 @@ pub mod live;
 pub mod log_capture;
 pub mod materialized_view_fixture;
 pub mod mock_mempool_source;
+pub mod mock_node_source;
 pub mod mock_transaction_broadcaster;
 pub mod network_upgrade_fixtures;
 pub mod note_commitment_chain;
@@ -95,6 +100,7 @@ pub use materialized_view_fixture::{
 pub use mock_mempool_source::{
     MockMempoolSource, MockMempoolSourceClosed, MockMempoolSourceControl,
 };
+pub use mock_node_source::{MockNodeFault, MockNodeSource};
 pub use mock_transaction_broadcaster::MockTransactionBroadcaster;
 pub use network_upgrade_fixtures::{
     local_network_from_activations, sample_regtest_upgrade_activations,

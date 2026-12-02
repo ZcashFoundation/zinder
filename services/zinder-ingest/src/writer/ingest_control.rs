@@ -652,7 +652,6 @@ fn transaction_id_from_rpc_hex(rpc_hex: &str) -> Result<TransactionId, Status> {
 mod tests {
     use std::{fs, num::NonZeroU32, str::FromStr as _, sync::Arc, time::Duration};
 
-    use async_trait::async_trait;
     use tokio::net::TcpListener;
     use tokio_stream::{StreamExt as _, wrappers::TcpListenerStream};
     use tokio_util::sync::CancellationToken;
@@ -661,8 +660,8 @@ mod tests {
         ArtifactSchemaVersion, BlockHash, BlockHeight, BlockHeightRange, BlockId, ChainEpoch,
         ChainEpochId, ChainTipMetadata, ChainValuePool, ChainValuePools, CompactTransactionData,
         CompactTransparentInput, CompactTransparentOutput, MempoolEntry, MempoolObservation,
-        RawTransactionBytes, ShieldedProtocol, SubtreeRootIndex, TransactionId,
-        UnixTimestampMillis, wire::encode_rpc_transaction_id_hex,
+        RawTransactionBytes, TransactionId, UnixTimestampMillis,
+        wire::encode_rpc_transaction_id_hex,
     };
     use zinder_proto::wire::TransactionAbsence;
     use zinder_proto::{
@@ -685,13 +684,13 @@ mod tests {
         ReadinessState, UpstreamHealth, UpstreamNotReadyDetail,
     };
     use zinder_source::{
-        NodeAuth, NodeCapabilities, NodeCapability, NodeSource, SourceBlock, SourceError,
-        SourceSubtreeRoots, ZebraJsonRpcSource,
+        NodeAuth, NodeCapabilities, NodeCapability, NodeSource, ZebraJsonRpcSource,
     };
     use zinder_store::{
         CanonicalEventCursor, CanonicalEventKind, EventStreamStartPosition, MempoolEvent,
         MempoolEventRetentionConfig, RocksDbResourceBudget, event_stream_start_message,
     };
+    use zinder_testkit::{MockNodeFault, MockNodeSource};
 
     use crate::{
         CanonicalCheckpointStagingRoot, CanonicalControlGrpcAdapter, LiveMempoolOwner,
@@ -1264,14 +1263,13 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let fixture = shared_control_fixture().await?;
         let expected_epoch = fixture.canonical.chain_epoch().await?.chain_epoch;
-        let source = StaticValuePoolSource {
-            capabilities: NodeCapabilities::new([NodeCapability::ChainValuePools])?,
-            value_pools: ChainValuePools::new(
+        let source = MockNodeSource::empty()
+            .with_storage_mode(zinder_source::NodeStorageMode::Archive)
+            .with_capabilities(NodeCapabilities::new([NodeCapability::ChainValuePools])?)
+            .with_chain_value_pools(ChainValuePools::new(
                 BlockId::new(BlockHeight::new(42), BlockHash::from_bytes([0x42; 32])),
                 vec![ChainValuePool::new("transparent", true, Some(1_000))],
-            ),
-            rate_limited: false,
-        };
+            ));
         let adapter = CanonicalIngestControlGrpcAdapter::new(
             zinder_core::Network::ZcashTestnet,
             fixture.canonical.clone(),
@@ -1318,14 +1316,16 @@ mod tests {
     async fn rate_limited_value_pool_read_is_unavailable_with_its_reason()
     -> Result<(), Box<dyn std::error::Error>> {
         let fixture = shared_control_fixture().await?;
-        let source = StaticValuePoolSource {
-            capabilities: NodeCapabilities::new([NodeCapability::ChainValuePools])?,
-            value_pools: ChainValuePools::new(
+        let source = MockNodeSource::empty()
+            .with_storage_mode(zinder_source::NodeStorageMode::Archive)
+            .with_capabilities(NodeCapabilities::new([NodeCapability::ChainValuePools])?)
+            .with_chain_value_pools(ChainValuePools::new(
                 BlockId::new(BlockHeight::new(42), BlockHash::from_bytes([0x42; 32])),
                 Vec::new(),
-            ),
-            rate_limited: true,
-        };
+            ));
+        source.set_fault(Some(MockNodeFault::RateLimited {
+            operation: "getblockchaininfo",
+        }));
         let adapter = CanonicalIngestControlGrpcAdapter::new(
             zinder_core::Network::ZcashTestnet,
             fixture.canonical.clone(),
@@ -1951,60 +1951,6 @@ mod tests {
             Some((9_000, 4_000))
         );
         Ok(())
-    }
-
-    #[derive(Clone)]
-    struct StaticValuePoolSource {
-        capabilities: NodeCapabilities,
-        value_pools: ChainValuePools,
-        rate_limited: bool,
-    }
-
-    #[async_trait]
-    impl NodeSource for StaticValuePoolSource {
-        async fn fetch_storage_mode(
-            &self,
-        ) -> Result<zinder_source::NodeStorageMode, zinder_source::SourceError> {
-            Ok(zinder_source::NodeStorageMode::Archive)
-        }
-
-        fn capabilities(&self) -> NodeCapabilities {
-            self.capabilities
-        }
-
-        async fn fetch_block_at(&self, height: BlockHeight) -> Result<SourceBlock, SourceError> {
-            Err(SourceError::BlockUnavailable {
-                height,
-                reason: "value-pool test source does not serve blocks".to_owned(),
-            })
-        }
-
-        async fn tip_id(&self) -> Result<BlockId, SourceError> {
-            Err(SourceError::NodeUnavailable {
-                reason: "value-pool test source does not serve tips".to_owned(),
-            })
-        }
-
-        async fn fetch_subtree_roots(
-            &self,
-            protocol: ShieldedProtocol,
-            start_index: SubtreeRootIndex,
-            max_entries: NonZeroU32,
-        ) -> Result<SourceSubtreeRoots, SourceError> {
-            let _ignored = (protocol, start_index, max_entries);
-            Err(SourceError::NodeCapabilityMissing {
-                capability: NodeCapability::SubtreeRoots,
-            })
-        }
-
-        async fn fetch_chain_value_pools_at_tip(&self) -> Result<ChainValuePools, SourceError> {
-            if self.rate_limited {
-                return Err(SourceError::NodeRateLimited {
-                    operation: "getblockchaininfo",
-                });
-            }
-            Ok(self.value_pools.clone())
-        }
     }
 
     /// Regression: a `Mined` change for the next block that reaches the owner

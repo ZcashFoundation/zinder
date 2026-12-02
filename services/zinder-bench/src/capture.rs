@@ -581,19 +581,14 @@ async fn capture_completing_block_id<S: NodeSource>(
 mod tests {
     use std::{collections::HashMap, error::Error, num::NonZeroU32, sync::Arc};
 
-    use async_trait::async_trait;
-    use parking_lot::Mutex;
     use serde_json::Value;
     use zinder_core::{
         BlockHash, BlockHeight, BlockId, CanonicalBlockFactsDigest,
         CanonicalBlockFactsDigestVersion, Network, ShieldedProtocol, SubtreeRootHash,
         SubtreeRootIndex,
     };
-    use zinder_source::{
-        NodeCapabilities, NodeSource, SourceBlock, SourceError, SourceSubtreeRoot,
-        SourceSubtreeRoots,
-    };
-    use zinder_testkit::sample_regtest_upgrade_activations;
+    use zinder_source::{SourceBlock, SourceSubtreeRoot};
+    use zinder_testkit::{MockNodeSource, sample_regtest_upgrade_activations};
 
     use super::{
         FixtureBlockMeasurement, SubtreeCompletionBlockIds, capture_subtree_roots,
@@ -605,72 +600,23 @@ mod tests {
     const REGTEST_BLOCK_603: &str =
         include_str!("../../zinder-ingest/tests/fixtures/z3-regtest-ironwood-block-603.json");
 
-    #[derive(Clone)]
-    struct SubtreeCaptureSource {
-        completing_block: SourceBlock,
-        requested_block_heights: Arc<Mutex<Vec<BlockHeight>>>,
-    }
-
-    #[async_trait]
-    impl NodeSource for SubtreeCaptureSource {
-        async fn fetch_storage_mode(
-            &self,
-        ) -> Result<zinder_source::NodeStorageMode, zinder_source::SourceError> {
-            Ok(zinder_source::NodeStorageMode::Archive)
-        }
-
-        fn capabilities(&self) -> NodeCapabilities {
-            NodeCapabilities::default()
-        }
-
-        async fn fetch_block_at(&self, height: BlockHeight) -> Result<SourceBlock, SourceError> {
-            self.requested_block_heights.lock().push(height);
-            if height == self.completing_block.height {
-                Ok(self.completing_block.clone())
-            } else {
-                Err(SourceError::BlockUnavailable {
-                    height,
-                    reason: "test source has only the subtree completion block".to_owned(),
-                })
-            }
-        }
-
-        async fn tip_id(&self) -> Result<BlockId, SourceError> {
-            Ok(BlockId::new(
-                self.completing_block.height,
-                self.completing_block.hash,
-            ))
-        }
-
-        async fn fetch_subtree_roots(
-            &self,
-            protocol: ShieldedProtocol,
-            start_index: SubtreeRootIndex,
-            _max_entries: NonZeroU32,
-        ) -> Result<SourceSubtreeRoots, SourceError> {
-            let roots = (start_index == SubtreeRootIndex::new(0))
-                .then(|| {
-                    SourceSubtreeRoot::new(
-                        SubtreeRootIndex::new(0),
-                        SubtreeRootHash::from_bytes([0x51; 32]),
-                        self.completing_block.height,
-                    )
-                })
-                .into_iter()
-                .collect::<Vec<_>>();
-            Ok(SourceSubtreeRoots::new(protocol, start_index, roots))
-        }
+    /// A node that holds only the subtree completion block and reports one
+    /// Sapling subtree root completed by it.
+    fn subtree_capture_source(completing_block: SourceBlock) -> MockNodeSource {
+        let root = SourceSubtreeRoot::new(
+            SubtreeRootIndex::new(0),
+            SubtreeRootHash::from_bytes([0x51; 32]),
+            completing_block.height,
+        );
+        MockNodeSource::from_blocks([completing_block])
+            .with_subtree_roots(ShieldedProtocol::Sapling, [root])
     }
 
     #[tokio::test]
     async fn subtree_capture_fetches_and_records_the_exact_historical_completing_block()
     -> Result<(), Box<dyn Error>> {
         let completing_block = source_block(REGTEST_BLOCK_1)?;
-        let requested_block_heights = Arc::new(Mutex::new(Vec::new()));
-        let source = SubtreeCaptureSource {
-            completing_block: completing_block.clone(),
-            requested_block_heights: Arc::clone(&requested_block_heights),
-        };
+        let source = subtree_capture_source(completing_block.clone());
         let captured_range = HashMap::new();
         let mut fetched_by_height = HashMap::new();
         let mut block_ids = SubtreeCompletionBlockIds {
@@ -686,10 +632,7 @@ mod tests {
         )
         .await?;
 
-        assert_eq!(
-            requested_block_heights.lock().as_slice(),
-            [BlockHeight::new(1)]
-        );
+        assert_eq!(source.requested_block_heights(), [BlockHeight::new(1)]);
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].completing_block.height, 1);
         assert_eq!(
@@ -703,10 +646,7 @@ mod tests {
     async fn subtree_capture_rejects_a_completion_identity_that_disagrees_with_the_segment()
     -> Result<(), Box<dyn Error>> {
         let completing_block = source_block(REGTEST_BLOCK_1)?;
-        let source = SubtreeCaptureSource {
-            completing_block: completing_block.clone(),
-            requested_block_heights: Arc::new(Mutex::new(Vec::new())),
-        };
+        let source = subtree_capture_source(completing_block.clone());
         let captured_block_ids = HashMap::from([(
             completing_block.height.value(),
             BlockId::new(completing_block.height, BlockHash::from_bytes([0x9a; 32])),

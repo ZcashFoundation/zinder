@@ -23,22 +23,19 @@ use std::{
     time::Duration,
 };
 
-use async_trait::async_trait;
 use tempfile::TempDir;
-use zinder_core::{BlockHeight, BlockId, Network, NetworkUpgradeActivations};
+use zinder_core::{BlockHeight, Network, NetworkUpgradeActivations};
 use zinder_ingest::{
     CanonicalConstructionConfig, CanonicalPipelineLimits, load_fresh_canonical_blocks,
 };
 use zinder_runtime::{OpsServer, install_metrics_recorder};
-use zinder_source::{
-    NodeCapabilities, NodeSource, SourceBlock, SourceBlockHeader, SourceChainSegment,
-    SourceChainSegmentLimits, SourceError,
-};
+use zinder_source::{NodeSource, SourceBlock, SourceBlockHeader};
 use zinder_store::{
     CanonicalBlockLoadEvidence, CanonicalBuildSubtreeRoot, CanonicalReorgPolicy,
     CanonicalStoreBuildPlan, RawBlobRetention, RocksDbCanonicalBuilder, RocksDbResourceBudget,
     TreeStateCheckpointSelection,
 };
+use zinder_testkit::MockNodeSource;
 
 use crate::common::construction_fixture::{
     chained_source_block, fixture_orchard_source_block, fixture_sapling_source_block,
@@ -47,69 +44,7 @@ use crate::common::construction_fixture::{
 
 const PERF_CHAIN_BLOCKS: u32 = 200;
 
-#[derive(Clone)]
-struct MainnetMixBenchSource {
-    genesis: SourceBlock,
-    blocks: Arc<Vec<SourceBlock>>,
-}
-
-#[async_trait]
-impl NodeSource for MainnetMixBenchSource {
-    async fn fetch_storage_mode(
-        &self,
-    ) -> Result<zinder_source::NodeStorageMode, zinder_source::SourceError> {
-        Ok(zinder_source::NodeStorageMode::Archive)
-    }
-
-    fn capabilities(&self) -> NodeCapabilities {
-        NodeCapabilities::default()
-    }
-
-    async fn fetch_block_at(&self, height: BlockHeight) -> Result<SourceBlock, SourceError> {
-        if height.value() == 0 {
-            return Ok(self.genesis.clone());
-        }
-        let idx = usize::try_from(height.value().saturating_sub(1)).unwrap_or(usize::MAX);
-        self.blocks
-            .get(idx)
-            .cloned()
-            .ok_or_else(|| SourceError::BlockUnavailable {
-                height,
-                reason: "missing benchmark block".to_owned(),
-            })
-    }
-
-    async fn fetch_chain_segment(
-        &self,
-        limits: SourceChainSegmentLimits,
-    ) -> Result<SourceChainSegment, SourceError> {
-        let next_height =
-            limits
-                .cursor
-                .next_connected_height()
-                .ok_or(SourceError::SourceProtocolMismatch {
-                    reason: "missing next connected height",
-                })?;
-        let start = usize::try_from(next_height.value().saturating_sub(1)).unwrap_or(usize::MAX);
-        let max_blocks = usize::try_from(limits.max_connected_blocks.get()).unwrap_or(usize::MAX);
-        let end = start.saturating_add(max_blocks).min(self.blocks.len());
-        let slice = self.blocks.get(start..end).unwrap_or(&[]).to_vec();
-        Ok(SourceChainSegment::connected_blocks(slice))
-    }
-
-    async fn tip_id(&self) -> Result<BlockId, SourceError> {
-        let tip = self
-            .blocks
-            .last()
-            .ok_or_else(|| SourceError::BlockUnavailable {
-                height: BlockHeight::new(1),
-                reason: "empty benchmark source".to_owned(),
-            })?;
-        Ok(BlockId::new(tip.height, tip.hash))
-    }
-}
-
-fn build_mainnet_mix_source(block_count: u32) -> eyre::Result<MainnetMixBenchSource> {
+fn build_mainnet_mix_source(block_count: u32) -> eyre::Result<MockNodeSource> {
     let block_one = fixture_source_block().map_err(|err| eyre::eyre!("{err}"))?;
     let sapling_fixture = fixture_sapling_source_block().map_err(|err| eyre::eyre!("{err}"))?;
     let orchard_fixture = fixture_orchard_source_block().map_err(|err| eyre::eyre!("{err}"))?;
@@ -153,10 +88,9 @@ fn build_mainnet_mix_source(block_count: u32) -> eyre::Result<MainnetMixBenchSou
         parent_hash = block.hash;
         blocks.push(block);
     }
-    Ok(MainnetMixBenchSource {
-        genesis,
-        blocks: Arc::new(blocks),
-    })
+    Ok(MockNodeSource::from_blocks(
+        std::iter::once(genesis).chain(blocks),
+    ))
 }
 
 struct LoadedStoreSnapshot {
@@ -181,16 +115,17 @@ fn read_raw_cf(path: &Path, family_name: &str) -> eyre::Result<Vec<(Vec<u8>, Vec
 }
 
 async fn run_load_for_workers(
-    source: &MainnetMixBenchSource,
+    source: &MockNodeSource,
     activations: &Arc<NetworkUpgradeActivations>,
     workers: u32,
 ) -> eyre::Result<LoadedStoreSnapshot> {
     let directory = TempDir::new()?;
     let store_path = directory.path().join("canonical");
     let tip = source.tip_id().await?;
+    let genesis = source.fetch_block_at(BlockHeight::new(0)).await?;
     let build_plan = CanonicalStoreBuildPlan::complete(
         activations,
-        source.genesis.block_time_seconds,
+        genesis.block_time_seconds,
         tip,
         RawBlobRetention::All,
         CanonicalReorgPolicy::new(100)?,

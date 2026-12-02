@@ -943,13 +943,13 @@ fn record_state_metrics(records: &[EndpointRecord]) {
 
 #[cfg(test)]
 mod tests {
-    use async_trait::async_trait;
     use zinder_core::{BlockHeight, Network};
     use zinder_runtime::Readiness;
     use zinder_source::{
-        NodeCapabilities, SourceBlock, SourceError, UPSTREAM_HEALTH_SOURCE_ZEBRA_READY_ENDPOINT,
+        NodeCapabilities, SourceBlock, UPSTREAM_HEALTH_SOURCE_ZEBRA_READY_ENDPOINT,
         UpstreamHealthSnapshot,
     };
+    use zinder_testkit::{MockNodeFault, MockNodeSource};
 
     use super::*;
 
@@ -967,94 +967,62 @@ mod tests {
         }
     }
 
-    /// A candidate that holds [`visible_tip`] and answers, or not, as set.
-    #[derive(Clone, Copy)]
-    struct CandidateEndpoint {
-        ready: bool,
-        hangs: bool,
-    }
-
-    impl CandidateEndpoint {
-        const READY: Self = Self {
-            ready: true,
-            hangs: false,
-        };
-
-        async fn answer(self) {
-            if self.hangs {
-                std::future::pending::<()>().await;
-            }
-        }
-    }
-
-    #[async_trait]
-    impl NodeSource for CandidateEndpoint {
-        fn capabilities(&self) -> NodeCapabilities {
-            NodeCapabilities::new(REQUIRED_INGEST_NODE_CAPABILITIES.iter().copied())
-                .unwrap_or_default()
-        }
-
-        async fn fetch_network_upgrade_activations(
-            &self,
-        ) -> Result<zinder_core::NetworkUpgradeActivations, SourceError> {
-            self.answer().await;
-            Ok(zinder_testkit::sample_regtest_upgrade_activations())
-        }
-
-        async fn fetch_storage_mode(&self) -> Result<zinder_source::NodeStorageMode, SourceError> {
-            self.answer().await;
-            Ok(zinder_source::NodeStorageMode::Archive)
-        }
-
-        async fn fetch_block_at(&self, height: BlockHeight) -> Result<SourceBlock, SourceError> {
-            self.answer().await;
-            Ok(SourceBlock {
-                network: Network::ZcashRegtest,
-                height,
-                hash: if height == BlockHeight::new(0) {
-                    Network::ZcashRegtest.genesis_hash()
-                } else {
-                    visible_tip().hash
-                },
-                parent_hash: BlockHash::from_bytes([3; 32]),
-                block_time_seconds: 0,
-                raw_block_bytes: Vec::new(),
-            })
-        }
-
-        async fn tip_id(&self) -> Result<BlockId, SourceError> {
-            self.answer().await;
-            Ok(visible_tip())
-        }
-
-        async fn poll_upstream_health(&self) -> Result<UpstreamHealthSnapshot, SourceError> {
-            self.answer().await;
-            Ok(if self.ready {
-                UpstreamHealthSnapshot::ready(
-                    UPSTREAM_HEALTH_SOURCE_ZEBRA_READY_ENDPOINT,
-                    None,
-                    None,
-                    None,
-                )
+    /// A candidate that holds [`visible_tip`] and reports its upstream ready,
+    /// or syncing, or hangs on every call.
+    fn candidate(ready: bool, hangs: bool) -> MockNodeSource {
+        let blocks = (0..=visible_tip().height.value()).map(|height| SourceBlock {
+            network: Network::ZcashRegtest,
+            height: BlockHeight::new(height),
+            hash: if height == 0 {
+                Network::ZcashRegtest.genesis_hash()
             } else {
-                UpstreamHealthSnapshot::not_ready(
-                    UPSTREAM_HEALTH_SOURCE_ZEBRA_READY_ENDPOINT,
-                    "syncing",
-                    None,
-                    None,
-                    None,
-                )
-            })
+                visible_tip().hash
+            },
+            parent_hash: BlockHash::from_bytes([3; 32]),
+            block_time_seconds: 0,
+            raw_block_bytes: Vec::new(),
+        });
+        let health = if ready {
+            UpstreamHealthSnapshot::ready(
+                UPSTREAM_HEALTH_SOURCE_ZEBRA_READY_ENDPOINT,
+                None,
+                None,
+                None,
+            )
+        } else {
+            UpstreamHealthSnapshot::not_ready(
+                UPSTREAM_HEALTH_SOURCE_ZEBRA_READY_ENDPOINT,
+                "syncing",
+                None,
+                None,
+                None,
+            )
+        };
+        let source = MockNodeSource::from_blocks(blocks)
+            .with_capabilities(
+                NodeCapabilities::new(REQUIRED_INGEST_NODE_CAPABILITIES.iter().copied())
+                    .unwrap_or_default(),
+            )
+            .with_activations(zinder_testkit::sample_regtest_upgrade_activations())
+            .with_upstream_health(health);
+        source.set_tip(visible_tip());
+        if hangs {
+            source.set_fault(Some(MockNodeFault::Hang));
         }
+        source
+    }
+
+    fn ready_candidate() -> MockNodeSource {
+        candidate(true, false)
     }
 
     /// Failover state whose standby evaluations, recorded just now, found
     /// every endpoint after `[node]` holding the visible tip.
     fn failover_with_standbys(
-        active: CandidateEndpoint,
-        standbys: Vec<CandidateEndpoint>,
+        active: MockNodeSource,
+        standbys: Vec<MockNodeSource>,
         policy: NodeFailoverPolicy,
-    ) -> FailoverShared<CandidateEndpoint> {
+    ) -> FailoverShared<MockNodeSource> {
         let records = std::iter::once(NodeEndpointState::Active)
             .chain(standbys.iter().map(|_| NodeEndpointState::Standby))
             .map(|state| EndpointRecord {
@@ -1095,14 +1063,14 @@ mod tests {
     /// at most that bound.
     #[tokio::test]
     async fn hanging_candidates_share_one_switch_check_bound() {
-        let hanging = CandidateEndpoint {
-            hangs: true,
-            ..CandidateEndpoint::READY
-        };
         let switch_check_timeout = Duration::from_millis(300);
         let failover = failover_with_standbys(
-            CandidateEndpoint::READY,
-            vec![hanging, hanging, CandidateEndpoint::READY],
+            ready_candidate(),
+            vec![
+                candidate(true, true),
+                candidate(true, true),
+                ready_candidate(),
+            ],
             NodeFailoverPolicy {
                 switch_check_timeout,
                 ..NodeFailoverPolicy::default()
@@ -1124,13 +1092,9 @@ mod tests {
     /// rechecks it is skipped for the next candidate.
     #[tokio::test]
     async fn a_switch_skips_a_standby_that_stopped_reporting_ready() {
-        let syncing = CandidateEndpoint {
-            ready: false,
-            ..CandidateEndpoint::READY
-        };
         let failover = failover_with_standbys(
-            CandidateEndpoint::READY,
-            vec![syncing, CandidateEndpoint::READY],
+            ready_candidate(),
+            vec![candidate(false, false), ready_candidate()],
             NodeFailoverPolicy::default(),
         );
 
@@ -1142,7 +1106,7 @@ mod tests {
     /// Spawns the standby monitor over `failover`, which must not have
     /// published a fence yet when the test checks the first round.
     fn spawn_monitor(
-        failover: &Arc<FailoverShared<CandidateEndpoint>>,
+        failover: &Arc<FailoverShared<MockNodeSource>>,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> tokio::task::JoinHandle<()> {
         spawn_node_endpoint_monitor(
@@ -1159,8 +1123,8 @@ mod tests {
     async fn the_first_fence_starts_a_standby_evaluation_at_once()
     -> Result<(), Box<dyn std::error::Error>> {
         let failover = Arc::new(failover_with_standbys(
-            CandidateEndpoint::READY,
-            vec![CandidateEndpoint::READY],
+            ready_candidate(),
+            vec![ready_candidate()],
             NodeFailoverPolicy::default(),
         ));
         failover.fence.send_replace(None);
@@ -1185,13 +1149,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn cancellation_stops_the_monitor_during_a_hanging_round()
     -> Result<(), Box<dyn std::error::Error>> {
-        let hanging = CandidateEndpoint {
-            hangs: true,
-            ..CandidateEndpoint::READY
-        };
         let failover = Arc::new(failover_with_standbys(
-            hanging,
-            vec![CandidateEndpoint::READY],
+            candidate(true, true),
+            vec![ready_candidate()],
             NodeFailoverPolicy::default(),
         ));
         let cancel = tokio_util::sync::CancellationToken::new();

@@ -11,7 +11,6 @@ use std::{
     time::Duration,
 };
 
-use async_trait::async_trait;
 use metrics_exporter_prometheus::PrometheusBuilder;
 use parking_lot::RwLock;
 use tempfile::TempDir;
@@ -48,17 +47,14 @@ use zinder_materializer::{
     spawn_transaction_component_backfill_task,
 };
 use zinder_runtime::{ComposedReadiness, Readiness};
-use zinder_source::{
-    NodeCapabilities, NodeSource, SourceBlock, SourceChainSegment, SourceChainSegmentLimits,
-    SourceError,
-};
+use zinder_source::SourceBlock;
 use zinder_store::{
     CanonicalBaselinePublication, CanonicalReorgPolicy, CanonicalStoreBuildPlan,
     CanonicalStoreError, RocksDbCanonicalBuilder, RocksDbCanonicalSecondary, RocksDbCanonicalStore,
     RocksDbResourceBudget,
 };
 use zinder_testkit::{
-    LogCapture, P2pkhSpendArgs, TransparentTestKey, ZIP317_FEE_ONE_IN_ONE_OUT_ZATS,
+    LogCapture, MockNodeSource, P2pkhSpendArgs, TransparentTestKey, ZIP317_FEE_ONE_IN_ONE_OUT_ZATS,
     sample_regtest_upgrade_activations,
 };
 
@@ -1330,10 +1326,7 @@ impl CanonicalHarness {
             .next_back()
             .copied()
             .ok_or("the chain must not be empty")?;
-        let source = StaticChainSource {
-            checkpoints: chain_checkpoints(&blocks, activations)?,
-            blocks: blocks.clone(),
-        };
+        let source = static_chain_source(&blocks, activations)?;
         let store = self
             .store
             .take()
@@ -1435,10 +1428,7 @@ async fn build_canonical_store_with_activations(
         build_plan,
         RocksDbResourceBudget::for_local_tests(),
     )?;
-    let source = StaticChainSource {
-        blocks: blocks.clone(),
-        checkpoints: chain_checkpoints(blocks, &activations)?,
-    };
+    let source = static_chain_source(blocks, &activations)?;
     let construction = CanonicalConstructionConfig::for_local_tests(
         Duration::from_secs(5),
         Arc::clone(&activations),
@@ -1452,76 +1442,14 @@ async fn build_canonical_store_with_activations(
     Ok(validated.publish_baseline(publication)?)
 }
 
-/// Deterministic replay of one prepared chain, without a node.
-#[derive(Clone)]
-struct StaticChainSource {
-    blocks: BTreeMap<BlockHeight, SourceBlock>,
-    checkpoints: BTreeMap<BlockHeight, CommitmentTreeCheckpoint>,
-}
-
-#[async_trait]
-impl NodeSource for StaticChainSource {
-    async fn fetch_storage_mode(
-        &self,
-    ) -> Result<zinder_source::NodeStorageMode, zinder_source::SourceError> {
-        Ok(zinder_source::NodeStorageMode::Archive)
-    }
-
-    fn capabilities(&self) -> NodeCapabilities {
-        NodeCapabilities::default()
-    }
-
-    async fn fetch_block_at(&self, height: BlockHeight) -> Result<SourceBlock, SourceError> {
-        self.blocks
-            .get(&height)
-            .cloned()
-            .ok_or_else(|| SourceError::BlockUnavailable {
-                height,
-                reason: "static chain has no block at the requested height".to_owned(),
-            })
-    }
-
-    async fn fetch_chain_segment(
-        &self,
-        limits: SourceChainSegmentLimits,
-    ) -> Result<SourceChainSegment, SourceError> {
-        let Some(start_height) = limits.cursor.next_connected_height() else {
-            return Ok(SourceChainSegment::default());
-        };
-        let blocks = self
-            .blocks
-            .range(start_height..)
-            .take(usize::try_from(limits.max_connected_blocks.get()).unwrap_or(usize::MAX))
-            .map(|(_, block)| block.clone())
-            .collect::<Vec<_>>();
-        Ok(SourceChainSegment::connected_blocks(blocks))
-    }
-
-    async fn fetch_chain_checkpoint(
-        &self,
-        height: BlockHeight,
-        _network_upgrade_activations: &NetworkUpgradeActivations,
-    ) -> Result<CommitmentTreeCheckpoint, SourceError> {
-        self.checkpoints
-            .get(&height)
-            .cloned()
-            .ok_or_else(|| SourceError::BlockUnavailable {
-                height,
-                reason: "static chain has no checkpoint at the requested height".to_owned(),
-            })
-    }
-
-    async fn tip_id(&self) -> Result<BlockId, SourceError> {
-        let (height, block) =
-            self.blocks
-                .iter()
-                .next_back()
-                .ok_or_else(|| SourceError::BlockUnavailable {
-                    height: BlockHeight::new(0),
-                    reason: "static chain is empty".to_owned(),
-                })?;
-        Ok(BlockId::new(*height, block.hash))
-    }
+/// Serves one prepared chain and its checkpoints, without a node.
+fn static_chain_source(
+    blocks: &BTreeMap<BlockHeight, SourceBlock>,
+    activations: &NetworkUpgradeActivations,
+) -> Result<MockNodeSource, Box<dyn Error>> {
+    let checkpoints = chain_checkpoints(blocks, activations)?;
+    Ok(MockNodeSource::from_blocks(blocks.values().cloned())
+        .with_checkpoints(checkpoints.into_values()))
 }
 
 fn chain_checkpoints(

@@ -36,8 +36,9 @@ use zinder_store::{
     RocksDbResourceBudget, TreeStateCheckpointSelection, TreeStateStrideCommit,
 };
 use zinder_testkit::{
-    CanonicalBaseline, CanonicalWriterFixture, ChainFixture, commitment_tree_checkpoints,
-    log_capture::LogCapture, sample_regtest_upgrade_activations, with_note_commitments,
+    CanonicalBaseline, CanonicalWriterFixture, ChainFixture, MockNodeSource,
+    commitment_tree_checkpoints, log_capture::LogCapture, sample_regtest_upgrade_activations,
+    with_note_commitments,
 };
 
 const BASELINE_TIP: u32 = 360;
@@ -1068,7 +1069,7 @@ async fn the_following_writer_commits_strides_from_its_command_queue() -> eyre::
         CanonicalReorgPolicy::new(TEST_REORG_WINDOW)?,
         RocksDbResourceBudget::for_local_tests(),
     )?;
-    let source = StaticTipSource { tip };
+    let source = static_tip_source(tip);
     let readiness = ComposedReadiness::new(Readiness::default(), &[]);
     let cancel = CancellationToken::new();
     let (canonical, commands) = zinder_ingest::canonical_control_channel();
@@ -1107,11 +1108,11 @@ async fn the_following_writer_commits_strides_from_its_command_queue() -> eyre::
 
 /// A follower that polls `source` often and never reaches a run target.
 fn idle_follower<'follow>(
-    source: &'follow StaticTipSource,
+    source: &'follow MockNodeSource,
     activations: &Arc<NetworkUpgradeActivations>,
     readiness: &'follow ComposedReadiness,
     cancel: &'follow CancellationToken,
-) -> zinder_ingest::CanonicalFollower<'follow, StaticTipSource> {
+) -> zinder_ingest::CanonicalFollower<'follow, MockNodeSource> {
     zinder_ingest::CanonicalFollower::new(
         source,
         Arc::clone(activations),
@@ -1144,35 +1145,8 @@ fn first_stride(
 
 /// A node that always reports the same tip, so the follower only services
 /// its command queue.
-struct StaticTipSource {
-    tip: zinder_core::BlockId,
-}
-
-#[async_trait::async_trait]
-impl zinder_source::NodeSource for StaticTipSource {
-    async fn fetch_storage_mode(
-        &self,
-    ) -> Result<zinder_source::NodeStorageMode, zinder_source::SourceError> {
-        Ok(zinder_source::NodeStorageMode::Archive)
-    }
-
-    fn capabilities(&self) -> zinder_source::NodeCapabilities {
-        zinder_source::NodeCapabilities::default()
-    }
-
-    async fn fetch_block_at(
-        &self,
-        height: BlockHeight,
-    ) -> Result<zinder_source::SourceBlock, zinder_source::SourceError> {
-        Err(zinder_source::SourceError::BlockUnavailable {
-            height,
-            reason: "the static-tip node serves no blocks".to_owned(),
-        })
-    }
-
-    async fn tip_id(&self) -> Result<zinder_core::BlockId, zinder_source::SourceError> {
-        Ok(self.tip)
-    }
+fn static_tip_source(tip: zinder_core::BlockId) -> MockNodeSource {
+    MockNodeSource::at_tip(tip).with_storage_mode(zinder_source::NodeStorageMode::Archive)
 }
 
 /// A published store, its chain, and the trees every height must read.

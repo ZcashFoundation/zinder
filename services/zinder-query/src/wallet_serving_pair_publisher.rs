@@ -2884,14 +2884,10 @@ mod tests {
         net::TcpStream,
         num::{NonZeroU32, NonZeroU64},
         path::{Path, PathBuf},
-        sync::{
-            Arc, Barrier,
-            atomic::{AtomicBool, Ordering},
-        },
+        sync::{Arc, Barrier},
         time::Duration,
     };
 
-    use async_trait::async_trait;
     use metrics_exporter_prometheus::PrometheusBuilder;
     use parking_lot::Mutex;
     use tempfile::TempDir;
@@ -2944,10 +2940,7 @@ mod tests {
             wallet::{self, wallet_query_client::WalletQueryClient},
         },
     };
-    use zinder_source::{
-        NodeCapabilities, NodeCapability, NodeSource, SourceBlock, SourceError,
-        UpstreamHealthSnapshot,
-    };
+    use zinder_source::{NodeCapabilities, NodeCapability, SourceError, UpstreamHealthSnapshot};
     use zinder_store::{
         CanonicalBaselinePublication, CanonicalBuildBlock, CanonicalEventFence,
         CanonicalEventHistoryRequest, CanonicalLiveAppend, CanonicalReorgPolicy,
@@ -2979,8 +2972,8 @@ mod tests {
     };
     use zinder_testkit::{
         CanonicalBaseline, CanonicalWriterFixture, ChainFixture, IngestControlFixture,
-        IngestControlFixtureService, LogCapture, WalletServingStoreFixture,
-        sample_regtest_upgrade_activations,
+        IngestControlFixtureService, LogCapture, MockNodeFault, MockNodeSource,
+        MockTransactionBroadcaster, WalletServingStoreFixture, sample_regtest_upgrade_activations,
     };
 
     fn degraded_inputs(runtime: &zinder_runtime::Readiness) -> Vec<zinder_runtime::ReadinessInput> {
@@ -3126,7 +3119,7 @@ mod tests {
     #[tokio::test]
     async fn wallet_node_probe_degrades_and_recovers_without_changing_capabilities()
     -> Result<(), Box<dyn std::error::Error>> {
-        let source = MutableHealthSource::new()?;
+        let source = health_source()?;
         let (slot, _store) = regtest_serving_pair_slot()?;
         let capabilities = WalletServingQuery::from_serving_pair_slot(slot.clone())
             .with_node_broadcast(Some(crate::OrderedBroadcaster::new(source.clone(), [])))
@@ -3149,7 +3142,14 @@ mod tests {
         wait_for_report(&runtime, |report| report.degraded.is_empty()).await?;
         let mut traffic_gate = zinder_runtime::TrafficReadinessInterceptor::new(runtime.clone());
         assert!(traffic_gate.call(Request::new(())).is_ok());
-        source.available.store(false, Ordering::SeqCst);
+        source.set_tip_fault(Some(MockNodeFault::unavailable(
+            "synthetic transient node outage",
+        )));
+        assert!(
+            zinder_source::NodeSource::poll_upstream_health(&source)
+                .await?
+                .ready_for_queries
+        );
         wait_for_report(&runtime, |report| {
             matches!(
                 report.degraded.as_slice(),
@@ -3164,8 +3164,8 @@ mod tests {
         assert!(traffic_gate.call(Request::new(())).is_ok());
         assert_eq!(capabilities, admitted_capabilities);
 
-        source.available.store(true, Ordering::SeqCst);
-        source.synchronized.store(false, Ordering::SeqCst);
+        source.set_tip_fault(None);
+        source.set_upstream_health(synchronized_health(false));
         wait_for_report(&runtime, |report| {
             matches!(
                 report.degraded.as_slice(),
@@ -3180,7 +3180,7 @@ mod tests {
         assert!(traffic_gate.call(Request::new(())).is_ok());
         assert_eq!(capabilities, admitted_capabilities);
 
-        source.synchronized.store(true, Ordering::SeqCst);
+        source.set_upstream_health(synchronized_health(true));
         wait_for_report(&runtime, |report| report.degraded.is_empty()).await?;
         assert!(traffic_gate.call(Request::new(())).is_ok());
         assert_eq!(capabilities, admitted_capabilities);
@@ -3195,8 +3195,8 @@ mod tests {
     #[tokio::test]
     async fn primary_outage_degrades_cold_reads_while_the_fallback_broadcasts()
     -> Result<(), Box<dyn std::error::Error>> {
-        let primary = MutableHealthSource::new()?;
-        let fallback = MutableHealthSource::new()?;
+        let primary = health_source()?;
+        let fallback = health_source()?;
         let (slot, _store) = regtest_serving_pair_slot()?;
         let nodes = crate::OrderedBroadcaster::new(primary.clone(), [fallback.clone()]);
         nodes.verify(&slot).await?;
@@ -3211,11 +3211,11 @@ mod tests {
         let handle = super::spawn_wallet_node_probe(Some(probe), readiness, cancel.clone());
 
         wait_for_report(&runtime, |report| report.degraded.is_empty()).await?;
-        primary.available.store(false, Ordering::SeqCst);
+        set_node_available(&primary, false);
         query
             .broadcast_transaction(zinder_core::RawTransactionBytes::new(vec![0x05; 32]))
             .await?;
-        assert_eq!(fallback.broadcast_attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(fallback.broadcast_attempts(), 1);
         wait_for_report(&runtime, |report| {
             matches!(
                 report.degraded.as_slice(),
@@ -3229,7 +3229,7 @@ mod tests {
         let mut gate = zinder_runtime::TrafficReadinessInterceptor::new(runtime.clone());
         assert!(gate.call(Request::new(())).is_ok());
 
-        primary.available.store(true, Ordering::SeqCst);
+        set_node_available(&primary, true);
         wait_for_report(&runtime, |report| report.degraded.is_empty()).await?;
         cancel.cancel();
         handle.await?;
@@ -3245,7 +3245,7 @@ mod tests {
         readiness.publish_pair_state(zinder_runtime::ReadinessState::ready(Some(1)));
         readiness.publish_ingest_control_cause(zinder_runtime::ReadinessCause::Ready);
         let cancel = CancellationToken::new();
-        let handle = spawn_wallet_node_readiness_probe::<MutableHealthSource>(
+        let handle = spawn_wallet_node_readiness_probe::<MockNodeSource>(
             None,
             slot,
             readiness,
@@ -3276,8 +3276,8 @@ mod tests {
     #[tokio::test]
     async fn wallet_node_probe_verifies_a_node_that_recovers_after_startup()
     -> Result<(), Box<dyn std::error::Error>> {
-        let source = MutableHealthSource::new()?;
-        source.available.store(false, Ordering::SeqCst);
+        let source = health_source()?;
+        set_node_available(&source, false);
         let (slot, _store) = regtest_serving_pair_slot()?;
         let node = crate::OrderedBroadcaster::new(source.clone(), []);
         let query = WalletServingQuery::from_serving_pair_slot(slot.clone())
@@ -3312,8 +3312,8 @@ mod tests {
         })
         .await?;
         assert!(runtime.report().is_ready);
-        source.available.store(true, Ordering::SeqCst);
-        source.broadcast_attempts.store(0, Ordering::SeqCst);
+        set_node_available(&source, true);
+        let attempts_before = source.broadcast_attempts();
 
         wait_for_report(&runtime, |report| report.degraded.is_empty()).await?;
         assert!(node.verified_capabilities().is_some());
@@ -3321,7 +3321,7 @@ mod tests {
         query
             .broadcast_transaction(zinder_core::RawTransactionBytes::new(vec![0x05; 32]))
             .await?;
-        assert_eq!(source.broadcast_attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(source.broadcast_attempts(), attempts_before + 1);
 
         cancel.cancel();
         handle.await?;
@@ -3337,9 +3337,9 @@ mod tests {
     #[tokio::test]
     async fn wallet_node_probe_verifies_a_fallback_while_the_primary_is_down()
     -> Result<(), Box<dyn std::error::Error>> {
-        let primary = MutableHealthSource::new()?;
-        primary.available.store(false, Ordering::SeqCst);
-        let fallback = MutableHealthSource::new()?;
+        let primary = health_source()?;
+        set_node_available(&primary, false);
+        let fallback = health_source()?;
         let (slot, _store) = regtest_serving_pair_slot()?;
         let nodes = crate::OrderedBroadcaster::new(primary.clone(), [fallback.clone()]);
         let query = WalletServingQuery::from_serving_pair_slot(slot.clone())
@@ -3362,8 +3362,8 @@ mod tests {
         query
             .broadcast_transaction(zinder_core::RawTransactionBytes::new(vec![0x05; 32]))
             .await?;
-        assert_eq!(primary.broadcast_attempts.load(Ordering::SeqCst), 0);
-        assert_eq!(fallback.broadcast_attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(primary.broadcast_attempts(), 0);
+        assert_eq!(fallback.broadcast_attempts(), 1);
         assert_eq!(
             nodes.preferred_position(),
             0,
@@ -3383,8 +3383,8 @@ mod tests {
     #[tokio::test]
     async fn wallet_node_probe_moves_past_a_verified_primary_that_goes_down()
     -> Result<(), Box<dyn std::error::Error>> {
-        let primary = MutableHealthSource::new()?;
-        let fallback = MutableHealthSource::new()?;
+        let primary = health_source()?;
+        let fallback = health_source()?;
         let (slot, _store) = regtest_serving_pair_slot()?;
         let nodes = crate::OrderedBroadcaster::new(primary.clone(), [fallback.clone()]);
         let query = WalletServingQuery::from_serving_pair_slot(slot.clone())
@@ -3404,7 +3404,7 @@ mod tests {
 
         wait_for_report(&runtime, |report| report.degraded.is_empty()).await?;
         assert_eq!(nodes.preferred_position(), 0);
-        primary.available.store(false, Ordering::SeqCst);
+        set_node_available(&primary, false);
         tokio::time::timeout(Duration::from_secs(5), async {
             while nodes.preferred_position() != 1 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -3416,8 +3416,8 @@ mod tests {
         query
             .broadcast_transaction(zinder_core::RawTransactionBytes::new(vec![0x05; 32]))
             .await?;
-        assert_eq!(primary.broadcast_attempts.load(Ordering::SeqCst), 0);
-        assert_eq!(fallback.broadcast_attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(primary.broadcast_attempts(), 0);
+        assert_eq!(fallback.broadcast_attempts(), 1);
 
         cancel.cancel();
         handle.await?;
@@ -3430,10 +3430,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn wallet_node_probe_moves_past_a_dead_endpoint_while_a_standby_hangs()
     -> Result<(), Box<dyn std::error::Error>> {
-        let primary = MutableHealthSource::new()?;
-        let standby = MutableHealthSource::new()?;
-        standby.stalled.store(true, Ordering::SeqCst);
-        let fallback = MutableHealthSource::new()?;
+        let primary = health_source()?;
+        let standby = health_source()?;
+        standby.set_fault(Some(MockNodeFault::Hang));
+        let fallback = health_source()?;
         let (slot, _store) = regtest_serving_pair_slot()?;
         let nodes =
             crate::OrderedBroadcaster::new(primary.clone(), [standby.clone(), fallback.clone()]);
@@ -3451,10 +3451,10 @@ mod tests {
         );
 
         wait_for_report(&runtime, |report| report.degraded.is_empty()).await?;
-        primary.available.store(false, Ordering::SeqCst);
+        set_node_available(&primary, false);
         wait_until(|| nodes.preferred_position() == 2).await?;
         wait_for_report(&runtime, |report| report.degraded.is_empty()).await?;
-        assert_eq!(standby.capability_probes.load(Ordering::SeqCst), 1);
+        assert_eq!(standby.capability_probe_count(), 1);
 
         cancel.cancel();
         handle.await?;
@@ -3471,9 +3471,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn wallet_node_probe_reverifies_a_recovering_endpoint_while_a_standby_hangs()
     -> Result<(), Box<dyn std::error::Error>> {
-        let primary = MutableHealthSource::new()?;
-        let standby = MutableHealthSource::new()?;
-        standby.stalled.store(true, Ordering::SeqCst);
+        let primary = health_source()?;
+        let standby = health_source()?;
+        standby.set_fault(Some(MockNodeFault::Hang));
         // NU6.1 and NU6.2 activate at height 3, which a broadcast targets
         // once the tip reaches height 2.
         let (below, _below_store) = regtest_serving_pair(1)?;
@@ -3493,19 +3493,19 @@ mod tests {
         );
         wait_until(|| nodes.verified_capabilities().is_some()).await?;
 
-        primary.available.store(false, Ordering::SeqCst);
+        set_node_available(&primary, false);
         let _released = slot.publish(crossed, tokio::time::Instant::now());
         wait_until(|| nodes.awaits_reverification(0)).await?;
         tokio::time::sleep(Duration::from_secs(20)).await;
-        primary.available.store(true, Ordering::SeqCst);
+        set_node_available(&primary, true);
         wait_until(|| !nodes.awaits_reverification(0)).await?;
         tokio::time::sleep(Duration::from_mins(1)).await;
 
         query
             .broadcast_transaction(zinder_core::RawTransactionBytes::new(vec![0x05; 32]))
             .await?;
-        assert_eq!(primary.broadcast_attempts.load(Ordering::SeqCst), 1);
-        assert_eq!(standby.capability_probes.load(Ordering::SeqCst), 1);
+        assert_eq!(primary.broadcast_attempts(), 1);
+        assert_eq!(standby.capability_probe_count(), 1);
 
         cancel.cancel();
         handle.await?;
@@ -3521,8 +3521,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn wallet_node_probe_excludes_an_endpoint_at_an_activation_only_it_schedules()
     -> Result<(), Box<dyn std::error::Error>> {
-        let mut source = MutableHealthSource::new()?;
-        source.node_activations = NetworkUpgradeActivations::new(
+        let source = health_source()?;
+        source.set_activations(NetworkUpgradeActivations::new(
             Network::ZcashRegtest,
             sample_regtest_upgrade_activations()
                 .activations()
@@ -3536,7 +3536,7 @@ mod tests {
                     ..activation.clone()
                 })
                 .collect(),
-        )?;
+        )?);
         let (below, _below_store) = regtest_serving_pair(2)?;
         let (crossed, _crossed_store) = regtest_serving_pair(3)?;
         assert_eq!(
@@ -3575,7 +3575,7 @@ mod tests {
             ),
             "unexpected broadcast outcome: {refused:?}"
         );
-        assert_eq!(source.broadcast_attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(source.broadcast_attempts(), 1);
         wait_for_report(&runtime, |report| {
             matches!(
                 report.degraded.as_slice(),
@@ -3586,7 +3586,7 @@ mod tests {
             )
         })
         .await?;
-        assert_eq!(source.capability_probes.load(Ordering::SeqCst), 2);
+        assert_eq!(source.capability_probe_count(), 2);
 
         cancel.cancel();
         handle.await?;
@@ -3603,8 +3603,8 @@ mod tests {
         let (mut publisher, slot) = primaries
             .bootstrap_publisher(zinder_runtime::Readiness::default())
             .await?;
-        let mut source = MutableHealthSource::new()?;
-        source.node_activations = primaries.activations.clone();
+        let source = health_source()?;
+        source.set_activations(primaries.activations.clone());
         let readiness = WalletServingReadiness::new(zinder_runtime::Readiness::default());
         let cancel = CancellationToken::new();
         let handle = spawn_wallet_node_readiness_probe(
@@ -3616,7 +3616,7 @@ mod tests {
         );
         let wait_for_probes = async |count: usize| {
             tokio::time::timeout(Duration::from_secs(5), async {
-                while source.capability_probes.load(Ordering::SeqCst) < count {
+                while source.capability_probe_count() < count {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             })
@@ -3639,8 +3639,8 @@ mod tests {
     #[tokio::test]
     async fn wallet_node_probe_refuses_a_node_on_another_chain()
     -> Result<(), Box<dyn std::error::Error>> {
-        let mut source = MutableHealthSource::new()?;
-        source.node_activations = NetworkUpgradeActivations::new(
+        let source = health_source()?;
+        source.set_activations(NetworkUpgradeActivations::new(
             Network::ZcashRegtest,
             sample_regtest_upgrade_activations()
                 .activations()
@@ -3650,7 +3650,7 @@ mod tests {
                     ..activation.clone()
                 })
                 .collect(),
-        )?;
+        )?);
         let (slot, _store) = regtest_serving_pair_slot()?;
         let node = crate::OrderedBroadcaster::new(source.clone(), []);
         let query = WalletServingQuery::from_serving_pair_slot(slot.clone())
@@ -3685,7 +3685,7 @@ mod tests {
             refused,
             Err(crate::QueryError::Node(SourceError::NodeUnavailable { .. }))
         ));
-        assert_eq!(source.broadcast_attempts.load(Ordering::SeqCst), 0);
+        assert_eq!(source.broadcast_attempts(), 0);
         assert!(query.upstream_node_capabilities().is_none());
 
         cancel.cancel();
@@ -3696,8 +3696,8 @@ mod tests {
     #[tokio::test]
     async fn wallet_node_probe_stops_while_a_node_request_is_pending()
     -> Result<(), Box<dyn std::error::Error>> {
-        let source = MutableHealthSource::new()?;
-        source.stalled.store(true, Ordering::SeqCst);
+        let source = health_source()?;
+        source.set_fault(Some(MockNodeFault::Hang));
         let (slot, _store) = regtest_serving_pair_slot()?;
         let runtime = zinder_runtime::Readiness::default();
         let readiness = WalletServingReadiness::new(runtime);
@@ -3710,7 +3710,7 @@ mod tests {
             cancel.clone(),
         );
 
-        source.stalled_request_started.notified().await;
+        source.hang_started().notified().await;
         cancel.cancel();
         tokio::time::timeout(Duration::from_secs(5), handle).await??;
         Ok(())
@@ -4219,7 +4219,7 @@ mod tests {
     )]
     async fn node_outage_fails_only_node_calls_and_keeps_stored_reads_serving()
     -> Result<(), Box<dyn std::error::Error>> {
-        let source = MutableHealthSource::with_capabilities(NodeCapabilities::new([
+        let source = health_source_with(NodeCapabilities::new([
             NodeCapability::OpenRpcDiscovery,
             NodeCapability::TipId,
             NodeCapability::TreeState,
@@ -4306,7 +4306,7 @@ mod tests {
         })
         .await?;
 
-        source.available.store(false, Ordering::SeqCst);
+        set_node_available(&source, false);
         let outage_readyz = wait_for_readyz(ops_address, |readyz| {
             readyz["degraded"][0]["input"] == "node_source"
         })
@@ -4340,7 +4340,7 @@ mod tests {
             .compact_block
             .ok_or("the compact-block response must contain a block during a node outage")?;
         assert_eq!(outage_block.height, visible_height);
-        let broadcast_attempts = source.broadcast_attempts.load(Ordering::SeqCst);
+        let broadcast_attempts = source.broadcast_attempts();
         let refused_broadcast = wallet_client
             .broadcast_transaction(wallet::BroadcastTransactionRequest {
                 raw_transaction: vec![0x05; 32],
@@ -4357,12 +4357,12 @@ mod tests {
             Some(ErrorReason::NodeUnavailable.as_str_name())
         );
         assert_eq!(
-            source.broadcast_attempts.load(Ordering::SeqCst),
+            source.broadcast_attempts(),
             broadcast_attempts + 1,
             "the broadcast must reach the node instead of failing on the probe's last observation"
         );
 
-        source.available.store(true, Ordering::SeqCst);
+        set_node_available(&source, true);
         wait_for_readyz(ops_address, |readyz| readyz.get("degraded").is_none()).await?;
         wallet_client
             .broadcast_transaction(wallet::BroadcastTransactionRequest {
@@ -4379,136 +4379,42 @@ mod tests {
         Ok(())
     }
 
-    #[derive(Clone)]
-    struct MutableHealthSource {
-        available: Arc<AtomicBool>,
-        synchronized: Arc<AtomicBool>,
-        stalled: Arc<AtomicBool>,
-        stalled_request_started: Arc<tokio::sync::Notify>,
-        broadcast_attempts: Arc<std::sync::atomic::AtomicUsize>,
-        capability_probes: Arc<std::sync::atomic::AtomicUsize>,
-        capabilities: NodeCapabilities,
-        node_activations: NetworkUpgradeActivations,
-        holds_tip: bool,
+    /// A node that answers every call until a test injects an outage or a
+    /// stall, advertises broadcast, holds the reader's tip, and broadcasts
+    /// successfully.
+    fn health_source() -> Result<MockNodeSource, zinder_source::NodeCapabilitiesError> {
+        Ok(health_source_with(NodeCapabilities::new([
+            NodeCapability::TipId,
+            NodeCapability::TransactionBroadcast,
+            NodeCapability::OpenRpcDiscovery,
+        ])?))
     }
 
-    impl MutableHealthSource {
-        fn new() -> Result<Self, zinder_source::NodeCapabilitiesError> {
-            Ok(Self::with_capabilities(NodeCapabilities::new([
-                NodeCapability::TipId,
-                NodeCapability::TransactionBroadcast,
-                NodeCapability::OpenRpcDiscovery,
-            ])?))
-        }
+    fn health_source_with(capabilities: NodeCapabilities) -> MockNodeSource {
+        MockNodeSource::at_tip(BlockId::new(
+            BlockHeight::new(1),
+            BlockHash::from_bytes([1; 32]),
+        ))
+        .with_capabilities(capabilities)
+        .with_activations(sample_regtest_upgrade_activations())
+        .with_broadcaster(MockTransactionBroadcaster::accepted(
+            zinder_core::TransactionId::from_bytes([0x05; 32]),
+        ))
+        .with_upstream_health(synchronized_health(true))
+    }
 
-        fn with_capabilities(capabilities: NodeCapabilities) -> Self {
-            Self {
-                available: Arc::new(AtomicBool::new(true)),
-                synchronized: Arc::new(AtomicBool::new(true)),
-                stalled: Arc::new(AtomicBool::new(false)),
-                stalled_request_started: Arc::new(tokio::sync::Notify::new()),
-                broadcast_attempts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                capability_probes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                capabilities,
-                node_activations: sample_regtest_upgrade_activations(),
-                holds_tip: true,
-            }
-        }
-
-        fn outage_error(&self) -> Option<SourceError> {
-            (!self.available.load(Ordering::SeqCst)).then(|| SourceError::NodeUnavailable {
-                reason: "synthetic transient node outage".to_owned(),
-            })
+    fn synchronized_health(synchronized: bool) -> UpstreamHealthSnapshot {
+        if synchronized {
+            UpstreamHealthSnapshot::ready("test_probe", Some(1), Some(1), Some(1.0))
+        } else {
+            UpstreamHealthSnapshot::not_ready("test_probe", "syncing", Some(1), Some(2), Some(0.5))
         }
     }
 
-    #[async_trait]
-    impl zinder_source::BroadcastNodeProbe for MutableHealthSource {
-        async fn probe_capabilities(&self) -> Result<NodeCapabilities, SourceError> {
-            self.capability_probes.fetch_add(1, Ordering::SeqCst);
-            if self.stalled.load(Ordering::SeqCst) {
-                self.stalled_request_started.notify_one();
-                std::future::pending::<()>().await;
-            }
-            self.outage_error().map_or(Ok(self.capabilities), Err)
-        }
-
-        async fn fetch_network_upgrade_activations(
-            &self,
-        ) -> Result<NetworkUpgradeActivations, SourceError> {
-            self.outage_error()
-                .map_or_else(|| Ok(self.node_activations.clone()), Err)
-        }
-
-        async fn holds_block(&self, _block: BlockId) -> Result<bool, SourceError> {
-            self.outage_error().map_or(Ok(self.holds_tip), Err)
-        }
-    }
-
-    #[async_trait]
-    impl zinder_source::TransactionBroadcaster for MutableHealthSource {
-        async fn broadcast_transaction(
-            &self,
-            _raw_transaction: zinder_core::RawTransactionBytes,
-        ) -> Result<zinder_core::TransactionBroadcastOutcome, SourceError> {
-            self.broadcast_attempts.fetch_add(1, Ordering::SeqCst);
-            if let Some(outage) = self.outage_error() {
-                return Err(outage);
-            }
-            Ok(zinder_core::TransactionBroadcastOutcome::Accepted(
-                zinder_core::BroadcastAccepted {
-                    transaction_id: zinder_core::TransactionId::from_bytes([0x05; 32]),
-                },
-            ))
-        }
-    }
-
-    #[async_trait]
-    impl NodeSource for MutableHealthSource {
-        fn capabilities(&self) -> NodeCapabilities {
-            self.capabilities
-        }
-
-        async fn fetch_block_at(&self, _height: BlockHeight) -> Result<SourceBlock, SourceError> {
-            Err(SourceError::NodeUnavailable {
-                reason: "health test does not fetch blocks".to_owned(),
-            })
-        }
-
-        async fn tip_id(&self) -> Result<BlockId, SourceError> {
-            if self.stalled.load(Ordering::SeqCst) {
-                self.stalled_request_started.notify_one();
-                std::future::pending::<()>().await;
-            }
-            if !self.available.load(Ordering::SeqCst) {
-                return Err(SourceError::NodeUnavailable {
-                    reason: "synthetic transient node outage".to_owned(),
-                });
-            }
-            Ok(BlockId::new(
-                BlockHeight::new(1),
-                BlockHash::from_bytes([1; 32]),
-            ))
-        }
-
-        async fn poll_upstream_health(&self) -> Result<UpstreamHealthSnapshot, SourceError> {
-            if self.synchronized.load(Ordering::SeqCst) {
-                Ok(UpstreamHealthSnapshot::ready(
-                    "test_probe",
-                    Some(1),
-                    Some(1),
-                    Some(1.0),
-                ))
-            } else {
-                Ok(UpstreamHealthSnapshot::not_ready(
-                    "test_probe",
-                    "syncing",
-                    Some(1),
-                    Some(2),
-                    Some(0.5),
-                ))
-            }
-        }
+    fn set_node_available(source: &MockNodeSource, available: bool) {
+        source.set_fault(
+            (!available).then(|| MockNodeFault::unavailable("synthetic transient node outage")),
+        );
     }
 
     #[test]

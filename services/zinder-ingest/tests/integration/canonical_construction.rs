@@ -41,7 +41,7 @@ use zinder_store::{
     CanonicalReorgPolicy, CanonicalStoreBuildPlan, CanonicalStoreError, RawBlobRetention,
     RocksDbCanonicalBuilder, RocksDbCanonicalStore, RocksDbResourceBudget, TreeStateLookup,
 };
-use zinder_testkit::frontier_from_note_commitments;
+use zinder_testkit::{MockNodeSource, frontier_from_note_commitments};
 
 use crate::common::construction_fixture::{
     GatedConstructionSource, MultiBlockConstructionSource, gated_construction_writer_config,
@@ -1319,7 +1319,7 @@ async fn prior_sparse_store_reopens_with_dense_construction_enabled_without_rebu
 /// checkpoints independently from raw consensus block bytes.
 #[derive(Clone)]
 struct IronwoodActivationConstructionSource {
-    blocks: Vec<SourceBlock>,
+    node: MockNodeSource,
     expected_checkpoints: Vec<CommitmentTreeCheckpoint>,
 }
 
@@ -1387,8 +1387,10 @@ impl IronwoodActivationConstructionSource {
             &blocks,
             activations,
         )?;
+        let node = MockNodeSource::from_blocks(blocks)
+            .with_checkpoints(expected_checkpoints.iter().cloned());
         Ok(Self {
-            blocks,
+            node,
             expected_checkpoints,
         })
     }
@@ -1402,77 +1404,6 @@ impl IronwoodActivationConstructionSource {
             .find(|checkpoint| checkpoint.block_id.height == BlockHeight::new(height))
             .ok_or_else(|| {
                 format!("missing independent expected checkpoint at height {height}").into()
-            })
-    }
-}
-
-#[async_trait]
-impl NodeSource for IronwoodActivationConstructionSource {
-    async fn fetch_storage_mode(
-        &self,
-    ) -> Result<zinder_source::NodeStorageMode, zinder_source::SourceError> {
-        Ok(zinder_source::NodeStorageMode::Archive)
-    }
-
-    fn capabilities(&self) -> NodeCapabilities {
-        NodeCapabilities::default()
-    }
-
-    async fn fetch_block_at(&self, height: BlockHeight) -> Result<SourceBlock, SourceError> {
-        self.blocks
-            .iter()
-            .find(|block| block.height == height)
-            .cloned()
-            .ok_or_else(|| SourceError::BlockUnavailable {
-                height,
-                reason: "Ironwood activation test source has no block at the requested height"
-                    .to_owned(),
-            })
-    }
-
-    async fn fetch_chain_segment(
-        &self,
-        limits: SourceChainSegmentLimits,
-    ) -> Result<SourceChainSegment, SourceError> {
-        let next_height = limits
-            .cursor
-            .block_id()
-            .map_or(602, |cursor| cursor.height.value().saturating_add(1));
-        let max_blocks = usize::try_from(limits.max_connected_blocks.get()).unwrap_or(usize::MAX);
-        let segment = self
-            .blocks
-            .iter()
-            .filter(|block| block.height.value() >= next_height)
-            .take(max_blocks)
-            .cloned()
-            .collect::<Vec<_>>();
-        Ok(SourceChainSegment::connected_blocks(segment))
-    }
-
-    async fn tip_id(&self) -> Result<BlockId, SourceError> {
-        let tip = self
-            .blocks
-            .last()
-            .ok_or_else(|| SourceError::BlockUnavailable {
-                height: BlockHeight::new(606),
-                reason: "Ironwood activation test source has no blocks".to_owned(),
-            })?;
-        Ok(BlockId::new(tip.height, tip.hash))
-    }
-
-    async fn fetch_chain_checkpoint(
-        &self,
-        height: BlockHeight,
-        _network_upgrade_activations: &NetworkUpgradeActivations,
-    ) -> Result<CommitmentTreeCheckpoint, SourceError> {
-        self.expected_checkpoints
-            .iter()
-            .find(|checkpoint| checkpoint.block_id.height == height)
-            .cloned()
-            .ok_or_else(|| SourceError::BlockUnavailable {
-                height,
-                reason: "Ironwood activation test source has no checkpoint at the requested height"
-                    .to_owned(),
             })
     }
 }
@@ -1707,7 +1638,7 @@ async fn build_ironwood_activation_store(
     let readiness = ComposedReadiness::new(Readiness::default(), &[]);
 
     let store = admit_canonical_store(
-        source,
+        &source.node,
         Arc::clone(activations),
         &config,
         &readiness,
