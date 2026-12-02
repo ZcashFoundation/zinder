@@ -6,8 +6,8 @@ use eyre::eyre;
 use tokio_stream::StreamExt as _;
 use zinder_client::{
     BlockHeight, BlockHeightRange, BlockId, ChainEpochId, ChainEvent, ChainEventCursor,
-    ChainEventEnvelope, ChainEventStream, ChainEventStreamFamily, ChainIndex, EndpointBackedIndex,
-    EventStreamStart, Network, RemoteChainIndex, RemoteOpenOptions, TransactionId,
+    ChainEventEnvelope, ChainEventStream, ChainEventStreamFamily, ChainIndex, EventStreamStart,
+    Network, RemoteChainIndex, RemoteOpenOptions, TransactionId,
 };
 use zinder_query::{
     AdmittedIngestControl, RocksDbCanonicalReader, RocksDbWalletReader, WalletEndpointMetadata,

@@ -9,9 +9,9 @@ use eyre::{Result, eyre};
 use futures_util::TryStreamExt as _;
 use zinder_client::{
     BlockHeight, BlockId, Capability, CapabilityDescriptor, ChainIndex, CompactBlockNullifiers,
-    CompactPool, CompactRangeQuery, EndpointBackedIndex, IndexerError, Network,
-    NetworkUpgradeActivations, RemoteChainIndex, RemoteOpenOptions, StandardFee, TransactionId,
-    TransparentAddressScriptHash, TransparentOutPoint, TransparentUnspentOutput,
+    CompactPool, CompactRangeQuery, IndexerError, Network, NetworkUpgradeActivations,
+    RemoteChainIndex, RemoteOpenOptions, StandardFee, TransactionId, TransparentAddressScriptHash,
+    TransparentOutPoint, TransparentUnspentOutput,
 };
 use zinder_core::{CompactBlockArtifact, CompactTransparentOutput};
 use zinder_query::{

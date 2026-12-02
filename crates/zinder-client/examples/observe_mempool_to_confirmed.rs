@@ -3,10 +3,10 @@
 //! Pairs with [`observe_transparent_address`] to demonstrate the
 //! mempool-to-confirmed handoff:
 //!
-//! 1. Page the live mempool through [`EndpointBackedIndex::mempool_snapshot`]
+//! 1. Page the live mempool through [`ChainIndex::mempool_snapshot`]
 //!    and keep the entries whose transparent outputs pay the watched address.
 //! 2. Subscribe to the mempool event log via
-//!    [`EndpointBackedIndex::mempool_events`] from the snapshot's resume
+//!    [`ChainIndex::mempool_events`] from the snapshot's resume
 //!    cursor to receive `Added`/`Mined`/`Invalidated` transitions.
 //! 3. Track each unconfirmed transaction id observed for the address until
 //!    one of those transitions resolves it; emit one line per state change.
@@ -38,9 +38,9 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 use tokio_stream::StreamExt;
 use zinder_client::{
-    EndpointBackedIndex, EventStreamStart, IndexerError, MempoolEntry, MempoolEvent,
-    MempoolEventCursor, MempoolSnapshotRequest, Network, RemoteChainIndex, RemoteClientOptions,
-    RemoteOpenOptions, RetryPolicy, TransactionId, TransparentAddressScriptHash,
+    ChainIndex, EventStreamStart, IndexerError, MempoolEntry, MempoolEvent, MempoolEventCursor,
+    MempoolSnapshotRequest, Network, RemoteChainIndex, RemoteClientOptions, RemoteOpenOptions,
+    RetryPolicy, TransactionId, TransparentAddressScriptHash,
 };
 
 const MAX_BACKOFF: Duration = Duration::from_secs(30);

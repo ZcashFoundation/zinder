@@ -65,19 +65,10 @@ pub use forwarded_read::{
     MAX_FORWARDED_READ_WAITERS_PER_SLOT, MAX_FORWARDED_TRANSACTION_CACHE_BYTES,
 };
 pub use grpc::{
-    DEFAULT_MAX_CONCURRENT_COMPACT_BLOCK_STREAMS, TransactionStatusLookup,
-    WALLET_QUERY_FIELD_LIMITS, WalletEndpointMetadata, WalletQueryGrpcAdapter,
-    address_lookup_to_script_hash, block_header_by_selector_response,
-    block_id_by_selector_response, broadcast_transaction_response,
-    build_transparent_address_tx_ids_chunk, build_transparent_address_tx_ids_header,
-    build_transparent_unspent_output_message, build_transparent_unspent_outputs_header,
-    build_wallet_server_info, chain_events_response, chain_value_pools_at_tip_response,
-    compact_block_response, compact_blocks_in_range_header, compact_blocks_in_range_item,
-    full_block_response, latest_tree_state_checkpoint_response,
-    network_upgrade_activations_response, parse_receivable_transparent_address,
-    status_from_query_error, subtree_roots_response, transaction_response,
-    transparent_address_tx_ids_response, transparent_address_unspent_outputs_response,
-    transparent_outpoint_spend_status_response, tree_state_at_response, visible_tip_block_response,
+    DEFAULT_MAX_CONCURRENT_COMPACT_BLOCK_STREAMS, WALLET_QUERY_FIELD_LIMITS,
+    WalletEndpointMetadata, WalletQueryGrpcAdapter, address_lookup_to_script_hash,
+    compact_blocks_in_range_header, compact_blocks_in_range_item,
+    parse_receivable_transparent_address, status_from_query_error,
 };
 pub use ingest_control::{
     AdmittedIngestControl, IngestControlAdmissionError, WALLET_INGEST_CONTROL_REQUEST_TIMEOUT,

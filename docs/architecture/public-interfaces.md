@@ -70,9 +70,9 @@ state bundles and recovery archives must be captured again from the rebuilt stor
 
 | Term | Plain meaning | Where it lives |
 | --- | --- | --- |
-| `ChainIndex` | The consumer trait for stored chain reads. Calls that need a live endpoint, such as server info, broadcast, chain events, and mempool reads, are on `EndpointBackedIndex`. | `zinder-client` |
-| `ChainSnapshot` | A borrowed view whose canonical reads all use one captured `ChainEpoch`. It has no mempool surface. | `zinder-client` |
-| `OwnedChainSnapshot` | The cloneable, `Arc`-backed form of `ChainSnapshot` for callers that keep a `'static` view. | `zinder-client` |
+| `ChainIndex` | The consumer trait for stored chain reads and for calls that need a live endpoint, such as server info, broadcast, chain events, and mempool reads. | `zinder-client` |
+| `ChainSnapshot` | A view whose canonical reads all use one captured `ChainEpoch`, generic over the handle it reads through. `ChainIndex::snapshot` returns the borrowed, `Copy` form `ChainSnapshot<&I>`. It has no mempool surface. | `zinder-client` |
+| `OwnedChainSnapshot` | The alias for `ChainSnapshot<Arc<I>>`, the cloneable form for callers that keep a `'static` view. | `zinder-client` |
 | `MempoolSnapshotView` | One page of the live pool with a resume cursor, the canonical epoch captured before the read, and a source tip equal to that epoch's visible tip. | `zinder-client` |
 | `ServerInfo`, `Capability`, `CapabilityDescriptor` | Client-owned server identity and capability types. | `zinder-client` |
 | `IndexerError`, `ErrorReason`, `RetryPolicy` | Client-owned error types. | `zinder-client` |

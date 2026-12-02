@@ -1,9 +1,7 @@
 use eyre::{ensure, eyre};
 use zinder_core::{BlockHeight, wire::encode_rpc_block_hash_hex};
 use zinder_proto::compat::lightwalletd;
-use zinder_query::{
-    WalletQueryApi as _, latest_tree_state_checkpoint_response, tree_state_at_response,
-};
+use zinder_query::WalletQueryApi as _;
 
 use super::{
     fixture::{
@@ -161,14 +159,12 @@ async fn native_tree_state_never_omits_an_active_pool() -> eyre::Result<()> {
             "Ironwood frontier at {height}"
         );
 
-        let response =
-            tree_state_at_response(&served.query, BlockHeight::new(height), None).await?;
-        assert_native_payload_pools(&response.payload_bytes, height)?;
+        assert_native_payload_pools(&tree_state.encode_json_payload()?, height)?;
     }
 
-    let latest = latest_tree_state_checkpoint_response(&served.query, None).await?;
-    assert_eq!(latest.height, TIP_HEIGHT);
-    assert_native_payload_pools(&latest.payload_bytes, TIP_HEIGHT)?;
+    let latest = served.query.latest_tree_state_checkpoint(None).await?;
+    assert_eq!(latest.height.value(), TIP_HEIGHT);
+    assert_native_payload_pools(&latest.encode_json_payload()?, TIP_HEIGHT)?;
     Ok(())
 }
 

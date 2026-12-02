@@ -28,7 +28,7 @@ use tonic::{
 };
 use zinder_client::{
     BlockHeight, BlockHeightRange, BlockId, Capability, CapabilityDescriptor, ChainEvent,
-    ChainIndex, ConsensusBranchId, EndpointBackedIndex, EventStreamStart, IndexerError,
+    ChainIndex, ConsensusBranchId, EventStreamStart, IndexerError,
     MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, Network, NetworkUpgradeActivation, OwnedChainSnapshot,
     RemoteChainIndex, RemoteOpenOptions, RetryPolicy, TransactionId, TransparentAddressScriptHash,
     TransparentAddressTxIdsQuery, TransparentOutPoint, TransparentOutpointSpendStatus,
@@ -1513,7 +1513,7 @@ async fn capability_checks_cache_server_info_while_explicit_server_info_stays_li
     assert_eq!(activations_one, activations_two);
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-    // Explicit EndpointBackedIndex::server_info always issues a live RPC and
+    // Explicit ChainIndex::server_info always issues a live RPC and
     // updates the cached descriptor.
     let live_one = index.server_info().await?;
     let live_two = index.server_info().await?;

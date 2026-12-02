@@ -8,7 +8,7 @@
 
 use tokio_stream::StreamExt as _;
 use tonic::Request;
-use zinder_client::{ChainIndex, EndpointBackedIndex, RemoteChainIndex};
+use zinder_client::{ChainIndex, RemoteChainIndex};
 use zinder_proto::compat::lightwalletd::{self, compact_tx_streamer_server::CompactTxStreamer};
 
 use super::{
@@ -23,15 +23,12 @@ fn parity_chain_index_surface_compiles_for_lightwalletd_operators() {
         let _ = T::block_id_by_selector;
         // GetSubtreeRoots typed bytes + typed pool enum
         let _ = T::subtree_roots_in_range;
-    }
-    fn assert_endpoint_compiles<T: EndpointBackedIndex>() {
         // SendTransaction typed bytes path
         let _ = T::broadcast_transaction;
         // ChainCommitted typed signal for the live chain-event stream
         let _ = T::chain_events;
     }
     assert_base_compiles::<RemoteChainIndex>();
-    assert_endpoint_compiles::<RemoteChainIndex>();
 }
 
 #[tokio::test]

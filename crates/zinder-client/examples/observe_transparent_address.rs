@@ -36,9 +36,9 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 use tokio_stream::StreamExt;
 use zinder_client::{
-    BlockHeight, ChainEvent, ChainEventStreamFamily, ChainIndex, ChainSnapshot,
-    EndpointBackedIndex, EventStreamStart, IndexerError, Network, RemoteChainIndex,
-    RemoteClientOptions, RemoteOpenOptions, RetryPolicy, TransparentAddressScriptHash,
+    BlockHeight, ChainEvent, ChainEventStreamFamily, ChainIndex, ChainSnapshot, EventStreamStart,
+    IndexerError, Network, RemoteChainIndex, RemoteClientOptions, RemoteOpenOptions, RetryPolicy,
+    TransparentAddressScriptHash,
 };
 
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
@@ -136,7 +136,7 @@ async fn observe_once(endpoint: &str, network: Network, address: &str) -> Result
 }
 
 async fn snapshot_utxos(
-    snapshot: &ChainSnapshot<'_, RemoteChainIndex>,
+    snapshot: &ChainSnapshot<&RemoteChainIndex>,
     script_hash: TransparentAddressScriptHash,
     address: &str,
 ) -> Result<(), IndexerError> {

@@ -48,7 +48,7 @@ use std::{num::NonZeroU32, sync::Arc};
 
 use eyre::{Result, eyre};
 use serde::Deserialize;
-use zinder_client::{EndpointBackedIndex as _, RemoteChainIndex, RemoteOpenOptions};
+use zinder_client::{ChainIndex as _, RemoteChainIndex, RemoteOpenOptions};
 use zinder_core::{
     BlockHeight, BroadcastAccepted, BroadcastRejected, BroadcastRejectionReason, ConsensusBranchId,
     MinedTransaction, Network, NetworkUpgradeActivations, RawTransactionBytes, ShieldedProtocol,

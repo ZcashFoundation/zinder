@@ -23,6 +23,18 @@ pub struct NodeServerInfo {
     pub capabilities: Vec<String>,
 }
 
+impl NodeServerInfo {
+    /// Creates a broadcast-node descriptor from an optional version and
+    /// upstream capability list.
+    #[must_use]
+    pub fn new(version: Option<String>, capabilities: Vec<String>) -> Self {
+        Self {
+            version,
+            capabilities,
+        }
+    }
+}
+
 /// Wallet endpoint identity, capability, and schema metadata.
 ///
 /// This is a client-owned representation. Generated protobuf messages remain
@@ -65,6 +77,27 @@ impl CapabilityDescriptor for ServerInfo {
 }
 
 impl ServerInfo {
+    /// Creates a wallet endpoint descriptor initialized with identity metadata
+    /// and the current protocol contract revision.
+    #[must_use]
+    pub fn new(
+        network: Network,
+        service_name: impl Into<String>,
+        service_version: impl Into<String>,
+    ) -> Self {
+        Self {
+            network,
+            service_name: service_name.into(),
+            service_version: service_version.into(),
+            capabilities: Vec::new(),
+            contract_revision: zinder_proto::CONTRACT_REVISION,
+            build_git_commit: String::new(),
+            schema_version: ArtifactSchemaVersion::new(1),
+            reorg_window_blocks: 0,
+            node: None,
+        }
+    }
+
     /// Returns the per-call native compact-block range limit.
     ///
     /// Wide-range endpoints return `None`. Requests still have to stay within
