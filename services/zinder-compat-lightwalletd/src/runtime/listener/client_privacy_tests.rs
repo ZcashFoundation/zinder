@@ -24,13 +24,13 @@ use zinder_query::{
 };
 use zinder_runtime::{
     ClientAddressSource, CorsOrigins, GrpcProxyProtocol, RangeAdmissionPolicy, Readiness,
-    ReadinessState, RuntimeService, SupervisedRuntime,
+    ReadinessState, RuntimeService, SupervisedRuntime, install_runtime_tracing_from_sources,
 };
 use zinder_testkit::{
     ChainFixture, MockTransactionBroadcaster, WalletServingStoreFixture,
     client_address_privacy::{
         CapturingServerRuntime, ClientOrigin, OriginChannel, RequestParameter,
-        regtest_transparent_address,
+        is_trace_export_child, regtest_transparent_address, run_with_trace_export,
     },
     sample_regtest_upgrade_activations,
 };
@@ -44,6 +44,31 @@ use crate::{LightwalletdGrpcAdapter, LightwalletdPing};
 
 const TIP: u32 = 120;
 const CALL_LIMIT: Duration = Duration::from_secs(10);
+/// The methods the tests drive, each of which opens a `wallet.request` span
+/// while trace export is on.
+const DRIVEN_METHODS: [&str; 21] = [
+    "GetLatestBlock",
+    "GetBlock",
+    "GetBlockNullifiers",
+    "GetBlockRange",
+    "GetBlockRangeNullifiers",
+    "GetTransaction",
+    "GetTreeState",
+    "GetLatestTreeState",
+    "GetSubtreeRoots",
+    "GetLightdInfo",
+    "GetStandardFee",
+    "Ping",
+    "GetTaddressTxids",
+    "GetTaddressTransactions",
+    "GetTaddressBalance",
+    "GetTaddressBalanceStream",
+    "GetAddressUtxos",
+    "GetAddressUtxosStream",
+    "GetMempoolTx",
+    "GetMempoolStream",
+    "SendTransaction",
+];
 /// The heights and range bounds the calls ask for. None is a height the
 /// listener reports on its own, such as the tip.
 const REQUESTED_HEIGHTS: [u64; 6] = [103, 106, 107, 109, 111, 113];
@@ -283,7 +308,14 @@ async fn drive_wallet_methods(
 
 /// Drives every `CompactTxStreamer` method as `origin` and checks the logs,
 /// spans, and metric labels the listener recorded.
-async fn records_no_client_address_beside_request_parameters(origin: ClientOrigin) -> Result<()> {
+async fn records_no_client_address_beside_request_parameters(
+    origin: ClientOrigin,
+    test: &str,
+) -> Result<()> {
+    if !is_trace_export_child() {
+        return run_with_trace_export(module_path!(), test).await;
+    }
+    let (_tracing, _merged) = install_runtime_tracing_from_sources(RuntimeService::Query, None)?;
     let listener = CapturedListener::start(origin).await?;
     let channel = OriginChannel::connect(listener.address, origin).await?;
     let mut wallet = CompactTxStreamerClient::new(channel.clone());
@@ -294,6 +326,9 @@ async fn records_no_client_address_beside_request_parameters(origin: ClientOrigi
         "the node must receive the broadcast"
     );
 
+    listener
+        .server
+        .check_wallet_request_spans(&DRIVEN_METHODS)?;
     let client_addresses = channel.client_addresses();
     let parameters = request_parameters();
     listener.server.check_client_addresses(&client_addresses)?;
@@ -312,12 +347,20 @@ async fn records_no_client_address_beside_request_parameters(origin: ClientOrigi
 
 #[tokio::test]
 async fn a_direct_peer_address_is_never_recorded() -> Result<()> {
-    records_no_client_address_beside_request_parameters(ClientOrigin::Peer).await
+    records_no_client_address_beside_request_parameters(
+        ClientOrigin::Peer,
+        "a_direct_peer_address_is_never_recorded",
+    )
+    .await
 }
 
 #[tokio::test]
 async fn a_proxy_preface_address_is_never_recorded() -> Result<()> {
-    records_no_client_address_beside_request_parameters(ClientOrigin::ProxyPreface).await
+    records_no_client_address_beside_request_parameters(
+        ClientOrigin::ProxyPreface,
+        "a_proxy_preface_address_is_never_recorded",
+    )
+    .await
 }
 
 #[tokio::test]
@@ -326,7 +369,11 @@ async fn a_proxy_header_address_is_never_recorded() -> Result<()> {
         zinder_testkit::client_address_privacy::PROXY_CLIENT_ADDRESS_HEADER,
         zinder_runtime::PROXY_CLIENT_ADDRESS_HEADER
     );
-    records_no_client_address_beside_request_parameters(ClientOrigin::ProxyHeader).await
+    records_no_client_address_beside_request_parameters(
+        ClientOrigin::ProxyHeader,
+        "a_proxy_header_address_is_never_recorded",
+    )
+    .await
 }
 
 /// A wallet can broadcast through an endpoint it never syncs from: a
