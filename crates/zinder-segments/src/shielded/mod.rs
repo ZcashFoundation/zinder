@@ -17,6 +17,7 @@
 //! in-memory rows (plus optional `64`-row portable page digests).
 
 pub mod format;
+pub mod http_range;
 pub mod index;
 pub mod wire_projection;
 
