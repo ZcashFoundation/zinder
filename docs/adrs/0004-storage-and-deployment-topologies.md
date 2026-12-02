@@ -71,6 +71,7 @@ The longest outages observed so far came from the Zcash node, not from storage. 
 - Under `postgres`, three commitments change:
   - A reorg that replaces the blocks a native read pinned ends that read with a retryable error, and the client restarts its walk. Under `rocksdb`, a retained serving pair keeps answering its epoch.
   - A reader keeps serving block, balance, and history reads while ingest is unreachable. Mempool methods and active mempool reads from `mempool_active_entry` fail once the writer's mempool freshness heartbeat exceeds `serving_pair_staleness_ceiling_ms`, and so does a transaction lookup that misses canonical storage and needs the mempool to answer.
+  - A PostgreSQL mempool miss requires a complete source snapshot certified at the visible canonical tip. A source reset withdraws certification even while the heartbeat is live. A mempool snapshot continuation expires when the generation changes, and the client restarts the walk from the first page.
   - With one ingest, an ingest outage longer than the staleness ceiling stops all reads. This is accepted until the standby slice.
 - A reader's raw-blob setting is a minimum, so one canonical store can serve readers with different needs. Changing what a store holds still needs a new store.
 - Clients re-establish event cursors and pins after a canonical layout change, because epoch ids and event sequences count commits in each store.
@@ -97,6 +98,7 @@ The longest outages observed so far came from the Zcash node, not from storage. 
 
 ## Revision history
 
+- 2026-12-02. PostgreSQL canonical schema version 2 records the source tip that certified each mempool snapshot. Snapshot continuations bind to the generation and event sequence. Experimental version 1 stores require a fresh schema and rebuild.
 - 2026-12-01. Decisions 6, 7, and 8 move `postgres` sealed settled-segment bytes out of `canonical_settled_segment` `BYTEA` into a content-addressed `SegmentBlobStore` pinned by `content_sha256` and `segment_byte_len` (counted toward canonical storage in Decision 7's size gate), replacing the earlier rejection of mandatory external segment storage.
 - 2026-11-30. Decision 6 no longer names a `--topology` flag or `ZINDER_STORAGE__TOPOLOGY`, because no engine selector exists, and states that `bin/zinder` carries only the `rocksdb` engine.
 - 2026-11-30. Decision 6 routes wallet-facing lightwalletd traffic to readers by connection instead of round robin per request, because wallets compare answers across calls and readers publish each block at different times ([#894](https://github.com/ZcashFoundation/zinder/issues/894)).

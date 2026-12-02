@@ -417,12 +417,21 @@ async fn wait_for_postgres_store_ready(
         ))
     })?;
     let pool_config = zinder_query::build_postgres_pool_config(pool_settings);
-    let network = plan.network;
+    wait_for_postgres_probe(&pool_config, plan.network, cancel).await
+}
+
+async fn wait_for_postgres_probe(
+    pool_config: &zinder_postgres::PostgresPoolConfig,
+    network: zinder_core::Network,
+    cancel: &CancellationToken,
+) -> Result<(), SupervisorError> {
     loop {
-        if cancel.is_cancelled() {
-            return Ok(());
-        }
-        match zinder_postgres::probe_ready_store(&pool_config, network).await {
+        let probe = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(()),
+            probe = zinder_postgres::probe_ready_store(pool_config, network) => probe,
+        };
+        match probe {
             Ok(true) => return Ok(()),
             Ok(false) => {}
             Err(
@@ -817,6 +826,31 @@ mod tests {
                 (failures + 1).min(STORE_PROBE_ATTEMPTS)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn cancellation_interrupts_an_in_flight_postgres_startup_probe() -> eyre::Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let mut pool = zinder_postgres::PostgresPoolConfig::new(
+            format!("postgresql://test@{}/test", listener.local_addr()?).into(),
+            "cancel_probe",
+        );
+        pool.ssl_mode = zinder_postgres::PostgresSslMode::Disable;
+        pool.connect_timeout = Duration::from_secs(30);
+        let cancel = CancellationToken::new();
+        let startup = wait_for_postgres_probe(&pool, zinder_core::Network::ZcashRegtest, &cancel);
+        let interrupt = async {
+            let (socket, _) = listener.accept().await?;
+            cancel.cancel();
+            Ok::<_, io::Error>(socket)
+        };
+        let (stopped, accepted) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(startup, interrupt)
+        })
+        .await?;
+        stopped?;
+        drop(accepted?);
+        Ok(())
     }
 
     fn managed_child(role: ServiceRole, script: &str) -> std::io::Result<ManagedChild> {

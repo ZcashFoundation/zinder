@@ -382,8 +382,38 @@ async fn cold_baseline_seals_external_segments_and_serves_settled_and_live_reads
         BlockHeight::new(4)
     );
 
+    verify_ready_node_admission_summary(&env, &activations, build_tip, settled_tip).await?;
     verify_settled_and_live_reads(&snapshot, &reader).await?;
     env.cleanup().await
+}
+
+async fn verify_ready_node_admission_summary(
+    env: &PostgresTestEnv,
+    activations: &NetworkUpgradeActivations,
+    visible_tip: BlockId,
+    settled_tip: BlockId,
+) -> Result<()> {
+    let pool = env.read_pool_config();
+    let configured = CanonicalReorgPolicy::new(12)?;
+    let summary =
+        zinder_postgres::probe_ready_store_summary(&pool, activations.network(), configured)
+            .await?
+            .ok_or_else(|| eyre!("missing READY admission summary"))?;
+    assert_eq!(summary.visible_tip(), visible_tip);
+    assert_eq!(summary.settled_tip(), settled_tip);
+    assert_eq!(summary.first_retained_height(), BlockHeight::new(1));
+    assert_eq!(summary.reorg_policy(), configured);
+    assert!(summary.follows_activations(activations));
+    assert!(matches!(
+        zinder_postgres::probe_ready_store_summary(
+            &pool,
+            activations.network(),
+            CanonicalReorgPolicy::new(9)?,
+        )
+        .await,
+        Err(PostgresStoreError::AdmissionRefused { .. })
+    ));
+    Ok(())
 }
 
 async fn verify_settled_and_live_reads(
@@ -769,6 +799,9 @@ async fn writer_fence_rejects_split_brain_and_allows_expired_lease_takeover() ->
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn mempool_writer_and_reader_enforce_byte_cap_and_heartbeat_liveness() -> Result<()> {
+    const {
+        assert!(DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES >= 3_670_016);
+    }
     let env = PostgresTestEnv::setup("mempool").await?;
     let activations = sample_regtest_upgrade_activations();
     let network = activations.network();
@@ -813,16 +846,19 @@ async fn verify_mempool_lifecycle(
     mp_reader: &zinder_postgres::PostgresMempoolReader,
     epoch: zinder_core::ChainEpoch,
 ) -> Result<()> {
-    const {
-        assert!(DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES >= 3_670_016);
-    }
+    let tip = BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash);
+    let absent = zinder_core::TransactionId::from_bytes([0x99; 32]);
+    assert!(matches!(
+        mp_reader.transaction_lookup(absent).await,
+        Err(PostgresStoreError::MempoolUnavailable)
+    ));
     let entries = vec![
         make_mempool_entry(1, 700, epoch)?,
         make_mempool_entry(2, 700, epoch)?,
         make_mempool_entry(3, 700, epoch)?,
     ];
     mp_writer
-        .replace_snapshot(&entries, UnixTimestampMillis::new(1_700_000_001_000))
+        .replace_snapshot(&entries, UnixTimestampMillis::new(1_700_000_001_000), tip)
         .await?;
 
     let page1 = mp_reader
@@ -841,29 +877,35 @@ async fn verify_mempool_lifecycle(
     assert!(full_page.next_cursor.is_none());
     assert_eq!(full_page.entries.len(), 3);
 
+    verify_snapshot_continuation(mp_reader, &page1).await?;
+    mp_writer
+        .replace_snapshot(&entries, UnixTimestampMillis::new(1_700_000_001_500), tip)
+        .await?;
+    assert_snapshot_expired(mp_reader, &page1).await?;
+    let before_delta = mp_reader
+        .snapshot_page(None, NonZeroU32::MIN, 1_200)
+        .await?;
     let added = make_mempool_entry(0, 128, epoch)?;
-    let added_txid = added.transaction_id();
     let delta = PostgresMempoolDelta {
         added: vec![(added, UnixTimestampMillis::new(1_700_000_002_000))],
         invalidated: vec![(
-            entries[0].transaction_id(),
+            entries[1].transaction_id(),
             MempoolEvictionReason::Expired,
             UnixTimestampMillis::new(1_700_000_002_000),
         )],
         mined: Vec::new(),
     };
     mp_writer.apply_delta(&delta, 100).await?;
-    verify_snapshot_continuation(mp_reader, &page1, added_txid, entries[0].transaction_id())
-        .await?;
+    assert_snapshot_expired(mp_reader, &before_delta).await?;
     assert!(matches!(
         mp_reader
-            .transaction_lookup(entries[0].transaction_id())
+            .transaction_lookup(entries[1].transaction_id())
             .await?,
         PostgresMempoolTransactionLookup::Absent { .. }
     ));
     assert!(matches!(
         mp_reader
-            .transaction_lookup(entries[1].transaction_id())
+            .transaction_lookup(entries[0].transaction_id())
             .await?,
         PostgresMempoolTransactionLookup::Pending(_)
     ));
@@ -871,6 +913,7 @@ async fn verify_mempool_lifecycle(
         .events_after(None, NonZeroU32::new(20).unwrap_or(NonZeroU32::MIN))
         .await?;
     assert_eq!(events.len(), 5);
+    verify_mempool_rebuild_blocks_misses(mp_writer, mp_reader, tip, absent).await?;
 
     tokio::time::sleep(Duration::from_millis(1_300)).await;
     let expired_snap = mp_reader
@@ -887,39 +930,77 @@ async fn verify_mempool_lifecycle(
     Ok(())
 }
 
+async fn assert_snapshot_expired(
+    reader: &zinder_postgres::PostgresMempoolReader,
+    page: &zinder_postgres::PostgresMempoolSnapshotPage,
+) -> Result<()> {
+    let cursor = page
+        .next_cursor
+        .as_ref()
+        .ok_or_else(|| eyre!("missing continuation"))?;
+    assert!(matches!(
+        reader
+            .snapshot_page(Some(cursor), NonZeroU32::MIN, 1_200)
+            .await,
+        Err(PostgresStoreError::SnapshotCursorExpired)
+    ));
+    Ok(())
+}
+
+async fn verify_mempool_rebuild_blocks_misses(
+    writer: &mut zinder_postgres::PostgresMempoolWriter,
+    reader: &zinder_postgres::PostgresMempoolReader,
+    tip: BlockId,
+    missing: zinder_core::TransactionId,
+) -> Result<()> {
+    writer.withdraw_snapshot_certification().await?;
+    writer.refresh_heartbeat().await?;
+    assert!(reader.live_heartbeat_age().await?.is_some());
+    assert!(matches!(
+        reader.transaction_lookup(missing).await,
+        Err(PostgresStoreError::MempoolUnavailable)
+    ));
+    let different_tip = BlockId::new(tip.height, BlockHash::from_bytes([0x42; 32]));
+    writer
+        .replace_snapshot(&[], UnixTimestampMillis::now(), different_tip)
+        .await?;
+    assert!(matches!(
+        reader.transaction_lookup(missing).await,
+        Err(PostgresStoreError::MempoolUnavailable)
+    ));
+    writer
+        .replace_snapshot(&[], UnixTimestampMillis::now(), tip)
+        .await?;
+    assert!(matches!(
+        reader.transaction_lookup(missing).await?,
+        PostgresMempoolTransactionLookup::Absent { .. }
+    ));
+    Ok(())
+}
+
 async fn verify_snapshot_continuation(
     reader: &zinder_postgres::PostgresMempoolReader,
     first: &zinder_postgres::PostgresMempoolSnapshotPage,
-    added: zinder_core::TransactionId,
-    evicted: zinder_core::TransactionId,
 ) -> Result<()> {
-    let second = reader
-        .snapshot_page(first.next_cursor.as_ref(), NonZeroU32::MIN, 1_200)
-        .await?;
-    assert_eq!(second.events_resume_cursor, first.events_resume_cursor);
-    let anchor = second
-        .events_resume_cursor
+    let cursor = first
+        .next_cursor
         .as_ref()
-        .ok_or_else(|| eyre!("missing anchor"))?;
-    let events = reader
-        .events_after(Some(reader.decode_event_cursor(anchor)?), NonZeroU32::MAX)
+        .ok_or_else(|| eyre!("missing continuation"))?;
+    let (position, generation) =
+        cursor.decode_snapshot_page_with_generation(Network::ZcashRegtest, CURSOR_AUTH_KEY)?;
+    let second = reader
+        .snapshot_page(Some(cursor), NonZeroU32::MIN, 1_200)
         .await?;
-    assert!(added < evicted);
-    assert_eq!(
-        events
-            .iter()
-            .map(zinder_store::MempoolEventEnvelope::transaction_id)
-            .collect::<Vec<_>>(),
-        vec![evicted, added]
-    );
-
-    let no_anchor = StreamCursorTokenV1::snapshot_page(
+    assert!(first.events_resume_cursor.is_some());
+    assert_eq!(second.events_resume_cursor, first.events_resume_cursor);
+    let no_anchor = StreamCursorTokenV1::snapshot_page_with_generation(
         SnapshotPageCursorAnchor {
             network: Network::ZcashRegtest,
             events_resume_anchor: None,
-            after_transaction_id: evicted,
+            after_transaction_id: position.after_transaction_id,
         },
         CURSOR_AUTH_KEY,
+        generation,
     )?;
     let page = reader
         .snapshot_page(Some(&no_anchor), NonZeroU32::MIN, 1_200)
@@ -935,7 +1016,8 @@ async fn verify_snapshot_continuation(
     assert!(last.events_resume_cursor.is_none());
 
     let mut tampered = no_anchor.as_bytes().to_vec();
-    tampered[13] ^= 1;
+    let generation_byte = zinder_store::SNAPSHOT_PAGE_CURSOR_LEN - 32;
+    tampered[generation_byte] ^= 1;
     let invalid = StreamCursorTokenV1::from_bytes(tampered);
     assert!(matches!(
         reader

@@ -385,6 +385,11 @@ jobs:
           ZINDER_TEST_POSTGRES_DATABASE_URL: postgresql://zinder_bench:zinder_bench_ci_only@127.0.0.1:5432/zinder_bench
         run: archived-nextest run --profile=ci-postgres --run-ignored=all -E 'package(=zinder-bench) | package(=zinder-postgres)'
 
+      - name: Test (PostgreSQL 18 query cache pin)
+        env:
+          ZINDER_TEST_POSTGRES_DATABASE_URL: postgresql://zinder_bench:zinder_bench_ci_only@127.0.0.1:5432/zinder_bench
+        run: archived-nextest run --profile=ci-postgres --ignore-default-filter --run-ignored=all -E 'package(=zinder-query) & test(=light_wallet::tests::postgres_tree_state_cache_refuses_reorged_pin_before_slot_refresh)'
+
       # The segmented tests reject a reused schema, so the pooled run writes
       # to its own database on the same PostgreSQL 18 server.
       - name: Test (PostgreSQL 18 through PgBouncer)

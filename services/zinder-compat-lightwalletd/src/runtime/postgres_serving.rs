@@ -294,6 +294,31 @@ struct RefreshTaskParams {
     cancel: CancellationToken,
 }
 
+impl RefreshTaskParams {
+    async fn within_attestation<T>(
+        &mut self,
+        readiness: &LightWalletServingReadiness,
+        work: impl Future<Output = T>,
+    ) -> Option<T> {
+        let deadline = self
+            .last_active_lease_at
+            .and_then(|last_active| last_active.checked_add(self.staleness_ceiling));
+        let Some(deadline) = deadline else {
+            return self.cancel.run_until_cancelled(work).await;
+        };
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => None,
+            () = tokio::time::sleep_until(deadline) => {
+                self.last_active_lease_at = None;
+                readiness.publish_storage(ReadinessState::not_ready(ReadinessCause::WriterStatusUnavailable));
+                None
+            }
+            outcome = work => Some(outcome),
+        }
+    }
+}
+
 fn spawn_postgres_refresh_task(
     pg_reader: PgCanonicalReader,
     slot: CanonicalReaderSlot,
@@ -303,16 +328,17 @@ fn spawn_postgres_refresh_task(
 ) -> JoinHandle<Result<(), LightwalletdConfigError>> {
     tokio::spawn(async move {
         let mempool_reader = pg_reader.mempool_reader();
-        loop {
-            if params
-                .cancel
-                .run_until_cancelled(tokio::time::sleep(params.catchup_interval))
-                .await
-                .is_none()
-            {
-                return Ok(());
-            }
-            match pg_reader.refresh_snapshot().await {
+        let interval = params.catchup_interval.min(params.staleness_ceiling / 2);
+        while !params.cancel.is_cancelled() {
+            let refresh = Box::pin(async {
+                tokio::time::sleep(interval).await;
+                pg_reader.refresh_snapshot().await
+            });
+            let Some(refreshed) = params.within_attestation(&serving_readiness, refresh).await
+            else {
+                continue;
+            };
+            match refreshed {
                 Ok((snapshot, fence)) => {
                     let epoch = snapshot.chain_epoch();
                     let epoch_key = (epoch.id, epoch.visible_tip_hash);
@@ -330,7 +356,12 @@ fn spawn_postgres_refresh_task(
                         &mut params.last_active_lease_at,
                         params.staleness_ceiling,
                     );
-                    publish_pg_mempool_readiness(&mempool_reader, &serving_readiness).await;
+                    params
+                        .within_attestation(
+                            &serving_readiness,
+                            publish_pg_mempool_readiness(&mempool_reader, &serving_readiness),
+                        )
+                        .await;
                 }
                 Err(error) if error.is_fatal_for_reader() => {
                     serving_readiness
@@ -350,6 +381,7 @@ fn spawn_postgres_refresh_task(
                 }
             }
         }
+        Ok(())
     })
 }
 
@@ -432,4 +464,39 @@ fn log_postgres_compat_started(
         ping_very_insecure = config.ping_very_insecure,
         "lightwalletd-compatible gRPC server started against PostgreSQL + segment store"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn postgres_catchup_sleep_and_stalled_refresh_withdraw_at_attestation_deadline() {
+        let storage = Readiness::new(ReadinessState::ready(None));
+        let readiness = LightWalletServingReadiness::new(storage);
+        for refresh_delay in [Duration::ZERO, Duration::from_secs(60)] {
+            readiness.publish_storage(ReadinessState::ready(None));
+            let started = Instant::now();
+            let mut params = RefreshTaskParams {
+                last_epoch_key: (ChainEpochId::new(1), BlockHash::from_bytes([1; 32])),
+                last_active_lease_at: Some(started),
+                catchup_interval: Duration::from_secs(60),
+                staleness_ceiling: Duration::from_secs(10),
+                cancel: CancellationToken::new(),
+            };
+            let refused = params
+                .within_attestation(&readiness, async {
+                    tokio::time::sleep(refresh_delay).await;
+                    std::future::pending::<()>().await;
+                })
+                .await;
+            assert_eq!(refused, None);
+            assert_eq!(started.elapsed(), Duration::from_secs(10));
+            assert!(params.last_active_lease_at.is_none());
+            assert_eq!(
+                readiness.runtime().report().cause,
+                ReadinessCause::WriterStatusUnavailable
+            );
+        }
+    }
 }

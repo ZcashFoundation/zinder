@@ -1229,6 +1229,37 @@ fn connect_node_set(
 /// Endpoint failover handles, present only with `[node_fallbacks.N]`.
 type AdmittedNodeFailover = Option<(NodeFailover, NodeEndpointMonitor<IngestNodeEndpoint>)>;
 
+async fn read_node_admission_store_summary(
+    config: &crate::IngestRuntimeConfig,
+) -> Result<Option<zinder_store::CanonicalReadyStoreSummary>, IngestConfigError> {
+    let configured_reorg_policy =
+        zinder_store::CanonicalReorgPolicy::new(config.reorg_window_blocks)
+            .map_err(crate::CanonicalWriterError::from)?;
+    let storage_path = &config.storage_path;
+    let summary =
+        if config.storage_engine == zinder_runtime::StorageEngine::Postgres {
+            let settings = config.postgres_writer.as_ref().ok_or(
+                zinder_runtime::ConfigError::MissingField {
+                    field: "storage.postgres.write_url",
+                },
+            )?;
+            let pool = crate::writer::postgres_writer::build_postgres_pool_config(settings);
+            zinder_postgres::probe_ready_store_summary(
+                &pool,
+                config.node.network,
+                configured_reorg_policy,
+            )
+            .await
+            .map_err(crate::CanonicalWriterError::from)?
+        } else {
+            crate::read_ready_store_summary(storage_path)?
+                .map(|store| store.opened_with_reorg_policy(storage_path, configured_reorg_policy))
+                .transpose()
+                .map_err(crate::CanonicalWriterError::from)?
+        };
+    Ok(summary)
+}
+
 /// Admits the endpoint ingest reads from first and returns the activation
 /// table the writer opens the store with.
 ///
@@ -1246,20 +1277,7 @@ async fn admit_node_endpoints(
     readiness: &ComposedReadiness,
 ) -> Result<(Arc<NetworkUpgradeActivations>, AdmittedNodeFailover), IngestConfigError> {
     let node = &command_config.runtime_config.node;
-    let configured_reorg_policy =
-        zinder_store::CanonicalReorgPolicy::new(command_config.runtime_config.reorg_window_blocks)
-            .map_err(crate::CanonicalWriterError::from)?;
-    let storage_path = &command_config.runtime_config.storage_path;
-    let store = if command_config.runtime_config.storage_engine
-        == zinder_runtime::StorageEngine::Postgres
-    {
-        None
-    } else {
-        crate::read_ready_store_summary(storage_path)?
-            .map(|store| store.opened_with_reorg_policy(storage_path, configured_reorg_policy))
-            .transpose()
-            .map_err(crate::CanonicalWriterError::from)?
-    };
+    let store = read_node_admission_store_summary(&command_config.runtime_config).await?;
     if !nodes.has_fallbacks() {
         ensure_node_capabilities(
             &nodes,

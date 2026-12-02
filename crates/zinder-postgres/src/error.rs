@@ -171,8 +171,12 @@ pub enum PostgresStoreError {
         oldest_retained_sequence: u64,
     },
 
-    /// Active mempool writer lease is missing or expired, so misses cannot be served safely.
-    #[error("mempool writer lease unavailable or expired")]
+    /// The live snapshot changed after the continuation was issued.
+    #[error("mempool snapshot cursor expired")]
+    SnapshotCursorExpired,
+
+    /// The mempool writer lease or tip certification is unavailable.
+    #[error("mempool writer lease or tip certification unavailable")]
     MempoolUnavailable,
 
     /// Malformed or out-of-range reader/writer argument.

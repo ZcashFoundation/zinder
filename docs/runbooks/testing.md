@@ -114,7 +114,8 @@ to that pooler's admin console (database `pgbouncer`, a user in
 `admin_users`). A pooled run needs the admin console to confirm that every
 reader connects through the pooler and to record its settings. CI runs the gate three times: against PostgreSQL
 18 directly, against PostgreSQL 18 through `PgBouncer`, and against
-PostgreSQL 17 directly.
+PostgreSQL 17 directly. A separate PostgreSQL 18 invocation runs the
+`zinder-query` regression for tree-state cache reads after a reorg.
 
 ### Heavy probes
 

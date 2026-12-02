@@ -1268,6 +1268,10 @@ fn postgres_engine_presets_scrub_writer_secrets() -> eyre::Result<()> {
         "ZINDER_STORAGE__POSTGRES__READ_URL".to_owned(),
         "postgres://reader:read-secret@127.0.0.1:6432/zinder".to_owned(),
     ));
+    reader_env.push((
+        "ZINDER_STORAGE__SERVING_PAIR_STALENESS_CEILING_MS".to_owned(),
+        "8000".to_owned(),
+    ));
     for (preset, expected_role) in [
         (Preset::LightWallet, ServiceRole::CompatLightwalletd),
         (Preset::Explorer, ServiceRole::Explorer),
@@ -1283,6 +1287,11 @@ fn postgres_engine_presets_scrub_writer_secrets() -> eyre::Result<()> {
         assert_eq!(serve_plan.storage_engine, StorageEngine::Postgres);
         assert_eq!(serve_plan.roles.len(), 1);
         assert_eq!(serve_plan.roles[0].role, expected_role);
+        assert!(
+            serve_plan.roles[0]
+                .non_secret_toml
+                .contains("serving_pair_staleness_ceiling_ms = 8000")
+        );
         assert!(
             !serve_plan.roles[0]
                 .secret_env

@@ -1,4 +1,4 @@
-//! PostgreSQL + object-storage canonical data plane backend (`postgres-canonical-v1`).
+//! PostgreSQL + object-storage canonical data plane backend (`postgres-canonical-v2`).
 //!
 //! Implements canonical and mempool storage (`zinder-ingest` writer and stateless
 //! `--readers-only` serving) backed by PostgreSQL for metadata, headers, live tail,
@@ -30,7 +30,7 @@ pub use mempool::{
 };
 pub use reader::{
     LocatedMinedTransaction, PostgresCanonicalReader, PostgresCanonicalSnapshot,
-    PostgresReaderConfig, PostgresWriterFenceStatus, probe_ready_store,
+    PostgresReaderConfig, PostgresWriterFenceStatus, probe_ready_store, probe_ready_store_summary,
 };
 pub use schema::{
     CANONICAL_SCHEMA_FORMAT_VERSION, CANONICAL_SCHEMA_LABEL, render_schema_ddl,

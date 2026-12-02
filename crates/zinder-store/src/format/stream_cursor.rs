@@ -482,11 +482,31 @@ impl StreamCursorTokenV1 {
         anchor: SnapshotPageCursorAnchor,
         cursor_auth_key: [u8; 32],
     ) -> Result<Self, StreamCursorError> {
+        Self::encode_snapshot_page(anchor, cursor_auth_key, &[])
+    }
+
+    /// Builds a snapshot continuation bound to a storage generation and its event sequence.
+    pub fn snapshot_page_with_generation(
+        anchor: SnapshotPageCursorAnchor,
+        cursor_auth_key: [u8; 32],
+        generation: (u64, u64),
+    ) -> Result<Self, StreamCursorError> {
+        let mut extension = [0; 16];
+        extension[..8].copy_from_slice(&generation.0.to_be_bytes());
+        extension[8..].copy_from_slice(&generation.1.to_be_bytes());
+        Self::encode_snapshot_page(anchor, cursor_auth_key, &extension)
+    }
+
+    fn encode_snapshot_page(
+        anchor: SnapshotPageCursorAnchor,
+        cursor_auth_key: [u8; 32],
+        extension: &[u8],
+    ) -> Result<Self, StreamCursorError> {
         let events_resume_anchor = anchor.events_resume_anchor.unwrap_or(MempoolEventPosition {
             event_sequence: 0,
             transaction_id: TransactionId::from_bytes([0; 32]),
         });
-        let mut cursor_bytes = Vec::with_capacity(SNAPSHOT_PAGE_CURSOR_LEN);
+        let mut cursor_bytes = Vec::with_capacity(SNAPSHOT_PAGE_CURSOR_LEN + extension.len());
         cursor_bytes.push(STREAM_CURSOR_SCHEMA_VERSION);
         cursor_bytes.extend_from_slice(&anchor.network.id().to_be_bytes());
         cursor_bytes.extend_from_slice(&events_resume_anchor.event_sequence.to_be_bytes());
@@ -496,6 +516,7 @@ impl StreamCursorTokenV1 {
         cursor_bytes.push(SNAPSHOT_PAGE_FLAGS);
         cursor_bytes.extend_from_slice(&events_resume_anchor.transaction_id.as_bytes());
 
+        cursor_bytes.extend_from_slice(extension);
         let auth_tag = compute_auth_tag(cursor_auth_key, &cursor_bytes)?;
         cursor_bytes.extend_from_slice(&auth_tag);
 
@@ -508,7 +529,33 @@ impl StreamCursorTokenV1 {
         expected_network: Network,
         cursor_auth_key: [u8; 32],
     ) -> Result<SnapshotPageCursorPayload, StreamCursorError> {
-        if self.0.len() != SNAPSHOT_PAGE_CURSOR_LEN {
+        self.decode_snapshot_page_body(expected_network, cursor_auth_key, 0)
+    }
+
+    /// Authenticates a storage generation together with the snapshot continuation.
+    pub fn decode_snapshot_page_with_generation(
+        &self,
+        expected_network: Network,
+        cursor_auth_key: [u8; 32],
+    ) -> Result<(SnapshotPageCursorPayload, (u64, u64)), StreamCursorError> {
+        let payload = self.decode_snapshot_page_body(expected_network, cursor_auth_key, 16)?;
+        let offset = SNAPSHOT_PAGE_CURSOR_LEN - AUTH_TAG_LEN;
+        Ok((
+            payload,
+            (
+                read_u64_be(&self.0, offset)?,
+                read_u64_be(&self.0, offset + 8)?,
+            ),
+        ))
+    }
+
+    fn decode_snapshot_page_body(
+        &self,
+        expected_network: Network,
+        cursor_auth_key: [u8; 32],
+        extension_len: usize,
+    ) -> Result<SnapshotPageCursorPayload, StreamCursorError> {
+        if self.0.len() != SNAPSHOT_PAGE_CURSOR_LEN + extension_len {
             return Err(StreamCursorError::InvalidLength {
                 byte_count: self.0.len(),
             });
@@ -535,7 +582,8 @@ impl StreamCursorTokenV1 {
             return Err(StreamCursorError::StreamFamilyMismatch { flags });
         }
 
-        let body_len = SNAPSHOT_PAGE_CURSOR_LEN - AUTH_TAG_LEN;
+        let anchor_end = SNAPSHOT_PAGE_CURSOR_LEN - AUTH_TAG_LEN;
+        let body_len = anchor_end + extension_len;
         verify_auth_tag(cursor_auth_key, &self.0[..body_len], &self.0[body_len..])?;
 
         let after_transaction_id_bytes = <[u8; 32]>::try_from(&self.0[13..45]).map_err(|_| {
@@ -543,9 +591,11 @@ impl StreamCursorTokenV1 {
                 byte_count: self.0.len(),
             }
         })?;
-        let anchor_transaction_id_bytes = <[u8; 32]>::try_from(&self.0[CURSOR_BODY_LEN..body_len])
-            .map_err(|_| StreamCursorError::InvalidLength {
-                byte_count: self.0.len(),
+        let anchor_transaction_id_bytes =
+            <[u8; 32]>::try_from(&self.0[CURSOR_BODY_LEN..anchor_end]).map_err(|_| {
+                StreamCursorError::InvalidLength {
+                    byte_count: self.0.len(),
+                }
             })?;
         let anchor_event_sequence = read_u64_be(&self.0, 5)?;
         let events_resume_anchor = (anchor_event_sequence > 0).then(|| MempoolEventPosition {

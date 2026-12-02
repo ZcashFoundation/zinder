@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use tokio_postgres::Transaction;
 use tokio_postgres::types::Type;
-use zinder_core::{MempoolEntry, Network, TransactionId, UnixTimestampMillis};
+use zinder_core::{BlockId, MempoolEntry, Network, TransactionId, UnixTimestampMillis};
 use zinder_store::{
     MempoolEvent, MempoolEventEnvelope, encode_mempool_entry, encode_mempool_event_envelope,
 };
@@ -66,6 +66,7 @@ impl PostgresMempoolWriter {
                      ON CONFLICT (id) DO UPDATE SET \
                          writer_term = {schema}.mempool_writer_state.writer_term + 1, \
                          writer_identity = EXCLUDED.writer_identity, \
+                         certified_tip_height = NULL, certified_tip_hash = NULL, \
                          heartbeat_expires_at = clock_timestamp() + make_interval(secs => $2), \
                          updated_at = clock_timestamp() \
                      WHERE {schema}.mempool_writer_state.writer_identity = EXCLUDED.writer_identity \
@@ -117,30 +118,22 @@ impl PostgresMempoolWriter {
         })
     }
 
-    /// Replaces the current mempool snapshot atomically while recording a new baseline event sequence.
+    /// Replaces the snapshot and certifies its source tip in the same transaction.
     pub async fn replace_snapshot(
         &mut self,
         entries: &[MempoolEntry],
         observed_at: UnixTimestampMillis,
+        source_tip: BlockId,
     ) -> Result<(), PostgresStoreError> {
-        let owner_id = self.writer_identity.clone();
-        self.replace_snapshot_inner(entries, observed_at, &owner_id)
-            .await
-    }
-
-    async fn replace_snapshot_inner(
-        &mut self,
-        entries: &[MempoolEntry],
-        observed_at: UnixTimestampMillis,
-        owner_id: &str,
-    ) -> Result<(), PostgresStoreError> {
+        let owner_owned = self.writer_identity.clone();
+        let tip_height = i64::from(source_tip.height.value());
+        let tip_hash = source_tip.hash.as_bytes();
         let rows = self.prepare_snapshot_rows(entries, observed_at)?;
         let schema = self.pool.schema_name().to_owned();
         let ttl_secs = self.lease_ttl.as_secs_f64().max(1.0);
         let term_i64 = u64_to_i64(self.writer_term, "writer_term")?;
         let next_epoch = self.snapshot_epoch.saturating_add(1);
         let next_epoch_i64 = u64_to_i64(next_epoch, "snapshot_epoch")?;
-        let owner_owned = owner_id.to_owned();
         let new_latest_i64 = u64_to_i64(rows.new_latest, "latest_sequence")?;
         let floor_i64 = u64_to_i64(rows.old_floor, "oldest_retained_sequence")?;
         let expected_term = self.writer_term;
@@ -162,7 +155,8 @@ impl PostgresMempoolWriter {
                         "UPDATE {schema}.mempool_writer_state \
                          SET snapshot_epoch = $1, latest_sequence = $2, oldest_retained_sequence = $3, \
                              heartbeat_expires_at = clock_timestamp() + make_interval(secs => $4), \
-                             updated_at = clock_timestamp() \
+                             updated_at = clock_timestamp(), \
+                             certified_tip_height = $6, certified_tip_hash = $7 \
                          WHERE id = 1 AND writer_term = $5"
                     );
                     txn.execute_typed(
@@ -173,6 +167,8 @@ impl PostgresMempoolWriter {
                             (&floor_i64, Type::INT8),
                             (&ttl_secs, Type::FLOAT8),
                             (&term_i64, Type::INT8),
+                            (&tip_height, Type::INT8),
+                            (&tip_hash.as_slice(), Type::BYTEA),
                         ],
                     )
                     .await
@@ -187,6 +183,27 @@ impl PostgresMempoolWriter {
         self.snapshot_epoch = next_epoch;
         self.latest_sequence = new_latest;
         self.oldest_retained_sequence = old_floor;
+        Ok(())
+    }
+
+    /// Revokes tip certification when the source stream ends or resets.
+    pub async fn withdraw_snapshot_certification(&self) -> Result<(), PostgresStoreError> {
+        let schema = self.pool.schema_name();
+        let term = u64_to_i64(self.writer_term, "writer_term")?;
+        self.pool
+            .execute_typed(
+                "withdrawing mempool snapshot certification",
+                &format!(
+                    "UPDATE {schema}.mempool_writer_state \
+                 SET certified_tip_height = NULL, certified_tip_hash = NULL \
+                 WHERE id = 1 AND writer_term = $1 AND writer_identity = $2"
+                ),
+                &[
+                    (&term, Type::INT8),
+                    (&self.writer_identity.as_str(), Type::TEXT),
+                ],
+            )
+            .await?;
         Ok(())
     }
 

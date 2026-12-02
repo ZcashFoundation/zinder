@@ -686,7 +686,9 @@ fn scrub_storage_subfields(role: ServiceRole, role_cfg: &mut ZinderConfig) {
         }
         ServiceRole::Explorer => {
             role_cfg.storage.raw_blob_policy = None;
-            role_cfg.storage.serving_pair_staleness_ceiling_ms = None;
+            if role_cfg.storage.engine != Some(StorageEngine::Postgres) {
+                role_cfg.storage.serving_pair_staleness_ceiling_ms = None;
+            }
             role_cfg.storage.postgres.write_url = None;
             role_cfg.storage.postgres.write_url_path = None;
         }

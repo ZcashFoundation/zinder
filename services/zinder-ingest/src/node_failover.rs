@@ -330,6 +330,23 @@ impl NodeFailover {
         });
     }
 
+    pub(crate) fn observe_canonical_epoch(
+        &self,
+        epoch: zinder_core::ChainEpoch,
+        reorg_policy: zinder_store::CanonicalReorgPolicy,
+        first_retained_height: BlockHeight,
+    ) {
+        self.observe_fence(
+            BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash),
+            BlockId::new(epoch.settled_tip_height, epoch.settled_tip_hash),
+            crate::required_recovery_floor(
+                epoch.settled_tip_height,
+                reorg_policy.reorg_window_blocks(),
+                first_retained_height,
+            ),
+        );
+    }
+
     pub(crate) async fn switch_after_failures(
         &self,
         failure_class: SourceFailureClass,
@@ -808,7 +825,13 @@ where
     }
 
     fn observe_fence(&self, fence: FenceTips) {
-        self.fence.send_replace(Some(fence));
+        self.fence.send_if_modified(|current| {
+            if *current == Some(fence) {
+                return false;
+            }
+            *current = Some(fence);
+            true
+        });
     }
 
     fn active_not_ready_for(&self) -> Option<Duration> {
@@ -1056,6 +1079,64 @@ mod tests {
                 failed_switch_after: None,
             }),
         }
+    }
+
+    #[test]
+    fn observing_canonical_epochs_wakes_pending_failover_with_current_recovery_bounds()
+    -> eyre::Result<()> {
+        let shared = Arc::new(failover_with_standbys(
+            ready_candidate(),
+            vec![ready_candidate()],
+            NodeFailoverPolicy::default(),
+        ));
+        shared.fence.send_replace(None);
+        let mut reader = shared.fence.subscribe();
+        let driver = NodeFailover { shared };
+        let reorg = zinder_store::CanonicalReorgPolicy::new(10)?;
+        let first_retained_height = BlockHeight::new(95);
+        let mut epoch = zinder_core::ChainEpoch {
+            id: zinder_core::ChainEpochId::new(1),
+            network: Network::ZcashRegtest,
+            visible_tip_height: BlockHeight::new(115),
+            visible_tip_hash: BlockHash::from_bytes([1; 32]),
+            settled_tip_height: BlockHeight::new(100),
+            settled_tip_hash: BlockHash::from_bytes([2; 32]),
+            created_at: zinder_core::UnixTimestampMillis::new(0),
+            artifact_schema_version: zinder_core::ArtifactSchemaVersion::new(1),
+            tip_metadata: zinder_core::ChainTipMetadata::default(),
+        };
+        driver.observe_canonical_epoch(epoch, reorg, first_retained_height);
+        assert!(reader.has_changed()?);
+        assert_eq!(
+            *reader.borrow_and_update(),
+            Some(FenceTips {
+                local_tip: BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash),
+                settled_tip: BlockId::new(epoch.settled_tip_height, epoch.settled_tip_hash),
+                required_recovery_floor: first_retained_height,
+            })
+        );
+        driver.observe_canonical_epoch(epoch, reorg, first_retained_height);
+        assert!(!reader.has_changed()?);
+
+        epoch.visible_tip_height = BlockHeight::new(135);
+        epoch.visible_tip_hash = BlockHash::from_bytes([3; 32]);
+        epoch.settled_tip_height = BlockHeight::new(120);
+        epoch.settled_tip_hash = BlockHash::from_bytes([4; 32]);
+        driver.observe_canonical_epoch(epoch, reorg, first_retained_height);
+        assert!(reader.has_changed()?);
+        assert_eq!(
+            *reader.borrow_and_update(),
+            Some(FenceTips {
+                local_tip: BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash),
+                settled_tip: BlockId::new(epoch.settled_tip_height, epoch.settled_tip_hash),
+                required_recovery_floor: crate::required_recovery_floor(
+                    epoch.settled_tip_height,
+                    10,
+                    first_retained_height,
+                ),
+            })
+        );
+        Ok(())
     }
 
     /// Candidates that hang during the final check cost one switch-check

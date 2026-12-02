@@ -8,6 +8,7 @@ Usage:
   validate-deployment-admission.sh --release-workflow PATH [--release-images-catalog PATH] [--dockerfile PATH] [--image-packager PATH]
   validate-deployment-admission.sh --build-images-workflow PATH [--release-images-catalog PATH] [--dockerfile PATH]
   validate-deployment-admission.sh --edge-images-workflow PATH [--release-images-catalog PATH]
+  validate-deployment-admission.sh --ci-pr-workflow PATH
   validate-deployment-admission.sh --prometheus-config PATH
   validate-deployment-admission.sh --kubernetes-manifest PATH
   validate-deployment-admission.sh --compose-contract RESOLVED_COMPOSE_JSON
@@ -23,6 +24,7 @@ target=""
 release_workflow=""
 build_images_workflow=""
 edge_images_workflow=""
+ci_pr_workflow=""
 release_images_catalog="$repository_root/deploy/release-images.json"
 dockerfile="$repository_root/deploy/Dockerfile"
 image_packager="$repository_root/scripts/package-release-images.sh"
@@ -56,6 +58,11 @@ while [[ $# -gt 0 ]]; do
     --edge-images-workflow)
       [[ $# -ge 2 ]] || usage
       edge_images_workflow="$2"
+      shift 2
+      ;;
+    --ci-pr-workflow)
+      [[ $# -ge 2 ]] || usage
+      ci_pr_workflow="$2"
       shift 2
       ;;
     --release-images-catalog)
@@ -135,6 +142,20 @@ validate_compose_open_file_limits() {
     exit 1
   }
 }
+
+if [[ -n "$ci_pr_workflow" ]]; then
+  [[ -r "$ci_pr_workflow" ]] || usage
+  query_pin_step="$(awk '
+    /^      - name: / { in_step = ($0 == "      - name: Test (PostgreSQL 18 query cache pin)") }
+    in_step { print }
+  ' "$ci_pr_workflow")"
+  if ! grep -Eq '^          ZINDER_TEST_POSTGRES_DATABASE_URL: postgresql://[^[:space:]]+@127\.0\.0\.1:5432/' <<< "$query_pin_step" \
+    || ! grep -Fxq "        run: archived-nextest run --profile=ci-postgres --ignore-default-filter --run-ignored=all -E 'package(=zinder-query) & test(=light_wallet::tests::postgres_tree_state_cache_refuses_reorged_pin_before_slot_refresh)'" <<< "$query_pin_step"; then
+    echo "CI admission rejected: PostgreSQL query cache pin regression must run with a database and bypass the profile filter" >&2
+    exit 1
+  fi
+  exit 0
+fi
 
 if [[ -n "$compose_contract" ]]; then
   [[ -z "$deployment_class" && -z "$target" && -z "$release_workflow" && -z "$build_images_workflow" && -z "$edge_images_workflow" && "$release_inputs_explicit" = false && -z "$prometheus_config" && -z "$kubernetes_manifest" ]] || usage

@@ -138,7 +138,8 @@ async fn next_polled_mempool_event(
 fn map_pg_mempool_error(error: &PostgresStoreError) -> MempoolSurfaceError {
     match error {
         PostgresStoreError::EventCursorInvalid { .. } => MempoolSurfaceError::CursorInvalid,
-        PostgresStoreError::EventCursorExpired { .. } => MempoolSurfaceError::CursorExpired,
+        PostgresStoreError::EventCursorExpired { .. }
+        | PostgresStoreError::SnapshotCursorExpired => MempoolSurfaceError::CursorExpired,
         _ => MempoolSurfaceError::Unavailable {
             reason: error.to_string(),
         },

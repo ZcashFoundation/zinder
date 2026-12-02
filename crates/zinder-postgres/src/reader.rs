@@ -155,6 +155,50 @@ pub async fn probe_ready_store(
     Ok(ready)
 }
 
+/// Reads a READY writer admission summary without opening the segment blob store.
+pub async fn probe_ready_store_summary(
+    pool_config: &PostgresPoolConfig,
+    expected_network: Network,
+    configured_reorg: zinder_store::CanonicalReorgPolicy,
+) -> Result<Option<zinder_store::CanonicalReadyStoreSummary>, PostgresStoreError> {
+    if !probe_ready_store(pool_config, expected_network).await? {
+        return Ok(None);
+    }
+    let pool = PostgresClientPool::new(pool_config.clone())?;
+    let state = load_admitted_state(
+        &pool,
+        pool.schema_name(),
+        expected_network,
+        zinder_core::wire::encode_zinder_native_chain_name(expected_network),
+    )
+    .await?;
+    if !state.ready {
+        return Ok(None);
+    }
+    if configured_reorg.reorg_window_blocks() < state.reorg_window_blocks {
+        return Err(PostgresStoreError::admission(format!(
+            "configured reorg window {} < stored {}",
+            configured_reorg.reorg_window_blocks(),
+            state.reorg_window_blocks,
+        )));
+    }
+    let schedule = state
+        .fence_status
+        .activation_schedule
+        .as_ref()
+        .ok_or_else(|| {
+            PostgresStoreError::admission("READY store has no admitted activation schedule")
+        })?;
+    Ok(Some(
+        zinder_store::CanonicalReadyStoreSummary::from_admitted_epoch(
+            state.fence_status.epoch,
+            state.history_bounds.first_available_height(),
+            configured_reorg,
+            schedule,
+        ),
+    ))
+}
+
 struct PostgresCanonicalShared {
     pool: PostgresClientPool,
     blob_store: Arc<dyn SegmentBlobStore>,

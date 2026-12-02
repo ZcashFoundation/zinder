@@ -1,4 +1,4 @@
-//! PostgreSQL canonical schema definition (`postgres-canonical-v1`) and least-privilege setup.
+//! PostgreSQL canonical schema definition (`postgres-canonical-v2`) and least-privilege setup.
 
 use tokio_postgres::types::Type;
 
@@ -6,10 +6,10 @@ use crate::PostgresStoreError;
 use crate::connection::PostgresClientPool;
 
 /// Durable PostgreSQL physical schema version identifier.
-pub const CANONICAL_SCHEMA_FORMAT_VERSION: i32 = 1;
+pub const CANONICAL_SCHEMA_FORMAT_VERSION: i32 = 2;
 
 /// Logical schema format label persisted in `store_metadata`.
-pub const CANONICAL_SCHEMA_LABEL: &str = "postgres-canonical-v1";
+pub const CANONICAL_SCHEMA_LABEL: &str = "postgres-canonical-v2";
 
 const REQUIRED_TABLES: &[&str] = &[
     "store_metadata",
@@ -47,7 +47,7 @@ pub fn validate_schema_name(raw: &str) -> Result<&str, PostgresStoreError> {
     Ok(raw)
 }
 
-/// Verifies all `postgres-canonical-v1` tables exist or creates them when absent.
+/// Verifies all `postgres-canonical-v2` tables exist or creates them when absent.
 ///
 /// Pre-provisioned least-privilege schemas owned by a separate role (where the
 /// writer lacks `CREATE` privileges) pass via `to_regclass` probes without running DDL.
@@ -66,6 +66,21 @@ pub(crate) async fn ensure_schema_initialized(
         .and_then(|row| row.get(0));
 
     if exists.is_some() {
+        let version = pool
+            .query_typed_opt(
+                "checking existing canonical schema version",
+                &format!("SELECT schema_version FROM {schema}.store_metadata WHERE id = 1"),
+                &[],
+            )
+            .await?
+            .map(|row| row.get::<_, i32>(0));
+        if let Some(version) = version
+            && version != CANONICAL_SCHEMA_FORMAT_VERSION
+        {
+            return Err(PostgresStoreError::admission(format!(
+                "unsupported schema_version {version}"
+            )));
+        }
         verify_required_tables_present(pool, schema).await?;
         return Ok(());
     }
@@ -113,6 +128,21 @@ async fn verify_required_tables_present(
                 ),
             });
         }
+    }
+    let mempool_table = format!("{schema}.mempool_writer_state");
+    let certified_columns = pool
+        .query_typed_opt(
+            "verifying PostgreSQL mempool certification columns",
+            "SELECT COUNT(*) FROM pg_attribute WHERE attrelid = to_regclass($1) \
+         AND attname IN ('certified_tip_height', 'certified_tip_hash') AND NOT attisdropped",
+            &[(&mempool_table, Type::TEXT)],
+        )
+        .await?
+        .map(|row| row.get::<_, i64>(0));
+    if certified_columns != Some(2) {
+        return Err(PostgresStoreError::admission(
+            "pre-created mempool_writer_state lacks source-tip certification columns",
+        ));
     }
     Ok(())
 }
@@ -311,6 +341,9 @@ CREATE TABLE IF NOT EXISTS {schema}.mempool_writer_state (
     writer_term INT8 NOT NULL,
     writer_identity TEXT NOT NULL,
     snapshot_epoch INT8 NOT NULL,
+    certified_tip_height INT8,
+    certified_tip_hash BYTEA,
+    CHECK ((certified_tip_height IS NULL) = (certified_tip_hash IS NULL)),
     latest_sequence INT8 NOT NULL,
     oldest_retained_sequence INT8 NOT NULL,
     heartbeat_expires_at TIMESTAMPTZ NOT NULL,

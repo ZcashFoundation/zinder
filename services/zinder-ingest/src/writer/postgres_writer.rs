@@ -250,12 +250,13 @@ async fn run_postgres_live_loop(
             .mempool
             .source_admission_limits,
     );
+    let mempool_cancel = params.cancel.child_token();
     let mut mempool_handle = tokio::spawn(run_postgres_mempool_worker(
         mempool_source,
         mempool_writer,
         mempool_ready_signal,
         epoch_rx,
-        params.cancel.clone(),
+        mempool_cancel.clone(),
     ));
     let _gate = HistoricalWorkGate::new(params.readiness.clone());
     let mut follow_cfg = params.writer_config.follow;
@@ -267,7 +268,7 @@ async fn run_postgres_live_loop(
             follow_cfg,
             (&params.activations, params.readiness, params.cancel, &epoch_tx),
         ) => {
-            mempool_handle.abort();
+            mempool_cancel.cancel();
             let _ = mempool_handle.await;
             outcome
         }
@@ -497,6 +498,7 @@ async fn follow_postgres_writer(
     ),
 ) -> Result<(), CanonicalFollowError> {
     readiness.update_admission(|admission| admission.phase = Some(IngestPhase::FollowingTip));
+    observe_postgres_failover_fence(writer, config.node_failover.as_ref());
     let mut state = PostgresFollowState {
         tip_checkpoint: resolve_writer_tip_checkpoint(writer).await?,
         source_outage: None,
@@ -644,6 +646,19 @@ async fn step_postgres_follow_iteration(
     Ok(true)
 }
 
+fn observe_postgres_failover_fence(
+    writer: &PostgresCanonicalWriter,
+    failover: Option<&crate::NodeFailover>,
+) {
+    if let Some(failover) = failover {
+        failover.observe_canonical_epoch(
+            writer.visible_epoch(),
+            writer.reorg_policy(),
+            writer.history_bounds().first_available_height(),
+        );
+    }
+}
+
 fn publish_postgres_follow_epoch(
     writer: &PostgresCanonicalWriter,
     observed_tip: BlockId,
@@ -651,6 +666,7 @@ fn publish_postgres_follow_epoch(
     readiness: &ComposedReadiness,
     epoch_tx: &watch::Sender<ChainEpoch>,
 ) {
+    observe_postgres_failover_fence(writer, config.node_failover.as_ref());
     let updated_epoch = writer.visible_epoch();
     readiness
         .runtime_readiness()
@@ -1113,14 +1129,17 @@ async fn run_postgres_mempool_worker(
                 continue;
             }
         };
-        drive_postgres_mempool_generation(
+        let generation = drive_postgres_mempool_generation(
             &mut stream,
             &mut mempool_writer,
             &ready_signal,
             observed_endpoint,
             (&epoch_rx, &cancel),
         )
-        .await?;
+        .await;
+        ready_signal.withdraw_certification();
+        mempool_writer.withdraw_snapshot_certification().await?;
+        generation?;
         if crate::runtime_config::sleep_or_cancel(MEMPOOL_RECONNECT_BACKOFF, &cancel).await {
             return Ok(());
         }
@@ -1139,9 +1158,13 @@ async fn drive_postgres_mempool_generation(
     let mut staged: Vec<MempoolEntry> = Vec::new();
     let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let deactivated = observed_endpoint.clone().deactivated();
+    tokio::pin!(deactivated);
     loop {
         tokio::select! {
+            biased;
             () = cancel.cancelled() => return Ok(()),
+            () = &mut deactivated => return Ok(()),
             _ = heartbeat.tick() => {
                 if let Err(error) = mempool_writer.refresh_heartbeat().await {
                     tracing::warn!(target: "zinder::ingest", event = "postgres_mempool_heartbeat_failed", %error, "mempool heartbeat failed");
@@ -1257,8 +1280,11 @@ async fn complete_postgres_mempool_snapshot(
     observed_endpoint: &crate::ObservedNodeEndpoint,
     (source_tip, hydrated, staged): (BlockId, &mut bool, &mut Vec<MempoolEntry>),
 ) -> Result<bool, PostgresStoreError> {
+    if !observed_endpoint.is_active() {
+        return Ok(false);
+    }
     if let Err(error) = mempool_writer
-        .replace_snapshot(staged, UnixTimestampMillis::now())
+        .replace_snapshot(staged, UnixTimestampMillis::now(), source_tip)
         .await
     {
         tracing::warn!(target: "zinder::ingest", event = "postgres_mempool_snapshot_failed", %error, "mempool snapshot persist failed");
