@@ -279,8 +279,8 @@ Every `ZINDER_*` variable maps directly into the unified `ZinderConfig` schema (
 | `ZINDER_QUERY__RANGE_ADMISSION__MAX_SCHEDULING_DELAY_MS` | zinder-query | Optional | `query.range_admission.max_scheduling_delay_ms` | Scheduling delay in milliseconds that triggers refusal of new block-range calls. Must be greater than zero. Disabled when omitted. |
 | `ZINDER_QUERY__TRUST_PROXY_CLIENT_ADDRESS` | zinder-query | Optional | `query.trust_proxy_client_address` | Counts each WalletQuery request against the client connection that a reverse proxy names in the `x-zinder-client-address` header, instead of the proxy's own connection, when the receive limit picks which client to refuse. Set it only when clients reach the listener solely through a proxy that replaces the header. Defaults to false. |
 | `ZINDER_COMPAT__LISTEN_ADDR` | zinder-compat-lightwalletd | Optional | `compat.listen_addr` | Listen address for the lightwalletd-compatible gRPC endpoint. Defaults to `127.0.0.1:9067`. |
-| `ZINDER_COMPAT_GRPC_CLOSE_TIMEOUT_MS` | zinder-compat-lightwalletd | Optional | `compat_grpc_close_timeout_ms` | Time for the lightwalletd listener to send final statuses and close connections after the drain timeout, in milliseconds. Defaults to 2000. |
-| `ZINDER_COMPAT_GRPC_DRAIN_TIMEOUT_MS` | zinder-compat-lightwalletd | Optional | `compat_grpc_drain_timeout_ms` | Time for open lightwalletd gRPC calls to finish during shutdown, in milliseconds. Defaults to 10000. |
+| `ZINDER_COMPAT__GRPC_CLOSE_TIMEOUT_MS` | zinder-compat-lightwalletd | Optional | `compat.grpc_close_timeout_ms` | Time for the lightwalletd listener to send final statuses and close connections after the drain timeout, in milliseconds. Defaults to 2000. Must be greater than zero. |
+| `ZINDER_COMPAT__GRPC_DRAIN_TIMEOUT_MS` | zinder-compat-lightwalletd | Optional | `compat.grpc_drain_timeout_ms` | Time for open lightwalletd gRPC calls to finish during shutdown, in milliseconds. Defaults to 10000. Must be greater than zero. |
 | `ZINDER_COMPAT__GRPC_WEB` | zinder-compat-lightwalletd | Optional | `compat.grpc_web` | Whether the CompactTxStreamer listener accepts gRPC-Web over HTTP/1.1 and HTTP/2 for its own service and `grpc.health.v1.Health`. Defaults to `true`; set `false` to serve native HTTP/2 gRPC only. See [Browser access](#browser-access). |
 | `ZINDER_COMPAT__CORS_ORIGINS` | zinder-compat-lightwalletd | Optional | `compat.cors_origins` | Browser origins granted CORS access to gRPC-Web on the CompactTxStreamer listener. Use comma-separated HTTP or HTTPS origins in the environment, or an array in TOML, or `*` alone for every origin. Omit or set to `"none"` (or `[]` in TOML) to grant no origin (the default); empty environment values are rejected. See [Browser access](#browser-access). |
 | `ZINDER_COMPAT__RESPONSE_COMPRESSION` | zinder-compat-lightwalletd | Optional | `compat.response_compression` | Response encodings the lightwalletd-compatible listener may send to clients that accept them: `zstd`, `gzip`, or both. Use a comma-separated list in the environment, or an array in TOML. Omit or set to `"none"` (or `[]` in TOML) to send every response uncompressed (the default); empty environment values are rejected. Compression costs server CPU on every response. See [Response compression](#response-compression). |
@@ -574,8 +574,8 @@ open calls 10 seconds to finish by default. It then ends any remaining calls
 and gives connections up to 2 seconds to close.
 
 For a service with a 10-second shutdown budget, such as Cloud Run, set
-`ZINDER_COMPAT_GRPC_DRAIN_TIMEOUT_MS=6000` and
-`ZINDER_COMPAT_GRPC_CLOSE_TIMEOUT_MS=2000`. These settings leave 2 seconds
+`ZINDER_COMPAT__GRPC_DRAIN_TIMEOUT_MS=6000` and
+`ZINDER_COMPAT__GRPC_CLOSE_TIMEOUT_MS=2000`. These settings leave 2 seconds
 for the rest of process shutdown. See the [Cloud Run container runtime
 contract](https://docs.cloud.google.com/run/docs/container-contract#shutdown).
 

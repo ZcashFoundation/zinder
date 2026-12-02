@@ -2,7 +2,7 @@
 
 use std::{
     net::SocketAddr,
-    num::{NonZeroU8, NonZeroU32},
+    num::{NonZeroU8, NonZeroU32, NonZeroU64},
     path::{Component, Path, PathBuf},
     time::Duration,
 };
@@ -391,12 +391,6 @@ pub fn lightwalletd_config_toml(
             }),
         ingest_control,
         compat: build_compat_section(config),
-        compat_grpc_drain_timeout_ms: Some(zinder_runtime::duration_as_millis_u64(
-            config.grpc_drain_timeout,
-        )),
-        compat_grpc_close_timeout_ms: Some(zinder_runtime::duration_as_millis_u64(
-            config.grpc_close_timeout,
-        )),
         node: config
             .broadcaster
             .as_ref()
@@ -416,6 +410,12 @@ fn build_compat_section(config: &LightwalletdConfig) -> CompatSection {
         grpc_web: Some(config.grpc_web),
         cors_origins: config.cors_origins.clone(),
         response_compression: config.response_compression,
+        grpc_drain_timeout_ms: NonZeroU64::new(zinder_runtime::duration_as_millis_u64(
+            config.grpc_drain_timeout,
+        )),
+        grpc_close_timeout_ms: NonZeroU64::new(zinder_runtime::duration_as_millis_u64(
+            config.grpc_close_timeout,
+        )),
         reorg_window_blocks: Some(config.canonical_reorg_policy.reorg_window_blocks()),
         pair_convergence_attempts: Some(config.pair_convergence_attempts.get()),
         max_concurrent_block_range_streams: Some(config.max_concurrent_block_range_streams.get()),
@@ -627,14 +627,18 @@ pub fn resolve_lightwalletd_config_from_raw(
         grpc_web,
         cors_origins,
         response_compression: config.compat.response_compression,
-        grpc_drain_timeout: config.compat_grpc_drain_timeout_ms.map_or(
-            zinder_runtime::GRPC_SERVER_DRAIN_TIMEOUT,
-            Duration::from_millis,
-        ),
-        grpc_close_timeout: config.compat_grpc_close_timeout_ms.map_or(
-            zinder_runtime::GRPC_SERVER_CLOSE_TIMEOUT,
-            Duration::from_millis,
-        ),
+        grpc_drain_timeout: config
+            .compat
+            .grpc_drain_timeout_ms
+            .map_or(zinder_runtime::GRPC_SERVER_DRAIN_TIMEOUT, |timeout| {
+                Duration::from_millis(timeout.get())
+            }),
+        grpc_close_timeout: config
+            .compat
+            .grpc_close_timeout_ms
+            .map_or(zinder_runtime::GRPC_SERVER_CLOSE_TIMEOUT, |timeout| {
+                Duration::from_millis(timeout.get())
+            }),
         ops_listen_addr,
         observability: config.observability,
         allow_public_bind,
@@ -1091,8 +1095,8 @@ mod tests {
             ("ZINDER_NETWORK__NAME", "zcash-regtest"),
             ("ZINDER_NODE__JSON_RPC_ADDR", "http://127.0.0.1:18232"),
             ("ZINDER_INGEST_CONTROL__ADDR", "http://127.0.0.1:9081"),
-            ("ZINDER_COMPAT_GRPC_DRAIN_TIMEOUT_MS", "6000"),
-            ("ZINDER_COMPAT_GRPC_CLOSE_TIMEOUT_MS", "1000"),
+            ("ZINDER_COMPAT__GRPC_DRAIN_TIMEOUT_MS", "6000"),
+            ("ZINDER_COMPAT__GRPC_CLOSE_TIMEOUT_MS", "1000"),
         ]
         .map(|(key, setting)| (key.to_owned(), setting.to_owned()));
         let config =
@@ -1100,8 +1104,9 @@ mod tests {
         assert_eq!(config.grpc_drain_timeout, Duration::from_secs(6));
         assert_eq!(config.grpc_close_timeout, Duration::from_secs(1));
         let rendered = lightwalletd_config_toml(&config)?;
-        assert!(rendered.contains("compat_grpc_drain_timeout_ms = 6000"));
-        assert!(rendered.contains("compat_grpc_close_timeout_ms = 1000"));
+        let rendered: ZinderConfig = toml::from_str(&rendered)?;
+        assert_eq!(rendered.compat.grpc_drain_timeout_ms, NonZeroU64::new(6000));
+        assert_eq!(rendered.compat.grpc_close_timeout_ms, NonZeroU64::new(1000));
         Ok(())
     }
 

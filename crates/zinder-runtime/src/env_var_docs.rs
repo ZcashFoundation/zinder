@@ -1101,22 +1101,23 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
                       `127.0.0.1:9067`.",
     },
     EnvVarDoc {
-        name: "ZINDER_COMPAT_GRPC_CLOSE_TIMEOUT_MS",
-        toml_path: "compat_grpc_close_timeout_ms",
+        name: "ZINDER_COMPAT__GRPC_CLOSE_TIMEOUT_MS",
+        toml_path: "compat.grpc_close_timeout_ms",
         used_by: &["zinder-compat-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Time for the lightwalletd listener to send final statuses and close \
-                      connections after the drain timeout, in milliseconds. Defaults to 2000.",
+                      connections after the drain timeout, in milliseconds. Defaults to 2000. \
+                      Must be greater than zero.",
     },
     EnvVarDoc {
-        name: "ZINDER_COMPAT_GRPC_DRAIN_TIMEOUT_MS",
-        toml_path: "compat_grpc_drain_timeout_ms",
+        name: "ZINDER_COMPAT__GRPC_DRAIN_TIMEOUT_MS",
+        toml_path: "compat.grpc_drain_timeout_ms",
         used_by: &["zinder-compat-lightwalletd"],
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Time for open lightwalletd gRPC calls to finish during shutdown, in \
-                      milliseconds. Defaults to 10000.",
+                      milliseconds. Defaults to 10000. Must be greater than zero.",
     },
     EnvVarDoc {
         name: "ZINDER_COMPAT__GRPC_WEB",
@@ -2653,6 +2654,8 @@ mod tests {
             compat_specific,
             [
                 "ZINDER_COMPAT__LISTEN_ADDR",
+                "ZINDER_COMPAT__GRPC_CLOSE_TIMEOUT_MS",
+                "ZINDER_COMPAT__GRPC_DRAIN_TIMEOUT_MS",
                 "ZINDER_COMPAT__GRPC_WEB",
                 "ZINDER_COMPAT__CORS_ORIGINS",
                 "ZINDER_COMPAT__RESPONSE_COMPRESSION",

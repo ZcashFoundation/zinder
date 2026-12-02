@@ -1,6 +1,9 @@
 //! Role-specific configuration sections belonging to the unified [`crate::ZinderConfig`] schema.
 
-use std::{num::NonZeroU32, path::PathBuf};
+use std::{
+    num::{NonZeroU32, NonZeroU64},
+    path::PathBuf,
+};
 
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
@@ -512,6 +515,12 @@ pub struct CompatSection {
     /// Response encodings the listener may send (`"none"`, the default, sends identity).
     #[serde(default, skip_serializing_if = "ResponseCompression::is_disabled")]
     pub response_compression: ResponseCompression,
+    /// Milliseconds the listener allows open calls to drain during shutdown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grpc_drain_timeout_ms: Option<NonZeroU64>,
+    /// Milliseconds the listener allows connections to close after the drain timeout.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grpc_close_timeout_ms: Option<NonZeroU64>,
     /// Expected canonical store reorg window in blocks.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reorg_window_blocks: Option<u32>,
@@ -589,6 +598,8 @@ impl Default for CompatSection {
             grpc_web: None,
             cors_origins: CorsOrigins::default(),
             response_compression: ResponseCompression::default(),
+            grpc_drain_timeout_ms: None,
+            grpc_close_timeout_ms: None,
             reorg_window_blocks: None,
             pair_convergence_attempts: None,
             max_concurrent_block_range_streams: None,
@@ -620,6 +631,8 @@ impl CompatSection {
             && self.grpc_web.is_none()
             && self.cors_origins.is_empty()
             && self.response_compression.is_disabled()
+            && self.grpc_drain_timeout_ms.is_none()
+            && self.grpc_close_timeout_ms.is_none()
             && self.reorg_window_blocks.is_none()
             && self.pair_convergence_attempts.is_none()
             && self.max_concurrent_block_range_streams.is_none()
