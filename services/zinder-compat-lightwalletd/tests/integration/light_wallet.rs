@@ -611,14 +611,35 @@ async fn history_evidence_admission() -> Result<()> {
     // ended during those reads never call the node.
     tokio::task::spawn_blocking(|| ()).await?;
     assert!(fixture.node.requests_for("getrawtransaction")?.is_empty());
-    let first = fixture
-        .adapter
-        .get_taddress_txids(history_request(1, 1))
-        .await?;
-    let second = fixture
-        .adapter
-        .get_taddress_txids(history_request(1, 1))
-        .await?;
+    // Wait for the dropped streams' async tasks to release their admission slots
+    // after the blocking worker completes.
+    await_two_admitted_history_streams(&fixture).await
+}
+
+async fn await_two_admitted_history_streams(fixture: &Fixture) -> Result<()> {
+    let (first, second) = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let Ok(first) = fixture
+                .adapter
+                .get_taddress_txids(history_request(1, 1))
+                .await
+            else {
+                tokio::task::yield_now().await;
+                continue;
+            };
+            let Ok(second) = fixture
+                .adapter
+                .get_taddress_txids(history_request(1, 1))
+                .await
+            else {
+                drop(first);
+                tokio::task::yield_now().await;
+                continue;
+            };
+            break (first, second);
+        }
+    })
+    .await?;
     drop((first, second));
     Ok(())
 }
