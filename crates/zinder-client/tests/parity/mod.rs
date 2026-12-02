@@ -48,6 +48,7 @@ mod explorers;
 mod lightwalletd_adapter_shapes;
 mod lightwalletd_operators;
 mod zallet;
+mod zallet_chain_view;
 
 fn parity_chain_fixture(block_count: u32) -> ChainFixture {
     ChainFixture::new(Network::ZcashRegtest)

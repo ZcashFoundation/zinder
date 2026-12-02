@@ -95,6 +95,12 @@ impl IngestControlFixture {
         self.service.set_mempool_entries(entries);
     }
 
+    /// Replaces the events each new `MempoolEvents` stream replays, in order,
+    /// before it stays open without further events.
+    pub fn set_mempool_events(&self, events: &[wallet::MempoolEventEnvelope]) {
+        self.service.set_mempool_events(events);
+    }
+
     /// Controls a deterministic error returned by the mempool transaction RPC.
     pub fn set_mempool_transaction_error(&self, transaction_error: Option<Status>) {
         self.service
@@ -141,6 +147,7 @@ pub struct IngestControlFixtureService {
     health_stalled: Arc<AtomicBool>,
     snapshot_error: Arc<Mutex<Option<Status>>>,
     mempool_entries: Arc<Mutex<Vec<wallet::MempoolEntry>>>,
+    mempool_events: Arc<Mutex<Vec<wallet::MempoolEventEnvelope>>>,
     mempool_transaction_error: Arc<Mutex<Option<Status>>>,
     reorg_window_exceeded: Arc<Mutex<Option<ops::ReorgWindowExceededDetail>>>,
     upstream_not_ready: Arc<Mutex<Option<ops::UpstreamNotReadyDetail>>>,
@@ -157,6 +164,7 @@ impl IngestControlFixtureService {
             health_stalled: Arc::new(AtomicBool::new(false)),
             snapshot_error: Arc::new(Mutex::new(None)),
             mempool_entries: Arc::new(Mutex::new(Vec::new())),
+            mempool_events: Arc::new(Mutex::new(Vec::new())),
             mempool_transaction_error: Arc::new(Mutex::new(None)),
             reorg_window_exceeded: Arc::new(Mutex::new(None)),
             upstream_not_ready: Arc::new(Mutex::new(None)),
@@ -191,6 +199,12 @@ impl IngestControlFixtureService {
             .iter()
             .map(zinder_proto::wire::mempool_entry_message)
             .collect();
+    }
+
+    /// Replaces the events each new `MempoolEvents` stream replays, in order,
+    /// before it stays open without further events.
+    pub fn set_mempool_events(&self, events: &[wallet::MempoolEventEnvelope]) {
+        *self.mempool_events.lock() = events.to_vec();
     }
 
     /// Controls a deterministic error returned by the mempool transaction RPC.
@@ -329,7 +343,11 @@ impl IngestControl for IngestControlFixtureService {
         &self,
         _request: Request<wallet::MempoolEventsRequest>,
     ) -> Result<Response<Self::MempoolEventsStream>, Status> {
-        Ok(Response::new(Box::pin(tokio_stream::pending())))
+        let events = self.mempool_events.lock().clone();
+        Ok(Response::new(Box::pin(tokio_stream::StreamExt::chain(
+            tokio_stream::iter(events.into_iter().map(Ok)),
+            tokio_stream::pending(),
+        ))))
     }
 
     async fn chain_value_pools_at_tip(

@@ -2,8 +2,9 @@
 //!
 //! This fixture proves the public client shape used by the unshippable P1
 //! tracer. It deliberately excludes the selector, transaction, mempool,
-//! event, broadcast, transparent, and whole-sync behavior assigned to later
-//! slices. Real current-Zallet execution remains separate certification.
+//! event, broadcast, transparent, and whole-sync behavior; the sibling
+//! `zallet_chain_view` suite covers those call shapes. Real current-Zallet
+//! execution remains separate certification.
 
 use std::{num::NonZeroU32, sync::Arc};
 
