@@ -76,12 +76,30 @@ if info.supports(Capability::Broadcast) {
 }
 ```
 
+The transaction-bytes strings have typed variants. Check
+`Capability::TransactionBytes` (`wallet.read.transaction_bytes_v2`) on the
+`ServerInfo` you fetch for each request, and
+`Capability::TransactionBytesForProcessLifetime`
+(`wallet.read.transaction_bytes_v1`) when you check once at startup and cache
+the answer:
+
+```rust
+// Per request: re-read ServerInfo, because this one can change while the server runs.
+if info.supports(Capability::TransactionBytes) {
+    // `Transaction` carries raw bytes for this request.
+}
+
+// Startup preflight whose answer is cached for the process lifetime.
+if info.supports(Capability::TransactionBytesForProcessLifetime) {
+    // The store retains every transaction body.
+}
+```
+
 These wallet strings have no typed variant and arrive as
 `Capability::Unknown`: `wallet.read.block_header_by_selector_v1`,
-`wallet.read.compact_block_at_v2`, `wallet.read.latest_tree_state_checkpoint_v2`,
-`wallet.read.transaction_bytes_v1`, and `wallet.read.transaction_bytes_v2`.
-To check one, call `info.has("wallet.read.transaction_bytes_v2")` with the exact
-string.
+`wallet.read.compact_block_at_v2`, and
+`wallet.read.latest_tree_state_checkpoint_v2`. To check one, call
+`info.has("wallet.read.compact_block_at_v2")` with the exact string.
 
 `WalletServerInfo.node` is a different list. It holds the capabilities that
 the first verified broadcast node reported, and it stays empty until a node
