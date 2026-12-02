@@ -60,9 +60,11 @@ zinder-proto = { version = "0.37.1", path = "../zinder-proto", default-features 
 
 [dev-dependencies]
 eyre.workspace = true
+hex.workspace = true
 http-body.workspace = true
 rcgen.workspace = true
 secrecy.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "time"] }

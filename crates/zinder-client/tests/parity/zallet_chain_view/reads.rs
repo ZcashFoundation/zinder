@@ -7,15 +7,17 @@ use tokio_stream::StreamExt as _;
 use zinder_client::{
     BlockHeight, BlockHeightRange, BlockId, BlockSelector, BroadcastAccepted, Capability,
     CapabilityDescriptor as _, ChainIndex as _, EventStreamStart, MempoolEntry, MempoolEvent,
-    MempoolSnapshotRequest, Network, OwnedChainSnapshot, RawTransactionBytes, SubtreeRootIndex,
-    SubtreeRootRange, TransactionBroadcastOutcome, TransactionId, TransparentAddressTxIdsQuery,
-    TransparentOutPoint, TransparentOutpointSpendStatus, TxStatus,
+    MempoolSnapshotRequest, Network, OwnedChainSnapshot, RawTransactionBytes, ShieldedProtocol,
+    SubtreeRootIndex, SubtreeRootRange, TransactionBroadcastOutcome, TransactionId,
+    TransparentAddressTxIdsQuery, TransparentOutPoint, TransparentOutpointSpendStatus, TxStatus,
 };
 use zinder_core::{
-    CompactTransactionData, MempoolObservation, SubtreeRootHash, UnixTimestampMillis,
+    BlockHash, CompactTransactionData, MempoolObservation, SubtreeRootHash, TreeStateArtifact,
+    UnixTimestampMillis,
     wire::{encode_rpc_block_hash_hex, encode_rpc_transaction_id_hex},
 };
 use zinder_proto::{v1::wallet, wire::mempool_entry_message};
+use zinder_testkit::{FixtureBlock, completed_subtree_frontier};
 
 use super::{SUBTREE_ROOT_BYTES, ZalletChain, ZalletDeployment, block_at, full_block_page};
 
@@ -83,7 +85,44 @@ async fn a_pinned_view_serves_every_retained_block_tree_state_and_subtree_root()
         tree_state.block_hash,
         block_at(&chain.first_branch, chain.ironwood_height.value())?.hash
     );
+    assert_tree_state_frontiers(&tree_state)?;
     assert_subtree_roots(&view, chain).await
+}
+
+/// Zallet decodes the `z_gettreestate` JSON payload and reads each pool's
+/// `commitments.finalState`, so every pool must carry the frontier the
+/// fixture seeded at that height, and no other pool may appear.
+fn assert_tree_state_frontiers(tree_state: &TreeStateArtifact) -> eyre::Result<()> {
+    let payload: serde_json::Value = serde_json::from_slice(&tree_state.payload_bytes)
+        .map_err(|error| eyre!("the tree-state payload must be JSON: {error}"))?;
+    let pools = payload
+        .as_object()
+        .ok_or_else(|| eyre!("the tree-state payload must be a JSON object, got {payload}"))?;
+    let protocols = [
+        ShieldedProtocol::Sapling,
+        ShieldedProtocol::Orchard,
+        ShieldedProtocol::Ironwood,
+    ];
+    let mut served_pools = pools.keys().map(String::as_str).collect::<Vec<_>>();
+    served_pools.sort_unstable();
+    let mut expected_pools = protocols.map(ShieldedProtocol::rpc_pool_name);
+    expected_pools.sort_unstable();
+    assert_eq!(served_pools, expected_pools);
+    for protocol in protocols {
+        let final_state_hex = pools
+            .get(protocol.rpc_pool_name())
+            .and_then(|pool| pool.pointer("/commitments/finalState"))
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| eyre!("{protocol:?} has no commitments.finalState string"))?;
+        let final_state = hex::decode(final_state_hex)
+            .map_err(|error| eyre!("{protocol:?} finalState must be hex: {error}"))?;
+        assert_eq!(
+            final_state,
+            completed_subtree_frontier(protocol)?.final_state_bytes(),
+            "{protocol:?} finalState"
+        );
+    }
+    Ok(())
 }
 
 /// Zallet maps a `NotFound` block at or below its captured tip to "no
@@ -110,20 +149,27 @@ async fn assert_every_retained_height_is_served(
             .await
             .map_err(|error| eyre!("retained full block {height:?}: {error}"))?;
         assert_eq!(full_block.block_hash, fixture_block.hash);
-        // The writer links height 1 to the network's genesis block.
-        let parent_hash = if height == BlockHeight::new(1) {
-            Network::ZcashRegtest.genesis_hash()
-        } else {
-            fixture_block.parent_hash
-        };
-        assert_eq!(full_block.parent_hash, parent_hash);
+        assert_eq!(full_block.parent_hash, served_parent_hash(fixture_block));
         assert_eq!(full_block.raw_block_bytes, fixture_block.raw_block_bytes);
     }
     Ok(())
 }
 
+/// Parent hash the server reports for `fixture_block`: the writer links
+/// height 1 to the network's genesis block.
+fn served_parent_hash(fixture_block: &FixtureBlock) -> BlockHash {
+    if fixture_block.height == BlockHeight::new(1) {
+        Network::ZcashRegtest.genesis_hash()
+    } else {
+        fixture_block.parent_hash
+    }
+}
+
 /// Reads the whole chain the way Zallet streams blocks to its tip: one pinned
 /// full-block range per page.
+///
+/// Zallet's range sync consumes each streamed block's bytes and parent link,
+/// so both must match the fixture.
 async fn assert_paged_full_blocks_match(
     view: &OwnedChainSnapshot,
     chain: &ZalletChain,
@@ -141,18 +187,34 @@ async fn assert_paged_full_blocks_match(
             ))
             .await?;
         while let Some(block) = blocks.next().await {
-            let block = block?;
-            streamed.push(BlockId::new(block.height, block.block_hash));
+            streamed.push(block?);
         }
         page_start = page_end + 1;
     }
-    let expected = chain
+    let streamed_ids = streamed
+        .iter()
+        .map(|block| BlockId::new(block.height, block.block_hash))
+        .collect::<Vec<_>>();
+    let expected_ids = chain
         .first_branch
         .blocks()
         .iter()
         .map(|block| BlockId::new(block.height, block.hash))
         .collect::<Vec<_>>();
-    assert_eq!(streamed, expected);
+    assert_eq!(streamed_ids, expected_ids);
+    for (block, fixture_block) in streamed.iter().zip(chain.first_branch.blocks()) {
+        assert_eq!(
+            block.parent_hash,
+            served_parent_hash(fixture_block),
+            "streamed parent hash at {:?}",
+            block.height
+        );
+        assert_eq!(
+            block.raw_block_bytes, fixture_block.raw_block_bytes,
+            "streamed raw block bytes at {:?}",
+            block.height
+        );
+    }
     Ok(())
 }
 
