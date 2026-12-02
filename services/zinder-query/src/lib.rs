@@ -17,7 +17,7 @@ use tokio::sync::mpsc;
 use zinder_core::{
     BlockBlobArtifact, BlockHeader, BlockHeight, BlockHeightRange, BlockId, BlockSelector,
     ChainEpoch, ChainEpochId, ChainEpochPin, CompactBlockArtifact, CompactBlockNullifiers,
-    CompactPool, MAX_SUBTREE_ROOTS_PER_REQUEST, NetworkUpgradeActivations, RawTransactionBytes,
+    CompactPool, MAX_SUBTREE_ROOTS_PER_REQUEST, NetworkUpgradeActivationsAtEpoch, RawTransactionBytes,
     ShieldedProtocol, StandardFee, SubtreeRootArtifact, SubtreeRootIndex, SubtreeRootRange,
     TransactionBroadcastOutcome, TransactionId, TransparentAddressBalance,
     TransparentAddressTxIndexArtifact, TransparentLockHash, TransparentOutPoint,
@@ -203,8 +203,13 @@ pub trait WalletQueryApi: Send + Sync + 'static {
     }
 
     /// Returns the network-upgrade activation table the canonical writer
-    /// admitted with the current serving pair.
-    async fn network_upgrade_activations(&self) -> Result<NetworkUpgradeActivations, QueryError>;
+    /// admitted with the current serving pair, and that pair's chain epoch.
+    ///
+    /// Both are read from one serving pair, so the epoch is the one the table
+    /// was served with, even across a writer-admitted schedule revision.
+    async fn network_upgrade_activations(
+        &self,
+    ) -> Result<NetworkUpgradeActivationsAtEpoch, QueryError>;
 
     /// Reads the visible-tip block identity.
     async fn visible_tip_block(

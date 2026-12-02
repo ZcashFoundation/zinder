@@ -689,6 +689,7 @@ where
     ) -> Result<NetworkUpgradeActivations, Status> {
         self.network_upgrade_activations()
             .await
+            .map(|served| served.activations)
             .map_err(|error| status_from_query_error(&error))
     }
 
@@ -1055,7 +1056,8 @@ where
             .query_api
             .network_upgrade_activations()
             .await
-            .map_err(|error| status_from_query_error(&error))?;
+            .map_err(|error| status_from_query_error(&error))?
+            .activations;
         if crate::block_methods::schedules_post_quantum_transparent(&activations) {
             Ok(())
         } else {

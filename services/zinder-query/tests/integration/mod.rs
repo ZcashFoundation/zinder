@@ -4,6 +4,7 @@ mod compact_block_range;
 mod full_block_range;
 mod health;
 mod native_grpc;
+mod network_upgrade_activations;
 mod node_backed_capabilities;
 mod query_request_metrics;
 mod read_conformance;

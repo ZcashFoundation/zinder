@@ -4569,7 +4569,8 @@ mod tests {
             Some(1)
         );
         let query = WalletServingQuery::from_serving_pair_slot(slot.clone());
-        assert_eq!(query.network_upgrade_activations().await?, activations);
+        let served = query.network_upgrade_activations().await?;
+        assert_eq!(served.activations, activations);
 
         let mut entries = activations.activations().to_vec();
         entries.push(NetworkUpgradeActivation {
@@ -4592,7 +4593,9 @@ mod tests {
         assert_eq!(schedule.revision(), 2);
         assert_eq!(schedule.activations(), &extended);
         assert_eq!(pair.canonical_fence(), fence_before);
-        assert_eq!(query.network_upgrade_activations().await?, extended);
+        let served = query.network_upgrade_activations().await?;
+        assert_eq!(served.activations, extended);
+        assert_eq!(served.chain_epoch, pair.chain_epoch());
 
         cancel.cancel();
         server_task.await??;

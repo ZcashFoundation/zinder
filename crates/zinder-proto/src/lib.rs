@@ -26,7 +26,7 @@ pub use error_policy::{
 /// existing wire surface are revised in place. Consumers require the minimum
 /// revision they implement and may accept newer revisions when the server's
 /// advertised capabilities satisfy their requirements.
-pub const CONTRACT_REVISION: u32 = 19;
+pub const CONTRACT_REVISION: u32 = 20;
 
 /// Most heights one bounded `WalletQuery` range request may name.
 ///

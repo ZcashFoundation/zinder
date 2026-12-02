@@ -15,7 +15,7 @@ use zinder_core::{
     CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
     CanonicalHistoryBounds, ChainEpoch, ChainEpochId, ChainEpochPin, CompactBlockNullifiers,
     CompactPool, MAX_OUTPOINTS_PER_SPEND_STATUS_REQUEST, MinedTransaction,
-    MinedTransactionChainContext, NetworkUpgradeActivations, RawTransactionBytes, StandardFee,
+    MinedTransactionChainContext, NetworkUpgradeActivationsAtEpoch, RawTransactionBytes, StandardFee,
     TransactionId, TransparentAddressBalance, TransparentAddressTxIndexArtifact,
     TransparentLockHash, TransparentOutPoint, TransparentOutpointSpendStatus, TxStatus,
 };
@@ -1285,11 +1285,16 @@ where
             .and_then(EndpointVerifications::verified_capabilities)
     }
 
-    async fn network_upgrade_activations(&self) -> Result<NetworkUpgradeActivations, QueryError> {
-        let activations = self
-            .serving_pair_slot
-            .with_ephemeral(|pair| pair.network_upgrade_activations().clone());
-        serving_read::record("network_upgrade_activations", None, ready(Ok(activations))).await
+    async fn network_upgrade_activations(
+        &self,
+    ) -> Result<NetworkUpgradeActivationsAtEpoch, QueryError> {
+        let served =
+            self.serving_pair_slot
+                .with_ephemeral(|pair| NetworkUpgradeActivationsAtEpoch {
+                    chain_epoch: pair.chain_epoch(),
+                    activations: pair.network_upgrade_activations().clone(),
+                });
+        serving_read::record("network_upgrade_activations", None, ready(Ok(served))).await
     }
 
     async fn visible_tip_block(

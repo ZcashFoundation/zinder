@@ -3,6 +3,7 @@ mod node_set;
 mod nu7_activation_boundary;
 mod nu8_forwarded_address_reads;
 mod public_error_enums;
+mod recorded_upgrade_schedule;
 mod transparent_receiver;
 mod transport_invariants;
 mod zebra_indexer_block;

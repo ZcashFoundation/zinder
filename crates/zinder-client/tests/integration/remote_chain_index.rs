@@ -202,6 +202,7 @@ async fn remote_chain_index_returns_typed_network_upgrade_activations() -> eyre:
         Arc::new(RocksDbCanonicalReader::new(canonical_reader)?),
         Arc::new(RocksDbWalletReader::new(wallet_reader)),
     )?);
+    let served_epoch = serving_pair.chain_epoch();
     let serving_pair_slot = WalletServingPairSlot::new(serving_pair);
     let ingest_control_fixture = IngestControlFixture::spawn(Network::ZcashRegtest).await?;
     let admitted_ingest_control = AdmittedIngestControl::connect(
@@ -230,6 +231,9 @@ async fn remote_chain_index_returns_typed_network_upgrade_activations() -> eyre:
 
     assert_eq!(activations, expected);
     assert_eq!(erased_activations, expected);
+    let schedule = chain_index.network_upgrade_schedule().await?;
+    assert_eq!(schedule.activations, expected);
+    assert_eq!(schedule.chain_epoch, Some(served_epoch));
     let first = activations
         .activations()
         .first()
@@ -1411,6 +1415,7 @@ impl UnaryService<wallet::NetworkUpgradeActivationsRequest> for StubActivationsR
                     name: "Overwinter".to_owned(),
                     activation_height: 1,
                 }],
+                chain_view: None,
             }))
         })
     }
