@@ -93,7 +93,7 @@ pub enum ExplorerConfigError {
 
     /// Materialized-view or canonical secondary storage failed.
     #[error(transparent)]
-    Store(#[from] crate::MaterializedViewStoreError),
+    Store(#[from] zinder_materialized_views::MaterializedViewStoreError),
 
     /// Creating the `storage.secondary_path` directory failed.
     #[error("could not create explorer secondary directory {path:?}: {source}")]
@@ -107,7 +107,7 @@ pub enum ExplorerConfigError {
 
     /// Explorer materialized-view execution failed.
     #[error("explorer runtime failed: {0}")]
-    Runtime(#[from] crate::MaterializedViewError),
+    Runtime(#[from] zinder_materialized_views::MaterializedViewError),
 
     /// Supervised task or gRPC server supervision failed.
     #[error(transparent)]

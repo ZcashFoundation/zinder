@@ -15,6 +15,7 @@ use prost::Message as _;
 use tonic::{Request, Response, Status};
 use zinder_core::BlockHeight;
 use zinder_core::wire::encode_height_key_ascending;
+use zinder_materialized_views::MaterializedViewRead;
 use zinder_materialized_views::{BLOCK_SUMMARY_COLUMN_FAMILY, MaterializedViewStore};
 use zinder_proto::capabilities::EXPLORER_FEE_SUMMARY_V1;
 use zinder_proto::v1::explorer::{

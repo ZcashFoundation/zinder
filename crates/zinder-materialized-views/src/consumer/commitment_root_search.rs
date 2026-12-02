@@ -9,13 +9,16 @@
 use rust_rocksdb::WriteBatch;
 use zinder_core::wire::{
     HEIGHT_KEY_LEN, decode_height_key_descending, decode_internal_block_hash,
-    encode_height_key_ascending, encode_height_key_descending, encode_internal_block_hash,
+    encode_height_key_descending, encode_internal_block_hash,
 };
 use zinder_core::{
     BlockFinalNoteCommitmentRoots, BlockHash, BlockHeight, FinalNoteCommitmentRoot,
     ShieldedProtocol,
 };
 
+use crate::MaterializedViewRead;
+use crate::consumer::coverage_codec::{CoverageFault, HeightBackfillCoverage, HeightCoverageSpec};
+use crate::consumer::undo_index::{HeightUndoIndex, MissingUndoPolicy};
 use crate::consumer::{
     BlockCommitContext, BlockKeyedConsumer, MaterializedViewConsumerCtx,
     MaterializedViewConsumerError, MaterializedViewConsumerName, MaterializedViewConsumerSchema,
@@ -57,12 +60,24 @@ const BLOCK_HASH_LEN: usize = 32;
 const BLOCK_TIME_LEN: usize = 8;
 const ROOT_KEY_LEN: usize = ROOT_LEN + PROTOCOL_LEN + HEIGHT_KEY_LEN + BLOCK_HASH_LEN;
 const ROOT_PREFIX_LEN: usize = ROOT_LEN;
+const UNDO_INDEX: HeightUndoIndex<ROOT_KEY_LEN, ROOT_KEY_LEN, CommitmentRootSearchConsumerError> =
+    HeightUndoIndex {
+        primary_cf: COMMITMENT_ROOT_SEARCH_COLUMN_FAMILY,
+        index_cf: COMMITMENT_ROOT_SEARCH_INDEX_COLUMN_FAMILY,
+        missing: MissingUndoPolicy::AllowAbsent,
+        malformed: |height, bytes| CommitmentRootSearchConsumerError::IndexLength { height, bytes },
+        primary_key: |_height, root_key| *root_key,
+    };
 const HEIGHT_RANGE: std::ops::Range<usize> = ROOT_LEN..ROOT_LEN + HEIGHT_KEY_LEN;
 const PROTOCOL_OFFSET: usize = ROOT_LEN + HEIGHT_KEY_LEN;
 const BLOCK_HASH_RANGE: std::ops::Range<usize> =
     ROOT_LEN + HEIGHT_KEY_LEN + PROTOCOL_LEN..ROOT_KEY_LEN;
-const COVERAGE_KEY: &[u8] = b"canonical_backfill";
-const COVERAGE_VALUE_LEN: usize = HEIGHT_KEY_LEN * 2;
+const COVERAGE: HeightCoverageSpec = HeightCoverageSpec {
+    coverage_cf: COMMITMENT_ROOT_SEARCH_COVERAGE_COLUMN_FAMILY,
+    backfill_key: b"canonical_backfill",
+    tail_key: None,
+    store_error: coverage_store_error,
+};
 
 /// One reverse-index candidate before canonical-chain validation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -78,27 +93,7 @@ pub struct CommitmentRootIndexEntry {
 }
 
 /// Contiguous canonical history covered by an ingest-owned backfill.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CommitmentRootBackfillCoverage {
-    /// First root-bearing height included by the backfill.
-    pub complete_from_height: BlockHeight,
-    /// Last contiguous height included by the backfill.
-    pub complete_through_height: BlockHeight,
-}
-
-impl CommitmentRootBackfillCoverage {
-    /// Creates one non-empty contiguous coverage range.
-    #[must_use]
-    pub const fn new(
-        complete_from_height: BlockHeight,
-        complete_through_height: BlockHeight,
-    ) -> Self {
-        Self {
-            complete_from_height,
-            complete_through_height,
-        }
-    }
-}
+pub type CommitmentRootBackfillCoverage = HeightBackfillCoverage;
 
 /// Materializes and searches final note-commitment-tree roots.
 #[derive(Default)]
@@ -180,22 +175,9 @@ impl CommitmentRootSearchConsumer {
 
     /// Reads the contiguous historical range completed by backfill.
     pub fn backfill_coverage(
-        store: &MaterializedViewStore,
+        store: &impl MaterializedViewRead,
     ) -> Result<Option<CommitmentRootBackfillCoverage>, MaterializedViewStoreError> {
-        let snapshot = store.read_snapshot();
-        Self::backfill_coverage_snapshot(&snapshot)
-    }
-
-    /// Reads the contiguous historical backfill range from one read snapshot.
-    pub fn backfill_coverage_snapshot(
-        snapshot: &MaterializedViewStoreReadSnapshot<'_>,
-    ) -> Result<Option<CommitmentRootBackfillCoverage>, MaterializedViewStoreError> {
-        let Some(payload) =
-            snapshot.get_consumer(COMMITMENT_ROOT_SEARCH_COVERAGE_COLUMN_FAMILY, COVERAGE_KEY)?
-        else {
-            return Ok(None);
-        };
-        decode_coverage(&payload).map(Some)
+        COVERAGE.backfill(store)
     }
 
     /// Atomically applies an ordered historical batch and advances coverage.
@@ -217,10 +199,7 @@ impl CommitmentRootSearchConsumer {
         for block in blocks {
             self.apply_block(block, &mut ctx)?;
         }
-        let coverage_cf =
-            store.consumer_column_family(COMMITMENT_ROOT_SEARCH_COVERAGE_COLUMN_FAMILY)?;
-        ctx.batch
-            .put_cf(&coverage_cf, COVERAGE_KEY, encode_coverage(next_coverage));
+        COVERAGE.stage_backfill(store, ctx.batch, next_coverage)?;
         store.write_consumer_batch(COMMITMENT_ROOT_SEARCH_SCHEMA.name, ctx.batch)?;
         Ok(())
     }
@@ -239,9 +218,6 @@ impl BlockKeyedConsumer for CommitmentRootSearchConsumer {
         let root_cf = ctx
             .store
             .consumer_column_family(COMMITMENT_ROOT_SEARCH_COLUMN_FAMILY)?;
-        let index_cf = ctx
-            .store
-            .consumer_column_family(COMMITMENT_ROOT_SEARCH_INDEX_COLUMN_FAMILY)?;
         let mut index_payload = Vec::with_capacity(3 * ROOT_KEY_LEN);
         if let Some(roots) = block.final_note_commitment_roots {
             validate_block_roots(block, roots)?;
@@ -252,11 +228,7 @@ impl BlockKeyedConsumer for CommitmentRootSearchConsumer {
                 index_payload.extend_from_slice(&key);
             }
         }
-        ctx.batch.put_cf(
-            &index_cf,
-            encode_height_key_ascending(block.height),
-            index_payload,
-        );
+        UNDO_INDEX.stage(ctx, block.height, index_payload)?;
         Ok(())
     }
 
@@ -265,30 +237,7 @@ impl BlockKeyedConsumer for CommitmentRootSearchConsumer {
         height: BlockHeight,
         ctx: &mut MaterializedViewConsumerCtx<'_>,
     ) -> Result<(), MaterializedViewConsumerError> {
-        let index_key = encode_height_key_ascending(height);
-        let Some(index_payload) = ctx
-            .store
-            .get_consumer(COMMITMENT_ROOT_SEARCH_INDEX_COLUMN_FAMILY, &index_key)?
-        else {
-            return Ok(());
-        };
-        if index_payload.len() % ROOT_KEY_LEN != 0 {
-            return Err(Box::new(CommitmentRootSearchConsumerError::IndexLength {
-                height: height.value(),
-                bytes: index_payload.len(),
-            }));
-        }
-        let root_cf = ctx
-            .store
-            .consumer_column_family(COMMITMENT_ROOT_SEARCH_COLUMN_FAMILY)?;
-        let index_cf = ctx
-            .store
-            .consumer_column_family(COMMITMENT_ROOT_SEARCH_INDEX_COLUMN_FAMILY)?;
-        for key in index_payload.as_chunks::<ROOT_KEY_LEN>().0 {
-            ctx.batch.delete_cf(&root_cf, key);
-        }
-        ctx.batch.delete_cf(&index_cf, index_key);
-        Ok(())
+        UNDO_INDEX.revert(ctx, height)
     }
 }
 
@@ -360,34 +309,6 @@ fn decode_index_entry(
     })
 }
 
-fn encode_coverage(coverage: CommitmentRootBackfillCoverage) -> [u8; COVERAGE_VALUE_LEN] {
-    let mut payload = [0_u8; COVERAGE_VALUE_LEN];
-    payload[..HEIGHT_KEY_LEN]
-        .copy_from_slice(&encode_height_key_ascending(coverage.complete_from_height));
-    payload[HEIGHT_KEY_LEN..].copy_from_slice(&encode_height_key_ascending(
-        coverage.complete_through_height,
-    ));
-    payload
-}
-
-fn decode_coverage(
-    payload: &[u8],
-) -> Result<CommitmentRootBackfillCoverage, MaterializedViewStoreError> {
-    if payload.len() != COVERAGE_VALUE_LEN {
-        return Err(decode_error("commitment-root coverage length is invalid"));
-    }
-    let complete_from_height =
-        zinder_core::wire::decode_height_key_ascending(&payload[..HEIGHT_KEY_LEN])
-            .map_err(|error| decode_error(error.to_string()))?;
-    let complete_through_height =
-        zinder_core::wire::decode_height_key_ascending(&payload[HEIGHT_KEY_LEN..])
-            .map_err(|error| decode_error(error.to_string()))?;
-    Ok(CommitmentRootBackfillCoverage::new(
-        complete_from_height,
-        complete_through_height,
-    ))
-}
-
 fn validate_backfill_batch(
     store: &MaterializedViewStore,
     blocks: &[BlockCommitContext],
@@ -423,6 +344,18 @@ fn validate_backfill_batch(
         }
     }
     Ok(())
+}
+
+fn coverage_store_error(fault: CoverageFault) -> MaterializedViewStoreError {
+    decode_error(match fault {
+        CoverageFault::InvertedBackfill { .. } => "commitment-root coverage is inverted",
+        CoverageFault::MalformedBackfill { .. }
+        | CoverageFault::MalformedTail { .. }
+        | CoverageFault::InvertedTail { .. }
+        | CoverageFault::TailBoundaryConflict { .. }
+        | CoverageFault::EmptyBatch
+        | CoverageFault::Discontinuous => "commitment-root coverage length is invalid",
+    })
 }
 
 fn decode_error(reason: impl Into<String>) -> MaterializedViewStoreError {

@@ -25,6 +25,7 @@ use zinder_core::{
     },
 };
 use zinder_explorer::{ExplorerQueryGrpcAdapter, ExplorerServerInfoSettings};
+use zinder_materialized_views::MaterializedViewRead;
 use zinder_materialized_views::{
     BLOCK_SUMMARY_COLUMN_FAMILY, BLOCK_SUMMARY_CONSUMER_NAME, BlockSummaryConsumer,
     MaterializedViewReplayStop, MaterializedViewStore, MaterializedViewStoreOptions,

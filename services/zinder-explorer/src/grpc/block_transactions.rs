@@ -12,6 +12,7 @@ use zinder_core::{
     TransactionId, TransactionLocation, TransparentOutPoint,
     wire::{decode_rpc_block_hash_hex, encode_height_key_ascending, encode_rpc_transaction_id_hex},
 };
+use zinder_materialized_views::MaterializedViewRead;
 use zinder_materialized_views::{BLOCK_SUMMARY_COLUMN_FAMILY, MaterializedViewStore};
 use zinder_proto::capabilities::EXPLORER_BLOCK_TRANSACTIONS_V2;
 use zinder_proto::v1::{

@@ -14,6 +14,7 @@
 
 use zinder_core::wire::{UNIX_SECONDS_KEY_LEN, encode_unix_seconds};
 
+use crate::MaterializedViewRead;
 use crate::consumer::{
     MaterializedViewConsumerCtx, MaterializedViewConsumerError, MaterializedViewConsumerName,
     MaterializedViewConsumerSchema, MaterializedViewMempoolConsumer, MempoolConsumerEvent,

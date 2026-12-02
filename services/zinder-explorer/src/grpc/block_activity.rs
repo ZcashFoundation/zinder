@@ -9,18 +9,17 @@ use prost::Message as _;
 use time::OffsetDateTime;
 use tonic::{Request, Response, Status};
 use zinder_core::{BlockHeight, wire::encode_height_key_ascending};
+use zinder_materialized_views::MaterializedViewRead;
 use zinder_materialized_views::{BLOCK_SUMMARY_COLUMN_FAMILY, MaterializedViewStore};
 use zinder_proto::capabilities::EXPLORER_BLOCK_ACTIVITY_DISTRIBUTION_V1;
 use zinder_proto::v1::explorer::{
     BlockActivityBucket, BlockActivityDistributionRequest, BlockActivityDistributionResponse,
     BlockSummary, BlockSummaryRecord,
 };
-use zinder_proto::v1::wallet::{
-    self, VisibleTipBlockRequest, wallet_query_client::WalletQueryClient,
-};
+use zinder_proto::v1::wallet::wallet_query_client::WalletQueryClient;
 use zinder_runtime::AuthenticatedChannel;
 
-use super::chain_epoch::within_wallet_query_deadline;
+use super::chain_epoch::resolve_visible_tip;
 use super::error::ExplorerError;
 use super::freshness::{
     UpstreamObservationCache, attach_upstream_observation, view_freshness_through,
@@ -44,7 +43,7 @@ pub(crate) async fn query_block_activity_distribution(
 ) -> Result<Response<BlockActivityDistributionResponse>, Status> {
     let request = request.into_inner();
     let requested_block_count = validate_requested_range(request.start_height, request.end_height)?;
-    let (chain_epoch, _) = read_canonical_tip(wallet_client).await?;
+    let (chain_epoch, _) = resolve_visible_tip(wallet_client).await?;
     let fenced = view_freshness_through(
         materialized_view_store,
         EXPLORER_BLOCK_ACTIVITY_DISTRIBUTION_V1,
@@ -108,30 +107,6 @@ fn validate_requested_range(start_height: u32, end_height: u32) -> Result<u32, S
         .into());
     }
     Ok(u32::try_from(span).unwrap_or(MAX_BLOCK_ACTIVITY_DISTRIBUTION_BLOCKS))
-}
-
-async fn read_canonical_tip(
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
-) -> Result<(wallet::ChainEpoch, u32), Status> {
-    let latest = within_wallet_query_deadline(
-        "VisibleTipBlock",
-        wallet_client.visible_tip_block(Request::new(VisibleTipBlockRequest { at_epoch_id: None })),
-    )
-    .await??
-    .into_inner();
-    let chain_epoch = latest
-        .chain_view
-        .and_then(|chain_view| chain_view.chain_epoch)
-        .ok_or_else(|| {
-            ExplorerError::internal("VisibleTipBlockResponse.chain_view.chain_epoch missing")
-        })?;
-    let canonical_tip = latest
-        .visible_tip_block
-        .ok_or_else(|| {
-            ExplorerError::internal("VisibleTipBlockResponse.visible_tip_block missing")
-        })?
-        .height;
-    Ok((chain_epoch, canonical_tip))
 }
 
 #[derive(Clone, Copy, Default)]

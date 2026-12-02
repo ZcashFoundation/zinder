@@ -5,8 +5,9 @@ use std::{collections::BTreeSet, path::Path};
 use eyre::Result;
 use tempfile::TempDir;
 use zinder_materialized_views::{
-    MaterializedViewConsumerName, MaterializedViewConsumerSchema, MaterializedViewStore,
-    MaterializedViewStoreError, MaterializedViewStoreOptions, MaterializedViewStoreTable,
+    MaterializedViewConsumerName, MaterializedViewConsumerSchema, MaterializedViewRead,
+    MaterializedViewStore, MaterializedViewStoreError, MaterializedViewStoreOptions,
+    MaterializedViewStoreTable,
 };
 use zinder_store::RocksDbResourceBudget;
 

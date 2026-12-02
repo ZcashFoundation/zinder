@@ -27,6 +27,7 @@ use super::error::ExplorerError;
 use super::freshness::{
     UpstreamObservationCache, attach_upstream_observation, fenced_view_freshness,
 };
+use zinder_materialized_views::MaterializedViewRead;
 use zinder_materialized_views::{
     MaterializedViewStore, RECENT_TRANSACTIONS_COLUMN_FAMILY, RecentTransactionsConsumer,
     TransactionFeesConsumer,

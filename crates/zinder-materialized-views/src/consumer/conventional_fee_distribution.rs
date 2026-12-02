@@ -4,21 +4,21 @@
 //! ZIP-317 conventional fee from canonical transaction component counts,
 //! stores one contribution per block, and maintains exact UTC-day aggregates.
 
-use std::collections::{BTreeMap, BTreeSet};
-
-use rust_rocksdb::WriteBatch;
-use zinder_core::wire::{
-    decode_height_key_ascending, decode_internal_block_hash, encode_height_key_ascending,
-    encode_internal_block_hash,
-};
-use zinder_core::{BlockHash, BlockHeight};
+use zinder_core::BlockHeight;
 use zinder_proto::capabilities::EXPLORER_CONVENTIONAL_FEE_DISTRIBUTION_V1;
 
+use crate::consumer::coverage_codec::{
+    CoverageFault, TailFlag, TimedBackfillCoverage, TimedCoverageSpec, TimedTailCoverage,
+};
+use crate::consumer::rollup_kit::{
+    DayAggregation, FeeAggregateFault, FeeDistributionAggregate, RollupFault, UtcDayRollupEngine,
+    UtcDayRollupSpec, utc_day_start,
+};
 use crate::consumer::{
     BlockCommitContext, BlockKeyedConsumer, MaterializedViewConsumerCtx,
     MaterializedViewConsumerError, MaterializedViewConsumerName, MaterializedViewConsumerSchema,
 };
-use crate::{MaterializedViewStore, MaterializedViewStoreError};
+use crate::{MaterializedViewRead, MaterializedViewStore, MaterializedViewStoreError};
 
 /// Per-block ZIP-317 conventional-fee contributions ordered by block time.
 pub const CONVENTIONAL_FEE_DISTRIBUTION_COLUMN_FAMILY: &str = "conventional_fee_distribution";
@@ -56,20 +56,6 @@ pub const CONVENTIONAL_FEE_DISTRIBUTION_SCHEMA: MaterializedViewConsumerSchema =
 pub const CONVENTIONAL_FEE_DISTRIBUTION_CAPABILITIES: &[&str] =
     &[EXPLORER_CONVENTIONAL_FEE_DISTRIBUTION_V1];
 
-const SECONDS_PER_DAY: i64 = 86_400;
-const TIME_KEY_LEN: usize = 8;
-const HEIGHT_KEY_LEN: usize = 4;
-const BLOCK_HASH_LEN: usize = 32;
-const CONTRIBUTION_KEY_LEN: usize = TIME_KEY_LEN + HEIGHT_KEY_LEN + BLOCK_HASH_LEN;
-const VALUE_VERSION: u8 = 1;
-const VALUE_HEADER_LEN: usize = 1 + TIME_KEY_LEN + size_of::<u64>() + size_of::<u32>();
-const FREQUENCY_LEN: usize = 2 * size_of::<u64>();
-const COVERAGE_VALUE_LEN: usize = 2 * HEIGHT_KEY_LEN + 2 * TIME_KEY_LEN;
-const TAIL_COVERAGE_VALUE_LEN: usize = HEIGHT_KEY_LEN + 1 + HEIGHT_KEY_LEN + TIME_KEY_LEN;
-const COVERAGE_KEY: &[u8] = b"canonical_backfill";
-const TAIL_COVERAGE_KEY: &[u8] = b"seeded_live_tail";
-type RawConsumerEntry = (Vec<u8>, Vec<u8>);
-
 /// One exact ZIP-317 conventional-fee frequency.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ConventionalFeeFrequency {
@@ -90,83 +76,21 @@ pub struct ConventionalFeeDistributionDay {
     pub unavailable_transaction_count: u64,
 }
 
-impl ConventionalFeeDistributionDay {
-    fn empty(day_start_unix_seconds: i64) -> Self {
+impl From<FeeDistributionAggregate> for ConventionalFeeDistributionDay {
+    fn from(aggregate: FeeDistributionAggregate) -> Self {
         Self {
-            day_start_unix_seconds,
-            ..Self::default()
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.frequencies.is_empty() && self.unavailable_transaction_count == 0
-    }
-
-    fn checked_add_assign(
-        &mut self,
-        other: &Self,
-    ) -> Result<(), ConventionalFeeDistributionConsumerError> {
-        self.require_same_day(other)?;
-        let mut merged = BTreeMap::<u64, u64>::new();
-        for frequency in self.frequencies.iter().chain(&other.frequencies) {
-            let count = merged
-                .entry(frequency.zip317_conventional_fee_zat)
-                .or_default();
-            *count = count
-                .checked_add(frequency.transaction_count)
-                .ok_or(ConventionalFeeDistributionConsumerError::CounterOverflow)?;
-        }
-        self.frequencies = frequencies_from_map(merged);
-        self.unavailable_transaction_count = self
-            .unavailable_transaction_count
-            .checked_add(other.unavailable_transaction_count)
-            .ok_or(ConventionalFeeDistributionConsumerError::CounterOverflow)?;
-        Ok(())
-    }
-
-    fn checked_sub_assign(
-        &mut self,
-        other: &Self,
-    ) -> Result<(), ConventionalFeeDistributionConsumerError> {
-        self.require_same_day(other)?;
-        let mut remaining: BTreeMap<u64, u64> = self
-            .frequencies
-            .iter()
-            .map(|frequency| {
-                (
-                    frequency.zip317_conventional_fee_zat,
-                    frequency.transaction_count,
+            day_start_unix_seconds: aggregate.day_start_unix_seconds,
+            frequencies: aggregate
+                .frequencies
+                .into_iter()
+                .map(
+                    |(zip317_conventional_fee_zat, transaction_count)| ConventionalFeeFrequency {
+                        zip317_conventional_fee_zat,
+                        transaction_count,
+                    },
                 )
-            })
-            .collect();
-        for frequency in &other.frequencies {
-            let count = remaining
-                .get_mut(&frequency.zip317_conventional_fee_zat)
-                .ok_or(ConventionalFeeDistributionConsumerError::CounterUnderflow)?;
-            *count = count
-                .checked_sub(frequency.transaction_count)
-                .ok_or(ConventionalFeeDistributionConsumerError::CounterUnderflow)?;
-        }
-        remaining.retain(|_, count| *count > 0);
-        self.frequencies = frequencies_from_map(remaining);
-        self.unavailable_transaction_count = self
-            .unavailable_transaction_count
-            .checked_sub(other.unavailable_transaction_count)
-            .ok_or(ConventionalFeeDistributionConsumerError::CounterUnderflow)?;
-        Ok(())
-    }
-
-    fn require_same_day(
-        &self,
-        other: &Self,
-    ) -> Result<(), ConventionalFeeDistributionConsumerError> {
-        if self.day_start_unix_seconds == other.day_start_unix_seconds {
-            Ok(())
-        } else {
-            Err(ConventionalFeeDistributionConsumerError::DayMismatch {
-                expected: self.day_start_unix_seconds,
-                actual: other.day_start_unix_seconds,
-            })
+                .collect(),
+            unavailable_transaction_count: aggregate.unavailable_transaction_count,
         }
     }
 }
@@ -179,76 +103,69 @@ pub struct ConventionalFeeDistribution {
 }
 
 /// Contiguous canonical history materialized by backfill and tailing.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ConventionalFeeDistributionBackfillCoverage {
-    /// First height in the contiguous materialized range.
-    pub complete_from_height: BlockHeight,
-    /// Last height in the contiguous materialized range.
-    pub complete_through_height: BlockHeight,
-    /// Block time at the first height.
-    pub complete_from_time_unix_seconds: i64,
-    /// Block time at the last height.
-    pub complete_through_time_unix_seconds: i64,
-}
-
-impl ConventionalFeeDistributionBackfillCoverage {
-    /// Creates a contiguous coverage record.
-    #[must_use]
-    pub const fn new(
-        complete_from_height: BlockHeight,
-        complete_through_height: BlockHeight,
-        complete_from_time_unix_seconds: i64,
-        complete_through_time_unix_seconds: i64,
-    ) -> Self {
-        Self {
-            complete_from_height,
-            complete_through_height,
-            complete_from_time_unix_seconds,
-            complete_through_time_unix_seconds,
-        }
-    }
-}
+pub type ConventionalFeeDistributionBackfillCoverage = TimedBackfillCoverage;
 
 /// Durable live-tail interval established when ingest seeds this consumer.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ConventionalFeeDistributionTailCoverage {
-    /// First height owned by the seeded live tail.
-    pub boundary_height: BlockHeight,
-    /// Last contiguous tail height, absent before the first block.
-    pub complete_through_height: Option<BlockHeight>,
-    /// Block time at the complete-through height.
-    pub complete_through_time_unix_seconds: Option<i64>,
-}
+pub type ConventionalFeeDistributionTailCoverage = TimedTailCoverage;
 
-impl ConventionalFeeDistributionTailCoverage {
-    /// Creates a tail boundary with no materialized blocks.
-    #[must_use]
-    pub const fn from_boundary(boundary_height: BlockHeight) -> Self {
-        Self {
-            boundary_height,
-            complete_through_height: None,
-            complete_through_time_unix_seconds: None,
-        }
+struct ConventionalFeeRollup;
+
+impl UtcDayRollupSpec for ConventionalFeeRollup {
+    type Day = FeeDistributionAggregate;
+    type Encoded = Vec<u8>;
+    type Error = ConventionalFeeDistributionConsumerError;
+
+    const NAME: MaterializedViewConsumerName = CONVENTIONAL_FEE_DISTRIBUTION_CONSUMER_NAME;
+    const CONTRIBUTION_CF: &'static str = CONVENTIONAL_FEE_DISTRIBUTION_COLUMN_FAMILY;
+    const INDEX_CF: &'static str = CONVENTIONAL_FEE_DISTRIBUTION_INDEX_COLUMN_FAMILY;
+    const DAY_CF: &'static str = CONVENTIONAL_FEE_DISTRIBUTION_DAY_COLUMN_FAMILY;
+    const COVERAGE: TimedCoverageSpec = TimedCoverageSpec {
+        coverage_cf: CONVENTIONAL_FEE_DISTRIBUTION_COVERAGE_COLUMN_FAMILY,
+        backfill_key: b"canonical_backfill",
+        tail_key: b"seeded_live_tail",
+        tail_flag: TailFlag::AfterBoundary,
+        store_error: coverage_store_error,
+    };
+    const BACKFILL_MAY_PREPEND: bool = false;
+    const AGGREGATION: DayAggregation<Self::Day, Self::Error> = DayAggregation::Incremental {
+        subtract: |aggregate, day| Ok(aggregate.checked_sub_assign(day)?),
+    };
+
+    fn contribution(block: &BlockCommitContext) -> Result<Self::Day, Self::Error> {
+        contribution_for_block(block)
+    }
+
+    fn day_start(day: &Self::Day) -> i64 {
+        day.day_start_unix_seconds
+    }
+
+    fn empty_day(day_start: i64) -> Self::Day {
+        FeeDistributionAggregate::empty(day_start)
+    }
+
+    fn is_empty(day: &Self::Day) -> bool {
+        day.is_empty()
+    }
+
+    fn add(aggregate: &mut Self::Day, day: &Self::Day) -> Result<(), Self::Error> {
+        Ok(aggregate.checked_add_assign(day)?)
+    }
+
+    fn encode(day: &Self::Day) -> Result<Self::Encoded, Self::Error> {
+        Ok(day.encode()?)
+    }
+
+    fn decode(payload: &[u8]) -> Result<Self::Day, Self::Error> {
+        Ok(FeeDistributionAggregate::decode(payload)?)
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct BlockContribution {
-    block_hash: BlockHash,
-    day: ConventionalFeeDistributionDay,
-}
-
-#[derive(Clone, Debug)]
-enum DayDelta {
-    Add(ConventionalFeeDistributionDay),
-    Subtract(ConventionalFeeDistributionDay),
-}
+type Rollup = UtcDayRollupEngine<ConventionalFeeRollup>;
 
 /// Materializes conventional-fee contributions and exact day frequencies.
 #[derive(Default)]
 pub struct ConventionalFeeDistributionConsumer {
-    pending_height_keys: BTreeMap<BlockHeight, Option<[u8; CONTRIBUTION_KEY_LEN]>>,
-    pending_day_deltas: Vec<DayDelta>,
+    rollup: Rollup,
 }
 
 impl ConventionalFeeDistributionConsumer {
@@ -256,159 +173,47 @@ impl ConventionalFeeDistributionConsumer {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            pending_height_keys: BTreeMap::new(),
-            pending_day_deltas: Vec::new(),
+            rollup: Rollup::new(),
         }
     }
 
     /// Queries exact frequencies for the half-open block-time range `[start, end)`.
     pub fn distribution_in_time_range(
-        store: &MaterializedViewStore,
+        store: &impl MaterializedViewRead,
         start_time_unix_seconds: i64,
         end_time_unix_seconds: i64,
     ) -> Result<ConventionalFeeDistribution, ConventionalFeeDistributionConsumerError> {
-        if start_time_unix_seconds >= end_time_unix_seconds {
-            return Err(ConventionalFeeDistributionConsumerError::InvalidTimeRange {
-                start: start_time_unix_seconds,
-                end: end_time_unix_seconds,
-            });
-        }
-        let start_day = utc_day_start(start_time_unix_seconds);
-        let last_time = end_time_unix_seconds
-            .checked_sub(1)
-            .ok_or(ConventionalFeeDistributionConsumerError::TimeOverflow)?;
-        let last_day = utc_day_start(last_time);
-        let mut days = BTreeMap::<i64, ConventionalFeeDistributionDay>::new();
-
-        if start_day == last_day {
-            add_contributions_in_range(
-                store,
-                start_time_unix_seconds,
-                end_time_unix_seconds,
-                &mut days,
-            )?;
-        } else {
-            let first_day_end = start_day
-                .checked_add(SECONDS_PER_DAY)
-                .ok_or(ConventionalFeeDistributionConsumerError::TimeOverflow)?;
-            if start_time_unix_seconds == start_day {
-                add_stored_day(store, start_day, &mut days)?;
-            } else {
-                add_contributions_in_range(
-                    store,
-                    start_time_unix_seconds,
-                    first_day_end,
-                    &mut days,
-                )?;
-            }
-            let middle_start = first_day_end;
-            if middle_start < last_day {
-                add_stored_days_in_range(store, middle_start, last_day, &mut days)?;
-            }
-            let last_day_end = last_day
-                .checked_add(SECONDS_PER_DAY)
-                .ok_or(ConventionalFeeDistributionConsumerError::TimeOverflow)?;
-            if end_time_unix_seconds == last_day_end {
-                add_stored_day(store, last_day, &mut days)?;
-            } else {
-                add_contributions_in_range(store, last_day, end_time_unix_seconds, &mut days)?;
-            }
-        }
+        let days =
+            Rollup::days_in_time_range(store, start_time_unix_seconds, end_time_unix_seconds)?;
         Ok(ConventionalFeeDistribution {
-            days: days.into_values().collect(),
+            days: days
+                .into_iter()
+                .map(ConventionalFeeDistributionDay::from)
+                .collect(),
         })
     }
 
     /// Reads contiguous historical coverage, if backfill has started.
     pub fn backfill_coverage(
-        store: &MaterializedViewStore,
+        store: &impl MaterializedViewRead,
     ) -> Result<Option<ConventionalFeeDistributionBackfillCoverage>, MaterializedViewStoreError>
     {
-        let Some(payload) = store.get_consumer(
-            CONVENTIONAL_FEE_DISTRIBUTION_COVERAGE_COLUMN_FAMILY,
-            COVERAGE_KEY,
-        )?
-        else {
-            return Ok(None);
-        };
-        decode_coverage(&payload)
-            .map(Some)
-            .map_err(|error| store_decode_error(&error))
+        Rollup::backfill_coverage(store)
     }
 
     /// Reads the durable live-tail boundary and contiguous tail tip.
     pub fn tail_coverage(
-        store: &MaterializedViewStore,
+        store: &impl MaterializedViewRead,
     ) -> Result<Option<ConventionalFeeDistributionTailCoverage>, MaterializedViewStoreError> {
-        let Some(payload) = store.get_consumer(
-            CONVENTIONAL_FEE_DISTRIBUTION_COVERAGE_COLUMN_FAMILY,
-            TAIL_COVERAGE_KEY,
-        )?
-        else {
-            return Ok(None);
-        };
-        decode_tail_coverage(&payload)
-            .map(Some)
-            .map_err(|error| store_decode_error(&error))
+        Rollup::tail_coverage(store)
     }
 
     /// Reads complete coverage, joining historical and live-tail intervals.
     pub fn coverage(
-        store: &MaterializedViewStore,
+        store: &impl MaterializedViewRead,
     ) -> Result<Option<ConventionalFeeDistributionBackfillCoverage>, MaterializedViewStoreError>
     {
-        let Some(mut coverage) = Self::backfill_coverage(store)? else {
-            return Self::tail_interval_coverage(store);
-        };
-        let Some(tail) = Self::tail_coverage(store)? else {
-            return Ok(Some(coverage));
-        };
-        let Some(tail_height) = tail.complete_through_height else {
-            return Ok(Some(coverage));
-        };
-        let joins = coverage.complete_through_height >= tail.boundary_height
-            || coverage.complete_through_height.next() == Some(tail.boundary_height);
-        if joins && tail_height > coverage.complete_through_height {
-            coverage.complete_through_height = tail_height;
-            coverage.complete_through_time_unix_seconds = tail
-                .complete_through_time_unix_seconds
-                .ok_or_else(|| {
-                store_decode_error(&ConventionalFeeDistributionConsumerError::MalformedTailCoverage)
-            })?;
-        }
-        Ok(Some(coverage))
-    }
-
-    /// Synthesizes coverage from the live tail when no backfill has run.
-    fn tail_interval_coverage(
-        store: &MaterializedViewStore,
-    ) -> Result<Option<ConventionalFeeDistributionBackfillCoverage>, MaterializedViewStoreError>
-    {
-        let Some(tail) = Self::tail_coverage(store)? else {
-            return Ok(None);
-        };
-        let Some(through_height) = tail.complete_through_height else {
-            return Ok(None);
-        };
-        let through_time = tail.complete_through_time_unix_seconds.ok_or_else(|| {
-            store_decode_error(&ConventionalFeeDistributionConsumerError::MalformedTailCoverage)
-        })?;
-        let (from_time, _) =
-            height_contribution_after_batch(store, &BTreeMap::new(), tail.boundary_height)
-                .map_err(|error| store_decode_error(&error))?
-                .ok_or_else(|| {
-                    store_decode_error(
-                        &ConventionalFeeDistributionConsumerError::MissingIndexedContribution {
-                            height: tail.boundary_height.value(),
-                        },
-                    )
-                })?;
-        Ok(Some(ConventionalFeeDistributionBackfillCoverage::new(
-            tail.boundary_height,
-            through_height,
-            from_time,
-            through_time,
-        )))
+        Rollup::coverage(store)
     }
 
     /// Initializes the first height owned by a seeded live tail.
@@ -416,23 +221,7 @@ impl ConventionalFeeDistributionConsumer {
         store: &MaterializedViewStore,
         boundary_height: BlockHeight,
     ) -> Result<(), ConventionalFeeDistributionConsumerError> {
-        let requested = ConventionalFeeDistributionTailCoverage::from_boundary(boundary_height);
-        match Self::tail_coverage(store)? {
-            None => store.put_consumer(
-                CONVENTIONAL_FEE_DISTRIBUTION_COVERAGE_COLUMN_FAMILY,
-                TAIL_COVERAGE_KEY,
-                &encode_tail_coverage(requested),
-            )?,
-            Some(existing) if existing == requested => {}
-            Some(_) => {
-                return Err(
-                    ConventionalFeeDistributionConsumerError::TailBoundaryConflict {
-                        boundary_height: boundary_height.value(),
-                    },
-                );
-            }
-        }
-        Ok(())
+        Rollup::initialize_tail_boundary(store, boundary_height)
     }
 
     /// Widens an existing startup tail to an earlier canonical boundary.
@@ -440,21 +229,7 @@ impl ConventionalFeeDistributionConsumer {
         store: &MaterializedViewStore,
         boundary_height: BlockHeight,
     ) -> Result<bool, ConventionalFeeDistributionConsumerError> {
-        let Some(existing) = Self::tail_coverage(store)? else {
-            Self::initialize_tail_boundary(store, boundary_height)?;
-            return Ok(true);
-        };
-        if boundary_height >= existing.boundary_height {
-            return Ok(false);
-        }
-        store.put_consumer(
-            CONVENTIONAL_FEE_DISTRIBUTION_COVERAGE_COLUMN_FAMILY,
-            TAIL_COVERAGE_KEY,
-            &encode_tail_coverage(ConventionalFeeDistributionTailCoverage::from_boundary(
-                boundary_height,
-            )),
-        )?;
-        Ok(true)
+        Rollup::widen_tail_boundary_for_startup(store, boundary_height)
     }
 
     /// Atomically writes an ordered historical block batch and coverage.
@@ -464,23 +239,8 @@ impl ConventionalFeeDistributionConsumer {
         blocks: &[BlockCommitContext],
         next_coverage: ConventionalFeeDistributionBackfillCoverage,
     ) -> Result<(), MaterializedViewConsumerError> {
-        validate_backfill_batch(store, blocks, next_coverage)?;
-        let mut batch = WriteBatch::default();
-        let mut ctx = MaterializedViewConsumerCtx {
-            store,
-            batch: &mut batch,
-        };
-        self.begin_batch(&mut ctx)?;
-        for block in blocks {
-            self.apply_block(block, &mut ctx)?;
-        }
-        self.finish_batch(&mut ctx)?;
-        let coverage_cf =
-            store.consumer_column_family(CONVENTIONAL_FEE_DISTRIBUTION_COVERAGE_COLUMN_FAMILY)?;
-        ctx.batch
-            .put_cf(&coverage_cf, COVERAGE_KEY, encode_coverage(next_coverage));
-        store.write_consumer_batch(CONVENTIONAL_FEE_DISTRIBUTION_SCHEMA.name, ctx.batch)?;
-        Ok(())
+        self.rollup
+            .write_backfill_batch(store, blocks, next_coverage)
     }
 
     /// Atomically seeds canonical blocks at a newly joined live-tail boundary.
@@ -489,112 +249,7 @@ impl ConventionalFeeDistributionConsumer {
         store: &MaterializedViewStore,
         blocks: &[BlockCommitContext],
     ) -> Result<(), MaterializedViewConsumerError> {
-        validate_tail_seed_batch(store, blocks)?;
-        let mut batch = WriteBatch::default();
-        let mut ctx = MaterializedViewConsumerCtx {
-            store,
-            batch: &mut batch,
-        };
-        self.begin_batch(&mut ctx)?;
-        for block in blocks {
-            self.apply_block(block, &mut ctx)?;
-        }
-        self.finish_batch(&mut ctx)?;
-        store.write_consumer_batch(CONVENTIONAL_FEE_DISTRIBUTION_SCHEMA.name, ctx.batch)?;
-        Ok(())
-    }
-
-    fn stage_day_aggregates(
-        &self,
-        ctx: &mut MaterializedViewConsumerCtx<'_>,
-    ) -> Result<(), MaterializedViewConsumerError> {
-        let affected_days: BTreeSet<i64> = self
-            .pending_day_deltas
-            .iter()
-            .map(|delta| match delta {
-                DayDelta::Add(day) | DayDelta::Subtract(day) => day.day_start_unix_seconds,
-            })
-            .collect();
-        let day_cf = ctx
-            .store
-            .consumer_column_family(CONVENTIONAL_FEE_DISTRIBUTION_DAY_COLUMN_FAMILY)?;
-        for day_start in affected_days {
-            let mut aggregate = read_day(ctx.store, day_start)?
-                .unwrap_or_else(|| ConventionalFeeDistributionDay::empty(day_start));
-            for delta in &self.pending_day_deltas {
-                match delta {
-                    DayDelta::Add(day) if day.day_start_unix_seconds == day_start => {
-                        aggregate.checked_add_assign(day)?;
-                    }
-                    DayDelta::Subtract(day) if day.day_start_unix_seconds == day_start => {
-                        aggregate.checked_sub_assign(day)?;
-                    }
-                    DayDelta::Add(_) | DayDelta::Subtract(_) => {}
-                }
-            }
-            let key = encode_time_key(day_start);
-            if aggregate.is_empty() {
-                ctx.batch.delete_cf(&day_cf, key);
-            } else {
-                ctx.batch
-                    .put_cf(&day_cf, key, encode_distribution_value(&aggregate)?);
-            }
-        }
-        Ok(())
-    }
-
-    fn stage_tail_coverage(
-        &self,
-        ctx: &mut MaterializedViewConsumerCtx<'_>,
-    ) -> Result<(), MaterializedViewConsumerError> {
-        let mut tail = if let Some(tail) = Self::tail_coverage(ctx.store)? {
-            tail
-        } else {
-            let Some(boundary_height) = self
-                .pending_height_keys
-                .iter()
-                .find_map(|(height, key)| key.map(|_| *height))
-            else {
-                return Ok(());
-            };
-            ConventionalFeeDistributionTailCoverage::from_boundary(boundary_height)
-        };
-        while let Some(through) = tail.complete_through_height {
-            if height_contribution_after_batch(ctx.store, &self.pending_height_keys, through)?
-                .is_some()
-            {
-                break;
-            }
-            if through <= tail.boundary_height {
-                tail.complete_through_height = None;
-                tail.complete_through_time_unix_seconds = None;
-                break;
-            }
-            let previous = BlockHeight::new(through.value() - 1);
-            tail.complete_through_height = Some(previous);
-            tail.complete_through_time_unix_seconds =
-                height_contribution_after_batch(ctx.store, &self.pending_height_keys, previous)?
-                    .map(|(time, _)| time);
-        }
-        loop {
-            let candidate = tail
-                .complete_through_height
-                .map_or(Some(tail.boundary_height), BlockHeight::next);
-            let Some(candidate) = candidate else { break };
-            let Some((time, _)) =
-                height_contribution_after_batch(ctx.store, &self.pending_height_keys, candidate)?
-            else {
-                break;
-            };
-            tail.complete_through_height = Some(candidate);
-            tail.complete_through_time_unix_seconds = Some(time);
-        }
-        let coverage_cf = ctx
-            .store
-            .consumer_column_family(CONVENTIONAL_FEE_DISTRIBUTION_COVERAGE_COLUMN_FAMILY)?;
-        ctx.batch
-            .put_cf(&coverage_cf, TAIL_COVERAGE_KEY, encode_tail_coverage(tail));
-        Ok(())
+        self.rollup.write_tail_seed_batch(store, blocks)
     }
 }
 
@@ -607,8 +262,7 @@ impl BlockKeyedConsumer for ConventionalFeeDistributionConsumer {
         &mut self,
         _ctx: &mut MaterializedViewConsumerCtx<'_>,
     ) -> Result<(), MaterializedViewConsumerError> {
-        self.pending_height_keys.clear();
-        self.pending_day_deltas.clear();
+        self.rollup.begin_batch();
         Ok(())
     }
 
@@ -617,42 +271,7 @@ impl BlockKeyedConsumer for ConventionalFeeDistributionConsumer {
         block: &BlockCommitContext,
         ctx: &mut MaterializedViewConsumerCtx<'_>,
     ) -> Result<(), MaterializedViewConsumerError> {
-        let contribution = contribution_for_block(block)?;
-        let key = encode_contribution_key(
-            block.block_time_unix_seconds,
-            block.height,
-            block.block_hash,
-        );
-        let is_new = match self.pending_height_keys.get(&block.height) {
-            None => validate_apply_state(ctx.store, block.height, key, &contribution)?,
-            Some(None) => true,
-            Some(Some(_)) => {
-                return Err(Box::new(
-                    ConventionalFeeDistributionConsumerError::DuplicateBatchHeight {
-                        height: block.height.value(),
-                    },
-                ));
-            }
-        };
-        self.pending_height_keys.insert(block.height, Some(key));
-        if is_new {
-            self.pending_day_deltas
-                .push(DayDelta::Add(contribution.day.clone()));
-        }
-        let contribution_cf = ctx
-            .store
-            .consumer_column_family(CONVENTIONAL_FEE_DISTRIBUTION_COLUMN_FAMILY)?;
-        let index_cf = ctx
-            .store
-            .consumer_column_family(CONVENTIONAL_FEE_DISTRIBUTION_INDEX_COLUMN_FAMILY)?;
-        ctx.batch.put_cf(
-            &contribution_cf,
-            key,
-            encode_distribution_value(&contribution.day)?,
-        );
-        ctx.batch
-            .put_cf(&index_cf, encode_height_key_ascending(block.height), key);
-        Ok(())
+        Ok(self.rollup.apply_block(block, ctx)?)
     }
 
     fn revert_block(
@@ -660,670 +279,116 @@ impl BlockKeyedConsumer for ConventionalFeeDistributionConsumer {
         height: BlockHeight,
         ctx: &mut MaterializedViewConsumerCtx<'_>,
     ) -> Result<(), MaterializedViewConsumerError> {
-        if self.pending_height_keys.contains_key(&height) {
-            return Err(Box::new(
-                ConventionalFeeDistributionConsumerError::DuplicateBatchHeight {
-                    height: height.value(),
-                },
-            ));
-        }
-        let index_key = encode_height_key_ascending(height);
-        let Some(index_payload) = ctx.store.get_consumer(
-            CONVENTIONAL_FEE_DISTRIBUTION_INDEX_COLUMN_FAMILY,
-            &index_key,
-        )?
-        else {
-            self.pending_height_keys.insert(height, None);
-            return Ok(());
-        };
-        let contribution_key = decode_index_payload(height, &index_payload)?;
-        let (_, indexed_height, block_hash) = decode_contribution_key(&contribution_key)?;
-        if indexed_height != height {
-            return Err(Box::new(
-                ConventionalFeeDistributionConsumerError::IndexHeightMismatch {
-                    requested_height: height.value(),
-                    indexed_height: indexed_height.value(),
-                },
-            ));
-        }
-        let Some(payload) = ctx.store.get_consumer(
-            CONVENTIONAL_FEE_DISTRIBUTION_COLUMN_FAMILY,
-            &contribution_key,
-        )?
-        else {
-            return Err(Box::new(
-                ConventionalFeeDistributionConsumerError::MissingIndexedContribution {
-                    height: height.value(),
-                },
-            ));
-        };
-        let contribution = BlockContribution {
-            block_hash,
-            day: decode_distribution_value(&payload)?,
-        };
-        validate_contribution_key(&contribution_key, &contribution)?;
-        self.pending_height_keys.insert(height, None);
-        self.pending_day_deltas
-            .push(DayDelta::Subtract(contribution.day));
-        let contribution_cf = ctx
-            .store
-            .consumer_column_family(CONVENTIONAL_FEE_DISTRIBUTION_COLUMN_FAMILY)?;
-        let index_cf = ctx
-            .store
-            .consumer_column_family(CONVENTIONAL_FEE_DISTRIBUTION_INDEX_COLUMN_FAMILY)?;
-        ctx.batch.delete_cf(&contribution_cf, contribution_key);
-        ctx.batch.delete_cf(&index_cf, index_key);
-        Ok(())
+        Ok(self.rollup.revert_block(height, ctx)?)
     }
 
     fn finish_batch(
         &mut self,
         ctx: &mut MaterializedViewConsumerCtx<'_>,
     ) -> Result<(), MaterializedViewConsumerError> {
-        self.stage_day_aggregates(ctx)?;
-        self.stage_tail_coverage(ctx)?;
-        self.pending_height_keys.clear();
-        self.pending_day_deltas.clear();
-        Ok(())
+        Ok(self.rollup.finish_batch(ctx)?)
     }
 }
 
 fn contribution_for_block(
     block: &BlockCommitContext,
-) -> Result<BlockContribution, ConventionalFeeDistributionConsumerError> {
-    let mut frequencies = BTreeMap::<u64, u64>::new();
-    let mut unavailable = 0_u64;
+) -> Result<FeeDistributionAggregate, ConventionalFeeDistributionConsumerError> {
+    let mut contribution =
+        FeeDistributionAggregate::empty(utc_day_start(block.block_time_unix_seconds));
     for transaction in &block.transactions {
         let facts = &transaction.public_facts;
         if facts.is_coinbase {
             continue;
         }
         if facts.unsupported_sections.is_empty() {
-            let fee = facts.counts.zip317_conventional_fee_zat();
-            let count = frequencies.entry(fee).or_default();
-            *count = count
-                .checked_add(1)
-                .ok_or(ConventionalFeeDistributionConsumerError::CounterOverflow)?;
+            contribution.record_fee(facts.counts.zip317_conventional_fee_zat())?;
         } else {
-            unavailable = unavailable
-                .checked_add(1)
-                .ok_or(ConventionalFeeDistributionConsumerError::CounterOverflow)?;
+            contribution.record_unavailable()?;
         }
     }
-    Ok(BlockContribution {
-        block_hash: block.block_hash,
-        day: ConventionalFeeDistributionDay {
-            day_start_unix_seconds: utc_day_start(block.block_time_unix_seconds),
-            frequencies: frequencies_from_map(frequencies),
-            unavailable_transaction_count: unavailable,
-        },
-    })
+    Ok(contribution)
 }
 
-fn frequencies_from_map(frequencies: BTreeMap<u64, u64>) -> Vec<ConventionalFeeFrequency> {
-    frequencies
-        .into_iter()
-        .map(
-            |(zip317_conventional_fee_zat, transaction_count)| ConventionalFeeFrequency {
-                zip317_conventional_fee_zat,
-                transaction_count,
-            },
-        )
-        .collect()
-}
-
-fn validate_apply_state(
-    store: &MaterializedViewStore,
-    height: BlockHeight,
-    expected_key: [u8; CONTRIBUTION_KEY_LEN],
-    expected: &BlockContribution,
-) -> Result<bool, ConventionalFeeDistributionConsumerError> {
-    let index = store.get_consumer(
-        CONVENTIONAL_FEE_DISTRIBUTION_INDEX_COLUMN_FAMILY,
-        &encode_height_key_ascending(height),
-    )?;
-    let contribution =
-        store.get_consumer(CONVENTIONAL_FEE_DISTRIBUTION_COLUMN_FAMILY, &expected_key)?;
-    match (index, contribution) {
-        (None, None) => Ok(true),
-        (Some(index), Some(payload)) => {
-            let stored_key = decode_index_payload(height, &index)?;
-            let stored = BlockContribution {
-                block_hash: decode_contribution_key(&stored_key)?.2,
-                day: decode_distribution_value(&payload)?,
-            };
-            validate_contribution_key(&stored_key, &stored)?;
-            if stored_key == expected_key && stored == *expected {
-                Ok(false)
-            } else {
-                Err(
-                    ConventionalFeeDistributionConsumerError::ConflictingHeight {
-                        height: height.value(),
-                    },
-                )
-            }
-        }
-        (Some(_), None) | (None, Some(_)) => Err(
-            ConventionalFeeDistributionConsumerError::IncompleteHeightState {
-                height: height.value(),
-            },
-        ),
-    }
-}
-
-fn height_contribution_after_batch(
-    store: &MaterializedViewStore,
-    pending: &BTreeMap<BlockHeight, Option<[u8; CONTRIBUTION_KEY_LEN]>>,
-    height: BlockHeight,
-) -> Result<Option<(i64, BlockHash)>, ConventionalFeeDistributionConsumerError> {
-    if let Some(key) = pending.get(&height) {
-        return key
-            .map(|key| decode_contribution_key(&key).map(|(time, _, hash)| (time, hash)))
-            .transpose();
-    }
-    let Some(index) = store.get_consumer(
-        CONVENTIONAL_FEE_DISTRIBUTION_INDEX_COLUMN_FAMILY,
-        &encode_height_key_ascending(height),
-    )?
-    else {
-        return Ok(None);
-    };
-    let key = decode_index_payload(height, &index)?;
-    let (time, indexed_height, hash) = decode_contribution_key(&key)?;
-    if indexed_height != height {
-        return Err(
-            ConventionalFeeDistributionConsumerError::IndexHeightMismatch {
-                requested_height: height.value(),
-                indexed_height: indexed_height.value(),
-            },
-        );
-    }
-    if store
-        .get_consumer(CONVENTIONAL_FEE_DISTRIBUTION_COLUMN_FAMILY, &key)?
-        .is_none()
-    {
-        return Err(
-            ConventionalFeeDistributionConsumerError::MissingIndexedContribution {
-                height: height.value(),
-            },
-        );
-    }
-    Ok(Some((time, hash)))
-}
-
-fn validate_backfill_batch(
-    store: &MaterializedViewStore,
-    blocks: &[BlockCommitContext],
-    next: ConventionalFeeDistributionBackfillCoverage,
-) -> Result<(), MaterializedViewConsumerError> {
-    let Some(first) = blocks.first() else {
-        return Err(Box::new(
-            ConventionalFeeDistributionConsumerError::EmptyBackfill,
-        ));
-    };
-    let last = blocks
-        .last()
-        .ok_or(ConventionalFeeDistributionConsumerError::EmptyBackfill)?;
-    if blocks
-        .windows(2)
-        .any(|pair| pair[0].height.next() != Some(pair[1].height))
-        || next.complete_from_height > next.complete_through_height
-        || last.height != next.complete_through_height
-        || last.block_time_unix_seconds != next.complete_through_time_unix_seconds
-    {
-        return Err(Box::new(
-            ConventionalFeeDistributionConsumerError::CoverageDiscontinuous,
-        ));
-    }
-    match ConventionalFeeDistributionConsumer::backfill_coverage(store)? {
-        None if first.height == next.complete_from_height
-            && first.block_time_unix_seconds == next.complete_from_time_unix_seconds =>
-        {
-            Ok(())
-        }
-        Some(existing)
-            if existing.complete_from_height == next.complete_from_height
-                && existing.complete_from_time_unix_seconds
-                    == next.complete_from_time_unix_seconds
-                && existing.complete_through_height.next() == Some(first.height) =>
-        {
-            Ok(())
-        }
-        None | Some(_) => Err(Box::new(
-            ConventionalFeeDistributionConsumerError::CoverageDiscontinuous,
-        )),
-    }
-}
-
-fn validate_tail_seed_batch(
-    store: &MaterializedViewStore,
-    blocks: &[BlockCommitContext],
-) -> Result<(), MaterializedViewConsumerError> {
-    let Some(first) = blocks.first() else {
-        return Err(Box::new(
-            ConventionalFeeDistributionConsumerError::EmptyBackfill,
-        ));
-    };
-    if blocks
-        .windows(2)
-        .any(|pair| pair[0].height.next() != Some(pair[1].height))
-    {
-        return Err(Box::new(
-            ConventionalFeeDistributionConsumerError::CoverageDiscontinuous,
-        ));
-    }
-    let tail = ConventionalFeeDistributionConsumer::tail_coverage(store)?.ok_or_else(|| {
-        Box::new(ConventionalFeeDistributionConsumerError::CoverageDiscontinuous)
-            as MaterializedViewConsumerError
-    })?;
-    let expected = tail
-        .complete_through_height
-        .map_or(Some(tail.boundary_height), BlockHeight::next)
-        .ok_or_else(|| {
-            Box::new(ConventionalFeeDistributionConsumerError::CoverageDiscontinuous)
-                as MaterializedViewConsumerError
-        })?;
-    if first.height == expected {
-        Ok(())
-    } else {
-        Err(Box::new(
-            ConventionalFeeDistributionConsumerError::CoverageDiscontinuous,
-        ))
-    }
-}
-
-fn add_contributions_in_range(
-    store: &MaterializedViewStore,
-    start: i64,
-    end: i64,
-    days: &mut BTreeMap<i64, ConventionalFeeDistributionDay>,
-) -> Result<(), ConventionalFeeDistributionConsumerError> {
-    for (key, payload) in contribution_entries_in_range(store, start, end)? {
-        let contribution = BlockContribution {
-            block_hash: decode_contribution_key(&key)?.2,
-            day: decode_distribution_value(&payload)?,
-        };
-        validate_contribution_key(&key, &contribution)?;
-        add_day(days, &contribution.day)?;
-    }
-    Ok(())
-}
-
-fn contribution_entries_in_range(
-    store: &MaterializedViewStore,
-    start: i64,
-    end: i64,
-) -> Result<Vec<RawConsumerEntry>, ConventionalFeeDistributionConsumerError> {
-    if start >= end {
-        return Ok(Vec::new());
-    }
-    let last_time = end
-        .checked_sub(1)
-        .ok_or(ConventionalFeeDistributionConsumerError::TimeOverflow)?;
-    Ok(store.range_iterate_consumer(
-        CONVENTIONAL_FEE_DISTRIBUTION_COLUMN_FAMILY,
-        &encode_contribution_key(start, BlockHeight::new(0), BlockHash::from_bytes([0; 32])),
-        &encode_contribution_key(
-            last_time,
-            BlockHeight::new(u32::MAX),
-            BlockHash::from_bytes([u8::MAX; 32]),
-        ),
-        usize::MAX,
-    )?)
-}
-
-fn read_day(
-    store: &MaterializedViewStore,
-    day_start: i64,
-) -> Result<Option<ConventionalFeeDistributionDay>, ConventionalFeeDistributionConsumerError> {
-    let Some(payload) = store.get_consumer(
-        CONVENTIONAL_FEE_DISTRIBUTION_DAY_COLUMN_FAMILY,
-        &encode_time_key(day_start),
-    )?
-    else {
-        return Ok(None);
-    };
-    let day = decode_distribution_value(&payload)?;
-    if day.day_start_unix_seconds != day_start {
-        return Err(ConventionalFeeDistributionConsumerError::DayMismatch {
-            expected: day_start,
-            actual: day.day_start_unix_seconds,
-        });
-    }
-    Ok(Some(day))
-}
-
-fn add_stored_day(
-    store: &MaterializedViewStore,
-    day_start: i64,
-    days: &mut BTreeMap<i64, ConventionalFeeDistributionDay>,
-) -> Result<(), ConventionalFeeDistributionConsumerError> {
-    if let Some(day) = read_day(store, day_start)? {
-        add_day(days, &day)?;
-    }
-    Ok(())
-}
-
-fn add_stored_days_in_range(
-    store: &MaterializedViewStore,
-    start_day: i64,
-    end_day_exclusive: i64,
-    days: &mut BTreeMap<i64, ConventionalFeeDistributionDay>,
-) -> Result<(), ConventionalFeeDistributionConsumerError> {
-    let last_day = end_day_exclusive
-        .checked_sub(SECONDS_PER_DAY)
-        .ok_or(ConventionalFeeDistributionConsumerError::TimeOverflow)?;
-    for (key, payload) in store.range_iterate_consumer(
-        CONVENTIONAL_FEE_DISTRIBUTION_DAY_COLUMN_FAMILY,
-        &encode_time_key(start_day),
-        &encode_time_key(last_day),
-        usize::MAX,
-    )? {
-        let key_day = decode_time_key(&key)?;
-        let day = decode_distribution_value(&payload)?;
-        if day.day_start_unix_seconds != key_day {
-            return Err(ConventionalFeeDistributionConsumerError::DayMismatch {
-                expected: key_day,
-                actual: day.day_start_unix_seconds,
-            });
-        }
-        add_day(days, &day)?;
-    }
-    Ok(())
-}
-
-fn add_day(
-    days: &mut BTreeMap<i64, ConventionalFeeDistributionDay>,
-    day: &ConventionalFeeDistributionDay,
-) -> Result<(), ConventionalFeeDistributionConsumerError> {
-    let aggregate = days
-        .entry(day.day_start_unix_seconds)
-        .or_insert_with(|| ConventionalFeeDistributionDay::empty(day.day_start_unix_seconds));
-    aggregate.checked_add_assign(day)
-}
-
-fn utc_day_start(unix_seconds: i64) -> i64 {
-    unix_seconds.div_euclid(SECONDS_PER_DAY) * SECONDS_PER_DAY
-}
-
-fn encode_time_key(unix_seconds: i64) -> [u8; TIME_KEY_LEN] {
-    (unix_seconds.cast_unsigned() ^ (1_u64 << 63)).to_be_bytes()
-}
-
-fn decode_time_key(key: &[u8]) -> Result<i64, ConventionalFeeDistributionConsumerError> {
-    let bytes: [u8; TIME_KEY_LEN] = key
-        .try_into()
-        .map_err(|_| ConventionalFeeDistributionConsumerError::MalformedTimeKey)?;
-    Ok((u64::from_be_bytes(bytes) ^ (1_u64 << 63)).cast_signed())
-}
-
-fn encode_contribution_key(
-    unix_seconds: i64,
-    height: BlockHeight,
-    block_hash: BlockHash,
-) -> [u8; CONTRIBUTION_KEY_LEN] {
-    let mut key = [0_u8; CONTRIBUTION_KEY_LEN];
-    key[..TIME_KEY_LEN].copy_from_slice(&encode_time_key(unix_seconds));
-    key[TIME_KEY_LEN..TIME_KEY_LEN + HEIGHT_KEY_LEN]
-        .copy_from_slice(&encode_height_key_ascending(height));
-    key[TIME_KEY_LEN + HEIGHT_KEY_LEN..].copy_from_slice(&encode_internal_block_hash(block_hash));
-    key
-}
-
-fn decode_contribution_key(
-    key: &[u8],
-) -> Result<(i64, BlockHeight, BlockHash), ConventionalFeeDistributionConsumerError> {
-    if key.len() != CONTRIBUTION_KEY_LEN {
-        return Err(ConventionalFeeDistributionConsumerError::MalformedContributionKey);
-    }
-    let time = decode_time_key(&key[..TIME_KEY_LEN])?;
-    let height = decode_height_key_ascending(&key[TIME_KEY_LEN..TIME_KEY_LEN + HEIGHT_KEY_LEN])
-        .map_err(|_| ConventionalFeeDistributionConsumerError::MalformedContributionKey)?;
-    let hash = decode_internal_block_hash(&key[TIME_KEY_LEN + HEIGHT_KEY_LEN..])
-        .map_err(|_| ConventionalFeeDistributionConsumerError::MalformedContributionKey)?;
-    Ok((time, height, hash))
-}
-
-fn decode_index_payload(
-    height: BlockHeight,
-    payload: &[u8],
-) -> Result<[u8; CONTRIBUTION_KEY_LEN], ConventionalFeeDistributionConsumerError> {
-    payload.try_into().map_err(
-        |_| ConventionalFeeDistributionConsumerError::MalformedHeightIndex {
-            height: height.value(),
-            bytes: payload.len(),
-        },
-    )
-}
-
-fn validate_contribution_key(
-    key: &[u8],
-    contribution: &BlockContribution,
-) -> Result<(), ConventionalFeeDistributionConsumerError> {
-    let (time, _, hash) = decode_contribution_key(key)?;
-    if hash != contribution.block_hash {
-        return Err(ConventionalFeeDistributionConsumerError::ContributionHashMismatch);
-    }
-    if utc_day_start(time) != contribution.day.day_start_unix_seconds {
-        return Err(
-            ConventionalFeeDistributionConsumerError::ContributionDayMismatch {
-                block_time: time,
-                day_start: contribution.day.day_start_unix_seconds,
-            },
-        );
-    }
-    Ok(())
-}
-
-fn encode_distribution_value(
-    day: &ConventionalFeeDistributionDay,
-) -> Result<Vec<u8>, ConventionalFeeDistributionConsumerError> {
-    validate_frequencies(&day.frequencies)?;
-    let count = u32::try_from(day.frequencies.len())
-        .map_err(|_| ConventionalFeeDistributionConsumerError::TooManyFrequencies)?;
-    let mut payload = Vec::with_capacity(VALUE_HEADER_LEN + day.frequencies.len() * FREQUENCY_LEN);
-    payload.push(VALUE_VERSION);
-    payload.extend_from_slice(&day.day_start_unix_seconds.to_be_bytes());
-    payload.extend_from_slice(&day.unavailable_transaction_count.to_be_bytes());
-    payload.extend_from_slice(&count.to_be_bytes());
-    for frequency in &day.frequencies {
-        payload.extend_from_slice(&frequency.zip317_conventional_fee_zat.to_be_bytes());
-        payload.extend_from_slice(&frequency.transaction_count.to_be_bytes());
-    }
-    Ok(payload)
-}
-
-fn decode_distribution_value(
-    payload: &[u8],
-) -> Result<ConventionalFeeDistributionDay, ConventionalFeeDistributionConsumerError> {
-    if payload.len() < VALUE_HEADER_LEN || payload[0] != VALUE_VERSION {
-        return Err(
-            ConventionalFeeDistributionConsumerError::MalformedDistributionValue {
-                bytes: payload.len(),
-            },
-        );
-    }
-    let day_start_unix_seconds = i64::from_be_bytes(
-        payload[1..=TIME_KEY_LEN]
-            .try_into()
-            .map_err(|_| malformed_distribution(payload))?,
-    );
-    if utc_day_start(day_start_unix_seconds) != day_start_unix_seconds {
-        return Err(malformed_distribution(payload));
-    }
-    let unavailable_offset = 1 + TIME_KEY_LEN;
-    let unavailable_transaction_count = u64::from_be_bytes(
-        payload[unavailable_offset..unavailable_offset + size_of::<u64>()]
-            .try_into()
-            .map_err(|_| malformed_distribution(payload))?,
-    );
-    let count_offset = unavailable_offset + size_of::<u64>();
-    let frequency_count = u32::from_be_bytes(
-        payload[count_offset..count_offset + size_of::<u32>()]
-            .try_into()
-            .map_err(|_| malformed_distribution(payload))?,
-    ) as usize;
-    let expected_len = VALUE_HEADER_LEN
-        .checked_add(
-            frequency_count
-                .checked_mul(FREQUENCY_LEN)
-                .ok_or_else(|| malformed_distribution(payload))?,
-        )
-        .ok_or_else(|| malformed_distribution(payload))?;
-    if payload.len() != expected_len {
-        return Err(malformed_distribution(payload));
-    }
-    let mut frequencies = Vec::with_capacity(frequency_count);
-    for pair in payload[VALUE_HEADER_LEN..].as_chunks::<FREQUENCY_LEN>().0 {
-        frequencies.push(ConventionalFeeFrequency {
-            zip317_conventional_fee_zat: u64::from_be_bytes(
-                pair[..size_of::<u64>()]
-                    .try_into()
-                    .map_err(|_| malformed_distribution(payload))?,
-            ),
-            transaction_count: u64::from_be_bytes(
-                pair[size_of::<u64>()..]
-                    .try_into()
-                    .map_err(|_| malformed_distribution(payload))?,
-            ),
-        });
-    }
-    validate_frequencies(&frequencies).map_err(|_| malformed_distribution(payload))?;
-    Ok(ConventionalFeeDistributionDay {
-        day_start_unix_seconds,
-        frequencies,
-        unavailable_transaction_count,
-    })
-}
-
-fn validate_frequencies(
-    frequencies: &[ConventionalFeeFrequency],
-) -> Result<(), ConventionalFeeDistributionConsumerError> {
-    let mut previous = None;
-    for frequency in frequencies {
-        if frequency.zip317_conventional_fee_zat == 0
-            || frequency.transaction_count == 0
-            || previous.is_some_and(|fee| fee >= frequency.zip317_conventional_fee_zat)
-        {
-            return Err(ConventionalFeeDistributionConsumerError::InvalidFrequencies);
-        }
-        previous = Some(frequency.zip317_conventional_fee_zat);
-    }
-    Ok(())
-}
-
-fn malformed_distribution(payload: &[u8]) -> ConventionalFeeDistributionConsumerError {
-    ConventionalFeeDistributionConsumerError::MalformedDistributionValue {
-        bytes: payload.len(),
-    }
-}
-
-fn encode_coverage(
-    coverage: ConventionalFeeDistributionBackfillCoverage,
-) -> [u8; COVERAGE_VALUE_LEN] {
-    let mut payload = [0_u8; COVERAGE_VALUE_LEN];
-    payload[..HEIGHT_KEY_LEN]
-        .copy_from_slice(&encode_height_key_ascending(coverage.complete_from_height));
-    payload[HEIGHT_KEY_LEN..2 * HEIGHT_KEY_LEN].copy_from_slice(&encode_height_key_ascending(
-        coverage.complete_through_height,
-    ));
-    payload[2 * HEIGHT_KEY_LEN..2 * HEIGHT_KEY_LEN + TIME_KEY_LEN]
-        .copy_from_slice(&coverage.complete_from_time_unix_seconds.to_be_bytes());
-    payload[2 * HEIGHT_KEY_LEN + TIME_KEY_LEN..]
-        .copy_from_slice(&coverage.complete_through_time_unix_seconds.to_be_bytes());
-    payload
-}
-
-fn decode_coverage(
-    payload: &[u8],
-) -> Result<ConventionalFeeDistributionBackfillCoverage, ConventionalFeeDistributionConsumerError> {
-    if payload.len() != COVERAGE_VALUE_LEN {
-        return Err(ConventionalFeeDistributionConsumerError::MalformedCoverage);
-    }
-    let from = decode_height_key_ascending(&payload[..HEIGHT_KEY_LEN])
-        .map_err(|_| ConventionalFeeDistributionConsumerError::MalformedCoverage)?;
-    let through = decode_height_key_ascending(&payload[HEIGHT_KEY_LEN..2 * HEIGHT_KEY_LEN])
-        .map_err(|_| ConventionalFeeDistributionConsumerError::MalformedCoverage)?;
-    let from_time = i64::from_be_bytes(
-        payload[2 * HEIGHT_KEY_LEN..2 * HEIGHT_KEY_LEN + TIME_KEY_LEN]
-            .try_into()
-            .map_err(|_| ConventionalFeeDistributionConsumerError::MalformedCoverage)?,
-    );
-    let through_time = i64::from_be_bytes(
-        payload[2 * HEIGHT_KEY_LEN + TIME_KEY_LEN..]
-            .try_into()
-            .map_err(|_| ConventionalFeeDistributionConsumerError::MalformedCoverage)?,
-    );
-    if from > through {
-        return Err(ConventionalFeeDistributionConsumerError::MalformedCoverage);
-    }
-    Ok(ConventionalFeeDistributionBackfillCoverage::new(
-        from,
-        through,
-        from_time,
-        through_time,
-    ))
-}
-
-fn encode_tail_coverage(
-    coverage: ConventionalFeeDistributionTailCoverage,
-) -> [u8; TAIL_COVERAGE_VALUE_LEN] {
-    let mut payload = [0_u8; TAIL_COVERAGE_VALUE_LEN];
-    payload[..HEIGHT_KEY_LEN]
-        .copy_from_slice(&encode_height_key_ascending(coverage.boundary_height));
-    if let (Some(height), Some(time)) = (
-        coverage.complete_through_height,
-        coverage.complete_through_time_unix_seconds,
-    ) {
-        payload[HEIGHT_KEY_LEN] = 1;
-        payload[HEIGHT_KEY_LEN + 1..HEIGHT_KEY_LEN + 1 + HEIGHT_KEY_LEN]
-            .copy_from_slice(&encode_height_key_ascending(height));
-        payload[HEIGHT_KEY_LEN + 1 + HEIGHT_KEY_LEN..].copy_from_slice(&time.to_be_bytes());
-    }
-    payload
-}
-
-fn decode_tail_coverage(
-    payload: &[u8],
-) -> Result<ConventionalFeeDistributionTailCoverage, ConventionalFeeDistributionConsumerError> {
-    if payload.len() != TAIL_COVERAGE_VALUE_LEN {
-        return Err(ConventionalFeeDistributionConsumerError::MalformedTailCoverage);
-    }
-    let boundary = decode_height_key_ascending(&payload[..HEIGHT_KEY_LEN])
-        .map_err(|_| ConventionalFeeDistributionConsumerError::MalformedTailCoverage)?;
-    match payload[HEIGHT_KEY_LEN] {
-        0 if payload[HEIGHT_KEY_LEN + 1..].iter().all(|byte| *byte == 0) => Ok(
-            ConventionalFeeDistributionTailCoverage::from_boundary(boundary),
-        ),
-        1 => {
-            let through = decode_height_key_ascending(
-                &payload[HEIGHT_KEY_LEN + 1..HEIGHT_KEY_LEN + 1 + HEIGHT_KEY_LEN],
-            )
-            .map_err(|_| ConventionalFeeDistributionConsumerError::MalformedTailCoverage)?;
-            let time = i64::from_be_bytes(
-                payload[HEIGHT_KEY_LEN + 1 + HEIGHT_KEY_LEN..]
-                    .try_into()
-                    .map_err(|_| ConventionalFeeDistributionConsumerError::MalformedTailCoverage)?,
-            );
-            if through < boundary {
-                return Err(ConventionalFeeDistributionConsumerError::MalformedTailCoverage);
-            }
-            Ok(ConventionalFeeDistributionTailCoverage {
-                boundary_height: boundary,
-                complete_through_height: Some(through),
-                complete_through_time_unix_seconds: Some(time),
-            })
-        }
-        _ => Err(ConventionalFeeDistributionConsumerError::MalformedTailCoverage),
-    }
-}
-
-fn store_decode_error(
-    error: &ConventionalFeeDistributionConsumerError,
-) -> MaterializedViewStoreError {
+fn coverage_store_error(fault: CoverageFault) -> MaterializedViewStoreError {
     MaterializedViewStoreError::ConsumerPayloadDecode {
         name: CONVENTIONAL_FEE_DISTRIBUTION_COVERAGE_COLUMN_FAMILY,
-        reason: error.to_string(),
+        reason: ConventionalFeeDistributionConsumerError::from(fault).to_string(),
+    }
+}
+
+impl From<CoverageFault> for ConventionalFeeDistributionConsumerError {
+    fn from(fault: CoverageFault) -> Self {
+        match fault {
+            CoverageFault::MalformedBackfill { .. } | CoverageFault::InvertedBackfill { .. } => {
+                Self::MalformedCoverage
+            }
+            CoverageFault::MalformedTail { .. } | CoverageFault::InvertedTail { .. } => {
+                Self::MalformedTailCoverage
+            }
+            CoverageFault::TailBoundaryConflict { boundary_height } => {
+                Self::TailBoundaryConflict { boundary_height }
+            }
+            CoverageFault::EmptyBatch => Self::EmptyBackfill,
+            CoverageFault::Discontinuous => Self::CoverageDiscontinuous,
+        }
+    }
+}
+
+impl From<FeeAggregateFault> for ConventionalFeeDistributionConsumerError {
+    fn from(fault: FeeAggregateFault) -> Self {
+        match fault {
+            FeeAggregateFault::CounterOverflow => Self::CounterOverflow,
+            FeeAggregateFault::CounterUnderflow => Self::CounterUnderflow,
+            FeeAggregateFault::DayMismatch { expected, actual } => {
+                Self::DayMismatch { expected, actual }
+            }
+            FeeAggregateFault::InvalidFrequencies => Self::InvalidFrequencies,
+            FeeAggregateFault::TooManyFrequencies => Self::TooManyFrequencies,
+            FeeAggregateFault::MalformedValue { bytes } => {
+                Self::MalformedDistributionValue { bytes }
+            }
+        }
+    }
+}
+
+impl From<RollupFault> for ConventionalFeeDistributionConsumerError {
+    fn from(fault: RollupFault) -> Self {
+        match fault {
+            RollupFault::InvalidTimeRange { start, end } => Self::InvalidTimeRange { start, end },
+            RollupFault::TimeOverflow => Self::TimeOverflow,
+            RollupFault::MalformedContributionKey => Self::MalformedContributionKey,
+            RollupFault::MalformedTimeKey => Self::MalformedTimeKey,
+            RollupFault::MalformedHeightIndex { height, bytes } => {
+                Self::MalformedHeightIndex { height, bytes }
+            }
+            RollupFault::ContributionDayMismatch {
+                block_time,
+                day_start,
+            } => Self::ContributionDayMismatch {
+                block_time,
+                day_start,
+            },
+            RollupFault::IndexHeightMismatch {
+                requested_height,
+                indexed_height,
+            } => Self::IndexHeightMismatch {
+                requested_height,
+                indexed_height,
+            },
+            RollupFault::MissingIndexedContribution { height } => {
+                Self::MissingIndexedContribution { height }
+            }
+            RollupFault::IncompleteHeightState { height } => Self::IncompleteHeightState { height },
+            RollupFault::ConflictingHeight { height } => Self::ConflictingHeight { height },
+            RollupFault::DuplicateBatchHeight { height } => Self::DuplicateBatchHeight { height },
+            RollupFault::StoredDayMismatch { expected, actual } => {
+                Self::DayMismatch { expected, actual }
+            }
+            RollupFault::ConflictingDay { day_start } => Self::DayMismatch {
+                expected: day_start,
+                actual: day_start,
+            },
+        }
     }
 }
 
@@ -1457,7 +522,7 @@ mod tests {
     use rust_rocksdb::WriteBatch;
     use tempfile::tempdir;
     use zinder_core::{
-        LockTime, TransactionComponentCounts, TransactionFactsArtifact, TransactionId,
+        BlockHash, LockTime, TransactionComponentCounts, TransactionFactsArtifact, TransactionId,
         TransactionLocation, TransactionPublicFacts, TransactionVersion, UnsupportedSection,
         classify_privacy_shape,
     };
@@ -1465,6 +530,7 @@ mod tests {
 
     use super::*;
     use crate::MaterializedViewStoreOptions;
+    use crate::consumer::rollup_kit::SECONDS_PER_DAY;
     use crate::consumer::{BlockCommitInput, TransparentSpendFacts};
 
     type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
@@ -1610,105 +676,6 @@ mod tests {
         consumer.finish_batch(&mut ctx)?;
         store.write_batch(&batch)?;
         Ok(())
-    }
-
-    fn day(entries: &[(u64, u64)], unavailable: u64) -> ConventionalFeeDistributionDay {
-        ConventionalFeeDistributionDay {
-            day_start_unix_seconds: 86_400,
-            frequencies: entries
-                .iter()
-                .map(|&(fee, count)| ConventionalFeeFrequency {
-                    zip317_conventional_fee_zat: fee,
-                    transaction_count: count,
-                })
-                .collect(),
-            unavailable_transaction_count: unavailable,
-        }
-    }
-
-    #[test]
-    fn frequency_merge_and_subtract_are_exact_and_sorted() -> TestResult {
-        let mut aggregate = day(&[(10_000, 2), (30_000, 1)], 2);
-        let contribution = day(&[(10_000, 1), (20_000, 4)], 1);
-        aggregate.checked_add_assign(&contribution)?;
-        assert_eq!(aggregate, day(&[(10_000, 3), (20_000, 4), (30_000, 1)], 3));
-        aggregate.checked_sub_assign(&contribution)?;
-        assert_eq!(aggregate, day(&[(10_000, 2), (30_000, 1)], 2));
-        Ok(())
-    }
-
-    #[test]
-    fn frequency_subtract_rejects_underflow() {
-        let mut aggregate = day(&[(10_000, 1)], 0);
-        assert!(matches!(
-            aggregate.checked_sub_assign(&day(&[(10_000, 2)], 0)),
-            Err(ConventionalFeeDistributionConsumerError::CounterUnderflow)
-        ));
-    }
-
-    #[test]
-    fn distribution_codec_round_trips_canonical_frequencies() -> TestResult {
-        let expected = day(&[(10_000, 2), (25_000, 7)], 3);
-        let payload = encode_distribution_value(&expected)?;
-        assert_eq!(decode_distribution_value(&payload)?, expected);
-        Ok(())
-    }
-
-    #[test]
-    fn distribution_codec_rejects_noncanonical_payloads() -> TestResult {
-        let mut payload = encode_distribution_value(&day(&[(10_000, 2), (25_000, 7)], 0))?;
-        let second_fee_offset = VALUE_HEADER_LEN + FREQUENCY_LEN;
-        payload[second_fee_offset..second_fee_offset + size_of::<u64>()]
-            .copy_from_slice(&10_000_u64.to_be_bytes());
-        assert!(matches!(
-            decode_distribution_value(&payload),
-            Err(ConventionalFeeDistributionConsumerError::MalformedDistributionValue { .. })
-        ));
-        payload.pop();
-        assert!(decode_distribution_value(&payload).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn signed_time_keys_sort_chronologically_across_epoch() -> TestResult {
-        assert!(encode_time_key(-1) < encode_time_key(0));
-        assert!(encode_time_key(0) < encode_time_key(1));
-        assert_eq!(decode_time_key(&encode_time_key(i64::MIN))?, i64::MIN);
-        assert_eq!(decode_time_key(&encode_time_key(i64::MAX))?, i64::MAX);
-        Ok(())
-    }
-
-    #[test]
-    fn coverage_codecs_are_strict() -> TestResult {
-        let coverage = ConventionalFeeDistributionBackfillCoverage::new(
-            BlockHeight::new(10),
-            BlockHeight::new(20),
-            -1,
-            100,
-        );
-        assert_eq!(decode_coverage(&encode_coverage(coverage))?, coverage);
-        assert!(decode_coverage(&[0; COVERAGE_VALUE_LEN - 1]).is_err());
-
-        let tail = ConventionalFeeDistributionTailCoverage {
-            boundary_height: BlockHeight::new(21),
-            complete_through_height: Some(BlockHeight::new(25)),
-            complete_through_time_unix_seconds: Some(200),
-        };
-        assert_eq!(decode_tail_coverage(&encode_tail_coverage(tail))?, tail);
-        let mut malformed = encode_tail_coverage(
-            ConventionalFeeDistributionTailCoverage::from_boundary(BlockHeight::new(21)),
-        );
-        malformed[HEIGHT_KEY_LEN + 1] = 1;
-        assert!(decode_tail_coverage(&malformed).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn utc_day_uses_euclidean_division() {
-        assert_eq!(utc_day_start(-1), -86_400);
-        assert_eq!(utc_day_start(0), 0);
-        assert_eq!(utc_day_start(86_399), 0);
-        assert_eq!(utc_day_start(86_400), 86_400);
     }
 
     #[test]

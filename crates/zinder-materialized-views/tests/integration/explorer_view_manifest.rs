@@ -4,9 +4,9 @@ use eyre::Result;
 use tempfile::TempDir;
 use zinder_materialized_views::{
     BLOCK_SUMMARY_COLUMN_FAMILY, MaterializedViewConsumerName, MaterializedViewConsumerSchema,
-    MaterializedViewStore, MaterializedViewStoreError, MaterializedViewStoreOptions,
-    TRANSPARENT_OUTPOINT_SPEND_COLUMN_FAMILY, TRANSPARENT_OUTPOINT_SPEND_SCHEMA,
-    bundled_materialized_view_consumer_definitions,
+    MaterializedViewRead, MaterializedViewStore, MaterializedViewStoreError,
+    MaterializedViewStoreOptions, TRANSPARENT_OUTPOINT_SPEND_COLUMN_FAMILY,
+    TRANSPARENT_OUTPOINT_SPEND_SCHEMA, bundled_materialized_view_consumer_definitions,
 };
 use zinder_store::RocksDbResourceBudget;
 

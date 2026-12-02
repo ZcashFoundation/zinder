@@ -18,13 +18,12 @@ use zinder_proto::v1::explorer::{
     TransactionComponentCoverage, TransactionComponentDay, TransactionComponentSummaryRequest,
     TransactionComponentSummaryResponse, TransactionComponentTotals,
 };
-use zinder_proto::v1::wallet::{
-    self, VisibleTipBlockRequest, wallet_query_client::WalletQueryClient,
-};
+use zinder_proto::v1::wallet::wallet_query_client::WalletQueryClient;
 use zinder_runtime::AuthenticatedChannel;
 
-use super::chain_epoch::within_wallet_query_deadline;
+use super::chain_epoch::{resolve_chain_epoch, visible_tip_height};
 use super::error::ExplorerError;
+use super::error::validate_time_range;
 use super::freshness::{
     UpstreamObservationCache, admitted_view_freshness, attach_upstream_observation,
 };
@@ -50,7 +49,8 @@ pub(crate) async fn query_transaction_component_summary(
     .map_err(|error| ExplorerError::internal(error.to_string()))?;
     let coverage = TransactionComponentSummaryConsumer::coverage(materialized_view_store)
         .map_err(|error| ExplorerError::internal(error.to_string()))?;
-    let (chain_epoch, visible_tip_height) = fetch_current_chain_epoch(wallet_client).await?;
+    let chain_epoch = resolve_chain_epoch(wallet_client, None).await?;
+    let visible_tip_height = visible_tip_height(&chain_epoch)?;
     let freshness = attach_upstream_observation(
         upstream_observation_cache,
         admitted_view_freshness(
@@ -70,38 +70,6 @@ pub(crate) async fn query_transaction_component_summary(
         days,
         coverage: coverage.map(|coverage| map_coverage(coverage, visible_tip_height)),
     }))
-}
-
-fn validate_time_range(start: i64, end: i64) -> Result<(), Status> {
-    if start >= end {
-        return Err(ExplorerError::invalid_request(
-            "start_time_unix_seconds must be less than end_time_unix_seconds",
-        )
-        .into());
-    }
-    Ok(())
-}
-
-async fn fetch_current_chain_epoch(
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
-) -> Result<(wallet::ChainEpoch, u32), Status> {
-    let chain_epoch = within_wallet_query_deadline(
-        "VisibleTipBlock",
-        wallet_client.visible_tip_block(Request::new(VisibleTipBlockRequest { at_epoch_id: None })),
-    )
-    .await??
-    .into_inner()
-    .chain_view
-    .and_then(|chain_view| chain_view.chain_epoch)
-    .ok_or_else(|| {
-        ExplorerError::internal("VisibleTipBlockResponse.chain_view.chain_epoch missing")
-    })?;
-    let visible_tip_height = chain_epoch
-        .visible_tip
-        .as_ref()
-        .map(|tip| tip.height)
-        .ok_or_else(|| ExplorerError::internal("ChainEpoch.visible_tip missing"))?;
-    Ok((chain_epoch, visible_tip_height))
 }
 
 fn map_summary(

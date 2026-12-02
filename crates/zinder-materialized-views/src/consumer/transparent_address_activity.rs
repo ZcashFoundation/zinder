@@ -32,8 +32,8 @@ use std::collections::HashMap;
 
 use prost::Message as _;
 use zinder_core::wire::{
-    WireDecodeError, encode_address_script_hash, encode_height_key_ascending,
-    encode_height_key_descending, encode_in_block_position,
+    WireDecodeError, encode_address_script_hash, encode_height_key_descending,
+    encode_in_block_position,
 };
 use zinder_core::{
     BlockHeight, TransactionId, TransparentAddressScriptHash, TransparentOutPoint,
@@ -44,6 +44,7 @@ use zinder_proto::v1::explorer::{PrevoutResolutionStatus, TransparentAddressActi
 use crate::consumer::address_value_event::{
     AddressValueEventKind, address_value_events, internal_transaction_ids_by_position,
 };
+use crate::consumer::undo_index::{HeightUndoIndex, MissingUndoPolicy};
 use crate::consumer::{
     BlockCommitContext, BlockKeyedConsumer, MaterializedViewConsumerCtx,
     MaterializedViewConsumerError, MaterializedViewConsumerName, MaterializedViewConsumerSchema,
@@ -83,6 +84,32 @@ pub const TRANSPARENT_ADDRESS_ACTIVITY_KEY_LEN: usize = 40;
 const ADDRESS_HASH_LEN: usize = 32;
 const POSITION_LEN: usize = 4;
 const INDEX_ENTRY_LEN: usize = ADDRESS_HASH_LEN + POSITION_LEN;
+
+const UNDO_INDEX: HeightUndoIndex<
+    INDEX_ENTRY_LEN,
+    TRANSPARENT_ADDRESS_ACTIVITY_KEY_LEN,
+    TransparentAddressActivityConsumerError,
+> = HeightUndoIndex {
+    primary_cf: TRANSPARENT_ADDRESS_ACTIVITY_COLUMN_FAMILY,
+    index_cf: TRANSPARENT_ADDRESS_ACTIVITY_INDEX_COLUMN_FAMILY,
+    missing: MissingUndoPolicy::RequirePresent(|height| {
+        TransparentAddressActivityConsumerError::UndoMissing { height }
+    }),
+    malformed: |height, bytes| TransparentAddressActivityConsumerError::IndexLengthMismatch {
+        height,
+        bytes,
+    },
+    primary_key: |height, entry| {
+        let (address, position) = entry.split_at(ADDRESS_HASH_LEN);
+        TransparentAddressActivityConsumer::key_for_row(
+            TransparentAddressScriptHash::from_bytes(
+                address.try_into().unwrap_or([0; ADDRESS_HASH_LEN]),
+            ),
+            height,
+            u32::from_be_bytes(position.try_into().unwrap_or([0; POSITION_LEN])),
+        )
+    },
+};
 
 /// Materializes confirmed per-address activity rows.
 #[derive(Default)]
@@ -146,9 +173,6 @@ impl BlockKeyedConsumer for TransparentAddressActivityConsumer {
         let primary_cf = ctx
             .store
             .consumer_column_family(TRANSPARENT_ADDRESS_ACTIVITY_COLUMN_FAMILY)?;
-        let index_cf = ctx
-            .store
-            .consumer_column_family(TRANSPARENT_ADDRESS_ACTIVITY_INDEX_COLUMN_FAMILY)?;
 
         let mut index_payload: Vec<u8> = Vec::with_capacity(rows.len() * INDEX_ENTRY_LEN);
         for ((address, position), record) in rows {
@@ -162,11 +186,7 @@ impl BlockKeyedConsumer for TransparentAddressActivityConsumer {
             index_payload.extend_from_slice(&encode_in_block_position(position));
         }
 
-        ctx.batch.put_cf(
-            &index_cf,
-            encode_height_key_ascending(block.height),
-            index_payload,
-        );
+        UNDO_INDEX.stage(ctx, block.height, index_payload)?;
         Ok(())
     }
 
@@ -175,46 +195,7 @@ impl BlockKeyedConsumer for TransparentAddressActivityConsumer {
         height: BlockHeight,
         ctx: &mut MaterializedViewConsumerCtx<'_>,
     ) -> Result<(), MaterializedViewConsumerError> {
-        let index_key = encode_height_key_ascending(height);
-        let Some(index_payload) = ctx
-            .store
-            .get_consumer(TRANSPARENT_ADDRESS_ACTIVITY_INDEX_COLUMN_FAMILY, &index_key)?
-        else {
-            // Every applied height writes an undo entry, even an empty one,
-            // so a missing entry means the view cannot revert this height.
-            return Err(Box::new(
-                TransparentAddressActivityConsumerError::UndoMissing {
-                    height: height.value(),
-                },
-            ));
-        };
-        if index_payload.len() % INDEX_ENTRY_LEN != 0 {
-            return Err(Box::new(
-                TransparentAddressActivityConsumerError::IndexLengthMismatch {
-                    height: height.value(),
-                    bytes: index_payload.len(),
-                },
-            ));
-        }
-        let primary_cf = ctx
-            .store
-            .consumer_column_family(TRANSPARENT_ADDRESS_ACTIVITY_COLUMN_FAMILY)?;
-        let index_cf = ctx
-            .store
-            .consumer_column_family(TRANSPARENT_ADDRESS_ACTIVITY_INDEX_COLUMN_FAMILY)?;
-        for chunk in index_payload.as_chunks::<INDEX_ENTRY_LEN>().0 {
-            let address_bytes: [u8; ADDRESS_HASH_LEN] =
-                chunk[0..ADDRESS_HASH_LEN].try_into().unwrap_or([0u8; 32]);
-            let position_bytes: [u8; POSITION_LEN] = chunk[ADDRESS_HASH_LEN..]
-                .try_into()
-                .unwrap_or([0u8; POSITION_LEN]);
-            let address = TransparentAddressScriptHash::from_bytes(address_bytes);
-            let position = u32::from_be_bytes(position_bytes);
-            ctx.batch
-                .delete_cf(&primary_cf, Self::key_for_row(address, height, position));
-        }
-        ctx.batch.delete_cf(&index_cf, index_key);
-        Ok(())
+        UNDO_INDEX.revert(ctx, height)
     }
 }
 
@@ -405,6 +386,7 @@ pub enum TransparentAddressActivityConsumerError {
 
 #[cfg(test)]
 mod tests {
+    use crate::MaterializedViewRead;
     use std::error::Error;
 
     use rust_rocksdb::WriteBatch;

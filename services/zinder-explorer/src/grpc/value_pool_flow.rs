@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 
 use tonic::{Request, Response, Status};
 use zinder_core::wire::encode_rpc_transaction_id_hex;
+use zinder_materialized_views::MaterializedViewRead;
 use zinder_materialized_views::{
     MaterializedViewStore, ValuePoolFlowBackfillCoverage,
     ValuePoolFlowDirection as ProjectedDirection, ValuePoolFlowEvent as ProjectedEvent,
@@ -29,12 +30,13 @@ use zinder_proto::v1::explorer::{
     ValuePoolFlowRoundedAmountSummaryRow, ValuePoolFlowSummaryBucket, ValuePoolFlowSummaryRequest,
     ValuePoolFlowSummaryResolution, ValuePoolFlowSummaryResponse,
 };
-use zinder_proto::v1::wallet::{VisibleTipBlockRequest, wallet_query_client::WalletQueryClient};
+use zinder_proto::v1::wallet::wallet_query_client::WalletQueryClient;
 use zinder_runtime::AuthenticatedChannel;
 
-use super::chain_epoch::within_wallet_query_deadline;
+use super::chain_epoch::{resolve_chain_epoch, visible_tip_height};
 use super::clamp_max_entries;
 use super::error::ExplorerError;
+use super::error::validate_time_range;
 use super::freshness::{
     UpstreamObservationCache, admitted_view_freshness, attach_upstream_observation,
     indexed_tip_matches_chain_epoch,
@@ -79,7 +81,7 @@ pub(crate) async fn query_value_pool_flow_history(
             .map_err(|error| ExplorerError::internal(error.to_string()))?;
     let tail_coverage = ValuePoolFlowHistoryConsumer::tail_coverage(materialized_view_store)
         .map_err(|error| ExplorerError::internal(error.to_string()))?;
-    let chain_epoch = fetch_current_chain_epoch(wallet_client).await?;
+    let chain_epoch = resolve_chain_epoch(wallet_client, None).await?;
     let visible_tip_height = visible_tip_height(&chain_epoch)?;
     let count_domain_complete = should_compute_total_matching_events(
         request.include_total_count,
@@ -148,7 +150,7 @@ pub(crate) async fn query_value_pool_flow_events_in_range(
         minimum_amount_zat: request.minimum_amount_zat,
     })?;
     for _ in 0..MAX_EPOCH_STABILIZATION_ATTEMPTS {
-        let chain_epoch = fetch_current_chain_epoch(wallet_client).await?;
+        let chain_epoch = resolve_chain_epoch(wallet_client, None).await?;
         let visible_tip_height = visible_tip_height(&chain_epoch)?;
         let backfill_coverage =
             ValuePoolFlowHistoryConsumer::backfill_coverage(materialized_view_store)
@@ -166,7 +168,7 @@ pub(crate) async fn query_value_pool_flow_events_in_range(
             },
         )
         .await?;
-        let observed_chain_epoch = fetch_current_chain_epoch(wallet_client).await?;
+        let observed_chain_epoch = resolve_chain_epoch(wallet_client, None).await?;
         if observed_chain_epoch != chain_epoch {
             continue;
         }
@@ -219,12 +221,10 @@ pub(crate) async fn query_value_pool_flow_summary(
     request: Request<ValuePoolFlowSummaryRequest>,
 ) -> Result<Response<ValuePoolFlowSummaryResponse>, Status> {
     let request = request.into_inner();
-    if request.start_time_unix_seconds >= request.end_time_unix_seconds {
-        return Err(ExplorerError::invalid_request(
-            "start_time_unix_seconds must be less than end_time_unix_seconds",
-        )
-        .into());
-    }
+    validate_time_range(
+        request.start_time_unix_seconds,
+        request.end_time_unix_seconds,
+    )?;
     let resolution = SummaryResolution::try_from(request.resolution)?;
     let pools = PoolFilter::try_from(request.pools)?;
     let backfill_coverage =
@@ -232,7 +232,7 @@ pub(crate) async fn query_value_pool_flow_summary(
             .map_err(|error| ExplorerError::internal(error.to_string()))?;
     let tail_coverage = ValuePoolFlowHistoryConsumer::tail_coverage(materialized_view_store)
         .map_err(|error| ExplorerError::internal(error.to_string()))?;
-    let chain_epoch = fetch_current_chain_epoch(wallet_client).await?;
+    let chain_epoch = resolve_chain_epoch(wallet_client, None).await?;
     let visible_tip_height = visible_tip_height(&chain_epoch)?;
     let requested_range_complete =
         coverage_reaches_visible_tip(backfill_coverage, tail_coverage, visible_tip_height);
@@ -274,12 +274,10 @@ pub(crate) async fn query_value_pool_flow_amount_threshold_summary(
     request: Request<ValuePoolFlowAmountThresholdSummaryRequest>,
 ) -> Result<Response<ValuePoolFlowAmountThresholdSummaryResponse>, Status> {
     let request = request.into_inner();
-    if request.start_time_unix_seconds >= request.end_time_unix_seconds {
-        return Err(ExplorerError::invalid_request(
-            "start_time_unix_seconds must be less than end_time_unix_seconds",
-        )
-        .into());
-    }
+    validate_time_range(
+        request.start_time_unix_seconds,
+        request.end_time_unix_seconds,
+    )?;
     validate_minimum_amounts(&request.minimum_amounts_zat)?;
     let pools = PoolFilter::try_from(request.pools)?;
     let backfill_coverage =
@@ -287,7 +285,7 @@ pub(crate) async fn query_value_pool_flow_amount_threshold_summary(
             .map_err(|error| ExplorerError::internal(error.to_string()))?;
     let tail_coverage = ValuePoolFlowHistoryConsumer::tail_coverage(materialized_view_store)
         .map_err(|error| ExplorerError::internal(error.to_string()))?;
-    let chain_epoch = fetch_current_chain_epoch(wallet_client).await?;
+    let chain_epoch = resolve_chain_epoch(wallet_client, None).await?;
     let visible_tip_height = visible_tip_height(&chain_epoch)?;
     let requested_range_complete =
         coverage_reaches_visible_tip(backfill_coverage, tail_coverage, visible_tip_height);
@@ -342,7 +340,7 @@ pub(crate) async fn query_value_pool_flow_rounded_amount_summary(
             .map_err(|error| ExplorerError::internal(error.to_string()))?;
     let tail_coverage = ValuePoolFlowHistoryConsumer::tail_coverage(materialized_view_store)
         .map_err(|error| ExplorerError::internal(error.to_string()))?;
-    let chain_epoch = fetch_current_chain_epoch(wallet_client).await?;
+    let chain_epoch = resolve_chain_epoch(wallet_client, None).await?;
     let visible_tip_height = visible_tip_height(&chain_epoch)?;
     let requested_range_complete =
         coverage_reaches_visible_tip(backfill_coverage, tail_coverage, visible_tip_height);
@@ -379,30 +377,6 @@ pub(crate) async fn query_value_pool_flow_rounded_amount_summary(
             requested_range_complete,
         )),
     }))
-}
-
-async fn fetch_current_chain_epoch(
-    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
-) -> Result<zinder_proto::v1::wallet::ChainEpoch, Status> {
-    within_wallet_query_deadline(
-        "VisibleTipBlock",
-        wallet_client.visible_tip_block(Request::new(VisibleTipBlockRequest { at_epoch_id: None })),
-    )
-    .await??
-    .into_inner()
-    .chain_view
-    .and_then(|chain_view| chain_view.chain_epoch)
-    .ok_or_else(|| {
-        ExplorerError::internal("VisibleTipBlockResponse.chain_view.chain_epoch missing").into()
-    })
-}
-
-fn visible_tip_height(chain_epoch: &zinder_proto::v1::wallet::ChainEpoch) -> Result<u32, Status> {
-    chain_epoch
-        .visible_tip
-        .as_ref()
-        .map(|tip| tip.height)
-        .ok_or_else(|| ExplorerError::internal("ChainEpoch.visible_tip missing").into())
 }
 
 async fn history_total_count(
@@ -770,12 +744,10 @@ fn validate_minimum_amounts(minimum_amounts_zat: &[u64]) -> Result<(), Status> {
 fn validate_flow_events_in_range_request(
     request: &ValuePoolFlowEventsInRangeRequest,
 ) -> Result<(), Status> {
-    if request.start_time_unix_seconds >= request.end_time_unix_seconds {
-        return Err(ExplorerError::invalid_request(
-            "start_time_unix_seconds must be less than end_time_unix_seconds",
-        )
-        .into());
-    }
+    validate_time_range(
+        request.start_time_unix_seconds,
+        request.end_time_unix_seconds,
+    )?;
     if request
         .maximum_amount_zat
         .is_some_and(|maximum| maximum < request.minimum_amount_zat)
@@ -791,12 +763,10 @@ fn validate_flow_events_in_range_request(
 fn validate_rounded_amount_summary_request(
     request: &ValuePoolFlowRoundedAmountSummaryRequest,
 ) -> Result<(), Status> {
-    if request.start_time_unix_seconds >= request.end_time_unix_seconds {
-        return Err(ExplorerError::invalid_request(
-            "start_time_unix_seconds must be less than end_time_unix_seconds",
-        )
-        .into());
-    }
+    validate_time_range(
+        request.start_time_unix_seconds,
+        request.end_time_unix_seconds,
+    )?;
     if request.rounding_quantum_zat == 0 {
         return Err(ExplorerError::invalid_request("rounding_quantum_zat must be positive").into());
     }

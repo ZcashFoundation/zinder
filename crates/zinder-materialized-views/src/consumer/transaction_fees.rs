@@ -35,7 +35,7 @@
 use std::collections::HashMap;
 
 use prost::Message as _;
-use zinder_core::wire::{encode_height_key_ascending, encode_internal_transaction_id};
+use zinder_core::wire::encode_internal_transaction_id;
 use zinder_core::{
     BlockHeight, PrivacyShape, TransactionFactsArtifact, TransactionId, TransparentOutPoint,
     TransparentSpendFact,
@@ -44,6 +44,8 @@ use zinder_proto::v1::explorer::{
     PrevoutResolutionStatus, TransactionFeesRecord, TransparentInputValueRecord,
 };
 
+use crate::MaterializedViewRead;
+use crate::consumer::undo_index::{HeightUndoIndex, MissingUndoPolicy};
 use crate::consumer::{
     BlockCommitContext, BlockKeyedConsumer, MaterializedViewConsumerCtx,
     MaterializedViewConsumerError, MaterializedViewConsumerName, MaterializedViewConsumerSchema,
@@ -78,6 +80,18 @@ pub const TRANSACTION_FEES_SCHEMA: MaterializedViewConsumerSchema =
     .with_height_undo_index(TRANSACTION_FEES_INDEX_COLUMN_FAMILY);
 
 const TXID_LEN: usize = 32;
+
+const UNDO_INDEX: HeightUndoIndex<TXID_LEN, TXID_LEN, TransactionFeesConsumerError> =
+    HeightUndoIndex {
+        primary_cf: TRANSACTION_FEES_COLUMN_FAMILY,
+        index_cf: TRANSACTION_FEES_INDEX_COLUMN_FAMILY,
+        missing: MissingUndoPolicy::AllowAbsent,
+        malformed: |height, bytes| TransactionFeesConsumerError::IndexLengthMismatch {
+            height,
+            bytes,
+        },
+        primary_key: |_height, transaction_id| *transaction_id,
+    };
 
 /// Materializes per-tx paid-fee records.
 #[derive(Default)]
@@ -171,9 +185,6 @@ impl BlockKeyedConsumer for TransactionFeesConsumer {
         let fees_cf = ctx
             .store
             .consumer_column_family(TRANSACTION_FEES_COLUMN_FAMILY)?;
-        let index_cf = ctx
-            .store
-            .consumer_column_family(TRANSACTION_FEES_INDEX_COLUMN_FAMILY)?;
 
         let non_coinbase = block
             .transactions
@@ -197,11 +208,7 @@ impl BlockKeyedConsumer for TransactionFeesConsumer {
             index_payload.extend_from_slice(&transaction_id_bytes);
         }
 
-        ctx.batch.put_cf(
-            &index_cf,
-            encode_height_key_ascending(block.height),
-            index_payload,
-        );
+        UNDO_INDEX.stage(ctx, block.height, index_payload)?;
         Ok(())
     }
 
@@ -210,32 +217,7 @@ impl BlockKeyedConsumer for TransactionFeesConsumer {
         height: BlockHeight,
         ctx: &mut MaterializedViewConsumerCtx<'_>,
     ) -> Result<(), MaterializedViewConsumerError> {
-        let index_cf = ctx
-            .store
-            .consumer_column_family(TRANSACTION_FEES_INDEX_COLUMN_FAMILY)?;
-        let index_key = encode_height_key_ascending(height);
-        let Some(index_payload) = ctx
-            .store
-            .get_consumer(TRANSACTION_FEES_INDEX_COLUMN_FAMILY, &index_key)?
-        else {
-            return Ok(());
-        };
-        if index_payload.len() % TXID_LEN != 0 {
-            return Err(Box::new(
-                TransactionFeesConsumerError::IndexLengthMismatch {
-                    height: height.value(),
-                    bytes: index_payload.len(),
-                },
-            ));
-        }
-        let fees_cf = ctx
-            .store
-            .consumer_column_family(TRANSACTION_FEES_COLUMN_FAMILY)?;
-        for chunk in index_payload.as_chunks::<TXID_LEN>().0 {
-            ctx.batch.delete_cf(&fees_cf, chunk);
-        }
-        ctx.batch.delete_cf(&index_cf, index_key);
-        Ok(())
+        UNDO_INDEX.revert(ctx, height)
     }
 }
 

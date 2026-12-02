@@ -12,11 +12,10 @@ use zinder_proto::capabilities::EXPLORER_NETWORK_UPGRADE_STATUS_V1;
 use zinder_proto::v1::explorer::{
     NetworkUpgradeEntry, NetworkUpgradeStatusRequest, NetworkUpgradeStatusResponse,
 };
-use zinder_proto::v1::wallet::{VisibleTipBlockRequest, wallet_query_client::WalletQueryClient};
+use zinder_proto::v1::wallet::wallet_query_client::WalletQueryClient;
 use zinder_runtime::AuthenticatedChannel;
 
-use super::chain_epoch::within_wallet_query_deadline;
-use super::error::ExplorerError;
+use super::chain_epoch::resolve_visible_tip;
 use super::freshness::{
     UpstreamObservationCache, attach_upstream_observation, optional_view_freshness,
 };
@@ -29,24 +28,7 @@ pub(crate) async fn query_network_upgrade_status(
     upstream_observation_cache: &UpstreamObservationCache,
     _request: Request<NetworkUpgradeStatusRequest>,
 ) -> Result<Response<NetworkUpgradeStatusResponse>, Status> {
-    let response = within_wallet_query_deadline(
-        "VisibleTipBlock",
-        wallet_client.visible_tip_block(Request::new(VisibleTipBlockRequest { at_epoch_id: None })),
-    )
-    .await??
-    .into_inner();
-    let chain_epoch = response
-        .chain_view
-        .and_then(|chain_view| chain_view.chain_epoch)
-        .ok_or_else(|| {
-            ExplorerError::internal("VisibleTipBlockResponse.chain_view.chain_epoch missing")
-        })?;
-    let tip_height = response
-        .visible_tip_block
-        .ok_or_else(|| {
-            ExplorerError::internal("VisibleTipBlockResponse.visible_tip_block missing")
-        })?
-        .height;
+    let (chain_epoch, tip_height) = resolve_visible_tip(wallet_client).await?;
 
     let upgrades = activations
         .activations()

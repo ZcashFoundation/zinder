@@ -6,20 +6,19 @@
 //! only for whole UTC days and scan block contributions for clipped boundary
 //! days, preserving exact half-open block-time semantics.
 
-use std::collections::{BTreeMap, BTreeSet};
+use zinder_core::{BlockHeight, TransactionFactsArtifact};
 
-use rust_rocksdb::WriteBatch;
-use zinder_core::wire::{
-    decode_height_key_ascending, decode_internal_block_hash, encode_height_key_ascending,
-    encode_internal_block_hash,
+use crate::consumer::coverage_codec::{
+    CoverageFault, TailFlag, TimedBackfillCoverage, TimedCoverageSpec, TimedTailCoverage,
 };
-use zinder_core::{BlockHash, BlockHeight, TransactionFactsArtifact};
-
+use crate::consumer::rollup_kit::{
+    DayAggregation, RollupFault, UtcDayRollupEngine, UtcDayRollupSpec, utc_day_start,
+};
 use crate::consumer::{
     BlockCommitContext, BlockKeyedConsumer, MaterializedViewConsumerCtx,
     MaterializedViewConsumerError, MaterializedViewConsumerName, MaterializedViewConsumerSchema,
 };
-use crate::{MaterializedViewStore, MaterializedViewStoreError};
+use crate::{MaterializedViewRead, MaterializedViewStore, MaterializedViewStoreError};
 
 /// Per-block contributions ordered by signed block time, then height.
 pub const TRANSACTION_COMPONENT_SUMMARY_COLUMN_FAMILY: &str = "transaction_component_summary";
@@ -56,20 +55,11 @@ pub const TRANSACTION_COMPONENT_SUMMARY_SCHEMA: MaterializedViewConsumerSchema =
         TRANSACTION_COMPONENT_SUMMARY_COLUMN_FAMILIES,
     );
 
-const SECONDS_PER_DAY: i64 = 86_400;
 const TIME_KEY_LEN: usize = 8;
-const HEIGHT_KEY_LEN: usize = 4;
-const BLOCK_HASH_LEN: usize = 32;
-const CONTRIBUTION_KEY_LEN: usize = TIME_KEY_LEN + HEIGHT_KEY_LEN + BLOCK_HASH_LEN;
 const TOTAL_FIELD_COUNT: usize = 23;
 const TOTALS_LEN: usize = TOTAL_FIELD_COUNT * size_of::<u64>();
 const EXTREMA_LEN: usize = 1 + 2 * size_of::<i64>();
 const SUMMARY_VALUE_LEN: usize = TIME_KEY_LEN + TOTALS_LEN + EXTREMA_LEN;
-const COVERAGE_VALUE_LEN: usize = 2 * HEIGHT_KEY_LEN + 2 * TIME_KEY_LEN;
-const COVERAGE_KEY: &[u8] = b"canonical_backfill";
-const TAIL_COVERAGE_KEY: &[u8] = b"seeded_live_tail";
-type RawConsumerEntry = (Vec<u8>, Vec<u8>);
-const TAIL_COVERAGE_VALUE_LEN: usize = HEIGHT_KEY_LEN + 1 + HEIGHT_KEY_LEN + TIME_KEY_LEN;
 
 /// Additive transaction-component totals independent of any product wire.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -318,70 +308,72 @@ pub struct TransactionComponentSummary {
 }
 
 /// Contiguous canonical history materialized by backfill and subsequent tailing.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct TransactionComponentBackfillCoverage {
-    /// First height in the contiguous materialized range.
-    pub complete_from_height: BlockHeight,
-    /// Last height in the contiguous materialized range.
-    pub complete_through_height: BlockHeight,
-    /// Block time at `complete_from_height`.
-    pub complete_from_time_unix_seconds: i64,
-    /// Block time at `complete_through_height`.
-    pub complete_through_time_unix_seconds: i64,
-}
+pub type TransactionComponentBackfillCoverage = TimedBackfillCoverage;
 
 /// Durable live-tail interval established when ingest seeds the consumer cursor.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct TransactionComponentTailCoverage {
-    /// First height the seeded live tail expects to materialize.
-    pub boundary_height: BlockHeight,
-    /// Last contiguous tail height materialized, absent before the first block.
-    pub complete_through_height: Option<BlockHeight>,
-    /// Block time at `complete_through_height`.
-    pub complete_through_time_unix_seconds: Option<i64>,
-}
+pub type TransactionComponentTailCoverage = TimedTailCoverage;
 
-impl TransactionComponentTailCoverage {
-    /// Creates a seeded tail boundary with no materialized tail blocks yet.
-    #[must_use]
-    pub const fn from_boundary(boundary_height: BlockHeight) -> Self {
-        Self {
-            boundary_height,
-            complete_through_height: None,
-            complete_through_time_unix_seconds: None,
-        }
+struct TransactionComponentRollup;
+
+impl UtcDayRollupSpec for TransactionComponentRollup {
+    type Day = TransactionComponentDay;
+    type Encoded = [u8; SUMMARY_VALUE_LEN];
+    type Error = TransactionComponentSummaryConsumerError;
+
+    const NAME: MaterializedViewConsumerName = TRANSACTION_COMPONENT_SUMMARY_CONSUMER_NAME;
+    const CONTRIBUTION_CF: &'static str = TRANSACTION_COMPONENT_SUMMARY_COLUMN_FAMILY;
+    const INDEX_CF: &'static str = TRANSACTION_COMPONENT_SUMMARY_INDEX_COLUMN_FAMILY;
+    const DAY_CF: &'static str = TRANSACTION_COMPONENT_SUMMARY_DAY_COLUMN_FAMILY;
+    const COVERAGE: TimedCoverageSpec = TimedCoverageSpec {
+        coverage_cf: TRANSACTION_COMPONENT_SUMMARY_COVERAGE_COLUMN_FAMILY,
+        backfill_key: b"canonical_backfill",
+        tail_key: b"seeded_live_tail",
+        tail_flag: TailFlag::AfterBoundary,
+        store_error: coverage_store_error,
+    };
+    const BACKFILL_MAY_PREPEND: bool = false;
+    // Sapling-or-Orchard time extrema cannot be subtracted, so every touched
+    // day is rebuilt from its contributions.
+    const AGGREGATION: DayAggregation<Self::Day, Self::Error> = DayAggregation::Recompute;
+
+    fn contribution(block: &BlockCommitContext) -> Result<Self::Day, Self::Error> {
+        contribution_for_block(block)
+    }
+
+    fn day_start(day: &Self::Day) -> i64 {
+        day.day_start_unix_seconds
+    }
+
+    fn empty_day(day_start: i64) -> Self::Day {
+        TransactionComponentDay::empty(day_start)
+    }
+
+    fn is_empty(day: &Self::Day) -> bool {
+        day.totals.transaction_count == 0
+    }
+
+    fn add(aggregate: &mut Self::Day, day: &Self::Day) -> Result<(), Self::Error> {
+        *aggregate = aggregate
+            .checked_add(*day)
+            .ok_or(TransactionComponentSummaryConsumerError::CounterOverflow)?;
+        Ok(())
+    }
+
+    fn encode(day: &Self::Day) -> Result<Self::Encoded, Self::Error> {
+        Ok(encode_summary_value(*day))
+    }
+
+    fn decode(payload: &[u8]) -> Result<Self::Day, Self::Error> {
+        decode_summary_value(payload)
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct BlockContribution {
-    block_hash: BlockHash,
-    day: TransactionComponentDay,
-}
-
-impl TransactionComponentBackfillCoverage {
-    /// Creates a contiguous historical coverage record.
-    #[must_use]
-    pub const fn new(
-        complete_from_height: BlockHeight,
-        complete_through_height: BlockHeight,
-        complete_from_time_unix_seconds: i64,
-        complete_through_time_unix_seconds: i64,
-    ) -> Self {
-        Self {
-            complete_from_height,
-            complete_through_height,
-            complete_from_time_unix_seconds,
-            complete_through_time_unix_seconds,
-        }
-    }
-}
+type Rollup = UtcDayRollupEngine<TransactionComponentRollup>;
 
 /// Materializes transaction component contributions and UTC-day aggregates.
 #[derive(Default)]
 pub struct TransactionComponentSummaryConsumer {
-    pending_contributions: BTreeMap<[u8; CONTRIBUTION_KEY_LEN], Option<BlockContribution>>,
-    pending_height_keys: BTreeMap<BlockHeight, Option<[u8; CONTRIBUTION_KEY_LEN]>>,
+    rollup: Rollup,
 }
 
 impl TransactionComponentSummaryConsumer {
@@ -389,8 +381,7 @@ impl TransactionComponentSummaryConsumer {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            pending_contributions: BTreeMap::new(),
-            pending_height_keys: BTreeMap::new(),
+            rollup: Rollup::new(),
         }
     }
 
@@ -400,107 +391,33 @@ impl TransactionComponentSummaryConsumer {
     /// rebuilt from per-block contributions so blocks exactly at `end` are
     /// excluded.
     pub fn summary_in_time_range(
-        store: &MaterializedViewStore,
+        store: &impl MaterializedViewRead,
         start_time_unix_seconds: i64,
         end_time_unix_seconds: i64,
     ) -> Result<TransactionComponentSummary, TransactionComponentSummaryConsumerError> {
-        if start_time_unix_seconds >= end_time_unix_seconds {
-            return Err(TransactionComponentSummaryConsumerError::InvalidTimeRange {
-                start: start_time_unix_seconds,
-                end: end_time_unix_seconds,
-            });
-        }
-        let start_day = utc_day_start(start_time_unix_seconds);
-        let last_time = end_time_unix_seconds.checked_sub(1).ok_or(
-            TransactionComponentSummaryConsumerError::InvalidTimeRange {
-                start: start_time_unix_seconds,
-                end: end_time_unix_seconds,
-            },
-        )?;
-        let last_day = utc_day_start(last_time);
-        let mut days = BTreeMap::<i64, TransactionComponentDay>::new();
-
-        if start_day == last_day {
-            add_contributions_in_range(
-                store,
-                start_time_unix_seconds,
-                end_time_unix_seconds,
-                &mut days,
-            )?;
-        } else {
-            let first_day_end = start_day
-                .checked_add(SECONDS_PER_DAY)
-                .ok_or(TransactionComponentSummaryConsumerError::TimeOverflow)?;
-            if start_time_unix_seconds == start_day {
-                add_stored_day(store, start_day, &mut days)?;
-            } else {
-                add_contributions_in_range(
-                    store,
-                    start_time_unix_seconds,
-                    first_day_end,
-                    &mut days,
-                )?;
-            }
-
-            let middle_start = start_day
-                .checked_add(SECONDS_PER_DAY)
-                .ok_or(TransactionComponentSummaryConsumerError::TimeOverflow)?;
-            if middle_start < last_day {
-                add_stored_days_in_range(store, middle_start, last_day, &mut days)?;
-            }
-
-            let last_day_end = last_day
-                .checked_add(SECONDS_PER_DAY)
-                .ok_or(TransactionComponentSummaryConsumerError::TimeOverflow)?;
-            if end_time_unix_seconds == last_day_end {
-                add_stored_day(store, last_day, &mut days)?;
-            } else {
-                add_contributions_in_range(store, last_day, end_time_unix_seconds, &mut days)?;
-            }
-        }
-
+        let days =
+            Rollup::days_in_time_range(store, start_time_unix_seconds, end_time_unix_seconds)?;
         let mut totals = TransactionComponentTotals::default();
-        for day in days.values() {
+        for day in &days {
             totals = totals
                 .checked_add(day.totals)
                 .ok_or(TransactionComponentSummaryConsumerError::CounterOverflow)?;
         }
-        Ok(TransactionComponentSummary {
-            totals,
-            days: days.into_values().collect(),
-        })
+        Ok(TransactionComponentSummary { totals, days })
     }
 
     /// Reads contiguous historical coverage, when a backfill has started.
     pub fn backfill_coverage(
-        store: &MaterializedViewStore,
+        store: &impl MaterializedViewRead,
     ) -> Result<Option<TransactionComponentBackfillCoverage>, MaterializedViewStoreError> {
-        let Some(payload) = store.get_consumer(
-            TRANSACTION_COMPONENT_SUMMARY_COVERAGE_COLUMN_FAMILY,
-            COVERAGE_KEY,
-        )?
-        else {
-            return Ok(None);
-        };
-        decode_coverage(&payload)
-            .map(Some)
-            .map_err(|error| store_decode_error(&error))
+        Rollup::backfill_coverage(store)
     }
 
     /// Reads the durable seeded live-tail boundary and contiguous tail tip.
     pub fn tail_coverage(
-        store: &MaterializedViewStore,
+        store: &impl MaterializedViewRead,
     ) -> Result<Option<TransactionComponentTailCoverage>, MaterializedViewStoreError> {
-        let Some(payload) = store.get_consumer(
-            TRANSACTION_COMPONENT_SUMMARY_COVERAGE_COLUMN_FAMILY,
-            TAIL_COVERAGE_KEY,
-        )?
-        else {
-            return Ok(None);
-        };
-        decode_tail_coverage(&payload)
-            .map(Some)
-            .map_err(|error| store_decode_error(&error))
+        Rollup::tail_coverage(store)
     }
 
     /// Initializes the first height owned by a seeded live tail.
@@ -512,23 +429,7 @@ impl TransactionComponentSummaryConsumer {
         store: &MaterializedViewStore,
         boundary_height: BlockHeight,
     ) -> Result<(), TransactionComponentSummaryConsumerError> {
-        let requested = TransactionComponentTailCoverage::from_boundary(boundary_height);
-        match Self::tail_coverage(store)? {
-            None => store.put_consumer(
-                TRANSACTION_COMPONENT_SUMMARY_COVERAGE_COLUMN_FAMILY,
-                TAIL_COVERAGE_KEY,
-                &encode_tail_coverage(requested),
-            )?,
-            Some(existing) if existing == requested => {}
-            Some(_) => {
-                return Err(
-                    TransactionComponentSummaryConsumerError::TailBoundaryConflict {
-                        boundary_height: boundary_height.value(),
-                    },
-                );
-            }
-        }
-        Ok(())
+        Rollup::initialize_tail_boundary(store, boundary_height)
     }
 
     /// Widens an existing startup tail to an earlier canonical boundary.
@@ -541,21 +442,7 @@ impl TransactionComponentSummaryConsumer {
         store: &MaterializedViewStore,
         boundary_height: BlockHeight,
     ) -> Result<bool, TransactionComponentSummaryConsumerError> {
-        let Some(existing) = Self::tail_coverage(store)? else {
-            Self::initialize_tail_boundary(store, boundary_height)?;
-            return Ok(true);
-        };
-        if boundary_height >= existing.boundary_height {
-            return Ok(false);
-        }
-        store.put_consumer(
-            TRANSACTION_COMPONENT_SUMMARY_COVERAGE_COLUMN_FAMILY,
-            TAIL_COVERAGE_KEY,
-            &encode_tail_coverage(TransactionComponentTailCoverage::from_boundary(
-                boundary_height,
-            )),
-        )?;
-        Ok(true)
+        Rollup::widen_tail_boundary_for_startup(store, boundary_height)
     }
 
     /// Reads contiguous complete coverage after joining backfill to live tail.
@@ -565,66 +452,9 @@ impl TransactionComponentSummaryConsumer {
     /// ranges touch or overlap, `complete_through` advances to the live-tail
     /// endpoint.
     pub fn coverage(
-        store: &MaterializedViewStore,
+        store: &impl MaterializedViewRead,
     ) -> Result<Option<TransactionComponentBackfillCoverage>, MaterializedViewStoreError> {
-        let Some(mut coverage) = Self::backfill_coverage(store)? else {
-            return Self::tail_interval_coverage(store);
-        };
-        let Some(tail) = Self::tail_coverage(store)? else {
-            return Ok(Some(coverage));
-        };
-        let Some(tail_through_height) = tail.complete_through_height else {
-            return Ok(Some(coverage));
-        };
-        let joins_tail = coverage.complete_through_height >= tail.boundary_height
-            || coverage.complete_through_height.next() == Some(tail.boundary_height);
-        if joins_tail && tail_through_height > coverage.complete_through_height {
-            coverage.complete_through_height = tail_through_height;
-            coverage.complete_through_time_unix_seconds =
-                tail.complete_through_time_unix_seconds.ok_or_else(|| {
-                    store_decode_error(
-                        &TransactionComponentSummaryConsumerError::MalformedTailCoverage {
-                            bytes: TAIL_COVERAGE_VALUE_LEN,
-                        },
-                    )
-                })?;
-        }
-        Ok(Some(coverage))
-    }
-
-    /// Synthesizes coverage from the live tail when no backfill has run.
-    fn tail_interval_coverage(
-        store: &MaterializedViewStore,
-    ) -> Result<Option<TransactionComponentBackfillCoverage>, MaterializedViewStoreError> {
-        let Some(tail) = Self::tail_coverage(store)? else {
-            return Ok(None);
-        };
-        let Some(through_height) = tail.complete_through_height else {
-            return Ok(None);
-        };
-        let through_time = tail.complete_through_time_unix_seconds.ok_or_else(|| {
-            store_decode_error(
-                &TransactionComponentSummaryConsumerError::MalformedTailCoverage {
-                    bytes: TAIL_COVERAGE_VALUE_LEN,
-                },
-            )
-        })?;
-        let (from_time, _) =
-            height_contribution_after_batch(store, &BTreeMap::new(), tail.boundary_height)
-                .map_err(|error| store_decode_error(&error))?
-                .ok_or_else(|| {
-                    store_decode_error(
-                        &TransactionComponentSummaryConsumerError::MissingIndexedContribution {
-                            height: tail.boundary_height.value(),
-                        },
-                    )
-                })?;
-        Ok(Some(TransactionComponentBackfillCoverage::new(
-            tail.boundary_height,
-            through_height,
-            from_time,
-            through_time,
-        )))
+        Rollup::coverage(store)
     }
 
     /// Atomically writes an ordered historical block batch and coverage.
@@ -637,23 +467,8 @@ impl TransactionComponentSummaryConsumer {
         blocks: &[BlockCommitContext],
         next_coverage: TransactionComponentBackfillCoverage,
     ) -> Result<(), MaterializedViewConsumerError> {
-        validate_backfill_batch(store, blocks, next_coverage)?;
-        let mut batch = WriteBatch::default();
-        let mut ctx = MaterializedViewConsumerCtx {
-            store,
-            batch: &mut batch,
-        };
-        self.begin_batch(&mut ctx)?;
-        for block in blocks {
-            self.apply_block(block, &mut ctx)?;
-        }
-        self.finish_batch(&mut ctx)?;
-        let coverage_cf =
-            store.consumer_column_family(TRANSACTION_COMPONENT_SUMMARY_COVERAGE_COLUMN_FAMILY)?;
-        ctx.batch
-            .put_cf(&coverage_cf, COVERAGE_KEY, encode_coverage(next_coverage));
-        store.write_consumer_batch(TRANSACTION_COMPONENT_SUMMARY_SCHEMA.name, ctx.batch)?;
-        Ok(())
+        self.rollup
+            .write_backfill_batch(store, blocks, next_coverage)
     }
 
     /// Atomically seeds canonical blocks already visible at a newly joined
@@ -667,140 +482,7 @@ impl TransactionComponentSummaryConsumer {
         store: &MaterializedViewStore,
         blocks: &[BlockCommitContext],
     ) -> Result<(), MaterializedViewConsumerError> {
-        validate_tail_seed_batch(store, blocks)?;
-        let mut batch = WriteBatch::default();
-        let mut ctx = MaterializedViewConsumerCtx {
-            store,
-            batch: &mut batch,
-        };
-        self.begin_batch(&mut ctx)?;
-        for block in blocks {
-            self.apply_block(block, &mut ctx)?;
-        }
-        self.finish_batch(&mut ctx)?;
-        store.write_consumer_batch(TRANSACTION_COMPONENT_SUMMARY_SCHEMA.name, ctx.batch)?;
-        Ok(())
-    }
-
-    fn stage_day_aggregates(
-        &self,
-        ctx: &mut MaterializedViewConsumerCtx<'_>,
-    ) -> Result<(), MaterializedViewConsumerError> {
-        let affected_days: BTreeSet<i64> = self
-            .pending_contributions
-            .keys()
-            .map(|key| decode_contribution_key(key).map(|entry| utc_day_start(entry.0)))
-            .collect::<Result<_, TransactionComponentSummaryConsumerError>>()?;
-        let day_cf = ctx
-            .store
-            .consumer_column_family(TRANSACTION_COMPONENT_SUMMARY_DAY_COLUMN_FAMILY)?;
-
-        for day_start in affected_days {
-            let day_end = day_start
-                .checked_add(SECONDS_PER_DAY)
-                .ok_or(TransactionComponentSummaryConsumerError::TimeOverflow)?;
-            let persisted = read_persisted_contributions(ctx.store, day_start, day_end)?;
-            validate_persisted_day(ctx.store, day_start, persisted.values().copied())?;
-            let mut final_contributions = persisted;
-            for (key, contribution) in self.pending_contributions.range(
-                encode_contribution_key(
-                    day_start,
-                    BlockHeight::new(0),
-                    BlockHash::from_bytes([0; BLOCK_HASH_LEN]),
-                )
-                    ..encode_contribution_key(
-                        day_end,
-                        BlockHeight::new(0),
-                        BlockHash::from_bytes([0; BLOCK_HASH_LEN]),
-                    ),
-            ) {
-                match contribution {
-                    Some(contribution) => {
-                        final_contributions.insert(*key, *contribution);
-                    }
-                    None => {
-                        final_contributions.remove(key);
-                    }
-                }
-            }
-            let aggregate = aggregate_days(
-                day_start,
-                final_contributions
-                    .values()
-                    .map(|contribution| contribution.day),
-            )?;
-            let day_key = encode_time_key(day_start);
-            if aggregate.totals.transaction_count == 0 {
-                ctx.batch.delete_cf(&day_cf, day_key);
-            } else {
-                ctx.batch
-                    .put_cf(&day_cf, day_key, encode_summary_value(aggregate));
-            }
-        }
-        Ok(())
-    }
-
-    fn stage_tail_coverage(
-        &self,
-        ctx: &mut MaterializedViewConsumerCtx<'_>,
-    ) -> Result<(), MaterializedViewConsumerError> {
-        let mut tail = if let Some(tail) = Self::tail_coverage(ctx.store)? {
-            tail
-        } else {
-            let Some(boundary_height) = self
-                .pending_height_keys
-                .iter()
-                .find_map(|(height, key)| key.map(|_| *height))
-            else {
-                return Ok(());
-            };
-            TransactionComponentTailCoverage::from_boundary(boundary_height)
-        };
-        while let Some(through_height) = tail.complete_through_height {
-            if height_contribution_after_batch(
-                ctx.store,
-                &self.pending_height_keys,
-                through_height,
-            )?
-            .is_some()
-            {
-                break;
-            }
-            if through_height <= tail.boundary_height {
-                tail.complete_through_height = None;
-                tail.complete_through_time_unix_seconds = None;
-                break;
-            }
-            let previous_height = BlockHeight::new(through_height.value() - 1);
-            tail.complete_through_height = Some(previous_height);
-            tail.complete_through_time_unix_seconds = height_contribution_after_batch(
-                ctx.store,
-                &self.pending_height_keys,
-                previous_height,
-            )?
-            .map(|(time, _hash)| time);
-        }
-        loop {
-            let candidate = tail
-                .complete_through_height
-                .map_or(Some(tail.boundary_height), BlockHeight::next);
-            let Some(candidate) = candidate else {
-                break;
-            };
-            let Some((block_time, _block_hash)) =
-                height_contribution_after_batch(ctx.store, &self.pending_height_keys, candidate)?
-            else {
-                break;
-            };
-            tail.complete_through_height = Some(candidate);
-            tail.complete_through_time_unix_seconds = Some(block_time);
-        }
-        let coverage_cf = ctx
-            .store
-            .consumer_column_family(TRANSACTION_COMPONENT_SUMMARY_COVERAGE_COLUMN_FAMILY)?;
-        ctx.batch
-            .put_cf(&coverage_cf, TAIL_COVERAGE_KEY, encode_tail_coverage(tail));
-        Ok(())
+        self.rollup.write_tail_seed_batch(store, blocks)
     }
 }
 
@@ -813,8 +495,7 @@ impl BlockKeyedConsumer for TransactionComponentSummaryConsumer {
         &mut self,
         _ctx: &mut MaterializedViewConsumerCtx<'_>,
     ) -> Result<(), MaterializedViewConsumerError> {
-        self.pending_contributions.clear();
-        self.pending_height_keys.clear();
+        self.rollup.begin_batch();
         Ok(())
     }
 
@@ -823,45 +504,7 @@ impl BlockKeyedConsumer for TransactionComponentSummaryConsumer {
         block: &BlockCommitContext,
         ctx: &mut MaterializedViewConsumerCtx<'_>,
     ) -> Result<(), MaterializedViewConsumerError> {
-        let contribution = contribution_for_block(block)?;
-        let contribution_key = encode_contribution_key(
-            block.block_time_unix_seconds,
-            block.height,
-            block.block_hash,
-        );
-        match self.pending_height_keys.get(&block.height) {
-            None => validate_apply_state(ctx.store, block.height, contribution_key, contribution)?,
-            Some(None) => {}
-            Some(Some(_)) => {
-                return Err(Box::new(
-                    TransactionComponentSummaryConsumerError::DuplicateBatchHeight {
-                        height: block.height.value(),
-                    },
-                ));
-            }
-        }
-        self.pending_height_keys
-            .insert(block.height, Some(contribution_key));
-        self.pending_contributions
-            .insert(contribution_key, Some(contribution));
-
-        let contribution_cf = ctx
-            .store
-            .consumer_column_family(TRANSACTION_COMPONENT_SUMMARY_COLUMN_FAMILY)?;
-        let index_cf = ctx
-            .store
-            .consumer_column_family(TRANSACTION_COMPONENT_SUMMARY_INDEX_COLUMN_FAMILY)?;
-        ctx.batch.put_cf(
-            &contribution_cf,
-            contribution_key,
-            encode_summary_value(contribution.day),
-        );
-        ctx.batch.put_cf(
-            &index_cf,
-            encode_height_key_ascending(block.height),
-            contribution_key,
-        );
-        Ok(())
+        Ok(self.rollup.apply_block(block, ctx)?)
     }
 
     fn revert_block(
@@ -869,77 +512,20 @@ impl BlockKeyedConsumer for TransactionComponentSummaryConsumer {
         height: BlockHeight,
         ctx: &mut MaterializedViewConsumerCtx<'_>,
     ) -> Result<(), MaterializedViewConsumerError> {
-        if self.pending_height_keys.contains_key(&height) {
-            return Err(Box::new(
-                TransactionComponentSummaryConsumerError::DuplicateBatchHeight {
-                    height: height.value(),
-                },
-            ));
-        }
-        let index_key = encode_height_key_ascending(height);
-        let Some(index_payload) = ctx.store.get_consumer(
-            TRANSACTION_COMPONENT_SUMMARY_INDEX_COLUMN_FAMILY,
-            &index_key,
-        )?
-        else {
-            self.pending_height_keys.insert(height, None);
-            return Ok(());
-        };
-        let contribution_key = decode_index_payload(height, &index_payload)?;
-        let (_, indexed_height, _) = decode_contribution_key(&contribution_key)?;
-        if indexed_height != height {
-            return Err(Box::new(
-                TransactionComponentSummaryConsumerError::IndexHeightMismatch {
-                    requested_height: height.value(),
-                    indexed_height: indexed_height.value(),
-                },
-            ));
-        }
-        let Some(payload) = ctx.store.get_consumer(
-            TRANSACTION_COMPONENT_SUMMARY_COLUMN_FAMILY,
-            &contribution_key,
-        )?
-        else {
-            return Err(Box::new(
-                TransactionComponentSummaryConsumerError::MissingIndexedContribution {
-                    height: height.value(),
-                },
-            ));
-        };
-        let contribution = BlockContribution {
-            block_hash: decode_contribution_key(&contribution_key)?.2,
-            day: decode_summary_value(&payload)?,
-        };
-        validate_contribution_key(contribution_key, contribution)?;
-        self.pending_height_keys.insert(height, None);
-        self.pending_contributions.insert(contribution_key, None);
-
-        let contribution_cf = ctx
-            .store
-            .consumer_column_family(TRANSACTION_COMPONENT_SUMMARY_COLUMN_FAMILY)?;
-        let index_cf = ctx
-            .store
-            .consumer_column_family(TRANSACTION_COMPONENT_SUMMARY_INDEX_COLUMN_FAMILY)?;
-        ctx.batch.delete_cf(&contribution_cf, contribution_key);
-        ctx.batch.delete_cf(&index_cf, index_key);
-        Ok(())
+        Ok(self.rollup.revert_block(height, ctx)?)
     }
 
     fn finish_batch(
         &mut self,
         ctx: &mut MaterializedViewConsumerCtx<'_>,
     ) -> Result<(), MaterializedViewConsumerError> {
-        self.stage_day_aggregates(ctx)?;
-        self.stage_tail_coverage(ctx)?;
-        self.pending_contributions.clear();
-        self.pending_height_keys.clear();
-        Ok(())
+        Ok(self.rollup.finish_batch(ctx)?)
     }
 }
 
 fn contribution_for_block(
     block: &BlockCommitContext,
-) -> Result<BlockContribution, TransactionComponentSummaryConsumerError> {
+) -> Result<TransactionComponentDay, TransactionComponentSummaryConsumerError> {
     let day_start = utc_day_start(block.block_time_unix_seconds);
     let mut contribution = TransactionComponentDay::empty(day_start);
     for transaction in &block.transactions {
@@ -965,10 +551,7 @@ fn contribution_for_block(
             );
         }
     }
-    Ok(BlockContribution {
-        block_hash: block.block_hash,
-        day: contribution,
-    })
+    Ok(contribution)
 }
 
 fn totals_for_transaction(transaction: &TransactionFactsArtifact) -> TransactionComponentTotals {
@@ -1031,351 +614,6 @@ fn totals_for_transaction(transaction: &TransactionFactsArtifact) -> Transaction
     }
 }
 
-fn validate_apply_state(
-    store: &MaterializedViewStore,
-    height: BlockHeight,
-    expected_key: [u8; CONTRIBUTION_KEY_LEN],
-    expected_contribution: BlockContribution,
-) -> Result<(), TransactionComponentSummaryConsumerError> {
-    let index_key = encode_height_key_ascending(height);
-    let index_payload = store.get_consumer(
-        TRANSACTION_COMPONENT_SUMMARY_INDEX_COLUMN_FAMILY,
-        &index_key,
-    )?;
-    let contribution_payload =
-        store.get_consumer(TRANSACTION_COMPONENT_SUMMARY_COLUMN_FAMILY, &expected_key)?;
-    match (index_payload, contribution_payload) {
-        (None, None) => Ok(()),
-        (Some(index_payload), Some(contribution_payload)) => {
-            let stored_key = decode_index_payload(height, &index_payload)?;
-            let stored_contribution = BlockContribution {
-                block_hash: decode_contribution_key(&stored_key)?.2,
-                day: decode_summary_value(&contribution_payload)?,
-            };
-            validate_contribution_key(stored_key, stored_contribution)?;
-            if stored_key == expected_key && stored_contribution == expected_contribution {
-                Ok(())
-            } else {
-                Err(
-                    TransactionComponentSummaryConsumerError::ConflictingHeight {
-                        height: height.value(),
-                    },
-                )
-            }
-        }
-        (Some(_), None) | (None, Some(_)) => Err(
-            TransactionComponentSummaryConsumerError::IncompleteHeightState {
-                height: height.value(),
-            },
-        ),
-    }
-}
-
-fn height_contribution_after_batch(
-    store: &MaterializedViewStore,
-    pending_height_keys: &BTreeMap<BlockHeight, Option<[u8; CONTRIBUTION_KEY_LEN]>>,
-    height: BlockHeight,
-) -> Result<Option<(i64, BlockHash)>, TransactionComponentSummaryConsumerError> {
-    if let Some(pending_key) = pending_height_keys.get(&height) {
-        return pending_key
-            .map(|key| decode_contribution_key(&key).map(|(time, _, hash)| (time, hash)))
-            .transpose();
-    }
-    let Some(index_payload) = store.get_consumer(
-        TRANSACTION_COMPONENT_SUMMARY_INDEX_COLUMN_FAMILY,
-        &encode_height_key_ascending(height),
-    )?
-    else {
-        return Ok(None);
-    };
-    let contribution_key = decode_index_payload(height, &index_payload)?;
-    let (block_time, indexed_height, block_hash) = decode_contribution_key(&contribution_key)?;
-    if indexed_height != height {
-        return Err(
-            TransactionComponentSummaryConsumerError::IndexHeightMismatch {
-                requested_height: height.value(),
-                indexed_height: indexed_height.value(),
-            },
-        );
-    }
-    let Some(payload) = store.get_consumer(
-        TRANSACTION_COMPONENT_SUMMARY_COLUMN_FAMILY,
-        &contribution_key,
-    )?
-    else {
-        return Err(
-            TransactionComponentSummaryConsumerError::MissingIndexedContribution {
-                height: height.value(),
-            },
-        );
-    };
-    validate_contribution_key(
-        contribution_key,
-        BlockContribution {
-            block_hash,
-            day: decode_summary_value(&payload)?,
-        },
-    )?;
-    Ok(Some((block_time, block_hash)))
-}
-
-fn validate_backfill_batch(
-    store: &MaterializedViewStore,
-    blocks: &[BlockCommitContext],
-    next: TransactionComponentBackfillCoverage,
-) -> Result<(), MaterializedViewConsumerError> {
-    let Some(first) = blocks.first() else {
-        return Err(Box::new(
-            TransactionComponentSummaryConsumerError::EmptyBackfill,
-        ));
-    };
-    let last = blocks
-        .last()
-        .ok_or(TransactionComponentSummaryConsumerError::EmptyBackfill)?;
-    for pair in blocks.windows(2) {
-        if pair[0].height.next() != Some(pair[1].height) {
-            return Err(Box::new(
-                TransactionComponentSummaryConsumerError::CoverageDiscontinuous,
-            ));
-        }
-    }
-    let invalid_coverage_bounds = next.complete_from_height > next.complete_through_height;
-    let last_block_mismatch = last.height != next.complete_through_height
-        || last.block_time_unix_seconds != next.complete_through_time_unix_seconds;
-    if invalid_coverage_bounds || last_block_mismatch {
-        return Err(Box::new(
-            TransactionComponentSummaryConsumerError::CoverageDiscontinuous,
-        ));
-    }
-    match TransactionComponentSummaryConsumer::backfill_coverage(store)? {
-        None if first.height == next.complete_from_height
-            && first.block_time_unix_seconds == next.complete_from_time_unix_seconds => {}
-        Some(existing)
-            if existing.complete_from_height == next.complete_from_height
-                && existing.complete_from_time_unix_seconds
-                    == next.complete_from_time_unix_seconds
-                && existing.complete_through_height.next() == Some(first.height) => {}
-        None | Some(_) => {
-            return Err(Box::new(
-                TransactionComponentSummaryConsumerError::CoverageDiscontinuous,
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn validate_tail_seed_batch(
-    store: &MaterializedViewStore,
-    blocks: &[BlockCommitContext],
-) -> Result<(), MaterializedViewConsumerError> {
-    let Some(first) = blocks.first() else {
-        return Err(Box::new(
-            TransactionComponentSummaryConsumerError::EmptyBackfill,
-        ));
-    };
-    for pair in blocks.windows(2) {
-        if pair[0].height.next() != Some(pair[1].height) {
-            return Err(Box::new(
-                TransactionComponentSummaryConsumerError::CoverageDiscontinuous,
-            ));
-        }
-    }
-    let tail = TransactionComponentSummaryConsumer::tail_coverage(store)?.ok_or_else(|| {
-        Box::new(TransactionComponentSummaryConsumerError::CoverageDiscontinuous)
-            as MaterializedViewConsumerError
-    })?;
-    let expected_first = tail
-        .complete_through_height
-        .map_or(Some(tail.boundary_height), BlockHeight::next)
-        .ok_or_else(|| {
-            Box::new(TransactionComponentSummaryConsumerError::CoverageDiscontinuous)
-                as MaterializedViewConsumerError
-        })?;
-    if first.height != expected_first {
-        return Err(Box::new(
-            TransactionComponentSummaryConsumerError::CoverageDiscontinuous,
-        ));
-    }
-    Ok(())
-}
-
-fn read_persisted_contributions(
-    store: &MaterializedViewStore,
-    start: i64,
-    end: i64,
-) -> Result<
-    BTreeMap<[u8; CONTRIBUTION_KEY_LEN], BlockContribution>,
-    TransactionComponentSummaryConsumerError,
-> {
-    let entries = contribution_entries_in_range(store, start, end)?;
-    let mut contributions = BTreeMap::new();
-    for (key, payload) in entries {
-        let key: [u8; CONTRIBUTION_KEY_LEN] = key
-            .try_into()
-            .map_err(|_| TransactionComponentSummaryConsumerError::MalformedContributionKey)?;
-        let contribution = BlockContribution {
-            block_hash: decode_contribution_key(&key)?.2,
-            day: decode_summary_value(&payload)?,
-        };
-        validate_contribution_key(key, contribution)?;
-        contributions.insert(key, contribution);
-    }
-    Ok(contributions)
-}
-
-fn validate_persisted_day(
-    store: &MaterializedViewStore,
-    day_start: i64,
-    contributions: impl Iterator<Item = BlockContribution>,
-) -> Result<(), TransactionComponentSummaryConsumerError> {
-    let expected = aggregate_days(
-        day_start,
-        contributions.map(|contribution| contribution.day),
-    )?;
-    let stored = store.get_consumer(
-        TRANSACTION_COMPONENT_SUMMARY_DAY_COLUMN_FAMILY,
-        &encode_time_key(day_start),
-    )?;
-    match (stored, expected.totals.transaction_count) {
-        (None, 0) => Ok(()),
-        (Some(payload), count) if count > 0 => {
-            let actual = decode_summary_value(&payload)?;
-            if actual == expected {
-                Ok(())
-            } else {
-                Err(TransactionComponentSummaryConsumerError::ConflictingDay { day_start })
-            }
-        }
-        (None, _) | (Some(_), 0) => {
-            Err(TransactionComponentSummaryConsumerError::ConflictingDay { day_start })
-        }
-        (Some(_), _) => unreachable!(),
-    }
-}
-
-fn aggregate_days(
-    day_start: i64,
-    mut contributions: impl Iterator<Item = TransactionComponentDay>,
-) -> Result<TransactionComponentDay, TransactionComponentSummaryConsumerError> {
-    contributions.try_fold(
-        TransactionComponentDay::empty(day_start),
-        |aggregate, contribution| {
-            aggregate
-                .checked_add(contribution)
-                .ok_or(TransactionComponentSummaryConsumerError::CounterOverflow)
-        },
-    )
-}
-
-fn add_contributions_in_range(
-    store: &MaterializedViewStore,
-    start: i64,
-    end: i64,
-    days: &mut BTreeMap<i64, TransactionComponentDay>,
-) -> Result<(), TransactionComponentSummaryConsumerError> {
-    for (key, payload) in contribution_entries_in_range(store, start, end)? {
-        let key: [u8; CONTRIBUTION_KEY_LEN] = key
-            .try_into()
-            .map_err(|_| TransactionComponentSummaryConsumerError::MalformedContributionKey)?;
-        let contribution = BlockContribution {
-            block_hash: decode_contribution_key(&key)?.2,
-            day: decode_summary_value(&payload)?,
-        };
-        validate_contribution_key(key, contribution)?;
-        add_day(days, contribution.day)?;
-    }
-    Ok(())
-}
-
-fn contribution_entries_in_range(
-    store: &MaterializedViewStore,
-    start: i64,
-    end: i64,
-) -> Result<Vec<RawConsumerEntry>, TransactionComponentSummaryConsumerError> {
-    if start >= end {
-        return Ok(Vec::new());
-    }
-    let last_time = end
-        .checked_sub(1)
-        .ok_or(TransactionComponentSummaryConsumerError::TimeOverflow)?;
-    Ok(store.range_iterate_consumer(
-        TRANSACTION_COMPONENT_SUMMARY_COLUMN_FAMILY,
-        &encode_contribution_key(
-            start,
-            BlockHeight::new(0),
-            BlockHash::from_bytes([0; BLOCK_HASH_LEN]),
-        ),
-        &encode_contribution_key(
-            last_time,
-            BlockHeight::new(u32::MAX),
-            BlockHash::from_bytes([u8::MAX; BLOCK_HASH_LEN]),
-        ),
-        usize::MAX,
-    )?)
-}
-
-fn add_stored_day(
-    store: &MaterializedViewStore,
-    day_start: i64,
-    days: &mut BTreeMap<i64, TransactionComponentDay>,
-) -> Result<(), TransactionComponentSummaryConsumerError> {
-    let Some(payload) = store.get_consumer(
-        TRANSACTION_COMPONENT_SUMMARY_DAY_COLUMN_FAMILY,
-        &encode_time_key(day_start),
-    )?
-    else {
-        return Ok(());
-    };
-    let day = decode_summary_value(&payload)?;
-    if day.day_start_unix_seconds != day_start {
-        return Err(TransactionComponentSummaryConsumerError::ConflictingDay { day_start });
-    }
-    add_day(days, day)
-}
-
-fn add_stored_days_in_range(
-    store: &MaterializedViewStore,
-    start_day: i64,
-    end_day_exclusive: i64,
-    days: &mut BTreeMap<i64, TransactionComponentDay>,
-) -> Result<(), TransactionComponentSummaryConsumerError> {
-    let last_day = end_day_exclusive
-        .checked_sub(SECONDS_PER_DAY)
-        .ok_or(TransactionComponentSummaryConsumerError::TimeOverflow)?;
-    for (key, payload) in store.range_iterate_consumer(
-        TRANSACTION_COMPONENT_SUMMARY_DAY_COLUMN_FAMILY,
-        &encode_time_key(start_day),
-        &encode_time_key(last_day),
-        usize::MAX,
-    )? {
-        let day_start = decode_time_key(&key)?;
-        let day = decode_summary_value(&payload)?;
-        if day.day_start_unix_seconds != day_start {
-            return Err(TransactionComponentSummaryConsumerError::ConflictingDay { day_start });
-        }
-        add_day(days, day)?;
-    }
-    Ok(())
-}
-
-fn add_day(
-    days: &mut BTreeMap<i64, TransactionComponentDay>,
-    day: TransactionComponentDay,
-) -> Result<(), TransactionComponentSummaryConsumerError> {
-    let aggregate = days
-        .get(&day.day_start_unix_seconds)
-        .copied()
-        .unwrap_or_else(|| TransactionComponentDay::empty(day.day_start_unix_seconds))
-        .checked_add(day)
-        .ok_or(TransactionComponentSummaryConsumerError::CounterOverflow)?;
-    days.insert(day.day_start_unix_seconds, aggregate);
-    Ok(())
-}
-
-fn utc_day_start(unix_seconds: i64) -> i64 {
-    unix_seconds.div_euclid(SECONDS_PER_DAY) * SECONDS_PER_DAY
-}
-
 fn min_optional(left: Option<i64>, right: Option<i64>) -> Option<i64> {
     match (left, right) {
         (Some(left), Some(right)) => Some(left.min(right)),
@@ -1390,75 +628,6 @@ fn max_optional(left: Option<i64>, right: Option<i64>) -> Option<i64> {
         (Some(timestamp), None) | (None, Some(timestamp)) => Some(timestamp),
         (None, None) => None,
     }
-}
-
-fn encode_time_key(unix_seconds: i64) -> [u8; TIME_KEY_LEN] {
-    (unix_seconds.cast_unsigned() ^ (1_u64 << 63)).to_be_bytes()
-}
-
-fn decode_time_key(key: &[u8]) -> Result<i64, TransactionComponentSummaryConsumerError> {
-    let bytes: [u8; TIME_KEY_LEN] = key
-        .try_into()
-        .map_err(|_| TransactionComponentSummaryConsumerError::MalformedTimeKey)?;
-    Ok((u64::from_be_bytes(bytes) ^ (1_u64 << 63)).cast_signed())
-}
-
-fn encode_contribution_key(
-    unix_seconds: i64,
-    height: BlockHeight,
-    block_hash: BlockHash,
-) -> [u8; CONTRIBUTION_KEY_LEN] {
-    let mut key = [0_u8; CONTRIBUTION_KEY_LEN];
-    key[..TIME_KEY_LEN].copy_from_slice(&encode_time_key(unix_seconds));
-    key[TIME_KEY_LEN..TIME_KEY_LEN + HEIGHT_KEY_LEN]
-        .copy_from_slice(&encode_height_key_ascending(height));
-    key[TIME_KEY_LEN + HEIGHT_KEY_LEN..].copy_from_slice(&encode_internal_block_hash(block_hash));
-    key
-}
-
-fn decode_contribution_key(
-    key: &[u8],
-) -> Result<(i64, BlockHeight, BlockHash), TransactionComponentSummaryConsumerError> {
-    if key.len() != CONTRIBUTION_KEY_LEN {
-        return Err(TransactionComponentSummaryConsumerError::MalformedContributionKey);
-    }
-    let unix_seconds = decode_time_key(&key[..TIME_KEY_LEN])?;
-    let height = decode_height_key_ascending(&key[TIME_KEY_LEN..TIME_KEY_LEN + HEIGHT_KEY_LEN])
-        .map_err(|_| TransactionComponentSummaryConsumerError::MalformedContributionKey)?;
-    let block_hash = decode_internal_block_hash(&key[TIME_KEY_LEN + HEIGHT_KEY_LEN..])
-        .map_err(|_| TransactionComponentSummaryConsumerError::MalformedContributionKey)?;
-    Ok((unix_seconds, height, block_hash))
-}
-
-fn decode_index_payload(
-    height: BlockHeight,
-    payload: &[u8],
-) -> Result<[u8; CONTRIBUTION_KEY_LEN], TransactionComponentSummaryConsumerError> {
-    payload.try_into().map_err(
-        |_| TransactionComponentSummaryConsumerError::MalformedHeightIndex {
-            height: height.value(),
-            bytes: payload.len(),
-        },
-    )
-}
-
-fn validate_contribution_key(
-    key: [u8; CONTRIBUTION_KEY_LEN],
-    contribution: BlockContribution,
-) -> Result<(), TransactionComponentSummaryConsumerError> {
-    let (block_time, _, block_hash) = decode_contribution_key(&key)?;
-    if block_hash != contribution.block_hash {
-        return Err(TransactionComponentSummaryConsumerError::ContributionHashMismatch);
-    }
-    if utc_day_start(block_time) != contribution.day.day_start_unix_seconds {
-        return Err(
-            TransactionComponentSummaryConsumerError::ContributionDayMismatch {
-                block_time,
-                day_start: contribution.day.day_start_unix_seconds,
-            },
-        );
-    }
-    Ok(())
 }
 
 fn encode_summary_value(summary: TransactionComponentDay) -> [u8; SUMMARY_VALUE_LEN] {
@@ -1566,158 +735,66 @@ fn malformed_summary_value(payload: &[u8]) -> TransactionComponentSummaryConsume
     }
 }
 
-fn encode_coverage(coverage: TransactionComponentBackfillCoverage) -> [u8; COVERAGE_VALUE_LEN] {
-    let mut payload = [0_u8; COVERAGE_VALUE_LEN];
-    payload[..HEIGHT_KEY_LEN]
-        .copy_from_slice(&encode_height_key_ascending(coverage.complete_from_height));
-    payload[HEIGHT_KEY_LEN..2 * HEIGHT_KEY_LEN].copy_from_slice(&encode_height_key_ascending(
-        coverage.complete_through_height,
-    ));
-    payload[2 * HEIGHT_KEY_LEN..2 * HEIGHT_KEY_LEN + TIME_KEY_LEN]
-        .copy_from_slice(&coverage.complete_from_time_unix_seconds.to_be_bytes());
-    payload[2 * HEIGHT_KEY_LEN + TIME_KEY_LEN..]
-        .copy_from_slice(&coverage.complete_through_time_unix_seconds.to_be_bytes());
-    payload
-}
-
-fn decode_coverage(
-    payload: &[u8],
-) -> Result<TransactionComponentBackfillCoverage, TransactionComponentSummaryConsumerError> {
-    if payload.len() != COVERAGE_VALUE_LEN {
-        return Err(
-            TransactionComponentSummaryConsumerError::MalformedCoverage {
-                bytes: payload.len(),
-            },
-        );
-    }
-    let complete_from_height =
-        decode_height_key_ascending(&payload[..HEIGHT_KEY_LEN]).map_err(|_| {
-            TransactionComponentSummaryConsumerError::MalformedCoverage {
-                bytes: payload.len(),
-            }
-        })?;
-    let complete_through_height =
-        decode_height_key_ascending(&payload[HEIGHT_KEY_LEN..2 * HEIGHT_KEY_LEN]).map_err(
-            |_| TransactionComponentSummaryConsumerError::MalformedCoverage {
-                bytes: payload.len(),
-            },
-        )?;
-    let complete_from_time_unix_seconds = i64::from_be_bytes(
-        payload[2 * HEIGHT_KEY_LEN..2 * HEIGHT_KEY_LEN + TIME_KEY_LEN]
-            .try_into()
-            .map_err(
-                |_| TransactionComponentSummaryConsumerError::MalformedCoverage {
-                    bytes: payload.len(),
-                },
-            )?,
-    );
-    let complete_through_time_unix_seconds = i64::from_be_bytes(
-        payload[2 * HEIGHT_KEY_LEN + TIME_KEY_LEN..]
-            .try_into()
-            .map_err(
-                |_| TransactionComponentSummaryConsumerError::MalformedCoverage {
-                    bytes: payload.len(),
-                },
-            )?,
-    );
-    if complete_from_height > complete_through_height {
-        return Err(
-            TransactionComponentSummaryConsumerError::MalformedCoverage {
-                bytes: payload.len(),
-            },
-        );
-    }
-    Ok(TransactionComponentBackfillCoverage::new(
-        complete_from_height,
-        complete_through_height,
-        complete_from_time_unix_seconds,
-        complete_through_time_unix_seconds,
-    ))
-}
-
-fn encode_tail_coverage(
-    coverage: TransactionComponentTailCoverage,
-) -> [u8; TAIL_COVERAGE_VALUE_LEN] {
-    let mut payload = [0_u8; TAIL_COVERAGE_VALUE_LEN];
-    payload[..HEIGHT_KEY_LEN]
-        .copy_from_slice(&encode_height_key_ascending(coverage.boundary_height));
-    if let (Some(through_height), Some(through_time)) = (
-        coverage.complete_through_height,
-        coverage.complete_through_time_unix_seconds,
-    ) {
-        payload[HEIGHT_KEY_LEN] = 1;
-        payload[HEIGHT_KEY_LEN + 1..HEIGHT_KEY_LEN + 1 + HEIGHT_KEY_LEN]
-            .copy_from_slice(&encode_height_key_ascending(through_height));
-        payload[HEIGHT_KEY_LEN + 1 + HEIGHT_KEY_LEN..].copy_from_slice(&through_time.to_be_bytes());
-    }
-    payload
-}
-
-fn decode_tail_coverage(
-    payload: &[u8],
-) -> Result<TransactionComponentTailCoverage, TransactionComponentSummaryConsumerError> {
-    if payload.len() != TAIL_COVERAGE_VALUE_LEN {
-        return Err(
-            TransactionComponentSummaryConsumerError::MalformedTailCoverage {
-                bytes: payload.len(),
-            },
-        );
-    }
-    let boundary_height =
-        decode_height_key_ascending(&payload[..HEIGHT_KEY_LEN]).map_err(|_| {
-            TransactionComponentSummaryConsumerError::MalformedTailCoverage {
-                bytes: payload.len(),
-            }
-        })?;
-    match payload[HEIGHT_KEY_LEN] {
-        0 if payload[HEIGHT_KEY_LEN + 1..].iter().all(|byte| *byte == 0) => Ok(
-            TransactionComponentTailCoverage::from_boundary(boundary_height),
-        ),
-        1 => {
-            let complete_through_height = decode_height_key_ascending(
-                &payload[HEIGHT_KEY_LEN + 1..HEIGHT_KEY_LEN + 1 + HEIGHT_KEY_LEN],
-            )
-            .map_err(|_| {
-                TransactionComponentSummaryConsumerError::MalformedTailCoverage {
-                    bytes: payload.len(),
-                }
-            })?;
-            let complete_through_time_unix_seconds = i64::from_be_bytes(
-                payload[HEIGHT_KEY_LEN + 1 + HEIGHT_KEY_LEN..]
-                    .try_into()
-                    .map_err(|_| {
-                        TransactionComponentSummaryConsumerError::MalformedTailCoverage {
-                            bytes: payload.len(),
-                        }
-                    })?,
-            );
-            if complete_through_height < boundary_height {
-                return Err(
-                    TransactionComponentSummaryConsumerError::MalformedTailCoverage {
-                        bytes: payload.len(),
-                    },
-                );
-            }
-            Ok(TransactionComponentTailCoverage {
-                boundary_height,
-                complete_through_height: Some(complete_through_height),
-                complete_through_time_unix_seconds: Some(complete_through_time_unix_seconds),
-            })
-        }
-        _ => Err(
-            TransactionComponentSummaryConsumerError::MalformedTailCoverage {
-                bytes: payload.len(),
-            },
-        ),
-    }
-}
-
-fn store_decode_error(
-    error: &TransactionComponentSummaryConsumerError,
-) -> MaterializedViewStoreError {
+fn coverage_store_error(fault: CoverageFault) -> MaterializedViewStoreError {
     MaterializedViewStoreError::ConsumerPayloadDecode {
         name: TRANSACTION_COMPONENT_SUMMARY_COVERAGE_COLUMN_FAMILY,
-        reason: error.to_string(),
+        reason: TransactionComponentSummaryConsumerError::from(fault).to_string(),
+    }
+}
+
+impl From<CoverageFault> for TransactionComponentSummaryConsumerError {
+    fn from(fault: CoverageFault) -> Self {
+        match fault {
+            CoverageFault::MalformedBackfill { bytes }
+            | CoverageFault::InvertedBackfill { bytes } => Self::MalformedCoverage { bytes },
+            CoverageFault::MalformedTail { bytes } | CoverageFault::InvertedTail { bytes } => {
+                Self::MalformedTailCoverage { bytes }
+            }
+            CoverageFault::TailBoundaryConflict { boundary_height } => {
+                Self::TailBoundaryConflict { boundary_height }
+            }
+            CoverageFault::EmptyBatch => Self::EmptyBackfill,
+            CoverageFault::Discontinuous => Self::CoverageDiscontinuous,
+        }
+    }
+}
+
+impl From<RollupFault> for TransactionComponentSummaryConsumerError {
+    fn from(fault: RollupFault) -> Self {
+        match fault {
+            RollupFault::InvalidTimeRange { start, end } => Self::InvalidTimeRange { start, end },
+            RollupFault::TimeOverflow => Self::TimeOverflow,
+            RollupFault::MalformedContributionKey => Self::MalformedContributionKey,
+            RollupFault::MalformedTimeKey => Self::MalformedTimeKey,
+            RollupFault::MalformedHeightIndex { height, bytes } => {
+                Self::MalformedHeightIndex { height, bytes }
+            }
+            RollupFault::ContributionDayMismatch {
+                block_time,
+                day_start,
+            } => Self::ContributionDayMismatch {
+                block_time,
+                day_start,
+            },
+            RollupFault::IndexHeightMismatch {
+                requested_height,
+                indexed_height,
+            } => Self::IndexHeightMismatch {
+                requested_height,
+                indexed_height,
+            },
+            RollupFault::MissingIndexedContribution { height } => {
+                Self::MissingIndexedContribution { height }
+            }
+            RollupFault::IncompleteHeightState { height } => Self::IncompleteHeightState { height },
+            RollupFault::ConflictingHeight { height } => Self::ConflictingHeight { height },
+            RollupFault::DuplicateBatchHeight { height } => Self::DuplicateBatchHeight { height },
+            RollupFault::StoredDayMismatch {
+                expected: day_start,
+                ..
+            }
+            | RollupFault::ConflictingDay { day_start } => Self::ConflictingDay { day_start },
+        }
     }
 }
 
@@ -1853,17 +930,18 @@ mod tests {
     use zinder_store::RocksDbResourceBudget;
 
     use super::{
-        SECONDS_PER_DAY, TRANSACTION_COMPONENT_SUMMARY_CONSUMER_NAME,
+        TRANSACTION_COMPONENT_SUMMARY_CONSUMER_NAME,
         TRANSACTION_COMPONENT_SUMMARY_DAY_COLUMN_FAMILY, TRANSACTION_COMPONENT_SUMMARY_SCHEMA,
         TransactionComponentBackfillCoverage, TransactionComponentSummaryConsumer,
         TransactionComponentSummaryConsumerError, TransactionComponentTailCoverage,
         totals_for_transaction,
     };
+    use crate::consumer::rollup_kit::{SECONDS_PER_DAY, encode_time_key};
     use crate::consumer::{
         BlockCommitContext, BlockCommitInput, BlockKeyedConsumer, MaterializedViewConsumerCtx,
         TransparentSpendFacts,
     };
-    use crate::{MaterializedViewStore, MaterializedViewStoreOptions};
+    use crate::{MaterializedViewRead, MaterializedViewStore, MaterializedViewStoreOptions};
 
     type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -2542,7 +1620,7 @@ mod tests {
         write_blocks(&store, &mut consumer, &[block(100, 1, 10, &[counts])])?;
         store.put_consumer(
             TRANSACTION_COMPONENT_SUMMARY_DAY_COLUMN_FAMILY,
-            &super::encode_time_key(0),
+            &encode_time_key(0),
             b"malformed",
         )?;
 

@@ -5,8 +5,8 @@ use tempfile::tempdir;
 use zinder_core::{BlockHash, BlockHeight, ValuePoolBalance};
 use zinder_materialized_views::{
     BlockCommitContext, BlockCommitInput, BlockKeyedConsumer, BlockValuePoolBalanceFacts,
-    MaterializedViewConsumerCtx, MaterializedViewStore, MaterializedViewStoreOptions,
-    TransparentSpendFacts, VALUE_POOL_BALANCE_HISTORY_COLUMN_FAMILY,
+    MaterializedViewConsumerCtx, MaterializedViewRead, MaterializedViewStore,
+    MaterializedViewStoreOptions, TransparentSpendFacts, VALUE_POOL_BALANCE_HISTORY_COLUMN_FAMILY,
     VALUE_POOL_BALANCE_HISTORY_SCHEMA, ValuePoolBalanceBackfillCoverage,
     ValuePoolBalanceHistoryConsumer, ValuePoolBalancePoint, ValuePoolBalanceTailCoverage,
 };

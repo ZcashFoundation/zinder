@@ -12,20 +12,15 @@
 compile_error!("Zinder supports only 32-bit and 64-bit pointer-width targets.");
 
 mod canonical_block_context;
-mod conventional_fee_distribution_backfill;
 mod error;
 mod materialized_view_replay;
 mod replay_schedule;
 pub mod runtime;
-mod transaction_component_backfill;
+mod settled_backfill;
 mod writer_phase;
 
 pub use canonical_block_context::{
     CanonicalBlockContextReader, PrevoutCache, require_genesis_complete_history,
-};
-pub use conventional_fee_distribution_backfill::{
-    ConventionalFeeDistributionBackfillConfig, ConventionalFeeDistributionBackfillContext,
-    spawn_conventional_fee_distribution_backfill_task,
 };
 pub use error::MaterializerError;
 pub use materialized_view_replay::{
@@ -36,9 +31,9 @@ pub use materialized_view_replay::{
     spawn_undo_index_pruning_task, wait_for_view_work_admission,
 };
 pub use replay_schedule::{MaterializedViewReplayConfig, ViewBackfillGate};
-pub use transaction_component_backfill::{
-    TransactionComponentBackfillConfig, TransactionComponentBackfillContext,
-    spawn_transaction_component_backfill_task,
+pub use settled_backfill::{
+    SettledBackfillConfig, SettledBackfillContext,
+    spawn_conventional_fee_distribution_backfill_task, spawn_transaction_component_backfill_task,
 };
 pub use writer_phase::{WRITER_PHASE_POLL_INTERVAL, spawn_writer_phase_observer};
 

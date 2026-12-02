@@ -26,17 +26,55 @@ pub(crate) async fn resolve_chain_epoch(
     wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
     at_epoch_id: Option<u64>,
 ) -> Result<wallet::ChainEpoch, Status> {
-    within_wallet_query_deadline(
+    response_chain_epoch(visible_tip_response(wallet_client, at_epoch_id).await?)
+}
+
+/// Resolves the current chain epoch together with the height of the visible
+/// tip block the same `WalletQuery.VisibleTipBlock` response names.
+pub(crate) async fn resolve_visible_tip(
+    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+) -> Result<(wallet::ChainEpoch, u32), Status> {
+    let response = visible_tip_response(wallet_client, None).await?;
+    let tip_height = response
+        .visible_tip_block
+        .as_ref()
+        .ok_or_else(|| {
+            ExplorerError::internal("VisibleTipBlockResponse.visible_tip_block missing")
+        })?
+        .height;
+    Ok((response_chain_epoch(response)?, tip_height))
+}
+
+/// Returns the height of `chain_epoch`'s visible tip.
+pub(crate) fn visible_tip_height(chain_epoch: &wallet::ChainEpoch) -> Result<u32, Status> {
+    chain_epoch
+        .visible_tip
+        .as_ref()
+        .map(|tip| tip.height)
+        .ok_or_else(|| ExplorerError::internal("ChainEpoch.visible_tip missing").into())
+}
+
+async fn visible_tip_response(
+    wallet_client: &mut WalletQueryClient<AuthenticatedChannel>,
+    at_epoch_id: Option<u64>,
+) -> Result<wallet::VisibleTipBlockResponse, Status> {
+    Ok(within_wallet_query_deadline(
         "VisibleTipBlock",
         wallet_client.visible_tip_block(Request::new(VisibleTipBlockRequest { at_epoch_id })),
     )
     .await??
-    .into_inner()
-    .chain_view
-    .and_then(|chain_view| chain_view.chain_epoch)
-    .ok_or_else(|| {
-        ExplorerError::internal("VisibleTipBlockResponse.chain_view.chain_epoch missing").into()
-    })
+    .into_inner())
+}
+
+fn response_chain_epoch(
+    response: wallet::VisibleTipBlockResponse,
+) -> Result<wallet::ChainEpoch, Status> {
+    response
+        .chain_view
+        .and_then(|chain_view| chain_view.chain_epoch)
+        .ok_or_else(|| {
+            ExplorerError::internal("VisibleTipBlockResponse.chain_view.chain_epoch missing").into()
+        })
 }
 
 /// Resolves `selector` to the block that holds it on `chain_epoch`'s chain

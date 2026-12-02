@@ -16,6 +16,7 @@ use rust_rocksdb::WriteBatch;
 use zinder_core::wire::{encode_address_script_hash, encode_height_key_ascending};
 use zinder_core::{BlockHash, BlockHeight, BlockId, TransparentAddressScriptHash};
 
+use crate::MaterializedViewRead;
 use crate::consumer::address_value_event::{AddressValueEventKind, address_value_events};
 use crate::consumer::{
     BlockCommitContext, BlockKeyedConsumer, MaterializedViewConsumerCtx,
@@ -2614,6 +2615,7 @@ impl TransparentAddressRankingConsumerError {
 
 #[cfg(test)]
 mod tests {
+    use crate::MaterializedViewRead;
     use std::{collections::HashMap, error::Error, sync::Arc};
 
     use super::{

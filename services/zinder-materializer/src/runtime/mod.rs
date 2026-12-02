@@ -25,11 +25,10 @@ use zinder_store::{
 };
 
 use crate::{
-    ConventionalFeeDistributionBackfillConfig, ConventionalFeeDistributionBackfillContext,
     DEFAULT_MATERIALIZED_VIEW_TAILER_POLL_INTERVAL, MaterializedViewReplayConfig,
-    MaterializedViewTailer, MaterializerError, ReplayPrevoutCaches,
-    TransactionComponentBackfillConfig, TransactionComponentBackfillContext, ViewBackfillGate,
-    VolumeSpaceGuard, open_primary_materialized_view_store, require_genesis_complete_history,
+    MaterializedViewTailer, MaterializerError, ReplayPrevoutCaches, SettledBackfillConfig,
+    SettledBackfillContext, ViewBackfillGate, VolumeSpaceGuard,
+    open_primary_materialized_view_store, require_genesis_complete_history,
     seed_backfill_owned_consumer_cursors, spawn_conventional_fee_distribution_backfill_task,
     spawn_materialized_view_replay_budget_metrics_task, spawn_materialized_view_tailer_task,
     spawn_transaction_component_backfill_task, spawn_undo_index_pruning_task,
@@ -393,19 +392,17 @@ async fn await_view_workers(
         budget_metrics,
         tailer,
     } = workers;
+    let backfill_context =
+        SettledBackfillContext::new(canonical, activations, materialized_view_store);
     let conventional_fee_distribution_backfill = spawn_conventional_fee_distribution_backfill_task(
-        ConventionalFeeDistributionBackfillConfig::DEFAULT,
-        ConventionalFeeDistributionBackfillContext::new(
-            Arc::clone(&canonical),
-            Arc::clone(&activations),
-            materialized_view_store.clone(),
-        ),
+        SettledBackfillConfig::DEFAULT,
+        backfill_context.clone(),
         backfill_gate.clone(),
         cancel.clone(),
     );
     let transaction_component_backfill = spawn_transaction_component_backfill_task(
-        TransactionComponentBackfillConfig::DEFAULT,
-        TransactionComponentBackfillContext::new(canonical, activations, materialized_view_store),
+        SettledBackfillConfig::DEFAULT,
+        backfill_context,
         backfill_gate,
         cancel,
     );

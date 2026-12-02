@@ -21,13 +21,12 @@ use zinder_proto::v1::explorer::{
 };
 use zinder_proto::wire::encode_privacy_shape;
 
-use crate::MaterializedViewState;
+use crate::MaterializedViewRead;
 use crate::consumer::{
-    BlockCommitContext, BlockKeyedConsumer, MaterializedViewBlockCheckpoint,
-    MaterializedViewConsumerCtx, MaterializedViewConsumerError, MaterializedViewConsumerName,
-    MaterializedViewConsumerSchema, advance_verified_materialized_view_coverage,
+    BlockCommitContext, BlockKeyedConsumer, CheckpointCoverage, CheckpointErrors,
+    MaterializedViewBlockCheckpoint, MaterializedViewConsumerCtx, MaterializedViewConsumerError,
+    MaterializedViewConsumerName, MaterializedViewConsumerSchema, stage_consumer_checkpoint,
 };
-use zinder_store::ChainEvent;
 
 /// Stable physical column-family name owned by transaction history.
 pub const TRANSACTION_HISTORY_COLUMN_FAMILY: &str = "transaction_history";
@@ -202,44 +201,19 @@ impl BlockKeyedConsumer for TransactionHistoryConsumer {
         checkpoint: MaterializedViewBlockCheckpoint<'_>,
         ctx: &mut MaterializedViewConsumerCtx<'_>,
     ) -> Result<(), MaterializedViewConsumerError> {
-        let tip_height = checkpoint
-            .tip_height
-            .ok_or(TransactionHistoryConsumerError::IncompleteMaterializedViewCheckpoint)?;
-        let tip_hash = checkpoint
-            .tip_hash
-            .ok_or(TransactionHistoryConsumerError::IncompleteMaterializedViewCheckpoint)?;
-        let current = ctx
-            .store
-            .consumer_state(TRANSACTION_HISTORY_CONSUMER_NAME)?;
-        // Re-applied committed chunks must not regress the fence a later chunk advanced.
-        if let Some(state) = current
-            && matches!(checkpoint.chain_event, ChainEvent::ChainCommitted { .. })
-            && tip_height < state.tip_height
-        {
-            return Ok(());
-        }
-        let revision = current
-            .map_or(Some(1), |state| state.revision.checked_add(1))
-            .ok_or(TransactionHistoryConsumerError::MaterializedViewRevisionOverflow)?;
-        let coverage = advance_verified_materialized_view_coverage(
-            current.and_then(|state| state.coverage),
+        stage_consumer_checkpoint(
+            ctx,
             checkpoint,
-            tip_height,
-            tip_hash,
-            None,
-        );
-        ctx.store.stage_consumer_state(
-            ctx.batch,
             TRANSACTION_HISTORY_CONSUMER_NAME,
-            MaterializedViewState {
-                chain_epoch_id: checkpoint.chain_epoch.id,
-                tip_height,
-                tip_hash,
-                revision,
-                coverage,
+            CheckpointCoverage::Verified {
+                seeds_from_committed_range: false,
             },
-        )?;
-        Ok(())
+            CheckpointErrors {
+                incomplete: TransactionHistoryConsumerError::IncompleteMaterializedViewCheckpoint,
+                revision_overflow:
+                    TransactionHistoryConsumerError::MaterializedViewRevisionOverflow,
+            },
+        )
     }
 }
 
@@ -310,6 +284,7 @@ pub enum TransactionHistoryConsumerError {
 
 #[cfg(test)]
 mod tests {
+    use crate::MaterializedViewRead;
     use eyre::Result;
     use rust_rocksdb::WriteBatch;
     use tempfile::tempdir;
@@ -322,12 +297,13 @@ mod tests {
     use zinder_store::{ChainEpochCommitted, ChainEvent};
 
     use super::{
-        MaterializedViewBlockCheckpoint, MaterializedViewState, TRANSACTION_HISTORY_CONSUMER_NAME,
+        MaterializedViewBlockCheckpoint, TRANSACTION_HISTORY_CONSUMER_NAME,
         TransactionHistoryConsumer,
     };
     use crate::consumer::{BlockKeyedConsumer, MaterializedViewConsumerCtx};
     use crate::store::{
-        MaterializedViewCoverage, MaterializedViewStore, MaterializedViewStoreOptions,
+        MaterializedViewCoverage, MaterializedViewState, MaterializedViewStore,
+        MaterializedViewStoreOptions,
     };
 
     fn chain_epoch(id: u64, tip: u32) -> ChainEpoch {

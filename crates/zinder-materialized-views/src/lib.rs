@@ -60,6 +60,9 @@ pub use consumer::conventional_fee_distribution::{
     ConventionalFeeDistributionDay, ConventionalFeeDistributionTailCoverage,
     ConventionalFeeFrequency,
 };
+pub use consumer::coverage_codec::{
+    HeightBackfillCoverage, HeightTailCoverage, TimedBackfillCoverage, TimedTailCoverage,
+};
 pub use consumer::ironwood_migration::{
     IRONWOOD_MIGRATION_COLUMN_FAMILIES, IRONWOOD_MIGRATION_CONSUMER_NAME,
     IRONWOOD_MIGRATION_POOL_TOTALS_COLUMN_FAMILY, IRONWOOD_MIGRATION_SCHEMA,
@@ -175,9 +178,9 @@ pub use store::{
     ChainEventDispatchConsumers, ChainEventDispatchInputs, ChainEventWriteProgress, ConsumerEntry,
     MATERIALIZED_VIEW_CATCH_UP_SETTLE_WAIT, MATERIALIZED_VIEW_STORE_FORMAT_VERSION,
     MATERIALIZED_VIEW_STORE_SUBDIR, MaterializedViewCoverage, MaterializedViewCursorEntry,
-    MaterializedViewReplayStop, MaterializedViewReplayStopWatch, MaterializedViewState,
-    MaterializedViewStore, MaterializedViewStoreOptions, MaterializedViewStoreReadSnapshot,
-    MaterializedViewStoreTable, MaterializedViewTransitionPhase,
+    MaterializedViewRead, MaterializedViewReplayStop, MaterializedViewReplayStopWatch,
+    MaterializedViewState, MaterializedViewStore, MaterializedViewStoreOptions,
+    MaterializedViewStoreReadSnapshot, MaterializedViewStoreTable, MaterializedViewTransitionPhase,
     MaterializedViewTransitionProgress, MaterializedViewTransitionTarget,
     MaterializedViewWriteMeasurement, UndoIndexPruning,
 };

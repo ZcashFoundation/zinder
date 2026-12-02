@@ -112,7 +112,7 @@ When the shared cursor has expired, the consumers disagree about it, or the next
 
 The transparent-address ranking cannot join partway through history, because its totals are cumulative. On a store with no materialized heights, the materializer activates an empty ranking at genesis and it replays with the other views. On a store whose views were built without it, the materializer builds the ranking from genesis beside replay and activates it once it reaches the other views' height. Settled heights only enter the build, so a reorg cannot leave the inactive build on a replaced branch.
 
-A cursor position is progress, not proof of completeness. Views that make completeness claims persist a `MaterializedViewState` beside their rows: the canonical epoch, the view tip, a revision, and an optional contiguous `MaterializedViewCoverage`. The Explorer reports that coverage, and advertises some capabilities only once it exists. `MaterializedViewStore::read_snapshot` binds the state and the rows to one store sequence, so a multi-read response cannot mix data from before and after a catch-up.
+A cursor position is progress, not proof of completeness. Views that make completeness claims persist a `MaterializedViewState` beside their rows: the canonical epoch, the view tip, a revision, and an optional contiguous `MaterializedViewCoverage`. The Explorer reports that coverage, and advertises some capabilities only once it exists. `MaterializedViewStore::read_snapshot` binds the state and the rows to one store sequence, so a multi-read response cannot mix data from before and after a catch-up. Consumer readers accept any `MaterializedViewRead`, either the live store or one snapshot, so the materializer and the Explorer share one read path.
 
 ## Schema versions
 

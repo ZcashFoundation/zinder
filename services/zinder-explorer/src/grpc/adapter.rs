@@ -138,6 +138,7 @@ use super::value_pool_flow::{
 };
 use super::value_pool_summary::query_value_pool_summary;
 use super::wallet_capabilities::{WALLET_CAPABILITY_PROBE_TIMEOUT, WalletCapabilityDiscovery};
+use zinder_materialized_views::MaterializedViewRead;
 use zinder_materialized_views::{MaterializedViewReplayStopWatch, MaterializedViewStore};
 use zinder_store::RocksDbCanonicalSecondary;
 
@@ -597,10 +598,9 @@ fn block_production_time_materialized_view_available(
     if !matches!(snapshot.replay_stop(), Ok(None)) {
         return false;
     }
-    let coverage =
-        zinder_materialized_views::BlockProductionTimeConsumer::coverage_snapshot(&snapshot)
-            .ok()
-            .flatten();
+    let coverage = zinder_materialized_views::BlockProductionTimeConsumer::coverage(&snapshot)
+        .ok()
+        .flatten();
     let materialized_view_state = snapshot
         .consumer_state(zinder_materialized_views::BLOCK_PRODUCTION_TIME_CONSUMER_NAME)
         .ok()
@@ -621,6 +621,7 @@ fn block_production_time_materialized_view_available(
 /// is the `snake_case` Prometheus label so the `zinder_explorer_request_*`
 /// series follows the recorder's naming convention. Colocating both in a
 /// single `const` per handler stops the two forms from drifting apart.
+#[derive(Clone, Copy)]
 struct OperationNames {
     method: &'static str,
     metric: &'static str,
@@ -773,28 +774,28 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             method: "TransactionDetail",
             metric: "transaction_detail",
         };
-        let started = Instant::now();
-        let outcome = with_optional_views!(self, views => async {
-            let mut client = self.wallet_client(OP.method).await?;
-            let network_upgrade_activations = self
-                .network_upgrade_activations
-                .current(&mut client)
-                .await?;
-            query_transaction_detail(
-                &mut client,
-                TransactionDetailContext {
-                    include_intrinsic_value_balances: self.canonical_store.is_some(),
-                    materialized_view_store: views,
-                    network_upgrade_activations: &network_upgrade_activations,
-                    upstream_observation_cache: &self.upstream_observation_cache,
-                },
-                request,
-            )
-            .await
-        }
-        .await);
-        record_explorer_request(OP.metric, started.elapsed(), outcome.as_ref().err());
-        outcome
+        self.serve_canonical_rpc(OP, async {
+            with_optional_views!(self, views => async {
+                let mut client = self.wallet_client(OP.method).await?;
+                let network_upgrade_activations = self
+                    .network_upgrade_activations
+                    .current(&mut client)
+                    .await?;
+                query_transaction_detail(
+                    &mut client,
+                    TransactionDetailContext {
+                        include_intrinsic_value_balances: self.canonical_store.is_some(),
+                        materialized_view_store: views,
+                        network_upgrade_activations: &network_upgrade_activations,
+                        upstream_observation_cache: &self.upstream_observation_cache,
+                    },
+                    request,
+                )
+                .await
+            }
+            .await)
+        })
+        .await
     }
 
     async fn block_summaries_in_range(
@@ -805,9 +806,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             method: "BlockSummariesInRange",
             metric: "block_summaries_in_range",
         };
-        let started = Instant::now();
-        let views_watch = self.views_watch();
-        let outcome = async {
+        self.serve_view_rpc(OP, async {
             let materialized_view_store = self.require_materialized_view_store(OP.method)?;
             let mut client = self.wallet_client(OP.method).await?;
             query_block_summaries_in_range(
@@ -817,11 +816,8 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
                 request,
             )
             .await
-        }
-        .await;
-        let outcome = self.confirm_views(views_watch, OP.method, outcome);
-        record_explorer_request(OP.metric, started.elapsed(), outcome.as_ref().err());
-        outcome
+        })
+        .await
     }
 
     async fn block_production_series(
@@ -832,9 +828,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             method: "BlockProductionSeries",
             metric: "block_production_series",
         };
-        let started = Instant::now();
-        let views_watch = self.views_watch();
-        let outcome = async {
+        self.serve_view_rpc(OP, async {
             let materialized_view_store = self.require_materialized_view_store(OP.method)?;
             let canonical_store = self.require_canonical_store(OP.method)?;
             query_block_production_series(
@@ -846,11 +840,8 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
                 request,
             )
             .await
-        }
-        .await;
-        let outcome = self.confirm_views(views_watch, OP.method, outcome);
-        record_explorer_request(OP.metric, started.elapsed(), outcome.as_ref().err());
-        outcome
+        })
+        .await
     }
 
     async fn block_production_in_time_range(
@@ -861,9 +852,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             method: "BlockProductionInTimeRange",
             metric: "block_production_in_time_range",
         };
-        let started = Instant::now();
-        let views_watch = self.views_watch();
-        let outcome = async {
+        self.serve_view_rpc(OP, async {
             let materialized_view_store = self.require_materialized_view_store(OP.method)?;
             let canonical_store = self.require_canonical_store(OP.method)?;
             query_block_production_in_time_range(
@@ -875,11 +864,8 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
                 request,
             )
             .await
-        }
-        .await;
-        let outcome = self.confirm_views(views_watch, OP.method, outcome);
-        record_explorer_request(OP.metric, started.elapsed(), outcome.as_ref().err());
-        outcome
+        })
+        .await
     }
 
     async fn block_activity_distribution(
@@ -890,9 +876,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             method: "BlockActivityDistribution",
             metric: "block_activity_distribution",
         };
-        let started = Instant::now();
-        let views_watch = self.views_watch();
-        let outcome = async {
+        self.serve_view_rpc(OP, async {
             let materialized_view_store = self.require_materialized_view_store(OP.method)?;
             let mut client = self.wallet_client(OP.method).await?;
             query_block_activity_distribution(
@@ -902,11 +886,8 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
                 request,
             )
             .await
-        }
-        .await;
-        let outcome = self.confirm_views(views_watch, OP.method, outcome);
-        record_explorer_request(OP.metric, started.elapsed(), outcome.as_ref().err());
-        outcome
+        })
+        .await
     }
 
     async fn transaction_component_summary(
@@ -917,9 +898,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             method: "TransactionComponentSummary",
             metric: "transaction_component_summary",
         };
-        let started = Instant::now();
-        let views_watch = self.views_watch();
-        let outcome = async {
+        self.serve_view_rpc(OP, async {
             let materialized_view_store = self.require_materialized_view_store(OP.method)?;
             let mut client = self.wallet_client(OP.method).await?;
             query_transaction_component_summary(
@@ -929,11 +908,8 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
                 request,
             )
             .await
-        }
-        .await;
-        let outcome = self.confirm_views(views_watch, OP.method, outcome);
-        record_explorer_request(OP.metric, started.elapsed(), outcome.as_ref().err());
-        outcome
+        })
+        .await
     }
 
     async fn transparent_address_ranking(
@@ -944,9 +920,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             method: "TransparentAddressRanking",
             metric: "transparent_address_ranking",
         };
-        let started = Instant::now();
-        let views_watch = self.views_watch();
-        let outcome = async {
+        self.serve_view_rpc(OP, async {
             let materialized_view_store = self.require_materialized_view_store(OP.method)?;
             let mut client = self.wallet_client(OP.method).await?;
             query_transparent_address_ranking(
@@ -956,11 +930,8 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
                 request,
             )
             .await
-        }
-        .await;
-        let outcome = self.confirm_views(views_watch, OP.method, outcome);
-        record_explorer_request(OP.metric, started.elapsed(), outcome.as_ref().err());
-        outcome
+        })
+        .await
     }
 
     async fn block_detail(
@@ -971,9 +942,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             method: "BlockDetail",
             metric: "block_detail",
         };
-        let started = Instant::now();
-        let views_watch = self.views_watch();
-        let outcome = async {
+        self.serve_view_rpc(OP, async {
             let materialized_view_store = self.require_materialized_view_store(OP.method)?;
             let mut client = self.wallet_client(OP.method).await?;
             query_block_detail(
@@ -983,11 +952,8 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
                 request,
             )
             .await
-        }
-        .await;
-        let outcome = self.confirm_views(views_watch, OP.method, outcome);
-        record_explorer_request(OP.metric, started.elapsed(), outcome.as_ref().err());
-        outcome
+        })
+        .await
     }
 
     async fn block_transactions(
@@ -998,9 +964,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             method: "BlockTransactions",
             metric: "block_transactions",
         };
-        let started = Instant::now();
-        let views_watch = self.views_watch();
-        let outcome = async {
+        self.serve_view_rpc(OP, async {
             let materialized_view_store = self.require_materialized_view_store(OP.method)?;
             let canonical_store = self.require_canonical_store(OP.method)?;
             let fallback_activations = self
@@ -1016,11 +980,8 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
                 request,
             )
             .await
-        }
-        .await;
-        let outcome = self.confirm_views(views_watch, OP.method, outcome);
-        record_explorer_request(OP.metric, started.elapsed(), outcome.as_ref().err());
-        outcome
+        })
+        .await
     }
 
     async fn search(
@@ -1031,21 +992,21 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             method: "Search",
             metric: "search",
         };
-        let started = Instant::now();
-        let outcome = with_optional_views!(self, views => async {
-            let mut client = self.wallet_client(OP.method).await?;
-            query_search(
-                views,
-                &mut client,
-                self.settings.network,
-                &self.upstream_observation_cache,
-                request,
-            )
-            .await
-        }
-        .await);
-        record_explorer_request(OP.metric, started.elapsed(), outcome.as_ref().err());
-        outcome
+        self.serve_canonical_rpc(OP, async {
+            with_optional_views!(self, views => async {
+                let mut client = self.wallet_client(OP.method).await?;
+                query_search(
+                    views,
+                    &mut client,
+                    self.settings.network,
+                    &self.upstream_observation_cache,
+                    request,
+                )
+                .await
+            }
+            .await)
+        })
+        .await
     }
 
     async fn commitment_root_search(
@@ -1056,9 +1017,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             method: "CommitmentRootSearch",
             metric: "commitment_root_search",
         };
-        let started = Instant::now();
-        let views_watch = self.views_watch();
-        let outcome = async {
+        self.serve_view_rpc(OP, async {
             let materialized_view_store = self.require_materialized_view_store(OP.method)?;
             let canonical_store = self.require_canonical_store(OP.method)?;
             query_commitment_root_search(
@@ -1070,11 +1029,8 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
                 request,
             )
             .await
-        }
-        .await;
-        let outcome = self.confirm_views(views_watch, OP.method, outcome);
-        record_explorer_request(OP.metric, started.elapsed(), outcome.as_ref().err());
-        outcome
+        })
+        .await
     }
 
     async fn mempool_summary(
@@ -1085,21 +1041,21 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             method: "MempoolSummary",
             metric: "mempool_summary",
         };
-        let started = Instant::now();
-        let outcome = with_optional_views!(self, views => async {
-            let mut client = self.wallet_client(OP.method).await?;
-            query_mempool_summary(
-                views,
-                &mut client,
-                self.settings.network,
-                &self.upstream_observation_cache,
-                request,
-            )
-            .await
-        }
-        .await);
-        record_explorer_request(OP.metric, started.elapsed(), outcome.as_ref().err());
-        outcome
+        self.serve_canonical_rpc(OP, async {
+            with_optional_views!(self, views => async {
+                let mut client = self.wallet_client(OP.method).await?;
+                query_mempool_summary(
+                    views,
+                    &mut client,
+                    self.settings.network,
+                    &self.upstream_observation_cache,
+                    request,
+                )
+                .await
+            }
+            .await)
+        })
+        .await
     }
 
     async fn mempool_snapshot(
@@ -1110,21 +1066,21 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             method: "MempoolSnapshot",
             metric: "mempool_snapshot",
         };
-        let started = Instant::now();
-        let outcome = with_optional_views!(self, views => async {
-            let mut client = self.wallet_client(OP.method).await?;
-            query_mempool_snapshot(
-                views,
-                &mut client,
-                self.settings.network,
-                &self.upstream_observation_cache,
-                request,
-            )
-            .await
-        }
-        .await);
-        record_explorer_request(OP.metric, started.elapsed(), outcome.as_ref().err());
-        outcome
+        self.serve_canonical_rpc(OP, async {
+            with_optional_views!(self, views => async {
+                let mut client = self.wallet_client(OP.method).await?;
+                query_mempool_snapshot(
+                    views,
+                    &mut client,
+                    self.settings.network,
+                    &self.upstream_observation_cache,
+                    request,
+                )
+                .await
+            }
+            .await)
+        })
+        .await
     }
 
     async fn mempool_activity(
@@ -1135,21 +1091,21 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             method: "MempoolActivity",
             metric: "mempool_activity",
         };
-        let started = Instant::now();
-        let outcome = with_optional_views!(self, views => async {
-            let mut client = self.wallet_client(OP.method).await?;
-            query_mempool_activity(
-                views,
-                &mut client,
-                self.settings.network,
-                &self.upstream_observation_cache,
-                request,
-            )
-            .await
-        }
-        .await);
-        record_explorer_request(OP.metric, started.elapsed(), outcome.as_ref().err());
-        outcome
+        self.serve_canonical_rpc(OP, async {
+            with_optional_views!(self, views => async {
+                let mut client = self.wallet_client(OP.method).await?;
+                query_mempool_activity(
+                    views,
+                    &mut client,
+                    self.settings.network,
+                    &self.upstream_observation_cache,
+                    request,
+                )
+                .await
+            }
+            .await)
+        })
+        .await
     }
 
     async fn transparent_address_activity(
@@ -1160,9 +1116,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             method: "TransparentAddressActivity",
             metric: "transparent_address_activity",
         };
-        let started = Instant::now();
-        let views_watch = self.views_watch();
-        let outcome = async {
+        self.serve_view_rpc(OP, async {
             let materialized_view_store = self.views_for(OP.method)?.ok_or_else(|| {
                 ExplorerError::dependency_not_configured(
                     "TransparentAddressActivity requires a materialized-view store",
@@ -1179,11 +1133,8 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
                 request,
             )
             .await
-        }
-        .await;
-        let outcome = self.confirm_views(views_watch, OP.method, outcome);
-        record_explorer_request(OP.metric, started.elapsed(), outcome.as_ref().err());
-        outcome
+        })
+        .await
     }
 
     async fn transparent_address_deltas(
@@ -1194,9 +1145,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             method: "TransparentAddressDeltas",
             metric: "transparent_address_deltas",
         };
-        let started = Instant::now();
-        let views_watch = self.views_watch();
-        let outcome = async {
+        self.serve_view_rpc(OP, async {
             let materialized_view_store = self.views_for(OP.method)?.ok_or_else(|| {
                 ExplorerError::dependency_not_configured(
                     "TransparentAddressDeltas requires a materialized-view store",
@@ -1211,11 +1160,8 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
                 request,
             )
             .await
-        }
-        .await;
-        let outcome = self.confirm_views(views_watch, OP.method, outcome);
-        record_explorer_request(OP.metric, started.elapsed(), outcome.as_ref().err());
-        outcome
+        })
+        .await
     }
 
     async fn fee_summary(
@@ -1226,9 +1172,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             method: "FeeSummary",
             metric: "fee_summary",
         };
-        let started = Instant::now();
-        let views_watch = self.views_watch();
-        let outcome = async {
+        self.serve_view_rpc(OP, async {
             let materialized_view_store = self.require_materialized_view_store(OP.method)?;
             let mut client = self.wallet_client(OP.method).await?;
             query_fee_summary(
@@ -1238,11 +1182,8 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
                 request,
             )
             .await
-        }
-        .await;
-        let outcome = self.confirm_views(views_watch, OP.method, outcome);
-        record_explorer_request(OP.metric, started.elapsed(), outcome.as_ref().err());
-        outcome
+        })
+        .await
     }
 
     async fn conventional_fee_distribution(
@@ -1253,9 +1194,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             method: "ConventionalFeeDistribution",
             metric: "conventional_fee_distribution",
         };
-        let started = Instant::now();
-        let views_watch = self.views_watch();
-        let outcome = async {
+        self.serve_view_rpc(OP, async {
             let materialized_view_store = self.require_materialized_view_store(OP.method)?;
             let mut client = self.wallet_client(OP.method).await?;
             query_conventional_fee_distribution(
@@ -1265,11 +1204,8 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
                 request,
             )
             .await
-        }
-        .await;
-        let outcome = self.confirm_views(views_watch, OP.method, outcome);
-        record_explorer_request(OP.metric, started.elapsed(), outcome.as_ref().err());
-        outcome
+        })
+        .await
     }
 
     async fn paid_fee_distribution(
@@ -1280,13 +1216,13 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             method: "PaidFeeDistribution",
             metric: "paid_fee_distribution",
         };
-        let started = Instant::now();
-        let outcome = Err(ExplorerError::dependency_not_configured(
-            "PaidFeeDistribution is unavailable on zinder-explorer because no canonical paid-fee distribution view is built",
-        )
-        .into());
-        record_explorer_request(OP.metric, started.elapsed(), outcome.as_ref().err());
-        outcome
+        self.serve_canonical_rpc(OP, async {
+            Err(ExplorerError::dependency_not_configured(
+                "PaidFeeDistribution is unavailable on zinder-explorer because no canonical paid-fee distribution view is built",
+            )
+            .into())
+        })
+        .await
     }
 
     async fn value_pool_summary(
@@ -1297,20 +1233,20 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             method: "ValuePoolSummary",
             metric: "value_pool_summary",
         };
-        let started = Instant::now();
-        let outcome = with_optional_views!(self, views => async {
-            let mut client = self.wallet_client(OP.method).await?;
-            query_value_pool_summary(
-                views,
-                &mut client,
-                &self.upstream_observation_cache,
-                request,
-            )
-            .await
-        }
-        .await);
-        record_explorer_request(OP.metric, started.elapsed(), outcome.as_ref().err());
-        outcome
+        self.serve_canonical_rpc(OP, async {
+            with_optional_views!(self, views => async {
+                let mut client = self.wallet_client(OP.method).await?;
+                query_value_pool_summary(
+                    views,
+                    &mut client,
+                    &self.upstream_observation_cache,
+                    request,
+                )
+                .await
+            }
+            .await)
+        })
+        .await
     }
 
     async fn network_upgrade_status(
@@ -1321,25 +1257,25 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             method: "NetworkUpgradeStatus",
             metric: "network_upgrade_status",
         };
-        let started = Instant::now();
-        let outcome = with_optional_views!(self, views => async {
-            let mut client = self.wallet_client(OP.method).await?;
-            let network_upgrade_activations = self
-                .network_upgrade_activations
-                .current(&mut client)
-                .await?;
-            query_network_upgrade_status(
-                views,
-                &network_upgrade_activations,
-                &mut client,
-                &self.upstream_observation_cache,
-                request,
-            )
-            .await
-        }
-        .await);
-        record_explorer_request(OP.metric, started.elapsed(), outcome.as_ref().err());
-        outcome
+        self.serve_canonical_rpc(OP, async {
+            with_optional_views!(self, views => async {
+                let mut client = self.wallet_client(OP.method).await?;
+                let network_upgrade_activations = self
+                    .network_upgrade_activations
+                    .current(&mut client)
+                    .await?;
+                query_network_upgrade_status(
+                    views,
+                    &network_upgrade_activations,
+                    &mut client,
+                    &self.upstream_observation_cache,
+                    request,
+                )
+                .await
+            }
+            .await)
+        })
+        .await
     }
 
     async fn value_pool_flow_history(
@@ -1350,9 +1286,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             method: "ValuePoolFlowHistory",
             metric: "value_pool_flow_history",
         };
-        let started = Instant::now();
-        let views_watch = self.views_watch();
-        let outcome = async {
+        self.serve_view_rpc(OP, async {
             let materialized_view_store = self.require_materialized_view_store(OP.method)?;
             let mut client = self.wallet_client(OP.method).await?;
             query_value_pool_flow_history(
@@ -1362,11 +1296,8 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
                 request,
             )
             .await
-        }
-        .await;
-        let outcome = self.confirm_views(views_watch, OP.method, outcome);
-        record_explorer_request(OP.metric, started.elapsed(), outcome.as_ref().err());
-        outcome
+        })
+        .await
     }
 
     async fn value_pool_flow_events_in_range(
@@ -1377,9 +1308,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             method: "ValuePoolFlowEventsInRange",
             metric: "value_pool_flow_events_in_range",
         };
-        let started = Instant::now();
-        let views_watch = self.views_watch();
-        let outcome = async {
+        self.serve_view_rpc(OP, async {
             let materialized_view_store = self.require_materialized_view_store(OP.method)?;
             let mut client = self.wallet_client(OP.method).await?;
             query_value_pool_flow_events_in_range(
@@ -1389,11 +1318,8 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
                 request,
             )
             .await
-        }
-        .await;
-        let outcome = self.confirm_views(views_watch, OP.method, outcome);
-        record_explorer_request(OP.metric, started.elapsed(), outcome.as_ref().err());
-        outcome
+        })
+        .await
     }
 
     async fn value_pool_flow_summary(
@@ -1404,9 +1330,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             method: "ValuePoolFlowSummary",
             metric: "value_pool_flow_summary",
         };
-        let started = Instant::now();
-        let views_watch = self.views_watch();
-        let outcome = async {
+        self.serve_view_rpc(OP, async {
             let materialized_view_store = self.require_materialized_view_store(OP.method)?;
             let mut client = self.wallet_client(OP.method).await?;
             query_value_pool_flow_summary(
@@ -1416,11 +1340,8 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
                 request,
             )
             .await
-        }
-        .await;
-        let outcome = self.confirm_views(views_watch, OP.method, outcome);
-        record_explorer_request(OP.metric, started.elapsed(), outcome.as_ref().err());
-        outcome
+        })
+        .await
     }
 
     async fn value_pool_flow_amount_threshold_summary(
@@ -1431,9 +1352,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             method: "ValuePoolFlowAmountThresholdSummary",
             metric: "value_pool_flow_amount_threshold_summary",
         };
-        let started = Instant::now();
-        let views_watch = self.views_watch();
-        let outcome = async {
+        self.serve_view_rpc(OP, async {
             let materialized_view_store = self.require_materialized_view_store(OP.method)?;
             let mut client = self.wallet_client(OP.method).await?;
             query_value_pool_flow_amount_threshold_summary(
@@ -1443,11 +1362,8 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
                 request,
             )
             .await
-        }
-        .await;
-        let outcome = self.confirm_views(views_watch, OP.method, outcome);
-        record_explorer_request(OP.metric, started.elapsed(), outcome.as_ref().err());
-        outcome
+        })
+        .await
     }
 
     async fn value_pool_flow_rounded_amount_summary(
@@ -1458,9 +1374,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             method: "ValuePoolFlowRoundedAmountSummary",
             metric: "value_pool_flow_rounded_amount_summary",
         };
-        let started = Instant::now();
-        let views_watch = self.views_watch();
-        let outcome = async {
+        self.serve_view_rpc(OP, async {
             let materialized_view_store = self.require_materialized_view_store(OP.method)?;
             let mut client = self.wallet_client(OP.method).await?;
             query_value_pool_flow_rounded_amount_summary(
@@ -1470,11 +1384,8 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
                 request,
             )
             .await
-        }
-        .await;
-        let outcome = self.confirm_views(views_watch, OP.method, outcome);
-        record_explorer_request(OP.metric, started.elapsed(), outcome.as_ref().err());
-        outcome
+        })
+        .await
     }
 
     async fn value_pool_balance_history(
@@ -1485,9 +1396,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             method: "ValuePoolBalanceHistory",
             metric: "value_pool_balance_history",
         };
-        let started = Instant::now();
-        let views_watch = self.views_watch();
-        let outcome = async {
+        self.serve_view_rpc(OP, async {
             let materialized_view_store = self.require_materialized_view_store(OP.method)?;
             let mut client = self.wallet_client(OP.method).await?;
             query_value_pool_balance_history(
@@ -1497,11 +1406,8 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
                 request,
             )
             .await
-        }
-        .await;
-        let outcome = self.confirm_views(views_watch, OP.method, outcome);
-        record_explorer_request(OP.metric, started.elapsed(), outcome.as_ref().err());
-        outcome
+        })
+        .await
     }
 
     async fn chain_reorg_history(
@@ -1512,9 +1418,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             method: "ChainReorgHistory",
             metric: "chain_reorg_history",
         };
-        let started = Instant::now();
-        let views_watch = self.views_watch();
-        let outcome = async {
+        self.serve_view_rpc(OP, async {
             let materialized_view_store = self.views_for(OP.method)?.ok_or_else(|| {
                 ExplorerError::dependency_not_configured(
                     "ChainReorgHistory requires a materialized-view store",
@@ -1526,11 +1430,8 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
                 request,
             )
             .await
-        }
-        .await;
-        let outcome = self.confirm_views(views_watch, OP.method, outcome);
-        record_explorer_request(OP.metric, started.elapsed(), outcome.as_ref().err());
-        outcome
+        })
+        .await
     }
 
     async fn displaced_block_history(
@@ -1541,22 +1442,22 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             method: "DisplacedBlockHistory",
             metric: "displaced_block_history",
         };
-        let started = Instant::now();
-        let outcome = with_optional_views!(self, views => async {
-            let canonical_store = self.require_canonical_store(OP.method)?;
-            query_displaced_block_history(
-                DisplacedBlocksContext {
-                    canonical_store,
-                    materialized_view_store: views,
-                    upstream_observation_cache: &self.upstream_observation_cache,
-                },
-                request,
-            )
-            .await
-        }
-        .await);
-        record_explorer_request(OP.metric, started.elapsed(), outcome.as_ref().err());
-        outcome
+        self.serve_canonical_rpc(OP, async {
+            with_optional_views!(self, views => async {
+                let canonical_store = self.require_canonical_store(OP.method)?;
+                query_displaced_block_history(
+                    DisplacedBlocksContext {
+                        canonical_store,
+                        materialized_view_store: views,
+                        upstream_observation_cache: &self.upstream_observation_cache,
+                    },
+                    request,
+                )
+                .await
+            }
+            .await)
+        })
+        .await
     }
 
     async fn displaced_block_detail(
@@ -1567,22 +1468,22 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             method: "DisplacedBlockDetail",
             metric: "displaced_block_detail",
         };
-        let started = Instant::now();
-        let outcome = with_optional_views!(self, views => async {
-            let canonical_store = self.require_canonical_store(OP.method)?;
-            query_displaced_block_detail(
-                DisplacedBlocksContext {
-                    canonical_store,
-                    materialized_view_store: views,
-                    upstream_observation_cache: &self.upstream_observation_cache,
-                },
-                request,
-            )
-            .await
-        }
-        .await);
-        record_explorer_request(OP.metric, started.elapsed(), outcome.as_ref().err());
-        outcome
+        self.serve_canonical_rpc(OP, async {
+            with_optional_views!(self, views => async {
+                let canonical_store = self.require_canonical_store(OP.method)?;
+                query_displaced_block_detail(
+                    DisplacedBlocksContext {
+                        canonical_store,
+                        materialized_view_store: views,
+                        upstream_observation_cache: &self.upstream_observation_cache,
+                    },
+                    request,
+                )
+                .await
+            }
+            .await)
+        })
+        .await
     }
 
     async fn mempool_event_counts(
@@ -1593,9 +1494,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             method: "MempoolEventCounts",
             metric: "mempool_event_counts",
         };
-        let started = Instant::now();
-        let views_watch = self.views_watch();
-        let outcome = async {
+        self.serve_view_rpc(OP, async {
             let materialized_view_store = self.views_for(OP.method)?.ok_or_else(|| {
                 ExplorerError::dependency_not_configured(
                     "MempoolEventCounts requires a materialized-view store",
@@ -1609,11 +1508,8 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
                 request,
             )
             .await
-        }
-        .await;
-        let outcome = self.confirm_views(views_watch, OP.method, outcome);
-        record_explorer_request(OP.metric, started.elapsed(), outcome.as_ref().err());
-        outcome
+        })
+        .await
     }
 
     async fn transaction_history(
@@ -1624,9 +1520,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             method: "TransactionHistory",
             metric: "transaction_history",
         };
-        let started = Instant::now();
-        let views_watch = self.views_watch();
-        let outcome = async {
+        self.serve_view_rpc(OP, async {
             // Withdrawn views refuse here as retryably unavailable before the
             // reader's own catch-up can turn a lasting store fault into an
             // internal error.
@@ -1649,11 +1543,8 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
                 request,
             )
             .await
-        }
-        .await;
-        let outcome = self.confirm_views(views_watch, OP.method, outcome);
-        record_explorer_request(OP.metric, started.elapsed(), outcome.as_ref().err());
-        outcome
+        })
+        .await
     }
 
     type RecentTransactionsStream = RecentTransactionsStream;
@@ -1666,9 +1557,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             method: "RecentTransactions",
             metric: "recent_transactions",
         };
-        let started = Instant::now();
-        let views_watch = self.views_watch();
-        let outcome = async {
+        self.serve_view_rpc(OP, async {
             let materialized_view_store = self.require_materialized_view_store(OP.method)?;
             let mut client = self.wallet_client(OP.method).await?;
             query_recent_transactions(
@@ -1678,11 +1567,8 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
                 request,
             )
             .await
-        }
-        .await;
-        let outcome = self.confirm_views(views_watch, OP.method, outcome);
-        record_explorer_request(OP.metric, started.elapsed(), outcome.as_ref().err());
-        outcome
+        })
+        .await
     }
 
     async fn overview_snapshot(
@@ -1693,9 +1579,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             method: "OverviewSnapshot",
             metric: "overview_snapshot",
         };
-        let started = Instant::now();
-        let views_watch = self.views_watch();
-        let outcome = async {
+        self.serve_view_rpc(OP, async {
             let materialized_view_store = self.require_materialized_view_store(OP.method)?;
             let mut client = self.wallet_client(OP.method).await?;
             query_overview_snapshot(
@@ -1705,11 +1589,8 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
                 request,
             )
             .await
-        }
-        .await;
-        let outcome = self.confirm_views(views_watch, OP.method, outcome);
-        record_explorer_request(OP.metric, started.elapsed(), outcome.as_ref().err());
-        outcome
+        })
+        .await
     }
 
     async fn migration_overview(
@@ -1720,9 +1601,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             method: "MigrationOverview",
             metric: "migration_overview",
         };
-        let started = Instant::now();
-        let views_watch = self.views_watch();
-        let outcome = async {
+        self.serve_view_rpc(OP, async {
             let materialized_view_store = self.require_materialized_view_store(OP.method)?;
             let mut client = self.wallet_client(OP.method).await?;
             query_migration_overview(
@@ -1732,11 +1611,8 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
                 request,
             )
             .await
-        }
-        .await;
-        let outcome = self.confirm_views(views_watch, OP.method, outcome);
-        record_explorer_request(OP.metric, started.elapsed(), outcome.as_ref().err());
-        outcome
+        })
+        .await
     }
 
     async fn migration_cohorts(
@@ -1747,9 +1623,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             method: "MigrationCohorts",
             metric: "migration_cohorts",
         };
-        let started = Instant::now();
-        let views_watch = self.views_watch();
-        let outcome = async {
+        self.serve_view_rpc(OP, async {
             let materialized_view_store = self.require_materialized_view_store(OP.method)?;
             let mut client = self.wallet_client(OP.method).await?;
             query_migration_cohorts(
@@ -1759,11 +1633,8 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
                 request,
             )
             .await
-        }
-        .await;
-        let outcome = self.confirm_views(views_watch, OP.method, outcome);
-        record_explorer_request(OP.metric, started.elapsed(), outcome.as_ref().err());
-        outcome
+        })
+        .await
     }
 
     async fn migration_denominations(
@@ -1774,9 +1645,7 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
             method: "MigrationDenominations",
             metric: "migration_denominations",
         };
-        let started = Instant::now();
-        let views_watch = self.views_watch();
-        let outcome = async {
+        self.serve_view_rpc(OP, async {
             let materialized_view_store = self.require_materialized_view_store(OP.method)?;
             let mut client = self.wallet_client(OP.method).await?;
             query_migration_denominations(
@@ -1786,11 +1655,8 @@ impl ExplorerQuery for ExplorerQueryGrpcAdapter {
                 request,
             )
             .await
-        }
-        .await;
-        let outcome = self.confirm_views(views_watch, OP.method, outcome);
-        record_explorer_request(OP.metric, started.elapsed(), outcome.as_ref().err());
-        outcome
+        })
+        .await
     }
 }
 
@@ -1932,6 +1798,36 @@ impl ExplorerQueryGrpcAdapter {
     fn views(&self) -> Option<&MaterializedViewStore> {
         self.attached_store()
             .filter(|store| !store.replay_stop_watch().stopped())
+    }
+
+    /// Serves one RPC whose response reads the materialized views.
+    ///
+    /// The views are admitted before `handler` starts, and the response is
+    /// refused when they changed state while it read them, so a degraded or
+    /// withdrawn view never leaks into a response. Every outcome is recorded.
+    async fn serve_view_rpc<T>(
+        &self,
+        op: OperationNames,
+        handler: impl Future<Output = Result<T, Status>>,
+    ) -> Result<T, Status> {
+        let started = Instant::now();
+        let views_watch = self.views_watch();
+        let outcome = self.confirm_views(views_watch, op.method, handler.await);
+        record_explorer_request(op.metric, started.elapsed(), outcome.as_ref().err());
+        outcome
+    }
+
+    /// Serves one RPC whose required payload is canonical and records its
+    /// outcome. Optional view parts go through `with_optional_views!`.
+    async fn serve_canonical_rpc<T>(
+        &self,
+        op: OperationNames,
+        handler: impl Future<Output = Result<T, Status>>,
+    ) -> Result<T, Status> {
+        let started = Instant::now();
+        let outcome = handler.await;
+        record_explorer_request(op.metric, started.elapsed(), outcome.as_ref().err());
+        outcome
     }
 
     /// Admits the views for one response, before any view read.

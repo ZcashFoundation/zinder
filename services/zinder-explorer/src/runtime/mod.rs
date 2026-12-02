@@ -32,10 +32,9 @@ use zinder_store::{
     RocksDbCanonicalStore,
 };
 
-use crate::{
-    ExplorerQueryGrpcAdapter, ExplorerServerInfoSettings, MaterializedViewStoreError,
-    describe_request_metrics,
-};
+use zinder_materialized_views::MaterializedViewStoreError;
+
+use crate::{ExplorerQueryGrpcAdapter, ExplorerServerInfoSettings, describe_request_metrics};
 
 use secondaries::{
     CatchUpWorkerThreads, ViewAttachment, ViewRefresh, spawn_secondary_catchup_task,
@@ -728,7 +727,7 @@ mod tests {
         ExplorerConfigOverrides, ViewRefresh, load_explorer_config, open_canonical_secondary,
         spawn_secondary_catchup_task,
     };
-    use crate::{MaterializedViewStoreError, MaterializedViewStoreOptions};
+    use zinder_materialized_views::{MaterializedViewStoreError, MaterializedViewStoreOptions};
 
     async fn wait_for(readiness: &Readiness, condition: impl Fn(&Readiness) -> bool) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);

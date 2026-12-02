@@ -16,10 +16,10 @@ use zinder_proto::v1::explorer::{
     TransparentAddressRankingRequest, TransparentAddressRankingResponse,
     TransparentAddressScriptTypeSummary, TransparentScriptType,
 };
-use zinder_proto::v1::wallet::{VisibleTipBlockRequest, wallet_query_client::WalletQueryClient};
+use zinder_proto::v1::wallet::wallet_query_client::WalletQueryClient;
 use zinder_runtime::AuthenticatedChannel;
 
-use super::chain_epoch::within_wallet_query_deadline;
+use super::chain_epoch::resolve_chain_epoch;
 use super::clamp_max_entries;
 use super::error::ExplorerError;
 use super::freshness::{
@@ -49,17 +49,7 @@ pub(crate) async fn query_transparent_address_ranking(
             "transparent-address ranking has no active materialized generation",
         )
     })?;
-    let chain_epoch = within_wallet_query_deadline(
-        "VisibleTipBlock",
-        wallet_client.visible_tip_block(Request::new(VisibleTipBlockRequest { at_epoch_id: None })),
-    )
-    .await??
-    .into_inner()
-    .chain_view
-    .and_then(|chain_view| chain_view.chain_epoch)
-    .ok_or_else(|| {
-        ExplorerError::internal("VisibleTipBlockResponse.chain_view.chain_epoch missing")
-    })?;
+    let chain_epoch = resolve_chain_epoch(wallet_client, None).await?;
     let freshness = attach_upstream_observation(
         upstream_observation_cache,
         admitted_view_freshness(
