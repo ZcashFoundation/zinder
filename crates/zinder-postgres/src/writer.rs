@@ -2660,6 +2660,31 @@ impl PostgresStandardFeePublisher {
         fee: StandardFee,
         observation_started_at: Instant,
     ) -> Result<bool, PostgresStoreError> {
+        self.publish_until(
+            epoch,
+            fee,
+            observation_started_at,
+            (std::future::pending(), std::future::ready(Some(()))),
+        )
+        .await
+    }
+
+    /// Publishes an observation while its source is current.
+    ///
+    /// The first future cancels checkout or SQL preparation. Immediately
+    /// before commit, the second future acquires permission or returns
+    /// `None` to discard the write. A returned permit is held until commit
+    /// completes, so its owner can serialize source changes with commit.
+    pub async fn publish_until<Permit: Send>(
+        &self,
+        epoch: ChainEpoch,
+        fee: StandardFee,
+        observation_started_at: Instant,
+        control: (
+            impl std::future::Future<Output = ()> + Send,
+            impl std::future::Future<Output = Option<Permit>> + Send,
+        ),
+    ) -> Result<bool, PostgresStoreError> {
         const OPERATION: &str = "publishing postgres standard fee";
         let schema = self.pool.schema_name();
         // The reader rechecks the fence after any concurrent canonical commit.
@@ -2688,31 +2713,36 @@ impl PostgresStandardFeePublisher {
         let owner_id = self.owner_id.clone();
         let lease_term = u64_to_i64(self.lease_term, "lease_term")?;
         self.pool
-            .with_write_transaction(OPERATION, move |txn| {
-                Box::pin(async move {
-                    let elapsed = observation_started_at.elapsed().as_secs_f64();
-                    let rows = txn
-                        .execute_typed(
-                            &sql,
-                            &[
-                                (
-                                    &u64_to_i64(fee.fee_zat(), "standard_fee_zatoshis")?,
-                                    Type::INT8,
-                                ),
-                                (&i64::from(fee.estimator_version()), Type::INT8),
-                                (&u64_to_i64(epoch.id.value(), "epoch_id")?, Type::INT8),
-                                (&i64::from(epoch.visible_tip_height.value()), Type::INT8),
-                                (&epoch.visible_tip_hash.as_bytes().as_slice(), Type::BYTEA),
-                                (&owner_id, Type::TEXT),
-                                (&lease_term, Type::INT8),
-                                (&elapsed, Type::FLOAT8),
-                            ],
-                        )
-                        .await
-                        .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
-                    Ok((txn, rows == 1))
-                })
-            })
+            .with_write_transaction_until(
+                OPERATION,
+                move |txn| {
+                    Box::pin(async move {
+                        let elapsed = observation_started_at.elapsed().as_secs_f64();
+                        let rows = txn
+                            .execute_typed(
+                                &sql,
+                                &[
+                                    (
+                                        &u64_to_i64(fee.fee_zat(), "standard_fee_zatoshis")?,
+                                        Type::INT8,
+                                    ),
+                                    (&i64::from(fee.estimator_version()), Type::INT8),
+                                    (&u64_to_i64(epoch.id.value(), "epoch_id")?, Type::INT8),
+                                    (&i64::from(epoch.visible_tip_height.value()), Type::INT8),
+                                    (&epoch.visible_tip_hash.as_bytes().as_slice(), Type::BYTEA),
+                                    (&owner_id, Type::TEXT),
+                                    (&lease_term, Type::INT8),
+                                    (&elapsed, Type::FLOAT8),
+                                ],
+                            )
+                            .await
+                            .map_err(|error| PostgresStoreError::sql(OPERATION, &error))?;
+                        Ok((txn, rows == 1))
+                    })
+                },
+                control,
+            )
             .await
+            .map(|published| published.unwrap_or(false))
     }
 }

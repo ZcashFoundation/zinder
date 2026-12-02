@@ -264,11 +264,13 @@ async fn run_postgres_live_loop(
     let _gate = HistoricalWorkGate::new(params.readiness.clone());
     let mut follow_cfg = params.writer_config.follow;
     follow_cfg.mempool_ready_gate = Some(mempool_ready_gate);
+    let fee_failover = follow_cfg.node_failover.clone();
     let fees = refresh_postgres_standard_fees(
         fee_publisher,
         params.nodes,
         epoch_rx,
         follow_cfg.request_timeout,
+        fee_failover.as_ref(),
     );
     let follow = follow_postgres_writer(
         &mut writer,
@@ -305,36 +307,80 @@ async fn refresh_postgres_standard_fees(
     nodes: &NodeSet<IngestNodeEndpoint>,
     mut epochs: watch::Receiver<ChainEpoch>,
     request_timeout: Duration,
+    failover: Option<&crate::NodeFailover>,
 ) {
     let cadence = Duration::from_secs(5);
     let mut refresh = tokio::time::interval_at(TokioInstant::now() + cadence, cadence);
     refresh.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut switches = nodes.subscribe_switches();
     loop {
         let epoch = *epochs.borrow_and_update();
-        let node = nodes.active();
-        let publish = async {
-            let tip = BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash);
-            if let Some((fee, observation_started_at)) = observe_standard_fee(node, tip).await?
-                && std::ptr::eq(node, nodes.active())
-            {
-                publisher
-                    .publish(epoch, fee, observation_started_at)
-                    .await?;
+        let tip = BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash);
+        let deadline = TokioInstant::now() + request_timeout;
+        let observation = observe_active_standard_fee(nodes, &mut switches, tip);
+        match tokio::time::timeout_at(deadline, observation).await {
+            Ok(Ok(Some((fee, observed_at)))) => {
+                let mut interrupted = switches.clone();
+                let cancelled = async {
+                    tokio::select! {
+                        _ = interrupted.changed() => {}
+                        () = tokio::time::sleep_until(deadline) => {}
+                    }
+                };
+                let authorize = async {
+                    let permit = match failover {
+                        Some(failover) => Some(failover.fee_commit().lock().await),
+                        None => None,
+                    };
+                    matches!(switches.has_changed(), Ok(false)).then_some(permit)
+                };
+                match publisher
+                    .publish_until(epoch, fee, observed_at, (cancelled, authorize))
+                    .await
+                {
+                    Err(error) => tracing::warn!(%error, "could not publish postgres standard fee"),
+                    Ok(false) if TokioInstant::now() >= deadline => {
+                        tracing::warn!("postgres standard fee refresh timed out");
+                    }
+                    Ok(_) => {}
+                }
             }
-            Ok::<(), CanonicalFollowError>(())
-        };
-        match tokio::time::timeout(request_timeout, publish).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::warn!(%error, "could not publish postgres standard fee"),
+            Ok(Ok(None)) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "could not observe postgres standard fee"),
             Err(error) => tracing::warn!(%error, "postgres standard fee refresh timed out"),
         }
         tokio::select! {
             _ = refresh.tick() => {}
+            changed = switches.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
             changed = epochs.wait_for(|current| *current != epoch) => {
                 if changed.is_err() {
                     return;
                 }
             }
+        }
+    }
+}
+
+async fn observe_active_standard_fee(
+    nodes: &NodeSet<IngestNodeEndpoint>,
+    switches: &mut watch::Receiver<usize>,
+    tip: BlockId,
+) -> Result<Option<(zinder_core::StandardFee, Instant)>, SourceError> {
+    // The watch version advances on every switch, even when the position returns to A.
+    let position = *switches.borrow_and_update();
+    let Some(node) = nodes.endpoint(position) else {
+        return Ok(None);
+    };
+    let mut interrupted = switches.clone();
+    tokio::select! {
+        biased;
+        _ = interrupted.changed() => Ok(None),
+        observation = observe_standard_fee(node, tip) => {
+            observation.map(|fee| fee.filter(|_| matches!(switches.has_changed(), Ok(false))))
         }
     }
 }
@@ -1468,6 +1514,48 @@ mod tests {
     use zinder_testkit::{JsonRpcTestServer, RpcReply, method};
 
     use super::*;
+
+    #[tokio::test]
+    async fn standard_fee_observation_is_discarded_after_switching_away_and_back()
+    -> eyre::Result<()> {
+        let tip = BlockId::new(BlockHeight::new(1), BlockHash::from_bytes([1; 32]));
+        let switch = Arc::new(std::sync::OnceLock::<
+            zinder_source::NodeSetSwitch<IngestNodeEndpoint>,
+        >::new());
+        let rpc_switch = Arc::clone(&switch);
+        let server = JsonRpcTestServer::start([
+            method("getbestblockheightandhash").reply_with(move |_| {
+                RpcReply::result(json!({"height": 1, "hash": tip.hash.as_bytes()}))
+            }),
+            method("getstandardfee").reply_with(move |_| {
+                if let Some(switch) = rpc_switch.get() {
+                    let _out = switch.switch_to(1);
+                    let _back = switch.switch_to(0);
+                }
+                RpcReply::result(json!({"standard_fee": 1000, "version": 1}))
+            }),
+        ])?;
+        let endpoint = IngestNodeEndpoint::ZebraJsonRpc(ZebraJsonRpcSource::new(
+            Network::ZcashRegtest,
+            server.url(),
+            NodeAuth::None,
+            Duration::from_secs(2),
+        )?);
+        let (nodes, switch_handle) = NodeSet::new(endpoint.clone(), [endpoint]);
+        switch
+            .set(switch_handle)
+            .map_err(|_| eyre::eyre!("duplicate switch handle"))?;
+        let mut switches = nodes.subscribe_switches();
+        assert!(
+            observe_active_standard_fee(&nodes, &mut switches, tip)
+                .await?
+                .is_none()
+        );
+        assert_eq!(nodes.active_position(), 0);
+        assert!(switches.has_changed()?);
+        assert_eq!(server.requests_for("getstandardfee")?.len(), 1);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn standard_fee_observation_requires_the_same_tip_before_and_after() -> eyre::Result<()> {

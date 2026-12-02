@@ -450,6 +450,49 @@ impl PostgresClientPool {
         self.with_transaction(operation, None, body).await
     }
 
+    pub(crate) async fn with_write_transaction_until<Output, Permit>(
+        &self,
+        operation: &'static str,
+        body: impl for<'a> FnOnce(Transaction<'a>) -> PgTxnFuture<'a, Output>,
+        (cancelled, authorize_commit): (
+            impl std::future::Future<Output = ()>,
+            impl std::future::Future<Output = Option<Permit>>,
+        ),
+    ) -> Result<Option<Output>, PostgresStoreError> {
+        tokio::pin!(cancelled);
+        let mut conn = tokio::select! {
+            biased;
+            () = &mut cancelled => return Ok(None),
+            conn = self.acquire() => conn?,
+        };
+        let output = {
+            let prepare = async {
+                let txn = self.start_transaction(&mut conn, operation, None).await?;
+                let (txn, output) = body(txn).await?;
+                Ok::<_, PostgresStoreError>(
+                    authorize_commit.await.map(|permit| (txn, output, permit)),
+                )
+            };
+            let prepared = tokio::select! {
+                biased;
+                () = &mut cancelled => return Ok(None),
+                prepared = prepare => prepared?,
+            };
+            let Some((txn, output, permit)) = prepared else {
+                return Ok(None);
+            };
+            // Once COMMIT is sent, its outcome can no longer be cancelled.
+            txn.commit()
+                .await
+                .map_err(|error| PostgresStoreError::sql(operation, &error))?;
+            drop(permit);
+            output
+        };
+        conn.mark_discard_on_drop(false);
+        drop(conn);
+        Ok(Some(output))
+    }
+
     async fn with_transaction<Output>(
         &self,
         operation: &'static str,

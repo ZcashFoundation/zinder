@@ -372,6 +372,60 @@ async fn cancelling_a_blocked_standard_fee_publication_leaves_the_writer_pool_us
 
 #[tokio::test]
 #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn endpoint_switch_rolls_back_a_standard_fee_publication_blocked_in_sql() -> Result<()> {
+    let env = PostgresTestEnv::setup("fee_switch").await?;
+    let writer = build_fee_test_writer(&env).await?;
+    let publisher = writer.standard_fee_publisher();
+    let epoch = writer.visible_epoch();
+    let original = StandardFee::new(2500, 7).ok_or_else(|| eyre!("invalid fixture fee"))?;
+    let superseded = StandardFee::new(1000, 7).ok_or_else(|| eyre!("invalid fixture fee"))?;
+    assert!(publisher.publish(epoch, original, Instant::now()).await?);
+
+    let (mut client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let lock = client.transaction().await?;
+    let pid = lock
+        .query_one(
+            &format!(
+                "SELECT pg_backend_pid() FROM {}.canonical_standard_fee WHERE id = 1 FOR UPDATE",
+                env.schema_name
+            ),
+            &[],
+        )
+        .await?
+        .get(0);
+    let (switch, generation) = tokio::sync::watch::channel(0_u64);
+    let mut interrupted = generation.clone();
+    let publication = publisher.publish_until(
+        epoch,
+        superseded,
+        Instant::now(),
+        (
+            async {
+                let _ = interrupted.changed().await;
+            },
+            async { matches!(generation.has_changed(), Ok(false)).then_some(()) },
+        ),
+    );
+    tokio::pin!(publication);
+    tokio::select! {
+        outcome = &mut publication => return Err(eyre!("publication did not block: {outcome:?}")),
+        blocked = wait_for_fee_test_blocker(&lock, pid) => blocked?,
+    }
+
+    switch.send_replace(1);
+    assert!(!tokio::time::timeout(Duration::from_secs(5), publication).await??);
+    lock.rollback().await?;
+    let (_, snapshot, _) =
+        PostgresCanonicalReader::open(env.reader_config(epoch.network, false)).await?;
+    assert_eq!(snapshot.published_standard_fee().await?, Some(original));
+    driver.abort();
+    env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
 async fn standard_fee_can_age_out_while_publication_waits_for_pool_checkout() -> Result<()> {
     let env = PostgresTestEnv::setup("fee_age").await?;
     let writer = build_fee_test_writer(&env).await?;

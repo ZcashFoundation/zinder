@@ -25,7 +25,7 @@ use std::{
 use async_trait::async_trait;
 use futures_util::{Stream, StreamExt as _, stream::FuturesOrdered};
 use parking_lot::Mutex;
-use tokio::sync::watch;
+use tokio::sync::{Mutex as AsyncMutex, watch};
 use zinder_core::{BlockHash, BlockHeight, BlockId, NetworkUpgradeActivations};
 use zinder_runtime::{ActiveNodeEndpoint, ComposedReadiness, ReadinessCause, ReadinessInput};
 use zinder_source::{
@@ -282,6 +282,7 @@ impl NodeFailover {
         let shared = Arc::new(FailoverShared {
             nodes,
             switch,
+            fee_commit: AsyncMutex::new(()),
             policy,
             readiness,
             genesis_hash: admissions.genesis_hash(),
@@ -303,6 +304,10 @@ impl NodeFailover {
             },
             NodeEndpointMonitor::new(shared),
         )
+    }
+
+    pub(crate) fn fee_commit(&self) -> &AsyncMutex<()> {
+        self.shared.fee_commit()
     }
 
     /// Position ingest reads from now.
@@ -402,6 +407,7 @@ pub struct FailoverReadiness {
 /// Erases the endpoint type so the follower's configuration stays concrete.
 #[async_trait]
 trait EndpointSwitching: Send + Sync {
+    fn fee_commit(&self) -> &AsyncMutex<()>;
     fn policy(&self) -> NodeFailoverPolicy;
     fn active_position(&self) -> usize;
     fn endpoint_states(&self) -> Vec<NodeEndpointState>;
@@ -461,6 +467,8 @@ impl ValuePoolCapabilities {
 struct FailoverShared<Endpoint> {
     nodes: NodeSet<Endpoint>,
     switch: NodeSetSwitch<Endpoint>,
+    // A switch and a fee COMMIT have a single order, even at the same tip.
+    fee_commit: AsyncMutex<()>,
     policy: NodeFailoverPolicy,
     readiness: FailoverReadiness,
     genesis_hash: BlockHash,
@@ -741,15 +749,18 @@ where
     ) -> Option<(NodeEndpointSwitch, Evidence)> {
         let from_position = self.nodes.active_position();
         while let Some((position, confirmed)) = confirmations.next().await {
-            if let Some((diverged, evidence)) = confirmed
-                && self
-                    .switch
-                    .switch_to_with(position, || self.reset_node_source_input())
-            {
-                return Some((
-                    self.complete_switch(from_position, position, failure_class, diverged),
-                    evidence,
-                ));
+            if let Some((diverged, evidence)) = confirmed {
+                let switched = {
+                    let _fee_commit = self.fee_commit.lock().await;
+                    self.switch
+                        .switch_to_with(position, || self.reset_node_source_input())
+                };
+                if switched {
+                    return Some((
+                        self.complete_switch(from_position, position, failure_class, diverged),
+                        evidence,
+                    ));
+                }
             }
         }
         None
@@ -807,6 +818,10 @@ impl<Endpoint> EndpointSwitching for FailoverShared<Endpoint>
 where
     Endpoint: NodeSource,
 {
+    fn fee_commit(&self) -> &AsyncMutex<()> {
+        &self.fee_commit
+    }
+
     fn policy(&self) -> NodeFailoverPolicy {
         self.policy
     }
@@ -1062,6 +1077,7 @@ mod tests {
         FailoverShared {
             nodes,
             switch,
+            fee_commit: AsyncMutex::new(()),
             policy,
             readiness: FailoverReadiness {
                 readiness: ComposedReadiness::new(Readiness::default(), &[]),
