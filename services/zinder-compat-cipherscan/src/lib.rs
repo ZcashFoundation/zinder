@@ -6025,16 +6025,13 @@ async fn chain_emission(
     let value_pool_summary = value_pool_summary.into_inner();
     validate_value_pools(&value_pool_summary.pools)?;
     let source_tip = verified_value_pool_source_tip(&value_pool_summary)?;
-    let current_chain_supply_zat = complete_chain_supply_zat(&value_pool_summary.pools)?.ok_or(
-        CipherscanRestError::MissingUpstreamField("value_pool_summary.pools.chain_value_zat"),
-    )?;
     let chain_subsidy = derive_chain_subsidy_summary(adapter.network, source_tip.height)?;
-    let chain_supply = chain_supply_summary_from_zats(current_chain_supply_zat)?;
+    let chain_supply = emission_chain_supply_summary(&value_pool_summary.pools)?;
     Ok(json_response(
         StatusCode::OK,
         emission_json(
             &chain_subsidy,
-            &chain_supply,
+            chain_supply.as_ref(),
             source_tip,
             &value_pool_history.into_inner(),
             period,
@@ -11799,12 +11796,11 @@ fn emission_history_json_arrays(
         .filter(|point| cutoff_day.is_none_or(|cutoff| point.day_start_unix_seconds >= cutoff))
         .map(|point| {
             validate_history_value_pools(&point.pools)?;
-            let chain_supply_zat = total_optional_u64(
-                point.pools.iter().map(|pool| pool.value_zat),
-            )?
-            .ok_or(CipherscanRestError::MissingUpstreamField(
-                "value_pool_balance_history.points.pools.value_zat",
-            ))?;
+            let chain_supply_zat = history_point_chain_supply_zat(&point.pools)?.ok_or(
+                CipherscanRestError::MissingUpstreamField(
+                    "value_pool_balance_history.points.pools.value_zat",
+                ),
+            )?;
             let date = OffsetDateTime::from_unix_timestamp(point.day_start_unix_seconds).map_err(
                 |_| {
                     CipherscanRestError::InvalidUpstreamField(
@@ -11851,9 +11847,46 @@ fn emission_history_json_arrays(
     Ok((supply_history, daily_emission))
 }
 
+/// Chain supply for `/api/network/emission`.
+///
+/// Returns `None` when a non-zero pool of unknown supply semantics leaves the
+/// current chain supply unavailable, and fails when a known pool is missing.
+fn emission_chain_supply_summary(
+    pools: &[wallet::ChainValuePool],
+) -> Result<Option<ChainSupplySummary>, CipherscanRestError> {
+    match complete_chain_supply_zat(pools)? {
+        Some(chain_supply_zat) => chain_supply_summary_from_zats(chain_supply_zat).map(Some),
+        None if has_unknown_nonzero_value_pool(pools) => Ok(None),
+        None => Err(CipherscanRestError::MissingUpstreamField(
+            "value_pool_summary.pools.chain_value_zat",
+        )),
+    }
+}
+
+fn emission_degraded_json(
+    subsidy_summary: &ChainSubsidySummary,
+    supply_summary: Option<&ChainSupplySummary>,
+    reason: &str,
+) -> Value {
+    json!({
+        "success": true,
+        "degraded": true,
+        "maxSupply": MAX_SUPPLY_ZEC,
+        "circulating": supply_summary.map(|summary| summary.chain_supply_zec),
+        "remaining": supply_summary.map(|summary| summary.remaining_supply_zec),
+        "circulatingPct": supply_summary.map(|summary| summary.circulating_pct),
+        "dailyEmissionEstimate": subsidy_summary.daily_emission_estimate_zec,
+        "supplyHistory": [],
+        "dailyEmission": [],
+        "hasChainSnapshots": false,
+        "supplyHistorySource": "none",
+        "unavailable": [reason],
+    })
+}
+
 fn emission_json(
     subsidy_summary: &ChainSubsidySummary,
-    supply_summary: &ChainSupplySummary,
+    supply_summary: Option<&ChainSupplySummary>,
     current_tip: &wallet::BlockTip,
     history: &ValuePoolBalanceHistoryResponse,
     period: &str,
@@ -11868,25 +11901,26 @@ fn emission_json(
             "value_pool_balance_history.freshness.chain_view.chain_epoch.visible_tip",
         ));
     }
-
-    let history_is_complete = value_pool_history_is_historically_complete(history)?;
-    if !history_is_complete {
-        return Ok(json!({
-            "success": true,
-            "degraded": true,
-            "maxSupply": MAX_SUPPLY_ZEC,
-            "circulating": supply_summary.chain_supply_zec,
-            "remaining": supply_summary.remaining_supply_zec,
-            "circulatingPct": supply_summary.circulating_pct,
-            "dailyEmissionEstimate": subsidy_summary.daily_emission_estimate_zec,
-            "supplyHistory": [],
-            "dailyEmission": [],
-            "hasChainSnapshots": false,
-            "supplyHistorySource": "none",
-            "unavailable": [
-                "Historical emission arrays are incomplete while canonical value-pool history is backfilling."
-            ],
-        }));
+    let Some(supply_summary) = supply_summary else {
+        return Ok(emission_degraded_json(
+            subsidy_summary,
+            None,
+            UNKNOWN_VALUE_POOL_SEMANTICS_UNAVAILABLE,
+        ));
+    };
+    if !value_pool_history_is_historically_complete(history)? {
+        return Ok(emission_degraded_json(
+            subsidy_summary,
+            Some(supply_summary),
+            "Historical emission arrays are incomplete while canonical value-pool history is backfilling.",
+        ));
+    }
+    if history_period_has_unknown_nonzero_pool(history, period)? {
+        return Ok(emission_degraded_json(
+            subsidy_summary,
+            Some(supply_summary),
+            UNKNOWN_VALUE_POOL_SEMANTICS_UNAVAILABLE,
+        ));
     }
     let (supply_history, daily_emission) = emission_history_json_arrays(history, period)?;
     let supply_history_source = match supply_history.len() {
@@ -11941,14 +11975,56 @@ fn value_pool_history_json(
         .iter()
         .filter(|point| cutoff_day.is_none_or(|cutoff| point.day_start_unix_seconds >= cutoff))
         .all(value_pool_history_point_has_known_pool_breakdown);
-    Ok(json!({
+    let mut response = json!({
         "success": true,
         "period": period,
         "format": format,
         "points": points,
         "hasPoolBreakdown": has_pool_breakdown,
         "hasVerifiedPerPoolBreakdown": has_pool_breakdown,
-    }))
+    });
+    if history_period_has_unknown_nonzero_pool(history, period)?
+        && let Some(fields) = response.as_object_mut()
+    {
+        fields.insert(String::from("degraded"), json!(true));
+        fields.insert(
+            String::from("unavailable"),
+            json!([UNKNOWN_VALUE_POOL_SEMANTICS_UNAVAILABLE]),
+        );
+    }
+    Ok(response)
+}
+
+/// Whether a history point inside `period` holds a non-zero pool of unknown
+/// supply semantics, which leaves that point's chain supply unavailable.
+fn history_period_has_unknown_nonzero_pool(
+    history: &ValuePoolBalanceHistoryResponse,
+    period: &str,
+) -> Result<bool, CipherscanRestError> {
+    let cutoff_day = value_pool_history_cutoff_day(period)?;
+    Ok(history
+        .points
+        .iter()
+        .filter(|point| cutoff_day.is_none_or(|cutoff| point.day_start_unix_seconds >= cutoff))
+        .any(|point| has_unknown_nonzero_history_pool(&point.pools)))
+}
+
+fn has_unknown_nonzero_history_pool(pools: &[explorer::ValuePoolBalance]) -> bool {
+    pools.iter().any(|pool| {
+        !CIPHERSCAN_VALUE_POOL_IDS.contains(&pool.id.as_str())
+            && pool.value_zat.is_some_and(|value_zat| value_zat != 0)
+    })
+}
+
+/// Chain supply of one history point: every reported pool, or `None` when a
+/// pool is unvalued or a pool of unknown supply semantics is non-zero.
+fn history_point_chain_supply_zat(
+    pools: &[explorer::ValuePoolBalance],
+) -> Result<Option<u64>, CipherscanRestError> {
+    if has_unknown_nonzero_history_pool(pools) {
+        return Ok(None);
+    }
+    total_optional_u64(pools.iter().map(|pool| pool.value_zat))
 }
 
 fn value_pool_history_is_historically_complete(
@@ -12007,7 +12083,7 @@ fn value_pool_history_point_json(
     let ironwood = history_pool_value(&point.pools, "ironwood");
     let transparent = history_pool_value(&point.pools, "transparent");
     let shielded = total_optional_u64([sprout, sapling, orchard, ironwood])?;
-    let chain_supply = total_optional_u64(point.pools.iter().map(|pool| pool.value_zat))?;
+    let chain_supply = history_point_chain_supply_zat(&point.pools)?;
     let shielded_supply_pct = shielded
         .zip(chain_supply)
         .and_then(|(shielded, supply)| (supply > 0).then(|| zatoshi_percentage(shielded, supply)));
@@ -13211,24 +13287,35 @@ fn total_value_pools_zat(
     Ok(Some(total_zat))
 }
 
+/// Sums the known value pools into chain supply.
+///
+/// Returns `None` when a known or monitored pool has no value, or when a pool
+/// whose supply semantics Cipherscan does not know holds a non-zero value. Such
+/// a pool may be value the node excludes from issued supply, such as the NU7
+/// NSM reserve, so it is neither summed nor silently dropped.
 fn complete_chain_supply_zat(
     pools: &[wallet::ChainValuePool],
 ) -> Result<Option<i64>, CipherscanRestError> {
     if CIPHERSCAN_VALUE_POOL_IDS
         .iter()
         .any(|id| value_pool_zat(pools, id).is_none())
+        || has_unknown_nonzero_value_pool(pools)
     {
         return Ok(None);
     }
 
     let mut chain_supply_zat = 0_i64;
     for pool in pools {
+        let is_known_pool = CIPHERSCAN_VALUE_POOL_IDS.contains(&pool.id.as_str());
         let Some(pool_value_zat) = pool.chain_value_zat else {
-            if CIPHERSCAN_VALUE_POOL_IDS.contains(&pool.id.as_str()) || pool.monitored {
+            if is_known_pool || pool.monitored {
                 return Ok(None);
             }
             continue;
         };
+        if !is_known_pool {
+            continue;
+        }
         chain_supply_zat = chain_supply_zat.checked_add(pool_value_zat).ok_or(
             CipherscanRestError::InvalidUpstreamField("value_pool_summary.pools.chain_value_zat"),
         )?;
@@ -15012,16 +15099,17 @@ fn network_supply_json(
                     "value_pool_summary.pools.chain_value_zat",
                 ))
         })?;
-    let chain_supply_zat = complete_chain_supply_zat(pools)?.ok_or(
-        CipherscanRestError::MissingUpstreamField("value_pool_summary.pools.chain_value_zat"),
-    )?;
+    // Complete pools leave chain supply unknown only for a non-zero unknown pool.
+    let chain_supply_zat = complete_chain_supply_zat(pools)?;
     let total_shielded_zec = zec_from_zatoshis(total_shielded_zat);
-    let chain_supply_zec = zec_from_zatoshis(chain_supply_zat);
-    let shielded_percentage = if chain_supply_zec == 0.0 {
-        0.0
-    } else {
-        (total_shielded_zec / chain_supply_zec) * 100.0
-    };
+    let chain_supply_zec = chain_supply_zat.map(zec_from_zatoshis);
+    let shielded_percentage = chain_supply_zec.map(|chain_supply_zec| {
+        if chain_supply_zec == 0.0 {
+            0.0
+        } else {
+            (total_shielded_zec / chain_supply_zec) * 100.0
+        }
+    });
     let has_unknown_nonzero_pool = has_unknown_nonzero_value_pool(pools);
     let is_degraded = has_unknown_nonzero_pool;
     let mut unavailable = Vec::new();
@@ -20701,7 +20789,7 @@ mod tests {
         let supply = chain_supply_summary_from_zats(1_300)?;
         let response = emission_json(
             &subsidy,
-            &supply,
+            Some(&supply),
             &value_pool_test_source_tip(10),
             &history,
             "7d",
@@ -20729,7 +20817,7 @@ mod tests {
         let incomplete = value_pool_history_test_response(10, false, Vec::new());
         let response = emission_json(
             &subsidy,
-            &supply,
+            Some(&supply),
             &value_pool_test_source_tip(10),
             &incomplete,
             "1y",
@@ -20742,7 +20830,7 @@ mod tests {
         assert!(
             emission_json(
                 &subsidy,
-                &supply,
+                Some(&supply),
                 &value_pool_test_source_tip(11),
                 &incomplete,
                 "1y",
@@ -20816,68 +20904,151 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn network_supply_json_includes_valued_unknown_pools() -> Result<(), CipherscanRestError> {
-        let pools = vec![
-            wallet::ChainValuePool {
-                id: String::from("transparent"),
-                monitored: true,
-                chain_value_zat: Some(1_000),
-            },
-            wallet::ChainValuePool {
-                id: String::from("sprout"),
-                monitored: true,
-                chain_value_zat: Some(0),
-            },
-            wallet::ChainValuePool {
-                id: String::from("sapling"),
-                monitored: true,
-                chain_value_zat: Some(0),
-            },
-            wallet::ChainValuePool {
-                id: String::from("orchard"),
-                monitored: true,
-                chain_value_zat: Some(0),
-            },
-            wallet::ChainValuePool {
-                id: String::from("ironwood"),
-                monitored: true,
-                chain_value_zat: Some(0),
-            },
-            wallet::ChainValuePool {
-                id: String::from("lockbox"),
-                monitored: true,
-                chain_value_zat: Some(0),
-            },
-            wallet::ChainValuePool {
-                id: String::from("future-pool"),
-                monitored: true,
-                chain_value_zat: Some(200),
-            },
-        ];
+    fn value_pools_with_unknown_pool(unknown_pool_zat: i64) -> Vec<wallet::ChainValuePool> {
+        let known_pool = |id: &str, chain_value_zat: i64| wallet::ChainValuePool {
+            id: id.to_owned(),
+            monitored: true,
+            chain_value_zat: Some(chain_value_zat),
+        };
+        vec![
+            known_pool("transparent", 1_000),
+            known_pool("sprout", 0),
+            known_pool("sapling", 100),
+            known_pool("orchard", 0),
+            known_pool("ironwood", 0),
+            known_pool("lockbox", 0),
+            known_pool("future-pool", unknown_pool_zat),
+        ]
+    }
 
-        let supply = network_supply_json("zcash-testnet", "NU6.3", &pools)?;
-        let overview = pool_overview_json(
-            &explorer::ValuePoolSummaryResponse {
-                freshness: Some(rich_list_freshness(10)),
-                pools,
-                source_tip: Some(value_pool_test_source_tip(10)),
-            },
-            &value_pool_history_test_response(10, false, Vec::new()),
-        )?;
+    fn history_point_with_unknown_pool(
+        day_start_unix_seconds: i64,
+        block_height: u32,
+        unknown_pool_zat: u64,
+    ) -> explorer::ValuePoolBalanceHistoryPoint {
+        explorer::ValuePoolBalanceHistoryPoint {
+            day_start_unix_seconds,
+            block_height,
+            block_hash: SAMPLE_BLOCK_HASH.to_owned(),
+            block_time_unix_seconds: day_start_unix_seconds + 1,
+            pools: value_pools_with_unknown_pool(0)
+                .into_iter()
+                .map(|pool| explorer::ValuePoolBalance {
+                    value_zat: if pool.id == "future-pool" {
+                        Some(unknown_pool_zat)
+                    } else {
+                        pool.chain_value_zat.and_then(|zat| u64::try_from(zat).ok())
+                    },
+                    id: pool.id,
+                    monitored: pool.monitored,
+                })
+                .collect(),
+        }
+    }
 
-        assert_eq!(supply["chainSupply"], json!(0.000_012));
-        assert_eq!(supply["degraded"], json!(true));
-        assert!(
-            supply["unavailable"]
-                .as_array()
-                .is_some_and(|fields| !fields.is_empty())
-        );
-        assert!(overview["unavailable"].as_array().is_some_and(|reasons| {
+    fn reports_unknown_pool_reason(response: &Value) -> bool {
+        response["unavailable"].as_array().is_some_and(|reasons| {
             reasons
                 .iter()
                 .any(|reason| reason == UNKNOWN_VALUE_POOL_SEMANTICS_UNAVAILABLE)
-        }));
+        })
+    }
+
+    #[test]
+    fn current_chain_supply_is_unavailable_when_an_unknown_pool_is_nonzero()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let summary = explorer::ValuePoolSummaryResponse {
+            freshness: Some(rich_list_freshness(10)),
+            pools: value_pools_with_unknown_pool(200),
+            source_tip: Some(value_pool_test_source_tip(10)),
+        };
+        let history = value_pool_history_test_response(10, false, Vec::new());
+        let component_summary = TransactionComponentSummaryResponse {
+            freshness: Some(rich_list_freshness(10)),
+            totals: Some(explorer::TransactionComponentTotals::default()),
+            ..Default::default()
+        };
+
+        let supply = network_supply_json("zcash-testnet", "NU6.3", &summary.pools)?;
+        let overview = pool_overview_json(&summary, &history)?;
+        let privacy = privacy_stats_json(
+            &summary,
+            &history,
+            &component_summary,
+            &component_summary,
+            &component_summary,
+            &component_summary,
+            &component_summary,
+            OffsetDateTime::now_utc(),
+        )?;
+        let emission_supply = emission_chain_supply_summary(&summary.pools)?;
+        let emission = emission_json(
+            &derive_chain_subsidy_summary(Network::ZcashTestnet, 10)?,
+            emission_supply.as_ref(),
+            &value_pool_test_source_tip(10),
+            &history,
+            "7d",
+        )?;
+
+        assert_eq!(supply["chainSupply"], Value::Null);
+        assert_eq!(supply["shieldedPercentage"], Value::Null);
+        assert_eq!(supply["transparent"], json!(0.000_01));
+        assert_eq!(supply["degraded"], json!(true));
+        assert!(reports_unknown_pool_reason(&supply));
+        assert_eq!(overview["current"]["chainSupply"], Value::Null);
+        assert!(reports_unknown_pool_reason(&overview));
+        assert_eq!(privacy["shieldedPool"]["chainSupply"], Value::Null);
+        assert!(reports_unknown_pool_reason(&privacy));
+        assert!(emission_supply.is_none());
+        assert_eq!(emission["circulating"], Value::Null);
+        assert_eq!(emission["circulatingPct"], Value::Null);
+        assert_eq!(emission["degraded"], json!(true));
+        assert!(reports_unknown_pool_reason(&emission));
+        Ok(())
+    }
+
+    #[test]
+    fn current_chain_supply_ignores_a_zero_unknown_pool() -> Result<(), CipherscanRestError> {
+        let pools = value_pools_with_unknown_pool(0);
+
+        let supply = network_supply_json("zcash-testnet", "NU6.3", &pools)?;
+
+        assert_eq!(supply["chainSupply"], json!(0.000_011));
+        assert_eq!(supply["degraded"], json!(false));
+        assert_eq!(complete_chain_supply_zat(&pools)?, Some(1_100));
+        Ok(())
+    }
+
+    #[test]
+    fn history_chain_supply_is_unavailable_when_an_unknown_pool_is_nonzero()
+    -> Result<(), CipherscanRestError> {
+        let current_day = calendar_date_start_unix_seconds(OffsetDateTime::now_utc().date());
+        let history = value_pool_history_test_response(
+            10,
+            true,
+            vec![
+                history_point_with_unknown_pool(current_day, 10, 200),
+                history_point_with_unknown_pool(current_day - UNIX_SECONDS_PER_DAY, 9, 0),
+            ],
+        );
+
+        let pool_history = value_pool_history_json("7d", "zec", &history)?;
+        let emission = emission_json(
+            &derive_chain_subsidy_summary(Network::ZcashTestnet, 10)?,
+            Some(&chain_supply_summary_from_zats(1_100)?),
+            &value_pool_test_source_tip(10),
+            &history,
+            "7d",
+        )?;
+
+        assert_eq!(pool_history["points"][0]["chainSupply"], json!(0.000_011));
+        assert_eq!(pool_history["points"][1]["chainSupply"], Value::Null);
+        assert_eq!(pool_history["points"][1]["shieldedSupplyPct"], Value::Null);
+        assert!(reports_unknown_pool_reason(&pool_history));
+        assert_eq!(emission["supplyHistory"], json!([]));
+        assert_eq!(emission["dailyEmission"], json!([]));
+        assert_eq!(emission["degraded"], json!(true));
+        assert!(reports_unknown_pool_reason(&emission));
         Ok(())
     }
 
