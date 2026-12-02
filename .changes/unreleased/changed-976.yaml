@@ -1,0 +1,7 @@
+kind: changed
+body: 'Add `[compat].grpc_drain_timeout_ms` (default 10,000 ms) and `[compat].grpc_close_timeout_ms` (default 2,000 ms) shutdown settings, lower the default PostgreSQL reader `statement_timeout_ms` from 30,000 ms to 15,000 ms, enforce a per-process monotonic epoch floor on PostgreSQL lightwalletd readers, and report expired PostgreSQL writer leases as a degraded dependency while keeping `/readyz` ready for committed reads.'
+time: 2026-12-02T20:03:00Z
+custom:
+    Bump: minor
+    PR: "976"
+    Upgrade: compatible
