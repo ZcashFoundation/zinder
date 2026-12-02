@@ -1,7 +1,0 @@
-kind: fixed
-body: 'Avoid transient PostgreSQL mempool `UNAVAILABLE` refusals across normal tip transitions by resubscribing immediately after clean source tip changes and waiting up to 5 seconds while a live writer certifies the new tip, and lower the default PostgreSQL lightwalletd catch-up interval from 1,000 ms to 250 ms.'
-time: 2026-12-02T22:28:00Z
-custom:
-    Bump: patch
-    PR: "978"
-    Upgrade: compatible

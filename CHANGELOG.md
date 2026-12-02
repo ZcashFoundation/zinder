@@ -8,6 +8,40 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [0.33.0] - 2026-12-03
+
+**Upgrade class:** `canonical-layout` — Requires a fresh rebuild of the canonical store and dependent projections; see release entries below for layout changes and rollback steps.
+
+**Upgrading from v0.32.0 on RocksDB? Keep your canonical store and Explorer views.** Only the wallet projection changes format. The full canonical rebuild applies to older experimental PostgreSQL schemas.
+
+### What to do before upgrading
+
+| Deployment | Upgrade action |
+| --- | --- |
+| RocksDB, `light-wallet` preset | Restart against the existing volume. This preset has no wallet projection to rebuild. |
+| RocksDB, `wallet` or `explorer` preset | Stop processes that open the wallet store. Move only `wallet.path` aside, leave that path absent, and keep its sibling `<wallet>.build-lock`. Restart with your existing preset to build wallet schema 4: `zinder serve` on a single volume, or `zinder index` and its readers on a split deployment. Once ready, capture a new state bundle. |
+| Experimental PostgreSQL | Start in a fresh schema if your canonical schema predates version 2. Schema 2 can add the standard-fee table in place. Keep the old schema for rollback. |
+
+For a RocksDB wallet rollback, stop the wallet processes and restore the saved wallet directory and configuration with the previous release. You can also rebuild under the previous release from the preserved canonical store. [Wallet rebuild and rollback procedure](https://github.com/ZcashFoundation/zinder/blob/v0.33.0/docs/runbooks/initial-sync.md#rebuild-a-refused-wallet-store)
+
+Check older configurations before restarting. Remove `projector.build_owner_hex` and `projector.lease_duration_seconds`. Replace the `wallet-archive` profile with `wallet` and `storage.full_blocks = true`. Replace `compat.serving = "compact-blocks"` with `"light-wallet"` or `"wallet"` to match your deployment. For source-built services, replace standalone role binaries with `zinder run <role>`. [Configuration reference](https://github.com/ZcashFoundation/zinder/blob/v0.33.0/docs/reference/configuration.md)
+
+### How readers share chain history
+
+The experimental PostgreSQL backend lets several readers serve the same history without building a canonical copy for each reader. One ingest writer keeps the changing chain tip and mempool in PostgreSQL and seals settled blocks into immutable objects in S3-compatible storage. A reader can fetch the byte ranges it needs from a segment and cache them. Run the writer with `zinder index` and the readers with `zinder serve --readers-only`. The `light-wallet` preset serves the lightwalletd API, and `explorer` serves canonical Explorer data. Full wallet queries and materialized Explorer views still require RocksDB, which remains the supported production backend. [Storage architecture](https://github.com/ZcashFoundation/zinder/blob/v0.33.0/docs/adrs/0004-storage-and-deployment-topologies.md)
+
+PostgreSQL lightwalletd readers can serve a fresh standard fee published for their tip. During a normal tip change, mempool requests wait up to five seconds for the writer to confirm the new snapshot. If the writer lease expires, readers can continue serving committed data and report the writer as degraded. The default reader statement timeout is now 15 seconds and the lightwalletd catch-up interval is 250 milliseconds.
+
+On RocksDB, the wallet projector can build through the settled tip without holding a retention lease. It verifies the settled history and target before publishing the new projection. Schema 4 also stores spend and reorg-undo records more compactly.
+
+### Browser and Rust clients
+
+- Query, lightwalletd, and Explorer accept gRPC-Web by default, including health checks. Before restarting, rename every configured `browser_origins` to `cors_origins` (or `__BROWSER_ORIGINS` to `__CORS_ORIGINS` in the environment), including disabled settings. Cross-origin browser calls need an explicit allowlist. Set `grpc_web = false` for native gRPC only. The lightwalletd adapter also exposes configurable drain and close timeouts for shutdown. [Public endpoints and transports](https://github.com/ZcashFoundation/zinder/blob/v0.33.0/docs/reference/public-endpoints.md)
+- `zinder-client` 0.33.0 requires server contract revision 17 or later. A single compact-block request over 1,000 blocks requires `wallet.read.wide_compact_block_range_v1`. Custom clients now implement `ChainIndex` directly and can use `ChainSnapshot::capture` with either a borrowed or shared index. WebAssembly clients that only need protocol messages can build `zinder-proto` with default features disabled. [Rust integration guide](https://github.com/ZcashFoundation/zinder/blob/v0.33.0/docs/reference/integration-surfaces.md)
+
+[All changes since v0.32.0](https://github.com/ZcashFoundation/zinder/compare/v0.32.0...v0.33.0)
+
+
 ## [0.32.0] - 2026-11-30
 
 **Upgrade class:** `compatible` — Reversible by redeploying the previous release against the same store and schema.
