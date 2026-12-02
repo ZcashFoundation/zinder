@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use super::*;
 use tokio_postgres::NoTls;
 use zinder_core::{
@@ -33,7 +35,7 @@ async fn postgres_standard_fee_uses_only_a_current_publication() -> Result<()> {
     let publisher = writer.standard_fee_publisher();
     let epoch = writer.visible_epoch();
     let fee = StandardFee::new(2500, 7).ok_or_else(|| eyre!("invalid fixture fee"))?;
-    assert!(publisher.publish(epoch, fee).await?);
+    assert!(publisher.publish(epoch, fee, Instant::now()).await?);
     let read = || async {
         adapter
             .get_standard_fee(Request::new(lightwalletd::Empty {}))
@@ -57,7 +59,7 @@ async fn postgres_standard_fee_uses_only_a_current_publication() -> Result<()> {
             ))
             .await?;
         assert_eq!(read().await?.fee_zat, 1000);
-        assert!(publisher.publish(epoch, fee).await?);
+        assert!(publisher.publish(epoch, fee, Instant::now()).await?);
     }
 
     client
@@ -65,7 +67,7 @@ async fn postgres_standard_fee_uses_only_a_current_publication() -> Result<()> {
             "UPDATE {schema}.canonical_writer_fence SET lease_expires_at = clock_timestamp()"
         ))
         .await?;
-    assert!(!publisher.publish(epoch, fee).await?);
+    assert!(!publisher.publish(epoch, fee, Instant::now()).await?);
     assert_eq!(read().await?.fee_zat, 1000);
 
     client
@@ -82,9 +84,9 @@ async fn postgres_standard_fee_uses_only_a_current_publication() -> Result<()> {
         &schedule,
     )
     .await?;
-    assert!(!publisher.publish(epoch, fee).await?);
+    assert!(!publisher.publish(epoch, fee, Instant::now()).await?);
     let replacement = reopened.standard_fee_publisher();
-    assert!(replacement.publish(epoch, fee).await?);
+    assert!(replacement.publish(epoch, fee, Instant::now()).await?);
     assert_eq!(read().await?.fee_zat, 2500);
     assert_eq!(node.requests_for("getstandardfee")?.len(), node_calls);
 

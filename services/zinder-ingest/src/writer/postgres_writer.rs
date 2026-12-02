@@ -314,10 +314,12 @@ async fn refresh_postgres_standard_fees(
         let node = nodes.active();
         let publish = async {
             let tip = BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash);
-            if let Some(fee) = observe_standard_fee(node, tip).await?
+            if let Some((fee, observation_started_at)) = observe_standard_fee(node, tip).await?
                 && std::ptr::eq(node, nodes.active())
             {
-                publisher.publish(epoch, fee).await?;
+                publisher
+                    .publish(epoch, fee, observation_started_at)
+                    .await?;
             }
             Ok::<(), CanonicalFollowError>(())
         };
@@ -340,15 +342,16 @@ async fn refresh_postgres_standard_fees(
 async fn observe_standard_fee(
     node: &IngestNodeEndpoint,
     tip: BlockId,
-) -> Result<Option<zinder_core::StandardFee>, SourceError> {
+) -> Result<Option<(zinder_core::StandardFee, Instant)>, SourceError> {
     if node.tip_id().await? != tip {
         return Ok(None);
     }
+    let observation_started_at = Instant::now();
     let fee = match node {
         IngestNodeEndpoint::ZebraJsonRpc(source) => source.standard_fee().await?,
         IngestNodeEndpoint::ZebraIndexerGrpc(source) => source.standard_fee().await?,
     };
-    Ok((node.tip_id().await? == tip).then_some(fee))
+    Ok((node.tip_id().await? == tip).then_some((fee, observation_started_at)))
 }
 
 fn finish_early_mempool_exit(
@@ -1490,7 +1493,7 @@ mod tests {
                 Duration::from_secs(2),
             )?);
             let observed = observe_standard_fee(&endpoint, tip).await?;
-            assert_eq!(observed.map(zinder_core::StandardFee::fee_zat), expected);
+            assert_eq!(observed.map(|(fee, _)| fee.fee_zat()), expected);
             assert_eq!(server.requests_for("getstandardfee")?.len(), fee_calls);
         }
         Ok(())
