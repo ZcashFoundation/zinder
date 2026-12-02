@@ -223,16 +223,10 @@ impl CanonicalReader for PostgresCanonicalReader {
         &self,
         block_hash: BlockHash,
     ) -> Result<Option<CompactBlockArtifact>, StorageReadError> {
-        let BlockHashLookup::Resolved(block_id) = self.block_hash_lookup(block_hash).await? else {
-            return Ok(None);
-        };
-        let block = self.compact_block_at(block_id.height).await?.ok_or(
-            StorageReadError::ArtifactUnavailable {
-                family: ArtifactFamily::CompactBlock,
-                key: ArtifactKey::BlockHeight(block_id.height),
-            },
-        )?;
-        Ok(Some(block))
+        self.snapshot
+            .compact_block_by_hash(block_hash)
+            .await
+            .map_err(map_postgres_store_error)
     }
 
     async fn compact_block_at(
@@ -266,11 +260,15 @@ impl CanonicalReader for PostgresCanonicalReader {
         block_hash: BlockHash,
         selection: CompactBlockSpliceSelection,
     ) -> Result<EncodedCompactBlockLookup, StorageReadError> {
-        let BlockHashLookup::Resolved(block_id) = self.block_hash_lookup(block_hash).await? else {
-            return Ok(EncodedCompactBlockLookup::NotFound);
-        };
-        self.encoded_compact_block_at(block_id.height, selection)
+        let maybe_block = self
+            .snapshot
+            .encoded_compact_block_by_hash(block_hash, selection)
             .await
+            .map_err(map_postgres_store_error)?;
+        Ok(maybe_block.map_or(
+            EncodedCompactBlockLookup::NotFound,
+            EncodedCompactBlockLookup::Block,
+        ))
     }
 
     async fn compact_blocks_in_range(
@@ -679,6 +677,10 @@ pub fn map_postgres_store_error(error: PostgresStoreError) -> StorageReadError {
             StorageReadError::InvalidRequest { reason }
         }
         PostgresStoreError::Cancelled => StorageReadError::Cancelled,
+        PostgresStoreError::SerializationFailure { .. }
+        | PostgresStoreError::ReadDeadlineElapsed { .. } => StorageReadError::Unavailable {
+            source: Box::new(error),
+        },
         other => StorageReadError::Unavailable {
             source: Box::new(other),
         },

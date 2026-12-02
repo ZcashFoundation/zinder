@@ -56,6 +56,13 @@ pub enum PostgresStoreError {
         detail: String,
     },
 
+    /// The client deadline elapsed while waiting for a PostgreSQL read.
+    #[error("postgres read deadline elapsed during {operation}")]
+    ReadDeadlineElapsed {
+        /// Read operation underway.
+        operation: &'static str,
+    },
+
     /// PostgreSQL query or transaction failure.
     #[error("postgres SQL failed during {operation}: {detail}")]
     Sql {
@@ -64,6 +71,15 @@ pub enum PostgresStoreError {
         /// Optional SQLSTATE code.
         code: Option<String>,
         /// Error detail.
+        detail: String,
+    },
+
+    /// PostgreSQL aborted the statement or transaction with a serialization failure.
+    #[error("retryable postgres serialization failure during {operation}: {detail}")]
+    SerializationFailure {
+        /// Operation aborted by PostgreSQL.
+        operation: &'static str,
+        /// PostgreSQL's diagnostic message and optional detail.
         detail: String,
     },
 
@@ -212,6 +228,16 @@ impl PostgresStoreError {
     }
 
     pub(crate) fn sql(operation: &'static str, error: &tokio_postgres::Error) -> Self {
+        if let Some(db_error) = error.as_db_error()
+            && db_error.code() == &tokio_postgres::error::SqlState::T_R_SERIALIZATION_FAILURE
+        {
+            let mut detail = db_error.message().to_owned();
+            if let Some(context) = db_error.detail() {
+                detail.push_str(": ");
+                detail.push_str(context);
+            }
+            return Self::SerializationFailure { operation, detail };
+        }
         let code = error.code().map(|sqlstate| sqlstate.code().to_owned());
         Self::Sql {
             operation,

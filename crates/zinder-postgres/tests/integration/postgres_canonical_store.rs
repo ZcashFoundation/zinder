@@ -421,6 +421,7 @@ async fn verify_settled_and_live_reads(
     reader: &PostgresCanonicalReader,
 ) -> Result<()> {
     verify_encoded_range_reads(snapshot).await?;
+    verify_compact_plan_by_hash(snapshot).await?;
     let settled_blob = snapshot
         .block_blob_at(BlockHeight::new(2))
         .await?
@@ -486,6 +487,36 @@ async fn verify_settled_and_live_reads(
     assert_eq!(
         refreshed.chain_epoch().visible_tip_height,
         BlockHeight::new(5)
+    );
+    Ok(())
+}
+
+async fn verify_compact_plan_by_hash(
+    snapshot: &zinder_postgres::PostgresCanonicalSnapshot,
+) -> Result<()> {
+    for h in [2, 5] {
+        let height = BlockHeight::new(h);
+        let hash = synthetic_hash(h, 1);
+        let compact = snapshot.compact_block_at(height).await?;
+        assert!(compact.is_some());
+        assert_eq!(snapshot.compact_block_by_hash(hash).await?, compact);
+        let selection = CompactBlockSpliceSelection::BLOCK_NULLIFIERS;
+        let encoded = snapshot
+            .encoded_compact_block_by_hash(hash, selection)
+            .await?;
+        let expected = snapshot.encoded_compact_block_at(height, selection).await?;
+        assert_eq!(
+            encoded.map(|block| block.payload()),
+            expected.map(|block| block.payload())
+        );
+    }
+    let missing = synthetic_hash(6, 1);
+    assert!(snapshot.compact_block_by_hash(missing).await?.is_none());
+    assert!(
+        snapshot
+            .encoded_compact_block_by_hash(missing, CompactBlockSpliceSelection::BLOCK_NULLIFIERS,)
+            .await?
+            .is_none()
     );
     Ok(())
 }
@@ -663,6 +694,9 @@ async fn verify_reorg_displaced_archive_and_cursor(
 ) -> Result<()> {
     let (settled_hash, block4_hash) = hashes;
     let (old_cursor, activations) = cursor_and_activations;
+    let cached_height = BlockHeight::new(3);
+    assert!(old_snap.compact_block_at(cached_height).await?.is_some());
+    assert!(old_snap.block_headers_at(&[cached_height]).await?[0].is_some());
     let fork_3 = build_synthetic_block(3, 9, settled_hash, false);
     let fork_4 = build_synthetic_block(4, 9, fork_3.facts.block_header.block_hash, false);
     let fork_5 = build_synthetic_block(5, 9, fork_4.facts.block_header.block_hash, false);
@@ -682,6 +716,15 @@ async fn verify_reorg_displaced_archive_and_cursor(
     let stale_read = old_snap.compact_block_at(BlockHeight::new(3)).await;
     assert!(matches!(
         stale_read,
+        Err(PostgresStoreError::SnapshotInvalidated { .. })
+    ));
+
+    assert!(matches!(
+        old_snap.block_headers_at(&[cached_height]).await,
+        Err(PostgresStoreError::SnapshotInvalidated { .. })
+    ));
+    assert!(matches!(
+        old_snap.compact_block_by_hash(block4_hash).await,
         Err(PostgresStoreError::SnapshotInvalidated { .. })
     ));
 
@@ -876,7 +919,7 @@ async fn verify_mempool_lifecycle(
     assert!(full_page.next_cursor.is_none());
     assert_eq!(full_page.entries.len(), 3);
 
-    verify_snapshot_continuation(mp_reader, &page1).await?;
+    verify_snapshot_continuation(mp_reader, &page1, epoch.id).await?;
     verify_snapshot_walk_survives_inserts(mp_writer, mp_reader, &page1, epoch).await?;
     mp_writer
         .replace_snapshot(&entries, UnixTimestampMillis::new(1_700_000_001_500), tip)
@@ -1019,9 +1062,15 @@ async fn verify_mempool_rebuild_blocks_misses(
     tip: BlockId,
     missing: zinder_core::TransactionId,
 ) -> Result<()> {
+    let certified = reader.snapshot_page(None, NonZeroU32::MIN, 1_200).await?;
     writer.withdraw_snapshot_certification().await?;
     writer.refresh_heartbeat().await?;
     assert!(reader.live_heartbeat_age().await?.is_some());
+    assert_snapshot_expired(reader, &certified).await?;
+    assert!(matches!(
+        reader.snapshot_page(None, NonZeroU32::MIN, 1_200).await,
+        Err(PostgresStoreError::MempoolUnavailable)
+    ));
     assert!(matches!(
         reader.transaction_lookup(missing).await,
         Err(PostgresStoreError::MempoolUnavailable)
@@ -1047,7 +1096,9 @@ async fn verify_mempool_rebuild_blocks_misses(
 async fn verify_snapshot_continuation(
     reader: &zinder_postgres::PostgresMempoolReader,
     first: &zinder_postgres::PostgresMempoolSnapshotPage,
+    epoch_id: zinder_core::ChainEpochId,
 ) -> Result<()> {
+    assert_eq!(first.chain_epoch_id, epoch_id);
     let cursor = first
         .next_cursor
         .as_ref()
@@ -1057,8 +1108,16 @@ async fn verify_snapshot_continuation(
     let second = reader
         .snapshot_page(Some(cursor), NonZeroU32::MIN, 1_200)
         .await?;
-    assert!(first.events_resume_cursor.is_some());
+    let anchor = first
+        .events_resume_cursor
+        .as_ref()
+        .ok_or_else(|| eyre!("missing resume anchor"))?;
+    assert_eq!(reader.decode_event_cursor(anchor)?, first.latest_sequence);
+    assert_eq!(generation.1, first.latest_sequence);
+    assert_eq!(second.latest_sequence, first.latest_sequence);
     assert_eq!(second.events_resume_cursor, first.events_resume_cursor);
+    assert_eq!(second.entries.len(), 1);
+    assert!(second.entries[0].transaction_id() > position.after_transaction_id);
     let no_anchor = StreamCursorTokenV1::snapshot_page_with_generation(
         SnapshotPageCursorAnchor {
             network: Network::ZcashRegtest,
