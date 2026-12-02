@@ -1,9 +1,10 @@
-//! PostgreSQL + object-storage canonical data plane backend (`postgres-canonical-v1`, Slice 1).
+//! PostgreSQL + object-storage canonical data plane backend (`postgres-canonical-v1`).
 //!
-//! Slice 1 implements canonical storage (`zinder-ingest` writer + multi-replica `--readers-only`
-//! serving) backed by PostgreSQL for metadata, headers, live tail, checkpoints, transactions,
-//! displaced archive, and live mempool coordination, with immutable `.zseg` settled segments stored
-//! in [`zinder_segment_store::SegmentBlobStore`] (`S3`/`R2`, `HttpRange`, or `Fs`).
+//! Implements canonical and mempool storage (`zinder-ingest` writer and stateless
+//! `--readers-only` serving) backed by PostgreSQL for metadata, headers, live tail,
+//! checkpoints, transactions, displaced archive, and live mempool coordination, with
+//! immutable `.zseg` settled segments stored in [`zinder_segment_store::SegmentBlobStore`]
+//! (`S3`/`R2`, `HttpRange`, or `Fs`).
 
 mod connection;
 mod encoding;

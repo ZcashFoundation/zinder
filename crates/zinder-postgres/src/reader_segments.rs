@@ -1417,7 +1417,7 @@ pub(crate) fn encode_live_compact_block(
         let transparent = transparent_supplement_from_compact(cb);
         let splice_sel = CompactBlockSpliceSelection::RANGE_WITH_TRANSPARENT;
         if !transparent.is_empty() {
-            return zinder_store::splice_compact_block_wire(
+            return zinder_segments::splice_compact_block_wire(
                 shielded_slice,
                 &transparent,
                 splice_sel,

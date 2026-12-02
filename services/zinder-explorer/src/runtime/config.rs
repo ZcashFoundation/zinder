@@ -411,7 +411,7 @@ fn resolve_explorer_storage_backend(
     }
     if !storage_section.materialized_views.rocksdb.is_empty() {
         return Err(ConfigError::invalid(
-            "storage.engine = \"postgres\" Slice 1 serves canonical ExplorerQuery without RocksDB materialized views",
+            "storage.engine = \"postgres\" serves canonical ExplorerQuery without RocksDB materialized views",
         ));
     }
     let postgres_section = std::mem::take(&mut storage_section.postgres);

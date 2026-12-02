@@ -1169,7 +1169,10 @@ mod tests {
         assert!(wallet_err.contains("light-wallet"), "{wallet_err}");
 
         let mut ic_env = base_env.to_vec();
-        ic_env.push(("ZINDER_COMPAT__SERVING".to_owned(), "light-wallet".to_owned()));
+        ic_env.push((
+            "ZINDER_COMPAT__SERVING".to_owned(),
+            "light-wallet".to_owned(),
+        ));
         ic_env.push((
             "ZINDER_NODE__JSON_RPC_ADDR".to_owned(),
             "http://127.0.0.1:18232".to_owned(),

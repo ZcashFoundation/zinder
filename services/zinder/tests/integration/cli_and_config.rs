@@ -1230,7 +1230,7 @@ fn postgres_test_base_env() -> Vec<(String, String)> {
 }
 
 #[test]
-fn postgres_slice1_presets_scrub_writer_secrets() -> eyre::Result<()> {
+fn postgres_engine_presets_scrub_writer_secrets() -> eyre::Result<()> {
     use secrecy::ExposeSecret;
     use zinder::{
         cli::{ConfigScopeArgs, Preset, ServiceRole},
@@ -1300,7 +1300,7 @@ fn postgres_slice1_presets_scrub_writer_secrets() -> eyre::Result<()> {
 }
 
 #[test]
-fn postgres_slice1_rejects_combined_serve_and_wallet_preset() {
+fn postgres_engine_rejects_combined_serve_and_wallet_preset() {
     use zinder::{
         cli::{ConfigScopeArgs, Preset},
         config::{ConfigScope, prepare_supervision_plan_with_env},

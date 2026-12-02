@@ -154,7 +154,7 @@ fn validate_storage_engine_topology(
     }
     if profile == DeploymentProfile::Wallet {
         return Err(UnifiedConfigError::Invalid(
-            "storage.engine = \"postgres\" Slice 1 supports presets `light-wallet` and `explorer`, not wallet projections"
+            "storage.engine = \"postgres\" supports presets `light-wallet` and `explorer`; wallet projections require `rocksdb`"
                 .to_owned(),
         ));
     }

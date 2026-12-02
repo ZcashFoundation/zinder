@@ -2109,8 +2109,8 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
         requirement: Requirement::Optional,
         sensitive: false,
         description: "Canonical storage engine (`rocksdb` default or `postgres`). Selecting \
-                      `postgres` enables Slice 1 light-wallet and Explorer canonical serving backed \
-                      by PostgreSQL + external settled segments; wallet-projection roles remain \
+                      `postgres` enables light-wallet and Explorer canonical serving backed by \
+                      PostgreSQL + external settled segments; wallet-projection roles remain \
                       `rocksdb`-only.",
     },
     EnvVarDoc {
