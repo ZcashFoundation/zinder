@@ -325,6 +325,10 @@ pub(crate) fn internal_canonical_error(error: CanonicalStoreError) -> Status {
 }
 
 /// Converts an engine-neutral [`StorageReadError`] into a boundary `Status`.
+#[allow(
+    clippy::wildcard_enum_match_arm,
+    reason = "StorageReadError is non-exhaustive; all non-client/non-invalidation errors map to internal"
+)]
 pub(crate) fn internal_storage_error(error: StorageReadError) -> Status {
     match error {
         StorageReadError::InvalidRequest { reason } => {
@@ -334,16 +338,7 @@ pub(crate) fn internal_storage_error(error: StorageReadError) -> Status {
             "canonical epoch was superseded by a concurrent reorg",
         )
         .into(),
-        StorageReadError::ArtifactUnavailable { .. }
-        | StorageReadError::CanonicalHistoryUnavailable { .. }
-        | StorageReadError::ChainEventCursorExpired { .. }
-        | StorageReadError::ChainEventCursorInvalid { .. }
-        | StorageReadError::ReadTaskFailed { .. }
-        | StorageReadError::ArtifactCorrupt { .. }
-        | StorageReadError::Cancelled
-        | StorageReadError::AdmissionRefused { .. }
-        | StorageReadError::Unavailable { .. }
-        | _ => ExplorerError::internal(format!("canonical store read failed: {error}")).into(),
+        _ => ExplorerError::internal(format!("canonical store read failed: {error}")).into(),
     }
 }
 

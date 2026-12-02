@@ -23,8 +23,8 @@ use zinder_core::{
     BlockHeightRange, CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch, ChainEpochId,
     CompactBlockArtifact, DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot,
     Network, NetworkUpgradeActivations, SubtreeRootArtifact, SubtreeRootRange, TransactionId,
-    TransactionLocation, TransparentAddressScriptHash,
-    TransparentOutPoint, TransparentOutpointSpendStatus,
+    TransactionLocation, TransparentAddressScriptHash, TransparentOutPoint,
+    TransparentOutpointSpendStatus,
 };
 use zinder_store::{
     ArtifactFamily, BlockHashLookup, CanonicalActivationSchedule, CanonicalEventFence,
@@ -712,9 +712,15 @@ macro_rules! impl_rocksdb_canonical_reader_ops {
         async fn tree_state_lookup(
             &self,
             height: BlockHeight,
+            cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
         ) -> Result<Option<TreeStateLookup>, StorageReadError> {
-            self.read_with_activations(move |secondary, activations| {
-                secondary.tree_state_lookup(height, activations)
+            self.read_with_activations(move |secondary, activations| match cancel {
+                Some(cancelled) => {
+                    secondary.tree_state_lookup_until_cancelled(height, activations, || {
+                        cancelled.load(std::sync::atomic::Ordering::Relaxed)
+                    })
+                }
+                None => secondary.tree_state_lookup(height, activations),
             })
             .await
         }
@@ -722,9 +728,15 @@ macro_rules! impl_rocksdb_canonical_reader_ops {
         async fn replay_tree_state(
             &self,
             replay: TreeStateReplay,
+            cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
         ) -> Result<Option<TreeStateReplayOutcome>, StorageReadError> {
-            self.read_with_activations(move |secondary, activations| {
-                secondary.replay_tree_state(&replay, activations)
+            self.read_with_activations(move |secondary, activations| match cancel {
+                Some(cancelled) => {
+                    secondary.replay_tree_state_until_cancelled(&replay, activations, || {
+                        cancelled.load(std::sync::atomic::Ordering::Relaxed)
+                    })
+                }
+                None => secondary.replay_tree_state(&replay, activations),
             })
             .await
         }

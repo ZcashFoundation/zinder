@@ -853,13 +853,6 @@ mod tests {
             self.inner.mined_transaction(transaction_id).await
         }
 
-        async fn transaction_blob_by_id(
-            &self,
-            transaction_id: zinder_core::TransactionId,
-        ) -> Result<zinder_core::TransactionBlobArtifact, zinder_query::StorageReadError> {
-            self.inner.transaction_blob_by_id(transaction_id).await
-        }
-
         async fn tree_state_checkpoint_at_or_before(
             &self,
             height: BlockHeight,
@@ -870,16 +863,18 @@ mod tests {
         async fn tree_state_lookup(
             &self,
             height: BlockHeight,
+            cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
         ) -> Result<Option<zinder_store::TreeStateLookup>, zinder_query::StorageReadError> {
-            self.inner.tree_state_lookup(height).await
+            self.inner.tree_state_lookup(height, cancel).await
         }
 
         async fn replay_tree_state(
             &self,
             replay: zinder_store::TreeStateReplay,
+            cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
         ) -> Result<Option<zinder_store::TreeStateReplayOutcome>, zinder_query::StorageReadError>
         {
-            self.inner.replay_tree_state(replay).await
+            self.inner.replay_tree_state(replay, cancel).await
         }
 
         async fn subtree_roots(

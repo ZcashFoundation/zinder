@@ -101,19 +101,17 @@ impl SegmentBlobStore for LocalSegmentBlobStore {
     }
 }
 
+#[allow(
+    clippy::wildcard_enum_match_arm,
+    reason = "SegmentBlobError is non-exhaustive; all non-IO/non-corruption variants map to candidate_error"
+)]
 fn map_blob_error(error: SegmentBlobError) -> BenchError {
     match error {
         SegmentBlobError::Io { path, source } => BenchError::io(PathBuf::from(path), source),
         SegmentBlobError::DigestMismatch { .. } | SegmentBlobError::LengthMismatch { .. } => {
             candidate_error(format!("segment blob is corrupt: {error}"))
         }
-        SegmentBlobError::Config { .. }
-        | SegmentBlobError::InvalidRange { .. }
-        | SegmentBlobError::Missing { .. }
-        | SegmentBlobError::Unsupported { .. }
-        | SegmentBlobError::Auth { .. }
-        | SegmentBlobError::Transport { .. }
-        | _ => candidate_error(error.to_string()),
+        _ => candidate_error(error.to_string()),
     }
 }
 
