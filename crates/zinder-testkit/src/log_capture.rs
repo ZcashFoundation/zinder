@@ -2,8 +2,8 @@
 //!
 //! [`LogCapture`] installs a process-local [`tracing_subscriber::Layer`] that
 //! buffers every emitted event into a `Mutex<Vec<CapturedEvent>>`, and every
-//! opened span, with the fields recorded on it, into a list of
-//! [`CapturedSpan`]s. Tests can then assert on emitted phases, retention
+//! opened span, with every value recorded on each of its fields, into a list
+//! of [`CapturedSpan`]s. Tests can then assert on emitted phases, retention
 //! events, or capability probes without comparing against unstructured
 //! `stderr` text.
 //!
@@ -84,9 +84,23 @@ pub struct CapturedSpan {
     pub level: Level,
     /// Name of the span, such as `"wallet.request"`.
     pub name: String,
-    /// Field values keyed by field name, from the span's creation and from
-    /// later `Span::record` calls.
-    pub fields: BTreeMap<String, String>,
+    /// Every value recorded on each field, keyed by field name, in the order
+    /// they were recorded: the value at the span's creation, then one per
+    /// later `Span::record` call. A later record does not erase an earlier
+    /// value, because a subscriber may already have emitted it.
+    pub fields: BTreeMap<String, Vec<String>>,
+}
+
+impl CapturedSpan {
+    /// Returns the value `field_name` holds now, which is the last one
+    /// recorded, or `None` when it was never recorded.
+    #[must_use]
+    pub fn field(&self, field_name: &str) -> Option<&str> {
+        self.fields
+            .get(field_name)
+            .and_then(|recorded| recorded.last())
+            .map(String::as_str)
+    }
 }
 
 /// Captures tracing events for an in-process test region.
@@ -214,7 +228,11 @@ where
             target: metadata.target().to_owned(),
             level: *metadata.level(),
             name: metadata.name().to_owned(),
-            fields: visitor.fields,
+            fields: visitor
+                .fields
+                .into_iter()
+                .map(|(name, recorded)| (name, vec![recorded]))
+                .collect(),
         });
     }
 
@@ -225,7 +243,9 @@ where
         let mut visitor = FieldVisitor::default();
         values.record(&mut visitor);
         if let Some(span) = self.spans.lock().get_mut(index) {
-            span.fields.extend(visitor.fields);
+            for (name, recorded) in visitor.fields {
+                span.fields.entry(name).or_default().push(recorded);
+            }
         }
     }
 
@@ -320,11 +340,29 @@ mod tests {
         let spans = capture.spans();
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].name, "wallet.request");
+        assert_eq!(spans[0].field("rpc.method"), Some("Ping"));
+        assert_eq!(spans[0].field("late"), Some("9"));
+    }
+
+    #[test]
+    fn capture_keeps_every_value_recorded_on_a_span_field() {
+        let capture = LogCapture::install();
+        let span =
+            tracing::info_span!(target: "zinder::test", "wallet.request", peer = "192.0.2.1");
+        span.record("peer", "[REDACTED]");
+        span.record("peer", "[REDACTED]");
+        drop(span);
+        let spans = capture.spans();
+        assert_eq!(spans.len(), 1);
         assert_eq!(
-            spans[0].fields.get("rpc.method").map(String::as_str),
-            Some("Ping")
+            spans[0].fields.get("peer").map(Vec::as_slice),
+            Some(
+                ["192.0.2.1", "[REDACTED]", "[REDACTED]"]
+                    .map(String::from)
+                    .as_slice()
+            )
         );
-        assert_eq!(spans[0].fields.get("late").map(String::as_str), Some("9"));
+        assert_eq!(spans[0].field("peer"), Some("[REDACTED]"));
     }
 
     #[test]

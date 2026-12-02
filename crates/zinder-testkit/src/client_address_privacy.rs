@@ -12,7 +12,6 @@
 
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
     net::SocketAddr,
     sync::Arc,
     task::{Context, Poll},
@@ -192,8 +191,9 @@ impl CapturingServerRuntime {
     }
 
     /// Every captured event and span at `minimum` or above, as a description
-    /// and its fields.
-    fn captured_fields(&self, minimum: Level) -> Vec<(String, BTreeMap<String, String>)> {
+    /// and each value recorded on its fields. A span field contributes every
+    /// value it held, not only the last one.
+    fn captured_fields(&self, minimum: Level) -> Vec<(String, Vec<(String, String)>)> {
         let events = self
             .log
             .events()
@@ -207,7 +207,7 @@ impl CapturingServerRuntime {
                         event.message(),
                         event.target
                     ),
-                    event.fields,
+                    event.fields.into_iter().collect(),
                 )
             });
         let spans = self
@@ -218,7 +218,14 @@ impl CapturingServerRuntime {
             .map(|span| {
                 (
                     format!("{} span {} from {}", span.level, span.name, span.target),
-                    span.fields,
+                    span.fields
+                        .into_iter()
+                        .flat_map(|(name, history)| {
+                            history
+                                .into_iter()
+                                .map(move |recorded| (name.clone(), recorded))
+                        })
+                        .collect(),
                 )
             });
         events.chain(spans).collect()
@@ -252,8 +259,9 @@ fn label_values(sample: &str) -> Vec<&str> {
 /// A value a wallet's request carried.
 #[derive(Clone, Debug)]
 pub enum RequestParameter {
-    /// A height or range bound, matched as a whole field or label value, so
-    /// that an unrelated number that contains its digits does not match.
+    /// A height or range bound, matched as a whole number token anywhere in a
+    /// value, so `103`, `height=103`, `BlockHeight(103)`, and `103..107` all
+    /// carry 103. See [`number_tokens`] for what counts as a token.
     Height(u64),
     /// A transaction ID, address, or script, matched anywhere in a value.
     Text(String),
@@ -262,10 +270,49 @@ pub enum RequestParameter {
 impl RequestParameter {
     fn is_in(&self, recorded: &str) -> bool {
         match self {
-            Self::Height(height) => recorded == height.to_string(),
+            Self::Height(height) => {
+                let height = height.to_string();
+                number_tokens(recorded).any(|token| token == height)
+            }
             Self::Text(text) => recorded.contains(text.as_str()),
         }
     }
+}
+
+/// The tokens of `recorded` that are plain decimal integers.
+///
+/// A token is a maximal run of ASCII letters, digits, and `_`, where a `.`
+/// between two digits also joins the run. So a height counts only where it
+/// stands alone: `1103`, `0x103`, `ab103cd` in a hash, `1.103ms` in a
+/// duration, `203.0.113.7` in an IP address, and `07.103Z` in a timestamp are
+/// each one token that is not the plain integer 103, while `..` in a range
+/// splits its bounds apart.
+fn number_tokens(recorded: &str) -> impl Iterator<Item = &str> {
+    let bytes = recorded.as_bytes();
+    let is_digit_at = |index: Option<usize>| {
+        index
+            .and_then(|index| bytes.get(index))
+            .is_some_and(u8::is_ascii_digit)
+    };
+    let joins = |index: usize, byte: u8| {
+        byte.is_ascii_alphanumeric()
+            || byte == b'_'
+            || (byte == b'.'
+                && is_digit_at(index.checked_sub(1))
+                && is_digit_at(index.checked_add(1)))
+    };
+    let mut tokens = Vec::new();
+    let mut begin = 0;
+    for (index, byte) in bytes.iter().copied().enumerate() {
+        if !joins(index, byte) {
+            tokens.push(&recorded[begin..index]);
+            begin = index + 1;
+        }
+    }
+    tokens.push(&recorded[begin..]);
+    tokens
+        .into_iter()
+        .filter(|token| !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 /// The Regtest P2PKH address of `pubkey_hash`, as a wallet would send it.
@@ -399,9 +446,39 @@ mod tests {
     }
 
     #[test]
-    fn a_height_matches_only_a_whole_value() {
-        assert!(RequestParameter::Height(103).is_in("103"));
-        assert!(!RequestParameter::Height(103).is_in("1103"));
+    fn a_height_matches_as_a_number_token_inside_a_value() {
+        let height = RequestParameter::Height(103);
+        for carries in [
+            "103",
+            "requested height=103",
+            "BlockHeight(103)",
+            "BlockRange { start: 103, end: 107 }",
+            "103..107",
+            "100..=103",
+            "heights [103, 106]",
+            "-103",
+        ] {
+            assert!(height.is_in(carries), "{carries:?} should carry 103");
+        }
+        for unrelated in [
+            "1103",
+            "1030",
+            "height=1103",
+            "0x103",
+            "ab103cd",
+            "elapsed 1.103ms",
+            "0.103",
+            "203.0.113.7:41234",
+            "2026-12-02T10:31:07.103Z",
+            "v1.103.0",
+            "127.0.0.1:50103",
+            "chunk_103",
+        ] {
+            assert!(
+                !height.is_in(unrelated),
+                "{unrelated:?} should not carry 103"
+            );
+        }
         assert!(RequestParameter::Text("ab".to_owned()).is_in("xaby"));
     }
 }
