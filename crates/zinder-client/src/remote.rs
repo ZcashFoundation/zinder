@@ -527,6 +527,11 @@ impl RemoteChainIndex {
         self.admit_channel(false).await
     }
 
+    /// Network this index was opened for.
+    pub(super) const fn expected_network(&self) -> Network {
+        self.network
+    }
+
     pub(super) fn slot_matches_active(&self, admitted: &AdmittedChannel) -> bool {
         Arc::ptr_eq(admitted.slot(), &self.channel_slot.load_full())
             && admitted.slot().cached_descriptor().is_some()

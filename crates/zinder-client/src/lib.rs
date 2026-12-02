@@ -13,6 +13,7 @@ mod capability;
 mod chain_index;
 #[cfg(feature = "remote")]
 mod compact_block_sync;
+mod compact_block_sync_checkpoint;
 mod error;
 mod error_reason;
 #[cfg(feature = "remote")]
@@ -28,17 +29,17 @@ mod tls;
 pub use capability::{Capability, CapabilityDescriptor};
 pub use chain_index::{
     ChainEpochCommitted, ChainEvent, ChainEventCursor, ChainEventEnvelope, ChainEventStream,
-    ChainEventStreamFamily, ChainIndex, ChainRangeReverted, ChainSnapshot,
-    CompactBlockSyncCheckpoint, CompactRangeQuery, EventStreamStart, IndexStream, MempoolEvent,
-    MempoolEventCursor, MempoolEventEnvelope, MempoolEventStream, MempoolSnapshotCursor,
-    MempoolSnapshotRequest, MempoolSnapshotView, OwnedChainSnapshot,
-    TransparentAddressTransactionChunk, TransparentAddressTxIdsQuery,
+    ChainEventStreamFamily, ChainIndex, ChainRangeReverted, ChainSnapshot, CompactRangeQuery,
+    EventStreamStart, IndexStream, MempoolEvent, MempoolEventCursor, MempoolEventEnvelope,
+    MempoolEventStream, MempoolSnapshotCursor, MempoolSnapshotRequest, MempoolSnapshotView,
+    OwnedChainSnapshot, TransparentAddressTransactionChunk, TransparentAddressTxIdsQuery,
     TransparentAddressTxIdsStream, TransparentAddressUnspentOutputsQuery,
     TransparentAddressUnspentOutputsStream, TransparentHistoryCursor,
     TransparentOutpointSpendStatuses, TransparentUnspentOutputChunk,
 };
 #[cfg(feature = "remote")]
 pub use compact_block_sync::SyncedCompactBlock;
+pub use compact_block_sync_checkpoint::CompactBlockSyncCheckpoint;
 pub use error::{ChainEventCursorRecovery, IndexerError, RetryPolicy};
 pub use error_reason::ErrorReason;
 #[cfg(feature = "remote")]
