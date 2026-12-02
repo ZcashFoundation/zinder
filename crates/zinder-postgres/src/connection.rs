@@ -1,5 +1,6 @@
 //! `PgBouncer` transaction-pooler-safe `PostgreSQL` connection pool (`max_prepared_statements = 0`).
 
+use std::hash::{BuildHasher as _, RandomState};
 use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,6 +11,7 @@ use secrecy::SecretString;
 use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{Client, IsolationLevel, NoTls, Row, Transaction};
 
@@ -22,6 +24,9 @@ pub const DEFAULT_MAX_CONNECTIONS: u16 = 8;
 /// Default PostgreSQL TCP/TLS dial timeout.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
+const READ_RESPONSE_GRACE: Duration = Duration::from_millis(100);
+const MIN_READ_RETRY_DELAY_MS: u64 = 4;
+const READ_RETRY_JITTER_MS: u64 = 8;
 /// Default PostgreSQL per-transaction `SET LOCAL statement_timeout`.
 pub const DEFAULT_STATEMENT_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -393,14 +398,21 @@ impl PostgresClientPool {
             .map_err(|err| PostgresStoreError::sql(operation, &err))
     }
 
-    /// Runs `body` inside an explicit `REPEATABLE READ READ ONLY` transaction with `SET LOCAL statement_timeout`.
-    pub(crate) async fn with_read_transaction<Output>(
+    /// Runs a repeatable read-only transaction and retries it once after a serialization failure.
+    pub(crate) async fn with_read_transaction<Output: Send>(
         &self,
         operation: &'static str,
-        body: impl for<'a> FnOnce(Transaction<'a>) -> PgTxnFuture<'a, Output>,
+        body: impl for<'a> FnOnce(Transaction<'a>) -> PgTxnFuture<'a, Output> + Clone + Send,
     ) -> Result<Output, PostgresStoreError> {
-        self.with_transaction_isolation(operation, IsolationLevel::RepeatableRead, true, body)
-            .await
+        self.retry_read(operation, move || {
+            self.with_transaction_isolation(
+                operation,
+                IsolationLevel::RepeatableRead,
+                true,
+                body.clone(),
+            )
+        })
+        .await
     }
 
     /// Runs `body` inside an explicit read-write transaction with `SET LOCAL statement_timeout`.
@@ -474,9 +486,53 @@ impl PostgresClientPool {
             .max(1)
     }
 
+    async fn retry_read<Output: Send, Attempt>(
+        &self,
+        operation: &'static str,
+        mut attempt: impl FnMut() -> Attempt + Send,
+    ) -> Result<Output, PostgresStoreError>
+    where
+        Attempt: Future<Output = Result<Output, PostgresStoreError>> + Send,
+    {
+        let started = Instant::now();
+        let budget = self.inner.statement_timeout;
+        // Give the server time to return its timeout error before dropping the connection.
+        tokio::time::timeout(budget.saturating_add(READ_RESPONSE_GRACE), async {
+            let failure = match attempt().await {
+                Err(failure @ PostgresStoreError::SerializationFailure { .. }) => failure,
+                outcome => return outcome,
+            };
+            let jitter_ms = RandomState::new().hash_one(started) % READ_RETRY_JITTER_MS;
+            let delay = Duration::from_millis(MIN_READ_RETRY_DELAY_MS + jitter_ms);
+            if started.elapsed().saturating_add(delay) >= budget {
+                return Err(failure);
+            }
+            tracing::debug!(target: "zinder::postgres", error = %failure, "retrying postgres read");
+            tokio::time::sleep(delay).await;
+            if started.elapsed() >= budget {
+                return Err(failure);
+            }
+            attempt().await
+        })
+        .await
+        .map_err(|_| PostgresStoreError::ReadDeadlineElapsed { operation })?
+    }
+
     /// Runs a single read under the configured timeout, using the backend's own guard
     /// when it is already active. The read must return a status row even for an empty result.
     pub(crate) async fn read_typed(
+        &self,
+        operation: &'static str,
+        statement: &str,
+        params: &[(&(dyn ToSql + Sync), Type)],
+    ) -> Result<Vec<Row>, PostgresStoreError> {
+        self.retry_read(operation, || {
+            self.read_typed_once(operation, statement, params)
+        })
+        .await
+    }
+
+    async fn read_typed_once(
         &self,
         operation: &'static str,
         statement: &str,
@@ -496,15 +552,7 @@ impl PostgresClientPool {
                 self.statement_timeout_ms()
             );
             conn.mark_discard_on_drop(true);
-            let rows = tokio::time::timeout(
-                self.inner.statement_timeout,
-                conn.client()?.query_typed(&guarded_sql, params),
-            )
-            .await
-            .map_err(|_| PostgresStoreError::Connect {
-                operation,
-                detail: "deadline elapsed waiting for PostgreSQL read".to_owned(),
-            })?;
+            let rows = conn.client()?.query_typed(&guarded_sql, params).await;
             conn.mark_discard_on_drop(false);
             let rows = rows.map_err(|err| PostgresStoreError::sql(operation, &err))?;
             if rows
@@ -608,6 +656,83 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn read_does_not_retry_after_its_original_budget() -> eyre::Result<()> {
+        let mut config = PostgresPoolConfig::new(
+            SecretString::from("postgres://postgres@127.0.0.1/postgres"),
+            "public",
+        );
+        config.statement_timeout = Duration::from_millis(1);
+        let pool = PostgresClientPool::new(config)?;
+        let mut attempts = 0;
+        let outcome = pool
+            .retry_read("test retry budget", || {
+                attempts += 1;
+                std::future::ready(Err::<(), _>(PostgresStoreError::SerializationFailure {
+                    operation: "test retry budget",
+                    detail: "recovery conflict".to_owned(),
+                }))
+            })
+            .await;
+        assert!(matches!(
+            outcome,
+            Err(PostgresStoreError::SerializationFailure { .. })
+        ));
+        assert_eq!(attempts, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+    async fn unnamed_read_retries_serialization_failure_once() -> eyre::Result<()> {
+        let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
+        let pool =
+            PostgresClientPool::new(PostgresPoolConfig::new(SecretString::from(url), "public"))?;
+        pool.batch_execute(
+            "setting up postgres retry fixture",
+            "SET statement_timeout = '2s';
+             CREATE TEMP SEQUENCE read_attempts;
+             CREATE FUNCTION pg_temp.read_after_conflict(rejected_attempts BIGINT)
+             RETURNS BIGINT LANGUAGE plpgsql AS $$
+             DECLARE
+                 attempt BIGINT := nextval('pg_temp.read_attempts');
+             BEGIN
+                 IF attempt <= rejected_attempts THEN
+                     RAISE EXCEPTION 'canceling statement due to conflict with recovery'
+                         USING ERRCODE = '40001', DETAIL = 'snapshot needed to be removed';
+                 END IF;
+                 RETURN attempt;
+             END
+             $$",
+        )
+        .await?;
+        let sql = "SELECT pg_temp.read_after_conflict($1)";
+        let rows = pool
+            .read_typed("test successful retry", sql, &[(&1_i64, Type::INT8)])
+            .await?;
+        assert_eq!(rows[0].get::<_, i64>(0), 2);
+
+        let error = pool
+            .read_typed("test retry limit", sql, &[(&5_i64, Type::INT8)])
+            .await
+            .err()
+            .ok_or_else(|| eyre::eyre!("a second conflict must fail the read"))?;
+        assert!(matches!(
+            error,
+            PostgresStoreError::SerializationFailure { .. }
+        ));
+        assert!(error.to_string().contains("snapshot needed to be removed"));
+        let rows = pool
+            .query_typed(
+                "checking total attempts",
+                "SELECT last_value FROM pg_temp.read_attempts",
+                &[],
+            )
+            .await?;
+        assert_eq!(rows[0].get::<_, i64>(0), 4);
+        Ok(())
+    }
+
+    #[tokio::test]
     #[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
     async fn read_uses_backend_timeout_or_transaction_guard() -> eyre::Result<()> {
         let url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
@@ -653,10 +778,16 @@ mod tests {
         assert!(matches!(
             error,
             PostgresStoreError::SerializationFailure {
-                operation: "test recovery conflict"
+                operation: "test recovery conflict",
+                ..
             }
         ));
         assert!(!error.is_fatal_for_reader());
+        assert!(
+            error
+                .to_string()
+                .contains("canceling statement due to conflict with recovery")
+        );
         Ok(())
     }
 }

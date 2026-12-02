@@ -27,6 +27,7 @@ use crate::encoding::{
 };
 
 /// Shared snapshot identity needed for displaced archive and wallet event decoding.
+#[derive(Clone)]
 pub(crate) struct ArchiveReadIdentity {
     pub(crate) network: Network,
     pub(crate) cursor_auth_key: [u8; 32],
