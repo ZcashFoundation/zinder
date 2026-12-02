@@ -86,6 +86,12 @@ impl WalletQueryApi for CanonicalFallbackQuery {
         self.inner.current_chain_epoch()
     }
 
+    fn current_network_upgrade_activations(
+        &self,
+    ) -> Option<zinder_core::NetworkUpgradeActivations> {
+        self.inner.current_network_upgrade_activations()
+    }
+
     fn native_endpoint_capabilities(&self) -> &NativeWalletEndpointCapabilities {
         self.inner.native_endpoint_capabilities()
     }
