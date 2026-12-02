@@ -30,7 +30,7 @@ use zinder_core::{
     BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight,
     BlockHeightRange, CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch, ChainEpochId,
     CompactBlockArtifact, DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot,
-    Network, NetworkUpgradeActivations, SubtreeRootArtifact, SubtreeRootRange,
+    Network, NetworkUpgradeActivations, StandardFee, SubtreeRootArtifact, SubtreeRootRange,
     TransactionBlobArtifact, TransactionId, TransactionLocation, TransparentAddressScriptHash,
     TransparentOutPoint, TransparentOutpointSpendStatus,
 };
@@ -102,6 +102,11 @@ pub trait CanonicalReader: Send + Sync + 'static {
         _epoch_id: ChainEpochId,
     ) -> Result<Option<ChainEpoch>, StorageReadError> {
         Ok(None)
+    }
+
+    /// Returns a fresh writer-published fee for the pinned tip, if available.
+    async fn published_standard_fee(&self) -> Option<StandardFee> {
+        None
     }
 
     /// Returns the raw-blob retention the store was built with.

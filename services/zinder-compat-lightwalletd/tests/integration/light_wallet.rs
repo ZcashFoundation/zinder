@@ -40,6 +40,7 @@ use zinder_testkit::{
 
 mod address_validation;
 mod canonical;
+mod postgres_standard_fee;
 mod served_view;
 mod utxo_burst;
 mod utxo_transport;

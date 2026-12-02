@@ -1,21 +1,21 @@
 use std::num::{NonZeroU16, NonZeroU32};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eyre::{Result, eyre};
 use secrecy::{ExposeSecret as _, SecretString};
 use tempfile::TempDir;
-use tokio_postgres::NoTls;
+use tokio_postgres::{NoTls, Transaction};
 use zinder_core::{
     BlockBlobArtifact, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange, BlockId,
     CanonicalBlockFacts, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion,
     ChainTipMetadata, CommitmentTreeAccumulator, CommitmentTreeCheckpoint, CommitmentTreeFrontiers,
     CompactBlockArtifact, CompactChainMetadata, CompactTransactionData, LockTime, MempoolEntry,
     MempoolEvictionReason, MempoolObservation, Network, NetworkUpgradeActivations, PrivacyShape,
-    RawTransactionBytes, SerializedBytesDigest, ShieldedProtocol, TransactionBlobArtifact,
-    TransactionComponentCounts, TransactionIntrinsicValueBalances, TransactionLocation,
-    TransactionPublicFacts, TransactionVersion, UnixTimestampMillis, UnsupportedSection,
-    encode_canonical_block_replay,
+    RawTransactionBytes, SerializedBytesDigest, ShieldedProtocol, StandardFee,
+    TransactionBlobArtifact, TransactionComponentCounts, TransactionIntrinsicValueBalances,
+    TransactionLocation, TransactionPublicFacts, TransactionVersion, UnixTimestampMillis,
+    UnsupportedSection, encode_canonical_block_replay,
 };
 use zinder_postgres::{
     DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES, LiveAppendCommit, PostgresCanonicalBuilder,
@@ -33,6 +33,8 @@ use zinder_store::{
     StreamCursorTokenV1, TreeStateLookup, TreeStateReplayOutcome,
 };
 use zinder_testkit::sample_regtest_upgrade_activations;
+
+mod fee_commit_proxy;
 
 const CURSOR_AUTH_KEY: [u8; 32] = [0x42; 32];
 
@@ -286,6 +288,204 @@ fn build_synthetic_chain(
         blocks.push(block);
     }
     blocks
+}
+
+async fn build_fee_test_writer(env: &PostgresTestEnv) -> Result<PostgresCanonicalWriter> {
+    build_fee_test_writer_with_config(env.writer_config("fee-test", 2, Duration::from_secs(60)))
+        .await
+}
+
+async fn build_fee_test_writer_with_config(
+    mut config: PostgresWriterConfig,
+) -> Result<PostgresCanonicalWriter> {
+    let activations = sample_regtest_upgrade_activations();
+    let blocks = build_synthetic_chain(activations.network(), 2, 1, false);
+    let tip = BlockId::new(BlockHeight::new(2), blocks[1].facts.block_header.block_hash);
+    let plan = CanonicalStoreBuildPlan::complete(
+        &activations,
+        0,
+        tip,
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(10)?,
+    )?;
+    config.pool.max_connections = NonZeroU16::MIN;
+    let mut builder =
+        PostgresCanonicalBuilder::begin_construction(config, plan, CURSOR_AUTH_KEY).await?;
+    builder.bulk_load_blocks(blocks, Vec::new()).await?;
+    let (writer, _) = builder
+        .finish_baseline(
+            tip,
+            UnixTimestampMillis::new(1_700_000_000_000),
+            &activations,
+        )
+        .await?;
+    Ok(writer)
+}
+
+async fn wait_for_fee_test_blocker(lock: &Transaction<'_>, pid: i32) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = lock.query_one(
+                "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted AND $1 = ANY(pg_blocking_pids(pid)))",
+                &[&pid],
+            ).await?.get(0);
+            if waiting {
+                return Ok::<(), tokio_postgres::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn cancelling_a_blocked_standard_fee_publication_leaves_the_writer_pool_usable() -> Result<()>
+{
+    let env = PostgresTestEnv::setup("fee_cancel").await?;
+    let writer = build_fee_test_writer(&env).await?;
+    let publisher = writer.standard_fee_publisher(Arc::default());
+    let epoch = writer.visible_epoch();
+    let fee = StandardFee::new(2500, 7).ok_or_else(|| eyre!("invalid fixture fee"))?;
+    assert!(publisher.publish(epoch, fee, Instant::now()).await?);
+
+    let (mut client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let lock = client.transaction().await?;
+    let pid = lock
+        .query_one(
+            &format!(
+                "SELECT pg_backend_pid() FROM {}.canonical_standard_fee WHERE id = 1 FOR UPDATE",
+                env.schema_name
+            ),
+            &[],
+        )
+        .await?
+        .get(0);
+    {
+        let publication = publisher.publish(epoch, fee, Instant::now());
+        tokio::pin!(publication);
+        tokio::select! {
+            outcome = &mut publication => return Err(eyre!("publication did not block: {outcome:?}")),
+            blocked = wait_for_fee_test_blocker(&lock, pid) => blocked?,
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(5), writer.renew_lease()).await??;
+    lock.rollback().await?;
+    driver.abort();
+    env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn endpoint_switch_rolls_back_a_standard_fee_publication_blocked_in_sql() -> Result<()> {
+    let env = PostgresTestEnv::setup("fee_switch").await?;
+    let writer = build_fee_test_writer(&env).await?;
+    let publisher = writer.standard_fee_publisher(Arc::default());
+    let epoch = writer.visible_epoch();
+    let original = StandardFee::new(2500, 7).ok_or_else(|| eyre!("invalid fixture fee"))?;
+    let superseded = StandardFee::new(1000, 7).ok_or_else(|| eyre!("invalid fixture fee"))?;
+    assert!(publisher.publish(epoch, original, Instant::now()).await?);
+
+    let (mut client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let lock = client.transaction().await?;
+    let pid = lock
+        .query_one(
+            &format!(
+                "SELECT pg_backend_pid() FROM {}.canonical_standard_fee WHERE id = 1 FOR UPDATE",
+                env.schema_name
+            ),
+            &[],
+        )
+        .await?
+        .get(0);
+    let (switch, generation) = tokio::sync::watch::channel(0_u64);
+    let mut interrupted = generation.clone();
+    let publication = publisher.publish_until(
+        epoch,
+        superseded,
+        Instant::now(),
+        (
+            tokio::time::Instant::now() + Duration::from_secs(10),
+            async {
+                let _ = interrupted.changed().await;
+            },
+            || matches!(generation.has_changed(), Ok(false)),
+        ),
+    );
+    tokio::pin!(publication);
+    tokio::select! {
+        outcome = &mut publication => return Err(eyre!("publication did not block: {outcome:?}")),
+        blocked = wait_for_fee_test_blocker(&lock, pid) => blocked?,
+    }
+
+    switch.send_replace(1);
+    assert!(!tokio::time::timeout(Duration::from_secs(5), publication).await??);
+    lock.rollback().await?;
+    let (_, snapshot, _) =
+        PostgresCanonicalReader::open(env.reader_config(epoch.network, false)).await?;
+    assert_eq!(snapshot.published_standard_fee().await?, Some(original));
+    driver.abort();
+    env.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn standard_fee_can_age_out_while_publication_waits_for_pool_checkout() -> Result<()> {
+    let env = PostgresTestEnv::setup("fee_age").await?;
+    let writer = build_fee_test_writer(&env).await?;
+    let epoch = writer.visible_epoch();
+    let publisher = writer.standard_fee_publisher(Arc::default());
+    let fee = StandardFee::new(2500, 7).ok_or_else(|| eyre!("invalid fixture fee"))?;
+
+    let (mut client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let lock = client.transaction().await?;
+    let pid = lock
+        .query_one(
+            &format!(
+                "SELECT pg_backend_pid() FROM {}.canonical_writer_fence WHERE id = 1 FOR UPDATE",
+                env.schema_name
+            ),
+            &[],
+        )
+        .await?
+        .get(0);
+
+    let renewal = writer.renew_lease();
+    tokio::pin!(renewal);
+    tokio::select! {
+        outcome = &mut renewal => return Err(eyre!("lease renewal did not block: {outcome:?}")),
+        blocked = wait_for_fee_test_blocker(&lock, pid) => blocked?,
+    }
+
+    let observation_started_at = Instant::now()
+        .checked_sub(Duration::from_secs(29))
+        .ok_or_else(|| eyre!("could not backdate fee observation"))?;
+    let publication = publisher.publish(epoch, fee, observation_started_at);
+    tokio::pin!(publication);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), &mut publication)
+            .await
+            .is_err()
+    );
+    lock.rollback().await?;
+    renewal.await?;
+    assert!(publication.await?);
+
+    let (_, snapshot, fence) =
+        PostgresCanonicalReader::open(env.reader_config(epoch.network, false)).await?;
+    assert!(fence.lease_active);
+    assert_eq!(snapshot.published_standard_fee().await?, None);
+    assert!(publisher.publish(epoch, fee, Instant::now()).await?);
+    assert_eq!(snapshot.published_standard_fee().await?, Some(fee));
+    driver.abort();
+    env.cleanup().await
 }
 
 fn make_mempool_entry(

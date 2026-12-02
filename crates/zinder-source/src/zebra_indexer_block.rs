@@ -80,6 +80,11 @@ pub struct ZebraIndexerBlockSource {
 }
 
 impl ZebraIndexerBlockSource {
+    /// Reads the recommended fee from this endpoint's JSON-RPC control plane.
+    pub async fn standard_fee(&self) -> Result<zinder_core::StandardFee, SourceError> {
+        crate::TransactionBroadcaster::standard_fee(&self.control_plane).await
+    }
+
     /// Connects eagerly to the indexer endpoint paired with `control_plane`.
     pub async fn connect(
         target: ZebraIndexerSourceTarget,

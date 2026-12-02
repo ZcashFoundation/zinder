@@ -39,6 +39,7 @@ pub use schema::{
 pub use segment_sealer::DEFAULT_MAX_SETTLED_SEGMENT_BYTES;
 pub use tls::PostgresSslMode;
 pub use writer::{
-    LiveAppendCommit, PostgresCanonicalBuilder, PostgresCanonicalWriter, PostgresWriterConfig,
+    LiveAppendCommit, PostgresCanonicalBuilder, PostgresCanonicalWriter, PostgresFeeCommitFence,
+    PostgresStandardFeePublisher, PostgresWriterConfig,
 };
 pub use writer_mempool::{PostgresMempoolDelta, PostgresMempoolWriter};

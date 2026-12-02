@@ -129,6 +129,16 @@ impl PostgresCanonicalReader {
 
 #[async_trait]
 impl CanonicalReader for PostgresCanonicalReader {
+    async fn published_standard_fee(&self) -> Option<zinder_core::StandardFee> {
+        match self.snapshot.published_standard_fee().await {
+            Ok(fee) => fee,
+            Err(error) => {
+                tracing::warn!(%error, "could not read postgres standard fee");
+                None
+            }
+        }
+    }
+
     fn network(&self) -> Network {
         self.snapshot.network()
     }

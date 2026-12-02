@@ -20,7 +20,8 @@ use zinder_core::{
 use zinder_postgres::{
     LiveAppendCommit, PostgresCanonicalBuilder, PostgresCanonicalReader, PostgresCanonicalWriter,
     PostgresMempoolDelta, PostgresMempoolWriter, PostgresPoolConfig, PostgresReaderConfig,
-    PostgresSslMode, PostgresStoreError, PostgresWriterConfig, probe_ready_store,
+    PostgresSslMode, PostgresStandardFeePublisher, PostgresStoreError, PostgresWriterConfig,
+    probe_ready_store,
 };
 use zinder_runtime::{
     ComposedReadiness, IngestPhase, PostgresSslModeSetting, ReadinessState,
@@ -32,7 +33,7 @@ use zinder_segment_store::{
 };
 use zinder_source::{
     MempoolSource, MempoolSourceEvent, MempoolSourceEventStream, NodeSet, NodeSource, SourceBlock,
-    SourceError,
+    SourceError, TransactionBroadcaster as _,
 };
 use zinder_store::{CanonicalReorgPolicy, CanonicalSubtreeRootLoadCoverage};
 
@@ -240,6 +241,13 @@ async fn run_postgres_live_loop(
     params: PostgresRunParams<'_>,
 ) -> Result<(), CanonicalWriterError> {
     let mempool_writer = writer.open_mempool_writer().await?;
+    let commit_fence = params
+        .writer_config
+        .follow
+        .node_failover
+        .as_ref()
+        .map_or_else(Arc::default, |failover| Arc::clone(failover.fee_commit()));
+    let fee_publisher = writer.standard_fee_publisher(commit_fence);
     let (mempool_ready_signal, mempool_ready_gate) = mempool_ready_channel();
     let mempool_ready_signal =
         mempool_ready_signal.following_node_endpoints(params.nodes.subscribe_switches());
@@ -256,19 +264,34 @@ async fn run_postgres_live_loop(
         mempool_source,
         mempool_writer,
         mempool_ready_signal,
-        epoch_rx,
+        epoch_rx.clone(),
         mempool_cancel.clone(),
     ));
     let _gate = HistoricalWorkGate::new(params.readiness.clone());
     let mut follow_cfg = params.writer_config.follow;
     follow_cfg.mempool_ready_gate = Some(mempool_ready_gate);
+    let fees = refresh_postgres_standard_fees(
+        fee_publisher,
+        params.nodes,
+        epoch_rx,
+        follow_cfg.request_timeout,
+    );
+    let follow = follow_postgres_writer(
+        &mut writer,
+        params.nodes,
+        follow_cfg,
+        (
+            &params.activations,
+            params.readiness,
+            params.cancel,
+            &epoch_tx,
+        ),
+    );
     let follow_outcome = tokio::select! {
-        outcome = follow_postgres_writer(
-            &mut writer,
-            params.nodes,
-            follow_cfg,
-            (&params.activations, params.readiness, params.cancel, &epoch_tx),
-        ) => {
+        outcome = async { tokio::select! {
+            outcome = follow => outcome,
+            () = fees => Ok(()),
+        } } => {
             mempool_cancel.cancel();
             let _ = mempool_handle.await;
             outcome
@@ -281,6 +304,120 @@ async fn run_postgres_live_loop(
         Ok(()) | Err(CanonicalFollowError::Cancelled) => Ok(()),
         Err(error) => Err(CanonicalWriterError::from(error)),
     }
+}
+
+async fn refresh_postgres_standard_fees(
+    publisher: PostgresStandardFeePublisher,
+    nodes: &NodeSet<IngestNodeEndpoint>,
+    mut epochs: watch::Receiver<ChainEpoch>,
+    request_timeout: Duration,
+) {
+    let cadence = Duration::from_secs(5);
+    let mut refresh = tokio::time::interval_at(TokioInstant::now() + cadence, cadence);
+    refresh.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut switches = nodes.subscribe_switches();
+    loop {
+        let epoch = *epochs.borrow_and_update();
+        let tip = BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash);
+        let deadline = TokioInstant::now() + request_timeout;
+        if let Err(error) = publisher.resolve_unknown_commit(deadline).await {
+            tracing::warn!(%error, "could not invalidate an unacknowledged postgres standard fee");
+        } else {
+            refresh_postgres_standard_fee(&publisher, nodes, &mut switches, (tip, epoch), deadline)
+                .await;
+            if let Err(error) = publisher
+                .resolve_unknown_commit(TokioInstant::now() + request_timeout)
+                .await
+            {
+                tracing::warn!(%error, "could not invalidate an unacknowledged postgres standard fee");
+            }
+        }
+        tokio::select! {
+            _ = refresh.tick() => {}
+            changed = switches.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+            changed = epochs.wait_for(|current| *current != epoch) => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+async fn refresh_postgres_standard_fee(
+    publisher: &PostgresStandardFeePublisher,
+    nodes: &NodeSet<IngestNodeEndpoint>,
+    switches: &mut watch::Receiver<usize>,
+    (tip, epoch): (BlockId, ChainEpoch),
+    deadline: TokioInstant,
+) {
+    let observation = observe_active_standard_fee(nodes, switches, tip);
+    match tokio::time::timeout_at(deadline, observation).await {
+        Ok(Ok(Some((fee, observed_at)))) => {
+            let mut interrupted = switches.clone();
+            let cancelled = async {
+                let _ = interrupted.changed().await;
+            };
+            let source_is_current = || matches!(switches.has_changed(), Ok(false));
+            match publisher
+                .publish_until(
+                    epoch,
+                    fee,
+                    observed_at,
+                    (deadline, cancelled, source_is_current),
+                )
+                .await
+            {
+                Err(error) => tracing::warn!(%error, "could not publish postgres standard fee"),
+                Ok(false) if TokioInstant::now() >= deadline => {
+                    tracing::warn!("postgres standard fee refresh timed out");
+                }
+                Ok(_) => {}
+            }
+        }
+        Ok(Ok(None)) => {}
+        Ok(Err(error)) => tracing::warn!(%error, "could not observe postgres standard fee"),
+        Err(error) => tracing::warn!(%error, "postgres standard fee refresh timed out"),
+    }
+}
+
+async fn observe_active_standard_fee(
+    nodes: &NodeSet<IngestNodeEndpoint>,
+    switches: &mut watch::Receiver<usize>,
+    tip: BlockId,
+) -> Result<Option<(zinder_core::StandardFee, Instant)>, SourceError> {
+    // The watch version advances on every switch, even when the position returns to A.
+    let position = *switches.borrow_and_update();
+    let Some(node) = nodes.endpoint(position) else {
+        return Ok(None);
+    };
+    let mut interrupted = switches.clone();
+    tokio::select! {
+        biased;
+        _ = interrupted.changed() => Ok(None),
+        observation = observe_standard_fee(node, tip) => {
+            observation.map(|fee| fee.filter(|_| matches!(switches.has_changed(), Ok(false))))
+        }
+    }
+}
+
+async fn observe_standard_fee(
+    node: &IngestNodeEndpoint,
+    tip: BlockId,
+) -> Result<Option<(zinder_core::StandardFee, Instant)>, SourceError> {
+    if node.tip_id().await? != tip {
+        return Ok(None);
+    }
+    let observation_started_at = Instant::now();
+    let fee = match node {
+        IngestNodeEndpoint::ZebraJsonRpc(source) => source.standard_fee().await?,
+        IngestNodeEndpoint::ZebraIndexerGrpc(source) => source.standard_fee().await?,
+    };
+    Ok((node.tip_id().await? == tip).then_some((fee, observation_started_at)))
 }
 
 fn finish_early_mempool_exit(
@@ -1387,4 +1524,86 @@ async fn apply_pg_mempool_delta(
         return Ok(false);
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use zinder_core::Network;
+    use zinder_source::{NodeAuth, ZebraJsonRpcSource};
+    use zinder_testkit::{JsonRpcTestServer, RpcReply, method};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn standard_fee_observation_is_discarded_after_switching_away_and_back()
+    -> eyre::Result<()> {
+        let tip = BlockId::new(BlockHeight::new(1), BlockHash::from_bytes([1; 32]));
+        let switch = Arc::new(std::sync::OnceLock::<
+            zinder_source::NodeSetSwitch<IngestNodeEndpoint>,
+        >::new());
+        let rpc_switch = Arc::clone(&switch);
+        let server = JsonRpcTestServer::start([
+            method("getbestblockheightandhash").reply_with(move |_| {
+                RpcReply::result(json!({"height": 1, "hash": tip.hash.as_bytes()}))
+            }),
+            method("getstandardfee").reply_with(move |_| {
+                if let Some(switch) = rpc_switch.get() {
+                    let _out = switch.switch_to(1);
+                    let _back = switch.switch_to(0);
+                }
+                RpcReply::result(json!({"standard_fee": 1000, "version": 1}))
+            }),
+        ])?;
+        let endpoint = IngestNodeEndpoint::ZebraJsonRpc(ZebraJsonRpcSource::new(
+            Network::ZcashRegtest,
+            server.url(),
+            NodeAuth::None,
+            Duration::from_secs(2),
+        )?);
+        let (nodes, switch_handle) = NodeSet::new(endpoint.clone(), [endpoint]);
+        switch
+            .set(switch_handle)
+            .map_err(|_| eyre::eyre!("duplicate switch handle"))?;
+        let mut switches = nodes.subscribe_switches();
+        assert!(
+            observe_active_standard_fee(&nodes, &mut switches, tip)
+                .await?
+                .is_none()
+        );
+        assert_eq!(nodes.active_position(), 0);
+        assert!(switches.has_changed()?);
+        assert_eq!(server.requests_for("getstandardfee")?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn standard_fee_observation_requires_the_same_tip_before_and_after() -> eyre::Result<()> {
+        let tip = BlockId::new(BlockHeight::new(1), BlockHash::from_bytes([1; 32]));
+        for (tips, expected, fee_calls) in [
+            ([1_u8, 1], Some(1000), 1),
+            ([1, 2], None, 1),
+            ([2, 1], None, 0),
+        ] {
+            let probes = std::sync::atomic::AtomicUsize::new(0);
+            let server = JsonRpcTestServer::start([
+                method("getbestblockheightandhash").reply_with(move |_| {
+                    let probe = probes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    RpcReply::result(json!({"height": 1, "hash": ([tips[probe.min(1)]; 32])}))
+                }),
+                method("getstandardfee")
+                    .reply_with(|_| RpcReply::result(json!({"standard_fee": 1000, "version": 1}))),
+            ])?;
+            let endpoint = IngestNodeEndpoint::ZebraJsonRpc(ZebraJsonRpcSource::new(
+                Network::ZcashRegtest,
+                server.url(),
+                NodeAuth::None,
+                Duration::from_secs(2),
+            )?);
+            let observed = observe_standard_fee(&endpoint, tip).await?;
+            assert_eq!(observed.map(|(fee, _)| fee.fee_zat()), expected);
+            assert_eq!(server.requests_for("getstandardfee")?.len(), fee_calls);
+        }
+        Ok(())
+    }
 }

@@ -68,7 +68,8 @@ Some methods read data the store does not hold from the configured `[node]`. Whi
 | `GetTransaction` for a mined transaction | Local | Forwarded body | Forwarded body |
 | `GetTaddressTxids`, `GetTaddressTransactions` | Local | Local rows, forwarded bodies | Forwarded IDs and bodies |
 | `GetTaddressBalance`, `GetTaddressBalanceStream`, `GetAddressUtxos`, `GetAddressUtxosStream` | Local | Local | Forwarded |
-| `SendTransaction`, `GetStandardFee` | Node | Node | Node |
+| `SendTransaction` | Node | Node | Node |
+| `GetStandardFee` | Published fee or node | Published fee or node | Published fee or node |
 
 A `light-wallet` store that retains transaction bodies serves mined `GetTransaction` locally and forwards only the address methods.
 
@@ -106,7 +107,7 @@ Every forwarded read first confirms that the node's network-upgrade schedule mat
 | `GetTransaction` for a transaction the served chain does not hold | Before the mempool answers |
 | `GetAddressUtxos`, `GetAddressUtxosStream`, `GetTaddressBalance`, `GetTaddressBalanceStream` | None. Each `getaddressutxos` page reports the tip it answered at, and it must be the served tip. If the node answers ahead of the served tip, the listener releases any response slot and [waits briefly](#waiting-for-a-height-just-past-the-tip) before retrying once; if it still mismatches or pages disagree, it refuses with `UNAVAILABLE`, `SERVED_TIP_MISMATCH`, and `grpc-retry-pushback-ms: 1000`. |
 | `GetTaddressTxids`, `GetTaddressTransactions` | Before and after each page of IDs, and once at the end of the stream |
-| `SendTransaction`, `GetStandardFee` | Before the call |
+| `SendTransaction`, live `GetStandardFee` | Before the call |
 
 Concurrent checks of the same tip share one `getblockhash` call, and its answer is not reused after it returns. A failed tip check fails only the requests that waited on it. [ADR-0003](../adrs/0003-epoch-bound-reads-and-storage-roles.md) Decision 7 records why these checks keep forwarded answers inside the served chain view.
 
@@ -388,7 +389,7 @@ The [NU7 broadcast burst](../runbooks/testing.md#nu7-broadcast-burst) test sends
 
 `GetStandardFee` returns the ZIP 317 marginal fee per logical action and the estimator version, both as the node's `getstandardfee` RPC reports them. An omitted estimator version is `0`. Zinder does not compute a fee itself, and it does not pass on a zero fee, which a node that follows ZIP 317 never reports.
 
-Wallet serving uses the same verified endpoints and failover order as `SendTransaction`. It moves to the next endpoint when one is unreachable or lacks the RPC, without changing the preferred broadcast endpoint. Light-wallet serving verifies its single node against the captured canonical view and asks that node for the fee.
+A PostgreSQL reader can return the writer-published fee for its served tip under [ADR-0004](../adrs/0004-storage-and-deployment-topologies.md#decision). When the publication is unavailable, the reader uses the live node path. For a live fee read, wallet serving uses the same verified endpoints and failover order as `SendTransaction`. It moves to the next endpoint when one is unreachable or lacks the RPC, without changing the preferred broadcast endpoint. Light-wallet serving verifies its single node against the captured canonical view and asks that node for the fee.
 
 | Situation | Status |
 | --- | --- |

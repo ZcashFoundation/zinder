@@ -1345,7 +1345,12 @@ impl CompatBackend for NodeBackedLightWallet {
     }
 
     async fn standard_fee(&self) -> Result<Response<lightwalletd::StandardFee>, Status> {
-        let view = served_view(&self.slot.capture())?;
+        let reader = self.slot.capture();
+        if let Some(fee) = reader.published_standard_fee().await {
+            return standard_fee_response(Ok(fee));
+        }
+        let view = served_view(&reader)?;
+        drop(reader);
         let node = self.node(&view).await?;
         self.fees.get(view.tip, node).await.map(Response::new)
     }

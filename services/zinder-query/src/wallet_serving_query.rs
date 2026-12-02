@@ -2040,6 +2040,14 @@ where
 
     async fn standard_fee(&self) -> Result<StandardFee, QueryError> {
         serving_read::record("standard_fee", None, async {
+            let fee = self
+                .capture_pair()
+                .canonical()
+                .published_standard_fee()
+                .await;
+            if let Some(fee) = fee {
+                return Ok(fee);
+            }
             self.track_broadcast_height();
             self.broadcaster
                 .standard_fee()

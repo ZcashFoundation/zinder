@@ -63,6 +63,13 @@ pub enum PostgresStoreError {
         operation: &'static str,
     },
 
+    /// The client deadline elapsed during a write. The outcome may be unknown.
+    #[error("postgres write deadline elapsed during {operation}")]
+    WriteDeadlineElapsed {
+        /// Operation that reached its client deadline.
+        operation: &'static str,
+    },
+
     /// PostgreSQL query or transaction failure.
     #[error("postgres SQL failed during {operation}: {detail}")]
     Sql {

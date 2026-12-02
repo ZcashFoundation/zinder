@@ -207,6 +207,13 @@ impl WeakServedReader {
 
 #[async_trait]
 impl CanonicalReader for ServedCanonicalReader {
+    async fn published_standard_fee(&self) -> Option<zinder_core::StandardFee> {
+        match self {
+            Self::Postgres(reader) => reader.published_standard_fee().await,
+            Self::RocksDb(_) => None,
+        }
+    }
+
     fn network(&self) -> Network {
         delegate_served_reader!(self, network())
     }

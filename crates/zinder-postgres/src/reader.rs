@@ -14,7 +14,7 @@ use zinder_core::{
     CanonicalBlockFactsSequenceDigest, CanonicalBlockFactsSequenceDigestVersion,
     CanonicalHistoryBounds, ChainEpoch, ChainEpochId, CommitmentTreeAccumulator,
     CommitmentTreeCheckpoint, CompactBlockArtifact, DisplacedBlockArchiveCoverage,
-    FinalNoteCommitmentRoot, Network, NetworkUpgradeActivations, SubtreeRootArtifact,
+    FinalNoteCommitmentRoot, Network, NetworkUpgradeActivations, StandardFee, SubtreeRootArtifact,
     SubtreeRootHash, SubtreeRootIndex, SubtreeRootRange, TransactionBlobArtifact, TransactionId,
     TransactionLocation, UnixTimestampMillis,
 };
@@ -377,6 +377,54 @@ impl PostgresCanonicalSnapshot {
     #[must_use]
     pub fn chain_epoch(&self) -> ChainEpoch {
         self.chain_epoch
+    }
+
+    /// Reads the fee for this pinned tip while its publishing writer's lease
+    /// is live. Older schemas without the optional table return `None`.
+    pub async fn published_standard_fee(&self) -> Result<Option<StandardFee>, PostgresStoreError> {
+        let schema = self.shared.pool.schema_name();
+        let epoch = self.chain_epoch;
+        let sql = format!(
+            "SELECT fee.standard_fee_zatoshis, fee.estimator_version
+             FROM (VALUES (1::smallint)) AS singleton(id)
+             LEFT JOIN (
+                 SELECT s.id, s.standard_fee_zatoshis, s.estimator_version
+                 FROM {schema}.canonical_standard_fee s
+                 JOIN {schema}.store_metadata m USING (id)
+                 JOIN {schema}.canonical_writer_fence f USING (id)
+                 WHERE m.ready AND s.epoch_id = m.visible_epoch_id AND s.epoch_id = $1
+                   AND s.tip_height = m.visible_tip_height AND s.tip_height = $2
+                   AND s.tip_hash = m.visible_tip_hash AND s.tip_hash = $3
+                   AND s.lease_term = f.lease_term AND f.lease_expires_at > statement_timestamp()
+                   AND s.observed_at > statement_timestamp() - INTERVAL '30 seconds'
+             ) fee USING (id)"
+        );
+        let rows = self
+            .shared
+            .pool
+            .read_typed(
+                "reading postgres standard fee",
+                &sql,
+                &[
+                    (&u64_to_i64(epoch.id.value(), "epoch_id")?, Type::INT8),
+                    (&i64::from(epoch.visible_tip_height.value()), Type::INT8),
+                    (&epoch.visible_tip_hash.as_bytes().as_slice(), Type::BYTEA),
+                ],
+            )
+            .await;
+        let rows = match rows {
+            Err(PostgresStoreError::Sql {
+                code: Some(code), ..
+            }) if code == "42P01" => {
+                return Ok(None);
+            }
+            other => other?,
+        };
+        Ok(rows.first().and_then(|row| {
+            let fee = u64::try_from(row.try_get::<_, Option<i64>>(0).ok()??).ok()?;
+            let version = u32::try_from(row.try_get::<_, Option<i64>>(1).ok()??).ok()?;
+            StandardFee::new(fee, version)
+        }))
     }
 
     /// Returns retained canonical height bounds.

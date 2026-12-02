@@ -82,6 +82,7 @@ pub(crate) async fn ensure_schema_initialized(
             )));
         }
         verify_required_tables_present(pool, schema).await?;
+        initialize_standard_fee_table(pool, schema).await;
         return Ok(());
     }
 
@@ -101,6 +102,31 @@ pub(crate) async fn ensure_schema_initialized(
     };
     pool.batch_execute("initializing postgres canonical schema DDL", &ddl)
         .await
+}
+
+async fn initialize_standard_fee_table(pool: &PostgresClientPool, schema: &str) {
+    let table = format!("{schema}.canonical_standard_fee");
+    let provision = async {
+        let can_create = pool
+            .query_typed_opt(
+                "checking postgres standard fee table provisioning",
+                "SELECT to_regclass($1) IS NULL AND has_schema_privilege($2, 'CREATE')",
+                &[(&table, Type::TEXT), (&schema, Type::TEXT)],
+            )
+            .await?
+            .is_some_and(|row| row.get::<_, bool>(0));
+        if can_create {
+            pool.batch_execute(
+                "provisioning postgres standard fee table",
+                &render_standard_fee_ddl(schema),
+            )
+            .await?;
+        }
+        Ok::<(), PostgresStoreError>(())
+    };
+    if let Err(error) = provision.await {
+        tracing::warn!(%error, "could not provision optional postgres standard fee table");
+    }
 }
 
 async fn verify_required_tables_present(
@@ -158,10 +184,26 @@ pub fn render_schema_ddl(schema: &str) -> String {
 
 fn render_tables_ddl(schema: &str) -> String {
     format!(
-        "{}\n{}\n{}",
+        "{}\n{}\n{}\n{}",
         render_metadata_and_header_ddl(schema),
         render_segment_and_live_ddl(schema),
         render_archive_and_mempool_ddl(schema),
+        render_standard_fee_ddl(schema),
+    )
+}
+
+fn render_standard_fee_ddl(schema: &str) -> String {
+    format!(
+        "CREATE TABLE IF NOT EXISTS {schema}.canonical_standard_fee (
+            id SMALLINT PRIMARY KEY CHECK (id = 1),
+            standard_fee_zatoshis INT8 NOT NULL CHECK (standard_fee_zatoshis > 0),
+            estimator_version INT8 NOT NULL CHECK (estimator_version BETWEEN 0 AND 4294967295),
+            epoch_id INT8 NOT NULL,
+            tip_height INT8 NOT NULL,
+            tip_hash BYTEA NOT NULL,
+            lease_term INT8 NOT NULL,
+            observed_at TIMESTAMPTZ NOT NULL
+        );"
     )
 }
 
