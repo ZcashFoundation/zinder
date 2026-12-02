@@ -9,11 +9,11 @@
 //! type below converts to the proto message via [`Into`] for any gRPC
 //! consumer.
 
-use std::{borrow::Cow, collections::HashMap, sync::Arc};
+use std::{borrow::Cow, collections::HashMap, sync::Arc, time::Duration};
 
 use parking_lot::Mutex;
 use serde::Serialize;
-use tokio::sync::watch;
+use tokio::{sync::watch, time::Instant};
 use tonic::{Request, Status, service::Interceptor};
 use tonic_types::ErrorDetails;
 use zinder_core::{BlockHeight, ShieldedProtocol, UnixTimestampMillis};
@@ -397,6 +397,30 @@ impl NodeUnavailableDetail {
 }
 
 impl ReadinessCause {
+    /// Updates writer-lease freshness and returns the PostgreSQL serving readiness cause.
+    #[must_use]
+    pub fn observe_postgres_writer_lease(
+        last_active_lease_at: &mut Option<Instant>,
+        lease_active: bool,
+        ceiling: Duration,
+        now: Instant,
+    ) -> Self {
+        if lease_active {
+            *last_active_lease_at = Some(now);
+            return Self::Ready;
+        }
+        if let Some(last_active) = *last_active_lease_at {
+            let age = now.saturating_duration_since(last_active);
+            if age < ceiling {
+                return Self::ServingPairStale {
+                    lag_chain_epochs: 0,
+                    staleness_seconds: age.as_secs(),
+                };
+            }
+        }
+        Self::WriterStatusUnavailable
+    }
+
     /// Every Prometheus label `metric_label` may return, in declaration order.
     ///
     /// `ops_endpoint::record_readiness_metrics` iterates this slice every

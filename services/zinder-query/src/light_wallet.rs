@@ -272,6 +272,9 @@ impl LightWalletNodeQuery {
         visible_tip_height: BlockHeight,
         reader: &Arc<ServedCanonicalReader>,
     ) -> Option<ReadyState> {
+        if matches!(reader.as_ref(), ServedCanonicalReader::Postgres(_)) {
+            return None;
+        }
         self.replays
             .cached_for_generation_addr(height, visible_tip_height, reader.generation_addr())
             .filter(|_| {
@@ -289,6 +292,14 @@ impl LightWalletNodeQuery {
         request_deadline: tokio::time::Instant,
         carried: &mut Option<crate::tree_state_replay_limit::TakeReplayPermit>,
     ) -> Result<Result<ReadyState, (Selection, BlockId)>, QueryError> {
+        if let ServedCanonicalReader::Postgres(postgres) = reader.as_ref() {
+            postgres
+                .snapshot()
+                .validate_pin()
+                .await
+                .map_err(crate::map_postgres_store_error)
+                .map_err(QueryError::canonical_read)?;
+        }
         let canonical = Arc::clone(reader) as Arc<dyn CanonicalReader>;
         let ready = self
             .replays
@@ -317,7 +328,7 @@ impl LightWalletNodeQuery {
     }
 
     /// Reads a stored or reconstructed frontier formatted for lightwalletd
-    /// `GetTreeState`, reusing pre-encoded hex strings on settled cache hits.
+    /// `GetTreeState`, reusing pre-encoded hex strings on `RocksDB` settled cache hits.
     pub async fn tree_state_hex(
         &self,
         reader: impl IntoArcServedReader,

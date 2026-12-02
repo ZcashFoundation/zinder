@@ -417,6 +417,22 @@ impl PostgresCanonicalSnapshot {
             .await
     }
 
+    /// Checks that the pinned tip still belongs to the canonical branch before serving cached data.
+    pub async fn validate_pin(&self) -> Result<(), PostgresStoreError> {
+        let schema = self.schema().to_owned();
+        let epoch = self.chain_epoch.id.value();
+        let tip = self.pinned_tip();
+        self.shared
+            .pool
+            .with_read_transaction("validating canonical snapshot pin", move |txn| {
+                Box::pin(async move {
+                    verify_pinned_branch_in_txn(&txn, &schema, epoch, tip).await?;
+                    Ok((txn, ()))
+                })
+            })
+            .await
+    }
+
     /// Reads canonical block headers for `heights` in request order.
     pub async fn block_headers_at(
         &self,

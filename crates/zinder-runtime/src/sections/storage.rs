@@ -225,6 +225,16 @@ pub struct StorageSection {
 }
 
 impl StorageSection {
+    /// Resolves the maximum duration that serving may continue with a stale writer.
+    pub fn resolve_serving_pair_staleness_ceiling(&self) -> Result<Duration, ConfigError> {
+        positive_u64_or(
+            self.serving_pair_staleness_ceiling_ms,
+            DEFAULT_SERVING_PAIR_STALENESS_CEILING_MS,
+            "storage.serving_pair_staleness_ceiling_ms must be greater than zero",
+        )
+        .map(Duration::from_millis)
+    }
+
     /// Reports whether every field and role subsection in `[storage]` is unset.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
@@ -567,6 +577,7 @@ pub fn resolve_secondary_storage(
 pub fn resolve_canonical_secondary_storage(
     section: StorageSection,
 ) -> Result<ResolvedCanonicalSecondaryStorage, ConfigError> {
+    let serving_pair_staleness_ceiling = section.resolve_serving_pair_staleness_ceiling()?;
     let data_dir = validate_optional_data_dir(section.data_dir)?;
     let path = validate_optional_path(section.path, "storage.path")?
         .ok_or_else(|| ConfigError::missing_field("storage.path"))?;
@@ -588,11 +599,6 @@ pub fn resolve_canonical_secondary_storage(
     let secondary_replica_lag_threshold_chain_epochs = section
         .secondary_replica_lag_threshold_chain_epochs
         .unwrap_or(DEFAULT_SECONDARY_REPLICA_LAG_THRESHOLD_CHAIN_EPOCHS);
-    let serving_pair_staleness_ceiling_ms = positive_u64_or(
-        section.serving_pair_staleness_ceiling_ms,
-        DEFAULT_SERVING_PAIR_STALENESS_CEILING_MS,
-        "storage.serving_pair_staleness_ceiling_ms must be greater than zero",
-    )?;
     let canonical_rocksdb_budget =
         resolve_canonical_reader_rocksdb_budget(section.canonical.rocksdb)?;
     Ok(ResolvedCanonicalSecondaryStorage {
@@ -604,7 +610,7 @@ pub fn resolve_canonical_secondary_storage(
         secondary_catchup_interval: Duration::from_millis(catchup_ms),
         initial_catchup_timeout: Duration::from_millis(initial_catchup_timeout_ms),
         secondary_replica_lag_threshold_chain_epochs,
-        serving_pair_staleness_ceiling: Duration::from_millis(serving_pair_staleness_ceiling_ms),
+        serving_pair_staleness_ceiling,
         canonical_rocksdb_budget,
     })
 }

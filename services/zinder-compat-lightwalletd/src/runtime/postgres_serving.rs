@@ -1,13 +1,8 @@
 //! PostgreSQL + object-storage canonical serving composition for lightwalletd.
 
-use std::{
-    future::Future,
-    pin::Pin,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
-use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
+use tokio::{net::TcpListener, sync::watch, task::JoinHandle, time::Instant};
 use tokio_util::sync::CancellationToken;
 use zinder_core::{BlockHash, ChainEpochId, wire::encode_zinder_native_chain_name};
 use zinder_postgres::{
@@ -59,7 +54,7 @@ pub(super) async fn run_postgres_canonical(
     serving_readiness
         .runtime()
         .set_served_chain_epoch(&initial_epoch);
-    let mut last_active_lease_at = initial_fence.lease_active.then(Instant::now);
+    let mut last_active_lease_at = None;
     publish_pg_storage_readiness(
         &serving_readiness,
         &initial_fence,
@@ -378,28 +373,21 @@ fn publish_pg_storage_readiness(
     last_active_lease_at: &mut Option<Instant>,
     staleness_ceiling: Duration,
 ) {
-    let visible_height = Some(fence.epoch.visible_tip_height.value());
-    if fence.lease_active {
-        *last_active_lease_at = Some(Instant::now());
-        serving_readiness.publish_storage(ReadinessState::ready(visible_height));
-        return;
-    }
-    let expired_elapsed = last_active_lease_at.map_or(staleness_ceiling, |since| since.elapsed());
-    if expired_elapsed < staleness_ceiling {
-        serving_readiness.publish_storage(ReadinessState {
-            cause: ReadinessCause::ServingPairStale {
-                lag_chain_epochs: 0,
-                staleness_seconds: expired_elapsed.as_secs(),
-            },
-            current_height: visible_height,
-            target_height: visible_height,
-            phase: None,
-        });
-    } else {
-        serving_readiness.publish_storage(ReadinessState::not_ready(
-            ReadinessCause::WriterStatusUnavailable,
-        ));
-    }
+    let cause = ReadinessCause::observe_postgres_writer_lease(
+        last_active_lease_at,
+        fence.lease_active,
+        staleness_ceiling,
+        Instant::now(),
+    );
+    let visible_height = cause
+        .permits_traffic()
+        .then(|| fence.epoch.visible_tip_height.value());
+    serving_readiness.publish_storage(ReadinessState {
+        cause,
+        current_height: visible_height,
+        target_height: visible_height,
+        phase: None,
+    });
 }
 
 fn spawn_direct_node_tip_witness(

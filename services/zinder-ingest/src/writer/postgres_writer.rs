@@ -442,7 +442,7 @@ async fn publish_postgres_baseline(
         CanonicalSubtreeRootLoadCoverage::RetainedRange,
         stream_outcome.tip_metadata,
     )?;
-    let _tip_checkpoint = verify_subtree_roots_against_source(
+    let tip_checkpoint = verify_subtree_roots_against_source(
         nodes,
         &writer_config.construction,
         writer_config.follow.node_failover.as_ref(),
@@ -455,6 +455,9 @@ async fn publish_postgres_baseline(
     .await
     .map_err(CanonicalWriterError::Construction)?;
 
+    builder
+        .confirm_source_tip_checkpoint(&tip_checkpoint)
+        .await?;
     builder
         .bulk_load_blocks(Vec::new(), stream_outcome.derived_subtree_roots)
         .await?;

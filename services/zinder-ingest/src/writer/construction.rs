@@ -575,20 +575,17 @@ pub(crate) struct ConstructionStreamOutcome {
     pub(crate) derived_subtree_roots: Vec<CanonicalBuildSubtreeRoot>,
 }
 
+type ConstructionBatchWrite<'a> = BoxFuture<'a, Result<(), crate::CanonicalWriterError>>;
+
 /// Streams fresh constructed [`CanonicalBuildBlock`] chunks into an async storage sink.
 pub(crate) async fn stream_fresh_canonical_block_batches<Source, State, OnBatch>(
     input: ConstructionBatchStreamInput<'_, Source>,
     state: &mut State,
-    mut on_batch: OnBatch,
+    on_batch: OnBatch,
 ) -> Result<ConstructionStreamOutcome, crate::CanonicalWriterError>
 where
     Source: NodeSource + Clone,
-    OnBatch: for<'s> FnMut(
-        &'s mut State,
-        Vec<CanonicalBuildBlock>,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<(), crate::CanonicalWriterError>> + Send + 's>,
-    >,
+    OnBatch: for<'s> FnMut(&'s mut State, Vec<CanonicalBuildBlock>) -> ConstructionBatchWrite<'s>,
 {
     let started_at = Instant::now();
     register_prohibited_read_metrics();
@@ -619,42 +616,66 @@ where
         .map_err(crate::CanonicalWriterError::Construction)?;
     let loader_stop = cancel.child_token();
     let (block_sender, block_receiver) = mpsc::channel(block_queue_capacity);
-    let (batch_tx, mut batch_rx) = mpsc::channel::<Vec<CanonicalBuildBlock>>(2);
+    let (batch_tx, batch_rx) = mpsc::channel::<Vec<GuardedBuildBlock>>(2);
     let receiver_config = BuildBlockReceiverConfig {
         runtime: tokio::runtime::Handle::current(),
         network_upgrade_activations: Arc::clone(&input.config.network_upgrade_activations),
         checkpoint_selection: input.checkpoint_selection,
         cancel: cancel.clone(),
         loader_stop: loader_stop.clone(),
-        progress,
     };
     let plan_for_loader = input.build_plan.clone();
-    let cancel_for_consumer = cancel.clone();
+    let loader_done = loader_stop.clone();
     let loader_task = tokio::task::spawn_blocking(move || {
-        run_block_stream_loader(
+        let loaded = build_block_receiver(
             &plan_for_loader,
             block_receiver,
             tree_hashers,
             receiver_config,
-            move |block_iter| forward_block_batches(block_iter, &batch_tx, &cancel_for_consumer),
         )
+        .and_then(|mut blocks| {
+            let tip = forward_block_batches(&mut blocks, &batch_tx)?;
+            Ok((tip, std::mem::take(&mut blocks.derived_subtree_roots)))
+        });
+        loader_done.cancel();
+        loaded
     });
-    let sink_stop = loader_stop.clone();
     let forward_fut =
         loader_stop.run_until_cancelled(forward_prepared_blocks(prepared_blocks, block_sender));
-    let sink_fut = async move {
-        while let Some(batch) = batch_rx.recv().await {
-            if let Err(err) = on_batch(state, batch).await {
-                sink_stop.cancel();
-                drop(batch_rx);
-                return Err(err);
-            }
-        }
-        Ok(())
-    };
+    let sink_fut = stage_block_batches(state, on_batch, batch_rx, progress, loader_stop.clone());
     let (_, sink_outcome) = tokio::join!(forward_fut, sink_fut);
     let loaded = loader_task.await;
     finish_construction_block_stream(input.build_plan, &cancel, sink_outcome, loaded, started_at)
+}
+
+async fn stage_block_batches<State, OnBatch>(
+    state: &mut State,
+    mut on_batch: OnBatch,
+    mut batch_rx: mpsc::Receiver<Vec<GuardedBuildBlock>>,
+    mut sink_progress: ConstructionProgress,
+    loader_stop: CancellationToken,
+) -> Result<(), crate::CanonicalWriterError>
+where
+    OnBatch: for<'s> FnMut(&'s mut State, Vec<CanonicalBuildBlock>) -> ConstructionBatchWrite<'s>,
+{
+    while let Some(batch) = batch_rx.recv().await {
+        let (blocks, permits): (Vec<_>, Vec<_>) = batch
+            .into_iter()
+            .map(|guarded| (guarded.block, guarded.memory_permit))
+            .unzip();
+        let last_height = blocks.last().map(|block| block.facts.block_header.height);
+        let staged = on_batch(state, blocks).await;
+        drop(permits);
+        if let Err(err) = staged {
+            loader_stop.cancel();
+            return Err(err);
+        }
+        if let Some(height) = last_height {
+            sink_progress.record_loaded(height);
+        }
+    }
+    sink_progress.flush_pending();
+    Ok(())
 }
 
 type BlockLoaderTaskOutput =
@@ -686,24 +707,27 @@ fn finish_construction_block_stream(
     })
 }
 
+#[allow(
+    clippy::significant_drop_tightening,
+    reason = "queued blocks and their permits move into the batch and then into the sink"
+)]
 fn forward_block_batches(
-    block_iter: &mut dyn Iterator<Item = Result<CanonicalBuildBlock, CanonicalConstructionError>>,
-    batch_tx: &mpsc::Sender<Vec<CanonicalBuildBlock>>,
-    cancel: &CancellationToken,
+    blocks: &mut CanonicalBuildBlockReceiver,
+    batch_tx: &mpsc::Sender<Vec<GuardedBuildBlock>>,
 ) -> Result<Option<ChainTipMetadata>, CanonicalConstructionError> {
     const POSTGRES_BUILD_BATCH_BLOCKS: usize = 32;
     let mut last_tip_metadata = None;
-    let mut batch = Vec::with_capacity(POSTGRES_BUILD_BATCH_BLOCKS);
-    for next_block in block_iter {
-        let block = next_block?;
-        last_tip_metadata = Some(block.tip_metadata);
-        batch.push(block);
-        if batch.len() >= POSTGRES_BUILD_BATCH_BLOCKS {
-            let full =
-                std::mem::replace(&mut batch, Vec::with_capacity(POSTGRES_BUILD_BATCH_BLOCKS));
-            if batch_tx.blocking_send(full).is_err() || cancel.is_cancelled() {
-                return Err(CanonicalConstructionError::Cancelled);
-            }
+    let mut batch = Vec::new();
+    while let Some(next_block) = blocks.next_guarded() {
+        let guarded = next_block?;
+        last_tip_metadata = Some(guarded.block.tip_metadata);
+        batch.push(guarded);
+        // The next block may be waiting for permits held by this batch.
+        if (batch.len() >= POSTGRES_BUILD_BATCH_BLOCKS
+            || (blocks.ready.is_empty() && blocks.receiver.is_empty()))
+            && batch_tx.blocking_send(std::mem::take(&mut batch)).is_err()
+        {
+            return Err(CanonicalConstructionError::Cancelled);
         }
     }
     if !batch.is_empty() && batch_tx.blocking_send(batch).is_err() {
@@ -1244,7 +1268,6 @@ struct BuildBlockReceiverConfig {
     checkpoint_selection: Option<TreeStateCheckpointSelection>,
     cancel: CancellationToken,
     loader_stop: CancellationToken,
-    progress: ConstructionProgress,
 }
 
 async fn drive_block_loader<PreparedBlocks>(
@@ -1272,10 +1295,15 @@ where
         checkpoint_selection,
         cancel: cancel.clone(),
         loader_stop: loader_stop.clone(),
-        progress,
     };
     let loader_task = tokio::task::spawn_blocking(move || {
-        run_block_loader(builder, block_receiver, tree_hashers, receiver_config)
+        run_block_loader(
+            builder,
+            block_receiver,
+            tree_hashers,
+            receiver_config,
+            progress,
+        )
     });
 
     let forwarded = loader_stop
@@ -1308,20 +1336,18 @@ fn run_block_loader(
     block_receiver: mpsc::Receiver<Result<QueuedPreparedBlock, CanonicalConstructionError>>,
     tree_hashers: Option<TreeHashers>,
     receiver_config: BuildBlockReceiverConfig,
+    progress: ConstructionProgress,
 ) -> Result<CanonicalBlockLoadOutcome, CanonicalConstructionError> {
     let build_plan = builder.build_plan().clone();
     let activations = Arc::clone(&receiver_config.network_upgrade_activations);
-    let (evidence, mut derived_subtree_roots) = run_block_stream_loader(
-        &build_plan,
-        block_receiver,
-        tree_hashers,
-        receiver_config,
-        |block_iter| {
+    let build_blocks =
+        build_block_receiver(&build_plan, block_receiver, tree_hashers, receiver_config)?;
+    let (evidence, mut derived_subtree_roots) =
+        load_blocks_into_consumer(build_blocks, progress, |block_iter| {
             builder
                 .bulk_load_blocks(&activations, block_iter)
                 .map_err(canonical_build_error)
-        },
-    )?;
+        })?;
     builder.record_resource_gauges();
     // Blocks complete different pools' subtrees in any order, while the
     // node's ranges and the store's keys list one pool after another.
@@ -1333,18 +1359,12 @@ fn run_block_loader(
     })
 }
 
-fn run_block_stream_loader<Out, Consume>(
+fn build_block_receiver(
     build_plan: &zinder_store::CanonicalStoreBuildPlan,
     block_receiver: mpsc::Receiver<Result<QueuedPreparedBlock, CanonicalConstructionError>>,
     tree_hashers: Option<TreeHashers>,
     receiver_config: BuildBlockReceiverConfig,
-    consume: Consume,
-) -> Result<(Out, Vec<CanonicalBuildSubtreeRoot>), CanonicalConstructionError>
-where
-    Consume: FnOnce(
-        &mut dyn Iterator<Item = Result<CanonicalBuildBlock, CanonicalConstructionError>>,
-    ) -> Result<Out, CanonicalConstructionError>,
-{
+) -> Result<CanonicalBuildBlockReceiver, CanonicalConstructionError> {
     let predecessor = build_plan.history_predecessor();
     let predecessor_tip_metadata = predecessor.tip_metadata();
     let commitment_tree_accumulator = CommitmentTreeAccumulator::from_validated_frontiers(
@@ -1357,7 +1377,7 @@ where
         source,
     })?;
     let build_tip_height = build_plan.build_tip().height;
-    let build_blocks = CanonicalBuildBlockReceiver {
+    Ok(CanonicalBuildBlockReceiver {
         receiver: block_receiver,
         runtime: receiver_config.runtime,
         ready: VecDeque::new(),
@@ -1377,8 +1397,7 @@ where
         progress: None,
         #[cfg(test)]
         parallel_batch_sizes: Vec::new(),
-    };
-    load_blocks_into_consumer(build_blocks, receiver_config.progress, consume)
+    })
 }
 
 #[allow(
@@ -2891,6 +2910,43 @@ mod tests {
             progress: Some(super::ConstructionProgress::start(&build_plan, None)),
             parallel_batch_sizes: Vec::new(),
         })
+    }
+
+    #[tokio::test]
+    async fn postgres_block_batches_flush_and_hold_a_single_block_budget()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (sender, receiver) = tokio::sync::mpsc::channel(32);
+        let (batch_tx, mut batch_rx) = tokio::sync::mpsc::channel(2);
+        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let mut blocks = test_build_receiver(receiver, 2, 4)?;
+        sender
+            .try_send(Ok(test_queued_prepared_block(1, &semaphore)?))
+            .map_err(|_| "prepared block was refused")?;
+        let loader = tokio::task::spawn_blocking(move || {
+            super::forward_block_batches(&mut blocks, &batch_tx)
+        });
+
+        let batch = tokio::time::timeout(std::time::Duration::from_secs(5), batch_rx.recv())
+            .await?
+            .ok_or("first partial batch was lost")?;
+        assert_eq!(batch.len(), 1);
+        assert!(semaphore.try_acquire().is_err());
+        assert_eq!(batch[0].block.facts.block_header.height.value(), 1);
+        drop(batch);
+        sender
+            .try_send(Ok(test_queued_prepared_block(2, &semaphore)?))
+            .map_err(|_| "prepared block was refused")?;
+        drop(sender);
+
+        let batch = tokio::time::timeout(std::time::Duration::from_secs(5), batch_rx.recv())
+            .await?
+            .ok_or("last partial batch was lost")?;
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].block.facts.block_header.height.value(), 2);
+        drop(batch);
+        loader.await??;
+        assert_eq!(semaphore.available_permits(), 1);
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

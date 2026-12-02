@@ -1005,11 +1005,6 @@ fn resolve_postgres_secondary_timing(
         30_000,
         "storage.initial_catchup_timeout_ms must be greater than zero",
     )?;
-    let staleness_ceiling_ms = positive_storage_u64_or(
-        section.serving_pair_staleness_ceiling_ms,
-        300_000,
-        "storage.serving_pair_staleness_ceiling_ms must be greater than zero",
-    )?;
     let canonical_rocksdb_budget =
         resolve_canonical_reader_rocksdb_budget(section.canonical.rocksdb.clone())?;
     Ok(ResolvedCanonicalSecondaryStorage {
@@ -1023,7 +1018,7 @@ fn resolve_postgres_secondary_timing(
         secondary_replica_lag_threshold_chain_epochs: section
             .secondary_replica_lag_threshold_chain_epochs
             .unwrap_or(4),
-        serving_pair_staleness_ceiling: Duration::from_millis(staleness_ceiling_ms),
+        serving_pair_staleness_ceiling: section.resolve_serving_pair_staleness_ceiling()?,
         canonical_rocksdb_budget,
     })
 }

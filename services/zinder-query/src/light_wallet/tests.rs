@@ -118,6 +118,177 @@ async fn a_cached_reader_recaptures_once_and_rejects_a_replacement_fork() -> Res
 }
 
 #[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn postgres_tree_state_cache_refuses_reorged_pin_before_slot_refresh() -> Result<()> {
+    use zinder_core::UnixTimestampMillis;
+
+    let activations = sample_regtest_upgrade_activations();
+    let network = activations.network();
+    let chain = ChainFixture::new(network).extend_blocks(3);
+    let segment_dir = tempfile::tempdir()?;
+    let (mut writer, captured) =
+        open_postgres_tree_state_fixture(&chain, segment_dir.path()).await?;
+    let epoch = captured.chain_epoch();
+    let settled_height = epoch.settled_tip_height;
+    let tip_height = epoch.visible_tip_height;
+    let current = Arc::clone(&captured);
+    let query = LightWalletNodeQuery::new(
+        move || Arc::clone(&current),
+        ZebraJsonRpcSource::new(
+            network,
+            "http://127.0.0.1:1",
+            NodeAuth::None,
+            Duration::from_secs(1),
+        )?,
+        Duration::from_secs(5),
+        NonZeroU32::MIN,
+    );
+    let height = Some(settled_height);
+    query.tree_state(Arc::clone(&captured), height).await?;
+    assert!(
+        query
+            .replays
+            .cached_for_generation_addr(settled_height, tip_height, captured.generation_addr(),)
+            .is_some()
+    );
+
+    let fork = chain.fork_at(tip_height)?.extend_blocks(1);
+    let replacement = postgres_tree_state_blocks(&fork)?
+        .pop()
+        .ok_or_else(|| eyre!("missing replacement"))?;
+    writer
+        .commit_live_replacement(
+            tip_height,
+            vec![(replacement, Vec::new())],
+            &activations,
+            UnixTimestampMillis::new(2),
+        )
+        .await?;
+
+    let typed = query.tree_state(Arc::clone(&captured), height).await;
+    assert!(
+        typed.as_ref().is_err_and(QueryError::invalidates_reader),
+        "{typed:?}"
+    );
+    let hex = query.tree_state_hex(captured, height).await;
+    assert!(
+        hex.as_ref().is_err_and(QueryError::invalidates_reader),
+        "{hex:?}"
+    );
+    Ok(())
+}
+
+async fn open_postgres_tree_state_fixture(
+    chain: &ChainFixture,
+    segment_dir: &std::path::Path,
+) -> Result<(
+    zinder_postgres::PostgresCanonicalWriter,
+    Arc<crate::ServedCanonicalReader>,
+)> {
+    use zinder_core::{BlockId, UnixTimestampMillis};
+    use zinder_postgres::{
+        PostgresCanonicalBuilder, PostgresPoolConfig, PostgresReaderConfig, PostgresSslMode,
+        PostgresWriterConfig,
+    };
+    use zinder_segment_store::{FsSegmentBlobStore, SegmentBlobStore};
+    use zinder_store::{CanonicalReorgPolicy, CanonicalStoreBuildPlan, RawBlobRetention};
+
+    let activations = sample_regtest_upgrade_activations();
+    let network = activations.network();
+    let blocks = postgres_tree_state_blocks(chain)?;
+    let settled = blocks[1]
+        .tree_state_checkpoint
+        .as_ref()
+        .ok_or_else(|| eyre!("missing settled checkpoint"))?
+        .block_id;
+    let tip = BlockId::new(BlockHeight::new(3), blocks[2].facts.block_header.block_hash);
+    let schema = format!("zpg_light_wallet_cache_{}", std::process::id());
+    let database_url = std::env::var("ZINDER_TEST_POSTGRES_DATABASE_URL")?;
+    let mut pool = PostgresPoolConfig::new(database_url.into(), schema);
+    pool.ssl_mode = PostgresSslMode::Prefer;
+    let blobs: Arc<dyn SegmentBlobStore> = Arc::new(FsSegmentBlobStore::open(segment_dir)?);
+    let plan = CanonicalStoreBuildPlan::complete(
+        &activations,
+        0,
+        tip,
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(10)?,
+    )?;
+    let mut builder = PostgresCanonicalBuilder::begin_construction(
+        PostgresWriterConfig::new(pool.clone(), Arc::clone(&blobs), "light-wallet-cache-test"),
+        plan,
+        [0x42; 32],
+    )
+    .await?;
+    builder.bulk_load_blocks(blocks, Vec::new()).await?;
+    let (writer, _) = builder
+        .finish_baseline(settled, UnixTimestampMillis::new(1), &activations)
+        .await?;
+
+    let (_, snapshot, _) = zinder_postgres::PostgresCanonicalReader::open(
+        PostgresReaderConfig::new(pool, blobs, network),
+    )
+    .await?;
+    let captured = Arc::new(crate::PostgresCanonicalReader::new(snapshot)).into_arc_served_reader();
+    Ok((writer, captured))
+}
+
+fn postgres_tree_state_blocks(
+    chain: &ChainFixture,
+) -> Result<Vec<zinder_store::CanonicalBuildBlock>> {
+    use zinder_core::{
+        BlockId, CanonicalBlockFacts, CanonicalBlockFactsDigestVersion,
+        CanonicalBlockReplayFormatVersion, CommitmentTreeAccumulator, CommitmentTreeCheckpoint,
+        CommitmentTreeFrontiers, CompactBlockArtifact, SerializedBytesDigest,
+        encode_canonical_block_replay,
+    };
+    let activations = sample_regtest_upgrade_activations();
+    let mut trees = CommitmentTreeAccumulator::from_validated_frontiers(
+        BlockHeight::new(0),
+        &CommitmentTreeFrontiers::default(),
+        &activations,
+    )?;
+    let mut blocks = Vec::new();
+    for block in chain.blocks() {
+        let mut header = block.block_header_artifact();
+        if blocks.is_empty() {
+            header.parent_hash = activations.network().genesis_hash();
+        }
+        let block_id = BlockId::new(header.height, header.block_hash);
+        let facts = CanonicalBlockFacts {
+            block_header: header,
+            serialized_bytes_digest: SerializedBytesDigest::from_serialized_bytes(&[]),
+            transactions: Vec::new(),
+        };
+        let replay_envelope = encode_canonical_block_replay(
+            &facts,
+            CanonicalBlockReplayFormatVersion::V1,
+            CanonicalBlockFactsDigestVersion::V1,
+        );
+        trees.append_block_commitments(block.height, &[], &[], &[])?;
+        blocks.push(zinder_store::CanonicalBuildBlock {
+            compact_block: CompactBlockArtifact::empty(
+                block_id,
+                facts.block_header.parent_hash,
+                block.block_time_seconds,
+                block.compact_block_artifact().chain_metadata(),
+            ),
+            facts,
+            replay_envelope,
+            tip_metadata: trees.tip_metadata(),
+            tree_state_checkpoint: Some(CommitmentTreeCheckpoint::new(
+                block_id,
+                block.block_time_seconds,
+                trees.cross_checked_frontiers()?,
+            )),
+            transaction_blobs: Vec::new(),
+            block_blob: None,
+        });
+    }
+    Ok(blocks)
+}
+
+#[tokio::test]
 async fn replacement_keeps_the_queued_wallet_ahead_of_the_next_admission() -> Result<()> {
     let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(3);
     let (_old, initial) = reader(&chain)?;

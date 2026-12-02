@@ -6,7 +6,8 @@ use std::time::Duration;
 use tokio_postgres::types::Type;
 use zinder_core::{ChainEpochId, MempoolEntry, Network, TransactionId};
 use zinder_store::{
-    ArtifactFamily, MempoolEventEnvelope, StreamCursorTokenV1, decode_mempool_entry,
+    ArtifactFamily, MempoolEventEnvelope, MempoolEventPosition, SnapshotPageCursorAnchor,
+    StreamCursorError, StreamCursorTokenV1, decode_mempool_entry,
     decode_mempool_event_envelope_for_sequence, encode_mempool_entry,
 };
 
@@ -18,17 +19,17 @@ use crate::schema::validate_schema_name;
 /// Default bounded snapshot page byte cap (`3.5 MiB`), matching the gRPC mempool wire budget.
 pub const DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES: usize = 3_670_016;
 
-/// One paged mempool snapshot read anchored to a single live lease and chain epoch.
+/// One bounded page of the live mempool, with an event resume cursor shared by the walk.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PostgresMempoolSnapshotPage {
-    /// Canonical chain epoch visible when the mempool snapshot began or resumed.
+    /// Canonical chain epoch visible when this page was read.
     pub chain_epoch_id: ChainEpochId,
-    /// `MempoolEvents` after-cursor anchored to `events_resume_cursor` for delta handoff.
+    /// `MempoolEvents` after-cursor captured when the walk began.
     pub events_resume_cursor: Option<StreamCursorTokenV1>,
     /// Ordered pending mempool entries included in this page.
     pub entries: Vec<MempoolEntry>,
-    /// Opaque pagination token to pass as `after_txid` on the next page, if truncated.
-    pub next_after_txid: Option<TransactionId>,
+    /// Authenticated continuation for the next page, if truncated.
+    pub next_cursor: Option<StreamCursorTokenV1>,
     /// Current wall-clock age in milliseconds since the mempool writer last renewed its lease.
     pub snapshot_age_millis: u64,
     /// Latest durable mempool event sequence when the lease was observed.
@@ -141,18 +142,24 @@ impl PostgresMempoolReader {
 
     /// Reads one bounded mempool snapshot page (`<= max_encoded_bytes`, default 3.5 MiB).
     ///
+    /// Pass the preceding page's `next_cursor` to preserve the original event resume anchor.
+    ///
     /// Fails closed with [`PostgresStoreError::MempoolUnavailable`] when `mempool_writer_state`
     /// is missing or its `heartbeat_expires_at` has elapsed (`<= clock_timestamp()`).
     pub async fn snapshot_page(
         &self,
-        after_txid: Option<TransactionId>,
+        from_cursor: Option<&StreamCursorTokenV1>,
         max_entries: NonZeroU32,
         max_encoded_bytes: usize,
     ) -> Result<PostgresMempoolSnapshotPage, PostgresStoreError> {
         let schema = self.pool.schema_name().to_owned();
         let expected_net =
             zinder_core::wire::encode_zinder_native_chain_name(self.network).to_owned();
-        let after_bytes = after_txid.map(TransactionId::as_bytes);
+        let continuation = from_cursor
+            .map(|cursor| cursor.decode_snapshot_page(self.network, self.cursor_auth_key))
+            .transpose()
+            .map_err(snapshot_cursor_error)?;
+        let after_bytes = continuation.map(|cursor| cursor.after_transaction_id.as_bytes());
         let limit_i64 = i64::from(max_entries.get().saturating_add(1));
         let byte_cap = max_encoded_bytes.max(1);
         let network = self.network;
@@ -187,14 +194,20 @@ impl PostgresMempoolReader {
 
                     let (entries, next_after_txid) =
                         collect_bounded_mempool_rows(&rows, max_entries.get() as usize, byte_cap)?;
-                    let events_resume_cursor = build_mempool_resume_cursor(
-                        &txn,
-                        &schema,
-                        network,
-                        auth_key,
-                        state.latest_sequence,
-                    )
-                    .await?;
+                    let anchor = if let Some(cursor) = continuation {
+                        cursor.events_resume_anchor
+                    } else {
+                        read_mempool_resume_anchor(
+                            &txn,
+                            &schema,
+                            network,
+                            auth_key,
+                            state.latest_sequence,
+                        )
+                        .await?
+                    };
+                    let (events_resume_cursor, next_cursor) =
+                        snapshot_cursors(network, auth_key, anchor, next_after_txid)?;
 
                     Ok((
                         txn,
@@ -202,7 +215,7 @@ impl PostgresMempoolReader {
                             chain_epoch_id: state.visible_epoch_id,
                             events_resume_cursor,
                             entries,
-                            next_after_txid,
+                            next_cursor,
                             snapshot_age_millis: state.age_ms,
                             latest_sequence: state.latest_sequence,
                         },
@@ -441,13 +454,13 @@ fn collect_bounded_mempool_rows(
     Ok((entries, None))
 }
 
-async fn build_mempool_resume_cursor(
+async fn read_mempool_resume_anchor(
     txn: &tokio_postgres::Transaction<'_>,
     schema: &str,
     network: Network,
     auth_key: [u8; 32],
     latest_sequence: u64,
-) -> Result<Option<StreamCursorTokenV1>, PostgresStoreError> {
+) -> Result<Option<MempoolEventPosition>, PostgresStoreError> {
     if latest_sequence == 0 {
         return Ok(None);
     }
@@ -466,5 +479,44 @@ async fn build_mempool_resume_cursor(
         .map_err(|err| {
         PostgresStoreError::corrupt(ArtifactFamily::MempoolEvent, err.to_string())
     })?;
-    Ok(Some(env.cursor))
+    Ok(Some(env.position()))
+}
+
+fn snapshot_cursors(
+    network: Network,
+    auth_key: [u8; 32],
+    events_resume_anchor: Option<MempoolEventPosition>,
+    next_after_txid: Option<TransactionId>,
+) -> Result<(Option<StreamCursorTokenV1>, Option<StreamCursorTokenV1>), PostgresStoreError> {
+    let events_resume_cursor = events_resume_anchor
+        .map(|anchor| {
+            StreamCursorTokenV1::mempool_event(
+                network,
+                anchor.event_sequence,
+                anchor.transaction_id,
+                auth_key,
+            )
+        })
+        .transpose()
+        .map_err(snapshot_cursor_error)?;
+    let next_cursor = next_after_txid
+        .map(|after_transaction_id| {
+            StreamCursorTokenV1::snapshot_page(
+                SnapshotPageCursorAnchor {
+                    network,
+                    events_resume_anchor,
+                    after_transaction_id,
+                },
+                auth_key,
+            )
+        })
+        .transpose()
+        .map_err(snapshot_cursor_error)?;
+    Ok((events_resume_cursor, next_cursor))
+}
+
+const fn snapshot_cursor_error(_: StreamCursorError) -> PostgresStoreError {
+    PostgresStoreError::EventCursorInvalid {
+        reason: "invalid mempool snapshot cursor token",
+    }
 }

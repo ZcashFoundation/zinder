@@ -39,6 +39,7 @@ pub struct ExplorerConfig {
     pub postgres_reader: Option<ResolvedPostgresPoolSettings>,
     /// External settled-segment store settings when `storage_engine == StorageEngine::Postgres`.
     pub segment_store: Option<ResolvedSegmentStoreSettings>,
+    pub(super) postgres_staleness_ceiling: std::time::Duration,
     postgres_section: PostgresStorageSection,
     segment_store_section: SegmentStoreSection,
     /// Listen address for the `ExplorerQuery` gRPC endpoint.
@@ -220,6 +221,9 @@ pub fn explorer_config_toml(config: &ExplorerConfig) -> Result<String, ExplorerC
         storage.canonical = StorageRoleSection::default();
         storage.materialized_views = StorageRoleSection::default();
         storage.engine = Some(StorageEngine::Postgres);
+        storage.serving_pair_staleness_ceiling_ms = Some(zinder_runtime::duration_as_millis_u64(
+            config.postgres_staleness_ceiling,
+        ));
         storage.postgres = config.postgres_reader.as_ref().map_or_default(|resolved| {
             PostgresStorageSection::from_resolved_redacted(
                 resolved,
@@ -269,6 +273,11 @@ pub fn resolve_explorer_config_from_raw(
 ) -> Result<ExplorerConfig, ExplorerConfigError> {
     let network = raw.network.resolve()?;
     let storage_engine = raw.storage.engine.unwrap_or_default();
+    let postgres_staleness_ceiling = if storage_engine == StorageEngine::Postgres {
+        raw.storage.resolve_serving_pair_staleness_ceiling()?
+    } else {
+        std::time::Duration::ZERO
+    };
     let (storage, postgres_reader, segment_store, postgres_section, segment_store_section) =
         resolve_explorer_storage_backend(storage_engine, &mut raw.storage)?;
     let listen_addr_text = raw
@@ -320,6 +329,7 @@ pub fn resolve_explorer_config_from_raw(
         storage,
         postgres_reader,
         segment_store,
+        postgres_staleness_ceiling,
         postgres_section,
         segment_store_section,
         listen_addr,
@@ -483,6 +493,10 @@ mod tests {
             ),
             ("ZINDER_STORAGE__ENGINE".to_owned(), "postgres".to_owned()),
             (
+                "ZINDER_STORAGE__SERVING_PAIR_STALENESS_CEILING_MS".to_owned(),
+                "8000".to_owned(),
+            ),
+            (
                 "ZINDER_STORAGE__POSTGRES__READ_URL".to_owned(),
                 "postgres://reader:readsecret@127.0.0.1:5432/zinder".to_owned(),
             ),
@@ -515,12 +529,20 @@ mod tests {
         assert_eq!(loaded.storage_engine, StorageEngine::Postgres);
         assert!(loaded.postgres_reader.is_some());
         assert!(loaded.segment_store.is_some());
+        assert_eq!(
+            loaded.postgres_staleness_ceiling,
+            std::time::Duration::from_secs(8)
+        );
 
         let rendered = explorer_config_toml(&loaded)?;
         assert!(!rendered.contains("readsecret"), "{rendered}");
         assert!(!rendered.contains("key-secret-id"), "{rendered}");
         assert!(!rendered.contains("key-secret-val"), "{rendered}");
         assert!(rendered.contains("engine = \"postgres\""), "{rendered}");
+        assert!(
+            rendered.contains("serving_pair_staleness_ceiling_ms = 8000"),
+            "{rendered}"
+        );
         Ok(())
     }
 

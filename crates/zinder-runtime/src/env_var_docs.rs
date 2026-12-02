@@ -814,15 +814,16 @@ const OPS_CONTROL_STORAGE_DOCS: &[EnvVarDoc] = &[
     EnvVarDoc {
         name: "ZINDER_STORAGE__SERVING_PAIR_STALENESS_CEILING_MS",
         toml_path: "storage.serving_pair_staleness_ceiling_ms",
-        used_by: &["zinder-query", "zinder-compat-lightwalletd"],
+        used_by: &[
+            "zinder-query",
+            "zinder-compat-lightwalletd",
+            "zinder-explorer",
+        ],
         requirement: Requirement::Optional,
         sensitive: false,
-        description: "Longest a wallet-serving pair keeps admitting traffic, in milliseconds, \
-                      after the last writer attestation. The reader refreshes at least every \
-                      half ceiling, even if `storage.secondary_catchup_interval_ms` is longer, \
-                      so a writer that answers attests it again before the ceiling passes. \
-                      Traffic stops when the ceiling passes, even while a refresh is still \
-                      waiting for the writer. Defaults to 300000. Must be greater than zero.",
+        description: "Maximum serving time after the last writer attestation, in milliseconds. \
+                      Applies to wallet-serving readers and PostgreSQL Explorer. Defaults to \
+                      300000. Must be greater than zero.",
     },
     EnvVarDoc {
         name: "ZINDER_WALLET__PATH",

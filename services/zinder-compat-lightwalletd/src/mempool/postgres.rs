@@ -40,18 +40,24 @@ impl MempoolSurface for PostgresMempoolSurface {
         max_entries: u32,
         from_cursor: Option<Vec<u8>>,
     ) -> Result<MempoolSnapshotPage, MempoolSurfaceError> {
-        let after_txid = decode_snapshot_cursor(from_cursor)?;
+        let continuation = from_cursor
+            .filter(|bytes| !bytes.is_empty())
+            .map(StreamCursorTokenV1::from_bytes);
         let max_entries = NonZeroU32::new(max_entries).unwrap_or(NonZeroU32::MAX);
         let page = self
             .reader
-            .snapshot_page(after_txid, max_entries, DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES)
+            .snapshot_page(
+                continuation.as_ref(),
+                max_entries,
+                DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES,
+            )
             .await
             .map_err(|error| map_pg_mempool_error(&error))?;
         Ok(MempoolSnapshotPage {
             chain_epoch_id: page.chain_epoch_id,
             events_resume_cursor: page.events_resume_cursor,
             entries: page.entries,
-            next_cursor: page.next_after_txid.map(|txid| txid.as_bytes().to_vec()),
+            next_cursor: page.next_cursor.map(|cursor| cursor.as_bytes().to_vec()),
         })
     }
 
@@ -125,19 +131,6 @@ async fn next_polled_mempool_event(
     }
 }
 
-fn decode_snapshot_cursor(
-    cursor: Option<Vec<u8>>,
-) -> Result<Option<TransactionId>, MempoolSurfaceError> {
-    let Some(bytes) = cursor.filter(|bytes| !bytes.is_empty()) else {
-        return Ok(None);
-    };
-    let txid_bytes: [u8; 32] = bytes
-        .as_slice()
-        .try_into()
-        .map_err(|_| MempoolSurfaceError::CursorInvalid)?;
-    Ok(Some(TransactionId::from_bytes(txid_bytes)))
-}
-
 #[allow(
     clippy::wildcard_enum_match_arm,
     reason = "PostgresStoreError is #[non_exhaustive]"
@@ -160,21 +153,6 @@ mod tests {
     )]
 
     use super::*;
-
-    #[test]
-    fn snapshot_cursor_decodes_empty_and_32_byte_txids_and_rejects_short_bytes() {
-        assert_eq!(decode_snapshot_cursor(None).ok(), Some(None));
-        assert_eq!(decode_snapshot_cursor(Some(Vec::new())).ok(), Some(None));
-        let expected = TransactionId::from_bytes([0xab; 32]);
-        assert_eq!(
-            decode_snapshot_cursor(Some(vec![0xab; 32])).ok(),
-            Some(Some(expected))
-        );
-        assert!(matches!(
-            decode_snapshot_cursor(Some(vec![1, 2, 3])),
-            Err(MempoolSurfaceError::CursorInvalid)
-        ));
-    }
 
     #[test]
     fn postgres_mempool_errors_map_to_surface_vocabulary() {

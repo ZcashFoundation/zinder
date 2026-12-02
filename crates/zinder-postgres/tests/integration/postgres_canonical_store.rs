@@ -29,8 +29,8 @@ use zinder_store::{
     CanonicalBuildBlock, CanonicalReorgPolicy, CanonicalStoreBuildPlan, ChainEvent,
     ChainEventStreamFamily, CompactBlockSpliceSelection, EncodedCompactBlockOutput,
     EncodedCompactBlockPayload, EncodedCompactBlockRangeRequest, EventStreamStartPosition,
-    HeightOrder, RawBlobRetention, ShieldedProjectionSelection, TreeStateLookup,
-    TreeStateReplayOutcome,
+    HeightOrder, RawBlobRetention, ShieldedProjectionSelection, SnapshotPageCursorAnchor,
+    StreamCursorTokenV1, TreeStateLookup, TreeStateReplayOutcome,
 };
 use zinder_testkit::sample_regtest_upgrade_activations;
 
@@ -828,7 +828,7 @@ async fn verify_mempool_lifecycle(
     let page1 = mp_reader
         .snapshot_page(None, NonZeroU32::new(100).unwrap_or(NonZeroU32::MIN), 1_200)
         .await?;
-    assert!(page1.next_after_txid.is_some());
+    assert!(page1.next_cursor.is_some());
     assert!(page1.entries.len() < 3);
 
     let full_page = mp_reader
@@ -838,12 +838,13 @@ async fn verify_mempool_lifecycle(
             DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES,
         )
         .await?;
-    assert!(full_page.next_after_txid.is_none());
+    assert!(full_page.next_cursor.is_none());
     assert_eq!(full_page.entries.len(), 3);
 
-    let added4 = make_mempool_entry(4, 128, epoch)?;
+    let added = make_mempool_entry(0, 128, epoch)?;
+    let added_txid = added.transaction_id();
     let delta = PostgresMempoolDelta {
-        added: vec![(added4, UnixTimestampMillis::new(1_700_000_002_000))],
+        added: vec![(added, UnixTimestampMillis::new(1_700_000_002_000))],
         invalidated: vec![(
             entries[0].transaction_id(),
             MempoolEvictionReason::Expired,
@@ -852,6 +853,8 @@ async fn verify_mempool_lifecycle(
         mined: Vec::new(),
     };
     mp_writer.apply_delta(&delta, 100).await?;
+    verify_snapshot_continuation(mp_reader, &page1, added_txid, entries[0].transaction_id())
+        .await?;
     assert!(matches!(
         mp_reader
             .transaction_lookup(entries[0].transaction_id())
@@ -882,6 +885,115 @@ async fn verify_mempool_lifecycle(
         Err(PostgresStoreError::MempoolUnavailable)
     ));
     Ok(())
+}
+
+async fn verify_snapshot_continuation(
+    reader: &zinder_postgres::PostgresMempoolReader,
+    first: &zinder_postgres::PostgresMempoolSnapshotPage,
+    added: zinder_core::TransactionId,
+    evicted: zinder_core::TransactionId,
+) -> Result<()> {
+    let second = reader
+        .snapshot_page(first.next_cursor.as_ref(), NonZeroU32::MIN, 1_200)
+        .await?;
+    assert_eq!(second.events_resume_cursor, first.events_resume_cursor);
+    let anchor = second
+        .events_resume_cursor
+        .as_ref()
+        .ok_or_else(|| eyre!("missing anchor"))?;
+    let events = reader
+        .events_after(Some(reader.decode_event_cursor(anchor)?), NonZeroU32::MAX)
+        .await?;
+    assert!(added < evicted);
+    assert_eq!(
+        events
+            .iter()
+            .map(zinder_store::MempoolEventEnvelope::transaction_id)
+            .collect::<Vec<_>>(),
+        vec![evicted, added]
+    );
+
+    let no_anchor = StreamCursorTokenV1::snapshot_page(
+        SnapshotPageCursorAnchor {
+            network: Network::ZcashRegtest,
+            events_resume_anchor: None,
+            after_transaction_id: evicted,
+        },
+        CURSOR_AUTH_KEY,
+    )?;
+    let page = reader
+        .snapshot_page(Some(&no_anchor), NonZeroU32::MIN, 1_200)
+        .await?;
+    assert!(page.events_resume_cursor.is_none());
+    let continuation = page
+        .next_cursor
+        .as_ref()
+        .ok_or_else(|| eyre!("missing continuation"))?;
+    let last = reader
+        .snapshot_page(Some(continuation), NonZeroU32::MIN, 1_200)
+        .await?;
+    assert!(last.events_resume_cursor.is_none());
+
+    let mut tampered = no_anchor.as_bytes().to_vec();
+    tampered[13] ^= 1;
+    let invalid = StreamCursorTokenV1::from_bytes(tampered);
+    assert!(matches!(
+        reader
+            .snapshot_page(Some(&invalid), NonZeroU32::MIN, 1_200)
+            .await,
+        Err(PostgresStoreError::EventCursorInvalid { .. })
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn fixed_tip_confirmation_rejects_different_partial_frontier() -> Result<()> {
+    let env = PostgresTestEnv::setup("frontier").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let network = activations.network();
+    let mut block = build_synthetic_block(1, 1, network.genesis_hash(), false);
+    let height = block.facts.block_header.height;
+    let tip = BlockId::new(height, block.facts.block_header.block_hash);
+    let time = block.compact_block.time();
+    let frontier = |commitment| -> Result<_> {
+        let mut accumulator = CommitmentTreeAccumulator::from_validated_frontiers(
+            BlockHeight::new(0),
+            &CommitmentTreeFrontiers::default(),
+            &activations,
+        )?;
+        accumulator.append_block_commitments(height, &[commitment], &[], &[])?;
+        assert_eq!(accumulator.completed_subtree_roots(), []);
+        Ok(accumulator.cross_checked_frontiers()?)
+    };
+    let constructed = CommitmentTreeCheckpoint::new(tip, time, frontier([1; 32])?);
+    let observed = CommitmentTreeCheckpoint::new(tip, time, frontier([2; 32])?);
+    assert_eq!(constructed.tip_metadata(), observed.tip_metadata());
+    block.tip_metadata = constructed.tip_metadata();
+    block.tree_state_checkpoint = Some(constructed.clone());
+
+    let plan = CanonicalStoreBuildPlan::complete(
+        &activations,
+        0,
+        tip,
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(10)?,
+    )?;
+    let mut builder = PostgresCanonicalBuilder::begin_construction(
+        env.writer_config("checkpoint", 2, Duration::from_secs(30)),
+        plan,
+        CURSOR_AUTH_KEY,
+    )
+    .await?;
+    builder.bulk_load_blocks(vec![block], Vec::new()).await?;
+    assert!(matches!(
+        builder.confirm_source_tip_checkpoint(&observed).await,
+        Err(PostgresStoreError::InvalidRequest { .. })
+    ));
+    assert!(!probe_ready_store(&env.read_pool_config(), network).await?);
+    builder.confirm_source_tip_checkpoint(&constructed).await?;
+    drop(builder);
+    env.cleanup().await
 }
 
 fn build_none_retention_block(

@@ -142,6 +142,38 @@ async fn renew_fence_once(
     .await
 }
 
+async fn read_tree_state_checkpoint(
+    pool: &PostgresClientPool,
+    height: BlockHeight,
+) -> Result<Option<zinder_core::CommitmentTreeCheckpoint>, PostgresStoreError> {
+    let schema = pool.schema_name();
+    let h_i64 = i64::from(height.value());
+    let sql = format!(
+        "SELECT height, block_hash, block_time, frontiers_bytes \
+             FROM {schema}.tree_state_checkpoint \
+             WHERE height <= $1 ORDER BY height DESC LIMIT 1"
+    );
+    let Some(row) = pool
+        .query_typed_opt(
+            "reading writer tree_state_checkpoint at or before height",
+            &sql,
+            &[(&h_i64, Type::INT8)],
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    let cp_height = BlockHeight::new(i64_to_u32(row.get(0), ArtifactFamily::TreeState, "height")?);
+    let hash_bytes = slice_to_array32(row.get(1), ArtifactFamily::TreeState, "block_hash")?;
+    let time_secs = i64_to_u32(row.get(2), ArtifactFamily::TreeState, "block_time")?;
+    let frontiers = decode_frontiers_bytes(row.get(3), ArtifactFamily::TreeState)?;
+    Ok(Some(zinder_core::CommitmentTreeCheckpoint::new(
+        BlockId::new(cp_height, BlockHash::from_bytes(hash_bytes)),
+        time_secs,
+        frontiers,
+    )))
+}
+
 /// Cold construction builder loading initial history into PostgreSQL + R2/S3/FS segments.
 pub struct PostgresCanonicalBuilder {
     pool: PostgresClientPool,
@@ -350,6 +382,32 @@ impl PostgresCanonicalBuilder {
         self.sealed_tip_height = end_height;
         if let Some(next) = end_height.next() {
             self.next_unsealed_height = next;
+        }
+        Ok(())
+    }
+
+    /// Confirms that the persisted fixed-tip checkpoint matches the source observation.
+    pub async fn confirm_source_tip_checkpoint(
+        &self,
+        source: &zinder_core::CommitmentTreeCheckpoint,
+    ) -> Result<(), PostgresStoreError> {
+        let tip = self.build_plan.build_tip();
+        let matches_loaded_tip =
+            self.last_loaded_tip
+                .as_ref()
+                .is_some_and(|(height, hash, metadata, _)| {
+                    BlockId::new(*height, *hash) == tip && *metadata == source.tip_metadata()
+                });
+        if source.block_id != tip || !matches_loaded_tip {
+            return Err(PostgresStoreError::InvalidRequest {
+                reason: "source checkpoint identity or tree positions differ from the fixed canonical tip".to_owned(),
+            });
+        }
+        let persisted = read_tree_state_checkpoint(&self.pool, tip.height).await?;
+        if persisted.as_ref() != Some(source) {
+            return Err(PostgresStoreError::InvalidRequest {
+                reason: "persisted fixed-tip checkpoint differs from the source-authenticated checkpoint".to_owned(),
+            });
         }
         Ok(())
     }
@@ -796,35 +854,11 @@ impl PostgresCanonicalWriter {
         &self,
         height: BlockHeight,
     ) -> Result<Option<zinder_core::CommitmentTreeCheckpoint>, PostgresStoreError> {
-        let schema = self.pool.schema_name();
-        let clamp_h = height.min(self.visible_epoch.visible_tip_height);
-        let h_i64 = i64::from(clamp_h.value());
-        let sql = format!(
-            "SELECT height, block_hash, block_time, frontiers_bytes \
-             FROM {schema}.tree_state_checkpoint \
-             WHERE height <= $1 ORDER BY height DESC LIMIT 1"
-        );
-        let Some(row) = self
-            .pool
-            .query_typed_opt(
-                "reading writer tree_state_checkpoint at or before height",
-                &sql,
-                &[(&h_i64, Type::INT8)],
-            )
-            .await?
-        else {
-            return Ok(None);
-        };
-        let cp_height =
-            BlockHeight::new(i64_to_u32(row.get(0), ArtifactFamily::TreeState, "height")?);
-        let hash_bytes = slice_to_array32(row.get(1), ArtifactFamily::TreeState, "block_hash")?;
-        let time_secs = i64_to_u32(row.get(2), ArtifactFamily::TreeState, "block_time")?;
-        let frontiers = decode_frontiers_bytes(row.get(3), ArtifactFamily::TreeState)?;
-        Ok(Some(zinder_core::CommitmentTreeCheckpoint::new(
-            BlockId::new(cp_height, BlockHash::from_bytes(hash_bytes)),
-            time_secs,
-            frontiers,
-        )))
+        read_tree_state_checkpoint(
+            &self.pool,
+            height.min(self.visible_epoch.visible_tip_height),
+        )
+        .await
     }
 
     /// Renews the fenced lease heartbeat via database `clock_timestamp()`.

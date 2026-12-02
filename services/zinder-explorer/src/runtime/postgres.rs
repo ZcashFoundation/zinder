@@ -3,7 +3,7 @@
 use std::{sync::Arc, time::Duration};
 
 use arc_swap::ArcSwapOption;
-use tokio::{net::TcpListener, sync::Mutex, task::JoinHandle};
+use tokio::{net::TcpListener, sync::Mutex, task::JoinHandle, time::Instant};
 use tokio_util::sync::CancellationToken;
 use zinder_core::{BlockHash, ChainEpochId, wire::encode_zinder_native_chain_name};
 use zinder_postgres::{
@@ -33,6 +33,47 @@ struct PostgresSlotState {
     config: PostgresReaderConfig,
     reader: Option<PgCanonicalReader>,
     last_epoch_key: Option<(ChainEpochId, BlockHash)>,
+    last_active_lease_at: Option<Instant>,
+    staleness_ceiling: Duration,
+}
+
+impl PostgresSlotState {
+    fn serving_deadline(&self) -> Option<Instant> {
+        self.last_epoch_key?;
+        self.last_active_lease_at?
+            .checked_add(self.staleness_ceiling)
+    }
+
+    #[must_use]
+    fn admit_writer_lease(
+        &mut self,
+        slot: &SharedCanonicalReaderSlot,
+        readiness: &ComposedReadiness,
+        active: bool,
+        now: Instant,
+    ) -> Option<ReadinessCause> {
+        let cause = ReadinessCause::observe_postgres_writer_lease(
+            &mut self.last_active_lease_at,
+            active,
+            self.staleness_ceiling,
+            now,
+        );
+        if cause.permits_traffic() {
+            Some(cause)
+        } else {
+            self.withdraw(slot, readiness);
+            None
+        }
+    }
+
+    fn withdraw(&mut self, slot: &SharedCanonicalReaderSlot, readiness: &ComposedReadiness) {
+        slot.store(None);
+        self.last_epoch_key = None;
+        readiness.publish_input(
+            ReadinessInput::CanonicalCatchup,
+            ReadinessCause::WriterStatusUnavailable,
+        );
+    }
 }
 
 /// Runs the `zinder-explorer` gRPC runtime against PostgreSQL + object storage.
@@ -86,7 +127,10 @@ pub(super) async fn serve_postgres_explorer(
         slot,
         slot_state,
         composed_readiness.clone(),
-        explorer_config.storage.secondary_catchup_interval,
+        explorer_config
+            .storage
+            .secondary_catchup_interval
+            .min(explorer_config.postgres_staleness_ceiling / 2),
         runtime.stopping(),
     );
     let mut tasks = SupervisedTasks::new()
@@ -197,6 +241,8 @@ fn build_slot_state(
         config: reader_cfg,
         reader: None,
         last_epoch_key: None,
+        last_active_lease_at: None,
+        staleness_ceiling: explorer_config.postgres_staleness_ceiling,
     })
 }
 
@@ -233,8 +279,12 @@ fn spawn_postgres_refresh_task(
 ) -> JoinHandle<Result<(), ExplorerConfigError>> {
     tokio::spawn(async move {
         loop {
+            let deadline = slot_state.lock().await.serving_deadline();
+            let wait = deadline.map_or(interval, |deadline| {
+                interval.min(deadline.saturating_duration_since(Instant::now()))
+            });
             if stopping
-                .run_until_cancelled(tokio::time::sleep(interval))
+                .run_until_cancelled(tokio::time::sleep(wait))
                 .await
                 .is_none()
             {
@@ -254,18 +304,35 @@ async fn refresh_slot_once(
     slot_state: &Arc<Mutex<PostgresSlotState>>,
     composed_readiness: &ComposedReadiness,
 ) -> Result<(), PostgresStoreError> {
-    let outcome = {
-        let mut state = slot_state.lock().await;
-        match read_or_open_snapshot(&mut state).await {
-            Ok((snapshot, _fence)) => {
-                publish_snapshot_into_slot(slot, &mut state, composed_readiness, snapshot);
-                Ok(())
-            }
-            Err(error) => Err(error),
+    let mut state = slot_state.lock().await;
+    let snapshot = if let Some(deadline) = state.serving_deadline() {
+        if deadline <= Instant::now() {
+            state.withdraw(slot, composed_readiness);
+            read_or_open_snapshot(&mut state).await
+        } else if let Ok(snapshot) =
+            tokio::time::timeout_at(deadline, read_or_open_snapshot(&mut state)).await
+        {
+            snapshot
+        } else {
+            state.withdraw(slot, composed_readiness);
+            return Ok(());
         }
+    } else {
+        read_or_open_snapshot(&mut state).await
     };
-    match outcome {
-        Ok(()) => Ok(()),
+    let outcome = match snapshot {
+        Ok((snapshot, fence)) => {
+            if let Some(cause) = state.admit_writer_lease(
+                slot,
+                composed_readiness,
+                fence.lease_active,
+                Instant::now(),
+            ) {
+                publish_snapshot_into_slot(slot, &mut state, composed_readiness, snapshot);
+                composed_readiness.publish_input(ReadinessInput::CanonicalCatchup, cause);
+            }
+            Ok(())
+        }
         Err(error @ PostgresStoreError::StoreNotReady { .. }) => {
             composed_readiness.publish_input(
                 ReadinessInput::CanonicalCatchup,
@@ -296,7 +363,9 @@ async fn refresh_slot_once(
             );
             Err(error)
         }
-    }
+    };
+    drop(state);
+    outcome
 }
 
 async fn read_or_open_snapshot(
@@ -328,7 +397,6 @@ fn publish_snapshot_into_slot(
             .runtime_readiness()
             .set_served_chain_epoch(&epoch);
     }
-    composed_readiness.publish_input(ReadinessInput::CanonicalCatchup, ReadinessCause::Ready);
 }
 
 fn log_postgres_explorer_started(explorer_config: &ExplorerConfig) {
@@ -340,4 +408,87 @@ fn log_postgres_explorer_started(explorer_config: &ExplorerConfig) {
         listen_addr = %explorer_config.listen_addr,
         "explorer query gRPC server started against PostgreSQL + segment store"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn postgres_explorer_withdraws_after_writer_lease_staleness_ceiling()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let segment_dir = tempfile::tempdir()?;
+        let mut state = PostgresSlotState {
+            config: PostgresReaderConfig::new(
+                zinder_postgres::PostgresPoolConfig::new(
+                    String::from("postgresql://127.0.0.1:1").into(),
+                    "explorer_lease_test",
+                ),
+                Arc::new(zinder_segment_store::FsSegmentBlobStore::open(
+                    segment_dir.path(),
+                )?),
+                zinder_core::Network::ZcashRegtest,
+            ),
+            reader: None,
+            last_epoch_key: None,
+            last_active_lease_at: None,
+            staleness_ceiling: Duration::from_secs(30),
+        };
+        let slot: SharedCanonicalReaderSlot = Arc::new(ArcSwapOption::empty());
+        let readiness = Readiness::new(ReadinessState::ready(None));
+        let composed =
+            ComposedReadiness::new(readiness.clone(), &[ReadinessInput::CanonicalCatchup]);
+        composed.publish_admission(ReadinessState::ready(None));
+        let start = Instant::now();
+
+        assert!(
+            state
+                .admit_writer_lease(&slot, &composed, false, start)
+                .is_none()
+        );
+        assert_eq!(
+            readiness.report().cause,
+            ReadinessCause::WriterStatusUnavailable
+        );
+        assert_eq!(
+            state.admit_writer_lease(&slot, &composed, true, start),
+            Some(ReadinessCause::Ready)
+        );
+        composed.publish_input(ReadinessInput::CanonicalCatchup, ReadinessCause::Ready);
+        state.last_epoch_key = Some((ChainEpochId::new(1), BlockHash::from_bytes([1; 32])));
+        assert_eq!(
+            state.serving_deadline(),
+            Some(start + Duration::from_secs(30))
+        );
+        assert!(
+            state
+                .admit_writer_lease(&slot, &composed, false, start + Duration::from_secs(29),)
+                .is_some()
+        );
+        assert!(readiness.report().is_ready);
+
+        for elapsed in [30, 90] {
+            assert!(
+                state
+                    .admit_writer_lease(
+                        &slot,
+                        &composed,
+                        false,
+                        start + Duration::from_secs(elapsed),
+                    )
+                    .is_none()
+            );
+            assert_eq!(
+                readiness.report().cause,
+                ReadinessCause::WriterStatusUnavailable
+            );
+            assert!(!readiness.report().is_ready);
+        }
+        assert!(state.last_epoch_key.is_none());
+        assert_eq!(
+            state.admit_writer_lease(&slot, &composed, true, start + Duration::from_secs(91),),
+            Some(ReadinessCause::Ready)
+        );
+        Ok(())
+    }
 }
