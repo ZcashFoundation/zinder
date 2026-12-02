@@ -2,7 +2,6 @@
 
 use std::{
     fs::File,
-    io,
     ops::Deref,
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
@@ -11,30 +10,31 @@ use std::{
 use sha2::{Digest, Sha256};
 use zinder_core::{BlockHash, BlockHeight, BlockHeightRange, BlockId};
 use zinder_proto::compat::lightwalletd::{EncodedBlock, EncodedBlockBatcher};
-use zinder_segments::{
-    IndexPageIntegrity,
-    shielded::{
-        ExpectedShieldedBlock,
-        format::{
-            FRAME_PREFIX_LEN, HEADER_LEN, ROW_INDEX_ENTRY_LEN, STAGING_CHUNK, TRAILER_LEN,
-            decode_frame_prefix, read_hash32, read_u32_be,
-        },
-        index::{ShieldedBlocksAccumulator, verify_index_digest},
-        validate_shielded_block_wire,
+use zinder_segments::shielded::{
+    ExpectedShieldedBlock,
+    format::{
+        FRAME_PREFIX_LEN, HEADER_LEN, ROW_INDEX_ENTRY_LEN, TRAILER_LEN, decode_frame_prefix,
+        read_hash32, read_u32_be,
     },
+    index::{ShieldedBlocksAccumulator, verify_index_digest},
+    validate_shielded_block_wire,
 };
 
 use crate::{
     HeightOrder,
+    canonical_store::settled_segments::file_container::{
+        AdmittedSegmentContainer, BufferedSourceSpan, SegmentContainerOpenFlags,
+        index_page_integrity, open_and_admit_file, open_and_admit_path, open_and_admit_source,
+        read_range_or_latch, verify_opened_full_payload, verify_whole_segment_sha256,
+    },
     positional_source::{ByteRange, PositionalByteSource, ScanDropBehind, SegmentSource},
-    segment_verity,
 };
 
 use super::{
     BoundedShieldedRangePlan, SettledShieldedSegmentError, ShieldedBatchReadRequest,
     ShieldedBoundedBatchReadRequest, ShieldedFetchedSlab, ShieldedIndexSlice,
     ShieldedPlanExecution, ShieldedProjectionSelection, ShieldedRangeByteBudget, ShieldedRangePlan,
-    ShieldedReadScratch, ShieldedReadStep, ShieldedSegmentHeader, ShieldedSegmentIdentity,
+    ShieldedReadScratch, ShieldedReadStep, ShieldedSegmentContainer, ShieldedSegmentIdentity,
     ShieldedSlabDecodeRequest, VerifiedShieldedIndexSlice,
 };
 
@@ -79,17 +79,12 @@ impl SettledShieldedSegmentIndex {
         total_len: u64,
         kernel_verified: bool,
     ) -> Result<Self, SettledShieldedSegmentError> {
-        let integrity = if kernel_verified {
-            IndexPageIntegrity::ExternallyAuthenticated
-        } else {
-            IndexPageIntegrity::PortablePageDigests
-        };
         let inner = zinder_segments::SettledShieldedSegmentIndex::decode_index_with_integrity(
             header_bytes,
             index_and_trailer,
             &expected.as_portable(),
             total_len,
-            integrity,
+            index_page_integrity(kernel_verified),
         )?;
         Ok(Self {
             inner,
@@ -263,8 +258,12 @@ impl SettledShieldedSegmentReader<File> {
         expected: &ShieldedSegmentIdentity,
         options: SettledShieldedSegmentOpenOptions,
     ) -> Result<Self, SettledShieldedSegmentError> {
-        let file = segment_verity::open_regular_file(path, "shielded segment")?;
-        Self::open_file(file, expected, options)
+        let admitted = open_and_admit_path::<ShieldedSegmentContainer>(
+            path,
+            expected,
+            container_open_flags(options),
+        )?;
+        Self::from_admitted(admitted, expected, options)
     }
 
     /// Authenticates an already-opened regular `ZSHRNG02` segment file against `expected`.
@@ -287,29 +286,13 @@ impl SettledShieldedSegmentReader<File> {
         options: SettledShieldedSegmentOpenOptions,
         constrained: bool,
     ) -> Result<Self, SettledShieldedSegmentError> {
-        let metadata = file.metadata()?;
-        if !metadata.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "expected a regular settled shielded segment file",
-            )
-            .into());
-        }
-        let measured_verity = segment_verity::measure(&file)?;
-        let kernel_verified = segment_verity::check_pinned_verity(
-            expected.fs_verity_sha256,
-            measured_verity,
-            "shielded segment",
-        )?;
-        if options.require_fs_verity && !kernel_verified {
-            return Err(SettledShieldedSegmentError::FsVerityRequired);
-        }
-        Self::admit_with_verity(
-            SegmentSource::file(file, "shielded", constrained),
+        let admitted = open_and_admit_file::<ShieldedSegmentContainer>(
+            file,
             expected,
-            options,
-            kernel_verified,
-        )
+            container_open_flags(options),
+            constrained,
+        )?;
+        Self::from_admitted(admitted, expected, options)
     }
 }
 
@@ -326,28 +309,30 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
         expected: &ShieldedSegmentIdentity,
         options: SettledShieldedSegmentOpenOptions,
     ) -> Result<Self, SettledShieldedSegmentError> {
-        if options.require_fs_verity {
-            return Err(SettledShieldedSegmentError::FsVerityRequired);
-        }
-        Self::admit_with_verity(SegmentSource::unmeasured(source), expected, options, false)
+        let admitted = open_and_admit_source::<ShieldedSegmentContainer, S>(
+            source,
+            expected,
+            container_open_flags(options),
+        )?;
+        Self::from_admitted(admitted, expected, options)
     }
 
     pub(crate) fn index_heap_bytes(&self) -> usize {
         self.index.heap_metadata_bytes()
     }
 
-    fn admit_with_verity(
-        source: SegmentSource<S>,
+    fn from_admitted(
+        admitted: AdmittedSegmentContainer<S>,
         expected: &ShieldedSegmentIdentity,
         options: SettledShieldedSegmentOpenOptions,
-        kernel_verified: bool,
     ) -> Result<Self, SettledShieldedSegmentError> {
-        let total_len = source.total_len()?;
-        let mut header_bytes = [0_u8; HEADER_LEN];
-        source.read_exact_at(0, &mut header_bytes)?;
-        let header = ShieldedSegmentHeader::decode(&header_bytes, expected, total_len)?;
-        let index_range = header.index_and_trailer_range()?;
-        let index_and_trailer = source.read_vec_at(index_range.offset, index_range.len)?;
+        let AdmittedSegmentContainer {
+            source,
+            header_bytes,
+            index_and_trailer,
+            total_len,
+            kernel_verified,
+        } = admitted;
         let index = SettledShieldedSegmentIndex::decode_index(
             &header_bytes,
             &index_and_trailer,
@@ -370,15 +355,10 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
     ///
     /// Returns [`SettledShieldedSegmentError`] on I/O failure or any body/wire mismatch.
     pub fn verify_full_payload(&self) -> Result<(), SettledShieldedSegmentError> {
-        let mut header_bytes = [0_u8; HEADER_LEN];
-        self.source.read_exact_at(0, &mut header_bytes)?;
-        let total_len = self.source.total_len()?;
-        let expected_id = self.index.identity();
-        let header = ShieldedSegmentHeader::decode(&header_bytes, &expected_id, total_len)?;
-        let index_range = header.index_and_trailer_range()?;
-        let index_and_trailer = self
-            .source
-            .read_vec_at(index_range.offset, index_range.len)?;
+        let (header_bytes, index_and_trailer) = verify_opened_full_payload::<
+            ShieldedSegmentContainer,
+            S,
+        >(&self.source, &self.index.identity())?;
         self.verify_full_payload_with_raw(&header_bytes, &index_and_trailer)
     }
 
@@ -416,13 +396,12 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
             self.one_pass_drop_behind(),
         )?;
         whole_digest.update(raw_index);
-        let computed: [u8; 32] = whole_digest.finalize().into();
-        if computed != trailer || computed != expected_id.sha256 {
-            return Err(SettledShieldedSegmentError::PayloadIntegrity(
-                "portable shielded segment length or SHA-256 mismatch".to_owned(),
-            ));
-        }
-        Ok(())
+        verify_whole_segment_sha256(
+            whole_digest,
+            trailer,
+            &expected_id.sha256,
+            "portable shielded segment length or SHA-256 mismatch",
+        )
     }
 
     /// Returns a reference to the compact in-memory index and sans-I/O planner.
@@ -510,10 +489,11 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
         let byte_len = row_count.checked_mul(ROW_INDEX_ENTRY_LEN).ok_or_else(|| {
             SettledShieldedSegmentError::InvalidFormat("shielded index size overflow".to_owned())
         })?;
-        let raw_index = self
-            .source
-            .read_vec_at(self.index.index_offset(), byte_len)
-            .inspect_err(|_| self.index.mark_all_rows_invalid())?;
+        let raw_index = read_range_or_latch(
+            &self.source,
+            ByteRange::new(self.index.index_offset(), byte_len),
+            || self.index.mark_all_rows_invalid(),
+        )?;
         let verified = self
             .index
             .authenticate_index_slice(ShieldedIndexSlice::new(
@@ -794,11 +774,9 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
         }
         let needed_range = plan.needed_index_byte_range();
         let fetched_index = match needed_range {
-            Some(byte_range) => Some(
-                self.source
-                    .read_vec_at(byte_range.offset, byte_range.len)
-                    .inspect_err(|_| self.index.mark_plan_invalid(plan))?,
-            ),
+            Some(byte_range) => Some(read_range_or_latch(&self.source, byte_range, || {
+                self.index.mark_plan_invalid(plan);
+            })?),
             None => None,
         };
         let verified_index = match (needed_range, fetched_index.as_deref()) {
@@ -817,11 +795,9 @@ impl<S: PositionalByteSource> SettledShieldedSegmentReader<S> {
                 return Err(SettledShieldedSegmentError::Cancelled);
             }
             let slab_bytes = match step.slab_byte_range() {
-                Some(byte_range) => Some(
-                    self.source
-                        .read_vec_at(byte_range.offset, byte_range.len)
-                        .inspect_err(|_| self.index.mark_step_invalid(step))?,
-                ),
+                Some(byte_range) => Some(read_range_or_latch(&self.source, byte_range, || {
+                    self.index.mark_step_invalid(step);
+                })?),
                 None => None,
             };
             on_step(step, verified_index, slab_bytes)?;
@@ -845,7 +821,7 @@ fn verify_all_slab_frames<S: PositionalByteSource>(
         let entry_start = idx * ROW_INDEX_ENTRY_LEN;
         let entry_raw = &raw_index[entry_start..entry_start + ROW_INDEX_ENTRY_LEN];
         let mut prefix = [0_u8; FRAME_PREFIX_LEN];
-        reader.read_exact(&mut prefix)?;
+        reader.read_exact::<SettledShieldedSegmentError>(&mut prefix)?;
         whole_digest.update(prefix);
         let payload_len = decode_frame_prefix(&prefix)?;
         let (rel_offset, expected_frame_len) = index.row_frame_span(idx)?;
@@ -857,7 +833,7 @@ fn verify_all_slab_frames<S: PositionalByteSource>(
             ));
         }
         payload_buf.resize(payload_len, 0);
-        reader.read_exact(&mut payload_buf)?;
+        reader.read_exact::<SettledShieldedSegmentError>(&mut payload_buf)?;
         whole_digest.update(&payload_buf);
         let payload_sha: [u8; 32] = Sha256::digest(&payload_buf).into();
         let expected_sha = read_hash32(&entry_raw[32..64])?;
@@ -893,7 +869,7 @@ fn verify_all_slab_frames<S: PositionalByteSource>(
         }
         prev_hash_wire = block_hash_wire;
     }
-    if reader.remaining != 0 {
+    if reader.unfetched_len() != 0 {
         return Err(SettledShieldedSegmentError::InvalidFormat(
             "streamed slab bytes do not fill header slab length".to_owned(),
         ));
@@ -901,54 +877,10 @@ fn verify_all_slab_frames<S: PositionalByteSource>(
     Ok(())
 }
 
-struct BufferedSourceSpan<'a, S> {
-    source: &'a S,
-    cursor_offset: u64,
-    remaining: u64,
-    buffer: Vec<u8>,
-    pos: usize,
-    filled: usize,
-}
-
-impl<'a, S: PositionalByteSource> BufferedSourceSpan<'a, S> {
-    fn new(source: &'a S, offset: u64, len: u64) -> Self {
-        Self {
-            source,
-            cursor_offset: offset,
-            remaining: len,
-            buffer: Vec::new(),
-            pos: 0,
-            filled: 0,
-        }
-    }
-
-    fn read_exact(&mut self, mut dst: &mut [u8]) -> Result<(), SettledShieldedSegmentError> {
-        while !dst.is_empty() {
-            if self.pos == self.filled {
-                if self.remaining == 0 {
-                    return Err(SettledShieldedSegmentError::Io(
-                        io::ErrorKind::UnexpectedEof.into(),
-                    ));
-                }
-                let next_len =
-                    usize::try_from(self.remaining.min(STAGING_CHUNK as u64)).map_err(|_| {
-                        SettledShieldedSegmentError::InvalidFormat(
-                            "staging chunk size overflow".to_owned(),
-                        )
-                    })?;
-                self.buffer.resize(next_len, 0);
-                self.source
-                    .read_exact_at(self.cursor_offset, &mut self.buffer)?;
-                self.cursor_offset += next_len as u64;
-                self.remaining -= next_len as u64;
-                self.pos = 0;
-                self.filled = next_len;
-            }
-            let take = dst.len().min(self.filled - self.pos);
-            dst[..take].copy_from_slice(&self.buffer[self.pos..self.pos + take]);
-            self.pos += take;
-            dst = &mut dst[take..];
-        }
-        Ok(())
+const fn container_open_flags(
+    options: SettledShieldedSegmentOpenOptions,
+) -> SegmentContainerOpenFlags {
+    SegmentContainerOpenFlags {
+        require_fs_verity: options.require_fs_verity,
     }
 }

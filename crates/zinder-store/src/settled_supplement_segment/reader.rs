@@ -4,7 +4,6 @@ use std::{
     cell::RefCell,
     collections::VecDeque,
     fs::File,
-    io,
     ops::Deref,
     path::Path,
     sync::{
@@ -19,30 +18,30 @@ use zinder_core::{BlockHash, BlockHeaderArtifact, BlockHeight, CompactBlockArtif
 use zinder_proto::compat::lightwalletd::EncodedBlock;
 #[cfg(test)]
 use zinder_segments::supplement::SUPPLEMENT_VALIDATION_UNVALIDATED;
-use zinder_segments::{
-    IndexPageIntegrity,
-    supplement::{
-        SUPPLEMENT_CHUNK_INDEX_ENTRY_LEN, SUPPLEMENT_HEADER_LEN, SUPPLEMENT_ROW_INDEX_ENTRY_LEN,
-        SUPPLEMENT_STAGING_CHUNK, SUPPLEMENT_TRAILER_LEN, SpliceChunkRowsParams, SpliceScratch,
-        block_hash_wire_to_domain, index::verify_header_identity,
-        index::verify_reconstructed_identity, reconstruct_compact_block_artifact,
-        splice_chunk_rows_ordered, verify_index_digest,
-    },
+use zinder_segments::supplement::{
+    SUPPLEMENT_CHUNK_INDEX_ENTRY_LEN, SUPPLEMENT_HEADER_LEN, SUPPLEMENT_ROW_INDEX_ENTRY_LEN,
+    SUPPLEMENT_STAGING_CHUNK, SUPPLEMENT_TRAILER_LEN, SpliceChunkRowsParams, SpliceScratch,
+    block_hash_wire_to_domain, index::verify_header_identity, index::verify_reconstructed_identity,
+    reconstruct_compact_block_artifact, splice_chunk_rows_ordered, verify_index_digest,
 };
 use zstd::bulk::Decompressor;
 
 use crate::{
     HeightOrder,
+    canonical_store::settled_segments::file_container::{
+        AdmittedSegmentContainer, SegmentContainerOpenFlags, hash_source_span_into,
+        index_page_integrity, open_and_admit_file, open_and_admit_path, open_and_admit_source,
+        read_range_or_latch, verify_opened_full_payload, verify_whole_segment_sha256,
+    },
     positional_source::{ByteRange, PositionalByteSource, ScanDropBehind, SegmentSource},
-    segment_verity,
 };
 
 use super::{
     BlockSupplementRecord, CanonicalBlockSupplement, CompactBlockSpliceSelection,
     CompactTransparentSupplementTx, SettledSupplementSegmentError, SupplementChunkReadStep,
     SupplementCompressionCodec, SupplementRangePlan, SupplementRowIndexSlice,
-    SupplementSegmentHeader, SupplementSegmentIdentity, SupplementSpliceChunkStep,
-    SupplementSplicePlan, VerifiedSupplementRowIndexSlice,
+    SupplementSegmentContainer, SupplementSegmentHeader, SupplementSegmentIdentity,
+    SupplementSpliceChunkStep, SupplementSplicePlan, VerifiedSupplementRowIndexSlice,
 };
 
 /// Options governing admission when opening a `ZSTSUP01` segment.
@@ -86,17 +85,12 @@ impl SettledSupplementSegmentIndex {
         total_len: u64,
         kernel_verified: bool,
     ) -> Result<Self, SettledSupplementSegmentError> {
-        let integrity = if kernel_verified {
-            IndexPageIntegrity::ExternallyAuthenticated
-        } else {
-            IndexPageIntegrity::PortablePageDigests
-        };
         let inner = zinder_segments::SettledSupplementSegmentIndex::decode_index_with_integrity(
             header_bytes,
             indexes_and_trailer,
             &expected.as_portable(),
             total_len,
-            integrity,
+            index_page_integrity(kernel_verified),
         )?;
         Ok(Self {
             inner,
@@ -293,8 +287,12 @@ impl SettledSupplementSegmentReader<File> {
         expected: &SupplementSegmentIdentity,
         options: SettledSupplementSegmentOpenOptions,
     ) -> Result<Self, SettledSupplementSegmentError> {
-        let file = segment_verity::open_regular_file(path.as_ref(), "supplement segment")?;
-        Self::open_file(file, expected, options)
+        let admitted = open_and_admit_path::<SupplementSegmentContainer>(
+            path.as_ref(),
+            expected,
+            container_open_flags(options),
+        )?;
+        Self::from_admitted(admitted, expected, options)
     }
 
     /// Admits and binds one already-opened regular `ZSTSUP01` segment file against `expected`.
@@ -317,28 +315,13 @@ impl SettledSupplementSegmentReader<File> {
         options: SettledSupplementSegmentOpenOptions,
         constrained: bool,
     ) -> Result<Self, SettledSupplementSegmentError> {
-        let metadata = file.metadata()?;
-        if !metadata.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "expected a regular settled supplement segment file",
-            )
-            .into());
-        }
-        let verity_verified = segment_verity::check_pinned_verity(
-            expected.fs_verity_sha256,
-            segment_verity::measure(&file)?,
-            "supplement segment",
-        )?;
-        if options.require_fs_verity && !verity_verified {
-            return Err(SettledSupplementSegmentError::FsVerityRequired);
-        }
-        Self::admit_with_verity(
-            SegmentSource::file(file, "supplement", constrained),
+        let admitted = open_and_admit_file::<SupplementSegmentContainer>(
+            file,
             expected,
-            options,
-            verity_verified,
-        )
+            container_open_flags(options),
+            constrained,
+        )?;
+        Self::from_admitted(admitted, expected, options)
     }
 }
 
@@ -355,37 +338,30 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
         expected: &SupplementSegmentIdentity,
         options: SettledSupplementSegmentOpenOptions,
     ) -> Result<Self, SettledSupplementSegmentError> {
-        if options.require_fs_verity {
-            return Err(SettledSupplementSegmentError::FsVerityRequired);
-        }
-        Self::admit_with_verity(SegmentSource::unmeasured(source), expected, options, false)
+        let admitted = open_and_admit_source::<SupplementSegmentContainer, S>(
+            source,
+            expected,
+            container_open_flags(options),
+        )?;
+        Self::from_admitted(admitted, expected, options)
     }
 
     pub(crate) fn index_heap_bytes(&self) -> usize {
         self.index.heap_metadata_bytes()
     }
 
-    fn admit_with_verity(
-        source: SegmentSource<S>,
+    fn from_admitted(
+        admitted: AdmittedSegmentContainer<S>,
         expected: &SupplementSegmentIdentity,
         options: SettledSupplementSegmentOpenOptions,
-        kernel_verified: bool,
     ) -> Result<Self, SettledSupplementSegmentError> {
-        let total_len = source.total_len()?;
-        let min_len =
-            u64::try_from(SUPPLEMENT_HEADER_LEN + SUPPLEMENT_TRAILER_LEN).map_err(|_| {
-                SettledSupplementSegmentError::InvalidFormat("header size overflow".to_owned())
-            })?;
-        if total_len < min_len {
-            return Err(SettledSupplementSegmentError::InvalidFormat(
-                "supplement segment file truncated before header/trailer".to_owned(),
-            ));
-        }
-        let mut header_bytes = [0_u8; SUPPLEMENT_HEADER_LEN];
-        source.read_exact_at(0, &mut header_bytes)?;
-        let header = SupplementSegmentHeader::decode(&header_bytes, expected, total_len)?;
-        let idx_range = header.indexes_and_trailer_range()?;
-        let indexes_and_trailer = source.read_vec_at(idx_range.offset, idx_range.len)?;
+        let AdmittedSegmentContainer {
+            source,
+            header_bytes,
+            index_and_trailer: indexes_and_trailer,
+            total_len,
+            kernel_verified,
+        } = admitted;
         let index = SettledSupplementSegmentIndex::decode_index(
             &header_bytes,
             &indexes_and_trailer,
@@ -413,13 +389,10 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
     /// Returns [`SettledSupplementSegmentError`] on I/O failure or any body/index
     /// digest mismatch, latching sticky `VALIDATION_INVALID` on affected chunks.
     pub fn verify_full_payload(&self) -> Result<(), SettledSupplementSegmentError> {
-        let total_len = self.source.total_len()?;
-        let mut header_bytes = [0_u8; SUPPLEMENT_HEADER_LEN];
-        self.source.read_exact_at(0, &mut header_bytes)?;
-        let header =
-            SupplementSegmentHeader::decode(&header_bytes, self.index.identity(), total_len)?;
-        let idx_range = header.indexes_and_trailer_range()?;
-        let indexes_and_trailer = self.source.read_vec_at(idx_range.offset, idx_range.len)?;
+        let (header_bytes, indexes_and_trailer) = verify_opened_full_payload::<
+            SupplementSegmentContainer,
+            S,
+        >(&self.source, self.index.identity())?;
         self.verify_full_payload_with_raw(&header_bytes, &indexes_and_trailer)
     }
 
@@ -465,13 +438,12 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
         )?;
         body_hasher.update(raw_chunks);
         body_hasher.update(raw_rows);
-        let computed: [u8; 32] = body_hasher.finalize().into();
-        if computed != trailer || computed != expected_id.sha256 {
-            return Err(SettledSupplementSegmentError::PayloadIntegrity(
-                "supplement segment SHA-256 trailer or pinned digest mismatch".to_owned(),
-            ));
-        }
-        Ok(())
+        verify_whole_segment_sha256(
+            body_hasher,
+            trailer,
+            &expected_id.sha256,
+            "supplement segment SHA-256 trailer or pinned digest mismatch",
+        )
     }
 
     /// Returns a reference to the compact in-memory index and sans-I/O planner.
@@ -538,12 +510,9 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
     ) -> Result<BlockHash, SettledSupplementSegmentError> {
         let row_idx = self.index.row_index_for(height)?;
         let byte_range = self.index.block_hash_byte_range(height)?;
-        let bytes = self
-            .source
-            .read_vec_at(byte_range.offset, byte_range.len)
-            .inspect_err(|_| {
-                self.index.mark_row_range_invalid(row_idx..row_idx + 1);
-            })?;
+        let bytes = read_range_or_latch(&self.source, byte_range, || {
+            self.index.mark_row_range_invalid(row_idx..row_idx + 1);
+        })?;
         self.index.decode_block_hash_from_slice(
             height,
             SupplementRowIndexSlice::new(byte_range.offset, &bytes),
@@ -566,12 +535,11 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
                     "supplement row index size overflow".to_owned(),
                 )
             })?;
-        let raw_rows = self
-            .source
-            .read_vec_at(self.index.header().row_index_offset(), byte_len)
-            .inspect_err(|_| {
-                self.index.mark_row_range_invalid(0..row_count);
-            })?;
+        let raw_rows = read_range_or_latch(
+            &self.source,
+            ByteRange::new(self.index.header().row_index_offset(), byte_len),
+            || self.index.mark_row_range_invalid(0..row_count),
+        )?;
         let verified = self
             .index
             .authenticate_row_index_slice(SupplementRowIndexSlice::new(
@@ -697,12 +665,9 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
     ) -> Result<Vec<BlockSupplementRecord>, SettledSupplementSegmentError> {
         let plan = self.index.plan_block_range(start_height, end_height)?;
         let row_range = plan.row_index_range();
-        let raw_row_index = self
-            .source
-            .read_vec_at(row_range.offset, row_range.len)
-            .inspect_err(|_| {
-                mark_row_and_chunk_range_invalid(&self.index, plan.first_row(), plan.last_row());
-            })?;
+        let raw_row_index = read_range_or_latch(&self.source, row_range, || {
+            mark_row_and_chunk_range_invalid(&self.index, plan.first_row(), plan.last_row());
+        })?;
         let verified_rows =
             self.index
                 .authenticate_row_index_slice(SupplementRowIndexSlice::new(
@@ -740,10 +705,9 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
                 .map_err(Into::into);
         }
         let range = step.compressed_range();
-        let compressed = self
-            .source
-            .read_vec_at(range.offset, range.len)
-            .inspect_err(|_| self.index.mark_chunk_invalid(chunk_idx))?;
+        let compressed = read_range_or_latch(&self.source, range, || {
+            self.index.mark_chunk_invalid(chunk_idx);
+        })?;
         let uncompressed_len = self.index.verify_compressed_chunk(chunk_idx, &compressed)?;
         #[allow(
             clippy::wildcard_enum_match_arm,
@@ -816,13 +780,10 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
     {
         let plan = self.index.plan_block_range(start_height, end_height)?;
         let row_range = plan.row_index_range();
-        let raw_row_index = self
-            .source
-            .read_vec_at(row_range.offset, row_range.len)
-            .inspect_err(|_| {
-                mark_row_and_chunk_range_invalid(&self.index, plan.first_row(), plan.last_row());
-            })
-            .map_err(SettledSupplementSegmentError::Io)?;
+        let raw_row_index = read_range_or_latch(&self.source, row_range, || {
+            mark_row_and_chunk_range_invalid(&self.index, plan.first_row(), plan.last_row());
+        })
+        .map_err(SettledSupplementSegmentError::Io)?;
         let verified_rows =
             self.index
                 .authenticate_row_index_slice(SupplementRowIndexSlice::new(
@@ -973,12 +934,9 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
             self.index
                 .plan_splice_range(request.start_height, end_height, request.selection)?;
         let row_range = plan.row_index_range();
-        let raw_row_index = self
-            .source
-            .read_vec_at(row_range.offset, row_range.len)
-            .inspect_err(|_| {
-                mark_row_and_chunk_range_invalid(&self.index, plan.first_row(), plan.last_row());
-            })?;
+        let raw_row_index = read_range_or_latch(&self.source, row_range, || {
+            mark_row_and_chunk_range_invalid(&self.index, plan.first_row(), plan.last_row());
+        })?;
         let verified_rows =
             self.index
                 .authenticate_row_index_slice(SupplementRowIndexSlice::new(
@@ -1101,12 +1059,9 @@ impl<S: PositionalByteSource> SettledSupplementSegmentReader<S> {
         let end_height = self.end_height_for_count(start_height, shielded_payloads.len())?;
         let plan = self.index.plan_block_range(start_height, end_height)?;
         let row_range = plan.row_index_range();
-        let raw_row_index = self
-            .source
-            .read_vec_at(row_range.offset, row_range.len)
-            .inspect_err(|_| {
-                mark_row_and_chunk_range_invalid(&self.index, plan.first_row(), plan.last_row());
-            })?;
+        let raw_row_index = read_range_or_latch(&self.source, row_range, || {
+            mark_row_and_chunk_range_invalid(&self.index, plan.first_row(), plan.last_row());
+        })?;
         let verified_rows =
             self.index
                 .authenticate_row_index_slice(SupplementRowIndexSlice::new(
@@ -1247,7 +1202,7 @@ fn verify_all_compressed_chunks<S: PositionalByteSource>(
                 )
             })?;
         let mut chunk_hasher = Sha256::new();
-        hash_source_span_into(
+        hash_source_span_into::<_, SettledSupplementSegmentError>(
             source,
             abs_offset,
             u64::from(chunk.compressed_len),
@@ -1270,25 +1225,12 @@ fn verify_all_compressed_chunks<S: PositionalByteSource>(
     Ok(())
 }
 
-fn hash_source_span_into<S: PositionalByteSource>(
-    source: &S,
-    mut offset: u64,
-    mut remaining: u64,
-    scratch: &mut [u8],
-    hashers: &mut [&mut Sha256],
-) -> Result<(), SettledSupplementSegmentError> {
-    while remaining > 0 {
-        let wanted = usize::try_from(remaining.min(scratch.len() as u64)).map_err(|_| {
-            SettledSupplementSegmentError::InvalidFormat("staging span exceeds usize".to_owned())
-        })?;
-        source.read_exact_at(offset, &mut scratch[..wanted])?;
-        for hasher in hashers.iter_mut() {
-            hasher.update(&scratch[..wanted]);
-        }
-        offset += wanted as u64;
-        remaining -= wanted as u64;
+const fn container_open_flags(
+    options: SettledSupplementSegmentOpenOptions,
+) -> SegmentContainerOpenFlags {
+    SegmentContainerOpenFlags {
+        require_fs_verity: options.require_fs_verity,
     }
-    Ok(())
 }
 
 #[cfg(test)]

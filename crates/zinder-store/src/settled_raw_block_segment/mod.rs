@@ -15,6 +15,14 @@ use std::{io, ops::Deref, path::Path};
 use thiserror::Error;
 use zinder_core::{BlockHeight, BlockId, Network};
 
+use crate::{
+    canonical_store::settled_segments::{
+        file_container::{SegmentContainerError, SegmentContainerIdentity, SegmentContainerSpec},
+        layout::SettledSegmentKind,
+    },
+    positional_source::ByteRange,
+};
+
 #[cfg(test)]
 pub(crate) use zinder_segments::raw_block::format::{self, RawBlockSegmentHeaderFields};
 pub(crate) use zinder_segments::raw_block::{
@@ -264,8 +272,79 @@ impl RawBlockSegmentIdentity {
     }
 }
 
-pub(super) fn parent_directory(path: &Path) -> &Path {
-    path.parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
+impl SegmentContainerError for SettledRawBlockSegmentError {
+    fn invalid_format(reason: String) -> Self {
+        Self::InvalidFormat(reason)
+    }
+
+    fn payload_integrity(reason: String) -> Self {
+        Self::PayloadIntegrity(reason)
+    }
+
+    fn fs_verity_required() -> Self {
+        Self::FsVerityRequired
+    }
+}
+
+impl SegmentContainerIdentity for RawBlockSegmentIdentity {
+    fn sha256(&self) -> [u8; 32] {
+        self.sha256
+    }
+
+    fn fs_verity_sha256(&self) -> Option<[u8; 32]> {
+        self.fs_verity_sha256
+    }
+
+    fn sealed(self, sha256: [u8; 32], index_sha256: [u8; 32], fs_verity_sha256: [u8; 32]) -> Self {
+        Self {
+            sha256,
+            index_sha256,
+            fs_verity_sha256: Some(fs_verity_sha256),
+            ..self
+        }
+    }
+}
+
+/// Host file container binding for `ZSBLKB01` segments.
+pub(crate) struct RawBlockSegmentContainer;
+
+impl SegmentContainerSpec for RawBlockSegmentContainer {
+    const KIND: SettledSegmentKind = SettledSegmentKind::RawBlock;
+    const PRECHECK_TRAILER_ON_ADMIT: bool = true;
+
+    type Identity = RawBlockSegmentIdentity;
+    type Error = SettledRawBlockSegmentError;
+    type Header = RawBlockSegmentHeader;
+
+    fn decode_header(
+        bytes: &[u8; RAW_HEADER_LEN],
+        expected: &RawBlockSegmentIdentity,
+        total_len: u64,
+    ) -> Result<RawBlockSegmentHeader, SettledRawBlockSegmentError> {
+        RawBlockSegmentHeader::decode(bytes, expected, total_len)
+    }
+
+    fn index_and_trailer_range(
+        header: &RawBlockSegmentHeader,
+    ) -> Result<ByteRange, SettledRawBlockSegmentError> {
+        header.index_and_trailer_range().map_err(Into::into)
+    }
+
+    fn trailer_range(
+        header: &RawBlockSegmentHeader,
+    ) -> Result<ByteRange, SettledRawBlockSegmentError> {
+        header.trailer_range().map_err(Into::into)
+    }
+
+    fn admit_existing(
+        target: &Path,
+        identity: &RawBlockSegmentIdentity,
+    ) -> Result<(), SettledRawBlockSegmentError> {
+        SettledRawBlockSegmentReader::open(
+            target,
+            identity,
+            SettledRawBlockSegmentOpenOptions::default(),
+        )
+        .map(drop)
+    }
 }

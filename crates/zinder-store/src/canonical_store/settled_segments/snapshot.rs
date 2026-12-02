@@ -32,6 +32,7 @@ use crate::{
 use super::{
     EntryKind, SettledSegmentsError, VerifiedDir,
     cache::SettledSegmentReaderCache,
+    file_container::staged_file_dev_ino,
     layout::{
         CanonicalSegmentsManifest, SEGMENTS_DIR_NAME, SEGMENTS_STAGING_DIR_NAME,
         SettledSegmentIndexEntry, SettledSegmentKind, format_segment_filename,
@@ -551,7 +552,7 @@ fn copy_with_integrity_and_verity<F>(
     let copy_outcome = (|| -> Result<(), SettledSegmentsError> {
         let computed_verity = stream_and_verify_copy(&mut source, &staged, total_len, spec)?;
         staged.sync_all()?;
-        let dev_ino = file_dev_ino(&staged)?;
+        let dev_ino = staged_file_dev_ino(&staged)?;
         drop(staged);
 
         let readonly = staging_dir.open_regular_matching_inode(&temp_name, dev_ino)?;
@@ -568,20 +569,6 @@ fn copy_with_integrity_and_verity<F>(
         return Err(err);
     }
     Ok(())
-}
-
-fn file_dev_ino(file: &File) -> io::Result<(u64, u64)> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        let meta = file.metadata()?;
-        Ok((meta.dev(), meta.ino()))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = file;
-        Ok((0, 0))
-    }
 }
 
 fn stream_and_verify_copy(

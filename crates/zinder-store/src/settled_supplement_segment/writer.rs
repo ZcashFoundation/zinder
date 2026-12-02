@@ -2,23 +2,26 @@
 
 use std::{
     fs::File,
-    io::{self, BufReader, Read as _, Seek as _, SeekFrom, Write as _},
+    io::Write as _,
     path::{Path, PathBuf},
 };
 
 use sha2::{Digest as _, Sha256};
-use tempfile::{NamedTempFile, TempPath};
+use tempfile::NamedTempFile;
 use zinder_core::{
     BlockHash, BlockId, CanonicalBlockFacts, CompactBlockArtifact, wire::encode_internal_block_hash,
 };
 use zstd::bulk::Compressor;
 
-use crate::segment_verity;
+use crate::canonical_store::settled_segments::file_container::{
+    FinalizedSegmentBody, SegmentContainerIdentity as _, StagedSegmentTarget, finish_owned_segment,
+    finish_temp_segment, parent_directory, seal_header_and_trailer,
+};
 
 use zinder_segments::supplement::{
     format::{
         CHUNK_INDEX_ENTRY_LEN, DecodedChunkIndexEntry, DecodedRowIndexEntry, HEADER_LEN,
-        ROW_INDEX_ENTRY_LEN, STAGING_CHUNK, SupplementSegmentHeaderFields, ZSTD_COMPRESSION_LEVEL,
+        ROW_INDEX_ENTRY_LEN, SupplementSegmentHeaderFields, ZSTD_COMPRESSION_LEVEL,
         check_contiguous_block, max_chunk_bytes, max_compressed_chunk_bytes,
         validate_block_payload_limit,
     },
@@ -30,9 +33,8 @@ use zinder_segments::supplement::{
 
 use super::{
     SETTLED_SUPPLEMENT_DEFAULT_CHUNK_BLOCKS, SETTLED_SUPPLEMENT_MAX_CHUNK_BLOCKS,
-    SettledSupplementSegmentError, SettledSupplementSegmentOpenOptions,
-    SettledSupplementSegmentReader, SupplementCompressionCodec, SupplementSegmentHeader,
-    SupplementSegmentIdentity, parent_directory,
+    SettledSupplementSegmentError, SupplementCompressionCodec, SupplementSegmentContainer,
+    SupplementSegmentHeader, SupplementSegmentIdentity,
 };
 
 /// Tuning options controlling how a new `ZSTSUP01` segment is encoded.
@@ -53,40 +55,12 @@ impl Default for SettledSupplementSegmentWriteOptions {
     }
 }
 
-enum StagedTarget {
-    Temp(NamedTempFile),
-    OwnedFile(File),
-}
-
-struct FinalizedStagedBody {
-    target: StagedTarget,
-    trailer: [u8; 32],
-    index_sha256: [u8; 32],
-    verity_digest: [u8; 32],
-}
-
-impl StagedTarget {
-    fn as_file(&self) -> &File {
-        match self {
-            Self::Temp(temp) => temp.as_file(),
-            Self::OwnedFile(file) => file,
-        }
-    }
-
-    fn as_file_mut(&mut self) -> &mut File {
-        match self {
-            Self::Temp(temp) => temp.as_file_mut(),
-            Self::OwnedFile(file) => file,
-        }
-    }
-}
-
 /// Streaming writer that constructs one immutable `ZSTSUP01` segment.
 pub struct SettledSupplementSegmentWriter {
     target: PathBuf,
     identity: SupplementSegmentIdentity,
     options: SettledSupplementSegmentWriteOptions,
-    staged_file: Option<StagedTarget>,
+    staged_file: Option<StagedSegmentTarget>,
     compressor: Option<Compressor<'static>>,
     first_prev_hash_wire: Option<[u8; 32]>,
     last_block: Option<BlockId>,
@@ -113,7 +87,12 @@ impl SettledSupplementSegmentWriter {
     ) -> Result<Self, SettledSupplementSegmentError> {
         let target = path.as_ref().to_path_buf();
         let staged_file = NamedTempFile::new_in(parent_directory(&target))?;
-        Self::create_target(target, StagedTarget::Temp(staged_file), expected, options)
+        Self::create_target(
+            target,
+            StagedSegmentTarget::Temp(staged_file),
+            expected,
+            options,
+        )
     }
 
     /// Creates a staged `ZSTSUP01` writer backed directly by a caller-owned `File`.
@@ -124,7 +103,7 @@ impl SettledSupplementSegmentWriter {
     ) -> Result<Self, SettledSupplementSegmentError> {
         Self::create_target(
             PathBuf::new(),
-            StagedTarget::OwnedFile(staged_file),
+            StagedSegmentTarget::OwnedFile(staged_file),
             expected,
             options,
         )
@@ -132,7 +111,7 @@ impl SettledSupplementSegmentWriter {
 
     fn create_target(
         target: PathBuf,
-        mut staged_file: StagedTarget,
+        mut staged_file: StagedSegmentTarget,
         expected: SupplementSegmentIdentity,
         options: SettledSupplementSegmentWriteOptions,
     ) -> Result<Self, SettledSupplementSegmentError> {
@@ -303,37 +282,8 @@ impl SettledSupplementSegmentWriter {
     /// Returns [`SettledSupplementSegmentError`] on incomplete spans, hashing,
     /// `fs-verity`, or atomic file persistence failures.
     pub fn finish(mut self) -> Result<SupplementSegmentIdentity, SettledSupplementSegmentError> {
-        let FinalizedStagedBody {
-            target: staged_target,
-            trailer,
-            index_sha256,
-            verity_digest,
-        } = self.finalize_staged_body()?;
-        let StagedTarget::Temp(staged_file) = staged_target else {
-            return Err(SettledSupplementSegmentError::InvalidFormat(
-                "caller-owned staged supplement writer must use finish_staged_file".to_owned(),
-            ));
-        };
-
-        let readonly_staged = segment_verity::reopen_staged(&staged_file, "supplement segment")?;
-        let (writable_file, temp_path) = staged_file.into_parts();
-        drop(writable_file);
-        segment_verity::protect_new_segment(
-            &readonly_staged,
-            Some(verity_digest),
-            "supplement segment",
-        )?;
-        drop(readonly_staged);
-
-        let identity = SupplementSegmentIdentity {
-            sha256: trailer,
-            index_sha256,
-            fs_verity_sha256: Some(verity_digest),
-            ..self.identity
-        };
-        persist_segment(temp_path, &self.target, &identity)?;
-        File::open(parent_directory(&self.target))?.sync_all()?;
-        Ok(identity)
+        let body = self.finalize_staged_body()?;
+        finish_temp_segment::<SupplementSegmentContainer>(body, &self.target)
     }
 
     /// Finalizes indexes, trailer, and sync on a caller-owned staged file,
@@ -342,31 +292,14 @@ impl SettledSupplementSegmentWriter {
     pub(crate) fn finish_staged_file(
         mut self,
     ) -> Result<((u64, u64), SupplementSegmentIdentity), SettledSupplementSegmentError> {
-        let FinalizedStagedBody {
-            target: staged_target,
-            trailer,
-            index_sha256,
-            verity_digest,
-        } = self.finalize_staged_body()?;
-        let StagedTarget::OwnedFile(staged_file) = staged_target else {
-            return Err(SettledSupplementSegmentError::InvalidFormat(
-                "path-backed staged supplement writer must use finish".to_owned(),
-            ));
-        };
-        let dev_ino = staged_file_dev_ino(&staged_file)?;
-        drop(staged_file);
-        let identity = SupplementSegmentIdentity {
-            sha256: trailer,
-            index_sha256,
-            fs_verity_sha256: Some(verity_digest),
-            ..self.identity
-        };
-        Ok((dev_ino, identity))
+        let body = self.finalize_staged_body()?;
+        finish_owned_segment::<SupplementSegmentContainer>(body)
     }
 
     fn finalize_staged_body(
         &mut self,
-    ) -> Result<FinalizedStagedBody, SettledSupplementSegmentError> {
+    ) -> Result<FinalizedSegmentBody<SupplementSegmentIdentity>, SettledSupplementSegmentError>
+    {
         if self.staged_file.is_none() {
             return Err(writer_poisoned());
         }
@@ -390,21 +323,19 @@ impl SettledSupplementSegmentWriter {
         }
 
         let mut staged_file = self.staged_file.take().ok_or_else(writer_poisoned)?;
-        let (trailer_offset, header_bytes) = self.write_indexes_and_header(
-            staged_file.as_file_mut(),
-            block_count,
-            first_prev_hash_wire,
+        let (trailer_offset, header_bytes) =
+            self.write_indexes(staged_file.as_file_mut(), block_count, first_prev_hash_wire)?;
+        let (trailer, verity_digest) = seal_header_and_trailer::<SupplementSegmentContainer>(
+            staged_file.as_file(),
+            &header_bytes,
+            trailer_offset,
         )?;
-        let (trailer, verity_digest) = hash_staged(staged_file.as_file(), trailer_offset)?;
-        write_all_at(staged_file.as_file(), &trailer, trailer_offset)?;
-        staged_file.as_file().sync_all()?;
 
         let index_sha256 =
             compute_index_sha256(&header_bytes, &self.chunk_index, &self.row_index, &trailer);
-        Ok(FinalizedStagedBody {
+        Ok(FinalizedSegmentBody {
             target: staged_file,
-            trailer,
-            index_sha256,
+            identity: self.identity.sealed(trailer, index_sha256, verity_digest),
             verity_digest,
         })
     }
@@ -472,7 +403,7 @@ impl SettledSupplementSegmentWriter {
         Ok(())
     }
 
-    fn write_indexes_and_header(
+    fn write_indexes(
         &self,
         file: &mut File,
         block_count: u32,
@@ -525,9 +456,6 @@ impl SettledSupplementSegmentWriter {
             row_index_offset,
         })?
         .encode();
-        file.flush()?;
-        write_all_at(file, &header_bytes, 0)?;
-        file.sync_all()?;
         Ok((trailer_offset, header_bytes))
     }
 }
@@ -561,8 +489,8 @@ fn write_chunk_frame(
         if prefix_len > 0 {
             file.write_all(&frame[..prefix_len])?;
         }
-        return Err(io::Error::new(
-            io::ErrorKind::WriteZero,
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WriteZero,
             "injected partial supplement chunk write failure",
         )
         .into());
@@ -575,20 +503,6 @@ fn write_chunk_frame(
 fn write_chunk_frame(file: &mut File, frame: &[u8]) -> Result<(), SettledSupplementSegmentError> {
     file.write_all(frame)?;
     Ok(())
-}
-
-fn staged_file_dev_ino(file: &File) -> io::Result<(u64, u64)> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        let meta = file.metadata()?;
-        Ok((meta.dev(), meta.ino()))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = file;
-        Ok((0, 0))
-    }
 }
 
 fn writer_poisoned() -> SettledSupplementSegmentError {
@@ -612,80 +526,4 @@ fn check_canonical_facts_header(
         )));
     }
     Ok(())
-}
-
-fn persist_segment(
-    temp_path: TempPath,
-    target: &Path,
-    identity: &SupplementSegmentIdentity,
-) -> Result<(), SettledSupplementSegmentError> {
-    if let Err(failure) = temp_path.persist_noclobber(target) {
-        if failure.error.kind() != io::ErrorKind::AlreadyExists {
-            return Err(SettledSupplementSegmentError::Io(failure.error));
-        }
-        SettledSupplementSegmentReader::open(
-            target,
-            identity,
-            SettledSupplementSegmentOpenOptions::default(),
-        )?;
-        failure
-            .path
-            .persist(target)
-            .map_err(|persist_err| SettledSupplementSegmentError::Io(persist_err.error))?;
-    }
-    Ok(())
-}
-
-fn write_all_at(file: &File, bytes: &[u8], offset: u64) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileExt as _;
-        file.write_all_at(bytes, offset)
-    }
-    #[cfg(not(unix))]
-    {
-        use std::os::windows::fs::FileExt as _;
-        let mut written = 0;
-        let mut cursor_offset = offset;
-        while written < bytes.len() {
-            let count = file.seek_write(&bytes[written..], cursor_offset)?;
-            if count == 0 {
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
-            written += count;
-            cursor_offset += count as u64;
-        }
-        Ok(())
-    }
-}
-
-fn hash_staged(
-    file: &File,
-    trailer_offset: u64,
-) -> Result<([u8; 32], [u8; 32]), SettledSupplementSegmentError> {
-    let mut digest = Sha256::new();
-    let mut verity_hasher = fs_verity::new_dyn(fs_verity::InnerHashAlgorithm::Sha256);
-    let mut input = BufReader::with_capacity(STAGING_CHUNK, file);
-    input.seek(SeekFrom::Start(0))?;
-    let mut chunk = vec![0_u8; STAGING_CHUNK];
-    let mut remaining = trailer_offset;
-    while remaining > 0 {
-        let wanted = usize::try_from(remaining.min(chunk.len() as u64)).map_err(|_| {
-            SettledSupplementSegmentError::InvalidFormat(
-                "supplement segment exceeds address space".to_owned(),
-            )
-        })?;
-        input.read_exact(&mut chunk[..wanted])?;
-        digest.update(&chunk[..wanted]);
-        verity_hasher.write_all(&chunk[..wanted])?;
-        remaining -= wanted as u64;
-    }
-    let trailer: [u8; 32] = digest.finalize().into();
-    verity_hasher.write_all(&trailer)?;
-    let verity_digest: [u8; 32] = verity_hasher.finalize().as_ref().try_into().map_err(|_| {
-        SettledSupplementSegmentError::PayloadIntegrity(
-            "invalid fs-verity digest length".to_owned(),
-        )
-    })?;
-    Ok((trailer, verity_digest))
 }

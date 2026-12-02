@@ -60,11 +60,30 @@ impl SettledSegmentKind {
         }
     }
 
-    pub(super) const fn metric_label(self) -> &'static str {
+    /// Returns the `kind` label of settled segment read metrics.
+    pub(crate) const fn metric_label(self) -> &'static str {
         match self {
             Self::Shielded => "shielded",
             Self::Supplement => "supplement",
             Self::RawBlock => "block_blob",
+        }
+    }
+
+    /// Returns the segment label used in `fs-verity` and file diagnostics.
+    pub(crate) const fn verity_label(self) -> &'static str {
+        match self {
+            Self::Shielded => "shielded segment",
+            Self::Supplement => "supplement segment",
+            Self::RawBlock => "raw block segment",
+        }
+    }
+
+    /// Returns the short kind label used in writer diagnostics.
+    pub(crate) const fn short_label(self) -> &'static str {
+        match self {
+            Self::Shielded => "shielded",
+            Self::Supplement => "supplement",
+            Self::RawBlock => "raw block",
         }
     }
 

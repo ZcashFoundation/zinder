@@ -2,6 +2,7 @@
 //! canonical store settled segments (`ZSHRNG02`, `ZSTSUP01`, and `ZSBLKB01`).
 
 pub(crate) mod cache;
+pub(crate) mod file_container;
 pub(crate) mod layout;
 pub(super) mod page_cache;
 pub(crate) mod sealer;
