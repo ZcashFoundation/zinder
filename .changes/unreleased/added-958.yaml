@@ -1,0 +1,7 @@
+kind: added
+body: 'Native `WalletQuery.NetworkUpgradeActivations` responses now carry the `chain_view` of the serving view the activation list was read from (field tag 2), so a wallet decides whether each upgrade is active or pending from the same epoch instead of a separate tip read. `zinder-client` adds `ChainIndex::network_upgrade_schedule`, which returns the activations and that epoch from one call and reports no epoch from a server before native contract revision 18. `WalletQueryApi::network_upgrade_activations` now returns `NetworkUpgradeActivationsAtEpoch`; implementers and callers must adapt. A schedule revision the writer admits without a new block keeps the chain epoch, so compare the list itself to detect a schedule change. Zinder relays every upgrade its node announces, so deploy node and wallet releases that agree on the schedule. Upgrade zinder-ingest together with zinder-query and wallet-mode zinder-compat-lightwalletd.'
+time: 2026-12-02T03:08:53Z
+custom:
+    Bump: minor
+    PR: "958"
+    Upgrade: compatible
