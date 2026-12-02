@@ -156,6 +156,7 @@ pub struct PostgresCanonicalBuilder {
     reorg_policy: CanonicalReorgPolicy,
     cursor_auth_key: [u8; 32],
     next_unsealed_height: BlockHeight,
+    sealed_tip_height: BlockHeight,
     sequence_digest: CanonicalBlockFactsSequenceDigest,
     last_loaded_tip: Option<(BlockHeight, BlockHash, ChainTipMetadata, Vec<u8>)>,
     ancestors: Vec<(u32, [u8; 32])>,
@@ -191,6 +192,7 @@ impl PostgresCanonicalBuilder {
         ));
 
         let first_h = build_plan.history_bounds().first_available_height();
+        let sealed_tip_height = build_plan.history_predecessor().block_id.height;
         let initial_seq = CanonicalBlockFactsSequenceDigestBuilder::new(
             CanonicalBlockFactsSequenceDigestVersion::V1,
         )
@@ -208,6 +210,7 @@ impl PostgresCanonicalBuilder {
             build_plan,
             cursor_auth_key,
             next_unsealed_height: first_h,
+            sealed_tip_height,
             sequence_digest: initial_seq,
             last_loaded_tip: None,
             ancestors: Vec::new(),
@@ -344,6 +347,7 @@ impl PostgresCanonicalBuilder {
             .await?;
 
         self.sequence_digest = next_digest;
+        self.sealed_tip_height = end_height;
         if let Some(next) = end_height.next() {
             self.next_unsealed_height = next;
         }
@@ -429,6 +433,7 @@ impl PostgresCanonicalBuilder {
             cursor_auth_key: self.cursor_auth_key,
             visible_epoch,
             visible_tip_frontiers: tip_frontiers_typed,
+            sealed_tip_height: self.sealed_tip_height,
             sequence_digest: self.sequence_digest,
             visible_event_sequence: 1,
             oldest_retained_event_sequence: 1,
@@ -634,6 +639,7 @@ pub struct PostgresCanonicalWriter {
     cursor_auth_key: [u8; 32],
     visible_epoch: ChainEpoch,
     visible_tip_frontiers: zinder_core::CommitmentTreeFrontiers,
+    sealed_tip_height: BlockHeight,
     sequence_digest: CanonicalBlockFactsSequenceDigest,
     visible_event_sequence: u64,
     oldest_retained_event_sequence: u64,
@@ -700,6 +706,12 @@ impl PostgresCanonicalWriter {
     #[must_use]
     pub const fn sequence_digest(&self) -> CanonicalBlockFactsSequenceDigest {
         self.sequence_digest
+    }
+
+    /// Returns the highest block height sealed into immutable `.zseg` bundles.
+    #[must_use]
+    pub const fn sealed_tip_height(&self) -> BlockHeight {
+        self.sealed_tip_height
     }
 
     /// Returns the durable history bounds committed by this store.
@@ -893,13 +905,9 @@ impl PostgresCanonicalWriter {
         let prepared = prepare_build_block(&commit.block, self.raw_blob_retention)?;
         self.validate_live_append_target(&prepared, commit.settled_tip)?;
 
-        let new_settled_bundles_and_digest =
-            if commit.settled_tip.height > self.visible_epoch.settled_tip_height {
-                self.seal_appended_settlement(&prepared, commit.settled_tip)
-                    .await?
-            } else {
-                None
-            };
+        let sealed_outcome = self
+            .seal_appended_settlement(&prepared, commit.settled_tip)
+            .await?;
 
         let next_epoch_id = self.visible_epoch.id.value().saturating_add(1);
         let next_event_seq = self.visible_event_sequence.saturating_add(1);
@@ -920,14 +928,15 @@ impl PostgresCanonicalWriter {
         };
         let event_payload = self.encode_committed_append_event(&next_epoch, &prepared)?;
 
-        let next_seq_digest = new_settled_bundles_and_digest
-            .as_ref()
-            .map_or(self.sequence_digest, |(_, d)| *d);
-        let bundles = new_settled_bundles_and_digest.map_or_else(Vec::new, |(b, _)| b);
+        let (sealed_end, bundles, next_seq_digest) = match sealed_outcome {
+            Some((end_h, bundles, digest)) => (Some(end_h), bundles, digest),
+            None => (None, Vec::new(), self.sequence_digest),
+        };
 
         self.apply_live_append_txn(LiveAppendTxnInput {
             prepared,
             subtree_roots: commit.subtree_roots,
+            sealed_end,
             bundles,
             next_epoch,
             next_event_seq,
@@ -940,6 +949,9 @@ impl PostgresCanonicalWriter {
         self.visible_epoch = next_epoch;
         self.visible_tip_frontiers = next_frontiers;
         self.visible_event_sequence = next_event_seq;
+        if let Some(end_h) = sealed_end {
+            self.sealed_tip_height = end_h;
+        }
         self.sequence_digest = next_seq_digest;
         Ok(self.event_fence())
     }
@@ -1026,12 +1038,28 @@ impl PostgresCanonicalWriter {
         new_block: &PreparedBlockRows,
         settled_tip: BlockId,
     ) -> Result<
-        Option<(Vec<SealedSegmentBundle>, CanonicalBlockFactsSequenceDigest)>,
+        Option<(
+            BlockHeight,
+            Vec<SealedSegmentBundle>,
+            CanonicalBlockFactsSequenceDigest,
+        )>,
         PostgresStoreError,
     > {
-        let Some(seal_start) = self.visible_epoch.settled_tip_height.next() else {
+        let Some(seal_start) = self.sealed_tip_height.next() else {
             return Ok(None);
         };
+        if settled_tip.height < seal_start {
+            return Ok(None);
+        }
+        // Buffer unsealed settled blocks in `live_tail_block` until a full `segment_blocks` span accumulates
+        // so live tip following does not emit 1-block `.zseg` fragments in R2 and `settled_segment_catalog`.
+        let available = settled_tip.height.value() - seal_start.value() + 1;
+        let full_chunks = (available / self.segment_blocks) * self.segment_blocks;
+        if full_chunks == 0 {
+            return Ok(None);
+        }
+        let seal_end = BlockHeight::new(seal_start.value() + full_chunks - 1);
+
         let _heartbeat = spawn_lease_heartbeat(
             self.pool.clone(),
             self.owner_id.clone(),
@@ -1045,18 +1073,13 @@ impl PostgresCanonicalWriter {
             max_segment_bytes: self.max_segment_bytes,
             preceding_sequence_digest: self.sequence_digest,
         };
-        if settled_tip.height < new_block.height {
-            let res = seal_live_tail_range(
-                &self.pool,
-                &self.blob_store,
-                params,
-                seal_start,
-                settled_tip.height,
-            )
-            .await?;
-            return Ok(Some(res));
+        if seal_end < new_block.height {
+            let (bundles, next_digest) =
+                seal_live_tail_range(&self.pool, &self.blob_store, params, seal_start, seal_end)
+                    .await?;
+            return Ok(Some((seal_end, bundles, next_digest)));
         }
-        // When settled_tip == new_block.height, read any existing tail before new_block, append new_block, and seal together.
+        // When seal_end == new_block.height (e.g. reorg_window == 0), seal existing tail rows together with new_block.
         let mut combined_blocks = if self.visible_epoch.visible_tip_height >= seal_start {
             read_live_tail_segment_blocks(
                 &self.pool,
@@ -1070,7 +1093,7 @@ impl PostgresCanonicalWriter {
         combined_blocks.push(new_block.settled_block.clone());
         let (bundles, next_digest) = seal_settled_segments(params, combined_blocks).await?;
         upload_sealed_bundles(&self.blob_store, &bundles).await?;
-        Ok(Some((bundles, next_digest)))
+        Ok(Some((seal_end, bundles, next_digest)))
     }
 
     async fn apply_live_append_txn(
@@ -1082,6 +1105,7 @@ impl PostgresCanonicalWriter {
         let term = self.lease_term;
         let ttl = self.lease_ttl;
         let settled_i64 = i64::from(input.next_epoch.settled_tip_height.value());
+        let prune_end_i64 = input.sealed_end.map(|h| i64::from(h.value()));
         let visible_h_i64 = i64::from(input.next_epoch.visible_tip_height.value());
         let visible_hash = input.next_epoch.visible_tip_hash.as_bytes();
         let settled_hash = input.next_epoch.settled_tip_hash.as_bytes();
@@ -1102,9 +1126,11 @@ impl PostgresCanonicalWriter {
                         .await?;
                     if !input.bundles.is_empty() {
                         insert_settled_segment_bundles(&txn, &schema, &input.bundles).await?;
+                    }
+                    if let Some(prune_h) = prune_end_i64 {
                         txn.execute_typed(
                             &format!("DELETE FROM {schema}.live_tail_block WHERE height <= $1"),
-                            &[(&settled_i64, Type::INT8)],
+                            &[(&prune_h, Type::INT8)],
                         )
                         .await
                         .map_err(|err| {
@@ -1542,6 +1568,7 @@ async fn verify_replacement_parent_txn(
 struct LiveAppendTxnInput {
     prepared: PreparedBlockRows,
     subtree_roots: Vec<CanonicalBuildSubtreeRoot>,
+    sealed_end: Option<BlockHeight>,
     bundles: Vec<SealedSegmentBundle>,
     next_epoch: ChainEpoch,
     next_event_seq: u64,
@@ -2245,7 +2272,26 @@ async fn load_ready_writer(
         })?;
 
     let effective_reorg = admit_ready_metadata_policy(&params, &schema, &row).await?;
-    decode_ready_writer_from_row(params, effective_reorg, &row)
+    let pred_h: i64 = row.get(4);
+    let sealed_row = params
+        .pool
+        .query_typed_opt(
+            "reading max sealed end_height for writer reopen",
+            &format!(
+                "SELECT COALESCE(MAX(end_height), $1)::INT8 FROM {schema}.settled_segment_catalog"
+            ),
+            &[(&pred_h, Type::INT8)],
+        )
+        .await?
+        .ok_or_else(|| PostgresStoreError::StoreNotReady {
+            schema: schema.clone(),
+        })?;
+    let sealed_tip_height = BlockHeight::new(i64_to_u32(
+        sealed_row.get(0),
+        ArtifactFamily::CompactBlock,
+        "sealed_tip_height",
+    )?);
+    decode_ready_writer_from_row(params, effective_reorg, sealed_tip_height, &row)
 }
 
 fn prepare_replacement_block_rows(
@@ -2384,26 +2430,32 @@ async fn raise_reorg_window_blocks_txn(
         .await
 }
 
+fn decode_ready_history_bounds(
+    row: &tokio_postgres::Row,
+) -> Result<zinder_core::CanonicalHistoryBounds, PostgresStoreError> {
+    let pred_h: i64 = row.get(4);
+    if pred_h <= 0 {
+        return Ok(zinder_core::CanonicalHistoryBounds::complete());
+    }
+    let pred_hash = slice_to_array32(
+        row.get::<_, &[u8]>(5),
+        ArtifactFamily::BlockHeader,
+        "pred_hash",
+    )?;
+    zinder_core::CanonicalHistoryBounds::checkpointed(BlockId::new(
+        BlockHeight::new(i64_to_u32(pred_h, ArtifactFamily::BlockHeader, "pred_h")?),
+        BlockHash::from_bytes(pred_hash),
+    ))
+    .map_err(|err| PostgresStoreError::admission(err.to_string()))
+}
+
 fn decode_ready_writer_from_row(
     params: ReadyWriterOpenParams,
     effective_reorg: CanonicalReorgPolicy,
+    sealed_tip_height: BlockHeight,
     row: &tokio_postgres::Row,
 ) -> Result<PostgresCanonicalWriter, PostgresStoreError> {
-    let pred_h: i64 = row.get(4);
-    let history_bounds = if pred_h > 0 {
-        let pred_hash = slice_to_array32(
-            row.get::<_, &[u8]>(5),
-            ArtifactFamily::BlockHeader,
-            "pred_hash",
-        )?;
-        zinder_core::CanonicalHistoryBounds::checkpointed(BlockId::new(
-            BlockHeight::new(i64_to_u32(pred_h, ArtifactFamily::BlockHeader, "pred_h")?),
-            BlockHash::from_bytes(pred_hash),
-        ))
-        .map_err(|err| PostgresStoreError::admission(err.to_string()))?
-    } else {
-        zinder_core::CanonicalHistoryBounds::complete()
-    };
+    let history_bounds = decode_ready_history_bounds(row)?;
 
     let cursor_auth_key = slice_to_array32(
         row.get::<_, &[u8]>(6),
@@ -2468,6 +2520,7 @@ fn decode_ready_writer_from_row(
         cursor_auth_key,
         visible_epoch,
         visible_tip_frontiers,
+        sealed_tip_height,
         sequence_digest,
         visible_event_sequence,
         oldest_retained_event_sequence,

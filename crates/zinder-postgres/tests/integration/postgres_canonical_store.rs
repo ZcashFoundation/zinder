@@ -1116,3 +1116,164 @@ async fn run_precreated_schema_construction(
     assert_eq!(fence.visible_tip(), tip);
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn live_append_buffers_settled_blocks_until_full_segment_chunk() -> Result<()> {
+    let env = PostgresTestEnv::setup("buffered_sealing").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let network = activations.network();
+    let mut blocks = build_synthetic_chain(network, 6, 11, false);
+    let blk4_id = BlockId::new(BlockHeight::new(4), blocks[3].facts.block_header.block_hash);
+    let blk5_id = BlockId::new(BlockHeight::new(5), blocks[4].facts.block_header.block_hash);
+    let initial: Vec<_> = blocks.drain(0..3).collect();
+    let tip3 = BlockId::new(
+        BlockHeight::new(3),
+        initial[2].facts.block_header.block_hash,
+    );
+    let settled2 = BlockId::new(
+        BlockHeight::new(2),
+        initial[1].facts.block_header.block_hash,
+    );
+    let mut writer =
+        build_buffered_sealing_baseline(&env, &activations, initial, tip3, settled2).await?;
+    assert_eq!(writer.sealed_tip_height(), BlockHeight::new(2));
+
+    let [blk4, blk5, blk6]: [_; 3] = blocks
+        .try_into()
+        .map_err(|_| eyre!("expected 3 remaining synthetic blocks"))?;
+    for (idx, (blk, settled_id)) in [(blk4, tip3), (blk5, blk4_id)].into_iter().enumerate() {
+        let ts = 1_700_000_001_000 + u64::try_from(idx)? * 1_000;
+        writer
+            .commit_live_append(
+                LiveAppendCommit {
+                    block: blk,
+                    subtree_roots: Vec::new(),
+                    settled_tip: settled_id,
+                    created_at: UnixTimestampMillis::new(ts),
+                },
+                &activations,
+            )
+            .await?;
+    }
+    assert_eq!(writer.sealed_tip_height(), BlockHeight::new(2));
+    assert_eq!(writer.sequence_digest().block_count(), 2);
+    assert_buffered_settled_state(&env, network, 1, 3, 5).await?;
+    drop(writer);
+
+    let mut reopened = PostgresCanonicalWriter::open_ready(
+        env.writer_config("writer-buf", 3, Duration::from_secs(30)),
+        network,
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(1)?,
+        &activations,
+    )
+    .await?;
+    assert_eq!(reopened.sealed_tip_height(), BlockHeight::new(2));
+    reopened
+        .commit_live_append(
+            LiveAppendCommit {
+                block: blk6,
+                subtree_roots: Vec::new(),
+                settled_tip: blk5_id,
+                created_at: UnixTimestampMillis::new(1_700_000_003_000),
+            },
+            &activations,
+        )
+        .await?;
+    assert_eq!(reopened.sealed_tip_height(), BlockHeight::new(5));
+    assert_eq!(reopened.sequence_digest().block_count(), 5);
+    assert_buffered_settled_state(&env, network, 2, 1, 6).await?;
+    env.cleanup().await
+}
+
+async fn build_buffered_sealing_baseline(
+    env: &PostgresTestEnv,
+    activations: &zinder_core::NetworkUpgradeActivations,
+    initial: Vec<CanonicalBuildBlock>,
+    tip3: BlockId,
+    settled2: BlockId,
+) -> Result<PostgresCanonicalWriter> {
+    let plan = CanonicalStoreBuildPlan::complete(
+        activations,
+        0,
+        tip3,
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(1)?,
+    )?;
+    let mut builder = PostgresCanonicalBuilder::begin_construction(
+        env.writer_config("writer-buf", 3, Duration::from_secs(30)),
+        plan,
+        CURSOR_AUTH_KEY,
+    )
+    .await?;
+    builder.bulk_load_blocks(initial, Vec::new()).await?;
+    let (writer, _) = builder
+        .finish_baseline(
+            settled2,
+            UnixTimestampMillis::new(1_700_000_000_000),
+            activations,
+        )
+        .await?;
+    Ok(writer)
+}
+
+async fn assert_buffered_settled_state(
+    env: &PostgresTestEnv,
+    network: Network,
+    expected_segments: i64,
+    expected_live_rows: i64,
+    expected_tip: u32,
+) -> Result<()> {
+    assert_eq!(
+        env.count_query("SELECT COUNT(*) FROM {schema}.settled_segment_catalog")
+            .await?,
+        expected_segments
+    );
+    assert_eq!(
+        env.count_query("SELECT COUNT(*) FROM {schema}.live_tail_block")
+            .await?,
+        expected_live_rows
+    );
+    let (_, snap, _) = PostgresCanonicalReader::open(env.reader_config(network, false)).await?;
+    for h in [2_u32, 3, 4, expected_tip] {
+        assert!(
+            snap.encoded_compact_block_at(
+                BlockHeight::new(h),
+                CompactBlockSpliceSelection::RANGE_WITH_TRANSPARENT,
+            )
+            .await?
+            .is_some(),
+            "missing block at height {h}"
+        );
+    }
+    let full = snap
+        .encoded_compact_block_range_up_to(
+            EncodedCompactBlockRangeRequest {
+                range: BlockHeightRange::inclusive(
+                    BlockHeight::new(1),
+                    BlockHeight::new(expected_tip),
+                ),
+                order: HeightOrder::Ascending,
+                selection: ShieldedProjectionSelection::DEFAULT_SHIELDED,
+                include_transparent: false,
+                output: EncodedCompactBlockOutput::Blocks,
+                max_bytes: usize::MAX,
+                enforce_wire_fee_limit: false,
+            },
+            None,
+        )
+        .await?
+        .ok_or_else(|| eyre!("missing range up to {expected_tip}"))?;
+    assert_eq!(full.block_count, usize::try_from(expected_tip)?);
+    assert_eq!(
+        snap.compact_blocks_in_range(BlockHeightRange::inclusive(
+            BlockHeight::new(1),
+            BlockHeight::new(expected_tip),
+        ))
+        .await?
+        .len(),
+        usize::try_from(expected_tip)?
+    );
+    Ok(())
+}

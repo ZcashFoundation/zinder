@@ -452,9 +452,44 @@ pub(crate) async fn fetch_coalesced_ranges(
     }
 
     let mut runs = Vec::with_capacity(grouped.len());
-    for run in grouped {
-        let bytes = read_blob_range(blob_store, key, total_len, run).await?;
-        runs.push((run.offset, bytes));
+    for chunk in grouped.chunks(4) {
+        match chunk {
+            [r0] => {
+                let b0 = read_blob_range(blob_store, key, total_len, *r0).await?;
+                runs.push((r0.offset, b0));
+            }
+            [r0, r1] => {
+                let (b0, b1) = tokio::try_join!(
+                    read_blob_range(blob_store, key, total_len, *r0),
+                    read_blob_range(blob_store, key, total_len, *r1),
+                )?;
+                runs.push((r0.offset, b0));
+                runs.push((r1.offset, b1));
+            }
+            [r0, r1, r2] => {
+                let (b0, b1, b2) = tokio::try_join!(
+                    read_blob_range(blob_store, key, total_len, *r0),
+                    read_blob_range(blob_store, key, total_len, *r1),
+                    read_blob_range(blob_store, key, total_len, *r2),
+                )?;
+                runs.push((r0.offset, b0));
+                runs.push((r1.offset, b1));
+                runs.push((r2.offset, b2));
+            }
+            [r0, r1, r2, r3] => {
+                let (b0, b1, b2, b3) = tokio::try_join!(
+                    read_blob_range(blob_store, key, total_len, *r0),
+                    read_blob_range(blob_store, key, total_len, *r1),
+                    read_blob_range(blob_store, key, total_len, *r2),
+                    read_blob_range(blob_store, key, total_len, *r3),
+                )?;
+                runs.push((r0.offset, b0));
+                runs.push((r1.offset, b1));
+                runs.push((r2.offset, b2));
+                runs.push((r3.offset, b3));
+            }
+            _ => {}
+        }
     }
     Ok(CoalescedRuns { runs })
 }
@@ -464,14 +499,14 @@ pub(crate) async fn read_settled_compact_blocks_section(
     target: SegmentReadTarget<'_>,
     section: BlockHeightRange,
 ) -> Result<Vec<CompactBlockArtifact>, PostgresStoreError> {
-    let sh_idx = target
-        .cache
-        .shielded_index(target.blob_store, target.network, target.desc)
-        .await?;
-    let sup_idx = target
-        .cache
-        .supplement_index(target.blob_store, target.network, target.desc)
-        .await?;
+    let (sh_idx, sup_idx) = tokio::try_join!(
+        target
+            .cache
+            .shielded_index(target.blob_store, target.network, target.desc),
+        target
+            .cache
+            .supplement_index(target.blob_store, target.network, target.desc),
+    )?;
     let sh_plan = sh_idx
         .plan_block_range_with_wire_fee_check(
             section,
@@ -501,15 +536,6 @@ pub(crate) async fn read_settled_compact_blocks_section(
             .iter()
             .filter_map(zinder_segments::ShieldedReadStep::slab_byte_range),
     );
-    let sh_runs = fetch_coalesced_ranges(
-        target.blob_store,
-        target.desc.shielded_content_key,
-        target.desc.shielded_byte_len,
-        &sh_ranges,
-        ArtifactFamily::CompactBlock,
-    )
-    .await?;
-
     let mut sup_ranges = vec![sup_plan.row_index_range()];
     sup_ranges.extend(
         sup_plan
@@ -517,14 +543,22 @@ pub(crate) async fn read_settled_compact_blocks_section(
             .iter()
             .map(zinder_segments::SupplementChunkReadStep::compressed_range),
     );
-    let sup_runs = fetch_coalesced_ranges(
-        target.blob_store,
-        sup_key,
-        sup_len,
-        &sup_ranges,
-        ArtifactFamily::CompactBlock,
-    )
-    .await?;
+    let (sh_runs, sup_runs) = tokio::try_join!(
+        fetch_coalesced_ranges(
+            target.blob_store,
+            target.desc.shielded_content_key,
+            target.desc.shielded_byte_len,
+            &sh_ranges,
+            ArtifactFamily::CompactBlock,
+        ),
+        fetch_coalesced_ranges(
+            target.blob_store,
+            sup_key,
+            sup_len,
+            &sup_ranges,
+            ArtifactFamily::CompactBlock,
+        ),
+    )?;
 
     let inputs = CompactBlockDecodeInputs {
         sh_idx,
@@ -719,15 +753,16 @@ async fn read_settled_encoded_section_with_splice(
     let want_supplement = (acc.request.include_transparent
         && !acc.request.selection.nullifiers_only)
         || splice_selection.retain_all_transactions;
-    let splice_context = prepare_splice_context(
-        target,
-        &bounded,
-        want_supplement,
-        splice_selection,
-        acc.request.enforce_wire_fee_limit,
-    )
-    .await?;
-    let sh_runs = fetch_shielded_bounded_runs(target, &bounded).await?;
+    let (splice_context, sh_runs) = tokio::try_join!(
+        prepare_splice_context(
+            target,
+            &bounded,
+            want_supplement,
+            splice_selection,
+            acc.request.enforce_wire_fee_limit,
+        ),
+        fetch_shielded_bounded_runs(target, &bounded),
+    )?;
     let (low_link, high_link) =
         resolve_bounded_edge_links(target, &sh_idx, &sh_runs, &bounded).await?;
 

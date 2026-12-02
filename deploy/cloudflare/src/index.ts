@@ -2,10 +2,26 @@ import { DurableObject } from "cloudflare:workers";
 
 const COMPAT_PORT = 9067;
 const OPS_PORT = 9108;
-const INSTANCE_NAME = "testnet-v1";
+const DEFAULT_INSTANCE_NAME = "testnet-cloudsql-enam";
+const DEFAULT_LOCATION_HINT: DurableObjectLocationHint = "enam";
+const READYZ_CACHE_TTL_MS = 1000;
 const GRPC_HEALTH_CHECK_PATH = "/grpc.health.v1.Health/Check";
 const COMPAT_METHOD_PREFIX = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/";
 const COMPAT_GET_METHOD_PREFIX = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/Get";
+
+const VALID_LOCATION_HINTS = new Set<DurableObjectLocationHint>([
+  "wnam",
+  "enam",
+  "sam",
+  "weur",
+  "eeur",
+  "apac",
+  "apac-ne",
+  "apac-se",
+  "oc",
+  "afr",
+  "me",
+]);
 
 // Matches production NGINX gateway allowlist (backend.nginx.conf.in).
 const ALLOWED_COMPAT_METHODS = new Set([
@@ -37,6 +53,10 @@ const STARTUP_MAX_DELAY_MS = 1000;
 
 export interface Env {
   LIGHTWALLETD_CONTAINER: DurableObjectNamespace<ZinderLightwalletContainer>;
+
+  // Worker Durable Object routing configuration (not forwarded to zinder container)
+  CONTAINER_INSTANCE_NAME?: string;
+  CONTAINER_LOCATION_HINT?: string;
 
   // Non-secret Zinder configuration (wrangler.jsonc vars)
   ZINDER_DEPLOYMENT__PROFILE: string;
@@ -208,6 +228,7 @@ function delay(ms: number): Promise<void> {
 export class ZinderLightwalletContainer extends DurableObject<Env> {
   private startupPromise: Promise<void> | null = null;
   private listenerReachable = false;
+  private readyUntilMs = 0;
 
   private requireContainer(): Container {
     const container = this.ctx.container;
@@ -285,21 +306,52 @@ export class ZinderLightwalletContainer extends DurableObject<Env> {
     }
 
     const container = await this.ensureRunning();
-    const readyProbe = await container
-      .getTcpPort(OPS_PORT)
-      .fetch(new Request("http://container/readyz", { method: "HEAD" }));
-    if (readyProbe.status < 200 || readyProbe.status >= 300) {
-      return buildUnavailableResponse(request, url.pathname);
+    if (Date.now() >= this.readyUntilMs) {
+      try {
+        const readyProbe = await container
+          .getTcpPort(OPS_PORT)
+          .fetch(new Request("http://container/readyz", { method: "HEAD" }));
+        if (readyProbe.status < 200 || readyProbe.status >= 300) {
+          this.readyUntilMs = 0;
+          return buildUnavailableResponse(request, url.pathname);
+        }
+        this.readyUntilMs = Date.now() + READYZ_CACHE_TTL_MS;
+      } catch (err) {
+        this.readyUntilMs = 0;
+        this.listenerReachable = false;
+        throw err;
+      }
     }
 
-    return container.getTcpPort(COMPAT_PORT).fetch(withForwardedClientAddress(request, url));
+    try {
+      const response = await container
+        .getTcpPort(COMPAT_PORT)
+        .fetch(withForwardedClientAddress(request, url));
+      if (response.status >= 500) {
+        this.readyUntilMs = 0;
+      }
+      return response;
+    } catch (err) {
+      this.readyUntilMs = 0;
+      this.listenerReachable = false;
+      throw err;
+    }
   }
+}
+
+function resolveLocationHint(raw: string | undefined): DurableObjectLocationHint {
+  if (raw && VALID_LOCATION_HINTS.has(raw as DurableObjectLocationHint)) {
+    return raw as DurableObjectLocationHint;
+  }
+  return DEFAULT_LOCATION_HINT;
 }
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    const id = env.LIGHTWALLETD_CONTAINER.idFromName(INSTANCE_NAME);
-    const stub = env.LIGHTWALLETD_CONTAINER.get(id);
+    const instanceName = env.CONTAINER_INSTANCE_NAME?.trim() || DEFAULT_INSTANCE_NAME;
+    const locationHint = resolveLocationHint(env.CONTAINER_LOCATION_HINT?.trim());
+    const id = env.LIGHTWALLETD_CONTAINER.idFromName(instanceName);
+    const stub = env.LIGHTWALLETD_CONTAINER.get(id, { locationHint });
     return stub.fetch(request);
   },
 } satisfies ExportedHandler<Env>;

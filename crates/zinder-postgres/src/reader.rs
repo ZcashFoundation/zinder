@@ -359,17 +359,20 @@ impl PostgresCanonicalSnapshot {
         self.shared
             .pool
             .with_read_transaction("reading postgres chain_epoch_at", move |txn| Box::pin(async move {
-                verify_pinned_branch_in_txn(&txn, &schema, pinned_epoch, pinned_tip).await?;
                 let sql = format!(
                     "SELECT epoch_id, visible_tip_height, visible_tip_hash, \
                             settled_tip_height, settled_tip_hash, created_at_ms, visible_tip_frontiers \
                      FROM {schema}.chain_epoch WHERE epoch_id = $1"
                 );
-                let Some(row) = txn
-                    .query_typed_opt(&sql, &[(&eid, Type::INT8)])
-                    .await
-                    .map_err(|err| PostgresStoreError::sql("querying chain_epoch_at", &err))?
-                else {
+                let ((), row_opt) = tokio::try_join!(
+                    verify_pinned_branch_in_txn(&txn, &schema, pinned_epoch, pinned_tip),
+                    async {
+                        txn.query_typed_opt(&sql, &[(&eid, Type::INT8)])
+                            .await
+                            .map_err(|err| PostgresStoreError::sql("querying chain_epoch_at", &err))
+                    },
+                )?;
+                let Some(row) = row_opt else {
                     return Ok((txn, None));
                 };
                 let parsed_id = i64_to_u64(row.get(0), ArtifactFamily::BlockHeader, "epoch_id")?;
@@ -441,21 +444,23 @@ impl PostgresCanonicalSnapshot {
                 .pool
                 .with_read_transaction("reading batch block_header rows", move |txn| {
                     Box::pin(async move {
-                        verify_pinned_branch_in_txn(&txn, &schema, pinned_epoch, pinned_tip)
-                            .await?;
                         let sql = format!(
                             "SELECT height, header_bytes FROM {schema}.block_header \
                          WHERE height = ANY($1) AND height <= $2"
                         );
-                        let rows = txn
-                            .query_typed(
-                                &sql,
-                                &[(&query_heights, Type::INT8_ARRAY), (&tip_i64, Type::INT8)],
-                            )
-                            .await
-                            .map_err(|err| {
-                                PostgresStoreError::sql("querying block_header batch", &err)
-                            })?;
+                        let ((), rows) = tokio::try_join!(
+                            verify_pinned_branch_in_txn(&txn, &schema, pinned_epoch, pinned_tip),
+                            async {
+                                txn.query_typed(
+                                    &sql,
+                                    &[(&query_heights, Type::INT8_ARRAY), (&tip_i64, Type::INT8)],
+                                )
+                                .await
+                                .map_err(|err| {
+                                    PostgresStoreError::sql("querying block_header batch", &err)
+                                })
+                            },
+                        )?;
                         let mut out = HashMap::with_capacity(rows.len());
                         for row in rows {
                             let h = BlockHeight::new(i64_to_u32(
@@ -513,15 +518,33 @@ impl PostgresCanonicalSnapshot {
         self.shared
             .pool
             .with_read_transaction("looking up block_hash", move |txn| Box::pin(async move {
-                verify_pinned_branch_in_txn(&txn, &schema, pinned_epoch, pinned_tip).await?;
                 let hdr_sql = format!(
                     "SELECT height FROM {schema}.block_header WHERE block_hash = $1 AND height <= $2"
                 );
-                if let Some(row) = txn
-                    .query_typed_opt(&hdr_sql, &[(&hash_bytes.as_slice(), Type::BYTEA), (&tip_i64, Type::INT8)])
-                    .await
-                    .map_err(|err| PostgresStoreError::sql("querying block_header by hash", &err))?
-                {
+                let disp_sql = format!(
+                    "SELECT 1 FROM {schema}.displaced_block \
+                     WHERE block_hash = $1 AND displacement_event_sequence <= $2 LIMIT 1"
+                );
+                let ((), hdr_opt, disp_opt) = tokio::try_join!(
+                    verify_pinned_branch_in_txn(&txn, &schema, pinned_epoch, pinned_tip),
+                    async {
+                        txn.query_typed_opt(
+                            &hdr_sql,
+                            &[(&hash_bytes.as_slice(), Type::BYTEA), (&tip_i64, Type::INT8)],
+                        )
+                        .await
+                        .map_err(|err| PostgresStoreError::sql("querying block_header by hash", &err))
+                    },
+                    async {
+                        txn.query_typed_opt(
+                            &disp_sql,
+                            &[(&hash_bytes.as_slice(), Type::BYTEA), (&max_seq, Type::INT8)],
+                        )
+                        .await
+                        .map_err(|err| PostgresStoreError::sql("probing displaced_block for hash", &err))
+                    },
+                )?;
+                if let Some(row) = hdr_opt {
                     let h = BlockHeight::new(i64_to_u32(
                         row.get(0),
                         ArtifactFamily::BlockHeader,
@@ -529,16 +552,7 @@ impl PostgresCanonicalSnapshot {
                     )?);
                     return Ok((txn, BlockHashLookup::Resolved(BlockId::new(h, block_hash))));
                 }
-                let disp_sql = format!(
-                    "SELECT 1 FROM {schema}.displaced_block \
-                     WHERE block_hash = $1 AND displacement_event_sequence <= $2 LIMIT 1"
-                );
-                let displaced = txn
-                    .query_typed_opt(&disp_sql, &[(&hash_bytes.as_slice(), Type::BYTEA), (&max_seq, Type::INT8)])
-                    .await
-                    .map_err(|err| PostgresStoreError::sql("probing displaced_block for hash", &err))?
-                    .is_some();
-                let outcome = if displaced {
+                let outcome = if disp_opt.is_some() {
                     BlockHashLookup::NotInBestChain
                 } else {
                     BlockHashLookup::NotIndexed
@@ -563,24 +577,27 @@ impl PostgresCanonicalSnapshot {
             .pool
             .with_read_transaction("reading block_header_by_hash", move |txn| {
                 Box::pin(async move {
-                    verify_pinned_branch_in_txn(&txn, &schema, pinned_epoch, pinned_tip).await?;
                     let sql = format!(
                         "SELECT header_bytes FROM {schema}.block_header \
                      WHERE block_hash = $1 AND height <= $2"
                     );
-                    let Some(row) = txn
-                        .query_typed_opt(
-                            &sql,
-                            &[
-                                (&hash_bytes.as_slice(), Type::BYTEA),
-                                (&tip_i64, Type::INT8),
-                            ],
-                        )
-                        .await
-                        .map_err(|err| {
-                            PostgresStoreError::sql("querying block_header by hash", &err)
-                        })?
-                    else {
+                    let ((), row_opt) = tokio::try_join!(
+                        verify_pinned_branch_in_txn(&txn, &schema, pinned_epoch, pinned_tip),
+                        async {
+                            txn.query_typed_opt(
+                                &sql,
+                                &[
+                                    (&hash_bytes.as_slice(), Type::BYTEA),
+                                    (&tip_i64, Type::INT8),
+                                ],
+                            )
+                            .await
+                            .map_err(|err| {
+                                PostgresStoreError::sql("querying block_header by hash", &err)
+                            })
+                        },
+                    )?;
+                    let Some(row) = row_opt else {
                         return Ok((txn, None));
                     };
                     let raw: &[u8] = row.get(0);
@@ -636,18 +653,10 @@ impl PostgresCanonicalSnapshot {
             .pool
             .with_read_transaction("planning compact_blocks_in_range", move |txn| {
                 Box::pin(async move {
-                    verify_pinned_branch_in_txn(&txn, &schema, pinned_epoch, pinned_tip).await?;
-                    let settled_tip = read_settled_tip_in_txn(&txn, &schema).await?;
-                    let descriptors = load_segment_descriptors(&txn, &schema, range).await?;
-                    let live_rows = load_live_tail_compact_rows(
-                        &txn,
-                        &schema,
-                        range,
-                        settled_tip,
-                        pinned_tip.height,
-                    )
-                    .await?;
-                    Ok((txn, (settled_tip, descriptors, live_rows)))
+                    let plan =
+                        load_compact_read_plan(&txn, &schema, pinned_epoch, pinned_tip, range)
+                            .await?;
+                    Ok((txn, plan))
                 })
             })
             .await?;
@@ -685,25 +694,20 @@ impl PostgresCanonicalSnapshot {
             .pool
             .with_read_transaction("planning single encoded compact block read", move |txn| {
                 Box::pin(async move {
-                    verify_pinned_branch_in_txn(&txn, &schema, pinned_epoch, pinned_tip).await?;
-                    let settled_tip = read_settled_tip_in_txn(&txn, &schema).await?;
-                    if height <= settled_tip {
-                        let descs = load_segment_descriptors(&txn, &schema, single_range).await?;
-                        Ok((
-                            txn,
-                            EitherBlockSource::Settled(descs.into_iter().next().map(Box::new)),
-                        ))
+                    let (sealed_tip, descs, live_rows) = load_compact_read_plan(
+                        &txn,
+                        &schema,
+                        pinned_epoch,
+                        pinned_tip,
+                        single_range,
+                    )
+                    .await?;
+                    let src = if height <= sealed_tip {
+                        EitherBlockSource::Settled(descs.into_iter().next().map(Box::new))
                     } else {
-                        let rows = load_live_tail_compact_rows(
-                            &txn,
-                            &schema,
-                            single_range,
-                            settled_tip,
-                            pinned_tip.height,
-                        )
-                        .await?;
-                        Ok((txn, EitherBlockSource::Live(rows.into_iter().next())))
-                    }
+                        EitherBlockSource::Live(live_rows.into_iter().next())
+                    };
+                    Ok((txn, src))
                 })
             })
             .await?;
@@ -761,18 +765,10 @@ impl PostgresCanonicalSnapshot {
             .pool
             .with_read_transaction("planning encoded compact range", move |txn| {
                 Box::pin(async move {
-                    verify_pinned_branch_in_txn(&txn, &schema, pinned_epoch, pinned_tip).await?;
-                    let settled_tip = read_settled_tip_in_txn(&txn, &schema).await?;
-                    let descriptors = load_segment_descriptors(&txn, &schema, range).await?;
-                    let live_rows = load_live_tail_compact_rows(
-                        &txn,
-                        &schema,
-                        range,
-                        settled_tip,
-                        pinned_tip.height,
-                    )
-                    .await?;
-                    Ok((txn, (settled_tip, descriptors, live_rows)))
+                    let plan =
+                        load_compact_read_plan(&txn, &schema, pinned_epoch, pinned_tip, range)
+                            .await?;
+                    Ok((txn, plan))
                 })
             })
             .await?;
@@ -877,21 +873,27 @@ impl PostgresCanonicalSnapshot {
             .pool
             .with_read_transaction("planning block_blobs_in_range", move |txn| {
                 Box::pin(async move {
-                    verify_pinned_branch_in_txn(&txn, &schema, pinned_epoch, pinned_tip).await?;
-                    let descriptors = load_segment_descriptors(&txn, &schema, overlap).await?;
-                    let hdrs = load_headers_map_for_range(&txn, &schema, overlap).await?;
                     let s_i64 = i64::from(overlap.start.value());
                     let e_i64 = i64::from(overlap.end.value());
                     let lt_sql = format!(
                         "SELECT height, raw_block_bytes FROM {schema}.live_tail_block \
                          WHERE height BETWEEN $1 AND $2 AND raw_block_bytes IS NOT NULL"
                     );
-                    let lt_rows = txn
-                        .query_typed(&lt_sql, &[(&s_i64, Type::INT8), (&e_i64, Type::INT8)])
-                        .await
-                        .map_err(|err| {
-                            PostgresStoreError::sql("loading live_tail_block raw_block_bytes", &err)
-                        })?;
+                    let ((), descriptors, hdrs, lt_rows) = tokio::try_join!(
+                        verify_pinned_branch_in_txn(&txn, &schema, pinned_epoch, pinned_tip),
+                        load_segment_descriptors(&txn, &schema, overlap),
+                        load_headers_map_for_range(&txn, &schema, overlap),
+                        async {
+                            txn.query_typed(&lt_sql, &[(&s_i64, Type::INT8), (&e_i64, Type::INT8)])
+                                .await
+                                .map_err(|err| {
+                                    PostgresStoreError::sql(
+                                        "loading live_tail_block raw_block_bytes",
+                                        &err,
+                                    )
+                                })
+                        },
+                    )?;
                     let mut live = HashMap::with_capacity(lt_rows.len());
                     for row in lt_rows {
                         let h = BlockHeight::new(i64_to_u32(
@@ -1121,17 +1123,23 @@ impl PostgresCanonicalSnapshot {
             .pool
             .with_read_transaction("reading exact tree_state_checkpoint", move |txn| {
                 Box::pin(async move {
-                    verify_pinned_branch_in_txn(&txn, &schema, pinned_epoch, pinned_tip).await?;
                     let sql = format!(
                         "SELECT block_hash, block_time, frontiers_bytes \
                      FROM {schema}.tree_state_checkpoint WHERE height = $1"
                     );
-                    let opt = txn
-                        .query_typed_opt(&sql, &[(&h_i64, Type::INT8)])
-                        .await
-                        .map_err(|err| {
-                            PostgresStoreError::sql("querying exact tree_state_checkpoint", &err)
-                        })?;
+                    let ((), opt) = tokio::try_join!(
+                        verify_pinned_branch_in_txn(&txn, &schema, pinned_epoch, pinned_tip),
+                        async {
+                            txn.query_typed_opt(&sql, &[(&h_i64, Type::INT8)])
+                                .await
+                                .map_err(|err| {
+                                    PostgresStoreError::sql(
+                                        "querying exact tree_state_checkpoint",
+                                        &err,
+                                    )
+                                })
+                        },
+                    )?;
                     match opt {
                         Some(row) => Ok((txn, Some(parse_checkpoint_fields(height, &row)?))),
                         None => Ok((txn, None)),
@@ -1297,7 +1305,6 @@ impl PostgresCanonicalSnapshot {
         self.shared
             .pool
             .with_read_transaction("reading postgres subtree_root range", move |txn| Box::pin(async move {
-                verify_pinned_branch_in_txn(&txn, &schema, pinned_epoch, pinned_tip).await?;
                 let sql = format!(
                     "SELECT sr.subtree_index, sr.root_hash, sr.completing_height, bh.block_hash \
                      FROM {schema}.subtree_root sr \
@@ -1305,18 +1312,22 @@ impl PostgresCanonicalSnapshot {
                      WHERE sr.protocol = $1 AND sr.subtree_index >= $2 AND sr.completing_height <= $3 \
                      ORDER BY sr.subtree_index ASC LIMIT $4"
                 );
-                let rows = txn
-                    .query_typed(
-                        &sql,
-                        &[
-                            (&proto_i16, Type::INT2),
-                            (&start_idx, Type::INT4),
-                            (&tip_i64, Type::INT8),
-                            (&max_count_i64, Type::INT8),
-                        ],
-                    )
-                    .await
-                    .map_err(|err| PostgresStoreError::sql("querying subtree_root range", &err))?;
+                let ((), rows) = tokio::try_join!(
+                    verify_pinned_branch_in_txn(&txn, &schema, pinned_epoch, pinned_tip),
+                    async {
+                        txn.query_typed(
+                            &sql,
+                            &[
+                                (&proto_i16, Type::INT2),
+                                (&start_idx, Type::INT4),
+                                (&tip_i64, Type::INT8),
+                                (&max_count_i64, Type::INT8),
+                            ],
+                        )
+                        .await
+                        .map_err(|err| PostgresStoreError::sql("querying subtree_root range", &err))
+                    },
+                )?;
 
                 let mut out = Vec::with_capacity(rows.len());
                 let mut expected_idx = range.start_index.value();
@@ -1383,17 +1394,20 @@ impl PostgresCanonicalSnapshot {
             .shared
             .pool
             .with_read_transaction("querying transaction_locations", move |txn| Box::pin(async move {
-                verify_pinned_branch_in_txn(&txn, &schema, pinned_epoch, pinned_tip).await?;
                 let slices: Vec<&[u8]> = ids_raw.iter().map(AsRef::as_ref).collect();
                 let sql = format!(
                     "SELECT transaction_id, block_height, block_hash, tx_index, is_coinbase, serialized_digest \
                      FROM {schema}.transaction_location \
                      WHERE transaction_id = ANY($1) AND block_height <= $2"
                 );
-                let rows = txn
-                    .query_typed(&sql, &[(&slices, Type::BYTEA_ARRAY), (&tip_i64, Type::INT8)])
-                    .await
-                    .map_err(|err| PostgresStoreError::sql("querying transaction_locations", &err))?;
+                let ((), rows) = tokio::try_join!(
+                    verify_pinned_branch_in_txn(&txn, &schema, pinned_epoch, pinned_tip),
+                    async {
+                        txn.query_typed(&sql, &[(&slices, Type::BYTEA_ARRAY), (&tip_i64, Type::INT8)])
+                            .await
+                            .map_err(|err| PostgresStoreError::sql("querying transaction_locations", &err))
+                    },
+                )?;
                 let mut out = HashMap::with_capacity(rows.len());
                 for row in rows {
                     let loc = parse_tx_location_row(&row)?;
@@ -1490,19 +1504,22 @@ impl PostgresCanonicalSnapshot {
             .pool
             .with_read_transaction("planning batch replay facts read", move |txn| {
                 Box::pin(async move {
-                    verify_pinned_branch_in_txn(&txn, &schema, pinned_epoch, pinned_tip).await?;
-                    let settled_tip = read_settled_tip_in_txn(&txn, &schema).await?;
-                    let descriptors = load_segment_descriptors(&txn, &schema, span).await?;
                     let lt_sql = format!(
                         "SELECT height, canonical_replay_bytes FROM {schema}.live_tail_block \
                          WHERE height = ANY($1)"
                     );
-                    let lt_rows = txn
-                        .query_typed(&lt_sql, &[(&query_h_i64, Type::INT8_ARRAY)])
-                        .await
-                        .map_err(|err| {
-                            PostgresStoreError::sql("querying live_tail replay bytes", &err)
-                        })?;
+                    let ((), sealed_tip, descriptors, lt_rows) = tokio::try_join!(
+                        verify_pinned_branch_in_txn(&txn, &schema, pinned_epoch, pinned_tip),
+                        read_sealed_tip_in_txn(&txn, &schema),
+                        load_segment_descriptors(&txn, &schema, span),
+                        async {
+                            txn.query_typed(&lt_sql, &[(&query_h_i64, Type::INT8_ARRAY)])
+                                .await
+                                .map_err(|err| {
+                                    PostgresStoreError::sql("querying live_tail replay bytes", &err)
+                                })
+                        },
+                    )?;
                     let mut live = HashMap::with_capacity(lt_rows.len());
                     for row in lt_rows {
                         let h = BlockHeight::new(i64_to_u32(
@@ -1514,9 +1531,9 @@ impl PostgresCanonicalSnapshot {
                         let _ = live.insert(h, raw);
                     }
                     let header_heights =
-                        collect_replay_header_heights(&descriptors, &retained_owned, settled_tip);
+                        collect_replay_header_heights(&descriptors, &retained_owned, sealed_tip);
                     let hdrs = load_headers_map_for_heights(&txn, &schema, &header_heights).await?;
-                    Ok((txn, (settled_tip, descriptors, live, hdrs)))
+                    Ok((txn, (sealed_tip, descriptors, live, hdrs)))
                 })
             })
             .await
@@ -1549,18 +1566,24 @@ impl PostgresCanonicalSnapshot {
             .pool
             .with_read_transaction("reading tree_state_checkpoint final roots", move |txn| {
                 Box::pin(async move {
-                    verify_pinned_branch_in_txn(&txn, &schema, pinned_epoch, pinned_tip).await?;
                     let sql = format!(
                         "SELECT height, block_hash, frontiers_bytes \
                      FROM {schema}.tree_state_checkpoint \
                      WHERE height BETWEEN $1 AND $2 ORDER BY height ASC"
                     );
-                    let fetched = txn
-                        .query_typed(&sql, &[(&start_i64, Type::INT8), (&end_i64, Type::INT8)])
-                        .await
-                        .map_err(|err| {
-                            PostgresStoreError::sql("querying stored final roots", &err)
-                        })?;
+                    let ((), fetched) = tokio::try_join!(
+                        verify_pinned_branch_in_txn(&txn, &schema, pinned_epoch, pinned_tip),
+                        async {
+                            txn.query_typed(
+                                &sql,
+                                &[(&start_i64, Type::INT8), (&end_i64, Type::INT8)],
+                            )
+                            .await
+                            .map_err(|err| {
+                                PostgresStoreError::sql("querying stored final roots", &err)
+                            })
+                        },
+                    )?;
                     let mut pairs = Vec::with_capacity(fetched.len());
                     for row in fetched {
                         let h = BlockHeight::new(i64_to_u32(
@@ -1828,19 +1851,25 @@ impl PostgresCanonicalSnapshot {
             .pool
             .with_read_transaction("reading tree_state_checkpoint at or before", move |txn| {
                 Box::pin(async move {
-                    verify_pinned_branch_in_txn(&txn, &schema, pinned_epoch, pinned_tip).await?;
                     let sql = format!(
                         "SELECT height, block_hash, block_time, frontiers_bytes \
                      FROM {schema}.tree_state_checkpoint \
                      WHERE height <= $1 ORDER BY height DESC LIMIT 1"
                     );
-                    let Some(row) = txn
-                        .query_typed_opt(&sql, &[(&h_i64, Type::INT8)])
-                        .await
-                        .map_err(|err| {
-                            PostgresStoreError::sql("querying checkpoint at or before", &err)
-                        })?
-                    else {
+                    let ((), row_opt) = tokio::try_join!(
+                        verify_pinned_branch_in_txn(&txn, &schema, pinned_epoch, pinned_tip),
+                        async {
+                            txn.query_typed_opt(&sql, &[(&h_i64, Type::INT8)])
+                                .await
+                                .map_err(|err| {
+                                    PostgresStoreError::sql(
+                                        "querying checkpoint at or before",
+                                        &err,
+                                    )
+                                })
+                        },
+                    )?;
+                    let Some(row) = row_opt else {
                         return Ok((txn, Some(pred_cp)));
                     };
                     let parsed_h = BlockHeight::new(i64_to_u32(
@@ -1940,18 +1969,19 @@ async fn load_admitted_state(
                         history_predecessor_timestamp, history_predecessor_seed \
                  FROM {schema_owned}.store_metadata WHERE id = 1"
             );
-            let row = txn
-                .query_typed_opt(&meta_sql, &[])
-                .await
-                .map_err(|err| {
-                    PostgresStoreError::sql("reading store_metadata admission row", &err)
-                })?
-                .ok_or_else(|| PostgresStoreError::StoreNotReady {
-                    schema: schema_owned.clone(),
-                })?;
+            let (row_opt, fence) = tokio::try_join!(
+                async {
+                    txn.query_typed_opt(&meta_sql, &[]).await.map_err(|err| {
+                        PostgresStoreError::sql("reading store_metadata admission row", &err)
+                    })
+                },
+                read_writer_fence_row(&txn, &schema_owned),
+            )?;
+            let row = row_opt.ok_or_else(|| PostgresStoreError::StoreNotReady {
+                schema: schema_owned.clone(),
+            })?;
             let decoded =
                 decode_admitted_metadata_row(&row, expected_network, expected_net_name)?;
-            let fence = read_writer_fence_row(&txn, &schema_owned).await?;
             Ok((txn, build_admitted_store_state(decoded, fence)))
         })
     })
@@ -2274,19 +2304,44 @@ async fn verify_pinned_branch_in_txn(
     Ok(())
 }
 
-async fn read_settled_tip_in_txn(
+async fn load_compact_read_plan(
+    txn: &Transaction<'_>,
+    schema: &str,
+    pinned_epoch_id: u64,
+    pinned_tip: BlockId,
+    range: BlockHeightRange,
+) -> Result<
+    (
+        BlockHeight,
+        Vec<SettledSegmentDescriptor>,
+        Vec<LiveTailCompactRow>,
+    ),
+    PostgresStoreError,
+> {
+    let ((), sealed_tip, descriptors, mut live_rows) = tokio::try_join!(
+        verify_pinned_branch_in_txn(txn, schema, pinned_epoch_id, pinned_tip),
+        read_sealed_tip_in_txn(txn, schema),
+        load_segment_descriptors(txn, schema, range),
+        load_live_tail_compact_rows_span(txn, schema, range, pinned_tip.height),
+    )?;
+    live_rows.retain(|(h, _, _)| *h > sealed_tip);
+    Ok((sealed_tip, descriptors, live_rows))
+}
+
+async fn read_sealed_tip_in_txn(
     txn: &Transaction<'_>,
     schema: &str,
 ) -> Result<BlockHeight, PostgresStoreError> {
-    let sql = format!("SELECT settled_tip_height FROM {schema}.store_metadata WHERE id = 1");
+    let sql =
+        format!("SELECT COALESCE(MAX(end_height), 0)::INT8 FROM {schema}.settled_segment_catalog");
     let row = txn
         .query_typed_one(&sql, &[])
         .await
-        .map_err(|err| PostgresStoreError::sql("reading settled_tip_height", &err))?;
+        .map_err(|err| PostgresStoreError::sql("reading sealed_tip_height", &err))?;
     Ok(BlockHeight::new(i64_to_u32(
         row.get(0),
-        ArtifactFamily::BlockHeader,
-        "settled_tip_height",
+        ArtifactFamily::CompactBlock,
+        "sealed_tip_height",
     )?))
 }
 
@@ -2375,16 +2430,15 @@ fn parse_segment_descriptor_row(
     })
 }
 
-async fn load_live_tail_compact_rows(
+type LiveTailCompactRow = (BlockHeight, Vec<u8>, Vec<u8>);
+
+async fn load_live_tail_compact_rows_span(
     txn: &Transaction<'_>,
     schema: &str,
     range: BlockHeightRange,
-    settled_tip: BlockHeight,
     pinned_tip: BlockHeight,
-) -> Result<Vec<(BlockHeight, Vec<u8>, Vec<u8>)>, PostgresStoreError> {
-    let tail_start = settled_tip
-        .next()
-        .map_or(range.start, |n| range.start.max(n));
+) -> Result<Vec<LiveTailCompactRow>, PostgresStoreError> {
+    let tail_start = range.start;
     let tail_end = range.end.min(pinned_tip);
     if tail_start > tail_end {
         return Ok(Vec::new());

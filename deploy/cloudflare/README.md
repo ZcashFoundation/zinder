@@ -38,6 +38,11 @@ production NGINX endpoint contract:
   (`POST /` only).
 
 Non-secret configuration lives under `vars` in [wrangler.jsonc](wrangler.jsonc).
+`CONTAINER_LOCATION_HINT` (`enam` by default) and `CONTAINER_INSTANCE_NAME`
+control Durable Object placement and rotation at the Worker layer without being
+injected into `zinder run compat-lightwalletd`. `env.mainnet` (`enam`),
+`env.mainnet_eu` (`weur`), and `env.mainnet_apac` (`apac-se`) deploy regional
+Mainnet Workers against regional PostgreSQL read replicas.
 All credentials and private endpoints are injected at runtime via `wrangler secret put`:
 
 - `ZINDER_STORAGE__POSTGRES__READ_URL` (`postgres://zinder_reader:...@host:6432/zinder_testnet`)
@@ -55,6 +60,9 @@ cd deploy/cloudflare
 bun install
 bun x tsc --noEmit
 bun x wrangler deploy --dry-run
+bun x wrangler deploy --env mainnet --dry-run
+bun x wrangler deploy --env mainnet_eu --dry-run
+bun x wrangler deploy --env mainnet_apac --dry-run
 ```
 
 Upload Worker secrets from files (without placing secret values in command-line arguments) and deploy:
