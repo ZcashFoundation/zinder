@@ -864,7 +864,6 @@ async fn verify_mempool_lifecycle(
     let page1 = mp_reader
         .snapshot_page(None, NonZeroU32::new(100).unwrap_or(NonZeroU32::MIN), 1_200)
         .await?;
-    assert!(page1.next_cursor.is_some());
     assert!(page1.entries.len() < 3);
 
     let full_page = mp_reader
@@ -878,6 +877,7 @@ async fn verify_mempool_lifecycle(
     assert_eq!(full_page.entries.len(), 3);
 
     verify_snapshot_continuation(mp_reader, &page1).await?;
+    verify_snapshot_walk_survives_inserts(mp_writer, mp_reader, &page1, epoch).await?;
     mp_writer
         .replace_snapshot(&entries, UnixTimestampMillis::new(1_700_000_001_500), tip)
         .await?;
@@ -928,6 +928,72 @@ async fn verify_mempool_lifecycle(
         Err(PostgresStoreError::MempoolUnavailable)
     ));
     Ok(())
+}
+
+async fn verify_snapshot_walk_survives_inserts(
+    writer: &mut zinder_postgres::PostgresMempoolWriter,
+    reader: &zinder_postgres::PostgresMempoolReader,
+    first: &zinder_postgres::PostgresMempoolSnapshotPage,
+    epoch: zinder_core::ChainEpoch,
+) -> Result<()> {
+    let now = UnixTimestampMillis::now();
+    let before_position = make_mempool_entry(0, 128, epoch)?;
+    let after_position = make_mempool_entry(4, 128, epoch)?;
+    let added_txids = [
+        before_position.transaction_id(),
+        after_position.transaction_id(),
+    ];
+    writer
+        .apply_delta(
+            &PostgresMempoolDelta {
+                added: vec![(before_position, now), (after_position, now)],
+                invalidated: Vec::new(),
+                mined: Vec::new(),
+            },
+            100,
+        )
+        .await?;
+
+    let mut next_cursor = first.next_cursor.clone();
+    for seed in [2, 3] {
+        let cursor = next_cursor
+            .as_ref()
+            .ok_or_else(|| eyre!("missing continuation"))?;
+        let page = reader
+            .snapshot_page(Some(cursor), NonZeroU32::MIN, 1_200)
+            .await?;
+        assert_eq!(page.events_resume_cursor, first.events_resume_cursor);
+        assert_eq!(page.entries, [make_mempool_entry(seed, 700, epoch)?]);
+        next_cursor = page.next_cursor;
+    }
+    assert!(next_cursor.is_none());
+
+    let anchor = first
+        .events_resume_cursor
+        .as_ref()
+        .ok_or_else(|| eyre!("missing event anchor"))?;
+    let events = reader
+        .events_after(Some(reader.decode_event_cursor(anchor)?), NonZeroU32::MAX)
+        .await?;
+    assert_eq!(
+        events
+            .iter()
+            .map(zinder_store::MempoolEventEnvelope::transaction_id)
+            .collect::<Vec<_>>(),
+        added_txids
+    );
+
+    writer
+        .apply_delta(
+            &PostgresMempoolDelta {
+                added: vec![(make_mempool_entry(2, 128, epoch)?, now)],
+                invalidated: Vec::new(),
+                mined: Vec::new(),
+            },
+            100,
+        )
+        .await?;
+    assert_snapshot_expired(reader, first).await
 }
 
 async fn assert_snapshot_expired(

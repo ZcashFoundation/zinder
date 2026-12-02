@@ -148,8 +148,9 @@ impl PostgresMempoolReader {
 
     /// Reads one bounded mempool snapshot page (`<= max_encoded_bytes`, default 3.5 MiB).
     ///
-    /// Pass the preceding page's `next_cursor` to preserve the original event resume anchor.
-    /// If the live snapshot changes, restart the walk after [`PostgresStoreError::SnapshotCursorExpired`].
+    /// Pass the preceding page's `next_cursor` to preserve the original entries and event anchor
+    /// across inserts. If an entry is removed or replaced, or the snapshot is reset, restart
+    /// the walk after [`PostgresStoreError::SnapshotCursorExpired`].
     ///
     /// Fails closed with [`PostgresStoreError::MempoolUnavailable`] when `mempool_writer_state`
     /// is missing or its `heartbeat_expires_at` has elapsed (`<= clock_timestamp()`).
@@ -171,22 +172,29 @@ impl PostgresMempoolReader {
         let after_bytes = continuation.map(|(cursor, _)| cursor.after_transaction_id.as_bytes());
         let limit_i64 = i64::from(max_entries.get().saturating_add(1));
         let byte_cap = max_encoded_bytes.max(1);
-        let network = self.network;
-        let auth_key = self.cursor_auth_key;
+        let (network, auth_key) = (self.network, self.cursor_auth_key);
 
         self.pool
             .with_read_transaction("reading postgres mempool snapshot page", move |txn| {
                 Box::pin(async move {
                     let state = read_live_mempool_state(&txn, &schema, &expected_net).await?;
-                    state.require_snapshot(continuation.map(|(_, generation)| generation))?;
+                    let continuation_generation = continuation.map(|(_, generation)| generation);
+                    state.require_snapshot(continuation_generation)?;
+                    let generation = continuation_generation.unwrap_or_else(|| state.generation());
                     let rows = if let Some(after) = after_bytes {
+                        let as_of_sequence = u64_to_i64(generation.1, "snapshot event sequence")?;
                         let sql = format!(
                             "SELECT transaction_id, entry_bytes FROM {schema}.mempool_tx \
-                         WHERE transaction_id > $1 ORDER BY transaction_id ASC LIMIT $2"
+                         WHERE transaction_id > $1 AND added_sequence <= $3 \
+                         ORDER BY transaction_id ASC LIMIT $2"
                         );
                         txn.query_typed(
                             &sql,
-                            &[(&after.as_slice(), Type::BYTEA), (&limit_i64, Type::INT8)],
+                            &[
+                                (&after.as_slice(), Type::BYTEA),
+                                (&limit_i64, Type::INT8),
+                                (&as_of_sequence, Type::INT8),
+                            ],
                         )
                         .await
                         .map_err(|err| PostgresStoreError::sql("querying paged mempool_tx", &err))?
@@ -216,13 +224,8 @@ impl PostgresMempoolReader {
                         )
                         .await?
                     };
-                    let (events_resume_cursor, next_cursor) = snapshot_cursors(
-                        network,
-                        auth_key,
-                        anchor,
-                        next_after_txid,
-                        state.generation(),
-                    )?;
+                    let (events_resume_cursor, next_cursor) =
+                        snapshot_cursors(network, auth_key, anchor, next_after_txid, generation)?;
 
                     Ok((
                         txn,
@@ -391,8 +394,10 @@ impl LiveMempoolState {
     }
 
     fn require_snapshot(&self, continuation: Option<(u64, u64)>) -> Result<(), PostgresStoreError> {
-        if let Some(generation) = continuation
-            && (!self.certified || generation != self.generation())
+        if let Some((snapshot_epoch, as_of_sequence)) = continuation
+            && (!self.certified
+                || snapshot_epoch != self.snapshot_epoch
+                || as_of_sequence > self.latest_sequence)
         {
             return Err(PostgresStoreError::SnapshotCursorExpired);
         }

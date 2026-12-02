@@ -285,7 +285,9 @@ impl PostgresMempoolWriter {
         let floor_i64 = u64_to_i64(pruned_floor, "oldest_retained_sequence")?;
         let expected_term = self.writer_term;
 
-        self.pool
+        let snapshot_epoch = self.snapshot_epoch;
+        self.snapshot_epoch = self
+            .pool
             .with_write_transaction("applying postgres mempool delta", move |txn| {
                 Box::pin(async move {
                     let lease = MempoolLeaseExpectation {
@@ -295,7 +297,7 @@ impl PostgresMempoolWriter {
                         expected_term,
                     };
                     verify_mempool_lease_txn(&txn, &schema, &lease).await?;
-                    apply_mempool_rows_txn(
+                    let invalidates_snapshot = apply_mempool_rows_txn(
                         &txn,
                         &schema,
                         &prepared.removals,
@@ -303,18 +305,20 @@ impl PostgresMempoolWriter {
                         &prepared.envelopes,
                     )
                     .await?;
+                    let next_snapshot_epoch = snapshot_epoch + u64::from(invalidates_snapshot);
                     prune_and_advance_mempool_state_txn(
                         &txn,
                         &schema,
                         MempoolStateAdvance {
                             floor_i64,
+                            snapshot_epoch: u64_to_i64(next_snapshot_epoch, "snapshot_epoch")?,
                             new_latest_i64,
                             ttl_secs,
                             term_i64,
                         },
                     )
                     .await?;
-                    Ok((txn, ()))
+                    Ok((txn, next_snapshot_epoch))
                 })
             })
             .await?;
@@ -503,6 +507,7 @@ async fn write_snapshot_rows_txn(
 #[derive(Clone, Copy)]
 struct MempoolStateAdvance {
     floor_i64: i64,
+    snapshot_epoch: i64,
     new_latest_i64: i64,
     ttl_secs: f64,
     term_i64: i64,
@@ -526,7 +531,7 @@ async fn prune_and_advance_mempool_state_txn(
             "UPDATE {schema}.mempool_writer_state \
              SET latest_sequence = $1, oldest_retained_sequence = $2, \
                  heartbeat_expires_at = clock_timestamp() + make_interval(secs => $3), \
-                 updated_at = clock_timestamp() \
+                 updated_at = clock_timestamp(), snapshot_epoch = $5 \
              WHERE id = 1 AND writer_term = $4"
         ),
         &[
@@ -534,6 +539,7 @@ async fn prune_and_advance_mempool_state_txn(
             (&advance.floor_i64, Type::INT8),
             (&advance.ttl_secs, Type::FLOAT8),
             (&advance.term_i64, Type::INT8),
+            (&advance.snapshot_epoch, Type::INT8),
         ],
     )
     .await
@@ -605,16 +611,19 @@ async fn apply_mempool_rows_txn(
     removals: &[[u8; 32]],
     additions: &[([u8; 32], i64, Vec<u8>)],
     envelopes: &[(i64, Vec<u8>)],
-) -> Result<(), PostgresStoreError> {
-    if !removals.is_empty() {
+) -> Result<bool, PostgresStoreError> {
+    let mut invalidates_snapshot = if removals.is_empty() {
+        false
+    } else {
         let rm_slices: Vec<&[u8]> = removals.iter().map(AsRef::as_ref).collect();
         txn.execute_typed(
             &format!("DELETE FROM {schema}.mempool_tx WHERE transaction_id = ANY($1::bytea[])"),
             &[(&rm_slices, Type::BYTEA_ARRAY)],
         )
         .await
-        .map_err(|err| PostgresStoreError::sql("deleting removed mempool_tx rows", &err))?;
-    }
+        .map_err(|err| PostgresStoreError::sql("deleting removed mempool_tx rows", &err))?
+            > 0
+    };
     if !additions.is_empty() {
         let mut txids: Vec<&[u8]> = Vec::with_capacity(additions.len());
         let mut seqs = Vec::with_capacity(additions.len());
@@ -624,21 +633,29 @@ async fn apply_mempool_rows_txn(
             seqs.push(*seq);
             blobs.push(blob.as_slice());
         }
+        // The outer SELECT shares the upsert's statement snapshot and sees only preexisting rows.
         let sql = format!(
-            "INSERT INTO {schema}.mempool_tx (transaction_id, added_sequence, entry_bytes) \
-             SELECT * FROM unnest($1::bytea[], $2::int8[], $3::bytea[]) \
-             ON CONFLICT (transaction_id) DO UPDATE SET added_sequence = EXCLUDED.added_sequence, entry_bytes = EXCLUDED.entry_bytes"
+            "WITH upserted AS (
+                 INSERT INTO {schema}.mempool_tx (transaction_id, added_sequence, entry_bytes)
+                 SELECT * FROM unnest($1::bytea[], $2::int8[], $3::bytea[])
+                 ON CONFLICT (transaction_id) DO UPDATE
+                 SET added_sequence = EXCLUDED.added_sequence, entry_bytes = EXCLUDED.entry_bytes
+             )
+             SELECT EXISTS (SELECT 1 FROM {schema}.mempool_tx WHERE transaction_id = ANY($1))"
         );
-        txn.execute_typed(
-            &sql,
-            &[
-                (&txids, Type::BYTEA_ARRAY),
-                (&seqs, Type::INT8_ARRAY),
-                (&blobs, Type::BYTEA_ARRAY),
-            ],
-        )
-        .await
-        .map_err(|err| PostgresStoreError::sql("upserting added mempool_tx rows", &err))?;
+        let row = txn
+            .query_typed_one(
+                &sql,
+                &[
+                    (&txids, Type::BYTEA_ARRAY),
+                    (&seqs, Type::INT8_ARRAY),
+                    (&blobs, Type::BYTEA_ARRAY),
+                ],
+            )
+            .await
+            .map_err(|err| PostgresStoreError::sql("upserting added mempool_tx rows", &err))?;
+        invalidates_snapshot |= row.get::<_, bool>(0);
     }
-    insert_mempool_envelopes(txn, schema, envelopes).await
+    insert_mempool_envelopes(txn, schema, envelopes).await?;
+    Ok(invalidates_snapshot)
 }
