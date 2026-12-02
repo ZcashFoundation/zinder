@@ -60,7 +60,7 @@ use zebra_chain::{
     work::difficulty::CompactDifficulty,
 };
 use zinder_core::{
-    BlockHeight, Network, NetworkUpgradeActivations,
+    BlockHeight, ConsensusBranchId, Network, NetworkUpgradeActivation, NetworkUpgradeActivations,
     TransactionComponentCounts as CoreTransactionComponentCounts, ZIP317_GRACE_ACTIONS,
     wire::{
         POST_QUANTUM_LOOKUP_FORMAT, encode_bip70_chain_name, encode_post_quantum_lookup,
@@ -103,6 +103,7 @@ use zinder_proto::v1::{
     },
     wallet::{
         self, AddressLookup, BlockSelectorRequest, BroadcastTransactionRequest,
+        NetworkUpgradeActivationsRequest, NetworkUpgradeActivationsResponse,
         SettledTipBlockRequest, TransactionRequest, VisibleTipBlockRequest, address_lookup,
         broadcast_transaction_response, chain_event_envelope, event_stream_start,
         mempool_event_envelope, transaction_location, wallet_query_client::WalletQueryClient,
@@ -2212,6 +2213,20 @@ impl CipherscanRestAdapter {
 
     async fn fetch_tip_height(&self) -> Result<u32, CipherscanRestError> {
         Ok(self.fetch_visible_tip_block().await?.height)
+    }
+
+    /// Fetches the network-upgrade table the canonical writer admitted from
+    /// its node, as the Explorer does, so activation heights never come from
+    /// library defaults.
+    async fn fetch_network_upgrade_activations(
+        &self,
+    ) -> Result<NetworkUpgradeActivations, CipherscanRestError> {
+        let response = self
+            .wallet_client()
+            .network_upgrade_activations(NetworkUpgradeActivationsRequest {})
+            .await?
+            .into_inner();
+        network_upgrade_activations_from_response(self.network, response)
     }
 
     async fn fetch_visible_tip_block(&self) -> Result<wallet::BlockId, CipherscanRestError> {
@@ -6581,9 +6596,12 @@ async fn usage_clock(
     Query(query): Query<UsageClockQuery>,
 ) -> Result<Response, CipherscanRestError> {
     let period = query.period.unwrap_or_else(|| String::from("1y"));
-    let tip = adapter.fetch_visible_tip_block().await?;
+    let (tip, activations) = tokio::try_join!(
+        adapter.fetch_visible_tip_block(),
+        adapter.fetch_network_upgrade_activations(),
+    )?;
     let window = usage_clock_window(
-        &zebra_network_for(adapter.network)?,
+        &activations,
         tip.height,
         usage_clock_period_seconds(&period),
         MAX_USAGE_CLOCK_BLOCKS,
@@ -10400,11 +10418,12 @@ struct UsageClockWindow {
 /// adds up to `period_seconds`, it reaches genesis, or it holds `block_cap`
 /// blocks. `None` asks for as much history as the cap allows.
 ///
-/// Spacing comes from the pinned `zebra-chain` cohort at each height, so a
-/// window that crosses NU7 counts 75-second blocks before activation and
-/// 25-second blocks after it.
+/// Era boundaries come from `activations`, the node-reported table the writer
+/// admitted. Only each upgrade's target spacing comes from the pinned
+/// `zebra-chain` cohort, so a window that crosses NU7 counts 75-second blocks
+/// before the node's NU7 height and 25-second blocks after it.
 fn usage_clock_window(
-    zebra_network: &ZebraNetwork,
+    activations: &NetworkUpgradeActivations,
     tip_height: u32,
     period_seconds: Option<u64>,
     block_cap: u32,
@@ -10415,11 +10434,11 @@ fn usage_clock_window(
     loop {
         // Target spacing is constant from the activation of the upgrade
         // active at `next_height` up to `next_height`.
-        let spacing_seconds =
-            u64::from(target_block_spacing_seconds(zebra_network, next_height)?).max(1);
-        let era_start_height = NetworkUpgrade::current(zebra_network, zebra_height(next_height)?)
-            .activation_height(zebra_network)
-            .map_or(0, |activation| activation.0.min(next_height));
+        let active_upgrade = activations.active_at(BlockHeight::new(next_height));
+        let spacing_seconds = upgrade_target_spacing_seconds(active_upgrade)?;
+        let era_start_height = active_upgrade
+            .map_or(0, |activation| activation.activation_height.value())
+            .min(next_height);
         let era_block_count = next_height - era_start_height + 1;
         let included_blocks = u32::try_from(remaining_seconds.div_ceil(spacing_seconds))
             .unwrap_or(u32::MAX)
@@ -10438,6 +10457,55 @@ fn usage_clock_window(
         }
         next_height = start_height - 1;
     }
+}
+
+/// Target spacing, in seconds, of the upgrade `active_upgrade` names, or of
+/// the pre-Overwinter rules when no advertised upgrade is active yet.
+///
+/// The node's table supplies the upgrade by consensus branch id. The spacing
+/// comes from the pinned `zebra-chain` cohort, and an upgrade the cohort does
+/// not know fails instead of guessing a spacing.
+fn upgrade_target_spacing_seconds(
+    active_upgrade: Option<&NetworkUpgradeActivation>,
+) -> Result<u64, CipherscanRestError> {
+    let upgrade = match active_upgrade {
+        None => NetworkUpgrade::Genesis,
+        Some(activation) => NetworkUpgrade::try_from(activation.branch_id.value()).map_err(
+            |_| {
+                chain_economics_unavailable(format!(
+                    "the pinned zebra-chain release has no target spacing for network upgrade {} (branch id {:#010x})",
+                    activation.name,
+                    activation.branch_id.value()
+                ))
+            },
+        )?,
+    };
+    u64::try_from(upgrade.target_spacing().num_seconds())
+        .ok()
+        .filter(|seconds| *seconds > 0)
+        .ok_or_else(|| chain_economics_unavailable("target block spacing is out of range"))
+}
+
+/// Decodes `WalletQuery.NetworkUpgradeActivations` the way the Explorer does.
+fn network_upgrade_activations_from_response(
+    network: Network,
+    response: NetworkUpgradeActivationsResponse,
+) -> Result<NetworkUpgradeActivations, CipherscanRestError> {
+    let activations = response
+        .activations
+        .into_iter()
+        .map(|activation| NetworkUpgradeActivation {
+            branch_id: ConsensusBranchId::new(activation.consensus_branch_id),
+            activation_height: BlockHeight::new(activation.activation_height),
+            name: activation.name,
+        })
+        .collect();
+    NetworkUpgradeActivations::new(network, activations).map_err(|error| {
+        tonic::Status::data_loss(format!(
+            "WalletQuery.NetworkUpgradeActivations returned an invalid table: {error}"
+        ))
+        .into()
+    })
 }
 
 fn usage_clock_period_seconds(period: &str) -> Option<u64> {
@@ -22454,27 +22522,50 @@ mod tests {
         assert_eq!(json!(usage_clock_peak_to_low_ratio(10, 5)), json!(2.0));
     }
 
-    /// NU7 activation height from the pinned `zebra-chain` cohort, so a
-    /// cohort bump that moves it moves these tests with it.
-    fn mainnet_nu7_height() -> Result<u32, CipherscanRestError> {
-        NetworkUpgrade::Nu7
-            .activation_height(&zebra_network_for(Network::ZcashMainnet)?)
-            .map(|height| height.0)
-            .ok_or_else(|| chain_economics_unavailable("Mainnet NU7 activation height"))
+    /// NU7 height in the node-reported test table. It matches no built-in
+    /// `zebra-chain` schedule, so era boundaries taken from library defaults
+    /// instead of the node's table fail these tests.
+    const NODE_NU7_HEIGHT: u32 = 2_000_000;
+
+    /// The testkit's node-reported Regtest table with NU7 moved to
+    /// [`NODE_NU7_HEIGHT`], standing in for a node with its own schedule.
+    fn node_reported_activations() -> Result<NetworkUpgradeActivations, CipherscanRestError> {
+        let activations = zinder_testkit::sample_regtest_upgrade_activations()
+            .activations()
+            .iter()
+            .cloned()
+            .map(|mut activation| {
+                if activation.name == "NU7" {
+                    activation.activation_height = BlockHeight::new(NODE_NU7_HEIGHT);
+                }
+                activation
+            })
+            .collect();
+        NetworkUpgradeActivations::new(Network::ZcashRegtest, activations)
+            .map_err(|error| chain_economics_unavailable(error.to_string()))
+    }
+
+    fn node_target_spacing_seconds(
+        activations: &NetworkUpgradeActivations,
+        height: u32,
+    ) -> Result<i64, CipherscanRestError> {
+        let spacing =
+            upgrade_target_spacing_seconds(activations.active_at(BlockHeight::new(height)))?;
+        i64::try_from(spacing).map_err(|error| chain_economics_unavailable(error.to_string()))
     }
     const THIRTY_DAYS_SECONDS: i64 = 30 * 86_400;
 
-    /// Builds the usage-clock response for `period` over a synthetic Mainnet
-    /// chain whose blocks arrive exactly at target spacing, ending at
-    /// `tip_height`.
+    /// Builds the usage-clock response for `period` over a synthetic chain
+    /// that follows [`node_reported_activations`] and whose blocks arrive
+    /// exactly at target spacing, ending at `tip_height`.
     fn synthetic_usage_clock(
         tip_height: u32,
         period: &str,
         block_cap: u32,
     ) -> Result<(UsageClockWindow, Value), CipherscanRestError> {
-        let mainnet = zebra_network_for(Network::ZcashMainnet)?;
+        let activations = node_reported_activations()?;
         let window = usage_clock_window(
-            &mainnet,
+            &activations,
             tip_height,
             usage_clock_period_seconds(period),
             block_cap,
@@ -22482,8 +22573,7 @@ mod tests {
         let tip_time_unix_seconds = 1_900_000_000_i64;
         let mut first_block_time_unix_seconds = tip_time_unix_seconds;
         for height in (window.start_height + 1)..=window.end_height {
-            first_block_time_unix_seconds -=
-                i64::from(target_block_spacing_seconds(&mainnet, height)?);
+            first_block_time_unix_seconds -= node_target_spacing_seconds(&activations, height)?;
         }
         let block_count = window.end_height - window.start_height + 1;
         let distribution = explorer::BlockActivityDistributionResponse {
@@ -22501,15 +22591,14 @@ mod tests {
         tip_height: u32,
         expected_start_height: u32,
     ) -> Result<(), CipherscanRestError> {
-        let mainnet = zebra_network_for(Network::ZcashMainnet)?;
+        let activations = node_reported_activations()?;
         let (window, clock) = synthetic_usage_clock(tip_height, "30d", u32::MAX)?;
 
         assert_eq!(window.start_height, expected_start_height);
         assert!(!window.block_cap_reached);
         // The first sampled block stands for its own spacing before its time,
         // so the window covers exactly the 30 days the label names.
-        let first_block_spacing =
-            i64::from(target_block_spacing_seconds(&mainnet, window.start_height)?);
+        let first_block_spacing = node_target_spacing_seconds(&activations, window.start_height)?;
         assert_eq!(
             clock["coveredSeconds"]
                 .as_i64()
@@ -22545,14 +22634,14 @@ mod tests {
     fn usage_clock_period_before_nu7_counts_75_second_blocks() -> Result<(), CipherscanRestError> {
         // 30 days at 75 seconds is 34,560 blocks.
         // The last block before NU7 ends a window of 75-second blocks.
-        let tip_height = mainnet_nu7_height()? - 1;
+        let tip_height = NODE_NU7_HEIGHT - 1;
         assert_usage_clock_covers_thirty_days(tip_height, tip_height - 34_559)
     }
 
     #[test]
     fn usage_clock_period_after_nu7_counts_25_second_blocks() -> Result<(), CipherscanRestError> {
         // 30 days at 25 seconds is 103,680 blocks.
-        let tip_height = mainnet_nu7_height()? + 200_000;
+        let tip_height = NODE_NU7_HEIGHT + 200_000;
         assert_usage_clock_covers_thirty_days(tip_height, tip_height - 103_679)
     }
 
@@ -22561,9 +22650,47 @@ mod tests {
     -> Result<(), CipherscanRestError> {
         // 10 days after activation at 25 seconds is 34,560 blocks, and the
         // other 20 days before it at 75 seconds is 23,040 blocks.
-        let nu7_height = mainnet_nu7_height()?;
+        let nu7_height = NODE_NU7_HEIGHT;
         let tip_height = nu7_height + 34_560 - 1;
         assert_usage_clock_covers_thirty_days(tip_height, nu7_height - 23_040)
+    }
+
+    #[test]
+    fn usage_clock_window_refuses_an_upgrade_the_cohort_has_no_spacing_for()
+    -> Result<(), CipherscanRestError> {
+        let mut entries = node_reported_activations()?.activations().to_vec();
+        entries.push(NetworkUpgradeActivation {
+            branch_id: ConsensusBranchId::new(0xffff_0001),
+            activation_height: BlockHeight::new(NODE_NU7_HEIGHT + 1_000),
+            name: "NU8".to_owned(),
+        });
+        let activations = NetworkUpgradeActivations::new(Network::ZcashRegtest, entries)
+            .map_err(|error| chain_economics_unavailable(error.to_string()))?;
+
+        // An announced upgrade above the tip does not affect the window.
+        let below_unknown = usage_clock_window(
+            &activations,
+            NODE_NU7_HEIGHT + 999,
+            usage_clock_period_seconds("30d"),
+            MAX_USAGE_CLOCK_BLOCKS,
+        )?;
+        assert_eq!(
+            below_unknown.start_height,
+            NODE_NU7_HEIGHT + 999 - (MAX_USAGE_CLOCK_BLOCKS - 1)
+        );
+
+        // Once it is active, the adapter fails instead of guessing a spacing.
+        let past_unknown = usage_clock_window(
+            &activations,
+            NODE_NU7_HEIGHT + 1_000,
+            usage_clock_period_seconds("30d"),
+            MAX_USAGE_CLOCK_BLOCKS,
+        );
+        assert!(matches!(
+            past_unknown,
+            Err(CipherscanRestError::ChainEconomicsUnavailable(reason)) if reason.contains("NU8")
+        ));
+        Ok(())
     }
 
     #[test]
@@ -22575,10 +22702,10 @@ mod tests {
         assert_eq!(clock["periodCapped"], json!(false));
 
         let (all_window, all_clock) =
-            synthetic_usage_clock(mainnet_nu7_height()?, "all", MAX_USAGE_CLOCK_BLOCKS)?;
+            synthetic_usage_clock(NODE_NU7_HEIGHT, "all", MAX_USAGE_CLOCK_BLOCKS)?;
         assert_eq!(
             all_window.start_height,
-            mainnet_nu7_height()? - (MAX_USAGE_CLOCK_BLOCKS - 1)
+            NODE_NU7_HEIGHT - (MAX_USAGE_CLOCK_BLOCKS - 1)
         );
         assert_eq!(all_clock["periodCapped"], json!(true));
         Ok(())
