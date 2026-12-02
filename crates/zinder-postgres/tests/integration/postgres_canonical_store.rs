@@ -1,7 +1,9 @@
 use std::num::{NonZeroU16, NonZeroU32};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use eyre::{Result, eyre};
 use secrecy::{ExposeSecret as _, SecretString};
 use tempfile::TempDir;
@@ -24,13 +26,15 @@ use zinder_postgres::{
     PostgresStoreError, PostgresWriterConfig, probe_ready_store,
 };
 use zinder_proto::wire::decode_projected_block_nullifiers;
-use zinder_segment_store::{FsSegmentBlobStore, SegmentBlobStore};
+use zinder_segment_store::{
+    FsSegmentBlobStore, SegmentBlobError, SegmentBlobKey, SegmentBlobStore, SegmentBlobStoreUsage,
+};
 use zinder_store::{
     CanonicalBuildBlock, CanonicalReorgPolicy, CanonicalStoreBuildPlan, ChainEvent,
     ChainEventStreamFamily, CompactBlockSpliceSelection, EncodedCompactBlockOutput,
-    EncodedCompactBlockPayload, EncodedCompactBlockRangeRequest, EventStreamStartPosition,
-    HeightOrder, RawBlobRetention, ShieldedProjectionSelection, SnapshotPageCursorAnchor,
-    StreamCursorTokenV1, TreeStateLookup, TreeStateReplayOutcome,
+    EncodedCompactBlockPayload, EncodedCompactBlockRange, EncodedCompactBlockRangeRequest,
+    EventStreamStartPosition, HeightOrder, RawBlobRetention, ShieldedProjectionSelection,
+    SnapshotPageCursorAnchor, StreamCursorTokenV1, TreeStateLookup, TreeStateReplayOutcome,
 };
 use zinder_testkit::sample_regtest_upgrade_activations;
 
@@ -1679,7 +1683,7 @@ async fn live_append_buffers_settled_blocks_until_full_segment_chunk() -> Result
     let env = PostgresTestEnv::setup("buffered_sealing").await?;
     let activations = sample_regtest_upgrade_activations();
     let network = activations.network();
-    let mut blocks = build_synthetic_chain(network, 6, 11, false);
+    let mut blocks = build_synthetic_chain(network, 9, 11, false);
     let blk4_id = BlockId::new(BlockHeight::new(4), blocks[3].facts.block_header.block_hash);
     let blk5_id = BlockId::new(BlockHeight::new(5), blocks[4].facts.block_header.block_hash);
     let initial: Vec<_> = blocks.drain(0..3).collect();
@@ -1695,9 +1699,9 @@ async fn live_append_buffers_settled_blocks_until_full_segment_chunk() -> Result
         build_buffered_sealing_baseline(&env, &activations, initial, tip3, settled2).await?;
     assert_eq!(writer.sealed_tip_height(), BlockHeight::new(2));
 
-    let [blk4, blk5, blk6]: [_; 3] = blocks
+    let [blk4, blk5, blk6, blk7, blk8, blk9]: [_; 6] = blocks
         .try_into()
-        .map_err(|_| eyre!("expected 3 remaining synthetic blocks"))?;
+        .map_err(|_| eyre!("expected 6 remaining synthetic blocks"))?;
     for (idx, (blk, settled_id)) in [(blk4, tip3), (blk5, blk4_id)].into_iter().enumerate() {
         let ts = 1_700_000_001_000 + u64::try_from(idx)? * 1_000;
         writer
@@ -1739,8 +1743,100 @@ async fn live_append_buffers_settled_blocks_until_full_segment_chunk() -> Result
         .await?;
     assert_eq!(reopened.sealed_tip_height(), BlockHeight::new(5));
     assert_eq!(reopened.sequence_digest().block_count(), 5);
-    assert_buffered_settled_state(&env, network, 2, 1, 6).await?;
+    assert_buffered_settled_state(&env, network, 2, 4, 6).await?;
+    assert_overlap_point_reads(&env, network, blk5_id).await?;
+    Box::pin(advance_overlap(
+        &mut reopened,
+        &activations,
+        [blk7, blk8, blk9],
+    ))
+    .await?;
+    assert_eq!(reopened.sealed_tip_height(), BlockHeight::new(8));
+    assert_overlap_pruned_and_falls_back(&env, network).await?;
+
     env.cleanup().await
+}
+
+async fn assert_overlap_pruned_and_falls_back(
+    env: &PostgresTestEnv,
+    network: Network,
+) -> Result<()> {
+    assert_eq!(
+        env.count_query("SELECT MIN(height) FROM {schema}.live_tail_block")
+            .await?,
+        6,
+    );
+    assert_buffered_settled_state(env, network, 3, 4, 9).await?;
+    let removed = env.count_query(
+        "WITH removed AS (DELETE FROM {schema}.live_tail_block WHERE height = 7 RETURNING height)
+         SELECT COUNT(*) FROM removed",
+    ).await?;
+    assert_eq!(removed, 1);
+    assert_buffered_settled_state(env, network, 3, 3, 9).await?;
+
+    Ok(())
+}
+
+async fn assert_overlap_point_reads(
+    env: &PostgresTestEnv,
+    network: Network,
+    block: BlockId,
+) -> Result<()> {
+    let empty_segments = TempDir::new()?;
+    let config = PostgresReaderConfig {
+        blob_store: Arc::new(FsSegmentBlobStore::open(empty_segments.path())?),
+        ..env.reader_config(network, false)
+    };
+    let (_, snapshot, _) = PostgresCanonicalReader::open(config).await?;
+    let by_hash = snapshot
+        .encoded_compact_block_by_hash(block.hash, CompactBlockSpliceSelection::FULL_BLOCK)
+        .await?;
+    let by_height = snapshot
+        .encoded_compact_block_at(block.height, CompactBlockSpliceSelection::FULL_BLOCK)
+        .await?;
+    assert!(by_hash.is_some());
+    assert_eq!(by_hash, by_height);
+    let next = block.height.value() + 1;
+    let request = EncodedCompactBlockRangeRequest {
+        range: BlockHeightRange::inclusive(block.height, BlockHeight::new(next)),
+        ..encoded_range_request(next, HeightOrder::Ascending)
+    };
+    let range = snapshot
+        .encoded_compact_block_range_up_to(request, None)
+        .await?
+        .ok_or_else(|| eyre!("missing range crossing the seal"))?;
+    assert_eq!(encoded_heights(range)?, vec![block.height.value(), next]);
+    Ok(())
+}
+
+async fn advance_overlap(
+    writer: &mut PostgresCanonicalWriter,
+    activations: &NetworkUpgradeActivations,
+    blocks: [CanonicalBuildBlock; 3],
+) -> Result<()> {
+    let mut settled = BlockId::new(
+        BlockHeight::new(6),
+        blocks[0].facts.block_header.parent_hash,
+    );
+    for block in blocks {
+        let header = &block.facts.block_header;
+        let next = BlockId::new(header.height, header.block_hash);
+        writer
+            .commit_live_append(
+                LiveAppendCommit {
+                    block,
+                    subtree_roots: Vec::new(),
+                    settled_tip: settled,
+                    created_at: UnixTimestampMillis::new(
+                        1_700_000_004_000 + u64::from(next.height.value()),
+                    ),
+                },
+                activations,
+            )
+            .await?;
+        settled = next;
+    }
+    Ok(())
 }
 
 async fn build_buffered_sealing_baseline(
@@ -1822,14 +1918,245 @@ async fn assert_buffered_settled_state(
         .await?
         .ok_or_else(|| eyre!("missing range up to {expected_tip}"))?;
     assert_eq!(full.block_count, usize::try_from(expected_tip)?);
-    assert_eq!(
-        snap.compact_blocks_in_range(BlockHeightRange::inclusive(
+    let lossless = snap
+        .compact_blocks_in_range(BlockHeightRange::inclusive(
             BlockHeight::new(1),
             BlockHeight::new(expected_tip),
         ))
-        .await?
-        .len(),
-        usize::try_from(expected_tip)?
+        .await?;
+    assert!(
+        lossless
+            .iter()
+            .map(|block| block.height().value())
+            .eq(1..=expected_tip)
     );
+    let descending = snap
+        .encoded_compact_block_range_up_to(
+            encoded_range_request(expected_tip, HeightOrder::Descending),
+            None,
+        )
+        .await?
+        .ok_or_else(|| eyre!("missing descending range"))?;
+    assert!(
+        encoded_heights(descending)?
+            .into_iter()
+            .eq((1..=expected_tip).rev())
+    );
+    Ok(())
+}
+
+#[derive(Debug)]
+struct SegmentRangeProbe {
+    inner: Arc<dyn SegmentBlobStore>,
+    keys: Vec<SegmentBlobKey>,
+    calls: [AtomicUsize; 4],
+    waiting: AtomicUsize,
+    started: tokio::sync::Notify,
+    gate: tokio::sync::Semaphore,
+}
+
+struct PendingRange<'a>(&'a AtomicUsize);
+
+impl Drop for PendingRange<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[async_trait::async_trait]
+impl SegmentBlobStore for SegmentRangeProbe {
+    async fn put(&self, key: SegmentBlobKey, content: Bytes) -> Result<(), SegmentBlobError> {
+        self.inner.put(key, content).await
+    }
+
+    async fn head(&self, key: SegmentBlobKey) -> Result<Option<u64>, SegmentBlobError> {
+        self.inner.head(key).await
+    }
+
+    async fn read_range(
+        &self,
+        key: SegmentBlobKey,
+        expected_len: u64,
+        offset: u64,
+        len: usize,
+    ) -> Result<Bytes, SegmentBlobError> {
+        if let Some(position) = self.keys.iter().position(|candidate| *candidate == key) {
+            let previous = self.calls[position].fetch_add(1, Ordering::SeqCst);
+            if (position == 0 && previous >= 2) || position == 1 {
+                self.waiting.fetch_add(1, Ordering::SeqCst);
+                let _pending = PendingRange(&self.waiting);
+                self.started.notify_one();
+                let _permit = self.gate.acquire().await;
+            } else {
+                self.started.notify_one();
+            }
+        }
+        self.inner.read_range(key, expected_len, offset, len).await
+    }
+
+    async fn verify(&self, key: SegmentBlobKey, expected_len: u64) -> Result<(), SegmentBlobError> {
+        self.inner.verify(key, expected_len).await
+    }
+
+    async fn usage(&self) -> Result<Option<SegmentBlobStoreUsage>, SegmentBlobError> {
+        self.inner.usage().await
+    }
+}
+
+async fn build_prefetch_baseline(env: &PostgresTestEnv) -> Result<(Network, Vec<SegmentBlobKey>)> {
+    let activations = sample_regtest_upgrade_activations();
+    let network = activations.network();
+    let blocks = build_synthetic_chain(network, 8, 21, false);
+    let tip = BlockId::new(BlockHeight::new(8), blocks[7].facts.block_header.block_hash);
+    let plan = CanonicalStoreBuildPlan::complete(
+        &activations,
+        0,
+        tip,
+        RawBlobRetention::None,
+        CanonicalReorgPolicy::new(1)?,
+    )?;
+    let mut builder = PostgresCanonicalBuilder::begin_construction(
+        env.writer_config("prefetch", 2, Duration::from_secs(30)),
+        plan,
+        CURSOR_AUTH_KEY,
+    )
+    .await?;
+    builder.bulk_load_blocks(blocks, Vec::new()).await?;
+    let (_writer, _) = builder
+        .finish_baseline(
+            tip,
+            UnixTimestampMillis::new(1_700_000_010_000),
+            &activations,
+        )
+        .await?;
+    let (client, conn) = tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(conn);
+    let keys = client.query(&format!(
+        "SELECT shielded_content_sha256 FROM {}.settled_segment_catalog ORDER BY start_height",
+        env.schema_name,
+    ), &[]).await?.iter().map(|row| {
+        let digest: &[u8] = row.get(0);
+        Ok(SegmentBlobKey::from_sha256(digest.try_into()?))
+    }).collect::<Result<Vec<_>>>()?;
+    driver.abort();
+    assert_eq!(keys.len(), 4);
+    Ok((network, keys))
+}
+
+fn encoded_range_request(end: u32, order: HeightOrder) -> EncodedCompactBlockRangeRequest {
+    EncodedCompactBlockRangeRequest {
+        range: BlockHeightRange::inclusive(BlockHeight::new(1), BlockHeight::new(end)),
+        order,
+        selection: ShieldedProjectionSelection::DEFAULT_NULLIFIERS,
+        include_transparent: false,
+        output: EncodedCompactBlockOutput::Blocks,
+        max_bytes: usize::MAX,
+        enforce_wire_fee_limit: false,
+    }
+}
+
+fn encoded_heights(range: EncodedCompactBlockRange) -> Result<Vec<u32>> {
+    let EncodedCompactBlockPayload::Blocks(blocks) = range.payload else {
+        return Err(eyre!("expected individual encoded blocks"));
+    };
+    blocks
+        .into_iter()
+        .map(|block| {
+            Ok(decode_projected_block_nullifiers(&block.payload())?
+                .height
+                .value())
+        })
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn settled_prefetch_is_bounded_cancellable_ordered_and_cached() -> Result<()> {
+    let env = PostgresTestEnv::setup("prefetch").await?;
+    let (network, keys) = build_prefetch_baseline(&env).await?;
+    let probe = Arc::new(SegmentRangeProbe {
+        inner: Arc::clone(&env.blob_store),
+        keys,
+        calls: std::array::from_fn(|_| AtomicUsize::new(0)),
+        waiting: AtomicUsize::new(0),
+        started: tokio::sync::Notify::new(),
+        gate: tokio::sync::Semaphore::new(0),
+    });
+    let config = PostgresReaderConfig {
+        blob_store: Arc::clone(&probe) as Arc<dyn SegmentBlobStore>,
+        ..env.reader_config(network, false)
+    };
+    let (_reader, snap, _) = PostgresCanonicalReader::open(config).await?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while probe.calls[3].load(Ordering::SeqCst) < 2 {
+            probe.started.notified().await;
+        }
+    })
+    .await?;
+    assert_eq!(probe.calls[0].load(Ordering::SeqCst), 0);
+    let request = encoded_range_request(6, HeightOrder::Ascending);
+    assert_prefetch_cancels(&snap, &probe, request).await?;
+    probe.gate.close();
+
+    for order in [HeightOrder::Ascending, HeightOrder::Descending] {
+        let request = encoded_range_request(6, order);
+        let full = snap
+            .encoded_compact_block_range_up_to(request, None)
+            .await?
+            .ok_or_else(|| eyre!("missing settled range"))?;
+        let expected = match order {
+            HeightOrder::Ascending => vec![1, 2, 3, 4, 5, 6],
+            HeightOrder::Descending => vec![6, 5, 4, 3, 2, 1],
+        };
+        assert_eq!(encoded_heights(full)?, expected);
+        let calls = probe
+            .calls
+            .each_ref()
+            .map(|count| count.load(Ordering::SeqCst));
+        let cached = snap
+            .encoded_compact_block_range_up_to(request, None)
+            .await?
+            .ok_or_else(|| eyre!("missing cached settled range"))?;
+        assert_eq!(encoded_heights(cached)?, expected);
+        for (index, call_count) in calls[..3].iter().enumerate() {
+            assert_eq!(probe.calls[index].load(Ordering::SeqCst), *call_count);
+        }
+    }
+    let limited = EncodedCompactBlockRangeRequest {
+        max_bytes: 1,
+        ..request
+    };
+    let first = snap
+        .encoded_compact_block_range_up_to(limited, None)
+        .await?
+        .ok_or_else(|| eyre!("missing first settled block"))?;
+    assert_eq!(encoded_heights(first)?, vec![1]);
+    env.cleanup().await
+}
+
+async fn assert_prefetch_cancels(
+    snapshot: &zinder_postgres::PostgresCanonicalSnapshot,
+    probe: &SegmentRangeProbe,
+    request: EncodedCompactBlockRangeRequest,
+) -> Result<()> {
+    let cancel = AtomicBool::new(false);
+    let mut read = Box::pin(snapshot.encoded_compact_block_range_up_to(request, Some(&cancel)));
+    tokio::select! {
+        observed = &mut read => return Err(eyre!("read ended before prefetch overlap: {observed:?}")),
+        overlap = tokio::time::timeout(Duration::from_secs(5), async {
+            while probe.waiting.load(Ordering::SeqCst) < 2 {
+                probe.started.notified().await;
+            }
+        }) => overlap?,
+    }
+    assert!(probe.calls[0].load(Ordering::SeqCst) >= 3);
+    assert_eq!(probe.calls[1].load(Ordering::SeqCst), 1);
+    assert_eq!(probe.calls[2].load(Ordering::SeqCst), 0);
+    cancel.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), read).await?,
+        Err(PostgresStoreError::Cancelled)
+    ));
+    assert_eq!(probe.waiting.load(Ordering::SeqCst), 0);
     Ok(())
 }

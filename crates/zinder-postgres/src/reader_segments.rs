@@ -42,6 +42,7 @@ use crate::encoding::{MODULE_RAW_BLOCK, MODULE_SUPPLEMENT};
 const HEADER_SCHEMA_V1: u16 = 1;
 const COALESCE_GAP_BYTES: u64 = 64 * 1024;
 const COALESCE_MAX_SPAN_BYTES: usize = 8 * 1024 * 1024;
+const SETTLED_RANGE_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Catalog descriptor for one settled segment span from `settled_segment_catalog`.
 #[derive(Clone, Debug)]
@@ -172,15 +173,15 @@ impl<V> BoundedFifoMap<V> {
     }
 }
 
-type IndexFlightCell<V> = tokio::sync::OnceCell<Arc<V>>;
-type IndexFlights<V> = Mutex<HashMap<SegmentBlobKey, Arc<IndexFlightCell<V>>>>;
+type FlightCell<V> = tokio::sync::OnceCell<V>;
+type Flights<K, V> = Arc<Mutex<HashMap<K, Arc<FlightCell<V>>>>>;
 
-struct IndexFlight<'a, V> {
-    flights: &'a IndexFlights<V>,
-    key: SegmentBlobKey,
+struct Flight<K: Copy + Eq + std::hash::Hash, V> {
+    flights: Flights<K, V>,
+    key: K,
 }
 
-impl<V> Drop for IndexFlight<'_, V> {
+impl<K: Copy + Eq + std::hash::Hash, V> Drop for Flight<K, V> {
     fn drop(&mut self) {
         let mut flights = self.flights.lock();
         if flights
@@ -194,14 +195,14 @@ impl<V> Drop for IndexFlight<'_, V> {
 
 struct IndexCache<V> {
     ready: Mutex<BoundedFifoMap<V>>,
-    flights: IndexFlights<V>,
+    flights: Flights<SegmentBlobKey, Arc<V>>,
 }
 
 impl<V: Send + Sync> IndexCache<V> {
     fn new(cap: usize) -> Self {
         Self {
             ready: Mutex::new(BoundedFifoMap::new(cap)),
-            flights: Mutex::new(HashMap::new()),
+            flights: Arc::default(),
         }
     }
 
@@ -215,8 +216,8 @@ impl<V: Send + Sync> IndexCache<V> {
             return Ok(hit);
         }
         // The local cell reference drops before flight cleanup checks for waiters.
-        let _flight = IndexFlight {
-            flights: &self.flights,
+        let _flight = Flight {
+            flights: Arc::clone(&self.flights),
             key,
         };
         let cell = Arc::clone(self.flights.lock().entry(key).or_default());
@@ -239,6 +240,7 @@ pub(crate) struct SegmentIndexCache {
     shielded: IndexCache<SettledShieldedSegmentIndex>,
     supplement: IndexCache<SettledSupplementSegmentIndex>,
     raw_block: IndexCache<SettledRawBlockSegmentIndex>,
+    ranges: Arc<RangeCache>,
 }
 
 impl SegmentIndexCache {
@@ -247,6 +249,7 @@ impl SegmentIndexCache {
             shielded: IndexCache::new(max_entries_per_kind),
             supplement: IndexCache::new(max_entries_per_kind),
             raw_block: IndexCache::new(max_entries_per_kind),
+            ranges: Arc::new(RangeCache::new(SETTLED_RANGE_CACHE_BYTES)),
         }
     }
 
@@ -432,27 +435,135 @@ async fn read_blob_range(
     if range.len == 0 {
         return Ok(Bytes::new());
     }
-    blob_store
+    tracing::trace!(target: "zinder::postgres", bytes = range.len, "settled segment range fetch");
+    let bytes = blob_store
         .read_range(key, total_len, range.offset, range.len)
         .await
         .map_err(|source| PostgresStoreError::SegmentStore {
             operation: "reading settled segment byte range",
             source,
-        })
+        })?;
+    if bytes.len() != range.len {
+        return Err(PostgresStoreError::corrupt(
+            ArtifactFamily::CompactBlock,
+            "settled segment range response length mismatch",
+        ));
+    }
+    Ok(bytes)
 }
 
-pub(crate) struct CoalescedRuns {
+type RangeKey = (SegmentBlobKey, u64, u64, usize);
+
+#[derive(Default)]
+struct VerifiedRanges {
+    entries: HashMap<RangeKey, Bytes>,
+    order: VecDeque<RangeKey>,
+    bytes: usize,
+}
+
+struct RangeCache {
+    budget: usize,
+    ready: Mutex<VerifiedRanges>,
+    flights: Flights<RangeKey, Bytes>,
+}
+
+impl RangeCache {
+    fn new(budget: usize) -> Self {
+        Self {
+            budget,
+            ready: Mutex::default(),
+            flights: Arc::default(),
+        }
+    }
+
+    fn get(&self, key: RangeKey) -> Option<Bytes> {
+        self.ready.lock().entries.get(&key).cloned()
+    }
+
+    fn admit(&self, key: RangeKey, bytes: Bytes) {
+        if bytes.len() > self.budget {
+            return;
+        }
+        let mut ready = self.ready.lock();
+        if ready.entries.contains_key(&key) {
+            return;
+        }
+        while ready.bytes > self.budget - bytes.len() {
+            let Some(evicted) = ready.order.pop_front() else {
+                return;
+            };
+            if let Some(removed) = ready.entries.remove(&evicted) {
+                ready.bytes -= removed.len();
+            }
+        }
+        ready.bytes += bytes.len();
+        ready.order.push_back(key);
+        let _ = ready.entries.insert(key, bytes);
+    }
+
+    async fn fetch(
+        &self,
+        key: RangeKey,
+        load: impl Future<Output = Result<Bytes, PostgresStoreError>>,
+    ) -> Result<RangeFill, PostgresStoreError> {
+        let flight = Flight {
+            flights: Arc::clone(&self.flights),
+            key,
+        };
+        let cell = Arc::clone(self.flights.lock().entry(key).or_default());
+        let bytes = cell
+            .get_or_try_init(|| async {
+                if let Some(hit) = self.get(key) {
+                    return Ok(hit);
+                }
+                load.await
+            })
+            .await?
+            .clone();
+        Ok(RangeFill {
+            bytes,
+            _cell: cell,
+            _flight: flight,
+        })
+    }
+}
+
+struct RangeFill {
+    bytes: Bytes,
+    // Keep an unverified fill shareable until its consumers finish validation.
+    // The cell reference drops before the flight removes the map entry.
+    _cell: Arc<FlightCell<Bytes>>,
+    _flight: Flight<RangeKey, Bytes>,
+}
+
+struct CoalescedRuns {
     runs: Vec<(u64, Bytes)>,
+    hits: HashMap<(u64, usize), Bytes>,
+    cache: Arc<RangeCache>,
+    missing: Vec<RangeKey>,
+    _fills: Vec<RangeFill>,
 }
 
 impl CoalescedRuns {
-    pub(crate) fn slice(
-        &self,
-        range: ByteRange,
-        family: ArtifactFamily,
-    ) -> Result<&[u8], PostgresStoreError> {
+    // Admit only requested slices after the codec verifies them. Coalesced gaps
+    // are unauthenticated, and their backing allocation must not count as a slice.
+    fn admit_verified(&self) -> Result<(), PostgresStoreError> {
+        for &key @ (_, _, offset, len) in &self.missing {
+            if len <= self.cache.budget {
+                let bytes =
+                    self.slice(ByteRange::new(offset, len), ArtifactFamily::CompactBlock)?;
+                self.cache.admit(key, Bytes::copy_from_slice(bytes));
+            }
+        }
+        Ok(())
+    }
+
+    fn slice(&self, range: ByteRange, family: ArtifactFamily) -> Result<&[u8], PostgresStoreError> {
         if range.len == 0 {
             return Ok(&[]);
+        }
+        if let Some(hit) = self.hits.get(&(range.offset, range.len)) {
+            return Ok(hit);
         }
         let target_end = range.end().ok_or_else(|| {
             PostgresStoreError::corrupt(family, "segment range end overflows u64")
@@ -481,17 +592,79 @@ impl CoalescedRuns {
     }
 }
 
-pub(crate) async fn fetch_coalesced_ranges(
-    blob_store: &dyn SegmentBlobStore,
+async fn fetch_coalesced_ranges(
+    store: (&SegmentIndexCache, &dyn SegmentBlobStore),
     key: SegmentBlobKey,
     total_len: u64,
     ranges: &[ByteRange],
     family: ArtifactFamily,
 ) -> Result<CoalescedRuns, PostgresStoreError> {
-    let mut non_empty: Vec<ByteRange> = ranges.iter().copied().filter(|r| r.len > 0).collect();
-    if non_empty.is_empty() {
-        return Ok(CoalescedRuns { runs: Vec::new() });
+    let (cache, blob_store) = store;
+    let cache = &cache.ranges;
+    let mut runs = Vec::new();
+    let mut hits = HashMap::new();
+    let mut missing = Vec::new();
+    let mut non_empty = Vec::new();
+    for &range in ranges.iter().filter(|range| range.len > 0) {
+        if range.end().is_none_or(|end| end > total_len) {
+            return Err(PostgresStoreError::corrupt(
+                family,
+                "settled byte range out of bounds",
+            ));
+        }
+        let range_key = (key, total_len, range.offset, range.len);
+        if let Some(hit) = cache.get(range_key) {
+            tracing::trace!(target: "zinder::postgres", "settled range cache hit");
+            let _ = hits.insert((range.offset, range.len), hit);
+        } else {
+            tracing::trace!(target: "zinder::postgres", "settled range cache miss");
+            missing.push(range_key);
+            non_empty.push(range);
+        }
     }
+    let grouped = group_byte_ranges(non_empty, family)?;
+    let mut fills = Vec::with_capacity(grouped.len());
+    let fetch = |range: Option<&ByteRange>| {
+        let range = range.copied();
+        async move {
+            let Some(range) = range else {
+                return Ok(None);
+            };
+            let fill = cache
+                .fetch(
+                    (key, total_len, range.offset, range.len),
+                    read_blob_range(blob_store, key, total_len, range),
+                )
+                .await?;
+            Ok::<_, PostgresStoreError>(Some((range.offset, fill)))
+        }
+    };
+    for chunk in grouped.chunks(4) {
+        let batch: [_; 4] = tokio::try_join!(
+            fetch(chunk.first()),
+            fetch(chunk.get(1)),
+            fetch(chunk.get(2)),
+            fetch(chunk.get(3)),
+        )?
+        .into();
+        for (offset, fill) in batch.into_iter().flatten() {
+            runs.push((offset, fill.bytes.clone()));
+            fills.push(fill);
+        }
+    }
+    Ok(CoalescedRuns {
+        runs,
+        hits,
+        cache: Arc::clone(cache),
+        missing,
+        _fills: fills,
+    })
+}
+
+fn group_byte_ranges(
+    mut non_empty: Vec<ByteRange>,
+    family: ArtifactFamily,
+) -> Result<Vec<ByteRange>, PostgresStoreError> {
     non_empty.sort_by_key(|r| (r.offset, Reverse(r.len)));
     let mut grouped: Vec<ByteRange> = Vec::with_capacity(non_empty.len());
     for range in non_empty {
@@ -515,47 +688,7 @@ pub(crate) async fn fetch_coalesced_ranges(
         grouped.push(range);
     }
 
-    let mut runs = Vec::with_capacity(grouped.len());
-    for chunk in grouped.chunks(4) {
-        match chunk {
-            [r0] => {
-                let b0 = read_blob_range(blob_store, key, total_len, *r0).await?;
-                runs.push((r0.offset, b0));
-            }
-            [r0, r1] => {
-                let (b0, b1) = tokio::try_join!(
-                    read_blob_range(blob_store, key, total_len, *r0),
-                    read_blob_range(blob_store, key, total_len, *r1),
-                )?;
-                runs.push((r0.offset, b0));
-                runs.push((r1.offset, b1));
-            }
-            [r0, r1, r2] => {
-                let (b0, b1, b2) = tokio::try_join!(
-                    read_blob_range(blob_store, key, total_len, *r0),
-                    read_blob_range(blob_store, key, total_len, *r1),
-                    read_blob_range(blob_store, key, total_len, *r2),
-                )?;
-                runs.push((r0.offset, b0));
-                runs.push((r1.offset, b1));
-                runs.push((r2.offset, b2));
-            }
-            [r0, r1, r2, r3] => {
-                let (b0, b1, b2, b3) = tokio::try_join!(
-                    read_blob_range(blob_store, key, total_len, *r0),
-                    read_blob_range(blob_store, key, total_len, *r1),
-                    read_blob_range(blob_store, key, total_len, *r2),
-                    read_blob_range(blob_store, key, total_len, *r3),
-                )?;
-                runs.push((r0.offset, b0));
-                runs.push((r1.offset, b1));
-                runs.push((r2.offset, b2));
-                runs.push((r3.offset, b3));
-            }
-            _ => {}
-        }
-    }
-    Ok(CoalescedRuns { runs })
+    Ok(grouped)
 }
 
 /// Decodes `CompactBlockArtifact` entries for `section` within one settled segment span.
@@ -609,14 +742,14 @@ pub(crate) async fn read_settled_compact_blocks_section(
     );
     let (sh_runs, sup_runs) = tokio::try_join!(
         fetch_coalesced_ranges(
-            target.blob_store,
+            (target.cache, target.blob_store),
             target.desc.shielded_content_key,
             target.desc.shielded_byte_len,
             &sh_ranges,
             ArtifactFamily::CompactBlock,
         ),
         fetch_coalesced_ranges(
-            target.blob_store,
+            (target.cache, target.blob_store),
             sup_key,
             sup_len,
             &sup_ranges,
@@ -632,11 +765,16 @@ pub(crate) async fn read_settled_compact_blocks_section(
         sup_plan,
         sup_runs,
     };
-    tokio::task::spawn_blocking(move || decode_compact_blocks_sync(&inputs))
-        .await
-        .map_err(|err| PostgresStoreError::SegmentCodec {
-            reason: format!("compact block decode worker failed: {err}"),
-        })?
+    tokio::task::spawn_blocking(move || {
+        let blocks = decode_compact_blocks_sync(&inputs)?;
+        inputs.sh_runs.admit_verified()?;
+        inputs.sup_runs.admit_verified()?;
+        Ok(blocks)
+    })
+    .await
+    .map_err(|err| PostgresStoreError::SegmentCodec {
+        reason: format!("compact block decode worker failed: {err}"),
+    })?
 }
 
 struct CompactBlockDecodeInputs {
@@ -774,8 +912,132 @@ pub(crate) async fn read_settled_encoded_compact_block(
     }
 }
 
-/// Reads a bounded encoded range section from one settled segment into `acc`.
-pub(crate) async fn read_settled_encoded_section(
+/// The admitted index and exact byte-budget plan for one encoded section.
+pub(crate) struct PlannedEncodedSection<'a> {
+    target: SegmentReadTarget<'a>,
+    sub_range: BlockHeightRange,
+    request: EncodedCompactBlockRangeRequest,
+    splice_selection: CompactBlockSpliceSelection,
+    sh_idx: Arc<SettledShieldedSegmentIndex>,
+    bounded: zinder_segments::BoundedShieldedRangePlan,
+}
+
+impl<'a> PlannedEncodedSection<'a> {
+    pub(crate) async fn load(
+        target: SegmentReadTarget<'a>,
+        sub_range: BlockHeightRange,
+        request: EncodedCompactBlockRangeRequest,
+        budget: ShieldedRangeByteBudget,
+        splice_selection: CompactBlockSpliceSelection,
+    ) -> Result<Option<Self>, PostgresStoreError> {
+        let sh_idx = target
+            .cache
+            .shielded_index(target.blob_store, target.network, target.desc)
+            .await?;
+        let bounded = sh_idx
+            .plan_bounded_block_range(sub_range, request.order, budget, request.selection)
+            .map_err(|err| {
+                PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
+            })?;
+        Ok(bounded.map(|bounded| Self {
+            target,
+            sub_range,
+            request,
+            splice_selection,
+            sh_idx,
+            bounded,
+        }))
+    }
+
+    pub(crate) fn following_budget(&self, remaining: usize) -> Option<ShieldedRangeByteBudget> {
+        let remaining = remaining.checked_sub(self.bounded.kept_native_bytes)?;
+        (self.complete() && remaining > 0).then_some(ShieldedRangeByteBudget {
+            max_bytes: remaining,
+            allow_oversized_first: false,
+            enforce_wire_fee_limit: self.request.enforce_wire_fee_limit,
+        })
+    }
+
+    fn complete(&self) -> bool {
+        match self.request.order {
+            HeightOrder::Ascending => self.bounded.highest_height == self.sub_range.end,
+            HeightOrder::Descending => self.bounded.lowest_height == self.sub_range.start,
+        }
+    }
+
+    pub(crate) async fn fetch(&self) -> Result<FetchedEncodedSection, PostgresStoreError> {
+        let want_supplement = (self.request.include_transparent
+            && !self.request.selection.nullifiers_only)
+            || self.splice_selection.retain_all_transactions;
+        let (splice_context, sh_runs) = tokio::try_join!(
+            prepare_splice_context(
+                self.target,
+                &self.bounded,
+                want_supplement,
+                self.splice_selection,
+                self.request.enforce_wire_fee_limit,
+            ),
+            fetch_shielded_bounded_runs(self.target, &self.sh_idx, &self.bounded),
+        )?;
+        let (low_link, high_link) =
+            resolve_bounded_edge_links(self.target, &self.sh_idx, &sh_runs, &self.bounded)?;
+        Ok(FetchedEncodedSection {
+            splice_context,
+            sh_runs,
+            low_link,
+            high_link,
+        })
+    }
+
+    pub(crate) async fn append(
+        self,
+        fetched: FetchedEncodedSection,
+        acc: &mut EncodedRangeAccumulator,
+    ) -> Result<bool, PostgresStoreError> {
+        let complete = self.complete();
+        let selection = if fetched.splice_context.is_none() && self.splice_selection.nullifiers_only
+        {
+            ShieldedProjectionSelection {
+                nullifiers_only: true,
+                ..self.request.selection
+            }
+        } else {
+            self.request.selection
+        };
+        let order = self.request.order;
+        let kept_native_bytes = self.bounded.kept_native_bytes;
+        let decode_inputs = BoundedBlocksDecodeInputs {
+            sh_idx: self.sh_idx,
+            bounded: self.bounded,
+            sh_runs: fetched.sh_runs,
+            selection,
+            order,
+            splice_context: fetched.splice_context,
+        };
+        let decoded_blocks =
+            tokio::task::spawn_blocking(move || decode_bounded_blocks_sync(&decode_inputs))
+                .await
+                .map_err(|err| PostgresStoreError::SegmentCodec {
+                    reason: format!("shielded range decode worker failed: {err}"),
+                })??;
+        let (first_link, last_link) = match order {
+            HeightOrder::Ascending => (fetched.low_link, fetched.high_link),
+            HeightOrder::Descending => (fetched.high_link, fetched.low_link),
+        };
+        acc.push_settled_blocks(decoded_blocks, first_link, last_link, kept_native_bytes);
+        Ok(complete)
+    }
+}
+
+pub(crate) struct FetchedEncodedSection {
+    splice_context: Option<SpliceContext>,
+    sh_runs: CoalescedRuns,
+    low_link: EncodedCompactBlockLink,
+    high_link: EncodedCompactBlockLink,
+}
+
+#[cfg(test)]
+async fn read_settled_encoded_section(
     target: SegmentReadTarget<'_>,
     sub_range: BlockHeightRange,
     acc: &mut EncodedRangeAccumulator,
@@ -795,76 +1057,19 @@ async fn read_settled_encoded_section_with_splice(
     splice_selection: CompactBlockSpliceSelection,
     acc: &mut EncodedRangeAccumulator,
 ) -> Result<bool, PostgresStoreError> {
-    let sh_idx = target
-        .cache
-        .shielded_index(target.blob_store, target.network, target.desc)
-        .await?;
-    let remaining_budget = acc.remaining_bytes();
-    let budget = ShieldedRangeByteBudget {
-        max_bytes: remaining_budget.max(1),
-        allow_oversized_first: acc.block_count == 0,
-        enforce_wire_fee_limit: acc.request.enforce_wire_fee_limit,
-    };
-    let Some(bounded) = sh_idx
-        .plan_bounded_block_range(sub_range, acc.request.order, budget, acc.request.selection)
-        .map_err(|err| {
-            PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
-        })?
+    let Some(planned) = PlannedEncodedSection::load(
+        target,
+        sub_range,
+        acc.request,
+        acc.segment_budget(),
+        splice_selection,
+    )
+    .await?
     else {
         return Ok(false);
     };
-
-    let want_supplement = (acc.request.include_transparent
-        && !acc.request.selection.nullifiers_only)
-        || splice_selection.retain_all_transactions;
-    let (splice_context, sh_runs) = tokio::try_join!(
-        prepare_splice_context(
-            target,
-            &bounded,
-            want_supplement,
-            splice_selection,
-            acc.request.enforce_wire_fee_limit,
-        ),
-        fetch_shielded_bounded_runs(target, &sh_idx, &bounded),
-    )?;
-    let (low_link, high_link) = resolve_bounded_edge_links(target, &sh_idx, &sh_runs, &bounded)?;
-
-    let selection = if splice_context.is_none() && splice_selection.nullifiers_only {
-        ShieldedProjectionSelection {
-            nullifiers_only: true,
-            ..acc.request.selection
-        }
-    } else {
-        acc.request.selection
-    };
-    let order = acc.request.order;
-    let lowest_height = bounded.lowest_height;
-    let highest_height = bounded.highest_height;
-    let kept_native_bytes = bounded.kept_native_bytes;
-    let decode_inputs = BoundedBlocksDecodeInputs {
-        sh_idx,
-        bounded,
-        sh_runs,
-        selection,
-        order,
-        splice_context,
-    };
-    let decoded_blocks =
-        tokio::task::spawn_blocking(move || decode_bounded_blocks_sync(&decode_inputs))
-            .await
-            .map_err(|err| PostgresStoreError::SegmentCodec {
-                reason: format!("shielded range decode worker failed: {err}"),
-            })??;
-
-    let (first_link, last_link) = match order {
-        HeightOrder::Ascending => (low_link, high_link),
-        HeightOrder::Descending => (high_link, low_link),
-    };
-    acc.push_settled_blocks(decoded_blocks, first_link, last_link, kept_native_bytes);
-    Ok(match order {
-        HeightOrder::Ascending => highest_height == sub_range.end,
-        HeightOrder::Descending => lowest_height == sub_range.start,
-    })
+    let fetched = planned.fetch().await?;
+    planned.append(fetched, acc).await
 }
 
 async fn prepare_splice_context(
@@ -919,7 +1124,7 @@ async fn prepare_splice_context(
             .filter_map(zinder_segments::SupplementSpliceChunkStep::compressed_range),
     );
     let sup_runs = fetch_coalesced_ranges(
-        target.blob_store,
+        (target.cache, target.blob_store),
         sup_key,
         sup_len,
         &sup_ranges,
@@ -957,7 +1162,7 @@ async fn fetch_shielded_bounded_runs(
         }
     }
     fetch_coalesced_ranges(
-        target.blob_store,
+        (target.cache, target.blob_store),
         target.desc.shielded_content_key,
         target.desc.shielded_byte_len,
         &sh_ranges,
@@ -1040,15 +1245,20 @@ fn decode_bounded_blocks_sync(
     inputs: &BoundedBlocksDecodeInputs,
 ) -> Result<Vec<EncodedBlock>, PostgresStoreError> {
     let shielded_blocks = decode_shielded_bounded_blocks(inputs)?;
-    let Some(splice_context) = inputs.splice_context.as_ref() else {
-        return Ok(shielded_blocks);
+    let blocks = if let Some(splice_context) = inputs.splice_context.as_ref() {
+        let spliced = splice_transparent_bounded_blocks(
+            &shielded_blocks,
+            inputs.order,
+            inputs.bounded.kept_blocks,
+            splice_context,
+        )?;
+        splice_context.2.admit_verified()?;
+        spliced
+    } else {
+        shielded_blocks
     };
-    splice_transparent_bounded_blocks(
-        &shielded_blocks,
-        inputs.order,
-        inputs.bounded.kept_blocks,
-        splice_context,
-    )
+    inputs.sh_runs.admit_verified()?;
+    Ok(blocks)
 }
 
 fn decode_shielded_bounded_blocks(
@@ -1201,7 +1411,7 @@ pub(crate) async fn read_settled_replay_facts_section(
             .map(zinder_segments::SupplementChunkReadStep::compressed_range),
     );
     let sup_runs = fetch_coalesced_ranges(
-        target.blob_store,
+        (target.cache, target.blob_store),
         sup_key,
         sup_len,
         &sup_ranges,
@@ -1236,7 +1446,7 @@ pub(crate) async fn read_settled_replay_facts_section(
                 "block headers count disagrees with supplement replay records",
             ));
         }
-        headers
+        let facts = headers
             .into_iter()
             .zip(records)
             .map(|(header, record)| {
@@ -1244,7 +1454,9 @@ pub(crate) async fn read_settled_replay_facts_section(
                     PostgresStoreError::corrupt(ArtifactFamily::CompactBlock, err.to_string())
                 })
             })
-            .collect()
+            .collect::<Result<_, _>>()?;
+        sup_runs.admit_verified()?;
+        Ok(facts)
     })
     .await
     .map_err(|err| PostgresStoreError::SegmentCodec {
@@ -1272,7 +1484,7 @@ pub(crate) async fn read_settled_block_blob(
     };
     let ranges = [plan.row_index_byte_range(), plan.slab_byte_range()];
     let runs = fetch_coalesced_ranges(
-        target.blob_store,
+        (target.cache, target.blob_store),
         pin.key,
         pin.byte_len,
         &ranges,
@@ -1298,6 +1510,7 @@ pub(crate) async fn read_settled_block_blob(
             .map_err(|err| {
                 PostgresStoreError::corrupt(ArtifactFamily::BlockBlob, err.to_string())
             })?;
+        runs.admit_verified()?;
         Ok(BlockBlobArtifact {
             height: expected_height,
             block_hash: expected_hash,
@@ -1337,7 +1550,7 @@ pub(crate) async fn read_settled_tx_blob(
         plan.slab_byte_range(),
     ];
     let runs = fetch_coalesced_ranges(
-        target.blob_store,
+        (target.cache, target.blob_store),
         pin.key,
         pin.byte_len,
         &ranges,
@@ -1369,6 +1582,7 @@ pub(crate) async fn read_settled_tx_blob(
             .map_err(|err| {
                 PostgresStoreError::corrupt(ArtifactFamily::TransactionBlob, err.to_string())
             })?;
+        runs.admit_verified()?;
         Ok(TransactionBlobArtifact::new(loc, raw_transaction_bytes))
     })
     .await
@@ -1404,6 +1618,14 @@ impl EncodedRangeAccumulator {
             kept_bytes: 0,
             blocks_out: Vec::new(),
             batcher,
+        }
+    }
+
+    pub(crate) fn segment_budget(&self) -> ShieldedRangeByteBudget {
+        ShieldedRangeByteBudget {
+            max_bytes: self.remaining_bytes().max(1),
+            allow_oversized_first: self.block_count == 0,
+            enforce_wire_fee_limit: self.request.enforce_wire_fee_limit,
         }
     }
 
@@ -1625,6 +1847,59 @@ mod tests {
     };
 
     type TestOutcome<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    #[test]
+    fn verified_range_cache_evicts_by_bytes_and_skips_oversized_entries() {
+        let cache = super::RangeCache::new(5);
+        let object = zinder_segment_store::SegmentBlobKey::of_content(b"123456789");
+        let first = (object, 9, 0, 3);
+        let second = (object, 9, 3, 2);
+        let third = (object, 9, 5, 2);
+        cache.admit(first, bytes::Bytes::from_static(b"123"));
+        cache.admit(second, bytes::Bytes::from_static(b"45"));
+        assert!(cache.get(first).is_some());
+        cache.admit(third, bytes::Bytes::from_static(b"67"));
+        cache.admit((object, 9, 0, 9), bytes::Bytes::from_static(b"123456789"));
+        assert!(cache.get(first).is_none());
+        assert_eq!(cache.get(second).as_deref(), Some(b"45".as_slice()));
+        assert_eq!(cache.get(third).as_deref(), Some(b"67".as_slice()));
+        assert_eq!(cache.ready.lock().bytes, 4);
+    }
+
+    #[tokio::test]
+    async fn concurrent_identical_range_fills_share_bytes_until_validation() -> TestOutcome {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = super::RangeCache::new(8);
+        let key = (
+            zinder_segment_store::SegmentBlobKey::of_content(b"abcd"),
+            4,
+            0,
+            4,
+        );
+        let fetches = AtomicUsize::new(0);
+        let fetch = || async {
+            fetches.fetch_add(1, Ordering::Relaxed);
+            tokio::task::yield_now().await;
+            Ok(bytes::Bytes::from_static(b"abcd"))
+        };
+        let (first, second) =
+            tokio::try_join!(cache.fetch(key, fetch()), cache.fetch(key, fetch()))?;
+        assert_eq!(first.bytes, second.bytes);
+        assert!(cache.get(key).is_none());
+        let third = cache.fetch(key, fetch()).await?;
+        assert_eq!(third.bytes, first.bytes);
+        assert_eq!(fetches.load(Ordering::Relaxed), 1);
+
+        // A failed validation leaves the next read free to retry the object store.
+        drop((first, second, third));
+        assert!(cache.flights.lock().is_empty());
+        let retry = cache.fetch(key, fetch()).await?;
+        assert_eq!(fetches.load(Ordering::Relaxed), 2);
+        cache.admit(key, retry.bytes.clone());
+        assert_eq!(cache.get(key), Some(retry.bytes));
+        Ok(())
+    }
 
     fn hash_with_tag(height_num: u32) -> zinder_core::BlockHash {
         let mut bytes = [0xA0; 32];

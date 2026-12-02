@@ -46,9 +46,9 @@ use crate::reader_archive::{
     search_displaced_roots_page,
 };
 use crate::reader_segments::{
-    EncodedRangeAccumulator, SegmentIndexCache, SegmentReadTarget, SettledSegmentDescriptor,
-    encode_live_compact_block, read_settled_block_blob, read_settled_compact_blocks_section,
-    read_settled_encoded_compact_block, read_settled_encoded_section,
+    EncodedRangeAccumulator, PlannedEncodedSection, SegmentIndexCache, SegmentReadTarget,
+    SettledSegmentDescriptor, encode_live_compact_block, read_settled_block_blob,
+    read_settled_compact_blocks_section, read_settled_encoded_compact_block,
     read_settled_replay_facts_section, read_settled_tx_blob,
 };
 use crate::schema::{CANONICAL_SCHEMA_FORMAT_VERSION, validate_schema_name};
@@ -204,6 +204,7 @@ struct PostgresCanonicalShared {
     pool: PostgresClientPool,
     blob_store: Arc<dyn SegmentBlobStore>,
     index_cache: Arc<SegmentIndexCache>,
+    warmed_segment: Arc<tokio::sync::Mutex<i64>>,
     tail_cache_store_id: u64,
     network: Network,
     raw_blob_retention: RawBlobRetention,
@@ -270,6 +271,7 @@ impl PostgresCanonicalReader {
             pool,
             blob_store: config.blob_store,
             index_cache: Arc::new(SegmentIndexCache::new(config.index_cache_entries.max(1))),
+            warmed_segment: Arc::default(),
             tail_cache_store_id: NEXT_TAIL_CACHE_STORE_ID.fetch_add(1, Ordering::Relaxed),
             network: config.expected_network,
             raw_blob_retention: init.raw_blob_retention,
@@ -287,6 +289,7 @@ impl PostgresCanonicalReader {
             activation_schedule: init.fence_status.activation_schedule.clone(),
             oldest_retained_event_sequence: init.oldest_retained_event_sequence,
         };
+        snapshot.prewarm_segment_indexes(init.sealed_tip);
         Ok((Self { shared }, snapshot, init.fence_status))
     }
 
@@ -324,6 +327,7 @@ impl PostgresCanonicalReader {
             activation_schedule: state.fence_status.activation_schedule.clone(),
             oldest_retained_event_sequence: state.oldest_retained_event_sequence,
         };
+        snapshot.prewarm_segment_indexes(state.sealed_tip);
         Ok((snapshot, state.fence_status))
     }
 
@@ -694,7 +698,7 @@ impl PostgresCanonicalSnapshot {
                 height: range.start,
             });
         }
-        let (_, (settled_tip, descriptors, live_rows)) = self
+        let (_, (settled_read_end, descriptors, live_rows)) = self
             .load_compact_read_plan(CompactReadTarget::Range(range))
             .await?;
         assemble_compact_blocks_up_to(
@@ -703,7 +707,7 @@ impl PostgresCanonicalSnapshot {
                 range,
                 order,
                 max_bytes,
-                settled_tip,
+                settled_read_end,
                 descriptors,
                 live_rows,
             },
@@ -759,24 +763,30 @@ impl PostgresCanonicalSnapshot {
                 height: range.start,
             });
         }
-        let (_, (settled_tip, descriptors, live_rows)) = self
+        let (_, (settled_read_end, descriptors, live_rows)) = self
             .load_compact_read_plan(CompactReadTarget::Range(range))
             .await?;
 
         let plan = EncodedStreamPlan {
-            settled_tip,
+            settled_read_end,
             descriptors: &descriptors,
             live_rows: &live_rows,
             cancel,
         };
         let mut acc = EncodedRangeAccumulator::new(request);
-        match request.order {
-            HeightOrder::Ascending => {
-                stream_encoded_ascending(&self.shared, &plan, &mut acc).await?;
+        let stream = async {
+            match request.order {
+                HeightOrder::Ascending => {
+                    stream_encoded_ascending(&self.shared, &plan, &mut acc).await
+                }
+                HeightOrder::Descending => {
+                    stream_encoded_descending(&self.shared, &plan, &mut acc).await
+                }
             }
-            HeightOrder::Descending => {
-                stream_encoded_descending(&self.shared, &plan, &mut acc).await?;
-            }
+        };
+        tokio::select! {
+            read = stream => read?,
+            () = wait_for_range_cancellation(cancel) => return Err(PostgresStoreError::Cancelled),
         }
         if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             return Err(PostgresStoreError::Cancelled);
@@ -1843,7 +1853,7 @@ impl PostgresCanonicalSnapshot {
                 return Ok(CompactPoint::Live(cached));
             }
         }
-        let (height, (sealed_tip, descriptors, live_rows)) =
+        let (height, (settled_read_end, descriptors, live_rows)) =
             self.load_compact_read_plan(target).await?;
         let Some(height) = height else {
             return Ok(CompactPoint::Absent);
@@ -1851,7 +1861,7 @@ impl PostgresCanonicalSnapshot {
         if !self.height_in_retained_window(height) {
             return Ok(CompactPoint::Missing(height));
         }
-        if height <= sealed_tip {
+        if height <= settled_read_end {
             return Ok(descriptors
                 .into_iter()
                 .next()
@@ -1873,6 +1883,71 @@ impl PostgresCanonicalSnapshot {
                 .insert(self.tail_cache_key(height), Arc::clone(&row));
         }
         Ok(CompactPoint::Live(row))
+    }
+
+    fn prewarm_segment_indexes(&self, sealed_tip: i64) {
+        let Ok(mut warmed) = Arc::clone(&self.shared.warmed_segment).try_lock_owned() else {
+            return;
+        };
+        if *warmed >= sealed_tip {
+            return;
+        }
+        let snapshot = self.clone();
+        tokio::spawn(async move {
+            match snapshot.warm_segment_indexes(sealed_tip).await {
+                Ok(()) => *warmed = sealed_tip,
+                Err(err) => tracing::debug!(
+                    target: "zinder::postgres", error = %err, "settled index prewarm failed"
+                ),
+            }
+        });
+    }
+
+    async fn warm_segment_indexes(&self, sealed_tip: i64) -> Result<(), PostgresStoreError> {
+        let schema = self.schema();
+        let sql = format!(
+            "SELECT {SEGMENT_DESCRIPTOR_COLUMNS} FROM {schema}.settled_segment_catalog
+             WHERE end_height = $3"
+        );
+        let rows = self
+            .read_pinned(
+                "loading newest sealed segment",
+                &sql,
+                &[(&sealed_tip, Type::INT8)],
+            )
+            .await?;
+        let row = rows
+            .first()
+            .filter(|row| row.get::<_, Option<i64>>("end_height").is_some());
+        let Some(row) = row else {
+            return Ok(());
+        };
+        let desc = parse_segment_descriptor_row(row)?;
+        let shared = &self.shared;
+        let cache = &shared.index_cache;
+        let store = shared.blob_store.as_ref();
+        let network = shared.network;
+        tokio::try_join!(
+            async {
+                cache
+                    .shielded_index(store, network, &desc)
+                    .await
+                    .map(|_| ())
+            },
+            async {
+                if desc.supplement_pin(network).is_some() {
+                    let _ = cache.supplement_index(store, network, &desc).await?;
+                }
+                Ok(())
+            },
+            async {
+                if desc.raw_block_pin().is_some() {
+                    let _ = cache.raw_block_index(store, network, &desc).await?;
+                }
+                Ok(())
+            },
+        )?;
+        Ok(())
     }
 
     async fn load_compact_read_plan(
@@ -1901,31 +1976,46 @@ impl PostgresCanonicalSnapshot {
                 Some(hash),
             ),
         };
+        // Use the overlap only if it covers every requested height in the newest segment.
         let sql = format!(
             "WITH block_headers AS NOT MATERIALIZED (SELECT height, block_hash FROM {schema}.block_header),
                   bounds AS ({bounds}),
+                  newest_segment AS (
+                      SELECT start_height, end_height FROM {schema}.settled_segment_catalog
+                      ORDER BY end_height DESC LIMIT 1
+                  ),
                   catalog AS MATERIALIZED (
-                      SELECT COALESCE(MAX(end_height), 0)::INT8 AS sealed_tip
-                      FROM {schema}.settled_segment_catalog
+                      SELECT COALESCE((
+                          SELECT CASE WHEN bounds.lo <= end_height AND bounds.hi >= start_height AND
+                              (SELECT COUNT(*) FROM {schema}.live_tail_block
+                               WHERE height BETWEEN GREATEST(start_height, bounds.lo)
+                                                AND LEAST(end_height, bounds.hi))
+                                  = LEAST(end_height, bounds.hi)
+                                      - GREATEST(start_height, bounds.lo) + 1
+                              THEN start_height - 1 ELSE end_height END
+                          FROM newest_segment
+                      ), 0)::INT8 AS settled_read_end
+                      FROM (SELECT 1) anchor LEFT JOIN bounds ON true
                   ),
                   tagged AS (
                       SELECT {SEGMENT_DESCRIPTOR_COLUMNS}, 1 AS tag,
                              NULL::INT8 AS live_height, NULL::BYTEA AS compact,
                              NULL::BYTEA AS proto, NULL::BYTEA AS header
-                      FROM {schema}.settled_segment_catalog, bounds
-                      WHERE end_height >= lo AND start_height <= hi AND lo >= $3
+                      FROM {schema}.settled_segment_catalog, bounds, catalog
+                      WHERE end_height >= lo AND start_height <= LEAST(hi, catalog.settled_read_end)
+                          AND lo <= catalog.settled_read_end AND lo >= $3
                       UNION ALL
                       SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
                              NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
                              2, live.height, live.compact_block_bytes, live.compact_block_proto,
                              header.header_bytes
                       FROM bounds CROSS JOIN catalog
-                      JOIN {schema}.live_tail_block live ON live.height > catalog.sealed_tip
+                      JOIN {schema}.live_tail_block live ON live.height > catalog.settled_read_end
                       LEFT JOIN {schema}.block_header header
                           ON lo = hi AND header.height = live.height
                       WHERE live.height BETWEEN lo AND hi AND live.height BETWEEN $3 AND $1
                   )
-             SELECT tagged.*, catalog.sealed_tip, bounds.lo
+             SELECT tagged.*, catalog.settled_read_end, bounds.lo
              FROM catalog LEFT JOIN bounds ON true LEFT JOIN tagged ON true"
         );
         let hash = hash.map(BlockHash::as_bytes);
@@ -2193,6 +2283,7 @@ fn encode_live_unary_compact_block(
 }
 
 struct AdmittedStoreState {
+    sealed_tip: i64,
     ready: bool,
     raw_blob_retention: RawBlobRetention,
     reorg_window_blocks: u32,
@@ -2223,7 +2314,9 @@ async fn load_admitted_state(
                         epoch_created_at_ms, \
                         GREATEST(0.0, EXTRACT(EPOCH FROM (clock_timestamp() - updated_at)) * 1000.0)::FLOAT8, \
                         sequence_digest_version, sequence_block_count, sequence_digest, \
-                        history_predecessor_timestamp, history_predecessor_seed \
+                        history_predecessor_timestamp, history_predecessor_seed, \
+                        (SELECT COALESCE(MAX(end_height), 0) FROM {schema_owned}.settled_segment_catalog) \
+                            AS sealed_tip \
                  FROM {schema_owned}.store_metadata WHERE id = 1"
             );
             let (row_opt, fence) = tokio::try_join!(
@@ -2239,7 +2332,7 @@ async fn load_admitted_state(
             })?;
             let decoded =
                 decode_admitted_metadata_row(&row, expected_network, expected_net_name)?;
-            Ok((txn, build_admitted_store_state(decoded, fence)))
+            Ok((txn, build_admitted_store_state(decoded, fence, row.get("sealed_tip"))))
         })
     })
     .await
@@ -2481,6 +2574,7 @@ async fn read_writer_fence_row(
 fn build_admitted_store_state(
     meta: DecodedAdmittedMetadata,
     fence_tuple: (Option<String>, Option<u64>, bool, i64),
+    sealed_tip: i64,
 ) -> AdmittedStoreState {
     let (owner_id, lease_term, lease_active, lease_expires_in_ms) = fence_tuple;
     let fence = CanonicalEventFence::new(
@@ -2490,6 +2584,7 @@ fn build_admitted_store_state(
         meta.sequence_digest,
     );
     AdmittedStoreState {
+        sealed_tip,
         ready: meta.ready,
         raw_blob_retention: meta.raw_blob_retention,
         reorg_window_blocks: meta.reorg_window_blocks,
@@ -2589,10 +2684,10 @@ fn parse_compact_read_plan(
     rows: &[Row],
 ) -> Result<(Option<BlockHeight>, CompactReadPlan), PostgresStoreError> {
     let family = ArtifactFamily::CompactBlock;
-    let sealed_tip = BlockHeight::new(i64_to_u32(
-        rows[0].get("sealed_tip"),
+    let settled_read_end = BlockHeight::new(i64_to_u32(
+        rows[0].get("settled_read_end"),
         family,
-        "sealed_tip_height",
+        "settled_read_end",
     )?);
     let start = rows[0]
         .get::<_, Option<i64>>("lo")
@@ -2620,7 +2715,7 @@ fn parse_compact_read_plan(
     }
     descriptors.sort_unstable_by_key(|desc| desc.start_height);
     live_rows.sort_unstable_by_key(|(height, ..)| *height);
-    Ok((start, (sealed_tip, descriptors, live_rows)))
+    Ok((start, (settled_read_end, descriptors, live_rows)))
 }
 
 async fn read_sealed_tip_in_txn(
@@ -2741,13 +2836,13 @@ struct CompactBlockAssemblyInput {
     range: BlockHeightRange,
     order: HeightOrder,
     max_bytes: usize,
-    settled_tip: BlockHeight,
+    settled_read_end: BlockHeight,
     descriptors: Vec<SettledSegmentDescriptor>,
     live_rows: Vec<LiveTailCompactRow>,
 }
 
 struct EncodedStreamPlan<'a> {
-    settled_tip: BlockHeight,
+    settled_read_end: BlockHeight,
     descriptors: &'a [SettledSegmentDescriptor],
     live_rows: &'a [LiveTailCompactRow],
     cancel: Option<&'a AtomicBool>,
@@ -2818,7 +2913,7 @@ async fn assemble_compact_blocks_up_to(
     input: CompactBlockAssemblyInput,
 ) -> Result<Vec<CompactBlockArtifact>, PostgresStoreError> {
     let mut blocks = Vec::new();
-    let settled_end = input.range.end.min(input.settled_tip);
+    let settled_end = input.range.end.min(input.settled_read_end);
     if input.range.start <= settled_end {
         for desc in &input.descriptors {
             let s = input.range.start.max(desc.start_height);
@@ -2864,12 +2959,29 @@ async fn assemble_compact_blocks_up_to(
     Ok(blocks)
 }
 
+async fn wait_for_range_cancellation(cancel: Option<&AtomicBool>) {
+    let Some(cancel) = cancel else {
+        return std::future::pending().await;
+    };
+    // The caller's atomic flag has no wakeup. Poll while object reads are pending.
+    while !cancel.load(Ordering::Relaxed) {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
 async fn stream_encoded_ascending(
     shared: &Arc<PostgresCanonicalShared>,
     plan: &EncodedStreamPlan<'_>,
     acc: &mut EncodedRangeAccumulator,
 ) -> Result<(), PostgresStoreError> {
-    if !stream_settled_sections(shared, plan, plan.descriptors.iter(), acc).await? {
+    if !Box::pin(stream_settled_sections(
+        shared,
+        plan,
+        plan.descriptors.iter(),
+        acc,
+    ))
+    .await?
+    {
         return Ok(());
     }
     for (_, cb_bytes, proto_bytes, _) in plan.live_rows {
@@ -2896,7 +3008,13 @@ async fn stream_encoded_descending(
             return Ok(());
         }
     }
-    let _done = stream_settled_sections(shared, plan, plan.descriptors.iter().rev(), acc).await?;
+    let _done = Box::pin(stream_settled_sections(
+        shared,
+        plan,
+        plan.descriptors.iter().rev(),
+        acc,
+    ))
+    .await?;
     Ok(())
 }
 
@@ -2907,38 +3025,82 @@ async fn stream_settled_sections<'a>(
     acc: &mut EncodedRangeAccumulator,
 ) -> Result<bool, PostgresStoreError> {
     let request = acc.request;
-    let settled_end = request.range.end.min(plan.settled_tip);
-    if request.range.start > settled_end {
-        return Ok(true);
-    }
-    for desc in descriptors {
-        if plan.cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
-            return Err(PostgresStoreError::Cancelled);
-        }
-        if acc.is_budget_spent() {
-            return Ok(false);
-        }
-        let s = request.range.start.max(desc.start_height);
-        let e = settled_end.min(desc.end_height);
-        if s <= e {
-            let sec = BlockHeightRange::inclusive(s, e);
-            let complete = read_settled_encoded_section(
+    let settled_end = request.range.end.min(plan.settled_read_end);
+    let mut sections = descriptors.filter_map(|desc| {
+        let start = request.range.start.max(desc.start_height);
+        let end = settled_end.min(desc.end_height);
+        (start <= end).then(|| {
+            (
                 SegmentReadTarget {
                     cache: &shared.index_cache,
                     blob_store: shared.blob_store.as_ref(),
                     network: shared.network,
                     desc,
                 },
-                sec,
-                acc,
+                BlockHeightRange::inclusive(start, end),
             )
-            .await?;
-            if !complete {
-                return Ok(false);
-            }
+        })
+    });
+    let check_cancel = || {
+        if plan.cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(PostgresStoreError::Cancelled);
         }
+        Ok(())
+    };
+    check_cancel()?;
+    let Some((target, range)) = sections.next() else {
+        return Ok(true);
+    };
+    if acc.is_budget_spent() {
+        return Ok(false);
     }
-    Ok(true)
+    let splice = CompactBlockSpliceSelection::RANGE_WITH_TRANSPARENT;
+    let Some(mut section) =
+        PlannedEncodedSection::load(target, range, request, acc.segment_budget(), splice).await?
+    else {
+        return Ok(false);
+    };
+    let mut prefetched = None;
+    loop {
+        check_cancel()?;
+        let next = sections.next();
+        let budget = section.following_budget(acc.remaining_bytes());
+        let append = async {
+            let fetched = match prefetched.take() {
+                Some(fetched) => fetched,
+                None => section.fetch().await?,
+            };
+            check_cancel()?;
+            let complete = section.append(fetched, acc).await?;
+            check_cancel()?;
+            Ok(complete)
+        };
+        let prefetch = async {
+            let next_section = async {
+                let (Some((target, range)), Some(budget)) = (next, budget) else {
+                    return Ok(None);
+                };
+                let Some(planned) =
+                    PlannedEncodedSection::load(target, range, request, budget, splice).await?
+                else {
+                    return Ok(None);
+                };
+                let fetched = planned.fetch().await?;
+                Ok::<_, PostgresStoreError>(Some((planned, fetched)))
+            };
+            // Defer a speculative failure until its section is needed.
+            Ok::<_, PostgresStoreError>(next_section.await)
+        };
+        let (complete, following) = tokio::try_join!(append, prefetch)?;
+        if !complete || next.is_none() {
+            return Ok(complete);
+        }
+        let Some((planned, fetched)) = following? else {
+            return Ok(false);
+        };
+        section = planned;
+        prefetched = Some(fetched);
+    }
 }
 
 async fn read_settled_facts_into_map(

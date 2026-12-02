@@ -625,3 +625,19 @@ the canonical and wallet data on PostgreSQL, follows the tip, and serves pooled
 readers, to compare it with RocksDB on the same captured corpus. It is benchmark code; Zinder stores its data in RocksDB.
 The [storage benchmark environment](../../deploy/storage-benchmark.md) and
 `deploy/bench/docker-compose.storage-benchmark.yml` run it.
+
+When a live append seals new segments, PostgreSQL keeps the newest sealed
+span in `live_tail_block` and prunes rows older than that span in the same
+transaction. Compact point and range reads use the overlap when it contains
+every requested height in the newest segment. Older heights and incomplete
+overlaps use the immutable segments. A read that crosses the boundary visits each height once.
+
+Each PostgreSQL reader shares a 32 MiB FIFO cache of verified segment byte
+ranges across its snapshots. Concurrent fills of the same object range share
+one fetch. The reader warms the newest sealed indexes in the background on
+open and refresh. An encoded range read can fetch one upcoming segment while
+processing the current one, within the remaining response byte budget.
+
+Trace events under `zinder::postgres` report settled range cache hits and
+misses. The `zinder::segment_store` target reports S3-compatible range GET
+attempts, including retries.

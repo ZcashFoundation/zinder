@@ -35,6 +35,7 @@ zinder-segments.workspace = true
 zinder-store.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 eyre.workspace = true
 rcgen.workspace = true
 secrecy.workspace = true

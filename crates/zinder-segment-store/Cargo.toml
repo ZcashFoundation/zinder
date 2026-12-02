@@ -23,6 +23,7 @@ secrecy.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 time.workspace = true
+tracing.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 url.workspace = true
 
