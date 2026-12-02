@@ -135,10 +135,10 @@ impl CapturedListener {
     }
 }
 
-fn by_address() -> Option<wallet::AddressLookup> {
-    Some(wallet::AddressLookup {
+fn by_address() -> wallet::AddressLookup {
+    wallet::AddressLookup {
         selector: Some(Selector::Address(regtest_transparent_address(ADDRESS_HASH))),
-    })
+    }
 }
 
 fn by_script_hash() -> wallet::AddressLookup {
@@ -187,7 +187,7 @@ async fn drive_transparent_and_transaction_methods(
     let [start_height, utxo_height, end_height] = REQUESTED_HEIGHTS;
     settle(wallet.transparent_address_unspent_outputs(
         wallet::TransparentAddressUnspentOutputsRequest {
-            address: by_address(),
+            address: Some(by_address()),
             start_height: utxo_height,
             at_epoch_id: None,
         },
@@ -195,7 +195,7 @@ async fn drive_transparent_and_transaction_methods(
     .await;
     settle(
         wallet.transparent_address_balances(wallet::TransparentAddressBalancesRequest {
-            addresses: by_address().into_iter().chain([by_script_hash()]).collect(),
+            addresses: vec![by_address(), by_script_hash()],
             at_epoch_id: None,
         }),
     )
@@ -213,7 +213,7 @@ async fn drive_transparent_and_transaction_methods(
     }
     settle(wallet.transparent_address_tx_ids_in_range(
         wallet::TransparentAddressTxIdsInRangeRequest {
-            address: by_address(),
+            address: Some(by_address()),
             start_height,
             end_height,
             max_entries: 10,
