@@ -160,7 +160,9 @@ async fn run_lightwalletd(cli: Cli, merged: MergedConfig) -> Result<(), Lightwal
         )
         .map_err(OpsServerError::from)?;
     }
-    let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd);
+    let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd)
+        .with_grpc_drain_timeout(lightwalletd_config.grpc_drain_timeout)
+        .with_grpc_close_timeout(lightwalletd_config.grpc_close_timeout);
     let readiness = Readiness::default();
     execute_lightwalletd(lightwalletd_config, runtime, readiness, true).await
 }

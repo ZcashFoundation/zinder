@@ -821,9 +821,12 @@ const OPS_CONTROL_STORAGE_DOCS: &[EnvVarDoc] = &[
         ],
         requirement: Requirement::Optional,
         sensitive: false,
-        description: "Maximum serving time after the last writer attestation, in milliseconds. \
-                      Applies to wallet-serving readers and PostgreSQL Explorer. Defaults to \
-                      300000. Must be greater than zero.",
+        description: "For RocksDB wallet readers and PostgreSQL Explorer, the longest the \
+                      reader admits traffic after the last writer attestation. RocksDB wallet \
+                      readers refresh at least every half ceiling. For PostgreSQL light-wallet \
+                      serving, an expired writer lease at or beyond this ceiling reports \
+                      degraded writer status while committed reads remain ready. Defaults to \
+                      300000 milliseconds. Must be greater than zero.",
     },
     EnvVarDoc {
         name: "ZINDER_WALLET__PATH",
@@ -1096,6 +1099,25 @@ const QUERY_COMPAT_DOCS: &[EnvVarDoc] = &[
         sensitive: false,
         description: "Listen address for the lightwalletd-compatible gRPC endpoint. Defaults to \
                       `127.0.0.1:9067`.",
+    },
+    EnvVarDoc {
+        name: "ZINDER_COMPAT__GRPC_CLOSE_TIMEOUT_MS",
+        toml_path: "compat.grpc_close_timeout_ms",
+        used_by: &["zinder-compat-lightwalletd"],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "Time for the lightwalletd listener to send final statuses and close \
+                      connections after the drain timeout, in milliseconds. Defaults to 2000. \
+                      Must be greater than zero.",
+    },
+    EnvVarDoc {
+        name: "ZINDER_COMPAT__GRPC_DRAIN_TIMEOUT_MS",
+        toml_path: "compat.grpc_drain_timeout_ms",
+        used_by: &["zinder-compat-lightwalletd"],
+        requirement: Requirement::Optional,
+        sensitive: false,
+        description: "Time for open lightwalletd gRPC calls to finish during shutdown, in \
+                      milliseconds. Defaults to 10000. Must be greater than zero.",
     },
     EnvVarDoc {
         name: "ZINDER_COMPAT__GRPC_WEB",
@@ -2245,7 +2267,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
         requirement: Requirement::Optional,
         sensitive: false,
         description: "PostgreSQL `SET LOCAL statement_timeout` transaction guard in milliseconds. \
-                      Defaults to 30000.",
+                      Defaults to 15000. See [PostgreSQL statement timeout](#postgresql-statement-timeout).",
     },
     EnvVarDoc {
         name: "ZINDER_STORAGE__SEGMENT_STORE__BACKEND",
@@ -2632,6 +2654,8 @@ mod tests {
             compat_specific,
             [
                 "ZINDER_COMPAT__LISTEN_ADDR",
+                "ZINDER_COMPAT__GRPC_CLOSE_TIMEOUT_MS",
+                "ZINDER_COMPAT__GRPC_DRAIN_TIMEOUT_MS",
                 "ZINDER_COMPAT__GRPC_WEB",
                 "ZINDER_COMPAT__CORS_ORIGINS",
                 "ZINDER_COMPAT__RESPONSE_COMPRESSION",

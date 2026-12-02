@@ -121,6 +121,25 @@ fn every_documented_env_var_name_is_accepted_by_zinder_config() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn compatibility_shutdown_timeouts_reject_zero_in_toml_and_environment() -> Result<()> {
+    for field in ["grpc_drain_timeout_ms", "grpc_close_timeout_ms"] {
+        let path = format!("compat.{field}");
+        let env_name = expected_env_var_name(&path);
+        let toml = format!("[compat]\n{field} = 0");
+        assert!(toml::from_str::<ZinderConfig>(&toml).is_err());
+
+        let outcome = ConfigLoader::new()
+            .with_zinder_env_from_map([(env_name.clone(), "0".to_owned())])?
+            .load::<ZinderConfig>();
+        assert!(
+            matches!(&outcome, Err(ConfigError::InvalidEnvValue { original_name, key, .. }) if original_name == &env_name && key == &path),
+            "{env_name} = 0 must be rejected, got {outcome:?}"
+        );
+    }
+    Ok(())
+}
+
 fn expected_env_var_name(toml_path: &str) -> String {
     let encoded = toml_path
         .split('.')

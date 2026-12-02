@@ -170,6 +170,38 @@ impl Fixture {
     }
 }
 
+#[tokio::test]
+async fn overlapping_fee_requests_share_only_the_in_flight_fee_read() -> Result<()> {
+    let fee = || Request::new(lightwalletd::Empty {});
+    let fixture = Fixture::new([method("getstandardfee").reply_with(|_| {
+        RpcReply::Delay(
+            Duration::from_millis(250),
+            Box::new(RpcReply::result(
+                json!({"standard_fee": 1000, "version": 1}),
+            )),
+        )
+    })])?;
+    let first = fixture.adapter.get_standard_fee(fee());
+    tokio::pin!(first);
+    tokio::select! {
+        first = &mut first => return Err(eyre!("fee returned before overlapping call: {first:?}")),
+        waited = tokio::time::timeout(Duration::from_secs(2), async {
+            while fixture.node.requests_for("getstandardfee")?.is_empty() {
+                tokio::task::yield_now().await;
+            }
+            Ok::<_, eyre::Report>(())
+        }) => waited??,
+    }
+    let checks = fixture.node.requests_for("getblockhash")?.len();
+    let (a, b) = tokio::try_join!(first, fixture.adapter.get_standard_fee(fee()))?;
+    assert_eq!(a.into_inner(), b.into_inner());
+    assert_eq!(fixture.node.requests_for("getblockhash")?.len(), checks + 1);
+    assert_eq!(fixture.node.requests_for("getstandardfee")?.len(), 1);
+    fixture.adapter.get_standard_fee(fee()).await?;
+    assert_eq!(fixture.node.requests_for("getstandardfee")?.len(), 2);
+    Ok(())
+}
+
 /// Default node-call budget with two address-history streams and two
 /// unspent-output response bodies, and no place to wait for either, so a
 /// third stream or response is refused at once.
@@ -780,7 +812,8 @@ async fn a_reorg_within_the_last_history_page_fails_the_stream_at_its_end() -> R
 }
 
 #[tokio::test]
-async fn warm_address_history_reads_no_transaction_and_checks_no_tip_per_row() -> Result<()> {
+async fn address_history_skips_ancestor_checks_at_served_tip_and_reuses_verified_bodies()
+-> Result<()> {
     let (fixture, _) = history_fixture([
         method("getrawtransaction").reply_with(|params| verbose_reply(&params[0], 1))
     ])?;
@@ -808,10 +841,8 @@ async fn warm_address_history_reads_no_transaction_and_checks_no_tip_per_row() -
             calls("getblockhash")? - tip_checks,
         ));
     }
-    // A cold run fetches both rows; the warm run serves them from the
-    // verified cache. Either way the only tip checks are the page's bracket
-    // and the stream's end, whatever the row count.
-    assert_eq!(per_run, [(2, 3), (0, 3)]);
+    // The wallet tips bracket the page, leaving only the stream-end hash check.
+    assert_eq!(per_run, [(2, 1), (0, 1)]);
     Ok(())
 }
 
@@ -859,8 +890,6 @@ async fn a_reorg_between_history_pages_ends_the_stream() -> Result<()> {
 #[tokio::test]
 async fn one_oversized_history_height_preserves_the_node_refusal() -> Result<()> {
     let fixture = Fixture::new([
-        method("getbestblockheightandhash")
-            .reply_with(|_| RpcReply::result(json!({"height": 1, "hash": vec![0; 32]}))),
         method("getaddresstxids").reply(RpcReply::error(
             "more than 100000 transactions match; narrow the height range",
         )),

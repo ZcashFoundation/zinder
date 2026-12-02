@@ -2,7 +2,7 @@
 
 use std::{
     net::SocketAddr,
-    num::{NonZeroU8, NonZeroU32},
+    num::{NonZeroU8, NonZeroU32, NonZeroU64},
     path::{Component, Path, PathBuf},
     time::Duration,
 };
@@ -46,6 +46,8 @@ use crate::{
 #[derive(Clone, Debug)]
 pub struct LightwalletdConfig {
     profile: Option<DeploymentProfile>,
+    pub(super) grpc_drain_timeout: Duration,
+    pub(super) grpc_close_timeout: Duration,
     /// Target Zcash network.
     pub network: Network,
     /// Compatibility serving mode.
@@ -408,6 +410,12 @@ fn build_compat_section(config: &LightwalletdConfig) -> CompatSection {
         grpc_web: Some(config.grpc_web),
         cors_origins: config.cors_origins.clone(),
         response_compression: config.response_compression,
+        grpc_drain_timeout_ms: NonZeroU64::new(zinder_runtime::duration_as_millis_u64(
+            config.grpc_drain_timeout,
+        )),
+        grpc_close_timeout_ms: NonZeroU64::new(zinder_runtime::duration_as_millis_u64(
+            config.grpc_close_timeout,
+        )),
         reorg_window_blocks: Some(config.canonical_reorg_policy.reorg_window_blocks()),
         pair_convergence_attempts: Some(config.pair_convergence_attempts.get()),
         max_concurrent_block_range_streams: Some(config.max_concurrent_block_range_streams.get()),
@@ -619,6 +627,18 @@ pub fn resolve_lightwalletd_config_from_raw(
         grpc_web,
         cors_origins,
         response_compression: config.compat.response_compression,
+        grpc_drain_timeout: config
+            .compat
+            .grpc_drain_timeout_ms
+            .map_or(zinder_runtime::GRPC_SERVER_DRAIN_TIMEOUT, |timeout| {
+                Duration::from_millis(timeout.get())
+            }),
+        grpc_close_timeout: config
+            .compat
+            .grpc_close_timeout_ms
+            .map_or(zinder_runtime::GRPC_SERVER_CLOSE_TIMEOUT, |timeout| {
+                Duration::from_millis(timeout.get())
+            }),
         ops_listen_addr,
         observability: config.observability,
         allow_public_bind,
@@ -1067,6 +1087,28 @@ mod tests {
     )]
 
     use super::*;
+
+    #[test]
+    fn grpc_shutdown_timeouts_load_and_render() -> Result<(), Box<dyn std::error::Error>> {
+        let env = [
+            ("ZINDER_DEPLOYMENT__PROFILE", "light-wallet"),
+            ("ZINDER_NETWORK__NAME", "zcash-regtest"),
+            ("ZINDER_NODE__JSON_RPC_ADDR", "http://127.0.0.1:18232"),
+            ("ZINDER_INGEST_CONTROL__ADDR", "http://127.0.0.1:9081"),
+            ("ZINDER_COMPAT__GRPC_DRAIN_TIMEOUT_MS", "6000"),
+            ("ZINDER_COMPAT__GRPC_CLOSE_TIMEOUT_MS", "1000"),
+        ]
+        .map(|(key, setting)| (key.to_owned(), setting.to_owned()));
+        let config =
+            load_lightwalletd_config_with_env(None, LightwalletdConfigOverrides::default(), env)?;
+        assert_eq!(config.grpc_drain_timeout, Duration::from_secs(6));
+        assert_eq!(config.grpc_close_timeout, Duration::from_secs(1));
+        let rendered = lightwalletd_config_toml(&config)?;
+        let rendered: ZinderConfig = toml::from_str(&rendered)?;
+        assert_eq!(rendered.compat.grpc_drain_timeout_ms, NonZeroU64::new(6000));
+        assert_eq!(rendered.compat.grpc_close_timeout_ms, NonZeroU64::new(1000));
+        Ok(())
+    }
 
     #[test]
     fn postgres_storage_resolves_light_wallet_and_redacts_secrets()

@@ -101,6 +101,18 @@ pub trait MempoolSurface: Send + Sync + 'static {
         from_cursor: Option<Vec<u8>>,
     ) -> Result<MempoolSnapshotPage, MempoolSurfaceError>;
 
+    /// Opens a snapshot walk and its event stream from the same opening anchor.
+    async fn open_mempool_stream(
+        &self,
+        max_entries: u32,
+    ) -> Result<(MempoolSnapshotPage, MempoolEventEnvelopeStream), MempoolSurfaceError> {
+        let page = self.mempool_snapshot_page(max_entries, None).await?;
+        let events = self
+            .mempool_events(page.events_resume_cursor.clone())
+            .await?;
+        Ok((page, events))
+    }
+
     /// Opens a streaming subscription over mempool events strictly after
     /// `from_cursor` (`Some`), or replaying from the earliest retained event
     /// (`None`).

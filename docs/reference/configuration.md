@@ -216,7 +216,7 @@ Every `ZINDER_*` variable maps directly into the unified `ZinderConfig` schema (
 | `ZINDER_STORAGE__INITIAL_CATCHUP_TIMEOUT_MS` | zinder-query, zinder-compat-lightwalletd | Optional | `storage.initial_catchup_timeout_ms` | Maximum startup RocksDB secondary catchup duration before a reader starts with the opened secondary and lets /readyz report replica lag. Defaults to 30000. |
 | `ZINDER_STORAGE__SECONDARY_CATCHUP_INTERVAL_MS` | zinder-query, zinder-compat-lightwalletd | Optional | `storage.secondary_catchup_interval_ms` | Cadence of RocksDB secondary catchup ticks in milliseconds. Defaults to 1000. Must be greater than zero. |
 | `ZINDER_STORAGE__SECONDARY_REPLICA_LAG_THRESHOLD_CHAIN_EPOCHS` | zinder-query, zinder-compat-lightwalletd | Optional | `storage.secondary_replica_lag_threshold_chain_epochs` | Chain epochs the secondary may trail the primary before `/readyz` reports replica lag. Defaults to 4. |
-| `ZINDER_STORAGE__SERVING_PAIR_STALENESS_CEILING_MS` | zinder-query, zinder-compat-lightwalletd, zinder-explorer | Optional | `storage.serving_pair_staleness_ceiling_ms` | Maximum serving time after the last writer attestation, in milliseconds. Applies to wallet-serving readers and PostgreSQL Explorer. Defaults to 300000. Must be greater than zero. |
+| `ZINDER_STORAGE__SERVING_PAIR_STALENESS_CEILING_MS` | zinder-query, zinder-compat-lightwalletd, zinder-explorer | Optional | `storage.serving_pair_staleness_ceiling_ms` | For RocksDB wallet readers and PostgreSQL Explorer, the longest the reader admits traffic after the last writer attestation. RocksDB wallet readers refresh at least every half ceiling. For PostgreSQL light-wallet serving, an expired writer lease at or beyond this ceiling reports degraded writer status while committed reads remain ready. Defaults to 300000 milliseconds. Must be greater than zero. |
 | `ZINDER_WALLET__PATH` | zinder-projector, zinder-query, zinder-compat-lightwalletd | Optional | `wallet.path` | Wallet-projection RocksDB primary path. Defaults to `<storage.data_dir>/wallet` or `/var/lib/zinder/wallet` unless explicit storage paths omit it; the projector owns it as primary writer and serving runtimes open it as read-only secondary. |
 | `ZINDER_WALLET__SECONDARY_PATH` | zinder-query, zinder-compat-lightwalletd | Optional | `wallet.secondary_path` | Wallet-serving reader root for immutable wallet-secondary generations. Defaults to `<storage.data_dir>/wallet-secondary/<service>` or `/var/lib/zinder/wallet-secondary/<service>` when all storage paths are omitted; required when explicit storage paths omit it. Must be distinct from every primary and canonical-secondary path. |
 | `ZINDER_WALLET__ROCKSDB__BLOCK_CACHE_BYTES` | zinder-projector, zinder-query, zinder-compat-lightwalletd | Optional | `wallet.rocksdb.block_cache_bytes` | Wallet-projection RocksDB block cache budget in bytes. Defaults to 268435456 for the writer and 67108864 for the wallet-serving reader. In zinder-query and zinder-compat-lightwalletd, one cache of this size serves every wallet secondary generation of the process. |
@@ -246,7 +246,7 @@ Every `ZINDER_*` variable maps directly into the unified `ZinderConfig` schema (
 | `ZINDER_STORAGE__POSTGRES__SSL_ROOT_CERT_PATH` | zinder-ingest, zinder-compat-lightwalletd, zinder-explorer | Optional | `storage.postgres.ssl_root_cert_path` | Path to a PEM CA certificate bundle used when verifying PostgreSQL TLS connections. Mutually exclusive with `ZINDER_STORAGE__POSTGRES__SSL_ROOT_CERT_PEM`. |
 | `ZINDER_STORAGE__POSTGRES__MAX_CONNECTIONS` | zinder-ingest, zinder-compat-lightwalletd, zinder-explorer | Optional | `storage.postgres.max_connections` | Maximum pooled PostgreSQL connections per process. Must be greater than zero. Defaults to 8. |
 | `ZINDER_STORAGE__POSTGRES__CONNECT_TIMEOUT_MS` | zinder-ingest, zinder-compat-lightwalletd, zinder-explorer | Optional | `storage.postgres.connect_timeout_ms` | PostgreSQL TCP and TLS dial timeout in milliseconds. Defaults to 10000. |
-| `ZINDER_STORAGE__POSTGRES__STATEMENT_TIMEOUT_MS` | zinder-ingest, zinder-compat-lightwalletd, zinder-explorer | Optional | `storage.postgres.statement_timeout_ms` | PostgreSQL `SET LOCAL statement_timeout` transaction guard in milliseconds. Defaults to 30000. |
+| `ZINDER_STORAGE__POSTGRES__STATEMENT_TIMEOUT_MS` | zinder-ingest, zinder-compat-lightwalletd, zinder-explorer | Optional | `storage.postgres.statement_timeout_ms` | PostgreSQL `SET LOCAL statement_timeout` transaction guard in milliseconds. Defaults to 15000. See [PostgreSQL statement timeout](#postgresql-statement-timeout). |
 | `ZINDER_STORAGE__SEGMENT_STORE__BACKEND` | zinder-ingest, zinder-compat-lightwalletd, zinder-explorer | When `storage.engine=postgres` | `storage.segment_store.backend` | External settled-segment object store backend (`fs`, `s3`, or read-only `http`). Required when `storage.engine=postgres`. |
 | `ZINDER_STORAGE__SEGMENT_STORE__PATH` | zinder-ingest, zinder-compat-lightwalletd, zinder-explorer | When `storage.segment_store.backend=fs` | `storage.segment_store.path` | Local filesystem directory storing immutable settled segments when `storage.segment_store.backend=fs`. |
 | `ZINDER_STORAGE__SEGMENT_STORE__PUBLIC_BASE_URL` | zinder-compat-lightwalletd, zinder-explorer | When `storage.segment_store.backend=http` | `storage.segment_store.public_base_url` | Read-only HTTP/HTTPS base URL used by byte-range readers when `storage.segment_store.backend=http`. Redacted in `--print-config` and structured logs. (sensitive; redacted) |
@@ -279,6 +279,8 @@ Every `ZINDER_*` variable maps directly into the unified `ZinderConfig` schema (
 | `ZINDER_QUERY__RANGE_ADMISSION__MAX_SCHEDULING_DELAY_MS` | zinder-query | Optional | `query.range_admission.max_scheduling_delay_ms` | Scheduling delay in milliseconds that triggers refusal of new block-range calls. Must be greater than zero. Disabled when omitted. |
 | `ZINDER_QUERY__TRUST_PROXY_CLIENT_ADDRESS` | zinder-query | Optional | `query.trust_proxy_client_address` | Counts each WalletQuery request against the client connection that a reverse proxy names in the `x-zinder-client-address` header, instead of the proxy's own connection, when the receive limit picks which client to refuse. Set it only when clients reach the listener solely through a proxy that replaces the header. Defaults to false. |
 | `ZINDER_COMPAT__LISTEN_ADDR` | zinder-compat-lightwalletd | Optional | `compat.listen_addr` | Listen address for the lightwalletd-compatible gRPC endpoint. Defaults to `127.0.0.1:9067`. |
+| `ZINDER_COMPAT__GRPC_CLOSE_TIMEOUT_MS` | zinder-compat-lightwalletd | Optional | `compat.grpc_close_timeout_ms` | Time for the lightwalletd listener to send final statuses and close connections after the drain timeout, in milliseconds. Defaults to 2000. Must be greater than zero. |
+| `ZINDER_COMPAT__GRPC_DRAIN_TIMEOUT_MS` | zinder-compat-lightwalletd | Optional | `compat.grpc_drain_timeout_ms` | Time for open lightwalletd gRPC calls to finish during shutdown, in milliseconds. Defaults to 10000. Must be greater than zero. |
 | `ZINDER_COMPAT__GRPC_WEB` | zinder-compat-lightwalletd | Optional | `compat.grpc_web` | Whether the CompactTxStreamer listener accepts gRPC-Web over HTTP/1.1 and HTTP/2 for its own service and `grpc.health.v1.Health`. Defaults to `true`; set `false` to serve native HTTP/2 gRPC only. See [Browser access](#browser-access). |
 | `ZINDER_COMPAT__CORS_ORIGINS` | zinder-compat-lightwalletd | Optional | `compat.cors_origins` | Browser origins granted CORS access to gRPC-Web on the CompactTxStreamer listener. Use comma-separated HTTP or HTTPS origins in the environment, or an array in TOML, or `*` alone for every origin. Omit or set to `"none"` (or `[]` in TOML) to grant no origin (the default); empty environment values are rejected. See [Browser access](#browser-access). |
 | `ZINDER_COMPAT__RESPONSE_COMPRESSION` | zinder-compat-lightwalletd | Optional | `compat.response_compression` | Response encodings the lightwalletd-compatible listener may send to clients that accept them: `zstd`, `gzip`, or both. Use a comma-separated list in the environment, or an array in TOML. Omit or set to `"none"` (or `[]` in TOML) to send every response uncompressed (the default); empty environment values are rejected. Compression costs server CPU on every response. See [Response compression](#response-compression). |
@@ -389,6 +391,29 @@ Every `ZINDER_*` variable maps directly into the unified `ZinderConfig` schema (
 | `ZINDER_EXPLORER__TLS__KEY_PATH` | zinder-explorer | Optional | `explorer.tls.key_path` | Path to the server PEM private key. Mutually exclusive with the inline key. |
 | `ZINDER_EXPLORER__TLS__KEY_PEM` | zinder-explorer | Optional | `explorer.tls.key_pem` | Inline server PEM private key. Mutually exclusive with the key path. (sensitive; redacted) |
 <!-- env-var-table:public-interfaces:end -->
+
+### PostgreSQL statement timeout
+
+`storage.postgres.statement_timeout_ms`
+(`ZINDER_STORAGE__POSTGRES__STATEMENT_TIMEOUT_MS`) defaults to 15,000 ms.
+Explicit PostgreSQL read transactions apply this value with
+`SET LOCAL statement_timeout` at the start of the transaction.
+
+Eligible reads can use a single statement when the executing backend already
+enforces a positive timeout at or below the Zinder setting. If the backend
+fails this check, the pool falls back to explicit transactions with
+`SET LOCAL statement_timeout`.
+
+Set a default for the reader login to provide that guard and to limit SQL
+executed outside explicit Zinder transactions. Replace `<reader>` with
+your PostgreSQL reader role in the following command.
+
+```sql
+ALTER ROLE <reader> SET statement_timeout = '15s';
+```
+
+Recycle existing reader connections to pick up the role default. The
+transaction-local setting takes precedence during a Zinder transaction.
 
 ### Browser access
 
@@ -549,6 +574,18 @@ While a response is open, the transport holds less than about 1,216 KiB of its p
 The server ends a response, or waits for its producer, only once HTTP/2 has encoded every byte sent so far. It sends the last byte as a frame of its own, which HTTP/2 encodes only after everything queued ahead of it on the stream. A response that has ended therefore waits for nothing but the client's socket. A client that lowers its stream window with an HTTP/2 `SETTINGS` frame before that point leaves the rest waiting for window again, and the stream is reset if that still keeps the rest from being encoded when its piece has waited 60 seconds. Zinder sets no process-wide bound on the data responses hold, because a client can open many connections. Apply proxy connection-rate limits sized for wallet polling and short retries; see [Exposing over TLS](../runbooks/exposing-over-tls.md#add-access-control-and-rate-limits).
 
 Once a write to a connection blocks, the connection must write 16 KiB, or finish writing everything it had buffered, within 60 seconds or it is closed. This closes a connection whose client has stopped reading every stream on it, which not even a reset can reach. A client that reads its socket a few bytes at a time stays within the memory bounds above but has no deadline: its connection stays open while it reads 16 KiB a minute, and HTTP/2 frees a reset stream's data only when it next writes to that connection. An HTTP/1.1 connection on a browser-enabled listener carries one response at a time, so a stalled response closes its connection. [ADR-0007](../adrs/0007-node-failure-recovery-and-transport-policy.md) records this policy.
+
+### Lightwalletd shutdown
+
+After `SIGTERM`, the lightwalletd listener stops accepting traffic and gives
+open calls 10 seconds to finish by default. It then ends any remaining calls
+and gives connections up to 2 seconds to close.
+
+For a service with a 10-second shutdown budget, such as Cloud Run, set
+`ZINDER_COMPAT__GRPC_DRAIN_TIMEOUT_MS=6000` and
+`ZINDER_COMPAT__GRPC_CLOSE_TIMEOUT_MS=2000`. These settings leave 2 seconds
+for the rest of process shutdown. See the [Cloud Run container runtime
+contract](https://docs.cloud.google.com/run/docs/container-contract#shutdown).
 
 ### Wallet block-range admission
 
