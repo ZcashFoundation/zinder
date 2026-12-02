@@ -364,19 +364,9 @@ struct SupersededCanonicalEpoch(u64);
 struct UnadmittedSecondaryView;
 
 const REPLAY_FACT_STREAM_BUFFER: usize = 2;
+const REPLAY_FACT_BATCH_SIZE: usize = 8;
 
 type ReplayFactStreamItem = Result<(BlockHeight, Option<CanonicalBlockFacts>), StorageReadError>;
-
-enum ReplayVisitStop {
-    Store(CanonicalStoreError),
-    ReceiverClosed,
-}
-
-impl From<CanonicalStoreError> for ReplayVisitStop {
-    fn from(error: CanonicalStoreError) -> Self {
-        Self::Store(error)
-    }
-}
 
 fn single_block_unfold_stream<R: CanonicalReader + Sync>(
     reader: &R,
@@ -395,21 +385,53 @@ fn single_block_unfold_stream<R: CanonicalReader + Sync>(
     ))
 }
 
+fn collect_chunk_replay_facts(
+    secondary: &RocksDbCanonicalSecondary,
+    chunk: &[BlockHeight],
+) -> Result<Vec<Option<CanonicalBlockFacts>>, StorageReadError> {
+    let mut batch_facts = vec![None; chunk.len()];
+    secondary
+        .visit_block_replay_facts_at_heights(chunk, |idx, facts| {
+            if let Some(slot) = batch_facts.get_mut(idx) {
+                *slot = facts;
+            }
+            Ok::<(), CanonicalStoreError>(())
+        })
+        .map_err(canonical_read_error)?;
+    Ok(batch_facts)
+}
+
+fn stream_batched_replay_facts(
+    heights: &[BlockHeight],
+    tx: &tokio::sync::mpsc::Sender<ReplayFactStreamItem>,
+    mut read_chunk: impl FnMut(
+        &[BlockHeight],
+    ) -> Result<Vec<Option<CanonicalBlockFacts>>, StorageReadError>,
+) {
+    for chunk in heights.chunks(REPLAY_FACT_BATCH_SIZE) {
+        let batch_facts = match read_chunk(chunk) {
+            Ok(batch_facts) => batch_facts,
+            Err(error) => {
+                drop(tx.blocking_send(Err(error)));
+                return;
+            }
+        };
+        for (&height, facts) in chunk.iter().zip(batch_facts) {
+            if tx.blocking_send(Ok((height, facts))).is_err() {
+                return;
+            }
+        }
+    }
+}
+
 fn stream_secondary_replay_facts(
     secondary: &RocksDbCanonicalSecondary,
     heights: &[BlockHeight],
     tx: &tokio::sync::mpsc::Sender<ReplayFactStreamItem>,
 ) {
-    let visit_outcome = secondary.visit_block_replay_facts_at_heights(heights, |idx, facts| {
-        let Some(&height) = heights.get(idx) else {
-            return Err(ReplayVisitStop::ReceiverClosed);
-        };
-        tx.blocking_send(Ok((height, facts)))
-            .map_err(|_| ReplayVisitStop::ReceiverClosed)
+    stream_batched_replay_facts(heights, tx, |chunk| {
+        collect_chunk_replay_facts(secondary, chunk)
     });
-    if let Err(ReplayVisitStop::Store(error)) = visit_outcome {
-        drop(tx.blocking_send(Err(canonical_read_error(error))));
-    }
 }
 
 fn stream_locked_replay_facts(
@@ -418,35 +440,11 @@ fn stream_locked_replay_facts(
     heights: &[BlockHeight],
     tx: &tokio::sync::mpsc::Sender<ReplayFactStreamItem>,
 ) {
-    for chunk in heights.chunks(REPLAY_FACT_STREAM_BUFFER) {
-        let batch_res = (|| {
-            let guard = secondary.read();
-            ensure_locked_epoch_intact(&guard, epoch_guard)?;
-            let mut items = vec![None; chunk.len()];
-            guard
-                .visit_block_replay_facts_at_heights(chunk, |idx, facts| {
-                    if let Some(slot) = items.get_mut(idx) {
-                        *slot = facts;
-                    }
-                    Ok::<(), CanonicalStoreError>(())
-                })
-                .map_err(canonical_read_error)?;
-            drop(guard);
-            Ok(items)
-        })();
-        let items = match batch_res {
-            Ok(items) => items,
-            Err(error) => {
-                drop(tx.blocking_send(Err(error)));
-                return;
-            }
-        };
-        for (&height, facts) in chunk.iter().zip(items) {
-            if tx.blocking_send(Ok((height, facts))).is_err() {
-                return;
-            }
-        }
-    }
+    stream_batched_replay_facts(heights, tx, |chunk| {
+        let guard = secondary.read();
+        ensure_locked_epoch_intact(&guard, epoch_guard)?;
+        collect_chunk_replay_facts(&guard, chunk)
+    });
 }
 
 macro_rules! impl_rocksdb_canonical_reader_ops {
@@ -1258,5 +1256,77 @@ fn wallet_read_error(error: RocksDbWalletError) -> StorageReadError {
         StorageReadError::Unavailable {
             source: Box::new(error),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures_util::StreamExt as _;
+    use zinder_testkit::{
+        CanonicalBaseline, CanonicalWriterFixture, ChainFixture, sample_regtest_upgrade_activations,
+    };
+
+    use super::*;
+
+    async fn assert_stream_preserves_request_order(
+        reader: &(dyn CanonicalReader + Sync),
+        chain: &ChainFixture,
+        heights: &[BlockHeight],
+    ) -> eyre::Result<()> {
+        let emitted: Vec<(BlockHeight, Option<CanonicalBlockFacts>)> = reader
+            .stream_block_replay_facts_at_heights(heights.to_vec())
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(emitted.len(), heights.len());
+        for (&expected_height, (actual_height, maybe_facts)) in heights.iter().zip(emitted) {
+            assert_eq!(actual_height, expected_height);
+            let expected_block = chain.block_at(expected_height);
+            match (expected_block, maybe_facts) {
+                (None, None) => {}
+                (Some(block), Some(facts)) => {
+                    assert_eq!(facts.block_header.height, block.height);
+                    assert_eq!(facts.block_header.block_hash, block.hash);
+                }
+                (expected, actual) => {
+                    eyre::bail!(
+                        "replay facts mismatch at height {expected_height:?}: expected present={}, got present={}",
+                        expected.is_some(),
+                        actual.is_some()
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stream_block_replay_facts_preserves_unsorted_misses_and_duplicates() -> eyre::Result<()>
+    {
+        let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(10);
+        let activations = sample_regtest_upgrade_activations();
+        let mut writer =
+            CanonicalWriterFixture::publish(&CanonicalBaseline::new(&chain), &activations)?;
+        let (canonical_secondary, _wallet) = writer.serving_store_fixture()?.take_readers()?;
+        let shared_secondary = Arc::new(RwLock::new(canonical_secondary));
+
+        let locked_reader = {
+            let guard = shared_secondary.read();
+            RocksDbLockedCanonicalReader::from_guard(Arc::clone(&shared_secondary), &guard)?
+        };
+        let requested_heights = [0, 9, 3, 1, 9, 99, 5, 2, 7, 4, 6, 4]
+            .into_iter()
+            .map(BlockHeight::new)
+            .collect::<Vec<_>>();
+
+        assert_stream_preserves_request_order(&locked_reader, &chain, &requested_heights).await?;
+        drop(locked_reader);
+
+        let owned_secondary = Arc::try_unwrap(shared_secondary)
+            .map_err(|_| eyre::eyre!("canonical secondary stayed shared"))?
+            .into_inner();
+        let secondary_reader = RocksDbCanonicalReader::new(owned_secondary)?;
+        assert_stream_preserves_request_order(&secondary_reader, &chain, &requested_heights).await
     }
 }

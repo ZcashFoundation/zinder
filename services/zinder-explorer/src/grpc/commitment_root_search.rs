@@ -106,25 +106,10 @@ async fn read_commitment_root_search(
         .into());
     }
     let limit = max_matches as usize;
-    let mv_store_meta = mv_store.clone();
-    let (backfill, consumer_state) = tokio::task::spawn_blocking(move || {
-        let snapshot = mv_store_meta.read_snapshot();
-        super::error::require_current_views(&snapshot, "CommitmentRootSearch")?;
-        let backfill = CommitmentRootSearchConsumer::backfill_coverage(&snapshot)
-            .map_err(|error| ExplorerError::internal(error.to_string()))?;
-        let consumer_state = snapshot
-            .consumer_state(COMMITMENT_ROOT_SEARCH_CONSUMER_NAME)
-            .map_err(|error| ExplorerError::internal(error.to_string()))?;
-        drop(snapshot);
-        Ok::<_, Status>((backfill, consumer_state))
-    })
-    .await
-    .map_err(|error| {
-        ExplorerError::internal(format!("materialized view task failed: {error}"))
-    })??;
+    let mv_snapshot = read_mv_search_snapshot(mv_store, root).await?;
 
     let (matches, canonical_scan_complete) =
-        collect_canonical_matches(reader.as_ref(), mv_store, epoch, root, limit).await?;
+        collect_canonical_matches(reader.as_ref(), epoch, &mv_snapshot.candidates, limit).await?;
 
     let canonical_tip_hash = reader
         .block_header_at(epoch.visible_tip_height)
@@ -134,8 +119,8 @@ async fn read_commitment_root_search(
     let coverage = build_canonical_coverage(
         reader.as_ref(),
         epoch,
-        backfill,
-        consumer_state,
+        mv_snapshot.backfill,
+        mv_snapshot.consumer_state,
         canonical_tip_hash,
         canonical_scan_complete,
     );
@@ -151,37 +136,61 @@ async fn read_commitment_root_search(
     })
 }
 
+struct MaterializedRootSearchSnapshot {
+    backfill: Option<CommitmentRootBackfillCoverage>,
+    consumer_state: Option<MaterializedViewState>,
+    candidates: Vec<zinder_materialized_views::CommitmentRootIndexEntry>,
+}
+
+async fn read_mv_search_snapshot(
+    mv_store: &MaterializedViewStore,
+    root: FinalNoteCommitmentRoot,
+) -> Result<MaterializedRootSearchSnapshot, Status> {
+    let mv_store = mv_store.clone();
+    tokio::task::spawn_blocking(move || {
+        let snapshot = mv_store.read_snapshot();
+        super::error::require_current_views(&snapshot, "CommitmentRootSearch")?;
+        let backfill = CommitmentRootSearchConsumer::backfill_coverage(&snapshot)
+            .map_err(|error| ExplorerError::internal(error.to_string()))?;
+        let consumer_state = snapshot
+            .consumer_state(COMMITMENT_ROOT_SEARCH_CONSUMER_NAME)
+            .map_err(|error| ExplorerError::internal(error.to_string()))?;
+        let candidates = CommitmentRootSearchConsumer::search_snapshot_page(
+            &snapshot,
+            root,
+            None,
+            MAX_COMMITMENT_ROOT_SEARCH_SCANNED_CANDIDATES,
+        )
+        .map_err(|error| ExplorerError::internal(error.to_string()))?;
+        drop(snapshot);
+        Ok::<_, Status>(MaterializedRootSearchSnapshot {
+            backfill,
+            consumer_state,
+            candidates,
+        })
+    })
+    .await
+    .map_err(|error| {
+        Status::from(ExplorerError::internal(format!(
+            "materialized view task failed: {error}"
+        )))
+    })?
+}
+
 async fn collect_canonical_matches(
     reader: &dyn CanonicalReader,
-    mv_store: &MaterializedViewStore,
     epoch: ChainEpoch,
-    root: FinalNoteCommitmentRoot,
+    candidates: &[zinder_materialized_views::CommitmentRootIndexEntry],
     limit: usize,
 ) -> Result<(Vec<CommitmentRootMatch>, bool), Status> {
+    let mut offset = 0_usize;
     collect_canonical_matches_with(
         (limit, MAX_COMMITMENT_ROOT_SEARCH_SCANNED_CANDIDATES),
-        |after, page_size| {
-            let mv_store = mv_store.clone();
-            let after_copied = after.copied();
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    let snapshot = mv_store.read_snapshot();
-                    super::error::require_current_views(&snapshot, "CommitmentRootSearch")?;
-                    CommitmentRootSearchConsumer::search_snapshot_page(
-                        &snapshot,
-                        root,
-                        after_copied.as_ref(),
-                        page_size,
-                    )
-                    .map_err(|error| ExplorerError::internal(error.to_string()).into())
-                })
-                .await
-                .map_err(|error| {
-                    Status::from(ExplorerError::internal(format!(
-                        "materialized view task failed: {error}"
-                    )))
-                })?
-            }
+        |_after, page_size| {
+            let end = offset.saturating_add(page_size).min(candidates.len());
+            let batch = candidates[offset..end].to_vec();
+            offset = end;
+            async move { Ok(batch) }
         },
         |batch, remaining| filter_canonical_matches(reader, epoch, batch, remaining),
     )
@@ -714,6 +723,424 @@ mod tests {
         );
         assert_eq!(fetches, 2);
         assert!(!displaced_coverage.captured_range_complete);
+        Ok(())
+    }
+
+    struct ReorgHookCanonicalReader {
+        inner: Arc<dyn CanonicalReader>,
+        on_first_header_batch: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl CanonicalReader for ReorgHookCanonicalReader {
+        fn network(&self) -> Network {
+            self.inner.network()
+        }
+
+        fn network_upgrade_schedule(&self) -> Option<&zinder_store::CanonicalActivationSchedule> {
+            self.inner.network_upgrade_schedule()
+        }
+
+        fn raw_blob_retention(&self) -> zinder_store::RawBlobRetention {
+            self.inner.raw_blob_retention()
+        }
+
+        fn event_fence(&self) -> zinder_store::CanonicalEventFence {
+            self.inner.event_fence()
+        }
+
+        fn chain_epoch(&self) -> ChainEpoch {
+            self.inner.chain_epoch()
+        }
+
+        fn history_bounds(&self) -> zinder_core::CanonicalHistoryBounds {
+            self.inner.history_bounds()
+        }
+
+        fn history_predecessor_digest(&self) -> Option<[u8; 32]> {
+            self.inner.history_predecessor_digest()
+        }
+
+        async fn block_header_at(
+            &self,
+            height: BlockHeight,
+        ) -> Result<Option<BlockHeaderArtifact>, zinder_query::StorageReadError> {
+            self.inner.block_header_at(height).await
+        }
+
+        async fn block_headers_at(
+            &self,
+            heights: &[BlockHeight],
+        ) -> Result<Vec<Option<BlockHeaderArtifact>>, zinder_query::StorageReadError> {
+            let callback = self.on_first_header_batch.lock().take();
+            if let Some(trigger) = callback {
+                trigger();
+            }
+            self.inner.block_headers_at(heights).await
+        }
+
+        async fn block_hash_lookup(
+            &self,
+            block_hash: BlockHash,
+        ) -> Result<zinder_store::BlockHashLookup, zinder_query::StorageReadError> {
+            self.inner.block_hash_lookup(block_hash).await
+        }
+
+        async fn block_header_by_hash(
+            &self,
+            block_hash: BlockHash,
+        ) -> Result<Option<BlockHeaderArtifact>, zinder_query::StorageReadError> {
+            self.inner.block_header_by_hash(block_hash).await
+        }
+
+        async fn compact_block_by_hash(
+            &self,
+            block_hash: BlockHash,
+        ) -> Result<Option<zinder_core::CompactBlockArtifact>, zinder_query::StorageReadError>
+        {
+            self.inner.compact_block_by_hash(block_hash).await
+        }
+
+        async fn compact_block_at(
+            &self,
+            height: BlockHeight,
+        ) -> Result<Option<zinder_core::CompactBlockArtifact>, zinder_query::StorageReadError>
+        {
+            self.inner.compact_block_at(height).await
+        }
+
+        async fn compact_blocks_in_range(
+            &self,
+            height_range: zinder_core::BlockHeightRange,
+        ) -> Result<Vec<zinder_core::CompactBlockArtifact>, zinder_query::StorageReadError>
+        {
+            self.inner.compact_blocks_in_range(height_range).await
+        }
+
+        async fn compact_blocks_in_range_up_to(
+            &self,
+            height_range: zinder_core::BlockHeightRange,
+            order: zinder_store::HeightOrder,
+            max_bytes: usize,
+        ) -> Result<Vec<zinder_core::CompactBlockArtifact>, zinder_query::StorageReadError>
+        {
+            self.inner
+                .compact_blocks_in_range_up_to(height_range, order, max_bytes)
+                .await
+        }
+
+        async fn block_blob_at(
+            &self,
+            height: BlockHeight,
+        ) -> Result<Option<zinder_core::BlockBlobArtifact>, zinder_query::StorageReadError>
+        {
+            self.inner.block_blob_at(height).await
+        }
+
+        async fn block_blobs_in_range(
+            &self,
+            height_range: zinder_core::BlockHeightRange,
+        ) -> Result<Vec<Option<zinder_core::BlockBlobArtifact>>, zinder_query::StorageReadError>
+        {
+            self.inner.block_blobs_in_range(height_range).await
+        }
+
+        async fn mined_transaction(
+            &self,
+            transaction_id: zinder_core::TransactionId,
+        ) -> Result<Option<zinder_query::IndexedTransaction>, zinder_query::StorageReadError>
+        {
+            self.inner.mined_transaction(transaction_id).await
+        }
+
+        async fn transaction_blob_by_id(
+            &self,
+            transaction_id: zinder_core::TransactionId,
+        ) -> Result<zinder_core::TransactionBlobArtifact, zinder_query::StorageReadError> {
+            self.inner.transaction_blob_by_id(transaction_id).await
+        }
+
+        async fn tree_state_checkpoint_at_or_before(
+            &self,
+            height: BlockHeight,
+        ) -> Result<Option<zinder_store::ServedTreeState>, zinder_query::StorageReadError> {
+            self.inner.tree_state_checkpoint_at_or_before(height).await
+        }
+
+        async fn tree_state_lookup(
+            &self,
+            height: BlockHeight,
+        ) -> Result<Option<zinder_store::TreeStateLookup>, zinder_query::StorageReadError> {
+            self.inner.tree_state_lookup(height).await
+        }
+
+        async fn replay_tree_state(
+            &self,
+            replay: zinder_store::TreeStateReplay,
+        ) -> Result<Option<zinder_store::TreeStateReplayOutcome>, zinder_query::StorageReadError>
+        {
+            self.inner.replay_tree_state(replay).await
+        }
+
+        async fn subtree_roots(
+            &self,
+            subtree_range: zinder_core::SubtreeRootRange,
+        ) -> Result<Vec<zinder_core::SubtreeRootArtifact>, zinder_query::StorageReadError> {
+            self.inner.subtree_roots(subtree_range).await
+        }
+
+        async fn wallet_chain_event_history(
+            &self,
+            from_cursor: Option<zinder_store::StreamCursorTokenV1>,
+            family: zinder_store::ChainEventStreamFamily,
+            max_events: NonZeroU32,
+        ) -> Result<Vec<zinder_store::ChainEventEnvelope>, zinder_query::StorageReadError> {
+            self.inner
+                .wallet_chain_event_history(from_cursor, family, max_events)
+                .await
+        }
+
+        async fn resolve_wallet_chain_event_stream_start(
+            &self,
+            start: zinder_store::EventStreamStartPosition,
+            requested_family: zinder_store::ChainEventStreamFamily,
+        ) -> Result<zinder_store::ChainEventStreamResume, zinder_query::StorageReadError> {
+            self.inner
+                .resolve_wallet_chain_event_stream_start(start, requested_family)
+                .await
+        }
+    }
+
+    fn open_mv_search_secondary(
+        canonical_path: &std::path::Path,
+        secondary_dir: &std::path::Path,
+    ) -> std::result::Result<zinder_store::RocksDbCanonicalSecondary, Box<dyn std::error::Error>>
+    {
+        Ok(
+            zinder_store::RocksDbCanonicalSecondary::open_ready_adopting_writer_schedule(
+                canonical_path,
+                secondary_dir,
+                Network::ZcashRegtest,
+                zinder_store::CanonicalStoreRequirements::for_blob_retention(
+                    zinder_store::RawBlobRetention::None,
+                ),
+                zinder_store::CanonicalReorgPolicy::new(100)?,
+                zinder_store::RocksDbResourceBudget::for_local_tests(),
+            )?,
+        )
+    }
+
+    fn build_synthetic_commit_context(
+        height: u32,
+        block_hash: BlockHash,
+        roots: [Option<FinalNoteCommitmentRoot>; 3],
+    ) -> zinder_materialized_views::BlockCommitContext {
+        let block_height = BlockHeight::new(height);
+        zinder_materialized_views::BlockCommitContext::new(
+            zinder_materialized_views::BlockCommitInput {
+                height: block_height,
+                block_hash,
+                previous_block_hash: BlockHash::from_bytes(
+                    [u8::try_from(height.saturating_sub(1)).unwrap_or(u8::MAX); 32],
+                ),
+                block_time_unix_seconds: 1_750_000_000 + i64::from(height),
+                block_size_bytes: 0,
+                transactions: Vec::new(),
+                final_note_commitment_roots: Some(zinder_core::BlockFinalNoteCommitmentRoots::new(
+                    block_height,
+                    block_hash,
+                    roots[0],
+                    roots[1],
+                    roots[2],
+                )),
+            },
+            zinder_materialized_views::TransparentSpendFacts::Offline,
+        )
+    }
+
+    struct ReorgBetweenReadsFixture {
+        _work_dir: tempfile::TempDir,
+        _writer: zinder_testkit::CanonicalWriterFixture,
+        stale_reader: Arc<dyn CanonicalReader>,
+        mv_store: MaterializedViewStore,
+        tailer: zinder_materializer::MaterializedViewTailer,
+        epoch1: ChainEpoch,
+        epoch2: ChainEpoch,
+        target_root: FinalNoteCommitmentRoot,
+    }
+
+    fn seed_reorg_root_search_views(
+        mv_store: &MaterializedViewStore,
+        epoch1: ChainEpoch,
+        target_root: FinalNoteCommitmentRoot,
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut backfill_blocks = vec![
+            build_synthetic_commit_context(1, epoch1.settled_tip_hash, [None, None, None]),
+            build_synthetic_commit_context(
+                2,
+                epoch1.visible_tip_hash,
+                [Some(target_root), None, None],
+            ),
+        ];
+        for height in 3..=35 {
+            backfill_blocks.push(build_synthetic_commit_context(
+                height,
+                BlockHash::from_bytes([0xEE; 32]),
+                [Some(target_root), Some(target_root), None],
+            ));
+        }
+        CommitmentRootSearchConsumer::new()
+            .write_backfill_batch(
+                mv_store,
+                &backfill_blocks,
+                CommitmentRootBackfillCoverage::new(BlockHeight::new(1), BlockHeight::new(35)),
+            )
+            .map_err(|error| error.to_string())?;
+        mv_store.put_consumer_state(
+            COMMITMENT_ROOT_SEARCH_CONSUMER_NAME,
+            MaterializedViewState {
+                chain_epoch_id: epoch1.id,
+                tip_height: epoch1.visible_tip_height,
+                tip_hash: epoch1.visible_tip_hash,
+                revision: 1,
+                coverage: None,
+            },
+        )?;
+        Ok(())
+    }
+
+    fn setup_reorg_between_reads_fixture()
+    -> std::result::Result<ReorgBetweenReadsFixture, Box<dyn std::error::Error>> {
+        let activations = zinder_testkit::sample_regtest_upgrade_activations();
+        let raw_chain = zinder_testkit::ChainFixture::new(Network::ZcashRegtest).extend_blocks(2);
+        let b1 = raw_chain
+            .block_at(BlockHeight::new(1))
+            .cloned()
+            .ok_or("missing block 1")?;
+        let b2_old = raw_chain
+            .block_at(BlockHeight::new(2))
+            .cloned()
+            .ok_or("missing block 2")?;
+        let chain =
+            raw_chain.with_transaction_rows(zinder_testkit::FixtureTransactionRows::coinbase(
+                zinder_core::TransactionId::from_bytes([0x5d; 32]),
+                b2_old.height,
+                b2_old.hash,
+                b"mv-reorg-coinbase-2".to_vec(),
+            ));
+        let mut writer = zinder_testkit::CanonicalWriterFixture::publish(
+            &zinder_testkit::CanonicalBaseline::new(&chain).through(b1.height),
+            &activations,
+        )?;
+        let work_dir = tempfile::TempDir::new()?;
+        let tail_secondary = Arc::new(parking_lot::RwLock::new(open_mv_search_secondary(
+            writer.canonical_primary_path(),
+            &work_dir.path().join("tail"),
+        )?));
+        let mv_store = MaterializedViewStore::open_explorer_views(
+            work_dir.path().join("mv"),
+            zinder_materialized_views::MaterializedViewStoreOptions {
+                consumers: MaterializedViewStore::bundled_consumers(),
+                rocksdb_resource_budget: zinder_store::RocksDbResourceBudget::for_local_tests(),
+                sync_writes: false,
+                reorg_policy: None,
+            },
+        )?;
+        let tailer = zinder_materializer::MaterializedViewTailer {
+            canonical: Arc::clone(&tail_secondary),
+            materialized_view_store: mv_store.clone(),
+            config: zinder_materializer::MaterializedViewReplayConfig::DEFAULT,
+            activations: Arc::new(activations),
+            reorg_window_blocks: 100,
+            chain_event_retention_window: Some(std::time::Duration::from_hours(168)),
+            cursor_at_risk_warning: std::time::Duration::from_hours(24),
+            prevout_caches: zinder_materializer::ReplayPrevoutCaches::default(),
+            volume_space_guard: None,
+        };
+        tailer.catch_up()?;
+        writer.append_live_block_with_settled_tip(
+            &chain,
+            zinder_core::BlockId::new(b1.height, b1.hash),
+        )?;
+        tail_secondary.write().try_catch_up()?;
+        tailer.catch_up()?;
+
+        let stale_secondary = open_mv_search_secondary(
+            writer.canonical_primary_path(),
+            &work_dir.path().join("stale"),
+        )?;
+        let stale_reader: Arc<dyn CanonicalReader> =
+            Arc::new(zinder_query::RocksDbCanonicalReader::new(stale_secondary)?);
+        let epoch1 = stale_reader.chain_epoch();
+
+        let target_root = FinalNoteCommitmentRoot::from_bytes([0xAB; 32]);
+        seed_reorg_root_search_views(&mv_store, epoch1, target_root)?;
+
+        let replacement = chain.fork_at(b2_old.height)?.extend_blocks(1);
+        writer.replace_live_blocks(&replacement, b2_old.height)?;
+        tail_secondary.write().try_catch_up()?;
+        let epoch2 = tail_secondary.read().chain_epoch()?;
+
+        Ok(ReorgBetweenReadsFixture {
+            _work_dir: work_dir,
+            _writer: writer,
+            stale_reader,
+            mv_store,
+            tailer,
+            epoch1,
+            epoch2,
+            target_root,
+        })
+    }
+
+    #[tokio::test]
+    async fn commitment_root_search_reads_metadata_and_pages_from_single_mv_snapshot()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let fixture = setup_reorg_between_reads_fixture()?;
+        let reorg_tailer = fixture.tailer;
+        let reorg_mv = fixture.mv_store.clone();
+        let epoch2 = fixture.epoch2;
+        let hooked_reader: Arc<dyn CanonicalReader> = Arc::new(ReorgHookCanonicalReader {
+            inner: Arc::clone(&fixture.stale_reader),
+            on_first_header_batch: parking_lot::Mutex::new(Some(Box::new(move || {
+                reorg_tailer.catch_up().ok();
+                reorg_mv
+                    .put_consumer_state(
+                        COMMITMENT_ROOT_SEARCH_CONSUMER_NAME,
+                        MaterializedViewState {
+                            chain_epoch_id: epoch2.id,
+                            tip_height: epoch2.visible_tip_height,
+                            tip_hash: epoch2.visible_tip_hash,
+                            revision: 2,
+                            coverage: None,
+                        },
+                    )
+                    .ok();
+            }))),
+        });
+
+        let mid_reorg_outcome = read_commitment_root_search(
+            hooked_reader,
+            &fixture.mv_store,
+            fixture.epoch1,
+            fixture.target_root,
+            1,
+        )
+        .await?;
+        assert_eq!(mid_reorg_outcome.matches.len(), 1);
+        assert_eq!(mid_reorg_outcome.matches[0].block_height, 2);
+        assert!(mid_reorg_outcome.coverage.canonical_history_complete);
+
+        let post_reorg_outcome = read_commitment_root_search(
+            fixture.stale_reader,
+            &fixture.mv_store,
+            fixture.epoch1,
+            fixture.target_root,
+            1,
+        )
+        .await?;
+        assert_eq!(post_reorg_outcome.matches, [] as [CommitmentRootMatch; 0]);
+        assert!(!post_reorg_outcome.coverage.canonical_history_complete);
         Ok(())
     }
 }
