@@ -59,14 +59,23 @@ impl PostgresMempoolSurface {
         continuation: Option<&StreamCursorTokenV1>,
     ) -> Result<PostgresMempoolSnapshotPage, MempoolSurfaceError> {
         let max_entries = NonZeroU32::new(max_entries).unwrap_or(NonZeroU32::MAX);
-        self.reader
-            .snapshot_page(
-                continuation,
-                max_entries,
-                DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES,
-            )
-            .await
-            .map_err(|error| map_pg_mempool_error(&error))
+        let page = match continuation {
+            Some(cursor) => {
+                self.reader
+                    .snapshot_page(
+                        Some(cursor),
+                        max_entries,
+                        DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES,
+                    )
+                    .await
+            }
+            None => {
+                self.reader
+                    .snapshot_page_waiting_for_tip(max_entries, DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES)
+                    .await
+            }
+        };
+        page.map_err(|error| map_pg_mempool_error(&error))
     }
 }
 

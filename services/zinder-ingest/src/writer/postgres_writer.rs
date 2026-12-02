@@ -63,6 +63,7 @@ use crate::{
 
 const MAX_POSTGRES_MEMPOOL_RETAINED_EVENTS: u64 = 16_384;
 const MEMPOOL_RECONNECT_BACKOFF: Duration = Duration::from_secs(1);
+const MEMPOOL_TIP_RESTART_MIN_INTERVAL: Duration = Duration::from_millis(100);
 
 pub(crate) fn build_postgres_pool_config(
     settings: &ResolvedPostgresPoolSettings,
@@ -1111,6 +1112,8 @@ async fn run_postgres_mempool_worker(
     epoch_rx: watch::Receiver<ChainEpoch>,
     cancel: CancellationToken,
 ) -> Result<(), PostgresStoreError> {
+    let mut last_tip_restart = None;
+    let mut tip_transition = None;
     while !cancel.is_cancelled() {
         let observed_endpoint = ready_signal.observe_node_endpoint();
         let subscription = tokio::select! {
@@ -1134,17 +1137,34 @@ async fn run_postgres_mempool_worker(
             &mut mempool_writer,
             &ready_signal,
             observed_endpoint,
-            (&epoch_rx, &cancel),
+            (&epoch_rx, &cancel, &mut tip_transition),
         )
         .await;
+        drop(stream);
         ready_signal.withdraw_certification();
         mempool_writer.withdraw_snapshot_certification().await?;
-        generation?;
-        if crate::runtime_config::sleep_or_cancel(MEMPOOL_RECONNECT_BACKOFF, &cancel).await {
+        let delay = match generation? {
+            MempoolGenerationEnd::TipChanged(observed_at) => {
+                tip_transition = Some(observed_at);
+                let now = TokioInstant::now();
+                let restart_at = last_tip_restart.map_or(now, |previous| {
+                    now.max(previous + MEMPOOL_TIP_RESTART_MIN_INTERVAL)
+                });
+                last_tip_restart = Some(restart_at);
+                restart_at.saturating_duration_since(now)
+            }
+            MempoolGenerationEnd::Reconnect => MEMPOOL_RECONNECT_BACKOFF,
+        };
+        if !delay.is_zero() && crate::runtime_config::sleep_or_cancel(delay, &cancel).await {
             return Ok(());
         }
     }
     Ok(())
+}
+
+enum MempoolGenerationEnd {
+    TipChanged(TokioInstant),
+    Reconnect,
 }
 
 async fn drive_postgres_mempool_generation(
@@ -1152,8 +1172,12 @@ async fn drive_postgres_mempool_generation(
     mempool_writer: &mut PostgresMempoolWriter,
     ready_signal: &MempoolReadySignal,
     observed_endpoint: crate::ObservedNodeEndpoint,
-    (epoch_rx, cancel): (&watch::Receiver<ChainEpoch>, &CancellationToken),
-) -> Result<(), PostgresStoreError> {
+    (epoch_rx, cancel, tip_transition): (
+        &watch::Receiver<ChainEpoch>,
+        &CancellationToken,
+        &mut Option<TokioInstant>,
+    ),
+) -> Result<MempoolGenerationEnd, PostgresStoreError> {
     let mut hydrated = false;
     let mut staged: Vec<MempoolEntry> = Vec::new();
     let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
@@ -1163,8 +1187,8 @@ async fn drive_postgres_mempool_generation(
     loop {
         tokio::select! {
             biased;
-            () = cancel.cancelled() => return Ok(()),
-            () = &mut deactivated => return Ok(()),
+            () = cancel.cancelled() => return Ok(MempoolGenerationEnd::Reconnect),
+            () = &mut deactivated => return Ok(MempoolGenerationEnd::Reconnect),
             _ = heartbeat.tick() => {
                 if let Err(error) = mempool_writer.refresh_heartbeat().await {
                     tracing::warn!(target: "zinder::ingest", event = "postgres_mempool_heartbeat_failed", %error, "mempool heartbeat failed");
@@ -1172,10 +1196,17 @@ async fn drive_postgres_mempool_generation(
                     if error.is_fatal_for_writer() {
                         return Err(error);
                     }
-                    return Ok(());
+                    return Ok(MempoolGenerationEnd::Reconnect);
                 }
             }
             next_ev = stream.next() => {
+                if matches!(next_ev, Some(Ok(MempoolSourceEvent::SourceTipChanged { .. }))) {
+                    return Ok(MempoolGenerationEnd::TipChanged(TokioInstant::now()));
+                }
+                let completes_snapshot = matches!(
+                    next_ev,
+                    Some(Ok(MempoolSourceEvent::InitialSnapshotComplete { .. }))
+                );
                 let current_epoch = *epoch_rx.borrow();
                 let keep_going = handle_postgres_mempool_event(
                     next_ev,
@@ -1186,7 +1217,15 @@ async fn drive_postgres_mempool_generation(
                 )
                 .await?;
                 if !keep_going {
-                    return Ok(());
+                    return Ok(MempoolGenerationEnd::Reconnect);
+                }
+                if completes_snapshot && let Some(started) = tip_transition.take() {
+                    tracing::info!(
+                        target: "zinder::ingest",
+                        event = "postgres_mempool_tip_certified",
+                        certification_turnaround_ms = started.elapsed().as_secs_f64() * 1_000.0,
+                        "committed mempool snapshot certification after source tip change"
+                    );
                 }
             }
         }
@@ -1205,7 +1244,7 @@ async fn handle_postgres_mempool_event(
     (visible_epoch, hydrated, staged): (ChainEpoch, &mut bool, &mut Vec<MempoolEntry>),
 ) -> Result<bool, PostgresStoreError> {
     match next_ev {
-        None | Some(Ok(MempoolSourceEvent::SourceTipChanged { .. })) => {
+        None => {
             ready_signal.withdraw_certification();
             Ok(false)
         }

@@ -645,6 +645,11 @@ async fn live_append_reorg_displaced_archive_and_snapshot_invalidation() -> Resu
         )
         .await?;
 
+    let mut mp_writer = writer.open_mempool_writer().await?;
+    mp_writer
+        .replace_snapshot(&[], UnixTimestampMillis::now(), build_tip)
+        .await?;
+
     let block4 = build_synthetic_block(4, 1, build_tip.hash, false);
     let block4_hash = block4.facts.block_header.block_hash;
     writer
@@ -661,6 +666,7 @@ async fn live_append_reorg_displaced_archive_and_snapshot_invalidation() -> Resu
 
     let (reader, old_snap, _) =
         PostgresCanonicalReader::open(env.reader_config(network, false)).await?;
+    verify_mempool_waits_for_appended_tip(&mut mp_writer, &reader).await?;
     let resume = old_snap
         .resolve_wallet_chain_event_stream_start(
             EventStreamStartPosition::LiveTail,
@@ -679,7 +685,34 @@ async fn live_append_reorg_displaced_archive_and_snapshot_invalidation() -> Resu
         (&old_cursor, &activations),
     )
     .await?;
+    assert_mempool_unavailable_without_wait(&reader.mempool_reader()).await?;
     env.cleanup().await
+}
+
+async fn verify_mempool_waits_for_appended_tip(
+    mp_writer: &mut zinder_postgres::PostgresMempoolWriter,
+    reader: &PostgresCanonicalReader,
+) -> Result<()> {
+    let (snap, _) = reader.refresh_snapshot().await?;
+    let epoch = snap.chain_epoch();
+    let tip = BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash);
+    let mp_reader = reader.mempool_reader();
+    assert!(matches!(
+        mp_reader.snapshot_page(None, NonZeroU32::MIN, 1_200).await,
+        Err(PostgresStoreError::MempoolTipCertificationPending)
+    ));
+    let opening = mp_reader.snapshot_page_waiting_for_tip(NonZeroU32::MIN, 1_200);
+    tokio::pin!(opening);
+    tokio::select! {
+        biased;
+        outcome = &mut opening => return Err(eyre!("snapshot returned before certification: {outcome:?}")),
+        () = tokio::time::sleep(Duration::from_millis(150)) => {}
+    }
+    mp_writer
+        .replace_snapshot(&[], UnixTimestampMillis::now(), tip)
+        .await?;
+    assert_eq!(opening.await?.chain_epoch_id, epoch.id);
+    Ok(())
 }
 
 async fn verify_reorg_displaced_archive_and_cursor(
@@ -959,15 +992,19 @@ async fn verify_mempool_lifecycle(
     verify_mempool_rebuild_blocks_misses(mp_writer, mp_reader, tip, absent).await?;
 
     tokio::time::sleep(Duration::from_millis(1_300)).await;
-    let expired_snap = mp_reader
-        .snapshot_page(
-            None,
-            NonZeroU32::new(10).unwrap_or(NonZeroU32::MIN),
-            DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES,
-        )
-        .await;
+    assert_mempool_unavailable_without_wait(mp_reader).await
+}
+
+async fn assert_mempool_unavailable_without_wait(
+    reader: &zinder_postgres::PostgresMempoolReader,
+) -> Result<()> {
+    let refusal = tokio::time::timeout(
+        Duration::from_secs(1),
+        reader.snapshot_page_waiting_for_tip(NonZeroU32::MIN, DEFAULT_MEMPOOL_SNAPSHOT_MAX_BYTES),
+    )
+    .await?;
     assert!(matches!(
-        expired_snap,
+        refusal,
         Err(PostgresStoreError::MempoolUnavailable)
     ));
     Ok(())
@@ -1069,7 +1106,7 @@ async fn verify_mempool_rebuild_blocks_misses(
     assert_snapshot_expired(reader, &certified).await?;
     assert!(matches!(
         reader.snapshot_page(None, NonZeroU32::MIN, 1_200).await,
-        Err(PostgresStoreError::MempoolUnavailable)
+        Err(PostgresStoreError::MempoolTipCertificationPending)
     ));
     assert!(matches!(
         reader.transaction_lookup(missing).await,
