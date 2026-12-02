@@ -17,7 +17,7 @@ use zinder_core::{
     BlockHeightRange, CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch, ChainEpochId,
     CompactBlockArtifact, DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot,
     Network, NetworkUpgradeActivations, SubtreeRootArtifact, SubtreeRootIndex, SubtreeRootRange,
-    TransactionBlobArtifact, TransactionId, TransactionLocation,
+    TransactionId, TransactionLocation,
 };
 use zinder_postgres::{
     PostgresCanonicalSnapshot, PostgresPoolConfig, PostgresSslMode, PostgresStoreError,
@@ -367,16 +367,6 @@ impl CanonicalReader for PostgresCanonicalReader {
         Ok(resolved)
     }
 
-    async fn transaction_blob_by_id(
-        &self,
-        transaction_id: TransactionId,
-    ) -> Result<TransactionBlobArtifact, StorageReadError> {
-        self.snapshot
-            .transaction_blob_by_id(transaction_id)
-            .await
-            .map_err(map_postgres_store_error)
-    }
-
     async fn tree_state_checkpoint_at_or_before(
         &self,
         height: BlockHeight,
@@ -400,6 +390,7 @@ impl CanonicalReader for PostgresCanonicalReader {
     async fn tree_state_lookup(
         &self,
         height: BlockHeight,
+        _cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Option<TreeStateLookup>, StorageReadError> {
         self.snapshot
             .tree_state_lookup(height)
@@ -410,20 +401,10 @@ impl CanonicalReader for PostgresCanonicalReader {
     async fn replay_tree_state(
         &self,
         replay: TreeStateReplay,
+        cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Option<TreeStateReplayOutcome>, StorageReadError> {
         self.snapshot
-            .replay_tree_state(&replay, None)
-            .await
-            .map_err(map_postgres_store_error)
-    }
-
-    async fn replay_tree_state_until_cancelled(
-        &self,
-        replay: TreeStateReplay,
-        cancelled: Arc<AtomicBool>,
-    ) -> Result<Option<TreeStateReplayOutcome>, StorageReadError> {
-        self.snapshot
-            .replay_tree_state(&replay, Some(cancelled.as_ref()))
+            .replay_tree_state(&replay, cancel.as_deref())
             .await
             .map_err(map_postgres_store_error)
     }

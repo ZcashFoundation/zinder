@@ -11,8 +11,8 @@ use zinder_core::{
     BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight,
     BlockHeightRange, CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch, ChainEpochId,
     CompactBlockArtifact, DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot,
-    Network, NetworkUpgradeActivations, SubtreeRootArtifact, SubtreeRootRange,
-    TransactionBlobArtifact, TransactionId, TransactionLocation,
+    Network, NetworkUpgradeActivations, SubtreeRootArtifact, SubtreeRootRange, TransactionId,
+    TransactionLocation,
 };
 use zinder_store::{
     BlockHashLookup, CanonicalActivationSchedule, CanonicalEventFence, ChainEventEnvelope,
@@ -359,13 +359,6 @@ impl CanonicalReader for ServedCanonicalReader {
         delegate_served_reader!(self, mined_transactions(transaction_ids)).await
     }
 
-    async fn transaction_blob_by_id(
-        &self,
-        transaction_id: TransactionId,
-    ) -> Result<TransactionBlobArtifact, StorageReadError> {
-        delegate_served_reader!(self, transaction_blob_by_id(transaction_id)).await
-    }
-
     async fn tree_state_checkpoint_at_or_before(
         &self,
         height: BlockHeight,
@@ -383,31 +376,17 @@ impl CanonicalReader for ServedCanonicalReader {
     async fn tree_state_lookup(
         &self,
         height: BlockHeight,
+        cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Option<TreeStateLookup>, StorageReadError> {
-        delegate_served_reader!(self, tree_state_lookup(height)).await
-    }
-
-    async fn tree_state_lookup_until_cancelled(
-        &self,
-        height: BlockHeight,
-        cancelled: Arc<AtomicBool>,
-    ) -> Result<Option<TreeStateLookup>, StorageReadError> {
-        delegate_served_reader!(self, tree_state_lookup_until_cancelled(height, cancelled)).await
+        delegate_served_reader!(self, tree_state_lookup(height, cancel)).await
     }
 
     async fn replay_tree_state(
         &self,
         replay: TreeStateReplay,
+        cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Option<TreeStateReplayOutcome>, StorageReadError> {
-        delegate_served_reader!(self, replay_tree_state(replay)).await
-    }
-
-    async fn replay_tree_state_until_cancelled(
-        &self,
-        replay: TreeStateReplay,
-        cancelled: Arc<AtomicBool>,
-    ) -> Result<Option<TreeStateReplayOutcome>, StorageReadError> {
-        delegate_served_reader!(self, replay_tree_state_until_cancelled(replay, cancelled)).await
+        delegate_served_reader!(self, replay_tree_state(replay, cancel)).await
     }
 
     async fn subtree_roots(
