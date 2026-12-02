@@ -16,8 +16,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use zinder_client::{
-    Capability, CapabilityDescriptor, ChainIndex, ChainSnapshot, EndpointBackedIndex,
-    OwnedChainSnapshot, RemoteChainIndex,
+    Capability, CapabilityDescriptor, ChainIndex, ChainSnapshot, OwnedChainSnapshot,
+    RemoteChainIndex,
 };
 use zinder_proto::capabilities::*;
 
@@ -46,11 +46,10 @@ fn ingest_writer_phase_is_always_on() {
     );
 }
 
-/// Compile-time existence check for the [`ChainIndex`] base reads that back
-/// the canonical and wallet-projection capabilities.
+/// Compile-time existence check for the [`ChainIndex`] methods that back the
+/// wallet capabilities.
 ///
-/// The function body references each base trait method a wallet capability
-/// calls; renaming or removing any of them breaks the build. The function
+/// The function body references each trait method a wallet capability calls; renaming or removing any of them breaks the build. The function
 /// itself is never called.
 #[allow(
     dead_code,
@@ -77,6 +76,14 @@ fn assert_wallet_chain_index_methods_compile<T: ChainIndex>() {
     let _ = T::transparent_address_unspent_outputs;
     let _ = T::transparent_address_tx_ids_in_range;
     let _ = T::transparent_outpoint_spend_status;
+    let _ = T::server_info;
+    let _ = T::standard_fee;
+    let _ = T::broadcast_transaction;
+    let _ = T::chain_events;
+    let _ = T::mempool_snapshot;
+    let _ = T::mempool_events;
+    let _ = T::is_in_mempool;
+    let _ = T::chain_value_pools_at_tip;
 }
 
 #[allow(
@@ -84,25 +91,26 @@ fn assert_wallet_chain_index_methods_compile<T: ChainIndex>() {
     reason = "compile-time existence check for every epoch-pinnable ChainSnapshot read"
 )]
 fn assert_chain_snapshot_methods_compile<T: ChainIndex>() {
-    let _ = ChainSnapshot::<T>::chain_epoch;
-    let _ = ChainSnapshot::<T>::visible_tip_block;
-    let _ = ChainSnapshot::<T>::settled_tip_block;
-    let _ = ChainSnapshot::<T>::block_id_by_selector;
-    let _ = ChainSnapshot::<T>::block_header_by_selector;
-    let _ = ChainSnapshot::<T>::compact_block_at;
-    let _ = ChainSnapshot::<T>::compact_blocks_in_range;
-    let _ = ChainSnapshot::<T>::scan_compact_blocks;
-    let _ = ChainSnapshot::<T>::scan_compact_nullifiers;
-    let _ = ChainSnapshot::<T>::transparent_address_balances;
-    let _ = ChainSnapshot::<T>::transparent_addresses_unspent_outputs;
-    let _ = ChainSnapshot::<T>::full_block_at;
-    let _ = ChainSnapshot::<T>::full_blocks_in_range;
-    let _ = ChainSnapshot::<T>::tree_state_at;
-    let _ = ChainSnapshot::<T>::latest_tree_state_checkpoint;
-    let _ = ChainSnapshot::<T>::subtree_roots_in_range;
-    let _ = ChainSnapshot::<T>::transaction_by_id;
-    let _ = ChainSnapshot::<T>::transparent_address_unspent_outputs;
-    let _ = ChainSnapshot::<T>::transparent_outpoint_spend_status;
+    let _ = ChainSnapshot::<&T>::chain_epoch;
+    let _ = ChainSnapshot::<&T>::visible_tip_block;
+    let _ = ChainSnapshot::<&T>::settled_tip_block;
+    let _ = ChainSnapshot::<&T>::block_id_by_selector;
+    let _ = ChainSnapshot::<&T>::block_header_by_selector;
+    let _ = ChainSnapshot::<&T>::compact_block_at;
+    let _ = ChainSnapshot::<&T>::compact_blocks_in_range;
+    let _ = ChainSnapshot::<&T>::scan_compact_blocks;
+    let _ = ChainSnapshot::<&T>::scan_compact_nullifiers;
+    let _ = ChainSnapshot::<&T>::transparent_address_balances;
+    let _ = ChainSnapshot::<&T>::transparent_addresses_unspent_outputs;
+    let _ = ChainSnapshot::<&T>::full_block_at;
+    let _ = ChainSnapshot::<&T>::full_blocks_in_range;
+    let _ = ChainSnapshot::<&T>::tree_state_at;
+    let _ = ChainSnapshot::<&T>::latest_tree_state_checkpoint;
+    let _ = ChainSnapshot::<&T>::subtree_roots_in_range;
+    let _ = ChainSnapshot::<&T>::transaction_by_id;
+    let _ = ChainSnapshot::<&T>::transparent_address_unspent_outputs;
+    let _ = ChainSnapshot::<&T>::transparent_address_tx_ids_in_range;
+    let _ = ChainSnapshot::<&T>::transparent_outpoint_spend_status;
 }
 
 #[allow(
@@ -130,26 +138,6 @@ fn assert_owned_chain_snapshot_methods_compile<T: ChainIndex>() {
     let _ = OwnedChainSnapshot::<T>::transparent_address_unspent_outputs;
     let _ = OwnedChainSnapshot::<T>::transparent_address_tx_ids_in_range;
     let _ = OwnedChainSnapshot::<T>::transparent_outpoint_spend_status;
-}
-
-/// Compile-time existence check for the [`EndpointBackedIndex`] methods that
-/// back the endpoint-only wallet capabilities.
-///
-/// These methods need a live ingest-control/broadcast endpoint, so they live
-/// on the extension trait; renaming or removing any of them breaks the build.
-#[allow(
-    dead_code,
-    reason = "compile-time existence check for EndpointBackedIndex methods backing wallet capabilities"
-)]
-fn assert_wallet_endpoint_methods_compile<T: EndpointBackedIndex>() {
-    let _ = T::server_info;
-    let _ = T::standard_fee;
-    let _ = T::broadcast_transaction;
-    let _ = T::chain_events;
-    let _ = T::mempool_snapshot;
-    let _ = T::mempool_events;
-    let _ = T::is_in_mempool;
-    let _ = T::chain_value_pools_at_tip;
 }
 
 /// The typed [`Capability`] probe maps each variant onto the same wire string
@@ -215,15 +203,11 @@ fn capability_descriptor_supports_reads_typed_variant() {
 )]
 fn typed_chain_index_covers_every_advertised_wallet_capability() {
     assert_wallet_chain_index_methods_compile::<RemoteChainIndex>();
-    assert_wallet_endpoint_methods_compile::<RemoteChainIndex>();
     assert_chain_snapshot_methods_compile::<RemoteChainIndex>();
     assert_owned_chain_snapshot_methods_compile::<RemoteChainIndex>();
 
     let coverage_rows = [
-        (
-            WALLET_READ_STANDARD_FEE_V1,
-            "EndpointBackedIndex::standard_fee",
-        ),
+        (WALLET_READ_STANDARD_FEE_V1, "ChainIndex::standard_fee"),
         (
             WALLET_READ_COMPACT_BLOCK_RANGE_V3,
             "ChainIndex::scan_compact_blocks",
@@ -305,31 +289,22 @@ fn typed_chain_index_covers_every_advertised_wallet_capability() {
             WALLET_READ_TRANSACTION_BYTES_V2,
             "ChainIndex::transaction_by_id",
         ),
-        (
-            WALLET_READ_SERVER_INFO_V2,
-            "EndpointBackedIndex::server_info",
-        ),
+        (WALLET_READ_SERVER_INFO_V2, "ChainIndex::server_info"),
         (
             WALLET_READ_NETWORK_UPGRADE_ACTIVATIONS_V1,
             "ChainIndex::network_upgrade_activations",
         ),
         (
             WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1,
-            "EndpointBackedIndex::chain_value_pools_at_tip",
+            "ChainIndex::chain_value_pools_at_tip",
         ),
         (
             WALLET_BROADCAST_TRANSACTION_V1,
-            "EndpointBackedIndex::broadcast_transaction",
+            "ChainIndex::broadcast_transaction",
         ),
-        (WALLET_EVENTS_CHAIN_V1, "EndpointBackedIndex::chain_events"),
-        (
-            WALLET_SNAPSHOT_MEMPOOL_V3,
-            "EndpointBackedIndex::mempool_snapshot",
-        ),
-        (
-            WALLET_EVENTS_MEMPOOL_V2,
-            "EndpointBackedIndex::mempool_events",
-        ),
+        (WALLET_EVENTS_CHAIN_V1, "ChainIndex::chain_events"),
+        (WALLET_SNAPSHOT_MEMPOOL_V3, "ChainIndex::mempool_snapshot"),
+        (WALLET_EVENTS_MEMPOOL_V2, "ChainIndex::mempool_events"),
         (
             WALLET_ADDRESS_TRANSPARENT_UNSPENT_OUTPUTS_V1,
             "ChainIndex::transparent_address_unspent_outputs",

@@ -31,9 +31,8 @@ use tonic::{
 };
 use tonic_types::ErrorDetails;
 use zinder_client::{
-    BlockHeightRange, ChainEpochId, ChainIndex as _, EndpointBackedIndex as _, IndexerError,
-    Network, RawTransactionBytes, RemoteChainIndex, RemoteClientOptions, RemoteOpenOptions,
-    RetryPolicy,
+    BlockHeightRange, ChainEpochId, ChainIndex as _, IndexerError, Network, RawTransactionBytes,
+    RemoteChainIndex, RemoteClientOptions, RemoteOpenOptions, RetryPolicy,
 };
 use zinder_proto::{
     status_with_reason,

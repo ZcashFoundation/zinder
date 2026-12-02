@@ -1,29 +1,45 @@
 //! Public chain-index trait and consumer-facing domain types.
 
-use std::{num::NonZeroU32, pin::Pin, sync::Arc};
+use std::{num::NonZeroU32, ops::Deref, pin::Pin, sync::Arc};
 
-use crate::IndexerError;
-#[cfg(feature = "remote")]
-use crate::ServerInfo;
+use crate::{IndexerError, ServerInfo};
 use async_trait::async_trait;
 use futures_core::Stream;
 use zinder_core::{
-    BlockBlobArtifact, BlockHeader, BlockHeight, BlockHeightRange, BlockId, BlockSelector,
-    ChainEpoch, ChainEpochId, CompactBlockArtifact, CompactBlockNullifiers, CompactPool,
-    NetworkUpgradeActivations, SubtreeRootArtifact, SubtreeRootRange, TransactionId,
-    TransparentAddressBalance, TransparentAddressScriptHash, TransparentAddressTxIndexArtifact,
-    TransparentOutPoint, TransparentOutpointSpendStatus, TransparentUnspentOutput,
-    TreeStateArtifact, TxStatus,
+    BlockBlobArtifact, BlockHash, BlockHeader, BlockHeight, BlockHeightRange, BlockId,
+    BlockSelector, ChainEpoch, ChainEpochId, ChainValuePoolsAtTip, CompactBlockArtifact,
+    CompactBlockNullifiers, CompactPool, MempoolEntry, MempoolEvictionReason,
+    NetworkUpgradeActivations, RawTransactionBytes, StandardFee, SubtreeRootArtifact,
+    SubtreeRootRange, TransactionBroadcastOutcome, TransactionId, TransparentAddressBalance,
+    TransparentAddressScriptHash, TransparentAddressTxIndexArtifact, TransparentOutPoint,
+    TransparentOutpointSpendStatus, TransparentUnspentOutput, TreeStateArtifact, TxStatus,
 };
-#[cfg(feature = "remote")]
-use zinder_core::{
-    BlockHash, ChainValuePoolsAtTip, MempoolEntry, MempoolEvictionReason, RawTransactionBytes,
-    StandardFee, TransactionBroadcastOutcome,
-};
+
+/// Declares an opaque, byte-backed cursor with `from_bytes` and `as_bytes`.
+macro_rules! define_opaque_cursor {
+    ($(#[$attr:meta])* $name:ident, $from_bytes_doc:literal) => {
+        $(#[$attr])*
+        #[derive(Clone, Debug, Eq, Hash, PartialEq)]
+        pub struct $name(Vec<u8>);
+
+        impl $name {
+            #[doc = $from_bytes_doc]
+            #[must_use]
+            pub fn from_bytes(cursor_bytes: impl Into<Vec<u8>>) -> Self {
+                Self(cursor_bytes.into())
+            }
+
+            /// Returns the opaque cursor bytes.
+            #[must_use]
+            pub fn as_bytes(&self) -> &[u8] {
+                &self.0
+            }
+        }
+    };
+}
 
 /// Chain-event stream selected by a subscription.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg(feature = "remote")]
 pub enum ChainEventStreamFamily {
     /// Every visible chain transition, including reorgs.
     Visible,
@@ -55,8 +71,7 @@ pub struct CompactBlockSyncCheckpoint {
     pub range_parent: Option<BlockId>,
 }
 
-/// Chain-event stream returned by [`EndpointBackedIndex::chain_events`].
-#[cfg(feature = "remote")]
+/// Chain-event stream returned by [`ChainIndex::chain_events`].
 pub type ChainEventStream = IndexStream<ChainEventEnvelope>;
 
 /// Explicit start position for a resumable event-stream subscription.
@@ -68,7 +83,6 @@ pub type ChainEventStream = IndexStream<ChainEventEnvelope>;
 /// `LiveTail` to resolve once at subscribe time to the current stream head,
 /// receiving only events applied after subscription.
 #[derive(Clone, Debug, Eq, PartialEq)]
-#[cfg(feature = "remote")]
 pub enum EventStreamStart<Cursor> {
     /// Resume strictly after this cursor; its encoded family is
     /// authoritative.
@@ -79,29 +93,14 @@ pub enum EventStreamStart<Cursor> {
     LiveTail,
 }
 
-/// Opaque chain-event cursor.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-#[cfg(feature = "remote")]
-pub struct ChainEventCursor(Vec<u8>);
-
-#[cfg(feature = "remote")]
-impl ChainEventCursor {
-    /// Creates a cursor from bytes previously returned by Zinder.
-    #[must_use]
-    pub fn from_bytes(cursor_bytes: impl Into<Vec<u8>>) -> Self {
-        Self(cursor_bytes.into())
-    }
-
-    /// Returns the opaque cursor bytes.
-    #[must_use]
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.0
-    }
-}
+define_opaque_cursor!(
+    /// Opaque chain-event cursor.
+    ChainEventCursor,
+    "Creates a cursor from bytes previously returned by Zinder."
+);
 
 /// Cursor-bound chain event returned to Rust consumers.
 #[derive(Clone, Debug, Eq, PartialEq)]
-#[cfg(feature = "remote")]
 pub struct ChainEventEnvelope {
     /// Cursor for resuming strictly after this event.
     pub cursor: ChainEventCursor,
@@ -119,7 +118,6 @@ pub struct ChainEventEnvelope {
 ///
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
-#[cfg(feature = "remote")]
 pub enum ChainEvent {
     /// A visible chain commit or a newly settled range of blocks.
     ChainCommitted {
@@ -135,7 +133,6 @@ pub enum ChainEvent {
     },
 }
 
-#[cfg(feature = "remote")]
 impl ChainEvent {
     /// Returns `true` when this event is the [`Self::ChainCommitted`] variant.
     ///
@@ -149,7 +146,6 @@ impl ChainEvent {
 
 /// Durable range committed by one chain event.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg(feature = "remote")]
 pub struct ChainEpochCommitted {
     /// Chain epoch visible after the commit.
     pub chain_epoch: ChainEpoch,
@@ -160,7 +156,6 @@ pub struct ChainEpochCommitted {
 
 /// Durable range reverted by one chain event.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg(feature = "remote")]
 pub struct ChainRangeReverted {
     /// Chain epoch that contained the reverted range.
     pub chain_epoch: ChainEpoch,
@@ -168,29 +163,14 @@ pub struct ChainRangeReverted {
     pub block_range: BlockHeightRange,
 }
 
-/// Opaque mempool-event cursor.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-#[cfg(feature = "remote")]
-pub struct MempoolEventCursor(Vec<u8>);
+define_opaque_cursor!(
+    /// Opaque mempool-event cursor.
+    MempoolEventCursor,
+    "Creates a cursor from bytes previously returned by Zinder."
+);
 
-#[cfg(feature = "remote")]
-impl MempoolEventCursor {
-    /// Creates a cursor from bytes previously returned by Zinder.
-    #[must_use]
-    pub fn from_bytes(cursor_bytes: impl Into<Vec<u8>>) -> Self {
-        Self(cursor_bytes.into())
-    }
-
-    /// Returns the opaque cursor bytes.
-    #[must_use]
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-/// Bounded snapshot request for [`EndpointBackedIndex::mempool_snapshot`].
+/// Bounded snapshot request for [`ChainIndex::mempool_snapshot`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-#[cfg(feature = "remote")]
 pub struct MempoolSnapshotRequest {
     /// Server-enforced maximum entry count.
     pub max_entries: u32,
@@ -198,33 +178,18 @@ pub struct MempoolSnapshotRequest {
     pub from_cursor: Option<MempoolSnapshotCursor>,
 }
 
-/// Opaque next-page cursor for paged mempool snapshots.
-///
-/// Pass the cursor returned in one snapshot page to the next request. The
-/// cursor binds the durable event-resume anchor and the last transaction id in
-/// that page; callers must treat its bytes as opaque.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-#[cfg(feature = "remote")]
-pub struct MempoolSnapshotCursor(Vec<u8>);
+define_opaque_cursor!(
+    /// Opaque next-page cursor for paged mempool snapshots.
+    ///
+    /// Pass the cursor returned in one snapshot page to the next request. The
+    /// cursor binds the durable event-resume anchor and the last transaction id in
+    /// that page; callers must treat its bytes as opaque.
+    MempoolSnapshotCursor,
+    "Creates a snapshot cursor from bytes returned by Zinder."
+);
 
-#[cfg(feature = "remote")]
-impl MempoolSnapshotCursor {
-    /// Creates a snapshot cursor from bytes returned by Zinder.
-    #[must_use]
-    pub fn from_bytes(cursor_bytes: impl Into<Vec<u8>>) -> Self {
-        Self(cursor_bytes.into())
-    }
-
-    /// Returns the opaque cursor bytes.
-    #[must_use]
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-/// Snapshot view returned by [`EndpointBackedIndex::mempool_snapshot`].
+/// Snapshot view returned by [`ChainIndex::mempool_snapshot`].
 #[derive(Clone, Debug, Eq, PartialEq)]
-#[cfg(feature = "remote")]
 pub struct MempoolSnapshotView {
     /// Chain epoch visible at snapshot time.
     pub chain_epoch: ChainEpoch,
@@ -246,7 +211,6 @@ pub struct MempoolSnapshotView {
 
 /// Cursor-bound mempool source-event delivered to resumable consumers.
 #[derive(Clone, Debug, Eq, PartialEq)]
-#[cfg(feature = "remote")]
 pub struct MempoolEventEnvelope {
     /// Cursor for resuming strictly after this event.
     pub cursor: MempoolEventCursor,
@@ -266,7 +230,6 @@ pub struct MempoolEventEnvelope {
     clippy::large_enum_variant,
     reason = "Added carries the full hydrated MempoolEntry by design; consumers replay state from the event log without a follow-up snapshot call."
 )]
-#[cfg(feature = "remote")]
 pub enum MempoolEvent {
     /// Mempool transaction observed.
     Added {
@@ -293,8 +256,7 @@ pub enum MempoolEvent {
     },
 }
 
-/// Mempool-event stream returned by [`EndpointBackedIndex::mempool_events`].
-#[cfg(feature = "remote")]
+/// Mempool-event stream returned by [`ChainIndex::mempool_events`].
 pub type MempoolEventStream = IndexStream<MempoolEventEnvelope>;
 
 /// An inclusive compact scan in the order of its height endpoints.
@@ -342,23 +304,11 @@ pub struct TransparentAddressUnspentOutputsQuery {
 /// epoch.
 pub type TransparentAddressUnspentOutputsStream = IndexStream<TransparentUnspentOutputChunk>;
 
-/// Opaque transparent-address tx-history cursor bound to one visible-chain fence.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct TransparentHistoryCursor(Vec<u8>);
-
-impl TransparentHistoryCursor {
-    /// Creates a cursor from bytes previously returned by Zinder.
-    #[must_use]
-    pub fn from_bytes(cursor_bytes: impl Into<Vec<u8>>) -> Self {
-        Self(cursor_bytes.into())
-    }
-
-    /// Returns the opaque cursor bytes.
-    #[must_use]
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.0
-    }
-}
+define_opaque_cursor!(
+    /// Opaque transparent-address tx-history cursor bound to one visible-chain fence.
+    TransparentHistoryCursor,
+    "Creates a cursor from bytes previously returned by Zinder."
+);
 
 /// Read parameters for [`ChainIndex::transparent_address_tx_ids_in_range`].
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -416,7 +366,7 @@ pub struct TransparentOutpointSpendStatuses {
     pub statuses: Vec<TransparentOutpointSpendStatus>,
 }
 
-/// Borrowed chain view pinned to one [`ChainEpoch`].
+/// Chain view pinned to one [`ChainEpoch`].
 ///
 /// Capture resolves [`ChainIndex::current_epoch`] exactly once. On the remote
 /// client this sends a `VisibleTipBlock` RPC. Canonical requests forward
@@ -436,27 +386,47 @@ pub struct TransparentOutpointSpendStatuses {
 /// the server answers it from its current epoch, so it fails once a newer
 /// epoch is published. Its continuation pages resume on the epoch that issued
 /// them.
-pub struct ChainSnapshot<'a, I: ChainIndex + ?Sized> {
-    chain_index: &'a I,
+///
+/// `H` is the handle the snapshot reads through. [`ChainIndex::snapshot`]
+/// returns the borrowed `ChainSnapshot<&I>`, which is `Copy`.
+/// [`OwnedChainSnapshot`] holds an [`Arc`] instead, for consumer APIs that must
+/// keep a cloneable, `'static` view. Both forms pin every read the same way.
+#[derive(Clone, Copy)]
+pub struct ChainSnapshot<H> {
+    chain_index: H,
     chain_epoch: ChainEpoch,
 }
 
-impl<I: ChainIndex + ?Sized> Copy for ChainSnapshot<'_, I> {}
+/// Owned, cloneable chain view pinned to one [`ChainEpoch`].
+///
+/// This is [`ChainSnapshot`] over an [`Arc`], for consumer APIs that must
+/// retain a `'static` chain view, including `OwnedChainSnapshot<dyn ChainIndex>`.
+#[cfg(feature = "remote")]
+pub type OwnedChainSnapshot<I = crate::RemoteChainIndex> = ChainSnapshot<Arc<I>>;
 
-impl<I: ChainIndex + ?Sized> Clone for ChainSnapshot<'_, I> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
+/// Owned, cloneable chain view pinned to one [`ChainEpoch`].
+///
+/// This is [`ChainSnapshot`] over an [`Arc`], for consumer APIs that must
+/// retain a `'static` chain view, including `OwnedChainSnapshot<dyn ChainIndex>`.
+#[cfg(not(feature = "remote"))]
+pub type OwnedChainSnapshot<I> = ChainSnapshot<Arc<I>>;
 
-impl<'a, I: ChainIndex + ?Sized> ChainSnapshot<'a, I> {
+impl<H> ChainSnapshot<H>
+where
+    H: Deref + Sync,
+    H::Target: ChainIndex,
+{
     /// Captures the chain index's current visible epoch exactly once.
-    pub async fn capture(chain_index: &'a I) -> Result<Self, IndexerError> {
+    pub async fn capture(chain_index: H) -> Result<Self, IndexerError> {
         let chain_epoch = chain_index.current_epoch().await?;
         Ok(Self {
             chain_index,
             chain_epoch,
         })
+    }
+
+    fn index(&self) -> &H::Target {
+        &self.chain_index
     }
 
     /// Returns the epoch used by every canonical read on this snapshot.
@@ -467,14 +437,14 @@ impl<'a, I: ChainIndex + ?Sized> ChainSnapshot<'a, I> {
 
     /// Returns the captured epoch's visible-tip block identity.
     pub async fn visible_tip_block(&self) -> Result<BlockId, IndexerError> {
-        self.chain_index
+        self.index()
             .visible_tip_block(Some(self.chain_epoch.id))
             .await
     }
 
     /// Returns the captured epoch's settled-tip block identity.
     pub async fn settled_tip_block(&self) -> Result<BlockId, IndexerError> {
-        self.chain_index
+        self.index()
             .settled_tip_block(Some(self.chain_epoch.id))
             .await
     }
@@ -484,7 +454,7 @@ impl<'a, I: ChainIndex + ?Sized> ChainSnapshot<'a, I> {
         &self,
         selector: BlockSelector,
     ) -> Result<BlockId, IndexerError> {
-        self.chain_index
+        self.index()
             .block_id_by_selector(selector, Some(self.chain_epoch.id))
             .await
     }
@@ -494,7 +464,7 @@ impl<'a, I: ChainIndex + ?Sized> ChainSnapshot<'a, I> {
         &self,
         selector: BlockSelector,
     ) -> Result<BlockHeader, IndexerError> {
-        self.chain_index
+        self.index()
             .block_header_by_selector(selector, Some(self.chain_epoch.id))
             .await
     }
@@ -504,7 +474,7 @@ impl<'a, I: ChainIndex + ?Sized> ChainSnapshot<'a, I> {
         &self,
         height: BlockHeight,
     ) -> Result<CompactBlockArtifact, IndexerError> {
-        self.chain_index
+        self.index()
             .compact_block_at(height, Some(self.chain_epoch.id))
             .await
     }
@@ -539,7 +509,7 @@ impl<'a, I: ChainIndex + ?Sized> ChainSnapshot<'a, I> {
         &self,
         block_range: BlockHeightRange,
     ) -> Result<IndexStream<CompactBlockArtifact>, IndexerError> {
-        self.chain_index
+        self.index()
             .compact_blocks_in_range(block_range, Some(self.chain_epoch.id))
             .await
     }
@@ -552,7 +522,7 @@ impl<'a, I: ChainIndex + ?Sized> ChainSnapshot<'a, I> {
         &self,
         height: BlockHeight,
     ) -> Result<BlockBlobArtifact, IndexerError> {
-        self.chain_index
+        self.index()
             .full_block_at(height, Some(self.chain_epoch.id))
             .await
     }
@@ -565,7 +535,7 @@ impl<'a, I: ChainIndex + ?Sized> ChainSnapshot<'a, I> {
         &self,
         block_range: BlockHeightRange,
     ) -> Result<IndexStream<BlockBlobArtifact>, IndexerError> {
-        self.chain_index
+        self.index()
             .full_blocks_in_range(block_range, Some(self.chain_epoch.id))
             .await
     }
@@ -575,7 +545,7 @@ impl<'a, I: ChainIndex + ?Sized> ChainSnapshot<'a, I> {
         &self,
         height: BlockHeight,
     ) -> Result<TreeStateArtifact, IndexerError> {
-        self.chain_index
+        self.index()
             .tree_state_at(height, Some(self.chain_epoch.id))
             .await
     }
@@ -583,7 +553,7 @@ impl<'a, I: ChainIndex + ?Sized> ChainSnapshot<'a, I> {
     /// Reads the latest tree-state checkpoint from the captured canonical
     /// epoch.
     pub async fn latest_tree_state_checkpoint(&self) -> Result<TreeStateArtifact, IndexerError> {
-        self.chain_index
+        self.index()
             .latest_tree_state_checkpoint(Some(self.chain_epoch.id))
             .await
     }
@@ -593,7 +563,7 @@ impl<'a, I: ChainIndex + ?Sized> ChainSnapshot<'a, I> {
         &self,
         subtree_root_range: SubtreeRootRange,
     ) -> Result<Vec<SubtreeRootArtifact>, IndexerError> {
-        self.chain_index
+        self.index()
             .subtree_roots_in_range(subtree_root_range, Some(self.chain_epoch.id))
             .await
     }
@@ -608,7 +578,7 @@ impl<'a, I: ChainIndex + ?Sized> ChainSnapshot<'a, I> {
         &self,
         transaction_id: TransactionId,
     ) -> Result<TxStatus, IndexerError> {
-        self.chain_index
+        self.index()
             .transaction_by_id(transaction_id, Some(self.chain_epoch.id))
             .await
     }
@@ -619,7 +589,7 @@ impl<'a, I: ChainIndex + ?Sized> ChainSnapshot<'a, I> {
         mut query: CompactRangeQuery,
     ) -> Result<IndexStream<CompactBlockArtifact>, IndexerError> {
         query.at_epoch_id = Some(self.chain_epoch.id);
-        self.chain_index.scan_compact_blocks(query).await
+        self.index().scan_compact_blocks(query).await
     }
 
     /// Streams selected shielded nullifiers from the captured epoch.
@@ -628,7 +598,7 @@ impl<'a, I: ChainIndex + ?Sized> ChainSnapshot<'a, I> {
         mut query: CompactRangeQuery,
     ) -> Result<IndexStream<CompactBlockNullifiers>, IndexerError> {
         query.at_epoch_id = Some(self.chain_epoch.id);
-        self.chain_index.scan_compact_nullifiers(query).await
+        self.index().scan_compact_nullifiers(query).await
     }
 
     /// Returns the confirmed balance across the selected addresses.
@@ -636,7 +606,7 @@ impl<'a, I: ChainIndex + ?Sized> ChainSnapshot<'a, I> {
         &self,
         addresses: &[TransparentAddressScriptHash],
     ) -> Result<TransparentAddressBalance, IndexerError> {
-        self.chain_index
+        self.index()
             .transparent_address_balances(addresses, Some(self.chain_epoch.id))
             .await
     }
@@ -647,7 +617,7 @@ impl<'a, I: ChainIndex + ?Sized> ChainSnapshot<'a, I> {
         addresses: &[TransparentAddressScriptHash],
         start_height: BlockHeight,
     ) -> Result<TransparentAddressUnspentOutputsStream, IndexerError> {
-        self.chain_index
+        self.index()
             .transparent_addresses_unspent_outputs(
                 addresses,
                 start_height,
@@ -663,7 +633,7 @@ impl<'a, I: ChainIndex + ?Sized> ChainSnapshot<'a, I> {
         address_script_hash: TransparentAddressScriptHash,
         start_height: BlockHeight,
     ) -> Result<TransparentAddressUnspentOutputsStream, IndexerError> {
-        self.chain_index
+        self.index()
             .transparent_address_unspent_outputs(TransparentAddressUnspentOutputsQuery {
                 address_script_hash,
                 start_height,
@@ -681,7 +651,7 @@ impl<'a, I: ChainIndex + ?Sized> ChainSnapshot<'a, I> {
         mut query: TransparentAddressTxIdsQuery,
     ) -> Result<TransparentAddressTxIdsStream, IndexerError> {
         query.at_epoch_id = Some(self.chain_epoch.id);
-        self.chain_index
+        self.index()
             .transparent_address_tx_ids_in_range(query)
             .await
     }
@@ -748,236 +718,24 @@ impl<'a, I: ChainIndex + ?Sized> ChainSnapshot<'a, I> {
                 statuses: Vec::new(),
             });
         }
-        self.chain_index
+        self.index()
             .transparent_outpoint_spend_status(outpoints, Some(self.chain_epoch.id))
             .await
     }
 }
 
-/// Owned chain view pinned to one [`ChainEpoch`].
-///
-/// This companion to [`ChainSnapshot`] is suitable for consumer APIs that
-/// must retain a cloneable, `'static` chain view. It owns an [`Arc`] to the
-/// index while preserving the same canonical-only epoch-pinning behavior.
-pub struct OwnedChainSnapshot<I: ChainIndex + ?Sized> {
-    chain_index: Arc<I>,
-    chain_epoch: ChainEpoch,
-}
-
-impl<I: ChainIndex + ?Sized> Clone for OwnedChainSnapshot<I> {
-    fn clone(&self) -> Self {
-        Self {
-            chain_index: Arc::clone(&self.chain_index),
-            chain_epoch: self.chain_epoch,
-        }
-    }
-}
-
-impl<I: ChainIndex + ?Sized> OwnedChainSnapshot<I> {
-    /// Captures the shared chain index's current visible epoch exactly once.
-    pub async fn capture(chain_index: Arc<I>) -> Result<Self, IndexerError> {
-        let chain_epoch = chain_index.current_epoch().await?;
-        Ok(Self {
-            chain_index,
-            chain_epoch,
-        })
-    }
-
-    /// Returns the epoch used by every canonical read on this snapshot.
-    #[must_use]
-    pub const fn chain_epoch(&self) -> ChainEpoch {
-        self.chain_epoch
-    }
-
-    fn borrowed(&self) -> ChainSnapshot<'_, I> {
-        ChainSnapshot {
-            chain_index: self.chain_index.as_ref(),
-            chain_epoch: self.chain_epoch,
-        }
-    }
-
-    /// Returns the captured epoch's visible-tip block identity.
-    pub async fn visible_tip_block(&self) -> Result<BlockId, IndexerError> {
-        self.borrowed().visible_tip_block().await
-    }
-
-    /// Returns the captured epoch's settled-tip block identity.
-    pub async fn settled_tip_block(&self) -> Result<BlockId, IndexerError> {
-        self.borrowed().settled_tip_block().await
-    }
-
-    /// Resolves a block selector against the captured canonical epoch.
-    pub async fn block_id_by_selector(
-        &self,
-        selector: BlockSelector,
-    ) -> Result<BlockId, IndexerError> {
-        self.borrowed().block_id_by_selector(selector).await
-    }
-
-    /// Returns a typed block header from the captured canonical epoch.
-    pub async fn block_header_by_selector(
-        &self,
-        selector: BlockSelector,
-    ) -> Result<BlockHeader, IndexerError> {
-        self.borrowed().block_header_by_selector(selector).await
-    }
-
-    /// Reads one compact block from the captured canonical epoch.
-    pub async fn compact_block_at(
-        &self,
-        height: BlockHeight,
-    ) -> Result<CompactBlockArtifact, IndexerError> {
-        self.borrowed().compact_block_at(height).await
-    }
-
-    /// Streams compact blocks from the captured canonical epoch.
-    ///
-    /// Stream errors follow [`ChainIndex::compact_blocks_in_range`].
-    pub async fn compact_blocks_in_range(
-        &self,
-        block_range: BlockHeightRange,
-    ) -> Result<IndexStream<CompactBlockArtifact>, IndexerError> {
-        self.borrowed().compact_blocks_in_range(block_range).await
-    }
-
-    /// Requests one retained full block from the captured canonical epoch.
-    ///
-    /// Availability depends on the implementation's advertised full-block
-    /// capability.
-    pub async fn full_block_at(
-        &self,
-        height: BlockHeight,
-    ) -> Result<BlockBlobArtifact, IndexerError> {
-        self.borrowed().full_block_at(height).await
-    }
-
-    /// Requests retained full blocks from the captured canonical epoch.
-    ///
-    /// Availability depends on the implementation's advertised full-block
-    /// range capability.
-    pub async fn full_blocks_in_range(
-        &self,
-        block_range: BlockHeightRange,
-    ) -> Result<IndexStream<BlockBlobArtifact>, IndexerError> {
-        self.borrowed().full_blocks_in_range(block_range).await
-    }
-
-    /// Reads the tree state at one height from the captured canonical epoch.
-    pub async fn tree_state_at(
-        &self,
-        height: BlockHeight,
-    ) -> Result<TreeStateArtifact, IndexerError> {
-        self.borrowed().tree_state_at(height).await
-    }
-
-    /// Reads the latest tree-state checkpoint from the captured epoch.
-    pub async fn latest_tree_state_checkpoint(&self) -> Result<TreeStateArtifact, IndexerError> {
-        self.borrowed().latest_tree_state_checkpoint().await
-    }
-
-    /// Reads a bounded subtree-root range from the captured canonical epoch.
-    pub async fn subtree_roots_in_range(
-        &self,
-        subtree_root_range: SubtreeRootRange,
-    ) -> Result<Vec<SubtreeRootArtifact>, IndexerError> {
-        self.borrowed()
-            .subtree_roots_in_range(subtree_root_range)
-            .await
-    }
-
-    /// Looks up a canonical transaction without consulting live mempool state.
-    pub async fn transaction_by_id(
-        &self,
-        transaction_id: TransactionId,
-    ) -> Result<TxStatus, IndexerError> {
-        self.borrowed().transaction_by_id(transaction_id).await
-    }
-
-    /// Streams compact blocks in endpoint order from the captured epoch.
-    pub async fn scan_compact_blocks(
-        &self,
-        query: CompactRangeQuery,
-    ) -> Result<IndexStream<CompactBlockArtifact>, IndexerError> {
-        self.borrowed().scan_compact_blocks(query).await
-    }
-
-    /// Streams selected shielded nullifiers from the captured epoch.
-    pub async fn scan_compact_nullifiers(
-        &self,
-        query: CompactRangeQuery,
-    ) -> Result<IndexStream<CompactBlockNullifiers>, IndexerError> {
-        self.borrowed().scan_compact_nullifiers(query).await
-    }
-
-    /// Returns the confirmed balance across the selected addresses.
-    pub async fn transparent_address_balances(
-        &self,
-        addresses: &[TransparentAddressScriptHash],
-    ) -> Result<TransparentAddressBalance, IndexerError> {
-        self.borrowed()
-            .transparent_address_balances(addresses)
-            .await
-    }
-
-    /// Streams the complete unspent set for the selected addresses.
-    pub async fn transparent_addresses_unspent_outputs(
-        &self,
-        addresses: &[TransparentAddressScriptHash],
-        start_height: BlockHeight,
-    ) -> Result<TransparentAddressUnspentOutputsStream, IndexerError> {
-        self.borrowed()
-            .transparent_addresses_unspent_outputs(addresses, start_height)
-            .await
-    }
-
-    /// Streams one address's unspent outputs from the captured epoch.
-    pub async fn transparent_address_unspent_outputs(
-        &self,
-        address_script_hash: TransparentAddressScriptHash,
-        start_height: BlockHeight,
-    ) -> Result<TransparentAddressUnspentOutputsStream, IndexerError> {
-        self.borrowed()
-            .transparent_address_unspent_outputs(address_script_hash, start_height)
-            .await
-    }
-
-    /// Streams address transaction history from the captured epoch.
-    pub async fn transparent_address_tx_ids_in_range(
-        &self,
-        query: TransparentAddressTxIdsQuery,
-    ) -> Result<TransparentAddressTxIdsStream, IndexerError> {
-        self.borrowed()
-            .transparent_address_tx_ids_in_range(query)
-            .await
-    }
-
-    /// Reports whether each transparent outpoint is unspent, spent by a mined
-    /// input, or not found on the captured epoch's chain.
-    ///
-    /// See [`ChainSnapshot::transparent_outpoint_spend_status`].
-    pub async fn transparent_outpoint_spend_status(
-        &self,
-        outpoints: &[TransparentOutPoint],
-    ) -> Result<TransparentOutpointSpendStatuses, IndexerError> {
-        self.borrowed()
-            .transparent_outpoint_spend_status(outpoints)
-            .await
-    }
-}
-
-/// Typed network metadata plus canonical and wallet-projection reads.
+/// Typed network metadata, canonical and wallet-projection reads, and live
+/// endpoint operations.
 ///
 /// The public [`crate::RemoteChainIndex`] implements this trait over the native
 /// `WalletQuery` endpoint. Callers preflight the deployment's advertised
 /// capabilities before depending on optional reads.
 ///
-/// Methods that require live endpoint-owned collaborators (broadcast,
-/// live-mempool reads, the chain-event stream, source-backed chain value-pools,
-/// and the wallet-plane server descriptor) live on the separate
-/// `EndpointBackedIndex` trait, which only the remote client
-/// implements. A caller that needs one of those methods adds an
-/// `EndpointBackedIndex` bound, so a handle without an endpoint fails to
-/// compile instead of failing at runtime.
+/// Some methods use live endpoint collaborators rather than stored chain
+/// data: broadcast and chain value-pools use the query's admitted upstream
+/// source, the mempool reads observe the writer's in-process mempool index,
+/// the chain-event stream comes from the writer, and the wallet-plane server
+/// descriptor is the endpoint's own advertisement.
 ///
 /// Canonical reads take `at_epoch_id: Option<ChainEpochId>`. `None` resolves
 /// to the visible chain epoch at call time; `Some(id)` pins the read to that
@@ -1039,7 +797,7 @@ pub trait ChainIndex: Send + Sync + 'static {
     /// let tip = snapshot.visible_tip_block().await?;
     /// # let _ = tip; Ok(()) }
     /// ```
-    async fn snapshot(&self) -> Result<ChainSnapshot<'_, Self>, IndexerError>
+    async fn snapshot(&self) -> Result<ChainSnapshot<&Self>, IndexerError>
     where
         Self: Sized,
     {
@@ -1436,12 +1194,8 @@ pub trait ChainIndex: Send + Sync + 'static {
     /// ```
     async fn scan_compact_nullifiers(
         &self,
-        _query: CompactRangeQuery,
-    ) -> Result<IndexStream<CompactBlockNullifiers>, IndexerError> {
-        Err(IndexerError::FailedPrecondition {
-            reason: "the chain index does not support compact nullifier scans".to_owned(),
-        })
-    }
+        query: CompactRangeQuery,
+    ) -> Result<IndexStream<CompactBlockNullifiers>, IndexerError>;
 
     /// Returns the confirmed balance across a bounded address batch at one epoch.
     ///
@@ -1458,13 +1212,9 @@ pub trait ChainIndex: Send + Sync + 'static {
     /// ```
     async fn transparent_address_balances(
         &self,
-        _addresses: &[TransparentAddressScriptHash],
-        _at_epoch_id: Option<ChainEpochId>,
-    ) -> Result<TransparentAddressBalance, IndexerError> {
-        Err(IndexerError::FailedPrecondition {
-            reason: "the chain index does not support transparent address balances".to_owned(),
-        })
-    }
+        addresses: &[TransparentAddressScriptHash],
+        at_epoch_id: Option<ChainEpochId>,
+    ) -> Result<TransparentAddressBalance, IndexerError>;
 
     /// Streams the complete unspent set across a bounded address batch at one epoch.
     ///
@@ -1484,14 +1234,10 @@ pub trait ChainIndex: Send + Sync + 'static {
     /// ```
     async fn transparent_addresses_unspent_outputs(
         &self,
-        _addresses: &[TransparentAddressScriptHash],
-        _start_height: BlockHeight,
-        _at_epoch_id: Option<ChainEpochId>,
-    ) -> Result<TransparentAddressUnspentOutputsStream, IndexerError> {
-        Err(IndexerError::FailedPrecondition {
-            reason: "the chain index does not support batched transparent outputs".to_owned(),
-        })
-    }
+        addresses: &[TransparentAddressScriptHash],
+        start_height: BlockHeight,
+        at_epoch_id: Option<ChainEpochId>,
+    ) -> Result<TransparentAddressUnspentOutputsStream, IndexerError>;
 
     /// Streams the complete unspent transparent output set for one
     /// transparent address at a single pinned chain epoch.
@@ -1590,32 +1336,14 @@ pub trait ChainIndex: Send + Sync + 'static {
         outpoints: &[TransparentOutPoint],
         at_epoch_id: Option<ChainEpochId>,
     ) -> Result<TransparentOutpointSpendStatuses, IndexerError>;
-}
 
-/// Live endpoint-backed operations layered on top of [`ChainIndex`].
-///
-/// Only [`crate::RemoteChainIndex`] implements this trait: every method needs a
-/// live collaborator that the canonical and materialized-view stores cannot
-/// stand in for. Broadcast and chain value-pools use the query's admitted
-/// upstream source; the mempool reads observe the writer's in-process mempool
-/// index through its private control endpoint; the chain-event stream comes
-/// from the writer; and the wallet-plane server descriptor is the endpoint's
-/// own advertisement.
-///
-/// A consumer that needs any of these methods bounds its handle as
-/// `T: ChainIndex + EndpointBackedIndex`, so a handle whose type does not
-/// provide endpoint operations is rejected at compile time rather than at
-/// call time.
-#[async_trait]
-#[cfg(feature = "remote")]
-pub trait EndpointBackedIndex: ChainIndex {
     /// Returns the wallet-plane server descriptor advertised by the endpoint.
     ///
     /// # Examples
     ///
     /// ```no_run
-    /// # use zinder_client::{EndpointBackedIndex, IndexerError};
-    /// # async fn demo<T: EndpointBackedIndex>(client: &T) -> Result<(), IndexerError> {
+    /// # use zinder_client::{ChainIndex, IndexerError};
+    /// # async fn demo<T: ChainIndex>(client: &T) -> Result<(), IndexerError> {
     /// let descriptor = client.server_info().await?;
     /// # let _ = descriptor; Ok(()) }
     /// ```
@@ -1626,16 +1354,12 @@ pub trait EndpointBackedIndex: ChainIndex {
     /// # Examples
     ///
     /// ```no_run
-    /// # use zinder_client::{EndpointBackedIndex, IndexerError};
-    /// # async fn recommended_fee<T: EndpointBackedIndex>(index: &T) -> Result<(), IndexerError> {
+    /// # use zinder_client::{ChainIndex, IndexerError};
+    /// # async fn recommended_fee<T: ChainIndex>(index: &T) -> Result<(), IndexerError> {
     /// let fee = index.standard_fee().await?;
     /// # let _ = fee.fee_zat(); Ok(()) }
     /// ```
-    async fn standard_fee(&self) -> Result<StandardFee, IndexerError> {
-        Err(IndexerError::FailedPrecondition {
-            reason: "the endpoint does not support standard fee reads".to_owned(),
-        })
-    }
+    async fn standard_fee(&self) -> Result<StandardFee, IndexerError>;
 
     /// Reads chain-wide value-pool totals at the upstream node's current tip.
     ///
@@ -1648,8 +1372,8 @@ pub trait EndpointBackedIndex: ChainIndex {
     /// # Examples
     ///
     /// ```no_run
-    /// # use zinder_client::{EndpointBackedIndex, IndexerError};
-    /// # async fn demo<T: EndpointBackedIndex>(client: &T) -> Result<(), IndexerError> {
+    /// # use zinder_client::{ChainIndex, IndexerError};
+    /// # async fn demo<T: ChainIndex>(client: &T) -> Result<(), IndexerError> {
     /// let pools = client.chain_value_pools_at_tip().await?;
     /// # let _ = pools; Ok(()) }
     /// ```
@@ -1667,8 +1391,8 @@ pub trait EndpointBackedIndex: ChainIndex {
     /// # Examples
     ///
     /// ```no_run
-    /// # use zinder_client::{EndpointBackedIndex, IndexerError, RawTransactionBytes};
-    /// # async fn demo<T: EndpointBackedIndex>(client: &T) -> Result<(), IndexerError> {
+    /// # use zinder_client::{ChainIndex, IndexerError, RawTransactionBytes};
+    /// # async fn demo<T: ChainIndex>(client: &T) -> Result<(), IndexerError> {
     /// let outcome = client
     ///     .broadcast_transaction(RawTransactionBytes::new(Vec::<u8>::new()))
     ///     .await?;
@@ -1693,8 +1417,8 @@ pub trait EndpointBackedIndex: ChainIndex {
     /// # Examples
     ///
     /// ```no_run
-    /// # use zinder_client::{EndpointBackedIndex, EventStreamStart, IndexerError};
-    /// # async fn demo<T: EndpointBackedIndex>(client: &T) -> Result<(), IndexerError> {
+    /// # use zinder_client::{ChainIndex, EventStreamStart, IndexerError};
+    /// # async fn demo<T: ChainIndex>(client: &T) -> Result<(), IndexerError> {
     /// let stream = client.chain_events(EventStreamStart::EarliestRetained).await?;
     /// # let _ = stream; Ok(()) }
     /// ```
@@ -1718,9 +1442,9 @@ pub trait EndpointBackedIndex: ChainIndex {
     ///
     /// ```no_run
     /// # use zinder_client::{
-    /// #     ChainEventStreamFamily, EndpointBackedIndex, EventStreamStart, IndexerError,
+    /// #     ChainEventStreamFamily, ChainIndex, EventStreamStart, IndexerError,
     /// # };
-    /// # async fn demo<T: EndpointBackedIndex>(client: &T) -> Result<(), IndexerError> {
+    /// # async fn demo<T: ChainIndex>(client: &T) -> Result<(), IndexerError> {
     /// let stream = client
     ///     .chain_events_for_family(EventStreamStart::LiveTail, ChainEventStreamFamily::Settled)
     ///     .await?;
@@ -1743,17 +1467,13 @@ pub trait EndpointBackedIndex: ChainIndex {
     /// clients re-derive per-address state from `compact_block_at` after
     /// each received envelope.
     ///
-    /// The default implementation falls back to
-    /// [`Self::chain_events_for_family`] (filter ignored); the remote backend
-    /// overrides it to push the filter through to the wire.
-    ///
     /// # Examples
     ///
     /// ```no_run
     /// # use zinder_client::{
-    /// #     ChainEventStreamFamily, EndpointBackedIndex, EventStreamStart, IndexerError,
+    /// #     ChainEventStreamFamily, ChainIndex, EventStreamStart, IndexerError,
     /// # };
-    /// # async fn demo<T: EndpointBackedIndex>(client: &T) -> Result<(), IndexerError> {
+    /// # async fn demo<T: ChainIndex>(client: &T) -> Result<(), IndexerError> {
     /// let stream = client
     ///     .chain_events_with_filter(
     ///         EventStreamStart::EarliestRetained,
@@ -1768,10 +1488,7 @@ pub trait EndpointBackedIndex: ChainIndex {
         start: EventStreamStart<ChainEventCursor>,
         family: ChainEventStreamFamily,
         address_filter: Vec<String>,
-    ) -> Result<ChainEventStream, IndexerError> {
-        let _ = address_filter;
-        self.chain_events_for_family(start, family).await
-    }
+    ) -> Result<ChainEventStream, IndexerError>;
 
     /// Returns a bounded snapshot of the live mempool index.
     ///
@@ -1781,8 +1498,8 @@ pub trait EndpointBackedIndex: ChainIndex {
     /// # Examples
     ///
     /// ```no_run
-    /// # use zinder_client::{EndpointBackedIndex, IndexerError, MempoolSnapshotRequest};
-    /// # async fn demo<T: EndpointBackedIndex>(client: &T) -> Result<(), IndexerError> {
+    /// # use zinder_client::{ChainIndex, IndexerError, MempoolSnapshotRequest};
+    /// # async fn demo<T: ChainIndex>(client: &T) -> Result<(), IndexerError> {
     /// let snapshot = client
     ///     .mempool_snapshot(MempoolSnapshotRequest::default())
     ///     .await?;
@@ -1807,8 +1524,8 @@ pub trait EndpointBackedIndex: ChainIndex {
     /// # Examples
     ///
     /// ```no_run
-    /// # use zinder_client::{EndpointBackedIndex, EventStreamStart, IndexerError};
-    /// # async fn demo<T: EndpointBackedIndex>(client: &T) -> Result<(), IndexerError> {
+    /// # use zinder_client::{ChainIndex, EventStreamStart, IndexerError};
+    /// # async fn demo<T: ChainIndex>(client: &T) -> Result<(), IndexerError> {
     /// let stream = client.mempool_events(EventStreamStart::LiveTail).await?;
     /// # let _ = stream; Ok(()) }
     /// ```
@@ -1831,12 +1548,299 @@ pub trait EndpointBackedIndex: ChainIndex {
     /// # Examples
     ///
     /// ```no_run
-    /// # use zinder_client::{EndpointBackedIndex, IndexerError, TransactionId};
-    /// # async fn demo<T: EndpointBackedIndex>(client: &T) -> Result<(), IndexerError> {
+    /// # use zinder_client::{ChainIndex, IndexerError, TransactionId};
+    /// # async fn demo<T: ChainIndex>(client: &T) -> Result<(), IndexerError> {
     /// let present = client
     ///     .is_in_mempool(TransactionId::from_bytes([0u8; 32]))
     ///     .await?;
     /// # let _ = present; Ok(()) }
     /// ```
     async fn is_in_mempool(&self, transaction_id: TransactionId) -> Result<bool, IndexerError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use zinder_core::{
+        ArtifactSchemaVersion, BlockHash, ChainTipMetadata, Network, UnixTimestampMillis,
+    };
+
+    use super::*;
+    use crate::{Capability, NodeServerInfo};
+
+    struct StubChainIndex {
+        epoch: ChainEpoch,
+    }
+
+    impl StubChainIndex {
+        fn new() -> Self {
+            Self {
+                epoch: ChainEpoch {
+                    id: ChainEpochId::new(7),
+                    network: Network::ZcashRegtest,
+                    visible_tip_height: BlockHeight::new(2),
+                    visible_tip_hash: BlockHash::from_bytes([2u8; 32]),
+                    settled_tip_height: BlockHeight::new(1),
+                    settled_tip_hash: BlockHash::from_bytes([1u8; 32]),
+                    artifact_schema_version: ArtifactSchemaVersion::new(1),
+                    tip_metadata: ChainTipMetadata::empty(),
+                    created_at: UnixTimestampMillis::new(1),
+                },
+            }
+        }
+
+        fn unsupported<T>() -> Result<T, IndexerError> {
+            Err(IndexerError::NoVisibleChainEpoch)
+        }
+    }
+
+    #[async_trait]
+    impl ChainIndex for StubChainIndex {
+        async fn current_epoch(&self) -> Result<ChainEpoch, IndexerError> {
+            Ok(self.epoch)
+        }
+
+        async fn network_upgrade_activations(
+            &self,
+        ) -> Result<NetworkUpgradeActivations, IndexerError> {
+            Self::unsupported()
+        }
+
+        async fn visible_tip_block(
+            &self,
+            _at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<BlockId, IndexerError> {
+            Self::unsupported()
+        }
+
+        async fn settled_tip_block(
+            &self,
+            _at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<BlockId, IndexerError> {
+            Self::unsupported()
+        }
+
+        async fn block_id_by_selector(
+            &self,
+            _selector: BlockSelector,
+            _at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<BlockId, IndexerError> {
+            Self::unsupported()
+        }
+
+        async fn block_header_by_selector(
+            &self,
+            _selector: BlockSelector,
+            _at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<BlockHeader, IndexerError> {
+            Self::unsupported()
+        }
+
+        async fn compact_block_at(
+            &self,
+            _height: BlockHeight,
+            _at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<CompactBlockArtifact, IndexerError> {
+            Self::unsupported()
+        }
+
+        async fn compact_blocks_in_range(
+            &self,
+            _block_range: BlockHeightRange,
+            _at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<IndexStream<CompactBlockArtifact>, IndexerError> {
+            Self::unsupported()
+        }
+
+        async fn full_block_at(
+            &self,
+            _height: BlockHeight,
+            _at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<BlockBlobArtifact, IndexerError> {
+            Self::unsupported()
+        }
+
+        async fn full_blocks_in_range(
+            &self,
+            _block_range: BlockHeightRange,
+            _at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<IndexStream<BlockBlobArtifact>, IndexerError> {
+            Self::unsupported()
+        }
+
+        async fn tree_state_at(
+            &self,
+            _height: BlockHeight,
+            _at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<TreeStateArtifact, IndexerError> {
+            Self::unsupported()
+        }
+
+        async fn latest_tree_state_checkpoint(
+            &self,
+            _at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<TreeStateArtifact, IndexerError> {
+            Self::unsupported()
+        }
+
+        async fn subtree_roots_in_range(
+            &self,
+            _subtree_root_range: SubtreeRootRange,
+            _at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<Vec<SubtreeRootArtifact>, IndexerError> {
+            Self::unsupported()
+        }
+
+        async fn transaction_by_id(
+            &self,
+            _transaction_id: TransactionId,
+            _at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<TxStatus, IndexerError> {
+            Self::unsupported()
+        }
+
+        async fn scan_compact_nullifiers(
+            &self,
+            _query: CompactRangeQuery,
+        ) -> Result<IndexStream<CompactBlockNullifiers>, IndexerError> {
+            Self::unsupported()
+        }
+
+        async fn transparent_address_balances(
+            &self,
+            _addresses: &[TransparentAddressScriptHash],
+            _at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<TransparentAddressBalance, IndexerError> {
+            Self::unsupported()
+        }
+
+        async fn transparent_addresses_unspent_outputs(
+            &self,
+            _addresses: &[TransparentAddressScriptHash],
+            _start_height: BlockHeight,
+            _at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<TransparentAddressUnspentOutputsStream, IndexerError> {
+            Self::unsupported()
+        }
+
+        async fn transparent_address_unspent_outputs(
+            &self,
+            _query: TransparentAddressUnspentOutputsQuery,
+        ) -> Result<TransparentAddressUnspentOutputsStream, IndexerError> {
+            Self::unsupported()
+        }
+
+        async fn transparent_address_tx_ids_in_range(
+            &self,
+            _query: TransparentAddressTxIdsQuery,
+        ) -> Result<TransparentAddressTxIdsStream, IndexerError> {
+            Self::unsupported()
+        }
+
+        async fn transparent_outpoint_spend_status(
+            &self,
+            _outpoints: &[TransparentOutPoint],
+            _at_epoch_id: Option<ChainEpochId>,
+        ) -> Result<TransparentOutpointSpendStatuses, IndexerError> {
+            Self::unsupported()
+        }
+
+        async fn server_info(&self) -> Result<ServerInfo, IndexerError> {
+            let mut info = ServerInfo::new(Network::ZcashRegtest, "custom-index", "0.1.0");
+            info.capabilities = vec![Capability::CompactBlockScan];
+            info.node = Some(NodeServerInfo::new(
+                Some("1.0.0".to_owned()),
+                vec!["jsonrpc".to_owned()],
+            ));
+            Ok(info)
+        }
+
+        async fn standard_fee(&self) -> Result<StandardFee, IndexerError> {
+            Self::unsupported()
+        }
+
+        async fn chain_value_pools_at_tip(&self) -> Result<ChainValuePoolsAtTip, IndexerError> {
+            Self::unsupported()
+        }
+
+        async fn broadcast_transaction(
+            &self,
+            _raw_transaction: RawTransactionBytes,
+        ) -> Result<TransactionBroadcastOutcome, IndexerError> {
+            Self::unsupported()
+        }
+
+        async fn chain_events_for_family(
+            &self,
+            _start: EventStreamStart<ChainEventCursor>,
+            _family: ChainEventStreamFamily,
+        ) -> Result<ChainEventStream, IndexerError> {
+            Self::unsupported()
+        }
+
+        async fn chain_events_with_filter(
+            &self,
+            _start: EventStreamStart<ChainEventCursor>,
+            _family: ChainEventStreamFamily,
+            _address_filter: Vec<String>,
+        ) -> Result<ChainEventStream, IndexerError> {
+            Self::unsupported()
+        }
+
+        async fn mempool_snapshot(
+            &self,
+            _request: MempoolSnapshotRequest,
+        ) -> Result<MempoolSnapshotView, IndexerError> {
+            Self::unsupported()
+        }
+
+        async fn mempool_events(
+            &self,
+            _start: EventStreamStart<MempoolEventCursor>,
+        ) -> Result<MempoolEventStream, IndexerError> {
+            Self::unsupported()
+        }
+
+        async fn is_in_mempool(
+            &self,
+            _transaction_id: TransactionId,
+        ) -> Result<bool, IndexerError> {
+            Self::unsupported()
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_chain_index_constructs_server_info_and_captures_snapshots()
+    -> Result<(), IndexerError> {
+        let index = StubChainIndex::new();
+        let info = index.server_info().await?;
+        assert_eq!(info.network, Network::ZcashRegtest);
+        assert_eq!(info.service_name, "custom-index");
+        assert_eq!(info.service_version, "0.1.0");
+        assert_eq!(info.contract_revision, zinder_proto::CONTRACT_REVISION);
+        assert_eq!(info.schema_version, ArtifactSchemaVersion::new(1));
+        assert_eq!(
+            info.node,
+            Some(NodeServerInfo::new(
+                Some("1.0.0".to_owned()),
+                vec!["jsonrpc".to_owned()],
+            ))
+        );
+
+        let borrowed = ChainSnapshot::capture(&index).await?;
+        let via_trait = index.snapshot().await?;
+        assert_eq!(borrowed.chain_epoch().id, ChainEpochId::new(7));
+        assert_eq!(via_trait.chain_epoch(), borrowed.chain_epoch());
+        let expected_epoch = borrowed.chain_epoch();
+
+        let arc_index = Arc::new(index);
+        let owned = ChainSnapshot::capture(Arc::clone(&arc_index)).await?;
+        let aliased = OwnedChainSnapshot::capture(Arc::clone(&arc_index)).await?;
+        let trait_object: Arc<dyn ChainIndex> = arc_index;
+        let dyn_snapshot = OwnedChainSnapshot::<dyn ChainIndex>::capture(trait_object).await?;
+
+        assert_eq!(owned.chain_epoch(), expected_epoch);
+        assert_eq!(aliased.chain_epoch(), expected_epoch);
+        assert_eq!(dyn_snapshot.chain_epoch(), expected_epoch);
+        Ok(())
+    }
 }

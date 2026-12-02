@@ -1,19 +1,19 @@
-//! Native protobuf encoders for [`WalletQueryApi`] reads.
+//! Native protobuf encoders for wallet query responses.
 //!
-//! These free functions translate epoch-bound query responses into
-//! `zinder_proto::v1::wallet` messages. They take any `WalletQueryApi`
-//! implementation by reference and never call upstream nodes or open storage
-//! directly. Splitting these out as free functions instead of a blanket trait
-//! impl keeps the [`WalletQueryApi`] boundary free of `zinder_proto` types.
+//! These synchronous functions translate typed query results into
+//! `zinder_proto::v1::wallet` messages. They never read storage or call
+//! upstream nodes, which keeps the [`WalletQueryApi`](crate::WalletQueryApi)
+//! boundary free of `zinder_proto` types.
 
 use zebra_chain::transparent::Address as ZebraTransparentAddress;
 use zinder_core::{
     BlockBlobArtifact, BlockHeight, BroadcastAccepted, BroadcastDuplicate,
     BroadcastInvalidEncoding, BroadcastQueued, BroadcastRejected, BroadcastRejectionReason,
-    BroadcastUnknown, ChainEpoch, ChainEpochId, CompactBlockArtifact, MinedTransactionChainContext,
-    Network, RawTransactionBytes, ShieldedProtocol, SubtreeRootArtifact, SubtreeRootRange,
-    TransactionBroadcastOutcome, TransactionId, TransactionLocation, TransparentAddressScriptHash,
-    TransparentAddressTxIndexArtifact, TransparentOutPoint, TransparentUnspentOutput, TxStatus,
+    BroadcastUnknown, ChainEpoch, ChainValuePoolsAtTip, CompactBlockArtifact,
+    MinedTransactionChainContext, Network, NetworkUpgradeActivations, ShieldedProtocol,
+    SubtreeRootArtifact, TransactionBroadcastOutcome, TransactionLocation,
+    TransparentAddressScriptHash, TransparentAddressTxIndexArtifact, TransparentOutPoint,
+    TransparentUnspentOutput, TxStatus,
     wire::{encode_rpc_block_hash_hex, encode_rpc_merkle_root_hex, encode_rpc_transaction_id_hex},
 };
 use zinder_proto::v1::{ops, wallet};
@@ -27,22 +27,16 @@ use zinder_source::{
 use crate::{
     BlockHeaderAtEpoch, BlockIdAtEpoch, ChainEvents, CompactBlock, FullBlock,
     NativeWalletEndpointCapabilities, QueryError, SettledTipBlock, SubtreeRoots, TransactionStatus,
-    TransparentAddressTxIds, TransparentAddressTxIdsInRangeRequest,
-    TransparentAddressUnspentOutputs, TransparentAddressUnspentOutputsRequest, TreeState,
-    UpstreamNodeCapabilities, VisibleTipBlock, WalletQueryApi,
+    TransparentOutpointSpendStatuses, TreeState, UpstreamNodeCapabilities, VisibleTipBlock,
 };
-pub(crate) use zinder_store::chain_view_message as build_chain_view_message;
-use zinder_store::{
-    ChainEventEncodeError, ChainEventStreamFamily, StreamCursorTokenV1,
-    chain_event_envelope_message, outpoint_message,
-};
+pub(super) use zinder_store::chain_view_message as build_chain_view_message;
+use zinder_store::{ChainEventEncodeError, chain_event_envelope_message, outpoint_message};
 
 /// Encodes the configured node's advertised network-upgrade schedule.
-pub async fn network_upgrade_activations_response<Q: WalletQueryApi + ?Sized>(
-    query_api: &Q,
-) -> Result<wallet::NetworkUpgradeActivationsResponse, QueryError> {
-    let activations = query_api.network_upgrade_activations().await?;
-    Ok(wallet::NetworkUpgradeActivationsResponse {
+pub(super) fn build_network_upgrade_activations_response(
+    activations: &NetworkUpgradeActivations,
+) -> wallet::NetworkUpgradeActivationsResponse {
+    wallet::NetworkUpgradeActivationsResponse {
         activations: activations
             .activations()
             .iter()
@@ -52,16 +46,15 @@ pub async fn network_upgrade_activations_response<Q: WalletQueryApi + ?Sized>(
                 activation_height: activation.activation_height.value(),
             })
             .collect(),
-    })
+    }
 }
 
-/// Reads and encodes chain-wide value-pool totals from the query's admitted
-/// node source.
-pub async fn chain_value_pools_at_tip_response<Q: WalletQueryApi + ?Sized>(
-    query_api: &Q,
-) -> Result<wallet::ChainValuePoolsAtTipResponse, QueryError> {
-    let response = query_api.chain_value_pools_at_tip().await?;
-    Ok(wallet::ChainValuePoolsAtTipResponse {
+/// Encodes chain-wide value-pool totals read from the query's admitted node
+/// source.
+pub(super) fn build_chain_value_pools_at_tip_response(
+    response: ChainValuePoolsAtTip,
+) -> wallet::ChainValuePoolsAtTipResponse {
+    wallet::ChainValuePoolsAtTipResponse {
         chain_view: Some(build_chain_view_message(response.chain_epoch)),
         source_tip: Some(wallet::BlockTip {
             height: response.source_tip.height.value(),
@@ -76,7 +69,7 @@ pub async fn chain_value_pools_at_tip_response<Q: WalletQueryApi + ?Sized>(
                 chain_value_zat: pool.chain_value_zat,
             })
             .collect(),
-    })
+    }
 }
 
 /// Descriptive endpoint metadata used to build `WalletServerInfo`.
@@ -118,7 +111,7 @@ impl Default for WalletEndpointMetadata {
 /// The capability set is passed through verbatim from the query that owns the
 /// concrete handlers. Metadata cannot add or suppress support.
 #[must_use]
-pub fn build_wallet_server_info(
+pub(super) fn build_wallet_server_info(
     metadata: WalletEndpointMetadata,
     capabilities: &NativeWalletEndpointCapabilities,
     upstream: Option<&UpstreamNodeCapabilities>,
@@ -140,7 +133,7 @@ pub fn build_wallet_server_info(
     }
 }
 
-pub(crate) fn build_node_capabilities_descriptor(
+pub(super) fn build_node_capabilities_descriptor(
     upstream: Option<&UpstreamNodeCapabilities>,
 ) -> wallet::NodeCapabilitiesDescriptor {
     upstream.map_or_else(
@@ -155,189 +148,12 @@ pub(crate) fn build_node_capabilities_descriptor(
     )
 }
 
-/// Reads the visible-tip block and encodes the native wallet response.
-pub async fn visible_tip_block_response<Q: WalletQueryApi + ?Sized>(
-    query_api: &Q,
-    at_epoch_id: Option<ChainEpochId>,
-) -> Result<wallet::VisibleTipBlockResponse, QueryError> {
-    query_api
-        .visible_tip_block(at_epoch_id)
-        .await
-        .map(build_visible_tip_block_response)
-}
-
-/// Reads the block at the chain epoch's settled tip and encodes the native
-/// wallet response.
-pub(super) async fn settled_tip_block_response<Q: WalletQueryApi + ?Sized>(
-    query_api: &Q,
-    at_epoch_id: Option<ChainEpochId>,
-) -> Result<wallet::SettledTipBlockResponse, QueryError> {
-    query_api
-        .settled_tip_block(at_epoch_id)
-        .await
-        .map(build_settled_tip_block_response)
-}
-
-/// Reads the compact block at `height` and encodes the native wallet response.
-pub async fn compact_block_response<Q: WalletQueryApi + ?Sized>(
-    query_api: &Q,
-    height: BlockHeight,
-    at_epoch_id: Option<ChainEpochId>,
-) -> Result<wallet::CompactBlockResponse, QueryError> {
-    query_api
-        .compact_block_at(height, at_epoch_id)
-        .await
-        .map(|compact_block| build_compact_block_response(&compact_block))
-}
-
-/// Reads the full block at `height` and encodes the native wallet response.
-pub async fn full_block_response<Q: WalletQueryApi + ?Sized>(
-    query_api: &Q,
-    height: BlockHeight,
-    at_epoch_id: Option<ChainEpochId>,
-) -> Result<wallet::FullBlockResponse, QueryError> {
-    query_api
-        .full_block_at(height, at_epoch_id)
-        .await
-        .map(build_full_block_response)
-}
-
-/// Resolves a typed block selector and encodes the native wallet response.
-pub async fn block_id_by_selector_response<Q: WalletQueryApi + ?Sized>(
-    query_api: &Q,
-    selector: zinder_core::BlockSelector,
-    at_epoch_id: Option<ChainEpochId>,
-) -> Result<wallet::BlockIdResponse, QueryError> {
-    query_api
-        .block_id_by_selector(selector, at_epoch_id)
-        .await
-        .map(build_block_id_response)
-}
-
-/// Reads the typed block-header read model at a typed block selector and
-/// encodes the native wallet response.
-pub async fn block_header_by_selector_response<Q: WalletQueryApi + ?Sized>(
-    query_api: &Q,
-    selector: zinder_core::BlockSelector,
-    at_epoch_id: Option<ChainEpochId>,
-) -> Result<wallet::BlockHeaderResponse, QueryError> {
-    query_api
-        .block_header_by_selector(selector, at_epoch_id)
-        .await
-        .map(|response| build_block_header_response(&response))
-}
-
-/// Native answer to a canonical transaction-status lookup.
-#[derive(Clone, Debug, PartialEq)]
-pub enum TransactionStatusLookup {
-    /// The transaction has a typed location the wire oneof can carry.
-    Located(Box<wallet::TransactionStatusResponse>),
-    /// The transaction is absent from the canonical chain of `chain_epoch`,
-    /// whose retained history is complete.
-    Absent {
-        /// Epoch whose canonical chain was searched.
-        chain_epoch: ChainEpoch,
-    },
-}
-
-/// Reads the typed transaction status at `transaction_id` from the canonical
-/// chain and encodes the native wallet response.
-///
-/// [`TransactionStatusLookup::Absent`] is a proven canonical absence at the
-/// returned epoch. The adapter decides whether to consult the live mempool
-/// and encodes the absence as a `TRANSACTION_NOT_FOUND` status, because the
-/// wire oneof carries only located transactions.
-pub async fn transaction_response<Q: WalletQueryApi + ?Sized>(
-    query_api: &Q,
-    transaction_id: TransactionId,
-    at_epoch_id: Option<ChainEpochId>,
-) -> Result<TransactionStatusLookup, QueryError> {
-    let status = query_api.transaction(transaction_id, at_epoch_id).await?;
-    build_transaction_status_response(status)
-}
-
-/// Reads the tree-state at exactly `height` and encodes the native wallet response.
-pub async fn tree_state_at_response<Q: WalletQueryApi + ?Sized>(
-    query_api: &Q,
-    height: BlockHeight,
-    at_epoch_id: Option<ChainEpochId>,
-) -> Result<wallet::TreeStateResponse, QueryError> {
-    query_api
-        .tree_state_at(height, at_epoch_id)
-        .await
-        .and_then(|tree_state| build_tree_state_response(&tree_state))
-}
-
-/// Reads the latest tree-state and encodes the native wallet response.
-pub async fn latest_tree_state_checkpoint_response<Q: WalletQueryApi + ?Sized>(
-    query_api: &Q,
-    at_epoch_id: Option<ChainEpochId>,
-) -> Result<wallet::TreeStateResponse, QueryError> {
-    query_api
-        .latest_tree_state_checkpoint(at_epoch_id)
-        .await
-        .and_then(|tree_state| build_tree_state_response(&tree_state))
-}
-
-/// Reads subtree roots in `subtree_root_range` and encodes the native wallet response.
-pub async fn subtree_roots_response<Q: WalletQueryApi + ?Sized>(
-    query_api: &Q,
-    subtree_root_range: SubtreeRootRange,
-    at_epoch_id: Option<ChainEpochId>,
-) -> Result<wallet::SubtreeRootsResponse, QueryError> {
-    query_api
-        .subtree_roots(subtree_root_range, at_epoch_id)
-        .await
-        .and_then(|subtree_roots| build_subtree_roots_response(&subtree_roots))
-}
-
-/// Broadcasts `raw_transaction` and encodes the native wallet response.
-pub async fn broadcast_transaction_response<Q: WalletQueryApi + ?Sized>(
-    query_api: &Q,
-    raw_transaction: RawTransactionBytes,
-) -> Result<wallet::BroadcastTransactionResponse, QueryError> {
-    query_api
-        .broadcast_transaction(raw_transaction)
-        .await
-        .and_then(build_broadcast_transaction_response)
-}
-
-/// Reads one bounded chain-event page and encodes the native wallet messages.
-pub async fn chain_events_response<Q: WalletQueryApi + ?Sized>(
-    query_api: &Q,
-    from_cursor: Option<StreamCursorTokenV1>,
-    family: ChainEventStreamFamily,
-) -> Result<Vec<wallet::ChainEventEnvelope>, QueryError> {
-    query_api
-        .chain_events(from_cursor, family)
-        .await
-        .and_then(|chain_events| build_chain_events_response(&chain_events))
-}
-
-/// Opens the unspent transparent output stream for `request` at one pinned
-/// chain epoch. The gRPC adapter forwards it one message per output as the
-/// client reads.
-pub async fn transparent_address_unspent_outputs_response<Q: WalletQueryApi + ?Sized>(
-    query_api: &Q,
-    request: TransparentAddressUnspentOutputsRequest,
-    at_epoch_id: Option<ChainEpochId>,
-) -> Result<TransparentAddressUnspentOutputs, QueryError> {
-    query_api
-        .transparent_address_unspent_outputs(request, at_epoch_id)
-        .await
-}
-
-/// Reads the spend status of `outpoints` at one chain epoch and encodes one
-/// response entry per requested outpoint, in request order.
-pub async fn transparent_outpoint_spend_status_response<Q: WalletQueryApi + ?Sized>(
-    query_api: &Q,
-    outpoints: Vec<TransparentOutPoint>,
-    at_epoch_id: Option<ChainEpochId>,
-) -> Result<wallet::TransparentOutpointSpendStatusResponse, QueryError> {
-    let response = query_api
-        .transparent_outpoint_spend_status(outpoints.clone(), at_epoch_id)
-        .await?;
-    Ok(wallet::TransparentOutpointSpendStatusResponse {
+/// Encodes one spend-status entry per requested outpoint, in request order.
+pub(super) fn build_transparent_outpoint_spend_status_response(
+    outpoints: &[TransparentOutPoint],
+    response: TransparentOutpointSpendStatuses,
+) -> wallet::TransparentOutpointSpendStatusResponse {
+    wallet::TransparentOutpointSpendStatusResponse {
         chain_view: Some(build_chain_view_message(response.chain_epoch)),
         entries: outpoints
             .iter()
@@ -346,7 +162,7 @@ pub async fn transparent_outpoint_spend_status_response<Q: WalletQueryApi + ?Siz
                 transparent_outpoint_spend_status_entry_message(outpoint, status)
             })
             .collect(),
-    })
+    }
 }
 
 /// Resolves a `wallet::AddressLookup` oneof to the typed
@@ -413,22 +229,10 @@ pub fn parse_receivable_transparent_address(
     }
 }
 
-/// Reads a page of transparent-address tx-history index artifacts and
-/// surfaces them through the typed query layer for the gRPC adapter to
-/// chunk into a server-streamed response.
-pub async fn transparent_address_tx_ids_response<Q: WalletQueryApi + ?Sized>(
-    query_api: &Q,
-    request: TransparentAddressTxIdsInRangeRequest,
-) -> Result<TransparentAddressTxIds, QueryError> {
-    query_api
-        .transparent_address_tx_ids_in_range(request, None)
-        .await
-}
-
 /// Builds the leading header chunk carrying the chain epoch pinned for the
 /// whole tx-history stream.
 #[must_use]
-pub fn build_transparent_address_tx_ids_header(
+pub(super) fn build_transparent_address_tx_ids_header(
     chain_epoch: ChainEpoch,
 ) -> wallet::TransparentAddressTxIdsChunk {
     wallet::TransparentAddressTxIdsChunk {
@@ -440,7 +244,7 @@ pub fn build_transparent_address_tx_ids_header(
 
 /// Builds one streamed tx-history item chunk.
 #[must_use]
-pub fn build_transparent_address_tx_ids_chunk(
+pub(super) fn build_transparent_address_tx_ids_chunk(
     artifact: &TransparentAddressTxIndexArtifact,
     cursor: Vec<u8>,
 ) -> wallet::TransparentAddressTxIdsChunk {
@@ -485,7 +289,7 @@ pub fn compact_blocks_in_range_item(
 /// Builds the leading header chunk carrying the chain epoch pinned for the
 /// whole unspent-output stream.
 #[must_use]
-pub fn build_transparent_unspent_outputs_header(
+pub(super) fn build_transparent_unspent_outputs_header(
     chain_epoch: ChainEpoch,
 ) -> wallet::TransparentUnspentOutputsChunk {
     wallet::TransparentUnspentOutputsChunk {
@@ -497,7 +301,7 @@ pub fn build_transparent_unspent_outputs_header(
 
 /// Builds one streamed unspent-output item chunk.
 #[must_use]
-pub fn build_transparent_unspent_output_message(
+pub(super) fn build_transparent_unspent_output_message(
     output: &TransparentUnspentOutput,
 ) -> wallet::TransparentUnspentOutputsChunk {
     wallet::TransparentUnspentOutputsChunk {
@@ -514,7 +318,7 @@ pub fn build_transparent_unspent_output_message(
     }
 }
 
-fn build_visible_tip_block_response(
+pub(super) fn build_visible_tip_block_response(
     visible_tip_block: VisibleTipBlock,
 ) -> wallet::VisibleTipBlockResponse {
     wallet::VisibleTipBlockResponse {
@@ -526,7 +330,7 @@ fn build_visible_tip_block_response(
     }
 }
 
-fn build_settled_tip_block_response(
+pub(super) fn build_settled_tip_block_response(
     settled_tip_block: SettledTipBlock,
 ) -> wallet::SettledTipBlockResponse {
     wallet::SettledTipBlockResponse {
@@ -538,7 +342,7 @@ fn build_settled_tip_block_response(
     }
 }
 
-fn build_block_id_response(response: BlockIdAtEpoch) -> wallet::BlockIdResponse {
+pub(super) fn build_block_id_response(response: BlockIdAtEpoch) -> wallet::BlockIdResponse {
     wallet::BlockIdResponse {
         chain_view: Some(build_chain_view_message(response.chain_epoch)),
         block_id: Some(build_block_id_message(
@@ -548,7 +352,9 @@ fn build_block_id_response(response: BlockIdAtEpoch) -> wallet::BlockIdResponse 
     }
 }
 
-fn build_block_header_response(response: &BlockHeaderAtEpoch) -> wallet::BlockHeaderResponse {
+pub(super) fn build_block_header_response(
+    response: &BlockHeaderAtEpoch,
+) -> wallet::BlockHeaderResponse {
     let header = &response.block_header;
     wallet::BlockHeaderResponse {
         chain_view: Some(build_chain_view_message(response.chain_epoch)),
@@ -568,27 +374,35 @@ fn build_block_header_response(response: &BlockHeaderAtEpoch) -> wallet::BlockHe
     }
 }
 
-fn build_compact_block_response(compact_block: &CompactBlock) -> wallet::CompactBlockResponse {
+pub(super) fn build_compact_block_response(
+    compact_block: &CompactBlock,
+) -> wallet::CompactBlockResponse {
     wallet::CompactBlockResponse {
         chain_view: Some(build_chain_view_message(compact_block.chain_epoch)),
         compact_block: Some(build_compact_block_message(&compact_block.compact_block)),
     }
 }
 
-fn build_full_block_response(full_block: FullBlock) -> wallet::FullBlockResponse {
+pub(super) fn build_full_block_response(full_block: FullBlock) -> wallet::FullBlockResponse {
     wallet::FullBlockResponse {
         chain_view: Some(build_chain_view_message(full_block.chain_epoch)),
         full_block: Some(build_full_block_message(full_block.block_blob)),
     }
 }
 
+/// Encodes a located transaction status, or returns `None` for a proven
+/// canonical absence at `status.chain_epoch`.
+///
+/// The wire oneof carries only located transactions, so the adapter decides
+/// whether to consult the live mempool and encodes an absence as a
+/// `TRANSACTION_NOT_FOUND` status.
 #[allow(
     clippy::wildcard_enum_match_arm,
     reason = "TxStatus is #[non_exhaustive]; new arms must be wired into the proto oneof in a deliberate change, not folded into a default branch."
 )]
-fn build_transaction_status_response(
+pub(super) fn build_transaction_status_response(
     status: TransactionStatus,
-) -> Result<TransactionStatusLookup, QueryError> {
+) -> Result<Option<wallet::TransactionStatusResponse>, QueryError> {
     let chain_epoch = status.chain_epoch;
     let location = match status.status {
         TxStatus::Mined(mined) => {
@@ -603,21 +417,19 @@ fn build_transaction_status_response(
         TxStatus::InMempool(entry) => {
             wallet::transaction_location::Location::InMempool(mempool_entry_message(&entry))
         }
-        TxStatus::NotFound => return Ok(TransactionStatusLookup::Absent { chain_epoch }),
+        TxStatus::NotFound => return Ok(None),
         _ => {
             return Err(QueryError::UnsupportedTransactionStatus {
                 reason: "transaction status variant has no wire representation",
             });
         }
     };
-    Ok(TransactionStatusLookup::Located(Box::new(
-        wallet::TransactionStatusResponse {
-            chain_view: Some(build_chain_view_message(chain_epoch)),
-            location: Some(wallet::TransactionLocation {
-                location: Some(location),
-            }),
-        },
-    )))
+    Ok(Some(wallet::TransactionStatusResponse {
+        chain_view: Some(build_chain_view_message(chain_epoch)),
+        location: Some(wallet::TransactionLocation {
+            location: Some(location),
+        }),
+    }))
 }
 
 fn build_mined_transaction_chain_context_message(
@@ -641,7 +453,7 @@ fn build_mined_block_location_message(
     }
 }
 
-fn build_tree_state_response(
+pub(super) fn build_tree_state_response(
     tree_state: &TreeState,
 ) -> Result<wallet::TreeStateResponse, QueryError> {
     let payload_bytes = tree_state.encode_json_payload()?;
@@ -654,7 +466,7 @@ fn build_tree_state_response(
     })
 }
 
-fn build_subtree_roots_response(
+pub(super) fn build_subtree_roots_response(
     subtree_roots: &SubtreeRoots,
 ) -> Result<wallet::SubtreeRootsResponse, QueryError> {
     Ok(wallet::SubtreeRootsResponse {
@@ -669,7 +481,7 @@ fn build_subtree_roots_response(
     })
 }
 
-fn build_broadcast_transaction_response(
+pub(super) fn build_broadcast_transaction_response(
     broadcast_outcome: TransactionBroadcastOutcome,
 ) -> Result<wallet::BroadcastTransactionResponse, QueryError> {
     use wallet::broadcast_transaction_response::Outcome;
@@ -781,7 +593,7 @@ fn build_broadcast_unknown_message(unknown: BroadcastUnknown) -> wallet::Broadca
     }
 }
 
-fn build_chain_events_response(
+pub(super) fn build_chain_events_response(
     chain_events: &ChainEvents,
 ) -> Result<Vec<wallet::ChainEventEnvelope>, QueryError> {
     chain_events
@@ -819,13 +631,11 @@ fn build_block_id_message(
     }
 }
 
-pub(crate) fn build_compact_block_message(
-    compact_block: &CompactBlockArtifact,
-) -> wallet::CompactBlock {
+fn build_compact_block_message(compact_block: &CompactBlockArtifact) -> wallet::CompactBlock {
     compact_block_message(compact_block)
 }
 
-pub(crate) fn build_full_block_message(block_blob: BlockBlobArtifact) -> wallet::FullBlock {
+pub(super) fn build_full_block_message(block_blob: BlockBlobArtifact) -> wallet::FullBlock {
     wallet::FullBlock {
         height: block_blob.height.value(),
         block_hash: encode_rpc_block_hash_hex(block_blob.block_hash),
@@ -859,180 +669,4 @@ fn native_shielded_protocol(
 }
 
 #[cfg(test)]
-mod server_info_tests {
-    use zinder_proto::capabilities::{
-        WALLET_BROADCAST_TRANSACTION_V1, WALLET_EVENTS_MEMPOOL_V2,
-        WALLET_READ_BLOCK_HEADER_BY_SELECTOR_V1, WALLET_READ_BLOCK_ID_BY_SELECTOR_V1,
-        WALLET_READ_COMPACT_BLOCK_RANGE_V2, WALLET_READ_FULL_BLOCK_AT_V1,
-        WALLET_READ_FULL_BLOCK_RANGE_V1, WALLET_READ_NETWORK_UPGRADE_ACTIVATIONS_V1,
-        WALLET_READ_SERVER_INFO_V2, WALLET_READ_SETTLED_TIP_BLOCK_V1,
-        WALLET_READ_TRANSACTION_BY_ID_V2, WALLET_READ_TRANSACTION_BYTES_V1,
-        WALLET_READ_TRANSACTION_BYTES_V2, WALLET_READ_TREE_STATE_AT_HEIGHT_V2,
-        WALLET_READ_VISIBLE_TIP_BLOCK_V1, WALLET_SNAPSHOT_MEMPOOL_V3,
-    };
-    use zinder_source::{NodeCapabilities, NodeCapability};
-    use zinder_store::RawBlobRetention;
-    use zinder_testkit::IngestControlFixture;
-
-    use super::{
-        NativeWalletEndpointCapabilities, UpstreamNodeCapabilities, WalletEndpointMetadata,
-        build_wallet_server_info,
-    };
-    use crate::AdmittedIngestControl;
-
-    #[tokio::test]
-    async fn build_wallet_server_info_populates_node_when_upstream_known()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let ingest_fixture =
-            IngestControlFixture::spawn(zinder_core::Network::ZcashRegtest).await?;
-        let admitted_ingest_control = AdmittedIngestControl::connect(
-            ingest_fixture.endpoint(),
-            None,
-            zinder_core::Network::ZcashRegtest,
-        )
-        .await?;
-        let metadata = WalletEndpointMetadata::default();
-        let capabilities = NativeWalletEndpointCapabilities::for_admitted_native_wallet_query(
-            RawBlobRetention::None,
-            &admitted_ingest_control,
-        );
-        let mut upstream = UpstreamNodeCapabilities::from_probed(NodeCapabilities::new([
-            NodeCapability::SubtreeRoots,
-            NodeCapability::TransactionBroadcast,
-        ])?);
-        upstream.version = Some("2.4.0".to_owned());
-
-        let descriptor = build_wallet_server_info(metadata, &capabilities, Some(&upstream));
-        let Some(node) = descriptor.node else {
-            unreachable!("node field must always be set")
-        };
-        assert_eq!(node.version.as_deref(), Some("2.4.0"));
-        assert_eq!(node.capabilities.len(), 2);
-        assert!(
-            node.capabilities
-                .iter()
-                .any(|cap| cap == NodeCapability::TransactionBroadcast.name())
-        );
-
-        let Some(common) = descriptor.common else {
-            unreachable!("common ops.ServerInfo field must always be set")
-        };
-        assert_eq!(common.service_name, env!("CARGO_PKG_NAME"));
-        assert_eq!(common.build_git_commit, zinder_runtime::BUILD_GIT_COMMIT);
-        assert_ne!(common.capabilities, [] as [std::string::String; 0]);
-        ingest_fixture.shutdown().await?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn build_wallet_server_info_emits_empty_node_when_no_upstream()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let ingest_fixture =
-            IngestControlFixture::spawn(zinder_core::Network::ZcashRegtest).await?;
-        let admitted_ingest_control = AdmittedIngestControl::connect(
-            ingest_fixture.endpoint(),
-            None,
-            zinder_core::Network::ZcashRegtest,
-        )
-        .await?;
-        let metadata = WalletEndpointMetadata::default();
-        let capabilities = NativeWalletEndpointCapabilities::for_admitted_native_wallet_query(
-            RawBlobRetention::None,
-            &admitted_ingest_control,
-        );
-        let descriptor = build_wallet_server_info(metadata, &capabilities, None);
-        let Some(node) = descriptor.node else {
-            unreachable!("node field must always be set")
-        };
-        assert!(node.version.is_none());
-        assert_eq!(node.capabilities, [] as [std::string::String; 0]);
-
-        let Some(common) = descriptor.common else {
-            unreachable!("common ops.ServerInfo field must always be set")
-        };
-        assert_eq!(common.network, "zcash-regtest");
-        ingest_fixture.shutdown().await?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn wallet_serving_capabilities_come_from_composed_service_evidence()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let ingest_fixture =
-            IngestControlFixture::spawn(zinder_core::Network::ZcashRegtest).await?;
-        let admitted_ingest_control = AdmittedIngestControl::connect(
-            ingest_fixture.endpoint(),
-            None,
-            zinder_core::Network::ZcashRegtest,
-        )
-        .await?;
-        let lean = NativeWalletEndpointCapabilities::for_admitted_native_wallet_query(
-            RawBlobRetention::None,
-            &admitted_ingest_control,
-        );
-        for always_supported in [
-            WALLET_READ_VISIBLE_TIP_BLOCK_V1,
-            WALLET_READ_SETTLED_TIP_BLOCK_V1,
-            WALLET_READ_BLOCK_ID_BY_SELECTOR_V1,
-            WALLET_READ_BLOCK_HEADER_BY_SELECTOR_V1,
-            WALLET_READ_COMPACT_BLOCK_RANGE_V2,
-            WALLET_READ_TREE_STATE_AT_HEIGHT_V2,
-            WALLET_READ_SERVER_INFO_V2,
-            WALLET_READ_NETWORK_UPGRADE_ACTIVATIONS_V1,
-            WALLET_READ_TRANSACTION_BY_ID_V2,
-            WALLET_SNAPSHOT_MEMPOOL_V3,
-            WALLET_EVENTS_MEMPOOL_V2,
-        ] {
-            assert!(lean.contains(always_supported));
-        }
-        for structurally_absent in [
-            WALLET_READ_TRANSACTION_BYTES_V1,
-            WALLET_READ_TRANSACTION_BYTES_V2,
-            WALLET_READ_FULL_BLOCK_AT_V1,
-            WALLET_READ_FULL_BLOCK_RANGE_V1,
-            WALLET_BROADCAST_TRANSACTION_V1,
-        ] {
-            assert!(!lean.contains(structurally_absent));
-        }
-        let archive_evidence = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let with_node_bytes =
-            lean.with_forwarded_transaction_bytes(std::sync::Arc::clone(&archive_evidence));
-        assert!(!with_node_bytes.contains(WALLET_READ_TRANSACTION_BYTES_V2));
-        archive_evidence.store(true, std::sync::atomic::Ordering::Release);
-        assert!(with_node_bytes.contains(WALLET_READ_TRANSACTION_BYTES_V2));
-        // A node-backed promise can be withdrawn, so it is never `_v1`.
-        assert!(!with_node_bytes.contains(WALLET_READ_TRANSACTION_BYTES_V1));
-        assert!(
-            with_node_bytes
-                .iter()
-                .any(|capability| capability == WALLET_READ_TRANSACTION_BYTES_V2)
-        );
-        assert!(!with_node_bytes.contains(WALLET_READ_FULL_BLOCK_AT_V1));
-        archive_evidence.store(false, std::sync::atomic::Ordering::Release);
-        assert!(
-            !with_node_bytes
-                .with_node_broadcast()
-                .contains(WALLET_READ_TRANSACTION_BYTES_V2)
-        );
-
-        let all = NativeWalletEndpointCapabilities::for_admitted_native_wallet_query(
-            RawBlobRetention::All,
-            &admitted_ingest_control,
-        )
-        .with_node_broadcast();
-        for evidence_backed in [
-            WALLET_READ_FULL_BLOCK_AT_V1,
-            WALLET_READ_FULL_BLOCK_RANGE_V1,
-            WALLET_BROADCAST_TRANSACTION_V1,
-            WALLET_READ_TRANSACTION_BY_ID_V2,
-            WALLET_READ_TRANSACTION_BYTES_V1,
-            WALLET_READ_TRANSACTION_BYTES_V2,
-            WALLET_SNAPSHOT_MEMPOOL_V3,
-            WALLET_EVENTS_MEMPOOL_V2,
-        ] {
-            assert!(all.contains(evidence_backed));
-        }
-        ingest_fixture.shutdown().await?;
-        Ok(())
-    }
-}
+mod server_info_tests;

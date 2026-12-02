@@ -49,10 +49,10 @@ use crate::tls::{self, TlsRoots};
 use crate::{
     BlockId, Capability, CapabilityDescriptor, ChainEpochCommitted, ChainEvent, ChainEventCursor,
     ChainEventEnvelope, ChainEventStream, ChainEventStreamFamily, ChainIndex, ChainRangeReverted,
-    CompactRangeQuery, EndpointBackedIndex, EventStreamStart, IndexStream, IndexerError,
-    MempoolEvent, MempoolEventCursor, MempoolEventEnvelope, MempoolEventStream,
-    MempoolSnapshotCursor, MempoolSnapshotRequest, MempoolSnapshotView, NodeServerInfo,
-    RetryPolicy, ServerInfo, TransparentAddressTransactionChunk, TransparentAddressTxIdsQuery,
+    CompactRangeQuery, EventStreamStart, IndexStream, IndexerError, MempoolEvent,
+    MempoolEventCursor, MempoolEventEnvelope, MempoolEventStream, MempoolSnapshotCursor,
+    MempoolSnapshotRequest, MempoolSnapshotView, NodeServerInfo, RetryPolicy, ServerInfo,
+    TransparentAddressTransactionChunk, TransparentAddressTxIdsQuery,
     TransparentAddressTxIdsStream, TransparentAddressUnspentOutputsQuery,
     TransparentAddressUnspentOutputsStream, TransparentHistoryCursor,
     TransparentOutpointSpendStatuses, TransparentUnspentOutputChunk,
@@ -1603,131 +1603,7 @@ impl ChainIndex for RemoteChainIndex {
             statuses,
         })
     }
-}
 
-fn encode_compact_pools(pools: &[CompactPool]) -> Vec<i32> {
-    pools
-        .iter()
-        .map(|&pool| compact_pool_message(pool) as i32)
-        .collect()
-}
-
-fn validate_address_batch(addresses: &[TransparentAddressScriptHash]) -> Result<(), IndexerError> {
-    if (1..=MAX_TRANSPARENT_ADDRESSES_PER_BATCH).contains(&addresses.len()) {
-        return Ok(());
-    }
-    Err(IndexerError::invalid_request(format!(
-        "addresses must contain between 1 and {MAX_TRANSPARENT_ADDRESSES_PER_BATCH} script hashes",
-    )))
-}
-
-fn address_lookup_message(address: TransparentAddressScriptHash) -> wallet::AddressLookup {
-    wallet::AddressLookup {
-        selector: Some(wallet::address_lookup::Selector::ScriptHash(
-            address.as_bytes().to_vec(),
-        )),
-    }
-}
-
-fn missing_transparent_unspent_header_error(header_seen: bool) -> Option<IndexerError> {
-    (!header_seen).then(|| {
-        IndexerError::malformed(
-            "transparent_unspent_outputs.header",
-            "stream ended before the required chain-view header",
-        )
-    })
-}
-
-fn missing_transparent_history_header_error(
-    header_seen: bool,
-    stream_failed: bool,
-) -> Option<IndexerError> {
-    (!header_seen && !stream_failed).then(|| {
-        IndexerError::malformed(
-            "transparent_address_tx_ids.header",
-            "stream ended before the required chain-view header",
-        )
-    })
-}
-
-fn incomplete_full_block_stream_error(
-    next_height: u64,
-    end_height: BlockHeight,
-) -> Option<IndexerError> {
-    u32::try_from(next_height).is_ok().then(|| {
-        IndexerError::malformed(
-            "full_block.height",
-            format!(
-                "full block stream ended before requested height {}; next expected height was {next_height}",
-                end_height.value()
-            ),
-        )
-    })
-}
-
-fn subtree_roots_from_response(
-    expected_network: Network,
-    expected_epoch_id: Option<ChainEpochId>,
-    subtree_root_range: SubtreeRootRange,
-    response: wallet::SubtreeRootsResponse,
-) -> Result<Vec<SubtreeRootArtifact>, IndexerError> {
-    let _chain_epoch = chain_epoch_from_chain_view_with_pin(
-        expected_network,
-        expected_epoch_id,
-        response.chain_view.clone(),
-    )?;
-    let protocol = shielded_protocol_from_message(response.shielded_protocol)?;
-    if protocol != subtree_root_range.protocol {
-        return Err(IndexerError::malformed(
-            "shielded_protocol",
-            "response protocol differs from request",
-        ));
-    }
-    if response.start_index != subtree_root_range.start_index.value() {
-        return Err(IndexerError::malformed(
-            "start_index",
-            "response start index differs from request",
-        ));
-    }
-    if response.subtree_roots.len()
-        > usize::try_from(subtree_root_range.max_entries.get()).unwrap_or(usize::MAX)
-    {
-        return Err(IndexerError::malformed(
-            "subtree_roots",
-            "response exceeds requested maximum entry count",
-        ));
-    }
-    response
-        .subtree_roots
-        .into_iter()
-        .enumerate()
-        .map(|(offset, root)| {
-            let offset = u32::try_from(offset).map_err(|_| {
-                IndexerError::malformed("subtree_roots", "root offset exceeds u32::MAX")
-            })?;
-            let expected_index = subtree_root_range
-                .start_index
-                .value()
-                .checked_add(offset)
-                .ok_or_else(|| {
-                    IndexerError::malformed("subtree_roots", "root index exceeds u32::MAX")
-                })?;
-            if root.subtree_index != expected_index {
-                return Err(IndexerError::malformed(
-                    "subtree_roots.subtree_index",
-                    format!(
-                        "expected subtree index {expected_index}, observed {}",
-                        root.subtree_index
-                    ),
-                ));
-            }
-            subtree_root_from_message(protocol, root)
-        })
-        .collect()
-}
-
-#[async_trait]
-impl EndpointBackedIndex for RemoteChainIndex {
     async fn server_info(&self) -> Result<ServerInfo, IndexerError> {
         let (_slot, descriptor, _stored) = self.fetch_and_cache_live_server_info().await?;
         Ok((*descriptor).clone())
@@ -1890,6 +1766,127 @@ impl EndpointBackedIndex for RemoteChainIndex {
         let outcome = self.transaction_by_id(transaction_id, None).await?;
         Ok(matches!(outcome, TxStatus::InMempool(_)))
     }
+}
+
+fn encode_compact_pools(pools: &[CompactPool]) -> Vec<i32> {
+    pools
+        .iter()
+        .map(|&pool| compact_pool_message(pool) as i32)
+        .collect()
+}
+
+fn validate_address_batch(addresses: &[TransparentAddressScriptHash]) -> Result<(), IndexerError> {
+    if (1..=MAX_TRANSPARENT_ADDRESSES_PER_BATCH).contains(&addresses.len()) {
+        return Ok(());
+    }
+    Err(IndexerError::invalid_request(format!(
+        "addresses must contain between 1 and {MAX_TRANSPARENT_ADDRESSES_PER_BATCH} script hashes",
+    )))
+}
+
+fn address_lookup_message(address: TransparentAddressScriptHash) -> wallet::AddressLookup {
+    wallet::AddressLookup {
+        selector: Some(wallet::address_lookup::Selector::ScriptHash(
+            address.as_bytes().to_vec(),
+        )),
+    }
+}
+
+fn missing_transparent_unspent_header_error(header_seen: bool) -> Option<IndexerError> {
+    (!header_seen).then(|| {
+        IndexerError::malformed(
+            "transparent_unspent_outputs.header",
+            "stream ended before the required chain-view header",
+        )
+    })
+}
+
+fn missing_transparent_history_header_error(
+    header_seen: bool,
+    stream_failed: bool,
+) -> Option<IndexerError> {
+    (!header_seen && !stream_failed).then(|| {
+        IndexerError::malformed(
+            "transparent_address_tx_ids.header",
+            "stream ended before the required chain-view header",
+        )
+    })
+}
+
+fn incomplete_full_block_stream_error(
+    next_height: u64,
+    end_height: BlockHeight,
+) -> Option<IndexerError> {
+    u32::try_from(next_height).is_ok().then(|| {
+        IndexerError::malformed(
+            "full_block.height",
+            format!(
+                "full block stream ended before requested height {}; next expected height was {next_height}",
+                end_height.value()
+            ),
+        )
+    })
+}
+
+fn subtree_roots_from_response(
+    expected_network: Network,
+    expected_epoch_id: Option<ChainEpochId>,
+    subtree_root_range: SubtreeRootRange,
+    response: wallet::SubtreeRootsResponse,
+) -> Result<Vec<SubtreeRootArtifact>, IndexerError> {
+    let _chain_epoch = chain_epoch_from_chain_view_with_pin(
+        expected_network,
+        expected_epoch_id,
+        response.chain_view.clone(),
+    )?;
+    let protocol = shielded_protocol_from_message(response.shielded_protocol)?;
+    if protocol != subtree_root_range.protocol {
+        return Err(IndexerError::malformed(
+            "shielded_protocol",
+            "response protocol differs from request",
+        ));
+    }
+    if response.start_index != subtree_root_range.start_index.value() {
+        return Err(IndexerError::malformed(
+            "start_index",
+            "response start index differs from request",
+        ));
+    }
+    if response.subtree_roots.len()
+        > usize::try_from(subtree_root_range.max_entries.get()).unwrap_or(usize::MAX)
+    {
+        return Err(IndexerError::malformed(
+            "subtree_roots",
+            "response exceeds requested maximum entry count",
+        ));
+    }
+    response
+        .subtree_roots
+        .into_iter()
+        .enumerate()
+        .map(|(offset, root)| {
+            let offset = u32::try_from(offset).map_err(|_| {
+                IndexerError::malformed("subtree_roots", "root offset exceeds u32::MAX")
+            })?;
+            let expected_index = subtree_root_range
+                .start_index
+                .value()
+                .checked_add(offset)
+                .ok_or_else(|| {
+                    IndexerError::malformed("subtree_roots", "root index exceeds u32::MAX")
+                })?;
+            if root.subtree_index != expected_index {
+                return Err(IndexerError::malformed(
+                    "subtree_roots.subtree_index",
+                    format!(
+                        "expected subtree index {expected_index}, observed {}",
+                        root.subtree_index
+                    ),
+                ));
+            }
+            subtree_root_from_message(protocol, root)
+        })
+        .collect()
 }
 
 fn connect_channel(endpoint: &Endpoint, proxy: Option<&Socks5Proxy>) -> Channel {

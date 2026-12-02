@@ -51,18 +51,18 @@ use super::chain_events::{chain_event_stream, decode_address_filter};
 use super::compact_block_stream_limit::{
     CompactBlockStreamLimit, DEFAULT_MAX_CONCURRENT_COMPACT_BLOCK_STREAMS,
 };
-use super::native::{
-    TransactionStatusLookup, WalletEndpointMetadata, address_lookup_to_script_hash,
-    block_header_by_selector_response, block_id_by_selector_response,
-    broadcast_transaction_response, build_chain_view_message, build_full_block_message,
-    build_node_capabilities_descriptor, build_transparent_address_tx_ids_chunk,
-    build_transparent_address_tx_ids_header, build_transparent_unspent_output_message,
-    build_transparent_unspent_outputs_header, build_wallet_server_info,
-    chain_value_pools_at_tip_response, compact_block_response, compact_blocks_in_range_header,
-    compact_blocks_in_range_item, full_block_response, latest_tree_state_checkpoint_response,
-    network_upgrade_activations_response, settled_tip_block_response, subtree_roots_response,
-    transaction_response, transparent_address_unspent_outputs_response,
-    transparent_outpoint_spend_status_response, tree_state_at_response, visible_tip_block_response,
+use super::encode::{
+    WalletEndpointMetadata, address_lookup_to_script_hash, build_block_header_response,
+    build_block_id_response, build_broadcast_transaction_response,
+    build_chain_value_pools_at_tip_response, build_chain_view_message,
+    build_compact_block_response, build_full_block_message, build_full_block_response,
+    build_network_upgrade_activations_response, build_node_capabilities_descriptor,
+    build_settled_tip_block_response, build_subtree_roots_response,
+    build_transaction_status_response, build_transparent_address_tx_ids_chunk,
+    build_transparent_address_tx_ids_header, build_transparent_outpoint_spend_status_response,
+    build_transparent_unspent_output_message, build_transparent_unspent_outputs_header,
+    build_tree_state_response, build_visible_tip_block_response, build_wallet_server_info,
+    compact_blocks_in_range_header, compact_blocks_in_range_item,
 };
 use super::request_limits::MAX_COMPACT_RANGE_POOLS;
 use super::shutdown_stream::end_on_shutdown;
@@ -80,8 +80,6 @@ const TRANSACTION_NOT_FOUND_IN_CHAIN: &str =
     "transaction is not in the canonical chain of the requested epoch";
 const TRANSACTION_NOT_FOUND_IN_CHAIN_OR_MEMPOOL: &str =
     "transaction is not in the canonical chain or the live mempool";
-const INGEST_CONTROL_NOT_COMPOSED: &str =
-    "query composition does not include admitted ingest control";
 
 /// Looks `transaction_id` up in the writer's live mempool.
 async fn mempool_transaction(
@@ -291,8 +289,7 @@ impl<QueryApi: WalletQueryApi> WalletQueryGrpcAdapter<QueryApi> {
         addresses
             .into_iter()
             .map(|address| {
-                address_lookup_to_script_hash(Some(address), network)
-                    .map_err(|error| status_from_query_error(&error))
+                address_lookup_to_script_hash(Some(address), network).map_err(query_status)
             })
             .collect()
     }
@@ -307,7 +304,7 @@ impl<QueryApi: WalletQueryApi> WalletQueryGrpcAdapter<QueryApi> {
         let outputs = response.map(|output| {
             output
                 .map(|output| build_transparent_unspent_output_message(&output))
-                .map_err(|error| status_from_query_error(&error))
+                .map_err(query_status)
         });
         self.server_stream(Box::pin(stream::once(header).chain(outputs)))
     }
@@ -320,30 +317,30 @@ impl<QueryApi: WalletQueryApi> WalletQueryGrpcAdapter<QueryApi> {
         {
             Ok(())
         } else {
-            Err(status_from_query_error(
-                &crate::QueryError::EndpointCapabilityUnavailable { capability },
-            ))
+            Err(query_status(QueryError::EndpointCapabilityUnavailable {
+                capability,
+            }))
         }
     }
 }
 
-#[tonic::async_trait]
+/// The writer's ingest-control client a composed query proxies live mempool
+/// reads through, when the composition includes one.
 trait IngestControlClientAccess {
-    async fn ingest_control_client(
-        &self,
-    ) -> Result<Option<AuthenticatedIngestControlClient>, Status>;
+    fn ingest_control_client(&self) -> Option<AuthenticatedIngestControlClient>;
 }
 
-#[tonic::async_trait]
 impl<Broadcaster> IngestControlClientAccess
     for WalletServingQuery<Broadcaster, crate::AdmittedIngestControl>
-where
-    Self: WalletQueryApi,
 {
-    async fn ingest_control_client(
-        &self,
-    ) -> Result<Option<AuthenticatedIngestControlClient>, Status> {
-        Ok(Some(self.admitted_native_ingest().client()))
+    fn ingest_control_client(&self) -> Option<AuthenticatedIngestControlClient> {
+        Some(self.admitted_native_ingest().client())
+    }
+}
+
+impl<Broadcaster> IngestControlClientAccess for WalletServingQuery<Broadcaster, ()> {
+    fn ingest_control_client(&self) -> Option<AuthenticatedIngestControlClient> {
+        None
     }
 }
 
@@ -375,22 +372,18 @@ where
         }
         let (range, order) = ordered_block_range(request.start_height, request.end_height);
         crate::validate_block_range(range, crate::DEFAULT_MAX_COMPACT_BLOCK_RANGE)
-            .map_err(|error| status_from_query_error(&error))?;
+            .map_err(query_status)?;
         let slot = self
             .compact_block_streams
             .try_open()
-            .map_err(|error| status_from_query_error(&error))?;
+            .map_err(query_status)?;
         let open = self.query_api.compact_nullifier_stream(
             range,
             order,
             pools,
             chain_epoch_id_from_request(request.at_epoch_id),
         );
-        let response = slot
-            .clone()
-            .hold_during(open)
-            .await
-            .map_err(|error| status_from_query_error(&error))?;
+        let response = slot.clone().hold_during(open).await.map_err(query_status)?;
         let header = stream::once(Ok(wallet::CompactNullifiersInRangeChunk {
             body: Some(Body::Header(build_chain_view_message(response.chain_epoch))),
         }));
@@ -400,7 +393,7 @@ where
                 .map(|block| wallet::CompactNullifiersInRangeChunk {
                     body: Some(Body::Block(compact_block_nullifiers_message(&block))),
                 })
-                .map_err(|error| status_from_query_error(&error))
+                .map_err(query_status)
         });
         Ok(self.server_stream(Box::pin(header.chain(blocks))))
     }
@@ -410,11 +403,7 @@ where
         _: Request<wallet::StandardFeeRequest>,
     ) -> Result<Response<wallet::StandardFeeResponse>, Status> {
         self.require_endpoint_capability(capabilities::WALLET_READ_STANDARD_FEE_V1)?;
-        let fee = self
-            .query_api
-            .standard_fee()
-            .await
-            .map_err(|error| status_from_query_error(&error))?;
+        let fee = self.query_api.standard_fee().await.map_err(query_status)?;
         Ok(Response::new(standard_fee_message(fee)))
     }
 
@@ -432,7 +421,7 @@ where
                 chain_epoch_id_from_request(request.at_epoch_id),
             )
             .await
-            .map_err(|error| status_from_query_error(&error))?;
+            .map_err(query_status)?;
         Ok(Response::new(wallet::TransparentAddressBalancesResponse {
             chain_view: Some(build_chain_view_message(balance.chain_epoch)),
             confirmed_zat: balance.confirmed_zat,
@@ -457,7 +446,7 @@ where
                 chain_epoch_id_from_request(request.at_epoch_id),
             )
             .await
-            .map_err(|error| status_from_query_error(&error))?;
+            .map_err(query_status)?;
         Ok(self.unspent_outputs_stream(response))
     }
 
@@ -473,13 +462,13 @@ where
         request: Request<wallet::VisibleTipBlockRequest>,
     ) -> Result<Response<wallet::VisibleTipBlockResponse>, Status> {
         self.require_endpoint_capability(capabilities::WALLET_READ_VISIBLE_TIP_BLOCK_V1)?;
-        visible_tip_block_response(
-            &self.query_api,
-            chain_epoch_id_from_request(request.into_inner().at_epoch_id),
+        let at_epoch_id = chain_epoch_id_from_request(request.into_inner().at_epoch_id);
+        unary_response(
+            self.query_api
+                .visible_tip_block(at_epoch_id)
+                .await
+                .map(build_visible_tip_block_response),
         )
-        .await
-        .map(Response::new)
-        .map_err(|error| status_from_query_error(&error))
     }
 
     async fn settled_tip_block(
@@ -487,13 +476,13 @@ where
         request: Request<wallet::SettledTipBlockRequest>,
     ) -> Result<Response<wallet::SettledTipBlockResponse>, Status> {
         self.require_endpoint_capability(capabilities::WALLET_READ_SETTLED_TIP_BLOCK_V1)?;
-        settled_tip_block_response(
-            &self.query_api,
-            chain_epoch_id_from_request(request.into_inner().at_epoch_id),
+        let at_epoch_id = chain_epoch_id_from_request(request.into_inner().at_epoch_id);
+        unary_response(
+            self.query_api
+                .settled_tip_block(at_epoch_id)
+                .await
+                .map(build_settled_tip_block_response),
         )
-        .await
-        .map(Response::new)
-        .map_err(|error| status_from_query_error(&error))
     }
 
     async fn compact_block(
@@ -502,14 +491,13 @@ where
     ) -> Result<Response<wallet::CompactBlockResponse>, Status> {
         self.require_endpoint_capability(capabilities::WALLET_READ_COMPACT_BLOCK_AT_V2)?;
         let request = request.into_inner();
-        compact_block_response(
-            &self.query_api,
-            BlockHeight::new(request.height),
-            chain_epoch_id_from_request(request.at_epoch_id),
+        let at_epoch_id = chain_epoch_id_from_request(request.at_epoch_id);
+        unary_response(
+            self.query_api
+                .compact_block_at(BlockHeight::new(request.height), at_epoch_id)
+                .await
+                .map(|compact_block| build_compact_block_response(&compact_block)),
         )
-        .await
-        .map(Response::new)
-        .map_err(|error| status_from_query_error(&error))
     }
 
     async fn full_block(
@@ -518,14 +506,13 @@ where
     ) -> Result<Response<wallet::FullBlockResponse>, Status> {
         self.require_endpoint_capability(capabilities::WALLET_READ_FULL_BLOCK_AT_V1)?;
         let request = request.into_inner();
-        full_block_response(
-            &self.query_api,
-            BlockHeight::new(request.height),
-            chain_epoch_id_from_request(request.at_epoch_id),
+        let at_epoch_id = chain_epoch_id_from_request(request.at_epoch_id);
+        unary_response(
+            self.query_api
+                .full_block_at(BlockHeight::new(request.height), at_epoch_id)
+                .await
+                .map(build_full_block_response),
         )
-        .await
-        .map(Response::new)
-        .map_err(|error| status_from_query_error(&error))
     }
 
     async fn block_id_by_selector(
@@ -536,10 +523,12 @@ where
         let request = request.into_inner();
         let selector = block_selector_from_request(request.selector)?;
         let at_epoch = chain_epoch_id_from_request(request.at_epoch_id);
-        block_id_by_selector_response(&self.query_api, selector, at_epoch)
-            .await
-            .map(Response::new)
-            .map_err(|error| status_from_query_error(&error))
+        unary_response(
+            self.query_api
+                .block_id_by_selector(selector, at_epoch)
+                .await
+                .map(build_block_id_response),
+        )
     }
 
     async fn block_header_by_selector(
@@ -550,10 +539,12 @@ where
         let request = request.into_inner();
         let selector = block_selector_from_request(request.selector)?;
         let at_epoch = chain_epoch_id_from_request(request.at_epoch_id);
-        block_header_by_selector_response(&self.query_api, selector, at_epoch)
-            .await
-            .map(Response::new)
-            .map_err(|error| status_from_query_error(&error))
+        unary_response(
+            self.query_api
+                .block_header_by_selector(selector, at_epoch)
+                .await
+                .map(|response| build_block_header_response(&response)),
+        )
     }
 
     async fn transaction(
@@ -564,31 +555,39 @@ where
         let request = request.into_inner();
         let transaction_id = transaction_id_from_request(&request.transaction_id)?;
         let at_epoch_id = chain_epoch_id_from_request(request.at_epoch_id);
-        let canonical_lookup =
-            transaction_response(&self.query_api, transaction_id, at_epoch_id).await;
+        let canonical_lookup = self
+            .query_api
+            .transaction(transaction_id, at_epoch_id)
+            .await;
 
         let chain_epoch = match canonical_lookup {
-            Ok(TransactionStatusLookup::Located(response)) => return Ok(Response::new(*response)),
-            Ok(TransactionStatusLookup::Absent { chain_epoch }) => chain_epoch,
+            Ok(status) => {
+                let chain_epoch = status.chain_epoch;
+                // `None` is a proven canonical absence at `chain_epoch`.
+                if let Some(response) =
+                    build_transaction_status_response(status).map_err(query_status)?
+                {
+                    return Ok(Response::new(response));
+                }
+                chain_epoch
+            }
             Err(error @ QueryError::CanonicalHistoryUnavailable { .. })
                 if at_epoch_id.is_none() =>
             {
                 self.query_api
                     .verify_forwarding_node(None)
                     .await
-                    .map_err(|error| status_from_query_error(&error))?;
-                let client = self
-                    .ingest_control_client(INGEST_CONTROL_NOT_COMPOSED)
-                    .await?;
+                    .map_err(query_status)?;
+                let client = self.ingest_control_client()?;
                 return mempool_transaction_below_history_floor(
                     client,
                     transaction_id,
-                    status_from_query_error(&error),
+                    query_status(error),
                 )
                 .await
                 .map(Response::new);
             }
-            Err(error) => return Err(status_from_query_error(&error)),
+            Err(error) => return Err(query_status(error)),
         };
         if at_epoch_id.is_some() {
             // A pinned lookup is a canonical read; it never consults the
@@ -600,10 +599,8 @@ where
         self.query_api
             .verify_forwarding_node(Some(chain_epoch.id))
             .await
-            .map_err(|error| status_from_query_error(&error))?;
-        let client = self
-            .ingest_control_client(INGEST_CONTROL_NOT_COMPOSED)
-            .await?;
+            .map_err(query_status)?;
+        let client = self.ingest_control_client()?;
         mempool_transaction_after_canonical_miss(client, transaction_id, chain_epoch)
             .await
             .map(Response::new)
@@ -640,7 +637,7 @@ where
             Some(
                 self.compact_block_streams
                     .try_open()
-                    .map_err(|error| status_from_query_error(&error))?,
+                    .map_err(query_status)?,
             )
         } else {
             None
@@ -656,7 +653,7 @@ where
             Some(slot) => slot.hold_during(open).await,
             None => open.await,
         }
-        .map_err(|error| status_from_query_error(&error))?;
+        .map_err(query_status)?;
         let header = stream::once(Ok(compact_blocks_in_range_header(
             compact_block_stream.chain_epoch,
         )));
@@ -675,7 +672,7 @@ where
                         )),
                     }
                 })
-                .map_err(|error| status_from_query_error(&error))
+                .map_err(query_status)
         });
 
         Ok(self.server_stream(Box::pin(header.chain(items))))
@@ -697,7 +694,7 @@ where
             .query_api
             .full_blocks_in_range(block_range, at_epoch)
             .await
-            .map_err(|error| status_from_query_error(&error))?;
+            .map_err(query_status)?;
         let chain_view = build_chain_view_message(full_block_stream.chain_epoch);
         let full_block_chunks = ReceiverStream::new(full_block_stream.blocks).map(move |block| {
             block
@@ -705,7 +702,7 @@ where
                     chain_view: Some(chain_view.clone()),
                     full_block: Some(build_full_block_message(block_blob)),
                 })
-                .map_err(|error| status_from_query_error(&error))
+                .map_err(query_status)
         });
 
         Ok(self.server_stream(Box::pin(full_block_chunks)))
@@ -717,14 +714,13 @@ where
     ) -> Result<Response<wallet::TreeStateResponse>, Status> {
         self.require_endpoint_capability(capabilities::WALLET_READ_TREE_STATE_AT_HEIGHT_V2)?;
         let request = request.into_inner();
-        tree_state_at_response(
-            &self.query_api,
-            BlockHeight::new(request.height),
-            chain_epoch_id_from_request(request.at_epoch_id),
+        let at_epoch_id = chain_epoch_id_from_request(request.at_epoch_id);
+        unary_response(
+            self.query_api
+                .tree_state_at(BlockHeight::new(request.height), at_epoch_id)
+                .await
+                .and_then(|tree_state| build_tree_state_response(&tree_state)),
         )
-        .await
-        .map(Response::new)
-        .map_err(|error| status_from_query_error(&error))
     }
 
     async fn latest_tree_state_checkpoint(
@@ -734,13 +730,13 @@ where
         self.require_endpoint_capability(
             capabilities::WALLET_READ_LATEST_TREE_STATE_CHECKPOINT_V2,
         )?;
-        latest_tree_state_checkpoint_response(
-            &self.query_api,
-            chain_epoch_id_from_request(request.into_inner().at_epoch_id),
+        let at_epoch_id = chain_epoch_id_from_request(request.into_inner().at_epoch_id);
+        unary_response(
+            self.query_api
+                .latest_tree_state_checkpoint(at_epoch_id)
+                .await
+                .and_then(|tree_state| build_tree_state_response(&tree_state)),
         )
-        .await
-        .map(Response::new)
-        .map_err(|error| status_from_query_error(&error))
     }
 
     async fn subtree_roots(
@@ -762,10 +758,12 @@ where
         );
         let at_epoch = chain_epoch_id_from_request(request.at_epoch_id);
 
-        subtree_roots_response(&self.query_api, subtree_root_range, at_epoch)
-            .await
-            .map(Response::new)
-            .map_err(|error| status_from_query_error(&error))
+        unary_response(
+            self.query_api
+                .subtree_roots(subtree_root_range, at_epoch)
+                .await
+                .and_then(|subtree_roots| build_subtree_roots_response(&subtree_roots)),
+        )
     }
 
     async fn broadcast_transaction(
@@ -775,10 +773,12 @@ where
         self.require_endpoint_capability(capabilities::WALLET_BROADCAST_TRANSACTION_V1)?;
         let raw_transaction = RawTransactionBytes::new(request.into_inner().raw_transaction);
 
-        broadcast_transaction_response(&self.query_api, raw_transaction)
-            .await
-            .map(Response::new)
-            .map_err(|error| status_from_query_error(&error))
+        unary_response(
+            self.query_api
+                .broadcast_transaction(raw_transaction)
+                .await
+                .and_then(build_broadcast_transaction_response),
+        )
     }
 
     async fn chain_events(
@@ -792,13 +792,13 @@ where
             let start = event_stream_start_from_request(request.start)?;
             let requested_family = chain_event_stream_family_from_request(request.family)?;
             let network = self.server_info_network()?;
-            let address_filter = decode_address_filter(request.address_filter, network)
-                .map_err(|error| status_from_query_error(&error))?;
+            let address_filter =
+                decode_address_filter(request.address_filter, network).map_err(query_status)?;
             let resume = self
                 .query_api
                 .resolve_chain_events_start(start, requested_family)
                 .await
-                .map_err(|error| status_from_query_error(&error))?;
+                .map_err(query_status)?;
             let family = resume.family;
             let stream = chain_event_stream(
                 self.query_api.clone(),
@@ -827,9 +827,7 @@ where
         self.require_endpoint_capability(capabilities::WALLET_SNAPSHOT_MEMPOOL_V3)?;
         let started_at = Instant::now();
         let outcome = async {
-            let mut client = self
-                .ingest_control_client(INGEST_CONTROL_NOT_COMPOSED)
-                .await?;
+            let mut client = self.ingest_control_client()?;
             client
                 .mempool_snapshot(wallet_ingest_control_request(request.into_inner()))
                 .await
@@ -847,9 +845,7 @@ where
         self.require_endpoint_capability(capabilities::WALLET_EVENTS_MEMPOOL_V2)?;
         let started_at = Instant::now();
         let outcome: Result<Response<MempoolEventsStream>, Status> = async {
-            let mut client = self
-                .ingest_control_client(INGEST_CONTROL_NOT_COMPOSED)
-                .await?;
+            let mut client = self.ingest_control_client()?;
             // A gRPC deadline applies to the entire server stream. Bound only
             // response establishment here so a healthy long-lived event
             // stream is not cancelled after the unary request timeout.
@@ -880,10 +876,12 @@ where
         _request: Request<wallet::ChainValuePoolsAtTipRequest>,
     ) -> Result<Response<wallet::ChainValuePoolsAtTipResponse>, Status> {
         self.require_endpoint_capability(capabilities::WALLET_READ_CHAIN_VALUE_POOLS_AT_TIP_V1)?;
-        chain_value_pools_at_tip_response(&self.query_api)
-            .await
-            .map(Response::new)
-            .map_err(|error| status_from_query_error(&error))
+        unary_response(
+            self.query_api
+                .chain_value_pools_at_tip()
+                .await
+                .map(build_chain_value_pools_at_tip_response),
+        )
     }
 
     async fn transparent_address_unspent_outputs(
@@ -897,18 +895,16 @@ where
         let at_epoch_id = chain_epoch_id_from_request(request.at_epoch_id);
         let address_script_hash =
             address_lookup_to_script_hash(request.address, self.server_info_network()?)
-                .map_err(|error| status_from_query_error(&error))?;
+                .map_err(query_status)?;
         let typed_request = TransparentAddressUnspentOutputsRequest {
             address_script_hash,
             start_height: BlockHeight::new(request.start_height),
         };
-        let response = transparent_address_unspent_outputs_response(
-            &self.query_api,
-            typed_request,
-            at_epoch_id,
-        )
-        .await
-        .map_err(|error| status_from_query_error(&error))?;
+        let response = self
+            .query_api
+            .transparent_address_unspent_outputs(typed_request, at_epoch_id)
+            .await
+            .map_err(query_status)?;
         Ok(self.unspent_outputs_stream(response))
     }
 
@@ -926,7 +922,7 @@ where
             .query_api
             .transparent_address_tx_ids_in_range(typed_request, None)
             .await
-            .map_err(|error| status_from_query_error(&error))?;
+            .map_err(query_status)?;
         let header = Ok(build_transparent_address_tx_ids_header(
             response.chain_epoch,
         ));
@@ -964,14 +960,15 @@ where
             .map(|outpoint| outpoint_from_message("outpoints.transaction_id", outpoint))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
-        transparent_outpoint_spend_status_response(
-            &self.query_api,
-            outpoints,
-            chain_epoch_id_from_request(request.at_epoch_id),
+        let at_epoch_id = chain_epoch_id_from_request(request.at_epoch_id);
+        unary_response(
+            self.query_api
+                .transparent_outpoint_spend_status(outpoints.clone(), at_epoch_id)
+                .await
+                .map(|response| {
+                    build_transparent_outpoint_spend_status_response(&outpoints, response)
+                }),
         )
-        .await
-        .map(Response::new)
-        .map_err(|error| status_from_query_error(&error))
     }
 
     async fn server_info(
@@ -1003,11 +1000,29 @@ where
         _request: Request<wallet::NetworkUpgradeActivationsRequest>,
     ) -> Result<Response<wallet::NetworkUpgradeActivationsResponse>, Status> {
         self.require_endpoint_capability(capabilities::WALLET_READ_NETWORK_UPGRADE_ACTIVATIONS_V1)?;
-        network_upgrade_activations_response(&self.query_api)
-            .await
-            .map(Response::new)
-            .map_err(|error| status_from_query_error(&error))
+        unary_response(
+            self.query_api
+                .network_upgrade_activations()
+                .await
+                .map(|activations| build_network_upgrade_activations_response(&activations)),
+        )
     }
+}
+
+/// Maps a query error to its canonical gRPC status.
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "Taking the error by value lets callers write `.map_err(query_status)`."
+)]
+fn query_status(error: QueryError) -> Status {
+    status_from_query_error(&error)
+}
+
+/// Wraps an encoded query answer as a unary gRPC response.
+fn unary_response<Message>(
+    outcome: Result<Message, QueryError>,
+) -> Result<Response<Message>, Status> {
+    outcome.map(Response::new).map_err(query_status)
 }
 
 fn decode_compact_pools(pools: Vec<i32>) -> Result<Vec<CompactPool>, Status> {
@@ -1042,8 +1057,8 @@ fn transparent_address_tx_ids_in_range_request_from_message(
     request: wallet::TransparentAddressTxIdsInRangeRequest,
     network: Network,
 ) -> Result<TransparentAddressTxIdsInRangeRequest, Status> {
-    let address_script_hash = address_lookup_to_script_hash(request.address, network)
-        .map_err(|error| status_from_query_error(&error))?;
+    let address_script_hash =
+        address_lookup_to_script_hash(request.address, network).map_err(query_status)?;
     let max_entries =
         max_entries_from_u32(request.max_entries, DEFAULT_MAX_TRANSPARENT_HISTORY_ENTRIES);
     let from_cursor = if request.from_cursor.is_empty() {
@@ -1088,16 +1103,13 @@ impl<QueryApi> WalletQueryGrpcAdapter<QueryApi> {
     }
 
     /// Returns the client owned by the already-composed query.
-    async fn ingest_control_client(
-        &self,
-        unconfigured_message: &'static str,
-    ) -> Result<AuthenticatedIngestControlClient, Status>
+    fn ingest_control_client(&self) -> Result<AuthenticatedIngestControlClient, Status>
     where
-        QueryApi: IngestControlClientAccess + Sync,
+        QueryApi: IngestControlClientAccess,
     {
-        IngestControlClientAccess::ingest_control_client(&self.query_api)
-            .await?
-            .ok_or_else(|| Status::unavailable(unconfigured_message))
+        self.query_api.ingest_control_client().ok_or_else(|| {
+            Status::unavailable("query composition does not include admitted ingest control")
+        })
     }
 }
 

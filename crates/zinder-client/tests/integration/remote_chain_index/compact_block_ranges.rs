@@ -26,8 +26,8 @@ use tonic::{
 };
 use zinder_client::{
     BOUNDED_RANGE_MAX_BLOCKS, BlockHeight, BlockHeightRange, ChainEpochId, ChainIndex,
-    CompactBlockSyncCheckpoint, CompactRangeQuery, EndpointBackedIndex, IndexerError, Network,
-    RemoteChainIndex, RemoteOpenOptions, SyncedCompactBlock,
+    CompactBlockSyncCheckpoint, CompactRangeQuery, IndexerError, Network, RemoteChainIndex,
+    RemoteOpenOptions, SyncedCompactBlock,
 };
 use zinder_proto::{
     capabilities::{

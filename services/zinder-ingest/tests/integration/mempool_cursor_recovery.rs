@@ -11,7 +11,7 @@ use zebra_chain::{
     serialization::{ZcashDeserializeInto as _, ZcashSerialize as _},
 };
 use zinder_client::{
-    EndpointBackedIndex, ErrorReason, EventStreamStart, MempoolEventCursor, MempoolSnapshotCursor,
+    ChainIndex, ErrorReason, EventStreamStart, MempoolEventCursor, MempoolSnapshotCursor,
     MempoolSnapshotRequest, RemoteChainIndex, RemoteOpenOptions, RetryPolicy,
 };
 use zinder_core::{

@@ -34,7 +34,7 @@ remote = [
     "dep:tonic-types",
     "dep:tower",
     "dep:tracing",
-    "dep:zinder-proto",
+    "zinder-proto/grpc",
 ]
 
 [dependencies]
@@ -56,7 +56,7 @@ tonic-types = { workspace = true, optional = true }
 tower = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
 zinder-core = { version = "0.32.0", path = "../zinder-core", default-features = false }
-zinder-proto = { workspace = true, optional = true }
+zinder-proto = { version = "0.32.0", path = "../zinder-proto", default-features = false }
 
 [dev-dependencies]
 eyre.workspace = true

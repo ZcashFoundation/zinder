@@ -1,7 +1,7 @@
-//! Rustdoc-coverage contract test for the public client traits.
+//! Rustdoc-coverage contract test for the public client trait.
 //!
-//! Every public method declared on `pub trait ChainIndex` and
-//! `pub trait EndpointBackedIndex` must carry a `# Examples` rustdoc section.
+//! Every public method declared on `pub trait ChainIndex` must carry a
+//! `# Examples` rustdoc section.
 //! The block is what wallet integrators read first when they open the trait
 //! surface in `cargo doc`; missing one is a documentation-contract violation.
 //! This test parses `crates/zinder-client/src/chain_index.rs` and asserts each
@@ -13,17 +13,11 @@ use std::fs;
 use eyre::{Result, eyre};
 
 const CHAIN_INDEX_DECLARATION: &str = "pub trait ChainIndex";
-const ENDPOINT_BACKED_DECLARATION: &str = "pub trait EndpointBackedIndex";
 const EXAMPLES_MARKER: &str = "/// # Examples";
 
 #[test]
 fn every_public_chain_index_method_has_an_examples_block() -> Result<()> {
     assert_trait_methods_have_examples(CHAIN_INDEX_DECLARATION)
-}
-
-#[test]
-fn every_public_endpoint_backed_method_has_an_examples_block() -> Result<()> {
-    assert_trait_methods_have_examples(ENDPOINT_BACKED_DECLARATION)
 }
 
 fn assert_trait_methods_have_examples(trait_declaration: &str) -> Result<()> {
@@ -182,14 +176,8 @@ fn extract_chain_index_body_matches_known_method_set() -> Result<()> {
         "transaction_by_id",
         "transparent_address_unspent_outputs",
         "transparent_address_tx_ids_in_range",
-    ];
-    assert_trait_includes_methods(CHAIN_INDEX_DECLARATION, &must_include)
-}
-
-#[test]
-fn extract_endpoint_backed_body_matches_known_method_set() -> Result<()> {
-    let must_include = [
         "server_info",
+        "standard_fee",
         "chain_value_pools_at_tip",
         "broadcast_transaction",
         "chain_events",
@@ -199,7 +187,7 @@ fn extract_endpoint_backed_body_matches_known_method_set() -> Result<()> {
         "mempool_events",
         "is_in_mempool",
     ];
-    assert_trait_includes_methods(ENDPOINT_BACKED_DECLARATION, &must_include)
+    assert_trait_includes_methods(CHAIN_INDEX_DECLARATION, &must_include)
 }
 
 fn assert_trait_includes_methods(trait_declaration: &str, must_include: &[&str]) -> Result<()> {

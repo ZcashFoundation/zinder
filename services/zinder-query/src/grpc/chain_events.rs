@@ -26,7 +26,7 @@ use zinder_store::{ChainEventStreamResume, run_event_stream};
 
 use crate::{
     QueryError, TransparentAddressTxIdsInRangeRequest, WalletQueryApi,
-    grpc::native::{address_lookup_to_script_hash, chain_events_response},
+    grpc::encode::{address_lookup_to_script_hash, build_chain_events_response},
 };
 
 /// Maximum addresses a single `chain_events.address_filter` may carry.
@@ -90,8 +90,10 @@ where
                 if let Some(status) = writer_halt {
                     return Err(status);
                 }
-                chain_events_response(&reader, cursor, resume.family)
+                reader
+                    .chain_events(cursor, resume.family)
                     .await
+                    .and_then(|chain_events| build_chain_events_response(&chain_events))
                     .map_err(|error| crate::grpc::status_from_query_error(&error))
             }
         },

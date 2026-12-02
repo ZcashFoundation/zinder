@@ -49,7 +49,7 @@ For example, `wallet.read.compact_block_range_v2` gates
 | Client | Where to read the list |
 | --- | --- |
 | Native wallet client | `WalletQuery.ServerInfo`, in `info.common.capabilities` |
-| Rust SDK (`zinder-client`) | `EndpointBackedIndex::server_info()`, in `ServerInfo.capabilities` |
+| Rust SDK (`zinder-client`) | `ChainIndex::server_info()`, in `ServerInfo.capabilities` |
 | Explorer client | `ExplorerQuery.ServerInfo`, in `info.common.capabilities` |
 | Operator or dashboard | The `capabilities` field of `/healthz` on the operational endpoint. The Explorer and `zinder-query` report their startup snapshot here; use `ServerInfo` for current capabilities |
 | Lightwalletd client | None. `CompactTxStreamer` has no capability strings; see [Lightwalletd compatibility](lightwalletd-compatibility.md). |
@@ -66,7 +66,7 @@ the client does not know arrives as `Capability::Unknown`, so a newer server
 does not break an older client:
 
 ```rust
-use zinder_client::{Capability, CapabilityDescriptor, EndpointBackedIndex};
+use zinder_client::{Capability, CapabilityDescriptor, ChainIndex};
 
 let info = index.server_info().await?;
 if info.supports(Capability::Broadcast) {

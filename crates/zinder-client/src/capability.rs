@@ -122,6 +122,7 @@ impl Capability {
         }
     }
 
+    #[cfg(feature = "remote")]
     pub(crate) fn from_wire_name(capability: String) -> Self {
         match capability.as_str() {
             WALLET_BROADCAST_TRANSACTION_V1 => Self::Broadcast,

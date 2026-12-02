@@ -10,8 +10,7 @@ use std::{num::NonZeroU32, sync::Arc};
 use tokio_stream::StreamExt as _;
 use zinder_client::{
     BlockHeight, BlockHeightRange, Capability, CapabilityDescriptor, ChainIndex,
-    EndpointBackedIndex, OwnedChainSnapshot, RemoteChainIndex, ShieldedProtocol, SubtreeRootIndex,
-    SubtreeRootRange,
+    OwnedChainSnapshot, RemoteChainIndex, ShieldedProtocol, SubtreeRootIndex, SubtreeRootRange,
 };
 use zinder_store::RawBlobRetention;
 
@@ -27,14 +26,11 @@ fn bounded_scan_surface_compiles_for_the_p1_zallet_tracer() {
         let _ = T::full_blocks_in_range;
         let _ = T::tree_state_at;
         let _ = T::subtree_roots_in_range;
-    }
-    fn assert_endpoint_compiles<T: EndpointBackedIndex>() {
         let _ = T::server_info;
     }
     fn assert_storable_chain_view<View: Clone + Send + Sync + 'static>() {}
 
     assert_base_compiles::<RemoteChainIndex>();
-    assert_endpoint_compiles::<RemoteChainIndex>();
 
     assert_storable_chain_view::<OwnedChainSnapshot<RemoteChainIndex>>();
     assert_storable_chain_view::<OwnedChainSnapshot<dyn ChainIndex>>();

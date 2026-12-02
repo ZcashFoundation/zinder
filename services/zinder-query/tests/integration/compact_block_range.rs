@@ -8,19 +8,19 @@ use std::sync::Arc;
 
 use eyre::eyre;
 use prost::Message;
+use tonic::Request;
 use zinder_core::wire::{encode_rpc_block_hash_hex, encode_zinder_native_chain_name};
 use zinder_core::{
     BlockHash, BlockHeight, BlockHeightRange, BlockId, ChainEpochId, CommitmentTreeFrontiers,
     CompactBlockArtifact, CompactChainMetadata, MAX_SUBTREE_ROOTS_PER_REQUEST, Network,
     SUBTREE_LEAF_COUNT, ShieldedProtocol, SubtreeRootHash, SubtreeRootIndex, SubtreeRootRange,
 };
-use zinder_proto::v1::wallet;
+use zinder_proto::v1::wallet::{self, wallet_query_server::WalletQuery as _};
 use zinder_query::{
     ArtifactKey, DEFAULT_MAX_COMPACT_BLOCK_RANGE, QueryError, RocksDbCanonicalReader,
-    RocksDbWalletReader, WalletQueryApi, WalletServingPairSlot, WalletServingQuery,
-    WalletServingReadPair, compact_blocks_in_range_header, compact_blocks_in_range_item,
-    latest_tree_state_checkpoint_response, subtree_roots_response, tree_state_at_response,
-    visible_tip_block_response,
+    RocksDbWalletReader, WalletEndpointMetadata, WalletQueryApi, WalletQueryGrpcAdapter,
+    WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
+    compact_blocks_in_range_header, compact_blocks_in_range_item,
 };
 use zinder_store::{ArtifactFamily, CanonicalBuildSubtreeRoot, RawBlobRetention};
 use zinder_testkit::{
@@ -173,7 +173,6 @@ async fn native_compact_range_preserves_stream_items_and_message_size_limit() ->
     use tokio_stream::wrappers::TcpListenerStream;
     use tonic::{Code, transport::Server};
     use wallet::{wallet_query_client::WalletQueryClient, wallet_query_server::WalletQueryServer};
-    use zinder_query::{WalletEndpointMetadata, WalletQueryGrpcAdapter};
 
     let chain = native_range_fixture()?;
     let fixture = WalletServingStoreFixture::from_chain_after_live_append(
@@ -375,7 +374,12 @@ async fn visible_tip_block_response_uses_native_wallet_proto_shape() -> eyre::Re
     let (wallet_query, _store_fixture) = serving_query_over(&chain)?;
     let chain_epoch = wallet_query.visible_tip_block(None).await?.chain_epoch;
 
-    let response = visible_tip_block_response(&wallet_query, None).await?;
+    let response = native_adapter(wallet_query)
+        .visible_tip_block(Request::new(wallet::VisibleTipBlockRequest {
+            at_epoch_id: None,
+        }))
+        .await?
+        .into_inner();
     let encoded_response = response.encode_to_vec();
     let decoded_response = wallet::VisibleTipBlockResponse::decode(encoded_response.as_slice())?;
     let response_chain_epoch = decoded_response
@@ -411,7 +415,13 @@ async fn tree_state_checkpoint_response_uses_native_wallet_proto_shape() -> eyre
     let (wallet_query, _store_fixture) = serving_query_over(&chain)?;
     let chain_epoch = wallet_query.visible_tip_block(None).await?.chain_epoch;
 
-    let response = tree_state_at_response(&wallet_query, BlockHeight::new(1), None).await?;
+    let response = native_adapter(wallet_query)
+        .tree_state_at_height(Request::new(wallet::TreeStateAtHeightRequest {
+            height: 1,
+            at_epoch_id: None,
+        }))
+        .await?
+        .into_inner();
     let encoded_response = response.encode_to_vec();
     let decoded_response = wallet::TreeStateResponse::decode(encoded_response.as_slice())?;
     let response_chain_epoch = decoded_response
@@ -442,7 +452,12 @@ async fn latest_tree_state_checkpoint_response_uses_tip_tree_state() -> eyre::Re
         .block_at(BlockHeight::new(2))
         .ok_or_else(|| eyre!("fixture must contain height 2"))?;
 
-    let response = latest_tree_state_checkpoint_response(&wallet_query, None).await?;
+    let response = native_adapter(wallet_query)
+        .latest_tree_state_checkpoint(Request::new(wallet::LatestTreeStateCheckpointRequest {
+            at_epoch_id: None,
+        }))
+        .await?
+        .into_inner();
     let encoded_response = response.encode_to_vec();
     let decoded_response = wallet::TreeStateResponse::decode(encoded_response.as_slice())?;
 
@@ -506,17 +521,10 @@ async fn subtree_roots_response_returns_valid_empty_range() -> eyre::Result<()> 
     let chain = ChainFixture::new(Network::ZcashRegtest).extend_blocks(1);
     let (wallet_query, _store_fixture) = serving_query_over(&chain)?;
 
-    let response = subtree_roots_response(
-        &wallet_query,
-        SubtreeRootRange::new(
-            ShieldedProtocol::Sapling,
-            SubtreeRootIndex::new(0),
-            NonZeroU32::new(MAX_SUBTREE_ROOTS_PER_REQUEST)
-                .ok_or_else(|| eyre!("invalid max entries"))?,
-        ),
-        None,
-    )
-    .await?;
+    let response = native_adapter(wallet_query)
+        .subtree_roots(sapling_subtree_roots_request(MAX_SUBTREE_ROOTS_PER_REQUEST))
+        .await?
+        .into_inner();
     let encoded_response = response.encode_to_vec();
     let decoded_response = wallet::SubtreeRootsResponse::decode(encoded_response.as_slice())?;
 
@@ -549,16 +557,10 @@ async fn subtree_roots_response_uses_native_wallet_proto_shape() -> eyre::Result
     let (wallet_query, _store_fixture) = serving_query_from(writer.into_serving_store_fixture()?)?;
     let chain_epoch = wallet_query.visible_tip_block(None).await?.chain_epoch;
 
-    let response = subtree_roots_response(
-        &wallet_query,
-        SubtreeRootRange::new(
-            ShieldedProtocol::Sapling,
-            SubtreeRootIndex::new(0),
-            NonZeroU32::new(1).ok_or_else(|| eyre!("invalid max entries"))?,
-        ),
-        None,
-    )
-    .await?;
+    let response = native_adapter(wallet_query)
+        .subtree_roots(sapling_subtree_roots_request(1))
+        .await?
+        .into_inner();
     let encoded_response = response.encode_to_vec();
     let decoded_response = wallet::SubtreeRootsResponse::decode(encoded_response.as_slice())?;
     let response_chain_epoch = decoded_response
@@ -616,16 +618,16 @@ async fn subtree_roots_response_reports_unavailable_when_completed_root_is_missi
         1
     );
 
-    let error = match subtree_roots_response(
-        &wallet_query,
-        SubtreeRootRange::new(
-            ShieldedProtocol::Sapling,
-            SubtreeRootIndex::new(0),
-            NonZeroU32::new(1).ok_or_else(|| eyre!("invalid max entries"))?,
-        ),
-        None,
-    )
-    .await
+    let error = match wallet_query
+        .subtree_roots(
+            SubtreeRootRange::new(
+                ShieldedProtocol::Sapling,
+                SubtreeRootIndex::new(0),
+                NonZeroU32::new(1).ok_or_else(|| eyre!("invalid max entries"))?,
+            ),
+            None,
+        )
+        .await
     {
         Ok(response) => return Err(eyre!("expected unavailable roots, got {response:?}")),
         Err(error) => error,
@@ -646,6 +648,22 @@ async fn subtree_roots_response_reports_unavailable_when_completed_root_is_missi
     );
 
     Ok(())
+}
+
+fn native_adapter<Query>(query: Query) -> WalletQueryGrpcAdapter<Query>
+where
+    Query: WalletQueryApi,
+{
+    WalletQueryGrpcAdapter::new(query, WalletEndpointMetadata::default())
+}
+
+fn sapling_subtree_roots_request(max_entries: u32) -> Request<wallet::SubtreeRootsRequest> {
+    Request::new(wallet::SubtreeRootsRequest {
+        shielded_protocol: wallet::ShieldedProtocol::Sapling as i32,
+        start_index: 0,
+        max_entries,
+        at_epoch_id: None,
+    })
 }
 
 /// Builds a chain whose first block completes the first Sapling subtree and

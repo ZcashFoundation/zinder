@@ -2,8 +2,7 @@
 
 `zinder-client` is the remote-first typed Rust SDK for Zinder wallet-query
 consumers. It keeps generated protobuf messages and transport status values
-behind `ChainIndex`, `ChainSnapshot`, `EndpointBackedIndex`, `ServerInfo`, and
-`IndexerError`.
+behind `ChainIndex`, `ChainSnapshot`, `ServerInfo`, and `IndexerError`.
 
 The [quickstart](https://github.com/ZcashFoundation/zinder/blob/main/docs/reference/integration-surfaces.md#quickstart)
 builds a complete program with this crate: the `Cargo.toml` dependencies, a
@@ -129,19 +128,17 @@ A descending or pool-filtered block scan needs a server that advertises
 client fails the call with `IndexerError::FailedPrecondition` before it opens
 the scan.
 
-Methods on `ChainIndex` are canonical or wallet-projection reads. Methods on
-`EndpointBackedIndex`, including broadcast, chain events, live mempool reads,
-the standard fee, and server metadata, require a reachable endpoint. With
-`RemoteChainIndex`, both kinds of call go to the endpoint.
+`ChainIndex` carries both canonical and wallet-projection reads and the calls
+that need a live endpoint collaborator: broadcast, chain events, live mempool
+reads, the standard fee, and server metadata. With `RemoteChainIndex`, every
+call goes to the endpoint.
 
 `Capability` and `CapabilityDescriptor::supports` provide exact-match feature
 discovery before optional operations are called. `ServerInfo` implements the
 trait, so import `CapabilityDescriptor` to call `supports` on it:
 
 ```no_run
-use zinder_client::{
-    Capability, CapabilityDescriptor, EndpointBackedIndex, IndexerError, RemoteChainIndex,
-};
+use zinder_client::{Capability, CapabilityDescriptor, ChainIndex, IndexerError, RemoteChainIndex};
 
 async fn can_scan_descending(index: &RemoteChainIndex) -> Result<bool, IndexerError> {
     let server_info = index.server_info().await?;

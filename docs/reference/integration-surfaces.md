@@ -219,7 +219,7 @@ Then:
 
 ## Rust applications
 
-`zinder-client` is the typed Rust SDK. It hides generated protobuf types and `tonic::Status` behind `ChainIndex`, `EndpointBackedIndex`, `ServerInfo`, and `IndexerError`. Releases publish `zinder-core`, `zinder-proto`, and `zinder-client` to crates.io at the product version.
+`zinder-client` is the typed Rust SDK. It hides generated protobuf types and `tonic::Status` behind `ChainIndex`, `ServerInfo`, and `IndexerError`. Releases publish `zinder-core`, `zinder-proto`, and `zinder-client` to crates.io at the product version.
 
 Before a wallet read that requires an advertised extension, the SDK allows up to 10 seconds for capability discovery. A timeout returns `IndexerError::ServiceUnavailable`.
 
@@ -244,9 +244,7 @@ This quickstart builds a small program that connects to a native endpoint, confi
    use std::env;
    use std::error::Error;
 
-   use zinder_client::{
-       ChainIndex, EndpointBackedIndex, Network, RemoteChainIndex, RemoteOpenOptions,
-   };
+   use zinder_client::{ChainIndex, Network, RemoteChainIndex, RemoteOpenOptions};
 
    #[tokio::main]
    async fn main() -> Result<(), Box<dyn Error>> {
@@ -353,7 +351,7 @@ builds for `wasm32-unknown-unknown` and leaves transport to the caller.
 
 ### Beyond the quickstart
 
-- `ChainIndex` holds stored reads. `snapshot()` issues a `VisibleTipBlock` RPC to capture one chain epoch and pins every later read through the snapshot to it (`OwnedChainSnapshot` wraps an `Arc` for a cloneable, `'static` view).
+- `ChainIndex` holds every read and live endpoint call. `snapshot()` issues a `VisibleTipBlock` RPC to capture one chain epoch and returns a `ChainSnapshot<&I>` that pins every later read through it to that epoch. `OwnedChainSnapshot` is the same snapshot over an `Arc`, for a cloneable, `'static` view.
 - `compact_blocks_in_range` accepts any range inside retained history.
   - With `wallet.read.wide_compact_block_range_v1`, the server streams the range in one call and reads settled blocks from later epochs. A long first sync can then outlive the window a pinned epoch stays readable, which is 60 seconds by default and at most 300 ([`query.epoch_pin_retention_seconds`](configuration.md#environment-variables)).
   - Without that capability, a request wider than 1,000 blocks fails closed with `IndexerError::FailedPrecondition`.
@@ -367,7 +365,7 @@ builds for `wasm32-unknown-unknown` and leaves transport to the caller.
   - `transparent_outpoint_spend_status` takes any number of outpoints and sends them in requests of at most 1,024, all pinned to the first response's epoch.
 - `ServerInfo::compact_block_range_limit()` returns `BOUNDED_RANGE_MAX_BLOCKS` for bounded endpoints and `None` for wide ranges within retained history and through the visible tip.
 - Check a capability with `ServerInfo::supports`, a `CapabilityDescriptor` trait method, so import the trait first.
-- `EndpointBackedIndex` holds calls that need a live endpoint: `server_info`, `standard_fee`, broadcast, chain events, and mempool reads. Bound a generic handle as `T: ChainIndex + EndpointBackedIndex` when you need both.
+- `server_info`, `standard_fee`, broadcast, chain events, and mempool reads need a live endpoint and are not pinned to a snapshot. Call them on the `ChainIndex` handle.
 - Use the [retry policy](error-vocabulary.md#retry-dispositions) on an `IndexerError` to decide how to recover.
 - The client checks the server's streams. A stream that breaks its contract, such as a repeated event cursor or a missing range header, fails with `IndexerError::MalformedResponse`. Reconnect from the last accepted cursor.
 
@@ -392,7 +390,7 @@ fn next_step(error: &IndexerError) -> &'static str {
 To follow the chain, open a `ChainEvents` stream, store the cursor from each event, and resume from it after a disconnect. [Chain events](../architecture/chain-events.md#resume-with-a-cursor) describes the contract. Save the cursor bytes with the state the event updated, and pass them back when you reconnect:
 
 ```rust
-use zinder_client::{ChainEventCursor, EndpointBackedIndex, EventStreamStart};
+use zinder_client::{ChainEventCursor, ChainIndex, EventStreamStart};
 
 // While applying an event, save its cursor with your state:
 let saved: Vec<u8> = event.cursor.as_bytes().to_vec();

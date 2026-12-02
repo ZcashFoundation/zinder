@@ -9,7 +9,6 @@
 //! it for service-to-service calls, which go through each service's own
 //! authenticated channel setup instead.
 
-#[cfg(feature = "remote")]
 mod capability;
 mod chain_index;
 #[cfg(feature = "remote")]
@@ -22,24 +21,18 @@ mod proxy;
 mod remote;
 #[cfg(feature = "remote")]
 mod retry;
-#[cfg(feature = "remote")]
 mod server_info;
 #[cfg(feature = "remote")]
 mod tls;
 
-#[cfg(feature = "remote")]
 pub use capability::{Capability, CapabilityDescriptor};
-
-#[cfg(feature = "remote")]
 pub use chain_index::{
     ChainEpochCommitted, ChainEvent, ChainEventCursor, ChainEventEnvelope, ChainEventStream,
-    ChainEventStreamFamily, ChainRangeReverted, EndpointBackedIndex, EventStreamStart,
-    MempoolEvent, MempoolEventCursor, MempoolEventEnvelope, MempoolEventStream,
-    MempoolSnapshotCursor, MempoolSnapshotRequest, MempoolSnapshotView,
-};
-pub use chain_index::{
-    ChainIndex, ChainSnapshot, CompactBlockSyncCheckpoint, CompactRangeQuery, IndexStream,
-    OwnedChainSnapshot, TransparentAddressTransactionChunk, TransparentAddressTxIdsQuery,
+    ChainEventStreamFamily, ChainIndex, ChainRangeReverted, ChainSnapshot,
+    CompactBlockSyncCheckpoint, CompactRangeQuery, EventStreamStart, IndexStream, MempoolEvent,
+    MempoolEventCursor, MempoolEventEnvelope, MempoolEventStream, MempoolSnapshotCursor,
+    MempoolSnapshotRequest, MempoolSnapshotView, OwnedChainSnapshot,
+    TransparentAddressTransactionChunk, TransparentAddressTxIdsQuery,
     TransparentAddressTxIdsStream, TransparentAddressUnspentOutputsQuery,
     TransparentAddressUnspentOutputsStream, TransparentHistoryCursor,
     TransparentOutpointSpendStatuses, TransparentUnspentOutputChunk,
@@ -52,7 +45,6 @@ pub use error_reason::ErrorReason;
 pub use remote::{
     MIN_SUPPORTED_CONTRACT_REVISION, RemoteChainIndex, RemoteClientOptions, RemoteOpenOptions,
 };
-#[cfg(feature = "remote")]
 pub use server_info::{NodeServerInfo, ServerInfo};
 pub use zinder_core::{
     ArtifactSchemaVersion, BlockBlobArtifact, BlockHash, BlockHeader, BlockHeight,
@@ -80,5 +72,4 @@ pub use zinder_core::{
 #[doc = include_str!("../README.md")]
 mod server_side_wallet_recipe {}
 
-#[cfg(feature = "remote")]
 pub use zinder_proto::BOUNDED_RANGE_MAX_BLOCKS;
