@@ -12,7 +12,10 @@
 
 use std::{
     cell::RefCell,
+    collections::BTreeSet,
+    env,
     net::SocketAddr,
+    process::Stdio,
     sync::Arc,
     task::{Context, Poll},
 };
@@ -23,7 +26,7 @@ use hyper_util::rt::TokioIo;
 use metrics::LocalRecorderGuard;
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle, PrometheusRecorder};
 use parking_lot::Mutex;
-use tokio::{io::AsyncWriteExt as _, net::TcpStream, runtime::Runtime};
+use tokio::{io::AsyncWriteExt as _, net::TcpStream, process::Command, runtime::Runtime};
 use tonic::{
     body::Body,
     transport::{Channel, Endpoint},
@@ -40,6 +43,18 @@ pub const PROXY_PREFACE_CLIENT: &str = "203.0.113.7:41234";
 
 /// The client address a trusted proxy's header names in these checks.
 pub const PROXY_HEADER_CLIENT: &str = "198.51.100.13:4567";
+
+/// Marks a test process that [`run_with_trace_export`] started.
+const TRACE_EXPORT_CHILD_ENV: &str = "ZINDER_TEST_TRACE_EXPORT_CHILD";
+
+/// The collector the child process names. Configuring any collector turns on
+/// trace export, and the child exports nothing, because its listener's spans
+/// reach only the capture.
+const UNREACHABLE_OTLP_ENDPOINT: &str = "http://127.0.0.1:9";
+
+/// The span a public listener opens for each wallet RPC while trace export is
+/// on.
+const WALLET_REQUEST_SPAN: &str = "wallet.request";
 
 thread_local! {
     static SERVER_THREAD_CAPTURE: RefCell<Option<(DefaultGuard, LocalRecorderGuard<'static>)>> =
@@ -190,6 +205,30 @@ impl CapturingServerRuntime {
         Ok(())
     }
 
+    /// Fails unless the listener opened a `wallet.request` span for each of
+    /// `methods`, so the field checks cover those spans and not only others.
+    ///
+    /// # Errors
+    ///
+    /// Names the methods that have no `wallet.request` span.
+    pub fn check_wallet_request_spans(&self, methods: &[&str]) -> Result<()> {
+        let spans = self.log.spans();
+        let traced: BTreeSet<&str> = spans
+            .iter()
+            .filter(|span| span.name == WALLET_REQUEST_SPAN)
+            .filter_map(|span| span.field("rpc.method"))
+            .collect();
+        let missing: Vec<&str> = methods
+            .iter()
+            .copied()
+            .filter(|method| !traced.contains(method))
+            .collect();
+        if !missing.is_empty() {
+            bail!("no {WALLET_REQUEST_SPAN} span for {missing:?}; traced {traced:?}");
+        }
+        Ok(())
+    }
+
     /// Every captured event and span at `minimum` or above, as a description
     /// and each value recorded on its fields. A span field contributes every
     /// value it held, not only the last one.
@@ -240,7 +279,61 @@ impl Drop for CapturingServerRuntime {
     }
 }
 
-/// The label values of one Prometheus sample line.
+/// Whether this process is the child that [`run_with_trace_export`] started,
+/// which runs the test body itself.
+#[must_use]
+pub fn is_trace_export_child() -> bool {
+    env::var_os(TRACE_EXPORT_CHILD_ENV).is_some()
+}
+
+/// Runs the calling test again, alone, in a child process of this test
+/// binary, with a collector configured so that the production tracing setup
+/// turns on trace export, and with it the `wallet.request` span.
+///
+/// Trace export is a process-wide switch, so the child keeps it away from
+/// every other test in the binary. `module_path` is the caller's
+/// `module_path!()` and `test` its function name. The child must call
+/// [`is_trace_export_child`], install the tracing subscriber, and run the
+/// checks.
+///
+/// # Errors
+///
+/// Returns the child's output when it fails or when it ran no test.
+pub async fn run_with_trace_export(module_path: &str, test: &str) -> Result<()> {
+    let name = match module_path.split_once("::") {
+        Some((_crate, module)) => format!("{module}::{test}"),
+        None => test.to_owned(),
+    };
+    let output = Command::new(env::current_exe()?)
+        .args(["--exact", name.as_str(), "--nocapture"])
+        .env(TRACE_EXPORT_CHILD_ENV, "1")
+        .env(
+            "ZINDER_OBSERVABILITY__OTLP_ENDPOINT",
+            UNREACHABLE_OTLP_ENDPOINT,
+        )
+        .env_remove("ZINDER_OBSERVABILITY__SAMPLING_RATE")
+        .stdin(Stdio::null())
+        .output()
+        .await?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if !output.status.success() || !stdout.contains("test result: ok. 1 passed") {
+        bail!(
+            "{name} with trace export on failed ({}):\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(())
+}
+
+/// The labels the Prometheus exporter adds itself, `quantile` and `le`.
+///
+/// The exporter fixes their values, so they cannot carry a request
+/// parameter, and `quantile="0"` would otherwise match a requested height of
+/// 0.
+const EXPORTER_LABELS: [&str; 2] = ["quantile", "le"];
+
+/// The values of the labels Zinder sets on one Prometheus sample line.
 fn label_values(sample: &str) -> Vec<&str> {
     let Some(labels) = sample
         .split_once('{')
@@ -252,6 +345,7 @@ fn label_values(sample: &str) -> Vec<&str> {
     labels
         .split("\",")
         .filter_map(|pair| pair.split_once("=\""))
+        .filter(|(name, _)| !EXPORTER_LABELS.contains(name))
         .map(|(_, label)| label.trim_end_matches('"'))
         .collect()
 }
@@ -452,6 +546,14 @@ mod tests {
             ["lightwalletd", "GetBlock"]
         );
         assert_eq!(label_values("zinder_up 1"), Vec::<&str>::new());
+        assert_eq!(
+            label_values(r#"zinder_wait_seconds{outcome="ok",quantile="0"} 0.1"#),
+            ["ok"]
+        );
+        assert_eq!(
+            label_values(r#"zinder_wait_seconds_bucket{outcome="ok",le="0.005"} 1"#),
+            ["ok"]
+        );
     }
 
     #[test]

@@ -18,13 +18,13 @@ use zinder_proto::v1::wallet::{
 };
 use zinder_runtime::{
     ClientAddressSource, CorsOrigins, GrpcProxyProtocol, RangeAdmissionPolicy, Readiness,
-    ReadinessState, RuntimeService, SupervisedRuntime,
+    ReadinessState, RuntimeService, SupervisedRuntime, install_runtime_tracing_from_sources,
 };
 use zinder_testkit::{
     ChainFixture, IngestControlFixture, MockTransactionBroadcaster, WalletServingStoreFixture,
     client_address_privacy::{
         CapturingServerRuntime, ClientOrigin, OriginChannel, RequestParameter,
-        regtest_transparent_address,
+        is_trace_export_child, regtest_transparent_address, run_with_trace_export,
     },
     sample_regtest_upgrade_activations,
 };
@@ -38,6 +38,17 @@ use crate::{
 
 const TIP: u32 = 120;
 const CALL_LIMIT: Duration = Duration::from_secs(10);
+/// The methods the tests drive, each of which opens a `wallet.request` span
+/// while trace export is on.
+const DRIVEN_METHODS: [&str; 7] = [
+    "TransparentAddressUnspentOutputs",
+    "TransparentAddressBalances",
+    "TransparentAddressesUnspentOutputs",
+    "TransparentAddressTxIdsInRange",
+    "TransparentOutpointSpendStatus",
+    "Transaction",
+    "BroadcastTransaction",
+];
 const REQUESTED_HEIGHTS: [u32; 3] = [103, 106, 109];
 const LOOKED_UP_TRANSACTION: &str =
     "d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7";
@@ -254,7 +265,14 @@ async fn drive_transparent_and_transaction_methods(
 
 /// Drives the transparent and transaction methods as `origin` and checks the
 /// logs, spans, and metric labels the listener recorded.
-async fn records_no_client_address_beside_request_parameters(origin: ClientOrigin) -> Result<()> {
+async fn records_no_client_address_beside_request_parameters(
+    origin: ClientOrigin,
+    test: &str,
+) -> Result<()> {
+    if !is_trace_export_child() {
+        return run_with_trace_export(module_path!(), test).await;
+    }
+    let (_tracing, _merged) = install_runtime_tracing_from_sources(RuntimeService::Query, None)?;
     let listener = CapturedListener::start(origin).await?;
     let channel = OriginChannel::connect(listener.address, origin).await?;
     drive_transparent_and_transaction_methods(&mut WalletQueryClient::new(channel.clone())).await?;
@@ -263,6 +281,9 @@ async fn records_no_client_address_beside_request_parameters(origin: ClientOrigi
         "the node must receive the broadcast"
     );
 
+    listener
+        .server
+        .check_wallet_request_spans(&DRIVEN_METHODS)?;
     let client_addresses = channel.client_addresses();
     let parameters = request_parameters();
     listener.server.check_client_addresses(&client_addresses)?;
@@ -281,15 +302,55 @@ async fn records_no_client_address_beside_request_parameters(origin: ClientOrigi
 
 #[tokio::test]
 async fn a_direct_peer_address_is_never_recorded() -> Result<()> {
-    records_no_client_address_beside_request_parameters(ClientOrigin::Peer).await
+    records_no_client_address_beside_request_parameters(
+        ClientOrigin::Peer,
+        "a_direct_peer_address_is_never_recorded",
+    )
+    .await
 }
 
 #[tokio::test]
 async fn a_proxy_preface_address_is_never_recorded() -> Result<()> {
-    records_no_client_address_beside_request_parameters(ClientOrigin::ProxyPreface).await
+    records_no_client_address_beside_request_parameters(
+        ClientOrigin::ProxyPreface,
+        "a_proxy_preface_address_is_never_recorded",
+    )
+    .await
 }
 
 #[tokio::test]
 async fn a_proxy_header_address_is_never_recorded() -> Result<()> {
-    records_no_client_address_beside_request_parameters(ClientOrigin::ProxyHeader).await
+    records_no_client_address_beside_request_parameters(
+        ClientOrigin::ProxyHeader,
+        "a_proxy_header_address_is_never_recorded",
+    )
+    .await
+}
+
+/// A served tree state adds no metric label that names its requested height.
+///
+/// Genesis is the height to ask for, because a label that rounds heights
+/// down to a band, as `height_band` did, names it exactly.
+#[tokio::test]
+async fn a_served_tree_state_names_no_requested_height_in_a_metric_label() -> Result<()> {
+    const GENESIS: u32 = 0;
+    let listener = CapturedListener::start(ClientOrigin::Peer).await?;
+    let channel = OriginChannel::connect(listener.address, ClientOrigin::Peer).await?;
+    let served = settle(
+        WalletQueryClient::new(channel.clone()).tree_state_at_height(
+            wallet::TreeStateAtHeightRequest {
+                height: GENESIS,
+                at_epoch_id: None,
+            },
+        ),
+    )
+    .await;
+    ensure!(
+        served.is_some(),
+        "the listener must serve the genesis tree state"
+    );
+    listener.server.check_metric_labels(
+        &channel.client_addresses(),
+        &[RequestParameter::Height(u64::from(GENESIS))],
+    )
 }
