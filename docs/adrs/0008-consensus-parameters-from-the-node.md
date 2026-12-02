@@ -21,7 +21,7 @@ The table also changes over time. A node release can announce a future upgrade, 
 
    The revision and the store's control record are written in one synced batch, so a crash leaves either the old or the new revision.
 5. **Only `[node]` can bring a new table.** Ingest admits a table only when it opens the store. Every fallback endpoint must advertise exactly the table the store follows, names included, to start ingest or to take over during a failover ([ADR-0007](0007-node-failure-recovery-and-transport-policy.md)).
-6. **Readers adopt the writer's revision.** Query, compatibility, and the projector read the table the writer admitted from the store and need no node for it. The Explorer reads it through the wallet query. A reader that broadcasts transactions checks its node's table against the admitted revision before the first transaction reaches that node.
+6. **Readers adopt the writer's revision.** Query, compatibility, and the projector read the table the writer admitted from the store and need no node for it. The Explorer and the Cipherscan adapter read it through the wallet query. A reader that broadcasts transactions checks its node's table against the admitted revision before the first transaction reaches that node.
 7. **A network has one genesis block.** Custom activation heights are supported. A test network with its own genesis block is not, and ingest refuses a node whose block 0 differs from the configured network's.
 
 [Chain ingestion](../architecture/chain-ingestion.md) describes startup checks and admission, and [Upgrading the node](../runbooks/upgrading-the-node.md) describes the operator procedure.
@@ -48,7 +48,7 @@ The table also changes over time. A node release can announce a future upgrade, 
 
 ## Revision history
 
-- 2026-12-02. Decision 1 separates the parameters the node supplies from those the pinned `zebra-chain` cohort supplies, and forbids durations written as fixed block counts.
+- 2026-12-02. Decision 1 separates the parameters the node supplies from those the pinned `zebra-chain` cohort supplies, and forbids durations written as fixed block counts. Decision 6 adds the Cipherscan adapter as a wallet-query reader of the table.
 - 2026-11-24. Decisions 4 and 6 bind schedule revision 1 to the READY publication.
 
 - 2026-11-23. Decision 2 says readers read a node's table only to verify an endpoint.
