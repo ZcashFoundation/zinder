@@ -9,7 +9,7 @@ use zinder_core::{
 };
 
 use super::{
-    CatalogSequenceCheckpoint, MAX_CATALOG_ENTRIES, SEGMENT_CATALOG_BINARY_FORMAT_V1,
+    CatalogSequenceCheckpoint, MAX_CATALOG_ENTRIES, SEGMENT_CATALOG_BINARY_FORMAT_VERSION,
     SegmentByteSpan, SegmentCatalog, SegmentCatalogEntry, SegmentCatalogError, SegmentCodec,
     SegmentFileDescriptor, SegmentKind, SegmentOffsets,
 };
@@ -17,13 +17,15 @@ use super::{
 const CATALOG_BINARY_MAGIC: &[u8; 8] = b"ZSCAT001";
 const MAX_JSON_CATALOG_BYTES: usize = 64 * 1024 * 1024;
 
-pub(super) fn encode_catalog_v1(catalog: &SegmentCatalog) -> Result<Vec<u8>, SegmentCatalogError> {
+pub(super) fn encode_catalog_binary(
+    catalog: &SegmentCatalog,
+) -> Result<Vec<u8>, SegmentCatalogError> {
     let entry_count = u32::try_from(catalog.entries.len()).map_err(|_| {
         SegmentCatalogError::InvalidFormat("catalog entry count exceeds u32".to_owned())
     })?;
     let mut out = Vec::with_capacity(64 + catalog.entries.len() * 512);
     out.extend_from_slice(CATALOG_BINARY_MAGIC);
-    out.extend_from_slice(&SEGMENT_CATALOG_BINARY_FORMAT_V1.to_be_bytes());
+    out.extend_from_slice(&SEGMENT_CATALOG_BINARY_FORMAT_VERSION.to_be_bytes());
     out.extend_from_slice(&catalog.schema_version.to_be_bytes());
     out.extend_from_slice(&catalog.network.id().to_be_bytes());
     encode_optional_block_id(&mut out, catalog.sealed_tip);
@@ -34,7 +36,7 @@ pub(super) fn encode_catalog_v1(catalog: &SegmentCatalog) -> Result<Vec<u8>, Seg
     Ok(out)
 }
 
-pub(super) fn decode_catalog_v1(bytes: &[u8]) -> Result<SegmentCatalog, SegmentCatalogError> {
+pub(super) fn decode_catalog_binary(bytes: &[u8]) -> Result<SegmentCatalog, SegmentCatalogError> {
     let mut cursor = BinaryReader::new(bytes);
     let magic = cursor.read_exact::<8>("catalog.magic")?;
     if &magic != CATALOG_BINARY_MAGIC {
@@ -43,7 +45,7 @@ pub(super) fn decode_catalog_v1(bytes: &[u8]) -> Result<SegmentCatalog, SegmentC
         ));
     }
     let format_ver = cursor.read_u16("catalog.format_version")?;
-    if format_ver != SEGMENT_CATALOG_BINARY_FORMAT_V1 {
+    if format_ver != SEGMENT_CATALOG_BINARY_FORMAT_VERSION {
         return Err(SegmentCatalogError::InvalidFormat(format!(
             "unsupported binary catalog format version {format_ver}"
         )));

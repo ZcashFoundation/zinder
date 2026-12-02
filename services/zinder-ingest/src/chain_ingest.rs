@@ -12,7 +12,7 @@ use thiserror::Error;
 use zinder_source::{
     NodeSource, SourceChainSegment, SourceChainSegmentLimits, SourceError, SourceFailureClass,
 };
-use zinder_store::{CanonicalStoreError, StoreError};
+use zinder_store::CanonicalStoreError;
 
 use crate::CanonicalBlockConstructionError;
 
@@ -80,10 +80,6 @@ pub enum IngestError {
     /// Canonical block construction failed.
     #[error(transparent)]
     CanonicalBlockConstruction(#[from] CanonicalBlockConstructionError),
-
-    /// Canonical store failed.
-    #[error(transparent)]
-    Store(#[from] StoreError),
 
     /// Canonical storage failed.
     #[error(transparent)]
@@ -314,7 +310,6 @@ pub(crate) fn ingest_error_class(error: Option<&IngestError>) -> &'static str {
         Some(IngestError::SourceRetryDeadlineExceeded { .. }) => "source_retry_deadline_exceeded",
         Some(IngestError::Source(_)) => "source",
         Some(IngestError::CanonicalBlockConstruction(_)) => "canonical_block_construction",
-        Some(IngestError::Store(_)) => "store",
         Some(IngestError::CanonicalStore(_)) => "canonical_store",
         Some(IngestError::BlockingTaskFailed { .. }) => "blocking_task_failed",
     }

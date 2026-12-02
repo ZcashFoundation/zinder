@@ -15,6 +15,8 @@ mod build_progress;
 mod error;
 mod projection_load;
 mod secondary;
+#[cfg(test)]
+mod serial_oracle;
 mod store;
 mod transition;
 
@@ -27,7 +29,7 @@ pub use build::{
 };
 pub use error::RocksDbWalletError;
 pub use projection_load::address_transaction_sort_memory_bytes;
-pub use secondary::{RocksDbWalletSecondary, WalletPrimaryState, WalletSecondaryCatchupOutcome};
+pub use secondary::{RocksDbWalletSecondary, WalletSecondaryCatchupOutcome};
 pub use store::{
     RocksDbWalletBuildStore, RocksDbWalletFollowingStore, RocksDbWalletStore,
     WALLET_ROCKSDB_SCHEMA_VERSION, WalletOwnerCheckpointAdmission, WalletOwnerCheckpointEvidence,

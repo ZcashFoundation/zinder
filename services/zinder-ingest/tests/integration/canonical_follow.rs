@@ -733,11 +733,13 @@ async fn canonical_follower_replaces_shallow_fork_reopens_and_continues_appendin
     assert_eq!(store.displaced_block_count()?, 2);
     assert_eq!(
         store
-            .displaced_blocks_for_event(
-                2,
+            .displaced_block_summary_page(
+                None,
                 std::num::NonZeroU32::new(2).ok_or("archive page limit must be nonzero")?,
             )?
+            .blocks
             .into_iter()
+            .filter(|block| block.displacement_event_sequence == 2)
             .map(|block| BlockId::new(block.header.height, block.block_hash))
             .collect::<Vec<_>>(),
         vec![original_four, original_three]

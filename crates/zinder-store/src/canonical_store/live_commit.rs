@@ -37,7 +37,7 @@ use super::{
             SettledSegmentSealerConfig,
         },
         store_access::{
-            self, SegmentStoreContext, encode_split_live_tail_from_build_block,
+            self, SegmentStoreContext, encode_live_tail_from_build_block,
             live_tail_raw_block_from_blobs, segment_modules_for_stored_set,
         },
     },
@@ -917,7 +917,7 @@ impl PreparedLiveBlockRows {
         write_live_tail: bool,
     ) -> Result<Self, CanonicalStoreError> {
         let split_live_tail = if write_live_tail {
-            Some(encode_split_live_tail_from_build_block(&block, stored_set)?)
+            Some(encode_live_tail_from_build_block(&block, stored_set)?)
         } else {
             None
         };

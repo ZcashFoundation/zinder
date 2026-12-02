@@ -866,7 +866,7 @@ pub async fn copy_settled_bundles(
     futures_util::pin_mut!(writer);
 
     let artifact_ver = i32::from(zinder_store::CURRENT_ARTIFACT_SCHEMA_VERSION.value());
-    let sup_chunks = i32::from(zinder_store::SETTLED_SUPPLEMENT_DEFAULT_CHUNK_BLOCKS);
+    let sup_chunks = i32::from(zinder_segments::SETTLED_SUPPLEMENT_DEFAULT_CHUNK_BLOCKS);
     for bundle in bundles {
         write_settled_row(
             writer.as_mut(),

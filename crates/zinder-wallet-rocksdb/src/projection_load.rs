@@ -837,23 +837,7 @@ impl RetainedUndoCollector {
     }
 }
 
-trait OutpointEventSink {
-    fn push_event(
-        &mut self,
-        key: [u8; OUTPOINT_EVENT_KEY_BYTES],
-        encoded_value: &[u8],
-    ) -> Result<(), BulkLoadError>;
-}
-
-impl OutpointEventSink for ShardedKeyPrefixWriter<'_, OUTPOINT_EVENT_KEY_BYTES> {
-    fn push_event(
-        &mut self,
-        key: [u8; OUTPOINT_EVENT_KEY_BYTES],
-        encoded_value: &[u8],
-    ) -> Result<(), BulkLoadError> {
-        self.push(key, encoded_value)
-    }
-}
+// Direct key-prefix streaming keeps all three staged event families ordered on a single path.
 
 struct BlockHashStageSink<'options> {
     writer: TimedSstWriter<'options>,
@@ -1708,7 +1692,7 @@ fn scan_one_settled_chunk(
     window: &ChunkWindow<'_>,
     staging_path: &Path,
     chunk: (usize, BlockHeightRange),
-    sink: &mut impl OutpointEventSink,
+    sink: &mut ShardedKeyPrefixWriter<'_, OUTPOINT_EVENT_KEY_BYTES>,
 ) -> Result<CompletedReplayChunk, RocksDbWalletError> {
     let (chunk_index, range) = chunk;
     let expected_blocks =
@@ -1828,7 +1812,7 @@ fn verify_completed_chunks(
 fn stage_settled_block_transactions(
     facts: &CanonicalBlockFacts,
     block: BlockId,
-    sink: &mut impl OutpointEventSink,
+    sink: &mut ShardedKeyPrefixWriter<'_, OUTPOINT_EVENT_KEY_BYTES>,
     counters: &mut ScanCounters,
 ) -> Result<(), RocksDbWalletError> {
     for (transaction_index, transaction) in facts.transactions.iter().enumerate() {
@@ -1850,7 +1834,7 @@ fn stage_settled_block_transactions(
                 continue;
             }
             let outpoint_key = WalletOutpointKey::new(input.spent_outpoint);
-            sink.push_event(
+            sink.push(
                 outpoint_event_key(outpoint_key, SPEND_EVENT_TAG),
                 &encode_spend_trailer(StagedSpend {
                     spent_at: transaction_position,
@@ -1877,7 +1861,7 @@ fn stage_settled_block_transactions(
                 output.script_pub_key.clone(),
                 transaction_position,
             )?;
-            sink.push_event(
+            sink.push(
                 outpoint_event_key(outpoint_key, OUTPUT_EVENT_TAG),
                 &wallet_output.encode_value()?,
             )?;
@@ -1903,7 +1887,7 @@ fn stage_serial_block(
     sequence_digest: &mut CanonicalBlockFactsSequenceDigestBuilder,
     retained_undo: &mut RetainedUndo,
     block_hash_sink: &mut BlockHashStageSink<'_>,
-    sink: &mut impl OutpointEventSink,
+    sink: &mut ShardedKeyPrefixWriter<'_, OUTPOINT_EVENT_KEY_BYTES>,
     counters: &mut ScanCounters,
 ) -> Result<BlockId, RocksDbWalletError> {
     let reference_digest = replay.reference_digest();
@@ -1948,7 +1932,7 @@ fn stage_serial_block(
                 continue;
             }
             let outpoint_key = WalletOutpointKey::new(input.spent_outpoint);
-            sink.push_event(
+            sink.push(
                 outpoint_event_key(outpoint_key, SPEND_EVENT_TAG),
                 &encode_spend_trailer(StagedSpend {
                     spent_at: transaction_position,
@@ -1975,7 +1959,7 @@ fn stage_serial_block(
                 output.script_pub_key.clone(),
                 transaction_position,
             )?;
-            sink.push_event(
+            sink.push(
                 outpoint_event_key(outpoint_key, OUTPUT_EVENT_TAG),
                 &wallet_output.encode_value()?,
             )?;
@@ -3832,9 +3816,9 @@ mod tests {
     };
     use zinder_rocksdb_bulk_load::BulkLoadError;
     use zinder_store::RocksDbResourceBudget;
-    use zinder_wallet_projection::WalletProjectionSerialOracle;
 
     use super::*;
+    use crate::serial_oracle::WalletProjectionSerialOracle;
 
     const TEST_SORT_MEMORY_BYTES: u64 = 1024 * 1024;
     const TEST_TEMPORARY_FILE_BYTES: u64 = 16 * 1024 * 1024;

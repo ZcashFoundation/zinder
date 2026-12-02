@@ -338,7 +338,7 @@ pub(in crate::canonical_store) fn live_tail_raw_block_from_blobs(
 }
 
 /// Encoded split live-tail payloads for `live_tail_block` and optional `live_tail_raw_block`.
-pub(in crate::canonical_store) struct EncodedSplitLiveTail {
+pub(in crate::canonical_store) struct EncodedLiveTail {
     /// Encoded `ZSLVTL01` bytes for `live_tail_block`.
     pub(in crate::canonical_store) block_bytes: Vec<u8>,
     /// Optional encoded `ZSLVRB01` bytes for `live_tail_raw_block` when `full_blocks` is active.
@@ -347,10 +347,10 @@ pub(in crate::canonical_store) struct EncodedSplitLiveTail {
 
 /// Validates and encodes one [`CanonicalBuildBlock`] into split `live_tail_block` (`ZSLVTL01`)
 /// and optional `live_tail_raw_block` (`ZSLVRB01`) records.
-pub(in crate::canonical_store) fn encode_split_live_tail_from_build_block(
+pub(in crate::canonical_store) fn encode_live_tail_from_build_block(
     block: &CanonicalBuildBlock,
     stored_set: CanonicalStoredSet,
-) -> Result<EncodedSplitLiveTail, CanonicalStoreError> {
+) -> Result<EncodedLiveTail, CanonicalStoreError> {
     let raw_block = live_tail_raw_block_from_blobs(
         &block.facts,
         block.block_blob.as_ref(),
@@ -370,7 +370,7 @@ pub(in crate::canonical_store) fn encode_split_live_tail_from_build_block(
             retain_canonical_facts: true,
         },
     )?;
-    Ok(EncodedSplitLiveTail {
+    Ok(EncodedLiveTail {
         block_bytes,
         raw_block_bytes,
     })
@@ -2138,7 +2138,7 @@ mod tests {
                     .clone();
                 expected_blocks.push(live_bytes);
                 expected_txs.push(tx_raws);
-                let encoded = encode_split_live_tail_from_build_block(&blk, stored_all)?;
+                let encoded = encode_live_tail_from_build_block(&blk, stored_all)?;
                 db.put_cf(&live_cf, key, encoded.block_bytes)?;
                 if let Some(raw_bytes) = encoded.raw_block_bytes {
                     db.put_cf(&live_raw_cf, key, raw_bytes)?;

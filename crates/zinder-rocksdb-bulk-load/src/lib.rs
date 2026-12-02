@@ -8,9 +8,8 @@ mod bulk_load;
 pub use bulk_load::{
     BulkLoadError, BulkLoadProgress, FixedRecordSorter, MAX_KEY_PREFIX_SHARD_COUNT,
     OrderedKeyValueEvidence, OrderedKeyValueEvidenceAccumulator, OrderedSstWriter,
-    ParallelVariableValueSorter, ShardedKeyPrefixSorter, ShardedKeyPrefixWriter, ShardedSortBudget,
-    ShardedSortedVariableValues, SortedVariableValues, SstFileEvidence, SstFileSet,
-    StagedParallelVariableRuns, VariableValueRecord, VariableValueSortDurations,
-    VariableValueSortEvidence, VariableValueSortShard, VariableValueSorter, active_merge_fan_in,
-    fixed_record_capacity, key_prefix_shard_index,
+    ShardedKeyPrefixSorter, ShardedKeyPrefixWriter, ShardedSortBudget, ShardedSortedVariableValues,
+    SortedVariableValues, SstFileEvidence, SstFileSet, VariableValueRecord,
+    VariableValueSortDurations, VariableValueSortEvidence, VariableValueSorter,
+    active_merge_fan_in, fixed_record_capacity, key_prefix_shard_index,
 };

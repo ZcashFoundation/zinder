@@ -23,10 +23,10 @@ use thiserror::Error;
 mod variable_value_sort;
 
 pub use variable_value_sort::{
-    MAX_KEY_PREFIX_SHARD_COUNT, ParallelVariableValueSorter, ShardedKeyPrefixSorter,
-    ShardedKeyPrefixWriter, ShardedSortBudget, ShardedSortedVariableValues, SortedVariableValues,
-    StagedParallelVariableRuns, VariableValueRecord, VariableValueSortDurations,
-    VariableValueSortEvidence, VariableValueSortShard, VariableValueSorter, key_prefix_shard_index,
+    MAX_KEY_PREFIX_SHARD_COUNT, ShardedKeyPrefixSorter, ShardedKeyPrefixWriter, ShardedSortBudget,
+    ShardedSortedVariableValues, SortedVariableValues, VariableValueRecord,
+    VariableValueSortDurations, VariableValueSortEvidence, VariableValueSorter,
+    key_prefix_shard_index,
 };
 
 /// Most records a sort writes between two [`BulkLoadProgress`] reports.
@@ -2051,8 +2051,7 @@ mod tests {
         assert!(active_fan_in < MAX_MERGE_FAN_IN);
 
         assert_fixed_record_sort_handles_256_runs()?;
-        assert_serial_variable_sort_handles_256_runs()?;
-        assert_parallel_variable_sort_handles_256_runs()?;
+        assert_variable_value_sort_handles_256_runs()?;
         Ok(())
     }
 
@@ -2077,12 +2076,12 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn assert_serial_variable_sort_handles_256_runs() -> Result<(), Box<dyn std::error::Error>> {
+    fn assert_variable_value_sort_handles_256_runs() -> Result<(), Box<dyn std::error::Error>> {
         let staging_dir = TempDir::new()?;
         let memory_limit = variable_value_sort::one_record_memory_limit_bytes::<2>(1);
         let mut sorter = VariableValueSorter::<2>::new(
             staging_dir.path(),
-            "serial-low-nofile",
+            "variable-low-nofile",
             memory_limit,
             1024 * 1024,
         )?;
@@ -2096,40 +2095,6 @@ mod tests {
         assert!(evidence.merge_pass_count >= 1);
         let mut observed_keys = Vec::new();
         while let Some(record) = ordered_stream.next_record()? {
-            observed_keys.push(record.key);
-        }
-        assert_eq!(
-            observed_keys,
-            (0_u16..256).map(u16::to_be_bytes).collect::<Vec<_>>()
-        );
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    fn assert_parallel_variable_sort_handles_256_runs() -> Result<(), Box<dyn std::error::Error>> {
-        let staging_dir = TempDir::new()?;
-        let shard_count = std::num::NonZeroU32::new(4).ok_or("zero shards")?;
-        let per_record_bytes = variable_value_sort::one_record_memory_limit_bytes::<2>(1);
-        let parallel = ParallelVariableValueSorter::<2>::new(
-            staging_dir.path(),
-            "parallel-low-nofile",
-            shard_count,
-            per_record_bytes * u64::from(shard_count.get()),
-            1024 * 1024,
-        )?;
-        let mut active_shards = parallel.open_shards()?;
-        for index in 0_u16..256 {
-            let shard_idx = usize::from(index) % active_shards.len();
-            let key_bytes = (255 - index).to_be_bytes();
-            active_shards[shard_idx].push(key_bytes, &[key_bytes[1]])?;
-        }
-        let staged_runs = parallel.flush_shards(active_shards)?;
-        let mut sorted = parallel.finish(staged_runs)?;
-        let evidence = sorted.evidence();
-        assert_eq!(evidence.initial_run_count, 256);
-        assert!(evidence.merge_pass_count >= 1);
-        let mut observed_keys = Vec::new();
-        while let Some(record) = sorted.next_record()? {
             observed_keys.push(record.key);
         }
         assert_eq!(

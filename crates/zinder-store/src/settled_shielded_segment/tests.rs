@@ -2934,7 +2934,7 @@ fn portable_post_admission_index_page_tamper_fails_closed_and_latches_invalid() 
 fn store_projection_wrappers_preserve_store_error_type_via_question_mark()
 -> Result<(), SettledShieldedSegmentError> {
     let mut out = Vec::new();
-    let outcome = crate::project_shielded_block_wire(
+    let outcome = super::project_shielded_block_wire(
         &[0xff],
         ShieldedProjectionSelection::DEFAULT_SHIELDED,
         &mut out,
@@ -2945,13 +2945,13 @@ fn store_projection_wrappers_preserve_store_error_type_via_question_mark()
             | SettledShieldedSegmentError::PayloadIntegrity(_))
     ));
     if false {
-        crate::project_shielded_block_wire(
+        super::project_shielded_block_wire(
             &[],
             ShieldedProjectionSelection::DEFAULT_SHIELDED,
             &mut out,
         )?;
         let mut scratch = Vec::new();
-        crate::project_shielded_block_wire_with_scratch(
+        super::project_shielded_block_wire_with_scratch(
             &[],
             ShieldedProjectionSelection::DEFAULT_SHIELDED,
             &mut out,

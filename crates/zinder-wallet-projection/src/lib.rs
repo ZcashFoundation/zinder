@@ -11,7 +11,6 @@ mod contract_error;
 mod control;
 mod digest;
 mod rows;
-mod serial_oracle;
 
 pub use contract_error::WalletProjectionContractError;
 pub use control::{
@@ -31,7 +30,6 @@ pub use rows::{
     WalletOutpointKey, WalletReorgUndo, WalletSpentOutput, WalletStoredTransactionPosition,
     WalletTransactionPosition, WalletUnspentOutput,
 };
-pub use serial_oracle::WalletProjectionSerialOracle;
 
 /// Physical wallet schema version under the clean `wallet` identity.
 ///

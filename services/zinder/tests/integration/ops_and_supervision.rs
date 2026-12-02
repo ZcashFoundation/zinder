@@ -22,7 +22,7 @@ use zinder_store::RocksDbResourceBudget;
 use zinder_testkit::{
     CanonicalBaseline, CanonicalWriterFixture, ChainFixture, sample_regtest_upgrade_activations,
 };
-use zinder_wallet_projection::WalletCanonicalSourceIdentity;
+use zinder_wallet_projection::{WalletCanonicalSourceIdentity, WalletProjectionBuildPlan};
 use zinder_wallet_rocksdb::{
     RocksDbWalletBuildOptions, RocksDbWalletBuildStore, build_wallet_from_canonical,
 };
@@ -286,7 +286,7 @@ async fn readers_only_waits_for_wallet_publication() -> eyre::Result<()> {
     drop(RocksDbWalletBuildStore::create_fresh(
         &wallet_path,
         Network::ZcashRegtest,
-        identity,
+        WalletProjectionBuildPlan::new(identity.settled_tip()),
         reorg_depth,
         RocksDbResourceBudget::for_local_tests(),
     )?);

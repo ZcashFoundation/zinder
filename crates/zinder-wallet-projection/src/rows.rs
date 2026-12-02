@@ -198,16 +198,6 @@ impl WalletUnspentOutput {
     ) -> Result<Self, WalletProjectionContractError> {
         Ok(StoredWalletUnspentOutput::decode_value(key, encoded)?.into_unspent(block_hash))
     }
-
-    pub(crate) fn commitment_element(&self, network: Network) -> UtxoSetCommitmentElement<'_> {
-        UtxoSetCommitmentElement {
-            network_id: network.id(),
-            outpoint: self.outpoint,
-            value_zat: self.value_zat,
-            script_pub_key: &self.script_pub_key,
-            block_height: self.created_at.block.height,
-        }
-    }
 }
 
 /// Compact version-2 stored form of an unspent transparent output without its

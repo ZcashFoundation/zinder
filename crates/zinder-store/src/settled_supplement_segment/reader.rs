@@ -119,7 +119,7 @@ impl SettledSupplementSegmentIndex {
 
     /// Returns the decoded `128`-byte header.
     #[must_use]
-    pub const fn header(&self) -> SupplementSegmentHeader {
+    pub(crate) const fn header(&self) -> SupplementSegmentHeader {
         SupplementSegmentHeader(self.inner.header())
     }
 

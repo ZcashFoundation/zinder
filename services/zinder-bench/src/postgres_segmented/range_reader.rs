@@ -15,13 +15,14 @@ use zinder_core::wire::decode_internal_block_hash;
 use zinder_core::{
     BlockHash, BlockHeight, BlockHeightRange, BlockId, CompactBlockArtifact, Network,
 };
-use zinder_store::{
+use zinder_segments::{
     BlockSupplementRecord, ByteRange, HeightOrder, SettledShieldedSegmentIndex,
     SettledSupplementSegmentIndex, ShieldedFetchedSlab, ShieldedIndexSlice,
-    ShieldedProjectionSelection, ShieldedSegmentHeader, ShieldedSegmentIdentity,
-    SupplementRowIndexSlice, SupplementSegmentHeader, SupplementSegmentIdentity,
-    decode_compact_block_artifact, reconstruct_compact_block_artifact,
+    ShieldedProjectionSelection, ShieldedReadStep, ShieldedSegmentHeader, ShieldedSegmentIdentity,
+    SupplementChunkReadStep, SupplementRowIndexSlice, SupplementSegmentHeader,
+    SupplementSegmentIdentity, reconstruct_compact_block_artifact,
 };
+use zinder_store::decode_compact_block_artifact;
 
 use crate::error::BenchError;
 use crate::range_streaming::{RangeChunk, RangeChunkReader};
@@ -336,7 +337,6 @@ fn read_shielded_payloads(
         end_block,
         sha256: desc.segment_sha256,
         index_sha256: desc.index_sha256,
-        fs_verity_sha256: None,
     };
     let header =
         ShieldedSegmentHeader::decode(&desc.header_bytes, &expected, desc.segment_byte_len)
@@ -350,7 +350,6 @@ fn read_shielded_payloads(
         &index_bytes,
         &expected,
         desc.segment_byte_len,
-        false,
     )
     .map_err(|err| candidate_error(format!("streamed shielded index: {err}")))?;
     // Reconstruction takes each fee from the supplement, so a fee wider than
@@ -379,7 +378,7 @@ fn read_shielded_payloads(
     let slab_ranges: Vec<ByteRange> = plan
         .steps()
         .iter()
-        .filter_map(zinder_store::ShieldedReadStep::slab_byte_range)
+        .filter_map(ShieldedReadStep::slab_byte_range)
         .collect();
     let slabs = fetch_coalesced(store, desc, &slab_ranges, fetched_bytes)?;
     let mut payloads = Vec::with_capacity(plan.block_count());
@@ -415,7 +414,6 @@ fn read_supplement_records(
         end_block,
         sha256: desc.segment_sha256,
         index_sha256: desc.index_sha256,
-        fs_verity_sha256: None,
     };
     let header =
         SupplementSegmentHeader::decode(&desc.header_bytes, &expected, desc.segment_byte_len)
@@ -429,7 +427,6 @@ fn read_supplement_records(
         &index_bytes,
         &expected,
         desc.segment_byte_len,
-        false,
     )
     .map_err(|err| candidate_error(format!("streamed supplement index: {err}")))?;
     let plan = index
@@ -443,7 +440,7 @@ fn read_supplement_records(
     let chunk_ranges: Vec<ByteRange> = plan
         .chunks()
         .iter()
-        .map(zinder_store::SupplementChunkReadStep::compressed_range)
+        .map(SupplementChunkReadStep::compressed_range)
         .collect();
     let compressed = fetch_coalesced(store, desc, &chunk_ranges, fetched_bytes)?;
     let mut records = Vec::new();

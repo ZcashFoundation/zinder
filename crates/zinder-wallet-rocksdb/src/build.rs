@@ -617,7 +617,7 @@ fn prepare_settled_build(
     remove_abandoned_build_paths(wallet_path, &lock)?;
     let staging = FreshWalletProjectionStaging::create(projection_staging_path(wallet_path))?;
     let phase_started = Instant::now();
-    let build_store = RocksDbWalletBuildStore::create_fresh_with_plan(
+    let build_store = RocksDbWalletBuildStore::create_fresh(
         wallet_path,
         network,
         WalletProjectionBuildPlan::new(checkpoint.through()),

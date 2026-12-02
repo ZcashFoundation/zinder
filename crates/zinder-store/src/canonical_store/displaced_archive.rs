@@ -1,8 +1,8 @@
 //! Version-1 displaced canonical-fact archive reads.
 
-use std::{collections::BTreeMap, num::NonZeroU32};
+use std::num::NonZeroU32;
 
-use rust_rocksdb::{DB, ReadOptions, WriteBatch, WriteOptions};
+use rust_rocksdb::{DB, ReadOptions, WriteBatch};
 use zinder_core::{
     BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange,
     BlockId, CanonicalBlockFactsDigestVersion, CanonicalBlockReplayFormatVersion, ChainEpochId,
@@ -35,8 +35,6 @@ const EVENT_CONTEXT_VALUE_LENGTH: usize = 37;
 const ROOT_INDEX_KEY_LENGTH: usize = 78;
 const ROOT_INDEX_VALUE_LENGTH: usize = 17;
 const ROOT_UNAVAILABLE_STATE_VALUE_LENGTH: usize = 9;
-const ROOT_BACKFILL_PROGRESS_VALUE_LENGTH: usize = 1 + 8 + ORDER_KEY_LENGTH;
-const BACKFILL_BATCH_BLOCKS: usize = 256;
 const MAX_PUBLIC_PAGE_LIMIT: u32 = 4_096;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -197,18 +195,16 @@ impl PreparedDisplacedArchiveWrite {
                 height: expected_height,
                 block_hash: displaced.block_id.hash,
             };
-            if let Some(unavailable_count) = &mut root_index_unavailable {
-                append_root_index_rows(
-                    RootIndexWriteInput {
-                        position,
-                        displacement_epoch,
-                        block_time,
-                        roots: displaced.final_note_commitment_roots,
-                    },
-                    unavailable_count,
-                    &mut rows,
-                )?;
-            }
+            append_root_index_rows(
+                RootIndexWriteInput {
+                    position,
+                    displacement_epoch,
+                    block_time,
+                    roots: displaced.final_note_commitment_roots,
+                },
+                &mut root_index_unavailable,
+                &mut rows,
+            )?;
             let record = ArchiveRecord {
                 replay_bytes: displaced.replay_bytes,
                 displacement_epoch,
@@ -225,12 +221,10 @@ impl PreparedDisplacedArchiveWrite {
                 encode_hash_pointer(position).to_vec(),
             ));
         }
-        if let Some(unavailable_count) = root_index_unavailable {
-            rows.push((
-                ROOT_UNAVAILABLE_STATE_KEY.to_vec(),
-                encode_root_unavailable_state(unavailable_count).to_vec(),
-            ));
-        }
+        rows.push((
+            ROOT_UNAVAILABLE_STATE_KEY.to_vec(),
+            encode_root_unavailable_state(root_index_unavailable).to_vec(),
+        ));
         rows.push((STATE_KEY.to_vec(), encode_archive_state(state).to_vec()));
         Ok(Self { rows })
     }
@@ -274,11 +268,15 @@ struct RootIndexWriteInput {
 fn prepare_root_unavailable_count(
     store: &RocksDbCanonicalStore,
     activating: bool,
-) -> Result<Option<u64>, CanonicalStoreError> {
+) -> Result<u64, CanonicalStoreError> {
     if activating {
-        return Ok(Some(0));
+        return Ok(0);
     }
-    read_root_unavailable_count_optional(store)
+    read_root_unavailable_count_optional(store)?.ok_or_else(|| {
+        CanonicalStoreError::displaced_archive(
+            "archive has no root-unavailable state; Canonical Schema v2 writes the root index with the archive",
+        )
+    })
 }
 
 fn append_root_index_rows(
@@ -435,17 +433,6 @@ pub struct DisplacedBlockSummaryPage {
     pub next_cursor: Option<DisplacedBlockCursor>,
 }
 
-/// Bounded newest-first displaced-block history page.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DisplacedBlockPage {
-    /// Archived blocks in descending `(event sequence, height)` order.
-    pub blocks: Vec<DisplacedBlock>,
-    /// Whether at least one older archive row remains.
-    pub has_more: bool,
-    /// Cursor for requesting rows strictly older than this page.
-    pub next_cursor: Option<DisplacedBlockCursor>,
-}
-
 /// Opaque cursor for resuming newest-first displaced final-root pages.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DisplacedRootCursor {
@@ -453,23 +440,6 @@ pub struct DisplacedRootCursor {
     height: BlockHeight,
     block_hash: BlockHash,
     protocol: Option<ShieldedProtocol>,
-}
-
-/// Bounded newest-first displaced final-root search outcome and archive coverage.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DisplacedFinalRootSearch {
-    /// Matching displaced blocks ordered newest replacement first.
-    pub matches: Vec<DisplacedRootCandidate>,
-    /// Coverage across all displaced blocks archived at or after activation.
-    pub coverage: Option<DisplacedRootArchiveCoverage>,
-    /// True when the result reflects complete inspection of the active archive
-    /// without truncating an unindexed fallback scan at the bounded work limit.
-    pub scan_complete: bool,
-    /// Whether additional matching or uninspected archive entries remain beyond this result.
-    pub has_more: bool,
-    /// Cursor for continuing strictly older than this result with
-    /// `search_displaced_final_note_commitment_roots_page`.
-    pub next_cursor: Option<DisplacedRootCursor>,
 }
 
 /// Bounded newest-first page of displaced final-root candidates.
@@ -517,15 +487,6 @@ impl DisplacedArchiveRead for RocksDbCanonicalSecondary {
 macro_rules! impl_displaced_archive_reads {
     ($store_type:ty) => {
         impl $store_type {
-            /// Reads a bounded newest-first page strictly older than `after`.
-            pub fn displaced_block_page(
-                &self,
-                after: Option<&DisplacedBlockCursor>,
-                limit: NonZeroU32,
-            ) -> Result<DisplacedBlockPage, CanonicalStoreError> {
-                read_displaced_block_page(self, after, limit)
-            }
-
             /// Reads a bounded newest-first summary page without copying retained raw block bytes.
             pub fn displaced_block_summary_page(
                 &self,
@@ -535,29 +496,12 @@ macro_rules! impl_displaced_archive_reads {
                 read_displaced_block_summary_page(self, after, limit)
             }
 
-            /// Reads up to `limit` archived blocks in newest event/height order.
-            pub fn newest_displaced_blocks(
-                &self,
-                limit: NonZeroU32,
-            ) -> Result<Vec<DisplacedBlock>, CanonicalStoreError> {
-                Ok(self.displaced_block_page(None, limit)?.blocks)
-            }
-
             /// Reads the newest archived occurrence of one stable block hash.
             pub fn displaced_block_by_hash(
                 &self,
                 block_hash: BlockHash,
             ) -> Result<Option<DisplacedBlock>, CanonicalStoreError> {
                 read_displaced_block_by_hash(self, block_hash)
-            }
-
-            /// Reads a bounded newest-first prefix after validating the event's complete reorg range.
-            pub fn displaced_blocks_for_event(
-                &self,
-                event_sequence: u64,
-                limit: NonZeroU32,
-            ) -> Result<Vec<DisplacedBlock>, CanonicalStoreError> {
-                read_displaced_blocks_for_event(self, event_sequence, limit)
             }
 
             /// Returns the persisted number of archived displaced blocks.
@@ -570,15 +514,6 @@ macro_rules! impl_displaced_archive_reads {
                 &self,
             ) -> Result<Option<DisplacedBlockArchiveCoverage>, CanonicalStoreError> {
                 Ok(read_archive_state(self)?.map(|state| state.coverage))
-            }
-
-            /// Searches archived displaced blocks newest-first for a matching final root.
-            pub fn search_displaced_final_note_commitment_roots(
-                &self,
-                root: FinalNoteCommitmentRoot,
-                max_matches: usize,
-            ) -> Result<DisplacedFinalRootSearch, CanonicalStoreError> {
-                search_displaced_roots(self, root, max_matches)
             }
 
             /// Reads one bounded newest-first page of displaced blocks matching `root`.
@@ -603,26 +538,6 @@ struct ValidatedArchiveRecord<'a> {
     transaction_ids: Vec<TransactionId>,
     coinbase_outputs: Vec<DisplacedBlockCoinbaseOutput>,
     record: BorrowedArchiveRecord<'a>,
-}
-
-fn read_displaced_block_page(
-    store: &impl DisplacedArchiveRead,
-    after: Option<&DisplacedBlockCursor>,
-    limit: NonZeroU32,
-) -> Result<DisplacedBlockPage, CanonicalStoreError> {
-    let (blocks, has_more, next_cursor) =
-        read_displaced_page_entries(store, after, limit, derive_displaced_block, |block| {
-            DisplacedBlockCursor::from_position(
-                block.displacement_event_sequence,
-                block.header.height,
-                block.block_hash,
-            )
-        })?;
-    Ok(DisplacedBlockPage {
-        blocks,
-        has_more,
-        next_cursor,
-    })
 }
 
 fn read_displaced_block_summary_page(
@@ -760,90 +675,6 @@ fn read_displaced_block_by_hash(
     Ok(Some(block))
 }
 
-fn read_displaced_blocks_for_event(
-    store: &impl DisplacedArchiveRead,
-    event_sequence: u64,
-    limit: NonZeroU32,
-) -> Result<Vec<DisplacedBlock>, CanonicalStoreError> {
-    let max_blocks = checked_public_limit(limit)?;
-    let Some(state) = read_archive_state(store)? else {
-        return Ok(Vec::new());
-    };
-    if event_sequence < state.coverage.activation_event_sequence {
-        return Ok(Vec::new());
-    }
-    let Some(context) = read_event_context_optional(store, event_sequence)? else {
-        if event_has_order_row(store, event_sequence)? {
-            return Err(CanonicalStoreError::displaced_archive(
-                "archive event order rows exist without event context",
-            ));
-        }
-        return Ok(Vec::new());
-    };
-    let expected_count = validate_event_context(store, context)?;
-    let mut blocks =
-        collect_event_displaced_blocks(store, event_sequence, context, expected_count)?;
-    blocks.truncate(max_blocks);
-    Ok(blocks)
-}
-
-fn collect_event_displaced_blocks(
-    store: &impl DisplacedArchiveRead,
-    event_sequence: u64,
-    context: ArchiveEventContext,
-    expected_count: usize,
-) -> Result<Vec<DisplacedBlock>, CanonicalStoreError> {
-    let family = archive_family(store)?;
-    let mut options = ReadOptions::default();
-    options.fill_cache(false);
-    let mut rows = store.archive_db().raw_iterator_cf_opt(&family, options);
-    let last_position = ArchivePosition {
-        event_sequence,
-        height: BlockHeight::new(u32::MAX),
-        block_hash: BlockHash::from_bytes([u8::MAX; 32]),
-    };
-    rows.seek_for_prev(encode_order_key(last_position));
-    let mut blocks = Vec::with_capacity(expected_count);
-    let mut heights = BTreeMap::new();
-    while rows.valid() && blocks.len() <= expected_count {
-        let Some((key, encoded_record)) = rows.item() else {
-            break;
-        };
-        if key.first() != Some(&ORDER_KEY_TAG) {
-            break;
-        }
-        let position = decode_order_key(key)?;
-        if position.event_sequence != event_sequence {
-            break;
-        }
-        let block = decode_and_validate_record_with_context(key, encoded_record, context)?;
-        if heights
-            .insert(position.height, position.block_hash)
-            .is_some()
-        {
-            return Err(CanonicalStoreError::displaced_archive(
-                "archive event has duplicate rows at one displaced height",
-            ));
-        }
-        blocks.push(block);
-        rows.prev();
-    }
-    rows.status()
-        .map_err(|source| CanonicalStoreError::RocksDbOperation {
-            operation: "displaced archive event iteration",
-            source,
-        })?;
-    let expected_heights = context.reverted_range.into_iter().collect::<Vec<_>>();
-    if blocks.len() != expected_count
-        || heights.keys().copied().collect::<Vec<_>>() != expected_heights
-    {
-        return Err(CanonicalStoreError::displaced_archive(
-            "archive event rows do not exactly cover the canonical reverted range",
-        ));
-    }
-    Ok(blocks)
-}
-
 #[derive(Clone, Copy)]
 struct RootSearchQuery<'a> {
     root: FinalNoteCommitmentRoot,
@@ -871,89 +702,6 @@ const fn cursor_for_candidate(candidate: &DisplacedRootCandidate) -> DisplacedRo
     }
 }
 
-const fn cursor_for_position(position: ArchivePosition) -> DisplacedRootCursor {
-    DisplacedRootCursor {
-        event_sequence: position.event_sequence,
-        height: position.height,
-        block_hash: position.block_hash,
-        protocol: None,
-    }
-}
-
-fn search_displaced_roots(
-    store: &impl DisplacedArchiveRead,
-    root: FinalNoteCommitmentRoot,
-    max_matches: usize,
-) -> Result<DisplacedFinalRootSearch, CanonicalStoreError> {
-    let bounded = max_matches.min(MAX_PUBLIC_PAGE_LIMIT as usize);
-    if let Some(unavailable_count) = read_root_unavailable_count_optional(store)? {
-        let Some(state) = read_archive_state(store)? else {
-            return Err(CanonicalStoreError::displaced_archive(
-                "archive root-unavailable state exists without version-1 archive state",
-            ));
-        };
-        let page = search_displaced_roots_indexed(
-            store,
-            state,
-            unavailable_count,
-            RootSearchQuery {
-                root,
-                after: None,
-                limit: bounded,
-            },
-        )?;
-        let next_cursor = if bounded == 0 { None } else { page.next_cursor };
-        return Ok(DisplacedFinalRootSearch {
-            matches: page.matches,
-            coverage: page.coverage,
-            scan_complete: page.scan_complete,
-            has_more: page.has_more,
-            next_cursor,
-        });
-    }
-    let Some(state) = read_archive_state(store)? else {
-        return Ok(DisplacedFinalRootSearch {
-            matches: Vec::new(),
-            coverage: None,
-            scan_complete: true,
-            has_more: false,
-            next_cursor: None,
-        });
-    };
-    if bounded == 0 {
-        return Ok(DisplacedFinalRootSearch {
-            matches: Vec::new(),
-            coverage: Some(DisplacedRootArchiveCoverage {
-                activation_event_sequence: state.coverage.activation_event_sequence,
-                activation_epoch: state.coverage.activation_epoch,
-                activated_at: state.coverage.activated_at,
-                captured_block_count: state.block_count,
-                root_artifact_unavailable_count: 0,
-            }),
-            scan_complete: false,
-            has_more: true,
-            next_cursor: None,
-        });
-    }
-    let page = search_displaced_roots_fallback_with_cap(
-        store,
-        state,
-        RootSearchQuery {
-            root,
-            after: None,
-            limit: bounded,
-        },
-        MAX_PUBLIC_PAGE_LIMIT as usize,
-    )?;
-    Ok(DisplacedFinalRootSearch {
-        matches: page.matches,
-        coverage: page.coverage,
-        scan_complete: page.scan_complete,
-        has_more: page.has_more,
-        next_cursor: page.next_cursor,
-    })
-}
-
 fn search_displaced_roots_page(
     store: &impl DisplacedArchiveRead,
     root: FinalNoteCommitmentRoot,
@@ -974,13 +722,15 @@ fn search_displaced_roots_page(
         after,
         limit: page_limit,
     };
-    read_root_unavailable_count_optional(store)?.map_or_else(
-        || search_displaced_roots_fallback(store, state, query),
-        |unavailable_count| search_displaced_roots_indexed(store, state, unavailable_count, query),
-    )
+    let unavailable_count = read_root_unavailable_count_optional(store)?.ok_or_else(|| {
+        CanonicalStoreError::displaced_archive(
+            "archive has no root-unavailable state; Canonical Schema v2 writes the root index with the archive",
+        )
+    })?;
+    search_displaced_roots(store, state, unavailable_count, query)
 }
 
-fn search_displaced_roots_indexed(
+fn search_displaced_roots(
     store: &impl DisplacedArchiveRead,
     state: ArchiveState,
     unavailable_count: u64,
@@ -990,7 +740,7 @@ fn search_displaced_roots_indexed(
     let mut options = ReadOptions::default();
     options.fill_cache(false);
     let mut rows = store.archive_db().raw_iterator_cf_opt(&family, options);
-    seek_indexed_root_start(&mut rows, query.root, query.after);
+    seek_root_index_start(&mut rows, query.root, query.after);
 
     let lookahead = query.limit.saturating_add(1);
     let mut matches = Vec::with_capacity(lookahead.min(64));
@@ -1011,7 +761,7 @@ fn search_displaced_roots_indexed(
     }
     rows.status()
         .map_err(|source| CanonicalStoreError::RocksDbOperation {
-            operation: "displaced archive indexed root search",
+            operation: "displaced archive root search",
             source,
         })?;
     let has_more = matches.len() > query.limit;
@@ -1035,7 +785,7 @@ fn search_displaced_roots_indexed(
     })
 }
 
-fn seek_indexed_root_start(
+fn seek_root_index_start(
     rows: &mut rust_rocksdb::DBRawIteratorWithThreadMode<'_, rust_rocksdb::DB>,
     root: FinalNoteCommitmentRoot,
     after: Option<&DisplacedRootCursor>,
@@ -1064,223 +814,6 @@ fn seek_indexed_root_start(
             break;
         }
         rows.next();
-    }
-}
-
-fn search_displaced_roots_fallback(
-    store: &impl DisplacedArchiveRead,
-    state: ArchiveState,
-    query: RootSearchQuery<'_>,
-) -> Result<DisplacedFinalRootPage, CanonicalStoreError> {
-    search_displaced_roots_fallback_with_cap(store, state, query, MAX_PUBLIC_PAGE_LIMIT as usize)
-}
-
-fn search_displaced_roots_fallback_with_cap(
-    store: &impl DisplacedArchiveRead,
-    state: ArchiveState,
-    query: RootSearchQuery<'_>,
-    max_scanned_blocks: usize,
-) -> Result<DisplacedFinalRootPage, CanonicalStoreError> {
-    let family = archive_family(store)?;
-    let mut options = ReadOptions::default();
-    options.fill_cache(false);
-    let mut rows = store.archive_db().raw_iterator_cf_opt(&family, options);
-    let mut context_cache = None;
-    let lookahead = query.limit.saturating_add(1);
-    let mut matches = Vec::with_capacity(lookahead.min(64));
-    let mut blocks_scanned = 0_usize;
-    let mut unavailable_in_scanned = 0_u64;
-    let mut last_scanned_position = seek_fallback_initial_position(
-        store,
-        query,
-        (&mut rows, &mut context_cache),
-        (&mut unavailable_in_scanned, &mut matches),
-    )?;
-
-    while rows.valid() && matches.len() < lookahead && blocks_scanned < max_scanned_blocks {
-        let Some((key, encoded_record)) = rows.item() else {
-            break;
-        };
-        if key.first() != Some(&ORDER_KEY_TAG) {
-            break;
-        }
-        let position = decode_order_key(key)?;
-        let validated =
-            decode_and_validate_borrowed_cached(store, key, encoded_record, &mut context_cache)?;
-        blocks_scanned = blocks_scanned.saturating_add(1);
-        last_scanned_position = Some(position);
-        append_matching_displaced_roots(
-            validated.record.final_note_commitment_roots,
-            position,
-            validated.record.displacement_epoch,
-            validated.header.block_time,
-            (query.root, lookahead, None),
-            (&mut unavailable_in_scanned, &mut matches),
-        );
-        rows.prev();
-    }
-    rows.status()
-        .map_err(|source| CanonicalStoreError::RocksDbOperation {
-            operation: "displaced archive root scan",
-            source,
-        })?;
-    let more_blocks_remain =
-        rows.valid() && rows.key().and_then(|key| key.first()) == Some(&ORDER_KEY_TAG);
-    Ok(finalize_fallback_root_page(
-        state,
-        query,
-        (
-            matches,
-            more_blocks_remain,
-            last_scanned_position,
-            blocks_scanned,
-            unavailable_in_scanned,
-        ),
-    ))
-}
-
-fn seek_fallback_initial_position(
-    store: &impl DisplacedArchiveRead,
-    query: RootSearchQuery<'_>,
-    iter: (
-        &mut rust_rocksdb::DBRawIteratorWithThreadMode<'_, DB>,
-        &mut Option<ArchiveEventContext>,
-    ),
-    match_state: (&mut u64, &mut Vec<DisplacedRootCandidate>),
-) -> Result<Option<ArchivePosition>, CanonicalStoreError> {
-    let (rows, context_cache) = iter;
-    let Some(cursor) = query.after else {
-        rows.seek_for_prev([HASH_POINTER_KEY_TAG]);
-        return Ok(None);
-    };
-    let anchor_block = seek_fallback_root_cursor(store, cursor, rows, context_cache)?;
-    let lookahead = query.limit.saturating_add(1);
-    let anchor_pos = ArchivePosition {
-        event_sequence: cursor.event_sequence,
-        height: cursor.height,
-        block_hash: cursor.block_hash,
-    };
-    let last_pos = cursor.protocol.map(|after_proto| {
-        append_matching_displaced_roots(
-            anchor_block.final_note_commitment_roots,
-            anchor_pos,
-            anchor_block.displacement_epoch,
-            anchor_block.header.block_time,
-            (query.root, lookahead, Some(after_proto)),
-            match_state,
-        );
-        anchor_pos
-    });
-    rows.prev();
-    Ok(last_pos)
-}
-
-fn finalize_fallback_root_page(
-    state: ArchiveState,
-    query: RootSearchQuery<'_>,
-    page_parts: (
-        Vec<DisplacedRootCandidate>,
-        bool,
-        Option<ArchivePosition>,
-        usize,
-        u64,
-    ),
-) -> DisplacedFinalRootPage {
-    let (
-        mut matches,
-        more_blocks_remain,
-        last_scanned_position,
-        blocks_scanned,
-        archive_unavailable_count,
-    ) = page_parts;
-    let (has_more, next_cursor) = if matches.len() > query.limit {
-        matches.truncate(query.limit);
-        (true, matches.last().map(cursor_for_candidate))
-    } else if more_blocks_remain {
-        (true, last_scanned_position.map(cursor_for_position))
-    } else {
-        (false, None)
-    };
-    let scan_complete = query.after.is_none() && !has_more;
-    DisplacedFinalRootPage {
-        matches,
-        has_more,
-        next_cursor,
-        coverage: Some(DisplacedRootArchiveCoverage {
-            activation_event_sequence: state.coverage.activation_event_sequence,
-            activation_epoch: state.coverage.activation_epoch,
-            activated_at: state.coverage.activated_at,
-            captured_block_count: state.block_count,
-            root_artifact_unavailable_count: archive_unavailable_count,
-        }),
-        scan_complete,
-        scanned_work: blocks_scanned,
-    }
-}
-
-fn seek_fallback_root_cursor(
-    store: &impl DisplacedArchiveRead,
-    cursor: &DisplacedRootCursor,
-    rows: &mut rust_rocksdb::DBRawIteratorWithThreadMode<'_, DB>,
-    context_cache: &mut Option<ArchiveEventContext>,
-) -> Result<DisplacedBlock, CanonicalStoreError> {
-    let key = encode_order_key(ArchivePosition {
-        event_sequence: cursor.event_sequence,
-        height: cursor.height,
-        block_hash: cursor.block_hash,
-    });
-    let encoded =
-        read_exact_row(store, &key, "displaced archive root cursor read")?.ok_or_else(|| {
-            CanonicalStoreError::displaced_archive(
-                "archive root cursor does not resolve an exact order row",
-            )
-        })?;
-    let block = decode_and_validate_record_cached(store, &key, &encoded, context_cache)?;
-    rows.seek(key);
-    Ok(block)
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "match helper inspects only decoded root metadata without allocating a DisplacedBlock"
-)]
-fn append_matching_displaced_roots(
-    maybe_roots: Option<BlockFinalNoteCommitmentRoots>,
-    position: ArchivePosition,
-    displacement_epoch: ChainEpochId,
-    block_time: i64,
-    filter: (FinalNoteCommitmentRoot, usize, Option<ShieldedProtocol>),
-    state: (&mut u64, &mut Vec<DisplacedRootCandidate>),
-) {
-    let (target_root, max_matches, after_protocol) = filter;
-    let (root_artifact_unavailable_count, matches) = state;
-    let Some(roots) = maybe_roots else {
-        if after_protocol.is_none() {
-            *root_artifact_unavailable_count = root_artifact_unavailable_count.saturating_add(1);
-        }
-        return;
-    };
-    for (protocol, root) in [
-        (ShieldedProtocol::Sapling, roots.sapling),
-        (ShieldedProtocol::Orchard, roots.orchard),
-        (ShieldedProtocol::Ironwood, roots.ironwood),
-    ] {
-        if after_protocol.is_some_and(|cursor_proto| protocol.id() <= cursor_proto.id()) {
-            continue;
-        }
-        if matches.len() >= max_matches {
-            break;
-        }
-        if root == Some(target_root) {
-            matches.push(DisplacedRootCandidate {
-                block_id: BlockId::new(position.height, position.block_hash),
-                protocol,
-                root: target_root,
-                displacement_event_sequence: position.event_sequence,
-                displacement_epoch,
-                block_time_unix_seconds: block_time,
-            });
-        }
     }
 }
 
@@ -1408,24 +941,25 @@ fn validate_root_index_state(
         &ROOT_BACKFILL_PROGRESS_KEY,
         "reorg archive root-backfill progress read",
     )?;
-    match (encoded_unavailable, encoded_progress) {
-        (Some(_), Some(_)) => Err(CanonicalStoreError::displaced_archive(
-            "archive root-backfill progress key exists alongside completed state",
-        )),
-        (Some(encoded), None) => {
-            let unavailable_count = decode_root_unavailable_state(&encoded)?;
-            if unavailable_count > archive_block_count {
-                return Err(CanonicalStoreError::displaced_archive(
-                    "archive unavailable-root count exceeds archived block count",
-                ));
-            }
-            validate_populated_root_index(db, archive_block_count, unavailable_count)
-        }
-        (None, Some(progress_bytes)) => {
-            validate_partial_backfill_progress(db, archive_block_count, &progress_bytes)
-        }
-        (None, None) => validate_absent_root_index(db),
+    // Canonical Schema v2 writes the root index with every archive event, so
+    // a pre-index archive or an interrupted pre-v2 backfill fails closed.
+    if encoded_progress.is_some() {
+        return Err(CanonicalStoreError::displaced_archive(
+            "archive carries a pre-Schema-v2 root-backfill progress key",
+        ));
     }
+    let encoded = encoded_unavailable.ok_or_else(|| {
+        CanonicalStoreError::displaced_archive(
+            "archive has no root-unavailable state; Canonical Schema v2 writes the root index with the archive",
+        )
+    })?;
+    let unavailable_count = decode_root_unavailable_state(&encoded)?;
+    if unavailable_count > archive_block_count {
+        return Err(CanonicalStoreError::displaced_archive(
+            "archive unavailable-root count exceeds archived block count",
+        ));
+    }
+    validate_populated_root_index(db, archive_block_count, unavailable_count)
 }
 
 fn validate_populated_root_index(
@@ -1433,7 +967,7 @@ fn validate_populated_root_index(
     archive_block_count: u64,
     recorded_unavailable: u64,
 ) -> Result<(), CanonicalStoreError> {
-    let summary = verify_expected_root_index_rows(db, None)?;
+    let summary = verify_expected_root_index_rows(db)?;
     if summary.observed_blocks != archive_block_count
         || summary.expected_unavailable != recorded_unavailable
     {
@@ -1441,36 +975,10 @@ fn validate_populated_root_index(
             "archive unavailable-root state does not match archived blocks",
         ));
     }
-    let actual_index_rows = count_and_validate_root_index_rows(db, None)?;
+    let actual_index_rows = count_and_validate_root_index_rows(db)?;
     if actual_index_rows != summary.expected_index_rows {
         return Err(CanonicalStoreError::displaced_archive(
             "archive root-index contains unexpected extra rows",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_partial_backfill_progress(
-    db: &DB,
-    archive_block_count: u64,
-    progress_bytes: &[u8],
-) -> Result<(), CanonicalStoreError> {
-    let (recorded_unavailable, last_order_key) = decode_backfill_progress(progress_bytes)?;
-    if recorded_unavailable > archive_block_count {
-        return Err(CanonicalStoreError::displaced_archive(
-            "archive backfill unavailable-root count exceeds archived block count",
-        ));
-    }
-    let summary = verify_expected_root_index_rows(db, Some(last_order_key))?;
-    if !summary.saw_limit_key || summary.expected_unavailable != recorded_unavailable {
-        return Err(CanonicalStoreError::displaced_archive(
-            "archive root-backfill progress marker does not match archived blocks",
-        ));
-    }
-    let actual_index_rows = count_and_validate_root_index_rows(db, Some(last_order_key))?;
-    if actual_index_rows != summary.expected_index_rows {
-        return Err(CanonicalStoreError::displaced_archive(
-            "archive root-index contains unexpected extra rows during backfill",
         ));
     }
     Ok(())
@@ -1480,12 +988,10 @@ struct ExpectedRootIndexSummary {
     observed_blocks: u64,
     expected_unavailable: u64,
     expected_index_rows: u64,
-    saw_limit_key: bool,
 }
 
 fn verify_expected_root_index_rows(
     db: &DB,
-    up_to_order_key: Option<[u8; ORDER_KEY_LENGTH]>,
 ) -> Result<ExpectedRootIndexSummary, CanonicalStoreError> {
     let family = db
         .cf_handle(DISPLACED_BLOCK_FACTS_COLUMN_FAMILY)
@@ -1499,7 +1005,6 @@ fn verify_expected_root_index_rows(
         observed_blocks: 0,
         expected_unavailable: 0,
         expected_index_rows: 0,
-        saw_limit_key: up_to_order_key.is_none(),
     };
     while rows.valid() {
         let Some((key, encoded_record)) = rows.item() else {
@@ -1507,14 +1012,6 @@ fn verify_expected_root_index_rows(
         };
         if key.first() != Some(&ORDER_KEY_TAG) {
             break;
-        }
-        if let Some(limit_key) = up_to_order_key {
-            if key > limit_key.as_slice() {
-                break;
-            }
-            if key == limit_key.as_slice() {
-                summary.saw_limit_key = true;
-            }
         }
         verify_block_expected_root_rows(db, key, encoded_record, &mut summary)?;
         rows.next();
@@ -1578,10 +1075,7 @@ fn verify_block_expected_root_rows(
     Ok(())
 }
 
-fn count_and_validate_root_index_rows(
-    db: &DB,
-    up_to_order_key: Option<[u8; ORDER_KEY_LENGTH]>,
-) -> Result<u64, CanonicalStoreError> {
+fn count_and_validate_root_index_rows(db: &DB) -> Result<u64, CanonicalStoreError> {
     let family = db
         .cf_handle(DISPLACED_BLOCK_FACTS_COLUMN_FAMILY)
         .ok_or_else(|| CanonicalStoreError::displaced_archive("archive column family is absent"))?;
@@ -1599,11 +1093,6 @@ fn count_and_validate_root_index_rows(
         }
         let (_, position, _) = decode_root_index_key(key)?;
         let _ = decode_root_index_value(encoded_val, position.event_sequence)?;
-        if up_to_order_key.is_some_and(|limit_key| encode_order_key(position) > limit_key) {
-            return Err(CanonicalStoreError::displaced_archive(
-                "archive root-index row exists past backfill progress marker",
-            ));
-        }
         actual_rows = actual_rows.checked_add(1).ok_or_else(|| {
             CanonicalStoreError::displaced_archive("archive root-index row count exceeds u64")
         })?;
@@ -1615,205 +1104,6 @@ fn count_and_validate_root_index_rows(
             source,
         })?;
     Ok(actual_rows)
-}
-
-fn validate_absent_root_index(db: &DB) -> Result<(), CanonicalStoreError> {
-    let family = db
-        .cf_handle(DISPLACED_BLOCK_FACTS_COLUMN_FAMILY)
-        .ok_or_else(|| CanonicalStoreError::displaced_archive("archive column family is absent"))?;
-    let mut options = ReadOptions::default();
-    options.fill_cache(false);
-    let mut rows = db.raw_iterator_cf_opt(&family, options);
-    rows.seek([ROOT_INDEX_KEY_TAG]);
-    let has_root_index = rows.valid()
-        && rows
-            .key()
-            .and_then(|key| key.first())
-            .is_some_and(|tag| *tag == ROOT_INDEX_KEY_TAG);
-    rows.status()
-        .map_err(|source| CanonicalStoreError::RocksDbOperation {
-            operation: "reorg archive root index admission check",
-            source,
-        })?;
-    if has_root_index {
-        return Err(CanonicalStoreError::displaced_archive(
-            "archive root-index rows exist without root-unavailable state",
-        ));
-    }
-    Ok(())
-}
-
-/// Populates missing `[0x04]`/`[0x05]` root-index rows in bounded batches for upgraded ready primaries.
-pub(super) fn backfill_displaced_root_index_if_absent(db: &DB) -> Result<(), CanonicalStoreError> {
-    backfill_displaced_root_index_with_batch_limit(db, BACKFILL_BATCH_BLOCKS)
-}
-
-fn backfill_displaced_root_index_with_batch_limit(
-    db: &DB,
-    batch_blocks: usize,
-) -> Result<(), CanonicalStoreError> {
-    let batch_blocks = batch_blocks.max(1);
-    let Some(encoded_state) =
-        read_exact_db_row(db, &STATE_KEY, "reorg archive backfill state read")?
-    else {
-        return Ok(());
-    };
-    if read_exact_db_row(
-        db,
-        &ROOT_UNAVAILABLE_STATE_KEY,
-        "reorg archive root-unavailable backfill check",
-    )?
-    .is_some()
-    {
-        return Ok(());
-    }
-    let state = decode_archive_state(&encoded_state)?;
-    let (mut unavailable_count, resume_after_key) = read_exact_db_row(
-        db,
-        &ROOT_BACKFILL_PROGRESS_KEY,
-        "reorg archive root-backfill progress read",
-    )?
-    .map(|encoded| decode_backfill_progress(&encoded))
-    .transpose()?
-    .map_or((0_u64, None), |(count, key)| (count, Some(key)));
-
-    let family = db
-        .cf_handle(DISPLACED_BLOCK_FACTS_COLUMN_FAMILY)
-        .ok_or_else(|| CanonicalStoreError::displaced_archive("archive column family is absent"))?;
-    let mut read_opts = ReadOptions::default();
-    read_opts.fill_cache(false);
-    let mut rows_iter = db.raw_iterator_cf_opt(&family, read_opts);
-    seek_backfill_start(&mut rows_iter, resume_after_key);
-
-    let mut staged_rows = Vec::with_capacity(batch_blocks.saturating_mul(3));
-    let mut batch_count = 0_usize;
-    while rows_iter.valid() {
-        let Some((key, encoded_record)) = rows_iter.item() else {
-            break;
-        };
-        if key.first() != Some(&ORDER_KEY_TAG) {
-            break;
-        }
-        stage_block_root_backfill(
-            key,
-            encoded_record,
-            &mut unavailable_count,
-            &mut staged_rows,
-        )?;
-        let progress_key: [u8; ORDER_KEY_LENGTH] = read_array(key, 0)?;
-        batch_count = batch_count.saturating_add(1);
-        rows_iter.next();
-
-        let has_more_order_rows = rows_iter.valid()
-            && rows_iter
-                .key()
-                .and_then(|next_key| next_key.first())
-                .is_some_and(|tag| *tag == ORDER_KEY_TAG);
-        if batch_count >= batch_blocks && has_more_order_rows {
-            let progress = encode_backfill_progress(unavailable_count, progress_key);
-            staged_rows.push((ROOT_BACKFILL_PROGRESS_KEY.to_vec(), progress.to_vec()));
-            write_backfill_root_batch_and_verify(db, &staged_rows, false)?;
-            staged_rows.clear();
-            batch_count = 0;
-        }
-    }
-    rows_iter
-        .status()
-        .map_err(|source| CanonicalStoreError::RocksDbOperation {
-            operation: "displaced archive root-index backfill scan",
-            source,
-        })?;
-    staged_rows.push((
-        ROOT_UNAVAILABLE_STATE_KEY.to_vec(),
-        encode_root_unavailable_state(unavailable_count).to_vec(),
-    ));
-    write_backfill_root_batch_and_verify(db, &staged_rows, true)?;
-    validate_root_index_state(db, state.block_count)
-}
-
-fn seek_backfill_start(
-    rows_iter: &mut rust_rocksdb::DBRawIteratorWithThreadMode<'_, DB>,
-    resume_after_key: Option<[u8; ORDER_KEY_LENGTH]>,
-) {
-    let Some(last_key) = resume_after_key else {
-        rows_iter.seek([ORDER_KEY_TAG]);
-        return;
-    };
-    rows_iter.seek(last_key);
-    if rows_iter.valid() && rows_iter.key() == Some(last_key.as_slice()) {
-        rows_iter.next();
-    }
-}
-
-fn stage_block_root_backfill(
-    key: &[u8],
-    encoded_record: &[u8],
-    unavailable_count: &mut u64,
-    staged_rows: &mut Vec<(Vec<u8>, Vec<u8>)>,
-) -> Result<(), CanonicalStoreError> {
-    let position = decode_order_key(key)?;
-    let borrowed = decode_borrowed_archive_record(encoded_record)?;
-    let replay = decode_canonical_block_replay(borrowed.replay_bytes).map_err(|source| {
-        CanonicalStoreError::displaced_archive(format!(
-            "archive canonical replay is invalid during backfill: {source}"
-        ))
-    })?;
-    append_root_index_rows(
-        RootIndexWriteInput {
-            position,
-            displacement_epoch: borrowed.displacement_epoch,
-            block_time: replay.facts().block_header.block_time,
-            roots: borrowed.final_note_commitment_roots,
-        },
-        unavailable_count,
-        staged_rows,
-    )
-}
-
-fn write_backfill_root_batch_and_verify(
-    db: &DB,
-    rows: &[(Vec<u8>, Vec<u8>)],
-    clear_progress_marker: bool,
-) -> Result<(), CanonicalStoreError> {
-    let family = db
-        .cf_handle(DISPLACED_BLOCK_FACTS_COLUMN_FAMILY)
-        .ok_or_else(|| CanonicalStoreError::displaced_archive("archive column family is absent"))?;
-    let mut batch = WriteBatch::default();
-    for (key, encoded) in rows {
-        batch.put_cf(&family, key, encoded);
-    }
-    if clear_progress_marker {
-        batch.delete_cf(&family, ROOT_BACKFILL_PROGRESS_KEY);
-    }
-    let mut write_opts = WriteOptions::default();
-    write_opts.disable_wal(false);
-    write_opts.set_sync(true);
-    db.write_opt(&batch, &write_opts)
-        .map_err(|source| CanonicalStoreError::RocksDbOperation {
-            operation: "displaced archive root-index backfill write",
-            source,
-        })?;
-    for (key, expected) in rows {
-        let observed = read_exact_db_row_uncached(db, key, "displaced archive backfill readback")?;
-        if observed.as_deref() != Some(expected.as_slice()) {
-            return Err(CanonicalStoreError::displaced_archive(
-                "archive root-index backfill row differs after synced write",
-            ));
-        }
-    }
-    if clear_progress_marker
-        && read_exact_db_row_uncached(
-            db,
-            &ROOT_BACKFILL_PROGRESS_KEY,
-            "displaced archive backfill marker clear readback",
-        )?
-        .is_some()
-    {
-        return Err(CanonicalStoreError::displaced_archive(
-            "archive root-backfill progress key persisted after completion",
-        ));
-    }
-    Ok(())
 }
 
 fn validate_latest_event_rows(
@@ -2103,33 +1393,6 @@ pub(super) fn first_displaced_block_hash_after_event(
             source,
         })?;
     Ok(None)
-}
-
-fn event_has_order_row(
-    store: &impl DisplacedArchiveRead,
-    event_sequence: u64,
-) -> Result<bool, CanonicalStoreError> {
-    let family = archive_family(store)?;
-    let mut options = ReadOptions::default();
-    options.fill_cache(false);
-    let mut rows = store.archive_db().raw_iterator_cf_opt(&family, options);
-    rows.seek_for_prev(encode_order_key(ArchivePosition {
-        event_sequence,
-        height: BlockHeight::new(u32::MAX),
-        block_hash: BlockHash::from_bytes([u8::MAX; 32]),
-    }));
-    let has_row = match rows.key() {
-        Some(key) if key.first() == Some(&ORDER_KEY_TAG) => {
-            decode_order_key(key)?.event_sequence == event_sequence
-        }
-        Some(_) | None => false,
-    };
-    rows.status()
-        .map_err(|source| CanonicalStoreError::RocksDbOperation {
-            operation: "displaced archive event existence read",
-            source,
-        })?;
-    Ok(has_row)
 }
 
 fn encode_event_context_key(event_sequence: u64) -> [u8; EVENT_CONTEXT_KEY_LENGTH] {
@@ -2481,32 +1744,6 @@ fn decode_root_unavailable_state(encoded: &[u8]) -> Result<u64, CanonicalStoreEr
         ));
     }
     Ok(u64::from_be_bytes(read_array(encoded, 1)?))
-}
-
-fn encode_backfill_progress(
-    unavailable_so_far: u64,
-    last_order_key: [u8; ORDER_KEY_LENGTH],
-) -> [u8; ROOT_BACKFILL_PROGRESS_VALUE_LENGTH] {
-    let mut encoded = [0; ROOT_BACKFILL_PROGRESS_VALUE_LENGTH];
-    encoded[0] = VERSION_ONE;
-    encoded[1..9].copy_from_slice(&unavailable_so_far.to_be_bytes());
-    encoded[9..].copy_from_slice(&last_order_key);
-    encoded
-}
-
-fn decode_backfill_progress(
-    encoded: &[u8],
-) -> Result<(u64, [u8; ORDER_KEY_LENGTH]), CanonicalStoreError> {
-    if encoded.len() != ROOT_BACKFILL_PROGRESS_VALUE_LENGTH || encoded.first() != Some(&VERSION_ONE)
-    {
-        return Err(CanonicalStoreError::displaced_archive(
-            "archive root-backfill progress state is not exact version-1 bytes",
-        ));
-    }
-    let unavailable_so_far = u64::from_be_bytes(read_array(encoded, 1)?);
-    let last_order_key = read_array(encoded, 9)?;
-    let _ = decode_order_key(&last_order_key)?;
-    Ok((unavailable_so_far, last_order_key))
 }
 
 fn encode_root_index_prefix(root: FinalNoteCommitmentRoot) -> [u8; 33] {
@@ -3058,77 +2295,6 @@ fn read_existing_test_archive(
         }
     }
     Ok((contexts, records, all_keys))
-}
-
-#[cfg(test)]
-pub(super) fn search_displaced_test_roots_fallback_with_cap(
-    secondary: &RocksDbCanonicalSecondary,
-    root: FinalNoteCommitmentRoot,
-    max_matches: usize,
-    max_scanned_blocks: usize,
-) -> Result<DisplacedFinalRootSearch, CanonicalStoreError> {
-    let Some(state) = read_archive_state(secondary)? else {
-        return Ok(DisplacedFinalRootSearch {
-            matches: Vec::new(),
-            coverage: None,
-            scan_complete: true,
-            has_more: false,
-            next_cursor: None,
-        });
-    };
-    let page = search_displaced_roots_fallback_with_cap(
-        secondary,
-        state,
-        RootSearchQuery {
-            root,
-            after: None,
-            limit: max_matches.min(MAX_PUBLIC_PAGE_LIMIT as usize),
-        },
-        max_scanned_blocks,
-    )?;
-    Ok(DisplacedFinalRootSearch {
-        matches: page.matches,
-        coverage: page.coverage,
-        scan_complete: page.scan_complete,
-        has_more: page.has_more,
-        next_cursor: page.next_cursor,
-    })
-}
-
-#[cfg(test)]
-pub(super) fn backfill_test_root_index_with_batch_limit(
-    store: &RocksDbCanonicalStore,
-    batch_blocks: usize,
-) -> Result<(), CanonicalStoreError> {
-    backfill_displaced_root_index_with_batch_limit(&store.bounded_open.db, batch_blocks)
-}
-
-#[cfg(test)]
-pub(super) fn stage_partial_test_root_backfill_first_block(
-    store: &RocksDbCanonicalStore,
-) -> Result<(), CanonicalStoreError> {
-    let db = &store.bounded_open.db;
-    let family = column_family(db, DISPLACED_BLOCK_FACTS_COLUMN_FAMILY)?;
-    let mut read_opts = ReadOptions::default();
-    read_opts.fill_cache(false);
-    let mut rows_iter = db.raw_iterator_cf_opt(&family, read_opts);
-    rows_iter.seek([ORDER_KEY_TAG]);
-    let Some((first_key, first_record)) = rows_iter.item() else {
-        return Err(CanonicalStoreError::displaced_archive(
-            "missing first displaced order row for partial backfill staging",
-        ));
-    };
-    let mut unavailable_count = 0_u64;
-    let mut staged_rows = Vec::new();
-    stage_block_root_backfill(
-        first_key,
-        first_record,
-        &mut unavailable_count,
-        &mut staged_rows,
-    )?;
-    let progress = encode_backfill_progress(unavailable_count, read_array(first_key, 0)?);
-    staged_rows.push((ROOT_BACKFILL_PROGRESS_KEY.to_vec(), progress.to_vec()));
-    write_backfill_root_batch_and_verify(db, &staged_rows, false)
 }
 
 #[cfg(test)]

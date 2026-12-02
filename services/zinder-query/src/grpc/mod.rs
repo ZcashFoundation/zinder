@@ -13,7 +13,6 @@ use zinder_proto::wire::{canonical_history_unavailable_status, encode_compact_ra
 use zinder_proto::{BoundaryError, status_with_reason, status_with_reason_and_metadata};
 use zinder_runtime::RetryPushback;
 use zinder_source::SourceError;
-use zinder_store::status_from_store_error;
 
 use crate::QueryError;
 
@@ -46,9 +45,6 @@ pub use request_limits::WALLET_QUERY_FIELD_LIMITS;
 /// `BadRequest`/`PreconditionFailure`/`ResourceInfo` detail per variant.
 #[must_use]
 pub fn status_from_query_error(error: &QueryError) -> Status {
-    if let QueryError::Store(store_error) = error {
-        return status_from_store_error(store_error);
-    }
     if let QueryError::CompactRangeEpochUnavailable { settled_tip, .. } = error {
         return status_with_reason_and_metadata(
             error.error_reason(),

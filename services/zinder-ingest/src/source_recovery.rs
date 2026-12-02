@@ -177,8 +177,7 @@ pub(crate) fn decide_recovery(
                 backoff: backoff.retry_exhausted,
             }
         }
-        IngestError::Store(_)
-        | IngestError::CanonicalStore(_)
+        IngestError::CanonicalStore(_)
         | IngestError::UnknownNodeSource { .. }
         | IngestError::CanonicalBlockConstruction(_)
         | IngestError::BlockingTaskFailed { .. }

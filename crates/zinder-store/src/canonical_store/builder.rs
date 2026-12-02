@@ -1895,10 +1895,13 @@ mod tests {
         assert_eq!(store.displaced_block_count()?, 2);
         assert_eq!(store.displaced_block_archive_coverage()?, Some(coverage));
 
-        let page = store.displaced_block_page(None, NonZeroU32::new(1).ok_or("zero limit")?)?;
+        let page =
+            store.displaced_block_summary_page(None, NonZeroU32::new(1).ok_or("zero limit")?)?;
         assert_eq!(page.blocks.len(), 1);
         assert!(page.has_more);
-        let newest = &page.blocks[0];
+        let newest = &store
+            .displaced_block_by_hash(page.blocks[0].block_hash)?
+            .ok_or("newest displaced block absent")?;
         assert_eq!(newest.header.height, BlockHeight::new(2));
         assert_eq!(newest.block_hash, BlockHash::from_bytes([22; 32]));
         assert_eq!(
@@ -1919,8 +1922,8 @@ mod tests {
         );
 
         let cursor = page.next_cursor.ok_or("lookahead page cursor absent")?;
-        let older =
-            store.displaced_block_page(Some(&cursor), NonZeroU32::new(1).ok_or("zero limit")?)?;
+        let older = store
+            .displaced_block_summary_page(Some(&cursor), NonZeroU32::new(1).ok_or("zero limit")?)?;
         assert_eq!(older.blocks.len(), 1);
         assert_eq!(older.blocks[0].header.height, BlockHeight::new(1));
         assert!(!older.has_more);
@@ -1934,12 +1937,12 @@ mod tests {
                 .height,
             BlockHeight::new(1)
         );
-        let event = store.displaced_blocks_for_event(2, NonZeroU32::new(1).ok_or("zero limit")?)?;
-        assert_eq!(event.len(), 1);
-        assert_eq!(event[0].header.height, BlockHeight::new(2));
         assert!(
             store
-                .newest_displaced_blocks(NonZeroU32::new(4_097).ok_or("zero oversized limit")?)
+                .displaced_block_summary_page(
+                    None,
+                    NonZeroU32::new(4_097).ok_or("zero oversized limit")?
+                )
                 .is_err()
         );
         Ok(())
@@ -2043,54 +2046,6 @@ mod tests {
             .db
             .put_cf(&archive_family, [0x00], original_state)?;
 
-        let first_key =
-            encode_test_order_key(2, BlockHeight::new(1), BlockHash::from_bytes([11; 32]));
-        store
-            .bounded_open
-            .db
-            .delete_cf(&archive_family, &first_key)?;
-        let range_error = store
-            .displaced_blocks_for_event(2, NonZeroU32::new(2).ok_or("zero limit")?)
-            .err()
-            .ok_or("missing exact event row must fail")?;
-        assert!(range_error.to_string().contains("exactly cover"));
-        store.bounded_open.db.put_cf(
-            &archive_family,
-            first_key,
-            encode_test_archive_record(
-                displaced_archive_block_one()?,
-                ChainEpochId::new(2),
-                UnixTimestampMillis::new(1_750_000_000_002),
-                None,
-                None,
-            )?,
-        )?;
-
-        let extra_replay =
-            displaced_archive_coinbase_replay(BlockHeight::new(3), [33; 32], [22; 32])?;
-        let extra_key =
-            encode_test_order_key(2, BlockHeight::new(3), BlockHash::from_bytes([33; 32]));
-        store.bounded_open.db.put_cf(
-            &archive_family,
-            &extra_key,
-            encode_test_archive_record(
-                extra_replay,
-                ChainEpochId::new(2),
-                UnixTimestampMillis::new(1_750_000_000_002),
-                None,
-                None,
-            )?,
-        )?;
-        let extra_error = store
-            .displaced_blocks_for_event(2, NonZeroU32::new(2).ok_or("zero limit")?)
-            .err()
-            .ok_or("extra event row above the reverted range must fail")?;
-        assert!(extra_error.to_string().contains("canonical reorg event"));
-        store
-            .bounded_open
-            .db
-            .delete_cf(&archive_family, extra_key)?;
-
         let (raw_mismatch_replay, _) = displaced_archive_block_two()?;
         let roots = displaced_archive_roots();
         let second_key =
@@ -2107,7 +2062,7 @@ mod tests {
             )?,
         )?;
         let raw_error = store
-            .newest_displaced_blocks(NonZeroU32::new(2).ok_or("zero limit")?)
+            .displaced_block_by_hash(BlockHash::from_bytes([22; 32]))
             .err()
             .ok_or("raw digest mismatch must fail")?;
         assert!(raw_error.to_string().contains("raw block bytes"));
@@ -2129,7 +2084,7 @@ mod tests {
             replay(BlockHeight::new(2), [22; 32], [11; 32]).into_bytes(),
         )?;
         let zero_coinbase_error = store
-            .newest_displaced_blocks(NonZeroU32::new(1).ok_or("zero limit")?)
+            .displaced_block_by_hash(BlockHash::from_bytes([22; 32]))
             .err()
             .ok_or("archive replay without coinbase must fail")?;
         assert!(
@@ -2140,7 +2095,7 @@ mod tests {
 
         overwrite_second_archive_replay(&store, displaced_archive_late_coinbase_replay()?)?;
         let late_coinbase_error = store
-            .newest_displaced_blocks(NonZeroU32::new(1).ok_or("zero limit")?)
+            .displaced_block_by_hash(BlockHash::from_bytes([22; 32]))
             .err()
             .ok_or("archive replay with a late coinbase must fail")?;
         assert!(late_coinbase_error.to_string().contains("tx[0]"));
@@ -3586,15 +3541,15 @@ mod tests {
             Network::ZcashTestnet.genesis_hash().as_bytes(),
         );
         add_tree_state_checkpoint(&mut block)?;
-        let expected_split = crate::canonical_store::settled_segments::store_access::encode_split_live_tail_from_build_block(
+        let expected_tail = crate::canonical_store::settled_segments::store_access::encode_live_tail_from_build_block(
             &block,
             stored_set,
         )?;
         let expected_live_tail_block_logical_bytes =
-            4_u64 + u64::try_from(expected_split.block_bytes.len())?;
+            4_u64 + u64::try_from(expected_tail.block_bytes.len())?;
         let expected_live_tail_raw_block_logical_bytes = 4_u64
             + u64::try_from(
-                expected_split
+                expected_tail
                     .raw_block_bytes
                     .as_ref()
                     .ok_or("raw tail must be present under All")?
@@ -3647,14 +3602,14 @@ mod tests {
         use crate::canonical_store::{
             block_load::{encode_block_position, encode_tree_state_checkpoint},
             rocksdb::TREE_STATE_CHECKPOINT_COLUMN_FAMILY,
-            settled_segments::store_access::encode_split_live_tail_from_build_block,
+            settled_segments::store_access::encode_live_tail_from_build_block,
         };
 
         let temporary = TempDir::new()?;
         let mut store = explorer_all_blobs_builder(&temporary.path().join("canonical"))?;
         let stored_set = store.build_plan.stored_set();
         let reference = explorer_block_with_every_family()?;
-        let expected_split = encode_split_live_tail_from_build_block(&reference, stored_set)?;
+        let expected_tail = encode_live_tail_from_build_block(&reference, stored_set)?;
         let checkpoint = reference
             .tree_state_checkpoint
             .as_ref()
@@ -3680,16 +3635,13 @@ mod tests {
         };
         let stored_live_tail =
             stored(LIVE_TAIL_BLOCK_COLUMN_FAMILY)?.ok_or("live_tail_block row must exist")?;
-        assert_eq!(stored_live_tail, expected_split.block_bytes);
+        assert_eq!(stored_live_tail, expected_tail.block_bytes);
         let (decoded_compact, _) =
             LiveTailBlockRecord::decode_compact_block_v1(&stored_live_tail, BlockHeight::new(1))?;
         assert_eq!(decoded_compact, reference.compact_block);
         let stored_live_raw = stored(LIVE_TAIL_RAW_BLOCK_COLUMN_FAMILY)?
             .ok_or("live_tail_raw_block row must exist")?;
-        assert_eq!(
-            Some(stored_live_raw.clone()),
-            expected_split.raw_block_bytes
-        );
+        assert_eq!(Some(stored_live_raw.clone()), expected_tail.raw_block_bytes);
         let decoded_raw = LiveTailRawBlock::decode_v1(&stored_live_raw)?;
         assert_eq!(
             decoded_raw.raw_block_bytes,
@@ -3704,7 +3656,7 @@ mod tests {
         );
         assert_eq!(
             evidence.live_tail_block_logical_bytes,
-            4 + u64::try_from(expected_split.block_bytes.len())?
+            4 + u64::try_from(expected_tail.block_bytes.len())?
         );
         assert_eq!(
             evidence.live_tail_raw_block_logical_bytes,

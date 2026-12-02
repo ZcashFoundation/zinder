@@ -625,13 +625,13 @@ fn segment_catalog_roundtrip_validation_and_hmac() -> Result<()> {
     );
     ensure!(catalog.entries[0].shielded.canonical_filename()? == "0000000001-0000000002.zshrng02");
 
-    let bin = catalog.encode_v1()?;
-    let decoded_bin = SegmentCatalog::decode_v1(&bin)?;
+    let bin = catalog.to_binary_vec()?;
+    let decoded_bin = SegmentCatalog::from_binary_slice(&bin)?;
     ensure!(decoded_bin == catalog);
     let mut trailing = bin;
     trailing.push(0);
     ensure!(matches!(
-        SegmentCatalog::decode_v1(&trailing),
+        SegmentCatalog::from_binary_slice(&trailing),
         Err(SegmentCatalogError::InvalidFormat(_))
     ));
 
@@ -736,14 +736,14 @@ fn segment_catalog_rejects_mismatched_network_schema_checkpoint_and_magic() -> R
         Err(SegmentCatalogError::ChainLinkage(_))
     ));
 
-    let mut bad_magic = catalog.encode_v1()?;
+    let mut bad_magic = catalog.to_binary_vec()?;
     bad_magic[0] ^= 0xFF;
     ensure!(matches!(
-        SegmentCatalog::decode_v1(&bad_magic),
+        SegmentCatalog::from_binary_slice(&bad_magic),
         Err(SegmentCatalogError::InvalidFormat(_))
     ));
     ensure!(matches!(
-        SegmentCatalog::decode_v1(&bad_magic[..bad_magic.len() - 4]),
+        SegmentCatalog::from_binary_slice(&bad_magic[..bad_magic.len() - 4]),
         Err(SegmentCatalogError::InvalidFormat(_))
     ));
     Ok(())

@@ -5,7 +5,7 @@
 //! owns the one table that maps each [`ErrorReason`] to its canonical gRPC
 //! `Code` and retry disposition, and the one `status_with_reason`
 //! constructor every surface calls to build a `Status`. Boundary error enums
-//! (`QueryError`, `StoreError`, `ExplorerError`) keep a `fn error_reason(&self)
+//! (`QueryError`, `ExplorerError`) keep a `fn error_reason(&self)
 //! -> ErrorReason` next to their own definition and route their `Status`
 //! through this seam; the proto enum is the vocabulary and this table is the
 //! code-plus-retry authority.
@@ -206,7 +206,7 @@ pub fn status_for_reason(reason: ErrorReason, message: impl Into<String>) -> Sta
 
 /// A boundary error enum that names its stable [`ErrorReason`].
 ///
-/// Each library boundary (`QueryError`, `StoreError`, `ExplorerError`)
+/// Each library boundary (`QueryError`, `ExplorerError`)
 /// implements this next to its definition so the reason lives with the variant
 /// it describes, while code and retry stay centralized in `reason_policy`.
 pub trait BoundaryError {

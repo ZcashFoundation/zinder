@@ -92,9 +92,8 @@ pub use construction_manifest::{
     CANONICAL_CONSTRUCTION_MANIFEST_FORMAT_VERSION, CanonicalConstructionManifestBinding,
 };
 pub use displaced_archive::{
-    ArchivedDisplacedBlockSummary, DisplacedBlockCursor, DisplacedBlockPage,
-    DisplacedBlockSummaryPage, DisplacedFinalRootPage, DisplacedFinalRootSearch,
-    DisplacedRootCursor,
+    ArchivedDisplacedBlockSummary, DisplacedBlockCursor, DisplacedBlockSummaryPage,
+    DisplacedFinalRootPage, DisplacedRootCursor,
 };
 pub use encoded_compact_range::{
     EncodedCompactBlockLink, EncodedCompactBlockOutput, EncodedCompactBlockPayload,

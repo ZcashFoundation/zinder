@@ -25,9 +25,8 @@ use super::super::CanonicalSequenceCheckpoint;
 use super::{ByteReader, SettledSegmentsError, VerifiedDir};
 
 pub use zinder_segments::catalog::{
-    RAW_BLOCK_SEGMENT_DIR, RAW_BLOCK_SEGMENT_EXT, SEGMENTS_DIR_NAME, SEGMENTS_MANIFEST_FILE_NAME,
-    SHIELDED_SEGMENT_DIR, SHIELDED_SEGMENT_EXT, SUPPLEMENT_SEGMENT_DIR, SUPPLEMENT_SEGMENT_EXT,
-    validate_settled_segment_filename,
+    RAW_BLOCK_SEGMENT_DIR, SEGMENTS_DIR_NAME, SEGMENTS_MANIFEST_FILE_NAME, SHIELDED_SEGMENT_DIR,
+    SUPPLEMENT_SEGMENT_DIR, validate_settled_segment_filename,
 };
 /// Staging directory name under `<store_root>/segments` holding in-flight files.
 pub const SEGMENTS_STAGING_DIR_NAME: &str = ".staging";
