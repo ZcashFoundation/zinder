@@ -1578,6 +1578,26 @@ where
         .await
     }
 
+    async fn transaction_status(
+        &self,
+        transaction_id: TransactionId,
+        at_epoch_id: Option<ChainEpochId>,
+    ) -> Result<TransactionStatus, QueryError> {
+        serving_read::run(
+            "transaction_status",
+            self.pin(at_epoch_id),
+            move |pair| async move {
+                let mut lookup =
+                    Self::canonical_transaction(&pair, transaction_id, at_epoch_id).await?;
+                if let TxStatus::Mined(mined) = &mut lookup.status {
+                    mined.raw_transaction_bytes = None;
+                }
+                Ok(lookup)
+            },
+        )
+        .await
+    }
+
     async fn transactions_in_order(
         &self,
         transaction_ids: Vec<TransactionId>,

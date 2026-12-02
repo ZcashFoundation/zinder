@@ -85,6 +85,7 @@ pub(crate) async fn query_transaction_detail(
         .transaction(Request::new(wallet::TransactionRequest {
             transaction_id: encode_rpc_transaction_id_hex(transaction_id),
             at_epoch_id: inner.at_epoch_id,
+            status_only: false,
         }))
         .await?
         .into_inner();

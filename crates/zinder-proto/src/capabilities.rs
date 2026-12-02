@@ -108,6 +108,15 @@ pub const WALLET_READ_SUBTREE_ROOTS_IRONWOOD_V1: &str = "wallet.read.subtree_roo
 /// [`WALLET_READ_TRANSACTION_BYTES_V1`] and
 /// [`WALLET_READ_TRANSACTION_BYTES_V2`].
 pub const WALLET_READ_TRANSACTION_BY_ID_V2: &str = "wallet.read.transaction_by_id_v2";
+/// `status_only` on `WalletQuery.Transaction`.
+///
+/// Since contract revision 18, a request that sets `status_only` gets the
+/// mined location and chain context without `raw_transaction_bytes`, so a
+/// located transaction whose body the server cannot supply still answers
+/// instead of failing with `TRANSACTION_BODY_UNAVAILABLE`. Mempool and
+/// absence answers are unchanged. A server without this capability ignores
+/// the field, so a client checks it before setting `status_only`.
+pub const WALLET_READ_TRANSACTION_STATUS_V1: &str = "wallet.read.transaction_status_v1";
 /// Field capability promising `raw_transaction_bytes` for every mined
 /// transaction on the mined arm of `WalletQuery.Transaction`, for the life of
 /// the process.
@@ -870,6 +879,12 @@ pub const CAPABILITIES: &[CapabilitySpec] = &[
         WALLET_READ_TRANSACTION_BY_ID_V2,
         CapabilitySurface::Wallet,
         Some("zinder.v1.wallet.WalletQuery.Transaction"),
+        AdvertisePolicy::AlwaysOn,
+    ),
+    CapabilitySpec::new(
+        WALLET_READ_TRANSACTION_STATUS_V1,
+        CapabilitySurface::Wallet,
+        None,
         AdvertisePolicy::AlwaysOn,
     ),
     CapabilitySpec::new(
