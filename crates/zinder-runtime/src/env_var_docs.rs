@@ -2266,7 +2266,7 @@ const POSTGRES_AND_SEGMENT_STORE_DOCS: &[EnvVarDoc] = &[
         requirement: Requirement::Optional,
         sensitive: false,
         description: "PostgreSQL `SET LOCAL statement_timeout` transaction guard in milliseconds. \
-                      Defaults to 30000.",
+                      Defaults to 15000. See [PostgreSQL statement timeout](#postgresql-statement-timeout).",
     },
     EnvVarDoc {
         name: "ZINDER_STORAGE__SEGMENT_STORE__BACKEND",

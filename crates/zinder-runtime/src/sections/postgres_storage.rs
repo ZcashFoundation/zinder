@@ -27,7 +27,7 @@ pub const DEFAULT_POSTGRES_MAX_CONNECTIONS: u16 = 8;
 /// Default PostgreSQL TCP/TLS dial timeout in milliseconds.
 pub const DEFAULT_POSTGRES_CONNECT_TIMEOUT_MS: u64 = 10_000;
 /// Default PostgreSQL per-transaction `SET LOCAL statement_timeout` in milliseconds.
-pub const DEFAULT_POSTGRES_STATEMENT_TIMEOUT_MS: u64 = 30_000;
+pub const DEFAULT_POSTGRES_STATEMENT_TIMEOUT_MS: u64 = 15_000;
 /// Default AWS region label for Cloudflare R2 S3 requests.
 pub const DEFAULT_SEGMENT_STORE_REGION: &str = "auto";
 /// Default S3/HTTP object request timeout in milliseconds.
@@ -184,7 +184,7 @@ pub struct PostgresStorageSection {
     /// PostgreSQL TCP + TLS dial timeout in milliseconds. Defaults to 10000.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub connect_timeout_ms: Option<u64>,
-    /// Per-transaction `SET LOCAL statement_timeout` guard in milliseconds. Defaults to 30000.
+    /// Per-transaction `SET LOCAL statement_timeout` guard in milliseconds. Defaults to 15000.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub statement_timeout_ms: Option<u64>,
 }

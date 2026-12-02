@@ -246,7 +246,7 @@ Every `ZINDER_*` variable maps directly into the unified `ZinderConfig` schema (
 | `ZINDER_STORAGE__POSTGRES__SSL_ROOT_CERT_PATH` | zinder-ingest, zinder-compat-lightwalletd, zinder-explorer | Optional | `storage.postgres.ssl_root_cert_path` | Path to a PEM CA certificate bundle used when verifying PostgreSQL TLS connections. Mutually exclusive with `ZINDER_STORAGE__POSTGRES__SSL_ROOT_CERT_PEM`. |
 | `ZINDER_STORAGE__POSTGRES__MAX_CONNECTIONS` | zinder-ingest, zinder-compat-lightwalletd, zinder-explorer | Optional | `storage.postgres.max_connections` | Maximum pooled PostgreSQL connections per process. Must be greater than zero. Defaults to 8. |
 | `ZINDER_STORAGE__POSTGRES__CONNECT_TIMEOUT_MS` | zinder-ingest, zinder-compat-lightwalletd, zinder-explorer | Optional | `storage.postgres.connect_timeout_ms` | PostgreSQL TCP and TLS dial timeout in milliseconds. Defaults to 10000. |
-| `ZINDER_STORAGE__POSTGRES__STATEMENT_TIMEOUT_MS` | zinder-ingest, zinder-compat-lightwalletd, zinder-explorer | Optional | `storage.postgres.statement_timeout_ms` | PostgreSQL `SET LOCAL statement_timeout` transaction guard in milliseconds. Defaults to 30000. |
+| `ZINDER_STORAGE__POSTGRES__STATEMENT_TIMEOUT_MS` | zinder-ingest, zinder-compat-lightwalletd, zinder-explorer | Optional | `storage.postgres.statement_timeout_ms` | PostgreSQL `SET LOCAL statement_timeout` transaction guard in milliseconds. Defaults to 15000. See [PostgreSQL statement timeout](#postgresql-statement-timeout). |
 | `ZINDER_STORAGE__SEGMENT_STORE__BACKEND` | zinder-ingest, zinder-compat-lightwalletd, zinder-explorer | When `storage.engine=postgres` | `storage.segment_store.backend` | External settled-segment object store backend (`fs`, `s3`, or read-only `http`). Required when `storage.engine=postgres`. |
 | `ZINDER_STORAGE__SEGMENT_STORE__PATH` | zinder-ingest, zinder-compat-lightwalletd, zinder-explorer | When `storage.segment_store.backend=fs` | `storage.segment_store.path` | Local filesystem directory storing immutable settled segments when `storage.segment_store.backend=fs`. |
 | `ZINDER_STORAGE__SEGMENT_STORE__PUBLIC_BASE_URL` | zinder-compat-lightwalletd, zinder-explorer | When `storage.segment_store.backend=http` | `storage.segment_store.public_base_url` | Read-only HTTP/HTTPS base URL used by byte-range readers when `storage.segment_store.backend=http`. Redacted in `--print-config` and structured logs. (sensitive; redacted) |
@@ -391,6 +391,21 @@ Every `ZINDER_*` variable maps directly into the unified `ZinderConfig` schema (
 | `ZINDER_EXPLORER__TLS__KEY_PATH` | zinder-explorer | Optional | `explorer.tls.key_path` | Path to the server PEM private key. Mutually exclusive with the inline key. |
 | `ZINDER_EXPLORER__TLS__KEY_PEM` | zinder-explorer | Optional | `explorer.tls.key_pem` | Inline server PEM private key. Mutually exclusive with the key path. (sensitive; redacted) |
 <!-- env-var-table:public-interfaces:end -->
+
+### PostgreSQL statement timeout
+
+`ZINDER_STORAGE__POSTGRES__STATEMENT_TIMEOUT_MS` defaults to 15000. Builds
+with single-statement reads require a positive server-side timeout for the
+reader login role at or below the Zinder setting. To use the default, replace
+`<reader>` with your PostgreSQL reader role in the following command.
+
+```sql
+ALTER ROLE <reader> SET statement_timeout = '15s';
+```
+
+Recycle existing reader connections to pick up the role setting. If a reader
+connection has no timeout or one above the Zinder setting, reads use an
+explicit transaction with `SET LOCAL statement_timeout`.
 
 ### Browser access
 

@@ -538,15 +538,11 @@ impl<QueryApi: Sync> LightwalletdGrpcAdapter<QueryApi> {
         // appear both in a later page and as an event, and an evicted
         // transaction may be added again. lightwalletd sends each txid once
         // per block interval, so the stream drops txids it already sent.
-        let first_page = mempool_surface
-            .mempool_snapshot_page(LIGHTWALLETD_MEMPOOL_SNAPSHOT_PAGE_SIZE, None)
+        let (first_page, event_stream) = mempool_surface
+            .open_mempool_stream(LIGHTWALLETD_MEMPOOL_SNAPSHOT_PAGE_SIZE)
             .await
             .map_err(status_from_mempool_surface_error)?;
         let snapshot_chain_epoch_id = first_page.chain_epoch_id;
-        let event_stream = mempool_surface
-            .mempool_events(first_page.events_resume_cursor.clone())
-            .await
-            .map_err(status_from_mempool_surface_error)?;
         let entry_stream = mempool_snapshot_entries(mempool_surface, first_page).chain(
             stream::StreamExt::filter_map(event_stream, added_mempool_entry),
         );

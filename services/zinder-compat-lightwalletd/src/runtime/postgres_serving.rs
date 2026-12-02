@@ -411,10 +411,7 @@ impl EpochFloor {
                 self.0.id.value() - observed.id.value(),
                 Some(self.0.visible_tip_height.value()),
             )),
-            std::cmp::Ordering::Equal
-                if observed.visible_tip_height != self.0.visible_tip_height
-                    || observed.visible_tip_hash != self.0.visible_tip_hash =>
-            {
+            std::cmp::Ordering::Equal if observed != self.0 => {
                 Err(ReadinessState::not_ready(ReadinessCause::SchemaMismatch))
             }
             std::cmp::Ordering::Equal => Ok(false),
@@ -447,7 +444,7 @@ fn publish_pg_readiness(
     mempool_live: bool,
 ) {
     let visible_height = Some(fence.epoch.visible_tip_height.value());
-    let expired_for = Duration::from_millis(fence.lease_expires_in_ms.unsigned_abs());
+    let expired_for = Duration::from_millis(fence.lease_expires_in_ms.min(0).unsigned_abs());
     let within_ceiling = fence.owner_id.is_some() && expired_for < staleness_ceiling;
     let writer_unavailable = !fence.lease_active && !within_ceiling;
     let dependency = if writer_unavailable {
@@ -628,6 +625,17 @@ mod tests {
                 ..
             })
         ));
+        let settled_conflict = ChainEpoch {
+            settled_tip_hash: BlockHash::from_bytes([3; 32]),
+            ..published
+        };
+        assert!(matches!(
+            floor.advance(settled_conflict),
+            Err(ReadinessState {
+                cause: ReadinessCause::SchemaMismatch,
+                ..
+            })
+        ));
         assert_eq!(floor.0, published);
 
         let reorg = epoch(21, 99);
@@ -687,6 +695,18 @@ mod tests {
                 cause: ReadinessCause::WriterStatusUnavailable,
             }]
         );
+
+        fence.lease_expires_in_ms = 301_000;
+        publish_pg_readiness(&readiness, &fence, ceiling, true);
+        let future_expiry = readiness.runtime().report();
+        assert!(matches!(
+            future_expiry.cause,
+            ReadinessCause::ServingPairStale {
+                staleness_seconds: 0,
+                ..
+            }
+        ));
+        assert_eq!(future_expiry.degraded, []);
 
         fence.lease_active = true;
         fence.lease_expires_in_ms = 1_000;
