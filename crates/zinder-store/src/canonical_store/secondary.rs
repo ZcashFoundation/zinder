@@ -794,6 +794,15 @@ impl RocksDbCanonicalSecondary {
         self.build_plan.network()
     }
 
+    /// Returns whether this secondary currently holds an admitted READY view.
+    ///
+    /// A failed `try_catch_up` clears the view after advancing `RocksDB`, so callers
+    /// sharing one secondary must reject reads until a later catch-up succeeds.
+    #[must_use]
+    pub const fn has_admitted_view(&self) -> bool {
+        self.read_caches.live_tail.is_some()
+    }
+
     fn validate_catch_up_identity(
         &self,
         opened_control: &super::control::DecodedStoreControl,

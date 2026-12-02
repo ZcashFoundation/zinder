@@ -922,6 +922,12 @@ fn shared_read_error(error: Arc<StorageReadError>) -> QueryError {
             family,
             reason: reason.clone(),
         },
+        E::InvalidRequest { ref reason } => E::InvalidRequest {
+            reason: reason.clone(),
+        },
+        E::AdmissionRefused { ref reason } => E::AdmissionRefused {
+            reason: reason.clone(),
+        },
         E::Cancelled => E::Cancelled,
     };
     QueryError::canonical_read(copy)

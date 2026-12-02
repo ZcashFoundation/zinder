@@ -1,13 +1,14 @@
-//! Shared canonical secondary access and projection helpers for `ExplorerQuery`.
+//! Shared engine-neutral canonical read source and projection helpers for `ExplorerQuery`.
 
-use std::sync::Arc;
+use std::{future::Future, pin::Pin, sync::Arc};
 
+use arc_swap::ArcSwapOption;
 use parking_lot::RwLock;
 use prost::Message as _;
 use tonic::Status;
 use zinder_core::{
-    BlockHeaderArtifact, BlockHeight, CanonicalBlockFacts, ChainEpoch, ChainEpochId,
-    TransactionIntrinsicValueBalances,
+    BlockHeaderArtifact, BlockHeight, CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch,
+    ChainEpochId, TransactionIntrinsicValueBalances,
     wire::{decode_rpc_block_hash_hex, encode_rpc_block_hash_hex, encode_rpc_transaction_id_hex},
 };
 use zinder_proto::v1::{
@@ -18,95 +19,240 @@ use zinder_proto::v1::{
     },
     wallet,
 };
+use zinder_query::{CanonicalReader, RocksDbLockedCanonicalReader, StorageReadError};
 use zinder_store::{CanonicalStoreError, RocksDbCanonicalSecondary};
 
 use super::error::ExplorerError;
 
-/// Shared lock-protected canonical secondary store handle.
+/// Shared lock-protected `RocksDB` canonical secondary handle.
 pub(crate) type SharedCanonicalSecondary = Arc<RwLock<RocksDbCanonicalSecondary>>;
 
-/// Fails a handler when the explorer binary or test adapter was built without
-/// a canonical secondary store.
-pub(crate) fn canonical_store_not_configured(method: &'static str) -> Status {
-    ExplorerError::dependency_not_configured(format!(
-        "{method} requires canonical-store reads, which are not configured on this explorer",
-    ))
-    .into()
+/// Lock-free replaceable canonical reader slot for engine-neutral runtimes.
+pub type SharedCanonicalReaderSlot = Arc<ArcSwapOption<Arc<dyn CanonicalReader>>>;
+
+/// Asynchronous hook that refreshes a reader slot toward the latest writer state.
+pub type CanonicalCatchupFn =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<(), Status>> + Send>> + Send + Sync>;
+
+/// Engine-neutral canonical source backing `ExplorerQuery` handlers.
+#[derive(Clone)]
+pub struct ExplorerCanonicalSource {
+    backing: CanonicalSourceBacking,
 }
 
-/// Converts a canonical storage failure into a boundary `Status`.
-#[allow(
-    clippy::needless_pass_by_value,
-    reason = "used directly as a Result::map_err callback consuming CanonicalStoreError"
-)]
-pub(crate) fn internal_canonical_error(error: CanonicalStoreError) -> Status {
-    ExplorerError::internal(format!("canonical store read failed: {error}")).into()
+#[derive(Clone)]
+enum CanonicalSourceBacking {
+    ReaderSlot {
+        slot: SharedCanonicalReaderSlot,
+        catch_up: Option<CanonicalCatchupFn>,
+    },
+    RocksDbSecondary(SharedCanonicalSecondary),
 }
 
-/// Error adapter for `visit_block_replay_facts_at_heights` callbacks.
-pub(crate) enum CanonicalReplayVisitError {
-    Canonical(CanonicalStoreError),
-    Status(Status),
-}
-
-impl From<CanonicalStoreError> for CanonicalReplayVisitError {
-    fn from(error: CanonicalStoreError) -> Self {
-        Self::Canonical(error)
+impl ExplorerCanonicalSource {
+    /// Builds a source pinned permanently to a single admitted [`CanonicalReader`].
+    #[must_use]
+    pub fn from_reader(reader: Arc<dyn CanonicalReader>) -> Self {
+        let slot = Arc::new(ArcSwapOption::from_pointee(reader));
+        Self {
+            backing: CanonicalSourceBacking::ReaderSlot {
+                slot,
+                catch_up: None,
+            },
+        }
     }
-}
 
-impl From<Status> for CanonicalReplayVisitError {
-    fn from(status: Status) -> Self {
-        Self::Status(status)
+    /// Builds a source backed by an asynchronously refreshed [`CanonicalReader`] slot.
+    #[must_use]
+    pub fn from_reader_slot(
+        slot: SharedCanonicalReaderSlot,
+        catch_up: Option<CanonicalCatchupFn>,
+    ) -> Self {
+        Self {
+            backing: CanonicalSourceBacking::ReaderSlot { slot, catch_up },
+        }
     }
-}
 
-impl From<CanonicalReplayVisitError> for Status {
-    fn from(error: CanonicalReplayVisitError) -> Self {
-        match error {
-            CanonicalReplayVisitError::Canonical(canonical) => internal_canonical_error(canonical),
-            CanonicalReplayVisitError::Status(status) => status,
+    /// Adapts a shared `RocksDB` canonical secondary without breaking existing callers/tests.
+    #[must_use]
+    pub(crate) fn from_rocksdb_secondary(secondary: SharedCanonicalSecondary) -> Self {
+        Self {
+            backing: CanonicalSourceBacking::RocksDbSecondary(secondary),
+        }
+    }
+
+    /// Best-effort non-blocking snapshot of current history bounds and visible epoch.
+    pub(crate) fn try_snapshot_bounds_and_epoch(
+        &self,
+    ) -> Option<(CanonicalHistoryBounds, ChainEpoch)> {
+        match &self.backing {
+            CanonicalSourceBacking::ReaderSlot { slot, .. } => {
+                let guard = slot.load();
+                guard
+                    .as_ref()
+                    .map(|reader| (reader.history_bounds(), reader.chain_epoch()))
+            }
+            CanonicalSourceBacking::RocksDbSecondary(secondary) => {
+                let guard = secondary.try_read()?;
+                if !guard.has_admitted_view() {
+                    return None;
+                }
+                let bounds = guard.history_bounds();
+                let epoch = guard.chain_epoch().ok()?;
+                drop(guard);
+                Some((bounds, epoch))
+            }
+        }
+    }
+
+    /// Reports whether canonical storage holds a writer-admitted activation schedule.
+    pub(crate) async fn has_local_network_upgrade_schedule(&self) -> Result<bool, Status> {
+        match &self.backing {
+            CanonicalSourceBacking::ReaderSlot { slot, .. } => Ok(slot
+                .load()
+                .as_ref()
+                .is_some_and(|reader| reader.network_upgrade_schedule().is_some())),
+            CanonicalSourceBacking::RocksDbSecondary(secondary) => {
+                let store = Arc::clone(secondary);
+                tokio::task::spawn_blocking(move || {
+                    let guard = store.read();
+                    if !guard.has_admitted_view() {
+                        return Err(ExplorerError::unsatisfied_precondition(
+                            "canonical secondary has no admitted READY view",
+                        )
+                        .into());
+                    }
+                    Ok(guard.network_upgrade_schedule().is_some())
+                })
+                .await
+                .map_err(|error| {
+                    Status::from(ExplorerError::internal(format!(
+                        "canonical read task failed: {error}"
+                    )))
+                })?
+            }
+        }
+    }
+
+    /// Resolves a canonical reader guaranteed valid for `at_epoch_id` (or the current
+    /// visible epoch when `None`), failing with `FAILED_PRECONDITION` when absent or displaced.
+    pub(crate) async fn resolve_pinned_reader(
+        &self,
+        at_epoch_id: Option<u64>,
+    ) -> Result<(Arc<dyn CanonicalReader>, ChainEpoch), Status> {
+        let reader = self.load_or_catch_up_reader(at_epoch_id).await?;
+        let epoch = resolve_pinned_epoch_on_reader(reader.as_ref(), at_epoch_id).await?;
+        Ok((reader, epoch))
+    }
+
+    /// Resolves a pinned reader for best-effort enrichment, returning `Ok(None)` instead of
+    /// failing when the requested epoch is not yet visible, evicted, or superseded.
+    pub(crate) async fn try_resolve_pinned_reader(
+        &self,
+        at_epoch_id: u64,
+    ) -> Result<Option<(Arc<dyn CanonicalReader>, ChainEpoch)>, Status> {
+        let reader = self.load_or_catch_up_reader(Some(at_epoch_id)).await?;
+        let current_epoch = reader.chain_epoch();
+        if current_epoch.id.value() < at_epoch_id {
+            return Ok(None);
+        }
+        if current_epoch.id.value() == at_epoch_id {
+            return Ok(Some((reader, current_epoch)));
+        }
+        let Some(pinned) = reader
+            .chain_epoch_at(ChainEpochId::new(at_epoch_id))
+            .await
+            .map_err(internal_storage_error)?
+        else {
+            return Ok(None);
+        };
+        if pinned.visible_tip_height == BlockHeight::new(0) {
+            return Ok(Some((reader, pinned)));
+        }
+        let matches_tip = reader
+            .block_header_at(pinned.visible_tip_height)
+            .await
+            .map_err(internal_storage_error)?
+            .is_some_and(|header| header.block_hash == pinned.visible_tip_hash);
+        if matches_tip {
+            Ok(Some((reader, pinned)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn load_or_catch_up_reader(
+        &self,
+        at_epoch_id: Option<u64>,
+    ) -> Result<Arc<dyn CanonicalReader>, Status> {
+        match &self.backing {
+            CanonicalSourceBacking::ReaderSlot { slot, catch_up } => {
+                load_slot_reader(slot, catch_up.as_ref(), at_epoch_id).await
+            }
+            CanonicalSourceBacking::RocksDbSecondary(secondary) => {
+                load_rocksdb_locked_reader(Arc::clone(secondary), at_epoch_id).await
+            }
         }
     }
 }
 
-/// Executes `read_fn` under a canonical-secondary read guard pinned to either
-/// the requested `at_epoch_id` or the current visible epoch.
-pub(crate) async fn read_with_pinned_canonical_epoch<Output>(
-    canonical_store: &SharedCanonicalSecondary,
+async fn load_slot_reader(
+    slot: &SharedCanonicalReaderSlot,
+    catch_up: Option<&CanonicalCatchupFn>,
     at_epoch_id: Option<u64>,
-    read_fn: impl FnOnce(&RocksDbCanonicalSecondary, ChainEpoch) -> Result<Output, Status>
-    + Send
-    + 'static,
-) -> Result<Output, Status>
-where
-    Output: Send + 'static,
-{
-    let store = Arc::clone(canonical_store);
+) -> Result<Arc<dyn CanonicalReader>, Status> {
+    let mut reader = slot.load_full().ok_or_else(|| {
+        ExplorerError::upstream_unreachable("canonical reader is not admitted yet")
+    })?;
+    if let Some(requested_id) = at_epoch_id
+        && requested_id > reader.chain_epoch().id.value()
+        && let Some(catch_up_fn) = catch_up
+    {
+        catch_up_fn().await?;
+        reader = slot.load_full().ok_or_else(|| {
+            ExplorerError::upstream_unreachable(
+                "canonical reader became unavailable after catch-up",
+            )
+        })?;
+    }
+    Ok(Arc::clone(&*reader))
+}
+
+async fn load_rocksdb_locked_reader(
+    secondary: SharedCanonicalSecondary,
+    at_epoch_id: Option<u64>,
+) -> Result<Arc<dyn CanonicalReader>, Status> {
     tokio::task::spawn_blocking(move || {
-        maybe_catch_up_for_epoch(&store, at_epoch_id)?;
-        let guard = store.read();
-        let epoch = resolve_locked_canonical_epoch(&guard, at_epoch_id)?;
-        let outcome = read_fn(&guard, epoch);
+        maybe_catch_up_for_epoch(&secondary, at_epoch_id)?;
+        let guard = secondary.read();
+        let locked = RocksDbLockedCanonicalReader::from_guard_for_epoch(
+            Arc::clone(&secondary),
+            &guard,
+            at_epoch_id.map(ChainEpochId::new),
+        )
+        .map_err(internal_storage_error)?;
         drop(guard);
-        outcome
+        Ok::<Arc<dyn CanonicalReader>, Status>(Arc::new(locked))
     })
     .await
     .map_err(|error| ExplorerError::internal(format!("canonical read task failed: {error}")))?
 }
 
-pub(crate) fn maybe_catch_up_for_epoch(
+fn maybe_catch_up_for_epoch(
     store: &SharedCanonicalSecondary,
     at_epoch_id: Option<u64>,
 ) -> Result<(), Status> {
-    let Some(requested_epoch_id) = at_epoch_id else {
-        return Ok(());
+    let (has_admitted_view, current_epoch_id) = {
+        let guard = store.read();
+        let epoch_id = guard
+            .chain_epoch()
+            .map_err(internal_canonical_error)?
+            .id
+            .value();
+        (guard.has_admitted_view(), epoch_id)
     };
-    let current_epoch = store
-        .read()
-        .chain_epoch()
-        .map_err(internal_canonical_error)?;
-    if requested_epoch_id <= current_epoch.id.value() {
+    let needs_advance = at_epoch_id.is_some_and(|requested| requested > current_epoch_id);
+    if has_admitted_view && !needs_advance {
         return Ok(());
     }
     store
@@ -116,11 +262,11 @@ pub(crate) fn maybe_catch_up_for_epoch(
     Ok(())
 }
 
-pub(crate) fn resolve_locked_canonical_epoch(
-    secondary: &RocksDbCanonicalSecondary,
+async fn resolve_pinned_epoch_on_reader(
+    reader: &dyn CanonicalReader,
     at_epoch_id: Option<u64>,
 ) -> Result<ChainEpoch, Status> {
-    let current_epoch = secondary.chain_epoch().map_err(internal_canonical_error)?;
+    let current_epoch = reader.chain_epoch();
     let Some(requested_id) = at_epoch_id else {
         return Ok(current_epoch);
     };
@@ -134,22 +280,22 @@ pub(crate) fn resolve_locked_canonical_epoch(
         ))
         .into());
     }
-    let pinned_epoch = match secondary.chain_epoch_at(ChainEpochId::new(requested_id)) {
-        Ok(epoch) => epoch,
-        Err(CanonicalStoreError::CanonicalEpochNotRetained { .. }) => {
-            return Err(ExplorerError::unsatisfied_precondition(format!(
+    let pinned_epoch = reader
+        .chain_epoch_at(ChainEpochId::new(requested_id))
+        .await
+        .map_err(internal_storage_error)?
+        .ok_or_else(|| {
+            ExplorerError::unsatisfied_precondition(format!(
                 "requested chain epoch {requested_id} is no longer retained",
             ))
-            .into());
-        }
-        Err(error) => return Err(internal_canonical_error(error)),
-    };
+        })?;
     if pinned_epoch.visible_tip_height == BlockHeight::new(0) {
         return Ok(pinned_epoch);
     }
-    let tip_matches = secondary
+    let tip_matches = reader
         .block_header_at(pinned_epoch.visible_tip_height)
-        .map_err(internal_canonical_error)?
+        .await
+        .map_err(internal_storage_error)?
         .is_some_and(|header| header.block_hash == pinned_epoch.visible_tip_hash);
     if !tip_matches {
         return Err(ExplorerError::unsatisfied_precondition(format!(
@@ -158,6 +304,42 @@ pub(crate) fn resolve_locked_canonical_epoch(
         .into());
     }
     Ok(pinned_epoch)
+}
+
+/// Fails a handler when the explorer binary or test adapter was built without
+/// a canonical store source.
+pub(crate) fn canonical_store_not_configured(method: &'static str) -> Status {
+    ExplorerError::dependency_not_configured(format!(
+        "{method} requires canonical-store reads, which are not configured on this explorer",
+    ))
+    .into()
+}
+
+/// Converts a canonical `RocksDB` failure into a boundary `Status`.
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "used directly as a Result::map_err callback consuming CanonicalStoreError"
+)]
+pub(crate) fn internal_canonical_error(error: CanonicalStoreError) -> Status {
+    ExplorerError::internal(format!("canonical store read failed: {error}")).into()
+}
+
+/// Converts an engine-neutral [`StorageReadError`] into a boundary `Status`.
+#[allow(
+    clippy::wildcard_enum_match_arm,
+    reason = "StorageReadError is non-exhaustive; all non-client/non-invalidation errors map to internal"
+)]
+pub(crate) fn internal_storage_error(error: StorageReadError) -> Status {
+    match error {
+        StorageReadError::InvalidRequest { reason } => {
+            ExplorerError::invalid_request(reason).into()
+        }
+        StorageReadError::ReaderInvalidated { .. } => ExplorerError::unsatisfied_precondition(
+            "canonical epoch was superseded by a concurrent reorg",
+        )
+        .into(),
+        _ => ExplorerError::internal(format!("canonical store read failed: {error}")).into(),
+    }
 }
 
 /// Validates that a materialized `BlockSummaryRecord` agrees on height, hash,
@@ -265,5 +447,89 @@ pub(crate) const fn encode_intrinsic_value_balances(
         sapling_zat: balances.sapling_zat,
         orchard_zat: balances.orchard_zat,
         ironwood_zat: balances.ironwood_zat,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::tempdir;
+    use tokio_stream::StreamExt as _;
+    use zinder_core::{BlockHeight, Network, TransactionId};
+    use zinder_store::{
+        CanonicalReorgPolicy, CanonicalStoreRequirements, RocksDbCanonicalSecondary,
+        RocksDbCanonicalStore, RocksDbResourceBudget,
+    };
+    use zinder_testkit::{
+        CanonicalBaseline, CanonicalWriterFixture, ChainFixture, FixtureTransactionRows,
+        sample_regtest_upgrade_activations,
+    };
+
+    use super::*;
+
+    fn chain_with_coinbase_at_tip(base: ChainFixture, tx_byte: u8) -> Result<ChainFixture, String> {
+        let height = base.tip_height().ok_or("missing tip height")?;
+        let hash = base.tip_hash().ok_or("missing tip hash")?;
+        Ok(base.with_transaction_rows(FixtureTransactionRows::coinbase(
+            TransactionId::from_bytes([tx_byte; 32]),
+            height,
+            hash,
+            b"cb".to_vec(),
+        )))
+    }
+
+    #[tokio::test]
+    async fn failed_catch_up_across_reorg_invalidates_readers_and_refuses_reads()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let h1 = chain_with_coinbase_at_tip(
+            ChainFixture::new(Network::ZcashRegtest).extend_blocks(1),
+            0x11,
+        )?;
+        let chain = chain_with_coinbase_at_tip(h1.extend_blocks(1), 0x22)?;
+        let activations = sample_regtest_upgrade_activations();
+        let mut fixture = CanonicalWriterFixture::publish(
+            &CanonicalBaseline::new(&chain).with_settled_tip(BlockHeight::new(1)),
+            &activations,
+        )?;
+        let secondary_dir = tempdir()?;
+        let secondary = RocksDbCanonicalSecondary::open_ready(
+            fixture.canonical_primary_path(),
+            secondary_dir.path(),
+            &activations,
+            CanonicalStoreRequirements::for_blob_retention(chain.raw_blob_retention()),
+            CanonicalReorgPolicy::new(100)?,
+            RocksDbResourceBudget::for_local_tests(),
+        )?;
+        let shared = Arc::new(RwLock::new(secondary));
+        let source = ExplorerCanonicalSource::from_rocksdb_secondary(Arc::clone(&shared));
+        let (locked_reader, _) = source.resolve_pinned_reader(None).await?;
+
+        let fork_chain =
+            chain_with_coinbase_at_tip(chain.fork_at(BlockHeight::new(2))?.extend_blocks(1), 0x33)?;
+        fixture.replace_live_blocks(&fork_chain, BlockHeight::new(2))?;
+        drop(fixture.take_canonical_primary()?);
+        let _raised_primary = RocksDbCanonicalStore::open_ready_with_network_upgrade_schedule(
+            fixture.canonical_primary_path(),
+            &activations,
+            chain.raw_blob_retention(),
+            CanonicalReorgPolicy::new(200)?,
+            RocksDbResourceBudget::for_local_tests(),
+        )?;
+
+        assert!(shared.write().try_catch_up().is_err());
+        assert!(!shared.read().has_admitted_view());
+        assert!(source.try_snapshot_bounds_and_epoch().is_none());
+        assert!(source.has_local_network_upgrade_schedule().await.is_err());
+        assert!(matches!(
+            locked_reader.block_header_at(BlockHeight::new(2)).await,
+            Err(StorageReadError::ReaderInvalidated { .. })
+        ));
+        let mut stream =
+            locked_reader.stream_block_replay_facts_at_heights(vec![BlockHeight::new(1)]);
+        assert!(matches!(
+            stream.next().await,
+            Some(Err(StorageReadError::ReaderInvalidated { .. }))
+        ));
+        assert!(source.resolve_pinned_reader(None).await.is_err());
+        Ok(())
     }
 }

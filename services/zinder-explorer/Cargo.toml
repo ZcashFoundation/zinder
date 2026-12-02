@@ -12,6 +12,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+arc-swap.workspace = true
 clap = { workspace = true, features = ["derive"] }
 parking_lot.workspace = true
 prost.workspace = true
@@ -29,6 +30,7 @@ zebra-chain.workspace = true
 zinder-core.workspace = true
 zinder-materialized-views.workspace = true
 zinder-proto.workspace = true
+zinder-query.workspace = true
 zinder-runtime.workspace = true
 zinder-source.workspace = true
 zinder-store.workspace = true
@@ -50,6 +52,5 @@ tonic-health.workspace = true
 tracing.workspace = true
 zinder-ingest.workspace = true
 zinder-materializer.workspace = true
-zinder-query.workspace = true
 zinder-testkit.workspace = true
 zinder-wallet-rocksdb.workspace = true

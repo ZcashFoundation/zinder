@@ -2,17 +2,17 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use tokio_stream::StreamExt as _;
 use tonic::Status;
 use zinder_core::{
     BlockHash, BlockHeight, CanonicalTransactionFacts, ChainEpoch, TransactionId,
     TransparentOutPoint,
 };
 use zinder_proto::v1::explorer::{BlockSummary, CoinbaseTransactionSummary};
-use zinder_store::RocksDbCanonicalSecondary;
+use zinder_query::CanonicalReader;
 
 use super::canonical_read::{
-    CanonicalReplayVisitError, SharedCanonicalSecondary, encode_coinbase_summary,
-    internal_canonical_error, resolve_locked_canonical_epoch,
+    ExplorerCanonicalSource, encode_coinbase_summary, internal_storage_error,
 };
 use super::error::ExplorerError;
 
@@ -265,11 +265,8 @@ fn estimate_block_fee_input_bytes(
 }
 
 /// Hydrates coinbase summaries and paid block fees in bounded sub-batches under pinned-epoch reads.
-///
-/// Releasing the canonical read guard and temporary input/prevout maps after each sub-batch keeps
-/// read-lock hold times short and prevents unbounded memory growth over large ranges.
-pub(crate) fn hydrate_coinbase_and_paid_fees_with_budget(
-    canonical_store: &SharedCanonicalSecondary,
+pub(crate) async fn hydrate_coinbase_and_paid_fees_with_budget(
+    canonical_store: &ExplorerCanonicalSource,
     epoch: ChainEpoch,
     matched: &mut [(BlockHeight, BlockHash, u32, BlockSummary)],
     budget: &mut FeeHydrationBudget,
@@ -291,7 +288,8 @@ pub(crate) fn hydrate_coinbase_and_paid_fees_with_budget(
                 offset,
             },
             budget,
-        )?;
+        )
+        .await?;
         if budget.stop_on_exhaustion && budget.first_exhausted_index.is_some() {
             break;
         }
@@ -306,8 +304,8 @@ struct HydrateSubbatchTarget<'a> {
     offset: usize,
 }
 
-fn hydrate_subbatch(
-    canonical_store: &SharedCanonicalSecondary,
+async fn hydrate_subbatch(
+    canonical_store: &ExplorerCanonicalSource,
     epoch: ChainEpoch,
     target: HydrateSubbatchTarget<'_>,
     budget: &mut FeeHydrationBudget,
@@ -317,8 +315,9 @@ fn hydrate_subbatch(
         coinbases: chunk_coinbases,
         offset,
     } = target;
-    let guard = canonical_store.read();
-    let verified_epoch = resolve_locked_canonical_epoch(&guard, Some(epoch.id.value()))?;
+    let (reader, verified_epoch) = canonical_store
+        .resolve_pinned_reader(Some(epoch.id.value()))
+        .await?;
     let heights: Vec<BlockHeight> = chunk_matched
         .iter()
         .map(|(height, _, _, _)| *height)
@@ -326,43 +325,42 @@ fn hydrate_subbatch(
     let mut block_fee_inputs: Vec<Option<BlockFeeInputs>> = Vec::with_capacity(chunk_matched.len());
     block_fee_inputs.resize_with(chunk_matched.len(), || None);
 
-    guard
-        .visit_block_replay_facts_at_heights(&heights, |idx, maybe_facts| {
-            let Some(facts) = maybe_facts else {
-                return Ok(());
-            };
-            let Some((_, expected_hash, _, _)) = chunk_matched.get(idx) else {
-                return Err(Status::from(ExplorerError::internal(
-                    "replay height index out of bounds",
-                ))
-                .into());
-            };
-            if facts.block_header.block_hash != *expected_hash {
-                return Err(Status::from(ExplorerError::unsatisfied_precondition(
-                    "canonical replay block hash disagrees with canonical header",
-                ))
-                .into());
-            }
-            chunk_coinbases[idx] = encode_coinbase_summary(&facts)?;
-            if !budget.inputs_exhausted
-                && !budget.parents_exhausted
-                && let Some(fee_inputs) = BlockFeeInputs::from_transactions(&facts.transactions)
-                && budget.reserve_block_inputs(offset + idx, &fee_inputs)
-            {
-                block_fee_inputs[idx] = Some(fee_inputs);
-            }
-            Ok::<(), CanonicalReplayVisitError>(())
-        })
-        .map_err(Status::from)?;
+    let mut stream = reader.stream_block_replay_facts_at_heights(heights);
+    let mut idx = 0usize;
+    while let Some(next_facts) = stream.next().await {
+        let (_, maybe_facts) = next_facts.map_err(internal_storage_error)?;
+        let Some(facts) = maybe_facts else {
+            idx += 1;
+            continue;
+        };
+        let Some((_, expected_hash, _, _)) = chunk_matched.get(idx) else {
+            return Err(ExplorerError::internal("replay height index out of bounds").into());
+        };
+        if facts.block_header.block_hash != *expected_hash {
+            return Err(ExplorerError::unsatisfied_precondition(
+                "canonical replay block hash disagrees with canonical header",
+            )
+            .into());
+        }
+        chunk_coinbases[idx] = encode_coinbase_summary(&facts)?;
+        if !budget.inputs_exhausted
+            && !budget.parents_exhausted
+            && let Some(fee_inputs) = BlockFeeInputs::from_transactions(&facts.transactions)
+            && budget.reserve_block_inputs(offset + idx, &fee_inputs)
+        {
+            block_fee_inputs[idx] = Some(fee_inputs);
+        }
+        idx += 1;
+    }
 
     let external_prevouts = resolve_subbatch_external_prevouts(
-        &guard,
+        reader.as_ref(),
         verified_epoch.visible_tip_height,
         offset,
         &mut block_fee_inputs,
         budget,
-    )?;
-    drop(guard);
+    )
+    .await?;
 
     for ((_, _, _, summary), fee_inputs) in chunk_matched.iter_mut().zip(block_fee_inputs) {
         summary.paid_fees_collected_zat = fee_inputs.as_ref().and_then(|inputs| {
@@ -374,25 +372,25 @@ fn hydrate_subbatch(
 
 type TxLocationMap = HashMap<TransactionId, (BlockHeight, BlockHash)>;
 
-fn resolve_subbatch_external_prevouts(
-    secondary: &RocksDbCanonicalSecondary,
+async fn resolve_subbatch_external_prevouts(
+    reader: &dyn CanonicalReader,
     visible_tip_height: BlockHeight,
     offset: usize,
     block_fee_inputs: &mut [Option<BlockFeeInputs>],
     budget: &mut FeeHydrationBudget,
 ) -> Result<HashMap<TransparentOutPoint, u64>, Status> {
     let tx_locations =
-        lookup_subbatch_tx_locations(secondary, visible_tip_height, block_fee_inputs)?;
+        lookup_subbatch_tx_locations(reader, visible_tip_height, block_fee_inputs).await?;
     let (selected_parents, selected_outpoints) =
         select_subbatch_parent_replays(offset, block_fee_inputs, &tx_locations, budget);
     if selected_parents.is_empty() {
         return Ok(HashMap::new());
     }
-    replay_selected_parent_blocks(secondary, &selected_parents, &selected_outpoints)
+    replay_selected_parent_blocks(reader, &selected_parents, &selected_outpoints).await
 }
 
-fn lookup_subbatch_tx_locations(
-    secondary: &RocksDbCanonicalSecondary,
+async fn lookup_subbatch_tx_locations(
+    reader: &dyn CanonicalReader,
     visible_tip_height: BlockHeight,
     block_fee_inputs: &[Option<BlockFeeInputs>],
 ) -> Result<TxLocationMap, Status> {
@@ -406,10 +404,11 @@ fn lookup_subbatch_tx_locations(
         return Ok(HashMap::new());
     }
     let txids: Vec<TransactionId> = needed_txids.into_iter().collect();
-    let locations = secondary
+    let locations = reader
         .transaction_locations(&txids)
-        .map_err(internal_canonical_error)?;
-    let first_retained = secondary.history_bounds().first_available_height();
+        .await
+        .map_err(internal_storage_error)?;
+    let first_retained = reader.history_bounds().first_available_height();
     let mut tx_locations = HashMap::with_capacity(txids.len());
     for location in locations.into_iter().flatten() {
         if location.block_height >= first_retained && location.block_height <= visible_tip_height {
@@ -455,42 +454,35 @@ fn select_subbatch_parent_replays(
     (selected_parents, selected_outpoints)
 }
 
-fn replay_selected_parent_blocks(
-    secondary: &RocksDbCanonicalSecondary,
+async fn replay_selected_parent_blocks(
+    reader: &dyn CanonicalReader,
     parent_hashes_by_height: &BTreeMap<BlockHeight, BlockHash>,
     needed_outpoints: &HashSet<TransparentOutPoint>,
 ) -> Result<HashMap<TransparentOutPoint, u64>, Status> {
     let parent_heights: Vec<BlockHeight> = parent_hashes_by_height.keys().copied().collect();
     let mut resolved = HashMap::with_capacity(needed_outpoints.len().min(parent_heights.len() * 8));
-    secondary
-        .visit_block_replay_facts_at_heights(&parent_heights, |idx, maybe_facts| {
-            let Some(facts) = maybe_facts else {
-                return Ok(());
-            };
-            let Some(parent_height) = parent_heights.get(idx) else {
-                return Err(Status::from(ExplorerError::internal(
-                    "parent replay height index out of bounds",
-                ))
-                .into());
-            };
-            if parent_hashes_by_height.get(parent_height) != Some(&facts.block_header.block_hash) {
-                return Err(Status::from(ExplorerError::unsatisfied_precondition(
-                    "canonical parent replay block hash disagrees with transaction location",
-                ))
-                .into());
-            }
-            for transaction in facts.transactions {
-                let txid = transaction.public_facts.transaction_id;
-                for output in transaction.transparent_outputs {
-                    let outpoint = TransparentOutPoint::new(txid, output.output_index);
-                    if needed_outpoints.contains(&outpoint) {
-                        resolved.insert(outpoint, output.value_zat);
-                    }
+    let mut stream = reader.stream_block_replay_facts_at_heights(parent_heights);
+    while let Some(next_facts) = stream.next().await {
+        let (parent_height, maybe_facts) = next_facts.map_err(internal_storage_error)?;
+        let Some(facts) = maybe_facts else {
+            continue;
+        };
+        if parent_hashes_by_height.get(&parent_height) != Some(&facts.block_header.block_hash) {
+            return Err(ExplorerError::unsatisfied_precondition(
+                "canonical parent replay block hash disagrees with transaction location",
+            )
+            .into());
+        }
+        for transaction in facts.transactions {
+            let txid = transaction.public_facts.transaction_id;
+            for output in transaction.transparent_outputs {
+                let outpoint = TransparentOutPoint::new(txid, output.output_index);
+                if needed_outpoints.contains(&outpoint) {
+                    resolved.insert(outpoint, output.value_zat);
                 }
             }
-            Ok::<(), CanonicalReplayVisitError>(())
-        })
-        .map_err(Status::from)?;
+        }
+    }
     Ok(resolved)
 }
 
@@ -518,7 +510,7 @@ mod tests {
 
     struct MultiBlockFeeFixture {
         _guard: WalletServingStoreFixture,
-        canonical_store: SharedCanonicalSecondary,
+        canonical_store: ExplorerCanonicalSource,
         epoch: ChainEpoch,
         headers: Vec<(BlockHeight, BlockHash, u32)>,
     }
@@ -669,7 +661,9 @@ mod tests {
             .collect();
         Ok(MultiBlockFeeFixture {
             _guard: store_fixture,
-            canonical_store: Arc::new(RwLock::new(canonical_reader)),
+            canonical_store: ExplorerCanonicalSource::from_rocksdb_secondary(Arc::new(
+                RwLock::new(canonical_reader),
+            )),
             epoch,
             headers,
         })
@@ -682,7 +676,7 @@ mod tests {
         }
     }
 
-    fn hydrate_with_budget_for_test(
+    async fn hydrate_with_budget_for_test(
         fixture: &MultiBlockFeeFixture,
         mut budget: FeeHydrationBudget,
     ) -> Result<Vec<Option<u64>>, Box<dyn std::error::Error>> {
@@ -696,7 +690,8 @@ mod tests {
             fixture.epoch,
             &mut matched,
             &mut budget,
-        )?;
+        )
+        .await?;
         assert_eq!(coinbases.len(), matched.len());
         assert!(coinbases.iter().all(Option::is_some));
         Ok(matched
@@ -705,8 +700,8 @@ mod tests {
             .collect())
     }
 
-    #[test]
-    fn subbatch_hydration_computes_exact_paid_fees_and_coinbases()
+    #[tokio::test]
+    async fn subbatch_hydration_computes_exact_paid_fees_and_coinbases()
     -> Result<(), Box<dyn std::error::Error>> {
         let fixture = build_multi_block_fee_fixture()?;
         let paid_fees = hydrate_with_budget_for_test(
@@ -715,7 +710,8 @@ mod tests {
                 subbatch_blocks: 2,
                 ..FeeHydrationBudget::default()
             },
-        )?;
+        )
+        .await?;
         assert_eq!(
             paid_fees,
             vec![Some(0), Some(10_000), Some(5_000), Some(3_000)]
@@ -723,8 +719,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn fee_budget_limits_leave_remaining_paid_fees_unavailable_with_coinbases()
+    #[tokio::test]
+    async fn fee_budget_limits_leave_remaining_paid_fees_unavailable_with_coinbases()
     -> Result<(), Box<dyn std::error::Error>> {
         let fixture = build_multi_block_fee_fixture()?;
 
@@ -735,7 +731,8 @@ mod tests {
                 remaining_inputs: 1,
                 ..FeeHydrationBudget::default()
             },
-        )?;
+        )
+        .await?;
         assert_eq!(input_fees, vec![Some(0), Some(10_000), None, None]);
 
         let byte_fees = hydrate_with_budget_for_test(
@@ -745,7 +742,8 @@ mod tests {
                 remaining_bytes: 256,
                 ..FeeHydrationBudget::default()
             },
-        )?;
+        )
+        .await?;
         assert_eq!(byte_fees[0], Some(0));
         assert_eq!(byte_fees[3], None);
 
@@ -756,13 +754,14 @@ mod tests {
                 remaining_parent_replays: 1,
                 ..FeeHydrationBudget::default()
             },
-        )?;
+        )
+        .await?;
         assert_eq!(parent_fees, vec![Some(0), Some(10_000), None, None]);
         Ok(())
     }
 
-    #[test]
-    fn stop_on_exhaustion_halts_subbatches_and_prioritizes_matched_order()
+    #[tokio::test]
+    async fn stop_on_exhaustion_halts_subbatches_and_prioritizes_matched_order()
     -> Result<(), Box<dyn std::error::Error>> {
         let fixture = build_multi_block_fee_fixture()?;
 
@@ -782,7 +781,8 @@ mod tests {
             fixture.epoch,
             &mut matched,
             &mut stop_budget,
-        )?;
+        )
+        .await?;
         assert_eq!(stop_budget.first_exhausted_index, Some(2));
         assert!(coinbases[0].is_some() && coinbases[1].is_some() && coinbases[2].is_some());
         assert!(coinbases[3].is_none());
@@ -802,7 +802,8 @@ mod tests {
             fixture.epoch,
             &mut reordered,
             &mut order_budget,
-        )?;
+        )
+        .await?;
         let reordered_fees: Vec<_> = reordered
             .into_iter()
             .map(|(_, _, _, summary)| summary.paid_fees_collected_zat)

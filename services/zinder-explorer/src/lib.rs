@@ -11,6 +11,7 @@ mod grpc;
 pub mod runtime;
 
 pub use grpc::{
-    EXPLORER_QUERY_FIELD_LIMITS, ExplorerQueryGrpcAdapter, ExplorerServerInfoSettings,
+    CanonicalCatchupFn, EXPLORER_QUERY_FIELD_LIMITS, ExplorerCanonicalSource,
+    ExplorerQueryGrpcAdapter, ExplorerServerInfoSettings, SharedCanonicalReaderSlot,
     describe_request_metrics,
 };

@@ -14,21 +14,24 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use tokio::sync::{Notify, Semaphore};
 use zinder_core::{
-    BlockBlobArtifact, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange,
-    CanonicalHistoryBounds, ChainEpoch, CompactBlockArtifact, Network, SubtreeRootArtifact,
-    SubtreeRootRange, TransactionId,
+    BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight,
+    BlockHeightRange, CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch, ChainEpochId,
+    CompactBlockArtifact, DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot,
+    Network, NetworkUpgradeActivations, SubtreeRootArtifact, SubtreeRootRange, TransactionId,
+    TransactionLocation,
 };
 use zinder_store::{
     BlockHashLookup, CanonicalActivationSchedule, CanonicalEventFence, ChainEventEnvelope,
     ChainEventStreamFamily, ChainEventStreamResume, CompactBlockSpliceSelection,
+    DisplacedBlockCursor, DisplacedBlockSummaryPage, DisplacedFinalRootPage, DisplacedRootCursor,
     EncodedCompactBlockRange, EncodedCompactBlockRangeRequest, EventStreamStartPosition,
     HeightOrder, RawBlobRetention, ServedTreeState, StreamCursorTokenV1, TreeStateLookup,
     TreeStateReplay, TreeStateReplayOutcome,
 };
 
 use crate::{
-    CanonicalReader, EncodedCompactBlockLookup, IndexedTransaction, RocksDbCanonicalReader,
-    StorageReadError,
+    CanonicalReader, CanonicalReplayFactsStream, EncodedCompactBlockLookup, IndexedTransaction,
+    RocksDbCanonicalReader, StorageReadError,
 };
 
 /// A [`CanonicalReader`] that counts its storage reads and can hold replays.
@@ -150,6 +153,13 @@ impl CanonicalReader for ObservedCanonicalReader {
         self.inner.network_upgrade_schedule()
     }
 
+    async fn chain_epoch_at(
+        &self,
+        epoch_id: ChainEpochId,
+    ) -> Result<Option<ChainEpoch>, StorageReadError> {
+        self.count().chain_epoch_at(epoch_id).await
+    }
+
     fn raw_blob_retention(&self) -> RawBlobRetention {
         self.inner.raw_blob_retention()
     }
@@ -180,6 +190,13 @@ impl CanonicalReader for ObservedCanonicalReader {
             publish();
         }
         Ok(header)
+    }
+
+    async fn block_headers_at(
+        &self,
+        heights: &[BlockHeight],
+    ) -> Result<Vec<Option<BlockHeaderArtifact>>, StorageReadError> {
+        self.count().block_headers_at(heights).await
     }
 
     async fn block_hashes_in_range(
@@ -365,6 +382,75 @@ impl CanonicalReader for ObservedCanonicalReader {
         range: SubtreeRootRange,
     ) -> Result<Vec<SubtreeRootArtifact>, StorageReadError> {
         self.count().subtree_roots(range).await
+    }
+
+    async fn transaction_locations(
+        &self,
+        transaction_ids: &[TransactionId],
+    ) -> Result<Vec<Option<TransactionLocation>>, StorageReadError> {
+        self.count().transaction_locations(transaction_ids).await
+    }
+
+    async fn block_replay_facts_at(
+        &self,
+        height: BlockHeight,
+    ) -> Result<Option<CanonicalBlockFacts>, StorageReadError> {
+        self.count().block_replay_facts_at(height).await
+    }
+
+    fn stream_block_replay_facts_at_heights(
+        &self,
+        heights: Vec<BlockHeight>,
+    ) -> CanonicalReplayFactsStream<'_> {
+        self.count().stream_block_replay_facts_at_heights(heights)
+    }
+
+    async fn stored_final_note_commitment_roots_in_range(
+        &self,
+        range: BlockHeightRange,
+        activations: &NetworkUpgradeActivations,
+    ) -> Result<Option<Vec<Option<BlockFinalNoteCommitmentRoots>>>, StorageReadError> {
+        self.count()
+            .stored_final_note_commitment_roots_in_range(range, activations)
+            .await
+    }
+
+    async fn displaced_block_summary_page(
+        &self,
+        after: Option<DisplacedBlockCursor>,
+        limit: NonZeroU32,
+    ) -> Result<DisplacedBlockSummaryPage, StorageReadError> {
+        self.count()
+            .displaced_block_summary_page(after, limit)
+            .await
+    }
+
+    async fn displaced_block_count(&self) -> Result<u64, StorageReadError> {
+        self.count().displaced_block_count().await
+    }
+
+    async fn displaced_block_archive_coverage(
+        &self,
+    ) -> Result<Option<DisplacedBlockArchiveCoverage>, StorageReadError> {
+        self.count().displaced_block_archive_coverage().await
+    }
+
+    async fn displaced_block_by_hash(
+        &self,
+        block_hash: BlockHash,
+    ) -> Result<Option<DisplacedBlock>, StorageReadError> {
+        self.count().displaced_block_by_hash(block_hash).await
+    }
+
+    async fn search_displaced_final_note_commitment_roots_page(
+        &self,
+        root: FinalNoteCommitmentRoot,
+        after: Option<DisplacedRootCursor>,
+        limit: NonZeroU32,
+    ) -> Result<DisplacedFinalRootPage, StorageReadError> {
+        self.count()
+            .search_displaced_final_note_commitment_roots_page(root, after, limit)
+            .await
     }
 
     async fn wallet_chain_event_history(

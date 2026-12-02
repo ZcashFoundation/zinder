@@ -1,10 +1,8 @@
 //! `ExplorerQuery.BlockTransactions` handler.
 
-use std::{
-    collections::{BTreeMap, HashMap},
-    sync::Arc,
-};
+use std::collections::{BTreeMap, HashMap};
 
+use tokio_stream::StreamExt as _;
 use tonic::{Request, Response, Status};
 use zinder_core::{
     BlockFinalNoteCommitmentRoots as CoreFinalRoots, BlockHash, BlockHeight, BlockHeightRange,
@@ -22,14 +20,12 @@ use zinder_proto::v1::{
     },
     wallet,
 };
-use zinder_store::{
-    BlockHashLookup, CanonicalStoreError, RocksDbCanonicalSecondary, chain_epoch_message,
-};
+use zinder_query::CanonicalReader;
+use zinder_store::{BlockHashLookup, chain_epoch_message};
 
 use super::block_paid_fees::BlockFeeInputs;
 use super::canonical_read::{
-    CanonicalReplayVisitError, SharedCanonicalSecondary, internal_canonical_error,
-    join_block_summary_with_header, maybe_catch_up_for_epoch, resolve_locked_canonical_epoch,
+    ExplorerCanonicalSource, internal_storage_error, join_block_summary_with_header,
 };
 use super::error::ExplorerError;
 use super::freshness::{
@@ -47,7 +43,7 @@ type ResolvedPrevout = (u64, Vec<u8>);
 
 /// Shared dependencies for `BlockTransactions`.
 pub(crate) struct BlockTransactionsContext<'store> {
-    pub(crate) canonical_store: &'store SharedCanonicalSecondary,
+    pub(crate) canonical_store: &'store ExplorerCanonicalSource,
     pub(crate) materialized_view_store: &'store MaterializedViewStore,
     pub(crate) network_upgrade_activations: Option<&'store NetworkUpgradeActivations>,
     pub(crate) upstream_observation_cache: &'store UpstreamObservationCache,
@@ -91,22 +87,18 @@ pub(crate) async fn query_block_transactions(
 ) -> Result<Response<BlockTransactionsResponse>, Status> {
     let inner = request.into_inner();
     let selector = parse_block_selector(inner.selector)?;
-    let fallback_activations = context.network_upgrade_activations.cloned();
-    let mv_store = context.materialized_view_store.clone();
-    let canonical_store = Arc::clone(context.canonical_store);
-    let at_epoch_id = inner.at_epoch_id;
-
-    let outcome = tokio::task::spawn_blocking(move || {
-        let query = BlockTransactionsQuery {
-            at_epoch_id,
-            selector: &selector,
-            fallback_activations: fallback_activations.as_ref(),
-            max_parent_replays: DEFAULT_MAX_PARENT_REPLAYS,
-        };
-        read_block_transactions_with_budget(&canonical_store, &mv_store, &query)
-    })
-    .await
-    .map_err(|error| ExplorerError::internal(format!("canonical read task failed: {error}")))??;
+    let query = BlockTransactionsQuery {
+        at_epoch_id: inner.at_epoch_id,
+        selector: &selector,
+        fallback_activations: context.network_upgrade_activations,
+        max_parent_replays: DEFAULT_MAX_PARENT_REPLAYS,
+    };
+    let outcome = read_block_transactions_with_budget(
+        context.canonical_store,
+        context.materialized_view_store,
+        &query,
+    )
+    .await?;
 
     let freshness = attach_upstream_observation(
         context.upstream_observation_cache,
@@ -147,18 +139,24 @@ fn parse_block_selector(
     }
 }
 
-fn read_block_transactions_with_budget(
-    canonical_store: &SharedCanonicalSecondary,
+async fn read_block_transactions_with_budget(
+    canonical_store: &ExplorerCanonicalSource,
     mv_store: &MaterializedViewStore,
     query: &BlockTransactionsQuery<'_>,
 ) -> Result<BlockTransactionsOutcome, Status> {
-    let initial = read_initial_block_transactions(canonical_store, query)?;
-    let mut summary = read_validated_block_summary(
-        mv_store,
-        initial.height,
-        &initial.facts,
-        initial.epoch.visible_tip_height.value(),
-    )?;
+    let initial = read_initial_block_transactions(canonical_store, query).await?;
+    let mv_store_owned = mv_store.clone();
+    let height = initial.height;
+    let block_header = initial.facts.block_header.clone();
+    let visible_tip = initial.epoch.visible_tip_height.value();
+    let mut summary = tokio::task::spawn_blocking(move || {
+        read_validated_block_summary(&mv_store_owned, height, &block_header, visible_tip)
+    })
+    .await
+    .map_err(|error| {
+        ExplorerError::internal(format!("materialized view read task failed: {error}"))
+    })??;
+
     let (intra_block_needed, external_by_height) = partition_needed_prevouts(
         &initial.facts.transactions,
         &initial.location_by_txid,
@@ -172,7 +170,8 @@ fn read_block_transactions_with_budget(
         intra_block_needed,
         &external_by_height,
         query.max_parent_replays,
-    )?;
+    )
+    .await?;
 
     summary.paid_fees_collected_zat = (!parent_budget_exhausted)
         .then(|| {
@@ -193,39 +192,41 @@ fn read_block_transactions_with_budget(
     })
 }
 
-fn read_initial_block_transactions(
-    canonical_store: &SharedCanonicalSecondary,
+async fn read_initial_block_transactions(
+    canonical_store: &ExplorerCanonicalSource,
     query: &BlockTransactionsQuery<'_>,
 ) -> Result<InitialBlockTransactionsRead, Status> {
-    maybe_catch_up_for_epoch(canonical_store, query.at_epoch_id)?;
-    let guard = canonical_store.read();
-    let epoch = resolve_locked_canonical_epoch(&guard, query.at_epoch_id)?;
-    let height = resolve_canonical_height(&guard, epoch, query.selector)?;
-    let facts = guard
+    let (reader, epoch) = canonical_store
+        .resolve_pinned_reader(query.at_epoch_id)
+        .await?;
+    let height = resolve_canonical_height(reader.as_ref(), epoch, query.selector).await?;
+    let facts = reader
         .block_replay_facts_at(height)
-        .map_err(internal_canonical_error)?
+        .await
+        .map_err(internal_storage_error)?
         .ok_or_else(|| {
             ExplorerError::not_materialized(format!(
                 "canonical replay facts are unavailable at height {}",
                 height.value(),
             ))
         })?;
-    let final_roots = read_block_final_roots(&guard, height, query.fallback_activations)?;
+    let final_roots =
+        read_block_final_roots(reader.as_ref(), height, query.fallback_activations).await?;
     let parent_txids = collect_unique_parent_txids(&facts.transactions);
     let location_by_txid = if parent_txids.is_empty() {
         HashMap::new()
     } else {
-        let locations = guard
+        let locations = reader
             .transaction_locations(&parent_txids)
-            .map_err(internal_canonical_error)?;
+            .await
+            .map_err(internal_storage_error)?;
         parent_txids
             .into_iter()
             .zip(locations)
             .filter_map(|(txid, maybe_loc)| maybe_loc.map(|loc| (txid, loc)))
             .collect()
     };
-    let first_retained = guard.history_bounds().first_available_height();
-    drop(guard);
+    let first_retained = reader.history_bounds().first_available_height();
 
     Ok(InitialBlockTransactionsRead {
         epoch,
@@ -240,7 +241,7 @@ fn read_initial_block_transactions(
 fn read_validated_block_summary(
     mv_store: &MaterializedViewStore,
     height: BlockHeight,
-    facts: &CanonicalBlockFacts,
+    block_header: &zinder_core::BlockHeaderArtifact,
     visible_tip_height: u32,
 ) -> Result<BlockSummary, Status> {
     let summary_payload = mv_store
@@ -255,25 +256,26 @@ fn read_validated_block_summary(
                 height.value(),
             ))
         })?;
-    join_block_summary_with_header(&summary_payload, &facts.block_header, visible_tip_height)?
-        .ok_or_else(|| {
+    join_block_summary_with_header(&summary_payload, block_header, visible_tip_height)?.ok_or_else(
+        || {
             ExplorerError::unsatisfied_precondition(format!(
                 "materialized BlockSummary at height {} disagrees with canonical block header",
                 height.value(),
             ))
             .into()
-        })
+        },
+    )
 }
 
-fn resolve_canonical_height(
-    secondary: &RocksDbCanonicalSecondary,
+async fn resolve_canonical_height(
+    reader: &dyn CanonicalReader,
     epoch: ChainEpoch,
     selector: &ParsedBlockSelector,
 ) -> Result<BlockHeight, Status> {
     match selector {
         ParsedBlockSelector::Height(height) => {
             if *height > epoch.visible_tip_height
-                || secondary.history_bounds().intentionally_excludes(*height)
+                || reader.history_bounds().intentionally_excludes(*height)
             {
                 return Err(ExplorerError::not_materialized(format!(
                     "canonical block {} is absent at visible tip {}",
@@ -282,9 +284,10 @@ fn resolve_canonical_height(
                 ))
                 .into());
             }
-            if secondary
+            if reader
                 .block_header_at(*height)
-                .map_err(internal_canonical_error)?
+                .await
+                .map_err(internal_storage_error)?
                 .is_none()
             {
                 return Err(ExplorerError::not_materialized(format!(
@@ -298,9 +301,10 @@ fn resolve_canonical_height(
         ParsedBlockSelector::Hash {
             block_hash,
             raw_hex,
-        } => match secondary
+        } => match reader
             .block_hash_lookup(*block_hash)
-            .map_err(internal_canonical_error)?
+            .await
+            .map_err(internal_storage_error)?
         {
             BlockHashLookup::Resolved(block_id) if block_id.height <= epoch.visible_tip_height => {
                 Ok(block_id.height)
@@ -315,8 +319,8 @@ fn resolve_canonical_height(
     }
 }
 
-fn resolve_block_prevouts_bounded(
-    canonical_store: &SharedCanonicalSecondary,
+async fn resolve_block_prevouts_bounded(
+    canonical_store: &ExplorerCanonicalSource,
     initial: &InitialBlockTransactionsRead,
     intra_block_needed: Vec<NeededOutpoint>,
     external_by_height: &ExternalOutpointsByHeight,
@@ -339,30 +343,29 @@ fn resolve_block_prevouts_bounded(
     }
 
     for height_chunk in external_heights.chunks(PARENT_REPLAY_SUBBATCH_HEIGHTS) {
-        let guard = canonical_store.read();
-        resolve_locked_canonical_epoch(&guard, Some(initial.epoch.id.value()))?;
-        guard
-            .visit_block_replay_facts_at_heights(height_chunk, |idx, maybe_parent_facts| {
-                let Some(parent_facts) = maybe_parent_facts else {
-                    return Ok(());
-                };
-                if let Some(height_outpoints) = external_by_height.get(&height_chunk[idx]) {
-                    for &(block_hash, txid, tx_idx, out_idx) in height_outpoints {
-                        if parent_facts.block_header.block_hash == block_hash {
-                            insert_prevout_from_facts(
-                                &parent_facts,
-                                txid,
-                                tx_idx,
-                                out_idx,
-                                &mut resolved,
-                            );
-                        }
+        let (sub_reader, _) = canonical_store
+            .resolve_pinned_reader(Some(initial.epoch.id.value()))
+            .await?;
+        let mut stream = sub_reader.stream_block_replay_facts_at_heights(height_chunk.to_vec());
+        while let Some(next_facts) = stream.next().await {
+            let (parent_height, maybe_parent_facts) = next_facts.map_err(internal_storage_error)?;
+            let Some(parent_facts) = maybe_parent_facts else {
+                continue;
+            };
+            if let Some(height_outpoints) = external_by_height.get(&parent_height) {
+                for &(block_hash, txid, tx_idx, out_idx) in height_outpoints {
+                    if parent_facts.block_header.block_hash == block_hash {
+                        insert_prevout_from_facts(
+                            &parent_facts,
+                            txid,
+                            tx_idx,
+                            out_idx,
+                            &mut resolved,
+                        );
                     }
                 }
-                Ok::<(), CanonicalReplayVisitError>(())
-            })
-            .map_err(Status::from)?;
-        drop(guard);
+            }
+        }
     }
 
     Ok((resolved, parent_budget_exhausted))
@@ -508,23 +511,23 @@ fn encode_block_transactions(
     Ok(rows)
 }
 
-fn read_block_final_roots(
-    secondary: &RocksDbCanonicalSecondary,
+async fn read_block_final_roots(
+    reader: &dyn CanonicalReader,
     height: BlockHeight,
     fallback_activations: Option<&NetworkUpgradeActivations>,
 ) -> Result<Option<WireFinalRoots>, Status> {
-    let Some(activations) = secondary
+    let Some(activations) = reader
         .network_upgrade_activations()
         .or(fallback_activations)
     else {
         return Ok(None);
     };
     let range = BlockHeightRange::inclusive(height, height);
-    let roots = match secondary.stored_final_note_commitment_roots_in_range(range, activations) {
-        Ok(entries) => entries.into_iter().next().flatten(),
-        Err(CanonicalStoreError::AdmissionRefused { .. }) => return Ok(None),
-        Err(error) => return Err(internal_canonical_error(error)),
-    };
+    let roots = reader
+        .stored_final_note_commitment_roots_in_range(range, activations)
+        .await
+        .map_err(internal_storage_error)?
+        .and_then(|entries| entries.into_iter().next().flatten());
     Ok(roots.map(encode_final_roots))
 }
 
@@ -569,7 +572,7 @@ mod tests {
     struct ManyParentTransactionsFixture {
         _store_guard: WalletServingStoreFixture,
         _mv_dir: TempDir,
-        canonical_store: SharedCanonicalSecondary,
+        canonical_store: ExplorerCanonicalSource,
         mv_store: MaterializedViewStore,
         target_height: BlockHeight,
     }
@@ -642,7 +645,9 @@ mod tests {
         Ok(ManyParentTransactionsFixture {
             _store_guard: store_guard,
             _mv_dir: mv_dir,
-            canonical_store: Arc::new(RwLock::new(canonical_reader)),
+            canonical_store: ExplorerCanonicalSource::from_rocksdb_secondary(Arc::new(
+                RwLock::new(canonical_reader),
+            )),
             mv_store,
             target_height: target_block.height,
         })
@@ -729,8 +734,8 @@ mod tests {
         Ok((mv_dir, mv_store))
     }
 
-    #[test]
-    fn many_parent_block_bounds_parent_replays_and_omits_unresolved_prevouts_and_paid_fees()
+    #[tokio::test]
+    async fn many_parent_block_bounds_parent_replays_and_omits_unresolved_prevouts_and_paid_fees()
     -> Result<(), Box<dyn std::error::Error>> {
         let fixture = build_many_parent_fixture()?;
         let selector = ParsedBlockSelector::Height(fixture.target_height);
@@ -744,7 +749,8 @@ mod tests {
                 fallback_activations: None,
                 max_parent_replays: 2,
             },
-        )?;
+        )
+        .await?;
         assert_eq!(bounded.summary.paid_fees_collected_zat, None);
         assert_eq!(bounded.transactions.len(), 5);
         assert_eq!(
@@ -791,7 +797,8 @@ mod tests {
                 fallback_activations: None,
                 max_parent_replays: 4,
             },
-        )?;
+        )
+        .await?;
         assert_eq!(unbounded.summary.paid_fees_collected_zat, Some(20_000));
         for tx_row in unbounded.transactions.iter().skip(1) {
             assert_eq!(tx_row.transparent_inputs[0].value_zat, Some(100_000));

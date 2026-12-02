@@ -37,6 +37,7 @@ mod value_pool_summary;
 mod wallet_capabilities;
 
 pub use adapter::{ExplorerQueryGrpcAdapter, ExplorerServerInfoSettings, describe_request_metrics};
+pub use canonical_read::{CanonicalCatchupFn, ExplorerCanonicalSource, SharedCanonicalReaderSlot};
 pub use request_limits::EXPLORER_QUERY_FIELD_LIMITS;
 
 /// Clamps a caller-requested page size to a default and a hard cap.

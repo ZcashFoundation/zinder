@@ -88,7 +88,7 @@ use super::block_production::{
 };
 use super::block_transactions::{BlockTransactionsContext, query_block_transactions};
 use super::block_view::{query_block_detail, query_block_summaries_in_range};
-use super::canonical_read::{SharedCanonicalSecondary, canonical_store_not_configured};
+use super::canonical_read::{ExplorerCanonicalSource, canonical_store_not_configured};
 use super::chain_epoch::resolve_chain_epoch;
 use super::chain_reorg_history::query_chain_reorg_history;
 use super::commitment_root_search::{CommitmentRootSearchContext, query_commitment_root_search};
@@ -139,6 +139,7 @@ use super::value_pool_summary::query_value_pool_summary;
 use super::wallet_capabilities::{WALLET_CAPABILITY_PROBE_TIMEOUT, WalletCapabilityDiscovery};
 use zinder_materialized_views::MaterializedViewRead;
 use zinder_materialized_views::{MaterializedViewReplayStopWatch, MaterializedViewStore};
+use zinder_query::CanonicalReader;
 use zinder_store::RocksDbCanonicalSecondary;
 
 /// Settings the binary populates before constructing the adapter.
@@ -168,7 +169,7 @@ pub struct ExplorerQueryGrpcAdapter {
     wallet_query_endpoint: Option<String>,
     wallet_query_bearer_token: Option<BearerToken>,
     bearer_token: Option<BearerToken>,
-    canonical_store: Option<SharedCanonicalSecondary>,
+    canonical_store: Option<ExplorerCanonicalSource>,
     /// Set at most once, possibly after the adapter starts serving; every
     /// clone shares it.
     materialized_views: Arc<OnceLock<AttachedViews>>,
@@ -237,7 +238,23 @@ impl ExplorerQueryGrpcAdapter {
         mut self,
         canonical_store: Arc<RwLock<RocksDbCanonicalSecondary>>,
     ) -> Self {
-        self.canonical_store = Some(canonical_store);
+        self.canonical_store = Some(ExplorerCanonicalSource::from_rocksdb_secondary(
+            canonical_store,
+        ));
+        self
+    }
+
+    /// Attaches an engine-neutral canonical reader for canonical explorer reads.
+    #[must_use]
+    pub fn with_canonical_reader(mut self, canonical_reader: Arc<dyn CanonicalReader>) -> Self {
+        self.canonical_store = Some(ExplorerCanonicalSource::from_reader(canonical_reader));
+        self
+    }
+
+    /// Attaches an engine-neutral canonical source for canonical explorer reads.
+    #[must_use]
+    pub fn with_canonical_source(mut self, canonical_source: ExplorerCanonicalSource) -> Self {
+        self.canonical_store = Some(canonical_source);
         self
     }
 
@@ -557,7 +574,7 @@ const UNFENCED_VIEW_CAPABILITIES: &[&str] = &[
 
 fn transaction_history_matches_canonical_tip(
     readiness_state: TransactionHistoryMaterializedViewReadiness,
-    canonical_store: Option<&SharedCanonicalSecondary>,
+    canonical_store: Option<&ExplorerCanonicalSource>,
 ) -> bool {
     let TransactionHistoryMaterializedViewReadiness::Available(mv_state) = readiness_state else {
         return false;
@@ -574,17 +591,15 @@ fn transaction_history_matches_canonical_tip(
     let Some(canonical_store) = canonical_store else {
         return false;
     };
-    let Some(guard) = canonical_store.try_read() else {
+    let Some((bounds, epoch)) = canonical_store.try_snapshot_bounds_and_epoch() else {
         return false;
     };
-    if guard.history_bounds().first_available_height() != BlockHeight::new(1) {
+    if bounds.first_available_height() != BlockHeight::new(1) {
         return false;
     }
-    guard.chain_epoch().is_ok_and(|epoch| {
-        epoch.id == mv_state.chain_epoch_id
-            && epoch.visible_tip_height == mv_state.tip_height
-            && epoch.visible_tip_hash == mv_state.tip_hash
-    })
+    epoch.id == mv_state.chain_epoch_id
+        && epoch.visible_tip_height == mv_state.tip_height
+        && epoch.visible_tip_hash == mv_state.tip_hash
 }
 
 fn block_production_time_materialized_view_available(
@@ -1928,7 +1943,7 @@ impl ExplorerQueryGrpcAdapter {
     fn require_canonical_store(
         &self,
         method: &'static str,
-    ) -> Result<&SharedCanonicalSecondary, Status> {
+    ) -> Result<&ExplorerCanonicalSource, Status> {
         self.canonical_store
             .as_ref()
             .ok_or_else(|| canonical_store_not_configured(method))
@@ -1936,19 +1951,13 @@ impl ExplorerQueryGrpcAdapter {
 
     async fn fallback_activations_if_needed(
         &self,
-        canonical_store: &SharedCanonicalSecondary,
+        canonical_store: &ExplorerCanonicalSource,
         method: &'static str,
     ) -> Result<Option<Arc<NetworkUpgradeActivations>>, Status> {
         if self.wallet_channel.is_none() {
             return Ok(None);
         }
-        let store = Arc::clone(canonical_store);
-        let has_local_activations = tokio::task::spawn_blocking(move || {
-            store.read().network_upgrade_activations().is_some()
-        })
-        .await
-        .map_err(|error| ExplorerError::internal(format!("canonical read task failed: {error}")))?;
-        if has_local_activations {
+        if canonical_store.has_local_network_upgrade_schedule().await? {
             return Ok(None);
         }
         let mut client = self.wallet_client(method).await?;
@@ -2547,15 +2556,16 @@ mod tests {
                 }),
             });
         let shared = Arc::new(parking_lot::RwLock::new(canonical_reader));
+        let source = ExplorerCanonicalSource::from_rocksdb_secondary(Arc::clone(&shared));
         assert!(transaction_history_matches_canonical_tip(
             readiness_state,
-            Some(&shared),
+            Some(&source),
         ));
 
         let _write_guard = shared.write();
         assert!(!transaction_history_matches_canonical_tip(
             readiness_state,
-            Some(&shared),
+            Some(&source),
         ));
         Ok(())
     }
