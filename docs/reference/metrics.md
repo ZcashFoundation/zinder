@@ -733,7 +733,7 @@ the full set.
 | `tree_state_verification_cycle_completed`, `tree_state_verification_mismatch` | ingest | The verification pass checked every settled tree-state row, or found a damaged one, with its `height`, `pool`, and `reason`. |
 | `tree_state_verification_recorded_damage_reported`, `tree_state_verification_recorded_damage_cleared`, `tree_state_verification_recorded_damage_discarded` | ingest | A start reported damage the pass recorded before, a recheck found that row intact, or the record named another store. |
 | `canonical_secondary_behind_writer` | projector | A convergence attempt timed out. |
-| `canonical_secondary_live_tail_reopen` | projector, active-writer benchmark | A missing live-tail replay row triggered a reopen attempt. The fields identify the missing height, the admitted tip and event sequence, and the tip of the READY fence being replayed. |
+| `canonical_secondary_live_tail_reopen` | projector | A missing live-tail replay row triggered a reopen attempt. The fields identify the missing height, the admitted tip and event sequence, and the tip of the READY fence being replayed. |
 | `wallet_serving_pair_publisher_published` | query, compatibility | A reader published a fence. The process ID, epoch, sequence, visible tip, and sequence digest identify the observation for the [census](../runbooks/serving-census.md#measure-publication-delay). |
 | `wallet_serving_pair_publisher_refresh_failed` | query, compatibility | A refresh failed. Routine lag logs at debug level. |
 | `wallet_projection_following_applied` | projector | The wallet primary applied and verified a retained-event transition at the logged fence. |

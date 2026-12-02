@@ -34,18 +34,6 @@ test-group = "rocksdb-tip-replay"
 slow-timeout = { period = "20s", terminate-after = 3 }
 
 [[profile.default.overrides]]
-# Active-writer publication tests build canonical and wallet stores across a
-# 4,096-block segment boundary, clone them into three matched modes, and drive
-# concurrent RocksDB writers, projector, and gRPC readers. The 4,096-block
-# boundary is the point of the test, so its work cannot shrink. Hosted CI runs
-# it in 67-87s, which left under 4s of headroom below a 90s kill window and
-# timed out repeatedly on loaded runners. The 180s window gives at least twice
-# the slowest observed run and still ends a genuine hang.
-filter = "package(=zinder-bench) & test(/^integration::active_writer_publication::/)"
-test-group = "rocksdb-tip-replay"
-slow-timeout = { period = "30s", terminate-after = 6 }
-
-[[profile.default.overrides]]
 # The client keepalive ping tests send 300 pings 100 ms apart, so each runs for
 # about 30s by design. The 90s kill window leaves room on loaded runners.
 filter = "package(=zinder-runtime) & test(/^integration::public_grpc_server::client_pings_/)"
@@ -139,6 +127,14 @@ slow-timeout = { period = "60s", terminate-after = 2 }
 filter = "package(=zinder-compat-lightwalletd) & test(=integration::lightwalletd_grpc::canonical_range::descending_gap_retry_delivers_every_previously_checked_retained_block)"
 slow-timeout = { period = "60s", terminate-after = 2 }
 
+[[profile.default.overrides]]
+# This test builds a 4,100-block canonical and wallet store fixture (sealing a
+# 4,096-block settled segment), starts a live-tail-reuse gRPC server, streams a
+# boundary-straddling range, and replaces tip blocks. It crosses the 20s default
+# kill window under 4-vCPU CI shard parallelism.
+filter = "package(=zinder-bench) & test(=live_tail_reuse::tests::crosses_4096_settled_segment_boundary_with_matched_wallet_range_frames)"
+slow-timeout = { period = "60s", terminate-after = 2 }
+
 [[profile.ci.overrides]]
 # These qualification tests pass 100,000 UTXOs through JSON-RPC to exercise
 # the node's actual page limit. The cutoff proof can read a full page more
@@ -163,7 +159,7 @@ junit = { path = "target/nextest/perf.xml" }
 # a fresh disposable PostgreSQL database. CI supplies that database and runs
 # this profile with --run-ignored=all.
 [profile.ci-postgres]
-default-filter = "test(/^integration::postgres_canonical_replay::/) | test(/^integration::postgres_segmented::/)"
+default-filter = "test(/^integration::postgres::/)"
 slow-timeout = { period = "60s", terminate-after = 1 }
 junit = { path = "target/nextest/postgres.xml" }
 

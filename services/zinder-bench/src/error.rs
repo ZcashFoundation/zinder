@@ -50,21 +50,21 @@ pub enum BenchError {
         #[source]
         source: Box<zinder_ingest::CanonicalBlockConstructionError>,
     },
-    /// A blocking fixture-read or replay-preparation task did not complete.
-    #[error("canonical replay preparation task failed: {reason}")]
-    CanonicalReplayPreparationTask {
+    /// A blocking fixture-read or preparation task did not complete.
+    #[error("preparation task failed: {reason}")]
+    PreparationTask {
         /// Human-readable join failure.
         reason: String,
     },
-    /// An ordered canonical replay sequence violated its range or digest contract.
-    #[error("canonical replay sequence mismatch: {reason}")]
-    CanonicalReplaySequenceMismatch {
+    /// An ordered replay sequence violated its range or digest contract.
+    #[error("sequence mismatch: {reason}")]
+    SequenceMismatch {
         /// Human-readable mismatch description.
         reason: String,
     },
-    /// A concrete canonical-replay-storage storage candidate failed its build or validation.
+    /// A concrete benchmark storage candidate failed its build or validation.
     #[error("{candidate} storage candidate error: {reason}")]
-    CanonicalReplayCandidate {
+    StorageCandidate {
         /// Stable benchmark candidate identifier.
         candidate: &'static str,
         /// Engine-specific failure description without credentials.
@@ -97,19 +97,6 @@ pub enum BenchError {
         /// Underlying wallet storage failure.
         #[source]
         source: zinder_wallet_rocksdb::RocksDbWalletError,
-    },
-    /// A materialized-view store operation failed while constructing projections.
-    #[error("materialized-view store error: {source}")]
-    MaterializedView {
-        /// Underlying materialized-view store failure.
-        #[source]
-        source: zinder_materialized_views::MaterializedViewStoreError,
-    },
-    /// Materialized-view construction returned without reaching the canonical event tip.
-    #[error("materialized-view build incomplete: {reason}")]
-    MaterializedViewBuildIncomplete {
-        /// Consumer cursor mismatch that prevents a completed build claim.
-        reason: String,
     },
     /// The Prometheus recorder could not be installed.
     #[error("metrics recorder error: {reason}")]
@@ -228,12 +215,6 @@ impl From<zinder_ingest::CanonicalFollowError> for BenchError {
     }
 }
 
-impl From<zinder_materialized_views::MaterializedViewStoreError> for BenchError {
-    fn from(source: zinder_materialized_views::MaterializedViewStoreError) -> Self {
-        Self::MaterializedView { source }
-    }
-}
-
 impl BenchError {
     /// Wraps a filesystem failure with the path it targeted.
     #[must_use]
@@ -268,30 +249,27 @@ impl BenchError {
         }
     }
 
-    /// Builds a replay-preparation task error from a join failure.
+    /// Builds a preparation task error from a join failure.
     #[must_use]
-    pub fn canonical_replay_storage_preparation_task(reason: impl Into<String>) -> Self {
-        Self::CanonicalReplayPreparationTask {
+    pub fn preparation_task(reason: impl Into<String>) -> Self {
+        Self::PreparationTask {
             reason: reason.into(),
         }
     }
 
     /// Builds an ordered replay-sequence validation error.
     #[must_use]
-    pub fn canonical_replay_storage_sequence_mismatch(reason: impl Into<String>) -> Self {
-        Self::CanonicalReplaySequenceMismatch {
+    pub fn sequence_mismatch(reason: impl Into<String>) -> Self {
+        Self::SequenceMismatch {
             reason: reason.into(),
         }
     }
 
-    /// Builds an engine-specific replay storage error without exposing its
+    /// Builds an engine-specific storage error without exposing its
     /// connection string or other secret-bearing configuration.
     #[must_use]
-    pub fn canonical_replay_storage_candidate(
-        candidate: &'static str,
-        reason: impl Into<String>,
-    ) -> Self {
-        Self::CanonicalReplayCandidate {
+    pub fn storage_candidate(candidate: &'static str, reason: impl Into<String>) -> Self {
+        Self::StorageCandidate {
             candidate,
             reason: reason.into(),
         }
@@ -349,14 +327,6 @@ impl BenchError {
     #[must_use]
     pub fn canonical_read(reason: impl Into<String>) -> Self {
         Self::CanonicalRead {
-            reason: reason.into(),
-        }
-    }
-
-    /// Builds an incomplete-materialized-view error from a cursor mismatch.
-    #[must_use]
-    pub fn materialized_view_build_incomplete(reason: impl Into<String>) -> Self {
-        Self::MaterializedViewBuildIncomplete {
             reason: reason.into(),
         }
     }

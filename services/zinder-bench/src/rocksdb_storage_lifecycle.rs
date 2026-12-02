@@ -3,7 +3,7 @@
 //! The lifecycle reads blocks either from a running Zebra or from a captured
 //! fixture whose canonical replay plan carries the node-authenticated genesis
 //! and fixed-tip checkpoints. The fixture source lets the `RocksDB` baseline
-//! and the segmented `PostgreSQL` arm build from the same bytes on one host
+//! and the `PostgreSQL` arm build from the same bytes on one host
 //! without a node.
 
 use std::{
@@ -315,8 +315,8 @@ async fn discover_node_source(
 /// Opens a fixture captured from height 1 and serves its replay plan's
 /// node-authenticated genesis and fixed-tip checkpoints.
 ///
-/// Opening verifies every segment digest once, the same pass the segmented
-/// `PostgreSQL` arm makes, so both arms pay the same fixture admission cost.
+/// Opening verifies every segment digest once, the same pass the `PostgreSQL`
+/// arm makes, so both arms pay the same fixture admission cost.
 async fn discover_fixture_source(
     fixture_directory: &Path,
     validated: &ValidatedLifecycleArgs,

@@ -285,9 +285,7 @@ async fn measure_fixture_blocks_bounded(
                 measure_fixture_block(&blocks[block_index], &activations)
             })
             .await
-            .map_err(|source| {
-                BenchError::canonical_replay_storage_preparation_task(source.to_string())
-            })?
+            .map_err(|source| BenchError::preparation_task(source.to_string()))?
         }
     });
     collect_fixture_block_measurements(tasks, prepare_concurrency, block_count).await

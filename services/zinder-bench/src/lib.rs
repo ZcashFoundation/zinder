@@ -9,17 +9,15 @@
 //! The harness is a standalone binary and is not linked into production
 //! services.
 
-pub mod active_writer_publication;
 pub mod canonical_fixture_replay;
-pub mod canonical_fixture_transport_server;
-pub mod canonical_replay_storage;
 pub mod capture;
 pub mod compact_block_range_output;
 pub mod error;
 pub mod fixture;
 pub mod latency;
+pub mod live_tail_reuse;
 pub mod metrics_scrape;
-pub mod postgres_segmented;
+pub mod postgres;
 pub mod preparation_stages;
 pub mod range_streaming;
 pub mod recorder;

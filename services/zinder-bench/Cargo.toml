@@ -16,7 +16,6 @@ async-trait.workspace = true
 clap = { workspace = true, features = ["derive"] }
 futures-util.workspace = true
 hex.workspace = true
-jsonrpsee.workspace = true
 metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
 parking_lot.workspace = true
@@ -39,7 +38,6 @@ tracing-subscriber.workspace = true
 zebra-chain.workspace = true
 zinder-compat-lightwalletd.workspace = true
 zinder-core.workspace = true
-zinder-materialized-views.workspace = true
 zinder-ingest.workspace = true
 zinder-proto.workspace = true
 zinder-query.workspace = true
@@ -60,4 +58,5 @@ http.workspace = true
 rcgen.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "rt-multi-thread", "test-util", "time"] }
 tower.workspace = true
+zinder-materialized-views.workspace = true
 zinder-testkit.workspace = true

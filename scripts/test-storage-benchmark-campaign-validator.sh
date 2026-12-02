@@ -12,11 +12,6 @@ fail() {
   exit 1
 }
 
-producer_report_format_version="$(sed -n \
-  's/^pub const REPORT_FORMAT_VERSION: u32 = \([0-9][0-9]*\);$/\1/p' \
-  "$repository_root/services/zinder-bench/src/report.rs")"
-[[ "$producer_report_format_version" == "1" ]] ||
-  fail "canonical-replay-storage producer report format version must stay v1"
 producer_canonical_fixture_report_format_version="$(sed -n \
   's/^pub const ROCKSDB_CANONICAL_FIXTURE_REPLAY_REPORT_FORMAT_VERSION: u32 = \([0-9][0-9]*\);$/\1/p' \
   "$repository_root/services/zinder-bench/src/report.rs")"
@@ -27,22 +22,19 @@ producer_lifecycle_report_format_version="$(sed -n \
   "$repository_root/services/zinder-bench/src/report.rs")"
 [[ "$producer_lifecycle_report_format_version" == "2" ]] ||
   fail "rocksdb-storage-lifecycle producer report format version must be v2"
-producer_segmented_report_format_version="$(sed -n \
-  's/^pub const POSTGRES_SEGMENTED_REPORT_FORMAT_VERSION: u32 = \([0-9][0-9]*\);$/\1/p' \
+producer_postgres_report_format_version="$(sed -n \
+  's/^pub const POSTGRES_STORAGE_REPORT_FORMAT_VERSION: u32 = \([0-9][0-9]*\);$/\1/p' \
   "$repository_root/services/zinder-bench/src/report.rs")"
-[[ "$producer_segmented_report_format_version" == "6" ]] ||
-  fail "postgres-segmented-storage producer report format version must be v6"
-grep -Fq ".report_format_version == $producer_segmented_report_format_version" \
+[[ "$producer_postgres_report_format_version" == "6" ]] ||
+  fail "postgres-storage producer report format version must be v6"
+grep -Fq ".report_format_version == $producer_postgres_report_format_version" \
   "$validator" ||
-  fail "$(basename "$validator") does not require segmented report format $producer_segmented_report_format_version"
+  fail "$(basename "$validator") does not require postgres report format $producer_postgres_report_format_version"
 producer_fixture_format_version="$(sed -n \
   's/^pub const FIXTURE_FORMAT_VERSION: u32 = \([0-9][0-9]*\);$/\1/p' \
   "$repository_root/services/zinder-bench/src/fixture.rs")"
 [[ "$producer_fixture_format_version" == "1" ]] ||
   fail "producer fixture format version must be the exact v1 campaign contract"
-grep -Fq ".report_format_version == $producer_report_format_version" \
-  "$validator" ||
-  fail "$(basename "$validator") does not require producer report format $producer_report_format_version"
 grep -Fq ".report_format_version == $producer_lifecycle_report_format_version" \
   "$storage_lifecycle_validator" ||
   fail "$(basename "$storage_lifecycle_validator") does not support producer report format $producer_lifecycle_report_format_version"
@@ -79,350 +71,6 @@ check_lifecycle_pin wallet_projection_schema_version "$projection_schema"
 check_lifecycle_pin wallet_value_encoding_version \
   "$(producer_store_version WALLET_PROJECTION_VALUE_ENCODING_VERSION "$projection_source")"
 
-write_report() {
-  local candidate="$1"
-  local trial_id="$2"
-  local started_at="$3"
-  local completed_at="$4"
-  local report_path="$5"
-  jq -n \
-    --arg candidate "$candidate" \
-    --arg trial_id "$trial_id" \
-    --argjson started_at "$started_at" \
-    --argjson completed_at "$completed_at" '
-    def rocksdb_storage: {
-      engine: "rocksdb",
-      storage_schema_version: 1,
-      ingestion_mode: "sorted-external-sst",
-      durability_mode: "external-sst-ingest-with-synchronous-completion-marker",
-      database_io_mode: "buffered",
-      external_sst_io_mode: "buffered",
-      compression: "snappy",
-      external_sst_bytes: 7000,
-      rocksdb_resource_budget: {
-        block_cache_bytes: 67108864,
-        max_wal_bytes: 33554432,
-        max_open_files: 128,
-        write_buffer_bytes: 8388608,
-        max_write_buffer_count: 2,
-        max_background_jobs: 2,
-        memtable_budget_bytes: 16777216,
-        statistics_level: "tickers"
-      }
-    };
-    def postgres_storage: {
-      engine: "postgres",
-      storage_schema_version: 1,
-      ingestion_mode: "binary-copy-single-load-transaction-with-deferred-index",
-      tables_logged: true,
-      replay_envelope_compression: "lz4",
-      replay_table_bytes: 6000,
-      index_bytes: 1000,
-      wal_bytes: 9000,
-      server_settings: {
-        server_version: "18.4",
-        server_version_number: 180004,
-        max_connections: 50,
-        shared_buffers_bytes: 2147483648,
-        effective_cache_size_bytes: 6442450944,
-        maintenance_work_mem_bytes: 1073741824,
-        work_mem_bytes: 67108864,
-        max_wal_size_bytes: 17179869184,
-        min_wal_size_bytes: 2147483648,
-        checkpoint_timeout_seconds: 900,
-        checkpoint_completion_target: 0.9,
-        wal_compression: "on",
-        password_encryption_default: "scram-sha-256",
-        max_worker_processes: 6,
-        max_parallel_workers: 6,
-        max_parallel_maintenance_workers: 4,
-        track_io_timing: true,
-        huge_pages: "try",
-        fsync: true,
-        full_page_writes: true,
-        synchronous_commit: "on",
-        wal_level: "replica",
-        data_checksums: true
-      },
-      benchmark_runtime: {
-        database_image_reference: ("postgres@sha256:" + ("b" * 64)),
-        client_cpu_limit_cores: 2,
-        client_memory_limit_bytes: 8589934592,
-        database_cpu_limit_cores: 6,
-        database_memory_limit_bytes: 8589934592
-      }
-    };
-    ($candidate == "rocksdb-canonical-replay-storage") as $is_rocksdb
-    | {
-        contract_identity: "benchmark-report",
-        report_format_version: 1,
-        measurement_kind: "canonical-replay-storage",
-        provenance: {
-          benchmark_version: "0.1.0",
-          software_revision: "0123456789abcdef",
-          run: {
-            trial_id: $trial_id,
-            fixture_cache_policy: "warm",
-            started_at_unix_millis: $started_at,
-            completed_at_unix_millis: $completed_at
-          },
-          runner: {
-            id: "linux-amd64-c8-m16-nvme-01",
-            cpu_limit_cores: 8,
-            memory_limit_bytes: 17179869184,
-            storage_class: "local-nvme"
-          },
-          image_reference: ("sha256:" + ("a" * 64)),
-          target_os: "linux",
-          target_arch: "x86_64"
-        },
-        fixture: {
-          contract_identity: "canonical-fixture",
-          fixture_format_version: 1,
-          canonical_artifact_schema_version: 1,
-          canonical_block_facts_digest_evidence: {
-            block_digest_version: 1,
-            sequence_digest_version: 1,
-            block_count: 10,
-            sequence_digest_sha256: ("c" * 64)
-          },
-          tip_hash_hex: ("d" * 64),
-          digest_sha256: ("e" * 64),
-          network: "zcash-regtest",
-          from_height: 1,
-          to_height: 10,
-          block_count: 10,
-          workload_density: {block_count: 10},
-          segment_count: 1
-        },
-        storage_candidate: {
-          id: $candidate,
-          canonical_engine: (if $is_rocksdb then "rocksdb" else "postgres" end),
-          canonical_model: "block-granular-canonical-replays",
-          diagnostic_projection_engine: null,
-          topology: (if $is_rocksdb then "rocksdb" else "postgres-diagnostic" end)
-        },
-        round_trip: {
-          scope: "block-local-canonical-replay",
-          block_prepare_concurrency: 16,
-          wall_clock_seconds: (if $is_rocksdb then 10 else 8 end),
-          storage_initialization_wall_clock_seconds: 0.5,
-          replay_preparation_wall_clock_seconds: 1,
-          replay_persistence_wall_clock_seconds: 2,
-          index_construction_wall_clock_seconds: 1,
-          storage_optimization_wall_clock_seconds: 0.5,
-          validation_wall_clock_seconds: 1,
-          publication_wall_clock_seconds: 0.5,
-          fresh_reader_validation_wall_clock_seconds: 0.5,
-          storage_measurement_wall_clock_seconds: 0.5,
-          unattributed_wall_clock_seconds: (if $is_rocksdb then 2.5 else 0.5 end),
-          first_height: 1,
-          first_hash_hex: ("f" * 64),
-          tip_height: 10,
-          tip_hash_hex: ("d" * 64),
-          block_count: 10,
-          blocks_per_second: (if $is_rocksdb then 1 else 1.25 end),
-          logical_replay_bytes: 4096,
-          physical_storage_bytes: 8192,
-          persisted_sequence_digest: {
-            block_digest_version: 1,
-            sequence_digest_version: 1,
-            block_count: 10,
-            sha256: ("c" * 64)
-          },
-          fixture_sequence_digest_match: true,
-          replay_format_version: 1,
-          semantic_replay_validated: true,
-          storage: (if $is_rocksdb then rocksdb_storage else postgres_storage end),
-          benchmark_client_peak_rss: {bytes: null, source: "unavailable"}
-        }
-      }
-  ' >"$report_path"
-}
-
-write_resource_evidence() {
-  local component_id="$1"
-  local trial_id="$2"
-  local report_started_at="$3"
-  local report_completed_at="$4"
-  local sample_offset_millis="$5"
-  local memory_base_bytes="$6"
-  local component_peak_memory_bytes="$7"
-  local storage_base_bytes="$8"
-  local storage_required="$9"
-  local evidence_path="${10}"
-  jq -n \
-    --arg component_id "$component_id" \
-    --arg trial_id "$trial_id" \
-    --argjson report_started_at "$report_started_at" \
-    --argjson report_completed_at "$report_completed_at" \
-    --argjson sample_offset_millis "$sample_offset_millis" \
-    --argjson memory_base_bytes "$memory_base_bytes" \
-    --argjson component_peak_memory_bytes "$component_peak_memory_bytes" \
-    --argjson storage_base_bytes "$storage_base_bytes" \
-    --argjson storage_required "$storage_required" '
-    [range(-1; 12) as $sample_index
-      | {
-          observed_at_unix_millis: (
-            $report_started_at + ($sample_index * 100) + $sample_offset_millis
-          ),
-          memory_current_bytes: (
-            if $sample_index == 11 then
-              $component_peak_memory_bytes - 1
-            else
-              $memory_base_bytes + (($sample_index + 1) * 10)
-            end
-          ),
-          storage_bytes: (
-            if $storage_required then
-              if $sample_index == 11 then
-                $storage_base_bytes + 999999
-              else
-                $storage_base_bytes + (($sample_index + 1) * 100)
-              end
-            else
-              null
-            end
-          )
-        }
-    ] as $samples
-    | {
-        evidence_format_version: 1,
-        measurement_kind: "container-resource-observation",
-        component_id: $component_id,
-        trial_id: $trial_id,
-        sample_interval_seconds: 0.1,
-        started_at: "1970-01-01T00:00:00Z",
-        started_at_unix_millis: ($report_started_at - 200),
-        completed_at: "1970-01-01T00:00:01Z",
-        completed_at_unix_millis: ($report_completed_at + 1200),
-        child_exit_status: 0,
-        peak_memory_bytes: $component_peak_memory_bytes,
-        sampled_memory_current_peak_bytes: ([$samples[].memory_current_bytes] | max),
-        sampled_storage_peak_bytes: (
-          if $storage_required then [$samples[].storage_bytes] | max else null end
-        ),
-        sources: {
-          cgroup_namespace: {
-            support: "verified-private",
-            kind: "proc-self-cgroup-v2",
-            path: "/proc/self/cgroup"
-          },
-          memory_peak: {
-            support: "exact",
-            kind: "cgroup-v2-memory.peak",
-            path: "/sys/fs/cgroup/memory.peak"
-          },
-          memory_current: {
-            support: "exact",
-            kind: "cgroup-v2-memory.current",
-            path: "/sys/fs/cgroup/memory.current"
-          },
-          storage: {
-            support: (if $storage_required then "sampled" else "unsupported" end),
-            kind: "du-allocated-kibibytes",
-            path: (
-              if $component_id == "rocksdb-canonical-replay-storage-client" then
-                "/var/lib/zinder"
-              elif $component_id == "postgres-canonical-replay-storage-database" then
-                "/var/lib/postgresql"
-              else
-                null
-              end
-            )
-          }
-        },
-        samples: $samples
-      }
-  ' >"$evidence_path"
-}
-
-create_valid_campaign() {
-  local campaign_directory="$1"
-  mkdir -p "$campaign_directory"
-  printf 'rocksdb_report\trocksdb_resources\tpostgres_report\tpostgres_client_resources\tpostgres_database_resources\n' \
-    >"$campaign_directory/campaign.tsv"
-  local trial_number
-  for trial_number in 1 2 3 4 5; do
-    local trial_id
-    local base_timestamp
-    local rocksdb_started
-    local rocksdb_completed
-    local postgres_started
-    local postgres_completed
-    local rocksdb_resources
-    local postgres_client_resources
-    local postgres_database_resources
-    trial_id="$(printf 'trial-%02d' "$trial_number")"
-    base_timestamp=$((100000 + trial_number * 10000))
-    if ((trial_number % 2 == 1)); then
-      rocksdb_started=$base_timestamp
-      rocksdb_completed=$((base_timestamp + 1000))
-      postgres_started=$((base_timestamp + 2000))
-      postgres_completed=$((base_timestamp + 3000))
-    else
-      postgres_started=$base_timestamp
-      postgres_completed=$((base_timestamp + 1000))
-      rocksdb_started=$((base_timestamp + 2000))
-      rocksdb_completed=$((base_timestamp + 3000))
-    fi
-    write_report \
-      "rocksdb-canonical-replay-storage" \
-      "$trial_id" \
-      "$rocksdb_started" \
-      "$rocksdb_completed" \
-      "$campaign_directory/rocksdb-canonical-replay-storage-$trial_id.json"
-    write_report \
-      "postgres-canonical-replay-storage" \
-      "$trial_id" \
-      "$postgres_started" \
-      "$postgres_completed" \
-      "$campaign_directory/postgres-canonical-replay-storage-$trial_id.json"
-    rocksdb_resources="rocksdb-canonical-replay-storage-client-$trial_id.resources.json"
-    postgres_client_resources="postgres-canonical-replay-storage-client-$trial_id.resources.json"
-    postgres_database_resources="postgres-canonical-replay-storage-database-$trial_id.resources.json"
-    write_resource_evidence \
-      "rocksdb-canonical-replay-storage-client" \
-      "$trial_id" \
-      "$rocksdb_started" \
-      "$rocksdb_completed" \
-      0 \
-      1000 \
-      900000000 \
-      1000 \
-      true \
-      "$campaign_directory/$rocksdb_resources"
-    write_resource_evidence \
-      "postgres-canonical-replay-storage-client" \
-      "$trial_id" \
-      "$postgres_started" \
-      "$postgres_completed" \
-      0 \
-      200 \
-      800000000 \
-      0 \
-      false \
-      "$campaign_directory/$postgres_client_resources"
-    write_resource_evidence \
-      "postgres-canonical-replay-storage-database" \
-      "$trial_id" \
-      "$postgres_started" \
-      "$postgres_completed" \
-      40 \
-      500 \
-      700000000 \
-      2000 \
-      true \
-      "$campaign_directory/$postgres_database_resources"
-    printf 'rocksdb-canonical-replay-storage-%s.json\t%s\tpostgres-canonical-replay-storage-%s.json\t%s\t%s\n' \
-      "$trial_id" \
-      "$rocksdb_resources" \
-      "$trial_id" \
-      "$postgres_client_resources" \
-      "$postgres_database_resources" >>"$campaign_directory/campaign.tsv"
-  done
-}
-
 mutate_json_artifact() {
   local artifact_path="$1"
   local jq_filter="$2"
@@ -434,488 +82,6 @@ mutate_json_artifact() {
 mutate_report() {
   mutate_json_artifact "$@"
 }
-
-shift_resource_evidence() {
-  local evidence_path="$1"
-  local timestamp_delta_millis="$2"
-  mutate_json_artifact \
-    "$evidence_path" \
-    ".started_at_unix_millis += $timestamp_delta_millis
-     | .completed_at_unix_millis += $timestamp_delta_millis
-     | .samples |= map(
-         .observed_at_unix_millis += $timestamp_delta_millis
-       )"
-}
-
-expect_failure() {
-  local case_name="$1"
-  local campaign_directory="$2"
-  if "$validator" "$campaign_directory/campaign.tsv" >/dev/null 2>&1; then
-    fail "$case_name was accepted"
-  fi
-}
-
-valid_campaign="$scratch_directory/valid"
-create_valid_campaign "$valid_campaign"
-mutate_report \
-  "$valid_campaign/rocksdb-canonical-replay-storage-trial-02.json" \
-  '.round_trip.storage.external_sst_bytes = 7100'
-mutate_report \
-  "$valid_campaign/postgres-canonical-replay-storage-trial-02.json" \
-  '.round_trip.storage.replay_table_bytes = 6100
-   | .round_trip.storage.index_bytes = 1100
-   | .round_trip.storage.wal_bytes = 9100'
-valid_summary="$($validator "$valid_campaign/campaign.tsv")"
-[[ "$(jq -r '.campaign.trial_count' <<<"$valid_summary")" == "5" ]] \
-  || fail "valid campaign did not report five trials"
-[[ "$(jq -r '.campaign.trials | map(.arm_order) | join(",")' <<<"$valid_summary")" == "rocksdb-first,postgres-first,rocksdb-first,postgres-first,rocksdb-first" ]] \
-  || fail "valid campaign did not preserve derived alternating order"
-[[ "$(jq -r '.campaign.trials[0].arms.rocksdb.report_sha256 | test("^[0-9a-f]{64}$")' <<<"$valid_summary")" == "true" ]] \
-  || fail "valid campaign did not identify the RocksDB report hash"
-[[ "$(jq -r '.campaign.trials[0].arms.postgres.report_path | endswith("postgres-canonical-replay-storage-trial-01.json")' <<<"$valid_summary")" == "true" ]] \
-  || fail "valid campaign did not identify the PostgreSQL report path"
-[[ "$(jq -r '.campaign.trials[0].arms.rocksdb.resource_evidence.artifact_sha256 | test("^[0-9a-f]{64}$")' <<<"$valid_summary")" == "true" ]] \
-  || fail "valid campaign did not identify the RocksDB resource evidence hash"
-[[ "$(jq -r '.campaign.trials[0].arms.postgres.resource_evidence.database.artifact_path | endswith("postgres-canonical-replay-storage-database-trial-01.resources.json")' <<<"$valid_summary")" == "true" ]] \
-  || fail "valid campaign did not identify the PostgreSQL database resource evidence path"
-[[ "$(jq -r '[
-    .campaign.trials[0].arms.rocksdb.resource_evidence.maximum_observed_report_window_sample_gap_millis,
-    .campaign.trials[0].arms.postgres.resource_evidence.client.maximum_observed_report_window_sample_gap_millis,
-    .campaign.trials[0].arms.postgres.resource_evidence.database.maximum_observed_report_window_sample_gap_millis
-  ] | unique | join(",")' <<<"$valid_summary")" == "100" ]] \
-  || fail "valid campaign did not report the observed resource sample cadence"
-[[ "$(jq -r '.campaign.trials[0].arms.rocksdb.sampled_whole_arm_memory_peak_bytes' <<<"$valid_summary")" == "1110" ]] \
-  || fail "RocksDB normalized memory did not use report-window memory.current samples"
-[[ "$(jq -r '.campaign.trials[0].arms.postgres.sampled_whole_arm_memory_peak_bytes' <<<"$valid_summary")" == "910" ]] \
-  || fail "PostgreSQL normalized memory summed independent component peaks"
-[[ "$(jq -r '.campaign.trials[0].arms.rocksdb.sampled_whole_arm_storage_peak_bytes' <<<"$valid_summary")" == "2100" ]] \
-  || fail "RocksDB normalized storage did not use report-window samples"
-[[ "$(jq -r '.campaign.trials[0].arms.postgres.sampled_whole_arm_storage_peak_bytes' <<<"$valid_summary")" == "3000" ]] \
-  || fail "PostgreSQL normalized storage did not use database report-window samples"
-[[ "$(jq -r '.campaign.trials[0].arms.postgres.memory_alignment.aligned_sample_pair_count' <<<"$valid_summary")" == "11" ]] \
-  || fail "PostgreSQL normalized memory did not align every client sample exactly once"
-[[ "$(jq -r '.campaign.trials[0].arms.postgres.memory_alignment.maximum_timestamp_delta_millis' <<<"$valid_summary")" == "60" ]] \
-  || fail "PostgreSQL normalized memory reported the wrong alignment delta"
-[[ "$(jq -r '.candidates[] | select(.candidate == "rocksdb-canonical-replay-storage") | .sampled_whole_arm_memory_peak_bytes.median' <<<"$valid_summary")" == "1110" ]] \
-  || fail "RocksDB candidate summary omitted normalized memory statistics"
-[[ "$(jq -r '.candidates[] | select(.candidate == "postgres-canonical-replay-storage") | .sampled_whole_arm_storage_peak_bytes.maximum' <<<"$valid_summary")" == "3000" ]] \
-  || fail "PostgreSQL candidate summary omitted normalized storage statistics"
-
-nearest_alignment_campaign="$scratch_directory/nearest-alignment"
-cp -R "$valid_campaign" "$nearest_alignment_campaign"
-mutate_json_artifact \
-  "$nearest_alignment_campaign/postgres-canonical-replay-storage-database-trial-01.resources.json" \
-  '.samples += [
-      {
-        observed_at_unix_millis: 112470,
-        memory_current_bytes: 6000,
-        storage_bytes: 2400
-      },
-      {
-        observed_at_unix_millis: 112489,
-        memory_current_bytes: 5000,
-        storage_bytes: 2400
-      }
-    ]
-   | .samples |= sort_by(.observed_at_unix_millis)'
-nearest_alignment_summary="$($validator "$nearest_alignment_campaign/campaign.tsv")"
-[[ "$(jq -r '.campaign.trials[0].arms.postgres.sampled_whole_arm_memory_peak_bytes' <<<"$nearest_alignment_summary")" == "5260" ]] \
-  || fail "PostgreSQL memory did not select the nearest database sample"
-
-fractional_cpu_campaign="$scratch_directory/fractional-cpu"
-cp -R "$valid_campaign" "$fractional_cpu_campaign"
-for report_path in "$fractional_cpu_campaign"/*-canonical-replay-storage-trial-*.json; do
-  mutate_report "$report_path" '.provenance.runner.cpu_limit_cores = 0.3'
-done
-for report_path in "$fractional_cpu_campaign"/postgres-canonical-replay-storage-trial-*.json; do
-  mutate_report \
-    "$report_path" \
-    '.round_trip.storage.benchmark_runtime.client_cpu_limit_cores = 0.1
-     | .round_trip.storage.benchmark_runtime.database_cpu_limit_cores = 0.2'
-done
-"$validator" "$fractional_cpu_campaign/campaign.tsv" >/dev/null \
-  || fail "valid fractional PostgreSQL CPU partition was rejected"
-
-copied_campaign="$scratch_directory/copied"
-cp -R "$valid_campaign" "$copied_campaign"
-cp "$copied_campaign/rocksdb-canonical-replay-storage-trial-01.json" \
-  "$copied_campaign/rocksdb-canonical-replay-storage-trial-05.json"
-expect_failure "copied report" "$copied_campaign"
-
-trial_mismatch_campaign="$scratch_directory/trial-mismatch"
-cp -R "$valid_campaign" "$trial_mismatch_campaign"
-mutate_report \
-  "$trial_mismatch_campaign/postgres-canonical-replay-storage-trial-03.json" \
-  '.provenance.run.trial_id = "different-trial"'
-expect_failure "paired trial mismatch" "$trial_mismatch_campaign"
-
-wrong_version_campaign="$scratch_directory/wrong-version"
-cp -R "$valid_campaign" "$wrong_version_campaign"
-mutate_report "$wrong_version_campaign/rocksdb-canonical-replay-storage-trial-02.json" '.report_format_version = 5'
-expect_failure "wrong report version" "$wrong_version_campaign"
-
-missing_report_identity_campaign="$scratch_directory/missing-report-identity"
-cp -R "$valid_campaign" "$missing_report_identity_campaign"
-mutate_report \
-  "$missing_report_identity_campaign/rocksdb-canonical-replay-storage-trial-02.json" \
-  'del(.contract_identity)'
-expect_failure "missing report contract identity" "$missing_report_identity_campaign"
-
-unrecognized_report_identity_campaign="$scratch_directory/unrecognized-report-identity"
-cp -R "$valid_campaign" "$unrecognized_report_identity_campaign"
-mutate_report \
-  "$unrecognized_report_identity_campaign/postgres-canonical-replay-storage-trial-02.json" \
-  '.contract_identity = "zinder-benchmark-report"'
-expect_failure "unrecognized report contract identity" "$unrecognized_report_identity_campaign"
-
-missing_fixture_identity_campaign="$scratch_directory/missing-fixture-identity"
-cp -R "$valid_campaign" "$missing_fixture_identity_campaign"
-mutate_report \
-  "$missing_fixture_identity_campaign/rocksdb-canonical-replay-storage-trial-03.json" \
-  'del(.fixture.contract_identity)'
-expect_failure "missing fixture contract identity" "$missing_fixture_identity_campaign"
-
-unrecognized_fixture_identity_campaign="$scratch_directory/unrecognized-fixture-identity"
-cp -R "$valid_campaign" "$unrecognized_fixture_identity_campaign"
-mutate_report \
-  "$unrecognized_fixture_identity_campaign/postgres-canonical-replay-storage-trial-03.json" \
-  '.fixture.contract_identity = "zinder-bench-fixture-manifest"'
-expect_failure "unrecognized fixture contract identity" "$unrecognized_fixture_identity_campaign"
-
-fixture_v2_campaign="$scratch_directory/fixture-v2"
-cp -R "$valid_campaign" "$fixture_v2_campaign"
-mutate_report \
-  "$fixture_v2_campaign/rocksdb-canonical-replay-storage-trial-03.json" \
-  '.fixture.fixture_format_version = 2'
-expect_failure "obsolete fixture format v2" "$fixture_v2_campaign"
-
-wrong_rocksdb_schema_campaign="$scratch_directory/wrong-rocksdb-schema"
-cp -R "$valid_campaign" "$wrong_rocksdb_schema_campaign"
-mutate_report \
-  "$wrong_rocksdb_schema_campaign/rocksdb-canonical-replay-storage-trial-01.json" \
-  '.round_trip.storage.storage_schema_version = 2'
-expect_failure "wrong RocksDB storage schema" "$wrong_rocksdb_schema_campaign"
-
-wrong_postgres_schema_campaign="$scratch_directory/wrong-postgres-schema"
-cp -R "$valid_campaign" "$wrong_postgres_schema_campaign"
-mutate_report \
-  "$wrong_postgres_schema_campaign/postgres-canonical-replay-storage-trial-01.json" \
-  '.round_trip.storage.storage_schema_version = 2'
-expect_failure "wrong PostgreSQL storage schema" "$wrong_postgres_schema_campaign"
-
-missing_replay_evidence_campaign="$scratch_directory/missing-replay-evidence"
-cp -R "$valid_campaign" "$missing_replay_evidence_campaign"
-mutate_report \
-  "$missing_replay_evidence_campaign/postgres-canonical-replay-storage-trial-02.json" \
-  'del(.round_trip.replay_format_version)'
-expect_failure "missing replay format evidence" "$missing_replay_evidence_campaign"
-
-wrong_replay_format_campaign="$scratch_directory/wrong-replay-format"
-cp -R "$valid_campaign" "$wrong_replay_format_campaign"
-mutate_report \
-  "$wrong_replay_format_campaign/rocksdb-canonical-replay-storage-trial-03.json" \
-  '.round_trip.replay_format_version = 99'
-expect_failure "unsupported replay format" "$wrong_replay_format_campaign"
-
-unvalidated_semantic_replay_campaign="$scratch_directory/unvalidated-semantic-replay"
-cp -R "$valid_campaign" "$unvalidated_semantic_replay_campaign"
-mutate_report \
-  "$unvalidated_semantic_replay_campaign/rocksdb-canonical-replay-storage-trial-04.json" \
-  '.round_trip.semantic_replay_validated = false'
-expect_failure "unvalidated semantic replay" "$unvalidated_semantic_replay_campaign"
-
-wrong_topology_campaign="$scratch_directory/wrong-topology"
-cp -R "$valid_campaign" "$wrong_topology_campaign"
-mutate_report \
-  "$wrong_topology_campaign/postgres-canonical-replay-storage-trial-04.json" \
-  '.storage_candidate.topology = "rocksdb"'
-expect_failure "wrong topology" "$wrong_topology_campaign"
-
-null_configuration_campaign="$scratch_directory/null-configuration"
-cp -R "$valid_campaign" "$null_configuration_campaign"
-mutate_report \
-  "$null_configuration_campaign/rocksdb-canonical-replay-storage-trial-01.json" \
-  '.round_trip.storage.rocksdb_resource_budget = null'
-expect_failure "null RocksDB configuration" "$null_configuration_campaign"
-
-zero_storage_campaign="$scratch_directory/zero-storage"
-cp -R "$valid_campaign" "$zero_storage_campaign"
-mutate_report \
-  "$zero_storage_campaign/postgres-canonical-replay-storage-trial-02.json" \
-  '.round_trip.physical_storage_bytes = 0'
-expect_failure "zero physical storage" "$zero_storage_campaign"
-
-missing_database_image_campaign="$scratch_directory/missing-database-image"
-cp -R "$valid_campaign" "$missing_database_image_campaign"
-mutate_report \
-  "$missing_database_image_campaign/postgres-canonical-replay-storage-trial-05.json" \
-  '.round_trip.storage.benchmark_runtime.database_image_reference = null'
-expect_failure "missing PostgreSQL database image" "$missing_database_image_campaign"
-
-overlapping_campaign="$scratch_directory/overlapping"
-cp -R "$valid_campaign" "$overlapping_campaign"
-mutate_report \
-  "$overlapping_campaign/postgres-canonical-replay-storage-trial-01.json" \
-  '.provenance.run.started_at_unix_millis = 110500
-   | .provenance.run.completed_at_unix_millis = 111500'
-shift_resource_evidence \
-  "$overlapping_campaign/postgres-canonical-replay-storage-client-trial-01.resources.json" \
-  -1500
-shift_resource_evidence \
-  "$overlapping_campaign/postgres-canonical-replay-storage-database-trial-01.resources.json" \
-  -1500
-expect_failure "overlapping paired arms" "$overlapping_campaign"
-
-cross_trial_overlap_campaign="$scratch_directory/cross-trial-overlap"
-cp -R "$valid_campaign" "$cross_trial_overlap_campaign"
-mutate_report \
-  "$cross_trial_overlap_campaign/postgres-canonical-replay-storage-trial-02.json" \
-  '.provenance.run.started_at_unix_millis = 112500
-   | .provenance.run.completed_at_unix_millis = 113500'
-shift_resource_evidence \
-  "$cross_trial_overlap_campaign/postgres-canonical-replay-storage-client-trial-02.resources.json" \
-  -7500
-shift_resource_evidence \
-  "$cross_trial_overlap_campaign/postgres-canonical-replay-storage-database-trial-02.resources.json" \
-  -7500
-expect_failure "overlapping chronological trials" "$cross_trial_overlap_campaign"
-
-chronological_order_campaign="$scratch_directory/chronological-order"
-cp -R "$valid_campaign" "$chronological_order_campaign"
-mutate_report \
-  "$chronological_order_campaign/rocksdb-canonical-replay-storage-trial-02.json" \
-  '.provenance.run.started_at_unix_millis = 120000
-   | .provenance.run.completed_at_unix_millis = 121000'
-mutate_report \
-  "$chronological_order_campaign/postgres-canonical-replay-storage-trial-02.json" \
-  '.provenance.run.started_at_unix_millis = 122000
-   | .provenance.run.completed_at_unix_millis = 123000'
-mutate_report \
-  "$chronological_order_campaign/postgres-canonical-replay-storage-trial-03.json" \
-  '.provenance.run.started_at_unix_millis = 130000
-   | .provenance.run.completed_at_unix_millis = 131000'
-mutate_report \
-  "$chronological_order_campaign/rocksdb-canonical-replay-storage-trial-03.json" \
-  '.provenance.run.started_at_unix_millis = 132000
-   | .provenance.run.completed_at_unix_millis = 133000'
-shift_resource_evidence \
-  "$chronological_order_campaign/rocksdb-canonical-replay-storage-client-trial-02.resources.json" \
-  -2000
-shift_resource_evidence \
-  "$chronological_order_campaign/postgres-canonical-replay-storage-client-trial-02.resources.json" \
-  2000
-shift_resource_evidence \
-  "$chronological_order_campaign/postgres-canonical-replay-storage-database-trial-02.resources.json" \
-  2000
-shift_resource_evidence \
-  "$chronological_order_campaign/rocksdb-canonical-replay-storage-client-trial-03.resources.json" \
-  2000
-shift_resource_evidence \
-  "$chronological_order_campaign/postgres-canonical-replay-storage-client-trial-03.resources.json" \
-  -2000
-shift_resource_evidence \
-  "$chronological_order_campaign/postgres-canonical-replay-storage-database-trial-03.resources.json" \
-  -2000
-{
-  printf 'rocksdb_report\trocksdb_resources\tpostgres_report\tpostgres_client_resources\tpostgres_database_resources\n'
-  for trial_number in 1 3 2 4 5; do
-    trial_id="$(printf 'trial-%02d' "$trial_number")"
-    printf 'rocksdb-canonical-replay-storage-%s.json\trocksdb-canonical-replay-storage-client-%s.resources.json\tpostgres-canonical-replay-storage-%s.json\tpostgres-canonical-replay-storage-client-%s.resources.json\tpostgres-canonical-replay-storage-database-%s.resources.json\n' \
-      "$trial_id" \
-      "$trial_id" \
-      "$trial_id" \
-      "$trial_id" \
-      "$trial_id"
-  done
-} >"$chronological_order_campaign/campaign.tsv"
-expect_failure "nonalternating chronological arm order" "$chronological_order_campaign"
-
-missing_phase_campaign="$scratch_directory/missing-phase"
-cp -R "$valid_campaign" "$missing_phase_campaign"
-mutate_report \
-  "$missing_phase_campaign/rocksdb-canonical-replay-storage-trial-03.json" \
-  'del(.round_trip.validation_wall_clock_seconds)'
-expect_failure "missing phase timing" "$missing_phase_campaign"
-
-wrong_range_campaign="$scratch_directory/wrong-range"
-cp -R "$valid_campaign" "$wrong_range_campaign"
-mutate_report \
-  "$wrong_range_campaign/postgres-canonical-replay-storage-trial-04.json" \
-  '.round_trip.first_height = 2'
-expect_failure "inconsistent persisted range" "$wrong_range_campaign"
-
-wrong_digest_version_campaign="$scratch_directory/wrong-digest-version"
-cp -R "$valid_campaign" "$wrong_digest_version_campaign"
-mutate_report \
-  "$wrong_digest_version_campaign/rocksdb-canonical-replay-storage-trial-05.json" \
-  '.round_trip.persisted_sequence_digest.sequence_digest_version = 2'
-expect_failure "inconsistent digest version" "$wrong_digest_version_campaign"
-
-wrong_throughput_campaign="$scratch_directory/wrong-throughput"
-cp -R "$valid_campaign" "$wrong_throughput_campaign"
-mutate_report \
-  "$wrong_throughput_campaign/postgres-canonical-replay-storage-trial-01.json" \
-  '.round_trip.blocks_per_second = 99'
-expect_failure "inconsistent throughput" "$wrong_throughput_campaign"
-
-missing_resource_evidence_campaign="$scratch_directory/missing-resource-evidence"
-cp -R "$valid_campaign" "$missing_resource_evidence_campaign"
-printf 'rocksdb_report\tpostgres_report\n' >"$missing_resource_evidence_campaign/campaign.tsv"
-expect_failure "ledger without resource evidence columns" "$missing_resource_evidence_campaign"
-
-missing_resource_campaign="$scratch_directory/missing-resource"
-cp -R "$valid_campaign" "$missing_resource_campaign"
-rm "$missing_resource_campaign/postgres-canonical-replay-storage-database-trial-01.resources.json"
-expect_failure "missing resource artifact" "$missing_resource_campaign"
-
-duplicate_artifact_campaign="$scratch_directory/duplicate-artifact"
-cp -R "$valid_campaign" "$duplicate_artifact_campaign"
-duplicate_ledger_row="$(sed -n '2p' "$duplicate_artifact_campaign/campaign.tsv")"
-printf '%s\n' "$duplicate_ledger_row" >>"$duplicate_artifact_campaign/campaign.tsv"
-expect_failure "duplicate ledger artifacts" "$duplicate_artifact_campaign"
-
-malformed_resource_campaign="$scratch_directory/malformed-resource"
-cp -R "$valid_campaign" "$malformed_resource_campaign"
-printf '{\n' \
-  >"$malformed_resource_campaign/rocksdb-canonical-replay-storage-client-trial-01.resources.json"
-expect_failure "malformed resource artifact" "$malformed_resource_campaign"
-
-multiple_resource_values_campaign="$scratch_directory/multiple-resource-values"
-cp -R "$valid_campaign" "$multiple_resource_values_campaign"
-printf '\n{}\n' \
-  >>"$multiple_resource_values_campaign/postgres-canonical-replay-storage-client-trial-01.resources.json"
-expect_failure "multiple resource evidence values" "$multiple_resource_values_campaign"
-
-wrong_resource_version_campaign="$scratch_directory/wrong-resource-version"
-cp -R "$valid_campaign" "$wrong_resource_version_campaign"
-mutate_json_artifact \
-  "$wrong_resource_version_campaign/rocksdb-canonical-replay-storage-client-trial-01.resources.json" \
-  '.evidence_format_version = 2'
-expect_failure "wrong resource evidence version" "$wrong_resource_version_campaign"
-
-wrong_resource_component_campaign="$scratch_directory/wrong-resource-component"
-cp -R "$valid_campaign" "$wrong_resource_component_campaign"
-mutate_json_artifact \
-  "$wrong_resource_component_campaign/postgres-canonical-replay-storage-database-trial-01.resources.json" \
-  '.component_id = "postgres-canonical-replay-storage-client"'
-expect_failure "wrong resource component" "$wrong_resource_component_campaign"
-
-wrong_resource_trial_campaign="$scratch_directory/wrong-resource-trial"
-cp -R "$valid_campaign" "$wrong_resource_trial_campaign"
-mutate_json_artifact \
-  "$wrong_resource_trial_campaign/rocksdb-canonical-replay-storage-client-trial-01.resources.json" \
-  '.trial_id = "different-trial"'
-expect_failure "wrong resource trial" "$wrong_resource_trial_campaign"
-
-failed_child_campaign="$scratch_directory/failed-child"
-cp -R "$valid_campaign" "$failed_child_campaign"
-mutate_json_artifact \
-  "$failed_child_campaign/postgres-canonical-replay-storage-client-trial-01.resources.json" \
-  '.child_exit_status = 7'
-expect_failure "failed benchmark child" "$failed_child_campaign"
-
-unsupported_memory_campaign="$scratch_directory/unsupported-memory"
-cp -R "$valid_campaign" "$unsupported_memory_campaign"
-mutate_json_artifact \
-  "$unsupported_memory_campaign/postgres-canonical-replay-storage-database-trial-01.resources.json" \
-  '.sources.memory_current.support = "unsupported"'
-expect_failure "unsupported cgroup memory source" "$unsupported_memory_campaign"
-
-unverified_cgroup_namespace_campaign="$scratch_directory/unverified-cgroup-namespace"
-cp -R "$valid_campaign" "$unverified_cgroup_namespace_campaign"
-mutate_json_artifact \
-  "$unverified_cgroup_namespace_campaign/rocksdb-canonical-replay-storage-client-trial-01.resources.json" \
-  '.sources.cgroup_namespace.support = "unverified"'
-expect_failure "unverified component cgroup namespace" "$unverified_cgroup_namespace_campaign"
-
-missing_rocksdb_storage_campaign="$scratch_directory/missing-rocksdb-storage"
-cp -R "$valid_campaign" "$missing_rocksdb_storage_campaign"
-mutate_json_artifact \
-  "$missing_rocksdb_storage_campaign/rocksdb-canonical-replay-storage-client-trial-01.resources.json" \
-  '.sources.storage.support = "unsupported"
-   | .sources.storage.path = null
-   | .sampled_storage_peak_bytes = null
-   | .samples |= map(.storage_bytes = null)'
-expect_failure "missing RocksDB sampled storage" "$missing_rocksdb_storage_campaign"
-
-narrow_rocksdb_storage_campaign="$scratch_directory/narrow-rocksdb-storage"
-cp -R "$valid_campaign" "$narrow_rocksdb_storage_campaign"
-mutate_json_artifact \
-  "$narrow_rocksdb_storage_campaign/rocksdb-canonical-replay-storage-client-trial-01.resources.json" \
-  '.sources.storage.path = "/var/lib/zinder/benchmark-store"'
-expect_failure "narrow RocksDB storage root" "$narrow_rocksdb_storage_campaign"
-
-missing_postgres_storage_campaign="$scratch_directory/missing-postgres-storage"
-cp -R "$valid_campaign" "$missing_postgres_storage_campaign"
-mutate_json_artifact \
-  "$missing_postgres_storage_campaign/postgres-canonical-replay-storage-database-trial-01.resources.json" \
-  '.sources.storage.support = "unsupported"
-   | .sources.storage.path = null
-   | .sampled_storage_peak_bytes = null
-   | .samples |= map(.storage_bytes = null)'
-expect_failure "missing PostgreSQL sampled storage" "$missing_postgres_storage_campaign"
-
-narrow_postgres_storage_campaign="$scratch_directory/narrow-postgres-storage"
-cp -R "$valid_campaign" "$narrow_postgres_storage_campaign"
-mutate_json_artifact \
-  "$narrow_postgres_storage_campaign/postgres-canonical-replay-storage-database-trial-01.resources.json" \
-  '.sources.storage.path = "/var/lib/postgresql/18/docker"'
-expect_failure "narrow PostgreSQL storage root" "$narrow_postgres_storage_campaign"
-
-uncovered_window_campaign="$scratch_directory/uncovered-window"
-cp -R "$valid_campaign" "$uncovered_window_campaign"
-mutate_json_artifact \
-  "$uncovered_window_campaign/rocksdb-canonical-replay-storage-client-trial-01.resources.json" \
-  '.samples |= map(select(.observed_at_unix_millis < 111000))
-   | .sampled_memory_current_peak_bytes = ([.samples[].memory_current_bytes] | max)
-   | .sampled_storage_peak_bytes = ([.samples[].storage_bytes] | max)'
-expect_failure "resource samples without report-window coverage" "$uncovered_window_campaign"
-
-sample_gap_campaign="$scratch_directory/sample-gap"
-cp -R "$valid_campaign" "$sample_gap_campaign"
-mutate_json_artifact \
-  "$sample_gap_campaign/rocksdb-canonical-replay-storage-client-trial-01.resources.json" \
-  '.samples |= map(select(
-      .observed_at_unix_millis < 110300
-      or .observed_at_unix_millis > 110800
-    ))
-   | .sampled_memory_current_peak_bytes = ([.samples[].memory_current_bytes] | max)
-   | .sampled_storage_peak_bytes = ([.samples[].storage_bytes] | max)'
-expect_failure "resource report-window sample gap" "$sample_gap_campaign"
-
-malformed_sample_campaign="$scratch_directory/malformed-sample"
-cp -R "$valid_campaign" "$malformed_sample_campaign"
-mutate_json_artifact \
-  "$malformed_sample_campaign/postgres-canonical-replay-storage-client-trial-01.resources.json" \
-  '.samples[2].memory_current_bytes = null'
-expect_failure "malformed resource sample" "$malformed_sample_campaign"
-
-within_trial_interval_campaign="$scratch_directory/within-trial-interval"
-cp -R "$valid_campaign" "$within_trial_interval_campaign"
-mutate_json_artifact \
-  "$within_trial_interval_campaign/postgres-canonical-replay-storage-database-trial-01.resources.json" \
-  '.sample_interval_seconds = 0.2'
-expect_failure "within-trial resource interval mismatch" "$within_trial_interval_campaign"
-
-across_campaign_interval_campaign="$scratch_directory/across-campaign-interval"
-cp -R "$valid_campaign" "$across_campaign_interval_campaign"
-for evidence_path in \
-  "$across_campaign_interval_campaign/rocksdb-canonical-replay-storage-client-trial-05.resources.json" \
-  "$across_campaign_interval_campaign/postgres-canonical-replay-storage-client-trial-05.resources.json" \
-  "$across_campaign_interval_campaign/postgres-canonical-replay-storage-database-trial-05.resources.json"; do
-  mutate_json_artifact "$evidence_path" '.sample_interval_seconds = 0.2'
-done
-expect_failure "campaign resource interval mismatch" "$across_campaign_interval_campaign"
-
-unalignable_campaign="$scratch_directory/unalignable"
-cp -R "$valid_campaign" "$unalignable_campaign"
-mutate_report \
-  "$unalignable_campaign/postgres-canonical-replay-storage-trial-01.json" \
-  '.provenance.run.completed_at_unix_millis = 112100'
-mutate_json_artifact \
-  "$unalignable_campaign/postgres-canonical-replay-storage-database-trial-01.resources.json" \
-  '.samples |= map(select(.observed_at_unix_millis != 112040))'
-expect_failure "unalignable PostgreSQL resource samples" "$unalignable_campaign"
 
 write_lifecycle_evidence() {
   local directory="$1"
@@ -987,7 +153,7 @@ write_lifecycle_evidence() {
       storage_candidate: {
         id: "rocksdb-storage-lifecycle",
         canonical_engine: "rocksdb",
-        canonical_model: "canonical-replay-storage",
+        canonical_model: "settled-segments-with-bounded-live-tail",
         topology: "rocksdb"
       },
       source: {
@@ -1405,17 +571,17 @@ jq '.resource_limits.raw_blob_retention = "all"' "$lifecycle_fixture_fed/report.
 "$storage_lifecycle_validator" --fixture-fed "$lifecycle_fixture_fed_full_blocks" >/dev/null ||
   fail "valid full-block fixture-fed lifecycle report was rejected"
 
-segmented_valid_report="$scratch_directory/segmented-valid.json"
-cat >"$segmented_valid_report" <<'JSON'
+postgres_valid_report="$scratch_directory/postgres-valid.json"
+cat >"$postgres_valid_report" <<'JSON'
 {
   "contract_identity": "benchmark-report",
-  "measurement_kind": "postgres-segmented-storage",
+  "measurement_kind": "postgres-storage",
   "report_format_version": 6,
   "storage_candidate": {
-    "id": "postgres-segmented-storage",
+    "id": "postgres-storage",
     "canonical_engine": "postgres",
     "canonical_model": "settled-segments-with-bounded-live-tail",
-    "topology": "postgres-segmented"
+    "topology": "postgres"
   },
   "fixture": {
     "contract_identity": "canonical-fixture",
@@ -1706,101 +872,101 @@ cat >"$segmented_valid_report" <<'JSON'
 }
 JSON
 
-"$validator" --segmented-report "$segmented_valid_report" >/dev/null ||
-  fail "valid postgres-segmented-storage report was rejected"
+"$validator" --report "$postgres_valid_report" >/dev/null ||
+  fail "valid postgres-storage report was rejected"
 
-expect_segmented_rejected() {
+expect_postgres_rejected() {
   local name="$1" mutation="$2"
-  local mutated="$scratch_directory/segmented-$name.json"
-  jq "$mutation" "$segmented_valid_report" >"$mutated"
-  if "$validator" --segmented-report "$mutated" >/dev/null 2>&1; then
-    fail "segmented report $name was accepted"
+  local mutated="$scratch_directory/postgres-$name.json"
+  jq "$mutation" "$postgres_valid_report" >"$mutated"
+  if "$validator" --report "$mutated" >/dev/null 2>&1; then
+    fail "postgres report $name was accepted"
   fi
 }
 
-expect_segmented_rejected corrupt-digest '.validation.fixture_sequence_digest_match = false'
-expect_segmented_rejected altered-persisted-digest '.validation.persisted_sequence_digest_hex = "9999999999999999999999999999999999999999999999999999999999999999"'
-expect_segmented_rejected missing-persisted-digest 'del(.validation.persisted_sequence_digest_hex)'
-expect_segmented_rejected missing-fixture-digest 'del(.fixture.canonical_block_facts_digest_evidence.sequence_digest_sha256)'
-expect_segmented_rejected malformed-digest '.validation.persisted_sequence_digest_hex = "abcd" | .fixture.canonical_block_facts_digest_evidence.sequence_digest_sha256 = "abcd"'
-expect_segmented_rejected uppercase-digest '.validation.persisted_sequence_digest_hex = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" | .fixture.canonical_block_facts_digest_evidence.sequence_digest_sha256 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"'
-expect_segmented_rejected bulk-build-seconds-mismatch '.timings.bulk_build_seconds = 5.0'
-expect_segmented_rejected build-ratio-with-tip-follow '.adr0004_gate_evaluation.build_time_ratio_vs_rocksdb = 1.5'
-expect_segmented_rejected unready-reader-workers '.reader_workload.ready_workers = 3'
-expect_segmented_rejected non-overlapping-reader-workers '.reader_workload.overlapping_workers = 3'
-expect_segmented_rejected non-durable-fsync '.server_settings.fsync = false'
-expect_segmented_rejected oversized-segment '.footprint.max_segment_byte_len = 268435457'
-expect_segmented_rejected unbounded-live-tail '.footprint.live_tail_rows = 5'
-expect_segmented_rejected wrong-report-version '.report_format_version = 1'
-expect_segmented_rejected zero-reader-throughput '.reader_workload.per_reader_blocks_per_second_mean = 0'
-expect_segmented_rejected storage-mismatch '.footprint.total_storage_bytes = 999'
-expect_segmented_rejected zero-tip-samples-claiming-pass '.tip_follow.contended_commit_latencies_ms.sample_count = 0'
-expect_segmented_rejected over-threshold-contended-latency '.tip_follow.contended_commit_latencies_ms.max_ms = 2500.0'
-expect_segmented_rejected threshold-boundary-uncontended-latency '.tip_follow.uncontended_commit_latencies_ms.max_ms = 2000.0'
-expect_segmented_rejected missing-pooler-cpu-budget '.runtime_evidence.pooler_cpu_limit_cores = null'
-expect_segmented_rejected pooler-memory-budget-mismatch '.runtime_evidence.pooler_memory_limit_bytes = 1073741824'
-expect_segmented_rejected missing-wallet-projection-timing 'del(.timings.wallet_projection_seconds)'
-expect_segmented_rejected streaming-time-without-measurement '.timings.range_streaming_seconds = 1.0'
-expect_segmented_rejected streaming-gate-without-measurement '.adr0004_gate_evaluation.streaming_throughput_ratio_vs_rocksdb = 0.8 | .adr0004_gate_evaluation.streaming_throughput_gate_passed = true'
-expect_segmented_rejected wrong-schema-version '.configuration.schema_version = 3'
-expect_segmented_rejected missing-full-blocks 'del(.configuration.full_blocks)'
-expect_segmented_rejected wallet-copy-exceeds-bulk-copy '.timings.wallet_copy_seconds = 0.4'
-expect_segmented_rejected recovery-wal-total-mismatch '.footprint.total_storage_bytes_with_recovery_wal = 100000'
-expect_segmented_rejected recovery-wal-total-without-wal '.footprint.recovery_wal_bytes = null'
-expect_segmented_rejected pg-wal-directory-disagrees '.size_comparison.pg_wal_directory_bytes = 1'
-expect_segmented_rejected build-parts-disagree '.build_comparison.canonical_seconds = 2.0'
-expect_segmented_rejected combined-includes-validation '.build_comparison.combined_seconds = 1.22 | .build_comparison.canonical_seconds = 1.02'
-expect_segmented_rejected excluded-validation-disagrees '.build_comparison.excluded_postgres_fresh_validation_seconds = 0'
-expect_segmented_rejected publication-disagrees '.build_comparison.publication_seconds = 0.03'
-expect_segmented_rejected publication-left-out '.build_comparison.publication_seconds = 0 | .build_comparison.combined_seconds = 1.12 | .build_comparison.validated_combined_seconds = 1.22'
-expect_segmented_rejected validated-boundary-without-validation '.build_comparison.validated_combined_seconds = 1.16'
-expect_segmented_rejected missing-completion-timing 'del(.timings.completion_seconds)'
-expect_segmented_rejected pg-wal-directory-total-disagrees '.size_comparison.total_bytes_with_pg_wal_directory = 104000'
-expect_segmented_rejected missing-vacuum-timing 'del(.timings.post_build_vacuum_seconds)'
-expect_segmented_rejected preparation-arm-disagrees '.build_comparison.preparation.postgres_arm_cpu_limit_cores = 7.5'
-expect_segmented_rejected streaming-arm-disagrees '.streaming_comparison.postgres_arm_memory_limit_bytes = 16642998272'
-expect_segmented_rejected rocksdb-seconds-without-exclusion '.build_comparison.rocksdb_combined_seconds = 1.0'
-expect_segmented_rejected size-ratio-with-tip-follow '.adr0004_gate_evaluation.storage_size_ratio_vs_rocksdb = 1.2 | .size_comparison.combined_ratio_with_wal = 1.2 | .adr0004_gate_evaluation.storage_size_gate_passed = true'
-expect_segmented_rejected provisional-flag-dropped '.adr0004_gate_evaluation.build_time_gate_provisional = false'
-expect_segmented_rejected provisional-gates-claiming-pass '.adr0004_gate_evaluation.all_baseline_gates_passed = true'
-expect_segmented_rejected missing-build-identity 'del(.configuration.build_recorded_at_unix_micros)'
-expect_segmented_rejected preparation-client-disagrees '.build_comparison.preparation.postgres_client_cpu_limit_cores = 1.5'
-expect_segmented_rejected streaming-client-disagrees '.streaming_comparison.postgres_client_memory_limit_bytes = 1'
-expect_segmented_rejected wallet-not-provisional '.build_comparison.wallet_comparison_provisional = false'
-expect_segmented_rejected size-without-wal-mismatch '.size_comparison.total_bytes_without_wal = 99000'
-expect_segmented_rejected size-gate-statistic '.size_comparison.gate_statistic = "relations-only"'
-expect_segmented_rejected trimmed-required-stages '.build_comparison.preparation.required_stages |= .[0:4]'
-expect_segmented_rejected missing-build-comparison 'del(.build_comparison)'
-expect_segmented_rejected unknown-run-kind '.configuration.run_kind = "resume"'
-expect_segmented_rejected build-with-attached-build '.attached_build = {build_fixture_manifest_sha256: ("3" * 64), build_first_height: 1, build_tip_height: 0, build_tip_hash_hex: ("4" * 64), build_sequence_digest_sha256: ("5" * 64), build_block_count: 1, writer_epoch: 2, attach_seconds: 1.0}'
-expect_segmented_rejected build-run-digest-differs '.validation.run_sequence_digest_hex = ("9" * 64)'
-expect_segmented_rejected session-pooling '.pooler_settings.pool_mode = "session"'
-expect_segmented_rejected direct-readers-with-pooler '.configuration.reader_mode = "direct" | .runtime_evidence.pooler_cpu_limit_cores = null | .runtime_evidence.pooler_memory_limit_bytes = null | .runtime_evidence.client_cpu_limit_cores = 2.0 | .runtime_evidence.client_memory_limit_bytes = 8589934592'
-expect_segmented_rejected p99-flag-without-samples '.adr0004_gate_evaluation.tip_commit_p99_distinct_from_max = true'
-expect_segmented_rejected wrong-commit-statistic '.adr0004_gate_evaluation.tip_commit_gate_statistic = "p99-ms"'
-expect_segmented_rejected slowest-commit-below-phase-max '.tip_follow.contended_slowest_commits[0].total_ms = 11.0 | .tip_follow.contended_slowest_commits[0].block_transaction_ms = 9.0'
-expect_segmented_rejected slowest-commits-truncated '.tip_follow.uncontended_slowest_commits |= .[0:1]'
-expect_segmented_rejected slowest-commits-unordered '.tip_follow.contended_slowest_commits |= reverse'
-expect_segmented_rejected commit-operations-exceed-total '.tip_follow.uncontended_slowest_commits[0].block_transaction_ms = 8.0'
-expect_segmented_rejected seal-write-without-seal '.tip_follow.uncontended_slowest_commits[1].seal_write_ms = 0.1'
-expect_segmented_rejected zero-churn-claiming-pass '.configuration.mempool_churn_txs_per_block = 0 | .tip_follow.mempool_admits = 0'
-expect_segmented_rejected churn-without-admissions '.tip_follow.mempool_admits = 0'
-expect_segmented_rejected too-few-samples-claiming-pass '.configuration.min_commit_samples_per_phase = 3'
-expect_segmented_rejected missing-sample-requirement 'del(.configuration.min_commit_samples_per_phase)'
-expect_segmented_rejected missing-footprint-relations 'del(.footprint.relations)'
-expect_segmented_rejected missing-segment-blob-store-relation '.footprint.relations |= map(select(.table_name != "segment_blob_store")) | .footprint.canonical_storage_bytes = 50000 | .footprint.total_storage_bytes = 70000 | .footprint.total_storage_bytes_with_recovery_wal = 74000 | .size_comparison.total_bytes_without_wal = 70000 | .size_comparison.total_bytes_with_recovery_wal = 74000 | .size_comparison.total_bytes_with_pg_wal_directory = 134000'
-expect_segmented_rejected duplicate-segment-blob-store-relation '.footprint.relations += [{ table_name: "segment_blob_store", row_count: 1, heap_bytes: 0, toast_bytes: 0, index_bytes: 0, total_relation_bytes: 0, is_wallet_table: false }]'
-expect_segmented_rejected zero-byte-segment-blob-store-with-sealed-segments '(.footprint.relations[] | select(.table_name == "segment_blob_store")).total_relation_bytes = 0 | .footprint.canonical_storage_bytes = 50000 | .footprint.total_storage_bytes = 70000 | .footprint.total_storage_bytes_with_recovery_wal = 74000 | .size_comparison.total_bytes_without_wal = 70000 | .size_comparison.total_bytes_with_recovery_wal = 74000 | .size_comparison.total_bytes_with_pg_wal_directory = 134000'
-expect_segmented_rejected zero-object-segment-blob-store-with-sealed-segments '(.footprint.relations[] | select(.table_name == "segment_blob_store")).row_count = 0'
-expect_segmented_rejected segment-blob-store-smaller-than-max-segment '(.footprint.relations[] | select(.table_name == "segment_blob_store")).total_relation_bytes = 4095 | .footprint.canonical_storage_bytes = 54095 | .footprint.total_storage_bytes = 74095 | .footprint.total_storage_bytes_with_recovery_wal = 78095 | .size_comparison.total_bytes_without_wal = 74095 | .size_comparison.total_bytes_with_recovery_wal = 78095 | .size_comparison.total_bytes_with_pg_wal_directory = 138095'
-expect_segmented_rejected canonical-relations-sum-mismatch '.footprint.relations[2].total_relation_bytes = 29999'
-expect_segmented_rejected wallet-relations-sum-mismatch '.footprint.relations[1].total_relation_bytes = 19999'
-expect_segmented_rejected phase-verdict-dropped '.adr0004_gate_evaluation.contended_tip_commit_under_2s = null'
-expect_segmented_rejected overall-verdict-disagrees '.adr0004_gate_evaluation.tip_commit_latency_under_2s = null'
-expect_segmented_rejected uncontended-miss-hidden '.tip_follow.uncontended_commit_latencies_ms.max_ms = 2500.0 | .tip_follow.uncontended_slowest_commits[0] |= (.total_ms = 2500.0 | .block_transaction_ms = 2490.0)'
-expect_segmented_rejected pooled-without-client-observation '.pooled_reader_clients = null'
-expect_segmented_rejected pooled-with-missing-reader-clients '.pooled_reader_clients.contended_phase = 3'
-expect_segmented_rejected malformed-baseline-digest '.baseline_reports.rocksdb_build_report_sha256 = "abc"'
+expect_postgres_rejected corrupt-digest '.validation.fixture_sequence_digest_match = false'
+expect_postgres_rejected altered-persisted-digest '.validation.persisted_sequence_digest_hex = "9999999999999999999999999999999999999999999999999999999999999999"'
+expect_postgres_rejected missing-persisted-digest 'del(.validation.persisted_sequence_digest_hex)'
+expect_postgres_rejected missing-fixture-digest 'del(.fixture.canonical_block_facts_digest_evidence.sequence_digest_sha256)'
+expect_postgres_rejected malformed-digest '.validation.persisted_sequence_digest_hex = "abcd" | .fixture.canonical_block_facts_digest_evidence.sequence_digest_sha256 = "abcd"'
+expect_postgres_rejected uppercase-digest '.validation.persisted_sequence_digest_hex = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" | .fixture.canonical_block_facts_digest_evidence.sequence_digest_sha256 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"'
+expect_postgres_rejected bulk-build-seconds-mismatch '.timings.bulk_build_seconds = 5.0'
+expect_postgres_rejected build-ratio-with-tip-follow '.adr0004_gate_evaluation.build_time_ratio_vs_rocksdb = 1.5'
+expect_postgres_rejected unready-reader-workers '.reader_workload.ready_workers = 3'
+expect_postgres_rejected non-overlapping-reader-workers '.reader_workload.overlapping_workers = 3'
+expect_postgres_rejected non-durable-fsync '.server_settings.fsync = false'
+expect_postgres_rejected oversized-segment '.footprint.max_segment_byte_len = 268435457'
+expect_postgres_rejected unbounded-live-tail '.footprint.live_tail_rows = 5'
+expect_postgres_rejected wrong-report-version '.report_format_version = 1'
+expect_postgres_rejected zero-reader-throughput '.reader_workload.per_reader_blocks_per_second_mean = 0'
+expect_postgres_rejected storage-mismatch '.footprint.total_storage_bytes = 999'
+expect_postgres_rejected zero-tip-samples-claiming-pass '.tip_follow.contended_commit_latencies_ms.sample_count = 0'
+expect_postgres_rejected over-threshold-contended-latency '.tip_follow.contended_commit_latencies_ms.max_ms = 2500.0'
+expect_postgres_rejected threshold-boundary-uncontended-latency '.tip_follow.uncontended_commit_latencies_ms.max_ms = 2000.0'
+expect_postgres_rejected missing-pooler-cpu-budget '.runtime_evidence.pooler_cpu_limit_cores = null'
+expect_postgres_rejected pooler-memory-budget-mismatch '.runtime_evidence.pooler_memory_limit_bytes = 1073741824'
+expect_postgres_rejected missing-wallet-projection-timing 'del(.timings.wallet_projection_seconds)'
+expect_postgres_rejected streaming-time-without-measurement '.timings.range_streaming_seconds = 1.0'
+expect_postgres_rejected streaming-gate-without-measurement '.adr0004_gate_evaluation.streaming_throughput_ratio_vs_rocksdb = 0.8 | .adr0004_gate_evaluation.streaming_throughput_gate_passed = true'
+expect_postgres_rejected wrong-schema-version '.configuration.schema_version = 3'
+expect_postgres_rejected missing-full-blocks 'del(.configuration.full_blocks)'
+expect_postgres_rejected wallet-copy-exceeds-bulk-copy '.timings.wallet_copy_seconds = 0.4'
+expect_postgres_rejected recovery-wal-total-mismatch '.footprint.total_storage_bytes_with_recovery_wal = 100000'
+expect_postgres_rejected recovery-wal-total-without-wal '.footprint.recovery_wal_bytes = null'
+expect_postgres_rejected pg-wal-directory-disagrees '.size_comparison.pg_wal_directory_bytes = 1'
+expect_postgres_rejected build-parts-disagree '.build_comparison.canonical_seconds = 2.0'
+expect_postgres_rejected combined-includes-validation '.build_comparison.combined_seconds = 1.22 | .build_comparison.canonical_seconds = 1.02'
+expect_postgres_rejected excluded-validation-disagrees '.build_comparison.excluded_postgres_fresh_validation_seconds = 0'
+expect_postgres_rejected publication-disagrees '.build_comparison.publication_seconds = 0.03'
+expect_postgres_rejected publication-left-out '.build_comparison.publication_seconds = 0 | .build_comparison.combined_seconds = 1.12 | .build_comparison.validated_combined_seconds = 1.22'
+expect_postgres_rejected validated-boundary-without-validation '.build_comparison.validated_combined_seconds = 1.16'
+expect_postgres_rejected missing-completion-timing 'del(.timings.completion_seconds)'
+expect_postgres_rejected pg-wal-directory-total-disagrees '.size_comparison.total_bytes_with_pg_wal_directory = 104000'
+expect_postgres_rejected missing-vacuum-timing 'del(.timings.post_build_vacuum_seconds)'
+expect_postgres_rejected preparation-arm-disagrees '.build_comparison.preparation.postgres_arm_cpu_limit_cores = 7.5'
+expect_postgres_rejected streaming-arm-disagrees '.streaming_comparison.postgres_arm_memory_limit_bytes = 16642998272'
+expect_postgres_rejected rocksdb-seconds-without-exclusion '.build_comparison.rocksdb_combined_seconds = 1.0'
+expect_postgres_rejected size-ratio-with-tip-follow '.adr0004_gate_evaluation.storage_size_ratio_vs_rocksdb = 1.2 | .size_comparison.combined_ratio_with_wal = 1.2 | .adr0004_gate_evaluation.storage_size_gate_passed = true'
+expect_postgres_rejected provisional-flag-dropped '.adr0004_gate_evaluation.build_time_gate_provisional = false'
+expect_postgres_rejected provisional-gates-claiming-pass '.adr0004_gate_evaluation.all_baseline_gates_passed = true'
+expect_postgres_rejected missing-build-identity 'del(.configuration.build_recorded_at_unix_micros)'
+expect_postgres_rejected preparation-client-disagrees '.build_comparison.preparation.postgres_client_cpu_limit_cores = 1.5'
+expect_postgres_rejected streaming-client-disagrees '.streaming_comparison.postgres_client_memory_limit_bytes = 1'
+expect_postgres_rejected wallet-not-provisional '.build_comparison.wallet_comparison_provisional = false'
+expect_postgres_rejected size-without-wal-mismatch '.size_comparison.total_bytes_without_wal = 99000'
+expect_postgres_rejected size-gate-statistic '.size_comparison.gate_statistic = "relations-only"'
+expect_postgres_rejected trimmed-required-stages '.build_comparison.preparation.required_stages |= .[0:4]'
+expect_postgres_rejected missing-build-comparison 'del(.build_comparison)'
+expect_postgres_rejected unknown-run-kind '.configuration.run_kind = "resume"'
+expect_postgres_rejected build-with-attached-build '.attached_build = {build_fixture_manifest_sha256: ("3" * 64), build_first_height: 1, build_tip_height: 0, build_tip_hash_hex: ("4" * 64), build_sequence_digest_sha256: ("5" * 64), build_block_count: 1, writer_epoch: 2, attach_seconds: 1.0}'
+expect_postgres_rejected build-run-digest-differs '.validation.run_sequence_digest_hex = ("9" * 64)'
+expect_postgres_rejected session-pooling '.pooler_settings.pool_mode = "session"'
+expect_postgres_rejected direct-readers-with-pooler '.configuration.reader_mode = "direct" | .runtime_evidence.pooler_cpu_limit_cores = null | .runtime_evidence.pooler_memory_limit_bytes = null | .runtime_evidence.client_cpu_limit_cores = 2.0 | .runtime_evidence.client_memory_limit_bytes = 8589934592'
+expect_postgres_rejected p99-flag-without-samples '.adr0004_gate_evaluation.tip_commit_p99_distinct_from_max = true'
+expect_postgres_rejected wrong-commit-statistic '.adr0004_gate_evaluation.tip_commit_gate_statistic = "p99-ms"'
+expect_postgres_rejected slowest-commit-below-phase-max '.tip_follow.contended_slowest_commits[0].total_ms = 11.0 | .tip_follow.contended_slowest_commits[0].block_transaction_ms = 9.0'
+expect_postgres_rejected slowest-commits-truncated '.tip_follow.uncontended_slowest_commits |= .[0:1]'
+expect_postgres_rejected slowest-commits-unordered '.tip_follow.contended_slowest_commits |= reverse'
+expect_postgres_rejected commit-operations-exceed-total '.tip_follow.uncontended_slowest_commits[0].block_transaction_ms = 8.0'
+expect_postgres_rejected seal-write-without-seal '.tip_follow.uncontended_slowest_commits[1].seal_write_ms = 0.1'
+expect_postgres_rejected zero-churn-claiming-pass '.configuration.mempool_churn_txs_per_block = 0 | .tip_follow.mempool_admits = 0'
+expect_postgres_rejected churn-without-admissions '.tip_follow.mempool_admits = 0'
+expect_postgres_rejected too-few-samples-claiming-pass '.configuration.min_commit_samples_per_phase = 3'
+expect_postgres_rejected missing-sample-requirement 'del(.configuration.min_commit_samples_per_phase)'
+expect_postgres_rejected missing-footprint-relations 'del(.footprint.relations)'
+expect_postgres_rejected missing-segment-blob-store-relation '.footprint.relations |= map(select(.table_name != "segment_blob_store")) | .footprint.canonical_storage_bytes = 50000 | .footprint.total_storage_bytes = 70000 | .footprint.total_storage_bytes_with_recovery_wal = 74000 | .size_comparison.total_bytes_without_wal = 70000 | .size_comparison.total_bytes_with_recovery_wal = 74000 | .size_comparison.total_bytes_with_pg_wal_directory = 134000'
+expect_postgres_rejected duplicate-segment-blob-store-relation '.footprint.relations += [{ table_name: "segment_blob_store", row_count: 1, heap_bytes: 0, toast_bytes: 0, index_bytes: 0, total_relation_bytes: 0, is_wallet_table: false }]'
+expect_postgres_rejected zero-byte-segment-blob-store-with-sealed-segments '(.footprint.relations[] | select(.table_name == "segment_blob_store")).total_relation_bytes = 0 | .footprint.canonical_storage_bytes = 50000 | .footprint.total_storage_bytes = 70000 | .footprint.total_storage_bytes_with_recovery_wal = 74000 | .size_comparison.total_bytes_without_wal = 70000 | .size_comparison.total_bytes_with_recovery_wal = 74000 | .size_comparison.total_bytes_with_pg_wal_directory = 134000'
+expect_postgres_rejected zero-object-segment-blob-store-with-sealed-segments '(.footprint.relations[] | select(.table_name == "segment_blob_store")).row_count = 0'
+expect_postgres_rejected segment-blob-store-smaller-than-max-segment '(.footprint.relations[] | select(.table_name == "segment_blob_store")).total_relation_bytes = 4095 | .footprint.canonical_storage_bytes = 54095 | .footprint.total_storage_bytes = 74095 | .footprint.total_storage_bytes_with_recovery_wal = 78095 | .size_comparison.total_bytes_without_wal = 74095 | .size_comparison.total_bytes_with_recovery_wal = 78095 | .size_comparison.total_bytes_with_pg_wal_directory = 138095'
+expect_postgres_rejected canonical-relations-sum-mismatch '.footprint.relations[2].total_relation_bytes = 29999'
+expect_postgres_rejected wallet-relations-sum-mismatch '.footprint.relations[1].total_relation_bytes = 19999'
+expect_postgres_rejected phase-verdict-dropped '.adr0004_gate_evaluation.contended_tip_commit_under_2s = null'
+expect_postgres_rejected overall-verdict-disagrees '.adr0004_gate_evaluation.tip_commit_latency_under_2s = null'
+expect_postgres_rejected uncontended-miss-hidden '.tip_follow.uncontended_commit_latencies_ms.max_ms = 2500.0 | .tip_follow.uncontended_slowest_commits[0] |= (.total_ms = 2500.0 | .block_transaction_ms = 2490.0)'
+expect_postgres_rejected pooled-without-client-observation '.pooled_reader_clients = null'
+expect_postgres_rejected pooled-with-missing-reader-clients '.pooled_reader_clients.contended_phase = 3'
+expect_postgres_rejected malformed-baseline-digest '.baseline_reports.rocksdb_build_report_sha256 = "abc"'
 
 # A phase with at least five commits lists its five slowest, slowest first.
 timed_commits_jq='
@@ -1808,7 +974,7 @@ timed_commits_jq='
     {height: $height, total_ms: $total, mempool_admission_ms: 1.0, wallet_staging_ms: 0.5,
      seal_preparation_ms: 0.0, block_transaction_ms: ($total - 2.0), seal_write_ms: 0.0, sealed: false};
   def slowest_of($first_height; $max): [range(5) as $i | timed_commit($first_height + $i; $max - $i)];'
-segmented_attach_report="$scratch_directory/segmented-attach.json"
+postgres_attach_report="$scratch_directory/postgres-attach.json"
 jq "$timed_commits_jq"'
   .configuration.run_kind = "attach"
   | .configuration.bulk_block_count = 0
@@ -1853,20 +1019,20 @@ jq "$timed_commits_jq"'
   | .tip_follow.uncontended_slowest_commits = slowest_of(11; 8.0)
   | .tip_follow.contended_slowest_commits = slowest_of(111; 12.0)
   | .adr0004_gate_evaluation.tip_commit_p99_distinct_from_max = true
-' "$segmented_valid_report" >"$segmented_attach_report"
-"$validator" --segmented-report "$segmented_attach_report" >/dev/null ||
-  fail "valid postgres-segmented-storage attach report was rejected"
+' "$postgres_valid_report" >"$postgres_attach_report"
+"$validator" --report "$postgres_attach_report" >/dev/null ||
+  fail "valid postgres-storage attach report was rejected"
 
 expect_attach_rejected() {
   local name="$1" mutation="$2"
-  local mutated="$scratch_directory/segmented-attach-$name.json"
-  jq "$mutation" "$segmented_attach_report" >"$mutated"
-  if "$validator" --segmented-report "$mutated" >/dev/null 2>&1; then
-    fail "segmented attach report $name was accepted"
+  local mutated="$scratch_directory/postgres-attach-$name.json"
+  jq "$mutation" "$postgres_attach_report" >"$mutated"
+  if "$validator" --report "$mutated" >/dev/null 2>&1; then
+    fail "postgres attach report $name was accepted"
   fi
 }
 
-segmented_replayed_report="$scratch_directory/segmented-replayed.json"
+postgres_replayed_report="$scratch_directory/postgres-replayed.json"
 jq '
   .configuration.tip_phase_layout = "replayed-on-copies"
   | .configuration.tip_follow_block_count = 200
@@ -1877,9 +1043,9 @@ jq '
       | .mempool_admits = 3200)
   | .attached_build.uncontended_copy_attach_seconds = 2.0
   | .attached_build.checkpoint_between_copies_seconds = 0.5
-' "$segmented_attach_report" >"$segmented_replayed_report"
-"$validator" --segmented-report "$segmented_replayed_report" >/dev/null ||
-  fail "valid postgres-segmented-storage replayed attach report was rejected"
+' "$postgres_attach_report" >"$postgres_replayed_report"
+"$validator" --report "$postgres_replayed_report" >/dev/null ||
+  fail "valid postgres-storage replayed attach report was rejected"
 for replayed_mutation in \
   '.attached_build.uncontended_copy_attach_seconds = null' \
   '.attached_build.checkpoint_between_copies_seconds = null' \
@@ -1887,9 +1053,9 @@ for replayed_mutation in \
   '.attached_build.checkpoint_between_copies_seconds = -1' \
   '.tip_follow.contended_first_height = 12 | .tip_follow.contended_commit_latencies_ms.sample_count = 199' \
   '.configuration.tip_phase_layout = "split"'; do
-  jq "$replayed_mutation" "$segmented_replayed_report" >"$scratch_directory/segmented-replayed-mutated.json"
-  if "$validator" --segmented-report "$scratch_directory/segmented-replayed-mutated.json" >/dev/null 2>&1; then
-    fail "segmented replayed report was accepted after: $replayed_mutation"
+  jq "$replayed_mutation" "$postgres_replayed_report" >"$scratch_directory/postgres-replayed-mutated.json"
+  if "$validator" --report "$scratch_directory/postgres-replayed-mutated.json" >/dev/null 2>&1; then
+    fail "postgres replayed report was accepted after: $replayed_mutation"
   fi
 done
 
@@ -1910,7 +1076,7 @@ expect_attach_rejected vacuum-wait-exceeds-attach '.attached_build.vacuum_wait_s
 expect_attach_rejected missing-vacuum-wait 'del(.attached_build.vacuum_wait_seconds)'
 expect_attach_rejected attach-with-build-gate '.adr0004_gate_evaluation.storage_size_ratio_vs_rocksdb = 1.2 | .size_comparison.combined_ratio_with_wal = 1.2 | .adr0004_gate_evaluation.storage_size_gate_passed = true'
 
-segmented_bulk_report="$scratch_directory/segmented-bulk.json"
+postgres_bulk_report="$scratch_directory/postgres-bulk.json"
 jq '
   .configuration.bulk_block_count = 10
   | .configuration.tip_follow_block_count = 0
@@ -1964,16 +1130,16 @@ jq '
   | .adr0004_gate_evaluation.storage_size_gate_passed = true
   | .adr0004_gate_evaluation.storage_size_with_pg_wal_directory_ratio_vs_rocksdb = (164000 / 90000)
   | .adr0004_gate_evaluation.storage_size_with_pg_wal_directory_gate_passed = true
-' "$segmented_valid_report" >"$segmented_bulk_report"
-"$validator" --segmented-report "$segmented_bulk_report" >/dev/null ||
-  fail "valid postgres-segmented-storage bulk report with baseline gates was rejected"
+' "$postgres_valid_report" >"$postgres_bulk_report"
+"$validator" --report "$postgres_bulk_report" >/dev/null ||
+  fail "valid postgres-storage bulk report with baseline gates was rejected"
 
 expect_bulk_rejected() {
   local name="$1" mutation="$2"
-  local mutated="$scratch_directory/segmented-bulk-$name.json"
-  jq "$mutation" "$segmented_bulk_report" >"$mutated"
-  if "$validator" --segmented-report "$mutated" >/dev/null 2>&1; then
-    fail "segmented bulk report $name was accepted"
+  local mutated="$scratch_directory/postgres-bulk-$name.json"
+  jq "$mutation" "$postgres_bulk_report" >"$mutated"
+  if "$validator" --report "$mutated" >/dev/null 2>&1; then
+    fail "postgres bulk report $name was accepted"
   fi
 }
 
@@ -2001,7 +1167,7 @@ expect_bulk_rejected size-ratio-without-wal-statistic '.adr0004_gate_evaluation.
 expect_bulk_rejected size-gate-inconsistent '.adr0004_gate_evaluation.storage_size_gate_passed = false'
 expect_bulk_rejected size-gate-at-threshold '.adr0004_gate_evaluation.storage_size_ratio_vs_rocksdb = 2.0 | .size_comparison.combined_ratio_with_wal = 2.0'
 
-segmented_streaming_report="$scratch_directory/segmented-streaming.json"
+postgres_streaming_report="$scratch_directory/postgres-streaming.json"
 jq '
   .timings.range_streaming_seconds = 0.4
   | .pooled_reader_clients.range_streaming = 4
@@ -2037,16 +1203,16 @@ jq '
   | .adr0004_gate_evaluation.streaming_throughput_ratio_vs_rocksdb = 0.6
   | .adr0004_gate_evaluation.streaming_bytes_ratio_vs_rocksdb = 0.6
   | .adr0004_gate_evaluation.streaming_throughput_gate_passed = true
-' "$segmented_valid_report" >"$segmented_streaming_report"
-"$validator" --segmented-report "$segmented_streaming_report" >/dev/null ||
-  fail "valid postgres-segmented-storage streaming report was rejected"
+' "$postgres_valid_report" >"$postgres_streaming_report"
+"$validator" --report "$postgres_streaming_report" >/dev/null ||
+  fail "valid postgres-storage streaming report was rejected"
 
 expect_streaming_rejected() {
   local name="$1" mutation="$2"
-  local mutated="$scratch_directory/segmented-streaming-$name.json"
-  jq "$mutation" "$segmented_streaming_report" >"$mutated"
-  if "$validator" --segmented-report "$mutated" >/dev/null 2>&1; then
-    fail "segmented streaming report $name was accepted"
+  local mutated="$scratch_directory/postgres-streaming-$name.json"
+  jq "$mutation" "$postgres_streaming_report" >"$mutated"
+  if "$validator" --report "$mutated" >/dev/null 2>&1; then
+    fail "postgres streaming report $name was accepted"
   fi
 }
 
@@ -2074,17 +1240,17 @@ expect_streaming_rejected aggregate-rate-disagrees '.range_streaming.aggregate_b
 expect_streaming_rejected slowest-reader-rate-disagrees '.range_streaming.per_reader_blocks_per_second_min = 20.0'
 expect_streaming_rejected bytes-mean-disagrees '.range_streaming.per_reader_bytes_per_second_mean = 2500.0'
 
-segmented_campaign="$scratch_directory/segmented-campaign"
-mkdir -p "$segmented_campaign"
-segmented_revision="$(printf '%040d' 7)"
-segmented_image="sha256:$(printf '%064d' 1 | tr 0 b)"
-segmented_database_image="postgres:18.4@sha256:$(printf '%064d' 1 | tr 0 c)"
-segmented_pooler_image="edoburu/pgbouncer:v1.26.0-p0@sha256:$(printf '%064d' 1 | tr 0 d)"
-segmented_postgres17_image="postgres:17.10@sha256:$(printf '%064d' 1 | tr 0 f)"
+postgres_campaign="$scratch_directory/campaign"
+mkdir -p "$postgres_campaign"
+postgres_revision="$(printf '%040d' 7)"
+postgres_image="sha256:$(printf '%064d' 1 | tr 0 b)"
+postgres_database_image="postgres:18.4@sha256:$(printf '%064d' 1 | tr 0 c)"
+postgres_pooler_image="edoburu/pgbouncer:v1.26.0-p0@sha256:$(printf '%064d' 1 | tr 0 d)"
+postgres_postgres17_image="postgres:17.10@sha256:$(printf '%064d' 1 | tr 0 f)"
 build_fixture_digest="$(printf '%064d' 3 | tr 0 3)"
-printf 'trial_id\trole\treport\n' >"$segmented_campaign/ledger.tsv"
-segmented_matrix="$segmented_campaign/matrix.json"
-cat >"$segmented_matrix" <<'JSON'
+printf 'trial_id\trole\treport\n' >"$postgres_campaign/ledger.tsv"
+postgres_matrix="$postgres_campaign/matrix.json"
+cat >"$postgres_matrix" <<'JSON'
 {
   "postgres_majors": [17, 18],
   "reader_counts": [4],
@@ -2102,7 +1268,7 @@ JSON
 # the RocksDB build, then RocksDB streaming at 4 readers, then per PostgreSQL
 # version a build and a direct and a pooled attach run that each replay the
 # tip on two copies and stream at 4 readers. Every run lasts 1,000 ms.
-segmented_provenance='
+postgres_provenance='
   .provenance.software_revision = $revision
   | .provenance.image_reference = $image
   | .provenance.runner.id = "bench-host"
@@ -2111,11 +1277,11 @@ segmented_provenance='
   | .provenance.run.trial_id = $trial_id
   | .provenance.run.started_at_unix_millis = $started
   | .provenance.run.completed_at_unix_millis = ($started + 1000)'
-segmented_postgres_identity='
+postgres_postgres_identity='
   | .runtime_evidence.database_image_reference = $database_image
   | .server_settings.server_version_number = $version_number
   | .configuration.build_recorded_at_unix_micros = $build_identity'
-segmented_streaming_gate='
+postgres_streaming_gate='
   | .range_streaming = $streaming[0].range_streaming
   | .pooled_reader_clients = $streaming[0].pooled_reader_clients
   | .timings.range_streaming_seconds = $streaming[0].timings.range_streaming_seconds
@@ -2127,28 +1293,28 @@ segmented_streaming_gate='
   | .baseline_reports.rocksdb_streaming_report_sha256 = $streaming_sha'
 write_postgres_version() {
   local trial_id="$1" host="$2" major="$3" build_start="$4" rocksdb_build_sha="$5" rocksdb_streaming_sha="$6"
-  local version_number=180004 database_image="$segmented_database_image"
+  local version_number=180004 database_image="$postgres_database_image"
   if [[ "$major" == "17" ]]; then
     version_number=170010
-    database_image="$segmented_postgres17_image"
+    database_image="$postgres_postgres17_image"
   fi
   local build_identity="$((build_start * 1000 + major + ${trial_id##*-0} * 100))"
   local common=(
-    --arg trial_id "$trial_id" --arg host "$host" --arg revision "$segmented_revision" --arg image "$segmented_image"
+    --arg trial_id "$trial_id" --arg host "$host" --arg revision "$postgres_revision" --arg image "$postgres_image"
     --arg database_image "$database_image" --argjson version_number "$version_number"
     --argjson build_identity "$build_identity" --arg digest "$build_fixture_digest"
   )
   jq "${common[@]}" --arg build_sha "$rocksdb_build_sha" --argjson started "$build_start" "
-      $segmented_provenance $segmented_postgres_identity
+      $postgres_provenance $postgres_postgres_identity
       | .fixture.digest_sha256 = \$digest
       | .baseline_reports.rocksdb_build_report_sha256 = \$build_sha
-    " "$segmented_bulk_report" >"$segmented_campaign/$trial_id-pg$major-build.json"
+    " "$postgres_bulk_report" >"$postgres_campaign/$trial_id-pg$major-build.json"
   local mode started=$((build_start + 2000))
   for mode in direct pooled; do
-    jq "${common[@]}" --arg pooler_image "$segmented_pooler_image" --arg mode "$mode" \
+    jq "${common[@]}" --arg pooler_image "$postgres_pooler_image" --arg mode "$mode" \
       --arg streaming_sha "$rocksdb_streaming_sha" --argjson started "$started" \
-      --slurpfile streaming "$segmented_streaming_report" "
-      $segmented_provenance $segmented_postgres_identity $segmented_streaming_gate
+      --slurpfile streaming "$postgres_streaming_report" "
+      $postgres_provenance $postgres_postgres_identity $postgres_streaming_gate
       | .attached_build.build_fixture_manifest_sha256 = \$digest
       | .configuration.min_commit_samples_per_phase = 200
       | .range_streaming.end_height = 10
@@ -2163,21 +1329,21 @@ write_postgres_version() {
           | .runtime_evidence |= (.pooler_cpu_limit_cores = null | .pooler_memory_limit_bytes = null)
           | .provenance.runner |= (.cpu_limit_cores = 13.5 | .memory_limit_bytes = 25232932864)
         end
-    " "$segmented_replayed_report" >"$segmented_campaign/$trial_id-pg$major-attach-$mode.json"
+    " "$postgres_replayed_report" >"$postgres_campaign/$trial_id-pg$major-attach-$mode.json"
     printf '%s\t%s\t%s\n' "$trial_id" postgres-attach "$trial_id-pg$major-attach-$mode.json" \
-      >>"$segmented_campaign/ledger.tsv"
+      >>"$postgres_campaign/ledger.tsv"
     started=$((started + 1500))
   done
   printf '%s\t%s\t%s\n' "$trial_id" postgres-build "$trial_id-pg$major-build.json" \
-    >>"$segmented_campaign/ledger.tsv"
+    >>"$postgres_campaign/ledger.tsv"
 }
 # Every trial's RocksDB build is a complete fixture-fed lifecycle report of
 # the 10-block corpus in the 13.5-CPU, 23.5 GiB envelope, which the campaign
 # validator checks with the lifecycle validator before using its seconds and
 # bytes as denominators.
-segmented_lifecycle_template="$scratch_directory/segmented-lifecycle-template"
-write_lifecycle_evidence "$segmented_lifecycle_template" 2 "cadence-and-tip" 2 "trusted-fresh" 0
-mutate_report "$segmented_lifecycle_template/report.json" "$fixture_fed_lifecycle_jq"'
+postgres_lifecycle_template="$scratch_directory/postgres-lifecycle-template"
+write_lifecycle_evidence "$postgres_lifecycle_template" 2 "cadence-and-tip" 2 "trusted-fresh" 0
+mutate_report "$postgres_lifecycle_template/report.json" "$fixture_fed_lifecycle_jq"'
   | ({height: 10, hash_hex: ("c" * 64)}) as $tip
   | .source |= (.fixture_manifest_sha256 = ("3" * 64) | .source_tip_at_freeze = $tip | .fixed_build_tip = $tip
       | .source_tip_after_canonical_load = $tip)
@@ -2209,22 +1375,22 @@ mutate_report "$segmented_lifecycle_template/report.json" "$fixture_fed_lifecycl
           | .cold_validation_reorg_undo_readback_seconds = 0.05
           | .total_seconds = 0.4)
       | .build_stages |= map(.seconds = 0.01))'
-"$storage_lifecycle_validator" --fixture-fed "$segmented_lifecycle_template/report.json" >/dev/null ||
-  fail "the segmented campaign lifecycle template is not a valid fixture-fed lifecycle report"
-write_segmented_trial() {
+"$storage_lifecycle_validator" --fixture-fed "$postgres_lifecycle_template/report.json" >/dev/null ||
+  fail "the campaign lifecycle template is not a valid fixture-fed lifecycle report"
+write_postgres_trial() {
   local trial="$1" host="$2" start="$3" first_major="$4" second_major="$5"
   local trial_id="trial-0$trial"
   local rocksdb_runner="{id: \"bench-host\", host_id: \$host, storage_class: \"local-nvme\", cpu_limit_cores: 13.5, memory_limit_bytes: 25232932864}"
   jq \
-    --arg trial_id "$trial_id" --arg host "$host" --arg revision "$segmented_revision" --arg image "$segmented_image" \
+    --arg trial_id "$trial_id" --arg host "$host" --arg revision "$postgres_revision" --arg image "$postgres_image" \
     --argjson started "$start" '
       .provenance |= (.software_revision = $revision | .image_reference = $image
         | .run = {trial_id: $trial_id, fixture_cache_policy: "warm", started_at_unix_millis: $started,
             completed_at_unix_millis: ($started + 1000)}
         | .runner.host_id = $host)
-    ' "$segmented_lifecycle_template/report.json" >"$segmented_campaign/$trial_id-rocksdb-build.json"
+    ' "$postgres_lifecycle_template/report.json" >"$postgres_campaign/$trial_id-rocksdb-build.json"
   jq -n \
-    --arg trial_id "$trial_id" --arg host "$host" --arg revision "$segmented_revision" --arg image "$segmented_image" \
+    --arg trial_id "$trial_id" --arg host "$host" --arg revision "$postgres_revision" --arg image "$postgres_image" \
     --arg digest "$build_fixture_digest" --argjson started "$((start + 1500))" "{
       contract_identity: \"rocksdb-compact-block-range\",
       report_format_version: 5,
@@ -2253,22 +1419,22 @@ write_segmented_trial() {
         readers: [range(4) as \$worker | {worker_index: \$worker, block_count: 9, output_bytes: 900,
           fetched_bytes: 0, chunk_count: 3, elapsed_seconds: 0.18, blocks_per_second: 50.0, bytes_per_second: 5000.0}]
       }
-    }" >"$segmented_campaign/$trial_id-rocksdb-streaming.json"
+    }" >"$postgres_campaign/$trial_id-rocksdb-streaming.json"
   local rocksdb_build_sha rocksdb_streaming_sha
-  rocksdb_build_sha="$(sha256sum "$segmented_campaign/$trial_id-rocksdb-build.json" | awk '{print $1}')"
-  rocksdb_streaming_sha="$(sha256sum "$segmented_campaign/$trial_id-rocksdb-streaming.json" | awk '{print $1}')"
+  rocksdb_build_sha="$(sha256sum "$postgres_campaign/$trial_id-rocksdb-build.json" | awk '{print $1}')"
+  rocksdb_streaming_sha="$(sha256sum "$postgres_campaign/$trial_id-rocksdb-streaming.json" | awk '{print $1}')"
   printf '%s\t%s\t%s\n' \
     "$trial_id" rocksdb-build "$trial_id-rocksdb-build.json" \
     "$trial_id" rocksdb-streaming "$trial_id-rocksdb-streaming.json" \
-    >>"$segmented_campaign/ledger.tsv"
+    >>"$postgres_campaign/ledger.tsv"
   write_postgres_version "$trial_id" "$host" "$first_major" $((start + 3000)) "$rocksdb_build_sha" "$rocksdb_streaming_sha"
   write_postgres_version "$trial_id" "$host" "$second_major" $((start + 9000)) "$rocksdb_build_sha" "$rocksdb_streaming_sha"
 }
-write_segmented_trial 1 host-a 300000 18 17
-write_segmented_trial 2 host-b 300000 17 18
-write_segmented_trial 3 host-c 300000 18 17
-segmented_campaign_summary="$("$validator" --segmented-campaign "$segmented_campaign/ledger.tsv" --matrix "$segmented_matrix")" ||
-  fail "valid segmented campaign ledger was rejected"
+write_postgres_trial 1 host-a 300000 18 17
+write_postgres_trial 2 host-b 300000 17 18
+write_postgres_trial 3 host-c 300000 18 17
+postgres_campaign_summary="$("$validator" --campaign "$postgres_campaign/ledger.tsv" --matrix "$postgres_matrix")" ||
+  fail "valid campaign ledger was rejected"
 jq -e '
   .trial_count == 3
   and .raw_blob_retention == "none"
@@ -2283,13 +1449,13 @@ jq -e '
   and all(.attaches[]; .tip_commit_verdict == "pass" and (.max_commit_ms | sort) == [13, 14, 15])
   and all(.attaches[]; .uncontended_tip_commit_verdict == "pass" and .contended_tip_commit_verdict == "pass")
   and all(.attaches[]; .streaming_throughput_verdict == "pass" and (.streaming_throughput_ratios | length) == 3)
-' <<<"$segmented_campaign_summary" >/dev/null || fail "segmented campaign summary is incomplete"
-"$validator" --segmented-campaign "$segmented_campaign/ledger.tsv" >/dev/null 2>&1 &&
-  fail "segmented campaign without a matrix was accepted"
+' <<<"$postgres_campaign_summary" >/dev/null || fail "campaign summary is incomplete"
+"$validator" --campaign "$postgres_campaign/ledger.tsv" >/dev/null 2>&1 &&
+  fail "campaign without a matrix was accepted"
 
 # Rewrites every PostgreSQL report's baseline digests to its trial's RocksDB
 # reports, so a test can change a RocksDB report and still link it.
-relink_segmented_campaign() {
+relink_postgres_campaign() {
   local directory="$1" trial build_sha streaming_sha report
   for trial in trial-01 trial-02 trial-03; do
     build_sha="$(sha256sum "$directory/$trial-rocksdb-build.json" | awk '{print $1}')"
@@ -2311,8 +1477,8 @@ relink_segmented_campaign() {
 # expected message, the rejection must name it.
 expect_campaign_rejected_with() {
   local name="$1" files="$2" mutation="$3" relink="$4" expected="$5"
-  local copy="$scratch_directory/segmented-campaign-$name" file errors
-  cp -R "$segmented_campaign" "$copy"
+  local copy="$scratch_directory/campaign-$name" file errors
+  cp -R "$postgres_campaign" "$copy"
   if [[ -n "$files" ]]; then
     for file in $copy/$files; do
       jq "$mutation" "$file" >"$file.mutated"
@@ -2321,12 +1487,12 @@ expect_campaign_rejected_with() {
   else
     sed -i "$mutation" "$copy/ledger.tsv"
   fi
-  [[ "$relink" == "relink" ]] && relink_segmented_campaign "$copy"
-  if errors="$("$validator" --segmented-campaign "$copy/ledger.tsv" --matrix "$copy/matrix.json" 2>&1 >/dev/null)"; then
-    fail "segmented campaign $name was accepted"
+  [[ "$relink" == "relink" ]] && relink_postgres_campaign "$copy"
+  if errors="$("$validator" --campaign "$copy/ledger.tsv" --matrix "$copy/matrix.json" 2>&1 >/dev/null)"; then
+    fail "campaign $name was accepted"
   fi
   if [[ -n "$expected" ]] && ! grep -Fq "$expected" <<<"$errors"; then
-    fail "segmented campaign $name was rejected without: $expected"$'\n'"$errors"
+    fail "campaign $name was rejected without: $expected"$'\n'"$errors"
   fi
 }
 expect_campaign_rejected() {
@@ -2334,14 +1500,14 @@ expect_campaign_rejected() {
 }
 expect_matrix_rejected() {
   local name="$1" mutation="$2" expected="$3"
-  local copy="$scratch_directory/segmented-campaign-matrix-$name" errors
-  cp -R "$segmented_campaign" "$copy"
-  jq "$mutation" "$segmented_matrix" >"$copy/matrix.json"
-  if errors="$("$validator" --segmented-campaign "$copy/ledger.tsv" --matrix "$copy/matrix.json" 2>&1 >/dev/null)"; then
-    fail "segmented campaign against matrix $name was accepted"
+  local copy="$scratch_directory/campaign-matrix-$name" errors
+  cp -R "$postgres_campaign" "$copy"
+  jq "$mutation" "$postgres_matrix" >"$copy/matrix.json"
+  if errors="$("$validator" --campaign "$copy/ledger.tsv" --matrix "$copy/matrix.json" 2>&1 >/dev/null)"; then
+    fail "campaign against matrix $name was accepted"
   fi
   if [[ -n "$expected" ]] && ! grep -Fq "$expected" <<<"$errors"; then
-    fail "segmented campaign against matrix $name was rejected without: $expected"$'\n'"$errors"
+    fail "campaign against matrix $name was rejected without: $expected"$'\n'"$errors"
   fi
 }
 
@@ -2401,9 +1567,9 @@ expect_matrix_rejected more-commit-samples '.commit_samples_per_phase = 201' "pi
 expect_matrix_rejected other-churn '.mempool_churn_txs_per_block = 9' "declared 9 mempool transactions"
 expect_matrix_rejected other-layout '.tip_phase_layout = "split"' "not the declared split"
 expect_matrix_rejected more-trials '.minimum_trials = 4' "at least 4 trials"
-expect_matrix_rejected zero-churn-matrix '.mempool_churn_txs_per_block = 0' "segmented campaign matrix must declare"
-expect_matrix_rejected too-few-matrix-samples '.commit_samples_per_phase = 99' "segmented campaign matrix must declare"
-expect_matrix_rejected unknown-matrix-key '.extra = 1' "segmented campaign matrix must declare"
+expect_matrix_rejected zero-churn-matrix '.mempool_churn_txs_per_block = 0' "campaign matrix must declare"
+expect_matrix_rejected too-few-matrix-samples '.commit_samples_per_phase = 99' "campaign matrix must declare"
+expect_matrix_rejected unknown-matrix-key '.extra = 1' "campaign matrix must declare"
 expect_campaign_rejected_with zero-churn-run trial-01-pg17-attach-pooled.json '.configuration.mempool_churn_txs_per_block = 0 | .tip_follow.mempool_admits = 0 | .adr0004_gate_evaluation |= (.uncontended_tip_commit_under_2s = null | .contended_tip_commit_under_2s = null | .tip_commit_latency_under_2s = null)' "" "declared 8 mempool transactions"
 
 # Every ratio comes from the linked RocksDB reports, not from the claim.
@@ -2431,27 +1597,27 @@ expect_campaign_rejected_with rocksdb-stream-past-its-ready-tip trial-01-rocksdb
 # A full-block campaign keeps raw blocks in every engine: the RocksDB build
 # with --raw-blob-retention all, its streams, and every PostgreSQL run with
 # --full-blocks. One campaign cannot mix stored raw-blob sets.
-full_block_campaign="$scratch_directory/segmented-campaign-full-blocks"
-cp -R "$segmented_campaign" "$full_block_campaign"
+full_block_campaign="$scratch_directory/campaign-full-blocks"
+cp -R "$postgres_campaign" "$full_block_campaign"
 for report in "$full_block_campaign"/trial-*.json; do
   jq 'if .resource_limits.raw_blob_retention != null then .resource_limits.raw_blob_retention = "all"
       elif .raw_blob_retention != null then .raw_blob_retention = "all"
       else .configuration.full_blocks = true end' "$report" >"$report.mutated"
   mv "$report.mutated" "$report"
 done
-relink_segmented_campaign "$full_block_campaign"
-full_block_summary="$("$validator" --segmented-campaign "$full_block_campaign/ledger.tsv" --matrix "$full_block_campaign/matrix.json")" ||
-  fail "valid full-block segmented campaign was rejected"
+relink_postgres_campaign "$full_block_campaign"
+full_block_summary="$("$validator" --campaign "$full_block_campaign/ledger.tsv" --matrix "$full_block_campaign/matrix.json")" ||
+  fail "valid full-block campaign was rejected"
 jq -e '.raw_blob_retention == "all" and .trial_count == 3' <<<"$full_block_summary" >/dev/null ||
-  fail "full-block segmented campaign summary does not record raw-blob retention all"
+  fail "full-block campaign summary does not record raw-blob retention all"
 jq '.configuration.full_blocks = false' "$full_block_campaign/trial-02-pg18-attach-pooled.json" \
   >"$full_block_campaign/trial-02-pg18-attach-pooled.json.mutated"
 mv "$full_block_campaign/trial-02-pg18-attach-pooled.json.mutated" "$full_block_campaign/trial-02-pg18-attach-pooled.json"
-if full_block_errors="$("$validator" --segmented-campaign "$full_block_campaign/ledger.tsv" --matrix "$full_block_campaign/matrix.json" 2>&1 >/dev/null)"; then
-  fail "full-block segmented campaign with one PostgreSQL run without full blocks was accepted"
+if full_block_errors="$("$validator" --campaign "$full_block_campaign/ledger.tsv" --matrix "$full_block_campaign/matrix.json" 2>&1 >/dev/null)"; then
+  fail "full-block campaign with one PostgreSQL run without full blocks was accepted"
 fi
 grep -Fq "must store the same raw-blob set" <<<"$full_block_errors" ||
-  fail "full-block segmented campaign with one PostgreSQL run without full blocks was rejected for another reason"$'\n'"$full_block_errors"
+  fail "full-block campaign with one PostgreSQL run without full blocks was rejected for another reason"$'\n'"$full_block_errors"
 expect_campaign_rejected_with mixed-retention-rocksdb-build trial-02-rocksdb-build.json '.resource_limits.raw_blob_retention = "all"' relink "must store the same raw-blob set"
 expect_campaign_rejected_with mixed-retention-rocksdb-stream trial-01-rocksdb-streaming.json '.raw_blob_retention = "all"' relink "must store the same raw-blob set"
 expect_campaign_rejected_with mixed-retention-postgres trial-03-pg17-build.json '.configuration.full_blocks = true' "" "must store the same raw-blob set"
@@ -2466,12 +1632,12 @@ pg_wal_directory_unmeasured='.footprint.pg_wal_directory_bytes = null
 expect_campaign_rejected_with unmeasured-pg-wal-directory-build trial-01-pg17-build.json "$pg_wal_directory_unmeasured" "" "does not measure the pg_wal directory, which needs superuser or pg_monitor"
 expect_campaign_rejected_with unmeasured-pg-wal-directory-ratio trial-02-pg18-build.json '.size_comparison.combined_ratio_with_pg_wal_directory = null | .adr0004_gate_evaluation |= (.storage_size_with_pg_wal_directory_ratio_vs_rocksdb = null | .storage_size_with_pg_wal_directory_gate_passed = null)' "" "leaves the build or size gate unmeasured"
 expect_campaign_rejected_with unmeasured-pg-wal-directory-attach trial-03-pg18-attach-pooled.json "$pg_wal_directory_unmeasured" "" "does not measure the pg_wal directory, which needs superuser or pg_monitor"
-expect_campaign_rejected_with replayed-without-copies-checkpoint trial-02-pg17-attach-direct.json '.attached_build.checkpoint_between_copies_seconds = null' "" "postgres-segmented-storage report contract validation failed"
+expect_campaign_rejected_with replayed-without-copies-checkpoint trial-02-pg17-attach-direct.json '.attached_build.checkpoint_between_copies_seconds = null' "" "postgres-storage report contract validation failed"
 
 # RocksDB containers sized like the PostgreSQL client alone give PostgreSQL
 # the database CPUs and memory on top of the RocksDB envelope.
-client_sized_rocksdb="$scratch_directory/segmented-campaign-client-sized-rocksdb"
-cp -R "$segmented_campaign" "$client_sized_rocksdb"
+client_sized_rocksdb="$scratch_directory/campaign-client-sized-rocksdb"
+cp -R "$postgres_campaign" "$client_sized_rocksdb"
 for rocksdb_report in "$client_sized_rocksdb"/*-rocksdb-*.json; do
   jq '.provenance.runner |= (.cpu_limit_cores = 7.5 | .memory_limit_bytes = 16642998272)
     | if .resource_limits == null then . else
@@ -2481,12 +1647,12 @@ for rocksdb_report in "$client_sized_rocksdb"/*-rocksdb-*.json; do
     "$rocksdb_report" >"$rocksdb_report.mutated"
   mv "$rocksdb_report.mutated" "$rocksdb_report"
 done
-relink_segmented_campaign "$client_sized_rocksdb"
-if client_sized_errors="$("$validator" --segmented-campaign "$client_sized_rocksdb/ledger.tsv" --matrix "$client_sized_rocksdb/matrix.json" 2>&1 >/dev/null)"; then
-  fail "segmented campaign with client-sized RocksDB containers was accepted"
+relink_postgres_campaign "$client_sized_rocksdb"
+if client_sized_errors="$("$validator" --campaign "$client_sized_rocksdb/ledger.tsv" --matrix "$client_sized_rocksdb/matrix.json" 2>&1 >/dev/null)"; then
+  fail "campaign with client-sized RocksDB containers was accepted"
 fi
 grep -Fq "gives the PostgreSQL client and database together other CPU or memory limits than the RocksDB container" \
   <<<"$client_sized_errors" ||
-  fail "segmented campaign did not compare the PostgreSQL arm total with the RocksDB envelope"
+  fail "campaign did not compare the PostgreSQL arm total with the RocksDB envelope"
 
 printf 'storage benchmark campaign validator tests passed\n'
