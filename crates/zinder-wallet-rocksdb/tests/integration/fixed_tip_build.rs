@@ -23,7 +23,7 @@ use zinder_core::{
 use zinder_store::{
     CANONICAL_STORE_IDENTITY, CANONICAL_STORE_SCHEMA_VERSION, CanonicalBaselinePublication,
     CanonicalBuildBlock, CanonicalEventFence, CanonicalEventHistoryRequest, CanonicalLiveAppend,
-    CanonicalLiveReplacement, CanonicalReorgPolicy, CanonicalReplacementBlock, CanonicalReplayScan,
+    CanonicalLiveReplacement, CanonicalReorgPolicy, CanonicalReplacementBlock,
     CanonicalReplaySliceSource, CanonicalSequenceCheckpoint, CanonicalStoreBuildPlan,
     CanonicalStoreError, CanonicalStoreReadyEvidence, RawBlobRetention, RocksDbCanonicalBuilder,
     RocksDbCanonicalSecondary, RocksDbCanonicalStore, RocksDbResourceBudget,
@@ -927,25 +927,25 @@ fn an_over_limit_hashing_worker_count_is_refused_before_building_state_exists()
 
 /// A replay source that reports a canonical store whose schema version differs
 /// from the wallet projection contract while every other fence field matches,
-/// and records whether a replay scan was opened.
+/// and records whether a replay was requested.
 struct SchemaVersionMismatchReplaySource<'a> {
-    network: Network,
+    canonical_store: &'a RocksDbCanonicalStore,
     ready: CanonicalStoreReadyEvidence,
     scan_invocations: &'a AtomicU64,
 }
 
 impl WalletProjectionReplaySource for SchemaVersionMismatchReplaySource<'_> {
     fn wallet_projection_network(&self) -> Network {
-        self.network
+        self.canonical_store.network()
     }
 
     fn wallet_projection_ready_evidence(&self) -> CanonicalStoreReadyEvidence {
         self.ready
     }
 
-    fn wallet_projection_scan(&self) -> Result<CanonicalReplayScan<'_>, CanonicalStoreError> {
+    fn wallet_projection_slice_source(&self) -> CanonicalReplaySliceSource<'_> {
         self.scan_invocations.fetch_add(1, Ordering::Relaxed);
-        Err(CanonicalStoreError::ReplayCancelled)
+        self.canonical_store.canonical_replay_slice_source()
     }
 
     fn wallet_projection_settled_prefix(
@@ -958,13 +958,13 @@ impl WalletProjectionReplaySource for SchemaVersionMismatchReplaySource<'_> {
 }
 
 fn schema_version_mismatch_source<'a>(
-    canonical_store: &RocksDbCanonicalStore,
+    canonical_store: &'a RocksDbCanonicalStore,
     scan_invocations: &'a AtomicU64,
 ) -> SchemaVersionMismatchReplaySource<'a> {
     let mut ready = canonical_store.ready_evidence();
     ready.schema_version = REQUIRED_CANONICAL_STORE_SCHEMA_VERSION.saturating_add(1);
     SchemaVersionMismatchReplaySource {
-        network: canonical_store.network(),
+        canonical_store,
         ready,
         scan_invocations,
     }
@@ -1242,11 +1242,13 @@ fn incremental_cancellation_and_collapsed_reconciliation_match_a_cold_wallet_pro
             .find_spent_output(fixture.final_primary_unspent)?
             .is_none()
     );
-    assert_eq!(
-        wallet.find_unspent_output_by_address_key(WalletAddressUnspentOutputKey::new(
-            &restored_primary,
-        ))?,
-        Some(restored_primary)
+    assert!(
+        collect_address_unspent_outputs(
+            &wallet,
+            restored_primary.address_script_hash,
+            NonZeroU16::MIN,
+        )?
+        .contains(&restored_primary)
     );
     assert_eq!(wallet.address_balance(fixture.address_a)?, 18);
     assert_eq!(wallet.address_balance(fixture.address_b)?, 8);
@@ -1831,21 +1833,20 @@ fn assert_store(
         .store
         .find_unspent_output(fixture.left_unspent)?
         .ok_or("left unspent output must exist")?;
-    assert_eq!(
-        outcome
-            .store
-            .find_unspent_output_by_address_key(WalletAddressUnspentOutputKey::new(
-                &left_unspent
-            ))?,
-        Some(left_unspent)
+    assert!(
+        collect_address_unspent_outputs(
+            &outcome.store,
+            left_unspent.address_script_hash,
+            NonZeroU16::MIN,
+        )?
+        .contains(&left_unspent)
     );
     let address_transaction_key =
         WalletAddressTransactionKey::new(fixture.address_a, BlockHeight::new(3), 1);
     assert!(
-        outcome
-            .store
-            .find_address_transaction(address_transaction_key)?
-            .is_some()
+        collect_address_transaction_history(&outcome.store, fixture.address_a, NonZeroU16::MIN)?
+            .iter()
+            .any(|transaction| transaction.key == address_transaction_key)
     );
     assert_eq!(
         outcome.store.ready_evidence().settled_tip,
@@ -2269,12 +2270,8 @@ impl WalletProjectionReplaySource for SettledPrefixChangedSource<'_> {
         self.canonical.ready_evidence()
     }
 
-    fn wallet_projection_scan(&self) -> Result<CanonicalReplayScan<'_>, CanonicalStoreError> {
-        self.canonical.scan_canonical_replay()
-    }
-
-    fn wallet_projection_slice_source(&self) -> Option<CanonicalReplaySliceSource<'_>> {
-        Some(self.canonical.canonical_replay_slice_source())
+    fn wallet_projection_slice_source(&self) -> CanonicalReplaySliceSource<'_> {
+        self.canonical.canonical_replay_slice_source()
     }
 
     fn wallet_projection_settled_prefix(
@@ -2307,12 +2304,8 @@ impl WalletProjectionReplaySource for TargetFenceChangedAtPublishSource<'_> {
         ready
     }
 
-    fn wallet_projection_scan(&self) -> Result<CanonicalReplayScan<'_>, CanonicalStoreError> {
-        self.canonical.scan_canonical_replay()
-    }
-
-    fn wallet_projection_slice_source(&self) -> Option<CanonicalReplaySliceSource<'_>> {
-        Some(self.canonical.canonical_replay_slice_source())
+    fn wallet_projection_slice_source(&self) -> CanonicalReplaySliceSource<'_> {
+        self.canonical.canonical_replay_slice_source()
     }
 
     fn wallet_projection_settled_prefix(

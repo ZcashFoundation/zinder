@@ -780,29 +780,20 @@ impl RocksDbWalletStore {
         if !crate::RocksDbWalletSecondary::primary_is_ready(&store_path, expected_network)? {
             return Err(RocksDbWalletError::StoreNotReady { path: store_path });
         }
-        require_exact_column_families(&store_path)?;
         let bounded_open = open_bounded_rocksdb(
             RocksDbOpenRole::ExistingPrimary { path: &store_path },
             resource_budget,
             wallet_column_family_descriptors,
         )
         .map_err(|source| RocksDbWalletError::rocksdb("ready open", source))?;
-        require_exact_column_families(&store_path)?;
+        require_exact_open_column_families(&bounded_open.db)?;
         let control = decode_only_control(&bounded_open)?;
-        if control.network != expected_network {
-            return Err(RocksDbWalletError::NetworkMismatch {
-                expected: expected_network,
-                observed: control.network,
-            });
-        }
-        let WalletProjectionBuildState::Ready(ready_evidence) = &control.build_state else {
-            return Err(RocksDbWalletError::StoreNotReady { path: store_path });
-        };
+        let ready_evidence = ready_evidence_from_control(&control, &store_path, expected_network)?;
         let block_hash_cache = BlockHashChunkCache::for_bounded_open(&bounded_open);
         Ok(RocksDbWalletFollowingStore {
             store: Self {
                 bounded_open,
-                ready_evidence: ready_evidence.clone(),
+                ready_evidence,
                 control,
                 block_hash_cache,
                 verified_undo_suffix_generation: None,
@@ -871,43 +862,6 @@ impl RocksDbWalletStore {
         };
         let spent_hash = self.require_block_hash(stored.spent_at.block_height)?;
         Ok(Some(stored.into_spent(spent_hash)))
-    }
-
-    /// Resolves one exact address-ordered unspent-output index key.
-    pub fn find_unspent_output_by_address_key(
-        &self,
-        key: WalletAddressUnspentOutputKey,
-    ) -> Result<Option<WalletUnspentOutput>, RocksDbWalletError> {
-        let family = column_family(
-            &self.bounded_open,
-            TRANSPARENT_UNSPENT_OUTPUT_BY_ADDRESS_COLUMN_FAMILY,
-        )?;
-        let Some(encoded_index) = self
-            .bounded_open
-            .db
-            .get_cf(&family, key.as_bytes())
-            .map_err(|source| RocksDbWalletError::rocksdb("address unspent index read", source))?
-        else {
-            return Ok(None);
-        };
-        if !encoded_index.is_empty() {
-            return Err(RocksDbWalletError::AdmissionChanged {
-                reason: "address unspent index values must be empty",
-            });
-        }
-        let output = self.find_unspent_output(key.outpoint())?.ok_or(
-            RocksDbWalletError::AdmissionChanged {
-                reason: "address unspent index references a missing primary output",
-            },
-        )?;
-        if output.address_script_hash != key.address_script_hash()
-            || output.created_at.block.height != key.creation_height()
-        {
-            return Err(RocksDbWalletError::AdmissionChanged {
-                reason: "address unspent index does not match its primary output",
-            });
-        }
-        Ok(Some(output))
     }
 
     /// Returns one bounded page of current outputs for an address.
@@ -1083,27 +1037,6 @@ impl RocksDbWalletStore {
             })?;
         }
         Ok(outputs)
-    }
-
-    /// Returns one exact address-transaction row.
-    pub fn find_address_transaction(
-        &self,
-        key: WalletAddressTransactionKey,
-    ) -> Result<Option<WalletAddressTransaction>, RocksDbWalletError> {
-        let Some(transaction_id) = self.read_optional(
-            TRANSPARENT_ADDRESS_TRANSACTION_COLUMN_FAMILY,
-            key.as_bytes(),
-            |encoded| WalletAddressTransaction::decode_stored_value(key, encoded),
-        )?
-        else {
-            return Ok(None);
-        };
-        let block_hash = self.require_block_hash(key.block_height())?;
-        Ok(Some(WalletAddressTransaction::new(
-            key,
-            transaction_id,
-            block_hash,
-        )))
     }
 
     /// Returns one bounded page of transaction history for an address.
@@ -1986,16 +1919,48 @@ pub(crate) fn required_column_family_names() -> Vec<String> {
         .collect()
 }
 
+/// Requires the closed store at `path` to hold exactly the wallet column families.
 pub(crate) fn require_exact_column_families(path: &Path) -> Result<(), RocksDbWalletError> {
-    let mut expected = required_column_family_names();
-    let mut observed = rust_rocksdb::DB::list_cf(&Options::default(), path)
+    let observed = rust_rocksdb::DB::list_cf(&Options::default(), path)
         .map_err(|source| RocksDbWalletError::rocksdb("column-family admission", source))?;
+    require_exact_column_family_names(observed)
+}
+
+/// Requires an open store to hold exactly the wallet column families.
+pub(crate) fn require_exact_open_column_families(
+    db: &rust_rocksdb::DB,
+) -> Result<(), RocksDbWalletError> {
+    require_exact_column_family_names(db.cf_names())
+}
+
+fn require_exact_column_family_names(mut observed: Vec<String>) -> Result<(), RocksDbWalletError> {
+    let mut expected = required_column_family_names();
     expected.sort_unstable();
     observed.sort_unstable();
     if expected != observed {
         return Err(RocksDbWalletError::ColumnFamilyContractMismatch { expected, observed });
     }
     Ok(())
+}
+
+/// Returns the READY evidence of a control record for `expected_network`.
+pub(crate) fn ready_evidence_from_control(
+    control: &WalletStoreControlRecord,
+    store_path: &Path,
+    expected_network: Network,
+) -> Result<WalletProjectionReadyEvidence, RocksDbWalletError> {
+    if control.network != expected_network {
+        return Err(RocksDbWalletError::NetworkMismatch {
+            expected: expected_network,
+            observed: control.network,
+        });
+    }
+    let WalletProjectionBuildState::Ready(ready_evidence) = &control.build_state else {
+        return Err(RocksDbWalletError::StoreNotReady {
+            path: store_path.to_path_buf(),
+        });
+    };
+    Ok(ready_evidence.clone())
 }
 
 fn require_building_control(
@@ -2874,18 +2839,6 @@ impl AddressTransactionTotals {
         }
     }
 
-    /// Adds the totals of a disjoint key range.
-    fn combine(&mut self, other: &Self) -> Result<(), RocksDbWalletError> {
-        let row_count = self.row_count.checked_add(other.row_count).ok_or(
-            RocksDbWalletError::AdmissionChanged {
-                reason: "address transaction row count overflow",
-            },
-        )?;
-        self.digest.combine(&other.digest)?;
-        self.row_count = row_count;
-        Ok(())
-    }
-
     /// Checks the row count against READY evidence and returns the digest.
     fn finish(
         self,
@@ -2900,23 +2853,77 @@ impl AddressTransactionTotals {
     }
 }
 
-/// Reads the address-transaction family back in `ranges` hash-prefix key
-/// ranges, each on its own thread, and combines their partial accumulators.
+/// Partial totals of one hash-prefix key range that combine with the totals
+/// of a disjoint range.
+trait HashPrefixRangeTotals: Send + Sized {
+    /// Totals of a range with no rows.
+    fn empty() -> Self;
+
+    /// Adds the totals of a disjoint key range.
+    fn combine(&mut self, other: &Self) -> Result<(), RocksDbWalletError>;
+}
+
+impl HashPrefixRangeTotals for AddressTransactionTotals {
+    fn empty() -> Self {
+        Self::new()
+    }
+
+    fn combine(&mut self, other: &Self) -> Result<(), RocksDbWalletError> {
+        let row_count = self.row_count.checked_add(other.row_count).ok_or(
+            RocksDbWalletError::AdmissionChanged {
+                reason: "address transaction row count overflow",
+            },
+        )?;
+        self.digest.combine(&other.digest)?;
+        self.row_count = row_count;
+        Ok(())
+    }
+}
+
+impl HashPrefixRangeTotals for PrimaryOutputTotals {
+    fn empty() -> Self {
+        Self::new()
+    }
+
+    fn combine(&mut self, other: &Self) -> Result<(), RocksDbWalletError> {
+        let overflow = |reason| RocksDbWalletError::AdmissionChanged { reason };
+        let unspent_count = self
+            .unspent_count
+            .checked_add(other.unspent_count)
+            .ok_or_else(|| overflow("unspent row count overflow"))?;
+        let spent_count = self
+            .spent_count
+            .checked_add(other.spent_count)
+            .ok_or_else(|| overflow("spent row count overflow"))?;
+        let total_value_zat = self
+            .total_value_zat
+            .checked_add(other.total_value_zat)
+            .ok_or_else(|| overflow("unspent value total overflow"))?;
+        self.digest.combine(&other.digest)?;
+        self.commitment.combine(&other.commitment)?;
+        self.unspent_count = unspent_count;
+        self.spent_count = spent_count;
+        self.total_value_zat = total_value_zat;
+        Ok(())
+    }
+}
+
+/// Scans `ranges` hash-prefix key ranges, the first on the calling thread and
+/// each other one on its own thread, and combines their totals.
 ///
-/// Once one range fails, or a range thread cannot start, the others stop at
-/// their next row, and the first failure is returned.
-fn read_back_address_transaction_rows_with_undo(
-    bounded_open: &BoundedRocksDbOpen,
-    expected_count: u64,
+/// `scan` returns `None` when it saw the stop flag. Once one range fails, or a
+/// range thread cannot start, the others stop at their next row, and the
+/// first failure is returned. A stopped range without a failing one returns
+/// `stopped_reason`.
+fn fold_hash_prefix_ranges<Totals: HashPrefixRangeTotals>(
     ranges: NonZeroU32,
-    context: PrimaryValidationContext<'_>,
-    expected_undo: &SharedExpectedReorgUndoSuffix,
-) -> Result<WalletProjectionDigestBuilder, RocksDbWalletError> {
+    scan: impl Fn(&HashPrefixKeyRange, &AtomicBool) -> Result<Option<Totals>, RocksDbWalletError> + Sync,
+    stopped_reason: &'static str,
+) -> Result<Totals, RocksDbWalletError> {
     let ranges = hash_prefix_key_ranges(ranges);
     let stop = AtomicBool::new(false);
     let scan = |keys: &HashPrefixKeyRange| {
-        let scanned =
-            scan_address_transaction_range(bounded_open, keys, context, expected_undo, &stop);
+        let scanned = scan(keys, &stop);
         if scanned.is_err() {
             stop.store(true, Ordering::Relaxed);
         }
@@ -2940,7 +2947,7 @@ fn read_back_address_transaction_rows_with_undo(
             scanned.push(
                 ranges
                     .first()
-                    .map_or_else(|| Ok(Some(AddressTransactionTotals::new())), scan),
+                    .map_or_else(|| Ok(Some(Totals::empty())), scan),
             );
         }
         for worker in workers {
@@ -2948,7 +2955,7 @@ fn read_back_address_transaction_rows_with_undo(
         }
         start_failure.map_or(Ok(scanned), Err)
     })?;
-    let mut totals = AddressTransactionTotals::new();
+    let mut totals = Totals::empty();
     let mut stopped = false;
     for range_totals in scanned {
         match range_totals? {
@@ -2958,10 +2965,29 @@ fn read_back_address_transaction_rows_with_undo(
     }
     if stopped {
         return Err(RocksDbWalletError::AdmissionChanged {
-            reason: "an address transaction scan range stopped without a failing range",
+            reason: stopped_reason,
         });
     }
-    totals.finish(expected_count)
+    Ok(totals)
+}
+
+/// Reads the address-transaction family back in `ranges` hash-prefix key
+/// ranges, each on its own thread, and combines their partial accumulators.
+fn read_back_address_transaction_rows_with_undo(
+    bounded_open: &BoundedRocksDbOpen,
+    expected_count: u64,
+    ranges: NonZeroU32,
+    context: PrimaryValidationContext<'_>,
+    expected_undo: &SharedExpectedReorgUndoSuffix,
+) -> Result<WalletProjectionDigestBuilder, RocksDbWalletError> {
+    fold_hash_prefix_ranges(
+        ranges,
+        |keys, stop| {
+            scan_address_transaction_range(bounded_open, keys, context, expected_undo, stop)
+        },
+        "an address transaction scan range stopped without a failing range",
+    )?
+    .finish(expected_count)
 }
 
 /// Scans the address-transaction family over one key range, or returns `None`
@@ -3090,29 +3116,6 @@ impl PrimaryOutputTotals {
         }
     }
 
-    /// Adds the totals of a disjoint key range.
-    fn combine(&mut self, other: &Self) -> Result<(), RocksDbWalletError> {
-        let overflow = |reason| RocksDbWalletError::AdmissionChanged { reason };
-        let unspent_count = self
-            .unspent_count
-            .checked_add(other.unspent_count)
-            .ok_or_else(|| overflow("unspent row count overflow"))?;
-        let spent_count = self
-            .spent_count
-            .checked_add(other.spent_count)
-            .ok_or_else(|| overflow("spent row count overflow"))?;
-        let total_value_zat = self
-            .total_value_zat
-            .checked_add(other.total_value_zat)
-            .ok_or_else(|| overflow("unspent value total overflow"))?;
-        self.digest.combine(&other.digest)?;
-        self.commitment.combine(&other.commitment)?;
-        self.unspent_count = unspent_count;
-        self.spent_count = spent_count;
-        self.total_value_zat = total_value_zat;
-        Ok(())
-    }
-
     /// Checks the row counts against the READY evidence and returns the
     /// digest and the UTXO set summary.
     fn finish(
@@ -3226,8 +3229,6 @@ fn address_transaction_scan_range_count(
 ///
 /// Both families share the outpoint key, so each range sees every row of an
 /// outpoint and runs the same per-row checks as one scan of the whole store.
-/// Once one range fails, or a range thread cannot start, the others stop at
-/// their next row, and the first failure is returned.
 fn read_back_primary_output_rows(
     bounded_open: &BoundedRocksDbOpen,
     network: Network,
@@ -3235,60 +3236,19 @@ fn read_back_primary_output_rows(
     counts: &zinder_wallet_projection::WalletProjectionFamilyRowCounts,
     plan: ReadbackPrimaryPlan<'_>,
 ) -> Result<(WalletProjectionDigestBuilder, WalletUtxoSetSummary), RocksDbWalletError> {
-    let ranges = hash_prefix_key_ranges(plan.ranges);
-    let stop = AtomicBool::new(false);
-    let scan = |keys: &HashPrefixKeyRange| {
-        let range = PrimaryScanRange {
-            keys,
-            stop: Some(&stop),
-            context: plan.context,
-        };
-        let scanned = scan_primary_output_range(bounded_open, network, range, None, expected_undo);
-        if scanned.is_err() {
-            stop.store(true, Ordering::Relaxed);
-        }
-        scanned
-    };
-    let scanned = std::thread::scope(|scope| {
-        let mut workers = Vec::with_capacity(ranges.len());
-        let mut start_failure = None;
-        for keys in ranges.iter().skip(1) {
-            match spawn_validation_scan(scope, move || scan(keys)) {
-                Ok(worker) => workers.push(worker),
-                Err(error) => {
-                    stop.store(true, Ordering::Relaxed);
-                    start_failure = Some(error);
-                    break;
-                }
-            }
-        }
-        let mut scanned = Vec::with_capacity(ranges.len());
-        if start_failure.is_none() {
-            scanned.push(
-                ranges
-                    .first()
-                    .map_or_else(|| Ok(Some(PrimaryOutputTotals::new())), scan),
-            );
-        }
-        for worker in workers {
-            scanned.push(join_validation_scan(worker));
-        }
-        start_failure.map_or(Ok(scanned), Err)
-    })?;
-    let mut totals = PrimaryOutputTotals::new();
-    let mut stopped = false;
-    for range_totals in scanned {
-        match range_totals? {
-            Some(range_totals) => totals.combine(&range_totals)?,
-            None => stopped = true,
-        }
-    }
-    if stopped {
-        return Err(RocksDbWalletError::AdmissionChanged {
-            reason: "a primary output scan range stopped without a failing range",
-        });
-    }
-    totals.finish(counts)
+    fold_hash_prefix_ranges(
+        plan.ranges,
+        |keys, stop| {
+            let range = PrimaryScanRange {
+                keys,
+                stop: Some(stop),
+                context: plan.context,
+            };
+            scan_primary_output_range(bounded_open, network, range, None, expected_undo)
+        },
+        "a primary output scan range stopped without a failing range",
+    )?
+    .finish(counts)
 }
 
 /// One key range of a primary output scan and the flag that stops it early.

@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use rust_rocksdb::{DB, ErrorKind, Options};
+use rust_rocksdb::ErrorKind;
 use zinder_core::{
     BlockHeight, BlockHeightRange, Network, TransparentAddressScriptHash, TransparentOutPoint,
 };
@@ -17,14 +17,14 @@ use zinder_store::{
 use zinder_wallet_projection::{
     WalletAddressTransactionHistoryPage, WalletAddressTransactionKey,
     WalletAddressUnspentOutputKey, WalletAddressUnspentOutputsPage, WalletCanonicalSourceIdentity,
-    WalletProjectionBuildState, WalletProjectionReadyEvidence, WalletSpentOutput,
-    WalletUnspentOutput,
+    WalletProjectionReadyEvidence, WalletSpentOutput, WalletUnspentOutput,
 };
 
 use crate::{
     RocksDbWalletError, RocksDbWalletStore,
     store::{
-        WALLET_DATA_COLUMN_FAMILIES, decode_only_control, required_column_family_names,
+        WALLET_DATA_COLUMN_FAMILIES, decode_only_control, ready_evidence_from_control,
+        require_exact_column_families, require_exact_open_column_families,
         wallet_column_family_descriptors,
     },
 };
@@ -115,7 +115,7 @@ impl RocksDbWalletSecondary {
                 reason: "secondary metadata path must differ from the wallet primary path",
             });
         }
-        require_exact_primary_column_family_metadata(&primary_path)?;
+        require_exact_column_families(&primary_path)?;
         let bounded_open = open_bounded_rocksdb(
             RocksDbOpenRole::Secondary {
                 primary_path: &primary_path,
@@ -131,7 +131,7 @@ impl RocksDbWalletSecondary {
             .map_err(|source| {
                 RocksDbWalletError::rocksdb("initial wallet secondary catch-up", source)
             })?;
-        require_exact_secondary_column_families(&bounded_open.db)?;
+        require_exact_open_column_families(&bounded_open.db)?;
         let control = decode_only_control(&bounded_open)?;
         let ready_evidence =
             ready_evidence_from_control(&control, &primary_path, expected_network)?;
@@ -160,7 +160,7 @@ impl RocksDbWalletSecondary {
             .db
             .try_catch_up_with_primary()
             .map_err(|source| RocksDbWalletError::rocksdb("wallet secondary catch-up", source))?;
-        require_exact_secondary_column_families(&self.store.bounded_open.db)?;
+        require_exact_open_column_families(&self.store.bounded_open.db)?;
         let control = decode_only_control(&self.store.bounded_open)?;
         let ready_evidence =
             ready_evidence_from_control(&control, &self.primary_path, self.expected_network)?;
@@ -352,7 +352,7 @@ fn primary_current_exists(path: &Path) -> Result<bool, RocksDbWalletError> {
 
 fn probe_published_primary(path: &Path, network: Network) -> Result<bool, RocksDbWalletError> {
     let probe = || {
-        require_exact_primary_column_family_metadata(path)?;
+        require_exact_column_families(path)?;
         let opened = open_bounded_rocksdb(
             RocksDbOpenRole::ReadOnlyProbe { path },
             RocksDbResourceBudget::read_only_probe_defaults(),
@@ -376,46 +376,6 @@ fn probe_published_primary(path: &Path, network: Network) -> Result<bool, RocksD
         Err(RocksDbWalletError::StoreNotReady { .. }) => Ok(false),
         Err(error) => Err(error),
     }
-}
-
-fn ready_evidence_from_control(
-    control: &zinder_wallet_projection::WalletStoreControlRecord,
-    primary_path: &Path,
-    expected_network: Network,
-) -> Result<WalletProjectionReadyEvidence, RocksDbWalletError> {
-    if control.network != expected_network {
-        return Err(RocksDbWalletError::NetworkMismatch {
-            expected: expected_network,
-            observed: control.network,
-        });
-    }
-    let WalletProjectionBuildState::Ready(ready_evidence) = &control.build_state else {
-        return Err(RocksDbWalletError::StoreNotReady {
-            path: primary_path.to_path_buf(),
-        });
-    };
-    Ok(ready_evidence.clone())
-}
-
-fn require_exact_primary_column_family_metadata(path: &Path) -> Result<(), RocksDbWalletError> {
-    let observed = DB::list_cf(&Options::default(), path).map_err(|source| {
-        RocksDbWalletError::rocksdb("wallet primary column-family metadata", source)
-    })?;
-    require_exact_column_family_names(observed)
-}
-
-fn require_exact_secondary_column_families(db: &DB) -> Result<(), RocksDbWalletError> {
-    require_exact_column_family_names(db.cf_names())
-}
-
-fn require_exact_column_family_names(mut observed: Vec<String>) -> Result<(), RocksDbWalletError> {
-    let mut expected = required_column_family_names();
-    expected.sort_unstable();
-    observed.sort_unstable();
-    if expected != observed {
-        return Err(RocksDbWalletError::ColumnFamilyContractMismatch { expected, observed });
-    }
-    Ok(())
 }
 
 #[cfg(test)]
