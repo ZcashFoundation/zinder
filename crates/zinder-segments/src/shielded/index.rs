@@ -309,6 +309,7 @@ impl ShieldedRangePlan {
 pub struct SettledShieldedSegmentIndex {
     identity: ShieldedSegmentIdentity,
     integrity: IndexPageIntegrity,
+    latch_failed_rows: bool,
     slab_offset: u64,
     slab_len: u32,
     index_offset: u64,
@@ -377,6 +378,7 @@ impl SettledShieldedSegmentIndex {
         Ok(Self {
             identity: *expected,
             integrity,
+            latch_failed_rows: true,
             slab_offset: header.slab_offset,
             slab_len,
             index_offset: header.index_offset,
@@ -384,6 +386,11 @@ impl SettledShieldedSegmentIndex {
             rows,
             index_page_digests,
         })
+    }
+
+    pub(super) fn for_http_downloads(mut self) -> Self {
+        self.latch_failed_rows = false;
+        self
     }
 
     /// Returns the lazy index-page integrity mode configured for this index.
@@ -1155,7 +1162,7 @@ impl SettledShieldedSegmentIndex {
                 )
             })?;
             let verdict = self.verify_frame(idx, frame, verified_index);
-            if verdict.is_err() {
+            if verdict.is_err() && self.latch_failed_rows {
                 self.rows[idx].mark_invalid();
             }
             verdict?;

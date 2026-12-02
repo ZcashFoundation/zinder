@@ -31,6 +31,10 @@ use zinder_segments::{
             ROW_INDEX_ENTRY_LEN as SHIELDED_ROW_INDEX_ENTRY_LEN, ShieldedSegmentHeaderFields,
             encode_frame_prefix,
         },
+        http_range::{
+            PinnedShieldedSegment, ShieldedHttpPayload, ShieldedHttpRangeError,
+            ShieldedHttpSegment, plan_http_range,
+        },
         wire_projection::encode_default_shielded_block_with_options,
     },
     supplement::{
@@ -1380,5 +1384,227 @@ fn splice_chunk_rows_ordered_rejects_mismatched_range_and_payloads() -> Result<(
             Err(SettledSupplementSegmentError::InvalidFormat(_))
         ));
     }
+    Ok(())
+}
+
+fn pinned_shielded(
+    fixture: &BuiltSegmentFixture,
+    identity: ShieldedSegmentIdentity,
+) -> PinnedShieldedSegment {
+    PinnedShieldedSegment {
+        content_sha256: Sha256::digest(&fixture.bytes).into(),
+        byte_len: fixture.bytes.len() as u64,
+        identity,
+    }
+}
+
+fn admit_http_index(
+    segment: &ShieldedHttpSegment,
+    fixture: &BuiltSegmentFixture,
+) -> Result<ShieldedHttpPayload> {
+    let request = segment.index_request();
+    let header = slice_byte_range(&fixture.bytes, request.header.bytes())?;
+    let tail = slice_byte_range(&fixture.bytes, request.index_and_trailer.bytes())?;
+    Ok(segment.verify_index(header, tail.to_vec())?)
+}
+
+#[test]
+fn http_ranges_across_segments_preserve_default_get_block_range_bytes() -> Result<()> {
+    let blocks = (1..=4_800)
+        .map(make_shielded_and_transparent_block)
+        .collect::<Result<Vec<_>>>()?;
+    let (left, left_id) = build_shielded_segment(Network::ZcashMainnet, &blocks[..2_400])?;
+    let (right, right_id) = build_shielded_segment(Network::ZcashMainnet, &blocks[2_400..])?;
+    let pins = [
+        pinned_shielded(&right, right_id),
+        pinned_shielded(&left, left_id),
+    ];
+    let target = BlockHeightRange::inclusive(BlockHeight::new(73), BlockHeight::new(4_747));
+    let plans = plan_http_range(
+        "https://SEGMENTS.example.org/pool/",
+        "schema v2/mainnet",
+        &pins,
+        target,
+    )?;
+    assert_eq!(plans.len(), 2);
+    assert_eq!(plans[0].heights().start, target.start);
+    assert_eq!(plans[1].heights().end, target.end);
+
+    let mut expected = blocks[72..4_747].iter();
+    for (segment, fixture) in plans.iter().zip([left, right]) {
+        let digest = hex::encode(Sha256::digest(&fixture.bytes));
+        assert_eq!(
+            segment.url(),
+            format!(
+                "https://segments.example.org/pool/schema%20v2/mainnet/{}/{digest}.zseg",
+                &digest[..2]
+            )
+        );
+        let request = segment.index_request();
+        assert_eq!(request.header.range_header(), "bytes=0-127");
+        assert_eq!(request.index_sha256, fixture.index_sha256);
+        let tail = request.index_and_trailer.bytes();
+        assert_eq!(tail.len, 2_400 * SHIELDED_ROW_INDEX_ENTRY_LEN + 32);
+        assert_eq!(
+            request.index_and_trailer.range_header(),
+            format!("bytes={}-{}", tail.offset, fixture.bytes.len() - 1)
+        );
+
+        let payload = admit_http_index(segment, &fixture)?;
+        let slabs = payload.slabs_from(0)?;
+        assert!(slabs.len() > 1);
+        for (ordinal, slab) in slabs.iter().enumerate() {
+            let bytes = slab.range.bytes();
+            let end = bytes.end().context("slab end")?;
+            assert!(end <= tail.offset);
+            assert_eq!(
+                slab.range.range_header(),
+                format!("bytes={}-{}", bytes.offset, end - 1)
+            );
+            let decoded =
+                payload.verify_slab(ordinal, slice_byte_range(&fixture.bytes, bytes)?.to_vec())?;
+            assert_eq!(decoded.len(), slab.proofs.len());
+            for (encoded, proof) in decoded.into_iter().zip(&slab.proofs) {
+                let block = expected.next().context("unexpected block")?;
+                let wire = encode_default_shielded_block_with_options(block, false)?.payload;
+                assert_eq!(proof.height, block.height());
+                assert_eq!(proof.sha256, <[u8; 32]>::from(Sha256::digest(&wire)));
+                assert_eq!(slice_byte_range(&fixture.bytes, proof.payload)?, wire);
+                assert_eq!(encoded.payload().as_ref(), wire);
+            }
+        }
+    }
+    assert!(expected.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn http_ranges_resume_after_truncation_or_corruption() -> Result<()> {
+    let blocks = (1..=3_000)
+        .map(make_shielded_and_transparent_block)
+        .collect::<Result<Vec<_>>>()?;
+    let (fixture, identity) = build_shielded_segment(Network::ZcashMainnet, &blocks)?;
+    let target = BlockHeightRange::inclusive(identity.start_height, identity.end_block.height);
+    let plans = plan_http_range(
+        "https://segments.example.org",
+        "",
+        &[pinned_shielded(&fixture, identity)],
+        target,
+    )?;
+    let segment = plans.first().context("missing segment")?;
+    let admitted = admit_http_index(segment, &fixture)?;
+    let slabs = admitted.slabs_from(0)?;
+    assert!(slabs.len() > 1);
+    let read = |ordinal: usize| -> Result<Vec<u8>> {
+        Ok(slice_byte_range(&fixture.bytes, slabs[ordinal].range.bytes())?.to_vec())
+    };
+    let first = admitted.verify_slab(0, read(0)?)?;
+    assert_eq!(first.len(), slabs[0].proofs.len());
+    let saved_next = 1;
+
+    let resumed = admit_http_index(segment, &fixture)?;
+    assert_eq!(resumed.slabs_from(saved_next)?, &slabs[saved_next..]);
+    let mut corrupt = read(saved_next)?;
+    corrupt[5] ^= 1;
+    assert!(matches!(
+        resumed.verify_slab(saved_next, corrupt),
+        Err(ShieldedHttpRangeError::Segment(
+            SettledShieldedSegmentError::PayloadIntegrity(_)
+        ))
+    ));
+    let mut truncated = read(saved_next)?;
+    truncated.pop();
+    assert!(resumed.verify_slab(saved_next, truncated).is_err());
+    let mut mismatched = read(saved_next)?;
+    let foreign = read(0)?;
+    let mismatch_len = mismatched.len().min(foreign.len());
+    mismatched[..mismatch_len].copy_from_slice(&foreign[..mismatch_len]);
+    assert!(resumed.verify_slab(saved_next, mismatched).is_err());
+    for (ordinal, slab) in slabs.iter().enumerate().skip(saved_next) {
+        assert_eq!(
+            resumed.verify_slab(ordinal, read(ordinal)?)?.len(),
+            slab.proofs.len()
+        );
+    }
+    assert_eq!(resumed.slabs_from(slabs.len())?, []);
+    assert!(resumed.verify_slab(slabs.len(), Vec::new()).is_err());
+    Ok(())
+}
+
+#[test]
+fn http_ranges_reject_invalid_index_coverage_and_location() -> Result<()> {
+    let blocks = (1..=4)
+        .map(make_shielded_and_transparent_block)
+        .collect::<Result<Vec<_>>>()?;
+    let (fixture, identity) = build_shielded_segment(Network::ZcashMainnet, &blocks[..2])?;
+    let (next_fixture, next_identity) =
+        build_shielded_segment(Network::ZcashMainnet, &blocks[2..])?;
+    let pin = pinned_shielded(&fixture, identity);
+    let next = pinned_shielded(&next_fixture, next_identity);
+    let target = BlockHeightRange::inclusive(identity.start_height, identity.end_block.height);
+    let base = "https://segments.example.org";
+    let plans = plan_http_range(base, "", &[pin], target)?;
+    let segment = &plans[0];
+    let request = segment.index_request();
+    let tail = slice_byte_range(&fixture.bytes, request.index_and_trailer.bytes())?;
+    let mut corrupt = tail.to_vec();
+    corrupt[31] ^= 1;
+    assert!(
+        segment
+            .verify_index(&fixture.header_bytes, corrupt)
+            .is_err()
+    );
+    assert!(
+        segment
+            .verify_index(&fixture.header_bytes, tail[..tail.len() - 1].to_vec())
+            .is_err()
+    );
+    assert!(
+        segment
+            .verify_index(&fixture.header_bytes[..127], tail.to_vec())
+            .is_err()
+    );
+    let mut corrupt_header = fixture.header_bytes;
+    corrupt_header[32] ^= 1;
+    assert!(
+        segment
+            .verify_index(&corrupt_header, tail.to_vec())
+            .is_err()
+    );
+
+    let too_short = PinnedShieldedSegment {
+        byte_len: 128,
+        ..pin
+    };
+    assert!(plan_http_range(base, "", &[too_short], target).is_err());
+    assert!(plan_http_range(base, "", &[pin, pin], target).is_err());
+    let both = BlockHeightRange::inclusive(target.start, next_identity.end_block.height);
+    assert!(plan_http_range(base, "", &[next], both).is_err());
+
+    let wrong_end = ShieldedSegmentIdentity {
+        end_block: BlockId::new(identity.end_block.height, det_block_hash(99)),
+        ..identity
+    };
+    let mismatched = PinnedShieldedSegment {
+        identity: wrong_end,
+        ..pin
+    };
+    let plans = plan_http_range(base, "", &[mismatched, next], both)?;
+    assert!(admit_http_index(&plans[1], &next_fixture).is_err());
+
+    for location in [
+        "http://segments.example.org",
+        "https://",
+        "https://a@b",
+        "https://a/path?query",
+        "https://a/../b",
+        "https://a:0",
+    ] {
+        assert!(matches!(
+            plan_http_range(location, "", &[pin], target),
+            Err(ShieldedHttpRangeError::InvalidLocation)
+        ));
+    }
+    assert!(plan_http_range(base, "a/../b", &[pin], target).is_err());
     Ok(())
 }
