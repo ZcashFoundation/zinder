@@ -1,0 +1,1 @@
+FROM --platform=linux/amd64 ghcr.io/zcashfoundation/zinder@sha256:707bcadedeadff537eb857ac563b737b222b495e95ac6e453460d95bc847ba67
