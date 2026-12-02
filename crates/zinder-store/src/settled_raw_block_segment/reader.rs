@@ -1,25 +1,26 @@
 //! Admission, host `fs-verity` wrapping, and fail-closed block/transaction reader for `ZSBLKB01`.
 
-use std::{fs::File, io, ops::Deref, path::Path};
+use std::{fs::File, ops::Deref, path::Path};
 
 use sha2::{Digest, Sha256};
 use zinder_core::{BlockHash, BlockHeight, SerializedBytesDigest};
-use zinder_segments::{
-    IndexPageIntegrity,
-    raw_block::{
-        format::{DecodedRowIndexEntry, STAGING_CHUNK},
-        index::{decode_wire_hash, slice_and_verify_tx, verify_index_digest},
-    },
+use zinder_segments::raw_block::{
+    format::{DecodedRowIndexEntry, STAGING_CHUNK},
+    index::{decode_wire_hash, slice_and_verify_tx, verify_index_digest},
 };
 
 use crate::{
+    canonical_store::settled_segments::file_container::{
+        AdmittedSegmentContainer, SegmentContainerOpenFlags, index_page_integrity,
+        open_and_admit_file, open_and_admit_path, open_and_admit_source, read_range_or_latch,
+        verify_opened_full_payload, verify_whole_segment_sha256,
+    },
     positional_source::{ByteRange, PositionalByteSource, ScanDropBehind, SegmentSource},
-    segment_verity,
 };
 
 use super::{
     RAW_HEADER_LEN, RAW_ROW_INDEX_ENTRY_LEN, RAW_TRAILER_LEN, RAW_TX_SLICE_ENTRY_LEN,
-    RawBlockReadPlan, RawBlockRowIndexSlice, RawBlockSegmentHeader, RawBlockSegmentIdentity,
+    RawBlockReadPlan, RawBlockRowIndexSlice, RawBlockSegmentContainer, RawBlockSegmentIdentity,
     RawBlockTxDigestsPlan, RawBlockTxTableSlice, RawTransactionReadPlan,
     SettledRawBlockSegmentError, VerifiedRawBlockRowIndexSlice, VerifiedRawBlockTxTableSlice,
 };
@@ -66,17 +67,12 @@ impl SettledRawBlockSegmentIndex {
         total_len: u64,
         kernel_verified: bool,
     ) -> Result<Self, SettledRawBlockSegmentError> {
-        let integrity = if kernel_verified {
-            IndexPageIntegrity::ExternallyAuthenticated
-        } else {
-            IndexPageIntegrity::PortablePageDigests
-        };
         let inner = zinder_segments::SettledRawBlockSegmentIndex::decode_index_with_integrity(
             header_bytes,
             index_and_trailer,
             &expected.as_portable(),
             total_len,
-            integrity,
+            index_page_integrity(kernel_verified),
         )?;
         Ok(Self {
             inner,
@@ -283,8 +279,12 @@ impl SettledRawBlockSegmentReader<File> {
         expected: &RawBlockSegmentIdentity,
         options: SettledRawBlockSegmentOpenOptions,
     ) -> Result<Self, SettledRawBlockSegmentError> {
-        let file = segment_verity::open_regular_file(path, "raw block segment")?;
-        Self::open_file(file, expected, options)
+        let admitted = open_and_admit_path::<RawBlockSegmentContainer>(
+            path,
+            expected,
+            container_open_flags(options),
+        )?;
+        Self::from_admitted(admitted, expected, options)
     }
 
     /// Authenticates an already-opened regular `ZSBLKB01` segment file against `expected`.
@@ -307,29 +307,13 @@ impl SettledRawBlockSegmentReader<File> {
         options: SettledRawBlockSegmentOpenOptions,
         constrained: bool,
     ) -> Result<Self, SettledRawBlockSegmentError> {
-        let metadata = file.metadata()?;
-        if !metadata.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "expected a regular settled raw block segment file",
-            )
-            .into());
-        }
-        let measured_verity = segment_verity::measure(&file)?;
-        let kernel_verified = segment_verity::check_pinned_verity(
-            expected.fs_verity_sha256,
-            measured_verity,
-            "raw block segment",
-        )?;
-        if options.require_fs_verity && !kernel_verified {
-            return Err(SettledRawBlockSegmentError::FsVerityRequired);
-        }
-        Self::admit_with_verity(
-            SegmentSource::file(file, "block_blob", constrained),
+        let admitted = open_and_admit_file::<RawBlockSegmentContainer>(
+            file,
             expected,
-            options,
-            kernel_verified,
-        )
+            container_open_flags(options),
+            constrained,
+        )?;
+        Self::from_admitted(admitted, expected, options)
     }
 }
 
@@ -347,36 +331,30 @@ impl<S: PositionalByteSource> SettledRawBlockSegmentReader<S> {
         expected: &RawBlockSegmentIdentity,
         options: SettledRawBlockSegmentOpenOptions,
     ) -> Result<Self, SettledRawBlockSegmentError> {
-        if options.require_fs_verity {
-            return Err(SettledRawBlockSegmentError::FsVerityRequired);
-        }
-        Self::admit_with_verity(SegmentSource::unmeasured(source), expected, options, false)
+        let admitted = open_and_admit_source::<RawBlockSegmentContainer, S>(
+            source,
+            expected,
+            container_open_flags(options),
+        )?;
+        Self::from_admitted(admitted, expected, options)
     }
 
     pub(crate) fn index_heap_bytes(&self) -> usize {
         self.index.heap_metadata_bytes()
     }
 
-    fn admit_with_verity(
-        source: SegmentSource<S>,
+    fn from_admitted(
+        admitted: AdmittedSegmentContainer<S>,
         expected: &RawBlockSegmentIdentity,
         options: SettledRawBlockSegmentOpenOptions,
-        kernel_verified: bool,
     ) -> Result<Self, SettledRawBlockSegmentError> {
-        let total_len = source.total_len()?;
-        let mut header_bytes = [0_u8; RAW_HEADER_LEN];
-        source.read_exact_at(0, &mut header_bytes)?;
-        let header = RawBlockSegmentHeader::decode(&header_bytes, expected, total_len)?;
-        let trailer_range = header.trailer_range()?;
-        let mut trailer_bytes = [0_u8; RAW_TRAILER_LEN];
-        source.read_exact_at(trailer_range.offset, &mut trailer_bytes)?;
-        if trailer_bytes != expected.sha256 {
-            return Err(SettledRawBlockSegmentError::PayloadIntegrity(
-                "raw block segment trailer SHA-256 mismatch".to_owned(),
-            ));
-        }
-        let index_range = header.index_and_trailer_range()?;
-        let index_and_trailer = source.read_vec_at(index_range.offset, index_range.len)?;
+        let AdmittedSegmentContainer {
+            source,
+            header_bytes,
+            index_and_trailer,
+            total_len,
+            kernel_verified,
+        } = admitted;
         let index = SettledRawBlockSegmentIndex::decode_index(
             &header_bytes,
             &index_and_trailer,
@@ -399,15 +377,10 @@ impl<S: PositionalByteSource> SettledRawBlockSegmentReader<S> {
     /// Returns [`SettledRawBlockSegmentError`] on I/O failure or any frame/index
     /// digest mismatch, latching sticky `VALIDATION_INVALID` on affected rows.
     pub fn verify_full_payload(&self) -> Result<(), SettledRawBlockSegmentError> {
-        let total_len = self.source.total_len()?;
-        let mut header_bytes = [0_u8; RAW_HEADER_LEN];
-        self.source.read_exact_at(0, &mut header_bytes)?;
-        let expected_id = self.index.identity();
-        let header = RawBlockSegmentHeader::decode(&header_bytes, &expected_id, total_len)?;
-        let index_range = header.index_and_trailer_range()?;
-        let index_and_trailer = self
-            .source
-            .read_vec_at(index_range.offset, index_range.len)?;
+        let (header_bytes, index_and_trailer) = verify_opened_full_payload::<
+            RawBlockSegmentContainer,
+            S,
+        >(&self.source, &self.index.identity())?;
         self.verify_full_payload_with_raw(&header_bytes, &index_and_trailer)
     }
 
@@ -453,13 +426,12 @@ impl<S: PositionalByteSource> SettledRawBlockSegmentReader<S> {
         )?;
         whole_digest.update(raw_tx_table);
         whole_digest.update(raw_row_index);
-        let computed: [u8; 32] = whole_digest.finalize().into();
-        if computed != trailer || computed != expected_id.sha256 {
-            return Err(SettledRawBlockSegmentError::PayloadIntegrity(
-                "portable raw block segment length or SHA-256 mismatch".to_owned(),
-            ));
-        }
-        Ok(())
+        verify_whole_segment_sha256(
+            whole_digest,
+            trailer,
+            &expected_id.sha256,
+            "portable raw block segment length or SHA-256 mismatch",
+        )
     }
 
     /// Returns a reference to the compact in-memory index and sans-I/O planner.
@@ -548,13 +520,9 @@ impl<S: PositionalByteSource> SettledRawBlockSegmentReader<S> {
         height: BlockHeight,
     ) -> Result<Vec<u8>, SettledRawBlockSegmentError> {
         let plan = self.index.plan_block_read(height)?;
-        let raw_rows = self
-            .source
-            .read_vec_at(
-                plan.row_index_byte_range().offset,
-                plan.row_index_byte_range().len,
-            )
-            .inspect_err(|_| self.index.mark_row_invalid(plan.row_idx()))?;
+        let raw_rows = read_range_or_latch(&self.source, plan.row_index_byte_range(), || {
+            self.index.mark_row_invalid(plan.row_idx());
+        })?;
         let verified_rows = self
             .index
             .authenticate_row_index_slice(RawBlockRowIndexSlice::new(
@@ -562,10 +530,9 @@ impl<S: PositionalByteSource> SettledRawBlockSegmentReader<S> {
                 &raw_rows,
             ))
             .inspect_err(|_| self.index.mark_row_invalid(plan.row_idx()))?;
-        let frame = self
-            .source
-            .read_vec_at(plan.slab_byte_range().offset, plan.slab_byte_range().len)
-            .inspect_err(|_| self.index.mark_row_invalid(plan.row_idx()))?;
+        let frame = read_range_or_latch(&self.source, plan.slab_byte_range(), || {
+            self.index.mark_row_invalid(plan.row_idx());
+        })?;
         self.index
             .verify_and_decode_block(&plan, verified_rows, &frame)
     }
@@ -585,13 +552,9 @@ impl<S: PositionalByteSource> SettledRawBlockSegmentReader<S> {
     ) -> Result<Vec<u8>, SettledRawBlockSegmentError> {
         let plan = self.index.plan_tx_read(height, tx_index)?;
         let row_idx = plan.block_plan().row_idx();
-        let raw_txs = self
-            .source
-            .read_vec_at(
-                plan.tx_table_byte_range().offset,
-                plan.tx_table_byte_range().len,
-            )
-            .inspect_err(|_| self.index.mark_row_invalid(row_idx))?;
+        let raw_txs = read_range_or_latch(&self.source, plan.tx_table_byte_range(), || {
+            self.index.mark_row_invalid(row_idx);
+        })?;
         let verified_txs = self
             .index
             .authenticate_tx_table_slice(RawBlockTxTableSlice::new(
@@ -633,10 +596,9 @@ impl<S: PositionalByteSource> SettledRawBlockSegmentReader<S> {
         let Some(tx_range) = digests_plan.tx_table_byte_range() else {
             return Ok(Vec::new());
         };
-        let raw_txs = self
-            .source
-            .read_vec_at(tx_range.offset, tx_range.len)
-            .inspect_err(|_| self.index.mark_row_invalid(row_idx))?;
+        let raw_txs = read_range_or_latch(&self.source, tx_range, || {
+            self.index.mark_row_invalid(row_idx);
+        })?;
         let verified_txs = self
             .index
             .authenticate_tx_table_slice(RawBlockTxTableSlice::new(tx_range.offset, &raw_txs))
@@ -679,11 +641,10 @@ impl<S: PositionalByteSource> SettledRawBlockSegmentReader<S> {
             return Ok(0);
         };
         let row_idx = plan.row_idx();
-        let raw_txs = self
-            .source
-            .read_vec_at(tx_range.offset, tx_range.len)
-            .map_err(SettledRawBlockSegmentError::Io)
-            .inspect_err(|_| self.index.mark_row_invalid(row_idx))?;
+        let raw_txs = read_range_or_latch(&self.source, tx_range, || {
+            self.index.mark_row_invalid(row_idx);
+        })
+        .map_err(SettledRawBlockSegmentError::Io)?;
         let verified_txs = self
             .index
             .authenticate_tx_table_slice(RawBlockTxTableSlice::new(tx_range.offset, &raw_txs))
@@ -718,10 +679,9 @@ impl<S: PositionalByteSource> SettledRawBlockSegmentReader<S> {
         let end = self.index.identity().end_block.height;
         let row_count = self.index.block_count();
         let byte_range = self.index.plan_row_index_range(start, end)?;
-        let raw_rows = self
-            .source
-            .read_vec_at(byte_range.offset, byte_range.len)
-            .inspect_err(|_| self.index.mark_row_range_invalid(0..row_count))?;
+        let raw_rows = read_range_or_latch(&self.source, byte_range, || {
+            self.index.mark_row_range_invalid(0..row_count);
+        })?;
         let verified_rows = self
             .index
             .authenticate_row_index_slice(RawBlockRowIndexSlice::new(
@@ -748,10 +708,9 @@ impl<S: PositionalByteSource> SettledRawBlockSegmentReader<S> {
         let plan = self.index.plan_block_read(height)?;
         let row_idx = plan.row_idx();
         let byte_range = plan.row_index_byte_range();
-        let raw_rows = self
-            .source
-            .read_vec_at(byte_range.offset, byte_range.len)
-            .inspect_err(|_| self.index.mark_row_invalid(row_idx))?;
+        let raw_rows = read_range_or_latch(&self.source, byte_range, || {
+            self.index.mark_row_invalid(row_idx);
+        })?;
         let verified_rows = self
             .index
             .authenticate_row_index_slice(RawBlockRowIndexSlice::new(byte_range.offset, &raw_rows))
@@ -790,9 +749,10 @@ fn verify_all_slab_frames<S: PositionalByteSource>(
             SettledRawBlockSegmentError::InvalidFormat("slab batch exceeds usize".to_owned())
         })?;
         let batch_offset = index.slab_offset() + batch_start_rel;
-        let batch_bytes = source
-            .read_vec_at(batch_offset, batch_len)
-            .inspect_err(|_| index.mark_row_range_invalid(idx..batch_end))?;
+        let batch_bytes =
+            read_range_or_latch(source, ByteRange::new(batch_offset, batch_len), || {
+                index.mark_row_range_invalid(idx..batch_end);
+            })?;
         whole_digest.update(&batch_bytes);
         index.verify_slab_batch_frames(raw_row_index, idx..batch_end, &batch_bytes)?;
         if let Some(scan) = &mut drop_behind {
@@ -807,4 +767,12 @@ fn verify_all_slab_frames<S: PositionalByteSource>(
         ));
     }
     Ok(())
+}
+
+const fn container_open_flags(
+    options: SettledRawBlockSegmentOpenOptions,
+) -> SegmentContainerOpenFlags {
+    SegmentContainerOpenFlags {
+        require_fs_verity: options.require_fs_verity,
+    }
 }

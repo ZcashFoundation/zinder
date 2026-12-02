@@ -3,7 +3,7 @@
 use std::{
     borrow::Cow,
     fs::File,
-    io::{self, BufReader, BufWriter, Read, Seek, Write},
+    io::{self, BufWriter, Write},
     path::{Path, PathBuf},
 };
 
@@ -11,63 +11,28 @@ use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use zinder_core::{BlockHash, BlockHeight, BlockId, wire::encode_internal_block_hash};
 
-use crate::segment_verity;
+use crate::canonical_store::settled_segments::file_container::{
+    FinalizedSegmentBody, SegmentContainerIdentity as _, StagedSegmentTarget, finish_owned_segment,
+    finish_temp_segment, seal_header_and_trailer,
+};
 
 use zinder_segments::raw_block::format::{
     DecodedRowIndexEntry, FRAME_PREFIX_LEN, HEADER_LEN, MAX_SEGMENT_TX_ENTRIES, MAX_SLAB_BYTES,
-    MAX_TX_ENTRIES_PER_BLOCK, ROW_INDEX_ENTRY_LEN, RawBlockSegmentHeaderFields, STAGING_CHUNK,
-    TX_SLICE_ENTRY_LEN, TxSliceEntry, ZSTD_COMPRESSION_LEVEL, check_contiguous_block,
-    encode_frame_prefix,
+    MAX_TX_ENTRIES_PER_BLOCK, ROW_INDEX_ENTRY_LEN, RawBlockSegmentHeaderFields, TX_SLICE_ENTRY_LEN,
+    TxSliceEntry, ZSTD_COMPRESSION_LEVEL, check_contiguous_block, encode_frame_prefix,
 };
 
 use super::{
-    RawBlockCodec, RawBlockSegmentHeader, RawBlockSegmentIdentity, RawBlockTransactionSlice,
-    SETTLED_RAW_BLOCK_SEGMENT_MAX_BLOCK_BYTES, SettledRawBlockSegmentError,
-    SettledRawBlockSegmentOpenOptions, SettledRawBlockSegmentReader, parent_directory,
+    RawBlockCodec, RawBlockSegmentContainer, RawBlockSegmentHeader, RawBlockSegmentIdentity,
+    RawBlockTransactionSlice, SETTLED_RAW_BLOCK_SEGMENT_MAX_BLOCK_BYTES,
+    SettledRawBlockSegmentError,
 };
-
-enum StagedTarget {
-    Temp(NamedTempFile),
-    OwnedFile(File),
-}
-
-struct FinalizedStagedBody {
-    target: StagedTarget,
-    trailer: [u8; 32],
-    index_sha256: [u8; 32],
-    verity_digest: [u8; 32],
-}
-
-impl StagedTarget {
-    fn as_file(&self) -> &File {
-        match self {
-            Self::Temp(temp) => temp.as_file(),
-            Self::OwnedFile(file) => file,
-        }
-    }
-}
-
-impl io::Write for StagedTarget {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        match self {
-            Self::Temp(temp) => temp.write(buf),
-            Self::OwnedFile(file) => file.write(buf),
-        }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        match self {
-            Self::Temp(temp) => temp.flush(),
-            Self::OwnedFile(file) => file.flush(),
-        }
-    }
-}
 
 /// Single-pass staged writer for one immutable `ZSBLKB01` segment.
 pub struct SettledRawBlockSegmentWriter {
     identity: RawBlockSegmentIdentity,
     target: PathBuf,
-    staged: Option<BufWriter<StagedTarget>>,
+    staged: Option<BufWriter<StagedSegmentTarget>>,
     slab_len: u32,
     tx_entries: Vec<[u8; TX_SLICE_ENTRY_LEN]>,
     rows: Vec<[u8; ROW_INDEX_ENTRY_LEN]>,
@@ -87,7 +52,7 @@ impl SettledRawBlockSegmentWriter {
         staged: NamedTempFile,
         span: RawBlockSegmentIdentity,
     ) -> Result<Self, SettledRawBlockSegmentError> {
-        Self::create_target(target.to_owned(), StagedTarget::Temp(staged), span)
+        Self::create_target(target.to_owned(), StagedSegmentTarget::Temp(staged), span)
     }
 
     /// Creates a staged `ZSBLKB01` writer backed directly by a caller-owned `File`.
@@ -95,12 +60,12 @@ impl SettledRawBlockSegmentWriter {
         staged: File,
         span: RawBlockSegmentIdentity,
     ) -> Result<Self, SettledRawBlockSegmentError> {
-        Self::create_target(PathBuf::new(), StagedTarget::OwnedFile(staged), span)
+        Self::create_target(PathBuf::new(), StagedSegmentTarget::OwnedFile(staged), span)
     }
 
     fn create_target(
         target: PathBuf,
-        staged: StagedTarget,
+        staged: StagedSegmentTarget,
         span: RawBlockSegmentIdentity,
     ) -> Result<Self, SettledRawBlockSegmentError> {
         span.block_count()?;
@@ -179,37 +144,8 @@ impl SettledRawBlockSegmentWriter {
     /// Returns [`SettledRawBlockSegmentError`] if the segment is incomplete,
     /// hashing or `fs-verity` protection fails, or atomic persistence fails.
     pub fn finish(mut self) -> Result<RawBlockSegmentIdentity, SettledRawBlockSegmentError> {
-        let FinalizedStagedBody {
-            target: staged_target,
-            trailer,
-            index_sha256,
-            verity_digest,
-        } = self.finalize_staged_body()?;
-        let StagedTarget::Temp(staged_file) = staged_target else {
-            return Err(SettledRawBlockSegmentError::InvalidFormat(
-                "caller-owned staged raw block writer must use finish_staged_file".to_owned(),
-            ));
-        };
-
-        let readonly_staged = segment_verity::reopen_staged(&staged_file, "raw block segment")?;
-        let (writable_file, temp_path) = staged_file.into_parts();
-        drop(writable_file);
-        segment_verity::protect_new_segment(
-            &readonly_staged,
-            Some(verity_digest),
-            "raw block segment",
-        )?;
-        drop(readonly_staged);
-
-        let identity = RawBlockSegmentIdentity {
-            sha256: trailer,
-            index_sha256,
-            fs_verity_sha256: Some(verity_digest),
-            ..self.identity
-        };
-        persist_segment(temp_path, &self.target, &identity)?;
-        File::open(parent_directory(&self.target))?.sync_all()?;
-        Ok(identity)
+        let body = self.finalize_staged_body()?;
+        finish_temp_segment::<RawBlockSegmentContainer>(body, &self.target)
     }
 
     /// Finalizes headers, indexes, trailer, and sync on a caller-owned staged file,
@@ -218,29 +154,13 @@ impl SettledRawBlockSegmentWriter {
     pub(crate) fn finish_staged_file(
         mut self,
     ) -> Result<((u64, u64), RawBlockSegmentIdentity), SettledRawBlockSegmentError> {
-        let FinalizedStagedBody {
-            target: staged_target,
-            trailer,
-            index_sha256,
-            verity_digest,
-        } = self.finalize_staged_body()?;
-        let StagedTarget::OwnedFile(staged_file) = staged_target else {
-            return Err(SettledRawBlockSegmentError::InvalidFormat(
-                "path-backed staged raw block writer must use finish".to_owned(),
-            ));
-        };
-        let dev_ino = staged_file_dev_ino(&staged_file)?;
-        drop(staged_file);
-        let identity = RawBlockSegmentIdentity {
-            sha256: trailer,
-            index_sha256,
-            fs_verity_sha256: Some(verity_digest),
-            ..self.identity
-        };
-        Ok((dev_ino, identity))
+        let body = self.finalize_staged_body()?;
+        finish_owned_segment::<RawBlockSegmentContainer>(body)
     }
 
-    fn finalize_staged_body(&mut self) -> Result<FinalizedStagedBody, SettledRawBlockSegmentError> {
+    fn finalize_staged_body(
+        &mut self,
+    ) -> Result<FinalizedSegmentBody<RawBlockSegmentIdentity>, SettledRawBlockSegmentError> {
         let (block_count, first_prev_hash) = self.validate_complete()?;
         let mut staged = self.staged.take().ok_or_else(|| {
             SettledRawBlockSegmentError::Io(io::Error::other("staged segment writer poisoned"))
@@ -256,19 +176,19 @@ impl SettledRawBlockSegmentWriter {
             .map_err(io::IntoInnerError::into_error)?;
         let header = self.build_header(block_count, first_prev_hash)?;
         let header_bytes = header.encode();
-        write_all_at(staged_file.as_file(), &header_bytes, 0)?;
         let index_bytes = u64::from(block_count) * ROW_INDEX_ENTRY_LEN as u64;
         let trailer_offset = header.row_index_offset() + index_bytes;
-        let (trailer, verity_digest) = hash_staged(staged_file.as_file(), trailer_offset)?;
-        write_all_at(staged_file.as_file(), &trailer, trailer_offset)?;
-        staged_file.as_file().sync_all()?;
+        let (trailer, verity_digest) = seal_header_and_trailer::<RawBlockSegmentContainer>(
+            staged_file.as_file(),
+            &header_bytes,
+            trailer_offset,
+        )?;
 
         let index_sha256 =
             compute_index_sha256(&header_bytes, &self.tx_entries, &self.rows, &trailer);
-        Ok(FinalizedStagedBody {
+        Ok(FinalizedSegmentBody {
             target: staged_file,
-            trailer,
-            index_sha256,
+            identity: self.identity.sealed(trailer, index_sha256, verity_digest),
             verity_digest,
         })
     }
@@ -336,20 +256,6 @@ fn compute_index_sha256(
     }
     digest.update(trailer);
     digest.finalize().into()
-}
-
-fn staged_file_dev_ino(file: &File) -> io::Result<(u64, u64)> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        let meta = file.metadata()?;
-        Ok((meta.dev(), meta.ino()))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = file;
-        Ok((0, 0))
-    }
 }
 
 fn validate_push_linkage(
@@ -512,78 +418,4 @@ fn advance_slab_len(
         )
     })?;
     Ok((current_slab_len, next_u32))
-}
-
-fn persist_segment(
-    temp_path: tempfile::TempPath,
-    target: &Path,
-    identity: &RawBlockSegmentIdentity,
-) -> Result<(), SettledRawBlockSegmentError> {
-    if let Err(failure) = temp_path.persist_noclobber(target) {
-        if failure.error.kind() != io::ErrorKind::AlreadyExists {
-            return Err(SettledRawBlockSegmentError::Io(failure.error));
-        }
-        SettledRawBlockSegmentReader::open(
-            target,
-            identity,
-            SettledRawBlockSegmentOpenOptions::default(),
-        )?;
-        failure
-            .path
-            .persist(target)
-            .map_err(|persist_err| SettledRawBlockSegmentError::Io(persist_err.error))?;
-    }
-    Ok(())
-}
-
-fn write_all_at(file: &File, bytes: &[u8], offset: u64) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileExt as _;
-        file.write_all_at(bytes, offset)
-    }
-    #[cfg(not(unix))]
-    {
-        use std::os::windows::fs::FileExt as _;
-        let mut written = 0;
-        let mut cursor_offset = offset;
-        while written < bytes.len() {
-            let count = file.seek_write(&bytes[written..], cursor_offset)?;
-            if count == 0 {
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
-            written += count;
-            cursor_offset += count as u64;
-        }
-        Ok(())
-    }
-}
-
-fn hash_staged(
-    file: &File,
-    trailer_offset: u64,
-) -> Result<([u8; 32], [u8; 32]), SettledRawBlockSegmentError> {
-    let mut digest = Sha256::new();
-    let mut verity_hasher = fs_verity::new_dyn(fs_verity::InnerHashAlgorithm::Sha256);
-    let mut input = BufReader::with_capacity(STAGING_CHUNK, file);
-    input.seek(io::SeekFrom::Start(0))?;
-    let mut chunk = vec![0_u8; STAGING_CHUNK];
-    let mut remaining = trailer_offset;
-    while remaining > 0 {
-        let wanted = usize::try_from(remaining.min(chunk.len() as u64)).map_err(|_| {
-            SettledRawBlockSegmentError::InvalidFormat(
-                "raw block segment exceeds address space".to_owned(),
-            )
-        })?;
-        input.read_exact(&mut chunk[..wanted])?;
-        digest.update(&chunk[..wanted]);
-        verity_hasher.write_all(&chunk[..wanted])?;
-        remaining -= wanted as u64;
-    }
-    let trailer: [u8; 32] = digest.finalize().into();
-    verity_hasher.write_all(&trailer)?;
-    let verity_digest: [u8; 32] = verity_hasher.finalize().as_ref().try_into().map_err(|_| {
-        SettledRawBlockSegmentError::PayloadIntegrity("invalid fs-verity digest length".to_owned())
-    })?;
-    Ok((trailer, verity_digest))
 }

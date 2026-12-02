@@ -16,6 +16,14 @@ use std::{io, ops::Deref, path::Path};
 use thiserror::Error;
 use zinder_core::{BlockHeight, BlockId, Network};
 
+use crate::{
+    canonical_store::settled_segments::{
+        file_container::{SegmentContainerError, SegmentContainerIdentity, SegmentContainerSpec},
+        layout::SettledSegmentKind,
+    },
+    positional_source::ByteRange,
+};
+
 pub use zinder_segments::supplement::CompactBlockSpliceSelection;
 #[cfg(test)]
 pub(crate) use zinder_segments::supplement::SETTLED_SUPPLEMENT_SEGMENT_MAGIC;
@@ -314,8 +322,92 @@ impl SupplementSegmentIdentity {
     }
 }
 
-pub(super) fn parent_directory(path: &Path) -> &Path {
-    path.parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
+impl SegmentContainerError for SettledSupplementSegmentError {
+    fn invalid_format(reason: String) -> Self {
+        Self::InvalidFormat(reason)
+    }
+
+    fn payload_integrity(reason: String) -> Self {
+        Self::PayloadIntegrity(reason)
+    }
+
+    fn fs_verity_required() -> Self {
+        Self::FsVerityRequired
+    }
+}
+
+impl SegmentContainerIdentity for SupplementSegmentIdentity {
+    fn sha256(&self) -> [u8; 32] {
+        self.sha256
+    }
+
+    fn fs_verity_sha256(&self) -> Option<[u8; 32]> {
+        self.fs_verity_sha256
+    }
+
+    fn sealed(self, sha256: [u8; 32], index_sha256: [u8; 32], fs_verity_sha256: [u8; 32]) -> Self {
+        Self {
+            sha256,
+            index_sha256,
+            fs_verity_sha256: Some(fs_verity_sha256),
+            ..self
+        }
+    }
+}
+
+/// Host file container binding for `ZSTSUP01` segments.
+pub(crate) struct SupplementSegmentContainer;
+
+impl SegmentContainerSpec for SupplementSegmentContainer {
+    const KIND: SettledSegmentKind = SettledSegmentKind::Supplement;
+    const PRECHECK_TRAILER_ON_ADMIT: bool = false;
+
+    type Identity = SupplementSegmentIdentity;
+    type Error = SettledSupplementSegmentError;
+    type Header = SupplementSegmentHeader;
+
+    fn check_total_len(total_len: u64) -> Result<(), SettledSupplementSegmentError> {
+        let min_len =
+            u64::try_from(SUPPLEMENT_HEADER_LEN + SUPPLEMENT_TRAILER_LEN).map_err(|_| {
+                SettledSupplementSegmentError::InvalidFormat("header size overflow".to_owned())
+            })?;
+        if total_len < min_len {
+            return Err(SettledSupplementSegmentError::InvalidFormat(
+                "supplement segment file truncated before header/trailer".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn decode_header(
+        bytes: &[u8; SUPPLEMENT_HEADER_LEN],
+        expected: &SupplementSegmentIdentity,
+        total_len: u64,
+    ) -> Result<SupplementSegmentHeader, SettledSupplementSegmentError> {
+        SupplementSegmentHeader::decode(bytes, expected, total_len)
+    }
+
+    fn index_and_trailer_range(
+        header: &SupplementSegmentHeader,
+    ) -> Result<ByteRange, SettledSupplementSegmentError> {
+        header.indexes_and_trailer_range().map_err(Into::into)
+    }
+
+    fn trailer_range(
+        header: &SupplementSegmentHeader,
+    ) -> Result<ByteRange, SettledSupplementSegmentError> {
+        header.trailer_range().map_err(Into::into)
+    }
+
+    fn admit_existing(
+        target: &Path,
+        identity: &SupplementSegmentIdentity,
+    ) -> Result<(), SettledSupplementSegmentError> {
+        SettledSupplementSegmentReader::open(
+            target,
+            identity,
+            SettledSupplementSegmentOpenOptions::default(),
+        )
+        .map(drop)
+    }
 }
