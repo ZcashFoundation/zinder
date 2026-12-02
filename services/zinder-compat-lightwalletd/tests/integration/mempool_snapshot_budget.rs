@@ -2,7 +2,6 @@
 
 use std::{collections::BTreeMap, future::Future, sync::Arc, time::Duration};
 
-use async_trait::async_trait;
 use eyre::eyre;
 use tokio::{net::TcpListener, sync::watch};
 use tokio_stream::{StreamExt as _, wrappers::TcpListenerStream};
@@ -14,8 +13,8 @@ use zinder_compat_lightwalletd::{
     IngestControlMempoolSurface, LightwalletdGrpcAdapter, WatchTipChangeWatcher,
 };
 use zinder_core::{
-    AuthDigest, BlockHeight, BlockId, Network, NetworkUpgradeActivations, RawTransactionBytes,
-    SubtreeRootRange, TransactionId, UnixTimestampMillis, wire::encode_internal_transaction_id,
+    AuthDigest, BlockHeight, Network, NetworkUpgradeActivations, RawTransactionBytes,
+    TransactionId, UnixTimestampMillis, wire::encode_internal_transaction_id,
 };
 use zinder_ingest::{
     CanonicalFollowConfig, CanonicalFollower, CanonicalIngestControlGrpcAdapter, LiveMempoolOwner,
@@ -32,16 +31,13 @@ use zinder_query::{
     WalletServingReadPair,
 };
 use zinder_runtime::{ClientAddressSource, ComposedReadiness, Readiness, public_grpc_server};
-use zinder_source::{
-    MempoolSourceEntry, NodeCapabilities, NodeCapability, NodeSource, SourceBlock,
-    SourceChainSegment, SourceChainSegmentLimits, SourceError, SourceSubtreeRoots,
-};
+use zinder_source::{MempoolSourceEntry, NodeSource};
 use zinder_store::{
     CanonicalReorgPolicy, RawBlobRetention, RocksDbCanonicalStore, RocksDbResourceBudget,
 };
 use zinder_testkit::{
     CanonicalBaseline, CanonicalWriterFixture, ChainFixture, MockMempoolSource,
-    MockMempoolSourceControl, sample_regtest_upgrade_activations,
+    MockMempoolSourceControl, MockNodeSource, sample_regtest_upgrade_activations,
 };
 
 type TestOutcome<T> = eyre::Result<T>;
@@ -415,50 +411,6 @@ fn append_compact_size(buffer: &mut Vec<u8>, len: usize) -> TestOutcome<()> {
     Ok(())
 }
 
-#[derive(Clone)]
-struct PinnedTipNodeSource {
-    tip: BlockId,
-    tip_block: SourceBlock,
-}
-
-#[async_trait]
-impl NodeSource for PinnedTipNodeSource {
-    fn capabilities(&self) -> NodeCapabilities {
-        NodeCapabilities::default()
-    }
-
-    async fn fetch_block_at(&self, height: BlockHeight) -> Result<SourceBlock, SourceError> {
-        if height == self.tip.height {
-            Ok(self.tip_block.clone())
-        } else {
-            Err(SourceError::BlockUnavailable {
-                height,
-                reason: "pinned-tip fixture serves only its tip height".to_owned(),
-            })
-        }
-    }
-
-    async fn fetch_chain_segment(
-        &self,
-        _limits: SourceChainSegmentLimits,
-    ) -> Result<SourceChainSegment, SourceError> {
-        Ok(SourceChainSegment::default())
-    }
-
-    async fn tip_id(&self) -> Result<BlockId, SourceError> {
-        Ok(self.tip)
-    }
-
-    async fn fetch_subtree_root_range(
-        &self,
-        _range: SubtreeRootRange,
-    ) -> Result<SourceSubtreeRoots, SourceError> {
-        Err(SourceError::NodeCapabilityMissing {
-            capability: NodeCapability::SubtreeRoots,
-        })
-    }
-}
-
 async fn with_live_compat_grpc<F, Fut>(
     initial_entries: Vec<MempoolSourceEntry>,
     run_scenario: F,
@@ -497,10 +449,8 @@ where
         CanonicalReorgPolicy::new(100)?,
         RocksDbResourceBudget::for_local_tests(),
     )?;
-    let node_source = PinnedTipNodeSource {
-        tip: canonical_primary.event_fence().visible_tip(),
-        tip_block,
-    };
+    let node_source = MockNodeSource::at_tip(canonical_primary.event_fence().visible_tip());
+    node_source.insert_block(tip_block);
     Box::pin(run_compat_grpc_stack(
         query,
         (canonical_primary, activations, node_source),
@@ -515,7 +465,7 @@ async fn run_compat_grpc_stack<F, Fut>(
     canonical_context: (
         RocksDbCanonicalStore,
         Arc<NetworkUpgradeActivations>,
-        PinnedTipNodeSource,
+        MockNodeSource,
     ),
     initial_entries: Vec<MempoolSourceEntry>,
     run_scenario: F,
@@ -530,7 +480,7 @@ where
     Fut: Future<Output = TestOutcome<()>> + Send,
 {
     let (canonical_primary, activations, node_source) = canonical_context;
-    let tip = node_source.tip;
+    let tip = canonical_primary.event_fence().visible_tip();
     let cancel = CancellationToken::new();
     let readiness = ComposedReadiness::new(Readiness::default(), &[]);
     let (writer, commands) = canonical_control_channel();

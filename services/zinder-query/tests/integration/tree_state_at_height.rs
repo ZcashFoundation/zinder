@@ -19,18 +19,14 @@
 //! A height outside retained history is not found, while a retained height
 //! whose seed checkpoint is missing is store damage.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::Arc;
 
-use async_trait::async_trait;
 use eyre::eyre;
 use serde_json::{Map, Value, json};
 use tonic::{Code, Request};
 use tonic_types::StatusExt as _;
 use zinder_core::{
-    BlockHeight, BlockId, CommitmentTreeCheckpoint, Network, NetworkUpgradeActivation,
+    BlockHeight, CommitmentTreeCheckpoint, Network, NetworkUpgradeActivation,
     NetworkUpgradeActivations, ShieldedProtocol,
     wire::{encode_height_key_ascending, encode_rpc_block_hash_hex},
 };
@@ -41,9 +37,9 @@ use zinder_query::{
     WalletEndpointMetadata, WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery,
     WalletServingReadPair,
 };
-use zinder_source::{NodeCapabilities, NodeCapability, NodeSource, SourceBlock, SourceError};
+use zinder_source::{NodeCapabilities, NodeCapability};
 use zinder_testkit::{
-    CanonicalBaseline, CanonicalWriterFixture, ChainFixture, IngestControlFixture,
+    CanonicalBaseline, CanonicalWriterFixture, ChainFixture, IngestControlFixture, MockNodeSource,
     WalletServingStoreFixture, commitment_tree_checkpoints, sample_regtest_upgrade_activations,
     with_note_commitments,
 };
@@ -330,9 +326,9 @@ fn gap_activations() -> eyre::Result<NetworkUpgradeActivations> {
 /// every call it receives.
 struct NodelessQuery {
     adapter: WalletQueryGrpcAdapter<
-        WalletServingQuery<Option<OrderedBroadcaster<UnreachableNode>>, AdmittedIngestControl>,
+        WalletServingQuery<Option<OrderedBroadcaster<MockNodeSource>>, AdmittedIngestControl>,
     >,
-    node: UnreachableNode,
+    node: MockNodeSource,
     _store_fixture: WalletServingStoreFixture,
     ingest_control_fixture: IngestControlFixture,
 }
@@ -348,7 +344,7 @@ impl NodelessQuery {
         slot: WalletServingPairSlot,
         store_fixture: WalletServingStoreFixture,
     ) -> eyre::Result<Self> {
-        let node = UnreachableNode::new()?;
+        let node = unreachable_node()?;
         let (ingest_control, ingest_control_fixture) =
             crate::common::admitted_ingest_control_fixture().await?;
         let query = WalletServingQuery::from_admitted_native_serving_pair(slot, ingest_control)
@@ -422,7 +418,7 @@ impl NodelessQuery {
     }
 
     fn node_calls(&self) -> usize {
-        self.node.calls.load(Ordering::SeqCst)
+        self.node.call_count()
     }
 
     async fn shutdown(self) -> eyre::Result<()> {
@@ -476,49 +472,9 @@ fn reason(status: &tonic::Status) -> String {
 }
 
 /// Node double that admits discovery only and fails every call.
-#[derive(Clone)]
-struct UnreachableNode {
-    capabilities: NodeCapabilities,
-    calls: Arc<AtomicUsize>,
-}
-
-impl UnreachableNode {
-    fn new() -> eyre::Result<Self> {
-        Ok(Self {
-            capabilities: NodeCapabilities::new([NodeCapability::OpenRpcDiscovery])?,
-            calls: Arc::new(AtomicUsize::new(0)),
-        })
-    }
-
-    fn unreachable(&self) -> SourceError {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        SourceError::NodeUnavailable {
-            reason: "tree-state test node is unreachable".to_owned(),
-        }
-    }
-}
-
-#[async_trait]
-impl NodeSource for UnreachableNode {
-    fn capabilities(&self) -> NodeCapabilities {
-        self.capabilities
-    }
-
-    async fn fetch_block_at(&self, _height: BlockHeight) -> Result<SourceBlock, SourceError> {
-        Err(self.unreachable())
-    }
-
-    async fn tip_id(&self) -> Result<BlockId, SourceError> {
-        Err(self.unreachable())
-    }
-}
-
-#[async_trait]
-impl zinder_source::TransactionBroadcaster for UnreachableNode {
-    async fn broadcast_transaction(
-        &self,
-        _raw_transaction: zinder_core::RawTransactionBytes,
-    ) -> Result<zinder_core::TransactionBroadcastOutcome, SourceError> {
-        Err(self.unreachable())
-    }
+fn unreachable_node() -> eyre::Result<MockNodeSource> {
+    Ok(
+        MockNodeSource::unreachable("tree-state test node is unreachable")
+            .with_capabilities(NodeCapabilities::new([NodeCapability::OpenRpcDiscovery])?),
+    )
 }

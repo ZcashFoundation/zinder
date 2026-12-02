@@ -8,7 +8,6 @@
 
 use std::{net::SocketAddr, num::NonZeroU32, path::Path, sync::Arc, time::Duration};
 
-use async_trait::async_trait;
 use eyre::{Result, eyre};
 use prost::Message as _;
 use tokio::net::{TcpListener, TcpSocket};
@@ -19,7 +18,7 @@ use tonic::{
     transport::{Channel, Endpoint},
 };
 use zinder_core::{
-    BlockHeight, BlockId, ChainEpoch, Network, TransactionId, TransparentAddressScriptHash,
+    BlockHeight, ChainEpoch, Network, TransactionId, TransparentAddressScriptHash,
     explorer_reasons::WALLET_QUERY_CAPABILITY_NOT_SUPPORTED,
     wire::{
         decode_rpc_transaction_id_hex, encode_internal_transaction_id, encode_rpc_block_hash_hex,
@@ -59,16 +58,14 @@ use zinder_query::{
 use zinder_runtime::{
     BearerToken, BearerTokenClientInterceptor, MAX_DECODING_MESSAGE_BYTES, ResponseCompression,
 };
-use zinder_source::{
-    NodeCapabilities, NodeSource, SourceBlock, SourceError,
-    UPSTREAM_HEALTH_SOURCE_ZEBRA_READY_ENDPOINT, UpstreamHealthSnapshot,
-};
+use zinder_source::{UPSTREAM_HEALTH_SOURCE_ZEBRA_READY_ENDPOINT, UpstreamHealthSnapshot};
 use zinder_store::{
     CanonicalEventCursor, CanonicalEventHistoryRequest, CanonicalEventKind, ChainEvent,
 };
 use zinder_testkit::{
     CanonicalBaseline, CanonicalWriterFixture, ChainFixture, FixtureTransactionRows,
-    IngestControlFixture, WalletServingStoreFixture, sample_regtest_upgrade_activations,
+    IngestControlFixture, MockNodeSource, WalletServingStoreFixture,
+    sample_regtest_upgrade_activations,
 };
 
 type ServerHandle = tokio::task::JoinHandle<Result<(), tonic::transport::Error>>;
@@ -509,7 +506,7 @@ async fn explorer_query_freshness_carries_upstream_observation_after_probe_fires
     .with_prevout_resolution_online(true);
     let probe_cancel = CancellationToken::new();
     let probe_handle = adapter.spawn_upstream_observation_probe(
-        Arc::new(StubUpstreamSource::ready(2_530_000, 2_544_375, 0.9943)),
+        Arc::new(ready_upstream_source(2_530_000, 2_544_375, 0.9943)),
         Duration::from_millis(10),
         probe_cancel.clone(),
     );
@@ -768,50 +765,17 @@ async fn assert_reorg_history_empty_after(
     Ok(())
 }
 
-/// Minimal `NodeSource` stub used by the upstream-observation probe test.
+/// A node that returns a fixed [`UpstreamHealthSnapshot`].
 ///
-/// Returns a fixed [`UpstreamHealthSnapshot`] from
-/// `poll_upstream_health` and surfaces `NodeCapabilityMissing` from
-/// every other method. Used only to exercise the adapter's
-/// upstream-observation probe; never hits a real node.
-struct StubUpstreamSource {
-    snapshot: UpstreamHealthSnapshot,
-}
-
-impl StubUpstreamSource {
-    fn ready(committed: u32, estimated: u32, progress: f64) -> Self {
-        Self {
-            snapshot: UpstreamHealthSnapshot::ready(
-                UPSTREAM_HEALTH_SOURCE_ZEBRA_READY_ENDPOINT,
-                Some(committed),
-                Some(estimated),
-                Some(progress),
-            ),
-        }
-    }
-}
-
-#[async_trait]
-impl NodeSource for StubUpstreamSource {
-    fn capabilities(&self) -> NodeCapabilities {
-        NodeCapabilities::default()
-    }
-
-    async fn fetch_block_at(&self, _height: BlockHeight) -> Result<SourceBlock, SourceError> {
-        Err(SourceError::NodeCapabilityMissing {
-            capability: zinder_source::NodeCapability::ReadinessProbe,
-        })
-    }
-
-    async fn tip_id(&self) -> Result<BlockId, SourceError> {
-        Err(SourceError::NodeCapabilityMissing {
-            capability: zinder_source::NodeCapability::ReadinessProbe,
-        })
-    }
-
-    async fn poll_upstream_health(&self) -> Result<UpstreamHealthSnapshot, SourceError> {
-        Ok(self.snapshot.clone())
-    }
+/// It surfaces `NodeCapabilityMissing` from every other method, and exists
+/// only to exercise the adapter's upstream-observation probe.
+fn ready_upstream_source(committed: u32, estimated: u32, progress: f64) -> MockNodeSource {
+    MockNodeSource::empty().with_upstream_health(UpstreamHealthSnapshot::ready(
+        UPSTREAM_HEALTH_SOURCE_ZEBRA_READY_ENDPOINT,
+        Some(committed),
+        Some(estimated),
+        Some(progress),
+    ))
 }
 
 /// Production wallet endpoint the explorer federates to, and the fixtures

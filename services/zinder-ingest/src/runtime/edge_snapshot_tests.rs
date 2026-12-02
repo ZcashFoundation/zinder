@@ -22,12 +22,13 @@ use zinder_core::{
     SubtreeRootArtifact, SubtreeRootHash, SubtreeRootIndex, UnixTimestampMillis,
 };
 use zinder_runtime::{ComposedReadiness, Readiness};
-use zinder_source::{NodeCapabilities, SourceBlock, SourceSubtreeRoot, SourceSubtreeRoots};
+use zinder_source::{NodeStorageMode, SourceBlock, SourceSubtreeRoot};
 use zinder_store::{
     CanonicalBaselinePublication, CanonicalBuildBlock, CanonicalLiveAppend,
     CanonicalStoreBuildPlan, RawBlobRetention, RocksDbCanonicalBuilder, RocksDbResourceBudget,
     edge_snapshot::EdgeSnapshotBlock,
 };
+use zinder_testkit::MockNodeSource;
 
 use crate::{
     CanonicalConstructionConfig, CanonicalFollowConfig, CanonicalWriterConfig,
@@ -53,62 +54,6 @@ struct Validator {
     activations: NetworkUpgradeActivations,
     tip: BlockId,
     subtrees: Vec<SubtreeRootArtifact>,
-}
-
-#[async_trait::async_trait]
-impl NodeSource for Validator {
-    fn capabilities(&self) -> NodeCapabilities {
-        NodeCapabilities::default()
-    }
-
-    async fn fetch_network_upgrade_activations(
-        &self,
-    ) -> Result<NetworkUpgradeActivations, SourceError> {
-        Ok(self.activations.clone())
-    }
-
-    async fn fetch_block_at(&self, height: BlockHeight) -> Result<SourceBlock, SourceError> {
-        self.blocks
-            .get(&height)
-            .cloned()
-            .ok_or_else(|| SourceError::BlockUnavailable {
-                height,
-                reason: "missing fixture block".to_owned(),
-            })
-    }
-
-    async fn tip_id(&self) -> Result<BlockId, SourceError> {
-        Ok(self.tip)
-    }
-
-    async fn fetch_chain_checkpoint(
-        &self,
-        _: BlockHeight,
-        _: &NetworkUpgradeActivations,
-    ) -> Result<CommitmentTreeCheckpoint, SourceError> {
-        Ok(self.checkpoint.clone())
-    }
-
-    async fn fetch_subtree_roots(
-        &self,
-        protocol: ShieldedProtocol,
-        start_index: SubtreeRootIndex,
-        _: NonZeroU32,
-    ) -> Result<SourceSubtreeRoots, SourceError> {
-        let roots = self
-            .subtrees
-            .iter()
-            .filter(|root| root.protocol == protocol)
-            .map(|root| {
-                SourceSubtreeRoot::new(
-                    root.subtree_index,
-                    root.root_hash,
-                    root.completing_block_height,
-                )
-            })
-            .collect::<Vec<_>>();
-        Ok(SourceSubtreeRoots::new(protocol, start_index, roots))
-    }
 }
 
 impl Validator {
@@ -176,6 +121,31 @@ impl Validator {
             })
             .collect::<TestResult<Vec<_>>>()?;
         Ok(validator)
+    }
+
+    /// Serves the fixture's blocks, tip, checkpoint, activations, and subtree
+    /// roots as the node the snapshot is validated against.
+    fn node(&self) -> MockNodeSource {
+        let node = MockNodeSource::from_blocks(self.blocks.values().cloned())
+            .with_storage_mode(NodeStorageMode::Unreported)
+            .with_activations(self.activations.clone())
+            .with_checkpoints([self.checkpoint.clone()]);
+        node.set_tip(self.tip);
+        POOLS.into_iter().fold(node, |node, protocol| {
+            node.with_subtree_roots(
+                protocol,
+                self.subtrees
+                    .iter()
+                    .filter(|root| root.protocol == protocol)
+                    .map(|root| {
+                        SourceSubtreeRoot::new(
+                            root.subtree_index,
+                            root.root_hash,
+                            root.completing_block_height,
+                        )
+                    }),
+            )
+        })
     }
 
     fn checkpoint_at(&self, block: &SourceBlock) -> CommitmentTreeCheckpoint {
@@ -310,6 +280,7 @@ async fn local_and_http_snapshot_bootstrap_can_append() -> TestResult {
                 Some(root.path().join("http.bootstrap.download").as_path())
             );
         }
+        let node = validator.node();
         let policy = config.reorg_policy;
         let required = config.required_first_available_height;
         prepare_bootstrapped_store(
@@ -320,15 +291,7 @@ async fn local_and_http_snapshot_bootstrap_can_append() -> TestResult {
                 spot_check_blocks: NonZeroU32::MIN,
             },
             config,
-            |evidence| {
-                attest(
-                    &validator,
-                    &validator.activations,
-                    policy,
-                    required,
-                    evidence,
-                )
-            },
+            |evidence| attest(&node, &validator.activations, policy, required, evidence),
         )
         .await?;
         assert_append_restored(&validator, &target)?;
@@ -512,7 +475,7 @@ async fn validator_refuses_each_mismatched_anchor_before_publication() -> TestRe
             |mut evidence| async move {
                 let mut validator = validator;
                 introduce_mismatch(mismatch, &mut validator, &mut evidence)?;
-                attest(&validator, activations, policy, required, evidence).await
+                attest(&validator.node(), activations, policy, required, evidence).await
             },
         )
         .await;
@@ -655,6 +618,7 @@ async fn bootstrap_terminal_fixture(
     let config = publisher
         .config()
         .map_err(|_| SnapshotCommandError::Refused("invalid terminal fixture"))?;
+    let node = validator.node();
     let policy = config.reorg_policy;
     let required = config.required_first_available_height;
     prepare_bootstrapped_store(
@@ -665,15 +629,7 @@ async fn bootstrap_terminal_fixture(
             spot_check_blocks: NonZeroU32::MIN,
         },
         config,
-        |evidence| {
-            attest(
-                validator,
-                &publisher.activations,
-                policy,
-                required,
-                evidence,
-            )
-        },
+        |evidence| attest(&node, &publisher.activations, policy, required, evidence),
     )
     .await
 }
@@ -701,6 +657,7 @@ async fn snapshot_below_the_configured_history_floor_is_refused_before_payloads(
 
     let args = bootstrap_args(bundle.to_string_lossy().into_owned(), keys);
     let (destination, source) = prepare_source(&args, &target, &uncovered).await?;
+    let node = validator.node();
     let policy = uncovered.reorg_policy;
     let required = uncovered.required_first_available_height;
     let failure = prepare_bootstrapped_store(
@@ -711,15 +668,7 @@ async fn snapshot_below_the_configured_history_floor_is_refused_before_payloads(
             spot_check_blocks: NonZeroU32::MIN,
         },
         uncovered,
-        |evidence| {
-            attest(
-                &validator,
-                &validator.activations,
-                policy,
-                required,
-                evidence,
-            )
-        },
+        |evidence| attest(&node, &validator.activations, policy, required, evidence),
     )
     .await;
     assert!(
@@ -731,6 +680,7 @@ async fn snapshot_below_the_configured_history_floor_is_refused_before_payloads(
     let args = bootstrap_args(bundle.to_string_lossy().into_owned(), keys);
     let (destination, source) = prepare_source(&args, &target, &validator.config()?).await?;
     let config = validator.config()?;
+    let node = validator.node();
     let policy = config.reorg_policy;
     let below_floor = BlockHeight::new(HISTORY_FLOOR.value() - 1);
     let failure = prepare_bootstrapped_store(
@@ -741,15 +691,7 @@ async fn snapshot_below_the_configured_history_floor_is_refused_before_payloads(
             spot_check_blocks: NonZeroU32::MIN,
         },
         config,
-        |evidence| {
-            attest(
-                &validator,
-                &validator.activations,
-                policy,
-                below_floor,
-                evidence,
-            )
-        },
+        |evidence| attest(&node, &validator.activations, policy, below_floor, evidence),
     )
     .await;
     assert!(
@@ -772,6 +714,7 @@ async fn bootstrapped_store_passes_normal_writer_admission() -> TestResult {
     };
     let args = bootstrap_args(bundle.to_string_lossy().into_owned(), keys);
     let (destination, source) = prepare_source(&args, &target, &config).await?;
+    let node = validator.node();
     let policy = config.reorg_policy;
     let required = config.required_first_available_height;
     prepare_bootstrapped_store(
@@ -782,15 +725,7 @@ async fn bootstrapped_store_passes_normal_writer_admission() -> TestResult {
             spot_check_blocks: NonZeroU32::MIN,
         },
         config,
-        |evidence| {
-            attest(
-                &validator,
-                &validator.activations,
-                policy,
-                required,
-                evidence,
-            )
-        },
+        |evidence| attest(&node, &validator.activations, policy, required, evidence),
     )
     .await?;
 
@@ -823,7 +758,7 @@ async fn bootstrapped_store_passes_normal_writer_admission() -> TestResult {
                 },
             };
             admit_canonical_store(
-                &validator,
+                &validator.node(),
                 Arc::new(validator.activations.clone()),
                 &writer,
                 &ComposedReadiness::new(Readiness::default(), &[]),

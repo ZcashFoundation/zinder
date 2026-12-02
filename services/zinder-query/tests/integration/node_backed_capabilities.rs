@@ -3,13 +3,8 @@
     reason = "Integration test names describe the behavior under test."
 )]
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
-use std::{io::Read as _, io::Write as _, net::TcpStream, time::Duration};
+use std::{io::Read as _, io::Write as _, net::TcpStream, sync::Arc, time::Duration};
 
-use async_trait::async_trait;
 use tonic::{Code, Request};
 use tonic_types::StatusExt;
 use zinder_core::{
@@ -27,30 +22,28 @@ use zinder_query::{
     WalletEndpointMetadata, WalletQueryApi, WalletQueryGrpcAdapter, WalletServingPairSlot,
     WalletServingQuery, WalletServingReadPair,
 };
-use zinder_source::{
-    BroadcastNodeProbe, NodeCapabilities, NodeCapability, NodeSource, SourceBlock, SourceError,
-    TransactionBroadcaster,
-};
+use zinder_source::{NodeCapabilities, NodeCapability, SourceError};
 use zinder_store::RawBlobRetention;
-use zinder_testkit::{ChainFixture, WalletServingStoreFixture, sample_regtest_upgrade_activations};
+use zinder_testkit::{
+    ChainFixture, MockNodeSource, MockTransactionBroadcaster, WalletServingStoreFixture,
+    sample_regtest_upgrade_activations,
+};
 
 #[tokio::test]
 async fn native_and_operations_surfaces_advertise_the_same_admitted_capabilities()
 -> eyre::Result<()> {
-    let source = ProbedValuePoolSource {
-        capabilities: NodeCapabilities::new([
+    let source = probed_source(
+        NodeCapabilities::new([
             NodeCapability::OpenRpcDiscovery,
             NodeCapability::TipId,
             NodeCapability::ChainValuePools,
         ])?,
-        value_pools: ChainValuePools::new(
+        ChainValuePools::new(
             BlockId::new(BlockHeight::new(7), BlockHash::from_bytes([0x77; 32])),
             Vec::new(),
         ),
-        fetch_count: Arc::new(AtomicUsize::new(0)),
-        broadcast_count: Arc::new(AtomicUsize::new(0)),
-        broadcast_outcome: None,
-    };
+        None,
+    );
     let NodeQueryFixture { query, .. } = serving_query(source).await?;
     let admitted = query.native_endpoint_capabilities().shared_identifiers();
     let adapter = WalletQueryGrpcAdapter::new(query.clone(), WalletEndpointMetadata::default());
@@ -123,21 +116,19 @@ fn fetch_healthz(address: std::net::SocketAddr) -> eyre::Result<serde_json::Valu
 async fn openrpc_value_pool_method_is_not_sufficient_native_admission_evidence() -> eyre::Result<()>
 {
     let source_tip = BlockId::new(BlockHeight::new(7), BlockHash::from_bytes([0x77; 32]));
-    let fetch_count = Arc::new(AtomicUsize::new(0));
-    let source = ProbedValuePoolSource {
-        capabilities: NodeCapabilities::new([
+    let source = probed_source(
+        NodeCapabilities::new([
             NodeCapability::OpenRpcDiscovery,
             NodeCapability::TipId,
             NodeCapability::ChainValuePools,
         ])?,
-        value_pools: ChainValuePools::new(
+        ChainValuePools::new(
             source_tip,
             vec![ChainValuePool::new("sapling", true, Some(42))],
         ),
-        fetch_count: Arc::clone(&fetch_count),
-        broadcast_count: Arc::new(AtomicUsize::new(0)),
-        broadcast_outcome: None,
-    };
+        None,
+    );
+    let node_handle = source.clone();
     let NodeQueryFixture { query, .. } = serving_query(source).await?;
 
     assert!(
@@ -168,24 +159,22 @@ async fn openrpc_value_pool_method_is_not_sufficient_native_admission_evidence()
     .err()
     .ok_or_else(|| eyre::eyre!("weakly admitted value-pool read unexpectedly succeeded"))?;
     assert_eq!(status.code(), Code::FailedPrecondition);
-    assert_eq!(fetch_count.load(Ordering::SeqCst), 0);
+    assert_eq!(node_handle.call_count(), 0);
     Ok(())
 }
 
 #[tokio::test]
 async fn absent_node_value_pool_capability_is_omitted_and_rejected_before_fetch() -> eyre::Result<()>
 {
-    let fetch_count = Arc::new(AtomicUsize::new(0));
-    let source = ProbedValuePoolSource {
-        capabilities: NodeCapabilities::new([NodeCapability::OpenRpcDiscovery])?,
-        value_pools: ChainValuePools::new(
+    let source = probed_source(
+        NodeCapabilities::new([NodeCapability::OpenRpcDiscovery])?,
+        ChainValuePools::new(
             BlockId::new(BlockHeight::new(7), BlockHash::from_bytes([0x77; 32])),
             Vec::new(),
         ),
-        fetch_count: Arc::clone(&fetch_count),
-        broadcast_count: Arc::new(AtomicUsize::new(0)),
-        broadcast_outcome: None,
-    };
+        None,
+    );
+    let node_handle = source.clone();
     let NodeQueryFixture { query, .. } = serving_query(source).await?;
 
     assert!(
@@ -206,7 +195,7 @@ async fn absent_node_value_pool_capability_is_omitted_and_rejected_before_fetch(
 
     assert_eq!(status.code(), Code::FailedPrecondition);
     assert_eq!(reason, Some("ENDPOINT_CAPABILITY_UNAVAILABLE"));
-    assert_eq!(fetch_count.load(Ordering::SeqCst), 0);
+    assert_eq!(node_handle.call_count(), 0);
     Ok(())
 }
 
@@ -214,17 +203,15 @@ async fn absent_node_value_pool_capability_is_omitted_and_rejected_before_fetch(
 /// broadcast at once, whatever it would report on first contact.
 #[tokio::test]
 async fn configured_node_advertises_broadcast_without_being_contacted() -> eyre::Result<()> {
-    let source = ProbedValuePoolSource {
-        capabilities: NodeCapabilities::new([NodeCapability::OpenRpcDiscovery])?,
-        value_pools: ChainValuePools::new(
+    let source = probed_source(
+        NodeCapabilities::new([NodeCapability::OpenRpcDiscovery])?,
+        ChainValuePools::new(
             BlockId::new(BlockHeight::new(7), BlockHash::from_bytes([0x77; 32])),
             Vec::new(),
         ),
-        fetch_count: Arc::new(AtomicUsize::new(0)),
-        broadcast_count: Arc::new(AtomicUsize::new(0)),
-        broadcast_outcome: None,
-    };
-    let contact_count = Arc::clone(&source.fetch_count);
+        None,
+    );
+    let contact_count = source.clone();
 
     let NodeQueryFixture { query, .. } = serving_query(source).await?;
 
@@ -234,7 +221,7 @@ async fn configured_node_advertises_broadcast_without_being_contacted() -> eyre:
             .contains(WALLET_BROADCAST_TRANSACTION_V1)
     );
     assert!(query.upstream_node_capabilities().is_none());
-    assert_eq!(contact_count.load(Ordering::SeqCst), 0);
+    assert_eq!(contact_count.call_count(), 0);
     Ok(())
 }
 
@@ -244,20 +231,15 @@ async fn configured_node_advertises_broadcast_without_being_contacted() -> eyre:
 #[tokio::test]
 async fn node_without_broadcast_fails_verification_and_receives_no_transaction() -> eyre::Result<()>
 {
-    let broadcast_count = Arc::new(AtomicUsize::new(0));
-    let source = ProbedValuePoolSource {
-        capabilities: NodeCapabilities::new([
-            NodeCapability::OpenRpcDiscovery,
-            NodeCapability::TreeState,
-        ])?,
-        value_pools: ChainValuePools::new(
+    let source = probed_source(
+        NodeCapabilities::new([NodeCapability::OpenRpcDiscovery, NodeCapability::TreeState])?,
+        ChainValuePools::new(
             BlockId::new(BlockHeight::new(7), BlockHash::from_bytes([0x77; 32])),
             Vec::new(),
         ),
-        fetch_count: Arc::new(AtomicUsize::new(0)),
-        broadcast_count: Arc::clone(&broadcast_count),
-        broadcast_outcome: None,
-    };
+        None,
+    );
+    let node_handle = source.clone();
 
     let NodeQueryFixture {
         query, node, slot, ..
@@ -286,7 +268,7 @@ async fn node_without_broadcast_fails_verification_and_receives_no_transaction()
             SourceError::NodeUnavailable { .. }
         ))
     ));
-    assert_eq!(broadcast_count.load(Ordering::SeqCst), 0);
+    assert_eq!(node_handle.broadcast_attempts(), 0);
     Ok(())
 }
 
@@ -301,21 +283,19 @@ async fn verified_broadcast_is_advertised_and_invokable_beside_stored_tree_state
         .block_at(BlockHeight::new(1))
         .ok_or_else(|| eyre::eyre!("fixture must contain height 1"))?;
     let block_id = BlockId::new(fixture_block.height, fixture_block.hash);
-    let broadcast_count = Arc::new(AtomicUsize::new(0));
     let accepted_transaction_id = TransactionId::from_bytes([0x55; 32]);
-    let source = ProbedValuePoolSource {
-        capabilities: NodeCapabilities::new([
+    let source = probed_source(
+        NodeCapabilities::new([
             NodeCapability::OpenRpcDiscovery,
             NodeCapability::TipId,
             NodeCapability::TransactionBroadcast,
         ])?,
-        value_pools: ChainValuePools::new(block_id, Vec::new()),
-        fetch_count: Arc::new(AtomicUsize::new(0)),
-        broadcast_count: Arc::clone(&broadcast_count),
-        broadcast_outcome: Some(TransactionBroadcastOutcome::Accepted(BroadcastAccepted {
+        ChainValuePools::new(block_id, Vec::new()),
+        Some(TransactionBroadcastOutcome::Accepted(BroadcastAccepted {
             transaction_id: accepted_transaction_id,
         })),
-    };
+    );
+    let node_handle = source.clone();
     let NodeQueryFixture {
         query, node, slot, ..
     } = serving_query_from_chain(source, &chain, &activations).await?;
@@ -359,7 +339,7 @@ async fn verified_broadcast_is_advertised_and_invokable_beside_stored_tree_state
         )) if transaction_id
             == zinder_core::wire::encode_rpc_transaction_id_hex(accepted_transaction_id)
     ));
-    assert_eq!(broadcast_count.load(Ordering::SeqCst), 1);
+    assert_eq!(node_handle.broadcast_attempts(), 1);
     Ok(())
 }
 
@@ -379,24 +359,22 @@ async fn native_broadcast_carries_nu7_rejection_reasons_on_the_wire() -> eyre::R
     ];
 
     for (kind, expected_wire_kind, message) in cases {
-        let source = ProbedValuePoolSource {
-            capabilities: NodeCapabilities::new([
+        let source = probed_source(
+            NodeCapabilities::new([
                 NodeCapability::OpenRpcDiscovery,
                 NodeCapability::TipId,
                 NodeCapability::TransactionBroadcast,
             ])?,
-            value_pools: ChainValuePools::new(
+            ChainValuePools::new(
                 BlockId::new(BlockHeight::new(1), BlockHash::from_bytes([0x11; 32])),
                 Vec::new(),
             ),
-            fetch_count: Arc::new(AtomicUsize::new(0)),
-            broadcast_count: Arc::new(AtomicUsize::new(0)),
-            broadcast_outcome: Some(TransactionBroadcastOutcome::Rejected(BroadcastRejected {
+            Some(TransactionBroadcastOutcome::Rejected(BroadcastRejected {
                 kind,
                 error_code: Some(-25),
                 message: message.to_owned(),
             })),
-        };
+        );
         let NodeQueryFixture {
             query, node, slot, ..
         } = serving_query(source).await?;
@@ -443,7 +421,7 @@ async fn query_without_a_node_omits_broadcast_and_keeps_tree_state() -> eyre::Re
         WalletServingPairSlot::new(pair),
         ingest_control,
     )
-    .with_node_broadcast::<ProbedValuePoolSource>(None);
+    .with_node_broadcast::<MockNodeSource>(None);
 
     assert!(
         query
@@ -473,17 +451,14 @@ async fn query_without_a_node_omits_broadcast_and_keeps_tree_state() -> eyre::Re
 /// Native query composed over a node double, with the node handle and slot
 /// a test verifies against.
 struct NodeQueryFixture {
-    query: WalletServingQuery<
-        Option<OrderedBroadcaster<ProbedValuePoolSource>>,
-        AdmittedIngestControl,
-    >,
-    node: OrderedBroadcaster<ProbedValuePoolSource>,
+    query: WalletServingQuery<Option<OrderedBroadcaster<MockNodeSource>>, AdmittedIngestControl>,
+    node: OrderedBroadcaster<MockNodeSource>,
     slot: WalletServingPairSlot,
     _store_fixture: WalletServingStoreFixture,
     _ingest_control_fixture: zinder_testkit::IngestControlFixture,
 }
 
-async fn serving_query(source: ProbedValuePoolSource) -> eyre::Result<NodeQueryFixture> {
+async fn serving_query(source: MockNodeSource) -> eyre::Result<NodeQueryFixture> {
     let activations = Arc::new(sample_regtest_upgrade_activations());
     let chain = ChainFixture::new(Network::ZcashRegtest)
         .with_raw_blob_retention(RawBlobRetention::None)
@@ -492,7 +467,7 @@ async fn serving_query(source: ProbedValuePoolSource) -> eyre::Result<NodeQueryF
 }
 
 async fn serving_query_from_chain(
-    source: ProbedValuePoolSource,
+    source: MockNodeSource,
     chain: &ChainFixture,
     activations: &Arc<zinder_core::NetworkUpgradeActivations>,
 ) -> eyre::Result<NodeQueryFixture> {
@@ -517,64 +492,20 @@ async fn serving_query_from_chain(
     })
 }
 
-#[derive(Clone)]
-struct ProbedValuePoolSource {
+/// A node that advertises `capabilities`, reports `value_pools` at its tip,
+/// answers first-contact verification, and broadcasts with
+/// `broadcast_outcome`, or reports broadcast disabled when there is none.
+fn probed_source(
     capabilities: NodeCapabilities,
     value_pools: ChainValuePools,
-    fetch_count: Arc<AtomicUsize>,
-    broadcast_count: Arc<AtomicUsize>,
     broadcast_outcome: Option<TransactionBroadcastOutcome>,
-}
-
-#[async_trait]
-impl NodeSource for ProbedValuePoolSource {
-    fn capabilities(&self) -> NodeCapabilities {
-        self.capabilities
-    }
-
-    async fn fetch_block_at(&self, _height: BlockHeight) -> Result<SourceBlock, SourceError> {
-        Err(SourceError::NodeUnavailable {
-            reason: "node-backed capability test does not fetch blocks".to_owned(),
-        })
-    }
-
-    async fn tip_id(&self) -> Result<BlockId, SourceError> {
-        Ok(self.value_pools.source_tip)
-    }
-
-    async fn fetch_chain_value_pools_at_tip(&self) -> Result<ChainValuePools, SourceError> {
-        self.fetch_count.fetch_add(1, Ordering::SeqCst);
-        Ok(self.value_pools.clone())
-    }
-}
-
-#[async_trait]
-impl BroadcastNodeProbe for ProbedValuePoolSource {
-    async fn probe_capabilities(&self) -> Result<NodeCapabilities, SourceError> {
-        self.fetch_count.fetch_add(1, Ordering::SeqCst);
-        Ok(self.capabilities)
-    }
-
-    async fn fetch_network_upgrade_activations(
-        &self,
-    ) -> Result<zinder_core::NetworkUpgradeActivations, SourceError> {
-        Ok(sample_regtest_upgrade_activations())
-    }
-
-    async fn holds_block(&self, _block: BlockId) -> Result<bool, SourceError> {
-        Ok(true)
-    }
-}
-
-#[async_trait]
-impl TransactionBroadcaster for ProbedValuePoolSource {
-    async fn broadcast_transaction(
-        &self,
-        _raw_transaction: RawTransactionBytes,
-    ) -> Result<TransactionBroadcastOutcome, SourceError> {
-        self.broadcast_count.fetch_add(1, Ordering::SeqCst);
-        self.broadcast_outcome
-            .clone()
-            .ok_or(SourceError::TransactionBroadcastDisabled)
+) -> MockNodeSource {
+    let source = MockNodeSource::at_tip(value_pools.source_tip)
+        .with_capabilities(capabilities)
+        .with_activations(sample_regtest_upgrade_activations())
+        .with_chain_value_pools(value_pools);
+    match broadcast_outcome {
+        Some(outcome) => source.with_broadcaster(MockTransactionBroadcaster::returning(outcome)),
+        None => source,
     }
 }
