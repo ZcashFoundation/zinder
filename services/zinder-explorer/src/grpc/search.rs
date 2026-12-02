@@ -250,6 +250,7 @@ async fn resolve_transaction_by_hash(
         .transaction(Request::new(wallet::TransactionRequest {
             transaction_id: rpc_hex.clone(),
             at_epoch_id: None,
+            status_only: false,
         }))
         .await;
     match response {

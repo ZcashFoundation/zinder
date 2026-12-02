@@ -248,6 +248,7 @@ async fn drive_transparent_and_transaction_methods(
     settle(wallet.transaction(wallet::TransactionRequest {
         transaction_id: LOOKED_UP_TRANSACTION.to_owned(),
         at_epoch_id: None,
+        status_only: false,
     }))
     .await;
     let broadcast = settle(

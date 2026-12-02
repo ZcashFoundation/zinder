@@ -558,6 +558,16 @@ pub struct TransactionRequest {
     /// absent, the server uses the visible epoch at request time.
     #[prost(uint64, optional, tag = "2")]
     pub at_epoch_id: ::core::option::Option<u64>,
+    /// Answer with the transaction's status only. A mined answer carries the
+    /// block location and chain context and never `raw_transaction_bytes`, so
+    /// it succeeds when the server cannot supply the body and never fails with
+    /// `TRANSACTION_BODY_UNAVAILABLE`. Mempool and absence answers are
+    /// unchanged. Requires `wallet.read.transaction_status_v1`, from contract
+    /// revision 19; a server without it refuses the request with
+    /// `ENDPOINT_CAPABILITY_UNAVAILABLE`, and an older server ignores the field
+    /// and answers as if it were unset, so check the capability first.
+    #[prost(bool, tag = "3")]
+    pub status_only: bool,
 }
 /// Block coordinates of a mined transaction.
 #[allow(clippy::all)]
