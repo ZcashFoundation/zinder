@@ -1167,11 +1167,9 @@ impl ZebraJsonRpcSource {
     /// without a node request.
     ///
     /// Neither node reports the chain a `getaddresstxids` answer describes.
-    /// The source reads the node's hash at `chain_block`'s height immediately
-    /// before and after each request and keeps the answer only when both name
-    /// `chain_block`, so the answer comes from a chain that holds it unless the
-    /// node left that chain and returned to it within the request. A tip read
-    /// below `chain_block` is refused rather than answered as an empty range.
+    /// The node's wallet tips before and after the request must agree and
+    /// hold `chain_block`. A tip above that block requires a separate ancestor
+    /// check. A tip below that block cannot establish a valid range.
     ///
     /// # Errors
     ///
@@ -1196,15 +1194,8 @@ impl ZebraJsonRpcSource {
         let operation = JsonRpcMethod::GetAddressTxids.as_str();
         let mut tip = self.read_wallet_tip_id(NodeCallLane::Shared).await?;
         for _ in 0..TRANSPARENT_ADDRESS_TIP_ATTEMPTS {
-            // A tip below `chain_block` may be a rollback the node recovers
-            // from before the next read, so it proves no range empty.
-            if tip.height < chain_block.height {
-                return Err(SourceError::ChainTipChangedDuringFetch {
-                    operation,
-                    attempts: 1,
-                });
-            }
-            self.require_chain_block(chain_block, operation).await?;
+            self.require_chain_block(tip, chain_block, operation)
+                .await?;
             let indexed_end_height = end_height.min(tip.height);
             if start_height > indexed_end_height || indexed_end_height == BlockHeight::new(0) {
                 return Ok(Vec::new());
@@ -1217,8 +1208,9 @@ impl ZebraJsonRpcSource {
                 Err(error) if is_answer_size_refusal(&error) => Err(error),
                 Err(error) => return Err(error),
             };
-            self.require_chain_block(chain_block, operation).await?;
             let tip_after_request = self.read_wallet_tip_id(NodeCallLane::Shared).await?;
+            self.require_chain_block(tip_after_request, chain_block, operation)
+                .await?;
             if tip_after_request == tip {
                 return txid_hex_list?
                     .iter()
@@ -1235,10 +1227,14 @@ impl ZebraJsonRpcSource {
 
     async fn require_chain_block(
         &self,
+        tip: BlockId,
         block: BlockId,
         operation: &'static str,
     ) -> Result<(), SourceError> {
-        if self.fetch_block_hash(block.height).await? == block.hash {
+        if tip == block
+            || (tip.height > block.height
+                && self.fetch_block_hash(block.height).await? == block.hash)
+        {
             Ok(())
         } else {
             Err(SourceError::ChainTipChangedDuringFetch {

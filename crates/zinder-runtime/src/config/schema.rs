@@ -73,6 +73,12 @@ pub struct ZinderConfig {
     /// `lightwalletd`-compatible gRPC/gRPC-Web server settings (`[compat]`).
     #[serde(default, skip_serializing_if = "CompatSection::is_empty")]
     pub compat: CompatSection,
+    /// Milliseconds the lightwalletd listener allows open calls to drain.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compat_grpc_drain_timeout_ms: Option<u64>,
+    /// Milliseconds the lightwalletd listener allows connections to close after drain.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compat_grpc_close_timeout_ms: Option<u64>,
     /// `ExplorerQuery` server settings (`[explorer]`).
     #[serde(default, skip_serializing_if = "ExplorerSection::is_empty")]
     pub explorer: ExplorerSection,

@@ -1,7 +1,7 @@
 //! gRPC routes for canonical and node-backed light-wallet serving.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     convert::Infallible,
     num::NonZeroU32,
     pin::Pin,
@@ -11,7 +11,11 @@ use std::{
     vec::IntoIter,
 };
 
-use futures_util::stream::try_unfold;
+use futures_util::{
+    FutureExt as _,
+    future::{BoxFuture, WeakShared},
+    stream::try_unfold,
+};
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use tokio::{
     sync::mpsc,
@@ -20,9 +24,10 @@ use tokio::{
 use tokio_stream::{self as stream, Stream, StreamExt as _};
 use tonic::{Request, Response, Status, body::Body, server::NamedService, service::LayerExt as _};
 use tower::{Service, util::MapResponseLayer};
+use tracing::Instrument as _;
 use zinder_core::{
     BlockHeight, BlockId, ChainEpoch, RawTransactionBytes, SubtreeRootRange,
-    TransactionBroadcastOutcome, TransactionId,
+    TransactionBroadcastOutcome, TransactionId, TransactionLocation,
     wire::{decode_internal_transaction_id, encode_internal_transaction_id},
 };
 use zinder_proto::{compat::lightwalletd, status_for_reason, v1::ops::ErrorReason};
@@ -60,6 +65,48 @@ pub struct NodeBackedLightWallet {
     slot: CanonicalReaderSlot,
     query: LightWalletNodeQuery,
     reads: ForwardedReadLimit,
+    fees: FeeReads,
+}
+
+type FeeRead = BoxFuture<'static, Result<lightwalletd::StandardFee, Status>>;
+
+#[derive(Clone, Default)]
+struct FeeReads(Arc<parking_lot::Mutex<HashMap<BlockId, WeakShared<FeeRead>>>>);
+
+impl FeeReads {
+    async fn get(
+        &self,
+        tip: BlockId,
+        node: &ZebraJsonRpcSource,
+    ) -> Result<lightwalletd::StandardFee, Status> {
+        let flight = {
+            let mut running = self.0.lock();
+            running
+                .get(&tip)
+                .and_then(WeakShared::upgrade)
+                .unwrap_or_else(|| {
+                    running.retain(|_, flight| flight.upgrade().is_some());
+                    let registry = self.clone();
+                    let node = node.clone();
+                    let flight = async move {
+                        let response = standard_fee_response(
+                            node.standard_fee().await.map_err(QueryError::Node),
+                        )
+                        .map(Response::into_inner);
+                        // An arrival after this node reply must start a fresh read.
+                        registry.0.lock().remove(&tip);
+                        response
+                    }
+                    .boxed()
+                    .shared();
+                    if let Some(weak) = flight.downgrade() {
+                        running.insert(tip, weak);
+                    }
+                    flight
+                })
+        };
+        flight.await
+    }
 }
 
 impl LightwalletdGrpcAdapter<NodeBackedLightWallet> {
@@ -85,7 +132,12 @@ impl LightwalletdGrpcAdapter<NodeBackedLightWallet> {
             replay_waiters_per_slot,
         )
         .with_current_reader_check(move |reader| current_check.is_current(reader));
-        Self::new(NodeBackedLightWallet { slot, query, reads })
+        Self::new(NodeBackedLightWallet {
+            slot,
+            query,
+            reads,
+            fees: FeeReads::default(),
+        })
     }
 
     /// Wraps this adapter in a tonic service with request field bounds and
@@ -496,6 +548,7 @@ impl NodeBackedLightWallet {
                 pending: vec![(range.start_height, range.end_height)],
                 served: view.tip,
                 page: IntoIter::default(),
+                locations: IntoIter::default(),
                 page_range: (range.start_height, range.end_height),
                 last_position: None,
                 deadline,
@@ -742,6 +795,8 @@ fn utxo_reply(
     })
 }
 
+const HISTORY_LOCATION_BATCH_SIZE: usize = 32;
+
 /// A forwarded address-history stream bound to the served tip it started at.
 ///
 /// Every page request proves the node holds that tip, and every row must be a
@@ -756,6 +811,7 @@ struct NodeAddressHistory {
     pending: Vec<(BlockHeight, BlockHeight)>,
     served: BlockId,
     page: IntoIter<TransactionId>,
+    locations: IntoIter<Option<TransactionLocation>>,
     page_range: (BlockHeight, BlockHeight),
     last_position: Option<(BlockHeight, u32)>,
     /// When the whole request, stream included, must end.
@@ -914,29 +970,32 @@ impl NodeAddressHistory {
         }
     }
 
-    /// Reads the canonical evidence without keeping the reader across node calls.
-    async fn served_location(
-        &self,
-        id: TransactionId,
-        admission: &HistoryAdmission,
-    ) -> Result<MinedTransactionDigest, Status> {
+    async fn read_locations(&mut self, admission: &HistoryAdmission) -> Result<(), Status> {
+        let ids = self
+            .page
+            .by_ref()
+            .take(HISTORY_LOCATION_BATCH_SIZE)
+            .collect::<Vec<_>>();
         let permit = admission.reserve_evidence()?;
         let reader = self.slot.capture();
         let served = self.served;
-        let span = tracing::Span::current();
-        let task = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            span.in_scope(|| {
-                read_on_blocking_thread(history_transaction_evidence(&reader, served, id))
-            })
-        });
-        tracing::trace!(
-            target: "zinder::compat_lightwalletd",
-            "queued forwarded address history evidence"
-        );
-        task.await.map_err(|error| {
+        self.locations = tokio::spawn(
+            async move {
+                let _permit = permit;
+                tracing::trace!(
+                    target: "zinder::compat_lightwalletd",
+                    "queued forwarded address history evidence"
+                );
+                history_transaction_evidence(&reader, served, &ids).await
+            }
+            .in_current_span(),
+        )
+        .await
+        .map_err(|error| {
             Status::unavailable(format!("address history evidence read failed: {error}"))
-        })?
+        })??
+        .into_iter();
+        Ok(())
     }
 
     /// Returns the next row: the served location and digest of the next
@@ -952,8 +1011,10 @@ impl NodeAddressHistory {
         admission: &HistoryAdmission,
     ) -> Result<Option<lightwalletd::RawTransaction>, Status> {
         loop {
-            if let Some(id) = self.page.next() {
-                let mined = self.served_location(id, admission).await?;
+            if let Some(location) = self.locations.next() {
+                let mined =
+                    MinedTransactionDigest::from_location(location.ok_or_else(history_changed)?)
+                        .map_err(|error| status_from_query_error(&error))?;
                 let position = (
                     mined.location.block_height,
                     mined.location.tx_index_in_block,
@@ -984,6 +1045,10 @@ impl NodeAddressHistory {
                     height: u64::from(position.0.value()),
                 }));
             }
+            if !self.page.as_slice().is_empty() {
+                self.read_locations(admission).await?;
+                continue;
+            }
             if self.pending.is_empty() {
                 self.verify_served_tip().await?;
                 return Ok(None);
@@ -1009,8 +1074,8 @@ fn history_transaction_status(error: ForwardedTransactionError) -> Status {
 async fn history_transaction_evidence(
     reader: &ServedCanonicalReader,
     served: BlockId,
-    id: TransactionId,
-) -> Result<MinedTransactionDigest, Status> {
+    ids: &[TransactionId],
+) -> Result<Vec<Option<TransactionLocation>>, Status> {
     let epoch = reader.chain_epoch();
     if BlockId::new(epoch.visible_tip_height, epoch.visible_tip_hash) != served
         && reader
@@ -1021,12 +1086,10 @@ async fn history_transaction_evidence(
     {
         return Err(history_changed());
     }
-    let location = reader
-        .mined_transaction_location(id)
+    reader
+        .transaction_locations(ids)
         .await
-        .map_err(storage_status)?
-        .ok_or_else(history_changed)?;
-    MinedTransactionDigest::from_location(location).map_err(|error| status_from_query_error(&error))
+        .map_err(storage_status)
 }
 
 fn history_deadline_exceeded() -> Status {
@@ -1284,7 +1347,7 @@ impl CompatBackend for NodeBackedLightWallet {
     async fn standard_fee(&self) -> Result<Response<lightwalletd::StandardFee>, Status> {
         let view = served_view(&self.slot.capture())?;
         let node = self.node(&view).await?;
-        standard_fee_response(node.standard_fee().await.map_err(QueryError::Node))
+        self.fees.get(view.tip, node).await.map(Response::new)
     }
 }
 

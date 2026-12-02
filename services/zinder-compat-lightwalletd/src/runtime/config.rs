@@ -46,6 +46,8 @@ use crate::{
 #[derive(Clone, Debug)]
 pub struct LightwalletdConfig {
     profile: Option<DeploymentProfile>,
+    pub(super) grpc_drain_timeout: Duration,
+    pub(super) grpc_close_timeout: Duration,
     /// Target Zcash network.
     pub network: Network,
     /// Compatibility serving mode.
@@ -389,6 +391,12 @@ pub fn lightwalletd_config_toml(
             }),
         ingest_control,
         compat: build_compat_section(config),
+        compat_grpc_drain_timeout_ms: Some(zinder_runtime::duration_as_millis_u64(
+            config.grpc_drain_timeout,
+        )),
+        compat_grpc_close_timeout_ms: Some(zinder_runtime::duration_as_millis_u64(
+            config.grpc_close_timeout,
+        )),
         node: config
             .broadcaster
             .as_ref()
@@ -619,6 +627,14 @@ pub fn resolve_lightwalletd_config_from_raw(
         grpc_web,
         cors_origins,
         response_compression: config.compat.response_compression,
+        grpc_drain_timeout: config.compat_grpc_drain_timeout_ms.map_or(
+            zinder_runtime::GRPC_SERVER_DRAIN_TIMEOUT,
+            Duration::from_millis,
+        ),
+        grpc_close_timeout: config.compat_grpc_close_timeout_ms.map_or(
+            zinder_runtime::GRPC_SERVER_CLOSE_TIMEOUT,
+            Duration::from_millis,
+        ),
         ops_listen_addr,
         observability: config.observability,
         allow_public_bind,
@@ -1067,6 +1083,27 @@ mod tests {
     )]
 
     use super::*;
+
+    #[test]
+    fn grpc_shutdown_timeouts_load_and_render() -> Result<(), Box<dyn std::error::Error>> {
+        let env = [
+            ("ZINDER_DEPLOYMENT__PROFILE", "light-wallet"),
+            ("ZINDER_NETWORK__NAME", "zcash-regtest"),
+            ("ZINDER_NODE__JSON_RPC_ADDR", "http://127.0.0.1:18232"),
+            ("ZINDER_INGEST_CONTROL__ADDR", "http://127.0.0.1:9081"),
+            ("ZINDER_COMPAT_GRPC_DRAIN_TIMEOUT_MS", "6000"),
+            ("ZINDER_COMPAT_GRPC_CLOSE_TIMEOUT_MS", "1000"),
+        ]
+        .map(|(key, setting)| (key.to_owned(), setting.to_owned()));
+        let config =
+            load_lightwalletd_config_with_env(None, LightwalletdConfigOverrides::default(), env)?;
+        assert_eq!(config.grpc_drain_timeout, Duration::from_secs(6));
+        assert_eq!(config.grpc_close_timeout, Duration::from_secs(1));
+        let rendered = lightwalletd_config_toml(&config)?;
+        assert!(rendered.contains("compat_grpc_drain_timeout_ms = 6000"));
+        assert!(rendered.contains("compat_grpc_close_timeout_ms = 1000"));
+        Ok(())
+    }
 
     #[test]
     fn postgres_storage_resolves_light_wallet_and_redacts_secrets()

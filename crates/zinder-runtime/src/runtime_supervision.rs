@@ -17,8 +17,8 @@
 //! 4. It ends every call the listener still serves. Once it has, no handler
 //!    future or response body of the listener remains, and each ended
 //!    response sends its status before any more data.
-//! 5. If the drain timed out, it waits up to [`GRPC_SERVER_CLOSE_TIMEOUT`]
-//!    for the server to send those statuses and close its connections.
+//! 5. If the drain timed out, it waits up to the close timeout for the server
+//!    to send those statuses and close its connections.
 //! 6. It cancels [`SupervisedRuntime::serving_drained`], which lets the
 //!    serving publishers release their generations.
 //! 7. It waits for every task and reports each task that failed.
@@ -49,7 +49,7 @@ use crate::{
     public_grpc_server::{OpenGrpcCalls, supervised_grpc_layers, supervised_router},
 };
 
-/// Longest a supervised gRPC server may drain after the runtime starts
+/// Default time a supervised gRPC server may drain after the runtime starts
 /// stopping before its open calls are ended.
 ///
 /// A graceful drain waits for every open call, and a block-range stream to a
@@ -58,7 +58,7 @@ use crate::{
 /// 20-second grace window, with room left for secondary teardown.
 pub const GRPC_SERVER_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Longest a supervised gRPC server may take, once the calls it still served
+/// Default time a supervised gRPC server may take, once the calls it still served
 /// at the drain deadline have ended, to send them their status and close its
 /// connections.
 ///
@@ -95,6 +95,7 @@ pub struct SupervisedRuntime {
     serving_drained: CancellationToken,
     open_calls: Arc<OpenGrpcCalls>,
     grpc_drain_timeout: Duration,
+    grpc_close_timeout: Duration,
     grpc_send_stall_timeout: Duration,
 }
 
@@ -110,17 +111,22 @@ impl SupervisedRuntime {
             serving_drained: CancellationToken::new(),
             open_calls: Arc::new(OpenGrpcCalls::default()),
             grpc_drain_timeout: GRPC_SERVER_DRAIN_TIMEOUT,
+            grpc_close_timeout: GRPC_SERVER_CLOSE_TIMEOUT,
             grpc_send_stall_timeout: DEFAULT_GRPC_SEND_STALL_TIMEOUT,
         }
     }
 
-    /// Replaces the gRPC drain timeout.
-    ///
-    /// Production runtimes keep [`GRPC_SERVER_DRAIN_TIMEOUT`]. This form
-    /// exists so tests can reach the drain deadline quickly.
+    /// Replaces the time allowed for open gRPC calls to finish during shutdown.
     #[must_use]
     pub const fn with_grpc_drain_timeout(mut self, grpc_drain_timeout: Duration) -> Self {
         self.grpc_drain_timeout = grpc_drain_timeout;
+        self
+    }
+
+    /// Replaces the time the listener has to close connections after a drain timeout.
+    #[must_use]
+    pub const fn with_grpc_close_timeout(mut self, grpc_close_timeout: Duration) -> Self {
+        self.grpc_close_timeout = grpc_close_timeout;
         self
     }
 
@@ -413,7 +419,7 @@ impl SupervisedRuntime {
     }
 
     /// Waits for the gRPC server to send the calls it ended their status and
-    /// close its connections, giving up after [`GRPC_SERVER_CLOSE_TIMEOUT`].
+    /// close its connections, giving up after the configured close timeout.
     async fn close_grpc_server<Server>(
         &self,
         server: Pin<&mut Server>,
@@ -421,14 +427,14 @@ impl SupervisedRuntime {
     where
         Server: Future<Output = Result<(), std::io::Error>>,
     {
-        if let Ok(server_outcome) = tokio::time::timeout(GRPC_SERVER_CLOSE_TIMEOUT, server).await {
+        if let Ok(server_outcome) = tokio::time::timeout(self.grpc_close_timeout, server).await {
             return server_outcome;
         }
         tracing::warn!(
             target: "zinder::runtime",
             event = "runtime_grpc_close_timed_out",
             service = self.service.binary_name(),
-            timeout_seconds = GRPC_SERVER_CLOSE_TIMEOUT.as_secs_f64(),
+            timeout_seconds = self.grpc_close_timeout.as_secs_f64(),
             "gRPC server did not close its connections after its open calls ended; their clients may not receive the calls' status"
         );
         Ok(())
@@ -726,6 +732,7 @@ mod tests {
             Arc,
             atomic::{AtomicBool, Ordering},
         },
+        time::Duration,
     };
 
     use tokio::task::JoinHandle;
@@ -1122,6 +1129,23 @@ mod tests {
             started_at.elapsed(),
             GRPC_SERVER_DRAIN_TIMEOUT + GRPC_SERVER_CLOSE_TIMEOUT
         );
+        assert!(serving_drained.is_cancelled());
+    }
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_obeys_configured_drain_and_close_timeouts() {
+        let runtime = SupervisedRuntime::new(RuntimeService::CompatLightwalletd)
+            .with_grpc_drain_timeout(Duration::from_secs(6))
+            .with_grpc_close_timeout(Duration::from_secs(1));
+        let serving_drained = runtime.serving_drained();
+        runtime.shutdown_request().request();
+        let started_at = tokio::time::Instant::now();
+
+        let outcome = runtime
+            .supervise(future::pending(), SupervisedTasks::new(), || {})
+            .await;
+
+        assert!(outcome.is_ok());
+        assert_eq!(started_at.elapsed(), Duration::from_secs(7));
         assert!(serving_drained.is_cancelled());
     }
 }
