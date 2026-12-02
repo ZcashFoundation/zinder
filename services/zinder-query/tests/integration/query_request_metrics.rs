@@ -18,9 +18,9 @@ use zinder_core::{
 use zinder_proto::v1::wallet::{self, wallet_query_server::WalletQuery as WalletQueryService};
 use zinder_query::{
     AdmittedIngestControl, MAX_TRANSPARENT_ADDRESS_BALANCE_ADDRESSES, RocksDbCanonicalReader,
-    RocksDbWalletReader, TransparentAddressTxIdsInRangeRequest,
-    TransparentAddressUnspentOutputsRequest, WalletEndpointMetadata, WalletQueryApi,
-    WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
+    RocksDbWalletReader, TransparentAddressTxIdsInRangeRequest, WalletEndpointMetadata,
+    WalletQueryApi, WalletQueryGrpcAdapter, WalletServingPairSlot, WalletServingQuery,
+    WalletServingReadPair,
 };
 use zinder_store::{ChainEventStreamFamily, EventStreamStartPosition, event_stream_start_message};
 use zinder_testkit::{
@@ -232,8 +232,10 @@ fn shared_serving_query_records_validation_failures() -> eyre::Result<()> {
     let exposition = render_metrics_of(async {
         let (query, _store_fixture) = shared_serving_query()?;
         let inverted = query
-            .compact_blocks_in_range(
+            .compact_blocks_in_range_up_to(
                 BlockHeightRange::inclusive(BlockHeight::new(2), BlockHeight::new(1)),
+                zinder_store::HeightOrder::Ascending,
+                usize::MAX,
                 None,
             )
             .await;
@@ -265,7 +267,6 @@ fn shared_serving_query_records_validation_failures() -> eyre::Result<()> {
 /// Operations that each `WalletServingQuery` request records exactly once.
 const SERVING_QUERY_OPERATIONS: &[&str] = &[
     "network_upgrade_activations",
-    "chain_value_pools_at_tip",
     "visible_tip_block",
     "settled_tip_block",
     "block_id_by_selector",
@@ -275,9 +276,7 @@ const SERVING_QUERY_OPERATIONS: &[&str] = &[
     "full_block_at",
     "full_blocks_in_range",
     "transaction_by_id",
-    "transaction_at_block_index",
-    "raw_transaction",
-    "transparent_address_unspent_outputs",
+    "transparent_addresses_unspent_outputs",
     "transparent_address_tx_ids_in_range",
     "transparent_address_balance",
     "tree_state_at",
@@ -394,7 +393,6 @@ fn transparent_address_balance_records_its_own_rejection() -> eyre::Result<()> {
 async fn request_every_block_read(query: &WalletServingQuery<()>) {
     let first = BlockHeight::new(1);
     let _ = query.network_upgrade_activations().await;
-    let _ = query.chain_value_pools_at_tip().await;
     let _ = query.visible_tip_block(None).await;
     let _ = query.settled_tip_block(None).await;
     let _ = query
@@ -405,7 +403,12 @@ async fn request_every_block_read(query: &WalletServingQuery<()>) {
         .await;
     let _ = query.compact_block_at(first, None).await;
     let _ = query
-        .compact_blocks_in_range(BlockHeightRange::inclusive(first, first), None)
+        .compact_blocks_in_range_up_to(
+            BlockHeightRange::inclusive(first, first),
+            zinder_store::HeightOrder::Ascending,
+            usize::MAX,
+            None,
+        )
         .await;
     let _ = query.full_block_at(first, None).await;
     let _ = query
@@ -427,11 +430,7 @@ async fn request_every_block_read(query: &WalletServingQuery<()>) {
 
 async fn request_every_transaction_read(query: &WalletServingQuery<()>) {
     let transaction_id = TransactionId::from_bytes([0x22; 32]);
-    let _ = query.transaction(transaction_id, None).await;
-    let _ = query
-        .transaction_at_block_index(BlockHeight::new(1), 0, None)
-        .await;
-    let _ = query.raw_transaction(transaction_id, None).await;
+    let _ = query.transaction(transaction_id, None, None).await;
     let _ = query
         .broadcast_transaction(RawTransactionBytes::new(vec![0x00]))
         .await;
@@ -441,13 +440,7 @@ async fn request_every_transaction_read(query: &WalletServingQuery<()>) {
 async fn request_every_transparent_read(query: &WalletServingQuery<()>) {
     let address_script_hash = TransparentAddressScriptHash::from_bytes([0x11; 32]);
     let _ = query
-        .transparent_address_unspent_outputs(
-            TransparentAddressUnspentOutputsRequest {
-                address_script_hash,
-                start_height: BlockHeight::new(0),
-            },
-            None,
-        )
+        .transparent_addresses_unspent_outputs(vec![address_script_hash], BlockHeight::new(0), None)
         .await;
     let _ = query
         .transparent_address_tx_ids_in_range(

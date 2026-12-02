@@ -142,7 +142,7 @@ async fn transaction_returns_indexed_transaction() -> eyre::Result<()> {
     let (wallet_query, _store_fixture) = serving_query_over(&chain)?;
     let chain_epoch = wallet_query.visible_tip_block(None).await?.chain_epoch;
 
-    let response = wallet_query.transaction(transaction_id, None).await?;
+    let response = wallet_query.transaction(transaction_id, None, None).await?;
 
     assert_eq!(response.chain_epoch, chain_epoch);
     let TxStatus::Mined(mined) = response.status else {
@@ -171,7 +171,7 @@ async fn transaction_omits_bytes_when_blob_is_not_retained() -> eyre::Result<()>
     let chain = chain_with_transaction(RawBlobRetention::None, transaction_id)?;
     let (wallet_query, _store_fixture) = serving_query_over(&chain)?;
 
-    let response = wallet_query.transaction(transaction_id, None).await?;
+    let response = wallet_query.transaction(transaction_id, None, None).await?;
 
     let TxStatus::Mined(mined) = response.status else {
         return Err(eyre!("expected mined transaction status, got {response:?}"));
@@ -192,7 +192,7 @@ async fn transaction_reports_unavailable_for_unknown_id() -> eyre::Result<()> {
     let chain_epoch = wallet_query.visible_tip_block(None).await?.chain_epoch;
 
     let response = wallet_query
-        .transaction(TransactionId::from_bytes([0xCD; 32]), None)
+        .transaction(TransactionId::from_bytes([0xCD; 32]), None, None)
         .await?;
 
     assert_eq!(response.chain_epoch, chain_epoch);
@@ -233,7 +233,7 @@ async fn transaction_miss_below_checkpoint_reports_history_unavailable() -> eyre
     for at_epoch_id in [None, Some(chain_epoch.id)] {
         // A transaction mined above the floor is still located.
         let retained = wallet_query
-            .transaction(retained_transaction_id, at_epoch_id)
+            .transaction(retained_transaction_id, at_epoch_id, None)
             .await?;
         let TxStatus::Mined(mined) = retained.status else {
             return Err(eyre!(
@@ -243,7 +243,7 @@ async fn transaction_miss_below_checkpoint_reports_history_unavailable() -> eyre
         assert_eq!(mined.location.block_height, retained_block.height);
 
         let outcome = wallet_query
-            .transaction(TransactionId::from_bytes([0xCD; 32]), at_epoch_id)
+            .transaction(TransactionId::from_bytes([0xCD; 32]), at_epoch_id, None)
             .await;
         assert!(
             matches!(

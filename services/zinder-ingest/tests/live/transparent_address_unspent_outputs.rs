@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 use tokio_stream::StreamExt as _;
 use zinder_core::TransparentAddressScriptHash;
 use zinder_core::{BlockHeight, Network};
-use zinder_query::{TransparentAddressUnspentOutputsRequest, WalletQueryApi, WalletServingQuery};
+use zinder_query::{WalletQueryApi, WalletServingQuery};
 use zinder_testkit::live::{init, require_live_for};
 use zinder_testkit::{TRANSPARENT_BROADCAST_TEST_SEED, TransparentTestKey};
 
@@ -62,13 +62,7 @@ async fn transparent_address_unspent_outputs_surface_through_typed_wallet_query(
     hasher.update(test_key.address_script_bytes());
     let address_script_hash = TransparentAddressScriptHash::from_bytes(hasher.finalize().into());
     let outputs: Vec<_> = wallet_query
-        .transparent_address_unspent_outputs(
-            TransparentAddressUnspentOutputsRequest {
-                address_script_hash,
-                start_height: BlockHeight::new(0),
-            },
-            None,
-        )
+        .transparent_addresses_unspent_outputs(vec![address_script_hash], BlockHeight::new(0), None)
         .await?
         .collect::<Result<_, _>>()
         .await?;

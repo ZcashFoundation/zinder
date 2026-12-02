@@ -55,6 +55,21 @@ impl BroadcastByteBudget {
         }
     }
 
+    /// Validates `transaction_bytes` against [`zinder_core::MAX_RAW_TRANSACTION_BYTES`]
+    /// and reserves that many bytes from this budget.
+    pub(crate) fn try_reserve_transaction(
+        &self,
+        transaction_bytes: usize,
+    ) -> Result<BroadcastReservation, QueryError> {
+        if transaction_bytes > zinder_core::MAX_RAW_TRANSACTION_BYTES {
+            return Err(QueryError::BroadcastTransactionTooLarge {
+                actual: transaction_bytes,
+                maximum: zinder_core::MAX_RAW_TRANSACTION_BYTES,
+            });
+        }
+        self.try_reserve(transaction_bytes)
+    }
+
     /// Reserves `transaction_bytes` of the budget until the returned
     /// reservation and every clone of it are dropped.
     ///

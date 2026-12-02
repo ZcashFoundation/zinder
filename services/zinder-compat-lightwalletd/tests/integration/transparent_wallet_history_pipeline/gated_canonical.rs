@@ -11,7 +11,7 @@ use tokio::sync::{Notify, Semaphore};
 use zinder_core::{
     BlockBlobArtifact, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange,
     CanonicalHistoryBounds, ChainEpoch, CompactBlockArtifact, Network, SubtreeRootArtifact,
-    SubtreeRootRange, TransactionBlobArtifact, TransactionId,
+    SubtreeRootRange, TransactionId,
 };
 use zinder_query::{CanonicalReader, IndexedTransaction, RocksDbCanonicalReader, StorageReadError};
 use zinder_store::{
@@ -202,13 +202,6 @@ impl CanonicalReader for GatedBatchCanonicalReader {
         self.inner.mined_transactions(transaction_ids).await
     }
 
-    async fn transaction_blob_by_id(
-        &self,
-        transaction_id: TransactionId,
-    ) -> Result<TransactionBlobArtifact, StorageReadError> {
-        self.inner.transaction_blob_by_id(transaction_id).await
-    }
-
     async fn tree_state_checkpoint_at_or_before(
         &self,
         height: BlockHeight,
@@ -226,25 +219,17 @@ impl CanonicalReader for GatedBatchCanonicalReader {
     async fn tree_state_lookup(
         &self,
         height: BlockHeight,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<Option<TreeStateLookup>, StorageReadError> {
-        self.inner.tree_state_lookup(height).await
+        self.inner.tree_state_lookup(height, cancel).await
     }
 
     async fn replay_tree_state(
         &self,
         replay: TreeStateReplay,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<Option<TreeStateReplayOutcome>, StorageReadError> {
-        self.inner.replay_tree_state(replay).await
-    }
-
-    async fn replay_tree_state_until_cancelled(
-        &self,
-        replay: TreeStateReplay,
-        cancelled: Arc<std::sync::atomic::AtomicBool>,
-    ) -> Result<Option<TreeStateReplayOutcome>, StorageReadError> {
-        self.inner
-            .replay_tree_state_until_cancelled(replay, cancelled)
-            .await
+        self.inner.replay_tree_state(replay, cancel).await
     }
 
     async fn subtree_roots(

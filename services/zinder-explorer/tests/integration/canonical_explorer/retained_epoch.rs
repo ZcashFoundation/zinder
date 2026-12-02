@@ -30,10 +30,11 @@ use zinder_proto::v1::explorer::{
 use zinder_proto::v1::ingest::{
     self, CanonicalWriterFence, CanonicalWriterStatusResponse,
     canonical_control_server::{CanonicalControl, CanonicalControlServer},
+    ingest_control_server::IngestControlServer,
 };
 use zinder_proto::v1::ops::ErrorReason;
 use zinder_query::{
-    EpochPinRetention, WalletServingPairConfig, WalletServingPairPublisher,
+    AdmittedIngestControl, EpochPinRetention, WalletServingPairConfig, WalletServingPairPublisher,
     WalletServingPairTeardownError, WalletServingReadiness,
 };
 use zinder_runtime::{AuthenticatedChannel, Readiness, ReadinessState};
@@ -41,7 +42,9 @@ use zinder_store::{
     CanonicalEventHistoryRequest, CanonicalStoreRequirements, RawBlobRetention,
     RocksDbCanonicalStore, RocksDbResourceBudget,
 };
-use zinder_testkit::{IngestControlFixture, sample_regtest_upgrade_activations};
+use zinder_testkit::{
+    IngestControlFixture, IngestControlFixtureService, sample_regtest_upgrade_activations,
+};
 use zinder_wallet_rocksdb::{
     RocksDbWalletBuildOptions, RocksDbWalletBuildOutcome, build_wallet_from_canonical,
 };
@@ -232,11 +235,13 @@ impl TwoServingEpochs {
 
         let writer_status = Arc::new(Mutex::new(writer_status_for(&canonical_primary)));
         let writer_status_server = serve_writer_status(Arc::clone(&writer_status)).await?;
-        let (publisher, slot) = WalletServingPairPublisher::bootstrap_from_writer_status_endpoint(
+        let writer_endpoint = format!("http://{}", writer_status_server.addr);
+        let admitted_control =
+            AdmittedIngestControl::connect(&writer_endpoint, None, Network::ZcashRegtest).await?;
+        let (publisher, slot) = WalletServingPairPublisher::bootstrap_with_admitted_ingest_control(
             config,
-            WalletServingReadiness::pair_only(Readiness::new(ReadinessState::starting())),
-            &format!("http://{}", writer_status_server.addr),
-            None,
+            WalletServingReadiness::new(Readiness::new(ReadinessState::starting())),
+            &admitted_control,
         )
         .await?;
         let publisher_cancel = CancellationToken::new();
@@ -393,6 +398,9 @@ async fn serve_writer_status(
     let task = tokio::spawn(async move {
         Server::builder()
             .add_service(CanonicalControlServer::new(WriterStatus(status)))
+            .add_service(IngestControlServer::new(IngestControlFixtureService::new(
+                Network::ZcashRegtest,
+            )))
             .serve_with_incoming_shutdown(
                 TcpListenerStream::new(listener),
                 shutdown.cancelled_owned(),

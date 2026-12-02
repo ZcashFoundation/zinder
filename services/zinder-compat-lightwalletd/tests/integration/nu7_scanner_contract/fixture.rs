@@ -113,6 +113,7 @@ pub(super) fn scanner_chain(
 /// live tail.
 pub(super) struct ServedChain {
     pub(super) query: WalletServingQuery<()>,
+    pub(super) pair: Arc<WalletServingReadPair>,
     _store: WalletServingStoreFixture,
 }
 
@@ -147,7 +148,10 @@ pub(super) fn serve_store(mut store: WalletServingStoreFixture) -> eyre::Result<
         Arc::new(RocksDbWalletReader::new(wallet)),
     )?);
     Ok(ServedChain {
-        query: WalletServingQuery::from_serving_pair_slot(WalletServingPairSlot::new(pair)),
+        query: WalletServingQuery::from_serving_pair_slot(WalletServingPairSlot::new(Arc::clone(
+            &pair,
+        ))),
+        pair,
         _store: store,
     })
 }

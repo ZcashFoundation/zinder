@@ -9,11 +9,10 @@ use zebra_chain::transparent::Address as ZebraTransparentAddress;
 use zinder_core::{
     BlockBlobArtifact, BlockHeight, BroadcastAccepted, BroadcastDuplicate,
     BroadcastInvalidEncoding, BroadcastQueued, BroadcastRejected, BroadcastRejectionReason,
-    BroadcastUnknown, ChainEpoch, ChainValuePoolsAtTip, CompactBlockArtifact,
-    MinedTransactionChainContext, Network, NetworkUpgradeActivations, ShieldedProtocol,
-    SubtreeRootArtifact, TransactionBroadcastOutcome, TransactionLocation,
-    TransparentAddressScriptHash, TransparentAddressTxIndexArtifact, TransparentOutPoint,
-    TransparentUnspentOutput, TxStatus,
+    BroadcastUnknown, ChainEpoch, CompactBlockArtifact, MinedTransactionChainContext, Network,
+    NetworkUpgradeActivations, ShieldedProtocol, SubtreeRootArtifact, TransactionBroadcastOutcome,
+    TransactionLocation, TransparentAddressScriptHash, TransparentAddressTxIndexArtifact,
+    TransparentOutPoint, TransparentUnspentOutput, TxStatus,
     wire::{encode_rpc_block_hash_hex, encode_rpc_merkle_root_hex, encode_rpc_transaction_id_hex},
 };
 use zinder_proto::v1::{ops, wallet};
@@ -44,29 +43,6 @@ pub(super) fn build_network_upgrade_activations_response(
                 consensus_branch_id: activation.branch_id.value(),
                 name: activation.name.clone(),
                 activation_height: activation.activation_height.value(),
-            })
-            .collect(),
-    }
-}
-
-/// Encodes chain-wide value-pool totals read from the query's admitted node
-/// source.
-pub(super) fn build_chain_value_pools_at_tip_response(
-    response: ChainValuePoolsAtTip,
-) -> wallet::ChainValuePoolsAtTipResponse {
-    wallet::ChainValuePoolsAtTipResponse {
-        chain_view: Some(build_chain_view_message(response.chain_epoch)),
-        source_tip: Some(wallet::BlockTip {
-            height: response.source_tip.height.value(),
-            hash: encode_rpc_block_hash_hex(response.source_tip.hash),
-        }),
-        pools: response
-            .pools
-            .into_iter()
-            .map(|pool| wallet::ChainValuePool {
-                id: pool.id,
-                monitored: pool.monitored,
-                chain_value_zat: pool.chain_value_zat,
             })
             .collect(),
     }

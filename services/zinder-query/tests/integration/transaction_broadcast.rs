@@ -717,7 +717,10 @@ async fn broadcast_transaction_does_not_mutate_chain_epoch() -> eyre::Result<()>
         chain_epoch
     );
     assert!(matches!(
-        wallet_query.transaction(transaction_id, None).await?.status,
+        wallet_query
+            .transaction(transaction_id, None, None)
+            .await?
+            .status,
         zinder_core::TxStatus::NotFound
     ));
 

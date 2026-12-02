@@ -7,17 +7,19 @@ use zinder_core::{
     TransactionBroadcastOutcome,
 };
 use zinder_source::{SourceError, TransactionBroadcaster, ZebraJsonRpcSource};
-use zinder_store::{ArtifactFamily, BlockHashLookup};
+use zinder_store::BlockHashLookup;
 
 use crate::{
-    ArtifactKey, CanonicalReader, QueryError, RocksDbCanonicalReader, ServedTreeStateHex,
-    SubtreeRoots, TreeState,
+    CanonicalReader, QueryError, RocksDbCanonicalReader, ServedTreeStateHex, SubtreeRoots,
+    TreeState,
     broadcast_byte_budget::BroadcastByteBudget,
     tree_state_replay_limit::{
         ReaderGeneration, ReadyState, ReplayKey, Selection, TreeStateReplayLimit,
         read_missing_height,
     },
-    wallet_serving_query::{canonical_subtree_roots, tree_state_response},
+    wallet_serving_query::{
+        canonical_latest_tree_state_checkpoint, canonical_subtree_roots, tree_state_response,
+    },
 };
 
 /// The canonical fence and upgrade schedule of one captured reader, which a
@@ -217,13 +219,7 @@ impl LightWalletNodeQuery {
         &self,
         bytes: RawTransactionBytes,
     ) -> Result<TransactionBroadcastOutcome, QueryError> {
-        if bytes.len() > zinder_core::MAX_RAW_TRANSACTION_BYTES {
-            return Err(QueryError::BroadcastTransactionTooLarge {
-                actual: bytes.len(),
-                maximum: zinder_core::MAX_RAW_TRANSACTION_BYTES,
-            });
-        }
-        let reservation = BroadcastByteBudget::process().try_reserve(bytes.len())?;
+        let reservation = BroadcastByteBudget::process().try_reserve_transaction(bytes.len())?;
         let node = self
             .verified_current_node()
             .await
@@ -410,14 +406,8 @@ impl LightWalletNodeQuery {
 
 async fn latest_checkpoint(reader: &RocksDbCanonicalReader) -> Result<TreeState, QueryError> {
     let epoch = reader.chain_epoch();
-    let checkpoint = reader
-        .tree_state_checkpoint_at_or_before(epoch.visible_tip_height)
-        .await
-        .map_err(QueryError::canonical_read)?
-        .ok_or(QueryError::ArtifactUnavailable {
-            family: ArtifactFamily::TreeState,
-            key: ArtifactKey::BlockHeight(epoch.visible_tip_height),
-        })?;
+    let checkpoint =
+        canonical_latest_tree_state_checkpoint(reader, epoch.visible_tip_height).await?;
     Ok(tree_state_response(epoch, checkpoint))
 }
 

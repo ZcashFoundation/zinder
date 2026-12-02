@@ -464,7 +464,10 @@ impl ServedChain {
     }
 
     async fn mined(&self, transaction_id: TransactionId) -> Result<MinedTransaction> {
-        let status = self.wallet_query.transaction(transaction_id, None).await?;
+        let status = self
+            .wallet_query
+            .transaction(transaction_id, None, None)
+            .await?;
         let TransactionStatus {
             status: TxStatus::Mined(mined),
             ..

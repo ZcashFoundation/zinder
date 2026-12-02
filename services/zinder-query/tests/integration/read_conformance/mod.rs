@@ -87,7 +87,6 @@ macro_rules! canonical_reader_conformance {
             byte_bounded_ranges_keep_whole_blocks_from_the_first_end,
             block_blob_reads_follow_raw_blob_retention,
             mined_transactions_are_found_or_proven_absent,
-            transaction_bytes_name_the_missing_artifact,
             a_checkpointed_store_cannot_prove_an_absence,
             tree_states_are_stored_or_replayed,
             a_replay_reads_its_own_seed_not_one_built_outside_it,

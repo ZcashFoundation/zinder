@@ -3,24 +3,32 @@
 use std::{
     fmt, io,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
+use arc_swap::ArcSwap;
+use parking_lot::{Mutex, MutexGuard};
 use thiserror::Error;
-use tokio::sync::OnceCell;
+use tokio::{
+    sync::{Notify, OnceCell, watch},
+    time::Instant,
+};
 use tokio_util::sync::{CancellationToken, WaitForCancellationFuture};
-use zinder_core::{BlockHeight, BlockId, ChainEpoch, Network, NetworkUpgradeActivations};
+use zinder_core::{
+    BlockHeight, BlockId, ChainEpoch, ChainEpochId, Network, NetworkUpgradeActivations,
+};
 use zinder_store::{
-    ArtifactFamily, CanonicalActivationSchedule, CanonicalEventFence, ServedTreeState,
+    CanonicalActivationSchedule, CanonicalEventFence, RawBlobRetention, ServedTreeState,
 };
 use zinder_wallet_projection::{
     WalletCanonicalSourceIdentity, WalletProjectionReadyEvidence, WalletProjectionSourcePosition,
 };
 
 use crate::{
-    ArtifactKey, CanonicalReader, QueryError, WalletProjectionReader,
+    CanonicalReader, QueryError, WalletProjectionReader,
     tree_state_replay_limit::{CachedTreeState, ReadyState, StoredTreeState},
 };
 
@@ -251,6 +259,12 @@ impl WalletServingReadPair {
         self.chain_epoch
     }
 
+    /// Returns the raw-blob retention admitted by this pair's canonical store.
+    #[must_use]
+    pub fn raw_blob_retention(&self) -> RawBlobRetention {
+        self.canonical.raw_blob_retention()
+    }
+
     /// Tells the reads still holding this pair to stop, returning `true` the
     /// first time.
     pub(crate) fn revoke_reads(&self) -> bool {
@@ -338,15 +352,12 @@ impl WalletServingReadPair {
     ) -> Result<&Arc<CachedTreeState>, QueryError> {
         self.latest_tree_state_checkpoint
             .get_or_try_init(|| async {
-                let checkpoint = self
-                    .canonical
-                    .tree_state_checkpoint_at_or_before(self.chain_epoch.visible_tip_height)
-                    .await
-                    .map_err(QueryError::canonical_read)?
-                    .ok_or(QueryError::ArtifactUnavailable {
-                        family: ArtifactFamily::TreeState,
-                        key: ArtifactKey::BlockHeight(self.chain_epoch.visible_tip_height),
-                    })?;
+                let checkpoint =
+                    crate::wallet_serving_query::canonical_latest_tree_state_checkpoint(
+                        self.canonical.as_ref(),
+                        self.chain_epoch.visible_tip_height,
+                    )
+                    .await?;
                 Ok(Arc::new(CachedTreeState::new(checkpoint)))
             })
             .await
@@ -429,5 +440,851 @@ impl fmt::Debug for WalletServingReadPair {
 fn pair_admission_query_error(error: &WalletServingAdmissionError) -> QueryError {
     QueryError::WalletProjectionRead {
         source: Box::new(io::Error::other(error.to_string())),
+    }
+}
+
+/// Longest a read waits for the publisher to replace a pair whose table file
+/// the writer's compaction deleted, before it fails with its storage error.
+///
+/// A replacement recycled from a drained generation is caught up well within
+/// this bound. One that needs a cold open can take longer on a large store;
+/// the read then fails, retryably, and later reads use the replacement.
+const MISSING_TABLE_FILE_REPLACEMENT_WAIT: Duration = Duration::from_secs(5);
+
+/// Duration for which a replaced serving pair remains available to epoch pins.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EpochPinRetention(u64);
+
+impl EpochPinRetention {
+    /// Minimum retention, in seconds.
+    pub const MIN_SECONDS: u64 = 60;
+    /// Maximum retention, in seconds.
+    pub const MAX_SECONDS: u64 = 300;
+
+    /// Accepts an epoch pin window within the supported bounds.
+    #[must_use]
+    pub const fn from_seconds(seconds: u64) -> Option<Self> {
+        if seconds >= Self::MIN_SECONDS && seconds <= Self::MAX_SECONDS {
+            Some(Self(seconds))
+        } else {
+            None
+        }
+    }
+
+    /// Returns the retention window in seconds.
+    #[must_use]
+    pub const fn seconds(self) -> u64 {
+        self.0
+    }
+
+    pub(crate) const fn duration(self) -> Duration {
+        Duration::from_secs(self.0)
+    }
+}
+
+impl Default for EpochPinRetention {
+    fn default() -> Self {
+        Self(Self::MIN_SECONDS)
+    }
+}
+
+/// Reason a replacement serving pair cannot be published into a
+/// [`WalletServingPairSlot`].
+#[derive(Clone, Debug, Eq, PartialEq, Error)]
+pub enum WalletServingPairUpdateError {
+    /// The replacement pair serves a different Zcash network than the slot's
+    /// initial pair, so an existing epoch pin ID could match across networks.
+    #[error(
+        "replacement serving pair network ({replacement:?}) does not match slot initial network ({expected:?})"
+    )]
+    NetworkMismatch {
+        /// Network admitted by the slot's initial pair.
+        expected: Network,
+        /// Network of the rejected replacement pair.
+        replacement: Network,
+    },
+    /// The replacement pair's canonical raw-blob retention differs from the
+    /// slot's initial pair, which would drift from the immutable endpoint
+    /// capabilities derived when the query was composed.
+    #[error(
+        "replacement serving pair raw-blob retention ({replacement:?}) does not match slot initial retention ({expected:?})"
+    )]
+    RawBlobRetentionMismatch {
+        /// Retention admitted by the slot's initial pair.
+        expected: RawBlobRetention,
+        /// Retention of the rejected replacement pair.
+        replacement: RawBlobRetention,
+    },
+    /// The replacement pair reuses an active chain epoch ID for a different
+    /// canonical fence or settlement boundary than the pair already serving it.
+    #[error(
+        "replacement serving pair reuses chain epoch {} with conflicting source identity",
+        chain_epoch_id.value()
+    )]
+    ConflictingChainEpoch {
+        /// Chain epoch ID shared by both pairs.
+        chain_epoch_id: ChainEpochId,
+        /// Source identity of the current or retained pair already serving `chain_epoch_id`.
+        existing: Box<WalletCanonicalSourceIdentity>,
+        /// Source identity of the rejected replacement pair.
+        replacement: Box<WalletCanonicalSourceIdentity>,
+    },
+}
+
+/// Write handle returned by [`WalletServingPairSlot::with_updater`] to publish
+/// replacement serving pairs whose network and capabilities match the initial
+/// pair.
+#[derive(Clone, Debug)]
+pub struct WalletServingPairUpdater {
+    slot: WalletServingPairSlot,
+}
+
+impl WalletServingPairUpdater {
+    /// Publishes `pair` as the slot's current pair after confirming its
+    /// network and raw-blob retention match the slot's initial pair and that
+    /// its chain epoch ID does not conflict with any active pair in the slot.
+    ///
+    /// Evicts any previously retained pair whose pin window has elapsed and
+    /// returns all pairs released from the slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WalletServingPairUpdateError::NetworkMismatch`],
+    /// [`WalletServingPairUpdateError::RawBlobRetentionMismatch`], or
+    /// [`WalletServingPairUpdateError::ConflictingChainEpoch`] without modifying
+    /// the slot when `pair` is incompatible with the slot or reuses an active
+    /// epoch ID for a different source identity.
+    pub fn publish(
+        &self,
+        pair: Arc<WalletServingReadPair>,
+    ) -> Result<Vec<Arc<WalletServingReadPair>>, WalletServingPairUpdateError> {
+        self.publish_at(pair, Instant::now())
+    }
+
+    pub(crate) fn publish_at(
+        &self,
+        pair: Arc<WalletServingReadPair>,
+        now: Instant,
+    ) -> Result<Vec<Arc<WalletServingReadPair>>, WalletServingPairUpdateError> {
+        self.slot.try_publish(pair, now)
+    }
+
+    /// Releases every retained replaced pair immediately while keeping the
+    /// current pair published.
+    #[must_use]
+    pub fn evict_retained(&self) -> Vec<Arc<WalletServingReadPair>> {
+        self.slot.release_all_retained()
+    }
+}
+
+/// Read-only handle to the currently published wallet-serving pair.
+///
+/// Consumers can capture one immutable pair for a request, while publication
+/// goes exclusively through [`crate::WalletServingPairPublisher`] or an
+/// explicit [`WalletServingPairUpdater`] paired at construction. This keeps
+/// the storage evidence used to derive endpoint capabilities stable for the
+/// lifetime of a composed query.
+///
+/// Each replaced pair that a request may have exposed to a client keeps
+/// answering reads pinned to its chain epoch for the configured retention
+/// window after replacement, however many pairs are published meanwhile. A replaced pair that
+/// no request exposed is released at once, because no pin can name it.
+#[derive(Clone)]
+pub struct WalletServingPairSlot {
+    published: Arc<ArcSwap<PublishedPairs>>,
+    initial_network: Network,
+    initial_raw_blob_retention: RawBlobRetention,
+    epoch_pin_retention: EpochPinRetention,
+    pub(crate) signals: Arc<SlotSignals>,
+    /// Orders the first observation of a pair against its replacement.
+    ///
+    /// Held only for the once-per-pair observation and for a publication, so
+    /// a request that finds its pair already observed never takes it.
+    observation: Arc<Mutex<()>>,
+}
+
+/// Wake-ups exchanged between the requests reading a slot and its publisher.
+pub(crate) struct SlotSignals {
+    /// Wakes the publisher when a read first finds a pair missing a table
+    /// file.
+    pub(crate) missing_table_file: Notify,
+    /// Changes on every publication, so a read can wait for a replacement.
+    publication: watch::Sender<()>,
+}
+
+/// The current pair and the replaced pairs that still answer pinned reads.
+struct PublishedPairs {
+    current: Arc<WalletServingReadPair>,
+    /// Newest first. No two entries share an epoch, and none shares the
+    /// current pair's epoch.
+    retained: Vec<RetainedPair>,
+}
+
+#[derive(Clone)]
+struct RetainedPair {
+    pair: Arc<WalletServingReadPair>,
+    replaced_at: Instant,
+}
+
+impl RetainedPair {
+    fn is_within_window(&self, now: Instant, retention: EpochPinRetention) -> bool {
+        now.saturating_duration_since(self.replaced_at) < retention.duration()
+    }
+}
+
+impl PublishedPairs {
+    /// Reports whether the current pair answers `chain_epoch_id`.
+    fn serves(&self, chain_epoch_id: ChainEpochId) -> bool {
+        self.current.canonical_fence().chain_epoch_id() == chain_epoch_id
+    }
+
+    /// Returns the pair that answers a pin on `chain_epoch_id` at `now`: the
+    /// current pair, else a retained pair inside its window without a missing
+    /// table file, else the current pair at another epoch.
+    fn pinned_pair(
+        &self,
+        chain_epoch_id: ChainEpochId,
+        now: Instant,
+        retention: EpochPinRetention,
+    ) -> Arc<WalletServingReadPair> {
+        if self.serves(chain_epoch_id) {
+            return Arc::clone(&self.current);
+        }
+        self.retained
+            .iter()
+            .find(|retained| {
+                retained.is_within_window(now, retention)
+                    && !retained.pair.has_missing_table_file()
+                    && retained.pair.canonical_fence().chain_epoch_id() == chain_epoch_id
+            })
+            .map_or_else(
+                || Arc::clone(&self.current),
+                |retained| Arc::clone(&retained.pair),
+            )
+    }
+}
+
+impl fmt::Debug for WalletServingPairSlot {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let published = self.published.load();
+        formatter
+            .debug_struct("WalletServingPairSlot")
+            .field("canonical_fence", &published.current.canonical_fence())
+            .field("retained_pairs", &published.retained.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl WalletServingPairSlot {
+    /// Creates a read-only slot from one admitted immutable pair.
+    ///
+    /// This constructor supports fixed-pair embeddings and contract tests.
+    /// Production replacement is owned exclusively by
+    /// [`crate::WalletServingPairPublisher`].
+    #[must_use]
+    pub fn new(initial_pair: Arc<WalletServingReadPair>) -> Self {
+        Self::with_retention(initial_pair, EpochPinRetention::default())
+    }
+
+    /// Creates a slot paired with a capability-checked [`WalletServingPairUpdater`]
+    /// so embeddings and tests can publish admitted replacement pairs without
+    /// drifting from the initial pair's raw-blob retention.
+    #[must_use]
+    pub fn with_updater(
+        initial_pair: Arc<WalletServingReadPair>,
+        epoch_pin_retention: EpochPinRetention,
+    ) -> (Self, WalletServingPairUpdater) {
+        let slot = Self::with_retention(initial_pair, epoch_pin_retention);
+        let updater = WalletServingPairUpdater { slot: slot.clone() };
+        (slot, updater)
+    }
+
+    pub(crate) fn with_retention(
+        initial_pair: Arc<WalletServingReadPair>,
+        epoch_pin_retention: EpochPinRetention,
+    ) -> Self {
+        let initial_network = initial_pair.chain_epoch().network;
+        let initial_raw_blob_retention = initial_pair.raw_blob_retention();
+        Self {
+            initial_network,
+            initial_raw_blob_retention,
+            epoch_pin_retention,
+            published: Arc::new(ArcSwap::from_pointee(PublishedPairs {
+                current: initial_pair,
+                retained: Vec::new(),
+            })),
+            signals: Arc::new(SlotSignals {
+                missing_table_file: Notify::new(),
+                publication: watch::Sender::new(()),
+            }),
+            observation: Arc::new(Mutex::new(())),
+        }
+    }
+
+    /// Captures the exact pair to retain for one request, and keeps that pair
+    /// readable for pins after it is replaced.
+    ///
+    /// Use this when the response can expose the pair's chain epoch, or the
+    /// request reads the pair again by that epoch. A request that only needs
+    /// the current pair's data captures it with [`Self::capture_ephemeral`].
+    #[must_use]
+    pub fn capture(&self) -> Arc<WalletServingReadPair> {
+        let published = self.published.load();
+        if published.current.is_observed_for_epoch_pin() {
+            return Arc::clone(&published.current);
+        }
+        drop(published);
+        // Under the lock no publication runs, so the pair marked here is the
+        // current pair at that moment and its replacement sees the mark.
+        let _observation = self.observation.lock();
+        let published = self.published.load();
+        published.current.mark_observed_for_epoch_pin();
+        Arc::clone(&published.current)
+    }
+
+    /// Captures the current pair for a read whose response exposes no chain
+    /// epoch and which no later read continues by epoch.
+    ///
+    /// The pair is not kept readable for pins once it is replaced, unless
+    /// another request captured it with [`Self::capture`], so such reads never
+    /// hold a generation through the retention window. Taking it never waits
+    /// for a publication.
+    #[must_use]
+    pub fn capture_ephemeral(&self) -> Arc<WalletServingReadPair> {
+        Arc::clone(&self.published.load().current)
+    }
+
+    /// Runs a synchronous, non-pinning read against the currently published
+    /// pair without cloning or dropping its `Arc` reference count.
+    pub(crate) fn with_ephemeral<Output>(
+        &self,
+        read: impl FnOnce(&Arc<WalletServingReadPair>) -> Output,
+    ) -> Output {
+        let published = self.published.load();
+        read(&published.current)
+    }
+
+    /// Subscribes to the slot's publications.
+    ///
+    /// The receiver reports a change for every pair published after this
+    /// call, so a caller that subscribes before it reads the current pair
+    /// cannot miss the publication that replaces it. Holding the receiver
+    /// holds no pair.
+    #[must_use]
+    pub fn subscribe_publications(&self) -> watch::Receiver<()> {
+        self.signals.publication.subscribe()
+    }
+
+    /// Reports whether `candidate` still names the currently published pair.
+    #[must_use]
+    pub(crate) fn is_current_weak(&self, candidate: &Weak<WalletServingReadPair>) -> bool {
+        std::ptr::eq(
+            candidate.as_ptr(),
+            Arc::as_ptr(&self.published.load().current),
+        )
+    }
+
+    /// Captures the pair that answers a read pinned to `chain_epoch_id`.
+    ///
+    /// A retained pair answers a pin that names its epoch until its retention
+    /// window ends, even before the publisher releases it, unless a read
+    /// found one of its table files missing. Every other pin captures the
+    /// current pair, so the caller's epoch check still reports a pin that no
+    /// pair serves.
+    ///
+    /// An absent pin captures as [`Self::capture`] does, because the response
+    /// exposes the epoch of the pair it answers. A pin that the current pair
+    /// answers observes that pair too, because the caller holds its epoch
+    /// from some response, perhaps one of another replica, and may pin it
+    /// again after the pair is replaced.
+    #[must_use]
+    pub(crate) fn capture_at(
+        &self,
+        chain_epoch_id: Option<ChainEpochId>,
+    ) -> Arc<WalletServingReadPair> {
+        let Some(chain_epoch_id) = chain_epoch_id else {
+            return self.capture();
+        };
+        let published = self.published.load();
+        if !published.serves(chain_epoch_id) || published.current.is_observed_for_epoch_pin() {
+            return published.pinned_pair(chain_epoch_id, Instant::now(), self.epoch_pin_retention);
+        }
+        drop(published);
+        // A publication may have replaced the pair before the lock was taken,
+        // so the pin is selected again from the pairs published under it.
+        let _observation = self.observation.lock();
+        let published = self.published.load();
+        let pair = published.pinned_pair(chain_epoch_id, Instant::now(), self.epoch_pin_retention);
+        if Arc::ptr_eq(&pair, &published.current) && published.serves(chain_epoch_id) {
+            pair.mark_observed_for_epoch_pin();
+        }
+        pair
+    }
+
+    /// Makes `pair` current as the publisher would, for tests outside this
+    /// module that replace the pair under a running read.
+    #[cfg(test)]
+    pub(crate) fn publish_for_test(&self, pair: Arc<WalletServingReadPair>) {
+        let _released = self.publish(pair, Instant::now());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_replaced_at(&self) -> Vec<(ChainEpochId, Instant)> {
+        self.published
+            .load()
+            .retained
+            .iter()
+            .map(|retained| {
+                (
+                    retained.pair.canonical_fence().chain_epoch_id(),
+                    retained.replaced_at,
+                )
+            })
+            .collect()
+    }
+
+    pub(crate) fn retained_pair_count(&self) -> usize {
+        self.published.load().retained.len()
+    }
+
+    pub(crate) fn try_publish(
+        &self,
+        pair: Arc<WalletServingReadPair>,
+        replaced_at: Instant,
+    ) -> Result<Vec<Arc<WalletServingReadPair>>, WalletServingPairUpdateError> {
+        let replacement_network = pair.chain_epoch().network;
+        if replacement_network != self.initial_network {
+            return Err(WalletServingPairUpdateError::NetworkMismatch {
+                expected: self.initial_network,
+                replacement: replacement_network,
+            });
+        }
+        let replacement_retention = pair.raw_blob_retention();
+        if replacement_retention != self.initial_raw_blob_retention {
+            return Err(WalletServingPairUpdateError::RawBlobRetentionMismatch {
+                expected: self.initial_raw_blob_retention,
+                replacement: replacement_retention,
+            });
+        }
+
+        let observation = self.observation.lock();
+        let previous = self.published.load_full();
+        let chain_epoch_id = pair.canonical_fence().chain_epoch_id();
+        if let Some(existing) = std::iter::once(&previous.current)
+            .chain(
+                previous
+                    .retained
+                    .iter()
+                    .filter(|retained| {
+                        retained.is_within_window(replaced_at, self.epoch_pin_retention)
+                    })
+                    .map(|retained| &retained.pair),
+            )
+            .find(|existing| {
+                existing.canonical_fence().chain_epoch_id() == chain_epoch_id
+                    && (existing.canonical_fence() != pair.canonical_fence()
+                        || existing.wallet_source() != pair.wallet_source())
+            })
+        {
+            return Err(WalletServingPairUpdateError::ConflictingChainEpoch {
+                chain_epoch_id,
+                existing: Box::new(existing.wallet_source()),
+                replacement: Box::new(pair.wallet_source()),
+            });
+        }
+
+        Ok(self.commit_publication(observation, &previous, pair, replaced_at))
+    }
+
+    /// Makes `pair` current, retains the pair it replaces if a request observed
+    /// it, and evicts any previously retained pair whose window has ended at
+    /// `replaced_at`.
+    ///
+    /// Returns the pairs that leave the slot: the replaced pair when no
+    /// request observed it, retained pairs at `pair`'s epoch, which `pair` now
+    /// answers, retained pairs whose retention window ended at `replaced_at`,
+    /// and pairs missing a table file. A schedule revision or a
+    /// replacement for a pair missing a table file republishes the current
+    /// epoch, so the pair it replaces leaves at once instead of keeping a
+    /// generation that no pin can reach. The republished pair inherits the
+    /// observation of the pairs it replaces, because a client that received
+    /// the epoch may still pin it. Every other observed pair stays until its
+    /// window ends. Only the publisher writes the slot, so the load and store
+    /// below cannot race another publication.
+    pub(crate) fn publish(
+        &self,
+        pair: Arc<WalletServingReadPair>,
+        replaced_at: Instant,
+    ) -> Vec<Arc<WalletServingReadPair>> {
+        let observation = self.observation.lock();
+        let previous = self.published.load_full();
+        self.commit_publication(observation, &previous, pair, replaced_at)
+    }
+
+    fn commit_publication(
+        &self,
+        observation: MutexGuard<'_, ()>,
+        previous: &PublishedPairs,
+        pair: Arc<WalletServingReadPair>,
+        replaced_at: Instant,
+    ) -> Vec<Arc<WalletServingReadPair>> {
+        let chain_epoch_id = pair.canonical_fence().chain_epoch_id();
+        let (released, retained): (Vec<_>, Vec<_>) = std::iter::once(RetainedPair {
+            pair: Arc::clone(&previous.current),
+            replaced_at,
+        })
+        .chain(previous.retained.iter().cloned())
+        .partition(|retained| {
+            retained.pair.canonical_fence().chain_epoch_id() == chain_epoch_id
+                || retained.pair.has_missing_table_file()
+                || !retained.pair.is_observed_for_epoch_pin()
+                || !retained.is_within_window(replaced_at, self.epoch_pin_retention)
+        });
+        if released.iter().any(|released| {
+            released.pair.canonical_fence().chain_epoch_id() == chain_epoch_id
+                && released.pair.is_observed_for_epoch_pin()
+        }) {
+            pair.mark_observed_for_epoch_pin();
+        }
+        self.published.store(Arc::new(PublishedPairs {
+            current: pair,
+            retained,
+        }));
+        drop(observation);
+        self.signals.publication.send_replace(());
+        released.into_iter().map(|released| released.pair).collect()
+    }
+
+    /// Releases retained pairs whose window has ended and those missing a table file.
+    pub(crate) fn release_expired(&self, now: Instant) -> Vec<Arc<WalletServingReadPair>> {
+        let previous = self.published.load_full();
+        let (retained, expired): (Vec<_>, Vec<_>) =
+            previous.retained.iter().cloned().partition(|retained| {
+                retained.is_within_window(now, self.epoch_pin_retention)
+                    && !retained.pair.has_missing_table_file()
+            });
+        if expired.is_empty() {
+            return Vec::new();
+        }
+        self.published.store(Arc::new(PublishedPairs {
+            current: Arc::clone(&previous.current),
+            retained,
+        }));
+        expired.into_iter().map(|expired| expired.pair).collect()
+    }
+
+    fn release_all_retained(&self) -> Vec<Arc<WalletServingReadPair>> {
+        let _observation = self.observation.lock();
+        let previous = self.published.load_full();
+        if previous.retained.is_empty() {
+            return Vec::new();
+        }
+        self.published.store(Arc::new(PublishedPairs {
+            current: Arc::clone(&previous.current),
+            retained: Vec::new(),
+        }));
+        previous
+            .retained
+            .iter()
+            .map(|retained| Arc::clone(&retained.pair))
+            .collect()
+    }
+
+    /// Marks `pair` after a read through it failed with `error` because one
+    /// of its table files was deleted.
+    ///
+    /// The first report for a pair counts and logs it and wakes the publisher
+    /// to replace it. Later reports change nothing: when no replacement can be
+    /// published yet, such as while every inactive generation is taken, the
+    /// publisher's periodic refresh retries, so sustained reads on the marked
+    /// pair cannot drive back-to-back refreshes. The marked pair answers no
+    /// new capture except as the current pair, which it stays until the
+    /// publisher publishes its replacement.
+    pub(crate) fn report_missing_table_file(
+        &self,
+        pair: &WalletServingReadPair,
+        error: &QueryError,
+    ) {
+        if !pair.mark_table_file_missing() {
+            return;
+        }
+        metrics::counter!("zinder_wallet_serving_missing_table_file_pairs_total").increment(1);
+        tracing::warn!(
+            target: "zinder::wallet_serving",
+            event = "wallet_serving_pair_table_file_missing",
+            chain_epoch = pair.canonical_fence().chain_epoch_id().value(),
+            error = %error_with_sources(error),
+            "a read found a table file of the wallet-serving pair deleted by the writer's compaction; replacing the pair"
+        );
+        self.signals.missing_table_file.notify_one();
+    }
+
+    /// Reports `pair` as missing a table file and waits, for at most
+    /// [`MISSING_TABLE_FILE_REPLACEMENT_WAIT`], for `capture` to return a pair
+    /// without that mark.
+    ///
+    /// `capture` selects the replacement the way the read selected `pair`,
+    /// with [`Self::capture_at`] for a read that observes its pair and
+    /// [`Self::capture_ephemeral`] for one that does not, so recovery never
+    /// changes whether the replacement is retained. Returns `None` when no
+    /// unmarked pair is published in time. A pin whose epoch only the marked
+    /// pair served gets the current pair, at another epoch, so the caller's
+    /// epoch check refuses it.
+    pub(crate) async fn replace_missing_table_file_pair(
+        &self,
+        pair: Arc<WalletServingReadPair>,
+        error: &QueryError,
+        capture: impl Fn() -> Arc<WalletServingReadPair>,
+    ) -> Option<Arc<WalletServingReadPair>> {
+        let mut publications = self.signals.publication.subscribe();
+        self.report_missing_table_file(&pair, error);
+        drop(pair);
+        let deadline = Instant::now() + MISSING_TABLE_FILE_REPLACEMENT_WAIT;
+        loop {
+            let replacement = capture();
+            if !replacement.has_missing_table_file() {
+                return Some(replacement);
+            }
+            drop(replacement);
+            if !matches!(
+                tokio::time::timeout_at(deadline, publications.changed()).await,
+                Ok(Ok(()))
+            ) {
+                return None;
+            }
+        }
+    }
+}
+
+/// Renders `error` followed by each source its message does not already end
+/// with.
+///
+/// The canonical store's `RocksDB` failure leaves the driver status, which
+/// names the missing `.sst` path, to its source.
+pub(crate) fn error_with_sources(error: &dyn std::error::Error) -> String {
+    let mut rendered = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let message = cause.to_string();
+        if !rendered.ends_with(&message) {
+            rendered.push_str(": ");
+            rendered.push_str(&message);
+        }
+        source = cause.source();
+    }
+    rendered
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tokio::time::Instant;
+    use zinder_core::{BlockHeight, Network, NetworkUpgradeActivations};
+    use zinder_store::RawBlobRetention;
+    use zinder_testkit::{
+        CanonicalBaseline, CanonicalWriterFixture, ChainFixture, WalletServingStoreFixture,
+        sample_regtest_upgrade_activations,
+    };
+
+    use super::{
+        EpochPinRetention, WalletServingPairSlot, WalletServingPairUpdateError,
+        WalletServingReadPair,
+    };
+    use crate::{RocksDbCanonicalReader, RocksDbWalletReader};
+
+    fn serving_pair_from_writer(
+        writer: &mut CanonicalWriterFixture,
+    ) -> Result<(WalletServingStoreFixture, Arc<WalletServingReadPair>), Box<dyn std::error::Error>>
+    {
+        let mut fixture = writer.serving_store_fixture()?;
+        let (canonical, wallet) = fixture.take_readers()?;
+        let pair = Arc::new(WalletServingReadPair::new(
+            Arc::new(RocksDbCanonicalReader::new(canonical)?),
+            Arc::new(RocksDbWalletReader::new(wallet)),
+        )?);
+        Ok((fixture, pair))
+    }
+
+    #[test]
+    fn updater_rejects_mismatched_network_and_raw_blob_retention()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let activations = sample_regtest_upgrade_activations();
+        let chain = ChainFixture::new(Network::ZcashRegtest)
+            .with_raw_blob_retention(RawBlobRetention::None)
+            .extend_blocks(2);
+        let mut writer =
+            CanonicalWriterFixture::publish(&CanonicalBaseline::new(&chain), &activations)?;
+        let (_s1, initial) = serving_pair_from_writer(&mut writer)?;
+
+        let all_chain = ChainFixture::new(Network::ZcashRegtest)
+            .with_raw_blob_retention(RawBlobRetention::All)
+            .extend_blocks(2);
+        let mut all_writer =
+            CanonicalWriterFixture::publish(&CanonicalBaseline::new(&all_chain), &activations)?;
+        let (_s2, mismatched_retention) = serving_pair_from_writer(&mut all_writer)?;
+
+        let testnet_activations = NetworkUpgradeActivations::new(
+            Network::ZcashTestnet,
+            activations.activations().to_vec(),
+        )?;
+        let testnet_chain = ChainFixture::new(Network::ZcashTestnet)
+            .with_raw_blob_retention(RawBlobRetention::None)
+            .extend_blocks(2);
+        let mut testnet_writer = CanonicalWriterFixture::publish(
+            &CanonicalBaseline::new(&testnet_chain),
+            &testnet_activations,
+        )?;
+        let (_s3, mismatched_network) = serving_pair_from_writer(&mut testnet_writer)?;
+
+        let (slot, updater) =
+            WalletServingPairSlot::with_updater(Arc::clone(&initial), EpochPinRetention::default());
+        let publications = slot.subscribe_publications();
+
+        let Err(network_err) = updater.publish(mismatched_network) else {
+            return Err("mismatched network must be rejected".into());
+        };
+        assert_eq!(
+            network_err,
+            WalletServingPairUpdateError::NetworkMismatch {
+                expected: Network::ZcashRegtest,
+                replacement: Network::ZcashTestnet,
+            }
+        );
+        let Err(err) = updater.publish(mismatched_retention) else {
+            return Err("mismatched raw_blob_retention must be rejected".into());
+        };
+        assert_eq!(
+            err,
+            WalletServingPairUpdateError::RawBlobRetentionMismatch {
+                expected: RawBlobRetention::None,
+                replacement: RawBlobRetention::All,
+            }
+        );
+        assert_eq!(
+            slot.capture_ephemeral().chain_epoch(),
+            initial.chain_epoch()
+        );
+        assert!(!publications.has_changed()?);
+        Ok(())
+    }
+
+    #[test]
+    fn updater_publishes_matching_pairs_and_evicts_expired_retained_pairs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let activations = sample_regtest_upgrade_activations();
+        let chain = ChainFixture::new(Network::ZcashRegtest)
+            .with_raw_blob_retention(RawBlobRetention::None)
+            .extend_blocks(4);
+        let mut writer = CanonicalWriterFixture::publish(
+            &CanonicalBaseline::new(&chain).through(BlockHeight::new(2)),
+            &activations,
+        )?;
+        let (_s1, initial) = serving_pair_from_writer(&mut writer)?;
+        writer.append_live_block(&chain)?;
+        let (_s2, matching) = serving_pair_from_writer(&mut writer)?;
+        writer.append_live_block(&chain)?;
+        let (_s3, later) = serving_pair_from_writer(&mut writer)?;
+
+        let retention = EpochPinRetention::default();
+        let (slot, updater) = WalletServingPairSlot::with_updater(Arc::clone(&initial), retention);
+        let publications = slot.subscribe_publications();
+
+        // Observe initial pair, then publish matching replacement at a new epoch.
+        let t0 = Instant::now();
+        let _observed_initial = slot.capture();
+        assert!(updater.publish_at(Arc::clone(&matching), t0)?.is_empty());
+        assert!(publications.has_changed()?);
+        assert_eq!(
+            slot.capture_at(Some(initial.chain_epoch().id))
+                .chain_epoch(),
+            initial.chain_epoch()
+        );
+
+        // Publish a later replacement past the initial pair's retention window:
+        // initial is evicted during publish while matching stays retained.
+        let _observed_matching = slot.capture();
+        let expired_on_publish =
+            updater.publish_at(Arc::clone(&later), t0 + retention.duration())?;
+        assert_eq!(expired_on_publish.len(), 1);
+        assert!(Arc::ptr_eq(&expired_on_publish[0], &initial));
+        assert_eq!(slot.retained_pair_count(), 1);
+
+        let evicted = updater.evict_retained();
+        assert_eq!(evicted.len(), 1);
+        assert!(Arc::ptr_eq(&evicted[0], &matching));
+        assert_eq!(
+            slot.capture_at(Some(matching.chain_epoch().id))
+                .chain_epoch(),
+            later.chain_epoch()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn updater_rejects_conflicting_same_epoch_views_and_allows_same_fence_reopen()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let activations = sample_regtest_upgrade_activations();
+        let chain = ChainFixture::new(Network::ZcashRegtest)
+            .with_raw_blob_retention(RawBlobRetention::None)
+            .extend_blocks(3);
+        let mut writer_a = CanonicalWriterFixture::publish(
+            &CanonicalBaseline::new(&chain).through(BlockHeight::new(2)),
+            &activations,
+        )?;
+        let (_sa1, initial) = serving_pair_from_writer(&mut writer_a)?;
+        let (_sa2, reopened) = serving_pair_from_writer(&mut writer_a)?;
+
+        let mut writer_b = CanonicalWriterFixture::publish(
+            &CanonicalBaseline::new(&chain).through(BlockHeight::new(3)),
+            &activations,
+        )?;
+        let (_sb, conflicting) = serving_pair_from_writer(&mut writer_b)?;
+        assert_eq!(initial.chain_epoch().id, conflicting.chain_epoch().id);
+
+        let (slot, updater) =
+            WalletServingPairSlot::with_updater(Arc::clone(&initial), EpochPinRetention::default());
+        let _pin = slot.capture();
+
+        let Err(current_conflict) = updater.publish(Arc::clone(&conflicting)) else {
+            return Err("conflicting baseline at current epoch ID must be rejected".into());
+        };
+        assert_eq!(
+            current_conflict,
+            WalletServingPairUpdateError::ConflictingChainEpoch {
+                chain_epoch_id: initial.chain_epoch().id,
+                existing: Box::new(initial.wallet_source()),
+                replacement: Box::new(conflicting.wallet_source()),
+            }
+        );
+        assert!(Arc::ptr_eq(
+            &slot.capture_at(Some(initial.chain_epoch().id)),
+            &initial
+        ));
+
+        let released = updater.publish(Arc::clone(&reopened))?;
+        assert_eq!(released.len(), 1);
+        assert!(Arc::ptr_eq(&released[0], &initial));
+
+        writer_a.append_live_block(&chain)?;
+        let (_sa3, advanced) = serving_pair_from_writer(&mut writer_a)?;
+        assert!(updater.publish(advanced)?.is_empty());
+
+        let Err(retained_conflict) = updater.publish(Arc::clone(&conflicting)) else {
+            return Err("conflicting baseline at retained epoch ID must be rejected".into());
+        };
+        assert_eq!(
+            retained_conflict,
+            WalletServingPairUpdateError::ConflictingChainEpoch {
+                chain_epoch_id: initial.chain_epoch().id,
+                existing: Box::new(reopened.wallet_source()),
+                replacement: Box::new(conflicting.wallet_source()),
+            }
+        );
+        assert!(Arc::ptr_eq(
+            &slot.capture_at(Some(initial.chain_epoch().id)),
+            &reopened
+        ));
+        Ok(())
     }
 }

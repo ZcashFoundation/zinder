@@ -43,11 +43,13 @@ async fn compact_block_range_one_thousand_blocks_stays_under_budget() -> eyre::R
 
     let start = Instant::now();
     let response = wallet_query
-        .compact_blocks_in_range(
+        .compact_blocks_in_range_up_to(
             BlockHeightRange::inclusive(
                 BlockHeight::new(1),
                 BlockHeight::new(PERF_SMOKE_BLOCK_COUNT),
             ),
+            zinder_store::HeightOrder::Ascending,
+            usize::MAX,
             None,
         )
         .await?;

@@ -10,8 +10,8 @@ use zinder_core::{
 };
 use zinder_proto::compat::lightwalletd::{self, compact_tx_streamer_server::CompactTxStreamer};
 use zinder_query::{
-    QueryError, RocksDbCanonicalReader, RocksDbWalletReader, WalletQueryApi, WalletServingPairSlot,
-    WalletServingQuery, WalletServingReadPair,
+    EpochPinRetention, QueryError, RocksDbCanonicalReader, RocksDbWalletReader, WalletQueryApi,
+    WalletServingPairSlot, WalletServingQuery, WalletServingReadPair,
 };
 use zinder_testkit::{
     CanonicalWriterFixture, ChainFixture, FIXTURE_NOTE_COMMITMENT, FixtureTransactionRows,
@@ -20,20 +20,26 @@ use zinder_testkit::{
 
 use super::{
     drain_subtree_roots, fixture_subtree_root_hash, sapling_subtree_roots_request,
-    tip_wait::published_query::PublishedQuery, writer_with_sapling_subtree_roots,
-    writer_with_sapling_tree_size,
+    writer_with_sapling_subtree_roots, writer_with_sapling_tree_size,
 };
 
 const OPENING_SAPLING_ROOTS: u32 = 1_030;
+
+#[derive(Clone)]
+struct WithoutEpochProbe(WalletServingQuery<()>);
+
+crate::common::delegate_wallet_query_api!(WithoutEpochProbe, 0);
 
 #[tokio::test]
 async fn subtree_root_burst_finishes_after_the_opening_epoch_retires() -> eyre::Result<()> {
     let (mut writer, chain) =
         writer_with_sapling_tree_size((OPENING_SAPLING_ROOTS + 1) * SUBTREE_LEAF_COUNT - 1)?;
-    let (_initial_store, initial_query) = serving_query(&mut writer)?;
-    let opening = initial_query.visible_tip_block(None).await?.chain_epoch;
-    let published = PublishedQuery::new(initial_query);
-    let adapter = LightwalletdGrpcAdapter::new(published.clone());
+    let (_initial_store, initial_pair) = serving_pair(&mut writer)?;
+    let opening = initial_pair.chain_epoch();
+    let (slot, updater) =
+        WalletServingPairSlot::with_updater(initial_pair, EpochPinRetention::default());
+    let query = WalletServingQuery::from_serving_pair_slot(slot);
+    let adapter = LightwalletdGrpcAdapter::new(query.clone());
     let mut streams = Vec::new();
     for (protocol, root_count) in [
         (lightwalletd::ShieldedProtocol::Sapling, 1_030),
@@ -54,7 +60,10 @@ async fn subtree_root_burst_finishes_after_the_opening_epoch_retires() -> eyre::
     // the second page when the new serving view replaces the opening one.
     let chain = extend_with_sapling_commitment(chain)?;
     writer.append_live_block(&chain)?;
-    let (_appended_store, appended_query) = serving_query(&mut writer)?;
+    let (_appended_store, appended_pair) = serving_pair(&mut writer)?;
+    let appended_query = WalletServingQuery::from_serving_pair_slot(WalletServingPairSlot::new(
+        Arc::clone(&appended_pair),
+    ));
     let new_subtree = appended_query
         .subtree_roots(
             SubtreeRootRange::new(
@@ -77,9 +86,10 @@ async fn subtree_root_burst_finishes_after_the_opening_epoch_retires() -> eyre::
         (0..OPENING_SAPLING_ROOTS)
             .all(|index| new_root.root_hash != fixture_subtree_root_hash(index))
     );
-    published.publish(appended_query);
+    let _released = updater.publish(appended_pair)?;
+    let _evicted = updater.evict_retained();
     assert!(matches!(
-        published.visible_tip_block(Some(opening.id)).await,
+        query.visible_tip_block(Some(opening.id)).await,
         Err(QueryError::ChainEpochPinUnavailable { .. })
     ));
 
@@ -120,10 +130,12 @@ async fn subtree_root_stream_refuses_a_reorg_that_replaces_the_opening_tip() -> 
         b"displaced-coinbase".to_vec(),
     ));
     writer.append_live_block(&chain)?;
-    let (_initial_store, initial_query) = serving_query(&mut writer)?;
-    let opening = initial_query.visible_tip_block(None).await?.chain_epoch;
-    let published = PublishedQuery::new(initial_query).retaining_first_pin_without_probe();
-    let adapter = LightwalletdGrpcAdapter::new(published.clone());
+    let (_initial_store, initial_pair) = serving_pair(&mut writer)?;
+    let opening = initial_pair.chain_epoch();
+    let (slot, updater) =
+        WalletServingPairSlot::with_updater(initial_pair, EpochPinRetention::default());
+    let query = WithoutEpochProbe(WalletServingQuery::from_serving_pair_slot(slot));
+    let adapter = LightwalletdGrpcAdapter::new(query.clone());
     let stream = adapter
         .get_subtree_roots(Request::new(sapling_subtree_roots_request(0, 0)))
         .await?
@@ -131,14 +143,11 @@ async fn subtree_root_stream_refuses_a_reorg_that_replaces_the_opening_tip() -> 
 
     let replacement = extend_without_commitments(chain.fork_at(height)?, metadata)?;
     writer.replace_live_blocks(&replacement, height)?;
-    let (_replacement_store, replacement_query) = serving_query(&mut writer)?;
-    assert_ne!(
-        replacement_query.visible_tip_block(None).await?.block_hash,
-        hash
-    );
-    published.publish(replacement_query);
-    assert!(published.current_chain_epoch().is_none());
-    let displaced = published
+    let (_replacement_store, replacement_pair) = serving_pair(&mut writer)?;
+    assert_ne!(replacement_pair.chain_epoch().visible_tip_hash, hash);
+    let _released = updater.publish(replacement_pair)?;
+    assert!(query.current_chain_epoch().is_none());
+    let displaced = query
         .subtree_roots(
             SubtreeRootRange::new(
                 ShieldedProtocol::Sapling,
@@ -203,19 +212,16 @@ fn extend_with_sapling_commitment(chain: ChainFixture) -> eyre::Result<ChainFixt
         .with_compact_block_artifact(compact))
 }
 
-fn serving_query(
+fn serving_pair(
     writer: &mut CanonicalWriterFixture,
-) -> eyre::Result<(WalletServingStoreFixture, WalletServingQuery<()>)> {
+) -> eyre::Result<(WalletServingStoreFixture, Arc<WalletServingReadPair>)> {
     let mut store = writer.serving_store_fixture()?;
     let (canonical, wallet) = store.take_readers()?;
-    let pair = WalletServingReadPair::new(
+    let pair = Arc::new(WalletServingReadPair::new(
         Arc::new(RocksDbCanonicalReader::new(canonical)?),
         Arc::new(RocksDbWalletReader::new(wallet)),
-    )?;
-    Ok((
-        store,
-        WalletServingQuery::from_serving_pair_slot(WalletServingPairSlot::new(Arc::new(pair))),
-    ))
+    )?);
+    Ok((store, pair))
 }
 
 fn extend_without_commitments(

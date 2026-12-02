@@ -101,25 +101,9 @@ impl From<&TransparentAddressUnspentOutputsRequest> for UnspentOutputSelection {
 }
 
 impl TransparentAddressUnspentOutputs {
-    /// Starts reading the outputs `request` selects from `pair`, whose visible
-    /// epoch is `chain_epoch`, and which `slot` published.
-    pub(crate) fn spawn(
-        slot: WalletServingPairSlot,
-        pair: Arc<WalletServingReadPair>,
-        request: &TransparentAddressUnspentOutputsRequest,
-        chain_epoch: ChainEpoch,
-    ) -> Self {
-        Self::spawn_paged(
-            slot,
-            pair,
-            request,
-            chain_epoch,
-            TRANSPARENT_UNSPENT_OUTPUT_PAGE_SIZE,
-        )
-    }
-
-    /// Starts reading as [`Self::spawn`] does, `page_size` outputs per
-    /// storage read.
+    /// Starts reading the outputs `request` selects from `pair`, `page_size`
+    /// outputs per storage read.
+    #[cfg(test)]
     pub(crate) fn spawn_paged(
         slot: WalletServingPairSlot,
         pair: Arc<WalletServingReadPair>,
@@ -1180,11 +1164,9 @@ mod tests {
             address_script_hash: TransparentAddressScriptHash,
         ) -> Result<TransparentAddressUnspentOutputs, QueryError> {
             self.query
-                .transparent_address_unspent_outputs(
-                    TransparentAddressUnspentOutputsRequest {
-                        address_script_hash,
-                        start_height: BlockHeight::new(0),
-                    },
+                .transparent_addresses_unspent_outputs(
+                    vec![address_script_hash],
+                    BlockHeight::new(0),
                     None,
                 )
                 .await

@@ -26,7 +26,7 @@ async fn only_settled_rows_at_the_same_retained_fence_survive_eviction() -> eyre
     let weak: std::sync::Weak<RocksDbCanonicalReader> = Arc::downgrade(&reader);
     let generation = ReaderGeneration::static_for_test(&weak, true);
     let height = reader.chain_epoch().visible_tip_height;
-    let Some(TreeStateLookup::Stored(state)) = reader.tree_state_lookup(height).await? else {
+    let Some(TreeStateLookup::Stored(state)) = reader.tree_state_lookup(height, None).await? else {
         return Err(eyre::eyre!("missing tip checkpoint"));
     };
     let mut key = ReplayKey::new(height, reader.as_ref());
@@ -342,8 +342,7 @@ fn a_cancelled_blocking_seed_lookup_releases_capacity_without_validating_its_row
         let (release, held) = std::sync::mpsc::channel();
         let blocker = tokio::task::spawn_blocking(move || held.recv());
         let cancelled = Arc::new(AtomicBool::new(false));
-        let lookup =
-            reader.tree_state_lookup_until_cancelled(BlockHeight::new(2), cancelled.clone());
+        let lookup = reader.tree_state_lookup(BlockHeight::new(2), Some(cancelled.clone()));
         tokio::pin!(lookup);
         assert!(futures_util::poll!(&mut lookup).is_pending());
         cancelled.store(true, Ordering::Relaxed);
@@ -351,7 +350,7 @@ fn a_cancelled_blocking_seed_lookup_releases_capacity_without_validating_its_row
         blocker.await??;
         assert!(lookup.await.is_err());
         assert!(matches!(
-            reader.tree_state_lookup(BlockHeight::new(2)).await?,
+            reader.tree_state_lookup(BlockHeight::new(2), None).await?,
             Some(TreeStateLookup::Replay(_))
         ));
         Ok(())
@@ -944,13 +943,6 @@ impl CanonicalReader for TestHeaderReader {
         self.inner.mined_transaction(transaction_id).await
     }
 
-    async fn transaction_blob_by_id(
-        &self,
-        transaction_id: zinder_core::TransactionId,
-    ) -> Result<zinder_core::TransactionBlobArtifact, StorageReadError> {
-        self.inner.transaction_blob_by_id(transaction_id).await
-    }
-
     async fn tree_state_checkpoint_at_or_before(
         &self,
         height: BlockHeight,
@@ -978,25 +970,17 @@ impl CanonicalReader for TestHeaderReader {
     async fn tree_state_lookup(
         &self,
         height: BlockHeight,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<Option<TreeStateLookup>, StorageReadError> {
-        self.inner.tree_state_lookup(height).await
+        self.inner.tree_state_lookup(height, cancel).await
     }
 
     async fn replay_tree_state(
         &self,
         replay: zinder_store::TreeStateReplay,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<Option<zinder_store::TreeStateReplayOutcome>, StorageReadError> {
-        self.inner.replay_tree_state(replay).await
-    }
-
-    async fn replay_tree_state_until_cancelled(
-        &self,
-        replay: zinder_store::TreeStateReplay,
-        cancelled: Arc<std::sync::atomic::AtomicBool>,
-    ) -> Result<Option<zinder_store::TreeStateReplayOutcome>, StorageReadError> {
-        self.inner
-            .replay_tree_state_until_cancelled(replay, cancelled)
-            .await
+        self.inner.replay_tree_state(replay, cancel).await
     }
 
     async fn subtree_roots(

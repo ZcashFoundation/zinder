@@ -58,11 +58,13 @@ async fn read_endpoint_latency_baseline() -> Result<()> {
 
     let measurement_start = std::time::Instant::now();
     let range = wallet_query
-        .compact_blocks_in_range(
+        .compact_blocks_in_range_up_to(
             BlockHeightRange::inclusive(
                 BlockHeight::new(1),
                 BlockHeight::new(tip_height.value().min(50)),
             ),
+            zinder_store::HeightOrder::Ascending,
+            usize::MAX,
             None,
         )
         .await?;
@@ -85,7 +87,7 @@ async fn read_endpoint_latency_baseline() -> Result<()> {
 
     let measurement_start = std::time::Instant::now();
     for _ in 0..TRANSACTION_LOOKUP_ITERATIONS {
-        let _status = wallet_query.transaction(coinbase_txid, None).await?;
+        let _status = wallet_query.transaction(coinbase_txid, None, None).await?;
     }
     let transaction_total_micros = measurement_start.elapsed().as_micros();
     let transaction_avg_micros =

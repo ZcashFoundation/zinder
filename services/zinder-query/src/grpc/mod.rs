@@ -64,6 +64,7 @@ pub fn status_from_query_error(error: &QueryError) -> Status {
         QueryError::BroadcastBudgetExhausted { .. }
             | QueryError::CompactBlockStreamLimitReached { .. }
             | QueryError::ForwardedReadLimitReached { .. }
+            | QueryError::CanonicalTransactionReadTimedOut
             | QueryError::TransactionBodyReadTimedOut
             | QueryError::Node(SourceError::NodeRateLimited { .. })
             | QueryError::TreeStateReplayLimitReached { .. }
@@ -89,8 +90,7 @@ fn typed_detail_for(error: &QueryError) -> ErrorDetails {
         | QueryError::UnsupportedShieldedProtocol { .. }
         | QueryError::TransparentOutpointCountOutOfRange { .. }
         | QueryError::BroadcastTransactionTooLarge { .. } => bad_request_details(error),
-        QueryError::MaterializedViewUnavailable { .. }
-        | QueryError::EndpointCapabilityUnavailable { .. }
+        QueryError::EndpointCapabilityUnavailable { .. }
         | QueryError::ChainEventCursorExpired { .. }
         | QueryError::ChainEpochPinUnavailable { .. } => precondition_failure_details(error),
         QueryError::ArtifactUnavailable { family, key } => ErrorDetails::with_resource_info(
@@ -177,13 +177,6 @@ fn bad_request_details(error: &QueryError) -> ErrorDetails {
 )]
 fn precondition_failure_details(error: &QueryError) -> ErrorDetails {
     match error {
-        QueryError::MaterializedViewUnavailable { capability } => {
-            ErrorDetails::with_precondition_failure_violation(
-                "MATERIALIZED_VIEW_UNAVAILABLE",
-                *capability,
-                "materialized view is not configured for this deployment",
-            )
-        }
         QueryError::EndpointCapabilityUnavailable { capability } => {
             ErrorDetails::with_precondition_failure_violation(
                 "ENDPOINT_CAPABILITY_UNAVAILABLE",

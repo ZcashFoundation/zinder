@@ -59,7 +59,7 @@ async fn busy_address_cold_history_pipeline_beats_serial_round_trips() -> Result
     let serial_started = Instant::now();
     for seq in 0..BUSY_TXS {
         let status = query
-            .transaction(sequence_txid(0x40, seq), Some(epoch_id))
+            .transaction(sequence_txid(0x40, seq), Some(epoch_id), None)
             .await?;
         assert!(matches!(status.status, zinder_core::TxStatus::Mined(_)));
     }
