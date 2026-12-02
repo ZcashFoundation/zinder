@@ -265,6 +265,10 @@ pub enum RequestParameter {
     Height(u64),
     /// A transaction ID, address, or script, matched anywhere in a value.
     Text(String),
+    /// Raw bytes, such as a transaction or script hash, matched anywhere in a
+    /// value as lowercase hex or as the `Debug` form of the whole byte array,
+    /// which is how `?request` prints a bytes field.
+    Bytes(Vec<u8>),
 }
 
 impl RequestParameter {
@@ -275,6 +279,9 @@ impl RequestParameter {
                 number_tokens(recorded).any(|token| token == height)
             }
             Self::Text(text) => recorded.contains(text.as_str()),
+            Self::Bytes(bytes) => {
+                recorded.contains(&hex::encode(bytes)) || recorded.contains(&format!("{bytes:?}"))
+            }
         }
     }
 }
@@ -494,4 +501,21 @@ mod tests {
         assert!(!height.is_in("ü1.103ms"));
     }
 
+    #[test]
+    fn bytes_match_as_hex_or_as_a_whole_debug_array() {
+        let bytes = RequestParameter::Bytes(vec![0xc4; 6]);
+        for carries in [
+            "c4c4c4c4c4c4",
+            "RawTransaction { data: [196, 196, 196, 196, 196, 196], height: 0 }",
+            "ScriptHash([196, 196, 196, 196, 196, 196])",
+        ] {
+            assert!(bytes.is_in(carries), "{carries:?} should carry the bytes");
+        }
+        for unrelated in ["c4c4c4", "[196, 196, 196, 196]", "196"] {
+            assert!(
+                !bytes.is_in(unrelated),
+                "{unrelated:?} should not carry the bytes"
+            );
+        }
+    }
 }

@@ -157,16 +157,19 @@ fn request_parameters() -> Vec<RequestParameter> {
     parameters.extend(
         [
             regtest_transparent_address(ADDRESS_HASH),
-            hex::encode(ADDRESS_HASH),
-            hex::encode(SCRIPT_HASH),
             LOOKED_UP_TRANSACTION.to_owned(),
             SPENT_TRANSACTION.to_owned(),
-            hex::encode(ACCEPTED_TRANSACTION),
-            hex::encode(SENT_TRANSACTION),
-            format!("{:?}", &SENT_TRANSACTION[..4]),
-            format!("{:?}", &SCRIPT_HASH[..4]),
         ]
         .map(RequestParameter::Text),
+    );
+    parameters.extend(
+        [
+            ADDRESS_HASH.to_vec(),
+            SCRIPT_HASH.to_vec(),
+            ACCEPTED_TRANSACTION.to_vec(),
+            SENT_TRANSACTION.to_vec(),
+        ]
+        .map(RequestParameter::Bytes),
     );
     parameters
 }
