@@ -6492,6 +6492,7 @@ dependencies = [
  "axum",
  "clap",
  "eyre",
+ "futures-util",
  "hex",
  "parking_lot 0.13.0",
  "reqwest",

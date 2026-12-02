@@ -39,6 +39,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{any, delete, get, post},
 };
+use futures_util::SinkExt as _;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -6494,15 +6495,14 @@ async fn forward_realtime_events(
     }
 }
 
-/// Sends the close reply that answers a client's close frame.
+/// Flushes the close reply that answers a client's close frame.
 ///
-/// Tungstenite queues that reply when the client's close frame arrives but
-/// writes it only on the next read, write, or flush. Dropping the socket right
-/// after `Message::Close` ends the TCP connection without it, and the client
-/// sees code 1006. The next read flushes the echoed code and reason, then
-/// reports the connection closed.
+/// Tungstenite queues that reply, echoing the client's code and reason, when
+/// the client's close frame arrives, but writes it only on the next read,
+/// write, or flush. Dropping the socket right after `Message::Close` ends the
+/// TCP connection without it, and the client sees code 1006.
 async fn acknowledge_peer_close(websocket: &mut WebSocket) {
-    let _ = tokio::time::timeout(REALTIME_SEND_TIMEOUT, websocket.recv()).await;
+    let _ = tokio::time::timeout(REALTIME_SEND_TIMEOUT, websocket.flush()).await;
 }
 
 async fn close_realtime_websocket(websocket: &mut WebSocket, code: u16, reason: &'static str) {
