@@ -27,18 +27,21 @@ use std::{
 use async_trait::async_trait;
 use thiserror::Error;
 use zinder_core::{
-    BlockBlobArtifact, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange,
-    CanonicalHistoryBounds, ChainEpoch, CompactBlockArtifact, Network, SubtreeRootArtifact,
-    SubtreeRootRange, TransactionBlobArtifact, TransactionId, TransactionLocation,
-    TransparentAddressScriptHash, TransparentOutPoint, TransparentOutpointSpendStatus,
+    BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight,
+    BlockHeightRange, CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch, ChainEpochId,
+    CompactBlockArtifact, DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot,
+    Network, NetworkUpgradeActivations, SubtreeRootArtifact, SubtreeRootRange,
+    TransactionBlobArtifact, TransactionId, TransactionLocation, TransparentAddressScriptHash,
+    TransparentOutPoint, TransparentOutpointSpendStatus,
 };
 use zinder_proto::compat::lightwalletd::EncodedBlock;
 use zinder_store::{
     ArtifactFamily, BlockHashLookup, CanonicalActivationSchedule, CanonicalEventFence,
     ChainEventEnvelope, ChainEventStreamFamily, ChainEventStreamResume,
-    CompactBlockSpliceSelection, EncodedCompactBlockRange, EncodedCompactBlockRangeRequest,
-    EventStreamStartPosition, HeightOrder, RawBlobRetention, ServedTreeState, StreamCursorTokenV1,
-    TreeStateLookup, TreeStateReplay, TreeStateReplayOutcome,
+    CompactBlockSpliceSelection, DisplacedBlockCursor, DisplacedBlockSummaryPage,
+    DisplacedFinalRootPage, DisplacedRootCursor, EncodedCompactBlockRange,
+    EncodedCompactBlockRangeRequest, EventStreamStartPosition, HeightOrder, RawBlobRetention,
+    ServedTreeState, StreamCursorTokenV1, TreeStateLookup, TreeStateReplay, TreeStateReplayOutcome,
 };
 use zinder_wallet_projection::{
     WalletAddressTransactionHistoryPage, WalletAddressTransactionKey,
@@ -73,6 +76,22 @@ pub trait CanonicalReader: Send + Sync + 'static {
     /// with this fence.
     fn network_upgrade_schedule(&self) -> Option<&CanonicalActivationSchedule>;
 
+    /// Returns the writer-admitted network-upgrade activations table when a
+    /// schedule was admitted.
+    fn network_upgrade_activations(&self) -> Option<&NetworkUpgradeActivations> {
+        self.network_upgrade_schedule()
+            .map(CanonicalActivationSchedule::activations)
+    }
+
+    /// Reads the retained historical chain epoch matching `epoch_id`, or
+    /// `Ok(None)` when the epoch is older than retained history or absent.
+    async fn chain_epoch_at(
+        &self,
+        _epoch_id: ChainEpochId,
+    ) -> Result<Option<ChainEpoch>, StorageReadError> {
+        Ok(None)
+    }
+
     /// Returns the raw-blob retention the store was built with.
     fn raw_blob_retention(&self) -> RawBlobRetention;
 
@@ -99,8 +118,19 @@ pub trait CanonicalReader: Send + Sync + 'static {
         height: BlockHeight,
     ) -> Result<Option<BlockHeaderArtifact>, StorageReadError>;
 
-    /// Reads the canonical block hash at every height of `range`, in
-    /// ascending height order.
+    /// Reads canonical block headers for each requested height in order.
+    async fn block_headers_at(
+        &self,
+        heights: &[BlockHeight],
+    ) -> Result<Vec<Option<BlockHeaderArtifact>>, StorageReadError> {
+        let mut headers = Vec::with_capacity(heights.len());
+        for &height in heights {
+            headers.push(self.block_header_at(height).await?);
+        }
+        Ok(headers)
+    }
+
+    /// Reads canonical block headers for `range`.
     ///
     /// A height without a stored header, including one above the visible
     /// tip or below retained history, fails with
@@ -332,6 +362,102 @@ pub trait CanonicalReader: Send + Sync + 'static {
         range: SubtreeRootRange,
     ) -> Result<Vec<SubtreeRootArtifact>, StorageReadError>;
 
+    /// Resolves a batch of canonical transaction locations in request order.
+    async fn transaction_locations(
+        &self,
+        transaction_ids: &[TransactionId],
+    ) -> Result<Vec<Option<TransactionLocation>>, StorageReadError> {
+        let transactions = self.mined_transactions(transaction_ids).await?;
+        Ok(transactions
+            .into_iter()
+            .map(|entry| entry.map(|tx| tx.location))
+            .collect())
+    }
+
+    /// Reads canonical transaction and block replay facts at `height`, or `None`
+    /// if the engine or retention window does not hold them.
+    async fn block_replay_facts_at(
+        &self,
+        _height: BlockHeight,
+    ) -> Result<Option<CanonicalBlockFacts>, StorageReadError> {
+        Ok(None)
+    }
+
+    /// Reads canonical replay facts for each requested height in request order.
+    async fn block_replay_facts_at_heights(
+        &self,
+        heights: &[BlockHeight],
+    ) -> Result<Vec<Option<CanonicalBlockFacts>>, StorageReadError> {
+        let mut batch = Vec::with_capacity(heights.len());
+        for &height in heights {
+            batch.push(self.block_replay_facts_at(height).await?);
+        }
+        Ok(batch)
+    }
+
+    /// Reads stored final note commitment roots across `range` under
+    /// `activations`, or `Ok(None)` when the schedule or storage does not admit
+    /// them.
+    async fn stored_final_note_commitment_roots_in_range(
+        &self,
+        _range: BlockHeightRange,
+        _activations: &NetworkUpgradeActivations,
+    ) -> Result<Option<Vec<Option<BlockFinalNoteCommitmentRoots>>>, StorageReadError> {
+        Ok(None)
+    }
+
+    /// Reads a bounded newest-first page of archived displaced block summaries
+    /// strictly older than `after`.
+    async fn displaced_block_summary_page(
+        &self,
+        _after: Option<DisplacedBlockCursor>,
+        _limit: NonZeroU32,
+    ) -> Result<DisplacedBlockSummaryPage, StorageReadError> {
+        Ok(DisplacedBlockSummaryPage {
+            blocks: Vec::new(),
+            has_more: false,
+            next_cursor: None,
+        })
+    }
+
+    /// Returns the total archived displaced-block count.
+    async fn displaced_block_count(&self) -> Result<u64, StorageReadError> {
+        Ok(0)
+    }
+
+    /// Returns archived displaced-block coverage bounds, if maintained.
+    async fn displaced_block_archive_coverage(
+        &self,
+    ) -> Result<Option<DisplacedBlockArchiveCoverage>, StorageReadError> {
+        Ok(None)
+    }
+
+    /// Reads the newest archived displaced block matching `block_hash`, if any.
+    async fn displaced_block_by_hash(
+        &self,
+        _block_hash: BlockHash,
+    ) -> Result<Option<DisplacedBlock>, StorageReadError> {
+        Ok(None)
+    }
+
+    /// Reads a bounded newest-first page of archived displaced blocks matching
+    /// `root`.
+    async fn search_displaced_final_note_commitment_roots_page(
+        &self,
+        _root: FinalNoteCommitmentRoot,
+        _after: Option<DisplacedRootCursor>,
+        _limit: NonZeroU32,
+    ) -> Result<DisplacedFinalRootPage, StorageReadError> {
+        Ok(DisplacedFinalRootPage {
+            matches: Vec::new(),
+            has_more: false,
+            next_cursor: None,
+            coverage: None,
+            scan_complete: true,
+            scanned_work: 0,
+        })
+    }
+
     /// Reads at most `max_events` retained wallet chain events after
     /// `from_cursor`, or from the oldest retained event of `family`.
     ///
@@ -529,6 +655,21 @@ pub enum StorageReadError {
     /// Cooperative cancellation stopped the storage read before completion.
     #[error("canonical storage read cancelled")]
     Cancelled,
+
+    /// Caller passed a malformed or out-of-range read parameter (such as an archive cursor).
+    #[error("invalid storage read request: {reason}")]
+    InvalidRequest {
+        /// Validation failure detail.
+        reason: String,
+    },
+
+    /// Reader refused the operation because schedule or store admission constraints
+    /// were not satisfied.
+    #[error("storage read refused by admission constraints: {reason}")]
+    AdmissionRefused {
+        /// Exact admission incompatibility.
+        reason: String,
+    },
 
     /// Storage failed to answer.
     #[error(transparent)]

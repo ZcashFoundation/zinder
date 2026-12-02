@@ -1,6 +1,9 @@
 //! `ExplorerQuery.DisplacedBlockHistory` and `DisplacedBlockDetail` handlers.
 
-use std::{collections::HashMap, num::NonZeroU32, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashMap},
+    num::NonZeroU32,
+};
 
 use tonic::{Request, Response, Status};
 use zinder_core::{
@@ -20,12 +23,11 @@ use zinder_proto::v1::explorer::{
     DisplacedBlockHistoryEntry, DisplacedBlockHistoryRequest, DisplacedBlockHistoryResponse,
     DisplacedBlockSummary,
 };
-use zinder_store::{
-    ArchivedDisplacedBlockSummary, CanonicalStoreError, DisplacedBlockCursor, chain_epoch_message,
-};
+use zinder_query::CanonicalReader;
+use zinder_store::{ArchivedDisplacedBlockSummary, DisplacedBlockCursor, chain_epoch_message};
 
 use super::canonical_read::{
-    SharedCanonicalSecondary, encode_canonical_counterpart, internal_canonical_error,
+    ExplorerCanonicalSource, encode_canonical_counterpart, internal_storage_error,
 };
 use super::clamp_max_entries;
 use super::error::ExplorerError;
@@ -40,7 +42,7 @@ const CURSOR_LEN: usize = 4 + 8 + 4 + 32;
 
 /// Shared dependencies for displaced-block handlers.
 pub(crate) struct DisplacedBlocksContext<'store> {
-    pub(crate) canonical_store: &'store SharedCanonicalSecondary,
+    pub(crate) canonical_store: &'store ExplorerCanonicalSource,
     pub(crate) materialized_view_store: Option<&'store MaterializedViewStore>,
     pub(crate) upstream_observation_cache: &'store UpstreamObservationCache,
 }
@@ -60,15 +62,8 @@ pub(crate) async fn query_displaced_block_history(
         .ok_or_else(|| ExplorerError::internal("displaced-block page size clamped to zero"))?;
     let after = decode_displaced_cursor(&inner.cursor)?;
 
-    let store = Arc::clone(context.canonical_store);
     let (epoch, entries, next_cursor, has_more, total_count, coverage) =
-        tokio::task::spawn_blocking(move || {
-            read_displaced_history_page(&store, after.as_ref(), page_size_nz)
-        })
-        .await
-        .map_err(|error| {
-            ExplorerError::internal(format!("displaced-block history task failed: {error}"))
-        })??;
+        read_displaced_history_page(context.canonical_store, after, page_size_nz).await?;
 
     let freshness = attach_upstream_observation(
         context.upstream_observation_cache,
@@ -100,15 +95,8 @@ pub(crate) async fn query_displaced_block_detail(
     let block_hash = decode_rpc_block_hash_hex(&inner.block_hash)
         .map_err(|error| ExplorerError::invalid_request(error.to_string()))?;
 
-    let store = Arc::clone(context.canonical_store);
-    let requested_hash_hex = inner.block_hash;
-    let (epoch, block, counterpart, coverage) = tokio::task::spawn_blocking(move || {
-        read_displaced_detail(&store, block_hash, &requested_hash_hex)
-    })
-    .await
-    .map_err(|error| {
-        ExplorerError::internal(format!("displaced-block detail task failed: {error}"))
-    })??;
+    let (epoch, block, counterpart, coverage) =
+        read_displaced_detail(context.canonical_store, block_hash, &inner.block_hash).await?;
 
     let freshness = attach_upstream_observation(
         context.upstream_observation_cache,
@@ -139,34 +127,39 @@ type HistoryPageRead = (
     Option<WireCoverage>,
 );
 
-fn read_displaced_history_page(
-    store: &SharedCanonicalSecondary,
-    after: Option<&DisplacedBlockCursor>,
+async fn read_displaced_history_page(
+    store: &ExplorerCanonicalSource,
+    after: Option<DisplacedBlockCursor>,
     limit: NonZeroU32,
 ) -> Result<HistoryPageRead, Status> {
-    let guard = store.read();
-    let epoch = guard.chain_epoch().map_err(internal_canonical_error)?;
-    let page = match guard.displaced_block_summary_page(after, limit) {
-        Ok(page) => page,
-        Err(CanonicalStoreError::DisplacedArchiveInvalid { reason })
-            if after.is_some() && reason.contains("archive cursor") =>
-        {
-            return Err(ExplorerError::invalid_request(reason).into());
-        }
-        Err(error) => return Err(internal_canonical_error(error)),
-    };
-    let total_count = guard
+    let (reader, epoch) = store.resolve_pinned_reader(None).await?;
+    let page = reader
+        .displaced_block_summary_page(after, limit)
+        .await
+        .map_err(internal_storage_error)?;
+    let total_count = reader
         .displaced_block_count()
-        .map_err(internal_canonical_error)?;
-    let coverage = guard
+        .await
+        .map_err(internal_storage_error)?;
+    let coverage = reader
         .displaced_block_archive_coverage()
-        .map_err(internal_canonical_error)?
+        .await
+        .map_err(internal_storage_error)?
         .map(encode_archive_coverage);
 
+    let unique_heights: Vec<BlockHeight> = page
+        .blocks
+        .iter()
+        .map(|block| block.header.height)
+        .filter(|&height| height <= epoch.visible_tip_height)
+        .collect::<BTreeSet<BlockHeight>>()
+        .into_iter()
+        .collect();
+    let counterparts = read_canonical_counterparts(reader.as_ref(), &unique_heights).await?;
+
     let entries = build_displaced_history_entries(page.blocks, |height| {
-        read_canonical_counterpart(&guard, height, &epoch)
+        Ok(counterparts.get(&height).cloned())
     })?;
-    drop(guard);
     let next_cursor = page
         .next_cursor
         .as_ref()
@@ -209,8 +202,8 @@ fn build_displaced_history_entries(
     Ok(entries)
 }
 
-fn read_displaced_detail(
-    store: &SharedCanonicalSecondary,
+async fn read_displaced_detail(
+    store: &ExplorerCanonicalSource,
     block_hash: BlockHash,
     requested_hash_hex: &str,
 ) -> Result<
@@ -222,37 +215,60 @@ fn read_displaced_detail(
     ),
     Status,
 > {
-    let guard = store.read();
-    let epoch = guard.chain_epoch().map_err(internal_canonical_error)?;
-    let Some(block) = guard
+    let (reader, epoch) = store.resolve_pinned_reader(None).await?;
+    let Some(block) = reader
         .displaced_block_by_hash(block_hash)
-        .map_err(internal_canonical_error)?
+        .await
+        .map_err(internal_storage_error)?
     else {
         return Err(ExplorerError::not_materialized(format!(
             "displaced block {requested_hash_hex} is absent from the archive",
         ))
         .into());
     };
-    let counterpart = read_canonical_counterpart(&guard, block.header.height, &epoch)?;
-    let coverage = guard
+    let counterpart =
+        read_canonical_counterpart(reader.as_ref(), block.header.height, &epoch).await?;
+    let coverage = reader
         .displaced_block_archive_coverage()
-        .map_err(internal_canonical_error)?
+        .await
+        .map_err(internal_storage_error)?
         .map(encode_archive_coverage);
-    drop(guard);
     Ok((epoch, block, counterpart, coverage))
 }
 
-fn read_canonical_counterpart(
-    secondary: &zinder_store::RocksDbCanonicalSecondary,
+async fn read_canonical_counterparts(
+    reader: &dyn CanonicalReader,
+    heights: &[BlockHeight],
+) -> Result<HashMap<BlockHeight, DisplacedBlockCanonicalCounterpart>, Status> {
+    if heights.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let facts_batch = reader
+        .block_replay_facts_at_heights(heights)
+        .await
+        .map_err(internal_storage_error)?;
+    let mut counterparts = HashMap::with_capacity(heights.len());
+    for (&height, maybe_facts) in heights.iter().zip(facts_batch) {
+        if let Some(facts) = maybe_facts {
+            let encoded = encode_canonical_counterpart(&facts)?;
+            counterparts.insert(height, encoded);
+        }
+    }
+    Ok(counterparts)
+}
+
+async fn read_canonical_counterpart(
+    reader: &dyn CanonicalReader,
     height: BlockHeight,
     epoch: &ChainEpoch,
 ) -> Result<Option<DisplacedBlockCanonicalCounterpart>, Status> {
     if height > epoch.visible_tip_height {
         return Ok(None);
     }
-    let Some(facts) = secondary
+    let Some(facts) = reader
         .block_replay_facts_at(height)
-        .map_err(internal_canonical_error)?
+        .await
+        .map_err(internal_storage_error)?
     else {
         return Ok(None);
     };

@@ -30,11 +30,10 @@ use zinder_proto::v1::explorer::{
 use zinder_proto::v1::wallet::wallet_query_client::WalletQueryClient;
 use zinder_proto::wire::decode_privacy_shape;
 use zinder_runtime::AuthenticatedChannel;
-use zinder_store::{CanonicalStoreError, chain_epoch_from_message};
+use zinder_store::chain_epoch_from_message;
 
 use super::canonical_read::{
-    CanonicalReplayVisitError, SharedCanonicalSecondary, encode_intrinsic_value_balances,
-    internal_canonical_error,
+    ExplorerCanonicalSource, encode_intrinsic_value_balances, internal_storage_error,
 };
 use super::chain_epoch::resolve_chain_epoch;
 use super::clamp_max_entries;
@@ -209,7 +208,7 @@ const CURSOR_LEN: usize =
 
 /// Dependencies for one typed transaction-history public read.
 pub(crate) struct TransactionHistoryContext<'store> {
-    pub(crate) canonical_store: Option<&'store SharedCanonicalSecondary>,
+    pub(crate) canonical_store: Option<&'store ExplorerCanonicalSource>,
     pub(crate) materialized_view_reader: Arc<dyn TransactionHistoryMaterializedViewReadApi>,
     pub(crate) materialized_view_store: Option<&'store MaterializedViewStore>,
     pub(crate) upstream_observation_cache: &'store UpstreamObservationCache,
@@ -1153,7 +1152,7 @@ fn join_projected_paid_fees(
 }
 
 async fn enrich_intrinsic_value_balances(
-    canonical_store: &SharedCanonicalSecondary,
+    canonical_store: &ExplorerCanonicalSource,
     epoch_id: ChainEpochId,
     entries: &mut [TransactionHistoryEntry],
 ) -> Result<(), Status> {
@@ -1175,12 +1174,13 @@ async fn enrich_intrinsic_value_balances(
     heights.sort_unstable();
     heights.dedup();
 
-    let store = Arc::clone(canonical_store);
-    let balances_by_key = tokio::task::spawn_blocking(move || {
-        read_intrinsic_value_balances_at_heights(&store, epoch_id, &heights, &requested_txs)
-    })
-    .await
-    .map_err(|error| ExplorerError::internal(format!("canonical read task failed: {error}")))??;
+    let balances_by_key = read_intrinsic_value_balances_at_heights(
+        canonical_store,
+        epoch_id,
+        &heights,
+        &requested_txs,
+    )
+    .await?;
 
     for entry in entries.iter_mut() {
         if entry.intrinsic_value_balances.is_some() {
@@ -1201,70 +1201,44 @@ async fn enrich_intrinsic_value_balances(
 
 type IntrinsicBalanceMap = HashMap<(u32, TransactionId), (BlockHash, WireIntrinsicValueBalances)>;
 
-fn read_intrinsic_value_balances_at_heights(
-    store: &SharedCanonicalSecondary,
+async fn read_intrinsic_value_balances_at_heights(
+    store: &ExplorerCanonicalSource,
     epoch_id: ChainEpochId,
     heights: &[BlockHeight],
     requested_txs: &HashSet<(u32, TransactionId)>,
 ) -> Result<IntrinsicBalanceMap, Status> {
-    if store
-        .read()
-        .chain_epoch()
-        .map_err(internal_canonical_error)?
-        .id
-        < epoch_id
-    {
-        store
-            .write()
-            .try_catch_up()
-            .map_err(internal_canonical_error)?;
-    }
-    let guard = store.read();
-    let current_epoch = guard.chain_epoch().map_err(internal_canonical_error)?;
-    if current_epoch.id < epoch_id {
+    let Some((reader, _)) = store.try_resolve_pinned_reader(epoch_id.value()).await? else {
         return Ok(HashMap::new());
-    }
-    if current_epoch.id != epoch_id {
-        let pinned = match guard.chain_epoch_at(epoch_id) {
-            Ok(epoch) => epoch,
-            Err(CanonicalStoreError::CanonicalEpochNotRetained { .. }) => return Ok(HashMap::new()),
-            Err(error) => return Err(internal_canonical_error(error)),
-        };
-        if pinned.visible_tip_height > BlockHeight::new(0)
-            && guard
-                .block_header_at(pinned.visible_tip_height)
-                .map_err(internal_canonical_error)?
-                .is_none_or(|header| header.block_hash != pinned.visible_tip_hash)
-        {
+    };
+    let facts_batch = match reader.block_replay_facts_at_heights(heights).await {
+        Ok(batch) => batch,
+        Err(zinder_query::StorageReadError::ReaderInvalidated { .. }) => {
             return Ok(HashMap::new());
         }
-    }
+        Err(error) => return Err(internal_storage_error(error)),
+    };
 
     let mut balances_by_key = HashMap::with_capacity(requested_txs.len());
-    guard
-        .visit_block_replay_facts_at_heights(heights, |idx, maybe_facts| {
-            let Some(facts) = maybe_facts else {
-                return Ok(());
-            };
-            let height = heights[idx].value();
-            let block_hash = facts.block_header.block_hash;
-            for tx in &facts.transactions {
-                let tx_key = (height, tx.public_facts.transaction_id);
-                if !requested_txs.contains(&tx_key) {
-                    continue;
-                }
-                balances_by_key.insert(
-                    tx_key,
-                    (
-                        block_hash,
-                        encode_intrinsic_value_balances(tx.intrinsic_value_balances),
-                    ),
-                );
+    for (&requested_height, maybe_facts) in heights.iter().zip(facts_batch) {
+        let Some(facts) = maybe_facts else {
+            continue;
+        };
+        let height = requested_height.value();
+        let block_hash = facts.block_header.block_hash;
+        for tx in &facts.transactions {
+            let tx_key = (height, tx.public_facts.transaction_id);
+            if !requested_txs.contains(&tx_key) {
+                continue;
             }
-            Ok::<(), CanonicalReplayVisitError>(())
-        })
-        .map_err(Status::from)?;
-    drop(guard);
+            balances_by_key.insert(
+                tx_key,
+                (
+                    block_hash,
+                    encode_intrinsic_value_balances(tx.intrinsic_value_balances),
+                ),
+            );
+        }
+    }
     Ok(balances_by_key)
 }
 
@@ -1407,8 +1381,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn intrinsic_value_balance_read_retains_only_requested_page_transactions()
+    #[tokio::test]
+    async fn intrinsic_value_balance_read_retains_only_requested_page_transactions()
     -> Result<(), Box<dyn std::error::Error>> {
         use zinder_core::{Network, TransactionIntrinsicValueBalances};
         use zinder_testkit::{
@@ -1451,10 +1425,13 @@ mod tests {
         let (canonical_reader, _wallet_reader) = fixture.take_readers()?;
         let epoch = canonical_reader.chain_epoch()?;
         let shared = Arc::new(parking_lot::RwLock::new(canonical_reader));
+        let source =
+            super::super::canonical_read::ExplorerCanonicalSource::from_rocksdb_secondary(shared);
 
         let requested_txs = HashSet::from([(height.value(), tx_b)]);
         let retained =
-            read_intrinsic_value_balances_at_heights(&shared, epoch.id, &[height], &requested_txs)?;
+            read_intrinsic_value_balances_at_heights(&source, epoch.id, &[height], &requested_txs)
+                .await?;
         assert_eq!(retained.len(), 1);
         assert!(!retained.contains_key(&(height.value(), tx_a)));
         let (retained_hash, retained_balances) = retained

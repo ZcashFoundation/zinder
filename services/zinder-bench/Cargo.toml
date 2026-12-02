@@ -43,6 +43,7 @@ zinder-proto.workspace = true
 zinder-query.workspace = true
 zinder-rocksdb-bulk-load.workspace = true
 zinder-runtime.workspace = true
+zinder-segment-store.workspace = true
 zinder-segments.workspace = true
 zinder-source.workspace = true
 zinder-store.workspace = true

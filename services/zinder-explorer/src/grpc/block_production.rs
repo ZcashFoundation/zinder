@@ -1,6 +1,6 @@
 //! `ExplorerQuery.BlockProductionSeries` and `BlockProductionInTimeRange` handlers.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
 
 use tonic::{Request, Response, Status};
 use zinder_core::{
@@ -28,12 +28,12 @@ use zinder_proto::v1::{
     },
     wallet::BlockTip,
 };
+use zinder_query::CanonicalReader;
 use zinder_store::chain_epoch_message;
 
 use super::block_paid_fees::{FeeHydrationBudget, hydrate_coinbase_and_paid_fees_with_budget};
 use super::canonical_read::{
-    SharedCanonicalSecondary, internal_canonical_error, join_block_summary_with_header,
-    maybe_catch_up_for_epoch, resolve_locked_canonical_epoch,
+    ExplorerCanonicalSource, internal_storage_error, join_block_summary_with_header,
 };
 use super::clamp_max_entries;
 use super::error::ExplorerError;
@@ -49,7 +49,7 @@ const TIME_CURSOR_LEN: usize = 4 + 8 + 8 + 8 + 8 + 4 + 32 + INNER_TIME_CURSOR_LE
 
 /// Shared dependencies for block-production handlers.
 pub(crate) struct BlockProductionContext<'store> {
-    pub(crate) canonical_store: &'store SharedCanonicalSecondary,
+    pub(crate) canonical_store: &'store ExplorerCanonicalSource,
     pub(crate) materialized_view_store: &'store MaterializedViewStore,
     pub(crate) upstream_observation_cache: &'store UpstreamObservationCache,
 }
@@ -65,20 +65,14 @@ pub(crate) async fn query_block_production_series(
     let start_height = inner.start_height;
     let end_height = inner.end_height;
 
-    let canonical_store = Arc::clone(context.canonical_store);
-    let mv_store = context.materialized_view_store.clone();
-    let at_epoch_id = inner.at_epoch_id;
-    let (epoch, points) = tokio::task::spawn_blocking(move || {
-        read_block_production_series_sync(
-            &canonical_store,
-            &mv_store,
-            at_epoch_id,
-            start_height,
-            end_height,
-        )
-    })
-    .await
-    .map_err(|error| ExplorerError::internal(format!("canonical read task failed: {error}")))??;
+    let (epoch, points) = read_block_production_series(
+        context.canonical_store,
+        context.materialized_view_store,
+        inner.at_epoch_id,
+        start_height,
+        end_height,
+    )
+    .await?;
 
     let covered_block_count = u32::try_from(points.len())
         .map_err(|_| ExplorerError::internal("block-production series point count exceeds u32"))?;
@@ -127,21 +121,16 @@ pub(crate) async fn query_block_production_in_time_range(
     let decoded_cursor = decode_time_cursor(&inner.from_cursor, start_time, end_time)?;
     let pinned_epoch_id = resolve_time_range_epoch_id(decoded_cursor.as_ref(), inner.at_epoch_id)?;
 
-    let canonical_store = Arc::clone(context.canonical_store);
-    let mv_store = context.materialized_view_store.clone();
-    let page_outcome = tokio::task::spawn_blocking(move || {
-        read_block_production_in_time_range_sync(TimeRangeReadParams {
-            canonical_store: &canonical_store,
-            mv_store: &mv_store,
-            at_epoch_id: pinned_epoch_id,
-            start_time,
-            end_time,
-            max_entries,
-            cursor: decoded_cursor.as_ref(),
-        })
+    let page_outcome = read_block_production_in_time_range(TimeRangeReadParams {
+        canonical_store: context.canonical_store,
+        mv_store: context.materialized_view_store,
+        at_epoch_id: pinned_epoch_id,
+        start_time,
+        end_time,
+        max_entries,
+        cursor: decoded_cursor.as_ref(),
     })
-    .await
-    .map_err(|error| ExplorerError::internal(format!("canonical read task failed: {error}")))??;
+    .await?;
 
     let freshness = attach_upstream_observation(
         context.upstream_observation_cache,
@@ -186,8 +175,8 @@ fn validate_block_production_series_range(
         .map_err(|_| ExplorerError::invalid_request("block range overflows u32").into())
 }
 
-fn read_block_production_series_sync(
-    canonical_store: &SharedCanonicalSecondary,
+async fn read_block_production_series(
+    canonical_store: &ExplorerCanonicalSource,
     mv_store: &MaterializedViewStore,
     at_epoch_id: Option<u64>,
     start_height: u32,
@@ -199,14 +188,16 @@ fn read_block_production_series_sync(
         at_epoch_id,
         start_height,
         end_height,
-    )?;
+    )
+    .await?;
     let mut budget = FeeHydrationBudget::default();
     let coinbases = hydrate_coinbase_and_paid_fees_with_budget(
         canonical_store,
         epoch,
         &mut matched,
         &mut budget,
-    )?;
+    )
+    .await?;
     let points = matched
         .into_iter()
         .zip(coinbases)
@@ -221,29 +212,34 @@ fn read_block_production_series_sync(
 
 type MatchedBlockRow = (BlockHeight, BlockHash, u32, BlockSummary);
 
-fn read_series_candidates(
-    canonical_store: &SharedCanonicalSecondary,
+async fn read_series_candidates(
+    canonical_store: &ExplorerCanonicalSource,
     mv_store: &MaterializedViewStore,
     at_epoch_id: Option<u64>,
     start_height: u32,
     end_height: u32,
 ) -> Result<(ChainEpoch, Vec<MatchedBlockRow>), Status> {
-    maybe_catch_up_for_epoch(canonical_store, at_epoch_id)?;
-    let guard = canonical_store.read();
-    let epoch = resolve_locked_canonical_epoch(&guard, at_epoch_id)?;
+    let (reader, epoch) = canonical_store.resolve_pinned_reader(at_epoch_id).await?;
     let visible_tip = epoch.visible_tip_height.value();
     let clamped_end = end_height.min(visible_tip);
     if start_height > clamped_end {
-        drop(guard);
         return Ok((epoch, Vec::new()));
     }
     let heights: Vec<BlockHeight> = (start_height..=clamped_end).map(BlockHeight::new).collect();
-    let headers = guard
+    let headers = reader
         .block_headers_at(&heights)
-        .map_err(internal_canonical_error)?;
-    drop(guard);
+        .await
+        .map_err(internal_storage_error)?;
 
-    let mv_payloads = read_mv_summary_payloads_in_range(mv_store, start_height, clamped_end)?;
+    let mv_store_owned = mv_store.clone();
+    let mv_payloads = tokio::task::spawn_blocking(move || {
+        read_mv_summary_payloads_in_range(&mv_store_owned, start_height, clamped_end)
+    })
+    .await
+    .map_err(|error| {
+        ExplorerError::internal(format!("materialized view read task failed: {error}"))
+    })??;
+
     let mut matched = Vec::with_capacity(heights.len());
     for (height, maybe_header) in heights.into_iter().zip(headers) {
         let Some(header) = maybe_header else {
@@ -286,7 +282,7 @@ fn read_mv_summary_payloads_in_range(
 
 #[derive(Clone, Copy)]
 struct TimeRangeReadParams<'a> {
-    canonical_store: &'a SharedCanonicalSecondary,
+    canonical_store: &'a ExplorerCanonicalSource,
     mv_store: &'a MaterializedViewStore,
     at_epoch_id: Option<u64>,
     start_time: i64,
@@ -309,7 +305,7 @@ struct TimeRangePageOutcome {
     read_fence: BlockProductionTimeRangeReadFence,
 }
 
-fn read_block_production_in_time_range_sync(
+async fn read_block_production_in_time_range(
     params: TimeRangeReadParams<'_>,
 ) -> Result<TimeRangePageOutcome, Status> {
     if !params
@@ -321,14 +317,15 @@ fn read_block_production_in_time_range_sync(
         )
         .into());
     }
-    let mut snapshot_read = read_time_range_snapshot_and_candidates(&params)?;
+    let mut snapshot_read = read_time_range_snapshot_and_candidates(&params).await?;
     let mut budget = FeeHydrationBudget::for_time_range();
     let mut coinbases = hydrate_coinbase_and_paid_fees_with_budget(
         params.canonical_store,
         snapshot_read.epoch,
         &mut snapshot_read.matched,
         &mut budget,
-    )?;
+    )
+    .await?;
     if let Some(exhausted_idx) = budget.first_exhausted_index {
         truncate_time_range_on_fee_budget(&mut snapshot_read, &mut coinbases, exhausted_idx);
     }
@@ -414,47 +411,72 @@ struct TimeRangeSnapshotRead {
     next_cursor: Option<BlockProductionTimeCursor>,
 }
 
-fn read_time_range_snapshot_and_candidates(
+async fn read_time_range_snapshot_and_candidates(
     params: &TimeRangeReadParams<'_>,
 ) -> Result<TimeRangeSnapshotRead, Status> {
-    maybe_catch_up_for_epoch(params.canonical_store, params.at_epoch_id)?;
-    let guard = params.canonical_store.read();
-    let epoch = resolve_locked_canonical_epoch(&guard, params.at_epoch_id)?;
-    let first_retained = guard.history_bounds().first_available_height();
+    let (reader, epoch) = params
+        .canonical_store
+        .resolve_pinned_reader(params.at_epoch_id)
+        .await?;
+    let first_retained = reader.history_bounds().first_available_height();
 
-    let snapshot = params.mv_store.read_snapshot();
-    super::error::require_current_views(&snapshot, "BlockProductionInTimeRange")?;
-    let mv_state = snapshot
-        .consumer_state(BLOCK_PRODUCTION_TIME_CONSUMER_NAME)
-        .map_err(|error| ExplorerError::internal(error.to_string()))?
-        .ok_or_else(|| {
-            ExplorerError::unsatisfied_precondition(
-                "block-production-time materialized view has not committed state yet",
-            )
-        })?;
-    validate_time_cursor_fence(params.cursor, epoch, mv_state)?;
-    let page = BlockProductionTimeConsumer::read_page(
-        &snapshot,
-        BlockProductionTimePageRequest {
-            start_time_unix_seconds: params.start_time,
-            end_time_unix_seconds: params.end_time,
-            after: params.cursor.map(|cursor| cursor.time_cursor),
-            maximum_height: Some(epoch.visible_tip_height),
-            limit: params.max_entries as usize,
-            max_scanned_rows: Some(MAX_TIME_RANGE_SCANNED_CANDIDATES),
-        },
-    )
-    .map_err(|error| ExplorerError::internal(error.to_string()))?;
-    let mv_coverage = BlockProductionTimeConsumer::coverage(&snapshot)
+    let mv_store = params.mv_store.clone();
+    let start_time = params.start_time;
+    let end_time = params.end_time;
+    let cursor = params.cursor.cloned();
+    let after = cursor.as_ref().map(|entry| entry.time_cursor);
+    let max_entries = params.max_entries as usize;
+    let (mv_state, page, mv_coverage, summary_payloads) = tokio::task::spawn_blocking(move || {
+        let snapshot = mv_store.read_snapshot();
+        super::error::require_current_views(&snapshot, "BlockProductionInTimeRange")?;
+        let mv_state = snapshot
+            .consumer_state(BLOCK_PRODUCTION_TIME_CONSUMER_NAME)
+            .map_err(|error| ExplorerError::internal(error.to_string()))?
+            .ok_or_else(|| {
+                ExplorerError::unsatisfied_precondition(
+                    "block-production-time materialized view has not committed state yet",
+                )
+            })?;
+        validate_time_cursor_fence(cursor.as_ref(), epoch, mv_state)?;
+        let page = BlockProductionTimeConsumer::read_page(
+            &snapshot,
+            BlockProductionTimePageRequest {
+                start_time_unix_seconds: start_time,
+                end_time_unix_seconds: end_time,
+                after,
+                maximum_height: Some(epoch.visible_tip_height),
+                limit: max_entries,
+                max_scanned_rows: Some(MAX_TIME_RANGE_SCANNED_CANDIDATES),
+            },
+        )
         .map_err(|error| ExplorerError::internal(error.to_string()))?;
-    let collected = collect_time_range_candidates(&guard, &snapshot, epoch, &page.rows)?;
-    drop(snapshot);
+        let mv_coverage = BlockProductionTimeConsumer::coverage(&snapshot)
+            .map_err(|error| ExplorerError::internal(error.to_string()))?;
+        let summary_keys: Vec<[u8; 4]> = page
+            .rows
+            .iter()
+            .map(|row| encode_height_key_ascending(row.block_height))
+            .collect();
+        let summary_payloads = snapshot
+            .multi_get_consumer(BLOCK_SUMMARY_COLUMN_FAMILY, &summary_keys)
+            .map_err(|error| ExplorerError::internal(error.to_string()))?;
+        drop(snapshot);
+        Ok::<_, Status>((mv_state, page, mv_coverage, summary_payloads))
+    })
+    .await
+    .map_err(|error| {
+        ExplorerError::internal(format!("materialized view read task failed: {error}"))
+    })??;
 
-    let canonical_tip_hash = guard
+    let collected =
+        collect_time_range_candidates(reader.as_ref(), epoch, &page.rows, &summary_payloads)
+            .await?;
+
+    let canonical_tip_hash = reader
         .block_header_at(epoch.visible_tip_height)
-        .map_err(internal_canonical_error)?
+        .await
+        .map_err(internal_storage_error)?
         .map(|header| header.block_hash);
-    drop(guard);
 
     let mv_matches_canonical_epoch = mv_state.chain_epoch_id == epoch.id
         && mv_state.tip_height == epoch.visible_tip_height
@@ -510,24 +532,17 @@ struct CollectedTimeRangeCandidates {
     missing_block_count: u32,
 }
 
-fn collect_time_range_candidates(
-    secondary: &zinder_store::RocksDbCanonicalSecondary,
-    snapshot: &zinder_materialized_views::MaterializedViewStoreReadSnapshot<'_>,
+async fn collect_time_range_candidates(
+    reader: &dyn CanonicalReader,
     epoch: ChainEpoch,
     rows: &[BlockProductionTimeRow],
+    summary_payloads: &[Option<Vec<u8>>],
 ) -> Result<CollectedTimeRangeCandidates, Status> {
     let heights: Vec<BlockHeight> = rows.iter().map(|row| row.block_height).collect();
-    let headers = secondary
+    let headers = reader
         .block_headers_at(&heights)
-        .map_err(internal_canonical_error)?;
-    let summary_keys: Vec<[u8; 4]> = heights
-        .iter()
-        .copied()
-        .map(encode_height_key_ascending)
-        .collect();
-    let summary_payloads = snapshot
-        .multi_get_consumer(BLOCK_SUMMARY_COLUMN_FAMILY, &summary_keys)
-        .map_err(|error| ExplorerError::internal(error.to_string()))?;
+        .await
+        .map_err(internal_storage_error)?;
 
     let visible_tip = epoch.visible_tip_height.value();
     let mut matched = Vec::with_capacity(rows.len());
@@ -540,7 +555,7 @@ fn collect_time_range_candidates(
                 let hash_matches = header.block_hash == row.block_hash;
                 let time_matches = header.block_time == row.block_time_unix_seconds;
                 if within_epoch && hash_matches && time_matches {
-                    join_block_summary_with_header(&payload, &header, visible_tip)?
+                    join_block_summary_with_header(payload, &header, visible_tip)?
                         .map(|summary| (row.block_height, header.block_hash, header.bits, summary))
                 } else {
                     None
@@ -653,6 +668,7 @@ fn validate_time_cursor_fence(
     Ok(())
 }
 
+#[derive(Clone)]
 struct DecodedTimeCursor {
     chain_epoch_id: u64,
     materialized_view_revision: u64,

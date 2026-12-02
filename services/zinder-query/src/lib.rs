@@ -80,8 +80,10 @@ pub use node_broadcast::OrderedBroadcaster;
 pub use ordered_transactions::{
     CanonicalRefill, CompletedCanonicalRefill, PendingTransaction, TransactionsInOrder,
 };
-pub use rocksdb_serving_readers::MinedTransactionDigest;
-pub use rocksdb_serving_readers::{RocksDbCanonicalReader, RocksDbWalletReader};
+pub use rocksdb_serving_readers::{
+    MinedTransactionDigest, RocksDbCanonicalReader, RocksDbLockedCanonicalReader,
+    RocksDbWalletReader, map_canonical_store_error,
+};
 pub use serving_readers::{
     CanonicalReader, EncodedCompactBlockLookup, IndexedTransaction, SpendStatusReadEnd,
     StorageReadError, WalletProjectionReader, read_on_blocking_thread,
@@ -1490,7 +1492,9 @@ impl QueryError {
             }
             failure @ (StorageReadError::ReaderInvalidated { .. }
             | StorageReadError::Unavailable { .. }
-            | StorageReadError::Cancelled) => storage_failure(failure),
+            | StorageReadError::Cancelled
+            | StorageReadError::InvalidRequest { .. }
+            | StorageReadError::AdmissionRefused { .. }) => storage_failure(failure),
         }
     }
 }

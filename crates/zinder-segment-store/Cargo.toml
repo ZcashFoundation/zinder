@@ -1,0 +1,40 @@
+[package]
+name = "zinder-segment-store"
+version.workspace = true
+description = "Content-addressed immutable settled segment blob storage over filesystem, S3/R2, and HTTP Range"
+edition.workspace = true
+readme = "../../README.md"
+keywords = ["zcash", "indexer", "segments", "r2", "s3"]
+categories = ["database", "network-programming"]
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+fastrand.workspace = true
+hex.workspace = true
+hmac.workspace = true
+parking_lot.workspace = true
+reqwest.workspace = true
+secrecy.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+url.workspace = true
+
+[dev-dependencies]
+eyre.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util = { workspace = true, features = ["http1", "server", "service", "tokio"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+tower.workspace = true
+
+[lints]
+workspace = true

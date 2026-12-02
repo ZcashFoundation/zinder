@@ -6414,6 +6414,7 @@ dependencies = [
  "zinder-query",
  "zinder-rocksdb-bulk-load",
  "zinder-runtime",
+ "zinder-segment-store",
  "zinder-segments",
  "zinder-source",
  "zinder-store",
@@ -6581,6 +6582,7 @@ dependencies = [
 name = "zinder-explorer"
 version = "0.32.0"
 dependencies = [
+ "arc-swap",
  "async-trait",
  "clap",
  "eyre",
@@ -6889,6 +6891,32 @@ dependencies = [
  "zinder-store",
  "zinder-testkit",
  "zstd",
+]
+
+[[package]]
+name = "zinder-segment-store"
+version = "0.32.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "eyre",
+ "fastrand",
+ "hex",
+ "hmac",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "parking_lot 0.13.0",
+ "reqwest",
+ "secrecy",
+ "sha2 0.11.2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tower",
+ "url",
 ]
 
 [[package]]

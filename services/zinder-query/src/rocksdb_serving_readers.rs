@@ -17,19 +17,23 @@ use std::{
 };
 
 use async_trait::async_trait;
+use parking_lot::RwLock;
 use zinder_core::{
-    BlockBlobArtifact, BlockHash, BlockHeaderArtifact, BlockHeight, BlockHeightRange,
-    CanonicalHistoryBounds, ChainEpoch, CompactBlockArtifact, Network, NetworkUpgradeActivations,
-    SubtreeRootArtifact, SubtreeRootRange, TransactionId, TransparentAddressScriptHash,
+    BlockBlobArtifact, BlockFinalNoteCommitmentRoots, BlockHash, BlockHeaderArtifact, BlockHeight,
+    BlockHeightRange, CanonicalBlockFacts, CanonicalHistoryBounds, ChainEpoch, ChainEpochId,
+    CompactBlockArtifact, DisplacedBlock, DisplacedBlockArchiveCoverage, FinalNoteCommitmentRoot,
+    Network, NetworkUpgradeActivations, SubtreeRootArtifact, SubtreeRootRange, TransactionId,
+    TransactionLocation, TransparentAddressScriptHash,
     TransparentOutPoint, TransparentOutpointSpendStatus,
 };
 use zinder_store::{
     ArtifactFamily, BlockHashLookup, CanonicalActivationSchedule, CanonicalEventFence,
     CanonicalStoreError, ChainEventEnvelope, ChainEventHistoryRequest, ChainEventStreamFamily,
-    ChainEventStreamResume, CompactBlockSpliceSelection, EncodedCompactBlockRange,
-    EncodedCompactBlockRangeRequest, EventStreamStartPosition, HeightOrder, RawBlobRetention,
-    RocksDbCanonicalSecondary, ServedTreeState, StreamCursorTokenV1, TreeStateLookup,
-    TreeStateReplay, TreeStateReplayOutcome,
+    ChainEventStreamResume, CompactBlockSpliceSelection, DisplacedBlockCursor,
+    DisplacedBlockSummaryPage, DisplacedFinalRootPage, DisplacedRootCursor,
+    EncodedCompactBlockRange, EncodedCompactBlockRangeRequest, EventStreamStartPosition,
+    HeightOrder, RawBlobRetention, RocksDbCanonicalSecondary, ServedTreeState, StreamCursorTokenV1,
+    TreeStateLookup, TreeStateReplay, TreeStateReplayOutcome,
 };
 use zinder_wallet_projection::{
     WalletAddressTransactionHistoryPage, WalletAddressTransactionKey,
@@ -196,8 +200,661 @@ impl MinedTransactionDigest {
     }
 }
 
-#[async_trait]
-impl CanonicalReader for RocksDbCanonicalReader {
+#[derive(Clone, Copy)]
+enum LockedEpochGuard {
+    Exact(ChainEpoch),
+    RetainedPrefix(ChainEpoch),
+}
+
+/// Point-in-time [`CanonicalReader`] backed by a shared canonical secondary.
+///
+/// Captures immutable chain metadata at admission time so reads run off-reactor
+/// without holding a read guard across `.await`.
+#[derive(Clone)]
+pub struct RocksDbLockedCanonicalReader {
+    secondary: Arc<RwLock<RocksDbCanonicalSecondary>>,
+    network: Network,
+    activation_schedule: Option<CanonicalActivationSchedule>,
+    raw_blob_retention: RawBlobRetention,
+    event_fence: CanonicalEventFence,
+    chain_epoch: ChainEpoch,
+    epoch_guard: LockedEpochGuard,
+    history_bounds: CanonicalHistoryBounds,
+    history_predecessor_digest: [u8; 32],
+}
+
+impl RocksDbLockedCanonicalReader {
+    /// Captures canonical metadata from `guard` under its caller-held read lock,
+    /// enforcing that the current epoch remains unchanged on every read.
+    pub fn from_guard(
+        secondary: Arc<RwLock<RocksDbCanonicalSecondary>>,
+        guard: &RocksDbCanonicalSecondary,
+    ) -> Result<Self, StorageReadError> {
+        let chain_epoch = guard.chain_epoch().map_err(canonical_read_error)?;
+        Ok(Self {
+            network: guard.network(),
+            activation_schedule: guard.network_upgrade_schedule().cloned(),
+            raw_blob_retention: guard.raw_blob_retention(),
+            event_fence: guard.event_fence(),
+            chain_epoch,
+            epoch_guard: LockedEpochGuard::Exact(chain_epoch),
+            history_bounds: guard.history_bounds(),
+            history_predecessor_digest: guard.history_predecessor_digest(),
+            secondary,
+        })
+    }
+
+    /// Captures canonical metadata from `guard`, pinning `at_epoch_id`'s
+    /// retained best-chain prefix when present and intact so subsequent reads
+    /// remain valid across appends or reorgs strictly above that pinned height.
+    pub fn from_guard_for_epoch(
+        secondary: Arc<RwLock<RocksDbCanonicalSecondary>>,
+        guard: &RocksDbCanonicalSecondary,
+        at_epoch_id: Option<ChainEpochId>,
+    ) -> Result<Self, StorageReadError> {
+        let mut reader = Self::from_guard(secondary, guard)?;
+        let Some(requested_id) = at_epoch_id else {
+            return Ok(reader);
+        };
+        if requested_id > reader.chain_epoch.id {
+            return Ok(reader);
+        }
+        let pinned = match guard.chain_epoch_at(requested_id) {
+            Ok(epoch) => epoch,
+            Err(CanonicalStoreError::CanonicalEpochNotRetained { .. }) => return Ok(reader),
+            Err(error) => return Err(canonical_read_error(error)),
+        };
+        let intact = pinned.visible_tip_height == BlockHeight::new(0)
+            || guard
+                .block_header_at(pinned.visible_tip_height)
+                .map_err(canonical_read_error)?
+                .is_some_and(|header| header.block_hash == pinned.visible_tip_hash);
+        if intact {
+            reader.epoch_guard = LockedEpochGuard::RetainedPrefix(pinned);
+        }
+        Ok(reader)
+    }
+
+    async fn read<Output>(
+        &self,
+        read: impl FnOnce(&RocksDbCanonicalSecondary) -> Result<Output, CanonicalStoreError>
+        + Send
+        + 'static,
+    ) -> Result<Output, StorageReadError>
+    where
+        Output: Send + 'static,
+    {
+        let secondary = Arc::clone(&self.secondary);
+        let epoch_guard = self.epoch_guard;
+        off_reactor(move || {
+            let guard = secondary.read();
+            ensure_locked_epoch_intact(&guard, epoch_guard)?;
+            let outcome = read(&guard);
+            drop(guard);
+            outcome.map_err(canonical_read_error)
+        })
+        .await
+    }
+}
+
+fn ensure_locked_epoch_intact(
+    guard: &RocksDbCanonicalSecondary,
+    epoch_guard: LockedEpochGuard,
+) -> Result<(), StorageReadError> {
+    match epoch_guard {
+        LockedEpochGuard::Exact(pinned_epoch) => {
+            let current = guard.chain_epoch().map_err(canonical_read_error)?;
+            if current.id != pinned_epoch.id
+                || current.visible_tip_hash != pinned_epoch.visible_tip_hash
+            {
+                return Err(StorageReadError::ReaderInvalidated {
+                    source: Box::new(SupersededCanonicalEpoch(pinned_epoch.id.value())),
+                });
+            }
+        }
+        LockedEpochGuard::RetainedPrefix(pinned_epoch) => {
+            let current = guard.chain_epoch().map_err(canonical_read_error)?;
+            if current.id == pinned_epoch.id
+                && current.visible_tip_hash == pinned_epoch.visible_tip_hash
+            {
+                return Ok(());
+            }
+            let retained = match guard.chain_epoch_at(pinned_epoch.id) {
+                Ok(epoch) => epoch,
+                Err(CanonicalStoreError::CanonicalEpochNotRetained { .. }) => {
+                    return Err(StorageReadError::ReaderInvalidated {
+                        source: Box::new(SupersededCanonicalEpoch(pinned_epoch.id.value())),
+                    });
+                }
+                Err(error) => return Err(canonical_read_error(error)),
+            };
+            let tip_matches = retained == pinned_epoch
+                && (pinned_epoch.visible_tip_height == BlockHeight::new(0)
+                    || guard
+                        .block_header_at(pinned_epoch.visible_tip_height)
+                        .map_err(canonical_read_error)?
+                        .is_some_and(|header| header.block_hash == pinned_epoch.visible_tip_hash));
+            if !tip_matches {
+                return Err(StorageReadError::ReaderInvalidated {
+                    source: Box::new(SupersededCanonicalEpoch(pinned_epoch.id.value())),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("pinned canonical epoch {0} was superseded by a concurrent reorg")]
+struct SupersededCanonicalEpoch(u64);
+
+macro_rules! impl_rocksdb_canonical_reader_ops {
+    ($ty:ty, { $($sync_methods:item)* }) => {
+        #[async_trait]
+        impl CanonicalReader for $ty {
+            $($sync_methods)*
+
+            async fn chain_epoch_at(
+            &self,
+            epoch_id: ChainEpochId,
+        ) -> Result<Option<ChainEpoch>, StorageReadError> {
+            self.read(move |secondary| match secondary.chain_epoch_at(epoch_id) {
+                Ok(epoch) => Ok(Some(epoch)),
+                Err(CanonicalStoreError::CanonicalEpochNotRetained { .. }) => Ok(None),
+                Err(error) => Err(error),
+            })
+            .await
+        }
+
+        async fn block_header_at(
+            &self,
+            height: BlockHeight,
+        ) -> Result<Option<BlockHeaderArtifact>, StorageReadError> {
+            self.read(move |secondary| secondary.block_header_at(height))
+                .await
+        }
+
+        async fn block_headers_at(
+            &self,
+            heights: &[BlockHeight],
+        ) -> Result<Vec<Option<BlockHeaderArtifact>>, StorageReadError> {
+            if heights.is_empty() {
+                return Ok(Vec::new());
+            }
+            let heights_owned = heights.to_vec();
+            self.read(move |secondary| secondary.block_headers_at(&heights_owned))
+                .await
+        }
+
+        async fn block_hashes_in_range(
+            &self,
+            range: BlockHeightRange,
+        ) -> Result<Vec<BlockHash>, StorageReadError> {
+            self.read(move |secondary| {
+                let heights = range.into_iter().collect::<Vec<_>>();
+                secondary
+                    .block_headers_at(&heights)?
+                    .into_iter()
+                    .zip(heights)
+                    .map(|(header, height)| {
+                        header.map(|header| header.block_hash).ok_or(
+                            CanonicalStoreError::ArtifactUnavailable {
+                                family: ArtifactFamily::BlockHeader,
+                                height,
+                            },
+                        )
+                    })
+                    .collect()
+            })
+            .await
+        }
+
+        async fn block_hash_lookup(
+            &self,
+            block_hash: BlockHash,
+        ) -> Result<BlockHashLookup, StorageReadError> {
+            self.read(move |secondary| secondary.block_hash_lookup(block_hash))
+                .await
+        }
+
+        async fn block_header_by_hash(
+            &self,
+            block_hash: BlockHash,
+        ) -> Result<Option<BlockHeaderArtifact>, StorageReadError> {
+            self.read(
+                move |secondary| match secondary.block_hash_lookup(block_hash)? {
+                    BlockHashLookup::Resolved(block_id) => {
+                        secondary.block_header_at(block_id.height)
+                    }
+                    BlockHashLookup::NotInBestChain | BlockHashLookup::NotIndexed => Ok(None),
+                },
+            )
+            .await
+        }
+
+        async fn compact_block_by_hash(
+            &self,
+            block_hash: BlockHash,
+        ) -> Result<Option<CompactBlockArtifact>, StorageReadError> {
+            self.read(
+                move |secondary| match secondary.block_hash_lookup(block_hash)? {
+                    BlockHashLookup::Resolved(block_id) => secondary
+                        .compact_block_at(block_id.height)?
+                        .map(Some)
+                        .ok_or(CanonicalStoreError::ArtifactUnavailable {
+                            family: ArtifactFamily::CompactBlock,
+                            height: block_id.height,
+                        }),
+                    BlockHashLookup::NotInBestChain | BlockHashLookup::NotIndexed => Ok(None),
+                },
+            )
+            .await
+        }
+
+        async fn compact_block_at(
+            &self,
+            height: BlockHeight,
+        ) -> Result<Option<CompactBlockArtifact>, StorageReadError> {
+            self.read(move |secondary| secondary.compact_block_at(height))
+                .await
+        }
+
+        async fn encoded_compact_block_at(
+            &self,
+            height: BlockHeight,
+            selection: CompactBlockSpliceSelection,
+        ) -> Result<EncodedCompactBlockLookup, StorageReadError> {
+            self.read(move |secondary| {
+                Ok(secondary
+                    .encoded_compact_block_at(height, selection)?
+                    .map_or(
+                        EncodedCompactBlockLookup::NotFound,
+                        EncodedCompactBlockLookup::Block,
+                    ))
+            })
+            .await
+        }
+
+        async fn encoded_compact_block_by_hash(
+            &self,
+            block_hash: BlockHash,
+            selection: CompactBlockSpliceSelection,
+        ) -> Result<EncodedCompactBlockLookup, StorageReadError> {
+            self.read(
+                move |secondary| match secondary.block_hash_lookup(block_hash)? {
+                    BlockHashLookup::Resolved(block_id) => secondary
+                        .encoded_compact_block_at(block_id.height, selection)?
+                        .map(EncodedCompactBlockLookup::Block)
+                        .ok_or(CanonicalStoreError::ArtifactUnavailable {
+                            family: ArtifactFamily::CompactBlock,
+                            height: block_id.height,
+                        }),
+                    BlockHashLookup::NotInBestChain | BlockHashLookup::NotIndexed => {
+                        Ok(EncodedCompactBlockLookup::NotFound)
+                    }
+                },
+            )
+            .await
+        }
+
+        async fn compact_blocks_in_range(
+            &self,
+            range: BlockHeightRange,
+        ) -> Result<Vec<CompactBlockArtifact>, StorageReadError> {
+            self.read(move |secondary| secondary.compact_blocks_in_range(range))
+                .await
+        }
+
+        async fn compact_blocks_in_range_up_to(
+            &self,
+            range: BlockHeightRange,
+            order: HeightOrder,
+            max_bytes: usize,
+        ) -> Result<Vec<CompactBlockArtifact>, StorageReadError> {
+            self.read(move |secondary| {
+                secondary.compact_blocks_in_range_up_to(range, order, max_bytes)
+            })
+            .await
+        }
+
+        async fn encoded_compact_block_range_up_to(
+            &self,
+            request: EncodedCompactBlockRangeRequest,
+            cancel: Option<Arc<AtomicBool>>,
+        ) -> Result<Option<EncodedCompactBlockRange>, StorageReadError> {
+            self.read(move |secondary| {
+                secondary.encoded_compact_block_range_up_to(request, cancel.as_deref())
+            })
+            .await
+        }
+
+        async fn block_blob_at(
+            &self,
+            height: BlockHeight,
+        ) -> Result<Option<BlockBlobArtifact>, StorageReadError> {
+            self.read(move |secondary| secondary.block_blob_at(height))
+                .await
+        }
+
+        async fn block_blobs_in_range(
+            &self,
+            range: BlockHeightRange,
+        ) -> Result<Vec<Option<BlockBlobArtifact>>, StorageReadError> {
+            self.read(move |secondary| secondary.block_blobs_in_range(range))
+                .await
+        }
+
+        async fn mined_transaction(
+            &self,
+            transaction_id: TransactionId,
+        ) -> Result<Option<IndexedTransaction>, StorageReadError> {
+            self.read(move |secondary| {
+                let Some((location, transaction_blob)) =
+                    secondary.transaction_location_and_blob_or_proven_absence(transaction_id)?
+                else {
+                    return Ok(None);
+                };
+                Ok(Some(IndexedTransaction {
+                    location,
+                    block_header: secondary.block_header_at(location.block_height)?,
+                    transaction_blob,
+                }))
+            })
+            .await
+        }
+
+        async fn mined_transactions(
+            &self,
+            transaction_ids: &[TransactionId],
+        ) -> Result<Vec<Option<IndexedTransaction>>, StorageReadError> {
+            if transaction_ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            let ids = transaction_ids.to_vec();
+            self.read(move |secondary| {
+                let located = secondary.transaction_locations_and_blobs(&ids)?;
+                let heights: Vec<BlockHeight> = located
+                    .iter()
+                    .filter_map(|entry| entry.as_ref().map(|(location, _)| location.block_height))
+                    .collect();
+                let mut headers = secondary.block_headers_at(&heights)?.into_iter();
+                Ok(located
+                    .into_iter()
+                    .map(|entry| {
+                        entry.map(|(location, transaction_blob)| IndexedTransaction {
+                            location,
+                            block_header: headers.next().flatten(),
+                            transaction_blob,
+                        })
+                    })
+                    .collect())
+            })
+            .await
+        }
+
+        async fn tree_state_checkpoint_at_or_before(
+            &self,
+            height: BlockHeight,
+        ) -> Result<Option<ServedTreeState>, StorageReadError> {
+            self.read(move |secondary| secondary.tree_state_checkpoint_at_or_before(height))
+                .await
+        }
+
+        async fn stored_tree_state_at(
+            &self,
+            height: BlockHeight,
+        ) -> Result<Option<ServedTreeState>, StorageReadError> {
+            self.read_with_activations(move |secondary, _activations| {
+                secondary.stored_tree_state_at(height)
+            })
+            .await
+        }
+
+        async fn tree_state_lookup(
+            &self,
+            height: BlockHeight,
+        ) -> Result<Option<TreeStateLookup>, StorageReadError> {
+            self.read_with_activations(move |secondary, activations| {
+                secondary.tree_state_lookup(height, activations)
+            })
+            .await
+        }
+
+        async fn replay_tree_state(
+            &self,
+            replay: TreeStateReplay,
+        ) -> Result<Option<TreeStateReplayOutcome>, StorageReadError> {
+            self.read_with_activations(move |secondary, activations| {
+                secondary.replay_tree_state(&replay, activations)
+            })
+            .await
+        }
+
+        async fn subtree_roots(
+            &self,
+            range: SubtreeRootRange,
+        ) -> Result<Vec<SubtreeRootArtifact>, StorageReadError> {
+            self.read(move |secondary| secondary.subtree_roots(range))
+                .await
+        }
+
+        async fn transaction_locations(
+            &self,
+            transaction_ids: &[TransactionId],
+        ) -> Result<Vec<Option<TransactionLocation>>, StorageReadError> {
+            if transaction_ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            let ids = transaction_ids.to_vec();
+            self.read(move |secondary| secondary.transaction_locations(&ids))
+                .await
+        }
+
+        async fn block_replay_facts_at(
+            &self,
+            height: BlockHeight,
+        ) -> Result<Option<CanonicalBlockFacts>, StorageReadError> {
+            self.read(move |secondary| secondary.block_replay_facts_at(height))
+                .await
+        }
+
+        async fn block_replay_facts_at_heights(
+            &self,
+            heights: &[BlockHeight],
+        ) -> Result<Vec<Option<CanonicalBlockFacts>>, StorageReadError> {
+            if heights.is_empty() {
+                return Ok(Vec::new());
+            }
+            let heights_owned = heights.to_vec();
+            self.read(move |secondary| {
+                let mut batch = vec![None; heights_owned.len()];
+                secondary.visit_block_replay_facts_at_heights(
+                    &heights_owned,
+                    |idx, maybe_facts| {
+                        if let Some(slot) = batch.get_mut(idx) {
+                            *slot = maybe_facts;
+                        }
+                        Ok::<(), CanonicalStoreError>(())
+                    },
+                )?;
+                Ok(batch)
+            })
+            .await
+        }
+
+        async fn stored_final_note_commitment_roots_in_range(
+            &self,
+            range: BlockHeightRange,
+            activations: &NetworkUpgradeActivations,
+        ) -> Result<Option<Vec<Option<BlockFinalNoteCommitmentRoots>>>, StorageReadError> {
+            let activations = activations.clone();
+            self.read(move |secondary| {
+                match secondary.stored_final_note_commitment_roots_in_range(range, &activations) {
+                    Ok(roots) => Ok(Some(roots)),
+                    Err(CanonicalStoreError::AdmissionRefused { .. }) => Ok(None),
+                    Err(error) => Err(error),
+                }
+            })
+            .await
+        }
+
+        async fn displaced_block_summary_page(
+            &self,
+            after: Option<DisplacedBlockCursor>,
+            limit: NonZeroU32,
+        ) -> Result<DisplacedBlockSummaryPage, StorageReadError> {
+            self.read(move |secondary| {
+                secondary.displaced_block_summary_page(after.as_ref(), limit)
+            })
+            .await
+        }
+
+        async fn displaced_block_count(&self) -> Result<u64, StorageReadError> {
+            self.read(RocksDbCanonicalSecondary::displaced_block_count)
+                .await
+        }
+
+        async fn displaced_block_archive_coverage(
+            &self,
+        ) -> Result<Option<DisplacedBlockArchiveCoverage>, StorageReadError> {
+            self.read(RocksDbCanonicalSecondary::displaced_block_archive_coverage)
+                .await
+        }
+
+        async fn displaced_block_by_hash(
+            &self,
+            block_hash: BlockHash,
+        ) -> Result<Option<DisplacedBlock>, StorageReadError> {
+            self.read(move |secondary| secondary.displaced_block_by_hash(block_hash))
+                .await
+        }
+
+        async fn search_displaced_final_note_commitment_roots_page(
+            &self,
+            root: FinalNoteCommitmentRoot,
+            after: Option<DisplacedRootCursor>,
+            limit: NonZeroU32,
+        ) -> Result<DisplacedFinalRootPage, StorageReadError> {
+            self.read(move |secondary| {
+                secondary.search_displaced_final_note_commitment_roots_page(
+                    root,
+                    after.as_ref(),
+                    limit,
+                )
+            })
+            .await
+        }
+
+        async fn wallet_chain_event_history(
+            &self,
+            from_cursor: Option<StreamCursorTokenV1>,
+            family: ChainEventStreamFamily,
+            max_events: NonZeroU32,
+        ) -> Result<Vec<ChainEventEnvelope>, StorageReadError> {
+            self.read(move |secondary| {
+                secondary.wallet_chain_event_history(ChainEventHistoryRequest::new_for_family(
+                    from_cursor.as_ref(),
+                    family,
+                    max_events,
+                ))
+            })
+            .await
+        }
+
+        async fn resolve_wallet_chain_event_stream_start(
+            &self,
+            start: EventStreamStartPosition,
+            requested_family: ChainEventStreamFamily,
+        ) -> Result<ChainEventStreamResume, StorageReadError> {
+            self.read(move |secondary| {
+                secondary.resolve_wallet_chain_event_stream_start(&start, requested_family)
+            })
+            .await
+        }
+        }
+    };
+}
+
+impl RocksDbCanonicalReader {
+    async fn read_with_activations<Output>(
+        &self,
+        read: impl FnOnce(
+            &RocksDbCanonicalSecondary,
+            &NetworkUpgradeActivations,
+        ) -> Result<Output, CanonicalStoreError>
+        + Send
+        + 'static,
+    ) -> Result<Output, StorageReadError>
+    where
+        Output: Send + 'static,
+    {
+        let secondary = Arc::clone(&self.secondary);
+        off_reactor(move || {
+            let activations = admitted_activations(&secondary)?;
+            read(&secondary, activations).map_err(canonical_read_error)
+        })
+        .await
+    }
+}
+
+impl RocksDbLockedCanonicalReader {
+    async fn read_with_activations<Output>(
+        &self,
+        read: impl FnOnce(
+            &RocksDbCanonicalSecondary,
+            &NetworkUpgradeActivations,
+        ) -> Result<Output, CanonicalStoreError>
+        + Send
+        + 'static,
+    ) -> Result<Output, StorageReadError>
+    where
+        Output: Send + 'static,
+    {
+        let secondary = Arc::clone(&self.secondary);
+        let epoch_guard = self.epoch_guard;
+        off_reactor(move || {
+            let guard = secondary.read();
+            ensure_locked_epoch_intact(&guard, epoch_guard)?;
+            let activations = admitted_activations(&guard)?;
+            let outcome = read(&guard, activations);
+            drop(guard);
+            outcome.map_err(canonical_read_error)
+        })
+        .await
+    }
+}
+
+impl_rocksdb_canonical_reader_ops!(RocksDbLockedCanonicalReader, {
+    fn network(&self) -> Network {
+        self.network
+    }
+
+    fn network_upgrade_schedule(&self) -> Option<&CanonicalActivationSchedule> {
+        self.activation_schedule.as_ref()
+    }
+
+    fn raw_blob_retention(&self) -> RawBlobRetention {
+        self.raw_blob_retention
+    }
+
+    fn event_fence(&self) -> CanonicalEventFence {
+        self.event_fence
+    }
+
+    fn chain_epoch(&self) -> ChainEpoch {
+        self.chain_epoch
+    }
+
+    fn history_bounds(&self) -> CanonicalHistoryBounds {
+        self.history_bounds
+    }
+
+    fn history_predecessor_digest(&self) -> Option<[u8; 32]> {
+        Some(self.history_predecessor_digest)
+    }
+});
+
+impl_rocksdb_canonical_reader_ops!(RocksDbCanonicalReader, {
     fn network(&self) -> Network {
         self.secondary.network()
     }
@@ -225,315 +882,7 @@ impl CanonicalReader for RocksDbCanonicalReader {
     fn history_predecessor_digest(&self) -> Option<[u8; 32]> {
         Some(self.secondary.history_predecessor_digest())
     }
-
-    async fn block_header_at(
-        &self,
-        height: BlockHeight,
-    ) -> Result<Option<BlockHeaderArtifact>, StorageReadError> {
-        self.read(move |secondary| secondary.block_header_at(height))
-            .await
-    }
-
-    async fn block_hashes_in_range(
-        &self,
-        range: BlockHeightRange,
-    ) -> Result<Vec<BlockHash>, StorageReadError> {
-        self.read(move |secondary| {
-            let heights = range.into_iter().collect::<Vec<_>>();
-            secondary
-                .block_headers_at(&heights)?
-                .into_iter()
-                .zip(heights)
-                .map(|(header, height)| {
-                    header.map(|header| header.block_hash).ok_or(
-                        CanonicalStoreError::ArtifactUnavailable {
-                            family: ArtifactFamily::BlockHeader,
-                            height,
-                        },
-                    )
-                })
-                .collect()
-        })
-        .await
-    }
-
-    async fn block_hash_lookup(
-        &self,
-        block_hash: BlockHash,
-    ) -> Result<BlockHashLookup, StorageReadError> {
-        self.read(move |secondary| secondary.block_hash_lookup(block_hash))
-            .await
-    }
-
-    async fn block_header_by_hash(
-        &self,
-        block_hash: BlockHash,
-    ) -> Result<Option<BlockHeaderArtifact>, StorageReadError> {
-        self.read(
-            move |secondary| match secondary.block_hash_lookup(block_hash)? {
-                BlockHashLookup::Resolved(block_id) => secondary.block_header_at(block_id.height),
-                BlockHashLookup::NotInBestChain | BlockHashLookup::NotIndexed => Ok(None),
-            },
-        )
-        .await
-    }
-
-    async fn compact_block_by_hash(
-        &self,
-        block_hash: BlockHash,
-    ) -> Result<Option<CompactBlockArtifact>, StorageReadError> {
-        self.read(
-            move |secondary| match secondary.block_hash_lookup(block_hash)? {
-                BlockHashLookup::Resolved(block_id) => secondary
-                    .compact_block_at(block_id.height)?
-                    .map(Some)
-                    .ok_or(CanonicalStoreError::ArtifactUnavailable {
-                        family: ArtifactFamily::CompactBlock,
-                        height: block_id.height,
-                    }),
-                BlockHashLookup::NotInBestChain | BlockHashLookup::NotIndexed => Ok(None),
-            },
-        )
-        .await
-    }
-
-    async fn compact_block_at(
-        &self,
-        height: BlockHeight,
-    ) -> Result<Option<CompactBlockArtifact>, StorageReadError> {
-        self.read(move |secondary| secondary.compact_block_at(height))
-            .await
-    }
-
-    async fn encoded_compact_block_at(
-        &self,
-        height: BlockHeight,
-        selection: CompactBlockSpliceSelection,
-    ) -> Result<EncodedCompactBlockLookup, StorageReadError> {
-        self.read(move |secondary| {
-            Ok(secondary
-                .encoded_compact_block_at(height, selection)?
-                .map_or(
-                    EncodedCompactBlockLookup::NotFound,
-                    EncodedCompactBlockLookup::Block,
-                ))
-        })
-        .await
-    }
-
-    async fn encoded_compact_block_by_hash(
-        &self,
-        block_hash: BlockHash,
-        selection: CompactBlockSpliceSelection,
-    ) -> Result<EncodedCompactBlockLookup, StorageReadError> {
-        self.read(
-            move |secondary| match secondary.block_hash_lookup(block_hash)? {
-                BlockHashLookup::Resolved(block_id) => secondary
-                    .encoded_compact_block_at(block_id.height, selection)?
-                    .map(EncodedCompactBlockLookup::Block)
-                    .ok_or(CanonicalStoreError::ArtifactUnavailable {
-                        family: ArtifactFamily::CompactBlock,
-                        height: block_id.height,
-                    }),
-                BlockHashLookup::NotInBestChain | BlockHashLookup::NotIndexed => {
-                    Ok(EncodedCompactBlockLookup::NotFound)
-                }
-            },
-        )
-        .await
-    }
-
-    async fn compact_blocks_in_range(
-        &self,
-        range: BlockHeightRange,
-    ) -> Result<Vec<CompactBlockArtifact>, StorageReadError> {
-        self.read(move |secondary| secondary.compact_blocks_in_range(range))
-            .await
-    }
-
-    async fn compact_blocks_in_range_up_to(
-        &self,
-        range: BlockHeightRange,
-        order: HeightOrder,
-        max_bytes: usize,
-    ) -> Result<Vec<CompactBlockArtifact>, StorageReadError> {
-        self.read(move |secondary| secondary.compact_blocks_in_range_up_to(range, order, max_bytes))
-            .await
-    }
-
-    async fn encoded_compact_block_range_up_to(
-        &self,
-        request: EncodedCompactBlockRangeRequest,
-        cancel: Option<Arc<AtomicBool>>,
-    ) -> Result<Option<EncodedCompactBlockRange>, StorageReadError> {
-        self.read(move |secondary| {
-            secondary.encoded_compact_block_range_up_to(request, cancel.as_deref())
-        })
-        .await
-    }
-
-    async fn block_blob_at(
-        &self,
-        height: BlockHeight,
-    ) -> Result<Option<BlockBlobArtifact>, StorageReadError> {
-        self.read(move |secondary| secondary.block_blob_at(height))
-            .await
-    }
-
-    async fn block_blobs_in_range(
-        &self,
-        range: BlockHeightRange,
-    ) -> Result<Vec<Option<BlockBlobArtifact>>, StorageReadError> {
-        self.read(move |secondary| secondary.block_blobs_in_range(range))
-            .await
-    }
-
-    async fn mined_transaction(
-        &self,
-        transaction_id: TransactionId,
-    ) -> Result<Option<IndexedTransaction>, StorageReadError> {
-        self.read(move |secondary| {
-            // READY admission requires transaction-location coverage to equal
-            // the authenticated source count for every retention mode, and
-            // live append and replacement update every retained family in
-            // one batch, so a miss over complete history is a proven absence.
-            let Some((location, transaction_blob)) =
-                secondary.transaction_location_and_blob_or_proven_absence(transaction_id)?
-            else {
-                return Ok(None);
-            };
-            Ok(Some(IndexedTransaction {
-                location,
-                block_header: secondary.block_header_at(location.block_height)?,
-                transaction_blob,
-            }))
-        })
-        .await
-    }
-
-    async fn mined_transactions(
-        &self,
-        transaction_ids: &[TransactionId],
-    ) -> Result<Vec<Option<IndexedTransaction>>, StorageReadError> {
-        if transaction_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let ids = transaction_ids.to_vec();
-        self.read(move |secondary| {
-            let located = secondary.transaction_locations_and_blobs(&ids)?;
-            let heights: Vec<BlockHeight> = located
-                .iter()
-                .filter_map(|entry| entry.as_ref().map(|(location, _)| location.block_height))
-                .collect();
-            let mut headers = secondary.block_headers_at(&heights)?.into_iter();
-            Ok(located
-                .into_iter()
-                .map(|entry| {
-                    entry.map(|(location, transaction_blob)| IndexedTransaction {
-                        location,
-                        block_header: headers.next().flatten(),
-                        transaction_blob,
-                    })
-                })
-                .collect())
-        })
-        .await
-    }
-
-    async fn tree_state_checkpoint_at_or_before(
-        &self,
-        height: BlockHeight,
-    ) -> Result<Option<ServedTreeState>, StorageReadError> {
-        self.read(move |secondary| secondary.tree_state_checkpoint_at_or_before(height))
-            .await
-    }
-
-    async fn stored_tree_state_at(
-        &self,
-        height: BlockHeight,
-    ) -> Result<Option<ServedTreeState>, StorageReadError> {
-        admitted_activations(&self.secondary)?;
-        self.read(move |secondary| secondary.stored_tree_state_at(height))
-            .await
-    }
-
-    async fn tree_state_lookup(
-        &self,
-        height: BlockHeight,
-        cancel: Option<Arc<AtomicBool>>,
-    ) -> Result<Option<TreeStateLookup>, StorageReadError> {
-        let secondary = Arc::clone(&self.secondary);
-        off_reactor(move || match cancel {
-            Some(cancelled) => secondary
-                .tree_state_lookup_until_cancelled(
-                    height,
-                    admitted_activations(&secondary)?,
-                    || cancelled.load(std::sync::atomic::Ordering::Relaxed),
-                )
-                .map_err(canonical_read_error),
-            None => secondary
-                .tree_state_lookup(height, admitted_activations(&secondary)?)
-                .map_err(canonical_read_error),
-        })
-        .await
-    }
-
-    async fn replay_tree_state(
-        &self,
-        replay: TreeStateReplay,
-        cancel: Option<Arc<AtomicBool>>,
-    ) -> Result<Option<TreeStateReplayOutcome>, StorageReadError> {
-        let secondary = Arc::clone(&self.secondary);
-        off_reactor(move || match cancel {
-            Some(cancelled) => secondary
-                .replay_tree_state_until_cancelled(
-                    &replay,
-                    admitted_activations(&secondary)?,
-                    || cancelled.load(std::sync::atomic::Ordering::Relaxed),
-                )
-                .map_err(canonical_read_error),
-            None => secondary
-                .replay_tree_state(&replay, admitted_activations(&secondary)?)
-                .map_err(canonical_read_error),
-        })
-        .await
-    }
-
-    async fn subtree_roots(
-        &self,
-        range: SubtreeRootRange,
-    ) -> Result<Vec<SubtreeRootArtifact>, StorageReadError> {
-        self.read(move |secondary| secondary.subtree_roots(range))
-            .await
-    }
-
-    async fn wallet_chain_event_history(
-        &self,
-        from_cursor: Option<StreamCursorTokenV1>,
-        family: ChainEventStreamFamily,
-        max_events: NonZeroU32,
-    ) -> Result<Vec<ChainEventEnvelope>, StorageReadError> {
-        self.read(move |secondary| {
-            secondary.wallet_chain_event_history(ChainEventHistoryRequest::new_for_family(
-                from_cursor.as_ref(),
-                family,
-                max_events,
-            ))
-        })
-        .await
-    }
-
-    async fn resolve_wallet_chain_event_stream_start(
-        &self,
-        start: EventStreamStartPosition,
-        requested_family: ChainEventStreamFamily,
-    ) -> Result<ChainEventStreamResume, StorageReadError> {
-        self.read(move |secondary| {
-            secondary.resolve_wallet_chain_event_stream_start(&start, requested_family)
-        })
-        .await
-    }
-}
+});
 
 /// A [`WalletProjectionReader`] over one admitted `RocksDB` wallet secondary.
 ///
@@ -709,11 +1058,14 @@ fn admitted_activations(
 #[error("canonical reader carries no writer-admitted network-upgrade schedule")]
 struct ScheduleNotAdmitted;
 
+/// Converts a [`CanonicalStoreError`] from `RocksDB` canonical storage into a
+/// backend-neutral [`StorageReadError`].
+#[must_use]
 #[allow(
     clippy::wildcard_enum_match_arm,
     reason = "CanonicalStoreError is non-exhaustive; every failure a request cannot cause is a storage failure"
 )]
-fn canonical_read_error(error: CanonicalStoreError) -> StorageReadError {
+pub fn map_canonical_store_error(error: CanonicalStoreError) -> StorageReadError {
     if error.is_missing_table_file() {
         return StorageReadError::ReaderInvalidated {
             source: Box::new(error),
@@ -759,11 +1111,23 @@ fn canonical_read_error(error: CanonicalStoreError) -> StorageReadError {
         CanonicalStoreError::ArtifactCorrupt { family, reason } => {
             StorageReadError::ArtifactCorrupt { family, reason }
         }
+        CanonicalStoreError::DisplacedArchiveInvalid { reason }
+            if reason.contains("archive cursor") =>
+        {
+            StorageReadError::InvalidRequest { reason }
+        }
+        CanonicalStoreError::AdmissionRefused { reason, .. } => {
+            StorageReadError::AdmissionRefused { reason }
+        }
         CanonicalStoreError::ReplayCancelled => StorageReadError::Cancelled,
         other => StorageReadError::Unavailable {
             source: Box::new(other),
         },
     }
+}
+
+fn canonical_read_error(error: CanonicalStoreError) -> StorageReadError {
+    map_canonical_store_error(error)
 }
 
 fn wallet_read_error(error: RocksDbWalletError) -> StorageReadError {
