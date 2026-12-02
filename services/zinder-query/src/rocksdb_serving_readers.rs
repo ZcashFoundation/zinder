@@ -662,6 +662,27 @@ macro_rules! impl_rocksdb_canonical_reader_ops {
             .await
         }
 
+        async fn mined_transaction_without_body(
+            &self,
+            transaction_id: TransactionId,
+        ) -> Result<Option<IndexedTransaction>, StorageReadError> {
+            self.read(move |secondary| {
+                // A miss is a proven absence for the reason `mined_transaction`
+                // gives. The transaction blob family is never read.
+                let Some(location) =
+                    secondary.transaction_location_or_proven_absence(transaction_id)?
+                else {
+                    return Ok(None);
+                };
+                Ok(Some(IndexedTransaction {
+                    location,
+                    block_header: secondary.block_header_at(location.block_height)?,
+                    transaction_blob: None,
+                }))
+            })
+            .await
+        }
+
         async fn mined_transactions(
             &self,
             transaction_ids: &[TransactionId],

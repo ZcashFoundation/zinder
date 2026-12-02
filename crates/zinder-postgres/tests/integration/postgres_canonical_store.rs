@@ -592,6 +592,85 @@ async fn cold_baseline_seals_external_segments_and_serves_settled_and_live_reads
     env.cleanup().await
 }
 
+#[tokio::test]
+#[ignore = "requires ZINDER_TEST_POSTGRES_DATABASE_URL"]
+async fn body_free_mined_transaction_read_survives_an_unreadable_body() -> Result<()> {
+    let env = PostgresTestEnv::setup("body_free_mined_tx").await?;
+    let activations = sample_regtest_upgrade_activations();
+    let network = activations.network();
+    let blocks = build_synthetic_chain(network, 5, 1, true);
+    let build_tip = BlockId::new(
+        BlockHeight::new(5),
+        blocks
+            .last()
+            .ok_or_else(|| eyre!("missing tip"))?
+            .facts
+            .block_header
+            .block_hash,
+    );
+    let settled_tip = BlockId::new(BlockHeight::new(4), blocks[3].facts.block_header.block_hash);
+    let plan = CanonicalStoreBuildPlan::complete(
+        &activations,
+        0,
+        build_tip,
+        RawBlobRetention::All,
+        CanonicalReorgPolicy::new(10)?,
+    )?;
+    let mut builder = PostgresCanonicalBuilder::begin_construction(
+        env.writer_config("builder-body-free", 4, Duration::from_secs(30)),
+        plan,
+        CURSOR_AUTH_KEY,
+    )
+    .await?;
+    builder.bulk_load_blocks(blocks, Vec::new()).await?;
+    let (_writer, _fence) = builder
+        .finish_baseline(
+            settled_tip,
+            UnixTimestampMillis::new(1_700_000_010_000),
+            &activations,
+        )
+        .await?;
+
+    // Truncate the live-tail block so the body of its transaction cannot be
+    // sliced out of it.
+    let (client, connection) =
+        tokio_postgres::connect(env.write_url.expose_secret(), NoTls).await?;
+    let driver = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    client
+        .batch_execute(&format!(
+            "UPDATE \"{}\".live_tail_block SET raw_block_bytes = '\\x00'::bytea \
+             WHERE height = 5",
+            env.schema_name
+        ))
+        .await?;
+    drop(client);
+    driver.abort();
+
+    let (_reader, snapshot, _) =
+        PostgresCanonicalReader::open(env.reader_config(network, true)).await?;
+    let live_id = make_tx_id(5, 1);
+    assert!(snapshot.mined_transactions(&[live_id]).await.is_err());
+
+    let located = snapshot
+        .mined_transactions_without_body(&[live_id, make_tx_id(9, 1)])
+        .await?;
+    let [Some(live), None] = located.as_slice() else {
+        return Err(eyre!(
+            "expected the live transaction and a miss, got {located:?}"
+        ));
+    };
+    assert_eq!(live.location.transaction_id, live_id);
+    assert_eq!(live.location.block_height, BlockHeight::new(5));
+    assert_eq!(
+        live.block_header.as_ref().map(|header| header.height),
+        Some(BlockHeight::new(5))
+    );
+    assert!(live.transaction_blob.is_none());
+    env.cleanup().await
+}
+
 async fn verify_ready_node_admission_summary(
     env: &PostgresTestEnv,
     activations: &NetworkUpgradeActivations,
@@ -661,6 +740,17 @@ async fn verify_settled_and_live_reads(
             .and_then(|tx| tx.transaction_blob.as_ref())
             .is_some()
     );
+    let without_body = snapshot.mined_transactions_without_body(&tx_ids).await?;
+    assert_eq!(without_body.len(), 2);
+    for (full, bare) in located.iter().zip(&without_body) {
+        let full = full.as_ref().ok_or_else(|| eyre!("missing mined tx"))?;
+        let bare = bare
+            .as_ref()
+            .ok_or_else(|| eyre!("missing body-free mined tx"))?;
+        assert_eq!(bare.location, full.location);
+        assert_eq!(bare.block_header, full.block_header);
+        assert!(bare.transaction_blob.is_none());
+    }
 
     let replay_facts = snapshot
         .block_replay_facts_batch(&[
